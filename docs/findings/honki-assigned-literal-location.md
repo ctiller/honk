@@ -1,17 +1,14 @@
-# honki does not locate an enum literal assigned to a place
+# The reference checker does not locate an assigned enum literal
 
-`honki/check/rebind.honk` (`=`) roots a struct literal assigned to a
-place at that place's root (`lit_into`, as a pushed literal is), so its
-relative links are judged (§3.9,
-`docs/design/language/03.9-relative-references.md`). An enum variant
-literal assigned is not: `h.r = R.A { v: 1, p: h.x }` in
-`tests/errors_tc/enum_self_relative_resizable.honk` (line 21, column 26)
-is `honki does not define this yet: a relative reference whose
-location's root honki does not judge yet`.
+`honki/check/rebind.honk` roots a struct literal assigned to a place at
+that place's root (`lit_into`), so its relative links are judged under
+`docs/design/language/03.9-relative-references.md`. An assigned enum
+variant literal lacks that destination.
 
-Rooting it there too would make honki accept that case, which expects a
-rejection at the declaration of the resizable enum `R` whose variant `A`
-holds a self-relative link; no sentence states that rejection
-(`docs/findings/resizable-enum-self-relative-payload.md`). Fix: once that
-question is settled, implement its answer, then root an assigned enum
-literal as a struct literal is.
+`tests/storage/resizable_enum_relative_assignment_ok.honk` assigns
+`h.r = R.A { v: 1, p: h.x }` within the same enclosing storage root.
+It should print `5`, but the reference checker abstains at the link:
+"a relative reference whose location's root honki does not judge yet".
+The enum declaration is permitted; its self-relative payload is not bound.
+Root the assigned variant literal at the assigned place, as for a struct
+literal, while retaining the same-root check for relative stores.
