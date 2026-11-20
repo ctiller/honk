@@ -16,3 +16,11 @@ for `n <= 0`:
    statement of `build`, or as `return f"{label()}";`: "build calls into
    its recursive cycle through build, whose non-fixed-size result would
    land in a temporary here", at the default's call.
+
+Accepted (main rejected: "the default of parameter ... leads to this call,
+which takes it again"), by `honki/check/call.honk` (§7.1: defaults may
+take part in recursive cycles):
+3. `fn f(s: u8[] = f()) -> u8[] { s }` with `f("x")` (prints x), and
+   `fn f(a: i64 = g(), b: i64 = f(1))` with `f(1, 2)` (prints 3).
+4. `solo()` for `fn solo(a: i64 = solo())`, and `f()` for the `u8[]` `f`
+   of 3: `honki run` reports "not defined by honki yet" (exit 2).
