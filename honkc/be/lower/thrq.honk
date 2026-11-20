@@ -1,0 +1,147 @@
+// Queues of values of variable size (language §11.2; cg's queue nodes):
+// a node's bytes are the value's image for an image type, and for a
+// resizable array its element count (8 bytes) then its elements. Both
+// ends are this lowering's, so the C runtime's queue only carries bytes.
+namespace lower;
+import core.core;
+import core.list;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .types;
+import .emit;
+import .expr;
+import .place;
+import .place2;
+import .rz;
+import .img;
+import .vars;
+import .call;
+import .thr;
+import .mret;
+
+// Whether a queue of t's values is lowered here: images, and resizable
+// arrays.
+fn is_qvar(t: i64) -> bool {
+    let ak, sub, isarr = array_kind(t);
+    return is_image(t) || (isarr && is_resz(t) && !is_frame_obj(t)) || (is_frame_obj(t) && !isarr);
+}
+
+// A resizable value's fixed part's size and its resizable array's type
+// (a frame object's fixed fields and tail; an array's nothing and itself).
+fn q_tail(t: i64) -> i64, i64 {
+    let ak, sub, isarr = array_kind(t);
+    if isarr {
+        return 0, t;
+    }
+    return fo_tail(t);
+}
+
+// qput(a) of a resizable value of type t: its fixed part, its array's
+// count and elements, on a stack of the scope, given to the queue.
+fn qput_var(a: i64, t: i64) -> i64 {
+    let off, tt = q_tail(t);
+    let sub = elem_type(tt);
+    let tmp = slot(8);
+    store_slot(tmp, rz_temp_as(a, t));
+    let e, l = elems_len(addr_off(load_slot(tmp, be::Ty.I64), off), tt);
+    let es = slot(8);
+    store_slot(es, e);
+    let ls = slot(8);
+    store_slot(ls, l);
+    let stk = take_stack();
+    save_top(stk);
+    let at = slot(8);
+    store_slot(at, top_at(stk));
+    copy_bytes(load_slot(at, be::Ty.I64), load_slot(tmp, be::Ty.I64), off);
+    store_v(load_slot(ls, be::Ty.I64), load_slot(at, be::Ty.I64), off);
+    let nb = slot(8);
+    store_slot(nb, elems_bytes(load_slot(es, be::Ty.I64), load_slot(ls, be::Ty.I64), sub));
+    copy_bytes_dyn(addr_off(load_slot(at, be::Ty.I64), off + 8), load_slot(es, be::Ty.I64), load_slot(nb, be::Ty.I64));
+    let size = bin(ir::Op.Iadd, load_slot(nb, be::Ty.I64), k64(off + 8));
+    let ss = slot(8);
+    store_slot(ss, size);
+    bump(stk, load_slot(ss, be::Ty.I64));
+    let q = queue_of(t);
+    return rt_call8("gs_qput", [q, load_slot(at, be::Ty.I64), load_slot(ss, be::Ty.I64)]);
+}
+
+// The value of type t in the queue node whose address is in slot ns,
+// appended to destination d (whose value is empty).
+fn qnode_construct(ns: i64, t: i64, d: Dst) {
+    let node = load_slot(ns, be::Ty.I64);
+    if is_image(t) {
+        // The image, where d's value starts (its prefix, if any, replaced).
+        let start = load_slot(d.slot, be::Ty.I64);
+        let ss = slot(8);
+        store_slot(ss, start);
+        let sz = load64(node, 8);
+        let zs = slot(8);
+        store_slot(zs, sz);
+        rt_call("gs_ir_memcpy", [load_slot(ss, be::Ty.I64), addr_off(load_slot(ns, be::Ty.I64), 16), load_slot(zs, be::Ty.I64)], 0);
+        store_v(bin(ir::Op.Iadd, load_slot(ss, be::Ty.I64), load_slot(zs, be::Ty.I64)), load_slot(d.stk, be::Ty.I64), 0);
+        return;
+    }
+    let off, tt = q_tail(t);
+    if off > 0 {
+        // A frame object: its fixed fields, then its tail's elements.
+        copy_bytes(load_slot(d.slot, be::Ty.I64), addr_off(node, 16), off);
+        let cnt = load64(load_slot(ns, be::Ty.I64), 16 + off);
+        let td = stack_dst_at(addr_off(load_slot(d.slot, be::Ty.I64), off), load_slot(d.stk, be::Ty.I64), tt);
+        append_elems_of(td, addr_off(load_slot(ns, be::Ty.I64), 24 + off), cnt, elem_type(tt));
+        return;
+    }
+    let cnt = load64(node, 16);
+    append_elems_of(d, addr_off(load_slot(ns, be::Ty.I64), 24), cnt, elem_type(t));
+}
+
+// qget<T>()'s value of variable size, to d.
+fn qget_construct(n: i64, d: Dst) {
+    let t = core::at(call_info(n).ret_types, 0);
+    if !is_qvar(t) {
+        unsupported(f"qget of a {type_desc(t)}");
+        return;
+    }
+    if !(same_type(t, d.ty) || same_layout(t, d.ty)) {
+        // Taken as its own type, then made d's: its elements.
+        let td = temp_dst(t);
+        qget_construct(n, td);
+        let e, l = elems_len(load_slot(td.slot, be::Ty.I64), t);
+        let es = slot(8);
+        store_slot(es, e);
+        append_elems_of(d, load_slot(es, be::Ty.I64), l, elem_type(t));
+        return;
+    }
+    let q = queue_of(t);
+    let ns = slot(8);
+    store_slot(ns, rt_call("gs_qget", [q], 1));
+    qnode_construct(ns, t, d);
+    rt_call("gs_ir_free", [load_slot(ns, be::Ty.I64)], 0);
+}
+
+// `let v, ok = qpoll<T>()` of a T of variable size: v bound to the value
+// taken, or empty.
+fn qpoll_var(n: i64, vd: i64, okd: i64, t: i64) {
+    let d = bind_grown(vd);
+    let q = queue_of(t);
+    let ns = slot(8);
+    store_slot(ns, rt_call("gs_qpoll", [q], 1));
+    store_v(icmp(ir::Cond.Ne, load_slot(ns, be::Ty.I64), k64(0)), var_addr(okd), 0);
+    let yes = new_block();
+    let no = new_block();
+    let done = new_block();
+    branch(icmp(ir::Cond.Ne, load_slot(ns, be::Ty.I64), k64(0)), yes, no);
+    start(yes);
+    qnode_construct(ns, t, d);
+    rt_call("gs_ir_free", [load_slot(ns, be::Ty.I64)], 0);
+    goto_(done);
+    start(no);
+    if is_image(t) && !is_var_array(t) {
+        img_zero(t, d.stk);
+    }
+    goto_(done);
+    start(done);
+}
