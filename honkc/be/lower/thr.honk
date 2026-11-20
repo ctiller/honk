@@ -1,0 +1,359 @@
+// Threads and typed queues (language §11.2; cg's emit_thread_spawn,
+// emit_thread_thunk, bi_thread_wait, bi_qput, bi_qget) in machine code,
+// on the C runtime's threads (threads.rs): a spawn copies the arguments'
+// bytes into one buffer and starts the worker's thunk `gs_tmain<spec>` on
+// it through the glue's gs_ir_thread_spawn; the thunk takes data stacks of
+// its own (gs_ir_thread_stacks), calls the worker and lets them go. A queue
+// per element type is the data object `gs_q<type>`, which gs_main sets up
+// (gs_qinit); a value travels as its bytes. The interpreter has no threads
+// (they stay unsupported there).
+namespace lower;
+import core.core;
+import core.list;
+import core.builtins;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .types;
+import .emit;
+import .expr;
+import .place;
+import .call;
+import .rz;
+import .img;
+import .lower;
+import .bi;
+import .render;
+import .adt;
+
+fn need_native(what: const u8[:]) {
+    if !lower::Lw::sc().native {
+        unsupported(f"the builtin {what}");
+    }
+}
+
+// The thunk of worker spec sp, declared once.
+fn thunk_fn(sp: i64) -> i64 {
+    var name: u8[>..] = [];
+    format(name, f"gs_tmain{sp}");
+    let f = ir::func_named(name);
+    if f >= 0 {
+        return f;
+    }
+    lower::Lw::thunks().push(sp);
+    return ir::declare_func(name, ir::sig([be::Ty.I64], []));
+}
+
+// Whether a worker's parameter of type pt crosses as bytes in the buffer.
+fn thread_arg_ok(pt: i64) -> bool {
+    let ty, sc = scalar(pt);
+    return (sc && is_fixed(pt) && !is_plain_ref(pt) && !is_rel_ref(pt)) || (is_fixed(pt) && !sc) || is_image(pt);
+}
+
+// thread_spawn(f, args...) (or _contained): the worker's id.
+fn thread_spawn(n: i64, contained: bool) -> i64 {
+    need_native("thread_spawn");
+    let info = call_info(n);
+    let sp = info.spec_;
+    if sp < 0 || lower::Lw::spec_func()[sp] < 0 {
+        return unsupported("a thread of a spec that was not lowered");
+    }
+    for i in 0..lower::Lw::fv_spec().len {
+        if lower::Lw::fv_spec()[i] == sp {
+            return unsupported("a thread of a function with free variables");
+        }
+    }
+    let s = core::spec_at(sp);
+    for k in 0..core::len(s.rets) {
+        let ty, sc = scalar(core::at(s.rets, k));
+        if !sc && !is_fixed(core::at(s.rets, k)) {
+            return unsupported("a thread of a function of a resizable result");
+        }
+    }
+    let an = core::arg_nodes(n);
+    for i in 0..core::len(s.arg_types) {
+        let pt = core::at(s.arg_types, i);
+        if !thread_arg_ok(pt) {
+            return unsupported(f"a thread argument of type {type_desc(pt)}");
+        }
+    }
+    let thunk = thunk_fn(sp);
+    // The arguments' bytes, in order, on a stack of the scope.
+    let stk = take_stack();
+    save_top(stk);
+    let base = slot(8);
+    store_slot(base, top_at(stk));
+    for i in 0..core::len(s.arg_types) {
+        let pt = core::at(s.arg_types, i);
+        let a = core::at(an, 1 + i);
+        if is_image(pt) {
+            let is = img_begin(stk, pt);
+            construct(a, Dst { kind: D_STACK, slot: is, ty: pt, stk: stk });
+        } else {
+            push_fixed(a, pt, stk);
+        }
+    }
+    let size = bin(ir::Op.Isub, top_at(stk), load_slot(base, be::Ty.I64));
+    here();
+    let entry = ir::func_addr(thunk);
+    return rt_call("gs_ir_thread_spawn", [entry, load_slot(base, be::Ty.I64), size, k64(if contained {
+        1
+    } else {
+        0
+    })], 1);
+}
+
+// The thunks' bodies: data stacks, the arguments from the buffer, the call.
+fn lower_thunks() {
+    var i = 0;
+    while i < lower::Lw::thunks().len {
+        thunk_body(lower::Lw::thunks()[i]);
+        i++;
+    }
+}
+
+fn thunk_body(sp: i64) {
+    let f = thunk_fn(sp);
+    let entry = open_body(f);
+    lower::Lw::sc().cur = -1;
+    let q = slot(8);
+    store_slot(q, ir::param(entry, 0));
+    let tops = slot(8);
+    store_slot(tops, rt_call("gs_ir_thread_stacks", [k64(NSTACKS), k64(stack_bytes())], 1));
+    let s = core::spec_at(sp);
+    let mark = lower::Lw::scratch().len;
+    lower::Lw::scratch().push(load_slot(tops, be::Ty.I64));
+    for k in 0..core::len(s.rets) {
+        let rt = core::at(s.rets, k);
+        let ty, sc = scalar(rt);
+        if !sc {
+            let r = slot_addr(slot(size_of(rt)));
+            lower::Lw::scratch().push(r);
+        }
+    }
+    for i in 0..core::len(s.arg_types) {
+        let pt = core::at(s.arg_types, i);
+        let ty, sc = scalar(pt);
+        let at = load_slot(q, be::Ty.I64);
+        if sc {
+            let v = load_scalar(pt, at);
+            lower::Lw::scratch().push(v);
+            store_slot(q, addr_off(load_slot(q, be::Ty.I64), size_of(pt)));
+        } else {
+            lower::Lw::scratch().push(at);
+            store_slot(q, bin(ir::Op.Iadd, load_slot(q, be::Ty.I64), img_size(pt, load_slot(q, be::Ty.I64))));
+        }
+    }
+    var args: i64[>..] = [];
+    args.append(lower::Lw::scratch()[mark..]);
+    lower::Lw::trim_scratch(mark);
+    call1(lower::Lw::spec_func()[sp], args);
+    rt_call("gs_ir_thread_stacks_free", [load_slot(tops, be::Ty.I64)], 0);
+    ir::ret([]);
+    lower::Lw::sc().dead = true;
+    finish_body();
+}
+
+// thread_wait(id) or thread_wait(id, why): whether the worker returned; an
+// abort's message appended to why.
+fn thread_wait(an: core::List, ln: core::Line) -> i64 {
+    need_native("thread_wait");
+    let id = slot(8);
+    store_slot(id, val_as(core::at(an, 0), t_i64()));
+    let f, l = loc(ln);
+    if core::len(an) == 1 {
+        return rt_call8("gs_thread_wait", [load_slot(id, be::Ty.I64), k64(0), k64(0), f, l]);
+    }
+    let m = slot(8);
+    let len = slot(8);
+    let r = slot(1);
+    store_slot(r, rt_call8("gs_thread_wait", [load_slot(id, be::Ty.I64), slot_addr(m), slot_addr(len), f, l]));
+    let got = new_block();
+    let done = new_block();
+    branch(icmp(ir::Cond.Ne, load_slot(m, be::Ty.I64), k64(0)), got, done);
+    start(got);
+    let h, st = rz_place(core::at(an, 1));
+    append_elems(stack_dst_at(h, st, recv_type(core::at(an, 1))), load_slot(m, be::Ty.I64), load_slot(len, be::Ty.I64), 1);
+    rt_call("gs_free_msg", [load_slot(m, be::Ty.I64)], 0);
+    start(done);
+    return load_slot(r, be::Ty.I8);
+}
+
+// The queue of element type t: its data object's address. (Lw::queues()
+// holds a type and its queue's data object for each.)
+fn queue_of(t: i64) -> i64 {
+    var d = -1;
+    var i = 0;
+    while i < lower::Lw::queues().len {
+        if q_same(lower::Lw::queues()[i], t) {
+            d = lower::Lw::queues()[i + 1];
+        }
+        i += 2;
+    }
+    if d < 0 {
+        var name: u8[>..] = [];
+        format(name, f"gs_q{lower::Lw::queues().len / 2}");
+        d = ir::declare_data(name, 8, 8, []);
+        lower::Lw::queues().push(t);
+        lower::Lw::queues().push(d);
+    }
+    here();
+    return ir::data_addr(d, 0);
+}
+
+// Whether types a and b are the same queue's (cg's: the same mangled name).
+fn q_same(a: i64, b: i64) -> bool {
+    if same_type(a, b) || (is_bool(a) && is_bool(b)) {
+        return true;
+    }
+    let ka, sa, ia = array_kind(a);
+    let kb, sb, ib = array_kind(b);
+    if ia && ib && ka == kb && q_same(sa, sb) {
+        match core::Core::types()[strip(a)].kind {
+            Array x => {
+                match core::Core::types()[strip(b)].kind {
+                    Array y => {
+                        return x.size == y.size;
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    match core::Core::types()[strip(a)].kind {
+        Variant x => {
+            match core::Core::types()[strip(b)].kind {
+                Variant y => {
+                    return same_type(x.adt, y.adt) && variant_of(a) == variant_of(b);
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    let fa, fa32 = float_of(a);
+    let fb, fb32 = float_of(b);
+    return fa && fb && fa32 == fb32;
+}
+
+// gs_main's part: each queue set up before anything uses it.
+fn init_queues() {
+    var i = 1;
+    while i < lower::Lw::queues().len {
+        here();
+        rt_call("gs_qinit", [ir::data_addr(lower::Lw::queues()[i], 0)], 0);
+        i += 2;
+    }
+}
+
+fn is_qfixed(t: i64) -> bool {
+    return is_fixed(t) && !is_plain_ref(t) && !is_rel_ref(t);
+}
+
+// qput(v): whether the queue took it.
+fn qput(an: core::List) -> i64 {
+    need_native("qput");
+    let a = core::at(an, 0);
+    let t = operand_t(core::Core::nodes()[a].expr_type);
+    if is_qfixed(t) {
+        let tmp = slot(size_of(t));
+        store_typed(a, t, slot_addr(tmp));
+        let q = queue_of(t);
+        return rt_call8("gs_qput", [q, slot_addr(tmp), k64(size_of(t))]);
+    }
+    if is_image(t) {
+        let stk = take_stack();
+        save_top(stk);
+        let is = img_begin(stk, t);
+        construct(a, Dst { kind: D_STACK, slot: is, ty: t, stk: stk });
+        let size = bin(ir::Op.Isub, top_at(stk), load_slot(is, be::Ty.I64));
+        let q = queue_of(t);
+        return rt_call8("gs_qput", [q, load_slot(is, be::Ty.I64), size]);
+    }
+    return unsupported(f"qput of a {type_desc(t)}");
+}
+
+// qlimit<T>(n).
+fn qlimit(n: i64, an: core::List, ln: core::Line) {
+    need_native("qlimit");
+    let t = core::Core::callinfos()[core::Core::nodes()[n].call_info].qtype;
+    let c = slot(8);
+    store_slot(c, val_as(core::at(an, 0), t_i64()));
+    let f, l = loc(ln);
+    let q = queue_of(t);
+    rt_call("gs_qlimit", [q, load_slot(c, be::Ty.I64), f, l], 0);
+}
+
+// qget<T>(): the node taken (a gs_qnode: next, size, then the bytes).
+fn qget_node(n: i64) -> i64, i64 {
+    need_native("qget");
+    let t = core::at(call_info(n).ret_types, 0);
+    if !is_qfixed(t) {
+        return unsupported(f"qget of a {type_desc(t)}"), t;
+    }
+    let q = queue_of(t);
+    return rt_call("gs_qget", [q], 1), t;
+}
+
+// qget's scalar value.
+fn qget_val(n: i64) -> i64 {
+    let nd, t = qget_node(n);
+    let ns = slot(8);
+    store_slot(ns, nd);
+    let v = slot(8);
+    store_v(load_scalar(t, addr_off(load_slot(ns, be::Ty.I64), 16)), slot_addr(v), 0);
+    rt_call("gs_ir_free", [load_slot(ns, be::Ty.I64)], 0);
+    let ty, sc = scalar(t);
+    return load_slot(v, ty);
+}
+
+// qget's fixed aggregate value, written at addr.
+fn qget_into(n: i64, addr: i64) {
+    let as_ = slot(8);
+    store_slot(as_, addr);
+    let nd, t = qget_node(n);
+    let ns = slot(8);
+    store_slot(ns, nd);
+    copy_bytes(load_slot(as_, be::Ty.I64), addr_off(load_slot(ns, be::Ty.I64), 16), size_of(t));
+    rt_call("gs_ir_free", [load_slot(ns, be::Ty.I64)], 0);
+}
+
+// A call of the runtime function name whose result is a C uint8_t.
+fn rt_call8(name: const u8[:], args: const i64[:]) -> i64 {
+    var ps: be::Ty[>..] = [];
+    for a in args {
+        ps.push(tyof(a));
+    }
+    return call1(rt_func(name, ps, [be::Ty.I8]), args);
+}
+
+// `let v, ok = qpoll<T>()`: the value taken, or T's zero, into variable
+// vd; whether one came into variable okd.
+fn qpoll_into(n: i64, vd: i64, okd: i64) {
+    need_native("qpoll");
+    let t = core::at(call_info(n).ret_types, 0);
+    if !is_qfixed(t) {
+        unsupported(f"qpoll of a {type_desc(t)}");
+        return;
+    }
+    let q = queue_of(t);
+    let ns = slot(8);
+    store_slot(ns, rt_call("gs_qpoll", [q], 1));
+    let got = icmp(ir::Cond.Ne, load_slot(ns, be::Ty.I64), k64(0));
+    store_v(got, var_addr(okd), 0);
+    let yes = new_block();
+    let no = new_block();
+    let done = new_block();
+    branch(icmp(ir::Cond.Ne, load_slot(ns, be::Ty.I64), k64(0)), yes, no);
+    start(yes);
+    copy_bytes(var_addr(vd), addr_off(load_slot(ns, be::Ty.I64), 16), size_of(t));
+    rt_call("gs_ir_free", [load_slot(ns, be::Ty.I64)], 0);
+    goto_(done);
+    start(no);
+    zero_bytes(var_addr(vd), size_of(t));
+    start(done);
+}

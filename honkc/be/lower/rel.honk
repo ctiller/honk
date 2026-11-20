@@ -22,6 +22,7 @@ import .place;
 import .call;
 import .rz;
 import .img;
+import .dump;
 
 fn is_rel_ref(t: i64) -> bool {
     if t < 0 {
@@ -171,6 +172,10 @@ fn rel_ptr(n: i64) -> i64 {
     if et >= 0 && is_rel_ref(et) {
         match node.kind {
             Call c => {
+                if call_kind(n) == 2 && !call_gives_rel(n) {
+                    // A spec's plain reference result.
+                    return call_val(n);
+                }
                 let tmp = slot(size_of(et));
                 call_into(n, slot_addr(tmp));
                 return rel_load(slot_addr(tmp), et);
@@ -179,9 +184,11 @@ fn rel_ptr(n: i64) -> i64 {
             Dot x => {},
             Index x => {},
             _ => {
-                let tmp = slot(size_of(et));
-                expr_to(n, mem_dst(slot_addr(tmp), et));
-                return rel_load(slot_addr(tmp), et);
+                // (A block's or branch's value: the address it names, kept
+                // as one, since the frame may be far from its target.)
+                let tmp = slot(8);
+                expr_to(n, Dst { kind: D_SLOT, slot: tmp, ty: et });
+                return load_slot(tmp, be::Ty.I64);
             },
         }
         let a, t = place_of(n);
@@ -206,7 +213,7 @@ fn rel_store_node(n: i64, t: i64, addr: i64) {
     match core::Core::nodes()[n].kind {
         Call c => {
             let nt = core::Core::nodes()[n].expr_type;
-            if nt >= 0 && strip(nt) == strip(t) {
+            if nt >= 0 && strip(nt) == strip(t) && call_gives_rel(n) {
                 // The callee stores it where it goes.
                 call_into(n, addr);
                 return;
@@ -256,4 +263,198 @@ fn open_self(addr: i64) -> i64 {
 
 fn close_self(old: i64) {
     lower::Lw::sc().selfbase = old;
+}
+
+// Whether a fixed value of type t holds a self-relative reference (in a
+// field or element, at any depth): one whose bytes mean another target
+// when copied elsewhere, so it is built where it goes.
+fn has_self_rel(t: i64) -> bool {
+    return self_rel_in(t, 0);
+}
+
+fn self_rel_in(t: i64, depth: i64) -> bool {
+    return rel_in(t, depth, false);
+}
+
+// Whether a value of type t holds a relative reference of either kind (a
+// literal's `self` names where it is built).
+fn has_rel(t: i64) -> bool {
+    return rel_in(t, 0, true);
+}
+
+fn rel_in(t: i64, depth: i64, pooled: bool) -> bool {
+    if t < 0 || depth > 8 {
+        return false;
+    }
+    if is_rel_ref(t) {
+        let w, pool, opt = rel_info(t);
+        return pool < 0 || pooled;
+    }
+    match core::Core::types()[strip(t)].kind {
+        Array a => {
+            return rel_in(a.sub, depth + 1, pooled);
+        },
+        Struct s => {
+            let fields, ftypes = struct_fields(t);
+            for i in 0..core::len(ftypes) {
+                if rel_in(core::at(ftypes, i), depth + 1, pooled) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// Copies the fixed value of type t at src to dst. Its self-relative
+// references that name a target inside the value move with it (their
+// bytes stay); those naming one outside it are made again at dst, to name
+// the same target (cg's emit_rel_store_at on a copy).
+fn copy_val(dst: i64, src: i64, t: i64) {
+    if !has_self_rel(t) {
+        copy_bytes(dst, src, size_of(t));
+        return;
+    }
+    let ds = slot(8);
+    store_slot(ds, dst);
+    let ss = slot(8);
+    store_slot(ss, src);
+    copy_bytes(load_slot(ds, be::Ty.I64), load_slot(ss, be::Ty.I64), size_of(t));
+    rebase_in(ds, ss, k64(0), t, size_of(t), 0);
+}
+
+// The self-relative references of the value of type t at offset off (an
+// I64) from the copy's start (slots ds, ss hold dst and src), the whole
+// copy size bytes.
+fn rebase_in(ds: i64, ss: i64, off: i64, t: i64, size: i64, depth: i64) {
+    if depth > 8 || !self_rel_in(t, 0) {
+        return;
+    }
+    let os = slot(8);
+    store_slot(os, off);
+    if is_rel_ref(t) {
+        let sa = bin(ir::Op.Iadd, load_slot(ss, be::Ty.I64), load_slot(os, be::Ty.I64));
+        let p = slot(8);
+        store_slot(p, rel_load(sa, t));
+        let pv = load_slot(p, be::Ty.I64);
+        let sv = load_slot(ss, be::Ty.I64);
+        let inside = bin(ir::Op.Band, icmp(ir::Cond.Uge, pv, sv), icmp(ir::Cond.Ult, pv, addr_off(sv, size)));
+        let moved = bin(ir::Op.Iadd, bin(ir::Op.Isub, load_slot(p, be::Ty.I64), load_slot(ss, be::Ty.I64)), load_slot(ds, be::Ty.I64));
+        here();
+        let np = ir::select(inside, moved, load_slot(p, be::Ty.I64));
+        let nps = slot(8);
+        store_slot(nps, np);
+        let da = bin(ir::Op.Iadd, load_slot(ds, be::Ty.I64), load_slot(os, be::Ty.I64));
+        rel_store(da, t, load_slot(nps, be::Ty.I64));
+        return;
+    }
+    match core::Core::types()[strip(t)].kind {
+        Struct s => {
+            let fields, ftypes = struct_fields(t);
+            for i in 0..core::len(ftypes) {
+                let ft = core::at(ftypes, i);
+                if self_rel_in(ft, 0) {
+                    let fo = field_off(fields, ftypes, i);
+                    rebase_in(ds, ss, addr_off(load_slot(os, be::Ty.I64), fo), ft, size, depth + 1);
+                }
+            }
+        },
+        Array a => {
+            // Each element, those past a limited array's length left be.
+            let sa = bin(ir::Op.Iadd, load_slot(ss, be::Ty.I64), load_slot(os, be::Ty.I64));
+            let e, l = elems_len(sa, t);
+            let eo = slot(8);
+            store_slot(eo, bin(ir::Op.Isub, e, load_slot(ss, be::Ty.I64)));
+            let n = slot(8);
+            store_slot(n, l);
+            let i = slot(8);
+            store_slot(i, k64(0));
+            let head = new_block();
+            let body = new_block();
+            let done = new_block();
+            start(head);
+            branch(icmp(ir::Cond.Slt, load_slot(i, be::Ty.I64), load_slot(n, be::Ty.I64)), body, done);
+            start(body);
+            let at = bin(ir::Op.Iadd, load_slot(eo, be::Ty.I64), bin(ir::Op.Imul, load_slot(i, be::Ty.I64), k64(size_of(a.sub))));
+            rebase_in(ds, ss, at, a.sub, size, depth + 1);
+            store_slot(i, bin(ir::Op.Iadd, load_slot(i, be::Ty.I64), k64(1)));
+            goto_(head);
+            start(done);
+        },
+        _ => {},
+    }
+}
+
+// A fill value (node fill, of element type sub) evaluated once, for
+// fill_at: in a slot of the frame, or, for a relative reference, the
+// address it names (made again at each element it is stored at).
+fn fill_tmp(fill: i64, sub: i64) -> i64 {
+    if is_rel_ref(sub) {
+        let p = slot(8);
+        store_slot(p, rel_ptr(fill));
+        return p;
+    }
+    let tmp = slot(size_of(sub));
+    store_typed(fill, sub, slot_addr(tmp));
+    return tmp;
+}
+
+// Stores the fill value fill_tmp made (slot tmp) at the element at ea.
+fn fill_at(ea: i64, tmp: i64, sub: i64) {
+    if is_rel_ref(sub) {
+        rel_store(ea, sub, load_slot(tmp, be::Ty.I64));
+        return;
+    }
+    copy_val(ea, slot_addr(tmp), sub);
+}
+
+// Whether call n is of a spec whose result is a relative reference (it
+// stores it at the destination it is given).
+fn call_gives_rel(n: i64) -> bool {
+    let ci = core::Core::nodes()[n].call_info;
+    if ci < 0 {
+        return false;
+    }
+    let info = core::Core::callinfos()[ci];
+    if info.builtin >= 0 || info.fv_body >= 0 || info.spec_ < 0 || core::len(info.dispatch) > 0 {
+        return false;
+    }
+    let rets = core::spec_at(info.spec_).rets;
+    return core::len(rets) == 1 && is_rel_ref(core::at(rets, 0));
+}
+
+// Whether value n of type t is built where it goes: it holds a
+// self-relative reference, or a pool-relative one and names `self`.
+fn rel_here(t: i64, n: i64) -> bool {
+    return has_self_rel(t) || (has_rel(t) && names_self(n));
+}
+
+fn names_self(n0: i64) -> bool {
+    var work: i64[>..] = [n0];
+    var ks: i64[>..] = [];
+    while work.len > 0 {
+        let n = work.pop();
+        match core::Core::nodes()[n].kind {
+            SelfRef => {
+                return true;
+            },
+            _ => {},
+        }
+        let ci = core::Core::nodes()[n].call_info;
+        if ci >= 0 && core::Core::callinfos()[ci].fv_body >= 0 {
+            // (A block argument's body, lowered here.)
+            work.push(core::Core::callinfos()[ci].fv_body);
+        }
+        ks.clear();
+        kids(n, ks);
+        for c in ks {
+            if c >= 0 {
+                work.push(c);
+            }
+        }
+    }
+    return false;
 }

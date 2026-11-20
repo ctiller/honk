@@ -1,0 +1,166 @@
+// Varints (language §3.6; the C runtime's gs_uleb_* and gs_zig_*,
+// header_api.rs): a value's bytes are its ULEB128, a varint value's
+// zigzagged first. In memory only an image's field holds one encoded; a
+// variable of type varint holds its value as an i64 (place_of). The
+// module's helper functions are declared on first use and given bodies
+// after the specs (lower_vint_funcs).
+namespace lower;
+import core.core;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .types;
+import .emit;
+import .lower;
+import .img;
+
+fn is_varint(t: i64) -> bool {
+    if t < 0 {
+        return false;
+    }
+    match core::Core::types()[strip(t)].kind {
+        PrimInt p => {
+            return p.v == core::IntStorage.Varint;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+let VI_ULEB_SIZE: i64 = 0;   // (p) -> the ULEB128's byte count
+let VI_ULEB_READ: i64 = 1;   // (p) -> its value
+let VI_ULEB_WRITE: i64 = 2;   // (p, v) -> the bytes written
+let VI_ZIG_READ: i64 = 3;   // (p) -> the varint value there
+let VI_ZIG_WRITE: i64 = 4;   // (p, v) -> the bytes written
+
+fn vint_name(k: i64) -> const u8[:] {
+    return match k {
+        0 => "gs_ir_uleb_size",
+        1 => "gs_ir_uleb_read",
+        2 => "gs_ir_uleb_write",
+        3 => "gs_ir_zig_read",
+        _ => "gs_ir_zig_write",
+    };
+}
+
+// Helper k's IR function, declared once.
+fn vint_fn(k: i64) -> i64 {
+    let f = ir::func_named(vint_name(k));
+    if f >= 0 {
+        return f;
+    }
+    var ps: be::Ty[>..] = [be::Ty.I64];
+    if k == VI_ULEB_WRITE || k == VI_ZIG_WRITE {
+        ps.push(be::Ty.I64);
+    }
+    return ir::declare_func(vint_name(k), ir::sig(ps, [be::Ty.I64]));
+}
+
+// The value of the varint at address a.
+fn vint_read(a: i64) -> i64 {
+    return call1(vint_fn(VI_ZIG_READ), [a]);
+}
+
+// The byte count of the ULEB128 at address a.
+fn vint_size(a: i64) -> i64 {
+    return call1(vint_fn(VI_ULEB_SIZE), [a]);
+}
+
+// Writes varint value v (an I64) at the top of the stack whose address is
+// in slot stk, and moves the top past it.
+fn vint_push(v: i64, stk: i64) {
+    let n = call1(vint_fn(VI_ZIG_WRITE), [top_at(stk), v]);
+    bump(stk, n);
+}
+
+// The bodies of the helpers the module calls.
+fn lower_vint_funcs() {
+    var again = true;
+    while again {
+        again = false;
+        for k in 0..5 {
+            let f = ir::func_named(vint_name(k));
+            if f >= 0 && !ir::Ir::funcs()[f].has_body {
+                vint_body(k, f);
+                again = true;
+            }
+        }
+    }
+}
+
+fn byte_at(q: i64) -> i64 {
+    return resize_int(load_ty(be::Ty.I8, load_slot(q, be::Ty.I64), 0), be::Ty.I64, false);
+}
+
+fn vint_body(k: i64, f: i64) {
+    let entry = open_body(f);
+    lower::Lw::sc().cur = -1;
+    let p = lower::Lw::sc().sp;
+    if k == VI_ZIG_READ {
+        let u = slot(8);
+        store_slot(u, call1(vint_fn(VI_ULEB_READ), [load_slot(p, be::Ty.I64)]));
+        let uv = load_slot(u, be::Ty.I64);
+        let r = bin(ir::Op.Bxor, bin(ir::Op.Ushr, uv, k64(1)), bin(ir::Op.Isub, k64(0), bin(ir::Op.Band, uv, k64(1))));
+        ir::ret([r]);
+    } else if k == VI_ZIG_WRITE {
+        let v = slot(8);
+        store_slot(v, ir::param(entry, 1));
+        let x = load_slot(v, be::Ty.I64);
+        let z = bin(ir::Op.Bxor, bin(ir::Op.Ishl, x, k64(1)), bin(ir::Op.Sshr, x, k64(63)));
+        let n = call1(vint_fn(VI_ULEB_WRITE), [load_slot(p, be::Ty.I64), z]);
+        ir::ret([n]);
+    } else {
+        let q = slot(8);
+        store_slot(q, load_slot(p, be::Ty.I64));
+        let v = slot(8);
+        let sh = slot(8);
+        if k == VI_ULEB_WRITE {
+            store_slot(v, ir::param(entry, 1));
+        } else {
+            store_slot(v, k64(0));
+        }
+        store_slot(sh, k64(0));
+        let head = new_block();
+        let done = new_block();
+        start(head);
+        if k == VI_ULEB_WRITE {
+            // b = v & 0x7f; v >>= 7; b | 0x80 while more follow.
+            let x = load_slot(v, be::Ty.I64);
+            let b = slot(8);
+            store_slot(b, bin(ir::Op.Band, x, k64(0x7f)));
+            store_slot(v, bin(ir::Op.Ushr, x, k64(7)));
+            let more = icmp(ir::Cond.Ne, load_slot(v, be::Ty.I64), k64(0));
+            let byte = bin(ir::Op.Bor, load_slot(b, be::Ty.I64), select_v(more, k64(0x80), k64(0)));
+            store_v(resize_int(byte, be::Ty.I8, false), load_slot(q, be::Ty.I64), 0);
+            store_slot(q, addr_off(load_slot(q, be::Ty.I64), 1));
+            branch(icmp(ir::Cond.Ne, load_slot(v, be::Ty.I64), k64(0)), head, done);
+        } else {
+            let b = slot(8);
+            store_slot(b, byte_at(q));
+            store_slot(q, addr_off(load_slot(q, be::Ty.I64), 1));
+            if k == VI_ULEB_READ {
+                let part = bin(ir::Op.Ishl, bin(ir::Op.Band, load_slot(b, be::Ty.I64), k64(0x7f)), load_slot(sh, be::Ty.I64));
+                store_slot(v, bin(ir::Op.Bor, load_slot(v, be::Ty.I64), part));
+                store_slot(sh, bin(ir::Op.Iadd, load_slot(sh, be::Ty.I64), k64(7)));
+            }
+            branch(icmp(ir::Cond.Ne, bin(ir::Op.Band, load_slot(b, be::Ty.I64), k64(0x80)), k64(0)), head, done);
+        }
+        start(done);
+        if k == VI_ULEB_READ {
+            ir::ret([load_slot(v, be::Ty.I64)]);
+        } else {
+            ir::ret([bin(ir::Op.Isub, load_slot(q, be::Ty.I64), load_slot(p, be::Ty.I64))]);
+        }
+    }
+    lower::Lw::sc().dead = true;
+    finish_body();
+}
+
+fn select_v(c: i64, a: i64, b: i64) -> i64 {
+    here();
+    return ir::select(c, a, b);
+}
