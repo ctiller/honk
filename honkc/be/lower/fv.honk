@@ -1,0 +1,179 @@
+// A nested function's free variables (language §7.5; cg's collect_specs
+// and emit_fv_arg): the variables of enclosing functions a spec reads or
+// writes, its callees' included (through each call's fv_remap), passed
+// after its parameters as their storage's address (a resizable one's
+// header and its stack's address, a variable array's image and its
+// stack's).
+namespace lower;
+import core.core;
+import core.list;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .types;
+import .emit;
+import .place;
+import .dump;
+import .lower;
+
+// Whether spec sp has free variable v.
+fn has_fv(sp: i64, v: i64) -> bool {
+    for i in 0..lower::Lw::fv_spec().len {
+        if lower::Lw::fv_spec()[i] == sp && lower::Lw::fv_var()[i] == v {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn add_fv(sp: i64, v: i64) -> bool {
+    if has_fv(sp, v) {
+        return false;
+    }
+    lower::Lw::fv_spec().push(sp);
+    lower::Lw::fv_var().push(v);
+    return true;
+}
+
+// Variable fv of a callee as call n's caller names it.
+fn fv_remap_of(n: i64, fv: i64) -> i64 {
+    let ci = core::Core::nodes()[n].call_info;
+    if ci < 0 {
+        return fv;
+    }
+    let rm = core::Core::callinfos()[ci].fv_remap;
+    for i in 0..core::len(rm) {
+        let p = core::Core::pairs()[core::at(rm, i)];
+        if p.a == fv {
+            return p.b;
+        }
+    }
+    return fv;
+}
+
+fn is_free_in(sp: i64, v: i64) -> bool {
+    let vd = core::Core::vardefs()[v];
+    return vd.owner_spec != sp && !vd.is_global;
+}
+
+// Every lowered spec's free variables, to a fixed point over the calls.
+fn collect_fvs() {
+    // The calls: caller, callee, call node.
+    var csp: i64[>..] = [];
+    var ck: i64[>..] = [];
+    var ce: i64[>..] = [];
+    var work: i64[>..] = [];
+    var ks: i64[>..] = [];
+    for sp in 0..core::Core::fnspecs().len {
+        if !lowered(sp) {
+            continue;
+        }
+        work.clear();
+        work.push(core::spec_at(sp).body);
+        while work.len > 0 {
+            let n = work.pop();
+            match core::Core::nodes()[n].kind {
+                Ident x => {
+                    let v = core::Core::nodes()[n].vdef;
+                    if v >= 0 && is_free_in(sp, v) {
+                        add_fv(sp, v);
+                    }
+                },
+                _ => {},
+            }
+            let ci = core::Core::nodes()[n].call_info;
+            if ci >= 0 {
+                let k = core::Core::callinfos()[ci].spec_;
+                if k >= 0 && k < core::Core::fnspecs().len && lowered(k) && k != sp
+                    && core::Core::callinfos()[ci].builtin < 0 {
+                    csp.push(sp);
+                    ck.push(k);
+                    ce.push(n);
+                }
+            }
+            ks.clear();
+            kids(n, ks);
+            for c in ks {
+                if c >= 0 {
+                    work.push(c);
+                }
+            }
+        }
+    }
+    var changed = true;
+    while changed {
+        changed = false;
+        for q in 0..csp.len {
+            let sp = csp[q];
+            let k = ck[q];
+            for i in 0..lower::Lw::fv_spec().len {
+                if lower::Lw::fv_spec()[i] != k {
+                    continue;
+                }
+                let v = fv_remap_of(ce[q], lower::Lw::fv_var()[i]);
+                if is_free_in(sp, v) && add_fv(sp, v) {
+                    changed = true;
+                }
+            }
+        }
+    }
+}
+
+// The IR parameter types spec sp's free variables add.
+fn fv_param_tys(sp: i64, ps: be::Ty[>..]&) {
+    for i in 0..lower::Lw::fv_spec().len {
+        if lower::Lw::fv_spec()[i] != sp {
+            continue;
+        }
+        ps.push(be::Ty.I64);
+        if is_grown(core::Core::vardefs()[lower::Lw::fv_var()[i]].ty) {
+            ps.push(be::Ty.I64);
+        }
+    }
+}
+
+// Binds spec sp's free variables to its entry's parameters from pi on.
+fn fv_bind_params(sp: i64, entry: i64, pi0: i64) {
+    var pi = pi0;
+    for i in 0..lower::Lw::fv_spec().len {
+        if lower::Lw::fv_spec()[i] != sp {
+            continue;
+        }
+        let v = lower::Lw::fv_var()[i];
+        let a = slot(8);
+        store_slot(a, ir::param(entry, pi));
+        lower::Lw::vslot()[v] = -1;
+        lower::Lw::vaddr()[v] = a;
+        pi += 1;
+        if is_grown(core::Core::vardefs()[v].ty) {
+            let s = slot(8);
+            store_slot(s, ir::param(entry, pi));
+            lower::Lw::vstk()[v] = s;
+            pi += 1;
+        }
+    }
+}
+
+// Pushes call n's free-variable arguments for callee k onto Lw::scratch().
+fn fv_args(n: i64, k: i64) {
+    for i in 0..lower::Lw::fv_spec().len {
+        if lower::Lw::fv_spec()[i] != k {
+            continue;
+        }
+        let v = fv_remap_of(n, lower::Lw::fv_var()[i]);
+        let a = var_addr(v);
+        lower::Lw::scratch().push(a);
+        if is_grown(core::Core::vardefs()[v].ty) {
+            let s = lower::Lw::vstk()[v];
+            if s < 0 {
+                unsupported("a free resizable variable without its stack");
+                return;
+            }
+            let st = load_slot(s, be::Ty.I64);
+            lower::Lw::scratch().push(st);
+        }
+    }
+}
