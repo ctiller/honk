@@ -123,7 +123,7 @@ validation comes first, proved passes later. Work here keeps that open:
 * **Formal semantics per level.** `be/ir`'s interpreter is the IR's
   executable semantics (to go to Lean as `honki` does, via `honkic`); the
   A64 simulator (`be/a64/sim*.honk`) serves `--backend a64`; the machine
-  models in `be/model` (x86-64, aarch64; tape for undefined results,
+  models in `machine/` (x86-64, aarch64; tape for undefined results,
   fuzz-validated) are the trusted base the proof is stated over.
 * **Small passes, each with a validator.** `be/ra`'s checker validates
   register allocation; isel and `be/opt` get the same (symbolic

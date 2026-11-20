@@ -1,4 +1,4 @@
-# Machine models: interpreters for x86-64 and aarch64
+# machine: interpreters for x86-64 and aarch64
 
 Owner direction (2026-11-20): write an interpreter for x86-64 and aarch64,
 fuzz it to validate it, then prove that the lowering is a refinement.
@@ -23,7 +23,12 @@ it reviewable as a trusted base, the way `honki` "depends on no compiler"
 threaded by reference, and each step spends fuel from a counter (targets
 §5.1). So a model can go to Lean next to `honki`.
 
-These are not the existing `be/a64/sim*.honk` simulator. That one is fast
+They live outside `honkc` because they are useful on their own: as
+oracles for any tool that emits or analyses machine code, as the machines
+`honki`-style checkers run compiled code on, and as the trusted base of
+honkc's verified lowering.
+
+These are not the existing `honkc/be/a64/sim*.honk` simulator. That one is fast
 and serves `--backend a64`; it is not a specification. Keeping the two
 apart also gives each an independent oracle to check against.
 
@@ -60,7 +65,7 @@ model's outcome the right one:
   harness), and the shrunk program is the report.
 * **aarch64.** This machine has no aarch64 hardware and no `qemu-aarch64`.
   The model is checked against the Arm ARM's pseudocode, against the
-  `be/a64` simulator (an independent implementation), and against
+  `honkc/be/a64` simulator (an independent implementation), and against
   `llvm-mc`'s decoding of every encoding it accepts. The hardware check
   comes when a device or qemu is available.
 * **Lowering against `honki`, later.** For a random Honk program q and a
@@ -76,11 +81,11 @@ The statement: for every program the checker accepts, every machine tape
 and every machine outcome, there is a `honki` tape giving that outcome in
 `honki` (targets §5.1, §5.3; "unless a `sorry` or `fuzz` fact was false").
 
-* The proof goes per level, following the pipeline: AST to IR (`be/lower`),
-  IR to IR (`be/opt`), IR to VCode (isel), VCode to machine code (`be/ra`,
-  emit), and machine code under the model. Each level gets a simulation
+* The proof goes per level, following honkc's pipeline: AST to IR
+  (`honkc/be/lower`), IR to IR (`be/opt`), IR to VCode (isel), VCode to
+  machine code (`be/ra`, emit), and machine code under the model. Each level gets a simulation
   relation, and the levels compose.
-* The IR interpreter (`be/ir`) is the middle semantics. It already runs the
+* The IR interpreter (`honkc/be/ir`) is the middle semantics. It already runs the
   whole acceptance suite.
 * Translation validation comes first: a validator per compilation that is
   proved once, as `be/opt`'s validators and `be/ra`'s checker are today.
@@ -90,7 +95,10 @@ and every machine outcome, there is a `honki` tape giving that outcome in
 
 ## Layout
 
-* `x64/`: the x86-64 model; its decoder, its rules by group, and its
-  hardware fuzz harness.
-* `a64/`: the aarch64 model.
-* `tape.honk`: the shared tape, its witness search and its shrinking.
+* `machine/x64/`: the x86-64 model (namespace `x64m`); its decoder, its
+  rules by group, and its hardware fuzz harness.
+* `machine/a64/`: the aarch64 model (namespace `a64m`).
+* `machine/tape.honk`: the shared tape, its witness search and its
+  shrinking.
+
+Like `honki`, nothing here imports `honkc`; `honkc` may import these.
