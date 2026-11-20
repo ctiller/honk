@@ -1,6 +1,7 @@
 # Proposed acceptance cases: `use e;` and evaluated claims
 
-No case under `tests/` writes `use e;`, and neither compiler parsed it
+Spec: `docs/design/language/14.1-statements-and-expressions.md`,
+`docs/design/04-proofs-and-lean-kernel.md`. No case under `tests/` writes `use e;`, and neither compiler parsed it
 (both read `use [1, 0, 1];` as indexing `use`). Both now do (branch
 `proof-eval`). Proposed cases, each `program main` so honk0 runs it:
 
@@ -18,7 +19,7 @@ No case under `tests/` writes `use e;`, and neither compiler parsed it
    to terminate without an unhandled `Check`"): a `verified(proven)`
    claim whose witness makes a called function index out of range.
 5. `proofs`, ok, only if the floor gains closed-term evaluation (see
-   `proof-eval-beyond-floor.md`): the case 3 claim with `use [3, 4];`,
+   `docs/findings/proof-eval-beyond-floor.md`): the case 3 claim with `use [3, 4];`,
    and `verified(proven) proof q() fib(20) == 6765;`.
 
-honkc's own checks for these are `honkc/proof/testdata` (run.sh).
+honkc's own checks are `honkc/proof/testdata/run.sh`.

@@ -6,7 +6,9 @@ once `use e;` witnesses replace `exists` binders, only calls of
 executable functions. True within a step budget, with no unhandled
 `Check`, is `proven`.
 
-Spec text checked:
+Spec text checked (`docs/design/04-proofs-and-lean-kernel.md`,
+`docs/design/04.2-proof-automation.md`,
+`docs/design/05.2-demands-through-honki.md`):
 
 * proofs §4.1: "Executable `fn`s may be called in `proof` bodies and
   contracts with their `honki` semantics (targets §5.1) ... calls owe
@@ -24,10 +26,10 @@ Spec text checked:
 
 So a machine-model evidence file
 (`proof case_N() exists t: u64[], x64m::run(CODE, INIT, t, F) == OBSERVED
-by { use [...]; };`) is `proven` under honkc only through automation a
-compiler meeting just the floor need not have; there it stays
-unverified, and a `verified(proven)` one is rejected. honk0 erases the
-proof (tools §7.6) and accepts the file.
+by { use [...]; };`) is `proven` under honkc only by automation beyond the
+floor; a compiler with just the floor leaves it unverified, and rejects
+a `verified(proven)` one. honk0 erases the proof
+(tools §7.6).
 
 Question: should the floor include closed-term evaluation? If so, the
 spec would need: what "closed" is; the step budget (honkc: 2^28 loop
