@@ -12,7 +12,7 @@ implementation, measured by the acceptance suite. Inspiration: Cranelift
 checked, effect-lowered program (honkc core AST, as cg consumes it)
   -> be/lower:  AST -> IR                  (mirrors honkc/cg, per node kind)
   -> be/ir:     SSA IR, verified           (printer, interpreter for tests)
-  -> be/opt:    IR passes using facts: fold, dce, cse, licm (optional)
+  -> be/opt:    IR passes, each validated: fold, simplify, dce, mem2reg, cse, licm
   -> be/x64, be/a64: instruction selection -> VCode (virtual registers)
   -> be/ra:     register allocation (linear scan first) -> physical regs
   -> be/x64, be/a64: encoding -> Code (bytes + relocations + labels)
@@ -43,13 +43,34 @@ canonical: `honk0 run honkfmt/main.honk -- <file>`).
   (`proven`, `fuzz`, `sorry`); printed and parsed, checked by the verifier,
   and asserted at run time by the interpreter in its fact-check mode.
 * **`be/opt`**: passes between `be/lower` and selection, each declaring its
-  status (proved, validated, unverified; "Toward proving refinement"):
-  `fold` (validated: each rewrite re-checked against the fact it used)
-  removes the checks `be/lower` emits with the facts that close them;
-  `dce`, `cse`, `licm` are unverified. Hidden knobs until spec text exists
+  status (proved, validated, unverified; "Toward proving refinement").
+  All are validated per compilation: a validator compares the function
+  before the pass (a snapshot, `vsnap.honk`) with what the pass left, and
+  a failure fails the build. `fold` removes the checks `be/lower` emits
+  with the facts that close them, and decides an `icmp` its operands'
+  bounds (constants, trusted Range facts) decide (each rewrite re-checked
+  against the fact it used); `simplify` applies algebraic identities
+  (`x + 0`, `x * 1`, `x & -1`, `x | 0`, shifts by 0, double negation,
+  extends of constants), copies (same-type bitcasts) and drops dead or
+  single-valued block parameters (`vsimp.honk` derives each equality
+  again); `dce` (unreachable blocks, unused pure instructions, jump
+  chains; `vpass.honk` matches old blocks and instructions in order);
+  `mem2reg` turns stack slots whose address does not escape into block
+  parameters (pruned SSA; `vm2r.honk`: an independent dataflow over the
+  slots' fields checks each replaced load and each new parameter's
+  incoming values and facts); `cse` (re-checked from its witness pairs)
+  and `licm` (moved instructions pure and fact-free). Each validator has
+  a test that breaks its pass on purpose (`Config.break_pass`). Hidden
+  knobs until spec text exists
   (`docs/findings/optimization-levels-evidence.md`): `HONKC_OPT_TRUST=
   none|proven|all` (default proven), `HONKC_OPT_PASSES=verified|all`,
-  `HONKC_OPT=0`, `HONKC_FACT_CHECK=1` (driver: `stage_ir_opt.honk`).
+  `HONKC_OPT=0`, `HONKC_FACT_CHECK=1` (no be/opt; the interpreter asserts
+  trusted facts) or `=after` (be/opt, then the interpreter asserts every
+  trusted fact, the passes' own included), `HONKC_OPT_STATS=1` (what the
+  passes did), `HONKC_OPT_DUMP=1` (driver: `stage_ir_opt.honk`).
+  `be/lower` records Range facts on values read from storage of index
+  and refinement types (the driver hands it the refinements' bounds,
+  read from their predicates before erasure loses them).
 * **`be/x64`**, **`be/a64`**: an assembler layer first (encode one machine
   instruction into `Code`, labels and fixups, relocations), then
   instruction selection from IR to VCode and emission after allocation.
@@ -76,7 +97,8 @@ compiler's `run`); every check states its oracle.
 | entry | oracle |
 |---|---|
 | `be/ir/test.honk` | hand-worked `; run:` lines (facts asserted under `; check-facts:`), text round-trips |
-| `be/opt/test.honk` | hand-worked `.opt` goldens; `; run:` lines on the interpreter before and after |
+| `be/opt/test.honk` | hand-worked `.opt` goldens; `; run:` lines on the interpreter before and after (`; check-facts`: with every trusted fact asserted); `; break:` cases, each pass broken on purpose and its validator required to notice |
+| `HONKC_FACT_CHECK=after` over the suite (`--backend ir`) | the interpreter asserting every trusted fact after be/opt |
 | `be/x64/test.honk` | GNU objdump, hand-derived bytes, linked runs |
 | `be/x64/isel_test.honk` | IR interpreter vs native runs (cc-linked) |
 | `be/a64/test.honk` | Arm ARM fields, `llvm-mc-20` |

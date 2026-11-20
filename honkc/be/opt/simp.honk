@@ -1,0 +1,237 @@
+// Simplification (Validated, vsimp.honk): the cleanups promotion leaves
+// work for. An instruction an algebraic identity makes a copy of an
+// operand (x + 0, 0 + x, x - 0, x * 1, x & -1, x | 0, x ^ 0, a shift or
+// rotate by a multiple of the width, a double ineg or bnot) or a bitcast
+// to its operand's own type with no facts on its result (a copy) is
+// removed, its uses taking that operand; one an identity makes a
+// constant (x * 0, x & 0, a sextend, uextend or ireduce of a constant)
+// becomes that iconst. Then block parameters (not the entry's): one
+// nothing uses (but the calls passing it back to itself) is dropped with
+// its arguments, and so is one every call passes the same value (or
+// itself), its uses taking that value; in rounds, as one drop frees others.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.edit;
+import .util;
+import .fold;
+import .m2r_ssa;
+
+// The defining instruction of value v if an instruction of op defines
+// it, else -1.
+fn def_by(v: i64, op: ir::Op) -> i64 / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    return if d.def == ir::Def.Result && ir::Ir::insts()[d.at].op == op {
+        d.at
+    } else {
+        -1
+    };
+}
+
+// Bits of int type t.
+fn ty_bits(t: be::Ty) -> i64 {
+    return be::ty_size(t) * 8;
+}
+
+// k (sign-extended from its type) as type t's iconst immediate, read
+// unsigned (zero-extended) or signed.
+fn imm_at(k: i64, bits: i64, signed: bool) -> i64 {
+    if bits >= 64 {
+        return k;
+    }
+    let low = k & ((1 << bits) - 1);
+    return if signed && low >= 1 << (bits - 1) {
+        low - (1 << bits)
+    } else {
+        low
+    };
+}
+
+// What instruction i (operands resolved) equals by an identity: a value
+// (or -1), else a constant (the second result, when the third is true).
+// brk (a test of the validator) also takes x + 1 for x.
+fn identity(i: i64, brk: bool) -> i64, i64, bool / { ir::Ir } {
+    let x = ir::Ir::insts()[i];
+    if x.results.n != 1 || x.args.n == 0 || x.args.n > 2 {
+        return -1, 0, false;
+    }
+    let op = x.op;
+    let a = ir::at(x.args, 0);
+    let ka, ca = const_val(a);
+    if x.args.n == 1 {
+        if op == ir::Op.Ineg || op == ir::Op.Bnot {
+            let d = def_by(a, op);
+            if d >= 0 {
+                return ir::at(ir::Ir::insts()[d].args, 0), 0, false;
+            }
+        } else if op == ir::Op.Bitcast && ir::ty_of(a) == x.ty && ir::Ir::values()[ir::at(x.results, 0)].facts < 0 {
+            return a, 0, false;
+        } else if op == ir::Op.Sextend && ca {
+            return -1, ka, true;
+        } else if op == ir::Op.Uextend && ca {
+            return -1, imm_at(ka, ty_bits(ir::ty_of(a)), false), true;
+        } else if op == ir::Op.Ireduce && ca {
+            return -1, imm_at(ka, ty_bits(x.ty), true), true;
+        }
+        return -1, 0, false;
+    }
+    if x.ty == be::Ty.F32 || x.ty == be::Ty.F64 {
+        return -1, 0, false;
+    }
+    let b = ir::at(x.args, 1);
+    let kb, cb = const_val(b);
+    let zero = (cb && kb == 0) || (ca && ka == 0);
+    if op == ir::Op.Iadd || op == ir::Op.Bor || op == ir::Op.Bxor {
+        if cb && (kb == 0 || (brk && op == ir::Op.Iadd && kb == 1)) {
+            return a, 0, false;
+        } else if ca && ka == 0 {
+            return b, 0, false;
+        }
+    } else if op == ir::Op.Isub {
+        if cb && kb == 0 {
+            return a, 0, false;
+        }
+    } else if op == ir::Op.Imul || op == ir::Op.Band {
+        let one = if op == ir::Op.Imul {
+            1
+        } else {
+            -1
+        };
+        if zero {
+            return -1, 0, true;
+        } else if cb && kb == one {
+            return a, 0, false;
+        } else if ca && ka == one {
+            return b, 0, false;
+        }
+    } else if op == ir::Op.Ishl || op == ir::Op.Ushr || op == ir::Op.Sshr || op == ir::Op.Rotl || op == ir::Op.Rotr {
+        if cb && kb & (ty_bits(x.ty) - 1) == 0 {
+            return a, 0, false;
+        }
+    }
+    return -1, 0, false;
+}
+
+fn simp_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var sub: i64[>..<] = [];
+    sub.resize(fr.nvals, -1);
+    var brk = cfg.break_pass == PASS_SIMPLIFY;
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        var prev = -1;
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            let next = x.next;
+            for j in 0..x.args.n {
+                let p = x.args.first + j;
+                ir::Ir::lists()[p] = resolve(f, sub, ir::Ir::lists()[p]);
+            }
+            let v, kc, isk = identity(i, brk);
+            if v >= 0 {
+                if brk && x.op == ir::Op.Iadd {
+                    brk = false;
+                }
+                sub[ir::at(x.results, 0) - fr.vbase] = v;
+                unlink(i, prev);
+                st.simplified += 1;
+            } else {
+                if isk {
+                    ir::Ir::insts()[i].op = ir::Op.Iconst;
+                    ir::Ir::insts()[i].imm = kc;
+                    ir::Ir::insts()[i].args = ir::Run { first: x.args.first, n: 0 };
+                    ir::Ir::insts()[i].facts = -1;
+                    st.simplified += 1;
+                }
+                prev = i;
+            }
+            i = next;
+        }
+    }
+    apply_subst(f, sub);
+    simp_params(f, st);
+}
+
+// The block parameters' rounds (simp_func).
+fn simp_params(f: i64, st: Stats&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let entry = ir::at(fr.layout, 0);
+    var uses: i64[>..<] = [];
+    var sub: i64[>..<] = [];
+    var keep: bool[>..<] = [];
+    var dests: i64[>..<] = [];   // per block call of the layout's terminators: its target (local)
+    var ids: i64[>..<] = [];   // and its id
+    var cstart: i64[>..<] = [];
+    var citems: i64[>..<] = [];
+    var rounds = 0;
+    var changed = true;
+    while changed && rounds < 8 {
+        changed = false;
+        rounds += 1;
+        use_counts(f, uses);
+        sub.clear();
+        sub.resize(fr.nvals, -1);
+        dests.clear();
+        ids.clear();
+        cstart.clear();
+        citems.clear();
+        for k in 0..fr.layout.n {
+            let cs = ir::Ir::insts()[ir::Ir::blocks()[ir::at(fr.layout, k)].last].calls;
+            for q in cs.first..cs.first + cs.n {
+                dests.push(ir::Ir::calls()[q].dest - fr.bbase);
+                ids.push(q);
+            }
+        }
+        bucket_runs(dests, fr.nblocks, cstart, citems);
+        for k in 0..fr.layout.n {
+            let c = ir::at(fr.layout, k);
+            let ps = ir::Ir::blocks()[c].params;
+            if c == entry || ps.n == 0 {
+                continue;
+            }
+            keep.clear();
+            var drop = false;
+            for j in 0..ps.n {
+                let p = ir::at(ps, j);
+                // What the calls pass: p itself (selfn of them), else one value.
+                var selfn = 0;
+                var one = -1;
+                var many = false;
+                for e in cstart[c - fr.bbase]..cstart[c - fr.bbase + 1] {
+                    let a = ir::at(ir::Ir::calls()[ids[citems[e]]].args, j);
+                    if a == p {
+                        selfn += 1;
+                    } else if one < 0 {
+                        one = a;
+                    } else if a != one {
+                        many = true;
+                    }
+                }
+                let dead = uses[p - fr.vbase] == selfn;
+                let same = !many && one >= 0;
+                if dead || same {
+                    if !dead {
+                        // Its uses become one's (which a later drop must see).
+                        sub[p - fr.vbase] = one;
+                        uses[one - fr.vbase] += uses[p - fr.vbase];
+                    }
+                    keep.push(false);
+                    drop = true;
+                    st.dropped += 1;
+                } else {
+                    keep.push(true);
+                }
+            }
+            if drop {
+                ir::drop_params(f, c, keep);
+                changed = true;
+            }
+        }
+        if changed {
+            apply_subst(f, sub);
+        }
+    }
+}
