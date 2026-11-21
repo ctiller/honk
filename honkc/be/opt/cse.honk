@@ -1,11 +1,15 @@
 // Common subexpressions (Unverified). Over the dominator tree, a pure
 // instruction equal to a dominating one (same opcode, type, immediates,
-// operands) takes its results; constants and addresses are left to
-// selection, which rematerializes them (licm.honk's rematerial). Within
+// operands; two iconsts of one type and value count as one operand)
+// takes its results; constants and addresses are left to selection,
+// which rematerializes them (licm.honk's rematerial). Within
 // a block, a load equal to an earlier load, and a call of a ReadOnly
 // function (a fact cfg trusts) equal to an earlier one, take its results
 // while no store and no call that may write memory comes between;
-// ReadOnly calls do not end that.
+// ReadOnly calls do not end that. A block whose one predecessor edge
+// comes from its parent in the dominator tree starts with what is
+// available at the end of that parent (a chain of such blocks is one
+// straight path).
 namespace beopt;
 import demand.be_ir;
 import demand.be_opt;
@@ -20,19 +24,49 @@ let BUCKETS: i64 = 1024;
 // A table entry: an instruction, the bucket's previous head.
 struct Ent { inst: i64, prev: i64 }
 
+// Value v's iconst immediate when an iconst defines it, and whether one does.
+fn iconst_of(v: i64) -> i64, bool / { ir::Ir } {
+    let x = ir::Ir::values()[v];
+    if x.def != ir::Def.Result {
+        return 0, false;
+    }
+    let d = ir::Ir::insts()[x.at];
+    return d.imm, d.op == ir::Op.Iconst;
+}
+
+// Whether operands a and b are one value, or iconsts of one type and
+// value. brk (a test of the validator, Config.break_pass) also takes
+// iconsts of one type and different values for one.
+fn same_arg(a: i64, b: i64, brk: bool) -> bool / { ir::Ir } {
+    if a == b {
+        return true;
+    }
+    let ka, ca = iconst_of(a);
+    let kb, cb = iconst_of(b);
+    return ca && cb && (ka == kb || brk) && ir::ty_of(a) == ir::ty_of(b);
+}
+
 fn key_hash(i: i64) -> i64 / { ir::Ir } {
     let x = ir::Ir::insts()[i];
     var h: u64 = hash_mix(ir::op_name(x.op).len as! u64 + 31 * (x.size as! u64));
     h = hash_combine(h, hash_mix(x.imm as! u64));
     h = hash_combine(h, hash_mix(x.ref as! u64));
     for j in 0..x.args.n {
-        h = hash_combine(h, hash_mix(ir::at(x.args, j) as! u64));
+        // An iconst operand hashes as any iconst (same_arg decides).
+        let a = ir::at(x.args, j);
+        let k, c = iconst_of(a);
+        h = hash_combine(h, if c {
+            0x5bd1e995
+        } else {
+            hash_mix(a as! u64)
+        });
     }
     return (h % (BUCKETS as! u64)) as! i64;
 }
 
-// Whether instructions i and j compute the same thing from the same operands.
-fn same(i: i64, j: i64) -> bool / { ir::Ir } {
+// Whether instructions i and j compute the same thing from the same
+// operands (brk: same_arg's).
+fn same(i: i64, j: i64, brk: bool) -> bool / { ir::Ir } {
     let a = ir::Ir::insts()[i];
     let b = ir::Ir::insts()[j];
     if a.op != b.op || a.ty != b.ty || a.cc != b.cc || a.size != b.size || a.signed != b.signed
@@ -40,7 +74,7 @@ fn same(i: i64, j: i64) -> bool / { ir::Ir } {
         return false;
     }
     for k in 0..a.args.n {
-        if ir::at(a.args, k) != ir::at(b.args, k) {
+        if !same_arg(ir::at(a.args, k), ir::at(b.args, k), brk) {
             return false;
         }
     }
@@ -113,6 +147,20 @@ fn cse_func(f: i64, cfg: Config, st: Stats&, wit: i64[>..<]&) / { ir::Ir } {
     stack.push(order[0] - fr.bbase);
     var marks: i64[>..<] = [];
     var avail: i64[>..<] = [];   // loads and ReadOnly calls usable in the current block
+    // Per block (local), what was available at its end: ends[estart[l]..estart[l] + elen[l]].
+    var npred: i64[>..<] = [];
+    npred.resize(fr.nblocks, 0);
+    for b in order {
+        let cs = ir::Ir::insts()[ir::Ir::blocks()[b].last].calls;
+        for q in cs.first..cs.first + cs.n {
+            npred[ir::Ir::calls()[q].dest - fr.bbase] += 1;
+        }
+    }
+    var ends: i64[>..<] = [];
+    var estart: i64[>..<] = [];
+    estart.resize(fr.nblocks, 0);
+    var elen: i64[>..<] = [];
+    elen.resize(fr.nblocks, 0);
     while stack.len > 0 {
         let l = stack.pop();
         if l < 0 {
@@ -129,6 +177,12 @@ fn cse_func(f: i64, cfg: Config, st: Stats&, wit: i64[>..<]&) / { ir::Ir } {
             stack.push(kids[k]);
         }
         avail.clear();
+        if npred[l] == 1 && idom[l] != l {
+            let pl = idom[l];
+            for q in estart[pl]..estart[pl] + elen[pl] {
+                avail.push(ends[q]);
+            }
+        }
         let b = l + fr.bbase;
         var prev = -1;
         var i = ir::Ir::blocks()[b].first;
@@ -144,7 +198,7 @@ fn cse_func(f: i64, cfg: Config, st: Stats&, wit: i64[>..<]&) / { ir::Ir } {
                 let h = key_hash(i);
                 var e = heads[h];
                 while e >= 0 {
-                    if same(ents[e].inst, i) {
+                    if same(ents[e].inst, i, cfg.break_pass == PASS_CSE) {
                         take_results(f, sub, i, prev, ents[e].inst, wit);
                         gone = true;
                         st.cse += 1;
@@ -158,7 +212,7 @@ fn cse_func(f: i64, cfg: Config, st: Stats&, wit: i64[>..<]&) / { ir::Ir } {
                 }
             } else if x.op == ir::Op.Load || (x.op == ir::Op.Call && x.results.n > 0 && !call_writes(cfg, i)) {
                 for a in avail {
-                    if same(a, i) {
+                    if same(a, i, false) {
                         take_results(f, sub, i, prev, a, wit);
                         gone = true;
                         st.cse += 1;
@@ -180,6 +234,9 @@ fn cse_func(f: i64, cfg: Config, st: Stats&, wit: i64[>..<]&) / { ir::Ir } {
             }
             i = next;
         }
+        estart[l] = ends.len;
+        elen[l] = avail.len;
+        ends.append(avail);
     }
     apply_subst(f, sub);
 }

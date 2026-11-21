@@ -1,0 +1,337 @@
+// The inliner's validator (inline.honk; per compilation). From the
+// function as it was (a Snap), the witness (each inlined call and the
+// block it was in) and the callees as they are, it checks that
+//   * every old block and instruction but the inlined calls is in place
+//     with its operands, in its old order, an old block's instructions
+//     after an inlined call in the continuation that follows;
+//   * at each inlined call `rs = call %g(as)` the block ends in a new
+//     `jump E(as)`, and the layout holds right after it one block per
+//     block of g, in g's layout order (E the first), then the
+//     continuation, whose parameters are rs;
+//   * each such block is g's under one renaming: parameters of the same
+//     types and facts, instructions of the same opcodes, types,
+//     immediates, references (a stack_addr's slot a new one of g's
+//     slot's size and alignment, one per g slot) and facts, operands and
+//     block calls renamed, and g's `return xs` a jump to the
+//     continuation passing xs renamed;
+//   * nothing else is placed.
+// Returns how many checks fail.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import .util;
+import .vsnap;
+import .vpass;
+import .thread;
+
+// Whether fact lists a and b hold the same facts in the same order.
+fn same_facts(a: i64, b: i64) -> bool / { ir::Ir } {
+    var x = a;
+    var y = b;
+    while x >= 0 && y >= 0 {
+        let fx = ir::Ir::facts()[x];
+        let fy = ir::Ir::facts()[y];
+        if fx.kind != fy.kind || fx.tier != fy.tier || fx.a != fy.a || fx.b != fy.b {
+            return false;
+        }
+        x = fx.next;
+        y = fy.next;
+    }
+    return x < 0 && y < 0;
+}
+
+fn inline_check(f: i64, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var bad = 0;
+    var keys: i64[>..] = [];
+    var vals: i64[>..] = [];
+    let nplaced = placed_now(f, keys, vals);
+    if wit.len == 0 {
+        // Nothing inlined: the function is as it was.
+        return if same_layout(f, s) {
+            0
+        } else {
+            1
+        };
+    }
+    if wit.len < 2 {
+        return 1;
+    }
+    let ob = wit[0];
+    let os = wit[1];
+    var site: bool[>..<] = [];
+    site.resize(s.insts.len, false);
+    for q in 1..wit.len / 2 {
+        let k = hm_get(s.hkeys, s.hvals, wit[2 * q]);
+        if k < 0 || s.recs[k].op != ir::Op.Call || hm_get(keys, vals, wit[2 * q]) >= 0 {
+            return bad + 1;
+        }
+        site[k] = true;
+    }
+    // Layout positions now.
+    var lpos: i64[>..<] = [];
+    lpos.resize(fr.nblocks, -1);
+    for k in 0..fr.layout.n {
+        lpos[ir::at(fr.layout, k) - fr.bbase] = k;
+    }
+    var seen = 0;
+    var blocks = 0;
+    var slot_used: bool[>..<] = [];
+    slot_used.resize(fr.nslots, false);
+    var last_pos = -1;
+    for p in 0..s.blocks.len {
+        var cur = s.blocks[p] - ob + fr.bbase;
+        if lpos[cur - fr.bbase] <= last_pos || !params_now(f, s, p, cur) {
+            bad += 1;
+        }
+        blocks += 1;
+        var i = ir::Ir::blocks()[cur].first;
+        for q in s.bstart[p]..s.bstart[p + 1] {
+            if site[q] {
+                // cur ends here, in a new jump to the copies.
+                if i < 0 || hm_get(s.hkeys, s.hvals, i) >= 0 || ir::Ir::insts()[i].next >= 0 || ir::Ir::blocks()[cur].last != i {
+                    return bad + 1;
+                }
+                let c, nb = copy_ok(f, s, q, cur, i, lpos, slot_used);
+                if c < 0 {
+                    return bad + 1;
+                }
+                blocks += nb + 1;
+                cur = c;
+                i = ir::Ir::blocks()[c].first;
+                continue;
+            }
+            if i != s.insts[q] {
+                return bad + 1;
+            }
+            let x = ir::Ir::insts()[i];
+            let old = s.recs[q];
+            let r = if x.op == ir::Op.StackAddr {
+                x.ref - fr.sbase + os
+            } else {
+                x.ref
+            };
+            if x.op != old.op || x.ty != old.ty || x.imm != old.imm || r != old.ref || x.size != old.size || !same_local_ops(f, s, q, ob) {
+                bad += 1;
+            }
+            seen += 1;
+            i = x.next;
+        }
+        if i >= 0 {
+            bad += 1;
+        }
+        last_pos = lpos[cur - fr.bbase];
+    }
+    if blocks != fr.layout.n {
+        bad += 1;
+    }
+    return bad;
+}
+
+// Whether old block p's parameters are block b's now.
+fn params_now(f: i64, s: Snap&, p: i64, b: i64) -> bool / { ir::Ir } {
+    let ps = ir::Ir::blocks()[b].params;
+    if ps.n != s.pstart[p + 1] - s.pstart[p] {
+        return false;
+    }
+    for j in 0..ps.n {
+        if ir::at(ps, j) - ir::Ir::funcs()[f].vbase != s.params[s.pstart[p] + j] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether old instruction q's operands and block calls (targets by
+// local number: old base ob) are what it has now.
+fn same_local_ops(f: i64, s: Snap&, q: i64, ob: i64) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let x = ir::Ir::insts()[s.insts[q]];
+    if x.args.n != s.recs[q].args.n || x.calls.n != s.cstart[q + 1] - s.cstart[q] {
+        return false;
+    }
+    var o = s.ostart[q];
+    for j in 0..x.args.n {
+        if ir::at(x.args, j) - fr.vbase != s.ops[o] {
+            return false;
+        }
+        o += 1;
+    }
+    for c in 0..x.calls.n {
+        let bc = ir::Ir::calls()[x.calls.first + c];
+        let e = s.cstart[q] + c;
+        if bc.dest - fr.bbase != s.cdest[e] - ob || bc.args.n != s.cn[e] {
+            return false;
+        }
+        for j in 0..bc.args.n {
+            if ir::at(bc.args, j) - fr.vbase != s.ops[o] {
+                return false;
+            }
+            o += 1;
+        }
+    }
+    return true;
+}
+
+// Old call q (inlined), its block cur now ending in jump j: checks the
+// copies and continuation after cur in the layout; returns the
+// continuation and the number of copies, or -1.
+fn copy_ok(f: i64, s: Snap&, q: i64, cur: i64, j: i64, lpos: const i64[:], slot_used: bool[>..<]&) -> i64, i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let vb = fr.vbase;
+    let g = s.recs[q].ref;
+    let gr = ir::Ir::funcs()[g];
+    let ng = gr.layout.n;
+    let at = lpos[cur - fr.bbase];
+    let jx = ir::Ir::insts()[j];
+    if g == f || !gr.has_body || at + ng + 1 > fr.layout.n - 1 || jx.op != ir::Op.Jump || jx.calls.n != 1 {
+        return -1, 0;
+    }
+    let c = ir::at(fr.layout, at + ng + 1);
+    // The jump: to the entry's copy, the call's arguments.
+    let bc = ir::Ir::calls()[jx.calls.first];
+    let nargs = s.recs[q].args.n;
+    if bc.dest != ir::at(fr.layout, at + 1) || bc.args.n != nargs {
+        return -1, 0;
+    }
+    for k in 0..nargs {
+        if ir::at(bc.args, k) - vb != s.ops[s.ostart[q] + k] {
+            return -1, 0;
+        }
+    }
+    // The continuation's parameters: the call's results.
+    let cps = ir::Ir::blocks()[c].params;
+    if cps.n != s.rstart[q + 1] - s.rstart[q] {
+        return -1, 0;
+    }
+    for k in 0..cps.n {
+        if ir::at(cps, k) - vb != s.res[s.rstart[q] + k] {
+            return -1, 0;
+        }
+    }
+    // The renaming, by g's local numbers: values, blocks, slots.
+    var vmap: i64[>..<] = [];
+    vmap.resize(gr.nvals, -1);
+    var smap: i64[>..<] = [];
+    smap.resize(gr.nslots, -1);
+    for k in 0..ng {
+        let gb = ir::at(gr.layout, k);
+        let nb = ir::at(fr.layout, at + 1 + k);
+        let gp = ir::Ir::blocks()[gb].params;
+        let np = ir::Ir::blocks()[nb].params;
+        if gp.n != np.n {
+            return -1, 0;
+        }
+        for t in 0..gp.n {
+            let a = ir::at(gp, t);
+            let b = ir::at(np, t);
+            if ir::ty_of(a) != ir::ty_of(b) || !same_facts(ir::Ir::values()[a].facts, ir::Ir::values()[b].facts) || b - vb < s.nvals {
+                return -1, 0;
+            }
+            vmap[a - gr.vbase] = b;
+        }
+        var gi = ir::Ir::blocks()[gb].first;
+        var ni = ir::Ir::blocks()[nb].first;
+        while gi >= 0 && ni >= 0 {
+            let x = ir::Ir::insts()[gi];
+            let y = ir::Ir::insts()[ni];
+            let ret = x.op == ir::Op.Return;
+            if (if ret {
+                y.op != ir::Op.Jump
+            } else {
+                y.op != x.op
+            }) || y.ty != x.ty || y.cc != x.cc || y.size != x.size || y.signed != x.signed || y.imm != x.imm
+                || x.results.n != y.results.n || !same_facts(x.facts, y.facts) {
+                return -1, 0;
+            }
+            if x.op == ir::Op.StackAddr {
+                let gs = x.ref - gr.sbase;
+                let ns = y.ref - fr.sbase;
+                if ns < s.slots.len || ns >= fr.nslots || slot_used[ns] && smap[gs] != y.ref
+                    || ir::Ir::slots()[x.ref].size != ir::Ir::slots()[y.ref].size || ir::Ir::slots()[x.ref].align != ir::Ir::slots()[y.ref].align
+                    || (smap[gs] >= 0 && smap[gs] != y.ref) {
+                    return -1, 0;
+                }
+                smap[gs] = y.ref;
+                slot_used[ns] = true;
+            } else if y.ref != x.ref {
+                return -1, 0;
+            }
+            for t in 0..x.results.n {
+                let a = ir::at(x.results, t);
+                let b = ir::at(y.results, t);
+                if ir::ty_of(a) != ir::ty_of(b) || !same_facts(ir::Ir::values()[a].facts, ir::Ir::values()[b].facts) || b - vb < s.nvals {
+                    return -1, 0;
+                }
+                vmap[a - gr.vbase] = b;
+            }
+            gi = x.next;
+            ni = y.next;
+        }
+        if gi >= 0 || ni >= 0 || ir::Ir::blocks()[nb].placed == false {
+            return -1, 0;
+        }
+    }
+    // Operands and block calls, renamed.
+    for k in 0..ng {
+        let gb = ir::at(gr.layout, k);
+        let nb = ir::at(fr.layout, at + 1 + k);
+        var gi = ir::Ir::blocks()[gb].first;
+        var ni = ir::Ir::blocks()[nb].first;
+        while gi >= 0 {
+            let x = ir::Ir::insts()[gi];
+            let y = ir::Ir::insts()[ni];
+            if x.op == ir::Op.Return {
+                if y.args.n != 0 || y.calls.n != 1 || !renamed_call(x.args, ir::Ir::calls()[y.calls.first], c, gr.vbase, vmap) {
+                    return -1, 0;
+                }
+            } else {
+                if x.args.n != y.args.n || x.calls.n != y.calls.n {
+                    return -1, 0;
+                }
+                for t in 0..x.args.n {
+                    let gv = ir::at(x.args, t) - gr.vbase;
+                    if gv < 0 || gv >= vmap.len || vmap[gv] < 0 || ir::at(y.args, t) != vmap[gv] {
+                        return -1, 0;
+                    }
+                }
+                for e in 0..x.calls.n {
+                    let gc = ir::Ir::calls()[x.calls.first + e];
+                    let d = lpos_of_copy(gr, gc.dest);
+                    if d < 0 || !renamed_call(gc.args, ir::Ir::calls()[y.calls.first + e], ir::at(fr.layout, at + 1 + d), gr.vbase, vmap) {
+                        return -1, 0;
+                    }
+                }
+            }
+            gi = x.next;
+            ni = y.next;
+        }
+    }
+    return c, ng;
+}
+
+// g block gb's position in g's layout, or -1.
+fn lpos_of_copy(gr: ir::Func, gb: i64) -> i64 / { ir::Ir } {
+    for k in 0..gr.layout.n {
+        if ir::at(gr.layout, k) == gb {
+            return k;
+        }
+    }
+    return -1;
+}
+
+// Whether block call bc goes to dest passing g's values xs renamed.
+fn renamed_call(xs: ir::Run, bc: ir::BlockCall, dest: i64, gvb: i64, vmap: const i64[:]) -> bool / { ir::Ir } {
+    if bc.dest != dest || bc.args.n != xs.n {
+        return false;
+    }
+    for t in 0..xs.n {
+        let gv = ir::at(xs, t) - gvb;
+        if gv < 0 || gv >= vmap.len || vmap[gv] < 0 || ir::at(bc.args, t) != vmap[gv] {
+            return false;
+        }
+    }
+    return true;
+}

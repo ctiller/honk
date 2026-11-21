@@ -154,6 +154,69 @@ fn dce_check(f: i64, cfg: Config, s: Snap&) -> i64 / { ir::Ir } {
     return bad + check_ops(f, s, keys, vals, none, m);
 }
 
+// Per old block position, the position of its one predecessor edge's
+// block, or -1 (none, or more than one edge).
+fn snap_single_preds(f: i64, s: const Snap&, spred: i64[>..<]&) / { ir::Ir } {
+    let bb = ir::Ir::funcs()[f].bbase;
+    spred.resize(s.blocks.len, -1);
+    var n: i64[>..<] = [];
+    n.resize(s.blocks.len, 0);
+    for p in 0..s.blocks.len {
+        let t = s.bstart[p + 1] - 1;
+        if t < s.bstart[p] {
+            continue;
+        }
+        for c in s.cstart[t]..s.cstart[t + 1] {
+            let x = s.pos[s.cdest[c] - bb];
+            if x >= 0 {
+                n[x] += 1;
+                spred[x] = p;
+            }
+        }
+    }
+    for p in 0..s.blocks.len {
+        if n[p] != 1 {
+            spred[p] = -1;
+        }
+    }
+}
+
+// Whether block position bi is reached from bj along single-predecessor
+// edges only (a straight path).
+fn path_from(s: const Snap&, spred: const i64[:], bj: i64, bi: i64) -> bool {
+    var p = bi;
+    var n = 0;
+    while p >= 0 && p != bj && n <= s.blocks.len {
+        p = spred[p];
+        n += 1;
+    }
+    return p == bj;
+}
+
+// Per old local value, the snapshot instruction defining it, or -1.
+fn snap_defs(s: const Snap&, defk: i64[>..<]&) {
+    defk.resize(s.nvals, -1);
+    for k in 0..s.insts.len {
+        for r in s.rstart[k]..s.rstart[k + 1] {
+            defk[s.res[r]] = k;
+        }
+    }
+}
+
+// Whether old locals a and b are one value, or old iconsts of one type
+// and immediate (cse's operand equality, derived from the snapshot).
+fn same_old_arg(s: const Snap&, defk: const i64[:], a: i64, b: i64) -> bool {
+    if a == b {
+        return true;
+    }
+    if a < 0 || b < 0 || a >= defk.len || b >= defk.len || defk[a] < 0 || defk[b] < 0 {
+        return false;
+    }
+    let x = s.recs[defk[a]];
+    let y = s.recs[defk[b]];
+    return x.op == ir::Op.Iconst && y.op == ir::Op.Iconst && x.ty == y.ty && x.imm == y.imm;
+}
+
 fn cse_check(f: i64, cfg: Config, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
     let fr = ir::Ir::funcs()[f];
     if !same_layout(f, s) {
@@ -192,6 +255,10 @@ fn cse_check(f: i64, cfg: Config, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir
     }
     var none: bool[>..] = [];
     bad += check_ops(f, s, keys, vals, none, m);
+    var defk: i64[>..<] = [];
+    snap_defs(s, defk);
+    var spred: i64[>..<] = [];
+    snap_single_preds(f, s, spred);
     for q in 0..wit.len / 2 {
         let ki = hm_get(s.hkeys, s.hvals, wit[2 * q]);
         let kj = hm_get(s.hkeys, s.hvals, wit[2 * q + 1]);
@@ -200,7 +267,7 @@ fn cse_check(f: i64, cfg: Config, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir
         var ok = a.op == b.op && a.ty == b.ty && a.cc == b.cc && a.size == b.size && a.signed == b.signed && a.imm == b.imm && a.ref == b.ref
             && a.args.n == b.args.n && a.calls.n == 0 && b.calls.n == 0;
         for t in 0..a.args.n {
-            if ok && claimed(m, s.ops[s.ostart[ki] + t]) != claimed(m, s.ops[s.ostart[kj] + t]) {
+            if ok && !same_old_arg(s, defk, claimed(m, s.ops[s.ostart[ki] + t]), claimed(m, s.ops[s.ostart[kj] + t])) {
                 ok = false;
             }
         }
@@ -215,15 +282,34 @@ fn cse_check(f: i64, cfg: Config, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir
                 bad += 1;
             }
         } else if a.op == ir::Op.Load || (a.op == ir::Op.Call && !call_writes(cfg, wit[2 * q + 1])) {
-            if bi != bj || kj >= ki {
+            if (bi == bj && kj >= ki) || (bi != bj && !path_from(s, spred, bj, bi)) {
                 bad += 1;
             } else {
-                for k in kj + 1..ki {
-                    let op = s.recs[k].op;
-                    if op == ir::Op.Store || ((op == ir::Op.Call || op == ir::Op.CallIndirect) && call_writes(cfg, s.insts[k])) {
-                        bad += 1;
+                // No write between: on the straight path from kj to ki.
+                var from = kj + 1;
+                var to = ki;
+                if bi != bj {
+                    from = s.bstart[bi];
+                }
+                var p = bi;
+                loop {
+                    for k in from..to {
+                        let op = s.recs[k].op;
+                        if op == ir::Op.Store || ((op == ir::Op.Call || op == ir::Op.CallIndirect) && call_writes(cfg, s.insts[k])) {
+                            bad += 1;
+                            break;
+                        }
+                    }
+                    if p == bj {
                         break;
                     }
+                    p = spred[p];
+                    to = s.bstart[p + 1];
+                    from = if p == bj {
+                        kj + 1
+                    } else {
+                        s.bstart[p]
+                    };
                 }
             }
         } else {

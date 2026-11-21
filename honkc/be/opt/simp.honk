@@ -11,6 +11,9 @@
 // nothing uses (but the calls passing it back to itself) is dropped with
 // its arguments, and so is one every call passes the same value (or
 // itself), its uses taking that value; in rounds, as one drop frees others.
+// Last, values in dead cycles (dead_cycles): a parameter whose uses only
+// feed itself back through pure instructions (a loop counter nothing
+// reads) goes, and those instructions with it.
 namespace beopt;
 import demand.be_ir;
 import demand.be_opt;
@@ -188,6 +191,129 @@ fn simp_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
     }
     apply_subst(f, sub);
     simp_params(f, st);
+    dead_cycles(f, st, cfg.break_pass == PASS_SIMPLIFY);
+}
+
+// Live values: the operands of the instructions that are not pure_op
+// (stores, calls, loads, trapping ones, terminators' own operands), and
+// from each live value what defines it reads: a pure instruction's
+// operands, a parameter's arguments in every call of its block. When a
+// parameter (not the entry's) is not live, the non-live parameters are
+// dropped with their arguments and the pure instructions with no live
+// result are removed: nothing left reads what goes (vsimp.honk checks
+// each removed value is unused and each removed instruction pure). brk
+// (a test of the validator, Config.break_pass) does not follow a live
+// parameter to its arguments.
+fn dead_cycles(f: i64, st: Stats&, brk: bool) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let vb = fr.vbase;
+    let entry = ir::at(fr.layout, 0);
+    var live: bool[>..<] = [];
+    live.resize(fr.nvals, false);
+    var work: i64[>..<] = [];
+    // The block calls by target: (dests, ids) bucketed.
+    var dests: i64[>..<] = [];
+    var ids: i64[>..<] = [];
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if !pure_op(x.op) {
+                for j in 0..x.args.n {
+                    mark_live(ir::at(x.args, j) - vb, live, work);
+                }
+            }
+            for q in x.calls.first..x.calls.first + x.calls.n {
+                dests.push(ir::Ir::calls()[q].dest - fr.bbase);
+                ids.push(q);
+            }
+            i = x.next;
+        }
+    }
+    let eps = ir::Ir::blocks()[entry].params;
+    for j in 0..eps.n {
+        mark_live(ir::at(eps, j) - vb, live, work);
+    }
+    var cstart: i64[>..<] = [];
+    var citems: i64[>..<] = [];
+    bucket_runs(dests, fr.nblocks, cstart, citems);
+    while work.len > 0 {
+        let v = work.pop() + vb;
+        let d = ir::Ir::values()[v];
+        if d.def == ir::Def.Result {
+            let x = ir::Ir::insts()[d.at];
+            if pure_op(x.op) {
+                for j in 0..x.args.n {
+                    mark_live(ir::at(x.args, j) - vb, live, work);
+                }
+            }
+        } else if d.def == ir::Def.Param && !brk {
+            let l = d.at - fr.bbase;
+            for e in cstart[l]..cstart[l + 1] {
+                mark_live(ir::at(ir::Ir::calls()[ids[citems[e]]].args, d.idx) - vb, live, work);
+            }
+        }
+    }
+    // Any dead parameter?
+    var any = false;
+    for k in 1..fr.layout.n {
+        let ps = ir::Ir::blocks()[ir::at(fr.layout, k)].params;
+        for j in 0..ps.n {
+            if !live[ir::at(ps, j) - vb] {
+                any = true;
+            }
+        }
+    }
+    if !any && !brk {
+        return;
+    }
+    var keep: bool[>..<] = [];
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        var prev = -1;
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            let next = x.next;
+            var dead = pure_op(x.op) && x.results.n > 0;
+            for j in 0..x.results.n {
+                if live[ir::at(x.results, j) - vb] {
+                    dead = false;
+                }
+            }
+            if dead {
+                unlink(i, prev);
+                st.simplified += 1;
+            } else {
+                prev = i;
+            }
+            i = next;
+        }
+        let ps = ir::Ir::blocks()[b].params;
+        if k == 0 || ps.n == 0 {
+            continue;
+        }
+        keep.clear();
+        var drop = false;
+        for j in 0..ps.n {
+            let l = live[ir::at(ps, j) - vb];
+            keep.push(l);
+            if !l {
+                drop = true;
+                st.dropped += 1;
+            }
+        }
+        if drop {
+            ir::drop_params(f, b, keep);
+        }
+    }
+}
+
+fn mark_live(v: i64, live: bool[>..<]&, work: i64[>..<]&) {
+    if !live[v] {
+        live[v] = true;
+        work.push(v);
+    }
 }
 
 // The block parameters' rounds (simp_func).
