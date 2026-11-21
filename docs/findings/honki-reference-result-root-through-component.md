@@ -1,31 +1,30 @@
-# honki misjudges a recursive call's result root when its base case calls a function
+# honki leaves a link undefined in a block whose captured local has no recorded owner
 
-`docs/design/language/09.2-roots-and-depth-check.md`: a reference result
-is rooted in what its arguments name. `honkc` accepts:
+`docs/design/language/03.9-relative-references.md`, §9.2: a link in a
+`slot_pool` builder block points within its pool. `honki check` stops
+at 43:43 of `tests/optimizer/basecase_captures.honk` ("honki does not
+define this yet: a relative reference whose location's root honki does
+not judge yet"), as on these, each of which `honkc check` accepts
+(`struct Node { depth: i64, left: Node&<u32>?, right: Node&<u32>? }`):
 
-```honk
-import slot_pool;
-struct Node { depth: i64, left: Node&<u32>?, right: Node&<u32>? }
-fn leafg<T, {F}>(p: slot_pool<T>&) -> T& { return p.items.push(F()); }
-fn build(p: slot_pool<Node>&, depth: i64) -> Node& {
-    if depth == 1 { return leafg(p) { Node { 1, null, null } }; }
-    let l .= build(p, depth - 1);
-    return p.items.push(Node { depth, l, null });
-}
-program main(args: const u8[:][:]) / {} { var pool = slot_pool<Node> {}; let n .= build(pool, 3); }
-```
+* in `main`, `var pool = slot_pool<Node> {};`, `let l .=
+  pool.alloc_with() { Node { 1, null, null } };` then `let n .=
+  pool.alloc_with() { Node { 2, l, null } };` (at `l`);
+* in `fn build(p: slot_pool<Node>&, depth: i64) -> Node&`, `let l .=
+  p.items.push(Node { depth, null, null });` then `return
+  p.alloc_with() { Node { depth, l, null } };`; `l` a parameter instead
+  is accepted.
 
-`honki check` reports the link `l` as `honki does not define this yet`
-at 7:39. With line 3 a non-generic `fn leafn(p: slot_pool<Node>&) ->
-Node& { return p.items.push(Node { 1, null, null }); }` and line 5
-`return leafn(p);`, it rejects at 7:39 ("this reference is rooted at
-p"), which `honkc` accepts. With `p.items.push(...)` in the base case it
-accepts. In a debugging build of the generic shape, the read of
-`build`'s own summary (`honki/check/retroots.honk`, `rs_terms_for`)
-while it is checked found no terms from the generic call's return, and
-the failure then stands (`check_settled` skips the failing body).
-`tests/optimizer/basecase_captures.honk` (`build`, line 43, whose base
-case calls `p.alloc_with()`) is undefined the same way.
+A debugging build shows, for the first, `l` rooted nowhere: the call
+reads `alloc_with`'s instance summary before that instance is checked,
+and the round fails at the link first, so no round checks it
+(`honki/check/retroots.honk` `check_settled` skips the failing body);
+for the second, `honki/check/compown.honk` `exact_owner` refuses `p`, a
+parameter's scope being mutable (`p .= q;` in a body runs), so `l`
+records no owner for `relresult.honk` `upval_term`. In the case,
+`let l .= build(p, depth - 1);` (base case `p.alloc_with()`) is rooted
+nowhere alike.
 
-Fix: root `l` at `p`'s component as the base case's callee gives it,
-both while `build`'s own summary is incomplete and through a call.
+Candidate fixes: check an instance whose summary a call reads first, as
+`infer_result` checks a pending result; take a reference parameter its
+function never rebinds as an exact owner.

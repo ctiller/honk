@@ -23,7 +23,13 @@ and a nested `get` whose untraced return leaves `mine` (`for x in arr {
 return x; }`, `arr` holding `mine[..]`, or `return { let y = mine[..]; y
 };`) returned by `walk`. A nested function returning `mine[..]` called
 where `mine` is declared is rooted at `mine` (fixed, with
-`tests/errors_tc/nested_result_captured_return.honk`).
+`tests/errors_tc/nested_result_captured_return.honk`). With `var buf:
+i64[>..] = [1, 2];` in `main`, each `fn first() -> i64&` here, called in
+a sibling `fn mid()` that clears `buf` while the result is used, is
+accepted, and rejected called in `main`: `let t .= buf[0]; return t;`,
+`return pick(buf);` (`pick` returning `xs[0]`), `return if c { buf[0] } else { buf[1] };`, and
+`return buf[0];` rebound by `r .= first()` or given as
+`use2(first(), clr())` (`clr` clearing `buf`).
 
 Fix: root a captured variable where its declaring function holds it, at
 the depth of the call that reaches the nested function or block, and read

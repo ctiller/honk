@@ -21,7 +21,10 @@ program main(args: const u8[:][:]) / { Stdio, Foreign } {
 import os;
 ```
 
-`each(h, F)` stores a view of `t` in `hs`, which outlives `t`.
+`each(h, F)` stores a view of `t` in `hs`, which outlives `t`. One
+level is enough: `each(hs) { h => h.push(H { s: t[..] }); };` in place
+of the call of `both` is accepted too, while `hs.push(H { s: t[..] });`
+there is rejected at 8:24 with the message the case expects.
 `tests/errors_tc/spec_depth_init_block.honk` writes the same in a global
 initializer and expects "storing a reference rooted at t, which does
 not outlive the destination"; honki stops at 25:39 with "honki does not
