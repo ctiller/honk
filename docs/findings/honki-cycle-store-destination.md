@@ -13,14 +13,19 @@ main and reached through the context forwarded on every recursive path;
 the result retains that root directly or through an alias (§3.3). Both
 stores are valid, but honki rejects them at the source operand.
 
-`tests/errors_tc/store_inexact_back_edge.honk` similarly stores `pool[0]`
-into `s`, whose back-edge argument may be a local `loc`. It expects the
-store accepted and `arr.clear()` rejected while `a` is used (30:5); honki
-rejects the store (17:12). In contrast,
-`tests/errors_tc/cycle_threaded_destination.honk` stores a view of run's
+(`tests/errors_tc/store_inexact_back_edge.honk`, storing `pool[0]` into
+`s` whose back-edge argument may be a local, now passes, rejected at the
+clear.) In contrast, `tests/errors_tc/cycle_threaded_destination.honk` stores a view of run's
 `text` through a destination that may be main's longer-lived `spare`.
 That store violates §9.2, independently of the cycle rule.
 
 Judge each back-edge destination by §9.2 and trace stores to all possible
 destinations, while applying the cycle rule to the stored reference's
 roots. The blanket destination clause cannot replace these checks.
+
+An exemption for `tests/lifetimes/cycle_push_result_direct_store_ok.honk`
+must also record the pool's views of its own elements, so later shrinks
+are judged (§5.1 rule 4). Must stay rejected: that case's main followed
+by three `nodes.pop()`, three pushes and a read of each `nodes[i].right`
+(the reference checker rejects it at 19:28 today), and any such store
+into a `[>..<]` pool the cycle resizes back to a mark (§5.2).

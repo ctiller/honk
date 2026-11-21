@@ -29,6 +29,10 @@ capability-bounded one only when the declaration's own types name it, as
 before: taking it on always left an unbound `G` in the type's arguments,
 since both specialize capability parameters away before type checking.
 So above they treat the two results as one type. No case covers this.
+honki (`honki/check/localtypes.honk`) also takes such a parameter only
+when the declaration's field types name it, and does not define a
+function whose result holds a local type taking one; the calls above it
+does not define (`type arguments to this type`).
 
 Options: (a) a capability argument distinguishes identity like a type
 argument; (b) it does not, like a handler; (c) it does only when the
