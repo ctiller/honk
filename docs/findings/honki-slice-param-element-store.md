@@ -1,18 +1,26 @@
-# honki misses a callee's store into the elements a slice parameter views
+# honki misses a callee's store of a reference into an array whose elements hold references
 
-A by-value slice parameter views its caller's array (language §3.10,
-`docs/design/language/03.10-slices.md`), so `fn put(dst: Box[:], ns:
-N[>..]&) { dst[0] = Box { n: ns[1] }; }` called as `put(boxes[..],
-nodes)` stores a reference into `nodes`'s elements in `boxes`; §5.1
-rule 4 then rejects `nodes.clear()` while `boxes` is used.
-`tests/errors_tc/shrink_merged_readback_store.honk` (the stored `r`
-being `h = &ns[1]` or `h.next`) expects that (33:5). honki accepts it,
-and accepts the direct store above too: the call records no store into
-`boxes`.
+`tests/errors_tc/shrink_merged_readback_store.honk` expects
+`nodes.clear()` rejected at 33:5 (language §5.1 rule 4,
+`docs/design/language/05.1-grow-only-arrays.md`; §3.10 for the view
+`dst: Box[:]`): `put(boxes[..], nodes, true)` stores `r`, which may be
+`h = &ns[1]`, a reference into `nodes`, in `boxes`. honki accepts it.
 
-`honki/check/storesum.honk` (`apply_summary`) maps a summary's store
-into a by-value parameter only for a writable view holding views
-(`wslice` and `holds_view`); whether `dst: Box[:]`'s case is missed
-there or in the summary's masks is not settled here. Fix: record a
-store into a slice parameter's elements on the array its argument
-views, as a reference parameter's is.
+With `struct N { v: i64, next: N&? }` and `struct Box { n: N& }`, honki
+also accepts `fn put(dst: Box[:], ns: N[>..]&) { dst[0] = Box { n: ns[1] };
+}` called `put(boxes[..], nodes)`, and the reference form `fn put(dst:
+Box[>..]&, ns: N[>..]&) { dst.push(Box { n: ns[1] }); }` called
+`put(boxes, nodes)`, each followed by `nodes.clear()` while `boxes` is
+used. With `struct N { v: i64 }` it rejects both ("cannot clear nodes
+while boxes is still used"). `honki/check/storeargs.honk`
+(`store_from_args`) records, for a reference parameter whose pointee
+holds references, only what the argument's storage holds, never that
+storage itself; the store summary (`honki/check/storesum.honk`) does not
+say which.
+
+Fix: record in the summary whether a store from a parameter may put a
+reference into the storage it names (`&ns[1]`, `ns[1]` bound to a
+reference field, a local bound so) or only what that storage holds
+(`ns[1].next`), and root the holder at the argument's storage for the
+first; the case's `r` may be either. A `put` storing only `ns[1].next`,
+which points where `nodes` points, not into it, stays valid.
