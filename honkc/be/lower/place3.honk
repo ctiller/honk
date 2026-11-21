@@ -5,6 +5,7 @@ import core.core;
 import core.list;
 import core.core_ast_nodes;
 import core.core_ast_ints;
+import core.builtins;
 import core.core;
 import demand.core;
 import demand.be_lower;
@@ -176,6 +177,19 @@ fn leaf_count(t: i64, depth: i64) -> i64 {
             }
             return a.size * leaf_count(a.sub, depth + 1);
         },
+        Variant v => {
+            if v.variant < 0 {
+                return 17;
+            }
+            let fields, ftypes = variant_fields(v.adt, v.variant);
+            var c = 0;
+            for i in 0..core::len(fields) {
+                if !core::Core::fields()[core::at(fields, i)].is_pad {
+                    c += leaf_count(core::at(ftypes, i), depth + 1);
+                }
+            }
+            return c;
+        },
         _ => {
             return 17;
         },
@@ -188,24 +202,22 @@ fn copy_leaves(dst: i64, src: i64, t: i64, off: i64, depth: i64) {
         store_v(load_ty(ty, src, off), dst, off);
         return;
     }
+    var fields = core::empty();
+    var ftypes = core::empty();
+    var agg = false;
     match core::Core::types()[strip(t)].kind {
         Struct s => {
-            let fields, ftypes = struct_fields(t);
-            var cur = 0;
-            for i in 0..core::len(fields) {
-                if core::Core::fields()[core::at(fields, i)].is_pad {
-                    continue;
-                }
-                let ft = core::at(ftypes, i);
-                let fo = field_off(fields, ftypes, i);
-                if fo > cur {
-                    copy_bytes(addr_off(dst, off + cur), addr_off(src, off + cur), fo - cur);
-                }
-                copy_leaves(dst, src, ft, off + fo, depth + 1);
-                cur = fo + size_of(ft);
-            }
-            if cur < size_of(t) {
-                copy_bytes(addr_off(dst, off + cur), addr_off(src, off + cur), size_of(t) - cur);
+            let f2, t2 = struct_fields(t);
+            fields = f2;
+            ftypes = t2;
+            agg = true;
+        },
+        Variant v => {
+            if v.variant >= 0 {
+                let f2, t2 = variant_fields(v.adt, v.variant);
+                fields = f2;
+                ftypes = t2;
+                agg = true;
             }
         },
         Array a => {
@@ -213,10 +225,29 @@ fn copy_leaves(dst: i64, src: i64, t: i64, off: i64, depth: i64) {
             for k in 0..a.size {
                 copy_leaves(dst, src, a.sub, off + k * esz, depth + 1);
             }
+            return;
         },
-        _ => {
-            copy_bytes(addr_off(dst, off), addr_off(src, off), size_of(t));
-        },
+        _ => {},
+    }
+    if !agg {
+        copy_bytes(addr_off(dst, off), addr_off(src, off), size_of(t));
+        return;
+    }
+    var cur = 0;
+    for i in 0..core::len(fields) {
+        if core::Core::fields()[core::at(fields, i)].is_pad {
+            continue;
+        }
+        let ft = core::at(ftypes, i);
+        let fo = field_off(fields, ftypes, i);
+        if fo > cur {
+            copy_bytes(addr_off(dst, off + cur), addr_off(src, off + cur), fo - cur);
+        }
+        copy_leaves(dst, src, ft, off + fo, depth + 1);
+        cur = fo + size_of(ft);
+    }
+    if cur < size_of(t) {
+        copy_bytes(addr_off(dst, off + cur), addr_off(src, off + cur), size_of(t) - cur);
     }
 }
 
@@ -371,4 +402,148 @@ fn in_list(l: core::List, x: i64) -> bool {
         }
     }
     return false;
+}
+
+// --- loop views (cg's with_view_scope) ----------------------------------------
+
+// Opens loop n's views: each reference variable to a resizable or
+// variable-class array of fixed-size elements that bce found indexed in the
+// loop and neither rebound nor resized in it (core::hoist_refs_of) gets its
+// elements' address and length read once, here, into slots the loop's
+// indexing reads (view_of) instead of the array's header (cg's byte views).
+// What to give close_views.
+fn open_views(n: i64) -> i64 {
+    let mark = lower::Lw::views().len;
+    let refs = core::hoist_refs_of(n);
+    for i in 0..core::len(refs) {
+        let vd = core::at(refs, i);
+        let t = core::Core::vardefs()[vd].ty;
+        // (Bound already: declared before the loop. A reference that may be
+        // null has no array to view.)
+        if t < 0 || !(is_plain_ref(t) || is_fat_ref(t)) || view_slot(vd) >= 0 || vslot_of(vd) < 0 && vaddr_of(vd) < 0 || ref_optional(t) {
+            continue;
+        }
+        let sub = ref_sub(t);
+        let ak, es, isarr = array_kind(sub);
+        if !isarr || ak == core::ArrayKind.Fixed || !is_fixed(es) || is_vprefix(sub) {
+            continue;
+        }
+        let a = load64(var_addr(vd), 0);
+        let e, l = elems_len(a, sub);
+        let bs = slot(8);
+        store_slot(bs, e);
+        let ls = slot(8);
+        store_slot(ls, l);
+        lower::Lw::views().push(vd);
+        lower::Lw::views().push(bs);
+        lower::Lw::views().push(ls);
+    }
+    return mark;
+}
+
+fn close_views(mark: i64) {
+    lower::Lw::trim_views(mark);
+}
+
+// The index in Lw::views() of reference variable vd's view, or -1.
+fn view_slot(vd: i64) -> i64 {
+    var i = 0;
+    while i < lower::Lw::views().len {
+        if lower::Lw::views()[i] == vd {
+            return i;
+        }
+        i += 3;
+    }
+    return -1;
+}
+
+// The elements' address and length of the array node obj names when obj is
+// a variable with an open view (open_views); found false otherwise.
+fn view_of(obj: i64) -> i64, i64, bool {
+    match core::Core::nodes()[obj].kind {
+        Ident x => {},
+        _ => {
+            return -1, -1, false;
+        },
+    }
+    let vd = core::Core::nodes()[obj].vdef;
+    if vd < 0 {
+        return -1, -1, false;
+    }
+    let k = view_slot(vd);
+    if k < 0 {
+        return -1, -1, false;
+    }
+    let bs = lower::Lw::views()[k + 1];
+    let ls = lower::Lw::views()[k + 2];
+    return load_slot(bs, be::Ty.I64), load_slot(ls, be::Ty.I64), true;
+}
+
+// The array type node obj names (an index's object), its elements'
+// address and length: from its view when it has one.
+fn indexed(obj: i64) -> i64, i64, i64 {
+    let vb, vl, viewed = view_of(obj);
+    if viewed {
+        return ref_sub(core::Core::vardefs()[core::Core::nodes()[obj].vdef].ty), vb, vl;
+    }
+    let a, t = place_deref(obj);
+    let e, l = elems_len(a, t);
+    return t, e, l;
+}
+
+fn ref_optional(t: i64) -> bool {
+    return match core::Core::types()[strip(t)].kind {
+        Ref r => r.optional,
+        _ => false,
+    };
+}
+
+// `a[a.index_of(r)]` (the same variable a): the element r names, its
+// address r's and its type a's element type (§3.3: r rooted at a exactly,
+// so the index is an element's and indexing it gives r's target back);
+// -1 for any other index.
+fn index_of_elem(obj: i64, idx: i64) -> i64, i64 {
+    let ov = core::Core::nodes()[obj].vdef;
+    let is_id = match core::Core::nodes()[obj].kind {
+        Ident x => true,
+        _ => false,
+    };
+    let is_call = match core::Core::nodes()[idx].kind {
+        Call c => true,
+        _ => false,
+    };
+    if !is_id || ov < 0 || !is_call {
+        return -1, -1;
+    }
+    let ci = core::Core::nodes()[idx].call_info;
+    if ci < 0 || core::Core::callinfos()[ci].builtin < 0 || core::builtin_def(core::Core::callinfos()[ci].builtin).kind != core::BuiltinKind.IndexOf {
+        return -1, -1;
+    }
+    let an = core::arg_nodes(idx);
+    if core::len(an) != 2 || core::Core::nodes()[core::at(an, 0)].vdef != ov {
+        return -1, -1;
+    }
+    match core::Core::nodes()[core::at(an, 0)].kind {
+        Ident x => {},
+        _ => {
+            return -1, -1;
+        },
+    }
+    var t = operand_t(core::Core::nodes()[obj].expr_type);
+    while is_plain_ref(t) || is_fat_ref(t) {
+        t = ref_sub(t);
+    }
+    let sub = elem_type(t);
+    if sub < 0 {
+        return -1, -1;
+    }
+    return ref_arg(core::at(an, 1)), sub;
+}
+
+fn log2_of(x: i64) -> i64 {
+    var k = 0;
+    while (1 << k) < x {
+        k += 1;
+    }
+    return k;
 }
