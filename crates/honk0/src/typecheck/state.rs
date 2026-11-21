@@ -78,6 +78,10 @@ pub struct DeclSite {
     /// by position: a site can list thousands of functions, so a sorted
     /// index takes far less room than a map of names to copies.
     pub by_name: Vec<u32>,
+    /// The site whose functions follow `fns` here, shared rather than
+    /// copied: all of them but those named in `drop` (DeclSite::named_in).
+    pub parent: Option<usize>,
+    pub drop: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
