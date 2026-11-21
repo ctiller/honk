@@ -13,3 +13,9 @@ Let `honki/check/storesum.honk` summaries tell a whole element copied by
 value from a view of the parameter's storage, and judge the copy by what
 the argument's elements hold, keeping
 `tests/errors_tc/array_slice_fixed_store_outlives_reject.honk` rejected.
+
+Judging the copy by the argument local's recorded roots is unsound: in
+`{ var buf: u8[>..] = "abc"; var frags: Fragment[>..] = []; fill(frags, buf); keep(frags, kept); }`,
+with `fn fill(fs: Fragment[>..]&, t: const u8[:]) { fs.push(Fragment { text: t }); }`,
+frags's records do not hold buf, yet the copy kept outlives it; this
+program must stay rejected (it is today, naming frags).
