@@ -3,7 +3,7 @@
 //! so `print(f"…")` and `format(out, f"…")` can take the parts directly.
 
 use super::Parser;
-use crate::ast::{NodeId, NodeKind};
+use crate::ast::{ArrayKind, IntStorage, NodeId, NodeKind, TypeId, TypeKind};
 use crate::diag::Line;
 use crate::token::TType;
 
@@ -169,10 +169,23 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 }
 
+/// The hidden locals `program main` copies its arguments through: `#`
+/// keeps them out of any program's reach, as with `result#1`.
+const MAIN_ARGS_OWNER: &str = "args#own";
+const MAIN_ARGS_EACH: &str = "args#each";
+
 impl<'a, 'b> Parser<'a, 'b> {
     /// `program main(args: …)`: the system supplies `args` (language
-    /// §11.3), so main takes no C parameters and binds them first thing.
-    pub fn bind_main_args(&mut self, fn_id: usize) {
+    /// §11.3), so main takes no C parameters and binds them first thing,
+    /// copying `platform::program_args()`'s slices into a hidden owner so
+    /// `args` takes its declared type:
+    ///     var args#own: const u8[:][>..] = [];
+    ///     for args#each in platform::program_args() { args#own.push(args#each); }
+    ///     let args: <declared> = args#own[..];
+    /// A body that never names `args` gets none of it, so an unused `args`
+    /// takes no data stack. `first` is where the body's nodes and types
+    /// start: it and the declarations nested in it are all after.
+    pub fn bind_main_args(&mut self, fn_id: usize, first: (NodeId, TypeId)) {
         let params = std::mem::take(&mut self.ast.functions[fn_id].params);
         let Some(body) = self.ast.functions[fn_id].body else {
             return;
@@ -180,45 +193,168 @@ impl<'a, 'b> Parser<'a, 'b> {
         let Some(p) = params.first() else {
             return;
         };
+        if !self.names_since(&p.name, first) {
+            self.ast
+                .surface
+                .main_args
+                .insert(fn_id, (p.clone(), Vec::new()));
+            return;
+        }
         let line = p.line;
-        let callee = self.ast.new_node(
-            NodeKind::Ident {
-                name: "program_args".into(),
-                ns: "platform".into(),
+        let byte = self.ast.new_type(TypeKind::PrimInt(IntStorage::U8), line);
+        let text = self.ast.slice_of(byte, line);
+        self.ast.types[text].cq = true;
+        let own_ty = self.ast.new_type(
+            TypeKind::Array {
+                akind: ArrayKind::Grow,
+                sub: text,
+                size_expr: None,
+                len_storage: None,
+                size: -1,
             },
             line,
         );
-        self.ast.finish(callee, line);
-        let call = self.ast.new_node(
+        let empty = self.gen_node(
+            NodeKind::ArrayLit {
+                elems: Vec::new(),
+                fill_val: None,
+                fill_count: None,
+                cap_expr: None,
+            },
+            line,
+        );
+        let own = self.gen_decl(true, MAIN_ARGS_OWNER, Some(own_ty), empty, line);
+        let source = self.gen_call("program_args", "platform", Vec::new(), line);
+        let item = self.gen_ident(MAIN_ARGS_EACH, "", line);
+        let push = self.gen_method(MAIN_ARGS_OWNER, "push", vec![item], line);
+        let loop_body = self.gen_node(
+            NodeKind::Block {
+                stmts: vec![push],
+                tail: None,
+                broken_at: -1,
+            },
+            line,
+        );
+        let copy = self.gen_node(
+            NodeKind::ForLoop {
+                by_ref: false,
+                var: MAIN_ARGS_EACH.into(),
+                idx_var: String::new(),
+                idx_at: line,
+                var_type: None,
+                idx_type: None,
+                iter: source,
+                body: loop_body,
+            },
+            line,
+        );
+        let owner = self.gen_ident(MAIN_ARGS_OWNER, "", line);
+        let view = self.gen_node(
+            NodeKind::SliceExpr {
+                obj: owner,
+                lo: None,
+                hi: None,
+                lo_from_end: false,
+                hi_from_end: false,
+            },
+            line,
+        );
+        let decl = self.gen_decl(false, &p.name, p.ty, view, line);
+        let generated = vec![own, copy, decl];
+        if let NodeKind::Block { stmts, .. } = &mut self.ast.nodes[body].kind {
+            stmts.splice(0..0, generated.iter().copied());
+        }
+        self.ast
+            .surface
+            .main_args
+            .insert(fn_id, (p.clone(), generated));
+    }
+
+    /// Whether a node or type made since `first` names `name`.
+    fn names_since(&self, name: &str, first: (NodeId, TypeId)) -> bool {
+        let node = |k: &NodeKind| matches!(k, NodeKind::Ident { name: n, .. } if n == name);
+        let ty = |t: &crate::ast::TypeExpr| {
+            t.ix.as_ref().is_some_and(|ix| ix.name == name)
+                || matches!(&t.kind, TypeKind::Ref { pool_name, .. } if pool_name == name)
+        };
+        self.ast.nodes[first.0..].iter().any(|n| node(&n.kind))
+            || self.ast.types[first.1..].iter().any(ty)
+    }
+
+    fn gen_node(&mut self, kind: NodeKind, line: Line) -> NodeId {
+        let id = self.ast.new_node(kind, line);
+        self.ast.finish(id, line)
+    }
+
+    fn gen_ident(&mut self, name: &str, ns: &str, line: Line) -> NodeId {
+        let kind = NodeKind::Ident {
+            name: name.into(),
+            ns: ns.into(),
+        };
+        self.gen_node(kind, line)
+    }
+
+    /// `ns::name(args)`.
+    fn gen_call(&mut self, name: &str, ns: &str, args: Vec<NodeId>, line: Line) -> NodeId {
+        let callee = self.gen_ident(name, ns, line);
+        self.gen_node(
             NodeKind::Call {
                 callee,
                 tyargs: Vec::new(),
-                args: Vec::new(),
+                args,
                 trailing: None,
             },
             line,
+        )
+    }
+
+    /// `var.method(args)` on a local.
+    fn gen_method(&mut self, var: &str, method: &str, args: Vec<NodeId>, line: Line) -> NodeId {
+        let obj = self.gen_ident(var, "", line);
+        let callee = self.gen_node(
+            NodeKind::Dot {
+                obj,
+                name: method.into(),
+                ns: self.current_ns.clone(),
+                incomplete: false,
+            },
+            line,
         );
-        self.ast.finish(call, line);
-        let decl = self.ast.new_node(
+        self.gen_node(
+            NodeKind::Call {
+                callee,
+                tyargs: Vec::new(),
+                args,
+                trailing: None,
+            },
+            line,
+        )
+    }
+
+    /// `let name: ty = init;`, or `var` when `is_var`.
+    fn gen_decl(
+        &mut self,
+        is_var: bool,
+        name: &str,
+        ty: Option<TypeId>,
+        init: NodeId,
+        line: Line,
+    ) -> NodeId {
+        self.gen_node(
             NodeKind::VarDecl {
-                is_var: false,
+                is_var,
                 is_const: false,
                 is_global: false,
                 is_pub: false,
                 by_ref: false,
                 results: false,
-                names: vec![p.name.clone()],
+                names: vec![name.into()],
                 ns: String::new(),
-                ty: None,
-                inits: vec![call],
+                ty,
+                inits: vec![init],
                 doc: String::new(),
             },
             line,
-        );
-        self.ast.finish(decl, line);
-        if let NodeKind::Block { stmts, .. } = &mut self.ast.nodes[body].kind {
-            stmts.insert(0, decl);
-        }
-        self.ast.surface.main_args.insert(fn_id, (p.clone(), decl));
+        )
     }
 }

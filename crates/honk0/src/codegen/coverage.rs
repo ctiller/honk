@@ -137,7 +137,9 @@ impl SourceCoverage {
             }
         }
         for (_, binding) in ast.surface.main_args.values() {
-            mark_subtree(ast, *binding, &mut generated);
+            for &stmt in binding {
+                mark_subtree(ast, stmt, &mut generated);
+            }
         }
         let origin = |id| match (ghost.contains(&id), generated.contains(&id)) {
             (true, true) => "unknown",
