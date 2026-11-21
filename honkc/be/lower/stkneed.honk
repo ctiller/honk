@@ -1,18 +1,31 @@
 // The data stacks a program needs (cg_stacks.honk's program_stacks, over
 // the lowered IR): a function needs the most stacks take_stack gave it, and
 // for each call the callee's first stack (callee_sp's offset) plus the
-// callee's need; a call within a recursive cycle adds nothing (§7.8 keeps
-// such calls from holding stacks of the caller). A call whose first
+// callee's need; a call within a recursive cycle adds nothing: it shares
+// the caller's stacks (cycle_shares). One that cannot takes more stacks
+// with each activation, which no count bounds: the program then keeps the
+// 64 stacks' room it had before as well. A call whose first
 // argument is no callee_sp, and a function whose address is taken, pass
 // the caller's own first stack. In machine code the count replaces the
 // constants k_stacks made (gs_stacks' size, gs_main's and the workers'
 // tables); the interpreter keeps NSTACKS.
 namespace lower;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import demand.core;
 import be.types;
 import be.ir.ir;
 import demand.be_lower;
 import .state;
 import .emit;
+import .rz;
+import .types;
+import .fv;
+import .lower;
+import .stk;
+import .render;
+import cg.cg_native_stack;
 
 let SK_CSP: i64 = 0;   // stkinfo: callee_sp's value and its offset
 let SK_PATCH: i64 = 1;   // stkinfo: a k_stacks iconst and its add, mul
@@ -47,6 +60,126 @@ fn k_stacks(add: i64, mul: i64) -> i64 {
     lower::Lw::stkinfo().push(ir::Ir::values()[v].at);
     lower::Lw::stkinfo().push(add);
     lower::Lw::stkinfo().push(mul);
+    return v;
+}
+
+// Records that slot s holds a stack of the function's own (take_stack).
+fn note_taken(s: i64) {
+    while lower::Lw::stktaken().len <= s {
+        lower::Lw::stktaken().push(false);
+    }
+    lower::Lw::stktaken()[s] = true;
+}
+fn is_taken(s: i64) -> bool {
+    return s >= 0 && s < lower::Lw::stktaken().len && lower::Lw::stktaken()[s];
+}
+
+// Whether a call of callee (arguments an, result destinations
+// rdst[first..]) that re-enters the recursive cycle of the spec being
+// lowered can start the callee's stacks where the caller's start: it is
+// handed none of the stacks the caller took (no result built on one, no
+// resizable argument or free variable on one), so the callee only pushes
+// above the tops of those in use, which it restores. Every activation of
+// the cycle then takes the same stacks (cg's static count, §7.8).
+fn cycle_shares(callee: i64, an: core::List, first: i64) -> bool {
+    let cur = lower::Lw::sc().cur;
+    if cur < 0 || !core::spec_at(cur).in_cycle || !core::spec_at(callee).in_cycle ||
+        cg::cycle_head(callee) != cg::cycle_head(cur) {
+        return false;
+    }
+    let s = core::spec_at(callee);
+    for k in 0..core::len(s.rets) {
+        let d = lower::Lw::rdst()[first + k];
+        if d.kind == D_STACK && (d.stk < 0 || is_taken(d.stk)) {
+            return false;
+        }
+    }
+    for i in 0..core::len(an) {
+        let pt = core::at(s.arg_types, i);
+        if rz_param(pt) {
+            return false;
+        }
+        if is_fat_ref(pt) && !outside_stack(core::at(an, i)) {
+            return false;
+        }
+    }
+    var j = fv_first(callee);
+    while j >= 0 {
+        if is_grown(core::Core::vardefs()[lower::Lw::fv_var()[j]].ty) {
+            return false;
+        }
+        j = fv_after(j);
+    }
+    return true;
+}
+
+// Whether argument a, passed as a fat reference, names a variable whose
+// stack is none the caller took: a parameter's or a global's.
+fn outside_stack(a0: i64) -> bool {
+    var a = a0;
+    var depth = 0;
+    loop {
+        match core::Core::nodes()[a].kind {
+            Unary u => {
+                if u.op != core::TType.BitAnd {
+                    return false;
+                }
+                a = u.expr;
+            },
+            Ident x => {
+                let vd = core::Core::nodes()[a].vdef;
+                if vd < 0 {
+                    return false;
+                }
+                if is_taken(vstk_of(vd)) {
+                    return false;
+                }
+                if core::Core::vardefs()[vd].is_param || core::Core::vardefs()[vd].is_global {
+                    return true;
+                }
+                // A fat reference local: where its initializer's stack is.
+                if vd < lower::Lw::fatinit().len && lower::Lw::fatinit()[vd] >= 0 && depth < 16 {
+                    a = lower::Lw::fatinit()[vd];
+                    depth++;
+                    continue;
+                }
+                return false;
+            },
+            _ => {
+                return false;
+            },
+        }
+    }
+    return false;
+}
+
+// Whether grown types a and b are one representation: the same type, or
+// resizable arrays of one kind whose elements are (two ids for u8[>..]),
+// so a call's result of one is built in a destination of the other.
+fn same_rep(a: i64, b: i64) -> bool {
+    if same_type(a, b) {
+        return true;
+    }
+    let ka, sa, aa = array_kind(a);
+    let kb, sb, ab = array_kind(b);
+    if !aa || !ab || ka != kb || !(ka == core::ArrayKind.Grow || ka == core::ArrayKind.GrowShrink) {
+        return false;
+    }
+    return same_type(sa, sb) || same_rep(sa, sb);
+}
+
+// Records fat reference local vd's initializer (outside_stack).
+fn note_fat_init(vd: i64, init: i64) {
+    while lower::Lw::fatinit().len <= vd {
+        lower::Lw::fatinit().push(-1);
+    }
+    lower::Lw::fatinit()[vd] = init;
+}
+
+// The callee's first stack, the caller's own (cycle_shares).
+fn cycle_callee_sp() -> i64 {
+    let v = load_slot(lower::Lw::sc().sp, be::Ty.I64);
+    note_csp(v, 0);
     return v;
 }
 
@@ -192,6 +325,9 @@ fn program_need() -> i64 {
                 }
                 for x in cnt[m]..cnt[m + 1] {
                     let w = eg[x];
+                    if comp[w] == ncomp && eo[x] > 0 {
+                        lower::Lw::sc().cycle_grows = true;
+                    }
                     if comp[w] != ncomp && eo[x] + need[w] > n {
                         n = eo[x] + need[w];
                     }
@@ -219,12 +355,12 @@ fn program_need() -> i64 {
 fn size_stacks() {
     var n = NSTACKS;
     if lower::Lw::sc().native {
-        // Never fewer than before: a call within a cycle that does pass
-        // stacks of its own takes more with each activation, which only
-        // the room past the need holds.
         n = lower::Lw::sc().nglobal_stacks + program_need();
-        if n < NSTACKS {
+        if lower::Lw::sc().cycle_grows && n < NSTACKS {
             n = NSTACKS;
+        }
+        if n < 1 {
+            n = 1;
         }
     }
     lower::Lw::sc().nstacks = n;
