@@ -13,12 +13,14 @@ accepts.
   <name>` for the accepted ones too), then a summary line; it exits 1 if
   any declaration was rejected, 2 for a bad command line or a file that
   cannot be read or is no export. `honkc kernel-check --agree <manifest>`
-  runs the agreement harness (below).
+  runs the agreement harness (below). Those two need the honki library,
+  which honkc's own binary does not link (below): they are the
+  `kernel-check` of `main.honk`, a program of its own (`honk0 build
+  --release honkc/kernel/main.honk -o build/kernel-check`), which takes the
+  same arguments.
 * Tests: `honk0 run honkc/kernel/test.honk` (or `honkc run`), from the
   repository root: the fixtures in `testdata/`, and Lean's whole `Init` when
   `HONKC_KERNEL_INIT` names an export of it.
-* `main.honk` is the same command as a program of its own, for working on
-  the kernel without building honkc.
 
 ## Two pipelines over one artifact
 
@@ -102,17 +104,23 @@ Everything Lean's kernel does when it adds a declaration (`environment.cpp`,
   `ind_nested.honk`): uniform occurrences, the `_nested` prefix, parameters
   and universes of a mutual group, constructor types, field universes,
   strict positivity, `isRec` and `isReflexive`, the elimination level, the
-  K-target, and the recursors: the kernel generates each recursor's type and
+  K-target, the recursors' names (checked after the types and
+  constructors are declared, as `declare_recursors` does), and the
+  recursors: the kernel generates each recursor's type and
   rules itself (`mk_rec_infos`, `declare_recursors`, `mk_rec_rules`), and the
   file's item must equal what it computed, constant by constant and flag by
   flag (binder names aside). Nested inductives go through Lean's auxiliary
   mutual declaration (`_nested.I_k`) and are restored as Lean restores them
   (recursors `<main>.rec_k`), the nested applications `I Ds` checked after.
+  The generated recursors are declared and re-checked as Lean's
+  `check_recursors` does: each type checks, and each computation rule
+  preserves types.
   The check works on temporary constants the kernel computes; the file's
   constants enter the environment only once equal to them.
 * **Quotients** (`check.honk`): `Eq` checked as `quot.cpp` does, and each
   of the four quotient constants' name, universe parameters and type must
-  be Lean's.
+  be Lean's. Quotients reduce only once all four are in the environment as
+  quotient constants (Lean adds them together), and only by those.
 * **Declarations** (`check.honk`): names declared once, axioms, definitions
   (an unsafe one may use itself), theorems (whose type must be a
   proposition), opaques, each value's type definitionally equal to the
@@ -122,17 +130,22 @@ Not done: `Lean.reduceBool` and `Lean.reduceNat` (native code, outside any
 kernel we can check) do not reduce, so `native_decide` proofs are rejected;
 unsafe or partial **mutual** definitions (Lean's `add_mutual`; lean4export
 leaves unsafe and partial declarations out unless asked) are checked one by
-one, so a member using a later one is rejected; Lean's optional re-checks of
-generated recursors (`check_recursors`, and the nested re-checks it calls
-unnecessary) are skipped, since the generated ones are compared with the
-file's anyway; Lean's heartbeat and recursion limits are honkc's stack
-check.
+one, so a member using a later one is rejected; the re-checks of restored
+nested constructors and recursors that Lean's source calls unnecessary are
+skipped, and the nested `I Ds` are checked in the environment with the
+auxiliary constructors, not the restored one (so honkc may reject an `I
+Ds` mentioning a declared constructor that Lean accepts); `mdata` is
+dropped on reading, so a structural check Lean fails on `mdata` (an `Eq`
+type wrapped in it) passes here, without consequence for soundness; a
+string literal that is not valid UTF-8 rejects the file (Lean decodes its
+bad bytes one by one); Lean's heartbeat and recursion limits are honkc's
+stack check.
 
 ## Results against Lean
 
 * Lean's `Init` (v4.34.1, `lean4export Init`, 347 MB, 6.1 M expressions):
   all 58170 declarations accepted, none rejected. Under `honk0 run`: 140 s,
-  1.3 GB.
+  1.3 GB; built natively (`build/kernel-check`): 34 s, 1.3 GB.
 * `testdata/pos.ndjson`: one or more declarations per feature above
   (`testdata/lean/KFix/Pos.lean`) with what they use, 605 declarations,
   all accepted.
@@ -145,13 +158,17 @@ check.
   duplicated universe parameter, a wrong universe level count, a loose bound
   variable, an invalid projection, a false fact about big naturals, string
   literals and a quotient, and a large elimination out of `Or`.
-* `testdata/tamper.ndjson` (`testdata/lean/gen_neg.py`): three inductive
+* `testdata/tamper.ndjson` (`testdata/lean/gen_neg.py`): four inductive
   declarations Lean's kernel rejects (non-positive, a field too big, a
-  non-uniform parameter; Lean checks inductives even unchecked, so the
-  script writes the same declarations), and four tampered copies of accepted
-  ones whose data Lean never takes from outside: a recursor rule's
-  right-hand side, `isRec`, a constructor's field count, a recursor's K
-  flag. All seven are rejected, and everything using them as unknown.
+  non-uniform parameter, a constructor named as the type's recursor; Lean
+  checks inductives even unchecked, so the script writes the same
+  declarations), four tampered copies of accepted ones whose data Lean
+  never takes from outside (a recursor rule's right-hand side, `isRec`, a
+  constructor's field count, a recursor's K flag), and `Quot.lift` made a
+  plain axiom, so that a proof by quotient reduction must fail. All nine
+  are rejected, and everything using them as unknown. The last two came
+  from a review of this kernel against Lean's source (both were accepted
+  before).
 
 `testdata/lean/gen.sh` regenerates the fixtures.
 
@@ -163,6 +180,15 @@ dependency rule forbids honkc importing it, and it imports it as honki's
 driver does (`import honki from "../honki";` in the root file).
 `honki_sem.honk` is a handler of the kernel's `Sem` capability over a
 program the library loaded.
+
+honkc's own binary does not link it, for want of memory, not of a rule:
+`honk0 build --release honkc/main.honk` with honki linked peaked at
+10.8 GB in honk0 and was killed by the 13 GB cap that `build/gate2.sh`
+gives the honkc0 build (kernel only: 7.5 GB, 938 s). So honkc's
+`kernel-check` takes its program checker as a function argument (`cmd.honk`
+`kernel_check_with`): honkc passes one that refuses `--program` and
+`--agree`, and `main.honk` passes `honki_sem.honk`'s. Linking it into honkc
+is a small change to `cli.honk` and `main.honk` once the gate's budget allows.
 
 A **closed term naming a Honk function reduces by evaluating it with
 `honki`** on its concrete values, within fuel, where the Lean pipeline
