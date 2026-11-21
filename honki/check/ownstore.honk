@@ -1,0 +1,224 @@
+// Which reference parameters a function's store summary stores
+// themselves (language §9.2: parameters inherit roots from each call
+// site), beside its store summary (storesum.honk, Prog.sown): a call is
+// judged by the storage the argument for such a parameter names, not
+// only by what that storage holds.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .names;
+import .storesum;
+import .roots;
+import .expr;
+import .places;
+
+// Top function t's stores into what the parameters in dmask refer to
+// may store the references the parameters in omask are themselves.
+// (judged: in a form the cycle store rule judges, Prog.scyc)
+fn add_own(g: Prog&, t: i64, dmask: u64, omask: u64, judged: bool) {
+    let off = g.sum_off[t];
+    if off < 0 || omask == 0 {
+        return;
+    }
+    for d in 0..g.sum_n[t] {
+        if (dmask >> d) & 1 == 1 {
+            g.sown[off + d] = (g.sown[off + d] as! u64 | omask) as! i64;
+            if judged {
+                g.scyc[off + d] = (g.scyc[off + d] as! u64 | omask) as! i64;
+            }
+        }
+    }
+}
+
+// The reference parameters of top function t that value v (written in
+// its body) stores themselves, given for a reference slot when slot_ref:
+// the value itself, a literal's field declared a reference or optional,
+// or the operand of `&`; not a value read through one (a field, an
+// element, a call's result), a copy of what one names, nor a local made
+// from one.
+fn own_mask(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, v: i64, slot_ref: bool) -> u64 {
+    if v < 0 {
+        return 0;
+    }
+    match a.nodes[v].e {
+        Ident q => {
+            return if slot_ref && q.name.parts == 1 && !q.name.global {
+                name_mask(g, a, src, t, q.name.tok, g.salias.len, false)
+            } else {
+                0
+            };
+        },
+        Unary u => {
+            return if u.op == htok::Kind.BitAnd {
+                own_mask(g, a, src, t, u.expr, true)
+            } else {
+                0
+            };
+        },
+        StructLit x => {
+            var m: u64 = 0;
+            for i in 0..x.inits.n {
+                let fi = a.inits[hast::at(a, x.inits, i)];
+                m = m | own_mask(g, a, src, t, fi.val, lit_field_ref(a, src, x.ty, fi.name));
+            }
+            return m;
+        },
+        _ => {},
+    }
+    return 0;
+}
+
+// Whether the field named at token fname of the struct (or variant) type
+// node ty names is declared a reference or an optional one: found by name
+// among the declarations, only where one declaration has that name.
+fn lit_field_ref(a: hast::Ast&, src: const u8[:], ty: i64, fname: i64) -> bool {
+    if ty < 0 || fname < 0 {
+        return false;
+    }
+    var tname = -1;
+    var vname = -1;
+    match a.types[ty].t {
+        Named n => {
+            tname = leaf(n.name);
+        },
+        Variant v => {
+            vname = v.name;
+            match a.types[v.adt].t {
+                Named n => {
+                    tname = leaf(n.name);
+                },
+                _ => {}
+            }
+        },
+        _ => {},
+    }
+    if tname < 0 {
+        return false;
+    }
+    var fields = hast::List { first: 0, n: 0 };
+    var found = 0;
+    for d in 0..a.decls.len {
+        match a.decls[d].d {
+            Struct x => {
+                if vname < 0 && same_name(a, src, leaf(x.name), tname) {
+                    found++;
+                    fields = x.fields;
+                }
+            },
+            Enum x => {
+                if vname >= 0 && same_name(a, src, leaf(x.name), tname) {
+                    found++;
+                    for k in 0..x.variants.n {
+                        let vr = a.variants[hast::at(a, x.variants, k)];
+                        if same_name(a, src, vr.name, vname) {
+                            fields = vr.fields;
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if found != 1 {
+        return false;
+    }
+    var hit = false;
+    for k in 0..fields.n {
+        let f = a.fields[hast::at(a, fields, k)];
+        if same_name(a, src, f.name, fname) && f.ty >= 0 {
+            match a.types[f.ty].t {
+                Ref _ => {
+                    hit = true;
+                },
+                Opt _ => {
+                    hit = true;
+                },
+                _ => {}
+            }
+        }
+    }
+    return hit;
+}
+
+// The storage argument place x names for a reference parameter: a
+// narrowed optional local, what it refers to (its recorded roots, as
+// root() reads it, §3.8); anything else, where it lies.
+fn named_storage(g: Prog&, a: hast::Ast&, x: i64) -> Root {
+    match a.nodes[x].e {
+        Ident _ => {
+            let k = scope_of(g, x);
+            if k >= 0 && !g.scopes[k].is_ref && g.types[settle(g, g.scopes[k].ty)].k == TK.Opt {
+                return root(g, a, x);
+            }
+        },
+        _ => {},
+    }
+    return owner(g, a, x);
+}
+
+// Whether the cycle store rule judges top function f's (top ft's) store
+// of its reference parameter s into what parameter d refers to, at a call
+// of it from the function being checked: f stores it in a form that rule
+// judges (Prog.scyc) and the call is in a recursive cycle, f's top
+// reaching the caller's by the calls written in them (§7.8,
+// cyclestore.honk). Such a store gets that rule's judgment first.
+fn cycle_judges(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, ft: i64, d: i64, s: i64) -> bool {
+    if ft < 0 || g.sum_off[ft] < 0 || g.cur < 0 || (g.scyc[g.sum_off[ft] + d] as! u64 >> s) & 1 == 0 {
+        return false;
+    }
+    let ct = top_at(g, a, g.fns[g.cur].pos);
+    if ct < 0 {
+        return false;
+    }
+    var seen: bool[>..] = [];
+    for i in 0..g.tops.len {
+        seen.push(false);
+    }
+    var todo: i64[>..<] = [];
+    todo.push(ft);
+    seen[ft] = true;
+    while todo.len > 0 {
+        let t = todo[todo.len - 1];
+        todo.resize(todo.len - 1);
+        if t == ct {
+            return true;
+        }
+        for j in g.toff[t]..g.toff[t + 1] {
+            var name = -1;
+            match a.nodes[g.tnodes[j]].e {
+                Call c => {
+                    match a.nodes[c.callee].e {
+                        Ident q => {
+                            name = leaf(q.name);
+                        },
+                        Dot x => {
+                            name = x.name;
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+            if name < 0 {
+                continue;
+            }
+            for u in 0..g.tops.len {
+                if seen[u] {
+                    continue;
+                }
+                match a.decls[g.tops[u]].d {
+                    Fn x => {
+                        if x.f.name.tok >= 0 && same_name(a, src, leaf(x.f.name), name) {
+                            seen[u] = true;
+                            todo.push(u);
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    return false;
+}
