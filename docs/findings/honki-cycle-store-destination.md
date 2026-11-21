@@ -14,7 +14,7 @@ the result retains that root directly or through an alias (§3.3). Both
 stores are valid, but honki rejects them at the source operand.
 
 (`tests/errors_tc/store_inexact_back_edge.honk`, storing `pool[0]` into
-`s` whose back-edge argument may be a local, now passes, rejected at the
+`s` whose back-edge argument may be a local, passes, rejected at the
 clear.) In contrast, `tests/errors_tc/cycle_threaded_destination.honk` stores a view of run's
 `text` through a destination that may be main's longer-lived `spare`.
 That store violates §9.2, independently of the cycle rule.
