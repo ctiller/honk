@@ -41,7 +41,13 @@ canonical: `honk0 run honkfmt/main.honk -- <file>`).
   trap), function attributes (memory effects, willreturn, nounwind,
   per-parameter noalias and no-write), each with its evidence tier
   (`proven`, `fuzz`, `sorry`); printed and parsed, checked by the verifier,
-  and asserted at run time by the interpreter in its fact-check mode.
+  and asserted at run time by the interpreter in its fact-check mode
+  (`interp_facts.honk`): value ranges and known bits, the instruction
+  flags, and memory effects (a read-only or read-none call's stores).
+  Willreturn, nounwind, noalias and no-write are not asserted, so
+  `HONKC_FACT_CHECK` does not test them: a noalias fact rests on its
+  producer's argument alone (`be/lower`'s on the data-stack tops, in
+  `facts.honk`: memory only the runtime reaches).
 * **`be/opt`**: passes between `be/lower` and selection, each declaring its
   status (proved, validated, unverified; "Toward proving refinement").
   All are validated per compilation: a validator compares the function
