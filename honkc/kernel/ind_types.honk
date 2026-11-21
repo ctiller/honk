@@ -1,0 +1,580 @@
+// Inductive declarations, part 1 (Lean's inductive.cpp add_inductive_fn
+// up to the recursors): the declaration as the file states it, its types'
+// parameters and universes, the constructors (uniform occurrences,
+// universes of fields, strict positivity), the elimination level and the
+// K-target. The kernel works on Lean's declaration (with nested
+// occurrences replaced by auxiliary types, ind_nested.honk) through
+// temporary constants it computes itself; only when the recursors it
+// generates (ind_rec.honk) and everything it computed equal the file's are
+// the file's constants added.
+namespace kernel;
+import demand.kernel;
+import .state;
+import .semantics;
+import .level;
+import .expr;
+import .whnf;
+import .infer;
+import .defeq;
+import .check;
+import .ind_rec;
+import .ind_nested;
+
+// The declaration being added (Lean's inductive_decl, then the auxiliary
+// one) and what add_inductive_fn computes about it.
+root struct Ig {
+    tname: i64[>..] = [],   // per type: its name and type
+    ttype: i64[>..] = [],
+    cfirst: i64[>..] = [],   // per type: its constructors' first position, then the end
+    cname: i64[>..] = [],   // per constructor: its name and type
+    ctype: i64[>..] = [],
+    params: i64[>..] = [],   // the parameters' free variables
+    nidx: i64[>..] = [],   // per type: its number of indices
+    icnst: i64[>..] = [],   // per type: I.{levels}
+    cs: i64[>..] = [],   // per type: its motive
+    ifirst: i64[>..] = [],   // per type: its indices' first position in idxs, then the end
+    idxs: i64[>..] = [],
+    majors: i64[>..] = [],   // per type: its major premise
+    minors: i64[>..] = [],   // per constructor: its minor premise
+    rtype: i64[>..] = [],   // per type: the generated recursor's type
+    rctor: i64[>..] = [],   // per constructor: its rule's constructor, fields, rhs
+    rnf: i64[>..] = [],
+    rrhs: i64[>..] = [],
+    rname: i64[>..] = [],   // per type: its recursor's name (restored for nested)
+    aux_of: i64[>..] = [],   // per auxiliary type (ind_nested.honk): its nested occurrence `I Ds`
+    eparams: i64[>..] = [],   // the parameters as elim_nested_inductive_fn makes them
+    as_pool: i64[>..] = [],   // a constructor's own parameters are as_pool[cur_from..] (ind_nested.honk)
+    cur_from: i64 = 0,
+    next_idx: i64 = 1,   // the next auxiliary type's suffix
+    nparams: i64 = 0,
+    norig: i64 = 0,   // the declaration's own types (the rest are auxiliary)
+    lps: i64 = 0,
+    levels: i64 = 0,
+    names: i64 = 0,   // all types' names, a list
+    result: i64 = 0,
+    not_zero: bool = false,
+    elim: i64 = 0,
+    rec_lps: i64 = 0,
+    rec_levels: i64 = 0,
+    k_target: bool = false,
+    unsafe_: bool = false,
+    is_rec: bool = false,
+    is_refl: bool = false,
+}
+
+fn ntypes(g: Ig&) -> i64 {
+    return g.tname.len;
+}
+
+// Lean's consume_type_annotations: optParam and autoParam (2 arguments),
+// outParam and semiOutParam (1), dropped from the outside.
+fn consume(e0: i64) -> i64 / { Kn } {
+    var e = e0;
+    let w = Kn::wk();
+    while true {
+        let h = get_app_fn(e);
+        if ek(h) != K_CONST {
+            return e;
+        }
+        let n = app_nargs(e);
+        if n == 2 && (ea(h) == w.n_opt_param || ea(h) == w.n_auto_param) {
+            e = eb(ea(e));
+        } else if n == 1 && (ea(h) == w.n_out_param || ea(h) == w.n_semi_out_param) {
+            e = eb(e);
+        } else {
+            return e;
+        }
+    }
+    return e;
+}
+
+// A new free variable for binding t's domain (mk_local_decl_for).
+fn local_for(t: i64) -> i64 / { Kn } {
+    return new_local(consume(ea(t)), -1);
+}
+
+fn rec_name(n: i64) -> i64 / { Kn } {
+    return mk(K_NSTR, n, Kn::wk().n_rec, 0);
+}
+
+// The declaration as the file states it: types, then each type's
+// constructors from its `ctors` list.
+fn setup(g: Ig&, it: Item) / { Kn, Stop } {
+    let c0 = Kn::consts()[it.first];
+    g.nparams = c0.nparams;
+    g.lps = c0.lps;
+    g.unsafe_ = c0.unsafe_;
+    Kn::sc().safety = if g.unsafe_ {
+        UNSAFE
+    } else {
+        SAFE
+    };
+    let base = Kn::stk().len;
+    var p = g.lps;
+    while lk(p) == K_CONS {
+        Kn::stk().push(lparam(la(p)));
+        p = lb(p);
+    }
+    g.levels = list_of_stk(base);
+    for j in 0..it.n {
+        let c = Kn::consts()[it.first + j];
+        if c.kind != CK_INDUCT {
+            continue;
+        }
+        if c.lps != g.lps || c.nparams != g.nparams || c.unsafe_ != g.unsafe_ {
+            fail_name("inductive types of one declaration must agree on universe parameters, parameters and safety", c.name);
+        }
+        g.tname.push(c.name);
+        g.ttype.push(c.ty);
+    }
+    for j in 0..it.n {
+        for k in 0..j {
+            if Kn::consts()[it.first + j].name == Kn::consts()[it.first + k].name {
+                fail_name("already declared", Kn::consts()[it.first + j].name);
+            }
+        }
+    }
+    if g.tname.len == 0 {
+        fail("invalid empty (mutual) inductive datatype declaration, it must contain at least one inductive type.");
+    }
+    g.norig = g.tname.len;
+    for t in 0..g.tname.len {
+        g.cfirst.push(g.cname.len);
+        var cl = Kn::consts()[item_const(it, g.tname[t], CK_INDUCT)].ctors;
+        while lk(cl) == K_CONS {
+            let ci = item_const(it, la(cl), CK_CTOR);
+            if ci < 0 {
+                fail_name("constructor missing from the declaration", la(cl));
+            }
+            g.cname.push(la(cl));
+            g.ctype.push(Kn::consts()[ci].ty);
+            cl = lb(cl);
+        }
+    }
+    g.cfirst.push(g.cname.len);
+}
+
+// The constant of kind k named n among the item's, or -1.
+fn item_const(it: Item, n: i64, k: i64) -> i64 / { Kn } {
+    for j in 0..it.n {
+        let c = Kn::consts()[it.first + j];
+        if c.name == n && c.kind == k {
+            return it.first + j;
+        }
+    }
+    return -1;
+}
+
+fn names_list(g: Ig&) -> i64 / { Kn } {
+    let base = Kn::stk().len;
+    for n in g.tname {
+        Kn::stk().push(n);
+    }
+    return list_of_stk(base);
+}
+
+// Whether a name starts with `_nested`.
+fn is_nested_name(n: i64) -> bool / { Kn } {
+    var x = n;
+    while Kn::nodes()[x].k != K_NANON {
+        if x == Kn::wk().n_nested {
+            return true;
+        }
+        x = Kn::nodes()[x].a;
+    }
+    return false;
+}
+
+// check_no_nested_aux: no constant or projection names a `_nested` type.
+fn no_nested_aux(e: i64) -> bool / { Kn } {
+    let k = ek(e);
+    if k == K_CONST {
+        return !is_nested_name(ea(e));
+    }
+    if k == K_PROJ {
+        return !is_nested_name(ea(e)) && no_nested_aux(ec(e));
+    }
+    if k == K_APP || k == K_LAM || k == K_PI {
+        return no_nested_aux(ea(e)) && no_nested_aux(eb(e));
+    }
+    if k == K_LET {
+        return no_nested_aux(ea(e)) && no_nested_aux(eb(e)) && no_nested_aux(ec(e));
+    }
+    return true;
+}
+
+fn precheck(g: Ig&) / { Kn, Stop } {
+    for t in 0..g.tname.len {
+        if lbv(g.ttype[t]) > 0 || !no_nested_aux(g.ttype[t]) {
+            fail_name("invalid declaration, it uses the reserved prefix '_nested' or has loose bound variables:", g.tname[t]);
+        }
+    }
+    for c in 0..g.cname.len {
+        if lbv(g.ctype[c]) > 0 || !no_nested_aux(g.ctype[c]) {
+            fail_name("invalid declaration, it uses the reserved prefix '_nested' or has loose bound variables:", g.cname[c]);
+        }
+    }
+    let names = names_list(g);
+    for c in 0..g.cname.len {
+        uniform_occs(g.ctype[c], 0, g.nparams, names, g.levels);
+    }
+}
+
+// check_uniform_ind_occs: every occurrence of a type being declared is
+// applied to the universe levels and the parameters (bvars at depth
+// offset), at least.
+fn uniform_occs(t: i64, offset: i64, np: i64, names: i64, lvls: i64) / { Kn, Stop } {
+    let h = get_app_fn(t);
+    if ek(h) == K_CONST && list_has(names, ea(h)) {
+        let n = app_nargs(t);
+        if n <= np {
+            var ok = n == np && offset >= np && eb(h) == lvls;
+            for i in 0..np {
+                if !ok {
+                    break;
+                }
+                if ok {
+                    let a = app_arg_at(t, i);
+                    ok = ek(a) == K_BVAR && ea(a) == offset - 1 - i;
+                }
+            }
+            if !ok {
+                fail_name("invalid occurrence of datatype being declared: it must be applied to the parameters and universe levels of the mutual declaration", ea(h));
+            }
+            return;
+        }
+    }
+    let k = ek(t);
+    if k == K_APP {
+        uniform_occs(ea(t), offset, np, names, lvls);
+        uniform_occs(eb(t), offset, np, names, lvls);
+    } else if k == K_LAM || k == K_PI {
+        uniform_occs(ea(t), offset, np, names, lvls);
+        uniform_occs(eb(t), offset + 1, np, names, lvls);
+    } else if k == K_LET {
+        uniform_occs(ea(t), offset, np, names, lvls);
+        uniform_occs(eb(t), offset, np, names, lvls);
+        uniform_occs(ec(t), offset + 1, np, names, lvls);
+    } else if k == K_PROJ {
+        uniform_occs(ec(t), offset, np, names, lvls);
+    }
+}
+
+// check_inductive_types.
+fn check_types(g: Ig&) / { Kn, Stop, Sem } {
+    for t in 0..g.tname.len {
+        check_name(g.tname[t]);
+        check_name(rec_name(g.tname[t]));
+        Kn::sc().lps = g.lps;
+        infer(g.ttype[t], false);
+        var nidx = 0;
+        var i = 0;
+        var ty = whnf(g.ttype[t]);
+        while ek(ty) == K_PI {
+            if i < g.nparams {
+                if t == 0 {
+                    let p = local_for(ty);
+                    g.params.push(p);
+                    ty = inst1(eb(ty), p);
+                } else {
+                    if !is_def_eq(ea(ty), Kn::locals()[ea(g.params[i])].ty) {
+                        fail("parameters of all inductive datatypes must match");
+                    }
+                    ty = inst1(eb(ty), g.params[i]);
+                }
+                i += 1;
+            } else {
+                ty = inst1(eb(ty), local_for(ty));
+                nidx += 1;
+            }
+            ty = whnf(ty);
+        }
+        if i != g.nparams {
+            fail("number of parameters mismatch in inductive datatype declaration");
+        }
+        ty = ensure_sort(ty);
+        if t == 0 {
+            g.result = ea(ty);
+            g.not_zero = is_not_zero(g.result);
+        } else if !level_eqv(ea(ty), g.result) {
+            fail("mutually inductive types must live in the same universe");
+        }
+        g.nidx.push(nidx);
+        g.icnst.push(cnst(g.tname[t], g.levels));
+    }
+}
+
+fn has_ind_occ(g: Ig&, e: i64) -> bool / { Kn } {
+    return occurs_const(e, g.names);
+}
+
+fn compute_is_rec(g: Ig&) -> bool / { Kn } {
+    for c in 0..g.cname.len {
+        var t = g.ctype[c];
+        while ek(t) == K_PI {
+            if has_ind_occ(g, ea(t)) {
+                return true;
+            }
+            t = eb(t);
+        }
+    }
+    return false;
+}
+
+fn compute_is_refl(g: Ig&) -> bool / { Kn } {
+    for c in 0..g.cname.len {
+        var t = g.ctype[c];
+        while ek(t) == K_PI {
+            if ek(ea(t)) == K_PI && has_ind_occ(g, ea(t)) {
+                return true;
+            }
+            t = inst1(eb(t), local_for(t));
+        }
+    }
+    return false;
+}
+
+// declare_inductive_types: temporary constants for the types, as Lean
+// adds them.
+fn declare_types(g: Ig&) / { Kn } {
+    g.is_rec = compute_is_rec(g);
+    g.is_refl = compute_is_refl(g);
+    for t in 0..g.tname.len {
+        var c = blank_const(CK_INDUCT, g.tname[t], g.lps, g.ttype[t]);
+        c.nparams = g.nparams;
+        c.nindices = g.nidx[t];
+        c.all = g.names;
+        let base = Kn::stk().len;
+        for j in g.cfirst[t]..g.cfirst[t + 1] {
+            Kn::stk().push(g.cname[j]);
+        }
+        c.ctors = list_of_stk(base);
+        c.nnested = g.tname.len - g.norig;
+        c.is_rec = g.is_rec;
+        c.is_refl = g.is_refl;
+        c.unsafe_ = g.unsafe_;
+        let ci = Kn::consts().len;
+        Kn::consts().push(c);
+        env_add(ci);
+    }
+}
+
+// Whether t is `I_i As is` with As the parameters and no type being
+// declared in the indices is.
+fn is_valid_ind_app_i(g: Ig&, t: i64, i: i64) -> bool / { Kn } {
+    let h = get_app_fn(t);
+    if h != g.icnst[i] || app_nargs(t) != g.nparams + g.nidx[i] {
+        return false;
+    }
+    for j in 0..g.nparams {
+        if app_arg_at(t, j) != g.params[j] {
+            return false;
+        }
+    }
+    for j in g.nparams..app_nargs(t) {
+        if has_ind_occ(g, app_arg_at(t, j)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The type t is a valid application of: its index, or -1.
+fn valid_ind_app(g: Ig&, t: i64) -> i64 / { Kn } {
+    for i in 0..g.tname.len {
+        if is_valid_ind_app_i(g, t, i) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// The type a recursive argument of domain t is of, or -1.
+fn rec_argument(g: Ig&, t0: i64) -> i64 / { Kn, Stop, Sem } {
+    var t = whnf(t0);
+    while ek(t) == K_PI {
+        t = whnf(inst1(eb(t), local_for(t)));
+    }
+    return valid_ind_app(g, t);
+}
+
+fn check_positivity(g: Ig&, t0: i64, cn: i64) / { Kn, Stop, Sem } {
+    let t = whnf(t0);
+    if !has_ind_occ(g, t) {
+        return;
+    }
+    if ek(t) == K_PI {
+        if has_ind_occ(g, ea(t)) {
+            fail_name("has a non positive occurrence of the datatypes being declared, constructor", cn);
+        }
+        check_positivity(g, inst1(eb(t), local_for(t)), cn);
+        return;
+    }
+    if valid_ind_app(g, t) >= 0 {
+        return;
+    }
+    fail_name("contains a non valid occurrence of the datatypes being declared, constructor", cn);
+}
+
+// check_constructors, then declare_constructors.
+fn check_ctors(g: Ig&) / { Kn, Stop, Sem } {
+    for t in 0..g.tname.len {
+        for c in g.cfirst[t]..g.cfirst[t + 1] {
+            let n = g.cname[c];
+            for d in g.cfirst[t]..c {
+                if g.cname[d] == n {
+                    fail_name("duplicate constructor name", n);
+                }
+            }
+            check_name(n);
+            Kn::sc().lps = g.lps;
+            infer(g.ctype[c], false);
+            var ty = g.ctype[c];
+            var i = 0;
+            while ek(ty) == K_PI {
+                if i < g.nparams {
+                    if !is_def_eq(ea(ty), Kn::locals()[ea(g.params[i])].ty) {
+                        fail_name("constructor argument does not match inductive datatypes parameters", n);
+                    }
+                    ty = inst1(eb(ty), g.params[i]);
+                } else {
+                    let s = ensure_sort(infer(ea(ty), true));
+                    if !(is_geq(g.result, ea(s)) || normalizes_to_zero(g.result)) {
+                        fail_name("universe level of a field is too big for the corresponding inductive datatype, constructor", n);
+                    }
+                    if !g.unsafe_ {
+                        check_positivity(g, ea(ty), n);
+                    }
+                    ty = inst1(eb(ty), local_for(ty));
+                }
+                i += 1;
+            }
+            if !is_valid_ind_app_i(g, ty, t) {
+                fail_name("invalid return type for", n);
+            }
+        }
+    }
+    for t in 0..g.tname.len {
+        for c in g.cfirst[t]..g.cfirst[t + 1] {
+            var arity = 0;
+            var ty = g.ctype[c];
+            while ek(ty) == K_PI {
+                ty = eb(ty);
+                arity += 1;
+            }
+            var cc = blank_const(CK_CTOR, g.cname[c], g.lps, g.ctype[c]);
+            cc.induct = g.tname[t];
+            cc.cidx = c - g.cfirst[t];
+            cc.nparams = g.nparams;
+            cc.nfields = arity - g.nparams;
+            cc.unsafe_ = g.unsafe_;
+            let ci = Kn::consts().len;
+            Kn::consts().push(cc);
+            env_add(ci);
+        }
+    }
+}
+
+fn elim_only_at_zero(g: Ig&) -> bool / { Kn, Stop, Sem } {
+    if g.not_zero {
+        return false;
+    }
+    if g.tname.len > 1 {
+        return true;
+    }
+    let nc = g.cfirst[1] - g.cfirst[0];
+    if nc > 1 {
+        return true;
+    }
+    if nc == 0 {
+        return false;
+    }
+    var ty = g.ctype[0];
+    var i = 0;
+    let base = Kn::stk().len;
+    while ek(ty) == K_PI {
+        let fv = local_for(ty);
+        if i >= g.nparams {
+            let s = ensure_sort(infer(ea(ty), true));
+            if !normalizes_to_zero(ea(s)) {
+                Kn::stk().push(fv);
+            }
+        }
+        ty = inst1(eb(ty), fv);
+        i += 1;
+    }
+    let n = app_nargs(ty);
+    for j in base..Kn::stk().len {
+        var found = false;
+        for a in 0..n {
+            if app_arg_at(ty, a) == Kn::stk()[j] {
+                found = true;
+            }
+        }
+        if !found {
+            Kn::stk().resize(base);
+            return true;
+        }
+    }
+    Kn::stk().resize(base);
+    return false;
+}
+
+// init_elim_level and init_K_target, and the recursors' universe
+// parameters.
+fn init_elim(g: Ig&) / { Kn, Stop, Sem } {
+    if elim_only_at_zero(g) {
+        g.elim = Kn::wk().lzero;
+        g.rec_lps = g.lps;
+        g.rec_levels = g.levels;
+    } else {
+        var u = name_of("u");
+        var i = 1;
+        var s: u8[>..] = [];
+        while list_has(g.lps, u) {
+            s.clear();
+            format(s, f"u_{i}");
+            u = mk(K_NSTR, 0, mk_str(s[..]), 0);
+            i += 1;
+        }
+        g.elim = lparam(u);
+        g.rec_lps = mk(K_CONS, u, g.lps, 0);
+        g.rec_levels = mk(K_CONS, g.elim, g.levels, 0);
+    }
+    g.k_target = g.tname.len == 1 && normalizes_to_zero(g.result) && g.cfirst[1] - g.cfirst[0] == 1;
+    if g.k_target {
+        var ty = g.ctype[0];
+        var i = 0;
+        while ek(ty) == K_PI {
+            if i >= g.nparams {
+                g.k_target = false;
+                break;
+            }
+            ty = eb(ty);
+            i += 1;
+        }
+    }
+}
+
+// add_inductive (environment::add_inductive): the whole check of one
+// inductive item.
+fn check_inductive(it: Item) / { Kn, Stop, Sem } {
+    var g = Ig {};
+    setup(g, it);
+    precheck(g);
+    check_dup_lps(g.lps);
+    elim_nested(g);
+    g.names = names_list(g);
+    check_types(g);
+    declare_types(g);
+    check_ctors(g);
+    init_elim(g);
+    mk_rec_infos(g);
+    mk_recursors(g);
+    check_recursors(g);
+    restore_nested(g);
+    compare_with_file(g, it);
+    for j in 0..it.n {
+        env_add(it.first + j);
+    }
+}

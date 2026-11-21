@@ -1,0 +1,531 @@
+// Expressions (Lean's kernel/expr.cpp, instantiate.cpp, abstract.cpp):
+// constructors, application spines, and the substitutions over loose bound
+// variables, free variables and universe parameters. Each substitution is
+// one memo generation, so a DAG-shared term is walked once per offset.
+namespace kernel;
+import demand.kernel;
+import .state;
+import .level;
+
+// Memo tags: an operation's kind in the low 3 bits, its offset above.
+let T_INST: i64 = 1;
+let T_LIFT: i64 = 2;
+let T_ABS: i64 = 3;
+let T_LPS: i64 = 4;
+let T_LOWER: i64 = 5;
+let T_HASBV: i64 = 6;
+let T_FVOCC: i64 = 7;
+
+fn ek(e: i64) -> i64 / { Kn } {
+    return Kn::nodes()[e].k;
+}
+
+fn ea(e: i64) -> i64 / { Kn } {
+    return Kn::nodes()[e].a;
+}
+
+fn eb(e: i64) -> i64 / { Kn } {
+    return Kn::nodes()[e].b;
+}
+
+fn ec(e: i64) -> i64 / { Kn } {
+    return Kn::nodes()[e].c;
+}
+
+fn lbv(e: i64) -> i64 / { Kn } {
+    return Kn::nodes()[e].m >> M_SHIFT;
+}
+
+fn has_fvar(e: i64) -> bool / { Kn } {
+    return Kn::nodes()[e].m & M_FVAR != 0;
+}
+
+fn has_param(e: i64) -> bool / { Kn } {
+    return Kn::nodes()[e].m & M_PARAM != 0;
+}
+
+fn bvar(i: i64) -> i64 / { Kn } {
+    return mk(K_BVAR, i, 0, 0);
+}
+
+fn sort(l: i64) -> i64 / { Kn } {
+    return mk(K_SORT, l, 0, 0);
+}
+
+fn cnst(n: i64, ls: i64) -> i64 / { Kn } {
+    return mk(K_CONST, n, ls, 0);
+}
+
+fn app(f: i64, x: i64) -> i64 / { Kn } {
+    return mk(K_APP, f, x, 0);
+}
+
+fn lam(t: i64, b: i64) -> i64 / { Kn } {
+    return mk(K_LAM, t, b, 0);
+}
+
+fn pi(t: i64, b: i64) -> i64 / { Kn } {
+    return mk(K_PI, t, b, 0);
+}
+
+fn fvar(i: i64) -> i64 / { Kn } {
+    return mk(K_FVAR, i, 0, 0);
+}
+
+fn proj(s: i64, i: i64, e: i64) -> i64 / { Kn } {
+    return mk(K_PROJ, s, i, e);
+}
+
+fn natlit(n: i64) -> i64 / { Kn } {
+    return mk(K_NATLIT, n, 0, 0);
+}
+
+fn is_binding(e: i64) -> bool / { Kn } {
+    let k = ek(e);
+    return k == K_LAM || k == K_PI;
+}
+
+// A new free variable of type t (and value v for a let, else -1).
+fn new_local(t: i64, v: i64) -> i64 / { Kn } {
+    let i = Kn::locals().len;
+    Kn::locals().push(Local { ty: t, val: v });
+    return fvar(i);
+}
+
+fn get_app_fn(e: i64) -> i64 / { Kn } {
+    var x = e;
+    while ek(x) == K_APP {
+        x = ea(x);
+    }
+    return x;
+}
+
+fn app_nargs(e: i64) -> i64 / { Kn } {
+    var x = e;
+    var n = 0;
+    while ek(x) == K_APP {
+        x = ea(x);
+        n += 1;
+    }
+    return n;
+}
+
+// Pushes e's arguments onto stk, first argument first; its head.
+fn push_args(e: i64) -> i64 / { Kn } {
+    let n = app_nargs(e);
+    let base = Kn::stk().len;
+    Kn::stk().resize(base + n, 0);
+    var x = e;
+    var i = n;
+    while i > 0 {
+        i -= 1;
+        Kn::stk()[base + i] = eb(x);
+        x = ea(x);
+    }
+    return x;
+}
+
+// The i-th argument of e (0 the first).
+fn app_arg_at(e: i64, i: i64) -> i64 / { Kn } {
+    var x = e;
+    var k = app_nargs(e) - 1;
+    while k > i {
+        x = ea(x);
+        k -= 1;
+    }
+    return eb(x);
+}
+
+// f applied to stk[from..to].
+fn mk_app_range(f: i64, from: i64, to: i64) -> i64 / { Kn } {
+    var r = f;
+    for i in from..to {
+        r = app(r, Kn::stk()[i]);
+    }
+    return r;
+}
+
+fn is_const_named(e: i64, n: i64) -> bool / { Kn } {
+    return ek(e) == K_CONST && ea(e) == n;
+}
+
+// ---- loose bound variables -----------------------------------------------
+
+// e with bvar off + j replaced by stk[base + j] (lifted by off) for j < n,
+// and bvars past off + n lowered by n (Lean's instantiate).
+fn instantiate(e: i64, base: i64, n: i64) -> i64 / { Kn } {
+    if lbv(e) == 0 || n == 0 {
+        return e;
+    }
+    memo_new();
+    return inst_rec(e, 0, base, n);
+}
+
+fn inst_rec(e: i64, off: i64, base: i64, n: i64) -> i64 / { Kn } {
+    if lbv(e) <= off {
+        return e;
+    }
+    let k = ek(e);
+    if k == K_BVAR {
+        let i = ea(e);
+        if i < off + n {
+            let v = Kn::stk()[base + i - off];
+            if off == 0 || lbv(v) == 0 {
+                return v;
+            }
+            return lift_rec(v, 0, off);
+        }
+        return bvar(i - n);
+    }
+    let tag = off * 8 + T_INST;
+    let c = memo_get(tag, e, 0);
+    if c >= 0 {
+        return c;
+    }
+    var r = e;
+    if k == K_APP {
+        r = app(inst_rec(ea(e), off, base, n), inst_rec(eb(e), off, base, n));
+    } else if k == K_LAM || k == K_PI {
+        r = mk(k, inst_rec(ea(e), off, base, n), inst_rec(eb(e), off + 1, base, n), 0);
+    } else if k == K_LET {
+        r = mk(K_LET, inst_rec(ea(e), off, base, n), inst_rec(eb(e), off, base, n), inst_rec(ec(e), off + 1, base, n));
+    } else if k == K_PROJ {
+        r = proj(ea(e), eb(e), inst_rec(ec(e), off, base, n));
+    }
+    memo_put(tag, e, 0, r);
+    return r;
+}
+
+// bvars at or above s raised by d (Lean's lift_loose_bvars), within the
+// current memo generation.
+fn lift_rec(e: i64, s: i64, d: i64) -> i64 / { Kn } {
+    if lbv(e) <= s {
+        return e;
+    }
+    let k = ek(e);
+    if k == K_BVAR {
+        return bvar(ea(e) + d);
+    }
+    let tag = s * 8 + T_LIFT;
+    let c = memo_get(tag, e, d);
+    if c >= 0 {
+        return c;
+    }
+    var r = e;
+    if k == K_APP {
+        r = app(lift_rec(ea(e), s, d), lift_rec(eb(e), s, d));
+    } else if k == K_LAM || k == K_PI {
+        r = mk(k, lift_rec(ea(e), s, d), lift_rec(eb(e), s + 1, d), 0);
+    } else if k == K_LET {
+        r = mk(K_LET, lift_rec(ea(e), s, d), lift_rec(eb(e), s, d), lift_rec(ec(e), s + 1, d));
+    } else if k == K_PROJ {
+        r = proj(ea(e), eb(e), lift_rec(ec(e), s, d));
+    }
+    memo_put(tag, e, d, r);
+    return r;
+}
+
+// bvars at or above s lowered by d (Lean's lower_loose_bvars).
+fn lower_loose(e: i64, s: i64, d: i64) -> i64 / { Kn } {
+    if lbv(e) <= s {
+        return e;
+    }
+    memo_new();
+    return lower_rec(e, s, d);
+}
+
+fn lower_rec(e: i64, s: i64, d: i64) -> i64 / { Kn } {
+    if lbv(e) <= s {
+        return e;
+    }
+    let k = ek(e);
+    if k == K_BVAR {
+        return bvar(ea(e) - d);
+    }
+    let tag = s * 8 + T_LOWER;
+    let c = memo_get(tag, e, d);
+    if c >= 0 {
+        return c;
+    }
+    var r = e;
+    if k == K_APP {
+        r = app(lower_rec(ea(e), s, d), lower_rec(eb(e), s, d));
+    } else if k == K_LAM || k == K_PI {
+        r = mk(k, lower_rec(ea(e), s, d), lower_rec(eb(e), s + 1, d), 0);
+    } else if k == K_LET {
+        r = mk(K_LET, lower_rec(ea(e), s, d), lower_rec(eb(e), s, d), lower_rec(ec(e), s + 1, d));
+    } else if k == K_PROJ {
+        r = proj(ea(e), eb(e), lower_rec(ec(e), s, d));
+    }
+    memo_put(tag, e, d, r);
+    return r;
+}
+
+// Whether bvar i occurs loose in e.
+fn has_loose_bvar(e: i64, i: i64) -> bool / { Kn } {
+    if lbv(e) <= i {
+        return false;
+    }
+    memo_new();
+    return hasbv_rec(e, i);
+}
+
+fn hasbv_rec(e: i64, i: i64) -> bool / { Kn } {
+    if lbv(e) <= i {
+        return false;
+    }
+    let k = ek(e);
+    if k == K_BVAR {
+        return ea(e) == i;
+    }
+    let tag = i * 8 + T_HASBV;
+    let c = memo_get(tag, e, 0);
+    if c >= 0 {
+        return c == 1;
+    }
+    var r = false;
+    if k == K_APP {
+        r = hasbv_rec(ea(e), i) || hasbv_rec(eb(e), i);
+    } else if k == K_LAM || k == K_PI {
+        r = hasbv_rec(ea(e), i) || hasbv_rec(eb(e), i + 1);
+    } else if k == K_LET {
+        r = hasbv_rec(ea(e), i) || hasbv_rec(eb(e), i) || hasbv_rec(ec(e), i + 1);
+    } else if k == K_PROJ {
+        r = hasbv_rec(ec(e), i);
+    }
+    memo_put(tag, e, 0, if r {
+        1
+    } else {
+        0
+    });
+    return r;
+}
+
+// The body of a binding instantiated with v.
+fn inst1(body: i64, v: i64) -> i64 / { Kn } {
+    if lbv(body) == 0 {
+        return body;
+    }
+    let base = Kn::stk().len;
+    Kn::stk().push(v);
+    let r = instantiate(body, base, 1);
+    Kn::stk().resize(base);
+    return r;
+}
+
+// Lean's instantiate_rev: bvar j becomes stk[from + n - 1 - j].
+fn instantiate_rev(e: i64, from: i64, n: i64) -> i64 / { Kn } {
+    if lbv(e) == 0 || n == 0 {
+        return e;
+    }
+    let base = Kn::stk().len;
+    var j = n;
+    while j > 0 {
+        j -= 1;
+        Kn::stk().push(Kn::stk()[from + j]);
+    }
+    let r = instantiate(e, base, n);
+    Kn::stk().resize(base);
+    return r;
+}
+
+// ---- free variables -----------------------------------------------------
+
+// e with the free variables stk[from..from + n] replaced by bound
+// variables, the last innermost (Lean's abstract): the fvar at position j
+// becomes bvar(off + n - 1 - j) under off binders.
+fn abstract_fvars(e: i64, from: i64, n: i64) -> i64 / { Kn } {
+    if !has_fvar(e) || n == 0 {
+        return e;
+    }
+    let nl = Kn::locals().len;
+    while Kn::abs_pos().len < nl {
+        Kn::abs_pos().push(0);
+    }
+    for j in 0..n {
+        Kn::abs_pos()[ea(Kn::stk()[from + j])] = j + 1;
+    }
+    memo_new();
+    let r = abs_rec(e, 0, n);
+    for j in 0..n {
+        Kn::abs_pos()[ea(Kn::stk()[from + j])] = 0;
+    }
+    return r;
+}
+
+fn abs_rec(e: i64, off: i64, n: i64) -> i64 / { Kn } {
+    if !has_fvar(e) {
+        return e;
+    }
+    let k = ek(e);
+    if k == K_FVAR {
+        let l = ea(e);
+        if l < Kn::abs_pos().len && Kn::abs_pos()[l] > 0 {
+            return bvar(off + n - Kn::abs_pos()[l]);
+        }
+        return e;
+    }
+    let tag = off * 8 + T_ABS;
+    let c = memo_get(tag, e, 0);
+    if c >= 0 {
+        return c;
+    }
+    var r = e;
+    if k == K_APP {
+        r = app(abs_rec(ea(e), off, n), abs_rec(eb(e), off, n));
+    } else if k == K_LAM || k == K_PI {
+        r = mk(k, abs_rec(ea(e), off, n), abs_rec(eb(e), off + 1, n), 0);
+    } else if k == K_LET {
+        r = mk(K_LET, abs_rec(ea(e), off, n), abs_rec(eb(e), off, n), abs_rec(ec(e), off + 1, n));
+    } else if k == K_PROJ {
+        r = proj(ea(e), eb(e), abs_rec(ec(e), off, n));
+    }
+    memo_put(tag, e, 0, r);
+    return r;
+}
+
+// Lean's local_ctx::mk_binding: Pi (or lambda) over the free variables
+// stk[from..from + n] (let-bound ones make `let`s, dropped when unused if
+// drop_dead), with body b.
+fn mk_binding(is_lam: bool, from: i64, n: i64, b: i64, drop_dead: bool) -> i64 / { Kn } {
+    var r = abstract_fvars(b, from, n);
+    var i = n;
+    while i > 0 {
+        i -= 1;
+        let loc = Kn::locals()[ea(Kn::stk()[from + i])];
+        let ty = abstract_fvars(loc.ty, from, i);
+        if loc.val >= 0 {
+            if !drop_dead || has_loose_bvar(r, 0) {
+                r = mk(K_LET, ty, abstract_fvars(loc.val, from, i), r);
+            } else {
+                r = lower_loose(r, 1, 1);
+            }
+        } else if is_lam {
+            r = lam(ty, r);
+        } else {
+            r = pi(ty, r);
+        }
+    }
+    return r;
+}
+
+fn mk_pi_n(from: i64, n: i64, b: i64) -> i64 / { Kn } {
+    return mk_binding(false, from, n, b, false);
+}
+
+fn mk_lam_n(from: i64, n: i64, b: i64) -> i64 / { Kn } {
+    return mk_binding(true, from, n, b, false);
+}
+
+// Whether the constant named n (any constant whose name satisfies the
+// caller's test is a different matter) occurs in e: whether e mentions
+// any of the names in the list ns as a constant.
+fn occurs_const(e: i64, ns: i64) -> bool / { Kn } {
+    memo_new();
+    return occ_rec(e, ns);
+}
+
+fn occ_rec(e: i64, ns: i64) -> bool / { Kn } {
+    let k = ek(e);
+    if k == K_CONST {
+        return list_has(ns, ea(e));
+    }
+    if k != K_APP && k != K_LAM && k != K_PI && k != K_LET && k != K_PROJ {
+        return false;
+    }
+    let c = memo_get(T_FVOCC, e, ns);
+    if c >= 0 {
+        return c == 1;
+    }
+    var r = false;
+    if k == K_APP || k == K_LAM || k == K_PI {
+        r = occ_rec(ea(e), ns) || occ_rec(eb(e), ns);
+    } else if k == K_LET {
+        r = occ_rec(ea(e), ns) || occ_rec(eb(e), ns) || occ_rec(ec(e), ns);
+    } else {
+        r = occ_rec(ec(e), ns);
+    }
+    memo_put(T_FVOCC, e, ns, if r {
+        1
+    } else {
+        0
+    });
+    return r;
+}
+
+// ---- universe parameters --------------------------------------------------
+
+fn level_list_inst(ls: i64, ps: i64, us: i64) -> i64 / { Kn } {
+    if lk(ls) == K_NIL {
+        return ls;
+    }
+    let h = level_inst(la(ls), ps, us);
+    let t = level_list_inst(lb(ls), ps, us);
+    if h == la(ls) && t == lb(ls) {
+        return ls;
+    }
+    return mk(K_CONS, h, t, 0);
+}
+
+// e with universe parameters ps (a name list) replaced by levels us.
+fn inst_lparams(e: i64, ps: i64, us: i64) -> i64 / { Kn } {
+    if !has_param(e) || lk(ps) == K_NIL {
+        return e;
+    }
+    memo_new();
+    return lps_rec(e, ps, us);
+}
+
+fn lps_rec(e: i64, ps: i64, us: i64) -> i64 / { Kn } {
+    if !has_param(e) {
+        return e;
+    }
+    let k = ek(e);
+    if k == K_SORT {
+        return sort(level_inst(ea(e), ps, us));
+    }
+    if k == K_CONST {
+        return cnst(ea(e), level_list_inst(eb(e), ps, us));
+    }
+    let c = memo_get(T_LPS, e, 0);
+    if c >= 0 {
+        return c;
+    }
+    var r = e;
+    if k == K_APP || k == K_LAM || k == K_PI {
+        r = mk(k, lps_rec(ea(e), ps, us), lps_rec(eb(e), ps, us), 0);
+    } else if k == K_LET {
+        r = mk(K_LET, lps_rec(ea(e), ps, us), lps_rec(eb(e), ps, us), lps_rec(ec(e), ps, us));
+    } else if k == K_PROJ {
+        r = proj(ea(e), eb(e), lps_rec(ec(e), ps, us));
+    }
+    memo_put(T_LPS, e, 0, r);
+    return r;
+}
+
+// Lean's cheap_beta_reduce.
+fn cheap_beta(e: i64) -> i64 / { Kn } {
+    if ek(e) != K_APP {
+        return e;
+    }
+    var f = get_app_fn(e);
+    if ek(f) != K_LAM {
+        return e;
+    }
+    let base = Kn::stk().len;
+    push_args(e);
+    let n = Kn::stk().len - base;
+    var i = 0;
+    while ek(f) == K_LAM && i < n {
+        i += 1;
+        f = eb(f);
+    }
+    var r = e;
+    if lbv(f) == 0 {
+        r = mk_app_range(f, base + i, base + n);
+    } else if ek(f) == K_BVAR {
+        r = mk_app_range(Kn::stk()[base + i - ea(f) - 1], base + i, base + n);
+    }
+    Kn::stk().resize(base);
+    return r;
+}

@@ -1,0 +1,640 @@
+// Weak head normal form (Lean's type_checker.cpp whnf_core, whnf,
+// reduce_nat; inductive.h's inductive_reduce_rec; quot.h's
+// quot_reduce_rec): beta, zeta, projections, iota with K and structure eta,
+// quotients, delta, and the Nat and String literal extensions.
+namespace kernel;
+import demand.kernel;
+import .state;
+import .level;
+import .expr;
+import .nat;
+import .infer;
+import .defeq;
+import .semantics;
+
+// Cache tags (state.honk cache_get).
+let C_WHNF_CORE: i64 = 1;
+let C_WHNF: i64 = 2;
+let C_INFER: i64 = 3;
+let C_EQ_OK: i64 = 4;
+let C_EQ_FAIL: i64 = 5;
+let C_UNFOLD: i64 = 6;
+
+fn is_let_fvar(e: i64) -> bool / { Kn } {
+    return ek(e) == K_FVAR && Kn::locals()[ea(e)].val >= 0;
+}
+
+fn whnf_core(e: i64, cheap_rec: bool, cheap_proj: bool) -> i64 / { Kn, Stop, Sem } {
+    let k = ek(e);
+    if k == K_BVAR || k == K_SORT || k == K_PI || k == K_CONST || k == K_LAM || k == K_NATLIT || k == K_STRLIT {
+        return e;
+    }
+    if k == K_FVAR && !is_let_fvar(e) {
+        return e;
+    }
+    let c = cache_get(C_WHNF_CORE, e, 0);
+    if c >= 0 {
+        return c;
+    }
+    if k == K_FVAR {
+        return whnf_core(Kn::locals()[ea(e)].val, cheap_rec, cheap_proj);
+    }
+    var r = e;
+    if k == K_PROJ {
+        let m = reduce_proj(e, cheap_rec, cheap_proj);
+        if m >= 0 {
+            r = whnf_core(m, cheap_rec, cheap_proj);
+        }
+    } else if k == K_APP {
+        let base = Kn::stk().len;
+        let f0 = push_args(e);
+        let n = Kn::stk().len - base;
+        var f = whnf_core(f0, cheap_rec, cheap_proj);
+        if ek(f) == K_LAM {
+            var m = 1;
+            while ek(eb(f)) == K_LAM && m < n {
+                f = eb(f);
+                m += 1;
+            }
+            let body = instantiate_rev(eb(f), base, m);
+            let x = mk_app_range(body, base + m, base + n);
+            Kn::stk().resize(base);
+            r = whnf_core(x, cheap_rec, cheap_proj);
+        } else if f == f0 {
+            Kn::stk().resize(base);
+            let red = reduce_recursor(e, cheap_rec, cheap_proj);
+            if red >= 0 {
+                return whnf_core(red, cheap_rec, cheap_proj);
+            }
+            return e;
+        } else {
+            let x = mk_app_range(f, base, base + n);
+            Kn::stk().resize(base);
+            r = whnf_core(x, cheap_rec, cheap_proj);
+        }
+    } else if k == K_LET {
+        r = whnf_core(inst1(ec(e), eb(e)), cheap_rec, cheap_proj);
+    }
+    if !cheap_rec && !cheap_proj {
+        cache_put(C_WHNF_CORE, e, 0, r);
+    }
+    return r;
+}
+
+// The whnf a recursor's major premise gets: whnf_core when cheap.
+fn whnf_x(e: i64, cheap_rec: bool, cheap_proj: bool) -> i64 / { Kn, Stop, Sem } {
+    if cheap_rec {
+        return whnf_core(e, cheap_rec, cheap_proj);
+    }
+    return whnf(e);
+}
+
+fn reduce_recursor(e: i64, cheap_rec: bool, cheap_proj: bool) -> i64 / { Kn, Stop, Sem } {
+    if Kn::sc().quot_init {
+        let r = quot_reduce(e);
+        if r >= 0 {
+            return r;
+        }
+    }
+    return ind_reduce(e, cheap_rec, cheap_proj);
+}
+
+fn quot_reduce(e: i64) -> i64 / { Kn, Stop, Sem } {
+    let f = get_app_fn(e);
+    if ek(f) != K_CONST || !is_quot_const(ea(f)) {
+        return -1;
+    }
+    var mk_pos = 0;
+    if ea(f) == Kn::wk().n_quot_lift {
+        mk_pos = 5;
+    } else if ea(f) == Kn::wk().n_quot_ind {
+        mk_pos = 4;
+    } else {
+        return -1;
+    }
+    let n = app_nargs(e);
+    if n <= mk_pos {
+        return -1;
+    }
+    let mkv = whnf(app_arg_at(e, mk_pos));
+    let mk_fn = get_app_fn(mkv);
+    if !is_const_named(mk_fn, Kn::wk().n_quot_mk) || !is_quot_const(ea(mk_fn)) || app_nargs(mkv) != 3 {
+        return -1;
+    }
+    let base = Kn::stk().len;
+    push_args(e);
+    var r = app(Kn::stk()[base + 3], eb(mkv));
+    r = mk_app_range(r, base + mk_pos + 1, base + n);
+    Kn::stk().resize(base);
+    return r;
+}
+
+// The inductive type of recursor ci's major premise (recursor_val
+// get_major_induct): the head of the domain after major_idx binders.
+fn major_induct(ci: i64) -> i64 / { Kn } {
+    let c = Kn::consts()[ci];
+    var t = c.ty;
+    let n = c.nparams + c.nmotives + c.nminors + c.nindices;
+    for i in 0..n {
+        if !is_binding(t) {
+            return -1;
+        }
+        t = eb(t);
+    }
+    if !is_binding(t) {
+        return -1;
+    }
+    let h = get_app_fn(ea(t));
+    if ek(h) != K_CONST {
+        return -1;
+    }
+    return ea(h);
+}
+
+fn is_ctor_app(e: i64) -> bool / { Kn } {
+    let f = get_app_fn(e);
+    if ek(f) != K_CONST {
+        return false;
+    }
+    let ci = env_find(ea(f));
+    return ci >= 0 && Kn::consts()[ci].kind == CK_CTOR;
+}
+
+fn is_non_rec_structure(n: i64) -> bool / { Kn } {
+    let ci = env_find(n);
+    if ci < 0 {
+        return false;
+    }
+    let c = Kn::consts()[ci];
+    return c.kind == CK_INDUCT && list_len(c.ctors) == 1 && c.nindices == 0 && !c.is_rec;
+}
+
+// The first constructor of inductive n applied to t's universe levels and
+// first nparams arguments (mk_nullary_cnstr), or -1.
+fn mk_nullary_ctor(t: i64, nparams: i64) -> i64 / { Kn } {
+    let h = get_app_fn(t);
+    if ek(h) != K_CONST {
+        return -1;
+    }
+    let ci = env_find(ea(h));
+    if ci < 0 || Kn::consts()[ci].kind != CK_INDUCT || lk(Kn::consts()[ci].ctors) != K_CONS {
+        return -1;
+    }
+    let base = Kn::stk().len;
+    push_args(t);
+    let n = Kn::stk().len - base;
+    if n < nparams {
+        Kn::stk().resize(base);
+        return -1;
+    }
+    let r = mk_app_range(cnst(la(Kn::consts()[ci].ctors), eb(h)), base, base + nparams);
+    Kn::stk().resize(base);
+    return r;
+}
+
+fn to_ctor_when_k(rc: i64, e: i64, cheap_rec: bool, cheap_proj: bool) -> i64 / { Kn, Stop, Sem } {
+    let app_type = whnf_x(infer(e, true), cheap_rec, cheap_proj);
+    let h = get_app_fn(app_type);
+    if ek(h) != K_CONST || ea(h) != major_induct(rc) {
+        return e;
+    }
+    let nc = mk_nullary_ctor(app_type, Kn::consts()[rc].nparams);
+    if nc < 0 {
+        return e;
+    }
+    if !is_def_eq(app_type, infer(nc, true)) {
+        return e;
+    }
+    return nc;
+}
+
+// e as `mk e.1 ... e.n` when its type is a non-recursive structure
+// (expand_eta_struct), else e.
+fn expand_eta_struct(e_type: i64, e: i64) -> i64 / { Kn } {
+    let h = get_app_fn(e_type);
+    if ek(h) != K_CONST {
+        return e;
+    }
+    let ii = env_find(ea(h));
+    if ii < 0 || lk(Kn::consts()[ii].ctors) != K_CONS {
+        return e;
+    }
+    let ctor = env_find(la(Kn::consts()[ii].ctors));
+    if ctor < 0 {
+        return e;
+    }
+    let cc = Kn::consts()[ctor];
+    let base = Kn::stk().len;
+    push_args(e_type);
+    var r = mk_app_range(cnst(cc.name, eb(h)), base, base + min_i(cc.nparams, Kn::stk().len - base));
+    Kn::stk().resize(base);
+    for i in 0..cc.nfields {
+        r = app(r, proj(ea(h), i, e));
+    }
+    return r;
+}
+
+fn min_i(x: i64, y: i64) -> i64 {
+    if x < y {
+        return x;
+    }
+    return y;
+}
+
+fn to_ctor_when_structure(induct: i64, e: i64, cheap_rec: bool, cheap_proj: bool) -> i64 / { Kn, Stop, Sem } {
+    if !is_non_rec_structure(induct) || is_ctor_app(e) {
+        return e;
+    }
+    let e_type = whnf_x(infer(e, true), cheap_rec, cheap_proj);
+    if !is_const_named(get_app_fn(e_type), induct) {
+        return e;
+    }
+    if is_prop(e_type) {
+        return e;
+    }
+    return expand_eta_struct(e_type, e);
+}
+
+fn ind_reduce(e: i64, cheap_rec: bool, cheap_proj: bool) -> i64 / { Kn, Stop, Sem } {
+    let rf = get_app_fn(e);
+    if ek(rf) != K_CONST {
+        return -1;
+    }
+    let rc = env_find(ea(rf));
+    if rc < 0 || Kn::consts()[rc].kind != CK_REC {
+        return -1;
+    }
+    let rv = Kn::consts()[rc];
+    let major_idx = rv.nparams + rv.nmotives + rv.nminors + rv.nindices;
+    let nargs = app_nargs(e);
+    if major_idx >= nargs {
+        return -1;
+    }
+    var major = app_arg_at(e, major_idx);
+    if rv.k {
+        major = to_ctor_when_k(rc, major, cheap_rec, cheap_proj);
+    }
+    major = whnf_x(major, cheap_rec, cheap_proj);
+    if ek(major) == K_NATLIT {
+        major = nat_lit_to_ctor(major);
+    } else if ek(major) == K_STRLIT {
+        major = whnf_x(string_lit_to_ctor(major), cheap_rec, cheap_proj);
+    } else {
+        major = to_ctor_when_structure(major_induct(rc), major, cheap_rec, cheap_proj);
+    }
+    let mh = get_app_fn(major);
+    if ek(mh) != K_CONST {
+        return -1;
+    }
+    var rule = -1;
+    for i in 0..rv.nrules {
+        if Kn::rules()[rv.rule0 + i].ctor == ea(mh) {
+            rule = rv.rule0 + i;
+            break;
+        }
+    }
+    if rule < 0 {
+        return -1;
+    }
+    let rr = Kn::rules()[rule];
+    let nmajor = app_nargs(major);
+    if rr.nfields > nmajor || list_len(eb(rf)) != rv.nlps {
+        return -1;
+    }
+    var rhs = inst_lparams(rr.rhs, rv.lps, eb(rf));
+    let base = Kn::stk().len;
+    push_args(e);
+    rhs = mk_app_range(rhs, base, base + rv.nparams + rv.nmotives + rv.nminors);
+    let mbase = Kn::stk().len;
+    push_args(major);
+    rhs = mk_app_range(rhs, mbase + nmajor - rr.nfields, mbase + nmajor);
+    rhs = mk_app_range(rhs, base + major_idx + 1, base + nargs);
+    Kn::stk().resize(base);
+    return rhs;
+}
+
+fn reduce_proj(e: i64, cheap_rec: bool, cheap_proj: bool) -> i64 / { Kn, Stop, Sem } {
+    var c = ec(e);
+    if cheap_proj {
+        c = whnf_core(c, cheap_rec, cheap_proj);
+    } else {
+        c = whnf(c);
+    }
+    return reduce_proj_core(c, ea(e), eb(e));
+}
+
+fn reduce_proj_core(c0: i64, sname: i64, idx: i64) -> i64 / { Kn, Stop, Sem } {
+    var c = c0;
+    if ek(c) == K_STRLIT {
+        c = whnf(string_lit_to_ctor(c));
+    }
+    let h = get_app_fn(c);
+    if ek(h) != K_CONST {
+        return -1;
+    }
+    let ci = env_find(ea(h));
+    if ci < 0 || Kn::consts()[ci].kind != CK_CTOR || Kn::consts()[ci].induct != sname {
+        return -1;
+    }
+    let np = Kn::consts()[ci].nparams;
+    if np + idx < app_nargs(c) {
+        return app_arg_at(c, np + idx);
+    }
+    return -1;
+}
+
+// The definition or theorem e's head unfolds to, or -1 (is_delta).
+fn is_delta(e: i64) -> i64 / { Kn } {
+    let f = get_app_fn(e);
+    if ek(f) != K_CONST {
+        return -1;
+    }
+    let ci = env_find(ea(f));
+    if ci < 0 {
+        return -1;
+    }
+    let c = Kn::consts()[ci];
+    if (c.kind == CK_DEF || c.kind == CK_THM) && list_len(eb(f)) == c.nlps {
+        return ci;
+    }
+    return -1;
+}
+
+fn unfold_core(e: i64) -> i64 / { Kn } {
+    if ek(e) != K_CONST {
+        return -1;
+    }
+    let ci = is_delta(e);
+    if ci < 0 {
+        return -1;
+    }
+    let c = Kn::consts()[ci];
+    if c.nlps == 0 {
+        return c.val;
+    }
+    let u = cache_get(C_UNFOLD, e, 0);
+    if u >= 0 {
+        return u;
+    }
+    let r = inst_lparams(c.val, c.lps, eb(e));
+    cache_put(C_UNFOLD, e, 0, r);
+    return r;
+}
+
+fn unfold_definition(e: i64) -> i64 / { Kn } {
+    if ek(e) != K_APP {
+        return unfold_core(e);
+    }
+    let base = Kn::stk().len;
+    let f0 = push_args(e);
+    let f = unfold_core(f0);
+    var r = -1;
+    if f >= 0 {
+        r = mk_app_range(f, base, Kn::stk().len);
+    }
+    Kn::stk().resize(base);
+    return r;
+}
+
+fn whnf(e: i64) -> i64 / { Kn, Stop, Sem } {
+    let k = ek(e);
+    if k == K_BVAR || k == K_SORT || k == K_PI || k == K_NATLIT || k == K_STRLIT {
+        return e;
+    }
+    if k == K_FVAR && !is_let_fvar(e) {
+        return e;
+    }
+    let c = cache_get(C_WHNF, e, 0);
+    if c >= 0 {
+        return c;
+    }
+    var t = e;
+    while true {
+        let t1 = whnf_core(t, false, false);
+        let v = reduce_nat(t1);
+        if v >= 0 {
+            cache_put(C_WHNF, e, 0, v);
+            return v;
+        }
+        let h = honk_reduce(t1);
+        if h >= 0 {
+            cache_put(C_WHNF, e, 0, h);
+            return h;
+        }
+        let nx = unfold_definition(t1);
+        if nx >= 0 {
+            t = nx;
+        } else {
+            cache_put(C_WHNF, e, 0, t1);
+            return t1;
+        }
+    }
+    return t;
+}
+
+// ---- literals -----------------------------------------------------------
+
+fn nat_lit_to_ctor(e: i64) -> i64 / { Kn } {
+    let v = ea(e);
+    if nat_is_zero(v) {
+        return Kn::wk().e_nat_zero;
+    }
+    return app(Kn::wk().e_nat_succ, natlit(nat_sub(v, nat_of_u64(1))));
+}
+
+// `String.ofList [Char.ofNat c, ...]` of a string literal's code points.
+fn string_lit_to_ctor(e: i64) -> i64 / { Kn } {
+    let s = Kn::nodes()[ea(e)];
+    let base = Kn::stk().len;
+    var i = 0;
+    while i < s.b {
+        let b0 = Kn::bytes()[s.a + i] as i64;
+        var cp = b0;
+        var n = 1;
+        if b0 >= 240 && i + 3 < s.b {
+            cp = b0 & 7;
+            n = 4;
+        } else if b0 >= 224 && i + 2 < s.b {
+            cp = b0 & 15;
+            n = 3;
+        } else if b0 >= 192 && i + 1 < s.b {
+            cp = b0 & 31;
+            n = 2;
+        }
+        for j in 1..n {
+            cp = (cp << 6) | ((Kn::bytes()[s.a + i + j] as i64) & 63);
+        }
+        Kn::stk().push(cp);
+        i += n;
+    }
+    var r = Kn::wk().e_list_nil_char;
+    var j = Kn::stk().len;
+    while j > base {
+        j -= 1;
+        let ch = app(Kn::wk().e_char_of_nat, natlit(nat_of_u64(Kn::stk()[j] as! u64)));
+        r = app(app(Kn::wk().e_list_cons_char, ch), r);
+    }
+    Kn::stk().resize(base);
+    return app(Kn::wk().e_string_mk, r);
+}
+
+fn is_nat_lit_ext(e: i64) -> bool / { Kn } {
+    return e == Kn::wk().e_nat_zero || ek(e) == K_NATLIT;
+}
+
+fn nat_val(e: i64) -> i64 / { Kn } {
+    if ek(e) == K_NATLIT {
+        return ea(e);
+    }
+    return nat_of_u64(0);
+}
+
+// Whether f is the constant named n with no universe levels.
+fn is_plain(f: i64, n: i64) -> bool / { Kn } {
+    return ek(f) == K_CONST && ea(f) == n && lk(eb(f)) == K_NIL;
+}
+
+// Lean's nat_size_in_bytes: a word for a scalar (below 2^63), else its
+// 64-bit GMP limbs.
+fn nat_bytes(v: i64) -> i64 / { Kn } {
+    if nat_bits(v) <= 63 {
+        return 8;
+    }
+    return (nlen(v) + 1) / 2 * 8;
+}
+
+fn check_nat_size(v: i64) / { Kn, Stop } {
+    if nat_bytes(v) > Kn::sc().nat_max {
+        fail("the kernel refused a `Nat` numeral because its size exceeds the maximum");
+    }
+}
+
+fn bool_lit(b: bool) -> i64 / { Kn } {
+    if b {
+        return Kn::wk().e_bool_true;
+    }
+    return Kn::wk().e_bool_false;
+}
+
+// Lean's reduce_nat: a Nat operation on literals, or -1.
+fn reduce_nat(e: i64) -> i64 / { Kn, Stop, Sem } {
+    let n = app_nargs(e);
+    let w = Kn::wk();
+    if n == 1 {
+        if ea(e) == w.e_nat_succ {
+            let x = whnf(eb(e));
+            if !is_nat_lit_ext(x) {
+                return -1;
+            }
+            let v = nat_add(nat_val(x), nat_of_u64(1));
+            check_nat_size(v);
+            return natlit(v);
+        }
+        return -1;
+    }
+    if n != 2 {
+        return -1;
+    }
+    let f = ea(ea(e));
+    if ek(f) != K_CONST || lk(eb(f)) != K_NIL {
+        return -1;
+    }
+    let fname = ea(f);
+    var op = -1;
+    if fname == w.n_nat_add {
+        op = 0;
+    } else if fname == w.n_nat_sub {
+        op = 1;
+    } else if fname == w.n_nat_mul {
+        op = 2;
+    } else if fname == w.n_nat_pow {
+        op = 3;
+    } else if fname == w.n_nat_gcd {
+        op = 4;
+    } else if fname == w.n_nat_mod {
+        op = 5;
+    } else if fname == w.n_nat_div {
+        op = 6;
+    } else if fname == w.n_nat_beq {
+        op = 7;
+    } else if fname == w.n_nat_ble {
+        op = 8;
+    } else if fname == w.n_nat_land {
+        op = 9;
+    } else if fname == w.n_nat_lor {
+        op = 10;
+    } else if fname == w.n_nat_xor {
+        op = 11;
+    } else if fname == w.n_nat_shl {
+        op = 12;
+    } else if fname == w.n_nat_shr {
+        op = 13;
+    } else {
+        return -1;
+    }
+    let x = whnf(eb(ea(e)));
+    if !is_nat_lit_ext(x) {
+        return -1;
+    }
+    let y = whnf(eb(e));
+    if !is_nat_lit_ext(y) {
+        return -1;
+    }
+    let a = nat_val(x);
+    let b = nat_val(y);
+    if op == 7 {
+        return bool_lit(nat_cmp(a, b) == 0);
+    }
+    if op == 8 {
+        return bool_lit(nat_cmp(a, b) <= 0);
+    }
+    var r = a;
+    if op == 0 {
+        r = nat_add(a, b);
+        check_nat_size(r);
+    } else if op == 1 {
+        r = nat_sub(a, b);
+    } else if op == 2 {
+        r = nat_mul(a, b);
+        check_nat_size(r);
+    } else if op == 3 {
+        let k, small = nat_u64(b);
+        if !small || k > 4294967295 {
+            fail("the kernel refused to evaluate `Nat.pow` because its second argument does not fit in a 32-bit unsigned integer");
+        }
+        let ki = k as! i64;
+        if nat_cmp(a, nat_of_u64(1)) > 0 && ki != 0 && nat_bytes(a) > Kn::sc().nat_max / ki {
+            fail("the kernel refused to evaluate `Nat.pow` because the result would exceed the maximum numeral size");
+        }
+        r = nat_pow(a, ki);
+    } else if op == 4 {
+        r = nat_gcd(a, b);
+    } else if op == 5 {
+        let q, m = nat_divmod(a, b);
+        r = m;
+    } else if op == 6 {
+        let q, m = nat_divmod(a, b);
+        r = q;
+    } else if op == 9 || op == 10 || op == 11 {
+        r = nat_bitwise(op - 9, a, b);
+    } else if op == 12 {
+        if !nat_is_zero(a) {
+            let k, small = nat_u64(b);
+            if !small || k > 4294967295 {
+                fail("the kernel refused to evaluate `Nat.shiftLeft` because its second argument does not fit in a 32-bit unsigned integer");
+            }
+            if nat_bytes(a) + (k as! i64) / 8 + 1 > Kn::sc().nat_max {
+                fail("the kernel refused a `Nat` numeral because its size exceeds the maximum");
+            }
+            r = nat_shl(a, k as! i64);
+        }
+    } else {
+        let k, small = nat_u64(b);
+        if !small || (k as! i64) < 0 {
+            r = nat_of_u64(0);
+        } else {
+            r = nat_shr(a, k as! i64);
+        }
+    }
+    return natlit(r);
+}

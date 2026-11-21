@@ -1,0 +1,390 @@
+// Nested inductive types (Lean's inductive.cpp elim_nested_inductive_fn,
+// mk_aux_rec_name_map and restore_nested): each nested occurrence `I Ds`
+// of a type being declared inside a parameter of a previous inductive I
+// becomes an auxiliary type `_nested.I_<k>` of the mutual declaration (with
+// copies of I's constructors), the declaration is checked as a mutual one,
+// and its recursors, rules and constructor types are restored: auxiliary
+// types back to `I Ds`, their constructors to I's, their recursors to
+// `<main>.rec_<k>`.
+namespace kernel;
+import demand.kernel;
+import .state;
+import .semantics;
+import .level;
+import .expr;
+import .infer;
+import .ind_types;
+import .ind_rec;
+import .check;
+
+// The name `pre ++ n` (Lean's name + name).
+fn name_append(pre: i64, n: i64) -> i64 / { Kn } {
+    let nd = Kn::nodes()[n];
+    if nd.k == K_NANON {
+        return pre;
+    }
+    return mk(nd.k, name_append(pre, nd.a), nd.b, 0);
+}
+
+// n with its last string part suffixed `_<i>` (Lean's append_after).
+fn append_after(n: i64, i: i64) -> i64 / { Kn } {
+    let nd = Kn::nodes()[n];
+    if nd.k != K_NSTR {
+        return mk(K_NNUM, n, i, 0);
+    }
+    let s = Kn::nodes()[nd.b];
+    let start = Kn::bytes().len;
+    for j in 0..s.b {
+        Kn::bytes().push(Kn::bytes()[s.a + j]);
+    }
+    Kn::bytes().push('_');
+    var buf: u8[>..] = [];
+    format(buf, f"{i}");
+    Kn::bytes().append(buf[..]);
+    return mk(K_NSTR, nd.a, mk_str_tail(start), 0);
+}
+
+// n with prefix p replaced by q (Lean's replace_prefix); n itself when p
+// is no prefix of it.
+fn replace_prefix(n: i64, p: i64, q: i64) -> i64 / { Kn } {
+    if n == p {
+        return q;
+    }
+    let nd = Kn::nodes()[n];
+    if nd.k == K_NANON {
+        return n;
+    }
+    let r = replace_prefix(nd.a, p, q);
+    if r == nd.a {
+        return n;
+    }
+    return mk(nd.k, r, nd.b, 0);
+}
+
+// e (in terms of the constructor's parameters as_pool[cur_from..]) in terms of the
+// declaration's parameters g.eparams (replace_params).
+fn replace_params(g: Ig&, e: i64) -> i64 / { Kn } {
+    let base = Kn::stk().len;
+    for a in g.as_pool[g.cur_from..] {
+        Kn::stk().push(a);
+    }
+    let x = abstract_fvars(e, base, (g.as_pool.len - g.cur_from));
+    Kn::stk().resize(base);
+    for p in g.eparams {
+        Kn::stk().push(p);
+    }
+    let r = instantiate_rev(x, base, g.eparams.len);
+    Kn::stk().resize(base);
+    return r;
+}
+
+// e with free variables `from` replaced by `to` (equal lengths).
+fn swap_fvars(e: i64, from: const i64[:], to: const i64[:]) -> i64 / { Kn } {
+    let base = Kn::stk().len;
+    for a in from {
+        Kn::stk().push(a);
+    }
+    let x = abstract_fvars(e, base, from.len);
+    Kn::stk().resize(base);
+    for p in to {
+        Kn::stk().push(p);
+    }
+    let r = instantiate_rev(x, base, to.len);
+    Kn::stk().resize(base);
+    return r;
+}
+
+// e's first n binders' bodies instantiated with stk[base..base + n]
+// (instantiate_pi_params).
+fn inst_pi_params(e0: i64, n: i64, base: i64) -> i64 / { Kn, Stop } {
+    var e = e0;
+    for i in 0..n {
+        if ek(e) != K_PI {
+            fail("invalid nested inductive datatype, ill-formed declaration");
+        }
+        e = eb(e);
+    }
+    return instantiate_rev(e, base, n);
+}
+
+fn unique_aux_name(g: Ig&, jn: i64) -> i64 / { Kn } {
+    let base = name_append(Kn::wk().n_nested, jn);
+    while true {
+        let r = append_after(base, g.next_idx);
+        g.next_idx += 1;
+        if env_find(r) < 0 {
+            return r;
+        }
+    }
+    return base;
+}
+
+// A nested occurrence e: its auxiliary type applied (replace_if_nested),
+// or -1.
+fn replace_if_nested(g: Ig&, e: i64) -> i64 / { Kn, Stop } {
+    if ek(e) != K_APP {
+        return -1;
+    }
+    let h = get_app_fn(e);
+    if ek(h) != K_CONST {
+        return -1;
+    }
+    let ii = env_find(ea(h));
+    if ii < 0 || Kn::consts()[ii].kind != CK_INDUCT {
+        return -1;
+    }
+    let iv = Kn::consts()[ii];
+    let nargs = app_nargs(e);
+    if iv.nparams > nargs {
+        return -1;
+    }
+    let names = names_list(g);
+    var nested = false;
+    var loose = false;
+    for i in 0..iv.nparams {
+        let a = app_arg_at(e, i);
+        if lbv(a) > 0 {
+            loose = true;
+        }
+        if occurs_const(a, names) {
+            nested = true;
+        }
+    }
+    if !nested {
+        return -1;
+    }
+    if loose {
+        fail_name("invalid nested inductive datatype, nested inductive datatypes parameters cannot contain local variables:", ea(h));
+    }
+    let base = Kn::stk().len;
+    push_args(e);
+    let ias = replace_params(g, mk_app_range(h, base, base + iv.nparams));
+    for j in 0..g.aux_of.len {
+        if g.aux_of[j] == ias {
+            let r = mk_app_range(app_of(cnst(g.tname[g.norig + j], g.levels), g.as_pool[g.cur_from..]), base + iv.nparams, base + nargs);
+            Kn::stk().resize(base);
+            return r;
+        }
+    }
+    var result = -1;
+    var jl = iv.all;
+    while lk(jl) == K_CONS {
+        let jn = la(jl);
+        jl = lb(jl);
+        let ji = env_find(jn);
+        if ji < 0 {
+            fail_name("unknown constant", jn);
+        }
+        let jc = Kn::consts()[ji];
+        let jas = mk_app_range(cnst(jn, eb(h)), base, base + iv.nparams);
+        let aux = unique_aux_name(g, jn);
+        var aty = inst_lparams(jc.ty, jc.lps, eb(h));
+        aty = inst_pi_params(aty, iv.nparams, base);
+        aty = mk_pi_of(g.as_pool[g.cur_from..], aty);
+        g.aux_of.push(replace_params(g, jas));
+        if jn == ea(h) {
+            result = mk_app_range(app_of(cnst(aux, g.levels), g.as_pool[g.cur_from..]), base + iv.nparams, base + nargs);
+        }
+        g.tname.push(aux);
+        g.ttype.push(aty);
+        var cl = jc.ctors;
+        while lk(cl) == K_CONS {
+            let ki = env_find(la(cl));
+            if ki < 0 {
+                fail_name("unknown constant", la(cl));
+            }
+            let kc = Kn::consts()[ki];
+            g.cname.push(replace_prefix(kc.name, jn, aux));
+            var cty = inst_lparams(kc.ty, kc.lps, eb(h));
+            cty = inst_pi_params(cty, iv.nparams, base);
+            g.ctype.push(mk_pi_of(g.as_pool[g.cur_from..], cty));
+            cl = lb(cl);
+        }
+        g.cfirst.push(g.cname.len);
+    }
+    Kn::stk().resize(base);
+    return result;
+}
+
+// replace_all_nested, top down.
+fn repl_nested(g: Ig&, e: i64) -> i64 / { Kn, Stop } {
+    let r = replace_if_nested(g, e);
+    if r >= 0 {
+        return r;
+    }
+    let k = ek(e);
+    if k == K_APP || k == K_LAM || k == K_PI {
+        let x = repl_nested(g, ea(e));
+        let y = repl_nested(g, eb(e));
+        return mk(k, x, y, 0);
+    }
+    if k == K_LET {
+        let x = repl_nested(g, ea(e));
+        let y = repl_nested(g, eb(e));
+        let z = repl_nested(g, ec(e));
+        return mk(k, x, y, z);
+    }
+    if k == K_PROJ {
+        return proj(ea(e), eb(e), repl_nested(g, ec(e)));
+    }
+    return e;
+}
+
+fn elim_nested(g: Ig&) / { Kn, Stop, Sem } {
+    var t = g.ttype[0];
+    for i in 0..g.nparams {
+        if ek(t) != K_PI {
+            fail("invalid inductive datatype declaration, incorrect number of parameters");
+        }
+        let p = new_local(ea(t), -1);
+        g.eparams.push(p);
+        t = inst1(eb(t), p);
+    }
+    var q = 0;
+    while q < g.tname.len {
+        for c in g.cfirst[q]..g.cfirst[q + 1] {
+            var ct = g.ctype[c];
+            g.cur_from = g.as_pool.len;
+            for i in 0..g.nparams {
+                if ek(ct) != K_PI {
+                    fail("invalid inductive datatype declaration, incorrect number of parameters");
+                }
+                let a = new_local(ea(ct), -1);
+                g.as_pool.push(a);
+                ct = inst1(eb(ct), a);
+            }
+            let nt = repl_nested(g, ct);
+            g.ctype[c] = mk_pi_of(g.as_pool[g.cur_from..], nt);
+        }
+        q += 1;
+    }
+}
+
+// The auxiliary type a name is (its position), or -1.
+fn aux_type_of(g: Ig&, n: i64) -> i64 {
+    for j in g.norig..g.tname.len {
+        if g.tname[j] == n {
+            return j;
+        }
+    }
+    return -1;
+}
+
+// The auxiliary type whose constructor a name is, or -1.
+fn aux_ctor_of(g: Ig&, n: i64) -> i64 {
+    for j in g.norig..g.tname.len {
+        for c in g.cfirst[j]..g.cfirst[j + 1] {
+            if g.cname[c] == n {
+                return j;
+            }
+        }
+    }
+    return -1;
+}
+
+fn rest_rec(g: Ig&, e: i64) -> i64 / { Kn, Stop } {
+    let k = ek(e);
+    if k == K_CONST {
+        for j in g.norig..g.tname.len {
+            if ea(e) == rec_name(g.tname[j]) {
+                return cnst(g.rname[j], eb(e));
+            }
+        }
+    }
+    let f = get_app_fn(e);
+    if ek(f) == K_CONST {
+        let j = aux_type_of(g, ea(f));
+        let jc = aux_ctor_of(g, ea(f));
+        if j >= 0 || jc >= 0 {
+            let n = app_nargs(e);
+            if n < g.nparams {
+                fail("failed to restore nested inductive types, auxiliary type is not applied to all parameters");
+            }
+            let base = Kn::stk().len;
+            push_args(e);
+            var r = -1;
+            if j >= 0 {
+                let nt = swap_fvars(g.aux_of[j - g.norig], g.eparams, g.as_pool[g.cur_from..]);
+                r = mk_app_range(nt, base + g.nparams, base + n);
+            } else {
+                let nt = swap_fvars(g.aux_of[jc - g.norig], g.eparams, g.as_pool[g.cur_from..]);
+                let ih = get_app_fn(nt);
+                if ek(ih) != K_CONST {
+                    fail("failed to restore nested inductive types, nested occurrence is not an inductive type application");
+                }
+                let nf = cnst(replace_prefix(ea(f), g.tname[jc], ea(ih)), eb(ih));
+                let ib = Kn::stk().len;
+                push_args(nt);
+                var x = mk_app_range(nf, ib, Kn::stk().len);
+                r = mk_app_range(x, base + g.nparams, base + n);
+            }
+            Kn::stk().resize(base);
+            return r;
+        }
+    }
+    if k == K_APP || k == K_LAM || k == K_PI {
+        let x = rest_rec(g, ea(e));
+        let y = rest_rec(g, eb(e));
+        return mk(k, x, y, 0);
+    }
+    if k == K_LET {
+        let x = rest_rec(g, ea(e));
+        let y = rest_rec(g, eb(e));
+        let z = rest_rec(g, ec(e));
+        return mk(k, x, y, z);
+    }
+    if k == K_PROJ {
+        return proj(ea(e), eb(e), rest_rec(g, ec(e)));
+    }
+    return e;
+}
+
+// restore_nested of a Pi or lambda over the parameters.
+fn restore(g: Ig&, e0: i64) -> i64 / { Kn, Stop } {
+    var e = e0;
+    let is_pi = ek(e) == K_PI;
+    g.cur_from = g.as_pool.len;
+    for i in 0..g.nparams {
+        if ek(e) != K_PI && ek(e) != K_LAM {
+            fail("failed to restore nested inductive types, fewer binders than parameters");
+        }
+        let a = new_local(ea(e), -1);
+        g.as_pool.push(a);
+        e = inst1(eb(e), a);
+    }
+    e = rest_rec(g, e);
+    if is_pi {
+        return mk_pi_of(g.as_pool[g.cur_from..], e);
+    }
+    return mk_lam_of(g.as_pool[g.cur_from..], e);
+}
+
+fn restore_nested(g: Ig&) / { Kn, Stop, Sem } {
+    if g.norig == g.tname.len {
+        return;
+    }
+    for j in g.norig..g.tname.len {
+        g.rname[j] = append_after(rec_name(g.tname[0]), j - g.norig + 1);
+        check_name(g.rname[j]);
+    }
+    for c in 0..g.cfirst[g.norig] {
+        g.ctype[c] = restore(g, g.ctype[c]);
+    }
+    for d in 0..g.tname.len {
+        g.rtype[d] = restore(g, g.rtype[d]);
+    }
+    for c in 0..g.cname.len {
+        g.rrhs[c] = restore(g, g.rrhs[c]);
+        let j = aux_ctor_of(g, g.rctor[c]);
+        if j >= 0 {
+            let ih = get_app_fn(g.aux_of[j - g.norig]);
+            g.rctor[c] = replace_prefix(g.rctor[c], g.tname[j], ea(ih));
+        }
+    }
+    // The nested applications `I Ds` escape the auxiliary declaration's
+    // check: check them now.
+    Kn::sc().lps = g.lps;
+    for x in g.aux_of {
+        infer(x, false);
+    }
+}

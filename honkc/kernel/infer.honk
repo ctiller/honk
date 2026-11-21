@@ -1,0 +1,294 @@
+// Type inference (Lean's type_checker.cpp infer_type_core and its cases),
+// in checking mode (only false: every subterm is checked) and infer-only
+// mode, each cached.
+namespace kernel;
+import demand.kernel;
+import .state;
+import .semantics;
+import .level;
+import .expr;
+import .nat;
+import .whnf;
+import .defeq;
+
+fn ensure_sort(t: i64) -> i64 / { Kn, Stop, Sem } {
+    if ek(t) == K_SORT {
+        return t;
+    }
+    let w = whnf(t);
+    if ek(w) != K_SORT {
+        fail("type expected");
+    }
+    return w;
+}
+
+fn ensure_pi(t: i64) -> i64 / { Kn, Stop, Sem } {
+    if ek(t) == K_PI {
+        return t;
+    }
+    let w = whnf(t);
+    if ek(w) != K_PI {
+        fail("function expected");
+    }
+    return w;
+}
+
+// Whether e is a proposition (its type is Sort 0 up to normalization).
+fn is_prop(e: i64) -> bool / { Kn, Stop, Sem } {
+    let s = ensure_sort(infer(e, true));
+    return normalizes_to_zero(ea(s));
+}
+
+fn check_level(l: i64) / { Kn, Stop } {
+    let ps = Kn::sc().lps;
+    if ps >= 0 {
+        let u = undef_param(l, ps);
+        if u >= 0 {
+            fail_name("invalid reference to undefined universe level parameter", u);
+        }
+    }
+}
+
+fn infer(e: i64, only: bool) -> i64 / { Kn, Stop, Sem } {
+    if lbv(e) > 0 {
+        fail("type checker does not support loose bound variables");
+    }
+    let key = if only {
+        1
+    } else {
+        0
+    };
+    let c = cache_get(C_INFER, e, key);
+    if c >= 0 {
+        return c;
+    }
+    let k = ek(e);
+    var r = -1;
+    if k == K_NATLIT {
+        check_nat_size(ea(e));
+        r = Kn::wk().e_nat;
+    } else if k == K_STRLIT {
+        r = Kn::wk().e_string;
+    } else if k == K_PROJ {
+        r = infer_proj(e, only);
+    } else if k == K_FVAR {
+        r = Kn::locals()[ea(e)].ty;
+    } else if k == K_SORT {
+        if !only {
+            check_level(ea(e));
+        }
+        r = sort(lsucc(ea(e)));
+    } else if k == K_CONST {
+        r = infer_const(e, only);
+    } else if k == K_LAM {
+        r = infer_lambda(e, only);
+    } else if k == K_PI {
+        r = infer_pi(e, only);
+    } else if k == K_APP {
+        r = infer_app(e, only);
+    } else if k == K_LET {
+        r = infer_let(e, only);
+    } else {
+        fail("unexpected expression");
+    }
+    cache_put(C_INFER, e, key, r);
+    return r;
+}
+
+fn infer_const(e: i64, only: bool) -> i64 / { Kn, Stop, Sem } {
+    let ci = env_find(ea(e));
+    if ci < 0 {
+        fail_name("unknown constant", ea(e));
+    }
+    let c = Kn::consts()[ci];
+    if list_len(eb(e)) != c.nlps {
+        fail_name("incorrect number of universe levels parameters for", ea(e));
+    }
+    if !only {
+        if c.unsafe_ && Kn::sc().safety != UNSAFE {
+            fail_name("invalid declaration, it uses unsafe declaration", ea(e));
+        }
+        if c.kind == CK_DEF && c.partial_ && Kn::sc().safety == SAFE {
+            fail_name("invalid declaration, safe declaration must not contain partial declaration", ea(e));
+        }
+        var ls = eb(e);
+        while lk(ls) == K_CONS {
+            check_level(la(ls));
+            ls = lb(ls);
+        }
+    }
+    return inst_lparams(c.ty, c.lps, eb(e));
+}
+
+fn infer_lambda(e: i64, only: bool) -> i64 / { Kn, Stop, Sem } {
+    let base = Kn::stk().len;
+    var x = e;
+    while ek(x) == K_LAM {
+        let n = Kn::stk().len - base;
+        let d = instantiate_rev(ea(x), base, n);
+        if !only {
+            ensure_sort(infer(d, only));
+        }
+        let fv = new_local(d, -1);
+        Kn::stk().push(fv);
+        x = eb(x);
+    }
+    let n = Kn::stk().len - base;
+    let body = instantiate_rev(x, base, n);
+    let r = cheap_beta(infer(body, only));
+    let res = mk_pi_n(base, n, r);
+    Kn::stk().resize(base);
+    return res;
+}
+
+fn infer_pi(e: i64, only: bool) -> i64 / { Kn, Stop, Sem } {
+    let base = Kn::stk().len;
+    var us = Kn::wk().nil;
+    var x = e;
+    while ek(x) == K_PI {
+        let n = Kn::stk().len - base;
+        let d = instantiate_rev(ea(x), base, n);
+        let t1 = ensure_sort(infer(d, only));
+        us = mk(K_CONS, ea(t1), us, 0);
+        let fv = new_local(d, -1);
+        Kn::stk().push(fv);
+        x = eb(x);
+    }
+    let n = Kn::stk().len - base;
+    let body = instantiate_rev(x, base, n);
+    let s = ensure_sort(infer(body, only));
+    var r = ea(s);
+    while lk(us) == K_CONS {
+        r = limax(la(us), r);
+        us = lb(us);
+    }
+    Kn::stk().resize(base);
+    return sort(r);
+}
+
+fn is_eager_reduce(e: i64) -> bool / { Kn } {
+    return is_const_named(get_app_fn(e), Kn::wk().n_eager) && app_nargs(e) == 2;
+}
+
+fn infer_app(e: i64, only: bool) -> i64 / { Kn, Stop, Sem } {
+    if !only {
+        let f_type = ensure_pi(infer(ea(e), false));
+        let a_type = infer(eb(e), false);
+        let d_type = ea(f_type);
+        var ok = false;
+        if is_eager_reduce(eb(e)) {
+            let saved = Kn::sc().eager;
+            Kn::sc().eager = true;
+            ok = is_def_eq(a_type, d_type);
+            Kn::sc().eager = saved;
+        } else {
+            ok = is_def_eq(a_type, d_type);
+        }
+        if !ok {
+            fail("application type mismatch");
+        }
+        return inst1(eb(f_type), eb(e));
+    }
+    let base = Kn::stk().len;
+    let f = push_args(e);
+    let nargs = Kn::stk().len - base;
+    var f_type = infer(f, true);
+    var j = 0;
+    for i in 0..nargs {
+        if ek(f_type) == K_PI {
+            f_type = eb(f_type);
+        } else {
+            f_type = instantiate_rev(f_type, base + j, i - j);
+            f_type = ensure_pi(f_type);
+            f_type = eb(f_type);
+            j = i;
+        }
+    }
+    let r = instantiate_rev(f_type, base + j, nargs - j);
+    Kn::stk().resize(base);
+    return r;
+}
+
+fn infer_let(e: i64, only: bool) -> i64 / { Kn, Stop, Sem } {
+    let base = Kn::stk().len;
+    var x = e;
+    while ek(x) == K_LET {
+        let n = Kn::stk().len - base;
+        let ty = instantiate_rev(ea(x), base, n);
+        let val = instantiate_rev(eb(x), base, n);
+        if !only {
+            ensure_sort(infer(ty, only));
+            let vt = infer(val, only);
+            if !is_def_eq(vt, ty) {
+                fail("let value type mismatch");
+            }
+        }
+        let fv = new_local(ty, val);
+        Kn::stk().push(fv);
+        x = ec(x);
+    }
+    let n = Kn::stk().len - base;
+    let body = instantiate_rev(x, base, n);
+    let r = cheap_beta(infer(body, only));
+    let res = mk_binding(false, base, n, r, true);
+    Kn::stk().resize(base);
+    return res;
+}
+
+fn infer_proj(e: i64, only: bool) -> i64 / { Kn, Stop, Sem } {
+    let st = ec(e);
+    let ty = whnf(infer(st, only));
+    let idx = eb(e);
+    let base = Kn::stk().len;
+    let i_head = push_args(ty);
+    let nargs = Kn::stk().len - base;
+    if ek(i_head) != K_CONST || ea(i_head) != ea(e) {
+        fail("invalid projection");
+    }
+    let ii = env_find(ea(i_head));
+    if ii < 0 || Kn::consts()[ii].kind != CK_INDUCT {
+        fail("invalid projection");
+    }
+    let iv = Kn::consts()[ii];
+    if list_len(iv.ctors) != 1 || nargs != iv.nparams + iv.nindices {
+        fail("invalid projection");
+    }
+    let ci = env_find(la(iv.ctors));
+    if ci < 0 {
+        fail("invalid projection");
+    }
+    let cc = Kn::consts()[ci];
+    var r = inst_lparams(cc.ty, cc.lps, eb(i_head));
+    for i in 0..iv.nparams {
+        r = whnf(r);
+        if ek(r) != K_PI {
+            fail("invalid projection");
+        }
+        r = inst1(eb(r), Kn::stk()[base + i]);
+    }
+    Kn::stk().resize(base);
+    let prop_type = is_prop(ty);
+    for i in 0..idx {
+        r = whnf(r);
+        if ek(r) != K_PI {
+            fail("invalid projection");
+        }
+        if lbv(eb(r)) > 0 {
+            if prop_type && !is_prop(ea(r)) {
+                fail("invalid projection");
+            }
+            r = inst1(eb(r), proj(ea(e), i, st));
+        } else {
+            r = eb(r);
+        }
+    }
+    r = whnf(r);
+    if ek(r) != K_PI {
+        fail("invalid projection");
+    }
+    r = ea(r);
+    if prop_type && !is_prop(r) {
+        fail("invalid projection");
+    }
+    return r;
+}

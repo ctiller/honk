@@ -1,0 +1,488 @@
+// Definitional equality (Lean's type_checker.cpp is_def_eq_core and its
+// helpers), in Lean's order: quick checks, Bool.true by evaluation, proof
+// irrelevance, lazy delta reduction, projections, eta, structure eta,
+// String literal expansion, unit-like types.
+namespace kernel;
+import demand.kernel;
+import .state;
+import .semantics;
+import .level;
+import .expr;
+import .nat;
+import .whnf;
+import .infer;
+
+let L_FALSE: i64 = 0;
+let L_TRUE: i64 = 1;
+let L_UNDEF: i64 = -1;
+
+// lazy_delta_reduction_step's results.
+let R_CONTINUE: i64 = 0;
+let R_UNKNOWN: i64 = 1;
+let R_EQUAL: i64 = 2;
+let R_DIFF: i64 = 3;
+
+fn lbool(b: bool) -> i64 {
+    if b {
+        return L_TRUE;
+    }
+    return L_FALSE;
+}
+
+fn pair_lo(t: i64, s: i64) -> i64 {
+    if t < s {
+        return t;
+    }
+    return s;
+}
+
+fn pair_hi(t: i64, s: i64) -> i64 {
+    if t < s {
+        return s;
+    }
+    return t;
+}
+
+fn is_def_eq(t: i64, s: i64) -> bool / { Kn, Stop, Sem } {
+    let r = is_def_eq_core(t, s);
+    if r {
+        cache_put(C_EQ_OK, pair_lo(t, s), pair_hi(t, s), 1);
+    }
+    return r;
+}
+
+fn quick_is_def_eq(t: i64, s: i64) -> i64 / { Kn, Stop, Sem } {
+    if t == s || cache_get(C_EQ_OK, pair_lo(t, s), pair_hi(t, s)) >= 0 {
+        return L_TRUE;
+    }
+    let k = ek(t);
+    if k == ek(s) {
+        if k == K_LAM || k == K_PI {
+            return lbool(is_def_eq_binding(t, s));
+        }
+        if k == K_SORT {
+            return lbool(level_eqv(ea(t), ea(s)));
+        }
+        if k == K_NATLIT || k == K_STRLIT {
+            return L_FALSE;
+        }
+    }
+    return L_UNDEF;
+}
+
+fn is_def_eq_binding(t0: i64, s0: i64) -> bool / { Kn, Stop, Sem } {
+    let base = Kn::stk().len;
+    let k = ek(t0);
+    var t = t0;
+    var s = s0;
+    while true {
+        let n = Kn::stk().len - base;
+        var s_ty = -1;
+        if ea(t) != ea(s) {
+            s_ty = instantiate_rev(ea(s), base, n);
+            let t_ty = instantiate_rev(ea(t), base, n);
+            if !is_def_eq(t_ty, s_ty) {
+                Kn::stk().resize(base);
+                return false;
+            }
+        }
+        if lbv(eb(t)) > 0 || lbv(eb(s)) > 0 {
+            if s_ty < 0 {
+                s_ty = instantiate_rev(ea(s), base, n);
+            }
+            let fv = new_local(s_ty, -1);
+            Kn::stk().push(fv);
+        } else {
+            Kn::stk().push(Kn::wk().e_nat);
+        }
+        t = eb(t);
+        s = eb(s);
+        if ek(t) != k || ek(s) != k {
+            break;
+        }
+    }
+    let n = Kn::stk().len - base;
+    let ti = instantiate_rev(t, base, n);
+    let si = instantiate_rev(s, base, n);
+    Kn::stk().resize(base);
+    return is_def_eq(ti, si);
+}
+
+fn is_def_eq_args(t0: i64, s0: i64) -> bool / { Kn, Stop, Sem } {
+    var t = t0;
+    var s = s0;
+    while ek(t) == K_APP && ek(s) == K_APP {
+        if !is_def_eq(eb(t), eb(s)) {
+            return false;
+        }
+        t = ea(t);
+        s = ea(s);
+    }
+    return ek(t) != K_APP && ek(s) != K_APP;
+}
+
+fn try_eta_expansion_core(t: i64, s: i64) -> bool / { Kn, Stop, Sem } {
+    if ek(t) != K_LAM || ek(s) == K_LAM {
+        return false;
+    }
+    let s_type = whnf(infer(s, true));
+    if ek(s_type) != K_PI {
+        return false;
+    }
+    let new_s = lam(ea(s_type), app(s, bvar(0)));
+    return is_def_eq(t, new_s);
+}
+
+fn try_eta_struct_core(t: i64, s: i64) -> bool / { Kn, Stop, Sem } {
+    let f = get_app_fn(s);
+    if ek(f) != K_CONST {
+        return false;
+    }
+    let ci = env_find(ea(f));
+    if ci < 0 || Kn::consts()[ci].kind != CK_CTOR {
+        return false;
+    }
+    let cv = Kn::consts()[ci];
+    let n = app_nargs(s);
+    if n != cv.nparams + cv.nfields {
+        return false;
+    }
+    if !is_non_rec_structure(cv.induct) {
+        return false;
+    }
+    if !is_def_eq(infer(t, true), infer(s, true)) {
+        return false;
+    }
+    for i in cv.nparams..n {
+        if !is_def_eq(proj(cv.induct, i - cv.nparams, t), app_arg_at(s, i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn is_def_eq_app(t: i64, s: i64) -> bool / { Kn, Stop, Sem } {
+    if ek(t) != K_APP || ek(s) != K_APP {
+        return false;
+    }
+    if !is_def_eq(get_app_fn(t), get_app_fn(s)) {
+        return false;
+    }
+    let n = app_nargs(t);
+    if n != app_nargs(s) {
+        return false;
+    }
+    for i in 0..n {
+        if !is_def_eq(app_arg_at(t, i), app_arg_at(s, i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn is_def_eq_proof_irrel(t: i64, s: i64) -> i64 / { Kn, Stop, Sem } {
+    let t_type = infer(t, true);
+    if !is_prop(t_type) {
+        return L_UNDEF;
+    }
+    let s_type = infer(s, true);
+    return lbool(is_def_eq(t_type, s_type));
+}
+
+fn failed_before(t: i64, s: i64) -> bool / { Kn } {
+    return cache_get(C_EQ_FAIL, pair_lo(t, s), pair_hi(t, s)) >= 0;
+}
+
+fn try_unfold_proj_app(e: i64) -> i64 / { Kn, Stop, Sem } {
+    let f = get_app_fn(e);
+    if ek(f) == K_PROJ {
+        let n = whnf_core(e, false, false);
+        if n != e {
+            return n;
+        }
+    }
+    return -1;
+}
+
+fn hint_of(ci: i64) -> i64 / { Kn } {
+    let c = Kn::consts()[ci];
+    if c.kind == CK_DEF {
+        return c.hint;
+    }
+    return HINT_OPAQUE;
+}
+
+// Lean's compare(reducibility_hints): < 0 unfold t, > 0 unfold s, 0 both.
+fn compare_hints(h1: i64, h2: i64) -> i64 {
+    let k1 = if h1 >= 0 {
+        0
+    } else {
+        h1
+    };
+    let k2 = if h2 >= 0 {
+        0
+    } else {
+        h2
+    };
+    if k1 == k2 {
+        if h1 >= 0 {
+            if h1 == h2 {
+                return 0;
+            }
+            return if h1 > h2 {
+                -1
+            } else {
+                1
+            };
+        }
+        return 0;
+    }
+    if h1 == HINT_OPAQUE {
+        return 1;
+    }
+    if h2 == HINT_OPAQUE {
+        return -1;
+    }
+    if h1 == HINT_ABBREV {
+        return -1;
+    }
+    return 1;
+}
+
+fn unfold_step(e: i64) -> i64 / { Kn, Stop, Sem } {
+    return whnf_core(unfold_definition(e), false, true);
+}
+
+// One lazy delta reduction step: its status and the new t and s.
+fn lazy_delta_step(t0: i64, s0: i64) -> i64, i64, i64 / { Kn, Stop, Sem } {
+    var t = t0;
+    var s = s0;
+    let dt = is_delta(t);
+    let ds = is_delta(s);
+    if dt < 0 && ds < 0 {
+        return R_UNKNOWN, t, s;
+    } else if dt >= 0 && ds < 0 {
+        let s2 = try_unfold_proj_app(s);
+        if s2 >= 0 {
+            s = s2;
+        } else {
+            t = unfold_step(t);
+        }
+    } else if dt < 0 && ds >= 0 {
+        let t2 = try_unfold_proj_app(t);
+        if t2 >= 0 {
+            t = t2;
+        } else {
+            s = unfold_step(s);
+        }
+    } else {
+        let c = compare_hints(hint_of(dt), hint_of(ds));
+        if c < 0 {
+            t = unfold_step(t);
+        } else if c > 0 {
+            s = unfold_step(s);
+        } else {
+            if ek(t) == K_APP && ek(s) == K_APP && dt == ds && hint_of(dt) >= 0 {
+                if !failed_before(t, s) {
+                    if level_list_eqv(eb(get_app_fn(t)), eb(get_app_fn(s))) && is_def_eq_args(t, s) {
+                        return R_EQUAL, t, s;
+                    }
+                    cache_put(C_EQ_FAIL, pair_lo(t, s), pair_hi(t, s), 1);
+                }
+            }
+            t = unfold_step(t);
+            s = unfold_step(s);
+        }
+    }
+    let q = quick_is_def_eq(t, s);
+    if q == L_TRUE {
+        return R_EQUAL, t, s;
+    }
+    if q == L_FALSE {
+        return R_DIFF, t, s;
+    }
+    return R_CONTINUE, t, s;
+}
+
+fn is_nat_zero(t: i64) -> bool / { Kn } {
+    return t == Kn::wk().e_nat_zero || (ek(t) == K_NATLIT && nlen(ea(t)) == 0);
+}
+
+// t's predecessor when t is a successor (a nonzero literal or
+// `Nat.succ x`), else -1.
+fn is_nat_succ(t: i64) -> i64 / { Kn } {
+    if ek(t) == K_NATLIT && nlen(ea(t)) > 0 {
+        return natlit(nat_sub(ea(t), nat_of_u64(1)));
+    }
+    if ek(t) == K_APP && ea(t) == Kn::wk().e_nat_succ {
+        return eb(t);
+    }
+    return -1;
+}
+
+fn is_def_eq_offset(t: i64, s: i64) -> i64 / { Kn, Stop, Sem } {
+    if is_nat_zero(t) && is_nat_zero(s) {
+        return L_TRUE;
+    }
+    let pt = is_nat_succ(t);
+    let ps = is_nat_succ(s);
+    if pt >= 0 && ps >= 0 {
+        return lbool(is_def_eq_core(pt, ps));
+    }
+    return L_UNDEF;
+}
+
+// Lazy delta reduction: a verdict, or L_UNDEF with the reduced t and s.
+fn lazy_delta(t0: i64, s0: i64) -> i64, i64, i64 / { Kn, Stop, Sem } {
+    var t = t0;
+    var s = s0;
+    while true {
+        let r = is_def_eq_offset(t, s);
+        if r != L_UNDEF {
+            return r, t, s;
+        }
+        if (!has_fvar(t) && !has_fvar(s)) || Kn::sc().eager {
+            let tv = reduce_nat(t);
+            if tv >= 0 {
+                return lbool(is_def_eq_core(tv, s)), t, s;
+            }
+            let sv = reduce_nat(s);
+            if sv >= 0 {
+                return lbool(is_def_eq_core(t, sv)), t, s;
+            }
+        }
+        let th = honk_reduce(t);
+        if th >= 0 {
+            return lbool(is_def_eq_core(th, s)), t, s;
+        }
+        let sh = honk_reduce(s);
+        if sh >= 0 {
+            return lbool(is_def_eq_core(t, sh)), t, s;
+        }
+        let st, t2, s2 = lazy_delta_step(t, s);
+        t = t2;
+        s = s2;
+        if st == R_UNKNOWN {
+            return L_UNDEF, t, s;
+        }
+        if st == R_EQUAL {
+            return L_TRUE, t, s;
+        }
+        if st == R_DIFF {
+            return L_FALSE, t, s;
+        }
+    }
+    return L_UNDEF, t, s;
+}
+
+fn lazy_delta_proj(t0: i64, s0: i64, sname: i64, idx: i64) -> bool / { Kn, Stop, Sem } {
+    var t = t0;
+    var s = s0;
+    while true {
+        let st, t2, s2 = lazy_delta_step(t, s);
+        t = t2;
+        s = s2;
+        if st == R_EQUAL {
+            return true;
+        }
+        if st == R_UNKNOWN || st == R_DIFF {
+            let tp = reduce_proj_core(t, sname, idx);
+            if tp >= 0 {
+                let sp = reduce_proj_core(s, sname, idx);
+                if sp >= 0 {
+                    return is_def_eq_core(tp, sp);
+                }
+            }
+            return is_def_eq_core(t, s);
+        }
+    }
+    return false;
+}
+
+fn try_string_lit_expansion_core(t: i64, s: i64) -> i64 / { Kn, Stop, Sem } {
+    if ek(t) == K_STRLIT && ek(s) == K_APP && ea(s) == Kn::wk().e_string_mk {
+        return lbool(is_def_eq_core(whnf(string_lit_to_ctor(t)), s));
+    }
+    return L_UNDEF;
+}
+
+fn is_def_eq_unit_like(t: i64, s: i64) -> bool / { Kn, Stop, Sem } {
+    let t_type = whnf(infer(t, true));
+    let h = get_app_fn(t_type);
+    if ek(h) != K_CONST || !is_non_rec_structure(ea(h)) {
+        return false;
+    }
+    let ii = env_find(ea(h));
+    let ci = env_find(la(Kn::consts()[ii].ctors));
+    if ci < 0 || Kn::consts()[ci].nfields != 0 {
+        return false;
+    }
+    return is_def_eq_core(t_type, infer(s, true));
+}
+
+fn is_def_eq_core(t: i64, s: i64) -> bool / { Kn, Stop, Sem } {
+    var r = quick_is_def_eq(t, s);
+    if r != L_UNDEF {
+        return r == L_TRUE;
+    }
+    if (!has_fvar(t) || Kn::sc().eager) && ek(s) == K_CONST && ea(s) == Kn::wk().n_bool_true {
+        let w = whnf(t);
+        if ek(w) == K_CONST && ea(w) == Kn::wk().n_bool_true {
+            return true;
+        }
+    }
+    var t_n = whnf_core(t, false, true);
+    var s_n = whnf_core(s, false, true);
+    if t_n != t || s_n != s {
+        r = quick_is_def_eq(t_n, s_n);
+        if r != L_UNDEF {
+            return r == L_TRUE;
+        }
+    }
+    r = is_def_eq_proof_irrel(t_n, s_n);
+    if r != L_UNDEF {
+        return r == L_TRUE;
+    }
+    let lr, t2, s2 = lazy_delta(t_n, s_n);
+    t_n = t2;
+    s_n = s2;
+    if lr != L_UNDEF {
+        return lr == L_TRUE;
+    }
+    if ek(t_n) == K_CONST && ek(s_n) == K_CONST && ea(t_n) == ea(s_n) && level_list_eqv(eb(t_n), eb(s_n)) {
+        return true;
+    }
+    if ek(t_n) == K_FVAR && ek(s_n) == K_FVAR && ea(t_n) == ea(s_n) {
+        return true;
+    }
+    if ek(t_n) == K_PROJ && ek(s_n) == K_PROJ && ea(t_n) == ea(s_n) && eb(t_n) == eb(s_n) {
+        if lazy_delta_proj(ec(t_n), ec(s_n), ea(t_n), eb(t_n)) {
+            return true;
+        }
+    }
+    let t_nn = whnf_core(t_n, false, false);
+    let s_nn = whnf_core(s_n, false, false);
+    if t_nn != t_n || s_nn != s_n {
+        return is_def_eq_core(t_nn, s_nn);
+    }
+    if is_def_eq_app(t_n, s_n) {
+        return true;
+    }
+    if try_eta_expansion_core(t_n, s_n) || try_eta_expansion_core(s_n, t_n) {
+        return true;
+    }
+    if try_eta_struct_core(t_n, s_n) || try_eta_struct_core(s_n, t_n) {
+        return true;
+    }
+    r = try_string_lit_expansion_core(t_n, s_n);
+    if r == L_UNDEF {
+        r = try_string_lit_expansion_core(s_n, t_n);
+    }
+    if r != L_UNDEF {
+        return r == L_TRUE;
+    }
+    if is_def_eq_unit_like(t_n, s_n) {
+        return true;
+    }
+    return false;
+}

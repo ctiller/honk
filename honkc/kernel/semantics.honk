@@ -1,0 +1,168 @@
+// `honki` as the semantics (README): `Honk.fn.<f> a1 ... an` with closed
+// literal arguments reduces to the literal of f's result, as one call of
+// the program's function f in honki computes it (through the Sem
+// capability, honki_sem.honk), where the Lean pipeline unfolds honkic's
+// translation of f instead.
+namespace kernel;
+import demand.kernel;
+import .state;
+import .level;
+import .expr;
+import .nat;
+import .whnf;
+
+// Honk's semantics, for the `Honk.fn.<f>` constants (README "honki as the
+// semantics", honki_sem.honk): the program's functions by name, their
+// parameter and result kinds (SK_*), and one call on scalar literals
+// within the run's fuel. NoSem knows no functions.
+let SK_NONE: i64 = 0;
+let SK_NAT: i64 = 1;   // an unsigned integer: a Nat literal
+let SK_INT: i64 = 2;   // a signed integer: Int.ofNat n or Int.negSucc n
+let SK_BOOL: i64 = 3;   // Bool.true or Bool.false
+
+capability Sem {
+    fn find_fn(name: const u8[:]) -> i64;
+    fn arity(f: i64) -> i64;
+    fn param_kind(f: i64, i: i64) -> i64;
+    fn result_kind(f: i64) -> i64;
+    // The call's result (its bits and whether negative), and whether it
+    // ended normally within the fuel.
+    fn call(f: i64, lits: const u64[:], neg: const bool[:]) -> u64, bool, bool;
+}
+
+handler NoSem() for Sem {
+    fn find_fn(name: const u8[:]) {
+        -1
+    }
+    fn arity(f: i64) {
+        0
+    }
+    fn param_kind(f: i64, i: i64) {
+        SK_NONE
+    }
+    fn result_kind(f: i64) {
+        SK_NONE
+    }
+    fn call(f: i64, lits: const u64[:], neg: const bool[:]) {
+        return 0, false, false;
+    }
+}
+
+// The Honk function e's head names (its index for Sem), or -1.
+fn honk_fn_of(h: i64) -> i64 / { Kn, Sem } {
+    if ek(h) != K_CONST {
+        return -1;
+    }
+    let n = Kn::nodes()[ea(h)];
+    if n.k != K_NSTR || n.a != Kn::wk().n_honk_fn {
+        return -1;
+    }
+    let s = Kn::nodes()[n.b];
+    return Sem::find_fn(Kn::bytes()[s.a..s.a + s.b]);
+}
+
+// An argument's literal for a parameter of kind sk: its bits, whether
+// negative, and whether it is one.
+fn honk_lit(x: i64, sk: i64) -> u64, bool, bool / { Kn, Stop, Sem } {
+    let w = Kn::wk();
+    if has_fvar(x) {
+        return 0, false, false;
+    }
+    let v = whnf(x);
+    if sk == SK_NAT {
+        if is_nat_lit_ext(v) {
+            let b, small = nat_u64(nat_val(v));
+            return b, false, small;
+        }
+        return 0, false, false;
+    }
+    if sk == SK_BOOL {
+        if is_plain(v, w.n_bool_true) {
+            return 1, false, true;
+        }
+        if is_plain(v, w.n_bool_false) {
+            return 0, false, true;
+        }
+        return 0, false, false;
+    }
+    if sk == SK_INT && ek(v) == K_APP && ek(ea(v)) == K_CONST {
+        let m = whnf(eb(v));
+        if !is_nat_lit_ext(m) {
+            return 0, false, false;
+        }
+        let b, small = nat_u64(nat_val(m));
+        if !small || b >= 9223372036854775808 {
+            return 0, false, false;
+        }
+        if ea(ea(v)) == w.n_int_of_nat {
+            return b, false, true;
+        }
+        if ea(ea(v)) == w.n_int_neg_succ {
+            return 0 - b - 1, true, true;
+        }
+    }
+    return 0, false, false;
+}
+
+// The literal for a result of kind sk.
+fn honk_result(bits: u64, neg: bool, sk: i64) -> i64 / { Kn } {
+    let w = Kn::wk();
+    if sk == SK_BOOL {
+        return bool_lit(bits != 0);
+    }
+    if sk == SK_INT {
+        if neg {
+            return app(cnst(w.n_int_neg_succ, w.nil), natlit(nat_of_u64(0 - bits - 1)));
+        }
+        return app(cnst(w.n_int_of_nat, w.nil), natlit(nat_of_u64(bits)));
+    }
+    return natlit(nat_of_u64(bits));
+}
+
+// e reduced by honki, or -1.
+fn honk_reduce(e: i64) -> i64 / { Kn, Stop, Sem } {
+    if !Kn::sc().honki || has_fvar(e) {
+        return -1;
+    }
+    let f = honk_fn_of(get_app_fn(e));
+    if f < 0 {
+        return -1;
+    }
+    let n = app_nargs(e);
+    if n != Sem::arity(f) {
+        return -1;
+    }
+    let rk = Sem::result_kind(f);
+    if rk == SK_NONE {
+        return -1;
+    }
+    let base = Kn::stk().len;
+    for i in 0..n {
+        let b, neg, ok = honk_lit(app_arg_at(e, i), Sem::param_kind(f, i));
+        if !ok {
+            Kn::stk().resize(base);
+            return -1;
+        }
+        Kn::stk().push(b as! i64);
+        Kn::stk().push(if neg {
+            1
+        } else {
+            0
+        });
+    }
+    let ub = Kn::ustk().len;
+    for i in 0..n {
+        Kn::ustk().push(Kn::stk()[base + 2 * i] as! u64);
+    }
+    var negs: bool[>..] = [];
+    for i in 0..n {
+        negs.push(Kn::stk()[base + 2 * i + 1] == 1);
+    }
+    Kn::stk().resize(base);
+    let bits, rneg, done = Sem::call(f, Kn::ustk()[ub..ub + n], negs);
+    Kn::ustk().resize(ub);
+    if !done {
+        return -1;
+    }
+    return honk_result(bits, rneg, rk);
+}
