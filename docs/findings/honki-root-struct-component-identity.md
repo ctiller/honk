@@ -14,7 +14,7 @@ first: i64[>..<], second: i64[>..<] }`:
 * `var s = ...; var t = ...; let r .= t.first[0]; s.first.clear();
   print(f"{r}");` is rejected ("it may refer into s.first"); it needs an
   ok case.
-* `honki/check/rootstruct.honk` (`comp_call_shrinks`) takes a call lending
+* `honki/check/compshrink.honk` (`comp_call_shrinks`) takes a call lending
   an owner excl as a shrink of a component only where no variable or
   capture in reach but the owner, or one viewing it alone, has a type
   that may lead to a root struct with that field (`lone_owner`, any
