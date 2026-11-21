@@ -10,3 +10,11 @@ Each follows the cited text; each needs an acceptance case.
   in a callee given an inner array for `s` (§9.2: static views).
   `let t = if s.len > 9 { "a" } else { s };` there stays rejected, as does
   a condition that assigns, calls or holds a block (`if ({ t = s; true }) { t }`).
+* A holder named only in a number or bool argument written before the
+  lent one and passed by value to a parameter of such a type, of a call
+  that shrinks what it views, is not live through the call (§2.5,
+  `honki/check/exclhold.honk` in_scalar_arg): `runn(count(pool), excl tape)`
+  is accepted when pool is not used after, as is a generic `n: T` given
+  an i64; through an `i64&` or `const T&` parameter, after the lent
+  argument, and in a `for` body (named in the next iteration, §5.1
+  liveness), it stays rejected.
