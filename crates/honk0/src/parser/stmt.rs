@@ -88,6 +88,11 @@ impl<'a, 'b> Parser<'a, 'b> {
                 return self.ast.finish(id, self.prev_loc());
             }
 
+            if self.in_by && self.is_contextual("use") {
+                let u = self.parse_use_stmt();
+                stmts.push(u);
+                continue;
+            }
             let is_decl_or_control = match self.lex.token {
                 TType::Let
                 | TType::Var
@@ -317,7 +322,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 by_block = Some(b);
             } else if self.is_contextual("by") && self.lex.next == TType::LCurly {
                 self.advance();
-                by_block = Some(self.parse_block_expr());
+                by_block = Some(self.parse_by_block());
             }
             self.expect(TType::Semi);
             let id = self
@@ -343,7 +348,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                             (expr, Some(by_block))
                         } else if self.is_contextual("by") && self.lex.next == TType::LCurly {
                             self.advance();
-                            (rhs_e, Some(self.parse_block_expr()))
+                            (rhs_e, Some(self.parse_by_block()))
                         } else {
                             (rhs_e, None)
                         };
@@ -358,7 +363,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                                 expr
                             } else if self.is_contextual("by") && self.lex.next == TType::LCurly {
                                 self.advance();
-                                bb = Some(self.parse_block_expr());
+                                bb = Some(self.parse_by_block());
                                 e
                             } else {
                                 e

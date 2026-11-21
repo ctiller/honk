@@ -37,6 +37,8 @@ pub struct Parser<'a, 'b> {
     pub in_cond: bool,
     /// The next block is a loop body, whose contracts come first (§6.4).
     pub loop_body: bool,
+    /// Inside a `by` block, where `use e;` is a statement (language §14.1).
+    pub in_by: bool,
     /// The next statement may be a loop contract.
     pub contract_ok: bool,
     /// Parsing the fields of a struct or enum body.
@@ -83,6 +85,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             block_depth: 0,
             in_cond: false,
             loop_body: false,
+            in_by: false,
             contract_ok: false,
             in_fields: false,
             stmt_level: false,

@@ -227,12 +227,11 @@ impl Slots {
         let value = ast.vardefs[v].ty.map(|t| shape(ast, t)).unwrap_or_default();
         self.store(&Targets::one((v, Vec::new())), &value);
     }
+    /// `v` takes `n`'s reference slots, including a reference to a scalar
+    /// inside a tracked value (`let r = &t.value;`, `View { r: t.value }`),
+    /// which follows or blocks that value's move (language §9.8).
     pub fn bind(&mut self, ast: &Ast, v: VarDefId, n: NodeId) {
-        let value = if ast.vardefs[v].ty.is_some_and(|t| !shape(ast, t).is_empty()) {
-            self.converted(ast, n, ast.vardefs[v].ty)
-        } else {
-            Value::new()
-        };
+        let value = self.converted(ast, n, ast.vardefs[v].ty);
         self.store(&Targets::one((v, Vec::new())), &value);
     }
     pub fn finish(&mut self, ast: &Ast, n: NodeId) {
