@@ -1,0 +1,240 @@
+// The data stacks a program needs (cg_stacks.honk's program_stacks, over
+// the lowered IR): a function needs the most stacks take_stack gave it, and
+// for each call the callee's first stack (callee_sp's offset) plus the
+// callee's need; a call within a recursive cycle adds nothing (§7.8 keeps
+// such calls from holding stacks of the caller). A call whose first
+// argument is no callee_sp, and a function whose address is taken, pass
+// the caller's own first stack. In machine code the count replaces the
+// constants k_stacks made (gs_stacks' size, gs_main's and the workers'
+// tables); the interpreter keeps NSTACKS.
+namespace lower;
+import be.types;
+import be.ir.ir;
+import demand.be_lower;
+import .state;
+import .emit;
+
+let SK_CSP: i64 = 0;   // stkinfo: callee_sp's value and its offset
+let SK_PATCH: i64 = 1;   // stkinfo: a k_stacks iconst and its add, mul
+
+// Records that function f (the one being built) takes stacks 0..n.
+fn note_own(n: i64) {
+    let f = ir::Ir::cursor().func;
+    if f < 0 {
+        return;
+    }
+    while lower::Lw::stkown().len <= f {
+        lower::Lw::stkown().push(0);
+    }
+    if n > lower::Lw::stkown()[f] {
+        lower::Lw::stkown()[f] = n;
+    }
+}
+
+// Records callee_sp's value v, offset off stacks from the caller's first.
+fn note_csp(v: i64, off: i64) {
+    lower::Lw::stkinfo().push(SK_CSP);
+    lower::Lw::stkinfo().push(v);
+    lower::Lw::stkinfo().push(off);
+    lower::Lw::stkinfo().push(0);
+}
+
+// An I64 constant (count + add) * mul, count the program's data stacks,
+// set by size_stacks.
+fn k_stacks(add: i64, mul: i64) -> i64 {
+    let v = k64(0);
+    lower::Lw::stkinfo().push(SK_PATCH);
+    lower::Lw::stkinfo().push(ir::Ir::values()[v].at);
+    lower::Lw::stkinfo().push(add);
+    lower::Lw::stkinfo().push(mul);
+    return v;
+}
+
+// The program's need: that of each function, its first stack
+// lower::Lw::sc().nglobal_stacks (the globals' own come first).
+fn program_need() -> i64 {
+    let nf = ir::Ir::funcs().len;
+    let nb = ir::Ir::blocks().len;
+    var bfun: i64[>..] = [];
+    bfun.resize(nb, -1);
+    for f in 0..nf {
+        if ir::Ir::funcs()[f].has_body {
+            let b0 = ir::Ir::funcs()[f].bbase;
+            for b in b0..b0 + ir::Ir::funcs()[f].nblocks {
+                bfun[b] = f;
+            }
+        }
+    }
+    var off: i64[>..] = [];
+    off.resize(ir::Ir::values().len, -1);
+    var k = 0;
+    while k < lower::Lw::stkinfo().len {
+        if lower::Lw::stkinfo()[k] == SK_CSP {
+            off[lower::Lw::stkinfo()[k + 1]] = lower::Lw::stkinfo()[k + 2];
+        }
+        k += 4;
+    }
+    // The calls, by caller: callee and offset, in a compressed table.
+    var cnt: i64[>..] = [];
+    cnt.resize(nf + 1, 0);
+    var ec: i64[>..] = [];   // caller, callee, offset
+    for i in 0..ir::Ir::insts().len {
+        let op = ir::Ir::insts()[i].op;
+        let call = op == ir::Op.Call || op == ir::Op.ReturnCall;
+        if !call && op != ir::Op.FuncAddr {
+            continue;
+        }
+        let g = ir::Ir::insts()[i].ref;
+        let b = ir::Ir::insts()[i].blk;
+        if g < 0 || !ir::Ir::funcs()[g].has_body || b < 0 || b >= nb || bfun[b] < 0 {
+            continue;
+        }
+        var o = 0;
+        let a = ir::Ir::insts()[i].args;
+        if call && a.n > 0 {
+            let v = ir::Ir::lists()[a.first];
+            if v >= 0 && v < off.len && off[v] > 0 {
+                o = off[v];
+            }
+        }
+        ec.push(bfun[b]);
+        ec.push(g);
+        ec.push(o);
+        cnt[bfun[b] + 1] += 1;
+    }
+    for f in 0..nf {
+        cnt[f + 1] += cnt[f];
+    }
+    var eg: i64[>..] = [];
+    var eo: i64[>..] = [];
+    eg.resize(ec.len / 3, 0);
+    eo.resize(ec.len / 3, 0);
+    var fill: i64[>..] = [];
+    fill.append(cnt[..nf]);
+    var e = 0;
+    while e < ec.len {
+        let f = ec[e];
+        eg[fill[f]] = ec[e + 1];
+        eo[fill[f]] = ec[e + 2];
+        fill[f] += 1;
+        e += 3;
+    }
+    // Tarjan's components, iteratively; a component's need once its
+    // callees' are known.
+    var index: i64[>..] = [];
+    var low: i64[>..] = [];
+    var comp: i64[>..] = [];
+    var need: i64[>..] = [];
+    var onst: bool[>..] = [];
+    index.resize(nf, -1);
+    low.resize(nf, 0);
+    comp.resize(nf, -1);
+    need.resize(nf, 0);
+    onst.resize(nf, false);
+    var st: i64[>..] = [];   // Tarjan's stack
+    var work: i64[>..] = [];   // (function, next edge)
+    var next = 0;
+    var ncomp = 0;
+    for r in 0..nf {
+        if index[r] >= 0 || !ir::Ir::funcs()[r].has_body {
+            continue;
+        }
+        work.push(r);
+        work.push(cnt[r]);
+        index[r] = next;
+        low[r] = next;
+        next++;
+        st.push(r);
+        onst[r] = true;
+        while work.len > 0 {
+            let v = work[work.len - 2];
+            let ei = work[work.len - 1];
+            if ei < cnt[v + 1] {
+                work[work.len - 1] = ei + 1;
+                let w = eg[ei];
+                if index[w] < 0 {
+                    index[w] = next;
+                    low[w] = next;
+                    next++;
+                    st.push(w);
+                    onst[w] = true;
+                    work.push(w);
+                    work.push(cnt[w]);
+                } else if onst[w] && index[w] < low[v] {
+                    low[v] = index[w];
+                }
+                continue;
+            }
+            work.pop();
+            work.pop();
+            if work.len > 0 {
+                let u = work[work.len - 2];
+                if low[v] < low[u] {
+                    low[u] = low[v];
+                }
+            }
+            if low[v] != index[v] {
+                continue;
+            }
+            // v's component: on the stack from v up.
+            var at = st.len - 1;
+            while st[at] != v {
+                at--;
+            }
+            for j in at..st.len {
+                comp[st[j]] = ncomp;
+            }
+            var n = 0;
+            for j in at..st.len {
+                let m = st[j];
+                if m < lower::Lw::stkown().len && lower::Lw::stkown()[m] > n {
+                    n = lower::Lw::stkown()[m];
+                }
+                for x in cnt[m]..cnt[m + 1] {
+                    let w = eg[x];
+                    if comp[w] != ncomp && eo[x] + need[w] > n {
+                        n = eo[x] + need[w];
+                    }
+                }
+            }
+            for j in at..st.len {
+                need[st[j]] = n;
+                onst[st[j]] = false;
+            }
+            st.resize(at);
+            ncomp++;
+        }
+    }
+    var most = 0;
+    for f in 0..nf {
+        if need[f] > most {
+            most = need[f];
+        }
+    }
+    return most;
+}
+
+// The program's count of data stacks in machine code, written where
+// k_stacks left a constant and into gs_stacks' size.
+fn size_stacks() {
+    var n = NSTACKS;
+    if lower::Lw::sc().native {
+        n = lower::Lw::sc().nglobal_stacks + program_need();
+        if n < 1 {
+            n = 1;
+        }
+    }
+    lower::Lw::sc().nstacks = n;
+    var k = 0;
+    while k < lower::Lw::stkinfo().len {
+        if lower::Lw::stkinfo()[k] == SK_PATCH {
+            let i = lower::Lw::stkinfo()[k + 1];
+            ir::Ir::insts()[i].imm = (n + lower::Lw::stkinfo()[k + 2]) * lower::Lw::stkinfo()[k + 3];
+        }
+        k += 4;
+    }
+    let d = lower::Lw::sc().gs_stacks;
+    if d >= 0 && ir::Ir::datas()[d].init.n == 0 {
+        ir::Ir::datas()[d].size = n * 8;
+    }
+}
