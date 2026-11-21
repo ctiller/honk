@@ -7,6 +7,7 @@ import core.core;
 import core.core_function_surface;
 import demand.core;
 import core.core_ast;
+import core.core_ast_types;
 import core.core_ast_nodes;
 import core.core_ast_vec;
 import core.sym;
@@ -170,8 +171,16 @@ fn parse_fstr_expr(offset: i64, line: core::Line) -> i64, i64 {
 }
 
 // `program main(args: …)`: the system supplies `args` (language §11.3), so
-// main takes no C parameters and binds them first thing.
-fn bind_main_args(fn_id: i64) {
+// main takes no C parameters and binds them first thing, copying
+// `platform::program_args()`'s slices into a hidden owner so `args` takes its
+// declared type:
+//     var args#own: const u8[:][>..] = [];
+//     for args#each in platform::program_args() { args#own.push(args#each); }
+//     let args: <declared> = args#own[..];
+// A body that never names `args` gets none of it, so an unused `args` takes
+// no data stack. The body's nodes and types, and those of the declarations
+// nested in it, are all made from first_node and first_type on.
+fn bind_main_args(fn_id: i64, first_node: i64, first_type: i64) {
     let params = core::Core::functions()[fn_id].params;
     core::Core::functions()[fn_id].params = core::empty();
     let body = core::Core::functions()[fn_id].body;
@@ -183,25 +192,98 @@ fn bind_main_args(fn_id: i64) {
     }
     let pid = core::at(params, 0);
     let p = core::Core::params()[pid];
+    if !names_since(p.name, first_node, first_type) {
+        core::surface_record_main_args(fn_id, pid, core::empty());
+        return;
+    }
     let line = p.line;
-    let callee = core::new_node(core::NodeKind.Ident { name: core::intern("program_args"), ns: core::intern("platform") }, line);
-    core::finish(callee, line);
-    let call = core::new_node(core::NodeKind.Call { callee: callee, tyargs: core::empty(), args: core::empty(), trailing: -1 }, line);
-    core::finish(call, line);
-    let decl = core::new_node(core::NodeKind.VarDecl { is_var: false, is_const: false, is_global: false, is_pub: false,
-        by_ref: false, results: false, names: core::one(p.name), ns: 0, ty: -1, inits: core::one(call), doc: 0 }, line);
-    core::finish(decl, line);
+    // `#` keeps the hidden locals out of any program's reach, as with
+    // `result#1`.
+    let owner = core::intern("args#own");
+    let each = core::intern("args#each");
+    let byte = core::new_type(core::TypeKind.PrimInt { v: core::IntStorage.U8 }, line);
+    let text = core::slice_of(byte, line);
+    core::Core::types()[text].cq = true;
+    let own_ty = core::new_type(core::TypeKind.Array { akind: core::ArrayKind.Grow, sub: text, size_expr: -1,
+        len_storage: core::len_none(), has_len: false, size: -1 }, line);
+    let empty = synth_node(core::NodeKind.ArrayLit { elems: core::empty(), fill_val: -1, fill_count: -1, cap_expr: -1 }, line);
+    let own = synth_decl(true, owner, own_ty, empty, line);
+    let source = synth_node(core::NodeKind.Call { callee: synth_ident(core::intern("program_args"), core::intern("platform"), line),
+        tyargs: core::empty(), args: core::empty(), trailing: -1 }, line);
+    let push = synth_node(core::NodeKind.Dot { obj: synth_ident(owner, 0, line), name: core::intern("push"), ns: s().current_ns,
+        incomplete: false }, line);
+    let push_call = synth_node(core::NodeKind.Call { callee: push, tyargs: core::empty(), args: core::one(synth_ident(each, 0, line)),
+        trailing: -1 }, line);
+    let loop_body = synth_node(core::NodeKind.Block { stmts: core::one(push_call), tail: -1, broken_at: -1 }, line);
+    let copy = synth_node(core::NodeKind.ForLoop { by_ref: false, var_: each, idx_var: 0, idx_at: line, var_type: -1,
+        idx_type: -1, iter: source, body: loop_body }, line);
+    let view = synth_node(core::NodeKind.SliceExpr { obj: synth_ident(owner, 0, line), lo: -1, hi: -1, lo_from_end: false,
+        hi_from_end: false }, line);
+    let decl = synth_decl(false, p.name, p.ty, view, line);
+    let mark = core::Core::scratch().len;
+    core::Core::scratch().push(own);
+    core::Core::scratch().push(copy);
+    core::Core::scratch().push(decl);
+    let generated = core::close(mark);
     var nk = core::NodeKind.NullLit;
     var is_block = false;
     match core::Core::nodes()[body].kind {
         Block b => {
             is_block = true;
-            nk = core::NodeKind.Block { stmts: core::insert(b.stmts, 0, decl), tail: b.tail, broken_at: b.broken_at };
+            var stmts = b.stmts;
+            for i in 0..core::len(generated) {
+                stmts = core::insert(stmts, i, core::at(generated, i));
+            }
+            nk = core::NodeKind.Block { stmts: stmts, tail: b.tail, broken_at: b.broken_at };
         },
         _ => {},
     }
     if is_block {
         core::Core::nodes()[body].kind = nk;
     }
-    core::surface_record_main_args(fn_id, pid, decl);
+    core::surface_record_main_args(fn_id, pid, generated);
+}
+
+// Whether a node or type made since first_node / first_type names `name`.
+fn names_since(name: i64, first_node: i64, first_type: i64) -> bool {
+    for n in first_node..core::Core::nodes().len {
+        match core::Core::nodes()[n].kind {
+            Ident x => {
+                if x.name == name {
+                    return true;
+                }
+            },
+            _ => {},
+        }
+    }
+    for t in first_type..core::Core::types().len {
+        let ix = core::Core::types()[t].ix;
+        if ix >= 0 && core::Core::typeindexes()[ix].name == name {
+            return true;
+        }
+        match core::Core::types()[t].kind {
+            Ref r => {
+                if r.pool_name == name {
+                    return true;
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+fn synth_node(kind: core::NodeKind, line: core::Line) -> i64 {
+    let id = core::new_node(kind, line);
+    return core::finish(id, line);
+}
+
+fn synth_ident(name: i64, ns: i64, line: core::Line) -> i64 {
+    return synth_node(core::NodeKind.Ident { name: name, ns: ns }, line);
+}
+
+// `let name: ty = init;`, or `var` when is_var.
+fn synth_decl(is_var: bool, name: i64, ty: i64, init: i64, line: core::Line) -> i64 {
+    return synth_node(core::NodeKind.VarDecl { is_var: is_var, is_const: false, is_global: false, is_pub: false,
+        by_ref: false, results: false, names: core::one(name), ns: 0, ty: ty, inits: core::one(init), doc: 0 }, line);
 }
