@@ -1,0 +1,371 @@
+// Unsigned division by constants (Validated). `udiv x, c` and `urem x, c`
+// of I64, c a constant not 0 and not a power of two (selection does
+// those), become a multiplication by a magic number m (Granlund and
+// Montgomery, "Division by invariant integers using multiplication",
+// 1994, theorem 4.2): when 2^(64+s) <= m*c <= 2^(64+s) + 2^s, x / c is
+// floor(m*x / 2^(64+s)) for every 64-bit x. When an m below 2^64 meets
+// that for some s, the quotient is `ushr (umulhi x, m), s`; else, for
+// s = ceil(log2 c), m (in [2^64, 2^65)) is used as m - 2^64 = m':
+// t = umulhi x, m'; q = ushr (iadd t, (ushr (isub x, t), 1)), s - 1
+// (t + (x - t) / 2 is floor((x + t) / 2) without overflow). A remainder
+// is `isub x, (imul q, c)`. The old instruction stays as the last of its
+// sequence (its result kept); magic_check matches each sequence back
+// from it and checks the theorem's bound for its m and s in 128-bit
+// arithmetic.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.edit;
+import .util;
+import .fold;
+import .vsnap;
+import .vpass;
+import .thread;
+import .divs;
+
+// --- 128-bit unsigned arithmetic, as (hi, lo) u64 pairs ---------------------
+
+// a * b, 128 bits.
+fn mul128(a: u64, b: u64) -> u64, u64 {
+    let mask: u64 = 0xffff_ffff;
+    let a0 = a & mask;
+    let a1 = a >> 32;
+    let b0 = b & mask;
+    let b1 = b >> 32;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >> 32) + (p01 & mask) + (p10 & mask);
+    let lo = (p00 & mask) | (mid << 32);
+    let hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+    return hi, lo;
+}
+
+// (ah, al) <= (bh, bl).
+fn le128(ah: u64, al: u64, bh: u64, bl: u64) -> bool {
+    return ah < bh || (ah == bh && al <= bl);
+}
+
+// 2^k as 128 bits (k < 128).
+fn pow128(k: i64) -> u64, u64 {
+    if k >= 64 {
+        return (1 as u64) << ((k - 64) as! u64), 0;
+    }
+    return 0, (1 as u64) << (k as! u64);
+}
+
+// (ah, al) + (bh, bl), wrapping.
+fn add128(ah: u64, al: u64, bh: u64, bl: u64) -> u64, u64 {
+    let lo = al + bl;
+    let carry: u64 = if lo < al {
+        1
+    } else {
+        0
+    };
+    return ah + bh + carry, lo;
+}
+
+// Theorem 4.2's bound for multiplier m = mh * 2^64 + ml (mh 0 or 1), shift
+// s, divisor c: 2^(64+s) <= m*c <= 2^(64+s) + 2^s.
+fn magic_bound(mh: u64, ml: u64, s: i64, c: u64) -> bool {
+    if s < 0 || s > 63 || mh > 1 || c == 0 {
+        return false;
+    }
+    // m*c = ml*c + mh*c*2^64; it must stay below 2^128.
+    let p0h, pl = mul128(ml, c);
+    var ph = p0h;
+    if mh == 1 {
+        let h2 = ph + c;
+        if h2 < ph {
+            return false;
+        }
+        ph = h2;
+    }
+    let lh, ll = pow128(64 + s);
+    let sh, sl = pow128(s);
+    let uh, ul = add128(lh, ll, sh, sl);
+    return le128(lh, ll, ph, pl) && le128(ph, pl, uh, ul);
+}
+
+// floor(2^(64+s) / c) + 1 as (hi, lo), c >= 3, s <= 63: by long division
+// of 2^(64+s) one bit at a time.
+fn magic_m(c: u64, s: i64) -> u64, u64 {
+    var qh: u64 = 0;
+    var ql: u64 = 0;
+    var r: u64 = 0;
+    var k = 64 + s;
+    while k >= 0 {
+        // r = 2r + bit k of 2^(64+s); c < 2^63 keeps 2r in range.
+        let bit: u64 = if k == 64 + s {
+            1
+        } else {
+            0
+        };
+        r = (r << 1) | bit;
+        qh = (qh << 1) | (ql >> 63);
+        ql = ql << 1;
+        if r >= c {
+            r = r - c;
+            ql = ql | 1;
+        }
+        k -= 1;
+    }
+    return add128(qh, ql, 0, 1);
+}
+
+// The multiplier and shift for c: (m low bits, shift, add variant).
+fn magic_for(c: u64) -> u64, i64, bool {
+    for s in 0..64 {
+        let mh, ml = magic_m(c, s);
+        if mh == 0 && magic_bound(0, ml, s, c) {
+            return ml, s, false;
+        }
+    }
+    var s = 0;
+    while s < 64 && ((1 as u64) << (s as! u64)) < c {
+        s += 1;
+    }
+    let mh2, ml2 = magic_m(c, s);
+    return ml2, s, true;
+}
+
+// Whether c (an I64 iconst's immediate, read unsigned) is a divisor magic
+// takes: not 0 or 1, not a power of two, below 2^63.
+fn magic_divisor(c: i64) -> bool {
+    return c >= 3 && (c & (c - 1)) != 0;
+}
+
+// A new instruction op of type t over args, before instruction i of block
+// b (prev: its predecessor, -1 if none); its result.
+fn op_before(b: i64, i: i64, prev: i64, op: ir::Op, args: const i64[:]) -> i64 / { ir::Ir } {
+    let term = ir::Ir::blocks()[b].last;
+    ir::switch_to(b);
+    let v = ir::inst1(op, be::Ty.I64, args);
+    let ni = ir::Ir::values()[v].at;
+    ir::Ir::blocks()[b].last = term;
+    ir::Ir::insts()[term].next = -1;
+    ir::Ir::insts()[ni].next = i;
+    if prev < 0 {
+        ir::Ir::blocks()[b].first = ni;
+    } else {
+        ir::Ir::insts()[prev].next = ni;
+    }
+    return v;
+}
+
+// The quotient x / c as new instructions before i; the last one's op and
+// operands for i itself when last is true (else its value).
+fn quotient(b: i64, i: i64, prev: i64[1]&, x: i64, c: u64, brk: bool) -> ir::Op, i64, i64 / { ir::Ir } {
+    let m, s, add = magic_for(c);
+    // (A test of the validator, Config.break_pass, uses m + 1.)
+    let mm = if brk {
+        m + 1
+    } else {
+        m
+    };
+    let km = const_before(b, i, prev[0], be::Ty.I64, mm as! i64);
+    prev[0] = ir::Ir::values()[km].at;
+    let ma: i64[2] = [x, km];
+    let t = op_before(b, i, prev[0], ir::Op.Umulhi, ma);
+    prev[0] = ir::Ir::values()[t].at;
+    if !add {
+        let ks = const_before(b, i, prev[0], be::Ty.I64, s);
+        prev[0] = ir::Ir::values()[ks].at;
+        return ir::Op.Ushr, t, ks;
+    }
+    let da: i64[2] = [x, t];
+    let d = op_before(b, i, prev[0], ir::Op.Isub, da);
+    prev[0] = ir::Ir::values()[d].at;
+    let k1 = const_before(b, i, prev[0], be::Ty.I64, 1);
+    prev[0] = ir::Ir::values()[k1].at;
+    let ua: i64[2] = [d, k1];
+    let u = op_before(b, i, prev[0], ir::Op.Ushr, ua);
+    prev[0] = ir::Ir::values()[u].at;
+    let wa: i64[2] = [t, u];
+    let w = op_before(b, i, prev[0], ir::Op.Iadd, wa);
+    prev[0] = ir::Ir::values()[w].at;
+    let ks = const_before(b, i, prev[0], be::Ty.I64, s - 1);
+    prev[0] = ir::Ir::values()[ks].at;
+    return ir::Op.Ushr, w, ks;
+}
+
+fn magic_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    let fr0 = ir::Ir::funcs()[f];
+    var any = false;
+    for q in 0..fr0.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr0.layout, q)].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if (x.op == ir::Op.Udiv || x.op == ir::Op.Urem) && x.ty == be::Ty.I64 {
+                any = true;
+            }
+            i = x.next;
+        }
+    }
+    if !any {
+        return;
+    }
+    ir::reopen_body(f);
+    let fr = ir::Ir::funcs()[f];
+    for q in 0..fr.layout.n {
+        let b = ir::at(fr.layout, q);
+        var prev: i64[1] = [-1];
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            let next = x.next;
+            let c, isk = const_val(ir::at(x.args, 1));
+            if (x.op == ir::Op.Udiv || x.op == ir::Op.Urem) && x.ty == be::Ty.I64 && isk && magic_divisor(c) {
+                let xv = ir::at(x.args, 0);
+                let op, a0, a1 = quotient(b, i, prev, xv, c as! u64, cfg.break_pass == PASS_MAGIC);
+                if x.op == ir::Op.Udiv {
+                    ir::Ir::lists()[x.args.first] = a0;
+                    ir::Ir::lists()[x.args.first + 1] = a1;
+                    ir::Ir::insts()[i].op = op;
+                } else {
+                    let qa: i64[2] = [a0, a1];
+                    let qv = op_before(b, i, prev[0], op, qa);
+                    prev[0] = ir::Ir::values()[qv].at;
+                    let pa: i64[2] = [qv, ir::at(x.args, 1)];
+                    let p = op_before(b, i, prev[0], ir::Op.Imul, pa);
+                    prev[0] = ir::Ir::values()[p].at;
+                    ir::Ir::lists()[x.args.first + 1] = p;
+                    ir::Ir::insts()[i].op = ir::Op.Isub;
+                }
+                ir::Ir::insts()[i].facts = -1;
+                st.magic += 1;
+            }
+            prev[0] = i;
+            i = next;
+        }
+    }
+    ir::close_reopened();
+}
+
+// --- the validator -------------------------------------------------------------
+
+// The instruction defining v, if op; else -1.
+fn def_if(v: i64, op: ir::Op) -> i64 / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    if d.def != ir::Def.Result || ir::Ir::insts()[d.at].op != op {
+        return -1;
+    }
+    return d.at;
+}
+
+// Whether `op a0, a1` (now) computes x / c (unsigned, 64 bits) as
+// quotient makes it, the theorem's bound holding for its constants.
+fn quotient_ok(op: ir::Op, a0: i64, a1: i64, x: i64, c: u64) -> bool / { ir::Ir } {
+    let s, ks = const_val(a1);
+    if op != ir::Op.Ushr || !ks {
+        return false;
+    }
+    let t = def_if(a0, ir::Op.Umulhi);
+    if t >= 0 {
+        let m, km = const_val(ir::arg(t, 1));
+        return km && ir::arg(t, 0) == x && magic_bound(0, m as! u64, s, c);
+    }
+    let w = def_if(a0, ir::Op.Iadd);
+    if w < 0 {
+        return false;
+    }
+    let tv = ir::arg(w, 0);
+    let ti = def_if(tv, ir::Op.Umulhi);
+    let u = def_if(ir::arg(w, 1), ir::Op.Ushr);
+    if ti < 0 || u < 0 || ir::arg(ti, 0) != x {
+        return false;
+    }
+    let one, k1 = const_val(ir::arg(u, 1));
+    let d = def_if(ir::arg(u, 0), ir::Op.Isub);
+    let m, km = const_val(ir::arg(ti, 1));
+    return k1 && one == 1 && km && d >= 0 && ir::arg(d, 0) == x && ir::arg(d, 1) == tv && magic_bound(1, m as! u64, s + 1, c);
+}
+
+// The validator (per compilation): every old instruction in its place
+// with its operands, but the divisions magic rewrote; every new one pure
+// (an iconst, umulhi, isub, ushr, iadd or imul), before an old one. A
+// rewritten `udiv x, c` (c the snapshot's constant) is now its quotient
+// sequence's last instruction; a rewritten `urem x, c` is `isub x, p`,
+// p = imul q, c, q a quotient sequence of x and c. Returns how many
+// checks fail.
+fn magic_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !same_layout(f, s) {
+        return 1;
+    }
+    var bad = 0;
+    var defk: i64[>..<] = [];
+    snap_defs(s, defk);
+    var now: i64[>..] = [];
+    for p in 0..s.blocks.len {
+        if !same_params(f, s, p) {
+            bad += 1;
+        }
+        var q = s.bstart[p];
+        var i = ir::Ir::blocks()[s.blocks[p]].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            let k = hm_get(s.hkeys, s.hvals, i);
+            if k < 0 {
+                let ok = x.op == ir::Op.Iconst || x.op == ir::Op.Umulhi || x.op == ir::Op.Isub || x.op == ir::Op.Ushr || x.op == ir::Op.Iadd || x.op == ir::Op.Imul;
+                if !ok || x.facts >= 0 || x.results.n != 1 || ir::at(x.results, 0) - fr.vbase < s.nvals || x.next < 0 {
+                    bad += 1;
+                }
+            } else if q >= s.bstart[p + 1] || s.insts[q] != i {
+                bad += 1;
+            } else {
+                let old = s.recs[q];
+                if x.op == old.op {
+                    if x.imm != old.imm || x.ref != old.ref || !ops_now(f, s, q, now) || !same_ops(s, q, now) || !same_dests(s, q) {
+                        bad += 1;
+                    }
+                } else if !magic_ok(f, s, defk, q) {
+                    bad += 1;
+                }
+                q += 1;
+            }
+            i = x.next;
+        }
+        if q != s.bstart[p + 1] {
+            bad += 1;
+        }
+    }
+    return bad;
+}
+
+fn magic_ok(f: i64, s: Snap&, defk: const i64[:], q: i64) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let vb = fr.vbase;
+    let x = ir::Ir::insts()[s.insts[q]];
+    let old = s.recs[q];
+    if (old.op != ir::Op.Udiv && old.op != ir::Op.Urem) || old.ty != be::Ty.I64 || x.args.n != 2 || x.facts >= 0 {
+        return false;
+    }
+    let oc = s.ops[s.ostart[q] + 1];
+    let ox = s.ops[s.ostart[q]];
+    if oc < 0 || oc >= defk.len || defk[oc] < 0 || s.recs[defk[oc]].op != ir::Op.Iconst || !magic_divisor(s.recs[defk[oc]].imm) {
+        return false;
+    }
+    let c = s.recs[defk[oc]].imm as! u64;
+    let xv = vb + ox;
+    if old.op == ir::Op.Udiv {
+        return quotient_ok(x.op, ir::at(x.args, 0), ir::at(x.args, 1), xv, c);
+    }
+    if x.op != ir::Op.Isub || ir::at(x.args, 0) != xv {
+        return false;
+    }
+    let p = def_if(ir::at(x.args, 1), ir::Op.Imul);
+    if p < 0 {
+        return false;
+    }
+    let cv, kc = const_val(ir::arg(p, 1));
+    let qi = ir::Ir::values()[ir::arg(p, 0)];
+    if !kc || cv as! u64 != c || qi.def != ir::Def.Result {
+        return false;
+    }
+    let qx = ir::Ir::insts()[qi.at];
+    return quotient_ok(qx.op, ir::at(qx.args, 0), ir::at(qx.args, 1), xv, c);
+}
