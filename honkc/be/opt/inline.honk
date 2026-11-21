@@ -1,0 +1,304 @@
+// Inlining (Validated). A call of a small function g (at most
+// INLINE_MAX placed instructions; not the caller, not calling itself, no
+// return_call, call_indirect, stack check or _setjmp: g is in no
+// recursive cycle and sets up no catch frame)
+// becomes a copy of g's body. The call's block B ends at the call with a
+// jump to the copy of g's entry passing the call's arguments; what came
+// after the call moves to a new block C whose parameters are the call's
+// results (their values kept); each copied `return xs` jumps to C(xs).
+// g's blocks, values, slots and facts are copied one for one, in g's
+// layout right after B, then C. Calls the copies hold stay calls (one
+// level per run). The rest of be/opt then works on the copy in its
+// caller (constants, mem2reg of g's slots, dead code). inline_check
+// validates each rewrite: the snapshot's call and block, and the copy
+// against g as it is, block by block and instruction by instruction
+// under one renaming of g's values, blocks and slots.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.edit;
+import be.ir.build;
+import .util;
+import .vsnap;
+import .vpass;
+import .thread;
+
+let INLINE_MAX: i64 = 48;
+// A caller grows by at most this many instructions per run.
+let INLINE_BUDGET: i64 = 2000;
+
+fn placed_count(g: i64) -> i64 / { ir::Ir } {
+    let gr = ir::Ir::funcs()[g];
+    var n = 0;
+    for k in 0..gr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(gr.layout, k)].first;
+        while i >= 0 {
+            n += 1;
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    return n;
+}
+
+// The runtime's functions a body calling them stays out of line for:
+// the stack check (g is in a recursive cycle) and _setjmp (a catch
+// region's frame is its function's).
+fn no_inline_callee(name: const u8[:]) -> bool {
+    return name == "gs_stack_check" || name == "_setjmp";
+}
+
+// Whether g's body may be copied into another function: it has one, at
+// most INLINE_MAX instructions, and none that calls g itself, ends in a
+// return_call, calls indirectly, or calls no_inline_callee's functions.
+fn inlinable(g: i64) -> bool / { ir::Ir } {
+    let gr = ir::Ir::funcs()[g];
+    if !gr.has_body || gr.layout.n == 0 || placed_count(g) > INLINE_MAX {
+        return false;
+    }
+    for k in 0..gr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(gr.layout, k)].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if x.op == ir::Op.ReturnCall || x.op == ir::Op.CallIndirect {
+                return false;
+            }
+            if x.op == ir::Op.Call && (x.ref == g || no_inline_callee(ir::name_of(ir::Ir::funcs()[x.ref].name))) {
+                return false;
+            }
+            i = x.next;
+        }
+    }
+    return true;
+}
+
+// The calls of f to inline (in layout order); wit gets them too.
+fn inline_sites(f: i64, cfg: Config, sites: i64[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var budget = INLINE_BUDGET;
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if x.op == ir::Op.Call && x.ref != f && inlinable(x.ref) {
+                let n = placed_count(x.ref);
+                if n <= budget {
+                    budget -= n;
+                    sites.push(i);
+                }
+            }
+            i = x.next;
+        }
+    }
+}
+
+// A copy of fact list first (-1 for none): its first fact.
+fn copy_facts(first: i64) -> i64 / { ir::Ir } {
+    var out = -1;
+    var last = -1;
+    var x = first;
+    while x >= 0 {
+        let ft = ir::Ir::facts()[x];
+        ir::Ir::facts().push(ir::Fact { kind: ft.kind, tier: ft.tier, a: ft.a, b: ft.b, next: -1, why: ft.why });
+        let n = ir::Ir::facts().len - 1;
+        if last < 0 {
+            out = n;
+        } else {
+            ir::Ir::facts()[last].next = n;
+        }
+        last = n;
+        x = ft.next;
+    }
+    return out;
+}
+
+// Copies g's body into f for call i (f's body open by reopen_whole);
+// returns the blocks to lay out after the call's block: the copies in
+// g's layout order, then the continuation.
+fn inline_one(f: i64, i: i64, cfg: Config, order: i64[>..<]&) / { ir::Ir } {
+    let call = ir::Ir::insts()[i];
+    let g = call.ref;
+    let gr = ir::Ir::funcs()[g];
+    let b = call.blk;
+    // The continuation: the call's results become its parameters.
+    let c = ir::create_block();
+    let rs = call.results;
+    ir::Ir::blocks()[c].params = rs;
+    for k in 0..rs.n {
+        ir::Ir::values()[ir::at(rs, k)].def = ir::Def.Param;
+        ir::Ir::values()[ir::at(rs, k)].at = c;
+        ir::Ir::values()[ir::at(rs, k)].idx = k;
+    }
+    var prev = -1;
+    var y = ir::Ir::blocks()[b].first;
+    while y != i {
+        prev = y;
+        y = ir::Ir::insts()[y].next;
+    }
+    ir::Ir::blocks()[c].first = call.next;
+    ir::Ir::blocks()[c].last = ir::Ir::blocks()[b].last;
+    var z = call.next;
+    while z >= 0 {
+        ir::Ir::insts()[z].blk = c;
+        z = ir::Ir::insts()[z].next;
+    }
+    ir::Ir::blocks()[b].last = prev;
+    if prev < 0 {
+        ir::Ir::blocks()[b].first = -1;
+    } else {
+        ir::Ir::insts()[prev].next = -1;
+    }
+    // g's blocks, slots, and values (by g's local numbers).
+    var bmap: i64[>..<] = [];
+    bmap.resize(gr.nblocks, -1);
+    var vmap: i64[>..<] = [];
+    vmap.resize(gr.nvals, -1);
+    var smap: i64[>..<] = [];
+    for k in 0..gr.nslots {
+        let sl = ir::Ir::slots()[gr.sbase + k];
+        smap.push(ir::stack_slot(sl.size, sl.align));
+    }
+    for k in 0..gr.layout.n {
+        let gb = ir::at(gr.layout, k);
+        let nb = ir::create_block();
+        bmap[gb - gr.bbase] = nb;
+        order.push(nb);
+        let ps = ir::Ir::blocks()[gb].params;
+        for j in 0..ps.n {
+            let pv = ir::at(ps, j);
+            let nv = ir::block_param(nb, ir::ty_of(pv));
+            ir::Ir::values()[nv].facts = copy_facts(ir::Ir::values()[pv].facts);
+            vmap[pv - gr.vbase] = nv;
+        }
+    }
+    order.push(c);
+    // Instructions, with their results; operands after.
+    var made: i64[>..<] = [];
+    for k in 0..gr.layout.n {
+        let gb = ir::at(gr.layout, k);
+        ir::switch_to(bmap[gb - gr.bbase]);
+        var gi = ir::Ir::blocks()[gb].first;
+        while gi >= 0 {
+            let x = ir::Ir::insts()[gi];
+            var xa: i64[>..<] = [];
+            for j in 0..x.args.n {
+                xa.push(ir::at(x.args, j));
+            }
+            let ni = ir::new_inst(x.op, x.ty, xa);
+            ir::Ir::insts()[ni].cc = x.cc;
+            ir::Ir::insts()[ni].size = x.size;
+            ir::Ir::insts()[ni].signed = x.signed;
+            ir::Ir::insts()[ni].imm = x.imm;
+            ir::Ir::insts()[ni].ref = if x.op == ir::Op.StackAddr {
+                smap[x.ref - gr.sbase]
+            } else {
+                x.ref
+            };
+            ir::Ir::insts()[ni].facts = copy_facts(x.facts);
+            var ts: be::Ty[>..<] = [];
+            for j in 0..x.results.n {
+                ts.push(ir::ty_of(ir::at(x.results, j)));
+            }
+            if ts.len > 0 {
+                ir::add_results(ni, ts);
+            }
+            for j in 0..x.results.n {
+                let nv = ir::at(ir::Ir::insts()[ni].results, j);
+                ir::Ir::values()[nv].facts = copy_facts(ir::Ir::values()[ir::at(x.results, j)].facts);
+                vmap[ir::at(x.results, j) - gr.vbase] = nv;
+            }
+            made.push(gi);
+            made.push(ni);
+            gi = x.next;
+        }
+    }
+    for q in 0..made.len / 2 {
+        let gi = made[2 * q];
+        let ni = made[2 * q + 1];
+        let x = ir::Ir::insts()[gi];
+        let a = ir::Ir::insts()[ni].args;
+        for j in 0..a.n {
+            ir::Ir::lists()[a.first + j] = vmap[ir::Ir::lists()[a.first + j] - gr.vbase];
+        }
+        if x.op == ir::Op.Return {
+            // return xs: jump C(xs).
+            ir::Ir::calls().push(ir::BlockCall { dest: c, args: a });
+            ir::Ir::insts()[ni].op = ir::Op.Jump;
+            ir::Ir::insts()[ni].args = ir::Run { first: a.first, n: 0 };
+            ir::Ir::insts()[ni].calls = ir::Run { first: ir::Ir::calls().len - 1, n: 1 };
+            continue;
+        }
+        let first = ir::Ir::calls().len;
+        for e in x.calls.first..x.calls.first + x.calls.n {
+            let bc = ir::Ir::calls()[e];
+            var args: i64[>..<] = [];
+            for j in 0..bc.args.n {
+                args.push(vmap[ir::at(bc.args, j) - gr.vbase]);
+            }
+            ir::Ir::calls().push(ir::BlockCall { dest: bmap[bc.dest - gr.bbase], args: ir::list_of(args) });
+        }
+        ir::Ir::insts()[ni].calls = ir::Run { first: first, n: x.calls.n };
+    }
+    // B jumps to the entry's copy, passing the call's arguments
+    // (Config.break_pass, a test of the validator, passes them reversed).
+    var args: i64[>..<] = [];
+    for j in 0..call.args.n {
+        args.push(ir::at(call.args, j));
+    }
+    if cfg.break_pass == PASS_INLINE && args.len > 1 {
+        let t = args[0];
+        args[0] = args[args.len - 1];
+        args[args.len - 1] = t;
+    }
+    ir::switch_to(b);
+    ir::jump(bmap[ir::at(gr.layout, 0) - gr.bbase], args);
+}
+
+fn inline_func(f: i64, cfg: Config, st: Stats&, wit: i64[>..<]&) / { ir::Ir } {
+    var sites: i64[>..<] = [];
+    inline_sites(f, cfg, sites);
+    if sites.len == 0 {
+        return;
+    }
+    // The witness: f's block and slot bases before (reopen_whole moves
+    // them), then each call and the block it is in.
+    wit.push(ir::Ir::funcs()[f].bbase);
+    wit.push(ir::Ir::funcs()[f].sbase);
+    ir::reopen_whole(f);
+    var layout: i64[>..<] = [];
+    var after: i64[>..<] = [];   // per site: its block's copies then continuation
+    var starts: i64[>..<] = [];
+    for i in sites {
+        starts.push(after.len);
+        wit.push(i);
+        wit.push(ir::Ir::insts()[i].blk);
+        inline_one(f, i, cfg, after);
+        st.inlined += 1;
+    }
+    starts.push(after.len);
+    // The layout: each site's blocks right after its block (which may be
+    // an earlier site's continuation), by a stack of blocks to place.
+    let fr = ir::Ir::funcs()[f];
+    var stack: i64[>..<] = [];
+    var k = fr.layout.n;
+    while k > 0 {
+        k -= 1;
+        stack.push(ir::at(fr.layout, k));
+    }
+    while stack.len > 0 {
+        let b = stack.pop();
+        layout.push(b);
+        for s in 0..sites.len {
+            if wit[2 * s + 3] == b {
+                var q = starts[s + 1];
+                while q > starts[s] {
+                    q -= 1;
+                    stack.push(after[q]);
+                }
+            }
+        }
+    }
+    ir::set_layout_of(f, layout);
+    ir::close_whole();
+}
