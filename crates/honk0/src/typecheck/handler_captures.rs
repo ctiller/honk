@@ -28,6 +28,9 @@ impl TypeCheck<'_> {
 
     pub fn preserve_handler_captures(&self, original: Option<usize>, site: &mut DeclSite) {
         let empty = DeclSite::default();
+        let original_fns = original.map_or_else(Vec::new, |d| {
+            DeclSite::all_fns(&self.declsites, d, &self.ast.functions)
+        });
         let original = original.map_or(&empty, |d| &self.declsites[d]);
         site.vars = original.vars.clone();
         site.local_types = original.local_types.clone();
@@ -36,12 +39,11 @@ impl TypeCheck<'_> {
         site.fns.retain(|o| {
             let f = &self.ast.functions[o.sf];
             self.ast.is_handler_generated(o.sf)
-                && !original
-                    .fns
+                && !original_fns
                     .iter()
                     .any(|old| self.ast.functions[old.sf].name == f.name)
         });
-        site.fns.extend_from_slice(&original.fns);
+        site.fns.extend_from_slice(&original_fns);
     }
 
     /// Whether the written rows an operation `op` crosses on its way out
