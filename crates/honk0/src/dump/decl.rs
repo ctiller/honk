@@ -178,10 +178,14 @@ pub fn dump_decl_node(ast: &Ast, nid: NodeId, s: &mut String, ind: usize, writte
                 dump_node(ast, *n, s, ind, written_only);
                 s.push(')');
             }
-            if let (Some((_, decl)), Some(body)) = (main_args, sf.body)
+            if let (Some((_, generated)), Some(body)) = (main_args, sf.body)
                 && let NodeKind::Block { stmts, tail, .. } = &ast.nodes[body].kind
             {
-                let stmts: Vec<NodeId> = stmts.iter().copied().filter(|n| n != decl).collect();
+                let stmts: Vec<NodeId> = stmts
+                    .iter()
+                    .copied()
+                    .filter(|n| !generated.contains(n))
+                    .collect();
                 s.push(' ');
                 super::expr::dump_block(ast, &stmts, *tail, s, ind, written_only);
                 return;

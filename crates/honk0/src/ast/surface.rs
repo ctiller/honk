@@ -68,8 +68,9 @@ pub struct Surface {
     /// (`C__iK`), and the capability it stands for: its handler also
     /// handles that capability for the region (effects §3.7).
     pub cap_alias: HashMap<String, String>,
-    /// `program main`'s `args` parameter and the declaration binding it.
-    pub main_args: HashMap<FnId, (super::Param, NodeId)>,
+    /// `program main`'s `args` parameter and the statements generated to
+    /// bind it.
+    pub main_args: HashMap<FnId, (super::Param, Vec<NodeId>)>,
     /// The synthesized program-handle source, once read.
     pub synthetic: Option<String>,
     /// Source index assigned by the loader to generated program-handle code.

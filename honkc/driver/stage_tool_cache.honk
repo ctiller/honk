@@ -396,19 +396,38 @@ fn note_split_skip(why: const u8[:]) {
     Stdio::write_err(m);
 }
 
-// Compiles the missed units in parallel from honkc itself.
+// Compiles the missed units in parallel from honkc itself, the largest
+// (by `sizes`) first, so that no large unit starts last.
 fn compile_split_misses(cc: const u8[:], opt_flag: const u8[:],
     srcs: const u8[:], src_ends: const i64[:],
     tmps: const u8[:], tmp_ends: const i64[:],
-    dsts: const u8[:], dst_ends: const i64[:]) -> bool {
+    dsts: const u8[:], dst_ends: const i64[:], sizes: const i64[:]) -> bool {
     let total = src_ends.len;
     let max_jobs = split_jobs();
+    var order: i64[>..] = [];
+    for i in 0..total {
+        var j = order.len;
+        order.push(i);
+        while j > 0 && sizes[order[j - 1]] < sizes[i] {
+            order[j] = order[j - 1];
+            j--;
+        }
+        order[j] = i;
+    }
+    var t_trace: u8[>..] = [];
+    let trace = env_text("HONKC_TIME", t_trace);
+    var started: i64[>..] = [];
+    started.resize(total, 0);
+    var slow: u8[>..] = [];
     var pids: i64[>..] = [];
     var slots: i64[>..] = [];
-    var next = 0;
+    var next_k = 0;
     var ok = true;
-    while (next < total && ok) || pids.len > 0 {
-        while ok && next < total && pids.len < max_jobs {
+    while (next_k < total && ok) || pids.len > 0 {
+        while ok && next_k < total && pids.len < max_jobs {
+            let next = order[next_k];
+            next_k++;
+            started[next] = Clock::time_ns();
             let s0 = if next == 0 {
                 0
             } else {
@@ -433,18 +452,39 @@ fn compile_split_misses(cc: const u8[:], opt_flag: const u8[:],
             }
             pids.push(pid);
             slots.push(next);
-            next++;
         }
         if pids.len > 0 {
-            let pid0 = pids[0];
-            let slot0 = slots[0];
-            for k in 1..pids.len {
+            // The first to finish, where the platform can tell; else the oldest.
+            var at = 0;
+            var st = 0;
+            let any = platform::proc_wait_any();
+            if any >= 0 {
+                at = -1;
+                for k in 0..pids.len {
+                    if pids[k] == any / 1024 {
+                        at = k;
+                    }
+                }
+                if at < 0 {
+                    continue;
+                }
+                st = any % 1024;
+            } else {
+                st = platform::proc_wait(pids[0]);
+            }
+            let slot0 = slots[at];
+            for k in at + 1..pids.len {
                 pids[k - 1] = pids[k];
                 slots[k - 1] = slots[k];
             }
             pids.pop();
             slots.pop();
-            let st = platform::proc_wait(pid0);
+            if trace {
+                let ms = (Clock::time_ns() - started[slot0]) / 1000000;
+                if ms >= 1000 {
+                    format(slow, f" {sizes[slot0] / 1024}K:{ms}ms");
+                }
+            }
             let m0 = if slot0 == 0 {
                 0
             } else {
@@ -467,6 +507,9 @@ fn compile_split_misses(cc: const u8[:], opt_flag: const u8[:],
             }
         }
     }
+    if trace {
+        Stdio::write_err(f"  [cc] units compiled={total} jobs={max_jobs}, those over 1 s (size:wall):{slow}\n");
+    }
     return ok;
 }
 
@@ -482,6 +525,9 @@ fn compile_split(cc: const u8[:], c_path: const u8[:], c_text: const u8[:], rt_o
     var names: u8[>..] = [];
     var name_ends: i64[>..] = [];
     var prefix_len = 0;
+    var t_trace: u8[>..] = [];
+    let trace = env_text("HONKC_TIME", t_trace);
+    let t0 = Clock::time_ns();
     if !split_c(c_text, texts, ends, names, name_ends, prefix_len) {
         note_split_skip("C text cannot be split into units");
         return false;
@@ -524,12 +570,14 @@ fn compile_split(cc: const u8[:], c_path: const u8[:], c_text: const u8[:], rt_o
     var miss_tmp_ends: i64[>..] = [];
     var miss_dsts: u8[>..] = [];
     var miss_dst_ends: i64[>..] = [];
-    var t0 = 0;
+    var miss_sizes: i64[>..] = [];
+    let t1 = Clock::time_ns();
+    var tx0 = 0;
     var n0 = 0;
     for i in 0..ends.len {
-        let text = texts[t0..ends[i]];
+        let text = texts[tx0..ends[i]];
         let name = names[n0..name_ends[i]];
-        t0 = ends[i];
+        tx0 = ends[i];
         n0 = name_ends[i];
         var kdir: u8[>..] = [];
         var obj: u8[>..] = [];
@@ -564,16 +612,19 @@ fn compile_split(cc: const u8[:], c_path: const u8[:], c_text: const u8[:], rt_o
             miss_tmp_ends.push(miss_tmps.len);
             miss_dsts.append(obj);
             miss_dst_ends.push(miss_dsts.len);
+            miss_sizes.push(text.len);
         }
         objs.append(obj);
         obj_ends.push(objs.len);
     }
+    let t2 = Clock::time_ns();
     if miss_src_ends.len > 0 &&
         !compile_split_misses(cc, opt_flag, miss_srcs, miss_src_ends,
-            miss_tmps, miss_tmp_ends, miss_dsts, miss_dst_ends) {
+            miss_tmps, miss_tmp_ends, miss_dsts, miss_dst_ends, miss_sizes) {
         note_split_skip("unit compilation failed");
         return false;
     }
+    let t3 = Clock::time_ns();
     var link: const u8[:][>..] = [];
     cc_program_args(link, cc, opt_flag);
     var rsp_arg: u8[>..] = [];
@@ -618,6 +669,10 @@ fn compile_split(cc: const u8[:], c_path: const u8[:], c_text: const u8[:], rt_o
     if run_proc(link[..], "", lo, le) != 0 {
         note_split_skip("linking split units failed");
         return false;
+    }
+    if trace {
+        let t4 = Clock::time_ns();
+        Stdio::write_err(f"  [cc] split={(t1-t0)/1000000}ms units={ends.len} bytes={texts.len} keys+writes={(t2-t1)/1000000}ms misses={miss_src_ends.len} compile={(t3-t2)/1000000}ms link={(t4-t3)/1000000}ms\n");
     }
     return true;
 }

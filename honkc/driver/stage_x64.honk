@@ -35,6 +35,7 @@ fn x64_glue(out: u8[>..]&) {
     }
     rt::sections(["runtime.h"], out);
     out.append("""
+        #include <sys/mman.h>
         void gs_ir_memcpy(void *d, const void *s, int64_t n) { if (n > 0) memmove(d, s, (size_t)n); }
         void gs_ir_memset(void *d, int64_t c, int64_t n) { if (n > 0) memset(d, (int)c, (size_t)n); }
         /* runtime_ext.h's: only global initializers evaluated at compile
@@ -58,9 +59,11 @@ fn x64_glue(out: u8[>..]&) {
             return gs_f2ichk(d, f32, lo, hi, t, f, l);
         }
         uint64_t gs_ir_f2uchk(double d, int f32, const char *f, int l) { return gs_f2uchk(d, f32, f, l); }
+        /* The data stacks: address space reserved, committed on use, as
+           the C runtime's are (GS_STACK_RESERVE). */
         void *gs_ir_dstack(int64_t n) {
-            void *p = calloc(1, (size_t)n);
-            if (!p) gs_panic("out of memory for the data stacks");
+            void *p = mmap(0, (size_t)n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            if (p == MAP_FAILED) gs_panic("out of memory for the data stacks");
             return p;
         }
         /* runtime_ext.h's helpers, static there: math's and std's externs. */
@@ -132,16 +135,17 @@ fn x64_glue(out: u8[>..]&) {
             return gs_thread_start(gs_ir_trun, gs_ir_trel, entry, args, size, (int)contained);
         }
         int64_t *gs_ir_thread_stacks(int64_t n, int64_t bytes) {
-            int64_t *t = (int64_t *)calloc((size_t)n + 1, 8);
-            uint8_t *m = (uint8_t *)calloc(1, (size_t)(n * bytes));
-            if (!t || !m) gs_panic("out of memory for a worker's data stacks");
-            t[0] = (int64_t)(intptr_t)m;
-            for (int64_t i = 0; i < n; i++) t[1 + i] = (int64_t)(intptr_t)(m + i * bytes);
-            return t + 1;
+            int64_t *t = (int64_t *)calloc((size_t)n + 2, 8);
+            uint8_t *m = (uint8_t *)gs_ir_dstack(n * bytes);
+            if (!t) gs_panic("out of memory for a worker's data stacks");
+            t[0] = n * bytes;
+            t[1] = (int64_t)(intptr_t)m;
+            for (int64_t i = 0; i < n; i++) t[2 + i] = (int64_t)(intptr_t)(m + i * bytes);
+            return t + 2;
         }
         void gs_ir_thread_stacks_free(int64_t *t) {
-            free((void *)(intptr_t)t[-1]);
-            free(t - 1);
+            munmap((void *)(intptr_t)t[-1], (size_t)t[-2]);
+            free(t - 2);
         }
         void gs_ir_free(void *p) { free(p); }
         uint64_t gs_ir_atomic_load(void *p, int64_t n) {
@@ -172,9 +176,12 @@ fn x64_glue(out: u8[>..]&) {
         """);
 }
 
-// Compiles the verified module of ir::Ir to an executable in dir and
-// runs it: its status and output, and whether it ran (else why).
-fn x64_run(dir: const u8[:], out: u8[>..]&, err: u8[>..]&, why: u8[>..]&) -> i64, bool {
+// Compiles the verified module of ir::Ir to the executable exe, its
+// objects and glue in dir: whether it was linked (else why).
+fn x64_link(dir: const u8[:], exe: const u8[:], why: u8[>..]&) -> bool {
+    var t_trace: u8[>..] = [];
+    let trace = suite::env_text("HONKC_TIME", t_trace);
+    let t0 = Clock::time_ns();
     var o = obj::Obj {};
     obj::init(o, obj::Machine.X86_64);
     var m = x64::Module {};
@@ -189,34 +196,34 @@ fn x64_run(dir: const u8[:], out: u8[>..]&, err: u8[>..]&, why: u8[>..]&) -> i64
         x64::compile_module(o, X64_PREFIX, x64::Alloc.Ra, m);
     }
     if failed {
-        return 0, false;
+        return false;
     }
     if m.ra_errors.len > 0 {
         format(why, f"x64: the allocation does not check:\n{m.ra_errors}");
-        return 0, false;
+        return false;
     }
+    let t1 = Clock::time_ns();
     var po: u8[>..] = [];
     var pc: u8[>..] = [];
-    var exe: u8[>..] = [];
     format(po, f"{dir}/prog.o");
     format(pc, f"{dir}/glue.c");
-    format(exe, f"{dir}/prog");
     if !obj::write(o, po) {
         format(why, f"x64: cannot write {po}");
-        return 0, false;
+        return false;
     }
     var glue: u8[>..] = [];
     x64_glue(glue);
     if !write_all(pc, glue) {
         format(why, f"x64: cannot write {pc}");
-        return 0, false;
+        return false;
     }
+    let t2 = Clock::time_ns();
     var cc: u8[>..] = [];
     var rt_obj: u8[>..] = [];
     var cerr: u8[>..] = [];
     if !find_cc(cc, cerr) || !runtime_object(cc, rt_obj, cerr) {
         format(why, f"x64: no C toolchain: {cerr}");
-        return 0, false;
+        return false;
     }
     var a: const u8[:][>..] = [];
     cc_program_args(a, cc, "-O1");
@@ -230,6 +237,21 @@ fn x64_run(dir: const u8[:], out: u8[>..]&, err: u8[>..]&, why: u8[>..]&) -> i64
     let st = run_proc(a[..], "", so, se);
     if st != 0 {
         format(why, f"x64: linking failed:\n{so}{se}");
+        return false;
+    }
+    if trace {
+        let t3 = Clock::time_ns();
+        Stdio::write_err(f"  [x64] isel+ra+emit={(t1-t0)/1000000}ms obj={(t2-t1)/1000000}ms link={(t3-t2)/1000000}ms\n");
+    }
+    return true;
+}
+
+// Compiles the verified module of ir::Ir to an executable in dir and
+// runs it: its status and output, and whether it ran (else why).
+fn x64_run(dir: const u8[:], out: u8[>..]&, err: u8[>..]&, why: u8[>..]&) -> i64, bool {
+    var exe: u8[>..] = [];
+    format(exe, f"{dir}/prog");
+    if !x64_link(dir, exe, why) {
         return 0, false;
     }
     var argv: i64[>..] = [];
