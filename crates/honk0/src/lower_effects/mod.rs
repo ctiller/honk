@@ -1,6 +1,7 @@
 //! Effects lowered before typechecking (effects §3): rows inferred and
 //! bounded, handlers bound statically, and the default handlers installed.
 
+mod bound_before;
 mod bounds;
 mod catch;
 mod checks;

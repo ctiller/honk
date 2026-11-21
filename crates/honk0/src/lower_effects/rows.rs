@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+pub use super::bound_before::{FnNames, bound_before, bound_before_among};
 use crate::ast::*;
 use crate::clone::children;
 
@@ -665,41 +666,6 @@ fn last_position(ast: &Ast, n: NodeId) -> crate::diag::Line {
         }
     });
     last
-}
-
-/// Whether `name` is bound in `locals` (those of `ctx`) before position
-/// `at`, and no nested function of its name declared since hides it there
-/// (language §11.1).
-pub fn bound_before(
-    ast: &Ast,
-    ctx: Option<FnId>,
-    locals: &Locals,
-    name: &str,
-    at: crate::diag::Line,
-) -> bool {
-    let Some(&l) = locals.get(name) else {
-        return false;
-    };
-    let before = |a: crate::diag::Line, b: crate::diag::Line| {
-        a.file_idx == b.file_idx && (a.line, a.col) < (b.line, b.col)
-    };
-    if !(l.line == 0 || l.file_idx != at.file_idx || before(l, at)) {
-        return false;
-    }
-    let mut c = ctx;
-    while let Some(g) = c {
-        if ast.functions.iter().any(|f| {
-            f.is_nested
-                && f.outer == Some(g)
-                && f.name == name
-                && (l.line == 0 || before(l, f.line))
-                && before(f.line, at)
-        }) {
-            return false;
-        }
-        c = lexical_outer(ast, g);
-    }
-    true
 }
 
 /// The function whose locals are in scope around `f`'s: none around a
