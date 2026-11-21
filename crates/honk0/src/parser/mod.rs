@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::ast::{Ast, Field, GenericParam, Import, NodeId, NodeKind, Param, SStruct, TypeId};
+use crate::ast::{Ast, Field, GenericParam, Import, NodeId, NodeKind, Param, SStruct};
 use crate::diag::Line;
 use crate::lexer::Lexer;
 use crate::token::TType;
@@ -456,31 +456,6 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
         self.expect_closing_angle();
         params
-    }
-
-    pub fn parse_tyargs(&mut self) -> Vec<TypeId> {
-        if self.lex.token != TType::Lt {
-            return Vec::new();
-        }
-        self.advance();
-        let mut args = Vec::new();
-        while self.lex.token != TType::Gt
-            && self.lex.token != TType::Shr
-            && self.lex.token != TType::Eof
-        {
-            let pos_before = self.lex.tok_pos;
-            args.push(self.parse_type(false));
-            if self.lex.token == TType::Comma {
-                self.advance();
-            } else {
-                break;
-            }
-            if self.lex.tok_pos == pos_before {
-                break;
-            }
-        }
-        self.expect_closing_angle();
-        args
     }
 
     pub fn parse_params(&mut self) -> Vec<Param> {
