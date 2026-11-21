@@ -1,0 +1,194 @@
+// The interpreter's vector instructions (interp.honk): a vector value's 16
+// bytes are its register (lanes from bit 0 up) and Machine.hi's word at
+// the same place (bit 64 up). Lanes go through interp_ops' scalar
+// semantics at the lane type, so a lane wraps as that type does.
+namespace ir;
+import demand.be_ir;
+import be.types;
+import .ir;
+import .interp;
+import .interp_ops;
+import .interp_facts;
+
+// Whether instruction n is one interp_vec runs: one at a vector type, or
+// a sum of one's lanes.
+fn is_vec_inst(n: Inst) -> bool {
+    return be::ty_is_vector(n.ty) || n.op == Op.ReduceAdd;
+}
+
+fn vget(m: Machine&, fr: Frame, v: i64) -> u64, u64 {
+    let k = fr.base + v - fr.vbase;
+    return m.regs[k], m.hi[k];
+}
+
+fn vset(m: Machine&, fr: Frame, v: i64, lo: u64, hi: u64) {
+    let k = fr.base + v - fr.vbase;
+    m.regs[k] = lo;
+    m.hi[k] = hi;
+}
+
+// Lane k of the w-bit lanes in (lo, hi).
+fn lane_of(lo: u64, hi: u64, w: i64, k: i64) -> u64 {
+    let at = k * w;
+    let word = if at < 64 {
+        lo
+    } else {
+        hi
+    };
+    let x = word >> ((at % 64) as! u64);
+    return if w == 64 {
+        x
+    } else {
+        x & (((1 as! u64) << w) - 1)
+    };
+}
+
+// (lo, hi) with lane k of the w-bit lanes set to x (x within w bits).
+fn with_lane(lo: u64, hi: u64, w: i64, k: i64, x: u64) -> u64, u64 {
+    let at = k * w;
+    let sh = (at % 64) as! u64;
+    let m = if w == 64 {
+        0xffffffffffffffff
+    } else {
+        (((1 as! u64) << w) - 1) << sh
+    };
+    if at < 64 {
+        return (lo & ~m) | (x << sh), hi;
+    }
+    return lo, (hi & ~m) | (x << sh);
+}
+
+// Runs vector instruction n (is_vec_inst) of frame fr: 0, or a trap code.
+fn vec_step(m: Machine&, fr: Frame, n: Inst) -> i64 / { Ir } {
+    let t = n.ty;
+    match n.op {
+        Load => {
+            let addr = get(m, fr, at(n.args, 0)) + (n.imm as! u64);
+            if !in_mem(m, addr, 16) {
+                return TRAP_HEAP_OOB;
+            }
+            vset(m, fr, at(n.results, 0), load_bytes(m, addr, 8), load_bytes(m, addr + 8, 8));
+        },
+        Store => {
+            let addr = get(m, fr, at(n.args, 1)) + (n.imm as! u64);
+            if !in_mem(m, addr, 16) || !ensure(m, addr, 16) {
+                return TRAP_HEAP_OOB;
+            }
+            if m.ro >= 0 && !store_ok(m, addr, 16) {
+                return RUN_FACT;
+            }
+            let lo, hi = vget(m, fr, at(n.args, 0));
+            store_bytes(m, addr, 8, lo);
+            store_bytes(m, addr + 8, 8, hi);
+        },
+        Splat => {
+            let lt = be::ty_lane(t);
+            let x = mask(lt, get(m, fr, at(n.args, 0)));
+            var lo: u64 = 0;
+            var hi: u64 = 0;
+            for k in 0..be::ty_lanes(t) {
+                let a, b = with_lane(lo, hi, bits(lt), k, x);
+                lo = a;
+                hi = b;
+            }
+            vset(m, fr, at(n.results, 0), lo, hi);
+        },
+        SwidenLow,
+        SwidenHigh,
+        UwidenLow,
+        UwidenHigh => {
+            let lt = be::ty_lane(t);
+            let st = be::ty_lane(ty_of(at(n.args, 0)));
+            let alo, ahi = vget(m, fr, at(n.args, 0));
+            let half = be::ty_lanes(t);
+            let from = if n.op == Op.SwidenHigh || n.op == Op.UwidenHigh {
+                half
+            } else {
+                0
+            };
+            var lo: u64 = 0;
+            var hi: u64 = 0;
+            for k in 0..half {
+                let x = lane_of(alo, ahi, bits(st), from + k);
+                let y = if n.op == Op.SwidenLow || n.op == Op.SwidenHigh {
+                    mask(lt, sx(st, x) as! u64)
+                } else {
+                    x
+                };
+                let a, b = with_lane(lo, hi, bits(lt), k, y);
+                lo = a;
+                hi = b;
+            }
+            vset(m, fr, at(n.results, 0), lo, hi);
+        },
+        Inarrow => {
+            let lt = be::ty_lane(t);
+            let wt = be::ty_lane(ty_of(at(n.args, 0)));
+            let half = be::ty_lanes(t) / 2;
+            var lo: u64 = 0;
+            var hi: u64 = 0;
+            for j in 0..2 {
+                let alo, ahi = vget(m, fr, at(n.args, j));
+                for k in 0..half {
+                    let x = mask(lt, lane_of(alo, ahi, bits(wt), k));
+                    let a, b = with_lane(lo, hi, bits(lt), j * half + k, x);
+                    lo = a;
+                    hi = b;
+                }
+            }
+            vset(m, fr, at(n.results, 0), lo, hi);
+        },
+        ReduceAdd => {
+            let alo, ahi = vget(m, fr, at(n.args, 0));
+            let vt = ty_of(at(n.args, 0));
+            var s: u64 = 0;
+            for k in 0..be::ty_lanes(vt) {
+                let x, c = int_binary(Op.Iadd, t, s, lane_of(alo, ahi, bits(t), k));
+                s = x;
+            }
+            set(m, fr, at(n.results, 0), s);
+        },
+        Iadd,
+        Isub,
+        Imul,
+        Band,
+        Bor,
+        Bxor,
+        Ishl,
+        Ushr,
+        Sshr => {
+            let lt = be::ty_lane(t);
+            let w = bits(lt);
+            let alo, ahi = vget(m, fr, at(n.args, 0));
+            let shift = n.op == Op.Ishl || n.op == Op.Ushr || n.op == Op.Sshr;
+            var blo: u64 = 0;
+            var bhi: u64 = 0;
+            var amt: u64 = 0;
+            if shift {
+                amt = get(m, fr, at(n.args, 1));
+            } else {
+                let x, y = vget(m, fr, at(n.args, 1));
+                blo = x;
+                bhi = y;
+            }
+            var lo: u64 = 0;
+            var hi: u64 = 0;
+            for k in 0..be::ty_lanes(t) {
+                let b = if shift {
+                    amt
+                } else {
+                    lane_of(blo, bhi, w, k)
+                };
+                let x, c = int_binary(n.op, lt, lane_of(alo, ahi, w, k), b);
+                let p, q = with_lane(lo, hi, w, k, mask(lt, x));
+                lo = p;
+                hi = q;
+            }
+            vset(m, fr, at(n.results, 0), lo, hi);
+        },
+        _ => {
+            return RUN_BAD_CALL;
+        },
+    }
+    return 0;
+}
