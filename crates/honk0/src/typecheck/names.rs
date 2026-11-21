@@ -313,4 +313,40 @@ impl DeclSite {
         let hi = lo + self.by_name[lo..].partition_point(|i| key(i) == name);
         self.by_name[lo..hi].iter().map(|&i| self.fns[i as usize])
     }
+
+    /// The functions site d lists named `name`, in their order there: its
+    /// own, then its parent's unless it drops the name.
+    pub fn named_in(
+        sites: &[DeclSite],
+        d: usize,
+        functions: &[SFunction],
+        name: &str,
+    ) -> Vec<OuterFn> {
+        let mut out = Vec::new();
+        let mut cur = Some(d);
+        while let Some(i) = cur {
+            let s = &sites[i];
+            out.extend(s.named(functions, name));
+            if s.drop.iter().any(|n| n == name) {
+                break;
+            }
+            cur = s.parent;
+        }
+        out
+    }
+
+    /// Every function site d lists, in order (its own, then its parent's
+    /// not dropped).
+    pub fn all_fns(sites: &[DeclSite], d: usize, functions: &[SFunction]) -> Vec<OuterFn> {
+        let s = &sites[d];
+        let mut out = s.fns.clone();
+        if let Some(p) = s.parent {
+            let rest = Self::all_fns(sites, p, functions);
+            out.extend(
+                rest.into_iter()
+                    .filter(|o| !s.drop.iter().any(|n| *n == functions[o.sf].name)),
+            );
+        }
+        out
+    }
 }

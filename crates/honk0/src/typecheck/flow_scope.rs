@@ -207,11 +207,7 @@ impl<'a> TypeCheck<'a> {
                     }
                 }
             }
-            if self.declsites[ds_idx]
-                .named(&self.ast.functions, name)
-                .next()
-                .is_some()
-            {
+            if !DeclSite::named_in(&self.declsites, ds_idx, &self.ast.functions, name).is_empty() {
                 err(self, &format!("{name}, a nested function"));
             }
         }
@@ -301,10 +297,29 @@ impl<'a> TypeCheck<'a> {
                     }
                 }
             }
-            self.for_outer_fns(top, |_, o| {
-                site.fns.push(o);
-                false
-            });
+            // The enclosing frame's site is shared, not copied, unless
+            // a handler's captures rewrite it (preserve_handler_captures):
+            // its functions follow, but for those of a name the generics
+            // or this frame's own variables take (shadow_site's rule for
+            // functions not declared in this frame's blocks).
+            match self.frames[top].decl {
+                Some(d) if capture_site.is_none() => {
+                    site.parent = Some(d);
+                    let mut drop: Vec<String> = generics.iter().map(|g| g.name.clone()).collect();
+                    for &v in &site.vars[..n_cur] {
+                        drop.push(self.ast.vardefs[v].name.clone());
+                    }
+                    drop.sort();
+                    drop.dedup();
+                    site.drop = drop;
+                }
+                _ => {
+                    self.for_outer_fns(top, |_, o| {
+                        site.fns.push(o);
+                        false
+                    });
+                }
+            }
             let ast = &*self.ast;
             site.fns
                 .retain(|o| !generics.iter().any(|g| g.name == ast.functions[o.sf].name));

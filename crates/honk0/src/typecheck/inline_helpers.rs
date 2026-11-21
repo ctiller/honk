@@ -208,9 +208,8 @@ impl<'a> TypeCheck<'a> {
     ) -> bool {
         loop {
             if let Some(decl_idx) = self.frames[fi].decl {
-                let len = self.declsites[decl_idx].fns.len();
-                for i in 0..len {
-                    let o = self.declsites[decl_idx].fns[i];
+                let all = DeclSite::all_fns(&self.declsites, decl_idx, &self.ast.functions);
+                for o in all {
                     if f(self, o) {
                         return true;
                     }

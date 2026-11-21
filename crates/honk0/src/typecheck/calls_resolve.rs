@@ -424,9 +424,8 @@ impl<'a> TypeCheck<'a> {
         }
         if !local {
             if let Some(decl_idx) = self.frames[top].decl {
-                let candidates: Vec<OuterFn> = self.declsites[decl_idx]
-                    .named(&self.ast.functions, name)
-                    .collect();
+                let candidates: Vec<OuterFn> =
+                    DeclSite::named_in(&self.declsites, decl_idx, &self.ast.functions, name);
                 let len = candidates.len();
                 if len > 0 {
                     let first_o = candidates[0];
