@@ -1,0 +1,736 @@
+// Scalar promotion of a memory word in a loop (Validated). A loop whose
+// header H has one predecessor outside it, P (ending in a jump to H),
+// one latch B (the one block in the loop that branches to H, ending in a
+// jump to it), no inner loop, and every exit edge from H to a block E
+// whose one predecessor is H; whose blocks call nothing; and in which an
+// 8-byte word A (`load.i64`/`store` of an I64 at a + o, a invariant) is
+// stored, every other load and store being disjoint from it (hoist.honk's
+// mem_disjoint): the word lives in block parameters instead. P loads it
+// before its jump (A is read or written earlier in P, so the load cannot
+// trap there) and passes it to a new parameter of H; the loop's blocks,
+// in an order where each follows its predecessors, start with the value
+// their predecessors leave (a new parameter where they leave different
+// ones); a load of A takes the current value and a store of A makes its
+// value the current one; B passes its value back to H; each exit block
+// stores the value H leaves to A first. The data stacks' top words in a
+// call-free push loop are the case (no store through a stack's elements
+// reaches the array of tops, which a NoAlias fact on the function's
+// data-stack parameter says). promote_check re-derives each rewrite from
+// the snapshot: the loop, the accesses as they were walked in that order,
+// the value each block starts and ends with, and what each exit stores.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.edit;
+import be.ir.build;
+import .util;
+import .fold;
+import .vsnap;
+import .hoist;
+
+// The access of instruction i to the word at (a, o) as its root and
+// offset: 1 a load.i64 of it, 2 a store of an I64 to it, 0 neither.
+fn word_access(i: i64, a: i64, o: i64) -> i64 / { ir::Ir } {
+    let x = ir::Ir::insts()[i];
+    if x.op == ir::Op.Load && x.size == 8 && x.ty == be::Ty.I64 && !x.signed {
+        let r, off = mem_root(ir::at(x.args, 0));
+        return if r == a && off + x.imm == o {
+            1
+        } else {
+            0
+        };
+    }
+    if x.op == ir::Op.Store && x.size == 8 && ir::ty_of(ir::at(x.args, 0)) == be::Ty.I64 {
+        let r, off = mem_root(ir::at(x.args, 1));
+        return if r == a && off + x.imm == o {
+            2
+        } else {
+            0
+        };
+    }
+    return 0;
+}
+
+// Whether instruction i (in the loop, not an access to the word) leaves
+// the word alone: no call, and a load or store disjoint from it.
+fn leaves_word(f: i64, cfg: Config, esc: const bool[:], i: i64, a: i64, o: i64) -> bool / { ir::Ir } {
+    let x = ir::Ir::insts()[i];
+    if x.op == ir::Op.Call || x.op == ir::Op.CallIndirect || x.op == ir::Op.ReturnCall || x.op == ir::Op.Return {
+        return false;
+    }
+    if x.op == ir::Op.Load {
+        return mem_disjoint(f, cfg, esc, a, o, 8, ir::at(x.args, 0), x.imm, x.size);
+    }
+    if x.op == ir::Op.Store {
+        return mem_disjoint(f, cfg, esc, a, o, 8, ir::at(x.args, 1), x.imm, x.size);
+    }
+    return true;
+}
+
+// The loop's shape for header h (local): its preheader and latch (block
+// ids), or -1s; body in body (local numbers).
+fn promo_shape(f: i64, h: i64, body: i64[>..<]&) -> i64, i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    loop_of(f, h, body);
+    if body.len == 0 {
+        return -1, -1;
+    }
+    var inloop: bool[>..<] = [];
+    inloop.resize(fr.nblocks, false);
+    for b in body {
+        inloop[b] = true;
+    }
+    var pre = -1;
+    var latch = -1;
+    var succ: i64[>..<] = [];
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        let t = ir::Ir::blocks()[b].last;
+        succ.clear();
+        ir::successors(t, succ);
+        for s in succ {
+            let sl = s - fr.bbase;
+            if s == h + fr.bbase {
+                if inloop[b - fr.bbase] {
+                    if latch >= 0 && latch != b {
+                        return -1, -1;
+                    }
+                    latch = b;
+                } else {
+                    if pre >= 0 && pre != b {
+                        return -1, -1;
+                    }
+                    pre = b;
+                }
+            }
+            // An exit: from h only, to a block h alone reaches.
+            if inloop[b - fr.bbase] && !inloop[sl] && (b != h + fr.bbase || preds_of(f, s) != 1) {
+                return -1, -1;
+            }
+        }
+    }
+    if pre < 0 || latch < 0 {
+        return -1, -1;
+    }
+    let pt = ir::Ir::insts()[ir::Ir::blocks()[pre].last];
+    let lt = ir::Ir::insts()[ir::Ir::blocks()[latch].last];
+    if pt.op != ir::Op.Jump || lt.op != ir::Op.Jump {
+        return -1, -1;
+    }
+    return pre, latch;
+}
+
+// The number of predecessor edges of block b (placed terminators').
+fn preds_of(f: i64, b: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var n = 0;
+    for k in 0..fr.layout.n {
+        let cs = ir::Ir::insts()[ir::Ir::blocks()[ir::at(fr.layout, k)].last].calls;
+        for q in cs.first..cs.first + cs.n {
+            if ir::Ir::calls()[q].dest == b {
+                n += 1;
+            }
+        }
+    }
+    return n;
+}
+
+// Whether block p reads or writes the word (a, o) with an 8-byte access
+// (so a load of it at p's end cannot trap).
+fn touched_in(p: i64, a: i64, o: i64) -> bool / { ir::Ir } {
+    var i = ir::Ir::blocks()[p].first;
+    while i >= 0 {
+        if word_access(i, a, o) != 0 {
+            return true;
+        }
+        i = ir::Ir::insts()[i].next;
+    }
+    return false;
+}
+
+// Whether the word (a, o) can be promoted in the loop body (local
+// numbers): a invariant, a store of it in the loop, and all else in the
+// loop leaves it alone.
+fn promotable(f: i64, cfg: Config, esc: const bool[:], body: const i64[:], a: i64, o: i64) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let ad = ir::Ir::values()[a];
+    if ad.def == ir::Def.Result && ir::Ir::insts()[ad.at].blk >= 0 {
+        for b in body {
+            if ir::Ir::insts()[ad.at].blk == b + fr.bbase {
+                return false;
+            }
+        }
+    }
+    if ad.def == ir::Def.Param {
+        for b in body {
+            if ad.at == b + fr.bbase {
+                return false;
+            }
+        }
+    }
+    var stores = 0;
+    for b in body {
+        var i = ir::Ir::blocks()[b + fr.bbase].first;
+        while i >= 0 {
+            let w = word_access(i, a, o);
+            if w != 0 {
+                if w == 2 {
+                    stores += 1;
+                }
+            } else if !leaves_word(f, cfg, esc, i, a, o) {
+                return false;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    return stores > 0;
+}
+
+// A new instruction appended to block b (after its terminator t) moved
+// before t, its predecessor prev (-1: none); returns it.
+fn before_t(b: i64, t: i64, prev: i64) -> i64 / { ir::Ir } {
+    let ni = ir::Ir::blocks()[b].last;
+    ir::Ir::blocks()[b].last = t;
+    ir::Ir::insts()[t].next = -1;
+    ir::Ir::insts()[ni].next = t;
+    if prev < 0 {
+        ir::Ir::blocks()[b].first = ni;
+    } else {
+        ir::Ir::insts()[prev].next = ni;
+    }
+    return ni;
+}
+
+// The last instruction before b's terminator, or -1.
+fn before_last(b: i64) -> i64 / { ir::Ir } {
+    let t = ir::Ir::blocks()[b].last;
+    var p = -1;
+    var i = ir::Ir::blocks()[b].first;
+    while i != t {
+        p = i;
+        i = ir::Ir::insts()[i].next;
+    }
+    return p;
+}
+
+// The loop's blocks (ids) in an order where each comes after its
+// predecessors in the loop but the header's latch (a reverse postorder
+// from the header over the loop's edges), into order; false if an edge
+// in the loop goes back to a block other than h (an inner loop).
+fn body_order(f: i64, h: i64, body: const i64[:], order: i64[>..<]&) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var state: i64[>..<] = [];   // 0 unseen, 1 on the stack, 2 done
+    state.resize(fr.nblocks, 0);
+    var post: i64[>..<] = [];
+    var stack: i64[>..<] = [];   // pairs (block, next successor index)
+    var succ: i64[>..<] = [];
+    stack.push(h);
+    stack.push(0);
+    state[h - fr.bbase] = 1;
+    while stack.len > 0 {
+        let k = stack.pop();
+        let b = stack.pop();
+        succ.clear();
+        ir::successors(ir::Ir::blocks()[b].last, succ);
+        var pushed = false;
+        var j = k;
+        while j < succ.len {
+            let x = succ[j];
+            j += 1;
+            if !in_body(f, body, x) {
+                continue;
+            }
+            if x == h {
+                continue;
+            }
+            if state[x - fr.bbase] == 1 {
+                return false;
+            }
+            if state[x - fr.bbase] == 0 {
+                stack.push(b);
+                stack.push(j);
+                stack.push(x);
+                stack.push(0);
+                state[x - fr.bbase] = 1;
+                pushed = true;
+                break;
+            }
+        }
+        if !pushed {
+            state[b - fr.bbase] = 2;
+            post.push(b);
+        }
+    }
+    var n = post.len;
+    while n > 0 {
+        n -= 1;
+        order.push(post[n]);
+    }
+    return order.len == body.len;
+}
+
+// The current values leaving each predecessor of block b in the loop:
+// one when they agree, else -1 (cur_out: per block local, -2 unknown).
+fn agreed(f: i64, b: i64, body: const i64[:], cur_out: const i64[:]) -> i64, bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var v = -2;
+    var agree = true;
+    for x in body {
+        let t = ir::Ir::insts()[ir::Ir::blocks()[x + fr.bbase].last];
+        for c in t.calls.first..t.calls.first + t.calls.n {
+            if ir::Ir::calls()[c].dest != b {
+                continue;
+            }
+            let cv = cur_out[x];
+            if v == -2 {
+                v = cv;
+            } else if v != cv {
+                agree = false;
+            }
+        }
+    }
+    return v, agree;
+}
+
+// Promotes the word (a, o) in the loop (header h, preheader pre, latch
+// latch, blocks in order): each block starts with the current value its
+// predecessors leave (a new parameter where they differ), its loads of
+// the word take the current value (their results and the values standing
+// for them go to olds and news) and its stores make theirs current.
+// Returns H's new parameter; the other blocks' new parameters go to newp
+// as (block, parameter) pairs.
+fn promote_one(f: i64, h: i64, pre: i64, latch: i64, body: const i64[:], order: const i64[:], a: i64, o: i64, brk: bool, olds: i64[>..<]&, news: i64[>..<]&, newp: i64[>..<]&) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    // The preheader's load.
+    let pt = ir::Ir::blocks()[pre].last;
+    let pp = before_last(pre);
+    ir::switch_to(pre);
+    let li = ir::load(be::Ty.I64, 8, false, a, o);
+    before_t(pre, pt, pp);
+    let tp = ir::block_param(h, be::Ty.I64);
+    var cur_out: i64[>..<] = [];
+    cur_out.resize(fr.nblocks, -2);
+    for b in order {
+        var cur = tp;
+        if b != h {
+            let v, agree = agreed(f, b, body, cur_out);
+            if agree {
+                cur = v;
+            } else {
+                cur = ir::block_param(b, be::Ty.I64);
+                newp.push(b);
+                newp.push(cur);
+                for x in body {
+                    add_arg(x + fr.bbase, b, cur_out[x]);
+                }
+            }
+        }
+        var prev = -1;
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            let next = x.next;
+            let w = word_access(i, a, o);
+            if w == 1 {
+                olds.push(ir::at(x.results, 0));
+                news.push(cur);
+                unlink(i, prev);
+            } else if w == 2 {
+                // (A test of the validator, Config.break_pass, keeps the
+                // value from before the store.)
+                if !brk {
+                    cur = ir::at(x.args, 0);
+                }
+                unlink(i, prev);
+            } else {
+                prev = i;
+            }
+            i = next;
+        }
+        cur_out[b - fr.bbase] = cur;
+    }
+    // The edges into h pass the word.
+    add_arg(pre, h, li);
+    add_arg(latch, h, cur_out[latch - fr.bbase]);
+    // Each exit (from h) stores h's leaving value first.
+    let exit_v = cur_out[h - fr.bbase];
+    let ht = ir::Ir::insts()[ir::Ir::blocks()[h].last];
+    for c in ht.calls.first..ht.calls.first + ht.calls.n {
+        let e = ir::Ir::calls()[c].dest;
+        if in_body(f, body, e) {
+            continue;
+        }
+        let first = ir::Ir::blocks()[e].first;
+        let last = ir::Ir::blocks()[e].last;
+        ir::switch_to(e);
+        let si = ir::store(8, exit_v, a, o);
+        ir::Ir::blocks()[e].last = last;
+        ir::Ir::insts()[last].next = -1;
+        ir::Ir::insts()[si].next = first;
+        ir::Ir::blocks()[e].first = si;
+    }
+    return tp;
+}
+
+// The words to promote in f, one loop and word at a time (a promotion
+// changes the loop's blocks' parameters, so each is found again); wit
+// gets each one's header (local), root and offset, and new parameter
+// (local values).
+fn promote_func(f: i64, cfg: Config, st: Stats&, wit: i64[>..<]&) / { ir::Ir } {
+    var done = false;
+    var rounds = 0;
+    var olds: i64[>..<] = [];
+    var news: i64[>..<] = [];
+    // (Open from the start: value ids stay put while the loops are read.)
+    ir::reopen_body(f);
+    var opened = true;
+    while !done && rounds < 16 {
+        rounds += 1;
+        done = true;
+        let fr = ir::Ir::funcs()[f];
+        var esc: bool[>..<] = [];
+        escaping(f, esc);
+        for k in 0..fr.layout.n {
+            let h = ir::at(fr.layout, k);
+            var body: i64[>..<] = [];
+            let pre, latch = promo_shape(f, h - fr.bbase, body);
+            if pre < 0 {
+                continue;
+            }
+            var order: i64[>..<] = [];
+            if !body_order(f, h, body, order) {
+                continue;
+            }
+            var a = -1;
+            var o = 0;
+            for ob in order {
+                var i = ir::Ir::blocks()[ob].first;
+                while i >= 0 && a < 0 {
+                    let x = ir::Ir::insts()[i];
+                    if (x.op == ir::Op.Load || x.op == ir::Op.Store) && x.size == 8 {
+                        let r, off = mem_root(ir::at(x.args, if x.op == ir::Op.Load {
+                            0
+                        } else {
+                            1
+                        }));
+                        if small(off + x.imm) && word_access(i, r, off + x.imm) != 0 && touched_in(pre, r, off + x.imm)
+                            && promotable(f, cfg, esc, body, r, off + x.imm) {
+                            a = r;
+                            o = off + x.imm;
+                        }
+                    }
+                    i = x.next;
+                }
+            }
+            if a < 0 {
+                continue;
+            }
+            if !opened {
+                ir::reopen_body(f);
+                opened = true;
+            }
+            let fr2 = ir::Ir::funcs()[f];
+            var newp: i64[>..<] = [];
+            let tp = promote_one(f, h, pre, latch, body, order, a, o, cfg.break_pass == PASS_PROMOTE, olds, news, newp);
+            wit.push(h - fr2.bbase);
+            wit.push(a - fr2.vbase);
+            wit.push(o);
+            wit.push(tp - fr2.vbase);
+            wit.push(newp.len / 2);
+            for k2 in 0..newp.len / 2 {
+                wit.push(newp[2 * k2] - fr2.bbase);
+                wit.push(newp[2 * k2 + 1] - fr2.vbase);
+            }
+            st.promoted_words += 1;
+            done = false;
+            break;
+        }
+    }
+    if !opened {
+        return;
+    }
+    ir::close_reopened();
+    let fr = ir::Ir::funcs()[f];
+    var sub: i64[>..<] = [];
+    sub.resize(fr.nvals, -1);
+    for k in 0..olds.len {
+        sub[olds[k] - fr.vbase] = news[k];
+    }
+    apply_subst(f, sub);
+}
+
+// Whether block b (an id) is in body (local numbers).
+fn in_body(f: i64, body: const i64[:], b: i64) -> bool / { ir::Ir } {
+    for x in body {
+        if x + ir::Ir::funcs()[f].bbase == b {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Appends v to the arguments of block b's jump to h.
+fn add_arg(b: i64, h: i64, v: i64) / { ir::Ir } {
+    let t = ir::Ir::insts()[ir::Ir::blocks()[b].last];
+    for c in t.calls.first..t.calls.first + t.calls.n {
+        let bc = ir::Ir::calls()[c];
+        if bc.dest != h {
+            continue;
+        }
+        var args: i64[>..<] = [];
+        for k in 0..bc.args.n {
+            args.push(ir::at(bc.args, k));
+        }
+        args.push(v);
+        ir::Ir::calls()[c].args = ir::list_of(args);
+    }
+}
+
+// The validator (per compilation): for each promoted word (witness: the
+// loop's header, the word's root and offset, H's new parameter), from
+// the function as it is the loop has its shape, holds no access to the
+// word, and all else in it leaves the word alone; the preheader's last
+// instruction is a new load of the word (which the preheader touched
+// before), passed for the new parameter, and each exit block starts with
+// a new store of the word's value there. From the snapshot, the latch's
+// old instructions, walked in order from the new parameter: each old
+// load of the word is gone and its uses take the current value, each old
+// store is gone and makes its value current; the latch passes the
+// current value. Everything else is as it was (check_ops, the current
+// values standing for the old loads). Returns how many checks fail.
+fn promote_check(f: i64, cfg: Config, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if wit.len == 0 {
+        return 0;
+    }
+    if !same_layout(f, s) {
+        return 1;
+    }
+    var bad = 0;
+    var keys: i64[>..] = [];
+    var vals: i64[>..] = [];
+    placed_now(f, keys, vals);
+    var m: i64[>..] = [];
+    m.resize(s.nvals, -1);
+    var newi: bool[>..<] = [];
+    newi.resize(ir::Ir::insts().len, false);
+    var esc: bool[>..<] = [];
+    escaping(f, esc);
+    var q = 0;
+    while q + 5 <= wit.len {
+        let h = wit[q] + fr.bbase;
+        let a = wit[q + 1] + fr.vbase;
+        let o = wit[q + 2];
+        let tp = wit[q + 3] + fr.vbase;
+        let np = wit[q + 4];
+        let ps = q + 5;
+        q = ps + 2 * np;
+        var body: i64[>..<] = [];
+        let pre, latch = promo_shape(f, h - fr.bbase, body);
+        var order: i64[>..<] = [];
+        let td = ir::Ir::values()[tp];
+        if pre < 0 || q > wit.len || !body_order(f, h, body, order) || !new_param(tp, h) {
+            return bad + 1;
+        }
+        // Nothing in the loop touches the word now.
+        for b in body {
+            var i = ir::Ir::blocks()[b + fr.bbase].first;
+            while i >= 0 {
+                if word_access(i, a, o) != 0 || !leaves_word(f, cfg, esc, i, a, o) {
+                    bad += 1;
+                }
+                i = ir::Ir::insts()[i].next;
+            }
+        }
+        // The preheader's load, passed for tp (other words' may follow it).
+        var li = -1;
+        var pi = ir::Ir::blocks()[pre].first;
+        while pi >= 0 {
+            if hm_get(s.hkeys, s.hvals, pi) < 0 && word_access(pi, a, o) == 1 && passed(pre, h, td.idx) == ir::at(ir::Ir::insts()[pi].results, 0) {
+                li = pi;
+            }
+            pi = ir::Ir::insts()[pi].next;
+        }
+        if li < 0 || !touched_before(pre, li, a, o) {
+            bad += 1;
+        } else {
+            newi[li] = true;
+        }
+        // The blocks in order, walked as they were (values local).
+        var cur_out: i64[>..<] = [];
+        cur_out.resize(fr.nblocks, -2);
+        for b in order {
+            var cur = tp - fr.vbase;
+            if b != h {
+                var p = -1;
+                for k in 0..np {
+                    if wit[ps + 2 * k] + fr.bbase == b {
+                        p = wit[ps + 2 * k + 1] + fr.vbase;
+                    }
+                }
+                if p >= 0 {
+                    if !new_param(p, b) || !passes_all(f, body, b, ir::Ir::values()[p].idx, cur_out) {
+                        bad += 1;
+                    }
+                    cur = p - fr.vbase;
+                } else {
+                    let v, agree = agreed(f, b, body, cur_out);
+                    if !agree || v == -2 {
+                        bad += 1;
+                    }
+                    cur = v;
+                }
+            }
+            let bp = s.pos[b - fr.bbase];
+            for k in s.bstart[bp]..s.bstart[bp + 1] {
+                let i = s.insts[k];
+                let w = old_word_access(f, s, k, a - fr.vbase, o);
+                if w == 0 {
+                    continue;
+                }
+                if hm_get(keys, vals, i) >= 0 {
+                    bad += 1;
+                }
+                if w == 1 {
+                    m[s.res[s.rstart[k]]] = cur;
+                } else {
+                    cur = s.ops[s.ostart[k]];
+                    if cur < m.len && m[cur] >= 0 {
+                        cur = claimed(m, cur);
+                    }
+                }
+            }
+            cur_out[b - fr.bbase] = cur;
+        }
+        if passed(latch, h, td.idx) - fr.vbase != cur_out[latch - fr.bbase] {
+            bad += 1;
+        }
+        let exit_v = cur_out[h - fr.bbase] + fr.vbase;
+        let ht = ir::Ir::insts()[ir::Ir::blocks()[h].last];
+        for c in ht.calls.first..ht.calls.first + ht.calls.n {
+            let e = ir::Ir::calls()[c].dest;
+            if in_body(f, body, e) {
+                continue;
+            }
+            // Among the new stores e starts with (other words' too).
+            var si = ir::Ir::blocks()[e].first;
+            var found = -1;
+            while si >= 0 && hm_get(s.hkeys, s.hvals, si) < 0 {
+                if word_access(si, a, o) == 2 && ir::at(ir::Ir::insts()[si].args, 0) == exit_v {
+                    found = si;
+                }
+                si = ir::Ir::insts()[si].next;
+            }
+            if found < 0 {
+                bad += 1;
+            } else {
+                newi[found] = true;
+            }
+        }
+    }
+    // Nothing else new; every old instruction but the word's accesses kept.
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            if hm_get(s.hkeys, s.hvals, i) < 0 && !newi[i] {
+                bad += 1;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    for k in 0..s.insts.len {
+        if hm_get(keys, vals, s.insts[k]) < 0 {
+            let ok = (s.recs[k].op == ir::Op.Load || s.recs[k].op == ir::Op.Store) && removed_access(f, s, k, wit);
+            if !ok {
+                bad += 1;
+            }
+        }
+    }
+    var none: bool[>..] = [];
+    return bad + check_ops(f, s, keys, vals, none, m);
+}
+
+// Whether old instruction k is an access to one of the witness's words
+// in its loop's latch.
+fn removed_access(f: i64, s: Snap&, k: i64, wit: const i64[:]) -> bool / { ir::Ir } {
+    var q = 0;
+    while q + 5 <= wit.len {
+        if old_word_access(f, s, k, wit[q + 1], wit[q + 2]) != 0 {
+            return true;
+        }
+        q += 5 + 2 * wit[q + 4];
+    }
+    return false;
+}
+
+// Whether v is a new I64 parameter of block b without facts.
+fn new_param(v: i64, b: i64) -> bool / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    return d.def == ir::Def.Param && d.at == b && ir::ty_of(v) == be::Ty.I64 && d.facts < 0;
+}
+
+// Whether every block call in the loop to b passes for its parameter j
+// the value leaving its block (cur_out, local values; the function's).
+fn passes_all(f: i64, body: const i64[:], b: i64, j: i64, cur_out: const i64[:]) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    for x in body {
+        let t = ir::Ir::insts()[ir::Ir::blocks()[x + fr.bbase].last];
+        for c in t.calls.first..t.calls.first + t.calls.n {
+            let bc = ir::Ir::calls()[c];
+            if bc.dest == b && (j >= bc.args.n || ir::at(bc.args, j) - fr.vbase != cur_out[x]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// word_access for old instruction k (its operands as they were; a an old
+// local value).
+fn old_word_access(f: i64, s: Snap&, k: i64, a: i64, o: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let x = s.recs[k];
+    if x.op == ir::Op.Load && x.size == 8 && x.ty == be::Ty.I64 && !x.signed {
+        let r, off = mem_root(fr.vbase + s.ops[s.ostart[k]]);
+        return if r - fr.vbase == a && off + x.imm == o {
+            1
+        } else {
+            0
+        };
+    }
+    if x.op == ir::Op.Store && x.size == 8 && ir::ty_of(fr.vbase + s.ops[s.ostart[k]]) == be::Ty.I64 {
+        let r, off = mem_root(fr.vbase + s.ops[s.ostart[k] + 1]);
+        return if r - fr.vbase == a && off + x.imm == o {
+            2
+        } else {
+            0
+        };
+    }
+    return 0;
+}
+
+// The value block b's jump to h passes for h's parameter j, or -1.
+fn passed(b: i64, h: i64, j: i64) -> i64 / { ir::Ir } {
+    let t = ir::Ir::insts()[ir::Ir::blocks()[b].last];
+    for c in t.calls.first..t.calls.first + t.calls.n {
+        let bc = ir::Ir::calls()[c];
+        if bc.dest == h && j < bc.args.n {
+            return ir::at(bc.args, j);
+        }
+    }
+    return -1;
+}
+
+// Whether block p accesses the word before instruction l.
+fn touched_before(p: i64, l: i64, a: i64, o: i64) -> bool / { ir::Ir } {
+    var i = ir::Ir::blocks()[p].first;
+    while i >= 0 && i != l {
+        if word_access(i, a, o) != 0 {
+            return true;
+        }
+        i = ir::Ir::insts()[i].next;
+    }
+    return false;
+}

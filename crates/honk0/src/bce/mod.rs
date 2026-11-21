@@ -2,6 +2,7 @@ pub mod domain;
 pub mod global_inv;
 pub mod inline_alias;
 pub mod judge_cond;
+pub mod judge_ix;
 pub mod kept_ops;
 pub mod kills_effects;
 pub mod nodes_mark_expr;

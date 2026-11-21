@@ -31,7 +31,9 @@ impl<'a> Bce<'a> {
                 it.b,
                 lent.b,
                 Self::sat_sub(Self::sat_sub(lent.off, it.off), 1),
-            );
+            )
+            || self.index_by_pool_type(ix)
+            || self.index_by_index_of(ix);
 
         if self.probing {
             if !proven && !super::index_in_range_by_type(self.ast, ix) {
