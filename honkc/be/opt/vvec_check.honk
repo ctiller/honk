@@ -1,0 +1,385 @@
+// The vectorizer's validator, its entry (vvec.honk's comment).
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import .util;
+import .fold;
+import .vsnap;
+import .vinline;
+import .vvec;
+import .vvec_lane;
+
+fn vec_check(f: i64, cfg: Config, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if wit.len == 0 {
+        return if same_layout(f, s) {
+            0
+        } else {
+            1
+        };
+    }
+    if wit.len < 2 || (wit.len - 2) % 6 != 0 {
+        return 1;
+    }
+    let ob = wit[0];
+    let os = wit[1];
+    let nl = (wit.len - 2) / 6;
+    var lpos: i64[>..<] = [];
+    lpos.resize(fr.nblocks, -1);
+    for k in 0..fr.layout.n {
+        lpos[ir::at(fr.layout, k) - fr.bbase] = k;
+    }
+    if fr.layout.n != s.blocks.len + 4 * nl {
+        return 1;
+    }
+    for q in 0..nl {
+        for j in 1..5 {
+            let b = wit[2 + 6 * q + j];
+            if b < fr.bbase || b >= fr.bbase + fr.nblocks || lpos[b - fr.bbase] < 0 {
+                return 1;
+            }
+        }
+    }
+    // The old blocks, as they were but the jumps to each H.
+    var bad = 0;
+    var pjump: i64[>..<] = [];
+    pjump.resize(nl, -1);
+    var last_pos = -1;
+    for p in 0..s.blocks.len {
+        let cur = s.blocks[p] - ob + fr.bbase;
+        if lpos[cur - fr.bbase] <= last_pos || !params_now(f, s, p, cur) {
+            bad += 1;
+        }
+        last_pos = lpos[cur - fr.bbase];
+        var i = ir::Ir::blocks()[cur].first;
+        for q in s.bstart[p]..s.bstart[p + 1] {
+            if i != s.insts[q] {
+                return bad + 1;
+            }
+            let x = ir::Ir::insts()[i];
+            let old = s.recs[q];
+            let r = if x.op == ir::Op.StackAddr {
+                x.ref - fr.sbase + os
+            } else {
+                x.ref
+            };
+            if x.op != old.op || x.ty != old.ty || x.imm != old.imm || r != old.ref || x.size != old.size || x.signed != old.signed || x.cc != old.cc {
+                bad += 1;
+            } else if !same_local_ops(f, s, q, ob) {
+                let l = retargeted(f, s, q, ob, wit);
+                if l < 0 || pjump[l] >= 0 {
+                    bad += 1;
+                } else {
+                    pjump[l] = q;
+                }
+            }
+            i = x.next;
+        }
+        if i >= 0 {
+            bad += 1;
+        }
+    }
+    for q in 0..nl {
+        if pjump[q] < 0 {
+            bad += 1;
+            continue;
+        }
+        var C = VChk { h: wit[2 + 6 * q], g: wit[3 + 6 * q], vh: wit[4 + 6 * q], vb: wit[5 + 6 * q], vx: wit[6 + 6 * q], vf: wit[7 + 6 * q] };
+        // P's arguments to H, as they were.
+        let k = pjump[q];
+        for j in s.ostart[k]..s.ostart[k + 1] {
+            C.inits.push(s.ops[j] + fr.vbase);
+        }
+        if !derive_loop(f, C) || C.inits.len != ir::Ir::blocks()[C.h].params.n {
+            bad += 1;
+            continue;
+        }
+        bad += check_vloop(f, C);
+    }
+    return bad;
+}
+
+// The loop whose jump old instruction q (a jump to its H) now makes to
+// its G with no arguments; -1 if q is not that.
+fn retargeted(f: i64, s: Snap&, q: i64, ob: i64, wit: const i64[:]) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let x = ir::Ir::insts()[s.insts[q]];
+    if x.op != ir::Op.Jump || s.cstart[q + 1] - s.cstart[q] != 1 {
+        return -1;
+    }
+    let c = ir::Ir::calls()[x.calls.first];
+    let old = s.cdest[s.cstart[q]] - ob + fr.bbase;
+    for l in 0..(wit.len - 2) / 6 {
+        if wit[2 + 6 * l] == old && c.dest == wit[3 + 6 * l] && c.args.n == 0 {
+            return l;
+        }
+    }
+    return -1;
+}
+
+// Block b's terminator.
+fn term_of(b: i64) -> ir::Inst / { ir::Ir } {
+    return ir::Ir::insts()[ir::Ir::blocks()[b].last];
+}
+
+// Whether v is a splat of the constant 0 made in G.
+fn zero_splat(C: const VChk&, v: i64, t: be::Ty) -> bool / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    if d.def != ir::Def.Result {
+        return false;
+    }
+    let x = ir::Ir::insts()[d.at];
+    return x.op == ir::Op.Splat && x.blk == C.g && x.ty == t && is_k(ir::at(x.args, 0), 0);
+}
+
+// The leaves of an iadd tree at v (in VX) into out.
+fn add_leaves(v: i64, out: i64[>..<]&, depth: i64) / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    if depth < 16 && d.def == ir::Def.Result && ir::Ir::insts()[d.at].op == ir::Op.Iadd && be::ty_is_vector(ir::ty_of(v)) {
+        let x = ir::Ir::insts()[d.at];
+        add_leaves(ir::at(x.args, 0), out, depth + 1);
+        add_leaves(ir::at(x.args, 1), out, depth + 1);
+        return;
+    }
+    out.push(v);
+}
+
+// The new blocks of loop C against its scalar loop.
+fn check_vloop(f: i64, C: const VChk&) -> i64 / { ir::Ir } {
+    if C.vf < 2 || C.vf > 16 {
+        return 1;
+    }
+    let ps = ir::Ir::blocks()[C.h].params;
+    // VH: iv and the sums' parts.
+    let vps = ir::Ir::blocks()[C.vh].params;
+    if vps.n < 1 || ir::ty_of(ir::at(vps, 0)) != be::Ty.I64 {
+        return 1;
+    }
+    let ivp = ir::at(vps, 0);
+    var sstart: i64[>..<] = [];
+    var np = 1;
+    for k in 0..ps.n {
+        sstart.push(np);
+        if C.pk[k] >= 2 {
+            let vt = be::ty_vector_of(ir::ty_of(ir::at(ps, k)));
+            let lanes = be::ty_lanes(vt);
+            if lanes < 2 || C.vf % lanes != 0 {
+                return 1;
+            }
+            for j in 0..C.vf / lanes {
+                if np >= vps.n || ir::ty_of(ir::at(vps, np)) != vt {
+                    return 1;
+                }
+                np += 1;
+            }
+        }
+    }
+    sstart.push(np);
+    if np != vps.n {
+        return 1;
+    }
+    let ht = term_of(C.vh);
+    if ht.op != ir::Op.Brif || ir::Ir::calls()[ht.calls.first].dest != C.vb || ir::Ir::calls()[ht.calls.first + 1].dest != C.vx || ir::Ir::calls()[ht.calls.first].args.n != 0 || ir::Ir::calls()[ht.calls.first + 1].args.n != 0 {
+        return 1;
+    }
+    let cd = ir::Ir::values()[ir::at(ht.args, 0)];
+    if cd.def != ir::Def.Result {
+        return 1;
+    }
+    let ci = ir::Ir::insts()[cd.at];
+    let want = if C.cc == ir::Cond.Slt {
+        ir::Cond.Sle
+    } else {
+        ir::Cond.Ule
+    };
+    let n = ir::at(ci.args, 1);
+    if ci.op != ir::Op.Icmp || ci.cc != want || !is_step(ir::at(ci.args, 0), ivp, C.vf) || !same_inv(C, n, C.n) {
+        return 1;
+    }
+    // G: the guard, then VH(i0, zeros) or H as before.
+    let gt = term_of(C.g);
+    if gt.op != ir::Op.Brif {
+        return 1;
+    }
+    let ge = ir::Ir::calls()[gt.calls.first];
+    let gf = ir::Ir::calls()[gt.calls.first + 1];
+    if ge.dest != C.vh || gf.dest != C.h || gf.args.n != ps.n || ge.args.n != vps.n || ir::at(ge.args, 0) != C.inits[C.ivk] {
+        return 1;
+    }
+    for k in 0..ps.n {
+        if ir::at(gf.args, k) != C.inits[k] {
+            return 1;
+        }
+    }
+    for j in 1..vps.n {
+        if !zero_splat(C, ir::at(ge.args, j), ir::ty_of(ir::at(vps, j))) {
+            return 1;
+        }
+    }
+    // G and VH compute only (no memory, no calls).
+    if !all_pure(C.g) || !all_pure(C.vh) {
+        return 1;
+    }
+    var cs: i64[>..<] = [];
+    conjuncts(ir::at(gt.args, 0), cs, 0);
+    if !guard_ok(f, C, cs, n) {
+        return 1;
+    }
+    var bad = check_vbody(C, ivp, sstart);
+    // VX: on to H with VH's iv, the sums, the rest as P passed.
+    let xt = term_of(C.vx);
+    if xt.op != ir::Op.Jump || ir::Ir::calls()[xt.calls.first].dest != C.h {
+        return bad + 1;
+    }
+    let xa = ir::Ir::calls()[xt.calls.first].args;
+    for k in 0..ps.n {
+        let a = ir::at(xa, k);
+        if C.pk[k] == 0 {
+            if a != ivp {
+                bad += 1;
+            }
+        } else if C.pk[k] == 1 {
+            if a != C.inits[k] {
+                bad += 1;
+            }
+        } else if !sum_out(C, a, k, sstart, vps) {
+            bad += 1;
+        }
+    }
+    var i = ir::Ir::blocks()[C.vx].first;
+    while i >= 0 && ir::Ir::insts()[i].next >= 0 {
+        if !pure_op(ir::Ir::insts()[i].op) {
+            bad += 1;
+        }
+        i = ir::Ir::insts()[i].next;
+    }
+    return bad;
+}
+
+// Whether block b's instructions but its terminator are pure.
+fn all_pure(b: i64) -> bool / { ir::Ir } {
+    var i = ir::Ir::blocks()[b].first;
+    while i >= 0 && ir::Ir::insts()[i].next >= 0 {
+        if !pure_op(ir::Ir::insts()[i].op) {
+            return false;
+        }
+        i = ir::Ir::insts()[i].next;
+    }
+    return true;
+}
+
+// Whether v is `iadd ivp, vf`.
+fn is_step(v: i64, ivp: i64, vf: i64) -> bool / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    if d.def != ir::Def.Result {
+        return false;
+    }
+    let x = ir::Ir::insts()[d.at];
+    return x.op == ir::Op.Iadd && ir::at(x.args, 0) == ivp && is_k(ir::at(x.args, 1), vf);
+}
+
+// Whether a (VX's argument for sum k) is `iadd init, reduce_add(tree)`,
+// the tree's leaves VH's parts of sum k, each once.
+fn sum_out(C: const VChk&, a: i64, k: i64, sstart: const i64[:], vps: ir::Run) -> bool / { ir::Ir } {
+    let d = ir::Ir::values()[a];
+    if d.def != ir::Def.Result {
+        return false;
+    }
+    let x = ir::Ir::insts()[d.at];
+    if x.op != ir::Op.Iadd || ir::at(x.args, 0) != C.inits[k] {
+        return false;
+    }
+    let r = ir::Ir::values()[ir::at(x.args, 1)];
+    if r.def != ir::Def.Result || ir::Ir::insts()[r.at].op != ir::Op.ReduceAdd {
+        return false;
+    }
+    var leaves: i64[>..<] = [];
+    add_leaves(ir::at(ir::Ir::insts()[r.at].args, 0), leaves, 0);
+    if leaves.len != sstart[k + 1] - sstart[k] {
+        return false;
+    }
+    for j in sstart[k]..sstart[k + 1] {
+        var found = 0;
+        for l in leaves {
+            if l == ir::at(vps, j) {
+                found += 1;
+            }
+        }
+        if found != 1 {
+            return false;
+        }
+    }
+    return true;
+}
+
+// VB against the scalar body: accesses, stores' coverage, sums, the jump.
+fn check_vbody(C: const VChk&, ivp: i64, sstart: const i64[:]) -> i64 / { ir::Ir } {
+    let ps = ir::Ir::blocks()[C.h].params;
+    let vps = ir::Ir::blocks()[C.vh].params;
+    var bad = 0;
+    var cover: i64[>..<] = [];
+    cover.resize(C.accs.len * 16, 0);
+    var order = -1;
+    var i = ir::Ir::blocks()[C.vb].first;
+    while i >= 0 && ir::Ir::insts()[i].next >= 0 {
+        let x = ir::Ir::insts()[i];
+        if x.op == ir::Op.Load || x.op == ir::Op.Store {
+            let q, l = access_of(C, i, ivp);
+            if q < 0 || q < order {
+                bad += 1;
+            } else {
+                order = q;
+                if x.op == ir::Op.Store {
+                    let xs = ir::Ir::insts()[C.accs[q]];
+                    let v = ir::at(x.args, 0);
+                    if !match_vec(C, v, ir::at(xs.args, 0), l, ivp, 0) {
+                        bad += 1;
+                    }
+                    for j in l..l + be::ty_lanes(ir::ty_of(v)) {
+                        cover[q * 16 + j] += 1;
+                    }
+                }
+            }
+        } else if !pure_op(x.op) {
+            bad += 1;
+        }
+        i = x.next;
+    }
+    for q in 0..C.accs.len {
+        if ir::Ir::insts()[C.accs[q]].op == ir::Op.Store {
+            for j in 0..C.vf {
+                if cover[q * 16 + j] != 1 {
+                    bad += 1;
+                }
+            }
+        }
+    }
+    let bt = term_of(C.vb);
+    if bt.op != ir::Op.Jump || ir::Ir::calls()[bt.calls.first].dest != C.vh {
+        return bad + 1;
+    }
+    let ba = ir::Ir::calls()[bt.calls.first].args;
+    if ba.n != vps.n || !is_step(ir::at(ba, 0), ivp, C.vf) {
+        return bad + 1;
+    }
+    for k in 0..ps.n {
+        if C.pk[k] < 2 {
+            continue;
+        }
+        let lanes = be::ty_lanes(ir::ty_of(ir::at(vps, sstart[k])));
+        for j in sstart[k]..sstart[k + 1] {
+            let d = ir::Ir::values()[ir::at(ba, j)];
+            if d.def != ir::Def.Result {
+                bad += 1;
+                continue;
+            }
+            let x = ir::Ir::insts()[d.at];
+            if x.op != ir::Op.Iadd || x.blk != C.vb || ir::at(x.args, 0) != ir::at(vps, j) || !match_vec(C, ir::at(x.args, 1), C.addend[k], (j - sstart[k]) * lanes, ivp, 0) {
+                bad += 1;
+            }
+        }
+    }
+    return bad;
+}

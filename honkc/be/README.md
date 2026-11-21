@@ -65,7 +65,13 @@ canonical: `honk0 run honkfmt/main.honk -- <file>`).
   parameters (pruned SSA; `vm2r.honk`: an independent dataflow over the
   slots' fields checks each replaced load and each new parameter's
   incoming values and facts); `cse` (re-checked from its witness pairs)
-  and `licm` (moved instructions pure and fact-free). Each validator has
+  and `licm` (moved instructions pure and fact-free); `vector` (last, for
+  x86-64 alone: Config.vector, `HONKC_VECTOR=0` turns it off) gives a
+  counted loop of lanewise int work on loads, stores and sums a 16-byte
+  vector loop behind a run-time guard, the loop finishing what is left
+  (`vvec.honk`: the guard's conditions and the vector body lane by lane
+  derived again from the scalar loop; be/a64 selects no vector types, so
+  its tests skip a module with them). Each validator has
   a test that breaks its pass on purpose (`Config.break_pass`). Hidden
   knobs until spec text exists
   (`docs/findings/optimization-levels-evidence.md`): `HONKC_OPT_TRUST=
@@ -89,7 +95,9 @@ canonical: `honk0 run honkfmt/main.honk -- <file>`).
 ## Shared types
 
 `be/types.honk` holds what crosses module lines:
-`enum Ty { I8, I16, I32, I64, F32, F64 }` (addresses are `I64`),
+`enum Ty { I8, I16, I32, I64, F32, F64, I8x16, I16x8, I32x4, I64x2, F32x4, F64x2 }`
+(addresses are `I64`; the last six are 128-bit vectors, SSE2's and NEON's
+widths, lane 0 lowest in memory, which only be/opt's vectorizer makes),
 `enum RelocKind { Abs64, Pc32, Plt32, GotPcRel, A64Call26, A64Jump26,
 A64AdrPrelPgHi21, A64AddAbsLo12Nc, A64LdSt64AbsLo12Nc }`, and
 `struct Reloc { at: i64, kind: RelocKind, sym: i64, addend: i64 }`
