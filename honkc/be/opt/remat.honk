@@ -8,6 +8,12 @@
 // instruction moved, went or changed, the new ones are such
 // instructions, and every operand that changed is a new copy, in its
 // user's block, of what it was.
+//
+// A constant wider than 32 bits (no immediate takes it) is not copied
+// into a block inside a loop its definition is outside of, unless that
+// block traps: licm put it before the loop so that the loop keeps it in a
+// register (bench respond's FNV-1a multiplier), and a copy would make it
+// again on every trip.
 namespace beopt;
 import demand.be_ir;
 import demand.be_opt;
@@ -17,6 +23,7 @@ import be.ir.edit;
 import .util;
 import .vsnap;
 import .vpass;
+import .hoist;
 
 fn remat_op(op: ir::Op) -> bool {
     return op == ir::Op.Iconst || op == ir::Op.FuncAddr || op == ir::Op.DataAddr;
@@ -70,6 +77,30 @@ fn remat_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
     if !any {
         return;
     }
+    // The loops: per loop, its blocks (local), from each back edge's header.
+    var inloop: bool[>..<] = [];
+    var nloops = 0;
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    var succ: i64[>..<] = [];
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        succ.clear();
+        ir::successors(ir::Ir::blocks()[b].last, succ);
+        for h in succ {
+            if rpo[b - fr.bbase] >= 0 && ir::dominates(h - fr.bbase, b - fr.bbase, idom) {
+                var body: i64[>..<] = [];
+                loop_of(f, h - fr.bbase, body);
+                inloop.resize((nloops + 1) * fr.nblocks, false);
+                for lb in body {
+                    inloop[nloops * fr.nblocks + lb] = true;
+                }
+                nloops += 1;
+            }
+        }
+    }
     ir::reopen_body(f);
     // Per block, the copies made there: (old value, copy) pairs.
     var olds: i64[>..<] = [];
@@ -84,13 +115,13 @@ fn remat_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
             let x = ir::Ir::insts()[i];
             for j in 0..x.args.n {
                 let p = x.args.first + j;
-                ir::Ir::lists()[p] = copy_in(b, i, prev, ir::Ir::lists()[p], cfg, st, olds, news);
+                ir::Ir::lists()[p] = copy_in(b, i, prev, ir::Ir::lists()[p], cfg, st, olds, news, inloop, nloops);
             }
             for c in x.calls.first..x.calls.first + x.calls.n {
                 let a = ir::Ir::calls()[c].args;
                 for j in 0..a.n {
                     let p = a.first + j;
-                    ir::Ir::lists()[p] = copy_in(b, i, prev, ir::Ir::lists()[p], cfg, st, olds, news);
+                    ir::Ir::lists()[p] = copy_in(b, i, prev, ir::Ir::lists()[p], cfg, st, olds, news, inloop, nloops);
                 }
             }
             prev = i;
@@ -118,10 +149,23 @@ fn before(i: i64, prev: i64) -> i64 / { ir::Ir } {
 
 // The value instruction i in block b uses for v: v, or its copy in b
 // (made just before i, after prev, the first time).
-fn copy_in(b: i64, i: i64, prev: i64, v: i64, cfg: Config, st: Stats&, olds: i64[>..<]&, news: i64[>..<]&) -> i64 / { ir::Ir } {
+fn copy_in(b: i64, i: i64, prev: i64, v: i64, cfg: Config, st: Stats&, olds: i64[>..<]&, news: i64[>..<]&, inloop: const bool[:], nloops: i64) -> i64 / { ir::Ir } {
     let d = remat_def(v, b);
     if d < 0 {
         return v;
+    }
+    let dx = ir::Ir::insts()[d];
+    let wide = dx.op == ir::Op.Iconst && (dx.imm < -(1 << 31) || dx.imm >= (1 << 31));
+    let lt = ir::Ir::blocks()[b].last;
+    if wide && (lt < 0 || ir::Ir::insts()[lt].op != ir::Op.Trap) {
+        let fr = ir::Ir::funcs()[ir::Ir::cursor().func];
+        let ub = b - fr.bbase;
+        let db = dx.blk - fr.bbase;
+        for l in 0..nloops {
+            if inloop[l * fr.nblocks + ub] && !inloop[l * fr.nblocks + db] {
+                return v;
+            }
+        }
     }
     for k in 0..olds.len {
         if olds[k] == v {
