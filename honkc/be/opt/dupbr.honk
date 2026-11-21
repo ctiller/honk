@@ -1,0 +1,192 @@
+// Branches a dominating branch decides (Validated). A `brif c` in block B
+// where a block D dominating B has one predecessor edge, the then (else)
+// edge of a `brif c` on the same value: c was true (false) when D ran,
+// and SSA values do not change, so B's brif takes its then (else) edge
+// and becomes a jump there with that edge's arguments. The check of an
+// overflow-checked operation CSE shared tests its flag a second time
+// (bench bintrees' `depth - 1`): the second test goes, and with it the
+// flag kept alive across a call. The guards are found on the function as
+// it was, and a brif that guards another is not itself rewritten in the
+// same round, so dupbr_check, which finds each guard again on the
+// function as it is (removing edges keeps every dominance), sees it
+// unchanged.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import .util;
+import .vsnap;
+
+// The side of `brif c` that guards block b (local): 1 then, 0 else, -1
+// none; and the guarding brif (an instruction), from b up its dominators.
+fn known_side(f: i64, b: i64, c: i64, idom: const i64[:], npred: const i64[:], pred: const i64[:]) -> i64, i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var l = b;
+    var n = 0;
+    while l >= 0 && n <= fr.nblocks {
+        n += 1;
+        if npred[l] == 1 && pred[l] >= 0 {
+            let t = pred[l];
+            let y = ir::Ir::insts()[t];
+            if y.op == ir::Op.Brif && ir::at(y.args, 0) == c {
+                let d0 = ir::Ir::calls()[y.calls.first].dest - fr.bbase;
+                let d1 = ir::Ir::calls()[y.calls.first + 1].dest - fr.bbase;
+                if d0 == l && d1 != l {
+                    return 1, t;
+                }
+                if d1 == l && d0 != l {
+                    return 0, t;
+                }
+            }
+        }
+        if idom[l] == l {
+            return -1, -1;
+        }
+        l = idom[l];
+    }
+    return -1, -1;
+}
+
+// Per block (local): how many predecessor edges, and the terminator of
+// the last block found with an edge to it.
+fn preds_of(f: i64, npred: i64[>..<]&, pred: i64[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    npred.resize(fr.nblocks, 0);
+    pred.resize(fr.nblocks, -1);
+    for k in 0..fr.layout.n {
+        let t = ir::Ir::blocks()[ir::at(fr.layout, k)].last;
+        let cs = ir::Ir::insts()[t].calls;
+        for q in cs.first..cs.first + cs.n {
+            let d = ir::Ir::calls()[q].dest - fr.bbase;
+            npred[d] += 1;
+            pred[d] = t;
+        }
+    }
+}
+
+fn dupbr_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    var npred: i64[>..<] = [];
+    var pred: i64[>..<] = [];
+    preds_of(f, npred, pred);
+    var site: i64[>..<] = [];
+    var side: i64[>..<] = [];
+    var guards: i64[>..<] = [];
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        let t = ir::Ir::blocks()[b].last;
+        if t < 0 || ir::Ir::insts()[t].op != ir::Op.Brif || rpo[b - fr.bbase] < 0 {
+            continue;
+        }
+        let s, g = known_side(f, b - fr.bbase, ir::at(ir::Ir::insts()[t].args, 0), idom, npred, pred);
+        if s >= 0 && g != t {
+            site.push(t);
+            side.push(s);
+            guards.push(g);
+        }
+    }
+    for k in 0..site.len {
+        var guards_one = false;
+        for j in 0..site.len {
+            if guards[j] == site[k] {
+                guards_one = true;
+            }
+        }
+        if guards_one {
+            continue;
+        }
+        let t = site[k];
+        let x = ir::Ir::insts()[t];
+        // (A test of the validator, Config.break_pass, takes the other side.)
+        let s = if cfg.break_pass == PASS_DUPBR {
+            1 - side[k]
+        } else {
+            side[k]
+        };
+        let e = if s == 1 {
+            x.calls.first
+        } else {
+            x.calls.first + 1
+        };
+        ir::Ir::insts()[t].op = ir::Op.Jump;
+        ir::Ir::insts()[t].args = ir::Run { first: x.args.first, n: 0 };
+        ir::Ir::insts()[t].calls = ir::Run { first: e, n: 1 };
+        st.dupbr += 1;
+    }
+}
+
+// The validator (per compilation): every old instruction in place with
+// its operands; each changed terminator an old `brif c` now a jump along
+// the edge a guard (known_side on the function now) decides, with that
+// edge's arguments. Returns how many checks fail.
+fn dupbr_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !same_layout(f, s) {
+        return 1;
+    }
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    var npred: i64[>..<] = [];
+    var pred: i64[>..<] = [];
+    preds_of(f, npred, pred);
+    var bad = 0;
+    var now: i64[>..] = [];
+    for p in 0..s.blocks.len {
+        var q = s.bstart[p];
+        var i = ir::Ir::blocks()[s.blocks[p]].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if q >= s.bstart[p + 1] || s.insts[q] != i {
+                return bad + 1;
+            }
+            let old = s.recs[q];
+            if x.op == old.op && x.imm == old.imm && x.ref == old.ref && ops_now(f, s, q, now) && same_ops(s, q, now) && same_dests(s, q) {
+                q += 1;
+                i = x.next;
+                continue;
+            }
+            // A decided brif: the jump along the guard's side.
+            if old.op != ir::Op.Brif || x.op != ir::Op.Jump || x.calls.n != 1 || x.next >= 0 || rpo[s.blocks[p] - fr.bbase] < 0 {
+                bad += 1;
+            } else {
+                let c = s.ops[s.ostart[q]] + fr.vbase;
+                let sd, g = known_side(f, s.blocks[p] - fr.bbase, c, idom, npred, pred);
+                let e = if sd == 1 {
+                    0
+                } else {
+                    1
+                };
+                // The old edge e: its target and arguments.
+                var o = s.ostart[q] + old.args.n;
+                for k in 0..e {
+                    o += s.cn[s.cstart[q] + k];
+                }
+                let bc = ir::Ir::calls()[x.calls.first];
+                var same = sd >= 0 && bc.dest == s.cdest[s.cstart[q] + e] && bc.args.n == s.cn[s.cstart[q] + e];
+                if same {
+                    for k in 0..bc.args.n {
+                        if ir::at(bc.args, k) - fr.vbase != s.ops[o + k] {
+                            same = false;
+                        }
+                    }
+                }
+                if !same {
+                    bad += 1;
+                }
+            }
+            q += 1;
+            i = x.next;
+        }
+        if q != s.bstart[p + 1] {
+            bad += 1;
+        }
+    }
+    return bad;
+}
