@@ -164,7 +164,9 @@ fn enforce_findings_format_and_links() {
 #[test]
 fn enforce_impl_loc_and_module_hygiene() {
     let root = repo_root();
-    let impl_dirs = ["bench", "crates", "honkc", "honki", "honkfmt", "machine", "stdlib"];
+    let impl_dirs = [
+        "bench", "crates", "honkc", "honki", "honkfmt", "machine", "stdlib",
+    ];
     let mut files = Vec::new();
     for d in impl_dirs {
         walk_files(&root.join(d), &mut files);
@@ -232,7 +234,9 @@ fn enforce_honkfmt_clean() {
     let root = repo_root();
     let out = Command::new(env!("CARGO_BIN_EXE_honk0"))
         .args(["run", "honkfmt/main.honk", "--", "--check"])
-        .args(["bench", "honkc", "honki", "honkfmt", "machine", "stdlib", "ports"])
+        .args([
+            "bench", "honkc", "honki", "honkfmt", "machine", "stdlib", "ports",
+        ])
         .current_dir(&root)
         .output()
         .expect("run honkfmt");
