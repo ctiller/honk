@@ -295,8 +295,8 @@ class Harness:
         with open(f"{exe}.out", "wb") as fo, open(f"{exe}.err", "wb") as fe:
             subprocess.run(["systemd-run", "--user", "--scope", "-q", "--slice=honk.slice",
                             "-p", f"MemoryMax={self.a.runcap}", "-p", "MemorySwapMax=0",
-                            "timeout", str(self.a.timeout), str(self.timeit), str(rep),
-                            str(exe)], stdin=subprocess.DEVNULL, stdout=fo, stderr=fe)
+                            str(self.timeit), str(rep), str(self.a.timeout), str(exe)],
+                           stdin=subprocess.DEVNULL, stdout=fo, stderr=fe)
         try:
             ns, kb, code = rep.read_text().split()
         except (OSError, ValueError):
