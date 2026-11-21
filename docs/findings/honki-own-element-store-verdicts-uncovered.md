@@ -20,12 +20,15 @@ With `struct N { v: i64, next: N&? }`, `struct Box { n: N& }` and main's
 `var h = &ns[0]; h .= ns[1];` then the same, and `Box { n: if c { ns[1] }
 else { ns[0] } }`; and `dst.push(Box { n: ns[1] })` with `dst:
 Box[>..]&` called `put(boxes, nodes)`, also rejected at the store when
-the array given is declared in a block inside `boxes`'s scope. Each needs a reject case under `tests/errors_tc/`.
+the array given is declared in a block inside `boxes`'s scope.
+Each needs a reject case under `tests/errors_tc/`.
 
 Stay accepted, each needing an ok case: `put` storing `ns[1].next`
-(directly or through `let h = &ns[1]; let nx = h.next;`), a generic
-`put`, and `var h: N& = o; h = ns[1];` (a write through `h`) then
-`Box { n: h }`. Still accepted, wrongly: the slice form
-`put(boxes[..], inner)` with `inner` declared in that inner block (the
-argument judged against the slice's temporary), and a `put2` passing its
+(directly or through `let h = &ns[1]; let nx = h.next;`), and `var h:
+N& = o; h = ns[1];` (a write through `h`) then `Box { n: h }`. Still
+accepted, wrongly (§5.1, §7.7): a generic `put<T>(dst: Box[:], ns:
+T[>..]&)` doing `dst[0] = Box { n: ns[1] };`, or one generic over
+another parameter (own_elem_param reads no generic type); the slice form
+`put(boxes[..], inner)` with `inner` declared in that inner block, and
+a `put2` passing its
 parameters on to `put` (`docs/findings/honki-own-reference-store-forms.md`).
