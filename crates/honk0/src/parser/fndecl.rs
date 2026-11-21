@@ -318,6 +318,8 @@ impl<'a, 'b> Parser<'a, 'b> {
             doc,
         });
 
+        // Where main's body starts, to see whether it names `args`.
+        let body_first = (self.ast.nodes.len(), self.ast.types.len());
         let mut body = None;
         let mut by_block = None;
         let mut is_demand = false;
@@ -417,7 +419,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         if is_program {
             self.ast.surface.programs.insert(fn_id, stack_budget);
             if name == "main" && ns.is_empty() {
-                self.bind_main_args(fn_id);
+                self.bind_main_args(fn_id, body_first);
             }
         }
 
