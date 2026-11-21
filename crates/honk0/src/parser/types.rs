@@ -3,6 +3,31 @@ use crate::parser::Parser;
 use crate::token::{ArrayKind, IntStorage, TType};
 
 impl<'a, 'b> Parser<'a, 'b> {
+    pub fn parse_tyargs(&mut self) -> Vec<TypeId> {
+        if self.lex.token != TType::Lt {
+            return Vec::new();
+        }
+        self.advance();
+        let mut args = Vec::new();
+        while self.lex.token != TType::Gt
+            && self.lex.token != TType::Shr
+            && self.lex.token != TType::Eof
+        {
+            let pos_before = self.lex.tok_pos;
+            args.push(self.parse_type(false));
+            if self.lex.token == TType::Comma {
+                self.advance();
+            } else {
+                break;
+            }
+            if self.lex.tok_pos == pos_before {
+                break;
+            }
+        }
+        self.expect_closing_angle();
+        args
+    }
+
     pub fn parse_length_storage(&mut self, context: &str) -> Option<IntStorage> {
         let s = match self.lex.token {
             TType::TU8 => Some(IntStorage::U8),

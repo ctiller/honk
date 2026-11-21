@@ -216,7 +216,7 @@ impl<'a> TypeCheck<'a> {
 
     pub fn has_generics(&self, t: TypeId) -> bool {
         match &self.ast.types[t].kind {
-            TypeKind::Generic { .. } => true,
+            TypeKind::Generic { ns, .. } => ns != FN_IDENTITY_NS,
             TypeKind::Struct { args, .. } | TypeKind::Enum { args, .. } => {
                 args.iter().any(|&a| self.has_generics(a))
             }

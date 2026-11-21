@@ -343,18 +343,20 @@ impl Rows {
 }
 
 /// Collects one function's sites (or a global initializer's).
-struct SiteWalk<'r, 'a> {
-    rows: &'r Rows,
-    ast: &'a Ast,
+pub(super) struct SiteWalk<'r, 'a> {
+    pub(super) rows: &'r Rows,
+    pub(super) ast: &'a Ast,
     ctx: Option<FnId>,
-    sites: Vec<Site>,
+    pub(super) sites: Vec<Site>,
     locals: Option<Locals>,
     /// The call being walked: a local counts only if bound before it.
     at: crate::diag::Line,
+    /// The parameter defaults being walked for the calls omitting them.
+    pub(super) in_defaults: Vec<(FnId, usize)>,
 }
 
 impl<'r, 'a> SiteWalk<'r, 'a> {
-    fn new(rows: &'r Rows, ast: &'a Ast, ctx: Option<FnId>) -> Self {
+    pub(super) fn new(rows: &'r Rows, ast: &'a Ast, ctx: Option<FnId>) -> Self {
         SiteWalk {
             rows,
             ast,
@@ -362,10 +364,11 @@ impl<'r, 'a> SiteWalk<'r, 'a> {
             sites: Vec::new(),
             locals: None,
             at: crate::diag::Line::default(),
+            in_defaults: Vec::new(),
         }
     }
 
-    fn site(&mut self, node: NodeId, handled: &[String], kind: SiteKind, what: &str) {
+    pub(super) fn site(&mut self, node: NodeId, handled: &[String], kind: SiteKind, what: &str) {
         self.sites.push(Site {
             node,
             handled: handled.to_vec(),
@@ -482,7 +485,7 @@ impl<'r, 'a> SiteWalk<'r, 'a> {
         )
     }
 
-    fn walk(&mut self, n: NodeId, handled: &mut Vec<String>) {
+    pub(super) fn walk(&mut self, n: NodeId, handled: &mut Vec<String>) {
         let ast = self.ast;
         match &ast.nodes[n].kind {
             NodeKind::FnDecl(_) => return,
@@ -538,6 +541,7 @@ impl<'r, 'a> SiteWalk<'r, 'a> {
                                 let (leaf, _, qualified) = split_name(name, ns);
                                 let fns = self.narrow(fns, args);
                                 if qualified || !self.is_local(leaf) {
+                                    self.default_sites(n, &fns, args.len(), handled, leaf);
                                     self.site(n, handled, SiteKind::Calls(fns), leaf);
                                 }
                             }
@@ -546,6 +550,7 @@ impl<'r, 'a> SiteWalk<'r, 'a> {
                     }
                     NodeKind::Dot { name, .. } => {
                         if let Callee::Fns(fns) = self.rows.resolve(ast, self.ctx, name, "") {
+                            self.default_sites(n, &fns, args.len() + 1, handled, name);
                             self.site(n, handled, SiteKind::Calls(fns), name);
                         }
                     }

@@ -5,6 +5,7 @@ mod bounds;
 mod catch;
 mod checks;
 mod completeness;
+mod default_sites;
 mod defaults;
 mod excl_touch;
 mod exits;
