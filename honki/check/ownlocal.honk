@@ -1,0 +1,196 @@
+// A function's locals bound by reference to storage its reference
+// parameters name (language §4.1, §9.2), for its store summary's own
+// stores (ownstore.honk): `let h = &ns[1];`, `let h .= ns[1];` or a
+// reference-typed `let r: N& = ...` refers into what ns names, so a
+// reference slot given h stores a reference into that storage, not only
+// what it holds. A local counts only where its name is bound once in its
+// top function and every other spelling of that name there is a use in
+// the local's scope, so a use is resolved to its declaration, and only
+// where every binding of it (its own and each `.=` to it) is so recorded.
+// Prog.sownl: triples (top function, declaration token, parameter bits).
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .storesum;
+import .ownstore;
+
+// The reference parameters of top function t whose storage local x,
+// used at token tok, refers to (Prog.sownl), or 0.
+fn own_local(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, tok: i64) -> u64 {
+    var k = 0;
+    while k < g.sownl.len {
+        if g.sownl[k] == t && same_name(a, src, g.sownl[k + 1], tok) {
+            return g.sownl[k + 2] as! u64;
+        }
+        k += 3;
+    }
+    return 0;
+}
+
+// Whether parameter i of top function t is a reference to an array whose
+// elements are not references, by its checked type: an element is then
+// in the storage the parameter names (§3.4). A generic one's is not known.
+fn own_elem_param(g: Prog&, t: i64, i: i64) -> bool {
+    let d = g.tops[t];
+    for f in 0..g.fns.len {
+        let fi = g.fns[f];
+        if fi.decl == d && fi.tmpl < 0 && !fi.generic && i < fi.n {
+            let pt = g.types[g.pinfo[fi.first + i].ty];
+            if pt.k != TK.Ref || pt.a < 0 {
+                return false;
+            }
+            let at = g.types[settle(g, pt.a)];
+            if (at.k != TK.Arr && at.k != TK.Array) || at.a < 0 {
+                return false;
+            }
+            let ek = g.types[at.a].k;
+            return ek != TK.Ref && ek != TK.Opt && ek != TK.Slice;
+        }
+    }
+    return false;
+}
+
+// Whether the local declared at token nm by node k of top function t is
+// the only binding its name has there: every other token of that
+// spelling in t is a use (an unqualified name) within its scope.
+fn sole_local(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, nm: i64, k: i64) -> bool {
+    let lo = a.nodes[k].end;
+    let hi = decl_scope_end(g, a, t, k);
+    var uses: i64[>..] = [];
+    for j in g.toff[t]..g.toff[t + 1] {
+        let n = a.nodes[g.tnodes[j]];
+        match n.e {
+            Ident q => {
+                if q.name.parts == 1 && !q.name.global && same_name(a, src, q.name.tok, nm) {
+                    if n.pos < lo || n.pos >= hi {
+                        return false;
+                    }
+                    uses.push(q.name.tok);
+                }
+            },
+            _ => {},
+        }
+    }
+    let d = a.decls[g.tops[t]];
+    var x = 0;
+    var y = a.toks.len;
+    while x < y {
+        let mid = x + (y - x) / 2;
+        if a.toks[mid].pos < d.pos {
+            x = mid + 1;
+        } else {
+            y = mid;
+        }
+    }
+    while x < a.toks.len && a.toks[x].pos < d.end {
+        if x != nm && same_name(a, src, x, nm) {
+            var used = false;
+            for u in uses {
+                if u == x {
+                    used = true;
+                }
+            }
+            if !used {
+                return false;
+            }
+        }
+        x++;
+    }
+    return true;
+}
+
+// Whether VarDecl v binds its name by reference: `.=`, `&` of a place,
+// or a reference-typed (or optional-reference-typed) declaration (§4.1).
+fn ref_binding(a: hast::Ast&, ty: i64, rebind: bool, init: i64) -> bool {
+    if rebind {
+        return true;
+    }
+    match a.nodes[init].e {
+        Unary u => {
+            if u.op == htok::Kind.BitAnd {
+                return true;
+            }
+        },
+        _ => {},
+    }
+    if ty < 0 {
+        return false;
+    }
+    match a.types[ty].t {
+        Ref _ => {
+            return true;
+        },
+        Opt o => {
+            match a.types[o.sub].t {
+                Ref _ => {
+                    return true;
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Top function t's locals bound by reference into what its reference
+// parameters name, onto Prog.sownl, with what each `.=` to it names: a
+// local bound by copy is left out.
+fn note_own_locals(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64) {
+    for round in 0..2 {
+        for j in g.toff[t]..g.toff[t + 1] {
+            let k = g.tnodes[j];
+            match a.nodes[k].e {
+                VarDecl v => {
+                    if v.names.n != 1 || v.inits.n != 1 {
+                        continue;
+                    }
+                    let nm = hast::at(a, v.names, 0);
+                    let init = hast::at(a, v.inits, 0);
+                    if !ref_binding(a, v.ty, v.rebind, init) {
+                        continue;
+                    }
+                    var m = own_mask(g, a, src, t, init, true);
+                    if m == 0 || !sole_local(g, a, src, t, nm, k) {
+                        continue;
+                    }
+                    // (each later `.=` of it rebinds it: what that names too)
+                    for j2 in g.toff[t]..g.toff[t + 1] {
+                        match a.nodes[g.tnodes[j2]].e {
+                            Assign s => {
+                                if s.lhs.n == 1 && s.rhs.n == 1 && s.op == htok::Kind.DotAssign {
+                                    match a.nodes[hast::at(a, s.lhs, 0)].e {
+                                        Ident q => {
+                                            if q.name.parts == 1 && same_name(a, src, q.name.tok, nm) {
+                                                m = m | own_mask(g, a, src, t, hast::at(a, s.rhs, 0), true);
+                                            }
+                                        },
+                                        _ => {},
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    var q = 0;
+                    var found = false;
+                    while q < g.sownl.len {
+                        if g.sownl[q] == t && g.sownl[q + 1] == nm {
+                            g.sownl[q + 2] = (g.sownl[q + 2] as! u64 | m) as! i64;
+                            found = true;
+                        }
+                        q += 3;
+                    }
+                    if !found {
+                        g.sownl.push(t);
+                        g.sownl.push(nm);
+                        g.sownl.push(m as! i64);
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+}
