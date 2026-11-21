@@ -481,6 +481,7 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn emit_spec(&mut self, sp: FnSpecId, er: bool) {
+        self.spec_unit_marker(sp);
         c! {
             self.curspec = Some(sp); self.emiter = er; self.reset_fn_state();
             let needs_sp = self.sinfo.get(&sp).is_some_and(|info| info.needssp);
