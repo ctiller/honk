@@ -16,8 +16,9 @@ reads a narrowed optional's recorded roots, but `rebind_slot` passes
 the object `x`, not the field.
 
 `tests/errors_tc/nested_fn_reused_reset.honk` stores the same way
-(`let x = h; if x { x.r .= v; }` in a loop); honki also accepts that
-case declared `var h: K&? = &outer;`, and with `let x: K&? = &outer;`
-in the loop in place of `let x = h;`.
+(`let x = h; if x { x.r .= v; }` in a loop), and is rejected only by the
+loop's-end judgment of `honki/check/loopdest.honk` (`h` is declared
+null); honki accepts that case declared `var h: K&? = &outer;`, and with
+`let x: K&? = &outer;` in the loop in place of `let x = h;`.
 
 Each program needs a reject case under `tests/errors_tc/`.

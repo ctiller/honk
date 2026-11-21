@@ -1,0 +1,190 @@
+// A nested function's captured reference variables (language §7.5, §9.6,
+// §9.7): a call of it rebinds those its body rebinds, and is an excl use
+// of a captured array it shrinks while the captured references it uses
+// are lent to it too.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .places;
+import .roots;
+import .postuse;
+import .nested;
+import .nestsum;
+
+// The scope, live where nested function nf is called, of the variable
+// the identifier at token tok (node position pos, in top function t)
+// names in nf's body, by declaration: the one nf's snapshot holds under
+// that name (§7.5 lexical resolution), not hidden by a parameter or local
+// of the body; else -1.
+fn capture_scope(g: Prog&, a: hast::Ast&, src: const u8[:], nf: i64, t: i64, pos: i64, tok: i64) -> i64 {
+    let fi = g.fns[nf];
+    if fi.decl < 0 || pos < a.decls[fi.decl].pos || pos >= a.decls[fi.decl].end {
+        return -1;
+    }
+    if param_hides(g, a, src, t, pos, tok) || shadowed_at(g, a, src, t, a.decls[fi.decl].pos, pos, tok) {
+        return -1;
+    }
+    var i = fi.snap_first + fi.snap_n - 1;
+    while i >= fi.snap_first {
+        let c = g.snaps[i];
+        if !c.fnv && scope_named(a, src, c, tok) {
+            var k = g.scopes.len - 1;
+            while k >= g.sfloor {
+                let s = g.scopes[k];
+                if s.name == c.name && s.depth == c.depth && !s.fnv {
+                    return k;
+                }
+                k--;
+            }
+            return -1;
+        }
+        i--;
+    }
+    return -1;
+}
+
+// The scope capture_scope gives for identifier node p, or -1.
+fn ident_capture(g: Prog&, a: hast::Ast&, src: const u8[:], nf: i64, t: i64, p: i64) -> i64 {
+    match a.nodes[p].e {
+        Ident q => {
+            if q.name.parts != 1 || q.name.global {
+                return -1;
+            }
+            return capture_scope(g, a, src, nf, t, a.nodes[p].pos, q.name.tok);
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// `l .= r` in the body of nested function nf (of top function t) called
+// here: where l is a captured reference variable and r a captured variable
+// or an element of an array it owns or names, l may now name that
+// storage, as well as what it named before (§7.5: the call runs the
+// rebinding; §9.2).
+fn nested_ref_rebind(g: Prog&, a: hast::Ast&, src: const u8[:], nf: i64, t: i64, l: i64, r: i64) {
+    let k = ident_capture(g, a, src, nf, t, l);
+    if k < 0 || !g.scopes[k].is_ref {
+        return;
+    }
+    // (the variable itself, or an element of an array it owns or names)
+    var q = strip_excl(a, r);
+    var elem = false;
+    match a.nodes[q].e {
+        Index x => {
+            q = x.obj;
+            elem = true;
+        },
+        _ => {},
+    }
+    let k2 = ident_capture(g, a, src, nf, t, q);
+    if k2 < 0 {
+        return;
+    }
+    if elem {
+        var et = settle(g, g.scopes[k2].ty);
+        if et >= 0 && g.types[et].k == TK.Ref {
+            et = settle(g, g.types[et].a);
+        }
+        if et < 0 || (g.types[et].k != TK.Arr && g.types[et].k != TK.Array) {
+            return;
+        }
+    }
+    let s2 = g.scopes[k2];
+    if !s2.is_ref {
+        add_root(g, k, Root { depth: s2.depth, name: s2.name });
+        return;
+    }
+    // (a reference variable: any storage it may name)
+    add_root(g, k, Root { depth: s2.rdepth, name: s2.rname });
+    if s2.rname2 != -2 {
+        add_root(g, k, Root { depth: s2.rdepth2, name: s2.rname2 });
+    }
+    var x = s2.xr;
+    while x >= 0 {
+        add_root(g, k, Root { depth: g.xroots[x], name: g.xroots[x + 1] });
+        x = g.xroots[x + 2];
+    }
+}
+
+// Call e of a nested function shrinks captured local h (root r): it is an
+// excl use of h, and a captured reference variable its body or a nested
+// function it reaches uses is lent to it too, a conflict where that
+// reference may name h at e (§9.6, §9.7). What those bodies use is known
+// once every body is checked (postuse.honk): the reference variables live
+// here that may name h are recorded.
+fn nested_ref_uses(g: Prog&, e: i64, h: i64, r: Root) {
+    if r.name < 0 || h < 0 {
+        return;
+    }
+    var names: i64[>..] = [];
+    for k in g.sfloor..g.scopes.len {
+        let s = g.scopes[k];
+        if k != h && s.is_ref && !s.fnv && s.name >= 0 && rooted_in(g, s, r) {
+            names.push(s.name);
+        }
+    }
+    if names.len == 0 {
+        return;
+    }
+    g.pu.push(PU_NREF);
+    g.pu.push(4 + names.len);
+    g.pu.push(e);
+    g.pu.push(g.scopes[h].name);
+    g.pu.append(names);
+}
+
+fn judge_nested_refs(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64) {
+    let e = g.pu[i + 2];
+    let hn = g.pu[i + 3];
+    let n = g.pu[i + 1] - 4;
+    var ts: i64[>..] = [];
+    call_targets(g, e, ts);
+    var set: i64[>..] = [];
+    for t in ts {
+        if set.len == 0 || !has(set, t) {
+            reach(g, a, t, set);
+        }
+    }
+    for f in set {
+        let first, cnt = fsum(g, a, f);
+        for j in 0..cnt {
+            let q = first + 3 * j;
+            let v = g.fs[q + 2];
+            if g.fs[q] != FS_UP || v == hn || rebound_at(a, g.fs[q + 1]) {
+                continue;
+            }
+            for k in 0..n {
+                if g.pu[i + 4 + k] != v {
+                    continue;
+                }
+                let fnm = callee_text(a, src, e);
+                let hs = name_text(a, src, hn);
+                let vs = name_text(a, src, v);
+                var m: u8[>..] = [];
+                format(m, f"cannot call {fnm}: it shrinks {hs} while {vs} is still used, and {vs} may refer to {hs} (§9.6, §9.7)");
+                error(g, a.nodes[e].pos, m);
+                return;
+            }
+        }
+    }
+}
+
+// Whether identifier node k is what a `.=` rebinds: no use of what it
+// names.
+fn rebound_at(a: hast::Ast&, k: i64) -> bool {
+    for j in k + 1..a.nodes.len {
+        match a.nodes[j].e {
+            Assign x => {
+                if x.op == htok::Kind.DotAssign && x.lhs.n == 1 && hast::at(a, x.lhs, 0) == k {
+                    return true;
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}

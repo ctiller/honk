@@ -1,0 +1,314 @@
+// Whole elements a function copies by value out of a slice parameter
+// into the array another parameter refers to (`kept.push(s[i])`,
+// language §3.3): copying a value preserves its internal references'
+// original roots (§9.2 Value copying), so the copy holds the views the
+// argument's elements hold, not a view of the argument's storage. Where
+// the parameter is only read so, and the argument gives the elements of a
+// local holder nothing but its own records can have put views into (§9.5
+// read-back rule 2: they track all stores into it), a call is judged and
+// recorded by what those records hold; elsewhere by the holder itself.
+namespace hchk;
+import syntax.ast;
+import .types;
+import .decls;
+import .names;
+import .roots;
+import .places;
+import .storesum;
+import .movestore;
+import .holdlocal;
+
+// The local whose elements f's parameter s is given at a call (args, no
+// receiver recv), where f is a plain top-level function that only copies
+// whole elements of s into what its parameter d refers to, an array of
+// s's element type (copy_reader), and that local is closed there
+// (holder_closed); else -1.
+fn copy_holder(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, recv: i64, args: hast::List, d: i64, s: i64) -> i64 {
+    let fi = g.fns[f];
+    if fi.decl < 0 || fi.outer >= 0 || fi.blk >= 0 || recv >= 0 || s == d || d >= fi.n || s >= fi.n {
+        return -1;
+    }
+    let dt = g.types[settle(g, g.pinfo[fi.first + d].ty)];
+    if dt.k != TK.Ref || !is_arr(g, settle(g, dt.a)) {
+        return -1;
+    }
+    let st = g.types[settle(g, g.pinfo[fi.first + s].ty)];
+    if st.k != TK.Slice || settle(g, st.a) != settle(g, g.types[settle(g, dt.a)].a) {
+        return -1;
+    }
+    if !copy_reader(g, a, src, fi.decl, s) {
+        return -1;
+    }
+    let sx = arg_at(a, recv, args, s);
+    if sx < 0 {
+        return -1;
+    }
+    let k = elems_holder(g, a, strip_lend(a, sx));
+    if k < 0 || !holder_closed(g, a, src, k, sx) {
+        return -1;
+    }
+    return k;
+}
+
+// Whether declaration decl is a plain, non-generic top-level function
+// whose parameter i (its i-th written) is named only by itself and, in
+// its body outside blocks and nested functions, only read: `p.len`, or
+// `p[j]` as the value an array's push copies.
+fn copy_reader(g: Prog&, a: hast::Ast&, src: const u8[:], decl: i64, i: i64) -> bool {
+    let t = top_at(g, a, a.decls[decl].pos);
+    if t < 0 || t + 1 >= g.toff.len || g.tops[t] != decl || i < 0 {
+        return false;
+    }
+    var pn = -1;
+    match a.decls[decl].d {
+        Fn x => {
+            if x.f.kind != hast::FnKind.Plain || x.f.generics.n > 0 || x.f.body < 0 || i >= x.f.params.n {
+                return false;
+            }
+            pn = a.params[hast::at(a, x.f.params, i)].name;
+        },
+        _ => {
+            return false;
+        },
+    }
+    var uses = 0;
+    for j in g.toff[t]..g.toff[t + 1] {
+        let u = g.tnodes[j];
+        match a.nodes[u].e {
+            Ident q => {
+                if !same_name(a, src, q.name.tok, pn) {
+                    continue;
+                }
+                uses += 1;
+                if q.name.parts != 1 || q.name.global || in_body_of_fn_value(g, a, t, u) || !read_use(g, a, src, t, u) {
+                    return false;
+                }
+            },
+            _ => {},
+        }
+    }
+    return sole_token(g, a, src, t, pn, uses);
+}
+
+// Whether node u of top t lies in a block literal or nested function.
+fn in_body_of_fn_value(g: Prog&, a: hast::Ast&, t: i64, u: i64) -> bool {
+    for j in g.toff[t]..g.toff[t + 1] {
+        let n = g.tnodes[j];
+        let inside = a.nodes[n].pos <= a.nodes[u].pos && a.nodes[u].end <= a.nodes[n].end;
+        match a.nodes[n].e {
+            FunVal _ => {
+                if inside {
+                    return true;
+                }
+            },
+            DeclStmt _ => {
+                if inside {
+                    return true;
+                }
+            },
+            _ => {}
+        }
+    }
+    return false;
+}
+
+// Whether identifier u of top t is read as copy_reader allows.
+fn read_use(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, u: i64) -> bool {
+    for j in g.toff[t]..g.toff[t + 1] {
+        let n = g.tnodes[j];
+        match a.nodes[n].e {
+            Dot d => {
+                if d.obj == u {
+                    return name_text(a, src, d.name) == "len";
+                }
+            },
+            Index x => {
+                if x.obj == u {
+                    return pushed(g, a, src, t, n);
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Whether node x of top t is the value an array's `push` is given.
+fn pushed(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, x: i64) -> bool {
+    for j in g.toff[t]..g.toff[t + 1] {
+        match a.nodes[g.tnodes[j]].e {
+            Call c => {
+                if c.args.n == 1 && hast::at(a, c.args, 0) == x {
+                    match a.nodes[c.callee].e {
+                        Dot d => {
+                            return name_text(a, src, d.name) == "push";
+                        },
+                        _ => {
+                            return false;
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Whether local holder k (its scope), given in argument sx of the call
+// being checked, holds only what its records tell there: it is the only
+// binding of its name in its top function (sole_local), and each use of
+// it that may run before that call (one before it, or after it in a loop
+// around it) is, outside blocks and nested functions, a whole argument
+// or a slice of it given to a copy_reader parameter of a checked call.
+fn holder_closed(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64, sx: i64) -> bool {
+    let tok = g.scopes[k].name;
+    let t = top_at(g, a, a.nodes[sx].pos);
+    if tok < 0 || t < 0 || t + 1 >= g.toff.len {
+        return false;
+    }
+    let v = sole_local(g, a, src, t, tok);
+    if v < 0 {
+        return false;
+    }
+    match a.nodes[v].e {
+        VarDecl x => {
+            if hast::at(a, x.names, 0) != tok {
+                return false;
+            }
+        },
+        _ => {
+            return false;
+        }
+    }
+    var c0 = -1;
+    for j in g.toff[t]..g.toff[t + 1] {
+        match a.nodes[g.tnodes[j]].e {
+            Call y => {
+                for i in 0..y.args.n {
+                    if hast::at(a, y.args, i) == sx {
+                        c0 = g.tnodes[j];
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    if c0 < 0 {
+        return false;
+    }
+    for j in g.toff[t]..g.toff[t + 1] {
+        let u = g.tnodes[j];
+        match a.nodes[u].e {
+            Ident q => {
+                if same_name(a, src, q.name.tok, tok) && !closed_use(g, a, src, t, u, c0, sx) {
+                    return false;
+                }
+            },
+            _ => {},
+        }
+    }
+    return true;
+}
+
+// Whether use u of a holder in top t is one holder_closed allows, c0
+// being the call that copies its elements out of argument sx.
+fn closed_use(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, u: i64, c0: i64, sx: i64) -> bool {
+    let pos = a.nodes[u].pos;
+    if in_body_of_fn_value(g, a, t, u) {
+        return false;
+    }
+    var c = -1;
+    var p = -1;
+    var looped = false;
+    for j in g.toff[t]..g.toff[t + 1] {
+        let n = g.tnodes[j];
+        let around = a.nodes[n].pos <= pos && a.nodes[u].end <= a.nodes[n].end && a.nodes[n].pos <= a.nodes[c0].pos && a.nodes[c0].end <= a.nodes[n].end;
+        match a.nodes[n].e {
+            While _ => {
+                if around {
+                    looped = true;
+                }
+            },
+            Loop _ => {
+                if around {
+                    looped = true;
+                }
+            },
+            For _ => {
+                if around {
+                    looped = true;
+                }
+            },
+            ConstFor _ => {
+                if around {
+                    looped = true;
+                }
+            },
+            Call y => {
+                for i in 0..y.args.n {
+                    let x = hast::at(a, y.args, i);
+                    var w = x;
+                    match a.nodes[x].e {
+                        Slice s => {
+                            w = s.obj;
+                        },
+                        _ => {}
+                    }
+                    if w == u {
+                        c = n;
+                        p = i;
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if c < 0 {
+        return false;
+    }
+    // (the copying call, given it only there: copy_holder judges that)
+    if c == c0 {
+        return a.nodes[sx].pos <= pos && a.nodes[u].end <= a.nodes[sx].end;
+    }
+    // (one run after the copy, unless a loop around both runs it first)
+    if pos >= a.nodes[c0].end && !looped {
+        return true;
+    }
+    if g.nres[c] != R_FN || g.naux[c] < 0 {
+        return false;
+    }
+    match a.nodes[c].e {
+        Call y => {
+            if y.trailing >= 0 {
+                return false;
+            }
+            match a.nodes[y.callee].e {
+                Ident _ => {},
+                _ => {
+                    return false;
+                }
+            }
+        },
+        _ => {
+            return false;
+        },
+    }
+    let f = g.fns[g.naux[c]];
+    if f.decl < 0 || f.outer >= 0 || f.blk >= 0 || p >= f.n || g.types[settle(g, g.pinfo[f.first + p].ty)].k != TK.Slice {
+        return false;
+    }
+    return copy_reader(g, a, src, f.decl, p);
+}
+
+// Holder k now holds what holder h's elements hold: each root h records.
+fn copy_records(g: Prog&, k: i64, h: i64) {
+    let s = g.scopes[h];
+    add_store(g, k, Root { depth: s.rdepth, name: s.rname });
+    add_store(g, k, Root { depth: s.rdepth2, name: s.rname2 });
+    var x = s.xr;
+    while x >= 0 {
+        add_store(g, k, Root { depth: g.xroots[x], name: g.xroots[x + 1] });
+        x = g.xroots[x + 2];
+    }
+}

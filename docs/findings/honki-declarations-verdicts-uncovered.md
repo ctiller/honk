@@ -28,7 +28,7 @@ Not defined yet (main accepted, printing 0): `call<::answer>()` gives
 anywhere as a type, namespace, capability, handler or program.
 
 Rejected (main accepted, printing 7), by `honki/check/patterns.honk`
-(`var_owned`; `docs/design/language/08-adts-in-use.md` binds a resizable
+(`check_arm`; `docs/design/language/08-adts-in-use.md` binds a resizable
 ADT's payload by value only): with `enum E { One, Many { xs: i64[>..] },
 Value { n: i64 } }` and `struct Holder { r: E..& }`, `match h.r { Value &m
 => { print(f"{m.n}"); }, ... }` in `fn show(h: Holder)` with no assignment
