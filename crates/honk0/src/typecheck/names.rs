@@ -74,8 +74,15 @@ impl<'a> TypeCheck<'a> {
             }
         }
         let cur = &site.vars[..n_cur];
+        // Only a function sharing a name with one of the frame's own
+        // variables can be hidden; a site lists thousands of functions.
+        let cur_names: std::collections::HashSet<&str> =
+            cur.iter().map(|&v| vardefs[v].name.as_str()).collect();
         site.fns.retain(|o| {
             let name = &fns[o.sf].name;
+            if !cur_names.contains(name.as_str()) {
+                return true;
+            }
             match blk.iter().find(|(b, _)| b == o) {
                 Some((_, d)) => !cur
                     .iter()

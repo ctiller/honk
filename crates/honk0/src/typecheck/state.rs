@@ -1,52 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-/// Identifiers and callee names mentioned in a node's subtree (including nested `FnDecl` bodies),
-/// stored as sorted deduplicated interned string IDs.
-#[derive(Debug, Clone, Default)]
-pub struct NodeMentions {
-    pub idents: Vec<u32>,
-    pub callees: Vec<u32>,
-}
-
-/// Per-block summary mapping each interned identifier and callee ID in a `Block`
-/// node to the `(first_idx, last_idx)` child index in `0..=stmts.len()` (where
-/// `stmts.len()` is `tail`), sorted by ID.
-#[derive(Debug, Clone, Default)]
-pub struct BlockMentions {
-    pub idents: Vec<(u32, usize, usize)>,
-    pub callees: Vec<(u32, usize, usize)>,
-    pub next_exit: Vec<(usize, u8)>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct MentionCache {
-    pub sym_to_id: HashMap<String, u32>,
-    pub nodes: HashMap<NodeId, NodeMentions>,
-    pub blocks: HashMap<NodeId, BlockMentions>,
-    pub indexed_localfns: Vec<FnId>,
-    pub callers_of: HashMap<u32, Vec<FnId>>,
-    pub ident_fns: HashMap<u32, Vec<FnId>>,
-    pub reach_by_name: HashMap<u32, Vec<u32>>,
-    /// Per nested function, whether its block names it after its declaration.
-    pub decl_named: HashMap<FnId, bool>,
-    pub used_after_key: (usize, NodeId, Option<NodeId>, usize, usize, u64),
-    pub used_after_cache: HashMap<VarDefId, bool>,
-}
-
-impl MentionCache {
-    pub fn intern(&mut self, s: &str) -> u32 {
-        if let Some(&id) = self.sym_to_id.get(s) {
-            return id;
-        }
-        let id = self.sym_to_id.len() as u32;
-        self.sym_to_id.insert(s.to_string(), id);
-        id
-    }
-}
-
-/// mentions_name summaries keyed by node.
-pub type MentionMemo = MentionCache;
-
+pub use super::state_caches::*;
 use crate::ast::*;
 use crate::diag::{CompileError, DiagRelated, Diagnostic, Line};
 use crate::type_queries::StableTypeGraph;
@@ -598,8 +552,13 @@ pub struct TypeCheck<'a> {
     pub stabletypes: StableTypeGraph,
     /// array_elems_reached per struct instance (true) or type (false).
     pub arrayelements: HashMap<(bool, usize), Vec<TypeId>>,
-    pub cancontain: HashMap<(TypeId, TypeId), bool>,
-    pub reachesthrough: HashMap<(TypeId, TypeId), bool>,
+    pub cancontain: FxMap<(TypeId, TypeId), bool>,
+    /// grow_shrink_contains answers, kept on can_contain's terms.
+    pub gscontains: FxMap<(TypeId, TypeId), bool>,
+    /// named_outside's de-duplication: the pass that last saw each variable.
+    pub seen_stamp: Vec<u32>,
+    pub seen_pass: u32,
+    pub reachesthrough: FxMap<(TypeId, TypeId), bool>,
     pub library: bool,
     pub nomain: bool,
     pub frames: Vec<Frame>,
@@ -613,6 +572,9 @@ pub struct TypeCheck<'a> {
     pub localfns_version: std::cell::Cell<u64>,
     /// mentions_name answers by (node, name), for one `localfns_version`.
     pub mention_memo: std::cell::RefCell<MentionMemo>,
+    /// The `VarDecl` nodes by (file, line), indexed as nodes are added
+    /// (rights_source.rs): a lookup re-checks each candidate.
+    pub vardecl_lines: std::cell::RefCell<VarDeclLines>,
     /// Where the generic enum being instantiated is written, if known.
     pub inst_site: Option<Line>,
     /// While a whole assignment's shrink is judged: its right-hand side and
@@ -624,7 +586,7 @@ pub struct TypeCheck<'a> {
     pub scopeserial: i32,
     pub declsites: Vec<DeclSite>,
     /// The names of every function a `declsites` entry lists (it only grows).
-    pub declsite_fn_names: std::collections::HashSet<String>,
+    pub declsite_fn_names: FxSet<String>,
     pub declsiteof: HashMap<(Option<FnSpecId>, FnId), usize>,
     pub reachable: bool,
     pub narrowedglobals: Vec<VarDefId>,
@@ -715,7 +677,7 @@ pub struct TypeCheck<'a> {
     pub outerbodies: Vec<BodyState>,
     pub growconflicts: Vec<GrowConflict>,
     // Captured variable and typed use path; None is a conservative pending use.
-    pub namedoutside: HashMap<FnSpecId, Vec<(VarDefId, Option<NodeId>)>>,
+    pub namedoutside: FxMap<FnSpecId, Vec<(VarDefId, Option<NodeId>)>>,
     pub specuses: HashMap<FnSpecId, SpecializationUses>,
     pub nested_by_name: HashMap<String, Vec<(usize, usize, FnId)>>,
     pub itemerrors: HashSet<String>,

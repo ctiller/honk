@@ -278,10 +278,19 @@ impl<'a> TypeCheck<'a> {
         let pending = self.named_paths_outside(spec, &mut paths);
         // Shrink checking needs a conservative projection of each captured
         // holder, including every component of a root owner.
-        let mut seen = HashSet::new();
+        self.seen_pass = self.seen_pass.wrapping_add(1);
+        if self.seen_pass == 0 {
+            self.seen_stamp.iter_mut().for_each(|s| *s = 0);
+            self.seen_pass = 1;
+        }
+        let pass = self.seen_pass;
         for (v, _) in paths {
             for x in std::iter::once(v).chain(self.ast.vardefs[v].components.iter().copied()) {
-                if seen.insert(x) {
+                if x >= self.seen_stamp.len() {
+                    self.seen_stamp.resize(self.ast.vardefs.len().max(x + 1), 0);
+                }
+                if self.seen_stamp[x] != pass {
+                    self.seen_stamp[x] = pass;
                     out.push(x);
                 }
             }
@@ -300,7 +309,7 @@ impl<'a> TypeCheck<'a> {
             out.clone_from(cached);
             return false;
         }
-        let mut walked = HashSet::new();
+        let mut walked = super::state::FxSet::default();
         let mut named = Vec::new();
         let mut pending = false;
         let mut to_visit = vec![spec];

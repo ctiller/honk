@@ -428,6 +428,21 @@ GS_API int64_t gs_os_proc_wait(int64_t pid) {
     return -1;
 }
 
+/* Waits for any child started by gs_os_proc_start: pid * 1024 + its status
+   (as gs_os_proc_wait's), or -1 when there is none. */
+GS_API int64_t gs_os_proc_wait_any(void);
+GS_API int64_t gs_os_proc_wait_any(void) {
+    int status = 0;
+    pid_t got;
+    do got = waitpid(-1, &status, 0); while (got < 0 && errno == EINTR);
+    if (got < 0) return -1;
+    int64_t st = -1;
+    if (WIFEXITED(status)) st = WEXITSTATUS(status);
+    else if (WIFSIGNALED(status)) st = 128 + WTERMSIG(status);
+    if (st < 0) st = 1023;
+    return (int64_t)got * 1024 + st;
+}
+
 /* The acceptance runner forks a bounded number of compiler workers only
    after every source file has been checked and the runtime object exists.
    Each worker publishes one batch executable by atomic rename. */
@@ -655,6 +670,10 @@ GS_API int64_t gs_os_proc_wait(int64_t pid) {
     CloseHandle(h);
     return (int64_t)code;
 }
+
+/* (No wait for any process here: the caller waits for each in turn.) */
+GS_API int64_t gs_os_proc_wait_any(void);
+GS_API int64_t gs_os_proc_wait_any(void) { return -2; }
 
 /* The Honk native acceptance driver currently requires POSIX processes. */
 GS_API int64_t gs_os_run_bounded(sl_u8 argv, int64_t argc, sl_u8 cwd,
