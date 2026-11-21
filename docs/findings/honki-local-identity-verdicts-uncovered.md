@@ -30,3 +30,10 @@ Main accepted, honki now rejects:
 5. `fn make<T>(x: T) { enum E { A { v: i64 }, B } let e: E = E.A { v: 1 };
    e }` with `same(make(1), make(true))`: `no matching overload for call
    to same`.
+
+Rejected at the call (`no matching overload for call to same`) instead of
+at the second argument (main: `expected a value of type Box<i64,
+bool>.Value, got Box<i64, i64>.Value`), §7.7:
+6. `enum Box<T, U> { Value { value: T }, Empty { u: U } }`,
+   `fn make2<T, U>(x: T, ignored: U) { Box<T, U>.Value { value: x } }`
+   and `same(make2(1, true), make2(2, 3))`.
