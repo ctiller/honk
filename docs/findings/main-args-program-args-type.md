@@ -23,10 +23,9 @@ A body that never names `args` gets no binding. The owner holds a data stack
 for all of `main`, which broke two `GS_MAX_STACKS=1` cases
 (tests/codegen/append_destination_storage.honk, named_init_inplace.honk).
 
-Callers that took `args` as writable now fail. honkc's driver is fixed.
-`honki/driver/main.honk` (`check_and_go(..., args: u8[:][>..]&, ...)`) and
-`honkfmt/main.honk` (`run(args: u8[:][:])`) need `const u8[:][:]`, which
-their owners must make.
+The callers that took `args` as writable now take `const u8[:][:]`:
+honkc's driver, `honkfmt/main.honk` (`run`) and `honki/driver/main.honk`
+(`check_and_go`). All of them only read it.
 
 Alternative not taken: (a) `program_args()` returns `const u8[:][>..]`, a
 one-line prelude edit. Then `let args: const u8[:][:] = own[..]` needs no
