@@ -1,0 +1,322 @@
+// If-conversion (Validated). A block H ending in `brif c, A, B` whose
+// edges both reach one block M, each directly or through an arm: a
+// block other than H and M with no parameters, H's edge its only
+// predecessor edge, and nothing but iconsts and `jump M(args)`. H then
+// jumps to M itself, passing for each of M's parameters the value both
+// ways pass when they pass one value (an arm's iconst copied into H),
+// else `select c, a, b` of the two (made before H's terminator), when
+// all those are ints, at most MAX_SEL, and their parameters carry no
+// facts (a select's result would not); the arms, unreached, go to
+// dce. Selection makes a select a cmov: a data-dependent branch (a
+// `min`, an if-expression's two values) costs no misprediction.
+// ifconv_check validates each rewrite from the snapshot: it follows the
+// old brif's edges through the arms as they were and compares.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.edit;
+import .util;
+import .vsnap;
+import .vpass;
+import .thread;
+
+let MAX_SEL: i64 = 4;
+
+// Whether block a (of function f, not h) is an arm: no parameters, one
+// predecessor edge (npred), only iconsts before its jump.
+fn is_arm(f: i64, a: i64, h: i64, npred: const i64[:]) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let b = ir::Ir::blocks()[a];
+    if a == h || a == ir::at(fr.layout, 0) || b.params.n != 0 || npred[a - fr.bbase] != 1 || b.last < 0 {
+        return false;
+    }
+    if ir::Ir::insts()[b.last].op != ir::Op.Jump {
+        return false;
+    }
+    var i = b.first;
+    while i != b.last {
+        if ir::Ir::insts()[i].op != ir::Op.Iconst {
+            return false;
+        }
+        i = ir::Ir::insts()[i].next;
+    }
+    return true;
+}
+
+// Where block call c of h's brif ends: its destination and arguments, or
+// through an arm, the arm's jump's; and whether it went through an arm.
+fn reach(f: i64, c: i64, h: i64, npred: const i64[:]) -> i64, ir::Run, bool / { ir::Ir } {
+    let bc = ir::Ir::calls()[c];
+    if !is_arm(f, bc.dest, h, npred) {
+        return bc.dest, bc.args, false;
+    }
+    let j = ir::Ir::insts()[ir::Ir::blocks()[bc.dest].last];
+    let jc = ir::Ir::calls()[j.calls.first];
+    return jc.dest, jc.args, true;
+}
+
+// Whether value v is an iconst's result.
+fn by_iconst(v: i64) -> bool / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    return d.def == ir::Def.Result && ir::Ir::insts()[d.at].op == ir::Op.Iconst;
+}
+
+// Block h's brif, if it converts: M and the two argument runs.
+fn convertible(f: i64, h: i64, npred: const i64[:]) -> i64, ir::Run, ir::Run, bool / { ir::Ir } {
+    let t = ir::Ir::blocks()[h].last;
+    let none = ir::Run { first: 0, n: 0 };
+    if t < 0 || ir::Ir::insts()[t].op != ir::Op.Brif {
+        return -1, none, none, false;
+    }
+    let x = ir::Ir::insts()[t];
+    let m0, r0, arm0 = reach(f, x.calls.first, h, npred);
+    let m1, r1, arm1 = reach(f, x.calls.first + 1, h, npred);
+    if m0 != m1 || m0 == h || r0.n != r1.n {
+        return -1, none, none, false;
+    }
+    var nsel = 0;
+    for k in 0..r0.n {
+        let a = ir::at(r0, k);
+        let b = ir::at(r1, k);
+        // (A select would lose a fact the parameter carries.)
+        if a != b {
+            if be::ty_is_float(ir::ty_of(a)) || ir::Ir::values()[ir::at(ir::Ir::blocks()[m0].params, k)].facts >= 0 {
+                return -1, none, none, false;
+            }
+            nsel += 1;
+        }
+    }
+    return m0, r0, r1, nsel <= MAX_SEL;
+}
+
+// Inserts the instruction just appended to block h (after its
+// terminator t) before t; prev is t's predecessor (-1: none); returns
+// the instruction.
+fn before_term(h: i64, t: i64, prev: i64) -> i64 / { ir::Ir } {
+    let ni = ir::Ir::blocks()[h].last;
+    ir::Ir::blocks()[h].last = t;
+    ir::Ir::insts()[t].next = -1;
+    ir::Ir::insts()[ni].next = t;
+    if prev < 0 {
+        ir::Ir::blocks()[h].first = ni;
+    } else {
+        ir::Ir::insts()[prev].next = ni;
+    }
+    return ni;
+}
+
+// v as h can use it: v, or a copy in h of the arm's iconst defining it.
+fn in_h(h: i64, t: i64, prev: i64[1]&, v: i64) -> i64 / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    if !by_iconst(v) || ir::Ir::insts()[d.at].blk == h {
+        return v;
+    }
+    let x = ir::Ir::insts()[d.at];
+    ir::switch_to(h);
+    let nv = ir::iconst(x.ty, x.imm);
+    prev[0] = before_term(h, t, prev[0]);
+    return nv;
+}
+
+fn ifconv_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var npred: i64[>..<] = [];
+    npred.resize(fr.nblocks, 0);
+    for k in 0..fr.layout.n {
+        let cs = ir::Ir::insts()[ir::Ir::blocks()[ir::at(fr.layout, k)].last].calls;
+        for q in cs.first..cs.first + cs.n {
+            npred[ir::Ir::calls()[q].dest - fr.bbase] += 1;
+        }
+    }
+    var any = false;
+    for k in 0..fr.layout.n {
+        let m, r0, r1, ok = convertible(f, ir::at(fr.layout, k), npred);
+        if ok {
+            any = true;
+        }
+    }
+    if !any {
+        return;
+    }
+    ir::reopen_body(f);
+    var args: i64[>..<] = [];
+    for k in 0..fr.layout.n {
+        let h = ir::at(fr.layout, k);
+        let m, r0, r1, ok = convertible(f, h, npred);
+        if !ok {
+            continue;
+        }
+        let t = ir::Ir::blocks()[h].last;
+        let c = ir::at(ir::Ir::insts()[t].args, 0);
+        var prev: i64[1] = [-1];
+        var i = ir::Ir::blocks()[h].first;
+        while i != t {
+            prev[0] = i;
+            i = ir::Ir::insts()[i].next;
+        }
+        args.clear();
+        for q in 0..r0.n {
+            var a = in_h(h, t, prev, ir::at(r0, q));
+            if ir::at(r0, q) == ir::at(r1, q) {
+                args.push(a);
+                continue;
+            }
+            var b = in_h(h, t, prev, ir::at(r1, q));
+            // (A test of the validator, Config.break_pass, swaps the two.)
+            if cfg.break_pass == PASS_IFCONV {
+                let tmp = a;
+                a = b;
+                b = tmp;
+            }
+            ir::switch_to(h);
+            let sv = ir::select(c, a, b);
+            prev[0] = before_term(h, t, prev[0]);
+            args.push(sv);
+        }
+        // The arms lose their predecessor edge.
+        let x = ir::Ir::insts()[t];
+        for e in x.calls.first..x.calls.first + 2 {
+            let d = ir::Ir::calls()[e].dest;
+            npred[d - fr.bbase] -= 1;
+        }
+        npred[m - fr.bbase] += 1;
+        ir::Ir::calls().push(ir::BlockCall { dest: m, args: ir::list_of(args) });
+        ir::Ir::insts()[t].op = ir::Op.Jump;
+        ir::Ir::insts()[t].args = ir::Run { first: x.args.first, n: 0 };
+        ir::Ir::insts()[t].calls = ir::Run { first: ir::Ir::calls().len - 1, n: 1 };
+        st.ifconv += 1;
+    }
+    ir::close_reopened();
+}
+
+// The validator (per compilation): every old instruction in its place,
+// unchanged but block terminators; new instructions only iconsts and
+// selects before a terminator; each changed terminator an old brif, now
+// the jump that following its two edges through the old arms gives.
+// Returns how many checks fail.
+fn ifconv_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !same_layout(f, s) {
+        return 1;
+    }
+    var defk: i64[>..<] = [];
+    snap_defs(s, defk);
+    var bad = 0;
+    var now: i64[>..] = [];
+    for p in 0..s.blocks.len {
+        if !same_params(f, s, p) {
+            bad += 1;
+        }
+        var q = s.bstart[p];
+        var i = ir::Ir::blocks()[s.blocks[p]].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            let k = hm_get(s.hkeys, s.hvals, i);
+            if k < 0 {
+                if !(x.op == ir::Op.Iconst || x.op == ir::Op.Select) || x.results.n != 1 || x.facts >= 0
+                    || ir::at(x.results, 0) - fr.vbase < s.nvals || x.next < 0 {
+                    bad += 1;
+                }
+            } else if q >= s.bstart[p + 1] || s.insts[q] != i {
+                bad += 1;
+            } else {
+                let old = s.recs[q];
+                let same = x.op == old.op && x.imm == old.imm && x.ref == old.ref && ops_now(f, s, q, now) && same_ops(s, q, now) && same_dests(s, q);
+                if !same && (q + 1 != s.bstart[p + 1] || converted_ok(f, s, defk, p, q) > 0) {
+                    bad += 1;
+                }
+                q += 1;
+            }
+            i = x.next;
+        }
+        if q != s.bstart[p + 1] {
+            bad += 1;
+        }
+    }
+    return bad;
+}
+
+// Old brif q's block call e followed through an old arm (a block other
+// than p and the entry, without parameters, only iconsts before its
+// jump): the destination, and where its arguments start in s.ops and
+// how many.
+fn follow_old(f: i64, s: Snap&, p: i64, q: i64, e: i64) -> i64, i64, i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var a0 = s.ostart[q] + s.recs[q].args.n;
+    for c in s.cstart[q]..s.cstart[q] + e {
+        a0 += s.cn[c];
+    }
+    let d = s.cdest[s.cstart[q] + e];
+    let n = s.cn[s.cstart[q] + e];
+    let tp = s.pos[d - fr.bbase];
+    if tp <= 0 || tp == p || s.pstart[tp + 1] != s.pstart[tp] || s.bstart[tp + 1] == s.bstart[tp] {
+        return d, a0, n;
+    }
+    let last = s.bstart[tp + 1] - 1;
+    if s.recs[last].op != ir::Op.Jump {
+        return d, a0, n;
+    }
+    for k in s.bstart[tp]..last {
+        if s.recs[k].op != ir::Op.Iconst {
+            return d, a0, n;
+        }
+    }
+    return s.cdest[s.cstart[last]], s.ostart[last] + s.recs[last].args.n, s.cn[s.cstart[last]];
+}
+
+// Whether local value v now is old local value o: o itself, or both
+// iconsts of one type and immediate (o's as the snapshot has it).
+fn equiv_now(f: i64, s: Snap&, defk: const i64[:], v: i64, o: i64) -> bool / { ir::Ir } {
+    if v == o {
+        return true;
+    }
+    if o < 0 || o >= defk.len || defk[o] < 0 {
+        return false;
+    }
+    let y = s.recs[defk[o]];
+    let d = ir::Ir::values()[ir::Ir::funcs()[f].vbase + v];
+    if y.op != ir::Op.Iconst || d.def != ir::Def.Result {
+        return false;
+    }
+    let x = ir::Ir::insts()[d.at];
+    return x.op == ir::Op.Iconst && x.ty == y.ty && x.imm == y.imm;
+}
+
+// A changed terminator, snapshot instruction q of block position p: 0 if
+// if-conversion explains it.
+fn converted_ok(f: i64, s: Snap&, defk: const i64[:], p: i64, q: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let vb = fr.vbase;
+    let x = ir::Ir::insts()[s.insts[q]];
+    if s.recs[q].op != ir::Op.Brif || x.op != ir::Op.Jump || x.args.n != 0 || x.calls.n != 1 {
+        return 1;
+    }
+    let c = s.ops[s.ostart[q]];
+    let d0, i0, n0 = follow_old(f, s, p, q, 0);
+    let d1, i1, n1 = follow_old(f, s, p, q, 1);
+    let bc = ir::Ir::calls()[x.calls.first];
+    if d0 != d1 || n0 != n1 || bc.dest != d0 || bc.args.n != n0 {
+        return 1;
+    }
+    for k in 0..n0 {
+        let v = ir::at(bc.args, k) - vb;
+        let o0 = s.ops[i0 + k];
+        let o1 = s.ops[i1 + k];
+        if equiv_now(f, s, defk, v, o0) && equiv_now(f, s, defk, v, o1) {
+            continue;
+        }
+        // A new select in this block of the old condition and the two.
+        let dv = ir::Ir::values()[vb + v];
+        if v < s.nvals || dv.def != ir::Def.Result {
+            return 1;
+        }
+        let y = ir::Ir::insts()[dv.at];
+        if y.op != ir::Op.Select || y.blk != s.blocks[p] || ir::at(y.args, 0) - vb != c
+            || !equiv_now(f, s, defk, ir::at(y.args, 1) - vb, o0) || !equiv_now(f, s, defk, ir::at(y.args, 2) - vb, o1) {
+            return 1;
+        }
+    }
+    return 0;
+}
