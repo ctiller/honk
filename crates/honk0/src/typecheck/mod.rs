@@ -84,6 +84,7 @@ pub mod roots_unreached;
 pub mod self_offset;
 pub mod shrink_msg;
 pub mod state;
+pub mod state_caches;
 pub mod subst_types;
 pub mod types_inst;
 pub mod types_named_result;
@@ -356,8 +357,11 @@ impl<'a> TypeCheck<'a> {
             ast,
             stabletypes: StableTypeGraph::new(),
             arrayelements: HashMap::new(),
-            cancontain: HashMap::new(),
-            reachesthrough: HashMap::new(),
+            cancontain: Default::default(),
+            gscontains: Default::default(),
+            seen_stamp: Vec::new(),
+            seen_pass: 0,
+            reachesthrough: Default::default(),
             library,
             nomain,
             frames: vec![Frame::new()],
@@ -369,6 +373,7 @@ impl<'a> TypeCheck<'a> {
             localfns: Vec::new(),
             localfns_version: Default::default(),
             mention_memo: Default::default(),
+            vardecl_lines: Default::default(),
             inst_site: None,
             rebuild_rhs: None,
             plain_ref_memo: Default::default(),
@@ -451,7 +456,7 @@ impl<'a> TypeCheck<'a> {
             cur: BodyState::default(),
             outerbodies: Vec::new(),
             growconflicts: Vec::new(),
-            namedoutside: HashMap::new(),
+            namedoutside: Default::default(),
             specuses: HashMap::new(),
             nested_by_name: HashMap::new(),
             itemerrors: HashSet::new(),

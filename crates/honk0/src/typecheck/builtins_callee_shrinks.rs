@@ -643,6 +643,14 @@ impl<'a> TypeCheck<'a> {
                     continue;
                 };
                 let gd = &self.ast.vardefs[g];
+                // (The cheap tests first: they decide most pairs.)
+                if g == x
+                    || gd.is_param
+                    || !self.ast.types[gt].is_ref_or_slice()
+                    || !gd.ref_prov.roots.any(|a| a.root == Some(x))
+                {
+                    continue;
+                }
                 // (Nor an instance's storage, a `with` region's own, which
                 // a handler's lend binds under the lent array's name.)
                 let storage = gd.name.starts_with("__i")
@@ -652,15 +660,7 @@ impl<'a> TypeCheck<'a> {
                         .surface
                         .local_display
                         .contains_key(&(gd.line, gd.name.clone()));
-                if g == x
-                    || storage
-                    || self.ast.vardefs[g].is_param
-                    || !self.ast.types[gt].is_ref_or_slice()
-                    || !self.ast.vardefs[g]
-                        .ref_prov
-                        .roots
-                        .any(|a| a.root == Some(x))
-                {
+                if storage {
                     continue;
                 }
                 let (gn, xn) = (self.var_display(g), self.var_display(x));

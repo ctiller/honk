@@ -54,6 +54,8 @@ pub struct Lowerer<'a> {
     pristine: HashMap<FnId, FnId>,
     /// Such a function's row before the handlers around it were removed.
     pristine_rows: HashMap<FnId, Row>,
+    /// The functions by name, for is_local.
+    named: super::rows::FnNames,
 }
 
 fn mangle(s: &str) -> String {
@@ -81,6 +83,7 @@ impl<'a> Lowerer<'a> {
             declared: Vec::new(),
             pristine: HashMap::new(),
             pristine_rows: HashMap::new(),
+            named: Default::default(),
         }
     }
 
@@ -258,12 +261,13 @@ impl<'a> Lowerer<'a> {
             return false;
         }
         let ast = &*self.ast;
+        let named = Some(self.named.named(ast, leaf));
         [self.ctx, self.owner].into_iter().any(|c| {
             let l = self
                 .locals
                 .entry(c)
                 .or_insert_with(|| super::rows::local_positions_of(ast, c));
-            super::rows::bound_before(ast, c, l, leaf, at)
+            super::rows::bound_before_among(ast, c, l, leaf, at, named)
         })
     }
 

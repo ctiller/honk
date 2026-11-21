@@ -6,13 +6,36 @@ use super::state::TypeCheck;
 use crate::ast::*;
 
 impl TypeCheck<'_> {
+    /// The `VarDecl` nodes at `l`'s file and line, in node order: the nodes
+    /// scanned for one, without walking every node of the program.
+    fn vardecls_at(&self, l: crate::diag::Line) -> Vec<NodeId> {
+        let mut ix = self.vardecl_lines.borrow_mut();
+        let n = self.ast.nodes.len();
+        if ix.upto > n {
+            ix.upto = 0;
+            ix.at.clear();
+        }
+        for id in ix.upto..n {
+            if matches!(self.ast.nodes[id].kind, NodeKind::VarDecl { .. }) {
+                let nl = self.ast.nodes[id].line;
+                ix.at.entry((nl.file_idx, nl.line)).or_default().push(id);
+            }
+        }
+        ix.upto = n;
+        ix.at
+            .get(&(l.file_idx, l.line))
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// The earlier reference variable or parameter an unannotated local is
     /// bound to (`var r .= a;`), whose right it takes (§9.7).
     pub(super) fn bound_to_ref_var(&self, vd: VarDefId) -> Option<VarDefId> {
         let d = &self.ast.vardefs[vd];
         // Each specialization has its own copy of the declaration; the one
         // checked here names this specialization's variables.
-        self.ast.nodes.iter().find_map(|n| {
+        self.vardecls_at(d.line).into_iter().find_map(|id| {
+            let n = &self.ast.nodes[id];
             let NodeKind::VarDecl {
                 names,
                 ty: None,
@@ -40,7 +63,8 @@ impl TypeCheck<'_> {
     /// grants excl only if its result is declared so (§9.6).
     pub(super) fn written_ref_local(&self, vd: VarDefId) -> bool {
         let d = &self.ast.vardefs[vd];
-        self.ast.nodes.iter().any(|n| {
+        self.vardecls_at(d.line).into_iter().any(|id| {
+            let n = &self.ast.nodes[id];
             let NodeKind::VarDecl {
                 names, ty, inits, ..
             } = &n.kind
@@ -80,7 +104,8 @@ impl TypeCheck<'_> {
     /// append (or read) only (§9.6).
     pub(super) fn unmarked_owner_borrow(&self, vd: VarDefId) -> bool {
         let d = &self.ast.vardefs[vd];
-        self.ast.nodes.iter().any(|n| {
+        self.vardecls_at(d.line).into_iter().any(|id| {
+            let n = &self.ast.nodes[id];
             let NodeKind::VarDecl {
                 names,
                 ty: None,

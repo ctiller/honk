@@ -103,9 +103,21 @@ impl<'a> TypeCheck<'a> {
     }
 
     pub fn grow_shrink_contains(&mut self, t: TypeId, of: TypeId) -> bool {
+        // Memoized when can_contain's would be: both types complete.
+        let key = (t, of);
+        if let Some(&ans) = self.gscontains.get(&key) {
+            return ans;
+        }
+        let stable = self.typesbuilding == 0
+            && self.stabletypes.ready(self.ast, Some(t))
+            && self.stabletypes.ready(self.ast, Some(of));
         let mut elems = Vec::new();
         self.grow_shrink_elems(t, &mut elems);
-        elems.into_iter().any(|e| self.can_contain(e, of))
+        let res = elems.into_iter().any(|e| self.can_contain(e, of));
+        if stable {
+            self.gscontains.insert(key, res);
+        }
+        res
     }
 
     pub fn grow_shrink_can_hold(&mut self, r: VarDefId, of: Option<TypeId>) -> bool {
