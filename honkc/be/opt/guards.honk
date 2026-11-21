@@ -185,7 +185,104 @@ fn guard_bounds(f: i64, b: i64, x: i64, idom: const i64[:], npred: const i64[:])
         }
         l = idom[l];
     }
+    induction(f, x, bits, bd);
     return bd;
+}
+
+// Narrows bd by induction when x is a block parameter (not the entry's)
+// whose every incoming value is a constant, x itself, or x plus (or
+// minus) a constant computed without wrapping (an overflow-checked
+// operation's value, which exists only where it did not overflow, or a
+// plain one a NoWrap proven fact covers): when every step is up, x is at
+// least the least constant; when every step is down, at most the
+// greatest. (By induction over the block's entries: each value it takes
+// is a constant or a step from a value it took.)
+fn induction(f: i64, x: i64, bits: i64, bd: Bnd&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let d = ir::Ir::values()[x];
+    if d.def != ir::Def.Param || d.at == ir::at(fr.layout, 0) {
+        return;
+    }
+    var lo = smax(bits);
+    var hi = smin(bits);
+    var consts = 0;
+    var up = true;
+    var down = true;
+    for q in 0..fr.layout.n {
+        let t = ir::Ir::blocks()[ir::at(fr.layout, q)].last;
+        let y = ir::Ir::insts()[t];
+        for c in y.calls.first..y.calls.first + y.calls.n {
+            let bc = ir::Ir::calls()[c];
+            if bc.dest != d.at {
+                continue;
+            }
+            let a = ir::at(bc.args, d.idx);
+            let k, isk = const_val(a);
+            if isk {
+                consts += 1;
+                if k < lo {
+                    lo = k;
+                }
+                if k > hi {
+                    hi = k;
+                }
+                continue;
+            }
+            if a == x {
+                continue;
+            }
+            let st = step_of(a, x);
+            if st == 0 {
+                return;
+            }
+            if st > 0 {
+                down = false;
+            } else {
+                up = false;
+            }
+        }
+    }
+    if consts == 0 {
+        return;
+    }
+    if up && lo > bd.slo {
+        bd.slo = lo;
+    }
+    if down && hi < bd.shi {
+        bd.shi = hi;
+    }
+}
+
+// Value a as x plus a constant without wrapping (induction's steps): 1
+// for a step up (a nonnegative constant added, or one at most 0
+// subtracted), -1 for a step down, 0 if a is no such step.
+fn step_of(a: i64, x: i64) -> i64 / { ir::Ir } {
+    let d = ir::Ir::values()[a];
+    if d.def != ir::Def.Result || d.idx != 0 {
+        return 0;
+    }
+    let i = d.at;
+    let y = ir::Ir::insts()[i];
+    let exact = y.op == ir::Op.SaddOverflow || y.op == ir::Op.SsubOverflow
+        || ((y.op == ir::Op.Iadd || y.op == ir::Op.Isub) && ir::find_fact(y.facts, ir::FactKind.NoWrap, ir::Tier.Proven) >= 0);
+    if !exact || y.args.n != 2 || ir::at(y.args, 0) != x {
+        return 0;
+    }
+    let k, isk = const_val(ir::at(y.args, 1));
+    if !isk || k == smin(64) {
+        return 0;
+    }
+    let add = y.op == ir::Op.SaddOverflow || y.op == ir::Op.Iadd;
+    let s = if add {
+        k
+    } else {
+        0 - k
+    };
+    return if s >= 0 {
+        1
+    } else {
+        -1
+    };
 }
 
 // Narrows bd by the brif edge that is d's one predecessor edge.
@@ -274,7 +371,7 @@ fn nowrap_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
     for q in 0..fr0.layout.n {
         var i = ir::Ir::blocks()[ir::at(fr0.layout, q)].first;
         while i >= 0 {
-            if guarded_op(ir::Ir::insts()[i].op) {
+            if guarded_op(ir::Ir::insts()[i].op) || ir::Ir::insts()[i].op == ir::Op.Icmp {
                 any = true;
             }
             i = ir::Ir::insts()[i].next;
@@ -283,6 +380,8 @@ fn nowrap_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
     if !any {
         return;
     }
+    var brc: bool[>..<] = [];
+    brif_conds(f, brc);
     var order: i64[>..<] = [];
     var rpo: i64[>..<] = [];
     var idom: i64[>..<] = [];
@@ -312,9 +411,25 @@ fn nowrap_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
                     sub[flag - fr.vbase] = z;
                     ir::Ir::insts()[i].op = plain_of(x.op);
                     ir::Ir::insts()[i].results = ir::Run { first: x.results.first, n: 1 };
+                    // The bounds just shown are the operation's NoWrap.
+                    ir::inst_fact(i, ir::FactKind.NoWrap, ir::Tier.Proven);
                     undefine(flag);
                     st.nowrap += 1;
                     changed = true;
+                }
+            } else if x.op == ir::Op.Icmp && !brc[ir::at(x.results, 0) - fr.vbase] {
+                var r = icmp_by_guards(f, x.blk, x.cc, ir::at(x.args, 0), ir::at(x.args, 1), idom, npred);
+                // (A test of the validator, Config.break_pass, takes an
+                // undecided comparison for 0.)
+                if r < 0 && cfg.break_pass == PASS_NOWRAP && x.ty == be::Ty.I8 {
+                    r = 0;
+                }
+                if r >= 0 {
+                    ir::Ir::insts()[i].op = ir::Op.Iconst;
+                    ir::Ir::insts()[i].imm = r;
+                    ir::Ir::insts()[i].args = ir::Run { first: x.args.first, n: 0 };
+                    ir::Ir::insts()[i].facts = -1;
+                    st.nowrap += 1;
                 }
             }
             prev = i;
@@ -326,6 +441,32 @@ fn nowrap_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
         sub.resize(ir::Ir::funcs()[f].nvals, -1);
         apply_subst(f, sub);
     }
+}
+
+// Per value of f (local), whether a placed brif tests it (guards come
+// from those; nowrap decides no comparison a brif tests, so that each
+// guard it reads stays a comparison).
+fn brif_conds(f: i64, brc: bool[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    brc.resize(fr.nvals, false);
+    for q in 0..fr.layout.n {
+        let t = ir::Ir::blocks()[ir::at(fr.layout, q)].last;
+        if t >= 0 && ir::Ir::insts()[t].op == ir::Op.Brif {
+            brc[ir::at(ir::Ir::insts()[t].args, 0) - fr.vbase] = true;
+        }
+    }
+}
+
+// What `icmp cc a, b` in block b0 gives where the guards over it bound a
+// and b (32- or 64-bit ints): 1, 0, or -1 if they do not decide it.
+fn icmp_by_guards(f: i64, b0: i64, cc: ir::Cond, a: i64, b: i64, idom: const i64[:], npred: const i64[:]) -> i64 / { ir::Ir } {
+    let bits = 8 * be::ty_size(ir::ty_of(a));
+    if (bits != 32 && bits != 64) || be::ty_is_float(ir::ty_of(a)) {
+        return -1;
+    }
+    let ba = guard_bounds(f, b0, a, idom, npred);
+    let bb = guard_bounds(f, b0, b, idom, npred);
+    return decide(cc, ba.slo, ba.shi, bb.slo, bb.shi);
 }
 
 // The validator (per compilation): every old instruction in its place
@@ -371,7 +512,13 @@ fn nowrap_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
                 bad += 1;
             } else {
                 let old = s.recs[q];
-                if x.op != old.op {
+                if x.op != old.op && old.op == ir::Op.Icmp {
+                    // A comparison the guards decide, its operands the old ones.
+                    let r = icmp_by_guards(f, x.blk, old.cc, fr.vbase + s.ops[s.ostart[q]], fr.vbase + s.ops[s.ostart[q] + 1], idom, npred);
+                    if x.op != ir::Op.Iconst || x.args.n != 0 || r < 0 || x.imm != r || x.ty != be::Ty.I8 {
+                        bad += 1;
+                    }
+                } else if x.op != old.op {
                     if !nowrap_ok(f, s, defk, q, idom, npred) {
                         bad += 1;
                     } else {
@@ -390,6 +537,9 @@ fn nowrap_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
     var now: i64[>..] = [];
     for k in 0..s.insts.len {
         let x = ir::Ir::insts()[s.insts[k]];
+        if s.recs[k].op == ir::Op.Icmp && x.op == ir::Op.Iconst {
+            continue;
+        }
         if !ops_now(f, s, k, now) || !same_dests(s, k) {
             bad += 1;
             continue;
