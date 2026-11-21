@@ -1,0 +1,369 @@
+// Jump threading (Validated). A block T (not the entry) whose one
+// instruction is `brif p, A(xs), B(ys)`, p one of its own parameters,
+// is how be/lower merges a short-circuit condition (`a && b`, `a || b`)
+// before testing it. A predecessor P (not T) that reaches T by
+// `jump T(args)` branches itself instead: `brif a, A(xs'), B(ys')`, a
+// the argument for p and xs', ys' the arguments with T's parameters
+// replaced by P's; when a is a constant, P jumps straight to the
+// target a picks. A brif's edge to T passing for p a constant or the
+// brif's own condition (nonzero on its first edge, 0 on its second)
+// goes straight to the target that picks, likewise. Selection then fuses P's own
+// comparison into its branch, and T, unreached, goes to dce.
+// thread_check validates each rewrite from the snapshot: it derives the
+// terminator running T's brif on P's arguments gives and compares.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.verify;
+import .util;
+import .fold;
+import .vsnap;
+
+// Whether block t (of function f) is a lone brif on one of its own
+// parameters, which nothing but that brif uses (uses: use_counts):
+// that parameter's index, else -1. (A parameter used past t would be
+// left undefined once t is bypassed.)
+fn lone_brif(f: i64, t: i64, uses: const i64[:]) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let b = ir::Ir::blocks()[t];
+    if t == ir::at(fr.layout, 0) || b.first < 0 || b.first != b.last {
+        return -1;
+    }
+    let x = ir::Ir::insts()[b.first];
+    if x.op != ir::Op.Brif {
+        return -1;
+    }
+    let c = ir::at(x.args, 0);
+    var at = -1;
+    for j in 0..b.params.n {
+        let pv = ir::at(b.params, j);
+        if pv == c {
+            at = j;
+        }
+        // Its uses by t's brif.
+        var here = if pv == c {
+            1
+        } else {
+            0
+        };
+        for k in x.calls.first..x.calls.first + x.calls.n {
+            let a = ir::Ir::calls()[k].args;
+            for q in 0..a.n {
+                if ir::at(a, q) == pv {
+                    here += 1;
+                }
+            }
+        }
+        if uses[pv - fr.vbase] != here {
+            return -1;
+        }
+    }
+    return at;
+}
+
+// Block call c of t's brif with t's parameters replaced by args (a run
+// of a call to t): a new block call's id.
+fn subst_call(t: i64, c: i64, args: ir::Run) -> i64 / { ir::Ir } {
+    let ps = ir::Ir::blocks()[t].params;
+    let bc = ir::Ir::calls()[c];
+    var out: i64[>..<] = [];
+    for j in 0..bc.args.n {
+        var v = ir::at(bc.args, j);
+        for q in 0..ps.n {
+            if ir::at(ps, q) == v {
+                v = ir::at(args, q);
+            }
+        }
+        out.push(v);
+    }
+    ir::Ir::calls().push(ir::BlockCall { dest: bc.dest, args: ir::list_of(out) });
+    return ir::Ir::calls().len - 1;
+}
+
+// t's brif's call taken when its condition is k.
+fn taken(t: i64, k: i64) -> i64 / { ir::Ir } {
+    let x = ir::Ir::insts()[ir::Ir::blocks()[t].first];
+    return if k != 0 {
+        x.calls.first
+    } else {
+        x.calls.first + 1
+    };
+}
+
+fn thread_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var uses: i64[>..<] = [];
+    use_counts(f, uses);
+    // Blocks whose terminator this round rewrote: no longer threaded
+    // through, so that each rewrite follows the target as it was.
+    var done: bool[>..<] = [];
+    done.resize(fr.nblocks, false);
+    for k in 0..fr.layout.n {
+        let p = ir::at(fr.layout, k);
+        let i = ir::Ir::blocks()[p].last;
+        let x = ir::Ir::insts()[i];
+        if x.op == ir::Op.Jump {
+            let bc = ir::Ir::calls()[x.calls.first];
+            let t = bc.dest;
+            let j = lone_brif(f, t, uses);
+            if j < 0 || t == p || done[t - fr.bbase] {
+                continue;
+            }
+            done[p - fr.bbase] = true;
+            let a = ir::at(bc.args, j);
+            let kv, isk = const_val(a);
+            if isk {
+                let c = subst_call(t, taken(t, kv), bc.args);
+                ir::Ir::insts()[i].calls = ir::Run { first: c, n: 1 };
+            } else {
+                let tb = ir::Ir::insts()[ir::Ir::blocks()[t].first];
+                // (A test of the validator, Config.break_pass, swaps the targets.)
+                let swap = cfg.break_pass == PASS_THREAD;
+                let c1 = subst_call(t, if swap {
+                    tb.calls.first + 1
+                } else {
+                    tb.calls.first
+                }, bc.args);
+                subst_call(t, if swap {
+                    tb.calls.first
+                } else {
+                    tb.calls.first + 1
+                }, bc.args);
+                let al: i64[1] = [a];
+                ir::Ir::insts()[i].op = ir::Op.Brif;
+                ir::Ir::insts()[i].args = ir::list_of(al);
+                ir::Ir::insts()[i].calls = ir::Run { first: c1, n: 2 };
+            }
+            st.threaded += 1;
+        } else if x.op == ir::Op.Brif {
+            // Copy both calls, then thread the one passing a constant.
+            var cs: i64[2] = [x.calls.first, x.calls.first + 1];
+            var changed = false;
+            for e in 0..2 {
+                let bc = ir::Ir::calls()[cs[e]];
+                let t = bc.dest;
+                let j = lone_brif(f, t, uses);
+                if j < 0 || t == p || done[t - fr.bbase] {
+                    continue;
+                }
+                // T's condition is known on this edge: a constant, or
+                // P's own condition (nonzero on the first edge, 0 on the
+                // second).
+                let a = ir::at(bc.args, j);
+                let kv, isk = const_val(a);
+                if isk || a == ir::at(x.args, 0) {
+                    let k = if isk {
+                        kv
+                    } else {
+                        1 - e
+                    };
+                    cs[e] = subst_call(t, taken(t, k), bc.args);
+                    changed = true;
+                    st.threaded += 1;
+                }
+            }
+            if changed {
+                done[p - fr.bbase] = true;
+                let first = ir::Ir::calls().len;
+                ir::Ir::calls().push(ir::Ir::calls()[cs[0]]);
+                ir::Ir::calls().push(ir::Ir::calls()[cs[1]]);
+                ir::Ir::insts()[i].calls = ir::Run { first: first, n: 2 };
+            }
+        }
+    }
+}
+
+// The validator (per compilation): every instruction as in s but block
+// terminators threading changed, each of which must be what running the
+// old target's lone brif on the old call's arguments gives. Returns how
+// many checks fail.
+fn thread_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !same_layout(f, s) {
+        return 1;
+    }
+    var bad = 0;
+    var now: i64[>..] = [];
+    for p in 0..s.blocks.len {
+        var q = s.bstart[p];
+        var i = ir::Ir::blocks()[s.blocks[p]].first;
+        while i >= 0 && q < s.bstart[p + 1] {
+            if s.insts[q] != i {
+                bad += 1;
+            }
+            let x = ir::Ir::insts()[i];
+            let old = s.recs[q];
+            let term = q + 1 == s.bstart[p + 1];
+            if !term || x.op == old.op && ops_now(f, s, q, now) && same_ops(s, q, now) && same_dests(s, q) {
+                if !term && (x.op != old.op || !ops_now(f, s, q, now) || !same_ops(s, q, now)) {
+                    bad += 1;
+                }
+            } else {
+                bad += threaded_ok(f, s, q);
+            }
+            q += 1;
+            i = x.next;
+        }
+        if i >= 0 || q != s.bstart[p + 1] {
+            bad += 1;
+        }
+    }
+    return bad;
+}
+
+fn same_ops(s: Snap&, q: i64, now: const i64[:]) -> bool {
+    for j in 0..s.ostart[q + 1] - s.ostart[q] {
+        if now[j] != s.ops[s.ostart[q] + j] {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn same_dests(s: Snap&, q: i64) -> bool / { ir::Ir } {
+    let x = ir::Ir::insts()[s.insts[q]];
+    for c in 0..x.calls.n {
+        let bc = ir::Ir::calls()[x.calls.first + c];
+        if bc.dest != s.cdest[s.cstart[q] + c] || bc.args.n != s.cn[s.cstart[q] + c] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Old block call number e of snapshot instruction q: its target's lone
+// brif (from the snapshot) run on its arguments: the taken call's
+// destination (its arguments in out) and -1 when the condition argument
+// is a constant or q's own brif condition (known on edge e), else the
+// call `take` picks and the condition's value. out comes empty.
+// False if the target is no lone brif on a parameter.
+fn run_lone(f: i64, s: Snap&, q: i64, e: i64, take: i64, out: i64[>..<]&) -> i64, i64, bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let cq = s.cstart[q] + e;
+    let t = s.cdest[cq];
+    var a0 = s.ostart[q] + s.recs[q].args.n;
+    for c in s.cstart[q]..cq {
+        a0 += s.cn[c];
+    }
+    let tp = s.pos[t - fr.bbase];
+    if tp < 0 || tp == 0 || s.bstart[tp + 1] - s.bstart[tp] != 1 {
+        return -1, -1, false;
+    }
+    let tk = s.bstart[tp];
+    if s.recs[tk].op != ir::Op.Brif {
+        return -1, -1, false;
+    }
+    let cond = s.ops[s.ostart[tk]];
+    var j = -1;
+    for k in s.pstart[tp]..s.pstart[tp + 1] {
+        if s.params[k] == cond {
+            j = k - s.pstart[tp];
+        }
+    }
+    if j < 0 {
+        return -1, -1, false;
+    }
+    let cv = s.ops[a0 + j];
+    let kv, isk = const_val(fr.vbase + cv);
+    // Decided by a constant, or by q's own brif condition on edge e.
+    let own = s.recs[q].op == ir::Op.Brif && cv == s.ops[s.ostart[q]];
+    var which = take;
+    if isk {
+        which = if kv != 0 {
+            0
+        } else {
+            1
+        };
+    } else if own {
+        which = e;
+    }
+    // The taken call's arguments, the target's parameters substituted.
+    var a1 = s.ostart[tk] + 1;
+    for c in s.cstart[tk]..s.cstart[tk] + which {
+        a1 += s.cn[c];
+    }
+    for k in 0..s.cn[s.cstart[tk] + which] {
+        var v = s.ops[a1 + k];
+        for m in s.pstart[tp]..s.pstart[tp + 1] {
+            if s.params[m] == v {
+                v = s.ops[a0 + m - s.pstart[tp]];
+            }
+        }
+        out.push(v);
+    }
+    let cvo = if isk || own {
+        -1
+    } else {
+        cv
+    };
+    return s.cdest[s.cstart[tk] + which], cvo, true;
+}
+
+// Whether block call c now goes to dest with arguments args (local).
+fn call_is(f: i64, c: i64, dest: i64, args: const i64[:]) -> bool / { ir::Ir } {
+    let bc = ir::Ir::calls()[c];
+    if bc.dest != dest || bc.args.n != args.len {
+        return false;
+    }
+    for k in 0..args.len {
+        if ir::at(bc.args, k) - ir::Ir::funcs()[f].vbase != args[k] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A changed terminator, snapshot instruction q: 0 if threading explains it.
+fn threaded_ok(f: i64, s: Snap&, q: i64) -> i64 / { ir::Ir } {
+    let x = ir::Ir::insts()[s.insts[q]];
+    let old = s.recs[q];
+    if old.op == ir::Op.Jump {
+        var out: i64[>..<] = [];
+        let d0, cv, ok = run_lone(f, s, q, 0, 0, out);
+        if !ok {
+            return 1;
+        }
+        if cv < 0 {
+            return if x.op == ir::Op.Jump && call_is(f, x.calls.first, d0, out) {
+                0
+            } else {
+                1
+            };
+        }
+        if x.op != ir::Op.Brif || ir::at(x.args, 0) - ir::Ir::funcs()[f].vbase != cv || !call_is(f, x.calls.first, d0, out) {
+            return 1;
+        }
+        var out1: i64[>..<] = [];
+        let d1, cv1, ok1 = run_lone(f, s, q, 0, 1, out1);
+        return if ok1 && call_is(f, x.calls.first + 1, d1, out1) {
+            0
+        } else {
+            1
+        };
+    }
+    if old.op != ir::Op.Brif || x.op != ir::Op.Brif || ir::at(x.args, 0) - ir::Ir::funcs()[f].vbase != s.ops[s.ostart[q]] {
+        return 1;
+    }
+    // Each call unchanged, or threaded through a constant.
+    for e in 0..2 {
+        var a0 = s.ostart[q] + 1;
+        for c in s.cstart[q]..s.cstart[q] + e {
+            a0 += s.cn[c];
+        }
+        var same: i64[>..<] = [];
+        for k in 0..s.cn[s.cstart[q] + e] {
+            same.push(s.ops[a0 + k]);
+        }
+        if call_is(f, x.calls.first + e, s.cdest[s.cstart[q] + e], same) {
+            continue;
+        }
+        var out: i64[>..<] = [];
+        let d, cv, ok = run_lone(f, s, q, e, 0, out);
+        if !ok || cv >= 0 || !call_is(f, x.calls.first + e, d, out) {
+            return 1;
+        }
+    }
+    return 0;
+}

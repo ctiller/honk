@@ -1,0 +1,223 @@
+// Rematerialization (Validated). A constant or address (iconst,
+// func_addr, data_addr) used in a block other than its own gets a copy
+// in that block, just before the first instruction there that uses it,
+// and that block's uses take the copy. What a cold path passes to its
+// failure call is then made on that path, instead of being kept in a
+// register (or its spill slot) across the hot one; selection folds the
+// copies a use takes as an immediate. remat_check validates it: no old
+// instruction moved, went or changed, the new ones are such
+// instructions, and every operand that changed is a new copy, in its
+// user's block, of what it was.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.edit;
+import .util;
+import .vsnap;
+import .vpass;
+
+fn remat_op(op: ir::Op) -> bool {
+    return op == ir::Op.Iconst || op == ir::Op.FuncAddr || op == ir::Op.DataAddr;
+}
+
+// The constant or address v is, in another block than b: its defining
+// instruction, else -1.
+fn remat_def(v: i64, b: i64) -> i64 / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    if d.def != ir::Def.Result {
+        return -1;
+    }
+    let x = ir::Ir::insts()[d.at];
+    return if remat_op(x.op) && x.blk != b {
+        d.at
+    } else {
+        -1
+    };
+}
+
+// Whether instruction i uses a value remat_def finds, in block b.
+fn wants_remat(i: i64, b: i64) -> bool / { ir::Ir } {
+    let x = ir::Ir::insts()[i];
+    for j in 0..x.args.n {
+        if remat_def(ir::at(x.args, j), b) >= 0 {
+            return true;
+        }
+    }
+    for c in x.calls.first..x.calls.first + x.calls.n {
+        let a = ir::Ir::calls()[c].args;
+        for j in 0..a.n {
+            if remat_def(ir::at(a, j), b) >= 0 {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn remat_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var any = false;
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 && !any {
+            any = wants_remat(i, b);
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    if !any {
+        return;
+    }
+    ir::reopen_body(f);
+    // Per block, the copies made there: (old value, copy) pairs.
+    var olds: i64[>..<] = [];
+    var news: i64[>..<] = [];
+    for k in 0..ir::Ir::funcs()[f].layout.n {
+        let b = ir::at(ir::Ir::funcs()[f].layout, k);
+        olds.clear();
+        news.clear();
+        var prev = -1;
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            for j in 0..x.args.n {
+                let p = x.args.first + j;
+                ir::Ir::lists()[p] = copy_in(b, i, prev, ir::Ir::lists()[p], cfg, st, olds, news);
+            }
+            for c in x.calls.first..x.calls.first + x.calls.n {
+                let a = ir::Ir::calls()[c].args;
+                for j in 0..a.n {
+                    let p = a.first + j;
+                    ir::Ir::lists()[p] = copy_in(b, i, prev, ir::Ir::lists()[p], cfg, st, olds, news);
+                }
+            }
+            prev = i;
+            i = x.next;
+        }
+    }
+    ir::close_reopened();
+}
+
+// Instruction i's predecessor in its block now: prev (an instruction
+// before it, -1 for the block's start) or one of the copies after prev.
+fn before(i: i64, prev: i64) -> i64 / { ir::Ir } {
+    var p = prev;
+    var y = if p < 0 {
+        ir::Ir::blocks()[ir::Ir::insts()[i].blk].first
+    } else {
+        ir::Ir::insts()[p].next
+    };
+    while y != i {
+        p = y;
+        y = ir::Ir::insts()[y].next;
+    }
+    return p;
+}
+
+// The value instruction i in block b uses for v: v, or its copy in b
+// (made just before i, after prev, the first time).
+fn copy_in(b: i64, i: i64, prev: i64, v: i64, cfg: Config, st: Stats&, olds: i64[>..<]&, news: i64[>..<]&) -> i64 / { ir::Ir } {
+    let d = remat_def(v, b);
+    if d < 0 {
+        return v;
+    }
+    for k in 0..olds.len {
+        if olds[k] == v {
+            return news[k];
+        }
+    }
+    let x = ir::Ir::insts()[d];
+    let term = ir::Ir::blocks()[b].last;
+    ir::switch_to(b);
+    // (A test of the validator, Config.break_pass, copies a constant wrong.)
+    let wrong = if cfg.break_pass == PASS_REMAT {
+        1
+    } else {
+        0
+    };
+    let nv = match x.op {
+        Iconst => ir::iconst(x.ty, x.imm + wrong),
+        FuncAddr => ir::func_addr(x.ref),
+        _ => ir::data_addr(x.ref, x.imm + wrong),
+    };
+    // The copy, appended after the terminator, goes in before i.
+    let ni = ir::Ir::values()[nv].at;
+    ir::Ir::blocks()[b].last = term;
+    ir::Ir::insts()[term].next = -1;
+    let p = before(i, prev);
+    ir::Ir::insts()[ni].next = i;
+    if p < 0 {
+        ir::Ir::blocks()[b].first = ni;
+    } else {
+        ir::Ir::insts()[p].next = ni;
+    }
+    olds.push(v);
+    news.push(nv);
+    st.remat += 1;
+    return nv;
+}
+
+// The validator (per compilation): 0 if function f is s with copies of
+// constants and addresses added before their users, else how many checks
+// fail.
+fn remat_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !same_layout(f, s) {
+        return 1;
+    }
+    var bad = 0;
+    for p in 0..s.blocks.len {
+        if !same_params(f, s, p) {
+            bad += 1;
+        }
+        // The old instructions in order, the new ones copies.
+        var q = s.bstart[p];
+        var i = ir::Ir::blocks()[s.blocks[p]].first;
+        while i >= 0 {
+            let k = hm_get(s.hkeys, s.hvals, i);
+            let x = ir::Ir::insts()[i];
+            if k < 0 {
+                if !remat_op(x.op) || x.args.n != 0 || x.results.n != 1 || x.facts >= 0 || ir::at(x.results, 0) - fr.vbase < s.nvals {
+                    bad += 1;
+                }
+            } else if q >= s.bstart[p + 1] || s.insts[q] != i || x.op != s.recs[k].op || x.imm != s.recs[k].imm || x.ref != s.recs[k].ref {
+                bad += 1;
+            } else {
+                q += 1;
+            }
+            i = x.next;
+        }
+        if q != s.bstart[p + 1] {
+            bad += 1;
+        }
+    }
+    var now: i64[>..] = [];
+    for k in 0..s.insts.len {
+        if !ops_now(f, s, k, now) {
+            bad += 1;
+            continue;
+        }
+        let blk = ir::Ir::insts()[s.insts[k]].blk;
+        for j in 0..s.ostart[k + 1] - s.ostart[k] {
+            let o = s.ops[s.ostart[k] + j];
+            let n = now[j];
+            if n == o {
+                continue;
+            }
+            let dn = ir::Ir::values()[fr.vbase + n];
+            let dold = ir::Ir::values()[fr.vbase + o];
+            if n < s.nvals || dn.def != ir::Def.Result || dold.def != ir::Def.Result {
+                bad += 1;
+                continue;
+            }
+            let a = ir::Ir::insts()[dn.at];
+            let b = ir::Ir::insts()[dold.at];
+            if a.blk != blk || a.op != b.op || a.ty != b.ty || a.imm != b.imm || a.ref != b.ref || !remat_op(b.op) || b.args.n != 0 {
+                bad += 1;
+            }
+        }
+    }
+    return bad;
+}

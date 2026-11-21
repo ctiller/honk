@@ -14,6 +14,7 @@ import demand.be_x64_isel;
 import be.ir.ir;
 import .x64_regs;
 import .isel;
+import .isel_fold;
 import be.ra.ra;
 
 // A pool entry of the two words (an existing equal one is reused).
@@ -127,9 +128,24 @@ fn lower_inst(vc: VCode&, rf: ra::Func&, vb: i64, i: i64) / { ir::Ir } {
         Bor,
         Bxor,
         Imul => {
-            if folded(i, 1) {
-                normal(vc, rf, MInst { op: MOp.AluImm, iop: n.op, ty: t, imm: const_of(ir::arg(i, 1)) });
-                ra::use_reg(rf, a0(vc, rf, i));
+            let k = imm_arg(i);
+            if k >= 0 {
+                let c = const_of(ir::arg(i, k));
+                let x = vr(vc, rf, ir::arg(i, 1 - k));
+                let sh = if n.op == ir::Op.Imul {
+                    pow2(c)
+                } else {
+                    0
+                };
+                if sh > 0 {
+                    // A multiply by 2^sh is a shift.
+                    normal(vc, rf, MInst { op: MOp.ShiftImm, iop: ir::Op.Ishl, ty: t, imm: sh });
+                    ra::use_reg(rf, x);
+                    ra::def_reuse(rf, r0(vc, rf, i), 0);
+                    return;
+                }
+                normal(vc, rf, MInst { op: MOp.AluImm, iop: n.op, ty: t, imm: c });
+                ra::use_reg(rf, x);
                 if n.op == ir::Op.Imul {
                     ra::def_reg(rf, r0(vc, rf, i));
                 } else {
@@ -158,10 +174,26 @@ fn lower_inst(vc: VCode&, rf: ra::Func&, vb: i64, i: i64) / { ir::Ir } {
         Udiv,
         Srem,
         Urem => {
+            if lower_div_const(vc, rf, i) {
+                return;
+            }
             let hi = ra::new_vreg(rf, ra::Class.Int);
             normal(vc, rf, MInst { op: MOp.DivHi });
             ra::def_fixed(rf, hi, rg(RDX));
-            normal(vc, rf, MInst { op: MOp.Div, iop: n.op, ty: t });
+            // A constant divisor other than 0 and -1 needs neither check.
+            let dv = ir::arg(i, 1);
+            let known = def_op(dv, ir::Op.Iconst) && const_of(dv) != 0 && const_of(dv) != -1;
+            normal(vc, rf, MInst {
+                op: MOp.Div,
+                iop: n.op,
+                ty: t,
+                has_imm: known,
+                imm: if known {
+                    const_of(dv)
+                } else {
+                    0
+                }
+            });
             ra::use_fixed(rf, a0(vc, rf, i), rg(RAX));
             ra::use_fixed(rf, hi, rg(RDX));
             ra::use_reg(rf, a1(vc, rf, i));
@@ -223,7 +255,15 @@ fn lower_inst(vc: VCode&, rf: ra::Func&, vb: i64, i: i64) / { ir::Ir } {
         },
         Select => lower_select(vc, rf, i),
         Uextend,
-        Sextend => unary_def(vc, rf, i, MInst { op: MOp.Ext, ty: n.ty, from: t, signed: n.op == ir::Op.Sextend }),
+        Sextend => {
+            let d = ext_load(vc, i);
+            if d >= 0 {
+                // The load right before, extending as it reads.
+                lower_mem(vc, rf, d, i, n.ty, n.op == ir::Op.Sextend);
+            } else {
+                unary_def(vc, rf, i, MInst { op: MOp.Ext, ty: n.ty, from: t, signed: n.op == ir::Op.Sextend });
+            }
+        },
         Ireduce => {
             ins(vc, rf, ra::InsnKind.Move, MInst { op: MOp.Move });
             ra::use_reg(rf, a0(vc, rf, i));
@@ -284,7 +324,7 @@ fn lower_inst(vc: VCode&, rf: ra::Func&, vb: i64, i: i64) / { ir::Ir } {
         Trunc,
         Nearest => unary_def(vc, rf, i, MInst { op: MOp.FUnary, iop: n.op, ty: t }),
         Load,
-        Store => lower_mem(vc, rf, i),
+        Store => lower_mem(vc, rf, i, i, n.ty, n.signed),
         StackAddr => {
             let fr = ir::Ir::funcs()[vc.func];
             normal(vc, rf, MInst { op: MOp.StackAddr, imm: n.imm, aux: n.ref - fr.sbase });
@@ -304,21 +344,58 @@ fn lower_inst(vc: VCode&, rf: ra::Func&, vb: i64, i: i64) / { ir::Ir } {
     }
 }
 
+// An overflow operation; its flag in a register unless the brif right
+// after it reads the flags (flag_br; MInst aux 1).
 fn lower_overflow(vc: VCode&, rf: ra::Func&, i: i64) / { ir::Ir } {
     let n = ir::Ir::insts()[i];
     let t = ir::ty_of(ir::arg(i, 0));
-    let flag = vreg_of(vc, rf, ir::res(i, 1));
+    let br = vc.flag_br[i - vc.ibase];
+    let aux = if br {
+        1
+    } else {
+        -1
+    };
     if n.op == ir::Op.UmulOverflow && t == be::Ty.I64 {
-        normal(vc, rf, MInst { op: MOp.UmulOvf64, iop: n.op, ty: t });
+        normal(vc, rf, MInst { op: MOp.UmulOvf64, iop: n.op, ty: t, aux: aux });
         ra::use_fixed(rf, a0(vc, rf, i), rg(RAX));
         ra::use_reg(rf, a1(vc, rf, i));
         ra::def_fixed(rf, r0(vc, rf, i), rg(RAX));
         ra::def_fixed(rf, dead(rf, ra::Class.Int), rg(RDX));
-        ra::def_reg(rf, flag);
+        if !br {
+            ra::def_reg(rf, vreg_of(vc, rf, ir::res(i, 1)));
+        }
         return;
     }
-    binary(vc, rf, i, MInst { op: MOp.Ovf, iop: n.op, ty: t });
-    ra::def_reg(rf, flag);
+    let k = imm_arg(i);
+    if k >= 0 {
+        normal(vc, rf, MInst { op: MOp.Ovf, iop: n.op, ty: t, has_imm: true, imm: const_of(ir::arg(i, k)), aux: aux });
+        ra::use_reg(rf, vr(vc, rf, ir::arg(i, 1 - k)));
+        ra::def_reuse(rf, r0(vc, rf, i), 0);
+    } else {
+        binary(vc, rf, i, MInst { op: MOp.Ovf, iop: n.op, ty: t, aux: aux });
+    }
+    if !br {
+        ra::def_reg(rf, vreg_of(vc, rf, ir::res(i, 1)));
+    }
+}
+
+// sdiv, udiv, srem, urem by a constant power of two 2^k (1 <= k <= 30):
+// unsigned ones as a shift or a mask, signed ones (I32, I64) as DivPow2.
+// False (nothing lowered) for any other divisor.
+fn lower_div_const(vc: VCode&, rf: ra::Func&, i: i64) -> bool / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let t = ir::ty_of(ir::arg(i, 0));
+    let k = div_pow2(i);
+    if k == 0 {
+        return false;
+    }
+    let m = match n.op {
+        Udiv => MInst { op: MOp.ShiftImm, iop: ir::Op.Ushr, ty: t, imm: k },
+        Urem => MInst { op: MOp.AluImm, iop: ir::Op.Band, ty: t, imm: (1 << k) - 1 },
+        _ => MInst { op: MOp.DivPow2, iop: n.op, ty: t, imm: k },
+    };
+    unary_reuse(vc, rf, i, m);
+    return true;
 }
 
 // Shifts take their amount modulo the width; x86 masks the count to 5 or 6
@@ -389,7 +466,8 @@ fn lower_select(vc: VCode&, rf: ra::Func&, i: i64) / { ir::Ir } {
 
 // Loads and stores: [addr + offset], or [rbp + slot + offset] when the
 // address is a stack slot's.
-fn lower_mem(vc: VCode&, rf: ra::Func&, i: i64) / { ir::Ir } {
+// A load's result is instruction ri's, of type ty, extended (signed) to it.
+fn lower_mem(vc: VCode&, rf: ra::Func&, i: i64, ri: i64, ty: be::Ty, signed: bool) / { ir::Ir } {
     let n = ir::Ir::insts()[i];
     let ak = if n.op == ir::Op.Load {
         0
@@ -397,7 +475,12 @@ fn lower_mem(vc: VCode&, rf: ra::Func&, i: i64) / { ir::Ir } {
         1
     };
     let addr = ir::arg(i, ak);
-    var m = MInst { op: MOp.Load, ty: n.ty, from: size_ty(n.size), signed: n.signed, imm: n.imm };
+    var m = MInst { op: MOp.Load, ty: ty, from: size_ty(n.size), signed: signed, imm: n.imm };
+    let am = amode(vc, i);
+    if am.add >= 0 {
+        m.imm = am.disp;
+        m.scale = am.scale;
+    }
     if folded(i, ak) {
         let sa = ir::Ir::insts()[def_inst(addr)];
         m.aux = sa.ref - ir::Ir::funcs()[vc.func].sbase;
@@ -409,9 +492,9 @@ fn lower_mem(vc: VCode&, rf: ra::Func&, i: i64) / { ir::Ir } {
     if n.op == ir::Op.Load {
         normal(vc, rf, m);
         if m.aux < 0 {
-            ra::use_reg(rf, vr(vc, rf, addr));
+            mem_uses(vc, rf, am);
         }
-        ra::def_reg(rf, r0(vc, rf, i));
+        ra::def_reg(rf, r0(vc, rf, ri));
         return;
     }
     let v = ir::arg(i, 0);
@@ -425,6 +508,14 @@ fn lower_mem(vc: VCode&, rf: ra::Func&, i: i64) / { ir::Ir } {
         ra::use_reg(rf, vr(vc, rf, v));
     }
     if m.aux < 0 {
-        ra::use_reg(rf, vr(vc, rf, addr));
+        mem_uses(vc, rf, am);
+    }
+}
+
+// A memory operand's register uses: its base, then its index if any.
+fn mem_uses(vc: VCode&, rf: ra::Func&, am: Amode) / { ir::Ir } {
+    ra::use_reg(rf, vr(vc, rf, am.base));
+    if am.index >= 0 {
+        ra::use_reg(rf, vr(vc, rf, am.index));
     }
 }

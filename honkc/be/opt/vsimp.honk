@@ -36,8 +36,11 @@ fn snap_const(s: Snap&, defk: const i64[:], v: i64) -> i64, bool / { ir::Ir } {
 }
 
 // What old instruction k equals under the equalities m: a value (old
-// local) or -1, else a constant (second, when the third is true).
-fn old_identity(f: i64, s: Snap&, defk: const i64[:], m: const i64[:], k: i64) -> i64, i64, bool / { ir::Ir } {
+// local) or -1, else a constant (second, when the third is true). With
+// fold, an operation of two constants is first evaluated (an instruction
+// simplify made a constant); without, it is not (one simplify removed
+// as a copy before its operands were known constants).
+fn old_identity(f: i64, s: Snap&, defk: const i64[:], m: const i64[:], k: i64, fold: bool) -> i64, i64, bool / { ir::Ir } {
     let x = s.recs[k];
     let n = x.args.n;
     if s.rstart[k + 1] - s.rstart[k] != 1 || n == 0 || n > 2 {
@@ -74,6 +77,12 @@ fn old_identity(f: i64, s: Snap&, defk: const i64[:], m: const i64[:], k: i64) -
     let b = claimed(m, s.ops[s.ostart[k] + 1]);
     let kb, cb = snap_const(s, defk, b);
     let bits = ty_bits(x.ty);
+    if fold && ca && cb {
+        let r, ok = eval_consts(op, ka, kb, bits);
+        if ok {
+            return -1, r, true;
+        }
+    }
     if op == ir::Op.Iadd || op == ir::Op.Bor || op == ir::Op.Bxor {
         if cb && kb == 0 {
             return a, 0, false;
@@ -104,8 +113,64 @@ fn old_identity(f: i64, s: Snap&, defk: const i64[:], m: const i64[:], k: i64) -
         if cb && kb % bits == 0 {
             return a, 0, false;
         }
+    } else if op == ir::Op.Icmp && x.cc == ir::Cond.Ne && cb && kb == 0 && a < defk.len && defk[a] >= 0 {
+        // icmp ne c, 0 is c when c is a comparison's result (0 or 1).
+        let dop = s.recs[defk[a]].op;
+        if dop == ir::Op.Icmp || dop == ir::Op.Fcmp {
+            return a, 0, false;
+        }
     }
     return -1, 0, false;
+}
+
+// What op computes from int constants a and b of a `bits`-bit type
+// (each its iconst immediate, sign-extended), as that type's iconst
+// immediate; false for an op not evaluated here. Bit by bit through
+// unsigned arithmetic modulo 2^64, then cut to the width.
+fn eval_consts(op: ir::Op, a: i64, b: i64, bits: i64) -> i64, bool {
+    let mask: u64 = if bits >= 64 {
+        0xffffffffffffffff
+    } else {
+        ((1 as u64) << (bits as! u64)) - 1
+    };
+    let x = (a as! u64) & mask;
+    let y = (b as! u64) & mask;
+    let n = ((b as! u64) % (bits as! u64)) as! i64;
+    var r: u64 = 0;
+    if op == ir::Op.Iadd {
+        r = x + y;
+    } else if op == ir::Op.Isub {
+        r = x - y;
+    } else if op == ir::Op.Imul {
+        r = x * y;
+    } else if op == ir::Op.Band {
+        r = x & y;
+    } else if op == ir::Op.Bor {
+        r = x | y;
+    } else if op == ir::Op.Bxor {
+        r = x ^ y;
+    } else if op == ir::Op.Ishl {
+        r = x << (n as! u64);
+    } else if op == ir::Op.Ushr {
+        r = x >> (n as! u64);
+    } else if op == ir::Op.Sshr {
+        // Shift in copies of bit bits - 1.
+        r = x >> (n as! u64);
+        let neg = (x >> ((bits - 1) as! u64)) & 1 == 1;
+        if neg && n > 0 {
+            r = r | (mask ^ (mask >> (n as! u64)));
+        }
+    } else {
+        return 0, false;
+    }
+    r = r & mask;
+    // Back to the iconst form: sign-extended from the width.
+    let top = bits < 64 && (r >> ((bits - 1) as! u64)) & 1 == 1;
+    return if top {
+        (r | (0xffffffffffffffff ^ mask)) as! i64
+    } else {
+        r as! i64
+    }, true;
 }
 
 // Whether operand now (local) is what old operand o stands for under m.
@@ -190,12 +255,14 @@ fn simp_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
     var cstart: i64[>..<] = [];
     var citems: i64[>..<] = [];
     bucket_runs(cdp, s.blocks.len, cstart, citems);
-    // The equalities, in rounds while one is found.
+    // The equalities, in rounds while one is found (each round finds at
+    // least one more, so there are at most as many as removed values; a
+    // chain ordered against the layout takes a round per link).
     var m: i64[>..<] = [];
     m.resize(s.nvals, -1);
     var found = true;
     var rounds = 0;
-    while found && rounds < 8 {
+    while found && rounds <= gonei.len + gonep.len {
         found = false;
         rounds += 1;
         for g in 0..gonep.len {
@@ -229,7 +296,7 @@ fn simp_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
             if m[r] >= 0 {
                 continue;
             }
-            let v, kc, isk = old_identity(f, s, defk, m, k);
+            let v, kc, isk = old_identity(f, s, defk, m, k, false);
             if v >= 0 && claimed(m, v) != r {
                 m[r] = v;
                 found = true;
@@ -238,7 +305,7 @@ fn simp_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
     }
     for k in consts {
         let x = ir::Ir::insts()[s.insts[k]];
-        let v, kc, isk = old_identity(f, s, defk, m, k);
+        let v, kc, isk = old_identity(f, s, defk, m, k, true);
         if !isk || x.op != ir::Op.Iconst || x.imm != kc || x.args.n != 0 {
             bad += 1;
         }
