@@ -174,6 +174,15 @@ fn branch(c: Code&, k: FixKind, cond: Cond, l: i64) {
     put16(c, 0);
 }
 
+// Pads with nops, once finish lays the code out, to the next multiple of
+// a (a power of two): a loop's first instruction there is fetched in as
+// few blocks as can be.
+fn align_to(c: Code&, a: i64) {
+    let l = new_label(c);
+    bind(c, l);
+    c.fixups.push(Fixup { kind: FixKind.Align, at: c.bytes.len, end: 0, label: l, addend: a, cond: Cond.O, near: false });
+}
+
 fn jmp(c: Code&, l: i64) {
     branch(c, FixKind.Jmp, Cond.O, l);
 }
@@ -205,16 +214,68 @@ fn call_sym(c: Code&, sym: i64) {
     put32(c, 0);
 }
 
-// The bytes a relaxable fixup grows by when widened: jmp 2 -> 5, jcc 2 -> 6.
+// The bytes a relaxable fixup grows by when widened: jmp 2 -> 5, jcc 2
+// -> 6; an alignment, its padding.
 fn growth(f: Fixup) -> i64 {
+    if f.kind == FixKind.Align {
+        return f.end;
+    }
     if !f.near {
         return 0;
     }
     return match f.kind {
         Jmp => 3,
         Jcc => 4,
-        Field => 0,
+        _ => 0,
     };
+}
+
+// The bytes a fixup's own instruction occupies before relayout: 2 for a
+// relaxable branch, none for an alignment (its padding goes in at `at`).
+fn width(f: Fixup) -> i64 {
+    return if f.kind == FixKind.Align {
+        0
+    } else {
+        2
+    };
+}
+
+// Whether fixup f's growth moves what starts at offset p: it starts
+// before p, or is an alignment at p.
+fn before(f: Fixup, p: i64) -> bool {
+    return f.at < p || (f.at == p && f.kind == FixKind.Align);
+}
+
+// The multi-byte nops (SDM vol. 2B, NOP), 1 to 9 bytes, back to back.
+let NOP_SEQ: u8[45] = [
+    0x90,
+    0x66, 0x90,
+    0x0f, 0x1f, 0x00,
+    0x0f, 0x1f, 0x40, 0x00,
+    0x0f, 0x1f, 0x44, 0x00, 0x00,
+    0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00,
+    0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00,
+    0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+// Overwrites the n bytes at `at` with nops, 9 bytes at most each.
+fn nops_at(c: Code&, at: i64, n: i64) {
+    var p = at;
+    var left = n;
+    while left > 0 {
+        let k = if left > 9 {
+            9
+        } else {
+            left
+        };
+        let s = k * (k - 1) / 2;
+        for j in 0..k {
+            c.bytes[p + j] = NOP_SEQ[s + j];
+        }
+        p += k;
+        left -= k;
+    }
 }
 
 // How far an offset p (before relayout) moves: the growth of the widened
@@ -225,7 +286,7 @@ fn moved(c: const Code&, f0: i64, grown: const i64[:], p: i64) -> i64 {
     var hi = c.fixups.len;
     while lo < hi {
         let mid = (lo + hi) / 2;
-        if c.fixups[mid].at < p {
+        if before(c.fixups[mid], p) {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -246,17 +307,23 @@ fn finish(c: Code&) -> i64 {
     for i in 0..n + 1 {
         grown.push(0);
     }
-    // Widen until every short branch reaches: growth only lengthens
-    // distances, so this ends after at most n rounds.
+    // Widen until every short branch reaches, each round padding each
+    // alignment for where the round lays it: branches only widen, so this
+    // ends after at most n + 1 rounds.
     var changed = true;
     while changed {
         changed = false;
         for i in 0..n {
+            let f = c.fixups[f0 + i];
+            if f.kind == FixKind.Align {
+                let a = f.addend;
+                c.fixups[f0 + i].end = (a - (f.at + grown[i]) % a) % a;
+            }
             grown[i + 1] = grown[i] + growth(c.fixups[f0 + i]);
         }
         for i in 0..n {
             let f = c.fixups[f0 + i];
-            if f.kind == FixKind.Field || f.near {
+            if f.kind == FixKind.Field || f.kind == FixKind.Align || f.near {
                 continue;
             }
             let target = c.labels[f.label] + moved(c, f0, grown, c.labels[f.label]);
@@ -282,6 +349,7 @@ fn finish(c: Code&) -> i64 {
                     c.bytes[f.at + 1] = ((target - (f.at + 2)) & 0xff) as! u8;
                 }
             },
+            Align => nops_at(c, f.at, f.end),
             Jcc => {
                 if f.near {
                     c.bytes[f.at] = 0x0f;
@@ -318,14 +386,15 @@ fn relayout(c: Code&, f0: i64, grown: const i64[:]) {
         if growth(f) == 0 {
             continue;
         }
-        // [f.at + 2, end) moves by the growth of fixups[f0..f0 + i + 1].
+        // [f.at + width, end) moves by the growth of fixups[f0..f0 + i + 1].
         let by = grown[i + 1];
+        let w = width(f);
         var p = end;
-        while p > f.at + 2 {
+        while p > f.at + w {
             p--;
             c.bytes[p + by] = c.bytes[p];
         }
-        end = f.at + 2;
+        end = f.at + w;
     }
     for l in 0..c.labels.len {
         if c.labels[l] >= 0 {
