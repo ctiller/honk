@@ -307,7 +307,7 @@ impl<'a> Split<'a> {
         } else {
             let p = self.find_out(s, fl, b'(');
             let mut q = fl;
-            for c in [b'=', b'[', b';'] {
+            for &c in b"=[;" {
                 if let Some(x) = self.find_out(s, fl, c) {
                     q = q.min(x);
                 }
