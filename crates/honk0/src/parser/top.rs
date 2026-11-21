@@ -445,7 +445,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         } else {
             Vec::new()
         };
-        let generics = self.with_enclosing_generics(first_type, &outer, generics, line);
+        let generics = self.with_enclosing_generics(first_type, &outer, generics, line, true);
         self.bind_generic_names(first_type, &generics);
 
         let qname = Ast::qualified_name(&ns, &name);
@@ -557,7 +557,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         } else {
             Vec::new()
         };
-        let generics = self.with_enclosing_generics(first_type, &outer, generics, line);
+        let generics = self.with_enclosing_generics(first_type, &outer, generics, line, true);
         self.bind_generic_names(first_type, &generics);
 
         let enum_id = self.ast.enums.len();
@@ -614,7 +614,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         } else {
             Vec::new()
         };
-        let generics = self.with_enclosing_generics(first_type, &outer, generics, line);
+        let generics = self.with_enclosing_generics(first_type, &outer, generics, line, false);
         self.bind_generic_names(first_type, &generics);
 
         let alias_id = self.ast.aliases.len();

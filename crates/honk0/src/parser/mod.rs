@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::ast::{Ast, Field, GenericParam, Import, NodeId, NodeKind, Param, SStruct, TypeId};
+use crate::ast::{Ast, Field, GenericParam, Import, NodeId, NodeKind, Param, SStruct};
 use crate::diag::Line;
 use crate::lexer::Lexer;
 use crate::token::TType;
@@ -26,6 +26,8 @@ pub struct Parser<'a, 'b> {
     pub file_ns: String,
     pub current_ns: String,
     pub current_generics: Vec<String>,
+    /// By `current_generics` position: a capability bound (effects §3.7).
+    pub current_generic_capability: Vec<bool>,
     /// The `const for` binders around the parse position (§6.5).
     pub binders: Vec<String>,
     pub cur_fn: Option<usize>,
@@ -75,6 +77,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             file_ns: String::new(),
             current_ns: String::new(),
             current_generics: Vec::new(),
+            current_generic_capability: Vec::new(),
             binders: Vec::new(),
             cur_fn: None,
             fn_depth: 0,
@@ -229,32 +232,36 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
     }
 
-    /// A block-local declaration's own type parameters, then those of the
-    /// enclosing functions (`outer`, the names around it) that its types
-    /// from `first_type` on name: it is generic over them too, each bound
-    /// as the enclosing instance binds it (language §3.2).
+    /// A block-local declaration's own type parameters, then the enclosing
+    /// functions' (`outer`): for a struct or enum (`all`) every type and
+    /// static-function one (its identity, §3.2), else those its types from
+    /// `first_type` on name. Each is bound as the enclosing instance binds it.
     pub fn with_enclosing_generics(
         &self,
         first_type: usize,
         outer: &[String],
         mut generics: Vec<GenericParam>,
         line: Line,
+        all: bool,
     ) -> Vec<GenericParam> {
-        for g in outer {
+        for (k, g) in outer.iter().enumerate() {
             if generics.iter().any(|p| &p.name == g) {
                 continue;
             }
-            let named = (first_type..self.ast.types.len()).any(|i| {
-                matches!(&self.ast.types[i].kind,
+            let capability = self.current_generic_capability.get(k) == Some(&true);
+            let named = (all && !capability)
+                || (first_type..self.ast.types.len()).any(|i| {
+                    matches!(&self.ast.types[i].kind,
                     crate::ast::TypeKind::Unresolved { name, .. }
                     | crate::ast::TypeKind::Generic { name, .. } if name == g)
-            });
+                });
             if named {
                 generics.push(GenericParam {
                     name: g.clone(),
                     bound: None,
                     default: None,
                     braced: false,
+                    captured: true,
                     line,
                 });
             }
@@ -425,6 +432,10 @@ impl<'a, 'b> Parser<'a, 'b> {
                 }
                 None
             };
+            self.current_generic_capability
+                .truncate(self.current_generics.len());
+            self.current_generic_capability
+                .push(bound.is_some() && !braced);
             self.current_generics.push(name.clone());
             if braced {
                 self.expect(TType::RCurly);
@@ -434,6 +445,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 bound,
                 default,
                 braced,
+                captured: false,
                 line: l,
             });
             if self.lex.token == TType::Comma {
@@ -444,31 +456,6 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
         self.expect_closing_angle();
         params
-    }
-
-    pub fn parse_tyargs(&mut self) -> Vec<TypeId> {
-        if self.lex.token != TType::Lt {
-            return Vec::new();
-        }
-        self.advance();
-        let mut args = Vec::new();
-        while self.lex.token != TType::Gt
-            && self.lex.token != TType::Shr
-            && self.lex.token != TType::Eof
-        {
-            let pos_before = self.lex.tok_pos;
-            args.push(self.parse_type(false));
-            if self.lex.token == TType::Comma {
-                self.advance();
-            } else {
-                break;
-            }
-            if self.lex.tok_pos == pos_before {
-                break;
-            }
-        }
-        self.expect_closing_angle();
-        args
     }
 
     pub fn parse_params(&mut self) -> Vec<Param> {

@@ -13,18 +13,21 @@ use std::collections::HashSet;
 use crate::ast::*;
 use crate::clone::{children, clone_tree};
 
-/// The defaults of non-generic top-level functions that can reach their own
-/// parameter again through calls omitting arguments (by name, every overload),
-/// each with its function, recorded in `surface.default_thunks`.
+/// The defaults of top-level functions that can reach their own parameter
+/// again through calls omitting arguments (by name, every overload), each
+/// with its function, recorded in `surface.default_thunks`. A generic
+/// function's is generic over its type parameters, which a call omitting
+/// the argument binds (§7.1).
 pub fn add(ast: &mut Ast) {
     let n = ast.functions.len();
     for f in 0..n {
         let sf = &ast.functions[f];
-        if sf.is_nested || sf.is_generic() || sf.is_extern || sf.broken_sig {
+        if sf.is_nested || sf.is_extern || sf.broken_sig || sf.generics.iter().any(|g| g.braced) {
             continue;
         }
         for i in 0..sf.params.len() {
-            if ast.functions[f].params[i].default_val.is_some() && reaches_itself(ast, f, i) {
+            let p = &ast.functions[f].params[i];
+            if p.default_val.is_some() && p.ty.is_some() && reaches_itself(ast, f, i) {
                 thunk(ast, f, i);
             }
         }
@@ -70,7 +73,8 @@ fn omitting_calls(ast: &Ast, n: NodeId, out: &mut Vec<(FnId, usize)>) {
     children(ast, n, |c| omitting_calls(ast, c, out));
 }
 
-/// `fn f#default<i>() -> T { <default> }` beside `f`, recursive by nature.
+/// `fn f#default<i><G...>() -> T { <default> }` beside `f` (with `f`'s type
+/// parameters `G`), recursive by nature.
 fn thunk(ast: &mut Ast, f: FnId, i: usize) {
     let sf = ast.functions[f].clone();
     let p = &sf.params[i];

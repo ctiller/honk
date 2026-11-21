@@ -32,6 +32,12 @@ pub struct TypeIndex {
     pub at: Line,
 }
 
+/// The namespace of a `Generic` that stands for a static-function argument
+/// in a block-local struct or enum's type arguments (language §3.2): it is
+/// bound, not a type variable, and equal only to one naming the same
+/// function.
+pub const FN_IDENTITY_NS: &str = "<fn>";
+
 #[derive(Debug, Clone)]
 pub enum TypeKind {
     Unresolved {

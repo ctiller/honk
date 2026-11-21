@@ -392,8 +392,9 @@ impl<'a> TypeCheck<'a> {
     /// (§7.1). Run after the calls, so a call leaving a parameter out reports
     /// its default there first. A default that calls or constructs is held to
     /// its parameter's type alone here: what it calls may need a call's
-    /// context (a capability member, a handler), so its other errors are
-    /// the calls'.
+    /// context (a handler), so its other errors are the calls'. A capability
+    /// member it calls is typed by its declaration; its effects are the
+    /// omitting calls' (§7.1).
     /// The unreached functions' checks end before it, so no `return … from`
     /// is taken as foreign any more.
     pub fn check_decl_defaults(&mut self) {
@@ -434,6 +435,7 @@ impl<'a> TypeCheck<'a> {
         let d = crate::clone::clone_node(self.ast, def, &mut None);
         let call_free = self.call_free(def);
         self.in_param_default(d, &mi, env, i, |tc| {
+            tc.frames.last_mut().unwrap().decldefault = true;
             let mut v = Val::default();
             let checked = if call_free {
                 v = tc.check_v(d, Some(pt));
@@ -445,6 +447,69 @@ impl<'a> TypeCheck<'a> {
                 tc.must_fit(&mut v, d, pt);
             }
         });
+    }
+
+    /// A capability member called in a parameter default checked at its
+    /// declaration (§7.1), where no handler is installed: typed by the
+    /// member's declaration, its effects left to the calls omitting the
+    /// argument. None where that does not apply (or the capability or member
+    /// is generic, which only a handler instantiates).
+    pub(super) fn decl_default_member(&mut self, c: NodeId, name: &str, ns: &str) -> Option<Val> {
+        let in_decl = self
+            .frames
+            .iter()
+            .rev()
+            .find(|fr| fr.isdefault || !fr.isfunval)
+            .is_some_and(|fr| fr.decldefault);
+        if !in_decl {
+            return None;
+        }
+        let (leaf, q_ns, qualified) = split_name(name, ns);
+        if !qualified || q_ns.is_empty() {
+            return None;
+        }
+        let local = (!ns.is_empty() && !name.starts_with("::") && !q_ns.contains("::"))
+            .then(|| Ast::qualified_name(ns, q_ns));
+        let find = |q: &str| self.ast.effects.iter().position(|e| e.qname == q);
+        let e = local
+            .as_deref()
+            .and_then(find)
+            .or_else(|| find(&crate::lower_effects::effect_qname(self.ast, q_ns, "")))?;
+        if !self.ast.effects[e].generics.is_empty() {
+            return None;
+        }
+        let m = self.ast.effects[e]
+            .members
+            .iter()
+            .find(|m| m.name == leaf)?
+            .clone();
+        let (
+            NodeKind::Call {
+                args,
+                trailing: None,
+                ..
+            },
+            [ret],
+        ) = (&self.ast.nodes[c].kind, &m.rets[..])
+        else {
+            return None;
+        };
+        if !m.generics.is_empty()
+            || args.len() != m.params.len()
+            || m.params.iter().any(|p| p.ty.is_none())
+        {
+            return None;
+        }
+        for (&a, p) in args.clone().iter().zip(&m.params) {
+            let pt = self.subst(p.ty.unwrap());
+            let mut v = self.check_v(a, Some(pt));
+            self.must_fit(&mut v, a, pt);
+        }
+        let ty = self.subst(*ret);
+        Some(Val {
+            ty: Some(ty),
+            ..Default::default()
+        })
     }
 
     /// Whether `n` is built of literals, names and operators alone.
