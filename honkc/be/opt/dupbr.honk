@@ -10,12 +10,19 @@
 // same round, so dupbr_check, which finds each guard again on the
 // function as it is (removing edges keeps every dominance), sees it
 // unchanged.
+//
+// Also a `brif v` on `v = select (icmp eq o, 0), 0, s` where a fact cfg
+// trusts says s is not 0 (`urange(1, -1)`, or a range without 0): v is 0
+// exactly when o is, so the brif tests the icmp instead, its edges
+// swapped (bench bintrees: a relative reference's null test, `o` its
+// offset, `s` = base + o, whose fact be/lower states: the cmov goes).
 namespace beopt;
 import demand.be_ir;
 import demand.be_opt;
 import be.types;
 import be.ir.ir;
 import .util;
+import .fold;
 import .vsnap;
 
 // The side of `brif c` that guards block b (local): 1 then, 0 else, -1
@@ -46,6 +53,52 @@ fn known_side(f: i64, b: i64, c: i64, idom: const i64[:], npred: const i64[:], p
         l = idom[l];
     }
     return -1, -1;
+}
+
+// Whether a fact cfg trusts on value v says it is not 0.
+fn nonzero_val(cfg: Config, v: i64) -> bool / { ir::Ir } {
+    if !cfg.facts {
+        return false;
+    }
+    let fs = ir::Ir::values()[v].facts;
+    let u = ir::find_fact(fs, ir::FactKind.URange, cfg.min);
+    if u >= 0 && ir::Ir::facts()[u].a != 0 {
+        return true;
+    }
+    let r = ir::find_fact(fs, ir::FactKind.Range, cfg.min);
+    return r >= 0 && (ir::Ir::facts()[r].a > 0 || ir::Ir::facts()[r].b < 0);
+}
+
+// For v = `select (icmp eq o, 0), 0, s`, s not 0 by a fact: the icmp,
+// else -1.
+fn select_null_test(cfg: Config, v: i64) -> i64 / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    if d.def != ir::Def.Result {
+        return -1;
+    }
+    let x = ir::Ir::insts()[d.at];
+    if x.op != ir::Op.Select || x.args.n != 3 {
+        return -1;
+    }
+    let c = ir::at(x.args, 0);
+    let z, zk = const_val(ir::at(x.args, 1));
+    if !zk || z != 0 || !nonzero_val(cfg, ir::at(x.args, 2)) {
+        return -1;
+    }
+    let cd = ir::Ir::values()[c];
+    if cd.def != ir::Def.Result {
+        return -1;
+    }
+    let y = ir::Ir::insts()[cd.at];
+    if y.op != ir::Op.Icmp || y.cc != ir::Cond.Eq || y.args.n != 2 {
+        return -1;
+    }
+    let k, kk = const_val(ir::at(y.args, 1));
+    return if kk && k == 0 {
+        c
+    } else {
+        -1
+    };
 }
 
 // Per block (local): how many predecessor edges, and the terminator of
@@ -118,13 +171,61 @@ fn dupbr_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
         ir::Ir::insts()[t].calls = ir::Run { first: e, n: 1 };
         st.dupbr += 1;
     }
+    // Null tests of relative references.
+    for k in 0..fr.layout.n {
+        let t = ir::Ir::blocks()[ir::at(fr.layout, k)].last;
+        if t < 0 || ir::Ir::insts()[t].op != ir::Op.Brif {
+            continue;
+        }
+        let x = ir::Ir::insts()[t];
+        let c = select_null_test(cfg, ir::at(x.args, 0));
+        if c < 0 {
+            continue;
+        }
+        ir::Ir::lists()[x.args.first] = c;
+        // (A test of the validator, Config.break_pass, keeps the edges.)
+        if cfg.break_pass != PASS_DUPBR {
+            let a = ir::Ir::calls()[x.calls.first];
+            ir::Ir::calls()[x.calls.first] = ir::Ir::calls()[x.calls.first + 1];
+            ir::Ir::calls()[x.calls.first + 1] = a;
+        }
+        st.dupbr += 1;
+    }
+}
+
+// Whether old `brif v` q is now `brif c` with its edges swapped, c the
+// null test select_null_test finds for v.
+fn null_test_ok(f: i64, cfg: Config, s: Snap&, q: i64) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let x = ir::Ir::insts()[s.insts[q]];
+    let v = s.ops[s.ostart[q]] + fr.vbase;
+    let c = select_null_test(cfg, v);
+    if c < 0 || x.args.n != 1 || ir::at(x.args, 0) != c || x.calls.n != 2 {
+        return false;
+    }
+    // The old edges 0 and 1 are the new 1 and 0.
+    var o = s.ostart[q] + 1;
+    for e in 0..2 {
+        let bc = ir::Ir::calls()[x.calls.first + 1 - e];
+        let sc = s.cstart[q] + e;
+        if bc.dest != s.cdest[sc] || bc.args.n != s.cn[sc] {
+            return false;
+        }
+        for k in 0..bc.args.n {
+            if ir::at(bc.args, k) - fr.vbase != s.ops[o + k] {
+                return false;
+            }
+        }
+        o += s.cn[sc];
+    }
+    return true;
 }
 
 // The validator (per compilation): every old instruction in place with
 // its operands; each changed terminator an old `brif c` now a jump along
 // the edge a guard (known_side on the function now) decides, with that
 // edge's arguments. Returns how many checks fail.
-fn dupbr_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
+fn dupbr_check(f: i64, cfg: Config, s: Snap&) -> i64 / { ir::Ir } {
     let fr = ir::Ir::funcs()[f];
     if !same_layout(f, s) {
         return 1;
@@ -148,6 +249,11 @@ fn dupbr_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
             }
             let old = s.recs[q];
             if x.op == old.op && x.imm == old.imm && x.ref == old.ref && ops_now(f, s, q, now) && same_ops(s, q, now) && same_dests(s, q) {
+                q += 1;
+                i = x.next;
+                continue;
+            }
+            if old.op == ir::Op.Brif && x.op == ir::Op.Brif && null_test_ok(f, cfg, s, q) {
                 q += 1;
                 i = x.next;
                 continue;
