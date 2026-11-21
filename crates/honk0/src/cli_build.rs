@@ -173,6 +173,12 @@ pub fn build_file(path: &Path, opts: &BuildOptions, stdlib_dirs: &[PathBuf]) -> 
         .out
         .map_or_else(|| default_output(path, lib), Path::to_path_buf);
     let to_c = out.extension().is_some_and(|e| e == "c");
+    // A release build's C is marked by source file, so that a large one
+    // compiles as units in parallel (toolchain/split.rs).
+    crate::codegen::UNIT_MARKERS.store(
+        opts.release && !lib && !to_c,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let (c_text, header) = compile_ast_to_c(path, &src, &mut ast, lib, !to_c)?;
     if let Some(h) = opts.header {
         write_output(h, &header)?;

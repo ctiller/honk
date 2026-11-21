@@ -76,11 +76,21 @@ impl<'a> TypeCheck<'a> {
         let cur = &site.vars[..n_cur];
         // Only a function sharing a name with one of the frame's own
         // variables can be hidden; a site lists thousands of functions.
-        let cur_names: std::collections::HashSet<&str> =
+        if cur.is_empty() {
+            site.vars = keep_vars;
+            return;
+        }
+        let cur_names: super::state::FxSet<&str> =
             cur.iter().map(|&v| vardefs[v].name.as_str()).collect();
+        let few = cur.len() <= 8;
         site.fns.retain(|o| {
             let name = &fns[o.sf].name;
-            if !cur_names.contains(name.as_str()) {
+            let shared = if few {
+                cur.iter().any(|&v| vardefs[v].name == *name)
+            } else {
+                cur_names.contains(name.as_str())
+            };
+            if !shared {
                 return true;
             }
             match blk.iter().find(|(b, _)| b == o) {
@@ -280,14 +290,16 @@ fn later(a: crate::diag::Line, b: crate::diag::Line) -> bool {
 impl DeclSite {
     /// Indexes `fns` by name (`by_name`).
     pub fn index_names(&mut self, functions: &[SFunction]) {
-        let fns = &self.fns;
-        let mut idx: Vec<u32> = (0..fns.len() as u32).collect();
-        idx.sort_by(|&a, &b| {
-            functions[fns[a as usize].sf]
-                .name
-                .cmp(&functions[fns[b as usize].sf].name)
-        });
-        self.by_name = idx;
+        // (The names gathered first: the sort then compares them in place
+        // rather than through the functions table. A stable sort, as before.)
+        let mut keyed: Vec<(&str, u32)> = self
+            .fns
+            .iter()
+            .enumerate()
+            .map(|(i, o)| (functions[o.sf].name.as_str(), i as u32))
+            .collect();
+        keyed.sort_by(|a, b| a.0.cmp(b.0));
+        self.by_name = keyed.into_iter().map(|(_, i)| i).collect();
     }
 
     /// The functions `fns` lists named `name`, in their order there.

@@ -248,6 +248,7 @@ impl<'a> CodeGen<'a> {
             self.emit_spec(sp, false);
         }
         self.emit_hop_runs();
+        self.unit_marker("<init>");
         self.emit_global_init();
         let mut i = 0;
         while i < self.erqueue.len() {
@@ -255,12 +256,14 @@ impl<'a> CodeGen<'a> {
             self.emit_spec(sp, true);
             i += 1;
         }
+        self.unit_marker("<render>");
         let mut r_idx = 0;
         while r_idx < self.renderqueue.len() {
             let req = self.renderqueue[r_idx].clone();
             self.emit_render_fn(req);
             r_idx += 1;
         }
+        self.unit_marker("<main>");
         self.emit_program_init();
         self.emit_exports();
         if !self.library {
@@ -609,6 +612,35 @@ impl<'a> CodeGen<'a> {
             self.ct(t, true)
         } else {
             "gs_rhdr".to_string()
+        }
+    }
+}
+
+/// Whether codegen marks each source file's code with a `/* gs_unit <file> */`
+/// line, for a build that splits the C into units (toolchain/split.rs).
+pub static UNIT_MARKERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl CodeGen<'_> {
+    /// What follows in the code belongs to the unit of `what` (a C comment).
+    pub fn unit_marker(&mut self, what: &str) {
+        if UNIT_MARKERS.load(std::sync::atomic::Ordering::Relaxed) {
+            self.code.push_str("/* gs_unit ");
+            self.code.push_str(&what.replace('*', "_"));
+            self.code.push_str(" */\n");
+        }
+    }
+
+    /// The unit of spec sp's code: its function's source file.
+    pub fn spec_unit_marker(&mut self, sp: FnSpecId) {
+        if UNIT_MARKERS.load(std::sync::atomic::Ordering::Relaxed) {
+            let f = self.ast.fnspecs[sp].sf;
+            let i = self.ast.functions[f].line.file_idx;
+            let name = self
+                .ast
+                .sources
+                .get(i)
+                .map_or_else(|| format!("<file{i}>"), |(p, _)| p.clone());
+            self.unit_marker(&name);
         }
     }
 }
