@@ -1,19 +1,31 @@
-# The reference checker does not preserve copying semantics for two locals
+# The reference checker misses a block literal's return among a function's returned locals
 
-`docs/design/language/07.3-returns-and-placement.md` checks different
-locals returned from distinct branches as copies. Optional copy avoidance
-must preserve validity and behavior, including deferred actions (§6.6).
+`docs/design/language/07.3-returns-and-placement.md` counts a `return` in
+a block literal (§7.6) as one of the function's, and checks different
+locals returned from distinct branches as copies made before deferred
+actions run (§6.6). `honki/check/nrvo.honk` (`returned_locals`) finds the
+locals by declaration among the function body's returns and its tail;
+the run copies those (`honki/run/array.honk`, `copy_returned`). A return
+inside a block literal is not among them.
 
-`tests/errors_tc/named_result_two_locals.honk` returns either of two arrays
-whose elements contain self-relative references. Copying either is forbidden
-by §3.9, but the reference checker accepts it. `honki/check/nrvo.honk`
-returns -2 for multiple locals without checking those return copies.
+With `fn each<{F: fn(i64)}>(n: i64) { for i in 0..n { F(i); } }`:
 
-`tests/codegen/named_result_two_locals_copy_semantics_ok.honk` returns a
-copyable array before a defer writes its local source. Its oracle is `1 2`;
-the reference interpreter prints `99 2`, changing an already-completed result.
-`tests/codegen/named_result_two_locals_tail_copy_ok.honk` reproduces the
-same mismatch when the second return is the function's tail. Snapshot a
-non-guaranteed result before running defers. Preserve guaranteed
-placement for the one-local case and independent rvalues, covered by
-`tests/codegen/named_result_independent_return_ok.honk`.
+```honk
+fn pick(first: bool) -> i64[>..] {
+    var a: i64[>..] = [1];
+    var b: i64[>..] = [2];
+    defer a[0] = 99;
+    each(if first { 1 } else { 0 }) { x => { if x == 0 { return a; } } }
+    return b;
+}
+```
+
+`print(f"{pick(true)[0]} {pick(false)[0]}")` prints `99 2` with the
+reference interpreter; the copy rule gives `1 2`. The same shape with
+`Cell[>..]` locals (`struct Cell { id: i64, neighbors: (Cell&<u32>)[..4] }`)
+is accepted, where copying either is forbidden by §3.9.
+
+Each needs an acceptance case (an `ok` case printing `1 2`, a reject at
+the block literal's `return a`) before a fix can land. Candidate fix:
+count a block literal's returns of the enclosing function's locals in
+`returned_locals`, by declaration, where the literal's body is checked.
