@@ -18,6 +18,7 @@ import .x64_abi;
 import be.ra.ra;
 import .isel_ops;
 import .isel_fold;
+import .isel_vec;
 
 // ra's number of a register.
 fn rg(r: Gpr) -> i64 {
@@ -29,7 +30,7 @@ fn rx(x: Xmm) -> i64 {
 }
 
 fn class_of(t: be::Ty) -> ra::Class {
-    return if be::ty_is_float(t) {
+    return if be::ty_is_float(t) || be::ty_is_vector(t) {
         ra::Class.Float
     } else {
         ra::Class.Int
@@ -163,31 +164,65 @@ fn setup(f: i64, vc: VCode&) / { ir::Ir } {
         vc.user.push(-1);
         vc.user_arg.push(-1);
     }
-    var lo = -1;
-    var hi = -1;
+    // The function's instructions numbered densely (be/opt appends new
+    // ones at the end of the module's, so ids are no range of it).
+    var n = 0;
     for k in 0..fr.layout.n {
-        let b = ir::Ir::blocks()[each_block(f, k)];
-        var i = b.first;
+        var i = ir::Ir::blocks()[each_block(f, k)].first;
         while i >= 0 {
-            if lo < 0 || i < lo {
-                lo = i;
-            }
-            if i > hi {
-                hi = i;
-            }
+            n += 1;
             i = ir::Ir::insts()[i].next;
         }
     }
-    vc.ibase = lo;
+    var cap = 8;
+    while cap < 2 * n {
+        cap *= 2;
+    }
+    vc.itab.resize(2 * cap, -1);
+    var j = 0;
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[each_block(f, k)].first;
+        while i >= 0 {
+            var at = i & (cap - 1);
+            while vc.itab[2 * at] >= 0 {
+                at = (at + 1) & (cap - 1);
+            }
+            vc.itab[2 * at] = i;
+            vc.itab[2 * at + 1] = j;
+            j += 1;
+            vc.fused.push(false);
+            vc.flag_br.push(false);
+            i = ir::Ir::insts()[i].next;
+        }
+    }
     for k in 0..fr.nslots {
         let sl = ir::Ir::slots()[fr.sbase + k];
         vc.slots.push(sl.size);
         vc.slots.push(sl.align);
     }
-    for k in lo..hi + 1 {
-        vc.fused.push(false);
-        vc.flag_br.push(false);
+}
+
+// Instruction i's index in its function (setup's numbering), or -1.
+fn inst_index(vc: const VCode&, i: i64) -> i64 {
+    let mask = vc.itab.len / 2 - 1;
+    if mask < 0 || i < 0 {
+        return -1;
     }
+    var at = i & mask;
+    while vc.itab[2 * at] >= 0 {
+        if vc.itab[2 * at] == i {
+            return vc.itab[2 * at + 1];
+        }
+        at = (at + 1) & mask;
+    }
+    return -1;
+}
+
+// Whether instruction i is an overflow op whose flag only the brif right
+// after it reads.
+fn is_flag_br(vc: const VCode&, i: i64) -> bool {
+    let k = inst_index(vc, i);
+    return k >= 0 && vc.flag_br[k];
 }
 
 // Counts uses, decides fusion, then counts register uses.
@@ -223,7 +258,7 @@ fn count(f: i64, vc: VCode&) / { ir::Ir } {
                 let u = vc.user[x];
                 if vc.uses[x] == 1 && u >= 0 && vc.user_arg[x] == 0 && ir::Ir::insts()[u].blk == n.blk {
                     let uop = ir::Ir::insts()[u].op;
-                    vc.fused[i - vc.ibase] = uop == ir::Op.Brif || (uop == ir::Op.Select && n.op == ir::Op.Icmp);
+                    vc.fused[inst_index(vc, i)] = uop == ir::Op.Brif || (uop == ir::Op.Select && n.op == ir::Op.Icmp);
                 }
             }
             i = n.next;
@@ -253,8 +288,8 @@ fn count(f: i64, vc: VCode&) / { ir::Ir } {
 }
 
 fn is_fused(vc: const VCode&, i: i64) -> bool {
-    let k = i - vc.ibase;
-    return k >= 0 && k < vc.fused.len && vc.fused[k];
+    let k = inst_index(vc, i);
+    return k >= 0 && vc.fused[k];
 }
 
 // Whether instruction i is left out: a fused comparison, a constant or
@@ -634,7 +669,7 @@ fn lower_brif(vc: VCode&, rf: ra::Func&, vb: i64, i: i64) / { ir::Ir } {
     let c = ir::arg(i, 0);
     let d = def_inst(c);
     let first = rf.edges.len;
-    if d >= 0 && vc.flag_br[d - vc.ibase] {
+    if d >= 0 && is_flag_br(vc, d) {
         ins(vc, rf, ra::InsnKind.Branch, MInst { op: MOp.BrFlag, iop: ir::Ir::insts()[d].op, ty: ir::ty_of(ir::arg(d, 0)), aux: first });
     } else if d >= 0 && is_fused(vc, d) {
         let m = ir::Ir::insts()[d];

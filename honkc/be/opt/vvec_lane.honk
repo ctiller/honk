@@ -1,0 +1,506 @@
+// The vectorizer's validator, lane by lane (vvec.honk's comment): the
+// vector body against the scalar one, the spans the guard compares, and
+// the whole check.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import .util;
+import .fold;
+import .vsnap;
+import .vinline;
+import .vvec;
+
+// Whether w (made outside the loop's blocks) is scalar address s with the
+// iv as ivsub: s's address arithmetic (iadd, isub, imul, ishl) copied,
+// its invariants as they are (same_inv).
+fn same_sub(C: const VChk&, w: i64, s: i64, ivsub: i64, depth: i64) -> bool / { ir::Ir } {
+    if s == C.iv {
+        return w == ivsub;
+    }
+    if !in_vloop(C, s) || depth > 16 {
+        return same_inv(C, w, s);
+    }
+    let ds = ir::Ir::values()[s];
+    let dw = ir::Ir::values()[w];
+    if ds.def != ir::Def.Result || dw.def != ir::Def.Result {
+        return false;
+    }
+    let xs = ir::Ir::insts()[ds.at];
+    if xs.op == ir::Op.Iconst {
+        return same_inv(C, w, s);
+    }
+    let xw = ir::Ir::insts()[dw.at];
+    if xs.op != xw.op || xs.args.n != 2 || xw.args.n != 2 {
+        return false;
+    }
+    if xs.op != ir::Op.Iadd && xs.op != ir::Op.Isub && xs.op != ir::Op.Imul && xs.op != ir::Op.Ishl {
+        return false;
+    }
+    return same_sub(C, ir::at(xw.args, 0), ir::at(xs.args, 0), ivsub, depth + 1) && same_sub(C, ir::at(xw.args, 1), ir::at(xs.args, 1), ivsub, depth + 1);
+}
+
+// Whether w is a splat of a value standing for invariant s.
+fn splat_of_inv(C: const VChk&, w: i64, s: i64) -> bool / { ir::Ir } {
+    let d = ir::Ir::values()[w];
+    if d.def != ir::Def.Result {
+        return false;
+    }
+    let x = ir::Ir::insts()[d.at];
+    return x.op == ir::Op.Splat && x.blk == C.g && be::ty_lane(x.ty) == ir::ty_of(s) && same_inv(C, ir::at(x.args, 0), s);
+}
+
+// Whether s (a value the body uses) is invariant: from outside the loop,
+// a constant, or a parameter H passes around.
+fn inv_scalar(C: const VChk&, s: i64) -> bool / { ir::Ir } {
+    if !in_vloop(C, s) {
+        return true;
+    }
+    let c, ok = const_val(s);
+    if ok {
+        return true;
+    }
+    let ps = ir::Ir::blocks()[C.h].params;
+    for k in 0..ps.n {
+        if ir::at(ps, k) == s && C.pk[k] == 1 {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether vector value w (in VB) holds scalar value s of iterations
+// iv + l .. iv + l + lanes(w) - 1 (iv VH's), lane by lane.
+fn match_vec(C: const VChk&, w: i64, s: i64, l: i64, ivp: i64, depth: i64) -> bool / { ir::Ir } {
+    let tw = ir::ty_of(w);
+    if !be::ty_is_vector(tw) || be::ty_lane(tw) != ir::ty_of(s) || l < 0 || l + be::ty_lanes(tw) > C.vf || depth > 32 {
+        return false;
+    }
+    if inv_scalar(C, s) {
+        return splat_of_inv(C, w, s);
+    }
+    let ds = ir::Ir::values()[s];
+    let dw = ir::Ir::values()[w];
+    if ds.def != ir::Def.Result || dw.def != ir::Def.Result || ds.idx != 0 {
+        return false;
+    }
+    let xs = ir::Ir::insts()[ds.at];
+    let xw = ir::Ir::insts()[dw.at];
+    if xw.blk != C.vb {
+        return false;
+    }
+    let lw = be::ty_lanes(tw);
+    match xs.op {
+        Load => {
+            let sz = be::ty_size(xs.ty);
+            return xw.op == ir::Op.Load && xs.size == sz && !xs.signed && xw.imm == xs.imm + l * sz && same_sub(C, ir::at(xw.args, 0), ir::at(xs.args, 0), ivp, 0);
+        },
+        Iadd,
+        Isub,
+        Band,
+        Bor,
+        Bxor => {
+            return xw.op == xs.op && match_vec(C, ir::at(xw.args, 0), ir::at(xs.args, 0), l, ivp, depth + 1) && match_vec(C, ir::at(xw.args, 1), ir::at(xs.args, 1), l, ivp, depth + 1);
+        },
+        Imul,
+        Ishl,
+        Ushr,
+        Sshr => {
+            if !match_vec(C, ir::at(xw.args, 0), ir::at(xs.args, 0), l, ivp, depth + 1) {
+                return false;
+            }
+            let ks, oks = const_val(ir::at(xs.args, 1));
+            let kw, okw = const_val(ir::at(xw.args, 1));
+            if xw.op == xs.op && xs.op == ir::Op.Imul {
+                return match_vec(C, ir::at(xw.args, 1), ir::at(xs.args, 1), l, ivp, depth + 1);
+            }
+            if xw.op == xs.op {
+                return oks && okw && ks == kw && ks >= 0 && ks < ir::bits(xs.ty);
+            }
+            // An imul by 2^k as a shift left by k.
+            return xs.op == ir::Op.Imul && xw.op == ir::Op.Ishl && oks && okw && kw >= 1 && kw < ir::bits(xs.ty) && ks == (1 << kw);
+        },
+        Uextend,
+        Sextend => {
+            let lo = if xs.op == ir::Op.Uextend {
+                ir::Op.UwidenLow
+            } else {
+                ir::Op.SwidenLow
+            };
+            let hi = if xs.op == ir::Op.Uextend {
+                ir::Op.UwidenHigh
+            } else {
+                ir::Op.SwidenHigh
+            };
+            if xw.op == lo {
+                return match_vec(C, ir::at(xw.args, 0), ir::at(xs.args, 0), l, ivp, depth + 1);
+            }
+            return xw.op == hi && match_vec(C, ir::at(xw.args, 0), ir::at(xs.args, 0), l - lw, ivp, depth + 1);
+        },
+        Ireduce => {
+            return xw.op == ir::Op.Inarrow && match_vec(C, ir::at(xw.args, 0), ir::at(xs.args, 0), l, ivp, depth + 1) && match_vec(C, ir::at(xw.args, 1), ir::at(xs.args, 0), l + lw / 2, ivp, depth + 1);
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// The scalar access in C.accs that vector access w (a load or store in
+// VB) stands for and the lane it starts at; -1 if none.
+fn access_of(C: const VChk&, w: i64, ivp: i64) -> i64, i64 / { ir::Ir } {
+    let xw = ir::Ir::insts()[w];
+    for q in 0..C.accs.len {
+        let xs = ir::Ir::insts()[C.accs[q]];
+        if xs.op != xw.op {
+            continue;
+        }
+        let ts = if xs.op == ir::Op.Store {
+            ir::ty_of(ir::at(xs.args, 0))
+        } else {
+            xs.ty
+        };
+        let sz = be::ty_size(ts);
+        let d = xw.imm - xs.imm;
+        let lanes = 16 / sz;
+        if xs.size != sz || d < 0 || d % sz != 0 || d / sz + lanes > C.vf || xw.size != 16 {
+            continue;
+        }
+        let ai = if xs.op == ir::Op.Store {
+            1
+        } else {
+            0
+        };
+        if same_sub(C, ir::at(xw.args, ai), ir::at(xs.args, ai), ivp, 0) {
+            if xs.op == ir::Op.Load && be::ty_vector_of(ts) != xw.ty {
+                continue;
+            }
+            return q, d / sz;
+        }
+    }
+    return -1, 0;
+}
+
+// How many signed bits scalar value s of the body needs (vec_plan's
+// rules, derived again), and the invariants that must fit (fv, fw); -1
+// for an invariant.
+fn vbits(C: const VChk&, s: i64, fv: i64[>..<]&, fw: i64[>..<]&, depth: i64) -> i64 / { ir::Ir } {
+    let c, ok = const_val(s);
+    if ok {
+        var b = 2;
+        while b < 64 && (c < -(1 << (b - 1)) || c >= (1 << (b - 1))) {
+            b += 1;
+        }
+        return b;
+    }
+    if inv_scalar(C, s) {
+        return -1;
+    }
+    let t = ir::ty_of(s);
+    let d = ir::Ir::values()[s];
+    if d.def != ir::Def.Result || depth > 16 {
+        return ir::bits(t);
+    }
+    let x = ir::Ir::insts()[d.at];
+    if x.op == ir::Op.Sextend {
+        let b = vbits(C, ir::at(x.args, 0), fv, fw, depth + 1);
+        return if b < 0 {
+            ir::bits(t)
+        } else {
+            b
+        };
+    }
+    if x.op == ir::Op.Uextend {
+        return ir::bits(ir::ty_of(ir::at(x.args, 0))) + 1;
+    }
+    let bit = x.op == ir::Op.Band || x.op == ir::Op.Bor || x.op == ir::Op.Bxor;
+    let add = x.op == ir::Op.Iadd || x.op == ir::Op.Isub;
+    if !bit && !add {
+        return ir::bits(t);
+    }
+    var ba = vbits(C, ir::at(x.args, 0), fv, fw, depth + 1);
+    var bb = vbits(C, ir::at(x.args, 1), fv, fw, depth + 1);
+    if ba < 0 && bb < 0 {
+        return ir::bits(t);
+    }
+    if ba < 0 || bb < 0 {
+        let k = if ba < 0 {
+            bb
+        } else {
+            ba
+        };
+        let w = if k <= 8 {
+            8
+        } else if k <= 16 {
+            16
+        } else if k <= 32 {
+            32
+        } else {
+            64
+        };
+        let inv = if ba < 0 {
+            ir::at(x.args, 0)
+        } else {
+            ir::at(x.args, 1)
+        };
+        if w < ir::bits(ir::ty_of(inv)) {
+            fv.push(inv);
+            fw.push(w);
+        }
+        ba = w;
+        bb = w;
+    }
+    let m = if ba > bb {
+        ba
+    } else {
+        bb
+    };
+    return if add {
+        m + 1
+    } else {
+        m
+    };
+}
+
+// Scalar address s as (root, scale, off): its iadd, isub, imul and ishl
+// of constants and one invariant root; ok false otherwise.
+fn vroot(C: const VChk&, s: i64, depth: i64) -> i64, i64, i64, bool / { ir::Ir } {
+    if s == C.iv {
+        return -1, 1, 0, true;
+    }
+    let d = ir::Ir::values()[s];
+    if depth > 16 || d.def != ir::Def.Result || !in_vloop(C, s) {
+        return -1, 0, 0, false;
+    }
+    let x = ir::Ir::insts()[d.at];
+    if x.args.n != 2 {
+        return -1, 0, 0, false;
+    }
+    let a = ir::at(x.args, 0);
+    let b = ir::at(x.args, 1);
+    let kb, okb = const_val(b);
+    if (x.op == ir::Op.Iadd || x.op == ir::Op.Isub) && okb && small(kb) {
+        let r, sc, o, ok = vroot(C, a, depth + 1);
+        return r, sc, if x.op == ir::Op.Iadd {
+            o + kb
+        } else {
+            o - kb
+        }, ok && small(o);
+    }
+    if (x.op == ir::Op.Imul || x.op == ir::Op.Ishl) && okb && kb >= 0 && kb < 16 {
+        let r, sc, o, ok = vroot(C, a, depth + 1);
+        let m = if x.op == ir::Op.Imul {
+            kb
+        } else {
+            1 << kb
+        };
+        return r, sc * m, o * m, ok && r < 0 && small(sc) && small(o);
+    }
+    if x.op == ir::Op.Iadd && inv_scalar(C, b) {
+        let r, sc, o, ok = vroot(C, a, depth + 1);
+        let k = root_plus(r, b);
+        return k, sc, o, ok && k >= 0;
+    }
+    if x.op == ir::Op.Iadd && inv_scalar(C, a) {
+        let r, sc, o, ok = vroot(C, b, depth + 1);
+        let k = root_plus(r, a);
+        return k, sc, o, ok && k >= 0;
+    }
+    return -1, 0, 0, false;
+}
+
+// Root r (-1 none) plus invariant value v: v, or a key for the pair
+// (past every value's number, one for either order); -1 past two.
+fn root_plus(r: i64, v: i64) -> i64 / { ir::Ir } {
+    let n = ir::Ir::values().len;
+    if r < 0 {
+        return v;
+    }
+    if r >= n {
+        return -1;
+    }
+    let lo = if r < v {
+        r
+    } else {
+        v
+    };
+    let hi = if r < v {
+        v
+    } else {
+        r
+    };
+    return n + lo * n + hi;
+}
+
+// Whether lo is `iadd (a at iv = at), k`.
+fn is_span_end(C: const VChk&, v: i64, a: i64, at: i64, k: i64) -> bool / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    if d.def != ir::Def.Result {
+        return false;
+    }
+    let x = ir::Ir::insts()[d.at];
+    return x.op == ir::Op.Iadd && is_k(ir::at(x.args, 1), k) && same_sub(C, ir::at(x.args, 0), a, at, 0);
+}
+
+// Whether conjunct c says accesses i and j touch disjoint spans from
+// iv = i0 to iv = last: `bor (icmp ule hi_i, lo_j), (icmp ule hi_j, lo_i)`.
+fn spans_apart(C: const VChk&, c: i64, i: i64, j: i64, i0: i64, last: i64) -> bool / { ir::Ir } {
+    let d = ir::Ir::values()[c];
+    if d.def != ir::Def.Result || ir::Ir::insts()[d.at].op != ir::Op.Bor {
+        return false;
+    }
+    let x = ir::Ir::insts()[d.at];
+    for sw in 0..2 {
+        let p = ir::at(x.args, sw);
+        let q = ir::at(x.args, 1 - sw);
+        if below(C, p, i, j, i0, last) && below(C, q, j, i, i0, last) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether c is `icmp ule hi_i, lo_j`.
+fn below(C: const VChk&, c: i64, i: i64, j: i64, i0: i64, last: i64) -> bool / { ir::Ir } {
+    let d = ir::Ir::values()[c];
+    if d.def != ir::Def.Result {
+        return false;
+    }
+    let x = ir::Ir::insts()[d.at];
+    if x.op != ir::Op.Icmp || x.cc != ir::Cond.Ule {
+        return false;
+    }
+    let xi = ir::Ir::insts()[i];
+    let xj = ir::Ir::insts()[j];
+    return is_span_end(C, ir::at(x.args, 0), mem_addr(xi), last, xi.imm + xi.size) && is_span_end(C, ir::at(x.args, 1), mem_addr(xj), i0, xj.imm);
+}
+
+// Whether every conjunct-level condition loop C needs is among cs.
+fn guard_ok(f: i64, C: const VChk&, cs: const i64[:], n: i64) -> bool / { ir::Ir } {
+    let i0 = C.inits[C.ivk];
+    if !has_icmp(cs, ir::Cond.Ule, i0, 1 << 62, -1, -1) || !has_icmp(cs, ir::Cond.Ule, n, 1 << 62, -1, -1) || !has_m_bound(cs, n, i0, 1 << 32) {
+        return false;
+    }
+    let ps = ir::Ir::blocks()[C.h].params;
+    for k in 0..ps.n {
+        if C.pk[k] != 3 {
+            continue;
+        }
+        var fv: i64[>..<] = [];
+        var fw: i64[>..<] = [];
+        let b = vbits(C, C.addend[k], fv, fw, 0);
+        if b < 1 || b > 40 || !has_m_bound(cs, n, i0, 1 << (61 - b)) || !has_sum_bound(cs, C.inits[k]) {
+            return false;
+        }
+        for q in 0..fv.len {
+            var v = fv[q];
+            for j in 0..ps.n {
+                if ir::at(ps, j) == v && C.pk[j] == 1 {
+                    v = C.inits[j];
+                }
+            }
+            if !has_fit(cs, v, fw[q]) {
+                return false;
+            }
+        }
+    }
+    // The pairs of accesses with a store.
+    for x in 0..C.accs.len {
+        for y in x + 1..C.accs.len {
+            let i = C.accs[x];
+            let j = C.accs[y];
+            let xi = ir::Ir::insts()[i];
+            let xj = ir::Ir::insts()[j];
+            if xi.op != ir::Op.Store && xj.op != ir::Op.Store {
+                continue;
+            }
+            let ri, si, oi, oki = vroot(C, mem_addr(xi), 0);
+            let rj, sj, oj, okj = vroot(C, mem_addr(xj), 0);
+            if !oki || !okj || ri < 0 || rj < 0 || si != be::ty_size(acc_ty(xi)) || sj != be::ty_size(acc_ty(xj)) {
+                return false;
+            }
+            if ri == rj {
+                if si != sj || !lanes_clear(oi + xi.imm, xi.size, oj + xj.imm, xj.size, si, C.vf) {
+                    return false;
+                }
+            } else if !pair_guarded(C, cs, i, j, i0, n) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Whether some conjunct keeps accesses i and j apart over the loop.
+fn pair_guarded(C: const VChk&, cs: const i64[:], i: i64, j: i64, i0: i64, n: i64) -> bool / { ir::Ir } {
+    for c in cs {
+        let d = ir::Ir::values()[c];
+        if d.def != ir::Def.Result || ir::Ir::insts()[d.at].op != ir::Op.Bor {
+            continue;
+        }
+        // last: the `isub n, 1` the spans use.
+        let x = ir::Ir::insts()[d.at];
+        let p = ir::Ir::values()[ir::at(x.args, 0)];
+        if p.def != ir::Def.Result {
+            continue;
+        }
+        let hi = ir::Ir::values()[ir::at(ir::Ir::insts()[p.at].args, 0)];
+        if hi.def != ir::Def.Result {
+            continue;
+        }
+        let lastv = last_of(C, ir::at(ir::Ir::insts()[hi.at].args, 0), n);
+        if lastv >= 0 && spans_apart(C, c, i, j, i0, lastv) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The `isub n, 1` address w (an access's address at the last iteration)
+// was made from, found by walking w's operands; -1 if none.
+fn last_of(C: const VChk&, w: i64, n: i64) -> i64 / { ir::Ir } {
+    var work: i64[>..<] = [w];
+    var steps = 0;
+    while work.len > 0 && steps < 64 {
+        steps += 1;
+        let v = work.pop();
+        let d = ir::Ir::values()[v];
+        if d.def != ir::Def.Result {
+            continue;
+        }
+        let x = ir::Ir::insts()[d.at];
+        if x.op == ir::Op.Isub && x.args.n == 2 && ir::at(x.args, 0) == n && is_k(ir::at(x.args, 1), 1) {
+            return v;
+        }
+        if x.blk == C.g {
+            for k in 0..x.args.n {
+                work.push(ir::at(x.args, k));
+            }
+        }
+    }
+    return -1;
+}
+
+fn acc_ty(x: ir::Inst) -> be::Ty / { ir::Ir } {
+    return if x.op == ir::Op.Store {
+        ir::ty_of(ir::at(x.args, 0))
+    } else {
+        x.ty
+    };
+}
+
+// Whether accesses at offsets o1 and o2 from one root (sizes n1, n2, at
+// iterations j1 != j2 of one step of vf, scale s) never meet.
+fn lanes_clear(o1: i64, n1: i64, o2: i64, n2: i64, s: i64, vf: i64) -> bool {
+    for d in -(vf - 1)..vf {
+        if d == 0 {
+            continue;
+        }
+        let a = o1 + d * s;
+        if a < o2 + n2 && o2 < a + n1 {
+            return false;
+        }
+    }
+    return true;
+}

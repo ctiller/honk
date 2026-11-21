@@ -1,0 +1,226 @@
+// The vectorizer's plan for a classified loop (vec.honk): VF, how wide a
+// checked sum's addend is, and which pairs of accesses the guard compares.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import .util;
+import .fold;
+
+// What the guard checks beyond the bounds (vec_emit.honk).
+root struct VPlan {
+    vf: i64 = 0,
+    // per header parameter: a checked sum's addend width in bits, else 0
+    bits: i64[>..<] = [],
+    // invariants (values) and the signed width each must fit
+    fit_v: i64[>..<] = [],
+    fit_w: i64[>..<] = [],
+    // pairs of accesses (instructions) through different roots
+    pair_a: i64[>..<] = [],
+    pair_b: i64[>..<] = [],
+}
+
+// The lane type of a value of the loop's data or an access.
+fn lane_size_of(t: be::Ty) -> i64 {
+    return be::ty_size(t);
+}
+
+// VF: 16 over the narrowest lane's bytes, when every type's parts number
+// 1, 2 or 4; else 0.
+fn plan_vf(f: i64, L: const VLoop&) -> i64 / { ir::Ir } {
+    let vb = ir::Ir::funcs()[f].vbase;
+    var lo = 8;
+    var hi = 1;
+    for v in 0..L.kind.len {
+        if L.kind[v] == K_DATA || L.kind[v] == K_NEXT {
+            let s = be::ty_size(ir::ty_of(v + vb));
+            if s < lo {
+                lo = s;
+            }
+            if s > hi {
+                hi = s;
+            }
+        }
+    }
+    for i in L.acc {
+        let x = ir::Ir::insts()[i];
+        if x.size < lo {
+            lo = x.size;
+        }
+        if x.size > hi {
+            hi = x.size;
+        }
+    }
+    if hi / lo > 4 {
+        return 0;
+    }
+    return 16 / lo;
+}
+
+// How many signed bits value v (local) of the loop's data needs at most
+// (its type's width if nothing narrower is known); an invariant operand
+// of a bitwise op or add is checked to fit (fit_v, fit_w) at the width
+// the other operand has. -1 for an invariant.
+fn sbits(f: i64, L: const VLoop&, P: VPlan&, v: i64, depth: i64) -> i64 / { ir::Ir } {
+    let vb = ir::Ir::funcs()[f].vbase;
+    let t = ir::ty_of(v + vb);
+    let k = L.kind[v];
+    if k == K_CONST {
+        let c, ok = const_val(v + vb);
+        var b = 2;
+        while b < 64 && (c < -(1 << (b - 1)) || c >= (1 << (b - 1))) {
+            b += 1;
+        }
+        return b;
+    }
+    if k == K_OUT || k == K_PASS {
+        return -1;
+    }
+    if k != K_DATA || depth > 16 {
+        return ir::bits(t);
+    }
+    let x = ir::Ir::insts()[ir::Ir::values()[v + vb].at];
+    match x.op {
+        Load => {
+            return ir::bits(t);
+        },
+        Sextend => {
+            return sbits(f, L, P, ir::at(x.args, 0) - vb, depth + 1);
+        },
+        Uextend => {
+            return ir::bits(ir::ty_of(ir::at(x.args, 0))) + 1;
+        },
+        Band,
+        Bor,
+        Bxor,
+        Iadd,
+        Isub => {
+            let a = ir::at(x.args, 0) - vb;
+            let b = ir::at(x.args, 1) - vb;
+            var ba = sbits(f, L, P, a, depth + 1);
+            var bb = sbits(f, L, P, b, depth + 1);
+            if ba < 0 && bb < 0 {
+                return ir::bits(t);
+            }
+            if ba < 0 || bb < 0 {
+                // The invariant fits the width the other has, rounded up
+                // to a type's.
+                var w = if ba < 0 {
+                    bb
+                } else {
+                    ba
+                };
+                w = if w <= 8 {
+                    8
+                } else if w <= 16 {
+                    16
+                } else if w <= 32 {
+                    32
+                } else {
+                    64
+                };
+                let inv = if ba < 0 {
+                    a
+                } else {
+                    b
+                };
+                if w < ir::bits(ir::ty_of(inv + vb)) {
+                    P.fit_v.push(inv + vb);
+                    P.fit_w.push(w);
+                }
+                ba = w;
+                bb = w;
+            }
+            let m = if ba > bb {
+                ba
+            } else {
+                bb
+            };
+            return if x.op == ir::Op.Iadd || x.op == ir::Op.Isub {
+                m + 1
+            } else {
+                m
+            };
+        },
+        _ => {
+            return ir::bits(t);
+        },
+    }
+}
+
+// Whether two accesses through one root (offsets o1, o2 from it at
+// iteration iv, sizes n1, n2, the same scale s) keep the lanes of one step
+// apart: lane j's bytes of the one never meet lane j' != j's of the other.
+fn lanes_apart(o1: i64, n1: i64, o2: i64, n2: i64, s: i64, vf: i64) -> bool {
+    for t in 1..vf {
+        for sg in 0..2 {
+            let d = if sg == 0 {
+                t * s
+            } else {
+                -t * s
+            };
+            // the first at lane j + t (or j - t), the second at lane j
+            let a = o1 + d;
+            if a < o2 + n2 && o2 < a + n1 {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// The plan for classified loop L, in P; false if it cannot be vectorized.
+fn plan(f: i64, L: VLoop&, P: VPlan&) -> bool / { ir::Ir } {
+    let vb = ir::Ir::funcs()[f].vbase;
+    P.vf = plan_vf(f, L);
+    if P.vf == 0 {
+        return false;
+    }
+    L.vf = P.vf;
+    let ps = ir::Ir::blocks()[L.h].params;
+    for k in 0..ps.n {
+        var b = 0;
+        if L.checked[k] {
+            b = sbits(f, L, P, L.addend[k], 0);
+            if b < 0 || b > 40 {
+                return false;
+            }
+        }
+        P.bits.push(b);
+    }
+    // Pairs with a store: one root, statically; else at run time.
+    for x in 0..L.acc.len {
+        for y in x + 1..L.acc.len {
+            let i = L.acc[x];
+            let j = L.acc[y];
+            let xi = ir::Ir::insts()[i];
+            let xj = ir::Ir::insts()[j];
+            if xi.op != ir::Op.Store && xj.op != ir::Op.Store {
+                continue;
+            }
+            let ai = mem_addr(xi) - vb;
+            let aj = mem_addr(xj) - vb;
+            if L.root[ai] == L.root[aj] && L.scale[ai] == L.scale[aj] {
+                if !lanes_apart(L.off[ai] + xi.imm, xi.size, L.off[aj] + xj.imm, xj.size, L.scale[ai], P.vf) {
+                    return false;
+                }
+            } else if L.root[ai] == L.root[aj] {
+                return false;
+            } else {
+                P.pair_a.push(i);
+                P.pair_b.push(j);
+            }
+        }
+    }
+    return P.pair_a.len <= 16;
+}
+
+// A load's or store's address operand.
+fn mem_addr(x: ir::Inst) -> i64 / { ir::Ir } {
+    return if x.op == ir::Op.Store {
+        ir::at(x.args, 1)
+    } else {
+        ir::at(x.args, 0)
+    };
+}

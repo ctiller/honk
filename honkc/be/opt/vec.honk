@@ -1,0 +1,585 @@
+// Loop vectorization (Validated; x86-64 only, Config.vector): a counted
+// loop whose iterations touch memory lane by lane runs VF iterations at a
+// time in 16-byte vectors (be::ty_is_vector), then finishes in the loop
+// itself.
+//
+// The loop: a header H whose parameters are the induction iv, sums and
+// values passed around unchanged, with only constants and `icmp slt|ult
+// iv, n` (n invariant, or a constant in H) before its `brif` to the body
+// or out; a body of blocks one after another, each the only successor of
+// the last, whose last jumps back to H with iv + 1, each sum s plus a
+// value of the iteration (`iadd s, y`, or `sadd_overflow s, y` whose flag
+// only a branch to a trapping block reads), and the rest as they came;
+// H's other predecessor P jumps to it. The body's other instructions:
+// constants; addresses root + iv * k + c (iadd, isub, imul and ishl of
+// constants; k the access's size); plain loads and stores at them; and
+// lanewise int arithmetic of what the loads give and of invariants
+// (iadd, isub, imul at i16 or by a power of two, band, bor, bxor, shifts
+// by a constant, extends and reduces to twice or half the width).
+//
+// VF is 16 over the smallest lane's bytes; a value of type T takes
+// VF * size(T) / 16 vectors ("parts", 1, 2 or 4), part k its lanes
+// k * 16 / size(T) on. A guard block G between P and H decides at run
+// time that the vector loop may run, else enters H as before:
+//   * i0 and n within [0, 2^62], n - i0 at most 2^32 (no step overflows,
+//     no address computation below wraps);
+//   * each pair of a store and another access through different roots
+//     touches disjoint bytes over the whole loop: the addresses at iv = i0
+//     and iv = n - 1 bound each (iteration order cannot matter then);
+//     through one root, the static distance between them leaves the lanes
+//     of one step apart (lane j's store never meets lane j' != j's access);
+//   * for a checked sum (sadd_overflow), its addend fits b signed bits
+//     (from the loads' and extends' widths, an invariant operand checked
+//     to fit), n - i0 <= 2^(61 - b) and |s| <= 2^60: no prefix of the sum
+//     overflows, so the lanes may add in any order and the check never
+//     fires (and a run that would have trapped runs the scalar loop).
+// G splats the invariants, zeroes the sums' parts and jumps to VH(i0,
+// parts); VH continues to the vector body VB while iv + VF <= n; VB does
+// the body's work on parts (loads and stores of 16 bytes at the lane-0
+// address, part k 16k bytes further) and jumps back with iv + VF; the exit
+// VX adds each sum's parts and its lanes (reduce_add) to the sum H had,
+// and enters H with iv and the sums, which runs the iterations left.
+//
+// A fault (a load or store out of memory) ends a run, so the order of the
+// lanes' accesses within a step, all of which the scalar loop makes too,
+// is not observed. The witness (vvec.honk): the block base before, then
+// per loop H, G, VH, VB, VX and VF.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.edit;
+import be.ir.build;
+import .util;
+import .fold;
+
+// The kinds of a loop's values (local numbers).
+let K_OUT: i64 = 0;   // defined outside the loop (invariant)
+let K_CONST: i64 = 1;   // a constant in the loop
+let K_ADDR: i64 = 2;   // root + iv * scale + off
+let K_DATA: i64 = 3;   // lanewise data
+let K_SUM: i64 = 4;   // a sum's parameter
+let K_NEXT: i64 = 5;   // a sum's next value
+let K_FLAG: i64 = 6;   // a checked sum's overflow flag
+let K_IV: i64 = 7;   // the induction (an address of root -1, scale 1)
+let K_PASS: i64 = 8;   // a parameter passed around unchanged
+
+root struct VLoop {
+    h: i64 = -1,
+    p: i64 = -1,   // the predecessor outside
+    pjump: i64 = -1,   // its jump's block call
+    body: i64[>..<] = [],   // the body's blocks in order (ids)
+    iv: i64 = -1,
+    ivk: i64 = -1,   // iv's parameter index
+    n: i64 = -1,
+    nconst: bool = false,
+    nk: i64 = 0,
+    cc: ir::Cond = ir::Cond.Slt,
+    vf: i64 = 0,
+    // per local value
+    kind: i64[>..<] = [],
+    root: i64[>..<] = [],
+    scale: i64[>..<] = [],
+    off: i64[>..<] = [],
+    // per header parameter: the latch's argument
+    next: i64[>..<] = [],
+    checked: bool[>..<] = [],   // per header parameter: a checked sum
+    addend: i64[>..<] = [],   // per header parameter: a sum's addend y
+    // the accesses: instruction, in body order
+    acc: i64[>..<] = [],
+}
+
+// The vector ops be/x64 selects (isel_vec.honk): whether op at lane type
+// t (the result's; the source's for an extend or reduce) may appear.
+fn vec_ok(op: ir::Op, t: be::Ty, from: be::Ty) -> bool {
+    return match op {
+        Iadd,
+        Isub,
+        Band,
+        Bor,
+        Bxor => true,
+        Imul => t == be::Ty.I16,
+        Ishl,
+        Ushr => t != be::Ty.I8,
+        Sshr => t == be::Ty.I16 || t == be::Ty.I32,
+        Uextend,
+        Sextend => from != be::Ty.I64,
+        Ireduce => t == be::Ty.I8 || t == be::Ty.I16,
+        _ => false,
+    };
+}
+
+fn lv(f: i64, v: i64) -> i64 / { ir::Ir } {
+    return v - ir::Ir::funcs()[f].vbase;
+}
+
+// Whether block b (id) is one of the loop's (H or its body).
+fn in_loop(L: const VLoop&, b: i64) -> bool {
+    if b == L.h {
+        return true;
+    }
+    for x in L.body {
+        if x == b {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether block t only traps: constants, addresses and calls, then trap.
+fn trap_only(t: i64) -> bool / { ir::Ir } {
+    var i = ir::Ir::blocks()[t].first;
+    while i >= 0 {
+        let op = ir::Ir::insts()[i].op;
+        if op == ir::Op.Trap {
+            return ir::Ir::insts()[i].next < 0;
+        }
+        if op != ir::Op.Iconst && op != ir::Op.FuncAddr && op != ir::Op.DataAddr && op != ir::Op.Call {
+            return false;
+        }
+        i = ir::Ir::insts()[i].next;
+    }
+    return false;
+}
+
+// Per block of f (local), how many block calls from placed blocks reach it.
+fn pred_counts(f: i64, np: i64[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    np.resize(fr.nblocks, 0);
+    for k in 0..fr.layout.n {
+        let t = ir::Ir::blocks()[ir::at(fr.layout, k)].last;
+        let cs = ir::Ir::insts()[t].calls;
+        for c in cs.first..cs.first + cs.n {
+            np[ir::Ir::calls()[c].dest - fr.bbase] += 1;
+        }
+    }
+}
+
+// The loop headed by h (an id) into empty L, if it has the shape (the
+// file's comment): its header, body, induction, bound and P.
+fn vloop_shape(f: i64, h: i64, np: const i64[:], L: VLoop&) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if np[h - fr.bbase] != 2 || h == ir::at(fr.layout, 0) {
+        return false;
+    }
+    let term = ir::Ir::blocks()[h].last;
+    let tx = ir::Ir::insts()[term];
+    if tx.op != ir::Op.Brif {
+        return false;
+    }
+    let c0 = ir::Ir::calls()[tx.calls.first];
+    let c1 = ir::Ir::calls()[tx.calls.first + 1];
+    if c0.args.n != 0 || c0.dest == h || c1.dest == h || c0.dest == c1.dest {
+        return false;
+    }
+    let cv = ir::at(tx.args, 0);
+    let cd = ir::Ir::values()[cv];
+    if cd.def != ir::Def.Result || ir::Ir::insts()[cd.at].blk != h {
+        return false;
+    }
+    let ci = ir::Ir::insts()[cd.at];
+    if ci.op != ir::Op.Icmp || (ci.cc != ir::Cond.Slt && ci.cc != ir::Cond.Ult) {
+        return false;
+    }
+    var i = ir::Ir::blocks()[h].first;
+    while i != term {
+        if i != cd.at && ir::Ir::insts()[i].op != ir::Op.Iconst {
+            return false;
+        }
+        i = ir::Ir::insts()[i].next;
+    }
+    L.h = h;
+    L.cc = ci.cc;
+    let ivv = ir::at(ci.args, 0);
+    let nv = ir::at(ci.args, 1);
+    let ps = ir::Ir::blocks()[h].params;
+    for k in 0..ps.n {
+        if ir::at(ps, k) == ivv {
+            L.ivk = k;
+        }
+    }
+    if L.ivk < 0 || ir::ty_of(ivv) != be::Ty.I64 {
+        return false;
+    }
+    L.iv = ivv;
+    let nd = ir::Ir::values()[nv];
+    if nd.def == ir::Def.Result && ir::Ir::insts()[nd.at].blk == h {
+        let k, isk = const_val(nv);
+        if !isk {
+            return false;
+        }
+        L.nconst = true;
+        L.nk = k;
+    } else if nd.def == ir::Def.Param && nd.at == h {
+        return false;
+    }
+    L.n = nv;
+    var b = c0.dest;
+    loop {
+        if np[b - fr.bbase] != 1 || ir::Ir::blocks()[b].params.n != 0 || L.body.len >= 8 || b == c1.dest {
+            return false;
+        }
+        L.body.push(b);
+        let x = ir::Ir::insts()[ir::Ir::blocks()[b].last];
+        let a0 = ir::Ir::calls()[x.calls.first];
+        if x.op == ir::Op.Jump {
+            if a0.dest == h {
+                break;
+            }
+            if a0.args.n != 0 {
+                return false;
+            }
+            b = a0.dest;
+        } else if x.op == ir::Op.Brif {
+            // A check: a trapping block on its then edge.
+            let a1 = ir::Ir::calls()[x.calls.first + 1];
+            if a0.args.n != 0 || a1.args.n != 0 || !trap_only(a0.dest) || a1.dest == h {
+                return false;
+            }
+            b = a1.dest;
+        } else {
+            return false;
+        }
+    }
+    let latch = L.body[L.body.len - 1];
+    for k in 0..fr.layout.n {
+        let q = ir::at(fr.layout, k);
+        let x = ir::Ir::insts()[ir::Ir::blocks()[q].last];
+        if q != latch && x.op == ir::Op.Jump && ir::Ir::calls()[x.calls.first].dest == h {
+            L.p = q;
+            L.pjump = x.calls.first;
+        }
+    }
+    return L.p >= 0;
+}
+
+// Sets v's kind to an address (r, s, o) when the offsets stay small.
+fn set_addr(L: VLoop&, v: i64, r: i64, s: i64, o: i64) -> bool {
+    if !small(s) || !small(o) || s <= 0 || r == -2 {
+        return false;
+    }
+    L.kind[v] = K_ADDR;
+    L.root[v] = r;
+    L.scale[v] = s;
+    L.off[v] = o;
+    return true;
+}
+
+// Root rt (-1 none) plus invariant v (local) as a root: v alone, or the
+// key of the pair (two local numbers past the loop's values, the same
+// for either order); -2 (not a root) past two.
+fn add_root(L: const VLoop&, rt: i64, v: i64) -> i64 {
+    let n = L.kind.len;
+    if rt < 0 {
+        return v;
+    }
+    if rt >= n {
+        return -2;
+    }
+    let lo = if rt < v {
+        rt
+    } else {
+        v
+    };
+    let hi = if rt < v {
+        v
+    } else {
+        rt
+    };
+    return n + lo * n + hi;
+}
+
+fn is_affine(k: i64) -> bool {
+    return k == K_ADDR || k == K_IV;
+}
+
+// Whether the kind is an operand lanewise data may take: data, or an
+// invariant (splat).
+fn data_operand(k: i64) -> bool {
+    return k == K_DATA || k == K_CONST || k == K_OUT || k == K_PASS;
+}
+
+// An address or the iv as (root, scale, off).
+fn affine_of(L: const VLoop&, v: i64) -> i64, i64, i64 {
+    if L.kind[v] == K_IV {
+        return -1, 1, 0;
+    }
+    return L.root[v], L.scale[v], L.off[v];
+}
+
+// Classifies the loop's values (L.kind and the rest); false if one is not
+// of the shape.
+fn classify(f: i64, L: VLoop&) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let vb = fr.vbase;
+    let nv = ir::Ir::values().len - vb;
+    L.kind.resize(nv, K_OUT);
+    L.root.resize(nv, -1);
+    L.scale.resize(nv, 0);
+    L.off.resize(nv, 0);
+    let ps = ir::Ir::blocks()[L.h].params;
+    let lx = ir::Ir::insts()[ir::Ir::blocks()[L.body[L.body.len - 1]].last];
+    let la = ir::Ir::calls()[lx.calls.first].args;
+    for k in 0..ps.n {
+        let p = ir::at(ps, k);
+        let a = ir::at(la, k);
+        L.next.push(a);
+        L.checked.push(false);
+        L.addend.push(-1);
+        L.kind[p - vb] = if k == L.ivk {
+            K_IV
+        } else if a == p {
+            K_PASS
+        } else {
+            K_SUM
+        };
+        // (be/x64 sums the lanes of I32 and I64 vectors.)
+        if L.kind[p - vb] == K_SUM && ir::ty_of(p) != be::Ty.I64 && ir::ty_of(p) != be::Ty.I32 {
+            return false;
+        }
+    }
+    var i = ir::Ir::blocks()[L.h].first;
+    while i >= 0 {
+        let x = ir::Ir::insts()[i];
+        if x.op == ir::Op.Iconst {
+            L.kind[ir::at(x.results, 0) - vb] = K_CONST;
+        } else if x.op == ir::Op.Icmp {
+            L.kind[ir::at(x.results, 0) - vb] = K_FLAG;
+        }
+        i = x.next;
+    }
+    for b in L.body {
+        var j = ir::Ir::blocks()[b].first;
+        while j >= 0 {
+            let x = ir::Ir::insts()[j];
+            if x.next < 0 {
+                // The terminator: a check's brif reads a checked sum's flag.
+                if x.op == ir::Op.Brif && !flag_of_sum(L, ir::at(x.args, 0) - vb, vb) {
+                    return false;
+                }
+                break;
+            }
+            if !classify_inst(f, L, j) {
+                return false;
+            }
+            j = x.next;
+        }
+    }
+    // Each sum's next value is its own; iv's next is iv + 1.
+    for k in 0..ps.n {
+        let a = L.next[k] - vb;
+        if k == L.ivk {
+            let r, s, o = affine_of(L, a);
+            if L.kind[a] != K_ADDR || r != -1 || s != 1 || o != 1 {
+                return false;
+            }
+        } else if L.kind[ir::at(ps, k) - vb] == K_SUM && (L.kind[a] != K_NEXT || L.addend[k] < 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether local value c is a checked sum's flag (its sadd_overflow's).
+fn flag_of_sum(L: const VLoop&, c: i64, vb: i64) -> bool / { ir::Ir } {
+    return L.kind[c] == K_FLAG && c != ir::at(ir::Ir::insts()[ir::Ir::blocks()[L.h].last].args, 0) - vb;
+}
+
+// The header parameter index of sum parameter p (local), or -1.
+fn sum_index(L: const VLoop&, p: i64, vb: i64) -> i64 / { ir::Ir } {
+    let ps = ir::Ir::blocks()[L.h].params;
+    for k in 0..ps.n {
+        if ir::at(ps, k) - vb == p && L.kind[p] == K_SUM {
+            return k;
+        }
+    }
+    return -1;
+}
+
+// Classifies instruction i of the body.
+fn classify_inst(f: i64, L: VLoop&, i: i64) -> bool / { ir::Ir } {
+    let vb = ir::Ir::funcs()[f].vbase;
+    let x = ir::Ir::insts()[i];
+    let r = if x.results.n > 0 {
+        ir::at(x.results, 0) - vb
+    } else {
+        -1
+    };
+    let a = if x.args.n > 0 {
+        ir::at(x.args, 0) - vb
+    } else {
+        -1
+    };
+    let b = if x.args.n > 1 {
+        ir::at(x.args, 1) - vb
+    } else {
+        -1
+    };
+    let ka = if a >= 0 {
+        L.kind[a]
+    } else {
+        -1
+    };
+    let kb = if b >= 0 {
+        L.kind[b]
+    } else {
+        -1
+    };
+    match x.op {
+        Iconst => {
+            L.kind[r] = K_CONST;
+            return true;
+        },
+        Load => {
+            let rt, s, o = affine_of(L, a);
+            let sz = be::ty_size(x.ty);
+            if ka != K_ADDR || rt < 0 || s != sz || x.size != sz || x.signed || !ir::is_int(x.ty) {
+                return false;
+            }
+            L.kind[r] = K_DATA;
+            L.acc.push(i);
+            return true;
+        },
+        Store => {
+            let rt, s, o = affine_of(L, b);
+            let t = ir::ty_of(ir::at(x.args, 0));
+            let sz = be::ty_size(t);
+            if kb != K_ADDR || rt < 0 || s != sz || x.size != sz || !ir::is_int(t) || !data_operand(ka) {
+                return false;
+            }
+            L.acc.push(i);
+            return true;
+        },
+        Iadd,
+        SaddOverflow => {
+            if ka == K_SUM {
+                let k = sum_index(L, a, vb);
+                if k < 0 || L.addend[k] >= 0 || L.next[k] - vb != r || kb != K_DATA {
+                    return false;
+                }
+                L.addend[k] = b;
+                L.kind[r] = K_NEXT;
+                if x.op == ir::Op.SaddOverflow {
+                    L.checked[k] = true;
+                    L.kind[ir::at(x.results, 1) - vb] = K_FLAG;
+                }
+                return true;
+            }
+            if x.op == ir::Op.SaddOverflow {
+                return false;
+            }
+            return classify_arith(f, L, i, r, a, b, ka, kb);
+        },
+        _ => {
+            return classify_arith(f, L, i, r, a, b, ka, kb);
+        },
+    }
+}
+
+// The rest: address arithmetic, or lanewise data.
+fn classify_arith(f: i64, L: VLoop&, i: i64, r: i64, a: i64, b: i64, ka: i64, kb: i64) -> bool / { ir::Ir } {
+    let x = ir::Ir::insts()[i];
+    let t = x.ty;
+    if !ir::is_int(t) || x.results.n != 1 {
+        return false;
+    }
+    var kc = 0;
+    var ck = false;
+    if b >= 0 {
+        let c, ok = const_val(b + ir::Ir::funcs()[f].vbase);
+        kc = c;
+        ck = ok;
+    }
+    let inv_b = kb == K_OUT || kb == K_PASS;
+    match x.op {
+        Iadd,
+        Isub => {
+            if is_affine(ka) && kb == K_CONST && ck {
+                let rt, s, o = affine_of(L, a);
+                let o2 = if x.op == ir::Op.Iadd {
+                    o + kc
+                } else {
+                    o - kc
+                };
+                return small(kc) && set_addr(L, r, rt, s, o2);
+            }
+            if x.op == ir::Op.Iadd && is_affine(ka) && inv_b {
+                let rt, s, o = affine_of(L, a);
+                return set_addr(L, r, add_root(L, rt, b), s, o);
+            }
+            if x.op == ir::Op.Iadd && is_affine(kb) && (ka == K_OUT || ka == K_PASS) {
+                let rt, s, o = affine_of(L, b);
+                return set_addr(L, r, add_root(L, rt, a), s, o);
+            }
+        },
+        Imul,
+        Ishl => {
+            if is_affine(ka) && kb == K_CONST && ck && L.root[a] < 0 && kc >= 0 && kc < 16 {
+                let rt, s, o = affine_of(L, a);
+                let m = if x.op == ir::Op.Imul {
+                    kc
+                } else {
+                    1 << kc
+                };
+                return small(s * m) && small(o * m) && set_addr(L, r, -1, s * m, o * m);
+            }
+        },
+        _ => {},
+    }
+    // Lanewise data.
+    match x.op {
+        Iadd,
+        Isub,
+        Band,
+        Bor,
+        Bxor => {
+            if (ka == K_DATA || kb == K_DATA) && data_operand(ka) && data_operand(kb) {
+                L.kind[r] = K_DATA;
+                return vec_ok(x.op, t, t);
+            }
+        },
+        Imul => {
+            if ka == K_DATA && data_operand(kb) && (vec_ok(ir::Op.Imul, t, t) || (kb == K_CONST && ck && pow2_shift(kc) > 0 && vec_ok(ir::Op.Ishl, t, t))) {
+                L.kind[r] = K_DATA;
+                return true;
+            }
+        },
+        Ishl,
+        Ushr,
+        Sshr => {
+            if ka == K_DATA && kb == K_CONST && ck && kc >= 0 && kc < ir::bits(t) {
+                L.kind[r] = K_DATA;
+                return vec_ok(x.op, t, t);
+            }
+        },
+        Uextend,
+        Sextend,
+        Ireduce => {
+            let from = ir::ty_of(a + ir::Ir::funcs()[f].vbase);
+            let wide = if x.op == ir::Op.Ireduce {
+                be::ty_size(from) == 2 * be::ty_size(t)
+            } else {
+                be::ty_size(t) == 2 * be::ty_size(from)
+            };
+            if ka == K_DATA && wide {
+                L.kind[r] = K_DATA;
+                return vec_ok(x.op, t, from);
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// k's base-2 logarithm when k is a power of two above 1, else 0.
+fn pow2_shift(k: i64) -> i64 {
+    if k < 2 || k > (1 << 30) || (k & (k - 1)) != 0 {
+        return 0;
+    }
+    var s = 0;
+    while (1 << s) < k {
+        s += 1;
+    }
+    return s;
+}

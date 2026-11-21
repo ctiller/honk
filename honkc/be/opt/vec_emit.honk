@@ -1,0 +1,533 @@
+// The vectorizer's rewrite (vec.honk's comment): the guard G, the vector
+// loop VH, VB and its exit VX, before the loop's header H.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.edit;
+import be.ir.build;
+import .util;
+import .fold;
+
+let VEC_I_MAX: i64 = 1 << 62;
+let VEC_M_MAX: i64 = 1 << 32;
+
+// The emitter's state: per local value its parts (in parts, from pstart;
+// -1 none yet), the invariants' splats, the address copies.
+root struct VEm {
+    pstart: i64[>..<] = [],
+    pn: i64[>..<] = [],
+    parts: i64[>..<] = [],
+    splat_v: i64[>..<] = [],   // (invariant value, vector type) -> splat
+    splat_t: i64[>..<] = [],
+    splat_r: i64[>..<] = [],
+    memo: i64[>..<] = [],   // per local value: its address copy, -1
+    inits: i64[>..<] = [],   // P's arguments to H
+    g: i64 = -1,
+}
+
+fn ty_code(t: be::Ty) -> i64 {
+    let v = if be::ty_is_vector(t) {
+        1
+    } else {
+        0
+    };
+    return be::ty_size(be::ty_lane(t)) * 2 + v;
+}
+
+// The value invariant v (local kind K_OUT, K_PASS or K_CONST) stands for
+// in G and the vector loop.
+fn inv_value(f: i64, L: const VLoop&, E: VEm&, v: i64) -> i64 / { ir::Ir } {
+    let vb = ir::Ir::funcs()[f].vbase;
+    let k = L.kind[v - vb];
+    if k == K_PASS {
+        let ps = ir::Ir::blocks()[L.h].params;
+        for j in 0..ps.n {
+            if ir::at(ps, j) == v {
+                return E.inits[j];
+            }
+        }
+    }
+    if k == K_CONST {
+        let c, ok = const_val(v);
+        let cur = ir::Ir::cursor().blk;
+        ir::switch_to(E.g);
+        let r = ir::iconst(ir::ty_of(v), c);
+        ir::switch_to(cur);
+        return r;
+    }
+    return v;
+}
+
+// A splat of invariant v to vector type vt, made in G once.
+fn splat_of(f: i64, L: const VLoop&, E: VEm&, v: i64, vt: be::Ty) -> i64 / { ir::Ir } {
+    for k in 0..E.splat_v.len {
+        if E.splat_v[k] == v && E.splat_t[k] == ty_code(vt) {
+            return E.splat_r[k];
+        }
+    }
+    let s = inv_value(f, L, E, v);
+    let cur = ir::Ir::cursor().blk;
+    ir::switch_to(E.g);
+    let args: i64[1] = [s];
+    let r = ir::inst1(ir::Op.Splat, vt, args);
+    ir::switch_to(cur);
+    E.splat_v.push(v);
+    E.splat_t.push(ty_code(vt));
+    E.splat_r.push(r);
+    return r;
+}
+
+// Address value v (an address or the iv, local kinds) with iv as ivsub,
+// computed at the cursor (memo cleared per ivsub).
+fn addr_at(f: i64, L: const VLoop&, E: VEm&, v: i64, ivsub: i64) -> i64 / { ir::Ir } {
+    let vb = ir::Ir::funcs()[f].vbase;
+    let k = L.kind[v - vb];
+    if k == K_IV {
+        return ivsub;
+    }
+    if k != K_ADDR {
+        return inv_value(f, L, E, v);
+    }
+    if E.memo[v - vb] >= 0 {
+        return E.memo[v - vb];
+    }
+    let x = ir::Ir::insts()[ir::Ir::values()[v].at];
+    let a = addr_at(f, L, E, ir::at(x.args, 0), ivsub);
+    let b = addr_at(f, L, E, ir::at(x.args, 1), ivsub);
+    let r = ir::binary(x.op, a, b);
+    E.memo[v - vb] = r;
+    return r;
+}
+
+fn clear_memo(E: VEm&) {
+    for k in 0..E.memo.len {
+        E.memo[k] = -1;
+    }
+}
+
+// The parts of data value or invariant v at vector type vt (n of them),
+// appended to out.
+fn parts_of(f: i64, L: const VLoop&, E: VEm&, v: i64, vt: be::Ty, n: i64, out: i64[>..<]&) / { ir::Ir } {
+    let vb = ir::Ir::funcs()[f].vbase;
+    if L.kind[v - vb] == K_DATA {
+        let s = E.pstart[v - vb];
+        for j in 0..E.pn[v - vb] {
+            out.push(E.parts[s + j]);
+        }
+        return;
+    }
+    let sp = splat_of(f, L, E, v, vt);
+    for j in 0..n {
+        out.push(sp);
+    }
+}
+
+fn set_parts(E: VEm&, v: i64, ps: const i64[:]) {
+    E.pstart[v] = E.parts.len;
+    E.pn[v] = ps.len;
+    E.parts.append(ps);
+}
+
+fn nparts(vf: i64, t: be::Ty) -> i64 {
+    return vf * be::ty_size(t) / 16;
+}
+
+// The vector loop's body for scalar body instruction i (not a
+// terminator), at the cursor (VB); iv the vector iv; sums: per header
+// parameter its parts' run in sumv (start, count).
+fn emit_inst(f: i64, L: const VLoop&, E: VEm&, i: i64, iv: i64, sum_in: const i64[:], sum_out: i64[>..<]&, sstart: const i64[:]) / { ir::Ir } {
+    let vb = ir::Ir::funcs()[f].vbase;
+    let x = ir::Ir::insts()[i];
+    let r = if x.results.n > 0 {
+        ir::at(x.results, 0)
+    } else {
+        -1
+    };
+    if r >= 0 && L.kind[r - vb] != K_DATA && L.kind[r - vb] != K_NEXT {
+        return;
+    }
+    var pa: i64[>..<] = [];
+    var pb: i64[>..<] = [];
+    var out: i64[>..<] = [];
+    match x.op {
+        Load => {
+            let vt = be::ty_vector_of(x.ty);
+            let a = addr_at(f, L, E, ir::at(x.args, 0), iv);
+            for j in 0..nparts(L.vf, x.ty) {
+                out.push(ir::load(vt, 16, false, a, x.imm + 16 * j));
+            }
+            set_parts(E, r - vb, out);
+        },
+        Store => {
+            let t = ir::ty_of(ir::at(x.args, 0));
+            let a = addr_at(f, L, E, ir::at(x.args, 1), iv);
+            let n = nparts(L.vf, t);
+            parts_of(f, L, E, ir::at(x.args, 0), be::ty_vector_of(t), n, pa);
+            for j in 0..n {
+                ir::store(16, pa[j], a, x.imm + 16 * j);
+            }
+        },
+        Iadd,
+        SaddOverflow => {
+            let p = ir::at(x.args, 0);
+            if L.kind[p - vb] == K_SUM {
+                // A sum: each part adds the addend's.
+                let ps = ir::Ir::blocks()[L.h].params;
+                var k = 0;
+                for q in 0..ps.n {
+                    if ir::at(ps, q) == p {
+                        k = q;
+                    }
+                }
+                let t = ir::ty_of(p);
+                let n = nparts(L.vf, t);
+                parts_of(f, L, E, ir::at(x.args, 1), be::ty_vector_of(t), n, pb);
+                for j in 0..n {
+                    sum_out[sstart[k] + j] = ir::binary(ir::Op.Iadd, sum_in[sstart[k] + j], pb[j]);
+                }
+                return;
+            }
+            emit_binary(f, L, E, x, r);
+        },
+        Uextend,
+        Sextend => {
+            let a = ir::at(x.args, 0);
+            let vt = be::ty_vector_of(x.ty);
+            let op_lo = if x.op == ir::Op.Uextend {
+                ir::Op.UwidenLow
+            } else {
+                ir::Op.SwidenLow
+            };
+            let op_hi = if x.op == ir::Op.Uextend {
+                ir::Op.UwidenHigh
+            } else {
+                ir::Op.SwidenHigh
+            };
+            parts_of(f, L, E, a, be::ty_vector_of(ir::ty_of(a)), 0, pa);
+            for j in 0..pa.len {
+                let one: i64[1] = [pa[j]];
+                out.push(ir::inst1(op_lo, vt, one));
+                out.push(ir::inst1(op_hi, vt, one));
+            }
+            set_parts(E, r - vb, out);
+        },
+        Ireduce => {
+            let a = ir::at(x.args, 0);
+            let vt = be::ty_vector_of(x.ty);
+            parts_of(f, L, E, a, be::ty_vector_of(ir::ty_of(a)), 0, pa);
+            for j in 0..pa.len / 2 {
+                let two: i64[2] = [pa[2 * j], pa[2 * j + 1]];
+                out.push(ir::inst1(ir::Op.Inarrow, vt, two));
+            }
+            set_parts(E, r - vb, out);
+        },
+        _ => {
+            emit_binary(f, L, E, x, r);
+        },
+    }
+}
+
+// A lanewise binary op (an imul by a power of two at a type with no
+// vector multiply as a shift).
+fn emit_binary(f: i64, L: const VLoop&, E: VEm&, x: ir::Inst, r: i64) / { ir::Ir } {
+    let vb = ir::Ir::funcs()[f].vbase;
+    let t = x.ty;
+    let vt = be::ty_vector_of(t);
+    let n = nparts(L.vf, t);
+    let a = ir::at(x.args, 0);
+    let b = ir::at(x.args, 1);
+    var pa: i64[>..<] = [];
+    var pb: i64[>..<] = [];
+    var out: i64[>..<] = [];
+    parts_of(f, L, E, a, vt, n, pa);
+    var op = x.op;
+    let shift = op == ir::Op.Ishl || op == ir::Op.Ushr || op == ir::Op.Sshr;
+    var amt = -1;
+    if op == ir::Op.Imul && !vec_ok(ir::Op.Imul, t, t) {
+        let k, ok = const_val(b);
+        op = ir::Op.Ishl;
+        amt = ir::iconst(be::Ty.I64, pow2_shift(k));
+    } else if shift {
+        let k, ok = const_val(b);
+        amt = ir::iconst(be::Ty.I64, k);
+    } else {
+        parts_of(f, L, E, b, vt, n, pb);
+    }
+    for j in 0..n {
+        out.push(if amt >= 0 {
+            ir::binary(op, pa[j], amt)
+        } else {
+            ir::binary(op, pa[j], pb[j])
+        });
+    }
+    set_parts(E, r - vb, out);
+}
+
+fn and_of(c: i64, d: i64) -> i64 / { ir::Ir } {
+    return if c < 0 {
+        d
+    } else {
+        ir::binary(ir::Op.Band, c, d)
+    };
+}
+
+// The guard's condition, in G (the cursor): vec.honk's list.
+fn guard_cond(f: i64, L: const VLoop&, P: const VPlan&, E: VEm&, i0: i64, n: i64) -> i64 / { ir::Ir } {
+    let vb = ir::Ir::funcs()[f].vbase;
+    let imax = ir::iconst(be::Ty.I64, VEC_I_MAX);
+    var c = ir::icmp(ir::Cond.Ule, i0, imax);
+    c = and_of(c, ir::icmp(ir::Cond.Ule, n, imax));
+    let m = ir::binary(ir::Op.Isub, n, i0);
+    c = and_of(c, ir::icmp(ir::Cond.Ule, m, ir::iconst(be::Ty.I64, VEC_M_MAX)));
+    let ps = ir::Ir::blocks()[L.h].params;
+    for k in 0..ps.n {
+        if P.bits[k] > 0 {
+            c = and_of(c, ir::icmp(ir::Cond.Ule, m, ir::iconst(be::Ty.I64, 1 << (61 - P.bits[k]))));
+            let s = ir::binary(ir::Op.Iadd, E.inits[k], ir::iconst(be::Ty.I64, 1 << 60));
+            c = and_of(c, ir::icmp(ir::Cond.Ule, s, ir::iconst(be::Ty.I64, 1 << 61)));
+        }
+    }
+    for k in 0..P.fit_v.len {
+        let v = inv_value(f, L, E, P.fit_v[k]);
+        let t = ir::ty_of(v);
+        let nt = if P.fit_w[k] == 8 {
+            be::Ty.I8
+        } else if P.fit_w[k] == 16 {
+            be::Ty.I16
+        } else {
+            be::Ty.I32
+        };
+        let back = ir::convert(ir::Op.Sextend, t, ir::convert(ir::Op.Ireduce, nt, v));
+        c = and_of(c, ir::icmp(ir::Cond.Eq, back, v));
+    }
+    if P.pair_a.len > 0 {
+        let last = ir::binary(ir::Op.Isub, n, ir::iconst(be::Ty.I64, 1));
+        for k in 0..P.pair_a.len {
+            let alo, ahi = span(f, L, E, P.pair_a[k], i0, last);
+            let blo, bhi = span(f, L, E, P.pair_b[k], i0, last);
+            let d = ir::binary(ir::Op.Bor, ir::icmp(ir::Cond.Ule, ahi, blo), ir::icmp(ir::Cond.Ule, bhi, alo));
+            c = and_of(c, d);
+        }
+    }
+    return c;
+}
+
+// The bytes access i touches from iv = i0 to iv = last: [lo, hi).
+fn span(f: i64, L: const VLoop&, E: VEm&, i: i64, i0: i64, last: i64) -> i64, i64 / { ir::Ir } {
+    let x = ir::Ir::insts()[i];
+    let a = mem_addr(x);
+    clear_memo(E);
+    let lo = ir::binary(ir::Op.Iadd, addr_at(f, L, E, a, i0), ir::iconst(be::Ty.I64, x.imm));
+    clear_memo(E);
+    let hi = ir::binary(ir::Op.Iadd, addr_at(f, L, E, a, last), ir::iconst(be::Ty.I64, x.imm + x.size));
+    clear_memo(E);
+    return lo, hi;
+}
+
+// Vectorizes loop L (classified and planned; the body open by
+// reopen_whole): the witness gets H, G, VH, VB, VX and VF.
+fn vec_loop(f: i64, L: const VLoop&, P: const VPlan&, wit: i64[>..<]&) / { ir::Ir } {
+    let vb = ir::Ir::funcs()[f].vbase;
+    var E = VEm {};
+    let nv = ir::Ir::values().len - vb;
+    E.pstart.resize(nv, -1);
+    E.pn.resize(nv, 0);
+    E.memo.resize(nv, -1);
+    let ps = ir::Ir::blocks()[L.h].params;
+    let pj = ir::Ir::calls()[L.pjump].args;
+    for k in 0..pj.n {
+        E.inits.push(ir::at(pj, k));
+    }
+    let g = ir::create_block();
+    let vh = ir::create_block();
+    let vbk = ir::create_block();
+    let vx = ir::create_block();
+    E.g = g;
+    ir::Ir::calls()[L.pjump].dest = g;
+    ir::Ir::calls()[L.pjump].args = ir::list_of([]);
+    // G: the guard, the sums' zero parts.
+    ir::switch_to(g);
+    let i0 = E.inits[L.ivk];
+    let n = if L.nconst {
+        ir::iconst(be::Ty.I64, L.nk)
+    } else {
+        L.n
+    };
+    let ok = guard_cond(f, L, P, E, i0, n);
+    var sstart: i64[>..<] = [];
+    var zeros: i64[>..<] = [];
+    for k in 0..ps.n {
+        sstart.push(zeros.len);
+        if L.kind[ir::at(ps, k) - vb] == K_SUM {
+            let t = ir::ty_of(ir::at(ps, k));
+            let z = ir::iconst(t, 0);
+            let one: i64[1] = [z];
+            let zv = ir::inst1(ir::Op.Splat, be::ty_vector_of(t), one);
+            for j in 0..nparts(L.vf, t) {
+                zeros.push(zv);
+            }
+        }
+    }
+    sstart.push(zeros.len);
+    // VH: iv and the sums' parts; on while iv + VF <= n.
+    let ivp = ir::block_param(vh, be::Ty.I64);
+    var sum_in: i64[>..<] = [];
+    for k in 0..ps.n {
+        let t = ir::ty_of(ir::at(ps, k));
+        for j in sstart[k]..sstart[k + 1] {
+            sum_in.push(ir::block_param(vh, be::ty_vector_of(t)));
+        }
+    }
+    ir::switch_to(vh);
+    let t1 = ir::binary(ir::Op.Iadd, ivp, ir::iconst(be::Ty.I64, L.vf));
+    let cc = if L.cc == ir::Cond.Slt {
+        ir::Cond.Sle
+    } else {
+        ir::Cond.Ule
+    };
+    ir::brif(ir::icmp(cc, t1, n), vbk, [], vx, []);
+    // VB: the body on parts.
+    ir::switch_to(vbk);
+    var sum_out: i64[>..<] = [];
+    sum_out.append(sum_in);
+    clear_memo(E);
+    for b in L.body {
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 && ir::Ir::insts()[i].next >= 0 {
+            emit_inst(f, L, E, i, ivp, sum_in, sum_out, sstart);
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    let ivn = ir::binary(ir::Op.Iadd, ivp, ir::iconst(be::Ty.I64, L.vf));
+    var back: i64[>..<] = [ivn];
+    back.append(sum_out);
+    ir::jump(vh, back);
+    // VX: the sums' lanes added to what H had; on to H.
+    ir::switch_to(vx);
+    var hargs: i64[>..<] = [];
+    for k in 0..ps.n {
+        let p = ir::at(ps, k);
+        if k == L.ivk {
+            hargs.push(ivp);
+        } else if L.kind[p - vb] == K_SUM {
+            var tot = sum_in[sstart[k]];
+            for j in sstart[k] + 1..sstart[k + 1] {
+                tot = ir::binary(ir::Op.Iadd, tot, sum_in[j]);
+            }
+            let one: i64[1] = [tot];
+            let s = ir::inst1(ir::Op.ReduceAdd, ir::ty_of(p), one);
+            hargs.push(ir::binary(ir::Op.Iadd, E.inits[k], s));
+        } else {
+            hargs.push(E.inits[k]);
+        }
+    }
+    ir::jump(L.h, hargs);
+    // G's branch.
+    ir::switch_to(g);
+    var vargs: i64[>..<] = [i0];
+    vargs.append(zeros);
+    ir::brif(ok, vh, vargs, L.h, E.inits);
+    wit.push(L.h);
+    wit.push(g);
+    wit.push(vh);
+    wit.push(vbk);
+    wit.push(vx);
+    wit.push(L.vf);
+}
+
+// The loop headers of f worth trying (local numbers): blocks with two
+// predecessors ending in a brif.
+fn vec_heads(f: i64, out: i64[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var np: i64[>..<] = [];
+    pred_counts(f, np);
+    for k in 0..fr.layout.n {
+        let h = ir::at(fr.layout, k);
+        var L = VLoop {};
+        if vloop_shape(f, h, np, L) && classify(f, L) {
+            var P = VPlan {};
+            if plan(f, L, P) {
+                out.push(h - fr.bbase);
+            }
+        }
+    }
+}
+
+fn vec_func(f: i64, cfg: Config, st: Stats&, wit: i64[>..<]&) / { ir::Ir } {
+    if !cfg.vector {
+        return;
+    }
+    var heads: i64[>..<] = [];
+    vec_heads(f, heads);
+    if heads.len == 0 {
+        return;
+    }
+    wit.push(ir::Ir::funcs()[f].bbase);
+    wit.push(ir::Ir::funcs()[f].sbase);
+    ir::reopen_whole(f);
+    let nb0 = ir::Ir::funcs()[f].nblocks;
+    for hl in heads {
+        let fr = ir::Ir::funcs()[f];
+        var np: i64[>..<] = [];
+        pred_counts_open(f, nb0, np);
+        let h = fr.bbase + hl;
+        var L = VLoop {};
+        if !vloop_shape(f, h, np, L) || !classify(f, L) {
+            continue;
+        }
+        var P = VPlan {};
+        if !plan(f, L, P) {
+            continue;
+        }
+        if cfg.break_pass == PASS_VECTOR {
+            // A wrong rewrite the validator must notice: VF one lane more.
+            L.vf = P.vf + 1;
+        }
+        vec_loop(f, L, P, wit);
+        st.vectorized += 1;
+    }
+    // The new blocks go just before their headers.
+    let fr = ir::Ir::funcs()[f];
+    var layout: i64[>..<] = [];
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        var q = 2;
+        while q + 5 < wit.len {
+            if wit[q] == b {
+                for j in 1..5 {
+                    layout.push(wit[q + j]);
+                }
+            }
+            q += 6;
+        }
+        layout.push(b);
+    }
+    ir::set_layout_of(f, layout);
+    ir::close_whole();
+}
+
+// pred_counts while the body is open (nblocks not yet updated): the
+// blocks made since count too.
+fn pred_counts_open(f: i64, nb0: i64, np: i64[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    np.resize(ir::Ir::blocks().len - fr.bbase, 0);
+    for k in 0..fr.layout.n {
+        let t = ir::Ir::blocks()[ir::at(fr.layout, k)].last;
+        let cs = ir::Ir::insts()[t].calls;
+        for c in cs.first..cs.first + cs.n {
+            np[ir::Ir::calls()[c].dest - fr.bbase] += 1;
+        }
+    }
+    for b in fr.bbase + nb0..ir::Ir::blocks().len {
+        let t = ir::Ir::blocks()[b].last;
+        if t < 0 {
+            continue;
+        }
+        let cs = ir::Ir::insts()[t].calls;
+        for c in cs.first..cs.first + cs.n {
+            np[ir::Ir::calls()[c].dest - fr.bbase] += 1;
+        }
+    }
+}

@@ -1,0 +1,382 @@
+// The vectorizer's validator (vec.honk; per compilation). From the
+// function as it was (a Snap) and the witness (the old block base, then
+// per loop H, G, VH, VB, VX and VF) it checks that
+//   * every old block and instruction is in place as it was, in the old
+//     order, but one jump to each H, now to its G with no arguments; the
+//     layout holds the old blocks and the four new ones of each loop and
+//     nothing else;
+//   * the scalar loop at H, derived again from the code (its induction,
+//     bound, body, sums, values passed around, accesses), is of vec.honk's
+//     shape;
+//   * G ends `brif ok, VH(i0, zero parts...), H(as P passed)`, ok's
+//     conjuncts (a tree of band) holding each condition the loop needs,
+//     derived again: i0 and n in [0, 2^62], n - i0 <= 2^32; for a checked
+//     sum of a b-bit addend (its width derived again) n - i0 <=
+//     2^(61 - b) and s + 2^60 <= 2^61 unsigned, an invariant operand
+//     shown to fit; for each store and access through different roots,
+//     their spans at iv = i0 and iv = n - 1 apart (vvec_lane.honk), and
+//     through one root, lanes of a step apart (checked statically);
+//   * VH takes iv and the sums' parts and goes on to VB while iv + VF <= n
+//     (sle, ule for an unsigned bound), else to VX;
+//   * VB is the scalar body lane by lane (vvec_lane.honk): its stores
+//     cover each scalar store's lanes 0..VF once, its loads each match a
+//     scalar load at a lane within the step, its memory accesses keep
+//     their scalar order, each sum's parts add the addend's matching
+//     parts, and it jumps to VH with iv + VF;
+//   * VX enters H with VH's iv, each sum as the value P passed plus
+//     reduce_add of the sum of its parts, the rest as P passed.
+// Returns how many checks fail.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import .util;
+import .fold;
+import .vsnap;
+import .vinline;
+
+// The scalar loop as the validator derives it.
+root struct VChk {
+    h: i64 = -1,
+    g: i64 = -1,
+    vh: i64 = -1,
+    vb: i64 = -1,
+    vx: i64 = -1,
+    vf: i64 = 0,
+    iv: i64 = -1,
+    ivk: i64 = -1,
+    n: i64 = -1,
+    cc: ir::Cond = ir::Cond.Slt,
+    body: i64[>..<] = [],
+    inits: i64[>..<] = [],
+    // per header parameter: 0 iv, 1 passed around, 2 sum, 3 checked sum
+    pk: i64[>..<] = [],
+    addend: i64[>..<] = [],
+    accs: i64[>..<] = [],   // the scalar loads and stores, in order
+}
+
+fn vvec_fail(why: const u8[:]) -> i64 {
+    return 1;
+}
+
+// Whether value v is defined in one of the loop's blocks (H or the body).
+fn in_vloop(C: const VChk&, v: i64) -> bool / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    let b = if d.def == ir::Def.Param {
+        d.at
+    } else if d.def == ir::Def.Result {
+        ir::Ir::insts()[d.at].blk
+    } else {
+        -1
+    };
+    if b == C.h {
+        return true;
+    }
+    for x in C.body {
+        if x == b {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The scalar loop at C.h, derived again: false if it is not of the shape.
+fn derive_loop(f: i64, C: VChk&) -> bool / { ir::Ir } {
+    let t = ir::Ir::insts()[ir::Ir::blocks()[C.h].last];
+    if t.op != ir::Op.Brif {
+        return false;
+    }
+    let cd = ir::Ir::values()[ir::at(t.args, 0)];
+    if cd.def != ir::Def.Result {
+        return false;
+    }
+    let ci = ir::Ir::insts()[cd.at];
+    if ci.op != ir::Op.Icmp || ci.blk != C.h || (ci.cc != ir::Cond.Slt && ci.cc != ir::Cond.Ult) {
+        return false;
+    }
+    C.cc = ci.cc;
+    C.iv = ir::at(ci.args, 0);
+    C.n = ir::at(ci.args, 1);
+    let ps = ir::Ir::blocks()[C.h].params;
+    for k in 0..ps.n {
+        if ir::at(ps, k) == C.iv {
+            C.ivk = k;
+        }
+    }
+    if C.ivk < 0 {
+        return false;
+    }
+    // H: constants, the icmp, the brif; n a constant there or from outside.
+    var i = ir::Ir::blocks()[C.h].first;
+    while i >= 0 && ir::Ir::insts()[i].next >= 0 {
+        if i != cd.at && ir::Ir::insts()[i].op != ir::Op.Iconst {
+            return false;
+        }
+        i = ir::Ir::insts()[i].next;
+    }
+    let nd = ir::Ir::values()[C.n];
+    if nd.def == ir::Def.Param && nd.at == C.h {
+        return false;
+    }
+    if nd.def == ir::Def.Result && ir::Ir::insts()[nd.at].blk == C.h && ir::Ir::insts()[nd.at].op != ir::Op.Iconst {
+        return false;
+    }
+    // The body: from the then edge, one block after another, checks to
+    // trapping blocks on then edges, back to H by a jump.
+    var b = ir::Ir::calls()[t.calls.first].dest;
+    let out = ir::Ir::calls()[t.calls.first + 1].dest;
+    loop {
+        if b == C.h || b == out || C.body.len >= 8 || ir::Ir::blocks()[b].params.n != 0 {
+            return false;
+        }
+        C.body.push(b);
+        let x = ir::Ir::insts()[ir::Ir::blocks()[b].last];
+        if x.op == ir::Op.Jump {
+            let c = ir::Ir::calls()[x.calls.first];
+            if c.dest == C.h {
+                break;
+            }
+            if c.args.n != 0 {
+                return false;
+            }
+            b = c.dest;
+        } else if x.op == ir::Op.Brif {
+            let c0 = ir::Ir::calls()[x.calls.first];
+            let c1 = ir::Ir::calls()[x.calls.first + 1];
+            if c0.args.n != 0 || c1.args.n != 0 || !trap_only(c0.dest) {
+                return false;
+            }
+            b = c1.dest;
+        } else {
+            return false;
+        }
+    }
+    // The body's blocks have one predecessor each (the one before).
+    let fr = ir::Ir::funcs()[f];
+    var np: i64[>..<] = [];
+    pred_counts_open(f, fr.nblocks, np);
+    for x in C.body {
+        if np[x - fr.bbase] != 1 {
+            return false;
+        }
+    }
+    // H's predecessors: G's brif, VX's jump and the latch.
+    if np[C.h - fr.bbase] != 3 {
+        return false;
+    }
+    let lx = ir::Ir::insts()[ir::Ir::blocks()[C.body[C.body.len - 1]].last];
+    let la = ir::Ir::calls()[lx.calls.first].args;
+    for k in 0..ps.n {
+        let p = ir::at(ps, k);
+        let a = ir::at(la, k);
+        C.addend.push(-1);
+        if k == C.ivk {
+            // iv + 1
+            let d = ir::Ir::values()[a];
+            if d.def != ir::Def.Result {
+                return false;
+            }
+            let x = ir::Ir::insts()[d.at];
+            let one, ok = const_val(ir::at(x.args, 1));
+            if x.op != ir::Op.Iadd || ir::at(x.args, 0) != C.iv || !ok || one != 1 {
+                return false;
+            }
+            C.pk.push(0);
+        } else if a == p {
+            C.pk.push(1);
+        } else {
+            let d = ir::Ir::values()[a];
+            if d.def != ir::Def.Result || d.idx != 0 {
+                return false;
+            }
+            let x = ir::Ir::insts()[d.at];
+            if (x.op != ir::Op.Iadd && x.op != ir::Op.SaddOverflow) || ir::at(x.args, 0) != p || !in_vloop(C, a) {
+                return false;
+            }
+            C.addend[k] = ir::at(x.args, 1);
+            C.pk.push(if x.op == ir::Op.SaddOverflow {
+                3
+            } else {
+                2
+            });
+        }
+    }
+    // The sums' parameters are used by their updates alone in the loop;
+    // the body's branches test the checked sums' flags; the accesses.
+    for bb in C.body {
+        var j = ir::Ir::blocks()[bb].first;
+        while j >= 0 {
+            let x = ir::Ir::insts()[j];
+            for q in 0..x.args.n {
+                let v = ir::at(x.args, q);
+                for k in 0..ps.n {
+                    if C.pk[k] >= 2 && v == ir::at(ps, k) && !(q == 0 && (x.op == ir::Op.Iadd || x.op == ir::Op.SaddOverflow) && ir::at(x.results, 0) == ir::at(la, k)) {
+                        return false;
+                    }
+                }
+            }
+            if x.op == ir::Op.Brif && !checked_flag(C, ir::at(x.args, 0), la) {
+                return false;
+            }
+            if x.op == ir::Op.Load || x.op == ir::Op.Store {
+                C.accs.push(j);
+            } else if x.next >= 0 && !pure_op(x.op) && x.op != ir::Op.SaddOverflow {
+                return false;
+            }
+            j = x.next;
+        }
+    }
+    return true;
+}
+
+// Whether c is the flag of a checked sum's sadd_overflow.
+fn checked_flag(C: const VChk&, c: i64, la: ir::Run) -> bool / { ir::Ir } {
+    let d = ir::Ir::values()[c];
+    if d.def != ir::Def.Result || d.idx != 1 {
+        return false;
+    }
+    let x = ir::Ir::insts()[d.at];
+    for k in 0..la.n {
+        if C.pk[k] == 3 && ir::at(x.results, 0) == ir::at(la, k) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The conjuncts of condition c (a tree of band), into out.
+fn conjuncts(c: i64, out: i64[>..<]&, depth: i64) / { ir::Ir } {
+    let d = ir::Ir::values()[c];
+    if depth < 64 && d.def == ir::Def.Result && ir::Ir::insts()[d.at].op == ir::Op.Band {
+        let x = ir::Ir::insts()[d.at];
+        conjuncts(ir::at(x.args, 0), out, depth + 1);
+        conjuncts(ir::at(x.args, 1), out, depth + 1);
+        return;
+    }
+    out.push(c);
+}
+
+// Whether value v is the constant k (an iconst) or, for k < 0 unused,
+// v itself is w.
+fn is_k(v: i64, k: i64) -> bool / { ir::Ir } {
+    let c, ok = const_val(v);
+    return ok && c == k;
+}
+
+// Whether v stands for scalar value s outside the vector loop: s itself,
+// a constant of s's type and value, or (s a parameter H passes around)
+// what P passed.
+fn same_inv(C: const VChk&, v: i64, s: i64) -> bool / { ir::Ir } {
+    if v == s {
+        return !in_vloop(C, s);
+    }
+    let cs, oks = const_val(s);
+    let cv, okv = const_val(v);
+    if oks && okv {
+        return cs == cv && ir::ty_of(s) == ir::ty_of(v);
+    }
+    let ps = ir::Ir::blocks()[C.h].params;
+    for k in 0..ps.n {
+        if ir::at(ps, k) == s && C.pk[k] == 1 {
+            return v == C.inits[k];
+        }
+    }
+    return false;
+}
+
+// Whether value v is `op a, b` (b compared by is_k when bk is given).
+fn is_bin(v: i64, op: ir::Op, a: i64, b: i64) -> bool / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    if d.def != ir::Def.Result {
+        return false;
+    }
+    let x = ir::Ir::insts()[d.at];
+    return x.op == op && x.args.n == 2 && ir::at(x.args, 0) == a && ir::at(x.args, 1) == b;
+}
+
+// Whether some conjunct is `icmp cc a, k` (k a constant); with sub, a
+// may instead be any `isub sub_n, sub_i` (sub >= 0 asks for that).
+fn has_icmp(cs: const i64[:], cc: ir::Cond, a: i64, k: i64, sub_n: i64, sub_i: i64) -> bool / { ir::Ir } {
+    for c in cs {
+        let d = ir::Ir::values()[c];
+        if d.def != ir::Def.Result {
+            continue;
+        }
+        let x = ir::Ir::insts()[d.at];
+        if x.op != ir::Op.Icmp || x.cc != cc || !is_k(ir::at(x.args, 1), k) {
+            continue;
+        }
+        let l = ir::at(x.args, 0);
+        if l == a || (sub_n >= 0 && is_bin(l, ir::Op.Isub, sub_n, sub_i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether some conjunct is `icmp ule (isub n, i0), k'` with k' <= k.
+fn has_m_bound(cs: const i64[:], n: i64, i0: i64, k: i64) -> bool / { ir::Ir } {
+    for c in cs {
+        let d = ir::Ir::values()[c];
+        if d.def != ir::Def.Result {
+            continue;
+        }
+        let x = ir::Ir::insts()[d.at];
+        let kk, ok = const_val(ir::at(x.args, 1));
+        if x.op == ir::Op.Icmp && x.cc == ir::Cond.Ule && ok && kk >= 0 && kk <= k && is_bin(ir::at(x.args, 0), ir::Op.Isub, n, i0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether some conjunct is `icmp ule (iadd s, 2^60), 2^61`.
+fn has_sum_bound(cs: const i64[:], s: i64) -> bool / { ir::Ir } {
+    for c in cs {
+        let d = ir::Ir::values()[c];
+        if d.def != ir::Def.Result {
+            continue;
+        }
+        let x = ir::Ir::insts()[d.at];
+        if x.op != ir::Op.Icmp || x.cc != ir::Cond.Ule || !is_k(ir::at(x.args, 1), 1 << 61) {
+            continue;
+        }
+        let a = ir::Ir::values()[ir::at(x.args, 0)];
+        if a.def == ir::Def.Result {
+            let y = ir::Ir::insts()[a.at];
+            if y.op == ir::Op.Iadd && ir::at(y.args, 0) == s && is_k(ir::at(y.args, 1), 1 << 60) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Whether some conjunct says invariant value v fits w signed bits:
+// `icmp eq (sextend (ireduce.iw' v)), v`, w' <= w.
+fn has_fit(cs: const i64[:], v: i64, w: i64) -> bool / { ir::Ir } {
+    for c in cs {
+        let d = ir::Ir::values()[c];
+        if d.def != ir::Def.Result {
+            continue;
+        }
+        let x = ir::Ir::insts()[d.at];
+        if x.op != ir::Op.Icmp || x.cc != ir::Cond.Eq || ir::at(x.args, 1) != v {
+            continue;
+        }
+        let e = ir::Ir::values()[ir::at(x.args, 0)];
+        if e.def != ir::Def.Result || ir::Ir::insts()[e.at].op != ir::Op.Sextend {
+            continue;
+        }
+        let r = ir::Ir::values()[ir::at(ir::Ir::insts()[e.at].args, 0)];
+        if r.def != ir::Def.Result {
+            continue;
+        }
+        let y = ir::Ir::insts()[r.at];
+        if y.op == ir::Op.Ireduce && ir::at(y.args, 0) == v && ir::bits(y.ty) <= w {
+            return true;
+        }
+    }
+    return false;
+}

@@ -41,7 +41,13 @@ canonical: `honk0 run honkfmt/main.honk -- <file>`).
   trap), function attributes (memory effects, willreturn, nounwind,
   per-parameter noalias and no-write), each with its evidence tier
   (`proven`, `fuzz`, `sorry`); printed and parsed, checked by the verifier,
-  and asserted at run time by the interpreter in its fact-check mode.
+  and asserted at run time by the interpreter in its fact-check mode
+  (`interp_facts.honk`): value ranges and known bits, the instruction
+  flags, and memory effects (a read-only or read-none call's stores).
+  Willreturn, nounwind, noalias and no-write are not asserted, so
+  `HONKC_FACT_CHECK` does not test them: a noalias fact rests on its
+  producer's argument alone (`be/lower`'s on the data-stack tops, in
+  `facts.honk`: memory only the runtime reaches).
 * **`be/opt`**: passes between `be/lower` and selection, each declaring its
   status (proved, validated, unverified; "Toward proving refinement").
   All are validated per compilation: a validator compares the function
@@ -59,7 +65,13 @@ canonical: `honk0 run honkfmt/main.honk -- <file>`).
   parameters (pruned SSA; `vm2r.honk`: an independent dataflow over the
   slots' fields checks each replaced load and each new parameter's
   incoming values and facts); `cse` (re-checked from its witness pairs)
-  and `licm` (moved instructions pure and fact-free). Each validator has
+  and `licm` (moved instructions pure and fact-free); `vector` (last, for
+  x86-64 alone: Config.vector, `HONKC_VECTOR=0` turns it off) gives a
+  counted loop of lanewise int work on loads, stores and sums a 16-byte
+  vector loop behind a run-time guard, the loop finishing what is left
+  (`vvec.honk`: the guard's conditions and the vector body lane by lane
+  derived again from the scalar loop; be/a64 selects no vector types, so
+  its tests skip a module with them). Each validator has
   a test that breaks its pass on purpose (`Config.break_pass`). Hidden
   knobs until spec text exists
   (`docs/findings/optimization-levels-evidence.md`): `HONKC_OPT_TRUST=
@@ -83,7 +95,9 @@ canonical: `honk0 run honkfmt/main.honk -- <file>`).
 ## Shared types
 
 `be/types.honk` holds what crosses module lines:
-`enum Ty { I8, I16, I32, I64, F32, F64 }` (addresses are `I64`),
+`enum Ty { I8, I16, I32, I64, F32, F64, I8x16, I16x8, I32x4, I64x2, F32x4, F64x2 }`
+(addresses are `I64`; the last six are 128-bit vectors, SSE2's and NEON's
+widths, lane 0 lowest in memory, which only be/opt's vectorizer makes),
 `enum RelocKind { Abs64, Pc32, Plt32, GotPcRel, A64Call26, A64Jump26,
 A64AdrPrelPgHi21, A64AddAbsLo12Nc, A64LdSt64AbsLo12Nc }`, and
 `struct Reloc { at: i64, kind: RelocKind, sym: i64, addend: i64 }`

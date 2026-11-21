@@ -100,3 +100,96 @@ pub(super) fn compile_large_c_parallel(
     let _ = std::fs::remove_file(native);
     built
 }
+
+/// A program whose C codegen marked by source file (codegen::UNIT_MARKERS)
+/// compiled as a unit per file (split.rs) at -O1, the units in parallel,
+/// the largest first, then linked. False if the C cannot be split or any
+/// step fails (`HONK_CC_SPLIT=0` turns it off); the caller then compiles
+/// it as one unit, which reports any compiler diagnostic.
+pub(super) fn compile_split(
+    tc: &Toolchain,
+    c_path: &Path,
+    rt_obj: Option<&Path>,
+    exe_path: &Path,
+    build_dir: &Path,
+) -> bool {
+    if tc.style != "cc" || std::env::var_os("HONK_CC_SPLIT").is_some_and(|v| v == "0") {
+        return false;
+    }
+    let Ok(src) = std::fs::read(c_path) else {
+        return false;
+    };
+    if src.len() < 4 << 20 {
+        return false;
+    }
+    if !src.windows(11).any(|w| w == b"/* gs_unit ") {
+        return false;
+    }
+    let Some(mut units) = super::split::split_c(&src) else {
+        eprintln!("honk0: note: C split skipped (C text cannot be split into units)");
+        return false;
+    };
+    let dir = build_dir.join("units");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    units.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+    let mut objs = Vec::with_capacity(units.len());
+    for (name, text) in &units {
+        let c = dir.join(name);
+        if std::fs::write(&c, text).is_err() {
+            return false;
+        }
+        objs.push((c.clone(), c.with_extension("o")));
+    }
+    let jobs = std::thread::available_parallelism().map_or(1, |n| n.get().min(16));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..jobs {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= objs.len() || failed.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let (c, o) = &objs[i];
+                    let mut cc = Command::new(&tc.cc);
+                    cc.envs(&tc.env_overrides).args(CC_STRICT).arg("-O1");
+                    #[cfg(not(windows))]
+                    cc.arg("-pthread");
+                    let ok = cc
+                        .arg("-c")
+                        .arg(c)
+                        .arg("-o")
+                        .arg(o)
+                        .output()
+                        .is_ok_and(|r| r.status.success());
+                    if !ok {
+                        failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("honk0: note: C split skipped (unit compilation failed)");
+        return false;
+    }
+    let mut link = Command::new(&tc.cc);
+    link.envs(&tc.env_overrides).args(CC_STRICT).arg("-O1");
+    for (_, o) in &objs {
+        link.arg(o);
+    }
+    if let Some(rt) = rt_obj {
+        link.arg(rt);
+    }
+    link.arg("-o").arg(exe_path);
+    #[cfg(not(windows))]
+    {
+        link.args(["-lm", "-pthread"]);
+        #[cfg(target_os = "linux")]
+        link.arg("-ldl");
+    }
+    link.output().is_ok_and(|r| r.status.success())
+}
