@@ -1,0 +1,204 @@
+// An LRU cache: a hash map from key to node, a doubly-linked recency list,
+// and a capacity that evicts the least recently used entry on a miss, with
+// an invalidation every sixteenth operation so nodes are freed out of order.
+// Every link is a 4-byte pool-relative offset (§3.9): the list links inside
+// the nodes, and the map's links from `slots` into the pool. Goose's pool is
+// a `reusable` global with alloc_index/free; Honk has neither, so the pool
+// is the Lru capability's pool member, and freed slots go on a freelist
+// that alloc reuses (the same freelist over a grow-only array).
+import os;
+import std;
+import .rng;
+
+let N = 8000000;   // BENCH_N
+let CAP = N / 8;
+let KEYS = CAP * 2;
+
+capability Lru {
+    fn nodes() -> Node[>..]&;
+    fn slots() -> Slot[>..]&;
+}
+
+struct Node { key: i32, val: i32, prev: Node&<u32 in Lru.nodes>?, next: Node&<u32 in Lru.nodes>? }
+struct Slot { key: i32, node: Node&<u32 in Lru.nodes>? }   // node == null: empty.
+
+handler Pool(var nodes: Node[>..], var slots: Slot[>..]) for Lru {
+    fn nodes() {
+        nodes
+    }
+    fn slots() {
+        slots
+    }
+}
+
+fn home(key: i64, mask: u64) -> i64 {
+    return ((key as u64 * 0x9E3779B97F4A7C15 >> 24) & mask) as! i64;
+}
+
+// The slot holding `key`, or the empty slot where it would go.
+fn find(slots: const Slot[:], key: i64) -> i64 / { Lru } {
+    let mask = (slots.len - 1) as u64;
+    var i = home(key, mask);
+    loop {
+        let s = slots[i];
+        guard s.node != null && s.key != key else {
+            break;
+        }
+        i = (((i + 1) as u64) & mask) as! i64;
+    }
+    return i;
+}
+
+// Backward-shift deletion: slide later entries of the probe run down over
+// the hole, so no tombstones accumulate. Pool-relative links mean the same
+// wherever the slot sits.
+fn map_remove(slots: Slot[:], at: i64) / { Lru } {
+    let mask = (slots.len - 1) as u64;
+    var i = at;
+    var j = i;
+    loop {
+        j = (((j + 1) as u64) & mask) as! i64;
+        let s = slots[j];
+        guard s.node != null else {
+            break;
+        }
+        let h = home(s.key, mask);
+        if (i < j && (h <= i || h > j)) || (i > j && h <= i && h > j) {
+            slots[i] = s;
+            i = j;
+        }
+    }
+    slots[i].node .= null;
+}
+
+fn unlink(n: Node&) / { Lru } {
+    let p = n.prev;
+    let q = n.next;
+    assert p != null by {
+        runtime_check();
+    };
+    assert q != null by {
+        runtime_check();
+    };
+    p.next .= q;
+    q.prev .= p;
+}
+
+fn link_front(head: Node&, n: Node&) / { Lru } {
+    let q = head.next;
+    assert q != null by {
+        runtime_check();
+    };
+    n.prev .= head;
+    n.next .= q;
+    q.prev .= n;
+    head.next .= n;
+}
+
+// A node in a freed slot if there is one, else a new slot.
+fn alloc(free: excl i64[>..<]&, key: i32, val: i32) -> Node& / { Lru } {
+    let nodes = Lru::nodes();
+    if free.len > 0 {
+        let i = free.pop();
+        nodes[i] = Node { key: key, val: val };
+        return nodes[i];
+    }
+    return nodes.push(Node { key: key, val: val });
+}
+
+fn run() -> i64, i64, i64, i64, u64, i64 / { Lru } {
+    let nodes = Lru::nodes();
+    let nslots = max(16, next_pow2(CAP * 2));
+    let slots = Lru::slots();
+    slots.resize(nslots, Slot { key: 0, node: null });
+    var free: i64[>..<] = [];
+    // Two sentinels: the list is never empty, so no link is null in practice.
+    let head: Node& = nodes.push(Node { key: -1, val: 0 });
+    let tail: Node& = nodes.push(Node { key: -1, val: 0 });
+    head.next .= tail;
+    tail.prev .= head;
+    var count = 0;
+    var hits = 0;
+    var misses = 0;
+    var removes = 0;
+    var r: u64 = 12345;
+    for op in N {
+        r = xs_next(r);
+        let a = xs_mod(r, KEYS);
+        let key = (a * a) / KEYS;   // Skewed towards small keys.
+        let at = find(slots, key);
+        let f0 = slots[at].node;
+        if xs_mod(r >> 40, 16) == 0 {
+            // An invalidation: drop the entry if it is cached.
+            if f0 {
+                // Re-derived from its index: honk0 and honkc reject
+                // rebinding a link of a node reached through a loaded
+                // pool-relative link, which §3.9 allows (docs/findings).
+                let f: Node& = nodes[nodes.index_of(f0)];
+                unlink(f);
+                map_remove(slots, at);
+                free.push(nodes.index_of(f));
+                count--;
+                removes++;
+            }
+            continue;
+        }
+        if f0 {
+            let f: Node& = nodes[nodes.index_of(f0)];
+            f.val += 1;
+            unlink(f);
+            link_front(head, f);
+            hits++;
+            continue;
+        }
+        misses++;
+        var ins = at;
+        if count == CAP {
+            let lru0 = tail.prev;
+            assert lru0 != null by {
+                runtime_check();
+            };
+            let lru: Node& = nodes[nodes.index_of(lru0)];
+            unlink(lru);
+            let lat = find(slots, lru.key);
+            map_remove(slots, lat);
+            free.push(nodes.index_of(lru));
+            count--;
+            // The deletion may have shifted entries in this key's probe
+            // run, so the empty slot found above can be stale.
+            ins = find(slots, key);
+        }
+        let n: Node& = alloc(excl free, key as i32, (key % 1000) as i32);
+        slots[ins] = Slot { key: key as i32, node: n };
+        link_front(head, n);
+        count++;
+    }
+    // Walk the list from most to least recent, so the order is checked too.
+    var walk: u64 = 0;
+    var vals = 0;
+    var cur = head.next;
+    loop {
+        guard cur else {
+            break;
+        }
+        guard cur.key >= 0 else {
+            break;
+        }
+        walk = walk * 31 + cur.key as u64;
+        vals += cur.val;
+        cur .= cur.next;
+    }
+    return hits, misses, removes, count, walk, vals;
+}
+
+program main(args: const u8[:][:]) / { Stdio, Foreign } {
+    with Pool([], []) {
+        let hits, misses, removes, count, walk, vals = run();
+        print(hits);
+        print(misses);
+        print(removes);
+        print(count);
+        print(walk);
+        print(vals);
+    }
+}
