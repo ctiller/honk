@@ -70,6 +70,37 @@ fn alias_target(ast: &mut Ast, aid: AliasId, args: &[TypeId]) -> TypeId {
     crate::resolve_alias::subst_generics(ast, ty, &map)
 }
 
+/// A use of a block-local declaration that writes only the declaration's
+/// own type arguments (all of them, or none for a literal to infer) also
+/// supplies the enclosing functions' parameters it takes on, each meaning
+/// what the enclosing instance binds (language §3.2).
+fn with_captured_args(
+    ast: &mut Ast,
+    generics: &[GenericParam],
+    mut args: Vec<TypeId>,
+    line: crate::diag::Line,
+) -> Vec<TypeId> {
+    let own = generics.iter().filter(|g| !g.captured).count();
+    if own == generics.len() || args.len() != own {
+        return args;
+    }
+    for g in generics.iter().filter(|g| g.captured) {
+        let t = ast.new_type(
+            TypeKind::Generic {
+                name: g.name.clone(),
+                ns: String::new(),
+                args: Vec::new(),
+                varmode: false,
+                expansion_binding: 0,
+                expansion_error: String::new(),
+            },
+            line,
+        );
+        args.push(t);
+    }
+    args
+}
+
 /// Whether type `t` (a generic's bound) names a capability.
 pub fn names_capability(ast: &Ast, t: TypeId) -> bool {
     let (TypeKind::Unresolved { name, ns, .. } | TypeKind::Generic { name, ns, .. }) =
@@ -371,19 +402,25 @@ pub fn resolve_type_names(ast: &mut Ast) {
                 let msg = format!("struct {} has no variable mode (.. applies to enums)", leaf);
                 r.error(did, line, &leaf, msg);
             }
+            let generics = r.ast.structs[sid].generics.clone();
+            let args = with_captured_args(r.ast, &generics, args, line);
             r.ast.types[tid].kind = TypeKind::Struct {
                 st: sid,
                 args,
                 inst: None,
             };
         } else if let Some(eid) = lookup_enum_qualified(r.ast, &leaf, &q_ns, qualified, std) {
+            let generics = r.ast.enums[eid].generics.clone();
+            let args = with_captured_args(r.ast, &generics, args, line);
             r.ast.types[tid].kind = TypeKind::Enum {
                 en: eid,
                 args,
                 varmode,
                 inst: None,
             };
-        } else if lookup_alias_qualified(r.ast, &leaf, &q_ns, qualified, std).is_some() {
+        } else if let Some(aid) = lookup_alias_qualified(r.ast, &leaf, &q_ns, qualified, std) {
+            let generics = r.ast.aliases[aid].generics.clone();
+            let args = with_captured_args(r.ast, &generics, args, line);
             if let TypeKind::Unresolved {
                 args: ref mut a,
                 expansion_error: ref mut e,

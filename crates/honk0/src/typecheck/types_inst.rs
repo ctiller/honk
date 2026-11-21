@@ -282,10 +282,9 @@ impl<'a> TypeCheck<'a> {
         let inst_id = self.ast.new_enum_inst(en, args.clone(), varmode);
         self.ast.enums[en].insts.push(inst_id);
         self.ast.set_type_enum_inst(t, inst_id);
-        let (generics, en_name, en_line, t_line) = (
+        let (generics, en_name, t_line) = (
             self.ast.enums[en].generics.clone(),
             self.ast.enums[en].name.clone(),
-            self.ast.enums[en].line,
             self.ast.types[t].line,
         );
         let bindings = self.bind_generics(&generics, &args, "enum", &en_name, t_line);
@@ -314,41 +313,6 @@ impl<'a> TypeCheck<'a> {
         self.ast.enuminsts[inst_id].validated = true;
         self.typechain.pop();
         self.end_type_build();
-        if self.ast.enuminsts[inst_id].self_rel
-            && self.ast.enuminsts[inst_id].var_class == SizeClass::Resizable
-        {
-            let resizable = |tc: &mut Self, vi: usize| -> bool {
-                let fts: Vec<TypeId> = tc.ast.enuminsts[inst_id].vftypes[vi]
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .collect();
-                fts.into_iter()
-                    .any(|ft| tc.class_of(ft) == SizeClass::Resizable)
-            };
-            let mut tail = 0;
-            while tail < n_variants && !resizable(self, tail) {
-                tail += 1;
-            }
-            for vi in 0..n_variants {
-                let is_res = resizable(self, vi);
-                let fts: Vec<TypeId> = self.ast.enuminsts[inst_id].vftypes[vi]
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .collect();
-                let has_rel = fts.into_iter().any(|ft| self.has_rel_ref_t(ft, false));
-                if !is_res && has_rel {
-                    let en_tid = self.ast.enum_of(en, args.clone(), false, en_line);
-                    let ts = self.type_str(en_tid);
-                    let (tail_name, vi_name) = (
-                        self.ast.enums[en].variants[tail].name.clone(),
-                        self.ast.enums[en].variants[vi].name.clone(),
-                    );
-                    self.error_line(en_line, format!("enum {ts} is resizable (its variant {tail_name}'s payload is), so a whole assignment may replace its variant (§4.4) and its payloads bind only by value (§8.1); the payload of its variant {vi_name} holds self-relative references, which a copy does not keep (§3.9): make them plain or `in pool` references"));
-                }
-            }
-        }
         inst_id
     }
 

@@ -18,8 +18,11 @@ order. `let x;` takes the same path as `var x;`. A declaration's
 case names such a label after it.
 
 `tests/typing/uninitialized_local_later_narrowing_ok.honk` now covers later
-u8 uses of both an initially unassigned var and let. All three checkers
-reject the first use as i64-to-u8 narrowing. The reference path is
-`honki/check/pending.honk` (`undecl_decl`): first assignment still fixes
-the type. Preserve usage constraints through assignment before committing
-an unconstrained literal's default width.
+u8 uses of both an initially unassigned var and let. honk0 and honkc
+reject the first use as i64-to-u8 narrowing. honki passes it: in
+`honki/check/pending.honk` (`lit_width`) a first-assigned integer literal
+takes the one integer type its uses demand, judged only where every other
+use is a literal assignment or a typed `let`/`var` initializer
+(`honki-local-type-unification.md` lists what it still rejects).
+Preserve usage constraints through assignment before committing an
+unconstrained literal's default width.

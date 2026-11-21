@@ -12,6 +12,9 @@ pub struct GenericParam {
     pub default: Option<TypeId>,
     /// `<{F}>`: a function-value parameter (language §7.6).
     pub braced: bool,
+    /// An enclosing function's parameter a block-local declaration takes
+    /// on (language §3.2): a use of the declaration supplies it implicitly.
+    pub captured: bool,
     pub line: Line,
 }
 
