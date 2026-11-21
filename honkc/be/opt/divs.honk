@@ -1,0 +1,347 @@
+// Divisions by powers of two (Validated). A signed remainder by a
+// constant 2^k (1 <= k <= width - 2) that only comparisons with 0 read
+// (`x % 2 == 0`) is `band x, 2^k - 1`: the remainder is 0 exactly when
+// those bits are, so each comparison keeps its outcome (selection makes
+// it one test). A signed quotient by 2^k in a block that a branch on
+// `x & (2^j - 1) == 0` (or on `x % 2^j == 0`, j >= k) enters only when it
+// holds is `sshr x, k`: x is a multiple of 2^k there, so nothing rounds
+// and the shift needs no correction for a negative x. divs_check
+// validates each rewrite: the old instruction and its constant from the
+// snapshot, the new constant, the remainder's readers now, the branch
+// now that guards the quotient.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.edit;
+import be.ir.verify;
+import .util;
+import .fold;
+import .vsnap;
+import .vpass;
+import .thread;
+
+// k when c is 2^k with 1 <= k <= bits - 2, else 0.
+fn log2_of(c: i64, bits: i64) -> i64 {
+    var k = 1;
+    while k <= bits - 2 {
+        if c == 1 << k {
+            return k;
+        }
+        k += 1;
+    }
+    return 0;
+}
+
+fn bits_of(t: be::Ty) -> i64 {
+    return 8 * be::ty_size(t);
+}
+
+// Whether every use of value v (local numbers in uses, zc) compares it
+// with 0, and it has a use.
+fn zero_only(v: i64, vb: i64, uses: const i64[:], zc: const i64[:]) -> bool {
+    return uses[v - vb] > 0 && uses[v - vb] == zc[v - vb];
+}
+
+// The zero-comparison uses of each value: `icmp eq|ne v, c`, c an iconst 0.
+fn zero_compares(f: i64, zc: i64[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    zc.resize(fr.nvals, 0);
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if x.op == ir::Op.Icmp && (x.cc == ir::Cond.Eq || x.cc == ir::Cond.Ne) {
+                let z, isk = const_val(ir::at(x.args, 1));
+                if isk && z == 0 && ir::at(x.args, 0) != ir::at(x.args, 1) {
+                    zc[ir::at(x.args, 0) - fr.vbase] += 1;
+                }
+            }
+            i = x.next;
+        }
+    }
+}
+
+// Whether w (an int value) is 0 exactly when x is a multiple of 2^k:
+// `band x, 2^j - 1` or `srem x, 2^j`, j >= k.
+fn tests_low_bits(w: i64, x: i64, k: i64) -> bool / { ir::Ir } {
+    let d = ir::Ir::values()[w];
+    if d.def != ir::Def.Result {
+        return false;
+    }
+    let y = ir::Ir::insts()[d.at];
+    if y.args.n != 2 || ir::at(y.args, 0) != x {
+        return false;
+    }
+    let c, isk = const_val(ir::at(y.args, 1));
+    let bits = bits_of(ir::ty_of(x));
+    if !isk {
+        return false;
+    }
+    if y.op == ir::Op.Band {
+        return log2_of(c + 1, bits) >= k;
+    }
+    return y.op == ir::Op.Srem && log2_of(c, bits) >= k;
+}
+
+// Whether block b (of function f) runs only where x is a multiple of 2^k:
+// b or a block dominating it has one predecessor edge (npred), from a
+// brif whose other edge goes elsewhere, taken when `icmp eq w, 0` is 1
+// (the first edge) or `icmp ne w, 0` is 0 (the second), w tests_low_bits.
+fn known_multiple(f: i64, b: i64, x: i64, k: i64, idom: const i64[:], npred: const i64[:]) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var l = b - fr.bbase;
+    var n = 0;
+    while l >= 0 && n <= fr.nblocks {
+        n += 1;
+        let d = l + fr.bbase;
+        if npred[l] == 1 && guarded_by(f, d, x, k) {
+            return true;
+        }
+        if idom[l] == l {
+            return false;
+        }
+        l = idom[l];
+    }
+    return false;
+}
+
+// Whether d's one predecessor edge is a brif's edge taken only when x is
+// a multiple of 2^k.
+fn guarded_by(f: i64, d: i64, x: i64, k: i64) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    for q in 0..fr.layout.n {
+        let t = ir::Ir::blocks()[ir::at(fr.layout, q)].last;
+        let y = ir::Ir::insts()[t];
+        if y.op != ir::Op.Brif {
+            continue;
+        }
+        let d0 = ir::Ir::calls()[y.calls.first].dest;
+        let d1 = ir::Ir::calls()[y.calls.first + 1].dest;
+        if (d0 != d) == (d1 != d) {
+            continue;
+        }
+        let cd = ir::Ir::values()[ir::at(y.args, 0)];
+        if cd.def != ir::Def.Result {
+            return false;
+        }
+        let c = ir::Ir::insts()[cd.at];
+        let z, isk = const_val(ir::at(c.args, 1));
+        if c.op != ir::Op.Icmp || !isk || z != 0 || !tests_low_bits(ir::at(c.args, 0), x, k) {
+            return false;
+        }
+        return (c.cc == ir::Cond.Eq && d0 == d) || (c.cc == ir::Cond.Ne && d1 == d);
+    }
+    return false;
+}
+
+// Predecessor edges per block (local numbers), from the placed terminators.
+fn pred_edges(f: i64, npred: i64[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    npred.resize(fr.nblocks, 0);
+    for k in 0..fr.layout.n {
+        let cs = ir::Ir::insts()[ir::Ir::blocks()[ir::at(fr.layout, k)].last].calls;
+        for q in cs.first..cs.first + cs.n {
+            npred[ir::Ir::calls()[q].dest - fr.bbase] += 1;
+        }
+    }
+}
+
+// A new iconst of type t and value v, placed before instruction i (whose
+// predecessor in its block b is prev, -1 if none).
+fn const_before(b: i64, i: i64, prev: i64, t: be::Ty, v: i64) -> i64 / { ir::Ir } {
+    let term = ir::Ir::blocks()[b].last;
+    ir::switch_to(b);
+    let nv = ir::iconst(t, v);
+    let ni = ir::Ir::values()[nv].at;
+    ir::Ir::blocks()[b].last = term;
+    ir::Ir::insts()[term].next = -1;
+    ir::Ir::insts()[ni].next = i;
+    if prev < 0 {
+        ir::Ir::blocks()[b].first = ni;
+    } else {
+        ir::Ir::insts()[prev].next = ni;
+    }
+    return nv;
+}
+
+// Instruction i (a two-operand division) as op of its first operand and
+// a new iconst c.
+fn rewrite_div(b: i64, i: i64, prev: i64, op: ir::Op, c: i64) / { ir::Ir } {
+    let x = ir::Ir::insts()[i];
+    let t = ir::ty_of(ir::at(x.args, 1));
+    let nv = const_before(b, i, prev, t, c);
+    ir::Ir::lists()[x.args.first + 1] = nv;
+    ir::Ir::insts()[i].op = op;
+    ir::Ir::insts()[i].facts = -1;
+}
+
+fn divs_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    var any = false;
+    let fr0 = ir::Ir::funcs()[f];
+    for k in 0..fr0.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr0.layout, k)].first;
+        while i >= 0 {
+            let op = ir::Ir::insts()[i].op;
+            if op == ir::Op.Srem || op == ir::Op.Sdiv {
+                any = true;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    if !any {
+        return;
+    }
+    ir::reopen_body(f);
+    let fr = ir::Ir::funcs()[f];
+    var uses: i64[>..<] = [];
+    use_counts(f, uses);
+    var zc: i64[>..<] = [];
+    zero_compares(f, zc);
+    // Remainders first: a quotient's guard may test one.
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        var prev = -1;
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            let next = x.next;
+            if x.op == ir::Op.Srem {
+                let r = ir::at(x.results, 0);
+                let c, isk = const_val(ir::at(x.args, 1));
+                let lk = log2_of(c, bits_of(ir::ty_of(r)));
+                // (A test of the validator, Config.break_pass, rewrites
+                // every remainder by a power of two.)
+                if isk && lk > 0 && (zero_only(r, fr.vbase, uses, zc) || cfg.break_pass == PASS_DIVS) {
+                    rewrite_div(b, i, prev, ir::Op.Band, c - 1);
+                    ir::Ir::values()[r].facts = -1;
+                    st.divs += 1;
+                }
+            }
+            prev = i;
+            i = next;
+        }
+    }
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    var npred: i64[>..<] = [];
+    pred_edges(f, npred);
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        var prev = -1;
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            let next = x.next;
+            if x.op == ir::Op.Sdiv {
+                let n = ir::at(x.args, 0);
+                let c, isk = const_val(ir::at(x.args, 1));
+                let lk = log2_of(c, bits_of(ir::ty_of(n)));
+                if isk && lk > 0 && known_multiple(f, b, n, lk, idom, npred) {
+                    rewrite_div(b, i, prev, ir::Op.Sshr, lk);
+                    st.divs += 1;
+                }
+            }
+            prev = i;
+            i = next;
+        }
+    }
+    ir::close_reopened();
+}
+
+// The validator (per compilation): every old instruction in its place
+// with its operands, but remainders and quotients divs rewrote; new
+// instructions only iconsts (no facts) before others. A rewritten
+// remainder was `srem x, 2^k` (its constant as the snapshot has it) and
+// is `band x, m`, m an iconst 2^k - 1 of its type, its result without
+// facts and read now only by comparisons with 0; a rewritten quotient
+// was `sdiv x, 2^k` and is `sshr x, s`, s an iconst k, in a block the
+// function as it is now enters only where x is a multiple of 2^k.
+// Returns how many checks fail.
+fn divs_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !same_layout(f, s) {
+        return 1;
+    }
+    var bad = 0;
+    var uses: i64[>..<] = [];
+    use_counts(f, uses);
+    var zc: i64[>..<] = [];
+    zero_compares(f, zc);
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    var npred: i64[>..<] = [];
+    pred_edges(f, npred);
+    var defk: i64[>..<] = [];
+    snap_defs(s, defk);
+    var now: i64[>..] = [];
+    for p in 0..s.blocks.len {
+        if !same_params(f, s, p) {
+            bad += 1;
+        }
+        var q = s.bstart[p];
+        var i = ir::Ir::blocks()[s.blocks[p]].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            let k = hm_get(s.hkeys, s.hvals, i);
+            if k < 0 {
+                if x.op != ir::Op.Iconst || x.results.n != 1 || x.facts >= 0 || ir::Ir::values()[ir::at(x.results, 0)].facts >= 0
+                    || ir::at(x.results, 0) - fr.vbase < s.nvals || x.next < 0 {
+                    bad += 1;
+                }
+            } else if q >= s.bstart[p + 1] || s.insts[q] != i {
+                bad += 1;
+            } else {
+                let old = s.recs[q];
+                if x.op == old.op {
+                    if x.imm != old.imm || x.ref != old.ref || !ops_now(f, s, q, now) || !same_ops(s, q, now) || !same_dests(s, q) {
+                        bad += 1;
+                    }
+                } else if !div_rewrite_ok(f, s, defk, q, uses, zc, idom, npred) {
+                    bad += 1;
+                }
+                q += 1;
+            }
+            i = x.next;
+        }
+        if q != s.bstart[p + 1] {
+            bad += 1;
+        }
+    }
+    return bad;
+}
+
+// Snapshot instruction q, an sdiv or srem by 2^k, rewritten as divs does.
+fn div_rewrite_ok(f: i64, s: Snap&, defk: const i64[:], q: i64, uses: const i64[:], zc: const i64[:], idom: const i64[:], npred: const i64[:]) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let vb = fr.vbase;
+    let x = ir::Ir::insts()[s.insts[q]];
+    let old = s.recs[q];
+    if old.args.n != 2 || x.args.n != 2 || x.calls.n != 0 || x.facts >= 0 || ir::at(x.args, 0) - vb != s.ops[s.ostart[q]] {
+        return false;
+    }
+    let oc = s.ops[s.ostart[q] + 1];
+    if oc < 0 || oc >= defk.len || defk[oc] < 0 || s.recs[defk[oc]].op != ir::Op.Iconst {
+        return false;
+    }
+    let c = s.recs[defk[oc]].imm;
+    let xv = ir::at(x.args, 0);
+    let k = log2_of(c, bits_of(ir::ty_of(xv)));
+    let nc, isk = const_val(ir::at(x.args, 1));
+    if k == 0 || !isk || ir::ty_of(ir::at(x.args, 1)) != s.recs[defk[oc]].ty {
+        return false;
+    }
+    let r = ir::at(x.results, 0);
+    if old.op == ir::Op.Srem && x.op == ir::Op.Band {
+        return nc == c - 1 && ir::Ir::values()[r].facts < 0 && zero_only(r, vb, uses, zc);
+    }
+    if old.op == ir::Op.Sdiv && x.op == ir::Op.Sshr {
+        return nc == k && known_multiple(f, x.blk, xv, k, idom, npred);
+    }
+    return false;
+}
