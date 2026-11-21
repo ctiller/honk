@@ -1,0 +1,308 @@
+// Loads out of loops (licm.honk's, validated by vpass.honk's licm_check):
+// the rules both apply. A load in a loop may run in its preheader
+// instead when
+//   * its address is invariant (licm's test);
+//   * nothing in the loop may write what it reads: no call that may write
+//     memory (call_writes), and every store disjoint from it (mem_disjoint);
+//   * it cannot trap there though the loop might not have reached it:
+//     it reads a stack slot within the slot's bytes, or a fact cfg trusts
+//     says it is in memory (NoTrap), or it is in the loop's header with
+//     nothing before it there but pure instructions and loads (the header
+//     runs right after the preheader).
+// Two accesses are disjoint when one address is the other's plus
+// constants and their bytes do not overlap; when they reach different
+// stack slots or data objects, or one a slot and the other a data object;
+// when one reaches a slot whose address escapes nowhere (fwd.honk's
+// escaping) and the other does not reach it; or when one is made from a
+// parameter of the function a NoAlias fact cfg trusts covers and the
+// other is not (no other pointer reaches that parameter's memory).
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.facts;
+import .util;
+import .fold;
+
+// Address value a as a root and a constant offset: through iadds and
+// isubs of constants (offsets within 2^40).
+fn mem_root(a: i64) -> i64, i64 / { ir::Ir } {
+    var v = a;
+    var off = 0;
+    for n in 0..16 {
+        let d = ir::Ir::values()[v];
+        if d.def != ir::Def.Result {
+            return v, off;
+        }
+        let x = ir::Ir::insts()[d.at];
+        if (x.op != ir::Op.Iadd && x.op != ir::Op.Isub) || x.args.n != 2 {
+            return v, off;
+        }
+        let k, isk = const_val(ir::at(x.args, 1));
+        if !isk || !small(k) || !small(off) {
+            return v, off;
+        }
+        off = if x.op == ir::Op.Iadd {
+            off + k
+        } else {
+            off - k
+        };
+        v = ir::at(x.args, 0);
+    }
+    return v, off;
+}
+
+// What root r is: 1 a stack slot's address, 2 a data object's, else 0;
+// the slot or object, and the address's own offset.
+fn root_kind(r: i64) -> i64, i64, i64 / { ir::Ir } {
+    let d = ir::Ir::values()[r];
+    if d.def != ir::Def.Result {
+        return 0, -1, 0;
+    }
+    let x = ir::Ir::insts()[d.at];
+    if x.op == ir::Op.StackAddr && small(x.imm) {
+        return 1, x.ref, x.imm;
+    }
+    if x.op == ir::Op.DataAddr && small(x.imm) {
+        return 2, x.ref, x.imm;
+    }
+    return 0, -1, 0;
+}
+
+// Whether address value v is made from p (p itself, or an iadd or isub
+// with an operand made from it).
+fn made_from(v: i64, p: i64, depth: i64) -> bool / { ir::Ir } {
+    if v == p {
+        return true;
+    }
+    if depth > 8 {
+        return true;
+    }
+    let d = ir::Ir::values()[v];
+    if d.def != ir::Def.Result {
+        return false;
+    }
+    let x = ir::Ir::insts()[d.at];
+    if x.op != ir::Op.Iadd && x.op != ir::Op.Isub {
+        return false;
+    }
+    return made_from(ir::at(x.args, 0), p, depth + 1) || made_from(ir::at(x.args, 1), p, depth + 1);
+}
+
+// The entry parameter of f root r is, if a NoAlias fact cfg trusts covers
+// it: its value; else -1.
+fn noalias_root(f: i64, cfg: Config, r: i64) -> i64 / { ir::Ir } {
+    let d = ir::Ir::values()[r];
+    let fr = ir::Ir::funcs()[f];
+    if !cfg.facts || d.def != ir::Def.Param || d.at != ir::at(fr.layout, 0) {
+        return -1;
+    }
+    return if ir::has_func_fact(f, ir::FactKind.NoAlias, d.idx, cfg.min) {
+        r
+    } else {
+        -1
+    };
+}
+
+// Whether the n1 bytes at address a1 + o1 and the n2 at a2 + o2 cannot
+// overlap (esc: per slot of f, whether its address escapes).
+fn mem_disjoint(f: i64, cfg: Config, esc: const bool[:], a1: i64, o1: i64, n1: i64, a2: i64, o2: i64, n2: i64) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !small(o1) || !small(o2) {
+        return false;
+    }
+    let r1, f1 = mem_root(a1);
+    let r2, f2 = mem_root(a2);
+    let k1, s1, i1 = root_kind(r1);
+    let k2, s2, i2 = root_kind(r2);
+    let lo1 = f1 + o1 + i1;
+    let lo2 = f2 + o2 + i2;
+    if r1 == r2 || (k1 != 0 && k1 == k2 && s1 == s2) {
+        return lo1 + n1 <= lo2 || lo2 + n2 <= lo1;
+    }
+    if k1 != 0 && k2 != 0 {
+        return true;
+    }
+    if k1 == 1 && !esc[s1 - fr.sbase] {
+        return true;
+    }
+    if k2 == 1 && !esc[s2 - fr.sbase] {
+        return true;
+    }
+    let p1 = noalias_root(f, cfg, r1);
+    if p1 >= 0 && !made_from(a2, p1, 0) {
+        return true;
+    }
+    let p2 = noalias_root(f, cfg, r2);
+    return p2 >= 0 && !made_from(a1, p2, 0);
+}
+
+// Whether no write in body (blocks, local numbers) may reach what load l
+// reads.
+fn load_unwritten(f: i64, cfg: Config, esc: const bool[:], l: i64, body: const i64[:]) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let x = ir::Ir::insts()[l];
+    let a = ir::at(x.args, 0);
+    for lb in body {
+        var i = ir::Ir::blocks()[lb + fr.bbase].first;
+        while i >= 0 {
+            let y = ir::Ir::insts()[i];
+            if y.op == ir::Op.Store {
+                if !mem_disjoint(f, cfg, esc, a, x.imm, x.size, ir::at(y.args, 1), y.imm, y.size) {
+                    return false;
+                }
+            } else if (y.op == ir::Op.Call || y.op == ir::Op.CallIndirect) && call_writes(cfg, i) {
+                return false;
+            }
+            i = y.next;
+        }
+    }
+    return true;
+}
+
+// Whether load l reads memory wherever it runs: a stack slot within its
+// bytes, or a NoTrap fact cfg trusts among facts (its facts' list, as it
+// was) says so.
+fn load_in_memory(cfg: Config, facts: i64, l: i64) -> bool / { ir::Ir } {
+    let x = ir::Ir::insts()[l];
+    let r, off = mem_root(ir::at(x.args, 0));
+    let k, sl, si = root_kind(r);
+    if k == 1 && off + x.imm + si >= 0 && off + x.imm + si + x.size <= ir::Ir::slots()[sl].size {
+        return true;
+    }
+    return cfg.facts && ir::find_fact(facts, ir::FactKind.NoTrap, cfg.min) >= 0;
+}
+
+// Whether load l, in block h, has only pure instructions and loads
+// before it there.
+fn first_effect(h: i64, l: i64) -> bool / { ir::Ir } {
+    var i = ir::Ir::blocks()[h].first;
+    while i >= 0 && i != l {
+        let op = ir::Ir::insts()[i].op;
+        if !pure_op(op) && op != ir::Op.Load {
+            return false;
+        }
+        i = ir::Ir::insts()[i].next;
+    }
+    return i == l;
+}
+
+// The natural loop of header h (local): the blocks that reach a back
+// edge's source (a predecessor h dominates) without passing h, h first.
+fn loop_of(f: i64, h: i64, body: i64[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    var preds: i64[>..<] = [];
+    var succ: i64[>..<] = [];
+    for b in order {
+        succ.clear();
+        ir::successors(ir::Ir::blocks()[b].last, succ);
+        for sb in succ {
+            preds.push(sb - fr.bbase);
+            preds.push(b - fr.bbase);
+        }
+    }
+    var inloop: bool[>..<] = [];
+    inloop.resize(fr.nblocks, false);
+    var work: i64[>..<] = [];
+    for k in 0..preds.len / 2 {
+        if preds[2 * k] == h && rpo[preds[2 * k + 1]] >= 0 && ir::dominates(h, preds[2 * k + 1], idom) {
+            work.push(preds[2 * k + 1]);
+        }
+    }
+    if work.len == 0 {
+        return;
+    }
+    inloop[h] = true;
+    body.push(h);
+    while work.len > 0 {
+        let x = work.pop();
+        if inloop[x] {
+            continue;
+        }
+        inloop[x] = true;
+        body.push(x);
+        for k in 0..preds.len / 2 {
+            if preds[2 * k] == x && rpo[preds[2 * k + 1]] >= 0 {
+                work.push(preds[2 * k + 1]);
+            }
+        }
+    }
+}
+
+// The slot and offset address value a reaches (a stack_addr's result,
+// or an iadd of one and a constant, repeatedly), or (-1, 0).
+fn slot_off(a: i64) -> i64, i64 / { ir::Ir } {
+    var v = a;
+    var off = 0;
+    var n = 0;
+    while n < 16 {
+        n += 1;
+        let d = ir::Ir::values()[v];
+        if d.def != ir::Def.Result {
+            return -1, 0;
+        }
+        let x = ir::Ir::insts()[d.at];
+        if x.op == ir::Op.StackAddr {
+            if !small(x.imm) {
+                return -1, 0;
+            }
+            return x.ref, off + x.imm;
+        }
+        if x.op != ir::Op.Iadd {
+            return -1, 0;
+        }
+        let k, isk = const_val(ir::at(x.args, 1));
+        // (Offsets past 2^40 are no slot's; they could overflow the sum.)
+        if !isk || !small(k) {
+            return -1, 0;
+        }
+        off += k;
+        v = ir::at(x.args, 0);
+    }
+    return -1, 0;
+}
+
+// Per slot of f (local), whether its address escapes: some value made
+// from it is used other than as a load's or store's address or an iadd
+// of a constant.
+fn escaping(f: i64, esc: bool[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    esc.resize(fr.nslots, false);
+    for q in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, q)].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            for j in 0..x.args.n {
+                let a = ir::at(x.args, j);
+                let sl, off = slot_off(a);
+                if sl < 0 {
+                    continue;
+                }
+                var c1 = false;
+                if x.op == ir::Op.Iadd && j == 0 && x.args.n == 2 {
+                    let k1, ck = const_val(ir::at(x.args, 1));
+                    c1 = ck;
+                }
+                let ok = (x.op == ir::Op.Load && j == 0) || (x.op == ir::Op.Store && j == 1) || c1;
+                if !ok {
+                    esc[sl - fr.sbase] = true;
+                }
+            }
+            for c in x.calls.first..x.calls.first + x.calls.n {
+                let ar = ir::Ir::calls()[c].args;
+                for j in 0..ar.n {
+                    let sl, off = slot_off(ir::at(ar, j));
+                    if sl >= 0 {
+                        esc[sl - fr.sbase] = true;
+                    }
+                }
+            }
+            i = x.next;
+        }
+    }
+}
