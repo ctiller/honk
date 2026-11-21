@@ -18,3 +18,11 @@ Each follows the cited text; each needs an acceptance case.
   an i64; through an `i64&` or `const T&` parameter, after the lent
   argument, and in a `for` body (named in the next iteration, §5.1
   liveness), it stays rejected.
+* A callee storing a view of its array reference parameter's storage
+  into that array (`ns.push(N { next: &ns[0] })`) makes the argument
+  hold views of itself (`honki/check/clsstore.honk` arr_self_view, §9.5):
+  `let n = nodes[1].next; nodes.clear(); use n` is rejected after it, as
+  in a loop whose next iteration reads n. A clear of an array variable
+  empties its self-held views (§5.1 rule 4): `nodes[1].next .= &nodes[0];`
+  in main, then a read, `nodes.clear()` and `nodes.len` is accepted; a
+  `pop` there and `h.items.clear()` with `h.cur` into it stay rejected.
