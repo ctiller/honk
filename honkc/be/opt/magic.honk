@@ -132,6 +132,76 @@ fn magic_for(c: u64) -> u64, i64, bool {
     return ml2, s, true;
 }
 
+// The signed form (theorem 5.1's argument, for 64-bit n and d > 0): when
+// 2^(64+s) < m*d <= 2^(64+s) + 2^(s+1), trunc(n / d) is
+// floor(m*n / 2^(64+s)), plus 1 for a negative n. (For n >= 0 it is
+// theorem 4.2 for 63-bit n; for n = -a < 0, with a = qd + r and
+// e = m*d - 2^(64+s), m*n / 2^(64+s) = -q - (r + a*e / 2^(64+s)) / d,
+// whose fraction lies in (0, 1] as 0 < e <= 2^(s+1) and a <= 2^63.)
+fn signed_bound(m: u64, s: i64, c: u64) -> bool {
+    if s < 0 || s > 62 || c == 0 {
+        return false;
+    }
+    let ph, pl = mul128(m, c);
+    let lh, ll = pow128(64 + s);
+    let sh, sl = pow128(s + 1);
+    let uh, ul = add128(lh, ll, sh, sl);
+    return !le128(ph, pl, lh, ll) && le128(ph, pl, uh, ul);
+}
+
+// The multiplier and shift for a signed division by c: m (below 2^63 for
+// the plain form, else used as m - 2^64 with n added back), s.
+fn smagic_for(c: u64) -> u64, i64 {
+    for s in 0..63 {
+        let mh, ml = magic_m(c, s);
+        if mh == 0 && ml < (1 as u64) << 63 && signed_bound(ml, s, c) {
+            return ml, s;
+        }
+    }
+    var l = 0;
+    while l < 64 && ((1 as u64) << (l as! u64)) < c {
+        l += 1;
+    }
+    let mh2, ml2 = magic_m(c, l - 1);
+    return ml2, l - 1;
+}
+
+// The signed quotient n / c as new instructions before i: `isub q2, t`'s
+// op and operands, q2 = sshr q1, s (q1 itself for s = 0), q1 = smulhi n,
+// m (plus n when m is 2^63 or more), t = sshr n, 63.
+fn squotient(b: i64, i: i64, prev: i64[1]&, x: i64, c: u64, brk: bool) -> ir::Op, i64, i64 / { ir::Ir } {
+    let m, s = smagic_for(c);
+    let mm = if brk {
+        m + 1
+    } else {
+        m
+    };
+    let km = const_before(b, i, prev[0], be::Ty.I64, mm as! i64);
+    prev[0] = ir::Ir::values()[km].at;
+    let ma: i64[2] = [x, km];
+    var q1 = op_before(b, i, prev[0], ir::Op.Smulhi, ma);
+    prev[0] = ir::Ir::values()[q1].at;
+    if m >= (1 as u64) << 63 {
+        let aa: i64[2] = [q1, x];
+        q1 = op_before(b, i, prev[0], ir::Op.Iadd, aa);
+        prev[0] = ir::Ir::values()[q1].at;
+    }
+    var q2 = q1;
+    if s > 0 {
+        let ks = const_before(b, i, prev[0], be::Ty.I64, s);
+        prev[0] = ir::Ir::values()[ks].at;
+        let sa: i64[2] = [q1, ks];
+        q2 = op_before(b, i, prev[0], ir::Op.Sshr, sa);
+        prev[0] = ir::Ir::values()[q2].at;
+    }
+    let k63 = const_before(b, i, prev[0], be::Ty.I64, 63);
+    prev[0] = ir::Ir::values()[k63].at;
+    let ta: i64[2] = [x, k63];
+    let t = op_before(b, i, prev[0], ir::Op.Sshr, ta);
+    prev[0] = ir::Ir::values()[t].at;
+    return ir::Op.Isub, q2, t;
+}
+
 // Whether c (an I64 iconst's immediate, read unsigned) is a divisor magic
 // takes: not 0 or 1, not a power of two, below 2^63.
 fn magic_divisor(c: i64) -> bool {
@@ -199,7 +269,7 @@ fn magic_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
         var i = ir::Ir::blocks()[ir::at(fr0.layout, q)].first;
         while i >= 0 {
             let x = ir::Ir::insts()[i];
-            if (x.op == ir::Op.Udiv || x.op == ir::Op.Urem) && x.ty == be::Ty.I64 {
+            if divlike(x.op) && x.ty == be::Ty.I64 {
                 any = true;
             }
             i = x.next;
@@ -217,11 +287,32 @@ fn magic_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
         while i >= 0 {
             let x = ir::Ir::insts()[i];
             let next = x.next;
-            let c, isk = const_val(ir::at(x.args, 1));
-            if (x.op == ir::Op.Udiv || x.op == ir::Op.Urem) && x.ty == be::Ty.I64 && isk && magic_divisor(c) {
+            var c = 0;
+            var isk = false;
+            if divlike(x.op) && x.args.n == 2 {
+                let c2, k2 = const_val(ir::at(x.args, 1));
+                c = c2;
+                isk = k2;
+            }
+            if divlike(x.op) && x.ty == be::Ty.I64 && isk && magic_divisor(c) {
                 let xv = ir::at(x.args, 0);
-                let op, a0, a1 = quotient(b, i, prev, xv, c as! u64, cfg.break_pass == PASS_MAGIC);
-                if x.op == ir::Op.Udiv {
+                let brk = cfg.break_pass == PASS_MAGIC;
+                let signed = x.op == ir::Op.Sdiv || x.op == ir::Op.Srem;
+                var op = ir::Op.Isub;
+                var a0 = -1;
+                var a1 = -1;
+                if signed {
+                    let o2, b0, b1 = squotient(b, i, prev, xv, c as! u64, brk);
+                    op = o2;
+                    a0 = b0;
+                    a1 = b1;
+                } else {
+                    let o2, b0, b1 = quotient(b, i, prev, xv, c as! u64, brk);
+                    op = o2;
+                    a0 = b0;
+                    a1 = b1;
+                }
+                if x.op == ir::Op.Udiv || x.op == ir::Op.Sdiv {
                     ir::Ir::lists()[x.args.first] = a0;
                     ir::Ir::lists()[x.args.first + 1] = a1;
                     ir::Ir::insts()[i].op = op;
@@ -245,7 +336,52 @@ fn magic_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
     ir::close_reopened();
 }
 
+fn divlike(op: ir::Op) -> bool {
+    return op == ir::Op.Udiv || op == ir::Op.Urem || op == ir::Op.Sdiv || op == ir::Op.Srem;
+}
+
 // --- the validator -------------------------------------------------------------
+
+// Whether `op a0, a1` (now) computes trunc(x / c) (signed, 64 bits, c > 0)
+// as squotient makes it, signed_bound holding for its constants.
+fn squotient_ok(op: ir::Op, a0: i64, a1: i64, x: i64, c: u64) -> bool / { ir::Ir } {
+    let t = def_if(a1, ir::Op.Sshr);
+    let q2 = def_if(a0, ir::Op.Sshr);
+    if op != ir::Op.Isub || t < 0 || ir::arg(t, 0) != x {
+        return false;
+    }
+    let k63, i63 = const_val(ir::arg(t, 1));
+    // A shift by s > 0, or none (s = 0).
+    var s = 0;
+    var q1 = a0;
+    if q2 >= 0 {
+        let s2, is = const_val(ir::arg(q2, 1));
+        if !is || s2 <= 0 {
+            return false;
+        }
+        s = s2;
+        q1 = ir::arg(q2, 0);
+    }
+    if !i63 || k63 != 63 {
+        return false;
+    }
+    var added = false;
+    let ad = def_if(q1, ir::Op.Iadd);
+    if ad >= 0 {
+        if ir::arg(ad, 1) != x {
+            return false;
+        }
+        q1 = ir::arg(ad, 0);
+        added = true;
+    }
+    let mh = def_if(q1, ir::Op.Smulhi);
+    if mh < 0 || ir::arg(mh, 0) != x {
+        return false;
+    }
+    let m, km = const_val(ir::arg(mh, 1));
+    // The plain form multiplies by m < 2^63; the added one by m - 2^64.
+    return km && (m < 0) == added && signed_bound(m as! u64, s, c);
+}
 
 // The instruction defining v, if op; else -1.
 fn def_if(v: i64, op: ir::Op) -> i64 / { ir::Ir } {
@@ -310,7 +446,7 @@ fn magic_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
             let x = ir::Ir::insts()[i];
             let k = hm_get(s.hkeys, s.hvals, i);
             if k < 0 {
-                let ok = x.op == ir::Op.Iconst || x.op == ir::Op.Umulhi || x.op == ir::Op.Isub || x.op == ir::Op.Ushr || x.op == ir::Op.Iadd || x.op == ir::Op.Imul;
+                let ok = x.op == ir::Op.Iconst || x.op == ir::Op.Umulhi || x.op == ir::Op.Smulhi || x.op == ir::Op.Isub || x.op == ir::Op.Ushr || x.op == ir::Op.Sshr || x.op == ir::Op.Iadd || x.op == ir::Op.Imul;
                 if !ok || x.facts >= 0 || x.results.n != 1 || ir::at(x.results, 0) - fr.vbase < s.nvals || x.next < 0 {
                     bad += 1;
                 }
@@ -341,7 +477,7 @@ fn magic_ok(f: i64, s: Snap&, defk: const i64[:], q: i64) -> bool / { ir::Ir } {
     let vb = fr.vbase;
     let x = ir::Ir::insts()[s.insts[q]];
     let old = s.recs[q];
-    if (old.op != ir::Op.Udiv && old.op != ir::Op.Urem) || old.ty != be::Ty.I64 || x.args.n != 2 || x.facts >= 0 {
+    if !divlike(old.op) || old.ty != be::Ty.I64 || x.args.n != 2 || x.facts >= 0 {
         return false;
     }
     let oc = s.ops[s.ostart[q] + 1];
@@ -351,8 +487,9 @@ fn magic_ok(f: i64, s: Snap&, defk: const i64[:], q: i64) -> bool / { ir::Ir } {
     }
     let c = s.recs[defk[oc]].imm as! u64;
     let xv = vb + ox;
-    if old.op == ir::Op.Udiv {
-        return quotient_ok(x.op, ir::at(x.args, 0), ir::at(x.args, 1), xv, c);
+    let signed = old.op == ir::Op.Sdiv || old.op == ir::Op.Srem;
+    if old.op == ir::Op.Udiv || old.op == ir::Op.Sdiv {
+        return qok(signed, x.op, ir::at(x.args, 0), ir::at(x.args, 1), xv, c);
     }
     if x.op != ir::Op.Isub || ir::at(x.args, 0) != xv {
         return false;
@@ -367,5 +504,13 @@ fn magic_ok(f: i64, s: Snap&, defk: const i64[:], q: i64) -> bool / { ir::Ir } {
         return false;
     }
     let qx = ir::Ir::insts()[qi.at];
-    return quotient_ok(qx.op, ir::at(qx.args, 0), ir::at(qx.args, 1), xv, c);
+    return qok(signed, qx.op, ir::at(qx.args, 0), ir::at(qx.args, 1), xv, c);
+}
+
+fn qok(signed: bool, op: ir::Op, a0: i64, a1: i64, x: i64, c: u64) -> bool / { ir::Ir } {
+    return if signed {
+        squotient_ok(op, a0, a1, x, c)
+    } else {
+        quotient_ok(op, a0, a1, x, c)
+    };
 }
