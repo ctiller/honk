@@ -20,7 +20,7 @@ pub(super) fn compile_large_c_parallel(
     {
         return false;
     }
-    let jobs = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let jobs = std::thread::available_parallelism().map_or(1, |n| n.get().min(16));
     if jobs < 2 {
         return false;
     }
