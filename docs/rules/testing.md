@@ -25,8 +25,9 @@ recognized keys are `spec` (a list of `docs/design/` heading links), `expect` (`
 `"tool"`, below), `command`, `files`, and `writes` (lists of
 strings, on tool cases only), `stdin` (on tool cases only),
 `stdout`, `stderr` (strings, the second
-read as a list of lines), `exit`, `line`, `column` (integers),
-`counterpart`, `phase`, `message`, `warnings`, `witness`,
+read as a list of lines), `exit`, `line`, `column`, `stack_reserve` (integers;
+`stack_reserve` overrides the target's data-stack reservation in bytes for both
+compilers and `honki`, targets §5.1), `counterpart`, `phase`, `message`, `warnings`, `witness`,
 `tape` (targets §5.5) (strings), and `timeout` (`"short"`, `"moderate"`, `"long"`, or `"eternal"`);
 unknown keys are ignored as in language §2.1:
 

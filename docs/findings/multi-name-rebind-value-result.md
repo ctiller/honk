@@ -1,16 +1,11 @@
-# A multi-name `.=` of a call with a value result
+# `multi_value_reference_results.honk` uses `.=` on a non-reference result
 
-`tests/codegen/multi_value_reference_results.honk` (line 113) writes
-`let rs, rn .= one(sx, sy);` where `one` returns `u8[:]&, i64`, and expects
-`rn` to be `5`. `docs/design/language/03.8-references.md` (§3.8) says only
-that "`let r .= e;` and `var r .= e;` bind `r` as a reference"; nothing says
-what a name bound by `.=` to a non-reference result is. For one name,
-`honki` rejects `let r .= five();` (".= binds a reference: the initializer
-must be a reference, a slice, or storage").
+Language §3.8 (`docs/design/language/03.8-references.md`) specifies that every
+result of a multi-name `.=` declaration (`let a, b .= f();`) must be a
+reference; a non-reference result is a compile error.
 
-`honki/check/tuples.honk` binds `let a, b .= f()` when every result is a
-plain reference and reports "does not define this yet" otherwise.
-
-Options: such a name binds the value (a copy, as `=` would); or a
-temporary the reference names; or every result of a multi-name `.=` must
-be a reference (the case then rejects or changes line 113).
+`tests/codegen/multi_value_reference_results.honk` (line 113) currently writes
+`let rs, rn .= one(sx, sy);` where `one` returns `u8[:]&, i64`. Update line
+113 (and update `honki/check/tuples.honk`, `honk0`, and `honkc` to reject
+non-reference results in multi-name `.=`), and add a reject case under
+`tests/errors_tc/`.
