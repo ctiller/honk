@@ -1,16 +1,11 @@
-# Which operands of `copy` are temporaries is undefined
+# honki accepts `copy` on arithmetic, string literal, and projected rvalue temporaries
 
-`docs/design/language/04.2-construction-contexts.md` says "Copying a
-temporary expression is an error" without saying which expressions are
-temporaries; `docs/design/language/04.1-values-and-passing.md` lists
-rvalues (a literal, a call's result, a constructing expression).
-`honki/check/decls.honk` (`fresh_temp`) rejects only a non-reference call,
-an array literal and a struct literal.
+Language §4.2 (`docs/design/language/04.2-construction-contexts.md`) specifies
+that `copy(x)` rejects any rvalue temporary (§4.1: literals, call results,
+constructing expressions, operator results, or projections of them).
 
-Evidence: `let b = copy(a + 1);` (with `let a = 2;`) is accepted by honki
-built from this change and rejected by `honk0` ("copy of a temporary: the
-value is fresh already"); `copy(mk().a)` for `fn mk() -> S` and
-`copy("abc")` are accepted by honki.
-
-Options: (a) every rvalue of §4.1 is a temporary for `copy`; (b) only a
-call result and a constructing expression are, and §4.2 says so.
+`honki/check/decls.honk` (`fresh_temp`) currently rejects only non-reference
+calls, array literals, and struct literals, accepting `copy(a + 1)`,
+`copy("abc")`, and `copy(mk().a)` (whereas `honk0` rejects them as "copy of a
+temporary: the value is fresh already"). Fix `honki` to reject all §4.1
+rvalue temporaries in `copy(...)` and add reject cases under `tests/errors_tc/`.
