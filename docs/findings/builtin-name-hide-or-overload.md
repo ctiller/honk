@@ -1,16 +1,11 @@
-# Whether a program function hides or overloads a builtin of its name
+# Acceptance case missing for global function hiding builtin `sorry` in `by`
 
-`docs/design/language/11.1-modules-and-globals.md` says the program's
-declarations hide the prelude (built-ins included), yet that functions of
-one name in a namespace are one overload set "whoever declares them" (a
-program's `format` overloads the builtin). With a global
-`fn sorry(n: i64) -> i64` declared, `honki check` rejects
-`assert a.len > 0 by { sorry("x"); };` ("expected a value of type i64,
-got const u8[:]": hidden), while `honkc check` accepts it as `sorry`
-evidence (overloaded); both let a program `format` overload the builtin.
-`honki/check/afevidence.honk` (`evidence_call`, `find_fn`) and
-`tests/proofs/abortfree_by_name_ok.honk` take the hiding reading.
+Language §11.1 (`docs/design/language/11.1-modules-and-globals.md`) specifies
+that a program function hides prelude/built-ins of its name (including
+`sorry`, `fuzz`, and `runtime_check` inside `by` blocks), while `format` joins
+overloads via Koenig lookup on the formatted value's namespace.
 
-Options: (a) a program function hides a builtin of its name, `format`
-excepted (say so); (b) it joins the builtin's overload set (then state the
-signatures of `sorry` and `runtime_check`). A case for the chosen reading.
+Add a reject acceptance case under `tests/errors_tc/` pinning that declaring
+`fn sorry(n: i64) -> i64` hides builtin `sorry` inside
+`assert a.len > 0 by { sorry("x"); };` (`honki` already rejects; `honkc`
+currently overloads it).

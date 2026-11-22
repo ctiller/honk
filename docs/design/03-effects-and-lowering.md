@@ -33,9 +33,10 @@ pub fn step() -> i64 / { Suspend, Emit<i64> } {
 ```
 
 A bare member call of a generic capability (`Emit::emit(42)` for `Emit<T>`)
-names the instantiation among those the enclosing `with`s install or the
-function's written row names, the arguments ranking them as an overload
-set's candidates are ranked (language §7.1); a tie between distinct
+treats the instantiations the enclosing `with`s install or the function's
+written row names as an overload set, ranked by the arguments as in language
+§7.1 — including §8.2 tag dispatch across distinct variant instantiations
+(`Echo<Packet.A>`, `Echo<Packet.B>` for `p: Packet`); a tie between distinct
 instantiations (`Emit::count()` when both `Emit<bool>` and `Emit<i64>` are in
 scope) is an ambiguity compile error, disambiguated by writing the capability's
 type arguments (`Emit<i64>::count()`); with no candidate in scope, `T` is
