@@ -1,16 +1,11 @@
-# Which patterns may be refutable where
+# honki leaves destructuring refutability rules unimplemented
 
-`docs/design/language/06.4-control-expressions.md` lets `if let` and
-`guard let` destructure a variant; the grammar in
-`docs/design/language/14.1-statements-and-expressions.md` also allows
-`let E.V { .. } = e;`, `for E.V { .. } in xs`, `E.V { .. } = e;`, and
-`if let P { .. } = e` or `if let [a, b] = e` (struct and array patterns,
-which always match). No text says whether a variant pattern outside
-`if`/`guard` is an error, a check that fails at run time, or allowed when
-`e`'s type is already `E.V`, nor whether an irrefutable pattern after
-`if`/`guard` is allowed.
+Language §4.4 (`docs/design/language/04.4-assignability.md`) and §6.4
+(`docs/design/language/06.4-control-expressions.md`) specify that variant
+patterns (`E.V { ... }`, including nested inside another pattern) are allowed
+only in `if let` or `guard let`, or where the value's static type is already
+`E.V` (§8.2); an irrefutable pattern (one containing no variant pattern) in
+`if let` or `guard let` is a compile error.
 
-`honki/check/destructure.honk` reports each as not defined yet. Options:
-variant patterns only after `if let`/`guard let` (else a type error), or
-also wherever the value's type is that variant; struct/array patterns after
-`if let` either errors or always-taken branches.
+`honki/check/destructure.honk` currently reports these as not defined yet.
+Implement them in `honki` (and verify `honk0`/`honkc`) and add cases.

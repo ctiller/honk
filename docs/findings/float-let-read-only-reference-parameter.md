@@ -1,15 +1,13 @@
-# Whether a read-only `T&` instance of an adapting float let is a writable reference
+# honki rejects read-only `f64&` parameter with adapting float `let`
 
-`docs/design/language/06.3-conversions.md` makes a writable reference to an
-unannotated float `let` an error; `docs/design/language/09.5-writability.md`
-has a `T&` parameter specialize to the caller's constness, read-only where
-the callee only reads. `tests/typing/float_literal_lets.honk` lets
-`twice(d)` (`fn twice(x: f64&) -> f64 { x * 2 }`) take one "where no use
-relies on its value". With `fn peek(r: f64&) -> f64 { r }`,
-`let k = 0.5; print(f"{peek(k)}"); print(f"{half(k)}");` (`half` taking
-`f32`) is rejected by `honki` ("k is bound to a writable reference here",
-`honki/check/nonneg.honk` `judge_float_refs`) and runs on honk0 and honkc
-(`0.5`, `0.25`).
+Language §6.3 (`docs/design/language/06.3-conversions.md`) specifies that a
+reference to an unannotated adaptable float `let` is read-only (`const f64&`):
+passing it to a read-only `f64&` parameter (`fn peek(r: f64&) -> f64 { r }`)
+is valid, while writing through it or binding it to a writable slot is a
+compile error unconditionally.
 
-Options: (a) any `T&` binding of such a let with a literal use is an
-error; (b) only an instance that writes through it is. A case for peek.
+With `let k = 0.5; print(f"{peek(k)}"); print(f"{half(k)}");` (`half` taking
+`f32`), `honk0` and `honkc` accept and print `0.5` and `0.25`, but `honki`
+rejects (`honki/check/nonneg.honk`, `judge_float_refs`). Fix `honki` to allow
+read-only `f64&` calls and reject writable ones unconditionally, and add a
+case for `peek(k)`.

@@ -23,8 +23,8 @@ array `spare` (§7.5, §9.2, §9.6, §9.7), `honki/check/nestrefs.honk`:
 4. `fn fill() { spare = [Cell { v: gs[0].v }]; }` or `fn fill() {
    spare.clear(); print(f"{gs.len}"); }` called after `gs .= spare;`:
    "cannot call fill: it shrinks spare while gs is still used".
-
-Main also accepted this one, which honki now rejects though it is valid,
-and it needs an ok case: `fn back() { gs .= arr; }`, `aim(); back();
-fill();` with `fill` as in 4 (a nested rebinding adds a root and never
-replaces one); the direct `gs .= spare; gs .= arr; fill();` is accepted.
+5. Under §9.2's root-union rule, straight-line rebinding joins rather than
+   replaces earlier roots, so these also need reject cases:
+   `aim(); e .= arr[0]; spare.clear(); print(e.v);`,
+   `aim(); back(); fill();` (`fn back() { gs .= arr; }`), and in a callee
+   `var h = &ns[0]; h .= o; dst[0] = Box { n: h };`.
