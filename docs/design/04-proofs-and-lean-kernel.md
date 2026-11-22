@@ -25,11 +25,11 @@ code emission):
     names the return value in `ensures`; `old(e)` evaluates `e` at entry),
     `invariant P` on loops (language §6.4), and `decreases D` on loops and
     recursion (language §6.4, §7.8).
-  * A `Check` operation (`index`, `range`, `capacity`, `overflow`, `divide`,
-    `convert`, language §9.3), a call's `requires`, a function's `ensures` (at
-    each return), an `assert`, a loop `invariant`, a `decreases` (language §6.4,
-    §7.8), a refinement binding/assignment/cast, and a `tracked` discharge are
-    obligations taking evidence from `unimplemented < unverified < sorry <
+  * A `Check` (`index`, `range`, `capacity`, `overflow`, `divide`, `convert`,
+    language §9.3), call `requires`, function `ensures` (at each return),
+    `assert`, loop `invariant`, `decreases` (language §6.4, §7.8), refinement
+    binding/assignment/cast, and `tracked` discharge are obligations taking
+    evidence from `unimplemented < unverified < sorry <
     checked < checked_fuzz < fuzz < proven` (§4.4). One with no written `by`
     that automation (§4.2, language §10.5) proves is `proven` (no runtime
     check); else it needs `by { ... }` (`proven`), `by { fuzz(); }` (`fuzz`),
@@ -102,9 +102,9 @@ code emission):
     `checked_fuzz`, `runtime_check()`, and `sorry`), written on a declaration or
     at file top (`verified(proven);`).
   * `abortfree`: no run in `honki` ends in an unhandled `Check` or `Abort`
-    (targets §5.2): every obligation in the function and its callees (block
-    literals judged on their own body; builtins and `extern fn`s are
-    `abortfree`) has tier `>= fuzz` (`fuzz` or `proven`, forbidding
-    `checked_fuzz`, `checked` / `runtime_check()`, and `sorry`), emitting no
-    runtime `Check`, and no unhandled `Abort` escapes.
+    (targets §5.2): every obligation in the function and callees (all 6 `Check`
+    kinds above plus contracts; block literals judged on their body; builtins
+    except `abort`, and `extern fn`s, are `abortfree`) has tier `>= fuzz`,
+    `Check::stack` is eliminated by §7.8's `proven` depth bound (or handled),
+    and no unhandled `Abort` (`abort()` included) escapes.
   * `total`: empty row, `abortfree`, and termination (targets §5.2).

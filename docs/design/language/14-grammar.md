@@ -14,8 +14,8 @@ topdecl := import | verifiedattr ";" | "pub"? (struct | enum | typealias
 
 import := "import" "."? ident ("." ident)* ";" | "import" ident "from" strlit ";"
 declname := ident | ident "::" ident | "::" ident
-qname := "::"? ident ("::" ident)* (tyargs "::" ident)?     (x, ns::x, ::x, ::ns::x, std::ns::x; a capability member C::m, C<T>::m, ns::C::m)
-poolpath := qname tyargs? "." ident     (a capability or capability parameter, then a pool member)
+qname := ("::" | "super" "::")? ident ("::" ident)* (tyargs "::" ident)?     (x, ns::x, ::x, super::C::m, C::m, C<T>::m, ns::C::m)
+poolpath := qname tyargs? "." ident     (a capability or capability parameter, or super::C, then a pool member)
 
 struct := "tracked"? "root"? "struct" declname generics? (";" | "{" fieldlist? structtail* "}")
 structtail := "invariant" expr ";" | dischreq | ".."

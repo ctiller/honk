@@ -1,28 +1,15 @@
 # Reference checker judges only bounds checks under abortfree
 
-`docs/design/04-proofs-and-lean-kernel.md` §4.1 makes `verified(abortfree)`
-cover every obligation of the function and its callees (tier `>= fuzz`)
-and any unhandled `Abort`. `honki/check/abortfree.honk` judges only
-`Check::index`, the `Check::range` of slices, `pop` and `pop_n`, and the
-`Check::capacity` of pushes and appends (a `resize` is undefined).
-Accepted unjudged:
+Proofs §4.1 (`docs/design/04-proofs-and-lean-kernel.md`) specifies that
+`verified(abortfree)` covers every language §9.3 `Check` (`index`, `range`,
+`capacity`, `overflow`, `divide`, `convert`, `stack`), every contract
+obligation, and any unhandled `Abort` (`abort()` included; builtins other
+than `abort` are `abortfree`).
 
-* `Check::overflow`, `Check::divide`, `Check::convert` and `Check::stack`
-  obligations;
-* a call of `abort` or another unhandled `Abort` (§4.1 also calls every
-  builtin abortfree, `abort` among them: which governs is unstated).
-
-Evidence: `honki check` exits 0 on
-`verified(abortfree) fn f(x: i64) -> i64 { return x + 1; }` called from
-`main`. No case covers either item.
-
-Oracle question this raises: reviewed rejections such as
-`tests/errors_tc/checkfree_callee.honk` (`t += get(i, a)`, `t: i64`) and
-`tests/errors_tc/checkfree_block.honk` also hold an unproved
-`Check::overflow` before or around the check their oracle names; once
-overflow is judged, which error is reported is unspecified.
-
-Fix: judge each `docs/design/language/09.3-runtime-checks.md` kind with the
-floor and unhandled `Abort` (settling the `abort` builtin), with a case
-for each; either state which of several errors a rejection reports or make
-those cases' accumulators provably bounded.
+`honki/check/abortfree.honk` currently judges only `Check::index`, slice/`pop`/
+`pop_n` `Check::range`, and push/append `Check::capacity`, accepting
+`Check::overflow`, `Check::divide`, `Check::convert`, `Check::stack`, and
+unhandled `Abort` (`abort()`). Fix `honki` to judge all §9.3 kinds and
+unhandled `Abort`, bound accumulators in `tests/errors_tc/checkfree_callee.honk`
+and `tests/errors_tc/checkfree_block.honk` so only the tested check fails, and
+add acceptance cases for each kind.

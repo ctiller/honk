@@ -25,7 +25,6 @@ Three blockers, in order:
    `if` whose two branches name storage, rooted at both.
 3. With both fixes the check passes, but `honki run` of the case stops
    with "honki: out of fuel" at its default 100,000,000, five times the
-   20,000,000 `honki/driver/suite.honk` (`fuel_of`) gives a case with no
-   `timeout`. What a `timeout` means in honki fuel is unstated
-   (`docs/findings/case-timeout-fuel-unstated.md`), so the case stays
-   failing, and fixes 1 and 2 wait: neither alone turns a listed case.
+   20,000,000 `honki/driver/suite.honk` (`fuel_of`) gives a `"short"` case.
+   Per `docs/rules/testing.md`, `honki` sizes its fuel classes so `"short"`
+   cases fit, so this needs higher fuel or bulk array operations in `honki`.

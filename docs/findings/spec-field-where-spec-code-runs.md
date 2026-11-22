@@ -1,28 +1,12 @@
-# What spec code run by `runtime_check()` sees of a `spec` field
+# honki does not reject `spec` field reads under `runtime_check()`
 
-`docs/design/04.6-spec-types.md` makes "a `spec` field and each value
-given one" spec code, and says each spec type "is erased before code
-emission with the spec code that holds it, except where that code runs";
-"Where spec code runs (a `runtime_check()` discharge, §4.1), it computes
-`int` and `real` exactly". `docs/design/04-proofs-and-lean-kernel.md`
-§4.1 makes `spec` fields ghost. Neither says whether a `spec` field
-exists where a `runtime_check()` runs spec code: whether a claim (or a
-spec function it calls) may read one, and whether `==` on two values of
-the struct compares it there.
+Proofs §4.6 (`docs/design/04.6-spec-types.md`) specifies that `spec` fields
+are erased from runtime layouts even under `runtime_check()`: reading a
+`spec` field inside a runtime-checked claim or spec function it calls is a
+compile error, and runtime `==` and `copy` ignore `spec` fields (matching
+`honk0` and `honkc`).
 
-Case: `tests/proofs/spec_exact_aggregates_and_constants.honk`
-(`same_box`: two `Box { n: 1, v: (1 << 70) * k }` values, `spec v: int`,
-compared with `==` in a spec function a checked `assert` calls). Both
-values agree on `v`, so the case passes whatever `==` does with it.
-
-Evidence: honk0 and honkc erase every `spec` field from struct layouts
-and literals before typing (`crates/honk0/src/erase_proofs.rs`,
-`honkc/front/erase.honk`), so the run-time `same_box` compares `n` only,
-and a checked claim reading `b.v` is not evaluable there ("a ghost name
-cannot be evaluated at run time" in honk0).
-
-Options: (a) a `spec` field exists at run time where checked spec code
-builds or reads its struct (a run-time layout with it for that code);
-(b) checked spec code may not read a `spec` field or compare values
-holding one (a compile error); (c) at run time values compare and copy
-without their `spec` fields, and reading one is an error.
+Update `honki` to reject `spec` field reads in `runtime_check()`-discharged
+claims and spec functions, ignore `spec` fields in runtime `==`/`copy`, and
+add acceptance cases (including `tests/proofs/spec_exact_aggregates_and_constants.honk`
+variants with differing `spec` values and direct `b.v` reads).
