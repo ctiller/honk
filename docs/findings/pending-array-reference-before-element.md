@@ -1,19 +1,10 @@
-# Whether a reference to a `var x = []` before its first element is a use needing T
+# honki rejects taking `&t` on a pending `var t = [];` before its first element
 
-`docs/design/language/04.2-construction-contexts.md` makes `var out = [];`
-a `T[>..]` whose `T` "is fixed by the first mutation that supplies an
-element"; before it `.len` may be read and "any other use that needs `T` is
-a compile error". It does not say whether binding a reference (`let r =
-&t;`, or `t` as a reference argument) needs `T`, nor whether a push through
-that reference fixes `T`.
+Language §4.2 (`docs/design/language/04.2-construction-contexts.md`) specifies
+that taking `&t` on a pending `var t = [];` before its element type `T` is
+fixed is valid, and mutating through that reference (`r.push(7)`) fixes `T`.
 
-`tests/coverage/tcb_pending_ref_format.honk` expects `var t = []; let r =
-&t; r.push(7);` to fix `T` as `i64`. `honki` rejects a probe of those lines
-at the `&t` ("the element type of this array is not known yet (it was
-declared with `= []`): push or append into it first, or annotate the
-declaration", `honki/check/pending.honk`, `pend_use`), which only `.len`,
-`push` and `append` on the variable itself pass.
-
-Options: (a) a reference to the array does not need `T`, and a mutation
-through it fixes `T` (the case stands); (b) a reference needs `T`, so the
-case's second part is a rejection.
+`tests/coverage/tcb_pending_ref_format.honk` exercises `var t = []; let r =
+&t; r.push(7);`, which `honki` (`honki/check/pending.honk`, `pend_use`)
+currently rejects at `&t`. Update `honki/check/pending.honk` to allow `&t`
+and let element-supplying mutations through `r` fix `T`.
