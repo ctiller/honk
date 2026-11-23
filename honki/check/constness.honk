@@ -24,6 +24,7 @@ import .rebind;
 import .nested;
 import .lend;
 import .typeargs;
+import .array;
 
 let CW_ASSIGN: i64 = -1;   // the parameter itself assigned whole
 let CW_PATH: i64 = -2;     // a place reached through it assigned, or anything compound-assigned
@@ -31,6 +32,23 @@ let CW_MODIFY: i64 = -3;   // stepped (`++`, `--`)
 // (A kind >= 0 is the name token of an array method writing it.)
 let CW_STORE: i64 = -1000000;   // what it reaches stored into a writable slot of type (CW_STORE - kind) / 2
 let CW_EXTERN: i64 = -1000000000000;   // given extern function and parameter CW_EXTERN - kind (as CP_FN codes them)
+let CW_GROW: i64 = 1000000000;   // direct parameter growth-only method (token = kind - CW_GROW), allowed under const append (§9.6)
+
+fn is_direct_param(g: Prog&, a: hast::Ast&, e: i64, depth: i64) -> bool {
+    if e < 0 || depth > 16 { return false; }
+    match a.nodes[e].e {
+        Ident _ => {
+            if g.nres[e] == R_LOCAL {
+                let k = scope_of(g, e);
+                if k < 0 { return false; }
+                if g.scopes[k].cparam == -1 { return true; }
+                if g.scopes[k].rinit >= 0 { return is_direct_param(g, a, g.scopes[k].rinit, depth + 1); }
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
 
 // Whether parameter type t specializes to its caller's constness: a
 // reference neither const nor excl, or a slice not const.
@@ -144,13 +162,14 @@ fn binding_param(g: Prog&, a: hast::Ast&, src: const u8[:], init: i64) -> i64 {
     match a.nodes[x].e { Unary u => { if u.op == htok::Kind.BitAnd { x = u.expr; } }, _ => {} }
     match a.nodes[x].e {
         Call c => {
-            if !g.nref[x] { return -1; }
+            if !g.nref[x] && g.nres[x] != R_AMETHOD { return -1; }
             // Only an argument for the callee's own specializing parameter
             // (a T& or u8[:] neither const nor by value) may be what the
             // result names (§9.5); a receiver counts as the first.
             let f = if g.nres[x] == R_FN || g.nres[x] == R_METHOD { g.naux[x] } else { -1 };
             var recv = -1;
             match a.nodes[c.callee].e { Dot d => { recv = d.obj; }, _ => {} }
+            if g.nres[x] == R_AMETHOD && recv >= 0 { return place_param(g, a, src, recv); }
             let extra = if recv >= 0 && f >= 0 && g.fns[f].n == c.args.n + 1 { 1 } else { 0 };
             var p = -1;
             var p2 = -1;
@@ -185,7 +204,7 @@ fn place_param(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> i64 {
             Excl v => { x = v.expr; },
             Dot d => { if is_ref_call(g, a, d.obj) { x = d.obj; } else { return spec_param(g, a, src, g.cur, spec_root(g, a, x)); } },
             Index i => { if is_ref_call(g, a, i.obj) { x = i.obj; } else { return spec_param(g, a, src, g.cur, spec_root(g, a, x)); } },
-            Call _ => { if !g.nref[x] { return -1; } return call_param(g, a, src, x); },
+            Call _ => { if !g.nref[x] && g.nres[x] != R_AMETHOD { return -1; } return call_param(g, a, src, x); },
             _ => { return spec_param(g, a, src, g.cur, spec_root(g, a, x)); },
         }
     }
@@ -193,7 +212,7 @@ fn place_param(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> i64 {
 }
 
 fn is_ref_call(g: Prog&, a: hast::Ast&, e: i64) -> bool {
-    match a.nodes[e].e { Call _ => { return g.nref[e]; }, _ => {} }
+    match a.nodes[e].e { Call _ => { return g.nref[e] || (g.nres[e] == R_AMETHOD && g.nty[e] >= 0 && g.types[g.nty[e]].k == TK.Ref); }, _ => {} }
     return false;
 }
 
@@ -206,6 +225,7 @@ fn call_param(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64) -> i64 {
     let f = if g.nres[x] == R_FN || g.nres[x] == R_METHOD { g.naux[x] } else { -1 };
     var recv = -1;
     match a.nodes[callee].e { Dot d => { recv = d.obj; }, _ => {} }
+    if g.nres[x] == R_AMETHOD && recv >= 0 { return place_param(g, a, src, recv); }
     let extra = if recv >= 0 && f >= 0 && g.fns[f].n == c.n + 1 { 1 } else { 0 };
     var p = -1;
     for j in 0..c.n + extra {
@@ -326,7 +346,7 @@ fn view_param(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> i64 {
     }
     // (a call's slice result is as writable as what it returns, §9.5)
     let vcall = is_call(a, x) && !g.nref[x] && g.nty[x] >= 0 && g.types[settle(g, g.nty[x])].k == TK.Slice;
-    if !is_place(g, a, x) && !is_ref_call(g, a, x) && !vcall { return -1; }
+    if !is_place(g, a, x) && !is_ref_call(g, a, x) && g.nres[x] != R_AMETHOD && !vcall { return -1; }
     return if vcall { call_param(g, a, src, x) } else { place_param(g, a, src, x) };
 }
 
@@ -348,10 +368,18 @@ fn note_constness(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, recv: i64, 
         let arg = if recv >= 0 { if i == 0 { recv } else { hast::at(a, args, i - 1) } } else { hast::at(a, args, i) };
         let x = unref(a, arg);
         let sl = g.types[g.pinfo[fi.first + i].ty].k == TK.Slice;
-        if ro_given(g, a, g.pinfo[fi.first + i].ty, arg) { g.cro.push(f); g.cro.push(i); continue; }
+        if ro_given(g, a, g.pinfo[fi.first + i].ty, arg) {
+            let ca = !sl && is_place(g, a, x) && receiver_right(g, a, x) == 4;
+            g.cro.push(f);
+            g.cro.push(if ca { -1 - i } else { i });
+            continue;
+        }
         if !sl && is_place(g, a, x) { note_wref(g, a, src, x, a.nodes[x].pos); }
         let p = place_param(g, a, src, x);
-        if p >= 0 { g.cf.push(p / CP_FN); g.cf.push(p % CP_FN); g.cf.push(f); g.cf.push(i); }
+        if p >= 0 {
+            let cf_i = if is_direct_param(g, a, x, 0) { i } else { -1 - i };
+            g.cf.push(p / CP_FN); g.cf.push(p % CP_FN); g.cf.push(f); g.cf.push(cf_i);
+        }
         else if p <= CP_PEND { g.cfp.push(CP_PEND - p); g.cfp.push(f); g.cfp.push(i); }
     }
     // A default the call omits is its argument (§7.1): a read-only one
@@ -438,14 +466,25 @@ fn render_reach(g: Prog&, t: i64, ro: bool, seen: i64[>..]&) -> bool {
 
 // The first write (its index in cw) through parameter p of f, there or
 // where f passes it on, or -1; seen holds the pairs already searched.
-fn first_write(g: Prog&, f: i64, p: i64, seen: i64[>..]&) -> i64 {
-    for i in 0..seen.len / 2 { if seen[2 * i] == f && seen[2 * i + 1] == p { return -1; } }
+// When ca is true (`const append` argument, §9.6), growth-only array methods
+// (`push`, `append`, `reserve`) are permitted.
+fn first_write(g: Prog&, f: i64, p: i64, ca: bool, seen: i64[>..]&) -> i64 {
+    let key = p * 2 + (if ca { 1 } else { 0 });
+    for i in 0..seen.len / 2 { if seen[2 * i] == f && seen[2 * i + 1] == key { return -1; } }
     seen.push(f);
-    seen.push(p);
-    for i in 0..g.cw.len / 4 { if g.cw[4 * i] == f && g.cw[4 * i + 1] == p { return 4 * i; } }
+    seen.push(key);
+    for i in 0..g.cw.len / 4 {
+        if g.cw[4 * i] == f && g.cw[4 * i + 1] == p {
+            if ca && g.cw[4 * i + 3] >= CW_GROW { continue; }
+            return 4 * i;
+        }
+    }
     for i in 0..g.cf.len / 4 {
         if g.cf[4 * i] == f && g.cf[4 * i + 1] == p {
-            let w = first_write(g, g.cf[4 * i + 2], g.cf[4 * i + 3], seen);
+            let raw = g.cf[4 * i + 3];
+            let sub = raw < 0;
+            let np = if sub { -1 - raw } else { raw };
+            let w = first_write(g, g.cf[4 * i + 2], np, ca && !sub, seen);
             if w >= 0 { return w; }
         }
     }
@@ -486,8 +525,9 @@ fn judge_constness(g: Prog&, a: hast::Ast&, src: const u8[:]) {
             else if kind == CW_PATH { error(g, pos, "cannot assign through this path (const, or a read-only instantiation, §9.5)"); }
             else if kind == CW_MODIFY { error(g, pos, "cannot modify through this path (const, or a read-only instantiation, §9.5)"); }
             else if kind >= 0 {
+                let mtok = if kind >= CW_GROW { kind - CW_GROW } else { kind };
                 var m: u8[>..] = [];
-                format(m, f"cannot .{name_text(a, src, kind)} through a non-writable value (let, const, or a read-only instantiation, §9.5)");
+                format(m, f"cannot .{name_text(a, src, mtok)} through a non-writable value (let, const, or a read-only instantiation, §9.5)");
                 error(g, pos, m);
             }
             if failed(g) { return; }
@@ -513,7 +553,10 @@ fn judge_constness(g: Prog&, a: hast::Ast&, src: const u8[:]) {
     }
     for i in 0..g.cro.len / 2 {
         var seen: i64[>..] = [];
-        let w = first_write(g, g.cro[2 * i], g.cro[2 * i + 1], seen);
+        let raw = g.cro[2 * i + 1];
+        let ca = raw < 0;
+        let p = if ca { -1 - raw } else { raw };
+        let w = first_write(g, g.cro[2 * i], p, ca, seen);
         if w < 0 { continue; }
         let kind = g.cw[w + 3];
         let pos = a.nodes[g.cw[w + 2]].pos;
@@ -544,8 +587,9 @@ fn judge_constness(g: Prog&, a: hast::Ast&, src: const u8[:]) {
         else if kind == CW_PATH { error(g, pos, "cannot assign through this path (const, or a read-only instantiation, §9.5)"); }
         else if kind == CW_MODIFY { error(g, pos, "cannot modify through this path (const, or a read-only instantiation, §9.5)"); }
         else {
+            let mtok = if kind >= CW_GROW { kind - CW_GROW } else { kind };
             var m: u8[>..] = [];
-            format(m, f"cannot .{name_text(a, src, kind)} through a non-writable value (let, const, or a read-only instantiation, §9.5)");
+            format(m, f"cannot .{name_text(a, src, mtok)} through a non-writable value (let, const, or a read-only instantiation, §9.5)");
             error(g, pos, m);
         }
         return;
