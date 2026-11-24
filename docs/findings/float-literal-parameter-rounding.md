@@ -10,5 +10,5 @@ No acceptance case under `tests/` yet pins this: with
 -1.0000000596046448, 1);` must print `[1.0000001, -1.0000001]`, and
 `twice(fs, 1.0000000596046448)` must print `[2.0000002]` (`honki` already
 matches; `honkc` currently prints `[1.0, -1.0]` / `[2.0]`). Add an ok case
-under `tests/` pinning these values. Related:
-`docs/findings/honki-literal-borrow-verdicts-uncovered.md` item 1.
+under `tests/` pinning these values (acceptance without rounding values is
+covered by `tests/typing/float_literal_param_adapt_ok.honk`).
