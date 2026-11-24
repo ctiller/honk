@@ -15,11 +15,112 @@ import .ownstore;
 import .names;
 import .elemcopy;
 import .retroots;
+import .nonneg;
+
+fn is_in_nl(g: Prog&, name: i64) -> bool {
+    var i = 0;
+    while i + 1 < g.nl_refs.len { if g.nl_refs[i] == name { return true; } i += 2; }
+    var j = 0;
+    while j + 3 < g.nl_calls.len { if g.nl_calls[j] == name { return true; } j += 4; }
+    return false;
+}
+
+fn exact_opt_src(g: Prog&, a: hast::Ast&, px: i64) -> bool {
+    if px < 0 || g.nty[px] < 0 { return false; }
+    match a.nodes[px].e { NullLit => { return true; }, _ => {} }
+    if g.types[settle(g, g.nty[px])].k != TK.Opt {
+        if !is_place(g, a, px) { return false; }
+        var q = px;
+        while q >= 0 {
+            match a.nodes[q].e {
+                Dot d => { let ot = g.nty[d.obj]; if g.nref[q] || (ot >= 0 && (g.types[settle(g, ot)].k == TK.Ref || g.types[settle(g, ot)].k == TK.Opt)) { return false; } q = d.obj; },
+                Index x => { let ot = g.nty[x.obj]; if ot >= 0 && (g.types[settle(g, ot)].k == TK.Slice || g.types[settle(g, ot)].k == TK.Ref || g.types[settle(g, ot)].k == TK.Opt) { return false; } q = x.obj; },
+                Excl ex => { q = ex.expr; },
+                Ident _ => { break; },
+                _ => { return false; },
+            }
+        }
+        let pr = place_root(a, px);
+        if pr < 0 { return false; }
+        let k2 = scope_of(g, pr);
+        if k2 < 0 || g.scopes[k2].is_ref { return false; }
+        let kt = g.types[settle(g, g.scopes[k2].ty)].k;
+        return kt != TK.Opt && kt != TK.Slice;
+    }
+    if g.loops % BLOCK_LOOP != 0 || (g.cur >= 0 && g.fns[g.cur].outer >= 0) { return false; }
+    match a.nodes[px].e {
+        Ident _ => {
+            let k2 = scope_of(g, px);
+            return k2 >= 0 && !g.scopes[k2].is_ref && !g.scopes[k2].mutable && g.scopes[k2].rname >= 0 && g.scopes[k2].rname2 == -2 && g.scopes[k2].xr < 0 && !is_in_nl(g, g.scopes[k2].name);
+        },
+        _ => {},
+    }
+    return false;
+}
+
+fn expr_has_tok(a: hast::Ast&, src: const u8[:], e: i64, tok: i64) -> bool {
+    if e < 0 { return false; }
+    let lo = a.nodes[e].pos; let hi = a.nodes[e].end;
+    for nd in 0..a.nodes.len {
+        if a.nodes[nd].pos < lo || a.nodes[nd].end > hi { continue; }
+        match a.nodes[nd].e { Ident id => { if same_name(a, src, id.name.tok, tok) { return true; } }, _ => {} }
+    }
+    return false;
+}
+
+fn expr_hits_p_or_sm(a: hast::Ast&, src: const u8[:], params: hast::List, e: i64, ptok: i64, sm: u64) -> bool {
+    if expr_has_tok(a, src, e, ptok) { return true; }
+    for pi in 0..params.n {
+        if pi < 64 && ((sm >> pi) & 1) == 1 && expr_has_tok(a, src, e, a.params[hast::at(a, params, pi)].name) { return true; }
+    }
+    return false;
+}
+
+fn param_escapes_or_untracked(g: Prog&, a: hast::Ast&, src: const u8[:], fi: FnInfo, tf: i64, d: i64, sm: u64) -> bool {
+    if fi.decl < 0 || tf < 0 || tf + 1 >= g.toff.len { return true; }
+    let fd = fn_decl_of(a, fi.decl);
+    if d < 0 || d >= fd.params.n { return true; }
+    let ptok = a.params[hast::at(a, fd.params, d)].name;
+    for jj in g.toff[tf]..g.toff[tf + 1] {
+        let nd = g.tnodes[jj];
+        match a.nodes[nd].e {
+            VarDecl vd => { for i in 0..vd.inits.n { if expr_hits_p_or_sm(a, src, fd.params, hast::at(a, vd.inits, i), ptok, sm) { return true; } } for i in 0..vd.names.n { for pi in 0..fd.params.n { if pi < 64 && ((sm >> pi) & 1) == 1 && same_name(a, src, a.params[hast::at(a, fd.params, pi)].name, hast::at(a, vd.names, i)) { return true; } } } },
+            For fx => { for pi in 0..fd.params.n { if pi < 64 && ((sm >> pi) & 1) == 1 && ((fx.name >= 0 && same_name(a, src, a.params[hast::at(a, fd.params, pi)].name, fx.name)) || (fx.idx >= 0 && same_name(a, src, a.params[hast::at(a, fd.params, pi)].name, fx.idx))) { return true; } } },
+            DeclStmt _ => { return true; },
+            StructLit sl => { for i in 0..sl.inits.n { if expr_hits_p_or_sm(a, src, fd.params, a.inits[hast::at(a, sl.inits, i)].val, ptok, sm) { return true; } } },
+            ArrayLit al => { for i in 0..al.elems.n { if expr_hits_p_or_sm(a, src, fd.params, hast::at(a, al.elems, i), ptok, sm) { return true; } } if expr_hits_p_or_sm(a, src, fd.params, al.fill, ptok, sm) { return true; } },
+            Call c => { for i in 0..c.args.n { if expr_hits_p_or_sm(a, src, fd.params, hast::at(a, c.args, i), ptok, sm) { return true; } } match a.nodes[c.callee].e { Dot dt => { if expr_hits_p_or_sm(a, src, fd.params, dt.obj, ptok, sm) { return true; } }, _ => {} } },
+            Return r => { for i in 0..r.vals.n { if expr_has_tok(a, src, hast::at(a, r.vals, i), ptok) { return true; } } },
+            Unary u => { if u.op == htok::Kind.BitAnd && expr_hits_p_or_sm(a, src, fd.params, u.expr, ptok, sm) { return true; } },
+            Assign asgn => {
+                for i in 0..asgn.rhs.n { if expr_has_tok(a, src, hast::at(a, asgn.rhs, i), ptok) { return true; } }
+                var hits_p = false;
+                for i in 0..asgn.lhs.n { let lx = hast::at(a, asgn.lhs, i); if expr_has_tok(a, src, lx, ptok) { hits_p = true; } for pi in 0..fd.params.n { if pi < 64 && ((sm >> pi) & 1) == 1 && expr_has_tok(a, src, lx, a.params[hast::at(a, fd.params, pi)].name) { return true; } } }
+                if hits_p {
+                    for i in 0..asgn.rhs.n {
+                        let rx = hast::at(a, asgn.rhs, i);
+                        var ok = false;
+                        match a.nodes[rx].e {
+                            NullLit => { ok = true; },
+                            Ident rid => { for pi in 0..fd.params.n { if pi < 64 && ((sm >> pi) & 1) == 1 && same_name(a, src, a.params[hast::at(a, fd.params, pi)].name, rid.name.tok) { ok = true; } } },
+                            _ => {},
+                        }
+                        if !ok { return true; }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
 
 // Holder k now holds what f's parameters in sm, stored into parameter d,
 // may view: the roots of the arguments for them (§5.1).
 fn store_from_args(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, recv: i64, args: hast::List, d: i64, sm: u64, k: i64) {
     let fi = g.fns[f];
+    var nl_hit = false;
+    var nl_all = true;
     for s in 0..fi.n {
         if s >= 64 || (sm >> s) & 1 == 0 {
             continue;
@@ -38,6 +139,7 @@ fn store_from_args(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, recv: i64,
         }
         let sx = arg_or_default(g, a, f, recv, args, s);
         if sx < 0 {
+            nl_all = false;
             continue;
         }
         let st = g.types[g.pinfo[fi.first + s].ty];
@@ -47,13 +149,42 @@ fn store_from_args(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, recv: i64,
             let ch = copy_holder(g, a, src, f, recv, args, d, s);
             if ch >= 0 {
                 copy_records(g, k, ch);
+                nl_all = false;
                 continue;
+            }
+            if st.k == TK.Opt {
+                note_nl_flow_expr(g, a, g.scopes[k].name, sx, 0);
+                let px = strip_lend(a, sx);
+                let is_null = match a.nodes[px].e { NullLit => { true }, _ => { false } };
+                let sr = if g.nty[px] >= 0 && g.types[settle(g, g.nty[px])].k == TK.Opt { root(g, a, px) } else if is_place(g, a, px) { owner(g, a, px) } else { root(g, a, px) };
+                if (is_null || sr.name >= 0) && exact_opt_src(g, a, px) {
+                    var escaped = holds_wref(g, fi.ret, 0, g.types[g.pinfo[fi.first + d].ty].a);
+                    let tf = if fi.decl >= 0 { top_at(g, a, a.decls[fi.decl].pos) } else { -1 };
+                    let has_sum = tf >= 0 && tf < g.sum_off.len && g.sum_off[tf] >= 0;
+                    if !has_sum || param_escapes_or_untracked(g, a, src, fi, tf, d, sm) { escaped = true; }
+                    for d2 in 0..fi.n {
+                        if d2 == d { continue; }
+                        if own_stored(g, a, f, d2, d) { escaped = true; }
+                        if has_sum && d2 < g.sum_n[tf] && d < 64 && ((g.seff[g.sum_off[tf] + d2] as! u64) >> d) & 1 == 1 { escaped = true; }
+                    }
+                    if !escaped {
+                        if !is_null { add_store(g, k, sr); }
+                        nl_hit = true;
+                    } else {
+                        nl_all = false;
+                    }
+                } else {
+                    nl_all = false;
+                }
+            } else {
+                nl_all = false;
             }
             if may_elem(g, a, sx) {
                 add_store(g, k, root(g, a, sx));
             }
             continue;
         }
+        nl_all = false;
         // A reference to an element, stored as itself: into its array.
         if st.k == TK.Ref && !holds_view(g, st.a) {
             let px = strip_lend(a, sx);
@@ -91,6 +222,15 @@ fn store_from_args(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, recv: i64,
         while x >= 0 {
             add_store(g, k, Root { depth: g.xroots[x], name: g.xroots[x + 1] });
             x = g.xroots[x + 2];
+        }
+    }
+    if nl_hit && nl_all && (g.cur < 0 || g.fns[g.cur].outer < 0) && (g.loops % BLOCK_LOOP == 0 || a.toks[g.scopes[k].name].pos >= g.loop_from) {
+        let dx = arg_at(a, recv, args, d);
+        let dxs = if dx >= 0 { strip_lend(a, dx) } else { -1 };
+        for ci in 0..g.nl_calls.len / 4 {
+            let cp = g.nl_calls[4 * ci + 1];
+            let cp0 = if cp < 0 { -1 - cp } else { cp };
+            if g.nl_calls[4 * ci] == g.scopes[k].name && g.nl_calls[4 * ci + 2] == f && g.nl_calls[4 * ci + 3] == d && (dx < 0 || cp0 == a.nodes[dx].pos || cp0 == a.nodes[dxs].pos) { g.nl_calls[4 * ci] = -1; }
         }
     }
 }
