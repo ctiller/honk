@@ -1,10 +1,151 @@
-// Global grow-shrink view checks (language �5.2): detecting views into
+// Global grow-shrink view checks (language §5.2): detecting views into
 // global grow-shrink arrays stored into global initializers.
 namespace hchk;
 import syntax.ast;
 import syntax.token;
 import .types;
 import .names;
+import .retroots;
+import .dispatch;
+import .gsglobal_fn;
+
+fn is_gs_arr(g: Prog&, t: i64) -> bool {
+    if t < 0 { return false; }
+    var u = g.types[settle(g, t)];
+    if (u.k == TK.Ref || u.k == TK.Opt) && u.a >= 0 { u = g.types[settle(g, u.a)]; }
+    return u.k == TK.Arr && u.b == A_GROWSHRINK;
+}
+
+fn is_whole_gs_ref(g: Prog&, slot: i64) -> bool {
+    if slot < 0 {
+        return false;
+    }
+    let u = g.types[settle(g, slot)];
+    if (u.k != TK.Ref && u.k != TK.Opt) || u.a < 0 {
+        return false;
+    }
+    let a = g.types[settle(g, u.a)];
+    return a.k == TK.Arr && a.b == A_GROWSHRINK;
+}
+
+fn type_has_gs(g: Prog&, t: i64, depth: i64) -> bool {
+    if t < 0 || depth > 8 {
+        return false;
+    }
+    let u = g.types[settle(g, t)];
+    match u.k {
+        Arr => { return u.b == A_GROWSHRINK; },
+        Array => { return type_has_gs(g, u.a, depth + 1); },
+        Ref => { return type_has_gs(g, u.a, depth + 1); },
+        Opt => { return type_has_gs(g, u.a, depth + 1); },
+        Struct => {
+            let si = g.structs[u.a];
+            for i in 0..si.n {
+                if type_has_gs(g, g.flds[si.first + i].ty, depth + 1) {
+                    return true;
+                }
+            }
+        },
+        Variant => {
+            let vi = g.vars[g.enums[u.a].first + u.b];
+            for i in 0..vi.fn_ {
+                if type_has_gs(g, g.flds[vi.ffirst + i].ty, depth + 1) {
+                    return true;
+                }
+            }
+        },
+        Enum => {
+            let ei = g.enums[u.a];
+            for v in 0..ei.n {
+                let vi = g.vars[ei.first + v];
+                for i in 0..vi.fn_ {
+                    if type_has_gs(g, g.flds[vi.ffirst + i].ty, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+fn gs_global_arg(g: Prog&, a: hast::Ast&, e: i64, depth: i64) -> i64 {
+    if e < 0 || depth > 8 {
+        return -1;
+    }
+    var cur = e;
+    while cur >= 0 {
+        match a.nodes[cur].e {
+            Excl x => { cur = x.expr; },
+            ProofBy p => { cur = p.expr; },
+            Unary u => {
+                if u.op == htok::Kind.BitAnd {
+                    cur = u.expr;
+                } else {
+                    break;
+                }
+            },
+            _ => { break; },
+        }
+    }
+    if cur < 0 {
+        return -1;
+    }
+    let n0 = gs_global_base(g, a, cur);
+    if n0 >= 0 {
+        return n0;
+    }
+    match a.nodes[cur].e {
+        Call c => {
+            let f = summarized_callee(g, cur);
+            if f >= 0 {
+                let m = g.rtb_n;
+                let nt = rs_terms_for(g, f);
+                var gn = -1;
+                for j in 0..(if nt > 0 { nt } else { 0 }) {
+                    let kind = g.rtb[m + 2 * j];
+                    let idx = g.rtb[m + 2 * j + 1];
+                    if kind == RS_PARAM || kind == RS_GSV {
+                        gn = gs_global_arg(g, a, call_arg(g, a, cur, idx), depth + 1);
+                        if gn >= 0 { break; }
+                    }
+                }
+                g.rtb_n = m;
+                return gn;
+            }
+            return -1;
+        },
+        If b => {
+            let n1 = gs_global_arg(g, a, b.then_b, depth + 1);
+            if n1 >= 0 { return n1; }
+            return gs_global_arg(g, a, b.else_b, depth + 1);
+        },
+        Block b => {
+            return gs_global_arg(g, a, b.tail, depth + 1);
+        },
+        _ => {},
+    }
+    let xt = g.nty[cur];
+    if xt < 0 || !type_has_gs(g, xt, 0) {
+        return -1;
+    }
+    var r = cur;
+    while r >= 0 {
+        match a.nodes[r].e {
+            Ident _ => {
+                if g.nres[r] == R_GLOBAL {
+                    return g.globals[g.naux[r]].name;
+                }
+                return -1;
+            },
+            Dot d => { r = d.obj; },
+            Index x => { r = x.obj; },
+            _ => { return -1; },
+        }
+    }
+    return -1;
+}
 
 // The global grow-shrink array at the base of an element path e (an Index
 // or Dot over one), or -1.
@@ -63,7 +204,7 @@ fn gs_global_base(g: Prog&, a: hast::Ast&, e: i64) -> i64 {
 // The leaf of e viewing a global grow-shrink array's elements (a slice of
 // it, an element reference, its bytes, converted to a slice, or inside a
 // literal or branch), and that global's name; -1 if none. A whole-array
-// reference (`T[>..<]&` or `T[>..<]?`) is allowed (§5.2).
+// reference (`T[>..<]&` or `T[>..<]?`) is allowed (Â§5.2).
 fn gs_global(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, slot: i64) -> i64, i64 {
     if e < 0 || (slot >= 0 && !holds_view(g, settle(g, slot))) {
         return -1, -1;
@@ -221,13 +362,52 @@ fn gs_global(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, slot: i64) -> i6
                         }
                     }
                 }
-            } else if (g.nres[e] == R_FN || g.nres[e] == R_METHOD) && g.naux[e] >= 0 && g.naux[e] < g.fns.len && slot >= 0 && holds_view(g, slot) {
+            } else if (g.nres[e] == R_FN || g.nres[e] == R_METHOD) && g.naux[e] >= 0 && g.naux[e] < g.fns.len && slot >= 0 && holds_view(g, settle(g, slot)) {
                 let fi = g.fns[g.naux[e]];
                 let extra = if g.nres[e] == R_METHOD {
                     1
                 } else {
                     0
                 };
+                if !is_whole_gs_ref(g, slot) {
+                    let f = summarized_callee(g, e);
+                    if f >= 0 {
+                        let m = g.rtb_n;
+                        let nt = rs_terms_for(g, f);
+                        for j in 0..(if nt > 0 { nt } else { 0 }) {
+                            let kind = g.rtb[m + 2 * j];
+                            let idx = g.rtb[m + 2 * j + 1];
+                            if kind == RS_GSV {
+                                let gn = gs_global_arg(g, a, call_arg(g, a, e, idx), 0);
+                                if gn >= 0 {
+                                    g.rtb_n = m;
+                                    return e, gn;
+                                }
+                            }
+                        }
+                        g.rtb_n = m;
+                        if g.rs_at == -2 {
+                            let gn = gs_fn_body(g, a, src, f, e, slot, 0);
+                            if gn >= 0 { return e, gn; }
+                        }
+                    } else if g.rs_at == -2 {
+                        let d = disp_of(g, e);
+                        if d >= 0 {
+                            for v in 0..g.disp[d + 2] {
+                                let gn = gs_fn_body(g, a, src, g.disp[d + 3 + v], e, slot, 0);
+                                if gn >= 0 { return e, gn; }
+                            }
+                        } else if g.fns[g.naux[e]].decl >= 0 {
+                            let gn = gs_fn_body(g, a, src, g.naux[e], e, slot, 0);
+                            if gn >= 0 { return e, gn; }
+                        } else {
+                            for i in 0..(extra + c.args.n) {
+                                let gn = gs_global_arg(g, a, call_arg(g, a, e, i), 0);
+                                if gn >= 0 { return e, gn; }
+                            }
+                        }
+                    }
+                }
                 if extra == 1 {
                     match a.nodes[c.callee].e {
                         Dot d => {
@@ -283,8 +463,12 @@ fn gs_block_val(g: Prog&, a: hast::Ast&, src: const u8[:], stmts: hast::List, v:
                     while j >= 0 {
                         match a.nodes[hast::at(a, stmts, j)].e {
                             VarDecl vd => {
-                                if vd.names.n == 1 && vd.inits.n == 1 && hast::at(a, vd.names, 0) == g.ndecl[v] {
-                                    return gs_block_val(g, a, src, stmts, hast::at(a, vd.inits, 0), slot, depth + 1);
+                                if vd.inits.n == 1 {
+                                    for ni in 0..vd.names.n {
+                                        if hast::at(a, vd.names, ni) == g.ndecl[v] {
+                                            return gs_block_val(g, a, src, stmts, hast::at(a, vd.inits, 0), slot, depth + 1);
+                                        }
+                                    }
                                 }
                             },
                             _ => {},
