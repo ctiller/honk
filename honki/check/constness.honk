@@ -34,15 +34,23 @@ let CW_STORE: i64 = -1000000;   // what it reaches stored into a writable slot o
 let CW_EXTERN: i64 = -1000000000000;   // given extern function and parameter CW_EXTERN - kind (as CP_FN codes them)
 let CW_GROW: i64 = 1000000000;   // direct parameter growth-only method (token = kind - CW_GROW), allowed under const append (§9.6)
 
-fn is_direct_param(g: Prog&, a: hast::Ast&, e: i64, depth: i64) -> bool {
+fn is_direct_param(g: Prog&, a: hast::Ast&, e: i64, depth: i64, src: const u8[:] = "", in_upval: bool = false) -> bool {
     if e < 0 || depth > 16 { return false; }
     match a.nodes[e].e {
-        Ident _ => {
-            if g.nres[e] == R_LOCAL {
+        Unary u => { return u.op == htok::Kind.BitAnd && is_direct_param(g, a, u.expr, depth + 1, src, in_upval); },
+        Block b => { return b.tail >= 0 && is_direct_param(g, a, b.tail, depth + 1, src, in_upval); },
+        If x => { return x.else_b >= 0 && is_direct_param(g, a, bare_tail(a, x.then_b), depth + 1, src, in_upval) && is_direct_param(g, a, bare_tail(a, x.else_b), depth + 1, src, in_upval); },
+        Ident q => {
+            if (in_upval || g.nres[e] == R_UPVAL) && src.len > 0 {
+                let _, ui = upvalue_find(g, a, src, q.name.tok);
+                if ui < 0 { return false; }
+                if g.snaps[ui].cparam == -1 { return true; }
+                if g.snaps[ui].rinit >= 0 { return is_direct_param(g, a, g.snaps[ui].rinit, depth + 1, src, true); }
+            } else if g.nres[e] == R_LOCAL {
                 let k = scope_of(g, e);
                 if k < 0 { return false; }
                 if g.scopes[k].cparam == -1 { return true; }
-                if g.scopes[k].rinit >= 0 { return is_direct_param(g, a, g.scopes[k].rinit, depth + 1); }
+                if g.scopes[k].rinit >= 0 { return is_direct_param(g, a, g.scopes[k].rinit, depth + 1, src, false); }
             }
         },
         _ => {},
@@ -82,7 +90,7 @@ fn slice_arg(g: Prog&, a: hast::Ast&, src: const u8[:], arg: i64, pt: i64) -> bo
 // A slice or optional reference loaded through a read-only path is read-only (§9.5).
 fn ro_loaded_view(g: Prog&, a: hast::Ast&, init: i64, t: i64) -> i64 {
     let u = g.types[t];
-    if (u.k == TK.Slice || u.k == TK.Opt) && u.b == 0 && is_place(g, a, init) && read_only_path(g, a, init) {
+    if (u.k == TK.Slice || u.k == TK.Opt) && (u.b == 0 || u.b == 4) && is_place(g, a, init) && read_only_path(g, a, init) {
         return mk(g, u.k, u.a, 1);
     }
     return t;
@@ -321,10 +329,24 @@ fn note_write(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: i64) {
 // as the parameter's, is read-only where the parameter is: storing there
 // needs nothing more.
 fn note_store(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, slot: i64, dest: i64) {
+    match a.nodes[e].e {
+        If y => {
+            if y.else_b >= 0 {
+                note_store(g, a, src, bare_tail(a, y.then_b), slot, dest);
+                note_store(g, a, src, bare_tail(a, y.else_b), slot, dest);
+            }
+            return;
+        },
+        Block b => { if b.tail >= 0 { note_store(g, a, src, b.tail, slot, dest); } return; },
+        _ => {},
+    }
     let p = view_param(g, a, src, e);
     let dk = if dest >= 0 { match a.nodes[dest].e { Ident _ => { scope_of(g, dest) }, _ => { -1 } } } else { -1 };
     if p != -1 && dk >= 0 && g.scopes[dk].cparam == p { return; }
-    note_view(g, e, p, CW_STORE - 2 * slot - (if is_amp(a, e) { 1 } else { 0 }));
+    let ue = match a.nodes[e].e { Unary u => { if u.op == htok::Kind.BitAnd { u.expr } else { e } }, _ => { e } };
+    let st = g.types[slot];
+    let sslot = if st.b == 4 && !is_direct_param(g, a, ue, 0, src) { mk(g, st.k, st.a, 0) } else { slot };
+    note_view(g, e, p, CW_STORE - 2 * sslot - (if is_amp(a, e) { 1 } else { 0 }));
 }
 
 // The same for e given extern function f's parameter i, writable there
@@ -409,7 +431,7 @@ fn note_cf(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, i: i64, x: i64) {
     }
     let p = place_param(g, a, src, u);
     if p >= 0 {
-        let cf_i = if is_direct_param(g, a, u, 0) { i } else { -1 - i };
+        let cf_i = if is_direct_param(g, a, u, 0, src) { i } else { -1 - i };
         g.cf.push(p / CP_FN); g.cf.push(p % CP_FN); g.cf.push(f); g.cf.push(cf_i);
     }
     else if p <= CP_PEND { g.cfp.push(CP_PEND - p); g.cfp.push(f); g.cfp.push(i); }
@@ -506,7 +528,8 @@ fn first_write(g: Prog&, f: i64, p: i64, ca: bool, seen: i64[>..]&) -> i64 {
     seen.push(key);
     for i in 0..g.cw.len / 4 {
         if g.cw[4 * i] == f && g.cw[4 * i + 1] == p {
-            if ca && g.cw[4 * i + 3] >= CW_GROW { continue; }
+            let kind = g.cw[4 * i + 3];
+            if ca && (kind >= CW_GROW || (kind <= CW_STORE && kind > CW_EXTERN && g.types[(CW_STORE - kind) / 2].b == 4)) { continue; }
             return 4 * i;
         }
     }
