@@ -193,9 +193,11 @@ fn never_completes(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, fname: con
 // of its name none of which resumes.
 fn call_never(g: Prog&, a: hast::Ast&, src: const u8[:], callee: i64) -> bool {
     var tok = -1;
+    var qual = false;
     match a.nodes[callee].e {
         Ident x => {
             tok = leaf(x.name);
+            qual = x.name.parts != 1 || x.name.global;
             if x.name.parts >= 2 && find_cap(g, a, src, tok - 2) >= 0 {
                 return member_never(g, a, src, tok - 2, tok);
             }
@@ -205,11 +207,28 @@ fn call_never(g: Prog&, a: hast::Ast&, src: const u8[:], callee: i64) -> bool {
         },
     }
     let nm = name_text(a, src, tok);
+    // A nested function declared in an enclosing block shadows any
+    // function-value parameter or top-level function of the same name.
+    if !qual && g.nr_fn >= 0 {
+        let nd = nested_fn_in_scope(a, src, fn_decl_of(a, g.fns[g.nr_fn].decl).body, a.nodes[callee].pos, tok, 0);
+        if nd >= 0 {
+            for f in 0..g.fns.len {
+                if g.fns[f].decl == nd && g.fns[f].outer == g.nr_fn {
+                    return no_resume(g, a, src, f);
+                }
+            }
+            return false;
+        }
+    }
     // A function-value parameter of the instance judged: what it is bound
     // to (§7.6).
-    let bf = bound_fn(g, a, src, tok);
+    let bf = if qual { -1 } else { bound_fn(g, a, src, tok) };
     if bf >= 0 {
         return no_resume(g, a, src, bf);
+    }
+    let bb = if qual { -1 } else { bound_builtin_state(g, a, src, tok) };
+    if bb >= 0 {
+        return bb == 1;
     }
     // A block literal: one whose body never completes, its returns leaving
     // its writer (§7.6), does not resume the instance.
@@ -478,6 +497,107 @@ fn bound_fn(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64) -> i64 {
         } else {
             -1
         };
+    }
+    return -1;
+}
+
+fn nested_fn_in_scope(a: hast::Ast&, src: const u8[:], e: i64, pos: i64, tok: i64, depth: i64) -> i64 {
+    if e < 0 || depth > 64 || pos < a.nodes[e].pos || pos > a.nodes[e].end { return -1; }
+    match a.nodes[e].e {
+        Block b => {
+            var inner = -1;
+            for i in 0..b.stmts.n {
+                let s = hast::at(a, b.stmts, i);
+                if pos >= a.nodes[s].pos && pos <= a.nodes[s].end {
+                    inner = nested_fn_in_scope(a, src, s, pos, tok, depth + 1);
+                    break;
+                }
+            }
+            if inner < 0 && b.tail >= 0 {
+                inner = nested_fn_in_scope(a, src, b.tail, pos, tok, depth + 1);
+            }
+            if inner >= 0 { return inner; }
+            for i in 0..b.stmts.n {
+                match a.nodes[hast::at(a, b.stmts, i)].e {
+                    DeclStmt d => {
+                        match a.decls[d.decl].d {
+                            Fn x => {
+                                if same_name(a, src, x.f.name.tok, tok) { return d.decl; }
+                            },
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            return -1;
+        },
+        If x => {
+            let r = nested_fn_in_scope(a, src, x.cond, pos, tok, depth + 1);
+            if r >= 0 { return r; }
+            let r2 = nested_fn_in_scope(a, src, x.then_b, pos, tok, depth + 1);
+            if r2 >= 0 { return r2; }
+            return nested_fn_in_scope(a, src, x.else_b, pos, tok, depth + 1);
+        },
+        Match m => {
+            let r = nested_fn_in_scope(a, src, m.scrutinee, pos, tok, depth + 1);
+            if r >= 0 { return r; }
+            for i in 0..m.arms.n {
+                let arm = a.arms[hast::at(a, m.arms, i)];
+                let r2 = nested_fn_in_scope(a, src, arm.body, pos, tok, depth + 1);
+                if r2 >= 0 { return r2; }
+            }
+            return -1;
+        },
+        Loop l => { return nested_fn_in_scope(a, src, l.body, pos, tok, depth + 1); },
+        While w => {
+            let r = nested_fn_in_scope(a, src, w.cond, pos, tok, depth + 1);
+            if r >= 0 { return r; }
+            return nested_fn_in_scope(a, src, w.body, pos, tok, depth + 1);
+        },
+        For f => {
+            let r = nested_fn_in_scope(a, src, f.iter, pos, tok, depth + 1);
+            if r >= 0 { return r; }
+            return nested_fn_in_scope(a, src, f.body, pos, tok, depth + 1);
+        },
+        With w => { return nested_fn_in_scope(a, src, w.body, pos, tok, depth + 1); },
+        VarDecl v => {
+            for i in 0..v.inits.n {
+                let r = nested_fn_in_scope(a, src, hast::at(a, v.inits, i), pos, tok, depth + 1);
+                if r >= 0 { return r; }
+            }
+            return -1;
+        },
+        Become b => { return nested_fn_in_scope(a, src, b.call, pos, tok, depth + 1); },
+        Call c => {
+            let r = nested_fn_in_scope(a, src, c.callee, pos, tok, depth + 1);
+            if r >= 0 { return r; }
+            for i in 0..c.args.n {
+                let r2 = nested_fn_in_scope(a, src, hast::at(a, c.args, i), pos, tok, depth + 1);
+                if r2 >= 0 { return r2; }
+            }
+            return -1;
+        },
+        _ => { return -1; },
+    }
+}
+
+fn bound_builtin_state(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64) -> i64 {
+    let f = g.nr_fn;
+    if f < 0 || g.fns[f].tmpl < 0 {
+        return -1;
+    }
+    let gens = fn_generics(a, g.fns[g.fns[f].tmpl].decl);
+    for k in 0..gens.n {
+        if !same_name(a, src, a.generics[hast::at(a, gens, k)].name, tok) {
+            continue;
+        }
+        let v = g.targs[g.fns[f].targs + k].ty;
+        if v <= -2 && fbind_kind(v) == 2 {
+            let b = fbind_x(v);
+            return if b == B_EXIT || b == B_NSOA { 1 } else { 0 };
+        }
+        return -1;
     }
     return -1;
 }
