@@ -23,7 +23,7 @@ Frontmatter is parsed by the standard lexer and literal parser and carries modul
       """;      // "usage: honk [options] file.honk\n  -o file.c   write C ..."
   ```
 * `null`: the empty value of any optional type `T?` (§3.8).
-* `self`: inside a struct or variant literal, the value that literal is constructing; it exists to initialize non-optional relative-reference fields (§3.9, §4.2).
+* `self`: inside a struct or variant literal, the value that literal is constructing (for non-optional relative-reference fields, §3.9, §4.2); inside an enum's `invariant`, the enum value itself (proofs §4.1).
 
 ## 2.3 Expressions and statements
 

@@ -29,5 +29,5 @@ u8[] }` and `a = [[Txt { body: "a" }], [Txt { body: "bb" }, Txt { body:
 
 Fix: type every literal of variable elements `T[]` (§4.2), with an ok
 case comparing as above; join fixed array literal elements of different
-lengths at `T[]` (each converted), with an ok case; for `==` of
-different lengths, a ruling in §4.5 first.
+lengths at `T[]` (each converted), with an ok case; and compare fixed
+arrays of different lengths as slices per §4.5 (`[1, 2] != [1]`).

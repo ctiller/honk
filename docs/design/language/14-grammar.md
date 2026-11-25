@@ -21,7 +21,7 @@ struct := "tracked"? "root"? "struct" declname generics? (";" | "{" fieldlist? s
 structtail := "invariant" expr ";" | dischreq | ".."
 dischreq := "discharge" "requires" expr ";"
 enum := "tracked"? "enum" declname generics? "{" variant ("," variant)* ","? ("invariant" expr ";")* "}"
-variant := ident ("{" fieldlist? dischreq? "}")?
+variant := ident ("{" fieldlist? ("invariant" expr ";")* dischreq? "}")?
 fieldlist := field ("," field)* ","?
 field := ("let" | "spec")? ident ":" type ("=" expr)? | "pad" intlit?
 typealias := "type" declname generics? "=" type ";"
