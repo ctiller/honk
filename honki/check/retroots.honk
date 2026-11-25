@@ -104,6 +104,7 @@ fn rtb_push(g: Prog&, k: i64, x: i64) {
 // f is checked: a result inferred (§7.1), or of several values, gives
 // what its returns were not traced for.
 fn rs_done(g: Prog&, f: i64) {
+    if failed(g) { return; }
     let rt = g.fns[f].ret;
     if rt >= 0 && holds_view(g, rt) && (g.fns[f].infer != 0 || is_tuple(g, rt)) { rs_add(g, f, RS_WILD, 0); }
     rs_mark(g, f, 2);
@@ -145,6 +146,68 @@ fn rs_note(g: Prog&, f: i64, src: i64) {
 // found it, and in a round checking every body after those, one not
 // checked yet that they did not skip (Prog.rs_part), read as they found
 // it.
+fn unseen_reads(g: Prog&) -> i64 {
+    var n = 0;
+    var i = 0;
+    while i + 1 < g.rs_reads.len { if g.rs_reads[i + 1] == 2 { n++; } i += 2; }
+    return n;
+}
+
+fn last_unseen_read(g: Prog&) -> i64 {
+    var i = g.rs_reads.len - 2;
+    while i >= 0 { if g.rs_reads[i + 1] == 2 { return g.rs_reads[i]; } i -= 2; }
+    return -1;
+}
+
+fn defer_unseen(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    let uk = unseen_call_key(g, a, e, 0);
+    if uk >= 0 { if !key_skipped(g, uk) { g.rs_dirty = true; } return true; }
+    return false;
+}
+
+fn unseen_call_key(g: Prog&, a: hast::Ast&, e: i64, depth: i64) -> i64 {
+    if e < 0 || depth > 8 { return -1; }
+    match a.nodes[e].e {
+        Call c => {
+            if !g.nref[e] && !holds_view(g, g.nty[e]) { return -1; }
+            let cf = summarized_callee(g, e);
+            if cf >= 0 && (g.nref[e] || holds_view(g, g.fns[cf].ret)) { let k = rs_key(g, cf); if rs_state(g, k) != 2 && head_of(g.rs_ihd, k) < 0 { return k; } }
+            let kc = unseen_call_key(g, a, c.callee, depth + 1); if kc >= 0 { return kc; }
+            for i in 0..c.args.n { let ka = unseen_call_key(g, a, hast::at(a, c.args, i), depth + 1); if ka >= 0 { return ka; } }
+        },
+        StructLit s => { for i in 0..s.inits.n { let v = a.inits[hast::at(a, s.inits, i)].val; if v >= 0 && (g.nref[v] || holds_view(g, g.nty[v])) { let k1 = unseen_call_key(g, a, v, depth + 1); if k1 >= 0 { return k1; } } } },
+        ArrayLit l => {
+            if l.fill >= 0 && (g.nref[l.fill] || holds_view(g, g.nty[l.fill])) { let k1 = unseen_call_key(g, a, l.fill, depth + 1); if k1 >= 0 { return k1; } }
+            for i in 0..l.elems.n { let v = hast::at(a, l.elems, i); if g.nref[v] || holds_view(g, g.nty[v]) { let k1 = unseen_call_key(g, a, v, depth + 1); if k1 >= 0 { return k1; } } }
+        },
+        Unary u => { return unseen_call_key(g, a, u.expr, depth + 1); },
+        Slice s => { return unseen_call_key(g, a, s.obj, depth + 1); },
+        Dot d => { return unseen_call_key(g, a, d.obj, depth + 1); },
+        Index x => { return unseen_call_key(g, a, x.obj, depth + 1); },
+        Block b => { if b.tail >= 0 { return unseen_call_key(g, a, b.tail, depth + 1); } },
+        If ix => { let k1 = unseen_call_key(g, a, ix.then_b, depth + 1); if k1 >= 0 { return k1; } return unseen_call_key(g, a, ix.else_b, depth + 1); },
+        Match m => { for i in 0..m.arms.n { let k1 = unseen_call_key(g, a, a.arms[hast::at(a, m.arms, i)].body, depth + 1); if k1 >= 0 { return k1; } } },
+        With w => { return unseen_call_key(g, a, w.body, depth + 1); },
+        Excl x => { return unseen_call_key(g, a, x.expr, depth + 1); },
+        ProofBy p => { return unseen_call_key(g, a, p.expr, depth + 1); },
+        Ident _ => {
+            if g.nres[e] == R_LOCAL {
+                let k = scope_of(g, e);
+                if k >= 0 {
+                    let ur = g.scopes[k].unseen_rs;
+                    if ur >= 0 && rs_state(g, ur) != 2 && head_of(g.rs_ihd, ur) < 0 { return ur; }
+                    if !g.scopes[k].mutable {
+                        let ini = if g.scopes[k].init >= 0 { g.scopes[k].init } else { g.scopes[k].rinit };
+                        if ini >= 0 { return unseen_call_key(g, a, ini, depth + 1); }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
 fn rs_settled(g: Prog&) -> bool {
     if g.rs_dirty { return false; }
     var i = 0;
@@ -198,9 +261,11 @@ fn rs_carry(g: Prog&, out: i64[>..]&, made: bool) {
     for f in 0..nf {
         var q = head_of(g.rs_ihd, f);
         while q >= 0 { out.push(f); out.push(g.rs_in[q]); out.push(g.rs_in[q + 1]); q = g.rs_in[q + 2]; }
-        q = head_of(g.rs_hd, f);
-        while q >= 0 { if !in_list(g.rs_in, head_of(g.rs_ihd, f), g.rs[q], g.rs[q + 1]) { out.push(f); out.push(g.rs[q]); out.push(g.rs[q + 1]); } q = g.rs[q + 2]; }
-        if rs_state(g, f) > 0 && !in_list(g.rs_in, head_of(g.rs_ihd, f), RS_SEEN, 0) { out.push(f); out.push(RS_SEEN); out.push(0); }
+        if rs_state(g, f) == 2 {
+            q = head_of(g.rs_hd, f);
+            while q >= 0 { if !in_list(g.rs_in, head_of(g.rs_ihd, f), g.rs[q], g.rs[q + 1]) { out.push(f); out.push(g.rs[q]); out.push(g.rs[q + 1]); } q = g.rs[q + 2]; }
+            if !in_list(g.rs_in, head_of(g.rs_ihd, f), RS_SEEN, 0) { out.push(f); out.push(RS_SEEN); out.push(0); }
+        }
     }
 }
 
