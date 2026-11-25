@@ -5,6 +5,7 @@ import syntax.ast;
 import syntax.token;
 import syntax.lexer;
 import .types;
+import .roots;
 import .pending;
 import .lend;
 import .shrinks;
@@ -153,19 +154,40 @@ fn check_binary(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: htok::Kin
     return t;
 }
 
-fn shift_count(g: Prog&, e: i64) -> i64 {
-    var i = g.shift_counts.len - 2;
-    while i >= 0 { if g.shift_counts[i] == e { return g.shift_counts[i + 1]; } i -= 2; }
-    return -1;
+// Whether e is a pure literal-only numeric tree (no shifts, ifs, or matches).
+fn pure_lit_tree(a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e {
+        IntLit _ => { return true; },
+        FltLit _ => { return true; },
+        Block b => { return b.stmts.n == 0 && b.tail >= 0 && (!b.keyword || !breaks(a, e)) && pure_lit_tree(a, b.tail); },
+        Unary u => { return (u.op == htok::Kind.Minus || u.op == htok::Kind.BitNot) && pure_lit_tree(a, u.expr); },
+        Binary b => {
+            if is_cmp(b.op) || b.op == htok::Kind.AndAnd || b.op == htok::Kind.OrOr || b.op == htok::Kind.Shl || b.op == htok::Kind.Shr { return false; }
+            return pure_lit_tree(a, b.lhs) && pure_lit_tree(a, b.rhs);
+        },
+        _ => {},
+    }
+    return false;
 }
 
-// Whether e is a pure adaptable numeric tree (literals, operators, or
-// statement-free blocks of them) whose shift counts can be prepared
-// without reordering side effects.
+// Whether e is a pure adaptable numeric tree (literals, operators,
+// statement-free blocks, if, or match of them) whose conditions, scrutinees,
+// and shift counts can be prepared without reordering side effects.
 fn pure_adapt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> bool {
     if flexible(a, e) { return true; }
     match a.nodes[e].e {
         Block b => { return b.stmts.n == 0 && b.tail >= 0 && (!b.keyword || !breaks(a, e)) && pure_adapt(g, a, src, b.tail); },
+        If x => { return x.else_b >= 0 && pure_adapt(g, a, src, x.then_b) && pure_adapt(g, a, src, x.else_b); },
+        Match m => {
+            if m.arms.n == 0 { return false; }
+            for i in 0..m.arms.n {
+                let arm = a.arms[hast::at(a, m.arms, i)];
+                if arm.expansion >= 0 { return false; }
+                if arm.binder >= 0 { if !pure_lit_tree(a, arm.body) { return false; } }
+                else if !pure_adapt(g, a, src, arm.body) { return false; }
+            }
+            return true;
+        },
         Unary u => { return (u.op == htok::Kind.Minus || u.op == htok::Kind.BitNot) && pure_adapt(g, a, src, u.expr); },
         Binary b => {
             if is_cmp(b.op) || b.op == htok::Kind.AndAnd || b.op == htok::Kind.OrOr { return false; }
@@ -178,12 +200,63 @@ fn pure_adapt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> bool {
 }
 
 // A flexible numeric tree consists of literals and operators, except for its
-// shift counts. Check those effects before contextualizing the pure portion.
-// The result says whether some count prevents the tree from producing a value.
+// conditions, scrutinees, and shift counts. Check those effects once in source
+// order before contextualizing the pure portion. The result says whether some
+// effect prevents the tree from producing a value.
 fn prepare_numeric(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> bool {
     if failed(g) { return false; }
     match a.nodes[e].e {
         Block b => { return if b.stmts.n == 0 && b.tail >= 0 { prepare_numeric(g, a, src, b.tail) } else { false }; },
+        If x => {
+            let pe = shift_count(g, -1 - e);
+            if pe >= 0 { return pe == 1; }
+            check_cond(g, a, src, x.cond);
+            let ct = g.nty[x.cond];
+            g.shift_counts.push(e); g.shift_counts.push(ct);
+            let ns = g.scopes.len;
+            let before = save_roots(g, ns);
+            let nm = g.narrowed.len;
+            narrow_cond(g, a, src, x.cond, true);
+            let te = prepare_numeric(g, a, src, x.then_b);
+            let tn = g.nbranch.len;
+            take_narrowed(g, nm); g.narrowed.resize(nm);
+            let after_then = save_roots(g, ns);
+            restore_roots(g, before, ns);
+            narrow_cond(g, a, src, x.cond, false);
+            let fe = prepare_numeric(g, a, src, x.else_b);
+            let joined = g.nbranch.len;
+            join_narrowed(g, nm, tn, te, fe); g.narrowed.resize(nm); restage(g, joined); g.nbranch.resize(tn);
+            if fe { restore_roots(g, after_then, ns); }
+            else if !te { join_roots(g, after_then, ns); }
+            g.rsv_top = before;
+            let ex = ct == g.t_never || (te && fe);
+            g.shift_counts.push(-1 - e); g.shift_counts.push(if ex { 1 } else { 0 });
+            return ex;
+        },
+        Match m => {
+            let pe = shift_count(g, -1 - e);
+            if pe >= 0 { return pe == 1; }
+            let st = settle(g, check(g, a, src, m.scrutinee, -1));
+            g.shift_counts.push(e); g.shift_counts.push(st);
+            let ns = g.scopes.len;
+            let before = save_roots(g, ns);
+            let nm = g.narrowed.len;
+            var acc = -1;
+            var all_exit = true;
+            for i in 0..m.arms.n {
+                let arm = a.arms[hast::at(a, m.arms, i)];
+                if acc >= 0 { restore_roots(g, before, ns); }
+                let ae = arm.binder < 0 && prepare_numeric(g, a, src, arm.body);
+                g.narrowed.resize(nm);
+                if !ae { all_exit = false; }
+                if acc >= 0 { join_roots(g, acc, ns); }
+                acc = save_roots(g, ns);
+            }
+            g.rsv_top = before;
+            let ex = st == g.t_never || all_exit;
+            g.shift_counts.push(-1 - e); g.shift_counts.push(if ex { 1 } else { 0 });
+            return ex;
+        },
         Unary u => { return prepare_numeric(g, a, src, u.expr); },
         Binary b => {
             let left = prepare_numeric(g, a, src, b.lhs);
