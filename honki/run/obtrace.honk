@@ -1,0 +1,176 @@
+// The obligation trace (targets §5.2): with St.obvals set, each recording of
+// an obligation also writes a line to St.obv giving the proposition it was
+// on concrete values, so a tool can evaluate an export of the same
+// obligation there:
+//   ob <kind> <line>:<col> <instance> <h|f|u> [<leaf>=<value>]...
+// tab-separated; h: it held, f: it was false, u: its evaluation did not end
+// normally. A leaf is a scalar (integer or bool) local, parameter,
+// `result`, field path `x.f`, or array length `x.len` the obligation's
+// expression reads, named by its source text with blanks removed; `@m` is
+// a measure's value and `@prev` the one it must be below. Reading a leaf
+// has no effect on the run. A run writes at most OBV_MAX lines.
+namespace hrun;
+import syntax.ast;
+import syntax.lexer;
+import check.types;
+import .value;
+import .float;
+import .state;
+import .eval;
+import .outcome;
+
+let OBV_MAX: i64 = 200000;
+
+// Starts a trace line for an obligation recorded at pos; false when the
+// trace is off or full.
+fn obv_begin(src: const u8[:], st: St&, kind: i64, pos: i64, inst: i64, o: Out, holds: bool) -> bool {
+    if !st.obvals || st.obvn >= OBV_MAX {
+        return false;
+    }
+    st.obvn++;
+    let line, col = hlex::line_col(src, pos);
+    let h: const u8[:] = if o.k != OUT_NORMAL { "u" } else if holds { "h" } else { "f" };
+    format(st.obv, f"ob\t{ob_name(kind)}\t{line}:{col}\t{inst_name(inst)}\t{h}");
+    return true;
+}
+
+fn inst_name(inst: i64) -> const u8[:] {
+    if inst == INST_ENTRY { return "entry"; }
+    if inst == INST_BACK_EDGE { return "back"; }
+    if inst == INST_CONTINUE { return "continue"; }
+    if inst == INST_CALL { return "call"; }
+    return "-";
+}
+
+// Records the trace line of an obligation whose proposition is expression e.
+fn trace_ob(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, kind: i64, pos: i64, inst: i64, e: i64, o: Out, holds: bool) {
+    if !obv_begin(src, st, kind, pos, inst, o, holds) {
+        return;
+    }
+    let first = st.obv.len;
+    obv_leaves(g, a, src, st, e, first);
+    st.obv.push('\n');
+}
+
+// The trace line of a measure: its expression's leaves, its value `@m`
+// (when it was evaluated) and, unless at an entry, `@prev`.
+fn trace_measure(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, pos: i64, inst: i64, e: i64, o: Out, holds: bool, m: u64, prev: u64) {
+    if !obv_begin(src, st, OB_DECREASES, pos, inst, o, holds) {
+        return;
+    }
+    let first = st.obv.len;
+    obv_leaves(g, a, src, st, e, first);
+    let k = code(g, g.nty[e]);
+    if o.k == OUT_NORMAL {
+        st.obv.append("\t@m=");
+        hval::render(hval::V { t: k, b: m }, st.obv);
+    }
+    if inst != INST_ENTRY {
+        st.obv.append("\t@prev=");
+        hval::render(hval::V { t: k, b: prev }, st.obv);
+    }
+    st.obv.push('\n');
+}
+
+// Appends `\t<leaf>=<value>` for each scalar leaf e reads that the line
+// (from first) does not name yet.
+fn obv_leaves(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, first: i64) {
+    if e < 0 {
+        return;
+    }
+    let n = a.nodes[e];
+    match n.e {
+        Ident _ => {
+            if g.nres[e] == hchk::R_LOCAL || g.nres[e] == hchk::R_UPVAL {
+                obv_leaf(g, a, src, st, e, first);
+            }
+        },
+        Dot d => {
+            if (g.nres[e] == hchk::R_FIELD || g.nres[e] == hchk::R_LEN) && obv_path(g, a, d.obj) {
+                obv_leaf(g, a, src, st, e, first);
+            } else {
+                obv_leaves(g, a, src, st, d.obj, first);
+            }
+        },
+        Unary u => { obv_leaves(g, a, src, st, u.expr, first); },
+        Binary b => {
+            obv_leaves(g, a, src, st, b.lhs, first);
+            obv_leaves(g, a, src, st, b.rhs, first);
+        },
+        As x => { obv_leaves(g, a, src, st, x.expr, first); },
+        Index x => {
+            obv_leaves(g, a, src, st, x.obj, first);
+            obv_leaves(g, a, src, st, x.idx, first);
+        },
+        Call c => {
+            for i in 0..c.args.n {
+                obv_leaves(g, a, src, st, hast::at(a, c.args, i), first);
+            }
+        },
+        If x => {
+            obv_leaves(g, a, src, st, x.cond, first);
+            obv_leaves(g, a, src, st, x.then_b, first);
+            obv_leaves(g, a, src, st, x.else_b, first);
+        },
+        Block b => { obv_leaves(g, a, src, st, b.tail, first); },
+        ProofBy p => { obv_leaves(g, a, src, st, p.expr, first); },
+        _ => {},
+    }
+}
+
+// Whether e is a local or a field path of one (`x`, `x.f.g`).
+fn obv_path(g: hchk::Prog&, a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e {
+        Ident _ => { return g.nres[e] == hchk::R_LOCAL || g.nres[e] == hchk::R_UPVAL; },
+        Dot d => { return g.nres[e] == hchk::R_FIELD && obv_path(g, a, d.obj); },
+        _ => { return false; },
+    }
+}
+
+// Appends one scalar leaf's `\t<text>=<value>`, unless it is not a scalar,
+// is named already, or cannot be read.
+fn obv_leaf(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, first: i64) {
+    let t = g.nty[e];
+    if t < 0 {
+        return;
+    }
+    let k = code(g, t);
+    if k <= 0 || hval::is_float(k) || obv_named(src, st, a.nodes[e], first) {
+        return;
+    }
+    let mark = st.sp;
+    let o = eval(g, a, src, st, e);
+    if o.k != OUT_NORMAL {
+        st.sp = mark;
+        return;
+    }
+    let b = pop_bits(st);
+    st.sp = mark;
+    st.obv.push('\t');
+    obv_key(src, a.nodes[e], st.obv);
+    hval::render(hval::V { t: k, b: b }, st.obv);
+}
+
+// A leaf's `<text>=`: its source with blanks removed.
+fn obv_key(src: const u8[:], n: hast::Node, out: u8[>..]&) {
+    for c in src[n.pos..n.end] {
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+            out.push(c);
+        }
+    }
+    out.push('=');
+}
+
+// Whether the line from first names the leaf already.
+fn obv_named(src: const u8[:], st: St&, n: hast::Node, first: i64) -> bool {
+    var key: u8[>..] = ['\t'];
+    obv_key(src, n, key);
+    var j = first;
+    while j + key.len <= st.obv.len {
+        if st.obv[j..j + key.len] == key[..] {
+            return true;
+        }
+        j++;
+    }
+    return false;
+}

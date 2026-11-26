@@ -1,0 +1,442 @@
+// Per-instance verification conditions and their Lean 4 export (tools §7.5,
+// proofs §4.3, targets §5.2). A `proven` obligation keeps one VC for each
+// place it was proved: a loop head on entry, at the end of the body or a
+// `continue`; a measure at entry or at a call into its cycle; otherwise
+// where it arises. Each is stated over the obligation's own expression:
+// `hyps → P(leaves)`, P translated from the source independently of the
+// prover's goal, and each leaf (a scalar local, parameter, `result`, field
+// path or `.len` the expression reads) bound to its symbolic value. honki's
+// obligation trace (honki/run/obtrace.honk) names the same leaves.
+namespace pr;
+import core.core;
+import demand.core;
+import core.sym;
+import core.list;
+import .proof_state;
+import .proof_env;
+import .proof_norm;
+import .proof_omega;
+import .proof_spec_bridge;
+
+let VC_RAW: i64 = 0;    // the prover's goal, not tied to the source
+let VC_PRED: i64 = 1;   // P(leaves): the obligation's expression
+let VC_NAT: i64 = 2;    // 0 <= D(leaves): a measure at entry
+let VC_STEP: i64 = 3;   // 0 <= D(leaves) < @prev: a measure at a return to its head or a call
+let VC_DEAD: i64 = 4;   // the path cannot be taken: hyps -> False
+
+let VI_NONE: i64 = 0;
+let VI_ENTRY: i64 = 1;
+let VI_BACK: i64 = 2;
+let VI_CONTINUE: i64 = 3;
+let VI_CALL: i64 = 4;
+
+fn vc_inst_name(i: i64) -> const u8[:] {
+    if i == VI_ENTRY { return "entry"; }
+    if i == VI_BACK { return "back"; }
+    if i == VI_CONTINUE { return "continue"; }
+    if i == VI_CALL { return "call"; }
+    return "-";
+}
+
+// Records a VC of the obligation being proved (`owner` -1: the next one
+// add_ob records; else the loop contract or measure that owner names) and
+// returns its id, or -1 unless VCs are kept.
+fn note_vc(expr: i64, form: i64, goal: i64, inst: i64, owner: i64, prev: i64) -> i64 / { Pr, core::Core } {
+    return note_vc_held(expr, form, goal, inst, owner, prev, true);
+}
+
+// note_vc for an instance the prover proved (held) or failed to: one it
+// failed keeps only P, for evaluation (the theorem is not stated).
+fn note_vc_held(expr: i64, form: i64, goal: i64, inst: i64, owner: i64, prev: i64, held: bool) -> i64 / { Pr, core::Core } {
+    if !Pr::st().keep_terms || Pr::st().call_depth > 0 {
+        return -1;
+    }
+    let hmark = Pr::hyps().len;
+    var keys: i64[>..] = [];
+    var nodes: i64[>..] = [];
+    if form == VC_PRED || form == VC_NAT || form == VC_STEP {
+        collect_leaves(expr, keys, nodes);
+    }
+    // A leaf's value: a SymLin id, or -(VcProp id + 2) for a bool. P is
+    // translated here, where the expression's types are known.
+    var vals: i64[>..] = [];
+    var bools: bool[>..] = [];
+    var known = true;
+    for i in 0..nodes.len {
+        let k = leaf_kind(nodes[i]);
+        known = known && k != LEAF_NONE;
+        bools.push(k == LEAF_BOOL);
+        if k == LEAF_BOOL {
+            vals.push(-(eval_prop(nodes[i]) + 2));
+        } else {
+            vals.push(eval_lin(nodes[i]));
+        }
+    }
+    var ptext = -1;
+    if known && (form == VC_PRED || form == VC_NAT || form == VC_STEP) && lean_is_bool(expr, keys[..], bools[..]) == (form == VC_PRED) {
+        var p: u8[>..] = [];
+        if lean_expr(expr, keys[..], bools[..], p) {
+            ptext = core::intern(p[..]);
+        }
+    }
+    if form == VC_STEP {
+        keys.push(core::intern("@prev"));
+        vals.push(prev);
+    }
+    let m = core::Core::scratch().len;
+    for i in 0..Pr::hyps().len {
+        core::Core::scratch().push(Pr::hyps()[i]);
+    }
+    let hl = core::close(m);
+    let km = core::Core::scratch().len;
+    for k in keys {
+        core::Core::scratch().push(k);
+    }
+    let kl = core::close(km);
+    let vm = core::Core::scratch().len;
+    for x in vals {
+        core::Core::scratch().push(x);
+    }
+    let vl = core::close(vm);
+    Pr::trim_hyps(hmark);
+    Pr::vcs().push(Vc { ob_idx: -1, hyps: hl, goal: goal, inst: inst, expr: expr, form: form, owner: owner, keys: kl, vals: vl, ptext: ptext, held: held });
+    return Pr::vcs().len - 1;
+}
+
+// Gives obligation ob_idx the VCs noted for it; the first one's id, or -1.
+fn claim_vcs(ob_idx: i64) -> i64 / { Pr } {
+    let owner = Pr::st().vc_owner;
+    var first = -1;
+    let from = if owner >= 0 { 0 } else { Pr::st().vc_claim };
+    for v in from..Pr::vcs().len {
+        let vc = Pr::vcs()[v];
+        if vc.ob_idx == -1 && vc.owner == owner {
+            Pr::vcs()[v].ob_idx = ob_idx;
+            if first < 0 {
+                first = v;
+            }
+        }
+    }
+    if owner < 0 {
+        Pr::st().vc_claim = Pr::vcs().len;
+    }
+    return first;
+}
+
+// Drops the VCs noted for an obligation add_ob does not record as proven.
+fn drop_vcs() / { Pr } {
+    let owner = Pr::st().vc_owner;
+    if owner < 0 {
+        Pr::st().vc_claim = Pr::vcs().len;
+        return;
+    }
+    for v in 0..Pr::vcs().len {
+        if Pr::vcs()[v].ob_idx == -1 && Pr::vcs()[v].owner == owner {
+            Pr::vcs()[v].ob_idx = -2;
+        }
+    }
+}
+
+// The owner key of a function's measure obligations.
+fn measure_owner(fid: i64) -> i64 {
+    return (1 << 40) | fid;
+}
+
+// ---- leaves ----
+
+// A path `x`, `x.f.g` (or `x.len`): its key text into out; false otherwise.
+fn leaf_key(nid0: i64, out: u8[>..]&) -> bool / { core::Core } {
+    let nid = unwrap_expr(nid0);
+    if nid < 0 {
+        return false;
+    }
+    match core::Core::nodes()[nid].kind {
+        Ident x => {
+            out.append(core::text(x.name));
+            return true;
+        },
+        Dot d => {
+            if !leaf_key(d.obj, out) {
+                return false;
+            }
+            out.push('.');
+            out.append(core::text(d.name));
+            return true;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+fn is_path(nid: i64) -> bool / { core::Core } {
+    var k: u8[>..] = [];
+    return leaf_key(nid, k);
+}
+
+fn collect_leaves(nid0: i64, keys: i64[>..]&, nodes: i64[>..]&) / { Pr, core::Core } {
+    let nid = unwrap_expr(nid0);
+    if nid < 0 {
+        return;
+    }
+    match core::Core::nodes()[nid].kind {
+        Ident _ => { add_leaf(nid, keys, nodes); },
+        Dot d => {
+            if is_path(nid) {
+                add_leaf(nid, keys, nodes);
+            } else {
+                collect_leaves(d.obj, keys, nodes);
+            }
+        },
+        Unary u => { collect_leaves(u.expr, keys, nodes); },
+        Binary b => {
+            collect_leaves(b.lhs, keys, nodes);
+            collect_leaves(b.rhs, keys, nodes);
+        },
+        AsCast c => { collect_leaves(c.expr, keys, nodes); },
+        IfExpr x => {
+            collect_leaves(x.cond, keys, nodes);
+            collect_leaves(x.then_b, keys, nodes);
+            collect_leaves(x.else_b, keys, nodes);
+        },
+        _ => {},
+    }
+}
+
+fn add_leaf(nid: i64, keys: i64[>..]&, nodes: i64[>..]&) / { Pr, core::Core } {
+    var k: u8[>..] = [];
+    let _ok = leaf_key(nid, k);
+    let key = core::intern(k[..]);
+    for x in keys {
+        if x == key {
+            return;
+        }
+    }
+    keys.push(key);
+    nodes.push(nid);
+}
+
+fn leaf_index(nid: i64, keys: const i64[:]) -> i64 / { core::Core } {
+    var k: u8[>..] = [];
+    if !leaf_key(nid, k) {
+        return -1;
+    }
+    let key = core::intern(k[..]);
+    for i in 0..keys.len {
+        if keys[i] == key {
+            return i;
+        }
+    }
+    return -1;
+}
+
+let LEAF_NONE: i64 = 0;   // a type the export does not translate
+let LEAF_INT: i64 = 1;
+let LEAF_BOOL: i64 = 2;
+
+fn type_leaf(ty: i64) -> i64 / { core::Core } {
+    match core::Core::types()[ty].kind {
+        PrimBool => { return LEAF_BOOL; },
+        PrimInt p => {
+            if p.v == core::IntStorage.U64 || p.v == core::IntStorage.Varint {
+                return LEAF_NONE;
+            }
+            return LEAF_INT;
+        },
+        Refined r => { return type_leaf(r.base); },
+        _ => {},
+    }
+    return LEAF_NONE;
+}
+
+// A leaf's kind, from its typed expression, else its declaration.
+fn leaf_kind(nid: i64) -> i64 / { Pr, core::Core } {
+    let ty = bridge_scalar_type(nid, Pr::st().cur_spec);
+    if ty >= 0 {
+        return type_leaf(ty);
+    }
+    match core::Core::nodes()[nid].kind {
+        Ident x => {
+            if x.name == core::intern("result") && Pr::st().has_result {
+                let f = Pr::st().cur_fn;
+                if f >= 0 && core::len(core::Core::functions()[f].rets) == 1 {
+                    return type_leaf(core::at(core::Core::functions()[f].rets, 0));
+                }
+                return LEAF_NONE;
+            }
+            let v = find_env_var(x.name);
+            if v >= 0 && Pr::vars()[v].vdef >= 0 {
+                let t = core::Core::vardefs()[Pr::vars()[v].vdef].ty;
+                if t >= 0 {
+                    return type_leaf(t);
+                }
+            }
+        },
+        _ => {},
+    }
+    return LEAF_NONE;
+}
+
+// The integer storage a leaf or operation computes in; false for none
+// known, or for `u64`, whose SymLin is its bit pattern (proof_norm.honk),
+// which the export does not translate yet.
+fn export_storage(nid: i64) -> core::IntStorage, bool / { Pr, core::Core } {
+    let s, typed = proof_int_storage(nid);
+    if !typed || s == core::IntStorage.U64 || s == core::IntStorage.Varint {
+        return s, false;
+    }
+    return s, true;
+}
+
+// ---- the source predicate ----
+
+fn lean_is_bool(nid0: i64, keys: const i64[:], bools: const bool[:]) -> bool / { Pr, core::Core } {
+    let nid = unwrap_expr(nid0);
+    if nid < 0 {
+        return false;
+    }
+    match core::Core::nodes()[nid].kind {
+        BoolLit _ => { return true; },
+        Unary u => { return u.op == core::TType.Not; },
+        Binary b => {
+            return b.op == core::TType.Eq || b.op == core::TType.Neq || b.op == core::TType.Lt
+                || b.op == core::TType.LtEq || b.op == core::TType.Gt || b.op == core::TType.GtEq
+                || b.op == core::TType.AndAnd || b.op == core::TType.OrOr;
+        },
+        IfExpr x => { return lean_is_bool(x.then_b, keys, bools); },
+        Block b => { return core::len(b.stmts) == 0 && lean_is_bool(b.tail, keys, bools); },
+        _ => {},
+    }
+    let i = leaf_index(nid, keys);
+    return i >= 0 && bools[i];
+}
+
+// Appends nid's Lean form (a Prop when it is bool, else an Int) over the
+// leaves l<i>; false where it uses what the export does not translate.
+fn lean_expr(nid0: i64, keys: const i64[:], bools: const bool[:], out: u8[>..]&) -> bool / { Pr, core::Core } {
+    let nid = unwrap_expr(nid0);
+    if nid < 0 {
+        return false;
+    }
+    let li = leaf_index(nid, keys);
+    if li >= 0 {
+        if bools[li] {
+            format(out, f"(l{li} = true)");
+        } else {
+            format(out, f"l{li}");
+        }
+        return true;
+    }
+    match core::Core::nodes()[nid].kind {
+        IntLit x => {
+            if x.is_uns && x.val < 0 {
+                return false;
+            }
+            format(out, f"({x.val} : Int)");
+            return true;
+        },
+        BoolLit b => {
+            out.append(if b.v { "True" } else { "False" });
+            return true;
+        },
+        Unary u => {
+            if u.op == core::TType.Not {
+                out.append("(¬ ");
+                let ok = lean_expr(u.expr, keys, bools, out);
+                out.push(')');
+                return ok;
+            }
+            if u.op == core::TType.Minus {
+                let _s, typed = export_storage(nid);
+                out.append("(- ");
+                let ok = lean_expr(u.expr, keys, bools, out);
+                out.push(')');
+                return ok && typed;
+            }
+            return false;
+        },
+        Binary b => { return lean_binary(nid, b.op, b.lhs, b.rhs, keys, bools, out); },
+        IfExpr x => {
+            if x.else_b < 0 {
+                return false;
+            }
+            out.append("(if ");
+            var ok = lean_expr(x.cond, keys, bools, out);
+            out.append(" then ");
+            ok = lean_expr(x.then_b, keys, bools, out) && ok;
+            out.append(" else ");
+            ok = lean_expr(x.else_b, keys, bools, out) && ok;
+            out.push(')');
+            return ok;
+        },
+        Block b => {
+            return core::len(b.stmts) == 0 && b.tail >= 0 && lean_expr(b.tail, keys, bools, out);
+        },
+        _ => {},
+    }
+    return false;
+}
+
+fn lean_binary(nid: i64, op: core::TType, lhs: i64, rhs: i64, keys: const i64[:], bools: const bool[:], out: u8[>..]&) -> bool / { Pr, core::Core } {
+    if op == core::TType.AndAnd || op == core::TType.OrOr {
+        out.push('(');
+        var ok = lean_expr(lhs, keys, bools, out);
+        out.append(if op == core::TType.AndAnd { " ∧ " } else { " ∨ " });
+        ok = lean_expr(rhs, keys, bools, out) && ok;
+        out.push(')');
+        return ok;
+    }
+    let lb = lean_is_bool(lhs, keys, bools);
+    if lb && (op == core::TType.Eq || op == core::TType.Neq) {
+        out.append(if op == core::TType.Eq { "(" } else { "(¬ (" });
+        var ok = lean_expr(lhs, keys, bools, out);
+        out.append(" ↔ ");
+        ok = lean_expr(rhs, keys, bools, out) && ok;
+        out.append(if op == core::TType.Eq { ")" } else { "))" });
+        return ok;
+    }
+    if lb || lean_is_bool(rhs, keys, bools) {
+        return false;
+    }
+    // Machine arithmetic: a signed operation's value is exact (an overflow
+    // is its own obligation), an unsigned one's wraps (proof_norm.honk).
+    let storage, typed = proof_binary_storage(lhs, rhs);
+    let us, _t = export_storage(lhs);
+    let rs, _r = export_storage(rhs);
+    if (typed && (storage == core::IntStorage.U64 || storage == core::IntStorage.Varint))
+        || us == core::IntStorage.U64 || rs == core::IntStorage.U64 {
+        return false;
+    }
+    var sym: const u8[:] = "";
+    var fun: const u8[:] = "";
+    if op == core::TType.Eq { sym = " = "; }
+    else if op == core::TType.Neq { sym = " ≠ "; }
+    else if op == core::TType.Lt { sym = " < "; }
+    else if op == core::TType.LtEq { sym = " ≤ "; }
+    else if op == core::TType.Gt { sym = " > "; }
+    else if op == core::TType.GtEq { sym = " ≥ "; }
+    else if op == core::TType.Plus { sym = " + "; }
+    else if op == core::TType.Minus { sym = " - "; }
+    else if op == core::TType.Mul { sym = " * "; }
+    else if op == core::TType.Div { fun = "Int.tdiv"; }
+    else if op == core::TType.Mod { fun = "Int.tmod"; }
+    else { return false; }
+    let wraps = typed && core::intstorage_is_unsigned(storage)
+        && (op == core::TType.Plus || op == core::TType.Minus || op == core::TType.Mul);
+    if wraps {
+        out.append("(Int.emod ");
+    }
+    out.push('(');
+    if fun.len > 0 {
+        out.append(fun);
+        out.push(' ');
+    }
+    var ok = lean_expr(lhs, keys, bools, out);
+    out.append(if fun.len > 0 { " " } else { sym });
+    ok = lean_expr(rhs, keys, bools, out) && ok;
+    out.push(')');
+    if wraps {
+        format(out, f" {1 << core::int_bits(storage)})");
+    }
+    return ok;
+}
+
