@@ -14,6 +14,7 @@ import .litjoin;
 import .optional;
 import .linear;
 import .rootstruct;
+import .inpool;
 
 // A `block` counts in g.loops as this many loops: a break target that a
 // continue passes through (§6.4).
@@ -451,28 +452,14 @@ fn branch_join(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, tb: i64, eb:
     // A branch of null beside storage, for an optional destination: the
     // optional, naming that storage or nothing (§3.8).
     if want >= 0 && g.types[want].k == TK.Opt && (t == g.t_null || f == g.t_null) && t >= 0 && f >= 0 {
-        let other = if t == g.t_null {
-            f
-        } else {
-            t
-        };
-        if other == g.t_never || other == g.t_null || widens(g, other, want) || settle(g, other) == settle(g, g.types[want].a) {
-            return want;
-        }
+        let other = if t == g.t_null { f } else { t };
+        if other == g.t_never || other == g.t_null || widens(g, other, want) || settle(g, other) == settle(g, g.types[want].a) { return want; }
     }
     // At a fixed array's destination, array branches of other lengths do
     // not widen: the offending branch is reported (§6.4 rule 5, tools §7.2).
     if want >= 0 && t >= 0 && f >= 0 && g.types[settle(g, want)].k == TK.Array && g.types[t].k == TK.Array && g.types[f].k == TK.Array && t != f && !failed(g) {
-        let bad = if settle(g, want) == t {
-            eb
-        } else {
-            tb
-        };
-        mismatch(g, a, src, a.nodes[bare_tail(a, bad)].pos, settle(g, want), if bad == eb {
-            f
-        } else {
-            t
-        });
+        let bad = if settle(g, want) == t { eb } else { tb };
+        mismatch(g, a, src, a.nodes[bare_tail(a, bad)].pos, settle(g, want), if bad == eb { f } else { t });
         return want;
     }
     // Arrays at a slice's destination join as that slice, viewing the
@@ -481,32 +468,23 @@ fn branch_join(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, tb: i64, eb:
         let e = settle(g, g.types[settle(g, want)].a);
         // (branches all literals are literal-like instead, rule 6)
         if settle(g, g.types[t].a) == e && settle(g, g.types[f].a) == e && (is_place(g, a, bare_tail(a, tb)) || is_place(g, a, bare_tail(a, eb))) {
-            view_branch(g, a, tb);
-            view_branch(g, a, eb);
-            conv_branch(g, tb, t, settle(g, want));
-            conv_branch(g, eb, f, settle(g, want));
+            view_branch(g, a, tb); view_branch(g, a, eb);
+            conv_branch(g, tb, t, settle(g, want)); conv_branch(g, eb, f, settle(g, want));
             return settle(g, want);
         }
     }
     var j = join(g, a, src, pos, t, f);
-    var tt = t;
-    var ft = f;
+    var tt = t; var ft = f;
     let ta = adapts(g, a, src, bare_tail(a, tb));
     let fa = adapts(g, a, src, bare_tail(a, eb));
     if !failed(g) && want >= 0 && is_float(g, want) && is_float(g, j) && j != want && (ta || is_int(g, t)) && (fa || is_int(g, f)) {
-        if ta {
-            tt = check(g, a, src, tb, want);
-        }
-        if fa {
-            ft = check(g, a, src, eb, want);
-        }
+        if ta { tt = check(g, a, src, tb, want); }
+        if fa { ft = check(g, a, src, eb, want); }
         j = want;
     } else if !failed(g) && ta && !fa && f != j && f != g.t_never && (is_int(g, f) || is_float(g, f)) {
         // A literal branch beside a typed one takes its type (§6.3).
         tt = check(g, a, src, tb, f);
-        if !failed(g) {
-            j = f;
-        }
+        if !failed(g) { j = f; }
     }
     conv_branch(g, tb, tt, j);
     conv_branch(g, eb, ft, j);
@@ -519,15 +497,43 @@ fn branch_join(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, tb: i64, eb:
 // that is one; each storage branch is then judged as storage stored in
 // want, and marked bound by reference (Prog.nborrow), evaluated as a
 // reference to it (Prog.nwant).
+fn block_tail(a: hast::Ast&, e: i64) -> i64 {
+    var cur = e;
+    for _ in 0..32 {
+        match a.nodes[cur].e { Block b => { if b.tail >= 0 { cur = b.tail; } else { return cur; } }, _ => { return cur; } }
+    }
+    return cur;
+}
+
 fn is_opt_param_if(a: hast::Ast&, root: i64, pos: i64) -> bool {
     if root < 0 { return false; }
-    let t = bare_tail(a, root);
-    if a.nodes[t].pos == pos { return true; }
+    let t = block_tail(a, root);
+    if a.nodes[root].pos == pos || a.nodes[t].pos == pos { return true; }
     match a.nodes[t].e {
         If x => { return is_opt_param_if(a, x.then_b, pos) || (x.else_b >= 0 && is_opt_param_if(a, x.else_b, pos)); },
+        Match m => { for i in 0..m.arms.n { if is_opt_param_if(a, a.arms[hast::at(a, m.arms, i)].body, pos) { return true; } } },
+        With w => { return is_opt_param_if(a, w.body, pos); },
         _ => {},
     }
     return false;
+}
+
+// A non-body block's tail at an optional reference destination (§4.1, §3.9):
+// storage of the pointee (or a reference/optional to it) binds by reference.
+fn opt_block_tail(g: Prog&, a: hast::Ast&, src: const u8[:], tail: i64, tt: i64, want: i64) -> i64 {
+    if want < 0 || g.types[want].k != TK.Opt || failed(g) || tt < 0 { return tt; }
+    let tk = g.types[tt].k;
+    if (tk == TK.Ref || tk == TK.Opt) && widens(g, tt, want) {
+        if g.types[want].d != 0 { into_pool(g, a, src, tail, g.types[want].d); }
+        return want;
+    }
+    if storage_branch(g, a, tail, tt, settle(g, g.types[want].a)) {
+        if !is_opt_param_if(a, g.opt_param, a.nodes[tail].pos) { ro_store(g, a, src, tail, want); }
+        if g.types[want].d != 0 { into_pool(g, a, src, tail, g.types[want].d); }
+        g.nborrow[tail] = true; g.nwant[tail] = true;
+        return want;
+    }
+    return tt;
 }
 
 fn opt_branches(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, tb: i64, eb: i64, t: i64, f: i64, want: i64) -> bool {
