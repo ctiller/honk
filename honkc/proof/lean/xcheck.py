@@ -106,7 +106,10 @@ def parse_trace(path):
         for kv in f[5:]:
             k, _, v = kv.partition("=")
             leaves[k] = v
-        rows.append({"kind": f[1], "pos": f[2], "inst": f[3], "h": f[4], "leaves": leaves})
+        # `?`: the expression has a block with statements, whose leaves the
+        # line does not name (honki/run/obtrace.honk).
+        partial = leaves.pop("?", None) is not None
+        rows.append({"kind": f[1], "pos": f[2], "inst": f[3], "h": f[4], "leaves": leaves, "partial": partial})
     return rows
 
 
@@ -245,6 +248,9 @@ def check_export(case, path, tag, admit, args, rng):
                 other_seen.add((key, "noinst"))
                 case.note("FAIL" if ob["tier"] == "proven" and typed else "GAP",
                           f"{tag}: honki records {r['kind']} {r['pos']} at instance {r['inst']}, the export has no VC there")
+            continue
+        if r["partial"]:
+            case.count("partial rows")
             continue
         if r["h"] == "u":
             case.count("honki undefined")
