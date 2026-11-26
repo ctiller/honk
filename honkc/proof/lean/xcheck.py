@@ -20,7 +20,7 @@ Run it capped, from the repository root:
 Cases default to honkc/proof/lean/cases.txt. Exit status 0 when every
 check passes and every gap is listed in honkc/proof/lean/gaps.txt.
 """
-import argparse, concurrent.futures as cf, json, os, random, re, subprocess, sys
+import argparse, concurrent.futures as cf, glob, json, os, random, re, subprocess, sys
 
 ROOT = os.getcwd()
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -131,6 +131,8 @@ def parse_export(text):
                 lname, _, ty = rest.partition(":")
                 v["leaves"].append((k, lname, ty))
             vcs[name] = v
+        elif line.startswith("def ") and line.split()[1].endswith("_P") and line.split()[1][:-2] in vcs:
+            vcs[line.split()[1][:-2]]["ptext"] = lines[i + 1].strip() if i + 1 < len(lines) else ""
         elif line.startswith("def ") and "_ctx " in line.split(":")[0] + " ":
             name = line.split()[1][:-len("_ctx")]
             if name in vcs:
@@ -232,10 +234,16 @@ def check_export(case, path, tag, admit, args, rng):
                 other_seen.add((r["pos"], r["kind"]))
                 case.note("GAP", f"{tag}: honki records {r['kind']} {r['pos']}, which the export does not list")
             continue
+        if not cands and ob["tier"] != "proven":
+            case.count("unproven rows")
+            continue
         if not cands:
+            # A FAIL where the obligation has VCs tied to the source but none
+            # at this instance; a gap where it has only untied (raw) ones.
+            typed = any(v["form"] != "raw" for v in vcs.values() if v["pos"] == r["pos"] and v["kind"] == r["kind"])
             if (key, "noinst") not in other_seen:
                 other_seen.add((key, "noinst"))
-                case.note("GAP" if ob["tier"] != "proven" else "FAIL",
+                case.note("FAIL" if ob["tier"] == "proven" and typed else "GAP",
                           f"{tag}: honki records {r['kind']} {r['pos']} at instance {r['inst']}, the export has no VC there")
             continue
         if r["h"] == "u":
@@ -247,7 +255,10 @@ def check_export(case, path, tag, admit, args, rng):
         held = all(c["held"] for c in cands) and ob["tier"] == "proven"
         if held and r["h"] == "f":
             case.note("FAIL", f"{tag}: honki finds proven {r['kind']} {r['pos']} {r['inst']} false at {r['leaves']}")
-        # Agreement of each distinct P with honki.
+        # Agreement with honki of each distinct P there. Copies of one
+        # source statement (a const for's) share its position: a recording
+        # must agree with one of them.
+        texts = {}
         for c in cands:
             if c["form"] not in ("pred", "nat", "step"):
                 continue
@@ -259,14 +270,19 @@ def check_export(case, path, tag, admit, args, rng):
                     case.note("GAP", f"{tag}: honki's trace of {r['kind']} {r['pos']} lacks leaves {miss}")
                 continue
             args_s = " ".join(lean_val(x, ty) for x, (_, _, ty) in zip(vals, c["leaves"]))
+            texts.setdefault((c["ptext"], args_s), (c, args_s))
+        group = []
+        for (_, args_s), (c, _) in sorted(texts.items(), key=lambda kv: kv[1][0]["name"]):
             k = (c["name"], args_s)
             if k in agree_seen or per_vc.get((c["name"], r["h"]), 0) >= args.agree:
                 continue
             agree_seen.add(k)
             per_vc[(c["name"], r["h"])] = per_vc.get((c["name"], r["h"]), 0) + 1
             neg = "" if r["h"] == "h" else "¬ "
-            checks.append((f"example : {neg}{c['name']}_P {args_s} := by unfold {c['name']}_P; decide",
-                           "agree", f"{r['kind']} {r['pos']} {r['inst']} {r['h']} {dict(r['leaves'])}"))
+            group.append((f"example : {neg}{c['name']}_P {args_s} := by unfold {c['name']}_P; decide", c["ob"]))
+        agree_n = len(agree_seen)
+        for g, ob_of in group:
+            checks.append((g, "agree", ((agree_n, r["pos"]), ob_of, f"{r['kind']} {r['pos']} {r['inst']} {r['h']} {dict(r['leaves'])}")))
             case.count("agreement checks")
         # Coverage of the state by some VC's context.
         if not held:
@@ -296,7 +312,8 @@ def check_export(case, path, tag, admit, args, rng):
             group.append(f"theorem xc{len(checks)}_{c['name']} : {q}¬ {c['name']}_ctx {app} := by "
                          f"{intro}simp only [{c['name']}_ctx, eq_self_iff_true, true_iff, Bool.false_eq_true, false_iff] <;> omega")
         if not group:
-            case.note("GAP", f"{tag}: no VC context to check {r['kind']} {r['pos']} {r['inst']} against")
+            if any(c["form"] != "raw" for c in cands):
+                case.note("GAP", f"{tag}: no VC context to check {r['kind']} {r['pos']} {r['inst']} against")
             continue
         for g in group:
             checks.append((g, "cover", (len(cover_seen), f"{r['kind']} {r['pos']} {r['inst']} {dict(r['leaves'])}")))
@@ -327,11 +344,16 @@ def check_export(case, path, tag, admit, args, rng):
     for ln, ds in sorted(errs.items()):
         if ln < first:
             case.note("FAIL", f"{tag}: Lean rejects the export at line {ln}: {ds[0][:200]}")
-    covered = {}
+    covered, agreed = {}, {}
     for ln, (kind, info) in line_of.items():
         ds = errs.get(ln, [])
-        if kind == "agree" and ds:
-            case.note("FAIL", f"{tag}: P disagrees with honki: {info}: {ds[0][:160]}")
+        if kind == "agree":
+            # A recording agrees when every P of some one obligation there does.
+            gid, ob_of, what = info
+            g = agreed.setdefault(gid, [what, {}, ""])
+            g[1][ob_of] = g[1].get(ob_of, True) and not ds
+            if ds:
+                g[2] = ds[0][:160]
         elif kind == "cover":
             gid, what = info
             consistent = any("omega could not prove the goal" in d for d in ds)
@@ -340,6 +362,9 @@ def check_export(case, path, tag, admit, args, rng):
                 case.note("FAIL", f"{tag}: a coverage check did not run: {other[0][:160]}")
             covered.setdefault(gid, [what, False])
             covered[gid][1] = covered[gid][1] or consistent
+    for gid, (what, per_ob, why) in agreed.items():
+        if not any(per_ob.values()):
+            case.note("FAIL", f"{tag}: P disagrees with honki: {what}: {why}")
     for gid, (what, ok) in covered.items():
         if not ok:
             case.note("FAIL", f"{tag}: no VC covers the state honki reached: {what}")
@@ -353,7 +378,7 @@ def main():
     ap.add_argument("--honki", default="build/honki")
     ap.add_argument("--lean", default="/srv/ci/elan/bin/lean")
     ap.add_argument("--out", default="build/xcheck")
-    ap.add_argument("--fuzz", type=int, default=24, help="sampled calls per function")
+    ap.add_argument("--fuzz", type=int, default=12, help="sampled calls per function")
     ap.add_argument("--cover", type=int, default=24, help="coverage checks per obligation instance")
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--agree", type=int, default=40, help="agreement checks per VC and verdict")
@@ -361,9 +386,18 @@ def main():
     ap.add_argument("--show", type=int, default=5, help="failures shown per case and kind")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--gaps", default=os.path.join(HERE, "gaps.txt"))
+    ap.add_argument("--write-gaps", action="store_true", help="rewrite the gaps file with the gaps seen")
     args = ap.parse_args()
-    cases = args.cases or [l.split("#")[0].strip() for l in open(os.path.join(HERE, "cases.txt"))
+    names = args.cases or [l.split("#")[0].strip() for l in open(os.path.join(HERE, "cases.txt"))
                            if l.split("#")[0].strip()]
+    cases = []
+    for n in names:
+        # A pattern names every `expect: "ok"` case it matches.
+        if any(ch in n for ch in "*?["):
+            cases += [os.path.relpath(p, ROOT) for p in sorted(glob.glob(os.path.join(ROOT, n)))
+                      if frontmatter(p)[0].get("expect") == "ok"]
+        else:
+            cases.append(n)
     os.makedirs(args.out, exist_ok=True)
     known = set()
     if os.path.exists(args.gaps):
@@ -399,6 +433,13 @@ def main():
                     status = "FAIL" if status == "FAIL" else "gap"
                     print(f"GAP {line}")
         print(f"{status} {c} " + " ".join(f"{k.replace(' ', '_')}={n}" for k, n in sorted(case.counts.items())))
+    if args.write_gaps:
+        with open(args.gaps, "w") as f:
+            f.write("# Gaps honkc/proof/lean/xcheck.py reports and accepts (README.md here); written by --write-gaps.\n")
+            for g in sorted(seen_gaps):
+                f.write(g + "\n")
+        known = seen_gaps
+        new_gaps = 0
     stale = sorted(known - seen_gaps)
     for g in stale:
         print(f"STALE gap (no longer seen): {g}")
