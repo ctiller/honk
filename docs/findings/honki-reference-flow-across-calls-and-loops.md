@@ -10,8 +10,13 @@ two cases in `tests/errors_tc/` still fail:
   initializer whose block literal names it; `honki/check/globals.honk`
   (`init_capture_ok`) abstains at 26:60 ("a function written in a global
   initializer naming its local where a reference may be stored past
-  it") before any link is judged. Fix: judge that capture where the
-  initializer installs a handler, which that function does not yet.
+  it") before any link is judged; written in a function, the case is
+  rejected at the expected place. Two conditions abstain: the block's
+  result is not typed yet where it names `i` (`ref_free` of an untyped
+  result is false), and the initializer holds a `with`.
+  The first also holds back the initializer form of
+  `captured_holder_loop_store`, whose function-body form honki accepts
+  (`honki-nested-fn-loop-stores.md`): it can be lifted only after that.
 * `cycle_outer_rebind_round`: honki reports, at the expected 28:45,
   "storing a reference rooted at cells, which does not outlive the
   destination" (the literal's store check) before the pool link is

@@ -33,4 +33,11 @@ local where a reference may be stored past it"
 (`honki/check/globals.honk`, `init_capture_ok`).
 
 Fix: judge such a store at each call of the block, through the
-functions it is handed to, then lift the abstention for it.
+functions it is handed to: `honki/check/blockstore.honk` `block_stores`
+carries a block's store through its parameter into the caller's holder
+(`bs_into`) with no depth check and no position (`Prog.bstore` records
+none; the case expects the store's, 25:39). Then lift the abstention for it: it comes
+from the block's reference parameter `h` and its result, not typed yet
+where it names `t` (`init_capture_ok`: each function out to the
+initializer takes and returns no reference), and stays until honki
+rejects the function-body form above.

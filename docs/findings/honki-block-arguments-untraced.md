@@ -1,32 +1,31 @@
-# honki misses what a block's parameter carries into a store or a return
+# honki misses what a block's parameter carries into a store
 
 Language §7.6 (`docs/design/language/07.6-static-function-values.md`): a
 block runs where its call runs, its parameters bound to what the
-function it is given to passes. honki accepts two reject cases built on
-that:
+function it is given to passes.
+`tests/errors_tc/shrink_global_funval.honk` is accepted: in nested
+`later`, `each_b(bs[..]) { n => G.s = n; }` stores what `each_b` passes
+into the captured `G`, so `bs.clear()` while `G` is used must be
+rejected (27:5). Written in `main`, the same call is rejected at the
+clear, through the block's store records (`honki/check/blockstore.honk`
+`block_stores`: `Prog.bstore`, mapped by `Prog.bedge` to the call's
+argument).
 
-* `tests/errors_tc/shrink_global_funval.honk`: a nested function's body
-  is judged at its call by its text (`honki/check/storesum.honk`
-  `apply_nested`), where the block parameter `n` of `each_b(bs[..]) { n
-  => G.s = n; }` names nothing captured, so `bs.clear()` while `G` is
-  used is accepted, with that one call in `later` too. Written in
-  `main`, it is rejected at the clear (24:5).
-* `tests/errors_tc/funval_return_loop_pass.honk`: a block's `return`
-  gives its home `pick` an untraced summary term (`honki/check/retterms.honk`
-  `note_return`), and a call with one is rooted at its deepest argument
-  alone, the first of equal depths (`retroots.honk` `call_roots`):
-  `r = pick(y, x, G)` is rejected at `y.clear()`, `pick(x, y, G)` not.
-  So is `apply(b) { s => return s[0]; };` with no loop accepted. A
-  returned local assigned from two parameters, as `cur` is, is untraced
-  too (`docs/findings/honki-untraced-result-first-argument.md`).
+At `main`'s call of `later` (`honki/check/storesum.honk` `apply_nested`)
+no such record exists: `each_b`'s instances are checked after `main` in
+`Prog.fns` order (`bs_now` returns while `later`'s result is still
+inferred; with `fn later() -> i64` the case is accepted too), so no block instance has
+been checked; and `apply_nested` reads `later`'s text, where `n` names
+nothing captured. Taking every argument of `each_b` as what `n` may view
+would also reject valid programs whose function passes `F` only some of
+its arguments. Candidate fixes (not picked): check those instances where
+the nested function is called (as `bs_now` does for a block written in
+the caller), or carry, between the checking rounds, a summary per
+instance of which of its parameters each `F(...)` argument comes from.
 
-A block instance is checked at the first `F(...)` giving its argument
-types and reused unjudged by later ones (`honki/check/funval.honk`
-`block_instance`): with `fn h2<{F}>(a: const i64[:], b: const i64[:]) {
-F(&a[0]); F(&b[0]); }`, `h2(G, loc) { x: const i64& => return x; };` in a
-function returning `const i64&` (`G` a global, `loc` a local) is
-accepted, `h2(loc, G)` rejected.
-
-Fix: trace a block parameter in `apply_nested` to what its function
-passes; root a block's `return` at the home's parameters it names, and
-keep every root an untraced call result may have.
+Separately, a block instance is checked at the first `F(...)` giving
+its argument types and reused unjudged by later ones
+(`honki/check/funval.honk` `block_instance`): with `fn h2<{F}>(a: const
+i64[:], b: const i64[:]) { F(&a[0]); F(&b[0]); }`, `h2(G, loc) { x:
+const i64& => return x; };` in a function returning `const i64&` (`G` a
+global, `loc` a local) is accepted, `h2(loc, G)` rejected.
