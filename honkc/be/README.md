@@ -96,20 +96,26 @@ canonical: `honk0 run honkfmt/main.honk -- <file>`).
   GLCompute module of one invocation (`demand/be_spv.honk`). Memory is one
   StorageBuffer of 32-bit words, the heap, which an IR address indexes by
   byte (`mem.honk`: any-alignment loads and stores of 1 to 8 bytes as
-  word reads and read-modify-writes; outside the heap, heap_oob). Data
-  objects sit at fixed offsets, each function's stack slots in a static
-  frame (no recursion: a call cycle is unsupported, SPIR-V having none),
-  the data stacks after them. Control flow without a structurizer: the
-  entry point is one loop around an OpSwitch whose cases are every
-  reached function's blocks and the continuation after each call
-  (`func.honk`); a call is a jump that leaves its continuation's case in
-  the callee's return variable, so nothing is a SPIR-V call (a Vulkan
-  compiler inlines every call, multiplying code by call sites). Values
-  crossing cases live in Function variables. Runtime functions are IR
-  text parsed into the module (`rt*.honk`: output, int formatting,
-  memory, failures, catch frames) over a few intrinsics the generator
-  emits (`intr.honk`); one it does not serve is unsupported, named. A
-  second buffer (ctl) gets the end of the run, the status and the output.
+  word reads and read-modify-writes, bounds checked without a branch;
+  outside the heap, heap_oob). Data objects sit at fixed offsets, each
+  function's stack slots in a static frame (a recursive function's on
+  the save stack, `rec.honk`), the data stacks after them, 4 MiB apart
+  with a guard gap. Control flow without a structurizer: the entry point
+  is one loop whose round runs one case, chosen by two levels of
+  OpSwitch (`disp.honk`); every reached function's blocks and the
+  continuation after each call are cases (`func.honk`). A call is a jump
+  that leaves its continuation's case in the callee's return variable,
+  so nothing is a SPIR-V call (a Vulkan compiler inlines every call,
+  multiplying code by call sites); a call that may come back to its
+  caller (recursion, SPIR-V having none) pushes the caller's variables
+  on the save stack first. Values crossing cases live in Function
+  variables. Floats are IEEE (`NoContraction`, SPV_KHR_float_controls,
+  division by zero spelled out). Runtime functions are IR text parsed
+  into the module (`rt*.honk`: output, int and float formatting, memory,
+  failures, catch frames, exact float functions) over a few intrinsics
+  the generator emits (`intr.honk`, `words.honk`); one it does not serve
+  is unsupported, named. A second buffer (ctl) gets the end of the run,
+  the status and the output.
 
 ## Shared types
 
