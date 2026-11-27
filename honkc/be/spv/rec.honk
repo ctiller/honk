@@ -106,7 +106,18 @@ fn push_state(g: W&) / { ir::Ir } {
     let sp = ins(g, OP_LOAD, g.t_u64, [g.ssp]);
     let end = ins(g, OP_I_ADD, g.t_u64, [sp, k64(g, total)]);
     bail_if(g, ins(g, OP_U_GREATER_THAN, g.t_bool, [end, k64(g, g.save_end)]), TRAP_DEEP);
-    let w0 = ins(g, OP_U_CONVERT, g.t_u32, [ins(g, OP_SHIFT_RIGHT_LOGICAL, g.t_u64, [sp, k64(g, 2)])]);
+    store_state(g, f, vs, word_of(g, sp));
+    ins0(g, OP_STORE, [g.ssp, end]);
+}
+
+// The heap word index (u32) of 4-aligned address a (u64).
+fn word_of(g: W&, a: i64) -> i64 {
+    return ins(g, OP_U_CONVERT, g.t_u32, [ins(g, OP_SHIFT_RIGHT_LOGICAL, g.t_u64, [a, k64(g, 2)])]);
+}
+
+// Function f's variables vs (saved_vars), return variable and frame
+// address to the heap from word w0: 8 bytes each.
+fn store_state(g: W&, f: i64, vs: const i64[:], w0: i64) / { ir::Ir } {
     for j in 0..vs.len {
         let v = vs[j];
         let t = ir::ty_of(v);
@@ -118,7 +129,31 @@ fn push_state(g: W&) / { ir::Ir } {
     if g.dynf[f] {
         save_word_pair(g, w0, 2 * vs.len + 2, be::Ty.I64, ins(g, OP_LOAD, g.t_u64, [g.fpvar[f]]));
     }
-    ins0(g, OP_STORE, [g.ssp, end]);
+}
+
+// What store_state stored at w0, back; only where bool `when` holds when
+// it is not 0 (without a branch: a selection opening a call's
+// continuation case failed lavapipe's pipeline).
+fn load_state(g: W&, f: i64, vs: const i64[:], w0: i64, when: i64) / { ir::Ir } {
+    for j in 0..vs.len {
+        let v = vs[j];
+        let t = ir::ty_of(v);
+        put_back(g, g.vvar[v], rep(g, t), load_word_pair(g, w0, 2 * j, t), when);
+    }
+    put_back(g, g.retvar[f], g.t_u32, heap_word(g, word_plus(g, w0, 2 * vs.len)), when);
+    if g.dynf[f] {
+        put_back(g, g.fpvar[f], g.t_u64, load_word_pair(g, w0, 2 * vs.len + 2, be::Ty.I64), when);
+    }
+}
+
+// Variable cell (of type ty) is x, where `when` holds (always if 0).
+fn put_back(g: W&, cell: i64, ty: i64, x: i64, when: i64) {
+    if when == 0 {
+        ins0(g, OP_STORE, [cell, x]);
+        return;
+    }
+    let cur = ins(g, OP_LOAD, ty, [cell]);
+    ins0(g, OP_STORE, [cell, ins(g, OP_SELECT, ty, [when, x, cur])]);
 }
 
 // Pops what push_state pushed, at the start of a call's continuation.
@@ -129,16 +164,50 @@ fn pop_state(g: W&) / { ir::Ir } {
     let total = push_bytes(g, f, vs.len);
     let sp = ins(g, OP_I_SUB, g.t_u64, [ins(g, OP_LOAD, g.t_u64, [g.ssp]), k64(g, total)]);
     ins0(g, OP_STORE, [g.ssp, sp]);
-    let w0 = ins(g, OP_U_CONVERT, g.t_u32, [ins(g, OP_SHIFT_RIGHT_LOGICAL, g.t_u64, [sp, k64(g, 2)])]);
-    for j in 0..vs.len {
-        let v = vs[j];
-        let t = ir::ty_of(v);
-        ins0(g, OP_STORE, [g.vvar[v], load_word_pair(g, w0, 2 * j, t)]);
-    }
-    ins0(g, OP_STORE, [g.retvar[f], heap_word(g, word_plus(g, w0, 2 * vs.len))]);
-    if g.dynf[f] {
-        ins0(g, OP_STORE, [g.fpvar[f], load_word_pair(g, w0, 2 * vs.len + 2, be::Ty.I64)]);
-    }
+    load_state(g, f, vs, word_of(g, sp), 0);
+}
+
+// Catch frames (rt3.honk's %spvrt_catches, 32 bytes each: the resume
+// case at 0, Check at 8): _setjmp also keeps the save stack's top at 16
+// and the catching function's state (store_state) in the snapshot region,
+// from the end of the frame below's snapshot (its word at 24) to its own
+// end, at 24. A longjmp comes back to the resume case, which restores
+// both: what the calls between pushed is dropped, and the catching
+// activation's variables are its own again, not a deeper activation's.
+
+// Where catch frame jb's snapshot starts.
+fn snap_base(g: W&, jb: i64) -> i64 / { ir::Ir } {
+    let catches = k64(g, g.data_at[ir::data_named("spvrt_catches")]);
+    let first = ins(g, OP_I_EQUAL, g.t_bool, [jb, catches]);
+    let below = ins(g, OP_I_SUB, g.t_u64, [jb, k64(g, 8)]);
+    let at = ins(g, OP_SELECT, g.t_u64, [first, jb, below]);
+    let prev = ins(g, OP_FUNCTION_CALL, g.t_u64, [g.h_ld[3], at]);
+    return ins(g, OP_SELECT, g.t_u64, [first, k64(g, g.snap_base), prev]);
+}
+
+// At _setjmp(jb) in g.f: the save stack's top and g.f's state.
+fn catch_save(g: W&, jb: i64) / { ir::Ir } {
+    var vs: i64[>..] = [];
+    saved_vars(g, g.f, vs);
+    let base = snap_base(g, jb);
+    let end = ins(g, OP_I_ADD, g.t_u64, [base, k64(g, 8 * (vs.len + 2))]);
+    bail_if(g, ins(g, OP_U_GREATER_THAN, g.t_bool, [end, k64(g, g.snap_end)]), TRAP_DEEP);
+    store_state(g, g.f, vs, word_of(g, base));
+    ins(g, OP_FUNCTION_CALL, g.t_void, [g.h_st[3], ins(g, OP_I_ADD, g.t_u64, [jb, k64(g, 16)]), ins(g, OP_LOAD, g.t_u64, [g.ssp])]);
+    ins(g, OP_FUNCTION_CALL, g.t_void, [g.h_st[3], ins(g, OP_I_ADD, g.t_u64, [jb, k64(g, 24)]), end]);
+}
+
+// At the resume case: when bool `back` holds (a longjmp to frame g.pjb
+// came here), what catch_save kept.
+fn catch_restore(g: W&, back: i64) / { ir::Ir } {
+    var vs: i64[>..] = [];
+    saved_vars(g, g.f, vs);
+    // Not back: any frame's address, for loads that go unused.
+    let catches = k64(g, g.data_at[ir::data_named("spvrt_catches")]);
+    let jb = ins(g, OP_SELECT, g.t_u64, [back, ins(g, OP_LOAD, g.t_u64, [g.pjb]), catches]);
+    load_state(g, g.f, vs, word_of(g, snap_base(g, jb)), back);
+    let top = ins(g, OP_FUNCTION_CALL, g.t_u64, [g.h_ld[3], ins(g, OP_I_ADD, g.t_u64, [jb, k64(g, 16)])]);
+    put_back(g, g.ssp, g.t_u64, top, back);
 }
 
 // Value x of IR type t to words w + k, w + k + 1.
