@@ -29,11 +29,14 @@ fn shadow(n: i64) {
     let y = n;
     assert ({ let y = n + 10; y }) > y;
 }
+fn big(b: u64) {
+    assert b > 5;
+}
 program main(args: const u8[:][:]) / {} { conv(3); }
 EOF
 fail=0
 run() { "$H" "$@" < /dev/null 2>&1 | grep -E '^(obligation|outcome|honki:)'; echo "status ${PIPESTATUS[0]}"; }
-for c in "conv 3" "conv 300" "sum 50" "shadow 2"; do
+for c in "conv 3" "conv 300" "sum 50" "shadow 2" "big 9223372036854775808" "big 18446744073709551615"; do
     a=$(run call "$D/p.honk" $c)
     b=$(run call --obs-out "$D/t" "$D/p.honk" $c)
     [ "$a" = "$b" ] || { echo "FAIL $c: the trace changes the run"; diff <(echo "$a") <(echo "$b"); fail=1; }
@@ -52,5 +55,13 @@ case "$line" in
     *$'\t?'*$'\ty=2'*) ;;
     *) echo "FAIL shadow: expected a ? mark and the outer y=2: $line"; fail=1 ;;
 esac
+for v in 9223372036854775808 18446744073709551615; do
+    "$H" call --obs-out "$D/t" "$D/p.honk" big "$v" < /dev/null > /dev/null 2>&1
+    line=$(grep -P '^ob\tassert\t22:5' "$D/t")
+    case "$line" in
+        *$'\tb='"$v"*) ;;
+        *) echo "FAIL big $v: expected b=$v: $line"; fail=1 ;;
+    esac
+done
 [ $fail = 0 ] && echo "obtrace check: ok"
 exit $fail
