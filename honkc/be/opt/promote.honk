@@ -1,18 +1,20 @@
 // Scalar promotion of a memory word in a loop (Validated). A loop whose
 // header H has one predecessor outside it, P (ending in a jump to H),
 // one latch B (the one block in the loop that branches to H, ending in a
-// jump to it), no inner loop, and every exit edge from H to a block E
-// whose one predecessor is H; whose blocks call nothing; and in which an
+// jump to it), no inner loop, and every exit to a block E whose
+// predecessors are all in the loop; whose blocks call nothing; and in which an
 // 8-byte word A (`load.i64`/`store` of an I64 at a + o, a invariant) is
 // stored, every other load and store being disjoint from it (hoist.honk's
 // mem_disjoint): the word lives in block parameters instead. P loads it
-// before its jump (A is read or written earlier in P, so the load cannot
-// trap there) and passes it to a new parameter of H; the loop's blocks,
+// before its jump (A is read or written earlier in P, or H loads A before
+// anything that could trap or write, so the load cannot trap there) and
+// passes it to a new parameter of H; the loop's blocks,
 // in an order where each follows its predecessors, start with the value
 // their predecessors leave (a new parameter where they leave different
 // ones); a load of A takes the current value and a store of A makes its
 // value the current one; B passes its value back to H; each exit block
-// stores the value H leaves to A first. The data stacks' top words in a
+// stores the value its predecessors leave to A first (they must agree:
+// promote_exits.honk). The data stacks' top words in a
 // call-free push loop are the case (no store through a stack's elements
 // reaches the array of tops, which a NoAlias fact on the function's
 // data-stack parameter says). promote_check re-derives each rewrite from
@@ -28,6 +30,7 @@ import be.ir.build;
 import .util;
 import .fold;
 import .vsnap;
+import .promote_exits;
 import .hoist;
 
 // The access of instruction i to the word at (a, o) as its root and
@@ -105,8 +108,8 @@ fn promo_shape(f: i64, h: i64, body: i64[>..<]&) -> i64, i64 / { ir::Ir } {
                     pre = b;
                 }
             }
-            // An exit: from h only, to a block h alone reaches.
-            if inloop[b - fr.bbase] && !inloop[sl] && (b != h + fr.bbase || preds_of(f, s) != 1) {
+            // An exit: to a block only the loop reaches.
+            if inloop[b - fr.bbase] && !inloop[sl] && !preds_in(f, s, inloop) {
                 return -1, -1;
             }
         }
@@ -271,29 +274,6 @@ fn body_order(f: i64, h: i64, body: const i64[:], order: i64[>..<]&) -> bool / {
     return order.len == body.len;
 }
 
-// The current values leaving each predecessor of block b in the loop:
-// one when they agree, else -1 (cur_out: per block local, -2 unknown).
-fn agreed(f: i64, b: i64, body: const i64[:], cur_out: const i64[:]) -> i64, bool / { ir::Ir } {
-    let fr = ir::Ir::funcs()[f];
-    var v = -2;
-    var agree = true;
-    for x in body {
-        let t = ir::Ir::insts()[ir::Ir::blocks()[x + fr.bbase].last];
-        for c in t.calls.first..t.calls.first + t.calls.n {
-            if ir::Ir::calls()[c].dest != b {
-                continue;
-            }
-            let cv = cur_out[x];
-            if v == -2 {
-                v = cv;
-            } else if v != cv {
-                agree = false;
-            }
-        }
-    }
-    return v, agree;
-}
-
 // Promotes the word (a, o) in the loop (header h, preheader pre, latch
 // latch, blocks in order): each block starts with the current value its
 // predecessors leave (a new parameter where they differ), its loads of
@@ -354,14 +334,18 @@ fn promote_one(f: i64, h: i64, pre: i64, latch: i64, body: const i64[:], order: 
     // The edges into h pass the word.
     add_arg(pre, h, li);
     add_arg(latch, h, cur_out[latch - fr.bbase]);
-    // Each exit (from h) stores h's leaving value first.
-    let exit_v = cur_out[h - fr.bbase];
-    let ht = ir::Ir::insts()[ir::Ir::blocks()[h].last];
-    for c in ht.calls.first..ht.calls.first + ht.calls.n {
-        let e = ir::Ir::calls()[c].dest;
-        if in_body(f, body, e) {
+    // Each exit block stores the value its predecessors leave first
+    // (exits_agree: they agree), once.
+    var stored: bool[>..<] = [];
+    stored.resize(fr.nblocks, false);
+    var exits: i64[>..<] = [];
+    exit_blocks(f, body, exits);
+    for e in exits {
+        if stored[e - fr.bbase] {
             continue;
         }
+        stored[e - fr.bbase] = true;
+        let exit_v, ag = agreed(f, e, body, cur_out);
         let first = ir::Ir::blocks()[e].first;
         let last = ir::Ir::blocks()[e].last;
         ir::switch_to(e);
@@ -415,8 +399,9 @@ fn promote_func(f: i64, cfg: Config, st: Stats&, wit: i64[>..<]&) / { ir::Ir } {
                         } else {
                             1
                         }));
-                        if small(off + x.imm) && word_access(i, r, off + x.imm) != 0 && touched_in(pre, r, off + x.imm)
-                            && promotable(f, cfg, esc, body, r, off + x.imm) {
+                        if small(off + x.imm) && word_access(i, r, off + x.imm) != 0 && (touched_in(pre, r, off + x.imm) || loaded_first(h, r, off + x.imm))
+                            && promotable(f, cfg, esc, body, r, off + x.imm)
+                            && exits_agree(f, h, body, order, r, off + x.imm) {
                             a = r;
                             o = off + x.imm;
                         }
@@ -558,7 +543,7 @@ fn promote_check(f: i64, cfg: Config, s: Snap&, wit: const i64[:]) -> i64 / { ir
             }
             pi = ir::Ir::insts()[pi].next;
         }
-        if li < 0 || !touched_before(pre, li, a, o) {
+        if li < 0 || !(touched_before(pre, li, a, o) || old_loaded_first(f, s, s.pos[h - fr.bbase], a - fr.vbase, o)) {
             bad += 1;
         } else {
             newi[li] = true;
@@ -612,13 +597,22 @@ fn promote_check(f: i64, cfg: Config, s: Snap&, wit: const i64[:]) -> i64 / { ir
         if passed(latch, h, td.idx) - fr.vbase != cur_out[latch - fr.bbase] {
             bad += 1;
         }
-        let exit_v = cur_out[h - fr.bbase] + fr.vbase;
-        let ht = ir::Ir::insts()[ir::Ir::blocks()[h].last];
-        for c in ht.calls.first..ht.calls.first + ht.calls.n {
-            let e = ir::Ir::calls()[c].dest;
-            if in_body(f, body, e) {
+        // Each exit block (once): the value all its predecessors leave.
+        var exits: i64[>..<] = [];
+        exit_blocks(f, body, exits);
+        var seen_e: bool[>..<] = [];
+        seen_e.resize(fr.nblocks, false);
+        for e in exits {
+            if seen_e[e - fr.bbase] {
                 continue;
             }
+            seen_e[e - fr.bbase] = true;
+            let ev, eagree = agreed(f, e, body, cur_out);
+            if !eagree || ev < 0 {
+                bad += 1;
+                continue;
+            }
+            let exit_v = ev + fr.vbase;
             // Among the new stores e starts with (other words' too).
             var si = ir::Ir::blocks()[e].first;
             var found = -1;
