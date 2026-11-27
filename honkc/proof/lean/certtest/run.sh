@@ -6,8 +6,8 @@
 #             (what honkc writes: one self-contained file, bare `lean x.lean`);
 #   imported: `import HonkCert` against HonkCert.olean (a dev convenience).
 # Each file in fail/ must be rejected (a wrong certificate in a theorem).
-# Every theorem in cases/ may depend only on propext, Classical.choice and
-# Quot.sound.
+# HonkCert.sound, HonkCert.tied and every theorem in cases/ may depend only
+# on propext, Classical.choice and Quot.sound.
 #
 # Env: LEAN (default /srv/ci/elan/bin/lean), CAP (default the host's cap.sh
 # with 6G and a 600 s timeout), OUT (default <repo>/build/certtest).
@@ -15,7 +15,7 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../../.." && pwd)
 LEAN=${LEAN:-/srv/ci/elan/bin/lean}
-CAP=${CAP:-build/cap.sh 6G timeout 600}
+CAP=${CAP:-$ROOT/build/cap.sh 6G timeout 600}
 OUT=${OUT:-$ROOT/build/certtest}
 LIB=$("$LEAN" --print-libdir)
 mkdir -p "$OUT/olean" "$OUT/inline" "$OUT/imported" "$OUT/fail"
@@ -38,10 +38,10 @@ set_option maxRecDepth 8192
 '
 
 # The checker alone: inline cost per file, and the olean.
-{ printf '%s\n' "$HDR"; cat "$HERE/../HonkCert.lean"; echo '#print axioms HonkCert.sound'; } > "$OUT/inline/HonkCert_only.lean"
+{ printf '%s\n' "$HDR"; cat "$HERE/../HonkCert.lean"; echo '#print axioms HonkCert.sound'; echo '#print axioms HonkCert.tied'; } > "$OUT/inline/HonkCert_only.lean"
 run inline "$OUT/inline/HonkCert_only.lean" || fails=$((fails + 1))
-if ! grep -q "depends on axioms: \[propext, Classical.choice, Quot.sound\]" "$OUT/inline/HonkCert_only.log"; then
-  echo "FAIL: HonkCert.sound axioms:"; cat "$OUT/inline/HonkCert_only.log"; fails=$((fails + 1))
+if [ "$(grep -c "depends on axioms: \[propext, Classical.choice, Quot.sound\]" "$OUT/inline/HonkCert_only.log")" != 2 ]; then
+  echo "FAIL: HonkCert.sound, HonkCert.tied axioms:"; cat "$OUT/inline/HonkCert_only.log"; fails=$((fails + 1))
 fi
 echo "" > "$OUT/inline/empty.lean"
 run baseline "$OUT/inline/empty.lean"

@@ -772,4 +772,411 @@ theorem sound (env : List Int) (atoms : List Atom) (hs : List F) (facts : List F
     (hA : AtomsOk env atoms) (hL : LensOk env facts) (hH : AllEval env hs) : g.eval env :=
   check_ok env c _ g hc (allEval_append env hH (factsF_ok env atoms hA facts hL))
 
+/-! ### The source tie: P over leaf slots against the prover's goal
+
+A VC's source predicate P (proof_export.honk lean_expr) is reflected as a
+`PF` over leaf slots whose `eval` is definitionally P's text, each leaf a
+`Lin` over env (its value) and each bool leaf a `Bool` the export writes as
+`decide …`. `tie` substitutes the leaves' values, normalizes each side of a
+relation to a row over env, and checks that P has the goal's shape with each
+relation equivalent; `tied` proves P from the goal's certificate. -/
+
+inductive PE
+  | leaf (i : Nat) | lit (c : Int)
+  | add (a b : PE) | sub (a b : PE) | mul (a b : PE) | neg (a : PE)
+  | tdiv (a b : PE) | tmod (a b : PE) | emod (a b : PE)
+
+inductive PF
+  | tt | ff
+  | bleaf (i : Nat)
+  | rel (op : Op) (a b : PE)
+  | and (p q : PF) | or (p q : PF) | not (p : PF)
+
+noncomputable def opRel : Op → Int → Int → Prop
+  | .eq, x, y => x = y
+  | .ne, x, y => x ≠ y
+  | .lt, x, y => x < y
+  | .le, x, y => x ≤ y
+  | .gt, x, y => x > y
+  | .ge, x, y => x ≥ y
+
+noncomputable def PE.eval (env : List Int) (ls : List Lin) : PE → Int
+  | .leaf i => (nthD ls i ⟨0, []⟩).eval env
+  | .lit c => c
+  | .add a b => a.eval env ls + b.eval env ls
+  | .sub a b => a.eval env ls - b.eval env ls
+  | .mul a b => a.eval env ls * b.eval env ls
+  | .neg a => - a.eval env ls
+  | .tdiv a b => Int.tdiv (a.eval env ls) (b.eval env ls)
+  | .tmod a b => Int.tmod (a.eval env ls) (b.eval env ls)
+  | .emod a b => a.eval env ls % b.eval env ls
+
+noncomputable def PF.eval (env : List Int) (ls : List Lin) (bs : List Bool) : PF → Prop
+  | .tt => True
+  | .ff => False
+  | .bleaf i => nthD bs i false = true
+  | .rel op a b => opRel op (a.eval env ls) (b.eval env ls)
+  | .and p q => p.eval env ls bs ∧ q.eval env ls bs
+  | .or p q => p.eval env ls bs ∨ q.eval env ls bs
+  | .not p => ¬ p.eval env ls bs
+
+/-- Each bool leaf's value against its proposition over env; an Int slot is
+`false` against `.ff`. -/
+noncomputable def BoolsOk (env : List Int) : List Bool → List F → Prop
+  | [], [] => True
+  | b :: bs, f :: fs => (b = true ↔ f.eval env) ∧ BoolsOk env bs fs
+  | _, _ => False
+
+theorem noB (env : List Int) : false = true ↔ F.eval env .ff := ⟨Bool.noConfusion, False.elim⟩
+
+/-! Terms as rows `c + Σ v[i] * env[i]` -/
+
+noncomputable def nAdd (a b : Row) : Row := ⟨a.1 + b.1, addV a.2 b.2⟩
+noncomputable def nScale (k : Int) (a : Row) : Row := ⟨k * a.1, scaleV k a.2⟩
+noncomputable def nSub (a b : Row) : Row := nAdd a (nScale (-1) b)
+noncomputable def nOf (l : Lin) : Row := ⟨l.c0, toV l.ts⟩
+noncomputable def nEq (a b : Row) : Bool := allZero (nSub a b).2 && isZero (nSub a b).1
+
+noncomputable def atomIs (m : Bool) (n : Row) (d : Int) : Atom → Bool
+  | .var => false
+  | .tdiv b d' => !m && intEq d d' && nEq (nOf b) n
+  | .tmod b d' => m && intEq d d' && nEq (nOf b) n
+
+/-- The first atom that is the quotient (m false) or remainder of n by d. -/
+noncomputable def findAtom (m : Bool) (n : Row) (d : Int) : List Atom → Option Nat
+  | [] => none
+  | a :: as => bif atomIs m n d a then some 0 else (findAtom m n d as).map Nat.succ
+
+noncomputable def divN (atoms : List Atom) (m : Bool) (a b : Row) : Option Row :=
+  bif allZero b.2 then
+    (bif allZero a.2 then some ⟨bif m then Int.tmod a.1 b.1 else Int.tdiv a.1 b.1, []⟩
+     else (findAtom m a b.1 atoms).map fun j => ⟨0, single 1 j⟩)
+  else none
+
+noncomputable def mulN (a b : Row) : Option Row :=
+  bif allZero a.2 then some (nScale a.1 b) else bif allZero b.2 then some (nScale b.1 a) else none
+
+/-- An unsigned operation's wrap `% 2^n`, of constants only. -/
+noncomputable def emodN (a b : Row) : Option Row :=
+  bif allZero a.2 && allZero b.2 then some ⟨a.1 % b.1, []⟩ else none
+
+noncomputable def bind2 (x y : Option Row) (f : Row → Row → Option Row) : Option Row :=
+  match x with
+  | some a => match y with
+    | some b => f a b
+    | none => none
+  | none => none
+
+noncomputable def normE (atoms : List Atom) (ls : List Lin) : PE → Option Row
+  | .leaf i => some (nOf (nthD ls i ⟨0, []⟩))
+  | .lit c => some ⟨c, []⟩
+  | .add a b => bind2 (normE atoms ls a) (normE atoms ls b) fun x y => some (nAdd x y)
+  | .sub a b => bind2 (normE atoms ls a) (normE atoms ls b) fun x y => some (nSub x y)
+  | .mul a b => bind2 (normE atoms ls a) (normE atoms ls b) mulN
+  | .neg a => bind2 (normE atoms ls a) (some ⟨0, []⟩) fun x _ => some (nScale (-1) x)
+  | .tdiv a b => bind2 (normE atoms ls a) (normE atoms ls b) (divN atoms false)
+  | .tmod a b => bind2 (normE atoms ls a) (normE atoms ls b) (divN atoms true)
+  | .emod a b => bind2 (normE atoms ls a) (normE atoms ls b) emodN
+
+/-! Relations: `op a b` is `r = 0`, `r ≠ 0` or `r ≤ 0` by its class -/
+
+noncomputable def opCls : Op → Nat
+  | .eq => 0 | .ne => 1 | _ => 2
+
+noncomputable def relN : Op → Row → Row → Row
+  | .le, a, b => nSub a b
+  | .lt, a, b => nSub (nAdd a ⟨1, []⟩) b
+  | .ge, a, b => nSub b a
+  | .gt, a, b => nSub (nAdd b ⟨1, []⟩) a
+  | .eq, a, b => nSub a b
+  | .ne, a, b => nSub a b
+
+noncomputable def sameRel (op : Op) (a b : Row) (op' : Op) (a' b' : Row) : Bool :=
+  Nat.beq (opCls op) (opCls op') && (nEq (relN op a b) (relN op' a' b')
+    || (Nat.blt (opCls op) 2 && nEq (relN op a b) (nScale (-1) (relN op' a' b'))))
+
+/-! Propositions over env with the same connectives and equivalent relations, for a bool leaf -/
+
+noncomputable def relParts : F → Option (Op × Lin × Lin)
+  | .rel op a b => some (op, a, b)
+  | _ => none
+
+noncomputable def notParts : F → Option F
+  | .not p => some p
+  | _ => none
+
+noncomputable def fEq : F → F → Bool
+  | .tt, g => isTT g
+  | .ff, g => isFF g
+  | .rel op a b, g => optAll (relParts g) fun r => sameRel op (nOf a) (nOf b) r.1 (nOf r.2.1) (nOf r.2.2)
+  | .and p q, g => optAll (andParts g) fun pq => fEq p pq.1 && fEq q pq.2
+  | .or p q, g => optAll (orParts g) fun pq => fEq p pq.1 && fEq q pq.2
+  | .not p, g => optAll (notParts g) fun g' => fEq p g'
+
+noncomputable def tie (atoms : List Atom) (ls : List Lin) (bfs : List F) : PF → F → Bool
+  | .tt, g => isTT g
+  | .ff, g => isFF g
+  | .bleaf i, g => fEq (nthD bfs i .ff) g
+  | .rel op a b, g => optAll (relParts g) fun r => optAll (normE atoms ls a) fun x =>
+      optAll (normE atoms ls b) fun y => sameRel op x y r.1 (nOf r.2.1) (nOf r.2.2)
+  | .and p q, g => optAll (andParts g) fun pq => tie atoms ls bfs p pq.1 && tie atoms ls bfs q pq.2
+  | .or p q, g => optAll (orParts g) fun pq => tie atoms ls bfs p pq.1 && tie atoms ls bfs q pq.2
+  | .not p, g => optAll (notParts g) fun g' => tie atoms ls bfs p g'
+
+/-! Soundness of the tie -/
+
+section Tie
+variable (env : List Int)
+
+noncomputable def rowV (r : Row) : Int := r.1 + evalV r.2 env
+
+theorem rowV_nAdd (a b : Row) : rowV env (nAdd a b) = rowV env a + rowV env b := by
+  show a.1 + b.1 + evalV (addV a.2 b.2) env = (a.1 + evalV a.2 env) + (b.1 + evalV b.2 env)
+  rw [evalV_addV, Int.add_assoc, Int.add_left_comm b.1, ← Int.add_assoc]
+
+theorem rowV_nScale (k : Int) (a : Row) : rowV env (nScale k a) = k * rowV env a := by
+  show k * a.1 + evalV (scaleV k a.2) env = k * (a.1 + evalV a.2 env)
+  rw [evalV_scaleV, Int.mul_add]
+
+theorem rowV_nSub (a b : Row) : rowV env (nSub a b) = rowV env a - rowV env b := by
+  unfold nSub; rw [rowV_nAdd, rowV_nScale, Int.neg_one_mul, ← Int.sub_eq_add_neg]
+
+theorem rowV_nOf (l : Lin) : rowV env (nOf l) = l.eval env := (Lin.eval_eq env l).symm
+
+theorem rowV_const {a : Row} (h : allZero a.2 = true) : rowV env a = a.1 := by
+  unfold rowV; rw [allZero_eval env h, Int.add_zero]
+
+theorem nEq_ok {a b : Row} (h : nEq a b = true) : rowV env a = rowV env b := by
+  have h := (Bool.and_eq_true _ _).mp h
+  have h1 := rowV_const env h.1
+  rw [rowV_nSub, (isZero_iff _).1 h.2] at h1
+  exact Int.eq_of_sub_eq_zero h1
+
+theorem bind2_some {x y : Option Row} {f : Row → Row → Option Row} {r : Row} :
+    bind2 x y f = some r → ∃ a b, x = some a ∧ y = some b ∧ f a b = some r := by
+  cases x with
+  | none => intro h; cases h
+  | some a => cases y with
+    | none => intro h; cases h
+    | some b => intro h; exact ⟨a, b, rfl, rfl, h⟩
+
+theorem findAtom_ok {m : Bool} {n : Row} {d : Int} : ∀ {as : List Atom} {j : Nat},
+    findAtom m n d as = some j → atomIs m n d (nthD as j .var) = true
+  | [], _, h => by cases h
+  | a :: as, j, h => by
+    unfold findAtom at h
+    cases ha : atomIs m n d a
+    · rw [ha] at h
+      cases hf : findAtom m n d as with
+      | none => rw [hf] at h; cases h
+      | some k => rw [hf] at h; cases h; exact findAtom_ok (as := as) hf
+    · rw [ha] at h; cases h; exact ha
+
+theorem atomIs_ok (atoms : List Atom) (hA : AtomsOk env atoms) {m : Bool} {n : Row} {d : Int} {j : Nat}
+    (h : atomIs m n d (nthD atoms j .var) = true) :
+    nthD env j 0 = (bif m then Int.tmod (rowV env n) d else Int.tdiv (rowV env n) d) := by
+  have e := atomsOk_nthD env env atoms j hA
+  generalize nthD atoms j .var = a at e h
+  cases a with
+  | var => cases h
+  | tdiv b d' =>
+    cases m with
+    | true => cases h
+    | false =>
+      have h := (Bool.and_eq_true _ _).mp h
+      have hb := nEq_ok env h.2
+      rw [rowV_nOf] at hb
+      rw [e, hb, Int.eq_of_sub_eq_zero ((isZero_iff _).1 ((Bool.and_eq_true _ _).mp h.1).2)]; rfl
+  | tmod b d' =>
+    cases m with
+    | false => cases h
+    | true =>
+      have h := (Bool.and_eq_true _ _).mp h
+      have hb := nEq_ok env h.2
+      rw [rowV_nOf] at hb
+      rw [e, hb, Int.eq_of_sub_eq_zero ((isZero_iff _).1 ((Bool.and_eq_true _ _).mp h.1).2)]; rfl
+
+theorem divN_ok (atoms : List Atom) (hA : AtomsOk env atoms) (m : Bool) (a b r : Row)
+    (h : divN atoms m a b = some r) :
+    rowV env r = (bif m then Int.tmod (rowV env a) (rowV env b) else Int.tdiv (rowV env a) (rowV env b)) := by
+  unfold divN at h
+  cases hb : allZero b.2
+  · rw [hb] at h; cases h
+  · rw [hb] at h
+    rw [rowV_const env hb]
+    cases ha : allZero a.2
+    · rw [ha] at h
+      cases hf : findAtom m a b.1 atoms with
+      | none => rw [hf] at h; cases h
+      | some j =>
+        rw [hf] at h; cases h
+        have := atomIs_ok env atoms hA (findAtom_ok hf)
+        show 0 + evalV (single 1 j) env = _
+        rw [evalV_single, ← this]; omega
+    · rw [ha] at h; cases h
+      rw [rowV_const env ha]
+      show _ + evalV [] env = _
+      cases m <;> exact Int.add_zero _
+
+theorem mulN_ok (a b r : Row) (h : mulN a b = some r) : rowV env r = rowV env a * rowV env b := by
+  unfold mulN at h
+  cases ha : allZero a.2
+  · rw [ha] at h
+    cases hb : allZero b.2
+    · rw [hb] at h; cases h
+    · rw [hb] at h; cases h; rw [rowV_nScale, rowV_const env hb, Int.mul_comm]
+  · rw [ha] at h; cases h; rw [rowV_nScale, rowV_const env ha]
+
+theorem emodN_ok (a b r : Row) (h : emodN a b = some r) : rowV env r = rowV env a % rowV env b := by
+  unfold emodN at h
+  cases hz : (allZero a.2 && allZero b.2)
+  · rw [hz] at h; cases h
+  · rw [hz] at h; cases h
+    have hz := (Bool.and_eq_true _ _).mp hz
+    rw [rowV_const env hz.1, rowV_const env hz.2]; exact Int.add_zero _
+
+theorem normE_ok (atoms : List Atom) (ls : List Lin) (hA : AtomsOk env atoms) :
+    ∀ (e : PE) (r : Row), normE atoms ls e = some r → e.eval env ls = rowV env r
+  | .leaf i, r, h => by cases h; exact (rowV_nOf env _).symm
+  | .lit c, r, h => by cases h; exact (Int.add_zero c).symm
+  | .add a b, r, h => by
+    obtain ⟨x, y, hx, hy, h⟩ := bind2_some h; cases h
+    show _ + _ = _; rw [rowV_nAdd, normE_ok atoms ls hA a x hx, normE_ok atoms ls hA b y hy]
+  | .sub a b, r, h => by
+    obtain ⟨x, y, hx, hy, h⟩ := bind2_some h; cases h
+    show _ - _ = _; rw [rowV_nSub, normE_ok atoms ls hA a x hx, normE_ok atoms ls hA b y hy]
+  | .mul a b, r, h => by
+    obtain ⟨x, y, hx, hy, h⟩ := bind2_some h
+    show _ * _ = _; rw [mulN_ok env x y r h, normE_ok atoms ls hA a x hx, normE_ok atoms ls hA b y hy]
+  | .neg a, r, h => by
+    obtain ⟨x, y, hx, _, h⟩ := bind2_some h; cases h
+    show - _ = _; rw [rowV_nScale, normE_ok atoms ls hA a x hx, Int.neg_one_mul]
+  | .tdiv a b, r, h => by
+    obtain ⟨x, y, hx, hy, h⟩ := bind2_some h
+    show Int.tdiv _ _ = _
+    rw [divN_ok env atoms hA false x y r h, normE_ok atoms ls hA a x hx, normE_ok atoms ls hA b y hy]; rfl
+  | .tmod a b, r, h => by
+    obtain ⟨x, y, hx, hy, h⟩ := bind2_some h
+    show Int.tmod _ _ = _
+    rw [divN_ok env atoms hA true x y r h, normE_ok atoms ls hA a x hx, normE_ok atoms ls hA b y hy]; rfl
+  | .emod a b, r, h => by
+    obtain ⟨x, y, hx, hy, h⟩ := bind2_some h
+    show _ % _ = _
+    rw [emodN_ok env x y r h, normE_ok atoms ls hA a x hx, normE_ok atoms ls hA b y hy]
+
+noncomputable def clsP : Nat → Int → Prop
+  | 0, r => r = 0
+  | 1, r => r ≠ 0
+  | _, r => r ≤ 0
+
+theorem le_iff_sub (x y : Int) : x ≤ y ↔ x - y ≤ 0 := ⟨Int.sub_nonpos_of_le, Int.le_of_sub_nonpos⟩
+
+theorem lt_iff_sub (x y : Int) : x < y ↔ x + 1 - y ≤ 0 := Int.lt_iff_add_one_le.trans (le_iff_sub _ _)
+
+theorem relN_ok : ∀ (op : Op) (a b : Row),
+    (opRel op (rowV env a) (rowV env b) ↔ clsP (opCls op) (rowV env (relN op a b)))
+  | .le, a, b => by show _ ↔ rowV env (nSub a b) ≤ 0; rw [rowV_nSub]; exact le_iff_sub _ _
+  | .ge, a, b => by show _ ↔ rowV env (nSub b a) ≤ 0; rw [rowV_nSub]; exact le_iff_sub _ _
+  | .lt, a, b => by
+    show _ ↔ rowV env (nSub (nAdd a ⟨1, []⟩) b) ≤ 0; rw [rowV_nSub, rowV_nAdd]; exact lt_iff_sub _ _
+  | .gt, a, b => by
+    show _ ↔ rowV env (nSub (nAdd b ⟨1, []⟩) a) ≤ 0; rw [rowV_nSub, rowV_nAdd]; exact lt_iff_sub _ _
+  | .eq, a, b => by show _ ↔ rowV env (nSub a b) = 0; rw [rowV_nSub]; exact Int.sub_eq_zero.symm
+  | .ne, a, b => by
+    show _ ↔ rowV env (nSub a b) ≠ 0; rw [rowV_nSub]
+    exact ⟨fun h h' => h (Int.eq_of_sub_eq_zero h'), fun h h' => h (Int.sub_eq_zero_of_eq h')⟩
+
+theorem clsP_neg : ∀ (c : Nat) (r : Int), Nat.blt c 2 = true → (clsP c r ↔ clsP c (-1 * r))
+  | 0, r, _ => by rw [Int.neg_one_mul]; exact Int.neg_eq_zero.symm
+  | 1, r, _ => by rw [Int.neg_one_mul]; exact Int.neg_ne_zero.symm
+  | _ + 2, _, h => by cases h
+
+theorem sameRel_ok (op op' : Op) (a b a' b' : Row) (h : sameRel op a b op' a' b' = true) :
+    (opRel op (rowV env a) (rowV env b) ↔ opRel op' (rowV env a') (rowV env b')) := by
+  have h := (Bool.and_eq_true _ _).mp h
+  have hc : opCls op = opCls op' := Nat.eq_of_beq_eq_true h.1
+  rw [relN_ok env op, relN_ok env op', ← hc]
+  cases (Bool.or_eq_true _ _).mp h.2 with
+  | inl h => rw [nEq_ok env h]
+  | inr h =>
+    have h := (Bool.and_eq_true _ _).mp h
+    rw [nEq_ok env h.2, rowV_nScale, ← clsP_neg _ _ h.1]
+
+theorem relParts_eval {g : F} {r : Op × Lin × Lin} (h : relParts g = some r) :
+    (g.eval env ↔ opRel r.1 (r.2.1.eval env) (r.2.2.eval env)) := by
+  cases g <;> cases h; rename_i op a b; cases op <;> exact Iff.rfl
+
+theorem notParts_eval {g g' : F} (h : notParts g = some g') : (g.eval env ↔ ¬ g'.eval env) := by
+  cases g <;> cases h; exact Iff.rfl
+
+theorem isTT_eq {g : F} (h : isTT g = true) : g = .tt := by cases g <;> cases h; rfl
+theorem isFF_eq {g : F} (h : isFF g = true) : g = .ff := by cases g <;> cases h; rfl
+
+theorem fEq_ok : ∀ (f g : F), fEq f g = true → (g.eval env ↔ f.eval env)
+  | .tt, g, h => by rw [isTT_eq h]
+  | .ff, g, h => by rw [isFF_eq h]
+  | .rel op a b, g, h => by
+    obtain ⟨r, hr, h⟩ := optAll_true h
+    have h := sameRel_ok env op r.1 _ _ _ _ h
+    rw [rowV_nOf, rowV_nOf, rowV_nOf, rowV_nOf] at h
+    exact ((relParts_eval env hr).trans h.symm).trans (relParts_eval env (g := .rel op a b) rfl).symm
+  | .and p q, g, h => by
+    obtain ⟨⟨g1, g2⟩, hg, h⟩ := optAll_true h
+    have h := (Bool.and_eq_true _ _).mp h
+    rw [andParts_eval env hg, fEq_ok p g1 h.1, fEq_ok q g2 h.2]; exact Iff.rfl
+  | .or p q, g, h => by
+    obtain ⟨⟨g1, g2⟩, hg, h⟩ := optAll_true h
+    have h := (Bool.and_eq_true _ _).mp h
+    rw [orParts_eval env hg, fEq_ok p g1 h.1, fEq_ok q g2 h.2]; exact Iff.rfl
+  | .not p, g, h => by
+    obtain ⟨g', hg, h⟩ := optAll_true h
+    rw [notParts_eval env hg, fEq_ok p g' h]; exact Iff.rfl
+
+theorem boolsOk_nthD : ∀ (bs : List Bool) (fs : List F) (i : Nat),
+    BoolsOk env bs fs → (nthD bs i false = true ↔ (nthD fs i .ff).eval env)
+  | [], [], _, _ => noB env
+  | _ :: _, _ :: _, 0, h => h.1
+  | _ :: bs, _ :: fs, i + 1, h => boolsOk_nthD bs fs i h.2
+
+theorem tie_ok (atoms : List Atom) (ls : List Lin) (bs : List Bool) (bfs : List F)
+    (hA : AtomsOk env atoms) (hB : BoolsOk env bs bfs) :
+    ∀ (p : PF) (g : F), tie atoms ls bfs p g = true → (g.eval env ↔ p.eval env ls bs)
+  | .tt, g, h => by rw [isTT_eq h]; exact Iff.rfl
+  | .ff, g, h => by rw [isFF_eq h]; exact Iff.rfl
+  | .bleaf i, g, h => (fEq_ok env _ g h).trans (boolsOk_nthD env bs bfs i hB).symm
+  | .rel op a b, g, h => by
+    obtain ⟨r, hr, h⟩ := optAll_true h
+    obtain ⟨x, hx, h⟩ := optAll_true h
+    obtain ⟨y, hy, h⟩ := optAll_true h
+    rw [relParts_eval env hr, ← rowV_nOf env, ← rowV_nOf env]
+    show _ ↔ opRel op (a.eval env ls) (b.eval env ls)
+    rw [normE_ok env atoms ls hA a x hx, normE_ok env atoms ls hA b y hy]
+    exact (sameRel_ok env op r.1 x y _ _ h).symm
+  | .and p q, g, h => by
+    obtain ⟨⟨g1, g2⟩, hg, h⟩ := optAll_true h
+    have h := (Bool.and_eq_true _ _).mp h
+    rw [andParts_eval env hg, tie_ok atoms ls bs bfs hA hB p g1 h.1, tie_ok atoms ls bs bfs hA hB q g2 h.2]
+    exact Iff.rfl
+  | .or p q, g, h => by
+    obtain ⟨⟨g1, g2⟩, hg, h⟩ := optAll_true h
+    have h := (Bool.and_eq_true _ _).mp h
+    rw [orParts_eval env hg, tie_ok atoms ls bs bfs hA hB p g1 h.1, tie_ok atoms ls bs bfs hA hB q g2 h.2]
+    exact Iff.rfl
+  | .not p, g, h => by
+    obtain ⟨g', hg, h⟩ := optAll_true h
+    rw [notParts_eval env hg, tie_ok atoms ls bs bfs hA hB p g' h]
+    exact Iff.rfl
+
+end Tie
+
+/-- P of the leaves' values, from the certificate of the prover's goal g and
+the tie of P to g. -/
+theorem tied (env : List Int) (atoms : List Atom) (hs : List F) (facts : List Fact)
+    (g : F) (c : Cert) (ls : List Lin) (bs : List Bool) (bfs : List F) (p : PF)
+    (hc : (checkRoot atoms hs facts g c && tie atoms ls bfs p g) = true)
+    (hA : AtomsOk env atoms) (hL : LensOk env facts) (hH : AllEval env hs) (hB : BoolsOk env bs bfs) :
+    p.eval env ls bs :=
+  have hc := (Bool.and_eq_true _ _).mp hc
+  (tie_ok env atoms ls bs bfs hA hB p g hc.2).1 (sound env atoms hs facts g c hc.1 hA hL hH)
+
 end HonkCert

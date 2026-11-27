@@ -34,8 +34,9 @@ instance exports P only (`unheld`). A VC whose expression P cannot translate
 is `raw`: its theorem states the prover's own goal and is checked by Lean,
 but it is tied to no source and honki checks nothing about it.
 
-The theorems are proved by Lean's `omega`, not by a certificate from
-honkc's own `omega` (honkc/proof/proof_omega.honk); see Gaps.
+Each held VC's theorem is proved from a certificate of honkc's own
+`omega` search (below), not by Lean's `omega`, where the export can tie
+P to the prover's goal; elsewhere by `omega`, with a gap saying why.
 
 ## The checks
 
@@ -84,6 +85,29 @@ text into the header of each file that has a `_cert` theorem
 meaning, so no tactic searches. [`certtest/`](certtest/README.md) holds
 hand-written cases and wrong certificates Lean must reject.
 
+The VC's own theorem `ob<o>_<v>` (its statement unchanged: P of the
+leaves' values) is proved by `HonkCert.tied` from the same certificate and
+P **reflected**: lean_expr ([`proof_export.honk`](../proof_export.honk))
+writes P a second time as a `HonkCert.PF` over leaf slots (`.leaf i`,
+`.bleaf i`, literals, `+ - *`, negation, `Int.tdiv`, `Int.tmod`, an
+unsigned wrap's `%`, `∧ ∨ ¬`, the six relations), whose `eval` is P's text
+by definition, each leaf a `Lin` over the certificate's atoms (its value)
+and each bool leaf `decide` of its proposition. The kernel evaluates
+`checkRoot … && tie …`: `tie` substitutes the leaves' values, normalizes
+each side of a relation to a row over the atoms (a quotient or remainder by
+a constant to the certificate's atom for it, constants to their values),
+and checks that P has the goal's connectives and each relation is the
+goal's up to its rows (`a < b` as `a + 1 - b ≤ 0`, an equality either way
+round); a bool leaf must be the goal's proposition constructor for
+constructor. `HonkCert.tie_ok` proves P ↔ the goal then, so `tied` gives P.
+A raw VC's theorem states the prover's goal itself and is proved by
+`HonkCert.sound`, as its `_cert` theorem. honkc runs the same check
+([`proof_cert_tie.honk`](../proof_cert_tie.honk)) and writes the omega
+proof and a `source tie:` gap where it declines (an `if` or a comparison of
+bools in P, a wrap of a term that is not constant, a leaf the export does
+not bind, a goal that is not P relation for relation). `xcheck.py` fails a
+theorem proved by omega without a `source tie:` or `certificate:` gap.
+
 ## Commands
 
 ```bash
@@ -112,9 +136,12 @@ compiler work rather than a contract defect:
 * honki recordings at positions honkc reports differently, such as a call's
   `requires` under `by` (honki: the call; honkc: the `by`).
 
-* a held VC without a `_cert` theorem (below): `certificate: <reason>`,
+* a held VC without a `_cert` theorem (above): `certificate: <reason>`,
   where the certificate would use a fact the export does not state (a
-  quotient by a variable) or a step HonkCert does not take.
+  quotient by a variable) or a step HonkCert does not take;
+* a held VC whose theorem is proved by omega: `source tie: <reason>`, where
+  P and the prover's goal legitimately differ (an unsigned wrap the prover
+  states unwrapped in range or as a remainder; an `if`; a comparison of
+  bools) or honkc's mirror of `HonkCert.tie` declines.
 
-Not yet built: a `_cert` theorem tied to the source's P rather than the
-prover's goal, and a check of the export by a self-hosted kernel checker.
+Not yet built: a check of the export by a self-hosted kernel checker.

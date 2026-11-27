@@ -218,6 +218,17 @@ def check_export(case, path, tag, admit, args, rng):
     for v in vcs.values():
         if v["held"] and v["name"] not in certs and v["name"] not in cgaps:
             case.note("GAP", f"{tag}: {v['kind']} {v['pos']} {v['inst']}: no certificate")
+    # Each held VC's theorem is proved from its certificate (HonkCert.tied,
+    # or HonkCert.sound for a raw VC: proof_cert_tie.honk), or by omega with
+    # a `source tie:` or `certificate:` gap saying why.
+    tgaps = {why.split(":", 1)[0] for _, why in gaps if ": source tie: " in why or ": certificate: " in why}
+    for m in re.finditer(r"^theorem (ob\d+_\d+)(?: [^\n]*)?\n(?:(?!theorem |def |-- )[^\n]*\n)*?[^\n]*:=( by)?\n", export, re.M):
+        if m.group(2):
+            case.count("omega theorems")
+            if m.group(1) not in tgaps:
+                case.note("FAIL", f"{tag}: {m.group(1)} is proved by omega, with no gap saying why")
+        else:
+            case.count("certified theorems")
     for v in vcs.values():
         case.count("vc")
         if v["form"] == "raw":
