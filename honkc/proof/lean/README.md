@@ -108,6 +108,26 @@ bools in P, a wrap of a term that is not constant, a leaf the export does
 not bind, a goal that is not P relation for relation). `xcheck.py` fails a
 theorem proved by omega without a `source tie:` or `certificate:` gap.
 
+## Kernel checkers
+
+[`kcheck.py`](kcheck.py) checks honkc's exports with every Lean kernel
+checker in a list ([`checkers.txt`](checkers.txt) by default, `--checkers`
+for another). The exports are combined into one Lean module, each in a
+namespace of its own, so the core library they share is checked once;
+Lean elaborates it and lean4export (github.com/leanprover/lean4export,
+not in the repository; `LEAN4EXPORT` names its built source directory)
+writes the module and everything it uses as one export file. A checker is
+`name: command`, `$IN` the export file, with the Lean Kernel Arena's exit
+statuses: 0 accept, 1 reject, 2 decline. The exports pass only when every
+listed checker accepts them. The list holds Lean's own kernel
+(`leanchecker --from-export`, Lean v4.35.0 or later; `LEANCHECKER` names
+it) and honkc's native kernel ([`honkc/kernel/`](../../kernel/README.md));
+lean4lean, nanoda or any other Arena checker can be added by a line.
+
+```bash
+build/cap.sh 24G timeout 10800 python3 honkc/proof/lean/kcheck.py
+```
+
 ## Commands
 
 ```bash
