@@ -26,14 +26,14 @@ fieldlist := field ("," field)* ","?
 field := ("let" | "spec")? ident ":" type ("=" expr)? | "pad" intlit?
 typealias := "type" declname generics? "=" type ";"
 generics := "<" gparam ("," gparam)* ","? ">"
-gparam := ident (":" qname tyargs?)? ("=" type)? | "{" ident (":" type)? "}"     (§7.6: {F} is a function-value parameter; effects §3.7: G: Cap is a capability parameter)
+gparam := ident (":" type)? ("=" (type | gval))? | "{" ident (":" type)? "}"     (§7.6: {F} function-value; effects §3.7: G: Cap capability/handler; §7.7: x: T value generic)
 
 capdecl := "capability" declname generics? "{" capmember* "}"
 capmember := verifiedattr? ("fn" | "effect") ident generics? "(" params? ")" ("->" rettypes)?
   exclmember? contract* (";" | blockexpr)
 exclmember := "excl" ("(" ident ("," ident)* ","? ")")?
 capgroup := "capability" declname "=" "{" rowlist? "}" ";"
-handlerdecl := "handler" declname ("(" params? ")")? "for" qname tyargs? "{" handlermember* "}"
+handlerdecl := "handler" declname generics? ("(" params? ")")? "for" qname tyargs? "{" handlermember* "}"
 handlermember := ("fn" | "effect") ident generics? "(" params? ")" ("->" rettypes)? contract* blockexpr
 
 fndecl := verifiedattr? fnqual? "fn" declname generics?
@@ -41,7 +41,7 @@ fndecl := verifiedattr? fnqual? "fn" declname generics?
   contract* (blockexpr ("by" blockexpr ";"? )? | "by" blockexpr ";"? | ("=" strlit)? ";")
 fnqual := "property"? "spec" | "export" strlit? | "extern" strlit?
   (an "extern" fndecl's row, if written, is "/" "{" "}", as in externmember)
-programdecl := "program" declname "(" params? ")" ("->" rettypes)?
+programdecl := "program" declname generics? "(" params? ")" ("->" rettypes)?
   "/" "{" rowlist? "}" ("stack" "(" expr ")")? blockexpr ("by" blockexpr)?
 proofdecl := verifiedattr? "proof" (declname generics?)? "(" params? ")"
   contract* (expr contract*)? ("by" blockexpr)? ";"?
@@ -68,7 +68,9 @@ prim := "(" ")" | "bool" | "varint" | "i8" | "i16" | "i32" | "i64"
   | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" | "int" | "nat" | "real"
   | "fn" ("(" types? ")" ("->" (type | "(" types ")"))? ("/" "{" rowlist? "}")?)?
 types := type ("," type)*
-tyargs := "<" type ("," type)* ","? ">"
+tyargs := "<" genarg ("," genarg)* ","? ">"
+genarg := type | gval
+gval := literal | "-" (intlit | floatlit) | structlit | "(" expr ")"     (§7.7, §14.1: compound value expressions are parenthesized)
 uint := "u8" | "u16" | "u32" | "u64" | "varint"
 postfix := "[" expr "]" | "[" uint? "]" | "[" ".." expr? "]"
   | "[" ">" ".." "<"? "]" | "[" ":" "]"

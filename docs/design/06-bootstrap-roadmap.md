@@ -28,8 +28,8 @@ Rust crates as appropriate):
 
 * Full front end, static reference/writability/shrink checker, and
   AST-to-AST capability lowerer.
-* Library rewrites and `lower(p, target)` over checked programs (targets
-  §5.3).
+* Optimization passes and `lower(p)` target backends over `CheckedProgram`
+  (targets §5.3, §5.6).
 * Built-in proof automation (simplification, congruence closure, `omega`,
   `bv_decide`) and DAG-shared Lean kernel proof export.
 * Self-hosted Lean kernel checker.

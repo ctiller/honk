@@ -63,26 +63,25 @@ changing one or both.
   Floating-point operations follow IEEE 754. Executable integer arithmetic
   is at operand width (language §6.2); spec code's is on `int`, exact,
   and its `real` arithmetic is exact on rationals (proofs §4.6).
-* Each **target** declares its stack budgets, for a program and for a worker,
+* Each **target** (§5.6) declares its stack budgets, for a program and for a worker,
   its frame size model (language §10.4), its data-stack reservation (the
-  `reservation_limit` of `check_length`, language §3.3), and whether `mul_add`
-  fuses (language §12.2). The host C target declares 8 MiB for a program, 8 MiB
-  for a worker, a data-stack reservation of 2 GiB, and `mul_add` fusion matching
-  the host C compilation (`aarch64` or `__FMA__` fuses once, `tcc` and non-FMA
-  builds round twice; `honki` calls the same host `mul_add`). SPIR-V
-  declares no budget: its backend requires a program without a recursive cycle
-  (language §7.8), so `Check::stack` cannot arise there. A worker's budget
-  binds compiled code alone, threads being outside `honki` (below).
+  `reservation_limit` of `check_length`, language §3.3), and its permitted
+  floating-point envelope (§5.6, language §12.2). `HostC`, `X86`, and `Aarch64`
+  default to 8 MiB for a program, 8 MiB for a worker, and a data-stack
+  reservation of 2 GiB (`HostC` `mul_add` fuses once on `aarch64` or `__FMA__`
+  builds and rounds twice otherwise). GPU targets (`SpirV`, `Wgsl`) declare no
+  stack budget: they forbid recursive cycles (language §7.8), so `Check::stack`
+  cannot arise there. Whenever an operation's active target or `Math` handler
+  has choice bits in §5.5, `honki` draws from the run's tape (§5.5). A worker's
+  budget binds compiled code alone, threads being outside `honki` (below).
 * **`honkic`**, a tool of its own, translates the library's Honk source,
   its state threaded by reference and each step spending fuel from a
   counter, into Lean state-passing functions (proofs §4.3). The library is
   written in what `honkic` accepts.
 
 Design debt: how the tape reaches a program's own `extern fn` (language
-§7.10), and how its specified behavior
-reacts to it, is not yet designed; a run calling one is outside `honki`
-until it is. Whether implementations
-may choose among several permitted float results, as SPIR-V allows, with
-`honki` choosing by the tape, is undecided. Threads (language §11.2) are
-outside `honki`; interactions across threads and programs may get a proof
-language of their own.
+§7.10), and how its specified behavior reacts to it, is not yet designed; a run
+calling one is outside `honki` until it is. Threads (language §11.2) and
+executing `lower(p)` byte emission (§5.3; the reference checker still enforces
+`lower(p)`'s static and target-subset rules) are outside `honki`; interactions
+across threads and programs may get a proof language of their own.

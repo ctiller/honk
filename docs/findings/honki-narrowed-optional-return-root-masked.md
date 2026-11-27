@@ -1,15 +1,17 @@
-# honki stops the JSON cases at tree.honk 143:26, before the narrowed return
+# `honki` drops single exact root on local-holder read-back
 
-`docs/findings/honki-narrowed-optional-return-root.md` says
-`tests/stdlib/stdlib_json.honk`, `tests/lifetimes/nested_rebind_loop.honk`
-and `tests/threads/thread_static_views.honk` fail at `stdlib/json/tree.honk`
-156:34. `honki check` rejects each first at 143:26 (`last.next .= node`):
-"a relative reference must point within the same root as its location
-(§3.9); this reference is rooted at doc". There `last` is also rebound by
-`last .= o.last`, read back out of `outer` (language §9.5,
-`docs/design/language/09.2-roots-and-depth-check.md` Rebinding and loops).
-Whether §9.2 makes that link valid is undecided here.
+Language §9.2 (`docs/design/language/09.2-roots-and-depth-check.md`) specifies
+that reading a reference back out of a local holder or array preserves its
+exact root when every non-null store since initialization or its last
+reference-free overwrite (§5.1) named that same exact root, with no intervening
+untracked store or call that may store into it (§5.1).
 
-Fix: name this error in that finding as what blocks the three cases, and
-decide whether the read-back rebinding keeps one exact root (then honki is
-wrong) or not (then the cases' parser must not link through it).
+Currently `honki` drops exactness on `last .= o.last` (popped from `var outer:
+Open[>..<] = []` in `stdlib/json/tree.honk:46`); once the earlier `return ...
+from parse` rejection at `stdlib/json/tree.honk:64:9` is isolated or resolved,
+`honki` rejects `last.next .= node` at `stdlib/json/tree.honk:143:13` before
+reaching `return c;` at `stdlib/json/tree.honk:239:13`
+(`docs/findings/honki-narrowed-optional-return-root.md`), blocking
+`tests/stdlib/stdlib_json.honk`, `tests/lifetimes/nested_rebind_loop.honk`, and
+`tests/threads/thread_static_views.honk`. Preserve single-root exactness on
+local-holder read-back in `honki` and add ok/reject acceptance cases.

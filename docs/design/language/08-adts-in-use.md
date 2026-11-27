@@ -31,9 +31,9 @@ match dir { North, South => "vertical", East, West => "horizontal" }
   that matches is taken. A constant or a range bound is an integer literal
   or a named constant, either one optionally negated: `GROUND`,
   `world::GATE`, `::GATE`, `LO..HI`, `-LIMIT..0`. A named constant is a
-  global or local `let` whose initializer is a constant expression (§3.1),
-  taken at that value; an array size may name the same kind of constant
-  (§3.3, §11.1). The name resolves lexically (§11.1): a non-constant local, type
+  global or local `let` whose initializer is a constant expression (§3.1) or an
+  integer value generic parameter (§7.7), taken at that value; an array size may
+  name the same kind of constant (§3.3, §11.1). The name resolves lexically (§11.1): a non-constant local, type
   parameter, or nested function of that name hides the outer constant and is not a
   constant, and an `atomic` global is not a constant. A bare name is a
   variant when the scrutinee is an ADT, and a constant when it is an

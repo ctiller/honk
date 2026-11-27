@@ -24,8 +24,7 @@ in the array), and so is a `u8[>..]` beside a string literal; a fixed or
 limited array beside a grow-only array or a literal is not.
 `honki/check/kwblock.honk` (`join`, `slice_join`, `branch_join`) decides
 the join's type; `honki/check/floats.honk` (`conv_branch`) converts each
-branch. `docs/findings/honki-match-slice-join-verdicts-uncovered.md`
-covers a `match`'s arms only.
+branch.
 
 Fix: join such branches as the whole-array view of the selected array,
 writable where every branch permits element writes and `const T[:]`

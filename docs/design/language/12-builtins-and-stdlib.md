@@ -30,7 +30,8 @@ is an error):
 | `bytes_of` | `bytes_of(a) -> const u8[:]` | Read-only byte view directly exposing the element region of `a` (§3.9, §9.5). |
 | `from_bytes` | `from_bytes<T[>..]>(b: u8[:]) -> T[>..], bool` | Validates binary image `b` and constructs a verified container (§9.4). |
 | `embed_file` | `embed_file(path) -> const u8[:]` | Embeds the file at `path`, any constant `u8[:]` expression, relative to the source file's directory unless absolute, as static read-only data. |
-| `build` | `p.build(args...) -> Program<p>` | Copies the arguments into storage program `p` owns and reserves its stacks; failing to reserve is `Check::capacity` (§11.3). |
+| `lower` | `lower(p<...>) -> const u8[:]` | Lowers program `p` (or `p<...>`) at compile time under the `std::lower::Lower` target handler in scope (targets §5.3, §5.6). |
+| `build` | `p<...>.build(args...) -> Program<p<...>>` | Copies the arguments into storage program `p` owns and reserves its stacks; failing to reserve is `Check::capacity` (§11.3). |
 | `run` | `h.run()` | Consumes handle `h` and runs its program to completion on the calling thread, returning its result (§11.3). |
 | `abandon` | `abandon(h)` | Releases a program handle that is never run (§11.3). |
 
@@ -77,8 +78,10 @@ Additional functionality resides in modules under `stdlib/` imported via
 `import` (§11.1). Mathematical vectors and matrices reside in `vec`; `os`
 declares the platform capabilities and offers one function over them, `print`
 (effects §3.5); the prelude, which every module sees without an import,
-declares `Check`, `Abort`, and `Result` (effects §3.3, §3.5);
-math library calls bind via `extern fn` with an empty row (§7.10).
+declares `Check`, `Abort`, and `Result` (effects §3.3, §3.5); `std.lower` and
+`std.gpu` declare compile-time lowering targets and shader stage types (targets
+§5.3, §5.6); and `math` declares `capability Math` with pure-Honk defaults and
+exact rounding functions alongside `std`'s bit counts (§12.2).
 
 [Math and bit counts](12.2-math.md#122-math-and-bit-counts) (§12.2)
 gives the results of `math`'s functions and `std`'s bit counts.

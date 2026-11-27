@@ -1,33 +1,21 @@
-# Whether a call passed a const reference to an emptied holder voids the emptying
+# `honki` misjudges holder emptying across `const` and capability-performing calls
 
-Language §5.1 (`docs/design/language/05.1-grow-only-arrays.md`, emptied
-holders) voids an emptying for "a call passed a reference or matching
-reference-holding value to the holder's storage", with no writability
-qualifier. `honki` (main and this change alike) decides it three ways for a
-call `rd` that only reads:
+Language §5.1 (`docs/design/language/05.1-grow-only-arrays.md`, Emptied holders
+and liveness) and §9.2 (`docs/design/language/09.2-roots-and-depth-check.md`)
+leave an emptied holder intact across a call when every reference or slice
+reaching the holder's storage (passed directly, in a passed value, or inside any
+copyable sub-aggregate or copyable array/slice element reachable through passed
+references, optionals, or slices, §3.8, §9.5, even beneath a non-copyable
+`const` outer pointee) has right `read` (`const T&` / `const T[:]`, never `const
+append`), and void emptying when a call performs a capability (directly or via a
+callee's unhandled row) resolved to an inline `with Cap { ... }` capturing the
+holder/array or `with H(args...)` reaching the holder's storage with right `!=
+read`.
 
-```honk
-struct Walk { start: const u8[:], path: u8[>..] }
-fn rd(w: const Walk&) -> i64 { return w.path.len; }
-fn step(w: excl Walk&) {
-    w.start = "";
-    let k = rd(w);
-    w.path.clear();
-    print(f"{w.start.len} {k}");
-}
-program main(args: const u8[:][:]) / { Stdio, Foreign } {
-    var w = Walk { start: "", path: [] };
-    w.path.push('a');
-    w.start = w.path[..];
-    step(excl w);
-}
-import os;
-```
-
-is rejected (`cannot clear w.path while w.start is still used`); the same
-statements on a local `w` in `main` are accepted (prints `0 1`), as is
-`step` passing `rd` a `struct H { wr: const Walk& }` value holding `w`.
-
-Open: whether a const reference (or a value holding only const
-references) is a call that "may store into" the holder. Either way, add the
-param, local and held forms as cases with one oracle.
+Currently `honki` (`honki/check/heldfield.honk`) rejects `w.path.clear()` after
+`rd(w)` (`fn rd(w: const Walk&)`) when `w` is an `excl Walk&` parameter, accepts
+`const Wrap&` / `const Outer&` / `const Wrap[:]` where copying recovers writable
+`Walk&`, and only checks direct `R_PERFORM` in `store_call` (accepting a callee
+`rearm(...) / { Put }` whose `with` handler stores a dying reference into an
+emptied holder or re-views a cleared array, causing `honki: stuck` on return).
+Update `honki` and add acceptance cases for all forms.

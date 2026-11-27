@@ -1,37 +1,18 @@
-# honki loses a local holder's single recorded root where identity needs it
+# `honki` loses a local holder's single recorded root on return and identity
 
-Language §9.5 read-back rule 2
-(`docs/design/language/09.5-writability.md`) lets a reference read out
-of a local holder whose recorded stores all target one root keep that
-root, and `index_of` (§3.3) needs it. `honki` roots such a read at the
-holder itself (`honki/check/roots.honk` `owner`), so it rejects:
+Language §9.2 (`docs/design/language/09.2-roots-and-depth-check.md`) and §9.5
+(`docs/design/language/09.5-writability.md`) preserve a reference's exact root
+when read back out of a local holder or array whose non-null stores since
+initialization or its last reference-free overwrite (§5.1) all named that same
+exact root, with no intervening untracked store or call that may store into it.
 
-```honk
-struct Cell { v: i64 }
-program main(args: const u8[:][:]) / { Stdio, Foreign } {
-    var cells: Cell[>..] = [Cell { v: 1 }, Cell { v: 2 }];
-    var slots: (Cell&)[>..] = [];
-    slots.push(cells[1]);
-    print(f"{cells.index_of(slots[0])}");
-}
-import os;
-```
+`honki` roots such a read in place at the holder itself (`honki/check/roots.honk`
+`owner`), failing `tests/lifetimes/growshrink_slot_stores.honk` (105:14),
+relative-reference stores (§3.9), §10.5 `index_of` provenance elision, and
+valid returns in a function `-> i64&` taking `p: i64&` (`var arr: (i64&)[1] =
+[p]; return arr[0];`, `s.push(p); return s[0];`, and `st.push(p); return if c {
+st.pop() } else { p };`).
 
-(6:14, "this one is rooted at slots"). The same gap fails
-`tests/lifetimes/growshrink_slot_stores.honk` (105:14). Rooting it at
-what it names by `root` accepts `tests/errors_tc/relative_readback_*.honk` and
-`index_of_*_other_root.honk`: `root` folds a holder's several store
-roots into the deepest (`deeper`), so the multiplicity is gone. honki
-keeps one root where the holder is a let holder given by value
-(`hold_one_root` in `honki/check/indexing.honk`), not for a local holder
-read in place.
-
-The same rooting rejects valid returns, in a function `-> i64&` taking
-`p: i64&`, of what a local holds only `p`'s root for (rule 2, §9.2
-Return), each needing an ok case: `var arr: (i64&)[1] = [p]; return
-arr[0];` ("rooted in arr"), `s.push(p); return s[0];` ("rooted in s"),
-and `st.push(p); return if c { st.pop() } else { p };` ("rooted in st").
-
-Fix: carry a read-back's root set (or an inexact mark) from the holder's
-store records into bindings and rebindings, and judge identity uses on
-it.
+Fix: carry a read-back's root set (or an inexact mark when multiple roots or
+untracked stores exist) from the holder's store records into in-place reads,
+bindings, and rebindings, and add ok/reject acceptance cases.
