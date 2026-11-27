@@ -18,7 +18,7 @@ not judge yet"), as on these, each of which `honkc check` accepts
 A debugging build shows, for the first, `l` rooted nowhere: the call
 reads `alloc_with`'s instance summary before that instance is checked,
 and the round fails at the link first, so no round checks it
-(`honki/check/retroots.honk` `check_settled` skips the failing body);
+(`honki/check/fixpoint.honk` `check_settled` skips the failing body);
 for the second, `honki/check/compown.honk` `exact_owner` refuses `p`, a
 parameter's scope being mutable (`p .= q;` in a body runs), so `l`
 records no owner for `relresult.honk` `upval_term`. In the case,

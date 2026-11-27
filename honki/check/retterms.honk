@@ -118,8 +118,8 @@ fn note_arm_terms(g: Prog&, a: hast::Ast&, body: i64, t: i64) {
 fn arm_set(g: Prog&, a: hast::Ast&, body: i64, which: i64) {
     let m = g.rtb_n;
     if which == 0 { own_terms(g, a, body, 0); } else { val_terms(g, a, body, 0); }
-    // (none: static data, as root() finds where it gives no root)
-    if g.rtb_n == m { push_term(g, RS_STATIC, 0); }
+    // (none: static data for val_terms, or a local place for own_terms)
+    if g.rtb_n == m { push_term(g, if which == 0 { RS_WILD } else { RS_STATIC }, 0); }
     var i = m;
     while i + 1 < g.rtb_n { g.armterm.push(body); g.armterm.push(which); g.armterm.push(g.rtb[i]); g.armterm.push(g.rtb[i + 1]); i += 2; }
     g.rtb_n = m;
@@ -152,11 +152,28 @@ fn ref_terms(g: Prog&, a: hast::Ast&, e: i64, d: i64) {
     match a.nodes[e].e {
         If x => { if x.else_b >= 0 { ref_terms(g, a, x.then_b, d + 1); ref_terms(g, a, x.else_b, d + 1); return; } },
         Match m => { for i in 0..m.arms.n { ref_terms(g, a, a.arms[hast::at(a, m.arms, i)].body, d + 1); } return; },
-        Block b => { if b.tail >= 0 { ref_terms(g, a, b.tail, d + 1); } return; },
+        Block b => { if b.keyword { blk_break_terms(g, a, e, false, d + 1, true); } if b.tail >= 0 { ref_terms(g, a, b.tail, d + 1); } return; },
+        Loop lp => { blk_break_terms(g, a, lp.body, false, d + 1, true); return; },
+        With w => { ref_terms(g, a, w.body, d + 1); return; },
+        ProofBy p => { ref_terms(g, a, p.expr, d + 1); return; },
         _ => {},
     }
     if g.nty[e] >= 0 && g.types[g.nty[e]].k != TK.Ref && is_place(g, a, e) { own_terms(g, a, e, d + 1); return; }
     val_terms(g, a, e, d + 1);
+}
+
+// Break values of a `block` or `loop` (skipping breaks of inner loops or keyword blocks).
+fn blk_break_terms(g: Prog&, a: hast::Ast&, e: i64, own: bool, d: i64, top: bool) {
+    if e < 0 || d > 32 { return; }
+    match a.nodes[e].e {
+        Break br => { if br.val >= 0 { if own { own_terms(g, a, br.val, d + 1); } else { ref_terms(g, a, br.val, d + 1); } } },
+        Block b => { if !top && b.keyword { return; } for i in 0..b.stmts.n { blk_break_terms(g, a, hast::at(a, b.stmts, i), own, d + 1, false); } if b.tail >= 0 { blk_break_terms(g, a, b.tail, own, d + 1, false); } },
+        If ix => { blk_break_terms(g, a, ix.then_b, own, d + 1, false); if ix.else_b >= 0 { blk_break_terms(g, a, ix.else_b, own, d + 1, false); } },
+        Match mm => { for i in 0..mm.arms.n { blk_break_terms(g, a, a.arms[hast::at(a, mm.arms, i)].body, own, d + 1, false); } },
+        With w => { blk_break_terms(g, a, w.body, own, d + 1, false); },
+        Guard gd => { blk_break_terms(g, a, gd.else_b, own, d + 1, false); },
+        _ => {},
+    }
 }
 
 // A branch's value as a view of type t (branch_root): an array is viewed
@@ -184,16 +201,28 @@ fn kw_terms(g: Prog&, e: i64) {
 // The storage place e lies in, as owner() finds it.
 fn own_terms(g: Prog&, a: hast::Ast&, e: i64, d: i64) {
     if d > 32 { push_term(g, RS_WILD, 0); return; }
+    if g.nty[e] == g.t_never { return; }
     match a.nodes[e].e {
+        NullLit => { push_term(g, RS_STATIC, 0); return; },
+        Unary u => { if u.op == htok::Kind.BitAnd { let pr = link_pool_root(g, a, g.nty[u.expr]); if pr.name >= 0 { root_term(g, pr, true, false); } else { own_terms(g, a, u.expr, d + 1); } return; } },
         Ident _ => {
             if g.nres[e] == R_GLOBAL { push_term(g, RS_STATIC, 0); return; }
             let k = scope_of(g, e);
             if k < 0 { if g.nres[e] == R_UPVAL { capt_term(g, e, true); } else { push_term(g, RS_WILD, 0); } return; }
-            if g.scopes[k].is_ref { held_terms(g, k); }
+            let s = g.scopes[k];
+            if s.is_ref && s.rdepth == 0 && s.rname == s.name && s.rname2 == -2 {
+                let p = param_index(g, Root { depth: 0, name: s.name });
+                if p >= 0 { push_term(g, RS_PARAM, p); push_term(g, RS_POWN, p); return; }
+            }
+            if s.is_ref || (s.ty >= 0 && g.types[s.ty].k == TK.Opt) {
+                let m0 = g.rtb_n; held_terms(g, k); let m1 = g.rtb_n; var i = m0;
+                while i + 1 < m1 { if g.rtb[i] == RS_PARAM { push_term(g, RS_POWN, g.rtb[i + 1]); } i += 2; }
+            }
             return;
         },
         Dot x => {
             let ot = g.nty[x.obj];
+            if g.nref[e] && self_rel_field(g, a, e) { val_terms(g, a, x.obj, d + 1); own_terms(g, a, x.obj, d + 1); return; }
             if g.nref[e] || (ot >= 0 && g.types[ot].k == TK.Ref) { val_terms(g, a, x.obj, d + 1); return; }
             let m = g.rtb_n;
             own_terms(g, a, x.obj, d + 1);
@@ -202,7 +231,7 @@ fn own_terms(g: Prog&, a: hast::Ast&, e: i64, d: i64) {
             let fld = comp_name(g, ot, g.naux[e]);
             if fld < 0 { return; }
             var i = m;
-            while i + 1 < g.rtb_n { if g.rtb[i] == RS_PARAM && g.rtb[i + 1] < 256 { g.rtb[i + 1] = fld * 256 + g.rtb[i + 1]; g.rtb[i] = RS_COMP; } i += 2; }
+            while i + 1 < g.rtb_n { if (g.rtb[i] == RS_PARAM || g.rtb[i] == RS_POWN) && g.rtb[i + 1] < 256 { g.rtb[i + 1] = fld * 256 + g.rtb[i + 1]; g.rtb[i] = RS_COMP; } i += 2; }
             return;
         },
         Index x => {
@@ -213,6 +242,11 @@ fn own_terms(g: Prog&, a: hast::Ast&, e: i64, d: i64) {
         },
         ProofBy p => { own_terms(g, a, p.expr, d + 1); return; },
         Excl x => { own_terms(g, a, x.expr, d + 1); return; },
+        Block b => { if b.keyword { blk_break_terms(g, a, e, true, d + 1, true); } if b.tail >= 0 { own_terms(g, a, b.tail, d + 1); } return; },
+        Loop lp => { blk_break_terms(g, a, lp.body, true, d + 1, true); return; },
+        If ix => { own_terms(g, a, ix.then_b, d + 1); if ix.else_b >= 0 { own_terms(g, a, ix.else_b, d + 1); } return; },
+        Match mm => { for i in 0..mm.arms.n { own_terms(g, a, a.arms[hast::at(a, mm.arms, i)].body, d + 1); } return; },
+        With w => { own_terms(g, a, w.body, d + 1); return; },
         Call _ => {
             // (a reference result names what its callee's returns give; any
             // other value is a temporary)
@@ -238,7 +272,7 @@ fn comp_name(g: Prog&, t: i64, off: i64) -> i64 {
 // What value e holds or views, as root() roots it.
 fn val_terms(g: Prog&, a: hast::Ast&, e: i64, d: i64) {
     if d > 32 { push_term(g, RS_WILD, 0); return; }
-    if g.nborrow[e] && g.nwant[e] { own_terms(g, a, e, d + 1); return; }   // (a branch bound by reference, kwblock.honk)
+    if g.nborrow[e] && g.nwant[e] && !is_call(a, e) { own_terms(g, a, e, d + 1); return; }   // (a branch bound by reference, kwblock.honk)
     let t = g.nty[e];
     match a.nodes[e].e {
         StrLit _ => { push_term(g, RS_STATIC, 0); return; },
@@ -256,8 +290,8 @@ fn val_terms(g: Prog&, a: hast::Ast&, e: i64, d: i64) {
             if ot >= 0 && (g.types[ot].k == TK.Slice || ot == g.t_str) { val_terms(g, a, x.obj, d + 1); } else { own_terms(g, a, x.obj, d + 1); }
             return;
         },
-        Index x => { elem_terms(g, a, x.obj, d + 1); return; },
-        Dot x => { val_terms(g, a, x.obj, d + 1); return; },
+        Index x => { if rel_elem(g, a, e) { val_terms(g, a, x.obj, d + 1); own_terms(g, a, x.obj, d + 1); } else { elem_terms(g, a, x.obj, d + 1); } return; },
+        Dot x => { val_terms(g, a, x.obj, d + 1); if self_rel_field(g, a, e) { own_terms(g, a, x.obj, d + 1); } return; },
         ArrayLit x => {
             if t >= 0 && g.types[t].k == TK.Array && g.types[t].b == 0 { return; }
             // (viewed as a slice: a temporary, which no return gives)
@@ -277,7 +311,7 @@ fn val_terms(g: Prog&, a: hast::Ast&, e: i64, d: i64) {
                 let fi = a.inits[hast::at(a, s.inits, i)];
                 if fi.val < 0 { continue; }
                 let ft = g.nty[fi.val];
-                if g.nborrow[fi.val] || (is_place(g, a, fi.val) && !holds_view(g, ft) && ref_field(g, t, i, fi.val)) { own_terms(g, a, fi.val, d + 1); } else { val_terms(g, a, fi.val, d + 1); }
+                if g.nborrow[fi.val] || (is_place(g, a, fi.val) && ((!holds_view(g, ft) && ref_field(g, t, i, fi.val)) || (!g.nref[fi.val] && ft >= 0 && g.types[settle(g, ft)].k != TK.Ref && g.types[settle(g, ft)].k != TK.Opt && exact_ref_field(g, t, i, fi.val)))) { own_terms(g, a, fi.val, d + 1); } else { val_terms(g, a, fi.val, d + 1); }
             }
             return;
         },
@@ -296,6 +330,7 @@ fn val_terms(g: Prog&, a: hast::Ast&, e: i64, d: i64) {
         If x => { branch_terms(g, a, x.then_b, t, d + 1); branch_terms(g, a, x.else_b, t, d + 1); return; },
         Block b => { kw_terms(g, e); if b.tail >= 0 { branch_terms(g, a, b.tail, t, d + 1); } else { push_term(g, RS_STATIC, 0); } return; },
         ProofBy p => { val_terms(g, a, p.expr, d + 1); return; },
+        With w => { val_terms(g, a, w.body, d + 1); return; },
         Excl x => { val_terms(g, a, x.expr, d + 1); return; },
         As x => { val_terms(g, a, x.expr, d + 1); return; },
         // (each arm's value, as recorded while its bindings lived; one not
@@ -358,10 +393,10 @@ fn call_terms(g: Prog&, a: hast::Ast&, e: i64, d: i64) {
         let x = g.rtb[m + 2 * j + 1];
         if k == RS_ANY { all = true; }
         else if k == RS_WILD || k == RS_LOOSE { push_term(g, k, 0); }
-        else if k == RS_CAPT_AT || k == RS_CAPT_HELD { capt_here(g, k, x); }
+        else if k == RS_CAPT_AT || k == RS_CAPT_HELD || k == RS_CAPT_POWN { capt_here(g, k, x); }
         else if k == RS_STATIC { push_term(g, RS_STATIC, 0); }
-        // (a component, as the whole of what that argument gives)
-        else { let p = if k == RS_COMP { x % 256 } else { x }; let y = call_arg(g, a, e, p); if y < 0 { all = true; } else { arg_terms(g, a, e, p - (if g.nres[e] == R_METHOD { 1 } else { 0 }), y, d); } }
+        else if k == RS_POWN || k == RS_COMP { let p = if k == RS_COMP { x % 256 } else { x }; let y = call_arg(g, a, e, p); if y < 0 { all = true; } else { own_terms(g, a, strip_excl(a, y), d + 1); } }
+        else { let y = call_arg(g, a, e, x); if y < 0 { all = true; } else { arg_terms(g, a, e, x - (if g.nres[e] == R_METHOD { 1 } else { 0 }), y, false, d); } }
     }
     if all {
         // (each argument's, a method call's receiver too: maybe more than
@@ -369,8 +404,8 @@ fn call_terms(g: Prog&, a: hast::Ast&, e: i64, d: i64) {
         if n < 0 { push_term(g, RS_LOOSE, 0); }
         match a.nodes[e].e {
             Call c => {
-                if g.nres[e] == R_METHOD { let y = call_arg(g, a, e, 0); if y >= 0 { arg_terms(g, a, e, -1, y, d); } }
-                for i in 0..c.args.n { arg_terms(g, a, e, i, hast::at(a, c.args, i), d); }
+                if g.nres[e] == R_METHOD { let y = call_arg(g, a, e, 0); if y >= 0 { arg_terms(g, a, e, -1, y, true, d); } }
+                for i in 0..c.args.n { arg_terms(g, a, e, i, hast::at(a, c.args, i), true, d); }
             },
             _ => {},
         }
@@ -382,15 +417,17 @@ fn call_terms(g: Prog&, a: hast::Ast&, e: i64, d: i64) {
 
 // The terms argument x (call e's i-th written, -1 a method call's
 // receiver) gives (arg_root).
-fn arg_terms(g: Prog&, a: hast::Ast&, e: i64, i: i64, x: i64, d: i64) {
+fn arg_terms(g: Prog&, a: hast::Ast&, e: i64, i: i64, x: i64, all: bool, d: i64) {
     let t0 = g.nty[e];
     let t = ref_result_ty(g, a, e, t0);
+    let ert = call_ert(g, e, t);
     let xt = g.nty[x];
-    if lent_place(g, a, e, i, x) || ref_passed(g, a, e, i, x) { own_terms(g, a, strip_excl(a, x), d + 1); return; }
+    if lent_place(g, a, e, i, x) || (all && gives_storage(g, a, e, i, x) && (g.nref[e] || holds_view(g, ert)) && type_reaches(g, xt, ert, 0)) || (branch_place(g, a, x) && branch_lent(g, a, e, i, x)) { own_terms(g, a, strip_excl(a, x), d + 1); return; }
+    if ref_passed(g, a, e, i, x) && param_reaches(g, a, e, i) { val_terms(g, a, strip_excl(a, x), d + 1); return; }
     if xt >= 0 && g.types[settle(g, xt)].k == TK.Slice && settle(g, g.types[settle(g, xt)].a) == settle(g, t) && holds_view(g, t) { elem_terms(g, a, x, d + 1); return; }
-    if holds_view(g, xt) { val_terms(g, a, x, d + 1); return; }
-    if is_place(g, a, x) && holds_view(g, t) && xt >= 0 && non_fixed(g, settle(g, xt)) { own_terms(g, a, x, d + 1); return; }
-    if holds_view(g, t) && xt >= 0 && (g.types[xt].k == TK.Array || g.types[xt].k == TK.Arr) && is_place(g, a, x) { own_terms(g, a, x, d + 1); }
+    if holds_view(g, xt) && view_reaches(g, xt, t, 0) { val_terms(g, a, x, d + 1); return; }
+    if is_place(g, a, x) && holds_view(g, t) && xt >= 0 && non_fixed(g, settle(g, xt)) && own_reaches(g, xt, t) { own_terms(g, a, x, d + 1); return; }
+    if holds_view(g, t) && xt >= 0 && (g.types[xt].k == TK.Array || g.types[xt].k == TK.Arr) && is_place(g, a, x) && own_reaches(g, xt, t) { own_terms(g, a, x, d + 1); }
 }
 
 let VT: i64 = 9;
@@ -436,7 +473,9 @@ fn capt_term(g: Prog&, e: i64, own: bool) {
     let sn = g.snaps[u];
     // (a reference variable, an optional one too, names what it holds)
     let opt = sn.ty >= 0 && g.types[settle(g, sn.ty)].k == TK.Opt;
-    push_term(g, if own && !sn.is_ref && !opt { RS_CAPT_AT } else { RS_CAPT_HELD }, sn.name);
+    if own && !sn.is_ref && !opt { push_term(g, RS_CAPT_AT, sn.name); return; }
+    push_term(g, RS_CAPT_HELD, sn.name);
+    if own { push_term(g, RS_CAPT_POWN, sn.name); }
 }
 
 // Captured variable X (declared at token x) as call e's callee gives it
@@ -446,7 +485,14 @@ fn capt_here(g: Prog&, kind: i64, x: i64) {
     let k = own_scope_named(g, x);
     if k < 0 { push_term(g, kind, x); return; }
     if kind == RS_CAPT_AT { root_term(g, Root { depth: g.scopes[k].depth, name: g.scopes[k].name }, false, false); return; }
+    let s = g.scopes[k];
+    if kind == RS_CAPT_POWN && s.is_ref && s.rdepth == 0 && s.rname == s.name && s.rname2 == -2 {
+        let p = param_index(g, Root { depth: 0, name: s.name });
+        if p >= 0 { push_term(g, RS_POWN, p); return; }
+    }
+    let m0 = g.rtb_n;
     held_terms(g, k);
+    if kind == RS_CAPT_POWN { let m1 = g.rtb_n; g.rtb_n = m0; var i = m0; while i + 1 < m1 { if g.rtb[i] == RS_PARAM { push_term(g, RS_POWN, g.rtb[i + 1]); } i += 2; } }
 }
 
 // The scope of this function's own variable declared at token x, or -1.
