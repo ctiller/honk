@@ -1,0 +1,175 @@
+// Recursion in the one dispatch loop (demand/be_spv.honk): a function has
+// one set of variables, one return variable and one static frame, so a
+// call that may come back to its caller (the callee reaches the caller)
+// first pushes the caller's state on the save stack (a heap region: its
+// variables, its return variable, its frame's bytes) and its
+// continuation pops it before reading the results. A push past the
+// region traps TRAP_DEEP.
+namespace spv;
+import demand.be_spv;
+import demand.be_ir;
+import be.types;
+import be.ir.ir;
+import .bin;
+import .gen;
+import .ops2;
+import .mem;
+import .words;
+
+// Which reached function each reaches (g.reaches, nf by nf, by calls and
+// call_indirect's candidates).
+fn reach_matrix(g: W&) / { ir::Ir } {
+    let nf = ir::Ir::funcs().len;
+    g.nf = nf;
+    g.reaches.resize(nf * nf, false);
+    for f in 0..nf {
+        if g.fid[f] < 0 {
+            continue;
+        }
+        var work: i64[>..] = [f];
+        while work.len > 0 {
+            let h = work.pop();
+            var out: i64[>..] = [];
+            callees(g, h, out);
+            for t in out {
+                if !g.reaches[f * nf + t] {
+                    g.reaches[f * nf + t] = true;
+                    work.push(t);
+                }
+            }
+        }
+    }
+}
+
+// Whether call instruction i (in g.f) may come back to g.f.
+fn recursive_call(g: W&, i: i64) -> bool / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let f = g.f;
+    if n.op == ir::Op.CallIndirect {
+        let s = ir::Ir::sigrefs()[n.ref];
+        for h in 0..g.nf {
+            if g.fid[h] >= 0 && g.addr_taken[h] && ir::Ir::funcs()[h].sig == s && g.reaches[h * g.nf + f] {
+                return true;
+            }
+        }
+        return false;
+    }
+    let t = g.callee[n.ref];
+    return t >= 0 && (t == f || g.reaches[t * g.nf + f]);
+}
+
+// The variables function f's push saves (its values' in order).
+fn saved_vars(g: W&, f: i64, out: i64[>..]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    for k in 0..fr.nvals {
+        if g.vvar[fr.vbase + k] != 0 {
+            out.push(fr.vbase + k);
+        }
+    }
+}
+
+// Bytes a push of f takes: 8 per variable and the return variable, then
+// its frame's words.
+fn push_bytes(g: W&, f: i64, nv: i64) -> i64 {
+    return 8 * (nv + 1) + (g.frame_hi[f] - g.frame_lo[f]);
+}
+
+// Pushes g.f's state before a call that may come back to it.
+fn push_state(g: W&) / { ir::Ir } {
+    let f = g.f;
+    var vs: i64[>..] = [];
+    saved_vars(g, f, vs);
+    let total = push_bytes(g, f, vs.len);
+    let sp = ins(g, OP_LOAD, g.t_u64, [g.ssp]);
+    let end = ins(g, OP_I_ADD, g.t_u64, [sp, k64(g, total)]);
+    bail_if(g, ins(g, OP_U_GREATER_THAN, g.t_bool, [end, k64(g, g.save_end)]), TRAP_DEEP);
+    let w0 = ins(g, OP_U_CONVERT, g.t_u32, [ins(g, OP_SHIFT_RIGHT_LOGICAL, g.t_u64, [sp, k64(g, 2)])]);
+    for j in 0..vs.len {
+        let v = vs[j];
+        let t = ir::ty_of(v);
+        var x = ins(g, OP_LOAD, rep(g, t), [g.vvar[v]]);
+        save_word_pair(g, w0, 2 * j, t, x);
+    }
+    let r = ins(g, OP_LOAD, g.t_u32, [g.retvar[f]]);
+    heap_put(g, word_plus(g, w0, 2 * vs.len), r);
+    let fw = (g.frame_hi[f] - g.frame_lo[f]) / 4;
+    if fw > 0 {
+        let src = k32(g, g.frame_lo[f] / 4);
+        let dst = word_plus(g, w0, 2 * vs.len + 2);
+        copy_words(g, dst, src, fw);
+    }
+    ins0(g, OP_STORE, [g.ssp, end]);
+}
+
+// Pops what push_state pushed, at the start of a call's continuation.
+fn pop_state(g: W&) / { ir::Ir } {
+    let f = g.f;
+    var vs: i64[>..] = [];
+    saved_vars(g, f, vs);
+    let total = push_bytes(g, f, vs.len);
+    let sp = ins(g, OP_I_SUB, g.t_u64, [ins(g, OP_LOAD, g.t_u64, [g.ssp]), k64(g, total)]);
+    ins0(g, OP_STORE, [g.ssp, sp]);
+    let w0 = ins(g, OP_U_CONVERT, g.t_u32, [ins(g, OP_SHIFT_RIGHT_LOGICAL, g.t_u64, [sp, k64(g, 2)])]);
+    for j in 0..vs.len {
+        let v = vs[j];
+        let t = ir::ty_of(v);
+        ins0(g, OP_STORE, [g.vvar[v], load_word_pair(g, w0, 2 * j, t)]);
+    }
+    ins0(g, OP_STORE, [g.retvar[f], heap_word(g, word_plus(g, w0, 2 * vs.len))]);
+    let fw = (g.frame_hi[f] - g.frame_lo[f]) / 4;
+    if fw > 0 {
+        let src = word_plus(g, w0, 2 * vs.len + 2);
+        copy_words(g, k32(g, g.frame_lo[f] / 4), src, fw);
+    }
+}
+
+// Value x of IR type t to words w + k, w + k + 1.
+fn save_word_pair(g: W&, w: i64, k: i64, t: be::Ty, x0: i64) {
+    var x = x0;
+    if t == be::Ty.F32 {
+        x = ins(g, OP_BITCAST, g.t_u32, [x0]);
+    } else if t == be::Ty.F64 {
+        x = ins(g, OP_BITCAST, g.t_u64, [x0]);
+    }
+    if t == be::Ty.I64 || t == be::Ty.F64 {
+        heap_put(g, word_plus(g, w, k), lo32(g, x));
+        heap_put(g, word_plus(g, w, k + 1), hi32(g, x));
+    } else {
+        heap_put(g, word_plus(g, w, k), x);
+    }
+}
+
+fn load_word_pair(g: W&, w: i64, k: i64, t: be::Ty) -> i64 {
+    let lo = heap_word(g, word_plus(g, w, k));
+    if t == be::Ty.I64 || t == be::Ty.F64 {
+        let hi = heap_word(g, word_plus(g, w, k + 1));
+        let lo64 = ins(g, OP_U_CONVERT, g.t_u64, [lo]);
+        let hi64 = ins(g, OP_SHIFT_LEFT_LOGICAL, g.t_u64, [ins(g, OP_U_CONVERT, g.t_u64, [hi]), k64(g, 32)]);
+        let x = ins(g, OP_BITWISE_OR, g.t_u64, [lo64, hi64]);
+        return if t == be::Ty.F64 {
+            ins(g, OP_BITCAST, g.t_f64, [x])
+        } else {
+            x
+        };
+    }
+    return if t == be::Ty.F32 {
+        ins(g, OP_BITCAST, g.t_f32, [lo])
+    } else {
+        lo
+    };
+}
+
+// n words (a constant) from heap word src to dst (u32 ids): unrolled when
+// few, else a loop.
+fn copy_words(g: W&, dst: i64, src: i64, n: i64) {
+    if n <= 16 {
+        for k in 0..n {
+            heap_put(g, word_plus(g, dst, k), heap_word(g, word_plus(g, src, k)));
+        }
+        return;
+    }
+    let l = loop_open(g, fresh(g), k32(g, n));
+    let x = heap_word(g, ins(g, OP_I_ADD, g.t_u32, [src, l.k]));
+    heap_put(g, ins(g, OP_I_ADD, g.t_u32, [dst, l.k]), x);
+    loop_close(g, l);
+}

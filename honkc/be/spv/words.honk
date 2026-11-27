@@ -1,0 +1,127 @@
+// Intrinsics over whole heap words (intr.honk), for the runtime's memset,
+// memcpy and memeq on 4-aligned spans (rt5.honk): a byte at a time, each
+// a read-modify-write, is too slow for the megabytes a data stack zeroes.
+// Each is a counted loop inside its case (a structured loop with its own
+// merge and continue target).
+namespace spv;
+import demand.be_spv;
+import be.ir.ir;
+import .bin;
+import .gen;
+import .ops2;
+import .mem;
+
+// What a counted loop's code needs at its end.
+struct Loop { hdr: i64, k: i64, cont: i64, merge: i64, knext: i64 }
+
+// Opens `for k in 0..n` (n a u32) after block `pre` (the current one);
+// the body's block is current.
+fn loop_open(g: W&, pre: i64, n: i64) -> Loop {
+    let l = Loop { hdr: new_id(g), k: 0, cont: new_id(g), merge: new_id(g), knext: new_id(g) };
+    let chk = new_id(g);
+    let body = new_id(g);
+    branch(g, l.hdr);
+    label(g, l.hdr);
+    let k = ins(g, OP_PHI, g.t_u32, [k32(g, 0), pre, l.knext, l.cont]);
+    ins0(g, OP_LOOP_MERGE, [l.merge, l.cont, 0]);
+    branch(g, chk);
+    label(g, chk);
+    let c = ins(g, OP_U_LESS_THAN, g.t_bool, [k, n]);
+    ins0(g, OP_BRANCH_CONDITIONAL, [c, body, l.merge]);
+    label(g, body);
+    return Loop { hdr: l.hdr, k: k, cont: l.cont, merge: l.merge, knext: l.knext };
+}
+
+// Closes the loop; its merge block is current.
+fn loop_close(g: W&, l: Loop) {
+    branch(g, l.cont);
+    label(g, l.cont);
+    put(g.code, OP_I_ADD, [g.t_u32, l.knext, l.k, k32(g, 1)]);
+    branch(g, l.hdr);
+    label(g, l.merge);
+}
+
+// The heap word index of 4-aligned address a, checked for n words (a
+// trap and the dummy address past the heap).
+fn word_base(g: W&, a: i64, nw: i64) -> i64 {
+    let bytes = ins(g, OP_SHIFT_LEFT_LOGICAL, g.t_u64, [nw, k64(g, 2)]);
+    let c = ins(g, OP_FUNCTION_CALL, g.t_u64, [g.h_chk, a, bytes]);
+    return ins(g, OP_U_CONVERT, g.t_u32, [ins(g, OP_SHIFT_RIGHT_LOGICAL, g.t_u64, [c, k64(g, 2)])]);
+}
+
+// The count n (a u64) as a u32, or 0 once the run has trapped (a span
+// outside the heap: its words are not touched).
+fn live_count(g: W&, n: i64) -> i64 {
+    let u = ins(g, OP_LOAD, g.t_u32, [g.unw]);
+    let ok = ins(g, OP_I_EQUAL, g.t_bool, [u, k32(g, 0)]);
+    return ins(g, OP_SELECT, g.t_u32, [ok, lo32(g, n), k32(g, 0)]);
+}
+
+// A fresh block after the current one, whose label it returns (a loop's
+// phi names its predecessor).
+fn fresh(g: W&) -> i64 {
+    let b = new_id(g);
+    branch(g, b);
+    label(g, b);
+    return b;
+}
+
+// spv_wfill(a, n, w): n words from a (4-aligned) are w's low 32 bits.
+fn w_fill(g: W&, xs: const i64[:]) {
+    let base = word_base(g, xs[0], xs[1]);
+    let n = live_count(g, xs[1]);
+    let w = lo32(g, xs[2]);
+    let l = loop_open(g, fresh(g), n);
+    heap_put(g, ins(g, OP_I_ADD, g.t_u32, [base, l.k]), w);
+    loop_close(g, l);
+}
+
+// spv_wcopy(d, s, n): n words from s to d (both 4-aligned), as memmove.
+fn w_copy(g: W&, xs: const i64[:]) {
+    let d = word_base(g, xs[0], xs[2]);
+    let s = word_base(g, xs[1], xs[2]);
+    let n = live_count(g, xs[2]);
+    let fwd = ins(g, OP_U_LESS_THAN_EQUAL, g.t_bool, [d, s]);
+    let l = loop_open(g, fresh(g), n);
+    // Forward: k; backward: n - 1 - k.
+    let back = ins(g, OP_I_SUB, g.t_u32, [ins(g, OP_I_SUB, g.t_u32, [n, k32(g, 1)]), l.k]);
+    let j = ins(g, OP_SELECT, g.t_u32, [fwd, l.k, back]);
+    let x = heap_word(g, ins(g, OP_I_ADD, g.t_u32, [s, j]));
+    heap_put(g, ins(g, OP_I_ADD, g.t_u32, [d, j]), x);
+    loop_close(g, l);
+}
+
+// spv_weq(a, b, n) -> i64: 1 if the n words at a and b (4-aligned) agree.
+fn w_eq(g: W&, xs: const i64[:]) -> i64 {
+    let a = word_base(g, xs[0], xs[2]);
+    let b = word_base(g, xs[1], xs[2]);
+    let n = live_count(g, xs[2]);
+    let pre = fresh(g);
+    let l = Loop { hdr: new_id(g), k: 0, cont: new_id(g), merge: new_id(g), knext: new_id(g) };
+    let diff_next = new_id(g);
+    let chk = new_id(g);
+    let body = new_id(g);
+    branch(g, l.hdr);
+    label(g, l.hdr);
+    let k = ins(g, OP_PHI, g.t_u32, [k32(g, 0), pre, l.knext, l.cont]);
+    let diff = ins(g, OP_PHI, g.t_u32, [k32(g, 0), pre, diff_next, l.cont]);
+    ins0(g, OP_LOOP_MERGE, [l.merge, l.cont, 0]);
+    branch(g, chk);
+    label(g, chk);
+    // Stops at the end, or at the first difference.
+    let more = ins(g, OP_U_LESS_THAN, g.t_bool, [k, n]);
+    let same = ins(g, OP_I_EQUAL, g.t_bool, [diff, k32(g, 0)]);
+    ins0(g, OP_BRANCH_CONDITIONAL, [ins(g, OP_LOGICAL_AND, g.t_bool, [more, same]), body, l.merge]);
+    label(g, body);
+    let x = heap_word(g, ins(g, OP_I_ADD, g.t_u32, [a, k]));
+    let y = heap_word(g, ins(g, OP_I_ADD, g.t_u32, [b, k]));
+    let dx = ins(g, OP_BITWISE_XOR, g.t_u32, [x, y]);
+    branch(g, l.cont);
+    label(g, l.cont);
+    put(g.code, OP_BITWISE_OR, [g.t_u32, diff_next, diff, dx]);
+    put(g.code, OP_I_ADD, [g.t_u32, l.knext, k, k32(g, 1)]);
+    branch(g, l.hdr);
+    label(g, l.merge);
+    let eq = ins(g, OP_I_EQUAL, g.t_bool, [diff, k32(g, 0)]);
+    return ins(g, OP_SELECT, g.t_u64, [eq, k64(g, 1), k64(g, 0)]);
+}
