@@ -21,9 +21,11 @@ Points to settle:
   (`Gpu::invocation_id()`) or another form.
 * SpirV descriptor set/binding numbers: from the generic's position, or
   written.
-* Still open from the lower() question round: the `Program` type, how a
-  backend runs at compile time, which rewrite passes run, math functions
-  as builtins, the SpirV subset, and how `lower` is tested.
+* Still open from the lower() question round, each a finding of its own:
+  `docs/findings/lower-program-type.md`, `lower-backend-evaluation.md`,
+  `lower-rewrite-passes.md`, `lower-math-builtins.md`,
+  `lower-gpu-subset.md`, `lower-targets-and-outputs.md`,
+  `lower-testing.md` and `lower-wgsl-target.md`.
 
 No implementation of `lower`'s surface follows until spec text exists;
 honk's own backend inside `honkc` is internal and proceeds.
