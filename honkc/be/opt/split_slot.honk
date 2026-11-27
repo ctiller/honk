@@ -1,0 +1,330 @@
+// Word splitting for mem2reg (Validated). A slot that does not escape,
+// whose accesses are I64 words at offsets o (8 bytes) and I32 halves at
+// o or o + 4 of those words (a struct of two 4-byte fields copied whole,
+// `let s = slots[i]`, then read by field), has its words split: a store
+// of v becomes stores of v's low and high halves (ireduce, ushr 32), and
+// a load of the word loads both halves and joins them (uextend, ishl 32,
+// bor; the load's result is the bor's, so its uses stand). Every access
+// is then a half, and mem2reg keeps each half in a register. Little-
+// endian: the low half is at o. split_check re-derives each rewrite from
+// the snapshot and the witness, all else as it was.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.edit;
+import be.ir.build;
+import .util;
+import .vsnap;
+import .hoist;
+import .m2r;
+
+// Moves the instruction last appended to block b to just before
+// instruction t (in b), after prev (t's predecessor, -1 at b's start).
+fn ss_place_before(b: i64, t: i64, prev: i64) -> i64 / { ir::Ir } {
+    let ni = ir::Ir::blocks()[b].last;
+    let lp = ss_before_last(b);
+    ir::Ir::insts()[lp].next = -1;
+    ir::Ir::blocks()[b].last = lp;
+    ir::Ir::insts()[ni].next = t;
+    if prev < 0 {
+        ir::Ir::blocks()[b].first = ni;
+    } else {
+        ir::Ir::insts()[prev].next = ni;
+    }
+    return ni;
+}
+
+// The instruction before b's last, or -1.
+fn ss_before_last(b: i64) -> i64 / { ir::Ir } {
+    let t = ir::Ir::blocks()[b].last;
+    var p = -1;
+    var i = ir::Ir::blocks()[b].first;
+    while i != t {
+        p = i;
+        i = ir::Ir::insts()[i].next;
+    }
+    return p;
+}
+
+// The instruction before i in block b, or -1.
+fn ss_prev_of(b: i64, i: i64) -> i64 / { ir::Ir } {
+    var p = -1;
+    var x = ir::Ir::blocks()[b].first;
+    while x >= 0 && x != i {
+        p = x;
+        x = ir::Ir::insts()[x].next;
+    }
+    return p;
+}
+
+// Per local slot: whether its words split (see above).
+fn split_slots(f: i64, accs: const Acc[:], esc: const bool[:], ok: bool[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    ok.resize(fr.nslots, false);
+    var word: bool[>..<] = [];
+    var half: bool[>..<] = [];
+    word.resize(fr.nslots, false);
+    half.resize(fr.nslots, false);
+    var bad: bool[>..<] = [];
+    bad.resize(fr.nslots, false);
+    for a in accs {
+        let x = ir::Ir::insts()[a.inst];
+        let vt = if a.load {
+            x.ty
+        } else {
+            ir::ty_of(ir::at(x.args, 0))
+        };
+        if a.size == 8 && vt == be::Ty.I64 && !(a.load && x.signed) {
+            word[a.slot] = true;
+        } else if a.size == 4 && vt == be::Ty.I32 {
+            half[a.slot] = true;
+        } else {
+            bad[a.slot] = true;
+        }
+    }
+    // Each half within one of the slot's words, the words not overlapping
+    // but where they coincide.
+    for a in accs {
+        if bad[a.slot] || a.size != 4 {
+            continue;
+        }
+        var inside = false;
+        for w in accs {
+            if w.slot == a.slot && w.size == 8 && (a.off == w.off || a.off == w.off + 4) {
+                inside = true;
+            }
+        }
+        if !inside {
+            bad[a.slot] = true;
+        }
+    }
+    for w in accs {
+        for v in accs {
+            if w.slot == v.slot && w.size == 8 && v.size == 8 && w.off != v.off && w.off < v.off + 8 && v.off < w.off + 8 {
+                bad[w.slot] = true;
+            }
+        }
+    }
+    for s in 0..fr.nslots {
+        ok[s] = word[s] && half[s] && !bad[s] && !esc[s];
+    }
+}
+
+// Splits f's words; wit gets per rewrite: kind (0 store, 1 load), the
+// old instruction, then the new ones in order (store: k32, hi_shift, lo,
+// hi, st_lo, st_hi; load: ld_lo, ld_hi, ext_lo, ext_hi, k32, shl).
+fn split_func(f: i64, st: Stats&, wit: i64[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if fr.nslots == 0 {
+        return;
+    }
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    var accs: Acc[>..<] = [];
+    var esc: bool[>..<] = [];
+    find_accesses(f, order, accs, esc);
+    var ok: bool[>..<] = [];
+    split_slots(f, accs, esc, ok);
+    var any = false;
+    for a in accs {
+        if ok[a.slot] && a.size == 8 {
+            any = true;
+        }
+    }
+    if !any {
+        return;
+    }
+    ir::reopen_body(f);
+    for a in accs {
+        if !ok[a.slot] || a.size != 8 {
+            continue;
+        }
+        let i = a.inst;
+        let b = ir::Ir::insts()[i].blk;
+        let x = ir::Ir::insts()[i];
+        ir::switch_to(b);
+        if !a.load {
+            let v = ir::at(x.args, 0);
+            let addr = ir::at(x.args, 1);
+            let p0 = ss_prev_of(b, i);
+            ir::iconst(be::Ty.I64, 32);
+            let k = ss_place_before(b, i, p0);
+            ir::binary(ir::Op.Ushr, v, ir::at(ir::Ir::insts()[k].results, 0));
+            let sh = ss_place_before(b, i, k);
+            ir::convert(ir::Op.Ireduce, be::Ty.I32, v);
+            let lo = ss_place_before(b, i, sh);
+            ir::convert(ir::Op.Ireduce, be::Ty.I32, ir::at(ir::Ir::insts()[sh].results, 0));
+            let hi = ss_place_before(b, i, lo);
+            ir::store(4, ir::at(ir::Ir::insts()[lo].results, 0), addr, x.imm);
+            let s0 = ss_place_before(b, i, hi);
+            ir::store(4, ir::at(ir::Ir::insts()[hi].results, 0), addr, x.imm + 4);
+            let s1 = ss_place_before(b, i, s0);
+            // The old store goes.
+            ir::Ir::insts()[s1].next = ir::Ir::insts()[i].next;
+            if ir::Ir::blocks()[b].last == i {
+                ir::Ir::blocks()[b].last = s1;
+            }
+            wit.push(0);
+            wit.push(i);
+            wit.push(k);
+            wit.push(sh);
+            wit.push(lo);
+            wit.push(hi);
+            wit.push(s0);
+            wit.push(s1);
+        } else {
+            let addr = ir::at(x.args, 0);
+            let p0 = ss_prev_of(b, i);
+            ir::load(be::Ty.I32, 4, false, addr, x.imm);
+            let l0 = ss_place_before(b, i, p0);
+            ir::load(be::Ty.I32, 4, false, addr, x.imm + 4);
+            let l1 = ss_place_before(b, i, l0);
+            ir::convert(ir::Op.Uextend, be::Ty.I64, ir::at(ir::Ir::insts()[l0].results, 0));
+            let e0 = ss_place_before(b, i, l1);
+            ir::convert(ir::Op.Uextend, be::Ty.I64, ir::at(ir::Ir::insts()[l1].results, 0));
+            let e1 = ss_place_before(b, i, e0);
+            ir::iconst(be::Ty.I64, 32);
+            let k = ss_place_before(b, i, e1);
+            ir::binary(ir::Op.Ishl, ir::at(ir::Ir::insts()[e1].results, 0), ir::at(ir::Ir::insts()[k].results, 0));
+            let sh = ss_place_before(b, i, k);
+            // The old load becomes the join, keeping its result.
+            ir::Ir::insts()[i].op = ir::Op.Bor;
+            ir::Ir::insts()[i].size = 0;
+            ir::Ir::insts()[i].imm = 0;
+            ir::Ir::insts()[i].facts = -1;
+            ir::Ir::insts()[i].args = ir::list_of([ir::at(ir::Ir::insts()[e0].results, 0), ir::at(ir::Ir::insts()[sh].results, 0)]);
+            wit.push(1);
+            wit.push(i);
+            wit.push(l0);
+            wit.push(l1);
+            wit.push(e0);
+            wit.push(e1);
+            wit.push(k);
+            wit.push(sh);
+        }
+        st.split_words += 1;
+    }
+    ir::close_reopened();
+}
+
+fn ss_res0(i: i64) -> i64 / { ir::Ir } {
+    return ir::at(ir::Ir::insts()[i].results, 0);
+}
+
+fn ss_arg(i: i64, j: i64) -> i64 / { ir::Ir } {
+    return ir::at(ir::Ir::insts()[i].args, j);
+}
+
+fn ss_is_k(i: i64, k: i64) -> bool / { ir::Ir } {
+    let x = ir::Ir::insts()[i];
+    return x.op == ir::Op.Iconst && x.imm == k && x.ty == be::Ty.I64;
+}
+
+// How many of the witness's rewrites the function and snapshot do not
+// bear out, plus any other change.
+fn split_check(f: i64, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
+    if wit.len == 0 {
+        return 0;
+    }
+    if !same_layout(f, s) {
+        return 1;
+    }
+    let fr = ir::Ir::funcs()[f];
+    var keys: i64[>..] = [];
+    var vals: i64[>..] = [];
+    placed_now(f, keys, vals);
+    var newi: bool[>..<] = [];
+    newi.resize(ir::Ir::insts().len, false);
+    var gone: bool[>..<] = [];
+    gone.resize(ir::Ir::insts().len, false);
+    var bad = 0;
+    var q = 0;
+    while q + 8 <= wit.len {
+        let kind = wit[q];
+        let i = wit[q + 1];
+        let ks = hm_get(s.hkeys, s.hvals, i);
+        if ks < 0 {
+            return bad + 1;
+        }
+        let o = s.recs[ks];
+        let blk = hm_get(keys, vals, i);
+        for j in 2..8 {
+            let n = wit[q + j];
+            if n < 0 || n >= newi.len || hm_get(s.hkeys, s.hvals, n) >= 0 || newi[n] {
+                return bad + 1;
+            }
+            newi[n] = true;
+        }
+        // The old operands (local), as they were.
+        let oa0 = s.ops[s.ostart[ks]] + fr.vbase;
+        if kind == 0 {
+            let oa1 = s.ops[s.ostart[ks] + 1] + fr.vbase;
+            let k = wit[q + 2];
+            let sh = wit[q + 3];
+            let lo = wit[q + 4];
+            let hi = wit[q + 5];
+            let s0 = wit[q + 6];
+            let s1 = wit[q + 7];
+            let ok = o.op == ir::Op.Store && o.size == 8 && ir::ty_of(oa0) == be::Ty.I64 && blk < 0 && ss_is_k(k, 32)
+                && ir::Ir::insts()[sh].op == ir::Op.Ushr && ss_arg(sh, 0) == oa0 && ss_arg(sh, 1) == ss_res0(k)
+                && ir::Ir::insts()[lo].op == ir::Op.Ireduce && ir::Ir::insts()[lo].ty == be::Ty.I32 && ss_arg(lo, 0) == oa0
+                && ir::Ir::insts()[hi].op == ir::Op.Ireduce && ir::Ir::insts()[hi].ty == be::Ty.I32 && ss_arg(hi, 0) == ss_res0(sh)
+                && ir::Ir::insts()[s0].op == ir::Op.Store && ir::Ir::insts()[s0].size == 4 && ss_arg(s0, 0) == ss_res0(lo)
+                && ss_arg(s0, 1) == oa1 && ir::Ir::insts()[s0].imm == o.imm
+                && ir::Ir::insts()[s1].op == ir::Op.Store && ir::Ir::insts()[s1].size == 4 && ss_arg(s1, 0) == ss_res0(hi)
+                && ss_arg(s1, 1) == oa1 && ir::Ir::insts()[s1].imm == o.imm + 4
+                && hm_get(keys, vals, s0) >= 0 && hm_get(keys, vals, s0) == hm_get(keys, vals, s1);
+            if !ok {
+                bad += 1;
+            }
+            gone[i] = true;
+        } else {
+            let l0 = wit[q + 2];
+            let l1 = wit[q + 3];
+            let e0 = wit[q + 4];
+            let e1 = wit[q + 5];
+            let k = wit[q + 6];
+            let sh = wit[q + 7];
+            let x = ir::Ir::insts()[i];
+            let ok = o.op == ir::Op.Load && o.size == 8 && o.ty == be::Ty.I64 && !o.signed && blk >= 0
+                && x.op == ir::Op.Bor && x.args.n == 2 && ss_arg(i, 0) == ss_res0(e0) && ss_arg(i, 1) == ss_res0(sh)
+                && x.results.n == 1 && ss_res0(i) - fr.vbase == s.res[s.rstart[ks]]
+                && ir::Ir::insts()[l0].op == ir::Op.Load && ir::Ir::insts()[l0].size == 4 && ir::Ir::insts()[l0].ty == be::Ty.I32
+                && !ir::Ir::insts()[l0].signed && ss_arg(l0, 0) == oa0 && ir::Ir::insts()[l0].imm == o.imm
+                && ir::Ir::insts()[l1].op == ir::Op.Load && ir::Ir::insts()[l1].size == 4 && ir::Ir::insts()[l1].ty == be::Ty.I32
+                && !ir::Ir::insts()[l1].signed && ss_arg(l1, 0) == oa0 && ir::Ir::insts()[l1].imm == o.imm + 4
+                && ir::Ir::insts()[e0].op == ir::Op.Uextend && ir::Ir::insts()[e0].ty == be::Ty.I64 && ss_arg(e0, 0) == ss_res0(l0)
+                && ir::Ir::insts()[e1].op == ir::Op.Uextend && ir::Ir::insts()[e1].ty == be::Ty.I64 && ss_arg(e1, 0) == ss_res0(l1)
+                && ss_is_k(k, 32) && ir::Ir::insts()[sh].op == ir::Op.Ishl && ss_arg(sh, 0) == ss_res0(e1) && ss_arg(sh, 1) == ss_res0(k)
+                && hm_get(keys, vals, l0) == blk && hm_get(keys, vals, sh) == blk;
+            if !ok {
+                bad += 1;
+            }
+            gone[i] = true;
+        }
+        q += 8;
+    }
+    // Nothing else new; every other old instruction kept.
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            if hm_get(s.hkeys, s.hvals, i) < 0 && !newi[i] {
+                bad += 1;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    for k in 0..s.insts.len {
+        let i = s.insts[k];
+        if hm_get(keys, vals, i) < 0 && !(gone[i] && s.recs[k].op == ir::Op.Store) {
+            bad += 1;
+        }
+    }
+    var none: bool[>..] = [];
+    var m: i64[>..] = [];
+    return bad + check_ops(f, s, keys, vals, none, m);
+}
