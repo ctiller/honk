@@ -37,3 +37,11 @@ has the pool as its exact root whatever the reference it was loaded
 through, §9.2's exact roots), or state in
 `docs/design/language/03.9-relative-references.md` the rule that rejects
 it.
+
+**Craig, 2026-11-27:** "We would want capabilities to be free" — a pool
+reached through a capability should cost and restrict no more than
+Goose's global `reusable` pool: option (a), accept the store.
+honkc now accepts it: a store whose destination root is proved to be in
+the pool (`pools_of`, tc_pool_regions.honk) is an element of the pool
+and cannot outlive its `with`. The LRU port uses its nodes directly.
+Open: honk0 still rejects it, and no acceptance case pins the rule yet.
