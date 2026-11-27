@@ -1,0 +1,254 @@
+// Tail sink (Validated): in each block, a pure instruction of one result
+// used only as an argument of the block's terminator's block calls moves
+// to just before the terminator, the moved ones in their old order. Its
+// operands' other uses then come first, so a value bound for a loop's
+// next iteration (a pointer bumped after the store through it) can take
+// the register its operand frees (be/ra's parameter hint). Moving a pure
+// instruction later within its block changes nothing it computes. The
+// validator derives the moved run itself: each block is its old
+// instructions with the run just before the terminator taken out of
+// place, the run's instructions pure, of one result and used only by
+// that terminator's block calls.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.ir.ir;
+import .util;
+import .vsnap;
+
+// Per value of f (local numbers): its uses, and those as a block-call
+// argument of the terminator of the block it is defined in.
+fn tail_uses(f: i64, uses: i64[>..<]&, tail: i64[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    uses.resize(fr.nvals, 0);
+    tail.resize(fr.nvals, 0);
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        let t = ir::Ir::blocks()[b].last;
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            for j in 0..x.args.n {
+                uses[ir::at(x.args, j) - fr.vbase] += 1;
+            }
+            for c in x.calls.first..x.calls.first + x.calls.n {
+                let a = ir::Ir::calls()[c].args;
+                for j in 0..a.n {
+                    let v = ir::at(a, j);
+                    uses[v - fr.vbase] += 1;
+                    let d = ir::Ir::values()[v];
+                    if i == t && d.def == ir::Def.Result && ir::Ir::insts()[d.at].blk == b {
+                        tail[v - fr.vbase] += 1;
+                    }
+                }
+            }
+            i = x.next;
+        }
+    }
+}
+
+// Whether instruction i (not a terminator) may sink to its block's end.
+fn sinkable(f: i64, i: i64, uses: const i64[:], tail: const i64[:]) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let x = ir::Ir::insts()[i];
+    if !pure_op(x.op) || x.results.n != 1 {
+        return false;
+    }
+    let v = ir::at(x.results, 0) - fr.vbase;
+    return uses[v] > 0 && uses[v] == tail[v];
+}
+
+// Whether sinking instruction i (at position pos of its block) shortens
+// an overlap without lengthening more than one range: an operand is used
+// later in the block, and at most one operand's last use anywhere is i.
+fn sink_pays(f: i64, i: i64, pos: i64, uses: const i64[:], inb: const i64[:], lastu: const i64[:]) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let x = ir::Ir::insts()[i];
+    var later = false;
+    var dying = 0;
+    for j in 0..x.args.n {
+        let v = ir::at(x.args, j) - fr.vbase;
+        if lastu[v] > pos {
+            later = true;
+        } else if inb[v] == uses[v] {
+            dying += 1;
+        }
+    }
+    return later && dying <= 1;
+}
+
+fn tail_sink_func(f: i64, st: Stats&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var uses: i64[>..<] = [];
+    var tail: i64[>..<] = [];
+    tail_uses(f, uses, tail);
+    var keep: i64[>..<] = [];
+    var moved: i64[>..<] = [];
+    var inb: i64[>..<] = [];
+    inb.resize(fr.nvals, 0);
+    var lastu: i64[>..<] = [];
+    lastu.resize(fr.nvals, 0);
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        let t = ir::Ir::blocks()[b].last;
+        keep.clear();
+        moved.clear();
+        // Per value, its uses in this block and the last one's position.
+        var pos = 0;
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            for j in 0..x.args.n {
+                let v = ir::at(x.args, j) - fr.vbase;
+                inb[v] += 1;
+                lastu[v] = pos;
+            }
+            for c in x.calls.first..x.calls.first + x.calls.n {
+                let a = ir::Ir::calls()[c].args;
+                for j in 0..a.n {
+                    let v = ir::at(a, j) - fr.vbase;
+                    inb[v] += 1;
+                    lastu[v] = pos;
+                }
+            }
+            pos += 1;
+            i = x.next;
+        }
+        i = ir::Ir::blocks()[b].first;
+        pos = 0;
+        var late = false;   // a kept instruction follows a sinkable one
+        while i >= 0 && i != t {
+            if sinkable(f, i, uses, tail) && sink_pays(f, i, pos, uses, inb, lastu) {
+                moved.push(i);
+            } else {
+                keep.push(i);
+                if moved.len > 0 {
+                    late = true;
+                }
+            }
+            pos += 1;
+            i = ir::Ir::insts()[i].next;
+        }
+        // Reset the per-block counts.
+        i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            for j in 0..x.args.n {
+                inb[ir::at(x.args, j) - fr.vbase] = 0;
+            }
+            for c in x.calls.first..x.calls.first + x.calls.n {
+                let a = ir::Ir::calls()[c].args;
+                for j in 0..a.n {
+                    inb[ir::at(a, j) - fr.vbase] = 0;
+                }
+            }
+            i = x.next;
+        }
+        if !late || t < 0 {
+            continue;
+        }
+        // Relink: the kept ones, the moved ones, the terminator.
+        var prev = -1;
+        for q in 0..keep.len + moved.len {
+            let y = if q < keep.len {
+                keep[q]
+            } else {
+                moved[q - keep.len]
+            };
+            if prev < 0 {
+                ir::Ir::blocks()[b].first = y;
+            } else {
+                ir::Ir::insts()[prev].next = y;
+            }
+            prev = y;
+        }
+        if prev < 0 {
+            ir::Ir::blocks()[b].first = t;
+        } else {
+            ir::Ir::insts()[prev].next = t;
+        }
+        st.sunk += moved.len;
+    }
+}
+
+// How many blocks are not their old instructions with a sinkable run
+// moved before the terminator.
+fn tail_sink_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if fr.layout.n != s.blocks.len {
+        return 1;
+    }
+    var uses: i64[>..<] = [];
+    var tail: i64[>..<] = [];
+    tail_uses(f, uses, tail);
+    var now: i64[>..<] = [];
+    var run: bool[>..<] = [];
+    run.resize(ir::Ir::insts().len, false);
+    var bad = 0;
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        if s.blocks[k] != b {
+            return bad + 1;
+        }
+        now.clear();
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            now.push(i);
+            i = ir::Ir::insts()[i].next;
+        }
+        let o0 = s.bstart[k];
+        let o1 = s.bstart[k + 1];
+        if now.len != o1 - o0 || now.len == 0 || now[now.len - 1] != s.insts[o1 - 1] {
+            bad += 1;
+            continue;
+        }
+        // The run: sinkable instructions just before the terminator, the
+        // longest that fits first.
+        var lo = now.len - 1;
+        while lo > 0 && sinkable(f, now[lo - 1], uses, tail) {
+            lo -= 1;
+        }
+        var found = false;
+        var r0 = lo;
+        while !found && r0 <= now.len - 1 {
+            if run_fits(s, o0, o1, now, r0, run) {
+                found = true;
+            }
+            r0 += 1;
+        }
+        if !found {
+            bad += 1;
+        }
+    }
+    return bad;
+}
+
+// Whether now (a block's instructions, its terminator last) is the old
+// ones (s.insts[o0..o1]) with now[r0..now.len - 1] moved before the
+// terminator, each group in its old order. run: scratch, left clear.
+fn run_fits(s: Snap&, o0: i64, o1: i64, now: const i64[:], r0: i64, run: bool[>..<]&) -> bool {
+    for q in r0..now.len - 1 {
+        run[now[q]] = true;
+    }
+    var p = 0;
+    var r = r0;
+    var ok = true;
+    for q in o0..o1 - 1 {
+        let x = s.insts[q];
+        if run[x] {
+            if r >= now.len - 1 || now[r] != x {
+                ok = false;
+            }
+            r += 1;
+        } else {
+            if p >= r0 || now[p] != x {
+                ok = false;
+            }
+            p += 1;
+        }
+    }
+    for q in r0..now.len - 1 {
+        run[now[q]] = false;
+    }
+    return ok && p == r0 && r == now.len - 1;
+}
