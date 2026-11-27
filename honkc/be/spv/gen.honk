@@ -1,0 +1,384 @@
+// be/spv's code generator state (demand/be_spv.honk) and the shape of each
+// function: a loop around an OpSwitch on the IR block to run next, the
+// IR values used outside their block in Function variables, and the
+// block calls, returns and traps that leave a block.
+namespace spv;
+import demand.be_spv;
+import demand.be_ir;
+import be.types;
+import be.ir.ir;
+import .bin;
+
+fn unsupported(g: W&, what: const u8[:]) {
+    if g.why.len == 0 {
+        g.why.append(what);
+    }
+}
+
+fn failed(g: W&) -> bool {
+    return g.why.len > 0;
+}
+
+// --- types ---------------------------------------------------------------
+
+// The SPIR-V type an IR value of type t lives in: ints of 8 to 32 bits in
+// a u32 (zero-extended), i64 in a u64, floats as themselves.
+fn rep(g: W&, t: be::Ty) -> i64 {
+    return match t {
+        I64 => g.t_u64,
+        F32 => g.t_f32,
+        F64 => g.t_f64,
+        _ => g.t_u32,
+    };
+}
+
+fn wbits(t: be::Ty) -> i64 {
+    return be::ty_size(t) * 8;
+}
+
+fn is_narrow(t: be::Ty) -> bool {
+    return t == be::Ty.I8 || t == be::Ty.I16;
+}
+
+// The int constant v at IR type t (its bits cut to t's width).
+fn kint(g: W&, t: be::Ty, v: i64) -> i64 {
+    if t == be::Ty.I64 {
+        return k64(g, v);
+    }
+    let m = (1 << wbits(t)) - 1;
+    return k32(g, v & m);
+}
+
+// The float constant of type ty (t_f32 or t_f64) with bits v. An
+// infinity or NaN is the bitcast of an int constant, made where it is
+// used (not every reader takes such a literal).
+fn fkonst(g: W&, ty: i64, v: i64) -> i64 {
+    let wide = ty == g.t_f64;
+    let e = if wide {
+        (v >> 52) & 0x7ff
+    } else {
+        (v >> 23) & 0xff
+    };
+    if e != (if wide {
+        0x7ff
+    } else {
+        0xff
+    }) {
+        return konst(g, ty, v);
+    }
+    return ins(g, OP_BITCAST, ty, [konst(g, if wide {
+        g.t_u64
+    } else {
+        g.t_u32
+    }, v)]);
+}
+
+// x (in t's representation) with the bits above t's width cleared.
+fn trunc_to(g: W&, t: be::Ty, x: i64) -> i64 {
+    if !is_narrow(t) {
+        return x;
+    }
+    return ins(g, OP_BITWISE_AND, g.t_u32, [x, kint(g, be::Ty.I32, (1 << wbits(t)) - 1)]);
+}
+
+// x of narrow type t sign-extended to 32 bits (x itself for i32, i64).
+fn sext32(g: W&, t: be::Ty, x: i64) -> i64 {
+    if !is_narrow(t) {
+        return x;
+    }
+    let sh = k32(g, 32 - wbits(t));
+    let up = ins(g, OP_SHIFT_LEFT_LOGICAL, g.t_u32, [x, sh]);
+    return ins(g, OP_SHIFT_RIGHT_ARITHMETIC, g.t_u32, [up, sh]);
+}
+
+fn bool_to_i8(g: W&, b: i64) -> i64 {
+    return ins(g, OP_SELECT, g.t_u32, [b, k32(g, 1), k32(g, 0)]);
+}
+
+// Whether int value x of type t is nonzero (a bool).
+fn nonzero(g: W&, t: be::Ty, x: i64) -> i64 {
+    return ins(g, OP_I_NOT_EQUAL, g.t_bool, [x, kint(g, t, 0)]);
+}
+
+fn ret_type(g: W&, s: i64) -> i64 / { ir::Ir } {
+    while g.sig_ret.len < ir::Ir::sigs().len {
+        g.sig_ret.push(0);
+    }
+    if g.sig_ret[s] != 0 {
+        return g.sig_ret[s];
+    }
+    let r = ir::Ir::sigs()[s].results;
+    var t = g.t_void;
+    if r.n == 1 {
+        t = rep(g, ir::Ir::tys()[r.first]);
+    } else if r.n > 1 {
+        var ms: i64[>..] = [];
+        for k in 0..r.n {
+            ms.push(rep(g, ir::Ir::tys()[r.first + k]));
+        }
+        t = struct_type(g, ms);
+    }
+    g.sig_ret[s] = t;
+    return t;
+}
+
+fn fn_type_of(g: W&, s: i64) -> i64 / { ir::Ir } {
+    let ret = ret_type(g, s);
+    let p = ir::Ir::sigs()[s].params;
+    var ps: i64[>..] = [];
+    for k in 0..p.n {
+        ps.push(rep(g, ir::Ir::tys()[p.first + k]));
+    }
+    return fn_type(g, ret, ps);
+}
+
+// --- the buffers ---------------------------------------------------------
+
+fn sb_ptr(g: W&, buf: i64, idx: i64) -> i64 {
+    return ins(g, OP_ACCESS_CHAIN, g.p_sbu, [buf, k32(g, 0), idx]);
+}
+
+fn ctl_store(g: W&, word: i64, v: i64) {
+    ins0(g, OP_STORE, [sb_ptr(g, g.ctl, k32(g, word)), v]);
+}
+
+fn ctl_load(g: W&, word: i64) -> i64 {
+    return ins(g, OP_LOAD, g.t_u32, [sb_ptr(g, g.ctl, word)]);
+}
+
+// The run ends (how: END_*) with status or trap code v (a u32): ctl says
+// so, and the unwinding flag is set.
+fn end_run(g: W&, how: i64, word: i64, v: i64) {
+    ctl_store(g, CTL_END, k32(g, how));
+    ctl_store(g, word, v);
+    ins0(g, OP_STORE, [g.unw, k32(g, 1)]);
+}
+
+fn trap_now(g: W&, code: i64) {
+    end_run(g, END_TRAPPED, CTL_TRAP, k32(g, code));
+}
+
+// --- leaving the function ------------------------------------------------
+
+// Returns with an undefined result (the run is unwinding).
+fn bail(g: W&) {
+    if g.ret == g.t_void {
+        ins0(g, OP_RETURN, []);
+    } else {
+        ins0(g, OP_RETURN_VALUE, [undef(g, g.ret)]);
+    }
+}
+
+// If cond (a bool): the code `then` emits (none: -1), then return; else
+// go on. The block after is current.
+fn bail_if(g: W&, cond: i64, code: i64) {
+    let t = new_id(g);
+    let k = new_id(g);
+    ins0(g, OP_SELECTION_MERGE, [k, 0]);
+    ins0(g, OP_BRANCH_CONDITIONAL, [cond, t, k]);
+    label(g, t);
+    if code >= 0 {
+        trap_now(g, code);
+    }
+    bail(g);
+    label(g, k);
+}
+
+// After a call: return if the run is unwinding.
+fn check_unwind(g: W&) {
+    let u = ins(g, OP_LOAD, g.t_u32, [g.unw]);
+    bail_if(g, ins(g, OP_I_NOT_EQUAL, g.t_bool, [u, k32(g, 0)]), -1);
+}
+
+// --- values --------------------------------------------------------------
+
+// Value v's id here: its variable's load, or its id in this block.
+fn val(g: W&, v: i64) -> i64 / { ir::Ir } {
+    let k = v - ir::Ir::funcs()[g.f].vbase;
+    if g.vvar[k] != 0 {
+        return ins(g, OP_LOAD, rep(g, ir::ty_of(v)), [g.vvar[k]]);
+    }
+    if g.vssa[k] == 0 {
+        unsupported(g, "spv: a value used before it is computed");
+        return undef(g, rep(g, ir::ty_of(v)));
+    }
+    return g.vssa[k];
+}
+
+// Value v is id x.
+fn def(g: W&, v: i64, x: i64) / { ir::Ir } {
+    let k = v - ir::Ir::funcs()[g.f].vbase;
+    if g.vvar[k] != 0 {
+        ins0(g, OP_STORE, [g.vvar[k], x]);
+    }
+    g.vssa[k] = x;
+}
+
+// xs[..n] zeros (xs grows, never shrinks).
+fn reset(xs: i64[>..]&, n: i64) {
+    if xs.len < n {
+        xs.resize(n, 0);
+    }
+    for k in 0..n {
+        xs[k] = 0;
+    }
+}
+
+// Which values need a variable: a block's parameters, and results used
+// in another block than their own.
+fn classify(g: W&, f: i64) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    reset(g.vssa, fr.nvals);
+    reset(g.vvar, fr.nvals);
+    var needs: bool[>..] = [];
+    needs.resize(fr.nvals, false);
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        let bl = ir::Ir::blocks()[b];
+        for j in 0..bl.params.n {
+            needs[ir::at(bl.params, j) - fr.vbase] = true;
+        }
+        var i = bl.first;
+        while i >= 0 {
+            let n = ir::Ir::insts()[i];
+            for j in 0..n.args.n {
+                let a = ir::at(n.args, j);
+                if !used_here(a, b) {
+                    needs[a - fr.vbase] = true;
+                }
+            }
+            for c in 0..n.calls.n {
+                let bc = ir::Ir::calls()[n.calls.first + c];
+                for j in 0..bc.args.n {
+                    let a = ir::at(bc.args, j);
+                    if !used_here(a, b) {
+                        needs[a - fr.vbase] = true;
+                    }
+                }
+            }
+            i = n.next;
+        }
+    }
+    for k in 0..fr.nvals {
+        if needs[k] {
+            let v = fr.vbase + k;
+            let var_id = new_id(g);
+            put(g.code, OP_VARIABLE, [ptr(g, SC_FUNCTION, rep(g, ir::ty_of(v))), var_id, SC_FUNCTION]);
+            g.vvar[k] = var_id;
+        }
+    }
+}
+
+// Whether value a is an instruction's result in block b.
+fn used_here(a: i64, b: i64) -> bool / { ir::Ir } {
+    let v = ir::Ir::values()[a];
+    return v.def == ir::Def.Result && ir::Ir::insts()[v.at].blk == b;
+}
+
+// --- block calls and terminators -------------------------------------------
+
+// Block call c taken: its arguments to the target's parameters (all read
+// before any is written), and the target's case next.
+fn take(g: W&, c: i64) / { ir::Ir } {
+    let bc = ir::Ir::calls()[c];
+    let base = ir::Ir::funcs()[g.f].bbase;
+    var xs: i64[>..] = [];
+    for j in 0..bc.args.n {
+        xs.push(val(g, ir::at(bc.args, j)));
+    }
+    let ps = ir::Ir::blocks()[bc.dest].params;
+    for j in 0..bc.args.n {
+        def(g, ir::at(ps, j), xs[j]);
+    }
+    ins0(g, OP_STORE, [g.st, k32(g, g.bcase[bc.dest - base])]);
+}
+
+fn has_args(c: i64) -> bool / { ir::Ir } {
+    return ir::Ir::calls()[c].args.n > 0;
+}
+
+fn case_of(g: W&, c: i64) -> i64 / { ir::Ir } {
+    return g.bcase[ir::Ir::calls()[c].dest - ir::Ir::funcs()[g.f].bbase];
+}
+
+fn term_brif(g: W&, i: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let c = ir::arg(i, 0);
+    let cond = nonzero(g, ir::ty_of(c), val(g, c));
+    let c1 = n.calls.first;
+    let c2 = n.calls.first + 1;
+    if !has_args(c1) && !has_args(c2) {
+        let k = ins(g, OP_SELECT, g.t_u32, [cond, k32(g, case_of(g, c1)), k32(g, case_of(g, c2))]);
+        ins0(g, OP_STORE, [g.st, k]);
+        branch(g, g.sm);
+        return;
+    }
+    let t = new_id(g);
+    let e = new_id(g);
+    let j = new_id(g);
+    ins0(g, OP_SELECTION_MERGE, [j, 0]);
+    ins0(g, OP_BRANCH_CONDITIONAL, [cond, t, e]);
+    label(g, t);
+    take(g, c1);
+    branch(g, j);
+    label(g, e);
+    take(g, c2);
+    branch(g, j);
+    label(g, j);
+    branch(g, g.sm);
+}
+
+fn term_br_table(g: W&, i: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let x = ir::arg(i, 0);
+    let t = ir::ty_of(x);
+    let nt = n.calls.n - 1;   // the table's entries, after the default
+    // The index as a u32: past the table (or 2^32), nt.
+    var idx = val(g, x);
+    let inb = ins(g, OP_U_LESS_THAN, g.t_bool, [idx, kint(g, t, nt)]);
+    if t == be::Ty.I64 {
+        idx = ins(g, OP_U_CONVERT, g.t_u32, [idx]);
+    }
+    let sel = ins(g, OP_SELECT, g.t_u32, [inb, idx, k32(g, nt)]);
+    let j = new_id(g);
+    let d = new_id(g);
+    var labels: i64[>..] = [];
+    var sw: i64[>..] = [sel, d];
+    for k in 0..nt {
+        let l = new_id(g);
+        labels.push(l);
+        sw.push(k);
+        sw.push(l);
+    }
+    ins0(g, OP_SELECTION_MERGE, [j, 0]);
+    ins0(g, OP_SWITCH, sw);
+    for k in 0..nt {
+        label(g, labels[k]);
+        take(g, n.calls.first + 1 + k);
+        branch(g, j);
+    }
+    label(g, d);
+    take(g, n.calls.first);
+    branch(g, j);
+    label(g, j);
+    branch(g, g.sm);
+}
+
+// `return` of the values args (instruction i's operands from `from`).
+fn term_return(g: W&, i: i64, from: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let k = n.args.n - from;
+    if k == 0 {
+        ins0(g, OP_RETURN, []);
+        return;
+    }
+    var xs: i64[>..] = [];
+    for j in from..n.args.n {
+        xs.push(val(g, ir::arg(i, j)));
+    }
+    if k == 1 {
+        ins0(g, OP_RETURN_VALUE, [xs[0]]);
+        return;
+    }
+    ins0(g, OP_RETURN_VALUE, [ins(g, OP_COMPOSITE_CONSTRUCT, g.ret, xs)]);
+}

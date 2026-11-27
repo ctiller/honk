@@ -1,0 +1,365 @@
+// More of the IR's plain instructions in SPIR-V (ops.honk): the overflow
+// ops, shifts and rotates, bit counts, conversions and float ops.
+namespace spv;
+import demand.be_spv;
+import demand.be_ir;
+import be.types;
+import be.ir.ir;
+import .bin;
+import .gen;
+import .ops;
+
+// The sign bit of x (at its type's width w) as a bool.
+fn sign_set(g: W&, t: be::Ty, x: i64) -> i64 {
+    let sh = ins(g, OP_SHIFT_RIGHT_LOGICAL, rep(g, t), [x, kint(g, t, wbits(t) - 1)]);
+    return ins(g, OP_I_NOT_EQUAL, g.t_bool, [sh, kint(g, t, 0)]);
+}
+
+// The wrapped result and the overflow flag (a bool) of op on a, b at t.
+fn overflow(g: W&, op: ir::Op, t: be::Ty, a: i64, b: i64) -> i64, i64 {
+    let rt = rep(g, t);
+    if op == ir::Op.UaddOverflow {
+        let r = bin_int(g, OP_I_ADD, t, a, b);
+        return r, ins(g, OP_U_LESS_THAN, g.t_bool, [r, a]);
+    }
+    if op == ir::Op.UsubOverflow {
+        let r = bin_int(g, OP_I_SUB, t, a, b);
+        return r, ins(g, OP_U_LESS_THAN, g.t_bool, [a, b]);
+    }
+    if is_narrow(t) {
+        // In 32 bits, sign- or zero-extended: it overflowed if the result
+        // cut to t and extended again differs.
+        if op == ir::Op.UmulOverflow {
+            let p = ins(g, OP_I_MUL, rt, [a, b]);
+            let hi = ins(g, OP_SHIFT_RIGHT_LOGICAL, rt, [p, k32(g, wbits(t))]);
+            return trunc_to(g, t, p), ins(g, OP_I_NOT_EQUAL, g.t_bool, [hi, k32(g, 0)]);
+        }
+        let opc = if op == ir::Op.SaddOverflow {
+            OP_I_ADD
+        } else if op == ir::Op.SsubOverflow {
+            OP_I_SUB
+        } else {
+            OP_I_MUL
+        };
+        let p = ins(g, opc, rt, [sext32(g, t, a), sext32(g, t, b)]);
+        let r = trunc_to(g, t, p);
+        return r, ins(g, OP_I_NOT_EQUAL, g.t_bool, [p, sext32(g, t, r)]);
+    }
+    if op == ir::Op.SaddOverflow || op == ir::Op.SsubOverflow {
+        let add = op == ir::Op.SaddOverflow;
+        let r = ins(g, if add {
+            OP_I_ADD
+        } else {
+            OP_I_SUB
+        }, rt, [a, b]);
+        // add: a and b agree in sign and r does not; sub: a and b differ
+        // and r's sign is b's.
+        let x1 = ins(g, OP_BITWISE_XOR, rt, [a, r]);
+        let x2 = if add {
+            ins(g, OP_BITWISE_XOR, rt, [b, r])
+        } else {
+            ins(g, OP_BITWISE_XOR, rt, [a, b])
+        };
+        return r, sign_set(g, t, ins(g, OP_BITWISE_AND, rt, [x1, x2]));
+    }
+    if t == be::Ty.I32 {
+        let signed = op == ir::Op.SmulOverflow;
+        let p = ins(g, OP_I_MUL, g.t_u64, [widen64(g, t, a, signed), widen64(g, t, b, signed)]);
+        let r = ins(g, OP_U_CONVERT, g.t_u32, [p]);
+        return r, ins(g, OP_I_NOT_EQUAL, g.t_bool, [p, widen64(g, t, r, signed)]);
+    }
+    if op == ir::Op.UmulOverflow {
+        let lo, hi = mul_wide(g, a, b, false);
+        return lo, ins(g, OP_I_NOT_EQUAL, g.t_bool, [hi, k64(g, 0)]);
+    }
+    let lo, hi = mul_wide(g, a, b, true);
+    let ext = ins(g, OP_SHIFT_RIGHT_ARITHMETIC, g.t_u64, [lo, k64(g, 63)]);
+    return lo, ins(g, OP_I_NOT_EQUAL, g.t_bool, [hi, ext]);
+}
+
+// A shift or rotate of a (type t) by b (int type tb), the amount taken
+// modulo t's width.
+fn shift(g: W&, op: ir::Op, t: be::Ty, a: i64, b: i64, tb: be::Ty) -> i64 {
+    let w = wbits(t);
+    var s = ins(g, OP_BITWISE_AND, rep(g, tb), [b, kint(g, tb, w - 1)]);
+    if rep(g, tb) != rep(g, t) {
+        s = ins(g, OP_U_CONVERT, rep(g, t), [s]);
+    }
+    let rt = rep(g, t);
+    if op == ir::Op.Ishl {
+        return trunc_to(g, t, ins(g, OP_SHIFT_LEFT_LOGICAL, rt, [a, s]));
+    }
+    if op == ir::Op.Ushr {
+        return ins(g, OP_SHIFT_RIGHT_LOGICAL, rt, [a, s]);
+    }
+    if op == ir::Op.Sshr {
+        return trunc_to(g, t, ins(g, OP_SHIFT_RIGHT_ARITHMETIC, rt, [sext32(g, t, a), s]));
+    }
+    // Rotates: the other shift by (w - s) mod w.
+    let back = ins(g, OP_BITWISE_AND, rt, [ins(g, OP_I_SUB, rt, [kint(g, t, w), s]), kint(g, t, w - 1)]);
+    let l = op == ir::Op.Rotl;
+    let x = ins(g, if l {
+        OP_SHIFT_LEFT_LOGICAL
+    } else {
+        OP_SHIFT_RIGHT_LOGICAL
+    }, rt, [a, s]);
+    let y = ins(g, if l {
+        OP_SHIFT_RIGHT_LOGICAL
+    } else {
+        OP_SHIFT_LEFT_LOGICAL
+    }, rt, [a, back]);
+    return trunc_to(g, t, ins(g, OP_BITWISE_OR, rt, [x, y]));
+}
+
+// Count leading zeros of a u32 (32 for 0), as a u32.
+fn clz32(g: W&, x: i64) -> i64 {
+    let msb = ext(g, g.t_u32, GL_FIND_U_MSB, [x]);
+    let z = ins(g, OP_I_EQUAL, g.t_bool, [x, k32(g, 0)]);
+    return ins(g, OP_SELECT, g.t_u32, [z, k32(g, 32), ins(g, OP_I_SUB, g.t_u32, [k32(g, 31), msb])]);
+}
+
+// Count trailing zeros of a u32 (32 for 0).
+fn ctz32(g: W&, x: i64) -> i64 {
+    let lsb = ext(g, g.t_u32, GL_FIND_I_LSB, [x]);
+    let z = ins(g, OP_I_EQUAL, g.t_bool, [x, k32(g, 0)]);
+    return ins(g, OP_SELECT, g.t_u32, [z, k32(g, 32), lsb]);
+}
+
+fn lo32(g: W&, x: i64) -> i64 {
+    return ins(g, OP_U_CONVERT, g.t_u32, [x]);
+}
+
+fn hi32(g: W&, x: i64) -> i64 {
+    return ins(g, OP_U_CONVERT, g.t_u32, [ins(g, OP_SHIFT_RIGHT_LOGICAL, g.t_u64, [x, k64(g, 32)])]);
+}
+
+// clz, ctz, popcnt (Vulkan's bit instructions take 32 bits: an i64 is two
+// halves).
+fn bits_op(g: W&, op: ir::Op, t: be::Ty, x: i64) -> i64 {
+    let u = g.t_u32;
+    if t == be::Ty.I64 {
+        let lo = lo32(g, x);
+        let hi = hi32(g, x);
+        var r = 0;
+        if op == ir::Op.Popcnt {
+            r = ins(g, OP_I_ADD, u, [ins(g, OP_BIT_COUNT, u, [lo]), ins(g, OP_BIT_COUNT, u, [hi])]);
+        } else if op == ir::Op.Clz {
+            let hz = ins(g, OP_I_EQUAL, g.t_bool, [hi, k32(g, 0)]);
+            r = ins(g, OP_SELECT, u, [hz, ins(g, OP_I_ADD, u, [k32(g, 32), clz32(g, lo)]), clz32(g, hi)]);
+        } else {
+            let lz = ins(g, OP_I_EQUAL, g.t_bool, [lo, k32(g, 0)]);
+            r = ins(g, OP_SELECT, u, [lz, ins(g, OP_I_ADD, u, [k32(g, 32), ctz32(g, hi)]), ctz32(g, lo)]);
+        }
+        return ins(g, OP_U_CONVERT, g.t_u64, [r]);
+    }
+    let w = wbits(t);
+    if op == ir::Op.Popcnt {
+        return ins(g, OP_BIT_COUNT, u, [x]);
+    }
+    if op == ir::Op.Clz {
+        return ins(g, OP_I_SUB, u, [clz32(g, x), k32(g, 32 - w)]);
+    }
+    let z = ins(g, OP_I_EQUAL, g.t_bool, [x, k32(g, 0)]);
+    return ins(g, OP_SELECT, u, [z, k32(g, w), ctz32(g, x)]);
+}
+
+fn fconst(g: W&, ft: be::Ty, v: f64) -> i64 {
+    if ft == be::Ty.F32 {
+        return fkonst(g, g.t_f32, ::binary::bits_of_f32(v as! f32) as i64);
+    }
+    return fkonst(g, g.t_f64, ::binary::bits_of_f64(v) as! i64);
+}
+
+// 2^k as an f64.
+fn pow2(k: i64) -> f64 {
+    var r = 1.0;
+    for i in 0..k {
+        r = r * 2.0;
+    }
+    return r;
+}
+
+// Conversion op of x (type from) to type t.
+fn convert(g: W&, op: ir::Op, t: be::Ty, from: be::Ty, x: i64) -> i64 {
+    let rt = rep(g, t);
+    match op {
+        Uextend => {
+            return if rt == rep(g, from) {
+                x
+            } else {
+                ins(g, OP_U_CONVERT, rt, [x])
+            };
+        },
+        Sextend => {
+            let s = sext32(g, from, x);
+            if t == be::Ty.I64 {
+                return if from == be::Ty.I64 {
+                    x
+                } else {
+                    ins(g, OP_S_CONVERT, rt, [s])
+                };
+            }
+            return trunc_to(g, t, s);
+        },
+        Ireduce => {
+            let y = if rt == rep(g, from) {
+                x
+            } else {
+                ins(g, OP_U_CONVERT, rt, [x])
+            };
+            return trunc_to(g, t, y);
+        },
+        Fpromote,
+        Fdemote => {
+            return ins(g, OP_F_CONVERT, rt, [x]);
+        },
+        FcvtFromSint => {
+            if from == be::Ty.I64 {
+                return ins(g, OP_CONVERT_S_TO_F, rt, [x]);
+            }
+            return ins(g, OP_CONVERT_S_TO_F, rt, [sext32(g, from, x)]);
+        },
+        FcvtFromUint => {
+            return ins(g, OP_CONVERT_U_TO_F, rt, [x]);
+        },
+        Bitcast => {
+            return if rt == rep(g, from) {
+                x
+            } else {
+                ins(g, OP_BITCAST, rt, [x])
+            };
+        },
+        _ => {
+            return float_to_int(g, op, t, from, x);
+        },
+    }
+}
+
+// fcvt_to_sint, fcvt_to_uint (NaN traps bad_toint, out of range int_ovf)
+// and their saturating forms.
+fn float_to_int(g: W&, op: ir::Op, t: be::Ty, ft: be::Ty, x: i64) -> i64 {
+    let w = wbits(t);
+    let signed = op == ir::Op.FcvtToSint || op == ir::Op.FcvtToSintSat;
+    let sat = op == ir::Op.FcvtToSintSat || op == ir::Op.FcvtToUintSat;
+    // In range: lo < x (or lo <= x) and x < hi, so the truncation fits.
+    var lo = -1.0;
+    var lo_incl = false;
+    var hi = pow2(w);
+    if signed {
+        hi = pow2(w - 1);
+        lo = -pow2(w - 1);
+        lo_incl = true;
+        if ft == be::Ty.F64 && w <= 32 {
+            lo = lo - 1.0;
+            lo_incl = false;
+        }
+    }
+    let ge_lo = ins(g, if lo_incl {
+        OP_F_ORD_GREATER_THAN_EQUAL
+    } else {
+        OP_F_ORD_GREATER_THAN
+    }, g.t_bool, [x, fconst(g, ft, lo)]);
+    let lt_hi = ins(g, OP_F_ORD_LESS_THAN, g.t_bool, [x, fconst(g, ft, hi)]);
+    let nan = is_nan(g, x);
+    let inr = ins(g, OP_LOGICAL_AND, g.t_bool, [ge_lo, lt_hi]);
+    let wide = if w == 64 {
+        g.t_u64
+    } else {
+        g.t_u32
+    };
+    if !sat {
+        bail_if(g, nan, ir::TRAP_BAD_TOINT);
+        bail_if(g, ins(g, OP_LOGICAL_NOT, g.t_bool, [inr]), ir::TRAP_INT_OVF);
+        return trunc_to(g, t, ins(g, if signed {
+            OP_CONVERT_F_TO_S
+        } else {
+            OP_CONVERT_F_TO_U
+        }, wide, [x]));
+    }
+    let safe = ins(g, OP_SELECT, rep(g, ft), [inr, x, fconst(g, ft, 0.0)]);
+    let c = trunc_to(g, t, ins(g, if signed {
+        OP_CONVERT_F_TO_S
+    } else {
+        OP_CONVERT_F_TO_U
+    }, wide, [safe]));
+    let mn = if signed {
+        kint(g, t, min_of(t))
+    } else {
+        kint(g, t, 0)
+    };
+    let mx = if signed {
+        kint(g, t, -1 - min_of(t))
+    } else {
+        kint(g, t, -1)
+    };
+    let below = ins(g, OP_F_ORD_LESS_THAN, g.t_bool, [x, fconst(g, ft, 0.0)]);
+    let out = ins(g, OP_SELECT, rep(g, t), [below, mn, mx]);
+    let r = ins(g, OP_SELECT, rep(g, t), [inr, c, out]);
+    return ins(g, OP_SELECT, rep(g, t), [nan, kint(g, t, 0), r]);
+}
+
+// The float's bits type (u32 or u64) and sign bit.
+fn fbits(g: W&, t: be::Ty) -> i64, i64 {
+    if t == be::Ty.F32 {
+        return g.t_u32, k32(g, 0x8000_0000);
+    }
+    return g.t_u64, k64(g, -9223372036854775807 - 1);
+}
+
+fn float_op(g: W&, op: ir::Op, t: be::Ty, a: i64, b: i64) -> i64 {
+    let rt = rep(g, t);
+    let bt, sign = fbits(g, t);
+    match op {
+        Sqrt => {
+            return ext(g, rt, GL_SQRT, [a]);
+        },
+        Ceil => {
+            return ext(g, rt, GL_CEIL, [a]);
+        },
+        Floor => {
+            return ext(g, rt, GL_FLOOR, [a]);
+        },
+        Trunc => {
+            return ext(g, rt, GL_TRUNC, [a]);
+        },
+        Nearest => {
+            return ext(g, rt, GL_ROUND_EVEN, [a]);
+        },
+        _ => {},
+    }
+    let ab = ins(g, OP_BITCAST, bt, [a]);
+    if op == ir::Op.Fneg {
+        return ins(g, OP_BITCAST, rt, [ins(g, OP_BITWISE_XOR, bt, [ab, sign])]);
+    }
+    let nosign = ins(g, OP_NOT, bt, [sign]);
+    if op == ir::Op.Fabs {
+        return ins(g, OP_BITCAST, rt, [ins(g, OP_BITWISE_AND, bt, [ab, nosign])]);
+    }
+    let bb = ins(g, OP_BITCAST, bt, [b]);
+    if op == ir::Op.Fcopysign {
+        let m = ins(g, OP_BITWISE_AND, bt, [ab, nosign]);
+        let s = ins(g, OP_BITWISE_AND, bt, [bb, sign]);
+        return ins(g, OP_BITCAST, rt, [ins(g, OP_BITWISE_OR, bt, [m, s])]);
+    }
+    // fmin, fmax: NaN if either is; -0 below +0.
+    let mn = op == ir::Op.Fmin;
+    let nan = either_nan(g, a, b);
+    let lt = ins(g, OP_F_ORD_LESS_THAN, g.t_bool, [a, b]);
+    let eq = ins(g, OP_F_ORD_EQUAL, g.t_bool, [a, b]);
+    let pick = ins(g, OP_SELECT, rt, [lt, if mn {
+        a
+    } else {
+        b
+    }, if mn {
+        b
+    } else {
+        a
+    }]);
+    let both = ins(g, OP_BITCAST, rt, [ins(g, if mn {
+        OP_BITWISE_OR
+    } else {
+        OP_BITWISE_AND
+    }, bt, [ab, bb])]);
+    let r = ins(g, OP_SELECT, rt, [eq, both, pick]);
+    return ins(g, OP_SELECT, rt, [nan, ins(g, OP_F_ADD, rt, [a, b]), r]);
+}

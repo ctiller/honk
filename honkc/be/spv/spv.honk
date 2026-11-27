@@ -1,0 +1,327 @@
+// be/spv's entry (demand/be_spv.honk): which functions the module needs
+// (reached from the entry, runtime functions resolved to their bodies),
+// that no call cycle is among them, the heap's layout, then the helpers,
+// the functions and the entry point.
+namespace spv;
+import demand.be_spv;
+import demand.be_ir;
+import be.types;
+import be.ir.ir;
+import .bin;
+import .gen;
+import .ops2;
+import .mem;
+import .func;
+import .intr;
+
+let RT_PREFIX: const u8[:] = "spvrt_";
+
+fn align_up(x: i64, a: i64) -> i64 {
+    return (x + a - 1) / a * a;
+}
+
+// The function a call of f reaches: f, its runtime body, or -1 (an
+// intrinsic, or none: then g.why says so).
+fn resolve(g: W&, f: i64) -> i64 / { ir::Ir } {
+    if ir::Ir::funcs()[f].has_body {
+        return f;
+    }
+    let name = ir::name_of(ir::Ir::funcs()[f].name);
+    var rt: u8[>..] = [];
+    rt.append(RT_PREFIX);
+    rt.append(name);
+    let r = ir::func_named(rt);
+    if r >= 0 && ir::Ir::funcs()[r].has_body {
+        return r;
+    }
+    if !is_intrinsic(name) {
+        unsupported(g, f"spv: the runtime function {name}");
+    }
+    return -1;
+}
+
+// Marks what entry reaches: g.fid (0 for reached, -1 not), g.callee,
+// g.addr_taken.
+fn reach(g: W&, entry: i64) / { ir::Ir } {
+    let nf = ir::Ir::funcs().len;
+    g.fid.resize(nf, -1);
+    g.callee.resize(nf, -2);
+    g.addr_taken.resize(nf, false);
+    var work: i64[>..] = [entry];
+    g.fid[entry] = 0;
+    while work.len > 0 && !failed(g) {
+        let f = work.pop();
+        let fr = ir::Ir::funcs()[f];
+        for k in 0..fr.layout.n {
+            var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+            while i >= 0 {
+                let n = ir::Ir::insts()[i];
+                if n.op == ir::Op.Call || n.op == ir::Op.ReturnCall || n.op == ir::Op.FuncAddr {
+                    if g.callee[n.ref] == -2 {
+                        g.callee[n.ref] = resolve(g, n.ref);
+                    }
+                    let t = g.callee[n.ref];
+                    if t >= 0 && g.fid[t] < 0 {
+                        g.fid[t] = 0;
+                        work.push(t);
+                    }
+                    if n.op == ir::Op.FuncAddr {
+                        if t < 0 {
+                            unsupported(g, "spv: the address of a runtime function");
+                        } else {
+                            g.addr_taken[t] = true;
+                        }
+                    }
+                }
+                if be::ty_is_vector(n.ty) {
+                    unsupported(g, "spv: a vector instruction");
+                }
+                i = n.next;
+            }
+        }
+    }
+}
+
+// The functions f may call: direct calls' targets, and for each
+// call_indirect every address-taken function of its signature.
+fn callees(g: W&, f: i64, out: i64[>..]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            let n = ir::Ir::insts()[i];
+            if (n.op == ir::Op.Call || n.op == ir::Op.ReturnCall) && g.callee[n.ref] >= 0 {
+                out.push(g.callee[n.ref]);
+            }
+            if n.op == ir::Op.CallIndirect {
+                let s = ir::Ir::sigrefs()[n.ref];
+                for h in 0..ir::Ir::funcs().len {
+                    if g.fid[h] >= 0 && g.addr_taken[h] && ir::Ir::funcs()[h].sig == s {
+                        out.push(h);
+                    }
+                }
+            }
+            i = n.next;
+        }
+    }
+}
+
+// A call cycle among the reached functions (SPIR-V has no recursion):
+// unsupported, naming one function on it.
+fn find_cycle(g: W&, entry: i64) / { ir::Ir } {
+    let nf = ir::Ir::funcs().len;
+    var color: i64[>..] = [];
+    color.resize(nf, 0);   // 0 new, 1 on the path, 2 done
+    var stack: i64[>..] = [entry];
+    var edges: i64[>..] = [];   // per stack entry: its callees' run in succ
+    var succ: i64[>..] = [];
+    var pos: i64[>..] = [];
+    color[entry] = 1;
+    edges.push(succ.len);
+    callees(g, entry, succ);
+    pos.push(edges[0]);
+    var ends: i64[>..] = [succ.len];
+    while stack.len > 0 {
+        let top = stack.len - 1;
+        if pos[top] == ends[top] {
+            color[stack[top]] = 2;
+            stack.pop();
+            edges.pop();
+            pos.pop();
+            ends.pop();
+            continue;
+        }
+        let h = succ[pos[top]];
+        pos[top] += 1;
+        if color[h] == 1 {
+            let name = ir::name_of(ir::Ir::funcs()[h].name);
+            unsupported(g, f"spv: a recursive cycle (through {name})");
+            return;
+        }
+        if color[h] == 0 {
+            color[h] = 1;
+            stack.push(h);
+            let first = succ.len;
+            callees(g, h, succ);
+            edges.push(first);
+            pos.push(first);
+            ends.push(succ.len);
+        }
+    }
+}
+
+// The heap: the data objects from HEAP_LOW, each reached function's
+// frame, then the data stacks.
+fn layout(g: W&, p: Prog&) / { ir::Ir } {
+    var at = HEAP_LOW;
+    for d in 0..ir::Ir::datas().len {
+        let dd = ir::Ir::datas()[d];
+        at = align_up(at, if dd.align > 16 {
+            dd.align
+        } else {
+            16
+        });
+        g.data_at.push(at);
+        at += dd.size;
+    }
+    p.image.resize(at, 0);
+    for d in 0..ir::Ir::datas().len {
+        let dd = ir::Ir::datas()[d];
+        for k in 0..dd.init.n {
+            p.image[g.data_at[d] + k] = ir::Ir::bytes()[dd.init.first + k];
+        }
+    }
+    g.slot_at.resize(ir::Ir::slots().len, 0);
+    for f in 0..ir::Ir::funcs().len {
+        let fr = ir::Ir::funcs()[f];
+        if g.fid[f] < 0 || !fr.has_body {
+            continue;
+        }
+        for k in 0..fr.nslots {
+            let sl = ir::Ir::slots()[fr.sbase + k];
+            at = align_up(at, if sl.align > 8 {
+                sl.align
+            } else {
+                8
+            });
+            g.slot_at[fr.sbase + k] = at;
+            at += sl.size;
+        }
+    }
+    g.stack_base = align_up(at, 1 << 16);
+    g.heap_bytes = g.stack_base + g.stacks;
+    p.stack_base = g.stack_base;
+    p.heap_bytes = g.heap_bytes + 16;
+}
+
+// The storage buffers (ctl at binding 0, the heap at 1) and the flag.
+fn globals(g: W&) {
+    let tu32 = g.t_u32;
+    let arr = new_id(g);
+    put(g.glob, OP_TYPE_RUNTIME_ARRAY, [arr, tu32]);
+    put(g.annot, OP_DECORATE, [arr, DEC_ARRAY_STRIDE, 4]);
+    let st = struct_type(g, [arr]);
+    put(g.annot, OP_DECORATE, [st, DEC_BLOCK]);
+    put(g.annot, OP_MEMBER_DECORATE, [st, 0, DEC_OFFSET, 0]);
+    let pst = ptr(g, SC_STORAGE_BUFFER, st);
+    g.p_sbu = ptr(g, SC_STORAGE_BUFFER, tu32);
+    g.ctl = new_id(g);
+    put(g.glob, OP_VARIABLE, [pst, g.ctl, SC_STORAGE_BUFFER]);
+    g.heap = new_id(g);
+    put(g.glob, OP_VARIABLE, [pst, g.heap, SC_STORAGE_BUFFER]);
+    for b in 0..2 {
+        let v = if b == 0 {
+            g.ctl
+        } else {
+            g.heap
+        };
+        put(g.annot, OP_DECORATE, [v, DEC_DESCRIPTOR_SET, 0]);
+        put(g.annot, OP_DECORATE, [v, DEC_BINDING, b]);
+    }
+    g.unw = new_id(g);
+    put(g.glob, OP_VARIABLE, [ptr(g, SC_PRIVATE, tu32), g.unw, SC_PRIVATE, k32(g, 0)]);
+    name(g, g.ctl, "ctl");
+    name(g, g.heap, "heap");
+    name(g, g.unw, "unwinding");
+}
+
+// The constant of IR type t with bits b.
+fn arg_const(g: W&, t: be::Ty, b: u64) -> i64 {
+    if t == be::Ty.F32 {
+        return fkonst(g, g.t_f32, (b & 0xffff_ffff) as! i64);
+    }
+    if t == be::Ty.F64 {
+        return fkonst(g, g.t_f64, b as! i64);
+    }
+    return kint(g, t, b as! i64);
+}
+
+// The entry point `main`: entry(args), its results to ctl.
+fn entry_point(g: W&, entry: i64, args: const u64[:]) / { ir::Ir } {
+    let main = new_id(g);
+    put(g.code, OP_FUNCTION, [g.t_void, main, 0, fn_type(g, g.t_void, [])]);
+    label(g, new_id(g));
+    let s = ir::Ir::funcs()[entry].sig;
+    let ps = ir::Ir::sigs()[s].params;
+    var ws: i64[>..] = [g.fid[entry]];
+    for k in 0..ps.n {
+        ws.push(arg_const(g, ir::Ir::tys()[ps.first + k], if k < args.len {
+            args[k]
+        } else {
+            0
+        }));
+    }
+    let ret = ret_type(g, s);
+    let r = ins(g, OP_FUNCTION_CALL, ret, ws);
+    let u = ins(g, OP_LOAD, g.t_u32, [g.unw]);
+    let ok = ins(g, OP_I_EQUAL, g.t_bool, [u, k32(g, 0)]);
+    let yes = new_id(g);
+    let done = new_id(g);
+    ins0(g, OP_SELECTION_MERGE, [done, 0]);
+    ins0(g, OP_BRANCH_CONDITIONAL, [ok, yes, done]);
+    label(g, yes);
+    ctl_store(g, CTL_END, k32(g, END_RETURNED));
+    let rs = ir::Ir::sigs()[s].results;
+    for k in 0..rs.n {
+        let t = ir::Ir::tys()[rs.first + k];
+        var x = if rs.n == 1 {
+            r
+        } else {
+            ins(g, OP_COMPOSITE_EXTRACT, rep(g, t), [r, k])
+        };
+        if t == be::Ty.F32 {
+            x = ins(g, OP_BITCAST, g.t_u32, [x]);
+        } else if t == be::Ty.F64 {
+            x = ins(g, OP_BITCAST, g.t_u64, [x]);
+        }
+        if t == be::Ty.I64 || t == be::Ty.F64 {
+            ctl_store(g, CTL_RESULTS + 2 * k, lo32(g, x));
+            ctl_store(g, CTL_RESULTS + 2 * k + 1, hi32(g, x));
+        } else {
+            ctl_store(g, CTL_RESULTS + 2 * k, x);
+        }
+    }
+    branch(g, done);
+    label(g, done);
+    ins0(g, OP_RETURN, []);
+    put(g.code, OP_FUNCTION_END, []);
+    var ep: i64[>..] = [MODEL_GL_COMPUTE, main];
+    put_str(ep, "main");
+    put(g.head, OP_ENTRY_POINT, ep);
+    put(g.head, OP_EXECUTION_MODE, [main, EXEC_LOCAL_SIZE, 1, 1, 1]);
+}
+
+fn compile(entry: i64, args: const u64[:], stacks: i64, p: Prog&, why: u8[>..]&) -> bool / { ir::Ir } {
+    var g = W {};
+    g.stacks = stacks;
+    init(g);
+    reach(g, entry);
+    if !failed(g) {
+        find_cycle(g, entry);
+    }
+    if failed(g) {
+        why.append(g.why);
+        return false;
+    }
+    layout(g, p);
+    globals(g);
+    for f in 0..ir::Ir::funcs().len {
+        if g.fid[f] >= 0 {
+            g.fid[f] = new_id(g);
+            name(g, g.fid[f], ir::name_of(ir::Ir::funcs()[f].name));
+        }
+    }
+    emit_helpers(g);
+    for f in 0..ir::Ir::funcs().len {
+        if g.fid[f] >= 0 && !failed(g) {
+            emit_func(g, f);
+        }
+    }
+    if failed(g) {
+        why.append(g.why);
+        return false;
+    }
+    entry_point(g, entry, args);
+    bytes_of(g, p.code);
+    return true;
+}

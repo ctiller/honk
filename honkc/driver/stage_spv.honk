@@ -1,0 +1,126 @@
+// The hidden `--backend spv` of `run` and `test` (stage_ir.honk's IR path
+// to SPIR-V): the module be/lower makes (native) compiled by be/spv into
+// a compute module, run once on a Vulkan device by an outside runner
+// (HONKC_SPVRUN names it; Vulkan's own environment, VK_ICD_FILENAMES,
+// picks the device), its results read back from the ctl buffer. Usage of
+// the runner: `<runner> mod.spv main 1,1,1 ctl.bin heap.bin@<bytes>`;
+// each buffer file is bound in order (binding 0, 1), the second
+// allocated at <bytes> with the file's bytes first.
+namespace stage;
+import os;
+import be.ir.ir;
+import be.spv.spv;
+import be.spv.rt;
+import demand.be_spv;
+import .stage_state;
+import .stage_util;
+import .stage_tool;
+
+// The data stacks' bytes: each stack's span plus be/lower's gap, a
+// power of two apart.
+let SPV_STACK: i64 = (16 << 20) - 65600;
+let SPV_STACKS: i64 = 64 << 20;
+let SPV_SECONDS: i64 = 60;
+
+fn word_at(b: const u8[:], k: i64) -> i64 {
+    var v = 0;
+    for j in 0..4 {
+        v |= (b[4 * k + j] as i64) << (8 * j);
+    }
+    return v;
+}
+
+// Compiles the verified module of ir::Ir to SPIR-V in dir and runs it:
+// its status and output, and whether it ran (else why).
+fn spv_run(dir: const u8[:], out: u8[>..]&, err: u8[>..]&, why: u8[>..]&) -> i64, bool {
+    var rerr: u8[>..] = [];
+    if !spv::add_runtime(rerr) {
+        format(why, f"spv: the runtime's text does not parse: {rerr}");
+        return 0, false;
+    }
+    let main = ir::func_named("gs_main");
+    if main < 0 {
+        why.append("spv: no gs_main");
+        return 0, false;
+    }
+    var p = spv::Prog {};
+    var cwhy: u8[>..] = [];
+    if !spv::compile(main, [], SPV_STACKS, p, cwhy) {
+        format(why, f"{lower::UNSUPPORTED}{cwhy}");
+        return 0, false;
+    }
+    var runner: u8[>..] = [];
+    if !suite::env_text("HONKC_SPVRUN", runner) {
+        format(why, f"{lower::UNSUPPORTED}spv: no runner (HONKC_SPVRUN)");
+        return 0, false;
+    }
+    var mp: u8[>..] = [];
+    var cp: u8[>..] = [];
+    var hp: u8[>..] = [];
+    var harg: u8[>..] = [];
+    format(mp, f"{dir}/mod.spv");
+    format(cp, f"{dir}/ctl.bin");
+    format(hp, f"{dir}/heap.bin");
+    format(harg, f"{hp}@{p.heap_bytes}");
+    var ctl: u8[>..] = [];
+    ctl.resize(spv::CTL_BYTES, 0);
+    if !write_all(mp, p.code) || !write_all(cp, ctl) || !write_all(hp, p.image) {
+        format(why, f"spv: cannot write the module and buffers in {dir}");
+        return 0, false;
+    }
+    var keep: u8[>..] = [];
+    if suite::env_text("HONKC_SPV_KEEP", keep) {
+        Stdio::write_err(f"spv: {mp} ({p.code.len} bytes), heap {p.heap_bytes} bytes\n");
+    }
+    var argv: i64[>..] = [];
+    argv.push(suite::str_of(runner));
+    argv.push(suite::str_of(mp));
+    argv.push(suite::str_of("main"));
+    argv.push(suite::str_of("1,1,1"));
+    argv.push(suite::str_of(cp));
+    argv.push(suite::str_of(harg));
+    var so: u8[>..] = [];
+    var se: u8[>..] = [];
+    let st = suite::run_bounded(dir, argv, SPV_SECONDS, so, se);
+    if st == 124 || st == 137 {
+        format(why, f"{lower::UNSUPPORTED}spv: the run took longer than {SPV_SECONDS} s");
+        return 0, false;
+    }
+    if st != 0 {
+        format(why, f"spv: the runner failed (status {st}):\n{so}{se}");
+        return 0, false;
+    }
+    ctl.clear();
+    if !read_all(cp, ctl) || ctl.len < spv::CTL_BYTES {
+        format(why, f"spv: cannot read {cp} back");
+        return 0, false;
+    }
+    let end = word_at(ctl, spv::CTL_END);
+    let on = word_at(ctl, spv::CTL_OUT_N);
+    let en = word_at(ctl, spv::CTL_ERR_N);
+    if on > spv::OUT_CAP || en > spv::OUT_CAP {
+        format(why, f"{lower::UNSUPPORTED}spv: more than {spv::OUT_CAP} bytes of output");
+        return 0, false;
+    }
+    out.append(ctl[spv::CTL_HEAD..spv::CTL_HEAD + on]);
+    err.append(ctl[spv::CTL_HEAD + spv::OUT_CAP..spv::CTL_HEAD + spv::OUT_CAP + en]);
+    if end == spv::END_RETURNED {
+        return word_at(ctl, spv::CTL_RESULTS) & 255, true;
+    }
+    if end == spv::END_EXITED {
+        return word_at(ctl, spv::CTL_STATUS) & 255, true;
+    }
+    if end == spv::END_TRAPPED {
+        let code = word_at(ctl, spv::CTL_TRAP);
+        if code == spv::TRAP_NO_STACKS {
+            format(why, f"{lower::UNSUPPORTED}spv: data stacks of more than {SPV_STACKS} bytes");
+            return 0, false;
+        }
+        var m: u8[>..] = [];
+        ir::trap_name(code, m);
+        format(err, f"\nbe/spv: {m}\n");
+        return 139, true;
+    }
+    format(why, f"spv: the module did not finish (ctl says {end})");
+    return 0, false;
+}

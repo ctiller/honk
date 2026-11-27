@@ -1,0 +1,433 @@
+// be/spv's tests (demand/be_spv.honk), run from the repository root:
+// `honk0 run honkc/be/spv/test.honk` (or a honkc-built compiler's run).
+// Each module of honkc/be/testdata/ir (but the `; error:` cases and those
+// with vector types) gets the runtime's IR text added (rt.honk), which
+// must verify; then for each `; run: %f(args) ...` line:
+// * the interpreter's outcome must be the line's claim (worked by hand);
+// * compile(%f, args) must make a module; with HONKC_NAGA set (naga's
+//   path), naga must parse and validate it (an independent reader);
+// * with HONKC_SPVRUN set (a Vulkan runner, as `honkc test --backend
+//   spv` takes it), the module runs on the device and its results or
+//   trap must be the interpreter's. NaN results agree as NaNs.
+// Prints each failure and a summary; 1 if any failed.
+import os;
+import std;
+import honkc from "../..";
+import honkc.be.types;
+import honkc.be.ir.ir;
+import honkc.be.ir.build;
+import honkc.be.ir.parse;
+import honkc.be.ir.verify;
+import honkc.be.ir.interp;
+import honkc.be.ir.print;
+import honkc.be.spv.spv;
+import honkc.be.spv.rt;
+import honkc.demand.be_spv;
+
+let WORK = "build/be_spv";
+
+root struct Tally {
+    checks: i64 = 0,
+    failed: i64 = 0,
+    runs: i64 = 0,
+    skipped: i64 = 0,
+    naga: u8[>..] = [],
+    runner: u8[>..] = [],
+}
+
+fn fail(t: Tally&, what: const u8[:]) / { Stdio } {
+    t.failed++;
+    Stdio::write_err(f"{what}\n");
+}
+
+fn slurp(path: const u8[:], out: u8[>..]&) -> bool / { Fs } {
+    match Fs::read_file(path) {
+        Ok v => {
+            out.append(v.value);
+            return true;
+        },
+        Err e => {
+            return false;
+        },
+    }
+}
+
+fn run(argv: const u8[:][:], out: u8[>..]&, err: u8[>..]&) -> i64 / { Process } {
+    return match Process::run(argv, "", out, err) {
+        Ok v => v.value,
+        Err e => -1,
+    };
+}
+
+fn strip(s: const u8[:]) -> const u8[:] {
+    var a = 0;
+    var b = s.len;
+    while a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r') {
+        a++;
+    }
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r') {
+        b--;
+    }
+    return s[a..b];
+}
+
+fn lines(text: const u8[:], ls: i64[>..]&) {
+    var from = 0;
+    for i in 0..text.len + 1 {
+        if i == text.len || text[i] == '\n' {
+            ls.push(from);
+            ls.push(i);
+            from = i + 1;
+        }
+    }
+}
+
+fn split_commas(s: const u8[:], parts: i64[>..]&) {
+    var from = 0;
+    for i in 0..s.len + 1 {
+        if i == s.len || s[i] == ',' {
+            parts.push(from);
+            parts.push(i);
+            from = i + 1;
+        }
+    }
+}
+
+fn is_nan_bits(ty: be::Ty, x: u64) -> bool {
+    return if ty == be::Ty.F32 {
+        x & 0x7f80_0000 == 0x7f80_0000 && x & 0x7f_ffff != 0
+    } else if ty == be::Ty.F64 {
+        x & 0x7ff0_0000_0000_0000 == 0x7ff0_0000_0000_0000 && x & 0xf_ffff_ffff_ffff != 0
+    } else {
+        false
+    };
+}
+
+fn mask_of(ty: be::Ty) -> u64 {
+    let n = be::ty_size(ty) * 8;
+    return if n == 64 {
+        0xffff_ffff_ffff_ffff
+    } else {
+        ((1 as u64) << (n as! u64)) - 1
+    };
+}
+
+fn word_at(b: const u8[:], k: i64) -> u64 {
+    var v: u64 = 0;
+    for j in 0..4 {
+        v |= (b[4 * k + j] as u64) << ((8 * j) as! u64);
+    }
+    return v;
+}
+
+// The interpreter's outcome must be the line's claim after `==`.
+fn claim_check(c: const u8[:], close: i64, sig: ir::Sig, expect: i64, want: const u64[:], why: u8[>..]&) / { ir::Ir } {
+    var eq = close;
+    while eq + 1 < c.len && !(c[eq] == '=' && c[eq + 1] == '=') {
+        eq++;
+    }
+    if eq + 1 >= c.len {
+        format(why, f"malformed run line: {c}");
+        return;
+    }
+    let claim = strip(c[eq + 2..]);
+    var got: u8[>..] = [];
+    if expect == ir::RUN_RETURNED {
+        for k in 0..want.len {
+            if k > 0 {
+                got.append(", ");
+            }
+            ir::format_value(got, ir::Ir::tys()[sig.results.first + k], want[k]);
+        }
+    } else {
+        got.append("trap ");
+        ir::trap_name(expect, got);
+    }
+    var wanted: u8[>..] = [];
+    if claim.len > 5 && claim[..5] == "trap " {
+        wanted.append(claim);
+    } else {
+        var parts: i64[>..] = [];
+        split_commas(claim, parts);
+        for k in 0..parts.len / 2 {
+            if k > 0 {
+                wanted.append(", ");
+            }
+            let text = strip(claim[parts[2 * k]..parts[2 * k + 1]]);
+            if k >= sig.results.n {
+                wanted.append(text);
+                continue;
+            }
+            let v, ok = ir::parse_value(text, ir::Ir::tys()[sig.results.first + k]);
+            if !ok {
+                format(why, f"bad result {text}");
+                return;
+            }
+            ir::format_value(wanted, ir::Ir::tys()[sig.results.first + k], v);
+        }
+    }
+    if got[..] != wanted[..] {
+        format(why, f"{c[..close + 1]}: the interpreter gives {got}, the line claims {wanted}");
+    }
+}
+
+// Runs module p on the device: its outcome (ir's codes) and results.
+fn device_run(t: Tally&, stem: const u8[:], p: spv::Prog&, sig: ir::Sig, results: u64[>..]&, why: u8[>..]&) -> i64 / { Os, ir::Ir } {
+    let mp = f"{WORK}/{stem}.spv";
+    let cp = f"{WORK}/{stem}.ctl";
+    let hp = f"{WORK}/{stem}.heap";
+    var ctl: u8[>..] = [];
+    ctl.resize(spv::CTL_BYTES, 0);
+    Fs::write_file(mp, p.code);
+    Fs::write_file(cp, ctl);
+    Fs::write_file(hp, p.image);
+    var out: u8[>..] = [];
+    var err: u8[>..] = [];
+    let tool: const u8[:] = t.runner[..];
+    let st = run([tool, mp, "main", "1,1,1", cp, f"{hp}@{p.heap_bytes}"], out, err);
+    if st != 0 {
+        format(why, f"the runner failed ({st}): {out}{err}");
+        return -1;
+    }
+    ctl.clear();
+    slurp(cp, ctl);
+    let end = word_at(ctl, spv::CTL_END) as! i64;
+    if end == spv::END_TRAPPED {
+        return word_at(ctl, spv::CTL_TRAP) as! i64;
+    }
+    if end != spv::END_RETURNED {
+        format(why, f"the run ended {end}");
+        return -1;
+    }
+    for k in 0..sig.results.n {
+        let ty = ir::Ir::tys()[sig.results.first + k];
+        let lo = word_at(ctl, spv::CTL_RESULTS + 2 * k);
+        let hi = word_at(ctl, spv::CTL_RESULTS + 2 * k + 1);
+        let v = if be::ty_size(ty) == 8 {
+            lo | (hi << 32)
+        } else {
+            lo
+        };
+        results.push(v & mask_of(ty));
+    }
+    return ir::RUN_RETURNED;
+}
+
+// One `; run:` line: claim, compile, validate, run.
+fn check_run(t: Tally&, stem: const u8[:], claim: const u8[:], why: u8[>..]&) / { Os, ir::Ir } {
+    let c = strip(claim);
+    var open = 0;
+    while open < c.len && c[open] != '(' {
+        open++;
+    }
+    var close = open;
+    while close < c.len && c[close] != ')' {
+        close++;
+    }
+    if c.len == 0 || c[0] != '%' || close >= c.len {
+        format(why, f"malformed run line: {c}");
+        return;
+    }
+    let f = ir::func_named(c[1..open]);
+    if f < 0 {
+        format(why, f"no function {c[..open]}");
+        return;
+    }
+    let sig = ir::Ir::sigs()[ir::Ir::funcs()[f].sig];
+    var args: u64[>..] = [];
+    let argtext = strip(c[open + 1..close]);
+    if argtext.len > 0 {
+        var parts: i64[>..] = [];
+        split_commas(argtext, parts);
+        for k in 0..parts.len / 2 {
+            let v, ok = ir::parse_value(strip(argtext[parts[2 * k]..parts[2 * k + 1]]), ir::Ir::tys()[sig.params.first + k]);
+            args.push(v);
+        }
+    }
+    var want: u64[>..] = [];
+    let expect = ir::run(f, args, want, 1000000);
+    claim_check(c, close, sig, expect, want, why);
+    if why.len > 0 {
+        return;
+    }
+    let call = c[..close + 1];
+    if expect == ir::TRAP_HEAP_OOB || expect == ir::RUN_BAD_CALL {
+        // Undefined in compiled code (be/a64's tests skip them alike): the
+        // heap's bounds and its static frames are not the interpreter's.
+        t.skipped++;
+        return;
+    }
+    var p = spv::Prog {};
+    var cwhy: u8[>..] = [];
+    if !spv::compile(f, args, 1 << 20, p, cwhy) {
+        if expect == ir::RUN_EXTERN || load_has(cwhy, "recursive") {
+            // A declared function without a body, or recursion: not compiled.
+            t.skipped++;
+            return;
+        }
+        format(why, f"{call}: compile: {cwhy}");
+        return;
+    }
+    let s = f"{stem}_{t.runs}";
+    t.runs++;
+    if t.naga.len > 0 {
+        let mp = f"{WORK}/{s}.spv";
+        Fs::write_file(mp, p.code);
+        var out: u8[>..] = [];
+        var err: u8[>..] = [];
+        let tool: const u8[:] = t.naga[..];
+        if run([tool, mp, f"{WORK}/{s}.wgsl"], out, err) != 0 {
+            format(why, f"{call}: naga rejects {mp}: {out}{err}");
+            return;
+        }
+    }
+    if t.runner.len == 0 || expect == ir::RUN_FUEL {
+        return;
+    }
+    var got: u64[>..] = [];
+    let outcome = device_run(t, s, p, sig, got, why);
+    if why.len > 0 {
+        return;
+    }
+    if outcome != expect {
+        var a: u8[>..] = [];
+        var b: u8[>..] = [];
+        ir::trap_name(outcome, a);
+        ir::trap_name(expect, b);
+        format(why, f"{call}: outcome {a}, the interpreter's {b}");
+        return;
+    }
+    if expect != ir::RUN_RETURNED {
+        return;
+    }
+    for k in 0..want.len {
+        let ty = ir::Ir::tys()[sig.results.first + k];
+        if got[k] == want[k] || (is_nan_bits(ty, got[k]) && is_nan_bits(ty, want[k])) {
+            continue;
+        }
+        var g: u8[>..] = [];
+        var w: u8[>..] = [];
+        ir::format_value(g, ty, got[k]);
+        ir::format_value(w, ty, want[k]);
+        format(why, f"{call}: result {k} is {g}, the interpreter's {w}");
+        return;
+    }
+}
+
+fn load_has(t: const u8[:], p: const u8[:]) -> bool {
+    if p.len > t.len {
+        return false;
+    }
+    for i in 0..t.len - p.len + 1 {
+        if t[i..i + p.len] == p {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn check_case(t: Tally&, dir: const u8[:], name: const u8[:]) / { Os } {
+    var src: u8[>..] = [];
+    if !slurp(f"{dir}/{name}", src) {
+        fail(t, f"{name}: cannot read it");
+        return;
+    }
+    let stem = name[..name.len - 5];
+    var runs: i64[>..] = [];
+    var ls: i64[>..] = [];
+    lines(src, ls);
+    for k in 0..ls.len / 2 {
+        let l = strip(src[ls[2 * k]..ls[2 * k + 1]]);
+        if (l.len > 8 && l[..8] == "; error:") || (l.len > 15 && l[..15] == "; check-facts: ") {
+            // An error case; or facts asserted, which only the interpreter does.
+            return;
+        }
+        if l.len > 6 && l[..6] == "; run:" {
+            let off = ls[2 * k] + (src[ls[2 * k]..ls[2 * k + 1]].len - strip(src[ls[2 * k]..ls[2 * k + 1]]).len);
+            runs.push(off + 6);
+            runs.push(ls[2 * k + 1]);
+        }
+    }
+    with ir::Own(ir::State {}) {
+        var err: u8[>..] = [];
+        t.checks++;
+        if !ir::parse(src, err) || !spv::add_runtime(err) || ir::verify(err) > 0 {
+            fail(t, f"{name}: does not verify with the runtime: {err}");
+            return;
+        }
+        for v in 0..ir::Ir::values().len {
+            if be::ty_is_vector(ir::Ir::values()[v].ty) {
+                t.skipped += runs.len / 2;
+                return;
+            }
+        }
+        for k in 0..runs.len / 2 {
+            var why: u8[>..] = [];
+            t.checks++;
+            check_run(t, stem, src[runs[2 * k]..runs[2 * k + 1]], why);
+            if why.len > 0 {
+                fail(t, f"{name}: {why}");
+            }
+        }
+    }
+}
+
+fn each_case(t: Tally&, dir: const u8[:]) / { Os } {
+    var names: u8[>..] = [];
+    match Fs::list_dir(dir) {
+        Ok v => {
+            names.append(v.value);
+        },
+        Err e => {
+            fail(t, f"{dir}: cannot read the directory");
+            return;
+        },
+    }
+    var ls: i64[>..] = [];
+    lines(names, ls);
+    for k in 0..ls.len / 2 {
+        let name = names[ls[2 * k]..ls[2 * k + 1]];
+        if name.len > 5 && name[name.len - 5..] == ".clif" {
+            check_case(t, dir, name);
+        }
+    }
+}
+
+program main(args: const u8[:][:]) -> i64 / { Os, Foreign } stack(64 << 20) {
+    var t = Tally {};
+    match Env::env("HONKC_NAGA") {
+        Ok v => {
+            t.naga.append(v.value);
+        },
+        Err e => {},
+    }
+    match Env::env("HONKC_SPVRUN") {
+        Ok v => {
+            t.runner.append(v.value);
+        },
+        Err e => {},
+    }
+    if !Fs::is_dir("build") {
+        Fs::make_dir("build");
+    }
+    if !Fs::is_dir(WORK) {
+        Fs::make_dir(WORK);
+    }
+    each_case(t, "honkc/be/testdata/ir");
+    each_case(t, "honkc/be/testdata/spv");
+    var mode: u8[>..] = [];
+    mode.append(if t.runner.len > 0 {
+        "run on the device"
+    } else {
+        "not run (HONKC_SPVRUN unset)"
+    });
+    if t.naga.len == 0 {
+        mode.append(", not validated (HONKC_NAGA unset)");
+    }
+    print(f"be/spv: {t.checks} checks, {t.failed} failed; {t.runs} compiled ({mode}), {t.skipped} skipped");
+    return if t.failed > 0 {
+        1
+    } else {
+        0
+    };
+}
