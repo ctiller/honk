@@ -210,6 +210,14 @@ def check_export(case, path, tag, admit, args, rng):
     obs, vcs, gaps = parse_export(export)
     for o, why in gaps:
         case.note("GAP", f"{tag}: {obs[o]['kind']} {obs[o]['pos']} {why}")
+    # Each held VC has a certificate theorem (proof_cert_lean.honk) or a
+    # `certificate:` gap; one with neither is a gap too.
+    certs = set(re.findall(r"^theorem (ob\d+_\d+)_cert\b", export, re.M))
+    cgaps = {why.split(":", 1)[0] for _, why in gaps if ": certificate: " in why}
+    case.count("certs", len(certs))
+    for v in vcs.values():
+        if v["held"] and v["name"] not in certs and v["name"] not in cgaps:
+            case.note("GAP", f"{tag}: {v['kind']} {v['pos']} {v['inst']}: no certificate")
     for v in vcs.values():
         case.count("vc")
         if v["form"] == "raw":
@@ -374,7 +382,7 @@ def check_export(case, path, tag, admit, args, rng):
     for gid, (what, ok) in covered.items():
         if not ok:
             case.note("FAIL", f"{tag}: no VC covers the state honki reached: {what}")
-    case.count("theorems", len(re.findall(r"^theorem ob", export, re.M)))
+    case.count("theorems", len(re.findall(r"^theorem ob\d+_\d+ ", export, re.M)))
 
 
 def main():

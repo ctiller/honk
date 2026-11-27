@@ -1,0 +1,701 @@
+// Certificates of omega's proofs (proof_omega.honk) for Lean's checker
+// HonkCert (honkc/proof/lean/HonkCert.lean; honkc/proof/lean/README.md).
+// cert_prove replays omega_prove's search with the same fuel, order and
+// decisions, and records, for the branches that succeed, a Cert tree in an
+// arena (cert_* nodes below); a branch that fails leaves the arena as it
+// was. A Fourier-Motzkin leaf rebuilds its rows as w_load and w_add_goal
+// build them and records which rows the contradiction combines. Nothing
+// here runs unless an obligations file asks for certificates, and nothing
+// the prover itself runs reads it.
+//
+// A step whose Lean form the checker would not accept, because the export
+// weakens a relation it relies on (lean_prop) or a row differs from the
+// export's, is recorded as a CT_BAD node: the certificate is then a gap.
+namespace pr;
+import core.core;
+import demand.core;
+import core.list;
+import core.core_ast_ints;
+import .proof_state;
+import .proof_fm;
+import .proof_omega;
+import .proof_omega_cache;
+import .proof_spec_conversions;
+import .proof_lean;
+
+// Node kinds, one per HonkCert.Cert constructor, then CT_BAD. A node is
+// [kind, i, c1, c2] at its offset in the arena; CT_FM is [kind, useGoal,
+// ninputs, nsteps, (i, k)..., (a, b, ma, mb)...]; CT_BAD's i is a CB_ reason.
+let CT_TRIV: i64 = 0;
+let CT_VAC: i64 = 1;
+let CT_HAND: i64 = 2;
+let CT_HNOTOR: i64 = 3;
+let CT_HOR: i64 = 4;
+let CT_HNE: i64 = 5;
+let CT_GAND: i64 = 6;
+let CT_GORL: i64 = 7;
+let CT_GORR: i64 = 8;
+let CT_GEQ: i64 = 9;
+let CT_GNELT: i64 = 10;
+let CT_GNEGT: i64 = 11;
+let CT_GNOTNOT: i64 = 12;
+let CT_GNOTAND: i64 = 13;
+let CT_GNOTOR: i64 = 14;
+let CT_GNOTTT: i64 = 15;
+let CT_GNOTREL: i64 = 16;
+let CT_FM: i64 = 17;
+let CT_BAD: i64 = 18;
+
+let CB_IMM: i64 = 1;   // a goal immediate_goal_true takes that immTrue does not
+let CB_HNE: i64 = 2;   // a split disequality the export weakens
+let CB_GOAL: i64 = 3;   // a goal relation the export weakens
+let CB_ROWS: i64 = 4;   // a hypothesis whose rows differ from the export's
+let CB_FMEND: i64 = 5;   // FM's contradiction is a row with terms
+
+// Derived facts (arithmetic_hyps), three entries each: kind, atom, atom.
+let FK_LEN: i64 = 1;
+let FK_DIV: i64 = 2;
+let FK_QUOT: i64 = 3;
+
+fn cert_push(cb: excl i64[>..]&, kind: i64, i: i64, c1: i64, c2: i64) -> i64 {
+    let at = cb.len;
+    cb.push(kind);
+    cb.push(i);
+    cb.push(c1);
+    cb.push(c2);
+    return at;
+}
+
+// Node `kind` over child c (or children c1, c2), or -1 with the arena
+// back at `mark` when a child failed.
+fn cert_wrap(cb: excl i64[>..]&, mark: i64, kind: i64, i: i64, c1: i64, c2: i64, two: bool) -> i64 {
+    if c1 < 0 || (two && c2 < 0) {
+        cb.resize(mark);
+        return -1;
+    }
+    return cert_push(excl cb, kind, i, c1, c2);
+}
+
+// `kind`, or CT_BAD when the export does not state what it relies on.
+fn cert_kind(exact: bool, kind: i64) -> i64 {
+    if exact {
+        return kind;
+    }
+    return CT_BAD;
+}
+
+fn cert_bad(cb: excl i64[>..]&, why: i64) -> i64 {
+    return cert_push(excl cb, CT_BAD, why, -1, -1);
+}
+
+// Whether both sides of a relation are stated exactly by the export.
+fn cert_rel_exact(lhs: i64, rhs: i64) -> bool / { Pr, core::Core } {
+    return lean_lin_supported(lhs) && lean_lin_supported(rhs);
+}
+
+// Whether `lhs - rhs` has no terms once merged by atom, and its constant
+// stands in relation `op` to 0 (HonkCert immTrue of a relation).
+fn cert_rel_const(op: i64, lhs: i64, rhs: i64) -> bool / { Pr, core::Core } {
+    let a = Pr::lins()[lhs];
+    let b = Pr::lins()[rhs];
+    var atoms: i64[>..] = [];
+    var sums: i64[>..] = [];
+    for s in 0..2 {
+        let l = if s == 0 {
+            a
+        } else {
+            b
+        };
+        for i in 0..core::len(l.terms) {
+            let t = Pr::terms()[core::at(l.terms, i)];
+            let c, ovc = core::mul_ov(1 - 2 * s, t.coeff);
+            if ovc {
+                return false;
+            }
+            var j = 0;
+            while j < atoms.len && atoms[j] != t.atom {
+                j++;
+            }
+            if j == atoms.len {
+                atoms.push(t.atom);
+                sums.push(c);
+            } else {
+                let nc, ov = core::add_ov(sums[j], c);
+                if ov {
+                    return false;
+                }
+                sums[j] = nc;
+            }
+        }
+    }
+    for j in 0..sums.len {
+        if sums[j] != 0 {
+            return false;
+        }
+    }
+    let c, ov = core::sub_ov(a.c0, b.c0);
+    if ov {
+        return false;
+    }
+    if op == REL_EQ {
+        return c == 0;
+    } else if op == REL_NE {
+        return c != 0;
+    } else if op == REL_LT {
+        return c < 0;
+    } else if op == REL_LE {
+        return c <= 0;
+    } else if op == REL_GT {
+        return c > 0;
+    }
+    return c >= 0;
+}
+
+// HonkCert immTrue of the goal as the export states it (lean_prop, strong).
+fn cert_imm(pid: i64) -> bool / { Pr, core::Core } {
+    if pid < 0 {
+        return false;
+    }
+    let p = Pr::props()[pid];
+    if p.kind == PROP_BOOL {
+        return p.bval;
+    }
+    if p.kind == PROP_AND {
+        return cert_imm(p.lhs) && cert_imm(p.rhs);
+    }
+    if p.kind == PROP_OR {
+        return cert_imm(p.lhs) || cert_imm(p.rhs);
+    }
+    if p.kind == PROP_NOT {
+        return p.lhs >= 0 && Pr::props()[p.lhs].kind == PROP_BOOL && !Pr::props()[p.lhs].bval;
+    }
+    return p.kind == PROP_REL && cert_rel_exact(p.lhs, p.rhs) && cert_rel_const(p.op, p.lhs, p.rhs);
+}
+
+fn cert_triv(goal_pid: i64, cb: excl i64[>..]&) -> i64 / { Pr, core::Core } {
+    if cert_imm(goal_pid) {
+        return cert_push(excl cb, CT_TRIV, 0, -1, -1);
+    }
+    return cert_bad(excl cb, CB_IMM);
+}
+
+// The number of rows in Pr::cache_rows()[first..first + len].
+fn cert_row_count(first: i64, len: i64) -> i64 / { Pr } {
+    var n = 0;
+    var at = first;
+    while at < first + len {
+        at += 2 + 2 * Pr::cache_rows()[at + 1];
+        n++;
+    }
+    return n;
+}
+
+// Whether prop `pid`'s rows for relation `lhs op rhs` are those HonkCert's
+// rowsOf gives for the export's statement of it: none when it weakens it.
+fn cert_rel_rows_ok(first: i64, len: i64, op: i64, lhs: i64, rhs: i64) -> bool / { Pr, core::Core } {
+    var want = 0;
+    if cert_rel_exact(lhs, rhs) {
+        want = if op == REL_EQ {
+            2
+        } else if op < 0 || op == REL_NE {
+            0
+        } else {
+            1
+        };
+    }
+    return cert_row_count(first, len) == want;
+}
+
+// Whether hypothesis `pid`'s prop_rows are rowsOf of the export's
+// statement of it (lean_prop, weak), row for row.
+fn cert_rows_match(pid: i64) -> bool / { Pr, core::Core } {
+    if pid < 0 {
+        return true;
+    }
+    let p = Pr::props()[pid];
+    if p.kind == PROP_AND {
+        return cert_rows_match(p.lhs) && cert_rows_match(p.rhs);
+    }
+    if p.kind == PROP_REL {
+        let f, l, v = prop_rows(pid);
+        return v || cert_rel_rows_ok(f, l, p.op, p.lhs, p.rhs);
+    }
+    if p.kind == PROP_NOT && p.lhs >= 0 && Pr::props()[p.lhs].kind == PROP_REL {
+        let sub = Pr::props()[p.lhs];
+        let f, l, v = prop_rows(pid);
+        return v || cert_rel_rows_ok(f, l, negate_rel_op(sub.op), sub.lhs, sub.rhs);
+    }
+    return true;
+}
+
+// Whether goal_neg_rows of relation goal `pid` are HonkCert's rows of its
+// negation as the export states it.
+fn cert_goal_rows_ok(pid: i64) -> bool / { Pr, core::Core } {
+    let g = Pr::props()[pid];
+    if g.kind != PROP_REL || !cert_rel_exact(g.lhs, g.rhs) {
+        return false;
+    }
+    let f, l = goal_neg_rows(pid);
+    return cert_rel_rows_ok(f, l, negate_rel_op(g.op), g.lhs, g.rhs);
+}
+
+// ---- Fourier-Motzkin leaves ----
+
+// The leaf omega_inconsistent (goal_pid < 0) or rel_leaf decides: the
+// first vacuous hypothesis, or the rows' contradiction.
+fn cert_leaf(hyps: const i64[:], goal_pid: i64, check: bool, cb: excl i64[>..]&) -> i64 / { Pr, core::Core } {
+    for k in 0..hyps.len {
+        let f, l, vac = prop_rows(hyps[k]);
+        if vac {
+            return cert_push(excl cb, CT_VAC, k, -1, -1);
+        }
+    }
+    var cols: i64[>..] = [];
+    var ineqs: Ineq[>..] = [];
+    var rows: i64[>..] = [];
+    var org: i64[>..] = [];
+    for k in 0..hyps.len {
+        cert_sys_atoms(hyps[k], cols);
+        let f, l, vac = prop_rows(hyps[k]);
+        cert_sys_rows(f, l, k, cols[..], ineqs, rows, org);
+    }
+    if goal_pid < 0 || check {
+        let n = cert_fm(hyps, -1, cols.len, ineqs[..], rows, org[..], excl cb);
+        if n >= 0 || goal_pid < 0 {
+            return n;
+        }
+    }
+    let g = Pr::props()[goal_pid];
+    if !Pr::lins()[g.lhs].known || !Pr::lins()[g.rhs].known {
+        return -1;
+    }
+    // w_add_goal's division-axiom columns follow these; no row mentions
+    // them, so Fourier-Motzkin passes over them.
+    cert_sys_atoms(goal_pid, cols);
+    let gf, gl = goal_neg_rows(goal_pid);
+    cert_sys_rows(gf, gl, hyps.len, cols[..], ineqs, rows, org);
+    return cert_fm(hyps, goal_pid, cols.len, ineqs[..], rows, org[..], excl cb);
+}
+
+// Runs the recording Fourier-Motzkin over the rows and, on a
+// contradiction, pushes the CT_FM node of the rows it uses.
+fn cert_fm(hyps: const i64[:], goal_pid: i64, nv: i64, ineqs: const Ineq[:], rows: i64[>..]&, org: const i64[:], cb: excl i64[>..]&) -> i64 / { Pr, core::Core } {
+    var pa: i64[>..] = [];
+    var pb: i64[>..] = [];
+    var ma: i64[>..] = [];
+    var mb: i64[>..] = [];
+    let fin, endn = cert_fm_record(nv, ineqs, rows, pa, pb, ma, mb);
+    if fin < 0 {
+        return -1;
+    }
+    let nin = ineqs.len;
+    var need: bool[>..] = [];
+    need.resize(nin + pa.len, false);
+    need[fin] = true;
+    var j = pa.len - 1;
+    while j >= 0 {
+        if need[nin + j] {
+            need[pa[j]] = true;
+            need[pb[j]] = true;
+        }
+        j--;
+    }
+    var newi: i64[>..] = [];
+    newi.resize(nin + pa.len, -1);
+    var nused = 0;
+    var nst = 0;
+    var use_goal = false;
+    var rows_ok = true;
+    for id in 0..nin {
+        if need[id] {
+            newi[id] = nused;
+            nused++;
+            let i = org[2 * id];
+            if i == hyps.len {
+                use_goal = true;
+            } else if !cert_rows_match(hyps[i]) {
+                rows_ok = false;
+            }
+        }
+    }
+    for s in 0..pa.len {
+        if need[nin + s] {
+            newi[nin + s] = nused + nst;
+            nst++;
+        }
+    }
+    if endn != 0 {
+        return cert_bad(excl cb, CB_FMEND);
+    }
+    if !rows_ok {
+        return cert_bad(excl cb, CB_ROWS);
+    }
+    if use_goal && !cert_goal_rows_ok(goal_pid) {
+        return cert_bad(excl cb, CB_GOAL);
+    }
+    let at = cb.len;
+    cb.push(CT_FM);
+    cb.push(if use_goal {
+        1
+    } else {
+        0
+    });
+    cb.push(nused);
+    cb.push(nst);
+    for id in 0..nin {
+        if need[id] {
+            cb.push(org[2 * id]);
+            cb.push(org[2 * id + 1]);
+        }
+    }
+    for s in 0..pa.len {
+        if need[nin + s] {
+            cb.push(newi[pa[s]]);
+            cb.push(newi[pb[s]]);
+            cb.push(ma[s]);
+            cb.push(mb[s]);
+        }
+    }
+    return at;
+}
+
+// ---- the search (omega_node) ----
+
+// omega_node's search, recording the proof: its node, or -1 (the arena as
+// it was) where omega_node returns false. Fuel is spent exactly as there.
+fn cert_node(hyps: const i64[:], goal_pid: i64, fuel: i64&, consistent: bool, cb: excl i64[>..]&) -> i64 / { Pr, core::Core } {
+    if goal_pid < 0 || fuel <= 0 {
+        return -1;
+    }
+    if immediate_goal_true(goal_pid) {
+        return cert_triv(goal_pid, excl cb);
+    }
+    fuel--;
+    let g = Pr::props()[goal_pid];
+    if g.kind == PROP_BOOL && g.bval {
+        return cert_triv(goal_pid, excl cb);
+    }
+    if g.kind == PROP_OR {
+        let left = Pr::props()[g.lhs];
+        let right = Pr::props()[g.rhs];
+        if (left.kind == PROP_BOOL && left.bval) || (right.kind == PROP_BOOL && right.bval) {
+            return cert_triv(goal_pid, excl cb);
+        }
+    }
+    let mark = cb.len;
+    if !consistent {
+        let split = splits(hyps);
+        if !split {
+            if g.kind == PROP_BOOL {
+                return cert_leaf(hyps, -1, false, excl cb);
+            }
+            if g.kind == PROP_REL && g.op != REL_EQ && g.op != REL_NE {
+                return cert_leaf(hyps, goal_pid, true, excl cb);
+            }
+        }
+        let inc = cert_leaf(hyps, -1, false, excl cb);
+        if inc >= 0 {
+            return inc;
+        }
+        if split {
+            let iu = cert_implied(hyps, goal_pid, excl cb);
+            if iu >= 0 {
+                return iu;
+            }
+        }
+    }
+    for i in 0..hyps.len {
+        let hp = Pr::props()[hyps[i]];
+        if hp.kind == PROP_AND && hyps.len < 32 {
+            var expanded: i64[32] = [0; 32];
+            for j in 0..hyps.len {
+                expanded[j] = hyps[j];
+            }
+            expanded[i] = hp.lhs;
+            expanded[hyps.len] = hp.rhs;
+            let c = cert_node(expanded[..hyps.len + 1], goal_pid, fuel, false, excl cb);
+            return cert_wrap(excl cb, mark, CT_HAND, i, c, -1, false);
+        }
+        var left = -1;
+        var right = -1;
+        var kind = CT_HOR;
+        if hp.kind == PROP_OR {
+            left = hp.lhs;
+            right = hp.rhs;
+        }
+        var rel = hp;
+        if hp.kind == PROP_NOT {
+            let sub = Pr::props()[hp.lhs];
+            if sub.kind == PROP_REL && sub.op == REL_EQ {
+                rel = sub;
+                rel.op = REL_NE;
+            }
+            if sub.kind == PROP_OR && hyps.len < 32 {
+                var expanded: i64[32] = [0; 32];
+                for j in 0..hyps.len {
+                    expanded[j] = hyps[j];
+                }
+                expanded[i] = prop_not(sub.lhs);
+                expanded[hyps.len] = prop_not(sub.rhs);
+                let c = cert_node(expanded[..hyps.len + 1], goal_pid, fuel, false, excl cb);
+                return cert_wrap(excl cb, mark, CT_HNOTOR, i, c, -1, false);
+            }
+        }
+        if rel.kind == PROP_REL && rel.op == REL_NE && rel_terms_known(rel) {
+            left = prop_rel(REL_LT, rel.lhs, rel.rhs);
+            right = prop_rel(REL_GT, rel.lhs, rel.rhs);
+            kind = cert_kind(cert_rel_exact(rel.lhs, rel.rhs), CT_HNE);
+        }
+        if left >= 0 && hyps.len <= 32 {
+            var h1: i64[32] = [0; 32];
+            var h2: i64[32] = [0; 32];
+            for j in 0..hyps.len {
+                if j == i {
+                    h1[j] = left;
+                    h2[j] = right;
+                } else {
+                    h1[j] = hyps[j];
+                    h2[j] = hyps[j];
+                }
+            }
+            let c1 = cert_node(h1[..hyps.len], goal_pid, fuel, false, excl cb);
+            if c1 < 0 {
+                return -1;
+            }
+            let c2 = cert_node(h2[..hyps.len], goal_pid, fuel, false, excl cb);
+            var tag = i;
+            if kind == CT_BAD {
+                tag = CB_HNE;
+            }
+            return cert_wrap(excl cb, mark, kind, tag, c1, c2, true);
+        }
+    }
+    return cert_goal(hyps, goal_pid, fuel, excl cb);
+}
+
+// omega_node past the hypothesis splits: the goal's decompositions.
+fn cert_goal(hyps: const i64[:], goal_pid: i64, fuel: i64&, cb: excl i64[>..]&) -> i64 / { Pr, core::Core } {
+    let mark = cb.len;
+    let g = Pr::props()[goal_pid];
+    if g.kind == PROP_BOOL {
+        return if g.bval {
+            cert_triv(goal_pid, excl cb)
+        } else {
+            -1
+        };
+    }
+    if g.kind == PROP_AND {
+        let c1 = cert_node(hyps, g.lhs, fuel, true, excl cb);
+        if c1 < 0 {
+            return -1;
+        }
+        let c2 = cert_node(hyps, g.rhs, fuel, true, excl cb);
+        return cert_wrap(excl cb, mark, CT_GAND, 0, c1, c2, true);
+    }
+    if g.kind == PROP_OR {
+        let c1 = cert_node(hyps, g.lhs, fuel, true, excl cb);
+        if c1 >= 0 {
+            return cert_push(excl cb, CT_GORL, 0, c1, -1);
+        }
+        let c2 = cert_node(hyps, g.rhs, fuel, true, excl cb);
+        if c2 >= 0 {
+            return cert_push(excl cb, CT_GORR, 0, c2, -1);
+        }
+    }
+    if g.kind == PROP_NOT {
+        let sub = Pr::props()[g.lhs];
+        if sub.kind == PROP_NOT {
+            let c = cert_node(hyps, sub.lhs, fuel, true, excl cb);
+            return cert_wrap(excl cb, mark, CT_GNOTNOT, 0, c, -1, false);
+        }
+        if sub.kind == PROP_AND {
+            let c = cert_node(hyps, prop_or(prop_not(sub.lhs), prop_not(sub.rhs)), fuel, true, excl cb);
+            return cert_wrap(excl cb, mark, CT_GNOTAND, 0, c, -1, false);
+        }
+        if sub.kind == PROP_OR {
+            let c = cert_node(hyps, prop_and(prop_not(sub.lhs), prop_not(sub.rhs)), fuel, true, excl cb);
+            return cert_wrap(excl cb, mark, CT_GNOTOR, 0, c, -1, false);
+        }
+        if sub.kind == PROP_BOOL {
+            if !sub.bval {
+                return cert_triv(goal_pid, excl cb);
+            }
+            let c = cert_node(hyps, prop_bool(false), fuel, true, excl cb);
+            return cert_wrap(excl cb, mark, CT_GNOTTT, 0, c, -1, false);
+        }
+        if sub.kind == PROP_REL {
+            let neg_op = negate_rel_op(sub.op);
+            if neg_op >= 0 {
+                let c = cert_node(hyps, prop_rel(neg_op, sub.lhs, sub.rhs), fuel, true, excl cb);
+                let kind = cert_kind(cert_rel_exact(sub.lhs, sub.rhs), CT_GNOTREL);
+                return cert_wrap(excl cb, mark, kind, CB_GOAL, c, -1, false);
+            }
+        }
+        return -1;
+    }
+    if g.kind == PROP_REL {
+        let l = Pr::lins()[g.lhs];
+        let r = Pr::lins()[g.rhs];
+        if !l.known || !r.known {
+            return -1;
+        }
+        let exact = cert_rel_exact(g.lhs, g.rhs);
+        if g.op == REL_EQ {
+            if lin_eq(g.lhs, g.rhs) {
+                return cert_triv(goal_pid, excl cb);
+            }
+            let c1 = cert_node(hyps, prop_rel(REL_LE, g.lhs, g.rhs), fuel, true, excl cb);
+            if c1 < 0 {
+                return -1;
+            }
+            let c2 = cert_node(hyps, prop_rel(REL_GE, g.lhs, g.rhs), fuel, true, excl cb);
+            return cert_wrap(excl cb, mark, cert_kind(exact, CT_GEQ), CB_GOAL, c1, c2, true);
+        }
+        if g.op == REL_NE {
+            let c1 = cert_node(hyps, prop_rel(REL_LT, g.lhs, g.rhs), fuel, true, excl cb);
+            if c1 >= 0 {
+                return cert_push(excl cb, cert_kind(exact, CT_GNELT), CB_GOAL, c1, -1);
+            }
+            let c2 = cert_node(hyps, prop_rel(REL_GT, g.lhs, g.rhs), fuel, true, excl cb);
+            if c2 >= 0 {
+                return cert_push(excl cb, cert_kind(exact, CT_GNEGT), CB_GOAL, c2, -1);
+            }
+        }
+        return cert_leaf(hyps, goal_pid, false, excl cb);
+    }
+    return -1;
+}
+
+// implied_unsplit, recording its proof.
+fn cert_implied(hyps: const i64[:], goal_pid: i64, cb: excl i64[>..]&) -> i64 / { Pr, core::Core } {
+    if goal_pid < 0 {
+        return -1;
+    }
+    let mark = cb.len;
+    let g = Pr::props()[goal_pid];
+    if g.kind == PROP_BOOL {
+        return if g.bval {
+            cert_triv(goal_pid, excl cb)
+        } else {
+            -1
+        };
+    }
+    if g.kind == PROP_AND {
+        let c1 = cert_implied(hyps, g.lhs, excl cb);
+        if c1 < 0 {
+            return -1;
+        }
+        let c2 = cert_implied(hyps, g.rhs, excl cb);
+        return cert_wrap(excl cb, mark, CT_GAND, 0, c1, c2, true);
+    }
+    if g.kind == PROP_NOT {
+        let sub = Pr::props()[g.lhs];
+        if sub.kind != PROP_REL || sub.op == REL_EQ {
+            return -1;
+        }
+        let neg_op = negate_rel_op(sub.op);
+        if neg_op < 0 {
+            return -1;
+        }
+        let c = cert_implied(hyps, prop_rel(neg_op, sub.lhs, sub.rhs), excl cb);
+        let kind = cert_kind(cert_rel_exact(sub.lhs, sub.rhs), CT_GNOTREL);
+        return cert_wrap(excl cb, mark, kind, CB_GOAL, c, -1, false);
+    }
+    if g.kind != PROP_REL || g.lhs < 0 || g.rhs < 0 || g.op == REL_NE {
+        return -1;
+    }
+    if !Pr::lins()[g.lhs].known || !Pr::lins()[g.rhs].known {
+        return -1;
+    }
+    if g.op == REL_EQ {
+        let c1 = cert_implied(hyps, prop_rel(REL_LE, g.lhs, g.rhs), excl cb);
+        if c1 < 0 {
+            return -1;
+        }
+        let c2 = cert_implied(hyps, prop_rel(REL_GE, g.lhs, g.rhs), excl cb);
+        let kind = cert_kind(cert_rel_exact(g.lhs, g.rhs), CT_GEQ);
+        return cert_wrap(excl cb, mark, kind, CB_GOAL, c1, c2, true);
+    }
+    return cert_leaf(hyps, goal_pid, false, excl cb);
+}
+
+// ---- the root (omega_prove) ----
+
+// arithmetic_hyps, also recording each derived fact in `facts`.
+fn cert_arith(hyps: const i64[:], goal: i64, out: i64[>..]&, facts: i64[>..]&) -> bool / { Pr, core::Core } {
+    var atoms = atoms_begin();
+    collect_props_atoms(hyps, atoms);
+    collect_props_atoms([goal][..], atoms);
+    instantiate_div_axioms(atoms);
+    var derived = false;
+    for i in 0..atoms.len {
+        let a = Pr::atoms()[atoms[i]];
+        if (a.kind == ATOM_DIV && a.arg2 > 0) || a.kind == ATOM_QUOT || is_length_atom(atoms[i]) {
+            derived = true;
+        }
+    }
+    if !derived {
+        return false;
+    }
+    for i in 0..hyps.len {
+        out.push(hyps[i]);
+    }
+    for i in 0..atoms.len {
+        let a = Pr::atoms()[atoms[i]];
+        if a.kind == ATOM_DIV && a.arg2 > 0 {
+            out.push(div_semantics(atoms[i]));
+            facts.push(FK_DIV);
+            facts.push(atoms[i]);
+            facts.push(find_div_mod_atom(ATOM_MOD, a.base, a.arg2));
+        } else if a.kind == ATOM_QUOT {
+            out.push(quot_semantics(atoms[i]));
+            facts.push(FK_QUOT);
+            facts.push(atoms[i]);
+            facts.push(-1);
+        } else if is_length_atom(atoms[i]) {
+            out.push(prop_rel(REL_GE, lin_atom(atoms[i]), lin_const(0)));
+            facts.push(FK_LEN);
+            facts.push(atoms[i]);
+            facts.push(-1);
+        }
+    }
+    return true;
+}
+
+// The certificate of omega_prove(hyps, goal_pid): the root node, or -1
+// when the replay does not prove it. `facts` gets the facts the root adds.
+fn cert_prove(hyps: const i64[:], goal_pid: i64, facts: i64[>..]&, cb: excl i64[>..]&) -> i64 / { Pr, core::Core } {
+    if goal_pid < 0 {
+        return -1;
+    }
+    if immediate_goal_true(goal_pid) {
+        return cert_triv(goal_pid, excl cb);
+    }
+    let goal = Pr::props()[goal_pid];
+    if goal.kind == PROP_BOOL && goal.bval {
+        return cert_triv(goal_pid, excl cb);
+    }
+    var local: i64[>..] = [];
+    let derived = cert_arith(hyps, goal_pid, local, facts);
+    var fuel = 256;
+    if !derived {
+        return cert_node(hyps, goal_pid, fuel, false, excl cb);
+    }
+    return cert_node(local[..], goal_pid, fuel, false, excl cb);
+}
+
+// The first CT_BAD node under node n: its reason, or 0.
+fn cert_bad_reason(cb: const i64[:], n: i64) -> i64 {
+    let k = cb[n];
+    if k == CT_BAD {
+        return cb[n + 1];
+    }
+    if k == CT_TRIV || k == CT_VAC || k == CT_FM {
+        return 0;
+    }
+    let r = cert_bad_reason(cb, cb[n + 2]);
+    if r != 0 || cb[n + 3] < 0 {
+        return r;
+    }
+    return cert_bad_reason(cb, cb[n + 3]);
+}

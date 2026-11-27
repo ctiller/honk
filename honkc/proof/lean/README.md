@@ -64,6 +64,26 @@ Mutations it catches: exporting `<` as `≤` (Lean still accepts every
 theorem of `loop_invariant_range_ok`; the twin's witness disagrees), and a
 leaf bound one off (Lean rejects the theorem, and coverage fails).
 
+## honkc's own proofs
+
+Each held VC also gets `theorem ob<o>_<v>_cert`: under the VC's
+hypotheses, the prover's goal, proved by a certificate of honkc's own
+`omega_prove` search ([`proof_omega_cert.honk`](../proof_omega_cert.honk),
+[`proof_cert_lean.honk`](../proof_cert_lean.honk)) rather than by Lean's
+`omega`. The certificate records the search's case splits and goal steps,
+and at each leaf the Fourier-Motzkin rows its contradiction uses: which
+hypothesis row each input is, and each derived row's two parents and
+multipliers, with honkc's gcd tightening. [`HonkCert.lean`](HonkCert.lean)
+is the checker and its soundness proof (Lean core only). honkc writes its
+text into the header of each file that has a `_cert` theorem
+([`certheader.py`](certheader.py) regenerates
+`honkc/proof/proof_cert_header.honk` from it; `--check` is run by
+`gate.sh`), so each file still checks with a bare `lean`. A `_cert` proof is
+`HonkCert.sound` applied to the closed certificate, checked by
+`decide +kernel`; the hypotheses and goal are definitionally the AST's
+meaning, so no tactic searches. [`certtest/`](certtest/README.md) holds
+hand-written cases and wrong certificates Lean must reject.
+
 ## Commands
 
 ```bash
@@ -92,5 +112,9 @@ compiler work rather than a contract defect:
 * honki recordings at positions honkc reports differently, such as a call's
   `requires` under `by` (honki: the call; honkc: the `by`).
 
-Not yet built: honkc's own proof terms (certificates from its omega), and
-a check of the export by a self-hosted kernel checker.
+* a held VC without a `_cert` theorem (below): `certificate: <reason>`,
+  where the certificate would use a fact the export does not state (a
+  quotient by a variable) or a step HonkCert does not take.
+
+Not yet built: a `_cert` theorem tied to the source's P rather than the
+prover's goal, and a check of the export by a self-hosted kernel checker.
