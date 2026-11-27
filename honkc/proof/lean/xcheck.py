@@ -374,7 +374,7 @@ def check_export(case, path, tag, admit, args, rng):
     for gid, (what, ok) in covered.items():
         if not ok:
             case.note("FAIL", f"{tag}: no VC covers the state honki reached: {what}")
-    case.count("theorems", sum(1 for v in vcs.values() if v["held"]))
+    case.count("theorems", len(re.findall(r"^theorem ob", export, re.M)))
 
 
 def main():

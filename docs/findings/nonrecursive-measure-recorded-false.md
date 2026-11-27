@@ -9,7 +9,7 @@ records "a function's measure `>= 0` where it is entered" at its
 only when every obligation a run records holds. `honki/run/call.honk`
 follows the table: `honki run --obs-out t.txt
 tests/proofs/total_nonrecursive_decreases_ok.honk` writes
-`ob decreases 9:5 entry f n=-8`. The run goes on (the hole is taken only
+`ob decreases 9:5 entry f n=-8 @m=-8`. The run goes on (the hole is taken only
 within a cycle), but the obligation is recorded false. By 05.2's
 definition, then, `half` does not meet its contracts, although the case and
 §7.8 say it does.

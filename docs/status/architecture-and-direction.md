@@ -11,9 +11,9 @@ Both commands completed in the Linux bootstrap run.
   `honkc obligations -o x.lean` states each proven obligation's VCs over
   its source expression; `honkc/proof/lean/gate.sh` checks them with
   `lean` and cross-checks them against `honki` (`honkc/proof/lean/README.md`).
-  Last run, over the 266 `ok` cases of `tests/proofs/`: 340 proven
-  obligations, 424 theorems Lean accepts, 260 of them tied to the source
-  and agreeing with honki on 1317 recorded valuations; no failures, 177
+  Last run, over the 266 `ok` cases of `tests/proofs/`: 348 proven
+  obligations, whose 362 theorems Lean accepts, 260 of them tied to the
+  source; 1317 recorded valuations agree with honki; no failures, 177
   listed gaps. The theorems are proved by Lean's `omega`, not by honkc's
   own proofs.
 * **Kernel**: `crates/lean-kernel/src/lib.rs` defines only universe levels.
