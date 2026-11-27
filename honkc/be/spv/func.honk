@@ -1,5 +1,12 @@
-// A function's SPIR-V (demand/be_spv.honk): its prologue and variables,
-// the dispatch loop over its blocks, each block's instructions, and calls.
+// The module's one function (demand/be_spv.honk): the entry point `main`
+// is a loop around an OpSwitch whose cases are the blocks of every
+// reached IR function and the continuation after each call. A call
+// stores its arguments in the callee's entry parameters and its
+// continuation's case in the callee's return variable, then goes to the
+// callee's entry; a return stores its values in its signature's result
+// variables and goes to the case its return variable holds. Nothing is
+// a SPIR-V call (a Vulkan compiler inlines every call, which multiplies
+// code by its call sites), so the module grows with the program alone.
 namespace spv;
 import demand.be_spv;
 import demand.be_ir;
@@ -8,95 +15,175 @@ import be.ir.ir;
 import .bin;
 import .gen;
 import .ops;
+import .ops2;
 import .mem;
 import .intr;
-import .ops2;
 
-// Emits IR function f (it has a body) as SPIR-V function g.fid[f].
-fn emit_func(g: W&, f: i64) / { ir::Ir } {
-    let fr = ir::Ir::funcs()[f];
-    g.f = f;
-    g.ret = ret_type(g, fr.sig);
-    let ft = fn_type_of(g, fr.sig);
-    put(g.code, OP_FUNCTION, [g.ret, g.fid[f], 0, ft]);
-    let ps = ir::Ir::sigs()[fr.sig].params;
-    var pids: i64[>..] = [];
-    for k in 0..ps.n {
-        let id = new_id(g);
-        put(g.code, OP_FUNCTION_PARAMETER, [rep(g, ir::Ir::tys()[ps.first + k]), id]);
-        pids.push(id);
-    }
-    let entry = new_id(g);
-    label(g, entry);
-    classify(g, f);
+// The entry point: entry(args), its results to ctl.
+fn emit_run(g: W&, entry: i64, args: const u64[:]) / { ir::Ir } {
+    let nv = ir::Ir::values().len;
+    g.vssa.resize(nv, 0);
+    g.vvar.resize(nv, 0);
+    g.vseg.resize(nv, -1);
+    g.bcase.resize(ir::Ir::blocks().len, -1);
+    g.blabel.resize(ir::Ir::blocks().len, 0);
+    g.ccase.resize(ir::Ir::insts().len, -1);
+    g.clabel.resize(ir::Ir::insts().len, 0);
+    g.retvar.resize(ir::Ir::funcs().len, 0);
     g.st = new_id(g);
-    put(g.code, OP_VARIABLE, [ptr(g, SC_FUNCTION, g.t_u32), g.st, SC_FUNCTION]);
-    // The blocks' cases, in layout order (the entry's is 0).
-    reset(g.blabel, fr.nblocks);
-    reset(g.bcase, fr.nblocks);
-    for k in 0..fr.layout.n {
-        let b = ir::at(fr.layout, k) - fr.bbase;
-        g.blabel[b] = new_id(g);
-        g.bcase[b] = k;
+    put(g.vars_code, OP_VARIABLE, [ptr(g, SC_FUNCTION, g.t_u32), g.st, SC_FUNCTION]);
+    g.exit_case = g.ncase;
+    g.ncase += 1;
+    let exit_label = new_id(g);
+    for f in 0..ir::Ir::funcs().len {
+        if g.fid[f] >= 0 {
+            classify(g, f);
+            sig_res(g, ir::Ir::funcs()[f].sig);
+            g.retvar[f] = new_id(g);
+            put(g.vars_code, OP_VARIABLE, [ptr(g, SC_FUNCTION, g.t_u32), g.retvar[f], SC_FUNCTION]);
+        }
     }
+    // Every signature a call or call_indirect reaches has its result
+    // variables before they are put.
+    for i in 0..ir::Ir::insts().len {
+        if g.ccase[i] >= 0 && ir::Ir::insts()[i].op == ir::Op.CallIndirect {
+            sig_res(g, ir::Ir::sigrefs()[ir::Ir::insts()[i].ref]);
+        }
+    }
+    let es = ir::Ir::funcs()[entry].sig;
+    let res = sig_res(g, es);
+    let main = new_id(g);
+    put(g.code, OP_FUNCTION, [g.t_void, main, 0, fn_type(g, g.t_void, [])]);
+    label(g, new_id(g));
+    g.code.append(g.vars_code);
+    // entry(args), returning to the exit case.
+    let fr = ir::Ir::funcs()[entry];
     let b0 = ir::at(fr.layout, 0);
-    let bp = ir::Ir::blocks()[b0].params;
-    for k in 0..bp.n {
-        def(g, ir::at(bp, k), pids[k]);
+    let ps = ir::Ir::blocks()[b0].params;
+    for k in 0..ps.n {
+        let p = ir::at(ps, k);
+        def(g, p, arg_const(g, ir::ty_of(p), if k < args.len {
+            args[k]
+        } else {
+            0
+        }));
     }
-    let last = ir::Ir::blocks()[b0].last;
-    let lop = ir::Ir::insts()[last].op;
-    if fr.layout.n == 1 && (lop == ir::Op.Return || lop == ir::Op.ReturnCall || lop == ir::Op.Trap) {
-        // One block: no loop.
-        emit_block(g, b0);
-    } else {
-        ins0(g, OP_STORE, [g.st, k32(g, 0)]);
-        let hdr = new_id(g);
-        let disp = new_id(g);
-        let go = new_id(g);
-        let cont = new_id(g);
-        let lm = new_id(g);
-        g.sm = new_id(g);
-        branch(g, hdr);
-        label(g, hdr);
-        ins0(g, OP_LOOP_MERGE, [lm, cont, 0]);
-        branch(g, disp);
-        label(g, disp);
-        let u = ins(g, OP_LOAD, g.t_u32, [g.unw]);
-        let bad = ins(g, OP_I_NOT_EQUAL, g.t_bool, [u, k32(g, 0)]);
-        let out = new_id(g);
-        ins0(g, OP_SELECTION_MERGE, [go, 0]);
-        ins0(g, OP_BRANCH_CONDITIONAL, [bad, out, go]);
-        label(g, out);
-        bail(g);
-        label(g, go);
-        let s = ins(g, OP_LOAD, g.t_u32, [g.st]);
-        var sw: i64[>..] = [s, g.sm];
-        for k in 0..fr.layout.n {
-            sw.push(k);
-            sw.push(g.blabel[ir::at(fr.layout, k) - fr.bbase]);
-        }
-        ins0(g, OP_SELECTION_MERGE, [g.sm, 0]);
-        ins0(g, OP_SWITCH, sw);
-        for k in 0..fr.layout.n {
-            let b = ir::at(fr.layout, k);
-            label(g, g.blabel[b - fr.bbase]);
-            emit_block(g, b);
-        }
-        label(g, g.sm);
-        branch(g, cont);
-        label(g, cont);
-        branch(g, hdr);
-        label(g, lm);
-        ins0(g, OP_UNREACHABLE, []);
+    ins0(g, OP_STORE, [g.retvar[entry], k32(g, g.exit_case)]);
+    ins0(g, OP_STORE, [g.st, k32(g, g.bcase[b0])]);
+    let hdr = new_id(g);
+    let disp = new_id(g);
+    let go = new_id(g);
+    g.sm = new_id(g);
+    let sm = g.sm;
+    g.cont = new_id(g);
+    g.lm = new_id(g);
+    branch(g, hdr);
+    label(g, hdr);
+    ins0(g, OP_LOOP_MERGE, [g.lm, g.cont, 0]);
+    branch(g, disp);
+    // The flag set (a trap, an exit): the loop ends.
+    label(g, disp);
+    let u = ins(g, OP_LOAD, g.t_u32, [g.unw]);
+    let bad = ins(g, OP_I_NOT_EQUAL, g.t_bool, [u, k32(g, 0)]);
+    ins0(g, OP_SELECTION_MERGE, [go, 0]);
+    ins0(g, OP_BRANCH_CONDITIONAL, [bad, g.lm, go]);
+    label(g, go);
+    let s = ins(g, OP_LOAD, g.t_u32, [g.st]);
+    if g.fuel > 0 {
+        let steps = ctl_load(g, k32(g, CTL_STEPS));
+        ctl_store(g, CTL_STEPS, ins(g, OP_I_ADD, g.t_u32, [steps, k32(g, 1)]));
+        let out = ins(g, OP_U_GREATER_THAN_EQUAL, g.t_bool, [steps, k32(g, g.fuel)]);
+        let t = new_id(g);
+        let k = new_id(g);
+        ins0(g, OP_SELECTION_MERGE, [k, 0]);
+        ins0(g, OP_BRANCH_CONDITIONAL, [out, t, k]);
+        label(g, t);
+        ctl_store(g, CTL_FUEL_CASE, s);
+        trap_now(g, ir::RUN_FUEL);
+        branch(g, g.lm);
+        label(g, k);
     }
+    var sw: i64[>..] = [s, sm, g.exit_case, exit_label];
+    for f in 0..ir::Ir::funcs().len {
+        if g.fid[f] < 0 {
+            continue;
+        }
+        let r = ir::Ir::funcs()[f];
+        for k in 0..r.layout.n {
+            let b = ir::at(r.layout, k);
+            sw.push(g.bcase[b]);
+            sw.push(g.blabel[b]);
+            var i = ir::Ir::blocks()[b].first;
+            while i >= 0 {
+                if g.ccase[i] >= 0 {
+                    sw.push(g.ccase[i]);
+                    sw.push(g.clabel[i]);
+                }
+                i = ir::Ir::insts()[i].next;
+            }
+        }
+    }
+    ins0(g, OP_SELECTION_MERGE, [sm, 0]);
+    ins0(g, OP_SWITCH, sw);
+    // The exit case: the entry's results to ctl, and the loop ends.
+    label(g, exit_label);
+    ctl_store(g, CTL_END, k32(g, END_RETURNED));
+    let rs = ir::Ir::sigs()[es].results;
+    for k in 0..rs.n {
+        let t = ir::Ir::tys()[rs.first + k];
+        var x = ins(g, OP_LOAD, rep(g, t), [g.resvars[res + k]]);
+        if t == be::Ty.F32 {
+            x = ins(g, OP_BITCAST, g.t_u32, [x]);
+        } else if t == be::Ty.F64 {
+            x = ins(g, OP_BITCAST, g.t_u64, [x]);
+        }
+        if t == be::Ty.I64 || t == be::Ty.F64 {
+            ctl_store(g, CTL_RESULTS + 2 * k, lo32(g, x));
+            ctl_store(g, CTL_RESULTS + 2 * k + 1, hi32(g, x));
+        } else {
+            ctl_store(g, CTL_RESULTS + 2 * k, x);
+        }
+    }
+    // (The flag ends the loop at its head: a branch from a switch case to
+    // the loop's merge would leave the switch alone in some readers.)
+    ins0(g, OP_STORE, [g.unw, k32(g, 1)]);
+    bail(g);
+    for f in 0..ir::Ir::funcs().len {
+        if g.fid[f] < 0 || failed(g) {
+            continue;
+        }
+        g.f = f;
+        let r = ir::Ir::funcs()[f];
+        for k in 0..r.layout.n {
+            emit_block(g, ir::at(r.layout, k));
+        }
+    }
+    label(g, sm);
+    branch(g, g.cont);
+    label(g, g.cont);
+    branch(g, hdr);
+    label(g, g.lm);
+    ins0(g, OP_RETURN, []);
     put(g.code, OP_FUNCTION_END, []);
+    var ep: i64[>..] = [MODEL_GL_COMPUTE, main];
+    put_str(ep, "main");
+    put(g.head, OP_ENTRY_POINT, ep);
+    put(g.head, OP_EXECUTION_MODE, [main, EXEC_LOCAL_SIZE, 1, 1, 1]);
+}
+
+// The constant of IR type t with bits b.
+fn arg_const(g: W&, t: be::Ty, b: u64) -> i64 {
+    if t == be::Ty.F32 {
+        return fkonst(g, g.t_f32, (b & 0xffff_ffff) as! i64);
+    }
+    if t == be::Ty.F64 {
+        return fkonst(g, g.t_f64, b as! i64);
+    }
+    return kint(g, t, b as! i64);
 }
 
 fn emit_block(g: W&, b: i64) / { ir::Ir } {
-    for k in 0..g.vssa.len {
-        g.vssa[k] = 0;
-    }
+    label(g, g.blabel[b]);
     var i = ir::Ir::blocks()[b].first;
     while i >= 0 && !failed(g) {
         emit_inst(g, i);
@@ -113,7 +200,7 @@ fn emit_inst(g: W&, i: i64) / { ir::Ir } {
     match n.op {
         Jump => {
             take(g, n.calls.first);
-            branch(g, g.sm);
+            bail(g);
         },
         Brif => {
             term_brif(g, i);
@@ -122,16 +209,17 @@ fn emit_inst(g: W&, i: i64) / { ir::Ir } {
             term_br_table(g, i);
         },
         Return => {
-            term_return(g, i, 0);
+            term_return(g, i);
         },
         ReturnCall => {
-            let r = emit_call(g, i, n.ref, 0);
-            let s = ir::Ir::funcs()[n.ref].sig;
-            let nr = ir::Ir::sigs()[s].results.n;
-            if nr == 0 {
-                ins0(g, OP_RETURN, []);
+            emit_call(g, i);
+            if g.ccase[i] >= 0 {
+                // The callee's results are in its (our) signature's result
+                // variables already: return to our caller.
+                ins0(g, OP_STORE, [g.st, ins(g, OP_LOAD, g.t_u32, [g.retvar[g.f]])]);
+                bail(g);
             } else {
-                ins0(g, OP_RETURN_VALUE, [r]);
+                term_return_values(g, i);
             }
         },
         Trap => {
@@ -147,8 +235,7 @@ fn emit_inst(g: W&, i: i64) / { ir::Ir } {
             bail_if(g, nonzero(g, ir::ty_of(c), val(g, c)), n.imm);
         },
         Call => {
-            let r = emit_call(g, i, n.ref, 0);
-            call_results(g, i, ir::Ir::funcs()[n.ref].sig, r);
+            emit_call(g, i);
         },
         CallIndirect => {
             emit_call_indirect(g, i);
@@ -174,65 +261,78 @@ fn emit_inst(g: W&, i: i64) / { ir::Ir } {
     }
 }
 
+// A ReturnCall of an intrinsic: its results returned.
+fn term_return_values(g: W&, i: i64) / { ir::Ir } {
+    let s = ir::Ir::funcs()[g.f].sig;
+    let first = sig_res(g, s);
+    let rs = ir::Ir::sigs()[s].results;
+    for k in 0..rs.n {
+        ins0(g, OP_STORE, [g.resvars[first + k], val(g, ir::res(i, k))]);
+    }
+    ins0(g, OP_STORE, [g.st, ins(g, OP_LOAD, g.t_u32, [g.retvar[g.f]])]);
+    bail(g);
+}
+
 // A function's address: outside the heap, as the interpreter's.
 fn func_addr(f: i64) -> i64 {
     return ir::FUNC_BASE + 16 * f;
 }
 
-// The results of call instruction i (of signature s) from r.
-fn call_results(g: W&, i: i64, s: i64, r: i64) / { ir::Ir } {
-    let rs = ir::Ir::sigs()[s].results;
-    if rs.n == 1 {
-        def(g, ir::res(i, 0), r);
-    } else {
-        for k in 0..rs.n {
-            def(g, ir::res(i, k), ins(g, OP_COMPOSITE_EXTRACT, rep(g, ir::Ir::tys()[rs.first + k]), [r, k]));
-        }
+// Goes to function h with xs as its entry block's parameters, returning
+// to case back.
+fn enter(g: W&, h: i64, xs: const i64[:], back: i64) / { ir::Ir } {
+    let b0 = ir::at(ir::Ir::funcs()[h].layout, 0);
+    let ps = ir::Ir::blocks()[b0].params;
+    for k in 0..ps.n {
+        def(g, ir::at(ps, k), xs[k]);
     }
+    ins0(g, OP_STORE, [g.retvar[h], k32(g, back)]);
+    ins0(g, OP_STORE, [g.st, k32(g, g.bcase[b0])]);
 }
 
-// Calls function f with instruction i's operands from `from`: the call's
-// result id (0 if none). A runtime function goes to its body or is
-// emitted in place (intr.honk).
-fn emit_call(g: W&, i: i64, f: i64, from: i64) -> i64 / { ir::Ir } {
+// A call of function n.ref (Call, ReturnCall): to its body (a case
+// split: the results are read in the continuation), or emitted in place
+// (intr.honk).
+fn emit_call(g: W&, i: i64) / { ir::Ir } {
     let n = ir::Ir::insts()[i];
+    let f = n.ref;
     var xs: i64[>..] = [];
-    for j in from..n.args.n {
+    for j in 0..n.args.n {
         xs.push(val(g, ir::arg(i, j)));
     }
     let to = g.callee[f];
     if to < 0 {
-        return intrinsic(g, f, xs);
+        let r = intrinsic(g, f, xs);
+        if n.results.n > 0 {
+            def(g, ir::res(i, 0), r);
+        }
+        return;
     }
     let s = ir::Ir::funcs()[f].sig;
     let s2 = ir::Ir::funcs()[to].sig;
-    var ws: i64[>..] = [g.fid[to]];
-    if s2 == s {
-        ws.append(xs);
-        let r = ins(g, OP_FUNCTION_CALL, ret_type(g, s), ws);
-        check_unwind(g);
-        return r;
-    }
-    // A runtime body whose signature differs from the declaration's (be/lower
-    // declares one from its first call's operands): ints converted as C
-    // converts them.
     let pd = ir::Ir::sigs()[s].params;
     let pb = ir::Ir::sigs()[s2].params;
     let rd = ir::Ir::sigs()[s].results;
     let rb = ir::Ir::sigs()[s2].results;
-    if pd.n != pb.n || rd.n > rb.n || rd.n > 1 {
+    if s2 != s && (pd.n != pb.n || rd.n > rb.n || rd.n > 1) {
         unsupported(g, f"spv: the runtime function {ir::name_of(ir::Ir::funcs()[f].name)} of another signature");
-        return 0;
+        return;
     }
+    // A runtime body whose signature differs from the declaration's
+    // (be/lower declares one from its first call's operands): ints
+    // converted as C converts them.
+    var ys: i64[>..] = [];
     for k in 0..pd.n {
-        ws.push(coerce(g, xs[k], ir::Ir::tys()[pd.first + k], ir::Ir::tys()[pb.first + k]));
+        ys.push(coerce(g, xs[k], ir::Ir::tys()[pd.first + k], ir::Ir::tys()[pb.first + k]));
     }
-    let r = ins(g, OP_FUNCTION_CALL, ret_type(g, s2), ws);
-    check_unwind(g);
-    if rd.n == 0 {
-        return 0;
+    enter(g, to, ys, g.ccase[i]);
+    bail(g);
+    label(g, g.clabel[i]);
+    let first = sig_res(g, s2);
+    for k in 0..rd.n {
+        let x = ins(g, OP_LOAD, rep(g, ir::Ir::tys()[rb.first + k]), [g.resvars[first + k]]);
+        def(g, ir::res(i, k), coerce(g, x, ir::Ir::tys()[rb.first + k], ir::Ir::tys()[rd.first + k]));
     }
-    return coerce(g, r, ir::Ir::tys()[rb.first], ir::Ir::tys()[rd.first]);
 }
 
 // x of IR type from as type to: an int sign-extended or cut.
@@ -256,7 +356,6 @@ fn coerce(g: W&, x: i64, from: be::Ty, to: be::Ty) -> i64 {
 fn emit_call_indirect(g: W&, i: i64) / { ir::Ir } {
     let n = ir::Ir::insts()[i];
     let s = ir::Ir::sigrefs()[n.ref];
-    let ret = ret_type(g, s);
     let callee = val(g, ir::arg(i, 0));
     var xs: i64[>..] = [];
     for j in 1..n.args.n {
@@ -284,28 +383,20 @@ fn emit_call_indirect(g: W&, i: i64) / { ir::Ir } {
     }
     ins0(g, OP_SELECTION_MERGE, [j, 0]);
     ins0(g, OP_SWITCH, sw);
-    var phi: i64[>..] = [];
     for k2 in 0..fs.len {
         label(g, labels[k2]);
-        var ws: i64[>..] = [g.fid[fs[k2]]];
-        ws.append(xs);
-        let r = ins(g, OP_FUNCTION_CALL, ret, ws);
-        phi.push(r);
-        phi.push(labels[k2]);
+        enter(g, fs[k2], xs, g.ccase[i]);
         branch(g, j);
     }
     label(g, d);
     trap_now(g, ir::RUN_BAD_CALL);
-    bail(g);
+    branch(g, j);
     label(g, j);
-    var r = 0;
-    if ret != g.t_void {
-        r = if fs.len == 0 {
-            undef(g, ret)
-        } else {
-            ins(g, OP_PHI, ret, phi)
-        };
+    bail(g);
+    label(g, g.clabel[i]);
+    let first = sig_res(g, s);
+    let rs = ir::Ir::sigs()[s].results;
+    for k3 in 0..rs.n {
+        def(g, ir::res(i, k3), ins(g, OP_LOAD, rep(g, ir::Ir::tys()[rs.first + k3]), [g.resvars[first + k3]]));
     }
-    check_unwind(g);
-    call_results(g, i, s, r);
 }

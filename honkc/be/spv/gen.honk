@@ -100,38 +100,6 @@ fn nonzero(g: W&, t: be::Ty, x: i64) -> i64 {
     return ins(g, OP_I_NOT_EQUAL, g.t_bool, [x, kint(g, t, 0)]);
 }
 
-fn ret_type(g: W&, s: i64) -> i64 / { ir::Ir } {
-    while g.sig_ret.len < ir::Ir::sigs().len {
-        g.sig_ret.push(0);
-    }
-    if g.sig_ret[s] != 0 {
-        return g.sig_ret[s];
-    }
-    let r = ir::Ir::sigs()[s].results;
-    var t = g.t_void;
-    if r.n == 1 {
-        t = rep(g, ir::Ir::tys()[r.first]);
-    } else if r.n > 1 {
-        var ms: i64[>..] = [];
-        for k in 0..r.n {
-            ms.push(rep(g, ir::Ir::tys()[r.first + k]));
-        }
-        t = struct_type(g, ms);
-    }
-    g.sig_ret[s] = t;
-    return t;
-}
-
-fn fn_type_of(g: W&, s: i64) -> i64 / { ir::Ir } {
-    let ret = ret_type(g, s);
-    let p = ir::Ir::sigs()[s].params;
-    var ps: i64[>..] = [];
-    for k in 0..p.n {
-        ps.push(rep(g, ir::Ir::tys()[p.first + k]));
-    }
-    return fn_type(g, ret, ps);
-}
-
 // --- the buffers ---------------------------------------------------------
 
 fn sb_ptr(g: W&, buf: i64, idx: i64) -> i64 {
@@ -158,18 +126,15 @@ fn trap_now(g: W&, code: i64) {
     end_run(g, END_TRAPPED, CTL_TRAP, k32(g, code));
 }
 
-// --- leaving the function ------------------------------------------------
+// --- leaving a case ----------------------------------------------------------
 
-// Returns with an undefined result (the run is unwinding).
+// Leaves the case for the dispatch loop's next round (its continue
+// target): the case `st` holds, or the run's end when the flag is set.
 fn bail(g: W&) {
-    if g.ret == g.t_void {
-        ins0(g, OP_RETURN, []);
-    } else {
-        ins0(g, OP_RETURN_VALUE, [undef(g, g.ret)]);
-    }
+    branch(g, g.sm);
 }
 
-// If cond (a bool): the code `then` emits (none: -1), then return; else
+// If cond (a bool): trap with code (none: -1) and leave the case; else
 // go on. The block after is current.
 fn bail_if(g: W&, cond: i64, code: i64) {
     let t = new_id(g);
@@ -184,95 +149,102 @@ fn bail_if(g: W&, cond: i64, code: i64) {
     label(g, k);
 }
 
-// After a call: return if the run is unwinding.
-fn check_unwind(g: W&) {
-    let u = ins(g, OP_LOAD, g.t_u32, [g.unw]);
-    bail_if(g, ins(g, OP_I_NOT_EQUAL, g.t_bool, [u, k32(g, 0)]), -1);
+// Goes to case k next.
+fn goto_case(g: W&, k: i64) {
+    ins0(g, OP_STORE, [g.st, k32(g, k)]);
+    bail(g);
 }
 
 // --- values --------------------------------------------------------------
 
-// Value v's id here: its variable's load, or its id in this block.
+// Value v's id here: its variable's load, or its id in this case.
 fn val(g: W&, v: i64) -> i64 / { ir::Ir } {
-    let k = v - ir::Ir::funcs()[g.f].vbase;
-    if g.vvar[k] != 0 {
-        return ins(g, OP_LOAD, rep(g, ir::ty_of(v)), [g.vvar[k]]);
+    if g.vvar[v] != 0 {
+        return ins(g, OP_LOAD, rep(g, ir::ty_of(v)), [g.vvar[v]]);
     }
-    if g.vssa[k] == 0 {
-        unsupported(g, "spv: a value used before it is computed");
-        return undef(g, rep(g, ir::ty_of(v)));
-    }
-    return g.vssa[k];
+    return g.vssa[v];
 }
 
 // Value v is id x.
 fn def(g: W&, v: i64, x: i64) / { ir::Ir } {
-    let k = v - ir::Ir::funcs()[g.f].vbase;
-    if g.vvar[k] != 0 {
-        ins0(g, OP_STORE, [g.vvar[k], x]);
+    if g.vvar[v] != 0 {
+        ins0(g, OP_STORE, [g.vvar[v], x]);
     }
-    g.vssa[k] = x;
+    g.vssa[v] = x;
 }
 
-// xs[..n] zeros (xs grows, never shrinks).
-fn reset(xs: i64[>..]&, n: i64) {
-    if xs.len < n {
-        xs.resize(n, 0);
+// Whether instruction i ends a case: a call of a function with a body
+// (the callee's blocks are cases of the one loop), or call_indirect.
+fn splits(g: W&, i: i64) -> bool / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    if n.op == ir::Op.CallIndirect {
+        return true;
     }
-    for k in 0..n {
-        xs[k] = 0;
-    }
+    return (n.op == ir::Op.Call || n.op == ir::Op.ReturnCall) && g.callee[n.ref] >= 0;
 }
 
-// Which values need a variable: a block's parameters, and results used
-// in another block than their own.
+// Function f's cases (its blocks, then the continuations after its
+// splitting instructions, from g.ncase) and which values need a
+// variable: block parameters, and results used in another case than
+// their own. The variables go to g.vars_code.
 fn classify(g: W&, f: i64) / { ir::Ir } {
     let fr = ir::Ir::funcs()[f];
-    reset(g.vssa, fr.nvals);
-    reset(g.vvar, fr.nvals);
-    var needs: bool[>..] = [];
-    needs.resize(fr.nvals, false);
     for k in 0..fr.layout.n {
         let b = ir::at(fr.layout, k);
-        let bl = ir::Ir::blocks()[b];
-        for j in 0..bl.params.n {
-            needs[ir::at(bl.params, j) - fr.vbase] = true;
-        }
-        var i = bl.first;
-        while i >= 0 {
-            let n = ir::Ir::insts()[i];
-            for j in 0..n.args.n {
-                let a = ir::at(n.args, j);
-                if !used_here(a, b) {
-                    needs[a - fr.vbase] = true;
-                }
-            }
-            for c in 0..n.calls.n {
-                let bc = ir::Ir::calls()[n.calls.first + c];
-                for j in 0..bc.args.n {
-                    let a = ir::at(bc.args, j);
-                    if !used_here(a, b) {
-                        needs[a - fr.vbase] = true;
+        g.bcase[b] = g.ncase;
+        g.blabel[b] = new_id(g);
+        g.ncase += 1;
+    }
+    // Each value's case (the first pass), then each use's.
+    for pass in 0..2 {
+        for k in 0..fr.layout.n {
+            let b = ir::at(fr.layout, k);
+            let bl = ir::Ir::blocks()[b];
+            var seg = g.bcase[b];
+            var i = bl.first;
+            while i >= 0 {
+                let n = ir::Ir::insts()[i];
+                if pass == 1 {
+                    for j in 0..n.args.n {
+                        need_if(g, ir::at(n.args, j), seg);
+                    }
+                    for c in 0..n.calls.n {
+                        let bc = ir::Ir::calls()[n.calls.first + c];
+                        for j in 0..bc.args.n {
+                            need_if(g, ir::at(bc.args, j), seg);
+                        }
                     }
                 }
+                if splits(g, i) {
+                    if pass == 0 {
+                        g.ccase[i] = g.ncase;
+                        g.clabel[i] = new_id(g);
+                        g.ncase += 1;
+                    }
+                    seg = g.ccase[i];
+                }
+                if pass == 0 {
+                    for j in 0..n.results.n {
+                        g.vseg[ir::at(n.results, j)] = seg;
+                    }
+                }
+                i = n.next;
             }
-            i = n.next;
-        }
-    }
-    for k in 0..fr.nvals {
-        if needs[k] {
-            let v = fr.vbase + k;
-            let var_id = new_id(g);
-            put(g.code, OP_VARIABLE, [ptr(g, SC_FUNCTION, rep(g, ir::ty_of(v))), var_id, SC_FUNCTION]);
-            g.vvar[k] = var_id;
+            if pass == 0 {
+                for j in 0..bl.params.n {
+                    g.vseg[ir::at(bl.params, j)] = -1;
+                }
+            }
         }
     }
 }
 
-// Whether value a is an instruction's result in block b.
-fn used_here(a: i64, b: i64) -> bool / { ir::Ir } {
-    let v = ir::Ir::values()[a];
-    return v.def == ir::Def.Result && ir::Ir::insts()[v.at].blk == b;
+// Value a, used in case seg, needs a variable unless made there.
+fn need_if(g: W&, a: i64, seg: i64) / { ir::Ir } {
+    if g.vseg[a] != seg && g.vvar[a] == 0 {
+        g.vvar[a] = new_id(g);
+        put(g.vars_code, OP_VARIABLE, [ptr(g, SC_FUNCTION, rep(g, ir::ty_of(a))), g.vvar[a], SC_FUNCTION]);
+    }
 }
 
 // --- block calls and terminators -------------------------------------------
@@ -281,7 +253,6 @@ fn used_here(a: i64, b: i64) -> bool / { ir::Ir } {
 // before any is written), and the target's case next.
 fn take(g: W&, c: i64) / { ir::Ir } {
     let bc = ir::Ir::calls()[c];
-    let base = ir::Ir::funcs()[g.f].bbase;
     var xs: i64[>..] = [];
     for j in 0..bc.args.n {
         xs.push(val(g, ir::at(bc.args, j)));
@@ -290,7 +261,7 @@ fn take(g: W&, c: i64) / { ir::Ir } {
     for j in 0..bc.args.n {
         def(g, ir::at(ps, j), xs[j]);
     }
-    ins0(g, OP_STORE, [g.st, k32(g, g.bcase[bc.dest - base])]);
+    ins0(g, OP_STORE, [g.st, k32(g, g.bcase[bc.dest])]);
 }
 
 fn has_args(c: i64) -> bool / { ir::Ir } {
@@ -298,7 +269,7 @@ fn has_args(c: i64) -> bool / { ir::Ir } {
 }
 
 fn case_of(g: W&, c: i64) -> i64 / { ir::Ir } {
-    return g.bcase[ir::Ir::calls()[c].dest - ir::Ir::funcs()[g.f].bbase];
+    return g.bcase[ir::Ir::calls()[c].dest];
 }
 
 fn term_brif(g: W&, i: i64) / { ir::Ir } {
@@ -310,7 +281,7 @@ fn term_brif(g: W&, i: i64) / { ir::Ir } {
     if !has_args(c1) && !has_args(c2) {
         let k = ins(g, OP_SELECT, g.t_u32, [cond, k32(g, case_of(g, c1)), k32(g, case_of(g, c2))]);
         ins0(g, OP_STORE, [g.st, k]);
-        branch(g, g.sm);
+        bail(g);
         return;
     }
     let t = new_id(g);
@@ -325,7 +296,7 @@ fn term_brif(g: W&, i: i64) / { ir::Ir } {
     take(g, c2);
     branch(g, j);
     label(g, j);
-    branch(g, g.sm);
+    bail(g);
 }
 
 fn term_br_table(g: W&, i: i64) / { ir::Ir } {
@@ -361,24 +332,41 @@ fn term_br_table(g: W&, i: i64) / { ir::Ir } {
     take(g, n.calls.first);
     branch(g, j);
     label(g, j);
-    branch(g, g.sm);
+    bail(g);
 }
 
-// `return` of the values args (instruction i's operands from `from`).
-fn term_return(g: W&, i: i64, from: i64) / { ir::Ir } {
-    let n = ir::Ir::insts()[i];
-    let k = n.args.n - from;
-    if k == 0 {
-        ins0(g, OP_RETURN, []);
-        return;
+// The result variables of signature s (shared by its functions: a
+// call's results are read as soon as its callee returns), made once.
+fn sig_res(g: W&, s: i64) -> i64 / { ir::Ir } {
+    while g.sres.len < ir::Ir::sigs().len {
+        g.sres.push(-1);
     }
+    if g.sres[s] < 0 {
+        g.sres[s] = g.resvars.len;
+        let r = ir::Ir::sigs()[s].results;
+        for k in 0..r.n {
+            let v = new_id(g);
+            put(g.vars_code, OP_VARIABLE, [ptr(g, SC_FUNCTION, rep(g, ir::Ir::tys()[r.first + k])), v, SC_FUNCTION]);
+            g.resvars.push(v);
+        }
+    }
+    return g.sres[s];
+}
+
+// `return` of instruction i's operands: to the signature's result
+// variables, then the case the caller left in the function's return
+// variable.
+fn term_return(g: W&, i: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let s = ir::Ir::funcs()[g.f].sig;
+    let first = sig_res(g, s);
     var xs: i64[>..] = [];
-    for j in from..n.args.n {
+    for j in 0..n.args.n {
         xs.push(val(g, ir::arg(i, j)));
     }
-    if k == 1 {
-        ins0(g, OP_RETURN_VALUE, [xs[0]]);
-        return;
+    for j in 0..n.args.n {
+        ins0(g, OP_STORE, [g.resvars[first + j], xs[j]]);
     }
-    ins0(g, OP_RETURN_VALUE, [ins(g, OP_COMPOSITE_CONSTRUCT, g.ret, xs)]);
+    ins0(g, OP_STORE, [g.st, ins(g, OP_LOAD, g.t_u32, [g.retvar[g.f]])]);
+    bail(g);
 }
