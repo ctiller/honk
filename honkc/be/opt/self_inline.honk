@@ -1,0 +1,264 @@
+// Self-recursive inlining's first step (Validated). A small function f
+// that calls itself (no return_call or call_indirect) gets a copy g, its
+// body as it is, and f's calls of itself call g instead: g computes what
+// f does, so nothing changes. The inliner then copies g into f at those
+// calls (g's body calls f, so the recursion is unrolled once, as a C
+// compiler does), and its validator checks that against g as it is.
+// self_clone_check re-derives this step from the snapshot: f is as it
+// was but for those calls, and g is f's old body under one renaming.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .util;
+import .vsnap;
+import .inline;
+import .vinline;
+
+fn self_clonable(f: i64) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !fr.has_body || fr.layout.n == 0 || placed_count(f) > SELF_INLINE_MAX || (fr.facts >= 0 && ir::Ir::fact_cfg().check) {
+        return false;
+    }
+    var calls_self = false;
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if x.op == ir::Op.ReturnCall || x.op == ir::Op.CallIndirect {
+                return false;
+            }
+            if x.op == ir::Op.Call && x.ref == f {
+                calls_self = true;
+            }
+            i = x.next;
+        }
+    }
+    return calls_self;
+}
+
+// Makes f's clone and points f's calls of itself at it; returns it, or -1.
+fn self_clone(f: i64) -> i64 / { ir::Ir } {
+    if !self_clonable(f) {
+        return -1;
+    }
+    let fr = ir::Ir::funcs()[f];
+    var name: u8[>..] = [];
+    clone_name(f, name);
+    let g = ir::declare_func(name[..], fr.sig);
+    ir::Ir::funcs()[g].facts = copy_facts(fr.facts);
+    ir::begin_body(g);
+    var smap: i64[>..<] = [];
+    for k in 0..fr.nslots {
+        let sl = ir::Ir::slots()[fr.sbase + k];
+        smap.push(ir::stack_slot(sl.size, sl.align));
+    }
+    var bmap: i64[>..<] = [];
+    bmap.resize(fr.nblocks, -1);
+    var vmap: i64[>..<] = [];
+    vmap.resize(fr.nvals, -1);
+    for k in 0..fr.layout.n {
+        let ob = ir::at(fr.layout, k);
+        let nb = ir::create_block();
+        bmap[ob - fr.bbase] = nb;
+        let ps = ir::Ir::blocks()[ob].params;
+        for j in 0..ps.n {
+            let pv = ir::at(ps, j);
+            let nv = ir::block_param(nb, ir::ty_of(pv));
+            ir::Ir::values()[nv].facts = copy_facts(ir::Ir::values()[pv].facts);
+            vmap[pv - fr.vbase] = nv;
+        }
+    }
+    var made: i64[>..<] = [];
+    for k in 0..fr.layout.n {
+        let ob = ir::at(fr.layout, k);
+        ir::switch_to(bmap[ob - fr.bbase]);
+        var oi = ir::Ir::blocks()[ob].first;
+        while oi >= 0 {
+            let x = ir::Ir::insts()[oi];
+            var xa: i64[>..<] = [];
+            for j in 0..x.args.n {
+                xa.push(ir::at(x.args, j));
+            }
+            let ni = ir::new_inst(x.op, x.ty, xa);
+            ir::Ir::insts()[ni].cc = x.cc;
+            ir::Ir::insts()[ni].size = x.size;
+            ir::Ir::insts()[ni].signed = x.signed;
+            ir::Ir::insts()[ni].imm = x.imm;
+            ir::Ir::insts()[ni].ref = if x.op == ir::Op.StackAddr {
+                smap[x.ref - fr.sbase]
+            } else {
+                x.ref
+            };
+            ir::Ir::insts()[ni].facts = copy_facts(x.facts);
+            var ts: be::Ty[>..<] = [];
+            for j in 0..x.results.n {
+                ts.push(ir::ty_of(ir::at(x.results, j)));
+            }
+            if ts.len > 0 {
+                ir::add_results(ni, ts);
+            }
+            for j in 0..x.results.n {
+                let nv = ir::at(ir::Ir::insts()[ni].results, j);
+                ir::Ir::values()[nv].facts = copy_facts(ir::Ir::values()[ir::at(x.results, j)].facts);
+                vmap[ir::at(x.results, j) - fr.vbase] = nv;
+            }
+            made.push(oi);
+            made.push(ni);
+            oi = x.next;
+        }
+    }
+    for q in 0..made.len / 2 {
+        let oi = made[2 * q];
+        let ni = made[2 * q + 1];
+        let x = ir::Ir::insts()[oi];
+        let a = ir::Ir::insts()[ni].args;
+        for j in 0..a.n {
+            ir::Ir::lists()[a.first + j] = vmap[ir::Ir::lists()[a.first + j] - fr.vbase];
+        }
+        let first = ir::Ir::calls().len;
+        for e in x.calls.first..x.calls.first + x.calls.n {
+            let bc = ir::Ir::calls()[e];
+            var args: i64[>..<] = [];
+            for j in 0..bc.args.n {
+                args.push(vmap[ir::at(bc.args, j) - fr.vbase]);
+            }
+            ir::Ir::calls().push(ir::BlockCall { dest: bmap[bc.dest - fr.bbase], args: ir::list_of(args) });
+        }
+        ir::Ir::insts()[ni].calls = ir::Run { first: first, n: x.calls.n };
+    }
+    ir::end_body();
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            if ir::Ir::insts()[i].op == ir::Op.Call && ir::Ir::insts()[i].ref == f {
+                ir::Ir::insts()[i].ref = g;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    return g;
+}
+
+// How many checks of the clone step fail: f as in s0 but for its calls of
+// itself now calling g, and g f's old body under one renaming.
+fn self_clone_check(f: i64, g: i64, s0: Snap&) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let gr = ir::Ir::funcs()[g];
+    if !same_layout(f, s0) || !gr.has_body || gr.sig != fr.sig || gr.layout.n != s0.blocks.len || gr.nslots != fr.nslots
+        || !same_facts(gr.facts, fr.facts) {
+        return 1;
+    }
+    var bad = 0;
+    // f: each old instruction in place, only a call of f now of g.
+    for k in 0..s0.insts.len {
+        let i = s0.insts[k];
+        let x = ir::Ir::insts()[i];
+        let o = s0.recs[k];
+        let want = if o.op == ir::Op.Call && o.ref == f {
+            g
+        } else {
+            o.ref
+        };
+        if x.op != o.op || x.ref != want {
+            bad += 1;
+        }
+    }
+    // g: blocks, parameters, instructions, by position.
+    var bmap: i64[>..<] = [];
+    bmap.resize(fr.nblocks, -1);
+    var vmap: i64[>..<] = [];
+    vmap.resize(s0.nvals, -1);
+    var smap: i64[>..<] = [];
+    smap.resize(fr.nslots, -1);
+    for k in 0..s0.blocks.len {
+        bmap[s0.blocks[k] - fr.bbase] = ir::at(gr.layout, k);
+    }
+    var gi: i64[>..<] = [];
+    for k in 0..s0.blocks.len {
+        let nb = ir::at(gr.layout, k);
+        let ps = ir::Ir::blocks()[nb].params;
+        if ps.n != s0.pstart[k + 1] - s0.pstart[k] {
+            return bad + 1;
+        }
+        for j in 0..ps.n {
+            let ol = s0.params[s0.pstart[k] + j];
+            let ov = fr.vbase + ol;
+            let nv = ir::at(ps, j);
+            if ir::ty_of(nv) != ir::ty_of(ov) || !same_facts(ir::Ir::values()[nv].facts, ir::Ir::values()[ov].facts) {
+                bad += 1;
+            }
+            vmap[ol] = nv;
+        }
+        var i = ir::Ir::blocks()[nb].first;
+        var q = s0.bstart[k];
+        while i >= 0 && q < s0.bstart[k + 1] {
+            let x = ir::Ir::insts()[i];
+            let o = s0.recs[q];
+            if x.op != o.op || x.ty != o.ty || x.cc != o.cc || x.signed != o.signed || x.imm != o.imm || x.size != o.size
+                || !same_facts(x.facts, o.facts) || x.results.n != s0.rstart[q + 1] - s0.rstart[q] || x.args.n != o.args.n
+                || x.calls.n != s0.cstart[q + 1] - s0.cstart[q] {
+                bad += 1;
+            } else if x.op == ir::Op.StackAddr {
+                let os = o.ref - fr.sbase;
+                let ok = os >= 0 && os < fr.nslots && x.ref >= gr.sbase && x.ref < gr.sbase + gr.nslots
+                    && ir::Ir::slots()[x.ref].size == ir::Ir::slots()[o.ref].size && ir::Ir::slots()[x.ref].align == ir::Ir::slots()[o.ref].align
+                    && (smap[os] < 0 || smap[os] == x.ref);
+                if ok {
+                    smap[os] = x.ref;
+                } else {
+                    bad += 1;
+                }
+            } else if x.ref != o.ref {
+                bad += 1;
+            }
+            for j in 0..x.results.n {
+                let ol = s0.res[s0.rstart[q] + j];
+                let nv = ir::at(x.results, j);
+                if ir::ty_of(nv) != ir::ty_of(fr.vbase + ol) || !same_facts(ir::Ir::values()[nv].facts, ir::Ir::values()[fr.vbase + ol].facts) {
+                    bad += 1;
+                }
+                vmap[ol] = nv;
+            }
+            gi.push(i);
+            gi.push(q);
+            i = x.next;
+            q += 1;
+        }
+        if i >= 0 || q != s0.bstart[k + 1] {
+            return bad + 1;
+        }
+    }
+    // Operands and block calls, renamed.
+    for p in 0..gi.len / 2 {
+        let i = gi[2 * p];
+        let q = gi[2 * p + 1];
+        let x = ir::Ir::insts()[i];
+        var o = s0.ostart[q];
+        for j in 0..x.args.n {
+            if ir::at(x.args, j) != vmap[s0.ops[o]] {
+                bad += 1;
+            }
+            o += 1;
+        }
+        for c in 0..x.calls.n {
+            let bc = ir::Ir::calls()[x.calls.first + c];
+            let od = s0.cdest[s0.cstart[q] + c];
+            let n = s0.cn[s0.cstart[q] + c];
+            if bc.dest != bmap[od - fr.bbase] || bc.args.n != n {
+                bad += 1;
+                o += n;
+                continue;
+            }
+            for j in 0..n {
+                if ir::at(bc.args, j) != vmap[s0.ops[o]] {
+                    bad += 1;
+                }
+                o += 1;
+            }
+        }
+    }
+    return bad;
+}
