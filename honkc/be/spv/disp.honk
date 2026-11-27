@@ -1,0 +1,138 @@
+// The dispatch loop's choice of case (func.honk): two levels of OpSwitch,
+// on the case number's group of GROUP and its place in the group. A
+// Vulkan compiler may turn a switch into a chain of ifs, a test per case
+// each round, flattening the small cases into code every round runs; two
+// levels bound that by the groups and one group's cases. A case leaves
+// by its group's switch's merge (a break from a selection inside it too),
+// which leaves by the outer one's, then to the loop's continue target (a
+// continue from inside a switch case was taken as a switch break).
+// Also the exit case, and each call's continuation's start.
+namespace spv;
+import demand.be_spv;
+import demand.be_ir;
+import be.types;
+import be.ir.ir;
+import .bin;
+import .gen;
+import .ops2;
+import .func;
+import .rec;
+
+let GROUP: i64 = 32;
+
+// Cases 0..g.ncase on case number s.
+fn dispatch(g: W&, s: i64) / { ir::Ir } {
+    let ng = (g.ncase + GROUP - 1) / GROUP;
+    let hi = ins(g, OP_SHIFT_RIGHT_LOGICAL, g.t_u32, [s, k32(g, 5)]);
+    let m = new_id(g);
+    var sw: i64[>..] = [hi, m];
+    var gl: i64[>..] = [];
+    for k in 0..ng {
+        let l = new_id(g);
+        gl.push(l);
+        sw.push(k);
+        sw.push(l);
+    }
+    ins0(g, OP_SELECTION_MERGE, [m, 0]);
+    ins0(g, OP_SWITCH, sw);
+    for k in 0..ng {
+        label(g, gl[k]);
+        let lo = ins(g, OP_BITWISE_AND, g.t_u32, [s, k32(g, GROUP - 1)]);
+        let mg = new_id(g);
+        let first = k * GROUP;
+        let last = if first + GROUP < g.ncase {
+            first + GROUP
+        } else {
+            g.ncase
+        };
+        var sw2: i64[>..] = [lo, mg];
+        var cl: i64[>..] = [];
+        for c in first..last {
+            let l = new_id(g);
+            cl.push(l);
+            sw2.push(c - first);
+            sw2.push(l);
+        }
+        ins0(g, OP_SELECTION_MERGE, [mg, 0]);
+        ins0(g, OP_SWITCH, sw2);
+        g.leaf_exit = mg;
+        for c in first..last {
+            label(g, cl[c - first]);
+            emit_case(g, c);
+        }
+        label(g, mg);
+        branch(g, m);
+    }
+    label(g, m);
+    branch(g, g.cont);
+}
+
+// The exit case: the entry's results to ctl, and the flag that ends the
+// loop at its head.
+fn exit_case(g: W&) / { ir::Ir } {
+    ctl_store(g, CTL_END, k32(g, END_RETURNED));
+    let rs = ir::Ir::sigs()[g.exit_sig].results;
+    for k in 0..rs.n {
+        let t = ir::Ir::tys()[rs.first + k];
+        var x = ins(g, OP_LOAD, rep(g, t), [g.resvars[g.exit_res + k]]);
+        if t == be::Ty.F32 {
+            x = ins(g, OP_BITCAST, g.t_u32, [x]);
+        } else if t == be::Ty.F64 {
+            x = ins(g, OP_BITCAST, g.t_u64, [x]);
+        }
+        if t == be::Ty.I64 || t == be::Ty.F64 {
+            ctl_store(g, CTL_RESULTS + 2 * k, lo32(g, x));
+            ctl_store(g, CTL_RESULTS + 2 * k + 1, hi32(g, x));
+        } else {
+            ctl_store(g, CTL_RESULTS + 2 * k, x);
+        }
+    }
+    ins0(g, OP_STORE, [g.unw, k32(g, 1)]);
+    bail(g);
+}
+
+// The start of the continuation after splitting instruction i: the
+// caller's state back (a recursive call), then the call's results.
+fn emit_cont(g: W&, i: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    if n.op == ir::Op.Call && n.ref == g.setjmp {
+        def(g, ir::res(i, 0), ins(g, OP_LOAD, g.t_u32, [g.jres]));
+        return;
+    }
+    if recursive_call(g, i) {
+        pop_state(g);
+    }
+    if n.op == ir::Op.CallIndirect {
+        let s = ir::Ir::sigrefs()[n.ref];
+        let first = sig_res(g, s);
+        let rs = ir::Ir::sigs()[s].results;
+        for k in 0..rs.n {
+            def(g, ir::res(i, k), ins(g, OP_LOAD, rep(g, ir::Ir::tys()[rs.first + k]), [g.resvars[first + k]]));
+        }
+        return;
+    }
+    let to = g.callee[n.ref];
+    let rd = ir::Ir::sigs()[ir::Ir::funcs()[n.ref].sig].results;
+    let rb = ir::Ir::sigs()[ir::Ir::funcs()[to].sig].results;
+    let first = sig_res(g, ir::Ir::funcs()[to].sig);
+    if n.op == ir::Op.Call {
+        for k in 0..n.results.n {
+            let x = ins(g, OP_LOAD, rep(g, ir::Ir::tys()[rb.first + k]), [g.resvars[first + k]]);
+            def(g, ir::res(i, k), coerce(g, x, ir::Ir::tys()[rb.first + k], ir::Ir::tys()[rd.first + k]));
+        }
+        return;
+    }
+    // A return_call to another signature: the callee's results are ours,
+    // returned to our caller.
+    let to_res = sig_res(g, ir::Ir::funcs()[g.f].sig);
+    let rs = ir::Ir::sigs()[ir::Ir::funcs()[g.f].sig].results;
+    if first != to_res {
+        for k in 0..rs.n {
+            let x = ins(g, OP_LOAD, rep(g, ir::Ir::tys()[rs.first + k]), [g.resvars[first + k]]);
+            ins0(g, OP_STORE, [g.resvars[to_res + k], x]);
+        }
+    }
+    frame_leave(g);
+    ins0(g, OP_STORE, [g.st, ins(g, OP_LOAD, g.t_u32, [g.retvar[g.f]])]);
+    bail(g);
+}

@@ -19,6 +19,7 @@ import .ops2;
 import .mem;
 import .intr;
 import .rec;
+import .disp;
 
 // The entry point: entry(args), its results to ctl.
 fn emit_run(g: W&, entry: i64, args: const u64[:]) / { ir::Ir } {
@@ -27,18 +28,14 @@ fn emit_run(g: W&, entry: i64, args: const u64[:]) / { ir::Ir } {
     g.vvar.resize(nv, 0);
     g.vseg.resize(nv, -1);
     g.bcase.resize(ir::Ir::blocks().len, -1);
-    g.blabel.resize(ir::Ir::blocks().len, 0);
     g.ccase.resize(ir::Ir::insts().len, -1);
-    g.clabel.resize(ir::Ir::insts().len, 0);
     g.retvar.resize(ir::Ir::funcs().len, 0);
     g.fpvar.resize(ir::Ir::funcs().len, 0);
     g.st = new_id(g);
     put(g.vars_code, OP_VARIABLE, [ptr(g, SC_FUNCTION, g.t_u32), g.st, SC_FUNCTION]);
     g.jres = new_id(g);
     put(g.vars_code, OP_VARIABLE, [ptr(g, SC_FUNCTION, g.t_u32), g.jres, SC_FUNCTION]);
-    g.exit_case = g.ncase;
-    g.ncase += 1;
-    let exit_label = new_id(g);
+    g.exit_case = new_case(g, -1, -1, -1);
     for f in 0..ir::Ir::funcs().len {
         if g.fid[f] >= 0 {
             classify(g, f);
@@ -81,8 +78,6 @@ fn emit_run(g: W&, entry: i64, args: const u64[:]) / { ir::Ir } {
     let hdr = new_id(g);
     let disp = new_id(g);
     let go = new_id(g);
-    g.sm = new_id(g);
-    let sm = g.sm;
     g.cont = new_id(g);
     g.lm = new_id(g);
     branch(g, hdr);
@@ -120,63 +115,9 @@ fn emit_run(g: W&, entry: i64, args: const u64[:]) / { ir::Ir } {
         branch(g, g.lm);
         label(g, k);
     }
-    var sw: i64[>..] = [s, sm, g.exit_case, exit_label];
-    for f in 0..ir::Ir::funcs().len {
-        if g.fid[f] < 0 {
-            continue;
-        }
-        let r = ir::Ir::funcs()[f];
-        for k in 0..r.layout.n {
-            let b = ir::at(r.layout, k);
-            sw.push(g.bcase[b]);
-            sw.push(g.blabel[b]);
-            var i = ir::Ir::blocks()[b].first;
-            while i >= 0 {
-                if g.ccase[i] >= 0 {
-                    sw.push(g.ccase[i]);
-                    sw.push(g.clabel[i]);
-                }
-                i = ir::Ir::insts()[i].next;
-            }
-        }
-    }
-    ins0(g, OP_SELECTION_MERGE, [sm, 0]);
-    ins0(g, OP_SWITCH, sw);
-    // The exit case: the entry's results to ctl, and the loop ends.
-    label(g, exit_label);
-    ctl_store(g, CTL_END, k32(g, END_RETURNED));
-    let rs = ir::Ir::sigs()[es].results;
-    for k in 0..rs.n {
-        let t = ir::Ir::tys()[rs.first + k];
-        var x = ins(g, OP_LOAD, rep(g, t), [g.resvars[res + k]]);
-        if t == be::Ty.F32 {
-            x = ins(g, OP_BITCAST, g.t_u32, [x]);
-        } else if t == be::Ty.F64 {
-            x = ins(g, OP_BITCAST, g.t_u64, [x]);
-        }
-        if t == be::Ty.I64 || t == be::Ty.F64 {
-            ctl_store(g, CTL_RESULTS + 2 * k, lo32(g, x));
-            ctl_store(g, CTL_RESULTS + 2 * k + 1, hi32(g, x));
-        } else {
-            ctl_store(g, CTL_RESULTS + 2 * k, x);
-        }
-    }
-    // (The flag ends the loop at its head: a branch from a switch case to
-    // the loop's merge would leave the switch alone in some readers.)
-    ins0(g, OP_STORE, [g.unw, k32(g, 1)]);
-    bail(g);
-    for f in 0..ir::Ir::funcs().len {
-        if g.fid[f] < 0 || failed(g) {
-            continue;
-        }
-        g.f = f;
-        let r = ir::Ir::funcs()[f];
-        for k in 0..r.layout.n {
-            emit_block(g, ir::at(r.layout, k));
-        }
-    }
-    label(g, sm);
-    branch(g, g.cont);
+    g.exit_res = res;
+    g.exit_sig = es;
+    dispatch(g, s);
     label(g, g.cont);
     branch(g, hdr);
     label(g, g.lm);
@@ -205,14 +146,30 @@ fn arg_const(g: W&, t: be::Ty, b: u64) -> i64 {
     return kint(g, t, b as! i64);
 }
 
-fn emit_block(g: W&, b: i64) / { ir::Ir } {
-    label(g, g.blabel[b]);
-    if g.dynf[g.f] && b == ir::at(ir::Ir::funcs()[g.f].layout, 0) {
-        frame_enter(g);
+// Case k's code (its label emitted): a block from its start, or from
+// after a call (its continuation), to the end of the block or the next
+// call, which leaves the case.
+fn emit_case(g: W&, k: i64) / { ir::Ir } {
+    if k == g.exit_case {
+        exit_case(g);
+        return;
     }
+    g.f = g.case_fn[k];
+    let b = g.case_blk[k];
     var i = ir::Ir::blocks()[b].first;
+    if g.case_inst[k] < 0 {
+        if g.dynf[g.f] && b == ir::at(ir::Ir::funcs()[g.f].layout, 0) {
+            frame_enter(g);
+        }
+    } else {
+        emit_cont(g, g.case_inst[k]);
+        i = ir::Ir::insts()[g.case_inst[k]].next;
+    }
     while i >= 0 && !failed(g) {
         emit_inst(g, i);
+        if g.ccase[i] >= 0 {
+            return;
+        }
         i = ir::Ir::insts()[i].next;
     }
     if failed(g) {
@@ -252,22 +209,7 @@ fn emit_inst(g: W&, i: i64) / { ir::Ir } {
                 return;
             }
             emit_call(g, i);
-            if g.ccase[i] >= 0 {
-                // The callee's results (its signature's result variables)
-                // are ours: return them to our caller.
-                let from = sig_res(g, ir::Ir::funcs()[g.callee[n.ref]].sig);
-                let to = sig_res(g, ir::Ir::funcs()[g.f].sig);
-                let rs = ir::Ir::sigs()[ir::Ir::funcs()[g.f].sig].results;
-                if from != to {
-                    for k in 0..rs.n {
-                        let x = ins(g, OP_LOAD, rep(g, ir::Ir::tys()[rs.first + k]), [g.resvars[from + k]]);
-                        ins0(g, OP_STORE, [g.resvars[to + k], x]);
-                    }
-                }
-                frame_leave(g);
-                ins0(g, OP_STORE, [g.st, ins(g, OP_LOAD, g.t_u32, [g.retvar[g.f]])]);
-                bail(g);
-            } else {
+            if g.ccase[i] < 0 {
                 term_return_values(g, i);
             }
         },
@@ -367,8 +309,6 @@ fn emit_call(g: W&, i: i64) / { ir::Ir } {
         ins(g, OP_FUNCTION_CALL, g.t_void, [g.h_st[3], xs[0], k64(g, g.ccase[i])]);
         ins0(g, OP_STORE, [g.jres, k32(g, 0)]);
         goto_case(g, g.ccase[i]);
-        label(g, g.clabel[i]);
-        def(g, ir::res(i, 0), ins(g, OP_LOAD, g.t_u32, [g.jres]));
         return;
     }
     if to < 0 {
@@ -395,21 +335,11 @@ fn emit_call(g: W&, i: i64) / { ir::Ir } {
     for k in 0..pd.n {
         ys.push(coerce(g, xs[k], ir::Ir::tys()[pd.first + k], ir::Ir::tys()[pb.first + k]));
     }
-    let rec = recursive_call(g, i);
-    if rec {
+    if recursive_call(g, i) {
         push_state(g);
     }
     enter(g, to, ys, g.ccase[i]);
     bail(g);
-    label(g, g.clabel[i]);
-    if rec {
-        pop_state(g);
-    }
-    let first = sig_res(g, s2);
-    for k in 0..n.results.n {
-        let x = ins(g, OP_LOAD, rep(g, ir::Ir::tys()[rb.first + k]), [g.resvars[first + k]]);
-        def(g, ir::res(i, k), coerce(g, x, ir::Ir::tys()[rb.first + k], ir::Ir::tys()[rd.first + k]));
-    }
 }
 
 // x of IR type from as type to: an int sign-extended or cut.
@@ -474,13 +404,4 @@ fn emit_call_indirect(g: W&, i: i64) / { ir::Ir } {
     branch(g, j);
     label(g, j);
     bail(g);
-    label(g, g.clabel[i]);
-    if rec {
-        pop_state(g);
-    }
-    let first = sig_res(g, s);
-    let rs = ir::Ir::sigs()[s].results;
-    for k3 in 0..rs.n {
-        def(g, ir::res(i, k3), ins(g, OP_LOAD, rep(g, ir::Ir::tys()[rs.first + k3]), [g.resvars[first + k3]]));
-    }
 }
