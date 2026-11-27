@@ -1,0 +1,96 @@
+# Proof obligations through Lean and honki
+
+`honkc obligations <file> -o <out>.lean` writes each obligation's
+verification conditions (VCs) as Lean 4
+([`proof_export.honk`](../proof_export.honk), [`proof_lean.honk`](../proof_lean.honk)).
+[`xcheck.py`](xcheck.py) checks them with the `lean` binary and against
+`honki`, which supplies the semantics
+([05.2](../../../docs/design/05.2-demands-through-honki.md)).
+
+## The export
+
+An obligation has one VC per instance the prover proved: a loop head on
+entry, at the end of the body (`back`) or a `continue`; a measure at
+entry or at a call into its cycle; otherwise where the obligation arises
+(`-`). A path the prover shows cannot be taken is a `dead` VC, `hyps → False`.
+For each VC the file has:
+
+* `ob<o>_<v>_P`: the obligation's expression, translated from the source
+  over its **leaves** `l0, l1, …`. A leaf is a scalar the expression reads:
+  a local, parameter, `result`, `old(p)`, or a path through fields and
+  elements (`x.f`, `xs[0]`, `xs[i]`, `x.len`, `x.cap`). For a measure, P is
+  `0 ≤ D` at entry and `0 ≤ D ∧ D < l_prev` at a return to the head or a call.
+* `ob<o>_<v>_ctx`: the prover's hypotheses and each bound leaf equal to
+  its symbolic value, over the prover's atoms.
+* `theorem ob<o>_<v>`: under the hypotheses, P of the leaves' values.
+
+P is translated from the source independently of the prover's goal, so a
+proof of another statement does not check. Machine arithmetic follows
+the prover: signed operations are exact, since overflow is its own
+obligation, and unsigned ones wrap. `/` and `%` truncate; the file's
+header lemmas give their facts. Comment lines `-- @ob`, `-- @vc` and
+`-- @gap` describe each obligation, VC and untranslated case. A failed
+instance exports P only (`unheld`). A VC whose expression P cannot translate
+is `raw`: its theorem states the prover's own goal and is checked by Lean,
+but it is tied to no source and honki checks nothing about it.
+
+The theorems are proved by Lean's `omega`, not by a certificate from
+honkc's own `omega` (honkc/proof/proof_omega.honk); see Gaps.
+
+## The checks
+
+[`xcheck.py`](xcheck.py) takes each `_ok` case in [`cases.txt`](cases.txt)
+and its proof-phase `_reject` twins, exported under `--admit`. It runs
+honki with `--obs-out` (honki/run/obtrace.honk) on `main`, on the twin's
+`witness`, and on sampled calls of each function with scalar parameters.
+Each recording of an obligation gives its instance, whether it held, and
+its leaves' values. One Lean file per export then holds:
+
+1. **the export**: every theorem must check;
+2. **agreement**: for each recording, `P` (or `¬ P`) on the recorded
+   values must hold by `decide`, as honki recorded it. Copies of a
+   `const for` statement share a position, so a recording agrees when every
+   P of one of those obligations does;
+3. **coverage**: for each recording of a proven obligation, some VC at that
+   position and instance has a context Lean cannot refute on those values.
+   A state honki reached that no VC covers fails. So does a recording of a
+   proven obligation that honki found false, and a recorded instance where
+   the export has VCs but none at that instance.
+
+Coverage relies on `omega` failing to refute the context. An `omega`
+incompleteness passes as consistent, so this check fails open.
+
+Mutations it catches: exporting `<` as `≤` (Lean still accepts every
+theorem of `loop_invariant_range_ok`; the twin's witness disagrees), and a
+leaf bound one off (Lean rejects the theorem, and coverage fails).
+
+## Commands
+
+```bash
+build/cap.sh 10G timeout 3600 honkc/proof/lean/gate.sh
+```
+
+`gate.sh` uses `build/honkc` and `build/honki`, or `$HONKC` and `$HONKI`.
+It exits nonzero on a failed check, a gap not in [`gaps.txt`](gaps.txt), or
+a listed gap no longer seen. To check named cases:
+`python3 honkc/proof/lean/xcheck.py tests/proofs/<case>.honk`.
+`--write-gaps` rewrites `gaps.txt` with the gaps seen. Outputs go to
+`build/xcheck/`.
+
+## Gaps
+
+Each line of `gaps.txt` is an obligation outside the exported fragment,
+compiler work rather than a contract defect:
+
+* P untranslated: `u64` values (the prover models them as bit patterns),
+  spec `int`/`nat` and spec conversions (proofs §4.6), calls, quantifiers,
+  optionals, bitwise operators, casts;
+* proof sites without instance VCs yet: refinements, `proof` claims
+  (`demand`), tracked discharges, `calc` steps, a lemma's instantiated
+  obligations;
+* a quotient by a variable, whose facts the prover takes from its kind;
+* honki recordings at positions honkc reports differently, such as a call's
+  `requires` under `by` (honki: the call; honkc: the `by`).
+
+Not yet built: honkc's own proof terms (certificates from its omega), and
+a check of the export by a self-hosted kernel checker.
