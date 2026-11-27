@@ -1,0 +1,193 @@
+// Compile-only diagnostics. Nothing in this module authorizes lowering.
+namespace relquery;
+import dictionary;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import front.clone_walk;
+import opt.relative_null;
+
+struct Projection {
+    object: i64 = -1, binder: i64 = -1, object_type: i64 = -1,
+    structure: i64 = -1, instance: i64 = -1, field: i64 = -1,
+    declaration: i64 = -1, storage_type: i64 = -1, value_type: i64 = -1,
+}
+struct Opportunity {
+    sid: i64, node: i64, projection: Projection, plan: semrel::Plan,
+    loop_depth: i64, derived: bool, checked: bool,
+}
+struct Scan {
+    visited: i64 = 0, candidates: i64 = 0, omitted: i64 = 0,
+    truncated: bool = false, scan_limited: bool = false,
+}
+// This only recognizes a typed stored optional-relative field. The independent
+// production checker separately establishes the supported semantic plan.
+fn projection(n: i64) -> Projection, bool {
+    var p = Projection {};
+    if n < 0 || n >= core::Core::nodes().len {
+        return p, false;
+    }
+    let node = core::Core::nodes()[n];
+    match node.kind {
+        Dot d => {
+            p.object = d.obj;
+        },
+        _ => {
+            return p, false;
+        },
+    }
+    if p.object < 0 || p.object >= core::Core::nodes().len || node.variant >= 0 || core::member_of(n) >= 0 {
+        return p, false;
+    }
+    let object = core::Core::nodes()[p.object];
+    p.binder = object.vdef;
+    p.object_type = object.expr_type;
+    p.value_type = node.expr_type;
+    var t = p.object_type;
+    if t < 0 || t >= core::Core::types().len {
+        return p, false;
+    }
+    match core::Core::types()[t].kind {
+        Ref r => {
+            t = r.sub;
+        },
+        _ => {},
+    }
+    p.structure = t;
+    if t < 0 || t >= core::Core::types().len {
+        return p, false;
+    }
+    var st = -1;
+    match core::Core::types()[t].kind {
+        Struct s => {
+            p.instance = s.inst;
+            st = s.st;
+        },
+        _ => {
+            return p, false;
+        },
+    }
+    if p.instance < 0 || p.instance >= core::Core::structinsts().len || st < 0 || st >= core::Core::structs().len {
+        return p, false;
+    }
+    let si = core::Core::structinsts()[p.instance];
+    let fields = core::Core::structs()[st].fields;
+    p.field = node.field_idx;
+    if si.st != st || p.field < 0 || p.field >= core::len(fields) || p.field >= core::len(si.ftypes) {
+        return p, false;
+    }
+    p.declaration = core::at(fields, p.field);
+    p.storage_type = core::at(si.ftypes, p.field);
+    if p.declaration < 0 || p.declaration >= core::Core::fields().len || core::Core::fields()[p.declaration].is_pad
+        || p.storage_type < 0 || p.storage_type >= core::Core::types().len {
+        return p, false;
+    }
+    match core::Core::types()[p.storage_type].kind {
+        Ref r => {
+            return p, r.has_len && r.optional;
+        },
+        _ => {
+            return p, false;
+        },
+    }
+}
+// Store places retain their relative storage type; reads decode to plain refs.
+fn decoded_read(p: Projection) -> bool {
+    if p.value_type < 0 || p.value_type >= core::Core::types().len
+        || p.storage_type < 0 || p.storage_type >= core::Core::types().len {
+        return false;
+    }
+    match core::Core::types()[p.value_type].kind {
+        Ref value => {
+            if value.has_len || !value.optional {
+                return false;
+            }
+            match core::Core::types()[p.storage_type].kind {
+                Ref storage => {
+                    return value.sub == storage.sub;
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+// A conservative diagnostic category, not a refutation of the proposition.
+fn limitation(p: Opportunity) -> const u8[:] {
+    if p.checked {
+        return "none";
+    }
+    if p.derived {
+        return "independent_checker_rejected_or_bounded_out";
+    }
+    match core::Core::types()[p.projection.storage_type].kind {
+        Ref r => {
+            if r.pool >= 0 {
+                return "pool_origin_requires_separate_binding";
+            }
+        },
+        _ => {},
+    }
+    if semrel::width(p.projection.storage_type) < 0 {
+        return "unsupported_fixed_width_encoding";
+    }
+    match core::Core::nodes()[p.projection.object].kind {
+        Ident _ => {},
+        _ => {
+            return "complex_receiver_requires_separate_binding";
+        },
+    }
+    return "unsupported_exact_core_plan_shape";
+}
+fn walk(n: i64, sid: i64, loop_depth: i64, depth: i64, limit: i64,
+    st: Scan&, seen: dictionary<i64, bool>&, out: Opportunity[>..]&) {
+    if n < 0 {
+        return;
+    }
+    if n >= core::Core::nodes().len || st.visited >= 100000 || depth > 256 {
+        st.truncated = true;
+        st.scan_limited = true;
+        return;
+    }
+    st.visited++;
+    let p, candidate = projection(n);
+    if candidate && decoded_read(p) && !seen.contains(n) {
+        seen.insert(n, true);
+        st.candidates++;
+        if out.len < limit {
+            let plan, derived = semrel::derive(semrel::Request { sid: sid, node: n });
+            let checked = derived && semrel::check(plan);
+            out.push(Opportunity { sid: sid, node: n, projection: p, plan: plan,
+                loop_depth: loop_depth, derived: derived, checked: checked });
+        } else {
+            // Continue bounded counting only: do not derive omitted plans.
+            st.omitted++;
+            st.truncated = true;
+        }
+    }
+    var next_loop = loop_depth;
+    match core::Core::nodes()[n].kind {
+        ForLoop _ => {
+            next_loop += 1;
+        },
+        While _ => {
+            next_loop += 1;
+        },
+        _ => {},
+    }
+    clone::children(n) {
+        child => walk(child, sid, next_loop, depth + 1, limit, st, seen, out);
+    };
+}
+fn collect(out: Opportunity[>..]&, limit: i64) -> Scan {
+    var st = Scan {};
+    for sid in 0..core::fnspecs_len() {
+        let spec = core::spec_at(sid);
+        if spec.live && spec.body >= 0 {
+            var seen = dictionary<i64, bool> {};
+            walk(spec.body, sid, 0, 0, limit, st, seen, out);
+        }
+    }
+    return st;
+}

@@ -1,0 +1,246 @@
+// Guard-only zero-equivalence consumption; event authority comes solely from
+// checked lowering plus successful validated endpoint transport.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.facts;
+import be.ir.verify;
+import .util;
+import .vsnap;
+import .fold;
+import .fold_select;
+import .zero_eq;
+
+let RW_ZERO_GUARD: i64 = 7;
+
+fn zero_guard_events(f: i64, events: ir::ZeroEq[>..<]&) / { ir::Ir } {
+    for e in ir::Ir::zero_eq() {
+        if e.func == f && e.pointer >= 0 {
+            events.push(e);
+        }
+    }
+}
+
+fn zero_literal(f: i64, s: Snap&, local: i64) -> bool / { ir::Ir } {
+    if local < 0 || local >= s.nvals {
+        return false;
+    }
+    let d = ir::Ir::values()[ir::Ir::funcs()[f].vbase + local];
+    if d.ty != be::Ty.I64 || d.def != ir::Def.Result {
+        return false;
+    }
+    let k = hm_get(s.hkeys, s.hvals, d.at);
+    return k >= 0 && s.recs[k].op == ir::Op.Iconst && s.recs[k].imm == 0;
+}
+
+// Return which operand is a pointer truth test, otherwise -1. No relational
+// inequality, nonzero literal or non-guard comparison is included.
+fn zero_guard_uses(s: Snap&, guarded: bool[>..<]&) {
+    guarded.resize(s.nvals, false);
+    for k in 0..s.recs.len {
+        if s.recs[k].op == ir::Op.Brif && s.recs[k].args.n == 1 {
+            guarded[s.ops[s.ostart[k]]] = true;
+        }
+    }
+}
+
+fn zero_guard_operand(f: i64, s: Snap&, guarded: const bool[:], k: i64) -> i64 / { ir::Ir } {
+    let x = s.recs[k];
+    if x.op == ir::Op.Brif && x.args.n == 1 {
+        return 0;
+    }
+    if x.op != ir::Op.Icmp || (x.cc != ir::Cond.Eq && x.cc != ir::Cond.Ne)
+        || x.ty != be::Ty.I8 || x.args.n != 2 || x.results.n != 1 {
+        return -1;
+    }
+    let value = s.res[s.rstart[k]];
+    if value < 0 || value >= guarded.len || !guarded[value] {
+        return -1;
+    }
+    if zero_literal(f, s, s.ops[s.ostart[k] + 1]) {
+        return 0;
+    }
+    if zero_literal(f, s, s.ops[s.ostart[k]]) {
+        return 1;
+    }
+    return -1;
+}
+
+fn zero_guard_admitted(f: i64, cfg: Config, s: Snap&, k: i64, operand: i64,
+    e: ir::ZeroEq, idom: const i64[:]) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !cfg.facts || e.func != f || e.generation != fr.body_generation || !ir::admits(e.tier, cfg.min)
+        || e.pointer < 0 || e.pointer >= fr.nvals || e.offset < 0 || e.offset >= fr.nvals
+        || operand < 0 || operand >= s.recs[k].args.n || s.ops[s.ostart[k] + operand] != e.pointer {
+        return false;
+    }
+    let pd = ir::Ir::values()[fr.vbase + e.pointer];
+    let od = ir::Ir::values()[fr.vbase + e.offset];
+    if pd.ty != be::Ty.I64 || od.ty != be::Ty.I64 || pd.def != ir::Def.Result || od.def != ir::Def.Result
+        || pd.at != e.pointer_def || od.at != e.offset_def {
+        return false;
+    }
+    let pk = hm_get(s.hkeys, s.hvals, pd.at);
+    let ok = hm_get(s.hkeys, s.hvals, od.at);
+    if pk < 0 || ok < 0 || pd.idx < 0 || od.idx < 0
+        || pd.idx >= s.rstart[pk + 1] - s.rstart[pk] || od.idx >= s.rstart[ok + 1] - s.rstart[ok]
+        || s.res[s.rstart[pk] + pd.idx] != e.pointer || s.res[s.rstart[ok] + od.idx] != e.offset {
+        return false;
+    }
+    let defblock = s.recs[ok].blk;
+    let useblock = s.recs[k].blk;
+    if defblock == useblock {
+        return ok < k;
+    }
+    let db = defblock - fr.bbase;
+    let ub = useblock - fr.bbase;
+    return db >= 0 && db < idom.len && ub >= 0 && ub < idom.len
+        && ir::dominates(db, ub, idom);
+}
+
+fn zero_guard_func(f: i64, cfg: Config, s: Snap&, events: const ir::ZeroEq[:], rws: Rw[>..<]&) / { ir::Ir } {
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    var guarded: bool[>..<] = [];
+    zero_guard_uses(s, guarded);
+    for k in 0..s.insts.len {
+        let operand = zero_guard_operand(f, s, guarded, k);
+        if operand < 0 {
+            continue;
+        }
+        for q in 0..events.len {
+            let e = events[q];
+            if zero_guard_admitted(f, cfg, s, k, operand, e, idom) {
+                let i = s.insts[k];
+                rws.push(Rw { kind: RW_ZERO_GUARD, inst: i, val: e.pointer, fact: q, arg: operand });
+                // Append a fresh operand run; do not mutate snapshot lists or
+                // any other instruction/block-call operand sharing that run.
+                var args: i64[>..<] = [];
+                for j in 0..s.recs[k].args.n {
+                    let chosen = if j == operand {
+                        e.offset
+                    } else {
+                        s.ops[s.ostart[k] + j]
+                    };
+                    args.push(ir::Ir::funcs()[f].vbase + chosen);
+                }
+                ir::Ir::insts()[i].args = ir::list_of(args);
+                break;
+            }
+        }
+    }
+}
+
+fn zero_guard_check(f: i64, cfg: Config, s: Snap&, metadata: SelectMeta&, events: const ir::ZeroEq[:], rws: const Rw[:]) -> i64 / { ir::Ir } {
+    if !fold_select_meta_check(f, s, metadata) || !same_layout(f, s) {
+        return 1;
+    }
+    var claims: i64[>..<] = [];
+    claims.resize(s.insts.len, -1);
+    for q in 0..rws.len {
+        let r = rws[q];
+        let k = hm_get(s.hkeys, s.hvals, r.inst);
+        if r.kind != RW_ZERO_GUARD || k < 0 || claims[k] >= 0 || r.fact < 0 || r.fact >= events.len {
+            return 1;
+        }
+        claims[k] = q;
+    }
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    var guarded: bool[>..<] = [];
+    zero_guard_uses(s, guarded);
+    var now: i64[>..] = [];
+    for p in 0..s.blocks.len {
+        let b = ir::Ir::blocks()[s.blocks[p]];
+        if !b.placed || b.last != s.insts[s.bstart[p + 1] - 1] || b.params.n != s.pstart[p + 1] - s.pstart[p] {
+            return 1;
+        }
+        for j in 0..b.params.n {
+            if ir::at(b.params, j) != ir::Ir::funcs()[f].vbase + s.params[s.pstart[p] + j] {
+                return 1;
+            }
+        }
+        var i = b.first;
+        for k in s.bstart[p]..s.bstart[p + 1] {
+            if i != s.insts[k] {
+                return 1;
+            }
+            let x = ir::Ir::insts()[i];
+            let old = s.recs[k];
+            if x.op != old.op || x.ty != old.ty || x.cc != old.cc || x.size != old.size || x.signed != old.signed
+                || x.imm != old.imm || x.ref != old.ref || x.blk != old.blk || x.next != old.next || x.facts != old.facts
+                || x.results.n != old.results.n || x.calls.first != old.calls.first || x.calls.n != old.calls.n
+                || !select_run_valid(x.args, ir::Ir::lists().len) || !select_run_valid(x.results, ir::Ir::lists().len)
+                || !select_run_valid(x.calls, ir::Ir::calls().len) {
+                return 1;
+            }
+            for j in 0..x.results.n {
+                if ir::at(x.results, j) != ir::Ir::funcs()[f].vbase + s.res[s.rstart[k] + j] {
+                    return 1;
+                }
+            }
+            for c in 0..x.calls.n {
+                let bc = ir::Ir::calls()[x.calls.first + c];
+                if !select_run_valid(bc.args, ir::Ir::lists().len) || bc.args.n != s.cn[s.cstart[k] + c] {
+                    return 1;
+                }
+            }
+            if !ops_now(f, s, k, now) {
+                return 1;
+            }
+            var operand = -1;
+            var replacement = -1;
+            if claims[k] >= 0 {
+                let r = rws[claims[k]];
+                operand = zero_guard_operand(f, s, guarded, k);
+                let e = events[r.fact];
+                if operand < 0 || r.arg != operand || r.val != e.pointer || !zero_guard_admitted(f, cfg, s, k, operand, e, idom) {
+                    return 1;
+                }
+                replacement = e.offset;
+            }
+            for j in 0..s.ostart[k + 1] - s.ostart[k] {
+                let expected = if j == operand {
+                    replacement
+                } else {
+                    s.ops[s.ostart[k] + j]
+                };
+                if now[j] != expected {
+                    return 1;
+                }
+            }
+            i = x.next;
+        }
+        if i >= 0 {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+fn zero_guard_run(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    var events: ir::ZeroEq[>..<] = [];
+    zero_guard_events(f, events);
+    if events.len == 0 {
+        return;
+    }
+    var before = Snap {};
+    snap_take(f, before);
+    var metadata = SelectMeta { owner: f, func: ir::Ir::funcs()[f], signature: ir::Ir::sigs()[ir::Ir::funcs()[f].sig] };
+    fold_select_meta_take(f, metadata);
+    var rws: Rw[>..<] = [];
+    zero_guard_func(f, cfg, before, events, rws);
+    let bad = zero_guard_check(f, cfg, before, metadata, events, rws);
+    st.invalid += bad;
+    if bad == 0 {
+        for r in rws {
+            ir::Ir::zero_eq()[events[r.fact].event].uses += 1;
+        }
+    }
+}

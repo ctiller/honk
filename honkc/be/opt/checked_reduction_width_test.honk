@@ -1,0 +1,236 @@
+// Checked I32 reductions remain scalar; modular I32 and checked I64 retain
+// vectorization. Replaying the retained old rewrite tests the checker directly.
+import os;
+import honkc from "../..";
+import honkc.be.types;
+import honkc.be.ir.ir;
+import honkc.be.ir.parse;
+import honkc.be.ir.print;
+import honkc.be.ir.verify;
+import honkc.be.ir.interp;
+import honkc.be.ir.edit;
+import honkc.be.opt.opt;
+import honkc.be.opt.vsnap;
+import honkc.be.opt.vec_emit;
+import honkc.be.opt.vec_plan;
+import honkc.be.opt.vvec_check;
+
+fn oracle(f: i64, wide: bool, checked: bool) -> bool / { ir::Ir, Stdio } {
+    let maximum: u64 = if wide {
+        9223372036854775807
+    } else {
+        2147483647
+    };
+    let minimum: u64 = maximum + 1;
+    let ns: u64[5] = [4, 1, 4, 4, 0];
+    let starts: u64[5] = [0, maximum - 1, maximum - 2, minimum, maximum];
+    // The interpreter returns low-width zero-extended bits, not sign extension.
+    let wants: u64[5] = [4, maximum, minimum + 1, minimum + 4, maximum];
+    for k in 0..5 {
+        var results: u64[>..] = [];
+        let code = ir::run(f, [ns[k], starts[k]], results, 10000);
+        let trap = k == 2 && checked;
+        let expected = if trap {
+            ir::TRAP_INT_OVF
+        } else {
+            ir::RUN_RETURNED
+        };
+        let value = if results.len == 1 {
+            results[0]
+        } else {
+            0
+        };
+        print(f"OUTCOME function={ir::name_of(ir::Ir::funcs()[f].name)} row={k} code={code} arity={results.len} value={value}");
+        if code != expected || (!trap && (results.len != 1 || results[0] != wants[k])) {
+            return false;
+        }
+    }
+    return true;
+}
+fn claims(src: const u8[:], name: const u8[:], out: u8[>..]&) {
+    let prefix = f"; run: %{name}(";
+    var from = 0;
+    for k in 0..src.len + 1 {
+        if k < src.len && src[k] != '\n' {
+            continue;
+        }
+        if k - from >= prefix.len && src[from..from + prefix.len] == prefix[..] {
+            out.append(src[from..k]);
+            out.push('\n');
+        }
+        from = k + 1;
+    }
+}
+fn normal(src: const u8[:], name: const u8[:], out: const u8[:], facts: bool) -> bool / { Os } {
+    with ir::Own(ir::State {}) {
+        ir::Ir::fact_cfg().check = facts;
+        var why: u8[>..] = [];
+        if !ir::parse(src, why) || ir::verify(why) != 0 {
+            print(why);
+            return false;
+        }
+        let f = ir::func_named(name);
+        let wide = name == "checked64";
+        let checked = name != "wrapping32";
+        if f < 0 || !oracle(f, wide, checked) {
+            return false;
+        }
+        var before: u8[>..] = [];
+        ir::print_module(before);
+        var snap = beopt::Snap {};
+        beopt::snap_take(f, snap);
+        var st = beopt::Stats {};
+        var wit: i64[>..<] = [];
+        let cfg = beopt::Config { facts: facts, vector: true };
+        beopt::vec_func(f, cfg, st, wit);
+        let invalid = beopt::vec_check(f, cfg, snap, wit);
+        why.clear();
+        let verified = ir::verify(why);
+        let expected = if name == "checked32" {
+            0
+        } else {
+            1
+        };
+        print(f"CHECK function={name} facts={facts} vectorized={st.vectorized} checker={invalid} verify={verified} witness={wit.len}");
+        if why.len > 0 {
+            print(why);
+        }
+        if st.vectorized != expected || invalid != 0 || verified != 0
+            || wit.len != (if expected == 0 {
+            0
+        } else {
+            8
+        }) || !oracle(f, wide, checked) {
+            return false;
+        }
+        var after: u8[>..] = [];
+        ir::print_module(after);
+        if expected == 0 && before[..] != after[..] {
+            return false;
+        }
+        var native: u8[>..] = [];
+        claims(src, name, native);
+        native.append(after);
+        match Fs::write_file(f"{out}/matrix/{name}-{facts}.clif", native) {
+            Ok _ => {},
+            Err _ => {
+                return false;
+            },
+        }
+        return true;
+    }
+}
+
+// Only a test candidate generator: bypass the new plan admission using the
+// OLD fixture's VF=4/bits=[0,32] request. vec_loop and its generated scalar/
+// vector code are unchanged. Compare the entire printed result to the actual
+// pre-fix failure artifact before testing the repaired checker. The candidate
+// is never interpreted, emitted natively or accepted as proof authority.
+fn old_plan(f: i64, wit: i64[>..<]&) -> bool / { ir::Ir } {
+    let old = ir::Ir::funcs()[f];
+    wit.append([old.bbase, old.sbase]);
+    ir::reopen_whole(f);
+    let fr = ir::Ir::funcs()[f];
+    var np: i64[>..<] = [];
+    beopt::pred_counts_open(f, old.nblocks, np);
+    let h = ir::at(fr.layout, 1);
+    var L = beopt::VLoop {};
+    if !beopt::vloop_shape(f, h, np, L) || !beopt::classify(f, L) {
+        ir::close_whole();
+        return false;
+    }
+    let ps = ir::Ir::blocks()[h].params;
+    if ps.n != 2 || ir::ty_of(ir::at(ps, 1)) != be::Ty.I32 || !L.checked[1] {
+        ir::close_whole();
+        return false;
+    }
+    var P = beopt::VPlan { vf: 4 };
+    P.bits.append([0, 32]);
+    L.vf = 4;
+    beopt::vec_loop(f, L, P, wit);
+    var layout: i64[>..<] = [];
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        if b == h {
+            for j in 1..5 {
+                layout.push(wit[2 + j]);
+            }
+        }
+        layout.push(b);
+    }
+    ir::set_layout_of(f, layout);
+    ir::close_whole();
+    return true;
+}
+fn rejected_old(src: const u8[:], saved: const u8[:], out: const u8[:], facts: bool) -> bool / { Os } {
+    with ir::Own(ir::State {}) {
+        var why: u8[>..] = [];
+        if !ir::parse(src, why) || ir::verify(why) != 0 {
+            return false;
+        }
+        let f = ir::func_named("checked32");
+        var snap = beopt::Snap {};
+        beopt::snap_take(f, snap);
+        var wit: i64[>..<] = [];
+        if !old_plan(f, wit) || wit.len != 8 {
+            return false;
+        }
+        var after: u8[>..] = [];
+        ir::print_module(after);
+        let identical = after[..] == saved;
+        match Fs::write_file(f"{out}/replayed-old-{facts}.clif", after) {
+            Ok _ => {},
+            Err _ => {
+                return false;
+            },
+        }
+        let cfg = beopt::Config { facts: facts, vector: true };
+        let rejected = beopt::vec_check(f, cfg, snap, wit);
+        // Keep malformed IR separate from the native matrix. The full vector
+        // checker must reject it itself, before the general verifier is needed.
+        why.clear();
+        let verified = ir::verify(why);
+        print(f"OLD_REPLAY facts={facts} identical={identical} witness={wit.len} checker={rejected} verify={verified}");
+        return identical && rejected > 0 && verified == 2;
+    }
+}
+program main(args: const u8[:][:]) -> i64 / { Os, Foreign } stack(64 << 20) {
+    if args.len != 4 {
+        return 1;
+    }
+    var src: u8[>..] = [];
+    var saved: u8[>..] = [];
+    match Fs::read_file(args[1]) {
+        Ok data => {
+            src.append(data.value);
+        },
+        Err _ => {
+            return 1;
+        },
+    }
+    match Fs::read_file(args[2]) {
+        Ok data => {
+            saved.append(data.value);
+        },
+        Err _ => {
+            return 1;
+        },
+    }
+    var failed = 0;
+    for facts in [false, true] {
+        for name in ["checked32", "wrapping32", "checked64"] {
+            if !normal(src, name, args[3], facts) {
+                failed++;
+            }
+        }
+        if !rejected_old(src, saved, args[3], facts) {
+            failed++;
+        }
+    }
+    print(f"6 producer controls, 60 interpreter outcomes, 2 independent old-rewrite rejections, {failed} failed");
+    return if failed == 0 {
+        0
+    } else {
+        1
+    };
+}

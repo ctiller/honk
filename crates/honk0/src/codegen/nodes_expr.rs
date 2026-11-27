@@ -168,14 +168,21 @@ impl<'a> CodeGen<'a> {
             (l, r)
         };
         let cmp = cmp_str(op);
-        if isint && is_unsigned(self.int_stg(lt)) {
-            // Always false or true, and spelled so, as a C compiler warns of
-            // such a comparison.
+        if isint {
+            // Lengths and capacities are nonnegative even when their Honk
+            // type is signed and their C representation is narrower.
+            let nonnegative = |n: NodeId| {
+                let node = &self.ast.nodes[n];
+                is_unsigned(self.int_stg(lt))
+                    || (matches!(node.kind, NodeKind::Dot { .. })
+                        && (node.member == crate::builtins::BuiltinKind::Len as i32
+                            || node.member == crate::builtins::BuiltinKind::Cap as i32))
+            };
             let fixed = match op {
-                TType::Lt if rzero => Some((&lc, 0)),
-                TType::GtEq if rzero => Some((&lc, 1)),
-                TType::Gt if lzero => Some((&rc, 0)),
-                TType::LtEq if lzero => Some((&rc, 1)),
+                TType::Lt if rzero && nonnegative(lhs) => Some((&lc, 0)),
+                TType::GtEq if rzero && nonnegative(lhs) => Some((&lc, 1)),
+                TType::Gt if lzero && nonnegative(rhs) => Some((&rc, 0)),
+                TType::LtEq if lzero && nonnegative(rhs) => Some((&rc, 1)),
                 _ => None,
             };
             if let Some((x, v)) = fixed {

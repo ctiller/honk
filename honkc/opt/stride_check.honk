@@ -1,0 +1,221 @@
+// Independent final-tree proof: no producer control-flow/eligibility helper.
+namespace sestride;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import front.clone_walk;
+import opt.metadata_types;
+import opt.metadata_layout;
+import opt.metadata_check;
+import .stride_types;
+import .stride_layout;
+
+fn node_count(root: i64, n: i64) -> i64 {
+    if root < 0 {
+        return 0;
+    }
+    var count = if root == n {
+        1
+    } else {
+        0
+    };
+    clone::children(root) {
+        child => count += node_count(child, n);
+    };
+    return count;
+}
+fn owned_local(root: i64, v: i64) -> bool {
+    if v < 0 || v >= core::Core::vardefs().len {
+        return false;
+    }
+    let d = core::Core::vardefs()[v];
+    return !d.is_param && !d.is_global && owned_declarations(root, v) == 1;
+}
+fn loop_binder_matches(vdef: i64, element: i64) -> bool {
+    if vdef < 0 || vdef >= core::Core::vardefs().len {
+        return false;
+    }
+    var ty = semeta::plain(core::Core::vardefs()[vdef].ty);
+    if ty < 0 {
+        return false;
+    }
+    match core::Core::types()[ty].kind {
+        Ref r => {
+            if r.optional || r.has_len {
+                return false;
+            }
+            ty = semeta::plain(r.sub);
+        },
+        _ => {},
+    }
+    return enum_instance(ty) == enum_instance(element);
+}
+fn pure_arm(arm: core::MatchArm) -> bool {
+    let fake = semeta::Plan { sid: -1, region: arm.body, binder: arm.binder,
+        producer: -1, consumer: -2, field: -1, array_type: -1 };
+    var tokens: i64[>..] = [];
+    // Reuse the existing independent scalar-effect checker, not producer
+    // events. No fake witness is ever passed to metadata's validate/consumer.
+    return semeta::audit(arm.body, fake, tokens) && tokens.len == 0;
+}
+fn tail_snapshot(p: Plan, metadata: const semeta::Plan[:]) -> bool {
+    if p.tail < 0 {
+        return p.tail == -1 && p.producer == -1;
+    }
+    for m in metadata {
+        if m.sid == p.sid && m.region == p.region && m.binder == p.binder
+            && m.field == p.tail && m.producer == p.producer && semeta::validate(m) {
+            return true;
+        }
+    }
+    return false;
+}
+fn validate_loop(sid: i64, loop_node: i64, plans: const Plan[:], metadata: const semeta::Plan[:]) -> bool {
+    if sid < 0 || sid >= core::fnspecs_len() || loop_node < 0 || loop_node >= core::Core::nodes().len {
+        return false;
+    }
+    let root = core::spec_at(sid).body;
+    if root < 0 || node_count(root, loop_node) != 1 {
+        return false;
+    }
+    let loop_binding = core::Core::nodes()[loop_node].vdef;
+    var body = -1;
+    var iterator = -1;
+    match core::Core::nodes()[loop_node].kind {
+        ForLoop f => {
+            body = f.body;
+            match core::Core::nodes()[f.iter].kind {
+                Ident _ => {
+                    iterator = core::Core::nodes()[f.iter].vdef;
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+        _ => {
+            return false;
+        },
+    }
+    if !owned_local(root, iterator) {
+        return false;
+    }
+    let element = array_element(iterator);
+    let inst = enum_instance(element);
+    if inst < 0 || !loop_binder_matches(loop_binding, element) {
+        return false;
+    }
+    var assignment = -1;
+    match core::Core::nodes()[body].kind {
+        Block b => {
+            if b.tail >= 0 || core::len(b.stmts) != 1 {
+                return false;
+            }
+            assignment = core::at(b.stmts, 0);
+        },
+        _ => {
+            return false;
+        },
+    }
+    var accumulator = -1;
+    var matched = -1;
+    match core::Core::nodes()[assignment].kind {
+        Assign a => {
+            if a.op != core::TType.PlusEq {
+                return false;
+            }
+            matched = a.rhs;
+            match core::Core::nodes()[a.lhs].kind {
+                Ident _ => {
+                    accumulator = core::Core::nodes()[a.lhs].vdef;
+                    if !semeta::fixed_integer(core::Core::nodes()[a.lhs].expr_type) {
+                        return false;
+                    }
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+        _ => {
+            return false;
+        },
+    }
+    if !owned_local(root, accumulator) || accumulator == iterator || accumulator == loop_binding
+        || !semeta::fixed_integer(core::Core::vardefs()[accumulator].ty) {
+        return false;
+    }
+    var arms = core::empty();
+    match core::Core::nodes()[matched].kind {
+        MatchExpr m => {
+            match core::Core::nodes()[m.scrutinee].kind {
+                Ident _ => {
+                    if core::Core::nodes()[m.scrutinee].vdef != loop_binding {
+                        return false;
+                    }
+                },
+                _ => {
+                    return false;
+                },
+            }
+            arms = m.arms;
+        },
+        _ => {
+            return false;
+        },
+    }
+    let variants = core::Core::enums()[core::Core::enuminsts()[inst].en].variants;
+    if core::len(arms) != core::len(variants) {
+        return false;
+    }
+    var count = 0;
+    for p in plans {
+        if p.sid == sid && p.loop_node == loop_node {
+            count++;
+        }
+    }
+    if count != core::len(arms) {
+        return false;
+    }
+    for vi in 0..core::len(variants) {
+        var found = 0;
+        for i in 0..core::len(arms) {
+            let a = core::Core::arms()[core::at(arms, i)];
+            if a.pat < 0 || core::Core::patterns()[a.pat].is_wildcard || core::len(a.variants) != 1 {
+                return false;
+            }
+            if core::at(a.variants, 0) != vi {
+                continue;
+            }
+            if !pure_arm(a) || node_count(root, a.body) != 1 {
+                return false;
+            }
+            let typed = fields(element, vi);
+            if a.binder < 0 {
+                if core::len(typed) != 0 {
+                    return false;
+                }
+            } else if !binder_is(element, vi, a.binder) || a.binder == accumulator {
+                return false;
+            }
+            let tail = tail_field(element, vi);
+            if tail == -2 {
+                return false;
+            }
+            for p in plans {
+                if p.sid != sid || p.loop_node != loop_node || p.variant_index != vi {
+                    continue;
+                }
+                if p.match_node != matched || p.iterator != iterator || p.element_type != element || p.accumulator != accumulator
+                    || p.region != a.body || p.binder != a.binder || p.tail != tail || !tail_snapshot(p, metadata) {
+                    return false;
+                }
+                found++;
+            }
+        }
+        if found != 1 {
+            return false;
+        }
+    }
+    return true;
+}

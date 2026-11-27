@@ -10,27 +10,23 @@ import .tc;
 import .tc_flow_scope;
 import .tc_exprs_lval;
 import .tc_exprs_fit_bounds;
+import .tc_local_constant_eval;
+import core.list;
+import front.clone;
 
 // Checked metadata is separate from the ordinary typed expression value.
 fn integer_initializer_value(init: i64, checked: core::Val, ann: i64, value: core::Val&) -> bool {
     value = checked;
+    if !checked.notconst || ann >= 0 {
+        var computed = core::val_default();
+        if checked_numeric_constant(init, computed) && computed.ck == core::ConstKind.Int {
+            value = computed;
+        }
+    }
     if value.ck != core::ConstKind.Int && !value.notconst {
-        match core::Core::nodes()[init].kind {
-            Ident id => {},
-            _ => {
-                return false;
-            },
-        }
-        let d = core::Core::nodes()[init].vdef;
-        if d < 0 {
+        if !checked_numeric_constant(init, value) || value.ck != core::ConstKind.Int {
             return false;
         }
-        var literal = false;
-        value = core::val_default();
-        if !local_integer_value(d, init, value, literal, -1) {
-            return false;
-        }
-        value.constfrom = d;
     }
     let ty = if ann >= 0 {
         ann
@@ -54,6 +50,134 @@ fn integer_initializer_value(init: i64, checked: core::Val, ann: i64, value: cor
         },
     }
     return true;
+}
+
+fn local_scalar_constant(d: i64) -> bool {
+    if local_integer_constant(d) {
+        return true;
+    }
+    let vd = core::Core::vardefs()[d];
+    if vd.is_var || vd.is_param || vd.ref_write >= 0 || !vd.const_flt || vd.ty < 0 {
+        return false;
+    }
+    let plain = core::plain_of(vd.ty);
+    return match core::Core::types()[plain].kind {
+        PrimFloat p => true,
+        _ => false,
+    };
+}
+
+// Capture once in the initializer's lexical scope, without turning
+// annotated integer reads into adaptable literals.
+fn cache_binding_constant(d: i64, init: i64, checked: core::Val, ann: i64, is_var: bool, by_ref: bool, global: bool) {
+    var value = checked;
+    var integer = false;
+    if !is_var && !by_ref {
+        integer = integer_initializer_value(init, checked, ann, value);
+    }
+    if !integer {
+        value = checked;
+        if !is_var && !by_ref && value.ck != core::ConstKind.Flt {
+            var computed = core::val_default();
+            if checked_numeric_constant(init, computed) && computed.ck == core::ConstKind.Flt {
+                value = computed;
+            }
+        }
+    }
+    let floating = value.ck == core::ConstKind.Flt;
+    var float_literal = false;
+    if checked.ty >= 0 {
+        // plain_of may append a const twin; obtain its ID before borrowing
+        // the type array so the index sees the array's updated length.
+        let plain = core::plain_of(checked.ty);
+        match core::Core::types()[plain].kind {
+            PrimFloat p => {
+                float_literal = !p.is_f32 && tc::lit_float(checked);
+            },
+            _ => {},
+        }
+    }
+    // Knowing a value for constant contexts does not make its ordinary
+    // reads adaptable. In particular, explicit casts and index values keep
+    // their checked type even when the initializer evaluator knows a value.
+    let integer_literal = checked.ck == core::ConstKind.Int || checked.notconst;
+    let literal = !is_var && ann < 0 && !by_ref && (integer_literal || float_literal);
+    core::Core::vardefs()[d].const_int = integer;
+    core::Core::vardefs()[d].const_lit = literal;
+    core::Core::vardefs()[d].const_not = literal && value.notconst;
+    core::Core::vardefs()[d].const_val = if value.notconst {
+        ~value.litlo
+    } else {
+        value.ival
+    };
+    core::Core::vardefs()[d].const_uns = value.uns;
+    core::Core::vardefs()[d].const_flt = floating;
+    core::Core::vardefs()[d].const_fval = value.fval;
+    core::Core::vardefs()[d].const_from = if literal || integer || floating {
+        value.constfrom
+    } else {
+        -1
+    };
+}
+
+// Local floating constants use their cached value. Keep a direct literal's
+// spelling so its later f32 destination can round the original decimal.
+fn local_expansion_constant(n: i64) -> i64 {
+    let node = core::Core::nodes()[n];
+    if node.global_scope {
+        return -1;
+    }
+    var d = -1;
+    match node.kind {
+        Ident x => {
+            d = tc::lookup_var(x.name, x.ns, -1);
+        },
+        _ => {
+            return -1;
+        },
+    }
+    if d < 0 || core::Core::vardefs()[d].is_global || !local_scalar_constant(d) {
+        return -1;
+    }
+    let vd = core::Core::vardefs()[d];
+    if !vd.const_flt {
+        return -1;
+    }
+    tc::require_assigned(d, n);
+    let mark = tc::Tc::constuses().len;
+    tc::Tc::constuses().push(ConstUse { at: n, what: core::intern("const for source"), named: d });
+    var cur = d;
+    while cur >= 0 {
+        tc::rely_on_constant(mark, cur);
+        cur = core::Core::vardefs()[cur].const_from;
+    }
+    tc::Tc::trim_constuses(mark);
+    var result = core::new_node(core::NodeKind.FltLit { val: vd.const_fval, attr: 0 }, node.line);
+    let declaration = tc::Tc::var_info()[d].decl;
+    if declaration >= 0 {
+        match core::Core::nodes()[declaration].kind {
+            VarDecl x => {
+                let defs = core::defs_of(declaration);
+                for i in 0..core::len(defs) {
+                    if core::at(defs, i) != d || i >= core::len(x.inits) {
+                        continue;
+                    }
+                    let init = core::at(x.inits, i);
+                    match core::Core::nodes()[init].kind {
+                        FltLit x => {
+                            result = clone::clone_tree(init);
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if !vd.const_lit {
+        core::set_fixed_type(result, core::plain_of(vd.ty));
+    }
+    return result;
 }
 
 fn local_integer_constant(d: i64) -> bool {

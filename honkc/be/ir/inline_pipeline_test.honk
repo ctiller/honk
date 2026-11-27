@@ -1,0 +1,253 @@
+// Full inlining pipeline: interpreter outcomes and call-shape budgets.
+import os;
+import honkc from "../..";
+import honkc.be.ir.ir;
+import honkc.be.ir.build;
+import honkc.be.opt.dce;
+import honkc.be.opt.opt;
+import honkc.be.ir.parse;
+import honkc.be.ir.print;
+import honkc.be.ir.verify;
+import honkc.be.ir.interp;
+import honkc.be.ir.cfg_edit;
+import honkc.be.opt.vcfg;
+
+fn check_proven_facts(src: const u8[:]) -> bool {
+    let marker = "; check-facts: proven";
+    for i in 0..src.len {
+        if src.len - i >= marker.len && src[i..i + marker.len] == marker {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn cfg_trim(s: const u8[:]) -> const u8[:] {
+    var a = 0;
+    var b = s.len;
+    while a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r') {
+        a++;
+    }
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r') {
+        b--;
+    }
+    return s[a..b];
+}
+
+fn claim(c: const u8[:], out: u8[>..]&) -> bool / { ir::Ir } {
+    var open = 0;
+    while open < c.len && c[open] != '(' {
+        open++;
+    }
+    var close = open;
+    while close < c.len && c[close] != ')' {
+        close++;
+    }
+    var eq = close;
+    while eq + 1 < c.len && !(c[eq] == '=' && c[eq + 1] == '=') {
+        eq++;
+    }
+    if c.len == 0 || c[0] != '%' || eq + 1 >= c.len {
+        return false;
+    }
+    let f = ir::func_named(c[1..open]);
+    if f < 0 {
+        return false;
+    }
+    let sig = ir::Ir::sigs()[ir::Ir::funcs()[f].sig];
+    var args: u64[>..] = [];
+    var from = open + 1;
+    for j in open + 1..close + 1 {
+        if j == close || c[j] == ',' {
+            let t = cfg_trim(c[from..j]);
+            if t.len > 0 {
+                if args.len >= sig.params.n {
+                    return false;
+                }
+                let v, ok = ir::parse_value(t, ir::Ir::tys()[sig.params.first + args.len]);
+                if !ok {
+                    return false;
+                }
+                args.push(v);
+            }
+            from = j + 1;
+        }
+    }
+    var results: u64[>..] = [];
+    let code = ir::run(f, args, results, 1000000);
+    if code == ir::RUN_RETURNED {
+        for k in 0..results.len {
+            if k > 0 {
+                out.append(", ");
+            }
+            ir::format_value(out, ir::Ir::tys()[sig.results.first + k], results[k]);
+        }
+    } else {
+        out.append("trap ");
+        ir::trap_name(code, out);
+    }
+    let want = cfg_trim(c[eq + 2..]);
+    if code != ir::RUN_RETURNED {
+        return out[..] == want;
+    }
+    var at = 0;
+    var result = 0;
+    for j in 0..want.len + 1 {
+        if j == want.len || want[j] == ',' {
+            let part = cfg_trim(want[at..j]);
+            if part.len > 0 {
+                if result >= results.len {
+                    return false;
+                }
+                let bits, valid = ir::parse_value(part, ir::Ir::tys()[sig.results.first + result]);
+                if !valid || bits != results[result] {
+                    return false;
+                }
+                result++;
+            }
+            at = j + 1;
+        }
+    }
+    return result == results.len;
+}
+
+fn claims(src: const u8[:], out: u8[>..]&) -> bool / { ir::Ir, Stdio } {
+    var from = 0;
+    for j in 0..src.len + 1 {
+        if j < src.len && src[j] != '\n' {
+            continue;
+        }
+        let t = cfg_trim(src[from..j]);
+        from = j + 1;
+        if t.len >= 7 && t[..7] == "; run: " {
+            var got: u8[>..] = [];
+            if !claim(t[7..], got) {
+                print(f"oracle failed: {t}: {got}");
+                return false;
+            }
+            out.append(got);
+            out.push('\n');
+        }
+    }
+    return true;
+}
+
+fn pipeline_shapes(src: const u8[:], stats: beopt::Stats) -> bool / { ir::Ir } {
+    var from = 0;
+    for j in 0..src.len + 1 {
+        if j < src.len && src[j] != '\n' {
+            continue;
+        }
+        let line = cfg_trim(src[from..j]);
+        from = j + 1;
+        let prefix = "; full-shape: ";
+        let counter = "; full-inlined: ";
+        if line.len > counter.len && line[..counter.len] == counter {
+            let value, ok = ir::parse_value(cfg_trim(line[counter.len..]), be::Ty.I64);
+            if !ok || value != stats.inlined as! u64 {
+                return false;
+            }
+        }
+        if line.len <= prefix.len || line[..prefix.len] != prefix {
+            continue;
+        }
+        let words = line[prefix.len..];
+        var tokens: i64[>..] = [];
+        var start = 0;
+        for k in 0..words.len + 1 {
+            if k == words.len || words[k] == ' ' {
+                if k > start {
+                    tokens.push(start);
+                    tokens.push(k);
+                }
+                start = k + 1;
+            }
+        }
+        if tokens.len != 10 {
+            return false;
+        }
+        let fname = words[tokens[0]..tokens[1]];
+        let target = words[tokens[4]..tokens[5]];
+        if fname.len < 2 || target.len < 2 {
+            return false;
+        }
+        let f = ir::func_named(fname[1..]);
+        let g = ir::func_named(target[1..]);
+        let value, ok = ir::parse_value(words[tokens[8]..tokens[9]], be::Ty.I64);
+        if !ok || f < 0 || g < 0 {
+            return false;
+        }
+        var calls = 0;
+        let fr = ir::Ir::funcs()[f];
+        for k in 0..fr.layout.n {
+            var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+            while i >= 0 {
+                let x = ir::Ir::insts()[i];
+                if x.op == ir::Op.Call && x.ref == g {
+                    calls++;
+                }
+                i = x.next;
+            }
+        }
+        if calls as! u64 != value {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn pipeline_one(src: const u8[:]) -> bool {
+    with ir::Own(ir::State {}) {
+        var err: u8[>..] = [];
+        if !ir::parse(src, err) || ir::verify(err) != 0 {
+            print(f"bad input: {err}");
+            return false;
+        }
+        ir::Ir::fact_cfg().check = check_proven_facts(src);
+        ir::Ir::fact_cfg().min = ir::Tier.Proven;
+        var before: u8[>..] = [];
+        if !claims(src, before) {
+            return false;
+        }
+        var stats = beopt::Stats {};
+        beopt::optimize(beopt::Config {}, stats);
+        if stats.invalid != 0 || ir::verify(err) != 0 {
+            print(f"bad output: {err}");
+            return false;
+        }
+        var after: u8[>..] = [];
+        return claims(src, after) && before[..] == after[..] && pipeline_shapes(src, stats);
+    }
+}
+
+program main(args: const u8[:][:]) -> i64 / { Os, Foreign } {
+    if args.len < 2 {
+        print("usage: inline_pipeline_test <fixture> ...");
+        return 1;
+    }
+    var total = 0;
+    var bad = 0;
+    for path in args[1..] {
+        var src: u8[>..] = [];
+        match Fs::read_file(path) {
+            Ok v => {
+                src.append(v.value);
+            },
+            Err e => {
+                print(f"cannot read {path}");
+                return 1;
+            },
+        }
+        total++;
+        if !pipeline_one(src) {
+            print(f"FAILED {path}");
+            bad++;
+        }
+    }
+    print(f"leaf full pipeline: {total} modules, {bad} failed");
+    return if bad > 0 {
+        1
+    } else {
+        0
+    };
+}

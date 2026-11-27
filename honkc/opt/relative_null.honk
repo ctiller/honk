@@ -1,0 +1,323 @@
+// Experimental, in-process only. No query JSON and no persistent IDs.
+// A field's source-language encoding contract; IR binding is checked separately.
+namespace semrel;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import front.clone_walk;
+
+struct Request { sid: i64, node: i64 }
+struct Plan {
+    request: Request, object: i64, binder: i64, object_type: i64,
+    structure: i64, instance: i64, field: i64, declaration: i64,
+    field_type: i64, offset: i64, width: i64,
+    pool: i64 = -1, pool_type: i64 = -1, receiver_value: bool = false,
+}
+fn width(t: i64) -> i64 {
+    if t < 0 || t >= core::Core::types().len {
+        return -1;
+    }
+    match core::Core::types()[t].kind {
+        PrimInt p => {
+            return match p.v {
+                I8,
+                U8 => 1,
+                I16,
+                U16 => 2,
+                I32,
+                U32 => 4,
+                I64,
+                U64 => 8,
+                _ => -1,
+            };
+        },
+        PrimFloat f => {
+            return if f.is_f32 {
+                4
+            } else {
+                8
+            };
+        },
+        Ref r => {
+            if !r.has_len {
+                return -1;
+            }
+            return match r.len_storage {
+                I8,
+                U8 => 1,
+                I16,
+                U16 => 2,
+                I32,
+                U32 => 4,
+                I64,
+                U64 => 8,
+                _ => -1,
+            };
+        },
+        _ => {
+            return -1;
+        },
+    }
+}
+fn derive(r: Request) -> Plan, bool {
+    var p = Plan { request: r, object: -1, binder: -1, object_type: -1,
+        structure: -1, instance: -1, field: -1, declaration: -1,
+        field_type: -1, offset: 0, width: 0 };
+    if r.node < 0 || r.node >= core::Core::nodes().len {
+        return p, false;
+    }
+    let n = core::Core::nodes()[r.node];
+    match n.kind {
+        Dot d => {
+            p.object = d.obj;
+        },
+        _ => {
+            return p, false;
+        },
+    }
+    if p.object < 0 || p.object >= core::Core::nodes().len || n.variant >= 0 || core::member_of(r.node) >= 0 {
+        return p, false;
+    }
+    let o = core::Core::nodes()[p.object];
+    match o.kind {
+        Ident _ => {},
+        _ => {
+            return p, false;
+        },
+    }
+    p.binder = o.vdef;
+    if p.binder < 0 || p.binder >= core::Core::vardefs().len {
+        return p, false;
+    }
+    p.object_type = core::Core::vardefs()[p.binder].ty;
+    if p.object_type < 0 || p.object_type >= core::Core::types().len {
+        return p, false;
+    }
+    match core::Core::types()[p.object_type].kind {
+        Ref q => {
+            if q.has_len || q.optional {
+                return p, false;
+            }
+            p.structure = q.sub;
+        },
+        Struct _ => {
+            p.receiver_value = true;
+            p.structure = p.object_type;
+        },
+        _ => {
+            return p, false;
+        },
+    }
+    if p.structure < 0 || p.structure >= core::Core::types().len {
+        return p, false;
+    }
+    match core::Core::types()[p.structure].kind {
+        Struct s => {
+            p.instance = s.inst;
+        },
+        _ => {
+            return p, false;
+        },
+    }
+    if p.instance < 0 || p.instance >= core::Core::structinsts().len {
+        return p, false;
+    }
+    let si = core::Core::structinsts()[p.instance];
+    if !si.validated || si.failed || si.sclass != core::SizeClass.Fixed {
+        return p, false;
+    }
+    let fields = core::Core::structs()[si.st].fields;
+    p.field = n.field_idx;
+    if p.field < 0 || p.field >= core::len(fields) || p.field >= core::len(si.ftypes) || p.field > 32 {
+        return p, false;
+    }
+    for k in 0..p.field {
+        let decl = core::Core::fields()[core::at(fields, k)];
+        if decl.is_pad {
+            return p, false;
+        }
+        let w = width(core::at(si.ftypes, k));
+        if w < 0 {
+            return p, false;
+        }
+        p.offset += w;
+    }
+    p.declaration = core::at(fields, p.field);
+    if core::Core::fields()[p.declaration].is_pad {
+        return p, false;
+    }
+    p.field_type = core::at(si.ftypes, p.field);
+    p.width = width(p.field_type);
+    if p.width < 0 {
+        return p, false;
+    }
+    match core::Core::types()[p.field_type].kind {
+        Ref q => {
+            p.pool = q.pool;
+            if q.pool >= 0 {
+                if q.pool >= core::Core::vardefs().len {
+                    return p, false;
+                }
+                p.pool_type = core::Core::vardefs()[q.pool].ty;
+                return p, q.has_len && q.optional && p.pool_type >= 0
+                    && p.pool_type < core::Core::types().len;
+            }
+            return p, q.has_len && q.optional && !p.receiver_value;
+        },
+        _ => {
+            return p, false;
+        },
+    }
+}
+struct Walk { seen: i64 = 0, found: i64 = 0, exhausted: bool = false }
+fn occurrences(n: i64, wanted: i64, depth: i64, s: Walk&) {
+    if n < 0 {
+        return;
+    }
+    if depth > 128 || s.seen >= 4096 {
+        s.exhausted = true;
+        return;
+    }
+    s.seen++;
+    if n == wanted {
+        s.found++;
+    }
+    clone::children(n) {
+        child => occurrences(child, wanted, depth + 1, s);
+    };
+}
+
+// Independent checker: no derive call, no source-origin/name matching.
+fn check(p: Plan) -> bool {
+    let r = p.request;
+    if r.sid < 0 || r.sid >= core::fnspecs_len() || r.node < 0 || r.node >= core::Core::nodes().len {
+        return false;
+    }
+    let spec = core::spec_at(r.sid);
+    if !spec.live || spec.body < 0 {
+        return false;
+    }
+    var walk = Walk {};
+    occurrences(spec.body, r.node, 0, walk);
+    if walk.exhausted || walk.found != 1 {
+        return false;
+    }
+    let n = core::Core::nodes()[r.node];
+    match n.kind {
+        Dot d => {
+            if d.obj != p.object {
+                return false;
+            }
+        },
+        _ => {
+            return false;
+        },
+    }
+    if n.variant >= 0 || core::member_of(r.node) >= 0 || n.field_idx != p.field
+        || p.object < 0 || p.object >= core::Core::nodes().len {
+        return false;
+    }
+    let o = core::Core::nodes()[p.object];
+    match o.kind {
+        Ident _ => {},
+        _ => {
+            return false;
+        },
+    }
+    if o.vdef != p.binder || p.binder < 0 || p.binder >= core::Core::vardefs().len {
+        return false;
+    }
+    if core::Core::vardefs()[p.binder].ty != p.object_type || o.expr_type != p.object_type
+        || p.object_type < 0 || p.object_type >= core::Core::types().len {
+        return false;
+    }
+    match core::Core::types()[p.object_type].kind {
+        Ref q => {
+            if q.has_len || q.optional || q.sub != p.structure || p.receiver_value {
+                return false;
+            }
+        },
+        Struct _ => {
+            if !p.receiver_value || p.structure != p.object_type || p.pool < 0 {
+                return false;
+            }
+        },
+        _ => {
+            return false;
+        },
+    }
+    if p.structure < 0 || p.structure >= core::Core::types().len {
+        return false;
+    }
+    var st = -1;
+    match core::Core::types()[p.structure].kind {
+        Struct s => {
+            if s.inst != p.instance {
+                return false;
+            }
+            st = s.st;
+        },
+        _ => {
+            return false;
+        },
+    }
+    if p.instance < 0 || p.instance >= core::Core::structinsts().len || st < 0 || st >= core::Core::structs().len {
+        return false;
+    }
+    let si = core::Core::structinsts()[p.instance];
+    if si.st != st || !si.validated || si.failed || si.sclass != core::SizeClass.Fixed {
+        return false;
+    }
+    let fields = core::Core::structs()[st].fields;
+    if p.field < 0 || p.field > 32 || p.field >= core::len(fields) || p.field >= core::len(si.ftypes)
+        || core::at(fields, p.field) != p.declaration || core::at(si.ftypes, p.field) != p.field_type {
+        return false;
+    }
+    var sum = 0;
+    for k in 0..p.field + 1 {
+        let id = core::at(fields, k);
+        if id < 0 || id >= core::Core::fields().len || core::Core::fields()[id].is_pad {
+            return false;
+        }
+        let w = width(core::at(si.ftypes, k));
+        if w <= 0 {
+            return false;
+        }
+        if k == p.field {
+            if sum != p.offset || w != p.width {
+                return false;
+            }
+        } else {
+            sum += w;
+        }
+    }
+    match core::Core::types()[p.field_type].kind {
+        Ref q => {
+            if !q.has_len || !q.optional || q.pool != p.pool || width(p.field_type) != p.width
+                || n.expr_type < 0 || n.expr_type >= core::Core::types().len {
+                return false;
+            }
+            if p.pool >= 0 {
+                if p.pool >= core::Core::vardefs().len || p.pool_type < 0
+                    || p.pool_type >= core::Core::types().len
+                    || core::Core::vardefs()[p.pool].ty != p.pool_type {
+                    return false;
+                }
+            } else if p.pool_type != -1 || p.receiver_value {
+                return false;
+            }
+            // A stored relative field loads as a plain optional reference (§3.9).
+            match core::Core::types()[n.expr_type].kind {
+                Ref value => {
+                    return !value.has_len && value.optional && value.sub == q.sub;
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+        _ => {
+            return false;
+        },
+    }
+}

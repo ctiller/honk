@@ -1,0 +1,311 @@
+// Conservative descriptor provenance for tops.honk. Unknown pointers are
+// never redirected. Globals precede main's sp; callee_sp starts after the
+// caller's live stacks and argument/result destinations (call.honk). Thus
+// parameter descriptors cannot alias the callee's own stack entries. The
+// runtime gives each worker its own table. Escaping any owned descriptor
+// disables the entire plan, including arithmetic and block-argument uses.
+namespace lower;
+import demand.be_ir;
+import be.types;
+import be.ir.ir;
+import be.ir.verify;
+
+root struct TopProvenance {
+    rel: i64[>..] = [],
+    seed: i64[>..] = [],
+    frame: i64[>..] = [],
+    escaped: bool[>..] = [],
+    mask: u64[>..] = [],
+    slotmask: u64[>..] = [],
+    known: i64[>..] = [],
+    eligible: bool[>..] = [],
+    original: i64[>..] = [],
+    cache: i64[>..] = [],
+    active: u64 = 0,
+}
+
+fn tops_frame(f: i64, p: TopProvenance&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    p.frame.resize(fr.nvals, -1);
+    p.escaped.resize(fr.nslots, false);
+    for bi in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, bi)].first;
+        while i >= 0 {
+            let n = ir::Ir::insts()[i];
+            if n.op == ir::Op.StackAddr && ir::Ir::slots()[n.ref].size == 8 {
+                if n.imm == 0 {
+                    p.frame[ir::res(i, 0) - fr.vbase] = n.ref - fr.sbase;
+                } else {
+                    p.escaped[n.ref - fr.sbase] = true;
+                }
+            }
+            i = n.next;
+        }
+    }
+    for bi in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, bi)].first;
+        while i >= 0 {
+            let n = ir::Ir::insts()[i];
+            for j in 0..n.args.n {
+                let s = p.frame[ir::arg(i, j) - fr.vbase];
+                if s < 0 {
+                    continue;
+                }
+                let address = (n.op == ir::Op.Load && j == 0) || (n.op == ir::Op.Store && j == 1);
+                if !address || n.size != 8 || n.imm != 0 {
+                    p.escaped[s] = true;
+                }
+            }
+            for c in n.calls.first..n.calls.first + n.calls.n {
+                let args = ir::Ir::calls()[c].args;
+                for j in 0..args.n {
+                    let s = p.frame[ir::at(args, j) - fr.vbase];
+                    if s >= 0 {
+                        p.escaped[s] = true;
+                    }
+                }
+            }
+            i = n.next;
+        }
+    }
+}
+
+// May-origins, including through slots with conflicting stores. This is
+// used for escapes and ambiguous accesses, never to prove an exact alias.
+fn tops_masks(f: i64, p: TopProvenance&) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    p.mask.resize(fr.nvals, 0);
+    p.slotmask.resize(fr.nslots, 0);
+    for v in 0..fr.nvals {
+        if p.seed[v] >= 0 {
+            p.mask[v] = (1 as u64) << p.seed[v];
+        }
+    }
+    var changed = true;
+    var rounds = 0;
+    while changed && rounds < 256 {
+        changed = false;
+        rounds++;
+        for bi in 0..fr.layout.n {
+            var i = ir::Ir::blocks()[ir::at(fr.layout, bi)].first;
+            while i >= 0 {
+                let n = ir::Ir::insts()[i];
+                if n.op == ir::Op.Store {
+                    let s = p.frame[ir::arg(i, 1) - fr.vbase];
+                    if s >= 0 {
+                        let m = p.slotmask[s] | p.mask[ir::arg(i, 0) - fr.vbase];
+                        changed = changed || m != p.slotmask[s];
+                        p.slotmask[s] = m;
+                    }
+                } else if n.op == ir::Op.Load || n.op == ir::Op.Bitcast {
+                    var m: u64 = 0;
+                    if n.op == ir::Op.Load {
+                        let s = p.frame[ir::arg(i, 0) - fr.vbase];
+                        if s >= 0 {
+                            m = p.slotmask[s];
+                        }
+                    } else {
+                        m = p.mask[ir::arg(i, 0) - fr.vbase];
+                    }
+                    let v = ir::res(i, 0) - fr.vbase;
+                    m |= p.mask[v];
+                    changed = changed || m != p.mask[v];
+                    p.mask[v] = m;
+                }
+                i = n.next;
+            }
+        }
+    }
+    return !changed;
+}
+
+// An owned top pointer must not leak into unknown memory or calls.
+// Arithmetic on a descriptor could name another descriptor, so rejects
+// the entire cache plan. Payload pointers loaded from descriptors do not
+// inherit descriptor provenance: the runtime reserves separate regions.
+fn tops_escapes(f: i64, p: TopProvenance&) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    for bi in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, bi)].first;
+        while i >= 0 {
+            let n = ir::Ir::insts()[i];
+            for j in 0..n.args.n {
+                let m = p.mask[ir::arg(i, j) - fr.vbase];
+                if m == 0 {
+                    continue;
+                }
+                if (n.op == ir::Op.Load && j == 0) || (n.op == ir::Op.Store && j == 1) {
+                    if n.size != 8 || n.imm != 0 {
+                        return false;
+                    }
+                } else if n.op == ir::Op.Store && j == 0 {
+                    let s = p.frame[ir::arg(i, 1) - fr.vbase];
+                    if s < 0 || p.escaped[s] {
+                        return false;
+                    }
+                } else if n.op == ir::Op.Bitcast && n.ty == be::Ty.I64 {
+                    // Exact pointer copy.
+                } else if n.op == ir::Op.Call || n.op == ir::Op.CallIndirect || n.op == ir::Op.Return || n.op == ir::Op.ReturnCall {
+                    return false;
+                } else {
+                    return false;
+                }
+            }
+            for c in n.calls.first..n.calls.first + n.calls.n {
+                let args = ir::Ir::calls()[c].args;
+                for j in 0..args.n {
+                    if p.mask[ir::at(args, j) - fr.vbase] != 0 {
+                        return false;
+                    }
+                }
+            }
+            i = n.next;
+        }
+    }
+    return true;
+}
+
+// Meet of reaching origins: -2 is an unreached edge, -1 an unknown or
+// conflicting origin, otherwise the exact owned descriptor's index.
+fn tops_meet(a: i64, b: i64) -> i64 {
+    if a == -2 {
+        return b;
+    }
+    if b == -2 || a == b {
+        return a;
+    }
+    return -1;
+}
+
+fn tops_exact(f: i64, p: TopProvenance&) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    ir::reverse_postorder(f, order, rpo);
+    var out: i64[>..] = [];
+    out.resize(fr.nblocks * fr.nslots, -2);
+    var preds: i64[>..] = [];
+    for b in order {
+        let cs = ir::Ir::insts()[ir::Ir::blocks()[b].last].calls;
+        for c in cs.first..cs.first + cs.n {
+            preds.push(ir::Ir::calls()[c].dest - fr.bbase);
+            preds.push(b - fr.bbase);
+        }
+    }
+    p.known.resize(fr.nvals, -1);
+    var state: i64[>..] = [];
+    state.resize(fr.nslots, -2);
+    var changed = true;
+    var rounds = 0;
+    while changed && rounds < 256 {
+        changed = false;
+        rounds++;
+        for b in order {
+            let lb = b - fr.bbase;
+            for s in 0..fr.nslots {
+                state[s] = if b == order[0] {
+                    -1
+                } else {
+                    -2
+                };
+            }
+            for e in 0..preds.len / 2 {
+                if preds[2 * e] != lb {
+                    continue;
+                }
+                let pb = preds[2 * e + 1];
+                for s in 0..fr.nslots {
+                    state[s] = tops_meet(state[s], out[pb * fr.nslots + s]);
+                }
+            }
+            var i = ir::Ir::blocks()[b].first;
+            while i >= 0 {
+                let n = ir::Ir::insts()[i];
+                if n.results.n > 0 {
+                    let v = ir::res(i, 0) - fr.vbase;
+                    var k = p.seed[v];
+                    if k < 0 && n.op == ir::Op.Load {
+                        let s = p.frame[ir::arg(i, 0) - fr.vbase];
+                        if s >= 0 && !p.escaped[s] && n.size == 8 && n.imm == 0 {
+                            k = state[s];
+                        }
+                    } else if k < 0 && n.op == ir::Op.Bitcast {
+                        k = p.known[ir::arg(i, 0) - fr.vbase];
+                    }
+                    if p.known[v] != k {
+                        p.known[v] = k;
+                        changed = true;
+                    }
+                }
+                if n.op == ir::Op.Store {
+                    let s = p.frame[ir::arg(i, 1) - fr.vbase];
+                    if s >= 0 && !p.escaped[s] {
+                        state[s] = p.known[ir::arg(i, 0) - fr.vbase];
+                    }
+                }
+                i = n.next;
+            }
+            for s in 0..fr.nslots {
+                let at = lb * fr.nslots + s;
+                if out[at] != state[s] {
+                    out[at] = state[s];
+                    changed = true;
+                }
+            }
+        }
+    }
+    return !changed;
+}
+
+fn tops_analyze(f: i64, seeds: i64, p: TopProvenance&) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    p.seed.resize(fr.nvals, -1);
+    var at = seeds;
+    while at >= 0 {
+        let v = ir::Ir::lists()[at];
+        let rel = ir::Ir::lists()[at + 1];
+        var key = -1;
+        for k in 0..p.rel.len {
+            if p.rel[k] == rel {
+                key = k;
+            }
+        }
+        if key < 0 {
+            if p.rel.len >= 64 {
+                return false;
+            }
+            key = p.rel.len;
+            p.rel.push(rel);
+        }
+        p.seed[v - fr.vbase] = key;
+        at = ir::Ir::lists()[at + 2];
+    }
+    p.eligible.resize(p.rel.len, true);
+    p.original.resize(p.rel.len, -1);
+    p.cache.resize(p.rel.len, -1);
+    tops_frame(f, p);
+    if !tops_masks(f, p) || !tops_escapes(f, p) || !tops_exact(f, p) {
+        return false;
+    }
+    var written: u64 = 0;
+    for bi in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, bi)].first;
+        while i >= 0 {
+            let n = ir::Ir::insts()[i];
+            if n.op == ir::Op.Store {
+                let k = p.known[ir::arg(i, 1) - fr.vbase];
+                if k >= 0 {
+                    written |= (1 as u64) << k;
+                }
+            }
+            i = n.next;
+        }
+    }
+    for k in 0..p.rel.len {
+        p.eligible[k] = p.eligible[k] && (written & ((1 as u64) << k)) != 0;
+        if p.eligible[k] {
+            p.active |= (1 as u64) << k;
+        }
+    }
+    return true;
+}

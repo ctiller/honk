@@ -1,0 +1,420 @@
+// Reference-slot facts guaranteed when a concrete function returns normally.
+// These are postconditions, never authority to relax a call's entry lends.
+namespace tc;
+import core.arena_span;
+import core.core;
+import core.list;
+import core.sym;
+import demand.core;
+import demand.tc;
+import .tc;
+import .tc_builtins_kill_for;
+import .tc_holder_snapshots;
+
+// same_holder_slot includes constness through type_eq, plus excl/append rights.
+fn ce_same(a: core::EmptySlot, b: core::EmptySlot) -> bool {
+    return a.param == b.param && a.external == b.external && a.owner == b.owner
+        && a.base == b.base && a.path == b.path
+        && tc::same_holder_slot(a.ty, b.ty);
+}
+
+fn ce_contains(facts: core::List, fact: core::EmptySlot) -> bool {
+    for i in 0..core::len(facts) {
+        if ce_same(core::Core::empty_slots()[core::at(facts, i)], fact) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn ce_add(facts: core::List, fact: core::EmptySlot) -> core::List {
+    if ce_contains(facts, fact) {
+        return facts;
+    }
+    core::Core::empty_slots().push(fact);
+    return core::push(facts, core::Core::empty_slots().len - 1);
+}
+
+fn ce_intersection(a: core::List, b: core::List) -> core::List {
+    var result = core::empty();
+    for i in 0..core::len(a) {
+        let id = core::at(a, i);
+        let fact = core::Core::empty_slots()[id];
+        // Each input is already a set. Reuse immutable facts rather than
+        // allocating another copy on every exit/dispatch intersection.
+        if ce_contains(b, fact) {
+            result = core::push(result, id);
+        }
+    }
+    return result;
+}
+
+fn same_empty_slots(a: core::List, b: core::List) -> bool {
+    if core::len(a) != core::len(b) {
+        return false;
+    }
+    for i in 0..core::len(a) {
+        if !ce_contains(b, core::Core::empty_slots()[core::at(a, i)]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn ce_body_supported(spec: i64) -> bool {
+    if spec < 0 {
+        return false;
+    }
+    let sp = core::spec_at(spec);
+    return !sp.has_defer && !sp.is_fun_val && !sp.in_cycle && !tc::fn_is_rec(sp.sf)
+        && !core::Core::functions()[sp.sf].is_extern && sp.body >= 0;
+}
+
+fn ce_owner_in_chain(spec: i64, owner: i64) -> bool {
+    var atn = core::spec_at(spec).lex_parent;
+    var depth = 0;
+    while atn >= 0 && depth < 500 {
+        if atn == owner {
+            return true;
+        }
+        atn = core::spec_at(atn).lex_parent;
+        depth++;
+    }
+    return false;
+}
+
+// Expand a whole overwrite into typed reference slots. This makes a whole
+// struct overwrite agree with separate field overwrites on another exit.
+// Unknown aggregate paths stay conservative; no dynamic index is invented.
+// The caller shares 1024 work across its entire summary, not each tree branch.
+// Exhaustion discards all facts; at most 128 facts reach quadratic set helpers.
+fn ce_expand(facts: core::List, seed: core::EmptySlot, ty: i64, path: i64, work: i64&, depth: i64 = 0) -> core::List {
+    if work <= 0 {
+        work = -1;
+        return core::empty();
+    }
+    work--;
+    if depth > 64 {
+        work = -1;
+        return core::empty();
+    }
+    if ty < 0 || !tc::holds_plain_ref(ty) {
+        return facts;
+    }
+    var out = facts;
+    var leaf = true;
+    match core::Core::types()[ty].kind {
+        Struct s => {
+            leaf = false;
+            let si = tc::get_struct_inst(ty);
+            let inst = core::Core::structinsts()[si];
+            let fields = core::Core::structs()[inst.st].fields;
+            for i in 0..core::len(fields) {
+                if work <= 0 {
+                    work = -1;
+                    return core::empty();
+                }
+                work--;
+                let field = core::Core::fields()[core::at(fields, i)];
+                if field.is_pad || i >= core::len(inst.ftypes) {
+                    continue;
+                }
+                let subpath = core::intern(f"{core::text(path)}.{core::text(field.name)}");
+                out = ce_expand(out, seed, core::at(inst.ftypes, i), subpath, work, depth + 1);
+                if work < 0 {
+                    return core::empty();
+                }
+            }
+        },
+        // Arrays remain whole typed slots. kill_part_type currently maps
+        // dot paths only; never manufacture indexed paths it cannot replay.
+        _ => {},
+    }
+    if leaf {
+        var fact = seed;
+        fact.ty = ty;
+        fact.path = path;
+        if !ce_contains(out, fact) && core::len(out) >= 128 {
+            work = -1;
+            return core::empty();
+        }
+        out = ce_add(out, fact);
+    }
+    return if work < 0 {
+        core::empty()
+    } else {
+        out
+    };
+}
+
+fn ce_current(spec: i64, work: i64&) -> core::List {
+    var facts = core::empty();
+    let kills = tc::Tc::st().cur.kills;
+    let params = core::spec_at(spec).params;
+    for i in 0..arena_span::len(kills) {
+        if work <= 0 {
+            work = -1;
+            return core::empty();
+        }
+        work--;
+        let k = arena_span::at(tc::Tc::kills(), kills, i);
+        if k.at < 0 || k.dirty >= 0 || k.base < 0 || k.container < 0 {
+            continue;
+        }
+        let vd = core::Core::vardefs()[k.base];
+        if vd.ty < 0 || vd.is_global || tc::is_temp(k.base) {
+            continue;
+        }
+        let param = core::index_of(params, k.base);
+        var fact = core::EmptySlot { param: param, external: -1, owner: -1,
+            base: -1, path: k.path, ty: -1 };
+        if param >= 0 {
+            // Rebinding the callee's local parameter is not an overwrite of
+            // its caller's binding. Only writes through that parameter count.
+            if !tc::bk_is_ref(vd.ty) || k.container == k.base {
+                continue;
+            }
+        } else {
+            if vd.owner_spec == spec || vd.owner_spec < 0 || k.container != k.base
+                || !ce_owner_in_chain(spec, vd.owner_spec) {
+                continue;
+            }
+            // A live reference variable keeps every root ever bound to it
+            // (§5.1 rule 3). Only value-holder slots get postconditions.
+            if tc::bk_is_rs(vd.ty) {
+                continue;
+            }
+            fact.external = k.base;
+            fact.owner = vd.owner_spec;
+        }
+        let part = tc::kill_part_type(k);
+        facts = ce_expand(facts, fact, part, k.path, work);
+        if work < 0 {
+            return core::empty();
+        }
+    }
+    return facts;
+}
+
+fn note_empty_exit(tf: i64, added: i64) {
+    let frame = tc::Tc::frames()[tf];
+    if frame.exits < 0 {
+        return;
+    }
+    let prior = tc::Tc::bodyexits()[frame.exits];
+    var work = prior.empty_work;
+    if work <= 0 {
+        work = -1;
+    } else {
+        work--;
+    }
+    var facts = core::empty();
+    // Replayed long-distance exits carry no proved slot state. They still
+    // contribute an empty fact set, rather than leaving an older set intact.
+    if work >= 0 && added < 0 && tf == tc::real_frame_index() && ce_body_supported(frame.spec_) {
+        facts = ce_current(frame.spec_, work);
+    }
+    let kept = if prior.reached {
+        ce_intersection(prior.empty_slots, facts)
+    } else {
+        facts
+    };
+    tc::Tc::bodyexits()[frame.exits].empty_slots = if work < 0 {
+        core::empty()
+    } else {
+        kept
+    };
+    tc::Tc::bodyexits()[frame.exits].empty_work = work;
+}
+
+fn finish_empty_slots(spec: i64, exits: BodyExits) {
+    let facts = if exits.reached && exits.empty_work >= 0 && ce_body_supported(spec) {
+        exits.empty_slots
+    } else {
+        core::empty()
+    };
+    core::spec_at(spec).record.empty_slots = facts;
+}
+
+fn ce_visible(v: i64, owner: i64) -> bool {
+    var owner_active = false;
+    for i in 0..tc::Tc::frames().len {
+        if tc::Tc::frames()[i].spec_ == owner {
+            owner_active = true;
+        }
+    }
+    if !owner_active {
+        return false;
+    }
+    var found = false;
+    tc::visible_vars() {
+        x => if x == v {
+            found = true;
+        }
+    };
+    return found;
+}
+
+fn ce_checked_part(container: i64, base: i64, path: i64) -> i64 {
+    let k = Kill { container: container, base: base, path: path, at: 0, dirty: -1 };
+    return tc::kill_part_type(k);
+}
+
+fn ce_map_capture(spec: i64, fact: core::EmptySlot&) -> bool {
+    let v = fact.external;
+    if v < 0 || fact.owner < 0 || !ce_owner_in_chain(spec, fact.owner) {
+        return false;
+    }
+    let vd = core::Core::vardefs()[v];
+    if vd.owner_spec != fact.owner || vd.is_global || tc::is_temp(v)
+        || !ce_visible(v, fact.owner) {
+        return false;
+    }
+    // Captured reference variables retain roots; their pointee stores need
+    // a separate exact mapping, so neither is exported in this first slice.
+    if tc::bk_is_rs(vd.ty) {
+        return false;
+    }
+    let part = ce_checked_part(v, v, fact.path);
+    if !tc::same_holder_slot(part, fact.ty) {
+        return false;
+    }
+    var mapped: core::EmptySlot = fact;
+    mapped.base = v;
+    fact = mapped;
+    return true;
+}
+
+fn ce_map_param(fact: core::EmptySlot&, argvals: core::List, argnodes: core::List) -> bool {
+    let p = fact.param;
+    if p < 0 || p >= core::len(argvals) || p >= core::len(argnodes) {
+        return false;
+    }
+    let value = core::Core::vals()[core::at(argvals, p)];
+    if !core::val_exact(value) {
+        return false;
+    }
+    let container = core::val_root(value);
+    if container < 0 || tc::is_temp(container)
+        || core::Core::vardefs()[container].is_global {
+        return false;
+    }
+    if tc::is_class_root(container)
+        && core::Core::vardefs()[container].class_spec != tc::cur_real_frame().spec_ {
+        return false;
+    }
+    var node = core::at(argnodes, p);
+    match core::Core::nodes()[node].kind {
+        Unary u => if u.op == core::TType.BitAnd {
+            node = u.expr;
+        },
+        _ => {},
+    }
+    var base = -1;
+    var path = 0;
+    if !tc::kill_path(node, base, path) || base < 0 {
+        return false;
+    }
+    let vd = core::Core::vardefs()[base];
+    if vd.ty < 0 || vd.is_global || tc::is_temp(base) {
+        return false;
+    }
+    if tc::bk_is_rs(vd.ty) {
+        if !core::roots_exact(vd.ref_prov.roots) || core::roots_root(vd.ref_prov.roots) != container {
+            return false;
+        }
+    } else if base != container {
+        return false;
+    }
+    let actual_path = core::intern(f"{core::text(path)}{core::text(fact.path)}");
+    let part = ce_checked_part(container, base, actual_path);
+    if !tc::same_holder_slot(part, fact.ty) {
+        return false;
+    }
+    var mapped: core::EmptySlot = fact;
+    mapped.param = -1;
+    mapped.external = container;
+    mapped.owner = vd.owner_spec;
+    mapped.base = base;
+    mapped.path = actual_path;
+    fact = mapped;
+    return true;
+}
+
+fn ce_map_fact(spec: i64, fact: core::EmptySlot&, argvals: core::List, argnodes: core::List) -> bool {
+    if fact.param >= 0 {
+        return ce_map_param(fact, argvals, argnodes);
+    }
+    return ce_map_capture(spec, fact);
+}
+
+fn ce_mapped(spec: i64, argvals: core::List, argnodes: core::List, work: i64&) -> core::List {
+    var mapped = core::empty();
+    let facts = core::spec_at(spec).record.empty_slots;
+    for i in 0..core::len(facts) {
+        if work <= 0 {
+            work = -1;
+            return core::empty();
+        }
+        work--;
+        let fact = core::Core::empty_slots()[core::at(facts, i)];
+        // Failed mappings leave the initialized copy unchanged; publish it
+        // only on a normal successful primary boolean return.
+        var actual: core::EmptySlot = fact;
+        let found = ce_map_fact(spec, actual, argvals, argnodes);
+        if found {
+            mapped = ce_add(mapped, actual);
+        }
+    }
+    return mapped;
+}
+
+fn apply_call_empty_slots(specs: core::List, argvals: core::List, argnodes: core::List) {
+    if !tc::Tc::st().reachable {
+        return;
+    }
+    var first = true;
+    var common = core::empty();
+    var work: i64 = 1024;
+    for i in 0..core::len(specs) {
+        if work <= 0 {
+            return;
+        }
+        work--;
+        let spec = core::at(specs, i);
+        let sp = core::spec_at(spec);
+        // An operation is assumed to resume even when its current handler
+        // has no ordinary return; it cannot be skipped as a dead arm.
+        if core::surface_resuming_ops_has(core::Core::functions()[sp.sf].name) {
+            return;
+        }
+        if !sp.in_progress && !sp.record.may_return {
+            continue;
+        }
+        // Missing/unknown/recursive paths cannot contribute a postcondition.
+        // Never consume a previous recursive round's proof.
+        if sp.in_progress || !ce_body_supported(spec) {
+            return;
+        }
+        let facts = ce_mapped(spec, argvals, argnodes, work);
+        if work < 0 {
+            return;
+        }
+        common = if first {
+            facts
+        } else {
+            ce_intersection(common, facts)
+        };
+        first = false;
+    }
+    if first {
+        return;
+    }
+    // All arms' entry lends, shrinks, possible writes and argument rechecks
+    // have finished. This cutoff is in the owning caller's event history.
+    let cutoff = tc::Tc::storeevents().len;
+    for i in 0..core::len(common) {
+        let fact = core::Core::empty_slots()[core::at(common, i)];
+        tc::note_path_kill(fact.external, fact.base, fact.path, cutoff);
+    }
+}

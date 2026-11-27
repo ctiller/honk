@@ -1,0 +1,186 @@
+// Diagnostic candidates include unsupported plans. Never authorizes lowering.
+namespace poolquery;
+import dictionary;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import front.clone_walk;
+import opt.pool_origin;
+
+struct Opportunity {
+    sid: i64, node: i64, lhs: i64, object: i64, binder: i64, pool: i64,
+    declared_type: i64, expression_type: i64,
+    plan: sepool::FieldWrite, proposed: bool, checked: bool,
+}
+struct Scan {
+    visited: i64 = 0, omitted: i64 = 0,
+    truncated: bool = false, scan_limited: bool = false,
+}
+// Candidate selection only: preserve the query's last declared pool policy.
+fn candidate_pool(t: i64) -> i64 {
+    if !sepool::has_type(t) {
+        return -1;
+    }
+    var structure = t;
+    match core::Core::types()[t].kind {
+        Ref r => {
+            structure = r.sub;
+        },
+        _ => {},
+    }
+    if !sepool::has_type(structure) {
+        return -1;
+    }
+    var instance = -1;
+    match core::Core::types()[structure].kind {
+        Struct s => {
+            instance = s.inst;
+        },
+        _ => {},
+    }
+    if instance < 0 || instance >= core::Core::structinsts().len {
+        return -1;
+    }
+    let si = core::Core::structinsts()[instance];
+    var pool = -1;
+    for k in 0..core::len(si.ftypes) {
+        let field = core::at(si.ftypes, k);
+        if sepool::has_type(field) {
+            match core::Core::types()[field].kind {
+                Ref r => {
+                    if r.has_len && r.pool >= 0 && r.pool < core::Core::vardefs().len {
+                        pool = r.pool;
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    return pool;
+}
+fn candidate(sid: i64, n: i64, limit: i64, scan: Scan&, out: Opportunity[>..]&) {
+    var lhs = -1;
+    match core::Core::nodes()[n].kind {
+        Assign a => {
+            lhs = a.lhs;
+        },
+        _ => {
+            return;
+        },
+    }
+    if !sepool::has_node(lhs) {
+        return;
+    }
+    var object = -1;
+    match core::Core::nodes()[lhs].kind {
+        Dot d => {
+            object = d.obj;
+        },
+        _ => {
+            return;
+        },
+    }
+    if !sepool::has_node(object) {
+        return;
+    }
+    let obj = core::Core::nodes()[object];
+    let binder = obj.vdef;
+    let declared = if binder >= 0 && binder < core::Core::vardefs().len {
+        core::Core::vardefs()[binder].ty
+    } else {
+        -1
+    };
+    var pool = candidate_pool(declared);
+    if pool < 0 {
+        pool = candidate_pool(obj.expr_type);
+    }
+    if pool < 0 {
+        return;
+    }
+    if out.len >= limit {
+        scan.omitted++;
+        scan.truncated = true;
+        return;
+    }
+    let p, proposed = sepool::propose(sepool::Request { sid: sid, node: n });
+    let checked = proposed && sepool::check(p);
+    out.push(Opportunity { sid: sid, node: n, lhs: lhs, object: object, binder: binder, pool: pool,
+        declared_type: declared, expression_type: obj.expr_type, plan: p,
+        proposed: proposed, checked: checked });
+}
+fn walk(sid: i64, n: i64, depth: i64, limit: i64, scan: Scan&,
+    seen: dictionary<i64, bool>&, out: Opportunity[>..]&) {
+    if n < 0 {
+        return;
+    }
+    if !sepool::has_node(n) || depth > 128 || scan.visited >= 4096 {
+        scan.scan_limited = true;
+        scan.truncated = true;
+        return;
+    }
+    scan.visited++;
+    if seen.contains(n) {
+        return;
+    }
+    seen.insert(n, true);
+    candidate(sid, n, limit, scan, out);
+    clone::children(n) {
+        child => walk(sid, child, depth + 1, limit, scan, seen, out);
+    };
+}
+fn collect(out: Opportunity[>..]&, limit: i64) -> Scan {
+    var total = Scan {};
+    for sid in 0..core::fnspecs_len() {
+        let sp = core::spec_at(sid);
+        if sp.live && sp.body >= 0 {
+            var scan = Scan {};
+            var seen = dictionary<i64, bool> {};
+            walk(sid, sp.body, 0, limit, scan, seen, out);
+            total.visited += scan.visited;
+            total.omitted += scan.omitted;
+            total.scan_limited = total.scan_limited || scan.scan_limited;
+            total.truncated = total.truncated || scan.truncated;
+        }
+    }
+    return total;
+}
+// Describe a missing supported analysis, never a semantic counterexample.
+fn limitation(p: Opportunity) -> const u8[:] {
+    if p.checked {
+        return "none";
+    }
+    match core::Core::nodes()[p.object].kind {
+        Ident _ => {},
+        _ => {
+            return "complex_destination_requires_exact_binding_proof";
+        },
+    }
+    if p.binder < 0 || p.binder >= core::Core::vardefs().len {
+        return "destination_requires_exact_declared_binding";
+    }
+    if core::Core::vardefs()[p.binder].is_global {
+        return "global_destination_binding_analysis_unsupported";
+    }
+    if sepool::has_type(p.declared_type) {
+        match core::Core::types()[p.declared_type].kind {
+            Ref r => {
+                if r.optional {
+                    return "optional_destination_requires_path_narrowing_and_binding_proof";
+                }
+                if r.has_len {
+                    return "array_destination_binding_analysis_unsupported";
+                }
+            },
+            _ => {
+                return "destination_requires_supported_reference_binding";
+            },
+        }
+    }
+    if p.declared_type != p.expression_type {
+        return "destination_expression_requires_declared_binding_agreement";
+    }
+    if !p.proposed {
+        return "field_write_plan_derivation_unsupported";
+    }
+    return "independent_field_write_checker_rejected_or_bounded_out";
+}

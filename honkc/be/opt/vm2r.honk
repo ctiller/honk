@@ -24,6 +24,8 @@ import be.ir.verify;
 import .util;
 import .vsnap;
 import .m2r_ssa;
+import .fold_select;
+import .m2r_meta;
 
 // Value v's constant (local number in function f) and whether it is an
 // iconst.
@@ -37,8 +39,8 @@ fn vconst(f: i64, v: i64) -> i64, bool / { ir::Ir } {
 
 // The field key of (slot, off, size), and whether it has one.
 fn field_key(slot: i64, off: i64, size: i64) -> i64, bool {
-    let ok = slot >= 0 && slot < 1 << 22 && off >= 0 && off < 1 << 36 && size > 0 && size < 16;
-    return (slot << 40) + (off << 4) + size, ok;
+    let ok = slot >= 0 && slot < 1 << 22 && off >= 0 && off < 1 << 36 && size > 0 && size <= 16;
+    return (slot << 40) + (off << 4) + (size - 1), ok;
 }
 
 // Whether a Range fact of tier at least t, within [lo, hi], holds of
@@ -60,6 +62,23 @@ fn range_within(f: i64, v: i64, t: ir::Tier, lo: i64, hi: i64) -> bool / { ir::I
 }
 
 fn m2r_check(f: i64, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
+    var unused: i64[>..<] = [];
+    var metadata = SelectMeta { owner: f, func: ir::Ir::funcs()[f], signature: ir::Ir::sigs()[ir::Ir::funcs()[f].sig] };
+    var backing = M2rBacking {};
+    return m2r_check_impl(f, s, wit, false, metadata, backing, unused);
+}
+
+// No caller-supplied success flag or producer substitution is accepted.
+// Empty output on EVERY failure; only a full successful checker publishes it.
+fn m2r_check_transport(f: i64, s: Snap&, wit: const i64[:], metadata: SelectMeta&, backing: M2rBacking&, aliases: excl i64[>..<]&) -> i64 / { ir::Ir } {
+    aliases.clear();
+    return m2r_check_impl(f, s, wit, true, metadata, backing, aliases);
+}
+
+fn m2r_check_impl(f: i64, s: Snap&, wit: const i64[:], transport: bool, metadata: SelectMeta&, backing: M2rBacking&, aliases: i64[>..<]&) -> i64 / { ir::Ir } {
+    if transport && !m2r_meta_check(f, s, metadata, backing) {
+        return 1;
+    }
     let fr = ir::Ir::funcs()[f];
     let vb = fr.vbase;
     if !same_layout(f, s) {
@@ -241,7 +260,11 @@ fn m2r_check(f: i64, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
         while i >= 0 {
             let op = ir::Ir::insts()[i].op;
             if hm_get(s.hkeys, s.hvals, i) < 0 && op != ir::Op.Iconst && op != ir::Op.F32const && op != ir::Op.F64const {
-                bad += 1;
+                let x = ir::Ir::insts()[i];
+                if op != ir::Op.Splat || x.results.n != 1 || x.facts >= 0
+                    || canon(f, ir::at(x.results, 0) - vb) != V_ZERO {
+                    bad += 1;
+                }
             }
             i = ir::Ir::insts()[i].next;
         }
@@ -302,10 +325,107 @@ fn m2r_check(f: i64, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
         }
         hm_put(pkeys, pvals, p * nv + v, pv);
     }
-    if bad > 0 || nv == 0 {
+    if bad > 0 {
         return bad;
     }
-    return bad + m2r_flow(f, s, order, ak, avar, evs, eve, nv, pkeys, pvals, loadres, m, keys, vals) + m2r_param_facts(f, wit);
+    if nv > 0 {
+        bad += m2r_flow(f, s, order, ak, avar, evs, eve, nv, pkeys, pvals, loadres, m, keys, vals);
+        bad += m2r_param_facts(f, wit);
+    }
+    // Transport additionally binds every kept definition to its old scalar
+    // semantics. Existing operand/dataflow checks alone are not a claim that
+    // arbitrary opcode/immediate/layout metadata stayed unchanged.
+    if transport && bad == 0 {
+        for k in 0..s.insts.len {
+            if hm_get(keys, vals, s.insts[k]) < 0 {
+                continue;
+            }
+            let x = ir::Ir::insts()[s.insts[k]];
+            let old = s.recs[k];
+            let expected_op = if removed[k] {
+                ir::Op.Bitcast
+            } else {
+                old.op
+            };
+            if x.op != expected_op || (removed[k] && (old.op != ir::Op.Load || x.args.n != 1))
+                || x.ty != old.ty || x.cc != old.cc || x.size != (if removed[k] {
+                0
+            } else {
+                old.size
+            })
+                || x.signed != (if removed[k] {
+                false
+            } else {
+                old.signed
+            })
+                || x.imm != (if removed[k] {
+                0
+            } else {
+                old.imm
+            }) || x.ref != old.ref
+                || x.blk != old.blk || x.facts != (if removed[k] {
+                -1
+            } else {
+                old.facts
+            }) || x.results.n != old.results.n {
+                bad += 1;
+            }
+            if x.results.n == old.results.n {
+                for j in 0..x.results.n {
+                    if ir::at(x.results, j) != vb + s.res[s.rstart[k] + j] {
+                        bad += 1;
+                    }
+                }
+            }
+        }
+    }
+    if transport && bad == 0 {
+        // Removed accesses may be skipped; new constants are pure. Every
+        // retained old instruction remains in its original relative order.
+        for p in 0..s.blocks.len {
+            var cursor = ir::Ir::blocks()[s.blocks[p]].first;
+            for k in s.bstart[p]..s.bstart[p + 1] {
+                if hm_get(keys, vals, s.insts[k]) < 0 {
+                    continue;
+                }
+                while cursor >= 0 && hm_get(s.hkeys, s.hvals, cursor) < 0 {
+                    cursor = ir::Ir::insts()[cursor].next;
+                }
+                if cursor != s.insts[k] {
+                    bad += 1;
+                    break;
+                }
+                cursor = ir::Ir::insts()[cursor].next;
+            }
+            while cursor >= 0 && hm_get(s.hkeys, s.hvals, cursor) < 0 {
+                cursor = ir::Ir::insts()[cursor].next;
+            }
+            if cursor >= 0 {
+                bad += 1;
+            }
+        }
+    }
+    if bad == 0 && transport {
+        aliases.resize(s.nvals, -1);
+        for v in 0..s.nvals {
+            let to = if loadres[v] && m[v] >= 0 {
+                claimed(m, v)
+            } else {
+                v
+            };
+            // The flow verified each changed operand. Do not export unknown,
+            // cyclic, new-phi, dead or non-I64 aliases as relation authority.
+            if to < 0 || to >= ir::Ir::funcs()[f].nvals {
+                continue;
+            }
+            let d = ir::Ir::values()[vb + to];
+            if d.ty == be::Ty.I64 && d.def == ir::Def.Result && hm_get(keys, vals, d.at) >= 0
+                && ir::at(ir::Ir::insts()[d.at].results, d.idx) == vb + to {
+                aliases[v] = to;
+            }
+        }
+    }
+    return bad;
 }
 
 // The value old local v has in the dataflow: a removed load's what the
@@ -382,6 +502,13 @@ fn m2r_flow(f: i64, s: Snap&, order: const i64[:], ak: const i64[:], avar: const
                         changed = true;
                     }
                     if checking {
+                        // A retained Bitcast keeps the original load result.
+                        // Its source reaching value does not authorize changed
+                        // users of that result. The producer substitutes only
+                        // unlinked loads, never a retained cast.
+                        if cast && m[r] >= 0 {
+                            bad += 1;
+                        }
                         let got = if cast {
                             canon(f, ir::at(ir::Ir::insts()[i].args, 0) - vb)
                         } else if m[r] >= 0 {

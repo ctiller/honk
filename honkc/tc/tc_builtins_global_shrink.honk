@@ -1,0 +1,305 @@
+// References retained by globals across array shrinks.
+namespace tc;
+import core.core;
+import core.core_ast_vec;
+import demand.core;
+import demand.tc;
+import core.list;
+import core.sym;
+import .tc;
+import .tc_handler_lifetime;
+import .tc_builtins_holders;
+
+struct GlobalReach {
+    arr: i64,
+    arrtype: i64,   // -1 = none
+    held: i64,   // a tcb_seen_new() stamp in VarTcInfo.seen
+    rooted: i64,   // a tcb_seen_new() stamp in VarTcInfo.seen2
+}
+
+fn gr_fits(r: GlobalReach, pointee: i64, byteview: bool) -> bool {
+    if byteview {
+        return r.arrtype >= 0 && tc::viewable(r.arrtype);
+    }
+    if pointee < 0 {
+        return true;
+    }
+    return r.arrtype < 0 || tc::can_contain(r.arrtype, pointee);
+}
+
+fn gr_root(r: GlobalReach, rt: i64, exact: bool, from_: i64, pointee: i64, byteview: bool) -> bool {
+    if tc::is_class_root(rt) {
+        return gr_class(r, rt, exact, pointee, byteview);
+    }
+    if exact {
+        return rt == r.arr;
+    }
+    if from_ >= 0 && !tc::is_temp(from_) {
+        var nl = core::line_default();
+        return gr_holds(r, from_, nl);
+    }
+    return gr_fits(r, pointee, byteview);
+}
+
+fn gr_class(r: GlobalReach, cr: i64, exact: bool, pointee: i64, byteview: bool) -> bool {
+    let key = (cr << 1) | (if exact {
+        1
+    } else {
+        0
+    });
+    if !tcb_seen2_insert(r.rooted, key) {
+        return false;
+    }
+    var uid = if cr >= 0 && cr < tc::Tc::var_info().len {
+        tc::Tc::var_info()[cr].classuses_head
+    } else {
+        -1
+    };
+    while uid >= 0 {
+        let u = tc::Tc::classuses()[uid];
+        uid = u.next;
+        var nl = core::line_default();
+        if u.src >= 0 && gr_holds(r, u.src, nl) {
+            return true;
+        }
+        for ai in 0..core::len(u.roots.alts) {
+            let a = core::roots_alt(u.roots, ai);
+            if u.src >= 0 && gr_covered(r, u.src, a.root, a.exact) {
+                continue;
+            }
+            if gr_root(r, a.root, a.exact && exact, a.from_, pointee, byteview || u.byteview) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn gr_holds(r: GlobalReach, x: i64, where_line: core::Line&) -> bool {
+    if x < 0 {
+        return false;
+    }
+    if !tcb_seen_insert(r.held, x) {
+        return false;
+    }
+    let xty = core::Core::vardefs()[x].ty;
+    if xty >= 0 && tc::class_of(xty) == core::SizeClass.Root {
+        let comps = core::Core::vardefs()[x].components;
+        for ci in 0..core::len(comps) {
+            if gr_holds(r, core::at(comps, ci), where_line) {
+                return true;
+            }
+        }
+    }
+    if tc::is_class_root(x) {
+        var uid = if x >= 0 && x < tc::Tc::var_info().len {
+            tc::Tc::var_info()[x].classuses_head
+        } else {
+            -1
+        };
+        while uid >= 0 {
+            let u = tc::Tc::classuses()[uid];
+            uid = u.next;
+            for ai in 0..core::len(u.roots.alts) {
+                let a = core::roots_alt(u.roots, ai);
+                var nl = core::line_default();
+                if !a.exact || (a.root >= 0 && gr_holds(r, a.root, nl)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    var me = if x >= 0 && x < tc::Tc::var_info().len {
+        tc::Tc::var_info()[x].store_head
+    } else {
+        -1
+    };
+    while me >= 0 {
+        let i = me;
+        me = tc::Tc::gr1()[me];
+        let e = tc::Tc::madestores()[i];
+        if !gr_event(r, e) {
+            continue;
+        }
+        where_line = e.at;
+        return true;
+    }
+    if xty >= 0 && tc::is_ref_or_slice(xty) && core::Core::vardefs()[x].ref_root_known {
+        let rp = core::Core::vardefs()[x].ref_prov;
+        let pty = tc::pointee_of(xty);
+        let line = core::Core::vardefs()[x].line;
+        for ai in 0..core::len(rp.roots.alts) {
+            let a = core::roots_alt(rp.roots, ai);
+            if !gr_root(r, a.root, a.exact, a.from_, pty, rp.byte_view) {
+                continue;
+            }
+            where_line = line;
+            return true;
+        }
+    }
+    return false;
+}
+
+fn gr_event(r: GlobalReach, e: core::StoreEvent) -> bool {
+    if e.src >= 0 {
+        var nl = core::line_default();
+        if gr_holds(r, e.src, nl) {
+            return true;
+        }
+        if gr_covered(r, e.src, e.root, e.exact) {
+            return false;
+        }
+    }
+    return gr_root(r, e.root, e.exact, -1, e.pointee, e.byte_view);
+}
+
+fn gr_covered(r: GlobalReach, src: i64, root: i64, exact: bool) -> bool {
+    let sd = core::Core::vardefs()[src];
+    if !exact && (root == src || (root < 0 && sd.is_global)) {
+        return true;
+    }
+    for i in 0..core::len(sd.contents.alts) {
+        let c = core::roots_alt(sd.contents, i);
+        if c.root == root && (exact || !c.exact) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn msg_global_into(prefix: i64, gdname: i64, into: i64) -> i64 {
+    var t: u8[>..] = [];
+    format(t, f"{core::text(prefix)}: global {core::text(gdname)} may hold a reference into {core::text(into)}");
+    return core::intern(t);
+}
+
+fn msg_stored_at(into: i64, where_str: i64) -> i64 {
+    var t: u8[>..] = [];
+    format(t, f"{core::text(into)}, stored at {core::text(where_str)} (§5.1)");
+    return core::intern(t);
+}
+
+fn consider_global(gd: i64, bound: i64) {
+    let ty = core::Core::vardefs()[gd].ty;
+    if ty >= 0 && !tc::is_ref_or_slice(ty) {
+        let loaded = tc::load_type(ty);
+        if tc::can_contain(loaded, bound) {
+            tc::Tc::scratch().push(gd);
+        }
+    }
+}
+
+fn check_global_shrinks() {
+    tc::check_handler_shrinks();
+    if tc::Tc::globalshrinks().len == 0 {
+        return;
+    }
+    let nm = tc::Tc::madestores().len;
+    tc::Tc::trim_gr1(0);
+    for k in 0..nm {
+        tc::Tc::gr1().push(-1);
+    }
+    for v in 0..tc::Tc::var_info().len {
+        tc::Tc::var_info()[v].store_head = -1;
+    }
+    var i = nm - 1;
+    while i >= 0 {
+        let c = tc::Tc::madestores()[i].container;
+        if c >= 0 {
+            tc::tc_ensure_var(c);
+            tc::Tc::gr1()[i] = tc::Tc::var_info()[c].store_head;
+            tc::Tc::var_info()[c].store_head = i;
+        }
+        i--;
+    }
+    let n = tc::Tc::globalshrinks().len;
+    for gi in 0..n {
+        let gs = tc::Tc::globalshrinks()[gi];
+        tc::check_item() {
+            check_global_shrink(gs);
+        };
+    }
+    tc::Tc::trim_gr1(0);
+}
+
+fn is_var_decl(n: i64) -> bool {
+    var r = false;
+    match core::Core::nodes()[n].kind {
+        VarDecl v => {
+            r = true;
+        },
+        _ => {},
+    }
+    return r;
+}
+
+fn check_global_shrink(gs: GlobalShrink) {
+    let amark = tc::Tc::scratch().len;
+    if gs.bound >= 0 {
+        for gi in 0..core::globals_len() {
+            let g = core::globals_at(gi);
+            if !is_var_decl(g) {
+                continue;
+            }
+            let defs = core::defs_of(g);
+            for di in 0..core::len(defs) {
+                let gd = core::at(defs, di);
+                consider_global(gd, gs.bound);
+                let comps = core::Core::vardefs()[gd].components;
+                for ci in 0..core::len(comps) {
+                    consider_global(core::at(comps, ci), gs.bound);
+                }
+            }
+        }
+    } else {
+        tc::Tc::scratch().push(gs.arr);
+    }
+    let na = tc::Tc::scratch().len - amark;
+    for ai in 0..na {
+        let arr = tc::Tc::scratch()[amark + ai];
+        var arrtype = gs.bound;
+        if gs.bound < 0 {
+            arrtype = tc::load_type(core::Core::vardefs()[arr].ty);
+        }
+        for gi in 0..core::globals_len() {
+            let g = core::globals_at(gi);
+            if !is_var_decl(g) {
+                continue;
+            }
+            let defs = core::defs_of(g);
+            for di in 0..core::len(defs) {
+                let gd = core::at(defs, di);
+                let gd_ty = core::Core::vardefs()[gd].ty;
+                if gd == arr || gd_ty < 0 || !tc::holds_plain_ref(gd_ty) {
+                    continue;
+                }
+                let ps = ref_pointees(gd_ty);
+                var fits = false;
+                for pi in 0..core::len(ps) {
+                    let pt = core::at(ps, pi);
+                    if (tc::is_u8(pt) && tc::viewable(arrtype)) || tc::can_contain(arrtype, pt) {
+                        fits = true;
+                        break;
+                    }
+                }
+                if !fits {
+                    continue;
+                }
+                var into_name = core::intern("it");
+                if gs.bound >= 0 {
+                    into_name = core::Core::vardefs()[arr].name;
+                }
+                let into = msg_global_into(gs.prefix, core::Core::vardefs()[gd].name, into_name);
+                let reach = tc::GlobalReach { arr: arr, arrtype: arrtype, held: tcb_seen_new(), rooted: tcb_seen_new() };
+                var wl = core::line_default();
+                if !gr_holds(reach, gd, wl) {
+                    continue;
+                }
+                let ws = tc::where_line(wl);
+                tc::error_in(core::diagloc_from_line(gs.at), msg_stored_at(into, ws), gs.chain);
+            }
+        }
+    }
+    tc::Tc::trim_scratch(amark);
+}

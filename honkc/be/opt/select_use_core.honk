@@ -1,0 +1,183 @@
+// Shared representation and small SSA/predicate primitives, not proof authority.
+namespace beopt;
+import demand.be_ir;
+import be.types;
+import be.ir.ir;
+import be.ir.verify;
+import .util;
+import .vsnap;
+import .fold_select;
+
+struct SelectUse { inst: i64, arg: i64, selected: i64, guard_inst: i64 }
+struct SelectTruth { root: i64 = -1, inverse: bool = false }
+root struct SelectDom {
+    order: i64[>..<] = [], rpo: i64[>..<] = [], idom: i64[>..<] = [],
+    npred: i64[>..] = [], pred: i64[>..] = [],
+    steps: i64 = 0, exhausted: bool = false,
+}
+
+fn su_bounds(s: Snap&, m: SelectMeta&) -> bool {
+    if s.insts.len > 4096 || m.func.nblocks > 1024 || s.nvals > 16384
+        || m.func.nslots > 4096 || m.func.nsigrefs > 4096 {
+        return false;
+    }
+    var selects = 0;
+    for x in s.recs {
+        if x.op == ir::Op.Select {
+            selects++;
+        }
+    }
+    return selects <= 256;
+}
+
+// Snapshot result identity; IDs in this module are function-local values.
+fn su_result(s: Snap&, m: SelectMeta&, v: i64) -> i64 {
+    if v < 0 || v >= m.values.len {
+        return -1;
+    }
+    let d = m.values[v];
+    if d.def != ir::Def.Result {
+        return -1;
+    }
+    let k = hm_get(s.hkeys, s.hvals, d.at);
+    if k < 0 || k >= s.recs.len || d.idx < 0 || d.idx >= s.recs[k].results.n
+        || s.res[s.rstart[k] + d.idx] != v {
+        return -1;
+    }
+    return k;
+}
+
+fn su_zero(s: Snap&, m: SelectMeta&, v: i64, ty: be::Ty) -> bool {
+    let k = su_result(s, m, v);
+    return k >= 0 && m.values[v].ty == ty && s.recs[k].op == ir::Op.Iconst
+        && s.recs[k].imm == 0 && s.recs[k].results.n == 1;
+}
+
+// Truth(c) = Truth(root) XOR inverse. Only one exact Eq/Ne-zero level.
+fn su_truth(s: Snap&, m: SelectMeta&, v: i64) -> SelectTruth {
+    var out = SelectTruth {};
+    if v < 0 || v >= m.values.len || !ir::is_int(m.values[v].ty) {
+        return out;
+    }
+    out.root = v;
+    let k = su_result(s, m, v);
+    if k < 0 {
+        return out;
+    }
+    let x = s.recs[k];
+    if x.op != ir::Op.Icmp || x.args.n != 2 || x.results.n != 1
+        || (x.cc != ir::Cond.Eq && x.cc != ir::Cond.Ne) {
+        return out;
+    }
+    let a = s.ops[s.ostart[k]];
+    let b = s.ops[s.ostart[k] + 1];
+    if a < 0 || b < 0 || a >= m.values.len || b >= m.values.len
+        || !ir::is_int(m.values[a].ty) || m.values[a].ty != m.values[b].ty {
+        return out;
+    }
+    if su_zero(s, m, b, m.values[a].ty) {
+        out.root = a;
+        out.inverse = x.cc == ir::Cond.Eq;
+    } else if su_zero(s, m, a, m.values[b].ty) {
+        out.root = b;
+        out.inverse = x.cc == ir::Cond.Eq;
+    }
+    return out;
+}
+
+fn su_dom_take(f: i64, s: Snap&, m: SelectMeta&, d: SelectDom&) / { ir::Ir } {
+    dom_tree(f, d.order, d.rpo, d.idom);
+    d.npred.resize(m.func.nblocks, 0);
+    d.pred.resize(m.func.nblocks, -1);
+    for k in 0..s.recs.len {
+        for c in s.cstart[k]..s.cstart[k + 1] {
+            let dest = s.cdest[c] - m.func.bbase;
+            d.npred[dest] += 1;
+            d.pred[dest] = k;
+        }
+    }
+}
+
+// One shared budget includes gate searches and every definition-dominance walk.
+fn su_step(d: SelectDom&) -> bool {
+    if d.steps >= 65536 {
+        d.exhausted = true;
+        return false;
+    }
+    d.steps++;
+    return true;
+}
+fn su_dominates(a: i64, b: i64, d: SelectDom&) -> bool {
+    var n = b;
+    while n >= 0 && n < d.idom.len && su_step(d) {
+        if n == a {
+            return true;
+        }
+        if d.idom[n] == n || d.idom[n] < 0 {
+            return false;
+        }
+        n = d.idom[n];
+    }
+    return false;
+}
+
+fn su_available(s: Snap&, m: SelectMeta&, d: SelectDom&, v: i64, use_k: i64) -> bool {
+    if v < 0 || v >= m.values.len || use_k < 0 || use_k >= s.recs.len {
+        return false;
+    }
+    let def = m.values[v];
+    var db = -1;
+    var dk = -1;
+    if def.def == ir::Def.Result {
+        dk = su_result(s, m, v);
+        if dk < 0 {
+            return false;
+        }
+        db = s.recs[dk].blk;
+    } else if def.def == ir::Def.Param {
+        db = def.at;
+        let lb = db - m.func.bbase;
+        if lb < 0 || lb >= s.pos.len {
+            return false;
+        }
+        let p = s.pos[lb];
+        if p < 0 || def.idx < 0 || def.idx >= s.pstart[p + 1] - s.pstart[p]
+            || s.params[s.pstart[p] + def.idx] != v {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    let ub = s.recs[use_k].blk;
+    if db == ub {
+        return def.def == ir::Def.Param || dk < use_k;
+    }
+    let dl = db - m.func.bbase;
+    let ul = ub - m.func.bbase;
+    return dl >= 0 && dl < d.idom.len && ul >= 0 && ul < d.idom.len
+        && d.rpo[ul] >= 0 && su_dominates(dl, ul, d);
+}
+
+// Predicate/Select endpoints remain unchanged. Only ordinary user arguments
+// are candidates; block-call runs are outside this initial scope.
+fn su_protected(s: Snap&, m: SelectMeta&, out: bool[>..]&) {
+    out.resize(s.recs.len, false);
+    for k in 0..s.recs.len {
+        let x = s.recs[k];
+        if x.op == ir::Op.Select || x.op == ir::Op.Icmp || x.op == ir::Op.Fcmp || x.op == ir::Op.Brif {
+            out[k] = true;
+        }
+        if (x.op == ir::Op.Select || x.op == ir::Op.Brif) && x.args.n > 0 {
+            let c = s.ops[s.ostart[k]];
+            let ck = su_result(s, m, c);
+            if ck >= 0 {
+                out[ck] = true;
+            }
+            let root = su_truth(s, m, c).root;
+            let rk = su_result(s, m, root);
+            if rk >= 0 {
+                out[rk] = true;
+            }
+        }
+    }
+}

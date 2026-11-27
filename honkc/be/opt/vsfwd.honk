@@ -1,0 +1,277 @@
+// Independent store-forward witness checker. Address proofs use ONLY old
+// snapshot definitions/operands; producer address records are not consulted.
+namespace beopt;
+import demand.be_ir;
+import be.types;
+import be.ir.ir;
+import .vsnap;
+import .vpass;
+
+struct VfAddr { root: i64 = -1, delta: i64 = 0, valid: bool = false }
+
+fn vf_scalar(t: be::Ty) -> bool {
+    return match t {
+        I8,
+        I16,
+        I32,
+        I64,
+        F32,
+        F64 => true,
+        _ => false,
+    };
+}
+
+// Reconstruct upper-lane bits from the old SSA, never the producer's
+// transformed IR. Witness substitutions are checked below for cycles, exact
+// byte equivalence and clobbers. Unknown definitions fail closed.
+fn vf_high_zero(s: Snap&, defs: const i64[:], m: const i64[:], v0: i64, fuel: i64) -> bool {
+    let v = claimed(m, v0);
+    if fuel <= 0 || v < 0 || v >= defs.len || defs[v] < 0 {
+        return false;
+    }
+    let k = defs[v];
+    let x = s.recs[k];
+    if x.ty != be::Ty.F32x4 && x.ty != be::Ty.F64x2 {
+        return false;
+    }
+    if x.op == ir::Op.Load {
+        return x.size == 8 && !x.signed;
+    }
+    if (x.op != ir::Op.Fadd && x.op != ir::Op.Fmul) || x.args.n != 2 {
+        return false;
+    }
+    return vf_high_zero(s, defs, m, s.ops[s.ostart[k]], fuel - 1)
+        && vf_high_zero(s, defs, m, s.ops[s.ostart[k] + 1], fuel - 1);
+}
+
+fn vf_width(t: be::Ty, n: i64) -> bool {
+    if vf_scalar(t) {
+        return n == be::ty_size(t);
+    }
+    return (t == be::Ty.F32x4 || t == be::Ty.F64x2) && (n == 8 || n == 16);
+}
+
+fn vf_number(s: Snap&, defs: const i64[:], m: const i64[:], v0: i64) -> i64, bool {
+    let v = claimed(m, v0);
+    if v < 0 || v >= defs.len || defs[v] < 0 {
+        return 0, false;
+    }
+    let x = s.recs[defs[v]];
+    if x.op != ir::Op.Iconst || x.ty != be::Ty.I64
+        || x.imm <= -(1 << 32) || x.imm >= 1 << 32 {
+        return 0, false;
+    }
+    return x.imm, true;
+}
+
+fn vf_address(s: Snap&, defs: const i64[:], m: const i64[:], v0: i64, imm: i64) -> VfAddr {
+    var v = claimed(m, v0);
+    var delta = imm;
+    var fuel = 16;
+    while fuel > 0 {
+        fuel -= 1;
+        if v < 0 || v >= defs.len || delta <= -(1 << 32) || delta >= 1 << 32 {
+            return VfAddr {};
+        }
+        let d = defs[v];
+        if d < 0 {
+            return VfAddr { root: v, delta: delta, valid: true };
+        }
+        let x = s.recs[d];
+        if x.op != ir::Op.Iadd || x.ty != be::Ty.I64 || x.args.n != 2 {
+            return VfAddr { root: v, delta: delta, valid: true };
+        }
+        let a = s.ops[s.ostart[d]];
+        let b = s.ops[s.ostart[d] + 1];
+        let kb, yesb = vf_number(s, defs, m, b);
+        if yesb {
+            delta += kb;
+            v = claimed(m, a);
+            continue;
+        }
+        let ka, yesa = vf_number(s, defs, m, a);
+        if yesa {
+            delta += ka;
+            v = claimed(m, b);
+            continue;
+        }
+        return VfAddr { root: v, delta: delta, valid: true };
+    }
+    return VfAddr {};
+}
+
+fn vf_no_overlap(a: VfAddr, an: i64, b: VfAddr, bn: i64) -> bool {
+    return a.valid && b.valid && a.root == b.root && an > 0 && bn > 0
+        && (a.delta + an <= b.delta || b.delta + bn <= a.delta);
+}
+
+fn vf_metadata(a: ir::Inst, b: ir::Inst) -> bool {
+    return a.op == b.op && a.ty == b.ty && a.cc == b.cc && a.size == b.size
+        && a.signed == b.signed && a.imm == b.imm && a.ref == b.ref
+        && a.facts == b.facts && a.blk == b.blk && a.args.n == b.args.n
+        && a.calls.n == b.calls.n && a.results.n == b.results.n;
+}
+
+fn vf_lane(l: ir::Inst, st: ir::Inst) -> bool {
+    return (l.ty == be::Ty.F32 || l.ty == be::Ty.F64)
+        && (st.ty == be::Ty.F32x4 || st.ty == be::Ty.F64x2)
+        && be::ty_lane(st.ty) == l.ty && l.size == be::ty_size(l.ty)
+        && (st.size == 8 || st.size == 16);
+}
+
+fn sfwd_check(f: i64, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !same_layout(f, s) || wit.len % 2 != 0 || fr.nvals != s.nvals
+        || fr.nslots != s.slots.len {
+        return 1;
+    }
+    for i in 0..fr.nslots {
+        if ir::Ir::slots()[fr.sbase + i].size != s.slots[i] {
+            return 1;
+        }
+    }
+    var keys: i64[>..] = [];
+    var vals: i64[>..] = [];
+    let kept = placed_now(f, keys, vals);
+    var blocks: i64[>..<] = [];
+    snap_blocks(s, blocks);
+    var defs: i64[>..<] = [];
+    defs.resize(s.nvals, -1);
+    for k in 0..s.insts.len {
+        for j in s.rstart[k]..s.rstart[k + 1] {
+            defs[s.res[j]] = k;
+        }
+    }
+    var removed: bool[>..<] = [];
+    removed.resize(s.insts.len, false);
+    var projected: bool[>..<] = [];
+    projected.resize(s.insts.len, false);
+    var removed_count = 0;
+    var m: i64[>..] = [];
+    m.resize(s.nvals, -1);
+    for q in 0..wit.len / 2 {
+        let li = hm_get(s.hkeys, s.hvals, wit[2 * q]);
+        let si = hm_get(s.hkeys, s.hvals, wit[2 * q + 1]);
+        if li < 0 || si < 0 || removed[li] || projected[li] || si >= li || blocks[si] != blocks[li]
+            || hm_get(keys, vals, wit[2 * q + 1]) < 0 {
+            return 1;
+        }
+        let l = s.recs[li];
+        let st = s.recs[si];
+        if l.op != ir::Op.Load || st.op != ir::Op.Store || l.signed
+            || l.args.n != 1 || st.args.n != 2 || l.results.n != 1 || st.results.n != 0
+            || l.calls.n != 0 || st.calls.n != 0 || l.facts >= 0 || st.facts >= 0
+            || !vf_width(l.ty, l.size) || !vf_width(st.ty, st.size) {
+            return 1;
+        }
+        if vf_lane(l, st) {
+            if hm_get(keys, vals, wit[2 * q]) < 0 {
+                return 1;
+            }
+            projected[li] = true;
+        } else {
+            if l.ty != st.ty || l.size != st.size || hm_get(keys, vals, wit[2 * q]) >= 0 {
+                return 1;
+            }
+            removed[li] = true;
+            removed_count += 1;
+            m[s.res[s.rstart[li]]] = s.ops[s.ostart[si]];
+        }
+    }
+    if kept + removed_count != s.insts.len {
+        return 1;
+    }
+    // Reject cycles before claimed is used in address proofs or check_ops.
+    for v in 0..m.len {
+        var x = v;
+        var fuel = m.len;
+        while m[x] >= 0 && fuel > 0 {
+            x = m[x];
+            fuel -= 1;
+        }
+        if fuel == 0 {
+            return 1;
+        }
+    }
+    // Every block and every retained instruction stays in the old order.
+    for b in 0..s.blocks.len {
+        if !same_params(f, s, b) {
+            return 1;
+        }
+        var now = ir::Ir::blocks()[s.blocks[b]].first;
+        for k in s.bstart[b]..s.bstart[b + 1] {
+            if removed[k] {
+                continue;
+            }
+            if now != s.insts[k] {
+                return 1;
+            }
+            let x = ir::Ir::insts()[now];
+            var expected = s.recs[k];
+            if projected[k] {
+                expected.op = ir::Op.ExtractLane;
+                expected.size = 0;
+                // The old byte ranges independently determine this below.
+                expected.imm = x.imm;
+            }
+            if !vf_metadata(x, expected) {
+                return 1;
+            }
+            for j in 0..x.results.n {
+                if ir::at(x.results, j) - fr.vbase != s.res[s.rstart[k] + j] {
+                    return 1;
+                }
+            }
+            now = x.next;
+        }
+        if now >= 0 {
+            return 1;
+        }
+    }
+    var may: bool[>..] = [];
+    if check_ops(f, s, keys, vals, may, m) != 0 {
+        return 1;
+    }
+    for q in 0..wit.len / 2 {
+        let li = hm_get(s.hkeys, s.hvals, wit[2 * q]);
+        let si = hm_get(s.hkeys, s.hvals, wit[2 * q + 1]);
+        let l = s.recs[li];
+        let st = s.recs[si];
+        // Earlier exact forwarding can expose zero upper lanes. Reconstruct
+        // that chain only after the complete witness has passed its cycle,
+        // metadata and operand checks; every link also passes this loop.
+        if l.size != be::ty_size(l.ty)
+            && !vf_high_zero(s, defs, m, s.ops[s.ostart[si]], 12) {
+            return 1;
+        }
+        let a = vf_address(s, defs, m, s.ops[s.ostart[li]], l.imm);
+        let b = vf_address(s, defs, m, s.ops[s.ostart[si] + 1], st.imm);
+        if !a.valid || !b.valid || a.root != b.root {
+            return 1;
+        }
+        if projected[li] {
+            let offset = a.delta - b.delta;
+            let x = ir::Ir::insts()[s.insts[li]];
+            if offset < 0 || offset + l.size > st.size || offset % l.size != 0
+                || x.imm != offset / l.size
+                || ir::arg(s.insts[li], 0) - fr.vbase != claimed(m, s.ops[s.ostart[si]]) {
+                return 1;
+            }
+        } else if a.delta != b.delta {
+            return 1;
+        }
+        for k in si + 1..li {
+            let x = s.recs[k];
+            if x.op == ir::Op.Call || x.op == ir::Op.CallIndirect {
+                return 1;
+            }
+            if x.op == ir::Op.Store {
+                let c = vf_address(s, defs, m, s.ops[s.ostart[k] + 1], x.imm);
+                if !vf_no_overlap(a, l.size, c, x.size) {
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}

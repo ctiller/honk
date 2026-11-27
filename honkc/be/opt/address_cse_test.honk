@@ -1,0 +1,242 @@
+// Equal rematerialized addresses permit reuse only before a memory barrier.
+import os;
+import honkc from "../..";
+import honkc.be.types;
+import honkc.be.ir.ir;
+import honkc.be.ir.build;
+import honkc.be.ir.print;
+import honkc.be.ir.verify;
+import honkc.be.ir.interp;
+import honkc.be.opt.cse;
+import honkc.be.opt.vpass;
+import honkc.be.opt.vsnap;
+
+struct Fixture { f: i64, first: i64, second: i64, expected: u64, rewrites: i64 }
+fn address(stack: bool, object: i64, offset: i64) -> i64 / { ir::Ir } {
+    return if stack {
+        ir::stack_addr(object, offset)
+    } else {
+        ir::data_addr(object, offset)
+    };
+}
+fn make(stack: bool, style: i64, width: i64) -> Fixture / { ir::Ir } {
+    let data = ir::declare_data("data", 16, 8, []);
+    let other_data = ir::declare_data("other", 16, 8, []);
+    let writer = ir::declare_func("writer", ir::sig([be::Ty.I64], []));
+    ir::begin_body(writer);
+    let wb = ir::create_block();
+    let target = ir::block_param(wb, be::Ty.I64);
+    ir::switch_to(wb);
+    ir::store(8, ir::iconst(be::Ty.I64, 7), target, 0);
+    ir::ret([]);
+    ir::end_body();
+    let f = ir::declare_func("f", ir::sig([be::Ty.I64], [be::Ty.I64]));
+    ir::begin_body(f);
+    let b = ir::create_block();
+    let offset = ir::block_param(b, be::Ty.I64);
+    ir::switch_to(b);
+    let slot = ir::stack_slot(16, 8);
+    let other_slot = ir::stack_slot(16, 8);
+    let object = if stack {
+        slot
+    } else {
+        data
+    };
+    let other = if stack {
+        other_slot
+    } else {
+        other_data
+    };
+    ir::store(8, ir::iconst(be::Ty.I64, 41), address(stack, object, 0), 0);
+    ir::store(8, ir::iconst(be::Ty.I64, 49), address(stack, object, 8), 0);
+    ir::store(8, ir::iconst(be::Ty.I64, 73), address(stack, other, 0), 0);
+    if style == 8 {
+        ir::store(8, ir::iconst(be::Ty.I64, 73), address(!stack, if stack {
+            data
+        } else {
+            slot
+        }, 0), 0);
+    }
+    let at = if style == 1 {
+        8
+    } else {
+        0
+    };
+    var a = address(stack, object, at);
+    if style == 7 {
+        a = ir::binary(ir::Op.Iadd, a, offset);
+    }
+    let first = ir::load(be::Ty.I64, width, false, a, 0);
+    if style == 4 {
+        ir::store(8, ir::iconst(be::Ty.I64, 5), address(stack, object, 0), 0);
+    } else if style == 5 {
+        ir::call(writer, [address(stack, object, 0)]);
+    }
+    if style == 9 {
+        let next = ir::create_block();
+        ir::jump(next, []);
+        ir::switch_to(next);
+    }
+    var second_address = if style == 8 {
+        address(!stack, if stack {
+            data
+        } else {
+            slot
+        }, 0)
+    } else if style == 6 {
+        a
+    } else {
+        address(stack, if style == 3 {
+            other
+        } else {
+            object
+        },
+            if style == 2 {
+                8
+            } else {
+                at
+            })
+    };
+    if style == 7 {
+        second_address = ir::binary(ir::Op.Iadd, second_address, offset);
+    }
+    let second = ir::load(be::Ty.I64, width, false, second_address, 0);
+    ir::ret([ir::binary(ir::Op.Iadd, first, second)]);
+    ir::end_body();
+    return Fixture {
+        f: f,
+        first: first,
+        second: second,
+        expected: if style == 1 {
+            98
+        } else if style == 2 {
+            90
+        } else if style == 3 || style == 8 {
+            114
+        } else if style == 4 {
+            46
+        } else if style == 5 {
+            48
+        } else {
+            82
+        },
+        rewrites: if style == 7 {
+            2
+        } else if style == 0 || style == 1 || style == 6 || style == 9 {
+            1
+        } else {
+            0
+        }
+    };
+}
+fn check(stack: bool, style: i64, width: i64) -> bool, bool {
+    with ir::Own(ir::State {}) {
+        let t = make(stack, style, width);
+        var why: u8[>..] = [];
+        if ir::verify(why) != 0 {
+            print(f"bad fixture: {why}");
+            return false, false;
+        }
+        var before: u64[>..] = [];
+        if ir::run(t.f, [0], before, 10000) != ir::RUN_RETURNED || before.len != 1 || before[0] != t.expected {
+            print(f"bad before oracle: stack={stack} style={style} width={width}");
+            return false, false;
+        }
+        var snap = beopt::Snap {};
+        beopt::snap_take(t.f, snap);
+        let cfg = beopt::Config { facts: false };
+        var stats = beopt::Stats {};
+        var witness: i64[>..<] = [];
+        beopt::cse_func(t.f, cfg, stats, witness);
+        if beopt::cse_check(t.f, cfg, snap, witness) != 0 || ir::verify(why) != 0 {
+            print(f"bad validation: stack={stack} style={style} width={width} {why}");
+            return false, false;
+        }
+        var after: u64[>..] = [];
+        if ir::run(t.f, [0], after, 10000) != ir::RUN_RETURNED || after.len != 1 || after[0] != t.expected {
+            print(f"bad after oracle: stack={stack} style={style} width={width}");
+            return false, false;
+        }
+        let optimized = stats.cse == t.rewrites && witness.len == 2 * t.rewrites;
+        if !optimized {
+            print(f"missed reuse: stack={stack} style={style} width={width} actual={stats.cse} expected={t.rewrites}");
+        }
+        return true, optimized;
+    }
+}
+// Forge an otherwise well-formed replacement across a distinct address or write.
+fn forged(stack: bool, style: i64, width: i64) -> bool {
+    with ir::Own(ir::State {}) {
+        let t = make(stack, style, width);
+        var why: u8[>..] = [];
+        if ir::verify(why) != 0 {
+            return false;
+        }
+        var before: u64[>..] = [];
+        if ir::run(t.f, [0], before, 10000) != ir::RUN_RETURNED || before.len != 1 || before[0] != t.expected {
+            return false;
+        }
+        var snap = beopt::Snap {};
+        beopt::snap_take(t.f, snap);
+        let first = ir::Ir::values()[t.first].at;
+        let second = ir::Ir::values()[t.second].at;
+        var prev = -1;
+        var i = ir::Ir::blocks()[ir::Ir::insts()[second].blk].first;
+        while i >= 0 && i != second {
+            prev = i;
+            i = ir::Ir::insts()[i].next;
+        }
+        if i != second {
+            return false;
+        }
+        var sub: i64[>..<] = [];
+        sub.resize(ir::Ir::funcs()[t.f].nvals, -1);
+        var witness: i64[>..<] = [];
+        beopt::take_results(t.f, sub, second, prev, first, witness);
+        beopt::apply_subst(t.f, sub);
+        let cfg = beopt::Config { facts: false };
+        if ir::verify(why) != 0 || beopt::cse_check(t.f, cfg, snap, witness) == 0 {
+            return false;
+        }
+        var after: u64[>..] = [];
+        return ir::run(t.f, [0], after, 10000) == ir::RUN_RETURNED && after.len == 1 && after[0] == 82 && after[0] != t.expected;
+    }
+}
+fn main() -> i64 {
+    var checks = 0;
+    var semantic_failures = 0;
+    var reuse_failures = 0;
+    for stack in [false, true] {
+        for style in 0..10 {
+            for width in [1, 2, 4, 8] {
+                checks++;
+                let semantic, reuse = check(stack, style, width);
+                if !semantic {
+                    semantic_failures++;
+                }
+                if !reuse {
+                    reuse_failures++;
+                }
+            }
+        }
+    }
+    var forgeries = 0;
+    for stack in [false, true] {
+        for style in [2, 3, 4, 5, 8] {
+            for width in [1, 2, 4, 8] {
+                forgeries++;
+                if !forged(stack, style, width) {
+                    semantic_failures++;
+                    print(f"forgery failed: stack={stack} style={style} width={width}");
+                }
+            }
+        }
+    }
+    print(f"address-cse forgeries: {forgeries}");
+    print(f"address-cse: {checks} cases; {semantic_failures} semantic failures; {reuse_failures} reuse failures");
+    return if semantic_failures == 0 && reuse_failures == 0 {
+        0
+    } else {
+        1
+    };
+}

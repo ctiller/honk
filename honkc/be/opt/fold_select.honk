@@ -1,0 +1,317 @@
+// Pinned selects, separately snapshotted within the validated fact pass.
+// A same-type bitcast preserves the result identity and all eager operand
+// evaluation; the ordinary checked simplifier can later remove the copy.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.facts;
+import .util;
+import .fold;
+import .vsnap;
+
+let RW_SELECT: i64 = 6;   // val: original condition, fact: singleton or -1, arg: old arm index (1 or 2)
+
+fn fold_select_candidate(f: i64, cfg: Config) -> bool / { ir::Ir } {
+    if !cfg.facts {
+        return false;
+    }
+    let fr = ir::Ir::funcs()[f];
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if x.op == ir::Op.Select {
+                let value, fact, ok = pinned(cfg, ir::at(x.args, 0));
+                if ok {
+                    return true;
+                }
+            }
+            i = x.next;
+        }
+    }
+    return false;
+}
+
+fn fold_select_func(f: i64, cfg: Config, st: Stats&, rws: Rw[>..<]&) / { ir::Ir } {
+    if !cfg.facts {
+        return;
+    }
+    let fr = ir::Ir::funcs()[f];
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if x.op == ir::Op.Select {
+                let condition = ir::at(x.args, 0);
+                let value, fact, ok = pinned(cfg, condition);
+                if ok {
+                    let arm = if value != 0 {
+                        1
+                    } else {
+                        2
+                    };
+                    rws.push(Rw { kind: RW_SELECT, inst: i, val: condition, fact: fact, arg: arm });
+                    ir::Ir::insts()[i].op = ir::Op.Bitcast;
+                    ir::Ir::insts()[i].args = ir::Run { first: x.args.first + arm, n: 1 };
+                    st.folded += 1;
+                }
+            }
+            i = x.next;
+        }
+    }
+}
+
+// Reads the exact claimed authority again, independently of pinned's search.
+// Facts remain compiler-owned immutable authority during this pass; the
+// snapshot records old instructions/operands, not a second fact authority.
+fn select_pin(cfg: Config, condition: i64, fact: i64) -> i64, bool / { ir::Ir } {
+    if !cfg.facts || condition < 0 || condition >= ir::Ir::values().len {
+        return 0, false;
+    }
+    if fact == -1 {
+        let d = ir::Ir::values()[condition];
+        if d.def != ir::Def.Result || d.at < 0 || d.at >= ir::Ir::insts().len {
+            return 0, false;
+        }
+        let x = ir::Ir::insts()[d.at];
+        if x.op != ir::Op.Iconst || x.results.n != 1 || ir::at(x.results, 0) != condition {
+            return 0, false;
+        }
+        return x.imm, true;
+    }
+    if fact < 0 || fact >= ir::Ir::facts().len {
+        return 0, false;
+    }
+    var link = ir::Ir::values()[condition].facts;
+    var left = ir::Ir::facts().len;
+    while link >= 0 && left > 0 {
+        if link >= ir::Ir::facts().len {
+            return 0, false;
+        }
+        if link == fact {
+            let ft = ir::Ir::facts()[fact];
+            return ft.a, ir::admits(ft.tier, cfg.min) && (ft.kind == ir::FactKind.Range || ft.kind == ir::FactKind.URange)
+                && ft.a == ft.b;
+        }
+        link = ir::Ir::facts()[link].next;
+        left -= 1;
+    }
+    return 0, false;
+}
+
+fn select_run_valid(r: ir::Run, size: i64) -> bool {
+    return r.n >= 0 && (r.n == 0 || (r.first >= 0 && r.first <= size && r.n <= size - r.first));
+}
+
+// Select's producer changes no storage, signature, values or function state.
+// Capture the metadata Snap does not retain, without changing other passes'
+// shared snapshot contract. Shared global Fact contents remain immutable
+// authority; this is function-local validation, not a whole-module checker.
+root struct SelectMeta {
+    owner: i64,
+    func: ir::Func,
+    signature: ir::Sig,
+    slots: ir::Slot[>..] = [],
+    values: ir::Value[>..] = [],
+    sigrefs: i64[>..] = [],
+    name: u8[>..] = [],
+    params: be::Ty[>..] = [],
+    results: be::Ty[>..] = [],
+}
+
+fn fold_select_meta_take(f: i64, m: SelectMeta&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    for k in 0..fr.nslots {
+        m.slots.push(ir::Ir::slots()[fr.sbase + k]);
+    }
+    for k in 0..fr.nvals {
+        m.values.push(ir::Ir::values()[fr.vbase + k]);
+    }
+    for k in 0..fr.nsigrefs {
+        m.sigrefs.push(ir::Ir::sigrefs()[fr.gbase + k]);
+    }
+    m.name.append(ir::Ir::bytes()[fr.name.first..fr.name.first + fr.name.n]);
+    let sg = ir::Ir::sigs()[fr.sig];
+    for k in 0..sg.params.n {
+        m.params.push(ir::Ir::tys()[sg.params.first + k]);
+    }
+    for k in 0..sg.results.n {
+        m.results.push(ir::Ir::tys()[sg.results.first + k]);
+    }
+}
+
+fn fold_select_meta_check(f: i64, s: Snap&, m: SelectMeta&) -> bool / { ir::Ir } {
+    if f < 0 || f >= ir::Ir::funcs().len || m.owner != f {
+        return false;
+    }
+    let fr = ir::Ir::funcs()[f];
+    let old = m.func;
+    if fr.name.first != old.name.first || fr.name.n != old.name.n || fr.sig != old.sig || fr.has_body != old.has_body
+        || fr.vbase != old.vbase || fr.nvals != old.nvals || fr.bbase != old.bbase || fr.nblocks != old.nblocks
+        || fr.sbase != old.sbase || fr.nslots != old.nslots || fr.gbase != old.gbase || fr.nsigrefs != old.nsigrefs
+        || fr.layout.first != old.layout.first || fr.layout.n != old.layout.n || fr.facts != old.facts
+        || fr.body_generation != old.body_generation
+        || fr.nvals != s.nvals || fr.nslots != s.slots.len || fr.nslots != m.slots.len || fr.nvals != m.values.len
+        || fr.nsigrefs != m.sigrefs.len || fr.name.n != m.name.len {
+        return false;
+    }
+    if !select_run_valid(ir::Run { first: fr.sbase, n: fr.nslots }, ir::Ir::slots().len)
+        || !select_run_valid(ir::Run { first: fr.vbase, n: fr.nvals }, ir::Ir::values().len)
+        || !select_run_valid(ir::Run { first: fr.gbase, n: fr.nsigrefs }, ir::Ir::sigrefs().len)
+        || !select_run_valid(fr.layout, ir::Ir::lists().len) || !select_run_valid(fr.name, ir::Ir::bytes().len)
+        || fr.sig < 0 || fr.sig >= ir::Ir::sigs().len {
+        return false;
+    }
+    for k in 0..fr.nslots {
+        let slot = ir::Ir::slots()[fr.sbase + k];
+        if slot.size != s.slots[k] || slot.size != m.slots[k].size || slot.align != m.slots[k].align {
+            return false;
+        }
+    }
+    for k in 0..fr.nvals {
+        let value = ir::Ir::values()[fr.vbase + k];
+        let prior = m.values[k];
+        if value.ty != prior.ty || value.def != prior.def || value.at != prior.at || value.idx != prior.idx || value.facts != prior.facts {
+            return false;
+        }
+    }
+    for k in 0..fr.nsigrefs {
+        if ir::Ir::sigrefs()[fr.gbase + k] != m.sigrefs[k] {
+            return false;
+        }
+    }
+    for k in 0..fr.name.n {
+        if ir::Ir::bytes()[fr.name.first + k] != m.name[k] {
+            return false;
+        }
+    }
+    let sg = ir::Ir::sigs()[fr.sig];
+    if sg.params.first != m.signature.params.first || sg.params.n != m.signature.params.n
+        || sg.results.first != m.signature.results.first || sg.results.n != m.signature.results.n
+        || sg.params.n != m.params.len || sg.results.n != m.results.len
+        || !select_run_valid(sg.params, ir::Ir::tys().len) || !select_run_valid(sg.results, ir::Ir::tys().len) {
+        return false;
+    }
+    for k in 0..sg.params.n {
+        if ir::Ir::tys()[sg.params.first + k] != m.params[k] {
+            return false;
+        }
+    }
+    for k in 0..sg.results.n {
+        if ir::Ir::tys()[sg.results.first + k] != m.results[k] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// An independently captured Snap is the before-state authority. Rw alone
+// cannot authorize an arm or condition. No instruction/result/operand changes
+// outside the witnessed Select -> same-type Bitcast are allowed here.
+fn fold_select_check(f: i64, cfg: Config, s: Snap&, m: SelectMeta&, rws: const Rw[:]) -> i64 / { ir::Ir } {
+    if !fold_select_meta_check(f, s, m) {
+        return 1;
+    }
+    let fr = ir::Ir::funcs()[f];
+    if !same_layout(f, s) {
+        return 1;
+    }
+    var claim: i64[>..<] = [];
+    claim.resize(s.insts.len, -1);
+    for q in 0..rws.len {
+        let r = rws[q];
+        if r.kind != RW_SELECT || r.inst < 0 || r.inst >= ir::Ir::insts().len {
+            return 1;
+        }
+        let k = hm_get(s.hkeys, s.hvals, r.inst);
+        if k < 0 || claim[k] >= 0 {
+            return 1;
+        }
+        claim[k] = q;
+    }
+    var now: i64[>..] = [];
+    for p in 0..s.blocks.len {
+        let b = ir::Ir::blocks()[s.blocks[p]];
+        if !b.placed || b.last != s.insts[s.bstart[p + 1] - 1] {
+            return 1;
+        }
+        if !select_run_valid(b.params, ir::Ir::lists().len) || b.params.n != s.pstart[p + 1] - s.pstart[p] {
+            return 1;
+        }
+        for j in 0..b.params.n {
+            if ir::at(b.params, j) != fr.vbase + s.params[s.pstart[p] + j] {
+                return 1;
+            }
+        }
+        var i = b.first;
+        for k in s.bstart[p]..s.bstart[p + 1] {
+            if i != s.insts[k] {
+                return 1;
+            }
+            let x = ir::Ir::insts()[i];
+            let old = s.recs[k];
+            if !select_run_valid(x.args, ir::Ir::lists().len) || !select_run_valid(x.results, ir::Ir::lists().len)
+                || !select_run_valid(x.calls, ir::Ir::calls().len) {
+                return 1;
+            }
+            for j in 0..x.calls.n {
+                if !select_run_valid(ir::Ir::calls()[x.calls.first + j].args, ir::Ir::lists().len) {
+                    return 1;
+                }
+            }
+            if x.ty != old.ty || x.cc != old.cc || x.size != old.size || x.signed != old.signed || x.imm != old.imm
+                || x.ref != old.ref || x.blk != old.blk || x.next != old.next || x.facts != old.facts
+                || x.calls.first != old.calls.first || x.calls.n != old.calls.n || x.results.n != old.results.n {
+                return 1;
+            }
+            for j in 0..x.results.n {
+                let result = ir::at(x.results, j);
+                if result != fr.vbase + s.res[s.rstart[k] + j] || ir::Ir::values()[result].def != ir::Def.Result
+                    || ir::Ir::values()[result].at != i || ir::Ir::values()[result].idx != j {
+                    return 1;
+                }
+            }
+            if claim[k] >= 0 {
+                let r = rws[claim[k]];
+                if old.op != ir::Op.Select || old.args.n != 3 || old.calls.n != 0 || old.results.n != 1
+                    || x.op != ir::Op.Bitcast || x.args.n != 1 {
+                    return 1;
+                }
+                let condition = fr.vbase + s.ops[s.ostart[k]];
+                let value, admitted = select_pin(cfg, condition, r.fact);
+                let arm = if value != 0 {
+                    1
+                } else {
+                    2
+                };
+                let chosen = fr.vbase + s.ops[s.ostart[k] + arm];
+                let other = fr.vbase + s.ops[s.ostart[k] + (3 - arm)];
+                if !admitted || r.val != condition || r.arg != arm || ir::at(x.args, 0) != chosen
+                    || ir::ty_of(ir::at(x.results, 0)) != old.ty || !ir::is_int(ir::ty_of(condition)) || ir::ty_of(chosen) != old.ty || ir::ty_of(other) != old.ty {
+                    return 1;
+                }
+            } else {
+                if x.op != old.op || !ops_now(f, s, k, now) {
+                    return 1;
+                }
+                for j in 0..s.ostart[k + 1] - s.ostart[k] {
+                    if now[j] != s.ops[s.ostart[k] + j] {
+                        return 1;
+                    }
+                }
+                for j in 0..x.calls.n {
+                    if ir::Ir::calls()[x.calls.first + j].args.n != s.cn[s.cstart[k] + j] {
+                        return 1;
+                    }
+                }
+            }
+            i = x.next;
+        }
+        if i >= 0 {
+            return 1;
+        }
+    }
+    return 0;
+}

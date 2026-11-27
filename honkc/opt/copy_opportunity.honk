@@ -1,0 +1,156 @@
+// Diagnostics only. No result from this module is trusted by lowering.
+namespace optquery;
+import dictionary;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import front.clone_walk;
+import opt.metadata_layout;
+import opt.stride_layout;
+import opt.stride_check;
+
+struct Opportunity {
+    sid: i64, match_node: i64, arm_index: i64, region: i64,
+    binder: i64, pat: i64, variant: i64, payload_type: i64,
+    loop_depth: i64, fields: i64, field_reads: i64,
+    layout_checked: bool, scalar_audit_checked: bool,
+}
+struct Scan {
+    visited: i64 = 0, candidates: i64 = 0, omitted: i64 = 0,
+    truncated: bool = false, scan_limited: bool = false,
+}
+struct Occurrence { node: i64, arm: i64 }
+fn hash(k: Occurrence) -> u64 {
+    return hash_combine(hash_mix(k.node as! u64), hash_mix(k.arm as! u64));
+}
+fn bounded_region(n: i64, depth: i64, count: i64&) -> bool {
+    if n < 0 {
+        return true;
+    }
+    if depth > 128 || count >= 4096 {
+        return false;
+    }
+    count++;
+    var ok = true;
+    clone::children(n) {
+        child => {
+            if !bounded_region(child, depth + 1, count) {
+                ok = false;
+            }
+        }
+    };
+    return ok;
+}
+fn reads(n: i64, binder: i64) -> i64 {
+    if n < 0 {
+        return 0;
+    }
+    var count = if semeta::direct_field(n, binder) >= 0 {
+        1
+    } else {
+        0
+    };
+    clone::children(n) {
+        child => count += reads(child, binder);
+    };
+    return count;
+}
+fn query_arm(sid: i64, n: i64, ai: i64, arm: core::MatchArm, depth: i64) -> Opportunity {
+    var p = Opportunity { sid: sid, match_node: n, arm_index: ai, region: arm.body,
+        binder: arm.binder, pat: arm.pat, variant: -1, payload_type: -1,
+        loop_depth: depth, fields: -1, field_reads: 0,
+        layout_checked: false, scalar_audit_checked: false };
+    if core::len(arm.variants) == 1 {
+        p.variant = core::at(arm.variants, 0);
+    }
+    p.payload_type = semeta::binder_variant(arm.binder);
+    if p.payload_type >= 0 {
+        match core::Core::types()[p.payload_type].kind {
+            Variant v => {
+                let inst = sestride::enum_instance(v.adt, false);
+                if inst >= 0 && v.variant == p.variant && v.variant >= 0
+                    && v.variant < core::len(core::Core::enuminsts()[inst].vftypes) {
+                    let ft = core::pair_list(core::at(core::Core::enuminsts()[inst].vftypes, v.variant));
+                    p.fields = core::len(ft);
+                    p.layout_checked = true;
+                    for i in 0..core::len(ft) {
+                        if !semeta::fixed_integer(core::at(ft, i)) {
+                            p.layout_checked = false;
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    // Independent existing checker, not metadata producer's events walker.
+    var region_nodes = 0;
+    if bounded_region(arm.body, 0, region_nodes) {
+        p.scalar_audit_checked = sestride::pure_arm(arm);
+        p.field_reads = reads(arm.body, arm.binder);
+    } else {
+        p.field_reads = -1;
+    }
+    return p;
+}
+fn walk(n: i64, sid: i64, loop_depth: i64, depth: i64, st: Scan&,
+    seen: dictionary<Occurrence, bool>&, out: Opportunity[>..]&) {
+    if n < 0 {
+        return;
+    }
+    if n >= core::Core::nodes().len || st.visited >= 100000 || depth > 256 {
+        st.truncated = true;
+        st.scan_limited = true;
+        return;
+    }
+    st.visited++;
+    var next_loop = loop_depth;
+    match core::Core::nodes()[n].kind {
+        ForLoop _ => {
+            next_loop += 1;
+        },
+        While _ => {
+            next_loop += 1;
+        },
+        MatchExpr m => {
+            for i in 0..core::len(m.arms) {
+                let arm = core::Core::arms()[core::at(m.arms, i)];
+                if arm.binder >= 0 && arm.pat >= 0 && !core::Core::patterns()[arm.pat].by_ref {
+                    let key = Occurrence { node: n, arm: i };
+                    if seen.contains(key) {
+                        continue;
+                    }
+                    if st.candidates >= 100000 {
+                        st.truncated = true;
+                        st.scan_limited = true;
+                        break;
+                    }
+                    seen.insert(key, true);
+                    st.candidates++;
+                    if out.len < 256 {
+                        out.push(query_arm(sid, n, i, arm, loop_depth));
+                    } else {
+                        // Count omitted identities, without analyzing their arms.
+                        st.omitted++;
+                        st.truncated = true;
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    clone::children(n) {
+        child => walk(child, sid, next_loop, depth + 1, st, seen, out);
+    };
+}
+fn collect(out: Opportunity[>..]&) -> Scan {
+    var st = Scan {};
+    for sid in 0..core::fnspecs_len() {
+        let s = core::spec_at(sid);
+        if s.live && s.body >= 0 {
+            var seen = dictionary<Occurrence, bool> {};
+            walk(s.body, sid, 0, 0, st, seen, out);
+        }
+    }
+    return st;
+}

@@ -1,0 +1,134 @@
+// Certified unsigned I64 constant division. Unsupported divisors retain div.
+namespace x64;
+import be.types;
+import demand.be_ir;
+import demand.be_ra;
+import demand.be_x64;
+import demand.be_x64_isel;
+import be.ir.ir;
+import be.ra.ra;
+import .x64_regs;
+import .isel;
+import .isel_ops;
+
+// d = odd * 2^pre; m = ceil(2^(64+post)/odd). The certificate
+// e = m*odd - 2^(64+post) <= 2^(pre+post) makes z*e < 2^(64+post)
+// for z = x >> pre. Thus floor(z*m / 2^(64+post)) = floor(x/d).
+// Generate the reciprocal with quotient/remainder doubling, without u128.
+fn udiv_magic(d: i64) -> i64, i64, i64 {
+    if d <= 1 {
+        return 0, 0, 0;
+    }
+    var odd = d as u64;
+    var pre = 0;
+    while (odd & 1) == 0 {
+        odd >>= 1;
+        pre += 1;
+    }
+    if odd == 1 {
+        return 0, 0, 0;
+    }
+    let top: u64 = 18446744073709551615;
+    var q = top / odd;
+    var rem = top % odd + 1;
+    if rem == odd {
+        q += 1;
+        rem = 0;
+    }
+    var post = 0;
+    while post < 63 {
+        if q == top {
+            break;
+        }
+        let m = q + (if rem == 0 {
+            0
+        } else {
+            1
+        });
+        let e = if rem == 0 {
+            0
+        } else {
+            odd - rem
+        };
+        if pre + post >= 64 || e <= ((1 as u64) << (pre + post)) {
+            return m as! i64, pre, post;
+        }
+        if q > (top >> 1) {
+            break;
+        }
+        q <<= 1;
+        rem <<= 1;
+        if rem >= odd {
+            q += 1;
+            rem -= odd;
+        }
+        post += 1;
+    }
+    return 0, 0, 0;
+}
+
+fn udiv_const(i: i64) -> bool / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    if (n.op != ir::Op.Udiv && n.op != ir::Op.Urem) || ir::ty_of(ir::arg(i, 0)) != be::Ty.I64 || !def_op(ir::arg(i, 1), ir::Op.Iconst) {
+        return false;
+    }
+    let m, pre, post = udiv_magic(const_of(ir::arg(i, 1)));
+    return m != 0;
+}
+
+fn udiv_shift(vc: VCode&, rf: ra::Func&, src: i64, shift: i64, dst: i64) {
+    normal(vc, rf, MInst { op: MOp.ShiftImm, iop: ir::Op.Ushr, ty: be::Ty.I64, imm: shift });
+    ra::use_reg(rf, src);
+    ra::def_reuse(rf, dst, 0);
+}
+
+fn lower_udiv_const(vc: VCode&, rf: ra::Func&, i: i64) -> bool / { ir::Ir } {
+    if !udiv_const(i) {
+        return false;
+    }
+    let d = const_of(ir::arg(i, 1));
+    let m, pre, post = udiv_magic(d);
+    let x = a0(vc, rf, i);
+    var z = x;
+    if pre > 0 {
+        z = ra::new_vreg(rf, ra::Class.Int);
+        udiv_shift(vc, rf, x, pre, z);
+    }
+    let multiplier = ra::new_vreg(rf, ra::Class.Int);
+    normal(vc, rf, MInst { op: MOp.Iconst, ty: be::Ty.I64, imm: m });
+    ra::def_reg(rf, multiplier);
+    let hi = ra::new_vreg(rf, ra::Class.Int);
+    normal(vc, rf, MInst { op: MOp.MulHi, iop: ir::Op.Umulhi, ty: be::Ty.I64 });
+    ra::use_fixed(rf, z, rg(RAX));
+    ra::use_reg(rf, multiplier);
+    ra::def_fixed(rf, dead(rf, ra::Class.Int), rg(RAX));
+    ra::def_fixed(rf, hi, rg(RDX));
+    let quotient = ir::Ir::insts()[i].op == ir::Op.Udiv;
+    let q = if quotient {
+        r0(vc, rf, i)
+    } else {
+        ra::new_vreg(rf, ra::Class.Int)
+    };
+    udiv_shift(vc, rf, hi, post, q);
+    if !quotient {
+        let product = ra::new_vreg(rf, ra::Class.Int);
+        if fits_imm32(d) {
+            normal(vc, rf, MInst { op: MOp.AluImm, iop: ir::Op.Imul, ty: be::Ty.I64, imm: d });
+            ra::use_reg(rf, q);
+            ra::def_reuse(rf, product, 0);
+        } else {
+            let divisor = ra::new_vreg(rf, ra::Class.Int);
+            normal(vc, rf, MInst { op: MOp.Iconst, ty: be::Ty.I64, imm: d });
+            ra::def_reg(rf, divisor);
+            normal(vc, rf, MInst { op: MOp.Alu, iop: ir::Op.Imul, ty: be::Ty.I64 });
+            ra::use_reg(rf, q);
+            ra::use_reg(rf, divisor);
+            ra::def_reuse(rf, product, 0);
+        }
+        normal(vc, rf, MInst { op: MOp.Alu, iop: ir::Op.Isub, ty: be::Ty.I64 });
+        ra::use_reg(rf, x);
+        ra::use_reg(rf, product);
+        ra::def_reuse(rf, r0(vc, rf, i), 0);
+    }
+    return true;
+}

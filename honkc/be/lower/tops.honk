@@ -1,0 +1,112 @@
+// Owned data-stack top caches. Descriptor pointers keep their ABI identity;
+// only their contents are cached, with publication at every call and exit.
+namespace lower;
+import demand.be_ir;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import be.ir.edit;
+import be.ir.verify;
+import .tops_prov;
+
+// Publish or reload every eligible descriptor. Addresses dominate the body.
+fn tops_sync(p: const TopProvenance&, publish: bool) / { ir::Ir } {
+    for k in 0..p.rel.len {
+        if p.cache[k] < 0 {
+            continue;
+        }
+        let src = if publish {
+            p.cache[k]
+        } else {
+            p.original[k]
+        };
+        let dst = if publish {
+            p.original[k]
+        } else {
+            p.cache[k]
+        };
+        let v = ir::load(be::Ty.I64, 8, false, src, 0);
+        ir::store(8, v, dst, 0);
+    }
+}
+
+// `seeds` links (SSA descriptor address, own-stack offset, previous link)
+// in Ir::lists, recorded by own_stack. No descriptor that escapes its
+// private scalar pointer slots is eligible. Ambiguous descriptor accesses
+// synchronize both ways, rather than guessing which descriptor they use.
+fn cache_owned_tops(f: i64, seeds: i64) / { ir::Ir } {
+    if seeds < 0 {
+        return;
+    }
+    let fr = ir::Ir::funcs()[f];
+    if fr.nblocks * fr.nslots > 8000000 {
+        return;
+    }
+    var p = TopProvenance {};
+    if !tops_analyze(f, seeds, p) {
+        return;
+    }
+    var any = false;
+    for k in 0..p.rel.len {
+        any = any || p.eligible[k];
+    }
+    if !any {
+        return;
+    }
+    // This body was just closed: its values and slots are still the last
+    // runs in the pools, so reopening cannot renumber seed addresses.
+    ir::reopen_body(f);
+    let entry = ir::at(fr.layout, 0);
+    let sp = ir::param(entry, 0);
+    for bi in 0..fr.layout.n {
+        let b = ir::at(fr.layout, bi);
+        var i = ir::Ir::blocks()[b].first;
+        ir::Ir::blocks()[b].first = -1;
+        ir::Ir::blocks()[b].last = -1;
+        ir::switch_to(b);
+        if b == entry {
+            for k in 0..p.rel.len {
+                if !p.eligible[k] {
+                    continue;
+                }
+                p.original[k] = ir::binary(ir::Op.Iadd, sp, ir::iconst(be::Ty.I64, p.rel[k] * 8));
+                p.cache[k] = ir::stack_addr(ir::stack_slot(8, 8), 0);
+                ir::store(8, ir::load(be::Ty.I64, 8, false, p.original[k], 0), p.cache[k], 0);
+            }
+        }
+        while i >= 0 {
+            let n = ir::Ir::insts()[i];
+            let next = n.next;
+            let memory = n.op == ir::Op.Load || n.op == ir::Op.Store;
+            var ambiguous = false;
+            if memory {
+                let ak = if n.op == ir::Op.Load {
+                    0
+                } else {
+                    1
+                };
+                let v = ir::arg(i, ak) - fr.vbase;
+                let key = p.known[v];
+                if key >= 0 && p.eligible[key] {
+                    ir::Ir::lists()[n.args.first + ak] = p.cache[key];
+                } else {
+                    ambiguous = (p.mask[v] & p.active) != 0;
+                }
+            }
+            let call = n.op == ir::Op.Call || n.op == ir::Op.CallIndirect;
+            let exit = n.op == ir::Op.Return || n.op == ir::Op.ReturnCall || n.op == ir::Op.Trap
+                || n.op == ir::Op.Trapz || n.op == ir::Op.Trapnz;
+            if call || exit || ambiguous {
+                tops_sync(p, true);
+            }
+            ir::Ir::insts()[i].next = -1;
+            ir::append_inst(b, i);
+            if call || ambiguous {
+                tops_sync(p, false);
+            }
+            i = next;
+        }
+    }
+    ir::sync_counts(f);
+    ir::close_reopened();
+}

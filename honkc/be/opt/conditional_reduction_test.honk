@@ -1,0 +1,375 @@
+// Exercise the conditional vector plan, its scalar fallback's observable store,
+// and populated independent-checker corruptions. No assertion is imported as a fact.
+import os;
+import honkc from "../..";
+import honkc.be.types;
+import honkc.be.ir.ir;
+import honkc.be.ir.parse;
+import honkc.be.ir.print;
+import honkc.be.ir.verify;
+import honkc.be.ir.interp;
+import honkc.be.opt.opt;
+import honkc.be.opt.vsnap;
+import honkc.be.opt.vec_emit;
+import honkc.be.opt.vvec_check;
+import honkc.be.obj.obj;
+import honkc.be.x64.emit_obj;
+
+fn save(path: const u8[:], bytes: const u8[:]) -> bool / { Os } {
+    match Fs::write_file(path, bytes) {
+        Ok _ => {
+            return true;
+        },
+        Err _ => {
+            return false;
+        },
+    }
+}
+fn printed(path: const u8[:]) -> bool / { ir::Ir, Os } {
+    var bytes: u8[>..] = [];
+    ir::print_module(bytes);
+    return save(path, bytes);
+}
+fn objects(prefix: const u8[:]) -> bool / { ir::Ir, Os } {
+    for how in [x64::Alloc.Ra, x64::Alloc.Spill] {
+        var o = obj::Obj {};
+        obj::init(o, obj::Machine.X86_64);
+        var m = x64::Module {};
+        x64::compile_module(o, "cr_", how, m);
+        if m.ra_errors.len != 0 {
+            print(m.ra_errors);
+            return false;
+        }
+        let label = if how == x64::Alloc.Ra {
+            "ra"
+        } else {
+            "spill"
+        };
+        if !obj::write(o, f"{prefix}-{label}.o") {
+            return false;
+        }
+        var traps: u8[>..] = [];
+        for tr in m.traps {
+            format(traps, f"{ir::name_of(ir::Ir::funcs()[tr.func].name)} {tr.at} {tr.code}\n");
+        }
+        if !save(f"{prefix}-{label}.traps", traps) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Execute the actual IR interpreter with independently owned memory so the
+// store before a trap is observed, including when no result is returned.
+fn outcomes(f: i64, vb: i64) -> bool / { ir::Ir, Stdio } {
+    let ns: i64[8] = [16, 9, 3, 16, 16, 16, 16, 0];
+    let ps: i64[8] = [3, 0, 0, 1 << 32, 0, 1, 0, 0];
+    let starts: i64[8] = [0, 0, 0, 5, 1 << 62, 9223372036854775802, -9223372036854775808, 9223372036854775807];
+    let wants: i64[8] = [704711416, 1070406884, -626627309, 9294646013, 4611686019132099320, 0, 0, 9223372036854775807];
+    let fast: i64[8] = [4, 2, 0, 0, 0, 0, 0, 0];
+    let marker = ir::data_named("marker");
+    if marker < 0 {
+        return false;
+    }
+    for k in 0..8 {
+        var m = ir::Machine {};
+        ir::setup(m);
+        m.tmp.append([ns[k] as! u64, ps[k] as! u64, starts[k] as! u64]);
+        if ir::enter(m, f) != 0 {
+            return false;
+        }
+        var code = ir::RUN_FUEL;
+        var visits = 0;
+        for fuel in 0..10000 {
+            if vb >= 0 && m.frames[m.frames.len - 1].inst == ir::Ir::blocks()[vb].first {
+                visits++;
+            }
+            let c = ir::step(excl m);
+            if c >= 0 {
+                code = c;
+                break;
+            }
+        }
+        let trapping = k == 5 || k == 6;
+        let wanted_code = if trapping {
+            ir::TRAP_INT_OVF
+        } else {
+            ir::RUN_RETURNED
+        };
+        let mark = ir::load_bytes(m, m.data_at[marker] as! u64, 8);
+        let expected_visits = if vb >= 0 {
+            fast[k]
+        } else {
+            0
+        };
+        let got = if code == 0 && m.tmp.len == 1 {
+            m.tmp[0] as! i64
+        } else {
+            0
+        };
+        print(f"OUTCOME row={k} code={code} value={got} marker={mark} vector_visits={visits}");
+        if code != wanted_code || (!trapping && got != wants[k])
+            || mark != (if trapping {
+            93
+        } else {
+            0
+        }) as u64 || visits != expected_visits {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The fixture's scalar header/body/failure block are recognized by their ops,
+// rather than assuming instruction numbers survive reopen_whole.
+fn scalar_body(f: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            if ir::Ir::insts()[i].op == ir::Op.SaddOverflow {
+                return b;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    return -1;
+}
+fn header_of(f: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        if ir::Ir::blocks()[b].params.n == 2 {
+            return b;
+        }
+    }
+    return -1;
+}
+fn alter_scalar(f: i64, mode: i64) -> bool / { ir::Ir } {
+    let b = scalar_body(f);
+    let h = header_of(f);
+    if b < 0 || h < 0 {
+        return false;
+    }
+    let ti = ir::Ir::blocks()[b].last;
+    let t = ir::Ir::insts()[ti];
+    let error = ir::Ir::calls()[t.calls.first].dest;
+    if mode == 0 {
+        // A different dominating I8, not this reduction's overflow flag.
+        let ht = ir::Ir::insts()[ir::Ir::blocks()[h].last];
+        ir::Ir::lists()[t.args.first] = ir::at(ht.args, 0);
+    } else if mode == 1 {
+        let yes = ir::Ir::calls()[t.calls.first].dest;
+        ir::Ir::calls()[t.calls.first].dest = ir::Ir::calls()[t.calls.first + 1].dest;
+        ir::Ir::calls()[t.calls.first + 1].dest = yes;
+    } else if mode == 2 {
+        // A second reachable predecessor into the failure block.
+        let ht = ir::Ir::insts()[ir::Ir::blocks()[h].last];
+        ir::Ir::calls()[ht.calls.first + 1].dest = error;
+    } else if mode == 3 {
+        // An effectful block which returns instead of trapping is unsupported.
+        let end = ir::Ir::blocks()[error].last;
+        ir::Ir::insts()[end].op = ir::Op.Return;
+        ir::Ir::insts()[end].args = ir::list_of([ir::at(ir::Ir::blocks()[h].params, 1)]);
+    } else if mode == 4 {
+        let flag = ir::Ir::values()[ir::at(t.args, 0)];
+        ir::Ir::insts()[flag.at].op = ir::Op.UaddOverflow;
+    } else {
+        return false;
+    }
+    return true;
+}
+fn alter_after(f: i64, wit: const i64[:], mode: i64) -> bool / { ir::Ir } {
+    if mode < 5 {
+        return alter_scalar(f, mode);
+    }
+    let g = wit[3];
+    if mode == 5 {
+        let t = ir::Ir::insts()[ir::Ir::blocks()[g].last];
+        let c = ir::Ir::calls()[t.calls.first];
+        ir::Ir::calls()[t.calls.first] = ir::Ir::calls()[t.calls.first + 1];
+        ir::Ir::calls()[t.calls.first + 1] = c;
+        return true;
+    }
+    if mode == 6 || mode == 7 || mode == 8 {
+        var i = ir::Ir::blocks()[g].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if mode == 6 && x.op == ir::Op.Iconst && x.imm == 1 << 29 {
+                ir::Ir::insts()[i].imm = 1 << 32;
+                return true;
+            }
+            if mode == 7 && x.op == ir::Op.Iconst && x.imm == 1 << 61 {
+                ir::Ir::insts()[i].imm = 1 << 62;
+                return true;
+            }
+            if mode == 8 && x.op == ir::Op.Icmp && x.cc == ir::Cond.Eq {
+                ir::Ir::insts()[i].cc = ir::Cond.Ne;
+                return true;
+            }
+            i = x.next;
+        }
+        return false;
+    }
+    if mode == 9 {
+        let t = ir::Ir::insts()[ir::Ir::blocks()[g].last];
+        let ca = ir::Ir::calls()[t.calls.first + 1].args;
+        if ca.n != 2 {
+            return false;
+        }
+        ir::Ir::lists()[ca.first + 1] = ir::at(ca, 0);
+        return true;
+    }
+    if mode == 10 {
+        let b = scalar_body(f);
+        let t = ir::Ir::insts()[ir::Ir::blocks()[b].last];
+        let error = ir::Ir::calls()[t.calls.first].dest;
+        var i = ir::Ir::blocks()[error].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if x.op == ir::Op.Store {
+                // Old failure-block argument edit, with a dominating I64.
+                ir::Ir::lists()[x.args.first] = ir::at(ir::Ir::blocks()[wit[2]].params, 1);
+                return true;
+            }
+            i = x.next;
+        }
+        return false;
+    }
+    if mode == 11 {
+        var i = ir::Ir::blocks()[wit[5]].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if x.op == ir::Op.Iadd && be::ty_is_vector(x.ty) {
+                ir::Ir::insts()[i].op = ir::Op.Isub;
+                return true;
+            }
+            i = x.next;
+        }
+    }
+    return false;
+}
+
+// Exercise the independently reconstructed edge restriction separately from
+// the before-snapshot mismatch, so the five scalar corruptions cannot pass
+// merely because the whole-scalar-body check rejected them first.
+fn derive_now(f: i64, wit: const i64[:]) -> bool / { ir::Ir } {
+    var C = beopt::VChk { h: wit[2], g: wit[3], vh: wit[4], vb: wit[5], vx: wit[6], vf: wit[7] };
+    return beopt::derive_loop(f, C);
+}
+fn adversary(src: const u8[:], facts: bool, mode: i64, negative: bool) -> bool {
+    with ir::Own(ir::State {}) {
+        var why: u8[>..] = [];
+        if !ir::parse(src, why) || ir::verify(why) != 0 {
+            return false;
+        }
+        let f = ir::func_named("sum");
+        let cfg = beopt::Config { facts: facts, vector: true };
+        if negative && !alter_scalar(f, mode) {
+            return false;
+        }
+        if ir::verify(why) != 0 {
+            return false;
+        }
+        var snap = beopt::Snap {};
+        beopt::snap_take(f, snap);
+        var st = beopt::Stats {};
+        var wit: i64[>..<] = [];
+        beopt::vec_func(f, cfg, st, wit);
+        if negative {
+            let ok = st.vectorized == 0 && wit.len == 0 && beopt::vec_check(f, cfg, snap, wit) == 0;
+            print(f"NEGATIVE mode={mode} facts={facts} applied=true declined={ok}");
+            return ok;
+        }
+        if st.vectorized != 1 || wit.len != 8 || beopt::vec_check(f, cfg, snap, wit) != 0 {
+            return false;
+        }
+        if !derive_now(f, wit) {
+            return false;
+        }
+        let applied = alter_after(f, wit, mode);
+        why.clear();
+        let valid = ir::verify(why);
+        let rejected = beopt::vec_check(f, cfg, snap, wit);
+        let edge_rejected = mode >= 5 || !derive_now(f, wit);
+        print(f"FORGERY mode={mode} facts={facts} applied={applied} valid={valid} rejected={rejected} edge_rejected={edge_rejected}");
+        if why.len != 0 {
+            print(why);
+        }
+        return applied && valid == 0 && rejected > 0 && edge_rejected;
+    }
+}
+program main(args: const u8[:][:]) -> i64 / { Os, Foreign } stack(64 << 20) {
+    if args.len != 5 {
+        return 1;
+    }
+    var src: u8[>..] = [];
+    match Fs::read_file(args[1]) {
+        Ok data => {
+            src.append(data.value);
+        },
+        Err _ => {
+            return 1;
+        },
+    }
+    let expected = if args[3] == "candidate" {
+        1
+    } else {
+        0
+    };
+    let facts = args[4] == "facts";
+    var failed = 0;
+    with ir::Own(ir::State {}) {
+        ir::Ir::fact_cfg().check = facts;
+        var why: u8[>..] = [];
+        if !ir::parse(src, why) || ir::verify(why) != 0 {
+            print(why);
+            return 1;
+        }
+        let f = ir::func_named("sum");
+        if f < 0 || !outcomes(f, -1) || !printed(f"{args[2]}.before.clif") || !objects(f"{args[2]}.before") {
+            return 1;
+        }
+        var snap = beopt::Snap {};
+        beopt::snap_take(f, snap);
+        var st = beopt::Stats {};
+        var wit: i64[>..<] = [];
+        let cfg = beopt::Config { facts: facts, vector: true };
+        beopt::vec_func(f, cfg, st, wit);
+        let invalid = beopt::vec_check(f, cfg, snap, wit);
+        why.clear();
+        let valid = ir::verify(why);
+        print(f"PLAN facts={facts} vectorized={st.vectorized} invalid={invalid} valid={valid} witness={wit.len}");
+        if st.vectorized != expected || invalid != 0 || valid != 0 {
+            print(why);
+            return 1;
+        }
+        let vb = if wit.len == 8 {
+            wit[5]
+        } else {
+            -1
+        };
+        if !outcomes(f, vb) || !printed(f"{args[2]}.after.clif") || !objects(f"{args[2]}.after") {
+            return 1;
+        }
+    }
+    if expected == 1 {
+        for mode in 0..12 {
+            if !adversary(src, facts, mode, false) {
+                failed++;
+            }
+        }
+        for mode in 0..5 {
+            if !adversary(src, facts, mode, true) {
+                failed++;
+            }
+        }
+    }
+    print(f"16 interpreter outcomes, {if expected == 1 { 12 } else { 0 }} checker forgeries, {if expected == 1 { 5 } else { 0 }} eligibility negatives, {failed} failed");
+    return if failed == 0 {
+        0
+    } else {
+        1
+    };
+}

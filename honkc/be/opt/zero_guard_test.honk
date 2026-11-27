@@ -1,0 +1,557 @@
+// Real mem2reg producer/checker -> checked alias publication -> branch rewrite.
+// The unit relation is independently true by bitcast identity; typed source
+// event minting and its populated layout/binding mutations run in probes.
+import os;
+import honkc from "../..";
+import honkc.be.types;
+import honkc.be.ir.ir;
+import honkc.be.ir.build;
+import honkc.be.ir.facts;
+import honkc.be.ir.print;
+import honkc.be.ir.verify;
+import honkc.be.ir.interp;
+import honkc.be.opt.fold;
+import honkc.be.opt.fold_select;
+import honkc.be.opt.vsnap;
+import honkc.be.opt.m2r;
+import honkc.be.opt.util;
+import honkc.be.opt.vm2r;
+import honkc.be.opt.m2r_meta;
+import honkc.be.opt.zero_eq;
+import honkc.be.opt.zero_guard;
+
+struct Fixture { f: i64, raw: i64, offset: i64, pointer: i64, test: i64, branch: i64, slot: i64, extra: i64 }
+fn make(style: i64, moved: bool = false, tier: ir::Tier = ir::Tier.Proven) -> Fixture / { ir::Ir } {
+    let f = ir::declare_func("f", ir::sig([be::Ty.I64], [be::Ty.I64]));
+    ir::begin_body(f);
+    let b = ir::create_block();
+    let yes = ir::create_block();
+    let no = ir::create_block();
+    let input = ir::block_param(b, be::Ty.I64);
+    let yp = ir::block_param(yes, be::Ty.I64);
+    let np = ir::block_param(no, be::Ty.I64);
+    ir::switch_to(b);
+    ir::value_fact(input, ir::FactKind.Range, ir::Tier.Proven, -100, 100);
+    let referenced_signature = ir::sig([be::Ty.I32], [be::Ty.I64]);
+    ir::sig_ref(referenced_signature);
+    let raw = ir::unary(ir::Op.Bitcast, input);
+    let slot = ir::stack_slot(8, 8);
+    let addr = ir::stack_addr(slot, 0);
+    ir::store(8, raw, addr, 0);
+    let offset = ir::load(be::Ty.I64, 8, false, addr, 0);
+    let pointer = ir::unary(ir::Op.Bitcast, offset);
+    let ps = ir::stack_slot(8, 8);
+    let pa = ir::stack_addr(ps, 0);
+    ir::store(8, pointer, pa, 0);
+    let saved = ir::load(be::Ty.I64, 8, false, pa, 0);
+    let zero = ir::iconst(be::Ty.I64, 0);
+    var test = saved;
+    if style > 0 {
+        test = ir::icmp(if style == 1 || style == 3 {
+            ir::Cond.Ne
+        } else {
+            ir::Cond.Eq
+        },
+            if style > 2 {
+                zero
+            } else {
+                saved
+            }, if style > 2 {
+                saved
+            } else {
+                zero
+            });
+    }
+    let one = ir::iconst(be::Ty.I64, 41);
+    let other = ir::iconst(be::Ty.I64, 9);
+    let branch = ir::brif(test, yes, [one], no, [other]);
+    ir::switch_to(yes);
+    ir::ret([yp]);
+    ir::switch_to(no);
+    ir::ret([np]);
+    ir::end_body();
+    ir::Ir::zero_eq().push(ir::ZeroEq { func: f, generation: ir::Ir::funcs()[f].body_generation,
+        event: 0, sid: 0, node: 0, field: 0, width: 4, field_offset: 0,
+        address: addr, pointer: pointer, offset: offset,
+        pointer_def: ir::Ir::values()[pointer].at, offset_def: ir::Ir::values()[offset].at, tier: tier });
+    if moved {
+        let g = ir::declare_func("unrelated", ir::sig([], []));
+        ir::begin_body(g);
+        let gb = ir::create_block();
+        ir::switch_to(gb);
+        let padding = ir::iconst(be::Ty.I64, 123);
+        ir::ret([]);
+        ir::end_body();
+    }
+    return Fixture { f: f, raw: raw, offset: offset, pointer: pointer, test: test,
+        branch: branch, slot: slot, extra: other };
+}
+
+fn promoted(t: Fixture, broken: bool) -> bool / { ir::Ir } {
+    var before = beopt::Snap {};
+    beopt::snap_take(t.f, before);
+    var metadata = beopt::SelectMeta { owner: t.f, func: ir::Ir::funcs()[t.f], signature: ir::Ir::sigs()[ir::Ir::funcs()[t.f].sig] };
+    beopt::fold_select_meta_take(t.f, metadata);
+    var backing = beopt::M2rBacking {};
+    beopt::m2r_backing_take(t.f, before, metadata, backing);
+    var stats = beopt::Stats {};
+    var wit: i64[>..<] = [];
+    let cfg = beopt::Config {
+        break_pass: if broken {
+            2
+        } else {
+            -1
+        }
+    };
+    if beopt::m2r_func(t.f, cfg, stats, wit) == 0 {
+        return false;
+    }
+    if broken {
+        var aliases: i64[>..<] = [];
+        aliases.push(123);   // a failure must clear even previously populated output
+        return beopt::m2r_check_transport(t.f, before, wit, metadata, backing, excl aliases) > 0 && aliases.len == 0;
+    }
+    if beopt::zero_m2r_check(t.f, before, wit, metadata, backing) != 0 {
+        return false;
+    }
+    let e = ir::Ir::zero_eq()[0];
+    return e.pointer == t.pointer && e.offset == t.raw && e.maps == 1;
+}
+
+fn oracle(t: Fixture, value: i64, style: i64) -> bool / { ir::Ir } {
+    var result: u64[>..] = [];
+    let code = ir::run(t.f, [value as! u64], result, 2000);
+    let truth = if style == 2 || style == 4 {
+        value == 0
+    } else {
+        value != 0
+    };
+    return code == ir::RUN_RETURNED && result.len == 1 && result[0] == (if truth {
+        41
+    } else {
+        9
+    });
+}
+
+fn positive(value: i64, style: i64, trust: i64, moved: bool = false) -> bool {
+    with ir::Own(ir::State {}) {
+        let t = make(style, moved, if trust == 2 {
+            ir::Tier.Sorry
+        } else {
+            ir::Tier.Proven
+        });
+        if !oracle(t, value, style) || !promoted(t, false) {
+            return false;
+        }
+        var before = beopt::Snap {};
+        beopt::snap_take(t.f, before);
+        var metadata = beopt::SelectMeta { owner: t.f, func: ir::Ir::funcs()[t.f], signature: ir::Ir::sigs()[ir::Ir::funcs()[t.f].sig] };
+        beopt::fold_select_meta_take(t.f, metadata);
+        var events: ir::ZeroEq[>..<] = [];
+        beopt::zero_guard_events(t.f, events);
+        if events.len != 1 {
+            return false;
+        }
+        let cfg = beopt::Config { facts: trust != 1 };
+        var rws: beopt::Rw[>..<] = [];
+        beopt::zero_guard_func(t.f, cfg, before, events, rws);
+        var why: u8[>..] = [];
+        return rws.len == (if trust == 0 {
+            1
+        } else {
+            0
+        })
+            && beopt::zero_guard_check(t.f, cfg, before, metadata, events, rws) == 0
+            && ir::verify(why) == 0 && oracle(t, value, style);
+    }
+}
+
+// Each forgery first requires one actual accepted rewrite, then mutates it.
+fn forged(mode: i64) -> bool {
+    with ir::Own(ir::State {}) {
+        let t = make(1);
+        if !promoted(t, false) {
+            return false;
+        }
+        var before = beopt::Snap {};
+        beopt::snap_take(t.f, before);
+        var metadata = beopt::SelectMeta { owner: t.f, func: ir::Ir::funcs()[t.f], signature: ir::Ir::sigs()[ir::Ir::funcs()[t.f].sig] };
+        beopt::fold_select_meta_take(t.f, metadata);
+        var events: ir::ZeroEq[>..<] = [];
+        beopt::zero_guard_events(t.f, events);
+        var rws: beopt::Rw[>..<] = [];
+        beopt::zero_guard_func(t.f, beopt::Config {}, before, events, rws);
+        if rws.len != 1 || events.len != 1 || beopt::zero_guard_check(t.f, beopt::Config {}, before, metadata, events, rws) != 0 {
+            return false;
+        }
+        let i = rws[0].inst;
+        if mode == 0 {
+            rws[0].kind = -1;
+        } else if mode == 1 {
+            rws[0].arg = 1;
+        } else if mode == 2 {
+            rws[0].fact = 1;
+        } else if mode == 3 {
+            rws[0].val = t.raw;
+        } else if mode == 4 {
+            rws[0].inst = ir::Ir::values()[t.extra].at;
+        } else if mode == 5 {
+            ir::Ir::funcs()[t.f].body_generation += 1;
+        } else if mode == 6 {
+            ir::Ir::values()[t.pointer].at = ir::Ir::values()[t.raw].at;
+        } else if mode == 7 {
+            ir::Ir::values()[t.raw].idx += 1;
+        } else if mode == 8 {
+            ir::Ir::values()[t.raw].ty = be::Ty.I32;
+        } else if mode == 9 {
+            ir::Ir::insts()[i].cc = ir::Cond.Slt;
+        } else if mode == 10 {
+            ir::Ir::lists()[ir::Ir::insts()[i].args.first] = t.extra;
+        } else if mode == 11 {
+            ir::Ir::slots()[t.slot].size += 1;
+        } else if mode == 12 {
+            ir::Ir::slots()[t.slot].align += 1;
+        } else if mode == 13 {
+            ir::Ir::funcs()[t.f].sig = ir::Ir::sigrefs()[ir::Ir::funcs()[t.f].gbase];
+        } else if mode == 14 {
+            ir::Ir::values()[t.raw].facts = 0;
+        } else if mode == 15 {
+            ir::Ir::insts()[t.branch].calls.n = 1;
+        } else if mode == 16 {
+            ir::Ir::calls()[ir::Ir::insts()[t.branch].calls.first].args.n = 0;
+        } else if mode == 17 {
+            rws.push(rws[0]);
+        } else if mode == 18 {
+            ir::Ir::insts()[i].op = ir::Op.Fcmp;
+        } else if mode == 19 {
+            ir::Ir::insts()[ir::Ir::values()[t.extra].at].imm += 1;
+        } else {
+            return false;
+        }
+        return beopt::zero_guard_check(t.f, beopt::Config {}, before, metadata, events, rws) > 0;
+    }
+}
+
+fn failed_map() -> bool {
+    with ir::Own(ir::State {}) {
+        let t = make(0);
+        return promoted(t, true);
+    }
+}
+// Corrupt real post-mem2reg state after first proving populated aliases.
+fn forged_map(mode: i64) -> bool {
+    with ir::Own(ir::State {}) {
+        let t = make(1);
+        var before = beopt::Snap {};
+        beopt::snap_take(t.f, before);
+        var metadata = beopt::SelectMeta { owner: t.f, func: ir::Ir::funcs()[t.f], signature: ir::Ir::sigs()[ir::Ir::funcs()[t.f].sig] };
+        beopt::fold_select_meta_take(t.f, metadata);
+        var backing = beopt::M2rBacking {};
+        beopt::m2r_backing_take(t.f, before, metadata, backing);
+        var stats = beopt::Stats {};
+        var wit: i64[>..<] = [];
+        if beopt::m2r_func(t.f, beopt::Config {}, stats, wit) == 0 {
+            return false;
+        }
+        var aliases: i64[>..<] = [];
+        if beopt::m2r_check_transport(t.f, before, wit, metadata, backing, excl aliases) != 0 || aliases[t.offset] != t.raw {
+            return false;
+        }
+        if mode == 0 {
+            let i = ir::Ir::values()[t.pointer].at;
+            ir::Ir::lists()[ir::Ir::insts()[i].args.first] = t.extra;
+        } else if mode == 1 {
+            ir::Ir::slots()[t.slot].size = 7;
+        } else if mode == 2 {
+            ir::Ir::values()[t.raw].ty = be::Ty.I32;
+        } else if mode == 3 {
+            ir::Ir::insts()[ir::Ir::values()[t.extra].at].imm += 1;
+        } else if mode == 4 {
+            ir::Ir::lists()[ir::Ir::calls()[ir::Ir::insts()[t.branch].calls.first].args.first] = t.raw;
+        } else if mode == 5 {
+            let input = ir::param(ir::at(ir::Ir::funcs()[t.f].layout, 0), 0);
+            ir::value_fact(input, ir::FactKind.Range, ir::Tier.Proven, 0, 0);
+        } else if mode == 6 {
+            ir::Ir::slots()[t.slot].align = 16;
+        } else if mode == 7 {
+            ir::Ir::tys()[ir::Ir::sigs()[ir::Ir::funcs()[t.f].sig].params.first] = be::Ty.I32;
+        } else if mode == 8 {
+            ir::Ir::bytes()[ir::Ir::funcs()[t.f].name.first] += 1;
+        } else if mode == 9 {
+            ir::Ir::values()[t.raw].idx = 1;
+        } else if mode == 10 {
+            ir::Ir::funcs()[t.f].body_generation += 1;
+        } else if mode == 11 {
+            let input = ir::param(ir::at(ir::Ir::funcs()[t.f].layout, 0), 0);
+            let fact = ir::Ir::values()[input].facts;
+            if fact < 0 {
+                return false;
+            }
+            ir::Ir::facts()[fact].a = 7;
+        } else if mode == 12 {
+            let input = ir::param(ir::at(ir::Ir::funcs()[t.f].layout, 0), 0);
+            let fact = ir::Ir::values()[input].facts;
+            if fact < 0 {
+                return false;
+            }
+            ir::Ir::facts()[fact].next = fact;
+        } else if mode == 13 {
+            let signature = ir::Ir::sigrefs()[ir::Ir::funcs()[t.f].gbase];
+            if signature == ir::Ir::funcs()[t.f].sig {
+                return false;
+            }
+            ir::Ir::tys()[ir::Ir::sigs()[signature].params.first] = be::Ty.I16;
+        } else if mode == 14 {
+            let input = ir::param(ir::at(ir::Ir::funcs()[t.f].layout, 0), 0);
+            let fact = ir::Ir::values()[input].facts;
+            if fact < 0 {
+                return false;
+            }
+            ir::Ir::facts()[fact].tier = ir::Tier.Sorry;
+        } else if mode == 15 {
+            // A live non-Load cannot acquire the removed-load transition.
+            ir::Ir::values()[t.raw].def = ir::Def.Undef;
+            ir::Ir::values()[t.raw].facts = -1;
+        } else if mode == 16 {
+            let input = ir::param(ir::at(ir::Ir::funcs()[t.f].layout, 0), 0);
+            let fact = ir::Ir::values()[input].facts;
+            if fact < 0 || ir::Ir::values()[t.raw].facts >= 0 {
+                return false;
+            }
+            ir::Ir::values()[t.raw].facts = fact;
+        } else if mode == 17 {
+            let definition = ir::Ir::values()[t.raw].at;
+            if ir::Ir::blocks()[ir::Ir::insts()[definition].blk].first != definition
+                || ir::Ir::insts()[definition].op != ir::Op.Bitcast {
+                return false;
+            }
+            beopt::unlink(definition, -1);
+        } else if mode == 18 {
+            let input = ir::param(ir::at(ir::Ir::funcs()[t.f].layout, 0), 0);
+            let fact = ir::Ir::values()[input].facts;
+            if fact < 0 || ir::Ir::values()[t.offset].def != ir::Def.Undef {
+                return false;
+            }
+            ir::Ir::values()[t.offset].facts = fact;
+        } else {
+            return false;
+        }
+        if mode >= 15 && beopt::m2r_meta_check(t.f, before, metadata, backing) {
+            return false;
+        }
+        return beopt::m2r_check_transport(t.f, before, wit, metadata, backing, excl aliases) > 0 && aliases.len == 0;
+    }
+}
+
+// Mixed F64 storage / I64 load forces a real retained Bitcast. Checking
+// its reaching source is insufficient: changed users must still name it.
+fn retained_cast(corrupt: bool) -> bool {
+    with ir::Own(ir::State {}) {
+        let f = ir::declare_func("cast", ir::sig([be::Ty.F64], [be::Ty.I64]));
+        ir::begin_body(f);
+        let entry = ir::create_block();
+        let yes = ir::create_block();
+        let no = ir::create_block();
+        let input = ir::block_param(entry, be::Ty.F64);
+        ir::switch_to(entry);
+        let slot = ir::stack_slot(8, 8);
+        let address = ir::stack_addr(slot, 0);
+        ir::store(8, input, address, 0);
+        let loaded = ir::load(be::Ty.I64, 8, false, address, 0);
+        let zero = ir::iconst(be::Ty.I64, 0);
+        let branch = ir::brif(loaded, yes, [], no, []);
+        ir::switch_to(yes);
+        let one = ir::iconst(be::Ty.I64, 41);
+        ir::ret([one]);
+        ir::switch_to(no);
+        let other = ir::iconst(be::Ty.I64, 9);
+        ir::ret([other]);
+        ir::end_body();
+        var before = beopt::Snap {};
+        beopt::snap_take(f, before);
+        var metadata = beopt::SelectMeta { owner: f, func: ir::Ir::funcs()[f], signature: ir::Ir::sigs()[ir::Ir::funcs()[f].sig] };
+        beopt::fold_select_meta_take(f, metadata);
+        var backing = beopt::M2rBacking {};
+        beopt::m2r_backing_take(f, before, metadata, backing);
+        var stats = beopt::Stats {};
+        var wit: i64[>..<] = [];
+        if beopt::m2r_func(f, beopt::Config {}, stats, wit) == 0 {
+            return false;
+        }
+        let d = ir::Ir::values()[loaded];
+        if ir::Ir::insts()[d.at].op != ir::Op.Bitcast {
+            return false;
+        }
+        var aliases: i64[>..<] = [];
+        if beopt::m2r_check_transport(f, before, wit, metadata, backing, excl aliases) != 0 || aliases[loaded] != loaded {
+            return false;
+        }
+        if corrupt {
+            ir::Ir::lists()[ir::Ir::insts()[branch].args.first] = zero;
+            return beopt::m2r_check(f, before, wit) > 0
+                && beopt::m2r_check_transport(f, before, wit, metadata, backing, excl aliases) > 0 && aliases.len == 0;
+        }
+        for bits in [0, 0x3ff0000000000000] {
+            var result: u64[>..] = [];
+            if ir::run(f, [bits as! u64], result, 2000) != ir::RUN_RETURNED || result.len != 1
+                || result[0] != (if bits == 0 {
+                9
+            } else {
+                41
+            }) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+// A joined local requires a new phi endpoint; conservatively lose authority.
+fn phi_drops() -> bool {
+    with ir::Own(ir::State {}) {
+        let f = ir::declare_func("phi", ir::sig([be::Ty.I64], [be::Ty.I64]));
+        ir::begin_body(f);
+        let entry = ir::create_block();
+        let left = ir::create_block();
+        let right = ir::create_block();
+        let join = ir::create_block();
+        let yes = ir::create_block();
+        let no = ir::create_block();
+        let input = ir::block_param(entry, be::Ty.I64);
+        ir::switch_to(entry);
+        let slot = ir::stack_slot(8, 8);
+        let address = ir::stack_addr(slot, 0);
+        ir::brif(input, left, [], right, []);
+        ir::switch_to(left);
+        let zero = ir::iconst(be::Ty.I64, 0);
+        ir::store(8, zero, address, 0);
+        ir::jump(join, []);
+        ir::switch_to(right);
+        let seven = ir::iconst(be::Ty.I64, 7);
+        ir::store(8, seven, address, 0);
+        ir::jump(join, []);
+        ir::switch_to(join);
+        let offset = ir::load(be::Ty.I64, 8, false, address, 0);
+        let pointer = ir::unary(ir::Op.Bitcast, offset);
+        ir::brif(pointer, yes, [], no, []);
+        ir::switch_to(yes);
+        let one = ir::iconst(be::Ty.I64, 41);
+        ir::ret([one]);
+        ir::switch_to(no);
+        let other = ir::iconst(be::Ty.I64, 9);
+        ir::ret([other]);
+        ir::end_body();
+        ir::Ir::zero_eq().push(ir::ZeroEq { func: f, generation: ir::Ir::funcs()[f].body_generation,
+            event: 0, sid: 0, node: 0, field: 0, width: 4, field_offset: 0,
+            address: address, pointer: pointer, offset: offset,
+            pointer_def: ir::Ir::values()[pointer].at, offset_def: ir::Ir::values()[offset].at, tier: ir::Tier.Proven });
+        var before = beopt::Snap {};
+        beopt::snap_take(f, before);
+        var metadata = beopt::SelectMeta { owner: f, func: ir::Ir::funcs()[f], signature: ir::Ir::sigs()[ir::Ir::funcs()[f].sig] };
+        beopt::fold_select_meta_take(f, metadata);
+        var backing = beopt::M2rBacking {};
+        beopt::m2r_backing_take(f, before, metadata, backing);
+        var stats = beopt::Stats {};
+        var wit: i64[>..<] = [];
+        if beopt::m2r_func(f, beopt::Config {}, stats, wit) == 0 || wit.len == 0 {
+            return false;
+        }
+        if beopt::zero_m2r_check(f, before, wit, metadata, backing) != 0 || beopt::zero_has(f) {
+            return false;
+        }
+        for value in [0, 1] {
+            var result: u64[>..] = [];
+            if ir::run(f, [value as! u64], result, 2000) != ir::RUN_RETURNED || result.len != 1
+                || result[0] != (if value == 0 {
+                41
+            } else {
+                9
+            }) {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
+fn invalidated(mode: i64) -> bool {
+    with ir::Own(ir::State {}) {
+        let t = make(0);
+        if !beopt::zero_has(t.f) {
+            return false;
+        }
+        if mode == 0 {
+            ir::Ir::funcs()[t.f].body_generation += 1;
+        } else if mode == 1 {
+            ir::Ir::values()[t.pointer].at = ir::Ir::values()[t.raw].at;
+        }
+        beopt::zero_keep(t.f, mode == 2);
+        return !beopt::zero_has(t.f);
+    }
+}
+program main(args: const u8[:][:]) -> i64 / { Stdio, Foreign } {
+    var checks = 0;
+    var bad = 0;
+    for style in 0..5 {
+        for value in [-1, 0, 7] {
+            for trust in 0..3 {
+                checks++;
+                if !positive(value, style, trust) {
+                    print(f"positive failed {style} {value} {trust}");
+                    bad++;
+                }
+            }
+        }
+    }
+    for mode in 0..20 {
+        checks++;
+        if !forged(mode) {
+            print(f"forgery failed {mode}");
+            bad++;
+        }
+    }
+    for mode in 0..19 {
+        checks++;
+        if !forged_map(mode) {
+            print(f"map forgery failed {mode}");
+            bad++;
+        }
+    }
+    for value in [-1, 0, 7] {
+        checks++;
+        if !positive(value, 0, 0, true) {
+            print("relocated value base failed");
+            bad++;
+        }
+    }
+    for corrupt in [false, true] {
+        checks++;
+        if !retained_cast(corrupt) {
+            print(f"retained cast failed {corrupt}");
+            bad++;
+        }
+    }
+    checks++;
+    if !phi_drops() {
+        print("new phi retained authority");
+        bad++;
+    }
+    checks++;
+    if !failed_map() {
+        print("failed mem2reg map published");
+        bad++;
+    }
+    for mode in 0..3 {
+        checks++;
+        if !invalidated(mode) {
+            print(f"invalidation failed {mode}");
+            bad++;
+        }
+    }
+    print(f"zero-guard: {checks - bad}/{checks} passed");
+    return if bad == 0 {
+        0
+    } else {
+        1
+    };
+}

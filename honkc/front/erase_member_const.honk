@@ -1,0 +1,235 @@
+// Conservative constant evaluation for a capability's ensures clauses.
+// Runs before TC: preserve explicit integer widths and namespace lookup,
+// and leave expressions needing runtime values or inference unknown.
+namespace erase;
+import core.core;
+import core.list;
+import core.sym;
+import core.core_ast_ints;
+import core.core_ast_decls;
+import core.core_ast_scopes;
+
+let CV_NONE: i64 = 0;
+let CV_INT: i64 = 1;
+let CV_BOOL: i64 = 2;
+struct MemberConstant {
+    kind: i64 = 0,
+    value: i64 = 0,
+    storage: core::IntStorage = core::IntStorage.I64,
+    typed: bool = false,
+}
+fn member_bool(value: bool) -> MemberConstant {
+    return MemberConstant {
+        kind: CV_BOOL,
+        value: if value {
+            1
+        } else {
+            0
+        }
+    };
+}
+
+fn member_const(ns: i64, params: core::List, n: i64, depth: i64) -> i64, i64 {
+    let v = member_constant(ns, params, n, depth);
+    return v.kind, v.value;
+}
+
+fn member_constant(ns: i64, params: core::List, n: i64, depth: i64) -> MemberConstant {
+    if depth > 32 {
+        return MemberConstant {};
+    }
+    match core::Core::nodes()[n].kind {
+        BoolLit b => {
+            return member_bool(b.v);
+        },
+        IntLit x => {
+            return MemberConstant {
+                kind: CV_INT,
+                value: x.val,
+                storage: if x.is_uns {
+                    core::IntStorage.U64
+                } else {
+                    core::IntStorage.I64
+                }
+            };
+        },
+        Unary u => {
+            var v = member_constant(ns, params, u.expr, depth + 1);
+            if v.kind == CV_BOOL && u.op == core::TType.Not {
+                return member_bool(v.value == 0);
+            }
+            if v.kind != CV_INT {
+                return MemberConstant {};
+            }
+            if u.op == core::TType.BitNot && v.typed {
+                v.value = core::wrap_storage(~v.value, v.storage);
+                return v;
+            }
+            if u.op == core::TType.Minus && !v.typed && v.storage == core::IntStorage.U64
+                && v.value == core::I64_MIN {
+                v.storage = core::IntStorage.I64;
+                return v;
+            }
+            if u.op == core::TType.Minus && !core::intstorage_is_unsigned(v.storage)
+                && v.value != core::I64_MIN {
+                let result, ok = core::fold_int_op(core::TType.Minus, 0, v.value, v.storage);
+                if ok {
+                    v.value = result;
+                    return v;
+                }
+            }
+            return MemberConstant {};
+        },
+        Binary b => {
+            let l = member_constant(ns, params, b.lhs, depth + 1);
+            let r = member_constant(ns, params, b.rhs, depth + 1);
+            if l.kind == CV_NONE || l.kind != r.kind {
+                return MemberConstant {};
+            }
+            let op = b.op;
+            if l.kind == CV_BOOL {
+                if op == core::TType.AndAnd {
+                    return member_bool(l.value != 0 && r.value != 0);
+                }
+                if op == core::TType.OrOr {
+                    return member_bool(l.value != 0 || r.value != 0);
+                }
+                if op == core::TType.Eq {
+                    return member_bool(l.value == r.value);
+                }
+                if op == core::TType.Neq {
+                    return member_bool(l.value != r.value);
+                }
+                return MemberConstant {};
+            }
+            // A u64 comparison must compare its bit pattern unsigned. A
+            // negative signed operand has no implicit common type (§6.1).
+            let unsigned = l.storage == core::IntStorage.U64 || r.storage == core::IntStorage.U64;
+            if unsigned && (l.storage != core::IntStorage.U64 && l.value < 0
+                || r.storage != core::IntStorage.U64 && r.value < 0) {
+                return MemberConstant {};
+            }
+            if op == core::TType.Eq {
+                return member_bool(l.value == r.value);
+            }
+            if op == core::TType.Neq {
+                return member_bool(l.value != r.value);
+            }
+            if op == core::TType.Lt {
+                return member_bool(if unsigned {
+                    (l.value as! u64) < (r.value as! u64)
+                } else {
+                    l.value < r.value
+                });
+            }
+            if op == core::TType.Gt {
+                return member_bool(if unsigned {
+                    (l.value as! u64) > (r.value as! u64)
+                } else {
+                    l.value > r.value
+                });
+            }
+            if op == core::TType.LtEq {
+                return member_bool(if unsigned {
+                    (l.value as! u64) <= (r.value as! u64)
+                } else {
+                    l.value <= r.value
+                });
+            }
+            if op == core::TType.GtEq {
+                return member_bool(if unsigned {
+                    (l.value as! u64) >= (r.value as! u64)
+                } else {
+                    l.value >= r.value
+                });
+            }
+            if op != core::TType.Plus && op != core::TType.Minus {
+                return MemberConstant {};
+            }
+            var storage = l.storage;
+            if !l.typed && r.typed {
+                storage = r.storage;
+            } else if l.typed && r.typed && l.storage != r.storage {
+                return MemberConstant {};
+            }
+            if !core::fits_int_storage(l.value, l.storage == core::IntStorage.U64 && l.value < 0, storage)
+                || !core::fits_int_storage(r.value, r.storage == core::IntStorage.U64 && r.value < 0, storage) {
+                return MemberConstant {};
+            }
+            let result, ok = core::fold_int_op(op, l.value, r.value, storage);
+            if ok {
+                return MemberConstant { kind: CV_INT, value: result, storage: storage, typed: l.typed || r.typed };
+            }
+            return MemberConstant {};
+        },
+        Ident id => {
+            let leaf, qns, qualified = core::split_name(id.name, id.ns);
+            if !qualified {
+                if leaf == core::intern("result") {
+                    return MemberConstant {};
+                }
+                for i in 0..core::len(params) {
+                    if core::Core::params()[core::at(params, i)].name == leaf {
+                        return MemberConstant {};
+                    }
+                }
+            } else {
+                // A parameter can also hide a relative namespace qualifier.
+                let text = core::text(id.name);
+                if text.len < 2 || text[..2] != "::" {
+                    var end = 0;
+                    while end < text.len && text[end] != ':' {
+                        end++;
+                    }
+                    let first = core::intern(text[..end]);
+                    for i in 0..core::len(params) {
+                        if core::Core::params()[core::at(params, i)].name == first {
+                            return MemberConstant {};
+                        }
+                    }
+                }
+            }
+            let use_ns = if id.ns != 0 {
+                id.ns
+            } else {
+                ns
+            };
+            let g = core::lookup_global_in(id.name, use_ns, core::std_at(core::Core::nodes()[n].line));
+            if g < 0 {
+                return MemberConstant {};
+            }
+            match core::Core::nodes()[g].kind {
+                VarDecl d => {
+                    if d.is_var || d.by_ref || core::len(d.names) != 1 || core::len(d.inits) != 1 {
+                        return MemberConstant {};
+                    }
+                    var v = member_constant(d.ns, core::empty(), core::at(d.inits, 0), depth + 1);
+                    if d.ty >= 0 {
+                        match core::Core::types()[d.ty].kind {
+                            PrimInt p => {
+                                if v.kind != CV_INT || p.v == core::IntStorage.Varint
+                                    || !core::fits_int_storage(v.value, v.storage == core::IntStorage.U64 && v.value < 0, p.v) {
+                                    return MemberConstant {};
+                                }
+                                v.storage = p.v;
+                                v.typed = true;
+                            },
+                            PrimBool => {
+                                if v.kind != CV_BOOL {
+                                    return MemberConstant {};
+                                }
+                            },
+                            _ => {
+                                return MemberConstant {};
+                            },
+                        }
+                    }
+                    return v;
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return MemberConstant {};
+}

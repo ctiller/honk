@@ -1,0 +1,215 @@
+// Standalone component/forged-witness tests. Each input's last Load is
+// forced to the first Store's value for the rejection test. Production
+// forwarding is checked by the interpreter before/after separately.
+// Vector fixtures designate the store/load pair at offset 16 for forgery.
+import os;
+import honkc from "../..";
+import honkc.be.ir.ir;
+import honkc.be.types;
+import honkc.be.ir.parse;
+import honkc.be.ir.print;
+import honkc.be.ir.verify;
+import honkc.be.ir.interp;
+import honkc.be.opt.sfwd;
+import honkc.be.opt.vsfwd;
+import honkc.be.opt.vsnap;
+import honkc.be.opt.util;
+
+fn one(src: const u8[:], want: const u8[:], positive: bool, forge: bool, vector: bool, changing: bool) -> bool {
+    with ir::Own(ir::State {}) {
+        var err: u8[>..] = [];
+        if !ir::parse(src, err) || ir::verify(err) != 0 {
+            print(f"input rejected: {err}");
+            return false;
+        }
+        let f = ir::func_named("f");
+        var before: u64[>..] = [];
+        let before_code = ir::run(f, [], before, 10000);
+        let trapping = want.len > 5 && want[..5] == "trap:";
+        if trapping {
+            var name: u8[>..] = [];
+            ir::trap_name(before_code, name);
+            if name[..] != want[5..] {
+                print("baseline trap oracle failed");
+                return false;
+            }
+        } else {
+            let bits, valid = ir::parse_value(want, be::Ty.I64);
+            if !valid || before_code != ir::RUN_RETURNED || before.len != 1 || before[0] != bits {
+                print("baseline value oracle failed");
+                return false;
+            }
+        }
+        var snap = beopt::Snap {};
+        beopt::snap_take(f, snap);
+        var wit: i64[>..<] = [];
+        if forge {
+            var store = -1;
+            var load = -1;
+            for k in 0..snap.insts.len {
+                if store < 0 && snap.recs[k].op == ir::Op.Store
+                    && (!vector || snap.recs[k].imm == 16) {
+                    store = k;
+                }
+                if snap.recs[k].op == ir::Op.Load && (!vector || snap.recs[k].imm == 16) {
+                    load = k;
+                }
+            }
+            if store < 0 || load < 0 {
+                return false;
+            }
+            let li = snap.insts[load];
+            let si = snap.insts[store];
+            let vb = ir::Ir::funcs()[f].vbase;
+            var sub: i64[>..<] = [];
+            sub.resize(snap.nvals, -1);
+            sub[ir::at(ir::Ir::insts()[li].results, 0) - vb] = ir::arg(si, 0);
+            let b = ir::Ir::insts()[li].blk;
+            var prev = -1;
+            var i = ir::Ir::blocks()[b].first;
+            while i != li {
+                prev = i;
+                i = ir::Ir::insts()[i].next;
+            }
+            beopt::unlink(li, prev);
+            beopt::apply_subst(f, sub);
+            wit.push(li);
+            wit.push(si);
+        } else {
+            var stats = beopt::Stats {};
+            beopt::sfwd_func(f, stats, wit);
+            if (wit.len > 0) != positive {
+                print("unexpected forwarding count");
+                return false;
+            }
+        }
+        let bad = beopt::sfwd_check(f, snap, wit);
+        if forge {
+            if !changing {
+                return bad > 0;
+            }
+            var forged: u64[>..] = [];
+            let code = ir::run(f, [], forged, 10000);
+            return bad > 0 && (code != before_code || before[..] != forged[..]);
+        }
+        if bad != 0 || ir::verify(err) != 0 {
+            print(f"bad output: {bad} {err}");
+            return false;
+        }
+        var after: u64[>..] = [];
+        return ir::run(f, [], after, 10000) == before_code && (trapping || before[..] == after[..]);
+    }
+}
+
+// Modes deliberately corrupt a valid producer outcome. Mode 7 also
+// corrupts the synthetic snapshot to exercise the cycle guard: valid SSA
+// plus the earlier-store condition cannot naturally yield a cycle.
+fn malformed(src: const u8[:], mode: i64) -> bool {
+    with ir::Own(ir::State {}) {
+        var err: u8[>..] = [];
+        if !ir::parse(src, err) || ir::verify(err) != 0 {
+            return false;
+        }
+        let f = ir::func_named("f");
+        var snap = beopt::Snap {};
+        beopt::snap_take(f, snap);
+        var wit: i64[>..<] = [];
+        if mode == 8 {
+            // Empty witnesses must still reject unclaimed mutation.
+            for k in 0..snap.insts.len {
+                if snap.recs[k].op == ir::Op.Store {
+                    ir::Ir::insts()[snap.insts[k]].imm += 1;
+                    return beopt::sfwd_check(f, snap, wit) > 0;
+                }
+            }
+            return false;
+        }
+        var stats = beopt::Stats {};
+        beopt::sfwd_func(f, stats, wit);
+        if wit.len < 2 || beopt::sfwd_check(f, snap, wit) != 0 {
+            return false;
+        }
+        let load = wit[0];
+        let store = wit[1];
+        let sk = beopt::hm_get(snap.hkeys, snap.hvals, store);
+        let lk = beopt::hm_get(snap.hkeys, snap.hvals, load);
+        if mode == 1 {
+            wit.push(load);
+            wit.push(store);
+        }
+        if mode == 2 {
+            wit.push(load);
+        }
+        if mode == 3 {
+            wit[0] = store;
+            wit[1] = load;
+        }
+        if mode == 4 {
+            let args = ir::Ir::insts()[store].args;
+            ir::Ir::lists()[args.first] = ir::at(args, 1);
+        }
+        if mode == 5 {
+            let args = ir::Ir::insts()[store].args;
+            ir::Ir::lists()[args.first + 1] = ir::at(args, 0);
+        }
+        if mode == 6 {
+            ir::Ir::insts()[store].ty = be::Ty.F64;
+        }
+        if mode == 7 {
+            snap.ops[snap.ostart[sk]] = snap.res[snap.rstart[lk]];
+        }
+        return beopt::sfwd_check(f, snap, wit) > 0;
+    }
+}
+
+program main(args: const u8[:][:]) / { Os, Foreign } {
+    // Arguments: file, expected I64 value or trap:<name>, positive|negative.
+    if args.len < 4 || (args.len - 1) % 3 != 0 {
+        print("usage: sfwd_test <file> <value|trap:name> <positive|negative> ...");
+        return 1;
+    }
+    var failed = 0;
+    var cases = 0;
+    var at = 1;
+    while at + 2 < args.len {
+        var src: u8[>..] = [];
+        match Fs::read_file(args[at]) {
+            Ok v => src.append(v.value),
+            Err e => {
+                print(f"cannot read {args[at]}");
+                return 1;
+            },
+        }
+        let kind = args[at + 2];
+        let vector = kind == "vector-positive" || kind == "vector-negative" || kind == "vector-changing";
+        if kind != "positive" && kind != "negative" && !vector {
+            print("invalid expectation kind");
+            return 1;
+        }
+        let positive = kind == "positive" || kind == "vector-positive";
+        if !one(src, args[at + 1], positive, false, vector, false) {
+            print(f"producer failed: {args[at]}");
+            failed++;
+        }
+        if !positive && !one(src, args[at + 1], false, true, vector, kind == "vector-changing") {
+            print(f"forgery accepted: {args[at]}");
+            failed++;
+        }
+        if positive {
+            for mode in 1..9 {
+                if !malformed(src, mode) {
+                    print(f"malformed {mode} accepted: {args[at]}");
+                    failed++;
+                }
+            }
+        }
+        cases++;
+        at += 3;
+    }
+    print(f"{cases} cases, {failed} failures");
+    return if failed > 0 {
+        1
+    } else {
+        0
+    };
+}

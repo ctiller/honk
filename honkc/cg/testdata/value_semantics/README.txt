@@ -1,0 +1,18 @@
+C value semantics regressions. Run from any directory with an already built compiler:
+
+python3 honkc/cg/testdata/value_semantics/run.py --honkc /absolute/path/to/honkc
+
+relative_equality checks self-relative member addresses in distinct objects,
+checked array indexes, slices, optional null links, nested aggregates, and the
+large aggregate equality path. Expected values follow reference address identity.
+nonnegative_lengths checks all four tautological length comparisons, exactly
+one evaluation of each operand, an ordinary signed field named len, and an
+explicit narrowing conversion that can make a nonnegative length negative.
+bounded_length_method preserves the failing method/temporary argument shape:
+a compact u8[..16] length widened to i64 is compared with zero, and the
+method returns an optional reference into its receiver. The C compile must
+succeed with the normal warnings-as-errors settings.
+return_defer_copy checks both constant-selected alternatives of a tail if,
+an explicit return versus a different tail local, an aggregate copy, and a
+true named result whose defer must still affect the returned storage.
+No acceptance test, interpreter, or specification file is changed.

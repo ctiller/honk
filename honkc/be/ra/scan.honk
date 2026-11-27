@@ -1,8 +1,7 @@
 // The linear scan (ra.honk): blocks in layout order, instructions in order,
 // keeping each live vreg in a register (its home) or in its spill slot.
 // This is second-chance binpacking: a value leaving a register is split
-// off into its slot (no code: a spilled vreg is stored once, after its
-// definition, which dominates every point it is live at), and at its next
+// off into its slot before its last register copy is lost; at its next
 // use it gets a register again by a reload. Registers are chosen to stay
 // free of fixed operands and clobbers for the rest of the value's range;
 // when none is free, the value whose next use is furthest goes (Belady).
@@ -16,11 +15,13 @@ namespace ra;
 import demand.be_ra;
 import .live;
 import .moves;
+import .slots;
 
 root struct Scan {
     holder: i64[>..] = [],   // per register: the vreg at home there, or -1
     home: i64[>..] = [],   // per vreg: its register, or -1
-    spilled: bool[>..] = [],   // per vreg: its slot holds it after its definition
+    spilled: bool[>..] = [],   // per vreg: a spill slot has been required
+    slot_valid: bool[>..] = [],   // current block: slot contains this value
     slot: i64[>..] = [],   // per vreg: its slot, or -1
     in_slot: bool[>..] = [],   // per vreg: defined into its slot (a Stack def)
     def_op: i64[>..] = [],   // per vreg: its defining operand, or -1
@@ -64,13 +65,13 @@ fn need_slot(s: Scan&, v: i64) -> i64 {
     return s.slot[v];
 }
 
-// v's slot holds it from its definition on.
+// Reserve a spill slot; its current contents are tracked separately.
 fn mark_spilled(s: Scan&, v: i64) {
     need_slot(s, v);
     s.spilled[v] = true;
 }
 
-// v leaves registers for good: its slot will hold it from its definition.
+// Drop the register home; commit establishes its slot before loss.
 fn spill(s: Scan&, v: i64) {
     need_slot(s, v);
     s.spilled[v] = true;
@@ -93,6 +94,7 @@ fn run_scan(f: const Func&, t: const Target&, lv: Live&, s: Scan&, o: Out&) {
     s.home.resize(nv, -1);
     s.spilled.resize(nv, false);
     s.slot.resize(nv, -1);
+    s.slot_valid.resize(nv, false);
     s.in_slot.resize(nv, false);
     s.def_op.resize(nv, -1);
     s.stamp.resize(nv, -1);
@@ -144,6 +146,9 @@ fn exit_loc(s: const Scan&, b: i64, v: i64) -> i64 {
 // predecessor leaves it if the register is free, else in its slot; each
 // parameter in its argument's register there, or a free one, or its slot.
 fn enter_block(f: const Func&, t: const Target&, lv: const Live&, s: Scan&, o: Out&, b: i64) {
+    for v in 0..s.slot_valid.len {
+        s.slot_valid[v] = false;
+    }
     for r in 0..t.pregs.len {
         if s.holder[r] >= 0 {
             s.home[s.holder[r]] = -1;
@@ -210,6 +215,7 @@ fn enter_block(f: const Func&, t: const Target&, lv: const Live&, s: Scan&, o: O
                 spill(s, v);
                 s.entry_v.push(v);
                 s.entry_loc.push(slot_loc(s.slot[v]));
+                s.slot_valid[v] = true;
             }
         }
     }
@@ -236,6 +242,7 @@ fn enter_block(f: const Func&, t: const Target&, lv: const Live&, s: Scan&, o: O
         } else {
             spill(s, p);
             o.param_locs[blk.param_start + k] = slot_loc(s.slot[p]);
+            s.slot_valid[p] = true;
         }
     }
     if loop_end >= 0 {
@@ -272,6 +279,9 @@ fn hoist_reloads(f: const Func&, t: const Target&, lv: const Live&, s: Scan&, b:
         }
         set_home(s, v, r);
         s.entry_loc[k] = r;
+        // Incoming edges now establish only the register. A later spill
+        // must write the slot before this copy is lost.
+        s.slot_valid[v] = false;
         free[c] -= 1;
     }
 }
@@ -636,7 +646,7 @@ fn alloc_insn(f: const Func&, t: const Target&, lv: const Live&, s: Scan&, o: Ou
         }
         def_at(s, o, j, op.vreg, r);
     }
-    commit(f, t, s, o, i);
+    commit(f, t, lv, s, o, i);
 }
 
 // Operand j defines v in register r, or in its slot when r < 0.
@@ -697,53 +707,4 @@ fn late_reg(f: const Func&, t: const Target&, lv: const Live&, s: Scan&, o: cons
     spill(s, s.live_l[best]);
     s.live_l[best] = -1;
     return best;
-}
-
-// Emits the moves into occ before i and leaves the homes after i.
-fn commit(f: const Func&, t: const Target&, s: Scan&, o: Out&, i: i64) {
-    let np = t.pregs.len;
-    s.nmv = 0;
-    for r in 0..np {
-        let v = s.occ[r];
-        if v < 0 || s.dstamp[v] == i || s.pre[r] == v {
-            continue;
-        }
-        var from = -1;
-        for q in 0..np {
-            if s.pre[q] == v {
-                from = q;
-            }
-        }
-        if from < 0 {
-            if !s.spilled[v] {
-                abort(f"ra: v{v} is in no register and not spilled at instruction {i}");
-            }
-            from = slot_loc(s.slot[v]);
-        }
-        add_move(s, PMove { from: from, to: r, cls: f.classes[v], vreg: v, src: v });
-    }
-    sequence(t, s, o, 2 * i, 1, -1);
-    // Homes after i: what lives on, then the defs.
-    for r in 0..np {
-        let v = s.holder[r];
-        if v >= 0 && (s.fl[r] || s.clob[r] || s.home[v] != r) {
-            s.holder[r] = -1;
-            if s.home[v] == r {
-                s.home[v] = -1;
-            }
-        }
-    }
-    let ins = f.insns[i];
-    for j in ins.op_start..ins.op_start + ins.op_count {
-        let op = f.ops[j];
-        let r = o.allocs[j];
-        if op.kind == Kind.Use || is_slot(r) {
-            continue;
-        }
-        let old = s.holder[r];
-        if old >= 0 && s.home[old] == r {
-            s.home[old] = -1;
-        }
-        set_home(s, op.vreg, r);
-    }
 }

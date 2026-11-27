@@ -1,0 +1,207 @@
+// First consumer: reuse only an existing dominating value in one bounded blk.
+// Original loads are emitted and checked before choosing their replacement.
+namespace lower;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import front.clone_walk;
+import opt.pool_origin;
+import be.types;
+import be.ir.ir;
+import demand.be_lower;
+import demand.be_ir;
+import .state;
+import .pool_origin_types;
+import .pool_origin_bind;
+import .types;
+import .rz;
+import .tyfacts;
+import be.ir.facts;
+import .pool_origin_adversarial;
+import .pool_origin_remove;
+
+struct OriginProof { before: OriginRead, after: OriginRead }
+// A current scalar-cell binding, not mere equality of a slot number.
+fn origin_cell(sid: i64, n: i64, slot: i64, width: i64, depth: i64, steps: i64&) -> bool {
+    if !sepool::has_node(n) || depth > 128 || steps >= 4096 {
+        return false;
+    }
+    steps++;
+    match core::Core::nodes()[n].kind {
+        VarDecl _ => {
+            let defs = core::defs_of(n);
+            for k in 0..core::len(defs) {
+                let vd = core::at(defs, k);
+                if vd >= 0 && vd < Lw::vslot().len && vd < Lw::vaddr().len
+                    && Lw::vslot()[vd] == slot && Lw::vaddr()[vd] < 0
+                    && vd < core::Core::vardefs().len {
+                    let p = sepool::ScalarCell { sid: sid, body: core::spec_at(sid).body,
+                        declaration: n, binder: vd, ty: core::Core::vardefs()[vd].ty, bytes: width };
+                    if sepool::check_cell(p) {
+                        return true;
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    var found = false;
+    clone::children(n) {
+        child => {
+            if !found {
+                found = origin_cell(sid, child, slot, width, depth + 1, steps);
+            }
+        }
+    };
+    return found;
+}
+fn origin_stack_store(i: i64, r: OriginRead) -> bool {
+    let x = ir::Ir::insts()[i];
+    if x.args.n != 2 || x.results.n != 0 || x.imm != 0 || x.calls.n != 0 || x.facts >= 0 {
+        return false;
+    }
+    let slot = origin_slot(ir::at(x.args, 1), r.func, r.blk);
+    if slot < Lw::sc().vbase || slot >= ir::Ir::slots().len
+        || ir::Ir::slots()[slot].size != x.size {
+        return false;
+    }
+    // A fresh 8-byte compiler slot cannot be the earlier 16-byte array header.
+    // No arbitrary escape/write is accepted anywhere in the intervening span.
+    if slot >= r.floor {
+        return x.size == 8 && origin_fresh_slot(slot, r.func, r.blk, r.definition);
+    }
+    var steps = 0;
+    return origin_cell(r.sid, core::spec_at(r.sid).body, slot, x.size, 0, steps);
+}
+// Independent checker of the full memory-preservation derivation. It never
+// calls the cache's lookup and rechecks every Core and actual Store binding.
+fn origin_check(p: OriginProof) -> bool {
+    let a = p.before;
+    let b = p.after;
+    if !origin_read_bound(a) || !origin_read_bound(b) || a.sid != b.sid || a.func != b.func
+        || a.blk != b.blk || a.generation != b.generation || a.pool != b.pool
+        || a.pool_type != b.pool_type || a.data != b.data || a.definition == b.definition {
+        return false;
+    }
+    var i = ir::Ir::insts()[a.definition].next;
+    var writes = 0;
+    for steps in 0..128 {
+        if i < 0 {
+            return false;
+        }
+        if i == b.definition {
+            return writes > 0;
+        }
+        let x = ir::Ir::insts()[i];
+        if x.blk != a.blk || x.calls.n != 0 {
+            return false;
+        }
+        match x.op {
+            Iconst,
+            StackAddr,
+            DataAddr,
+            Load,
+            Iadd,
+            Isub,
+            Ireduce,
+            Uextend,
+            Sextend,
+            Icmp,
+            Select => {},
+            Store => {
+                if !origin_stack_store(i, a) {
+                    var checked = false;
+                    for w in Lw::origin_writes() {
+                        if w.store == i && origin_write_bound(w) {
+                            checked = true;
+                        }
+                    }
+                    if !checked {
+                        return false;
+                    }
+                    writes++;
+                }
+            },
+            _ => {
+                return false;
+            },
+        }
+        i = x.next;
+    }
+    return false;
+}
+fn origin_write_begin(n: i64, op: core::TType) -> OriginStoreSite {
+    if !Lw::sc().pool_origin_enabled {
+        return OriginStoreSite {};
+    }
+    let f = ir::Ir::cursor().func;
+    let b = ir::Ir::cursor().blk;
+    if f < 0 || b < 0 {
+        return OriginStoreSite {};
+    }
+    return OriginStoreSite { node: n, op: op, func: f,
+        generation: ir::Ir::funcs()[f].body_generation, blk: b,
+        previous: ir::Ir::blocks()[b].last, floor: ir::Ir::slots().len };
+}
+fn origin_note_write(site: OriginStoreSite, storage: i64, store: i64) {
+    if !Lw::sc().pool_origin_enabled || site.node < 0 || Lw::origin_writes().len >= 256
+        || site.func != ir::Ir::cursor().func || site.blk != ir::Ir::cursor().blk {
+        return;
+    }
+    var p = sepool::FieldWrite {};
+    var found = false;
+    for plan in Lw::origin_plans() {
+        if plan.request.sid == Lw::sc().cur && plan.request.node == site.node {
+            p = plan;
+            found = true;
+        }
+    }
+    if !found || p.op != site.op || p.field_type != storage || !sepool::check(p) {
+        return;
+    }
+    let w = OriginWrite { plan: p, func: site.func, generation: site.generation, blk: site.blk,
+        previous: site.previous, floor: site.floor, address: site.address, store: store };
+    if origin_write_bound(w) {
+        Lw::origin_writes().push(w);
+    }
+}
+fn origin_choose(pool: i64, base: i64, floor: i64) -> i64 {
+    if Lw::sc().relative_null_min > 2 || ir::tier_rank(program_tier()) < Lw::sc().relative_null_min {
+        return base;
+    }
+    if !Lw::sc().pool_origin_enabled || Lw::sc().cur < 0 || Lw::sc().cur >= core::fnspecs_len() || pool < 0 || pool >= core::Core::vardefs().len
+        || pool >= Lw::gdata().len || Lw::origin_reads().len >= 256 {
+        return base;
+    }
+    let f = ir::Ir::cursor().func;
+    let b = ir::Ir::cursor().blk;
+    if f < 0 || b < 0 {
+        return base;
+    }
+    let r = OriginRead { sid: Lw::sc().cur, body: core::spec_at(Lw::sc().cur).body, func: f, generation: ir::Ir::funcs()[f].body_generation, blk: b, pool: pool,
+        pool_type: core::Core::vardefs()[pool].ty, data: Lw::gdata()[pool],
+        base: base, definition: origin_def(base, f, b), floor: floor, tier: ir::tier_rank(program_tier()) };
+    if !origin_read_bound(r) {
+        return base;
+    }
+    var k = Lw::origin_reads().len;
+    while k > 0 {
+        k--;
+        let old = Lw::origin_reads()[k];
+        if old.pool == pool && old.func == f && old.blk == b && origin_removable(OriginProof { before: old, after: r }) {
+            if Lw::sc().pool_origin_audit {
+                if !origin_audit(OriginProof { before: old, after: r }) {
+                    abort("pool origin IR audit failed");
+                }
+                Lw::sc().pool_origin_audits++;
+            }
+            if !origin_remove(OriginProof { before: old, after: r }) {
+                abort("pool origin certified tail changed");
+            }
+            Lw::sc().pool_origin_consumed++;
+            return old.base;
+        }
+    }
+    Lw::origin_reads().push(r);
+    return base;
+}

@@ -1,0 +1,180 @@
+// Compile-only diagnostics; no opportunity record authorizes lowering.
+namespace storequery;
+import dictionary;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import front.clone_walk;
+import opt.non_null_reference;
+import opt.relative_opportunity;
+
+struct Opportunity {
+    sid: i64, context: i64, node: i64, field: i64, declaration: i64,
+    storage_type: i64, source_type: i64, binder: i64,
+    plan: semnonnull::Plan, proposed: bool, checked: bool, loop_depth: i64,
+}
+struct Scan {
+    visited: i64 = 0, candidates: i64 = 0, omitted: i64 = 0,
+    truncated: bool = false, scan_limited: bool = false,
+}
+fn add(sid: i64, context: i64, node: i64, field: i64, declaration: i64,
+    storage: i64, loop_depth: i64, limit: i64, st: Scan&, out: Opportunity[>..]&) {
+    if node < 0 || node >= core::Core::nodes().len || storage < 0 || storage >= core::Core::types().len {
+        return;
+    }
+    match core::Core::types()[storage].kind {
+        Ref r => {
+            if !r.has_len || !r.optional {
+                return;
+            }
+        },
+        _ => {
+            return;
+        }
+    }
+    let n = core::Core::nodes()[node];
+    match n.kind {
+        NullLit => {
+            return;
+        },
+        _ => {}
+    }
+    st.candidates++;
+    if out.len >= limit {
+        st.omitted++;
+        st.truncated = true;
+        return;
+    }
+    let p, proposed = semnonnull::propose(semnonnull::Request { sid: sid, node: node });
+    let checked = proposed && p.storage_type == storage && semnonnull::check(p);
+    let binder = n.vdef;
+    let source_type = if binder >= 0 && binder < core::Core::vardefs().len {
+        core::Core::vardefs()[binder].ty
+    } else {
+        -1
+    };
+    out.push(Opportunity { sid: sid, context: context, node: node, field: field, declaration: declaration,
+        storage_type: storage, source_type: source_type, binder: binder, plan: p,
+        proposed: proposed, checked: checked, loop_depth: loop_depth });
+}
+fn literal(n: i64, sid: i64, loop_depth: i64, limit: i64, st: Scan&, out: Opportunity[>..]&) {
+    let node = core::Core::nodes()[n];
+    var inits = core::empty();
+    match node.kind {
+        StructLit l => {
+            inits = l.inits;
+        },
+        _ => {
+            return;
+        }
+    }
+    let t = node.expr_type;
+    if t < 0 || t >= core::Core::types().len {
+        return;
+    }
+    var instance = -1;
+    match core::Core::types()[t].kind {
+        Struct s => {
+            instance = s.inst;
+        },
+        _ => {
+            return;
+        }
+    }
+    if instance < 0 || instance >= core::Core::structinsts().len {
+        return;
+    }
+    let si = core::Core::structinsts()[instance];
+    if si.st < 0 || si.st >= core::Core::structs().len {
+        return;
+    }
+    let fields = core::Core::structs()[si.st].fields;
+    let indices = core::field_indices_of(n);
+    for k in 0..core::len(inits) {
+        if k >= core::len(indices) {
+            continue;
+        }
+        let fi = core::at(indices, k);
+        if fi < 0 || fi >= core::len(fields) || fi >= core::len(si.ftypes) {
+            continue;
+        }
+        let declaration = core::at(fields, fi);
+        let init = core::at(inits, k);
+        if declaration < 0 || declaration >= core::Core::fields().len || init < 0 || init >= core::Core::inits().len || core::Core::fields()[declaration].is_pad {
+            continue;
+        }
+        add(sid, n, core::Core::inits()[init].val, fi, declaration, core::at(si.ftypes, fi), loop_depth, limit, st, out);
+    }
+}
+fn walk(n: i64, sid: i64, loop_depth: i64, depth: i64, limit: i64,
+    st: Scan&, seen: dictionary<i64, bool>&, out: Opportunity[>..]&) {
+    if n < 0 {
+        return;
+    }
+    if n >= core::Core::nodes().len || st.visited >= 100000 || depth > 256 {
+        st.truncated = true;
+        st.scan_limited = true;
+        return;
+    }
+    st.visited++;
+    if seen.contains(n) {
+        return;
+    }
+    seen.insert(n, true);
+    literal(n, sid, loop_depth, limit, st, out);
+    match core::Core::nodes()[n].kind {
+        Assign a => {
+            let p, valid = relquery::projection(a.lhs);
+            if valid {
+                add(sid, n, a.rhs, p.field, p.declaration, p.storage_type, loop_depth, limit, st, out);
+            }
+        },
+        _ => {},
+    }
+    var next_loop = loop_depth;
+    match core::Core::nodes()[n].kind {
+        ForLoop _ => {
+            next_loop += 1;
+        },
+        While _ => {
+            next_loop += 1;
+        },
+        LoopExpr _ => {
+            next_loop += 1;
+        },
+        _ => {}
+    }
+    clone::children(n) {
+        child => walk(child, sid, next_loop, depth + 1, limit, st, seen, out);
+    };
+}
+fn collect(out: Opportunity[>..]&, limit: i64) -> Scan {
+    var st = Scan {};
+    for sid in 0..core::fnspecs_len() {
+        let spec = core::spec_at(sid);
+        if spec.live && spec.body >= 0 {
+            var seen = dictionary<i64, bool> {};
+            walk(spec.body, sid, 0, 0, limit, st, seen, out);
+        }
+    }
+    return st;
+}
+fn limitation(p: Opportunity) -> const u8[:] {
+    if p.checked {
+        return "none";
+    }
+    if p.proposed {
+        return "independent_core_checker_rejected_or_bounded_out";
+    }
+    if p.source_type >= 0 && p.source_type < core::Core::types().len {
+        match core::Core::types()[p.source_type].kind {
+            Ref r => {
+                if r.optional {
+                    return "optional_declaration_requires_separate_path_proof";
+                }
+            },
+            _ => {}
+        }
+    }
+    return "unsupported_exact_nonoptional_ident_plan";
+}

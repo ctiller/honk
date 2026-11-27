@@ -1,0 +1,215 @@
+// Symbolic enum matches select once, then execute exactly one guarded arm.
+namespace pr;
+import core.core;
+import core.list;
+import core.sym;
+import core.core_ast;
+import core.core_ast_diag;
+import tc.tc_resource_places;
+import tc.tc_resources;
+import .proof_enum_layout;
+import .proof_state;
+import .proof_env;
+import .proof_norm;
+import .proof_omega;
+import .proof_paths;
+import .proof_exec;
+import .proof_expr_capture;
+import .proof_captured_places;
+import .proof_place_values;
+import .proof_enum_values;
+import .proof_spec_bridge;
+import .proof_refs;
+import .proof_vc;
+import .proof_enum_capture;
+import .proof_resource_discharge;
+
+struct EnumMatchContext {
+    arms: core::List,
+    fields: core::List,
+    tag: i64,
+    source: i64,
+    snapshot: i64,
+    ty: i64,
+    result: i64,
+    result_type: i64,
+}
+
+fn enum_match_type(ty: i64) -> i64 / { core::Core } {
+    if ty < 0 {
+        return -1;
+    }
+    match core::Core::types()[ty].kind {
+        Ref r => {
+            return enum_match_type(r.sub);
+        },
+        Refined r => {
+            return enum_match_type(r.base);
+        },
+        _ => {
+            return enum_base(ty);
+        },
+    }
+}
+
+fn enum_match_unsupported(nid: i64) / { Pr, core::Core } {
+    let line = core::Core::nodes()[nid].line;
+    let message = core::intern("enum match has no unique typed proof context");
+    add_ob(line, "discharge", TIER_UNVERIFIED, 0, message, -1, core::empty());
+    if !Pr::st().admit {
+        report_proof_err(line, line, core::text(message));
+    }
+}
+
+fn exec_enum_arm(c: EnumMatchContext, index: i64) / { Pr, core::Core } {
+    let arm = core::Core::arms()[core::at(c.arms, index)];
+    let vmark = Pr::vars().len;
+    if arm.binder >= 0 {
+        let d = core::Core::vardefs()[arm.binder];
+        declare_env_var(d.name, lin_unknown());
+        Pr::vars()[Pr::vars().len - 1].vdef = arm.binder;
+        let destination = resource_place::id(arm.binder, 0);
+        let reference = arm.pat >= 0 && core::Core::patterns()[arm.pat].by_ref;
+        var inplace = false;
+        if !reference && !resources::linear(d.ty) {
+            let layout = enum_binder_layout(d.ty);
+            if layout < 0 {
+                enum_match_unsupported(arm.body);
+                leave_scope(vmark);
+                return;
+            }
+            inplace = layout > 0;
+        }
+        if reference || inplace {
+            // Reference/in-place binders borrow the original storage. Their
+            // own binding creates no extra resource to discharge.
+            Pr::ref_targets().insert(arm.binder, if c.source >= 0 {
+                c.source
+            } else {
+                c.snapshot
+            });
+            set_availability(destination, prop_bool(false));
+        } else {
+            write_place_fields(destination, c.fields);
+            set_availability(destination, prop_bool(true));
+            if resources::linear(d.ty) {
+                set_availability(if c.source >= 0 {
+                    c.source
+                } else {
+                    c.snapshot
+                }, prop_bool(false));
+            }
+        }
+    }
+    let old_expansion = Pr::st().typed_expansion;
+    Pr::st().typed_expansion = true;
+    if c.result >= 0 {
+        let fields = exec_capture_fields(arm.body, 0, c.result_type);
+        forget_place_values(c.result);
+        write_place_fields(c.result, fields);
+    } else {
+        exec_stmt(arm.body);
+    }
+    Pr::st().typed_expansion = old_expansion;
+    leave_scope(vmark);
+}
+
+fn exec_enum_arms(c: EnumMatchContext, index: i64) / { Pr, core::Core } {
+    if index >= core::len(c.arms) {
+        // The typechecker establishes exhaustiveness; the remaining tag
+        // guard is impossible, rather than a path dropping an owned value.
+        Pr::hyps().push(prop_bool(false));
+        return;
+    }
+    let arm = core::Core::arms()[core::at(c.arms, index)];
+    var cond = prop_bool(false);
+    if arm.pat >= 0 && core::Core::patterns()[arm.pat].is_wildcard {
+        cond = prop_bool(true);
+    } else {
+        for i in 0..core::len(arm.variants) {
+            cond = prop_or(cond, prop_rel(REL_EQ, c.tag, lin_const(core::at(arm.variants, i))));
+        }
+    }
+    exec_symbolic_branches(cond, arm.body, -1) {
+        side => if side {
+            exec_enum_arm(c, index);
+        } else {
+            exec_enum_arms(c, index + 1);
+        }
+    };
+}
+
+fn exec_enum_match(nid: i64) / { Pr, core::Core } {
+    let dropped = dropped_owner(nid);
+    if dropped >= 0 {
+        let fields = capture_aggregate_match(nid, 0, core::Core::vardefs()[dropped].ty);
+        check_dropped_temporary(nid, fields);
+    } else {
+        exec_enum_match_result(nid, -1, -1);
+    }
+}
+
+fn exec_enum_match_result(nid: i64, result: i64, result_type: i64) / { Pr, core::Core } {
+    var scrutinee = -1;
+    match core::Core::nodes()[nid].kind {
+        MatchExpr m => {
+            scrutinee = m.scrutinee;
+        },
+        _ => {
+            return;
+        },
+    }
+    let ty = enum_match_type(bridge_scalar_type(scrutinee, Pr::st().cur_spec));
+    if ty < 0 {
+        // Numeric matches are not enum proof state. Preserve their previous
+        // treatment while still evaluating the scrutinee's effects once.
+        exec_expr_obligations(scrutinee);
+        return;
+    }
+    let typed = if Pr::st().typed_expansion {
+        nid
+    } else {
+        bridge_expr(nid, Pr::st().cur_spec).typed_match
+    };
+    if typed < 0 {
+        enum_match_unsupported(nid);
+        return;
+    }
+    var arms = core::empty();
+    match core::Core::nodes()[typed].kind {
+        MatchExpr m => {
+            arms = m.arms;
+        },
+        _ => {
+            enum_match_unsupported(nid);
+            return;
+        },
+    }
+    var source = exact_proof_place(scrutinee);
+    let source_binding = proof_place_binding(source);
+    let referent = if source_binding >= 0 {
+        ref_target_of(source_binding)
+    } else {
+        -1
+    };
+    if referent >= 0 {
+        source = resource_place::project(referent, core::Core::pairs()[source].b);
+    }
+    let captured = exec_capture_value(scrutinee, ty);
+    let vmark = Pr::vars().len;
+    let name = core::intern(f"#match{core::Core::vardefs().len}");
+    let owner = core::new_var_def(name, core::Core::nodes()[nid].line);
+    core::Core::vardefs()[owner].ty = ty;
+    declare_env_var(name, lin_unknown());
+    Pr::vars()[Pr::vars().len - 1].vdef = owner;
+    let snapshot = resource_place::id(owner, 0);
+    write_place_fields(snapshot, captured.fields);
+    // A temporary is owned here; a named scrutinee keeps its existing owner
+    // until an arm's by-value linear binder moves it.
+    set_availability(snapshot, prop_bool(source < 0));
+    let tag = place_enum_tag(snapshot, ty);
+    exec_enum_arms(EnumMatchContext { arms: arms, fields: captured.fields,
+        tag: tag, source: source, snapshot: snapshot, ty: ty,
+        result: result, result_type: result_type }, 0);
+    leave_scope(vmark);
+}

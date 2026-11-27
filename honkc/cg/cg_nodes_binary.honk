@@ -1,0 +1,179 @@
+// Binary expression emission and comparisons.
+namespace cg;
+import core.core;
+import demand.core;
+import demand.cg;
+import .cg;
+import core.sym;
+import core.list;
+
+fn ne_is_zero(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        IntLit i => {
+            return i.val == 0;
+        },
+        _ => {
+            return false;
+        }
+    }
+}
+
+// Length properties remain nonnegative when their compact unsigned field is
+// widened to Honk's i64. Recognize only built-in properties, never a field
+// named len or an explicit narrowing cast.
+fn ne_nonneg_len(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        Dot d => {
+            if core::node_is_field(n) || core::text(d.name) != "len" {
+                return false;
+            }
+            let ty = core::Core::nodes()[d.obj].expr_type;
+            if ty < 0 {
+                return false;
+            }
+            let ot = operand_t(ty);
+            return vu_is_array(ot) || vu_is_slice(ot);
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+fn cg_binary_x(n: i64) -> i64 {
+    var op = core::TType.Eof;
+    var lhs = -1;
+    var rhs = -1;
+    match core::Core::nodes()[n].kind {
+        Binary b => {
+            op = b.op;
+            lhs = b.lhs;
+            rhs = b.rhs;
+        },
+        _ => {}
+    }
+    let ln = core::Core::nodes()[n].line;
+    if op == core::TType.DotEq || op == core::TType.DotNeq {
+        let lx = side_addr(lhs, ln);
+        let lv = t();
+        l(f"void *{str_text(lv)} = (void *)({str_text(lx)});");
+        let rx = side_addr(rhs, ln);
+        let c = ne_eq_str(op, "==", "!=");
+        return str_of(f"(uint8_t)((void *)({str_text(lv)}) {c} (void *)({str_text(rx)}))");
+    }
+    if op == core::TType.AndAnd || op == core::TType.OrOr {
+        let lg = gen_truth(lhs);
+        let tv = t();
+        l(f"uint8_t {str_text(tv)} = (uint8_t)({str_text(lg)} != 0);");
+        if speculative_form(n) {
+            var o = " | ";
+            if op == core::TType.AndAnd {
+                o = " & ";
+            }
+            let rg = gen_truth(rhs);
+            return str_of(f"(uint8_t)({str_text(tv)}{o}(uint8_t)({str_text(rg)} != 0))");
+        }
+        var cond = str_of(f"!{str_text(tv)}");
+        if op == core::TType.AndAnd {
+            cond = tv;
+        }
+        l(f"if ({str_text(cond)}) {{");
+        in_scope() {
+            let gt = gen_truth(rhs);
+            l(f"{str_text(tv)} = (uint8_t)({str_text(gt)} != 0);");
+        };
+        l("}");
+        return tv;
+    }
+    let lt = operand_t(core::Core::nodes()[lhs].expr_type);
+    let res = null_or_resz(op, lhs, rhs, lt, ln);
+    if res >= 0 {
+        return res;
+    }
+    if (op == core::TType.Eq || op == core::TType.Neq) && is_fix(lt) && !vu_is_ref(lt) && has_rel_ref(lt)
+        && t_eq(lt, operand_t(core::Core::nodes()[rhs].expr_type)) {
+        // The stored offsets must be interpreted at each operand's original
+        // address. A temporary aggregate copy would change their origins.
+        var la = gen_loc(lhs);
+        deref_if_ref(la);
+        pin_loc(la);
+        var ra = gen_loc(rhs);
+        deref_if_ref(ra);
+        pin_loc(ra);
+        let eq = gen_equality(lt, la.s, ra.s);
+        let pre = ne_eq_str(op, "", "!");
+        return str_of(f"(uint8_t)({pre}{str_text(eq)})");
+    }
+    let hs = has_observable_eval(rhs);
+    let l0 = gen_operand_val(lhs, hs);
+    let r0 = gen_val(rhs);
+    if is_aggr_t(core::Core::nodes()[n].expr_type) {
+        return gen_elemwise(n, l0, r0);
+    }
+    var isint = false;
+    match core::Core::types()[lt].kind {
+        PrimInt p => {
+            isint = p.v != core::IntStorage.Varint;
+        },
+        _ => {}
+    }
+    let isflt = is_flt_t(lt);
+    let lzero = ne_is_zero(lhs);
+    let rzero = ne_is_zero(rhs);
+    var lc = l0;
+    var rc = r0;
+    if isint || isflt || ne_kind_tag(lt) == 6 {
+        let cty = ct(lt, true);
+        lc = str_of(f"({str_text(cty)})({str_text(l0)})");
+        rc = str_of(f"({str_text(cty)})({str_text(r0)})");
+    }
+    let cmp = ne_cmp_str(op);
+    if isint {
+        let uns = core::intstorage_is_unsigned(int_stg(lt));
+        let lnonneg = uns || ne_nonneg_len(lhs);
+        let rnonneg = uns || ne_nonneg_len(rhs);
+        // Always false or true, and spelled so, as a C compiler warns of
+        // such a comparison.
+        var fixed_x = -1;
+        var fixed_v = 0;
+        if op == core::TType.Lt && rzero && lnonneg {
+            fixed_x = lc;
+            fixed_v = 0;
+        } else if op == core::TType.GtEq && rzero && lnonneg {
+            fixed_x = lc;
+            fixed_v = 1;
+        } else if op == core::TType.Gt && lzero && rnonneg {
+            fixed_x = rc;
+            fixed_v = 0;
+        } else if op == core::TType.LtEq && lzero && rnonneg {
+            fixed_x = rc;
+            fixed_v = 1;
+        }
+        if fixed_x >= 0 {
+            return str_of(f"((void)({str_text(fixed_x)}), (uint8_t){fixed_v})");
+        }
+    }
+    if cmp.len != 0 && (isint || isflt) {
+        return str_of(f"(uint8_t)(({str_text(lc)}) {cmp} ({str_text(rc)}))");
+    }
+    if (op == core::TType.Eq || op == core::TType.Neq) && !isint && !isflt {
+        let eq = gen_equality(lt, lc, rc);
+        let pre = ne_eq_str(op, "", "!");
+        return str_of(f"(uint8_t)({pre}{str_text(eq)})");
+    }
+    if isint && core::Core::nodes()[n].constant_zero_divisor {
+        // Divide has no language arguments; caught arg 0 carries its site.
+        let site = n + 1;
+        let loc = loc_args(ln);
+        let cty = ct(lt, true);
+        return str_of(f"((void)({str_text(lc)}), (void)({str_text(rc)}), gs_checkfail_msg(5, {site}, 0, 0, (const uint8_t *)\"division by zero\", 16, {str_text(loc)}), ({str_text(cty)})0)");
+    }
+    let nonneg = core::Core::nodes()[n].nonneg || core::Core::nodes()[n].nobc;
+    var x = arith_x(op, lt, lc, rc, ln, nonneg, 0, 0);
+    let dv = as_division(n);
+    if dv.divisor >= 0 {
+        let xc = x;
+        x = fixed_div_x(dv, lc, xc, ln);
+    }
+    return x;
+}

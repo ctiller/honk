@@ -1,0 +1,367 @@
+// Validates the rewritten caller and unchanged callee, not other module
+// functions/data. Producer noninterference outside these is a code-review
+// obligation. Maps are derived from the new CFG and
+// immutable old snapshots, not accepted from the producer's InlineMap.
+namespace beopt;
+import demand.be_ir;
+import be.ir.ir;
+import .vcfg;
+
+root struct InlineView {
+    blocks: i64[>..] = [],
+    values: i64[>..] = [],
+    insts: i64[>..] = [],
+    pstart: i64[>..] = [],
+    istart: i64[>..] = [],
+    ostart: i64[>..] = [],
+    cstart: i64[>..] = [],
+    fresh: bool[>..] = [],
+}
+
+fn inline_offsets(s: CfgSnap&, v: InlineView&) {
+    var p = 0;
+    var q = 0;
+    var o = 0;
+    var c = 0;
+    for k in 0..s.blocks.len {
+        v.pstart.push(p);
+        v.istart.push(q);
+        p += s.blocks[k].params.n;
+        var i = s.blocks[k].first;
+        while i >= 0 {
+            let x = s.insts[q];
+            v.ostart.push(o);
+            v.cstart.push(c);
+            o += x.args.n + x.results.n;
+            for j in 0..x.calls.n {
+                o += s.counts[c + j];
+            }
+            c += x.calls.n;
+            i = x.next;
+            q++;
+        }
+    }
+    v.pstart.push(p);
+    v.istart.push(q);
+    v.ostart.push(o);
+    v.cstart.push(c);
+}
+
+fn inline_fields(a: ir::Inst, b: ir::Inst) -> bool {
+    return a.ty == b.ty && a.cc == b.cc && a.size == b.size && a.signed == b.signed
+        && a.imm == b.imm && a.ref == b.ref && a.facts == b.facts;
+}
+
+fn inline_operands(r: ir::Run, s: CfgSnap&, pos: i64, m: const i64[:]) -> bool / { ir::Ir } {
+    if r.first < 0 || r.n < 0 || r.first + r.n > ir::Ir::lists().len || pos < 0 || pos + r.n > s.operands.len {
+        return false;
+    }
+    for j in 0..r.n {
+        let local = s.operands[pos + j];
+        if local < 0 || local >= m.len || m[local] < 0 || ir::at(r, j) != m[local] {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn inline_bind(v: InlineView&, old: i64, new: i64, base: i64) -> bool {
+    let n = new - base;
+    if old < 0 || old >= v.values.len || v.values[old] >= 0 || n < 0 || n >= v.fresh.len || v.fresh[n] {
+        return false;
+    }
+    v.values[old] = new;
+    v.fresh[n] = true;
+    return true;
+}
+
+fn inline_value_same(a: ir::Value, new: i64, def: ir::Def, at: i64, idx: i64) -> bool / { ir::Ir } {
+    if new < 0 || new >= ir::Ir::values().len {
+        return false;
+    }
+    let b = ir::Ir::values()[new];
+    return a.ty == b.ty && a.facts == b.facts && b.def == def && b.at == at && b.idx == idx;
+}
+
+// Caller-local resources and global evidence must be unchanged. No claim
+// about a callee's effects substitutes for exact instruction matching.
+fn inline_resources(f: i64, a: CfgSnap&) -> bool / { ir::Ir } {
+    let b = ir::Ir::funcs()[f];
+    let x = a.fr;
+    if b.name.first != x.name.first || b.name.n != x.name.n || b.sig != x.sig
+        || b.has_body != x.has_body || b.facts != x.facts
+        || b.sbase != x.sbase || b.nslots != x.nslots || b.gbase != x.gbase || b.nsigrefs != x.nsigrefs
+        || ir::Ir::facts().len != a.facts.len {
+        return false;
+    }
+    for k in 0..a.facts.len {
+        if !cfg_same_fact(a.facts[k], ir::Ir::facts()[k]) {
+            return false;
+        }
+    }
+    for k in 0..a.slots.len {
+        let s = ir::Ir::slots()[b.sbase + k];
+        if s.size != a.slots[k].size || s.align != a.slots[k].align {
+            return false;
+        }
+    }
+    for k in 0..a.sigrefs.len {
+        if ir::Ir::sigrefs()[b.gbase + k] != a.sigrefs[k] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// a is the immutable caller before expansion; g is exactly its site's
+// callee snapshot captured before expansion. General IR verification also
+// runs after this check. No instruction ids or value maps are witnesses.
+fn inline_check(f: i64, site: i64, a: CfgSnap&, g: CfgSnap&) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !inline_resources(f, a) || g.fr.facts >= 0 || !g.fr.has_body || g.fr.layout.n == 0
+        || fr.nblocks != a.fr.nblocks + g.fr.layout.n + 1 || fr.layout.n != a.fr.layout.n + g.fr.layout.n + 1
+        || fr.nvals < a.fr.nvals || fr.vbase < 0 || fr.vbase + fr.nvals > ir::Ir::values().len
+        || fr.bbase < 0 || fr.bbase + fr.nblocks > ir::Ir::blocks().len {
+        return false;
+    }
+    var av = InlineView {};
+    var gv = InlineView {};
+    inline_offsets(a, av);
+    inline_offsets(g, gv);
+    var sq = -1;
+    for q in 0..a.ids.len {
+        if a.ids[q] == site {
+            sq = q;
+        }
+    }
+    if sq < 0 {
+        return false;
+    }
+    let call = a.insts[sq];
+    if call.op != ir::Op.Call || call.ref == f || call.ref < 0 || call.ref >= ir::Ir::funcs().len {
+        return false;
+    }
+    if !cfg_unchanged(call.ref, g) {
+        return false;
+    }
+    let actual = ir::Ir::funcs()[call.ref];
+    if actual.name.first != g.fr.name.first || actual.name.n != g.fr.name.n || actual.sig != g.fr.sig {
+        return false;
+    }
+    let split = call.blk - a.fr.bbase;
+    if split < 0 || split >= a.blocks.len {
+        return false;
+    }
+    let cont = fr.bbase + fr.nblocks - 1;
+    gv.blocks.resize(g.fr.nblocks, -1);
+    gv.values.resize(g.fr.nvals, -1);
+    gv.insts.resize(g.insts.len, -1);
+    gv.fresh.resize(fr.nvals - a.fr.nvals, false);
+    // Derive the block correspondence from append order; no supplied map.
+    for k in 0..g.layout.len {
+        let ob = g.layout[k];
+        if ob < 0 || ob >= gv.blocks.len || gv.blocks[ob] >= 0 {
+            return false;
+        }
+        gv.blocks[ob] = fr.bbase + a.fr.nblocks + k;
+    }
+    av.values.resize(a.fr.nvals, -1);
+    for k in 0..a.fr.nvals {
+        av.values[k] = fr.vbase + k;
+    }
+    // Each caller value is identical, except the old Call results now
+    // belong to the continuation parameter list, in their old result order.
+    for k in 0..a.fr.nvals {
+        let x = a.vals[k];
+        var def = x.def;
+        var at = if x.def == ir::Def.Param {
+            x.at - a.fr.bbase + fr.bbase
+        } else {
+            x.at
+        };
+        if x.def == ir::Def.Result && x.at == site {
+            def = ir::Def.Param;
+            at = cont;
+        }
+        if !inline_value_same(x, av.values[k], def, at, x.idx) {
+            return false;
+        }
+    }
+    // Derive fresh parameters/results while checking fresh-id injectivity.
+    for k in 0..g.fr.nblocks {
+        let nb = gv.blocks[k];
+        if nb < 0 {
+            continue;
+        }
+        let b = ir::Ir::blocks()[nb];
+        if !b.placed || b.params.n != g.blocks[k].params.n {
+            return false;
+        }
+        for j in 0..b.params.n {
+            let old = g.params[gv.pstart[k] + j];
+            let nv = ir::at(b.params, j);
+            if !inline_bind(gv, old, nv, fr.vbase + a.fr.nvals)
+                || !inline_value_same(g.vals[old], nv, ir::Def.Param, nb, j) {
+                return false;
+            }
+        }
+        var ni = b.first;
+        for q in gv.istart[k]..gv.istart[k + 1] {
+            if ni < 0 || ni >= ir::Ir::insts().len {
+                return false;
+            }
+            let x = g.insts[q];
+            // No callee stack references or function-watch boundary can
+            // disappear; indirect/tail calls need additional frame mapping.
+            if x.op == ir::Op.StackAddr || x.op == ir::Op.CallIndirect || x.op == ir::Op.ReturnCall {
+                return false;
+            }
+            let y = ir::Ir::insts()[ni];
+            if y.blk != nb || y.results.n != x.results.n {
+                return false;
+            }
+            gv.insts[q] = ni;
+            for j in 0..y.results.n {
+                let old = g.operands[gv.ostart[q] + x.args.n + j];
+                let nv = ir::at(y.results, j);
+                if !inline_bind(gv, old, nv, fr.vbase + a.fr.nvals)
+                    || !inline_value_same(g.vals[old], nv, ir::Def.Result, ni, j) {
+                    return false;
+                }
+            }
+            if q + 1 == gv.istart[k + 1] && b.last != ni {
+                return false;
+            }
+            ni = y.next;
+        }
+        if ni >= 0 {
+            return false;
+        }
+    }
+    for used in gv.fresh {
+        if !used {
+            return false;
+        }
+    }
+    // Exact cloned instructions and edge operands in original order.
+    for q in 0..g.insts.len {
+        if gv.insts[q] < 0 {
+            continue;
+        }
+        let x = g.insts[q];
+        let y = ir::Ir::insts()[gv.insts[q]];
+        if !inline_fields(x, y) {
+            return false;
+        }
+        if x.op == ir::Op.Return {
+            if y.op != ir::Op.Jump || y.args.n != 0 || y.calls.n != 1 {
+                return false;
+            }
+            let bc = ir::Ir::calls()[y.calls.first];
+            if bc.dest != cont || bc.args.n != x.args.n || !inline_operands(bc.args, g, gv.ostart[q], gv.values) {
+                return false;
+            }
+        } else {
+            if x.op != y.op || x.args.n != y.args.n || x.calls.n != y.calls.n
+                || !inline_operands(y.args, g, gv.ostart[q], gv.values) {
+                return false;
+            }
+            var pos = gv.ostart[q] + x.args.n + x.results.n;
+            for j in 0..x.calls.n {
+                let ec = gv.cstart[q] + j;
+                let bc = ir::Ir::calls()[y.calls.first + j];
+                if bc.dest != gv.blocks[g.targets[ec]] || bc.args.n != g.counts[ec]
+                    || !inline_operands(bc.args, g, pos, gv.values) {
+                    return false;
+                }
+                pos += bc.args.n;
+            }
+        }
+    }
+    // Caller blocks retain every old instruction/id and every old edge.
+    for k in 0..a.fr.nblocks {
+        let nb = fr.bbase + k;
+        let b = ir::Ir::blocks()[nb];
+        let oldb = a.blocks[k];
+        if b.params.n != oldb.params.n || b.first != oldb.first || b.placed != oldb.placed
+            || b.last != (if k == split {
+            site
+        } else {
+            oldb.last
+        }) {
+            return false;
+        }
+        for j in 0..b.params.n {
+            if ir::at(b.params, j) != fr.vbase + a.params[av.pstart[k] + j] {
+                return false;
+            }
+        }
+        var suffix = false;
+        for q in av.istart[k]..av.istart[k + 1] {
+            let x = a.insts[q];
+            let y = ir::Ir::insts()[a.ids[q]];
+            if !inline_fields(x, y) || y.blk != (if suffix {
+                cont
+            } else {
+                nb
+            }) {
+                return false;
+            }
+            if q == sq {
+                if y.op != ir::Op.Jump || y.args.n != 0 || y.results.n != 0 || y.calls.n != 1 || y.next != -1 {
+                    return false;
+                }
+                let bc = ir::Ir::calls()[y.calls.first];
+                if bc.dest != gv.blocks[g.layout[0]] || bc.args.n != x.args.n
+                    || !inline_operands(bc.args, a, av.ostart[q], av.values) {
+                    return false;
+                }
+                suffix = true;
+            } else {
+                if !cfg_same_inst(x, y) || !inline_operands(y.args, a, av.ostart[q], av.values)
+                    || !inline_operands(y.results, a, av.ostart[q] + x.args.n, av.values) {
+                    return false;
+                }
+                var pos = av.ostart[q] + x.args.n + x.results.n;
+                for j in 0..x.calls.n {
+                    let ec = av.cstart[q] + j;
+                    let bc = ir::Ir::calls()[y.calls.first + j];
+                    if bc.dest != fr.bbase + a.targets[ec] || bc.args.n != a.counts[ec]
+                        || !inline_operands(bc.args, a, pos, av.values) {
+                        return false;
+                    }
+                    pos += bc.args.n;
+                }
+            }
+        }
+    }
+    let cb = ir::Ir::blocks()[cont];
+    if !cb.placed || cb.first != call.next || cb.last != a.blocks[split].last || cb.params.n != call.results.n {
+        return false;
+    }
+    for j in 0..cb.params.n {
+        if ir::at(cb.params, j) != av.values[a.operands[av.ostart[sq] + call.args.n + j]] {
+            return false;
+        }
+    }
+    var layout = 0;
+    for ob in a.layout {
+        if ir::at(fr.layout, layout) != fr.bbase + ob {
+            return false;
+        }
+        layout++;
+        if ob == split {
+            for gb in g.layout {
+                if ir::at(fr.layout, layout) != gv.blocks[gb] {
+                    return false;
+                }
+                layout++;
+            }
+            if ir::at(fr.layout, layout) != cont {
+                return false;
+            }
+            layout++;
+        }
+    }
+    return layout == fr.layout.n;
+}

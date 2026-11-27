@@ -1,0 +1,186 @@
+// Bounded fallback controls; no production optimizer state is changed on skip.
+namespace subounds;
+import os;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import be.ir.facts;
+import be.ir.print;
+import be.ir.verify;
+import be.opt.fold_select;
+import be.opt.vsnap;
+import be.opt.m2r_meta;
+import be.opt.select_use_core;
+import be.opt.select_use_backing;
+import be.opt.select_uses;
+import be.opt.vselect_uses;
+import be.opt.select_uses_fixture;
+
+fn selects() -> bool {
+    with ir::Own(ir::State {}) {
+        let f = ir::declare_func("over_limit", ir::sig([be::Ty.I64, be::Ty.I64], [be::Ty.I64]));
+        ir::begin_body(f);
+        let b = ir::create_block();
+        let c = ir::block_param(b, be::Ty.I64);
+        let v = ir::block_param(b, be::Ty.I64);
+        ir::switch_to(b);
+        var chosen = v;
+        for i in 0..257 {
+            chosen = ir::select(c, chosen, v);
+        }
+        ir::ret([chosen]);
+        ir::end_body();
+        var before = beopt::Snap {};
+        beopt::snap_take(f, before);
+        var meta = beopt::SelectMeta { owner: f, func: ir::Ir::funcs()[f], signature: ir::Ir::sigs()[ir::Ir::funcs()[f].sig] };
+        beopt::fold_select_meta_take(f, meta);
+        var claims: beopt::SelectUse[>..<] = [];
+        beopt::select_uses_func(f, before, meta, excl claims);
+        var backing = beopt::M2rBacking {};
+        beopt::m2r_backing_take(f, before, meta, backing);
+        // No old opcode or operand may change on all-or-no-change fallback.
+        return claims.len == 0 && !beopt::select_uses_candidate(f)
+            && beopt::su_unchanged(f, before, meta, backing, claims);
+    }
+}
+
+fn backing(mode: i64) -> bool {
+    with ir::Own(ir::State {}) {
+        let t = sutest::make(0);
+        if mode == 0 {
+            let first = ir::Ir::facts().len;
+            for i in 0..8193 {
+                ir::Ir::facts().push(ir::Fact {
+                    kind: ir::FactKind.Range,
+                    tier: ir::Tier.Proven,
+                    a: -100,
+                    b: 100,
+                    next: if i < 8192 {
+                        first + i + 1
+                    } else {
+                        -1
+                    }
+                });
+            }
+            ir::Ir::values()[t.a].facts = first;
+        } else if mode == 1 {
+            var ids: i64[>..] = [];
+            for i in 0..257 {
+                // sig() interns identical type sequences. Nine binary type
+                // positions create genuinely distinct, small signatures.
+                var types: be::Ty[>..] = [];
+                for bit in 0..9 {
+                    types.push(if ((i >> bit) & 1) != 0 {
+                        be::Ty.I64
+                    } else {
+                        be::Ty.I32
+                    });
+                }
+                let id = ir::sig(types, [be::Ty.I64]);
+                for old in ids {
+                    if old == id {
+                        return false;
+                    }
+                }
+                ids.push(id);
+                ir::Ir::sigrefs().push(id);
+                ir::Ir::funcs()[t.f].nsigrefs += 1;
+            }
+        } else {
+            var types: be::Ty[>..] = [];
+            types.resize(8193, be::Ty.I64);
+            ir::Ir::sigrefs().push(ir::sig(types, []));
+            ir::Ir::funcs()[t.f].nsigrefs += 1;
+        }
+        var before = beopt::Snap {};
+        beopt::snap_take(t.f, before);
+        var meta = beopt::SelectMeta { owner: t.f, func: ir::Ir::funcs()[t.f], signature: ir::Ir::sigs()[ir::Ir::funcs()[t.f].sig] };
+        beopt::fold_select_meta_take(t.f, meta);
+        if beopt::su_backing_allowed(before, meta) {
+            return false;
+        }
+        var stats = beopt::Stats {};
+        beopt::select_uses_run(t.f, stats);
+        if stats.invalid != 0 || stats.simplified != 0 || !beopt::fold_select_meta_check(t.f, before, meta) {
+            return false;
+        }
+        var now: i64[>..] = [];
+        for k in 0..before.recs.len {
+            if !beopt::ops_now(t.f, before, k, now) {
+                return false;
+            }
+            for j in 0..before.ostart[k + 1] - before.ostart[k] {
+                if now[j] != before.ops[before.ostart[k] + j] {
+                    return false;
+                }
+            }
+        }
+        return sutest::oracle(t, 0);
+    }
+}
+
+// One large argument run exhausts claims; a long guard chain exhausts the
+// shared dominance budget first. Both have real eligible uses before the cap.
+fn budget(mode: i64) -> bool {
+    with ir::Own(ir::State {}) {
+        var types: be::Ty[>..] = [];
+        types.resize(2050, be::Ty.I64);
+        let callee = ir::declare_func("external_many_args", ir::sig(types, [be::Ty.I64]));
+        let f = ir::declare_func("budget", ir::sig([be::Ty.I64, be::Ty.I64, be::Ty.I64], [be::Ty.I64]));
+        ir::begin_body(f);
+        let entry = ir::create_block();
+        let no = ir::create_block();
+        var chain: i64[>..] = [];
+        for i in 0..(if mode == 0 {
+            1
+        } else {
+            32
+        }) {
+            chain.push(ir::create_block());
+        }
+        let c = ir::block_param(entry, be::Ty.I64);
+        let a = ir::block_param(entry, be::Ty.I64);
+        let b = ir::block_param(entry, be::Ty.I64);
+        ir::switch_to(entry);
+        let selected = ir::select(c, a, b);
+        ir::brif(c, chain[0], [], no, []);
+        for i in 0..chain.len - 1 {
+            ir::switch_to(chain[i]);
+            ir::jump(chain[i + 1], []);
+        }
+        ir::switch_to(chain[chain.len - 1]);
+        var args: i64[>..] = [];
+        args.resize(2050, selected);
+        let use = ir::call(callee, args);
+        ir::ret([ir::at(ir::Ir::insts()[use].results, 0)]);
+        ir::switch_to(no);
+        ir::ret([selected]);
+        ir::end_body();
+        var why: u8[>..] = [];
+        if ir::verify(why) != 0 {
+            return false;
+        }
+        var before = beopt::Snap {};
+        beopt::snap_take(f, before);
+        var meta = beopt::SelectMeta { owner: f, func: ir::Ir::funcs()[f], signature: ir::Ir::sigs()[ir::Ir::funcs()[f].sig] };
+        beopt::fold_select_meta_take(f, meta);
+        if !beopt::su_bounds(before, meta) || !beopt::su_backing_allowed(before, meta) {
+            return false;
+        }
+        var dom = beopt::SelectDom {};
+        beopt::su_dom_take(f, before, meta, dom);
+        let k = beopt::hm_get(before.hkeys, before.hvals, use);
+        let g, chosen = beopt::su_find(before, meta, dom, k, selected - meta.func.vbase);
+        if g < 0 || chosen != a - meta.func.vbase || (mode == 1 && dom.steps * 2048 <= 65536) {
+            return false;
+        }
+        var claims: beopt::SelectUse[>..<] = [];
+        beopt::select_uses_func(f, before, meta, excl claims);
+        if claims.len != 0 {
+            return false;
+        }
+        var backing = beopt::M2rBacking {};
+        beopt::m2r_backing_take(f, before, meta, backing);
+        return beopt::su_unchanged(f, before, meta, backing, claims);
+    }
+}

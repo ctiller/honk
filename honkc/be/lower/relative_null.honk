@@ -1,0 +1,344 @@
+// Experimental direct-Dot consumer; no certificates cross IR rewrites.
+namespace lower;
+import core.core;
+import core.core_ast_nodes;
+import opt.relative_null;
+import demand.be_lower;
+import demand.be_ir;
+import be.types;
+import be.ir.ir;
+import be.ir.facts;
+import .state;
+import .types;
+import .place;
+import .rel;
+import .emit;
+import .expr;
+import .tyfacts;
+import .relative_null_adversarial;
+import .relative_pool;
+
+struct RelSite {
+    plan: semrel::Plan, func: i64, blk: i64, previous: i64,
+    slot_floor: i64, address: i64, storage: i64, pointer: i64,
+}
+fn rel_def(v: i64) -> i64 {
+    let f = ir::Ir::cursor().func;
+    if f < 0 || v < ir::Ir::funcs()[f].vbase || v >= ir::Ir::values().len {
+        return -1;
+    }
+    let d = ir::Ir::values()[v];
+    return if d.def == ir::Def.Result && d.at >= 0 && d.at < ir::Ir::insts().len {
+        d.at
+    } else {
+        -1
+    };
+}
+fn rel_const(v: i64, wanted: i64) -> bool {
+    let id = rel_def(v);
+    if id < 0 {
+        return false;
+    }
+    let x = ir::Ir::insts()[id];
+    return x.op == ir::Op.Iconst && x.ty == be::Ty.I64 && x.imm == wanted;
+}
+fn rel_slot(addr: i64) -> i64 {
+    let id = rel_def(addr);
+    if id < 0 {
+        return -1;
+    }
+    let x = ir::Ir::insts()[id];
+    return if x.op == ir::Op.StackAddr && x.imm == 0 {
+        x.ref
+    } else {
+        -1
+    };
+}
+fn rel_first(s: RelSite) -> i64 {
+    if s.previous < 0 {
+        return ir::Ir::blocks()[s.blk].first;
+    }
+    if s.previous >= ir::Ir::insts().len || ir::Ir::insts()[s.previous].blk != s.blk {
+        return -1;
+    }
+    return ir::Ir::insts()[s.previous].next;
+}
+// Only the original place/decode prefix: no calls, traps, arbitrary stores,
+// or instructions outside one bounded blk. Every write is a fresh slot.
+fn rel_prefix(s: RelSite) -> bool {
+    var i = rel_first(s);
+    var n = 0;
+    while i >= 0 && n < 128 {
+        n++;
+        let x = ir::Ir::insts()[i];
+        if x.blk != s.blk {
+            return false;
+        }
+        match x.op {
+            Iconst,
+            StackAddr,
+            DataAddr,
+            Load,
+            Iadd,
+            Isub,
+            Sextend,
+            Uextend,
+            Icmp,
+            Select => {},
+            Store => {
+                if x.args.n != 2 || x.size != 8 || x.imm != 0 || rel_slot(ir::at(x.args, 1)) < s.slot_floor {
+                    return false;
+                }
+            },
+            _ => {
+                return false;
+            },
+        }
+        if i == ir::Ir::blocks()[s.blk].last {
+            return true;
+        }
+        i = x.next;
+    }
+    return false;
+}
+// Follow only a fresh compiler slot's single exact store before this load.
+// Not a general alias-analysis/forwarding authority.
+fn rel_forward(v0: i64, s: RelSite) -> i64 {
+    var v = v0;
+    for depth in 0..8 {
+        let id = rel_def(v);
+        if id < 0 {
+            return v;
+        }
+        let x = ir::Ir::insts()[id];
+        if x.op != ir::Op.Load || x.ty != be::Ty.I64 || x.size != 8 || x.imm != 0 || x.args.n != 1 {
+            return v;
+        }
+        let slot = rel_slot(ir::at(x.args, 0));
+        if slot < s.slot_floor {
+            return v;
+        }
+        var i = rel_first(s);
+        var stored = -1;
+        var n = 0;
+        while i >= 0 && i != id && n < 128 {
+            n++;
+            let a = ir::Ir::insts()[i];
+            if a.op == ir::Op.Store && a.args.n == 2 && rel_slot(ir::at(a.args, 1)) == slot {
+                if stored >= 0 || a.size != 8 || a.imm != 0 {
+                    return -1;
+                }
+                stored = ir::at(a.args, 0);
+            }
+            i = a.next;
+        }
+        if i != id || stored < 0 {
+            return -1;
+        }
+        v = stored;
+    }
+    return -1;
+}
+
+// Independent IR binding of the exact checked Dot, source field address,
+// fixed-width load and exact self/pool origin. No raw CLIF may mint it.
+fn relative_null_binding(s: RelSite) -> i64, bool {
+    let p = s.plan;
+    if p.request.sid != Lw::sc().cur || !semrel::check(p) || s.storage != p.field_type
+        || s.func != ir::Ir::cursor().func || s.blk != ir::Ir::cursor().blk
+        || s.blk < 0 || s.blk >= ir::Ir::blocks().len || !rel_prefix(s) {
+        return -1, false;
+    }
+    if p.binder >= Lw::vaddr().len || p.binder >= Lw::vslot().len
+        || core::Core::vardefs()[p.binder].is_global || Lw::vaddr()[p.binder] >= 0 {
+        return -1, false;
+    }
+    let slot = Lw::vslot()[p.binder];
+    if slot < Lw::sc().vbase || slot >= s.slot_floor {
+        return -1, false;
+    }
+    var base = s.address;
+    if p.offset != 0 {
+        let ai = rel_def(base);
+        if ai < 0 {
+            return -1, false;
+        }
+        let a = ir::Ir::insts()[ai];
+        if a.op != ir::Op.Iadd || a.args.n != 2 || !rel_const(ir::at(a.args, 1), p.offset) {
+            return -1, false;
+        }
+        base = ir::at(a.args, 0);
+    }
+    if p.receiver_value {
+        if rel_slot(base) != slot || ir::Ir::slots()[slot].size < p.offset + p.width {
+            return -1, false;
+        }
+    } else {
+        let bi = rel_def(base);
+        if bi < 0 {
+            return -1, false;
+        }
+        let b = ir::Ir::insts()[bi];
+        if b.op != ir::Op.Load || b.ty != be::Ty.I64 || b.size != 8 || b.args.n != 1 || b.imm != 0
+            || rel_slot(ir::at(b.args, 0)) != slot {
+            return -1, false;
+        }
+    }
+    let vi = rel_def(s.pointer);
+    if vi < 0 {
+        return -1, false;
+    }
+    let v = ir::Ir::insts()[vi];
+    if v.op != ir::Op.Select || v.args.n != 3 || !rel_const(ir::at(v.args, 1), 0) {
+        return -1, false;
+    }
+    let ci = rel_def(ir::at(v.args, 0));
+    let pi = rel_def(ir::at(v.args, 2));
+    if ci < 0 || pi < 0 {
+        return -1, false;
+    }
+    let c = ir::Ir::insts()[ci];
+    let sum = ir::Ir::insts()[pi];
+    if c.op != ir::Op.Icmp || c.cc != ir::Cond.Eq || c.args.n != 2 || !rel_const(ir::at(c.args, 1), 0)
+        || sum.op != ir::Op.Iadd || sum.args.n != 2 || ir::at(sum.args, 1) != ir::at(c.args, 0)
+        || !relative_origin_binding(ir::at(sum.args, 0), s) {
+        return -1, false;
+    }
+    let off = ir::at(c.args, 0);
+    var raw = rel_forward(off, s);
+    let oi = rel_def(raw);
+    if oi < 0 {
+        return -1, false;
+    }
+    let o = ir::Ir::insts()[oi];
+    if p.width < 8 {
+        let extension = if p.pool >= 0 {
+            ir::Op.Uextend
+        } else {
+            ir::Op.Sextend
+        };
+        if o.op != extension || o.ty != be::Ty.I64 || o.args.n != 1 {
+            return -1, false;
+        }
+        raw = ir::at(o.args, 0);
+    }
+    let li = rel_def(raw);
+    if li < 0 {
+        return -1, false;
+    }
+    let l = ir::Ir::insts()[li];
+    if l.op != ir::Op.Load || l.size != p.width || be::ty_size(l.ty) != p.width || l.args.n != 1
+        || ir::at(l.args, 0) != s.address || l.imm != 0 || l.signed {
+        return -1, false;
+    }
+    return off, true;
+}
+
+fn relative_null_truth(n: i64) -> i64, bool {
+    let min = Lw::sc().relative_null_min;
+    if min > 2 || Lw::sc().relative_null_requests >= 256 {
+        return -1, false;
+    }
+    let p, proposed = semrel::derive(semrel::Request { sid: Lw::sc().cur, node: n });
+    if !proposed {
+        return -1, false;
+    }
+    Lw::sc().relative_null_requests += 1;
+    if ir::tier_rank(program_tier()) < min {
+        return -1, false;
+    }
+    if !semrel::check(p) {
+        return -1, false;
+    }
+    // The checker computes a separate prefix sum; verify agreement with the
+    // actual lower layout API before evaluating any source expression.
+    let actual_offset, actual_type = field_at(p.structure, p.field);
+    if actual_offset != p.offset || actual_type != p.field_type {
+        return -1, false;
+    }
+    let f = ir::Ir::cursor().func;
+    let b = ir::Ir::cursor().blk;
+    if f < 0 || b < 0 {
+        return -1, false;
+    }
+    let previous = ir::Ir::blocks()[b].last;
+    let floor = ir::Ir::slots().len;
+    // The original place is evaluated once, exactly where val(Dot) did so.
+    let address, storage = place_of(n);
+    if storage != p.field_type {
+        // No reevaluation: this path remains an ordinary scalar load.
+        return load_as(address, storage, core::Core::nodes()[n].expr_type), true;
+    }
+    let pointer = rel_load(address, storage);
+    let site = RelSite { plan: p, func: f, blk: b,
+        previous: previous, slot_floor: floor, address: address, storage: storage, pointer: pointer };
+    let off, valid = relative_null_binding(site);
+    if !valid {
+        return pointer, true;
+    }
+    if !relative_null_reject_corruptions(site) {
+        abort("relative-null candidate witness audit failed");
+    }
+    let raw_truth = icmp(ir::Cond.Ne, off, k64(0));
+    let decoded_truth = icmp(ir::Cond.Ne, pointer, k64(0));
+    let mismatch = icmp(ir::Cond.Ne, raw_truth, decoded_truth);
+    // §3.9's checked storage contract. Conditional zero equivalence only;
+    // NEVER claims that the unselected address sum is unconditionally nonzero.
+    let fact = ir::value_fact(mismatch, ir::FactKind.Range, program_tier(), 0, 0);
+    ir::Ir::facts()[fact].why = n;
+    // Without trusting the fact this is exactly decoded_truth for ALL bits.
+    // Ordinary fold's checked fact consumption may select raw_truth later.
+    here();
+    return ir::select(mismatch, decoded_truth, raw_truth), true;
+}
+
+// Ordinary Dot value path: capture the original evaluation/decode, with no
+// extra IR. Unsupported shape/tier exits before evaluating the expression.
+fn relative_null_value(n: i64) -> i64, bool {
+    let min = Lw::sc().relative_null_min;
+    if min > 2 || Lw::sc().relative_null_requests >= 256 {
+        return -1, false;
+    }
+    let p, proposed = semrel::derive(semrel::Request { sid: Lw::sc().cur, node: n });
+    if !proposed {
+        return -1, false;
+    }
+    Lw::sc().relative_null_requests += 1;
+    if ir::tier_rank(program_tier()) < min || !semrel::check(p) {
+        return -1, false;
+    }
+    let actual_offset, actual_type = field_at(p.structure, p.field);
+    if actual_offset != p.offset || actual_type != p.field_type {
+        return -1, false;
+    }
+    let f = ir::Ir::cursor().func;
+    let b = ir::Ir::cursor().blk;
+    if f < 0 || b < 0 {
+        return -1, false;
+    }
+    let previous = ir::Ir::blocks()[b].last;
+    let floor = ir::Ir::slots().len;
+    // Keep val(Dot)'s actual place_val, including its auto-deref behavior.
+    let address, storage = place_val(n);
+    if storage != p.field_type {
+        return load_as(address, storage, core::Core::nodes()[n].expr_type), true;
+    }
+    let pointer = rel_load(address, storage);
+    let site = RelSite { plan: p, func: f, blk: b, previous: previous,
+        slot_floor: floor, address: address, storage: storage, pointer: pointer };
+    let off, valid = relative_null_binding(site);
+    if !valid {
+        return pointer, true;
+    }
+    if !relative_null_reject_corruptions(site) {
+        abort("relative-null event witness audit failed");
+    }
+    let fr = ir::Ir::funcs()[f];
+    let event = ir::Ir::zero_eq().len;
+    ir::Ir::zero_eq().push(ir::ZeroEq { func: f, generation: fr.body_generation,
+        event: event, sid: p.request.sid, node: n,
+        field: p.field, width: p.width, field_offset: p.offset,
+        address: address - fr.vbase, pointer: pointer - fr.vbase, offset: off - fr.vbase,
+        pointer_def: rel_def(pointer), offset_def: rel_def(off), tier: program_tier() });
+    return pointer, true;
+}

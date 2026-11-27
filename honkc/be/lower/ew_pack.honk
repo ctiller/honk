@@ -1,0 +1,131 @@
+// Consume semantic lane proofs only after ordinary operand evaluation.
+namespace lower;
+import binary;
+import front.p0_float;
+import core.core;
+import core.list;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import opt.aggregate_pack_check;
+import opt.global_scalar_layout;
+import .state;
+import .types;
+import .emit;
+import .expr;
+import .ew;
+
+// Match the independent byte layout to every typed field, including the
+// scalar tail. Same-typed fixed objects coincide or are disjoint, as in
+// ew_in_place; loading a whole chunk before its store preserves aliases.
+fn ew_pack_layout(p: sepack::Plan, a: EwOp, b: EwOp) -> bool {
+    if !a.agg || !b.agg || seglobal::instance(a.t) != p.instance
+        || seglobal::instance(b.t) != p.instance || size_of(p.result_type) != p.bytes {
+        return false;
+    }
+    let fields, types = struct_fields(p.result_type);
+    if core::len(fields) != p.lanes || core::len(types) != p.lanes {
+        return false;
+    }
+    for i in 0..p.lanes {
+        if core::at(fields, i) != core::at(p.fields, i) || core::at(types, i) != p.lane_type
+            || field_off(fields, types, i) != i * p.lane_bytes {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Preserve immutable-global projection: assemble only independently checked
+// stored literals, using the same rounding and negative zero as val().
+fn ew_pack_constant(o: EwOp, p: sepack::Plan, off: i64, bytes: i64) -> i64 {
+    var image: u8[>..] = [];
+    let is32 = p.lane_bytes == 4;
+    for lane in 0..bytes / p.lane_bytes {
+        let lit = ew_global_literal(o, p.lane_type, off + lane * p.lane_bytes);
+        if lit < 0 {
+            return -1;
+        }
+        var bits: u64 = 0;
+        match core::Core::nodes()[lit].kind {
+            FltLit f => {
+                bits = if is32 {
+                    ::binary::bits_of_f32(::p0::flt_at_f32(f.val, f.attr) as f32)
+                } else {
+                    ::binary::bits_of_f64(f.val)
+                };
+            },
+            IntLit i => {
+                bits = if is32 {
+                    ::binary::bits_of_f32(i.val as! f32)
+                } else {
+                    ::binary::bits_of_f64(i.val as! f64)
+                };
+            },
+            _ => {
+                return -1;
+            },
+        }
+        for byte in 0..p.lane_bytes {
+            image.push((bits >> (byte * 8)) as! u8);
+        }
+    }
+    return bytes_addr(image, false);
+}
+fn ew_pack_operand(o: EwOp, p: sepack::Plan, ty: be::Ty, off: i64, bytes: i64) -> i64 {
+    let constant = ew_pack_constant(o, p, off, bytes);
+    let addr = if constant >= 0 {
+        constant
+    } else {
+        addr_off(load_slot(o.s, be::Ty.I64), off)
+    };
+    here();
+    return ir::load(ty, bytes, false, addr, 0);
+}
+fn ew_packed(n: i64, op: core::TType, lhs: i64, rhs: i64, t: i64, ds: i64, a: EwOp, b: EwOp, how: EwHow) -> bool {
+    if !lower::Lw::sc().sysv || how.neg {
+        return false;
+    }
+    for p in lower::Lw::aggregate_pack_plans() {
+        if !sepack::matches(p, lower::Lw::sc().cur, n, op, lhs, rhs, t) || !ew_pack_layout(p, a, b) {
+            continue;
+        }
+        let ty = if p.lane_bytes == 4 {
+            be::Ty.F32x4
+        } else {
+            be::Ty.F64x2
+        };
+        let opcode = if op == core::TType.Plus {
+            ir::Op.Fadd
+        } else if op == core::TType.Minus {
+            ir::Op.Fsub
+        } else {
+            ir::Op.Fmul
+        };
+        var off: i64 = 0;
+        while p.bytes - off >= 8 {
+            let bytes = if p.bytes - off >= 16 {
+                16
+            } else {
+                8
+            };
+            // A single f64 lane gains nothing from a partial vector.
+            if bytes == 8 && p.lane_bytes == 8 {
+                break;
+            }
+            let x = ew_pack_operand(a, p, ty, off, bytes);
+            let y = ew_pack_operand(b, p, ty, off, bytes);
+            let v = bin(opcode, x, y);
+            let dest = addr_off(load_slot(ds, be::Ty.I64), off);
+            here();
+            ir::store(bytes, v, dest, 0);
+            off += bytes;
+        }
+        while off < p.bytes {
+            ew_leaves(p.lane_type, ds, off, a, b, how);
+            off += p.lane_bytes;
+        }
+        return true;
+    }
+    return false;
+}

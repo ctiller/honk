@@ -1,0 +1,179 @@
+// The production inliner and validator: accept real expansions, then reject
+// independent mutations of old caller metadata/results, copied instructions
+// and the witness. Interpreter before/after oracles live in opt/test.honk
+// and ir/inline_pipeline_test.honk.
+import os;
+import honkc from "../..";
+import honkc.be.ir.ir;
+import honkc.be.ir.parse;
+import honkc.be.ir.print;
+import honkc.be.ir.verify;
+import honkc.be.opt.inline;
+import honkc.be.opt.vinline;
+import honkc.be.opt.vsnap;
+
+enum Outcome { Failed, Skipped, Passed }
+
+fn rejected(f: i64, before: beopt::Snap&, wit: const i64[:]) -> Outcome / { ir::Ir } {
+    return if beopt::inline_check(f, before, wit) > 0 {
+        Outcome.Passed
+    } else {
+        Outcome.Failed
+    };
+}
+
+// 0 accepts real expansions; 1..8 must each perform a forgery and reject it.
+// Unavailable mutations are explicit skips, never counted as passing checks.
+fn one(src: const u8[:], f: i64, mode: i64) -> Outcome {
+    with ir::Own(ir::State {}) {
+        var err: u8[>..] = [];
+        if !ir::parse(src, err) || ir::verify(err) != 0 {
+            print(f"input rejected: {err}");
+            return Outcome.Failed;
+        }
+        var before = beopt::Snap {};
+        beopt::snap_take(f, before);
+        var stats = beopt::Stats {};
+        var wit: i64[>..<] = [];
+        beopt::inline_func(f, beopt::Config {}, stats, wit);
+        if beopt::inline_check(f, before, wit) != 0 || ir::verify(err) != 0 {
+            print(f"real expansion rejected: {err}");
+            return Outcome.Failed;
+        }
+        if wit.len == 0 {
+            return Outcome.Skipped;
+        }
+        if mode == 0 {
+            return Outcome.Passed;
+        }
+        if mode == 5 {
+            wit.push(wit[2]);
+            wit.push(wit[3]);
+            return rejected(f, before, wit);
+        }
+        if mode == 7 {
+            wit.push(wit[2]);
+            return rejected(f, before, wit);
+        }
+        for q in 0..before.insts.len {
+            let i = before.insts[q];
+            var removed = false;
+            for k in 1..wit.len / 2 {
+                if wit[2 * k] == i {
+                    removed = true;
+                }
+            }
+            if removed {
+                continue;
+            }
+            if mode == 1 {
+                ir::Ir::insts()[i].cc = if ir::Ir::insts()[i].cc == ir::Cond.Eq {
+                    ir::Cond.Ne
+                } else {
+                    ir::Cond.Eq
+                };
+            } else if mode == 2 {
+                ir::Ir::insts()[i].signed = !ir::Ir::insts()[i].signed;
+            } else if mode == 3 || mode == 8 {
+                let rs = ir::Ir::insts()[i].results;
+                if rs.n == 0 {
+                    continue;
+                }
+                if mode == 3 {
+                    ir::Ir::lists()[rs.first]++;
+                } else {
+                    ir::Ir::insts()[i].results.first = ir::Ir::lists().len;
+                }
+            } else if mode == 4 {
+                ir::Ir::insts()[i].facts = if ir::Ir::insts()[i].facts < 0 {
+                    0
+                } else {
+                    -1
+                };
+            } else {
+                continue;
+            }
+            return rejected(f, before, wit);
+        }
+        if mode == 6 {
+            let fr = ir::Ir::funcs()[f];
+            for k in 0..fr.layout.n {
+                var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+                while i >= 0 {
+                    if beopt::hm_get(before.hkeys, before.hvals, i) < 0 && ir::Ir::insts()[i].op != ir::Op.Jump {
+                        ir::Ir::insts()[i].imm = if ir::Ir::insts()[i].imm == 0 {
+                            1
+                        } else {
+                            0
+                        };
+                        return rejected(f, before, wit);
+                    }
+                    i = ir::Ir::insts()[i].next;
+                }
+            }
+        }
+        return Outcome.Skipped;
+    }
+}
+
+program main(args: const u8[:][:]) -> i64 / { Os, Foreign } {
+    if args.len < 2 {
+        print("usage: inline_validate_test <fixture> ...");
+        return 1;
+    }
+    var checks = 0;
+    var skipped = 0;
+    var bad = 0;
+    var performed: i64[>..] = [];
+    performed.resize(9, 0);
+    for path in args[1..] {
+        var src: u8[>..] = [];
+        match Fs::read_file(path) {
+            Ok v => src.append(v.value),
+            Err e => {
+                print(f"cannot read {path}");
+                return 1;
+            },
+        }
+        var nfuncs = 0;
+        with ir::Own(ir::State {}) {
+            var err: u8[>..] = [];
+            if !ir::parse(src, err) || ir::verify(err) != 0 {
+                print(f"input rejected: {err}");
+                return 1;
+            }
+            nfuncs = ir::Ir::funcs().len;
+        }
+        for f in 0..nfuncs {
+            for mode in 0..performed.len {
+                match one(src, f, mode) {
+                    Passed => {
+                        checks++;
+                        performed[mode]++;
+                    },
+                    Skipped => {
+                        skipped++;
+                    },
+                    Failed => {
+                        checks++;
+                        print(f"FAILED {path} function {f} mutation {mode}");
+                        bad++;
+                    },
+                }
+            }
+        }
+    }
+    for mode in 0..performed.len {
+        print(f"validation mode {mode}: {performed[mode]} applicable checks passed");
+        if performed[mode] == 0 {
+            print(f"FAILED: validation mode {mode} had no passing applicable check");
+            bad++;
+        }
+    }
+    print(f"production inline validation: {checks} checks, {skipped} skipped, {bad} failed");
+    return if bad > 0 {
+        1
+    } else {
+        0
+    };
+}

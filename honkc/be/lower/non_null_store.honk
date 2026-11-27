@@ -1,0 +1,316 @@
+// Checked non-null source read, bound before any optimizer transformation.
+namespace lower;
+import core.core;
+import core.core_ast_nodes;
+import opt.non_null_reference;
+import demand.be_lower;
+import demand.be_ir;
+import be.types;
+import be.ir.ir;
+import be.ir.facts;
+import .state;
+import .emit;
+import .tyfacts;
+import .non_null_store_adversarial;
+
+struct NonnullStoreSite {
+    active: bool = false, plan: semnonnull::Plan = semnonnull::Plan {},
+    func: i64 = -1, generation: i64 = -1, blk: i64 = -1, previous: i64 = -1,
+    slot_floor: i64 = -1, source_slot: i64 = -1,
+}
+fn nonnull_store_begin(node: i64, storage: i64) -> NonnullStoreSite {
+    var site = NonnullStoreSite {};
+    let min = Lw::sc().relative_null_min;
+    if min > 2 || ir::tier_rank(program_tier()) < min || Lw::sc().nonnull_store_requests >= 64 {
+        return site;
+    }
+    let p, proposed = semnonnull::propose(semnonnull::Request { sid: Lw::sc().cur, node: node });
+    if !proposed {
+        return site;
+    }
+    Lw::sc().nonnull_store_requests += 1;
+    if p.storage_type != storage || !semnonnull::check(p) || p.binder >= Lw::vslot().len || p.binder >= Lw::vaddr().len {
+        return site;
+    }
+    let slot = Lw::vslot()[p.binder];
+    if Lw::vaddr()[p.binder] >= Lw::sc().vbase || slot < Lw::sc().vbase || slot >= ir::Ir::slots().len {
+        return site;
+    }
+    let f = ir::Ir::cursor().func;
+    let b = ir::Ir::cursor().blk;
+    if f < 0 || b < 0 {
+        return site;
+    }
+    return NonnullStoreSite { active: true, plan: p, func: f,
+        generation: ir::Ir::funcs()[f].body_generation, blk: b,
+        previous: ir::Ir::blocks()[b].last, slot_floor: ir::Ir::slots().len, source_slot: slot };
+}
+// During begin_body/end_body the counts have not yet been synchronized.
+// The exclusive open cursor owns the suffix starting at each function base;
+// never treat the stale completed-body counts as current ownership.
+fn ns_run(r: ir::Run, limit: i64) -> bool {
+    return r.first >= 0 && r.n >= 0 && r.first <= limit && r.n <= limit - r.first;
+}
+fn ns_def(s: NonnullStoreSite, v: i64) -> i64 {
+    if s.func < 0 || s.func >= ir::Ir::funcs().len || ir::Ir::cursor().func != s.func {
+        return -1;
+    }
+    let f = ir::Ir::funcs()[s.func];
+    if v < f.vbase || v >= ir::Ir::values().len {
+        return -1;
+    }
+    let value = ir::Ir::values()[v];
+    if value.def != ir::Def.Result || value.at < 0 || value.at >= ir::Ir::insts().len {
+        return -1;
+    }
+    let x = ir::Ir::insts()[value.at];
+    if x.blk < f.bbase || x.blk >= ir::Ir::blocks().len || !ns_run(x.results, ir::Ir::lists().len)
+        || x.results.n != 1 || value.idx != 0 || ir::at(x.results, 0) != v
+        || !ns_run(x.args, ir::Ir::lists().len) || x.calls.n != 0 {
+        return -1;
+    }
+    return value.at;
+}
+fn ns_value(s: NonnullStoreSite, v: i64) -> bool {
+    if s.func < 0 || s.func >= ir::Ir::funcs().len || ir::Ir::cursor().func != s.func {
+        return false;
+    }
+    let f = ir::Ir::funcs()[s.func];
+    if v < f.vbase || v >= ir::Ir::values().len {
+        return false;
+    }
+    let x = ir::Ir::values()[v];
+    if x.ty != be::Ty.I64 {
+        return false;
+    }
+    if x.def == ir::Def.Result {
+        return ns_def(s, v) >= 0;
+    }
+    if x.def != ir::Def.Param || x.at < f.bbase || x.at >= ir::Ir::blocks().len {
+        return false;
+    }
+    let params = ir::Ir::blocks()[x.at].params;
+    return ns_run(params, ir::Ir::lists().len) && x.idx >= 0 && x.idx < params.n && ir::at(params, x.idx) == v;
+}
+fn ns_const(s: NonnullStoreSite, v: i64, wanted: i64) -> bool {
+    let id = ns_def(s, v);
+    if id < 0 {
+        return false;
+    }
+    let x = ir::Ir::insts()[id];
+    return x.op == ir::Op.Iconst && x.ty == be::Ty.I64 && x.imm == wanted && x.args.n == 0;
+}
+fn ns_slot(s: NonnullStoreSite, v: i64) -> i64 {
+    let id = ns_def(s, v);
+    if id < 0 {
+        return -1;
+    }
+    let x = ir::Ir::insts()[id];
+    let f = ir::Ir::funcs()[s.func];
+    return if x.op == ir::Op.StackAddr && x.ty == be::Ty.I64 && x.imm == 0 && x.args.n == 0
+        && x.ref >= f.sbase && x.ref < ir::Ir::slots().len {
+        x.ref
+    } else {
+        -1
+    };
+}
+fn ns_first(s: NonnullStoreSite) -> i64 {
+    if s.previous < 0 {
+        return ir::Ir::blocks()[s.blk].first;
+    }
+    if s.previous >= ir::Ir::insts().len || ir::Ir::insts()[s.previous].blk != s.blk {
+        return -1;
+    }
+    return ir::Ir::insts()[s.previous].next;
+}
+fn ns_prefix(s: NonnullStoreSite) -> bool {
+    var i = ns_first(s);
+    for step in 0..128 {
+        if i < 0 || i >= ir::Ir::insts().len {
+            return false;
+        }
+        let x = ir::Ir::insts()[i];
+        if x.blk != s.blk || !ns_run(x.args, ir::Ir::lists().len) || !ns_run(x.results, ir::Ir::lists().len) || x.calls.n != 0 {
+            return false;
+        }
+        match x.op {
+            Iconst,
+            StackAddr,
+            Load,
+            Iadd,
+            Isub,
+            Icmp,
+            Select => {},
+            Store => {
+                if x.args.n != 2 || x.size != 8 || x.imm != 0 || ns_slot(s, ir::at(x.args, 1)) < s.slot_floor {
+                    return false;
+                }
+            },
+            _ => {
+                return false;
+            },
+        }
+        if i == ir::Ir::blocks()[s.blk].last {
+            return true;
+        }
+        i = x.next;
+    }
+    return false;
+}
+// Index only within the independently bounded current prefix. In particular,
+// a valid old source-slot load elsewhere in this function is insufficient.
+fn ns_order(s: NonnullStoreSite, wanted: i64) -> i64 {
+    var i = ns_first(s);
+    for step in 0..128 {
+        if i < 0 || i >= ir::Ir::insts().len {
+            return -1;
+        }
+        if i == wanted {
+            return step;
+        }
+        if i == ir::Ir::blocks()[s.blk].last {
+            return -1;
+        }
+        i = ir::Ir::insts()[i].next;
+    }
+    return -1;
+}
+fn ns_before(s: NonnullStoreSite, value: i64, use: i64) -> bool {
+    let a = ns_order(s, ns_def(s, value));
+    let b = ns_order(s, use);
+    return ns_value(s, value) && a >= 0 && b >= 0 && a < b;
+}
+// Only fresh single-store temporaries within this same checked prefix.
+fn ns_forward(s: NonnullStoreSite, value: i64) -> i64 {
+    var v = value;
+    for depth in 0..8 {
+        if !ns_value(s, v) {
+            return -1;
+        }
+        let id = ns_def(s, v);
+        if id < 0 {
+            return v;
+        }
+        let x = ir::Ir::insts()[id];
+        if x.op != ir::Op.Load || x.ty != be::Ty.I64 || x.size != 8 || x.imm != 0 || x.args.n != 1 {
+            return v;
+        }
+        let slot = ns_slot(s, ir::at(x.args, 0));
+        if slot < s.slot_floor {
+            return v;
+        }
+        if ns_order(s, id) < 0 || !ns_before(s, ir::at(x.args, 0), id) {
+            return -1;
+        }
+        var i = ns_first(s);
+        var stored = -1;
+        var reached = false;
+        for step in 0..128 {
+            if i == id {
+                reached = true;
+                break;
+            }
+            if i < 0 || i >= ir::Ir::insts().len {
+                return -1;
+            }
+            let a = ir::Ir::insts()[i];
+            if a.op == ir::Op.Store && a.args.n == 2 && ns_slot(s, ir::at(a.args, 1)) == slot {
+                if stored >= 0 || a.size != 8 || a.imm != 0 {
+                    return -1;
+                }
+                stored = ir::at(a.args, 0);
+                if !ns_value(s, stored) {
+                    return -1;
+                }
+                let definition = ns_order(s, ns_def(s, stored));
+                // The original field address can predate this prefix. Fresh
+                // values, however, must already exist at their exact store.
+                if definition >= 0 && definition >= ns_order(s, i) {
+                    return -1;
+                }
+            }
+            i = a.next;
+        }
+        if !reached || stored < 0 {
+            return -1;
+        }
+        v = stored;
+    }
+    return -1;
+}
+fn ns_source(s: NonnullStoreSite, pointer: i64) -> bool {
+    let id = ns_def(s, pointer);
+    if id < 0 {
+        return false;
+    }
+    let x = ir::Ir::insts()[id];
+    return ns_value(s, pointer) && ns_order(s, id) >= 0 && x.op == ir::Op.Load && x.ty == be::Ty.I64
+        && x.size == 8 && x.imm == 0 && x.args.n == 1
+        && ns_before(s, ir::at(x.args, 0), id) && ns_slot(s, ir::at(x.args, 0)) == s.source_slot;
+}
+// Recheck current layout inputs independently; site.source_slot is a claim.
+fn nonnull_store_binding(s: NonnullStoreSite, storage: i64, address: i64,
+    pointer: i64, selected: i64) -> bool {
+    if !s.active || !semnonnull::check(s.plan) || s.plan.request.sid != Lw::sc().cur
+        || s.plan.storage_type != storage || s.func < 0 || s.func >= ir::Ir::funcs().len
+        || ir::Ir::cursor().func != s.func || ir::Ir::cursor().blk != s.blk
+        || ir::Ir::funcs()[s.func].body_generation != s.generation {
+        return false;
+    }
+    let binder = s.plan.binder;
+    if binder < 0 || binder >= Lw::vslot().len || binder >= Lw::vaddr().len
+        || Lw::vslot()[binder] != s.source_slot || Lw::vaddr()[binder] >= Lw::sc().vbase
+        || s.source_slot < Lw::sc().vbase || s.source_slot >= s.slot_floor
+        || s.slot_floor > ir::Ir::slots().len || s.source_slot >= ir::Ir::slots().len
+        || ir::Ir::slots()[s.source_slot].size != 8 || ir::Ir::slots()[s.source_slot].align != 8
+        || !ns_prefix(s) || !ns_source(s, pointer) {
+        return false;
+    }
+    let id = ns_def(s, selected);
+    if id < 0 || id != ir::Ir::blocks()[s.blk].last {
+        return false;
+    }
+    let value = ir::Ir::insts()[id];
+    if !ns_value(s, selected) || value.op != ir::Op.Select || value.ty != be::Ty.I64 || value.args.n != 3
+        || !ns_const(s, ir::at(value.args, 1), 0) || !ns_before(s, ir::at(value.args, 1), id) {
+        return false;
+    }
+    let ci = ns_def(s, ir::at(value.args, 0));
+    let oi = ns_def(s, ir::at(value.args, 2));
+    if ci < 0 || oi < 0 {
+        return false;
+    }
+    let condition = ir::Ir::insts()[ci];
+    let offset = ir::Ir::insts()[oi];
+    if condition.op != ir::Op.Icmp || condition.ty != be::Ty.I8 || condition.cc != ir::Cond.Eq || condition.args.n != 2
+        || ir::Ir::values()[ir::at(value.args, 0)].ty != be::Ty.I8
+        || !ns_const(s, ir::at(condition.args, 1), 0) || offset.op != ir::Op.Isub || offset.ty != be::Ty.I64 || offset.args.n != 2
+        || !ns_before(s, pointer, ci) || !ns_before(s, pointer, oi) || !ns_before(s, address, oi)
+        || !ns_before(s, ir::at(condition.args, 0), ci) || !ns_before(s, ir::at(condition.args, 1), ci)
+        || !ns_before(s, ir::at(offset.args, 0), oi) || !ns_before(s, ir::at(offset.args, 1), oi)
+        || !ns_before(s, ir::at(value.args, 2), id) || ns_order(s, ci) < 0 || ns_order(s, ci) >= ns_order(s, id) {
+        return false;
+    }
+    let checked_pointer = ns_forward(s, ir::at(condition.args, 0));
+    let sub_pointer = ns_forward(s, ir::at(offset.args, 0));
+    let origin = ns_forward(s, ir::at(offset.args, 1));
+    let actual_address = ns_forward(s, address);
+    return checked_pointer >= 0 && sub_pointer >= 0 && origin >= 0 && actual_address >= 0
+        && checked_pointer == pointer && sub_pointer == pointer && origin == actual_address;
+}
+fn nonnull_store_admit(s: NonnullStoreSite, storage: i64, address: i64,
+    pointer: i64, selected: i64) {
+    if !nonnull_store_binding(s, storage, address, pointer, selected) {
+        return;
+    }
+    // Explicit internal test mode only; ordinary compilations never mutate IR
+    // to exercise adversarial cases. It cannot bypass either checker.
+    if Lw::sc().nonnull_store_audit {
+        if !nonnull_store_audit(s, storage, address, pointer, selected) {
+            abort("non-null store witness audit failed");
+        }
+    }
+    let predicate = ir::at(ir::Ir::insts()[ns_def(s, selected)].args, 0);
+    let fact = ir::value_fact(predicate, ir::FactKind.Range, program_tier(), 0, 0);
+    ir::Ir::facts()[fact].why = s.plan.request.node;
+}

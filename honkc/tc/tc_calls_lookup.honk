@@ -1,0 +1,295 @@
+// Calls: which functions a call names, local functions, parameter defaults
+// (honk0 typecheck/calls_resolve.rs).
+namespace tc;
+import core.core;
+import core.core_function_surface;
+import demand.core;
+import .tc;
+import demand.tc;
+import core.sym;
+import core.list;
+import core.builtins;
+import front.clone;
+import .tc_state;
+import .tc_diag_subst;
+import .tc_method_defaults;
+import .tc_method_dispatch;
+
+import .tc_calls_resolve;
+
+// Adds o to the OuterFns found so far (runs of four ids on Tc scratch from
+// fbase: sf, env, scopeserial, order) unless one of the same parameter
+// types is there.
+fn add_outer_fn(fbase: i64, o: OuterFn) {
+    var k = fbase;
+    while k < tc::Tc::scratch().len {
+        let fsf = tc::Tc::scratch()[k];
+        k += 4;
+        let pa = core::Core::functions()[fsf].params;
+        let pb = core::Core::functions()[o.sf].params;
+        if core::len(pa) != core::len(pb) {
+            continue;
+        }
+        var same = true;
+        for i in 0..core::len(pa) {
+            let ta = core::Core::params()[core::at(pa, i)].ty;
+            let tb = core::Core::params()[core::at(pb, i)].ty;
+            same = if ta >= 0 && tb >= 0 {
+                type_eq(ta, tb)
+            } else {
+                ta < 0 && tb < 0
+            };
+            if !same {
+                break;
+            }
+        }
+        if same {
+            return;
+        }
+    }
+    tc::Tc::scratch().push(o.sf);
+    tc::Tc::scratch().push(o.env);
+    tc::Tc::scratch().push(o.scopeserial);
+    tc::Tc::scratch().push(o.order);
+}
+
+fn bare_op_candidates(callee: i64, candidates: core::List) -> core::List, core::List {
+    let cap = core::Core::nodes()[callee].cap_type;
+    var required = core::empty();
+    if cap >= 0 {
+        var args = core::empty();
+        match core::Core::types()[cap].kind {
+            Generic t => {
+                args = t.args;
+            },
+            Unresolved t => {
+                args = t.args;
+            },
+            _ => {},
+        }
+        let mark = core::Core::scratch().len;
+        for i in 0..core::len(args) {
+            let t = subst(core::at(args, i));
+            core::Core::scratch().push(t);
+        }
+        required = core::close(mark);
+    }
+    var seen: core::List[>..] = [];
+    var out: i64[>..] = [];
+    var envs: i64[>..] = [];
+    var unbounded = -1;
+    var unbounded_args = core::empty();
+    for i in 0..core::len(candidates) {
+        let candidate = core::at(candidates, i);
+        var e: i64 = -1;
+        let fs = method_default_op_fns(candidate, e);
+        if core::len(fs) == 0 {
+            continue;
+        }
+        let args0 = core::capability_op_args(candidate);
+        let mark = core::Core::scratch().len;
+        for j in 0..core::len(args0) {
+            let t = subst_env(core::at(args0, j), e);
+            core::Core::scratch().push(t);
+        }
+        let args = core::close(mark);
+        if cap >= 0 && !type_args_eq(required, args) {
+            continue;
+        }
+        var shadowed = false;
+        for prior in seen {
+            if type_args_eq(prior, args) {
+                shadowed = true;
+            }
+        }
+        if shadowed {
+            continue;
+        }
+        if !row_admits(core::at(fs, 0), core::capability_op_effect(candidate), args) {
+            if unbounded < 0 {
+                unbounded = core::capability_op_effect(candidate);
+                unbounded_args = args;
+            }
+            continue;
+        }
+        seen.push(args);
+        for k in 0..core::len(fs) {
+            out.push(core::at(fs, k));
+            envs.push(e);
+        }
+    }
+    if out.len == 0 && unbounded >= 0 {
+        unbounded_instantiation(callee, unbounded, unbounded_args, cap >= 0);
+    }
+    if out.len == 0 && cap >= 0 {
+        error(callee, "no matching capability instantiation in scope");
+    }
+    let mark = core::Core::scratch().len;
+    for f in out {
+        core::Core::scratch().push(f);
+    }
+    let fs = core::close(mark);
+    let emark = core::Core::scratch().len;
+    for e in envs {
+        core::Core::scratch().push(e);
+    }
+    return fs, core::close(emark);
+}
+
+// The local functions named `name` visible from the current frame: those
+// of one scope serial, ordered by declaration; env is set to their
+// environment.
+fn lookup_local_fns(name: i64, env: i64&) -> core::List {
+    let has_ds = tc::has_declsite_fn_name(name);
+    var e = tc::sym_nested_head(name);
+    if !has_ds && e < 0 {
+        return core::empty();
+    }
+    let fbase = tc::Tc::scratch().len;
+    let top = tc::Tc::frames().len - 1;
+    var local = false;
+    let scopebase = tc::Tc::frames()[top].scopebase;
+    while e >= 0 {
+        let adj = tc::Tc::sym_adj()[e];
+        let packed = adj.val;
+        let i = packed >> 24;
+        let sf = packed & 0xFFFFFF;
+        if i >= 0 && i < tc::Tc::localfns().len && tc::Tc::localfns()[i].b == sf {
+            let lf = tc::Tc::localfns()[i];
+            if lf.a >= scopebase {
+                env = tc::Tc::frames()[top].lexspec;
+                local = true;
+                var je = e;
+                while je >= 0 {
+                    let jadj = tc::Tc::sym_adj()[je];
+                    let jpacked = jadj.val;
+                    let j = jpacked >> 24;
+                    let jsf = jpacked & 0xFFFFFF;
+                    if j >= 0 && j < tc::Tc::localfns().len && tc::Tc::localfns()[j].b == jsf {
+                        let lj = tc::Tc::localfns()[j];
+                        if lj.a < lf.a {
+                            break;
+                        }
+                        if lj.a == lf.a {
+                            add_outer_fn(fbase, OuterFn { sf: jsf, env: env, scopeserial: 0, order: j });
+                        }
+                    }
+                    je = jadj.next;
+                }
+            }
+            break;
+        }
+        e = adj.next;
+    }
+    if !local {
+        var serial = 0;
+        var first = true;
+        var target_env: i64 = -1;
+        var fi = top;
+        loop {
+            let decl_idx = tc::Tc::frames()[fi].decl;
+            if decl_idx >= 0 {
+                if tc::has_declsite_fn_name(name) {
+                    var ds = decl_idx;
+                    while ds >= 0 {
+                        let fns = tc::Tc::declsites()[ds].fns;
+                        var k = tc::site_fn_from(fns, name);
+                        while k < core::len(fns) {
+                            let o = tc::Tc::outerfns()[fns.first + k];
+                            k++;
+                            if core::Core::functions()[o.sf].name != name {
+                                break;
+                            }
+                            var take = true;
+                            if first {
+                                serial = o.scopeserial;
+                                target_env = o.env;
+                                first = false;
+                            } else if o.scopeserial != serial {
+                                take = false;
+                            }
+                            if take {
+                                add_outer_fn(fbase, o);
+                            }
+                        }
+                        if !first {
+                            break;
+                        }
+                        ds = tc::Tc::declsites()[ds].parent;
+                    }
+                }
+                break;
+            }
+            let p = tc::Tc::frames()[fi].lexframe;
+            if p < 0 || tc::sym_nested_head(name) < 0 {
+                break;
+            }
+            let sb = tc::Tc::frames()[p].scopebase;
+            let se_scope = tc::Tc::frames()[p + 1].scopebase;
+            let p_env = tc::Tc::frames()[p].lexspec;
+            var ne = tc::sym_nested_head(name);
+            while ne >= 0 {
+                let adj = tc::Tc::sym_adj()[ne];
+                let packed = adj.val;
+                let i = packed >> 24;
+                let sf = packed & 0xFFFFFF;
+                if i >= 0 && i < tc::Tc::localfns().len && tc::Tc::localfns()[i].b == sf {
+                    let lf = tc::Tc::localfns()[i];
+                    if lf.a >= sb && lf.a < se_scope {
+                        let o = OuterFn { sf: sf, env: p_env, scopeserial: tc::Tc::scopes()[lf.a].serial, order: i };
+                        var take = true;
+                        if first {
+                            serial = o.scopeserial;
+                            target_env = o.env;
+                            first = false;
+                        } else if o.scopeserial != serial {
+                            take = false;
+                        }
+                        if take {
+                            add_outer_fn(fbase, o);
+                        }
+                    }
+                }
+                ne = adj.next;
+            }
+            fi = p;
+        }
+        if !first {
+            env = target_env;
+        }
+    }
+    // Sorted by order (a stable insertion sort of the runs of four).
+    let end = tc::Tc::scratch().len;
+    var a = fbase + 4;
+    while a < end {
+        var b = a;
+        while b > fbase && tc::Tc::scratch()[b - 4 + 3] > tc::Tc::scratch()[b + 3] {
+            for k in 0..4 {
+                let t = tc::Tc::scratch()[b - 4 + k];
+                tc::Tc::scratch()[b - 4 + k] = tc::Tc::scratch()[b + k];
+                tc::Tc::scratch()[b + k] = t;
+            }
+            b -= 4;
+        }
+        a += 4;
+    }
+    let mark = core::Core::scratch().len;
+    var k = fbase;
+    while k < end {
+        core::Core::scratch().push(tc::Tc::scratch()[k]);
+        k += 4;
+    }
+    tc::Tc::trim_scratch(fbase);
+    return core::close(mark);
+}
+
+// The function value binding of the local functions fns.
+fn local_fn_value(fns: core::List, env: i64) -> core::FnValBind {
+    var fb = core::fnvalbind_default();
+    if core::len(fns) > 1 {
+        fb.set = fns;
+    }
+    fb.named = core::at(fns, 0);
+    fb.env = env;
+    return fb;
+}

@@ -1,0 +1,325 @@
+// External candidate component: real producer/checker and handwritten
+// interpreter oracles. Every forgery starts with one accepted real rewrite.
+import os;
+import honkc from "../..";
+import honkc.be.types;
+import honkc.be.ir.ir;
+import honkc.be.ir.build;
+import honkc.be.ir.facts;
+import honkc.be.ir.print;
+import honkc.be.ir.verify;
+import honkc.be.ir.interp;
+import honkc.be.opt.fold;
+import honkc.be.opt.fold_select;
+import honkc.be.opt.vsnap;
+
+struct Fixture {
+    f: i64, condition: i64, yes: i64, no: i64, result: i64,
+    fact: i64, other_fact: i64, unrelated: i64, ret: i64, slot: i64,
+}
+
+// style: literal, Range, URange, Sorry, interval, Known, absent,
+// facts-disabled Range, facts-disabled literal, admitted Fuzz, unadmitted Fuzz.
+fn make(value: i64, style: i64, ct: be::Ty, floating: bool, trapping: bool) -> Fixture / { ir::Ir } {
+    let ty = if floating {
+        be::Ty.F64
+    } else {
+        be::Ty.I64
+    };
+    let f = ir::declare_func("f", ir::sig([ct], [ty]));
+    ir::begin_body(f);
+    let b = ir::create_block();
+    let input = ir::block_param(b, ct);
+    ir::switch_to(b);
+    let condition = if style == 0 || style == 8 {
+        ir::iconst(ct, value)
+    } else {
+        input
+    };
+    var fact = -1;
+    if style == 1 || style == 2 || style == 3 || style == 4 || style == 7 || style == 9 || style == 10 {
+        fact = ir::value_fact(condition, if style == 2 {
+            ir::FactKind.URange
+        } else {
+            ir::FactKind.Range
+        },
+            if style == 3 {
+                ir::Tier.Sorry
+            } else if style == 9 || style == 10 {
+                ir::Tier.Fuzz
+            } else {
+                ir::Tier.Proven
+            }, value, if style == 4 {
+                value + 1
+            } else {
+                value
+            });
+    } else if style == 5 {
+        fact = ir::value_fact(condition, ir::FactKind.Known, ir::Tier.Proven, 0, 0);
+    }
+    // The float true arm deliberately carries a NaN payload: this is a copy,
+    // never a floating-point conversion or arithmetic identity.
+    let literal_yes = if floating {
+        ir::f64const(0x7ff8000000000041)
+    } else {
+        ir::iconst(ty, 41)
+    };
+    let storage = ir::stack_slot(8, 8);
+    let address = ir::stack_addr(storage, 0);
+    ir::store(8, literal_yes, address, 0);
+    let yes = ir::load(ty, 8, false, address, 0);
+    ir::sig_ref(ir::Ir::funcs()[f].sig);
+    var no = if floating {
+        ir::f64const(0x8000000000000000)
+    } else {
+        ir::iconst(ty, -9)
+    };
+    let spare = if floating {
+        ir::iconst(be::Ty.I64, 41)
+    } else {
+        yes
+    };
+    let other = ir::value_fact(spare, ir::FactKind.Range, ir::Tier.Proven, 41, 41);
+    let unrelated = ir::Ir::values()[spare].at;
+    if trapping {
+        let zero = ir::iconst(be::Ty.I64, 0);
+        no = ir::binary(ir::Op.Sdiv, yes, zero);
+    }
+    let result = ir::select(condition, yes, no);
+    let ret = ir::ret([result]);
+    ir::end_body();
+    return Fixture { f: f, condition: condition, yes: yes, no: no, result: result,
+        fact: fact, other_fact: other, unrelated: unrelated, ret: ret, slot: storage };
+}
+
+fn positive(value: i64, style: i64, ct: be::Ty, floating: bool, trapping: bool) -> bool {
+    with ir::Own(ir::State {}) {
+        let t = make(value, style, ct, floating, trapping);
+        var why: u8[>..] = [];
+        if ir::verify(why) != 0 {
+            print(f"bad input: {why}");
+            return false;
+        }
+        var before: u64[>..] = [];
+        let code = ir::run(t.f, [value as! u64], before, 1000);
+        let expected: u64 = if floating {
+            if value != 0 {
+                0x7ff8000000000041
+            } else {
+                0x8000000000000000
+            }
+        } else {
+            (if value != 0 {
+                41
+            } else {
+                -9
+            }) as! u64
+        };
+        if trapping {
+            if code == ir::RUN_RETURNED {
+                return false;
+            }
+        } else if code != ir::RUN_RETURNED || before.len != 1 || before[0] != expected {
+            return false;
+        }
+        var snap = beopt::Snap {};
+        beopt::snap_take(t.f, snap);
+        var metadata = beopt::SelectMeta { owner: t.f, func: ir::Ir::funcs()[t.f], signature: ir::Ir::sigs()[ir::Ir::funcs()[t.f].sig] };
+        beopt::fold_select_meta_take(t.f, metadata);
+        let cfg = beopt::Config {
+            facts: style != 7 && style != 8,
+            min: if style == 9 {
+                ir::Tier.Fuzz
+            } else {
+                ir::Tier.Proven
+            }
+        };
+        let eligible = style == 0 || style == 1 || style == 2 || style == 9;
+        if beopt::fold_select_candidate(t.f, cfg) != eligible {
+            return false;
+        }
+        var stats = beopt::Stats {};
+        var rws: beopt::Rw[>..<] = [];
+        beopt::fold_select_func(t.f, cfg, stats, rws);
+        if rws.len != (if eligible {
+            1
+        } else {
+            0
+        }) || stats.folded != rws.len
+            || beopt::fold_select_check(t.f, cfg, snap, metadata, rws) != 0 || ir::verify(why) != 0 {
+            print(f"bad rewrite: style={style} {why}");
+            return false;
+        }
+        let inst = ir::Ir::values()[t.result].at;
+        if ir::Ir::insts()[inst].op != (if eligible {
+            ir::Op.Bitcast
+        } else {
+            ir::Op.Select
+        }) {
+            return false;
+        }
+        var after: u64[>..] = [];
+        let after_code = ir::run(t.f, [value as! u64], after, 1000);
+        return code == after_code && (trapping || after[..] == before[..]);
+    }
+}
+
+fn forged(mode: i64) -> bool {
+    with ir::Own(ir::State {}) {
+        let t = make(0, 1, be::Ty.I64, false, false);
+        var snap = beopt::Snap {};
+        beopt::snap_take(t.f, snap);
+        var metadata = beopt::SelectMeta { owner: t.f, func: ir::Ir::funcs()[t.f], signature: ir::Ir::sigs()[ir::Ir::funcs()[t.f].sig] };
+        beopt::fold_select_meta_take(t.f, metadata);
+        var stats = beopt::Stats {};
+        var rws: beopt::Rw[>..<] = [];
+        var cfg = beopt::Config {};
+        beopt::fold_select_func(t.f, cfg, stats, rws);
+        if rws.len != 1 || beopt::fold_select_check(t.f, cfg, snap, metadata, rws) != 0 {
+            return false;
+        }
+        let i = rws[0].inst;
+        if mode == 1 {
+            ir::Ir::lists()[ir::Ir::insts()[i].args.first] = t.yes;
+        } else if mode == 2 {
+            rws[0].val = t.yes;
+        } else if mode == 3 {
+            rws[0].fact = -2;
+        } else if mode == 4 {
+            rws[0].fact = t.other_fact;
+        } else if mode == 5 {
+            ir::Ir::facts()[t.fact].tier = ir::Tier.Sorry;
+        } else if mode == 6 {
+            ir::Ir::facts()[t.fact].b = 1;
+        } else if mode == 7 {
+            ir::Ir::facts()[t.fact].kind = ir::FactKind.Known;
+        } else if mode == 8 {
+            ir::Ir::values()[t.condition].facts = -1;
+        } else if mode == 9 {
+            let copy = rws[0];
+            rws.push(copy);
+        } else if mode == 10 {
+            rws.clear();
+        } else if mode == 11 {
+            ir::Ir::lists()[ir::Ir::insts()[i].results.first] = t.yes;
+        } else if mode == 12 {
+            ir::Ir::insts()[i].ty = be::Ty.F64;
+        } else if mode == 13 {
+            ir::Ir::insts()[t.unrelated].imm++;
+        } else if mode == 14 {
+            ir::Ir::lists()[ir::Ir::insts()[t.ret].args.first] = t.yes;
+        } else if mode == 15 {
+            ir::Ir::insts()[i].args.n = 0;
+        } else if mode == 16 {
+            ir::Ir::insts()[i].op = ir::Op.Iadd;
+        } else if mode == 17 {
+            rws[0].inst = t.ret;
+        } else if mode == 18 {
+            rws[0].inst = ir::Ir::insts().len;
+        } else if mode == 19 {
+            cfg.facts = false;
+        } else if mode == 20 {
+            rws[0].arg = 1;
+        } else if mode == 21 {
+            rws[0].fact = ir::Ir::facts().len;
+        } else if mode == 22 {
+            ir::Ir::blocks()[snap.blocks[0]].first = ir::Ir::insts()[snap.insts[0]].next;
+        } else if mode == 23 {
+            ir::Ir::insts()[i].args.first = ir::Ir::lists().len;
+        } else if mode == 24 {
+            ir::Ir::insts()[i].results.first = ir::Ir::lists().len;
+        } else if mode == 25 {
+            ir::Ir::slots()[t.slot].size = 4;
+        } else if mode == 26 {
+            ir::Ir::slots()[t.slot].align = 16;
+        } else if mode == 27 {
+            ir::Ir::funcs()[t.f].nslots = 0;
+        } else if mode == 28 {
+            ir::Ir::funcs()[t.f].sbase++;
+        } else if mode == 29 {
+            ir::Ir::funcs()[t.f].sig = ir::sig([be::Ty.I64], [be::Ty.F64]);
+        } else if mode == 30 {
+            ir::Ir::funcs()[t.f].name.n = 0;
+        } else if mode == 31 {
+            ir::Ir::funcs()[t.f].has_body = false;
+        } else if mode == 32 {
+            ir::Ir::funcs()[t.f].vbase++;
+        } else if mode == 33 {
+            ir::Ir::funcs()[t.f].nvals++;
+        } else if mode == 34 {
+            ir::Ir::funcs()[t.f].bbase++;
+        } else if mode == 35 {
+            ir::Ir::funcs()[t.f].nblocks++;
+        } else if mode == 36 {
+            ir::Ir::funcs()[t.f].gbase++;
+        } else if mode == 37 {
+            ir::Ir::funcs()[t.f].nsigrefs++;
+        } else if mode == 38 {
+            ir::Ir::funcs()[t.f].layout.n = 0;
+        } else if mode == 39 {
+            ir::func_fact(t.f, ir::FactKind.WillReturn, ir::Tier.Proven, 0);
+        } else if mode == 40 {
+            ir::Ir::values()[t.condition].ty = be::Ty.I8;
+        } else if mode == 41 {
+            ir::Ir::values()[t.condition].idx++;
+        } else if mode == 42 {
+            ir::Ir::sigrefs()[metadata.func.gbase] = ir::sig([be::Ty.I64], [be::Ty.F64]);
+        } else if mode == 43 {
+            ir::Ir::tys()[metadata.signature.params.first] = be::Ty.F64;
+        } else if mode == 44 {
+            ir::Ir::tys()[metadata.signature.results.first] = be::Ty.F64;
+        } else if mode == 45 {
+            ir::Ir::bytes()[metadata.func.name.first] = 'g';
+        } else if mode == 46 {
+            ir::Ir::values()[t.yes].facts = -1;
+        } else if mode == 47 {
+            ir::Ir::values()[t.condition].def = ir::Def.Result;
+        } else {
+            return false;
+        }
+        return beopt::fold_select_check(t.f, cfg, snap, metadata, rws) > 0;
+    }
+}
+
+program main(args: const u8[:][:]) -> i64 / { Stdio, Foreign } {
+    var checks = 0;
+    var bad = 0;
+    for ct in [be::Ty.I8, be::Ty.I64] {
+        for value in [0, 1, 7] {
+            for floating in [false, true] {
+                for style in 0..11 {
+                    checks++;
+                    if !positive(value, style, ct, floating, false) {
+                        print(f"failed positive: style={style} value={value} ct={ir::ty_name(ct)} float={floating}");
+                        bad++;
+                    }
+                }
+            }
+        }
+    }
+    for style in 0..2 {
+        checks++;
+        if !positive(-1, style, be::Ty.I64, false, false) {
+            print("negative nonzero failed");
+            bad++;
+        }
+    }
+    checks++;
+    if !positive(1, 1, be::Ty.I64, false, true) {
+        print("eager trap lost");
+        bad++;
+    }
+    for mode in 1..48 {
+        checks++;
+        if !forged(mode) {
+            print(f"forgery not rejected: {mode}");
+            bad++;
+        }
+    }
+    print(f"fold-select: {checks - bad}/{checks} passed");
+    return if bad == 0 {
+        0
+    } else {
+        1
+    };
+}

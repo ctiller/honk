@@ -1,0 +1,1 @@
+Literal arithmetic may cross field order only when checked evaluation proves it cannot trap. Runtime division, division by zero, signed overflow and capability effects retain their ordering barrier. Run run.py --honkc /absolute/compiler.

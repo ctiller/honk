@@ -1,0 +1,340 @@
+// Bounded call expansion: interpreter outcomes and forged-CFG rejection.
+import os;
+import honkc from "../..";
+import honkc.be.ir.ir;
+import honkc.be.ir.parse;
+import honkc.be.ir.print;
+import honkc.be.ir.verify;
+import honkc.be.ir.interp;
+import honkc.be.ir.cfg_edit;
+import honkc.be.opt.vcfg;
+import honkc.be.opt.inline_leaf;
+import honkc.be.opt.vinline;
+
+fn cfg_trim(s: const u8[:]) -> const u8[:] {
+    var a = 0;
+    var b = s.len;
+    while a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r') {
+        a++;
+    }
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r') {
+        b--;
+    }
+    return s[a..b];
+}
+
+fn claim(c: const u8[:], out: u8[>..]&) -> bool / { ir::Ir } {
+    var open = 0;
+    while open < c.len && c[open] != '(' {
+        open++;
+    }
+    var close = open;
+    while close < c.len && c[close] != ')' {
+        close++;
+    }
+    var eq = close;
+    while eq + 1 < c.len && !(c[eq] == '=' && c[eq + 1] == '=') {
+        eq++;
+    }
+    if c.len == 0 || c[0] != '%' || eq + 1 >= c.len {
+        return false;
+    }
+    let f = ir::func_named(c[1..open]);
+    if f < 0 {
+        return false;
+    }
+    let sig = ir::Ir::sigs()[ir::Ir::funcs()[f].sig];
+    var args: u64[>..] = [];
+    var from = open + 1;
+    for j in open + 1..close + 1 {
+        if j == close || c[j] == ',' {
+            let t = cfg_trim(c[from..j]);
+            if t.len > 0 {
+                if args.len >= sig.params.n {
+                    return false;
+                }
+                let v, ok = ir::parse_value(t, ir::Ir::tys()[sig.params.first + args.len]);
+                if !ok {
+                    return false;
+                }
+                args.push(v);
+            }
+            from = j + 1;
+        }
+    }
+    var results: u64[>..] = [];
+    let code = ir::run(f, args, results, 1000000);
+    if code == ir::RUN_RETURNED {
+        for k in 0..results.len {
+            if k > 0 {
+                out.append(", ");
+            }
+            ir::format_value(out, ir::Ir::tys()[sig.results.first + k], results[k]);
+        }
+    } else {
+        out.append("trap ");
+        ir::trap_name(code, out);
+    }
+    let want = cfg_trim(c[eq + 2..]);
+    if code != ir::RUN_RETURNED {
+        return out[..] == want;
+    }
+    var at = 0;
+    var result = 0;
+    for j in 0..want.len + 1 {
+        if j == want.len || want[j] == ',' {
+            let part = cfg_trim(want[at..j]);
+            if part.len > 0 {
+                if result >= results.len {
+                    return false;
+                }
+                let bits, valid = ir::parse_value(part, ir::Ir::tys()[sig.results.first + result]);
+                if !valid || bits != results[result] {
+                    return false;
+                }
+                result++;
+            }
+            at = j + 1;
+        }
+    }
+    return result == results.len;
+}
+
+fn claims(src: const u8[:], out: u8[>..]&) -> bool / { ir::Ir, Stdio } {
+    var from = 0;
+    for j in 0..src.len + 1 {
+        if j < src.len && src[j] != '\n' {
+            continue;
+        }
+        let t = cfg_trim(src[from..j]);
+        from = j + 1;
+        if t.len >= 7 && t[..7] == "; run: " {
+            var got: u8[>..] = [];
+            if !claim(t[7..], got) {
+                print(f"oracle failed: {t}: {got}");
+                return false;
+            }
+            out.append(got);
+            out.push('\n');
+        }
+    }
+    return true;
+}
+
+fn forge(f: i64, mode: i64) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if mode == 1 && fr.nvals > 0 {
+        ir::Ir::values()[fr.vbase].idx++;
+        return true;
+    }
+    if mode == 5 && ir::Ir::facts().len > 0 {
+        ir::Ir::facts()[0].a++;
+        return true;
+    }
+    if mode == 6 && fr.nslots > 0 {
+        ir::Ir::slots()[fr.sbase].align *= 2;
+        return true;
+    }
+    if mode == 7 && fr.layout.n > 1 {
+        let p = fr.layout.first;
+        let old = ir::Ir::lists()[p];
+        ir::Ir::lists()[p] = ir::Ir::lists()[p + 1];
+        ir::Ir::lists()[p + 1] = old;
+        return true;
+    }
+    for k in 0..fr.nblocks {
+        var i = ir::Ir::blocks()[fr.bbase + k].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if mode == 2 {
+                ir::Ir::insts()[i].imm++;
+                return true;
+            }
+            if mode == 3 && x.args.n > 0 {
+                ir::Ir::lists()[x.args.first]++;
+                return true;
+            }
+            if mode == 4 && x.calls.n > 0 {
+                ir::Ir::calls()[x.calls.first].dest++;
+                return true;
+            }
+            if mode == 8 {
+                ir::Ir::insts()[i].blk++;
+                return true;
+            }
+            i = x.next;
+        }
+    }
+    return false;
+}
+
+fn inline_asserts(src: const u8[:]) -> bool {
+    let marker = "; check-facts: proven";
+    for i in 0..src.len {
+        if src.len - i >= marker.len && src[i..i + marker.len] == marker {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn one(src: const u8[:], site: i64, mode: i64) -> bool {
+    with ir::Own(ir::State {}) {
+        var err: u8[>..] = [];
+        if !ir::parse(src, err) || ir::verify(err) != 0 {
+            print(f"invalid input: {err}");
+            return false;
+        }
+        ir::Ir::fact_cfg().check = inline_asserts(src);
+        ir::Ir::fact_cfg().min = ir::Tier.Proven;
+        let call = ir::Ir::insts()[site];
+        var f = -1;
+        for k in 0..ir::Ir::funcs().len {
+            let fr = ir::Ir::funcs()[k];
+            if fr.has_body && call.blk >= fr.bbase && call.blk < fr.bbase + fr.nblocks {
+                f = k;
+            }
+        }
+        if f < 0 {
+            return false;
+        }
+        var before: u8[>..] = [];
+        ir::print_module(before);
+        var runs: u8[>..] = [];
+        if mode == 0 && !claims(src, runs) {
+            return false;
+        }
+        var a = beopt::CfgSnap { fr: ir::Ir::funcs()[f] };
+        var g = beopt::CfgSnap { fr: ir::Ir::funcs()[call.ref] };
+        beopt::cfg_snapshot(f, a);
+        if g.fr.has_body {
+            beopt::cfg_snapshot(call.ref, g);
+        }
+        var w = beopt::InlineMap {};
+        let eligible = call.ref != f && beopt::leaf_eligible(call.ref);
+        if beopt::inline_leaf(f, site, w) != eligible {
+            return false;
+        }
+        if !eligible {
+            var after: u8[>..] = [];
+            ir::print_module(after);
+            return before[..] == after[..];
+        }
+        if !beopt::inline_check(f, site, a, g) {
+            print("valid expansion rejected");
+            return false;
+        }
+        if mode > 0 {
+            var changed = false;
+            if mode <= 8 {
+                changed = forge(f, mode);
+            }
+            if mode == 9 {
+                ir::Ir::insts()[w.insts[0]].imm++;
+                changed = true;
+            }
+            if mode == 10 {
+                for ni in w.insts {
+                    let args = ir::Ir::insts()[ni].args;
+                    if args.n > 0 {
+                        ir::Ir::lists()[args.first]++;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if mode == 11 {
+                let ps = ir::Ir::blocks()[w.continuation].params;
+                if ps.n > 0 {
+                    ir::Ir::lists()[ps.first]++;
+                    changed = true;
+                }
+            }
+            if mode == 12 {
+                for j in 0..w.insts.len {
+                    if g.insts.len > 0 && ir::Ir::insts()[w.originals[j]].op == ir::Op.Return {
+                        let cs = ir::Ir::insts()[w.insts[j]].calls;
+                        ir::Ir::calls()[cs.first].dest--;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if mode == 13 {
+                ir::Ir::insts()[w.insts[0]].op = ir::Op.Trap;
+                changed = true;
+            }
+            if mode == 14 {
+                // Wrong-target write must not hide behind correct caller clone.
+                let ni = g.ids[0];
+                ir::Ir::insts()[ni].imm++;
+                changed = true;
+            }
+            if !changed {
+                return true;
+            }
+            return !beopt::inline_check(f, site, a, g);
+        }
+        if ir::verify(err) != 0 {
+            print(f"bad output: {err}");
+            return false;
+        }
+        var after_runs: u8[>..] = [];
+        return claims(src, after_runs) && runs[..] == after_runs[..];
+    }
+}
+
+program main(args: const u8[:][:]) -> i64 / { Os, Foreign } {
+    var total = 0;
+    var bad = 0;
+    for path in args[1..] {
+        var src: u8[>..] = [];
+        match Fs::read_file(path) {
+            Ok v => {
+                src.append(v.value);
+            },
+            Err e => {
+                print(f"cannot read {path}");
+                return 1;
+            },
+        }
+        var sites: i64[>..] = [];
+        with ir::Own(ir::State {}) {
+            var err: u8[>..] = [];
+            if !ir::parse(src, err) || ir::verify(err) != 0 {
+                print(f"invalid fixture {path}: {err}");
+                return 1;
+            }
+            for f in 0..ir::Ir::funcs().len {
+                let fr = ir::Ir::funcs()[f];
+                if !fr.has_body {
+                    continue;
+                }
+                for k in 0..fr.layout.n {
+                    var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+                    while i >= 0 {
+                        if ir::Ir::insts()[i].op == ir::Op.Call {
+                            sites.push(i);
+                        }
+                        i = ir::Ir::insts()[i].next;
+                    }
+                }
+            }
+        }
+        for site in sites {
+            for mode in 0..15 {
+                total++;
+                if !one(src, site, mode) {
+                    print(f"FAILED {path} site {site} mode {mode}");
+                    bad++;
+                }
+            }
+        }
+    }
+    print(f"leaf expansion: {total} checks, {bad} failures");
+    return if bad > 0 {
+        1
+    } else {
+        0
+    };
+}

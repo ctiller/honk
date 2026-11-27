@@ -1,0 +1,298 @@
+// Exact IR binding, independent of the cache's proposal/lookup.
+namespace lower;
+import core.core;
+import core.list;
+import opt.pool_origin;
+import be.types;
+import be.ir.ir;
+import demand.be_lower;
+import demand.be_ir;
+import .state;
+import .types;
+import .rz;
+import .tyfacts;
+import be.ir.facts;
+import .pool_origin_types;
+
+fn origin_def(v: i64, f: i64, b: i64) -> i64 {
+    if f < 0 || f >= ir::Ir::funcs().len {
+        return -1;
+    }
+    let fr = ir::Ir::funcs()[f];
+    if v < fr.vbase || v >= ir::Ir::values().len {
+        return -1;
+    }
+    let d = ir::Ir::values()[v];
+    if d.def != ir::Def.Result || d.at < 0 || d.at >= ir::Ir::insts().len || d.idx != 0 {
+        return -1;
+    }
+    let x = ir::Ir::insts()[d.at];
+    if x.blk != b || x.results.n != 1 || ir::at(x.results, 0) != v || x.ty != d.ty {
+        return -1;
+    }
+    return d.at;
+}
+fn origin_slot(v: i64, f: i64, b: i64) -> i64 {
+    let d = origin_def(v, f, b);
+    if d < 0 {
+        return -1;
+    }
+    let x = ir::Ir::insts()[d];
+    if x.op != ir::Op.StackAddr || x.ty != be::Ty.I64 || x.imm != 0 || x.args.n != 0
+        || x.ref < 0 || x.ref >= ir::Ir::slots().len {
+        return -1;
+    }
+    return x.ref;
+}
+fn origin_load(v: i64, f: i64, b: i64) -> i64 {
+    let d = origin_def(v, f, b);
+    if d < 0 {
+        return -1;
+    }
+    let x = ir::Ir::insts()[d];
+    if x.op != ir::Op.Load || x.ty != be::Ty.I64 || x.size != 8 || x.signed
+        || x.imm != 0 || x.args.n != 1 || x.calls.n != 0 || x.facts >= 0 {
+        return -1;
+    }
+    return ir::at(x.args, 0);
+}
+fn origin_read_bound(r: OriginRead) -> bool {
+    if Lw::sc().relative_null_min > 2 || ir::tier_rank(program_tier()) < Lw::sc().relative_null_min
+        || r.tier != ir::tier_rank(program_tier()) {
+        return false;
+    }
+    if r.sid < 0 || r.sid >= core::fnspecs_len() || !core::spec_at(r.sid).live
+        || r.body < 0 || core::spec_at(r.sid).body != r.body {
+        return false;
+    }
+    if r.sid != Lw::sc().cur || r.func != ir::Ir::cursor().func || r.blk != ir::Ir::cursor().blk
+        || r.func < 0 || r.func >= ir::Ir::funcs().len
+        || r.blk < 0 || r.blk >= ir::Ir::blocks().len
+        || ir::Ir::funcs()[r.func].body_generation != r.generation
+        || r.pool < 0 || r.pool >= core::Core::vardefs().len || r.pool >= Lw::gdata().len
+        || r.pool_type < 0 || r.pool_type >= core::Core::types().len
+        || r.floor < Lw::sc().vbase || r.floor > ir::Ir::slots().len {
+        return false;
+    }
+    let vd = core::Core::vardefs()[r.pool];
+    if !vd.is_global || vd.ty != r.pool_type || !is_borrowed_pool(r.pool)
+        || Lw::gdata()[r.pool] != r.data || r.data < 0 {
+        return false;
+    }
+    // Only the exact two-load borrowed pool representation in this slice.
+    var ty = r.pool_type;
+    if is_plain_ref(ty) || is_fat_ref(ty) {
+        ty = ref_sub(ty);
+    }
+    if ty < 0 || ty >= core::Core::types().len {
+        return false;
+    }
+    match core::Core::types()[strip(ty)].kind {
+        Array a => {
+            if a.akind != core::ArrayKind.Grow {
+                return false;
+            }
+        },
+        _ => {
+            return false;
+        },
+    }
+    if origin_def(r.base, r.func, r.blk) != r.definition {
+        return false;
+    }
+    let header = origin_load(r.base, r.func, r.blk);
+    let cell = origin_load(header, r.func, r.blk);
+    let root = origin_def(cell, r.func, r.blk);
+    if header < 0 || cell < 0 || root < 0 {
+        return false;
+    }
+    let x = ir::Ir::insts()[root];
+    if x.op != ir::Op.DataAddr || x.ty != be::Ty.I64 || x.ref != r.data || x.imm != 0
+        || x.args.n != 0 || x.calls.n != 0 || x.facts >= 0 {
+        return false;
+    }
+    // No producer-supplied gap: these original three instructions must be
+    // contiguous. A rebind/call between header and base reads changes meaning.
+    let hd = origin_def(header, r.func, r.blk);
+    if ir::Ir::insts()[root].next != hd || ir::Ir::insts()[hd].next != r.definition {
+        return false;
+    }
+    // Prove original instruction ordering and live placement, not just Def tags.
+    var i = ir::Ir::blocks()[r.blk].first;
+    var stage = 0;
+    for step in 0..4096 {
+        if i < 0 {
+            return false;
+        }
+        if i == root {
+            if stage != 0 {
+                return false;
+            }
+            stage = 1;
+        }
+        if i == origin_def(header, r.func, r.blk) {
+            if stage != 1 {
+                return false;
+            }
+            stage = 2;
+        }
+        if i == r.definition {
+            return stage == 2;
+        }
+        i = ir::Ir::insts()[i].next;
+    }
+    return false;
+}
+// Actual live placement, never numeric creation IDs as runtime ordering.
+// The address must first occur AFTER the anchor in this same blk, with no
+// StackAddr for that slot in any other currently emitted function blk.
+fn origin_fresh_slot(slot: i64, f: i64, anchor_blk: i64, before: i64) -> bool {
+    if f < 0 || f >= ir::Ir::funcs().len || slot < ir::Ir::funcs()[f].sbase {
+        return false;
+    }
+    var steps = 0;
+    var anchored = before < 0;
+    for b in ir::Ir::funcs()[f].bbase..ir::Ir::blocks().len {
+        var past = before < 0;
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            steps++;
+            if steps > 4096 {
+                return false;
+            }
+            let x = ir::Ir::insts()[i];
+            if x.op == ir::Op.StackAddr && x.ref == slot && (b != anchor_blk || !past) {
+                return false;
+            }
+            if b == anchor_blk && i == before {
+                past = true;
+                anchored = true;
+            }
+            i = x.next;
+        }
+    }
+    return anchored;
+}
+fn origin_first(w: OriginWrite) -> i64 {
+    if w.previous < 0 {
+        return ir::Ir::blocks()[w.blk].first;
+    }
+    if w.previous >= ir::Ir::insts().len || ir::Ir::insts()[w.previous].blk != w.blk {
+        return -1;
+    }
+    return ir::Ir::insts()[w.previous].next;
+}
+// Forward exact single-store fresh temporaries in the assignment prefix only.
+fn origin_forward(v0: i64, w: OriginWrite) -> i64 {
+    var v = v0;
+    for depth in 0..8 {
+        let a = origin_load(v, w.func, w.blk);
+        let sl = origin_slot(a, w.func, w.blk);
+        if sl < w.floor {
+            return v;
+        }
+        var i = origin_first(w);
+        var stored = -1;
+        let d = origin_def(v, w.func, w.blk);
+        for steps in 0..128 {
+            if i < 0 || i == d {
+                break;
+            }
+            let x = ir::Ir::insts()[i];
+            if x.op == ir::Op.Store && x.args.n == 2 && origin_slot(ir::at(x.args, 1), w.func, w.blk) == sl {
+                if stored >= 0 || x.size != 8 || x.imm != 0 {
+                    return -1;
+                }
+                stored = ir::at(x.args, 0);
+            }
+            i = x.next;
+        }
+        if i != d || stored < 0 {
+            return -1;
+        }
+        v = stored;
+    }
+    return -1;
+}
+fn origin_write_bound(w: OriginWrite) -> bool {
+    let p = w.plan;
+    if w.func != ir::Ir::cursor().func || w.blk != ir::Ir::cursor().blk
+        || p.request.sid != Lw::sc().cur || !sepool::check(p)
+        || w.func < 0 || w.func >= ir::Ir::funcs().len || w.blk < 0 || w.blk >= ir::Ir::blocks().len
+        || ir::Ir::funcs()[w.func].body_generation != w.generation
+        || w.floor < Lw::sc().vbase || w.floor > ir::Ir::slots().len
+        || w.store < 0 || w.store >= ir::Ir::insts().len
+        || p.binder >= Lw::vaddr().len || p.binder >= Lw::vslot().len || Lw::vaddr()[p.binder] >= 0 {
+        return false;
+    }
+    let x = ir::Ir::insts()[w.store];
+    if x.blk != w.blk || x.op != ir::Op.Store || x.size != p.width || x.imm != 0
+        || x.args.n != 2 || x.results.n != 0 || x.calls.n != 0 || x.facts >= 0
+        || origin_forward(ir::at(x.args, 1), w) != w.address {
+        return false;
+    }
+    var address = w.address;
+    if p.offset != 0 {
+        let d = origin_def(address, w.func, w.blk);
+        if d < 0 {
+            return false;
+        }
+        let add = ir::Ir::insts()[d];
+        if add.op != ir::Op.Iadd || add.ty != be::Ty.I64 || add.args.n != 2 {
+            return false;
+        }
+        let k = origin_def(ir::at(add.args, 1), w.func, w.blk);
+        if k < 0 || ir::Ir::insts()[k].op != ir::Op.Iconst || ir::Ir::insts()[k].ty != be::Ty.I64
+            || ir::Ir::insts()[k].imm != p.offset {
+            return false;
+        }
+        address = ir::at(add.args, 0);
+    }
+    let binder = origin_load(address, w.func, w.blk);
+    let slot = origin_slot(binder, w.func, w.blk);
+    if slot < Lw::sc().vbase || slot >= w.floor || slot != Lw::vslot()[p.binder] {
+        return false;
+    }
+    // Inspect every instruction through the exact target Store. No hidden call,
+    // trap, branch or unknown memory write is justified by the source plan.
+    var i = origin_first(w);
+    for steps in 0..128 {
+        if i < 0 {
+            return false;
+        }
+        let a = ir::Ir::insts()[i];
+        if a.blk != w.blk || a.calls.n != 0 {
+            return false;
+        }
+        match a.op {
+            Iconst,
+            StackAddr,
+            DataAddr,
+            Load,
+            Iadd,
+            Isub,
+            Ireduce,
+            Uextend,
+            Sextend,
+            Icmp,
+            Select => {},
+            Store => {
+                if i == w.store {
+                    return true;
+                }
+                if a.args.n != 2 || a.imm != 0 || a.size != 8 {
+                    return false;
+                }
+                let t = origin_slot(ir::at(a.args, 1), w.func, w.blk);
+                if t < w.floor || ir::Ir::slots()[t].size != 8 || !origin_fresh_slot(t, w.func, w.blk, w.previous) {
+                    return false;
+                }
+            },
+            _ => {
+                return false;
+            },
+        }
+        i = a.next;
+    }
+    return false;
+}

@@ -9,7 +9,11 @@ implementation, measured by the acceptance suite. Inspiration: Cranelift
 ## Pipeline
 
 ```
-checked, effect-lowered program (honkc core AST, as cg consumes it)
+checked, specialized, effect-lowered program (honkc core AST)
+  -> honkc/opt: typed tree folding, inlining and loop transformations
+  -> honkc/bce: bounds-check analysis
+  -> C emission (honkc/cg), or the native path below:
+  -> opt/metadata_pass, opt/stride_pass: checked plans on the final typed tree
   -> be/lower:  AST -> IR                  (mirrors honkc/cg, per node kind)
   -> be/ir:     SSA IR, verified           (printer, interpreter for tests)
   -> be/opt:    IR passes, each validated: fold, simplify, dce, mem2reg, cse, licm
@@ -21,6 +25,48 @@ checked, effect-lowered program (honkc core AST, as cg consumes it)
 ```
 SpirV gets its own path from the IR: `be/spv` (below) makes a SPIR-V
 compute module, run by `--backend spv`.
+
+`honkc/opt` is the existing semantic middle layer shared by C and native
+compilation. Rewrites that depend on Honk ownership, array identity, active
+enum variants or effects belong there, while those facts are still available.
+Sharing array metadata across source accesses needs evidence that intervening
+writes, calls and reference rebinding cannot invalidate it; tree similarity
+alone is insufficient.
+
+The native path now collects independently validated metadata-reuse plans on
+the final typed tree before constructing byte IR. Within a read-only,
+by-reference match arm, an earlier `.len` can supply the length and element
+base for a later literal index of the same inline ULEB-prefixed array field.
+Plans carry exact specialization, binder, region, field and node identities;
+unknown syntax, calls, writes and control flow reject the whole arm. The
+consumer preserves receiver evaluation, coercions, arithmetic and bounds
+checks. C does not consume these plans yet; cross-call reuse remains future work.
+
+`opt/stride_pass` also proves complete read-only enum iteration bodies of the
+form `ownedScalar += match element`. Each concrete variant must occur exactly
+once. Fixed integer payloads supply their known extent; a final ULEB array can
+supply its end through an existing validated metadata snapshot. The independent
+validator checks actual owned declarations, final binder and enum identities,
+all arm effects, layouts and snapshot dependencies. Calls, mutation, rebinding,
+exits, defers, padding and unsupported fields reject the whole loop. Lowering
+consumes each arm's extent at the original advancement point after cleanup;
+iterator head rereads, length tests and moved-storage repair remain intact.
+
+The semantic stage currently leaves the tree intact and passes explicit
+validated plans to lowering. `HONKC_METADATA_REUSE=0` disables collection for
+comparison; `HONKC_STRIDE_REUSE=0` disables only stride plans. Internal
+[metadata](../opt/testdata/metadata_reuse/README.txt) and
+[stride](../opt/testdata/stride_reuse/README.txt) tests check enabled/disabled
+outcomes and deliberately corrupted validation evidence.
+`HONKC_OPT_STATS=1` reports validated groups and arm plans; machine-code
+inspection and measurements are needed to establish the actual benefit.
+
+Representation lowering remains in `be/lower`: packed layouts and ULEB
+decoding are target-independent, but already below Honk tree operations.
+The single-byte ULEB fast path belongs here. Scalar SSA cleanup belongs in
+`be/opt`; instruction choice, register allocation and encoding belong in the
+machine backend. Semantic facts should reach these stages with their evidence,
+rather than require rediscovery from emitted loads and branches.
 
 ## Modules and their contracts
 
@@ -66,7 +112,10 @@ canonical: `honk0 run honkfmt/main.honk -- <file>`).
   parameters (pruned SSA; `vm2r.honk`: an independent dataflow over the
   slots' fields checks each replaced load and each new parameter's
   incoming values and facts); `cse` (re-checked from its witness pairs)
-  and `licm` (moved instructions pure and fact-free); `vector` (last, for
+  includes local full-width scalar store-to-load forwarding (`sfwd.honk`;
+  `vsfwd.honk` independently checks addresses, intervening writes, and
+  preserved instruction order against a snapshot), and `licm` (moved
+  instructions pure and fact-free); `vector` (last, for
   x86-64 alone: Config.vector, `HONKC_VECTOR=0` turns it off) gives a
   counted loop of lanewise int work on loads, stores and sums a 16-byte
   vector loop behind a run-time guard, the loop finishing what is left
@@ -137,6 +186,7 @@ compiler's `run`); every check states its oracle.
 |---|---|
 | `be/ir/test.honk` | hand-worked `; run:` lines (facts asserted under `; check-facts:`), text round-trips |
 | `be/opt/test.honk` | hand-worked `.opt` goldens; `; run:` lines on the interpreter before and after (`; check-facts`: with every trusted fact asserted); `; break:` cases, each pass broken on purpose and its validator required to notice |
+| `be/opt/sfwd_test.honk` | store forwarding vs interpreter outcomes, float bit patterns, traps, and forged witnesses; [fixture command](testdata/opt/sfwd_component/README.txt) |
 | `HONKC_FACT_CHECK=after` over the suite (`--backend ir`) | the interpreter asserting every trusted fact after be/opt |
 | `be/x64/test.honk` | GNU objdump, hand-derived bytes, linked runs |
 | `be/x64/isel_test.honk` | IR interpreter vs native runs (cc-linked) |
@@ -147,6 +197,20 @@ compiler's `run`); every check states its oracle.
 | `honkc test --backend spv` | acceptance suite on a Vulkan device (`HONKC_SPVRUN` names a runner, `VK_ICD_FILENAMES` the driver: lavapipe here); unsupported cases ranked by reason |
 | `be/ra/test.honk` | regalloc2-style checker, register-machine execution |
 | `be/obj/test.honk` | cc link and run, readelf/objdump goldens, ld.lld |
+
+* [Goose benchmark equivalents and comparison runner](testdata/bench/goose/run.py)
+
+The `particles` and `particles_scalar` rows preserve Goose's separate vector
+and component-by-component updates over the same AoS layout and random stream.
+The `graph` and `graph_csr` rows retain the separate linked-pool and two-pass
+CSR representations, including bounded vertex/edge indices, identical RNG,
+four BFS traversals and runtime length assertions. Handler-owned arrays replace
+Goose's mutable globals. `blur_rows` preserves the four per-row slices and
+runtime length assertion of Goose's row-slice kernel. `words` and
+`words_dictionary` retain packed word storage and borrowed slice keys, using
+respectively the same open-addressed table and standard dictionary algorithms.
+The runner checks identical
+output at each selected upstream size before timing.
 
 This host has no aarch64 machine or `qemu-aarch64` and no `spirv-tools`
 (SPIR-V runs on lavapipe, Mesa's CPU Vulkan driver, and naga reads it):

@@ -1,0 +1,194 @@
+// Explicit internal audit mode over real admitted bindings, with no skipped modes.
+namespace lower;
+import opt.non_null_reference_adversarial;
+import be.ir.ir;
+import be.types;
+import .non_null_store;
+
+// The production encoder always saves both arguments in fresh temporaries.
+// Turn an actual temporary store into a forward reference to the final Select;
+// normalization must fail, even when both address chains fail identically.
+fn nonnull_reject_forward(s: NonnullStoreSite, storage: i64, address: i64,
+    pointer: i64, selected: i64, value: i64, replacement: i64) -> bool {
+    let id = ns_def(s, value);
+    if id < 0 {
+        return false;
+    }
+    let load = ir::Ir::insts()[id];
+    if load.op != ir::Op.Load || load.args.n != 1 {
+        return false;
+    }
+    let slot = ns_slot(s, ir::at(load.args, 0));
+    if slot < s.slot_floor {
+        return false;
+    }
+    var i = ns_first(s);
+    for step in 0..128 {
+        if i < 0 || i >= ir::Ir::insts().len || i == id {
+            return false;
+        }
+        let x = ir::Ir::insts()[i];
+        if x.op == ir::Op.Store && x.args.n == 2 && ns_slot(s, ir::at(x.args, 1)) == slot {
+            let old = ir::at(x.args, 0);
+            if old == replacement {
+                return false;
+            }
+            ir::Ir::lists()[x.args.first] = replacement;
+            let admitted = nonnull_store_binding(s, storage, address, pointer, selected);
+            ir::Ir::lists()[x.args.first] = old;
+            return !admitted;
+        }
+        i = x.next;
+    }
+    return false;
+}
+
+fn nonnull_store_audit(s: NonnullStoreSite, storage: i64, address: i64,
+    pointer: i64, selected: i64) -> bool {
+    if !nonnull_store_binding(s, storage, address, pointer, selected) || !semnonnull::reject_corruptions(s.plan) {
+        return false;
+    }
+    let fact_count = ir::Ir::facts().len;
+    for mode in 0..8 {
+        var bad = s;
+        if mode == 0 {
+            bad.func = -1;
+        } else if mode == 1 {
+            bad.generation += 1;
+        } else if mode == 2 {
+            bad.blk = -1;
+        } else if mode == 3 {
+            bad.previous = ir::Ir::insts().len;
+        } else if mode == 4 {
+            bad.slot_floor = s.source_slot;
+        } else if mode == 5 {
+            bad.source_slot = s.slot_floor;
+        } else if mode == 6 {
+            bad.active = false;
+        } else {
+            bad.plan.storage_type = bad.plan.source_type;
+        }
+        if nonnull_store_binding(bad, storage, address, pointer, selected) {
+            return false;
+        }
+    }
+    // Wrong storage, source ADDRESS instead of loaded pointer, and missing
+    // selected endpoint must reject even though the positive site is populated.
+    let load = ir::Ir::insts()[ns_def(s, pointer)];
+    if nonnull_store_binding(s, s.plan.source_type, address, pointer, selected)
+        || nonnull_store_binding(s, storage, address, ir::at(load.args, 0), selected)
+        || nonnull_store_binding(s, storage, address, pointer, -1) {
+        return false;
+    }
+    let si = ns_def(s, selected);
+    let value = ir::Ir::insts()[si];
+    let condition_id = ns_def(s, ir::at(value.args, 0));
+    let condition = ir::Ir::insts()[condition_id];
+    let predicate = ir::at(value.args, 0);
+    if !nonnull_reject_forward(s, storage, address, pointer, selected, address, selected)
+        || !nonnull_reject_forward(s, storage, address, pointer, selected, ir::at(condition.args, 0), selected)
+        || !nonnull_reject_forward(s, storage, address, pointer, selected, address, predicate) {
+        return false;
+    }
+    let predicate_type = ir::Ir::values()[predicate].ty;
+    ir::Ir::values()[predicate].ty = be::Ty.I64;
+    let bad_result_type = nonnull_store_binding(s, storage, address, pointer, selected);
+    ir::Ir::values()[predicate].ty = predicate_type;
+    ir::Ir::insts()[condition_id].ty = be::Ty.I64;
+    let bad_compare_type = nonnull_store_binding(s, storage, address, pointer, selected);
+    ir::Ir::insts()[condition_id].ty = condition.ty;
+    if bad_result_type || bad_compare_type {
+        return false;
+    }
+    // This real load was emitted after the captured cursor. Claiming the
+    // cursor followed it makes it an actual populated pre-cursor endpoint.
+    let source_id = ns_def(s, pointer);
+    var old_site = s;
+    old_site.previous = source_id;
+    if nonnull_store_binding(old_site, storage, address, pointer, selected) {
+        return false;
+    }
+    old_site.previous = si;
+    if nonnull_store_binding(old_site, storage, address, pointer, selected) {
+        return false;
+    }
+    // A result cannot borrow ownership from a different block, even in the
+    // same function. The live record is restored before inspecting rejection.
+    let source_results = ir::Ir::insts()[source_id].results;
+    ir::Ir::insts()[source_id].results.n = 0;
+    let bad_source_result = nonnull_store_binding(s, storage, address, pointer, selected);
+    ir::Ir::insts()[source_id].results = source_results;
+    if bad_source_result {
+        return false;
+    }
+    let source_block = ir::Ir::insts()[source_id].blk;
+    // Use an actual existing same-function entry block, not an invalid ID.
+    let other_block = ir::Ir::funcs()[s.func].bbase;
+    if other_block == source_block || other_block < 0 || other_block >= ir::Ir::blocks().len {
+        return false;
+    }
+    ir::Ir::insts()[source_id].blk = other_block;
+    let bad_source_block = nonnull_store_binding(s, storage, address, pointer, selected);
+    ir::Ir::insts()[source_id].blk = source_block;
+    if bad_source_block {
+        return false;
+    }
+    let offset_id = ns_def(s, ir::at(value.args, 2));
+    let offset = ir::Ir::insts()[offset_id];
+    let zero = ir::at(condition.args, 1);
+    // Each live mutation is demonstrably different and restored before return.
+    let at = condition.args.first;
+    let old = ir::Ir::lists()[at];
+    if old == zero {
+        return false;
+    }
+    ir::Ir::lists()[at] = zero;
+    let bad_predicate = nonnull_store_binding(s, storage, address, pointer, selected);
+    ir::Ir::lists()[at] = old;
+    if bad_predicate {
+        return false;
+    }
+    ir::Ir::insts()[condition_id].cc = ir::Cond.Ne;
+    let bad_polarity = nonnull_store_binding(s, storage, address, pointer, selected);
+    ir::Ir::insts()[condition_id].cc = condition.cc;
+    if bad_polarity {
+        return false;
+    }
+    let arm_at = value.args.first + 2;
+    let arm = ir::Ir::lists()[arm_at];
+    if arm == zero {
+        return false;
+    }
+    ir::Ir::lists()[arm_at] = zero;
+    let bad_arm = nonnull_store_binding(s, storage, address, pointer, selected);
+    ir::Ir::lists()[arm_at] = arm;
+    if bad_arm {
+        return false;
+    }
+    let origin_at = offset.args.first + 1;
+    let origin = ir::Ir::lists()[origin_at];
+    if origin == zero {
+        return false;
+    }
+    ir::Ir::lists()[origin_at] = zero;
+    let bad_origin = nonnull_store_binding(s, storage, address, pointer, selected);
+    ir::Ir::lists()[origin_at] = origin;
+    if bad_origin {
+        return false;
+    }
+    ir::Ir::insts()[ns_def(s, pointer)].imm = 1;
+    let bad_source_load = nonnull_store_binding(s, storage, address, pointer, selected);
+    ir::Ir::insts()[ns_def(s, pointer)].imm = load.imm;
+    if bad_source_load {
+        return false;
+    }
+    let slot = ir::Ir::slots()[s.source_slot];
+    ir::Ir::slots()[s.source_slot].size = 4;
+    let bad_slot_size = nonnull_store_binding(s, storage, address, pointer, selected);
+    ir::Ir::slots()[s.source_slot].size = slot.size;
+    ir::Ir::slots()[s.source_slot].align = 4;
+    let bad_slot_align = nonnull_store_binding(s, storage, address, pointer, selected);
+    ir::Ir::slots()[s.source_slot].align = slot.align;
+    return !bad_slot_size && !bad_slot_align && ir::Ir::facts().len == fact_count
+        && nonnull_store_binding(s, storage, address, pointer, selected);
+}

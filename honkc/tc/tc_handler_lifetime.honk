@@ -1,0 +1,155 @@
+// Installation-wide handler lifetime summaries, independent of member
+// call order and transient flow liveness. Identity comes from lowering.
+namespace tc;
+import core.core;
+import core.core_ast_surface;
+import core.core_ast_diag;
+import core.sym;
+import demand.core;
+import demand.tc;
+import .tc;
+import .tc_handler_reach;
+
+fn handler_same_site(a: core::Line, b: core::Line) -> bool {
+    return a.file_idx == b.file_idx && a.line == b.line && a.col == b.col;
+}
+
+fn handler_param_owner(v0: i64) -> i64 {
+    if v0 < 0 {
+        return -1;
+    }
+    var v = v0;
+    while core::Core::vardefs()[v].component_owner >= 0 {
+        v = core::Core::vardefs()[v].component_owner;
+    }
+    let d = core::Core::vardefs()[v];
+    return if !d.is_global && core::surface_handler_param_has(d.line, d.name) {
+        v
+    } else {
+        -1
+    };
+}
+
+// The nearest installed member on the active call stack, including helper
+// checks. Its lexical frame identifies the owner's actual specialization.
+fn handler_active_site() -> core::Line, i64 {
+    var i = tc::Tc::frames().len - 1;
+    while i >= 0 {
+        let fr = tc::Tc::frames()[i];
+        var sf = fr.sf;
+        var fuel = 16;
+        while sf >= 0 && !core::surface_handler_with_has(sf) && fuel > 0 {
+            sf = core::Core::functions()[sf].handled_original;
+            fuel -= 1;
+        }
+        if sf >= 0 && core::surface_handler_with_has(sf) && fr.lexframe >= 0 {
+            let outer = tc::Tc::frames()[fr.lexframe];
+            if outer.spec_ >= 0 {
+                return core::surface_handler_with(sf), outer.spec_;
+            }
+        }
+        i--;
+    }
+    return core::line_default(), -1;
+}
+
+// Direct reference/slice rebinding normally has no persistent local store
+// event. Retain it for installed state and for helper slots reached from it.
+// Extra helper-local records cannot become roots: the deferred graph starts
+// only at the exact installation's registered parameters.
+fn note_handler_binding(dst: i64, roots: core::Roots, byteview: bool, pointee: i64, at: core::Line) {
+    if dst < 0 {
+        return;
+    }
+    let p = handler_param_owner(dst);
+    let site, owner = handler_active_site();
+    if p < 0 && owner < 0 {
+        return;
+    }
+    var saved = roots;
+    if roots.unknown {
+        var a = core::rootalt_default();
+        a.root = -1;
+        a.exact = false;
+        core::roots_add_alt(saved, a);
+    }
+    tc::note_global_binding(dst, saved, byteview, pointee, at);
+}
+
+fn note_handler_shrink(at: i64, op: i64, what: i64, arr: i64, bound: i64, arrtype: i64) {
+    var prefix: u8[>..] = [];
+    tc::gos_start(prefix, op, what);
+    note_handler_shrink_prefix(at, core::intern(prefix), arr, bound, arrtype);
+}
+
+fn note_handler_shrink_prefix(at: i64, prefix: i64, arr: i64, bound: i64, arrtype: i64) {
+    let site, owner = handler_active_site();
+    if owner < 0 {
+        return;
+    }
+    let loc = core::Core::nodes()[at].line;
+    for old in tc::Tc::handlershrinks() {
+        if old.owner == owner && handler_same_site(old.site, site) && old.arr == arr
+            && old.bound == bound && handler_same_site(old.at, loc) {
+            return;
+        }
+    }
+    tc::Tc::handlershrinks().push(HandlerShrink {
+        site: site, owner: owner, arr: arr, bound: bound, arrtype: arrtype,
+        at: loc, prefix: prefix, chain: tc::chain(0),
+    });
+}
+
+fn handler_store_index() {
+    let n = tc::Tc::madestores().len;
+    tc::Tc::trim_gr1(0);
+    for i in 0..n {
+        tc::Tc::gr1().push(-1);
+    }
+    for i in 0..tc::Tc::var_info().len {
+        tc::Tc::var_info()[i].store_head = -1;
+    }
+    var i = n - 1;
+    while i >= 0 {
+        let c = tc::Tc::madestores()[i].container;
+        if c >= 0 {
+            tc::tc_ensure_var(c);
+            tc::Tc::gr1()[i] = tc::Tc::var_info()[c].store_head;
+            tc::Tc::var_info()[c].store_head = i;
+        }
+        i--;
+    }
+}
+
+fn check_handler_shrink(s: HandlerShrink) {
+    for v in 0..core::Core::vardefs().len {
+        let d = core::Core::vardefs()[v];
+        if d.owner_spec != s.owner || !handler_same_site(d.line, s.site)
+            || handler_param_owner(v) != v || d.ty < 0
+            || !tc::can_hold_view_into(d.ty, s.arrtype) {
+            continue;
+        }
+        // Separate visited storage: gr_holds uses VarTcInfo.seen itself.
+        var seen: core::Pair[>..] = [];
+        var at = core::line_default();
+        if tc::handler_reaches(s, v, d.ty, seen, at) {
+            let name = tc::var_display(v);
+            let message = core::intern(f"{core::text(s.prefix)}: handler storage {core::text(name)} may hold a reference into it, stored at {core::text(tc::where_line(at))} (§9.6)");
+            tc::error_in(core::diagloc_from_line(s.at), message, s.chain);
+        }
+    }
+}
+
+fn check_handler_shrinks() {
+    if tc::Tc::handlershrinks().len == 0 {
+        return;
+    }
+    handler_store_index();
+    for i in 0..tc::Tc::handlershrinks().len {
+        let s = tc::Tc::handlershrinks()[i];
+        tc::check_item() {
+            check_handler_shrink(s);
+        };
+    }
+    tc::Tc::trim_gr1(0);
+}

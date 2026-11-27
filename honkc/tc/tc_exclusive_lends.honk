@@ -1,0 +1,502 @@
+// Declared exclusive parameters lend their whole reachable authority,
+// including owned arrays and the targets of exclusive reference fields.
+namespace tc;
+import core.core;
+import core.arena_span;
+import core.list;
+import demand.core;
+import demand.tc;
+import .tc;
+import .tc_exprs_init_lit;
+import .tc_exprs_const;
+import .tc_holder_snapshots;
+import .tc_builtins_holders_check;
+import .tc_builtins_kill_shrink;
+import .tc_builtins_views;
+import .tc_builtins_views_live;
+import .tc_shrink_msg;
+
+struct ExclusiveArray { roots: core::Roots, ty: i64, uncertain: bool, arg: i64 }
+struct ExclusivePlace { root: core::RootAlt, ty: i64, uncertain: bool }
+
+fn exclusive_enqueue(work: ExclusivePlace[>..]&, roots: core::Roots, ty: i64, uncertain: bool) {
+    let may = uncertain || !core::roots_exact(roots);
+    if ty < 0 || core::Core::types()[ty].cq {
+        return;
+    }
+    for i in 0..core::len(roots.alts) {
+        let a = core::roots_alt(roots, i);
+        if a.root < 0 {
+            continue;
+        }
+        var seen = false;
+        for old in work {
+            let b = old.root;
+            if old.ty == ty && old.uncertain == may && a.root == b.root && a.exact == b.exact
+                && a.from_ == b.from_ && a.projected == b.projected
+                && a.slotread == b.slotread && a.classread == b.classread {
+                seen = true;
+            }
+        }
+        if !seen {
+            work.push(ExclusivePlace { root: a, ty: ty, uncertain: may });
+        }
+    }
+}
+
+// Flattened holder contents lose the reference slot's capability. Recover
+// targets from checked direct stores only when every recorded view is typed;
+// opaque/class reads and recursive views keep the conservative readback.
+fn exclusive_recorded_targets(holder: i64, slot: i64, targets: core::Roots&) -> bool {
+    let def = core::Core::vardefs()[holder];
+    if def.ty < 0 || def.is_global || def.contents.unknown
+        || (is_ref_or_slice(def.ty) && def.component_owner < 0) {
+        return false;
+    }
+    let mark = tc::Tc::liveviews().len;
+    recorded_views(holder, 0, def.ty, tcb_seen_new(), true);
+    var complete = true;
+    var matched = false;
+    for i in mark..tc::Tc::liveviews().len {
+        let view = tc::Tc::liveviews()[i];
+        if view.slot_type < 0 || view.contents || view.inplace || view.p.byte_view || view.p.roots.unknown {
+            complete = false;
+        } else if same_holder_slot(view.slot_type, slot) {
+            core::roots_add_roots(targets, view.p.roots);
+            matched = true;
+        }
+    }
+    tc::Tc::trim_liveviews(mark);
+    return complete && matched;
+}
+
+fn exclusive_field_targets(slot: i64, container: core::Roots) -> core::Roots {
+    let contents = ReadBack { roots: core::roots_default(), from_: -1 };
+    if container.unknown {
+        return read_back_root(slot, container, false, contents, false, false, true);
+    }
+    var out = core::roots_default();
+    for i in 0..core::len(container.alts) {
+        let a = core::roots_alt(container, i);
+        var targets = core::roots_default();
+        if a.root >= 0 && a.exact && !a.classread && exclusive_recorded_targets(a.root, slot, targets) {
+            core::roots_add_roots(out, targets);
+        } else {
+            var one = core::roots_default();
+            core::roots_add_alt(one, a);
+            let fallback = read_back_root(slot, one, false, contents, false, false, true);
+            core::roots_add_roots(out, fallback);
+        }
+    }
+    return out;
+}
+
+fn exclusive_field(work: ExclusivePlace[>..]&, roots: core::Roots, ty: i64, uncertain: bool) {
+    if ty < 0 || core::Core::types()[ty].cq {
+        return;
+    }
+    match core::Core::types()[ty].kind {
+        Ref r => {
+            if !core::Core::types()[ty].excl_ {
+                return;
+            }
+            let targets = exclusive_field_targets(ty, roots);
+            exclusive_enqueue(work, targets, r.sub, uncertain);
+        },
+        Slice s => {},
+        _ => {
+            exclusive_enqueue(work, roots, ty, uncertain);
+        },
+    }
+}
+
+fn exclusive_arrays(roots: core::Roots, ty: i64, out: ExclusiveArray[>..]&, arg: i64) {
+    var work: ExclusivePlace[>..] = [];
+    exclusive_enqueue(work, roots, ty, false);
+    var at = 0;
+    while at < work.len {
+        let place = work[at];
+        at++;
+        var here = core::roots_default();
+        core::roots_add_alt(here, place.root);
+        let t = place.ty;
+        match core::Core::types()[t].kind {
+            Array a => {
+                if a.akind == core::ArrayKind.Grow || a.akind == core::ArrayKind.GrowShrink {
+                    out.push(ExclusiveArray { roots: here, ty: t, uncertain: place.uncertain, arg: arg });
+                }
+                exclusive_field(work, here, a.sub, place.uncertain);
+            },
+            Struct s => {
+                let inst_id = get_struct_inst(t);
+                let inst = core::Core::structinsts()[inst_id];
+                let owned = class_of(t) == core::SizeClass.Root;
+                for i in 0..core::len(inst.ftypes) {
+                    let field_roots = if owned {
+                        project_roots(here, t, i)
+                    } else {
+                        here
+                    };
+                    exclusive_field(work, field_roots, core::at(inst.ftypes, i), place.uncertain);
+                }
+            },
+            Ref r => {
+                exclusive_field(work, here, t, place.uncertain);
+            },
+            _ => {
+                // Other aggregate layouts share their storage root.
+                any_field(t) {
+                    ft => exclusive_field(work, here, ft, place.uncertain);
+                    false
+                };
+            },
+        }
+    }
+}
+
+fn declared_exclusive_arrays(types: core::List, args: core::List, out: ExclusiveArray[>..]&) {
+    for i in 0..core::len(types) {
+        if i >= core::len(args) {
+            break;
+        }
+        let t = core::at(types, i);
+        if t < 0 || !core::Core::types()[t].excl_ {
+            continue;
+        }
+        match core::Core::types()[t].kind {
+            Ref r => {
+                let v = core::Core::vals()[core::at(args, i)];
+                exclusive_arrays(v.prov.roots, r.sub, out, i);
+            },
+            _ => {},
+        }
+    }
+}
+
+// An exclusive lend conflicts with retained views even when the callee
+// only reads. Judge that conflict before replaying its stores. These are
+// deliberately not shrink events: recording mutation would clear facts
+// or make a read-only callee appear to change the holder's contents.
+fn check_declared_exclusive_lends(at: i64, spec: i64, args: core::List, name: i64) {
+    check_typed_exclusive_lends(at, core::spec_at(spec).arg_types, args, name);
+}
+
+// Inline blocks have checked concrete parameter types without a callee spec.
+// Their declared exclusive lends impose the same call-boundary obligations.
+fn check_typed_exclusive_lends(at: i64, params: core::List, args: core::List, name: i64) {
+    var arrays: ExclusiveArray[>..] = [];
+    declared_exclusive_arrays(params, args, arrays);
+    for array in arrays {
+        let grow = grow_only_tail(array.ty);
+        let targets = shrink_targets(array.roots, array.ty, false, false);
+        for i in 0..core::len(targets) {
+            let target = tc::Tc::shrinktargets()[core::at(targets, i)];
+            let root = target.root;
+            if root < 0 {
+                continue;
+            }
+            // A bound means the target is inexact, not merely that its
+            // abstract root needs a type. Exact roots keep their identity
+            // when summaries are mapped back into callers.
+            let bound = if target.bound {
+                array.ty
+            } else {
+                -1
+            };
+            let what = cap_storage_name(root);
+            let shown = exclusive_component_display(root, what, core::at(params, array.arg), core::Core::vals()[core::at(args, array.arg)]);
+            let exact = !array.uncertain && core::roots_exact(array.roots) && core::roots_root(array.roots) == root;
+            let call = call_shrinks_text(name, !exact);
+            let op = joined_text(call, what);
+            let current = cur_real_frame().spec_;
+            var ctx = LiveCtx { at: at, prefix: msg_cannot(op), root: root, what: what,
+                shown: shown, growonly: grow, bound: bound, current: current, arrtype: array.ty, err: -1 };
+            if grow {
+                check_held_shrinks(at, call, root, shown, true, bound);
+                judged_scan_vars() {
+                    v =>
+                        exclusive_live_holder(ctx, v);
+                    let vt = core::Core::vardefs()[v].ty;
+                    if vt >= 0 && class_of(vt) == core::SizeClass.Root {
+                        // Root fields have their own store identities and
+                        // emptying paths; inspect each with its own type.
+                        let comps = core::Core::vardefs()[v].components;
+                        for i in 0..core::len(comps) {
+                            let c = core::at(comps, i);
+                            if c >= 0 && c != root {
+                                exclusive_live_holder(ctx, c);
+                            }
+                        }
+                    }
+                };
+            } else {
+                check_shrink_holders(at, op, root, what, bound, true, shown);
+                note_live_views(at, msg_cannot(op), root, what, false, bound, shown);
+            }
+            exclusive_borrowed_arguments(ctx, params, args, array.arg);
+        }
+    }
+}
+
+// Reference arguments keep their containing storage live for the call.
+// A scalar field borrow therefore retains its holder's recorded views;
+// a scalar value argument has already copied its value and retains none.
+fn exclusive_borrowed_arguments(ctx: LiveCtx&, params: core::List, args: core::List, lent_arg: i64) {
+    var seen = core::empty();
+    for i in 0..core::len(args) {
+        if i >= core::len(params) {
+            break;
+        }
+        let pt = core::at(params, i);
+        if pt < 0 || !is_ref_or_slice(pt) || core::is_rel_ref(core::Core::types()[pt]) {
+            continue;
+        }
+        let arg = core::Core::vals()[core::at(args, i)];
+        if arg.ty < 0 || arg.isnull {
+            continue;
+        }
+        // A slice parameter borrows its checked argument's elements;
+        // a reference parameter may bind storage or copy a reference.
+        if !tc::is_slice_t(pt) && !tc::binds_ref(arg, pt) && !tc::is_ref_t(arg.ty) {
+            continue;
+        }
+        // A saved slice is itself the live argument, even when its last
+        // syntactic use is this call. Judge that binding before its backing
+        // holder so the obligation names the borrow that keeps it alive.
+        if tc::is_slice_t(arg.ty) && arg.hasslot {
+            let slot = core::val_slot(arg).roots;
+            for j in 0..core::len(slot.alts) {
+                let a = core::roots_alt(slot, j);
+                if a.root >= 0 && a.exact {
+                    let st = core::Core::vardefs()[a.root].ty;
+                    if st >= 0 && tc::is_slice_t(st) {
+                        exclusive_live_holder(ctx, a.root, true);
+                    }
+                }
+            }
+        }
+        for j in 0..core::len(arg.prov.roots.alts) {
+            let root = core::roots_alt(arg.prov.roots, j).root;
+            if root < 0 || core::contains(seen, root) {
+                continue;
+            }
+            let def = core::Core::vardefs()[root];
+            if def.ty < 0 || is_ref_or_slice(def.ty) {
+                continue;
+            }
+            // The originating lend keeps its owned storage through the
+            // receiver borrow. Its self-views conflict only when otherwise
+            // live; a separate argument borrowing it remains a conflict.
+            let owns_target = root == ctx.root || core::Core::vardefs()[ctx.root].component_owner == root;
+            if i == lent_arg && owns_target {
+                continue;
+            }
+            seen = core::push(seen, root);
+            exclusive_live_holder(ctx, root, true);
+            if class_of(def.ty) == core::SizeClass.Root {
+                for k in 0..core::len(def.components) {
+                    let component = core::at(def.components, k);
+                    if component >= 0 && component != ctx.root {
+                        exclusive_live_holder(ctx, component, true);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A holder's exclusive array-reference fields carry the authority used by
+// the call. Its ordinary interior references are the borrows that conflict.
+// Judge typed views rather than every root in the holder's flattened event
+// history, which also contains those authority fields.
+fn exclusive_live_holder(ctx: LiveCtx&, v: i64, borrowed: bool = false) {
+    let t = core::Core::vardefs()[v].ty;
+    if t < 0 || core::Core::vardefs()[v].is_global {
+        return;
+    }
+    let is_ref = is_ref_or_slice(t) && core::Core::vardefs()[v].component_owner < 0;
+    if !is_ref && !holds_plain_ref(t) {
+        return;
+    }
+    if is_ref && !core::Core::vardefs()[v].ref_root_known {
+        return;
+    }
+    let captured = !is_ref && core::Core::vardefs()[v].owner_spec >= 0
+        && core::Core::vardefs()[v].owner_spec != ctx.current;
+    if captured {
+        // Captured storage is judged with the caller's current emptying
+        // facts, not with the outer activation's entire recorded history.
+        if borrowed || used_after(v) {
+            var p = core::prov_default();
+            core::roots_set(p.roots, v, true, -1, false);
+            exclusive_live_view(ctx, tcb_view(p, t, true, true, false), core::Core::vardefs()[v].name, t);
+        }
+    }
+    let mark = tc::Tc::liveviews().len;
+    if is_ref {
+        let def = core::Core::vardefs()[v];
+        live_views(def.ref_prov, t, false, def.is_var, false, v, ctx.growonly, ctx.arrtype, true);
+    } else {
+        var from = live_event_base(v);
+        if captured {
+            // Stores made by this activation before the lend are concrete
+            // conflicts here, even though incoming contents stay conditional.
+            let start = core::spec_at(ctx.current).record.event_start;
+            if start > from {
+                from = start;
+            }
+        }
+        var since = 0;
+        let loaded = load_type(t);
+        if !tc::Tc::st().pathslive && killed_for(v, v, loaded, ctx.arrtype, since) && since > from {
+            from = since;
+        }
+        recorded_views(v, from, t, tcb_seen_new(), true);
+    }
+    if borrowed || used_after(v) {
+        let end = tc::Tc::liveviews().len;
+        let name = core::Core::vardefs()[v].name;
+        for i in mark..end {
+            exclusive_live_view(ctx, tc::Tc::liveviews()[i], name, t);
+        }
+    }
+    tc::Tc::trim_liveviews(mark);
+}
+
+// Direct typed stores identify the slot supplying the authority. Other
+// fields of the same pointee type must retain their independent borrows;
+// unknown and recursively reached views remain conservative.
+fn exclusive_view_borrow(view: LiveView) -> bool {
+    if view.contents || view.inplace || view.pointee < 0 || view.slot_type < 0
+        || class_of(view.pointee) != core::SizeClass.Resizable {
+        return true;
+    }
+    let slot = core::Core::types()[view.slot_type];
+    match slot.kind {
+        Ref r => {
+            return !slot.excl_ || !type_eq(load_type(r.sub), load_type(view.pointee));
+        },
+        _ => {
+            return true;
+        },
+    }
+}
+
+// Owner-component lends name their declared field in this diagnostic.
+// Keep capability/instance/global and nested paths qualified. This changes
+// only formatting after a conflict; summary and path identities stay intact.
+fn exclusive_component_display(root: i64, what: i64, param: i64, arg: core::Val) -> i64 {
+    let d = core::Core::vardefs()[root];
+    if d.is_global || d.component_owner < 0 || d.component_base < 0
+        || d.component_field < 0 || what != var_display(root) {
+        return what;
+    }
+    // Only a lend of the whole immediate owner names its declared field.
+    // An explicit lend of s.field keeps the caller's qualified spelling.
+    if param < 0 || !core::roots_exact(arg.prov.roots) || core::roots_root(arg.prov.roots) != d.component_owner {
+        return what;
+    }
+    match core::Core::types()[param].kind {
+        Ref r => {
+            if !type_eq(core::plain_of(r.sub), d.component_base) {
+                return what;
+            }
+        },
+        _ => {
+            return what;
+        },
+    }
+    let owner = core::Core::vardefs()[d.component_owner];
+    if owner.is_global || owner.component_owner >= 0 || is_instance_storage(root)
+        || is_instance_storage(d.component_owner)
+        || class_of(d.component_base) != core::SizeClass.Root {
+        return what;
+    }
+    match core::Core::types()[d.component_base].kind {
+        Struct s => {
+            let fields = core::Core::structs()[s.st].fields;
+            if d.component_field < core::len(fields) {
+                let field = core::at(fields, d.component_field);
+                return core::Core::fields()[field].name;
+            }
+        },
+        _ => {},
+    }
+    return what;
+}
+
+fn exclusive_live_view(ctx: LiveCtx&, view: LiveView, name: i64, holder: i64) {
+    if !exclusive_view_borrow(view) {
+        return;
+    }
+    for i in 0..core::len(view.p.roots.alts) {
+        let a = core::roots_alt(view.p.roots, i);
+        // view_judges is a summary-only filter: callers_judge excludes
+        // the same concrete root because normal shrinks checked it first.
+        // A signature lend must also judge those direct local conflicts.
+        if ctx.growonly && !tc::Tc::st().pathslive && view.contents && !view.inplace && view.pointee >= 0
+            && ctx.arrtype >= 0 && !can_hold_view_into(view.pointee, ctx.arrtype) {
+            continue;
+        }
+        var ls = core::liveshrink_default();
+        ls.shrunk = ctx.root;
+        ls.shrunk_exact = ctx.bound < 0;
+        ls.bound = ctx.bound;
+        ls.live = a.root;
+        ls.live_exact = a.exact;
+        ls.live_projected = a.projected;
+        ls.pointee = view.pointee;
+        ls.byte_view = view.p.byte_view;
+        ls.grow_only = ctx.growonly;
+        ls.name = name;
+        ls.contents = view.contents;
+        ls.in_place = view.inplace;
+        ls.exclusive_lend = true;
+        // A parameter's unknown contents are conditional on its caller's
+        // stores. Propagate that relation; do not eagerly treat the whole
+        // abstract holder as a concrete interior reference.
+        if !note_live_shrink(ls, ctx.current) {
+            let section: const u8[:] = if ctx.growonly {
+                " (§5.1)"
+            } else {
+                " (§5.2)"
+            };
+            let shown = live_display(ctx);
+            let prefix = tcb_prefix_with(ctx.prefix, ctx.what, shown);
+            error(ctx.at, core::concat(shrink_conflict(prefix, name, shown), section));
+        }
+    }
+}
+
+// Caller emptying facts may judge a signature obligation before the usual
+// capture-call invalidation only when the completed body has no mutation
+// summary. All other calls retain the conservative post-invalidation path.
+fn readonly_declared_lends(spec: i64) -> bool {
+    if arena_span::len(tc::Tc::st().cur.kills) == 0 {
+        return false;
+    }
+    let sp = core::spec_at(spec);
+    let rec, known = record_of(spec);
+    var declared = false;
+    for i in 0..core::len(rec.live_shrinks) {
+        if core::Core::liveshrinks()[core::at(rec.live_shrinks, i)].exclusive_lend {
+            declared = true;
+        }
+    }
+    if !declared {
+        return false;
+    }
+    if !known || sp.body < 0 || sp.in_progress || sp.in_cycle || sp.is_fun_val || sp.stores_out
+        || fn_is_rec(sp.sf) || rec.event_start != rec.event_end || core::len(rec.class_events) != 0
+        || core::len(rec.shrink_params) != 0 || core::len(rec.shrink_externals) != 0
+        || core::len(rec.shrink_param_bounds) != 0 || core::len(rec.shrink_external_bounds) != 0
+        || core::len(rec.grow_params) != 0 || core::len(rec.grow_externals) != 0 {
+        return false;
+    }
+    // Event lists alone cannot prove purity of an unknown-root write.
+    // The existing reorder proof also rejects assignments, foreign calls,
+    // effects and mutation hidden behind nested callees.
+    let visiting = nodeset_new();
+    nodeset_insert(visiting, spec);
+    return init_order_safe(sp.body, visiting, spec);
+}

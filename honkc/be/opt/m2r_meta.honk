@@ -1,0 +1,312 @@
+// Pre-producer metadata for reusable mem2reg equalities. Snap alone records
+// neither existing Value facts/definitions nor slot alignment/signatures.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import .vsnap;
+import .fold_select;
+
+// Only backing records reachable from this function, never a repeated
+// whole-module fact/signature snapshot. Existing records are immutable during
+// m2r; new validated parameter facts may be appended.
+root struct M2rBacking {
+    owner: i64 = -1, generation: i64 = -1, valid: bool = true,
+    fact_keys: i64[>..] = [], fact_vals: i64[>..] = [],
+    sig_keys: i64[>..] = [], sig_vals: i64[>..] = [],
+    fact_ids: i64[>..] = [], facts: ir::Fact[>..] = [],
+    sig_ids: i64[>..] = [], signatures: ir::Sig[>..] = [],
+    pstart: i64[>..] = [], rstart: i64[>..] = [],
+    params: be::Ty[>..] = [], results: be::Ty[>..] = [],
+    callees: i64[>..] = [], callee_sigs: i64[>..] = [],
+}
+fn m2r_capture_fact(head: i64, b: M2rBacking&, keys: excl i64[>..]&, vals: excl i64[>..]&) / { ir::Ir } {
+    var link = head;
+    while link >= 0 {
+        if link >= ir::Ir::facts().len {
+            b.valid = false;
+            return;
+        }
+        if hm_get(keys, vals, link) >= 0 {
+            return;
+        }
+        if 2 * (b.fact_ids.len + 2) >= keys.len {
+            keys.clear();
+            vals.clear();
+            hm_init(keys, vals, 2 * b.fact_ids.len + 8);
+            for j in 0..b.fact_ids.len {
+                hm_put(keys, vals, b.fact_ids[j], j);
+            }
+        }
+        hm_put(keys, vals, link, b.fact_ids.len);
+        let fact = ir::Ir::facts()[link];
+        b.fact_ids.push(link);
+        b.facts.push(fact);
+        link = fact.next;
+    }
+}
+fn m2r_capture_sig(id: i64, b: M2rBacking&, keys: i64[>..]&, vals: i64[>..]&) / { ir::Ir } {
+    if id < 0 || id >= ir::Ir::sigs().len {
+        b.valid = false;
+        return;
+    }
+    if hm_get(keys, vals, id) >= 0 {
+        return;
+    }
+    let sg = ir::Ir::sigs()[id];
+    if !select_run_valid(sg.params, ir::Ir::tys().len) || !select_run_valid(sg.results, ir::Ir::tys().len) {
+        b.valid = false;
+        return;
+    }
+    hm_put(keys, vals, id, b.sig_ids.len);
+    b.sig_ids.push(id);
+    b.signatures.push(sg);
+    b.pstart.push(b.params.len);
+    b.rstart.push(b.results.len);
+    for k in 0..sg.params.n {
+        b.params.push(ir::Ir::tys()[sg.params.first + k]);
+    }
+    for k in 0..sg.results.n {
+        b.results.push(ir::Ir::tys()[sg.results.first + k]);
+    }
+}
+fn m2r_backing_take(f: i64, s: Snap&, m: SelectMeta&, b: M2rBacking&) / { ir::Ir } {
+    b.owner = f;
+    b.generation = m.func.body_generation;
+    var keys: i64[>..] = [];
+    var vals: i64[>..] = [];
+    hm_init(keys, vals, 0);
+    m2r_capture_fact(m.func.facts, b, excl keys, excl vals);
+    for value in m.values {
+        m2r_capture_fact(value.facts, b, excl keys, excl vals);
+    }
+    for x in s.recs {
+        m2r_capture_fact(x.facts, b, excl keys, excl vals);
+    }
+    b.fact_keys.append(keys);
+    b.fact_vals.append(vals);
+    keys.clear();
+    vals.clear();
+    hm_init(keys, vals, s.recs.len + m.sigrefs.len + 1);
+    m2r_capture_sig(m.func.sig, b, keys, vals);
+    for id in m.sigrefs {
+        m2r_capture_sig(id, b, keys, vals);
+    }
+    for x in s.recs {
+        if x.op == ir::Op.Call || x.op == ir::Op.ReturnCall {
+            if x.ref < 0 || x.ref >= ir::Ir::funcs().len {
+                b.valid = false;
+                continue;
+            }
+            let signature = ir::Ir::funcs()[x.ref].sig;
+            b.callees.push(x.ref);
+            b.callee_sigs.push(signature);
+            m2r_capture_sig(signature, b, keys, vals);
+        }
+    }
+    b.pstart.push(b.params.len);
+    b.rstart.push(b.results.len);
+    b.sig_keys.append(keys);
+    b.sig_vals.append(vals);
+}
+fn m2r_fact_root(head: i64, b: M2rBacking&) -> bool {
+    if head < 0 {
+        return true;
+    }
+    let k = hm_get(b.fact_keys, b.fact_vals, head);
+    return k >= 0 && k < b.fact_ids.len && b.fact_ids[k] == head;
+}
+fn m2r_sig_root(id: i64, b: M2rBacking&) -> bool {
+    let k = hm_get(b.sig_keys, b.sig_vals, id);
+    return k >= 0 && k < b.sig_ids.len && b.sig_ids[k] == id;
+}
+fn m2r_backing_check(f: i64, s: Snap&, m: SelectMeta&, b: M2rBacking&) -> bool / { ir::Ir } {
+    if !b.valid || b.owner != f || b.generation != m.func.body_generation
+        || b.fact_keys.len < 16 || b.sig_keys.len < 16 || b.fact_ids.len != b.facts.len
+        || b.sig_ids.len != b.signatures.len || b.pstart.len != b.sig_ids.len + 1
+        || b.rstart.len != b.sig_ids.len + 1 || b.callees.len != b.callee_sigs.len {
+        return false;
+    }
+    if !m2r_fact_root(m.func.facts, b) || !m2r_sig_root(m.func.sig, b) {
+        return false;
+    }
+    for value in m.values {
+        if !m2r_fact_root(value.facts, b) {
+            return false;
+        }
+    }
+    var call_index = 0;
+    for x in s.recs {
+        if !m2r_fact_root(x.facts, b) {
+            return false;
+        }
+        if x.op == ir::Op.Call || x.op == ir::Op.ReturnCall {
+            if call_index >= b.callees.len || b.callees[call_index] != x.ref {
+                return false;
+            }
+            call_index++;
+        }
+    }
+    if call_index != b.callees.len {
+        return false;
+    }
+    for id in m.sigrefs {
+        if !m2r_sig_root(id, b) {
+            return false;
+        }
+    }
+    for k in 0..b.fact_ids.len {
+        let id = b.fact_ids[k];
+        if id < 0 || id >= ir::Ir::facts().len {
+            return false;
+        }
+        let fact = ir::Ir::facts()[id];
+        let old = b.facts[k];
+        if !m2r_fact_root(old.next, b) {
+            return false;
+        }
+        if fact.kind != old.kind || fact.tier != old.tier || fact.a != old.a || fact.b != old.b
+            || fact.next != old.next || fact.why != old.why {
+            return false;
+        }
+    }
+    for k in 0..b.callees.len {
+        let id = b.callees[k];
+        if id < 0 || id >= ir::Ir::funcs().len || ir::Ir::funcs()[id].sig != b.callee_sigs[k]
+            || !m2r_sig_root(b.callee_sigs[k], b) {
+            return false;
+        }
+    }
+    for k in 0..b.sig_ids.len {
+        let id = b.sig_ids[k];
+        if id < 0 || id >= ir::Ir::sigs().len {
+            return false;
+        }
+        let sg = ir::Ir::sigs()[id];
+        let old = b.signatures[k];
+        if sg.params.first != old.params.first || sg.params.n != old.params.n
+            || sg.results.first != old.results.first || sg.results.n != old.results.n
+            || !select_run_valid(sg.params, ir::Ir::tys().len) || !select_run_valid(sg.results, ir::Ir::tys().len) {
+            return false;
+        }
+        for j in 0..sg.params.n {
+            if ir::Ir::tys()[sg.params.first + j] != b.params[b.pstart[k] + j] {
+                return false;
+            }
+        }
+        for j in 0..sg.results.n {
+            if ir::Ir::tys()[sg.results.first + j] != b.results[b.rstart[k] + j] {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn m2r_meta_check(f: i64, s: Snap&, m: SelectMeta&, backing: M2rBacking&) -> bool / { ir::Ir } {
+    if f < 0 || f >= ir::Ir::funcs().len || m.owner != f || !m2r_backing_check(f, s, m, backing) {
+        return false;
+    }
+    let fr = ir::Ir::funcs()[f];
+    let old = m.func;
+    if fr.name.first != old.name.first || fr.name.n != old.name.n || fr.sig != old.sig || fr.has_body != old.has_body
+        || fr.nvals < old.nvals || old.nvals != s.nvals || old.nvals != m.values.len
+        || fr.bbase != old.bbase || fr.nblocks != old.nblocks || fr.sbase != old.sbase || fr.nslots != old.nslots
+        || fr.gbase != old.gbase || fr.nsigrefs != old.nsigrefs || fr.layout.first != old.layout.first || fr.layout.n != old.layout.n
+        || fr.facts != old.facts || fr.body_generation != old.body_generation || fr.nslots != m.slots.len
+        || fr.nslots != s.slots.len || fr.nsigrefs != m.sigrefs.len || fr.name.n != m.name.len {
+        return false;
+    }
+    if !select_run_valid(ir::Run { first: fr.vbase, n: fr.nvals }, ir::Ir::values().len)
+        || !select_run_valid(ir::Run { first: fr.sbase, n: fr.nslots }, ir::Ir::slots().len)
+        || !select_run_valid(ir::Run { first: fr.gbase, n: fr.nsigrefs }, ir::Ir::sigrefs().len)
+        || !select_run_valid(fr.layout, ir::Ir::lists().len) || !select_run_valid(fr.name, ir::Ir::bytes().len)
+        || fr.sig < 0 || fr.sig >= ir::Ir::sigs().len {
+        return false;
+    }
+    // Physical vbase relocation is permitted. Unlinking a checked old Load
+    // undefines its result and clears its facts; all other old records remain
+    // exact. Only new witnessed parameters acquire new fact heads.
+    var placed_keys: i64[>..] = [];
+    var placed_vals: i64[>..] = [];
+    placed_now(f, placed_keys, placed_vals);
+    for v in 0..old.nvals {
+        let d = ir::Ir::values()[fr.vbase + v];
+        let prior = m.values[v];
+        if d.ty != prior.ty || d.at != prior.at || d.idx != prior.idx {
+            return false;
+        }
+        if d.def != prior.def || d.facts != prior.facts {
+            let k = hm_get(s.hkeys, s.hvals, prior.at);
+            if prior.def != ir::Def.Result || d.def != ir::Def.Undef || d.facts != -1
+                || k < 0 || k >= s.recs.len || s.recs[k].op != ir::Op.Load
+                || hm_get(placed_keys, placed_vals, prior.at) >= 0
+                || prior.idx < 0 || prior.idx >= s.recs[k].results.n
+                || s.res[s.rstart[k] + prior.idx] != v {
+                return false;
+            }
+        }
+    }
+    for v in old.nvals..fr.nvals {
+        let d = ir::Ir::values()[fr.vbase + v];
+        if d.def == ir::Def.Param {
+            if d.at < fr.bbase || d.at >= fr.bbase + fr.nblocks {
+                return false;
+            }
+            let ps = ir::Ir::blocks()[d.at].params;
+            if !select_run_valid(ps, ir::Ir::lists().len) || d.idx < 0 || d.idx >= ps.n || ir::at(ps, d.idx) != fr.vbase + v {
+                return false;
+            }
+            // m2r_param_facts independently validates each witnessed parameter.
+        } else if d.def == ir::Def.Result {
+            if d.at < 0 || d.at >= ir::Ir::insts().len || d.facts != -1 {
+                return false;
+            }
+            let x = ir::Ir::insts()[d.at];
+            if x.blk < fr.bbase || x.blk >= fr.bbase + fr.nblocks || x.facts != -1 || x.ty != d.ty
+                || (x.op != ir::Op.Iconst && x.op != ir::Op.F32const && x.op != ir::Op.F64const
+                    && !(x.op == ir::Op.Splat && select_run_valid(x.args, ir::Ir::lists().len) && canon(f, v) == V_ZERO))
+                || !select_run_valid(x.results, ir::Ir::lists().len) || d.idx < 0 || d.idx >= x.results.n
+                || ir::at(x.results, d.idx) != fr.vbase + v {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    for k in 0..fr.nslots {
+        let slot = ir::Ir::slots()[fr.sbase + k];
+        if slot.align != m.slots[k].align || (slot.size != m.slots[k].size && slot.size != 0) {
+            return false;
+        }
+    }
+    for k in 0..fr.nsigrefs {
+        if ir::Ir::sigrefs()[fr.gbase + k] != m.sigrefs[k] {
+            return false;
+        }
+    }
+    for k in 0..fr.name.n {
+        if ir::Ir::bytes()[fr.name.first + k] != m.name[k] {
+            return false;
+        }
+    }
+    let sg = ir::Ir::sigs()[fr.sig];
+    if sg.params.first != m.signature.params.first || sg.params.n != m.signature.params.n
+        || sg.results.first != m.signature.results.first || sg.results.n != m.signature.results.n
+        || sg.params.n != m.params.len || sg.results.n != m.results.len
+        || !select_run_valid(sg.params, ir::Ir::tys().len) || !select_run_valid(sg.results, ir::Ir::tys().len) {
+        return false;
+    }
+    for k in 0..sg.params.n {
+        if ir::Ir::tys()[sg.params.first + k] != m.params[k] {
+            return false;
+        }
+    }
+    for k in 0..sg.results.n {
+        if ir::Ir::tys()[sg.results.first + k] != m.results[k] {
+            return false;
+        }
+    }
+    return true;
+}

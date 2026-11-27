@@ -43,11 +43,13 @@ fn note_live_shrink(ls: core::LiveShrink, current: i64) -> bool {
         if ls.in_place && ls.pointee >= 0 {
             moves = tc::class_of(ls.pointee) != core::SizeClass.Fixed;
         }
+        // An exclusive lend also conflicts with a borrow of the whole
+        // array, even when a shrink could only free its elements.
         var mayfree = false;
         if moves {
             mayfree = tc::shrink_may_move(s, ls.bound, ls.pointee);
         } else {
-            mayfree = tc::shrink_may_free(s, ls.bound, ls.grow_only, ls.pointee, ls.byte_view);
+            mayfree = tc::shrink_may_free(s, ls.bound, ls.grow_only || ls.exclusive_lend, ls.pointee, ls.byte_view);
         }
 
         if !mayfree && !ls.shrunk_exact && ls.bound < 0 {
@@ -62,7 +64,7 @@ fn note_live_shrink(ls: core::LiveShrink, current: i64) -> bool {
                     mayfree = mayfree || tc::shrink_may_move(s, t, ls.pointee);
                 } else {
                     mayfree = mayfree || (tc::grow_only_tail(arr) == ls.grow_only
-                        && tc::shrink_may_free(s, arr, ls.grow_only, ls.pointee, ls.byte_view));
+                        && tc::shrink_may_free(s, arr, ls.grow_only || ls.exclusive_lend, ls.pointee, ls.byte_view));
                 }
             }
         }
@@ -91,7 +93,7 @@ fn note_live_shrink(ls: core::LiveShrink, current: i64) -> bool {
         let eid = core::at(existing, idx);
         let e = core::Core::liveshrinks()[eid];
         if e.shrunk != s || e.live != l || (e.bound >= 0) != (ls.bound >= 0) || e.contents != ls.contents
-            || e.in_place != ls.in_place || e.grow_only != ls.grow_only {
+            || e.in_place != ls.in_place || e.grow_only != ls.grow_only || e.exclusive_lend != ls.exclusive_lend {
             continue;
         }
         if e.bound >= 0 && ls.bound >= 0 && !tc::type_eq(e.bound, ls.bound) {
@@ -345,7 +347,7 @@ fn apply_callee_live_shrinks(at_: i64, spec: i64, argvals: core::List, name: i64
     apply_callee_live_shrinks(at_, spec, argvals, core::text(name));
 }
 
-fn apply_callee_live_shrinks(at_: i64, spec: i64, argvals: core::List, name: const u8[:]) {
+fn apply_callee_live_shrinks(at_: i64, spec: i64, argvals: core::List, name: const u8[:], declared_only: bool = false, skip_declared: bool = false) {
     let record, has_rec = tc::record_of(spec);
     if !has_rec || core::len(record.live_shrinks) == 0 {
         return;
@@ -399,6 +401,9 @@ fn apply_callee_live_shrinks(at_: i64, spec: i64, argvals: core::List, name: con
     let params = core::spec_at(spec).params;
     for k in 0..core::len(record.live_shrinks) {
         let orig = core::Core::liveshrinks()[core::at(record.live_shrinks, k)];
+        if (declared_only && !orig.exclusive_lend) || (skip_declared && orig.exclusive_lend) {
+            continue;
+        }
 
         let shrunk = map_callee_roots(spec, orig.shrunk, orig.shrunk_exact, false, args, views);
         let live = map_callee_roots(spec, orig.live, orig.live_exact, orig.live_projected, args, views);
@@ -481,6 +486,15 @@ fn apply_callee_live_shrinks(at_: i64, spec: i64, argvals: core::List, name: con
 
                 if !contents {
                     cl_process(cx, ls);
+                } else if orig.exclusive_lend && !tc::is_class_root(la.root)
+                    && core::Core::vardefs()[la.root].ty >= 0
+                    && core::Core::vardefs()[la.root].owner_spec != caller {
+                    // Keep a captured holder conditional until its owning
+                    // activation supplies the current field-emptying facts.
+                    var x = ls;
+                    x.contents = true;
+                    x.pointee = held;
+                    cl_process(cx, x);
                 } else if tc::is_temp(la.root) && !cl_temps_have(temps, la.root) {
                     var x = ls;
                     x.contents = false;
@@ -494,10 +508,26 @@ fn apply_callee_live_shrinks(at_: i64, spec: i64, argvals: core::List, name: con
                     core::roots_add_alt(lp.roots, la);
                     lp.byte_view = orig.byte_view;
                     let vmark2 = tc::Tc::liveviews().len;
-                    tc::held_views(tc::HeldViewsQuery { p: lp, held: held, isvar: false, temps: temps, base: -1, arrtype: -1 });
+                    let base = if orig.exclusive_lend {
+                        la.root
+                    } else {
+                        -1
+                    };
+                    let arrtype = if orig.exclusive_lend {
+                        tc::shrunk_type(sa.root, ls.bound)
+                    } else {
+                        -1
+                    };
+                    tc::held_views(tc::HeldViewsQuery { p: lp, held: held, isvar: false, temps: temps, base: base,
+                        arrtype: arrtype, exclusive_lend: orig.exclusive_lend });
                     let nv = tc::Tc::liveviews().len - vmark2;
                     for vi in 0..nv {
                         let w = tc::Tc::liveviews()[vmark2 + vi];
+                        // A declared lend's holder also contains the
+                        // exclusive reference supplying its authority.
+                        if orig.exclusive_lend && !tc::exclusive_view_borrow(w) {
+                            continue;
+                        }
                         for bi in 0..core::len(w.p.roots.alts) {
                             let b = core::roots_alt(w.p.roots, bi);
                             var x = ls;
@@ -507,6 +537,9 @@ fn apply_callee_live_shrinks(at_: i64, spec: i64, argvals: core::List, name: con
                             x.pointee = w.pointee;
                             x.byte_view = w.p.byte_view;
                             x.contents = w.contents;
+                            // Expanding a holder cannot erase the original
+                            // obligation to keep variable-size storage still.
+                            x.in_place = ls.in_place || w.inplace;
                             if x.live >= 0 {
                                 cl_process(cx, x);
                             }

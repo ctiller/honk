@@ -1,0 +1,294 @@
+// Pre-TC method lookup uses a receiver type only where syntax or an
+// exact lexical binding fixes it. Unknown receivers do not justify
+// renaming the call to a lexical function ahead of a possible nominal one.
+namespace le;
+import core.core;
+import core.list;
+import core.sym;
+import core.builtins;
+import core.core_ast_scopes;
+import core.core_ast_names;
+import front.clone_walk;
+import .le_state;
+import .le_rows;
+
+// Only syntax with a fixed kind or nominal identity supplies a receiver
+// type before TC. An unknown expression never inherits an outer binding.
+fn method_syntax_type(node: i64) -> i64 {
+    if node < 0 {
+        return -1;
+    }
+    return match core::Core::nodes()[node].kind {
+        IntLit x => core::at(core::Core::sc().int_types, 3),
+        FltLit x => core::at(core::Core::sc().flt_types, 1),
+        BoolLit x => core::Core::sc().bool_type,
+        StrLit x => -3,
+        ArrayLit x => -2,
+        StructLit x => x.ty,
+        AsCast x => x.ty,
+        _ => -1,
+    };
+}
+
+fn method_parameter_binding(params: core::List, name: i64, bound: i64) -> i64 {
+    for i in 0..core::len(params) {
+        let p = core::Core::params()[core::at(params, i)];
+        if p.name == name {
+            return p.ty;
+        }
+    }
+    return bound;
+}
+
+fn method_declares(node: i64, name: i64) -> bool {
+    return match core::Core::nodes()[node].kind {
+        FnDecl f => core::Core::functions()[f.v].name == name,
+        StructDecl s => core::Core::structs()[s.v].name == name,
+        EnumDecl e => core::Core::enums()[e.v].name == name,
+        AliasDecl a => core::Core::aliases()[a.v].name == name,
+        EffectDecl e => core::Core::effects()[e.v].name == name,
+        HandlerDecl h => core::Core::handlers()[h.v].name == name,
+        _ => false,
+    };
+}
+
+// Follow the exact identifier's AST path. Block bindings start after their
+// initializer and disappear on leaving that block; sibling binders do not
+// affect this use. The type is only a conservative pre-TC lookup hint.
+fn method_binding_at(node: i64, use: i64, name: i64, bound: i64, depth: i64) -> i64, bool {
+    if node < 0 || depth > 128 {
+        return -1, false;
+    }
+    if node == use {
+        return bound, true;
+    }
+    match core::Core::nodes()[node].kind {
+        Block b => {
+            var current = bound;
+            for i in 0..core::len(b.stmts) {
+                if method_declares(core::at(b.stmts, i), name) {
+                    current = -1;
+                }
+            }
+            for i in 0..core::len(b.stmts) {
+                let stmt = core::at(b.stmts, i);
+                let t, found = method_binding_at(stmt, use, name, current, depth + 1);
+                if found {
+                    return t, true;
+                }
+                match core::Core::nodes()[stmt].kind {
+                    VarDecl v => {
+                        if core::contains(v.names, name) {
+                            current = v.ty;
+                            if current < 0 && core::len(v.names) == 1 && core::len(v.inits) == 1 {
+                                let init = core::at(v.inits, 0);
+                                current = method_syntax_type(init);
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            return method_binding_at(b.tail, use, name, current, depth + 1);
+        },
+        FnDecl f => {
+            return -1, false;
+        },
+        // Expanded binders have no fixed pre-TC type. Do not let an
+        // enclosing same-name parameter justify narrowing their calls.
+        ConstFor c => {
+            let cf = core::Core::constfors()[c.v];
+            let inner = if core::contains(cf.names, name) {
+                -1
+            } else {
+                bound
+            };
+            var result = -1;
+            var found = false;
+            clone::children(node) {
+                child => {
+                    if !found {
+                        let t, hit = method_binding_at(child, use, name, inner, depth + 1);
+                        if hit {
+                            result = t;
+                            found = true;
+                        }
+                    }
+                }
+            };
+            return result, found;
+        },
+        InlineBlock b => {
+            return method_binding_at(b.body, use, name, -1, depth + 1);
+        },
+        FunVal f => {
+            let inner = method_parameter_binding(f.params, name, bound);
+            return method_binding_at(f.body, use, name, inner, depth + 1);
+        },
+        ForLoop f => {
+            let t, found = method_binding_at(f.iter, use, name, bound, depth + 1);
+            if found {
+                return t, true;
+            }
+            var inner = bound;
+            if f.var_ == name {
+                inner = f.var_type;
+            }
+            if f.idx_var == name {
+                inner = f.idx_type;
+            }
+            return method_binding_at(f.body, use, name, inner, depth + 1);
+        },
+        MatchExpr m => {
+            let t, found = method_binding_at(m.scrutinee, use, name, bound, depth + 1);
+            if found {
+                return t, true;
+            }
+            for i in 0..core::len(m.arms) {
+                let arm = core::Core::arms()[core::at(m.arms, i)];
+                var inner = bound;
+                if arm.binder == name
+                    || arm.pat >= 0 && core::Core::patterns()[arm.pat].binder == name {
+                    inner = -1;
+                }
+                let at, af = method_binding_at(arm.body, use, name, inner, depth + 1);
+                if af {
+                    return at, true;
+                }
+            }
+            return -1, false;
+        },
+        WithExpr w => {
+            for i in 0..core::len(w.handler_args) {
+                let t, found = method_binding_at(core::at(w.handler_args, i), use, name, bound, depth + 1);
+                if found {
+                    return t, true;
+                }
+            }
+            for i in 0..core::len(w.inline_members) {
+                let m = core::Core::hmembers()[core::at(w.inline_members, i)];
+                let inner = method_parameter_binding(m.params, name, bound);
+                let t, found = method_binding_at(m.body, use, name, inner, depth + 1);
+                if found {
+                    return t, true;
+                }
+            }
+            return method_binding_at(w.body, use, name, bound, depth + 1);
+        },
+        _ => {},
+    }
+    var result = -1;
+    var found = false;
+    clone::children(node) {
+        child => {
+            if !found {
+                let t, hit = method_binding_at(child, use, name, bound, depth + 1);
+                if hit {
+                    result = t;
+                    found = true;
+                }
+            }
+        }
+    };
+    return result, found;
+}
+
+fn method_identifier_type(ctx: i64, use: i64, name: i64) -> i64 {
+    var body = le::Le::st().sw_receiver_body;
+    var params = le::Le::st().sw_receiver_params;
+    if ctx >= 0 {
+        let f = core::Core::functions()[ctx];
+        body = f.body;
+        params = f.params;
+    }
+    if body < 0 {
+        return -1;
+    }
+    // Key by executable identifier ID and its lexical body, including
+    // default handler bodies that have no enclosing function ID.
+    let key = LocalMembership { set: body, name: use };
+    let cached = le::Le::method_receiver_types().get(key);
+    if cached {
+        return cached;
+    }
+    let param = method_parameter_binding(params, name, -1);
+    let t, found = method_binding_at(body, use, name, param, 0);
+    let result = if found {
+        t
+    } else {
+        -1
+    };
+    le::Le::method_receiver_types().insert(key, result);
+    return result;
+}
+
+fn method_receiver_type(ctx: i64, obj: i64) -> i64 {
+    var t = method_syntax_type(obj);
+    match core::Core::nodes()[obj].kind {
+        Ident x => {
+            let leaf, ns, qualified = core::split_name(x.name, x.ns);
+            if !qualified {
+                t = method_identifier_type(ctx, obj, leaf);
+            }
+        },
+        _ => {},
+    }
+    if t == -2 || t == -3 {
+        return t;
+    }
+    if t < 0 {
+        return -1;
+    }
+    match core::Core::types()[t].kind {
+        Ref r => {
+            t = r.sub;
+        },
+        _ => {}
+    }
+    return match core::Core::types()[t].kind {
+        PrimInt p => t,
+        PrimFloat p => t,
+        PrimBool => t,
+        Array a => t,
+        Slice s => t,
+        Struct s => t,
+        Enum e => t,
+        Variant v => t,
+        _ => -1,
+    };
+}
+
+// Callee set, whether lookup is fixed, and the name copy_for must use.
+fn method_callee(ctx: i64, obj: i64, name: i64, ns: i64) -> Callee, bool, i64 {
+    var t = method_receiver_type(ctx, obj);
+    if t < 0 && t != -2 && t != -3 {
+        return resolve(ctx, name, ns), false, name;
+    }
+    var array = t == -2;
+    if t >= 0 {
+        match core::Core::types()[t].kind {
+            Array a => {
+                array = true;
+            },
+            _ => {}
+        }
+    }
+    if array {
+        let bi = core::lookup_builtin(name);
+        if bi >= 0 {
+            let bd = core::builtin_def(bi);
+            if (bd.flags & core::BF_MEMBER) != 0 && (bd.flags & core::BF_PROPERTY) == 0 {
+                return callee_none(), true, name;
+            }
+        }
+    }
+    if t < 0 {
+        t = core::at(core::Core::sc().int_types, 3);
+    }
+    let std = ctx >= 0 && core::std_at(core::Core::functions()[ctx].line);
+    let primary = core::receiver_methods(name, t, std);
+    if core::len(primary) > 0 {
+        return callee_fns(primary), true, core::qualified_abs(core::nominal_ns(t), name);
+    }
+    return resolve(ctx, name, ns), true, name;
+}

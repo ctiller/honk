@@ -1,0 +1,249 @@
+// Bounded exact CFG expansion. Never moves an effect or removes a check.
+// This producer must only be enabled with an independent expansion check.
+namespace beopt;
+import demand.be_ir;
+import be.ir.ir;
+import be.ir.build;
+import be.ir.edit;
+import be.ir.cfg_edit;
+
+root struct InlineMap {
+    callee: i64 = -1,
+    site: i64 = -1,
+    continuation: i64 = -1,
+    blocks: i64[>..] = [],
+    values: i64[>..] = [],
+    insts: i64[>..] = [],
+    originals: i64[>..] = [],
+}
+
+fn leaf_available(v: i64, fr: ir::Func, laid: const bool[:]) -> bool / { ir::Ir } {
+    let x = ir::Ir::values()[v];
+    let b = if x.def == ir::Def.Param {
+        x.at
+    } else if x.def == ir::Def.Result {
+        ir::Ir::insts()[x.at].blk
+    } else {
+        -1
+    };
+    return b >= fr.bbase && b < fr.bbase + fr.nblocks && laid[b - fr.bbase];
+}
+
+// The limits bound generic code growth, independently of function names.
+fn leaf_eligible(g: i64) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[g];
+    if !fr.has_body || fr.facts >= 0 || fr.layout.n == 0 || fr.layout.n > 6 {
+        return false;
+    }
+    var laid: bool[>..] = [];
+    var indegree: i64[>..] = [];
+    laid.resize(fr.nblocks, false);
+    indegree.resize(fr.nblocks, 0);
+    for k in 0..fr.layout.n {
+        laid[ir::at(fr.layout, k) - fr.bbase] = true;
+    }
+    var count = 0;
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        let trap = ir::Ir::insts()[ir::Ir::blocks()[b].last].op == ir::Op.Trap;
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            count++;
+            if count > 32 || x.op == ir::Op.Store || x.op == ir::Op.StackAddr
+                || x.op == ir::Op.CallIndirect || x.op == ir::Op.ReturnCall
+                || (x.op == ir::Op.Call && !trap) {
+                return false;
+            }
+            for j in 0..x.args.n {
+                if !leaf_available(ir::at(x.args, j), fr, laid) {
+                    return false;
+                }
+            }
+            for c in x.calls.first..x.calls.first + x.calls.n {
+                let ca = ir::Ir::calls()[c].args;
+                for j in 0..ca.n {
+                    if !leaf_available(ir::at(ca, j), fr, laid) {
+                        return false;
+                    }
+                }
+                let d = ir::Ir::calls()[c].dest - fr.bbase;
+                if d < 0 || d >= fr.nblocks || !laid[d] {
+                    return false;
+                }
+                indegree[d]++;
+            }
+            i = x.next;
+        }
+    }
+    // Independent of layout order: a cycle leaves nodes after Kahn removal.
+    var done: bool[>..] = [];
+    done.resize(fr.nblocks, false);
+    var removed = 0;
+    loop {
+        var pick = -1;
+        for k in 0..fr.layout.n {
+            let b = ir::at(fr.layout, k) - fr.bbase;
+            if !done[b] && indegree[b] == 0 {
+                pick = b;
+                break;
+            }
+        }
+        if pick < 0 {
+            break;
+        }
+        done[pick] = true;
+        removed++;
+        let cs = ir::Ir::insts()[ir::Ir::blocks()[fr.bbase + pick].last].calls;
+        for c in cs.first..cs.first + cs.n {
+            indegree[ir::Ir::calls()[c].dest - fr.bbase]--;
+        }
+    }
+    return removed == fr.layout.n;
+}
+
+fn inline_values(r: ir::Run, base: i64, m: const i64[:]) -> ir::Run / { ir::Ir } {
+    var out: i64[>..] = [];
+    for j in 0..r.n {
+        let v = ir::at(r, j) - base;
+        if v < 0 || v >= m.len || m[v] < 0 {
+            abort("inline: unmapped operand");
+        }
+        out.push(m[v]);
+    }
+    return ir::list_of(out);
+}
+
+// One already verified ordinary call. w comes empty. The caller is closed
+// again on return; all old result ids now name continuation parameters.
+fn inline_leaf(f: i64, site: i64, w: InlineMap&) -> bool / { ir::Ir } {
+    let old = ir::Ir::insts()[site];
+    let caller = ir::Ir::funcs()[f];
+    var found = false;
+    for k in 0..caller.layout.n {
+        var i = ir::Ir::blocks()[ir::at(caller.layout, k)].first;
+        while i >= 0 {
+            if i == site {
+                found = true;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    if !found || old.op != ir::Op.Call || old.ref == f || !leaf_eligible(old.ref) {
+        return false;
+    }
+    let g = ir::Ir::funcs()[old.ref];
+    ir::reopen_cfg(f);
+    // Reopening can renumber the actual operands/results. Read them now.
+    let call = ir::Ir::insts()[site];
+    let b = call.blk;
+    let tail = ir::Ir::blocks()[b].last;
+    w.callee = call.ref;
+    w.site = site;
+    w.blocks.resize(g.nblocks, -1);
+    w.values.resize(g.nvals, -1);
+    for k in 0..g.layout.n {
+        let ob = ir::at(g.layout, k);
+        let nb = ir::create_block();
+        w.blocks[ob - g.bbase] = nb;
+        let ps = ir::Ir::blocks()[ob].params;
+        for j in 0..ps.n {
+            let ov = ir::at(ps, j);
+            let nv = ir::block_param(nb, ir::ty_of(ov));
+            ir::Ir::values()[nv].facts = ir::Ir::values()[ov].facts;
+            w.values[ov - g.vbase] = nv;
+        }
+    }
+    let cont = ir::create_block();
+    w.continuation = cont;
+    ir::Ir::blocks()[cont].params = call.results;
+    ir::Ir::blocks()[cont].first = call.next;
+    ir::Ir::blocks()[cont].last = tail;
+    for j in 0..call.results.n {
+        let v = ir::at(call.results, j);
+        ir::Ir::values()[v].def = ir::Def.Param;
+        ir::Ir::values()[v].at = cont;
+        ir::Ir::values()[v].idx = j;
+    }
+    var suffix = call.next;
+    while suffix >= 0 {
+        ir::Ir::insts()[suffix].blk = cont;
+        suffix = ir::Ir::insts()[suffix].next;
+    }
+    // Allocate all results first, so even unreachable block order imposes
+    // no additional dominance assumption on cloning.
+    for k in 0..g.layout.n {
+        let ob = ir::at(g.layout, k);
+        var oi = ir::Ir::blocks()[ob].first;
+        while oi >= 0 {
+            let x = ir::Ir::insts()[oi];
+            let ni = ir::Ir::insts().len;
+            var nx = x;
+            nx.blk = w.blocks[ob - g.bbase];
+            nx.next = -1;
+            nx.args = ir::Run {};
+            nx.calls = ir::Run {};
+            nx.results = ir::Run {};
+            ir::Ir::insts().push(nx);
+            var rs: i64[>..] = [];
+            for j in 0..x.results.n {
+                let ov = ir::at(x.results, j);
+                let nv = ir::new_value(ir::ty_of(ov), ir::Def.Result, ni, j);
+                ir::Ir::values()[nv].facts = ir::Ir::values()[ov].facts;
+                w.values[ov - g.vbase] = nv;
+                rs.push(nv);
+            }
+            ir::Ir::insts()[ni].results = ir::list_of(rs);
+            ir::append_inst(nx.blk, ni);
+            w.originals.push(oi);
+            w.insts.push(ni);
+            oi = x.next;
+        }
+    }
+    for q in 0..w.insts.len {
+        let x = ir::Ir::insts()[w.originals[q]];
+        let ni = w.insts[q];
+        let args = inline_values(x.args, g.vbase, w.values);
+        if x.op == ir::Op.Return {
+            let c = ir::Ir::calls().len;
+            ir::Ir::calls().push(ir::BlockCall { dest: cont, args: args });
+            ir::Ir::insts()[ni].op = ir::Op.Jump;
+            ir::Ir::insts()[ni].calls = ir::Run { first: c, n: 1 };
+        } else {
+            ir::Ir::insts()[ni].args = args;
+            let c = ir::Ir::calls().len;
+            for oc in x.calls.first..x.calls.first + x.calls.n {
+                let bc = ir::Ir::calls()[oc];
+                let a = inline_values(bc.args, g.vbase, w.values);
+                ir::Ir::calls().push(ir::BlockCall { dest: w.blocks[bc.dest - g.bbase], args: a });
+            }
+            ir::Ir::insts()[ni].calls = ir::Run { first: c, n: x.calls.n };
+        }
+    }
+    let c = ir::Ir::calls().len;
+    ir::Ir::calls().push(ir::BlockCall { dest: w.blocks[ir::at(g.layout, 0) - g.bbase], args: call.args });
+    ir::Ir::insts()[site].op = ir::Op.Jump;
+    ir::Ir::insts()[site].args = ir::Run {};
+    ir::Ir::insts()[site].results = ir::Run {};
+    ir::Ir::insts()[site].calls = ir::Run { first: c, n: 1 };
+    ir::Ir::insts()[site].next = -1;
+    ir::Ir::blocks()[b].last = site;
+    var layout: i64[>..] = [];
+    let fr = ir::Ir::funcs()[f];
+    for k in 0..fr.layout.n {
+        let ob = ir::at(fr.layout, k);
+        layout.push(ob);
+        if ob == b {
+            for j in 0..g.layout.n {
+                layout.push(w.blocks[ir::at(g.layout, j) - g.bbase]);
+            }
+            layout.push(cont);
+        }
+    }
+    for nb in layout {
+        ir::Ir::blocks()[nb].placed = true;
+    }
+    ir::Ir::funcs()[f].layout = ir::list_of(layout);
+    ir::close_cfg();
+    return true;
+}

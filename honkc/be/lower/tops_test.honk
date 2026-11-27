@@ -1,0 +1,271 @@
+// Internal top-cache checks: executable IR before/after, verifier and
+// optimizer validators, descriptor escape fallback, and loop promotion.
+import os;
+import honkc from "../..";
+import honkc.be.types;
+import honkc.be.ir.ir;
+import honkc.be.ir.build;
+import honkc.be.ir.verify;
+import honkc.be.ir.print;
+import honkc.be.ir.interp;
+import honkc.be.opt.opt;
+import honkc.be.opt.util;
+import honkc.be.lower.tops;
+import honkc.be.lower.tops_prov;
+import honkc.be.obj.obj;
+import honkc.be.x64.emit_obj;
+import honkc.be.x64.isel;
+
+fn check(ok: bool, why: const u8[:]) {
+    if !ok {
+        abort(why);
+    }
+}
+
+// Both allocators must preserve the cache across fixed-register calls.
+fn native_sample(expected: u64, id: i64) / { ir::Ir, Os } {
+    if !Fs::is_dir("build") {
+        Fs::make_dir("build");
+    }
+    if !Fs::is_dir("build/be_lower_tops") {
+        Fs::make_dir("build/be_lower_tops");
+    }
+    for how in [x64::Alloc.Ra, x64::Alloc.Spill] {
+        var object = obj::Obj {};
+        obj::init(object, obj::Machine.X86_64);
+        var module = x64::Module {};
+        x64::compile_module(object, "tc_", how, module);
+        check(module.ra_errors.len == 0, module.ra_errors);
+        let allocator = if how == x64::Alloc.Ra {
+            "ra"
+        } else {
+            "spill"
+        };
+        let stem = f"build/be_lower_tops/case{id}_{allocator}";
+        check(obj::write(object, f"{stem}.o"), "write object");
+        let cpath = f"{stem}.c";
+        let opath = f"{stem}.o";
+        let source = f"#include <stdint.h>\nextern uint64_t tc_entry(void);\nint main(void) {{ return tc_entry() != UINT64_C({expected}); }}\n";
+        match Fs::write_file(f"{stem}.c", source) {
+            Ok v => {},
+            Err e => abort("write native harness"),
+        }
+        var out: u8[>..] = [];
+        var err: u8[>..] = [];
+        match Process::run(["cc", "-std=c99", "-pedantic", "-Wall", "-Wextra", "-Werror", cpath[..], opath[..], "-o", stem[..]], "", out, err) {
+            Ok v => check(v.value == 0, err),
+            Err e => abort("link native harness"),
+        }
+        let executable: const u8[:] = stem[..];
+        match Process::run([executable], "", out, err) {
+            Ok v => check(v.value == 0, "native top-cache outcome"),
+            Err e => abort("run native harness"),
+        }
+    }
+}
+
+// A runtime-like observer finds the descriptor independently of the
+// callee's pointer aliases, as trim_memory finds it through its registry.
+fn observer(global: i64) -> i64 / { ir::Ir } {
+    let f = ir::declare_func("observe", ir::sig([], []));
+    ir::begin_body(f);
+    ir::switch_to(ir::create_block());
+    let pointer = ir::load(be::Ty.I64, 8, false, ir::data_addr(global, 0), 0);
+    let v = ir::load(be::Ty.I64, 8, false, pointer, 0);
+    ir::store(8, ir::binary(ir::Op.Iadd, v, ir::iconst(be::Ty.I64, 100)), pointer, 0);
+    ir::ret([]);
+    ir::end_body();
+    return f;
+}
+
+fn sample(with_call: bool, escape: bool, ambiguous: bool, call_escape: bool = false) {
+    with ir::Own(ir::State {}) {
+        let global = ir::declare_data("registry", 8, 8, []);
+        let payload = ir::declare_data("payload", 1024, 8, []);
+        let observed = observer(global);
+        let receive = ir::declare_func("receive", ir::sig([be::Ty.I64], []));
+        ir::begin_body(receive);
+        let receive_entry = ir::create_block();
+        ir::block_param(receive_entry, be::Ty.I64);
+        ir::switch_to(receive_entry);
+        ir::ret([]);
+        ir::end_body();
+        let entry = ir::declare_func("entry", ir::sig([], [be::Ty.I64]));
+        let work = ir::declare_func("work", ir::sig([be::Ty.I64], []));
+        ir::begin_body(entry);
+        ir::switch_to(ir::create_block());
+        let descriptor = ir::stack_addr(ir::stack_slot(8, 8), 0);
+        let initial_top = ir::data_addr(payload, 0);
+        ir::store(8, initial_top, descriptor, 0);
+        ir::store(8, descriptor, ir::data_addr(global, 0), 0);
+        ir::call(work, [descriptor]);
+        ir::ret([ir::binary(ir::Op.Isub, ir::load(be::Ty.I64, 8, false, descriptor, 0), initial_top)]);
+        ir::end_body();
+        ir::begin_body(work);
+        let begin = ir::create_block();
+        let sp = ir::block_param(begin, be::Ty.I64);
+        let head = ir::create_block();
+        let body = ir::create_block();
+        let done = ir::create_block();
+        ir::switch_to(begin);
+        let dummy = ir::stack_addr(ir::stack_slot(8, 8), 0);
+        let pointer = ir::stack_addr(ir::stack_slot(8, 8), 0);
+        let counter = ir::stack_addr(ir::stack_slot(8, 8), 0);
+        ir::store(8, dummy, pointer, 0);
+        let owned = ir::binary(ir::Op.Iadd, sp, ir::iconst(be::Ty.I64, 0));
+        let seeds = ir::Ir::lists().len;
+        ir::Ir::lists().push(owned);
+        ir::Ir::lists().push(0);
+        ir::Ir::lists().push(-1);
+        ir::store(8, owned, pointer, 0);
+        ir::store(8, ir::load(be::Ty.I64, 8, false, owned, 0), owned, 0);
+        ir::store(8, ir::iconst(be::Ty.I64, 0), counter, 0);
+        if escape {
+            let out = ir::stack_addr(ir::stack_slot(16, 8), 0);
+            ir::store(8, owned, out, 0);
+        }
+        if call_escape {
+            ir::call(receive, [owned]);
+        }
+        ir::jump(head, []);
+        ir::switch_to(head);
+        let cv = ir::load(be::Ty.I64, 8, false, counter, 0);
+        ir::brif(ir::icmp(ir::Cond.Slt, cv, ir::iconst(be::Ty.I64, 3)), body, [], done, []);
+        ir::switch_to(body);
+        let target = ir::load(be::Ty.I64, 8, false, pointer, 0);
+        let old = ir::load(be::Ty.I64, 8, false, target, 0);
+        if !ambiguous {
+            ir::store(4, cv, old, 0);
+        }
+        ir::store(8, ir::binary(ir::Op.Iadd, old, ir::iconst(be::Ty.I64, 4)), target, 0);
+        if with_call {
+            ir::call(observed, []);
+        }
+        ir::store(8, ir::binary(ir::Op.Iadd, cv, ir::iconst(be::Ty.I64, 1)), counter, 0);
+        if ambiguous {
+            let yes = ir::create_block();
+            let no = ir::create_block();
+            let join = ir::create_block();
+            ir::brif(ir::icmp(ir::Cond.Eq, cv, ir::iconst(be::Ty.I64, 1)), yes, [], no, []);
+            ir::switch_to(yes);
+            ir::store(8, dummy, pointer, 0);
+            ir::jump(join, []);
+            ir::switch_to(no);
+            ir::store(8, owned, pointer, 0);
+            ir::jump(join, []);
+            ir::switch_to(join);
+        }
+        ir::jump(head, []);
+        ir::switch_to(done);
+        ir::ret([]);
+        ir::end_body();
+        var errors: u8[>..] = [];
+        check(ir::verify(errors) == 0, errors);
+        var expected_result: u64[>..] = [];
+        check(ir::run(entry, [], expected_result, 100000) == ir::RUN_RETURNED, "before outcome");
+        var p = lower::TopProvenance {};
+        check(lower::tops_analyze(work, seeds, p) == (!escape && !call_escape), "escape fallback");
+        lower::cache_owned_tops(work, seeds);
+        errors.clear();
+        check(ir::verify(errors) == 0, errors);
+        var after: u64[>..] = [];
+        check(ir::run(entry, [], after, 100000) == ir::RUN_RETURNED && expected_result == after, "cached outcome");
+        var stats = beopt::Stats {};
+        // Check promotion while the counted loop still exists: the default
+        // pipeline may fully unroll its three iterations and remove body.
+        if !with_call && !escape && !ambiguous && !call_escape {
+            beopt::optimize(beopt::Config { skip_mask: 1 << beopt::PASS_UNROLL }, stats);
+            var memory_ops = 0;
+            var ins = ir::Ir::blocks()[body].first;
+            while ins >= 0 {
+                let op = ir::Ir::insts()[ins].op;
+                if op == ir::Op.Load || op == ir::Op.Store {
+                    memory_ops++;
+                }
+                ins = ir::Ir::insts()[ins].next;
+            }
+            check(memory_ops == 1, "loop keeps only the payload store; bump pointer is SSA");
+        }
+        // Exercise the full pipeline as well, including unrolling, before
+        // checking the result and compiling it with both native allocators.
+        beopt::optimize(beopt::Config {}, stats);
+        check(stats.invalid == 0, "optimizer validation");
+        errors.clear();
+        check(ir::verify(errors) == 0, errors);
+        after.clear();
+        check(ir::run(entry, [], after, 100000) == ir::RUN_RETURNED && expected_result == after, "promoted outcome");
+        let id = (if with_call {
+            1
+        } else {
+            0
+        }) + (if escape {
+            2
+        } else {
+            0
+        }) + (if ambiguous {
+            4
+        } else {
+            0
+        }) + (if call_escape {
+            8
+        } else {
+            0
+        });
+        native_sample(expected_result[0], id);
+        if !ambiguous {
+            let want: u64 = if with_call {
+                312
+            } else {
+                12
+            };
+            check(expected_result.len == 1 && expected_result[0] == want, "hand-worked result");
+        }
+    }
+}
+
+// Unknown pointer arithmetic and block arguments must not lose origin
+// information and then permit another descriptor to be cached.
+fn reject_untracked(arithmetic: bool) {
+    with ir::Own(ir::State {}) {
+        let f = ir::declare_func("escape", ir::sig([be::Ty.I64], []));
+        ir::begin_body(f);
+        let b = ir::create_block();
+        let sp = ir::block_param(b, be::Ty.I64);
+        ir::switch_to(b);
+        let descriptor = ir::binary(ir::Op.Iadd, sp, ir::iconst(be::Ty.I64, 0));
+        let seeds = ir::Ir::lists().len;
+        ir::Ir::lists().push(descriptor);
+        ir::Ir::lists().push(0);
+        ir::Ir::lists().push(-1);
+        let v = ir::load(be::Ty.I64, 8, false, descriptor, 0);
+        ir::store(8, v, descriptor, 0);
+        if arithmetic {
+            ir::binary(ir::Op.Iadd, descriptor, ir::iconst(be::Ty.I64, 8));
+        } else {
+            let dest = ir::create_block();
+            ir::block_param(dest, be::Ty.I64);
+            ir::jump(dest, [descriptor]);
+            ir::switch_to(dest);
+        }
+        ir::ret([]);
+        ir::end_body();
+        var p = lower::TopProvenance {};
+        check(!lower::tops_analyze(f, seeds, p), "unsupported descriptor use falls back");
+        let count = ir::Ir::insts().len;
+        lower::cache_owned_tops(f, seeds);
+        check(ir::Ir::insts().len == count, "fallback keeps original instructions");
+    }
+}
+
+program main(args: const u8[:][:]) / { Os, Foreign } {
+    sample(false, false, false);
+    sample(true, false, false);
+    sample(false, true, false);
+    sample(true, true, false);
+    sample(false, false, true);
+    sample(true, false, true);
+    sample(false, false, false, true);
+    reject_untracked(false);
+    reject_untracked(true);
+    print("7 top-cache execution cases and 2 escape checks passed");
+}

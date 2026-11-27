@@ -1,0 +1,154 @@
+// Event-backed holder emptyings at control-flow joins. Existing exact-path
+// facts remain unchanged; clean containing paths also cover typed descendants.
+namespace tc;
+import core.core;
+import core.sym;
+import core.arena_span;
+import demand.tc;
+import .tc;
+import .tc_builtins_kill;
+import .tc_builtins_kill_for;
+
+fn joined_kill_dirty(a: i64, b: i64) -> i64 {
+    return if a < 0 {
+        b
+    } else if b < 0 || b == a {
+        a
+    } else {
+        core::intern("*")
+    };
+}
+
+// A branch that exits still contributes roots to holders (§9.2). Keep
+// the surviving branch's emptying facts and event cutoffs, but invalidate
+// them for stores or unknown calls on the exited branch. Definite
+// assignment and reachability continue to use only surviving paths.
+fn exited_kills(live: arena_span::ArenaSpan<Kill>, exited: arena_span::ArenaSpan<Kill>) -> arena_span::ArenaSpan<Kill> {
+    var out = arena_span::empty<Kill>();
+    for i in 0..arena_span::len(live) {
+        var k = arena_span::at(tc::Tc::kills(), live, i);
+        var found = false;
+        for j in 0..arena_span::len(exited) {
+            let l = arena_span::at(tc::Tc::kills(), exited, j);
+            if k.container == l.container && k.base == l.base && k.path == l.path {
+                k.dirty = joined_kill_dirty(k.dirty, l.dirty);
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            k.dirty = core::intern("*");
+        }
+        out = arena_span::push(tc::Tc::kills(), out, k);
+    }
+    return out;
+}
+
+// Preserve the original intersection for dirty, construction and unsupported
+// facts. The bounded descendant pass must be able to fall back to this result.
+fn exact_joined_kills(a: arena_span::ArenaSpan<Kill>, b: arena_span::ArenaSpan<Kill>) -> arena_span::ArenaSpan<Kill> {
+    var out = arena_span::empty<Kill>();
+    for i in 0..arena_span::len(a) {
+        let k = arena_span::at(tc::Tc::kills(), a, i);
+        for j in 0..arena_span::len(b) {
+            let l = arena_span::at(tc::Tc::kills(), b, j);
+            if k.container == l.container && k.base == l.base && k.path == l.path {
+                out = arena_span::push(tc::Tc::kills(), out, Kill {
+                    container: k.container,
+                    base: k.base,
+                    path: k.path,
+                    at: if k.at < l.at {
+                        k.at
+                    } else {
+                        l.at
+                    },
+                    dirty: joined_kill_dirty(k.dirty, l.dirty),
+                });
+            }
+        }
+    }
+    return out;
+}
+
+// Multiple pairs may prove the same descendant. Use the earliest cutoff and
+// preserve any existing dirty state instead of changing lookup order semantics.
+fn joined_kill_add(out: arena_span::ArenaSpan<Kill>, k: Kill) -> arena_span::ArenaSpan<Kill> {
+    var found = false;
+    for i in 0..arena_span::len(out) {
+        let old = arena_span::at(tc::Tc::kills(), out, i);
+        if old.container == k.container && old.base == k.base && old.path == k.path {
+            found = true;
+        }
+    }
+    if !found {
+        return arena_span::push(tc::Tc::kills(), out, k);
+    }
+    // Saved flow spans are immutable: never edit a row shared with an input.
+    var merged = arena_span::empty<Kill>();
+    for i in 0..arena_span::len(out) {
+        var old = arena_span::at(tc::Tc::kills(), out, i);
+        if old.container == k.container && old.base == k.base && old.path == k.path {
+            if k.at < old.at {
+                old.at = k.at;
+            }
+            old.dirty = joined_kill_dirty(old.dirty, k.dirty);
+        }
+        merged = arena_span::push(tc::Tc::kills(), merged, old);
+    }
+    return merged;
+}
+
+fn joined_kills(a: arena_span::ArenaSpan<Kill>, b: arena_span::ArenaSpan<Kill>) -> arena_span::ArenaSpan<Kill> {
+    let exact = exact_joined_kills(a, b);
+    let na = arena_span::len(a);
+    let nb = arena_span::len(b);
+    if na == 0 || nb == 0 {
+        return exact;
+    }
+    // Division avoids overflow. Preflight bounds both the original output
+    // scanned by the extension and its pair work before allocating copies.
+    if na > 1024 / nb {
+        return exact;
+    }
+    var out = exact;
+    var work: i64 = 1024;
+    var derived: i64 = 0;
+    for i in 0..arena_span::len(a) {
+        let k = arena_span::at(tc::Tc::kills(), a, i);
+        for j in 0..arena_span::len(b) {
+            if work <= 0 {
+                return exact;
+            }
+            work--;
+            let l = arena_span::at(tc::Tc::kills(), b, j);
+            if k.container < 0 || k.base < 0 || k.container != l.container || k.base != l.base
+                || k.path == l.path || k.at < 0 || l.at < 0 || k.dirty >= 0 || l.dirty >= 0 {
+                continue;
+            }
+            // Component-aware containment rejects .a versus .ab. A whole
+            // overwrite implies each descendant, never the converse or a
+            // union of separately emptied siblings. Invalid/indexed type
+            // paths stay in the existing exact-path-only representation.
+            var narrow = k;
+            if tc::path_within(core::text(l.path), core::text(k.path)) {
+                narrow = l;
+            } else if !tc::path_within(core::text(k.path), core::text(l.path)) {
+                continue;
+            }
+            if tc::kill_part_type(narrow) < 0 {
+                continue;
+            }
+            narrow.at = if k.at < l.at {
+                k.at
+            } else {
+                l.at
+            };
+            out = joined_kill_add(out, narrow);
+            derived++;
+            if derived > 128 {
+                return exact;
+            }
+        }
+    }
+    return out;
+}

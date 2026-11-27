@@ -1,0 +1,206 @@
+// Immutable definite-assignment, narrowing and holder-emptying flow snapshots.
+namespace tc;
+import core.core;
+import core.list;
+import core.arena_span;
+import demand.core;
+import demand.tc;
+import .tc;
+import .tc_flow_kills;
+
+fn save_flow_push(i: i64) {
+    let v = tc::Tc::vars()[i];
+    if core::Core::vardefs()[v].component_owner < 0 && !core::Core::vardefs()[v].is_global {
+        tc::Tc::flowentries().push(FlowEntry {
+            index: i,
+            var_: v,
+            state: VarFlow {
+                assigned: core::Core::vardefs()[v].assigned,
+                maybeassigned: core::Core::vardefs()[v].maybe_assigned,
+                narrowed: core::Core::vardefs()[v].narrowed,
+            },
+        });
+    }
+}
+
+fn save_flow() -> FlowState {
+    var f = tc::flowstate_default();
+    let top = tc::Tc::frames().len - 1;
+    let spec = tc::cur_real_frame().spec_;
+    let first = tc::Tc::flowentries().len;
+    if top >= 0 && tc::Tc::frames()[top].lexframe < 0 && (spec < 0 || core::len(core::spec_at(spec).fn_vals) == 0) {
+        let sp0 = tc::Tc::frames()[0].spec_;
+        let sp_top = tc::Tc::frames()[top].spec_;
+        if (sp0 < 0 || core::len(core::spec_at(sp0).fn_vals) == 0) && (sp_top < 0 || core::len(core::spec_at(sp_top).fn_vals) == 0) {
+            let end = if top + 1 < tc::Tc::frames().len {
+                tc::Tc::frames()[top + 1].varbase
+            } else {
+                tc::Tc::vars().len
+            };
+            for i in tc::Tc::frames()[top].varbase..end {
+                save_flow_push(i);
+            }
+        } else {
+            tc::each_named_var(top, spec) {
+                i => save_flow_push(i);
+            };
+        }
+    } else {
+        tc::each_named_var(top, spec) {
+            i => save_flow_push(i);
+        };
+    }
+    let last = tc::Tc::flowentries().len;
+    f.locals = core::List { first: first, n: last - first };
+    for i in 0..tc::Tc::narrowedglobals().len {
+        let v = tc::Tc::narrowedglobals()[i];
+        let narr = core::Core::vardefs()[v].narrowed;
+        if narr >= 0 {
+            f.globals = arena_span::push(tc::Tc::globalflows(), f.globals,
+                GlobalFlow { var_: v, narrowed: narr });
+        }
+    }
+    f.reachable = tc::Tc::st().reachable;
+    f.kills = tc::Tc::st().cur.kills;
+    return f;
+}
+
+fn restore_flow(f: FlowState) {
+    for i in 0..core::len(f.locals) {
+        let e = tc::Tc::flowentries()[f.locals.first + i];
+        if !tc::in_scope(e.var_, e.index) {
+            continue;
+        }
+        core::Core::vardefs()[e.var_].assigned = e.state.assigned;
+        core::Core::vardefs()[e.var_].maybe_assigned = e.state.maybeassigned;
+        core::Core::vardefs()[e.var_].narrowed = e.state.narrowed;
+    }
+    for i in 0..tc::Tc::narrowedglobals().len {
+        core::Core::vardefs()[tc::Tc::narrowedglobals()[i]].narrowed = -1;
+    }
+    for i in 0..arena_span::len(f.globals) {
+        let g = arena_span::at(tc::Tc::globalflows(), f.globals, i);
+        core::Core::vardefs()[g.var_].narrowed = g.narrowed;
+    }
+    tc::Tc::st().reachable = f.reachable;
+    tc::Tc::st().cur.kills = f.kills;
+}
+
+fn jf_narrow(a_reachable: bool, b_reachable: bool, an: i64, bn: i64) -> i64 {
+    if !a_reachable {
+        return bn;
+    }
+    if !b_reachable || (an >= 0 && bn >= 0) {
+        return an;
+    }
+    return -1;
+}
+
+fn jf_at(f: FlowState, p: i64&, e: FlowEntry) -> VarFlow {
+    while p < core::len(f.locals) && tc::Tc::flowentries()[f.locals.first + p].index < e.index {
+        p++;
+    }
+    if p < core::len(f.locals) {
+        let x = tc::Tc::flowentries()[f.locals.first + p];
+        if x.index == e.index && x.var_ == e.var_ {
+            return x.state;
+        }
+    }
+    return VarFlow { assigned: false, maybeassigned: false, narrowed: -1 };
+}
+
+fn join_flow(a: FlowState, b: FlowState) -> FlowState {
+    var joined = tc::save_flow();
+    var p: i64 = 0;
+    var q: i64 = 0;
+    for i in 0..core::len(joined.locals) {
+        let id = joined.locals.first + i;
+        let e = tc::Tc::flowentries()[id];
+        let aa = jf_at(a, p, e);
+        let bb = jf_at(b, q, e);
+        tc::Tc::flowentries()[id].state = VarFlow {
+            assigned: (!a.reachable || aa.assigned) && (!b.reachable || bb.assigned),
+            maybeassigned: (a.reachable && aa.maybeassigned) || (b.reachable && bb.maybeassigned),
+            narrowed: jf_narrow(a.reachable, b.reachable, aa.narrowed, bb.narrowed),
+        };
+    }
+    if !a.reachable {
+        joined.globals = b.globals;
+    } else if !b.reachable {
+        joined.globals = a.globals;
+    } else {
+        var globals = arena_span::empty<GlobalFlow>();
+        for i in 0..arena_span::len(a.globals) {
+            let g = arena_span::at(tc::Tc::globalflows(), a.globals, i);
+            for k in 0..arena_span::len(b.globals) {
+                if arena_span::at(tc::Tc::globalflows(), b.globals, k).var_ == g.var_ {
+                    globals = arena_span::push(tc::Tc::globalflows(), globals, g);
+                }
+            }
+        }
+        joined.globals = globals;
+    }
+    if !a.reachable {
+        joined.kills = exited_kills(b.kills, a.kills);
+    } else if !b.reachable {
+        joined.kills = exited_kills(a.kills, b.kills);
+    } else {
+        joined.kills = joined_kills(a.kills, b.kills);
+    }
+    joined.reachable = a.reachable || b.reachable;
+    return joined;
+}
+
+fn kills_eq(a: arena_span::ArenaSpan<Kill>, b: arena_span::ArenaSpan<Kill>) -> bool {
+    if arena_span::len(a) != arena_span::len(b) {
+        return false;
+    }
+    for i in 0..arena_span::len(a) {
+        let x = arena_span::at(tc::Tc::kills(), a, i);
+        let y = arena_span::at(tc::Tc::kills(), b, i);
+        if x.container != y.container || x.base != y.base || x.path != y.path || x.at != y.at || x.dirty != y.dirty {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn same_flow(a: FlowState, b: FlowState) -> bool {
+    if a.reachable != b.reachable
+        || !kills_eq(a.kills, b.kills)
+        || core::len(a.locals) != core::len(b.locals)
+        || arena_span::len(a.globals) != arena_span::len(b.globals) {
+        return false;
+    }
+    for i in 0..core::len(a.locals) {
+        let la = tc::Tc::flowentries()[a.locals.first + i];
+        let lb = tc::Tc::flowentries()[b.locals.first + i];
+        if la.index != lb.index
+            || la.var_ != lb.var_
+            || la.state.assigned != lb.state.assigned
+            || la.state.maybeassigned != lb.state.maybeassigned {
+            return false;
+        }
+        let na = la.state.narrowed;
+        let nb = lb.state.narrowed;
+        if na >= 0 && nb >= 0 && !tc::type_eq(na, nb) {
+            return false;
+        }
+        if (na >= 0) != (nb >= 0) {
+            return false;
+        }
+    }
+    for i in 0..arena_span::len(a.globals) {
+        let ga = arena_span::at(tc::Tc::globalflows(), a.globals, i);
+        let gb = arena_span::at(tc::Tc::globalflows(), b.globals, i);
+        if ga.var_ != gb.var_ || !tc::type_eq(ga.narrowed, gb.narrowed) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn merge_flow(a: FlowState, b: FlowState) {
+    let joined = tc::join_flow(a, b);
+    tc::restore_flow(joined);
+}

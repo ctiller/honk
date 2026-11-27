@@ -1,0 +1,169 @@
+// Independent per-use validation: no call to producer search or its choices.
+namespace beopt;
+import demand.be_ir;
+import be.types;
+import be.ir.ir;
+import be.ir.verify;
+import .util;
+import .vsnap;
+import .fold_select;
+import .m2r_meta;
+import .select_use_backing;
+import .select_use_core;
+
+// The entire CFG and all operands except claimed ordinary arguments must be
+// matched before using the current CFG's dominance infrastructure.
+fn su_unchanged(f: i64, s: Snap&, m: SelectMeta&, backing: M2rBacking&,
+    claims: const SelectUse[:]) -> bool / { ir::Ir } {
+    if !fold_select_meta_check(f, s, m) || !m2r_backing_check(f, s, m, backing) || !same_layout(f, s) {
+        return false;
+    }
+    var changed: i64[>..] = [];
+    changed.resize(s.ops.len, -1);
+    for q in 0..claims.len {
+        let r = claims[q];
+        let k = hm_get(s.hkeys, s.hvals, r.inst);
+        if k < 0 || r.arg < 0 || r.arg >= s.recs[k].args.n {
+            return false;
+        }
+        let at = s.ostart[k] + r.arg;
+        if changed[at] >= 0 || s.ops[at] != r.selected {
+            return false;
+        }
+        changed[at] = q;
+    }
+    var now: i64[>..] = [];
+    for p in 0..s.blocks.len {
+        let b = ir::Ir::blocks()[s.blocks[p]];
+        if !b.placed || b.first != s.insts[s.bstart[p]] || b.last != s.insts[s.bstart[p + 1] - 1]
+            || !select_run_valid(b.params, ir::Ir::lists().len) || b.params.n != s.pstart[p + 1] - s.pstart[p] {
+            return false;
+        }
+        for j in 0..b.params.n {
+            if ir::at(b.params, j) != m.func.vbase + s.params[s.pstart[p] + j] {
+                return false;
+            }
+        }
+        var i = b.first;
+        for k in s.bstart[p]..s.bstart[p + 1] {
+            if i != s.insts[k] {
+                return false;
+            }
+            let x = ir::Ir::insts()[i];
+            let old = s.recs[k];
+            if x.op != old.op || x.ty != old.ty || x.cc != old.cc || x.size != old.size || x.signed != old.signed
+                || x.imm != old.imm || x.ref != old.ref || x.blk != old.blk || x.next != old.next || x.facts != old.facts
+                || x.results.n != old.results.n || x.calls.first != old.calls.first || x.calls.n != old.calls.n
+                || !select_run_valid(x.args, ir::Ir::lists().len) || !select_run_valid(x.results, ir::Ir::lists().len)
+                || !select_run_valid(x.calls, ir::Ir::calls().len) {
+                return false;
+            }
+            for j in 0..x.results.n {
+                if ir::at(x.results, j) != m.func.vbase + s.res[s.rstart[k] + j] {
+                    return false;
+                }
+            }
+            for c in 0..x.calls.n {
+                let bc = ir::Ir::calls()[x.calls.first + c];
+                if !select_run_valid(bc.args, ir::Ir::lists().len) || bc.args.n != s.cn[s.cstart[k] + c] {
+                    return false;
+                }
+            }
+            if !ops_now(f, s, k, now) {
+                return false;
+            }
+            for j in 0..s.ostart[k + 1] - s.ostart[k] {
+                if now[j] < 0 || now[j] >= m.values.len {
+                    return false;
+                }
+                if changed[s.ostart[k] + j] < 0 && now[j] != s.ops[s.ostart[k] + j] {
+                    return false;
+                }
+            }
+            i = x.next;
+        }
+        if i >= 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Check the claimed particular guard, not the first guard a producer found.
+fn su_claim(s: Snap&, m: SelectMeta&, d: SelectDom&, protected: const bool[:], r: SelectUse,
+    replacement: i64) -> bool {
+    let k = hm_get(s.hkeys, s.hvals, r.inst);
+    let g = hm_get(s.hkeys, s.hvals, r.guard_inst);
+    let sk = su_result(s, m, r.selected);
+    if k < 0 || g < 0 || sk < 0 || protected[k] || r.arg < 0 || r.arg >= s.recs[k].args.n
+        || s.ops[s.ostart[k] + r.arg] != r.selected || !su_available(s, m, d, r.selected, k) {
+        return false;
+    }
+    let sx = s.recs[sk];
+    let branch = s.recs[g];
+    if sx.op != ir::Op.Select || sx.args.n != 3 || sx.results.n != 1 || sx.calls.n != 0
+        || branch.op != ir::Op.Brif || branch.args.n != 1 || branch.calls.n != 2 {
+        return false;
+    }
+    let st = su_truth(s, m, s.ops[s.ostart[sk]]);
+    let gt = su_truth(s, m, s.ops[s.ostart[g]]);
+    if st.root < 0 || st.root != gt.root {
+        return false;
+    }
+    let a = s.cdest[s.cstart[g]] - m.func.bbase;
+    let z = s.cdest[s.cstart[g] + 1] - m.func.bbase;
+    let gb = branch.blk - m.func.bbase;
+    var b = s.recs[k].blk - m.func.bbase;
+    if a == z || gb < 0 || gb >= d.rpo.len || d.rpo[gb] < 0
+        || b < 0 || b >= d.rpo.len || d.rpo[b] < 0 {
+        return false;
+    }
+    let entry = s.blocks[0] - m.func.bbase;
+    while b >= 0 && b != entry && su_step(d) {
+        // Entry has an implicit initial call edge, even with one backedge.
+        if d.npred[b] == 1 && d.pred[b] == g && (b == a || b == z) {
+            var selected_side = b == a;
+            if gt.inverse {
+                selected_side = !selected_side;
+            }
+            if st.inverse {
+                selected_side = !selected_side;
+            }
+            let arm = if selected_side {
+                1
+            } else {
+                2
+            };
+            let chosen = s.ops[s.ostart[sk] + arm];
+            let other = s.ops[s.ostart[sk] + 3 - arm];
+            return chosen >= 0 && chosen < m.values.len && other >= 0 && other < m.values.len
+                && replacement == chosen && m.values[chosen].ty == m.values[r.selected].ty
+                && m.values[other].ty == m.values[r.selected].ty && m.values[r.selected].ty == sx.ty
+                && su_available(s, m, d, chosen, k);
+        }
+        if d.idom[b] < 0 || d.idom[b] == b {
+            break;
+        }
+        b = d.idom[b];
+    }
+    return false;
+}
+
+fn select_uses_check(f: i64, s: Snap&, m: SelectMeta&, backing: M2rBacking&,
+    claims: const SelectUse[:]) -> i64 / { ir::Ir } {
+    if claims.len > 2048 || !su_bounds(s, m) || !su_backing_allowed(s, m) || !su_unchanged(f, s, m, backing, claims) {
+        return 1;
+    }
+    var d = SelectDom {};
+    su_dom_take(f, s, m, d);
+    var protected: bool[>..] = [];
+    su_protected(s, m, protected);
+    for r in claims {
+        let x = ir::Ir::insts()[r.inst];
+        let replacement = ir::at(x.args, r.arg) - m.func.vbase;
+        if !su_claim(s, m, d, protected, r, replacement) {
+            return 1;
+        }
+    }
+    return 0;
+}

@@ -1,0 +1,167 @@
+// Untrusted bounded producer. Its suggestions never authorize another pass.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import .util;
+import .vsnap;
+import .fold_select;
+import .m2r_meta;
+import .select_use_backing;
+import .select_use_core;
+import .vselect_uses;
+
+fn su_find(s: Snap&, m: SelectMeta&, d: SelectDom&, k: i64, selected: i64) -> i64, i64 {
+    let sk = su_result(s, m, selected);
+    if sk < 0 || s.recs[sk].op != ir::Op.Select || s.recs[sk].args.n != 3
+        || s.recs[sk].results.n != 1 || !su_available(s, m, d, selected, k) {
+        return -1, -1;
+    }
+    let condition = su_truth(s, m, s.ops[s.ostart[sk]]);
+    if condition.root < 0 {
+        return -1, -1;
+    }
+    var b = s.recs[k].blk - m.func.bbase;
+    if b < 0 || b >= d.rpo.len || d.rpo[b] < 0 {
+        return -1, -1;
+    }
+    let entry = s.blocks[0] - m.func.bbase;
+    while b >= 0 && b != entry && su_step(d) {
+        if d.npred[b] == 1 && d.pred[b] >= 0 {
+            let g = d.pred[b];
+            let x = s.recs[g];
+            if x.op == ir::Op.Brif && x.args.n == 1 && x.calls.n == 2
+                && d.rpo[x.blk - m.func.bbase] >= 0 {
+                let truth = su_truth(s, m, s.ops[s.ostart[g]]);
+                let a = s.cdest[s.cstart[g]] - m.func.bbase;
+                let z = s.cdest[s.cstart[g] + 1] - m.func.bbase;
+                if truth.root == condition.root && a != z && (a == b || z == b) {
+                    let root_truth = (a == b) != truth.inverse;
+                    let yes = root_truth != condition.inverse;
+                    let chosen = s.ops[s.ostart[sk] + (if yes {
+                        1
+                    } else {
+                        2
+                    })];
+                    let other = s.ops[s.ostart[sk] + (if yes {
+                        2
+                    } else {
+                        1
+                    })];
+                    if chosen >= 0 && chosen < m.values.len && other >= 0 && other < m.values.len
+                        && m.values[chosen].ty == m.values[selected].ty && m.values[other].ty == m.values[selected].ty
+                        && su_available(s, m, d, chosen, k) {
+                        return s.insts[g], chosen;
+                    }
+                }
+            }
+        }
+        if d.idom[b] < 0 || d.idom[b] == b {
+            break;
+        }
+        b = d.idom[b];
+    }
+    return -1, -1;
+}
+
+// All proposals and replacements are collected before mutation. Exceeding any
+// bound clears the proposal list and leaves every old instruction unchanged.
+fn select_uses_func(f: i64, s: Snap&, m: SelectMeta&, claims: excl SelectUse[>..<]&) / { ir::Ir } {
+    if !su_bounds(s, m) {
+        return;
+    }
+    var d = SelectDom {};
+    su_dom_take(f, s, m, d);
+    var protected: bool[>..] = [];
+    su_protected(s, m, protected);
+    var chosen: i64[>..] = [];
+    for k in 0..s.recs.len {
+        if protected[k] {
+            continue;
+        }
+        for j in 0..s.recs[k].args.n {
+            let v = s.ops[s.ostart[k] + j];
+            let g, replacement = su_find(s, m, d, k, v);
+            if g >= 0 {
+                if claims.len >= 2048 {
+                    claims.clear();
+                    return;
+                }
+                claims.push(SelectUse { inst: s.insts[k], arg: j, selected: v, guard_inst: g });
+                chosen.push(replacement);
+            }
+            if d.exhausted {
+                claims.clear();
+                return;
+            }
+        }
+    }
+    var q = 0;
+    for k in 0..s.recs.len {
+        if q >= claims.len {
+            break;
+        }
+        if claims[q].inst != s.insts[k] {
+            continue;
+        }
+        var args: i64[>..] = [];
+        for j in 0..s.recs[k].args.n {
+            var v = s.ops[s.ostart[k] + j];
+            if q < claims.len && claims[q].inst == s.insts[k] && claims[q].arg == j {
+                v = chosen[q];
+                q++;
+            }
+            args.push(m.func.vbase + v);
+        }
+        ir::Ir::insts()[s.insts[k]].args = ir::list_of(args);
+    }
+}
+
+fn select_uses_candidate(f: i64) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if fr.nblocks > 1024 || fr.nvals > 16384 || fr.nslots > 4096 || fr.nsigrefs > 4096 {
+        return false;
+    }
+    var count = 0;
+    var selects = 0;
+    for p in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, p)].first;
+        while i >= 0 {
+            count++;
+            if count > 4096 {
+                return false;
+            }
+            if ir::Ir::insts()[i].op == ir::Op.Select {
+                selects++;
+                if selects > 256 {
+                    return false;
+                }
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    return selects > 0;
+}
+
+fn select_uses_run(f: i64, st: Stats&) / { ir::Ir } {
+    if !select_uses_candidate(f) {
+        return;
+    }
+    var s = Snap {};
+    snap_take(f, s);
+    var m = SelectMeta { owner: f, func: ir::Ir::funcs()[f], signature: ir::Ir::sigs()[ir::Ir::funcs()[f].sig] };
+    fold_select_meta_take(f, m);
+    if !su_bounds(s, m) || !su_backing_allowed(s, m) {
+        return;
+    }
+    var backing = M2rBacking {};
+    m2r_backing_take(f, s, m, backing);
+    var claims: SelectUse[>..<] = [];
+    select_uses_func(f, s, m, excl claims);
+    let bad = select_uses_check(f, s, m, backing, claims);
+    st.invalid += bad;
+    if bad == 0 {
+        st.simplified += claims.len;
+    }
+}

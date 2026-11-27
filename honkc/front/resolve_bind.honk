@@ -58,9 +58,18 @@ fn walk_type(tid: i64) {
     match core::Core::types()[tid].kind {
         Unresolved u => {
             b = find(u.name, true);
+            bind_local_type(tid, u.name, u.ns);
         },
         Generic g => {
             b = find(g.name, true);
+            // Parsing recognizes enclosing generic names before block
+            // declarations are known. A nearer local type wins (§11.1).
+            if !g.opaque && g.expansion_binding == 0 && bind_local_type(tid, g.name, g.ns) {
+                core::Core::types()[tid].kind = core::TypeKind.Unresolved {
+                    name: g.name, ns: g.ns, args: g.args, varmode: g.varmode,
+                    expansion_binding: 0, expansion_error: g.expansion_error,
+                };
+            }
         },
         _ => {},
     }
@@ -129,6 +138,55 @@ fn walk_type(tid: i64) {
             }
         },
         _ => {},
+    }
+}
+
+fn bind_local_type(tid: i64, name: i64, ns: i64) -> bool {
+    let _leaf, _ns, qualified = core::split_name(name, ns);
+    if qualified || resolve::get_written_qualified(core::Core::types()[tid].line) >= 0 {
+        return false;
+    }
+    var i = resolve::R::bindings().len;
+    while i > 0 {
+        i--;
+        let binding = resolve::R::bindings()[i];
+        if binding.name != name {
+            continue;
+        }
+        if binding.local_decl < 0 {
+            return false;
+        }
+        resolve::R::local_type_uses().insert(tid, binding.local_decl);
+        return true;
+    }
+    return false;
+}
+
+// Preserve the lexical meaning of enum-name expressions through lowering,
+// cloning, and declaration erasure. A nearer non-enum also blocks lookup.
+fn bind_enum_name(n: i64, name: i64, ns: i64) {
+    let _leaf, _ns, qualified = core::split_name(name, ns);
+    if qualified || core::Core::lexical_enums().contains(n) {
+        return;
+    }
+    var i = resolve::R::bindings().len;
+    while i > 0 {
+        i--;
+        let binding = resolve::R::bindings()[i];
+        if binding.name != name {
+            continue;
+        }
+        var en = -1;
+        if binding.local_decl >= 0 {
+            match core::Core::nodes()[binding.local_decl].kind {
+                EnumDecl e => {
+                    en = e.v;
+                },
+                _ => {},
+            }
+        }
+        core::Core::lexical_enums().insert(n, core::Pair { a: name, b: en });
+        return;
     }
 }
 
@@ -202,6 +260,15 @@ fn walk_fields(fields: core::List) {
     }
 }
 
+fn hide_own_type_generics(generics: core::List) {
+    for i in 0..core::len(generics) {
+        let g = core::Core::generics()[core::at(generics, i)];
+        if !g.captured {
+            hide(g.name, true);
+        }
+    }
+}
+
 fn hide_decl(st: i64) {
     match core::Core::nodes()[st].kind {
         VarDecl v => {
@@ -212,7 +279,62 @@ fn hide_decl(st: i64) {
         FnDecl f => {
             hide(core::Core::functions()[f.v].name, false);
         },
+        StructDecl d => {
+            hide_local_type(core::Core::structs()[d.v].name, st);
+        },
+        EnumDecl d => {
+            hide_local_type(core::Core::enums()[d.v].name, st);
+        },
+        AliasDecl d => {
+            hide_local_type(core::Core::aliases()[d.v].name, st);
+        },
         _ => {},
+    }
+}
+
+fn hide_local_type(name: i64, node: i64) {
+    resolve::R::bindings().push(Binding { name: name, id: 0, acc: false, is_ty: true, local_decl: node });
+}
+
+// Block declarations are in scope throughout the block, unless a preceding
+// variable of their name delays their scope until the declaration (§11.1).
+fn hoist_block_declarations(stmts: core::List) {
+    for i in 0..core::len(stmts) {
+        let node = core::at(stmts, i);
+        var name = -1;
+        match core::Core::nodes()[node].kind {
+            StructDecl d => {
+                name = core::Core::structs()[d.v].name;
+            },
+            EnumDecl d => {
+                name = core::Core::enums()[d.v].name;
+            },
+            AliasDecl d => {
+                name = core::Core::aliases()[d.v].name;
+            },
+            FnDecl d => {
+                name = core::Core::functions()[d.v].name;
+            },
+            _ => {},
+        }
+        if name < 0 {
+            continue;
+        }
+        var delayed = false;
+        for j in 0..i {
+            match core::Core::nodes()[core::at(stmts, j)].kind {
+                VarDecl v => {
+                    if core::contains(v.names, name) {
+                        delayed = true;
+                        break;
+                    }
+                },
+                _ => {},
+            }
+        }
+        if !delayed {
+            hide_decl(node);
+        }
     }
 }
 
@@ -242,7 +364,15 @@ fn walk(nid: i64) {
         },
         Block b => {
             let mark = resolve::R::bindings().len;
+            hoist_block_declarations(b.stmts);
             for i in 0..core::len(b.stmts) {
+                // A delayed type is visible within its own declaration.
+                match core::Core::nodes()[core::at(b.stmts, i)].kind {
+                    StructDecl d => hide_decl(core::at(b.stmts, i)),
+                    EnumDecl d => hide_decl(core::at(b.stmts, i)),
+                    AliasDecl d => hide_decl(core::at(b.stmts, i)),
+                    _ => {},
+                }
                 walk(core::at(b.stmts, i));
                 hide_decl(core::at(b.stmts, i));
             }
@@ -291,22 +421,32 @@ fn walk(nid: i64) {
             return;
         },
         StructDecl s => {
+            let mark = resolve::R::bindings().len;
+            hide_own_type_generics(core::Core::structs()[s.v].generics);
             walk_fields(core::Core::structs()[s.v].fields);
+            resolve::R::trim_bindings(mark);
             return;
         },
         EnumDecl e => {
+            let mark = resolve::R::bindings().len;
+            hide_own_type_generics(core::Core::enums()[e.v].generics);
             let vs = core::Core::enums()[e.v].variants;
             for i in 0..core::len(vs) {
                 walk_fields(core::Core::variants()[core::at(vs, i)].fields);
             }
+            resolve::R::trim_bindings(mark);
             return;
         },
         AliasDecl a => {
+            let mark = resolve::R::bindings().len;
+            hide_own_type_generics(core::Core::aliases()[a.v].generics);
             walk_type(core::Core::aliases()[a.v].ty);
+            resolve::R::trim_bindings(mark);
             return;
         },
         Ident i => {
             bind_use(nid, i.name, false);
+            bind_enum_name(nid, i.name, i.ns);
         },
         Dot d => {
             bind_use(nid, d.name, true);

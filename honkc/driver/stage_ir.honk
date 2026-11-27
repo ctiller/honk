@@ -4,6 +4,9 @@
 // for honk's own backend; the C path (stage_build, stage_test) is
 // unchanged by it.
 namespace stage;
+import opt.pool_origin;
+import opt.pool_origin_pass;
+import opt.pool_origin_adversarial;
 import os;
 import core.core_all;
 import front.load_path;
@@ -13,6 +16,17 @@ import be.ir.print;
 import be.lower.lower;
 import be.lower.host;
 import be.lower.dump;
+import opt.metadata_pass;
+import opt.metadata_types;
+import opt.global_scalar_types;
+import opt.aggregate_pack_pass;
+import opt.aggregate_pack_adversarial;
+import opt.global_scalar_pass;
+import opt.global_scalar_adversarial;
+import opt.stride_types;
+import opt.stride_pass;
+import opt.stride_adversarial;
+import opt.metadata_adversarial;
 import .stage_x64;
 import .stage_a64;
 import .stage_spv;
@@ -58,11 +72,141 @@ fn lower_and_run() {
     fact_tiers(tiers);
     var refined: i64[>..] = [];
     refined_table(refined);
+    // Semantic stage over final typed specs, before constructing byte IR.
+    var aggregate_packs: sepack::Plan[>..] = [];
+    var aggregate_pack_off: u8[>..] = [];
+    if suite::T::st().ir_native && !suite::T::st().ir_a64
+        && !(suite::env_text("HONKC_AGGREGATE_PACK", aggregate_pack_off) && aggregate_pack_off[..] == "0") {
+        sepack::collect(aggregate_packs);
+    }
+    if suite::env_text("HONKC_OPT_STATS", aggregate_pack_off) {
+        Stdio::write_err(f"semantic aggregate packs: {aggregate_packs.len} validated operations\n");
+    }
+    var aggregate_pack_audit: u8[>..] = [];
+    if suite::env_text("HONKC_AGGREGATE_PACK_VALIDATION", aggregate_pack_audit) {
+        let a = sepack::reject_corruptions(aggregate_packs[..]);
+        Stdio::write_err(f"aggregate pack validation: {a.checks} checks, {a.failed} failures, {a.bindings} bindings, {a.stale} stale\n");
+    }
+    var global_scalars: seglobal::Plan[>..] = [];
+    var global_scalars_off: u8[>..] = [];
+    if !(suite::env_text("HONKC_GLOBAL_SCALARS", global_scalars_off) && global_scalars_off[..] == "0") {
+        seglobal::collect(global_scalars);
+    }
+    var global_scalar_audit: u8[>..] = [];
+    if suite::env_text("HONKC_GLOBAL_SCALAR_VALIDATION", global_scalar_audit) {
+        let a = seglobal::reject_corruptions(global_scalars[..]);
+        Stdio::write_err(f"global scalar validation: {a.checks} checks, {a.failed} failures, {a.aliases} aliases, {a.bindings} bindings\n");
+    }
+    var global_scalar_stats: u8[>..] = [];
+    if suite::env_text("HONKC_OPT_STATS", global_scalar_stats) {
+        Stdio::write_err(f"semantic globals: {global_scalars.len} validated projections\n");
+    }
+    var metadata: semeta::Plan[>..] = [];
+    var metadata_off: u8[>..] = [];
+    if !(suite::env_text("HONKC_METADATA_REUSE", metadata_off) && metadata_off[..] == "0") {
+        semeta::collect(metadata);
+    }
+    var metadata_validation: u8[>..] = [];
+    if suite::env_text("HONKC_METADATA_VALIDATION", metadata_validation) {
+        let ok = if metadata_validation[..] == "empty" {
+            metadata.len == 0
+        } else if metadata_validation[..] == "cross" {
+            semeta::reject_plan_corruptions(metadata[..], false)
+                && semeta::reject_cross_plan_aliases(metadata[..])
+        } else {
+            semeta::reject_plan_corruptions(metadata[..], metadata_validation[..] == "fields")
+        };
+        Stdio::write_err(if ok {
+            "metadata validation: PASS\n"
+        } else {
+            "metadata validation: FAIL\n"
+        });
+    }
+    var metadata_stats: u8[>..] = [];
+    if suite::env_text("HONKC_OPT_STATS", metadata_stats) {
+        Stdio::write_err(f"semantic metadata: {metadata.len} validated groups\n");
+        for p in metadata {
+            Stdio::write_err(f"  sid={p.sid} region={p.region} producer={p.producer} consumer={p.consumer}\n");
+        }
+    }
+    var stride: sestride::Plan[>..] = [];
+    var stride_off: u8[>..] = [];
+    if !(suite::env_text("HONKC_STRIDE_REUSE", stride_off) && stride_off[..] == "0") {
+        sestride::collect(metadata[..], stride);
+    }
+    if suite::env_text("HONKC_OPT_STATS", metadata_stats) {
+        Stdio::write_err(f"semantic stride: {stride.len} validated arm plans\n");
+        for p in stride {
+            Stdio::write_err(f"  sid={p.sid} loop={p.loop_node} region={p.region} variant={p.variant_index} tail={p.tail}\n");
+        }
+    }
+    var stride_validation: u8[>..] = [];
+    if suite::env_text("HONKC_STRIDE_VALIDATION", stride_validation) {
+        if stride_validation[..] == "empty" {
+            Stdio::write_err(if stride.len == 0 {
+                "stride validation: PASS empty\n"
+            } else {
+                "stride validation: FAIL empty\n"
+            });
+        } else {
+            let result = sestride::reject_corruptions(stride[..], metadata[..]);
+            Stdio::write_err(f"stride validation: {result.checks} checks, {result.failed} failures\n");
+            Stdio::write_err(if result.failed == 0 && result.checks > 0 {
+                "stride validation: PASS positive\n"
+            } else {
+                "stride validation: FAIL positive\n"
+            });
+        }
+    }
+    // x64's data stacks reserve 1 GB each, committed on use (the
+    // glue's mmap). The A64 simulator reserves its address space
+    // lazily too (simhost take_va), but its memory cap is 1 GB, so its
+    // stacks are 256 MB each: enough for an array past 2^25 elements
+    // (tests/runtime/resize_past_one_pool.honk).
+    let stack = if suite::T::st().ir_spv {
+        SPV_STACK
+    } else if suite::T::st().ir_a64 {
+        256 << 20
+    } else {
+        1 << 30
+    };
+    let rel_cfg, rel_run, rel_check = opt_knobs();
+    let relative_null_min = if rel_cfg.facts && (rel_run || rel_check) {
+        match rel_cfg.min {
+            Sorry => 0,
+            Fuzz => 1,
+            Proven => 2
+        }
+    } else {
+        3
+    };
+    var origin_plans: sepool::FieldWrite[>..] = [];
+    let origin_scan = sepool::collect_fields(origin_plans);
+    var origin_off: u8[>..] = [];
+    let origin_enabled = !(suite::env_text("HONKC_POOL_ORIGIN", origin_off) && origin_off[..] == "0");
+    var origin_audit_env: u8[>..] = [];
+    let origin_audit = suite::env_text("HONKC_POOL_ORIGIN_AUDIT", origin_audit_env);
+    if origin_audit {
+        let a = sepool::audit_fields(origin_plans[..]);
+        Stdio::write_err(f"pool origin Core audit: {a.checks} checks, {a.failed} failures\n");
+        if a.failed > 0 {
+            abort("pool origin Core audit failed");
+        }
+    }
+    var origin_consumed = 0;
+    var origin_audits = 0;
+    var origin_stats: u8[>..] = [];
+    let show_origin = suite::env_text("HONKC_OPT_STATS", origin_stats) || origin_audit;
+    if show_origin {
+        Stdio::write_err(f"pool origin: {origin_plans.len} checked field writes; truncated={origin_scan.truncated}\n");
+    }
+    var nonnull_audit_env: u8[>..] = [];
+    let nonnull_audit = suite::env_text("HONKC_NONNULL_STORE_AUDIT", nonnull_audit_env);
     var nocatch: u8[>..] = [];
     if suite::env_text("HONKC_IR_NOCATCH", nocatch) {
         // A debugging aid: a failed check in the lowering reports where.
         with ir::Own(ir::State {}) {
-            lower::lower_program_raw(suite::T::st().ir_native, tiers, refined);
+            lower::lower_program_raw_stacks(suite::T::st().ir_native, stack, suite::T::st().ir_native && !suite::T::st().ir_a64, tiers, refined, metadata, stride, global_scalars, relative_null_min, nonnull_audit, aggregate_packs, origin_plans, origin_enabled, origin_audit);
         }
     }
     var t_trace: u8[>..] = [];
@@ -77,20 +221,13 @@ fn lower_and_run() {
                 unwind
             }
         } {
-            // x64's data stacks reserve 1 GB each, committed on use (the
-            // glue's mmap). The A64 simulator reserves its address space
-            // lazily too (simhost take_va), but its memory cap is 1 GB, so its
-            // stacks are 256 MB each: enough for an array past 2^25 elements
-            // (tests/runtime/resize_past_one_pool.honk).
-            let stack = if suite::T::st().ir_spv {
-                SPV_STACK
-            } else if suite::T::st().ir_a64 {
-                256 << 20
-            } else {
-                1 << 30
-            };
-            let sysv = suite::T::st().ir_native && !suite::T::st().ir_a64 && !suite::T::st().ir_spv;
-            lower::lower_program_stacks(suite::T::st().ir_native, stack, sysv, tiers, refined);
+            let consumed, audits = lower::lower_program_stacks(suite::T::st().ir_native, stack, suite::T::st().ir_native && !suite::T::st().ir_a64 && !suite::T::st().ir_spv, tiers, refined, metadata, stride, global_scalars, relative_null_min, nonnull_audit, aggregate_packs, origin_plans, origin_enabled, origin_audit);
+            origin_consumed = consumed;
+            origin_audits = audits;
+        }
+        if show_origin {
+            Stdio::write_err(f"pool origin: {origin_consumed} consumed\n");
+            Stdio::write_err(f"pool origin audits: {origin_audits} checked pairs\n");
         }
         var dump: u8[>..] = [];
         if suite::env_text("HONKC_IR_DUMP", dump) {

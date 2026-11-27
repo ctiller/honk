@@ -7,8 +7,15 @@ import be.types;
 import be.ir.ir;
 import .util;
 import .fold;
+import .fold_select;
+import .zero_eq;
+import .zero_guard;
+import .select_uses;
+import .m2r_meta;
 import .dce;
 import .cse;
+import .sfwd;
+import .vsfwd;
 import .licm;
 import .m2r;
 import .simp;
@@ -97,7 +104,7 @@ fn pass_status(k: i64) -> Status {
 
 fn pass_note(k: i64) -> const u8[:] {
     return if k == PASS_FOLD {
-        "each rewrite re-checked against the trusted fact it used (fold.honk validate)"
+        "each rewrite re-checked against its admitted fact; pinned selects also matched to a before-state snapshot (fold.honk validate, fold_select.honk fold_select_check)"
     } else if k == PASS_DCE {
         "unreachable blocks, unused pure instructions, jump chains; vpass.honk dce_check: old blocks and instructions matched in order"
     } else if k == PASS_M2R {
@@ -169,16 +176,34 @@ fn fold_dce(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
     if runs(cfg, PASS_FOLD) {
         var rws: Rw[>..<] = [];
         fold_func(f, cfg, st, rws);
-        st.invalid += validate(f, cfg, rws);
+        let bad_fold = validate(f, cfg, rws);
+        st.invalid += bad_fold;
+        zero_keep(f, bad_fold != 0);
+        // Snapshot only when a pinned select can actually be consumed.
+        if fold_select_candidate(f, cfg) {
+            var before = Snap {};
+            snap_take(f, before);
+            var metadata = SelectMeta { owner: f, func: ir::Ir::funcs()[f], signature: ir::Ir::sigs()[ir::Ir::funcs()[f].sig] };
+            fold_select_meta_take(f, metadata);
+            var selects: Rw[>..<] = [];
+            fold_select_func(f, cfg, st, selects);
+            let bad_select = fold_select_check(f, cfg, before, metadata, selects);
+            st.invalid += bad_select;
+            zero_keep(f, bad_select != 0);
+        }
         rws.clear();
         plain_func(f, st, rws);
-        st.invalid += validate(f, cfg, rws);
+        let bad_plain = validate(f, cfg, rws);
+        st.invalid += bad_plain;
+        zero_keep(f, bad_plain != 0);
     }
     if runs(cfg, PASS_SIMPLIFY) {
         var s = Snap {};
         snap_take(f, s);
         simp_func(f, cfg, st);
-        st.invalid += simp_check(f, s);
+        let bad_simp = simp_check(f, s);
+        st.invalid += bad_simp;
+        zero_keep(f, bad_simp != 0);
     }
     if runs(cfg, PASS_DCE) {
         dce_v(f, cfg, st);
@@ -189,7 +214,9 @@ fn dce_v(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
     var s = Snap {};
     snap_take(f, s);
     dce_func(f, cfg, st);
-    st.invalid += dce_check(f, cfg, s);
+    let bad_dce = dce_check(f, cfg, s);
+    st.invalid += bad_dce;
+    zero_keep(f, bad_dce != 0);
 }
 
 fn optimize(cfg: Config, st: Stats&) / { ir::Ir } {
@@ -202,29 +229,53 @@ fn optimize(cfg: Config, st: Stats&) / { ir::Ir } {
             snap_take(f, s);
             var wit: i64[>..<] = [];
             inline_func(f, cfg, st, wit);
-            st.invalid += inline_check(f, s, wit);
+            let bad_inline = inline_check(f, s, wit);
+            st.invalid += bad_inline;
+            zero_keep(f, bad_inline != 0);
         }
         fold_dce(f, cfg, st);
         if runs(cfg, PASS_FWD) {
             var s = Snap {};
             snap_take(f, s);
             fwd_func(f, cfg, st);
-            st.invalid += fwd_check(f, s);
+            let bad_fwd = fwd_check(f, s);
+            st.invalid += bad_fwd;
+            zero_keep(f, bad_fwd != 0);
         }
         // Rounds while one promotes: a slot holding another's address
         // hides that one's accesses until the first is promoted.
         var rounds = 0;
         while runs(cfg, PASS_M2R) && rounds < 4 && ir::Ir::funcs()[f].nslots > 0 {
             drop_unreachable(f, st);
+            // CFG reachability removal never remaps live values.
+            zero_keep(f, st.invalid != 0);
             var s = Snap {};
             snap_take(f, s);
             var wit: i64[>..<] = [];
+            var metadata = SelectMeta { owner: f, func: ir::Ir::funcs()[f], signature: ir::Ir::sigs()[ir::Ir::funcs()[f].sig] };
+            var backing = M2rBacking {};
+            if zero_has(f) {
+                fold_select_meta_take(f, metadata);
+                m2r_backing_take(f, s, metadata, backing);
+            }
             if m2r_func(f, cfg, st, wit) == 0 {
                 break;
             }
-            st.invalid += m2r_check(f, s, wit);
+            st.invalid += zero_m2r_check(f, s, wit, metadata, backing);
             rounds += 1;
         }
+        // Single bounded consumption boundary, before unsupported later passes.
+        if zero_has(f) && cfg.facts && runs(cfg, PASS_FOLD) && st.invalid == 0 {
+            zero_guard_run(f, cfg, st);
+        }
+        // A generic CFG equality, independent of fact admission. Keep eager
+        // evaluation and change only individually checked dominated uses.
+        if runs(cfg, PASS_SIMPLIFY) && st.invalid == 0 {
+            let old_invalid = st.invalid;
+            select_uses_run(f, st);
+            zero_keep(f, st.invalid != old_invalid);
+        }
+        zero_drop(f);
         // What the slots hid (constants, facts on what they held) folds now.
         if rounds > 0 {
             fold_dce(f, cfg, st);
@@ -302,6 +353,13 @@ fn optimize(cfg: Config, st: Stats&) / { ir::Ir } {
             var wit: i64[>..<] = [];
             cse_func(f, cfg, st, wit);
             st.invalid += cse_check(f, cfg, s, wit);
+            // Separate phase and witness: a store has no results, so the
+            // ordinary CSE equality witness cannot justify forwarding.
+            var fs = Snap {};
+            snap_take(f, fs);
+            var fw: i64[>..<] = [];
+            sfwd_func(f, st, fw);
+            st.invalid += sfwd_check(f, fs, fw);
         }
         if runs(cfg, PASS_LICM) {
             var s = Snap {};
