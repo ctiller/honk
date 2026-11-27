@@ -1,0 +1,210 @@
+// Lockstep induction variables (Validated). In a loop of promote's shape
+// (promo_shape: one preheader P and one latch B, each jumping to the
+// header H, exits from H only), an I64 parameter q of H whose back-edge
+// value is `iadd q, c` while another, i, has `iadd i, c` with the same
+// constant c equals i + (q0 - i0) at every entry to H, modulo 2^64, q0
+// and i0 what P passes: both gain c each time round. P computes
+// d = isub q0, i0 before its jump, H starts with qv = iadd i, d, and
+// every use of q takes qv; q and its increment are then dead (simplify
+// and dce drop them). A push loop's stack top and length move with its
+// counter: one loop-carried value instead of three, and qv folds into
+// the store's address. lockstep_check re-derives each rewrite from the
+// function as it is and the snapshot.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.edit;
+import .util;
+import .vsnap;
+import .fold;
+import .promote;
+
+// The constant step of parameter p of h (an id) on the edge from latch:
+// passed there as `iadd p, c` or `iadd c, p`, any other way not at all.
+fn step_of(h: i64, latch: i64, j: i64, p: i64) -> i64, bool / { ir::Ir } {
+    let v = passed(latch, h, j);
+    if v < 0 {
+        return 0, false;
+    }
+    let d = ir::Ir::values()[v];
+    if d.def != ir::Def.Result {
+        return 0, false;
+    }
+    let x = ir::Ir::insts()[d.at];
+    if x.op != ir::Op.Iadd || x.results.n != 1 || x.args.n != 2 {
+        return 0, false;
+    }
+    let a0 = ir::at(x.args, 0);
+    let a1 = ir::at(x.args, 1);
+    if a0 == p {
+        return const_val(a1);
+    }
+    if a1 == p {
+        return const_val(a0);
+    }
+    return 0, false;
+}
+
+// A new instruction appended to block b (after its terminator) moved to
+// b's start; returns it.
+fn at_start(b: i64) -> i64 / { ir::Ir } {
+    let ni = ir::Ir::blocks()[b].last;
+    let t = before_last(b);   // the terminator, now ni's predecessor
+    ir::Ir::insts()[t].next = -1;
+    ir::Ir::blocks()[b].last = t;
+    ir::Ir::insts()[ni].next = ir::Ir::blocks()[b].first;
+    ir::Ir::blocks()[b].first = ni;
+    return ni;
+}
+
+// Rewrites f's lockstep parameters; wit gets each one's header (local
+// block), its base and dependent parameters' indices, and the d and qv
+// instructions.
+fn lockstep_func(f: i64, cfg: Config, st: Stats&, wit: i64[>..<]&) / { ir::Ir } {
+    var olds: i64[>..<] = [];
+    var news: i64[>..<] = [];
+    ir::reopen_body(f);
+    let fr = ir::Ir::funcs()[f];
+    for k in 0..fr.layout.n {
+        let h = ir::at(fr.layout, k);
+        var body: i64[>..<] = [];
+        let pre, latch = promo_shape(f, h - fr.bbase, body);
+        if pre < 0 {
+            continue;
+        }
+        let ps = ir::Ir::blocks()[h].params;
+        for jq in 0..ps.n {
+            let q = ir::at(ps, jq);
+            let cq, okq = step_of(h, latch, jq, q);
+            if !okq || ir::ty_of(q) != be::Ty.I64 {
+                continue;
+            }
+            var ji = -1;
+            for j in 0..jq {
+                let i = ir::at(ps, j);
+                let ci, oki = step_of(h, latch, j, i);
+                if ji < 0 && oki && ci == cq && ir::ty_of(i) == be::Ty.I64 {
+                    ji = j;
+                }
+            }
+            if ji < 0 {
+                continue;
+            }
+            let i = ir::at(ps, ji);
+            let q0 = passed(pre, h, jq);
+            let i0 = passed(pre, h, ji);
+            if q0 < 0 || i0 < 0 {
+                continue;
+            }
+            let pt = ir::Ir::blocks()[pre].last;
+            let pp = before_last(pre);
+            ir::switch_to(pre);
+            ir::binary(ir::Op.Isub, q0, i0);
+            let di = before_t(pre, pt, pp);
+            let dv = ir::at(ir::Ir::insts()[di].results, 0);
+            ir::switch_to(h);
+            ir::binary(ir::Op.Iadd, i, dv);
+            let qi = at_start(h);
+            let qv = ir::at(ir::Ir::insts()[qi].results, 0);
+            olds.push(q);
+            news.push(qv);
+            wit.push(h - fr.bbase);
+            wit.push(ji);
+            wit.push(jq);
+            wit.push(di);
+            wit.push(qi);
+            st.lockstep += 1;
+        }
+    }
+    ir::close_reopened();
+    if olds.len == 0 {
+        return;
+    }
+    let fr2 = ir::Ir::funcs()[f];
+    var sub: i64[>..<] = [];
+    sub.resize(fr2.nvals, -1);
+    for j in 0..olds.len {
+        sub[olds[j] - fr2.vbase] = news[j];
+    }
+    apply_subst(f, sub);
+}
+
+// How many of the witness's rewrites the function and snapshot do not
+// bear out, plus any other change.
+fn lockstep_check(f: i64, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
+    if wit.len == 0 {
+        return 0;
+    }
+    if !same_layout(f, s) {
+        return 1;
+    }
+    let fr = ir::Ir::funcs()[f];
+    var keys: i64[>..] = [];
+    var vals: i64[>..] = [];
+    placed_now(f, keys, vals);
+    var m: i64[>..] = [];
+    m.resize(s.nvals, -1);
+    var newi: bool[>..<] = [];
+    newi.resize(ir::Ir::insts().len, false);
+    var bad = 0;
+    var q = 0;
+    while q + 5 <= wit.len {
+        let h = wit[q] + fr.bbase;
+        let ji = wit[q + 1];
+        let jq = wit[q + 2];
+        let di = wit[q + 3];
+        let qi = wit[q + 4];
+        q += 5;
+        var body: i64[>..<] = [];
+        let pre, latch = promo_shape(f, h - fr.bbase, body);
+        let ps = ir::Ir::blocks()[h].params;
+        if pre < 0 || ji < 0 || jq <= ji || jq >= ps.n || di < 0 || qi < 0 || di >= newi.len || qi >= newi.len
+            || hm_get(s.hkeys, s.hvals, di) >= 0 || hm_get(s.hkeys, s.hvals, qi) >= 0 {
+            return bad + 1;
+        }
+        let i = ir::at(ps, ji);
+        let pq = ir::at(ps, jq);
+        let x = ir::Ir::insts()[qi];
+        let dx = ir::Ir::insts()[di];
+        if x.op != ir::Op.Iadd || x.results.n != 1 || dx.op != ir::Op.Isub || dx.results.n != 1
+            || hm_get(keys, vals, qi) != h - fr.bbase || hm_get(keys, vals, di) != pre - fr.bbase {
+            return bad + 1;
+        }
+        let qv = ir::at(x.results, 0);
+        let dv = ir::at(dx.results, 0);
+        // qv = i + d, d = q0 - i0 (what the preheader passes).
+        if ir::at(x.args, 0) != i || ir::at(x.args, 1) != dv || ir::at(dx.args, 0) != passed(pre, h, jq)
+            || ir::at(dx.args, 1) != passed(pre, h, ji) || ir::ty_of(i) != be::Ty.I64 || ir::ty_of(pq) != be::Ty.I64 {
+            bad += 1;
+        }
+        // The same constant step for both, q's now read through qv.
+        let ci, oki = step_of(h, latch, ji, i);
+        let cq, okq = step_of(h, latch, jq, qv);
+        let cq2, okq2 = step_of(h, latch, jq, pq);
+        if !oki || !(okq && cq == ci || okq2 && cq2 == ci) {
+            bad += 1;
+        }
+        newi[qi] = true;
+        newi[di] = true;
+        m[pq - fr.vbase] = qv - fr.vbase;
+    }
+    // Nothing else new; every old instruction kept.
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            if hm_get(s.hkeys, s.hvals, i) < 0 && !newi[i] {
+                bad += 1;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    for k in 0..s.insts.len {
+        if hm_get(keys, vals, s.insts[k]) < 0 {
+            bad += 1;
+        }
+    }
+    var none: bool[>..] = [];
+    return bad + check_ops(f, s, keys, vals, none, m);
+}
