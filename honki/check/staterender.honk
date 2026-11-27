@@ -16,6 +16,8 @@ import .instances;
 import .statestore;
 import .nestcall;
 import .capstate;
+import .names;
+import .generic;
 
 // The format overloads rendering a value of type t runs: its own, and
 // those of what it holds (fields, elements, payloads, what it refers to).
@@ -175,4 +177,108 @@ fn render_states(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, p: i64, who:
             fn_state_shrinks(g, a, src, format_call(a, src, e), h, a.nodes[e].pos, a.nodes[p].end, 0);
         }
     }
+}
+
+// Resolves explicit type argument tyargs[j] of a call inside caller f to a
+// concrete capability instance in scope (via caller's own type argument or
+// an in-scope capability instance); -1 if not a capability instance (§3.7).
+fn call_cap_inst(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, tyargs: hast::List, j: i64, pos: i64) -> i64 {
+    if j < 0 || j >= tyargs.n { return -1; }
+    match a.types[hast::at(a, tyargs, j)].t {
+        Named q => {
+            if q.name.parts != 1 { return -1; }
+            let ti = targ_inst(g, a, src, f, q.name.tok, pos);
+            if ti >= 0 {
+                let cap = g.insts[ti].cap;
+                if g.insts[ti].mfirst != g.caps[cap].first { return ti; }
+                let ic = inst_of_cap(g, cap);
+                return if ic >= 0 { g.types[ic].a } else { -1 };
+            }
+            let cap = find_cap(g, a, src, q.name.tok);
+            if cap >= 2 {
+                let ic = inst_of_cap(g, cap);
+                return if ic >= 0 { g.types[ic].a } else { -1 };
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// States shrunk by calling uninstantiated generic template u with resolved
+// capability instances imap[0..16] for u's generic parameters (§3.7).
+fn fn_call_states_map(g: Prog&, a: hast::Ast&, src: const u8[:], u: i64, imap: const i64[16]&, depth: i64, out: i64[>..]&) {
+    if u < 0 || depth > 4 || g.fns[u].decl < 0 { return; }
+    let d = g.fns[u].decl;
+    let gens = fn_generics(a, d);
+    let gn = if gens.n < 16 { gens.n } else { 16 };
+    match a.decls[d].d {
+        Fn fd => {
+            for i in 0..fd.f.rows.n {
+                let it = a.rows[hast::at(a, fd.f.rows, i)];
+                if !it.is_excl || it.name.parts != 1 { continue; }
+                var inst = -1;
+                for j in 0..gn { if same_name(a, src, a.generics[hast::at(a, gens, j)].name, it.name.tok) { inst = imap[j]; } }
+                if inst < 0 { let cap = find_cap(g, a, src, it.name.tok); if cap >= 2 { let ic = inst_of_cap(g, cap); if ic >= 0 { inst = g.types[ic].a; } } }
+                if inst < 0 { continue; }
+                let sm = excl_mask(g, a, src, inst, it.members);
+                for p in 0..64 { if (sm >> p) & 1 == 1 { out.push(inst); out.push(p); } }
+            }
+        },
+        _ => {},
+    }
+    let lo = a.decls[d].pos; let hi = a.decls[d].end;
+    for k in 0..a.nodes.len {
+        let n = a.nodes[k];
+        if n.pos < lo || n.end > hi { continue; }
+        match n.e {
+            Call c => {
+                match a.nodes[c.callee].e {
+                    Ident q => {
+                        if q.name.parts == 2 {
+                            var inst = -1;
+                            for j in 0..gn { if same_name(a, src, a.generics[hast::at(a, gens, j)].name, q.name.tok) { inst = imap[j]; } }
+                            if inst < 0 { continue; }
+                            let cap = g.insts[inst].cap;
+                            let m = find_member(g, a, src, cap, q.name.tok + 2);
+                            if m < 0 { continue; }
+                            let sm = g.mems[g.insts[inst].mfirst + (m - g.caps[cap].first)].sshr;
+                            for p in 0..64 { if (sm >> p) & 1 == 1 { out.push(inst); out.push(p); } }
+                        } else if q.name.parts == 1 && c.tyargs.n > 0 {
+                            var nmap: i64[16] = [-1; 16];
+                            let tn = if c.tyargs.n < 16 { c.tyargs.n } else { 16 };
+                            for m in 0..tn {
+                                match a.types[hast::at(a, c.tyargs, m)].t {
+                                    Named tq => {
+                                        if tq.name.parts == 1 {
+                                            for j in 0..gn { if same_name(a, src, a.generics[hast::at(a, gens, j)].name, tq.name.tok) { nmap[m] = imap[j]; } }
+                                            if nmap[m] < 0 { let cap = find_cap(g, a, src, tq.name.tok); if cap >= 2 { let ic = inst_of_cap(g, cap); if ic >= 0 { nmap[m] = g.types[ic].a; } } }
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                            }
+                            for v in 0..g.fns.len {
+                                if g.fns[v].outer < 0 && g.fns[v].tmpl < 0 && v != u && name_text(a, src, g.fns[v].name) == name_text(a, src, q.name.tok) {
+                                    fn_call_states_map(g, a, src, v, nmap, depth + 1, out);
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    fn_states(g, a, src, u, depth, out);
+}
+
+// States shrunk by calling uninstantiated generic template u with explicit
+// type arguments tyargs from inferred-row caller f (§3.7).
+fn fn_call_states(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, u: i64, tyargs: hast::List, pos: i64, depth: i64, out: i64[>..]&) {
+    var imap: i64[16] = [-1; 16];
+    let tn = if tyargs.n < 16 { tyargs.n } else { 16 };
+    for j in 0..tn { imap[j] = call_cap_inst(g, a, src, f, tyargs, j, pos); }
+    fn_call_states_map(g, a, src, u, imap, depth, out);
 }

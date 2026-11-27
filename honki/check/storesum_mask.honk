@@ -1,0 +1,291 @@
+// Expression parameter-mask walker for store summaries (§5.1, §9.2).
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .roots;
+import .storesum;
+
+// Known non-generic type of a simple place/field/index expression inside top
+// function t, or -1 if unknown.
+fn place_ty(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, e: i64) -> i64 {
+    if e < 0 {
+        return -1;
+    }
+    match a.nodes[e].e {
+        Ident q => {
+            if q.name.parts != 1 || q.name.global {
+                return -1;
+            }
+            let d = g.tops[t];
+            let txt = name_text(a, src, q.name.tok);
+            let pos = a.toks[q.name.tok].pos;
+            var h = g.shmarks[t];
+            while h < g.sshadow.len {
+                if name_text(a, src, g.sshadow[h]) == txt && g.sshadow[h + 1] <= pos && pos < g.sshadow[h + 2] {
+                    return -1;
+                }
+                h += 3;
+            }
+            for f in 0..g.fns.len {
+                if g.fns[f].decl == d && g.fns[f].tmpl < 0 && !g.fns[f].generic {
+                    for i in 0..g.fns[f].n {
+                        if name_text(a, src, g.pinfo[g.fns[f].first + i].name) == txt {
+                            return settle(g, g.pinfo[g.fns[f].first + i].ty);
+                        }
+                    }
+                    return -1;
+                }
+            }
+            return -1;
+        },
+        Dot d => {
+            var ot = place_ty(g, a, src, t, d.obj);
+            if ot < 0 {
+                return -1;
+            }
+            if g.types[ot].k == TK.Ref {
+                ot = settle(g, g.types[ot].a);
+            }
+            let u = g.types[ot];
+            if (u.k == TK.Array || u.k == TK.Arr || u.k == TK.Slice) && name_text(a, src, d.name) == "len" {
+                return g.t_i64;
+            }
+            if u.k == TK.Struct {
+                let s = g.structs[u.a];
+                let nm = name_text(a, src, d.name);
+                for i in 0..s.n {
+                    if name_text(a, src, g.flds[s.first + i].name) == nm {
+                        return settle(g, g.flds[s.first + i].ty);
+                    }
+                }
+            }
+            return -1;
+        },
+        Index x => {
+            var ot = place_ty(g, a, src, t, x.obj);
+            if ot < 0 {
+                return -1;
+            }
+            if g.types[ot].k == TK.Ref {
+                ot = settle(g, g.types[ot].a);
+            }
+            let u = g.types[ot];
+            if u.k == TK.Array || u.k == TK.Arr || u.k == TK.Slice {
+                return settle(g, u.a);
+            }
+            return -1;
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// Whether type annotation ty is a built-in scalar/unit type holding no views.
+fn ty_no_views(a: hast::Ast&, ty: i64) -> bool {
+    if ty < 0 {
+        return false;
+    }
+    match a.types[ty].t {
+        Prim _ => { return true; },
+        Unit => { return true; },
+        Refined r => { return ty_no_views(a, r.base); },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether built-in `copy` is unshadowed in top function t (no function or
+// parameter named `copy` hides it, §12).
+fn is_builtin_copy(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64) -> bool {
+    for f in 0..g.fns.len {
+        if g.fns[f].name >= 0 && name_text(a, src, g.fns[f].name) == "copy" {
+            return false;
+        }
+    }
+    match a.decls[g.tops[t]].d {
+        Fn x => {
+            for i in 0..x.f.params.n {
+                if name_text(a, src, a.params[hast::at(a, x.f.params, i)].name) == "copy" {
+                    return false;
+                }
+            }
+            for i in 0..x.f.generics.n {
+                if name_text(a, src, a.generics[hast::at(a, x.f.generics, i)].name) == "copy" {
+                    return false;
+                }
+            }
+        },
+        _ => {},
+    }
+    for j in g.toff[t]..g.toff[t + 1] {
+        match a.nodes[g.tnodes[j]].e {
+            DeclStmt ds => {
+                match a.decls[ds.decl].d {
+                    Fn fd => {
+                        if name_text(a, src, fd.f.name.tok) == "copy" { return false; }
+                        for i in 0..fd.f.params.n {
+                            if name_text(a, src, a.params[hast::at(a, fd.f.params, i)].name) == "copy" { return false; }
+                        }
+                        for i in 0..fd.f.generics.n {
+                            if name_text(a, src, a.generics[hast::at(a, fd.f.generics, i)].name) == "copy" { return false; }
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    return true;
+}
+
+// Whether initializer e is known to produce a fixed-size, non-reference value
+// that holds no references or slices (§3.8, §9.2): a by-value binding of it
+// is a copy and takes no root.
+fn init_no_views(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, e: i64) -> bool {
+    if e < 0 {
+        return false;
+    }
+    match a.nodes[e].e {
+        IntLit _ => { return true; },
+        FltLit _ => { return true; },
+        BoolLit _ => { return true; },
+        Unary u => {
+            if u.op == htok::Kind.Minus || u.op == htok::Kind.BitNot || u.op == htok::Kind.Not {
+                return init_no_views(g, a, src, t, u.expr);
+            }
+        },
+        Binary _ => { return true; },
+        As c => { return ty_no_views(a, c.ty); },
+        Block b => {
+            if !b.keyword && b.stmts.n == 0 && b.tail >= 0 {
+                return init_no_views(g, a, src, t, b.tail);
+            }
+        },
+        Call c => {
+            if c.args.n == 1 && c.tyargs.n == 0 && c.trailing < 0 {
+                match a.nodes[c.callee].e {
+                    Ident q => {
+                        if q.name.parts == 1 && !q.name.global && name_text(a, src, q.name.tok) == "copy" && is_builtin_copy(g, a, src, t) {
+                            return init_no_views(g, a, src, t, hast::at(a, c.args, 0));
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    let ty = place_ty(g, a, src, t, e);
+    return ty >= 0 && g.types[ty].k != TK.Ref && g.types[ty].k != TK.Opt && !holds_view(g, ty) && !non_fixed(g, ty);
+}
+
+// The parameters expression e may carry a view or storage root from
+// (skipping index/slice bounds and branch conditions, which are scalars).
+fn expr_mask(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, e: i64, amark: i64, dest: bool) -> u64 {
+    if e < 0 {
+        return 0;
+    }
+    match a.nodes[e].e {
+        Ident q => {
+            return if q.name.parts == 1 && !q.name.global {
+                name_mask(g, a, src, t, q.name.tok, amark, dest)
+            } else {
+                0
+            };
+        },
+        Index x => {
+            var r = expr_mask(g, a, src, t, x.obj, amark, dest);
+            if x.idx >= 0 && !inert(g, a, t, x.idx) {
+                r = r | mention(g, a, src, t, a.nodes[x.idx].pos, a.nodes[x.idx].end, amark, dest);
+            }
+            return r;
+        },
+        Slice x => {
+            var r = expr_mask(g, a, src, t, x.obj, amark, dest);
+            if x.lo >= 0 && !inert(g, a, t, x.lo) {
+                r = r | mention(g, a, src, t, a.nodes[x.lo].pos, a.nodes[x.lo].end, amark, dest);
+            }
+            if x.hi >= 0 && !inert(g, a, t, x.hi) {
+                r = r | mention(g, a, src, t, a.nodes[x.hi].pos, a.nodes[x.hi].end, amark, dest);
+            }
+            return r;
+        },
+        Dot d => {
+            return expr_mask(g, a, src, t, d.obj, amark, dest);
+        },
+        Unary u => {
+            return expr_mask(g, a, src, t, u.expr, amark, dest);
+        },
+        Excl x => {
+            return expr_mask(g, a, src, t, x.expr, amark, dest);
+        },
+        As x => {
+            return expr_mask(g, a, src, t, x.expr, amark, dest);
+        },
+        If x => {
+            var r = expr_mask(g, a, src, t, x.then_b, amark, dest) | expr_mask(g, a, src, t, x.else_b, amark, dest);
+            if x.cond >= 0 && !inert(g, a, t, x.cond) {
+                r = r | mention(g, a, src, t, a.nodes[x.cond].pos, a.nodes[x.cond].end, amark, dest);
+            }
+            return r;
+        },
+        Block b => {
+            if b.keyword || b.stmts.n > 0 || b.tail < 0 {
+                return mention(g, a, src, t, a.nodes[e].pos, a.nodes[e].end, amark, dest);
+            }
+            return expr_mask(g, a, src, t, b.tail, amark, dest);
+        },
+        Match m => {
+            var r = expr_mask(g, a, src, t, m.scrutinee, amark, dest);
+            for i in 0..m.arms.n {
+                let arm = a.arms[hast::at(a, m.arms, i)];
+                r = r | expr_mask(g, a, src, t, arm.body, amark, dest);
+                if arm.expansion >= 0 {
+                    r = r | mention(g, a, src, t, a.nodes[e].pos, a.nodes[e].end, amark, dest);
+                }
+            }
+            return r;
+        },
+        StructLit sl => {
+            var r: u64 = 0;
+            for i in 0..sl.inits.n {
+                let init = a.inits[hast::at(a, sl.inits, i)];
+                r = r | expr_mask(g, a, src, t, init.val, amark, dest);
+                if init.expansion >= 0 {
+                    r = r | mention(g, a, src, t, a.nodes[e].pos, a.nodes[e].end, amark, dest);
+                }
+            }
+            return r;
+        },
+        ArrayLit al => {
+            var r: u64 = expr_mask(g, a, src, t, al.fill, amark, dest);
+            for i in 0..al.elems.n {
+                r = r | expr_mask(g, a, src, t, hast::at(a, al.elems, i), amark, dest);
+            }
+            return r;
+        },
+        Call c => {
+            var r: u64 = 0;
+            match a.nodes[c.callee].e {
+                Dot d => {
+                    r = r | expr_mask(g, a, src, t, d.obj, amark, dest);
+                },
+                _ => {
+                    r = r | expr_mask(g, a, src, t, c.callee, amark, dest);
+                },
+            }
+            for i in 0..c.args.n {
+                r = r | expr_mask(g, a, src, t, hast::at(a, c.args, i), amark, dest);
+            }
+            if c.trailing >= 0 {
+                r = r | expr_mask(g, a, src, t, c.trailing, amark, dest);
+            }
+            return r;
+        },
+        _ => {
+            return mention(g, a, src, t, a.nodes[e].pos, a.nodes[e].end, amark, dest);
+        },
+    }
+}

@@ -59,6 +59,7 @@ fn instantiate_fn(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, first: i64,
     var depth = 0;
     var c = g.cur;
     while c >= 0 { if g.fns[c].tmpl == f { depth++; } c = g.fns[c].creator; }
+    for i in 0..g.inst_fn_n { var q = g.cur; var dup = false; while q >= 0 { if q == g.inst_fns[i] { dup = true; } q = g.fns[q].creator; } for j in 0..i { if g.inst_fns[j] == g.inst_fns[i] { dup = true; } } if !dup && g.fns[g.inst_fns[i]].tmpl == f { depth++; } }
     if depth >= 16 {
         if failed(g) { return -1; }
         // The diagnostic is written in place: no growable local lives
@@ -102,7 +103,7 @@ fn instantiate_fn(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, first: i64,
     g.fns[k].targs = first;
     g.fns[k].nlo = nlo;
     g.fns[k].nhi = a.nodes.len;
-    g.fns[k].creator = g.cur;
+    g.fns[k].creator = if g.inst_fn_n > 0 && g.fns[g.inst_fns[g.inst_fn_n - 1]].creator == g.cur { g.inst_fns[g.inst_fn_n - 1] } else { g.cur };
     g.fns[k].site = pos;
     // A nested template's instance sees what the template does (§7.5).
     g.fns[k].outer = g.fns[f].outer;
@@ -129,8 +130,9 @@ fn infer_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, tyargs:
         let tn = hast::at(a, tyargs, k);
         // Each binds as a type or a function name according to its
         // parameter (§7.1, §7.6).
-        if !a.generics[hast::at(a, gens, k)].braced {
-            if names_fn_only(g, a, src, tn) { var m: u8[>..] = []; format(m, f"{type_text(a, src, tn)} is a function, not a type"); error(g, a.types[tn].pos, m); return -1; }
+        let gp = a.generics[hast::at(a, gens, k)];
+        if !gp.braced {
+            if non_type_arg(g, a, src, tn, bound_cap(g, a, src, gp) >= 0) { return -1; }
             g.targs[first + k] = resolve_arg(g, a, src, tn);
             continue;
         }
@@ -195,7 +197,7 @@ fn infer_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, tyargs:
         if g.cwant >= 0 && fd.rets.n == 1 && names_generic(a, src, hast::at(a, fd.rets, 0), gp.name) { g.targs[first + k].ty = g.cwant; continue; }
         // (a result built of T, as T[>..], takes T from the wanted type's shape)
         if g.cwant >= 0 && fd.rets.n == 1 && mentions(a, src, hast::at(a, fd.rets, 0), gp.name) { unify(g, a, src, gens, first, hast::at(a, fd.rets, 0), g.cwant); if g.targs[first + k].ty != -1 { continue; } }
-        let dt = default_targ(g, a, src, gp);
+        let dt = default_targ_env(g, a, src, gens, first, k);
         if dt.ty >= 0 { g.targs[first + k] = dt; continue; }
         var m: u8[>..] = [];
         let ip = implicit_param(a, fd, k);
@@ -247,7 +249,7 @@ fn untyped_arg(g: Prog&, a: hast::Ast&, fd: hast::FnDecl, i: i64, x: i64, t: i64
 
 // The type an untyped parameter takes from argument x of type t.
 fn untyped_binds(g: Prog&, a: hast::Ast&, x: i64, t: i64) -> i64 {
-    if g.types[t].k == TK.Ref || !non_fixed(g, t) || rvalue(g, a, x) || !is_place(g, a, x) { return t; }
+    if g.types[t].k == TK.Ref || !(non_fixed(g, t) || has_var_enum(g, t)) || rvalue(g, a, x) || !is_place(g, a, x) { return t; }
     return mk(g, TK.Ref, t, if read_only_path(g, a, x) { 1 } else { 0 });
 }
 
@@ -348,7 +350,15 @@ fn instantiate_struct(g: Prog&, a: hast::Ast&, src: const u8[:], s: i64, first: 
     // (laid out once every enum's variants are known, with the
     // declarations' structs, when made while they are collected: a field
     // may name an enum whose variants are not yet recorded)
-    if g.decls_done { layout(g, a, src, k, 0); }
+    if g.decls_done {
+        if !tmpl.root {
+            match a.decls[tmpl.decl].d {
+                Struct sd => { if !resizable_last(g, a, src, sd.fields, "struct", tmpl.name, -1, a.decls[tmpl.decl].pos, g.structs[k].first) { pop_env(g, lo, hi); return t; } },
+                _ => {},
+            }
+        }
+        layout(g, a, src, k, 0);
+    }
     if dreq >= 0 {
         // Its discharge predicate, checked for this instance (linear.honk).
         let c = clone_expr(a, dreq);
@@ -448,7 +458,7 @@ fn infer_variant(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, en: i64, v
     for k in 0..gens.n {
         if g.targs[first + k].ty >= 0 { continue; }
         let gp = a.generics[hast::at(a, gens, k)];
-        let dt = default_targ(g, a, src, gp);
+        let dt = default_targ_env(g, a, src, gens, first, k);
         if dt.ty >= 0 { g.targs[first + k] = dt; continue; }
         var m: u8[>..] = [];
         // (A variant named bare, E.B, has nothing to infer from: §7.7.)
@@ -472,7 +482,7 @@ fn enum_type_args(g: Prog&, a: hast::Ast&, src: const u8[:], en: i64, args: hast
     for k in 0..args.n { g.targs[first + k] = resolve_arg(g, a, src, hast::at(a, args, k)); }
     for k in args.n..gens.n {
         let gp = a.generics[hast::at(a, gens, k)];
-        let dt = default_targ(g, a, src, gp);
+        let dt = default_targ_env(g, a, src, gens, first, k);
         if dt.ty >= 0 { g.targs[first + k] = dt; continue; }
         var m: u8[>..] = [];
         format(m, f"{name_text(a, src, g.enums[en].name)} needs its type argument {name_text(a, src, gp.name)}");
@@ -533,7 +543,7 @@ fn infer_struct_lit(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, s: i64, i
     for k in 0..gens.n {
         if g.targs[first + k].ty >= 0 { continue; }
         let gp = a.generics[hast::at(a, gens, k)];
-        let dt = default_targ(g, a, src, gp);
+        let dt = default_targ_env(g, a, src, gens, first, k);
         if dt.ty >= 0 { g.targs[first + k] = dt; continue; }
         var m: u8[>..] = [];
         format(m, f"cannot infer generic parameter {name_text(a, src, gp.name)} of {name_text(a, src, g.structs[s].name)}; use {name_text(a, src, g.structs[s].name)}<...> {{ }}");
@@ -554,7 +564,7 @@ fn struct_type_args(g: Prog&, a: hast::Ast&, src: const u8[:], s: i64, args: has
     for k in 0..args.n { g.targs[first + k] = resolve_arg(g, a, src, hast::at(a, args, k)); }
     for k in args.n..gens.n {
         let gp = a.generics[hast::at(a, gens, k)];
-        let dt = default_targ(g, a, src, gp);
+        let dt = default_targ_env(g, a, src, gens, first, k);
         if dt.ty >= 0 { g.targs[first + k] = dt; continue; }
         var m: u8[>..] = [];
         format(m, f"{name_text(a, src, g.structs[s].name)} needs its type argument {name_text(a, src, gp.name)}");

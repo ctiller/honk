@@ -1,0 +1,312 @@
+// Small jump tables as compare chains (Validated). A `br_table x, D,
+// [T0, .., Tn-1]` with n at most BRTAB_MAX becomes `brif x == 0, T0, C1`
+// and, in new blocks C1 .. Cn-1 laid out right after its block, `brif
+// x == j, Tj, Cj+1`, the last one's else D (each target with its old
+// arguments). An indirect jump through a table predicts worse than a
+// short run of compares when the index is data (a dispatch on a tag):
+// bench interp's dispatch of four cases ran 92 ms as compares and 118 ms
+// as a table. brtab_check validates each from the snapshot: every old
+// instruction in place but the tables, each table's block ending in the
+// chain's first compare, each compare `icmp eq x, j` at x's type and its
+// branch to Tj, the chain blocks new, holding only their compare, and
+// the last one's else D. br_table takes x unsigned: x < n picks Tj for
+// j = x, which is exactly where x == j.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.edit;
+import be.ir.build;
+import .util;
+import .fold;
+import .vsnap;
+import .vinline;
+
+let BRTAB_MAX: i64 = 4;
+
+// Whether block b's terminator is a br_table the pass converts.
+fn small_table(b: i64) -> bool / { ir::Ir } {
+    let t = ir::Ir::blocks()[b].last;
+    if t < 0 {
+        return false;
+    }
+    let x = ir::Ir::insts()[t];
+    return x.op == ir::Op.BrTable && x.calls.n >= 2 && x.calls.n - 1 <= BRTAB_MAX;
+}
+
+fn run_vals(r: ir::Run, out: i64[>..<]&) / { ir::Ir } {
+    for k in 0..r.n {
+        out.push(ir::at(r, k));
+    }
+}
+
+// The witness: the old block base and slot base, then per table its
+// instruction, how many chain blocks, and those.
+fn brtab_func(f: i64, cfg: Config, st: Stats&, wit: i64[>..<]&) / { ir::Ir } {
+    let fr0 = ir::Ir::funcs()[f];
+    var sites: i64[>..<] = [];
+    for k in 0..fr0.layout.n {
+        let b = ir::at(fr0.layout, k);
+        if small_table(b) {
+            sites.push(b - fr0.bbase);
+        }
+    }
+    if sites.len == 0 {
+        return;
+    }
+    wit.push(fr0.bbase);
+    wit.push(fr0.sbase);
+    ir::reopen_whole(f);
+    var after: i64[>..<] = [];   // per layout block (local): its chain, start in chains
+    var chains: i64[>..<] = [];
+    var cstart: i64[>..<] = [];
+    cstart.resize(ir::Ir::funcs()[f].nblocks, -1);
+    var clen: i64[>..<] = [];
+    clen.resize(ir::Ir::funcs()[f].nblocks, 0);
+    for sl in sites {
+        let b = ir::Ir::funcs()[f].bbase + sl;
+        let t = ir::Ir::blocks()[b].last;
+        let x = ir::Ir::insts()[t];
+        let idx = ir::at(x.args, 0);
+        let ty = ir::ty_of(idx);
+        let n = x.calls.n - 1;
+        // Unlink the table.
+        var prev = -1;
+        var i = ir::Ir::blocks()[b].first;
+        while i != t {
+            prev = i;
+            i = ir::Ir::insts()[i].next;
+        }
+        if prev < 0 {
+            ir::Ir::blocks()[b].first = -1;
+        } else {
+            ir::Ir::insts()[prev].next = -1;
+        }
+        ir::Ir::blocks()[b].last = prev;
+        var chain: i64[>..<] = [];
+        for j in 1..n {
+            chain.push(ir::create_block());
+        }
+        var cur = b;
+        for j in 0..n {
+            ir::switch_to(cur);
+            // (A test of the validator, Config.break_pass: the first
+            // compare tests 1.)
+            let k = ir::iconst(ty, if cfg.break_pass == PASS_BRTAB && j == 0 {
+                1
+            } else {
+                j
+            });
+            let c = ir::icmp(ir::Cond.Eq, idx, k);
+            let tc = ir::Ir::calls()[x.calls.first + 1 + j];
+            var ta: i64[>..<] = [];
+            run_vals(tc.args, ta);
+            var ea: i64[>..<] = [];
+            var ed = -1;
+            if j + 1 < n {
+                ed = chain[j];
+            } else {
+                let dc = ir::Ir::calls()[x.calls.first];
+                ed = dc.dest;
+                run_vals(dc.args, ea);
+            }
+            ir::brif(c, tc.dest, ta, ed, ea);
+            if j + 1 < n {
+                cur = chain[j];
+            }
+        }
+        wit.push(t);
+        wit.push(chain.len);
+        wit.append(chain);
+        cstart[sl] = chains.len;
+        clen[sl] = chain.len;
+        chains.append(chain);
+        st.brtab += 1;
+    }
+    let fr = ir::Ir::funcs()[f];
+    var layout: i64[>..<] = [];
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        layout.push(b);
+        let l = b - fr.bbase;
+        if l < cstart.len && cstart[l] >= 0 {
+            for j in 0..clen[l] {
+                layout.push(chains[cstart[l] + j]);
+            }
+        }
+    }
+    ir::set_layout_of(f, layout);
+    ir::close_whole();
+}
+
+// Whether block b (from position i on) holds `k = iconst.ty j; c = icmp
+// eq x, k; brif c, ...` and ends there: the brif, else -1.
+fn compare_at(i: i64, x: i64, j: i64) -> i64 / { ir::Ir } {
+    if i < 0 {
+        return -1;
+    }
+    let k = ir::Ir::insts()[i];
+    let ci = k.next;
+    if k.op != ir::Op.Iconst || k.imm != j || k.ty != ir::ty_of(x) || ci < 0 {
+        return -1;
+    }
+    let c = ir::Ir::insts()[ci];
+    let bi = c.next;
+    if c.op != ir::Op.Icmp || c.cc != ir::Cond.Eq || ir::at(c.args, 0) != x || ir::at(c.args, 1) != ir::at(k.results, 0) || bi < 0 {
+        return -1;
+    }
+    let br = ir::Ir::insts()[bi];
+    if br.op != ir::Op.Brif || br.next >= 0 || ir::at(br.args, 0) != ir::at(c.results, 0) {
+        return -1;
+    }
+    return bi;
+}
+
+// Whether block call c is old snapshot call (s.cstart[q] + e) with its
+// target renamed (old base ob) and its arguments as they were.
+fn same_call(f: i64, s: Snap&, c: i64, q: i64, e: i64, ob: i64) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let bc = ir::Ir::calls()[c];
+    let sc = s.cstart[q] + e;
+    if bc.dest != s.cdest[sc] - ob + fr.bbase || bc.args.n != s.cn[sc] {
+        return false;
+    }
+    var o = s.ostart[q] + s.recs[q].args.n;
+    for k in s.cstart[q]..sc {
+        o += s.cn[k];
+    }
+    for k in 0..bc.args.n {
+        if ir::at(bc.args, k) - fr.vbase != s.ops[o + k] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Old table q (in snapshot order) now: the chain from instruction i of
+// its block, through chain blocks ch; 0 if it is the table's.
+fn chain_ok(f: i64, s: Snap&, q: i64, i: i64, ch: const i64[:], ob: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let old = s.recs[q];
+    let n = s.cstart[q + 1] - s.cstart[q] - 1;
+    if old.op != ir::Op.BrTable || n < 1 || ch.len != n - 1 {
+        return 1;
+    }
+    let x = s.ops[s.ostart[q]] + fr.vbase;
+    var at = i;
+    for j in 0..n {
+        let bi = compare_at(at, x, j);
+        if bi < 0 {
+            return 1;
+        }
+        let br = ir::Ir::insts()[bi];
+        if !same_call(f, s, br.calls.first, q, 1 + j, ob) {
+            return 1;
+        }
+        let ec = ir::Ir::calls()[br.calls.first + 1];
+        if j + 1 < n {
+            if ec.dest != ch[j] || ec.args.n != 0 || ir::Ir::blocks()[ch[j]].params.n != 0 {
+                return 1;
+            }
+            at = ir::Ir::blocks()[ch[j]].first;
+        } else if !same_call(f, s, br.calls.first + 1, q, 0, ob) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+fn brtab_check(f: i64, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if wit.len == 0 {
+        return if same_layout(f, s) {
+            0
+        } else {
+            1
+        };
+    }
+    let ob = wit[0];
+    let os = wit[1];
+    // The tables: old instruction -> its chain (in wit).
+    var site: i64[>..<] = [];
+    var sstart: i64[>..<] = [];
+    var isnew: bool[>..<] = [];
+    isnew.resize(fr.nblocks, false);
+    var nnew = 0;
+    var w = 2;
+    while w + 1 < wit.len {
+        site.push(wit[w]);
+        sstart.push(w + 2);
+        let m = wit[w + 1];
+        for j in 0..m {
+            let b = wit[w + 2 + j];
+            if b < fr.bbase || b >= fr.bbase + fr.nblocks || isnew[b - fr.bbase] {
+                return 1;
+            }
+            isnew[b - fr.bbase] = true;
+            nnew += 1;
+        }
+        w += 2 + m;
+    }
+    if w != wit.len || fr.layout.n != s.blocks.len + nnew {
+        return 1;
+    }
+    var lpos: i64[>..<] = [];
+    lpos.resize(fr.nblocks, -1);
+    for k in 0..fr.layout.n {
+        lpos[ir::at(fr.layout, k) - fr.bbase] = k;
+    }
+    for b in 0..fr.nblocks {
+        if isnew[b] && lpos[b] < 0 {
+            return 1;
+        }
+    }
+    var bad = 0;
+    var seen = 0;
+    var last_pos = -1;
+    for p in 0..s.blocks.len {
+        let cur = s.blocks[p] - ob + fr.bbase;
+        if lpos[cur - fr.bbase] <= last_pos || !params_now(f, s, p, cur) {
+            bad += 1;
+        }
+        last_pos = lpos[cur - fr.bbase];
+        var i = ir::Ir::blocks()[cur].first;
+        for q in s.bstart[p]..s.bstart[p + 1] {
+            var sk = -1;
+            for k in 0..site.len {
+                if site[k] == s.insts[q] {
+                    sk = k;
+                }
+            }
+            if sk >= 0 {
+                let m = wit[sstart[sk] - 1];
+                bad += chain_ok(f, s, q, i, wit[sstart[sk]..sstart[sk] + m], ob);
+                seen += 1;
+                i = -1;
+                break;
+            }
+            if i != s.insts[q] {
+                return bad + 1;
+            }
+            let x = ir::Ir::insts()[i];
+            let old = s.recs[q];
+            let r = if x.op == ir::Op.StackAddr {
+                x.ref - fr.sbase + os
+            } else {
+                x.ref
+            };
+            if x.op != old.op || x.ty != old.ty || x.imm != old.imm || r != old.ref || x.size != old.size || x.signed != old.signed || x.cc != old.cc || !same_local_ops(f, s, q, ob) {
+                bad += 1;
+            }
+            i = x.next;
+        }
+        if i >= 0 {
+            bad += 1;
+        }
+    }
+    if seen != site.len {
+        bad += 1;
+    }
+    return bad;
+}

@@ -18,8 +18,8 @@ Spec: `docs/design/language/14.1-statements-and-expressions.md`,
 4. `proofs`, reject, message "proof" (proofs §4.1 "calls owe obligations
    to terminate without an unhandled `Check`"): a `verified(proven)`
    claim whose witness makes a called function index out of range.
-5. `proofs`, ok, only if the floor gains closed-term evaluation (see
-   `docs/findings/proof-eval-beyond-floor.md`): the case 3 claim with `use [3, 4];`,
+5. `proofs`, ok (closed-term evaluation is in the floor,
+   `docs/design/04.2-proof-automation.md`): the case 3 claim with `use [3, 4];`,
    and `verified(proven) proof q() fib(20) == 6765;`.
 
 honkc's own checks are `honkc/proof/testdata/run.sh`.

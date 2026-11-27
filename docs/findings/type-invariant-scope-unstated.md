@@ -1,17 +1,16 @@
-# Type invariants have no stated scope or placement
+# `honki` abstains on struct and enum type `invariant` clauses
 
-`docs/design/04-proofs-and-lean-kernel.md` §4.1 lets structs and enums
-carry `invariant P;` clauses that hold at every construction and field
-mutation, and `docs/design/05.2-demands-through-honki.md` records where
-such an obligation is placed as open design debt. Nor does the spec say
-which names an invariant may use: a struct's fields, as
-`tests/proofs/demand_codec_helper.honk`'s `invariant tag >= 0;` suggests,
-and, for an enum, which variant's payload.
+`docs/design/04-proofs-and-lean-kernel.md` (§4.1), `language/14-grammar.md`,
+and `05.2-demands-through-honki.md` (§5.2) specify type `invariant P;`:
+struct invariants have fields in scope, enum invariants have `self` in scope
+(`match self`), and per-variant invariants have payload fields in scope;
+obligations are recorded at construction and field/whole-value mutation (at
+the construction/mutation's first token, or `by` for a deferred block proof).
 
-Evidence: with neither stated, `honki/check/decls.honk` abstains,
-reporting "does not define this yet" for any struct or enum with one, keeping `tests/proofs/demand_codec.honk` and
-`tests/coverage/syn_decl_forms.honk` listed.
+Evidence: `honki/check/decls.honk` currently abstains ("does not define this
+yet") on any struct or enum with an `invariant`, keeping
+`tests/proofs/demand_codec.honk` and `tests/coverage/syn_decl_forms.honk`
+listed.
 
-Fix: state the scope and placement in §4.1 and targets §5.2; then honki
-typechecks each invariant in that scope and records it there, with a
-rejection case for an ill-typed one and a witness case for a false one.
+Fix: typecheck struct, enum, and per-variant invariants in `honki` and record
+their obligations per §5.2, with rejection and witness cases.

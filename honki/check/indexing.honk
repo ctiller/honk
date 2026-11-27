@@ -142,13 +142,14 @@ fn exact_root(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, recv: i64, x: i
         var other = Root { depth: 0, name: -2 };
         if k >= 0 && g.scopes[k].rname2 != -2 && !(g.scopes[k].rname == g.scopes[k].rname2 && g.scopes[k].rdepth == g.scopes[k].rdepth2) { one = Root { depth: g.scopes[k].rdepth, name: g.scopes[k].rname }; other = Root { depth: g.scopes[k].rdepth2, name: g.scopes[k].rname2 }; }
         else if k >= 0 && !g.scopes[k].is_ref { one, other = two_roots_of(g, g.scopes[k], elem); }
-        if k >= 0 && other.name >= 0 {
+        if k >= 0 && other.name != -2 {
             let s = g.scopes[k];
             var m: u8[>..] = [];
             format(m, f".index_of needs a reference rooted at the array itself (§3.3); it was read out of {name_text(a, src, s.name)} and may point into {root_name(a, src, one)} or {root_name(a, src, other)}");
             error(g, a.nodes[e].pos, m);
             return;
         }
+        if k >= 0 && g.scopes[k].init >= 0 && two_roots(g, a, g.scopes[k].init, elem, g.scopes[k].is_ref, 0) { error(g, a.nodes[e].pos, ".index_of needs a reference rooted at the array itself (§3.3); it was read out of a holder initialized from two storages"); return; }
     }
     let pr = param_index(g, r);
     if po >= 0 && pr >= 0 && (po != pr || comp >= 0) {
@@ -281,10 +282,10 @@ fn note_ref_call(g: Prog&, a: hast::Ast&, e: i64, f: i64, recv: i64, args: hast:
     let fi = g.fns[f];
     let extra = if recv >= 0 { 1 } else { 0 };
     var any = false;
-    for k in 0..fi.n { let pt = g.pinfo[fi.first + k].ty; if g.types[pt].k == TK.Ref || view_fields(g, pt) > 1 { any = true; } }
+    for k in 0..fi.n { let pt = g.pinfo[fi.first + k].ty; if g.types[pt].k == TK.Ref || g.types[pt].k == TK.Slice || g.types[pt].k == TK.Opt || view_fields(g, pt) > 0 { any = true; } }
     if !any { return; }
     g.ixcall.push(f); g.ixcall.push(g.cur); g.ixcall.push(nargs + extra); g.ixcall.push(g.ixarg.len); g.ixcall.push(e);
-    note_args(g, a, recv, args, nargs + extra, extra);
+    note_args(g, a, recv, args, nargs + extra, extra, f);
 }
 
 // A call e of function value target: what its arguments are rooted at,
@@ -297,13 +298,16 @@ fn note_fv_call(g: Prog&, a: hast::Ast&, e: i64, target: i64, args: hast::List) 
 
 // What each argument of a call (the receiver first, when extra is 1) is
 // rooted at, in ixarg, and as a term for relative results (relresult.honk).
-fn note_args(g: Prog&, a: hast::Ast&, recv: i64, args: hast::List, n: i64, extra: i64) {
+fn note_args(g: Prog&, a: hast::Ast&, recv: i64, args: hast::List, n: i64, extra: i64, f: i64 = -1) {
     for k in 0..n {
         let x = if k < extra { recv } else { hast::at(a, args, k - extra) };
         let xt = g.nty[x];
-        let via_root = (xt >= 0 && (g.types[xt].k == TK.Ref || g.types[xt].k == TK.Slice)) || !is_place(g, a, x);
-        let r = if via_root { root(g, a, x) } else { slot_owner(g, a, x) };
-        g.ixarg.push(r.depth); g.ixarg.push(r.name); g.ixarg.push(param_index(g, r)); g.ixarg.push(root_type(g, r)); g.ixarg.push(x); g.ixarg.push((if one_storage(g, a, x) { 1 } else { 0 }) + (if two_roots(g, a, x, 0) { 2 } else { 0 }));
+        let pt = if f >= 0 && k < g.fns[f].n { settle(g, g.pinfo[g.fns[f].first + k].ty) } else { -1 };
+        let ref_p = pt >= 0 && (g.types[pt].k == TK.Ref || g.types[pt].k == TK.Opt);
+        let via_root = (xt >= 0 && (g.types[xt].k == TK.Ref || g.types[xt].k == TK.Slice || g.types[xt].k == TK.Opt)) || !is_place(g, a, x);
+        var r = if via_root { if ref_p { branch_root(g, a, x, xt, true) } else { root(g, a, x) } } else { slot_owner(g, a, x) };
+        if r.name == -2 && !is_static_arg(g, a, x, ref_p) { r = Root { depth: g.depth, name: -1 }; }
+        g.ixarg.push(r.depth); g.ixarg.push(r.name); g.ixarg.push(param_index(g, r)); g.ixarg.push(root_type(g, r)); g.ixarg.push(x); g.ixarg.push((if one_storage(g, a, x) { 1 } else { 0 }) + (if two_roots(g, a, x, -1, ref_p, 0) { 2 } else { 0 }));
         rt_push(g.ixterm, node_term(g, a, x, via_root, r));
         g.ixex.push(exact_arg(g, a, x));
         let hr = hold_one_root(g, a, x);
@@ -320,6 +324,27 @@ fn add_rebind_requirement(g: Prog&, f: i64, pa: i64, pb: i64, l: i64, nm: i64) {
     g.rbreq.push(f); g.rbreq.push(pa); g.rbreq.push(pb); g.rbreq.push(l); g.rbreq.push(nm);
 }
 
+// Whether an argument whose root is static_root (-2) actually names or holds
+// static/global storage rather than a call-site temporary (§9.2).
+fn is_static_arg(g: Prog&, a: hast::Ast&, e: i64, ref_p: bool) -> bool {
+    if is_place(g, a, e) { return true; }
+    match a.nodes[e].e {
+        StrLit _ => { return true; },
+        ArrayLit al => { return al.elems.n == 0 && al.fill < 0; },
+        Dot d => { return is_static_arg(g, a, d.obj, ref_p); },
+        Index ix => { return is_static_arg(g, a, ix.obj, ref_p); },
+        Slice s => { return is_static_arg(g, a, s.obj, ref_p); },
+        Unary u => { return u.op == htok::Kind.BitAnd && is_static_arg(g, a, u.expr, ref_p); },
+        Block b => { return b.tail >= 0 && is_static_arg(g, a, b.tail, ref_p); },
+        If x => { return is_static_arg(g, a, bare_tail(a, x.then_b), ref_p) || (x.else_b >= 0 && is_static_arg(g, a, bare_tail(a, x.else_b), ref_p)); },
+        Match m => { for i in 0..m.arms.n { if is_static_arg(g, a, bare_tail(a, a.arms[hast::at(a, m.arms, i)].body), ref_p) { return true; } } return false; },
+        StructLit _ => { return !ref_p && g.nty[e] >= 0 && holds_view(g, g.nty[e]); },
+        Call _ => { return g.nref[e] || (!ref_p && g.nty[e] >= 0 && holds_view(g, g.nty[e])); },
+        _ => {},
+    }
+    return false;
+}
+
 // Each call of a function rebinding a reference from one parameter's
 // root to another's gives the two roots at one depth (a caller giving its
 // own two parameters is not judged).
@@ -333,51 +358,98 @@ fn rebind_requirements(g: Prog&, a: hast::Ast&, src: const u8[:]) {
             let callee = g.ixcall[c]; let caller = g.ixcall[c + 1]; let n = g.ixcall[c + 2]; let at = g.ixcall[c + 3];
             c += 5;
             if callee != f || pa >= n || pb >= n { continue; }
+            if pa < 0 || pb < 0 {
+                let p = if pa >= 0 { pa } else { pb };
+                let rp = Root { depth: g.ixarg[at + p * 6], name: g.ixarg[at + p * 6 + 1] };
+                if rp.name == -1 { continue; }
+                var m: u8[>..] = [];
+                let v = name_text(a, src, nm);
+                let rn = if rp.name >= 0 { name_text(a, src, rp.name) } else { "static" };
+                format(m, f"re-binding {v} with a reference rooted at a different scope depth is not supported; declare a new variable (§9.2): {v} is bound to one rooted at {rn}, where {name_text(a, src, g.fns[f].name)} is called");
+                error(g, a.nodes[l].pos, m);
+                return;
+            }
             let ra = Root { depth: g.ixarg[at + pa * 6], name: g.ixarg[at + pa * 6 + 1] };
             let rb = Root { depth: g.ixarg[at + pb * 6], name: g.ixarg[at + pb * 6 + 1] };
             let qa = g.ixarg[at + pa * 6 + 2];
             let qb = g.ixarg[at + pb * 6 + 2];
             if qa >= 0 && qb >= 0 { continue; }   // (the caller's own two parameters: not judged here)
-            if ra.name < 0 || rb.name < 0 || ra.depth == rb.depth { continue; }
+            if (ra.name == -1) == (rb.name == -1) && ra.depth == rb.depth { continue; }
             var m: u8[>..] = [];
             let v = name_text(a, src, nm);
-            format(m, f"re-binding {v} with a reference rooted at a different scope depth is not supported; declare a new variable (§9.2): {v} is bound to one rooted at {name_text(a, src, ra.name)}, and this one is rooted at {name_text(a, src, rb.name)}, where {name_text(a, src, g.fns[f].name)} is called");
+            let na = if ra.name >= 0 { name_text(a, src, ra.name) } else if ra.name == -1 { "<temporary>" } else { "static" };
+            let nb = if rb.name >= 0 { name_text(a, src, rb.name) } else if rb.name == -1 { "<temporary>" } else { "static" };
+            format(m, f"re-binding {v} with a reference rooted at a different scope depth is not supported; declare a new variable (§9.2): {v} is bound to one rooted at {na}, and this one is rooted at {nb}, where {name_text(a, src, g.fns[f].name)} is called");
             error(g, a.nodes[l].pos, m);
             return;
         }
     }
 }
 
-// Whether value x holds a view a conditional chose from two storages
-// (in a literal's field, or itself), so it is known to be into neither
-// (2 added in ixarg's storage slot, judged by index_of only, §9.2).
-fn two_roots(g: Prog&, a: hast::Ast&, x: i64, depth: i64) -> bool {
+fn root_matches_elem(g: Prog&, r: Root, elem: i64) -> bool { if elem < 0 || r.name < 0 { return true; } let t = root_type(g, r); return t < 0 || settle(g, t) == settle(g, elem) || holds(g, t, elem, 0) != 0; }
+
+fn blk_breaks_two(g: Prog&, a: hast::Ast&, e: i64, elem: i64, wr: bool, first: Root&, depth: i64, top: bool = true) -> bool {
+    if e < 0 || depth > 12 { return false; }
+    match a.nodes[e].e {
+        Break br => { if br.val < 0 { return false; } if two_roots(g, a, br.val, elem, wr, depth + 1) { return true; } let rp = leaf_root(g, a, br.val, wr); if rp.name >= 0 && root_matches_elem(g, rp, elem) { if first.depth == -9 { first = rp; } else if rp.name != first.name || rp.depth != first.depth { return true; } } return false; },
+        Block b => { if b.keyword && !top { return false; } for i in 0..b.stmts.n { if blk_breaks_two(g, a, hast::at(a, b.stmts, i), elem, wr, first, depth + 1, false) { return true; } } if b.tail >= 0 && blk_breaks_two(g, a, b.tail, elem, wr, first, depth + 1, false) { return true; } },
+        If ix => { return blk_breaks_two(g, a, ix.then_b, elem, wr, first, depth + 1, false) || (ix.else_b >= 0 && blk_breaks_two(g, a, ix.else_b, elem, wr, first, depth + 1, false)); },
+        Match m => { for i in 0..m.arms.n { if blk_breaks_two(g, a, a.arms[hast::at(a, m.arms, i)].body, elem, wr, first, depth + 1, false) { return true; } } },
+        With w => { return blk_breaks_two(g, a, w.body, elem, wr, first, depth + 1, false); },
+        Guard gd => { return blk_breaks_two(g, a, gd.else_b, elem, wr, first, depth + 1, false); },
+        VarDecl vd => { for i in 0..vd.inits.n { if blk_breaks_two(g, a, hast::at(a, vd.inits, i), elem, wr, first, depth + 1, false) { return true; } } },
+        Assign ag => { for i in 0..ag.rhs.n { if blk_breaks_two(g, a, hast::at(a, ag.rhs, i), elem, wr, first, depth + 1, false) { return true; } } },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether value x holds a view a conditional chose from two storages (§9.2).
+fn two_roots(g: Prog&, a: hast::Ast&, x: i64, elem: i64, wr: bool, depth: i64) -> bool {
     if x < 0 || depth > 8 { return false; }
     match a.nodes[x].e {
         If c => {
             if c.else_b < 0 { return false; }
-            let p = tail_of(a, c.then_b);
-            let q = tail_of(a, c.else_b);
+            let p = tail_of(a, c.then_b); let q = tail_of(a, c.else_b);
             if p < 0 || q < 0 { return false; }
-            if two_roots(g, a, p, depth + 1) || two_roots(g, a, q, depth + 1) { return true; }
-            let rp = leaf_root(g, a, p);
-            let rq = leaf_root(g, a, q);
-            return rp.name >= 0 && rq.name >= 0 && (rp.name != rq.name || rp.depth != rq.depth);
+            if two_roots(g, a, p, elem, wr, depth + 1) || two_roots(g, a, q, elem, wr, depth + 1) { return true; }
+            let rp = leaf_root(g, a, p, wr); let rq = leaf_root(g, a, q, wr);
+            return rp.name >= 0 && rq.name >= 0 && root_matches_elem(g, rp, elem) && root_matches_elem(g, rq, elem) && (rp.name != rq.name || rp.depth != rq.depth);
         },
-        Block b => { return b.tail >= 0 && two_roots(g, a, b.tail, depth + 1); },
-        StructLit s => {
-            for i in 0..s.inits.n { let v = a.inits[hast::at(a, s.inits, i)].val; if v >= 0 && two_roots(g, a, v, depth + 1) { return true; } }
+        Match m => {
+            var first = Root { depth: -9, name: -9 };
+            for i in 0..m.arms.n {
+                let p = tail_of(a, a.arms[hast::at(a, m.arms, i)].body); if p < 0 { continue; }
+                if two_roots(g, a, p, elem, wr, depth + 1) { return true; }
+                let rp = leaf_root(g, a, p, wr); if rp.name < 0 || !root_matches_elem(g, rp, elem) { continue; }
+                if first.depth == -9 { first = rp; } else if rp.name != first.name || rp.depth != first.depth { return true; }
+            }
+            return false;
         },
+        Block b => {
+            if b.tail >= 0 && two_roots(g, a, b.tail, elem, wr, depth + 1) { return true; }
+            if b.keyword {
+                var first = if b.tail >= 0 { leaf_root(g, a, b.tail, wr) } else { Root { depth: -9, name: -9 } };
+                if first.name < 0 || !root_matches_elem(g, first, elem) { first = Root { depth: -9, name: -9 }; }
+                if blk_breaks_two(g, a, x, elem, wr, first, depth + 1) { return true; }
+            }
+            return false;
+        },
+        StructLit s => { for i in 0..s.inits.n { let v = a.inits[hast::at(a, s.inits, i)].val; if v >= 0 && ref_field(g, g.nty[x], i, v) && two_roots(g, a, v, elem, exact_ref_field(g, g.nty[x], i, v), depth + 1) { return true; } } },
+        Ident _ => { let s = scope_of(g, x); if s >= 0 && !g.scopes[s].mutable && g.scopes[s].init >= 0 { let sk = g.scopes[s]; let sr = sk.is_ref || (sk.ty >= 0 && (g.types[settle(g, sk.ty)].k == TK.Ref || g.types[settle(g, sk.ty)].k == TK.Opt)); if sr || (sk.ty >= 0 && holds_view(g, sk.ty)) { return two_roots(g, a, sk.init, elem, sr, depth + 1); } } },
+        ProofBy pb => { return two_roots(g, a, pb.expr, elem, wr, depth + 1); },
+        With w => { return two_roots(g, a, w.body, elem, wr, depth + 1); },
+        Excl ex => { return two_roots(g, a, ex.expr, elem, wr, depth + 1); },
         _ => {},
     }
     return false;
 }
 
 // What a branch's value y is rooted at: storage it names, or what it holds.
-fn leaf_root(g: Prog&, a: hast::Ast&, y: i64) -> Root {
+fn leaf_root(g: Prog&, a: hast::Ast&, y: i64, wr: bool) -> Root {
     let t = g.nty[y];
-    if is_place(g, a, y) && !g.nref[y] && t >= 0 && g.types[t].k != TK.Ref && g.types[t].k != TK.Slice && g.types[t].k != TK.Opt { return owner(g, a, y); }
-    return root(g, a, y);
+    if (wr || (t >= 0 && (g.types[settle(g, t)].k == TK.Arr || g.types[settle(g, t)].k == TK.Array))) && is_place(g, a, y) && !g.nref[y] && t >= 0 && g.types[t].k != TK.Ref && g.types[t].k != TK.Slice && g.types[t].k != TK.Opt { return owner(g, a, y); }
+    return branch_root(g, a, y, t, wr);
 }
 
 // Whether the views value x holds are known to be into one storage: it

@@ -5,7 +5,9 @@
 // reached function of which be/lower does not lower yet is `unsupported`;
 // one the front end rejects is `front`; one that lowers and then fails is
 // `failed`. Cases run in forked shards, each writing its verdicts as it
-// goes, so a shard that dies loses only the case it was on.
+// goes and, before each case, a record that it began: a shard that dies
+// (honkc's own crash on a case) leaves that record last, the case counts
+// as failed, and a new shard takes up the cases after it.
 // HONKC_IR_ONLY=<substring> limits the run to the paths that contain it;
 // HONKC_IR_LIST set lists each unsupported case with its reason.
 namespace suite;
@@ -28,6 +30,7 @@ let V_FAIL: u8 = 'F';
 let V_UNSUPPORTED: u8 = 'U';
 let V_FRONT: u8 = 'R';
 let V_SKIP: u8 = 'S';
+let V_BEGUN: u8 = 'B';   // a case begun (the message its index); last only if the shard died
 
 // Whether the case with frontmatter fm and text src is one this runs.
 fn ir_selected(fm: Fm, src: const u8[:]) -> bool {
@@ -86,11 +89,17 @@ fn ir_record(rec: u8[>..]&, v: u8, path: const u8[:], msg: const u8[:]) {
     rec.append(msg);
 }
 
-fn ir_shard(files: const i64[:], shard: i64, shards: i64, stdlib: const u8[:], out_path: const u8[:]) {
+fn ir_shard(files: const i64[:], first: i64, shards: i64, stdlib: const u8[:], out_path: const u8[:]) {
     var rec: u8[>..] = [];
-    var i = shard;
+    var i = first;
     while i < files.len {
         let path = str_text(files[i]);
+        var begun: u8[>..] = [];
+        begun.append(rec);
+        var num: u8[>..] = [];
+        format(num, f"{i}");
+        ir_record(begun, V_BEGUN, path, num);
+        write_all(out_path, begun);
         var msg: u8[>..] = [];
         let v = ir_case(path, stdlib, msg);
         if v != V_SKIP {
@@ -100,6 +109,55 @@ fn ir_shard(files: const i64[:], shard: i64, shards: i64, stdlib: const u8[:], o
         i += shards;
     }
     write_all(out_path, rec);
+}
+
+// Counts a shard's verdicts in data (and the report's lines); the index
+// of the case it died on (a begun record last), else -1.
+fn ir_tally(data: const u8[:], counts: i64[5]&, reasons: i64[>..]&, reason_n: i64[>..]&, report: u8[>..]&, list_unsupported: bool) -> i64 {
+    var pos = 0;
+    while pos < data.len {
+        let v = data[pos];
+        pos += 2;
+        let pl = ir_num(data, pos, ' ');
+        let ml = ir_num(data, pos, '\n');
+        let path = data[pos..pos + pl];
+        pos += pl;
+        let msg = data[pos..pos + ml];
+        pos += ml;
+        if v == V_BEGUN {
+            counts[1] += 1;
+            format(report, f"FAIL: {path}\n  honkc died running it (an internal error: see its stderr above)\n");
+            var k = 0;
+            for c in msg {
+                k = k * 10 + (c - '0') as i64;
+            }
+            return k;
+        }
+        if v == V_PASS {
+            counts[0] += 1;
+        } else if v == V_FAIL {
+            counts[1] += 1;
+            format(report, f"FAIL: {path}\n  {msg}\n");
+        } else if v == V_UNSUPPORTED {
+            counts[2] += 1;
+            let r = ir_reason(msg);
+            if list_unsupported {
+                format(report, f"UNSUPPORTED: {path}: {r}\n");
+            }
+            var k = 0;
+            while k < reasons.len && str_text(reasons[k]) != r {
+                k++;
+            }
+            if k == reasons.len {
+                reasons.push(str_of(r));
+                reason_n.push(0);
+            }
+            reason_n[k] += 1;
+        } else {
+            counts[3] += 1;
+        }
+    }
+    return -1;
 }
 
 // The number at data[pos..] up to the byte `end`.
@@ -167,7 +225,7 @@ fn test_ir(root: const u8[:], stdlib: const u8[:]) -> i64 {
     var pids: i64[>..] = [];
     for shard in 0..shards {
         var p: u8[>..] = [];
-        format(p, f"{run_dir}/shard-{shard}");
+        format(p, f"{run_dir}/shard-{shard}-0");
         let pid = platform::worker_fork();
         if pid == 0 {
             ir_shard(files, shard, shards, std_dir, p);
@@ -175,56 +233,37 @@ fn test_ir(root: const u8[:], stdlib: const u8[:]) -> i64 {
         }
         pids.push(pid);
     }
-    for pid in pids {
-        if pid > 0 {
-            platform::worker_wait(pid);
-        }
-    }
     var counts: i64[5] = [0, 0, 0, 0, 0];
     var reasons: i64[>..] = [];   // Strs
     var reason_n: i64[>..] = [];
     var report: u8[>..] = [];
     for shard in 0..shards {
-        var p: u8[>..] = [];
-        format(p, f"{run_dir}/shard-{shard}");
-        var data: u8[>..] = [];
-        if !read_all(p, data) {
-            format(report, f"FAIL: shard {shard} left no verdicts\n");
-            counts[1] += 1;
-            continue;
-        }
-        var pos = 0;
-        while pos < data.len {
-            let v = data[pos];
-            pos += 2;
-            let pl = ir_num(data, pos, ' ');
-            let ml = ir_num(data, pos, '\n');
-            let path = data[pos..pos + pl];
-            pos += pl;
-            let msg = data[pos..pos + ml];
-            pos += ml;
-            if v == V_PASS {
-                counts[0] += 1;
-            } else if v == V_FAIL {
+        var gen = 0;
+        var pid = pids[shard];
+        loop {
+            if pid > 0 {
+                platform::worker_wait(pid);
+            }
+            var p: u8[>..] = [];
+            format(p, f"{run_dir}/shard-{shard}-{gen}");
+            var data: u8[>..] = [];
+            if !read_all(p, data) {
+                format(report, f"FAIL: shard {shard} left no verdicts\n");
                 counts[1] += 1;
-                format(report, f"FAIL: {path}\n  {msg}\n");
-            } else if v == V_UNSUPPORTED {
-                counts[2] += 1;
-                let r = ir_reason(msg);
-                if list_unsupported {
-                    format(report, f"UNSUPPORTED: {path}: {r}\n");
-                }
-                var k = 0;
-                while k < reasons.len && str_text(reasons[k]) != r {
-                    k++;
-                }
-                if k == reasons.len {
-                    reasons.push(str_of(r));
-                    reason_n.push(0);
-                }
-                reason_n[k] += 1;
-            } else {
-                counts[3] += 1;
+                break;
+            }
+            let died = ir_tally(data, counts, reasons, reason_n, report, list_unsupported);
+            if died < 0 || died + shards >= files.len {
+                break;
+            }
+            // The rest of the shard's cases, in a new one.
+            gen += 1;
+            var q: u8[>..] = [];
+            format(q, f"{run_dir}/shard-{shard}-{gen}");
+            pid = platform::worker_fork();
+            if pid == 0 {
+                ir_shard(files, died + shards, shards, std_dir, q);
+                platform::worker_exit(0);
             }
         }
     }

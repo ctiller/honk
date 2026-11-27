@@ -51,7 +51,7 @@ fn lend_conflict(g: Prog&, a: hast::Ast&, src: const u8[:], args: hast::List, n:
         var hit = false;
         if is_place(g, a, y) { let p = owner(g, a, y); hit = p.name == o.name && p.depth == o.depth; }
         // (a conditional naming it on either branch, §9.2)
-        else if branch_place(g, a, y) { let b1, b2 = branch_owners(g, a, y); hit = (b1.name == o.name && b1.depth == o.depth) || (b2.name == o.name && b2.depth == o.depth); }
+        else if branch_place(g, a, y) { hit = branch_names_root(g, a, y, o); }
         let pt = g.pinfo[fi.first + (if recv >= 0 { 1 } else { 0 }) + j].ty;
         let yt = g.nty[strip_excl(a, y)];
         let lent = j >= 0 && g.types[pt].k == TK.Ref && yt >= 0 && g.types[yt].k != TK.Ref && !g.nref[strip_excl(a, y)] && is_place(g, a, strip_excl(a, y));
@@ -150,7 +150,7 @@ fn note_freeze(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, init: i64, nam
         return;
     } else if excl_ref {
         freeze_ref_paths(g, a, e, init, name, off);
-        if branch_place(g, a, init) { r1, r2 = branch_owners(g, a, init); }
+        if branch_place(g, a, init) { freeze_branches(g, a, e, init, name, off); return; }
         else if is_place(g, a, strip_excl(a, init)) { r1 = owner(g, a, strip_excl(a, init)); }
     } else {
         match a.nodes[init].e {
@@ -183,12 +183,12 @@ fn local_at(g: Prog&, r: Root) -> i64 {
 }
 
 // The shrinks a call of fi at e makes by lending its arguments excl.
-fn note_call_shrinks(g: Prog&, a: hast::Ast&, e: i64, fi: FnInfo, args: hast::List, nargs: i64, extra: i64) {
+fn note_call_shrinks(g: Prog&, a: hast::Ast&, e: i64, fi: FnInfo, recv: i64, args: hast::List, nargs: i64, extra: i64) {
     // A call lending an argument excl may shrink it: an excl use there,
     // whatever the callee's body does (§5.1).
-    for i in 0..nargs {
-        let x = hast::at(a, args, i);
-        let pt = g.types[g.pinfo[fi.first + extra + i].ty];
+    for i in 0..nargs + extra {
+        let x = if extra > 0 && i == 0 { recv } else { hast::at(a, args, i - extra) };
+        let pt = g.types[g.pinfo[fi.first + i].ty];
         // A holder lent excl may shrink what its excl reference fields
         // reach: each of its roots (§5.1, §9.6).
         if pt.k == TK.Ref && pt.b == 3 && !is_arr(g, pt.a) && excl_reach(g, pt.a) && !failed(g) {
@@ -196,7 +196,7 @@ fn note_call_shrinks(g: Prog&, a: hast::Ast&, e: i64, fi: FnInfo, args: hast::Li
             match a.nodes[x].e { Excl y => { px = y.expr; }, _ => {} }
             let hr = place_root(a, px);
             let hk = if hr >= 0 { scope_of(g, hr) } else { -1 };
-            if hk >= 0 && !g.scopes[hk].is_ref { holder_shrinks(g, a, e, x, hk, fi.name, 0); }
+            if hk >= 0 { holder_shrinks(g, a, e, x, hk, fi.name, 0); }
         }
         // A conditional lending excl may shrink any storage it lends: an
         // excl use of each (§5.1: inexact roots).
@@ -460,27 +460,34 @@ fn block_holder(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, callee: i64, 
 // The local just bound from init, a field or element read out of a local
 // holder: it may point wherever the holder's views may (§5.1), and a
 // shrink that meets it names the holder (shrinks.honk why_more).
+fn loads_ref(g: Prog&, a: hast::Ast&, e0: i64, root_node: i64) -> bool {
+    var e = e0;
+    while e >= 0 && e != root_node { if g.nref[e] { return true; } match a.nodes[e].e { Dot d => { e = d.obj; }, Index ix => { e = ix.obj; }, _ => { break; } } }
+    return false;
+}
+
 fn read_from_holder(g: Prog&, a: hast::Ast&, src: const u8[:], init: i64) {
-    match a.nodes[init].e { Dot _ => {}, Index _ => {}, Call c => { call_roots(g, a, src, init, c.args); return; }, ArrayLit _ => { lit_roots(g, a, src, init, 0); return; }, StructLit _ => { lit_roots(g, a, src, init, 0); return; }, _ => { return; } }
+    match a.nodes[init].e { Dot _ => {}, Index _ => {}, Ident _ => {}, Call c => { call_roots(g, a, src, init, c.args); return; }, ArrayLit _ => { lit_roots(g, a, src, init, 0); return; }, StructLit _ => { lit_roots(g, a, src, init, 0); return; }, _ => { return; } }
     let r = place_root(a, init);
-    if r < 0 || r == init { return; }
-    let k = scope_of(g, r);
+    if r < 0 { return; }
+    var k = scope_of(g, r); if k < 0 { return; }
+    let was_ref = g.scopes[k].is_ref; if r == init && (!was_ref || g.scopes[k].rbh < 0) { return; }
+    if was_ref && g.scopes[k].rbh >= 0 {
+        let bn = g.rbinfo[g.scopes[k].rbh]; let bd = g.rbinfo[g.scopes[k].rbh + 1]; k = -1;
+        var j = g.scopes.len - 1; while j >= 0 && k < 0 { if g.scopes[j].name == bn && g.scopes[j].depth == bd && !g.scopes[j].is_ref { k = j; } j--; }
+    }
     if k < 0 { return; }
-    let h = g.scopes[k];
-    let kn = g.scopes.len - 1;
+    let h = g.scopes[k]; let kn = g.scopes.len - 1;
     if h.is_ref || h.rname < 0 || kn == k { return; }
     if g.scopes[kn].rname == h.rname && g.scopes[kn].rdepth == h.rdepth {
         add_root(g, kn, Root { depth: h.rdepth2, name: h.rname2 });
-        var x = h.xr;
-        while x >= 0 { add_root(g, kn, Root { depth: g.xroots[x], name: g.xroots[x + 1] }); x = g.xroots[x + 2]; }
+        var x = h.xr; while x >= 0 { add_root(g, kn, Root { depth: g.xroots[x], name: g.xroots[x + 1] }); x = g.xroots[x + 2]; }
     }
     // A reference read back out of it may name any storage a store put
     // there: the outermost is its second root (§9.2 Store, §9.5 rule 2).
     let o = outermost(g, h);
-    if g.scopes[kn].is_ref && g.scopes[kn].rname2 == -2 && o.name >= 0 && o.depth < g.scopes[kn].rdepth { g.scopes[kn].rdepth2 = o.depth; g.scopes[kn].rname2 = o.name; }
-    g.scopes[kn].rbh = g.rbinfo.len;
-    g.rbinfo.push(h.name);
-    g.rbinfo.push(h.depth);
+    if g.scopes[kn].is_ref && (!was_ref || loads_ref(g, a, init, r)) && o.name >= 0 && o.depth < g.scopes[kn].rdepth && (g.scopes[kn].rname2 == -2 || o.depth < g.scopes[kn].rdepth2) { g.scopes[kn].rdepth2 = o.depth; g.scopes[kn].rname2 = o.name; }
+    g.scopes[kn].rbh = g.rbinfo.len; g.rbinfo.push(h.name); g.rbinfo.push(h.depth);
 }
 
 // The local just bound from a call's result, which is rooted in what its
@@ -489,15 +496,19 @@ fn read_from_holder(g: Prog&, a: hast::Ast&, src: const u8[:], init: i64) {
 // call's own stores gave it (entryread.honk).
 fn call_roots(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, args: hast::List) {
     let kn = g.scopes.len - 1;
-    if kn < 0 || g.scopes[kn].is_ref || !holds_view(g, g.scopes[kn].ty) || g.scopes[kn].rname < 0 || g.nres[e] != R_FN || g.naux[e] < 0 { return; }
+    if kn < 0 || g.scopes[kn].is_ref || !holds_view(g, g.scopes[kn].ty) || g.scopes[kn].rname < 0 || (g.nres[e] != R_FN && g.nres[e] != R_METHOD) || g.naux[e] < 0 { return; }
     let fi = g.fns[g.naux[e]];
-    for i in 0..args.n {
+    var recv = -1;
+    if g.nres[e] == R_METHOD { match a.nodes[e].e { Call c => { match a.nodes[c.callee].e { Dot d => { recv = d.obj; }, _ => {} } }, _ => {} } }
+    let extra = if recv >= 0 { 1 } else { 0 };
+    for i in 0..args.n + extra {
         if i >= fi.n { continue; }
         // (storage lent to a reference parameter: only a copy of what it
         // holds, a result of its own type, carries its contents' roots)
         let pt = g.types[g.pinfo[fi.first + i].ty];
         if pt.k == TK.Ref && settle(g, pt.a) != settle(g, g.scopes[kn].ty) { continue; }
-        let pr = place_root(a, strip_excl(a, hast::at(a, args, i)));
+        let ax = if i < extra { recv } else { hast::at(a, args, i - extra) };
+        let pr = place_root(a, strip_excl(a, ax));
         let k = if pr >= 0 { scope_of(g, pr) } else { -1 };
         if k < 0 || k == kn || g.scopes[k].is_ref || !holds_view(g, g.scopes[k].ty) { continue; }
         let h = g.scopes[k];
@@ -607,8 +618,8 @@ fn lend_rights(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, args: hast::Li
         let need = g.types[pt].b;
         if need == 0 { note_rlend(g, a, src, f, extra + i, x); continue; }
         if i < 0 { continue; }
-        if need == 2 { if !need_append(g, a, src, x, a.nodes[x].pos, true) { return; } continue; }
-        if declared_right(g, a, src, x) >= 2 { continue; }
+        if need == 2 || need == 4 { if !need_append(g, a, src, x, a.nodes[x].pos, if need == 2 { 1 } else { 2 }) { return; } continue; }
+        let dr = declared_right(g, a, src, x); if dr >= 2 && dr != 4 { continue; }
         var m: u8[>..] = [];
         format(m, f"lending {src[a.nodes[x].pos..a.nodes[x].end]} needs the excl right");
         error(g, a.nodes[x].pos, m);

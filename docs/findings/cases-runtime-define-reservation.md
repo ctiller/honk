@@ -1,13 +1,11 @@
-# Cases whose outcome rests on a `runtime-define` comment
+# Migrate `GS_STACK_RESERVE` tests to `stack_reserve` frontmatter and honor it in `honki`
 
-`tests/runtime/bulk_default_overflow.honk` and
-`tests/runtime/stack_reserve_pages.honk` expect a data-stack overflow
-only under `// runtime-define: GS_STACK_RESERVE=...`, a comment
-`docs/rules/testing.md` does not recognize as frontmatter. A run's
-reservation is the target's (`docs/design/05-reference-semantics.md`
-§5.1: 2 GiB for the host C target), which `honki` uses, so both runs end
-normally there (`1000000`, `100500`, exit 0).
+`docs/rules/testing.md` and targets §5.1
+(`docs/design/05-reference-semantics.md`) now specify `stack_reserve` (integer
+bytes) as a recognized frontmatter key overriding the target's data-stack
+reservation for both compilers and `honki`.
 
-Options: make the reservation a recognized frontmatter key that `honki`
-reads as a stack parameter (§5.1); or move these cases to a
-compiler-runtime suite outside the acceptance contract.
+Migrate `tests/runtime/bulk_default_overflow.honk` and
+`tests/runtime/stack_reserve_pages.honk` from `// runtime-define:
+GS_STACK_RESERVE=...` comments to `stack_reserve:` frontmatter, and implement
+`stack_reserve` support in `honki`, `honk0`, and `honkc` test runners.

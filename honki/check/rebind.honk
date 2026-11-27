@@ -12,6 +12,8 @@ import .decls;
 import .expr;
 import .stmt;
 import .roots;
+import .retroots;
+import .rebind_extra;
 import .nested;
 import .optional;
 import .tuples;
@@ -66,10 +68,11 @@ fn check_rebind(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, l: i64, r: i6
                     return;
                 }
                 rebind_slot(g, a, src, l, r, if s.is_ref {
-                    mk(g, TK.Ref, s.ty, s.right)
+                    mk(g, TK.Ref, s.ty, if s.wright { s.right } else if s.ro { 1 } else { s.right })
                 } else {
                     s.ty
                 }, -1);
+                if !failed(g) && !s.wright && !is_null(a, r) { let lk = local_rkey(g, s.rtm); if lk < 0 { g.rret.push(lk); g.rret.push(0); g.rret.push(rcap(g, rterm(g, a, src, strip_excl(a, r)), if s.ro { 4 } else { 2 })); } }
                 return;
             }
         },
@@ -116,7 +119,7 @@ fn check_rebind(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, l: i64, r: i6
         unnarrow(g, ok);
         return;
     }
-    let rt0 = check(g, a, src, r, target);
+    let rt0 = check_ref(g, a, src, r, target);
     if failed(g) {
         return;
     }
@@ -149,36 +152,41 @@ fn check_rebind(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, l: i64, r: i6
     if ok >= 0 && g.types[rt0].k != TK.Opt {
         narrow(g, ok);
     }
-    // A writable binding cannot come to name read-only storage (§9.5).
-    if !g.scopes[k].ro && ((is_refv && ref_of_read_only(g, a, r)) || (!is_refv && read_only_path(g, a, r))) {
+    // A writable or const-append binding cannot come to name read-only storage (§9.5, §9.6).
+    let sk = g.scopes[k];
+    if (!sk.ro || (sk.wright && sk.right == 4)) && ro_part(g, a, r, false, sk.wright && sk.right == 4, src) >= 0 {
         var m: u8[>..] = [];
         m.append("storing a read-only reference of type ");
         type_name(g, a, src, mk(g, TK.Ref, lt2, 1), m);
         m.append(" in a slot of type ");
-        let sk = g.scopes[k];
-        type_name(g, a, src, if g.types[sk.ty].k == TK.Opt {
-            sk.ty
-        } else {
-            mk(g, TK.Ref, sk.ty, 0)
-        }, m);
+        type_name(g, a, src, if g.types[sk.ty].k == TK.Opt { sk.ty } else { mk(g, TK.Ref, sk.ty, sk.right) }, m);
         error(g, a.nodes[r].pos, m);
         return;
     }
-    if !is_refv && !g.scopes[k].ro {
-        note_wref(g, a, src, r, a.nodes[r].pos);
-    }
+    if sk.wright {
+        if sk.right == 2 { need_append(g, a, src, strip_excl(a, r), a.nodes[r].pos, 1); }
+        else if sk.right == 4 { need_append(g, a, src, strip_excl(a, r), a.nodes[r].pos, 2); }
+    } else { let lk = local_rkey(g, sk.rtm); if lk < 0 { g.rret.push(lk); g.rret.push(0); g.rret.push(rcap(g, rterm(g, a, src, strip_excl(a, r)), if sk.ro { 4 } else { 2 })); } }
+    if !sk.ro && (!is_refv || (sk.is_ref && g.types[sk.ty].k == TK.Opt)) { note_wref(g, a, src, r, a.nodes[r].pos); } else if sk.ro { unnote_wref(g, a, r); }
+    if sk.wright && sk.right == 4 { note_store(g, a, src, r, if g.types[sk.ty].k == TK.Opt { sk.ty } else { mk(g, TK.Ref, sk.ty, sk.right) }, l); }
     let rr = if is_refv {
         root(g, a, r)
     } else {
         owner(g, a, r)
     };
     if rr.depth > g.scopes[k].depth {
-        var m: u8[>..] = [];
-        format(m, f"storing a reference rooted at {stored_name(a, src, rr)}, which does not outlive the destination");
-        error(g, a.nodes[r].pos, m);
+        let uk = unseen_call_key(g, a, r, 0);
+        if uk >= 0 { if !key_skipped(g, uk) { g.rs_dirty = true; } } else { var m: u8[>..] = []; format(m, f"storing a reference rooted at {stored_name(a, src, rr)}, which does not outlive the destination"); error(g, a.nodes[r].pos, m); return; }
+    }
+    if unseen_call_key(g, a, r, 0) < 0 && depth_rebind(g, a, src, l, k, rr) {
         return;
     }
-    if depth_rebind(g, a, src, l, k, rr) {
+    let rk = if is_refv || g.nref[r] {
+        scope_of(g, r)
+    } else {
+        -1
+    };
+    if check_rebind_extra_roots(g, a, src, l, r, k, rk) {
         return;
     }
     // (rebound into a grow-shrink array's elements: it may point into them
@@ -188,10 +196,18 @@ fn check_rebind(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, l: i64, r: i6
         g.scopes[k].gsv = gv;
     }
     g.scopes[k].rback = g.scopes[k].rback && read_back(g, a, r, g.scopes[k].is_ref);
-    g.scopes[k].rdepth = rr.depth;
-    g.scopes[k].rname = rr.name;
-    g.scopes[k].rname2 = -2;   // it names only that now
+    let prev = Root { depth: g.scopes[k].rdepth, name: g.scopes[k].rname };
+    if prev.name < 0 { g.scopes[k].rdepth = rr.depth; g.scopes[k].rname = rr.name; }
+    else if rr.name != prev.name || rr.depth != prev.depth {
+        var extra = rr;
+        if rr.depth >= prev.depth { g.scopes[k].rdepth = rr.depth; g.scopes[k].rname = rr.name; extra = prev; }
+        if g.scopes[k].rname2 == -2 { g.scopes[k].rdepth2 = extra.depth; g.scopes[k].rname2 = extra.name; }
+        else { add_root(g, k, extra); }
+    }
+    g.scopes[k].unseen_rs = unseen_call_key(g, a, r, 0);
+    if g.in_defer > 0 && rr.name >= 0 { g.droots.push(k); g.droots.push(rr.depth); g.droots.push(rr.name); }
     note_null_rebind(g, k, rr, a.nodes[r].pos);
+    copy_rebind_extra_roots(g, k, rk);
     // (rebound into elements: it may refer into them at a later shrink,
     // §5.1 rule 3)
     if via_element(g, a, r) && !rel_elem(g, a, r) {
@@ -270,15 +286,12 @@ fn rebind_slot(g: Prog&, a: hast::Ast&, src: const u8[:], l: i64, r: i64, st: i6
         }
     }
     if is_null(a, r) {
-        if u.k != TK.Opt {
-            error(g, a.nodes[r].pos, "only an optional reference is set to null");
-            return;
-        }
+        if u.k != TK.Opt { error(g, a.nodes[r].pos, "only an optional reference is set to null"); return; }
         check(g, a, src, r, st);
         return;
     }
-    let rt0 = check(g, a, src, r, u.a);
-    if failed(g) || excl_store_escape(g, a, src, l, r, obj) {
+    let rt0 = check_ref(g, a, src, r, u.a);
+    if failed(g) || excl_store_escape(g, a, src, l, r, obj, u.b == 3) {
         return;
     }
     let is_refv = g.types[rt0].k == TK.Ref || g.types[rt0].k == TK.Opt;
@@ -297,14 +310,15 @@ fn rebind_slot(g: Prog&, a: hast::Ast&, src: const u8[:], l: i64, r: i64, st: i6
             return;
         }
     }
-    if u.b != 1 && ((is_refv && ref_of_read_only(g, a, r)) || (!is_refv && read_only_path(g, a, r))) {
+    if u.b != 1 && ro_part(g, a, r, false, u.b == 4, src) >= 0 {
         error(g, a.nodes[r].pos, "a writable reference cannot name read-only storage");
         return;
     }
+    if u.b != 1 { note_store(g, a, src, r, st, obj); }
     // A relative one points within its own location's root (§3.9).
     if is_rel(g, st) && obj >= 0 {
         if g.types[st].d == 0 {
-            if !null_bound_link(g, a, src, obj, r) {
+            if !null_bound_link(g, a, src, obj, r) && !defer_unseen(g, a, obj) {
                 let o = owner(g, a, obj);
                 rel_root(g, a, src, r, o.name, o.depth);
             }
@@ -337,7 +351,16 @@ fn rebind_slot(g: Prog&, a: hast::Ast&, src: const u8[:], l: i64, r: i64, st: i6
             }
         }
         let dl = store_dest(g, a, obj);
-        if rr.depth > dl.depth {
+        if excl_escape(g, a, src, dl, rr, a.nodes[r].pos) { return; }
+        let rpr = place_root(a, r);
+        let rks = if rpr >= 0 { scope_of(g, rpr) } else { -1 };
+        if rks >= 0 && (g.scopes[rks].is_ref || is_refv || g.nref[r]) {
+            let rs = g.scopes[rks];
+            if rs.rname2 != -2 { let r2 = Root { depth: rs.rdepth2, name: rs.rname2 }; if excl_escape(g, a, src, dl, r2, a.nodes[r].pos) { return; } if hr >= 0 { let hk = scope_of(g, hr); if hk >= 0 && !g.scopes[hk].is_ref { add_root(g, hk, r2); } else if hk >= 0 { store_candidates(g, g.scopes[hk], r2); } } }
+            var rx = rs.xr;
+            while rx >= 0 { let r2 = Root { depth: g.xroots[rx], name: g.xroots[rx + 1] }; if excl_escape(g, a, src, dl, r2, a.nodes[r].pos) { return; } if hr >= 0 { let hk = scope_of(g, hr); if hk >= 0 && !g.scopes[hk].is_ref { add_root(g, hk, r2); } else if hk >= 0 { store_candidates(g, g.scopes[hk], r2); } } rx = g.xroots[rx + 2]; }
+        }
+        if rr.depth > dl.depth && !defer_unseen(g, a, obj) && !defer_unseen(g, a, r) {
             var m: u8[>..] = [];
             format(m, f"storing a reference rooted at {stored_name(a, src, rr)}, which does not outlive the destination");
             via_note(g, a, src, m);
@@ -353,18 +376,6 @@ fn rebind_slot(g: Prog&, a: hast::Ast&, src: const u8[:], l: i64, r: i64, st: i6
                 store_candidates(g, g.scopes[k], rr);
             }
         }
-        // A local holder of one reference is now rooted where it points.
-        let pr = place_root(a, l);
-        let k = if pr >= 0 {
-            scope_of(g, pr)
-        } else {
-            -1
-        };
-        if k >= 0 && !g.scopes[k].is_ref && view_fields(g, g.scopes[k].ty) == 1 {
-            g.scopes[k].rdepth = rr.depth;
-            g.scopes[k].rname = rr.name;
-            g.scopes[k].rname2 = -2;
-        }
     }
 }
 
@@ -378,9 +389,9 @@ fn frozen(g: Prog&, t: i64) -> bool {
 
 fn check_assign(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op0: htok::Kind, lhs: hast::List, rhs: hast::List) {
     assign_inner(g, a, src, e, op0, lhs, rhs);
-    if lhs.n == 1 && rhs.n == 1 && (op0 == htok::Kind.DotAssign || op0 == htok::Kind.Assign) {
-        note_member_store(g, a, op0, hast::at(a, lhs, 0), hast::at(a, rhs, 0));
-        note_capture_store(g, a, src, hast::at(a, lhs, 0), hast::at(a, rhs, 0), op0 == htok::Kind.DotAssign, g.nty[hast::at(a, lhs, 0)]);
+    if rhs.n == 1 && (op0 == htok::Kind.DotAssign || op0 == htok::Kind.Assign) {
+        for i in 0..lhs.n { note_member_store(g, a, src, op0, hast::at(a, lhs, i), hast::at(a, rhs, 0), if lhs.n > 1 { i } else { -1 }); }
+        if lhs.n == 1 { note_capture_store(g, a, src, hast::at(a, lhs, 0), hast::at(a, rhs, 0), op0 == htok::Kind.DotAssign, g.nty[hast::at(a, lhs, 0)]); }
     }
 }
 
@@ -426,7 +437,7 @@ fn assign_inner(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op0: htok::Ki
         let lt0 = settle(g, check(g, a, src, l, -1));
         let lt = g.types[lt0].k;
         if g.cur < 0 || g.fns[g.cur].tmpl < 0 || lt == TK.Ref || lt == TK.Opt || g.nref[l] {
-            check_rebind(g, a, src, e, l, r);
+            check_rebind(g, a, src, e, l, r); note_nl_flow_lhs(g, a, l, r);
             return;
         }
         res(g, e, R_SETVAL, 0);
@@ -455,7 +466,7 @@ fn assign_inner(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op0: htok::Ki
         return;
     }
     let lmark = g.liveops.len;
-    check_assign_value(g, a, src, e, op, l, r, t);
+    check_assign_value(g, a, src, e, op, l, r, t); note_nl_flow_lhs(g, a, l, r);
     g.liveops.resize(lmark);
 }
 
@@ -509,16 +520,13 @@ fn check_assign_value(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: hto
     live_dest(g, a, l);
     // A whole assignment freeing a resizable array is a shrink: it needs
     // the excl right (§5.1, §9.6).
-    if op == htok::Kind.Assign && owns_resizable(g, settle(g, t)) && receiver_right(g, a, l) < 3 && !failed(g) {
+    if op == htok::Kind.Assign && frees_resizable(g, settle(g, t), false) && receiver_right(g, a, l) < 3 && !failed(g) {
         var m: u8[>..] = [];
         format(m, f"shrinking {src[a.nodes[l].pos..a.nodes[l].end]} needs the excl right");
         error(g, a.nodes[e].pos, m);
         return;
     }
-    if op == htok::Kind.Assign && is_root(g, t) && !failed(g) {
-        error(g, a.nodes[e].pos, "a root owner cannot be assigned as a whole; assign its fields instead");
-        return;
-    }
+    if op == htok::Kind.Assign && is_root(g, t) && !failed(g) { error(g, a.nodes[e].pos, "a root owner cannot be assigned as a whole; assign its fields instead"); return; }
     if op == htok::Kind.Assign && frozen(g, t) && !failed(g) {
         var m: u8[>..] = [];
         m.append("a value of type ");
@@ -576,8 +584,9 @@ fn check_assign_value(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: hto
         if no_temp_field(g, a, r) {
             return;
         }
-        check_store_root(g, a, src, dl, r);
-        check_view_store(g, a, src, dl, r, t);
+        if !defer_unseen(g, a, l) {
+            check_store_root(g, a, src, dl, r); check_view_store(g, a, src, dl, r, t);
+        }
         g.dest_via = -2;
         // Into a field or element, not a variable (§5.2).
         // (or through a reference variable, into what it names)
@@ -598,7 +607,7 @@ fn check_assign_value(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: hto
             return;
         }
         if holds_view(g, t) {
-            reroot(g, a, l, r);
+            reroot(g, a, l, r); add_call_perform_roots_lhs(g, a, src, l, r); match a.nodes[l].e { Ident _ => { let uk = scope_of(g, l); if uk >= 0 && !g.scopes[uk].is_ref { g.scopes[uk].unseen_rs = unseen_call_key(g, a, r, 0); } }, _ => {} }
             copy_into(g, a, l, r);
             through_ref_store(g, a, l, r);
         }
@@ -624,7 +633,14 @@ fn check_assign_value(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op: hto
         return;
     }
     if op == htok::Kind.ShlEq || op == htok::Kind.ShrEq {
-        check(g, a, src, r, -1);
+        let rt = settle(g, vcheck(g, a, src, r, -1));
+        if !is_int(g, rt) && rt != g.t_never && !failed(g) {
+            var m: u8[>..] = [];
+            m.append("an integer is expected here, got ");
+            type_name(g, a, src, rt, m);
+            error(g, a.nodes[r].pos, m);
+            return;
+        }
     } else {
         let oba = g.ob_at;
         g.ob_at = a.nodes[e].pos;
@@ -687,16 +703,17 @@ fn depth_rebind(g: Prog&, a: hast::Ast&, src: const u8[:], l: i64, k: i64, rr: R
     let s = g.scopes[k];
     // (from one reference parameter's root to another's: their depths are
     // each call's, judged there, indexing.honk)
-    if !failed(g) && s.rname >= 0 && s.rname2 == -2 && s.rdepth == 0 && rr.depth == 0 && rr.name >= 0 && rr.name != s.rname {
-        let pa = param_index(g, Root { depth: 0, name: s.rname });
-        let pb = param_index(g, rr);
-        if pa >= 0 && pb >= 0 {
-            add_rebind_requirement(g, g.cur, pa, pb, l, s.name);
-        }
+    if !failed(g) && s.rname >= 0 && rr.name >= 0 && (s.rdepth == 0 || rr.depth == 0) && (s.rdepth != 0 || rr.depth != 0 || rr.name != s.rname) {
+        let pa = if s.rdepth == 0 { param_index(g, Root { depth: 0, name: s.rname }) } else { -1 };
+        let pb = if rr.depth == 0 { param_index(g, rr) } else { -1 };
+        if pa >= 0 && pb >= 0 { add_rebind_requirement(g, g.cur, pa, pb, l, s.name); return false; }
+        let p = if pa >= 0 { pa } else { pb };
+        let pt = if p >= 0 && g.cur >= 0 && p < g.fns[g.cur].n { settle(g, g.pinfo[g.fns[g.cur].first + p].ty) } else { -1 };
+        let pu = if pt >= 0 { g.types[pt] } else { g.types[0] };
+        let may_temp = pt >= 0 && (if pu.k == TK.Ref || pu.k == TK.Slice || pu.k == TK.Opt { pu.b == 1 || pu.b == 4 } else { !s.is_ref || s.ro });
+        if ((pa >= 0 && rr.depth == 1) || (pb >= 0 && s.rdepth == 1)) && may_temp { add_rebind_requirement(g, g.cur, pa, pb, l, s.name); return false; }
     }
-    if failed(g) || s.rname < 0 || s.rname2 != -2 || rr.name < 0 || s.rdepth < 1 || rr.depth < 1 || s.rdepth == rr.depth {
-        return false;
-    }
+    if failed(g) || s.rname < 0 || rr.name < 0 || s.rdepth == rr.depth || s.rdepth < 0 || rr.depth < 0 { return false; }
     var m: u8[>..] = [];
     let nm = name_text(a, src, s.name);
     format(m, f"re-binding {nm} with a reference rooted at a different scope depth is not supported; declare a new variable (§9.2): {nm} is bound to one rooted at {name_text(a, src, s.rname)}, and this one is rooted at {name_text(a, src, rr.name)}");
@@ -719,31 +736,4 @@ fn copy_into(g: Prog&, a: hast::Ast&, l: i64, v: i64) {
     if k >= 0 && !g.scopes[k].is_ref {
         add_value_roots(g, a, k, v);
     }
-}
-
-// A reference local declared without a value (`var r: T&;`, of type dt,
-// declaration e, name token name): its first `.=` binds it (§3.8),
-// committing it to that binding's root (§9.2); dflow.honk judges its uses
-// (§4.4). A `let` one: not defined yet.
-fn bind_unset_ref(g: Prog&, e: i64, kind: hast::DeclKind, name: i64, dt: i64, pos: i64) {
-    if kind != hast::DeclKind.Var {
-        unsupported(g, pos, "a let reference declared without a value");
-        return;
-    }
-    let off = bind(g, name, g.types[dt].a, true, true);
-    let k = g.scopes.len - 1;
-    g.scopes[k].deferred = true;
-    g.scopes[k].ro = g.types[dt].b == 1;
-    g.scopes[k].right = if g.types[dt].b == 1 {
-        1
-    } else {
-        2
-    };
-    if g.types[dt].b > 1 {
-        g.scopes[k].right = g.types[dt].b;
-        g.scopes[k].wright = true;
-    }
-    res(g, e, R_LOCAL, off);
-    g.nref[e] = true;
-    g.nty[e] = g.types[dt].a;
 }

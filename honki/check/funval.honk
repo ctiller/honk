@@ -20,6 +20,7 @@ import .defaults;
 import .shrinks;
 import .instances;
 import .decls;
+import .effects;
 import .expr;
 import .call;
 import .pdefaults;
@@ -44,11 +45,22 @@ fn fbind_block(i: i64) -> i64 {
 fn fbind_fn(f: i64) -> i64 {
     return 0 - (3 + 4 * f);
 }
+fn fbind_builtin(b: i64) -> i64 {
+    return 0 - (4 + 4 * b);
+}
 fn fbind_kind(v: i64) -> i64 {
     return (0 - v - 2) % 4;
-}   // 0 a block, 1 a function
+}   // 0 a block, 1 a function, 2 a builtin
 fn fbind_x(v: i64) -> i64 {
     return (0 - v - 2) / 4;
+}
+
+fn fixed_builtin_id(b: i64) -> bool {
+    return b == B_TRIM || b == B_NSOA || b == B_EXIT;
+}
+fn builtin_unshadowed(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64) -> bool {
+    return find_global(g, a, src, tok) < 0 && find_struct(g, a, src, tok) < 0 && find_enum(g, a, src, tok) < 0
+        && alias_decl(g, a, src, tok) < 0 && find_cap(g, a, src, tok) < 0 && find_handler(g, a, src, tok) < 0;
 }
 
 // Home sources (Prog.fha, per function-value parameter of a callee): how
@@ -113,11 +125,10 @@ fn fn_binding(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64) -> i64, i64, i6
                     return 0, 0, 0;
                 }
                 let qf = find_fn(g, a, src, leaf(q.name));
-                return if qf >= 0 {
-                    fbind_fn(qf)
-                } else {
-                    0
-                }, H_NONE, 0;
+                if qf >= 0 { return fbind_fn(qf), H_NONE, 0; }
+                if !builtin_unshadowed(g, a, src, leaf(q.name)) { return 0, 0, 0; }
+                let qb = std_builtin(a, src, q.name, leaf(q.name));
+                return if fixed_builtin_id(qb) { fbind_builtin(qb) } else { 0 }, H_NONE, 0;
             }
             let v = tenv_lookup(g, a, src, q.name.tok);
             if v <= -2 {
@@ -125,6 +136,7 @@ fn fn_binding(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64) -> i64, i64, i6
                 let u, level = env_owner(g);
                 return v, H_SLOT, level * 65536 + fslot(g, u, gen_index(g, a, src, u, q.name.tok));
             }
+            if v >= 0 { return 0, 0, 0; }
             if lookup(g, a, src, q.name.tok) >= 0 && !g.scopes[lookup(g, a, src, q.name.tok)].fnv {
                 return 0, 0, 0;
             }
@@ -136,6 +148,9 @@ fn fn_binding(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64) -> i64, i64, i6
             if f >= 0 {
                 return fbind_fn(f), H_NONE, 0;
             }   // (a generic set instantiates at each call, §7.6)
+            if !builtin_unshadowed(g, a, src, q.name.tok) { return 0, 0, 0; }
+            let b = builtin(name_text(a, src, q.name.tok));
+            if fixed_builtin_id(b) { return fbind_builtin(b), H_NONE, 0; }
         },
         _ => {},
     }
@@ -159,9 +174,13 @@ fn fn_type_arg(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64) -> i64, i64, 
                 if qf >= 0 && !g.fns[qf].generic {
                     return fbind_fn(qf), H_NONE, 0;
                 }
+                if qf < 0 && builtin_unshadowed(g, a, src, leaf(n.name)) {
+                    let qb = std_builtin(a, src, n.name, leaf(n.name));
+                    if fixed_builtin_id(qb) { return fbind_builtin(qb), H_NONE, 0; }
+                }
                 return 0, 0, 0;
             }
-            if tenv_lookup(g, a, src, n.name.tok) >= 0 {
+            if tenv_lookup(g, a, src, n.name.tok) != -1 {
                 return 0, 0, 0;
             }
             if find_struct(g, a, src, n.name.tok) >= 0 || find_enum(g, a, src, n.name.tok) >= 0 {
@@ -179,6 +198,10 @@ fn fn_type_arg(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64) -> i64, i64, 
             if f >= 0 && !g.fns[f].generic {
                 return fbind_fn(f), H_NONE, 0;
             }
+            if f < 0 && builtin_unshadowed(g, a, src, n.name.tok) {
+                let b = builtin(name_text(a, src, n.name.tok));
+                if fixed_builtin_id(b) { return fbind_builtin(b), H_NONE, 0; }
+            }
         },
         _ => {},
     }
@@ -188,10 +211,37 @@ fn fn_type_arg(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64) -> i64, i64, 
 // Whether the innermost declaration of the name at token tok here is a
 // value, not a function: one whose scope holds tok (not the let declaring
 // it, nor written in another declaration, as named_arg judges a type).
+// Whether an enclosing function's captured variable hides a function of name tok (§7.5, §11.1).
+fn captured_shadow(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64) -> bool {
+    if g.no_up > 0 { return false; }
+    let pos = a.toks[tok].pos;
+    let nf = find_nested_fn(g, a, src, tok);
+    var f = g.cur;
+    while f >= 0 && g.fns[f].outer >= 0 {
+        let lo = g.fns[f].snap_first;
+        let hi = lo + g.fns[f].snap_n;
+        var i = hi - 1;
+        while i >= lo {
+            let s = g.snaps[i];
+            if scope_named(a, src, s, tok) {
+                if s.fnv {
+                    if in_scope_at(g, a, src, s.offset, tok) { return false; }
+                } else if !written_apart_tok(a, s.name, pos) {
+                    return !fn_after(g, a, true, lo, i, s, nf);
+                }
+            }
+            i--;
+        }
+        f = g.fns[f].outer;
+    }
+    return false;
+}
+
 fn shadowing_value(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64) -> bool {
     let lk = lookup(g, a, src, tok);
     let pos = a.toks[tok].pos;
-    return lk >= 0 && !g.scopes[lk].fnv && !own_statement(g, a, lk, pos) && !written_apart(g, a, lk, pos);
+    if lk >= 0 { return !g.scopes[lk].fnv && !own_statement(g, a, lk, pos) && !written_apart(g, a, lk, pos); }
+    return captured_shadow(g, a, src, tok);
 }
 
 // Whether explicit argument tn is a plain name whose innermost
@@ -212,52 +262,19 @@ fn plain_value_arg(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64) -> bool {
     return false;
 }
 
-// Whether type node tn is a plain name whose innermost declaration here is
-// a function (§11.1): no generic parameter, struct, enum or value in scope
-// hides it (fn_type_arg), no global has its name, and the program declares
-// it nowhere as a type, namespace, capability, handler or program (what
-// honki has not built yet could otherwise hide it).
-fn names_fn_only(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64) -> bool {
-    let v, hk, hx = fn_type_arg(g, a, src, tn);
-    if v > -2 {
-        return false;
-    }
-    var t = -1;
-    match a.types[tn].t {
-        Named n => {
-            if n.name.parts != 1 || n.name.global {
-                return false;
-            }
-            t = n.name.tok;
-        },
-        _ => {
-            return false;
-        },
-    }
-    if find_global(g, a, src, t) >= 0 {
-        return false;
-    }
-    let nm = name_text(a, src, t);
-    for i in 1..a.toks.len - 1 {
-        if i == t || a.toks[i].kind != htok::Kind.Ident || name_text(a, src, i) != nm || a.toks[i - 1].kind == htok::Kind.Fn {
-            continue;
-        }
-        let pk = a.toks[i - 1].kind;
-        let pt = name_text(a, src, i - 1);
-        if pk == htok::Kind.Struct || pk == htok::Kind.Enum || pk == htok::Kind.Type || pk == htok::Kind.Namespace || pk == htok::Kind.Extern || pk == htok::Kind.ColonColon
-            || pt == "capability" || pt == "handler" || pt == "effect" || pt == "program" || pt == "worker" {
-            return false;
-        }
-    }
-    return true;
-}
-
 // `F(args)` where F is a function-value parameter bound to v.
 fn check_fcall(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, v: i64, name: i64, args: hast::List, trailing: i64, tyargs: hast::List) -> i64 {
     let pos = a.nodes[e].pos;
     if trailing >= 0 {
         error(g, pos, "a call of a function value takes no trailing block");
         return g.t_unit;
+    }
+    if fbind_kind(v) == 2 {
+        if tyargs.n > 0 {
+            error(g, pos, "a builtin takes no type arguments");
+            return g.t_unit;
+        }
+        return check_builtin(g, a, src, e, fbind_x(v), args, -1);
     }
     let u, level = env_owner(g);
     let slot = fslot(g, u, gen_index(g, a, src, u, name));
@@ -304,7 +321,7 @@ fn check_fcall(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, v: i64, name: 
     }
     let lmark = g.liveops.len;
     for i in 0..args.n {
-        check_arg(g, a, src, hast::at(a, args, i), g.pinfo[g.fns[target].first + i].ty);
+        check_arg(g, a, src, hast::at(a, args, i), g.pinfo[g.fns[target].first + i].ty, false, true);
         live_operand(g, a, hast::at(a, args, i), g.pinfo[g.fns[target].first + i].ty);
     }
     g.liveops.resize(lmark);
@@ -323,7 +340,7 @@ fn check_fcall(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, v: i64, name: 
     // (an argument lent excl may be shrunk, whatever the body does, §5.1, §9.6)
     var nfi = fi;
     nfi.name = name;
-    note_call_shrinks(g, a, e, nfi, args, args.n, 0);
+    note_call_shrinks(g, a, e, nfi, -1, args, args.n, 0);
     res(g, e, R_FCALL, target);
     call_kept(g, a, target, args);
     g.nx[e] = level * 65536 + slot;
@@ -393,8 +410,8 @@ fn block_return_value(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, rt: i64
         expect(g, a, src, v, rt);
         return;
     }
-    let t = check(g, a, src, v, g.types[rt].a);
-    if t == g.t_never || block_return_dies(g, a, src, v, rt, pos) {
+    let t = check_ref(g, a, src, v, g.types[rt].a);
+    if t == g.t_never || block_value_escapes_ty(g, a, src, v, rt) || block_return_dies(g, a, src, v, rt, pos) {
         return;
     }
     want_ref(g, a, src, v, rt);
@@ -538,7 +555,20 @@ fn block_instance(g: Prog&, a: hast::Ast&, src: const u8[:], bi: i64, e: i64, ar
     let base = g.tpool.len;
     for i in 0..args.n {
         let arg = if explicit && a.params[hast::at(a, params, i)].ty >= 0 {
-            resolve_arg(g, a, src, a.params[hast::at(a, params, i)].ty)
+            let s0 = save_check_state(g);
+            let m0 = g.scopes.len;
+            g.sfloor = m0;
+            g.tenv_lo = b.tlo;
+            g.tenv_hi = b.thi;
+            g.cenv_hi = 0;
+            g.cur = b.outer;
+            for j in b.snap_first..b.snap_first + b.snap_n {
+                g.scopes.push(g.snaps[j]);
+            }
+            let r = resolve_arg(g, a, src, a.params[hast::at(a, params, i)].ty);
+            g.scopes.resize(m0);
+            restore_check_state(g, s0);
+            r
         } else {
             TypeArg { ty: -1 }
         };
@@ -637,33 +667,40 @@ fn block_sizes_ok(g: Prog&, a: hast::Ast&, src: const u8[:], b: BlockT, params: 
     match a.types[tn].t {
         Array x => {
             if x.size >= 0 {
-                match a.nodes[x.size].e {
-                    Ident q => {
-                        if q.name.parts == 1 && !q.name.global {
-                            var m: u8[>..] = [];
-                            for j in 0..params.n {
-                                if same_name(a, src, a.params[hast::at(a, params, j)].name, q.name.tok) {
-                                    format(m, f"array size {name_text(a, src, q.name.tok)} names a parameter, not a constant");
-                                    error(g, a.nodes[x.size].pos, m);
-                                    return false;
+                let lo = a.nodes[x.size].pos;
+                let hi = a.nodes[x.size].end;
+                for k in 0..a.nodes.len {
+                    if a.nodes[k].pos < lo || a.nodes[k].end > hi {
+                        continue;
+                    }
+                    match a.nodes[k].e {
+                        Ident q => {
+                            if q.name.parts == 1 && !q.name.global {
+                                var m: u8[>..] = [];
+                                for j in 0..params.n {
+                                    if same_name(a, src, a.params[hast::at(a, params, j)].name, q.name.tok) {
+                                        format(m, f"array size {name_text(a, src, q.name.tok)} names a parameter, not a constant");
+                                        error(g, a.nodes[k].pos, m);
+                                        return false;
+                                    }
+                                }
+                                var i = b.snap_first + b.snap_n - 1;
+                                while i >= b.snap_first {
+                                    let s = g.snaps[i];
+                                    if !s.fnv && s.cinit < 0 && same_name(a, src, s.name, q.name.tok) {
+                                        format(m, f"array size {name_text(a, src, q.name.tok)} names a local variable, not a constant");
+                                        error(g, a.nodes[k].pos, m);
+                                        return false;
+                                    }
+                                    if same_name(a, src, s.name, q.name.tok) {
+                                        break;
+                                    }
+                                    i--;
                                 }
                             }
-                            var i = b.snap_first + b.snap_n - 1;
-                            while i >= b.snap_first {
-                                let s = g.snaps[i];
-                                if !s.fnv && s.cinit < 0 && same_name(a, src, s.name, q.name.tok) {
-                                    format(m, f"array size {name_text(a, src, q.name.tok)} names a local variable, not a constant");
-                                    error(g, a.nodes[x.size].pos, m);
-                                    return false;
-                                }
-                                if same_name(a, src, s.name, q.name.tok) {
-                                    break;
-                                }
-                                i--;
-                            }
-                        }
-                    },
-                    _ => {},
+                        },
+                        _ => {},
+                    }
                 }
             }
             return block_sizes_ok(g, a, src, b, params, x.elem);

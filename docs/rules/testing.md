@@ -25,8 +25,9 @@ recognized keys are `spec` (a list of `docs/design/` heading links), `expect` (`
 `"tool"`, below), `command`, `files`, and `writes` (lists of
 strings, on tool cases only), `stdin` (on tool cases only),
 `stdout`, `stderr` (strings, the second
-read as a list of lines), `exit`, `line`, `column` (integers),
-`counterpart`, `phase`, `message`, `warnings`, `witness`,
+read as a list of lines), `exit`, `line`, `column`, `stack_reserve` (integers;
+`stack_reserve` overrides the target's data-stack reservation in bytes for both
+compilers and `honki`, targets §5.1), `counterpart`, `phase`, `message`, `warnings`, `witness`,
 `tape` (targets §5.5) (strings), and `timeout` (`"short"`, `"moderate"`, `"long"`, or `"eternal"`);
 unknown keys are ignored as in language §2.1:
 
@@ -54,12 +55,14 @@ content line (language §2.2).
 ASTs, generated C text, internal tables, and checker phases are not rewrite
 contracts.
 
-The `honki` binary is not a compiler and emits no C: it judges ok cases and
-parse and typecheck rejections with the reference checker, a proof-phase
-rejection only by its `witness` (below), and runs each accepted program by
-interpretation ([targets §5.1](../design/05-reference-semantics.md)),
-comparing the run's outcome and output trace with the same oracles. It runs
-no tool cases.
+`honki` is not a compiler and emits no C: it judges ok cases and parse/typecheck
+rejections with the reference checker, a proof-phase rejection only by its
+`witness` (below), and runs each accepted program by interpretation
+([targets §5.1](../design/05-reference-semantics.md)), comparing outcomes and
+output with the same oracles. It skips tool cases and cases outside its scope
+(threads, language §11.2, and a program's own `extern fn`); a baseline entry
+for a case `honki` does not judge fails a full run. `timeout` bounds compiled
+runs only; `honki` sizes its fuel classes so `"short"` cases fit.
 
 ## Tool cases
 
@@ -113,9 +116,9 @@ message containing its text; `warnings: ""` expects none, and a case without
 the key leaves warnings unchecked.
 
 Rejection tests (`expect: "reject"`) declare `counterpart` (a valid neighbor test)
-along with `phase`, `line`, `column`, and `message` in frontmatter, requiring the
-valid counterpart to compile and the invalid input to exit 1 with an appropriate
-diagnostic and no partial C output emitted. Proof-only rejection tests use
+along with `phase`, `line`, `column`, and `message` (a substring of the diagnostic)
+in frontmatter, requiring the valid counterpart to compile and the invalid input
+to exit 1 with an appropriate diagnostic and no partial C output emitted. Proof-only rejection tests use
 `phase: "proof"`, which `honk0 test` (`--admit`) skips after checking earlier
 phases and `honkc test` enforces; a rejection for evidence a discharge may
 not use is `"typecheck"` (targets §5.2). A proof-phase case's `witness`, if

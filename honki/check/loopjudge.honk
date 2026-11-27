@@ -152,7 +152,16 @@ fn loop_rejudge(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
 // not in another branch of a conditional holding both, or a loop holds
 // both; either path not crossing a statement assigning the variable afresh
 // (reset_in).
-fn may_follow(g: Prog&, a: hast::Ast&, off: i64, lo: i64, hi: i64, q: i64) -> bool {
+fn may_follow(g: Prog&, a: hast::Ast&, off: i64, lo0: i64, hi0: i64, q: i64) -> bool {
+    var lo = lo0;
+    var hi = hi0;
+    var eff = lo;
+    var di = 0;
+    while di + 2 < g.defr.len {
+        if g.defr[di] <= lo && lo <= g.defr[di + 1] && g.defr[di + 2] > eff { eff = g.defr[di + 2]; }
+        di += 3;
+    }
+    if eff > hi { lo = eff; hi = eff; }
     if q >= lo && q < hi {
         return false;
     }
@@ -229,13 +238,126 @@ fn apart(a: hast::Ast&, x: i64, y: i64, p: i64, q: i64) -> bool {
     return x >= 0 && y >= 0 && a.nodes[x].pos <= p && p < a.nodes[x].end && a.nodes[y].pos <= q && q < a.nodes[y].end;
 }
 
-// Whether [lo, hi) holds a continue.
+// Reapplies roots stored into outer scopes during deferred statements when
+// the enclosing block exits (§6.6, §9.2).
+fn defer_apply(g: Prog&, base: i64, mark: i64) {
+    let end = g.droots.len;
+    let saved = g.in_defer;
+    g.in_defer = 0;
+    var i = base;
+    while i + 2 < end {
+        let k = g.droots[i]; let rd = g.droots[i + 1]; let rn = g.droots[i + 2];
+        i += 3;
+        if k < 0 || k >= mark || k >= g.scopes.len { continue; }
+        if !g.scopes[k].is_ref {
+            add_root(g, k, Root { depth: rd, name: rn });
+        } else if rd > g.scopes[k].rdepth || (rd == g.scopes[k].rdepth && rn != g.scopes[k].rname) {
+            if g.scopes[k].rname2 == -2 { g.scopes[k].rdepth2 = g.scopes[k].rdepth; g.scopes[k].rname2 = g.scopes[k].rname; }
+            if rd >= g.scopes[k].rdepth { g.scopes[k].rdepth = rd; g.scopes[k].rname = rn; }
+        }
+    }
+    g.in_defer = saved;
+}
+
+// Saves root snapshots at loop breaks in brk_rsv (disjoint from rsv used by if/match)
+// so they join into the post-loop state (§9.2).
+fn brk_save_roots(g: Prog&, n: i64) -> i64 {
+    let base = g.brk_rsv_top;
+    for k in 0..n {
+        let s = g.scopes[k];
+        let i = base + 5 * k;
+        while g.brk_rsv.len < i + 5 {
+            g.brk_rsv.push(0);
+        }
+        g.brk_rsv[i] = s.rdepth;
+        g.brk_rsv[i + 1] = s.rname;
+        g.brk_rsv[i + 2] = s.rdepth2;
+        g.brk_rsv[i + 3] = s.rname2;
+        g.brk_rsv[i + 4] = s.xr;
+    }
+    g.brk_rsv_top = base + 5 * n;
+    return base;
+}
+
+fn brk_join_roots(g: Prog&, base: i64, n: i64) {
+    for k in 0..n {
+        let i = base + 5 * k;
+        var x = g.brk_rsv[i + 4];
+        while x >= 0 && x != g.scopes[k].xr {
+            add_root(g, k, Root { depth: g.xroots[x], name: g.xroots[x + 1] });
+            x = g.xroots[x + 2];
+        }
+        let c2 = Root { depth: g.scopes[k].rdepth2, name: g.scopes[k].rname2 };
+        let a2 = Root { depth: g.brk_rsv[i + 2], name: g.brk_rsv[i + 3] };
+        if g.brk_rsv[i + 1] != g.scopes[k].rname || g.brk_rsv[i] != g.scopes[k].rdepth {
+            g.scopes[k].rdepth2 = g.brk_rsv[i];
+            g.scopes[k].rname2 = g.brk_rsv[i + 1];
+        }
+        if c2.name != -2 {
+            add_root(g, k, c2);
+        }
+        if a2.name != -2 {
+            add_root(g, k, a2);
+        }
+    }
+}
+
+fn brk_roots_begin(g: Prog&) -> i64, i64, i64 {
+    let prev_ns = g.brk_rns;
+    g.brk_rns = g.scopes.len;
+    if g.brk_rdtop < g.brk_rdstk.len {
+        g.brk_rdstk[g.brk_rdtop] = g.brk_rdbase;
+    } else {
+        g.brk_rdstk.push(g.brk_rdbase);
+    }
+    g.brk_rdtop++;
+    g.brk_rdbase = g.droots.len;
+    return g.brk_rs_top, g.brk_rsv_top, prev_ns;
+}
+
+fn brk_roots_note(g: Prog&) {
+    if g.loops > 0 && g.brk_rns > 0 && g.brk_rns <= g.scopes.len {
+        defer_apply(g, g.brk_rdbase, g.brk_rns);
+        let s = brk_save_roots(g, g.brk_rns);
+        if g.brk_rs_top + 2 <= g.brk_rs.len {
+            g.brk_rs[g.brk_rs_top] = g.loops;
+            g.brk_rs[g.brk_rs_top + 1] = s;
+        } else {
+            g.brk_rs.push(g.loops);
+            g.brk_rs.push(s);
+        }
+        g.brk_rs_top += 2;
+    }
+}
+
+fn brk_roots_end(g: Prog&, mark: i64, rtop: i64, prev_ns: i64) {
+    let ns = g.brk_rns;
+    var i = mark;
+    while i + 1 < g.brk_rs_top {
+        if g.brk_rs[i] == g.loops {
+            brk_join_roots(g, g.brk_rs[i + 1], ns);
+        }
+        i += 2;
+    }
+    g.brk_rs_top = mark;
+    g.brk_rsv_top = rtop;
+    g.brk_rns = prev_ns;
+    if g.brk_rdtop > 0 {
+        g.brk_rdtop--;
+        g.brk_rdbase = g.brk_rdstk[g.brk_rdtop];
+    }
+}
+
+// Whether [lo, hi) holds a continue or break (either may skip a later reset).
 fn continues(a: hast::Ast&, lo: i64, hi: i64) -> bool {
     for k in 0..a.nodes.len {
         let n = a.nodes[k];
         if n.pos >= lo && n.end <= hi {
             match n.e {
                 Continue => {
+                    return true;
+                },
+                Break _ => {
                     return true;
                 },
                 _ => {}

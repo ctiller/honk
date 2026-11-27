@@ -15,6 +15,7 @@ import .stmt;
 import .generic;
 import .linear;
 import .roots;
+import .gsstore;
 import .shrinks;
 import .formats;
 import .heldfield;
@@ -223,9 +224,31 @@ fn loop_carried(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, mark: i64) {
         var r0 = Root { depth: g.scopes[k0].depth, name: sh.arr };
         if g.scopes[k0].is_ref && scope_root(g.scopes[k0]).name == sh.arr { r0 = scope_root(g.scopes[k0]); }
         find_holders(g, r0);
+        // Whole-array references rebound to the shrunk array in the loop body
+        // also borrow it into the next pass (§5.1 rule 4, §9.2).
+        let rt0 = if g.scopes[k0].is_ref && g.scopes[k0].ty >= 0 { g.types[settle(g, g.scopes[k0].ty)].a } else { g.scopes[k0].ty };
+        let at0 = if sh.at >= 0 { sh.at } else { recv_ty(g, a, src, sh.recv, rt0) };
+        let via0 = if sh.recv >= 0 { let pr0 = place_root(a, strip_excl(a, sh.recv)); if pr0 >= 0 { scope_of(g, pr0) } else { -1 } } else { -1 };
+        if rt0 >= 0 {
+            for k in 0..g.scopes.len {
+                let s = g.scopes[k];
+                if !s.is_ref || s.elem || s.fnv || s.name < 0 || k == via0 || s.ty < 0 { continue; }
+                let whole = holds_value(g, s.ty, rt0, 0);
+                let merged = !whole && s.rname2 != -2 && arr_elem_holds(g, at0, s.ty, 0);
+                if !rooted_in(g, s, r0) || (!whole && !merged) { continue; }
+                if whole && via0 >= 0 && lent_from(g, a, g.scopes[via0].name, s.name, 0) { continue; }
+                var seen = false;
+                for c in 0..(g.held.len - first) / 2 { if g.held[first + 2 * c + 1] == s.name { seen = true; } }
+                if seen { continue; }
+                g.held.push(s.offset); g.held.push(s.name);
+                while g.hwhy.len < g.held.len / 2 - 1 { g.hwhy.push(0); }
+                g.hwhy.push(if whole { 9 } else { 1 });
+            }
+        }
         for c in 0..(g.held.len - first) / 2 {
             let off = g.held[first + 2 * c];
             let name = g.held[first + 2 * c + 1];
+            let why = g.hwhy[first / 2 + c];
             var known = false;
             for q in 0..sh.n { if g.held[sh.first + 2 * q + 1] == name { known = true; } }
             if known || a.toks[name].pos >= lo { continue; }
@@ -233,11 +256,12 @@ fn loop_carried(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, mark: i64) {
             // whether the next iteration reads it before the shrink.
             var at = -1;
             var read = false;
+            let sh_end = if why == 9 { a.nodes[sh.node].end } else { a.nodes[sh.node].pos };
             for k in 0..a.nodes.len {
                 let n = a.nodes[k];
                 if n.pos < lo || n.pos >= hi || g.nres[k] != R_LOCAL || g.naux[k] != off { continue; }
                 match n.e { Ident _ => { if at < 0 || n.pos > a.nodes[sh.node].pos && n.pos > at { at = n.pos; } }, _ => { continue; } }
-                if n.pos < a.nodes[sh.node].pos && !assigned_at(a, k, lo, hi) { read = true; }
+                if n.pos < sh_end && !assigned_at(a, k, lo, hi) { read = true; }
             }
             // (overwritten before the shrink each pass: what the previous
             // pass stored there is gone, unless a local of the pass read it
@@ -269,6 +293,41 @@ fn loop_carried(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, mark: i64) {
     }
 }
 
+// Where block node blk last unconditionally stores into the holder at
+// frame offset off before pos (recursing into nested blocks without
+// guards, §5.1), or -1.
+fn emptied_in_block(g: Prog&, a: hast::Ast&, blk: i64, off: i64, pos: i64) -> i64 {
+    match a.nodes[blk].e {
+        Block b => {
+            var last = -1;
+            for i in 0..b.stmts.n {
+                let s = hast::at(a, b.stmts, i);
+                if a.nodes[s].pos >= pos { return last; }
+                match a.nodes[s].e {
+                    Guard _ => { return last; },
+                    Assign x => {
+                        if x.lhs.n != 1 { continue; }
+                        let r = place_root(a, hast::at(a, x.lhs, 0));
+                        if r >= 0 && g.nres[r] == R_LOCAL && g.naux[r] == off { last = a.nodes[s].pos; }
+                    },
+                    Block _ => {
+                        let sub = emptied_in_block(g, a, s, off, pos);
+                        if sub >= 0 { last = sub; }
+                    },
+                    _ => {},
+                }
+            }
+            if b.tail >= 0 && a.nodes[b.tail].pos < pos {
+                let sub = emptied_in_block(g, a, b.tail, off, pos);
+                if sub >= 0 { last = sub; }
+            }
+            return last;
+        },
+        _ => {},
+    }
+    return -1;
+}
+
 // Where loop e's body last stores into the holder at frame offset off, in
 // a statement of its own before pos (once the holder is emptied there,
 // what the previous iteration stored is gone after it), or -1.
@@ -276,26 +335,7 @@ fn emptied_at(g: Prog&, a: hast::Ast&, e: i64, off: i64, pos: i64) -> i64 {
     var body = -1;
     match a.nodes[e].e { While w => { body = w.body; }, Loop l => { body = l.body; }, For f => { body = f.body; }, _ => {} }
     if body < 0 { return -1; }
-    match a.nodes[body].e {
-        Block b => {
-            var last = -1;
-            for i in 0..b.stmts.n {
-                let s = hast::at(a, b.stmts, i);
-                if a.nodes[s].pos >= pos { return last; }
-                match a.nodes[s].e {
-                    Assign x => {
-                        if x.lhs.n != 1 { continue; }
-                        let r = place_root(a, hast::at(a, x.lhs, 0));
-                        if r >= 0 && g.nres[r] == R_LOCAL && g.naux[r] == off { last = a.nodes[s].pos; }
-                    },
-                    _ => {},
-                }
-            }
-            return last;
-        },
-        _ => {},
-    }
-    return -1;
+    return emptied_in_block(g, a, body, off, pos);
 }
 
 // A local declared in loop e's body before ep, its initializer reading
@@ -440,18 +480,19 @@ fn carried_gs_stores(g: Prog&, a: hast::Ast&, src: const u8[:], lo: i64, hi: i64
             },
             _ => {},
         }
+        let mr = dest_holds_ref(g, a, k);
         for i in -1..vargs.n {
             let v = if i < 0 { v1 } else { hast::at(a, vargs, i) };
-            if v < 0 { continue; }
+            if v < 0 || (!mr && g.nty[v] >= 0 && !holds_view(g, settle(g, g.nty[v]))) { continue; }
             // (each variable from outside the loop in it, viewing one now)
             for q in 0..a.nodes.len {
                 let r = a.nodes[q];
                 if r.pos < a.nodes[v].pos || r.end > a.nodes[v].end || failed(g) { continue; }
                 match r.e { Ident _ => {}, _ => { continue; } }
-                if g.nres[q] != R_LOCAL || g.nty[q] < 0 || !holds_view(g, g.nty[q]) { continue; }
+                if g.nres[q] != R_LOCAL || g.nty[q] < 0 || !(g.nref[q] || holds_view(g, g.nty[q])) { continue; }
                 let sk = lookup_by_offset(g, g.naux[q]);
                 if sk < 0 || g.scopes[sk].gsv < 0 || a.toks[g.scopes[sk].name].pos >= lo { continue; }
-                no_gs_store(g, a, src, q, g.nty[q], r.pos);
+                no_gs_store(g, a, src, q, if g.nref[q] { mk(g, TK.Ref, g.nty[q], 0) } else { g.nty[q] }, r.pos);
             }
         }
     }
@@ -493,9 +534,10 @@ fn nested_gs_stores(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, nf: i64) 
             },
             _ => {},
         }
+        let mr = dest_holds_ref(g, a, q);
         for i in -1..vargs.n {
             let v = if i < 0 { v1 } else { hast::at(a, vargs, i) };
-            if v < 0 { continue; }
+            if v < 0 || (!mr && g.nty[v] >= 0 && !holds_view(g, settle(g, g.nty[v]))) { continue; }
             let id, gv = captured_gs_in(g, a, src, a.nodes[v].pos, a.nodes[v].end, lo, hi);
             if id < 0 { continue; }
             var m: u8[>..] = [];

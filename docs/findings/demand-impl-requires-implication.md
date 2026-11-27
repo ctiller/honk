@@ -1,32 +1,18 @@
-# How an implementation's requires is judged implied by its demand's
+# Implementation `requires` implication obligation is not checked or covered
 
-`docs/design/04.4-demands-and-evidence.md` §4.4: "An implementation
-`requires` not implied by the demand's is a compile error"; the case
-`tests/proofs/demand_impl_requires_reject.honk` covers a demand with no
-`requires` and an implementation adding `requires x > 0`.
+Proofs §4.4 (`docs/design/04.4-demands-and-evidence.md`) specifies that an
+implementation `requires` not implied by the demand's is a compile error,
+judged uniformly by the prover as a `proven` obligation (`demand requires =>
+impl requires`, an omitted demand `requires` meaning `true`, admitted under
+`--admit` and rejected if unproved or refuted).
 
-The spec does not say how "implied" is decided: by the prover (and at
-which tier, and whether `--admit` assumes it), or as written. honki
-(`honki/check/demands.honk`, `requires_match`) accepts an implementation
-`requires` written identically to one of the demand's, rejects one when
-the demand has none, and reports any other pairing as not supported yet.
-honk0 and honkc (`crates/honk0/src/erase_proofs/demand_sigs.rs`,
-`honkc/front/erase_demands.honk`) reject only an implementation `requires`
-beside a demand with none, and accept every other pairing. So both
-`honk0 check` and `honkc check` exit 0 on
-
-```
-fn f(x: i64) -> i64 requires x > 0;
-fn f(x: i64) -> i64 requires x > 5; { return x; }
-program main(args: const u8[:][:]) / {} {
-}
-```
-
-where `x > 0` does not imply `x > 5`, and they would reject
-`requires true` beside a demand with none, which every demand implies. No
-case covers a demand and an implementation that both state a `requires`.
-
-Options: implication judged by the prover as an obligation (with its
-position, tier and `--admit` behavior placed); or judged as written (an
-implementation `requires` must restate one of the demand's), with the
-spec saying so; either with a case for a differing pair.
+`honki` (`honki/check/demands.honk`, `requires_match`) currently accepts only
+identical syntax and reports other pairings as unsupported; `honk0` and
+`honkc` reject any `requires` beside an absent demand `requires` at typecheck
+(matching `tests/proofs/demand_impl_requires_reject.honk`'s current
+`phase: "typecheck"`) while accepting any pairing when the demand has a
+`requires` (e.g. `requires x > 0` vs `requires x > 5`). Implement the
+implication obligation check, record its position in
+`docs/design/05.2-demands-through-honki.md`, update
+`tests/proofs/demand_impl_requires_reject.honk` to `phase: "proof"`, and add
+cases for differing demand/implementation `requires`.

@@ -1,22 +1,19 @@
-# What a lifetime label means outside a parameter's type
+# Implement local lifetime captures, lifetime forcing-function asserts, and unbound label rejection
 
-`docs/design/language/14-grammar.md` lets any type carry a lifetime
-(`type := lifetime? right? ...`), and §4.4
-(`docs/design/language/04.4-assignability.md`) lets a local declaration
-capture its lifetime (`var<'a> x`, `var<T, 'a> y`). But §9.7
-(`docs/design/language/09.7-inferred-and-declared-rights.md`) gives labels
-meaning only on parameters: shared labels and `requires` lifetime algebra
-let a borrow from an `excl` parameter be stored in another parameter.
-Nothing says what a captured local lifetime, or a label on a local's,
-field's or result's type, constrains, nor whether a label must be bound.
+Language §9.7 (`docs/design/language/09.7-inferred-and-declared-rights.md`)
+and §4.4 (`docs/design/language/04.4-assignability.md`) specify that local
+declarations `var<'a> x = ...;` / `let<'a> x = ...;` bind `'a` to `x`'s live
+range (from declaration through last use and any live borrows into it, even
+within the same block), `'a T&` / `'a T[:]` require the target's lifetime to
+be at least `'a`, `assert 'a disjoint 'b;` (and `&&`-conjunctions of `>=`, `>`,
+`<=`, `<`, `==`, `disjoint`) act as static forcing functions checked per
+specialization during typecheck (unaffected by `--admit`, rejecting `by`
+clauses or mixed value predicates, not replacing `requires` for `excl`-escape),
+and any unbound lifetime label is a compile error.
 
-`honki/check/stmt.honk` accepts a lifetime capture only where its label is
-not named again in its block, and not defined yet otherwise. honki
-accepts and ignores a label on a local's type, bound or not
-(`let s: 'a const u8[:] = "z";`, nothing binding `'a`).
-
-Options: (a) say what a labelled local type and a captured local lifetime
-constrain (for example, that a reference typed `'a T&` does not outlive
-the variable that captured `'a`), and which relations may name them;
-(b) restrict labels to parameter types and drop local lifetime captures;
-(c) make an unbound label an error. Each needs cases.
+`honki/check/stmt.honk` currently ignores local lifetime labels (even unbound
+`'a`) and rejects named captures as not defined yet; `tests/lifetimes/emptied_static_fields.honk:42`
+also has `assert 'a disjoint 'b && 'a >= 'b by { runtime_check(); };` over
+overlapping live ranges, which contradicts §9.7 and must be removed/updated
+when static lifetime asserts are implemented. Implement these rules in `honki`
+(and `honk0`/`honkc`) with acceptance cases under `tests/`.

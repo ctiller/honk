@@ -6,6 +6,7 @@ namespace hchk;
 import syntax.ast;
 import .types;
 import .roots;
+import .retroots;
 import .places;
 import .expr;
 import .decls;
@@ -14,6 +15,7 @@ import .entryread;
 import .wholeassign;
 import .loopjudge;
 import .tuples;
+import .blocktail;
 
 // The longest-lived storage the place e may lie in.
 fn dest_owner(g: Prog&, a: hast::Ast&, e: i64) -> Root {
@@ -150,6 +152,7 @@ fn check_borrow_store(g: Prog&, a: hast::Ast&, src: const u8[:], dest: Root, x: 
     if r.depth <= dest.depth || r.name < 0 {
         return;
     }
+    let uk = unseen_call_key(g, a, x, 0); if uk >= 0 { if !key_skipped(g, uk) { g.rs_dirty = true; } return; }
     var m: u8[>..] = [];
     format(m, f"storing a reference rooted at {name_text(a, src, r.name)}, which does not outlive the destination");
     via_note(g, a, src, m);
@@ -235,6 +238,7 @@ fn check_held_store(g: Prog&, a: hast::Ast&, src: const u8[:], dest: Root, x: i6
     if failed(g) || r.depth <= dest.depth {
         return;
     }
+    let uk = unseen_call_key(g, a, x, 0); if uk >= 0 { if !key_skipped(g, uk) { g.rs_dirty = true; } return; }
     var m: u8[>..] = [];
     format(m, f"storing a reference rooted at {stored_name(a, src, r)}, which does not outlive the destination");
     via_note(g, a, src, m);
@@ -389,15 +393,8 @@ fn value_roots(g: Prog&, a: hast::Ast&, e: i64, out: i64[>..]&) {
         Index x => {
             let ot = g.nty[x.obj];
             if ot >= 0 && g.types[settle(g, ot)].k == TK.Slice {
-                match a.nodes[x.obj].e {
-                    Ident _ => {
-                        let k = scope_of(g, x.obj);
-                        if k >= 0 && !g.scopes[k].is_ref {
-                            contents_of(g, g.scopes[k], out);
-                            return;
-                        }
-                    },
-                    _ => {},
+                if viewed_contents(g, a, x.obj, out) {
+                    return;
                 }
                 break_root(g, a, e, out);
                 return;
@@ -407,7 +404,9 @@ fn value_roots(g: Prog&, a: hast::Ast&, e: i64, out: i64[>..]&) {
                 return;
             }
         },
+        Slice s => { let ot = g.nty[s.obj]; if ot >= 0 && g.types[settle(g, ot)].k == TK.Slice { value_roots(g, a, s.obj, out); return; } },
         Call c => {
+            if g.nres[e] == R_PERFORM { let mi, inst = performed(g, e); if mi >= 0 && g.mems[mi].sinm != 0 { for p in 0..64 { if ((g.mems[mi].sinm >> p) & 1) != 0 { let pr = state_root(g, a, inst, p); if pr.name >= 0 { out.push(pr.depth); out.push(pr.name); } } } for i in 0..c.args.n { if i < 64 && ((g.mems[mi].sargm >> i) & 1) != 0 { let ax = strip_excl(a, hast::at(a, c.args, i)); let at = g.nty[ax]; let pt = if i < g.mems[mi].pn { g.pinfo[g.mems[mi].pfirst + i].ty } else { -1 }; if at >= 0 && (holds_view(g, settle(g, at)) || g.nref[ax]) { value_roots(g, a, ax, out); } if is_place(g, a, ax) && pt >= 0 && g.types[settle(g, pt)].k == TK.Ref { let ow = owner(g, a, ax); if ow.name >= 0 { out.push(ow.depth); out.push(ow.name); } } } } return; } }
             // pop's result: an element of the array its receiver names
             if g.nres[e] == R_AMETHOD && g.naux[e] == M_POP {
                 match a.nodes[c.callee].e {
@@ -425,13 +424,13 @@ fn value_roots(g: Prog&, a: hast::Ast&, e: i64, out: i64[>..]&) {
                 for i in 0..c.args.n {
                     let x = strip_excl(a, hast::at(a, c.args, i));
                     let xt = g.nty[x];
-                    if xt < 0 || !is_place(g, a, x) {
+                    if xt < 0 {
                         continue;
                     }
-                    // (only where the result may be or hold a copy of the
-                    // argument, or of a part of it: not a reference to it)
                     let rt = settle(g, g.nty[e]);
                     let xs = settle(g, xt);
+                    // (only where the result may be or hold a copy of the
+                    // argument, or of a part of it: not a reference to it)
                     if (holds_view(g, xs) || g.nref[x]) && rt >= 0 && (holds_value(g, xs, rt, 0) || holds_value(g, rt, xs, 0)) {
                         // (a local the callee reads only as the call is made:
                         // not what the call stores into it, entryread.honk)
@@ -451,52 +450,113 @@ fn value_roots(g: Prog&, a: hast::Ast&, e: i64, out: i64[>..]&) {
                         }
                     }
                     let u = g.types[xs];
-                    if u.k == TK.Slice && holds_view(g, settle(g, u.a)) && rt >= 0 && (holds_value(g, settle(g, u.a), rt, 0) || holds_value(g, rt, settle(g, u.a), 0)) {
-                        viewed_contents(g, a, x, out);
+                    if u.k == TK.Slice && holds_view(g, settle(g, u.a)) && rt >= 0 && shares_view(g, settle(g, u.a), rt, 0) {
+                        if !viewed_contents(g, a, x, out) {
+                            break_root(g, a, x, out);
+                        }
                     }
                 }
                 return;
             }
         },
+        StructLit s => { struct_lit_roots(g, a, e, s.inits, out); return; },
+        ArrayLit al => { for i in 0..al.elems.n { let ev = hast::at(a, al.elems, i); if g.nty[ev] >= 0 && holds_view(g, settle(g, g.nty[ev])) { value_roots(g, a, ev, out); } } if al.fill >= 0 && g.nty[al.fill] >= 0 && holds_view(g, settle(g, g.nty[al.fill])) { value_roots(g, a, al.fill, out); } return; },
         _ => {},
     }
     break_root(g, a, e, out);
 }
 
+// Whether type b may hold a slice/reference/optional whose target type
+// appears as a view/reference inside type a (ignoring constness).
+fn shares_view(g: Prog&, a: i64, b: i64, depth: i64) -> bool {
+    if a < 0 || b < 0 || depth > 12 { return false; }
+    let ua = g.types[settle(g, a)];
+    if ua.k == TK.Slice || ua.k == TK.Ref || ua.k == TK.Opt {
+        return has_view_of(g, b, settle(g, ua.a), 0) || shares_view(g, ua.a, b, depth + 1);
+    }
+    if ua.k == TK.Array || ua.k == TK.Arr { return shares_view(g, ua.a, b, depth + 1); }
+    if ua.k == TK.Struct {
+        let si = g.structs[ua.a];
+        for i in 0..si.n { if shares_view(g, g.flds[si.first + i].ty, b, depth + 1) { return true; } }
+    } else if ua.k == TK.Enum {
+        let ei = g.enums[ua.a];
+        for i in 0..ei.n {
+            let vi = g.vars[ei.first + i];
+            for j in 0..vi.fn_ { if shares_view(g, g.flds[vi.ffirst + j].ty, b, depth + 1) { return true; } }
+        }
+    } else if ua.k == TK.Variant {
+        let vi = g.vars[g.enums[ua.a].first + ua.b];
+        for j in 0..vi.fn_ { if shares_view(g, g.flds[vi.ffirst + j].ty, b, depth + 1) { return true; } }
+    }
+    return false;
+}
+
+fn has_view_of(g: Prog&, t: i64, target: i64, depth: i64) -> bool {
+    if t < 0 || depth > 12 { return false; }
+    let u = g.types[settle(g, t)];
+    if u.k == TK.Slice { return settle(g, u.a) == target || holds_value(g, target, settle(g, u.a), 0) || (u.b == 1 && settle(g, u.a) == g.t_u8) || has_view_of(g, u.a, target, depth + 1); }
+    if u.k == TK.Ref || u.k == TK.Opt { return settle(g, u.a) == target || holds_value(g, target, settle(g, u.a), 0) || has_view_of(g, u.a, target, depth + 1); }
+    if u.k == TK.Array || u.k == TK.Arr { return has_view_of(g, u.a, target, depth + 1); }
+    if u.k == TK.Struct {
+        let si = g.structs[u.a];
+        for i in 0..si.n { if has_view_of(g, g.flds[si.first + i].ty, target, depth + 1) { return true; } }
+    } else if u.k == TK.Enum {
+        let ei = g.enums[u.a];
+        for i in 0..ei.n {
+            let vi = g.vars[ei.first + i];
+            for j in 0..vi.fn_ { if has_view_of(g, g.flds[vi.ffirst + j].ty, target, depth + 1) { return true; } }
+        }
+    } else if u.k == TK.Variant {
+        let vi = g.vars[g.enums[u.a].first + u.b];
+        for j in 0..vi.fn_ { if has_view_of(g, g.flds[vi.ffirst + j].ty, target, depth + 1) { return true; } }
+    }
+    return false;
+}
+
 // What the arrays slice x may view hold: read out of a local holder (the
-// slice variable or one holding it in a field, no reference between),
-// what each array its roots name holds; else x's root bounds it.
-fn viewed_contents(g: Prog&, a: hast::Ast&, x: i64, out: i64[>..]&) {
+// slice variable or one holding it in a field, element, subslice, or
+// reference to a holder), what each array its roots name holds; returns
+// false when x has none.
+fn viewed_contents(g: Prog&, a: hast::Ast&, x: i64, out: i64[>..]&) -> bool {
     var q = x;
     var going = true;
     while going {
         match a.nodes[q].e {
-            Dot d => {
-                if g.nref[q] || g.nref[d.obj] {
-                    going = false;
-                    q = -1;
-                } else {
-                    q = d.obj;
-                }
+            Dot d => { q = d.obj; },
+            Slice s => {
+                let st = if g.nty[s.obj] >= 0 { settle(g, g.nty[s.obj]) } else { -1 };
+                if st >= 0 && g.types[st].k == TK.Slice { q = s.obj; }
+                else { value_roots(g, a, s.obj, out); return true; }
             },
-            _ => {
-                going = false;
-            },
+            Index ix => { q = ix.obj; },
+            _ => { going = false; },
         }
     }
     if q >= 0 {
         match a.nodes[q].e {
             Ident _ => {
                 let k = scope_of(g, q);
-                if k >= 0 && !g.scopes[k].is_ref {
-                    contents_of(g, g.scopes[k], out);
-                    return;
+                if k >= 0 {
+                    if !g.scopes[k].is_ref { contents_of(g, g.scopes[k], out); return true; }
+                    var hr: i64[>..] = [];
+                    roots_of(g, g.scopes[k], hr);
+                    var i = 0; var any = false;
+                    while i < hr.len {
+                        for j in 0..g.scopes.len {
+                            let h = g.scopes[j];
+                            if h.name == hr[i + 1] && h.depth == hr[i] && !h.is_ref && !h.fnv {
+                                contents_of(g, h, out); any = true;
+                            }
+                        }
+                        i += 2;
+                    }
+                    return any;
                 }
             },
             _ => {},
         }
     }
-    break_root(g, a, x, out);
+    return false;
 }
 
 fn break_root(g: Prog&, a: hast::Ast&, e: i64, out: i64[>..]&) {
@@ -561,7 +621,8 @@ fn add_value_roots(g: Prog&, a: hast::Ast&, k: i64, v: i64) {
 }
 
 // A copy k bound from v of type t: what each storage it may be read out
-// of holds, either branch's of a conditional's too (§5.1, §9.2).
+// of holds, either branch's of a conditional's, match's, or block's too
+// (§5.1, §9.2).
 fn add_copy_roots(g: Prog&, a: hast::Ast&, k: i64, v: i64, t: i64, depth: i64) {
     if v < 0 || depth > 8 {
         return;
@@ -579,11 +640,35 @@ fn add_copy_roots(g: Prog&, a: hast::Ast&, k: i64, v: i64, t: i64, depth: i64) {
             return;
         },
         Block b => {
-            if depth > 0 {
-                add_copy_roots(g, a, k, b.tail, t, depth + 1);
+            if b.tail >= 0 {
+                // Trace popped locals declared in this block (including inside
+                // nested blocks and conditional assignments/rebindings).
+                var cur = b.tail;
+                var uw = 0;
+                while cur >= 0 && uw < 8 {
+                    var inner = -1;
+                    match a.nodes[cur].e {
+                        Block b2 => {
+                            if b2.tail >= 0 {
+                                inner = trace_block_tail(g, a, k, b2.stmts, b2.tail, t, depth + 1);
+                            }
+                        },
+                        _ => {},
+                    }
+                    if inner < 0 {
+                        break;
+                    }
+                    cur = inner;
+                    uw++;
+                }
+                cur = trace_block_tail(g, a, k, b.stmts, cur, t, depth + 1);
+                add_copy_roots(g, a, k, cur, t, depth + 1);
             }
             return;
         },
+        Slice s => { let ot = g.nty[s.obj]; if ot >= 0 && g.types[settle(g, ot)].k == TK.Slice { add_copy_roots(g, a, k, s.obj, ot, depth + 1); return; } },
+        StructLit s => { for i in 0..s.inits.n { let fv = a.inits[hast::at(a, s.inits, i)].val; if fv >= 0 { let ft = g.nty[fv]; if ft >= 0 && holds_view(g, settle(g, ft)) { add_copy_roots(g, a, k, fv, ft, depth + 1); } } } add_omitted_default_roots(g, a, k, v, s.inits, depth); return; },
+        ArrayLit x => { for i in 0..x.elems.n { let ev = hast::at(a, x.elems, i); let et = g.nty[ev]; if et >= 0 && holds_view(g, settle(g, et)) { add_copy_roots(g, a, k, ev, et, depth + 1); } } if x.fill >= 0 { let et = g.nty[x.fill]; if et >= 0 && holds_view(g, settle(g, et)) { add_copy_roots(g, a, k, x.fill, et, depth + 1); } } return; },
         _ => {},
     }
     if depth > 0 {
@@ -607,7 +692,7 @@ fn root_ref_elem(g: Prog&, a: hast::Ast&, k: i64, iter: i64) {
     }
     var rs: i64[>..] = [];
     if g.types[settle(g, it)].k == TK.Slice {
-        viewed_contents(g, a, iter, rs);
+        if !viewed_contents(g, a, iter, rs) { break_root(g, a, iter, rs); }
     } else if is_place(g, a, iter) {
         value_roots(g, a, iter, rs);
     } else {
@@ -632,7 +717,7 @@ fn add_elem_roots(g: Prog&, a: hast::Ast&, k: i64, iter: i64) {
     }
     var rs: i64[>..] = [];
     if g.types[settle(g, it)].k == TK.Slice {
-        viewed_contents(g, a, iter, rs);
+        if !viewed_contents(g, a, iter, rs) { break_root(g, a, iter, rs); }
     } else if is_place(g, a, iter) {
         value_roots(g, a, iter, rs);
     } else {

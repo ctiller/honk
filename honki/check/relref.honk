@@ -17,6 +17,7 @@ import .instances;
 import .globals;
 import .relresult;
 import .readparam;
+import .refresult;
 
 let W_VARINT: i64 = 2;
 
@@ -123,6 +124,17 @@ fn rel_pointees_fixed(g: Prog&, a: hast::Ast&, src: const u8[:]) {
             for j in 0..vi.fn_ { rel_pointee_fixed(g, a, src, a.decls[ei.decl].pos, g.flds[vi.ffirst + j].ty, 0); }
         }
     }
+    for f in 0..g.fns.len {
+        let fi = g.fns[f];
+        if fi.generic || fi.decl < 0 { continue; }
+        let pos = a.decls[fi.decl].pos;
+        for i in 0..fi.n { rel_pointee_fixed(g, a, src, pos, g.pinfo[fi.first + i].ty, 0); }
+        rel_pointee_fixed(g, a, src, pos, fi.ret, 0);
+    }
+    for i in 0..g.globals.len {
+        let gl = g.globals[i];
+        if gl.decl >= 0 { rel_pointee_fixed(g, a, src, a.decls[gl.decl].pos, gl.ty, 0); }
+    }
 }
 
 // Whether a value of type t is resizable (§3.3): it holds a grow-only or
@@ -136,13 +148,20 @@ fn resizable(g: Prog&, t: i64, depth: i64) -> bool {
     if u.k == TK.Struct {
         let s = g.structs[u.a];
         if s.root { return true; }
-        for i in 0..s.n { if resizable(g, g.flds[s.first + i].ty, depth + 1) { return true; } }
+        for i in 0..s.n { if !g.flds[s.first + i].sfield && resizable(g, g.flds[s.first + i].ty, depth + 1) { return true; } }
     }
-    if u.k == TK.Enum || u.k == TK.Variant {
+    if u.k == TK.Variant {
+        let e = g.enums[u.a];
+        if u.b >= 0 && u.b < e.n {
+            let vi = g.vars[e.first + u.b];
+            for j in 0..vi.fn_ { if !g.flds[vi.ffirst + j].sfield && resizable(g, g.flds[vi.ffirst + j].ty, depth + 1) { return true; } }
+        }
+    }
+    if u.k == TK.Enum {
         let e = g.enums[u.a];
         for v in 0..e.n {
             let vi = g.vars[e.first + v];
-            for j in 0..vi.fn_ { if resizable(g, g.flds[vi.ffirst + j].ty, depth + 1) { return true; } }
+            for j in 0..vi.fn_ { if !g.flds[vi.ffirst + j].sfield && resizable(g, g.flds[vi.ffirst + j].ty, depth + 1) { return true; } }
         }
     }
     return false;
@@ -153,17 +172,25 @@ fn rel_pointee_fixed(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, t: i64
     let u = g.types[t];
     match u.k {
         Ref => {
-            if u.c != 0 && resizable(g, u.a, 0) {
-                var m: u8[>..] = [];
-                m.append("the pointee of a relative reference cannot be resizable: ");
-                type_name(g, a, src, t, m);
-                m.append(" (§3.9)");
-                error(g, pos, m);
+            if u.c != 0 {
+                let pa = settle(g, u.a);
+                if pa >= 0 && g.types[pa].k == TK.Struct && g.structs[g.types[pa].a].root {
+                    error(g, pos, "root struct references must be plain references, not relative references");
+                } else if resizable(g, u.a, 0) {
+                    var m: u8[>..] = [];
+                    m.append("the pointee of a relative reference cannot be resizable: ");
+                    type_name(g, a, src, t, m);
+                    m.append(" (§3.9)");
+                    error(g, pos, m);
+                }
+            } else {
+                rel_pointee_fixed(g, a, src, pos, u.a, depth + 1);
             }
         },
         Opt => { if u.a >= 0 { rel_pointee_fixed(g, a, src, pos, mk3(g, TK.Ref, u.a, u.b, u.c), depth + 1); } },
         Array => { rel_pointee_fixed(g, a, src, pos, u.a, depth + 1); },
         Arr => { rel_pointee_fixed(g, a, src, pos, u.a, depth + 1); },
+        Slice => { rel_pointee_fixed(g, a, src, pos, u.a, depth + 1); },
         _ => {},
     }
 }
@@ -447,10 +474,35 @@ fn may_contain(g: Prog&, t: i64, of: i64, depth: i64) -> bool {
 // value v (§3.9): v must point within that root. A location whose root
 // honki does not know yet (dname -3) leaves v's judgment undefined.
 fn rel_root(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, dname: i64, ddepth: i64) {
-    if failed(g) || v < 0 || is_null(a, v) || null_let(g, a, v) { return; }
+    if failed(g) || v < 0 || is_null(a, v) { return; }
+    if null_let(g, a, v) {
+        note_loop_link(g, a, v, dname, ddepth);
+        let k = scope_of(g, v);
+        if k >= 0 {
+            let p = a.nodes[v].pos;
+            var limit = if g.cur >= 0 && g.fns[g.cur].outer >= 0 { -1 } else { p };
+            if limit >= 0 && g.loops > 0 {
+                let dpos = a.toks[g.scopes[k].name].pos;
+                for li in 0..a.nodes.len {
+                    match a.nodes[li].e {
+                        Loop _ => { if a.nodes[li].pos > dpos && a.nodes[li].pos <= p && p < a.nodes[li].end && a.nodes[li].end > limit { limit = a.nodes[li].end; } },
+                        For _ => { if a.nodes[li].pos > dpos && a.nodes[li].pos <= p && p < a.nodes[li].end && a.nodes[li].end > limit { limit = a.nodes[li].end; } },
+                        While _ => { if a.nodes[li].pos > dpos && a.nodes[li].pos <= p && p < a.nodes[li].end && a.nodes[li].end > limit { limit = a.nodes[li].end; } },
+                        _ => {},
+                    }
+                }
+            }
+            g.nl_uses.push(g.scopes[k].name);
+            g.nl_uses.push(p);
+            g.nl_uses.push(limit);
+        }
+        return;
+    }
     match a.nodes[v].e { SelfRef => { return; }, _ => {} }
     let vt = g.nty[v];
+    let u0 = unseen_reads(g);
     let r = if vt >= 0 && (g.types[vt].k == TK.Ref || g.types[vt].k == TK.Opt) { root(g, a, v) } else { slot_owner(g, a, v) };
+    let uk = if unseen_reads(g) > u0 { last_unseen_read(g) } else { unseen_call_key(g, a, v, 0) };
     // A reference read out of a holder a branch or its stores left with two
     // roots may point into either: no one root is known (§9.2, §9.5).
     if ((vt >= 0 && (g.types[vt].k == TK.Ref || g.types[vt].k == TK.Opt)) || g.nref[v]) && dname >= 0 {
@@ -471,10 +523,12 @@ fn rel_root(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, dname: i64, ddept
     // parameter's storage: what each call gives it answers, §9.5 rule 3)
     let rp = readback_param(g, a, v);
     if rp >= 0 && ddepth == 0 && dname >= 0 && param_index(g, Root { depth: 0, name: dname }) == rp { add_self_requirement(g, g.cur, rp, v); return; }
+    if lent_null_let(g, a, src, v, 0) { error(g, a.nodes[v].pos, "a relative reference must point within the same root as its location (§3.9); this variable was lent by reference"); return; }
     if r.name == dname && r.depth == ddepth {
         // Within a by-value parameter holding several views: its calls must
         // give views into one storage.
         if inexact_root(g, r) { add_rel_requirement(g, g.cur, param_index(g, r), v); }
+        note_nl_uses(g, a, src, v, a.nodes[v].pos, 0);
         note_loop_link(g, a, v, dname, ddepth);
         return;
     }
@@ -493,7 +547,8 @@ fn rel_root(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, dname: i64, ddept
     let pd = param_index(g, Root { depth: ddepth, name: dname });
     let pv = param_index(g, r);
     if pd >= 0 && pv >= 0 { add_pair_requirement(g, g.cur, pd, pv, v); return; }
-    if dname == -3 || r.name < 0 { unsupported(g, a.nodes[v].pos, "a relative reference whose location's root honki does not judge yet"); return; }
+    if dname == -3 || r.name < 0 { if dname >= 0 && r.name == -2 && r.depth == -1 && uk >= 0 { if !key_skipped(g, uk) { g.rs_dirty = true; } return; } unsupported(g, a.nodes[v].pos, "a relative reference whose location's root honki does not judge yet"); return; }
+    if uk >= 0 { if !key_skipped(g, uk) { g.rs_dirty = true; } return; }
     var m: u8[>..] = [];
     format(m, f"a relative reference must point within the same root as its location (§3.9); this reference is rooted at {name_text(a, src, r.name)}");
     error(g, a.nodes[v].pos, m);
@@ -507,7 +562,9 @@ fn note_loop_link(g: Prog&, a: hast::Ast&, v: i64, dname: i64, ddepth: i64) {
     if g.loops <= 0 || failed(g) || g.nres[v] != R_LOCAL { return; }
     match a.nodes[v].e { Ident _ => {}, _ => { return; } }
     let k = scope_of(g, v);
-    if k < 0 || !g.scopes[k].is_ref || !g.scopes[k].mutable { return; }
+    if k < 0 { return; }
+    let sk = g.scopes[k];
+    if (!sk.is_ref || !sk.mutable) && (sk.is_ref || sk.ty < 0 || g.types[settle(g, sk.ty)].k != TK.Opt) { return; }
     while g.lrel.len < g.lrel_n + 5 { g.lrel.push(0); }
     let q = g.lrel_n;
     g.lrel[q] = k; g.lrel[q + 1] = g.scopes[k].name; g.lrel[q + 2] = v; g.lrel[q + 3] = dname; g.lrel[q + 4] = ddepth;
@@ -524,7 +581,12 @@ fn null_let(g: Prog&, a: hast::Ast&, v: i64) -> bool {
     if g.nres[v] != R_LOCAL { return false; }
     let k = scope_of(g, v);
     if k < 0 || g.scopes[k].rname >= 0 || g.scopes[k].rname2 >= 0 || g.scopes[k].xr >= 0 { return false; }
-    return !g.scopes[k].mutable && !g.scopes[k].is_ref && g.scopes[k].init >= 0 && is_null(a, g.scopes[k].init);
+    let sk = g.scopes[k];
+    if sk.mutable || sk.is_ref || sk.init < 0 || !is_null(a, sk.init) { return false; }
+    // §9.2: a `let` lent to a writable reference (call, binding, or struct field)
+    // is recorded in g.nl_refs by note_wref and is no longer provably null.
+    if in_nl_refs(g, sk.name) { return false; }
+    return true;
 }
 
 // The roots variable s may have (its first, its second, or, a holder's,

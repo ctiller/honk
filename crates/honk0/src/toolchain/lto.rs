@@ -133,7 +133,7 @@ pub(super) fn compile_split(
     if std::fs::create_dir_all(&dir).is_err() {
         return false;
     }
-    units.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+    units.sort_by_key(|u| std::cmp::Reverse(u.1.len()));
     let mut objs = Vec::with_capacity(units.len());
     for (name, text) in &units {
         let c = dir.join(name);

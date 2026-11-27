@@ -1,0 +1,344 @@
+// Helper-body inspection for global grow-shrink view checks (§5.2).
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .names;
+import .retroots;
+import .gsglobal;
+
+fn gs_hit_param(g: Prog&, a: hast::Ast&, call_e: i64, p: i64, want_p: i64) -> i64 {
+    if p < 0 { return -1; }
+    if want_p >= 0 { return if p == want_p { 1 } else { -1 }; }
+    return gs_global_arg(g, a, call_arg(g, a, call_e, p), 0);
+}
+
+fn gs_fn_body(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, call_e: i64, slot: i64, depth: i64, want_p: i64 = -1, ret_idx: i64 = -1) -> i64 {
+    if f < 0 || f >= g.fns.len || g.fns[f].decl < 0 || depth > 32 { return -1; }
+    var body = -1;
+    match a.decls[g.fns[f].decl].d { Fn fd => { body = fd.f.body; }, _ => {} }
+    if body < 0 { return -1; }
+    return gs_scan_rets(g, a, src, f, call_e, body, body, slot, true, depth, want_p, ret_idx);
+}
+
+fn gs_local_val(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, call_e: i64, body: i64, decl: i64, slot: i64, depth: i64, want_p: i64) -> i64 {
+    if body < 0 || decl < 0 || depth > 32 { return -1; }
+    let lo = a.nodes[body].pos;
+    let hi = a.nodes[body].end;
+    for k in 0..a.nodes.len {
+        let n = a.nodes[k];
+        if n.pos < lo || n.end > hi { continue; }
+        match n.e {
+            VarDecl vd => {
+                if vd.inits.n == 1 {
+                    var matched = -1;
+                    for ni in 0..vd.names.n { if hast::at(a, vd.names, ni) == decl { matched = ni; break; } }
+                    if matched >= 0 {
+                        let ri = if vd.names.n > 1 { matched } else { -1 };
+                        let gn = gs_check_ret_val(g, a, src, f, call_e, body, hast::at(a, vd.inits, 0), slot, depth + 1, want_p, ri);
+                        if gn >= 0 { return gn; }
+                    }
+                }
+            },
+            Assign asn => {
+                if asn.lhs.n == 1 && asn.rhs.n == 1 {
+                    let lh = hast::at(a, asn.lhs, 0);
+                    if g.nres[lh] == R_LOCAL && g.ndecl[lh] == decl {
+                        let gn = gs_check_ret_val(g, a, src, f, call_e, body, hast::at(a, asn.rhs, 0), slot, depth + 1, want_p, -1);
+                        if gn >= 0 { return gn; }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return -1;
+}
+
+fn gs_scan_rets(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, call_e: i64, body: i64, n: i64, slot: i64, is_tail: bool, depth: i64, want_p: i64, ret_idx: i64) -> i64 {
+    if n < 0 || depth > 32 { return -1; }
+    match a.nodes[n].e {
+        Block b => {
+            for i in 0..b.stmts.n {
+                let gn = gs_scan_rets(g, a, src, f, call_e, body, hast::at(a, b.stmts, i), slot, false, depth + 1, want_p, ret_idx);
+                if gn >= 0 { return gn; }
+            }
+            if is_tail && b.tail >= 0 { return gs_scan_rets(g, a, src, f, call_e, body, b.tail, slot, true, depth + 1, want_p, ret_idx); }
+        },
+        Return r => {
+            if ret_idx >= 0 {
+                if ret_idx < r.vals.n {
+                    let gn = gs_check_ret_val(g, a, src, f, call_e, body, hast::at(a, r.vals, ret_idx), slot, depth + 1, want_p, -1);
+                    if gn >= 0 { return gn; }
+                }
+            } else {
+                let lim = if call_e >= 0 && g.nfirst[call_e] && r.vals.n > 0 { 1 } else { r.vals.n };
+                for i in 0..lim {
+                    let gn = gs_check_ret_val(g, a, src, f, call_e, body, hast::at(a, r.vals, i), slot, depth + 1, want_p, -1);
+                    if gn >= 0 { return gn; }
+                }
+            }
+        },
+        If x => {
+            let g1 = gs_scan_rets(g, a, src, f, call_e, body, x.then_b, slot, is_tail, depth + 1, want_p, ret_idx);
+            if g1 >= 0 { return g1; }
+            return gs_scan_rets(g, a, src, f, call_e, body, x.else_b, slot, is_tail, depth + 1, want_p, ret_idx);
+        },
+        Match m => {
+            for i in 0..m.arms.n {
+                let gn = gs_scan_rets(g, a, src, f, call_e, body, a.arms[hast::at(a, m.arms, i)].body, slot, is_tail, depth + 1, want_p, ret_idx);
+                if gn >= 0 { return gn; }
+            }
+        },
+        While w => { return gs_scan_rets(g, a, src, f, call_e, body, w.body, slot, false, depth + 1, want_p, ret_idx); },
+        Loop l => { return gs_scan_rets(g, a, src, f, call_e, body, l.body, slot, false, depth + 1, want_p, ret_idx); },
+        For fr => { return gs_scan_rets(g, a, src, f, call_e, body, fr.body, slot, false, depth + 1, want_p, ret_idx); },
+        _ => { if is_tail { return gs_check_ret_val(g, a, src, f, call_e, body, n, slot, depth + 1, want_p, -1); } },
+    }
+    return -1;
+}
+
+fn gs_check_ret_val(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, call_e: i64, body: i64, rv: i64, slot: i64, depth: i64, want_p: i64, ret_idx: i64) -> i64 {
+    if rv < 0 || depth > 32 { return -1; }
+    if want_p < 0 {
+        let y, gn = gs_global(g, a, src, rv, slot);
+        if y >= 0 { return gn; }
+    }
+    return gs_param_view(g, a, src, f, call_e, body, rv, slot, depth + 1, want_p, ret_idx);
+}
+
+fn gs_param_idx(g: Prog&, a: hast::Ast&, f: i64, body: i64, e: i64, depth: i64) -> i64 {
+    if depth > 32 { return -1; }
+    var cur = e;
+    while cur >= 0 {
+        match a.nodes[cur].e {
+            Ident _ => {
+                if g.nres[cur] == R_LOCAL && g.ndecl[cur] >= 0 {
+                    let fi = g.fns[f];
+                    for p in 0..fi.n {
+                        if g.pinfo[fi.first + p].name == g.ndecl[cur] { return p; }
+                    }
+                    if body >= 0 {
+                        let lo = a.nodes[body].pos;
+                        let hi = a.nodes[body].end;
+                        for k in 0..a.nodes.len {
+                            let n = a.nodes[k];
+                            if n.pos < lo || n.end > hi { continue; }
+                            match n.e {
+                                VarDecl vd => {
+                                    if vd.names.n == 1 && vd.inits.n == 1 && hast::at(a, vd.names, 0) == g.ndecl[cur] {
+                                        let p = gs_param_idx(g, a, f, body, hast::at(a, vd.inits, 0), depth + 1);
+                                        if p >= 0 { return p; }
+                                    }
+                                },
+                                Assign asn => {
+                                    if asn.lhs.n == 1 && asn.rhs.n == 1 {
+                                        let lh = hast::at(a, asn.lhs, 0);
+                                        if g.nres[lh] == R_LOCAL && g.ndecl[lh] == g.ndecl[cur] {
+                                            let p = gs_param_idx(g, a, f, body, hast::at(a, asn.rhs, 0), depth + 1);
+                                            if p >= 0 { return p; }
+                                        }
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                }
+                return -1;
+            },
+            Dot d => { cur = d.obj; },
+            Index x => { cur = x.obj; },
+            Excl x => { cur = x.expr; },
+            ProofBy p => { cur = p.expr; },
+            Unary u => { if u.op == htok::Kind.BitAnd { cur = u.expr; } else { return -1; } },
+            _ => { return -1; },
+        }
+    }
+    return -1;
+}
+
+fn gs_param_breaks(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, call_e: i64, body: i64, n: i64, slot: i64, depth: i64, want_p: i64) -> i64 {
+    if n < 0 || depth > 32 { return -1; }
+    match a.nodes[n].e {
+        Break br => {
+            if br.val >= 0 { return gs_check_ret_val(g, a, src, f, call_e, body, br.val, slot, depth + 1, want_p, -1); }
+        },
+        If x => {
+            let g1 = gs_param_breaks(g, a, src, f, call_e, body, x.then_b, slot, depth + 1, want_p);
+            if g1 >= 0 { return g1; }
+            return gs_param_breaks(g, a, src, f, call_e, body, x.else_b, slot, depth + 1, want_p);
+        },
+        Block b => {
+            if !b.keyword {
+                for i in 0..b.stmts.n {
+                    let gn = gs_param_breaks(g, a, src, f, call_e, body, hast::at(a, b.stmts, i), slot, depth + 1, want_p);
+                    if gn >= 0 { return gn; }
+                }
+            }
+        },
+        Match m => {
+            for i in 0..m.arms.n {
+                let gn = gs_param_breaks(g, a, src, f, call_e, body, a.arms[hast::at(a, m.arms, i)].body, slot, depth + 1, want_p);
+                if gn >= 0 { return gn; }
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+fn gs_param_view(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, call_e: i64, body: i64, e: i64, slot: i64, depth: i64, want_p: i64, ret_idx: i64) -> i64 {
+    if e < 0 || depth > 32 || (slot >= 0 && !holds_view(g, settle(g, slot))) { return -1; }
+    match a.nodes[e].e {
+        Slice s => {
+            if is_gs_arr(g, g.nty[s.obj]) {
+                return gs_hit_param(g, a, call_e, gs_param_idx(g, a, f, body, s.obj, 0), want_p);
+            }
+        },
+        Index x => {
+            if is_gs_arr(g, g.nty[x.obj]) {
+                return gs_hit_param(g, a, call_e, gs_param_idx(g, a, f, body, x.obj, 0), want_p);
+            }
+        },
+        Dot d => {
+            if slot >= 0 && g.types[settle(g, slot)].k == TK.Slice && is_gs_arr(g, g.nty[e]) {
+                return gs_hit_param(g, a, call_e, gs_param_idx(g, a, f, body, e, 0), want_p);
+            }
+            var cur = d.obj;
+            var indexed = false;
+            while cur >= 0 {
+                match a.nodes[cur].e {
+                    Index x => { indexed = true; cur = x.obj; },
+                    Dot d2 => { cur = d2.obj; },
+                    _ => { break; },
+                }
+            }
+            if indexed && is_gs_arr(g, g.nty[cur]) {
+                return gs_hit_param(g, a, call_e, gs_param_idx(g, a, f, body, cur, 0), want_p);
+            }
+        },
+        Ident _ => {
+            let p = gs_param_idx(g, a, f, body, e, 0);
+            if p >= 0 {
+                if slot >= 0 && g.types[settle(g, slot)].k == TK.Slice && is_gs_arr(g, g.nty[e]) {
+                    if want_p >= 0 { return gs_hit_param(g, a, call_e, p, want_p); }
+                    let arg = call_arg(g, a, call_e, p);
+                    if arg >= 0 && g.nty[arg] >= 0 && !is_slice_ty(g, g.nty[arg]) {
+                        return gs_global_arg(g, a, arg, 0);
+                    }
+                }
+                return -1;
+            }
+            if g.nres[e] == R_LOCAL && g.ndecl[e] >= 0 {
+                return gs_local_val(g, a, src, f, call_e, body, g.ndecl[e], slot, depth + 1, want_p);
+            }
+        },
+        Unary u => {
+            if u.op == htok::Kind.BitAnd {
+                return gs_param_view(g, a, src, f, call_e, body, u.expr, if slot >= 0 && g.types[settle(g, slot)].k == TK.Ref { slot } else { -1 }, depth + 1, want_p, -1);
+            }
+        },
+        If b => {
+            let g1 = gs_param_view(g, a, src, f, call_e, body, b.then_b, slot, depth + 1, want_p, ret_idx);
+            if g1 >= 0 { return g1; }
+            return gs_param_view(g, a, src, f, call_e, body, b.else_b, slot, depth + 1, want_p, ret_idx);
+        },
+        Match m => {
+            for i in 0..m.arms.n {
+                let gn = gs_param_view(g, a, src, f, call_e, body, a.arms[hast::at(a, m.arms, i)].body, slot, depth + 1, want_p, ret_idx);
+                if gn >= 0 { return gn; }
+            }
+        },
+        Block b => {
+            if b.keyword {
+                for i in 0..b.stmts.n {
+                    let gn = gs_param_breaks(g, a, src, f, call_e, body, hast::at(a, b.stmts, i), slot, depth + 1, want_p);
+                    if gn >= 0 { return gn; }
+                }
+            }
+            return gs_param_view(g, a, src, f, call_e, body, b.tail, slot, depth + 1, want_p, ret_idx);
+        },
+        StructLit s => {
+            let et = if g.nty[e] >= 0 { settle(g, g.nty[e]) } else { -1 };
+            let is_st = et >= 0 && g.types[et].k == TK.Struct;
+            for i in 0..s.inits.n {
+                let ini = a.inits[hast::at(a, s.inits, i)];
+                var ft = -1;
+                if is_st {
+                    let si = g.structs[g.types[et].a];
+                    if ini.name >= 0 {
+                        for j in 0..si.n { if same_name(a, src, g.flds[si.first + j].name, ini.name) { ft = g.flds[si.first + j].ty; break; } }
+                    } else if i < si.n { ft = g.flds[si.first + i].ty; }
+                }
+                let gn = gs_param_view(g, a, src, f, call_e, body, ini.val, ft, depth + 1, want_p, -1);
+                if gn >= 0 { return gn; }
+            }
+        },
+        ArrayLit l => {
+            let et = if g.nty[e] >= 0 { settle(g, g.nty[e]) } else { -1 };
+            let el = if et >= 0 && (g.types[et].k == TK.Array || g.types[et].k == TK.Arr || g.types[et].k == TK.Slice) { g.types[et].a } else { -1 };
+            for i in 0..l.elems.n {
+                let gn = gs_param_view(g, a, src, f, call_e, body, hast::at(a, l.elems, i), el, depth + 1, want_p, -1);
+                if gn >= 0 { return gn; }
+            }
+            if l.fill >= 0 { return gs_param_view(g, a, src, f, call_e, body, l.fill, el, depth + 1, want_p, -1); }
+        },
+        Call c => {
+            if g.nres[e] == R_BUILTIN && g.naux[e] == B_BYTES_OF {
+                var bx = -1;
+                match a.nodes[c.callee].e { Dot d => { bx = d.obj; }, _ => { if c.args.n > 0 { bx = hast::at(a, c.args, 0); } } }
+                if bx >= 0 && is_gs_arr(g, g.nty[bx]) {
+                    return gs_hit_param(g, a, call_e, gs_param_idx(g, a, f, body, bx, 0), want_p);
+                }
+            } else if (g.nres[e] == R_FN || g.nres[e] == R_METHOD) && g.naux[e] >= 0 && g.naux[e] < g.fns.len {
+                let cf = g.naux[e];
+                let sf = summarized_callee(g, e);
+                var check_all = sf < 0;
+                if sf >= 0 {
+                    let m = g.rtb_n;
+                    let nt = rs_terms_for(g, sf);
+                    for j in 0..(if nt > 0 { nt } else { 0 }) {
+                        let k = g.rtb[m + 2 * j];
+                        let x = g.rtb[m + 2 * j + 1];
+                        if k == RS_GSV {
+                            let gn = gs_hit_param(g, a, call_e, gs_param_idx(g, a, f, body, call_arg(g, a, e, x), 0), want_p);
+                            if gn >= 0 { g.rtb_n = m; return gn; }
+                        } else if k == RS_PARAM {
+                            let arg = call_arg(g, a, e, x);
+                            let pt = if x < g.fns[cf].n { g.pinfo[g.fns[cf].first + x].ty } else { -1 };
+                            let gn = gs_param_view(g, a, src, f, call_e, body, arg, pt, depth + 1, want_p, -1);
+                            if gn >= 0 { g.rtb_n = m; return gn; }
+                        } else if k == RS_ANY || k == RS_WILD {
+                            check_all = true;
+                        }
+                    }
+                    g.rtb_n = m;
+                }
+                let extra = if g.nres[e] == R_METHOD { 1 } else { 0 };
+                if check_all {
+                    for i in 0..(extra + c.args.n) {
+                        let arg = call_arg(g, a, e, i);
+                        let pt = if i < g.fns[cf].n { g.pinfo[g.fns[cf].first + i].ty } else { -1 };
+                        let gn = gs_param_view(g, a, src, f, call_e, body, arg, pt, depth + 1, want_p, -1);
+                        if gn >= 0 { return gn; }
+                    }
+                }
+                if want_p < 0 {
+                    let gn = gs_fn_body(g, a, src, cf, e, slot, depth + 1, -1, ret_idx);
+                    if gn >= 0 { return gn; }
+                }
+                for i in 0..(extra + c.args.n) {
+                    let p = gs_param_idx(g, a, f, body, call_arg(g, a, e, i), 0);
+                    if p >= 0 && (want_p < 0 || p == want_p) {
+                        if gs_fn_body(g, a, src, cf, -1, slot, depth + 1, i, ret_idx) >= 0 {
+                            return gs_hit_param(g, a, call_e, p, want_p);
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}

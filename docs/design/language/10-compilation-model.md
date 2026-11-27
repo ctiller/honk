@@ -96,7 +96,7 @@ Target representation and calling conventions follow §13.
 The §9.3 checks (`Check::index`, `Check::range`, `Check::capacity`,
 `Check::overflow`, `Check::divide`, and `Check::convert`) are obligations in
 the evidence hierarchy (proofs §4.1, §4.4) and are discharged automatically at
-tier `proven` (with no written `by` and no runtime check) wherever
+tier `proven` (no `by`; elidable at `-O1+`, targets §5.3) wherever
 built-in automation (proofs §4.2) and the analysis below prove they cannot
 fail. Any unproved check requires a `by` (`by { runtime_check(); }` for
 `checked`, `by { runtime_check(); fuzz(); }` for `checked_fuzz`, `by { fuzz(); }`

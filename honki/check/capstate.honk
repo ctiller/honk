@@ -20,34 +20,31 @@ import .generic;
 import .statestore;
 import .nestcall;
 import .staterender;
+import .retfrom;
 
 // Fills the members of instance inst (handled by a named handler) with the
 // handler state each returns a reference to and shrinks (§5.1).
 fn member_state(g: Prog&, a: hast::Ast&, src: const u8[:], inst: i64) {
     let ii = g.insts[inst];
-    if ii.han < 0 || g.hans[ii.han].decl < 0 {
-        return;
-    }
+    if ii.han < 0 || g.hans[ii.han].decl < 0 { return; }
     match a.decls[g.hans[ii.han].decl].d {
         Handler h => {
             let cn = g.caps[ii.cap].n;
             for k in 0..cn {
                 let mi = g.mems[ii.mfirst + k];
-                if mi.name < 0 {
-                    continue;
-                }
+                if mi.name < 0 { continue; }
                 for j in 0..h.members.n {
                     let d = hast::at(a, h.members, j);
                     match a.decls[d].d {
                         Fn f => {
-                            if f.f.name.tok < 0 || name_text(a, src, f.f.name.tok) != name_text(a, src, mi.name) {
-                                continue;
-                            }
+                            if f.f.name.tok < 0 || name_text(a, src, f.f.name.tok) != name_text(a, src, mi.name) { continue; }
                             g.mems[ii.mfirst + k].sret = state_returned(a, src, h.params, f.f.body);
-                            // (a reference or view into it, as `data[0]`: rooted there)
                             let rt = mi.ret;
                             if rt >= 0 && (g.types[settle(g, rt)].k == TK.Ref || holds_view(g, rt)) {
-                                g.mems[ii.mfirst + k].sin = state_into(a, src, h.params, f.f.body);
+                                let sm = state_into_mask(g, a, src, ii.han, h.params, f.f.params, f.f.body, f.f.body, rt, false, 0);
+                                g.mems[ii.mfirst + k].sinm = sm;
+                                var prb = member_arg_roots(a, src, h.params, f.f, f.f.body, 0); if f.f.body >= 0 { for nd in 0..a.nodes.len { if a.nodes[nd].pos >= a.nodes[f.f.body].pos && a.nodes[nd].end <= a.nodes[f.f.body].end { match a.nodes[nd].e { Return ret => { for j in 0..ret.vals.n { prb = prb | member_arg_roots(a, src, h.params, f.f, hast::at(a, ret.vals, j), 0); } }, _ => {} } } } } g.mems[ii.mfirst + k].sargm = prb;
+                                for p in 0..64 { if ((sm >> p) & 1) != 0 { g.mems[ii.mfirst + k].sin = p; break; } }
                             }
                             g.mems[ii.mfirst + k].sshr = state_shrunk(a, src, h.params, a.decls[d].pos, a.decls[d].end);
                         },
@@ -55,71 +52,56 @@ fn member_state(g: Prog&, a: hast::Ast&, src: const u8[:], inst: i64) {
                     }
                 }
             }
-            // A call of an excl member is an excl use of all of the
-            // handler's own storage, of an excl(p) member of the arrays the
-            // members it names return, whatever its body shrinks (§3.7).
             for k in 0..cn {
                 let mi = g.mems[ii.mfirst + k];
-                if mi.decl < 0 {
-                    continue;
-                }
-                match a.decls[mi.decl].d {
-                    Fn f => {
-                        if !f.f.is_excl {
-                            continue;
-                        }
-                        var m: u64 = 0;
-                        if f.f.excl_members.n == 0 {
-                            for i in 0..h.params.n {
-                                let p = a.params[hast::at(a, h.params, i)];
-                                var lent = false;
-                                match a.types[p.ty].t {
-                                    Ref _ => {
-                                        match a.types[p.ty].right {
-                                            Excl => {
-                                                lent = true;
-                                            },
-                                            _ => {}
-                                        }
-                                    },
-                                    _ => {}
-                                }
-                                if (p.is_var || lent) && i < 64 {
-                                    m = m | ((1 as u64) << i);
-                                }
-                            }
-                        } else {
-                            for j in 0..f.f.excl_members.n {
-                                let w = name_text(a, src, hast::at(a, f.f.excl_members, j));
-                                for q in 0..cn {
-                                    let r = g.mems[ii.mfirst + q].sret;
-                                    if r >= 0 && r < 64 && g.mems[ii.mfirst + q].name >= 0 && name_text(a, src, g.mems[ii.mfirst + q].name) == w {
-                                        m = m | ((1 as u64) << r);
-                                    }
-                                }
-                            }
-                        }
-                        g.mems[ii.mfirst + k].sshr = g.mems[ii.mfirst + k].sshr | m;
-                    },
-                    _ => {},
-                }
+                if mi.decl < 0 { continue; }
+                match a.decls[mi.decl].d { Fn f => { if f.f.is_excl { g.mems[ii.mfirst + k].sshr = g.mems[ii.mfirst + k].sshr | excl_mask(g, a, src, inst, f.f.excl_members); } }, _ => {} }
             }
         },
         _ => {},
     }
 }
 
+// State parameters of instance inst that an `excl` or `excl(p, ...)` clause
+// covers (§3.7): all var / excl& handler params when members is empty, else
+// the state returned by each named member.
+fn excl_mask(g: Prog&, a: hast::Ast&, src: const u8[:], inst: i64, members: hast::List) -> u64 {
+    let ii = g.insts[inst];
+    if ii.han < 0 || g.hans[ii.han].decl < 0 { return 0; }
+    var m: u64 = 0;
+    match a.decls[g.hans[ii.han].decl].d {
+        Handler h => {
+            if members.n == 0 {
+                for i in 0..h.params.n {
+                    let p = a.params[hast::at(a, h.params, i)];
+                    var lent = false;
+                    match a.types[p.ty].t {
+                        Ref _ => { match a.types[p.ty].right { Excl => { lent = true; }, _ => {} } },
+                        _ => {}
+                    }
+                    if (p.is_var || lent) && i < 64 { m = m | ((1 as u64) << i); }
+                }
+            } else {
+                let cn = g.caps[ii.cap].n;
+                for j in 0..members.n {
+                    let w = name_text(a, src, hast::at(a, members, j));
+                    for q in 0..cn {
+                        let r = g.mems[ii.mfirst + q].sret;
+                        if r >= 0 && r < 64 && g.mems[ii.mfirst + q].name >= 0 && name_text(a, src, g.mems[ii.mfirst + q].name) == w { m = m | ((1 as u64) << r); }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    return m;
+}
+
 fn state_index(a: hast::Ast&, src: const u8[:], params: hast::List, e: i64) -> i64 {
     match a.nodes[e].e {
         Ident q => {
-            if q.name.parts != 1 {
-                return -1;
-            }
-            for i in 0..params.n {
-                if name_text(a, src, a.params[hast::at(a, params, i)].name) == name_text(a, src, q.name.tok) {
-                    return i;
-                }
-            }
+            if q.name.parts != 1 { return -1; }
+            for i in 0..params.n { if name_text(a, src, a.params[hast::at(a, params, i)].name) == name_text(a, src, q.name.tok) { return i; } }
         },
         _ => {},
     }
@@ -128,76 +110,146 @@ fn state_index(a: hast::Ast&, src: const u8[:], params: hast::List, e: i64) -> i
 
 // The state parameter a member's body yields (its tail or a return), or -1.
 fn state_returned(a: hast::Ast&, src: const u8[:], params: hast::List, body: i64) -> i64 {
-    if body < 0 {
-        return -1;
-    }
-    match a.nodes[body].e {
-        Block b => {
-            if b.tail >= 0 {
-                return state_index(a, src, params, b.tail);
-            }
-        },
-        _ => {
-            return state_index(a, src, params, body);
-        },
-    }
+    if body < 0 { return -1; }
+    match a.nodes[body].e { Block b => { return if b.tail >= 0 { state_index(a, src, params, b.tail) } else { -1 }; }, _ => { return state_index(a, src, params, body); } }
     return -1;
 }
 
-// The state parameter whose storage a member's body yields an element
-// of, or a view of elements of, or -1.
-fn state_into(a: hast::Ast&, src: const u8[:], params: hast::List, body: i64) -> i64 {
-    if body < 0 {
-        return -1;
+// Whether path x (leading to a Slice/Index) reaches handler state param p
+// without dereferencing through a slice/ref/opt field.
+fn own_state_path(g: Prog&, a: hast::Ast&, src: const u8[:], han: i64, x: i64, p: i64) -> bool {
+    if han < 0 || g.hans[han].pfirst < 0 { return true; }
+    var fs: i64[>..] = []; var q = x;
+    while q >= 0 { match a.nodes[q].e { Dot d => { fs.push(d.name); q = d.obj; }, Index ix => { fs.push(-1); q = ix.obj; }, Slice s => { q = s.obj; }, Excl ex => { q = ex.expr; }, _ => { break; } } }
+    var t = g.pinfo[g.hans[han].pfirst + p].ty; if t < 0 { return true; }
+    t = settle(g, t); if g.types[t].k == TK.Ref { t = g.types[t].a; }
+    var i = fs.len - 1;
+    while i >= 0 {
+        t = settle(g, t); let u = g.types[t];
+        if u.k == TK.Ref || u.k == TK.Opt || u.k == TK.Slice { return false; }
+        if fs[i] < 0 { if u.k == TK.Array || u.k == TK.Arr { t = u.a; i--; continue; } return true; }
+        if u.k != TK.Struct { return true; }
+        let si = g.structs[u.a]; var next = -1;
+        for k in 0..si.n { if same_name(a, src, g.flds[si.first + k].name, fs[i]) { next = g.flds[si.first + k].ty; break; } }
+        if next < 0 { return true; }
+        t = next; i--;
     }
-    var x = body;
-    match a.nodes[body].e {
+    let uk = g.types[settle(g, t)].k;
+    return uk != TK.Slice && uk != TK.Ref && uk != TK.Opt;
+}
+
+fn cap_sfield_ty(g: Prog&, a: hast::Ast&, src: const u8[:], rt: i64, sty: i64, fnm: i64, idx: i64) -> i64 {
+    var sidx = -1; var eidx = -1; var vidx = -1;
+    if rt >= 0 { let st = settle(g, rt); let tk = g.types[st].k; if tk == TK.Struct { sidx = g.types[st].a; } else if tk == TK.Enum { eidx = g.types[st].a; } else if tk == TK.Variant { eidx = g.types[st].a; vidx = g.types[st].b; } }
+    if sidx < 0 && eidx < 0 && sty >= 0 { match a.types[sty].t { Named nm => { for k in 0..g.structs.len { if g.structs[k].name >= 0 && same_name(a, src, g.structs[k].name, leaf(nm.name)) { sidx = k; break; } } if sidx < 0 { for k in 0..g.enums.len { if g.enums[k].name >= 0 && same_name(a, src, g.enums[k].name, nm.name.tok) { eidx = k; break; } } } }, _ => {} } }
+    if eidx >= 0 && vidx < 0 && sty >= 0 { match a.types[sty].t { Named nm => { if nm.name.parts >= 2 { let ei = g.enums[eidx]; for v in 0..ei.n { if same_name(a, src, g.vars[ei.first + v].name, leaf(nm.name)) { vidx = v; break; } } } }, _ => {} } }
+    if sidx >= 0 { let si = g.structs[sidx]; if fnm >= 0 { for k in 0..si.n { if same_name(a, src, g.flds[si.first + k].name, fnm) { return g.flds[si.first + k].ty; } } return -1; } return if idx < si.n { g.flds[si.first + idx].ty } else { -1 }; }
+    if eidx >= 0 { let ei = g.enums[eidx]; for v in 0..ei.n { if vidx >= 0 && v != vidx { continue; } let vi = g.vars[ei.first + v]; if fnm >= 0 { for k in 0..vi.fn_ { if same_name(a, src, g.flds[vi.ffirst + k].name, fnm) { return g.flds[vi.ffirst + k].ty; } } } else if idx < vi.fn_ && vidx >= 0 { return g.flds[vi.ffirst + idx].ty; } } }
+    return -1;
+}
+
+fn cap_returns(g: Prog&, a: hast::Ast&, src: const u8[:], han: i64, params: hast::List, mparams: hast::List, body: i64, e: i64, rt: i64, rts: i64, depth: i64) -> u64 {
+    if e < 0 || depth > 12 { return 0; }
+    var m: u64 = 0;
+    match a.nodes[e].e {
+        Return ret => { if ret.from.tok >= 0 { return 0; } for j in 0..ret.vals.n { let ct = if rts >= 0 && is_tuple(g, rts) && j < g.structs[g.types[rts].a].n { g.flds[g.structs[g.types[rts].a].first + j].ty } else { rt }; m = m | state_into_mask(g, a, src, han, params, mparams, body, hast::at(a, ret.vals, j), ct, false, depth + 1); } },
+        Block b => { for i in 0..b.stmts.n { m = m | cap_returns(g, a, src, han, params, mparams, body, hast::at(a, b.stmts, i), rt, rts, depth + 1); } if b.tail >= 0 { m = m | cap_returns(g, a, src, han, params, mparams, body, b.tail, rt, rts, depth + 1); } },
+        If ix => { m = m | cap_returns(g, a, src, han, params, mparams, body, ix.then_b, rt, rts, depth + 1) | cap_returns(g, a, src, han, params, mparams, body, ix.else_b, rt, rts, depth + 1); }, Match mm => { for i in 0..mm.arms.n { m = m | cap_returns(g, a, src, han, params, mparams, body, a.arms[hast::at(a, mm.arms, i)].body, rt, rts, depth + 1); } },
+        While w => { m = m | cap_returns(g, a, src, han, params, mparams, body, w.body, rt, rts, depth + 1); }, For fx => { m = m | cap_returns(g, a, src, han, params, mparams, body, fx.body, rt, rts, depth + 1); }, Loop lp => { m = m | cap_returns(g, a, src, han, params, mparams, body, lp.body, rt, rts, depth + 1); }, With w => { m = m | cap_returns(g, a, src, han, params, mparams, body, w.body, rt, rts, depth + 1); }, Guard gd => { m = m | cap_returns(g, a, src, han, params, mparams, body, gd.else_b, rt, rts, depth + 1); },
+        VarDecl vd => { for i in 0..vd.inits.n { m = m | cap_returns(g, a, src, han, params, mparams, body, hast::at(a, vd.inits, i), rt, rts, depth + 1); } }, Assign ag => { for i in 0..ag.rhs.n { m = m | cap_returns(g, a, src, han, params, mparams, body, hast::at(a, ag.rhs, i), rt, rts, depth + 1); } }, _ => {},
+    }
+    return m;
+}
+fn cap_breaks(g: Prog&, a: hast::Ast&, src: const u8[:], han: i64, params: hast::List, mparams: hast::List, body: i64, e: i64, rt: i64, as_view: bool, depth: i64, top: bool = true) -> u64 {
+    if e < 0 || depth > 12 { return 0; }
+    var m: u64 = 0;
+    match a.nodes[e].e {
+        Break br => { if br.val >= 0 { m = state_into_mask(g, a, src, han, params, mparams, body, br.val, rt, as_view, depth + 1); } }, Block b => { if b.keyword && !top { return 0; } for i in 0..b.stmts.n { m = m | cap_breaks(g, a, src, han, params, mparams, body, hast::at(a, b.stmts, i), rt, as_view, depth + 1, false); } if b.tail >= 0 { m = m | cap_breaks(g, a, src, han, params, mparams, body, b.tail, rt, as_view, depth + 1, false); } },
+        If ix => { m = m | cap_breaks(g, a, src, han, params, mparams, body, ix.then_b, rt, as_view, depth + 1, false) | cap_breaks(g, a, src, han, params, mparams, body, ix.else_b, rt, as_view, depth + 1, false); }, Match mm => { for i in 0..mm.arms.n { m = m | cap_breaks(g, a, src, han, params, mparams, body, a.arms[hast::at(a, mm.arms, i)].body, rt, as_view, depth + 1, false); } }, With w => { m = m | cap_breaks(g, a, src, han, params, mparams, body, w.body, rt, as_view, depth + 1, false); }, Guard gd => { m = m | cap_breaks(g, a, src, han, params, mparams, body, gd.else_b, rt, as_view, depth + 1, false); }, _ => {}, }
+    return m; }
+fn state_into_mask(g: Prog&, a: hast::Ast&, src: const u8[:], han: i64, params: hast::List, mparams: hast::List, body: i64, e: i64, rt: i64, as_view: bool, depth: i64) -> u64 {
+    if e < 0 || depth > 10 { return 0; }
+    let rts = if rt >= 0 { settle(g, rt) } else { -1 };
+    if !as_view && rts >= 0 && g.types[rts].k != TK.Ref && !holds_view(g, rts) { return 0; }
+    let want_v = as_view || (rts >= 0 && (g.types[rts].k == TK.Slice || g.types[rts].k == TK.Ref || g.types[rts].k == TK.Opt));
+    match a.nodes[e].e {
         Block b => {
-            x = b.tail;
-        },
-        _ => {}
-    }
-    if x < 0 {
-        return -1;
-    }
-    let pr = place_root(a, x);
-    // (an element or a view of elements, as `data[0]`; a field alone is
-    // not followed)
-    var q = x;
-    var elem = false;
-    while q >= 0 && q != pr {
-        match a.nodes[q].e {
-            Index i => {
-                elem = true;
-                q = i.obj;
-            },
-            Slice v => {
-                elem = true;
-                q = v.obj;
-            },
-            Dot d => {
-                q = d.obj;
-            },
-            _ => {
-                q = -1;
+            var m: u64 = if b.tail >= 0 { state_into_mask(g, a, src, han, params, mparams, body, b.tail, rt, as_view, depth + 1) } else { 0 };
+            if depth == 0 { m = m | cap_returns(g, a, src, han, params, mparams, body, e, rt, rts, depth + 1); }
+            if b.keyword { m = m | cap_breaks(g, a, src, han, params, mparams, body, e, rt, as_view, depth + 1, true); } return m; },
+        Loop lp => { return cap_breaks(g, a, src, han, params, mparams, body, lp.body, rt, as_view, depth + 1, false); },
+        If ix => { return state_into_mask(g, a, src, han, params, mparams, body, ix.then_b, rt, as_view, depth + 1) | state_into_mask(g, a, src, han, params, mparams, body, ix.else_b, rt, as_view, depth + 1); },
+        Match m => { var r: u64 = 0; for i in 0..m.arms.n { r = r | state_into_mask(g, a, src, han, params, mparams, body, a.arms[hast::at(a, m.arms, i)].body, rt, as_view, depth + 1); } return r; },
+        StructLit sl => { var r: u64 = 0; for i in 0..sl.inits.n { let fi0 = a.inits[hast::at(a, sl.inits, i)]; let ft = cap_sfield_ty(g, a, src, rt, sl.ty, fi0.name, i); if ft < 0 || g.types[settle(g, ft)].k == TK.Ref || holds_view(g, ft) { r = r | state_into_mask(g, a, src, han, params, mparams, body, fi0.val, ft, false, depth + 1); } } return r; },
+        ArrayLit al => { let et = if rts >= 0 && (g.types[rts].k == TK.Array || g.types[rts].k == TK.Arr || g.types[rts].k == TK.Slice) { g.types[rts].a } else { -1 }; if et >= 0 && g.types[settle(g, et)].k != TK.Ref && !holds_view(g, et) { return 0; } var r: u64 = 0; for i in 0..al.elems.n { r = r | state_into_mask(g, a, src, han, params, mparams, body, hast::at(a, al.elems, i), et, false, depth + 1); } if al.fill >= 0 { r = r | state_into_mask(g, a, src, han, params, mparams, body, al.fill, et, false, depth + 1); } return r; },
+        Call c => {
+            var r: u64 = 0;
+            match a.nodes[c.callee].e {
+                Dot d => { let w = name_text(a, src, d.name); if w == "bytes_of" || w == "pop" || w == "push" { return state_into_mask(g, a, src, han, params, mparams, body, d.obj, -1, true, depth + 1); } return 0; },
+                Ident cid => {
+                    for k in 0..g.fns.len { if g.fns[k].outer < 0 && g.fns[k].name >= 0 && same_name(a, src, g.fns[k].name, cid.name.tok) { if g.fns[k].generic { if g.fns[k].decl >= 0 && fn_decl_of(a, g.fns[k].decl).params.n == c.args.n { let bits = ret_from(g, a, src, k); for i in 0..c.args.n { if bits == RF_ALL || (i < 62 && ((bits >> i) & 1) != 0) { r = r | state_into_mask(g, a, src, han, params, mparams, body, hast::at(a, c.args, i), -1, true, depth + 1); } } } continue; } if g.fns[k].n != c.args.n { continue; } let fr = g.fns[k].ret; if fr >= 0 && g.types[settle(g, fr)].k != TK.Ref && !holds_view(g, fr) { continue; } let bits = ret_from(g, a, src, k); for i in 0..c.args.n { if bits == RF_ALL || (i < 62 && ((bits >> i) & 1) != 0) { let pt = g.pinfo[g.fns[k].first + i].ty; if pt >= 0 && (g.types[settle(g, pt)].k == TK.Ref || holds_view(g, pt)) { r = r | state_into_mask(g, a, src, han, params, mparams, body, hast::at(a, c.args, i), pt, g.types[settle(g, pt)].k == TK.Ref, depth + 1); } } } } }
+                    if body >= 0 { for nd in 0..a.nodes.len { if a.nodes[nd].pos >= a.nodes[body].pos && a.nodes[nd].end <= a.nodes[body].end { match a.nodes[nd].e { DeclStmt ld => { match a.decls[ld.decl].d { Fn nf => { if nf.f.name.tok >= 0 && same_name(a, src, nf.f.name.tok, cid.name.tok) { r = r | state_into_mask(g, a, src, han, params, nf.f.params, nf.f.body, nf.f.body, rt, as_view, depth + 1); } }, _ => {} } }, _ => {} } } } }
+                    return r;
+                },
+                _ => {},
             }
+            return 0;
+        },
+        Excl ex => { return state_into_mask(g, a, src, han, params, mparams, body, ex.expr, rt, as_view, depth + 1); }, With w => { return state_into_mask(g, a, src, han, params, mparams, body, w.body, rt, as_view, depth + 1); },
+        Ident id => {
+            if id.name.parts != 1 || is_for_bound(a, src, body, a.nodes[e].pos, id.name.tok) { return 0; }
+            for i in 0..mparams.n { if same_name(a, src, a.params[hast::at(a, mparams, i)].name, id.name.tok) { return 0; } }
+            var def_nd = -1; var def_init = -1;
+            if body >= 0 { for nd in 0..a.nodes.len { if in_scope_vd(a, body, nd, a.nodes[e].pos) { match a.nodes[nd].e { VarDecl vd => { for ni in 0..vd.names.n { if same_name(a, src, hast::at(a, vd.names, ni), id.name.tok) && (def_nd < 0 || a.nodes[nd].pos > a.nodes[def_nd].pos) { def_nd = nd; def_init = if ni < vd.inits.n { hast::at(a, vd.inits, ni) } else if vd.inits.n == 1 { hast::at(a, vd.inits, 0) } else { -1 }; } } }, _ => {} } } } }
+            if def_nd >= 0 {
+                var r: u64 = if def_init >= 0 { state_into_mask(g, a, src, han, params, mparams, body, def_init, rt, as_view, depth + 1) } else { 0 };
+                for nd in 0..a.nodes.len { if assign_targets(a, src, body, def_nd, a.nodes[e].pos, nd, id.name.tok) { match a.nodes[nd].e { Assign ag => { if ag.lhs.n == 1 && ag.rhs.n == 1 { let l0 = hast::at(a, ag.lhs, 0); var lx = l0; while lx >= 0 { match a.nodes[lx].e { Dot d => { lx = d.obj; }, _ => { break; } } } match a.nodes[lx].e { Ident lid => { if same_name(a, src, lid.name.tok, id.name.tok) { r = r | state_into_mask(g, a, src, han, params, mparams, body, hast::at(a, ag.rhs, 0), if lx == l0 { rt } else { -1 }, if lx == l0 { as_view } else { false }, depth + 1); } }, _ => {} } } }, _ => {} } } }
+                return r;
+            }
+            if want_v { let p = state_index(a, src, params, e); if p >= 0 && p < 64 && own_state_path(g, a, src, han, e, p) { return (1 as u64) << p; } }
+            return 0;
+        },
+        _ => {},
+    }
+    var q = e; var elem = as_view || (rts >= 0 && g.types[rts].k == TK.Slice); var base = -1;
+    while q >= 0 {
+        match a.nodes[q].e {
+            Ident id => {
+                if !want_v || id.name.parts != 1 || is_for_bound(a, src, body, a.nodes[q].pos, id.name.tok) { return 0; }
+                for i in 0..mparams.n { if same_name(a, src, a.params[hast::at(a, mparams, i)].name, id.name.tok) { return 0; } }
+                if body >= 0 {
+                    var def_nd = -1; var def_init = -1;
+                    for nd in 0..a.nodes.len { if in_scope_vd(a, body, nd, a.nodes[q].pos) { match a.nodes[nd].e { VarDecl vd => { for ni in 0..vd.names.n { if same_name(a, src, hast::at(a, vd.names, ni), id.name.tok) && (def_nd < 0 || a.nodes[nd].pos > a.nodes[def_nd].pos) { def_nd = nd; def_init = if ni < vd.inits.n { hast::at(a, vd.inits, ni) } else if vd.inits.n == 1 { hast::at(a, vd.inits, 0) } else { -1 }; } } }, _ => {} } } }
+                    if def_nd >= 0 {
+                        var r: u64 = if def_init >= 0 { state_into_mask(g, a, src, han, params, mparams, body, def_init, -1, true, depth + 1) } else { 0 };
+                        for nd in 0..a.nodes.len { if assign_targets(a, src, body, def_nd, a.nodes[q].pos, nd, id.name.tok) { match a.nodes[nd].e { Assign ag => { if ag.lhs.n == 1 && ag.rhs.n == 1 { let l0 = hast::at(a, ag.lhs, 0); var lx = l0; while lx >= 0 { match a.nodes[lx].e { Dot d => { lx = d.obj; }, _ => { break; } } } match a.nodes[lx].e { Ident lid => { if same_name(a, src, lid.name.tok, id.name.tok) { r = r | state_into_mask(g, a, src, han, params, mparams, body, hast::at(a, ag.rhs, 0), -1, lx == l0, depth + 1); } }, _ => {} } } }, _ => {} } } }
+                        return r;
+                    }
+                }
+                if !elem { return 0; } let p = state_index(a, src, params, q);
+                return if p >= 0 && p < 64 && (base < 0 || own_state_path(g, a, src, han, base, p)) { (1 as u64) << p } else { 0 };
+            },
+            Index i => { if want_v { elem = true; } if base < 0 { base = i.obj; } q = i.obj; },
+            Slice v => { elem = true; if base < 0 { base = v.obj; } q = v.obj; },
+            Dot d => { let w = name_text(a, src, d.name); if w == "len" || w == "cap" { return 0; } q = d.obj; },
+            Excl ex => { q = ex.expr; },
+            _ => { return if elem { state_into_mask(g, a, src, han, params, mparams, body, q, -1, true, depth + 1) } else { 0 }; }
         }
     }
-    if !elem || q < 0 {
-        return -1;
-    }
-    return state_index(a, src, params, pr);
+    return 0;
+}
+
+fn state_into(a: hast::Ast&, src: const u8[:], params: hast::List, body: i64) -> i64 {
+    if body < 0 { return -1; }
+    var x = body; match a.nodes[body].e { Block b => { x = b.tail; }, _ => {} }
+    var q = x; var elem = false;
+    while q >= 0 { match a.nodes[q].e { Ident _ => { return if elem { state_index(a, src, params, q) } else { -1 }; }, Index i => { elem = true; q = i.obj; }, Slice v => { elem = true; q = v.obj; }, Dot d => { q = d.obj; }, Excl ex => { q = ex.expr; }, _ => { return -1; } } }
+    return -1;
 }
 
 // The state member m's result refers into: the one it returns whole, or
 // the one a part of which it returns.
-fn state_of(m: MemInfo) -> i64 {
-    return if m.sret >= 0 {
-        m.sret
-    } else {
-        m.sin
-    };
-}
+fn state_of(m: MemInfo) -> i64 { return if m.sret >= 0 { m.sret } else { m.sin }; }
 
 // The state parameters the body in [lo, hi) shrinks: a pop, pop_n, clear
 // or downward resize of one, or a whole assignment (§5.1).
@@ -205,32 +257,14 @@ fn state_shrunk(a: hast::Ast&, src: const u8[:], params: hast::List, lo: i64, hi
     var m: u64 = 0;
     for k in 0..a.nodes.len {
         let n = a.nodes[k];
-        if n.pos < lo || n.end > hi {
-            continue;
-        }
+        if n.pos < lo || n.end > hi { continue; }
         var x = -1;
         match n.e {
-            Call c => {
-                match a.nodes[c.callee].e {
-                    Dot d => {
-                        let w = name_text(a, src, d.name);
-                        if w == "clear" || w == "pop" || w == "pop_n" || (w == "resize" && c.args.n == 1) {
-                            x = d.obj;
-                        }
-                    },
-                    _ => {},
-                }
-            },
-            Assign s => {
-                if s.op == htok::Kind.Assign && s.lhs.n == 1 {
-                    x = hast::at(a, s.lhs, 0);
-                }
-            },
+            Call c => { match a.nodes[c.callee].e { Dot d => { let w = name_text(a, src, d.name); if w == "clear" || w == "pop" || w == "pop_n" || (w == "resize" && c.args.n == 1) { x = d.obj; } }, _ => {} } },
+            Assign s => { if s.op == htok::Kind.Assign && s.lhs.n == 1 { x = hast::at(a, s.lhs, 0); } },
             _ => {},
         }
-        if x < 0 {
-            continue;
-        }
+        if x < 0 { continue; }
         // (a field or element of a state: that state, §5.1)
         let pr = place_root(a, x);
         let i = state_index(a, src, params, if pr >= 0 {
@@ -251,26 +285,14 @@ fn state_shrunk(a: hast::Ast&, src: const u8[:], params: hast::List, lo: i64, hi
 fn perform_store(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64, callee: i64, at: i64) {
     match a.nodes[callee].e {
         Ident q => {
-            if q.name.parts != 2 {
-                return;
-            }
-            let cap = find_cap(g, a, src, q.name.tok);
-            if cap < 2 {
-                return;
-            }
-            let ic = inst_of_cap(g, cap);
-            if ic < 0 {
-                return;
-            }
+            if q.name.parts != 2 { return; }
+            let cap = find_cap(g, a, src, q.name.tok); if cap < 2 { return; }
+            let ic = inst_of_cap(g, cap); if ic < 0 { return; }
             let inst = g.types[ic].a;
-            let m = find_member(g, a, src, cap, q.name.tok + 2);
-            if m < 0 {
-                return;
-            }
-            let r = state_of(g.mems[g.insts[inst].mfirst + (m - g.caps[cap].first)]);
-            if r >= 0 {
-                add_store_at(g, a, src, k, state_root(g, a, inst, r), at);
-            }
+            let m = find_member(g, a, src, cap, q.name.tok + 2); if m < 0 { return; }
+            let mi = g.mems[g.insts[inst].mfirst + (m - g.caps[cap].first)];
+            if mi.sret >= 0 { add_store_at(g, a, src, k, state_root(g, a, inst, mi.sret), at); }
+            else if mi.sinm != 0 { for p in 0..64 { if ((mi.sinm >> p) & 1) != 0 { add_store_at(g, a, src, k, state_root(g, a, inst, p), at); } } }
         },
         _ => {},
     }
@@ -417,63 +439,68 @@ fn perform_shrinks(g: Prog&, a: hast::Ast&, e: i64) {
 // functions it calls or the format overloads its interpolated literals
 // run (a few levels), of the instances in scope.
 fn fn_states(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, depth: i64, out: i64[>..]&) {
-    if f < 0 || depth > 2 || g.fns[f].decl < 0 || g.fns[f].outer >= 0 {
-        return;
+    if f < 0 || depth > 2 || g.fns[f].decl < 0 || g.fns[f].outer >= 0 { return; }
+    // A call is an excl use of whatever its callee's row takes exclusively (§3.7).
+    match a.decls[g.fns[f].decl].d {
+        Fn fd => {
+            for i in 0..fd.f.rows.n {
+                let it = a.rows[hast::at(a, fd.f.rows, i)];
+                if !it.is_excl || it.name.parts != 1 { continue; }
+                let ti = targ_inst(g, a, src, f, it.name.tok, it.pos);
+                let cap = if ti >= 0 { g.insts[ti].cap } else { find_cap(g, a, src, it.name.tok) };
+                if cap < 2 { continue; }
+                let given = ti >= 0 && g.insts[ti].mfirst != g.caps[cap].first;
+                let ic = if given { -1 } else { inst_of_cap(g, cap) };
+                if !given && ic < 0 { continue; }
+                let inst = if given { ti } else { g.types[ic].a };
+                let sm = excl_mask(g, a, src, inst, it.members);
+                for p in 0..64 { if (sm >> p) & 1 == 1 { out.push(inst); out.push(p); } }
+            }
+        },
+        _ => {},
     }
     let lo = a.decls[g.fns[f].decl].pos;
     let hi = a.decls[g.fns[f].decl].end;
-    for k in 0..a.nodes.len {
+    let nlo = if g.fns[f].nhi >= 0 { g.fns[f].nlo } else { 0 };
+    let nhi = if g.fns[f].nhi >= 0 { g.fns[f].nhi } else { a.nodes.len };
+    for k in nlo..nhi {
         let n = a.nodes[k];
         if n.pos < lo || n.end > hi {
             continue;
         }
         match n.e {
             Call c => {
+                if g.nres[k] == R_FN && g.naux[k] >= 0 && g.naux[k] != f {
+                    fn_states(g, a, src, g.naux[k], depth + 1, out);
+                    continue;
+                }
                 match a.nodes[c.callee].e {
                     Ident q => {
                         if q.name.parts == 2 {
                             // (`B::m()` for f's capability parameter B: the
                             // instance its call gives B, §3.1, §3.7)
                             let ti = targ_inst(g, a, src, f, q.name.tok, n.pos);
-                            let cap = if ti >= 0 {
-                                g.insts[ti].cap
-                            } else {
-                                find_cap(g, a, src, q.name.tok)
-                            };
-                            if cap < 2 {
-                                continue;
-                            }
+                            let cap = if ti >= 0 { g.insts[ti].cap } else { find_cap(g, a, src, q.name.tok) };
+                            if cap < 2 { continue; }
                             // (the capability's own instance: the one
                             // installed in scope at the call answers it)
                             let given = ti >= 0 && g.insts[ti].mfirst != g.caps[cap].first;
-                            let ic = if given {
-                                -1
-                            } else {
-                                inst_of_cap(g, cap)
-                            };
-                            if !given && ic < 0 {
-                                continue;
-                            }
-                            let inst = if given {
-                                ti
-                            } else {
-                                g.types[ic].a
-                            };
+                            let ic = if given { -1 } else { inst_of_cap(g, cap) };
+                            if !given && ic < 0 { continue; }
+                            let inst = if given { ti } else { g.types[ic].a };
                             let m = find_member(g, a, src, cap, q.name.tok + 2);
-                            if m < 0 {
-                                continue;
-                            }
+                            if m < 0 { continue; }
                             let sm = g.mems[g.insts[inst].mfirst + (m - g.caps[cap].first)].sshr;
-                            for p in 0..64 {
-                                if (sm >> p) & 1 == 1 {
-                                    out.push(inst);
-                                    out.push(p);
-                                }
-                            }
+                            for p in 0..64 { if (sm >> p) & 1 == 1 { out.push(inst); out.push(p); } }
                         } else if q.name.parts == 1 {
-                            for u in 0..g.fns.len {
-                                if g.fns[u].outer < 0 && g.fns[u].tmpl < 0 && u != f && name_text(a, src, g.fns[u].name) == name_text(a, src, q.name.tok) {
-                                    fn_states(g, a, src, u, depth + 1, out);
+                            if g.nres[k] == R_FN && g.naux[k] >= 0 && g.naux[k] != f {
+                                fn_states(g, a, src, g.naux[k], depth + 1, out);
+                            } else {
+                                for u in 0..g.fns.len {
+                                    if g.fns[u].outer < 0 && g.fns[u].tmpl < 0 && u != f && name_text(a, src, g.fns[u].name) == name_text(a, src, q.name.tok) {
+                                        if c.tyargs.n > 0 { fn_call_states(g, a, src, f, u, c.tyargs, n.pos, depth + 1, out); }
+                                        else { fn_states(g, a, src, u, depth + 1, out); }
+                                    }
                                 }
                             }
                         }

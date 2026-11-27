@@ -233,11 +233,16 @@ fn bytes_of(g: hchk::Prog&, st: St&, t: i64) -> Out {
 }
 
 // Appends st.text[first..ttop] to the u8 array whose handle is at place p
-// (format, §3.7).
-fn append_text(g: hchk::Prog&, st: St&, p: Out, first: i64) -> Out {
+// (format, §3.7; Check::capacity for limited arrays, §9.3).
+fn append_text(g: hchk::Prog&, st: St&, p: Out, first: i64, pos: i64) -> Out {
     var h = cell(st, p.s, p.o);
     if h.t < 0 || !valid(st, h.s, h.b) { return stuck(); }
     let n = st.ttop - first;
+    let ht = hchk::settle(g, h.t);
+    if g.types[ht].k == hchk::TK.Arr && g.types[ht].b == hchk::A_LIMITED {
+        let cap = capacity(g, st, ht, h);
+        if h.n + n > cap { return check_with(st, hval::CK_CAPACITY, pos, h.n + n, cap, 0); }
+    }
     agrow(st, h.s, h.n + n);
     for i in 0..n { put(st, h.s, h.n + i, scalar(g.t_u8, st.text[first + i] as u64)); }
     h.n = (h.n + n) as i32;
@@ -259,31 +264,58 @@ fn copy_returned(g: hchk::Prog&, st: St&, v: i64, t: i64) -> bool {
 }
 
 fn copy_arrays(g: hchk::Prog&, st: St&, t: i64, at: i64, limited: bool) -> bool {
+    return copy_arrays_in(g, st, t, -1, at, limited, 0);
+}
+
+fn copy_arrays_in(g: hchk::Prog&, st: St&, t: i64, ds: i64, at: i64, limited: bool, depth: i64) -> bool {
+    if depth > 64 { return true; }
     let u = g.types[t];
     match u.k {
         Arr => {
             if limited && !hchk::fixed_limited(g, t) { return true; }
-            let c = st.vs[at];
+            let c = if ds == -1 { st.vs[at] } else { cell(st, ds, at) };
             if !valid(st, c.s, c.b) { return false; }
             let es = hchk::size(g, u.a);
             // (a limited array's copy has its capacity, part of its value, §3.3)
             let room = if u.b == hchk::A_LIMITED { capacity(g, st, t, c) * es } else { c.n * es };
             let s = aalloc(st, if room > c.n * es { room } else if c.n * es > 0 { c.n * es } else { es });
             for i in 0..c.n * es { put(st, s, i, cell(st, c.s, c.o + i)); }
-            st.vs[at] = handle(t, st, s, c.n);
+            for i in 0..c.n { if !copy_arrays_in(g, st, u.a, s, i * es, limited, depth + 1) { return false; } }
+            let h = handle(t, st, s, c.n);
+            if ds == -1 { st.vs[at] = h; } else { put(st, ds, at, h); adopt(st, ds, h); }
             return true;
         },
         Array => {
-            if !limited { return true; }
             let es = hchk::size(g, u.a);
-            for i in 0..u.b { if !copy_arrays(g, st, u.a, at + i * es, limited) { return false; } }
+            for i in 0..u.b { if !copy_arrays_in(g, st, u.a, ds, at + i * es, limited, depth + 1) { return false; } }
             return true;
         },
         Struct => {
             let si = g.structs[u.a];
             for i in 0..si.n {
                 let f = g.flds[si.first + i];
-                if !copy_arrays(g, st, f.ty, at + f.offset, limited) { return false; }
+                if !copy_arrays_in(g, st, f.ty, ds, at + f.offset, limited, depth + 1) { return false; }
+            }
+            return true;
+        },
+        Enum => {
+            let tag = (if ds == -1 { st.vs[at] } else { cell(st, ds, at) }).b as! i64;
+            let e = g.enums[u.a];
+            if tag < 0 || tag >= e.n { return true; }
+            let vi = g.vars[e.first + tag];
+            for i in 0..vi.fn_ {
+                let f = g.flds[vi.ffirst + i];
+                if !copy_arrays_in(g, st, f.ty, ds, at + 1 + f.offset, limited, depth + 1) { return false; }
+            }
+            return true;
+        },
+        Variant => {
+            let e = g.enums[u.a];
+            if u.b < 0 || u.b >= e.n { return true; }
+            let vi = g.vars[e.first + u.b];
+            for i in 0..vi.fn_ {
+                let f = g.flds[vi.ffirst + i];
+                if !copy_arrays_in(g, st, f.ty, ds, at + 1 + f.offset, limited, depth + 1) { return false; }
             }
             return true;
         },
@@ -388,12 +420,51 @@ fn replicate(g: hchk::Prog&, st: St&, t: i64, k: i64) -> bool {
     return true;
 }
 
+fn mark_break_slices_node(g: hchk::Prog&, a: hast::Ast&, e: i64, pt: i64) {
+    if e < 0 { return; }
+    match a.nodes[e].e {
+        Break br => { mark_slice_tails(g, a, br.val, pt); mark_break_slices_node(g, a, br.val, pt); },
+        Block b => { if !b.keyword { for i in 0..b.stmts.n { mark_break_slices_node(g, a, hast::at(a, b.stmts, i), pt); } if b.tail >= 0 { mark_break_slices_node(g, a, b.tail, pt); } } },
+        If x => { mark_break_slices_node(g, a, x.cond, pt); mark_break_slices_node(g, a, x.then_b, pt); mark_break_slices_node(g, a, x.else_b, pt); },
+        While w => { mark_break_slices_node(g, a, w.cond, pt); },
+        For f => { mark_break_slices_node(g, a, f.iter, pt); },
+        Guard x => { mark_break_slices_node(g, a, x.cond, pt); mark_break_slices_node(g, a, x.else_b, pt); },
+        Match m => { mark_break_slices_node(g, a, m.scrutinee, pt); for i in 0..m.arms.n { mark_break_slices_node(g, a, a.arms[hast::at(a, m.arms, i)].body, pt); } },
+        With w => { for i in 0..w.args.n { mark_break_slices_node(g, a, hast::at(a, w.args, i), pt); } mark_break_slices_node(g, a, w.body, pt); },
+        VarDecl v => { for i in 0..v.inits.n { mark_break_slices_node(g, a, hast::at(a, v.inits, i), pt); } },
+        Assign s => { for i in 0..s.lhs.n { mark_break_slices_node(g, a, hast::at(a, s.lhs, i), pt); } for i in 0..s.rhs.n { mark_break_slices_node(g, a, hast::at(a, s.rhs, i), pt); } },
+        IncDec i => { mark_break_slices_node(g, a, i.lhs, pt); },
+        Call c => { mark_break_slices_node(g, a, c.callee, pt); for i in 0..c.args.n { mark_break_slices_node(g, a, hast::at(a, c.args, i), pt); } },
+        Binary b => { mark_break_slices_node(g, a, b.lhs, pt); mark_break_slices_node(g, a, b.rhs, pt); },
+        Unary u => { mark_break_slices_node(g, a, u.expr, pt); },
+        Excl u => { mark_break_slices_node(g, a, u.expr, pt); },
+        As x => { mark_break_slices_node(g, a, x.expr, pt); },
+        Dot d => { mark_break_slices_node(g, a, d.obj, pt); },
+        Index x => { mark_break_slices_node(g, a, x.obj, pt); mark_break_slices_node(g, a, x.idx, pt); },
+        Slice s => { mark_break_slices_node(g, a, s.obj, pt); mark_break_slices_node(g, a, s.lo, pt); mark_break_slices_node(g, a, s.hi, pt); },
+        Range r => { mark_break_slices_node(g, a, r.lo, pt); mark_break_slices_node(g, a, r.hi, pt); },
+        FStr f => { for i in 0..f.parts.n { mark_break_slices_node(g, a, hast::at(a, f.parts, i), pt); } },
+        ArrayLit l => { for i in 0..l.elems.n { mark_break_slices_node(g, a, hast::at(a, l.elems, i), pt); } mark_break_slices_node(g, a, l.fill, pt); mark_break_slices_node(g, a, l.count, pt); mark_break_slices_node(g, a, l.cap, pt); },
+        StructLit s => { for i in 0..s.inits.n { mark_break_slices_node(g, a, a.inits[hast::at(a, s.inits, i)].val, pt); } },
+        Return r => { for i in 0..r.vals.n { mark_break_slices_node(g, a, hast::at(a, r.vals, i), pt); } },
+        ProofBy p => { mark_break_slices_node(g, a, p.expr, pt); },
+        _ => {},
+    }
+}
+
 fn mark_slice_tails(g: hchk::Prog&, a: hast::Ast&, e: i64, pt: i64) {
     if e < 0 { return; }
     match a.nodes[e].e {
         If x => { mark_slice_tails(g, a, x.then_b, pt); mark_slice_tails(g, a, x.else_b, pt); return; },
         Match m => { for i in 0..m.arms.n { mark_slice_tails(g, a, a.arms[hast::at(a, m.arms, i)].body, pt); } return; },
-        Block b => { if !b.keyword && b.tail >= 0 { mark_slice_tails(g, a, b.tail, pt); } return; },
+        Block b => {
+            for i in 0..b.stmts.n { match a.nodes[hast::at(a, b.stmts, i)].e { Guard gr => { mark_slice_tails(g, a, gr.else_b, pt); }, _ => {} } }
+            if b.tail >= 0 { mark_slice_tails(g, a, b.tail, pt); }
+            if b.keyword { for i in 0..b.stmts.n { mark_break_slices_node(g, a, hast::at(a, b.stmts, i), pt); } if b.tail >= 0 { mark_break_slices_node(g, a, b.tail, pt); } }
+            return;
+        },
+        Loop l => { mark_break_slices_node(g, a, l.body, pt); return; },
+        With w => { mark_slice_tails(g, a, w.body, pt); return; },
         _ => {},
     }
     let t = g.nty[e];
@@ -404,6 +475,15 @@ fn mark_slice_tails(g: hchk::Prog&, a: hast::Ast&, e: i64, pt: i64) {
 
 // x's value for a destination of type t: a slice views the array a place
 // names where it is (§3.10), as an argument's does; else x's value.
+fn f32_on(g: hchk::Prog&, st: St&, e: i64) -> bool {
+    return st.f32_adapt && e >= 0 && e < g.nfadapt.len && g.nfadapt[e];
+}
+
+fn f32_bits(g: hchk::Prog&, c: Cell) -> u64 {
+    if c.t == g.t_f64 as i32 { let v, ck = hval::cast(hval::V { t: hval::T_F64, b: c.b }, hval::T_F32, false); return v.b; }
+    return c.b;
+}
+
 fn eval_to(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, x: i64, t: i64) -> Out {
     // (A block of a lone value is that value, §6.4: a function's body.)
     var y = x;
@@ -412,11 +492,20 @@ fn eval_to(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, x: i64, t: 
         more = false;
         match a.nodes[y].e { Block b => { if !b.keyword && b.stmts.n == 0 && b.tail >= 0 { y = b.tail; more = true; } }, _ => {} }
     }
+    let sv = st.f32_adapt;
+    st.f32_adapt = t == g.t_f32 && x >= 0 && x < g.nfadapt.len && g.nfadapt[x];
+    if st.f32_adapt {
+        let o = eval(g, a, src, st, x);
+        st.f32_adapt = sv;
+        return o;
+    }
     if t >= 0 && g.types[t].k == hchk::TK.Slice {
-        if hchk::is_place(g, a, y) { return eval_arg(g, a, src, st, y, t); }
+        if hchk::is_place(g, a, y) { let o = eval_arg(g, a, src, st, y, t); st.f32_adapt = sv; return o; }
         mark_slice_tails(g, a, y, t);
     }
-    return eval(g, a, src, st, x);
+    let o = eval(g, a, src, st, x);
+    st.f32_adapt = sv;
+    return o;
 }
 
 // The value of static type `from` on top of the value stack, converted for
@@ -438,6 +527,7 @@ fn convert(g: hchk::Prog&, st: St&, from: i64, to: i64) -> bool {
     if g.types[to].k == hchk::TK.Slice && f.k == hchk::TK.Arr { st.vs[st.sp - 1].t = to as i32; return true; }
     if !hchk::is_arr(g, to) { return true; }
     if f.k == hchk::TK.Arr {
+        if f.a != g.types[to].a { return convert_elems(g, st, from, to); }
         // A moved array keeps its storage under its new type.
         st.vs[st.sp - 1].t = to as i32;
         let c = st.vs[st.sp - 1];
@@ -514,9 +604,22 @@ fn tuple_decays(g: hchk::Prog&, x: i64, y: i64) -> bool {
 // of another element type (a value returned to a generic target, §7.9).
 fn convert_elems(g: hchk::Prog&, st: St&, from: i64, to: i64) -> bool {
     let f = g.types[from];
-    let n = f.b;
     let ea = hchk::size(g, f.a);
     let eb = hchk::size(g, g.types[to].a);
+    if f.k == hchk::TK.Arr {
+        let c = pop(st);
+        if !valid(st, c.s, c.b) { return false; }
+        let n = c.n;
+        let s = aalloc(st, if n * eb > 0 { n * eb } else { eb });
+        for i in 0..n {
+            for j in 0..ea { push(st, cell(st, c.s, c.o + i * ea + j)); }
+            if !convert(g, st, f.a, g.types[to].a) { return false; }
+            store(st, s, i * eb, eb);
+        }
+        push(st, handle(to, st, s, n));
+        return true;
+    }
+    let n = f.b;
     let base = st.sp - n * ea;
     let s = aalloc(st, if n * eb > 0 { n * eb } else { eb });
     for i in 0..n {

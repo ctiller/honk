@@ -1,21 +1,17 @@
-# A captured value does not hide a function passed by name
+# honki resolves a positional function argument past a captured value
 
-`docs/design/language/07.5-nested-functions.md` lets a nested function read
-the enclosing function's variables, and
-`docs/design/language/11.1-modules-and-globals.md` resolves a name to its
-innermost declaration, whatever its kind; passing a value to a
-function-value parameter is an error
-(`docs/design/language/07.6-static-function-values.md`).
+In `honki/check/funval.honk`, `fn_binding` handles extra positional
+arguments for `{F}` function-value parameters
+(`fn call2<{F}>(x: i64) -> i64 { F() + x }; call2(0, answer)`). It checks
+only `lookup` in the current function's locals and does not check captured
+value bindings from enclosing functions.
 
-With `fn answer() -> i64 { 19 }` and `fn call<{F}>() -> i64 { F() }`,
-`fn outer() -> i64 { let answer = 5; fn inner() -> i64 { call<answer>() }
-inner() + answer }` prints 24 from `outer()`: `inner` binds the global
-function, not `outer`'s value. The ordinary argument form,
-`call2(0, answer)` with `fn call2<{F}>(x: i64) -> i64 { F() }`, does the
-same (24). main's honki and today's branch agree. `honki/check/funval.honk`
-judges a hiding value by `lookup` (`shadowing_value`, `fn_binding`), which
-sees the scopes of the function being checked, not the values a nested
-function captures (`upvalue_find`).
+Inside a nested function whose enclosing function declares
+`let answer = 5;`, `call2(0, answer)` resolves to top-level `fn answer()`
+in `honki`, whereas `honk0` and `honkc` reject it with `too many arguments`
+because `answer` is shadowed by a value binding. (The explicit `<answer>`
+form is rejected by `shadowing_value` / `captured_shadow`.)
 
-Fix: count a captured variable of the name as hiding the function, in
-both forms. A reject case with each form is needed first.
+Fix: check `captured_shadow` in `fn_binding` as well (or align the
+diagnostic with `honk0`/`honkc` and add a reject case for the positional
+form).

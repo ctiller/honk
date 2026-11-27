@@ -104,6 +104,7 @@ fn rtb_push(g: Prog&, k: i64, x: i64) {
 // f is checked: a result inferred (§7.1), or of several values, gives
 // what its returns were not traced for.
 fn rs_done(g: Prog&, f: i64) {
+    if failed(g) { return; }
     let rt = g.fns[f].ret;
     if rt >= 0 && holds_view(g, rt) && (g.fns[f].infer != 0 || is_tuple(g, rt)) { rs_add(g, f, RS_WILD, 0); }
     rs_mark(g, f, 2);
@@ -145,6 +146,68 @@ fn rs_note(g: Prog&, f: i64, src: i64) {
 // found it, and in a round checking every body after those, one not
 // checked yet that they did not skip (Prog.rs_part), read as they found
 // it.
+fn unseen_reads(g: Prog&) -> i64 {
+    var n = 0;
+    var i = 0;
+    while i + 1 < g.rs_reads.len { if g.rs_reads[i + 1] == 2 { n++; } i += 2; }
+    return n;
+}
+
+fn last_unseen_read(g: Prog&) -> i64 {
+    var i = g.rs_reads.len - 2;
+    while i >= 0 { if g.rs_reads[i + 1] == 2 { return g.rs_reads[i]; } i -= 2; }
+    return -1;
+}
+
+fn defer_unseen(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    let uk = unseen_call_key(g, a, e, 0);
+    if uk >= 0 { if !key_skipped(g, uk) { g.rs_dirty = true; } return true; }
+    return false;
+}
+
+fn unseen_call_key(g: Prog&, a: hast::Ast&, e: i64, depth: i64) -> i64 {
+    if e < 0 || depth > 8 { return -1; }
+    match a.nodes[e].e {
+        Call c => {
+            if !g.nref[e] && !holds_view(g, g.nty[e]) { return -1; }
+            let cf = summarized_callee(g, e);
+            if cf >= 0 && (g.nref[e] || holds_view(g, g.fns[cf].ret)) { let k = rs_key(g, cf); if rs_state(g, k) != 2 && head_of(g.rs_ihd, k) < 0 { return k; } }
+            let kc = unseen_call_key(g, a, c.callee, depth + 1); if kc >= 0 { return kc; }
+            for i in 0..c.args.n { let ka = unseen_call_key(g, a, hast::at(a, c.args, i), depth + 1); if ka >= 0 { return ka; } }
+        },
+        StructLit s => { for i in 0..s.inits.n { let v = a.inits[hast::at(a, s.inits, i)].val; if v >= 0 && (g.nref[v] || holds_view(g, g.nty[v])) { let k1 = unseen_call_key(g, a, v, depth + 1); if k1 >= 0 { return k1; } } } },
+        ArrayLit l => {
+            if l.fill >= 0 && (g.nref[l.fill] || holds_view(g, g.nty[l.fill])) { let k1 = unseen_call_key(g, a, l.fill, depth + 1); if k1 >= 0 { return k1; } }
+            for i in 0..l.elems.n { let v = hast::at(a, l.elems, i); if g.nref[v] || holds_view(g, g.nty[v]) { let k1 = unseen_call_key(g, a, v, depth + 1); if k1 >= 0 { return k1; } } }
+        },
+        Unary u => { return unseen_call_key(g, a, u.expr, depth + 1); },
+        Slice s => { return unseen_call_key(g, a, s.obj, depth + 1); },
+        Dot d => { return unseen_call_key(g, a, d.obj, depth + 1); },
+        Index x => { return unseen_call_key(g, a, x.obj, depth + 1); },
+        Block b => { if b.tail >= 0 { return unseen_call_key(g, a, b.tail, depth + 1); } },
+        If ix => { let k1 = unseen_call_key(g, a, ix.then_b, depth + 1); if k1 >= 0 { return k1; } return unseen_call_key(g, a, ix.else_b, depth + 1); },
+        Match m => { for i in 0..m.arms.n { let k1 = unseen_call_key(g, a, a.arms[hast::at(a, m.arms, i)].body, depth + 1); if k1 >= 0 { return k1; } } },
+        With w => { return unseen_call_key(g, a, w.body, depth + 1); },
+        Excl x => { return unseen_call_key(g, a, x.expr, depth + 1); },
+        ProofBy p => { return unseen_call_key(g, a, p.expr, depth + 1); },
+        Ident _ => {
+            if g.nres[e] == R_LOCAL {
+                let k = scope_of(g, e);
+                if k >= 0 {
+                    let ur = g.scopes[k].unseen_rs;
+                    if ur >= 0 && rs_state(g, ur) != 2 && head_of(g.rs_ihd, ur) < 0 { return ur; }
+                    if !g.scopes[k].mutable {
+                        let ini = if g.scopes[k].init >= 0 { g.scopes[k].init } else { g.scopes[k].rinit };
+                        if ini >= 0 { return unseen_call_key(g, a, ini, depth + 1); }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
 fn rs_settled(g: Prog&) -> bool {
     if g.rs_dirty { return false; }
     var i = 0;
@@ -198,9 +261,11 @@ fn rs_carry(g: Prog&, out: i64[>..]&, made: bool) {
     for f in 0..nf {
         var q = head_of(g.rs_ihd, f);
         while q >= 0 { out.push(f); out.push(g.rs_in[q]); out.push(g.rs_in[q + 1]); q = g.rs_in[q + 2]; }
-        q = head_of(g.rs_hd, f);
-        while q >= 0 { if !in_list(g.rs_in, head_of(g.rs_ihd, f), g.rs[q], g.rs[q + 1]) { out.push(f); out.push(g.rs[q]); out.push(g.rs[q + 1]); } q = g.rs[q + 2]; }
-        if rs_state(g, f) > 0 && !in_list(g.rs_in, head_of(g.rs_ihd, f), RS_SEEN, 0) { out.push(f); out.push(RS_SEEN); out.push(0); }
+        if rs_state(g, f) == 2 {
+            q = head_of(g.rs_hd, f);
+            while q >= 0 { if !in_list(g.rs_in, head_of(g.rs_ihd, f), g.rs[q], g.rs[q + 1]) { out.push(f); out.push(g.rs[q]); out.push(g.rs[q + 1]); } q = g.rs[q + 2]; }
+            if !in_list(g.rs_in, head_of(g.rs_ihd, f), RS_SEEN, 0) { out.push(f); out.push(RS_SEEN); out.push(0); }
+        }
     }
 }
 
@@ -280,16 +345,16 @@ fn call_roots(g: Prog&, a: hast::Ast&, e: i64, t: i64) -> Root, Root {
         // (a variable the callee captures: where this function declares it)
         if k == RS_CAPT_AT || k == RS_CAPT_HELD {
             let ck = capt_scope(g, x);
-            if ck < 0 { all = true; }
+            let sn = if ck < 0 && k == RS_CAPT_AT { capt_outer_snap(g, x) } else { -1 };
+            if ck < 0 && sn < 0 { all = true; }
             else {
-                let cr = if k == RS_CAPT_AT { Root { depth: g.scopes[ck].depth, name: g.scopes[ck].name } } else { held_deepest(g, ck) };
+                let cr = if ck >= 0 { if k == RS_CAPT_AT { Root { depth: g.scopes[ck].depth, name: g.scopes[ck].name } } else { held_deepest(g, ck) } } else { Root { depth: 0, name: x } };
                 if cr.depth >= 0 { if r0.depth >= 0 && (cr.name != r0.name || cr.depth != r0.depth) { many0 = true; } if lo0.name == -2 || cr.depth < lo0.depth { lo0 = cr; } r0 = deeper(r0, cr); }
             }
         }
         // (a root struct's component, of the storage an argument or a
         // method call's receiver gives (gives_storage): that storage's
-        // component, §3.4; a receiver giving none, every written
-        // argument's, as before summaries)
+        // component, §3.4; one giving none is rooted via arg_root below)
         if k == RS_COMP {
             let ai = x % 256 - (if meth { 1 } else { 0 });
             let xa = if ai >= (if meth { -1 } else { 0 }) && ai < nargs { call_arg(g, a, e, x % 256) } else { -1 };
@@ -297,16 +362,13 @@ fn call_roots(g: Prog&, a: hast::Ast&, e: i64, t: i64) -> Root, Root {
                 let o = owner(g, a, strip_excl(a, xa));
                 let cr = if o.depth >= 0 && o.name >= 0 { Root { depth: o.depth, name: x / 256 } } else { o };
                 if cr.depth >= 0 { if r0.depth >= 0 && (cr.name != r0.name || cr.depth != r0.depth) { many0 = true; } if lo0.name == -2 || cr.depth < lo0.depth { lo0 = cr; } r0 = deeper(r0, cr); }
-            } else if xa < 0 || ai < 0 { all = true; }
+            } else if xa < 0 { all = true; }
         }
-        // (a parameter given no argument: its default's; a method call's
-        // receiver given whole: every written argument's, as before
-        // summaries, the receiver not among them)
-        if k == RS_ANY || k == RS_WILD || (k == RS_PARAM && (x >= nargs + (if meth { 1 } else { 0 }) || (meth && x == 0))) { all = true; }
+        // (a parameter given no argument: its default's)
+        if k == RS_ANY || k == RS_WILD || (k == RS_PARAM && x >= nargs + (if meth { 1 } else { 0 })) { all = true; }
     }
-    // Each written argument's root as given, in their order (a method
-    // call's receiver is rooted only above, at a component of storage it
-    // gives).
+    // The receiver (for a method call when the summary roots the result in
+    // parameter 0) and each written argument's root as given, in their order.
     var r = r0;
     var many = many0;
     // (each root found, onto Prog.rtb above the terms)
@@ -315,6 +377,26 @@ fn call_roots(g: Prog&, a: hast::Ast&, e: i64, t: i64) -> Root, Root {
     if r0.depth >= 0 && (r0.name != lo0.name || r0.depth != lo0.depth) { rtb_push(g, r0.depth, r0.name); }
     match a.nodes[e].e {
         Call c => {
+            if meth {
+                let xr = call_arg(g, a, e, 0);
+                if xr >= 0 {
+                    let rlent = gives_storage(g, a, e, -1, xr);
+                    var rwant = all;
+                    for j in 0..(if n > 0 { n } else { 0 }) {
+                        let k = g.rtb[m + 2 * j];
+                        let x = g.rtb[m + 2 * j + 1];
+                        if (k == RS_PARAM && x == 0) || (k == RS_COMP && x % 256 == 0 && !rlent) { rwant = true; }
+                    }
+                    if rwant {
+                        let ri = arg_root(g, a, e, -1, xr, t);
+                        if ri.depth >= 0 {
+                            if r.depth >= 0 && (ri.name != r.name || ri.depth != r.depth) { many = true; }
+                            rtb_push(g, ri.depth, ri.name);
+                            r = deeper(r, ri);
+                        }
+                    }
+                }
+            }
             for i in 0..c.args.n {
                 let p = if meth { i + 1 } else { i };
                 var want = all;
@@ -378,13 +460,88 @@ fn arg_root(g: Prog&, a: hast::Ast&, e: i64, i: i64, x: i64, t: i64) -> Root {
     if lends(g, a, e, i, x) { return owner(g, a, strip_excl(a, x)); }
     // (a conditional naming storage on each branch, lent by reference: the
     // storage of whichever branch is taken, §4.1)
-    if branch_place(g, a, x) && branch_lent(g, a, e, i, x) { let b1, b2 = branch_owners(g, a, x); return deeper(b1, b2); }
+    if branch_place(g, a, x) && branch_lent(g, a, e, i, x) { return branch_deepest_owner(g, a, x); }
     if xt >= 0 && g.types[settle(g, xt)].k == TK.Slice && settle(g, g.types[settle(g, xt)].a) == settle(g, t) && holds_view(g, t) { return elems_root(g, a, x); }
     if holds_view(g, xt) { return root(g, a, x); }
     // (A fixed-size value goes by copy, which no result views.)
     if is_place(g, a, x) && holds_view(g, t) && xt >= 0 && non_fixed(g, settle(g, xt)) { return owner(g, a, x); }
     if holds_view(g, t) && xt >= 0 && (g.types[xt].k == TK.Array || g.types[xt].k == TK.Arr) { return if is_place(g, a, x) { owner(g, a, x) } else { Root { depth: g.depth, name: -1 } }; }
     return static_root();
+}
+
+// Owner of one leaf of a conditional place (a narrowed optional names what its reference names, §3.8).
+fn branch_leaf_owner(g: Prog&, a: hast::Ast&, e: i64) -> Root {
+    match a.nodes[e].e {
+        Ident _ => { let k = scope_of(g, e); if k >= 0 && !g.scopes[k].is_ref && g.types[g.scopes[k].ty].k == TK.Opt { return scope_root(g.scopes[k]); } },
+        _ => {},
+    }
+    return owner(g, a, e);
+}
+
+// Deepest owner across every branch of a nested conditional (§4.1, §9.2).
+fn branch_deepest_owner(g: Prog&, a: hast::Ast&, e: i64) -> Root {
+    match a.nodes[e].e {
+        If x => { return deeper(branch_deepest_owner(g, a, x.then_b), branch_deepest_owner(g, a, x.else_b)); },
+        Block b => { return branch_deepest_owner(g, a, b.tail); },
+        _ => {},
+    }
+    return branch_leaf_owner(g, a, e);
+}
+
+// Ref/opt scope whose storage place e directly indexes or projects into, or -1.
+fn branch_ref_scope(g: Prog&, a: hast::Ast&, e: i64) -> i64 {
+    var q = e;
+    while true {
+        match a.nodes[q].e {
+            Excl x => { q = x.expr; }, Dot d => { if g.nref[q] { return -1; } q = d.obj; },
+            Index x => { let ot = g.nty[x.obj]; if g.nref[q] || (ot >= 0 && g.types[settle(g, ot)].k == TK.Slice) { return -1; } q = x.obj; },
+            Ident _ => { let k1 = scope_of(g, q); return if k1 >= 0 && (g.scopes[k1].is_ref || g.types[g.scopes[k1].ty].k == TK.Opt) { k1 } else { -1 }; },
+            _ => { return -1; },
+        }
+    }
+    return -1;
+}
+// Adds every branch owner of conditional place e to scope k (rname2, then xroots, §9.2).
+fn add_branch_owners(g: Prog&, a: hast::Ast&, k: i64, e: i64) {
+    match a.nodes[e].e { If x => { add_branch_owners(g, a, k, x.then_b); add_branch_owners(g, a, k, x.else_b); return; }, Block b => { add_branch_owners(g, a, k, b.tail); return; }, Excl x => { add_branch_owners(g, a, k, x.expr); return; }, _ => {} }
+    let k1 = branch_ref_scope(g, a, e);
+    if k1 >= 0 {
+        let s1 = g.scopes[k1]; add_one_branch_owner(g, k, Root { depth: s1.rdepth, name: s1.rname });
+        if s1.rname2 != -2 { add_one_branch_owner(g, k, Root { depth: s1.rdepth2, name: s1.rname2 }); }
+        var x = s1.xr; while x >= 0 { add_one_branch_owner(g, k, Root { depth: g.xroots[x], name: g.xroots[x + 1] }); x = g.xroots[x + 2]; }
+        return;
+    }
+    add_one_branch_owner(g, k, branch_leaf_owner(g, a, e));
+}
+fn add_one_branch_owner(g: Prog&, k: i64, o: Root) {
+    let s = g.scopes[k];
+    if o.name < 0 && s.rname >= 0 { if s.rname2 == -2 || o.depth < s.rdepth2 { g.scopes[k].rdepth2 = o.depth; g.scopes[k].rname2 = -1; if s.rname2 >= 0 { add_root(g, k, Root { depth: s.rdepth2, name: s.rname2 }); } } return; }
+    if o.name < 0 || (o.name == s.rname && o.depth == s.rdepth) { return; }
+    if s.rname2 == -2 { g.scopes[k].rdepth2 = o.depth; g.scopes[k].rname2 = o.name; return; }
+    if o.depth < s.rdepth2 { g.scopes[k].rdepth2 = o.depth; g.scopes[k].rname2 = o.name; if s.rname2 >= 0 { add_root(g, k, Root { depth: s.rdepth2, name: s.rname2 }); } return; }
+    add_root(g, k, o);
+}
+// Whether any branch of conditional place e has owner o (§9.2, §9.6).
+fn branch_names_root(g: Prog&, a: hast::Ast&, e: i64, o: Root) -> bool {
+    match a.nodes[e].e { If x => { return branch_names_root(g, a, x.then_b, o) || branch_names_root(g, a, x.else_b, o); }, Block b => { return branch_names_root(g, a, b.tail, o); }, Excl x => { return branch_names_root(g, a, x.expr, o); }, _ => {} }
+    let k1 = branch_ref_scope(g, a, e); if k1 >= 0 { return rooted_in(g, g.scopes[k1], o); }
+    let b = branch_leaf_owner(g, a, e); return b.name == o.name && b.depth == o.depth;
+}
+// Freezes every branch target of an excl conditional binding (§9.2, §9.6).
+fn freeze_branches(g: Prog&, a: hast::Ast&, e: i64, init: i64, name: i64, off: i64) {
+    match a.nodes[init].e { If x => { freeze_branches(g, a, e, x.then_b, name, off); freeze_branches(g, a, e, x.else_b, name, off); return; }, Block b => { freeze_branches(g, a, e, b.tail, name, off); return; }, Excl x => { freeze_branches(g, a, e, x.expr, name, off); return; }, _ => {} }
+    let k1 = branch_ref_scope(g, a, init);
+    if k1 >= 0 {
+        let s1 = g.scopes[k1]; freeze_one(g, e, name, off, Root { depth: s1.rdepth, name: s1.rname });
+        if s1.rname2 != -2 { freeze_one(g, e, name, off, Root { depth: s1.rdepth2, name: s1.rname2 }); }
+        var x = s1.xr; while x >= 0 { freeze_one(g, e, name, off, Root { depth: g.xroots[x], name: g.xroots[x + 1] }); x = g.xroots[x + 2]; }
+        return;
+    }
+    freeze_one(g, e, name, off, branch_leaf_owner(g, a, init));
+}
+fn freeze_one(g: Prog&, e: i64, name: i64, off: i64, o: Root) {
+    let t = local_at(g, o);
+    if t >= 0 { g.shrinks.push(Shrink { node: e, op: M_FREEZE, arr: name, from: g.loop_from, to: g.loop_to, first: g.held.len, n: 0, exits: false, xoff: off, t1: t, n1: o.name, t2: -1, n2: -2 }); }
 }
 
 // Whether every branch of conditional x, call e's i-th argument, is
@@ -480,9 +637,13 @@ fn check_settled(g: Prog&, a: hast::Ast&, src: const u8[:], carry: i64[>..]&) ->
         if ok && settled { return CK_OK; }
         if !ok && (settled || at == -1) { return CK_FAILED; }
         if at >= 0 {
-            // (the same failure as the last such round's, from what it read)
-            if g.rs_fin && pfin >= 0 && triples(carry, pfin) == nin { return CK_FAILED; }
-            skip.push(at);
+            var probe: i64[>..] = [];
+            rs_carry(g, probe, true);
+            if probe.len / 3 <= nin {
+                // (the same failure as the last such round's, from what it read)
+                if g.rs_fin && pfin >= 0 && triples(carry, pfin) == nin { return CK_FAILED; }
+                skip.push(at);
+            }
         }
     } else {
         // (a round of summaries only)
@@ -610,6 +771,17 @@ fn gs_maybe(g: Prog&, a: hast::Ast&, y: i64) -> bool {
 fn capt_scope(g: Prog&, x: i64) -> i64 {
     var k = g.scopes.len - 1;
     while k >= g.sfloor { if g.scopes[k].name == x && !g.scopes[k].fnv { return k; } k--; }
+    return -1;
+}
+
+fn capt_outer_snap(g: Prog&, x: i64) -> i64 {
+    var f = g.cur;
+    while f >= 0 && g.fns[f].outer >= 0 {
+        let fi = g.fns[f];
+        var i = fi.snap_first + fi.snap_n - 1;
+        while i >= fi.snap_first { if g.snaps[i].name == x && !g.snaps[i].fnv && !g.snaps[i].is_ref { return i; } i--; }
+        f = fi.outer;
+    }
     return -1;
 }
 

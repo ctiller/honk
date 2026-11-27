@@ -14,14 +14,14 @@ topdecl := import | verifiedattr ";" | "pub"? (struct | enum | typealias
 
 import := "import" "."? ident ("." ident)* ";" | "import" ident "from" strlit ";"
 declname := ident | ident "::" ident | "::" ident
-qname := "::"? ident ("::" ident)* (tyargs "::" ident)?     (x, ns::x, ::x, ::ns::x, std::ns::x; a capability member C::m, C<T>::m, ns::C::m)
-poolpath := qname tyargs? "." ident     (a capability or capability parameter, then a pool member)
+qname := ("::" | "super" "::")? ident ("::" ident)* (tyargs "::" ident)?     (x, ns::x, ::x, super::C::m, C::m, C<T>::m, ns::C::m)
+poolpath := qname tyargs? "." ident     (a capability or capability parameter, or super::C, then a pool member)
 
 struct := "tracked"? "root"? "struct" declname generics? (";" | "{" fieldlist? structtail* "}")
 structtail := "invariant" expr ";" | dischreq | ".."
 dischreq := "discharge" "requires" expr ";"
 enum := "tracked"? "enum" declname generics? "{" variant ("," variant)* ","? ("invariant" expr ";")* "}"
-variant := ident ("{" fieldlist? dischreq? "}")?
+variant := ident ("{" fieldlist? ("invariant" expr ";")* dischreq? "}")?
 fieldlist := field ("," field)* ","?
 field := ("let" | "spec")? ident ":" type ("=" expr)? | "pad" intlit?
 typealias := "type" declname generics? "=" type ";"
@@ -61,7 +61,7 @@ globaldecl := ("let" | "atomic") declname (":" type)? "=" expr ";"
 
 type := lifetime? right? "tracked"? (prim | qname tyargs? | "(" type ")") postfix*
   | "const"? indextype | type "where" expr
-lifetime := "'" ident     (§9.7: parameter lifetime label, e.g. 'a, 'b)
+lifetime := "'" ident     (§9.7: lifetime label, e.g. 'a, 'b)
 right := "const" "append"? | "append" | "excl"     ("const append", "append", and "excl" qualify the first "&" postfix; T? counts as T&?)
 indextype := ("u8" | "u16" | "u32" | "u64" | "i64") ("in" | "upto") poolpath
 prim := "(" ")" | "bool" | "varint" | "i8" | "i16" | "i32" | "i64"

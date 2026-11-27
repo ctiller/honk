@@ -34,6 +34,7 @@ import .litjoin;
 import .call;
 import .array;
 import .roots;
+import .loopjudge;
 import .effects;
 import .rterms;
 import .patterns;
@@ -68,7 +69,7 @@ fn check_block(g: Prog&, a: hast::Ast&, src: const u8[:], stmts: hast::List, tai
     declare_nested(g, a, src, stmts);
     var t = g.t_unit;
     var gpos = -1; var gskip = false;   // a `guard c;` here: the block's value must allow its skip
-    let gbase = g.gsk.len; var gseen = false; var gother = false; var dead = false; var gfirst = -1;   // its bare guards' skips (guard_skip); another kind of skip keeps no narrowing
+    let gbase = g.gsk.len; var gseen = false; var dead = false; var gfirst = -1;   // its guards' skips (guard_skip)
     // A deferred statement runs where the block exits (§6.6).
     var exit = if tail >= 0 { a.nodes[tail].end } else { 0 };
     for i in 0..stmts.n { let s = hast::at(a, stmts, i); if a.nodes[s].end > exit { exit = a.nodes[s].end; } }
@@ -76,16 +77,14 @@ fn check_block(g: Prog&, a: hast::Ast&, src: const u8[:], stmts: hast::List, tai
         let s = hast::at(a, stmts, i);
         match a.nodes[s].e { Defer _ => { g.defr.push(a.nodes[s].pos); g.defr.push(a.nodes[s].end); g.defr.push(exit); }, _ => {} }
     }
+    let dbase = g.droots.len;
     for i in 0..stmts.n {
         let s = hast::at(a, stmts, i);
-        var next_returns = false;
-        var next_breaks = false;
+        var next_returns = false; var next_breaks = false;
         let next = if i + 1 < stmts.n { hast::at(a, stmts, i + 1) } else { tail };
         if next >= 0 { match a.nodes[next].e { Return _ => { next_returns = true; }, Break _ => { next_breaks = true; }, _ => {} } }
-        // (a guard's else block runs before what follows it)
         match a.nodes[s].e { Guard _ => { next_returns = false; next_breaks = false; }, _ => {} }
-        g.returns_next = next_returns;
-        g.breaks_next = next_breaks;
+        g.returns_next = next_returns; g.breaks_next = next_breaks;
         var st = g.t_unit;
         let ln = g.narrowed.len;
         match a.nodes[s].e {
@@ -93,20 +92,16 @@ fn check_block(g: Prog&, a: hast::Ast&, src: const u8[:], stmts: hast::List, tai
             DeclStmt d => { snapshot_nested(g, d.decl); },
             _ => { ectx(g, s, 9); let oba = g.ob_at; g.ob_at = -1; st = check(g, a, src, s, -1); g.ob_at = oba; },
         }
-        // (Past a guard's skip the block still completes: `{ guard c; s }`
-        // is `{ if c { s } }`, §6.4.)
         if st == g.t_never { if gskip { dead = true; } else { t = g.t_never; } }
-        match a.nodes[s].e { Guard x => { if !gskip { gfirst = a.nodes[s].pos; } gskip = gskip || x.else_b < 0 || g.nty[x.else_b] != g.t_never; if x.else_b < 0 && tail >= 0 && gpos < 0 { gpos = a.nodes[s].pos; } if x.else_b < 0 { guard_skip(g, a, src, x.cond, nmark, ln, mark, gbase, gseen); gseen = true; } else if g.nty[x.else_b] != g.t_never { gother = true; } }, _ => {} }   // (a skip leaves no value, and leaves the block, §6.4)
-        // What follows a statement proven not to complete is not checked
-        // (§7.3); it only parses.
-        if t == g.t_never && unreached_after(a, s) { g.depth--; g.scopes.resize(mark); g.narrowed.resize(nmark); g.gsk.resize(gbase); pop_env(g, tlo, thi); return t; }
-        // Only the skips reach the end then: what holds past the block is
-        // what held at each of them.
+        match a.nodes[s].e { Guard x => { if !gskip { gfirst = a.nodes[s].pos; } gskip = gskip || x.else_b < 0 || g.nty[x.else_b] != g.t_never; if x.else_b < 0 && tail >= 0 && gpos < 0 { gpos = a.nodes[s].pos; } if x.else_b < 0 || g.nty[x.else_b] != g.t_never { guard_skip(g, a, src, x.cond, x.else_b, nmark, ln, mark, gbase, gseen); gseen = true; } }, _ => {} }
+        if t == g.t_never && unreached_after(a, s) { defer_apply(g, dbase, mark); if g.in_defer == 0 { g.droots.resize(dbase); } g.depth--; g.scopes.resize(mark); g.narrowed.resize(nmark); g.gsk.resize(gbase); pop_env(g, tlo, thi); return t; }
         if dead && unreached_after(a, s) {
             if tail >= 0 { unsupported(g, gfirst, "a guard; in a block with a value"); }
+            defer_apply(g, dbase, mark); if g.in_defer == 0 { g.droots.resize(dbase); }
             g.depth--; g.scopes.resize(mark);
             let kept = g.nbranch.len;
-            if !body && !gother { for j in gbase..g.gsk.len { if g.gsk[j] >= 0 { g.nbranch.push(g.gsk[j]); } } }
+            if !body { for j in gbase..g.gsk.len { if g.gsk[j] >= 0 { g.nbranch.push(g.gsk[j]); } } }
+            if !body && gseen { apply_gsk_outer(g, nmark, gbase); }
             g.gsk.resize(gbase); g.narrowed.resize(nmark); restage(g, kept); g.nbranch.resize(kept);
             pop_env(g, tlo, thi);
             return g.t_unit;
@@ -117,7 +112,8 @@ fn check_block(g: Prog&, a: hast::Ast&, src: const u8[:], stmts: hast::List, tai
         g.want_tuple = body && is_tuple(g, want) && is_call(a, tail);   // (a tail call forwards its several results, as `return f()` does, §7.1)
         g.fwd_call = body && is_call(a, tail);
         let oba = g.ob_at; if body { g.ob_at = a.nodes[tail].pos; }
-        let tt = to_want(g, a, tail, want, check(g, a, src, tail, want));
+        let tt0 = to_want(g, a, tail, want, check(g, a, src, tail, want));
+        let tt = if !body { opt_block_tail(g, a, src, tail, tt0, want) } else { tt0 };
         g.ob_at = oba;
         g.want_tuple = false; g.fwd_call = false;
         if body && want >= 0 { forwards_more(g, a, src, tail, a.nodes[tail].pos); }
@@ -125,16 +121,17 @@ fn check_block(g: Prog&, a: hast::Ast&, src: const u8[:], stmts: hast::List, tai
         t = if t == g.t_never { g.t_never } else { tt };
         // The body's value is the function's (its return rule applies);
         // another block's value outlives the block.
-        if body { check_return_root(g, a, src, tail, a.nodes[tail].pos); note_ro_return(g, a, tail); }
+        if body { check_return_root(g, a, src, tail, a.nodes[tail].pos); note_ro_return(g, a, tail); if g.ret >= 0 && (g.types[g.ret].k == TK.Ref || g.types[g.ret].k == TK.Opt) && g.types[g.ret].b == 4 { note_store(g, a, src, tail, g.ret, -1); } }
         else if want >= 0 { check_block_root(g, a, src, tail, want); note_block_place(g, a, tail); }
         else { check_block_root(g, a, src, tail, settle(g, tt)); note_block_place(g, a, tail); }
     }
+    defer_apply(g, dbase, mark); if g.in_defer == 0 { g.droots.resize(dbase); }
     pend_unfixed(g, a, src, mark);
     g.depth--;
     g.scopes.resize(mark);
     let kept = g.nbranch.len;   // (a function body's narrowings end with it)
     // What it narrowed of the scopes around it holds past it where it holds at each skip too (§6.4).
-    if !body && !gother { keep_outer(g, nmark, mark); if gseen { keep_skipped(g, kept, gbase); } }
+    if !body { keep_outer(g, nmark, mark); if gseen { keep_skipped(g, kept, gbase); apply_gsk_outer(g, nmark, gbase); } }
     g.gsk.resize(gbase); g.narrowed.resize(nmark); restage(g, kept); g.nbranch.resize(kept);
     pop_env(g, tlo, thi);
     return t;
@@ -198,43 +195,40 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
             let el = want < 0 && x.else_b >= 0 && lit_leaves(a, x.else_b);
             if tl { mark_empties(g, a, x.then_b); }
             if el { mark_empties(g, a, x.else_b); }
-            check_cond(g, a, src, x.cond);
+            let prep = shift_count(g, e) >= 0; if !prep { check_cond(g, a, src, x.cond); }
+            let cnever = g.nty[x.cond] == g.t_never; let bw = if cnever && want >= 0 && (is_int(g, want) || is_float(g, want)) { -1 } else { want };
             // What each path leaves its references rooted in joins (§9.8).
             let ns = g.scopes.len;
             let before = save_roots(g, ns);
             let nm = g.narrowed.len;
-            narrow_cond(g, a, src, x.cond, true);
-            let ajm = g.aj_top; if want >= 0 && g.types[settle(g, want)].k == TK.Slice { g.ajoin++; }
-            let t = check(g, a, src, x.then_b, want);
+            if !prep { narrow_cond(g, a, src, x.cond, true); }
+            let ajm = g.aj_top; if bw >= 0 && g.types[settle(g, bw)].k == TK.Slice { g.ajoin++; }
+            let t = check(g, a, src, x.then_b, bw);
             let tn = g.nbranch.len;
-            take_narrowed(g, nm); g.narrowed.resize(nm);
+            if !prep { take_narrowed(g, nm); g.narrowed.resize(nm); }
             let after_then = save_roots(g, ns);
             restore_roots(g, before, ns);
             if x.else_b < 0 {
-                if want >= 0 && g.types[settle(g, want)].k == TK.Slice { g.ajoin--; aj_resolve(g, a, x.then_b, -1, ajm); }
+                if bw >= 0 && g.types[settle(g, bw)].k == TK.Slice { g.ajoin--; aj_resolve(g, a, x.then_b, -1, ajm); }
                 if t != g.t_never { join_roots(g, after_then, ns); }
                 g.rsv_top = before;
                 // Past an exiting branch, what it excluded is not null; past one
                 // that completes, what it and the condition false both narrow (§3.8, §6.4).
-                narrow_cond(g, a, src, x.cond, false);
-                if t != g.t_never { let joined = g.nbranch.len; join_narrowed(g, nm, tn, false, false); g.narrowed.resize(nm); restage(g, joined); }
-                g.nbranch.resize(tn);
-                return g.t_unit;
+                if !prep { narrow_cond(g, a, src, x.cond, false); if t != g.t_never { let joined = g.nbranch.len; join_narrowed(g, nm, tn, false, false); g.narrowed.resize(nm); restage(g, joined); } g.nbranch.resize(tn); }
+                return if cnever { g.t_never } else { g.t_unit };
             }
-            narrow_cond(g, a, src, x.cond, false);
-            let f = check(g, a, src, x.else_b, else_want(g, t, want));
-            if want >= 0 && g.types[settle(g, want)].k == TK.Slice { g.ajoin--; aj_resolve(g, a, x.then_b, x.else_b, ajm); }
-            let joined = g.nbranch.len;
-            join_narrowed(g, nm, tn, t == g.t_never, f == g.t_never); g.narrowed.resize(nm); restage(g, joined); g.nbranch.resize(tn);
-            if t == g.t_never && f != g.t_never { narrow_cond(g, a, src, x.cond, false); }
-            else if f == g.t_never && t != g.t_never { narrow_cond(g, a, src, x.cond, true); }
+            if !prep { narrow_cond(g, a, src, x.cond, false); }
+            let f = check(g, a, src, x.else_b, else_want(g, a, x.then_b, x.else_b, t, bw));
+            if bw >= 0 && g.types[settle(g, bw)].k == TK.Slice { g.ajoin--; aj_resolve(g, a, x.then_b, x.else_b, ajm); }
+            if !prep { let joined = g.nbranch.len; join_narrowed(g, nm, tn, t == g.t_never, f == g.t_never); g.narrowed.resize(nm); restage(g, joined); g.nbranch.resize(tn); if t == g.t_never && f != g.t_never { narrow_cond(g, a, src, x.cond, false); } else if f == g.t_never && t != g.t_never { narrow_cond(g, a, src, x.cond, true); } }
             if f == g.t_never { restore_roots(g, after_then, ns); }
             else if t != g.t_never { join_roots(g, after_then, ns); }
             g.rsv_top = before;
             let sj = if_shape(g, a, src, e, x.then_b, x.else_b, t, f, tl, el);
             g.empties.resize(em);
+            if cnever { return g.t_never; }
             if sj >= 0 { return sj; }
-            let j = if lit_text(g, t) && lit_text(g, f) && (t == g.t_str || f == g.t_str) { g.t_str } else { branch_join(g, a, src, n.pos, x.then_b, x.else_b, settle(g, t), settle(g, f), want) };
+            let j = if lit_text(g, t) && lit_text(g, f) && (t == g.t_str || f == g.t_str) { g.t_str } else if bw < 0 && t == g.t_str && owned_u8_arr(g, f) && is_fstr_tail(a, x.else_b) { f } else if bw < 0 && f == g.t_str && owned_u8_arr(g, t) && is_fstr_tail(a, x.then_b) { t } else { branch_join(g, a, src, n.pos, x.then_b, x.else_b, settle(g, t), settle(g, f), bw) };
             // A read-only branch makes a joined view read-only (§9.5).
             if g.types[j].k == TK.Slice && (branch_ro(g, a, x.then_b) || branch_ro(g, a, x.else_b)) { return mk(g, TK.Slice, g.types[j].a, 1); }
             return j;
@@ -244,10 +238,10 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
             unnarrow_in(g, a, src, e);   // a rebinding in the loop reaches its next round (§3.8)
             // A break in the condition leaves the loop too (§6.4).
             g.loops++; let kb = g.kblk; g.kblk = 0; let bt = g.brk_ty; g.brk_ty = -2;
-            let lbp = loop_breaks_begin(g);
+            let lbp = loop_breaks_begin(g); let brm, brt, brns = brk_roots_begin(g);
             check_cond(g, a, src, w.cond);
             let nm = g.narrowed.len; narrow_cond(g, a, src, w.cond, true);
-            let smark = g.shrinks.len; check(g, a, src, w.body, -1); loop_carried(g, a, src, e, smark);
+            let smark = g.shrinks.len; check(g, a, src, w.body, -1); loop_carried(g, a, src, e, smark); brk_roots_end(g, brm, brt, brns);
             g.brk_ty = bt; g.narrowed.resize(nm); let broke = g.lb_seen; g.lb_seen = false; loop_breaks_end(g, lbp);
             if !broke { narrow_cond(g, a, src, w.cond, false); }
             g.loops--; g.kblk = kb; g.loop_from = lf; g.loop_to = lt;
@@ -264,11 +258,11 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
             g.kblk = 0;
             unnarrow_in(g, a, src, e);   // (as for while)
             // `break v` gives a loop its value (§6.4).
-            g.brk_ty = if want >= 0 { want } else { -1 }; let lbp = loop_breaks_begin(g);
+            g.brk_ty = if want >= 0 { want } else { -1 }; let lbp = loop_breaks_begin(g); let brm, brt, brns = brk_roots_begin(g);
             let blm = g.brk_lm; g.brk_lm = g.brk_n;
             let smark = g.shrinks.len; let nm = g.narrowed.len;   // (what the body narrows, a break may skip)
             check(g, a, src, l.body, -1);
-            loop_carried(g, a, src, e, smark); g.narrowed.resize(nm); loop_breaks_end(g, lbp);
+            loop_carried(g, a, src, e, smark); brk_roots_end(g, brm, brt, brns); g.narrowed.resize(nm); loop_breaks_end(g, lbp);
             if g.brk_ty == g.t_empty { no_break_type(g, a, g.brk_lm, g.brk_n); }   // (no break gave a [] its type)
             keep_breaks(g, e); g.brk_n = g.brk_lm; g.brk_lm = blm;
             let vt = g.brk_ty;
@@ -307,7 +301,7 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
                 g.nx[e] = f; lexical_return(g, f);   // (its result's roots: not traced, retterms.honk)
                 if g.fns[f].generic { check_generic_from(g, a, src, n.pos, r.vals, f); return g.t_never; }
                 if r.vals.n == 1 { g.want_tuple = is_tuple(g, g.fns[f].ret) && is_call(a, hast::at(a, r.vals, 0)); g.fwd_call = is_call(a, hast::at(a, r.vals, 0)); let oba = g.ob_at; g.ob_at = n.pos; from_value(g, a, src, hast::at(a, r.vals, 0), g.fns[f].ret); g.ob_at = oba; g.want_tuple = false; g.fwd_call = false; consume(g, a, src, hast::at(a, r.vals, 0)); carries_static(g, a, f, hast::at(a, r.vals, 0), n.pos); }
-                else if r.vals.n > 1 { check_return_tuple(g, a, src, n.pos, r.vals, g.fns[f].ret); }
+                else if r.vals.n > 1 { check_return_tuple(g, a, src, n.pos, r.vals, g.fns[f].ret); carries_static_tuple(g, a, f, r.vals, n.pos); }
                 else if g.fns[f].ret != g.t_unit && !failed(g) { error(g, n.pos, "return from a function with a result needs a value"); }
                 return g.t_never;
             }
@@ -336,8 +330,8 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
                 if r.vals.n > 1 { check_return_tuple(g, a, src, n.pos, r.vals, g.ret); return g.t_never; }
                 let v = hast::at(a, r.vals, 0);
                 if g.ret >= 0 && g.types[g.ret].k == TK.Ref {
-                    let t = check(g, a, src, v, g.types[g.ret].a);
-                    if t != g.t_never { want_ref(g, a, src, v, g.ret); note_ret_param(g, a, src, v); note_ro_return(g, a, v); note_rret(g, a, src, g.cur, 0, v); note_return(g, a, v); }
+                    let t = check_ref(g, a, src, v, g.types[g.ret].a);
+                    if t != g.t_never && !block_value_escapes(g, a, src, v) { want_ref(g, a, src, v, g.ret); note_ret_param(g, a, src, v); note_ro_return(g, a, v); if g.types[g.ret].b == 4 { note_store(g, a, src, v, g.ret, -1); } note_rret(g, a, src, g.cur, 0, v); note_return(g, a, v); }
                     // A result inferred as a reference is judged at each later return (§7.1).
                     if (g.fns[g.cur].infer == INFER_CHECKING || dies_msg(g)) && g.err_pos == a.nodes[v].pos { g.err_pos = n.pos; }
                     return g.t_never;
@@ -345,10 +339,10 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
                 // An optional reference result: null, an optional, or what
                 // a reference result may be (§3.8).
                 if g.ret >= 0 && g.types[g.ret].k == TK.Opt && !is_null(a, v) {
-                    let t = check(g, a, src, v, g.types[g.ret].a); if t != g.t_never { note_return(g, a, v); }
-                    if t != g.t_never && g.types[settle(g, t)].k != TK.Opt { want_ref(g, a, src, v, mk(g, TK.Ref, g.types[g.ret].a, g.types[g.ret].b)); }
+                    let t = check_ref(g, a, src, v, g.types[g.ret].a); if t != g.t_never { note_return(g, a, v); }
+                    if t != g.t_never && g.types[settle(g, t)].k != TK.Opt { if !block_value_escapes(g, a, src, v) { want_ref(g, a, src, v, mk(g, TK.Ref, g.types[g.ret].a, g.types[g.ret].b)); if g.types[g.ret].b == 4 { note_store(g, a, src, v, g.ret, -1); } } }
                     else if t != g.t_never && !widens(g, t, g.ret) && !failed(g) { mismatch(g, a, src, a.nodes[v].pos, g.ret, t); }
-                    else if t != g.t_never { check_return_root(g, a, src, v, n.pos); note_ro_return(g, a, v); }
+                    else if t != g.t_never { check_return_root(g, a, src, v, n.pos); note_ro_return(g, a, v); if g.types[g.ret].b == 4 { note_store(g, a, src, v, g.ret, -1); } }
                     return g.t_never;
                 }
                 if is_tuple(g, g.ret) && !is_call(a, v) { var m: u8[>..] = []; m.append("returning 1 value(s), "); ret_owner(g, a, src, m); format(m, f" has {g.structs[g.types[g.ret].a].n}"); error(g, n.pos, m); return g.t_never; }
@@ -376,6 +370,7 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
                 ectx(g, b.val, 12); var t = settle(g, to_want(g, a, b.val, bw, check(g, a, src, b.val, bw)));
                 if g.brk_ty < 0 { g.brk_ty = t; }
                 else if t != g.brk_ty && break_shape(g, a, src, b.val, t) { t = g.brk_ty; }   // (before widening: a literal's own length, §6.4 rule 5)
+                else if str_break_join(g, a, b.val, t) || slice_break_join(g, a, src, b.val, t) {}
                 else if widens(g, t, g.brk_ty) || stored_break_join(g, a, src, b.val, t) {}
                 else if !break_join(g, a, src, b.val, t) && !failed(g) { mismatch(g, a, src, a.nodes[b.val].pos, g.brk_ty, t); }
                 note_break(g, e, b.val);
@@ -385,7 +380,7 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
                 if g.kb >= 0 && g.loops == g.kb_loops { kw_break_root(g, a, src, b.val); } else { loop_value_root(g, a, src, b.val); }
                 g.nx[e] = size(g, g.brk_ty);
             }
-            return g.t_never;
+            brk_roots_note(g); return g.t_never;
         },
         Continue => { in_loop(g, a, e, "continue outside of a loop"); defer_left(g, n.pos, "continue"); return g.t_never; },
         Assign x => { check_assign(g, a, src, e, x.op, x.lhs, x.rhs); return g.t_unit; },
@@ -418,10 +413,13 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
         Guard x => {
             check_cond(g, a, src, x.cond);
             if x.else_b >= 0 {
-                let nm = g.narrowed.len;
+                let nm = g.narrowed.len; let nb = g.nbranch.len;
+                for j in 0..nm { g.nbranch.push(g.narrowed[j]); }
                 narrow_cond(g, a, src, x.cond, false);
-                set(g, x.else_b, check(g, a, src, x.else_b, -1));   // (one that completes runs instead of the rest of the block, which then ends, §6.4)
-                g.narrowed.resize(nm);
+                let et = check(g, a, src, x.else_b, -1); set(g, x.else_b, et);   // (one that completes runs instead of the rest of the block, which then ends, §6.4)
+                g.gelse_lo = g.gelse_top;
+                if et != g.t_never { for j in 0..g.narrowed.len { if g.narrowed[j] >= 0 { if g.gelse_top < g.gelse.len { g.gelse[g.gelse_top] = g.narrowed[j]; } else { g.gelse.push(g.narrowed[j]); } g.gelse_top++; } } }
+                g.narrowed.resize(nm); for j in 0..nm { g.narrowed[j] = g.nbranch[nb + j]; } g.nbranch.resize(nb);
             }
             // `guard c;` skips the rest of its block: past it, c holds.
             narrow_cond(g, a, src, x.cond, true);
@@ -599,8 +597,10 @@ fn check_var_names(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast
         // (a reference: its first `.=` binds it, rebind.honk)
         if g.types[dt].k == TK.Ref { bind_unset_ref(g, e, kind, hast::at(a, names, 0), dt, pos); return; }
         let off = bind(g, hast::at(a, names, 0), dt, kind == hast::DeclKind.Var, false);
-        g.scopes[g.scopes.len - 1].deferred = true;
-        g.scopes[g.scopes.len - 1].letb = kind != hast::DeclKind.Var;
+        let k = g.scopes.len - 1;
+        g.scopes[k].deferred = true;
+        g.scopes[k].letb = kind != hast::DeclKind.Var;
+        if g.types[dt].k == TK.Opt { let b = g.types[dt].b; g.scopes[k].ro = b == 1 || b == 4; g.scopes[k].right = if b > 0 { b } else { 2 }; g.scopes[k].wright = b > 0; if b == 0 { init_deferred_right(g, k, 2); } }
         res(g, e, R_LOCAL, off);
         g.nty[e] = dt;
         return;
@@ -623,12 +623,12 @@ fn check_var_names(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast
     if tn >= 0 { let arg = resolve_arg(g, a, src, tn); t = arg.ty; cval = arg.cval; emask = arg.emask; fixed_mode(g, a, src, pos, t, 0); if !is_root(g, t) { no_nested_root(g, a, src, pos, t); } if failed(g) { return; } }
     if !rebind { g.root_lit = init; }   // a root owner's literal is built here (§3.4)
     // Its relative fields are judged against the new local (§3.9).
-    if !rebind && names.n == 1 { lit_into(g, a, init, Root { depth: g.depth, name: hast::at(a, names, 0) }); match a.nodes[init].e { ArrayLit _ => { if t >= 0 && g.types[t].k == TK.Array { g.link_lit = init; g.link_dname = hast::at(a, names, 0); g.link_ddepth = g.depth; } }, _ => {} } }   // (a fixed array of links: each a link within it)
+    if !rebind && names.n == 1 { lit_into(g, a, init, Root { depth: g.depth, name: hast::at(a, names, 0) }); match a.nodes[init].e { ArrayLit _ => { if t >= 0 && (g.types[t].k == TK.Array || g.types[t].k == TK.Arr) { g.link_lit = init; g.link_dname = hast::at(a, names, 0); g.link_ddepth = g.depth; } }, _ => {} } }   // (a fixed array of links: each a link within it)
     var is_ref = false;
     if rebind {
         // `let r .= x`: r names x's storage, or what the reference x names.
         let target = if t >= 0 && g.types[t].k == TK.Ref { g.types[t].a } else { t };
-        let it = check(g, a, src, init, target);
+        let it = check_ref(g, a, src, init, target); if t >= 0 && g.types[t].k == TK.Ref { ro_store(g, a, src, init, t); }
         if failed(g) { return; }
         if g.types[it].k == TK.Ref { t = g.types[it].a; }
         else if g.types[it].k != TK.Opt {
@@ -640,7 +640,7 @@ fn check_var_names(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast
         is_ref = g.types[t].k != TK.Opt;
     } else if t >= 0 && g.types[t].k == TK.Ref {
         let target = g.types[t].a;
-        let it = check(g, a, src, init, target);
+        let it = check_ref(g, a, src, init, target);
         ro_store(g, a, src, init, t);
         if g.types[it].k == TK.Ref { if g.types[it].a != target && !failed(g) { mismatch(g, a, src, pos, t, it); } }
         else if is_varint(g, it) != is_varint(g, target) && !failed(g) { mismatch(g, a, src, a.nodes[init].pos, t, it); return; }
@@ -662,12 +662,14 @@ fn check_var_names(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast
         ro_store(g, a, src, init, t);
         no_implicit_copy(g, a, src, init, t);
     } else {
+        if pend_ref_slot(g, a, src, init) >= 0 { g.pend_ok = strip_excl(a, init); }
         ectx(g, init, 10); t = owned_text(g, a, init, decoded(g, settle(g, check(g, a, src, init, -1))));
         // A slice read through a read-only path is read-only, and so is the
         // variable it initializes (§9.5: const is transitive).
-        if g.types[t].k == TK.Slice && g.types[t].b == 0 && is_place(g, a, init) && read_only_path(g, a, init) { t = mk(g, TK.Slice, g.types[t].a, 1); }
+        t = ro_loaded_view(g, a, init, t);
         let_rel_copy(g, a, src, kind, names, init, t);
         if g.types[t].k == TK.Slice && g.types[t].b == 0 && ro_part(g, a, init, true) >= 0 { t = mk(g, TK.Slice, g.types[t].a, 1); }   // (initialized from a read-only view, it is one, §9.5)
+        if g.types[t].k == TK.Opt && g.types[t].b == 0 && ro_part(g, a, init, false) >= 0 { t = mk(g, TK.Opt, g.types[t].a, 1); }
         if g.types[t].k == TK.Ref { let rt = t; t = g.types[t].a; is_ref = !branch_copy(g, a, src, init, t) && !branch_value(g, a, init, rt); }
         // An untyped binding of a non-fixed lvalue binds it by reference (§4.1).
         // `excl x` binds a reference with the excl right (§9.6).
@@ -685,23 +687,25 @@ fn check_var_names(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast
     if pred >= 0 { g.nx[e] = pred; let slot = check_pred(g, a, src, pred, binder, t); g.nx[pred] = slot; }
     if !rebind || is_excl_init(a, init) { note_lends(g, a, init); }
     let off = bind(g, hast::at(a, names, 0), t, mutable, is_ref);
+    if is_ref && t == g.t_pend { let ps = pend_ref_slot(g, a, src, init); if ps >= 0 { g.scopes[g.scopes.len - 1].pend = ps; g.pend_uses.push(ps); g.pend_uses.push(e); } }
     g.scopes[g.scopes.len - 1].letb = !mutable;
     // `let alias = &x` of an owned local x names x (§9.8).
     if is_ref && !mutable && !rebind { g.scopes[g.scopes.len - 1].alias_of = exact_alias(g, a, init); }
     // A reference bound read-only (§9.5).
     var ro = false;
-    if is_ref && tn >= 0 { let dt = resolve(g, a, src, tn); if g.types[dt].k == TK.Ref && g.types[dt].b == 1 { ro = true; } }
+    if is_ref && tn >= 0 { let dt = resolve(g, a, src, tn); if g.types[dt].k == TK.Ref && (g.types[dt].b == 1 || g.types[dt].b == 4) { ro = true; } }
     if is_ref && tn < 0 && (ref_of_read_only(g, a, init) || (names_global(g, a, init) && is_place(g, a, init) && read_only_path(g, a, init))) { ro = true; }   // (a constant global's storage, §11.1)
-    if g.types[t].k == TK.Opt && g.types[t].b == 1 { ro = true; }
+    if g.types[t].k == TK.Opt && (g.types[t].b == 1 || g.types[t].b == 4) { ro = true; }
     if rebind && is_place(g, a, init) && read_only_path(g, a, init) { ro = true; }
     g.scopes[g.scopes.len - 1].ro = ro;
     g.scopes[g.scopes.len - 1].cval = !is_ref && cval;
-    g.scopes[g.scopes.len - 1].emask = if is_ref { 0 } else { emask };
+    if tn < 0 && init >= 0 { emask = expr_emask(g, a, src, init, 0); } g.scopes[g.scopes.len - 1].emask = emask;
     g.scopes[g.scopes.len - 1].gview = is_ref && names_global(g, a, init);
     if init >= 0 { match a.nodes[init].e { StrLit _ => { g.scopes[g.scopes.len - 1].slit = !is_ref; }, _ => {} } }
+    g.scopes[g.scopes.len - 1].wvar = if is_ref { tn < 0 && !ro && is_wvar_place(g, a, init) } else { tn < 0 && mutable && g.types[t].k == TK.Arr && g.types[t].b == A_VAR && from_arr_lit(a, init) };
     if !is_ref && !mutable { g.scopes[g.scopes.len - 1].init = init; }
-    if is_ref && !mutable { g.scopes[g.scopes.len - 1].rinit = init; if !ro && is_call(a, init) && g.nres[init] == R_FN { g.scopes[g.scopes.len - 1].rcall = init; } }   // (a call whose result it is, constness.honk)
-    if is_ref && !ro && is_place(g, a, init) { note_wref(g, a, src, init, a.nodes[init].pos); }
+    if (is_ref || g.types[t].k == TK.Opt) && !mutable { g.scopes[g.scopes.len - 1].rinit = init; if !ro && is_call(a, init) && g.nres[init] == R_FN { g.scopes[g.scopes.len - 1].rcall = init; } }   // (a call whose result it is, constness.honk)
+    if !ro && init >= 0 && (is_ref || (g.types[t].k == TK.Opt && (g.nty[init] < 0 || g.types[settle(g, g.nty[init])].k != TK.Opt))) { note_wref(g, a, src, init, a.nodes[init].pos); } else if ro && init >= 0 && (is_ref || g.types[t].k == TK.Opt) { unnote_wref(g, a, init); }
     g.scopes[g.scopes.len - 1].elem = is_ref && via_element(g, a, init) && !rel_elem(g, a, init);
     g.scopes[g.scopes.len - 1].rback = read_back(g, a, init, is_ref);
     g.scopes[g.scopes.len - 1].gsv = gs_view(g, a, init, if is_ref { mk(g, TK.Ref, t, 0) } else { t });
@@ -710,19 +714,19 @@ fn check_var_names(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast
     if !is_ref && !mutable && init >= 0 && names.n == 1 && is_int(g, t) && (int_shape(g, a, src, init, 0) || typed_local_const(g, a, src, init)) && let_only_read(g, a, src, hast::at(a, names, 0), pos) { g.scopes[g.scopes.len - 1].cinit = init; g.scopes[g.scopes.len - 1].cadapt = tn < 0 && int_shape(g, a, src, init, 0); }
     // An unmarked borrow grants append, or read when read-only (§9.6).
     if is_ref { g.scopes[g.scopes.len - 1].right = if ro { 1 } else { 2 }; }
-    if tn >= 0 { let dt = resolve(g, a, src, tn); if (g.types[dt].k == TK.Ref || g.types[dt].k == TK.Opt) && g.types[dt].b > 1 && g.types[dt].a >= 0 { g.scopes[g.scopes.len - 1].right = g.types[dt].b; g.scopes[g.scopes.len - 1].wright = true; } if is_rel(g, dt) && g.types[dt].d != 0 && pool_of(g, a, src, init, g.types[dt].d, 0) > P_PARAM { into_pool(g, a, src, init, g.types[dt].d); } }   // (a reference declared with a right grants it, one without takes its initializer's, §9.7; a pool-relative one points into its pool, §3.9)
+    if tn >= 0 { let dt = resolve(g, a, src, tn); if (g.types[dt].k == TK.Ref || g.types[dt].k == TK.Opt) && g.types[dt].b > 0 && g.types[dt].a >= 0 { g.scopes[g.scopes.len - 1].right = g.types[dt].b; g.scopes[g.scopes.len - 1].wright = true; } if is_rel(g, dt) && g.types[dt].d != 0 && pool_of(g, a, src, init, g.types[dt].d, 0) > P_PARAM { into_pool(g, a, src, init, g.types[dt].d); } }   // (a reference declared with a right grants it, one without takes its initializer's, §9.7; a pool-relative one points into its pool, §3.9)
     if is_ref && (is_excl(a, init) || excl_result(g, init)) && !g.scopes[g.scopes.len - 1].wright { g.scopes[g.scopes.len - 1].right = 3; }   // (a call's excl result grants excl, §9.6)
     // An excl lend to a declared reference without excl, and one with excl
     // lent without it, are errors at the binding (§9.6).
     if tn >= 0 && init >= 0 && !failed(g) { excl_binding(g, a, src, init, resolve(g, a, src, tn)); }
     // A reference to a T& parameter's storage writes through it (§9.5).
-    if is_ref || g.types[t].k == TK.Slice { g.scopes[g.scopes.len - 1].cparam = binding_param(g, a, src, init); }   // (a slice views what it was read from)
+    if is_ref || g.types[t].k == TK.Slice || g.types[t].k == TK.Opt { g.scopes[g.scopes.len - 1].cparam = binding_param(g, a, src, init); }   // (a slice views what it was read from)
     // What it holds (or, as a reference, names) is rooted where its
     // initializer is (§9.2).
     var r = nested_result_root(g, a, src, init, if is_ref { if rvalue(g, a, init) || !is_place(g, a, init) { root(g, a, init) } else { owner(g, a, init) } } else { root(g, a, init) });
     // A reference to storage a conditional chose: either branch's (§9.2).
     var r2 = Root { depth: -1, name: -2 };
-    if is_ref && branch_place(g, a, init) { r, r2 = branch_owners(g, a, init); g.scopes[g.scopes.len - 1].elem = branch_elem(g, a, init); }
+    if is_ref && branch_place(g, a, init) { r = branch_deepest_owner(g, a, init); r2 = branch_shallowest_owner(g, a, init); g.scopes[g.scopes.len - 1].elem = branch_elem(g, a, init); }
     r2 = call_second_root(g, a, init, is_ref, t, r, r2);   // (a call's result: any root its callee's returns give, §9.2)
     // A view a conditional chooses: either branch's root.
     if !is_ref && holds_view(g, t) {
@@ -736,12 +740,11 @@ fn check_var_names(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast
     if !is_ref && g.types[t].k == TK.Slice && is_place(g, a, init) && g.nty[init] >= 0 && (g.types[settle(g, g.nty[init])].k == TK.Arr || g.types[settle(g, g.nty[init])].k == TK.Array) { r = owner(g, a, init); }
     if temp_bound(g, a, src, hast::at(a, names, 0), init, t, is_ref, r) || (!is_ref && no_temp_field(g, a, init)) { return; } g.scopes[g.scopes.len - 1].rdepth = r.depth;
     g.scopes[g.scopes.len - 1].rname = r.name;
-    if r2.name != -2 && (r2.name != r.name || r2.depth != r.depth) { g.scopes[g.scopes.len - 1].rdepth2 = r2.depth; g.scopes[g.scopes.len - 1].rname2 = r2.name; }
+    if r2.name != -2 && (r2.name != r.name || r2.depth != r.depth) { g.scopes[g.scopes.len - 1].rdepth2 = r2.depth; g.scopes[g.scopes.len - 1].rname2 = r2.name; } if is_ref && branch_place(g, a, init) { add_branch_owners(g, a, g.scopes.len - 1, init); } copy_init_extra_roots(g, a, g.scopes.len - 1, init, is_ref);
     g.scopes[g.scopes.len - 1].onames = !is_ref && !mutable && let_names(g, a, src, init, t, hast::at(a, names, 0));
-    note_opt_source(g, a, init, t);
-    note_decl_terms(g, a, g.scopes.len - 1, init, is_ref, t); if !is_ref && holds_view(g, t) && init >= 0 { add_copy_roots(g, a, g.scopes.len - 1, init, t, 0); }   // (the terms its binding gives it, retterms.honk; a copy holds what each storage it may be read out of holds, §5.1)
-    res(g, e, R_LOCAL, off);
-    g.nref[e] = is_ref;
-    g.nty[e] = t;
+    g.scopes[g.scopes.len - 1].unseen_rs = if init >= 0 && (is_ref || holds_view(g, t)) { unseen_call_key(g, a, init, 0) } else { -1 };
+    note_opt_source(g, a, init, t); note_nl_flow_expr(g, a, hast::at(a, names, 0), init, 0);
+    note_decl_terms(g, a, g.scopes.len - 1, init, is_ref, t); if !is_ref && holds_view(g, t) && init >= 0 { add_copy_roots(g, a, g.scopes.len - 1, init, t, 0); add_call_perform_roots(g, a, src, g.scopes.len - 1, init); }   // (the terms its binding gives it, retterms.honk; a copy holds what each storage it may be read out of holds, §5.1)
+    res(g, e, R_LOCAL, off); g.nref[e] = is_ref; g.nty[e] = t;
     note_freeze(g, a, src, e, init, hast::at(a, names, 0), off, is_ref && g.scopes[g.scopes.len - 1].right == 3);
 }

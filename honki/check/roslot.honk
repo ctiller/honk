@@ -9,6 +9,36 @@ import .expr;
 import .places;
 import .kwblock;
 import .constness;
+import .array;
+import .rterms;
+import .nonneg;
+
+// Whether expression e directly names a `const append` reference/optional (`right == 4`)
+// not reached through a read-only container (§9.5, §9.6).
+fn is_ca_ref(g: Prog&, a: hast::Ast&, e: i64, src: const u8[:] = "") -> bool {
+    let x = match a.nodes[e].e { Unary u => { if u.op == htok::Kind.BitAnd { u.expr } else { e } }, _ => { e } };
+    match a.nodes[x].e {
+        Dot d => {
+            if read_only_path(g, a, d.obj) { return false; }
+            if g.nref[x] { return field_ref_right(g, d.obj, x) == 4; }
+        },
+        Index _ => { if read_only_path(g, a, x) { return false; } },
+        If ix => { return ix.else_b >= 0 && is_ca_ref(g, a, bare_tail(a, ix.then_b), src) && is_ca_ref(g, a, bare_tail(a, ix.else_b), src); },
+        Block b => { return b.tail >= 0 && is_ca_ref(g, a, b.tail, src); },
+        Call _ => { if ro_instance(g, a, x, 0, true, src) { return false; } },
+        _ => {},
+    }
+    if g.nty[x] >= 0 && (g.types[g.nty[x]].k == TK.Ref || g.types[g.nty[x]].k == TK.Opt) && g.types[g.nty[x]].b == 4 { return true; }
+    match a.nodes[x].e {
+        Ident _ => {
+            if g.nres[x] == R_UPVAL { let u = upvalue_scope(g, x); return u >= 0 && g.snaps[u].is_ref && g.snaps[u].right == 4 && (g.snaps[u].wright || local_rkey(g, g.snaps[u].rtm) == 0); }
+            let k = scope_of(g, x);
+            return k >= 0 && g.scopes[k].is_ref && g.scopes[k].right == 4 && (g.scopes[k].wright || local_rkey(g, g.scopes[k].rtm) == 0);
+        },
+        _ => {},
+    }
+    return false;
+}
 
 // Reports e, stored in a slot of type slot (the local dest, when an
 // assignment names one), when what it holds is read-only and the slot is a
@@ -21,8 +51,8 @@ fn ro_store(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, slot: i64, dest: 
     let sl = st.k == TK.Slice && st.b == 0;
     // A T? slot holds a T& (§3.8): storage it names is judged as a T&
     // slot's (an optional's value is not judged here).
-    let op = st.k == TK.Opt && st.b == 0 && g.nty[e] >= 0 && g.types[settle(g, g.nty[e])].k != TK.Opt;
-    if !sl && !(st.k == TK.Ref && st.b == 0) && !op {
+    let op = st.k == TK.Opt && (st.b == 0 || st.b == 4);
+    if !sl && !(st.k == TK.Ref && (st.b == 0 || st.b == 4)) && !op {
         return;
     }
     let rk = if op {
@@ -31,8 +61,9 @@ fn ro_store(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, slot: i64, dest: 
         st.k
     };
     g.ro_inst = false;
-    let x = ro_part(g, a, e, sl);
+    let x = ro_part(g, a, e, sl, st.b == 4, src);
     if x < 0 {
+        if (st.k == TK.Ref && st.b == 0) || (op && (g.nty[e] < 0 || g.types[settle(g, g.nty[e])].k != TK.Opt)) { note_wref(g, a, src, e, a.nodes[e].pos); }
         note_store(g, a, src, e, slot, dest);
         return;
     }
@@ -57,17 +88,28 @@ fn ro_store(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, slot: i64, dest: 
 // -1: a const slice, a string literal, a slice or an array reached through
 // a read-only path (for a slice slot); a const reference, or storage
 // reached through a read-only path (for a reference slot).
-fn ro_part(g: Prog&, a: hast::Ast&, e: i64, slice: bool) -> i64 {
+fn ro_part(g: Prog&, a: hast::Ast&, e: i64, slice: bool, ca_ok: bool = false, src: const u8[:] = "") -> i64 {
     match a.nodes[e].e {
+        Unary u => {
+            if u.op == htok::Kind.BitAnd {
+                return ro_part(g, a, u.expr, slice, ca_ok, src);
+            }
+        },
+        Block b => {
+            if b.tail >= 0 {
+                return ro_part(g, a, b.tail, slice, ca_ok, src);
+            }
+            return -1;
+        },
         If x => {
             if x.else_b < 0 {
                 return -1;
             }
-            let t = ro_part(g, a, bare_tail(a, x.then_b), slice);
+            let t = ro_part(g, a, bare_tail(a, x.then_b), slice, ca_ok, src);
             return if t >= 0 {
                 t
             } else {
-                ro_part(g, a, bare_tail(a, x.else_b), slice)
+                ro_part(g, a, bare_tail(a, x.else_b), slice, ca_ok, src)
             };
         },
         StrLit _ => {
@@ -77,9 +119,15 @@ fn ro_part(g: Prog&, a: hast::Ast&, e: i64, slice: bool) -> i64 {
                 -1
             };
         },
+        Slice s => {
+            let st = if g.nty[s.obj] >= 0 { g.types[settle(g, g.nty[s.obj])].k } else { TK.Unit };
+            if slice && (read_only_path(g, a, s.obj) || binder_view(g, a, s.obj) || (st != TK.Slice && match_copy(g, a, s.obj))) {
+                return e;
+            }
+        },
         // (a reference result is as writable as what the callee returns)
         Call _ => {
-            if ro_instance(g, a, e, 0) || (!slice && g.nref[e] && returns_read_only(g, a, e)) {
+            if ro_instance(g, a, e, 0, ca_ok, src) || (!slice && g.nref[e] && returns_read_only(g, a, e)) {
                 g.ro_inst = true;
                 return e;
             }
@@ -92,23 +140,27 @@ fn ro_part(g: Prog&, a: hast::Ast&, e: i64, slice: bool) -> i64 {
     }
     let u = g.types[settle(g, t)];
     if slice {
-        // (a slice read through a read-only path is read-only, §9.5)
+        // (a slice read through a read-only path or taken directly into a
+        // temporary is read-only, §9.5)
         if u.k == TK.Slice && (u.b == 1 || (is_place(g, a, e) && read_only_path(g, a, e))) {
             return e;
         }
-        if (u.k == TK.Array || u.k == TK.Arr) && is_place(g, a, e) && (read_only_path(g, a, e) || binder_view(g, a, e)) {
+        if (u.k == TK.Array || u.k == TK.Arr) && (!is_place(g, a, e) || read_only_path(g, a, e) || binder_view(g, a, e) || match_copy(g, a, e)) {
             return e;
         }
         return -1;
     }
-    if u.k == TK.Ref {
-        return if u.b == 1 || ref_of_read_only(g, a, e) {
+    if !slice && ca_ok && is_ca_ref(g, a, e, src) {
+        return -1;
+    }
+    if u.k == TK.Ref || u.k == TK.Opt {
+        return if u.b == 1 || u.b == 4 || ref_of_read_only(g, a, e) || (is_place(g, a, e) && read_only_path(g, a, e)) {
             e
         } else {
             -1
         };
     }
-    if is_place(g, a, e) && (read_only_path(g, a, e) || binder_view(g, a, e)) {
+    if is_place(g, a, e) && (read_only_path(g, a, e) || binder_view(g, a, e) || match_copy(g, a, e)) {
         return e;
     }
     return -1;
@@ -129,14 +181,25 @@ fn binder_view(g: Prog&, a: hast::Ast&, e: i64) -> bool {
         },
         Dot d => {
             let ot = g.nty[d.obj];
-            if g.nref[e] || ot < 0 || g.types[ot].k != TK.Struct {
+            let ft = g.nty[e];
+            if ft >= 0 && (g.types[settle(g, ft)].k == TK.Slice || g.types[settle(g, ft)].k == TK.Ref) {
+                return false;
+            }
+            if g.nref[e] || ot < 0 || (g.types[ot].k != TK.Struct && g.types[ot].k != TK.Variant) {
                 return false;
             }
             return binder_view(g, a, d.obj);
         },
+        Slice s => {
+            return binder_view(g, a, s.obj);
+        },
         Index x => {
             let ot = g.nty[x.obj];
-            if ot < 0 || !(g.types[ot].k == TK.Array || g.types[ot].k == TK.Arr) {
+            let et = g.nty[e];
+            if et >= 0 && (g.types[settle(g, et)].k == TK.Slice || g.types[settle(g, et)].k == TK.Ref) {
+                return false;
+            }
+            if ot < 0 || !(g.types[ot].k == TK.Array || g.types[ot].k == TK.Arr || g.types[ot].k == TK.Slice) {
                 return false;
             }
             return binder_view(g, a, x.obj);
@@ -180,8 +243,75 @@ fn match_copy(g: Prog&, a: hast::Ast&, e: i64) -> bool {
 // slice or reference result written without const, of a function given a
 // read-only view for a parameter written without const, whose constness
 // specializes to it, as the result's does.
-fn ro_instance(g: Prog&, a: hast::Ast&, e: i64, depth: i64) -> bool {
-    if depth > 8 || g.nres[e] != R_FN || g.naux[e] < 0 || g.naux[e] >= g.fns.len {
+fn is_unshadowed_param(a: hast::Ast&, src: const u8[:], fd: hast::FnDecl, lo: i64, hi: i64, tok: i64) -> bool {
+    if src.len == 0 { return false; }
+    var is_p = false;
+    for p in 0..fd.params.n {
+        if same_name(a, src, tok, a.params[hast::at(a, fd.params, p)].name) { is_p = true; }
+    }
+    if !is_p { return false; }
+    for i in 0..a.nodes.len {
+        let np = a.nodes[i].pos;
+        if np < lo || np >= hi { continue; }
+        match a.nodes[i].e {
+            VarDecl v => {
+                for j in 0..v.names.n { if same_name(a, src, tok, hast::at(a, v.names, j)) { return false; } }
+            },
+            For f => {
+                if f.name >= 0 && same_name(a, src, tok, f.name) { return false; }
+                if f.idx >= 0 && same_name(a, src, tok, f.idx) { return false; }
+            },
+            _ => {},
+        }
+    }
+    return true;
+}
+
+fn expr_is_param_ident(a: hast::Ast&, src: const u8[:], fd: hast::FnDecl, lo: i64, hi: i64, e: i64, depth: i64) -> bool {
+    if e < 0 || depth > 16 { return false; }
+    match a.nodes[e].e {
+        Ident q => { return !q.name.global && q.name.parts == 1 && is_unshadowed_param(a, src, fd, lo, hi, q.name.tok); },
+        Unary u => { return u.op == htok::Kind.BitAnd && expr_is_param_ident(a, src, fd, lo, hi, u.expr, depth + 1); },
+        Block b => { return b.tail >= 0 && expr_is_param_ident(a, src, fd, lo, hi, b.tail, depth + 1); },
+        If x => { return x.else_b >= 0 && expr_is_param_ident(a, src, fd, lo, hi, bare_tail(a, x.then_b), depth + 1) && expr_is_param_ident(a, src, fd, lo, hi, bare_tail(a, x.else_b), depth + 1); },
+        _ => { return false; },
+    }
+}
+
+fn fn_returns_direct_param(a: hast::Ast&, src: const u8[:], fi: FnInfo) -> bool {
+    if fi.decl < 0 || src.len == 0 { return false; }
+    match a.decls[fi.decl].d {
+        Fn x => {
+            let body = x.f.body;
+            if body < 0 { return false; }
+            let lo = a.nodes[body].pos;
+            let hi = a.nodes[body].end;
+            var saw_ret = false;
+            for i in 0..a.nodes.len {
+                let np = a.nodes[i].pos;
+                if np < lo || np >= hi { continue; }
+                match a.nodes[i].e {
+                    Return r => {
+                        if r.vals.n != 1 || !expr_is_param_ident(a, src, x.f, lo, hi, hast::at(a, r.vals, 0), 0) { return false; }
+                        saw_ret = true;
+                    },
+                    _ => {},
+                }
+            }
+            match a.nodes[body].e {
+                Block b => {
+                    if b.tail >= 0 { return expr_is_param_ident(a, src, x.f, lo, hi, b.tail, 0); }
+                },
+                _ => {},
+            }
+            return saw_ret;
+        },
+        _ => { return false; },
+    }
+}
+
+fn ro_instance(g: Prog&, a: hast::Ast&, e: i64, depth: i64, ca_ok: bool = false, src: const u8[:] = "") -> bool {
+    if depth > 8 || (g.nres[e] != R_FN && g.nres[e] != R_METHOD) || g.naux[e] < 0 || g.naux[e] >= g.fns.len {
         return false;
     }
     let fi = g.fns[g.naux[e]];
@@ -189,47 +319,55 @@ fn ro_instance(g: Prog&, a: hast::Ast&, e: i64, depth: i64) -> bool {
         return false;
     }
     let rt = g.types[fi.ret];
-    if !((rt.k == TK.Slice || rt.k == TK.Ref) && rt.b == 0) {
+    if !((rt.k == TK.Slice || rt.k == TK.Ref || rt.k == TK.Opt) && (rt.b == 0 || rt.b == 4)) {
         return false;
     }
-    return ro_args(g, a, e, rt.k, depth);
+    let pass_ca = ca_ok && (rt.b == 4 || (rt.b == 0 && fn_returns_direct_param(a, src, fi)));
+    return ro_args(g, a, e, if rt.k == TK.Opt { TK.Ref } else { rt.k }, depth, pass_ca, src);
 }
 
 // Whether call e gives a read-only view for a parameter of kind k (a slice
 // or reference) written without const: then its results of kind k written
 // without const are read-only in its instance (§9.5).
-fn ro_args(g: Prog&, a: hast::Ast&, e: i64, k: TK, depth: i64) -> bool {
-    if depth > 8 || g.nres[e] != R_FN || g.naux[e] < 0 || g.naux[e] >= g.fns.len {
+fn ro_args(g: Prog&, a: hast::Ast&, e: i64, k: TK, depth: i64, ca_ok: bool = false, src: const u8[:] = "") -> bool {
+    if depth > 8 || (g.nres[e] != R_FN && g.nres[e] != R_METHOD) || g.naux[e] < 0 || g.naux[e] >= g.fns.len {
         return false;
     }
     var args = hast::List { first: 0, n: 0 };
+    var recv = -1;
     match a.nodes[e].e {
         Call c => {
             args = c.args;
+            if g.nres[e] == R_METHOD {
+                match a.nodes[c.callee].e { Dot d => { recv = d.obj; }, _ => {} }
+            }
         },
         _ => {
             return false;
         }
     }
     let fi = g.fns[g.naux[e]];
-    for i in 0..args.n {
+    let extra = if recv >= 0 { 1 } else { 0 };
+    for i in 0..args.n + extra {
         if i >= fi.n {
             continue;
         }
         let pt = g.types[g.pinfo[fi.first + i].ty];
-        if !((pt.k == TK.Slice || pt.k == TK.Ref) && pt.b == 0) || pt.k != k {
+        let pk = if pt.k == TK.Opt { TK.Ref } else { pt.k };
+        if !((pt.k == TK.Slice || pt.k == TK.Ref || pt.k == TK.Opt) && pt.b == 0) || pk != k {
             continue;
         }
-        let x = hast::at(a, args, i);
-        if ro_part(g, a, x, pt.k == TK.Slice) >= 0 {
+        let x = if i < extra { recv } else { hast::at(a, args, i - extra) };
+        if ro_part(g, a, x, pt.k == TK.Slice, ca_ok && pt.k != TK.Slice, src) >= 0 {
             return true;
         }
     }
     // (and each default it omits, constness.honk)
-    for i in args.n..fi.n {
+    for i in args.n + extra..fi.n {
         let pt = g.types[g.pinfo[fi.first + i].ty];
+        let pk = if pt.k == TK.Opt { TK.Ref } else { pt.k };
         let d = param_default(a, fi, i);
-        if d >= 0 && (pt.k == TK.Slice || pt.k == TK.Ref) && pt.b == 0 && pt.k == k && ro_part(g, a, d, pt.k == TK.Slice) >= 0 {
+        if d >= 0 && (pt.k == TK.Slice || pt.k == TK.Ref || pt.k == TK.Opt) && pt.b == 0 && pk == k && ro_part(g, a, d, pt.k == TK.Slice, ca_ok && pt.k != TK.Slice, src) >= 0 {
             return true;
         }
     }

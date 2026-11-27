@@ -1,26 +1,17 @@
-# Which pool a capability names inside its handler's member body
+# Implement `super::C` in handler member bodies and update forwarding tests
 
-`docs/design/03.4-handler-scope.md` handles a member call in a handler's
-member body outside the `with` that installed it, while
-`docs/design/03.7-capability-instances.md` says nothing of what
-`Graph.nodes` names there. `honki/run/effects.honk` (`handler_at`) and
-`tests/coverage/eff_index_borrowed_pool.honk` (`last`) take it as the
-running handler's own pool, so `honki` accepts, in `handler Arena(nodes:
-append i32[>..]&) for Pool`:
+Effects §3.4 (`docs/design/03.4-handler-scope.md`) and §3.7
+(`docs/design/03.7-capability-instances.md`) specify that inside a handler's
+member body for capability `C`, `C::m(...)` and `C.p` name that handler's own
+installation and pools, while `super::C::m(...)` and `super::C.p` name the
+enclosing installation outside the `with`.
 
-```honk
-fn last() {
-    let i = (nodes.len - 1) as (u32 in Pool.nodes);
-    let outer = Pool::nodes();
-    outer[i]
-}
-```
+Currently `honki`, `honk0`, and `honkc` treat `C::m(...)` inside a member body
+as the outer installation while `C.p` names the handler's own pool. Existing
+forwarding tests `tests/effects/stdio_forward.honk` and
+`tests/errors_tc/let_assign_print_inner_stdio.honk` also rely on the old
+unqualified forwarding rule.
 
-and, with `Arena([9])` around `Arena([1, 2, 3])`, `Pool::last()` fails
-at `outer[i]` with `index 2 out of bounds (length 1)`: an index type
-indexes an array it does not bound.
-
-Options: `Graph.nodes` in a member body names the pool of the
-installation outside (as its member calls do); or the handler's own, and
-`Graph::m()` there returns a type no index of it may index; or naming a
-capability's pool in its own handler's member bodies is an error.
+Implement `super::C::m(...)` and `super::C.p`, make `C::m(...)` and `C.p` both
+name the handler's own installation inside member bodies, update those two
+tests to `super::Stdio::...`, and add pool-scoping cases.

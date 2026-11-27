@@ -56,7 +56,8 @@ changing one or both.
   gets stuck is a theorem relating the two.
 * A run is a function of the program, its inputs, one **tape** of choices
   (proofs §4.5, §5.5), and its **stack
-  parameters**, those of the target being built (§5.3) and the budget
+  parameters**, those of the target being built (§5.3, or a case's
+  `stack_reserve` frontmatter key, `docs/rules/testing.md`) and the budget
   global initializers run under (language §11.1). A call into a
   recursive cycle past the budget is `Check::stack`, as language §10.4 says.
   Floating-point operations follow IEEE 754. Executable integer arithmetic

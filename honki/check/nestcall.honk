@@ -270,53 +270,101 @@ fn alias_store(g: Prog&, a: hast::Ast&, f: i64, at: i64, pname: i64) -> bool {
     return false;
 }
 
-// Whether the store f's summary records first for its parameter d is an
-// assignment through a reference field read below its root, a parameter
-// of the function the store is in: by the declared types along the path,
-// so that it does not depend on whether that function is checked yet.
-fn thru_ref_store(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, d: i64) -> bool {
+fn place_thru_ref(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, l: i64, pos: i64, fpos: i64, want_tok: i64, depth: i64) -> i64, bool, i64 {
+    if l < 0 || depth > 4 { return -1, false, 0; }
+    let r = place_root(a, l); if r < 0 { return -1, false, 0; }
+    var ty = root_param_ty(g, a, src, r, pos); var through = false; var hops = 0;
+    if ty >= 0 && g.types[ty].k == TK.Opt { through = true; ty = settle(g, g.types[ty].a); }
+    if ty >= 0 && want_tok >= 0 {
+        var rtok = -1; match a.nodes[r].e { Ident q => { rtok = q.name.tok; }, _ => {} }
+        if rtok < 0 || !same_name(a, src, rtok, want_tok) { return -1, false, 0; }
+    }
+    if ty < 0 {
+        var tok = -1; match a.nodes[r].e { Ident q => { if q.name.parts == 1 && !q.name.global { tok = q.name.tok; } }, _ => {} }
+        if tok < 0 { return -1, false, 0; }
+        var init = -1;
+        for ni in 0..a.nodes.len {
+            if a.nodes[ni].pos < fpos || a.nodes[ni].pos >= pos || (t >= 0 && pos >= decl_scope_end(g, a, t, ni)) { continue; }
+            match a.nodes[ni].e {
+                VarDecl vd => { for vi in 0..vd.names.n { if vi < vd.inits.n && same_name(a, src, hast::at(a, vd.names, vi), tok) && (init < 0 || a.nodes[ni].pos > a.nodes[init].pos) { init = hast::at(a, vd.inits, vi); } } },
+                _ => {},
+            }
+        }
+        if init < 0 { return -1, false, 0; }
+        let ity, ithr, ihops = place_thru_ref(g, a, src, t, init, pos, fpos, want_tok, depth + 1);
+        if ity < 0 { return -1, false, 0; }
+        ty = ity; through = ithr; hops = ihops;
+    }
+    var path: i64[>..] = [];
+    var q = l;
+    while q != r && q >= 0 { path.push(q); match a.nodes[q].e { Dot x => { q = x.obj; }, Index x => { q = x.obj; }, _ => { return -1, false, 0; } } }
+    var i = path.len - 1;
+    while i >= 0 {
+        if through { hops++; through = false; }
+        let u = g.types[ty];
+        match a.nodes[path[i]].e {
+            Dot x => {
+                if u.k != TK.Struct { return -1, false, 0; }
+                let si = g.structs[u.a]; var ft = -1;
+                for j in 0..si.n { if name_text(a, src, g.flds[si.first + j].name) == name_text(a, src, x.name) { ft = settle(g, g.flds[si.first + j].ty); } }
+                if ft < 0 { return -1, false, 0; }
+                if g.types[ft].k == TK.Ref || g.types[ft].k == TK.Opt { through = true; ty = settle(g, g.types[ft].a); } else { ty = ft; }
+            },
+            _ => {
+                if u.k != TK.Array && u.k != TK.Arr && u.k != TK.Slice { return -1, false, 0; }
+                if u.k == TK.Slice { hops++; }
+                let et = settle(g, u.a);
+                if g.types[et].k == TK.Ref || g.types[et].k == TK.Opt { through = true; ty = settle(g, g.types[et].a); } else { ty = et; }
+            },
+        }
+        i--;
+    }
+    return ty, through, hops;
+}
+
+fn thru_ref_hops(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, d: i64, sp: i64, single_src: bool) -> i64 {
     let fi = g.fns[f];
     let t = top_at(g, a, a.decls[fi.decl].pos);
-    if t < 0 || g.sum_off[t] < 0 { return false; }
+    if t < 0 || g.sum_off[t] < 0 { return 0; }
     let at = g.sat[2 * (g.sum_off[t] + d)];
-    if at < 0 { return false; }
+    if at < 0 { return 0; }
+    let fpos = a.decls[fi.decl].pos; let fend = a.decls[fi.decl].end;
+    let stok = if sp >= 0 && sp < fi.n { g.pinfo[fi.first + sp].name } else { -1 };
+    var best = 0;
     for k in 0..a.nodes.len {
         match a.nodes[k].e {
             Assign s => {
-                if s.lhs.n != 1 || s.rhs.n != 1 || hast::at(a, s.rhs, 0) != at { continue; }
-                let l = hast::at(a, s.lhs, 0);
-                let r = place_root(a, l);
-                if r < 0 { return false; }
-                var ty = root_param_ty(g, a, src, r, a.nodes[k].pos);
-                if ty < 0 { return false; }
-                var path: i64[>..] = [];
-                var q = l;
-                while q != r && q >= 0 { path.push(q); match a.nodes[q].e { Dot x => { q = x.obj; }, Index x => { q = x.obj; }, _ => { return false; } } }
-                var through = false;
-                var i = path.len - 1;
-                while i >= 0 {
-                    if through { return true; }
-                    let u = g.types[ty];
-                    match a.nodes[path[i]].e {
-                        Dot x => {
-                            if u.k != TK.Struct { return false; }
-                            let si = g.structs[u.a];
-                            var ft = -1;
-                            for j in 0..si.n { if name_text(a, src, g.flds[si.first + j].name) == name_text(a, src, x.name) { ft = settle(g, g.flds[si.first + j].ty); } }
-                            if ft < 0 { return false; }
-                            if g.types[ft].k == TK.Ref { through = true; ty = settle(g, g.types[ft].a); } else { ty = ft; }
-                        },
-                        _ => { if u.k != TK.Array && u.k != TK.Arr && u.k != TK.Slice { return false; } ty = settle(g, u.a); },
-                    }
-                    i--;
+                if s.lhs.n != 1 || s.rhs.n != 1 { continue; }
+                let rhs = hast::at(a, s.rhs, 0);
+                let in_fn = a.nodes[k].pos >= fpos && a.nodes[k].pos < fend;
+                if !in_fn && rhs != at { continue; }
+                if in_fn {
+                    if stok >= 0 && !(single_src && rhs == at) {
+                        let rr = place_root(a, strip_lend(a, rhs)); var rtok = -1;
+                        if rr >= 0 { match a.nodes[rr].e { Ident q => { rtok = q.name.tok; }, _ => {} } }
+                        var rok = rtok >= 0 && same_name(a, src, rtok, stok);
+                        if !rok && rtok >= 0 { let rty, _, _ = place_thru_ref(g, a, src, t, strip_lend(a, rhs), a.nodes[k].pos, fpos, stok, 0); rok = rty >= 0; }
+                        if !rok && rr < 0 {
+                            let rlo = a.nodes[rhs].pos; let rhi = a.nodes[rhs].end;
+                            for ni in 0..a.nodes.len {
+                                if a.nodes[ni].pos < rlo || a.nodes[ni].end > rhi { continue; }
+                                match a.nodes[ni].e { Ident q => { if q.name.parts == 1 && !q.name.global { if same_name(a, src, q.name.tok, stok) { rok = true; break; } let rty, _, _ = place_thru_ref(g, a, src, t, ni, rlo, fpos, stok, 0); if rty >= 0 { rok = true; break; } } }, _ => {} }
+                            }
+                        }
+                        if !rok { continue; }
+                    } else if rhs != at && s.op != htok::Kind.DotAssign { continue; }
                 }
-                return false;
+                let wt = if in_fn { g.pinfo[fi.first + d].name } else { -1 };
+                let ty, thr, hops0 = place_thru_ref(g, a, src, if in_fn { t } else { -1 }, hast::at(a, s.lhs, 0), a.nodes[k].pos, if in_fn { fpos } else { 0 }, wt, 0);
+                let hops1 = hops0 + (if thr && s.op != htok::Kind.DotAssign { 1 } else { 0 }); let hops = if !in_fn && (hops1 > 0 || ty >= 0) { 64 } else { hops1 };
+                if hops > best && (s.op == htok::Kind.DotAssign || (ty >= 0 && holds_view(g, ty))) { best = hops; }
             },
             _ => {},
         }
     }
-    return false;
+    return best;
 }
+fn thru_ref_store(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, d: i64) -> bool { return thru_ref_hops(g, a, src, f, d, -1, false) > 0; }
 
 // The pointee type of parameter r (an identifier) of the function whose
 // body holds pos, by its declaration, or -1 when r names no parameter.
@@ -385,39 +433,8 @@ fn local_rebind(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, tok: i64, pos
 // the stored reference must outlive each storage those references may
 // name that can hold one to its pointee (§9.2 Store, §9.5).
 fn held_class_store(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, f: i64, recv: i64, args: hast::List, d: i64, sm: u64, dx: i64) {
-    let pr = place_root(a, strip_lend(a, dx));
-    let k0 = if pr >= 0 && pr == strip_lend(a, dx) { scope_of(g, pr) } else { -1 };
-    if failed(g) || k0 < 0 || g.scopes[k0].is_ref || !thru_ref_store(g, a, src, f, d) { return; }
-    // (the storages reached, two references deep at most: scopes)
-    var ks: i64[>..] = [k0];
-    var i = 0;
-    while i < ks.len && i < 64 {
-        let h = g.scopes[ks[i]];
-        var rs: i64[>..] = [h.rdepth, h.rname, h.rdepth2, h.rname2];
-        var x = if h.is_ref { -1 } else { h.xr };
-        while x >= 0 { rs.push(g.xroots[x]); rs.push(g.xroots[x + 1]); x = g.xroots[x + 2]; }
-        var j = 0;
-        while j < rs.len { if rs[j + 1] >= 0 { for q in 0..g.scopes.len { let c = g.scopes[q]; if c.name == rs[j + 1] && c.depth == rs[j] && !c.is_ref && !c.fnv { var seen = false; for z in ks { seen = seen || z == q; } if !seen { ks.push(q); } } } } j += 2; }
-        i++;
-    }
-    let fi = g.fns[f];
-    for s in 0..fi.n {
-        if s >= 64 || (sm >> s) & 1 == 0 || s == d { continue; }
-        let sx = arg_at(a, recv, args, s);
-        let st = g.types[settle(g, g.pinfo[fi.first + s].ty)];
-        if sx < 0 || st.k != TK.Ref || holds_view(g, st.a) || !is_place(g, a, strip_lend(a, sx)) { continue; }
-        let r = owner(g, a, strip_lend(a, sx));
-        if r.name < 0 { continue; }
-        for q in ks {
-            let c = g.scopes[q];
-            if q == k0 || c.depth >= r.depth || !refers_to(g, settle(g, c.ty), settle(g, st.a)) { continue; }
-            var m: u8[>..] = [];
-            let rn = name_text(a, src, r.name);
-            format(m, f"call {name_text(a, src, fi.name)} stores a reference rooted at {rn} into what its parameter {name_text(a, src, g.pinfo[fi.first + d].name)} leads to, which may be {name_text(a, src, c.name)}, which {rn} does not outlive");
-            error(g, a.nodes[e].pos, m);
-            return;
-        }
-    }
+    if failed(g) { return; }
+    check_held_class_targets(g, a, src, e, f, recv, args, d, sm, dx);
 }
 
 // A value of a local given for f's by-value parameter d, holding writable
@@ -548,12 +565,7 @@ fn inner_fn(a: hast::Ast&, d: i64, pos: i64) -> bool {
     }
     return false;
 }
-
-
-// Whether `p.resize(m)` in nested function nf's body shrinks a grow-shrink
-// array back to a length its body recorded: the m in force there a `let`
-// of nf's body initialized to p.len on the same variable (§5.2 shrinking
-// back under append, item 1), which is no shrink at a call.
+// Whether `p.resize(m)` in nested function nf's body shrinks a grow-shrink back to a recorded len.
 fn shrink_back(g: Prog&, a: hast::Ast&, src: const u8[:], nf: i64, p: i64, m: i64) -> bool {
     var pt = -1;
     match a.nodes[p].e { Ident q => { pt = q.name.tok; }, _ => { return false; } }
@@ -583,11 +595,7 @@ fn shrink_back(g: Prog&, a: hast::Ast&, src: const u8[:], nf: i64, p: i64, m: i6
     return false;
 }
 
-// The declaration of nested function nf's body that plain name m, in that
-// body, refers to where it stands: the latest one of its name whose block
-// holds m (§2 scopes); -1 when none does (a parameter's or a capture's) or
-// any other binder of the name (a loop variable, a pattern's) comes
-// between that declaration and m.
+// The declaration of nested function nf's body that plain name m refers to.
 fn let_at(g: Prog&, a: hast::Ast&, src: const u8[:], nf: i64, m: i64) -> i64 {
     var mt = -1;
     match a.nodes[m].e { Ident q => { if q.name.parts != 1 || q.name.global { return -1; } mt = q.name.tok; }, _ => { return -1; } }

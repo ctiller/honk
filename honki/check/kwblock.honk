@@ -8,11 +8,13 @@ import .decls;
 import .expr;
 import .stmt;
 import .roots;
+import .loopjudge;
 import .floats;
 import .litjoin;
 import .optional;
 import .linear;
 import .rootstruct;
+import .inpool;
 
 // A `block` counts in g.loops as this many loops: a break target that a
 // continue passes through (§6.4).
@@ -64,6 +66,7 @@ fn check_kw_block(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, stmts: hast
         mark_empties(g, a, tail);
     }   // (a [] tail takes the breaks' type, §6.4)
     let lbp = loop_breaks_begin(g);
+    let brm, brt, brns = brk_roots_begin(g);
     let t = check_block(g, a, src, stmts, tail, want);
     g.empties.resize(em);
     // What holds past it holds at its end and at every break (§6.4).
@@ -72,6 +75,7 @@ fn check_kw_block(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, stmts: hast
     }
     g.narrowed.resize(nm);
     loop_breaks_end(g, lbp);
+    brk_roots_end(g, brm, brt, brns);
     let blo = g.brk_lm;
     let bhi = g.brk_n;
     g.brk_n = g.brk_lm;
@@ -105,7 +109,18 @@ fn check_kw_block(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, stmts: hast
     // Array values join at their shape (§6.4 rule 5).
     let sj = tail_shape(g, a, src, tail, t, vt, blo, bhi);
     if sj >= 0 {
+        check_blk_slice_breaks(g, a, src, e, sj, blo, bhi);
         return sj;
+    }
+    if want < 0 { let tsj = tail_slice_join(g, a, src, e, t, vt, blo, bhi); if tsj >= 0 { return tsj; } }
+    // A string-literal break adapts to an interpolated-literal tail as u8[>..] (§6.4 rule 1, §3.7).
+    if want < 0 && owned_u8_arr(g, t) && is_fstr_tail(a, tail) {
+        var all_str = true;
+        for i in blo..bhi { let bx = g.brk_vals[i]; if g.nty[bx] != g.t_str && !(owned_u8_arr(g, g.nty[bx]) && is_fstr_tail(a, bx)) { all_str = false; } }
+        if all_str {
+            for i in blo..bhi { let x = g.brk_vals[i]; if g.nty[x] == g.t_str { conv_branch(g, x, g.t_str, t); g.nx[g.brk_es[i]] = size(g, t); } }
+            return t;
+        }
     }
     // Stored fixed arrays of different lengths join at an owned T[], each
     // copied into it (§6.4 rule 5), the breaks then carrying its cells.
@@ -190,6 +205,14 @@ fn break_join(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, t: i64) -> bool
         let x = g.brk_vals[i];
         conv(g, x, check(g, a, src, x, t), t);
     }
+    return true;
+}
+
+fn str_break_join(g: Prog&, a: hast::Ast&, v: i64, t: i64) -> bool {
+    if g.brk_n == g.brk_lm || g.brk_ty < 0 || g.types[g.brk_ty].k != TK.Slice || g.types[g.brk_ty].a != g.t_u8 || !owned_u8_arr(g, t) || !is_fstr_tail(a, v) { return false; }
+    for i in g.brk_lm..g.brk_n { if g.nty[g.brk_vals[i]] != g.t_str { return false; } }
+    g.brk_ty = t;
+    for i in g.brk_lm..g.brk_n { let x = g.brk_vals[i]; conv_branch(g, x, g.t_str, t); g.nx[g.brk_es[i]] = size(g, t); }
     return true;
 }
 
@@ -291,6 +314,83 @@ fn join(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, x: i64, y: i64) -> 
     return x;
 }
 
+fn owned_u8_arr(g: Prog&, t: i64) -> bool {
+    return t >= 0 && g.types[t].k == TK.Arr && g.types[t].b == A_GROW && g.types[t].a == g.t_u8;
+}
+
+fn is_str_or_fstr_tail(a: hast::Ast&, e: i64) -> bool {
+    if e < 0 { return false; }
+    match a.nodes[e].e {
+        StrLit _ => { return true; },
+        FStr _ => { return true; },
+        Block b => { return !b.keyword && b.tail >= 0 && is_str_or_fstr_tail(a, b.tail); },
+        If x => { return x.else_b >= 0 && is_str_or_fstr_tail(a, x.then_b) && is_str_or_fstr_tail(a, x.else_b); },
+        Match m => {
+            if m.arms.n == 0 { return false; }
+            for i in 0..m.arms.n { let r = a.arms[hast::at(a, m.arms, i)]; if r.expansion >= 0 || !is_str_or_fstr_tail(a, r.body) { return false; } }
+            return true;
+        },
+        _ => {}
+    }
+    return false;
+}
+
+fn is_fstr_tail(a: hast::Ast&, e: i64) -> bool {
+    if e < 0 { return false; }
+    match a.nodes[e].e {
+        FStr _ => { return true; },
+        Block b => { return !b.keyword && b.tail >= 0 && is_fstr_tail(a, b.tail); },
+        If x => { return x.else_b >= 0 && is_str_or_fstr_tail(a, x.then_b) && is_str_or_fstr_tail(a, x.else_b) && (is_fstr_tail(a, x.then_b) || is_fstr_tail(a, x.else_b)); },
+        Match m => {
+            if m.arms.n == 0 { return false; }
+            var any = false;
+            for i in 0..m.arms.n {
+                let r = a.arms[hast::at(a, m.arms, i)];
+                if r.expansion >= 0 || !is_str_or_fstr_tail(a, r.body) { return false; }
+                if is_fstr_tail(a, r.body) { any = true; }
+            }
+            return any;
+        },
+        _ => {}
+    }
+    return false;
+}
+
+fn promote_fstr(g: Prog&, a: hast::Ast&, e: i64, t: i64) {
+    if e < 0 {
+        return;
+    }
+    match a.nodes[e].e {
+        FStr _ => {
+            g.nty[e] = t;
+        },
+        Block b => {
+            if !b.keyword && b.tail >= 0 {
+                promote_fstr(g, a, b.tail, t);
+                if g.nty[b.tail] == t {
+                    g.nty[e] = t;
+                }
+            }
+        },
+        If x => {
+            if x.else_b >= 0 && is_fstr_tail(a, x.then_b) && is_fstr_tail(a, x.else_b) {
+                promote_fstr(g, a, x.then_b, t);
+                promote_fstr(g, a, x.else_b, t);
+                g.nty[e] = t;
+            }
+        },
+        Match m => {
+            if is_fstr_tail(a, e) {
+                for i in 0..m.arms.n {
+                    promote_fstr(g, a, a.arms[hast::at(a, m.arms, i)].body, t);
+                }
+                g.nty[e] = t;
+            }
+        },
+        _ => {}
+    }
+}
+
 // The type an if's branches (tb of type t, eb of f) join at, each
 // converted to it: a destination's float type when each is a literal or
 // an integer (§6.3: the width follows the destination), a literal branch
@@ -307,9 +407,35 @@ fn branch_join(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, tb: i64, eb:
             f0 = settle(g, check(g, a, src, eb, t0));
         }
     }
+    if want < 0 {
+        if owned_u8_arr(g, f0) && t0 >= 0 && g.types[t0].k == TK.Slice && g.types[t0].a == g.t_u8 && is_fstr_tail(a, tb) {
+            promote_fstr(g, a, tb, f0);
+            t0 = f0;
+        } else if owned_u8_arr(g, t0) && f0 >= 0 && g.types[f0].k == TK.Slice && g.types[f0].a == g.t_u8 && is_fstr_tail(a, eb) {
+            promote_fstr(g, a, eb, t0);
+            f0 = t0;
+        } else if owned_u8_arr(g, t0) && is_fstr_tail(a, tb) && f0 >= 0 && g.types[f0].k == TK.Arr && g.types[f0].b == A_VAR && g.types[f0].a == g.t_u8 {
+            if !failed(g) {
+                var m: u8[>..] = [];
+                m.append("branches have mismatched types: u8[>..] vs ");
+                type_name(g, a, src, f0, m);
+                error(g, pos, m);
+            }
+            return t0;
+        } else if owned_u8_arr(g, f0) && is_fstr_tail(a, eb) && t0 >= 0 && g.types[t0].k == TK.Arr && g.types[t0].b == A_VAR && g.types[t0].a == g.t_u8 {
+            if !failed(g) {
+                var m: u8[>..] = [];
+                m.append("branches have mismatched types: ");
+                type_name(g, a, src, t0, m);
+                m.append(" vs u8[>..]");
+                error(g, pos, m);
+            }
+            return t0;
+        }
+    }
     // At an optional reference destination each branch binds by reference
     // (§4.1): storage of its pointee is then a reference to it.
-    if want >= 0 && g.types[want].k == TK.Opt && opt_branches(g, a, src, tb, eb, t0, f0, want) {
+    if want >= 0 && g.types[want].k == TK.Opt && opt_branches(g, a, src, pos, tb, eb, t0, f0, want) {
         return want;
     }
     // A reference beside its pointee's value reads as that value (§3.8).
@@ -326,28 +452,14 @@ fn branch_join(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, tb: i64, eb:
     // A branch of null beside storage, for an optional destination: the
     // optional, naming that storage or nothing (§3.8).
     if want >= 0 && g.types[want].k == TK.Opt && (t == g.t_null || f == g.t_null) && t >= 0 && f >= 0 {
-        let other = if t == g.t_null {
-            f
-        } else {
-            t
-        };
-        if other == g.t_never || other == g.t_null || widens(g, other, want) || settle(g, other) == settle(g, g.types[want].a) {
-            return want;
-        }
+        let other = if t == g.t_null { f } else { t };
+        if other == g.t_never || other == g.t_null || widens(g, other, want) || settle(g, other) == settle(g, g.types[want].a) { return want; }
     }
     // At a fixed array's destination, array branches of other lengths do
     // not widen: the offending branch is reported (§6.4 rule 5, tools §7.2).
     if want >= 0 && t >= 0 && f >= 0 && g.types[settle(g, want)].k == TK.Array && g.types[t].k == TK.Array && g.types[f].k == TK.Array && t != f && !failed(g) {
-        let bad = if settle(g, want) == t {
-            eb
-        } else {
-            tb
-        };
-        mismatch(g, a, src, a.nodes[bare_tail(a, bad)].pos, settle(g, want), if bad == eb {
-            f
-        } else {
-            t
-        });
+        let bad = if settle(g, want) == t { eb } else { tb };
+        mismatch(g, a, src, a.nodes[bare_tail(a, bad)].pos, settle(g, want), if bad == eb { f } else { t });
         return want;
     }
     // Arrays at a slice's destination join as that slice, viewing the
@@ -356,32 +468,23 @@ fn branch_join(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, tb: i64, eb:
         let e = settle(g, g.types[settle(g, want)].a);
         // (branches all literals are literal-like instead, rule 6)
         if settle(g, g.types[t].a) == e && settle(g, g.types[f].a) == e && (is_place(g, a, bare_tail(a, tb)) || is_place(g, a, bare_tail(a, eb))) {
-            view_branch(g, a, tb);
-            view_branch(g, a, eb);
-            conv_branch(g, tb, t, settle(g, want));
-            conv_branch(g, eb, f, settle(g, want));
+            view_branch(g, a, tb); view_branch(g, a, eb);
+            conv_branch(g, tb, t, settle(g, want)); conv_branch(g, eb, f, settle(g, want));
             return settle(g, want);
         }
     }
     var j = join(g, a, src, pos, t, f);
-    var tt = t;
-    var ft = f;
+    var tt = t; var ft = f;
     let ta = adapts(g, a, src, bare_tail(a, tb));
     let fa = adapts(g, a, src, bare_tail(a, eb));
     if !failed(g) && want >= 0 && is_float(g, want) && is_float(g, j) && j != want && (ta || is_int(g, t)) && (fa || is_int(g, f)) {
-        if ta {
-            tt = check(g, a, src, tb, want);
-        }
-        if fa {
-            ft = check(g, a, src, eb, want);
-        }
+        if ta { tt = check(g, a, src, tb, want); }
+        if fa { ft = check(g, a, src, eb, want); }
         j = want;
     } else if !failed(g) && ta && !fa && f != j && f != g.t_never && (is_int(g, f) || is_float(g, f)) {
         // A literal branch beside a typed one takes its type (§6.3).
         tt = check(g, a, src, tb, f);
-        if !failed(g) {
-            j = f;
-        }
+        if !failed(g) { j = f; }
     }
     conv_branch(g, tb, tt, j);
     conv_branch(g, eb, ft, j);
@@ -394,7 +497,46 @@ fn branch_join(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, tb: i64, eb:
 // that is one; each storage branch is then judged as storage stored in
 // want, and marked bound by reference (Prog.nborrow), evaluated as a
 // reference to it (Prog.nwant).
-fn opt_branches(g: Prog&, a: hast::Ast&, src: const u8[:], tb: i64, eb: i64, t: i64, f: i64, want: i64) -> bool {
+fn block_tail(a: hast::Ast&, e: i64) -> i64 {
+    var cur = e;
+    for _ in 0..32 {
+        match a.nodes[cur].e { Block b => { if b.tail >= 0 { cur = b.tail; } else { return cur; } }, _ => { return cur; } }
+    }
+    return cur;
+}
+
+fn is_opt_param_if(a: hast::Ast&, root: i64, pos: i64) -> bool {
+    if root < 0 { return false; }
+    let t = block_tail(a, root);
+    if a.nodes[root].pos == pos || a.nodes[t].pos == pos { return true; }
+    match a.nodes[t].e {
+        If x => { return is_opt_param_if(a, x.then_b, pos) || (x.else_b >= 0 && is_opt_param_if(a, x.else_b, pos)); },
+        Match m => { for i in 0..m.arms.n { if is_opt_param_if(a, a.arms[hast::at(a, m.arms, i)].body, pos) { return true; } } },
+        With w => { return is_opt_param_if(a, w.body, pos); },
+        _ => {},
+    }
+    return false;
+}
+
+// A non-body block's tail at an optional reference destination (§4.1, §3.9):
+// storage of the pointee (or a reference/optional to it) binds by reference.
+fn opt_block_tail(g: Prog&, a: hast::Ast&, src: const u8[:], tail: i64, tt: i64, want: i64) -> i64 {
+    if want < 0 || g.types[want].k != TK.Opt || failed(g) || tt < 0 { return tt; }
+    let tk = g.types[tt].k;
+    if (tk == TK.Ref || tk == TK.Opt) && widens(g, tt, want) {
+        if g.types[want].d != 0 { into_pool(g, a, src, tail, g.types[want].d); }
+        return want;
+    }
+    if storage_branch(g, a, tail, tt, settle(g, g.types[want].a)) {
+        if !is_opt_param_if(a, g.opt_param, a.nodes[tail].pos) { ro_store(g, a, src, tail, want); }
+        if g.types[want].d != 0 { into_pool(g, a, src, tail, g.types[want].d); }
+        g.nborrow[tail] = true; g.nwant[tail] = true;
+        return want;
+    }
+    return tt;
+}
+
+fn opt_branches(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, tb: i64, eb: i64, t: i64, f: i64, want: i64) -> bool {
     if t < 0 || f < 0 || failed(g) {
         return false;
     }
@@ -406,15 +548,16 @@ fn opt_branches(g: Prog&, a: hast::Ast&, src: const u8[:], tb: i64, eb: i64, t: 
     if !(xs || ys) || !(xs || ref_branch(g, t, want)) || !(ys || ref_branch(g, f, want)) {
         return false;
     }
-    // (each judged as storage given to a T& slot is: read-only storage
-    // only in a const one, §9.5)
+    // (slot destinations reject read-only storage here; function parameters
+    // specialize constness via judge_constness, §9.5)
+    let allow_ro = is_opt_param_if(a, g.opt_param, pos);
     if xs {
-        ro_store(g, a, src, x, want);
+        if !allow_ro { ro_store(g, a, src, x, want); }
         g.nborrow[x] = true;
         g.nwant[x] = true;
     }
     if ys && !failed(g) {
-        ro_store(g, a, src, y, want);
+        if !allow_ro { ro_store(g, a, src, y, want); }
         g.nborrow[y] = true;
         g.nwant[y] = true;
     }
@@ -462,9 +605,21 @@ fn view_branch(g: Prog&, a: hast::Ast&, b: i64) {
 // checked as t: that one's, but the usage's where it gave none, or where
 // the usage is an owned array, into which each branch is copied or built
 // with no slice join (§6.4 rule 7).
-fn else_want(g: Prog&, t: i64, want: i64) -> i64 {
+fn else_want(g: Prog&, a: hast::Ast&, tb: i64, eb: i64, t: i64, want: i64) -> i64 {
     if t == g.t_never || t == g.t_empty {
         return want;
+    }
+    if want < 0 && t >= 0 {
+        let st = settle(g, t);
+        if t == g.t_str && is_fstr_tail(a, eb) {
+            return -1;
+        }
+        if (owned_u8_arr(g, st) || (g.types[st].k == TK.Slice && g.types[st].a == g.t_u8)) && is_fstr_tail(a, tb) {
+            return -1;
+        }
+        if g.types[st].k == TK.Arr && g.types[st].b == A_VAR && is_fstr_tail(a, eb) {
+            return -1;
+        }
     }
     let w = if want >= 0 {
         g.types[settle(g, want)]

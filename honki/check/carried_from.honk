@@ -1,0 +1,456 @@
+// Long-distance return (`return ... from f`, language §7.9) carried-value
+// check: values returned across frames may carry only references to globals
+// or static data, reference parameters of f (or of an intermediate function
+// whose calls answer for them), or variables declared in an ancestor of f.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .places;
+import .roots;
+import .retroots;
+import .blockstore;
+
+fn dest_mode(g: Prog&, t: i64) -> i64 {
+    if t < 0 { return 2; }
+    let k = g.types[settle(g, t)].k;
+    if k == TK.Ref { return 0; }
+    if k == TK.Opt { return 1; }
+    if k == TK.Slice { return 3; }
+    return 2;
+}
+
+// A long-distance return (§7.9) of a value holding references carries
+// only references to globals or static data: the frames it leaves end
+// (§9.1). Reported at pos, the return.
+fn carries_static(g: Prog&, a: hast::Ast&, f: i64, v: i64, pos: i64) {
+    if failed(g) || g.cur == f || !holds_view(g, g.fns[f].ret) {
+        return;
+    }
+    if !carried_leaves(g, a, f, v, pos, 0, dest_mode(g, g.fns[f].ret)) {
+        error(g, pos, "a long-distance return may only carry references to globals or static data");
+    }
+}
+
+fn carries_static_tuple(g: Prog&, a: hast::Ast&, f: i64, vals: hast::List, pos: i64) {
+    if failed(g) || g.cur == f || !is_tuple(g, g.fns[f].ret) {
+        return;
+    }
+    let si = g.structs[g.types[g.fns[f].ret].a];
+    for i in 0..vals.n {
+        if i >= si.n || failed(g) { return; }
+        let ft = g.flds[si.first + i].ty;
+        if !holds_view(g, ft) { continue; }
+        if !carried_leaves(g, a, f, hast::at(a, vals, i), pos, 0, dest_mode(g, ft)) {
+            error(g, pos, "a long-distance return may only carry references to globals or static data");
+            return;
+        }
+    }
+}
+
+fn snap_roots_le(g: Prog&, c: Scope, max_depth: i64) -> bool {
+    if c.rdepth > max_depth { return false; }
+    if c.rname2 != -2 && c.rdepth2 > max_depth { return false; }
+    var q = c.xr;
+    while q >= 0 {
+        if g.xroots[q] > max_depth { return false; }
+        q = g.xroots[q + 2];
+    }
+    return true;
+}
+
+fn has_fn_targ(g: Prog&, a: hast::Ast&, cf: i64) -> bool {
+    if cf < 0 || g.fns[cf].tmpl < 0 { return false; }
+    let gens = fn_generics(a, g.fns[g.fns[cf].tmpl].decl);
+    for j in 0..gens.n {
+        if g.targs[g.fns[cf].targs + j].ty <= -2 { return true; }
+    }
+    return false;
+}
+
+fn fn_param_index(g: Prog&, fn_: i64, name: i64) -> i64 {
+    if fn_ < 0 || name < 0 { return -1; }
+    let fi = g.fns[fn_];
+    for i in 0..fi.n {
+        if g.pinfo[fi.first + i].name == name { return i; }
+    }
+    return -1;
+}
+
+fn cap_may_mutate_in_blk(g: Prog&, a: hast::Ast&, blk_node: i64, cap_idx: i64) -> bool {
+    if blk_node < 0 || cap_idx < 0 { return true; }
+    let lo = a.nodes[blk_node].pos;
+    let hi = a.nodes[blk_node].end;
+    for ni in 0..a.nodes.len {
+        let np = a.nodes[ni].pos;
+        if np < lo || np >= hi { continue; }
+        match a.nodes[ni].e {
+            Assign asgn => {
+                for j in 0..asgn.lhs.n {
+                    let r = place_root(a, hast::at(a, asgn.lhs, j));
+                    if r >= 0 && g.nres[r] == R_UPVAL && g.ncapture[r] == cap_idx { return true; }
+                }
+            },
+            Call c => {
+                for j in 0..c.args.n {
+                    let r = place_root(a, strip_lend(a, hast::at(a, c.args, j)));
+                    if r >= 0 && g.nres[r] == R_UPVAL && g.ncapture[r] == cap_idx { return true; }
+                }
+                match a.nodes[c.callee].e {
+                    Dot d => {
+                        let r = place_root(a, strip_lend(a, d.obj));
+                        if r >= 0 && g.nres[r] == R_UPVAL && g.ncapture[r] == cap_idx { return true; }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+fn upval_scope_ok(g: Prog&, a: hast::Ast&, f: i64, nx: i64, cap_idx: i64, c: Scope, read_view: bool, pos: i64) -> bool {
+    var up = g.cur;
+    for step in 0..nx { if up >= 0 { up = g.fns[up].outer; } }
+    if up >= 0 {
+        var anc = g.fns[f].outer;
+        while anc >= 0 {
+            if anc == up {
+                rs_add(g, f, if read_view || c.is_ref { RS_CAPT_HELD } else { RS_CAPT_AT }, c.name);
+                return true;
+            }
+            anc = g.fns[anc].outer;
+        }
+    }
+    let pi = fn_param_index(g, up, c.name);
+    if up != f && up >= 0 && c.is_ref && pi >= 0 {
+        add_carry_requirement(g, up, pi, f, pos);
+        return true;
+    }
+    if !c.is_ref {
+        if c.mutable { return false; }
+        if !c.ro && g.cur >= 0 {
+            if g.fns[g.cur].blk < 0 { return false; }
+            var q = 0;
+            while q < g.bstore.len {
+                if g.bstore[q] == g.cur && (g.bstore[q + 1] == BD_CAP || g.bstore[q + 1] == BD_SHRINK) && g.bstore[q + 2] == cap_idx {
+                    return false;
+                }
+                q += 6;
+            }
+            if cap_may_mutate_in_blk(g, a, g.blks[g.fns[g.cur].blk].node, cap_idx) { return false; }
+        }
+    } else if c.mutable && pi < 0 {
+        return false;
+    }
+    let is_view = c.is_ref || (read_view && c.ty >= 0 && holds_view(g, c.ty));
+    if !is_view { return false; }
+    let max_d = if up == f { 0 } else { -1 };
+    return snap_roots_le(g, c, max_d);
+}
+
+fn call_carried_ok(g: Prog&, a: hast::Ast&, f: i64, v: i64, cf: i64, pos: i64, depth: i64) -> bool {
+    if is_tuple(g, g.fns[cf].ret) && (g.fns[cf].outer >= 0 || has_fn_targ(g, a, cf)) { return false; }
+    let m = g.rtb_n;
+    let n = rs_terms_for(g, cf);
+    var ok = true;
+    var any_arg = false;
+    if n == 0 {
+        let rk = rs_key(g, cf);
+        if (rs_state(g, rk) != 2 && head_of(g.rs_ihd, rk) < 0) || is_tuple(g, g.fns[cf].ret) {
+            if g.fns[cf].outer >= 0 || has_fn_targ(g, a, cf) { ok = false; } else { any_arg = true; }
+        }
+    }
+    for j in 0..(if n > 0 { n } else { 0 }) {
+        let k = g.rtb[m + 2 * j];
+        let x = g.rtb[m + 2 * j + 1];
+        if k == RS_STATIC || k == RS_LOOSE { continue; }
+        if k == RS_WILD { ok = false; break; }
+        if k == RS_ANY { any_arg = true; continue; }
+        if k == RS_PARAM || k == RS_GSV || k == RS_COMP {
+            let pi = if k == RS_COMP { x % 256 } else { x };
+            let av = call_arg(g, a, v, pi);
+            if av >= 0 && pi >= 0 && pi < g.fns[cf].n {
+                let pt = g.pinfo[g.fns[cf].first + pi].ty;
+                if !carried_leaves(g, a, f, av, pos, depth + 1, dest_mode(g, pt)) { ok = false; break; }
+            }
+            continue;
+        }
+        if k != RS_CAPT_AT && k != RS_CAPT_HELD { continue; }
+        let ck = capt_scope(g, x);
+        if ck >= 0 {
+            if k == RS_CAPT_AT { ok = false; break; }
+            let r = held_deepest(g, ck);
+            if r.depth >= 0 {
+                let p = param_index(g, r);
+                if r.depth == 0 && p >= 0 && g.types[g.pinfo[g.fns[g.cur].first + p].ty].k == TK.Ref {
+                    add_carry_requirement(g, g.cur, p, f, pos);
+                } else { ok = false; break; }
+            }
+            continue;
+        }
+        var cur = g.cur;
+        var lv = 1;
+        var si = -1;
+        while cur >= 0 && g.fns[cur].outer >= 0 {
+            let fi = g.fns[cur];
+            var i = fi.snap_first + fi.snap_n - 1;
+            while i >= fi.snap_first {
+                if !g.snaps[i].fnv && g.snaps[i].name == x { si = i; break; }
+                i--;
+            }
+            if si >= 0 { break; }
+            cur = fi.outer;
+            lv++;
+        }
+        if si < 0 || !upval_scope_ok(g, a, f, lv, si, g.snaps[si], k == RS_CAPT_HELD, pos) { ok = false; break; }
+    }
+    g.rtb_n = m;
+    if ok && any_arg {
+        for j in 0..g.fns[cf].n {
+            let av = call_arg(g, a, v, j);
+            let pt = g.pinfo[g.fns[cf].first + j].ty;
+            if av >= 0 && (g.types[pt].k == TK.Ref || holds_view(g, pt)) {
+                if !carried_leaves(g, a, f, av, pos, depth + 1, dest_mode(g, pt)) { return false; }
+            }
+        }
+    }
+    return ok;
+}
+
+fn carried_breaks_list(g: Prog&, a: hast::Ast&, f: i64, l: hast::List, pos: i64, depth: i64, mode: i64) -> bool {
+    for i in 0..l.n {
+        if !carried_breaks(g, a, f, hast::at(a, l, i), pos, depth, mode) { return false; }
+    }
+    return true;
+}
+
+fn carried_breaks(g: Prog&, a: hast::Ast&, f: i64, e: i64, pos: i64, depth: i64, mode: i64) -> bool {
+    if e < 0 { return true; }
+    if depth > 64 { return false; }
+    let d = depth + 1;
+    match a.nodes[e].e {
+        Break br => {
+            return br.val < 0 || carried_leaves(g, a, f, br.val, pos, 0, mode);
+        },
+        Block b => {
+            if b.keyword { return true; }
+            return carried_breaks_list(g, a, f, b.stmts, pos, d, mode) && carried_breaks(g, a, f, b.tail, pos, d, mode);
+        },
+        Loop _ => { return true; },
+        While w => { return carried_breaks(g, a, f, w.cond, pos, d, mode); },
+        For fr => { return carried_breaks(g, a, f, fr.iter, pos, d, mode); },
+        If x => {
+            return carried_breaks(g, a, f, x.cond, pos, d, mode)
+                && carried_breaks(g, a, f, x.then_b, pos, d, mode)
+                && carried_breaks(g, a, f, x.else_b, pos, d, mode);
+        },
+        Match m => {
+            if !carried_breaks(g, a, f, m.scrutinee, pos, d, mode) { return false; }
+            for i in 0..m.arms.n {
+                if !carried_breaks(g, a, f, a.arms[hast::at(a, m.arms, i)].body, pos, d, mode) { return false; }
+            }
+            return true;
+        },
+        Guard g_ => {
+            return carried_breaks(g, a, f, g_.cond, pos, d, mode) && carried_breaks(g, a, f, g_.else_b, pos, d, mode);
+        },
+        With w => {
+            return carried_breaks_list(g, a, f, w.args, pos, d, mode) && carried_breaks(g, a, f, w.body, pos, d, mode);
+        },
+        VarDecl v => { return carried_breaks_list(g, a, f, v.inits, pos, d, mode); },
+        Assign s => { return carried_breaks_list(g, a, f, s.lhs, pos, d, mode) && carried_breaks_list(g, a, f, s.rhs, pos, d, mode); },
+        IncDec s => { return carried_breaks(g, a, f, s.lhs, pos, d, mode); },
+        Call c => { return carried_breaks(g, a, f, c.callee, pos, d, mode) && carried_breaks_list(g, a, f, c.args, pos, d, mode); },
+        Unary u => { return carried_breaks(g, a, f, u.expr, pos, d, mode); },
+        Excl x => { return carried_breaks(g, a, f, x.expr, pos, d, mode); },
+        Binary b => { return carried_breaks(g, a, f, b.lhs, pos, d, mode) && carried_breaks(g, a, f, b.rhs, pos, d, mode); },
+        As c => { return carried_breaks(g, a, f, c.expr, pos, d, mode); },
+        Dot dt => { return carried_breaks(g, a, f, dt.obj, pos, d, mode); },
+        Index ix => { return carried_breaks(g, a, f, ix.obj, pos, d, mode) && carried_breaks(g, a, f, ix.idx, pos, d, mode); },
+        Slice s => {
+            return carried_breaks(g, a, f, s.obj, pos, d, mode)
+                && carried_breaks(g, a, f, s.lo, pos, d, mode)
+                && carried_breaks(g, a, f, s.hi, pos, d, mode);
+        },
+        ArrayLit al => {
+            return carried_breaks_list(g, a, f, al.elems, pos, d, mode)
+                && carried_breaks(g, a, f, al.fill, pos, d, mode)
+                && carried_breaks(g, a, f, al.count, pos, d, mode)
+                && carried_breaks(g, a, f, al.cap, pos, d, mode);
+        },
+        StructLit sl => {
+            for i in 0..sl.inits.n {
+                if !carried_breaks(g, a, f, a.inits[hast::at(a, sl.inits, i)].val, pos, d, mode) { return false; }
+            }
+            return true;
+        },
+        FStr fs => { return carried_breaks_list(g, a, f, fs.parts, pos, d, mode); },
+        Range r => { return carried_breaks(g, a, f, r.lo, pos, d, mode) && carried_breaks(g, a, f, r.hi, pos, d, mode); },
+        Return r => { return carried_breaks_list(g, a, f, r.vals, pos, d, mode); },
+        Resume r => { return carried_breaks(g, a, f, r.val, pos, d, mode); },
+        Unwind r => { return carried_breaks(g, a, f, r.val, pos, d, mode); },
+        Become b => { return carried_breaks(g, a, f, b.call, pos, d, mode); },
+        Defer df => { return carried_breaks(g, a, f, df.stmt, pos, d, mode); },
+        ProofBy p => { return carried_breaks(g, a, f, p.expr, pos, d, mode); },
+        Assert p => { return carried_breaks(g, a, f, p.expr, pos, d, mode); },
+        Elem el => { return carried_breaks(g, a, f, el.obj, pos, d, mode); },
+        ConstFor cf => { return carried_breaks_list(g, a, f, cf.args, pos, d, mode) && carried_breaks(g, a, f, cf.body, pos, d, mode); },
+        _ => {},
+    }
+    return true;
+}
+
+// Whether each value v may be (a branch's, §6.4) is checked as f returns
+// it (§7.9): rooted in no frame (as before), or in a reference parameter
+// of this function, whose calls answer for it on the way to f (carry
+// requirements, indexing.honk), or in a captured variable outliving f.
+fn carried_leaves(g: Prog&, a: hast::Ast&, f: i64, v: i64, pos: i64, depth: i64, mode: i64) -> bool {
+    if v < 0 || depth > 16 {
+        return false;
+    }
+    let vt = if g.nty[v] >= 0 { settle(g, g.nty[v]) } else { -1 };
+    let read_view = mode == 2 || (mode == 1 && vt >= 0 && g.types[vt].k == TK.Opt) || (mode == 3 && vt >= 0 && (g.types[vt].k == TK.Slice || vt == g.t_str));
+    match a.nodes[v].e {
+        If x => {
+            return x.else_b >= 0 && carried_leaves(g, a, f, x.then_b, pos, depth + 1, mode) && carried_leaves(g, a, f, x.else_b, pos, depth + 1, mode);
+        },
+        Match m => {
+            for i in 0..m.arms.n {
+                if !carried_leaves(g, a, f, a.arms[hast::at(a, m.arms, i)].body, pos, depth + 1, mode) { return false; }
+            }
+            return m.arms.n > 0;
+        },
+        Block b => {
+            if b.keyword {
+                if !carried_breaks_list(g, a, f, b.stmts, pos, 0, mode) { return false; }
+                return b.tail < 0 || (carried_breaks(g, a, f, b.tail, pos, 0, mode) && carried_leaves(g, a, f, b.tail, pos, depth + 1, mode));
+            }
+            return b.tail >= 0 && carried_leaves(g, a, f, b.tail, pos, depth + 1, mode);
+        },
+        Loop l => {
+            return carried_breaks(g, a, f, l.body, pos, 0, mode);
+        },
+        Unary u => {
+            if u.op == htok::Kind.BitAnd { return carried_leaves(g, a, f, u.expr, pos, depth + 1, 0); }
+        },
+        Excl x => { return carried_leaves(g, a, f, x.expr, pos, depth + 1, mode); },
+        ProofBy p => { return carried_leaves(g, a, f, p.expr, pos, depth + 1, mode); },
+        Dot d => {
+            if self_rel_field(g, a, v) {
+                return carried_leaves(g, a, f, d.obj, pos, depth + 1, 0);
+            }
+            return carried_leaves(g, a, f, d.obj, pos, depth + 1, if read_view || g.nref[v] { 2 } else { 0 });
+        },
+        Index x => {
+            let is_sl = x.obj >= 0 && g.nty[x.obj] >= 0 && g.types[settle(g, g.nty[x.obj])].k == TK.Slice;
+            return carried_leaves(g, a, f, x.obj, pos, depth + 1, if is_sl || read_view || g.nref[v] { 2 } else { 0 });
+        },
+        Slice s => {
+            let is_sl = s.obj >= 0 && g.nty[s.obj] >= 0 && g.types[settle(g, g.nty[s.obj])].k == TK.Slice;
+            return carried_leaves(g, a, f, s.obj, pos, depth + 1, if is_sl { 2 } else { 0 });
+        },
+        StructLit s => {
+            if !read_view { return false; }
+            for i in 0..s.inits.n {
+                let iv = a.inits[hast::at(a, s.inits, i)].val;
+                if iv < 0 { continue; }
+                let ft = lit_field_ty(g, g.nty[v], i, iv);
+                if ft >= 0 && (g.types[settle(g, ft)].k == TK.Ref || holds_view(g, ft)) {
+                    if !carried_leaves(g, a, f, iv, pos, depth + 1, dest_mode(g, ft)) { return false; }
+                }
+            }
+            return true;
+        },
+        ArrayLit al => {
+            if al.elems.n == 0 && al.fill < 0 && mode != 0 { return true; }
+            if !read_view { return false; }
+            let ct = g.nty[v];
+            if (mode == 3 || (ct >= 0 && g.types[settle(g, ct)].k == TK.Slice)) && (al.elems.n > 0 || al.fill >= 0) { return false; }
+            let et = if ct >= 0 { g.types[settle(g, ct)].a } else { -1 };
+            if et >= 0 && (g.types[settle(g, et)].k == TK.Ref || holds_view(g, et)) {
+                let em = dest_mode(g, et);
+                for i in 0..al.elems.n {
+                    if !carried_leaves(g, a, f, hast::at(a, al.elems, i), pos, depth + 1, em) { return false; }
+                }
+                if al.fill >= 0 && !carried_leaves(g, a, f, al.fill, pos, depth + 1, em) { return false; }
+            }
+            return true;
+        },
+        Call c => {
+            if !read_view && !g.nref[v] { return false; }
+            let sc = summarized_callee(g, v);
+            if sc >= 0 { return call_carried_ok(g, a, f, v, sc, pos, depth); }
+            if g.nres[v] == R_BUILTIN {
+                if g.naux[v] == B_COPY && c.args.n == 1 {
+                    return carried_leaves(g, a, f, hast::at(a, c.args, 0), pos, depth + 1, mode);
+                }
+                if g.naux[v] == B_BYTES_OF {
+                    var arg = -1;
+                    match a.nodes[c.callee].e { Dot d => { arg = d.obj; }, _ => {} }
+                    if arg < 0 && c.args.n > 0 { arg = hast::at(a, c.args, 0); }
+                    if arg < 0 { return false; }
+                    let at = g.nty[arg];
+                    let am = if at >= 0 && g.types[settle(g, at)].k == TK.Slice { 2 } else { 0 };
+                    return carried_leaves(g, a, f, arg, pos, depth + 1, am);
+                }
+                if g.naux[v] == B_DEFAULT || g.naux[v] == B_EMBED { return true; }
+                return false;
+            }
+            return false;
+        },
+        Ident _ => {
+            if g.nres[v] == R_UPVAL && g.ncapture[v] >= 0 {
+                return upval_scope_ok(g, a, f, g.nx[v], g.ncapture[v], g.snaps[g.ncapture[v]], read_view, pos);
+            }
+            if g.nres[v] == R_LOCAL {
+                let k = scope_of(g, v);
+                if k >= 0 && g.scopes[k].rinit >= 0 {
+                    return carried_leaves(g, a, f, g.scopes[k].rinit, pos, depth + 1, mode);
+                }
+                if k >= 0 && read_view && !g.scopes[k].is_ref && g.scopes[k].ty >= 0 && holds_view(g, g.scopes[k].ty) {
+                    let lr = root(g, a, v);
+                    if lr.depth < 0 {
+                        if g.scopes[k].mutable { return false; }
+                        let nm = g.scopes[k].name;
+                        for ni in 0..a.nodes.len {
+                            match a.nodes[ni].e {
+                                VarDecl vd => {
+                                    for vi in 0..vd.names.n {
+                                        if hast::at(a, vd.names, vi) == nm {
+                                            if vi < vd.inits.n {
+                                                return carried_leaves(g, a, f, hast::at(a, vd.inits, vi), pos, depth + 1, mode);
+                                            }
+                                            if vd.inits.n == 1 {
+                                                return carried_leaves(g, a, f, hast::at(a, vd.inits, 0), pos, depth + 1, mode);
+                                            }
+                                            return false;
+                                        }
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                        return false;
+                    }
+                }
+            }
+            let r = if !read_view { owner(g, a, v) } else { root(g, a, v) };
+            if r.depth < 0 {
+                return true;
+            }
+            let p = param_index(g, r);
+            if r.depth == 0 && p >= 0 && g.types[g.pinfo[g.fns[g.cur].first + p].ty].k == TK.Ref {
+                add_carry_requirement(g, g.cur, p, f, pos);
+                return true;
+            }
+            return false;
+        },
+        _ => {},
+    }
+    let r = if !read_view { owner(g, a, v) } else { root(g, a, v) };
+    return r.depth < 0;
+}

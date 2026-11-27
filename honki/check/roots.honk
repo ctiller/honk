@@ -119,7 +119,7 @@ fn owner(g: Prog&, a: hast::Ast&, e: i64) -> Root {
             if s.is_ref { return scope_root(s); }
             // A narrowed optional, read as its reference, names the storage
             // its bindings name (§3.8, §9.2).
-            if s.onames && g.nref[e] && g.nty[e] >= 0 && g.types[g.nty[e]].k != TK.Opt { return scope_root(s); }
+            if (s.onames || (s.ty >= 0 && g.types[s.ty].k == TK.Opt && s.rdepth == 0)) && g.nref[e] && g.nty[e] >= 0 && g.types[g.nty[e]].k != TK.Opt { return scope_root(s); }
             return Root { depth: s.depth, name: s.name };
         },
         Dot d => {
@@ -138,6 +138,7 @@ fn owner(g: Prog&, a: hast::Ast&, e: i64) -> Root {
         },
         Index x => {
             let ot = g.nty[x.obj];
+            if g.nref[e] && ot >= 0 { let u = g.types[settle(g, ot)]; if u.k == TK.Array || u.k == TK.Arr || u.k == TK.Slice { let pr = link_pool_root(g, a, u.a); if pr.name >= 0 { return pr; } if is_rel(g, u.a) && g.types[settle(g, u.a)].d != 0 { return static_root(); } } }
             if ot >= 0 && g.types[ot].k == TK.Slice { return root(g, a, x.obj); }
             return owner(g, a, x.obj);   // (an array's elements are in its own storage, owned as it is)
         },
@@ -223,12 +224,13 @@ fn root(g: Prog&, a: hast::Ast&, e: i64) -> Root {
                 let ft = g.nty[fi.val];
                 // A reference field binds to the storage its initializer names.
                 if g.nborrow[fi.val] || (is_place(g, a, fi.val) && !holds_view(g, ft) && ref_field(g, t, i, fi.val)) { r = deeper(r, owner(g, a, fi.val)); }
+                else if exact_ref_field(g, t, i, fi.val) { r = deeper(r, branch_root(g, a, fi.val, ft, true)); }
                 else if holds_view(g, ft) || g.nref[fi.val] || ref_field(g, t, i, fi.val) { r = deeper(r, root(g, a, fi.val)); }   // (a field holding no view gives none)
             }
             return r;
         },
         Call c => {
-            if g.nres[e] == R_PERFORM { let pr = perform_root(g, a, e); if pr.name >= 0 { return pr; } }   // (into its handler's state)
+            if g.nres[e] == R_PERFORM { let pr = perform_root(g, a, e); if pr.name >= 0 { let mi, _ = performed(g, e); if mi >= 0 && g.mems[mi].sargm != 0 { return deeper(pr, call_root(g, a, e, ref_result_ty(g, a, e, t))); } return pr; } }   // (into its handler's state)
             // x.bytes_of() views x's storage (§12).
             if g.nres[e] == R_BUILTIN && g.naux[e] == B_BYTES_OF { match a.nodes[c.callee].e { Dot d => { return owner(g, a, d.obj); }, _ => {} } }
             // push's result names the array's new element (§3.3).
@@ -259,11 +261,12 @@ fn root(g: Prog&, a: hast::Ast&, e: i64) -> Root {
 // Whether call e's i-th argument x is storage lent to a reference
 // parameter of a function (not a reference passed on).
 fn lent_place(g: Prog&, a: hast::Ast&, e: i64, i: i64, x: i64) -> bool {
-    if g.nres[e] != R_FN || g.naux[e] < 0 { return false; }
-    match a.nodes[e].e { Call c => { match a.nodes[c.callee].e { Ident _ => {}, _ => { return false; } } }, _ => { return false; } }
-    let f = g.fns[g.naux[e]];
-    if i >= f.n { return false; }
-    let pt = g.pinfo[f.first + i].ty;
+    let meth = g.nres[e] == R_METHOD;
+    if (!meth && g.nres[e] != R_FN) || g.naux[e] < 0 { return false; }
+    match a.nodes[e].e { Call c => { match a.nodes[c.callee].e { Ident _ => { if meth { return false; } }, Dot _ => { if !meth { return false; } }, _ => { return false; } } }, _ => { return false; } }
+    let f = g.fns[g.naux[e]]; let p = if meth { i + 1 } else { i };
+    if p < 0 || p >= f.n { return false; }
+    let pt = g.pinfo[f.first + p].ty;
     let px = strip_excl(a, x);
     let xt = g.nty[px];
     if pt < 0 || g.types[pt].k != TK.Ref || xt < 0 || g.types[xt].k == TK.Ref || g.nref[px] || !is_place(g, a, px) { return false; }
@@ -320,22 +323,6 @@ fn branch_place(g: Prog&, a: hast::Ast&, e: i64) -> bool {
     return false;
 }
 
-// The storage conditional e may name, at most two: each branch's owner.
-fn branch_owners(g: Prog&, a: hast::Ast&, e: i64) -> Root, Root {
-    match a.nodes[e].e {
-        If x => {
-            let a1, a2 = branch_owners(g, a, x.then_b);
-            let b1, b2 = branch_owners(g, a, x.else_b);
-            return a1, if b1.name != a1.name || b1.depth != a1.depth { b1 } else { if a2.name != -2 { a2 } else { b2 } };
-        },
-        Block b => { return branch_owners(g, a, b.tail); },
-        // A narrowed optional names what its reference names (§3.8).
-        Ident _ => { let k = scope_of(g, e); if k >= 0 && !g.scopes[k].is_ref && g.types[g.scopes[k].ty].k == TK.Opt { return scope_root(g.scopes[k]), Root { depth: -1, name: -2 }; } },
-        _ => {},
-    }
-    return owner(g, a, e), Root { depth: -1, name: -2 };
-}
-
 // Whether a branch of conditional e names storage through an element.
 fn branch_elem(g: Prog&, a: hast::Ast&, e: i64) -> bool {
     match a.nodes[e].e {
@@ -349,14 +336,21 @@ fn branch_elem(g: Prog&, a: hast::Ast&, e: i64) -> bool {
 // The root of a branch's value as a view of type t: a fixed array (or
 // other non-view value) viewed as a slice is rooted where it is stored, or
 // is a temporary.
-fn branch_root(g: Prog&, a: hast::Ast&, b: i64, t: i64) -> Root {
+fn branch_root(g: Prog&, a: hast::Ast&, b: i64, t: i64, want_ref: bool = false) -> Root {
     if b < 0 { return static_root(); }
     let bt = g.nty[b];
-    if t >= 0 && g.types[t].k == TK.Slice && bt >= 0 && (g.types[bt].k == TK.Array || g.types[bt].k == TK.Arr) {
+    if want_ref || (t >= 0 && (g.types[t].k == TK.Ref || g.types[t].k == TK.Opt)) {
         match a.nodes[b].e {
-            Block x => { return kw_roots(g, b, if x.tail >= 0 { branch_root(g, a, x.tail, t) } else { static_root() }); },
+            Block x => { var r = kw_roots(g, b, if x.tail >= 0 { branch_root(g, a, x.tail, t, true) } else { static_root() }); if x.keyword { r = deeper(r, blk_ref_breaks(g, a, b, t)); } return r; },
+            If x => { return deeper(branch_root(g, a, x.then_b, t, true), branch_root(g, a, x.else_b, t, true)); },
+            Match m => { var r = static_root(); for i in 0..m.arms.n { r = deeper(r, branch_root(g, a, a.arms[hast::at(a, m.arms, i)].body, t, true)); } return r; },
+            With w => { return branch_root(g, a, w.body, t, true); }, Excl ex => { return branch_root(g, a, ex.expr, t, true); }, ProofBy p => { return branch_root(g, a, p.expr, t, true); },
             _ => {},
         }
+        if is_place(g, a, b) && !g.nref[b] && (bt < 0 || (g.types[bt].k != TK.Ref && g.types[bt].k != TK.Opt)) { return deeper(owner(g, a, b), root(g, a, b)); }
+    }
+    if t >= 0 && g.types[t].k == TK.Slice && bt >= 0 && (g.types[bt].k == TK.Array || g.types[bt].k == TK.Arr || is_fstr_tail(a, b)) {
+        match a.nodes[b].e { Block x => { return kw_roots(g, b, if x.tail >= 0 { branch_root(g, a, x.tail, t) } else { static_root() }); }, _ => {} }
         return owner(g, a, b);
     }
     return root(g, a, b);
@@ -367,9 +361,7 @@ fn branch_root(g: Prog&, a: hast::Ast&, b: i64, t: i64) -> Root {
 fn kw_break_root(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64) {
     if failed(g) || !holds_view(g, g.brk_ty) { return; }
     let r = branch_root(g, a, v, g.brk_ty);
-    g.kbrk.push(g.kb);
-    g.kbrk.push(r.depth);
-    g.kbrk.push(r.name);
+    g.kbrk.push(g.kb); g.kbrk.push(r.depth); g.kbrk.push(r.name);
     if r.depth <= g.kb_depth { return; }
     var m: u8[>..] = [];
     format(m, f"the block's value {view_word(g, g.brk_ty)} rooted at {root_name(a, src, r)}, which does not outlive it");
@@ -377,20 +369,11 @@ fn kw_break_root(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64) {
 }
 
 // r joined with the roots of the breaks of `block` e, if it is one.
-fn kw_roots(g: Prog&, e: i64, r: Root) -> Root {
-    var d = r;
-    for i in 0..g.kbrk.len / 3 { if g.kbrk[3 * i] == e { d = deeper(d, Root { depth: g.kbrk[3 * i + 1], name: g.kbrk[3 * i + 2] }); } }
-    return d;
-}
+fn kw_roots(g: Prog&, e: i64, r: Root) -> Root { var d = r; for i in 0..g.kbrk.len / 3 { if g.kbrk[3 * i] == e { d = deeper(d, Root { depth: g.kbrk[3 * i + 1], name: g.kbrk[3 * i + 2] }); } } return d; }
 
 // A root as a store's diagnostic names it (testing.md's shared wording).
-fn stored_name(a: hast::Ast&, src: const u8[:], r: Root) -> const u8[:] {
-    return if r.name >= 0 { name_text(a, src, r.name) } else { "<temporary>" };
-}
-
-fn root_name(a: hast::Ast&, src: const u8[:], r: Root) -> const u8[:] {
-    return if r.name >= 0 { name_text(a, src, r.name) } else { "a temporary" };
-}
+fn stored_name(a: hast::Ast&, src: const u8[:], r: Root) -> const u8[:] { return if r.name >= 0 { name_text(a, src, r.name) } else { "<temporary>" }; }
+fn root_name(a: hast::Ast&, src: const u8[:], r: Root) -> const u8[:] { return if r.name >= 0 { name_text(a, src, r.name) } else { "a temporary" }; }
 
 // A function's value or `return` (§9.2): rooted in nothing of its own.
 fn check_return_root(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, pos: i64) {
@@ -400,7 +383,7 @@ fn check_return_root(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, pos: i64
     if block_value_escapes(g, a, src, e) { return; }
     note_return(g, a, e); note_loop_judgment(g, a, LJ_RETURN, e, pos, static_root(), LJ_ROOT);
     let r = ret_root(g, a, e);
-    if r.depth < 1 { return; }
+    if r.depth < 1 || defer_unseen(g, a, if leaf_rooted(g, a, e, r, 0) >= 0 { leaf_rooted(g, a, e, r, 0) } else { e }) { return; }
     var m: u8[>..] = [];
     if r.name >= 0 { format(m, f"returning a reference rooted in {name_text(a, src, r.name)}, which dies with this function"); }
     else { m.append("returning a reference into a temporary"); }
@@ -411,7 +394,7 @@ fn check_return_root(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, pos: i64
 fn check_block_root(g: Prog&, a: hast::Ast&, src: const u8[:], tail: i64, t: i64) {
     if failed(g) || !holds_view(g, t) { return; }
     let r = branch_root(g, a, tail, t);
-    if r.depth < g.depth || aj_defer(g, a, tail, t) { return; }
+    if r.depth < g.depth || aj_defer(g, a, tail, t) || defer_unseen(g, a, if leaf_rooted(g, a, tail, r, 0) >= 0 { leaf_rooted(g, a, tail, r, 0) } else { tail }) { return; }
     var m: u8[>..] = [];
     format(m, f"the block's value {view_word(g, t)} rooted at {root_name(a, src, r)}, which does not outlive it");
     error(g, a.nodes[tail].pos, m);
@@ -425,7 +408,7 @@ fn check_store_as(g: Prog&, a: hast::Ast&, src: const u8[:], dest: Root, e: i64,
     let k = g.types[settle(g, t)].k;
     if k != TK.Array && k != TK.Arr { check_store_root(g, a, src, dest, e); return; }
     let r = owner(g, a, e);
-    if r.depth <= dest.depth { return; }
+    if r.depth <= dest.depth || defer_unseen(g, a, e) { return; }
     var m: u8[>..] = [];
     format(m, f"storing a reference rooted at {root_name(a, src, r)}, which does not outlive the destination"); via_note(g, a, src, m);
     error(g, a.nodes[e].pos, m);
@@ -454,7 +437,7 @@ fn check_store_root(g: Prog&, a: hast::Ast&, src: const u8[:], dest: Root, e: i6
         StructLit _ => { let y = leaf_rooted(g, a, e, r, 0); if y >= 0 { at = y; } },
         _ => {},
     }
-    var m: u8[>..] = [];
+    if defer_unseen(g, a, at) { return; } var m: u8[>..] = [];
     format(m, f"storing a reference rooted at {stored_name(a, src, r)}, which does not outlive the destination"); via_note(g, a, src, m);
     error(g, a.nodes[at].pos, m);
 }
@@ -478,12 +461,11 @@ fn rooted_in(g: Prog&, s: Scope, o: Root) -> bool {
 // Scope k may now hold views rooted at r too: a store into it (§5.1).
 fn add_root(g: Prog&, k: i64, r: Root) {
     if r.name < 0 || k < 0 { return; }
+    if g.in_defer > 0 { g.droots.push(k); g.droots.push(r.depth); g.droots.push(r.name); }
     let s = g.scopes[k];
     if (if s.is_ref && s.rdepth == 0 && s.rname == s.name { stored_in(g, s, r) } else { rooted_in(g, s, r) }) { return; }
     if s.rname < 0 { g.scopes[k].rdepth = r.depth; g.scopes[k].rname = r.name; return; }
-    g.xroots.push(r.depth);
-    g.xroots.push(r.name);
-    g.xroots.push(s.xr);
+    g.xroots.push(r.depth); g.xroots.push(r.name); g.xroots.push(s.xr);
     g.scopes[k].xr = g.xroots.len - 3;
 }
 
@@ -557,7 +539,7 @@ fn root_container(g: Prog&, a: hast::Ast&, recv: i64, x: i64) {
     let el = if rt >= 0 && g.types[settle(g, rt)].k == TK.Arr { g.types[settle(g, rt)].a } else { -1 };
     let xt = g.nty[x];
     let borrowed = el >= 0 && g.types[el].k == TK.Ref && xt >= 0 && g.types[xt].k != TK.Ref && !g.nref[x] && is_place(g, a, x);
-    root_container_at(g, a, recv, if borrowed { owner(g, a, x) } else { root(g, a, x) });
+    if borrowed { root_container_at(g, a, recv, owner(g, a, x)); } else { root_container_views(g, a, recv, x, el); }
 }
 
 // The local container recv holds views rooted at r now.
@@ -661,6 +643,7 @@ fn reroot(g: Prog&, a: hast::Ast&, l: i64, v: i64) {
     if rt != l && (elem || view_fields(g, t) != 1 || g.types[t].k != TK.Struct) { add_root(g, k, r); return; }
     // (another view adds to what it may hold; a reference-free value empties it)
     if r.name >= 0 && g.scopes[k].rname >= 0 { add_root(g, k, r); merged_roots(g, a, k, v, t); return; }
+    if g.in_defer > 0 && r.name >= 0 { g.droots.push(k); g.droots.push(r.depth); g.droots.push(r.name); }
     g.scopes[k].rdepth = r.depth;
     g.scopes[k].rname = r.name;
     g.scopes[k].rname2 = -2;
@@ -701,7 +684,7 @@ fn check_view_store(g: Prog&, a: hast::Ast&, src: const u8[:], dest: Root, e: i6
     if failed(g) || t < 0 || g.types[settle(g, t)].k != TK.Slice { return; }
     let r, at = view_root(g, a, e);
     if at < 0 || r.depth <= dest.depth { return; }
-    var m: u8[>..] = [];
+    if defer_unseen(g, a, at) { return; } var m: u8[>..] = [];
     format(m, f"storing a reference rooted at {stored_name(a, src, r)}, which does not outlive the destination"); via_note(g, a, src, m);
     error(g, a.nodes[at].pos, m);
 }

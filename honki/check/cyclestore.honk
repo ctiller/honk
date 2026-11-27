@@ -5,8 +5,8 @@
 // outside every cycle: a global or static value, a local of a function in
 // no cycle, or such a parameter of the caller, forwarded or projected
 // (found to a fixpoint). A function in a cycle storing a reference rooted
-// at any other of its parameters into memory a parameter or global
-// reaches is rejected. A nested function or block in a cycle with the
+// at a cycle local or at any other of its parameters into memory is
+// rejected. A nested function or block in a cycle with the
 // function it is written in names that function's parameters and locals
 // as that function does.
 namespace hchk;
@@ -28,37 +28,14 @@ fn base_ident(a: hast::Ast&, e: i64) -> i64 {
     var x = e;
     while x >= 0 {
         match a.nodes[x].e {
-            Ident q => {
-                return if q.name.parts == 1 {
-                    x
-                } else {
-                    -1
-                };
-            },
-            Unary u => {
-                if u.op != htok::Kind.BitAnd {
-                    return -1;
-                }
-                x = u.expr;
-            },
-            Dot d => {
-                x = d.obj;
-            },
-            Index i => {
-                x = i.obj;
-            },
-            Slice s => {
-                x = s.obj;
-            },
-            Excl v => {
-                x = v.expr;
-            },
-            ProofBy p => {
-                x = p.expr;
-            },
-            _ => {
-                return -1;
-            },
+            Ident q => { return if q.name.parts == 1 { x } else { -1 }; },
+            Unary u => { if u.op != htok::Kind.BitAnd { return -1; } x = u.expr; },
+            Dot d => { x = d.obj; },
+            Index i => { x = i.obj; },
+            Slice s => { x = s.obj; },
+            Excl v => { x = v.expr; },
+            ProofBy p => { x = p.expr; },
+            _ => { return -1; },
         }
     }
     return -1;
@@ -146,10 +123,49 @@ fn passes_view(g: Prog&, t: i64) -> bool {
     return g.types[t].k == TK.Ref || holds_view(g, t);
 }
 
+// Whether the path from x to its base identifier b crosses a Ref or Slice
+// dereference (so x borrows what that view targets, not b's own storage).
+fn through_view(g: Prog&, a: hast::Ast&, x: i64, b: i64) -> bool {
+    var cur = x;
+    while cur >= 0 && cur != b {
+        match a.nodes[cur].e {
+            Dot d => { cur = d.obj; },
+            Index i => { cur = i.obj; },
+            Slice l => { cur = l.obj; },
+            Unary u => { cur = u.expr; },
+            Excl v => { cur = v.expr; },
+            ProofBy p => { cur = p.expr; },
+            _ => { return false; },
+        }
+        if cur >= 0 && cur != b && (g.nref[cur] || (g.nty[cur] >= 0 && (g.types[settle(g, g.nty[cur])].k == TK.Ref || g.types[settle(g, g.nty[cur])].k == TK.Slice))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether expression x borrows a place's own storage (`&...` or slicing a non-view array).
+fn takes_addr(g: Prog&, a: hast::Ast&, x: i64) -> bool {
+    var cur = x;
+    while cur >= 0 {
+        match a.nodes[cur].e {
+            Unary u => { return u.op == htok::Kind.BitAnd; },
+            Slice l => {
+                if l.obj >= 0 && g.nty[l.obj] >= 0 && !passes_view(g, settle(g, g.nty[l.obj])) { return true; }
+                cur = l.obj;
+            },
+            Excl v => { cur = v.expr; },
+            ProofBy p => { cur = p.expr; },
+            _ => { return false; },
+        }
+    }
+    return false;
+}
+
 // One pass over the calls under e in f: a parameter given an argument
 // rooted in a cycle's local, or in a caller's parameter not rooted outside
 // every cycle, is not either (ok[pinfo index] false). Whether any changed.
-fn thread_pass(g: Prog&, a: hast::Ast&, f: i64, e: i64, c: Cyc&, ok: bool[>..]&) -> bool {
+fn thread_pass(g: Prog&, a: hast::Ast&, f: i64, e: i64, c: Cyc&, ok: bool[>..]&, reject_upval: bool) -> bool {
     if e < 0 {
         return false;
     }
@@ -198,19 +214,34 @@ fn thread_pass(g: Prog&, a: hast::Ast&, f: i64, e: i64, c: Cyc&, ok: bool[>..]&)
             } else {
                 hast::at(a, args, j - extra)
             };
-            let b = base_ident(a, x);
-            if b < 0 || (g.nres[b] != R_LOCAL && !cyc_var(g, a, c, f, b)) {
-                continue;
+            var bad = false;
+            if g.types[g.pinfo[pj].ty].k == TK.Ref {
+                let b = base_ident(a, x);
+                if b >= 0 && (g.nres[b] == R_LOCAL || cyc_var(g, a, c, f, b)) {
+                    let i = cyc_param(g, a, c, f, b);
+                    if i >= 0 {
+                        if !ok[i] { bad = true; }
+                    } else if c.comp[f] >= 0 && !g.nref[b] && g.nty[b] >= 0 {
+                        bad = true;
+                    }
+                }
             }
-            let i = cyc_param(g, a, c, f, b);
-            // A local's own storage, lent or viewed (not one holding a
-            // reference or view from elsewhere, whose root is not judged).
-            let own = !g.nref[b] && g.nty[b] >= 0 && (g.types[g.pinfo[pj].ty].k == TK.Ref || !holds_view(g, settle(g, g.nty[b])));
-            let bad = if i >= 0 {
-                !ok[i]
-            } else {
-                c.comp[f] >= 0 && own
-            };
+            if !bad {
+                let base = g.cvs.len;
+                g.cvn++;
+                let tag = g.cvn;
+                val_params(g, a, c, f, x, tag, 0);
+                var q = base;
+                while q < g.cvs.len {
+                    if g.cvs[q] == tag {
+                        let p = g.cvs[q + 1];
+                        if p == -1 || (reject_upval && c.comp[f] >= 0 && p < 0) || (p >= 0 && !ok[p]) {
+                            bad = true;
+                        }
+                    }
+                    q += 2;
+                }
+            }
             if bad {
                 ok[pj] = false;
                 changed = true;
@@ -221,7 +252,7 @@ fn thread_pass(g: Prog&, a: hast::Ast&, f: i64, e: i64, c: Cyc&, ok: bool[>..]&)
     kids(a, e, c);
     let n = c.kid.len - mark;
     for k in 0..n {
-        if thread_pass(g, a, f, c.kid[mark + k], c, ok) {
+        if thread_pass(g, a, f, c.kid[mark + k], c, ok, reject_upval) {
             changed = true;
         }
     }
@@ -229,19 +260,39 @@ fn thread_pass(g: Prog&, a: hast::Ast&, f: i64, e: i64, c: Cyc&, ok: bool[>..]&)
     return changed;
 }
 
-// The stores under e in f (in a cycle) of a reference rooted at a
-// parameter not rooted outside every cycle.
-fn cycle_stores(g: Prog&, a: hast::Ast&, f: i64, e: i64, c: Cyc&, ok: bool[>..]&) {
-    if e < 0 || failed(g) {
-        return;
+// Checks one stored expression val (reporting at val's position if invalid).
+fn check_store_val(g: Prog&, a: hast::Ast&, f: i64, val: i64, c: Cyc&, ext: bool, own_dp: i64, ok: bool[>..]&, val_ok: bool[>..]&, loc_ok: bool[>..]&) -> bool {
+    let base = g.cvs.len;
+    g.cvn++;
+    let tag = g.cvn;
+    val_params(g, a, c, f, val, tag, 0);
+    var bad = false;
+    var q = base;
+    while q < g.cvs.len {
+        if g.cvs[q] == tag {
+            let p = g.cvs[q + 1];
+            if ext {
+                if p == -1 || (p >= 0 && !val_ok[p]) || (own_dp >= 0 && !ok[own_dp]) { bad = true; }
+            } else {
+                if p == -1 || (p >= 0 && !loc_ok[p]) { bad = true; }
+            }
+        }
+        q += 2;
     }
+    if bad {
+        error(g, a.nodes[val].pos, "references may only be passed down, not stored, inside a recursive cycle (§7.8)");
+        return true;
+    }
+    return false;
+}
+
+// The stores under e in f (in a cycle) of a reference rooted at a
+// cycle local or a parameter not rooted outside every cycle.
+fn cycle_stores(g: Prog&, a: hast::Ast&, f: i64, e: i64, c: Cyc&, ok: bool[>..]&, val_ok: bool[>..]&, loc_ok: bool[>..]&) {
+    if e < 0 || failed(g) { return; }
     match a.nodes[e].e {
-        FunVal _ => {
-            return;
-        },
-        DeclStmt _ => {
-            return;
-        },
+        FunVal _ => { return; },
+        DeclStmt _ => { return; },
         _ => {}
     }
     var dest = -1;
@@ -253,15 +304,24 @@ fn cycle_stores(g: Prog&, a: hast::Ast&, f: i64, e: i64, c: Cyc&, ok: bool[>..]&
                 let r = hast::at(a, s.rhs, 0);
                 var into = false;
                 match a.nodes[l].e {
-                    Dot _ => {
-                        into = true;
-                    },
-                    Index _ => {
-                        into = true;
+                    Dot _ => { into = true; },
+                    Index _ => { into = true; },
+                    Ident _ => {
+                        if s.op == htok::Kind.Assign && g.nty[l] >= 0 {
+                            let lt = settle(g, g.nty[l]);
+                            if g.nref[l] || ((g.types[lt].k == TK.Arr || g.types[lt].k == TK.Array) && passes_view(g, g.types[lt].a)) { into = true; }
+                        }
                     },
                     _ => {}
                 }
                 let viewing = s.op == htok::Kind.DotAssign || (s.op == htok::Kind.Assign && g.nty[r] >= 0 && holds_view(g, g.nty[r]));
+                if into && s.op == htok::Kind.DotAssign && !g.nref[r] {
+                    let rb = base_ident(a, r);
+                    if rb >= 0 && cyc_var(g, a, c, f, rb) && !g.nref[rb] && g.nty[rb] >= 0 && g.types[settle(g, g.nty[rb])].k != TK.Slice && !through_view(g, a, r, rb) {
+                        error(g, a.nodes[r].pos, "references may only be passed down, not stored, inside a recursive cycle (§7.8)");
+                        return;
+                    }
+                }
                 if into && viewing {
                     dest = l;
                     val = r;
@@ -285,20 +345,13 @@ fn cycle_stores(g: Prog&, a: hast::Ast&, f: i64, e: i64, c: Cyc&, ok: bool[>..]&
                 }
             }
         },
-        _ => {},
-    }
-    // (a literal stored: each of its fields' views, §7.8)
-    match a.nodes[if val >= 0 {
-        val
-    } else {
-        e
-    }].e {
-        StructLit sl => {
-            if dest >= 0 && val >= 0 {
-                for i in 0..sl.inits.n {
-                    let v = a.inits[hast::at(a, sl.inits, i)].val;
-                    if v >= 0 && g.nty[v] >= 0 && (holds_view(g, g.nty[v]) || g.nref[v]) {
-                        val = v;
+        VarDecl vd => {
+            for i in 0..vd.inits.n {
+                let iv = hast::at(a, vd.inits, i);
+                if iv >= 0 && g.nty[iv] >= 0 {
+                    let it = settle(g, g.nty[iv]);
+                    if (g.types[it].k == TK.Arr || g.types[it].k == TK.Array) && passes_view(g, g.types[it].a) {
+                        if check_store_val(g, a, f, iv, c, false, -1, ok, val_ok, loc_ok) { return; }
                     }
                 }
             }
@@ -308,6 +361,7 @@ fn cycle_stores(g: Prog&, a: hast::Ast&, f: i64, e: i64, c: Cyc&, ok: bool[>..]&
     if dest >= 0 && val >= 0 {
         let db = base_ident(a, dest);
         let dp = cyc_param(g, a, c, f, db);
+        let ext = dp >= 0 || (db >= 0 && g.nres[db] == R_GLOBAL);
         // (storage a parameter f captures names is judged by what is
         // stored there only)
         let own_dp = if db >= 0 && g.nres[db] == R_LOCAL {
@@ -316,29 +370,27 @@ fn cycle_stores(g: Prog&, a: hast::Ast&, f: i64, e: i64, c: Cyc&, ok: bool[>..]&
             -1
         };
         // (any parameter the value may be rooted at: a reference local's
-        // binding, a call's result through its callee's returns, §9.2)
-        let base = g.cvs.len;
-        g.cvn++;
-        let tag = g.cvn;
-        val_params(g, a, c, f, val, tag, 0);
-        var bad = false;
-        var q = base;
-        while q < g.cvs.len {
-            if g.cvs[q] == tag && (!ok[g.cvs[q + 1]] || (own_dp >= 0 && !ok[own_dp])) {
-                bad = true;
-            }
-            q += 2;
-        }
-        if (dp >= 0 || (db >= 0 && g.nres[db] == R_GLOBAL)) && bad {
-            error(g, a.nodes[val].pos, "references may only be passed down, not stored, inside a recursive cycle (§7.8)");
-            return;
+        // binding, a call's result through its callee's returns, §9.2; for a
+        // struct literal, judge each view-carrying field at its own position)
+        match a.nodes[val].e {
+            StructLit sl => {
+                for i in 0..sl.inits.n {
+                    let fv = a.inits[hast::at(a, sl.inits, i)].val;
+                    if fv >= 0 && (g.nref[fv] || takes_addr(g, a, fv) || (g.nty[fv] >= 0 && passes_view(g, settle(g, g.nty[fv])))) {
+                        if check_store_val(g, a, f, fv, c, ext, own_dp, ok, val_ok, loc_ok) { return; }
+                    }
+                }
+            },
+            _ => {
+                if check_store_val(g, a, f, val, c, ext, own_dp, ok, val_ok, loc_ok) { return; }
+            },
         }
     }
     let mark = c.kid.len;
     kids(a, e, c);
     let n = c.kid.len - mark;
     for k in 0..n {
-        cycle_stores(g, a, f, c.kid[mark + k], c, ok);
+        cycle_stores(g, a, f, c.kid[mark + k], c, ok, val_ok, loc_ok);
     }
     c.kid.resize(mark);
 }
@@ -351,9 +403,11 @@ fn check_cycle_stores(g: Prog&, a: hast::Ast&, c: Cyc&) {
     // parameter per function.
     var cls: i64[>..] = [];
     var broken: bool[>..] = [];
+    var swapped: bool[>..] = [];
     for i in 0..g.pinfo.len {
         cls.push(i);
         broken.push(false);
+        swapped.push(false);
     }
     for f in 0..g.fns.len {
         if c.comp[f] >= 0 {
@@ -369,6 +423,7 @@ fn check_cycle_stores(g: Prog&, a: hast::Ast&, c: Cyc&) {
             for j in i + 1..fi.n {
                 if find_cls(cls, fi.first + i) == find_cls(cls, fi.first + j) {
                     broken[find_cls(cls, fi.first + i)] = true;
+                    swapped[find_cls(cls, fi.first + i)] = true;
                 }
             }
             if broken[fi.first + i] {
@@ -377,8 +432,12 @@ fn check_cycle_stores(g: Prog&, a: hast::Ast&, c: Cyc&) {
         }
     }
     var ok: bool[>..] = [];
+    var val_ok: bool[>..] = [];
+    var loc_ok: bool[>..] = [];
     for i in 0..g.pinfo.len {
         ok.push(!broken[find_cls(cls, i)]);
+        val_ok.push(!swapped[find_cls(cls, i)]);
+        loc_ok.push(true);
     }
     var changed = true;
     var rounds = 0;
@@ -386,9 +445,9 @@ fn check_cycle_stores(g: Prog&, a: hast::Ast&, c: Cyc&) {
         changed = false;
         rounds++;
         for f in 0..g.fns.len {
-            if thread_pass(g, a, f, fn_body(g, a, f), c, ok) {
-                changed = true;
-            }
+            if thread_pass(g, a, f, fn_body(g, a, f), c, ok, true) { changed = true; }
+            if thread_pass(g, a, f, fn_body(g, a, f), c, val_ok, true) { changed = true; }
+            if thread_pass(g, a, f, fn_body(g, a, f), c, loc_ok, false) { changed = true; }
         }
     }
     for f in 0..g.fns.len {
@@ -396,7 +455,7 @@ fn check_cycle_stores(g: Prog&, a: hast::Ast&, c: Cyc&) {
             return;
         }
         if c.comp[f] >= 0 {
-            cycle_stores(g, a, f, fn_body(g, a, f), c, ok);
+            cycle_stores(g, a, f, fn_body(g, a, f), c, ok, val_ok, loc_ok);
         }
     }
 }
@@ -510,6 +569,27 @@ fn val_params(g: Prog&, a: hast::Ast&, c: Cyc&, f: i64, v: i64, tag: i64, depth:
             val_params(g, a, c, f, b.tail, tag, depth + 1);
             return;
         },
+        StructLit sl => {
+            for i in 0..sl.inits.n {
+                let fv = a.inits[hast::at(a, sl.inits, i)].val;
+                if fv >= 0 && (g.nref[fv] || takes_addr(g, a, fv) || (g.nty[fv] >= 0 && passes_view(g, settle(g, g.nty[fv])))) {
+                    val_params(g, a, c, f, fv, tag, depth + 1);
+                }
+            }
+            return;
+        },
+        ArrayLit al => {
+            if al.fill >= 0 && (g.nref[al.fill] || takes_addr(g, a, al.fill) || (g.nty[al.fill] >= 0 && passes_view(g, settle(g, g.nty[al.fill])))) {
+                val_params(g, a, c, f, al.fill, tag, depth + 1);
+            }
+            for i in 0..al.elems.n {
+                let ev = hast::at(a, al.elems, i);
+                if ev >= 0 && (g.nref[ev] || takes_addr(g, a, ev) || (g.nty[ev] >= 0 && passes_view(g, settle(g, g.nty[ev])))) {
+                    val_params(g, a, c, f, ev, tag, depth + 1);
+                }
+            }
+            return;
+        },
         Call k => {
             let h = callee_of(g, a, v);
             // (a push's or append's result names the array's new element:
@@ -557,6 +637,19 @@ fn val_params(g: Prog&, a: hast::Ast&, c: Cyc&, f: i64, v: i64, tag: i64, depth:
     if p >= 0 {
         g.cvs.push(tag);
         g.cvs.push(p);
+        return;
+    }
+    let vt = if g.nty[v] >= 0 { settle(g, g.nty[v]) } else { -1 };
+    let arr_coerce = !g.nref[v] && vt >= 0 && (g.types[vt].k == TK.Array || g.types[vt].k == TK.Arr) && !holds_view(g, vt);
+    if c.comp[f] >= 0 && cyc_var(g, a, c, f, b) && !g.nref[b] && g.nty[b] >= 0 && !through_view(g, a, v, b) && (takes_addr(g, a, v) || !holds_view(g, settle(g, g.nty[b])) || arr_coerce) {
+        g.cvs.push(tag);
+        g.cvs.push(-1);
+        return;
+    }
+    if g.nres[b] == R_UPVAL {
+        let h = decl_fn(g, a, f, b);
+        g.cvs.push(tag);
+        g.cvs.push(if h >= 0 && c.comp[h] >= 0 { -1 } else { -2 });
         return;
     }
     // (a local reference or view, read as it is, not borrowed with `&`)

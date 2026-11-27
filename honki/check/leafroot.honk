@@ -106,12 +106,72 @@ fn ref_field(g: Prog&, t: i64, i: i64, v: i64) -> bool {
     return k == TK.Ref || k == TK.Opt || k == TK.Slice || holds_view(g, g.flds[first + j].ty);
 }
 
+fn exact_ref_field(g: Prog&, t: i64, i: i64, v: i64) -> bool {
+    if t < 0 { return false; }
+    let u = g.types[settle(g, t)];
+    if u.k != TK.Struct && u.k != TK.Variant { return false; }
+    let first = if u.k == TK.Struct { g.structs[u.a].first } else { g.vars[g.enums[u.a].first + u.b].ffirst };
+    let n = if u.k == TK.Struct { g.structs[u.a].n } else { g.vars[g.enums[u.a].first + u.b].fn_ };
+    var j = i;
+    var q = g.lit_fidx.len - 2;
+    while q >= 0 { if g.lit_fidx[q] == v { j = g.lit_fidx[q + 1]; q = -1; } else { q -= 2; } }
+    if j >= n { return false; }
+    let k = g.types[settle(g, g.flds[first + j].ty)].k;
+    return k == TK.Ref || k == TK.Opt;
+}
+
+fn blk_ref_breaks(g: Prog&, a: hast::Ast&, e: i64, t: i64, top: bool = true) -> Root {
+    var r = static_root();
+    if e < 0 { return r; }
+    match a.nodes[e].e {
+        Break br => { return if br.val >= 0 { branch_root(g, a, br.val, t, true) } else { r }; },
+        Block b => {
+            if b.keyword && !top { return r; }
+            for i in 0..b.stmts.n { r = deeper(r, blk_ref_breaks(g, a, hast::at(a, b.stmts, i), t, false)); }
+            if b.tail >= 0 { r = deeper(r, blk_ref_breaks(g, a, b.tail, t, false)); }
+        },
+        If ix => { r = deeper(blk_ref_breaks(g, a, ix.then_b, t, false), blk_ref_breaks(g, a, ix.else_b, t, false)); },
+        Match m => { for i in 0..m.arms.n { r = deeper(r, blk_ref_breaks(g, a, a.arms[hast::at(a, m.arms, i)].body, t, false)); } },
+        With w => { r = blk_ref_breaks(g, a, w.body, t, false); },
+        Guard gd => { r = blk_ref_breaks(g, a, gd.else_b, t, false); },
+        VarDecl vd => { for i in 0..vd.inits.n { r = deeper(r, blk_ref_breaks(g, a, hast::at(a, vd.inits, i), t, false)); } },
+        Assign ag => { for i in 0..ag.rhs.n { r = deeper(r, blk_ref_breaks(g, a, hast::at(a, ag.rhs, i), t, false)); } },
+        _ => {},
+    }
+    return r;
+}
+
 // A block's value naming a place a scope of that block owns (§9.2 Branch
 // values), recorded while the scope lives (Prog.blkown: the value's node,
 // the owner's name): a reference to it outlives the block.
 fn note_block_place(g: Prog&, a: hast::Ast&, tail: i64) {
+    note_block_place_at(g, a, tail, 0);
+}
+
+fn note_block_place_at(g: Prog&, a: hast::Ast&, tail: i64, depth: i64) {
+    if failed(g) || tail < 0 || depth > 32 {
+        return;
+    }
+    match a.nodes[tail].e {
+        Block b => { note_block_place_at(g, a, b.tail, depth + 1); return; },
+        If x => {
+            note_block_place_at(g, a, x.then_b, depth + 1);
+            note_block_place_at(g, a, x.else_b, depth + 1);
+            return;
+        },
+        Match m => {
+            for i in 0..m.arms.n {
+                note_block_place_at(g, a, a.arms[hast::at(a, m.arms, i)].body, depth + 1);
+            }
+            return;
+        },
+        With w => { note_block_place_at(g, a, w.body, depth + 1); return; },
+        Excl x => { note_block_place_at(g, a, x.expr, depth + 1); return; },
+        ProofBy p => { note_block_place_at(g, a, p.expr, depth + 1); return; },
+        _ => {},
+    }
     let xt = g.nty[tail];
-    if failed(g) || xt < 0 || g.nref[tail] || g.types[settle(g, xt)].k == TK.Ref || g.types[settle(g, xt)].k == TK.Opt || !is_place(g, a, tail) {
+    if xt < 0 || g.nref[tail] || g.types[settle(g, xt)].k == TK.Ref || g.types[settle(g, xt)].k == TK.Opt || !is_place(g, a, tail) {
         return;
     }
     let o = owner(g, a, tail);
@@ -125,7 +185,11 @@ fn note_block_place(g: Prog&, a: hast::Ast&, tail: i64) {
 // A reference result e returned (§7.3): a branch's block naming a place
 // of its own is reported there; whether it was.
 fn block_value_escapes(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> bool {
-    if failed(g) || e < 0 || g.types[g.ret].k != TK.Ref {
+    return block_value_escapes_ty(g, a, src, e, g.ret);
+}
+
+fn block_value_escapes_ty(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, rt: i64) -> bool {
+    if failed(g) || e < 0 || rt < 0 || (g.types[rt].k != TK.Ref && g.types[rt].k != TK.Opt) {
         return false;
     }
     let leaf, nm = block_place_leaf(g, a, e, 0);
@@ -141,6 +205,13 @@ fn block_value_escapes(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> boo
 fn block_place_leaf(g: Prog&, a: hast::Ast&, e: i64, depth: i64) -> i64, i64 {
     if e < 0 || depth > 32 {
         return -1, -1;
+    }
+    var bi = 0;
+    while bi + 1 < g.blkown.len {
+        if g.blkown[bi] == e {
+            return e, g.blkown[bi + 1];
+        }
+        bi += 2;
     }
     match a.nodes[e].e {
         If x => {
@@ -158,16 +229,12 @@ fn block_place_leaf(g: Prog&, a: hast::Ast&, e: i64, depth: i64) -> i64, i64 {
                 }
             }
         },
+        With w => { return block_place_leaf(g, a, w.body, depth + 1); },
+        Excl x => { return block_place_leaf(g, a, x.expr, depth + 1); },
+        ProofBy p => { return block_place_leaf(g, a, p.expr, depth + 1); },
         Block b => {
             if b.tail < 0 {
                 return -1, -1;
-            }
-            var i = 0;
-            while i + 1 < g.blkown.len {
-                if g.blkown[i] == b.tail {
-                    return b.tail, g.blkown[i + 1];
-                }
-                i += 2;
             }
             return block_place_leaf(g, a, b.tail, depth + 1);
         },

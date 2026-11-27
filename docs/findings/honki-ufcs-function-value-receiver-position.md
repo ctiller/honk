@@ -1,20 +1,27 @@
-# Where a method call's function-name receiver goes among a call's arguments
+# Reject positional and UFCS function-value arguments across implementations and tests
 
-`docs/design/language/07.1-declarations-and-generics.md` (§7.1): `x.f(a)`
-is `f(x, a)`. `docs/design/language/07.6-static-function-values.md` (§7.6)
-says what a function-value argument may be but not where it goes among a
-call's positional arguments.
+`docs/design/language/07.6-static-function-values.md` (§7.6) and
+`docs/design/language/07.1-declarations-and-generics.md` (§7.1) specify that
+function-value parameters (`<{F}>`) are bound only by explicit generic
+arguments (`foo<h>(1)`) or a trailing block literal (`foo(1) { x => ... }`),
+never as a positional value argument (`foo(1, h)`, `foo(h, 1)`) or as a UFCS
+receiver (`h.foo(1)`, `h.apply()`).
 
 Evidence: with `fn hi(x: i64)` and `fn apply2<{F}>(x: i64) { F(x); }`,
-`honki run` accepts `apply2(4, hi)` (printing `hi 4`) and rejects both
-`apply2(hi, 4)` and `hi.apply2(4)` at `hi` with "unknown variable: hi":
-`honki/check/call.honk` binds function-value arguments after the value
-arguments. `relay.apply()` (no value arguments) runs, as
-`tests/errors_tc/optional_recursive_value_chain.honk` needs.
+both `honk0` and `honki` currently accept positional named-function arguments
+(`apply2(4, hi)`) and zero-value-argument UFCS function-name receivers
+(`relay.apply()`, used in `tests/errors_tc/optional_recursive_value_chain.honk`);
+roughly 95 existing test files under `tests/` (for example
+`tests/coverage/tcf_fn_value_param_ok.honk` and
+`tests/codegen/named_fn_value_scope.honk`) also pass named functions
+positionally.
 
-Options: (a) function-value arguments follow the value arguments, so
-`hi.apply2(4)` is an error and §7.1 says a function-name receiver works
-only without other arguments; (b) a function-name receiver binds the
-first function-value parameter wherever it is; (c) arguments bind in
-the order the generic parameters and value parameters are written.
-Each needs an acceptance case once chosen.
+Next steps:
+1. Migrate existing tests that pass named functions positionally or via UFCS
+   to explicit generic arguments (`foo<h>(1)`, `apply<relay>()`) or trailing
+   block literals.
+2. Update `honk0`, `honki`, and `honkc` so function-value parameters are bound
+   only via explicit generic arguments or trailing block literals, rejecting
+   positional function-value arguments and UFCS function-name receivers.
+3. Add rejection acceptance cases for `apply2(4, hi)`, `apply2(hi, 4)`,
+   `hi.apply2(4)`, and `relay.apply()`.

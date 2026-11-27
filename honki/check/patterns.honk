@@ -17,6 +17,7 @@ import .stmt;
 import .constfor_arms;
 import .constfor;
 import .consts;
+import .nonneg;
 
 // A match (language §8.1) over an enum or an integer; its type joins its
 // arms'. Over an enum it is exhaustive and names no variant twice; over an
@@ -26,7 +27,8 @@ import .consts;
 fn check_match(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, scrut: i64, arms: hast::List, want: i64) -> i64 {
     let pos = a.nodes[e].pos;
     if arms.n > 0 && destructure_bad(g, a, src, a.arms[hast::at(a, arms, 0)].binder) { return g.t_unit; }   // (an if let's, syntax/parse_pat.honk)
-    var st = settle(g, check(g, a, src, scrut, -1));
+    var st = shift_count(g, e);
+    if st < 0 { st = settle(g, check(g, a, src, scrut, -1)); }
     // `match &x` matches what the reference names; a binder may then be
     // a reference into its payload.
     let through = g.types[st].k == TK.Ref;
@@ -64,6 +66,7 @@ fn check_match(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, scrut: i64, ar
     a.nodes[e].e = hast::Expr.Match { scrutinee: scrut, arms: flat };
     // Arms joined at their array shape take it, literal ones checked again.
     if cx.shaped { for i in 0..flat.n { let b = a.arms[hast::at(a, flat, i)].body; reshape(g, a, src, b, lit_leaves(a, b), cx.t); } }
+    if cx.fstr_up && is_arr(g, cx.t) { for i in 0..flat.n { promote_fstr(g, a, a.arms[hast::at(a, flat, i)].body, cx.t); } }
     if cx.t == g.t_empty { return empty_out(g, a, e, cx.t); }
     var t = literal_arms(g, a, src, flat, cx.t);
     arms_viewed(g, a, src, flat, t);
@@ -100,7 +103,7 @@ fn check_match(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, scrut: i64, ar
 // type, and the coverage records' base.
 // (lits: whether the arms so far are literal arrays; shaped: whether
 // they joined at an array shape, litjoin.honk)
-struct MatchCx { st: i64, through: bool, scrut: i64, base: i64, want: i64, t: i64, node: i64 = -1, sbase: i64 = 0, wild: bool = false, wild_pos: i64 = -1, lits: bool = true, shaped: bool = false }
+struct MatchCx { st: i64, through: bool, scrut: i64, base: i64, want: i64, t: i64, node: i64 = -1, sbase: i64 = 0, wild: bool = false, wild_pos: i64 = -1, lits: bool = true, shaped: bool = false, fstr_only: bool = true, fstr_up: bool = false, str_only: bool = true, fstr_owned: bool = false }
 
 // Checks arms in order, each a const for's expanded (constfor_arms.honk),
 // pushing the arms the match runs onto g.marms.
@@ -170,8 +173,10 @@ fn check_arm(g: Prog&, a: hast::Ast&, src: const u8[:], cx: MatchCx&, ai: i64) -
             return false;
         }
         g.arm_v[ai] = v;
-        let off = bind(g, arm.binder, mk(g, TK.Variant, g.types[cx.st].a, v), false, arm.by_ref);
+        let vt = mk(g, TK.Variant, g.types[cx.st].a, v);
+        let off = bind(g, arm.binder, vt, false, arm.by_ref);
         g.scopes[g.scopes.len - 1].mcopy = !arm.by_ref;
+        g.scopes[g.scopes.len - 1].ecopy = !arm.by_ref && !non_fixed(g, vt);
         // The binder holds what the scrutinee holds (a copy of its
         // views), or names its storage (§9.2).
         let r = if arm.by_ref && is_place(g, a, cx.scrut) { owner(g, a, cx.scrut) } else { root(g, a, cx.scrut) };
@@ -179,6 +184,7 @@ fn check_arm(g: Prog&, a: hast::Ast&, src: const u8[:], cx: MatchCx&, ai: i64) -
         g.scopes[g.scopes.len - 1].rname = r.name;
         // (a copy: what each storage the scrutinee may be read out of holds, §5.1)
         if !arm.by_ref && is_place(g, a, cx.scrut) { add_value_roots(g, a, g.scopes.len - 1, cx.scrut); }
+        note_nl_flow_expr(g, a, g.scopes[g.scopes.len - 1].name, cx.scrut);
         g.arm_off[ai] = off;   // (not g.nx[arm.body]: a body that is a call of a function value keeps its home there)
         destructure_fits(g, a, src, arm.binder);   // (an if let's pattern)
         if failed(g) { return false; }
@@ -226,8 +232,10 @@ fn check_arm(g: Prog&, a: hast::Ast&, src: const u8[:], cx: MatchCx&, ai: i64) -
     let nm = g.narrowed.len;
     // (a string literal beside an array arm stays a slice, §6.4 rule 6)
     var aw = if cx.t == g.t_never || cx.t == g.t_empty { cx.want } else { cx.t };
-    match a.nodes[arm.body].e { StrLit _ => { if cx.t >= 0 && cx.t != g.t_never && (g.types[cx.t].k == TK.Array || g.types[cx.t].k == TK.Arr) { aw = -1; } }, _ => {} }
-    let bt = settle(g, check(g, a, src, arm.body, aw));
+    if cx.want < 0 && cx.t >= 0 && cx.t != g.t_never && ((g.types[settle(g, cx.t)].k == TK.Arr && g.types[settle(g, cx.t)].b == A_VAR && is_fstr_tail(a, arm.body)) || (cx.fstr_only && owned_u8_arr(g, settle(g, cx.t))) || ((cx.fstr_only || (cx.str_only && is_fstr_tail(a, arm.body))) && g.types[settle(g, cx.t)].k == TK.Slice && g.types[settle(g, cx.t)].a == g.t_u8)) { aw = -1; }
+    match a.nodes[arm.body].e { StrLit _ => { if cx.t >= 0 && cx.t != g.t_never && (g.types[cx.t].k == TK.Array || (g.types[cx.t].k == TK.Arr && !(cx.want < 0 && (cx.fstr_only || cx.fstr_owned) && owned_u8_arr(g, cx.t)))) { aw = -1; } else if cx.want < 0 && (cx.fstr_only || cx.fstr_owned) && owned_u8_arr(g, cx.t) { aw = cx.t; } }, _ => {} }
+    let raw_bt = check(g, a, src, arm.body, aw);
+    let bt = settle(g, raw_bt);
     guard_value(g, a, arm.binder, bt);
     g.narrowed.resize(nm);   // (an arm runs only when its pattern matches, §3.8)
     g.cov_top = cov_top;
@@ -242,12 +250,17 @@ fn check_arm(g: Prog&, a: hast::Ast&, src: const u8[:], cx: MatchCx&, ai: i64) -
     else {
         let bl = lit_leaves(a, arm.body);
         let j = if cx.want < 0 && cx.t != g.t_never { lit_join(g, cx.t, bt, cx.lits, bl) } else { -1 };
-        if j >= 0 { cx.t = j; cx.shaped = true; }
+        if j >= 0 { cx.t = j; cx.shaped = true; cx.fstr_only = false; }
+        else if cx.want < 0 && (cx.fstr_only || cx.fstr_owned) && owned_u8_arr(g, cx.t) && raw_bt == g.t_str { cx.fstr_only = false; }
+        else if cx.want < 0 && (cx.fstr_only || (cx.str_only && is_fstr_tail(a, arm.body))) && cx.t >= 0 && g.types[cx.t].k == TK.Slice && g.types[cx.t].a == g.t_u8 && owned_u8_arr(g, bt) { cx.t = bt; cx.fstr_only = false; cx.fstr_up = true; cx.fstr_owned = true; }
+        else if cx.want < 0 && (cx.fstr_only || cx.fstr_owned) && owned_u8_arr(g, cx.t) && bt >= 0 && g.types[bt].k == TK.Arr && g.types[bt].b == A_VAR && g.types[bt].a == g.t_u8 { if !failed(g) { var m: u8[>..] = []; m.append("branches have mismatched types: u8[>..] vs "); type_name(g, a, src, bt, m); error(g, a.nodes[bare_tail(a, arm.body)].pos, m); } cx.fstr_only = false; cx.fstr_owned = false; }
+        else if cx.want < 0 && cx.t >= 0 && g.types[cx.t].k == TK.Arr && g.types[cx.t].b == A_VAR && g.types[cx.t].a == g.t_u8 && owned_u8_arr(g, bt) && is_fstr_tail(a, arm.body) { if !failed(g) { var m: u8[>..] = []; m.append("branches have mismatched types: "); type_name(g, a, src, cx.t, m); m.append(" vs u8[>..]"); error(g, a.nodes[bare_tail(a, arm.body)].pos, m); } }
         else if cx.t != g.t_never && bt != g.t_never && (cx.t == g.t_empty || bt == g.t_empty) { no_sibling(g, a, cx.node); }
         // (an arm that does not join the earlier ones is the offending branch, tools §7.2)
-        else { cx.t = join(g, a, src, a.nodes[if cx.t == g.t_never { cx.node } else { bare_tail(a, arm.body) }].pos, cx.t, bt); }
+        else { cx.t = join(g, a, src, a.nodes[if cx.t == g.t_never { cx.node } else { bare_tail(a, arm.body) }].pos, cx.t, bt); if bt != g.t_never && is_fstr_tail(a, arm.body) && owned_u8_arr(g, bt) { cx.fstr_owned = true; } else if bt != g.t_never && !lit_text(g, raw_bt) && !is_fstr_tail(a, arm.body) { cx.fstr_owned = false; } if bt != g.t_never && !is_fstr_tail(a, arm.body) { cx.fstr_only = false; } }
     }
     cx.lits = cx.lits && lit_leaves(a, arm.body);
+    cx.str_only = cx.str_only && lit_text(g, raw_bt);
     return !failed(g);
 }
 
