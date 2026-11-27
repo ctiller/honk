@@ -19,7 +19,8 @@ checked, effect-lowered program (honkc core AST, as cg consumes it)
   -> be/obj:    ELF64 relocatable object (Linux first; COFF, Mach-O later)
   -> system linker with the C runtime (crates/honk0/src/runtime) at first
 ```
-SpirV gets its own path from the IR (structured control flow), later.
+SpirV gets its own path from the IR: `be/spv` (below) makes a SPIR-V
+compute module, run by `--backend spv`.
 
 ## Modules and their contracts
 
@@ -91,6 +92,24 @@ canonical: `honk0 run honkfmt/main.honk -- <file>`).
   (liveness, linear scan with splitting/spilling; later regalloc2-style).
 * **`be/obj`**: object files from sections, symbols and relocations:
   ELF64 for x86-64 (`R_X86_64_*`) and aarch64 (`R_AARCH64_*`).
+* **`be/spv`**: a verified module (be/lower's, native) to a SPIR-V 1.3
+  GLCompute module of one invocation (`demand/be_spv.honk`). Memory is one
+  StorageBuffer of 32-bit words, the heap, which an IR address indexes by
+  byte (`mem.honk`: any-alignment loads and stores of 1 to 8 bytes as
+  word reads and read-modify-writes; outside the heap, heap_oob). Data
+  objects sit at fixed offsets, each function's stack slots in a static
+  frame (no recursion: a call cycle is unsupported, SPIR-V having none),
+  the data stacks after them. Control flow without a structurizer: the
+  entry point is one loop around an OpSwitch whose cases are every
+  reached function's blocks and the continuation after each call
+  (`func.honk`); a call is a jump that leaves its continuation's case in
+  the callee's return variable, so nothing is a SPIR-V call (a Vulkan
+  compiler inlines every call, multiplying code by call sites). Values
+  crossing cases live in Function variables. Runtime functions are IR
+  text parsed into the module (`rt*.honk`: output, int formatting,
+  memory, failures, catch frames) over a few intrinsics the generator
+  emits (`intr.honk`); one it does not serve is unsupported, named. A
+  second buffer (ctl) gets the end of the run, the status and the output.
 
 ## Shared types
 
@@ -118,10 +137,13 @@ compiler's `run`); every check states its oracle.
 | `be/a64/test.honk` | Arm ARM fields, `llvm-mc-20` |
 | `be/a64/test_isel.honk` | IR interpreter vs the A64 simulator (`be/a64/sim*.honk`, decoding the words independently of the encoder); ld.lld + llvm-objdump-20 |
 | `honkc test --backend a64` | acceptance suite on the A64 simulator; runtime calls are `HLT #k` stubs served by `be/a64/simhost*.honk` |
+| `be/spv/test.honk` | IR interpreter vs the module run on a Vulkan device (`HONKC_SPVRUN`); naga's SPIR-V reader and validator (`HONKC_NAGA`) |
+| `honkc test --backend spv` | acceptance suite on a Vulkan device (`HONKC_SPVRUN` names a runner, `VK_ICD_FILENAMES` the driver: lavapipe here); unsupported cases ranked by reason |
 | `be/ra/test.honk` | regalloc2-style checker, register-machine execution |
 | `be/obj/test.honk` | cc link and run, readelf/objdump goldens, ld.lld |
 
-This host has no aarch64 machine or `qemu-aarch64` and no `spirv-tools`:
+This host has no aarch64 machine or `qemu-aarch64` and no `spirv-tools`
+(SPIR-V runs on lavapipe, Mesa's CPU Vulkan driver, and naga reads it):
 aarch64 code runs on the A64 simulator (`be/a64/sim*.honk`) until one is
 available; `--backend a64` runs the acceptance suite there, with the
 runtime's `gs_*` functions served by the host (`be/a64/simhost*.honk`).
