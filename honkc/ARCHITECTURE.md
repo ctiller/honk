@@ -176,9 +176,9 @@ glibc default stacks (one guard page). A native-stack fault reports
 `native call stack overflow` and exits 70, as Windows' vectored handler does.
 The host's Ubuntu gcc 15 enables `-fstack-clash-protection` by default (upstream gcc does not), so C output
 and the runtime are probed; on aarch64 gcc assumes a 64 KiB guard, more than
-gs_on_stack maps. x64 data stacks are 1 GB each regardless of `stack_reserve`,
-with 64 KiB+64 gaps the fault handler does not know (a hit prints a stack
-trace, then SIGSEGV), and x64 has no bulk-growth check like the C path's.
+gs_on_stack maps. x64 data stacks are sized from `GS_STACK_RESERVE` with the C path's gaps,
+registered with the fault handler (an overrun reports and exits 70, as on C),
+and fills are bulk-checked (step 2a, done).
 
 **Step 2a: protection, sound on its own.**
 
