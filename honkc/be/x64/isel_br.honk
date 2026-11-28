@@ -1,0 +1,160 @@
+// Instruction selection (demand/be_x64_isel.honk): conditional branches.
+// A brif's condition is an overflow flag the operation just before left
+// (BrFlag), a comparison fused into it (BrIcmp, BrFcmp), a value tested
+// against 0 (Brif), or a chain: a tree of `bor` (`band`) of comparisons
+// in the brif's block, each read once, into a block that traps on one
+// side and not the other (be/lower's range checks: a narrowing's `x < lo
+// | x > hi`, a slice's `i < 0 | j < i | j > len`). A chain is one branch
+// instruction (BrChain) that compares leaf by leaf and jumps to the then
+// edge at the first leaf that holds (bor) or to the else edge at the
+// first that fails (band), the last leaf's compare deciding the rest: a
+// cmp and a jcc per leaf instead of a setcc per leaf, ors and a test. The
+// leaves are pure, so testing fewer of them changes nothing; the
+// branch's operands are all the leaves', so the allocator places its
+// edges' moves after the whole chain, as for any branch.
+namespace x64;
+
+import be.types;
+import demand.be_ir;
+import demand.be_ra;
+import demand.be_x64;
+import demand.be_x64_isel;
+import be.ir.ir;
+import .isel;
+import .isel_fold;
+import be.ra.ra;
+
+let CHAIN_MAX: i64 = 4;
+
+// Whether IR block b ends in a trap.
+fn trap_block(b: i64) -> bool / { ir::Ir } {
+    let t = ir::Ir::blocks()[b].last;
+    return t >= 0 && ir::Ir::insts()[t].op == ir::Op.Trap;
+}
+
+// The leaves (into leaves) and inner instructions (into nodes) of the
+// tree of op instructions in block blk rooted at v, each read once.
+fn chain_walk(vc: const VCode&, v: i64, op: ir::Op, blk: i64, leaves: i64[>..]&, nodes: i64[>..]&) / { ir::Ir } {
+    let d = def_inst(v);
+    if d >= 0 && ir::Ir::insts()[d].op == op && ir::Ir::insts()[d].blk == blk && vc.uses[vidx(vc, v)] == 1 && leaves.len <= CHAIN_MAX {
+        nodes.push(d);
+        chain_walk(vc, ir::arg(d, 0), op, blk, leaves, nodes);
+        chain_walk(vc, ir::arg(d, 1), op, blk, leaves, nodes);
+        return;
+    }
+    leaves.push(v);
+}
+
+// Brif t as a chain: its op (Bor or Band), leaves and nodes (into the
+// empty lists); else Iconst.
+fn br_chain(vc: const VCode&, t: i64, leaves: i64[>..]&, nodes: i64[>..]&) -> ir::Op / { ir::Ir } {
+    let n = ir::Ir::insts()[t];
+    if n.op != ir::Op.Brif {
+        return ir::Op.Iconst;
+    }
+    let c = ir::arg(t, 0);
+    let d = def_inst(c);
+    if d < 0 {
+        return ir::Op.Iconst;
+    }
+    let op = ir::Ir::insts()[d].op;
+    let yes = trap_block(ir::Ir::calls()[n.calls.first].dest);
+    let no = trap_block(ir::Ir::calls()[n.calls.first + 1].dest);
+    if (op != ir::Op.Bor && op != ir::Op.Band) || yes == no {
+        return ir::Op.Iconst;
+    }
+    chain_walk(vc, c, op, n.blk, leaves, nodes);
+    if nodes.len == 0 || leaves.len < 2 || leaves.len > CHAIN_MAX {
+        return ir::Op.Iconst;
+    }
+    for v in leaves {
+        let x = def_inst(v);
+        if x < 0 || ir::Ir::insts()[x].op != ir::Op.Icmp || ir::Ir::insts()[x].blk != n.blk || vc.uses[vidx(vc, v)] != 1 || ir::ty_of(v) != be::Ty.I8 {
+            return ir::Op.Iconst;
+        }
+    }
+    return op;
+}
+
+// The chains' trees and leaves are fused into their brifs (fold_decide).
+fn chain_decide(f: i64, vc: VCode&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var leaves: i64[>..] = [];
+    var nodes: i64[>..] = [];
+    for k in 0..fr.layout.n {
+        let t = ir::Ir::blocks()[ir::at(fr.layout, k)].last;
+        leaves.clear();
+        nodes.clear();
+        if t >= 0 && br_chain(vc, t, leaves, nodes) != ir::Op.Iconst {
+            for d in nodes {
+                vc.fused[inst_index(vc, d)] = true;
+            }
+            for v in leaves {
+                vc.fused[inst_index(vc, def_inst(v))] = true;
+            }
+        }
+    }
+}
+
+// A chain's branch: its leaves' compares in vc.chain (from val, imm of
+// them), their operands its uses in order.
+fn lower_chain(vc: VCode&, rf: ra::Func&, op: ir::Op, leaves: const i64[:], first: i64) / { ir::Ir } {
+    let start = vc.chain.len;
+    for v in leaves {
+        let d = def_inst(v);
+        let m = ir::Ir::insts()[d];
+        let a = ir::arg(d, 0);
+        let k = folded(d, 1);
+        let imm = if k {
+            const_of(ir::arg(d, 1))
+        } else {
+            0
+        };
+        vc.chain.push(MInst { op: MOp.BrIcmp, from: ir::ty_of(a), cc: m.cc, has_imm: k, imm: imm });
+    }
+    ins(vc, rf, ra::InsnKind.Branch, MInst { op: MOp.BrChain, iop: op, aux: first, val: start, imm: leaves.len });
+    for v in leaves {
+        let d = def_inst(v);
+        ra::use_reg(rf, vreg_of(vc, rf, ir::arg(d, 0)));
+        if !folded(d, 1) {
+            ra::use_reg(rf, vreg_of(vc, rf, ir::arg(d, 1)));
+        }
+    }
+}
+
+fn lower_brif(vc: VCode&, rf: ra::Func&, vb: i64, i: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let c = ir::arg(i, 0);
+    let d = def_inst(c);
+    let first = rf.edges.len;
+    var leaves: i64[>..] = [];
+    var nodes: i64[>..] = [];
+    let chain = br_chain(vc, i, leaves, nodes);
+    if chain != ir::Op.Iconst {
+        lower_chain(vc, rf, chain, leaves, first);
+    } else if d >= 0 && is_flag_br(vc, d) && c == ir::res(d, 1) {
+        ins(vc, rf, ra::InsnKind.Branch, MInst { op: MOp.BrFlag, iop: ir::Ir::insts()[d].op, ty: ir::ty_of(ir::arg(d, 0)), aux: first });
+    } else if d >= 0 && is_fused(vc, d) {
+        let m = ir::Ir::insts()[d];
+        let a = ir::arg(d, 0);
+        let b = ir::arg(d, 1);
+        if m.op == ir::Op.Icmp && folded(d, 1) {
+            ins(vc, rf, ra::InsnKind.Branch, MInst { op: MOp.BrIcmp, from: ir::ty_of(a), cc: m.cc, has_imm: true, imm: const_of(b), aux: first });
+            ra::use_reg(rf, vreg_of(vc, rf, a));
+        } else {
+            let op = if m.op == ir::Op.Icmp {
+                MOp.BrIcmp
+            } else {
+                MOp.BrFcmp
+            };
+            ins(vc, rf, ra::InsnKind.Branch, MInst { op: op, from: ir::ty_of(a), cc: m.cc, aux: first });
+            ra::use_reg(rf, vreg_of(vc, rf, a));
+            ra::use_reg(rf, vreg_of(vc, rf, b));
+        }
+    } else {
+        ins(vc, rf, ra::InsnKind.Branch, MInst { op: MOp.Brif, from: ir::ty_of(c), aux: first });
+        ra::use_reg(rf, vreg_of(vc, rf, c));
+    }
+    edge(vc, rf, vb, n.calls.first);
+    edge(vc, rf, vb, n.calls.first + 1);
+}

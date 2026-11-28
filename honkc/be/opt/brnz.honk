@@ -1,0 +1,148 @@
+// Branches on a test against zero (Validated). A `brif c, A, B` whose c
+// is `icmp ne x, 0` of a scalar int x tests x itself, since a brif takes
+// its first edge exactly when its condition is nonzero: it becomes
+// `brif x, A, B`; for `icmp eq x, 0` it becomes `brif x, B, A`, its edges
+// swapped; through a chain of such tests, each one swapping or not. The
+// icmp, if nothing else reads it, goes to dce. be/lower tests a bool
+// against 0 so (`if b`, a short-circuit's merged value): the merge block
+// is then a lone brif on its parameter, which thread sends its
+// predecessors past, so each branches on its own comparison and
+// selection fuses it (no setcc, test and branch). brnz_check derives each
+// rewritten brif again from the snapshot: its old condition followed
+// through the same chain gives the new one and the edge order.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import .util;
+import .fold;
+import .vsnap;
+import .thread;
+
+// If v is `icmp ne x, 0` or `icmp eq x, 0` of a scalar int x: x and
+// whether the test is eq; else -1.
+fn zero_test(v: i64) -> i64, bool / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    if d.def != ir::Def.Result {
+        return -1, false;
+    }
+    let y = ir::Ir::insts()[d.at];
+    if y.op != ir::Op.Icmp || y.args.n != 2 || (y.cc != ir::Cond.Eq && y.cc != ir::Cond.Ne) {
+        return -1, false;
+    }
+    let x = ir::at(y.args, 0);
+    let t = ir::ty_of(x);
+    let k, isk = const_val(ir::at(y.args, 1));
+    if !isk || k != 0 || be::ty_is_float(t) || be::ty_is_vector(t) {
+        return -1, false;
+    }
+    return x, y.cc == ir::Cond.Eq;
+}
+
+// Condition c followed through its tests against zero: the value
+// tested last and whether the edges swap (an odd number of eq tests).
+fn zero_chain(c: i64) -> i64, bool / { ir::Ir } {
+    var v = c;
+    var swap = false;
+    var n = 0;
+    loop {
+        let x, eq = zero_test(v);
+        if x < 0 || n > 64 {
+            break;
+        }
+        v = x;
+        if eq {
+            swap = !swap;
+        }
+        n += 1;
+    }
+    return v, swap;
+}
+
+fn brnz_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    for k in 0..fr.layout.n {
+        let t = ir::Ir::blocks()[ir::at(fr.layout, k)].last;
+        if t < 0 || ir::Ir::insts()[t].op != ir::Op.Brif {
+            continue;
+        }
+        let x = ir::Ir::insts()[t];
+        let c = ir::at(x.args, 0);
+        let v, swap = zero_chain(c);
+        if v == c {
+            continue;
+        }
+        ir::Ir::lists()[x.args.first] = v;
+        // (A test of the validator, Config.break_pass, keeps the edges.)
+        if swap && cfg.break_pass != PASS_BRNZ {
+            let a = ir::Ir::calls()[x.calls.first];
+            ir::Ir::calls()[x.calls.first] = ir::Ir::calls()[x.calls.first + 1];
+            ir::Ir::calls()[x.calls.first + 1] = a;
+        }
+        st.brnz += 1;
+    }
+}
+
+// Whether old brif q is now the brif zero_chain gives: on the chain's
+// last value, its old edges in order or swapped.
+fn brnz_ok(f: i64, s: Snap&, q: i64) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let x = ir::Ir::insts()[s.insts[q]];
+    let v, swap = zero_chain(s.ops[s.ostart[q]] + fr.vbase);
+    if x.op != ir::Op.Brif || x.args.n != 1 || ir::at(x.args, 0) != v || x.calls.n != 2 || s.cstart[q + 1] - s.cstart[q] != 2 {
+        return false;
+    }
+    var o = s.ostart[q] + 1;
+    for e in 0..2 {
+        let now = if swap {
+            1 - e
+        } else {
+            e
+        };
+        let bc = ir::Ir::calls()[x.calls.first + now];
+        let sc = s.cstart[q] + e;
+        if bc.dest != s.cdest[sc] || bc.args.n != s.cn[sc] {
+            return false;
+        }
+        for j in 0..bc.args.n {
+            if ir::at(bc.args, j) - fr.vbase != s.ops[o + j] {
+                return false;
+            }
+        }
+        o += s.cn[sc];
+    }
+    return true;
+}
+
+// The validator (per compilation): every old instruction in its place
+// with its operands, but brifs, each the one brnz_ok derives. Returns
+// how many checks fail.
+fn brnz_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
+    if !same_layout(f, s) {
+        return 1;
+    }
+    var bad = 0;
+    var now: i64[>..] = [];
+    for p in 0..s.blocks.len {
+        var q = s.bstart[p];
+        var i = ir::Ir::blocks()[s.blocks[p]].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if q >= s.bstart[p + 1] || s.insts[q] != i {
+                return bad + 1;
+            }
+            let old = s.recs[q];
+            let same = x.op == old.op && x.imm == old.imm && x.ref == old.ref && ops_now(f, s, q, now) && same_ops(s, q, now) && same_dests(s, q);
+            if !same && !(old.op == ir::Op.Brif && x.next < 0 && brnz_ok(f, s, q)) {
+                bad += 1;
+            }
+            q += 1;
+            i = x.next;
+        }
+        if q != s.bstart[p + 1] {
+            bad += 1;
+        }
+    }
+    return bad;
+}
