@@ -10,6 +10,12 @@ machine.
 * `run.py`: the harness. See its docstring for the options.
 * `timeit.c`: runs one program and reports its wall time and peak RSS.
   The harness builds it.
+* `icount.c`: counts the user instructions a program executes, by ptrace
+  single-stepping, and writes a per-address histogram (`icount <hist> <exe>`;
+  run under `setarch -R` so addresses match `objdump`). Slow: use a small
+  `BENCH_N`. It separates instruction count from memory and alignment
+  effects, and with the histogram, instructions per operation by kind
+  (stack stores and loads, register moves).
 * `results.md`: the latest large-size run, its date, commit and machine
   load.
 
