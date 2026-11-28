@@ -246,6 +246,42 @@ rewritten and the exit stores placed) and stays one, its analyses moved out.
 - **Peepholes.** Cranelift's mid-end rewrite rules port as L2 passes, each with
   a validator.
 
+## 4a. Whole-program context
+
+honkc compiles the whole program, so per-function compilation leaves speed
+on the table at every call. Craig (2026-11-28): honk-to-honk calls on x64
+should use "facts known to select, and customize per call"; "it may be our
+register allocator needs to work across functions; it may also be that a
+context pass or two is necessary at the back or middle ends to propagate
+whole program facts more successfully: stack roots/tips, active capabilities
+(though I suspect capabilities and effects are better evicted before the
+middle end)".
+
+- **Effects and capabilities leave before L2.** le lowers handlers to calls,
+  catch frames and data; what remains in L2 (catch frames, handler state
+  passed as values) is ordinary IR. Any capability fact a pass needs is
+  turned into a value or a fact on the tree first, not carried as an effect.
+- **Context passes at L2.** Interprocedural passes run over the call graph in
+  callee-first SCC order (be/opt/callorder.honk), each computing a per-function
+  summary from its callees' and propagating it to call sites as facts:
+  which data stacks a function reads, pushes or pops (stack roots and tips),
+  memory effects (ArgMem, ReadNone), registers clobbered, and what the
+  function needs of its arguments. Recursive SCCs take a fixpoint or a
+  conservative summary. Each is a pass with a validator re-deriving its
+  summaries from the callees' (§1.3).
+- **Calling convention per call.** Direct honk-to-honk calls on x64 use a
+  convention chosen per callee: argument and result registers where the
+  callee's allocation wants them, clobber sets from its summary (callers keep
+  values live in registers it does not touch), no alignment padding where no
+  SysV call follows, and data-stack tops kept in registers across honk calls
+  where the summaries allow. SysV stays wherever the convention is seen:
+  exports, the C runtime and libc, indirect calls (or one honk convention per
+  signature), returns_twice and fault paths. Tail calls follow the callee's.
+- **Allocation across functions.** Clobber summaries and per-callee
+  conventions make allocation interprocedural in effect (callees allocated
+  first, callers allocating against their summaries); whether a true
+  cross-function allocator beats that is measured, not assumed.
+
 ## 5. Native stacks and guard pages
 
 Scope: native code on hosted operating systems (x64 and the C backend on
