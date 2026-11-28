@@ -1,4 +1,4 @@
-# honkc: theory of operation (draft for review, round 4)
+# honkc: theory of operation (draft for review, round 5)
 
 What honkc's layers are, what each guarantees, how each is inspected, and how
 passes are built. It governs the compiler's internals only: the language and
@@ -172,7 +172,7 @@ fiber with an OS guard; other POSIX systems do not switch stacks. The main
 program runs on the OS stack (Linux leaves a 1 MiB guard gap) and workers on
 glibc default stacks (one guard page). A native-stack fault reports
 `native call stack overflow` and exits 70, as Windows' vectored handler does.
-The host gcc (15) enables `-fstack-clash-protection` by default, so C output
+The host's Ubuntu gcc 15 enables `-fstack-clash-protection` by default (upstream gcc does not), so C output
 and the runtime are probed; on aarch64 gcc assumes a 64 KiB guard, more than
 gs_on_stack maps. x64 data stacks are 1 GB each regardless of `stack_reserve`,
 with 64 KiB+64 gaps the fault handler does not know (a hit prints a stack
@@ -186,7 +186,8 @@ trace, then SIGSEGV), and x64 has no bulk-growth check like the C path's.
   tests/runtime/stack_reserve_pages.honk and bulk_default_overflow.honk on x64.
 - Guards at least as large as the probe distance below (stack kinds whose OS
   guard is smaller get a runtime guard); gcc's stack-clash flag passed
-  explicitly, with its guard-size parameter matching; tcc keeps today's risk.
+  explicitly, its guard-size parameter matching the smallest guard any C code
+  runs on (glibc worker stacks: one page); tcc keeps today's risk.
 - The worker start-order fix (findings: worker-overwrites-main-stack-limit).
 
 The main program and workers keep OS stacks until the budget for programs
@@ -198,40 +199,48 @@ thread's stack cannot be unmapped at a known point).
 findings: check-stack-omission): catching the overflow signal is enough for
 check invocation, in constrained, detectable circumstances. The circumstance:
 
-- **Probes reserve headroom.** Each function generated code calls into (x64,
-  and a64 under its simulator) begins with one probe instruction, a load at
-  `sp - (frame + H)`, before anything else; H is a fixed headroom (tens of KiB)
-  for runtime and library code, and a frame bigger than the guard minus H
-  probes page by page instead. Every probe instruction's address goes in a
-  table the code generator emits per object.
-- **So the only generated fault is a probe.** A function that got past its
-  probe has its frame and H below it: its own stores, its call instructions'
-  return-address pushes, and any runtime or C code it calls (needing less
-  than H) stay above the guard. A guard fault at a probe PC is therefore a call
-  that does not fit, with nothing of the callee run and the caller at the call
-  boundary, where 09.3 places the check.
-- **The handler raises Check::stack there.** On the thread's alternate stack it
-  unblocks SIGSEGV/SIGBUS (catch frames use `_setjmp`, which keeps the mask),
-  records the failure without allocating, and jumps to the innermost catch
-  frame that handles Check::stack (a `with Check` region, a contained
-  worker's frame or `run`'s handlers), skipping `with Abort` frames; with none
-  it reports `native call stack overflow` and exits 70.
-- **Any other fault ends the process,** as today: runtime or library code that
-  needed more than H, or anything not at a probe.
-- **Cost.** One load per call replaces the explicit check's compare against a
-  memory operand and branch; the load touches memory H below the stack
-  pointer. Its cost is measured (icount and time on the recursive benchmarks)
-  before the explicit check is removed; if it loses, H shrinks or the probe
-  moves.
+- **Layout.** A runtime-made native stack is, from the top: the budget n, then
+  the headroom H (at least today's 128 KiB, for runtime and library code; glibc
+  allocas reach 64 KiB), then a guard at least as large as the largest frame a
+  single probe covers. gs_on_stack is remapped so; its separate 128 KiB
+  headroom becomes H, so generated frames get exactly n, as the explicit limit
+  gives today.
+- **Only cycle members probe.** Check::stack is a call re-entering a recursive
+  cycle (09.3, 07.8; honki raises it nowhere else). A function in a recursive
+  cycle begins, at its true entry (before any frameless block, which can
+  store), with one load at `sp - (frame + H)`; frames larger than the guard
+  probe page by page. Those probe addresses go in a per-object table. A
+  function in no cycle has no such probe (only stack-clash page probes for a
+  frame larger than the guard, not in the table) and, as today, runs into H.
+- **A fault at a table probe is a cycle call that does not fit,** with nothing
+  of the callee run and the caller at the call boundary, where 09.3 places the
+  check. The handler, on the thread's alternate stack, requires the stack
+  pointer to be in a registered native stack, unblocks SIGSEGV/SIGBUS (catch
+  frames use `_setjmp`, which keeps the mask), and raises Check::stack the way
+  `gs_stack_check_fail` does: through gs_catch_throw's route (gs_onst_longjmp
+  unwinding each gs_on_stack switch and its limit, gs_ncatch reset) to the
+  innermost frame that handles Check::stack, skipping `with Abort` frames (the
+  same fix applied to gs_catch_throw for every path: findings:
+  check-stack-reaches-abort). The faulting PC is generated code at a call
+  boundary, not inside libc, so allocating the caught message (as contained
+  workers expect) is safe there.
+- **Any other fault ends the process,** as today.
+- **Cost.** A load at each cycle member's entry replaces a compare and branch
+  before each call that re-enters a cycle; the load touches memory H below the
+  stack pointer. Measured with icount and time on the recursive and the
+  call-heavy benchmarks before the explicit check goes.
 
-With that, the explicit check goes in native x64 code on stacks whose probe
-table and guard the runtime registered: calls into cycles and cyclic `render`
-alike. The C backend, Windows and C exports on host threads (whose checks are
-inert today: no per-thread limit) keep explicit checks; C code has no probe
-table. The check stays an IR operation (`stack_check`, printed, replacing a
-bodiless call matched by name in five modules, nine sites), so the interpreter
-keeps modelling it; on native x64 it lowers to nothing and stops being an
-inlining barrier (self-inlining already copies it).
+With that, the explicit check goes in native x64 code whose object registers a
+probe table and runs on runtime-made stacks: cycle calls and cyclic `render`
+alike. One body serves every caller, so the choice is per object: an object
+with C exports keeps explicit checks everywhere (exports run on host threads,
+whose checks are inert today), unless export wrappers switch to a runtime-made
+stack. The C backend, which has no probe table, and Windows keep explicit
+checks; the a64 simulator gets the same probe delivery under 2b. The check
+stays an IR operation (`stack_check`, printed, replacing a bodiless call matched
+by name at 11 sites in six modules), so the interpreter keeps modelling it; on
+native x64 it lowers to nothing and stops being an inlining barrier
+(self-inlining already copies it).
 
 **Spec gaps today, unchanged by this plan.** A contained worker that overflows
 outside a cycle-call check ends the whole process, though 11.2 says it is
@@ -241,13 +250,17 @@ skips intermediate `defer` blocks (findings: unwind-skips-defers).
 
 ## 6. Order of work
 
-1. **Text, registry, pipelines.** L1 spec-body printer with `--dump-after` and
+1. **Text, registry, pipelines.** `stack_check` as a printed IR operation;
+   L1 spec-body printer with `--dump-after` and
    its invariant list; be/opt passes each separately named (split_slot, sfwd,
    tailsink, dead_slots, fold_select, plain, zero_guard and select_uses run
    only under a host pass today) and in the golden runner, a validator for
    drop_unreachable, pipelines as data, per-pass verify; L2 state printed or
    retired.
-2. **Stacks.** 2a, then 2b (§5).
+2. **Stacks.** 2a, then 2b (§5), the a64 simulator's probe delivery with it.
+   The probe and its table live in emission and are rewritten when step 5
+   replaces x64 isel; that cost is accepted to get stack checks off the call
+   path now.
 3. **Machine IR.** Decide adoption of Cranelift's x64 instruction set and
    operand model (late uses, vector class); VCode and allocated-VCode text,
    printed and parsed, for it; ra::check on a64.
