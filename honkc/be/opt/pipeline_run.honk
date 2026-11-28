@@ -1,0 +1,440 @@
+// be/opt's driver (demand/be_opt.honk): each step of the pipeline
+// (pipeline.honk) over one function, each validated, and the loop that
+// interprets the pipeline's items.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.verify;
+import .pipeline;
+import .dead_slots;
+import .tailsink;
+import .lockstep;
+import .self_inline;
+import .split_slot;
+import .util;
+import .fold;
+import .fold_select;
+import .zero_eq;
+import .zero_guard;
+import .select_uses;
+import .m2r_meta;
+import .dce;
+import .cse;
+import .sfwd;
+import .vsfwd;
+import .licm;
+import .m2r;
+import .simp;
+import .sink;
+import .layout;
+import .remat;
+import .thread;
+import .ifconv;
+import .divs;
+import .combine;
+import .guards;
+import .inline;
+import .vinline;
+import .magic;
+import .fwd;
+import .promote;
+import .vec;
+import .vvec;
+import .brtab;
+import .dupbr;
+import .unroll;
+import .vsnap;
+import .vm2r;
+import .vpass;
+import .vsimp;
+
+// A step's outcome: it did not run, it ran and changed nothing, or it ran
+// and may have changed the function (a pass that counts its rewrites says
+// whether it did; the others say it may have).
+let STEP_SKIPPED: i64 = 0;
+let STEP_SAME: i64 = 1;
+let STEP_CHANGED: i64 = 2;
+
+fn changed_if(c: bool) -> i64 {
+    return if c {
+        STEP_CHANGED
+    } else {
+        STEP_SAME
+    };
+}
+
+fn dce_v(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    var s = Snap {};
+    snap_take(f, s);
+    dce_func(f, cfg, st);
+    let bad_dce = dce_check(f, cfg, s);
+    st.invalid += bad_dce;
+    zero_keep(f, bad_dce != 0);
+}
+
+fn step_fold(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    var rws: Rw[>..<] = [];
+    fold_func(f, cfg, st, rws);
+    let bad_fold = validate(f, cfg, rws);
+    st.invalid += bad_fold;
+    zero_keep(f, bad_fold != 0);
+}
+
+fn step_fold_select(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    // Snapshot only when a pinned select can actually be consumed.
+    if fold_select_candidate(f, cfg) {
+        var before = Snap {};
+        snap_take(f, before);
+        var metadata = SelectMeta { owner: f, func: ir::Ir::funcs()[f], signature: ir::Ir::sigs()[ir::Ir::funcs()[f].sig] };
+        fold_select_meta_take(f, metadata);
+        var selects: Rw[>..<] = [];
+        fold_select_func(f, cfg, st, selects);
+        let bad_select = fold_select_check(f, cfg, before, metadata, selects);
+        st.invalid += bad_select;
+        zero_keep(f, bad_select != 0);
+    }
+}
+
+fn step_plain(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    var rws: Rw[>..<] = [];
+    plain_func(f, st, rws);
+    let bad_plain = validate(f, cfg, rws);
+    st.invalid += bad_plain;
+    zero_keep(f, bad_plain != 0);
+}
+
+fn step_simplify(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    var s = Snap {};
+    snap_take(f, s);
+    simp_func(f, cfg, st);
+    let bad_simp = simp_check(f, s);
+    st.invalid += bad_simp;
+    zero_keep(f, bad_simp != 0);
+}
+
+fn step_self_inline(f: i64, st: Stats&) -> i64 / { ir::Ir } {
+    if !self_clonable(f) {
+        return STEP_SAME;
+    }
+    var s0 = Snap {};
+    snap_take(f, s0);
+    let g = self_clone(f);
+    if g >= 0 {
+        st.invalid += self_clone_check(f, g, s0);
+    }
+    return changed_if(g >= 0);
+}
+
+fn step_inline(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    var s = Snap {};
+    snap_take(f, s);
+    var wit: i64[>..<] = [];
+    inline_func(f, cfg, st, wit);
+    let bad_inline = inline_check(f, s, wit);
+    st.invalid += bad_inline;
+    zero_keep(f, bad_inline != 0);
+}
+
+fn step_fwd(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    var s = Snap {};
+    snap_take(f, s);
+    fwd_func(f, cfg, st);
+    let bad_fwd = fwd_check(f, s);
+    st.invalid += bad_fwd;
+    zero_keep(f, bad_fwd != 0);
+}
+
+fn step_split_slot(f: i64, st: Stats&) / { ir::Ir } {
+    var ss = Snap {};
+    snap_take(f, ss);
+    var sw: i64[>..<] = [];
+    split_func(f, st, sw);
+    st.invalid += split_check(f, ss, sw);
+}
+
+// One mem2reg round: whether it promoted anything (its check runs only
+// then).
+fn step_m2r(f: i64, cfg: Config, st: Stats&) -> bool / { ir::Ir } {
+    var s = Snap {};
+    snap_take(f, s);
+    var wit: i64[>..<] = [];
+    var metadata = SelectMeta { owner: f, func: ir::Ir::funcs()[f], signature: ir::Ir::sigs()[ir::Ir::funcs()[f].sig] };
+    var backing = M2rBacking {};
+    if zero_has(f) {
+        fold_select_meta_take(f, metadata);
+        m2r_backing_take(f, s, metadata, backing);
+    }
+    if m2r_func(f, cfg, st, wit) == 0 {
+        return false;
+    }
+    st.invalid += zero_m2r_check(f, s, wit, metadata, backing);
+    return true;
+}
+
+fn step_cse(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    var s = Snap {};
+    snap_take(f, s);
+    var wit: i64[>..<] = [];
+    cse_func(f, cfg, st, wit);
+    st.invalid += cse_check(f, cfg, s, wit);
+}
+
+// Separate phase and witness: a store has no results, so the ordinary
+// CSE equality witness cannot justify forwarding.
+fn step_sfwd(f: i64, st: Stats&) / { ir::Ir } {
+    var fs = Snap {};
+    snap_take(f, fs);
+    var fw: i64[>..<] = [];
+    sfwd_func(f, st, fw);
+    st.invalid += sfwd_check(f, fs, fw);
+}
+
+fn step_promote(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    var s = Snap {};
+    snap_take(f, s);
+    var wit: i64[>..<] = [];
+    promote_func(f, cfg, st, wit);
+    st.invalid += promote_check(f, cfg, s, wit);
+}
+
+fn step_lockstep(f: i64, cfg: Config, st: Stats&) -> bool / { ir::Ir } {
+    var ls = Snap {};
+    snap_take(f, ls);
+    var lw: i64[>..<] = [];
+    lockstep_func(f, cfg, st, lw);
+    st.invalid += lockstep_check(f, ls, lw);
+    return lw.len > 0;
+}
+
+fn step_brtab(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    var s = Snap {};
+    snap_take(f, s);
+    var wit: i64[>..<] = [];
+    brtab_func(f, cfg, st, wit);
+    st.invalid += brtab_check(f, s, wit);
+}
+
+fn step_vector(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    var s = Snap {};
+    snap_take(f, s);
+    var wit: i64[>..<] = [];
+    vec_func(f, cfg, st, wit);
+    st.invalid += vec_check(f, cfg, s, wit);
+}
+
+fn step_dead_slots(f: i64, st: Stats&) / { ir::Ir } {
+    var sizes: i64[>..<] = [];
+    dead_slots_func(f, sizes);
+    st.invalid += dead_slots_check(f, sizes);
+}
+
+// Runs step k over function f if cfg allows: its outcome (STEP_*).
+fn run_step(f: i64, cfg: Config, st: Stats&, k: i64) -> i64 / { ir::Ir } {
+    if k == STEP_DROP_UNREACHABLE {
+        drop_unreachable(f, st);
+        // CFG reachability removal never remaps live values.
+        zero_keep(f, st.invalid != 0);
+        return STEP_CHANGED;
+    }
+    if k == STEP_ZERO_DROP {
+        zero_drop(f);
+        return STEP_CHANGED;
+    }
+    if !runs(cfg, k) {
+        return STEP_SKIPPED;
+    }
+    if k == PASS_FOLD {
+        step_fold(f, cfg, st);
+    } else if k == PASS_FOLD_SELECT {
+        step_fold_select(f, cfg, st);
+    } else if k == PASS_PLAIN {
+        step_plain(f, cfg, st);
+    } else if k == PASS_SIMPLIFY {
+        step_simplify(f, cfg, st);
+    } else if k == PASS_DCE {
+        dce_v(f, cfg, st);
+    } else if k == PASS_SELF_INLINE {
+        return step_self_inline(f, st);
+    } else if k == PASS_INLINE {
+        step_inline(f, cfg, st);
+    } else if k == PASS_FWD {
+        step_fwd(f, cfg, st);
+    } else if k == PASS_SPLIT_SLOT {
+        step_split_slot(f, st);
+    } else if k == PASS_M2R {
+        return changed_if(step_m2r(f, cfg, st));
+    } else if k == PASS_ZERO_GUARD {
+        // Single bounded consumption boundary, before unsupported later
+        // passes.
+        if !(zero_has(f) && cfg.facts && st.invalid == 0) {
+            return STEP_SAME;
+        }
+        zero_guard_run(f, cfg, st);
+    } else if k == PASS_SELECT_USES {
+        // A generic CFG equality, independent of fact admission. Keep eager
+        // evaluation and change only individually checked dominated uses.
+        if st.invalid != 0 {
+            return STEP_SAME;
+        }
+        let old_invalid = st.invalid;
+        select_uses_run(f, st);
+        zero_keep(f, st.invalid != old_invalid);
+    } else if k == PASS_UNROLL {
+        var s = Snap {};
+        snap_take(f, s);
+        var wit: i64[>..<] = [];
+        let n0 = st.unrolled;
+        unroll_func(f, cfg, st, wit);
+        st.invalid += unroll_check(f, s, wit);
+        return changed_if(st.unrolled > n0);
+    } else if k == PASS_THREAD {
+        var s = Snap {};
+        snap_take(f, s);
+        let n0 = st.threaded;
+        thread_func(f, cfg, st);
+        st.invalid += thread_check(f, s);
+        return changed_if(st.threaded > n0);
+    } else if k == PASS_NOWRAP {
+        var s = Snap {};
+        snap_take(f, s);
+        let n0 = st.nowrap;
+        nowrap_func(f, cfg, st);
+        st.invalid += nowrap_check(f, s);
+        return changed_if(st.nowrap > n0);
+    } else if k == PASS_DIVS {
+        var s = Snap {};
+        snap_take(f, s);
+        divs_func(f, cfg, st);
+        st.invalid += divs_check(f, s);
+    } else if k == PASS_MAGIC {
+        var s = Snap {};
+        snap_take(f, s);
+        magic_func(f, cfg, st);
+        st.invalid += magic_check(f, s);
+    } else if k == PASS_COMBINE {
+        var s = Snap {};
+        snap_take(f, s);
+        combine_func(f, cfg, st);
+        st.invalid += combine_check(f, s);
+    } else if k == PASS_IFCONV {
+        var s = Snap {};
+        snap_take(f, s);
+        let n0 = st.ifconv;
+        ifconv_func(f, cfg, st);
+        st.invalid += ifconv_check(f, s);
+        return changed_if(st.ifconv > n0);
+    } else if k == PASS_CSE {
+        step_cse(f, cfg, st);
+    } else if k == PASS_SFWD {
+        step_sfwd(f, st);
+    } else if k == PASS_LICM {
+        var s = Snap {};
+        snap_take(f, s);
+        licm_func(f, cfg, st);
+        st.invalid += licm_check(f, cfg, s);
+    } else if k == PASS_PROMOTE {
+        step_promote(f, cfg, st);
+    } else if k == PASS_LOCKSTEP {
+        return changed_if(step_lockstep(f, cfg, st));
+    } else if k == PASS_DUPBR {
+        var s = Snap {};
+        snap_take(f, s);
+        dupbr_func(f, cfg, st);
+        st.invalid += dupbr_check(f, cfg, s);
+    } else if k == PASS_SINK {
+        var s = Snap {};
+        snap_take(f, s);
+        sink_func(f, cfg, st);
+        st.invalid += licm_check(f, cfg, s);
+    } else if k == PASS_REMAT {
+        var s = Snap {};
+        snap_take(f, s);
+        let n0 = st.remat;
+        remat_func(f, cfg, st);
+        st.invalid += remat_check(f, s);
+        return changed_if(st.remat > n0);
+    } else if k == PASS_BRTAB {
+        step_brtab(f, cfg, st);
+    } else if k == PASS_LAYOUT {
+        var s = Snap {};
+        snap_take(f, s);
+        layout_func(f, cfg, st);
+        st.invalid += layout_check(f, s);
+    } else if k == PASS_VECTOR {
+        if !cfg.vector {
+            return STEP_SKIPPED;
+        }
+        step_vector(f, cfg, st);
+    } else if k == PASS_TAILSINK {
+        var s = Snap {};
+        snap_take(f, s);
+        tail_sink_func(f, st);
+        st.invalid += tail_sink_check(f, s);
+    } else if k == PASS_DEAD_SLOTS {
+        step_dead_slots(f, st);
+    }
+    return STEP_CHANGED;
+}
+
+// Runs items from..to over function f; changed (by pass number) gets
+// each pass that changed f. Whether the last step run changed f.
+fn run_items(f: i64, cfg: Config, st: Stats&, items: const Item[:], from: i64, to: i64, changed: bool[>..<]&) -> bool / { ir::Ir } {
+    var last = false;
+    var i = from;
+    while i < to {
+        let it = items[i];
+        match it.kind {
+            Run => {
+                let o = run_step(f, cfg, st, it.step);
+                last = o == STEP_CHANGED;
+                if last && it.step < changed.len {
+                    changed[it.step] = true;
+                }
+                if o != STEP_SKIPPED && cfg.verify_each {
+                    var errs: u8[>..] = [];
+                    if ir::verify_func(f, errs) > 0 {
+                        if st.unverified == 0 {
+                            st.unverified_step = it.step;
+                            st.unverified_func = f;
+                        }
+                        st.unverified += 1;
+                    }
+                }
+                i += 1;
+            },
+            Repeat => {
+                var rounds = 0;
+                while runs(cfg, it.step) && rounds < it.times && (!it.slots || ir::Ir::funcs()[f].nslots > 0) {
+                    if !run_items(f, cfg, st, items, i + 1, i + 1 + it.body, changed) {
+                        break;
+                    }
+                    rounds += 1;
+                }
+                i += 1 + it.body;
+            },
+            When => {
+                if changed[it.step] {
+                    last = run_items(f, cfg, st, items, i + 1, i + 1 + it.body, changed);
+                }
+                i += 1 + it.body;
+            },
+        }
+    }
+    return last;
+}
+
+fn optimize(cfg: Config, st: Stats&) / { ir::Ir } {
+    var items: Item[>..<] = [];
+    pipeline(items);
+    var changed: bool[>..<] = [];
+    for f in 0..ir::Ir::funcs().len {
+        if !ir::Ir::funcs()[f].has_body {
+            continue;
+        }
+        changed.clear();
+        changed.resize(pass_count(), false);
+        run_items(f, cfg, st, items, 0, items.len, changed);
+    }
+}

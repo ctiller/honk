@@ -1,0 +1,185 @@
+// be/opt's pipeline as data (demand/be_opt.honk): the list optimize
+// interprets over each function (pipeline_run.honk), and its text.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import .util;
+
+// The steps that are not registered passes: they run wherever their item
+// is reached (a repeat's or a when's body is gated by its own pass).
+let STEP_DROP_UNREACHABLE: i64 = 100;
+let STEP_ZERO_DROP: i64 = 101;
+
+fn step_name(k: i64) -> const u8[:] {
+    return if k == STEP_DROP_UNREACHABLE {
+        "drop_unreachable"
+    } else if k == STEP_ZERO_DROP {
+        "zero_drop"
+    } else {
+        pass_name(k)
+    };
+}
+
+// An item: Run runs step; Repeat runs the body (the next body items) at
+// most times times while runs(step) and, if slots, the function has
+// slots, stopping after a round whose last step changed nothing; When runs
+// the body if pass step changed the function earlier in this pipeline.
+enum ItemKind { Run, Repeat, When }
+
+struct Item {
+    kind: ItemKind = ItemKind.Run,
+    step: i64 = -1,
+    body: i64 = 0,
+    times: i64 = 0,
+    slots: bool = false,
+}
+
+fn item_run(items: Item[>..<]&, k: i64) {
+    items.push(Item { step: k });
+}
+
+// Opens a when or repeat item; item_close sets its body's length.
+fn item_open(items: Item[>..<]&, kind: ItemKind, k: i64, times: i64, slots: bool) -> i64 {
+    items.push(Item { kind: kind, step: k, times: times, slots: slots });
+    return items.len - 1;
+}
+
+fn item_close(items: Item[>..<]&, at: i64) {
+    items[at].body = items.len - at - 1;
+}
+
+// fold (with its validation), fold_select and plain, simplify, then dce.
+fn fold_dce_items(items: Item[>..<]&) {
+    item_run(items, PASS_FOLD);
+    item_run(items, PASS_FOLD_SELECT);
+    item_run(items, PASS_PLAIN);
+    item_run(items, PASS_SIMPLIFY);
+    item_run(items, PASS_DCE);
+}
+
+// A run of step k, then, if k changed the function, fold_dce.
+fn then_fold_dce(items: Item[>..<]&, k: i64) {
+    item_run(items, k);
+    let w = item_open(items, ItemKind.When, k, 0, false);
+    fold_dce_items(items);
+    item_close(items, w);
+}
+
+// A run of step k, then, if k changed the function, dce.
+fn then_dce(items: Item[>..<]&, k: i64) {
+    item_run(items, k);
+    let w = item_open(items, ItemKind.When, k, 0, false);
+    item_run(items, PASS_DCE);
+    item_close(items, w);
+}
+
+// The pipeline, into items (empty).
+fn pipeline(items: Item[>..<]&) {
+    // A small recursive function's calls of itself go to a copy the
+    // inliner then copies in: the recursion unrolled once.
+    item_run(items, PASS_SELF_INLINE);
+    item_run(items, PASS_INLINE);
+    fold_dce_items(items);
+    item_run(items, PASS_FWD);
+    // Rounds while one promotes: a slot holding another's address hides
+    // that one's accesses until the first is promoted. Words read by
+    // halves split first, so mem2reg can take them (each round: a word's
+    // slot may surface only once the slot holding its address has gone).
+    let r = item_open(items, ItemKind.Repeat, PASS_M2R, 4, true);
+    item_run(items, STEP_DROP_UNREACHABLE);
+    item_run(items, PASS_SPLIT_SLOT);
+    item_run(items, PASS_M2R);
+    item_close(items, r);
+    // Single bounded consumption boundary, before unsupported later passes.
+    item_run(items, PASS_ZERO_GUARD);
+    // A generic CFG equality, independent of fact admission.
+    item_run(items, PASS_SELECT_USES);
+    item_run(items, STEP_ZERO_DROP);
+    // What the slots hid (constants, facts on what they held) folds now.
+    let w = item_open(items, ItemKind.When, PASS_M2R, 0, false);
+    fold_dce_items(items);
+    item_close(items, w);
+    // The copies' constant inductions fold now.
+    then_fold_dce(items, PASS_UNROLL);
+    // The blocks threaded past may be unreached now.
+    then_dce(items, PASS_THREAD);
+    // The flags' branches fold now.
+    then_fold_dce(items, PASS_NOWRAP);
+    item_run(items, PASS_DIVS);
+    item_run(items, PASS_MAGIC);
+    item_run(items, PASS_COMBINE);
+    // The arms are unreached now; then the target's parameters take one
+    // value each, and it merges.
+    item_run(items, PASS_IFCONV);
+    let wi = item_open(items, ItemKind.When, PASS_IFCONV, 0, false);
+    item_run(items, PASS_DCE);
+    fold_dce_items(items);
+    item_close(items, wi);
+    item_run(items, PASS_CSE);
+    item_run(items, PASS_SFWD);
+    item_run(items, PASS_LICM);
+    item_run(items, PASS_PROMOTE);
+    // Promotion makes a push loop's top and length parameters, which move
+    // with its counter.
+    then_fold_dce(items, PASS_LOCKSTEP);
+    item_run(items, PASS_DUPBR);
+    item_run(items, PASS_DCE);
+    item_run(items, PASS_SINK);
+    // The originals some copies replaced may be unused now.
+    then_dce(items, PASS_REMAT);
+    item_run(items, PASS_BRTAB);
+    item_run(items, PASS_LAYOUT);
+    // Last: no other pass sees vector types.
+    item_run(items, PASS_VECTOR);
+    // A block's increments for its successors after their operands' other
+    // uses (be/ra can then reuse those registers).
+    item_run(items, PASS_TAILSINK);
+    // Last: slots the passes above left unreferenced take no room.
+    item_run(items, PASS_DEAD_SLOTS);
+}
+
+// Items from..to, at indent depth, as text into out.
+fn items_text(items: const Item[:], from: i64, to: i64, depth: i64, out: u8[>..]&) {
+    var i = from;
+    while i < to {
+        let it = items[i];
+        for d in 0..depth {
+            out.append("  ");
+        }
+        match it.kind {
+            Run => {
+                out.append(step_name(it.step));
+                out.push('\n');
+                i += 1;
+            },
+            Repeat => {
+                if it.slots {
+                    format(out, f"repeat({it.times}, slots) {{\n");
+                } else {
+                    format(out, f"repeat({it.times}) {{\n");
+                }
+                items_text(items, i + 1, i + 1 + it.body, depth + 1, out);
+                for d in 0..depth {
+                    out.append("  ");
+                }
+                out.append("}\n");
+                i += 1 + it.body;
+            },
+            When => {
+                format(out, f"when({step_name(it.step)}) {{\n");
+                items_text(items, i + 1, i + 1 + it.body, depth + 1, out);
+                for d in 0..depth {
+                    out.append("  ");
+                }
+                out.append("}\n");
+                i += 1 + it.body;
+            },
+        }
+    }
+}
+
+fn pipeline_text(out: u8[>..]&) {
+    var items: Item[>..<] = [];
+    pipeline(items);
+    items_text(items, 0, items.len, 0, out);
+}

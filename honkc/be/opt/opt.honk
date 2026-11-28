@@ -1,5 +1,5 @@
-// be/opt (demand/be_opt.honk): the pass registry and the driver over a
-// module's functions.
+// be/opt (demand/be_opt.honk): the pass registry. The pipeline over a
+// module's functions is pipeline.honk, its driver pipeline_run.honk.
 namespace beopt;
 import demand.be_ir;
 import demand.be_opt;
@@ -50,9 +50,11 @@ import .vsnap;
 import .vm2r;
 import .vpass;
 import .vsimp;
+import .pipeline;
+import .pipeline_run;
 
 fn pass_count() -> i64 {
-    return 24;
+    return 32;
 }
 
 fn pass_name(k: i64) -> const u8[:] {
@@ -102,6 +104,22 @@ fn pass_name(k: i64) -> const u8[:] {
         "lockstep"
     } else if k == PASS_SELF_INLINE {
         "selfinline"
+    } else if k == PASS_SPLIT_SLOT {
+        "split_slot"
+    } else if k == PASS_SFWD {
+        "sfwd"
+    } else if k == PASS_TAILSINK {
+        "tailsink"
+    } else if k == PASS_DEAD_SLOTS {
+        "dead_slots"
+    } else if k == PASS_FOLD_SELECT {
+        "fold_select"
+    } else if k == PASS_PLAIN {
+        "plain"
+    } else if k == PASS_ZERO_GUARD {
+        "zero_guard"
+    } else if k == PASS_SELECT_USES {
+        "select_uses"
     } else {
         "simplify"
     };
@@ -113,7 +131,7 @@ fn pass_status(k: i64) -> Status {
 
 fn pass_note(k: i64) -> const u8[:] {
     return if k == PASS_FOLD {
-        "each rewrite re-checked against its admitted fact; pinned selects also matched to a before-state snapshot (fold.honk validate, fold_select.honk fold_select_check)"
+        "branches and conditional traps its admitted facts decide; fold.honk validate: each rewrite re-checked against its fact"
     } else if k == PASS_DCE {
         "unreachable blocks, unused pure instructions, jump chains; vpass.honk dce_check: old blocks and instructions matched in order"
     } else if k == PASS_M2R {
@@ -157,7 +175,23 @@ fn pass_note(k: i64) -> const u8[:] {
     } else if k == PASS_LOCKSTEP {
         "a promote-shaped loop's I64 parameter stepped by the same constant as an earlier one, as that one plus their entry difference; lockstep.honk lockstep_check: each rewrite derived again"
     } else if k == PASS_SELF_INLINE {
-        "a small recursive function's calls of itself to a copy of it, which inline then copies in; self_inline.honk self_clone_check: the function as it was but those calls, the copy its old body renamed"
+        "under inline: a small recursive function's calls of itself to a copy of it, which inline then copies in; self_inline.honk self_clone_check: the function as it was but those calls, the copy its old body renamed"
+    } else if k == PASS_SPLIT_SLOT {
+        "under mem2reg, each round first: a slot's I64 words read by their I32 halves stored and loaded as halves; split_slot.honk split_check: each rewrite derived again"
+    } else if k == PASS_SFWD {
+        "under cse: store-to-load forwarding within a block, a load taking the value an earlier store to the same address wrote; vsfwd.honk sfwd_check: each witness pair checked against a before-state snapshot"
+    } else if k == PASS_TAILSINK {
+        "under sink: a pure value used only by its block's successors moves after its operands' other uses; tailsink.honk tail_sink_check: the moved run derived again, both groups in their old order"
+    } else if k == PASS_DEAD_SLOTS {
+        "under dce: slots no placed instruction takes the address of take no room; dead_slots.honk dead_slots_check: each shrunk slot 0 and unreferenced"
+    } else if k == PASS_FOLD_SELECT {
+        "under fold: selects pinned by an admitted fact to one operand; fold_select.honk fold_select_check: each matched to a before-state snapshot"
+    } else if k == PASS_PLAIN {
+        "under fold, after it: overflow checks whose flags nothing uses any more made plain operations; fold.honk validate: each rewrite re-checked against its fact"
+    } else if k == PASS_ZERO_GUARD {
+        "under fold, after the mem2reg rounds: guards decided by the zero-equality events lowering recorded and mem2reg carried; zero_guard.honk zero_guard_check: each rewrite re-checked against the snapshot and events"
+    } else if k == PASS_SELECT_USES {
+        "under simplify: uses of a select its dominating branch decides take the chosen operand, evaluation kept eager; vselect_uses.honk: each changed use checked"
     } else {
         "identities, copies, dead and single-valued block parameters; vsimp.honk: each equality derived again"
     };
@@ -171,9 +205,34 @@ fn status_name(s: Status) -> const u8[:] {
     };
 }
 
-// Whether cfg runs pass k.
+// The pass k runs under (only where that one runs), or -1.
+fn pass_host(k: i64) -> i64 {
+    return if k == PASS_SELF_INLINE {
+        PASS_INLINE
+    } else if k == PASS_SPLIT_SLOT {
+        PASS_M2R
+    } else if k == PASS_SFWD {
+        PASS_CSE
+    } else if k == PASS_TAILSINK {
+        PASS_SINK
+    } else if k == PASS_DEAD_SLOTS {
+        PASS_DCE
+    } else if k == PASS_FOLD_SELECT || k == PASS_PLAIN || k == PASS_ZERO_GUARD {
+        PASS_FOLD
+    } else if k == PASS_SELECT_USES {
+        PASS_SIMPLIFY
+    } else {
+        -1
+    };
+}
+
+// Whether cfg runs pass k: not skipped, nor its host.
 fn runs(cfg: Config, k: i64) -> bool {
     if (cfg.skip_mask >> k) & 1 != 0 {
+        return false;
+    }
+    let host = pass_host(k);
+    if host >= 0 && !runs(cfg, host) {
         return false;
     }
     if cfg.verified_only && pass_status(k) == Status.Unverified {
@@ -181,302 +240,4 @@ fn runs(cfg: Config, k: i64) -> bool {
     }
     // The fact pass needs facts; the others run without them.
     return k != PASS_FOLD || cfg.facts;
-}
-
-// fold (with its validation), simplify, then dce over function f, as cfg
-// allows; each validated.
-fn fold_dce(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
-    if runs(cfg, PASS_FOLD) {
-        var rws: Rw[>..<] = [];
-        fold_func(f, cfg, st, rws);
-        let bad_fold = validate(f, cfg, rws);
-        st.invalid += bad_fold;
-        zero_keep(f, bad_fold != 0);
-        // Snapshot only when a pinned select can actually be consumed.
-        if fold_select_candidate(f, cfg) {
-            var before = Snap {};
-            snap_take(f, before);
-            var metadata = SelectMeta { owner: f, func: ir::Ir::funcs()[f], signature: ir::Ir::sigs()[ir::Ir::funcs()[f].sig] };
-            fold_select_meta_take(f, metadata);
-            var selects: Rw[>..<] = [];
-            fold_select_func(f, cfg, st, selects);
-            let bad_select = fold_select_check(f, cfg, before, metadata, selects);
-            st.invalid += bad_select;
-            zero_keep(f, bad_select != 0);
-        }
-        rws.clear();
-        plain_func(f, st, rws);
-        let bad_plain = validate(f, cfg, rws);
-        st.invalid += bad_plain;
-        zero_keep(f, bad_plain != 0);
-    }
-    if runs(cfg, PASS_SIMPLIFY) {
-        var s = Snap {};
-        snap_take(f, s);
-        simp_func(f, cfg, st);
-        let bad_simp = simp_check(f, s);
-        st.invalid += bad_simp;
-        zero_keep(f, bad_simp != 0);
-    }
-    if runs(cfg, PASS_DCE) {
-        dce_v(f, cfg, st);
-    }
-}
-
-fn dce_v(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
-    var s = Snap {};
-    snap_take(f, s);
-    dce_func(f, cfg, st);
-    let bad_dce = dce_check(f, cfg, s);
-    st.invalid += bad_dce;
-    zero_keep(f, bad_dce != 0);
-}
-
-fn optimize(cfg: Config, st: Stats&) / { ir::Ir } {
-    for f in 0..ir::Ir::funcs().len {
-        if !ir::Ir::funcs()[f].has_body {
-            continue;
-        }
-        if runs(cfg, PASS_INLINE) {
-            // A small recursive function's calls of itself go to a copy
-            // the inliner then copies in: the recursion unrolled once.
-            if runs(cfg, PASS_SELF_INLINE) && self_clonable(f) {
-                var s0 = Snap {};
-                snap_take(f, s0);
-                let g = self_clone(f);
-                if g >= 0 {
-                    st.invalid += self_clone_check(f, g, s0);
-                }
-            }
-            var s = Snap {};
-            snap_take(f, s);
-            var wit: i64[>..<] = [];
-            inline_func(f, cfg, st, wit);
-            let bad_inline = inline_check(f, s, wit);
-            st.invalid += bad_inline;
-            zero_keep(f, bad_inline != 0);
-        }
-        fold_dce(f, cfg, st);
-        if runs(cfg, PASS_FWD) {
-            var s = Snap {};
-            snap_take(f, s);
-            fwd_func(f, cfg, st);
-            let bad_fwd = fwd_check(f, s);
-            st.invalid += bad_fwd;
-            zero_keep(f, bad_fwd != 0);
-        }
-        // Rounds while one promotes: a slot holding another's address
-        // hides that one's accesses until the first is promoted.
-        var rounds = 0;
-        while runs(cfg, PASS_M2R) && rounds < 4 && ir::Ir::funcs()[f].nslots > 0 {
-            drop_unreachable(f, st);
-            // CFG reachability removal never remaps live values.
-            zero_keep(f, st.invalid != 0);
-            // Words read by halves split first, so mem2reg can take them
-            // (each round: a word's slot may surface only once the slot
-            // holding its address has gone).
-            var ss = Snap {};
-            snap_take(f, ss);
-            var sw: i64[>..<] = [];
-            split_func(f, st, sw);
-            st.invalid += split_check(f, ss, sw);
-            var s = Snap {};
-            snap_take(f, s);
-            var wit: i64[>..<] = [];
-            var metadata = SelectMeta { owner: f, func: ir::Ir::funcs()[f], signature: ir::Ir::sigs()[ir::Ir::funcs()[f].sig] };
-            var backing = M2rBacking {};
-            if zero_has(f) {
-                fold_select_meta_take(f, metadata);
-                m2r_backing_take(f, s, metadata, backing);
-            }
-            if m2r_func(f, cfg, st, wit) == 0 {
-                break;
-            }
-            st.invalid += zero_m2r_check(f, s, wit, metadata, backing);
-            rounds += 1;
-        }
-        // Single bounded consumption boundary, before unsupported later passes.
-        if zero_has(f) && cfg.facts && runs(cfg, PASS_FOLD) && st.invalid == 0 {
-            zero_guard_run(f, cfg, st);
-        }
-        // A generic CFG equality, independent of fact admission. Keep eager
-        // evaluation and change only individually checked dominated uses.
-        if runs(cfg, PASS_SIMPLIFY) && st.invalid == 0 {
-            let old_invalid = st.invalid;
-            select_uses_run(f, st);
-            zero_keep(f, st.invalid != old_invalid);
-        }
-        zero_drop(f);
-        // What the slots hid (constants, facts on what they held) folds now.
-        if rounds > 0 {
-            fold_dce(f, cfg, st);
-        }
-        if runs(cfg, PASS_UNROLL) {
-            var s = Snap {};
-            snap_take(f, s);
-            var wit: i64[>..<] = [];
-            let n0 = st.unrolled;
-            unroll_func(f, cfg, st, wit);
-            st.invalid += unroll_check(f, s, wit);
-            // The copies' constant inductions fold now.
-            if st.unrolled > n0 {
-                fold_dce(f, cfg, st);
-            }
-        }
-        if runs(cfg, PASS_THREAD) {
-            var s = Snap {};
-            snap_take(f, s);
-            let n0 = st.threaded;
-            thread_func(f, cfg, st);
-            st.invalid += thread_check(f, s);
-            // The blocks threaded past may be unreached now.
-            if st.threaded > n0 && runs(cfg, PASS_DCE) {
-                dce_v(f, cfg, st);
-            }
-        }
-        if runs(cfg, PASS_NOWRAP) {
-            var s = Snap {};
-            snap_take(f, s);
-            let n0 = st.nowrap;
-            nowrap_func(f, cfg, st);
-            st.invalid += nowrap_check(f, s);
-            // The flags' branches fold now.
-            if st.nowrap > n0 {
-                fold_dce(f, cfg, st);
-            }
-        }
-        if runs(cfg, PASS_DIVS) {
-            var s = Snap {};
-            snap_take(f, s);
-            divs_func(f, cfg, st);
-            st.invalid += divs_check(f, s);
-        }
-        if runs(cfg, PASS_MAGIC) {
-            var s = Snap {};
-            snap_take(f, s);
-            magic_func(f, cfg, st);
-            st.invalid += magic_check(f, s);
-        }
-        if runs(cfg, PASS_COMBINE) {
-            var s = Snap {};
-            snap_take(f, s);
-            combine_func(f, cfg, st);
-            st.invalid += combine_check(f, s);
-        }
-        if runs(cfg, PASS_IFCONV) {
-            var s = Snap {};
-            snap_take(f, s);
-            let n0 = st.ifconv;
-            ifconv_func(f, cfg, st);
-            st.invalid += ifconv_check(f, s);
-            // The arms are unreached now; then the target's parameters
-            // take one value each, and it merges.
-            if st.ifconv > n0 {
-                if runs(cfg, PASS_DCE) {
-                    dce_v(f, cfg, st);
-                }
-                fold_dce(f, cfg, st);
-            }
-        }
-        if runs(cfg, PASS_CSE) {
-            var s = Snap {};
-            snap_take(f, s);
-            var wit: i64[>..<] = [];
-            cse_func(f, cfg, st, wit);
-            st.invalid += cse_check(f, cfg, s, wit);
-            // Separate phase and witness: a store has no results, so the
-            // ordinary CSE equality witness cannot justify forwarding.
-            var fs = Snap {};
-            snap_take(f, fs);
-            var fw: i64[>..<] = [];
-            sfwd_func(f, st, fw);
-            st.invalid += sfwd_check(f, fs, fw);
-        }
-        if runs(cfg, PASS_LICM) {
-            var s = Snap {};
-            snap_take(f, s);
-            licm_func(f, cfg, st);
-            st.invalid += licm_check(f, cfg, s);
-        }
-        if runs(cfg, PASS_PROMOTE) {
-            var s = Snap {};
-            snap_take(f, s);
-            var wit: i64[>..<] = [];
-            promote_func(f, cfg, st, wit);
-            st.invalid += promote_check(f, cfg, s, wit);
-        }
-        // Promotion makes a push loop's top and length parameters, which
-        // move with its counter.
-        if runs(cfg, PASS_LOCKSTEP) {
-            var ls = Snap {};
-            snap_take(f, ls);
-            var lw: i64[>..<] = [];
-            lockstep_func(f, cfg, st, lw);
-            st.invalid += lockstep_check(f, ls, lw);
-            if lw.len > 0 {
-                fold_dce(f, cfg, st);
-            }
-        }
-        if runs(cfg, PASS_DUPBR) {
-            var s = Snap {};
-            snap_take(f, s);
-            dupbr_func(f, cfg, st);
-            st.invalid += dupbr_check(f, cfg, s);
-        }
-        if runs(cfg, PASS_DCE) {
-            dce_v(f, cfg, st);
-        }
-        if runs(cfg, PASS_SINK) {
-            var s = Snap {};
-            snap_take(f, s);
-            sink_func(f, cfg, st);
-            st.invalid += licm_check(f, cfg, s);
-        }
-        if runs(cfg, PASS_REMAT) {
-            var s = Snap {};
-            snap_take(f, s);
-            let n0 = st.remat;
-            remat_func(f, cfg, st);
-            st.invalid += remat_check(f, s);
-            // The originals some copies replaced may be unused now.
-            if st.remat > n0 && runs(cfg, PASS_DCE) {
-                dce_v(f, cfg, st);
-            }
-        }
-        if runs(cfg, PASS_BRTAB) {
-            var s = Snap {};
-            snap_take(f, s);
-            var wit: i64[>..<] = [];
-            brtab_func(f, cfg, st, wit);
-            st.invalid += brtab_check(f, s, wit);
-        }
-        if runs(cfg, PASS_LAYOUT) {
-            var s = Snap {};
-            snap_take(f, s);
-            layout_func(f, cfg, st);
-            st.invalid += layout_check(f, s);
-        }
-        // Last: no other pass sees vector types.
-        if runs(cfg, PASS_VECTOR) && cfg.vector {
-            var s = Snap {};
-            snap_take(f, s);
-            var wit: i64[>..<] = [];
-            vec_func(f, cfg, st, wit);
-            st.invalid += vec_check(f, cfg, s, wit);
-        }
-        // A block's increments for its successors after their operands'
-        // other uses (be/ra can then reuse those registers).
-        if runs(cfg, PASS_SINK) {
-            var s = Snap {};
-            snap_take(f, s);
-            tail_sink_func(f, st);
-            st.invalid += tail_sink_check(f, s);
-        }
-        // Last: slots the passes above left unreferenced take no room.
-        if runs(cfg, PASS_DCE) {
-            var sizes: i64[>..<] = [];
-            dead_slots_func(f, sizes);
-            st.invalid += dead_slots_check(f, sizes);
-        }
-    }
 }

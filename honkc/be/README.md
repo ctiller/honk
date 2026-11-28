@@ -129,7 +129,16 @@ canonical: `honk0 run honkfmt/main.honk -- <file>`).
   `HONKC_OPT=0`, `HONKC_FACT_CHECK=1` (no be/opt; the interpreter asserts
   trusted facts) or `=after` (be/opt, then the interpreter asserts every
   trusted fact, the passes' own included), `HONKC_OPT_STATS=1` (what the
-  passes did), `HONKC_OPT_DUMP=1` (driver: `stage_ir_opt.honk`).
+  passes did), `HONKC_OPT_DUMP=1`, `HONKC_OPT_VERIFY_EACH=1` (be/ir's
+  verifier after each step; always on in `be/opt/test.honk`) (driver:
+  `stage_ir_opt.honk`). The pipeline is data (`be/opt/pipeline.honk`:
+  steps, `repeat(n, slots) { ... }` and `when(pass) { ... }` items, one
+  driver loop in `pipeline_run.honk`); `honkc --print-pipeline` prints it.
+  Every pass has its own registry entry (`opt.honk`), so `; skip:` can
+  name it; a pass with a host (`pass_host`: split_slot under mem2reg,
+  sfwd under cse, tailsink under sink, dead_slots under dce,
+  fold_select, plain and zero_guard under fold, select_uses under
+  simplify, selfinline under inline) is skipped with its host.
   `be/lower` records Range facts on values read from storage of index
   and refinement types (the driver hands it the refinements' bounds,
   read from their predicates before erasure loses them).
