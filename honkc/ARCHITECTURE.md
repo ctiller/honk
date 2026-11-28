@@ -311,7 +311,10 @@ handler context in its key; this section replaces that.
 - **Runtime C failures** return an error code generated code branches on.
 - **Retired:** gs_catch_push/gs_catch_throw, catch frames, returns_twice in
   generated code.
-- **Open:** code size of handler-context specialization (measured); indirect
+- **Handler specialization is monomorphization** (Craig, 2026-11-28: "always
+  intended to be a monomorphization, I'm not too worried about code size"):
+  the handler context is one more FnSpec dimension, like type arguments.
+- **Open:** indirect
   calls and function values whose context is not static (a per-signature
   context parameter, or a spec question if the text does not settle it);
   contained workers and `run`'s handlers as entry-level exit edges.
@@ -433,6 +436,6 @@ skips intermediate `defer` blocks (findings: unwind-skips-defers).
    then a64.
 6. **be/opt structure.** combine split; a bce tier or checker.
 7. **Effects as control flow (§4b).** Handler context in the FnSpec key and
-   le specialization (code size measured); the multi-successor call in L2
+   le specialization (monomorphization); the multi-successor call in L2
    (text, verifier, interpreter); be/lower and backend exit encodings;
    defers on exit edges; catch frames retired; then 2b's overflow edge.
