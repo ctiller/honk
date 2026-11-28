@@ -1,4 +1,6 @@
-# honkc: theory of operation (draft for review, round 5)
+# honkc: theory of operation
+
+Accepted by Craig 2026-11-28 after four falsification rounds.
 
 What honkc's layers are, what each guarantees, how each is inspected, and how
 passes are built. It governs the compiler's internals only: the language and
