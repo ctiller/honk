@@ -329,10 +329,11 @@ with C exports keeps explicit checks everywhere (exports run on host threads,
 whose checks are inert today), unless export wrappers switch to a runtime-made
 stack. The C backend, which has no probe table, and Windows keep explicit
 checks; the a64 simulator gets the same probe delivery under 2b. The check
-stays an IR operation (`stack_check`, printed, replacing a bodiless call matched
-by name at 11 sites in six modules), so the interpreter keeps modelling it; on
-native x64 it lowers to nothing and stops being an inlining barrier
-(self-inlining already copies it).
+is an IR operation (`stack_check`, no operands or results: the interpreter's
+host serves it, x64 makes it inline or a call of gs_stack_check, a64 a call,
+SPIR-V nothing), so the interpreter keeps modelling it; on native x64 it
+lowers to nothing and stops being an inlining barrier (self-inlining already
+copies it).
 
 **Spec gaps today, unchanged by this plan.** A contained worker that overflows
 outside a cycle-call check ends the whole process, though 11.2 says it is
@@ -342,8 +343,8 @@ skips intermediate `defer` blocks (findings: unwind-skips-defers).
 
 ## 6. Order of work
 
-1. **Text, registry, pipelines.** `stack_check` as a printed IR operation;
-   L1 spec-body printer with `--dump-after` and
+1. **Text, registry, pipelines.** `stack_check` as a printed IR operation
+   (done); L1 spec-body printer with `--dump-after` and
    its invariant list; be/opt passes each separately named (split_slot, sfwd,
    tailsink, dead_slots, fold_select, plain, zero_guard and select_uses run
    only under a host pass today) and in the golden runner, a validator for
