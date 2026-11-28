@@ -27,5 +27,7 @@ lowering's local `__caught_1` (findings/honkc-catch-message-local-in-cycle.md).
 
 Question: does 07.8's rule apply at a check site (or any operation site)
 whose handler member re-enters the cycle, making this program a compile
-error, or only at calls the program writes? honkc/le/EFFECTS.md keeps these
-edges out of the §7.8 cycle set until this is answered.
+error, or only at calls the program writes? Today's honkc sees the
+region owner → member edge, because le's catch lowering calls the member
+from the owner's body, and honkc/le/EFFECTS.md §3.1 keeps that edge (not a
+check-site edge) in tc's cycle set until this is answered.
