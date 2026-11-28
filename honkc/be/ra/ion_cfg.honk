@@ -1,0 +1,292 @@
+// The function regalloc2 allocates (ion.honk): f with an edge block on
+// every edge regalloc2 cannot place moves on (its CritEdge and
+// DisallowedBranchArg rules, src/cfg.rs): an edge into a block with
+// several predecessors from a block with several successors, or from a
+// branch that reads registers. Each edge block holds one jump; its edits
+// become the edge's (Out.edge_edits). It sits right after its source, so
+// a back edge's block stays inside its loop. Then the CFG facts regalloc2
+// computes (CFGInfo): a postorder and approximate loop depths.
+namespace ion;
+
+import demand.be_ra;
+import .ion_data;
+
+fn build_cfg(f: const ra::Func&, e: Ion&) {
+    let nb0 = f.blocks.len;
+    var nsucc: i64[>..] = [];
+    var npred: i64[>..] = [];
+    nsucc.resize(nb0, 0);
+    npred.resize(nb0, 0);
+    for ed in f.edges {
+        nsucc[ed.from]++;
+        npred[ed.to]++;
+    }
+    // f's edges by source, in edge order.
+    var ebeg: i64[>..] = [];
+    ebeg.resize(nb0 + 1, 0);
+    for ed in f.edges {
+        ebeg[ed.from + 1]++;
+    }
+    for b in 0..nb0 {
+        ebeg[b + 1] += ebeg[b];
+    }
+    var fill: i64[>..] = [];
+    fill.append(ebeg[..nb0]);
+    var by_src: i64[>..] = [];
+    by_src.resize(f.edges.len, 0);
+    for x in 0..f.edges.len {
+        by_src[fill[f.edges[x].from]] = x;
+        fill[f.edges[x].from]++;
+    }
+    // Blocks: each of f's, then its edges' blocks.
+    var ab: i64[>..] = [];
+    ab.resize(nb0, 0);
+    var split: i64[>..] = [];
+    split.resize(f.edges.len, -1);
+    for b in 0..nb0 {
+        ab[b] = e.b_orig.len;
+        e.b_orig.push(b);
+        e.b_edge.push(-1);
+        let last = f.blocks[b].end - 1;
+        let reads = last >= f.blocks[b].first && f.insns[last].op_count > 0;
+        for k in ebeg[b]..ebeg[b + 1] {
+            let x = by_src[k];
+            if npred[f.edges[x].to] > 1 && (nsucc[b] > 1 || reads) {
+                split[x] = e.b_orig.len;
+                e.b_orig.push(-1);
+                e.b_edge.push(x);
+            }
+        }
+    }
+    e.nb = e.b_orig.len;
+    // Instructions in block order.
+    e.o2a.resize(f.insns.len, -1);
+    for b in 0..e.nb {
+        e.b_first.push(e.i_orig.len);
+        let ob = e.b_orig[b];
+        if ob >= 0 {
+            for i in f.blocks[ob].first..f.blocks[ob].end {
+                e.o2a[i] = e.i_orig.len;
+                e.i_orig.push(i);
+                e.i_blk.push(b);
+            }
+        } else {
+            e.i_orig.push(-1);
+            e.i_blk.push(b);
+        }
+        e.b_end.push(e.i_orig.len);
+    }
+    e.ni = e.i_orig.len;
+    // Successors: f's edges in order, through their blocks where split.
+    for b in 0..e.nb {
+        e.s_beg.push(e.s_blk.len);
+        let ob = e.b_orig[b];
+        if ob >= 0 {
+            for k in ebeg[ob]..ebeg[ob + 1] {
+                let x = by_src[k];
+                if split[x] >= 0 {
+                    e.s_blk.push(split[x]);
+                    e.s_edge.push(-1);
+                } else {
+                    e.s_blk.push(ab[f.edges[x].to]);
+                    e.s_edge.push(x);
+                }
+            }
+        } else {
+            e.s_blk.push(ab[f.edges[e.b_edge[b]].to]);
+            e.s_edge.push(e.b_edge[b]);
+        }
+    }
+    e.s_beg.push(e.s_blk.len);
+    preds(e);
+    postorder(e);
+    loop_depth(e);
+    operands(f, e);
+}
+
+fn preds(e: Ion&) {
+    e.p_beg.resize(e.nb + 1, 0);
+    for s in e.s_blk {
+        e.p_beg[s + 1]++;
+    }
+    for b in 0..e.nb {
+        e.p_beg[b + 1] += e.p_beg[b];
+    }
+    var fill: i64[>..] = [];
+    fill.append(e.p_beg[..e.nb]);
+    e.p_blk.resize(e.s_blk.len, 0);
+    for b in 0..e.nb {
+        for k in e.s_beg[b]..e.s_beg[b + 1] {
+            let s = e.s_blk[k];
+            e.p_blk[fill[s]] = b;
+            fill[s]++;
+        }
+    }
+}
+
+// Depth-first from the entry, successors in order (regalloc2's postorder.rs).
+fn postorder(e: Ion&) {
+    var seen: bool[>..] = [];
+    seen.resize(e.nb, false);
+    var stack: i64[>..] = [];
+    var at: i64[>..] = [];
+    seen[0] = true;
+    stack.push(0);
+    at.push(e.s_beg[0]);
+    while stack.len > 0 {
+        let top = stack.len - 1;
+        let b = stack[top];
+        if at[top] < e.s_beg[b + 1] {
+            let s = e.s_blk[at[top]];
+            at[top]++;
+            if !seen[s] {
+                seen[s] = true;
+                stack.push(s);
+                at.push(e.s_beg[s]);
+            }
+        } else {
+            e.post.push(b);
+            stack.pop();
+            at.pop();
+        }
+    }
+}
+
+// regalloc2's approx_loop_depth: a block entered by edges from itself or
+// later blocks opens a loop, which closes when as many such edges have
+// left later blocks.
+fn loop_depth(e: Ion&) {
+    var back_in: i64[>..] = [];
+    var back_out: i64[>..] = [];
+    back_in.resize(e.nb, 0);
+    back_out.resize(e.nb, 0);
+    for b in 0..e.nb {
+        for k in e.s_beg[b]..e.s_beg[b + 1] {
+            let s = e.s_blk[k];
+            if s <= b {
+                back_in[s]++;
+                back_out[b]++;
+            }
+        }
+    }
+    var stack: i64[>..] = [];
+    for b in 0..e.nb {
+        if back_in[b] > 0 {
+            stack.push(back_in[b]);
+        }
+        e.depth.push(stack.len);
+        while stack.len > 0 && back_out[b] > 0 {
+            back_out[b]--;
+            stack[stack.len - 1]--;
+            if stack[stack.len - 1] == 0 {
+                stack.pop();
+            }
+        }
+    }
+}
+
+// Each f operand's constraint as regalloc2 sees it, and the clobbers that
+// stand (regalloc2 forbids a clobber of a fixed def's register; the def
+// overwrites it anyway).
+fn operands(f: const ra::Func&, e: Ion&) {
+    for op in f.ops {
+        e.o_def.push(op.kind != ra::Kind.Use);
+        e.o_late.push(op.kind == ra::Kind.Def);
+        e.o_input.push(op.input);
+        e.o_cons.push(if op.cons == ra::Cons.Any && op.kind != ra::Kind.Use {
+            ra::Cons.Reg
+        } else {
+            op.cons
+        });
+    }
+    for ins in f.insns {
+        let j0 = ins.op_start;
+        let j1 = j0 + ins.op_count;
+        if ins.kind == ra::InsnKind.Move {
+            // The def lands where the use is when it can: a reuse.
+            let u = if f.ops[j0].kind == ra::Kind.Use {
+                0
+            } else {
+                1
+            };
+            e.o_cons[j0 + 1 - u] = ra::Cons.Reuse;
+            e.o_input[j0 + 1 - u] = u;
+        }
+        for k in ins.clob_start..ins.clob_start + ins.clob_count {
+            var ok = true;
+            for j in j0..j1 {
+                if f.ops[j].kind == ra::Kind.Def && f.ops[j].cons == ra::Cons.Fixed && f.ops[j].preg == f.clobbers[k] {
+                    ok = false;
+                }
+            }
+            e.clob_ok.push(ok);
+        }
+    }
+}
+
+fn is_branch_insn(f: const ra::Func&, e: const Ion&, i: i64) -> bool {
+    let o = e.i_orig[i];
+    return o < 0 || f.insns[o].kind == ra::InsnKind.Branch;
+}
+
+fn is_ret_insn(f: const ra::Func&, e: const Ion&, i: i64) -> bool {
+    let o = e.i_orig[i];
+    return o >= 0 && f.insns[o].kind == ra::InsnKind.Ret;
+}
+
+// The f operands of instruction i: [op_lo, op_hi).
+fn op_lo(f: const ra::Func&, e: const Ion&, i: i64) -> i64 {
+    let o = e.i_orig[i];
+    return if o < 0 {
+        0
+    } else {
+        f.insns[o].op_start
+    };
+}
+
+fn op_hi(f: const ra::Func&, e: const Ion&, i: i64) -> i64 {
+    let o = e.i_orig[i];
+    return if o < 0 {
+        0
+    } else {
+        f.insns[o].op_start + f.insns[o].op_count
+    };
+}
+
+// The arguments edge s (an index into s_blk) passes: f.args[arg_lo..arg_hi].
+fn arg_lo(f: const ra::Func&, e: const Ion&, s: i64) -> i64 {
+    let x = e.s_edge[s];
+    return if x < 0 {
+        0
+    } else {
+        f.edges[x].arg_start
+    };
+}
+
+fn arg_hi(f: const ra::Func&, e: const Ion&, s: i64) -> i64 {
+    let x = e.s_edge[s];
+    return if x < 0 {
+        0
+    } else {
+        f.edges[x].arg_start + f.edges[x].arg_count
+    };
+}
+
+// Block b's parameters: f.params[param_lo..param_hi].
+fn param_lo(f: const ra::Func&, e: const Ion&, b: i64) -> i64 {
+    let ob = e.b_orig[b];
+    return if ob < 0 {
+        0
+    } else {
+        f.blocks[ob].param_start
+    };
+}
+
+fn param_hi(f: const ra::Func&, e: const Ion&, b: i64) -> i64 {
+    let ob = e.b_orig[b];
+    return if ob < 0 {
+        0
+    } else {
+        f.blocks[ob].param_start + f.blocks[ob].param_count
+    };
+}

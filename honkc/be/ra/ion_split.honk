@@ -1,0 +1,268 @@
+// Splitting (regalloc2 src/ion/process.rs): a bundle that loses is cut in
+// two at a point, the stretches without uses around the cut going to its
+// spill set's spill bundle; after two splits of one spill set, a bundle is
+// cut into minimal bundles, one per use, around a spill-bundle range for
+// the rest (which bounds the work splitting can do).
+namespace ion;
+
+import demand.be_ra;
+import .ion_data;
+import .ion_merge;
+
+let MAX_SPLITS = 2;
+
+fn spill_bundle(e: Ion&, b: i64) -> i64 {
+    let ss = e.bu_ss[b];
+    if e.ss_spill[ss] < 0 {
+        let sp = new_bundle(e);
+        e.bu_ss[sp] = ss;
+        e.ss_spill[ss] = sp;
+        e.spilled.push(sp);
+    }
+    return e.ss_spill[ss];
+}
+
+// Cuts LR lr at point x: lr keeps [from, x) and its uses before x; a new LR
+// of the same vreg takes the rest. The new LR.
+fn cut_lr(e: Ion&, lr: i64, x: i64) -> i64 {
+    let n = new_lr(e, x, e.lr_to[lr], e.lr_vreg[lr]);
+    var k = e.lr_ubeg[lr];
+    while k < e.lr_uend[lr] && e.u_pos[k] < x {
+        k++;
+    }
+    e.lr_ubeg[n] = k;
+    e.lr_uend[n] = e.lr_uend[lr];
+    e.lr_uend[lr] = k;
+    e.lr_to[lr] = x;
+    lr_props(e, lr);
+    lr_props(e, n);
+    return n;
+}
+
+fn split_and_requeue(f: const ra::Func&, t: const ra::Target&, e: Ion&, b: i64, at0: i64, hint: i64, trim0: bool) {
+    let ss = e.bu_ss[b];
+    if e.ss_splits[ss] >= MAX_SPLITS {
+        split_minimal(e, b, hint);
+        return;
+    }
+    e.ss_splits[ss]++;
+    let start = bundle_start(e, b);
+    let end = bundle_end(e, b);
+    if inst(end - 1) == inst(start) {
+        split_minimal(e, b, hint);
+        return;
+    }
+    var at = at0;
+    var trim = trim0;
+    if at == start {
+        // Peel off the first use.
+        var first = -1;
+        var lr = e.bu_head[b];
+        while lr >= 0 && first < 0 {
+            if e.lr_uend[lr] > e.lr_ubeg[lr] {
+                first = e.u_pos[e.lr_ubeg[lr]];
+            }
+            lr = e.lr_next[lr];
+        }
+        at = if first < 0 {
+            before(inst(start) + 1)
+        } else if inst(first) == inst(start) {
+            before(inst(first) + 1)
+        } else {
+            before(inst(first))
+        };
+    } else {
+        // Never inside an instruction.
+        if is_late(at) {
+            at++;
+        }
+        if at >= end {
+            at -= 2;
+        }
+    }
+    var lrs: i64[>..] = [];
+    var lr = e.bu_head[b];
+    while lr >= 0 {
+        lrs.push(lr);
+        lr = e.lr_next[lr];
+    }
+    var last_old = 0;
+    var first_new = 0;
+    for k in 0..lrs.len {
+        let x = lrs[k];
+        if at > e.lr_from[x] {
+            last_old = k;
+            first_new = k;
+        }
+        if at < e.lr_to[x] {
+            first_new = k;
+            // Before a fixed use at or after the point, so it starts the new part.
+            if e.bu_fixed[b] {
+                for u in e.lr_ubeg[x]..e.lr_uend[x] {
+                    if e.u_pos[u] >= at && e.u_cons[u] == ra::Cons.Fixed {
+                        at = before(inst(e.u_pos[u]));
+                        if at > e.lr_from[x] {
+                            last_old = k;
+                        }
+                        trim = false;
+                        break;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    let nb = new_bundle(e);
+    e.bu_ss[nb] = ss;
+    var head_new = lrs[first_new];
+    if at > e.lr_from[head_new] {
+        head_new = cut_lr(e, head_new, at);
+    }
+    e.bu_head[b] = -1;
+    e.bu_tail[b] = -1;
+    for k in 0..last_old + 1 {
+        bundle_push(e, b, lrs[k]);
+    }
+    bundle_push(e, nb, head_new);
+    for k in first_new + 1..lrs.len {
+        bundle_push(e, nb, lrs[k]);
+    }
+    if trim {
+        trim_tail(e, b);
+        trim_head(e, nb);
+    }
+    if e.bu_head[b] >= 0 {
+        recompute_props(e, b);
+        enqueue(e, b, hint);
+    }
+    if e.bu_head[nb] >= 0 {
+        recompute_props(e, nb);
+        enqueue(e, nb, hint);
+    }
+}
+
+// Moves b's last LR to its spill bundle while it has no uses, then gives
+// the spill bundle the stretch after the last use.
+fn trim_tail(e: Ion&, b: i64) {
+    while e.bu_tail[b] >= 0 {
+        let lr = e.bu_tail[b];
+        if e.lr_uend[lr] == e.lr_ubeg[lr] {
+            drop_tail(e, b);
+            bundle_push(e, spill_bundle(e, b), lr);
+            continue;
+        }
+        let split = before(inst(e.u_pos[e.lr_uend[lr] - 1]) + 1);
+        let end = e.lr_to[lr];
+        if split < end {
+            let sp = spill_bundle(e, b);
+            e.lr_to[lr] = split;
+            bundle_push(e, sp, new_lr(e, split, end, e.lr_vreg[lr]));
+        }
+        return;
+    }
+}
+
+// Likewise at the head of b, unless the value starts there.
+fn trim_head(e: Ion&, b: i64) {
+    while e.bu_head[b] >= 0 {
+        let lr = e.bu_head[b];
+        if e.lr_def[lr] {
+            return;
+        }
+        if e.lr_uend[lr] == e.lr_ubeg[lr] {
+            e.bu_head[b] = e.lr_next[lr];
+            if e.bu_head[b] < 0 {
+                e.bu_tail[b] = -1;
+            }
+            bundle_push(e, spill_bundle(e, b), lr);
+            continue;
+        }
+        let split = before(inst(e.u_pos[e.lr_ubeg[lr]]));
+        let start = e.lr_from[lr];
+        if split > start {
+            let sp = spill_bundle(e, b);
+            e.lr_from[lr] = split;
+            bundle_push(e, sp, new_lr(e, start, split, e.lr_vreg[lr]));
+        }
+        return;
+    }
+}
+
+// Removes b's last LR from its list.
+fn drop_tail(e: Ion&, b: i64) {
+    let last = e.bu_tail[b];
+    if e.bu_head[b] == last {
+        e.bu_head[b] = -1;
+        e.bu_tail[b] = -1;
+        return;
+    }
+    var lr = e.bu_head[b];
+    while e.lr_next[lr] != last {
+        lr = e.lr_next[lr];
+    }
+    e.lr_next[lr] = -1;
+    e.bu_tail[b] = lr;
+}
+
+// regalloc2's split_into_minimal_bundles: each use but the Any ones gets a
+// minimal bundle of its own; the spill bundle covers each LR (from after a
+// def) with the Any uses.
+fn split_minimal(e: Ion&, b: i64, hint: i64) {
+    let ss = e.bu_ss[b];
+    let sp = spill_bundle(e, b);
+    var fresh: i64[>..] = [];
+    var lr = e.bu_head[b];
+    e.bu_head[b] = -1;
+    e.bu_tail[b] = -1;
+    while lr >= 0 {
+        let nx = e.lr_next[lr];
+        let v = e.lr_vreg[lr];
+        e.lr_dead[lr] = true;
+        var from = e.lr_from[lr];
+        var any_def = false;
+        let any_lo = e.u_pos.len;
+        for u in e.lr_ubeg[lr]..e.lr_uend[lr] {
+            let def = e.u_def[u];
+            if e.u_cons[u] == ra::Cons.Any {
+                copy_use(e, u);
+                any_def = any_def || def;
+                continue;
+            }
+            if def {
+                from = before(inst(e.u_pos[u]) + 1);
+            }
+            let m = new_lr(e, min_from(e, u), min_to(e, u), v);
+            e.lr_ubeg[m] = u;
+            e.lr_uend[m] = u + 1;
+            lr_props(e, m);
+            let mb = new_bundle(e);
+            e.bu_ss[mb] = ss;
+            bundle_push(e, mb, m);
+            fresh.push(mb);
+        }
+        if from < e.lr_to[lr] {
+            let s = new_lr(e, from, e.lr_to[lr], v);
+            e.lr_ubeg[s] = any_lo;
+            e.lr_uend[s] = e.u_pos.len;
+            e.lr_def[s] = any_def;
+            bundle_push(e, sp, s);
+        } else if e.u_pos.len > any_lo {
+            abort("ion: Any uses outside the spill range");
+        }
+        lr = nx;
+    }
+    for mb in fresh {
+        recompute_props(e, mb);
+        enqueue(e, mb, hint);
+    }
+}
+
+// Appends a copy of use u to the use pool.
+fn copy_use(e: Ion&, u: i64) {
+    e.u_pos.push(e.u_pos[u]);
+    e.u_op.push(e.u_op[u]);
+    e.u_def.push(e.u_def[u]);
+    e.u_cons.push(e.u_cons[u]);
+    e.u_preg.push(e.u_preg[u]);
+    e.u_weight.push(e.u_weight[u]);
+}

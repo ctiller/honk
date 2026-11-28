@@ -1,0 +1,322 @@
+// The main loop (regalloc2 src/ion/process.rs and reg_traversal.rs):
+// bundles leave the queue longest first; each tries the registers its
+// requirement allows, hint first; a bundle in the way of a heavier one is
+// evicted (and requeued), else the bundle is split where the cheapest
+// conflict begins and its parts requeued (ion_split.honk). A bundle with
+// no register requirement waits for the second-chance pass (ion_spill.honk).
+namespace ion;
+
+import std;
+import btree;
+import demand.be_ra;
+import .ion_data;
+import .ion_cfg;
+import .ion_live;
+import .ion_merge;
+import .ion_split;
+
+// The outcome of trying a bundle in a register.
+enum Try {
+    Allocated,
+    Conflict,   // with the bundles in e.conflicts, from e.first_conflict
+    Fixed,   // with a fixed reservation at e.first_conflict (heaviest bundle before it: e.max_cost)
+    High,   // with a bundle heavier than the caller would evict
+}
+
+// The registers to try for a bundle of class c (regalloc2's
+// RegTraversalIter) into e.cand: the fixed one alone; else the hint, then
+// the caller-saved registers, then the callee-saved ones, each run
+// rotated by `offset` to spread demand.
+fn candidates(e: Ion&, c: ra::Class, fixed: i64, hint: i64, offset: i64) {
+    e.ncand = 0;
+    if fixed >= 0 {
+        add_cand(e, fixed);
+        return;
+    }
+    let int = c == ra::Class.Int;
+    let n = if int {
+        e.regs_int.len
+    } else {
+        e.regs_float.len
+    };
+    let npref = if int {
+        e.pref_int
+    } else {
+        e.pref_float
+    };
+    var hint_ok = false;
+    for k in 0..n {
+        hint_ok = hint_ok || reg_of(e, int, k) == hint;
+    }
+    if hint_ok {
+        add_cand(e, hint);
+    }
+    for run in 0..2 {
+        let lo = if run == 0 {
+            0
+        } else {
+            npref
+        };
+        let len = if run == 0 {
+            npref
+        } else {
+            n - npref
+        };
+        for k in 0..len {
+            let p = reg_of(e, int, lo + (k + offset) % len);
+            if p != hint {
+                add_cand(e, p);
+            }
+        }
+    }
+}
+
+fn add_cand(e: Ion&, p: i64) {
+    put(e.cand, e.ncand, p);
+    e.ncand++;
+}
+
+fn reg_of(e: const Ion&, int: bool, k: i64) -> i64 {
+    return if int {
+        e.regs_int[k]
+    } else {
+        e.regs_float[k]
+    };
+}
+
+// t's allocatable registers by class, caller-saved (preferred) first,
+// each in t's order.
+fn reg_lists(t: const ra::Target&, e: Ion&) {
+    for pass in 0..2 {
+        for p in t.order {
+            let pc = t.pregs[p];
+            if pc.callee_saved != (pass == 1) {
+                continue;
+            }
+            if pc.class == ra::Class.Int {
+                e.regs_int.push(p);
+            } else {
+                e.regs_float.push(p);
+            }
+        }
+        if pass == 0 {
+            e.pref_int = e.regs_int.len;
+            e.pref_float = e.regs_float.len;
+        }
+    }
+}
+
+fn cur_ok(e: Ion&, c: btree_cursor, p: i64) -> bool {
+    return valid(c) && key(e.pmap, c) >> 32 == p;
+}
+
+// Tries bundle b in register p; with max_cost >= 0, gives up (High) on
+// meeting a bundle heavier than it.
+fn try_alloc(e: Ion&, b: i64, p: i64, max_cost: i64) -> Try {
+    e.nconf = 0;
+    e.stamp++;
+    var heaviest = 0;
+    var first = -1;
+    var c = pfirst(e, p, bundle_start(e, b));
+    var lr = e.bu_head[b];
+    while lr >= 0 && cur_ok(e, c, p) {
+        let from = e.lr_from[lr];
+        let to = e.lr_to[lr];
+        var skips = 0;
+        while cur_ok(e, c, p) {
+            let kfrom = key(e.pmap, c) & 4294967295;
+            let ent = val(e.pmap, c);
+            if ent.to <= from {
+                c = next(e.pmap, c);
+                skips++;
+                if skips >= 16 {
+                    c = pfirst(e, p, from);
+                    skips = 0;
+                }
+                continue;
+            }
+            skips = 0;
+            if kfrom >= to {
+                break;
+            }
+            if ent.lr < 0 {
+                e.max_cost = heaviest;
+                e.first_conflict = kfrom;
+                return Try.Fixed;
+            }
+            let cb = e.lr_bundle[ent.lr];
+            if e.bu_mark[cb] != e.stamp {
+                e.bu_mark[cb] = e.stamp;
+                put(e.conflicts, e.nconf, cb);
+                e.nconf++;
+                heaviest = std::max(heaviest, e.bu_weight[cb]);
+                if max_cost >= 0 && heaviest > max_cost {
+                    return Try.High;
+                }
+            }
+            if first < 0 {
+                first = std::max(kfrom, from);
+            }
+            c = next(e.pmap, c);
+        }
+        lr = e.lr_next[lr];
+    }
+    if e.nconf > 0 {
+        e.first_conflict = first;
+        return Try.Conflict;
+    }
+    e.bu_alloc[b] = p;
+    lr = e.bu_head[b];
+    while lr >= 0 {
+        reserve(e, p, e.lr_from[lr], e.lr_to[lr], lr);
+        lr = e.lr_next[lr];
+    }
+    return Try.Allocated;
+}
+
+fn evict(e: Ion&, b: i64) {
+    let p = e.bu_alloc[b];
+    if p < 0 {
+        return;
+    }
+    e.bu_alloc[b] = -1;
+    var lr = e.bu_head[b];
+    while lr >= 0 {
+        remove(e.pmap, pkey(p, e.lr_from[lr]));
+        lr = e.lr_next[lr];
+    }
+    enqueue(e, b, -1);
+}
+
+fn process_bundles(f: const ra::Func&, t: const ra::Target&, e: Ion&) {
+    while e.nq > 0 {
+        let top = dequeue(e);
+        process_bundle(f, t, e, (top >> 8) & 4294967295, (top & 255) - 1);
+    }
+}
+
+// The cost of a move at point x (a def in a register, at x's loop depth).
+fn move_cost(e: const Ion&, x: i64) -> i64 {
+    return use_weight(ra::Cons.Reg, e.depth[e.i_blk[inst(x)]], true);
+}
+
+fn process_bundle(f: const ra::Func&, t: const ra::Target&, e: Ion&, b: i64, hint0: i64) {
+    let ss = e.bu_ss[b];
+    let cls = e.ss_class[ss];
+    let hint = if hint0 >= 0 {
+        hint0
+    } else {
+        e.ss_hint[ss]
+    };
+    if !requirement(e, b) {
+        if e.bu_minimal[b] {
+            abort(f"ion: a minimal bundle with conflicting constraints (v{e.lr_vreg[e.bu_head[b]]})");
+        }
+        split_and_requeue(f, t, e, b, e.rq_at, hint, e.rq_trim);
+        return;
+    }
+    let req = e.rq;
+    let req_preg = e.rq_preg;
+    if req == Req.Any && e.ss_spill[ss] >= 0 {
+        let sp = e.ss_spill[ss];
+        var lr = e.bu_head[b];
+        while lr >= 0 {
+            let nx = e.lr_next[lr];
+            bundle_push(e, sp, lr);
+            lr = nx;
+        }
+        e.bu_head[b] = -1;
+        e.bu_tail[b] = -1;
+        return;
+    }
+    if req == Req.Stack {
+        e.ss_required[ss] = true;
+        return;
+    }
+    if req == Req.Any {
+        e.spilled.push(b);
+        return;
+    }
+    var attempts = 0;
+    while true {
+        attempts++;
+        let fixed = if req == Req.Fixed {
+            req_preg
+        } else {
+            -1
+        };
+        var evict_cost = -1;
+        e.nevict = 0;
+        var split_cost = -1;
+        var split_at = 0;
+        var split_reg = -1;
+        candidates(e, cls, fixed, hint, inst(bundle_start(e, b)) + b);
+        for k in 0..e.ncand {
+            let p = e.cand[k];
+            let limit = if evict_cost >= 0 && split_cost >= 0 {
+                std::max(evict_cost, split_cost)
+            } else {
+                -1
+            };
+            match try_alloc(e, b, p, limit) {
+                Allocated => {
+                    e.ss_hint[ss] = p;
+                    return;
+                },
+                Conflict => {
+                    var cost = 0;
+                    for x in 0..e.nconf {
+                        cost = std::max(cost, e.bu_weight[e.conflicts[x]]);
+                    }
+                    if evict_cost < 0 || cost < evict_cost {
+                        evict_cost = cost;
+                        e.nevict = e.nconf;
+                        for x in 0..e.nconf {
+                            put(e.evict_set, x, e.conflicts[x]);
+                        }
+                    }
+                    let mc = move_cost(e, e.first_conflict);
+                    if split_cost < 0 || cost + mc < split_cost {
+                        split_cost = cost + mc;
+                        split_at = e.first_conflict;
+                        split_reg = p;
+                    }
+                },
+                Fixed => {
+                    let mc = move_cost(e, e.first_conflict);
+                    if split_cost < 0 || e.max_cost + mc < split_cost {
+                        split_cost = e.max_cost + mc;
+                        split_at = e.first_conflict;
+                        split_reg = p;
+                    }
+                },
+                High => {},
+            }
+        }
+        let ours = e.bu_weight[b];
+        let give_up = attempts >= 2 || evict_cost < 0;
+        if e.bu_minimal[b] && (give_up || evict_cost >= ours) {
+            abort(f"ion: cannot allocate a minimal bundle of v{e.lr_vreg[e.bu_head[b]]}: too many live registers");
+        }
+        if !e.bu_minimal[b] && (give_up || ours <= evict_cost) {
+            let start = bundle_start(e, b);
+            var at = std::max(split_at, start);
+            // Hoist a split inside a deeper loop to that loop's header.
+            let d0 = e.depth[e.i_blk[inst(start)]];
+            let b1 = e.i_blk[inst(at)];
+            if e.depth[b1] > d0 {
+                for blk in e.i_blk[inst(start)] + 1..b1 + 1 {
+                    if e.depth[blk] > d0 {
+                        at = before(e.b_first[blk]);
+                        break;
+                    }
+                }
+            }
+            split_and_requeue(f, t, e, b, at, split_reg, true);
+            return;
+        }
+        for k in 0..e.nevict {
+            evict(e, e.evict_set[k]);
+        }
+    }
+}

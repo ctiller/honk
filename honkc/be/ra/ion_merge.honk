@@ -1,0 +1,409 @@
+// Bundles (regalloc2 src/ion/merge.rs, requirement.rs and the bundle
+// properties of process.rs): one bundle and spill set per vreg, then
+// merges of a reused input with its def and of each blockparam with its
+// arguments where their ranges do not overlap and their requirements
+// agree, so that each merged bundle is placed once and the moves between
+// its parts vanish.
+namespace ion;
+
+import std;
+import demand.be_ra;
+import .ion_data;
+import .ion_cfg;
+
+let BUNDLE_MAX_SPILL_WEIGHT = 268435455;
+let MINIMAL_FIXED_WEIGHT = 268435455;
+let MINIMAL_WEIGHT = 268435198;
+let MAX_NORMAL_WEIGHT = 268435197;
+
+// The block an edge (an index into s_blk) leaves.
+fn edge_src(e: const Ion&, s: i64) -> i64 {
+    var lo = 0;
+    var hi = e.nb;
+    while hi - lo > 1 {
+        let m = (lo + hi) / 2;
+        if e.s_beg[m] <= s {
+            lo = m;
+        } else {
+            hi = m;
+        }
+    }
+    return lo;
+}
+
+// The parameter an edge passes its k-th argument to.
+fn edge_param(f: const ra::Func&, e: const Ion&, s: i64, k: i64) -> i64 {
+    return f.params[param_lo(f, e, e.s_blk[s]) + k];
+}
+
+// Sorts the blockparam moves as regalloc2 does: outs by (argument, source
+// block, target block, parameter), ins by (parameter, block, source block).
+fn sort_blockparams(f: const ra::Func&, e: Ion&) {
+    var idx: i64[>..] = [];
+    for k in 0..e.bo_from.len {
+        idx.push(k);
+    }
+    sort(idx[..]) {
+        a, b => bo_less(f, e, a, b)
+    };
+    var from: i64[>..] = [];
+    var edge: i64[>..] = [];
+    var kk: i64[>..] = [];
+    for x in idx {
+        from.push(e.bo_from[x]);
+        edge.push(e.bo_edge[x]);
+        kk.push(e.bo_k[x]);
+    }
+    for x in 0..idx.len {
+        e.bo_from[x] = from[x];
+        e.bo_edge[x] = edge[x];
+        e.bo_k[x] = kk[x];
+    }
+    idx.clear();
+    for k in 0..e.bi_vreg.len {
+        idx.push(k);
+    }
+    sort(idx[..]) {
+        a, b => bi_less(e, a, b)
+    };
+    from.clear();
+    edge.clear();
+    kk.clear();
+    for x in idx {
+        from.push(e.bi_vreg[x]);
+        edge.push(e.bi_edge[x]);
+        kk.push(e.bi_k[x]);
+    }
+    for x in 0..idx.len {
+        e.bi_vreg[x] = from[x];
+        e.bi_edge[x] = edge[x];
+        e.bi_k[x] = kk[x];
+    }
+}
+
+fn bo_less(f: const ra::Func&, e: const Ion&, a: i64, b: i64) -> bool {
+    if e.bo_from[a] != e.bo_from[b] {
+        return e.bo_from[a] < e.bo_from[b];
+    }
+    let sa = edge_src(e, e.bo_edge[a]);
+    let sb = edge_src(e, e.bo_edge[b]);
+    if sa != sb {
+        return sa < sb;
+    }
+    if e.s_blk[e.bo_edge[a]] != e.s_blk[e.bo_edge[b]] {
+        return e.s_blk[e.bo_edge[a]] < e.s_blk[e.bo_edge[b]];
+    }
+    return edge_param(f, e, e.bo_edge[a], e.bo_k[a]) < edge_param(f, e, e.bo_edge[b], e.bo_k[b]);
+}
+
+fn bi_less(e: const Ion&, a: i64, b: i64) -> bool {
+    if e.bi_vreg[a] != e.bi_vreg[b] {
+        return e.bi_vreg[a] < e.bi_vreg[b];
+    }
+    if e.s_blk[e.bi_edge[a]] != e.s_blk[e.bi_edge[b]] {
+        return e.s_blk[e.bi_edge[a]] < e.s_blk[e.bi_edge[b]];
+    }
+    return edge_src(e, e.bi_edge[a]) < edge_src(e, e.bi_edge[b]);
+}
+
+// --- requirements ------------------------------------------------------------
+
+fn op_req(c: ra::Cons) -> Req {
+    return match c {
+        Fixed => Req.Fixed,
+        Reg => Req.Reg,
+        Reuse => Req.Reg,
+        Stack => Req.Stack,
+        Any => Req.Any,
+    };
+}
+
+fn is_reg_req(r: Req) -> bool {
+    return r == Req.Reg || r == Req.Fixed;
+}
+
+// What bundle b's uses require together: sets e.rq (and e.rq_preg for a
+// Fixed one); at a conflict, false, with e.rq_at the point to split at and
+// e.rq_trim whether to trim the parts around it.
+fn requirement(e: Ion&, b: i64) -> bool {
+    var req = Req.Any;
+    var preg = -1;
+    var last = 0;
+    var lr = e.bu_head[b];
+    while lr >= 0 {
+        for u in e.lr_ubeg[lr]..e.lr_uend[lr] {
+            let r = op_req(e.u_cons[u]);
+            let p = e.u_preg[u];
+            if r == Req.Any || (r == req && (r != Req.Fixed || p == preg)) {
+                last = e.u_pos[u];
+                continue;
+            }
+            if req == Req.Any || (req == Req.Reg && r == Req.Fixed) {
+                req = r;
+                preg = p;
+                last = e.u_pos[u];
+                continue;
+            }
+            if req == Req.Fixed && r == Req.Reg {
+                last = e.u_pos[u];
+                continue;
+            }
+            e.rq_trim = false;
+            if req == Req.Stack && is_reg_req(r) {
+                e.rq_at = e.u_pos[u];
+            } else if is_reg_req(req) && r == Req.Stack {
+                e.rq_at = last;
+            } else {
+                e.rq_at = e.u_pos[u];
+                e.rq_trim = true;
+            }
+            return false;
+        }
+        lr = e.lr_next[lr];
+    }
+    e.rq = req;
+    e.rq_preg = preg;
+    return true;
+}
+
+// Whether the requirements of bundles a and b agree.
+fn requirements_agree(e: Ion&, a: i64, b: i64) -> bool {
+    if !requirement(e, a) {
+        return false;
+    }
+    let ra_ = e.rq;
+    let pa = e.rq_preg;
+    if !requirement(e, b) {
+        return false;
+    }
+    let rb = e.rq;
+    if ra_ == Req.Any || rb == Req.Any {
+        return true;
+    }
+    if ra_ == Req.Stack || rb == Req.Stack {
+        return ra_ == rb;
+    }
+    return ra_ == Req.Reg || rb == Req.Reg || pa == e.rq_preg;
+}
+
+// --- merging -----------------------------------------------------------------
+
+// A range's start for the overlap test: a bundle with a fixed def claims
+// its def's whole instruction, so it never takes in another use of it.
+fn adj_start(e: const Ion&, b: i64, lr: i64) -> i64 {
+    return if e.bu_fixed_def[b] {
+        before(inst(e.lr_from[lr]))
+    } else {
+        e.lr_from[lr]
+    };
+}
+
+fn merge_bundles(e: Ion&, from: i64, to: i64) -> bool {
+    if from == to {
+        return true;
+    }
+    if e.ss_class[e.bu_ss[from]] != e.ss_class[e.bu_ss[to]] {
+        return false;
+    }
+    var a = e.bu_head[from];
+    var b = e.bu_head[to];
+    var steps = 0;
+    while a >= 0 && b >= 0 {
+        steps++;
+        if steps > 200 {
+            return false;
+        }
+        if adj_start(e, from, a) >= e.lr_to[b] {
+            b = e.lr_next[b];
+        } else if adj_start(e, to, b) >= e.lr_to[a] {
+            a = e.lr_next[a];
+        } else {
+            return false;
+        }
+    }
+    let strict = e.bu_stack[from] || e.bu_fixed[from] || e.bu_stack[to] || e.bu_fixed[to];
+    if strict && !requirements_agree(e, from, to) {
+        return false;
+    }
+    if e.bu_head[from] < 0 {
+        return true;
+    }
+    if e.bu_head[to] < 0 {
+        var lr = e.bu_head[from];
+        while lr >= 0 {
+            e.lr_bundle[lr] = to;
+            lr = e.lr_next[lr];
+        }
+        e.bu_head[to] = e.bu_head[from];
+        e.bu_tail[to] = e.bu_tail[from];
+        e.bu_head[from] = -1;
+        e.bu_tail[from] = -1;
+        merge_props(e, from, to);
+        return true;
+    }
+    // Merge the two ordered lists.
+    var x = e.bu_head[from];
+    var y = e.bu_head[to];
+    e.bu_head[from] = -1;
+    e.bu_tail[from] = -1;
+    e.bu_head[to] = -1;
+    e.bu_tail[to] = -1;
+    while x >= 0 || y >= 0 {
+        var take = y;
+        if y < 0 || (x >= 0 && e.lr_from[x] < e.lr_from[y]) {
+            take = x;
+            x = e.lr_next[x];
+        } else {
+            y = e.lr_next[y];
+        }
+        bundle_push(e, to, take);
+    }
+    let fs = e.bu_ss[from];
+    let ts = e.bu_ss[to];
+    if fs != ts {
+        e.ss_from[ts] = std::min(e.ss_from[ts], e.ss_from[fs]);
+        e.ss_to[ts] = std::max(e.ss_to[ts], e.ss_to[fs]);
+    }
+    merge_props(e, from, to);
+    return true;
+}
+
+fn merge_props(e: Ion&, from: i64, to: i64) {
+    e.bu_fixed[to] = e.bu_fixed[to] || e.bu_fixed[from];
+    e.bu_fixed_def[to] = e.bu_fixed_def[to] || e.bu_fixed_def[from];
+    e.bu_stack[to] = e.bu_stack[to] || e.bu_stack[from];
+}
+
+// The bundle holding vreg v's first range as built.
+fn vreg_bundle(e: const Ion&, v: i64) -> i64 {
+    return e.lr_bundle[e.v_head[v]];
+}
+
+fn merge_vreg_bundles(f: const ra::Func&, e: Ion&) {
+    for v in 0..e.v_head.len {
+        let h = e.v_head[v];
+        if h < 0 {
+            continue;
+        }
+        let b = new_bundle(e);
+        var lr = h;
+        var to = e.lr_to[h];
+        while lr >= 0 {
+            e.lr_bundle[lr] = b;
+            e.bu_tail[b] = lr;
+            to = std::max(to, e.lr_to[lr]);
+            for u in e.lr_ubeg[lr]..e.lr_uend[lr] {
+                if e.u_cons[u] == ra::Cons.Fixed {
+                    e.bu_fixed[b] = true;
+                    if e.u_def[u] {
+                        e.bu_fixed_def[b] = true;
+                    }
+                }
+                if e.u_cons[u] == ra::Cons.Stack {
+                    e.bu_stack[b] = true;
+                }
+            }
+            lr = e.lr_next[lr];
+        }
+        e.bu_head[b] = h;
+        e.bu_ss[b] = new_spillset(e, e.v_class[v], e.lr_from[h], to);
+    }
+    for i in 0..e.ni {
+        for j in op_lo(f, e, i)..op_hi(f, e, i) {
+            if e.o_cons[j] == ra::Cons.Reuse {
+                let input = f.ops[op_lo(f, e, i) + e.o_input[j]].vreg;
+                merge_bundles(e, vreg_bundle(e, input), vreg_bundle(e, f.ops[j].vreg));
+            }
+        }
+    }
+    for k in 0..e.bo_from.len {
+        let p = edge_param(f, e, e.bo_edge[k], e.bo_k[k]);
+        merge_bundles(e, vreg_bundle(e, e.bo_from[k]), vreg_bundle(e, p));
+    }
+    // The spill sets the Stack fixups copy into need their slots.
+    for x in 0..e.mf_pos.len {
+        if e.mf_preg[x] < 0 {
+            let ss = e.bu_ss[vreg_bundle(e, e.mf_vreg[x])];
+            e.mf_ss[x] = ss;
+            e.ss_required[ss] = true;
+        }
+    }
+}
+
+// --- bundle properties and the queue -----------------------------------------
+
+// The extent of a use's minimal bundle (regalloc2's minimal_range_for_use):
+// an early def its whole instruction, a late def its late point, an early
+// use its early point, a late use both.
+fn min_from(e: const Ion&, u: i64) -> i64 {
+    let p = e.u_pos[u];
+    return if is_late(p) && e.u_def[u] {
+        p
+    } else {
+        before(inst(p))
+    };
+}
+
+fn min_to(e: const Ion&, u: i64) -> i64 {
+    let p = e.u_pos[u];
+    return if !is_late(p) && !e.u_def[u] {
+        after(inst(p))
+    } else {
+        before(inst(p) + 1)
+    };
+}
+
+fn recompute_props(e: Ion&, b: i64) {
+    var prio = 0;
+    var total = 0;
+    var n = 0;
+    var lr = e.bu_head[b];
+    while lr >= 0 {
+        prio += inst(e.lr_to[lr]) - inst(e.lr_from[lr]);
+        total += e.lr_weight[lr];
+        n++;
+        lr = e.lr_next[lr];
+    }
+    e.bu_prio[b] = prio;
+    var minimal = false;
+    var fixed = false;
+    var fixed_def = false;
+    var stack = false;
+    if n == 1 {
+        let h = e.bu_head[b];
+        for u in e.lr_ubeg[h]..e.lr_uend[h] {
+            if e.u_cons[u] == ra::Cons.Fixed {
+                fixed = true;
+                fixed_def = fixed_def || e.u_def[u];
+            }
+            stack = stack || e.u_cons[u] == ra::Cons.Stack;
+        }
+        let nu = e.lr_uend[h] - e.lr_ubeg[h];
+        let u = e.lr_ubeg[h];
+        minimal = nu == 0 || (nu == 1 && min_from(e, u) <= e.lr_from[h] && e.lr_to[h] <= min_to(e, u));
+    }
+    e.bu_minimal[b] = minimal;
+    e.bu_fixed[b] = fixed;
+    e.bu_fixed_def[b] = fixed_def;
+    e.bu_stack[b] = stack;
+    e.bu_weight[b] = if minimal {
+        if fixed {
+            MINIMAL_FIXED_WEIGHT
+        } else {
+            MINIMAL_WEIGHT
+        }
+    } else if prio > 0 {
+        std::min(MAX_NORMAL_WEIGHT, total / prio)
+    } else {
+        0
+    };
+}
+
+fn queue_bundles(e: Ion&) {
+    for b in 0..e.bu_head.len {
+        if e.bu_head[b] >= 0 {
+            recompute_props(e, b);
+            enqueue(e, b, -1);
+        }
+    }
+}

@@ -1,0 +1,298 @@
+// Move insertion (regalloc2 src/ion/moves.rs, apply_allocations_and_
+// insert_moves): each operand gets its LR's location; consecutive LRs of
+// a vreg in different locations get a move where the later begins; a
+// vreg live into a block from a predecessor that leaves it elsewhere gets
+// a move on that edge, as does each blockparam from its argument; then
+// the multi-fixed-register copies and the copies of reused inputs that
+// are not where their defs go. Moves are recorded with their point and
+// priority (ion_resolve.honk orders and sequences them), and with the
+// value they give their destination (vreg) and the one their source holds
+// (src), which differ for a blockparam: ra::check reads both.
+namespace ion;
+
+import std;
+import demand.be_ra;
+import .ion_data;
+import .ion_cfg;
+import .ion_live;
+import .ion_merge;
+
+root struct Moves {
+    key: i64[>..] = [],   // point * 8 + priority
+    from: i64[>..] = [],
+    to: i64[>..] = [],
+    vreg: i64[>..] = [],
+    src: i64[>..] = [],
+}
+
+// Records a move, unless it leaves its location as it is.
+fn add_move(mv: Moves&, pos: i64, prio: i64, from: i64, to: i64, vreg: i64, src: i64) {
+    if from != to {
+        add_param_move(mv, pos, prio, from, to, vreg, src);
+    }
+}
+
+// Records a blockparam's move, even in place: ra::check must see the
+// parameter take its new value there (even when it is passed itself).
+fn add_param_move(mv: Moves&, pos: i64, prio: i64, from: i64, to: i64, vreg: i64, src: i64) {
+    mv.key.push(pos * 8 + prio);
+    mv.from.push(from);
+    mv.to.push(to);
+    mv.vreg.push(vreg);
+    mv.src.push(src);
+}
+
+// Where the moves of edge from -> to go (regalloc2's choose_move_location):
+// before the source's branch when the target has several predecessors
+// (the source then has one successor), else at the target's top.
+fn move_place(f: const ra::Func&, e: const Ion&, from: i64, to: i64) -> i64 {
+    let last = e.b_end[from] - 1;
+    var outs = e.s_beg[from + 1] - e.s_beg[from];
+    if is_ret_insn(f, e, last) {
+        outs++;
+    }
+    var ins = e.p_beg[to + 1] - e.p_beg[to];
+    if to == 0 {
+        ins++;
+    }
+    if ins > 1 && outs <= 1 {
+        return before(last) * 8 + PRIO_OUT_EDGE;
+    }
+    if ins > 1 {
+        abort(f"ion: moves on a critical edge {from} -> {to}");
+    }
+    return before(e.b_first[to]) * 8 + PRIO_IN_EDGE;
+}
+
+// The LRs of each vreg in order of their starts: e.vr_lr[e.vr_beg[v]..e.vr_beg[v + 1]].
+fn vreg_lists(e: Ion&) {
+    let nv = e.v_head.len;
+    e.vr_beg.resize(nv + 1, 0);
+    for lr in 0..e.lr_from.len {
+        if !e.lr_dead[lr] {
+            e.vr_beg[e.lr_vreg[lr] + 1]++;
+        }
+    }
+    for v in 0..nv {
+        e.vr_beg[v + 1] += e.vr_beg[v];
+    }
+    var fill: i64[>..] = [];
+    fill.append(e.vr_beg[..nv]);
+    e.vr_lr.resize(e.vr_beg[nv], 0);
+    for lr in 0..e.lr_from.len {
+        if !e.lr_dead[lr] {
+            let v = e.lr_vreg[lr];
+            e.vr_lr[fill[v]] = lr;
+            fill[v]++;
+        }
+    }
+    for v in 0..nv {
+        sort(e.vr_lr[e.vr_beg[v]..e.vr_beg[v + 1]]) {
+            a, b => e.lr_from[a] < e.lr_from[b]
+        };
+    }
+}
+
+// The edge-argument slots: per edge s, its k-th argument at abase[s] + k.
+fn arg_base(f: const ra::Func&, e: const Ion&, abase: i64[>..]&) {
+    var n = 0;
+    for s in 0..e.s_blk.len {
+        abase.push(n);
+        n += arg_hi(f, e, s) - arg_lo(f, e, s);
+    }
+    abase.push(n);
+}
+
+// regalloc2's PrevBuffer: the LR a later LR of the vreg takes its value
+// from where they abut (overlapping LRs start together after minimal
+// splits; the longest-lived is the steadiest source), and the cursor into
+// the blockparam ins at which it began.
+struct Prev {
+    prev: i64 = -1,
+    prev_ins: i64 = 0,
+    buf: i64 = -1,
+    buf_ins: i64 = 0,
+}
+
+fn prev_advance(e: const Ion&, p: Prev&, lr: i64) {
+    if p.buf >= 0 && e.lr_from[p.buf] < e.lr_from[lr] {
+        p.prev = p.buf;
+        p.prev_ins = p.buf_ins;
+    }
+    if p.buf < 0 || e.lr_to[p.buf] < e.lr_to[lr] {
+        p.buf = lr;
+    }
+}
+
+fn insert_moves(f: const ra::Func&, e: Ion&, o: ra::Out&, mv: Moves&) {
+    let nv = e.v_head.len;
+    vreg_lists(e);
+    var abase: i64[>..] = [];
+    arg_base(f, e, abase);
+    // Per edge argument: the location it leaves its block in (a register
+    // preferred), and the argument.
+    var bp_loc: i64[>..] = [];
+    bp_loc.resize(abase[e.s_blk.len], -1);
+    var bp_arg: i64[>..] = [];
+    bp_arg.resize(abase[e.s_blk.len], -1);
+    // Blockparam destinations: an edge, its argument, the parameter's location.
+    var bd_edge: i64[>..] = [];
+    var bd_k: i64[>..] = [];
+    var bd_loc: i64[>..] = [];
+    var bd_vreg: i64[>..] = [];
+    // Per block, for the vreg at hand: where it leaves the block.
+    var src_loc: i64[>..] = [];
+    src_loc.resize(e.nb, -1);
+    var src_stamp: i64[>..] = [];
+    src_stamp.resize(e.nb, -1);
+    var id_from: i64[>..] = [];
+    var id_to: i64[>..] = [];
+    var id_loc: i64[>..] = [];
+    var reuse_insts: i64[>..] = [];
+    var bi = 0;
+    var bo = 0;
+    for v in 0..nv {
+        if e.vr_beg[v] == e.vr_beg[v + 1] {
+            continue;
+        }
+        while bi < e.bi_vreg.len && e.bi_vreg[bi] < v {
+            bi++;
+        }
+        var pv = Prev { prev_ins: bi, buf_ins: bi };
+        id_from.clear();
+        id_to.clear();
+        id_loc.clear();
+        for x in e.vr_beg[v]..e.vr_beg[v + 1] {
+            let lr = e.vr_lr[x];
+            let loc = lr_alloc(e, lr);
+            let from = e.lr_from[lr];
+            let to = e.lr_to[lr];
+            prev_advance(e, pv, lr);
+            if pv.prev >= 0 {
+                let p = pv.prev;
+                let at_top = from == before(e.b_first[e.i_blk[inst(from)]]);
+                if e.lr_to[p] >= from && (e.lr_to[p] > from || !at_top) && !e.lr_def[lr] {
+                    add_move(mv, from, PRIO_REGULAR, lr_alloc(e, p), loc, v, v);
+                }
+            }
+            // Blocks whose ends the range covers: the vreg leaves them here.
+            var blk = e.i_blk[inst(from)];
+            while blk < e.nb && to >= 2 * e.b_end[blk] {
+                if src_stamp[blk] != v || src_loc[blk] >= ra::slot_loc(0) {
+                    src_loc[blk] = loc;
+                    src_stamp[blk] = v;
+                }
+                while bo < e.bo_from.len {
+                    let fv = e.bo_from[bo];
+                    let fb = edge_src(e, e.bo_edge[bo]);
+                    if fv > v || (fv == v && fb > blk) {
+                        break;
+                    }
+                    if fv == v && fb == blk {
+                        let slot = abase[e.bo_edge[bo]] + e.bo_k[bo];
+                        if bp_loc[slot] < 0 || ra::is_slot(bp_loc[slot]) {
+                            bp_loc[slot] = loc;
+                        }
+                        bp_arg[slot] = v;
+                    }
+                    bo++;
+                }
+                blk++;
+            }
+            // Blocks whose tops the range covers: the vreg enters them here.
+            blk = e.i_blk[inst(from)];
+            if before(e.b_first[blk]) < from {
+                blk++;
+            }
+            while blk < e.nb && before(e.b_first[blk]) < to {
+                var idx = pv.prev_ins;
+                while idx < e.bi_vreg.len {
+                    let tv = e.bi_vreg[idx];
+                    let tb = e.s_blk[e.bi_edge[idx]];
+                    if tv > v || (tv == v && tb > blk) {
+                        break;
+                    }
+                    if tv == v && tb == blk {
+                        bd_edge.push(e.bi_edge[idx]);
+                        bd_k.push(e.bi_k[idx]);
+                        bd_loc.push(loc);
+                        bd_vreg.push(v);
+                    }
+                    idx++;
+                }
+                pv.buf_ins = idx;
+                if bit(e.live_in, blk * e.w, v) {
+                    for q in e.p_beg[blk]..e.p_beg[blk + 1] {
+                        let pred = e.p_blk[q];
+                        let exit = after(e.b_end[pred] - 1);
+                        if exit >= from && exit < to {
+                            continue;
+                        }
+                        id_from.push(pred);
+                        id_to.push(blk);
+                        id_loc.push(loc);
+                    }
+                }
+                blk++;
+            }
+            for u in e.lr_ubeg[lr]..e.lr_uend[lr] {
+                o.allocs[e.u_op[u]] = loc;
+                if e.o_cons[e.u_op[u]] == ra::Cons.Reuse {
+                    reuse_insts.push(inst(e.u_pos[u]));
+                }
+            }
+        }
+        inter_block(f, e, mv, v, src_loc, id_from, id_to, id_loc);
+        bi = pv.prev_ins;
+    }
+    for x in 0..bd_edge.len {
+        let s = bd_edge[x];
+        let slot = abase[s] + bd_k[x];
+        let place = move_place(f, e, edge_src(e, s), e.s_blk[s]);
+        add_param_move(mv, place >> 3, place & 7, bp_loc[slot], bd_loc[x], bd_vreg[x], bp_arg[slot]);
+    }
+    for x in 0..e.mf_pos.len {
+        let from = o.allocs[e.mf_from[x]];
+        let to = if e.mf_preg[x] >= 0 {
+            e.mf_preg[x]
+        } else {
+            ra::slot_loc(e.ss_slot[e.mf_ss[x]])
+        };
+        add_move(mv, e.mf_pos[x], e.mf_prio[x], from, to, e.mf_vreg[x], e.mf_vreg[x]);
+        o.allocs[e.mf_to[x]] = to;
+    }
+    for i in reuse_insts {
+        let j0 = op_lo(f, e, i);
+        for j in j0..op_hi(f, e, i) {
+            if e.o_cons[j] != ra::Cons.Reuse {
+                continue;
+            }
+            let input = j0 + e.o_input[j];
+            if o.allocs[input] != o.allocs[j] {
+                let v = f.ops[input].vreg;
+                add_move(mv, before(i), PRIO_REUSE, o.allocs[input], o.allocs[j], v, v);
+                o.allocs[input] = o.allocs[j];
+            }
+        }
+    }
+}
+
+// The moves into the blocks vreg v enters live from predecessors that
+// leave it elsewhere, by (source, target).
+fn inter_block(f: const ra::Func&, e: const Ion&, mv: Moves&, v: i64, src_loc: const i64[:], id_from: const i64[:], id_to: const i64[:], id_loc: const i64[:]) {
+    let n = id_from.len;
+    if n == 0 {
+        return;
+    }
+    var idx: i64[>..] = [];
+    for k in 0..n {
+        idx.push(k);
+    }
+    sort(idx[..]) {
+        a, b => id_from[a] < id_from[b] || (id_from[a] == id_from[b] && id_to[a] < id_to[b])
+    };
+    for k in idx {
+        let place = move_place(f, e, id_from[k], id_to[k]);
+        add_move(mv, place >> 3, place & 7, src_loc[id_from[k]], id_loc[k], v, v);
+    }
+}

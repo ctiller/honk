@@ -1,0 +1,456 @@
+// Liveness and live ranges (regalloc2 src/ion/liveranges.rs): live-in
+// sets by a worklist over the blocks in postorder, then each block walked
+// backwards building LRs with their uses, the registers' fixed
+// reservations (clobbers), and the blockparam moves to make; then the
+// multi-fixed-register fixups (one vreg wanted in two fixed registers at
+// one point keeps one constraint and gets copies into the others).
+namespace ion;
+
+import std;
+import demand.be_ra;
+import .ion_data;
+import .ion_cfg;
+
+fn bit(s: const u64[:], base: i64, v: i64) -> bool {
+    return ((s[base + (v >> 6)] >> ((v & 63) as! u64)) & 1) != 0;
+}
+
+fn set_bit(s: u64[>..]&, base: i64, v: i64, on: bool) {
+    let m = (1 as u64) << ((v & 63) as! u64);
+    let k = base + (v >> 6);
+    s[k] = if on {
+        s[k] | m
+    } else {
+        s[k] & ~m
+    };
+}
+
+// Whether an operand is read or written at the late point (regalloc2's
+// OperandPos::Late): only late defs here, as honkc has no late uses.
+fn op_late(e: const Ion&, j: i64) -> bool {
+    return e.o_def[j] && e.o_late[j];
+}
+
+fn liveness(f: const ra::Func&, e: Ion&) {
+    let w = (f.classes.len + 63) / 64;
+    e.w = w;
+    e.live_in.resize(e.nb * w, 0);
+    e.live_out.resize(e.nb * w, 0);
+    var queue: i64[>..] = [];
+    queue.resize(e.nb, 0);
+    var inq: bool[>..] = [];
+    inq.resize(e.nb, false);
+    var head = 0;
+    var count = 0;
+    for b in e.post {
+        queue[(head + count) % e.nb] = b;
+        count++;
+        inq[b] = true;
+    }
+    var live: u64[>..] = [];
+    live.resize(w, 0);
+    while count > 0 {
+        let b = queue[head];
+        head = (head + 1) % e.nb;
+        count--;
+        inq[b] = false;
+        for x in 0..w {
+            live[x] = e.live_out[b * w + x];
+        }
+        let last = e.b_end[b] - 1;
+        if is_branch_insn(f, e, last) {
+            for s in e.s_beg[b]..e.s_beg[b + 1] {
+                for a in arg_lo(f, e, s)..arg_hi(f, e, s) {
+                    set_bit(live, 0, f.args[a], true);
+                }
+            }
+        }
+        var i = e.b_end[b];
+        while i > e.b_first[b] {
+            i--;
+            for late in [true, false] {
+                for j in op_lo(f, e, i)..op_hi(f, e, i) {
+                    if op_late(e, j) == late {
+                        set_bit(live, 0, f.ops[j].vreg, !e.o_def[j]);
+                    }
+                }
+            }
+        }
+        for k in param_lo(f, e, b)..param_hi(f, e, b) {
+            set_bit(live, 0, f.params[k], false);
+        }
+        for k in e.p_beg[b]..e.p_beg[b + 1] {
+            let p = e.p_blk[k];
+            var changed = false;
+            for x in 0..w {
+                let n = e.live_out[p * w + x] | live[x];
+                if n != e.live_out[p * w + x] {
+                    e.live_out[p * w + x] = n;
+                    changed = true;
+                }
+            }
+            if changed && !inq[p] {
+                queue[(head + count) % e.nb] = p;
+                count++;
+                inq[p] = true;
+            }
+        }
+        for x in 0..w {
+            e.live_in[b * w + x] = live[x];
+        }
+    }
+    for x in 0..w {
+        if e.live_in[x] != 0 {
+            abort("ion: a vreg is live into the entry block");
+        }
+    }
+}
+
+// regalloc2's spill_weight_from_constraint, in integers: 1000, four times
+// more per loop level (to ten), plus 2000 for a def, plus 2000 for a
+// register constraint or 1000 for Any.
+fn use_weight(c: ra::Cons, depth: i64, def: bool) -> i64 {
+    var hot = 1000;
+    for k in 0..std::min(depth, 10) {
+        hot = hot * 4;
+    }
+    let cb = match c {
+        Any => 1000,
+        Reg => 2000,
+        Fixed => 2000,
+        Reuse => 0,
+        Stack => 0,
+    };
+    let db = if def {
+        2000
+    } else {
+        0
+    };
+    return hot + cb + db;
+}
+
+// Uses as made (backwards), before they are grouped by LR.
+root struct Uses {
+    lr: i64[>..] = [],
+    pos: i64[>..] = [],
+    op: i64[>..] = [],
+    def: bool[>..] = [],
+    cons: ra::Cons[>..] = [],
+    preg: i64[>..] = [],
+    weight: i64[>..] = [],
+}
+
+// Makes [from, to) live for v: built backwards, so each new range ends at
+// or before v's first one, and joins it when they touch.
+fn add_range(e: Ion&, v: i64, from: i64, to: i64) -> i64 {
+    let h = e.v_head[v];
+    if h >= 0 && to >= e.lr_from[h] {
+        e.lr_from[h] = from;
+        return h;
+    }
+    let lr = new_lr(e, from, to, v);
+    e.lr_next[lr] = h;
+    e.v_head[v] = lr;
+    return lr;
+}
+
+fn add_use(e: Ion&, us: Uses&, lr: i64, pos: i64, j: i64, def: bool, c: ra::Cons, preg: i64) {
+    let wt = use_weight(c, e.depth[e.i_blk[inst(pos)]], def);
+    us.lr.push(lr);
+    us.pos.push(pos);
+    us.op.push(j);
+    us.def.push(def);
+    us.cons.push(c);
+    us.preg.push(preg);
+    us.weight.push(wt);
+    e.lr_weight[lr] += wt;
+}
+
+// The index (into s_blk) of the edge from p to b.
+fn edge_to(e: const Ion&, p: i64, b: i64) -> i64 {
+    for s in e.s_beg[p]..e.s_beg[p + 1] {
+        if e.s_blk[s] == b {
+            return s;
+        }
+    }
+    return -1;
+}
+
+fn build_ranges(f: const ra::Func&, t: const ra::Target&, e: Ion&) {
+    let nv = f.classes.len;
+    let w = e.w;
+    e.v_head.resize(nv, -1);
+    e.v_class.append(f.classes);
+    var cur: i64[>..] = [];
+    cur.resize(nv, -1);
+    var live: u64[>..] = [];
+    live.resize(w, 0);
+    var us = Uses {};
+    var b = e.nb;
+    while b > 0 {
+        b--;
+        let entry = before(e.b_first[b]);
+        let last = e.b_end[b] - 1;
+        for x in 0..w {
+            live[x] = e.live_out[b * w + x];
+        }
+        if is_branch_insn(f, e, last) {
+            for s in e.s_beg[b]..e.s_beg[b + 1] {
+                for a in arg_lo(f, e, s)..arg_hi(f, e, s) {
+                    e.bo_from.push(f.args[a]);
+                    e.bo_edge.push(s);
+                    e.bo_k.push(a - arg_lo(f, e, s));
+                    set_bit(live, 0, f.args[a], true);
+                }
+            }
+        }
+        for x in 0..w {
+            var m = live[x];
+            while m != 0 {
+                let v = x * 64 + std::ctz(m);
+                m = m & (m - 1);
+                cur[v] = add_range(e, v, entry, 2 * e.b_end[b]);
+            }
+        }
+        var i = e.b_end[b];
+        while i > e.b_first[b] {
+            i--;
+            let j0 = op_lo(f, e, i);
+            let j1 = op_hi(f, e, i);
+            insn_ranges(f, t, e, us, live, cur, i, j0, j1, entry);
+        }
+        for k in param_lo(f, e, b)..param_hi(f, e, b) {
+            let v = f.params[k];
+            if bit(live, 0, v) {
+                set_bit(live, 0, v, false);
+            } else {
+                add_range(e, v, entry, entry + 1);
+            }
+            for q in e.p_beg[b]..e.p_beg[b + 1] {
+                e.bi_vreg.push(v);
+                e.bi_edge.push(edge_to(e, e.p_blk[q], b));
+                e.bi_k.push(k - param_lo(f, e, b));
+            }
+        }
+    }
+    group_uses(e, us);
+}
+
+// Instruction i's clobbers, fixups and operands, backwards.
+fn insn_ranges(f: const ra::Func&, t: const ra::Target&, e: Ion&, us: Uses&, live: u64[>..]&, cur: i64[>..]&, i: i64, j0: i64, j1: i64, entry: i64) {
+    let o = e.i_orig[i];
+    if o >= 0 {
+        let ins = f.insns[o];
+        for k in ins.clob_start..ins.clob_start + ins.clob_count {
+            if e.clob_ok[k] {
+                reserve(e, f.clobbers[k], after(i), before(i + 1), -1);
+            }
+        }
+    }
+    var reused = -1;
+    for j in j0..j1 {
+        if e.o_cons[j] == ra::Cons.Reuse {
+            reused = f.ops[j0 + e.o_input[j]].vreg;
+            break;
+        }
+    }
+    var cons: ra::Cons[>..] = [];
+    var late_fixed: i64[>..] = [];
+    for j in j0..j1 {
+        cons.push(e.o_cons[j]);
+        if e.o_cons[j] == ra::Cons.Fixed && op_late(e, j) {
+            late_fixed.push(f.ops[j].preg);
+        }
+    }
+    // A fixed use of a value live past i, in a register i defines or
+    // clobbers: the use reads a copy made into the register (regalloc2 #53).
+    for j in j0..j1 {
+        let op = f.ops[j];
+        if e.o_def[j] || op.cons != ra::Cons.Fixed || !bit(live, 0, op.vreg) {
+            continue;
+        }
+        if contains(late_fixed, op.preg) || clobbers(f, e, o, op.preg) {
+            add_fixup(e, before(i), j, j, op.preg, op.vreg, PRIO_MULTI_INITIAL);
+            reserve(e, op.preg, before(i), before(i) + 1, -1);
+            cons[j - j0] = ra::Cons.Any;
+        }
+    }
+    for late in [true, false] {
+        for j in j0..j1 {
+            let v = f.ops[j].vreg;
+            let def = e.o_def[j];
+            let at_late = if def {
+                e.o_late[j]
+            } else {
+                reused >= 0 && reused != v
+            };
+            if at_late != late {
+                continue;
+            }
+            let pos = if at_late {
+                after(i)
+            } else {
+                before(i)
+            };
+            let c = cons[j - j0];
+            var lr = cur[v];
+            if def {
+                if !bit(live, 0, v) {
+                    lr = add_range(e, v, pos, before(i + 1));
+                    cur[v] = lr;
+                }
+                add_use(e, us, lr, pos, j, true, c, f.ops[j].preg);
+                if e.lr_from[lr] == entry {
+                    e.lr_from[lr] = pos;
+                }
+                e.lr_def[lr] = true;
+                set_bit(live, 0, v, false);
+                cur[v] = -1;
+            } else {
+                if !bit(live, 0, v) {
+                    lr = add_range(e, v, entry, pos + 1);
+                    cur[v] = lr;
+                }
+                add_use(e, us, lr, pos, j, false, c, f.ops[j].preg);
+                set_bit(live, 0, v, true);
+            }
+        }
+    }
+}
+
+// A copy at pos from operand from's location into register preg (-1: the
+// vreg's spill slot), which operand `to` then reads.
+fn add_fixup(e: Ion&, pos: i64, from: i64, to: i64, preg: i64, v: i64, prio: i64) {
+    e.mf_pos.push(pos);
+    e.mf_from.push(from);
+    e.mf_to.push(to);
+    e.mf_preg.push(preg);
+    e.mf_vreg.push(v);
+    e.mf_prio.push(prio);
+    e.mf_ss.push(-1);
+}
+
+fn contains(xs: const i64[:], x: i64) -> bool {
+    for y in xs {
+        if y == x {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn clobbers(f: const ra::Func&, e: const Ion&, o: i64, p: i64) -> bool {
+    if o < 0 {
+        return false;
+    }
+    let ins = f.insns[o];
+    for k in ins.clob_start..ins.clob_start + ins.clob_count {
+        if e.clob_ok[k] && f.clobbers[k] == p {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Lays the uses out by LR, each LR's in position order (they were made
+// backwards).
+fn group_uses(e: Ion&, us: const Uses&) {
+    let nlr = e.lr_from.len;
+    var at: i64[>..] = [];
+    at.resize(nlr + 1, 0);
+    for lr in us.lr {
+        at[lr + 1]++;
+    }
+    for lr in 0..nlr {
+        at[lr + 1] += at[lr];
+        e.lr_ubeg[lr] = at[lr];
+        e.lr_uend[lr] = at[lr + 1];
+    }
+    let n = us.lr.len;
+    e.u_pos.resize(n, 0);
+    e.u_op.resize(n, 0);
+    e.u_def.resize(n, false);
+    e.u_cons.resize(n, ra::Cons.Any);
+    e.u_preg.resize(n, -1);
+    e.u_weight.resize(n, 0);
+    // Backwards through the uses made, forwards through each LR's slice.
+    var k = n;
+    while k > 0 {
+        k--;
+        let lr = us.lr[k];
+        let x = at[lr];
+        at[lr]++;
+        e.u_pos[x] = us.pos[k];
+        e.u_op[x] = us.op[k];
+        e.u_def[x] = us.def[k];
+        e.u_cons[x] = us.cons[k];
+        e.u_preg[x] = us.preg[k];
+        e.u_weight[x] = us.weight[k];
+    }
+}
+
+// regalloc2's fixup_multi_fixed_vregs: at a point where one LR has uses
+// fixed to different registers, the first fixed register stays; the others
+// become Any uses, each with a copy from the first register-constrained
+// use's location and a reservation of its register.
+fn fixup_multi_fixed(e: Ion&) {
+    for lr in 0..e.lr_from.len {
+        var g = e.lr_ubeg[lr];
+        while g < e.lr_uend[lr] {
+            var h = g + 1;
+            while h < e.lr_uend[lr] && e.u_pos[h] == e.u_pos[g] {
+                h++;
+            }
+            if h - g >= 2 {
+                fixup_group(e, lr, g, h);
+            }
+            g = h;
+        }
+    }
+}
+
+fn fixup_group(e: Ion&, lr: i64, g: i64, h: i64) {
+    var nfixed = 0;
+    var nstack = 0;
+    var first_reg = -1;
+    var reg = false;
+    for u in g..h {
+        let c = e.u_cons[u];
+        if c == ra::Cons.Stack {
+            nstack++;
+            continue;
+        }
+        if c == ra::Cons.Fixed {
+            nfixed++;
+        }
+        reg = reg || c != ra::Cons.Any;
+        if first_reg < 0 {
+            first_reg = u;
+        }
+    }
+    if nfixed <= 1 && !(reg && nstack > 0) {
+        return;
+    }
+    var first_preg = -1;
+    for u in g..h {
+        if e.u_cons[u] == ra::Cons.Stack && reg {
+            // In the vreg's spill slot (preg -1), copied from the register.
+            add_fixup(e, before(inst(e.u_pos[u])), e.u_op[first_reg], e.u_op[u], -1, e.lr_vreg[lr], PRIO_MULTI_SECONDARY);
+            e.u_cons[u] = ra::Cons.Any;
+            continue;
+        }
+        if e.u_cons[u] != ra::Cons.Fixed {
+            continue;
+        }
+        let p = e.u_preg[u];
+        if first_preg < 0 {
+            first_preg = p;
+        }
+        if p == first_preg {
+            continue;
+        }
+        add_fixup(e, before(inst(e.u_pos[u])), e.u_op[first_reg], e.u_op[u], p, e.lr_vreg[lr], PRIO_MULTI_SECONDARY);
+        e.u_cons[u] = ra::Cons.Any;
+        reserve(e, p, before(inst(e.u_pos[u])), e.u_pos[u] + 1, -1);
+    }
+}

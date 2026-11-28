@@ -1,0 +1,152 @@
+// A port of regalloc2's backtracking allocator, "ion" (bytecodealliance/
+// regalloc2 a45e355a, src/ion and src/moves.rs; its design is regalloc2's
+// doc/DESIGN.md), allocating a ra::Func for a ra::Target into a ra::Out
+// (demand/be_ra.honk): ra::allocate_ion.
+//
+// The pipeline is regalloc2's: the adapted function (ion_cfg: edges that
+// need it get a block), liveness and live ranges (ion_live), bundles
+// merged across reuses and blockparams (ion_merge), the allocation loop
+// with eviction and splitting (ion_process, ion_split), second chances and
+// spill slots (ion_spill), move insertion (ion_moves) and sequencing with
+// redundant-move elimination (ion_resolve). What honkc's model lacks is
+// left out: register limits, fixed stack slots, cold blocks, debug labels.
+// What it adds is kept: each edit names the value it moves (ra::check
+// verifies them), and edits in an edge's block become the edge's.
+namespace ion;
+
+import std;
+import demand.be_ra;
+import .ion_data;
+import .ion_cfg;
+import .ion_live;
+import .ion_merge;
+import .ion_process;
+import .ion_spill;
+import .ion_moves;
+import .ion_resolve;
+
+fn allocate(f: const ra::Func&, t: const ra::Target&, o: ra::Out&) {
+    var err: u8[>..] = [];
+    ra::verify(f, t, err);
+    if err.len > 0 {
+        abort(f"ra: ill-formed input: {err}");
+    }
+    var e = Ion {};
+    e.no_share = f.returns_twice;
+    build_cfg(f, e);
+    reg_lists(t, e);
+    liveness(f, e);
+    build_ranges(f, t, e);
+    sort_blockparams(f, e);
+    fixup_multi_fixed(e);
+    merge_vreg_bundles(f, e);
+    queue_bundles(e);
+    process_bundles(f, t, e);
+    second_chance(e);
+    allocate_slots(e);
+    o.allocs.resize(f.ops.len, -1);
+    var mv = Moves {};
+    insert_moves(f, e, o, mv);
+    var ed = Edits {};
+    resolve(f, t, e, o, mv, ed);
+    output(f, t, e, o, ed);
+}
+
+// The edits onto f's points and edges; the parameters' entry locations,
+// the slot count, the callee-saved registers written and the tallies.
+fn output(f: const ra::Func&, t: const ra::Target&, e: const Ion&, o: ra::Out&, ed: const Edits&) {
+    var edge_eds: ra::Edit[>..] = [];
+    for k in 0..ed.key.len {
+        let pos = ed.key[k] >> 3;
+        let i = inst(pos);
+        let oi = e.i_orig[i];
+        let x = ra::Edit {
+            point: -1,
+            edge: -1,
+            from: ed.from[k],
+            to: ed.to[k],
+            cls: f.classes[ed.vreg[k]],
+            vreg: ed.vreg[k],
+            src: ed.src[k]
+        };
+        if oi >= 0 {
+            o.edits.push(x);
+            o.edits[o.edits.len - 1].point = 2 * oi + (pos & 1);
+        } else {
+            edge_eds.push(x);
+            edge_eds[edge_eds.len - 1].edge = e.b_edge[e.i_blk[i]];
+        }
+    }
+    // Grouped by edge, each edge's in order.
+    var idx: i64[>..] = [];
+    for k in 0..edge_eds.len {
+        idx.push(k);
+    }
+    sort(idx[..]) {
+        a, b => edge_eds[a].edge < edge_eds[b].edge || (edge_eds[a].edge == edge_eds[b].edge && a < b)
+    };
+    for k in idx {
+        o.edge_edits.push(edge_eds[k]);
+    }
+    var ab: i64[>..] = [];
+    ab.resize(f.blocks.len, -1);
+    for b in 0..e.nb {
+        if e.b_orig[b] >= 0 {
+            ab[e.b_orig[b]] = b;
+        }
+    }
+    for b in 0..f.blocks.len {
+        let blk = f.blocks[b];
+        let entry = before(e.b_first[ab[b]]);
+        for k in blk.param_start..blk.param_start + blk.param_count {
+            o.param_locs.push(entry_loc(e, f.params[k], entry));
+        }
+    }
+    o.slots = e.nslots;
+    var written: bool[>..] = [];
+    written.resize(t.pregs.len, false);
+    for j in 0..f.ops.len {
+        let r = o.allocs[j];
+        if f.ops[j].kind != ra::Kind.Use && r >= 0 && !ra::is_slot(r) {
+            written[r] = true;
+        }
+    }
+    for x in o.edits {
+        tally(o, written, x);
+    }
+    for x in o.edge_edits {
+        tally(o, written, x);
+    }
+    for r in 0..t.pregs.len {
+        if written[r] && t.pregs[r].callee_saved {
+            o.callee_saved.push(r);
+        }
+    }
+}
+
+// Where vreg v is at point x, or -1.
+fn entry_loc(e: const Ion&, v: i64, x: i64) -> i64 {
+    for k in e.vr_beg[v]..e.vr_beg[v + 1] {
+        let lr = e.vr_lr[k];
+        if e.lr_from[lr] <= x && x < e.lr_to[lr] {
+            return lr_alloc(e, lr);
+        }
+    }
+    return -1;
+}
+
+fn tally(o: ra::Out&, written: bool[>..]&, x: ra::Edit) {
+    if x.from == x.to {
+        return;
+    }
+    if ra::is_slot(x.to) {
+        o.stores++;
+        return;
+    }
+    written[x.to] = true;
+    if ra::is_slot(x.from) {
+        o.loads++;
+    } else {
+        o.moves++;
+    }
+}

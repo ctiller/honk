@@ -1,0 +1,383 @@
+// The backtracking allocator's state (ion.honk): a port of regalloc2's
+// "ion" allocator (bytecodealliance/regalloc2 a45e355a, src/ion), itself
+// derived from IonMonkey's BacktrackingAllocator. Every table is a column
+// indexed by an id: blocks and instructions of the adapted function
+// (ion_cfg.honk), live ranges (LRs), uses, vregs, bundles and spill sets.
+//
+// Program points are regalloc2's ProgPoint: 2i before instruction i (its
+// early point), 2i + 1 after it (its late point); a range is [from, to).
+// An LR is one stretch of a vreg's liveness with its uses, a slice of the
+// use pool; a bundle is a list of disjoint LRs (linked through lr_next in
+// order) that get one location; LRs split off a bundle share its spill set,
+// which owns one spill slot (when any part needs one) and the bundle that
+// collects the parts no register was found for.
+namespace ion;
+
+import std;
+import btree;
+import demand.be_ra;
+
+// What a bundle's uses require (regalloc2's Requirement, less Limit and
+// the fixed stack slots honkc has no use for).
+enum Req {
+    Any,
+    Reg,
+    Fixed,
+    Stack,
+}
+
+// A register's (or a spill slot's) reservation of [key's from, to): the LR
+// placed there, or -1 for a fixed reservation (a clobber).
+struct PEnt {
+    to: i64 = 0,
+    lr: i64 = -1,
+}
+
+// Move priorities at one program point (regalloc2's InsertMovePrio).
+let PRIO_IN_EDGE = 0;
+let PRIO_REGULAR = 1;
+let PRIO_MULTI_INITIAL = 2;
+let PRIO_MULTI_SECONDARY = 3;
+let PRIO_REUSE = 4;
+let PRIO_OUT_EDGE = 5;
+
+root struct Ion {
+    // --- the adapted function (ion_cfg.honk) ---
+    nb: i64 = 0,
+    ni: i64 = 0,
+    b_first: i64[>..] = [],   // per block: instructions [b_first, b_end)
+    b_end: i64[>..] = [],
+    b_orig: i64[>..] = [],   // per block: f's block, or -1 for an edge's
+    b_edge: i64[>..] = [],   // per block: the f edge it was split from, or -1
+    // Successors of b: s_blk[s_beg[b]..s_beg[b + 1]], each with the f edge
+    // whose arguments it passes (-1: none); predecessors p_blk likewise.
+    s_beg: i64[>..] = [],
+    s_blk: i64[>..] = [],
+    s_edge: i64[>..] = [],
+    p_beg: i64[>..] = [],
+    p_blk: i64[>..] = [],
+    depth: i64[>..] = [],   // per block: its approximate loop depth
+    post: i64[>..] = [],   // reachable blocks in postorder
+    i_orig: i64[>..] = [],   // per instruction: f's, or -1 for an edge block's jump
+    i_blk: i64[>..] = [],
+    o2a: i64[>..] = [],   // per f instruction: its index here
+    // Per f operand: its constraint here (a Move's def reuses its use, an
+    // Any def is a Reg def), the reused operand's index, and whether it is
+    // a def at the late point or a def at the early one.
+    o_cons: ra::Cons[>..] = [],
+    o_input: i64[>..] = [],
+    o_def: bool[>..] = [],
+    o_late: bool[>..] = [],
+    // Per f clobber: whether it stands (it is not also a fixed def's register).
+    clob_ok: bool[>..] = [],
+    // --- liveness ---
+    w: i64 = 0,   // words per vreg set
+    live_in: u64[>..] = [],
+    live_out: u64[>..] = [],
+    // --- live ranges, uses, vregs ---
+    lr_from: i64[>..] = [],
+    lr_to: i64[>..] = [],
+    lr_vreg: i64[>..] = [],
+    lr_bundle: i64[>..] = [],
+    lr_next: i64[>..] = [],   // the next LR of its bundle (of its vreg while building), or -1
+    lr_ubeg: i64[>..] = [],   // its uses: u_*[lr_ubeg..lr_uend], by position
+    lr_uend: i64[>..] = [],
+    lr_weight: i64[>..] = [],   // the sum of its uses' weights
+    lr_def: bool[>..] = [],   // StartsAtDef: the value begins at its start
+    lr_dead: bool[>..] = [],   // replaced by minimal splitting
+    u_pos: i64[>..] = [],
+    u_op: i64[>..] = [],   // the f operand
+    u_def: bool[>..] = [],
+    u_cons: ra::Cons[>..] = [],
+    u_preg: i64[>..] = [],
+    u_weight: i64[>..] = [],
+    v_head: i64[>..] = [],   // per vreg: its first LR as built, or -1 (unused)
+    v_class: ra::Class[>..] = [],
+    // After allocation, each vreg's live LRs by start: vr_lr[vr_beg[v]..vr_beg[v + 1]].
+    vr_beg: i64[>..] = [],
+    vr_lr: i64[>..] = [],
+    // Blockparam moves (regalloc2's BlockparamOut and BlockparamIn): an
+    // edge s (an index into s_blk) passes vreg bo_from as parameter k of
+    // its target; bi_* lists, per parameter, the edges into its block.
+    bo_from: i64[>..] = [],
+    bo_edge: i64[>..] = [],
+    bo_k: i64[>..] = [],
+    bi_vreg: i64[>..] = [],
+    bi_edge: i64[>..] = [],
+    bi_k: i64[>..] = [],
+    // Multi-fixed-register fixups: at mf_pos, copy the value from operand
+    // mf_from's location into register mf_preg, which operand mf_to gets;
+    // mf_preg -1 is the vreg's spill slot (a Stack use beside register ones).
+    mf_pos: i64[>..] = [],
+    mf_from: i64[>..] = [],
+    mf_to: i64[>..] = [],
+    mf_preg: i64[>..] = [],
+    mf_vreg: i64[>..] = [],
+    mf_prio: i64[>..] = [],
+    mf_ss: i64[>..] = [],   // for a copy into a spill slot: the spill set
+    // --- bundles and spill sets ---
+    bu_head: i64[>..] = [],
+    bu_tail: i64[>..] = [],
+    bu_alloc: i64[>..] = [],   // a register, or -1
+    bu_ss: i64[>..] = [],
+    bu_prio: i64[>..] = [],
+    bu_weight: i64[>..] = [],
+    bu_minimal: bool[>..] = [],
+    bu_fixed: bool[>..] = [],
+    bu_fixed_def: bool[>..] = [],
+    bu_stack: bool[>..] = [],
+    bu_mark: i64[>..] = [],   // conflict-set membership stamp
+    ss_slot: i64[>..] = [],
+    ss_hint: i64[>..] = [],
+    ss_class: ra::Class[>..] = [],
+    ss_spill: i64[>..] = [],   // its spill bundle, or -1
+    ss_required: bool[>..] = [],
+    ss_splits: i64[>..] = [],
+    ss_from: i64[>..] = [],   // the extent of its LRs
+    ss_to: i64[>..] = [],
+    // The allocation queue: a max-heap of prio << 40 | bundle << 8 | hint + 1
+    // in queue[..nq].
+    queue: i64[>..] = [],
+    nq: i64 = 0,
+    spilled: i64[>..] = [],   // bundles for the second-chance pass
+    // Register reservations, keyed by register << 32 | from.
+    pmap: btree_map<i64, PEnt> = btree_map<i64, PEnt> {},
+    // Spill slots: reservations keyed by slot << 32 | from.
+    smap: btree_map<i64, PEnt> = btree_map<i64, PEnt> {},
+    nslots: i64 = 0,
+    no_share: bool = false,
+    extra_int: i64[>..] = [],   // spare slots for parallel moves, by class
+    extra_float: i64[>..] = [],
+    // Register traversal: allocatable registers by class, preferred
+    // (caller-saved) first, and the candidates of the probe at hand.
+    regs_int: i64[>..] = [],
+    regs_float: i64[>..] = [],
+    pref_int: i64 = 0,   // how many of regs_int are preferred
+    pref_float: i64 = 0,
+    cand: i64[>..] = [],
+    ncand: i64 = 0,
+    // A requirement (ion_merge.honk): rq, with its register for Fixed; at a
+    // conflict, the point to split at and whether to trim around it.
+    rq: Req = Req.Any,
+    rq_preg: i64 = -1,
+    rq_at: i64 = 0,
+    rq_trim: bool = false,
+    // Scratch of process_bundle.
+    stamp: i64 = 0,
+    conflicts: i64[>..] = [],
+    nconf: i64 = 0,
+    evict_set: i64[>..] = [],
+    nevict: i64 = 0,
+    first_conflict: i64 = 0,
+    max_cost: i64 = 0,
+}
+
+// --- program points ----------------------------------------------------------
+
+fn before(i: i64) -> i64 {
+    return 2 * i;
+}
+
+fn after(i: i64) -> i64 {
+    return 2 * i + 1;
+}
+
+fn inst(p: i64) -> i64 {
+    return p >> 1;
+}
+
+fn is_late(p: i64) -> bool {
+    return (p & 1) != 0;
+}
+
+// --- live ranges -------------------------------------------------------------
+
+fn new_lr(e: Ion&, from: i64, to: i64, v: i64) -> i64 {
+    e.lr_from.push(from);
+    e.lr_to.push(to);
+    e.lr_vreg.push(v);
+    e.lr_bundle.push(-1);
+    e.lr_next.push(-1);
+    e.lr_ubeg.push(0);
+    e.lr_uend.push(0);
+    e.lr_weight.push(0);
+    e.lr_def.push(false);
+    e.lr_dead.push(false);
+    return e.lr_from.len - 1;
+}
+
+// Recomputes an LR's weight from its uses, and marks it StartsAtDef when its
+// first use is a def (never clearing the flag, as regalloc2).
+fn lr_props(e: Ion&, lr: i64) {
+    var w = 0;
+    for u in e.lr_ubeg[lr]..e.lr_uend[lr] {
+        w += e.u_weight[u];
+    }
+    e.lr_weight[lr] = w;
+    if e.lr_uend[lr] > e.lr_ubeg[lr] && e.u_def[e.lr_ubeg[lr]] {
+        e.lr_def[lr] = true;
+    }
+}
+
+// --- bundles and spill sets --------------------------------------------------
+
+fn new_bundle(e: Ion&) -> i64 {
+    e.bu_head.push(-1);
+    e.bu_tail.push(-1);
+    e.bu_alloc.push(-1);
+    e.bu_ss.push(-1);
+    e.bu_prio.push(0);
+    e.bu_weight.push(0);
+    e.bu_minimal.push(false);
+    e.bu_fixed.push(false);
+    e.bu_fixed_def.push(false);
+    e.bu_stack.push(false);
+    e.bu_mark.push(0);
+    return e.bu_head.len - 1;
+}
+
+fn new_spillset(e: Ion&, c: ra::Class, from: i64, to: i64) -> i64 {
+    e.ss_slot.push(-1);
+    e.ss_hint.push(-1);
+    e.ss_class.push(c);
+    e.ss_spill.push(-1);
+    e.ss_required.push(false);
+    e.ss_splits.push(0);
+    e.ss_from.push(from);
+    e.ss_to.push(to);
+    return e.ss_slot.len - 1;
+}
+
+// Appends lr to bundle b's list (the caller keeps it in order, or sorts it).
+fn bundle_push(e: Ion&, b: i64, lr: i64) {
+    e.lr_bundle[lr] = b;
+    e.lr_next[lr] = -1;
+    if e.bu_tail[b] < 0 {
+        e.bu_head[b] = lr;
+    } else {
+        e.lr_next[e.bu_tail[b]] = lr;
+    }
+    e.bu_tail[b] = lr;
+}
+
+fn bundle_empty(e: const Ion&, b: i64) -> bool {
+    return e.bu_head[b] < 0;
+}
+
+fn bundle_start(e: const Ion&, b: i64) -> i64 {
+    return e.lr_from[e.bu_head[b]];
+}
+
+fn bundle_end(e: const Ion&, b: i64) -> i64 {
+    return e.lr_to[e.bu_tail[b]];
+}
+
+// Re-links bundle b's LRs in order of their starts.
+fn bundle_sort(e: Ion&, b: i64) {
+    var lrs: i64[>..] = [];
+    var lr = e.bu_head[b];
+    while lr >= 0 {
+        lrs.push(lr);
+        lr = e.lr_next[lr];
+    }
+    sort(lrs[..]) {
+        x, y => e.lr_from[x] < e.lr_from[y]
+    };
+    e.bu_head[b] = -1;
+    e.bu_tail[b] = -1;
+    for x in lrs {
+        bundle_push(e, b, x);
+    }
+}
+
+// Sets a[n] to x, growing a by one when n is its length (a list a[..n]
+// reused without shrinking).
+fn put(a: i64[>..]&, n: i64, x: i64) {
+    if n < a.len {
+        a[n] = x;
+    } else {
+        a.push(x);
+    }
+}
+
+// The allocation of LR lr: its bundle's register, else its spill set's slot.
+fn lr_alloc(e: const Ion&, lr: i64) -> i64 {
+    let b = e.lr_bundle[lr];
+    if e.bu_alloc[b] >= 0 {
+        return e.bu_alloc[b];
+    }
+    let s = e.ss_slot[e.bu_ss[b]];
+    if s < 0 {
+        abort(f"ion: LR {lr} (v{e.lr_vreg[lr]}) has no location");
+    }
+    return ra::slot_loc(s);
+}
+
+// --- the allocation queue ----------------------------------------------------
+
+fn enqueue(e: Ion&, b: i64, hint: i64) {
+    var k = e.nq;
+    put(e.queue, k, 0);
+    e.nq++;
+    let x = (e.bu_prio[b] << 40) | (b << 8) | (hint + 1);
+    while k > 0 && e.queue[(k - 1) / 2] < x {
+        e.queue[k] = e.queue[(k - 1) / 2];
+        k = (k - 1) / 2;
+    }
+    e.queue[k] = x;
+}
+
+// Removes and returns the largest entry of the queue (not empty).
+fn dequeue(e: Ion&) -> i64 {
+    let top = e.queue[0];
+    e.nq--;
+    let x = e.queue[e.nq];
+    let n = e.nq;
+    var k = 0;
+    while 2 * k + 1 < n {
+        var c = 2 * k + 1;
+        if c + 1 < n && e.queue[c + 1] > e.queue[c] {
+            c++;
+        }
+        if e.queue[c] <= x {
+            break;
+        }
+        e.queue[k] = e.queue[c];
+        k = c;
+    }
+    if n > 0 {
+        e.queue[k] = x;
+    }
+    return top;
+}
+
+// --- register reservations ---------------------------------------------------
+
+fn pkey(p: i64, from: i64) -> i64 {
+    return (p << 32) | from;
+}
+
+// Reserves [from, to) of register p for lr (-1: a fixed reservation).
+fn reserve(e: Ion&, p: i64, from: i64, to: i64, lr: i64) {
+    insert(e.pmap, pkey(p, from), PEnt { to: to, lr: lr });
+}
+
+// The first reservation of p that ends after point x (and so may hold it),
+// as a cursor; invalid when there is none.
+fn pfirst(e: Ion&, p: i64, x: i64) -> btree_cursor {
+    var c = lower_bound(e.pmap, pkey(p, x));
+    let b = prev(e.pmap, c);
+    if valid(b) && key(e.pmap, b) >> 32 == p && val(e.pmap, b).to > x {
+        return b;
+    }
+    if valid(c) && key(e.pmap, c) >> 32 != p {
+        return btree_cursor {};
+    }
+    return c;
+}
+
+// Whether any reservation of p overlaps [from, to).
+fn preg_busy(e: Ion&, p: i64, from: i64, to: i64) -> bool {
+    let c = pfirst(e, p, from);
+    return valid(c) && (key(e.pmap, c) & 4294967295) < to;
+}

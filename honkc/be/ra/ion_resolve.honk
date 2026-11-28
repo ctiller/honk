@@ -1,0 +1,436 @@
+// Sequencing the moves (regalloc2 src/ion/moves.rs resolve_inserted_moves,
+// src/moves.rs, src/ion/redundant_moves.rs): the moves at one point and
+// priority form a parallel move per class, sequenced so that no move
+// overwrites a location a later one reads; a cycle is broken through a
+// scratch location and a slot-to-slot move goes through the class's
+// scratch register. Within a block, a move whose destination already
+// holds a copy of its source is dropped (redundant-move elimination).
+//
+// honkc gives each class a scratch register free between instructions, so
+// a cycle takes it unless the parallel move also has slot-to-slot moves,
+// which need it: then the cycle takes a register free at the point, or a
+// spare slot. regalloc2's borrowing of a live register is never needed.
+namespace ion;
+
+import std;
+import btree;
+import demand.be_ra;
+import .ion_data;
+import .ion_cfg;
+import .ion_moves;
+
+let NONE_LOC = -2;   // the scratch, before it is chosen
+
+// A sequenced move: to takes vreg from `from`, which holds src.
+root struct Seq {
+    n: i64 = 0,   // the moves are the first n of each column
+    from: i64[>..] = [],
+    to: i64[>..] = [],
+    vreg: i64[>..] = [],
+    src: i64[>..] = [],
+}
+
+fn seq_push(s: Seq&, from: i64, to: i64, vreg: i64, src: i64) {
+    put(s.from, s.n, from);
+    put(s.to, s.n, to);
+    put(s.vreg, s.n, vreg);
+    put(s.src, s.n, src);
+    s.n++;
+}
+
+// The redundant-move eliminator's state per location (registers, then
+// slots): which location it is a copy of and the value it holds, or
+// none; and the copies made from it. Valid where stamp == gen.
+root struct Rme {
+    gen: i64 = 1,
+    stamp: i64[>..] = [],
+    copy_of: i64[>..] = [],   // a location, or -1 for an original value
+    val: i64[>..] = [],
+    // Copies made from each location, as linked lists.
+    rstamp: i64[>..] = [],
+    rhead: i64[>..] = [],
+    rto: i64[>..] = [],
+    rnext: i64[>..] = [],
+    nr: i64 = 0,
+}
+
+fn lidx(np: i64, loc: i64) -> i64 {
+    return if ra::is_slot(loc) {
+        np + ra::slot_of(loc)
+    } else {
+        loc
+    };
+}
+
+fn rme_grow(r: Rme&, n: i64) {
+    if r.stamp.len < n {
+        r.stamp.resize(n, 0);
+        r.copy_of.resize(n, -1);
+        r.val.resize(n, -1);
+        r.rstamp.resize(n, 0);
+        r.rhead.resize(n, -1);
+    }
+}
+
+fn rme_clear(r: Rme&) {
+    r.gen++;
+    r.nr = 0;
+}
+
+fn rme_clear_loc(r: Rme&, np: i64, loc: i64) {
+    let l = lidx(np, loc);
+    rme_grow(r, l + 1);
+    if r.rstamp[l] == r.gen {
+        var k = r.rhead[l];
+        while k >= 0 {
+            r.stamp[lidx(np, r.rto[k])] = 0;
+            k = r.rnext[k];
+        }
+        r.rhead[l] = -1;
+    }
+    r.stamp[l] = 0;
+}
+
+// Processes a move from -> to giving vreg: whether it is redundant (to
+// already holds a copy of from's value, vreg).
+fn rme_move(r: Rme&, np: i64, from: i64, to: i64, vreg: i64) -> bool {
+    let a = lidx(np, from);
+    let b = lidx(np, to);
+    rme_grow(r, std::max(a, b) + 1);
+    if from == to {
+        rme_clear_loc(r, np, to);
+        r.stamp[b] = r.gen;
+        r.copy_of[b] = -1;
+        r.val[b] = vreg;
+        return true;
+    }
+    let fa = r.stamp[a] == r.gen;
+    let fb = r.stamp[b] == r.gen;
+    let elide = ((fb && r.copy_of[b] == from) || (fa && r.copy_of[a] == to)) && fb && r.val[b] == vreg;
+    if !elide {
+        rme_clear_loc(r, np, to);
+    }
+    if !ra::is_slot(from) || !ra::is_slot(to) {
+        r.stamp[b] = r.gen;
+        r.copy_of[b] = from;
+        r.val[b] = vreg;
+        if r.rstamp[a] != r.gen {
+            r.rstamp[a] = r.gen;
+            r.rhead[a] = -1;
+        }
+        put(r.rto, r.nr, to);
+        put(r.rnext, r.nr, r.rhead[a]);
+        r.rhead[a] = r.nr;
+        r.nr++;
+    }
+    return elide;
+}
+
+// --- parallel moves ------------------------------------------------------------
+
+// Sequences the parallel move pm (regalloc2's ParallelMoves::resolve) into
+// out, a cycle broken through NONE_LOC; whether one was.
+fn sequence(pm: Seq&, out: Seq&) -> bool {
+    let n0 = pm.n;
+    var idx: i64[>..] = [];
+    for k in 0..n0 {
+        idx.push(k);
+    }
+    sort(idx[..]) {
+        a, b => pm.to[a] < pm.to[b] || (pm.to[a] == pm.to[b] && pm.from[a] < pm.from[b])
+    };
+    // In destination order, without duplicates or moves in place.
+    var m = Seq {};
+    for k in idx {
+        let n = m.n;
+        let dup = n > 0 && m.from[n - 1] == pm.from[k] && m.to[n - 1] == pm.to[k] && m.vreg[n - 1] == pm.vreg[k];
+        if !dup && pm.from[k] != pm.to[k] {
+            seq_push(m, pm.from[k], pm.to[k], pm.vreg[k], pm.src[k]);
+        }
+    }
+    let n = m.n;
+    var before_: i64[>..] = [];
+    var overlap = false;
+    for k in 0..n {
+        let w = find_dest(m, m.from[k]);
+        before_.push(w);
+        overlap = overlap || w >= 0;
+    }
+    if !overlap {
+        for k in 0..n {
+            seq_push(out, m.from[k], m.to[k], m.vreg[k], m.src[k]);
+        }
+        return false;
+    }
+    // Depth-first through "must come before", emitted in reverse.
+    var ret = Seq {};
+    var state: i64[>..] = [];   // 0 to do, 1 pending, 2 done
+    state.resize(n, 0);
+    var stack: i64[>..] = [];
+    var cyc = false;
+    for start in 0..n {
+        if state[start] != 0 {
+            continue;
+        }
+        stack.push(start);
+        state[start] = 1;
+        while stack.len > 0 {
+            let top = stack[stack.len - 1];
+            let nx = before_[top];
+            if nx < 0 || state[nx] == 2 {
+                while stack.len > 0 {
+                    let k = stack.pop();
+                    seq_push(ret, m.from[k], m.to[k], m.vreg[k], m.src[k]);
+                    state[k] = 2;
+                }
+            } else if state[nx] == 0 {
+                stack.push(nx);
+                state[nx] = 1;
+            } else {
+                // A cycle: top's source is saved first and moved last.
+                state[top] = 2;
+                stack.pop();
+                cyc = true;
+                seq_push(ret, NONE_LOC, m.to[top], m.vreg[top], m.src[top]);
+                while stack.len > 0 {
+                    let k = stack.pop();
+                    state[k] = 2;
+                    seq_push(ret, m.from[k], m.to[k], m.vreg[k], m.src[k]);
+                    if k == nx {
+                        break;
+                    }
+                }
+                seq_push(ret, m.from[top], NONE_LOC, m.src[top], m.src[top]);
+            }
+        }
+    }
+    var k = ret.n;
+    while k > 0 {
+        k--;
+        seq_push(out, ret.from[k], ret.to[k], ret.vreg[k], ret.src[k]);
+    }
+    return cyc;
+}
+
+// The move writing location x (m is in destination order), or -1.
+fn find_dest(m: const Seq&, x: i64) -> i64 {
+    var lo = 0;
+    var hi = m.n;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if m.to[mid] < x {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return if lo < m.n && m.to[lo] == x {
+        lo
+    } else {
+        -1
+    };
+}
+
+fn s2s(from: i64, to: i64) -> bool {
+    return ra::is_slot(from) && ra::is_slot(to);
+}
+
+// A register of class c free at point pos and not touched by the moves.
+fn free_reg(e: Ion&, c: ra::Class, pos: i64, mvs: const Seq&) -> i64 {
+    let int = c == ra::Class.Int;
+    let n = if int {
+        e.regs_int.len
+    } else {
+        e.regs_float.len
+    };
+    for k in 0..n {
+        let p = if int {
+            e.regs_int[k]
+        } else {
+            e.regs_float[k]
+        };
+        var used = false;
+        for x in 0..mvs.n {
+            used = used || mvs.from[x] == p || mvs.to[x] == p;
+        }
+        if !used && !preg_busy(e, p, pos, pos + 1) {
+            return p;
+        }
+    }
+    return -1;
+}
+
+// The k-th spare slot of class c, made on first use.
+fn extra_slot(e: Ion&, c: ra::Class, k: i64) -> i64 {
+    if c == ra::Class.Int {
+        while e.extra_int.len <= k {
+            e.extra_int.push(new_slot(e));
+        }
+        return ra::slot_loc(e.extra_int[k]);
+    }
+    while e.extra_float.len <= k {
+        e.extra_float.push(new_slot(e));
+    }
+    return ra::slot_loc(e.extra_float[k]);
+}
+
+// --- the driver ----------------------------------------------------------------
+
+// The edits made, in order: at point key >> 3 (adapted instructions).
+root struct Edits {
+    key: i64[>..] = [],
+    from: i64[>..] = [],
+    to: i64[>..] = [],
+    vreg: i64[>..] = [],
+    src: i64[>..] = [],
+}
+
+fn resolve(f: const ra::Func&, t: const ra::Target&, e: Ion&, o: const ra::Out&, mv: const Moves&, ed: Edits&) {
+    let n = mv.key.len;
+    var order: i64[>..] = [];
+    for k in 0..n {
+        order.push(k);
+    }
+    sort(order[..]) {
+        a, b => mv.key[a] < mv.key[b] || (mv.key[a] == mv.key[b] && a < b)
+    };
+    let np = t.pregs.len;
+    var r = Rme {};
+    var last = 0;
+    var x = 0;
+    var pm = Seq {};
+    var sq = Seq {};
+    while x < n {
+        let key = mv.key[order[x]];
+        var y = x;
+        while y < n && mv.key[order[y]] == key {
+            y++;
+        }
+        let pos = key >> 3;
+        side_effects(f, t, e, o, r, last, pos);
+        last = pos;
+        for c in [ra::Class.Int, ra::Class.Float] {
+            seq_clear(pm);
+            for k in x..y {
+                let m = order[k];
+                if f.classes[mv.vreg[m]] == c && mv.from[m] != mv.to[m] {
+                    seq_push(pm, mv.from[m], mv.to[m], mv.vreg[m], mv.src[m]);
+                }
+            }
+            if pm.n > 0 {
+                seq_clear(sq);
+                sequence_with_scratch(t, e, c, pos, pm, sq);
+                for k in 0..sq.n {
+                    if !rme_move(r, np, sq.from[k], sq.to[k], sq.vreg[k]) {
+                        add_edit(ed, key, sq.from[k], sq.to[k], sq.vreg[k], sq.src[k]);
+                    }
+                }
+            }
+            // Renames in place come last: the moves read their old values.
+            for k in x..y {
+                let m = order[k];
+                if f.classes[mv.vreg[m]] == c && mv.from[m] == mv.to[m] {
+                    rme_move(r, np, mv.from[m], mv.to[m], mv.vreg[m]);
+                    add_edit(ed, key, mv.from[m], mv.to[m], mv.vreg[m], mv.src[m]);
+                }
+            }
+        }
+        x = y;
+    }
+}
+
+fn seq_clear(s: Seq&) {
+    s.n = 0;
+}
+
+fn add_edit(ed: Edits&, key: i64, from: i64, to: i64, vreg: i64, src: i64) {
+    ed.key.push(key);
+    ed.from.push(from);
+    ed.to.push(to);
+    ed.vreg.push(vreg);
+    ed.src.push(src);
+}
+
+// Sequences pm (moves of class c at pos) into sq, scratch locations chosen.
+fn sequence_with_scratch(t: const ra::Target&, e: Ion&, c: ra::Class, pos: i64, pm: Seq&, sq: Seq&) {
+    let cyc = sequence(pm, sq);
+    let sc = if c == ra::Class.Int {
+        t.scratch_int
+    } else {
+        t.scratch_float
+    };
+    var mem = false;
+    for k in 0..sq.n {
+        mem = mem || (sq.from[k] != NONE_LOC && sq.to[k] != NONE_LOC && s2s(sq.from[k], sq.to[k]));
+    }
+    if cyc {
+        var tmp = sc;
+        if mem {
+            tmp = free_reg(e, c, pos, sq);
+            if tmp < 0 {
+                tmp = extra_slot(e, c, 0);
+            }
+        }
+        for k in 0..sq.n {
+            if sq.from[k] == NONE_LOC {
+                sq.from[k] = tmp;
+            }
+            if sq.to[k] == NONE_LOC {
+                sq.to[k] = tmp;
+            }
+        }
+        mem = mem || ra::is_slot(tmp);
+    }
+    if !mem {
+        return;
+    }
+    // Slot to slot through the scratch register.
+    var out = Seq {};
+    for k in 0..sq.n {
+        if s2s(sq.from[k], sq.to[k]) {
+            seq_push(out, sq.from[k], sc, sq.src[k], sq.src[k]);
+            seq_push(out, sc, sq.to[k], sq.vreg[k], sq.src[k]);
+        } else {
+            seq_push(out, sq.from[k], sq.to[k], sq.vreg[k], sq.src[k]);
+        }
+    }
+    seq_clear(sq);
+    for k in 0..out.n {
+        seq_push(sq, out.from[k], out.to[k], out.vreg[k], out.src[k]);
+    }
+}
+
+// What instructions between points last and pos do to the eliminator's
+// knowledge: a block boundary forgets everything; defs, clobbers and the
+// scratch registers (free for any instruction) forget their locations.
+fn side_effects(f: const ra::Func&, t: const ra::Target&, e: const Ion&, o: const ra::Out&, r: Rme&, last: i64, pos: i64) {
+    let np = t.pregs.len;
+    if e.i_blk[inst(last)] != e.i_blk[inst(pos)] {
+        rme_clear(r);
+        return;
+    }
+    let lo = inst(last + 1);
+    let hi = inst(pos + 1);
+    for i in lo..hi {
+        for j in op_lo(f, e, i)..op_hi(f, e, i) {
+            if e.o_def[j] {
+                rme_clear_loc(r, np, o.allocs[j]);
+            }
+        }
+        let oi = e.i_orig[i];
+        if oi >= 0 {
+            let ins = f.insns[oi];
+            for k in ins.clob_start..ins.clob_start + ins.clob_count {
+                if e.clob_ok[k] {
+                    rme_clear_loc(r, np, f.clobbers[k]);
+                }
+            }
+        }
+        if t.scratch_int >= 0 {
+            rme_clear_loc(r, np, t.scratch_int);
+        }
+        if t.scratch_float >= 0 {
+            rme_clear_loc(r, np, t.scratch_float);
+        }
+    }
+}
