@@ -199,7 +199,11 @@ thread's stack cannot be unmapped at a known point).
 
 **Step 2b: the guard fault invokes Check::stack.** Craig (2026-11-28,
 findings: check-stack-omission): catching the overflow signal is enough for
-check invocation, in constrained, detectable circumstances. The circumstance:
+check invocation, in constrained, detectable circumstances; and "if the check
+can be invoked via a guard page being hit then that may be the
+implementation". The probe is therefore the check's implementation, not an
+omission, so the spec's omission rules (09.3 vs 03.3, 07.8) do not gate it.
+The circumstance:
 
 - **Layout.** A runtime-made native stack is, from the top: the budget n, then
   the headroom H (at least today's 128 KiB, for runtime and library code; glibc

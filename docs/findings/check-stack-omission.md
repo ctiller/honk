@@ -23,3 +23,8 @@ guard fault (and to which handler), or only at a cycle call.
 **Craig, 2026-11-28:** "I think honk catching the stack overflow signal
 should be enough for check invocation, at least in some constrained
 detectable circumstances."
+
+**Craig, 2026-11-28:** "If the check can be invoked via a guard page being
+hit then that may be the implementation." So a guard fault that raises
+Check::stack at the call boundary is the check, not an omission of it; the
+09.3 / 03.3 / 07.8 omission wording is untouched by that design.
