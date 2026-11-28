@@ -19,3 +19,7 @@
 
 Questions: which omission rule holds; and may Check::stack be raised at a
 guard fault (and to which handler), or only at a cycle call.
+
+**Craig, 2026-11-28:** "I think honk catching the stack overflow signal
+should be enough for check invocation, at least in some constrained
+detectable circumstances."
