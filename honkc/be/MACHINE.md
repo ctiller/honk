@@ -523,6 +523,24 @@ caller-saved set less the registers left. (A guessed mask widened to a
 fixpoint was tried first: every member's own temporaries land in caller-
 saved registers, so it converged to SysV's set and changed nothing.)
 
+**Argument homes.** A pass-through argument whose SysV register some
+member writes (interp's eval computes `% 1000003` with imul, which writes
+rdx) would be saved and moved at every call. When every member is only
+called directly (not named `gs_`, never a `sym_addr`; `called_only`), such
+arguments arrive in callee-saved registers instead (`home_args`): arguments
+are grouped by the value they carry around the component (a call passing
+the caller's own argument joins the two), a group some call passes
+anything else as, or holding two arguments of one member, stays, and each
+other group gets one of r12, r13, r14, r15, rbx. `rehome` rewrites the
+Fixed registers of the members' args instructions and of every direct call
+and tail call into them after isel; the component is then settled again.
+Members never write a home (the value is the same throughout), so it is
+neither saved nor moved; a caller outside the component puts the argument
+there. Homes for arguments that stay put anyway made callers worse
+(bintrees +3.8%), so only groups whose SysV registers are not preserved
+move. icount per op: calc -14.4%, interp -9.2%, sexp -3.5%, tree -1.0%,
+bintrees unchanged.
+
 **What saving needs (ra).** `ra::dead_end`: a cold block ending in a Ret
 (a trap) never returns, so callee-saved registers written there or on edges
 into it are not saved (gs_ovf's arguments no longer force pushes of rdi,
@@ -549,12 +567,15 @@ callee) instead was worse: calc +1.9%.
    subtree (outside dead ends) calls only such functions, has no vector
    code and no 16-aligned stack slot needs no 16-byte frame; dead-end calls
    into the C runtime (gs_ovf, gs_stack_check_fail) realign rsp first.
-   bintrees' make pays `sub/add $8,%rsp` per call for it. The `/ {Foreign}`
-   row, lowered to a function-level fact at L1 to L2, says where external
-   calls are reachable; it is cross-checked against the call-graph summary.
-2. *Per-callee argument and result registers*, from where the callee's own
-   allocation wants them (the entry shuffles), for functions not exported,
-   not address-taken and not returns_twice.
+   Built and measured (bintrees -2.7%, calc -1.5%, interp -0.6%), held for
+   docs/findings/stack-budget-test-frame-size.md: a test expects 1000
+   activations not to fit 4 KiB. The `/ {Foreign}` row, lowered to a
+   function-level fact at L1 to L2, would say where external calls are
+   reachable, cross-checked against the call-graph summary.
+2. *Per-callee argument and result registers* beyond recursive
+   components' pass-through arguments: from where a callee's own
+   allocation wants them (the entry shuffles), and results in more than
+   rax and rdx.
 3. *Data-stack tops in registers across calls*: the top is passed in a
    register and the updated top returned in one, instead of being published
    to memory before the call and reloaded after (bintrees make/check, sexp,

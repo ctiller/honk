@@ -74,6 +74,8 @@ fn compile_module(o: obj::Obj&, prefix: const u8[:], how: Alloc, m: Module&) / {
     mk.r1.resize(nf, 0);
     mk.entry.resize(nf, 0);
     mk.xs.resize(nf, 0);
+    mk.amap.resize(16 * nf, -1);
+    called_only(mk.direct);
     var k = 0;
     while k < order.len {
         var e = k + 1;
@@ -108,6 +110,8 @@ root struct Made {
     entry: i64[>..] = [],
     masks: i64[>..] = [],
     xs: i64[>..] = [],
+    amap: i64[>..] = [],   // per function, 16 entries: the register its argument for SysV's register r arrives in, or -1 (home_args)
+    direct: bool[>..] = [],   // per function: only called directly (called_only)
 }
 
 // One strongly connected component of the call graph (fs), its callees
@@ -126,39 +130,11 @@ fn compile_comp(fs: const i64[:], t: const ra::Target&, s: const Syms&, how: All
         }
     }
     if rec {
-        // A preserved register a member writes costs a push and a pop on
-        // every call: those are dropped and the members allocated again.
-        var x = preserved_args(fs, mk.masks);
-        var tries = 0;
-        while x != 0 {
-            for f in fs {
-                mk.masks[f] = sysv_clobber_mask() & (-1 ^ x);
-                mk.xs[f] = x;
-            }
-            if tries == 4 {
-                break;
-            }
-            var wrote: i64 = 0;
-            for f in fs {
-                var tf = ra::Target {};
-                preserving(t, x, tf);
-                var vc = VCode {};
-                var rf = ra::Func {};
-                var out = ra::Out {};
-                select(f, tf, how, mk.masks, vc, excl rf, out);
-                for r in out.callee_saved {
-                    wrote = wrote | (1 << r);
-                }
-            }
-            if wrote & x == 0 {
-                break;
-            }
-            x = x & (-1 ^ wrote);
-            tries++;
-        }
-        for f in fs {
-            mk.masks[f] = sysv_clobber_mask() & (-1 ^ x);
-            mk.xs[f] = x;
+        // Pass-through arguments stay where they arrive when the members
+        // leave those registers alone; the others get callee-saved homes.
+        let x = settle(fs, t, how, mk);
+        if home_args(fs, mk.direct, x, mk.amap) {
+            settle(fs, t, how, mk);
         }
     }
     for f in fs {
@@ -166,11 +142,52 @@ fn compile_comp(fs: const i64[:], t: const ra::Target&, s: const Syms&, how: All
     }
 }
 
+// The argument registers a recursive component's members preserve
+// (preserved_args), less those a member writes: a preserved register
+// written costs a push and a pop on every call, so it is dropped and the
+// members allocated again, at most four times. Sets the members' masks.
+fn settle(fs: const i64[:], t: const ra::Target&, how: Alloc, mk: Made&) -> i64 / { ir::Ir } {
+    var x = preserved_args(fs, mk.masks);
+    var tries = 0;
+    while x != 0 {
+        for f in fs {
+            mk.masks[f] = sysv_clobber_mask() & (-1 ^ x);
+            mk.xs[f] = x;
+        }
+        if tries == 4 {
+            break;
+        }
+        var wrote: i64 = 0;
+        for f in fs {
+            var tf = ra::Target {};
+            preserving(t, x, tf);
+            var vc = VCode {};
+            var rf = ra::Func {};
+            var out = ra::Out {};
+            select(f, tf, how, mk.masks, mk.amap, vc, excl rf, out);
+            for r in out.callee_saved {
+                wrote = wrote | (1 << r);
+            }
+        }
+        if wrote & x == 0 {
+            break;
+        }
+        x = x & (-1 ^ wrote);
+        tries++;
+    }
+    for f in fs {
+        mk.masks[f] = sysv_clobber_mask() & (-1 ^ x);
+        mk.xs[f] = x;
+    }
+    return x;
+}
+
 // Selects and allocates f, its direct calls clobbering their callees'
-// masks where known.
-fn select(f: i64, t: const ra::Target&, how: Alloc, masks: const i64[:], vc: VCode&, rf: excl ra::Func&, out: ra::Out&) / { ir::Ir } {
+// masks where known, its arguments and its calls' where amap puts them.
+fn select(f: i64, t: const ra::Target&, how: Alloc, masks: const i64[:], amap: const i64[:], vc: VCode&, rf: excl ra::Func&, out: ra::Out&) / { ir::Ir } {
     lower(f, vc, rf);
     narrow_clobbers(vc, excl rf, masks);
+    rehome(vc, rf, f, amap);
     match how {
         Ra => ra::allocate(rf, t, out),
         Spill => alloc_spill(rf, t, out),
@@ -184,7 +201,7 @@ fn compile_func(f: i64, t: const ra::Target&, s: const Syms&, how: Alloc, m: Mod
     var vc = VCode {};
     var rf = ra::Func {};
     var out = ra::Out {};
-    select(f, tf, how, mk.masks, vc, excl rf, out);
+    select(f, tf, how, mk.masks, mk.amap, vc, excl rf, out);
     if how != Alloc.Spill {
         var err: u8[>..] = [];
         ra::check(rf, tf, out, err);

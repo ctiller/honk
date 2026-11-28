@@ -218,3 +218,201 @@ fn preserving(t: const ra::Target&, x: i64, out: ra::Target&) {
         }
     }
 }
+
+// The callee-saved registers recursive components' arguments arrive in
+// (home_args), in the order they are given out.
+let ARG_HOMES: i64[5] = [12, 13, 14, 15, 3];
+
+// Which functions are only called directly by the module's own code: not
+// a runtime entry (gs_main, gs_ir_regions, gs_stk...: named gs_) and
+// never taken as an address (sym_addr).
+fn called_only(direct: bool[>..]&) / { ir::Ir } {
+    let nf = ir::Ir::funcs().len;
+    direct.resize(nf, false);
+    for f in 0..nf {
+        let name = ir::name_of(ir::Ir::funcs()[f].name);
+        direct[f] = ir::Ir::funcs()[f].has_body && !(name.len >= 3 && name[0..3] == "gs_");
+    }
+    for x in ir::Ir::insts() {
+        if x.op == ir::Op.FuncAddr && x.ref >= 0 {
+            direct[x.ref] = false;
+        }
+    }
+}
+
+// A recursive component's (fs) arguments that its calls pass on unchanged
+// arrive in callee-saved registers instead of SysV's (amap, 16 entries per
+// function: by SysV register, the one used instead), when every member is
+// only called directly. Arguments are joined when a call within the
+// component passes the caller's own incoming argument as one; a group that
+// some call within the component passes anything else as, that holds two
+// arguments of one member, or whose registers the members all preserve
+// already (kept), keeps SysV's registers. Each group left gets
+// a register of ARG_HOMES while they last. A member never writes it (the
+// value is the same throughout the component), so it neither saves it nor
+// moves the argument at a call; callers outside the component put it there.
+fn home_args(fs: const i64[:], direct: const bool[:], kept: i64, amap: i64[>..]&) -> bool / { ir::Ir } {
+    for f in fs {
+        if !direct[f] {
+            return false;
+        }
+    }
+    let n = 64 * fs.len;
+    var up: i64[>..] = [];
+    var bad: bool[>..] = [];
+    for k in 0..n {
+        up.push(k);
+        bad.push(false);
+    }
+    for m in 0..fs.len {
+        let fr = ir::Ir::funcs()[fs[m]];
+        let entry = ir::Ir::blocks()[ir::at(fr.layout, 0)].params;
+        let own = ir::Ir::sigs()[fr.sig];
+        var own_locs: i64[>..] = [];
+        arg_locs(own.params, own.results.n > 2, own_locs);
+        for k in 0..fr.layout.n {
+            var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+            while i >= 0 {
+                let x = ir::Ir::insts()[i];
+                let g = if (x.op == ir::Op.Call || x.op == ir::Op.ReturnCall) && member(fs, x.ref) {
+                    index_of(fs, x.ref)
+                } else {
+                    -1
+                };
+                if g >= 0 {
+                    let s = ir::Ir::sigs()[ir::Ir::funcs()[fs[g]].sig];
+                    var locs: i64[>..] = [];
+                    arg_locs(s.params, s.results.n > 2, locs);
+                    for a in 0..s.params.n {
+                        if a >= 64 || locs[a] < 0 || locs[a] >= 16 {
+                            continue;
+                        }
+                        var j = -1;
+                        for p in 0..own_locs.len {
+                            if p < 64 && own_locs[p] >= 0 && own_locs[p] < 16 && ir::at(entry, p) == ir::arg(i, a) {
+                                j = p;
+                            }
+                        }
+                        if j < 0 {
+                            bad[64 * g + a] = true;
+                        } else {
+                            join(up, 64 * g + a, 64 * m + j);
+                        }
+                    }
+                }
+                i = x.next;
+            }
+        }
+    }
+    // A group is bad if a node in it is, or it holds two arguments of one member.
+    var rbad: bool[>..] = [];
+    var seen: i64[>..] = [];
+    rbad.resize(n, false);
+    seen.resize(n, -1);
+    for k in 0..n {
+        let r = find(up, k);
+        if bad[k] {
+            rbad[r] = true;
+        }
+    }
+    for m in 0..fs.len {
+        for a in 0..64 {
+            let r = find(up, 64 * m + a);
+            if seen[r] == m {
+                rbad[r] = true;
+            }
+            seen[r] = m;
+        }
+    }
+    // A group whose SysV registers the members all preserve (kept) stays.
+    var moves: bool[>..] = [];
+    moves.resize(n, false);
+    for m in 0..fs.len {
+        let s = ir::Ir::sigs()[ir::Ir::funcs()[fs[m]].sig];
+        var locs: i64[>..] = [];
+        arg_locs(s.params, s.results.n > 2, locs);
+        for a in 0..s.params.n {
+            if a < 64 && locs[a] >= 0 && locs[a] < 16 && (kept >> locs[a]) & 1 == 0 {
+                moves[find(up, 64 * m + a)] = true;
+            }
+        }
+    }
+    var home: i64[>..] = [];
+    home.resize(n, -1);
+    var next = 0;
+    for m in 0..fs.len {
+        let s = ir::Ir::sigs()[ir::Ir::funcs()[fs[m]].sig];
+        var locs: i64[>..] = [];
+        arg_locs(s.params, s.results.n > 2, locs);
+        for a in 0..s.params.n {
+            if a >= 64 || locs[a] < 0 || locs[a] >= 16 {
+                continue;
+            }
+            let r = find(up, 64 * m + a);
+            if rbad[r] || !moves[r] || (home[r] < 0 && next == ARG_HOMES.len) {
+                continue;
+            }
+            if home[r] < 0 {
+                home[r] = ARG_HOMES[next];
+                next++;
+            }
+            amap[16 * fs[m] + locs[a]] = home[r];
+        }
+    }
+    return next > 0;
+}
+
+fn index_of(fs: const i64[:], g: i64) -> i64 {
+    for k in 0..fs.len {
+        if fs[k] == g {
+            return k;
+        }
+    }
+    return -1;
+}
+
+fn find(up: i64[>..]&, k: i64) -> i64 {
+    var r = k;
+    while up[r] != r {
+        r = up[r];
+    }
+    return r;
+}
+
+fn join(up: i64[>..]&, a: i64, b: i64) {
+    let ra = find(up, a);
+    let rb = find(up, b);
+    if ra != rb {
+        up[ra] = rb;
+    }
+}
+
+// The registers of f's arguments (at its args instruction, instruction 0)
+// and of its direct calls' and tail calls' arguments, as amap puts them.
+fn rehome(vc: const VCode&, rf: ra::Func&, f: i64, amap: const i64[:]) {
+    for j in 0..rf.insns.len {
+        let mi = vc.insts[j];
+        let g = if j == 0 {
+            f
+        } else if mi.op == MOp.Call || mi.op == MOp.TailCall {
+            mi.aux
+        } else {
+            -1
+        };
+        if g < 0 {
+            continue;
+        }
+        let ins = rf.insns[j];
+        for k in ins.op_start..ins.op_start + ins.op_count {
+            let op = rf.ops[k];
+            let arg = if j == 0 {
+                op.kind == ra::Kind.Def
+            } else {
+                op.kind == ra::Kind.Use
+            };
+            if arg && op.cons == ra::Cons.Fixed && op.preg < 16 && amap[16 * g + op.preg] >= 0 {
+                rf.ops[k].preg = amap[16 * g + op.preg];
+            }
+        }
+    }
+}
