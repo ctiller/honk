@@ -1,0 +1,313 @@
+// `lower(p)`'s bytes (targets §5.3, §5.6). After the check, each site (a
+// call of the builtin with CallInfo.lowered_fn, le/le_lower_sites.honk)
+// gets the bytes of its program lowered to its target, made by this
+// compiler run again as `honkc lower-emit <target> <program> <files>`:
+// that run compiles the same files with the program in main's place
+// (core::main_function), so nothing of this run's state is shared. A
+// cycle through a lowering edge in the static dependency graph is an
+// error; a site the entry does not reach gets no bytes (an empty slice),
+// so a lowered program's run never lowers the program around it.
+namespace global_eval;
+import os;
+import dictionary;
+import core.core_all;
+import le.le_lower_sites;
+import .stage_state;
+import .stage_util;
+import front.clone_walk;
+
+// The graph's vertices as keys: a specialization's (its id, which the
+// checker gave a body of its own), a global declaration's (its node), and
+// a function's that has no specialization (its unchecked body).
+fn lower_spec_key(sp: i64) -> i64 {
+    return sp * 4;
+}
+fn lower_global_key(g: i64) -> i64 {
+    return g * 4 + 1;
+}
+fn lower_fn_key(f: i64) -> i64 {
+    return f * 4 + 2;
+}
+
+struct LowerWork { key: i64, body: i64 }
+
+fn reach_spec(seen: dictionary<i64, bool>&, work: LowerWork[>..]&, sp: i64) {
+    let k = lower_spec_key(sp);
+    if seen.contains(k) {
+        return;
+    }
+    seen.insert(k, true);
+    var b = core::spec_at(sp).body;
+    if b < 0 {
+        b = core::Core::functions()[core::spec_at(sp).sf].body;
+    }
+    work.push(LowerWork { key: k, body: b });
+}
+
+fn reach_fn(seen: dictionary<i64, bool>&, work: LowerWork[>..]&, f: i64) {
+    if f < 0 || f >= core::Core::functions().len {
+        return;
+    }
+    let specs = core::Core::functions()[f].specs;
+    for i in 0..core::len(specs) {
+        reach_spec(seen, work, core::at(specs, i));
+    }
+    let k = lower_fn_key(f);
+    if core::len(specs) == 0 && !seen.contains(k) {
+        seen.insert(k, true);
+        work.push(LowerWork { key: k, body: core::Core::functions()[f].body });
+    }
+}
+
+// The global declaration of each global variable, by vardef.
+fn global_decls_by_vardef() -> i64[>..] {
+    var m: i64[>..] = [];
+    m.resize(core::Core::vardefs().len, -1);
+    for i in 0..core::globals_len() {
+        let g = core::globals_at(i);
+        let ds = core::defs_of(g);
+        for k in 0..core::len(ds) {
+            let d = core::at(ds, k);
+            if d >= 0 && d < m.len {
+                m[d] = g;
+            }
+        }
+    }
+    return m;
+}
+
+// The edges out of node n and its children: calls, function references,
+// globals read, function values' bodies, and lowering edges.
+fn reach_node(seen: dictionary<i64, bool>&, work: LowerWork[>..]&, gmap: const i64[:], n: i64) {
+    let nd = core::Core::nodes()[n];
+    if nd.fnref >= 0 {
+        reach_fn(seen, work, nd.fnref);
+    }
+    if nd.vdef >= 0 && nd.vdef < gmap.len && gmap[nd.vdef] >= 0 {
+        let k = lower_global_key(gmap[nd.vdef]);
+        if !seen.contains(k) {
+            seen.insert(k, true);
+            work.push(LowerWork { key: k, body: gmap[nd.vdef] });
+        }
+    }
+    let ci = nd.call_info;
+    if ci >= 0 {
+        let info = core::Core::callinfos()[ci];
+        if info.spec_ >= 0 {
+            reach_spec(seen, work, info.spec_);
+        }
+        for k in 0..core::len(info.dispatch) {
+            let sp = core::at(info.dispatch, k);
+            if sp >= 0 {
+                reach_spec(seen, work, sp);
+            }
+        }
+        if info.fv_body >= 0 {
+            reach_node(seen, work, gmap, info.fv_body);
+        }
+        reach_fn(seen, work, info.lowered_fn);
+    }
+    match nd.kind {
+        FnDecl d => {
+            return;
+        },
+        _ => {},
+    }
+    clone::children(n) {
+        k => reach_node(seen, work, gmap, k);
+    };
+}
+
+// The vertices the walk from function f reaches, f's own included.
+fn lower_reach(gmap: const i64[:], f: i64) -> dictionary<i64, bool> {
+    var seen = dictionary<i64, bool> {};
+    var work: LowerWork[>..] = [];
+    reach_fn(seen, work, f);
+    while work.len > 0 {
+        let w = work.pop();
+        if w.body >= 0 {
+            reach_node(seen, work, gmap, w.body);
+        }
+    }
+    return seen;
+}
+
+// The vertex each lower site is in, by node (-1 for none found yet).
+fn note_site_homes(n: i64, key: i64, home: i64[>..]&) {
+    let ci = core::Core::nodes()[n].call_info;
+    if ci >= 0 && core::Core::callinfos()[ci].lowered_fn >= 0 && home[n] < 0 {
+        home[n] = key;
+    }
+    match core::Core::nodes()[n].kind {
+        FnDecl d => {
+            return;
+        },
+        _ => {},
+    }
+    clone::children(n) {
+        k => note_site_homes(k, key, home);
+    };
+    if ci >= 0 && core::Core::callinfos()[ci].fv_body >= 0 {
+        note_site_homes(core::Core::callinfos()[ci].fv_body, key, home);
+    }
+}
+
+fn resolve_lowerings(path: const u8[:]) {
+    if core::error_count() > 0 {
+        return;
+    }
+    var any = false;
+    for info in core::Core::callinfos() {
+        if info.lowered_fn >= 0 {
+            any = true;
+        }
+    }
+    if !any {
+        return;
+    }
+    let gmap = global_decls_by_vardef();
+    let nn = core::Core::nodes().len;
+    var home: i64[>..] = [];
+    home.resize(nn, -1);
+    for i in 0..core::Core::fnspecs().len {
+        let s = core::Core::fnspecs()[i];
+        if s.body >= 0 {
+            note_site_homes(s.body, lower_spec_key(s.id), home);
+        }
+    }
+    for i in 0..core::Core::fvenvs().len {
+        let s = core::Core::fvenvs()[i];
+        if s.body >= 0 {
+            note_site_homes(s.body, lower_spec_key(s.id), home);
+        }
+    }
+    for f in 0..core::Core::functions().len {
+        let b = core::Core::functions()[f].body;
+        if b >= 0 {
+            note_site_homes(b, lower_fn_key(f), home);
+        }
+    }
+    for i in 0..core::globals_len() {
+        let g = core::globals_at(i);
+        note_site_homes(g, lower_global_key(g), home);
+    }
+    let entry = core::main_function();
+    let live = lower_reach(gmap, entry);
+    for n in 0..nn {
+        let ci = core::Core::nodes()[n].call_info;
+        if ci < 0 || core::Core::callinfos()[ci].lowered_fn < 0 {
+            continue;
+        }
+        let p = core::Core::callinfos()[ci].lowered_fn;
+        let t = core::Core::callinfos()[ci].lower_target;
+        let at = core::Core::nodes()[n].line;
+        let back = lower_reach(gmap, p);
+        if home[n] >= 0 && back.contains(home[n]) {
+            let q = core::text(core::Core::functions()[p].qname);
+            core::report(core::diag_new(at.file_idx, at.line, at.col, core::intern(f"lowering {q} here closes a cycle in the static dependency graph: {q} reaches this lower(...) (targets §5.3)")));
+            return;
+        }
+        if reserved_symbol_lowering(p, t) {
+            return;
+        }
+        // A global's initializer runs when the program is compiled.
+        if entry >= 0 && home[n] >= 0 && home[n] % 4 != 1 && !live.contains(home[n]) {
+            core::Core::callinfos()[ci].embedded_blob = core::empty();
+            continue;
+        }
+        let bytes, ok = lowered_bytes(path, p, t, at);
+        if !ok {
+            return;
+        }
+        core::Core::callinfos()[ci].embedded_blob = bytes;
+    }
+}
+
+// Whether language §7.11 reserves `leaf` as an export's symbol.
+fn reserved_export_symbol(leaf: const u8[:]) -> bool {
+    return leaf == "main" || leaf == "honk_init" || leaf == "honk_exit" || (leaf.len >= 3 && (leaf[..3] == "gs_" || leaf[..3] == "hk_"));
+}
+
+// True after reporting that lowering p to t exports a symbol §7.11
+// reserves (targets §5.6: X86, Aarch64 and HostC but for `main` export
+// p's base name), at p's name, inside p (§5.3).
+fn reserved_symbol_lowering(p: i64, t: i64) -> bool {
+    let pf = core::Core::functions()[p];
+    let leaf = core::text(pf.name);
+    let exports = t == le::LT_X86 || t == le::LT_AARCH64 || (t == le::LT_HOSTC && leaf != "main");
+    if !exports || !reserved_export_symbol(leaf) {
+        return false;
+    }
+    let tn = le::lower_target_name(t);
+    core::report(core::diag_new(pf.name_at.file_idx, pf.name_at.line, pf.name_at.col, core::intern(f"lowering {core::text(pf.qname)} to {tn} exports {leaf}, a symbol language §7.11 reserves (targets §5.6)")));
+    return true;
+}
+
+// The bytes of program p lowered to target t, made once per run; false
+// after reporting why there are none.
+fn lowered_bytes(path: const u8[:], p: i64, t: i64, at: core::Line) -> core::List, bool {
+    let pf = core::Core::functions()[p];
+    let q = core::text(pf.qname);
+    let leaf = core::text(pf.name);
+    let tn = le::lower_target_name(t);
+    if t != le::LT_HOSTC || leaf != "main" {
+        let why: const u8[:] = if t == le::LT_HOSTC || t == le::LT_X86 || t == le::LT_AARCH64 {
+            " (its §7.11 export contract: docs/findings/lower-cpu-export-contract.md)"
+        } else {
+            ""
+        };
+        core::report(core::diag_new(at.file_idx, at.line, at.col, core::intern(f"honkc does not lower {q} to {tn} yet{why}")));
+        return core::empty(), false;
+    }
+    let key = core::intern(f"lower\n{t}\n{q}");
+    if core::embedded_has(key) {
+        return core::embedded_get(key), true;
+    }
+    var a: i64[>..] = [];
+    suite::av(a, "/proc/self/exe");
+    suite::av(a, "lower-emit");
+    if suite::T::st().lower_stdlib >= 0 && suite::str_text(suite::T::st().lower_stdlib).len > 0 {
+        suite::av(a, "--stdlib");
+        a.push(suite::T::st().lower_stdlib);
+    }
+    suite::av(a, f"{t}");
+    suite::av(a, q);
+    suite::av(a, path);
+    for k in 1..suite::T::named().len {
+        a.push(suite::T::named()[k]);
+    }
+    var out: u8[>..] = [];
+    var err: u8[>..] = [];
+    let st = suite::run_strs(a, "", out, err);
+    if st != 0 {
+        var first = err.len;
+        for i in 0..err.len {
+            if err[i] == '\n' && first == err.len {
+                first = i;
+            }
+        }
+        core::report(core::diag_new(at.file_idx, at.line, at.col, core::intern(f"lowering {q} to {tn} failed: {err[..first]}")));
+        return core::empty(), false;
+    }
+    let mark = core::Core::scratch().len;
+    for b in out {
+        core::Core::scratch().push(b as i64);
+    }
+    let bytes = core::close(mark);
+    core::embedded_set(key, bytes);
+    return bytes, true;
+}
+
+// The C of a lowering to HostC as its bytes: the generator's first line
+// names the source file's path, which a lowering leaves out so that its
+// bytes are the same on every host (targets §5.3).
+fn lowered_c_text(c: const u8[:], out: u8[>..]&) {
+    var i = 0;
+    if c.len > 2 && c[..2] == "/*" {
+        while i < c.len && c[i] != '\n' {
+            i++;
+        }
+        out.append("/* Generated by the Honk compiler: lower(p) to std::lower::HostC. Do not edit. */");
+    }
+    out.append(c[i..]);
+}
