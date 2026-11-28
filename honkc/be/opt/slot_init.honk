@@ -1,0 +1,345 @@
+// Slots written before they are read (Validated, under dead_slots). An
+// explicit slot whose address does not escape (every value made from it,
+// its StackAddr and iadds of those, is only a load's or a store's address
+// or an iadd's operand) and each of whose loads reads only bytes that
+// stores at constant offsets wrote before it on every path (a load at an
+// unknown offset: all of the slot's bytes) never shows its initial zero
+// bytes: it is marked init, and x64's prologue does not clear it (bench
+// sexp's format_uint: a 65-byte digit buffer its base-10 path never
+// touches, cleared on every call). slot_init_func finds the writes along
+// the dominator tree; slot_init_check derives each claim again by a
+// forward must-write dataflow over the CFG.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.ir.ir;
+import .util;
+import .fold;
+
+let SI_MAX_BYTES: i64 = 4096;   // larger slots are left to be cleared
+let SI_MAX_CELLS: i64 = 4000000;   // blocks times bytes the dataflow may hold
+let SI_UNKNOWN: i64 = -(1 << 62);   // an offset not known
+
+// What f's slots' addresses become: per value (local), the slot (local)
+// it is made from or -1, and its offset in it (SI_UNKNOWN if not
+// constant); per slot, whether its address escapes. Blocks (order:
+// reverse postorder, global numbers), so each value's definition comes
+// before its uses.
+root struct SlotRoots {
+    root: i64[>..<] = [], off: i64[>..<] = [], esc: bool[>..<] = [],
+    base: i64[>..<] = [],   // per slot, its first byte's index in the byte arrays (-1: not tracked)
+    total: i64 = 0,
+}
+
+fn si_roots(f: i64, order: const i64[:], r: SlotRoots&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    r.root.resize(fr.nvals, -1);
+    r.off.resize(fr.nvals, SI_UNKNOWN);
+    r.esc.resize(fr.nslots, false);
+    for b in order {
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            for j in 0..x.args.n {
+                let v = ir::at(x.args, j) - fr.vbase;
+                let s = r.root[v];
+                if s >= 0 && !(x.op == ir::Op.Load && j == 0 || x.op == ir::Op.Store && j == 1 || x.op == ir::Op.Iadd) {
+                    r.esc[s] = true;
+                }
+            }
+            for c in x.calls.first..x.calls.first + x.calls.n {
+                let a = ir::Ir::calls()[c].args;
+                for j in 0..a.n {
+                    let s = r.root[ir::at(a, j) - fr.vbase];
+                    if s >= 0 {
+                        r.esc[s] = true;
+                    }
+                }
+            }
+            if x.op == ir::Op.StackAddr && x.results.n == 1 && x.ref >= fr.sbase && x.ref < fr.sbase + fr.nslots {
+                let v = ir::at(x.results, 0) - fr.vbase;
+                r.root[v] = x.ref - fr.sbase;
+                r.off[v] = if small(x.imm) {
+                    x.imm
+                } else {
+                    SI_UNKNOWN
+                };
+            } else if x.op == ir::Op.Iadd && x.args.n == 2 && x.results.n == 1 {
+                let a = ir::at(x.args, 0) - fr.vbase;
+                let c = ir::at(x.args, 1) - fr.vbase;
+                let v = ir::at(x.results, 0) - fr.vbase;
+                if r.root[a] >= 0 && r.root[c] >= 0 {
+                    r.esc[r.root[a]] = true;
+                    r.esc[r.root[c]] = true;
+                } else if r.root[a] >= 0 || r.root[c] >= 0 {
+                    let p = if r.root[a] >= 0 {
+                        a
+                    } else {
+                        c
+                    };
+                    let q = if r.root[a] >= 0 {
+                        c
+                    } else {
+                        a
+                    };
+                    r.root[v] = r.root[p];
+                    let k, isk = const_val(q + fr.vbase);
+                    r.off[v] = if isk && small(k) && r.off[p] != SI_UNKNOWN {
+                        r.off[p] + k
+                    } else {
+                        SI_UNKNOWN
+                    };
+                }
+            }
+            i = x.next;
+        }
+    }
+    r.base.resize(fr.nslots, -1);
+    for s in 0..fr.nslots {
+        let size = ir::Ir::slots()[fr.sbase + s].size;
+        if !r.esc[s] && size > 0 && size <= SI_MAX_BYTES {
+            r.base[s] = r.total;
+            r.total += size;
+        }
+    }
+}
+
+// Instruction x's access of a tracked slot: the slot (-1 for none), its
+// first byte and byte count (a load at an unknown offset: the whole
+// slot; a store there: none, count 0); out of the slot's bounds: the
+// slot, -1, -1.
+fn si_access(f: i64, r: const SlotRoots&, x: ir::Inst) -> i64, i64, i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let load = x.op == ir::Op.Load && x.args.n == 1;
+    let store = x.op == ir::Op.Store && x.args.n == 2;
+    if !load && !store {
+        return -1, 0, 0;
+    }
+    let v = ir::at(x.args, if load {
+        0
+    } else {
+        1
+    }) - fr.vbase;
+    let s = r.root[v];
+    if s < 0 || r.base[s] < 0 {
+        return -1, 0, 0;
+    }
+    let size = ir::Ir::slots()[fr.sbase + s].size;
+    if r.off[v] == SI_UNKNOWN || !small(x.imm) {
+        return s, 0, if load {
+            size
+        } else {
+            0
+        };
+    }
+    let o = r.off[v] + x.imm;
+    if o < 0 || x.size < 1 || o + x.size > size {
+        return s, -1, -1;
+    }
+    return s, o, x.size;
+}
+
+// Runs block b's accesses over the written bytes w (indexed by r.base):
+// a store's bytes become written (appended to log, when not already);
+// a load needing a byte not written marks its slot in bad.
+fn si_block(f: i64, r: const SlotRoots&, b: i64, w: bool[>..<]&, bad: bool[>..<]&, log: i64[>..<]&) / { ir::Ir } {
+    var i = ir::Ir::blocks()[b].first;
+    while i >= 0 {
+        let x = ir::Ir::insts()[i];
+        let s, o, n = si_access(f, r, x);
+        if s >= 0 {
+            if o < 0 {
+                bad[s] = true;
+            } else if x.op == ir::Op.Store {
+                for k in r.base[s] + o..r.base[s] + o + n {
+                    if !w[k] {
+                        w[k] = true;
+                        log.push(k);
+                    }
+                }
+            } else {
+                for k in r.base[s] + o..r.base[s] + o + n {
+                    if !w[k] {
+                        bad[s] = true;
+                    }
+                }
+            }
+        }
+        i = x.next;
+    }
+}
+
+// Marks f's slots that are written before they are read (Slot.init),
+// finding each load's writes in the blocks that dominate it (broken:
+// every slot it tracks, a test of the validator).
+fn slot_init_func(f: i64, broken: bool = false) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    // Claims made before (an inlined callee's slots) are made again here.
+    for s in 0..fr.nslots {
+        ir::Ir::slots()[fr.sbase + s].init = false;
+    }
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    var r = SlotRoots {};
+    si_roots(f, order, r);
+    // (The check's dataflow holds blocks times bytes: past its bound it
+    // would accept nothing.)
+    if r.total == 0 || fr.nblocks * r.total > SI_MAX_CELLS {
+        return;
+    }
+    // Children in the dominator tree, as runs of kids.
+    var nkid: i64[>..<] = [];
+    nkid.resize(fr.nblocks + 1, 0);
+    for g in order {
+        let b = g - fr.bbase;
+        if idom[b] >= 0 && idom[b] != b {
+            nkid[idom[b] + 1] += 1;
+        }
+    }
+    for b in 0..fr.nblocks {
+        nkid[b + 1] += nkid[b];
+    }
+    var kids: i64[>..<] = [];
+    kids.resize(order.len, -1);
+    var fill: i64[>..<] = [];
+    fill.resize(fr.nblocks, 0);
+    for g in order {
+        let b = g - fr.bbase;
+        if idom[b] >= 0 && idom[b] != b {
+            kids[nkid[idom[b]] + fill[idom[b]]] = b;
+            fill[idom[b]] += 1;
+        }
+    }
+    var w: bool[>..<] = [];
+    w.resize(r.total, false);
+    var bad: bool[>..<] = [];
+    bad.resize(fr.nslots, false);
+    var log: i64[>..<] = [];
+    // A depth-first walk: (block, its log mark, its next kid) per level.
+    var stk: i64[>..<] = [];
+    if order.len == 0 {
+        return;
+    }
+    stk.push(order[0] - fr.bbase);
+    stk.push(0);
+    stk.push(0);
+    si_block(f, r, order[0], w, bad, log);
+    while stk.len > 0 {
+        let top = stk.len - 3;
+        let b = stk[top];
+        let k = stk[top + 2];
+        if k < nkid[b + 1] - nkid[b] {
+            stk[top + 2] = k + 1;
+            let c = kids[nkid[b] + k];
+            stk.push(c);
+            stk.push(log.len);
+            stk.push(0);
+            si_block(f, r, c + fr.bbase, w, bad, log);
+        } else {
+            let mark = stk[top + 1];
+            while log.len > mark {
+                w[log[log.len - 1]] = false;
+                log.pop();
+            }
+            stk.pop();
+            stk.pop();
+            stk.pop();
+        }
+    }
+    for s in 0..fr.nslots {
+        if r.base[s] >= 0 && (!bad[s] || broken) {
+            ir::Ir::slots()[fr.sbase + s].init = true;
+        }
+    }
+}
+
+// How many of f's slots marked init a forward must-write dataflow does
+// not show written before every read.
+fn slot_init_check(f: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var marked = 0;
+    for s in 0..fr.nslots {
+        if ir::Ir::slots()[fr.sbase + s].init {
+            marked += 1;
+        }
+    }
+    if marked == 0 {
+        return 0;
+    }
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    ir::reverse_postorder(f, order, rpo);
+    var r = SlotRoots {};
+    si_roots(f, order, r);
+    let n = r.total;
+    if n == 0 || fr.nblocks * n > SI_MAX_CELLS {
+        return marked;
+    }
+    // Each reachable block's reachable predecessors, as runs of preds.
+    var np: i64[>..<] = [];
+    np.resize(fr.nblocks + 1, 0);
+    for b in order {
+        let cs = ir::Ir::insts()[ir::Ir::blocks()[b].last].calls;
+        for c in cs.first..cs.first + cs.n {
+            np[ir::Ir::calls()[c].dest - fr.bbase + 1] += 1;
+        }
+    }
+    for b in 0..fr.nblocks {
+        np[b + 1] += np[b];
+    }
+    var preds: i64[>..<] = [];
+    preds.resize(np[fr.nblocks], -1);
+    var fill: i64[>..<] = [];
+    fill.resize(fr.nblocks, 0);
+    for b in order {
+        let cs = ir::Ir::insts()[ir::Ir::blocks()[b].last].calls;
+        for c in cs.first..cs.first + cs.n {
+            let d = ir::Ir::calls()[c].dest - fr.bbase;
+            preds[np[d] + fill[d]] = b - fr.bbase;
+            fill[d] += 1;
+        }
+    }
+    // out[b]: the bytes written on every path to b's end, all at first;
+    // they only shrink, so a load found reading an unwritten byte on the
+    // way reads one at the fixpoint too.
+    var out: bool[>..<] = [];
+    out.resize(fr.nblocks * n, true);
+    var w: bool[>..<] = [];
+    w.resize(n, false);
+    var bad: bool[>..<] = [];
+    bad.resize(fr.nslots, false);
+    var log: i64[>..<] = [];
+    var changed = true;
+    while changed {
+        changed = false;
+        for g in order {
+            let b = g - fr.bbase;
+            for k in 0..n {
+                w[k] = g != order[0];
+            }
+            for q in np[b]..np[b + 1] {
+                let p = preds[q];
+                for k in 0..n {
+                    w[k] = w[k] && out[p * n + k];
+                }
+            }
+            si_block(f, r, b + fr.bbase, w, bad, log);
+            log.clear();
+            for k in 0..n {
+                if out[b * n + k] != w[k] {
+                    out[b * n + k] = w[k];
+                    changed = true;
+                }
+            }
+        }
+    }
+    var fails = 0;
+    for s in 0..fr.nslots {
+        if ir::Ir::slots()[fr.sbase + s].init && (r.base[s] < 0 || bad[s]) {
+            fails += 1;
+        }
+    }
+    return fails;
+}
