@@ -15,7 +15,12 @@
 // when one reaches a slot whose address escapes nowhere (fwd.honk's
 // escaping) and the other does not reach it; or when one is made from a
 // parameter of the function a NoAlias fact cfg trusts covers and the
-// other is not (no other pointer reaches that parameter's memory).
+// other is not (no other pointer reaches that parameter's memory); when
+// one is reached through a pointer into a table of tops (noalias(0)'s
+// first parameter, or a Tops one) and the other through none (tops_walk);
+// or when one lies in a Header parameter's header and the other at or
+// above an address a stack's top word held (nothing the call's callers
+// made lies there).
 namespace beopt;
 import demand.be_ir;
 import demand.be_opt;
@@ -164,6 +169,133 @@ fn noalias_root(f: i64, cfg: Config, r: i64) -> i64 / { ir::Ir } {
     };
 }
 
+// Whether root r is an entry parameter of f that points into a table of
+// data stacks' tops by a fact cfg trusts: the first under noalias(0)
+// (be/lower's facts.honk), or a Tops one.
+fn tops_param(f: i64, cfg: Config, r: i64) -> bool / { ir::Ir } {
+    let d = ir::Ir::values()[r];
+    let fr = ir::Ir::funcs()[f];
+    if !cfg.facts || d.def != ir::Def.Param || d.at != ir::at(fr.layout, 0) {
+        return false;
+    }
+    return d.idx == 0 && ir::has_func_fact(f, ir::FactKind.NoAlias, 0, cfg.min) || ir::has_func_fact(f, ir::FactKind.Tops, d.idx, cfg.min);
+}
+
+// Whether the n bytes at root r plus off lie in the header a Header fact
+// cfg trusts puts at r, an entry parameter.
+fn header_word(f: i64, cfg: Config, r: i64, off: i64, n: i64) -> bool / { ir::Ir } {
+    let d = ir::Ir::values()[r];
+    let fr = ir::Ir::funcs()[f];
+    if !cfg.facts || d.def != ir::Def.Param || d.at != ir::at(fr.layout, 0) || off < 0 || off + n > 16 {
+        return false;
+    }
+    return ir::has_func_fact(f, ir::FactKind.Header, d.idx, cfg.min);
+}
+
+// Whether the word at root r plus o is in memory for the whole call by a
+// fact cfg trusts: a Tops parameter's top word, or in a Header
+// parameter's header.
+fn param_word(f: i64, cfg: Config, r: i64, o: i64) -> bool / { ir::Ir } {
+    let d = ir::Ir::values()[r];
+    let fr = ir::Ir::funcs()[f];
+    if !cfg.facts || d.def != ir::Def.Param || d.at != ir::at(fr.layout, 0) {
+        return false;
+    }
+    return o == 0 && ir::has_func_fact(f, ir::FactKind.Tops, d.idx, cfg.min) || header_word(f, cfg, r, o, 8);
+}
+
+// Whether the n bytes at address a + o are in no table of tops (Tops): in
+// a header (Header), or made from what tops_walk allows alone.
+fn off_tables(f: i64, cfg: Config, a: i64, o: i64, n: i64) -> bool / { ir::Ir } {
+    let r, off = mem_root(a);
+    return header_word(f, cfg, r, off + o, n) || tops_walk(f, cfg, a, false);
+}
+
+// Whether address v is made only from the function's stack slots'
+// addresses (memory in its own frame), tops (8-byte words loaded through
+// a tops parameter: memory in the data stacks) and values narrower than a
+// pointer, through pure operations and every incoming argument of block
+// parameters (a pointer stays in the memory it was made from): so in no
+// table of tops (Tops). With above, a top is reached only through
+// non-negative constant offsets, so v is in the frame or at or above an
+// address some stack's top word held (Header); a cycle adds only offsets
+// checked on its way round. Unknown definitions, any other load of a
+// word, entry parameters and an exhausted budget fail.
+fn tops_walk(f: i64, cfg: Config, v: i64, above: bool) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var work: i64[>..<] = [v];
+    var exact: bool[>..<] = [true];
+    var seen: i64[>..<] = [];
+    var budget = 256;
+    while work.len > 0 {
+        budget -= 1;
+        if budget < 0 {
+            return false;
+        }
+        let r, off = mem_root(work.pop());
+        // (seen holds a value plus 1, negated where reached inexactly.)
+        let ex = exact.pop() && off >= 0;
+        let key = if ex {
+            r + 1
+        } else {
+            -r - 1
+        };
+        var visited = false;
+        for old in seen {
+            visited = visited || old == key;
+        }
+        let d = ir::Ir::values()[r];
+        if visited || d.ty != be::Ty.I64 {
+            continue;
+        }
+        seen.push(key);
+        if d.def == ir::Def.Result {
+            let x = ir::Ir::insts()[d.at];
+            if x.op == ir::Op.StackAddr {
+                continue;
+            }
+            if x.op == ir::Op.Load {
+                let lr, lo = mem_root(ir::at(x.args, 0));
+                if x.size == 8 && tops_param(f, cfg, lr) && (ex || !above) {
+                    continue;
+                }
+                return false;
+            }
+            if !pure_op(x.op) {
+                return false;
+            }
+            for j in 0..x.args.n {
+                work.push(ir::at(x.args, j));
+                exact.push(false);
+            }
+            continue;
+        }
+        if d.def != ir::Def.Param || d.at == ir::at(fr.layout, 0) {
+            return false;
+        }
+        var incoming = false;
+        for k in 0..fr.layout.n {
+            let cs = ir::Ir::insts()[ir::Ir::blocks()[ir::at(fr.layout, k)].last].calls;
+            for c in cs.first..cs.first + cs.n {
+                let edge = ir::Ir::calls()[c];
+                if edge.dest == d.at {
+                    budget -= 1;
+                    if budget < 0 || d.idx < 0 || d.idx >= edge.args.n {
+                        return false;
+                    }
+                    incoming = true;
+                    work.push(ir::at(edge.args, d.idx));
+                    exact.push(ex);
+                }
+            }
+        }
+        if !incoming {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Whether the n1 bytes at address a1 + o1 and the n2 at a2 + o2 cannot
 // overlap (esc: per slot of f, whether its address escapes).
 fn mem_disjoint(f: i64, cfg: Config, esc: const bool[:], a1: i64, o1: i64, n1: i64, a2: i64, o2: i64, n2: i64) -> bool / { ir::Ir } {
@@ -187,6 +319,13 @@ fn mem_disjoint(f: i64, cfg: Config, esc: const bool[:], a1: i64, o1: i64, n1: i
         return true;
     }
     if k2 == 1 && !esc[s2 - fr.sbase] {
+        return true;
+    }
+    if tops_param(f, cfg, r1) && off_tables(f, cfg, a2, o2, n2) || tops_param(f, cfg, r2) && off_tables(f, cfg, a1, o1, n1) {
+        return true;
+    }
+    if header_word(f, cfg, r1, f1 + o1, n1) && f2 + o2 >= 0 && tops_walk(f, cfg, a2, true)
+        || header_word(f, cfg, r2, f2 + o2, n2) && f1 + o1 >= 0 && tops_walk(f, cfg, a1, true) {
         return true;
     }
     let p1 = noalias_root(f, cfg, r1);
