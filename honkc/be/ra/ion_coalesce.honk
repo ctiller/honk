@@ -1,0 +1,152 @@
+// Recolouring after allocation (beyond regalloc2, ion.honk). Splitting
+// leaves a vreg in pieces whose registers were chosen one at a time, so a
+// loop can carry a value round three registers with a move at each seam.
+// Once every bundle is placed, each bundle in a register moves to the
+// register its neighbours (the same vreg's LRs it abuts, in layout or
+// across an edge) mostly hold, weighed by loop depth, when that register
+// is free over the whole bundle; a move at each such seam then vanishes.
+namespace ion;
+
+import std;
+import btree;
+import demand.be_ra;
+import .ion_data;
+import .ion_process;
+import .ion_moves;
+import .ion_store;
+
+// The LR of vreg v holding point x, or -1 (e.vr_* by start).
+fn lr_at(e: const Ion&, v: i64, x: i64) -> i64 {
+    for k in e.vr_beg[v]..e.vr_beg[v + 1] {
+        let lr = e.vr_lr[k];
+        if e.lr_from[lr] <= x && x < e.lr_to[lr] {
+            return lr;
+        }
+    }
+    return -1;
+}
+
+// Adds weight w to register `reg` in the tally (regs, wts).
+fn vote(regs: i64[>..]&, wts: i64[>..]&, reg: i64, w: i64) {
+    for k in 0..regs.len {
+        if regs[k] == reg {
+            wts[k] += w;
+            return;
+        }
+    }
+    regs.push(reg);
+    wts.push(w);
+}
+
+// The register of the neighbour of LR lr across point x (lr's start when
+// `start`, else its end), with its weight, into the tally.
+fn neighbours(e: const Ion&, lr: i64, start: bool, regs: i64[>..]&, wts: i64[>..]&) {
+    let v = e.lr_vreg[lr];
+    let x = if start {
+        e.lr_from[lr]
+    } else {
+        e.lr_to[lr]
+    };
+    if x <= 0 || inst(x) >= e.ni {
+        return;
+    }
+    let wx = if start {
+        x
+    } else {
+        x - 1
+    };
+    let w = point_weight(e, wx);
+    let b = e.i_blk[inst(x)];
+    if start && x == before(e.b_first[b]) {
+        for k in e.p_beg[b]..e.p_beg[b + 1] {
+            let p = e.p_blk[k];
+            let o = lr_at(e, v, 2 * e.b_end[p] - 1);
+            if o >= 0 && e.lr_bundle[o] != e.lr_bundle[lr] && e.bu_alloc[e.lr_bundle[o]] >= 0 {
+                vote(regs, wts, e.bu_alloc[e.lr_bundle[o]], w);
+            }
+        }
+        return;
+    }
+    if !start && x == 2 * e.b_end[e.i_blk[inst(x - 1)]] {
+        let blk = e.i_blk[inst(x - 1)];
+        for k in e.s_beg[blk]..e.s_beg[blk + 1] {
+            let s = e.s_blk[k];
+            let o = lr_at(e, v, before(e.b_first[s]));
+            if o >= 0 && e.lr_bundle[o] != e.lr_bundle[lr] && e.bu_alloc[e.lr_bundle[o]] >= 0 {
+                vote(regs, wts, e.bu_alloc[e.lr_bundle[o]], w);
+            }
+        }
+        return;
+    }
+    let o = if start {
+        lr_at(e, v, x - 1)
+    } else {
+        lr_at(e, v, x)
+    };
+    if o >= 0 && e.lr_bundle[o] != e.lr_bundle[lr] && e.bu_alloc[e.lr_bundle[o]] >= 0 {
+        vote(regs, wts, e.bu_alloc[e.lr_bundle[o]], w);
+    }
+}
+
+fn has_fixed(e: const Ion&, b: i64) -> bool {
+    var lr = e.bu_head[b];
+    while lr >= 0 {
+        for u in e.lr_ubeg[lr]..e.lr_uend[lr] {
+            if e.u_cons[u] == ra::Cons.Fixed {
+                return true;
+            }
+        }
+        lr = e.lr_next[lr];
+    }
+    return false;
+}
+
+fn recolour(t: const ra::Target&, e: Ion&) {
+    vreg_lists(e);
+    for pass in 0..2 {
+        for b in 0..e.bu_head.len {
+            let r = e.bu_alloc[b];
+            if r < 0 || e.bu_head[b] < 0 || has_fixed(e, b) {
+                continue;
+            }
+            var regs: i64[>..] = [];
+            var wts: i64[>..] = [];
+            var lr = e.bu_head[b];
+            while lr >= 0 {
+                neighbours(e, lr, true, regs, wts);
+                neighbours(e, lr, false, regs, wts);
+                lr = e.lr_next[lr];
+            }
+            // The best-voted register, if better than r's own votes.
+            var best = -1;
+            var bw = 0;
+            var own = 0;
+            for k in 0..regs.len {
+                if regs[k] == r {
+                    own = wts[k];
+                } else if wts[k] > bw && t.pregs[regs[k]].class == t.pregs[r].class && !(t.pregs[regs[k]].callee_saved && !t.pregs[r].callee_saved) {
+                    best = regs[k];
+                    bw = wts[k];
+                }
+            }
+            if best < 0 || bw <= own {
+                continue;
+            }
+            // Off r, then onto best if it is free over all of b.
+            e.bu_alloc[b] = -1;
+            lr = e.bu_head[b];
+            while lr >= 0 {
+                remove(e.pmap, pkey(r, e.lr_from[lr]));
+                lr = e.lr_next[lr];
+            }
+            if try_alloc(e, b, best, 0) != Try.Allocated {
+                e.bu_alloc[b] = r;
+                lr = e.bu_head[b];
+                while lr >= 0 {
+                    reserve(e, r, e.lr_from[lr], e.lr_to[lr], lr);
+                    lr = e.lr_next[lr];
+                }
+            }
+        }
+    }
+}
