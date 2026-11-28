@@ -257,9 +257,8 @@ whole program facts more successfully: stack roots/tips, active capabilities
 (though I suspect capabilities and effects are better evicted before the
 middle end)".
 
-- **Effects and capabilities leave before L2.** le lowers handlers to calls,
-  catch frames and data; what remains in L2 (catch frames, handler state
-  passed as values) is ordinary IR. Any capability fact a pass needs is
+- **Effects and capabilities leave before L2.** le lowers handlers to
+  control flow (§4b) and data; what reaches L2 is ordinary IR. Any capability fact a pass needs is
   turned into a value or a fact on the tree first, not carried as an effect.
 - **Context passes at L2.** Interprocedural passes run over the call graph in
   callee-first SCC order (be/opt/callorder.honk), each computing a per-function
@@ -281,6 +280,41 @@ middle end)".
   conventions make allocation interprocedural in effect (callees allocated
   first, callers allocating against their summaries); whether a true
   cross-function allocator beats that is measured, not assumed.
+
+## 4b. Effects lowered as control flow
+
+Craig (2026-11-28): Honk's effects are not best modelled as unwinds, but as
+"a cfg known at lowering time". Handlers are lexically scoped and installed
+statically (§10.2), so where an effect operation goes and where each `unwind`
+lands are known when le runs. Today honkc lowers `with Check`/`with Abort`
+to setjmp catch frames (gs_catch_push/gs_catch_throw) because FnSpec has no
+handler context in its key; this section replaces that.
+
+- **An effect operation is a call to its known handler body** (or the body
+  inlined), with known successors: resume continues after the operation;
+  `unwind v` goes to the `with` region's exit block. Within one function
+  (after inlining) that is a branch to a join block.
+- **Across functions, calls have several successors.** Each function is
+  specialized per handler context (the context is part of the FnSpec key); a
+  specialization that can leave through a region's exit has a matching extra
+  exit, and its call sites read `call f(args) -> [normal: B(r), exit_k:
+  B_k(v)]` (LLVM's `invoke`, Cranelift's `try_call` shape). L2 gains that
+  multi-successor call; verifier and interpreter follow.
+- **The backend picks the encoding** of an extra exit: a return to an
+  alternate address (no cost on the normal path), a flag tested after the
+  call, or a jump table at the call site; measured.
+- **`defer` blocks are code on those edges,** so they run on every exit
+  (findings: unwind-skips-defers is fixed by construction).
+- **Stack overflow is a successor of a cycle call.** The guard fault at a
+  callee's entry probe (§5) resumes at that call's overflow successor: the
+  handler emulates a return to it, never jumping into a frame.
+- **Runtime C failures** return an error code generated code branches on.
+- **Retired:** gs_catch_push/gs_catch_throw, catch frames, returns_twice in
+  generated code.
+- **Open:** code size of handler-context specialization (measured); indirect
+  calls and function values whose context is not static (a per-signature
+  context parameter, or a spec question if the text does not settle it);
+  contained workers and `run`'s handlers as entry-level exit edges.
 
 ## 5. Native stacks and guard pages
 
@@ -347,11 +381,10 @@ The circumstance:
   frames use `_setjmp`, which keeps the mask), and raises Check::stack the way
   `gs_stack_check_fail` does: through gs_catch_throw's route (gs_onst_longjmp
   unwinding each gs_on_stack switch and its limit, gs_ncatch reset) to the
-  innermost frame that handles Check::stack, skipping `with Abort` frames (the
-  same fix applied to gs_catch_throw for every path: findings:
-  check-stack-reaches-abort). The faulting PC is generated code at a call
-  boundary, not inside libc, so allocating the caught message (as contained
-  workers expect) is safe there.
+  innermost frame that handles Check::stack, skipping `with Abort` frames
+  (findings: check-stack-reaches-abort). Once effects are control flow
+  (§4b), this becomes: the handler emulates a return from the probing callee
+  to the calling site's overflow successor.
 - **Any other fault ends the process,** as today.
 - **Cost.** A load at each cycle member's entry replaces a compare and branch
   before each call that re-enters a cycle; the load touches memory H below the
@@ -399,3 +432,7 @@ skips intermediate `defer` blocks (findings: unwind-skips-defers).
 5. **Instruction selection.** Port the lowering rules for the adopted set,
    then a64.
 6. **be/opt structure.** combine split; a bce tier or checker.
+7. **Effects as control flow (§4b).** Handler context in the FnSpec key and
+   le specialization (code size measured); the multi-successor call in L2
+   (text, verifier, interpreter); be/lower and backend exit encodings;
+   defers on exit edges; catch frames retired; then 2b's overflow edge.
