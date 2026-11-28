@@ -37,3 +37,7 @@ the program entry, the worker thunk and the trampolines. A spec's data-stack
 `sp` cannot find it: a callee's sp is its caller's plus that caller's stack
 count (`honkc/be/lower/rz.honk`, callee_sp), so the distance from the tops
 base grows along the call path. honkc/le/EFFECTS.md §3.2 plans this block.
+
+Interim (be/x64, this landing): x86-64 makes these objects initial-exec
+thread-local (`.tbss`, fs-relative, R_X86_64_TPOFF32); the explicit block
+stays the portable design.
