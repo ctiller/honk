@@ -188,26 +188,45 @@ run-default-stack-budget); runtime-made worker stacks would also need workers
 that are joined (a detached thread gives no point after which its stack can be
 unmapped).
 
-**Removing the explicit checks** waits on the spec. Whether the `stack`
-operation in force is the default is dynamic in honkc: `with Check` regions
-are setjmp catch frames, and a program's checks go to the handlers around
-`run` (11.3); one body serves every caller. So omission needs either a
-whole-program analysis proving no `stack` handler can be live above a cycle,
-or Check::stack delivered at the guard fault itself, which moves the check from
-"before the call" (09.3). The spec also disagrees on when omission is allowed
-at all (09.3 vs 03.3, 07.8, 05.3). Both questions are in
-findings: check-stack-omission. Whatever is decided:
+**Removing the explicit checks: the guard fault invokes Check::stack.**
+Craig (2026-11-28, findings: check-stack-omission): catching the overflow
+signal is enough for check invocation, in constrained, detectable
+circumstances. The circumstance is a fault in a generated prologue:
 
-- the check becomes a printed IR operation (`stack_check`, with whether it may
-  be omitted), not a call to a bodiless function matched by name in five
-  places, and stops being an inlining barrier;
-- a fault reported from inside runtime or library code ends the process; no
-  plan jumps from the signal handler into a catch frame (not async-signal-safe:
-  malloc's lock, the threads mutex, half-done appends), unless a reviewed
-  design restricts it to generated code;
-- cyclic `render` (03.7) keeps its own check;
-- C exports: their checks are inert today on host threads (no per-thread limit
-  there) and stay so until exports set a limit or switch stacks.
+- **Prologues probe first.** Every function generated code calls into
+  (x64, a64; the C backend through `-fstack-clash-protection` where its frames
+  allow) touches the lowest address of its whole frame before it saves a
+  register, writes a local or calls anything. A frame larger than the guard
+  probes page by page, top down, in the same prologue.
+- **A fault there is a call that does not fit.** The fault handler looks the
+  faulting PC up in a table of prologue ranges the code generator emits. In a
+  prologue, nothing of the callee has run and the caller is at a call
+  boundary, exactly where 09.3 places the check: the handler raises
+  Check::stack there. It unblocks SIGSEGV/SIGBUS (catch frames use `_setjmp`,
+  which keeps the signal mask), records the failure without allocating, and
+  jumps to the innermost catch frame that handles Check::stack (a `with Check`
+  region, a contained worker's frame or `run`'s handlers), skipping `with Abort`
+  frames; with none, it reports `native call stack overflow` and exits 70.
+- **Any other fault ends the process,** as today: runtime and library code (a
+  held malloc or threads lock, a half-done append) and the middle of a
+  generated body are not detectable call boundaries.
+- **The headroom.** The budget ends at an upper guard, which only prologue
+  probes are meant to hit; below it lies the headroom (for runtime and library
+  code running on a nearly full stack), then a lower guard. Generated code that
+  does not fit faults at the upper guard and raises Check::stack; runtime code
+  called from the last frame that fit runs in the headroom, past the upper
+  guard only by a jump the probes never make, and faults only at the lower
+  guard, which ends the process. (An upper "guard" a runtime frame may cross is
+  a reserved-but-mapped page the handler treats as overflow only for prologue
+  PCs; the exact mapping is settled in step 2's design.)
+
+With that, the explicit check goes everywhere generated code runs on a stack
+the runtime knows (its prologue table registered, its guards placed): calls
+into cycles and cyclic `render` alike. It stays an IR operation (`stack_check`,
+printed) so the interpreter and simulators, which have no guard pages, keep
+modelling it, and lowers to nothing on the native targets. Windows (vectored
+handler, a one-shot guard page) and C exports on host threads keep explicit
+checks until each has the same guard, table and handler.
 
 **Spec gaps today, unchanged by this plan.** A contained worker that overflows
 outside a cycle-call check (a large non-cyclic frame, runtime code) hits the
@@ -222,8 +241,13 @@ check-stack-reaches-abort). An unwind skips intermediate `defer` blocks
    its invariant list; be/opt registry covering every pass, goldens for the
    unregistered ones, a validator for drop_unreachable, pipelines as data,
    per-pass verify; L2 state printed or retired.
-2. **Stack protection.** Probes or wide guards, x64 data stacks registered,
-   the worker start-order fix. (Check omission waits on the spec questions.)
+2. **Stack protection, then fault-invoked Check::stack.** First, sound on its
+   own: x64 data stacks registered, the worker start-order fix, prologue
+   probes. Then the prologue table, the guard and headroom layout, the
+   handler's non-allocating, mask-unblocking jump to the innermost Check
+   frame (skipping Abort frames), and the explicit check lowered to nothing on
+   the native targets; acceptance cases for a handled overflow at a cycle call
+   and at a non-cyclic deep call.
 3. **Allocator.** Operand model extended (late uses, vector class), critical
    edges split, regalloc2 port behind an adapted ra::check, judged by icount
    and time per benchmark; ra::check on a64.
