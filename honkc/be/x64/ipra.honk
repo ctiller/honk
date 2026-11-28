@@ -1,0 +1,220 @@
+// Interprocedural register allocation (as LLVM's -enable-ipra): a direct
+// call of a function of this module clobbers only the registers that
+// function, and what it calls, can write, not every caller-saved one.
+// Functions are allocated callees first (bottom-up over the call graph's
+// strongly connected components); each one's clobber mask is the
+// caller-saved registers its allocation writes, its calls clobber, its
+// tail calls' callees clobber, and the scratch registers. Callee-saved
+// registers are still pushed and popped by whoever writes them, so a
+// function's own convention is SysV's as seen from outside: exports,
+// function pointers and the C runtime are unaffected. Within a recursive
+// component the masks are guessed, each member allocated with the guess,
+// and the guess widened by what the allocations write until it covers
+// them (at worst it reaches SysV's caller-saved set, which always does).
+namespace x64;
+
+import demand.be_ir;
+import demand.be_ra;
+import demand.be_x64;
+import demand.be_x64_isel;
+import be.ir.ir;
+import .x64_regs;
+import .x64_abi;
+import .isel;
+
+// SysV's caller-saved registers as a mask over ra's register numbers
+// (0..15 the GPRs, 16..31 xmm0..xmm15).
+fn sysv_clobber_mask() -> i64 {
+    var m: i64 = 0;
+    for r in SYSV_CALLER_SAVED {
+        m = m | (1 << r.n);
+    }
+    for x in 0..16 {
+        m = m | (1 << (16 + x));
+    }
+    return m;
+}
+
+// Narrows each direct call's clobbers in rf (lowered from vc) to its
+// callee's mask, where masks[callee] is known (>= 0).
+fn narrow_clobbers(vc: const VCode&, rf: excl ra::Func&, masks: const i64[:]) {
+    var kept: i64[>..] = [];
+    for j in 0..rf.insns.len {
+        let ins = rf.insns[j];
+        let m = vc.insts[j];
+        let mask = if m.op == MOp.Call && masks[m.aux] >= 0 {
+            masks[m.aux]
+        } else {
+            -1
+        };
+        let first = kept.len;
+        for k in ins.clob_start..ins.clob_start + ins.clob_count {
+            let p = rf.clobbers[k];
+            if mask < 0 || (mask >> p) & 1 != 0 {
+                kept.push(p);
+            }
+        }
+        rf.insns[j].clob_start = first;
+        rf.insns[j].clob_count = kept.len - first;
+    }
+    rf.clobbers = copy(kept);
+}
+
+// The caller-saved registers a call of the function allocated as o can
+// change: those its code writes, its calls clobber and its tail calls'
+// callees change, and the scratch registers (callee-saved ones it writes
+// it restores). Dead ends (ra::dead_end) do not return, so what they
+// write is left out.
+fn clobber_mask(vc: const VCode&, rf: const ra::Func&, o: const ra::Out&, masks: const i64[:]) -> i64 {
+    var m: i64 = (1 << R11.n) | (1 << (16 + XMM15.n));
+    for i in 0..rf.insns.len {
+        let ins = rf.insns[i];
+        if ra::dead_end(rf, ins.blk) {
+            continue;
+        }
+        for j in ins.op_start..ins.op_start + ins.op_count {
+            let r = o.allocs[j];
+            if rf.ops[j].kind != ra::Kind.Use && r >= 0 && !ra::is_slot(r) && !ra::arrives(rf, i, j) {
+                m = m | (1 << r);
+            }
+        }
+    }
+    for x in o.edits {
+        if !ra::is_slot(x.to) && !ra::dead_end(rf, rf.insns[x.point / 2].blk) {
+            m = m | (1 << x.to);
+        }
+    }
+    for x in o.edge_edits {
+        if !ra::is_slot(x.to) && !ra::dead_end(rf, rf.edges[x.edge].to) {
+            m = m | (1 << x.to);
+        }
+    }
+    return (m | calls_mask(vc, rf, masks)) & sysv_clobber_mask();
+}
+
+// What the calls of a function (lowered as vc, rf) outside dead ends
+// clobber, and its tail calls' callees.
+fn calls_mask(vc: const VCode&, rf: const ra::Func&, masks: const i64[:]) -> i64 {
+    var m: i64 = 0;
+    for j in 0..rf.insns.len {
+        let ins = rf.insns[j];
+        if ra::dead_end(rf, ins.blk) {
+            continue;
+        }
+        for k in ins.clob_start..ins.clob_start + ins.clob_count {
+            m = m | (1 << rf.clobbers[k]);
+        }
+        let mi = vc.insts[j];
+        if mi.op == MOp.TailCall && masks[mi.aux] >= 0 {
+            m = m | masks[mi.aux];
+        } else if mi.op == MOp.TailCall {
+            m = m | sysv_clobber_mask();
+        }
+    }
+    return m;
+}
+
+// The argument registers the members of a recursive component (fs)
+// preserve besides SysV's callee-saved ones: each one that every call
+// within the component passes its caller's own incoming argument in,
+// unchanged, or nothing in, that no member returns a result in, and that
+// no other call of a member clobbers (one followed by a trap aside: it
+// does not return). A member that
+// writes one saves it as it saves a callee-saved register; its callers
+// keep what is in it there across the call.
+fn preserved_args(fs: const i64[:], masks: const i64[:]) -> i64 / { ir::Ir } {
+    var x: i64 = 0;
+    for r in SYSV_INT_ARGS {
+        x = x | (1 << r.n);
+    }
+    if checks_stack() && !stack_check_inline() {
+        return 0;
+    }
+    for f in fs {
+        let fr = ir::Ir::funcs()[f];
+        let entry = ir::Ir::blocks()[ir::at(fr.layout, 0)].params;
+        let own = ir::Ir::sigs()[fr.sig];
+        // Its results' registers it writes for its callers.
+        if own.results.n <= 2 {
+            var rl: i64[>..] = [];
+            ret_locs(own.results, rl);
+            for r in rl {
+                x = x & (-1 ^ (1 << r));
+            }
+        }
+        var own_locs: i64[>..] = [];
+        arg_locs(own.params, own.results.n > 2, own_locs);
+        for k in 0..fr.layout.n {
+            var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+            while i >= 0 {
+                let n = ir::Ir::insts()[i];
+                if n.op == ir::Op.ReturnCall {
+                    return 0;
+                }
+                if n.op == ir::Op.Call && member(fs, n.ref) {
+                    let s = ir::Ir::sigs()[ir::Ir::funcs()[n.ref].sig];
+                    if s.results.n > 2 {
+                        x = x & (-1 ^ (1 << RDI.n));
+                    }
+                    var locs: i64[>..] = [];
+                    arg_locs(s.params, s.results.n > 2, locs);
+                    for a in 0..s.params.n {
+                        if locs[a] >= 0 && locs[a] < 16 && !passes_own(entry, own_locs, locs[a], ir::arg(i, a)) {
+                            x = x & (-1 ^ (1 << locs[a]));
+                        }
+                    }
+                } else if (n.op == ir::Op.Call || n.op == ir::Op.CallIndirect) && !(n.next >= 0 && ir::Ir::insts()[n.next].op == ir::Op.Trap) {
+                    let cm = if n.op == ir::Op.Call && masks[n.ref] >= 0 {
+                        masks[n.ref]
+                    } else {
+                        sysv_clobber_mask()
+                    };
+                    x = x & (-1 ^ cm);
+                }
+                i = n.next;
+            }
+        }
+    }
+    return x;
+}
+
+fn member(fs: const i64[:], g: i64) -> bool {
+    for f in fs {
+        if f == g {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether value v is the function's own argument that arrives in register r.
+fn passes_own(entry: ir::Run, own_locs: const i64[:], r: i64, v: i64) -> bool / { ir::Ir } {
+    for p in 0..own_locs.len {
+        if own_locs[p] == r && ir::at(entry, p) == v {
+            return true;
+        }
+    }
+    return false;
+}
+
+// t with the registers of mask x made callee-saved, and preferred last.
+fn preserving(t: const ra::Target&, x: i64, out: ra::Target&) {
+    out.scratch_int = t.scratch_int;
+    out.scratch_float = t.scratch_float;
+    for p in 0..t.pregs.len {
+        out.pregs.push(t.pregs[p]);
+        if (x >> p) & 1 != 0 {
+            out.pregs[p].callee_saved = true;
+        }
+    }
+    for p in t.order {
+        if (x >> p) & 1 == 0 {
+            out.order.push(p);
+        }
+    }
+    for p in t.order {
+        if (x >> p) & 1 != 0 {
+            out.order.push(p);
+        }
+    }
+}
