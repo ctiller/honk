@@ -274,9 +274,10 @@ middle end)".
   values live in registers it does not touch), no alignment padding where no
   SysV call follows, and data-stack tops kept in registers across honk calls
   where the summaries allow. Craig: "/ {Foreign} says exactly where external
-  calls can be reached": a function whose row lacks Foreign reaches no
-  external code, so its whole call subtree may use the honk convention (the
-  row is lowered to a function fact before L2). SysV stays wherever the
+  calls can be reached": a function without the `ext` bit (its row lacks
+  Foreign and Thread and it calls no `/ {}` extern, honkc/le/EFFECTS.md
+  §3.8) reaches no external code, so its whole call subtree may use the honk
+  convention (the bit is recorded by le before rows are erased). SysV stays wherever the
   convention is seen:
   exports, the C runtime and libc, indirect calls (or one honk convention per
   signature), returns_twice and fault paths. Tail calls follow the callee's.
