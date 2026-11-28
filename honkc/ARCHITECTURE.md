@@ -1,4 +1,4 @@
-# honkc: theory of operation (draft for review, round 3)
+# honkc: theory of operation (draft for review, round 4)
 
 What honkc's layers are, what each guarantees, how each is inspected, and how
 passes are built. It governs the compiler's internals only: the language and
@@ -42,7 +42,7 @@ only if L1 keeps its optimizing role (§2).
 | L2 IR | be/ir: CLIF-like SSA (deviations below) with facts | print and parse, round trip tested | `be/ir/verify`, after lowering and after the whole be/opt pipeline | `be/ir/interp`: asserts range/known/instruction facts and the no-store half of ReadOnly/ReadNone; not WillReturn, NoUnwind, ArgMem, NoAlias, ParamReadOnly |
 | L3 Machine | VCode: MInst + ra::Func | a64 print only, in testdata | `ra::verify` (the ra::Func half) | none local: isel_check (x64, its own modules) and the a64 sim test L2 to L5 end to end |
 | L4 Allocated | VCode + ra::Out | none | `ra::check` (x64 only; a64 is unchecked) | ra's test_exec on its own cases |
-| L5 Code | bytes, relocations, objects | objdump goldens | encoder tests vs objdump | native run |
+| L5 Code | bytes, relocations, objects | objdump goldens | x64 encoders vs objdump, a64 vs llvm-mc and llvm-objdump | native run; a64 simulator |
 
 **Who reads L1.** be/lower; the C emitter (honkc/cg), which emits C from the
 tree and never reaches L2; global evaluation (initializers and proof
@@ -103,12 +103,14 @@ be/opt has a validator for most passes and goldens for most
 (`be/testdata/opt/<pass>.clif` and `.opt`, `brk_<pass>.clif` break cases).
 What it lacks:
 
-- **a pass registry covering every pass.** split_slot, sfwd, tailsink,
-  dead_slots, fold_select, zero_guard and select_uses run but are not in the
-  24-entry registry, so no `; skip:` or status names them; pass_status reports
-  every registered pass Validated unconditionally.
+- **every pass separately named.** split_slot, sfwd, tailsink, dead_slots,
+  fold_select, plain, zero_guard and select_uses run under a registered host
+  pass (skipping the host skips them) but cannot be named alone; pass_status
+  reports every registered pass Validated unconditionally.
 - **goldens for every pass.** lockstep, split_slot, tailsink, dead_slots,
-  zero_guard, select_uses and sfwd have no golden or break case.
+  zero_guard, select_uses, fold_select and sfwd are not in the golden runner
+  (sfwd has an 11-case component suite the runner does not recurse into;
+  zero_guard, select_uses and fold_select have unit tests).
 - **a validator for every rewrite.** drop_unreachable has none. (zero_drop
   only clears ZeroEq events and rewrites nothing.)
 - **a data pipeline.** `optimize()` is a hard-coded sequence with conditional
@@ -158,100 +160,99 @@ rewritten and the exit stores placed) and stays one, its analyses moved out.
 
 ## 5. Native stacks and guard pages
 
-Scope: the native targets on hosted operating systems (x64 and the C backend
-on Linux first). The interpreter, the a64 simulator and SPIR-V keep explicit
-checks.
+Scope: native code on hosted operating systems (x64 and the C backend on
+Linux first). The interpreter and SPIR-V keep explicit checks; the a64
+simulator, where all a64 code runs, models a 1 MiB guard and reports overflow
+itself.
 
-**What exists.** `stack(n)` programs already run on a runtime-made mapping of
-guard page, then headroom (128 KiB), then budget (gs_on_stack); the limit the
-explicit check compares with sits at the headroom's top. The main program and
-workers run on OS-provided stacks with an OS guard. A fault in a native stack
-reports `native call stack overflow` and exits 70; Windows' vectored handler
-does the same. x64 data stacks have guard gaps the fault handler does not know,
-so a hit there is a raw SIGSEGV.
+**What exists.** On Linux, `stack(n)` programs run on a runtime-made mapping:
+one guard page, a 128 KiB headroom, then the budget (gs_on_stack); the limit
+the explicit check compares with sits at the headroom's top. Windows uses a
+fiber with an OS guard; other POSIX systems do not switch stacks. The main
+program runs on the OS stack (Linux leaves a 1 MiB guard gap) and workers on
+glibc default stacks (one guard page). A native-stack fault reports
+`native call stack overflow` and exits 70, as Windows' vectored handler does.
+The host gcc (15) enables `-fstack-clash-protection` by default, so C output
+and the runtime are probed; on aarch64 gcc assumes a 64 KiB guard, more than
+gs_on_stack maps. x64 data stacks are 1 GB each regardless of `stack_reserve`,
+with 64 KiB+64 gaps the fault handler does not know (a hit prints a stack
+trace, then SIGSEGV), and x64 has no bulk-growth check like the C path's.
 
-**What the guards protect, step 2 of §6.** These change no check and are sound
-whatever the omission question settles:
+**Step 2a: protection, sound on its own.**
 
-- every native stack has a guard covering the largest frame that can skip it,
-  or larger frames are probed: Cranelift's probestack in x64 and a64 code,
-  `-fstack-clash-protection` for C (a C compiler without it, such as tcc,
-  keeps today's single guard page and its risk). In-cycle frames of 4 KiB and
-  more exist today and can step over a single page;
-- the x64 data stacks are registered with the fault handler (status 70);
-- the worker start order is fixed so a worker no longer overwrites
-  `gs_main_stack_limit` (findings: worker-overwrites-main-stack-limit).
+- x64 data stacks sized from `stack_reserve`/`GS_STACK_RESERVE`, gaps equal to
+  the C path's, a bulk-growth check as cg's, and the regions registered with
+  the fault handler (with what `gs_regions` needs); acceptance:
+  tests/runtime/stack_reserve_pages.honk and bulk_default_overflow.honk on x64.
+- Guards at least as large as the probe distance below (stack kinds whose OS
+  guard is smaller get a runtime guard); gcc's stack-clash flag passed
+  explicitly, with its guard-size parameter matching; tcc keeps today's risk.
+- The worker start-order fix (findings: worker-overwrites-main-stack-limit).
 
-The main program and workers keep OS stacks until the budget question for
-programs without `stack(n)` is settled with honki (findings:
-run-default-stack-budget); runtime-made worker stacks would also need workers
-that are joined (a detached thread gives no point after which its stack can be
-unmapped).
+The main program and workers keep OS stacks until the budget for programs
+without `stack(n)` is settled with honki (findings: run-default-stack-budget);
+runtime-made worker stacks would also need joined workers (a detached
+thread's stack cannot be unmapped at a known point).
 
-**Removing the explicit checks: the guard fault invokes Check::stack.**
-Craig (2026-11-28, findings: check-stack-omission): catching the overflow
-signal is enough for check invocation, in constrained, detectable
-circumstances. The circumstance is a fault in a generated prologue:
+**Step 2b: the guard fault invokes Check::stack.** Craig (2026-11-28,
+findings: check-stack-omission): catching the overflow signal is enough for
+check invocation, in constrained, detectable circumstances. The circumstance:
 
-- **Prologues probe first.** Every function generated code calls into
-  (x64, a64; the C backend through `-fstack-clash-protection` where its frames
-  allow) touches the lowest address of its whole frame before it saves a
-  register, writes a local or calls anything. A frame larger than the guard
-  probes page by page, top down, in the same prologue.
-- **A fault there is a call that does not fit.** The fault handler looks the
-  faulting PC up in a table of prologue ranges the code generator emits. In a
-  prologue, nothing of the callee has run and the caller is at a call
-  boundary, exactly where 09.3 places the check: the handler raises
-  Check::stack there. It unblocks SIGSEGV/SIGBUS (catch frames use `_setjmp`,
-  which keeps the signal mask), records the failure without allocating, and
-  jumps to the innermost catch frame that handles Check::stack (a `with Check`
-  region, a contained worker's frame or `run`'s handlers), skipping `with Abort`
-  frames; with none, it reports `native call stack overflow` and exits 70.
-- **Any other fault ends the process,** as today: runtime and library code (a
-  held malloc or threads lock, a half-done append) and the middle of a
-  generated body are not detectable call boundaries.
-- **The headroom.** The budget ends at an upper guard, which only prologue
-  probes are meant to hit; below it lies the headroom (for runtime and library
-  code running on a nearly full stack), then a lower guard. Generated code that
-  does not fit faults at the upper guard and raises Check::stack; runtime code
-  called from the last frame that fit runs in the headroom, past the upper
-  guard only by a jump the probes never make, and faults only at the lower
-  guard, which ends the process. (An upper "guard" a runtime frame may cross is
-  a reserved-but-mapped page the handler treats as overflow only for prologue
-  PCs; the exact mapping is settled in step 2's design.)
+- **Probes reserve headroom.** Each function generated code calls into (x64,
+  and a64 under its simulator) begins with one probe instruction, a load at
+  `sp - (frame + H)`, before anything else; H is a fixed headroom (tens of KiB)
+  for runtime and library code, and a frame bigger than the guard minus H
+  probes page by page instead. Every probe instruction's address goes in a
+  table the code generator emits per object.
+- **So the only generated fault is a probe.** A function that got past its
+  probe has its frame and H below it: its own stores, its call instructions'
+  return-address pushes, and any runtime or C code it calls (needing less
+  than H) stay above the guard. A guard fault at a probe PC is therefore a call
+  that does not fit, with nothing of the callee run and the caller at the call
+  boundary, where 09.3 places the check.
+- **The handler raises Check::stack there.** On the thread's alternate stack it
+  unblocks SIGSEGV/SIGBUS (catch frames use `_setjmp`, which keeps the mask),
+  records the failure without allocating, and jumps to the innermost catch
+  frame that handles Check::stack (a `with Check` region, a contained
+  worker's frame or `run`'s handlers), skipping `with Abort` frames; with none
+  it reports `native call stack overflow` and exits 70.
+- **Any other fault ends the process,** as today: runtime or library code that
+  needed more than H, or anything not at a probe.
+- **Cost.** One load per call replaces the explicit check's compare against a
+  memory operand and branch; the load touches memory H below the stack
+  pointer. Its cost is measured (icount and time on the recursive benchmarks)
+  before the explicit check is removed; if it loses, H shrinks or the probe
+  moves.
 
-With that, the explicit check goes everywhere generated code runs on a stack
-the runtime knows (its prologue table registered, its guards placed): calls
-into cycles and cyclic `render` alike. It stays an IR operation (`stack_check`,
-printed) so the interpreter and simulators, which have no guard pages, keep
-modelling it, and lowers to nothing on the native targets. Windows (vectored
-handler, a one-shot guard page) and C exports on host threads keep explicit
-checks until each has the same guard, table and handler.
+With that, the explicit check goes in native x64 code on stacks whose probe
+table and guard the runtime registered: calls into cycles and cyclic `render`
+alike. The C backend, Windows and C exports on host threads (whose checks are
+inert today: no per-thread limit) keep explicit checks; C code has no probe
+table. The check stays an IR operation (`stack_check`, printed, replacing a
+bodiless call matched by name in five modules, nine sites), so the interpreter
+keeps modelling it; on native x64 it lowers to nothing and stops being an
+inlining barrier (self-inlining already copies it).
 
 **Spec gaps today, unchanged by this plan.** A contained worker that overflows
-outside a cycle-call check (a large non-cyclic frame, runtime code) hits the
-guard and ends the whole process, though 11.2 says a contained worker contains
-native exhaustion. Check::stack reaches `with Abort` frames (findings:
-check-stack-reaches-abort). An unwind skips intermediate `defer` blocks
-(findings: unwind-skips-defers).
+outside a cycle-call check ends the whole process, though 11.2 says it is
+contained (2b contains the probe case). Check::stack reaches `with Abort`
+frames (findings: check-stack-reaches-abort; 2b's jump skips them). An unwind
+skips intermediate `defer` blocks (findings: unwind-skips-defers).
 
 ## 6. Order of work
 
 1. **Text, registry, pipelines.** L1 spec-body printer with `--dump-after` and
-   its invariant list; be/opt registry covering every pass, goldens for the
-   unregistered ones, a validator for drop_unreachable, pipelines as data,
-   per-pass verify; L2 state printed or retired.
-2. **Stack protection, then fault-invoked Check::stack.** First, sound on its
-   own: x64 data stacks registered, the worker start-order fix, prologue
-   probes. Then the prologue table, the guard and headroom layout, the
-   handler's non-allocating, mask-unblocking jump to the innermost Check
-   frame (skipping Abort frames), and the explicit check lowered to nothing on
-   the native targets; acceptance cases for a handled overflow at a cycle call
-   and at a non-cyclic deep call.
-3. **Allocator.** Operand model extended (late uses, vector class), critical
-   edges split, regalloc2 port behind an adapted ra::check, judged by icount
-   and time per benchmark; ra::check on a64.
-4. **be/opt structure.** combine split; a bce tier or checker.
-5. **Instruction selection.** Decide adoption of Cranelift's x64 instruction
-   set; VCode and allocated-VCode text for the chosen set; port lowering rules;
+   its invariant list; be/opt passes each separately named (split_slot, sfwd,
+   tailsink, dead_slots, fold_select, plain, zero_guard and select_uses run
+   only under a host pass today) and in the golden runner, a validator for
+   drop_unreachable, pipelines as data, per-pass verify; L2 state printed or
+   retired.
+2. **Stacks.** 2a, then 2b (§5).
+3. **Machine IR.** Decide adoption of Cranelift's x64 instruction set and
+   operand model (late uses, vector class); VCode and allocated-VCode text,
+   printed and parsed, for it; ra::check on a64.
+4. **Allocator.** Critical edges split, regalloc2 port behind an adapted
+   ra::check, judged by icount and time per benchmark.
+5. **Instruction selection.** Port the lowering rules for the adopted set,
    then a64.
+6. **be/opt structure.** combine split; a bce tier or checker.
