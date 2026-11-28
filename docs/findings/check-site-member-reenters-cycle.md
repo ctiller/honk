@@ -25,9 +25,16 @@ calls `f(0)`, in k's cycle. `honki run` prints `100`. honkc (main
 8db7b8a63) rejects the program, but for a different reason: its own catch
 lowering's local `__caught_1` (findings/honkc-catch-message-local-in-cycle.md).
 
-Question: does 07.8's rule apply at a check site (or any operation site)
-whose handler member re-enters the cycle, making this program a compile
-error, or only at calls the program writes? Today's honkc sees the
-region owner → member edge, because le's catch lowering calls the member
-from the owner's body, and honkc/le/EFFECTS.md §3.1 keeps that edge (not a
-check-site edge) in tc's cycle set until this is answered.
+Three readings are possible:
+
+1. **Check site.** The rule applies at the failing check, with the locals
+   live there (here `ys`). The program is an error.
+2. **Owner at the `with`.** The rule applies where the handler is
+   installed, with the owner's locals live at the `with`. That is where
+   honkc's catch lowering calls the member today (the region owner's body).
+   This program passes, because no non-fixed local of k is live at its
+   `with`.
+3. **Written calls only.** The rule does not apply. The program passes.
+
+Question: which applies? honkc/le/EFFECTS.md §3.1 keeps reading 2's edge
+(owner → member, as today) in tc's cycle set until this is answered.
