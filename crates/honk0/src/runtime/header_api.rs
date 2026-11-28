@@ -361,6 +361,11 @@ GS_API void gs_rt_start(int argc, char **argv, uint64_t reserve, uint64_t gap,
                         uint64_t budget, int64_t mainregions, int64_t workerregions);
 /* A fresh region, registered to the calling thread program. */
 GS_API uint8_t *gs_reserve_region(gs_stack *stack);
+/* A region its owner mapped and guards, registered to the calling thread
+   program but never unmapped by the runtime; and the owner's unregistering
+   of those starting in the n bytes from lo, before it unmaps them. */
+GS_API void gs_track_region(gs_stack *stack, uint8_t *base, int64_t usable, int64_t size);
+GS_API void gs_forget_regions(const uint8_t *lo, int64_t n);
 /* The calling thread program's stack use, on stderr (GS_STACK_STATS):
    `stacks` is how many of its indexed data stacks exist. */
 GS_API void gs_stack_stats(int64_t stacks);

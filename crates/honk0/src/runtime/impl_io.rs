@@ -197,8 +197,38 @@ GS_API uint8_t *gs_reserve_region(gs_stack *stack) {
     gs_regions[i].size = usable + gs_region_gap;
     gs_regions[i].stack = stack;
     gs_regions[i].committed = p;
+    gs_regions[i].foreign = 0;
     gs_nregions = i + 1;  /* Publish only the initialized entry. */
     return p;
+}
+
+/* A region its owner mapped and guards itself (honkc's x64 data stacks,
+   laid out in one mapping), registered as gs_reserve_region's are, for the
+   fault handler, gs_stack_overflow and gs_trim_memory: usable bytes from
+   base, size with the guard gap. The runtime never unmaps it; the owner
+   forgets it (gs_forget_regions) before unmapping it. */
+GS_API void gs_track_region(gs_stack *stack, uint8_t *base, int64_t usable, int64_t size) {
+    if (gs_nregions >= gs_regions_cap)
+        gs_panic("too many data stack regions");
+    long i = gs_nregions;
+    gs_regions[i].base = base;
+    gs_regions[i].usable = (size_t)usable;
+    gs_regions[i].size = (size_t)size;
+    gs_regions[i].stack = stack;
+    gs_regions[i].committed = base;
+    gs_regions[i].foreign = 1;
+    gs_nregions = i + 1;
+}
+
+/* Unregisters the calling thread program's regions that start in the n
+   bytes from lo, as their owner is about to unmap them. */
+GS_API void gs_forget_regions(const uint8_t *lo, int64_t n) {
+    long k = 0;
+    for (long i = 0; i < gs_nregions; i++) {
+        if ((uintptr_t)gs_regions[i].base - (uintptr_t)lo < (uintptr_t)n) continue;
+        gs_regions[k++] = gs_regions[i];
+    }
+    gs_nregions = k;
 }
 
 /* Explicit rather than on every rewind: short-lived scratch can reuse its

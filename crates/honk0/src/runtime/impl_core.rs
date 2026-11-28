@@ -286,6 +286,8 @@ typedef struct {
        rather than walking the whole reservation. Unused on POSIX, where
        the kernel supplies pages on touch. */
     uint8_t *committed;
+    /* Mapped and unmapped by its owner, not the runtime (gs_track_region). */
+    int foreign;
 } gs_region;
 static GS_TLS gs_region *gs_regions;
 static GS_TLS volatile long gs_nregions;
@@ -379,7 +381,7 @@ GS_API void gs_release_regions(void) {
         gs_region r = gs_regions[i];
         gs_nregions = i;
         gs_regions[i].base = NULL;
-        gs_release_region(&r);
+        if (!r.foreign) gs_release_region(&r);
     }
     free(gs_regions);
     gs_regions = NULL;

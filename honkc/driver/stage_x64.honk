@@ -20,19 +20,38 @@ import .stage_process;
 // No prefix: the glue calls gs_main by its own name.
 let X64_PREFIX: const u8[:] = "";
 
+// The program's `// runtime-define:` lines (a case's, or the root file's
+// in `run` and `build`), as the C path's: its stack budget, data stack
+// reservation and gap among them.
+fn x64_defines(out: u8[>..]&) {
+    if suite::T::st().cur_src >= 0 {
+        cg::extract_runtime_defines(suite::str_text(suite::T::st().cur_src), out);
+    }
+}
+
+// The data stacks' layout (be/lower rz.honk): each stack's bytes,
+// GS_STACK_RESERVE in whole pages as gs_rt_start takes it, and the gap
+// after each, GS_STACK_GAP in whole pages made inaccessible
+// (gs_ir_dstack) with a page and 64 bytes more, so that a whole
+// GS_STACK_GAP of pages lies in it however the stacks' 64-byte stagger
+// falls.
+fn x64_stack_layout() -> i64, i64 {
+    var defs: u8[>..] = [];
+    x64_defines(defs);
+    let c = cg::stack_config_of(defs);
+    let page: i64 = 4096;
+    return c.reserve / page * page, (c.gap + page - 1) / page * page + page + 64;
+}
+
 // The glue unit: the runtime's header, the functions be/lower calls
 // that are static helpers there, and main.
 fn x64_glue(out: u8[>..]&) {
     out.append("#define GS_SEPARATE_RUNTIME 1\n#define GS_NEED_THREADS 1\n#define GS_RUNTIME_VERSION ");
     rt::version(out);
     out.append("\n");
-    if suite::T::st().cur_src >= 0 {
-        // The case's `// runtime-define:` lines, as the C path's (its stack
-        // budget among them).
-        var defs: u8[>..] = [];
-        cg::extract_runtime_defines(suite::str_text(suite::T::st().cur_src), defs);
-        cg::append_defines(defs, out);
-    }
+    var defs: u8[>..] = [];
+    x64_defines(defs);
+    cg::append_defines(defs, out);
     rt::sections(["runtime.h"], out);
     out.append("""
         #include <sys/mman.h>
@@ -86,8 +105,10 @@ fn x64_glue(out: u8[>..]&) {
            the C runtime's are (GS_STACK_RESERVE). A stack every stride
            bytes, each followed by gap bytes whose whole pages are made
            inaccessible: a stack grown past its span faults (be/lower
-           rz.honk's STACK_GAP). */
-        void *gs_ir_dstack(int64_t n, int64_t stride, int64_t gap) {
+           rz.honk's stack_gap()). Main's call comes first and gives the
+           gap a worker's stacks get too. */
+        static int64_t gs_ir_gap;
+        static void *gs_ir_map(int64_t n, int64_t stride, int64_t gap) {
             void *p = mmap(0, (size_t)n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
             if (!p || p == MAP_FAILED) gs_panic("out of memory for the data stacks");
             for (int64_t at = 0; stride > 0 && at + stride <= n; at += stride) {
@@ -96,6 +117,18 @@ fn x64_glue(out: u8[>..]&) {
                 if (hi > lo && mprotect((void *)lo, hi - lo, PROT_NONE) != 0) gs_panic("cannot guard the data stacks");
             }
             return p;
+        }
+        void *gs_ir_dstack(int64_t n, int64_t stride, int64_t gap) {
+            gs_ir_gap = gap;
+            return gs_ir_map(n, stride, gap);
+        }
+        /* The n stacks whose tops are at tops, each of the given bytes and
+           a gap, registered with the runtime as the calling thread
+           program's regions: an overrun into a gap reports that stack's
+           overflow, and trim_memory trims them. */
+        void gs_ir_track_stacks(int64_t *tops, int64_t n, int64_t bytes) {
+            for (int64_t i = 0; i < n; i++)
+                gs_track_region((gs_stack *)&tops[i], (uint8_t *)(intptr_t)tops[i], bytes, bytes + gs_ir_gap);
         }
         /* runtime_ext.h's helpers, static there: math's and std's externs. */
         double gs_sin(double x) { return sin(x); }
@@ -171,21 +204,23 @@ fn x64_glue(out: u8[>..]&) {
             return gs_thread_start(gs_ir_trun, gs_ir_trel, entry, args, size, (int)contained);
         }
         int64_t *gs_ir_thread_stacks(int64_t n, int64_t bytes) {
-            /* Laid out as the main thread's (be/lower rz.honk's STACK_GAP:
+            /* Laid out as the main thread's (be/lower rz.honk's stack_gap():
                guard pages between the stacks, staggered starts). */
-            int64_t gap = 65536 + 64, stride = bytes + gap;
+            int64_t stride = bytes + gs_ir_gap;
             int64_t *t = (int64_t *)calloc((size_t)n + 2, 8);
-            uint8_t *m = (uint8_t *)gs_ir_dstack(n * stride, stride, gap);
+            uint8_t *m = (uint8_t *)gs_ir_map(n * stride, stride, gs_ir_gap);
             if (!t) gs_panic("out of memory for a worker's data stacks");
             t[0] = n * stride;
             t[1] = (int64_t)(intptr_t)m;
             for (int64_t i = 0; i < n; i++) t[2 + i] = (int64_t)(intptr_t)(m + i * stride);
+            gs_ir_track_stacks(t + 2, n, bytes);
             gs_ir_worker_stacks = t + 2;
             return t + 2;
         }
         void gs_ir_thread_stacks_free(int64_t *t) {
             if (!t) return;
             if (gs_ir_worker_stacks == t) gs_ir_worker_stacks = NULL;
+            gs_forget_regions((const uint8_t *)(intptr_t)t[-1], t[-2]);
             munmap((void *)(intptr_t)t[-1], (size_t)t[-2]);
             free(t - 2);
         }
