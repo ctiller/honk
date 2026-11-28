@@ -72,7 +72,9 @@ fn imm_arg(i: i64) -> i64 / { ir::Ir } {
 // scaling instructions folded (-1: none). With no iadd folded, the
 // address is the base itself. An unscaled index that is a single-use
 // `iadd z, c` or `isub z, c` (c a constant) in the same block is z, c
-// going to the displacement (b + (z + c) is b + z + c modulo 2^64).
+// going to the displacement (b + (z + c) is b + z + c modulo 2^64). An
+// iadd of a constant whose other operand is a single-use iadd in the same
+// block is that sum plus the constant: [b + z * s + c] (inner).
 struct Amode {
     base: i64,
     index: i64 = -1,
@@ -81,13 +83,20 @@ struct Amode {
     add: i64 = -1,
     mul: i64 = -1,
     off: i64 = -1,   // an iadd or isub of the index and a constant, folded into disp
+    inner: i64 = -1,   // the iadd of base and index under add's constant
 }
 
-// The scale a single-use I64 imul by 1, 2, 4 or 8 or ishl by 0..3 in
-// block blk gives value v (its scaled operand), or 0.
-fn scaled(vc: const VCode&, v: i64, blk: i64) -> i64, i64 / { ir::Ir } {
+// The scale an I64 imul by 1, 2, 4 or 8 or ishl by 0..3 gives value v
+// (its scaled operand), or 0. Only one that is single-use in block blk or
+// fused (every use of it folded: fold_decide), unless any (fold_decide's
+// count of such uses).
+fn scaled(vc: const VCode&, v: i64, blk: i64, any: bool) -> i64, i64 / { ir::Ir } {
     let d = def_inst(v);
-    if d < 0 || vc.uses[vidx(vc, v)] != 1 || ir::Ir::insts()[d].blk != blk {
+    if d < 0 {
+        return 0, -1;
+    }
+    let single = vc.uses[vidx(vc, v)] == 1 && ir::Ir::insts()[d].blk == blk;
+    if !any && !single && !is_fused(vc, d) {
         return 0, -1;
     }
     let n = ir::Ir::insts()[d];
@@ -105,6 +114,10 @@ fn scaled(vc: const VCode&, v: i64, blk: i64) -> i64, i64 / { ir::Ir } {
 }
 
 fn amode(vc: const VCode&, i: i64) -> Amode / { ir::Ir } {
+    return amode_at(vc, i, false);
+}
+
+fn amode_at(vc: const VCode&, i: i64, any: bool) -> Amode / { ir::Ir } {
     let n = ir::Ir::insts()[i];
     let ak = if n.op == ir::Op.Load {
         0
@@ -120,28 +133,49 @@ fn amode(vc: const VCode&, i: i64) -> Amode / { ir::Ir } {
     let x = ir::arg(d, 0);
     let y = ir::arg(d, 1);
     if imm_const(y) && fits_imm32(const_of(y) + n.imm) {
-        return Amode { base: x, disp: const_of(y) + n.imm, add: d };
+        return amode_const(vc, x, const_of(y) + n.imm, d, n.blk, any);
     }
     if imm_const(x) && fits_imm32(const_of(x) + n.imm) {
-        return Amode { base: y, disp: const_of(x) + n.imm, add: d };
+        return amode_const(vc, y, const_of(x) + n.imm, d, n.blk, any);
     }
-    let sy, iy = scaled(vc, y, n.blk);
+    return amode_sum(vc, x, y, n.imm, d, n.blk, any);
+}
+
+// The memory operand of p + disp, iadd d: [p + disp], or p's own sum when
+// p is a single-use iadd in block blk of two non-constants.
+fn amode_const(vc: const VCode&, p: i64, disp: i64, d: i64, blk: i64, any: bool) -> Amode / { ir::Ir } {
+    let e = def_inst(p);
+    if e < 0 || ir::Ir::insts()[e].op != ir::Op.Iadd || vc.uses[vidx(vc, p)] != 1 || ir::Ir::insts()[e].blk != blk {
+        return Amode { base: p, disp: disp, add: d };
+    }
+    if imm_const(ir::arg(e, 0)) || imm_const(ir::arg(e, 1)) {
+        return Amode { base: p, disp: disp, add: d };
+    }
+    var m = amode_sum(vc, ir::arg(e, 0), ir::arg(e, 1), disp, d, blk, any);
+    m.inner = e;
+    return m;
+}
+
+// The memory operand of x + y + disp, iadd d: one of them the base, the
+// other the index, scaled or with a constant taken into disp when it can.
+fn amode_sum(vc: const VCode&, x: i64, y: i64, disp: i64, d: i64, blk: i64, any: bool) -> Amode / { ir::Ir } {
+    let sy, iy = scaled(vc, y, blk, any);
     if sy > 0 {
-        return Amode { base: x, index: iy, scale: sy, disp: n.imm, add: d, mul: def_inst(y) };
+        return Amode { base: x, index: iy, scale: sy, disp: disp, add: d, mul: def_inst(y) };
     }
-    let sx, ix = scaled(vc, x, n.blk);
+    let sx, ix = scaled(vc, x, blk, any);
     if sx > 0 {
-        return Amode { base: y, index: ix, scale: sx, disp: n.imm, add: d, mul: def_inst(x) };
+        return Amode { base: y, index: ix, scale: sx, disp: disp, add: d, mul: def_inst(x) };
     }
-    let zy, cy, oy = offset_of(vc, y, n.blk);
-    if oy >= 0 && fits_imm32(cy + n.imm) {
-        return Amode { base: x, index: zy, scale: 1, disp: cy + n.imm, add: d, off: oy };
+    let zy, cy, oy = offset_of(vc, y, blk);
+    if oy >= 0 && fits_imm32(cy + disp) {
+        return Amode { base: x, index: zy, scale: 1, disp: cy + disp, add: d, off: oy };
     }
-    let zx, cx, ox = offset_of(vc, x, n.blk);
-    if ox >= 0 && fits_imm32(cx + n.imm) {
-        return Amode { base: y, index: zx, scale: 1, disp: cx + n.imm, add: d, off: ox };
+    let zx, cx, ox = offset_of(vc, x, blk);
+    if ox >= 0 && fits_imm32(cx + disp) {
+        return Amode { base: y, index: zx, scale: 1, disp: cx + disp, add: d, off: ox };
     }
-    return Amode { base: x, index: y, scale: 1, disp: n.imm, add: d };
+    return Amode { base: x, index: y, scale: 1, disp: disp, add: d };
 }
 
 // v as z + c: a single-use I64 `iadd z, c` or `isub z, c` (c an iconst of
@@ -178,9 +212,36 @@ fn flag_to_branch(vc: const VCode&, i: i64) -> bool / { ir::Ir } {
 
 // The folding decisions over function f, once uses are counted: address
 // computations a memory operand takes are marked fused (not lowered),
-// flags a branch reads are marked in flag_br.
+// flags a branch reads are marked in flag_br. A scaling every use of which
+// is a memory operand's index, whatever its block, is fused first: each
+// operand scales its operand itself (free in [base + index * scale]).
 fn fold_decide(f: i64, vc: VCode&) / { ir::Ir } {
     let fr = ir::Ir::funcs()[f];
+    var folds: i64[>..] = [];
+    folds.resize(vc.fused.len, 0);
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            let op = ir::Ir::insts()[i].op;
+            if op == ir::Op.Load || op == ir::Op.Store {
+                let m = amode_at(vc, i, true);
+                if m.mul >= 0 {
+                    folds[inst_index(vc, m.mul)]++;
+                }
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            let x = inst_index(vc, i);
+            if folds[x] > 0 && folds[x] == vc.uses[vidx(vc, ir::res(i, 0))] {
+                vc.fused[x] = true;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
     for k in 0..fr.layout.n {
         var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
         while i >= 0 {
@@ -195,6 +256,9 @@ fn fold_decide(f: i64, vc: VCode&) / { ir::Ir } {
                 }
                 if m.off >= 0 {
                     vc.fused[inst_index(vc, m.off)] = true;
+                }
+                if m.inner >= 0 {
+                    vc.fused[inst_index(vc, m.inner)] = true;
                 }
             } else if ext_load(vc, i) >= 0 {
                 vc.fused[inst_index(vc, ext_load(vc, i))] = true;
