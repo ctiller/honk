@@ -503,14 +503,9 @@ impl<'a> Optimizer<'a> {
         if self.ast.functions[k_sf].checkfree && !into_checkfree {
             return None;
         }
-        // A program with a `stack(n)` budget runs on a stack of its own.
-        if self
-            .ast
-            .surface
-            .programs
-            .get(&k_sf)
-            .is_some_and(Option::is_some)
-        {
+        // Every non-`main` `program` (with `stack(n)` or the target's default
+        // budget, language §11.3) runs on a stack of its own.
+        if self.ast.surface.programs.contains_key(&k_sf) {
             return None;
         }
         let k_uses = self.ast.fnspecs[k_spec_id].uses;

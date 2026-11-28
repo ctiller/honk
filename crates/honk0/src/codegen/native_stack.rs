@@ -62,11 +62,19 @@ impl CodeGen<'_> {
         )
     }
 
-    /// The `stack(n)` budget of the program `sp` is, when it has one.
+    /// The native-stack budget of the program `sp` is (`stack(n)`, or the
+    /// target's 8 MiB default on programs other than `main`, language §11.3).
     pub fn program_budget(&self, sp: FnSpecId) -> Option<i64> {
         let sf = self.ast.fnspecs[sp].sf;
-        let node = (*self.ast.surface.programs.get(&sf)?)?;
-        budget_value(self.ast, node)
+        match *self.ast.surface.programs.get(&sf)? {
+            Some(node) => budget_value(self.ast, node),
+            None if !(self.ast.functions[sf].name == "main"
+                && self.ast.functions[sf].ns.is_empty()) =>
+            {
+                Some(8 * 1024 * 1024)
+            }
+            None => None,
+        }
     }
 
     /// The C function `name`, a program with a budget, as a wrapper running

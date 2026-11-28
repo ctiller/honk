@@ -23,8 +23,7 @@ fn exec(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -> Out
     let n = a.nodes[e];
     match n.e {
         Block b => {
-            // Deferred statements run at the block's exit, however it exits
-            // (language §6.6).
+            // Deferred statements run on structured or unwinding exit (§6.6).
             let dmark = st.dn;
             let base = st.sp;
             let smark = top(st);
@@ -55,9 +54,10 @@ fn exec(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -> Out
                 st.sp = base + o.code;
                 o = normal();
             }
+            if st.dn > dmark && !runs_defers(o.k) { st.dn = dmark; }
             if st.dn > dmark {
                 let mark = st.sp;
-                let d = { let sv = st.eq_mat; st.eq_mat = false; let r = run_defers(g, a, src, st, dmark); st.eq_mat = sv; r };
+                let d = { let sv = st.eq_mat; st.eq_mat = false; let r = run_defers(g, a, src, st, dmark, o.k == OUT_UNWIND || (o.k == OUT_RETFROM && o.o != 0)); st.eq_mat = sv; r };
                 if d.k != OUT_NORMAL { return d; }
                 st.sp = mark;
             }
@@ -97,7 +97,7 @@ fn exec(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -> Out
                 let w = if r.val >= 0 { hchk::size(g, g.nty[r.val]) } else { 0 };
                 for k in 0..w { put(st, st.frame, g.mens[3 * i + 2] + k, st.vs[st.sp - w + k]); }
                 let mark = st.sp;
-                let o = eval(g, a, src, st, g.mens[3 * i + 1]);
+                let o = eval_spec(g, a, src, st, g.mens[3 * i + 1]);
                 let holds = o.k == OUT_NORMAL && pop_bits(st) != 0;
                 st.sp = mark;
                 record(st, OB_ENSURES, n.pos, o, holds);
@@ -152,9 +152,9 @@ fn exec(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -> Out
                 if gen && !convert_result(g, st, g.nty[v], if r.vals.n == 1 { rt } else { tuple_field(g, rt, i) }) { return stuck(); }
                 if !gen && (!convert(g, st, g.nty[v], dst) || !copy_returned(g, st, v, dst)) { return stuck(); }
             }
-            // `return r from f` (language §7.9), and a block's plain return
-            // (§7.6), unwind to the innermost f.
-            if g.nx[e] >= 0 { return Out { k: OUT_RETFROM, code: g.nx[e], s: -1, o: 0, pos: n.pos }; }
+            // `return r from f` (language §7.9, o: 1) unwinds; a block's plain
+            // `return` (§7.6, o: 0) is a lexical exit (§6.6).
+            if g.nx[e] >= 0 { return Out { k: OUT_RETFROM, code: g.nx[e], s: -1, o: if r.from.parts > 0 { 1 } else { 0 }, pos: n.pos }; }
             return Out { k: OUT_RETURN, code: 0, s: -1, o: 0, pos: n.pos };
         },
         Break b => {
@@ -231,7 +231,7 @@ fn exec(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -> Out
                 if r.k != OUT_NORMAL { return r; }
             }
             let mark = st.sp;
-            let o = eval(g, a, src, st, x.expr);
+            let o = eval_spec(g, a, src, st, x.expr);
             let holds = o.k == OUT_NORMAL && pop_bits(st) != 0;
             st.sp = mark;
             record_ob(g, a, src, st, OB_ASSERT, n.pos, INST_NONE, x.expr, o, holds);
@@ -265,11 +265,11 @@ fn run_calc(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, steps: has
         let step = a.calcs[k];
         if step.by >= 0 { let r = ghost(g, a, src, st, step.by); if r.k != OUT_NORMAL { st.sp = mark; return r; } }
         if step.lhs >= 0 {
-            let o = eval(g, a, src, st, step.lhs);
+            let o = eval_spec(g, a, src, st, step.lhs);
             if o.k != OUT_NORMAL { record(st, OB_CALC, step.pos, o, false); st.sp = mark; return ghost_result(o); }
             prev = pop(st);
         }
-        let o = eval(g, a, src, st, step.rhs);
+        let o = eval_spec(g, a, src, st, step.rhs);
         if o.k != OUT_NORMAL { record(st, OB_CALC, step.pos, o, false); st.sp = mark; return ghost_result(o); }
         let cur = pop(st);
         let t = g.calc_ty[k];
@@ -439,7 +439,7 @@ fn run_var(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, ini
 // value stack, bound to its binder's slot; leaves the bool on the stack.
 fn eval_pred(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, pred: i64, size: i64) -> Out {
     store(st, st.frame, g.nx[pred], size);   // the binder's slot
-    return eval(g, a, src, st, pred);
+    return eval_spec(g, a, src, st, pred);
 }
 
 // The cell a reference binding, field or element is: where `.=` stores.
@@ -554,7 +554,7 @@ fn run_head(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, body: i64,
                 match n.e {
                     Contract c => {
                         let mark = st.sp;
-                        let o = eval(g, a, src, st, c.expr);
+                        let o = eval_spec(g, a, src, st, c.expr);
                         let ok = o.k == OUT_NORMAL;
                         let v = if ok { pop(st) } else { unit_cell() };
                         st.sp = mark;

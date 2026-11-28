@@ -33,25 +33,26 @@ GS_API void gs_catch_end(int64_t depth) {
     if (gs_ncatch > depth) gs_ncatch = depth;
 }
 
-/* A failed check goes to the nearest Check frame; failing that, it and an
-   abort go to the nearest Abort frame. With neither, gs_fail goes on. */
+/* A failed check goes to the nearest Check frame; failing that, any check
+   other than Check::stack (kind 7) and an abort go to the nearest Abort
+   frame (or the compile-time evaluator's outer frame). */
 static void gs_catch_throw(const void *msg, int64_t len) {
     int kind = gs_fail_kind;
     gs_fail_kind = 0;
     int64_t at = -1;
     if (kind != 0) {
         for (int64_t i = gs_ncatch - 1; i >= 0 && at < 0; i--)
-            if (gs_catches[i].check) at = i;
+            if (gs_catches[i].check == 1) at = i;
     }
     for (int64_t i = gs_ncatch - 1; i >= 0 && at < 0; i--)
-        if (!gs_catches[i].check) at = i;
+        if (gs_catches[i].check != 1 && (kind != 7 || gs_catches[i].check == 2)) at = i;
     if (at < 0) return;
     free(gs_caught_text);
     gs_caught_text = (uint8_t *)malloc((size_t)(len > 0 ? len : 1));
     if (!gs_caught_text) gs_panic("out of memory recording an abort");
     if (len) memcpy(gs_caught_text, msg, (size_t)len);
     gs_caught_len = len;
-    gs_caught_k = gs_catches[at].check ? kind : 0;
+    gs_caught_k = gs_catches[at].check == 1 ? kind : 0;
     gs_caught_fail_k = kind;
     for (int i = 0; i < 3; i++) gs_caught_a[i] = gs_fail_args[i];
     gs_ncatch = at;

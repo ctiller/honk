@@ -51,36 +51,19 @@ fn eval_call(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, c
     }
     let base = st.sp;
     let lmark = st.ln;
+    let fmark = st.fenv_n;
     let f0 = arg_case(g, e, g.naux[e]);
     let pa = push_call(g, a, src, st, e, f0, callee, args);
-    if pa.k != OUT_NORMAL { st.ln = lmark; return pa; }
+    if pa.k != OUT_NORMAL { st.ln = lmark; st.fenv_n = fmark; return pa; }
     let f = dispatched(g, st, e, base, f0);
-    if f < 0 { st.ln = lmark; return stuck(); }
-    if !case_by_value(g, st, e, base, f0, f) { st.ln = lmark; return stuck(); }
+    if f < 0 { st.ln = lmark; st.fenv_n = fmark; return stuck(); }
+    if !case_by_value(g, st, e, base, f0, f) { st.ln = lmark; st.fenv_n = fmark; return stuck(); }
     st.rt_check = g.nx[e] == 2 && g.nres[e] != hchk::R_FCALL;   // marked by the checker: `f(x) by { runtime_check(); }`
-    // A function value runs under the handlers where it was passed
-    // (effects §3.4): theirs, copied above those installed since.
-    let hdepth = pa.code;
-    let saved_hn = st.hn;
-    if hdepth >= 0 && hdepth < st.hn {
-        for i in 0..hdepth {
-            let h = st.hs[i];
-            if st.hn < st.hs.len { st.hs[st.hn] = h; } else { st.hs.push(h); }
-            st.hn++;
-        }
-        // Those of the capabilities its bound names, the receiver's (§3.4).
-        for j in 0..g.frecv.len / 2 {
-            if g.frecv[2 * j] != e { continue; }
-            for i in hdepth..saved_hn {
-                let h = st.hs[i];
-                if h.cap != g.frecv[2 * j + 1] { continue; }
-                if st.hn < st.hs.len { st.hs[st.hn] = h; } else { st.hs.push(h); }
-                st.hn++;
-            }
-        }
-    }
+    let saved_hn, saved_hf = enter_fcall_handlers(g, st, e, pa.o, pa.code);
     var r = call_fn(g, a, src, st, f, base, pos, true, pa.s);
     st.hn = saved_hn;
+    st.hfloor = saved_hf;
+    st.fenv_n = fmark;
     var j = lmark;
     while drops(r.k) && j < st.ln {
         let x = st.lent[3 * j + 2];
@@ -100,6 +83,7 @@ fn push_call(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, f
     let fi = g.fns[f];
     var k = 0;
     var link: i64 = -2;
+    var hfloor = 0;
     var hdepth = -1;
     if g.nres[e] == hchk::R_FCALL {
         // `F(args)`: its home, from the slot the instance was given (§7.6).
@@ -108,6 +92,7 @@ fn push_call(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, f
         let c = cell(st, fr, g.nx[e] % 65536);
         link = c.s;
         if c.s >= 0 && !valid(st, c.s, c.b) { return stuck(); }
+        hfloor = c.o;
         hdepth = c.n;
     }
     let hb = g.nfh[e];
@@ -179,17 +164,15 @@ fn push_call(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, f
                 while c >= 0 && st.sfn[c] != g.fns[x].outer { c = st.slink[c]; }
                 h = c;
             } else if kind == hchk::H_SLOT {
-                let fr = up(st, x / 65536);
+                let fr = up(st, (x / 65536) % 256);
                 h = if fr >= 0 { cell(st, fr, x % 65536).s } else { -1 };
             }
-            // n: the handlers in force where it is passed, which handle what
-            // it performs (effects §3.4); one passed on keeps its own.
-            var hn = st.hn;
-            if kind == hchk::H_SLOT { let fr = up(st, x / 65536); if fr >= 0 { hn = cell(st, fr, x % 65536).n; } }
-            push(st, Cell { t: -3, s: h as i32, o: 0, n: hn as i32, b: if h >= 0 { serial_of(st, h) } else { 0 } });
+            // o..n: its passer handler snapshot in st.fenv (effects §3.4).
+            let elo, ehi = pack_fval_env(g, st, kind, x);
+            push(st, Cell { t: -3, s: h as i32, o: elo as i32, n: ehi as i32, b: if h >= 0 { serial_of(st, h) } else { 0 } });
         }
     }
-    return Out { k: OUT_NORMAL, code: hdepth, s: link, o: 0, pos: 0 };
+    return Out { k: OUT_NORMAL, code: hdepth, s: link, o: hfloor, pos: 0 };
 }
 
 // `become f(args)` (language §7.12): the call's arguments are evaluated,
@@ -203,7 +186,12 @@ fn run_become(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, call: i6
             let mark = st.sp;
             let pa = push_call(g, a, src, st, call, g.naux[call], c.callee, c.args);
             if pa.k != OUT_NORMAL { return pa; }
-            return Out { k: OUT_RETURN, code: g.naux[call], s: pa.s, o: BECOME + st.sp - mark, pos: a.nodes[call].pos };
+            let n = st.sp - mark;
+            if pa.code >= 0 {
+                push(st, Cell { t: -4, s: -1, o: pa.o as i32, n: pa.code as i32, b: call as! u64 });
+                return Out { k: OUT_RETURN, code: g.naux[call], s: pa.s, o: BECOME + n, pos: a.nodes[call].pos, ceil: 1 };
+            }
+            return Out { k: OUT_RETURN, code: g.naux[call], s: pa.s, o: BECOME + n, pos: a.nodes[call].pos };
         },
         _ => {},
     }
@@ -215,20 +203,26 @@ fn becomes(r: Out) -> bool { return r.k == OUT_RETURN && r.o >= BECOME; }
 // A call of f, its arguments at vs[base..], and of each function a
 // `become` hands on to, in turn: one native frame for the chain.
 fn call_fn(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, f: i64, base: i64, pos: i64, checked: bool, link0: i64) -> Out {
-    let sv = st.f32_adapt; let sv2 = st.eq_mat; st.f32_adapt = false; st.eq_mat = false; let r = finish_calls(g, a, src, st, call_once(g, a, src, st, f, base, pos, checked, link0), base); st.f32_adapt = sv; st.eq_mat = sv2; return r;
+    let sv = st.f32_adapt; let sv2 = st.eq_mat; st.f32_adapt = false; st.eq_mat = false; let r = catch_here(g, a, src, st, finish_calls(g, a, src, st, call_once(g, a, src, st, f, base, pos, checked, link0), base)); st.f32_adapt = sv; st.eq_mat = sv2; return r;
 }
 
 // Completes tail calls at the boundary of the function or member that
 // produced them, keeping the result for that boundary's caller.
 fn finish_calls(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, first: Out, base: i64) -> Out {
     var r = first;
+    let saved_hn = st.hn;
+    let saved_hf = st.hfloor;
     while becomes(r) {
+        let bcall = if r.ceil == 1 { pop(st) } else { Cell { t: -4, s: -1, o: 0, n: -1, b: 0 } };
         let n = r.o - BECOME;
         let top = st.sp - n;
         for i in 0..n { st.vs[base + i] = st.vs[top + i]; }
         st.sp = base + n;
-        r = call_once(g, a, src, st, r.code, base, r.pos, true, r.s);
+        if bcall.n >= 0 { enter_become_handlers(g, st, bcall.b as! i64, bcall.o, bcall.n, saved_hn); }
+        r = catch_here(g, a, src, st, call_once(g, a, src, st, r.code, base, r.pos, true, r.s));
     }
+    st.hn = saved_hn;
+    st.hfloor = saved_hf;
     return r;
 }
 
@@ -477,8 +471,8 @@ fn call_once(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, f: i64, b
     st.depth--;
     // The result's cells sit above base; the frame and every storage made
     // since go.
-    end_arrays(st, frame, saved_frame, amark, base, if r.k == OUT_NORMAL || r.k == OUT_RETURN || r.k == OUT_RETFROM { st.sp - base } else { 0 });
-    free_from(st, frame);
+    end_arrays(st, frame, saved_frame, amark, base, if r.k == OUT_NORMAL || r.k == OUT_RETURN || r.k == OUT_RETFROM || r.k == OUT_UNWIND { st.sp - base } else { 0 });
+    if r.k == OUT_UNWIND || r.k == OUT_RETFROM { end_scope(st, frame, base, normal()); } else { free_from(st, frame); }
     st.sfn[frame] = -1;   // (no longer an activation, active_spec)
     st.frame = saved_frame;
     st.cur = caller;
@@ -512,7 +506,7 @@ fn run_body(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, f: i64, po
             let c = a.contracts[hast::at(a, fd.contracts, i)];
             match c.kind {
                 Requires => {
-                    let o = eval(g, a, src, st, c.expr);
+                    let o = eval_spec(g, a, src, st, c.expr);
                     let holds = o.k == OUT_NORMAL && pop_bits(st) != 0;
                     record_ob(g, a, src, st, OB_REQUIRES, pos, INST_NONE, c.expr, o, holds);
                     if o.k == OUT_NORMAL && !holds { failed = true; }
@@ -547,7 +541,7 @@ fn run_body(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, f: i64, po
     // Check::contract where it arises.
     if mc >= 0 {
         let c = a.contracts[mc];
-        let o = eval(g, a, src, st, c.expr);
+        let o = eval_spec(g, a, src, st, c.expr);
         if o.k == OUT_FUEL { return o; }
         let ok = o.k == OUT_NORMAL;
         let v = if ok { pop(st) } else { unit_cell() };
@@ -612,7 +606,7 @@ fn run_body(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, f: i64, po
         let c = a.contracts[hast::at(a, fd.contracts, i)];
         match c.kind {
             Ensures => {
-                let o = eval(g, a, src, st, c.expr);
+                let o = eval_spec(g, a, src, st, c.expr);
                 let holds = o.k == OUT_NORMAL && pop_bits(st) != 0;
                 record_ob(g, a, src, st, OB_ENSURES, c.pos, INST_NONE, c.expr, o, holds);
                 if o.k == OUT_NORMAL && !holds {
