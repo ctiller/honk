@@ -1,4 +1,4 @@
-# honkc: theory of operation (draft for review, round 2)
+# honkc: theory of operation (draft for review, round 3)
 
 What honkc's layers are, what each guarantees, how each is inspected, and how
 passes are built. It governs the compiler's internals only: the language and
@@ -11,194 +11,223 @@ honkc's own (targets §5.3).
 1. **Every layer has a syntax.** Each representation can be printed; the ones
    passes run on can also be parsed, so a pass's input and output are files to
    read, diff and snapshot. Where printing loses state a pass reads, that state
-   is either printed or removed (§2, L2).
+   is printed or removed.
 2. **Every layer has a verifier, and an oracle where one can exist.** The
    verifier states the layer's invariants and runs after every pass. The oracle
    executes the layer (an interpreter or simulator) or, failing that, the
    layer's output is checked end to end against honki.
-3. **Passes are small and validated.** A pass does one kind of rewrite and has
-   a one-paragraph statement (when it applies, what it produces, why the result
-   is equal) and a validator that re-derives the statement from before and
-   after. Analyses are helpers, not passes: a pass is the unit whose before and
-   after are both valid programs of its layer.
+3. **Passes are small and validated.** A pass does one kind of rewrite, has a
+   one-paragraph statement (when it applies, what it produces, why the result
+   is equal) and a validator that re-derives it from before and after.
+   Analyses are helpers; a pass is the unit whose before and after are both
+   valid programs of its layer.
 4. **Pipelines are data.** A pass order is a printable list, the same one the
    driver, `--print-after=<pass>` and the golden tests use, so a regression
    bisects to one pass and one file.
-5. **Shaped for porting.** The IR and machine layers follow Cranelift's
-   closely enough to port its algorithms, adopting its representations where a
-   port needs them (§4).
+5. **Shaped for porting.** The IR and machine layers follow Cranelift's closely
+   enough to port its algorithms, adopting its representations where a port
+   needs them (§4).
+
+**L1 is the exception, for now.** The tree (L1) has passes (honkc/opt's honk0
+ports, bce) that are neither parseable-input passes nor validated. This plan
+gives L1 text and a verifier, not parsing or per-pass validators; those come
+only if L1 keeps its optimizing role (§2).
 
 ## 2. The layers
 
 | Layer | Representation | Text today | Verifier today | Oracle |
 |---|---|---|---|---|
-| L0 Surface | core pool tree after load/resolve | `honkc dump` (d0, Honk source; omits prelude and stdlib decls) | none separate (resolve is a pass) | none: dump to parse round trip not tested |
-| L1 Elaborated | the same tree after erase, le, tc, opt, bce: live FnSpecs, types, rights, roots, `nobc` | d0 is a port of honk0's `check --dump-after <stage>` but is wired only after load | none stated | end to end against honki (honk0 is no oracle for opt: it runs the same ported passes) |
-| L2 IR | be/ir: CLIF-like SSA (deviations below) with facts | print and parse, round trip tested | `be/ir/verify`, once after the whole be/opt pipeline | `be/ir/interp`, asserting range/known/insn facts and ReadOnly/ReadNone (not WillReturn, NoUnwind, ArgMem, NoAlias, ParamReadOnly) |
+| L0 Surface | core pool tree after load/resolve | `honkc dump` (d0, Honk source; omits prelude and stdlib decls) | none separate (resolve is a pass) | none: dump to parse is not tested |
+| L1 Elaborated | the same tree after erase, le, tc, proofs, opt, bce: live FnSpecs (bodies are clones), types, rights, roots, `nobc` | none: d0 (a port of honk0's dump module) prints top-level declarations, not spec bodies | none stated | end to end against honki (honk0 runs the same ported passes, so it is no oracle for opt) |
+| L2 IR | be/ir: CLIF-like SSA (deviations below) with facts | print and parse, round trip tested | `be/ir/verify`, after lowering and after the whole be/opt pipeline | `be/ir/interp`: asserts range/known/instruction facts and the no-store half of ReadOnly/ReadNone; not WillReturn, NoUnwind, ArgMem, NoAlias, ParamReadOnly |
 | L3 Machine | VCode: MInst + ra::Func | a64 print only, in testdata | `ra::verify` (the ra::Func half) | none local: isel_check (x64, its own modules) and the a64 sim test L2 to L5 end to end |
 | L4 Allocated | VCode + ra::Out | none | `ra::check` (x64 only; a64 is unchecked) | ra's test_exec on its own cases |
 | L5 Code | bytes, relocations, objects | objdump goldens | encoder tests vs objdump | native run |
 
-**Consumers fix the layering.** Two consumers read L1: be/lower and the C
-emitter (honkc/cg), which emits C from the tree and never reaches L2. bce runs
-on the tree after honkc/opt has inlined, and reasons over the inlined bodies.
-So the tree is not just a front end:
+**Who reads L1.** be/lower; the C emitter (honkc/cg), which emits C from the
+tree and never reaches L2; global evaluation (initializers and proof
+evaluation at compile time, after opt and bce); the proof checker and its Lean
+export; fuzzer generation and `opt-obligations`. bce runs on the tree after
+honkc/opt has inlined and reasons over the inlined bodies. So:
 
 - **honkc/opt's honk0 ports** (fold, inliner, basecase, TRE, reassoc, loop
-  shaping; unvalidated) stay on the tree while cg needs them: TRE is how cg
-  makes a self `become` a loop, loop shaping's marks are read only by cg, and
-  the tree inliner feeds bce. They move to L2 only with a C path built on L2
-  and an interprocedural bce, which this document does not propose.
+  shaping; unvalidated) stay on the tree. TRE is how cg makes a self `become` a
+  loop; loop shaping's marks (countdown, sum reduction) are read only by cg,
+  while its strip-mining is a tree rewrite every consumer sees; the tree
+  inliner feeds bce. They could move to L2 only with a C path built on L2 and
+  an interprocedural bce, which this plan does not propose. Because global
+  evaluation runs their output at compile time, their bugs are observable
+  there too.
 - **honkc/opt's plan producers** (metadata, stride, global scalar, aggregate
-  pack, pool origin, relative null, non-null reference) each have an
-  independent checker and adversarial tests, and be/lower re-validates them at
-  the point of use. They are lowering directives keyed on tree identities
-  ("reuse this producer's slots"), not facts about values: L2's facts never
-  change what an instruction does and cannot say "this load equals that one" or
-  "no write reaches this header". They stay directives.
+  pack, pool origin, relative null, non-null reference) are lowering
+  directives keyed on tree identities ("reuse this producer's slots"), not
+  facts about values: L2's facts never change what an instruction does and
+  cannot say "this load equals that one". Metadata, stride, global scalar and
+  aggregate pack have a separate checker module; relative null, non-null
+  reference and pool origin keep plan and check in one file. At the point of
+  use be/lower re-runs the same checker; it is a re-check, not an independent
+  one. They stay directives.
 - **bce's conclusions** reach L2 as facts at tier `proven` by default
   (be/lower facts.honk), while bce itself is unvalidated. Its facts get their
   own tier, or bce a checker, before more is routed through facts.
 
-**L1 text.** Hook d0 after le, tc, opt and bce (`--dump-after`, as honk0 has),
-printing each live spec monomorphic with types, rights, spec names, lowered
-handlers and `nobc` marks. Print-only, with golden snapshots per stage; parsing
-it back is not planned. The L1 verifier is a named list of invariants
-(written down as part of this step), checked after each stage.
+**L1 text.** A printer that walks live FnSpec bodies (the clones le, tc, opt
+and bce rewrite), reusing d0's node printer, with each spec monomorphic and
+its types, rights, spec names, lowered handlers and `nobc` marks; hooked after
+each stage (`--dump-after`, as honk0 has). Print-only, with golden snapshots.
+The L1 verifier is a named list of invariants written with it.
 
 **L2 is CLIF-like, not CLIF.** It differs in text (`call %f` without function
-references, `sym_addr`, `data` and `declare` lines, no calling conventions,
-memory flags or source locations) and in ops (`inarrow` truncates where CLIF's
-narrows saturate, `reduce_add`, `data_addr`, function-level facts). It already
-has `trapz`/`trapnz`. Policy: keep the non-CLIF ops where Honk needs them, and
-spell anything CLIF has as CLIF does. Three pieces of L2 state are not printed
-but read by passes: the ZeroEq event table (relative-null transport), a fact's
-`why`, and `body_generation`. Each is printed or retired before L2 goldens are
-claimed complete.
+references; `sym_addr` for function and data addresses; `data` and `declare`
+lines; no calling conventions, memory flags or source locations) and in ops
+(`inarrow` truncates where CLIF's narrows saturate; `reduce_add`;
+function-level facts). It has `trapz`/`trapnz`. Policy: keep non-CLIF ops where
+Honk needs them, and spell anything CLIF has as CLIF does. Unprinted state that
+changes what passes do: the ZeroEq event table (relative-null transport),
+`body_generation` (fold_select checks it) and the fact configuration
+(`FactCfg`: the trusted tier, whether facts are checked, which inlining then
+refuses, and the scratch and restore objects that define ReadOnly). A fact's
+`why` is unprinted but only carried, never decided on. Each of these is
+printed (FactCfg as module directives) or retired before L2 goldens are
+complete.
 
-**L3 and L4 text.** VCode text for x64 and a64 (MInst plus operand
-constraints), parsed as well as printed, and allocated VCode (locations and
-edits). The L3 verifier extends `ra::verify` with MInst-level checks;
-`ra::check` runs on a64 too. A VCode interpreter would give L3 a local oracle;
-until then isel bugs are found end to end.
+**L3 and L4 text.** VCode text (MInst plus operand constraints), printed and
+parsed, and allocated VCode (locations and edits), for the instruction set
+§4 settles. The L3 verifier extends `ra::verify` with MInst-level checks;
+`ra::check` also runs on a64. A VCode interpreter would give L3 a local
+oracle; until then isel bugs are found end to end.
 
 ## 3. Passes and pipelines
 
-be/opt already has a validator per pass and goldens per pass
+be/opt has a validator for most passes and goldens for most
 (`be/testdata/opt/<pass>.clif` and `.opt`, `brk_<pass>.clif` break cases).
 What it lacks:
 
+- **a pass registry covering every pass.** split_slot, sfwd, tailsink,
+  dead_slots, fold_select, zero_guard and select_uses run but are not in the
+  24-entry registry, so no `; skip:` or status names them; pass_status reports
+  every registered pass Validated unconditionally.
+- **goldens for every pass.** lockstep, split_slot, tailsink, dead_slots,
+  zero_guard, select_uses and sfwd have no golden or break case.
+- **a validator for every rewrite.** drop_unreachable has none. (zero_drop
+  only clears ZeroEq events and rewrites nothing.)
 - **a data pipeline.** `optimize()` is a hard-coded sequence with conditional
-  re-runs (fold_dce after unroll, nowrap, lockstep, ifconv when they changed
-  something; up to four mem2reg rounds; zero_guard and select_uses
-  interleaved). Tests select passes with `; skip:` lists against that sequence.
-  The pipeline becomes a list, re-runs become explicit `repeat(...)` items,
-  and a test names the passes it runs.
-- **per-pass verify.** `ir::verify` runs once at the end; it runs after each
-  pass.
-- **validators for every step.** `drop_unreachable` and `zero_drop` have none,
-  and `pass_status` reports every pass Validated unconditionally.
+  re-runs (fold_dce after unroll, nowrap, lockstep, ifconv and the mem2reg
+  rounds; dce after thread, remat and ifconv; up to four mem2reg rounds;
+  zero_guard and select_uses interleaved). Tests select passes with `; skip:`
+  lists against it. The pipeline becomes a list with explicit `repeat(...)`
+  items, and a test names the passes it runs.
+- **per-pass verify.** `ir::verify` runs after lowering and after the whole
+  pipeline; it runs after each pass.
 
 Large passes are split where the intermediate states are valid programs: an
 analysis becomes a helper, a rewrite stays one pass with one validator.
 combine (byte-load trees, and rotates) is two rewrites and becomes two passes.
 promote is one rewrite (a header parameter is stale until the accesses are
-rewritten and exit stores placed) and stays one, its analyses moved out.
+rewritten and the exit stores placed) and stays one, its analyses moved out.
 
 ## 4. The back end, shaped for porting
 
-- **IR.** Keep be/ir CLIF-like as above, adding memory flags when a ported pass
-  needs them.
-- **Instruction selection.** x64 isel today decides folding in a use-count
-  pre-pass over a coarse instruction set (Alu with an op field, DivCheck,
-  TrapIf, StackCheck). Porting Cranelift's `lower.isle` rule by rule means
-  adopting its x64 instruction set and sinkable-load model as well; the plan is
-  that adoption, rule by rule, with VCode text making each rule's output
-  snapshot-testable.
+- **IR.** be/ir stays CLIF-like as above, adding memory flags when a ported
+  pass needs them.
+- **Instruction selection.** x64 isel decides folding in a use-count pre-pass
+  over honkc's own instruction set (about 70 MOps: Alu with an op field,
+  SelectIcmp, BrIcmp, BrFlag, MulHi, TrapIf, StackCheck, SIB-scaled loads and
+  stores). Porting Cranelift's `lower.isle` rule by rule means adopting its x64
+  instruction set and sinkable-load model; the plan is that adoption, decided
+  before VCode text is built for it.
 - **Register allocation.** ra::Func uses regalloc2's operand kinds
   (Use/Def/EarlyDef; Reg/Any/Stack/Fixed/Reuse) and block-parameter edges, but
-  not all of its model: no late uses, two register classes, and ra::Out allows
-  critical edges (an edit block per edge), annotates edits with the value moved
-  (which ra::check verifies), and has `param_locs`, `callee_saved` and 8-byte
-  slots (16 in vector functions). The allocator is replaced by a port of
-  regalloc2's (live ranges merged into bundles, backtracking with splitting,
-  spill-slot allocation, move insertion and redundant-move elimination), with
-  critical edges split before allocation and ra::Out and ra::check adapted to
-  its output.
-- **Measurement.** `bench/icount.c` counts executed instructions per address.
-  On lru at 200000 operations (commit 8e8c01bec), honk-x64 runs 225
-  instructions per operation where Goose's clang build runs 84; 75 of honk's
-  are stack stores (21.6), stack loads (24.5) and register moves (29.1), against
-  Goose's 13. Allocator work is judged by these counts as well as time.
+  not all of its model: no late uses and two register classes (no vector
+  class). ra::Out allows critical edges (an edit block per edge), annotates
+  each edit with the value moved (which ra::check verifies) and has
+  `param_locs` and `callee_saved`. (Spill-slot size, 8 or 16 bytes, is the x64
+  emitter's.) The allocator is replaced by a port of regalloc2's (live ranges
+  merged into bundles, backtracking with splitting, spill-slot allocation,
+  move insertion and redundant-move elimination), with the operand model
+  extended (late uses, a vector class), critical edges split before
+  allocation, and ra::Out and ra::check adapted to its output.
+- **Measurement.** `bench/icount.c` counts executed instructions by address
+  and `bench/icount_kinds.py` splits the count. On lru at 200000 operations
+  (commit 8e8c01bec), honk-x64 executes 225.2 instructions per operation in
+  its own code where Goose's clang build executes 83.9; of honk's, 21.6 are
+  stack stores, 24.5 stack loads and 29.1 register moves, against Goose's 0.4,
+  2.3 and 9.2. Allocator work is judged by these counts as well as time.
 - **Peepholes.** Cranelift's mid-end rewrite rules port as L2 passes, each with
   a validator.
 
 ## 5. Native stacks and guard pages
 
 Scope: the native targets on hosted operating systems (x64 and the C backend
-on Linux first). The interpreter, the a64 simulator and SPIR-V keep their
-explicit checks and models.
+on Linux first). The interpreter, the a64 simulator and SPIR-V keep explicit
+checks.
 
-**What §9.3 allows.** The explicit check before a call into a recursive cycle
-may be omitted wherever the `stack` operation in force is exactly
-`native_stack_overflow_abort()` (09.3); under a `with Check` member for `stack`
-it stays, at the call, where the spec places it. Handler installations are
-specialized statically (§10.2), so this is decided per specialization at
-compile time. 03.3 and 07.8 say the check is omitted only under a proven
-depth bound; the two texts disagree (findings: check-stack-omission). Until
-that is ruled on, this section's omission applies only as 09.3 states it.
+**What exists.** `stack(n)` programs already run on a runtime-made mapping of
+guard page, then headroom (128 KiB), then budget (gs_on_stack); the limit the
+explicit check compares with sits at the headroom's top. The main program and
+workers run on OS-provided stacks with an OS guard. A fault in a native stack
+reports `native call stack overflow` and exits 70; Windows' vectored handler
+does the same. x64 data stacks have guard gaps the fault handler does not know,
+so a hit there is a raw SIGSEGV.
 
-**Guard pages, for every native stack.**
+**What the guards protect, step 2 of §6.** These change no check and are sound
+whatever the omission question settles:
 
-- Each program's native stack (the main program's included) and each worker's
-  is a mapping the runtime makes: guard, then headroom, then the budget
-  (`stack(n)`, else the target's 8 MiB). The headroom (128 KiB today) stays
-  outside the budget, so runtime and C library code never fault inside it.
-- The guard covers the largest frame that can skip it, or frames larger than
-  the guard are probed (as Cranelift's probestack): a single 4 KiB page is not
-  enough (in-cycle frames of 4 KiB and more exist; tests use `i64[512]`).
-- Workers get their mapping with an explicit `PROT_NONE` guard (glibc adds none
-  to a caller's stack), sized for the runtime's TLS, and are unmapped by a
-  reaper after the detached thread ends.
-- Data stacks already have guard gaps; the x64 backend's are added to the
-  fault handler's regions (today a hit there is a raw SIGSEGV, not status 70).
+- every native stack has a guard covering the largest frame that can skip it,
+  or larger frames are probed: Cranelift's probestack in x64 and a64 code,
+  `-fstack-clash-protection` for C (a C compiler without it, such as tcc,
+  keeps today's single guard page and its risk). In-cycle frames of 4 KiB and
+  more exist today and can step over a single page;
+- the x64 data stacks are registered with the fault handler (status 70);
+- the worker start order is fixed so a worker no longer overwrites
+  `gs_main_stack_limit` (findings: worker-overwrites-main-stack-limit).
 
-**What a fault does.** The handler, on the thread's alternate stack, reports
-`native call stack overflow` and exits 70 for a native-stack guard hit, as
-today. It does not jump to a catch frame: recovering from an asynchronous fault
-inside runtime or library code (malloc's lock, the threads mutex, a half-done
-append) is not safe, and the innermost catch frame at the fault is not the
-handler the spec names. So:
+The main program and workers keep OS stacks until the budget question for
+programs without `stack(n)` is settled with honki (findings:
+run-default-stack-budget); runtime-made worker stacks would also need workers
+that are joined (a detached thread gives no point after which its stack can be
+unmapped).
 
-- where the default handler is in force, the check is omitted and the guard
-  makes it, ending the process;
-- where a `stack` handler is in force, the explicit check stays;
-- in a contained worker, native exhaustion must end only that worker (11.2):
-  explicit checks stay in code reachable from a contained worker's entry until
-  containment of a fault in generated code (a PC-range table, an unblocked
-  signal mask, no allocation) is designed and reviewed. That design comes back
-  as its own proposal.
-- C exports run on host stacks and keep their checks; Windows keeps explicit
-  checks until its path (vectored handler, `_resetstkoflw`) is designed.
+**Removing the explicit checks** waits on the spec. Whether the `stack`
+operation in force is the default is dynamic in honkc: `with Check` regions
+are setjmp catch frames, and a program's checks go to the handlers around
+`run` (11.3); one body serves every caller. So omission needs either a
+whole-program analysis proving no `stack` handler can be live above a cycle,
+or Check::stack delivered at the guard fault itself, which moves the check from
+"before the call" (09.3). The spec also disagrees on when omission is allowed
+at all (09.3 vs 03.3, 07.8, 05.3). Both questions are in
+findings: check-stack-omission. Whatever is decided:
 
-**Interfaces that stay explicit.** Cyclic `render` (03.7) calls the check
-itself and keeps it. The check stays an IR operation (`gs_stack_check`), lowered
-to nothing where omitted, so the interpreter and simulators keep modelling it.
+- the check becomes a printed IR operation (`stack_check`, with whether it may
+  be omitted), not a call to a bodiless function matched by name in five
+  places, and stops being an inlining barrier;
+- a fault reported from inside runtime or library code ends the process; no
+  plan jumps from the signal handler into a catch frame (not async-signal-safe:
+  malloc's lock, the threads mutex, half-done appends), unless a reviewed
+  design restricts it to generated code;
+- cyclic `render` (03.7) keeps its own check;
+- C exports: their checks are inert today on host threads (no per-thread limit
+  there) and stay so until exports set a limit or switch stacks.
 
-**Existing gaps found on the way** (findings, not this plan's to change):
-`Check::stack` reaches `with Abort` frames (09.3 says it never does); an unwind
-skips intermediate `defer` blocks (09.3); a worker overwrites
-`gs_main_stack_limit` at startup; `h.run()` without `stack(n)` keeps the
-caller's stack in honki, honk0 and honkc alike (11.3 asks for the target's).
+**Spec gaps today, unchanged by this plan.** A contained worker that overflows
+outside a cycle-call check (a large non-cyclic frame, runtime code) hits the
+guard and ends the whole process, though 11.2 says a contained worker contains
+native exhaustion. Check::stack reaches `with Abort` frames (findings:
+check-stack-reaches-abort). An unwind skips intermediate `defer` blocks
+(findings: unwind-skips-defers).
 
 ## 6. Order of work
 
-1. Text and pipeline: L1 `--dump-after`, VCode and allocated-VCode text (x64),
-   be/opt pipelines as data with per-pass verify and a validator for every
-   step; L2 state printed or retired.
-2. Stacks: runtime-made native stacks with guard, headroom and probes; check
-   omission only where 09.3 allows; x64 data stacks registered.
-3. regalloc2 port, with critical-edge splitting and ra::Out/ra::check adapted,
-   judged by icount and time per benchmark; ra::check on a64.
-4. Split be/opt's multi-rewrite passes (combine first); a bce tier or checker.
-5. x64 isel on Cranelift's instruction set and rules, then a64.
+1. **Text, registry, pipelines.** L1 spec-body printer with `--dump-after` and
+   its invariant list; be/opt registry covering every pass, goldens for the
+   unregistered ones, a validator for drop_unreachable, pipelines as data,
+   per-pass verify; L2 state printed or retired.
+2. **Stack protection.** Probes or wide guards, x64 data stacks registered,
+   the worker start-order fix. (Check omission waits on the spec questions.)
+3. **Allocator.** Operand model extended (late uses, vector class), critical
+   edges split, regalloc2 port behind an adapted ra::check, judged by icount
+   and time per benchmark; ra::check on a64.
+4. **be/opt structure.** combine split; a bce tier or checker.
+5. **Instruction selection.** Decide adoption of Cranelift's x64 instruction
+   set; VCode and allocated-VCode text for the chosen set; port lowering rules;
+   then a64.

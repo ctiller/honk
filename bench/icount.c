@@ -1,6 +1,7 @@
 // icount <out-hist> <exe> [args]: runs exe under ptrace single-step, counting
-// executed user instructions; writes "rip count" lines of the main exe's
-// text (all addresses) to out-hist, and the total to stderr.
+// every executed user instruction (the dynamic loader and libraries
+// included); writes "rip count" lines for every address to out-hist and the
+// total to stderr. bench/icount_kinds.py splits a histogram by kind.
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -31,7 +32,6 @@ int main(int argc, char **argv) {
     FILE *f = fopen(argv[1], "w");
     for (unsigned i = 0; i < HB; i++) if (keys[i]) fprintf(f, "%lx %lu\n", keys[i] - 1, vals[i]);
     fclose(f);
-    char path[64]; snprintf(path, sizeof path, "/proc/%d/maps", p);
     fprintf(stderr, "instructions %lu\n", n);
     return 0;
 }
