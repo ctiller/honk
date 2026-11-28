@@ -1,0 +1,498 @@
+// Data-stack tops as arguments and results (be/MACHINE.md §8): a function
+// only the module's own code calls, with one Tops parameter p (facts.honk),
+// takes the word p points to (a data stack's top) as an extra last
+// argument and returns its final value as an extra last result. In its
+// body the word lives in a cache slot (mem2reg makes it a value): its
+// loads and stores at p use the cache, a call passing p on to such a
+// function passes and takes the cache, and only what could reach the word
+// another way synchronizes with memory: other calls, and loads and stores
+// through addresses not made from a top, a stack slot or a header (stores
+// reload the cache after), and exits other than return (traps and stack
+// checks, which only publish it). A caller
+// passing any other pointer loads the word before the call and stores the
+// returned top after it, so memory holds the top wherever the old protocol
+// read it. Recursive pushers (bintrees' make, sexp's and calc's gen) keep
+// their top in a register across their own calls.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import be.ir.edit;
+import be.ir.facts;
+import .util;
+
+// Per function: its Tops parameter's index when it takes its top by value
+// (tops_args), else -1.
+fn tops_by_value(cfg: Config, cand: i64[>..]&) / { ir::Ir } {
+    let nf = ir::Ir::funcs().len;
+    cand.resize(nf, -1);
+    for f in 0..nf {
+        let fr = ir::Ir::funcs()[f];
+        let name = ir::name_of(fr.name);
+        let s = ir::Ir::sigs()[fr.sig];
+        if !fr.has_body || name.len >= 3 && name[0..3] == "gs_" || s.results.n > 1 {
+            continue;
+        }
+        var k = -1;
+        var n = 0;
+        for j in 0..s.params.n {
+            if cfg.facts && ir::has_func_fact(f, ir::FactKind.Tops, j, cfg.min) {
+                k = j;
+                n++;
+            }
+        }
+        // The top must arrive in a register: SysV passes six integers so.
+        var ints = 0;
+        for j in 0..s.params.n {
+            let ty = ir::Ir::tys()[s.params.first + j];
+            if !be::ty_is_float(ty) {
+                ints++;
+            }
+        }
+        if n == 1 && ints < 6 && ir::Ir::tys()[s.params.first + k] == be::Ty.I64 && only_words(f, k) {
+            cand[f] = k;
+        }
+    }
+    for f in 0..nf {
+        let fr = ir::Ir::funcs()[f];
+        if !fr.has_body {
+            continue;
+        }
+        let ex = ir::uses_exits(f);
+        for bi in 0..fr.layout.n {
+            var i = ir::Ir::blocks()[ir::at(fr.layout, bi)].first;
+            while i >= 0 {
+                let x = ir::Ir::insts()[i];
+                // Functions with exits (be/ir's try_call, return_exit) are
+                // left alone, and so are their callees.
+                if (x.op == ir::Op.FuncAddr || x.op == ir::Op.ReturnCall || x.op == ir::Op.Call && ex) && x.ref >= 0 {
+                    cand[x.ref] = -1;
+                }
+                if x.op == ir::Op.ReturnCall || ex {
+                    cand[f] = -1;
+                }
+                i = x.next;
+            }
+        }
+    }
+}
+
+// Whether parameter k of f is used only as the address of 8-byte loads and
+// stores at offset 0 and as a call's argument.
+fn only_words(f: i64, k: i64) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let p = ir::param(ir::at(fr.layout, 0), k);
+    for bi in 0..fr.layout.n {
+        let b = ir::at(fr.layout, bi);
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            for j in 0..x.args.n {
+                if ir::arg(i, j) != p {
+                    continue;
+                }
+                let word = x.size == 8 && x.imm == 0
+                    && (x.op == ir::Op.Load && j == 0 || x.op == ir::Op.Store && j == 1);
+                if !word && x.op != ir::Op.Call && x.op != ir::Op.CallIndirect {
+                    return false;
+                }
+            }
+            for c in x.calls.first..x.calls.first + x.calls.n {
+                let a = ir::Ir::calls()[c].args;
+                for j in 0..a.n {
+                    if ir::at(a, j) == p {
+                        return false;
+                    }
+                }
+            }
+            i = x.next;
+        }
+    }
+    return true;
+}
+
+// The module's functions taking their tops by value, with every call of
+// them passing it (optimize runs it once, after the functions' pipelines):
+// touched[f] for each function changed; whether any was.
+fn tops_args(cfg: Config, st: Stats&, touched: bool[>..<]&) -> bool / { ir::Ir } {
+    var cand: i64[>..] = [];
+    tops_by_value(cfg, cand);
+    let nf = ir::Ir::funcs().len;
+    var any = false;
+    for f in 0..nf {
+        if cand[f] < 0 {
+            continue;
+        }
+        any = true;
+        let s = ir::Ir::sigs()[ir::Ir::funcs()[f].sig];
+        var ps: be::Ty[>..] = [];
+        ps.append(ir::tys_of(s.params));
+        ps.push(be::Ty.I64);
+        var rs: be::Ty[>..] = [];
+        rs.append(ir::tys_of(s.results));
+        rs.push(be::Ty.I64);
+        ir::Ir::funcs()[f].sig = ir::sig(ps[..], rs[..]);
+    }
+    touched.resize(nf, false);
+    if !any {
+        return false;
+    }
+    var brk = cfg.break_pass == PASS_TOPS_ARGS;
+    for f in 0..nf {
+        if ir::Ir::funcs()[f].has_body && !ir::uses_exits(f) && (cand[f] >= 0 || calls_any(f, cand[..])) {
+            brk = pass_tops(f, cand[..], cfg, brk);
+            touched[f] = true;
+        }
+    }
+    for f in 0..nf {
+        if touched[f] {
+            st.invalid += tops_args_check(f, cand[..], cfg);
+        }
+    }
+    return true;
+}
+
+fn calls_any(f: i64, cand: const i64[:]) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    for bi in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, bi)].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if x.op == ir::Op.Call && cand[x.ref] >= 0 {
+                return true;
+            }
+            i = x.next;
+        }
+    }
+    return false;
+}
+
+// What pass_tops knows of f's body: its Tops parameter p (-1 when f keeps
+// the memory protocol), the cache's address, and which values are
+// addresses that cannot reach p's word (safe, by value - vbase).
+root struct TopArg {
+    p: i64 = -1,
+    cache: i64 = -1,
+    header: i64 = -1,
+    vbase: i64 = 0,
+    brk: bool = false,   // drop one publication (a test of the validator)
+    safe: bool[>..] = [],
+}
+
+fn is_safe(t: const TopArg&, v: i64) -> bool {
+    let k = v - t.vbase;
+    return k >= 0 && k < t.safe.len && t.safe[k];
+}
+
+fn mark_safe(t: TopArg&, v: i64) {
+    let k = v - t.vbase;
+    if k < 0 {
+        return;
+    }
+    if k >= t.safe.len {
+        t.safe.resize(k + 1, false);
+    }
+    t.safe[k] = true;
+}
+
+// Publishes the cache to p's word, or reloads it from there.
+fn top_sync(t: const TopArg&, publish: bool) / { ir::Ir } {
+    if publish {
+        ir::store(8, ir::load(be::Ty.I64, 8, false, t.cache, 0), t.p, 0);
+    } else {
+        ir::store(8, ir::load(be::Ty.I64, 8, false, t.p, 0), t.cache, 0);
+    }
+}
+
+// Whether instruction x's memory access (a load or store at address a)
+// cannot touch p's word: a is made from a top, a stack slot or the
+// header parameter's 16 bytes.
+fn off_word(t: const TopArg&, x: ir::Inst, a: i64) -> bool {
+    return is_safe(t, a) || a == t.header && x.imm >= 0 && x.imm + x.size <= 16;
+}
+
+// Rewrites f; brk: make one wrong rewrite (Config.break_pass), whether one
+// is still to be made.
+fn pass_tops(f: i64, cand: const i64[:], cfg: Config, brk: bool) -> bool / { ir::Ir } {
+    // Its values, blocks and slots to the ends of their pools: the cache's
+    // slot is f's.
+    ir::reopen_whole(f);
+    let fr = ir::Ir::funcs()[f];
+    let entry = ir::at(fr.layout, 0);
+    var t = TopArg {};
+    t.brk = brk;
+    t.vbase = fr.vbase;
+    if cand[f] >= 0 {
+        t.p = ir::param(entry, cand[f]);
+        for j in 0..ir::Ir::blocks()[entry].params.n {
+            if ir::has_func_fact(f, ir::FactKind.Header, j, cfg.min) {
+                t.header = ir::param(entry, j);
+            }
+        }
+    }
+    for bi in 0..fr.layout.n {
+        let b = ir::at(fr.layout, bi);
+        var i = ir::Ir::blocks()[b].first;
+        ir::Ir::blocks()[b].first = -1;
+        ir::Ir::blocks()[b].last = -1;
+        ir::switch_to(b);
+        if b == entry && t.p >= 0 {
+            let top = ir::block_param(entry, be::Ty.I64);
+            t.cache = ir::stack_addr(ir::stack_slot(8, 8), 0);
+            ir::store(8, top, t.cache, 0);
+        }
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            let next = x.next;
+            ir::Ir::insts()[i].next = -1;
+            pass_inst(t, cand, b, i);
+            i = next;
+        }
+    }
+    ir::close_whole();
+    return t.brk;
+}
+
+// Instruction i of block b, re-appended with what it needs around it.
+fn pass_inst(t: TopArg&, cand: const i64[:], b: i64, i: i64) / { ir::Ir } {
+    let x = ir::Ir::insts()[i];
+    let own = t.p >= 0;
+    if x.op == ir::Op.StackAddr {
+        ir::append_inst(b, i);
+        mark_safe(t, ir::res(i, 0));
+        return;
+    }
+    if (x.op == ir::Op.Iadd || x.op == ir::Op.Isub) && (is_safe(t, ir::arg(i, 0)) || x.op == ir::Op.Iadd && is_safe(t, ir::arg(i, 1))) {
+        ir::append_inst(b, i);
+        mark_safe(t, ir::res(i, 0));
+        return;
+    }
+    if x.op == ir::Op.Load || x.op == ir::Op.Store {
+        let ak = if x.op == ir::Op.Load {
+            0
+        } else {
+            1
+        };
+        let a = ir::arg(i, ak);
+        if own && a == t.p {
+            ir::Ir::lists()[x.args.first + ak] = t.cache;
+            ir::append_inst(b, i);
+            if x.op == ir::Op.Load {
+                mark_safe(t, ir::res(i, 0));
+            }
+            return;
+        }
+        let near = own && !off_word(t, x, a);
+        if near && t.brk {
+            t.brk = false;
+        } else if near {
+            top_sync(t, true);
+        }
+        ir::append_inst(b, i);
+        if near && x.op == ir::Op.Store {
+            top_sync(t, false);
+        }
+        return;
+    }
+    if x.op == ir::Op.Call && cand[x.ref] >= 0 {
+        let pa = ir::arg(i, cand[x.ref]);
+        let mine = own && pa == t.p;
+        if own && !mine {
+            top_sync(t, true);
+        }
+        let top_in = if mine {
+            ir::load(be::Ty.I64, 8, false, t.cache, 0)
+        } else {
+            ir::load(be::Ty.I64, 8, false, pa, 0)
+        };
+        var args: i64[>..] = [];
+        for j in 0..x.args.n {
+            args.push(ir::arg(i, j));
+        }
+        args.push(top_in);
+        ir::Ir::insts()[i].args = ir::list_of(args[..]);
+        var rs: i64[>..] = [];
+        for j in 0..x.results.n {
+            rs.push(ir::res(i, j));
+        }
+        let top_out = ir::new_value(be::Ty.I64, ir::Def.Result, i, rs.len);
+        rs.push(top_out);
+        ir::Ir::insts()[i].results = ir::list_of(rs[..]);
+        if x.results.n == 0 {
+            ir::Ir::insts()[i].ty = be::Ty.I64;
+        }
+        ir::append_inst(b, i);
+        if mine {
+            ir::store(8, top_out, t.cache, 0);
+        } else {
+            ir::store(8, top_out, pa, 0);
+            if own {
+                top_sync(t, false);
+            }
+        }
+        return;
+    }
+    if x.op == ir::Op.Return && own {
+        var args: i64[>..] = [];
+        for j in 0..x.args.n {
+            args.push(ir::arg(i, j));
+        }
+        args.push(ir::load(be::Ty.I64, 8, false, t.cache, 0));
+        ir::Ir::insts()[i].args = ir::list_of(args[..]);
+        ir::append_inst(b, i);
+        return;
+    }
+    // A stack check changes nothing when it passes; when it fails, the
+    // word must hold the top, as at a trap.
+    let call = x.op == ir::Op.Call || x.op == ir::Op.CallIndirect;
+    let exit = x.op == ir::Op.Trap || x.op == ir::Op.Trapz || x.op == ir::Op.Trapnz || x.op == ir::Op.StackCheck;
+    if own && (call || exit) {
+        top_sync(t, true);
+    }
+    ir::append_inst(b, i);
+    if own && call {
+        top_sync(t, false);
+    }
+}
+
+// tops_args's validator over f after it: each call of a function taking
+// its top passes one (loaded from the cache when it passes the function's
+// own top pointer, else from the pointer passed) and stores the top it
+// returns back there; in a function taking its own, each return returns
+// the cache, the word at p is read and written only to publish the cache
+// (a load of it stored at p) or reload it, and every call, exit and memory
+// access that could reach the word another way follows a publication.
+// The failures found.
+fn tops_args_check(f: i64, cand: const i64[:], cfg: Config) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let entry = ir::at(fr.layout, 0);
+    var t = TopArg {};
+    t.vbase = fr.vbase;
+    var bad = 0;
+    if cand[f] >= 0 {
+        t.p = ir::param(entry, cand[f]);
+        let ps = ir::Ir::blocks()[entry].params;
+        let top = ir::at(ps, ps.n - 1);
+        for j in 0..ps.n {
+            if ir::has_func_fact(f, ir::FactKind.Header, j, cfg.min) {
+                t.header = ir::param(entry, j);
+            }
+        }
+        // The entry starts with the cache's address and the top stored there.
+        let i0 = ir::Ir::blocks()[entry].first;
+        let i1 = if i0 >= 0 {
+            ir::Ir::insts()[i0].next
+        } else {
+            -1
+        };
+        if i1 < 0 || ir::Ir::insts()[i0].op != ir::Op.StackAddr || ir::Ir::insts()[i1].op != ir::Op.Store
+            || ir::arg(i1, 0) != top || ir::arg(i1, 1) != ir::res(i0, 0) {
+            return 1;
+        }
+        t.cache = ir::res(i0, 0);
+    }
+    let own = t.p >= 0;
+    for bi in 0..fr.layout.n {
+        let b = ir::at(fr.layout, bi);
+        var p1 = -1;   // the instructions before, nearest first
+        var p2 = -1;
+        var p3 = -1;
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            let after = published(t, p2, p1);
+            let after2 = published(t, p3, p2);
+            if x.op == ir::Op.StackAddr {
+                mark_safe(t, ir::res(i, 0));
+            } else if (x.op == ir::Op.Iadd || x.op == ir::Op.Isub) && (is_safe(t, ir::arg(i, 0)) || x.op == ir::Op.Iadd && is_safe(t, ir::arg(i, 1))) {
+                mark_safe(t, ir::res(i, 0));
+            } else if x.op == ir::Op.Load || x.op == ir::Op.Store {
+                let ak = if x.op == ir::Op.Load {
+                    0
+                } else {
+                    1
+                };
+                let a = ir::arg(i, ak);
+                if own && a == t.cache && x.op == ir::Op.Load {
+                    mark_safe(t, ir::res(i, 0));
+                } else if own && a == t.p {
+                    // A publication's store, or a reload's load.
+                    let pub_store = x.op == ir::Op.Store && loads_cache(t, ir::arg(i, 0));
+                    let reload = x.op == ir::Op.Load && x.next >= 0 && ir::Ir::insts()[x.next].op == ir::Op.Store
+                        && ir::arg(x.next, 1) == t.cache && ir::arg(x.next, 0) == ir::res(i, 0);
+                    if !pub_store && !reload {
+                        bad++;
+                    }
+                } else if own && a != t.cache && !off_word(t, x, a) && !after && !tops_out(cand, p1, x, i) {
+                    bad++;
+                }
+            } else if x.op == ir::Op.Call && cand[x.ref] >= 0 {
+                let g = x.ref;
+                let s = ir::Ir::sigs()[ir::Ir::funcs()[g].sig];
+                if x.args.n != s.params.n || x.results.n != s.results.n {
+                    bad++;
+                } else {
+                    let pa = ir::arg(i, cand[g]);
+                    let last = ir::arg(i, x.args.n - 1);
+                    let out = ir::res(i, x.results.n - 1);
+                    let home = if own && pa == t.p {
+                        t.cache
+                    } else {
+                        pa
+                    };
+                    let d = ir::Ir::values()[last];
+                    let loaded = d.def == ir::Def.Result && ir::Ir::insts()[d.at].op == ir::Op.Load && ir::arg(d.at, 0) == home;
+                    let n = x.next;
+                    let stored = n >= 0 && ir::Ir::insts()[n].op == ir::Op.Store && ir::arg(n, 0) == out && ir::arg(n, 1) == home;
+                    if !loaded || !stored || own && home != t.cache && !after2 {
+                        bad++;
+                    }
+                }
+            } else if x.op == ir::Op.Return && own {
+                if x.args.n == 0 || !loads_cache(t, ir::arg(i, x.args.n - 1)) {
+                    bad++;
+                }
+            } else if own && (x.op == ir::Op.Call || x.op == ir::Op.CallIndirect || x.op == ir::Op.StackCheck
+                || x.op == ir::Op.Trap || x.op == ir::Op.Trapz || x.op == ir::Op.Trapnz) {
+                if !after {
+                    bad++;
+                }
+            }
+            p3 = p2;
+            p2 = p1;
+            p1 = i;
+            i = x.next;
+        }
+    }
+    return bad;
+}
+
+// Whether store i (x) stores the top call p1 returned: the call's own
+// (published before it, the call branch checks it).
+fn tops_out(cand: const i64[:], p1: i64, x: ir::Inst, i: i64) -> bool / { ir::Ir } {
+    if p1 < 0 || x.op != ir::Op.Store {
+        return false;
+    }
+    let c = ir::Ir::insts()[p1];
+    return c.op == ir::Op.Call && cand[c.ref] >= 0 && c.results.n > 0 && ir::arg(i, 0) == ir::res(p1, c.results.n - 1);
+}
+
+// Whether value v is a load of the cache.
+fn loads_cache(t: const TopArg&, v: i64) -> bool / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    return d.def == ir::Def.Result && ir::Ir::insts()[d.at].op == ir::Op.Load && ir::arg(d.at, 0) == t.cache;
+}
+
+// Whether instructions a then b publish the cache: a loads it, b stores
+// that at p.
+fn published(t: const TopArg&, a: i64, b: i64) -> bool / { ir::Ir } {
+    if t.p < 0 || a < 0 || b < 0 {
+        return false;
+    }
+    let xa = ir::Ir::insts()[a];
+    let xb = ir::Ir::insts()[b];
+    return xa.op == ir::Op.Load && ir::arg(a, 0) == t.cache && xb.op == ir::Op.Store
+        && ir::arg(b, 0) == ir::res(a, 0) && ir::arg(b, 1) == t.p;
+}

@@ -561,6 +561,29 @@ arguments: bintrees 2362024 to 2049624 (-13.2%), tree 708246 to 655391
 sexp unchanged. Keeping written preserved registers (saving them in the
 callee) instead was worse: calc +1.9%.
 
+**Tops by value** (be/opt/tops_args.honk, a module step after the
+functions' pipelines, then a tidy of the functions it changed: mem2reg,
+fold and dce, cse, dead slots). A function only the module's own code calls
+directly (not `gs_*`, no `sym_addr`, no return_call either way), with one
+Tops parameter used only as the address of its 8-byte word and as a call
+argument, at most one result and fewer than six integer parameters (the top
+must arrive in a register), takes the word's value as an extra last
+argument and returns its final value as an extra last result. In its body
+the word lives in a cache slot: its loads and stores at p use the cache; a
+call passing p on to such a function passes and takes the cache; anything
+that could reach the word another way synchronizes with memory: other
+calls (publish, then reload), loads and stores through addresses not made
+from a top, a stack slot or the header parameter's 16 bytes (publish;
+stores reload after), and traps and stack checks (publish only: a failure
+may unwind to a catch frame that reads the word). Callers passing any other
+pointer load the word before the call and store the returned top after it.
+The validator re-derives each call's top and its store, each return's
+cache, and the publication before each access that could reach the word.
+Medians of 11 interleaved runs against main: bintrees 0.855, interp 0.966,
+calc 0.982, sexp 0.996, tree 1.023 (build's returned top lives across a
+`mul` that clobbers rdx and is spilled; results in other registers would
+fix it).
+
 **Next, in order of measured promise.**
 
 1. *No alignment padding* where no SysV call follows: a function whose
@@ -576,7 +599,5 @@ callee) instead was worse: calc +1.9%.
    components' pass-through arguments: from where a callee's own
    allocation wants them (the entry shuffles), and results in more than
    rax and rdx.
-3. *Data-stack tops in registers across calls*: the top is passed in a
-   register and the updated top returned in one, instead of being published
-   to memory before the call and reloaded after (bintrees make/check, sexp,
-   calc). This is an L2 signature change made by be/lower's tops.
+3. *A publication only on a stack check's failure path*, where tops by
+   value now store the top before every stack check.
