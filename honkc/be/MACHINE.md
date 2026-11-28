@@ -543,19 +543,28 @@ arguments: bintrees 2362024 to 2049624 (-13.2%), tree 708246 to 655391
 sexp unchanged. Keeping written preserved registers (saving them in the
 callee) instead was worse: calc +1.9%.
 
+**Loose frames.** A function with no vector code, no stack slot aligned
+beyond 8, whose returning calls are all direct calls of loose functions
+(a component is loose when all its members are), keeps no 16-byte aligned
+frame (`unaligned`, VCode.loose): its frame is rounded to 8, so an even
+number of pushes and no slots needs no `sub/add $8,%rsp`. Nothing it calls
+that returns cares about alignment, and a non-loose function is only
+entered from a non-loose one or from C, so SysV's alignment still holds
+wherever it matters. Calls into the C runtime on paths ending in a trap
+(gs_ovf, and the inline stack check's gs_stack_check_fail) realign rsp
+with `and $-16,%rsp` first; such a call with stack arguments makes the
+function not loose. icount per op over the preserved arguments: bintrees
+2049624 to 1993872 (-2.7%), calc -1.5%, interp -0.6%, tree -0.4%, sexp
+-0.3%. A later refinement: the `/ {Foreign}` row, lowered to a
+function-level fact at L1 to L2, says where external calls are reachable,
+cross-checked against this call-graph summary.
+
 **Next, in order of measured promise.**
 
-1. *No alignment padding* where no SysV call follows: a function whose
-   subtree (outside dead ends) calls only such functions, has no vector
-   code and no 16-aligned stack slot needs no 16-byte frame; dead-end calls
-   into the C runtime (gs_ovf, gs_stack_check_fail) realign rsp first.
-   bintrees' make pays `sub/add $8,%rsp` per call for it. The `/ {Foreign}`
-   row, lowered to a function-level fact at L1 to L2, says where external
-   calls are reachable; it is cross-checked against the call-graph summary.
-2. *Per-callee argument and result registers*, from where the callee's own
+1. *Per-callee argument and result registers*, from where the callee's own
    allocation wants them (the entry shuffles), for functions not exported,
    not address-taken and not returns_twice.
-3. *Data-stack tops in registers across calls*: the top is passed in a
+2. *Data-stack tops in registers across calls*: the top is passed in a
    register and the updated top returned in one, instead of being published
    to memory before the call and reloaded after (bintrees make/check, sexp,
    calc). This is an L2 signature change made by be/lower's tops.
