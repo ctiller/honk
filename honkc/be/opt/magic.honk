@@ -7,7 +7,10 @@
 // that for some s, the quotient is `ushr (umulhi x, m), s`; else, for
 // s = ceil(log2 c), m (in [2^64, 2^65)) is used as m - 2^64 = m':
 // t = umulhi x, m'; q = ushr (iadd t, (ushr (isub x, t), 1)), s - 1
-// (t + (x - t) / 2 is floor((x + t) / 2) without overflow). A remainder
+// (t + (x - t) / 2 is floor((x + t) / 2) without overflow). Unless c is
+// even and c >> z (z its trailing zeros) has a multiplier below 2^64 for
+// the (64 - z)-bit dividends x >> z: then q = ushr (umulhi (ushr x, z),
+// m), s, as LLVM does. A remainder
 // is `isub x, (imul q, c)`. The old instruction stays as the last of its
 // sequence (its result kept); magic_check matches each sequence back
 // from it and checks the theorem's bound for its m and s in 128-bit
@@ -71,7 +74,13 @@ fn add128(ah: u64, al: u64, bh: u64, bl: u64) -> u64, u64 {
 // Theorem 4.2's bound for multiplier m = mh * 2^64 + ml (mh 0 or 1), shift
 // s, divisor c: 2^(64+s) <= m*c <= 2^(64+s) + 2^s.
 fn magic_bound(mh: u64, ml: u64, s: i64, c: u64) -> bool {
-    if s < 0 || s > 63 || mh > 1 || c == 0 {
+    return magic_bound_n(mh, ml, s, c, 64);
+}
+
+// The same for dividends below 2^n (n <= 64): 2^(64+s) <= m*c <=
+// 2^(64+s) + 2^(64+s-n), which theorem 4.2's argument needs for x < 2^n.
+fn magic_bound_n(mh: u64, ml: u64, s: i64, c: u64, n: i64) -> bool {
+    if s < 0 || s > 63 || mh > 1 || c == 0 || n < 1 || n > 64 || 64 + s - n < 0 {
         return false;
     }
     // m*c = ml*c + mh*c*2^64; it must stay below 2^128.
@@ -85,7 +94,7 @@ fn magic_bound(mh: u64, ml: u64, s: i64, c: u64) -> bool {
         ph = h2;
     }
     let lh, ll = pow128(64 + s);
-    let sh, sl = pow128(s);
+    let sh, sl = pow128(64 + s - n);
     let uh, ul = add128(lh, ll, sh, sl);
     return le128(lh, ll, ph, pl) && le128(ph, pl, uh, ul);
 }
@@ -114,6 +123,29 @@ fn magic_m(c: u64, s: i64) -> u64, u64 {
         k -= 1;
     }
     return add128(qh, ql, 0, 1);
+}
+
+// For an even c the add variant can be avoided: x / c is
+// (x >> z) / (c >> z) (z: c's trailing zeros), and x >> z is below 2^(64-z),
+// so a multiplier below 2^64 often meets the bound for those dividends:
+// (m, s) for c >> z, or s -1 when none does.
+fn magic_pre(c: u64, z: i64) -> u64, i64 {
+    let c2 = c >> (z as! u64);
+    for s in 0..64 {
+        let mh, ml = magic_m(c2, s);
+        if mh == 0 && magic_bound_n(0, ml, s, c2, 64 - z) {
+            return ml, s;
+        }
+    }
+    return 0, -1;
+}
+
+fn trailing_zeros(c: u64) -> i64 {
+    var z = 0;
+    while z < 63 && (c >> (z as! u64)) & 1 == 0 {
+        z += 1;
+    }
+    return z;
 }
 
 // The multiplier and shift for c: (m low bits, shift, add variant).
@@ -229,7 +261,25 @@ fn op_before(b: i64, i: i64, prev: i64, op: ir::Op, args: const i64[:]) -> i64 /
 // The quotient x / c as new instructions before i; the last one's op and
 // operands for i itself when last is true (else its value).
 fn quotient(b: i64, i: i64, prev: i64[1]&, x: i64, c: u64, brk: bool) -> ir::Op, i64, i64 / { ir::Ir } {
-    let m, s, add = magic_for(c);
+    let m0, s0, add0 = magic_for(c);
+    var m = m0;
+    var s = s0;
+    var add = add0;
+    var xs = x;
+    let z = trailing_zeros(c);
+    if add && z > 0 && c >> (z as! u64) >= 3 {
+        let pm, ps = magic_pre(c, z);
+        if ps >= 0 {
+            let kz = const_before(b, i, prev[0], be::Ty.I64, z);
+            prev[0] = ir::Ir::values()[kz].at;
+            let za: i64[2] = [x, kz];
+            xs = op_before(b, i, prev[0], ir::Op.Ushr, za);
+            prev[0] = ir::Ir::values()[xs].at;
+            m = pm;
+            s = ps;
+            add = false;
+        }
+    }
     // (A test of the validator, Config.break_pass, uses m + 1.)
     let mm = if brk {
         m + 1
@@ -238,7 +288,7 @@ fn quotient(b: i64, i: i64, prev: i64[1]&, x: i64, c: u64, brk: bool) -> ir::Op,
     };
     let km = const_before(b, i, prev[0], be::Ty.I64, mm as! i64);
     prev[0] = ir::Ir::values()[km].at;
-    let ma: i64[2] = [x, km];
+    let ma: i64[2] = [xs, km];
     let t = op_before(b, i, prev[0], ir::Op.Umulhi, ma);
     prev[0] = ir::Ir::values()[t].at;
     if !add {
@@ -402,7 +452,17 @@ fn quotient_ok(op: ir::Op, a0: i64, a1: i64, x: i64, c: u64) -> bool / { ir::Ir 
     let t = def_if(a0, ir::Op.Umulhi);
     if t >= 0 {
         let m, km = const_val(ir::arg(t, 1));
-        return km && ir::arg(t, 0) == x && magic_bound(0, m as! u64, s, c);
+        if km && ir::arg(t, 0) == x && magic_bound(0, m as! u64, s, c) {
+            return true;
+        }
+        // Pre-shifted: umulhi (ushr x, z), m for c >> z on (64 - z)-bit dividends.
+        let pz = def_if(ir::arg(t, 0), ir::Op.Ushr);
+        if !km || pz < 0 || ir::arg(pz, 0) != x {
+            return false;
+        }
+        let z, kz = const_val(ir::arg(pz, 1));
+        return kz && z >= 1 && z <= 63 && (c >> (z as! u64)) << (z as! u64) == c
+            && magic_bound_n(0, m as! u64, s, c >> (z as! u64), 64 - z);
     }
     let w = def_if(a0, ir::Op.Iadd);
     if w < 0 {
