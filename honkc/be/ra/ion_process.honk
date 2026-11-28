@@ -26,8 +26,9 @@ enum Try {
 // The registers to try for a bundle of class c (regalloc2's
 // RegTraversalIter) into e.cand: the fixed one alone; else the hint, then
 // the caller-saved registers, then the callee-saved ones, each run
-// rotated by `offset` to spread demand.
-fn candidates(e: Ion&, c: ra::Class, fixed: i64, hint: i64, offset: i64) {
+// rotated by `offset` to spread demand. With `entry`, a callee-saved hint
+// is not tried first.
+fn candidates(e: Ion&, c: ra::Class, fixed: i64, hint0: i64, offset: i64, entry: bool) {
     e.ncand = 0;
     if fixed >= 0 {
         add_cand(e, fixed);
@@ -44,10 +45,22 @@ fn candidates(e: Ion&, c: ra::Class, fixed: i64, hint: i64, offset: i64) {
     } else {
         e.pref_float
     };
+    // In the entry region a callee-saved hint waits its turn: taking one
+    // there costs the frameless entry (beyond regalloc2).
+    let top = if entry {
+        npref
+    } else {
+        n
+    };
     var hint_ok = false;
-    for k in 0..n {
-        hint_ok = hint_ok || reg_of(e, int, k) == hint;
+    for k in 0..top {
+        hint_ok = hint_ok || reg_of(e, int, k) == hint0;
     }
+    let hint = if hint_ok {
+        hint0
+    } else {
+        -1
+    };
     if hint_ok {
         add_cand(e, hint);
     }
@@ -69,6 +82,30 @@ fn candidates(e: Ion&, c: ra::Class, fixed: i64, hint: i64, offset: i64) {
             }
         }
     }
+}
+
+// Whether bundle b lives in blocks of the entry region (ion_cfg.honk),
+// or (not `region`) in hot blocks, as `inside`.
+fn lives(e: const Ion&, b: i64, region: bool, inside: bool) -> bool {
+    var lr = e.bu_head[b];
+    while lr >= 0 {
+        for blk in e.i_blk[inst(e.lr_from[lr])]..e.i_blk[inst(e.lr_to[lr] - 1)] + 1 {
+            if block_in(e, blk, region) == inside {
+                return true;
+            }
+        }
+        lr = e.lr_next[lr];
+    }
+    return false;
+}
+
+// Whether bundle b lives both in the region (or hot blocks) and outside.
+fn spans(e: const Ion&, b: i64, region: bool) -> bool {
+    return (region || e.any_cold) && lives(e, b, region, true) && lives(e, b, region, false);
+}
+
+fn in_entry(e: const Ion&, b: i64) -> bool {
+    return lives(e, b, true, true);
 }
 
 fn add_cand(e: Ion&, p: i64) {
@@ -197,7 +234,7 @@ fn process_bundles(f: const ra::Func&, t: const ra::Target&, e: Ion&) {
 
 // The cost of a move at point x (a def in a register, at x's loop depth).
 fn move_cost(e: const Ion&, x: i64) -> i64 {
-    return use_weight(ra::Cons.Reg, e.depth[e.i_blk[inst(x)]], true);
+    return use_weight(ra::Cons.Reg, e.wdepth[e.i_blk[inst(x)]], true);
 }
 
 fn process_bundle(f: const ra::Func&, t: const ra::Target&, e: Ion&, b: i64, hint0: i64) {
@@ -211,6 +248,12 @@ fn process_bundle(f: const ra::Func&, t: const ra::Target&, e: Ion&, b: i64, hin
     if !requirement(e, b) {
         if e.bu_minimal[b] {
             abort(f"ion: a minimal bundle with conflicting constraints (v{e.lr_vreg[e.bu_head[b]]})");
+        }
+        // Conflicting constraints in a bundle with cold code: its cold part
+        // goes on alone first (beyond regalloc2, as for a fixed conflict).
+        if spans(e, b, false) {
+            split_off(e, b, hint, false);
+            return;
         }
         split_and_requeue(f, t, e, b, e.rq_at, hint, e.rq_trim);
         return;
@@ -250,7 +293,8 @@ fn process_bundle(f: const ra::Func&, t: const ra::Target&, e: Ion&, b: i64, hin
         var split_cost = -1;
         var split_at = 0;
         var split_reg = -1;
-        candidates(e, cls, fixed, hint, inst(bundle_start(e, b)) + b);
+        var cold_fixed = false;
+        candidates(e, cls, fixed, hint, inst(bundle_start(e, b)) + b, in_entry(e, b));
         for k in 0..e.ncand {
             let p = e.cand[k];
             let limit = if evict_cost >= 0 && split_cost >= 0 {
@@ -258,9 +302,20 @@ fn process_bundle(f: const ra::Func&, t: const ra::Target&, e: Ion&, b: i64, hin
             } else {
                 -1
             };
+            if t.pregs[p].callee_saved && spans(e, b, true) {
+                // A callee-saved register would cost the frameless entry:
+                // the part in the entry region goes on alone (beyond
+                // regalloc2, after its split of cold code).
+                split_off(e, b, hint, true);
+                return;
+            }
             match try_alloc(e, b, p, limit) {
                 Allocated => {
-                    e.ss_hint[ss] = p;
+                    // A cold part's register is no hint for the hot parts
+                    // (beyond regalloc2).
+                    if !e.any_cold || lives(e, b, false, true) {
+                        e.ss_hint[ss] = p;
+                    }
                     return;
                 },
                 Conflict => {
@@ -283,6 +338,7 @@ fn process_bundle(f: const ra::Func&, t: const ra::Target&, e: Ion&, b: i64, hin
                     }
                 },
                 Fixed => {
+                    cold_fixed = cold_fixed || e.cold[e.i_blk[inst(e.first_conflict)]];
                     let mc = move_cost(e, e.first_conflict);
                     if split_cost < 0 || e.max_cost + mc < split_cost {
                         split_cost = e.max_cost + mc;
@@ -299,6 +355,12 @@ fn process_bundle(f: const ra::Func&, t: const ra::Target&, e: Ion&, b: i64, hin
             abort(f"ion: cannot allocate a minimal bundle of v{e.lr_vreg[e.bu_head[b]]}: too many live registers");
         }
         if !e.bu_minimal[b] && (give_up || ours <= evict_cost) {
+            // A fixed reservation in cold code in the way: the cold part
+            // goes on alone, its moves in cold code.
+            if cold_fixed && spans(e, b, false) {
+                split_off(e, b, split_reg, false);
+                return;
+            }
             let start = bundle_start(e, b);
             var at = std::max(split_at, start);
             // Hoist a split inside a deeper loop to that loop's header.
