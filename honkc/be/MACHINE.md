@@ -482,3 +482,80 @@ corrected as each step lands.
 - **Q2, Q6, Q8, Q10–Q14:** decided when their step is reached, by icount and
   time; none blocks step 4.
 - `VCode.vec` (or its derivation) is printed in the L3 decls.
+
+## 8. Honk-to-honk calls (2026-11-28)
+
+ARCHITECTURE §4a: direct calls between the module's own functions need not
+follow SysV, since honkc sees both ends. What is built (be/x64/ipra.honk,
+emit_obj.honk), and what is next.
+
+**Order.** `compile_module` allocates functions callees first: the strongly
+connected components of the direct-call graph (Call and ReturnCall with a
+body), in the order `beopt::components` (be/opt/callorder.honk, Tarjan)
+gives. Code is kept per function and added to `.text` in function order, so
+layout does not change.
+
+**Clobber masks (IPRA).** Each function gets a mask over ra's registers: the
+caller-saved registers its allocation writes outside dead ends, what its
+calls that return clobber, its tail calls' callees' masks, and r11/xmm15
+(the emitter's scratch). A direct call of a function whose mask is known
+clobbers only that mask (`narrow_clobbers`, after isel, on ra::Func), so its
+callers keep values in the registers it does not touch. Callee-saved
+registers are still pushed by whoever writes them, so a function's
+convention seen from outside (exports, function pointers, the C runtime)
+is SysV's: masks change only what callers assume. Indirect and external
+calls keep SysV's whole caller-saved set. As LLVM's -enable-ipra.
+
+**Recursive components.** Their masks cannot come from their own
+allocation. Instead a component preserves, besides SysV's callee-saved
+registers, the argument registers every call within it passes the caller's
+own incoming argument in unchanged (or nothing in), that no member returns
+a result in and that no returning call of a member clobbers
+(`preserved_args`). Members are allocated with those registers callee-saved
+and preferred last (`preserving`), so a member that writes one saves it;
+callers inside the component then keep pass-through arguments (bintrees'
+pool and tops pointers, tree's key and pool) where they arrived across the
+recursive call, with no push, pop or move. A preserved register some
+member still writes (a temporary, or a fixed def such as imul's rdx) would
+cost a push and a pop on every call, so it is dropped and the members
+allocated again, at most four times. The component's mask is SysV's
+caller-saved set less the registers left. (A guessed mask widened to a
+fixpoint was tried first: every member's own temporaries land in caller-
+saved registers, so it converged to SysV's set and changed nothing.)
+
+**What saving needs (ra).** `ra::dead_end`: a cold block ending in a Ret
+(a trap) never returns, so callee-saved registers written there or on edges
+into it are not saved (gs_ovf's arguments no longer force pushes of rdi,
+rsi, rdx); `ra::arrives`: the entry's Fixed argument defs write nothing.
+Both apply to ion's `callee_saved` and to ra::check's check of it.
+
+**Validation.** ra::check runs on each allocation against the function's
+own Target (with its preserved registers callee-saved) and narrowed
+clobbers. After allocation each function's mask is re-derived from its code
+and its callees' final masks; a function clobbering more than its callers
+were told, or calling something that clobbers a register it preserves,
+aborts the build.
+
+**Measured** (icount per op, base 308e89a95): non-recursive masks alone
+changed no benchmark row (hot callees are inlined or recursive); preserved
+arguments: bintrees 2362024 to 2049624 (-13.2%), tree 708246 to 655391
+(-7.5%), interp 294460 to 287901 (-2.2%), calc 4302.7 to 4188.0 (-2.7%);
+sexp unchanged. Keeping written preserved registers (saving them in the
+callee) instead was worse: calc +1.9%.
+
+**Next, in order of measured promise.**
+
+1. *No alignment padding* where no SysV call follows: a function whose
+   subtree (outside dead ends) calls only such functions, has no vector
+   code and no 16-aligned stack slot needs no 16-byte frame; dead-end calls
+   into the C runtime (gs_ovf, gs_stack_check_fail) realign rsp first.
+   bintrees' make pays `sub/add $8,%rsp` per call for it. The `/ {Foreign}`
+   row, lowered to a function-level fact at L1 to L2, says where external
+   calls are reachable; it is cross-checked against the call-graph summary.
+2. *Per-callee argument and result registers*, from where the callee's own
+   allocation wants them (the entry shuffles), for functions not exported,
+   not address-taken and not returns_twice.
+3. *Data-stack tops in registers across calls*: the top is passed in a
+   register and the updated top returned in one, instead of being published
+   to memory before the call and reloaded after (bintrees make/check, sexp,
+   calc). This is an L2 signature change made by be/lower's tops.
