@@ -1,9 +1,12 @@
 # honkc rejects a Check member that calls into its own recursive cycle
 
 A `with Check` whose member calls a function of the enclosing recursive
-cycle is valid. `docs/design/03-effects-and-lowering.md` §3.1 lets a control
-body call any function, and the 07.8 cycle rules concern the program's own
-locals:
+cycle is valid when none of the program's own non-fixed locals or
+temporaries is live at the failing check.
+`docs/design/03-effects-and-lowering.md` §3.1 lets a control body call any
+function, and the 07.8 cycle rules concern the program's own locals.
+Whether a live one would make such a check site an error is
+findings/check-site-member-reenters-cycle.md. The program below has none:
 
 ```
 fn k(z: i64) -> i64 {

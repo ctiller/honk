@@ -31,6 +31,9 @@ fn outer(k: i64) -> i64 {
 acceptance case runs `return … from` in two threads at once. This program,
 under tests/threads/ with `0 bad` for each worker, would be one.
 
-Fix: per-thread storage for these objects, for example a block beside each
-thread's data-stack tops (`gs_ir_thread_stacks`, be/lower/thr.honk), or
-the per-thread state honkc/le/EFFECTS.md §3.2 introduces for exits.
+Fix: per-thread storage for these objects, reached through a per-thread
+block pointer passed explicitly: a hidden argument, or a register pinned by
+the program entry, the worker thunk and the trampolines. A spec's data-stack
+`sp` cannot find it: a callee's sp is its caller's plus that caller's stack
+count (`honkc/be/lower/rz.honk`, callee_sp), so the distance from the tops
+base grows along the call path. honkc/le/EFFECTS.md §3.2 plans this block.
