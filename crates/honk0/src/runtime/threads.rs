@@ -192,8 +192,10 @@ static GS_UNUSED void *gs_thread_main(void *p)
 {
     gs_thread *t = (gs_thread *)p;
     gs_regions_begin(gs_workerregions);
-    gs_native_stack_init();
+    /* The id first: gs_native_stack_init's limit is the worker's own, not
+       main's (GS_SET_STACK_LIMIT). */
     gs_current_thread_id = t->id;
+    gs_native_stack_init();
     int aborted = 0;
     gs_contained contain;
     if (t->contained) aborted = gs_run_contained(t, &contain);
