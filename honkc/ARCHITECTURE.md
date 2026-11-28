@@ -79,6 +79,92 @@ its types, rights, spec names, lowered handlers and `nobc` marks; hooked after
 each stage (`--dump-after`, as honk0 has). Print-only, with golden snapshots.
 The L1 verifier is a named list of invariants written with it.
 
+The printer is front/l1_text.honk, reached by `honkc check
+--dump-after=<stage>` (stage_dump.honk; parse/resolve, erase, le, tc, pr,
+opt, bce, with honk0's names accepted too). Before tc it prints d0's text;
+from tc on it prints the specs (after opt only live ones), leaving out the
+prelude's and the standard library's, as d0 does. What d0 does not show is
+added as `/* */` comments: the called spec (`-> f#1`), dispatch cases,
+parameter rights and roots, `nobc`/`countdown`/`sum_red`, and lowered
+handlers.
+
+**L1 invariants** (unverified; each is something be/lower or cg assumes,
+where a violation aborts, reports `unsupported`, or quietly emits wrong code):
+
+1. *no-proof-nodes* (after erase): no ProofBy, AssertStmt, ContractStmt,
+   CalcStmt or RevealStmt is left in a body. be/lower has no case for them
+   (be/lower/expr.honk:326, stmt.honk:152). In cg, AssertStmt goes from
+   cg_any to cg_stmt and back again (cg_nodes_expr.honk:730,
+   cg_nodes_stmt.honk:724).
+2. *no-with* (after le): every WithExpr has been lowered to a Block
+   (le/le_lower2.honk:396). The only declaration statement either consumer
+   accepts is FnDecl (be/lower/stmt.honk:277, cg_nodes_stmt.honk:699).
+3. *no-const-for* (after tc): ConstFor has been expanded
+   (tc/tc_expansion.honk), since neither consumer has a case for it
+   (cg_nodes_expr.honk:431).
+4. *no-fun-val-statement* (after tc): a FunVal or SelfRef is not a
+   statement or value of a live body. A function value's body is called
+   through `CallInfo.fv_body` (cg_nodes_stmt.honk:718).
+5. *typed* (after tc): every node a consumer emits has `expr_type >= 0`,
+   and that type is not Generic or Unresolved (be/lower/types.honk:146,190;
+   cg_construct_stores.honk:394). cg's `ct()` has no case for Generic
+   (cg_types_ct_size.honk:48), so a Generic type would compile without an
+   error. cg_frames_collect.honk:111 skips Generic-typed nodes, so the rule
+   holds only for nodes that are emitted.
+6. *call-resolved* (after tc): every Call has a `call_info`. Its target is
+   taken in this order: `builtin`, else `fv_body`, else `dispatch`, else
+   `spec_`, which must then be a valid spec (be/lower/call.honk:45,451; cg
+   indexes it unchecked at cg_calls.honk:193). Its arguments match the
+   callee's parameters, with defaults filled in (be/lower/call.honk:86).
+7. *live-closed* (after opt, and still after bce): `live` means something
+   only after opt's reach (opt/opt_mod.honk:73,271). Each spec named by a
+   live body is itself live with a body, or is extern: a spec called
+   directly, a dispatch case, a fmt spec, or a global initializer's callee
+   (be/lower/call.honk:77, disp.honk:149, lower.honk:418; cg's
+   `spec_info_index` is unchecked, cg_calls.honk:351).
+8. *names-bound* (after tc, kept by opt): every Ident has `vdef >= 0`. That
+   VarDef is a global or a binding made earlier in the same spec
+   (be/lower/place.honk:74,128; cg_frames_scopes.honk:247). A VarDecl's
+   `defs_of` has one VarDef per name, and both consumers read only those
+   VarDefs (be/lower/vars.honk:256, cg_nodes_stmt.honk:413).
+9. *returns-targeted* (after tc): each Return's `target_of` is the spec's
+   function or an enclosing InlineBlock's `sf`. If it is neither, the
+   return is non-local and `target_spec_of >= 0` (be/lower/stmt.honk:534,
+   nlr.honk:182; cg_nodes_stmt.honk:632). A `become` is a Return whose ns
+   is `#become` and whose single value is a Call, or which has no value
+   (stmt.honk:283, cg_tail_hops.honk:118).
+10. *jumps-enclosed* (always): a Break or Continue is inside a loop of the
+    same lowered body (be/lower/stmt.honk:581; cg indexes `cscopes()`
+    unchecked, cg_nodes_stmt.honk:676). A Defer is inside a scope
+    (cg_frames_scopes.honk:71,86).
+11. *inline-blocks* (after opt): InlineBlock exists only from opt on, and tc
+    rejects it (tc/tc_nodes_ops.honk:478). Its `sf` and `spec_` are valid
+    (cg_nodes_stmt.honk:253, be/lower/stmt.honk:52).
+12. *for-annotated* (after tc): every ForLoop has `iter_kind_of` set
+    (tc/tc_flow_loops.honk:370). The default value, 0, means a range loop,
+    so an unset kind is silently lowered as one (be/lower/stmt.honk:320,
+    cg_nodes_for.honk:40).
+13. *marks-placed* (after bce, and after opt for loop marks):
+    - `nobc` is set only by bce, and only on these nodes:
+      - Binary `+ - *` and Unary `-` (bce_nodes_mark_expr.honk:486,508)
+      - AsCast, Index and SliceExpr (bce_judge_cond.honk:64,125,176)
+      - `+=`/`-=` and IncDec (bce_nodes_decl.honk:450,553)
+      - the builtins push, append, format, pop and pop_n
+        (bce_nodes_call.honk:335)
+
+      Each mark holds only for the node's current subtree. No pass rewrites
+      the tree after bce, and one that does must clear or recompute the
+      marks. be/lower reads `nobc` and turns it into a fact
+      (be/lower/facts.honk).
+    - `countdown` (on While) and `sum_red` (on ForLoop) come from opt's loop
+      shaping (opt/opt_loops.honk:236,565). Only cg reads them.
+14. *clones-disjoint* (after tc, kept by opt): no node and no VarDef is
+    shared between two live bodies. The consumers key on node ids:
+    `expr_type`, `call_info` and the marks on the node; the `defs_of`,
+    `target_of` and `iter_kind_of` columns (core/core_ast_nodes.honk:112);
+    cg's emission index (cg_node_emission.honk:7). cg also keys spelled
+    names by VarDef (cg_frames_scopes.honk:227).
+
 **L2 is CLIF-like, not CLIF.** It differs in text (`call %f` without function
 references; `sym_addr` for function and data addresses; `data` and `declare`
 lines; no calling conventions, memory flags or source locations) and in ops

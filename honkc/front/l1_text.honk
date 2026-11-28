@@ -1,0 +1,460 @@
+// L1 text (honkc/ARCHITECTURE.md §2): the tree after tc, proofs, opt and
+// bce as the live FnSpec bodies (the clones those passes rewrite), each
+// spec monomorphic: its parameters' and locals' types, the rights and
+// roots of its parameters, the spec each call resolved to, lowered
+// handlers, and the marks cg reads (`nobc`, loop shaping's `countdown` and
+// `sum_red`). It reuses d0's node printer: with Core::sc().l1_text set,
+// d0::dump_node calls l1_node first (the kinds L1 prints its own way) and
+// l1_marks after. Annotations are comments, so the text stays Honk-shaped.
+// Output is deterministic: specs in pool order, names not addresses.
+// l1_node and l1_marks are in the dump's recursive cycle: they keep only
+// fixed locals across calls into d0.
+namespace d0;
+import core.core;
+import demand.core;
+import core.sym;
+import core.list;
+import core.core_ast_decls;
+import core.core_ast_nodes;
+import core.core_ast_names;
+import core.core_ast_surface;
+import core.core_ast_vec;
+import .d0_text;
+import .d0_type;
+import .d0_expr;
+
+// A spec's name: its function's qualified name (`~k` added for an
+// overload), then `#k`, its position among the function's specs, when the
+// function has more than one; `#fv` for a function value's environment
+// spec.
+fn l1_spec_name(out: u8[>..]&, sp: i64) / { core::Core } {
+    let sf = core::spec_at(sp).sf;
+    let q = core::Core::functions()[sf].qname;
+    put(out, q);
+    // Overloads (and nested functions) share a name: `~k` is this
+    // function's place among those of its name.
+    var before = 0;
+    var others = false;
+    for f in 0..core::Core::functions().len {
+        if f != sf && core::Core::functions()[f].qname == q {
+            others = true;
+            if f < sf {
+                before++;
+            }
+        }
+    }
+    if others {
+        out.push('~');
+        format(out, before);
+    }
+    if (sp & core::FVENV_BIT) != 0 {
+        out.append("#fv");
+        return;
+    }
+    let specs = core::Core::functions()[sf].specs;
+    if core::len(specs) <= 1 {
+        return;
+    }
+    for k in 0..core::len(specs) {
+        if core::at(specs, k) == sp {
+            out.push('#');
+            format(out, k);
+            return;
+        }
+    }
+    out.append("#s");
+    format(out, sp);
+}
+
+// A reference parameter's right (capability bits: write 1, growth 2,
+// exclusive shrink 4; tc rights_local).
+fn l1_right(out: u8[>..]&, r: i64) {
+    if r == 0 {
+        out.append("read");
+    } else if r == 1 {
+        out.append("write");
+    } else if r == 3 {
+        out.append("append");
+    } else if r == 7 {
+        out.append("excl");
+    } else {
+        out.append("right ");
+        format(out, r);
+    }
+}
+
+fn l1_is_ref(t: i64) -> bool / { core::Core } {
+    if t < 0 {
+        return false;
+    }
+    match core::Core::types()[t].kind {
+        Ref r => {
+            return true;
+        },
+        Slice s => {
+            return true;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// The node kinds L1 prints its own way (declarations, casts and literals
+// with the spec's types, not the written ones); true if nid was printed.
+fn l1_node(out: u8[>..]&, nid: i64, ind: i64) -> bool / { core::Core } {
+    match core::Core::nodes()[nid].kind {
+        VarDecl x => {
+            l1_var_decl(out, nid, ind);
+            return true;
+        },
+        InlineBlock x => {
+            if x.spec_ < 0 {
+                return false;
+            }
+            out.append("inline ");
+            l1_spec_name(out, x.spec_);
+            out.push(' ');
+            dump_node(out, x.body, ind, false);
+            return true;
+        },
+        Return x => {
+            // le marks a `become` by its return's ns (opt's TRE reads it).
+            if core::text(x.ns) != "#become" {
+                return false;
+            }
+            out.append("become");
+            for i in 0..core::len(x.vals) {
+                out.append(if i > 0 {
+                    ", "
+                } else {
+                    " "
+                });
+                dump_node(out, core::at(x.vals, i), ind, false);
+            }
+            return true;
+        },
+        FnDecl x => {
+            // A nested function: its specs print on their own.
+            out.append("fn ");
+            put(out, core::Core::functions()[x.v].name);
+            out.push(';');
+            return true;
+        },
+        AsCast x => {
+            out.push('(');
+            dump_operand(out, x.expr, ind, true, false);
+            out.append(if x.unchecked {
+                " as! "
+            } else {
+                " as "
+            });
+            l1_type(out, nid, x.ty);
+            out.push(')');
+            return true;
+        },
+        StructLit x => {
+            l1_type(out, nid, x.ty);
+            out.append(" { ");
+            for i in 0..core::len(x.inits) {
+                comma(out, i);
+                let init = core::Core::inits()[core::at(x.inits, i)];
+                if init.name != 0 {
+                    put(out, init.name);
+                    out.append(": ");
+                }
+                dump_node(out, init.val, ind, false);
+            }
+            if x.default_all {
+                out.append(if core::len(x.inits) == 0 {
+                    ".."
+                } else {
+                    ", .."
+                });
+            }
+            out.append(if core::len(x.inits) == 0 && !x.default_all {
+                "}"
+            } else {
+                " }"
+            });
+            return true;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// A declaration with each name's type taken from its definition, so a
+// spec's locals print monomorphic.
+fn l1_var_decl(out: u8[>..]&, nid: i64, ind: i64) / { core::Core } {
+    match core::Core::nodes()[nid].kind {
+        VarDecl x => {
+            let ru = core::Core::nodes()[nid].reusable;
+            if ru != 0 {
+                out.append(if ru == RU_SLICES {
+                    "reusable[] "
+                } else {
+                    "reusable "
+                });
+            }
+            let atomic = x.is_global && core::len(x.names) > 0
+                && core::surface_atomics_has(core::qualified(x.ns, core::at(x.names, 0)));
+            out.append(if x.is_const {
+                "const "
+            } else if atomic {
+                "atomic "
+            } else if x.is_var {
+                "var "
+            } else {
+                "let "
+            });
+            if x.is_global && x.ns != 0 {
+                put(out, x.ns);
+                out.append("::");
+            }
+            let defs = core::defs_of(nid);
+            let typed = core::len(defs) == core::len(x.names);
+            for i in 0..core::len(x.names) {
+                comma(out, i);
+                put(out, core::at(x.names, i));
+                let t = if typed {
+                    core::Core::vardefs()[core::at(defs, i)].ty
+                } else {
+                    -1
+                };
+                if t >= 0 {
+                    out.append(": ");
+                    dump_type(out, t);
+                } else if x.ty >= 0 && core::len(x.names) == 1 {
+                    out.append(": ");
+                    dump_type(out, x.ty);
+                }
+            }
+            for i in 0..core::len(x.inits) {
+                out.append(if i > 0 {
+                    ", "
+                } else if x.by_ref {
+                    " .= "
+                } else {
+                    " = "
+                });
+                dump_node(out, core::at(x.inits, i), ind, false);
+            }
+        },
+        _ => {},
+    }
+}
+
+// The type written at a node, or, when that may name a type parameter (a
+// generic name, or a type with arguments), the node's checked type, which
+// in a spec is monomorphic.
+fn l1_type(out: u8[>..]&, nid: i64, written: i64) / { core::Core } {
+    let t = core::Core::nodes()[nid].expr_type;
+    dump_type(out, if t >= 0 && l1_may_be_generic(written) {
+        t
+    } else {
+        written
+    });
+}
+
+fn l1_may_be_generic(t0: i64) -> bool / { core::Core } {
+    var t = t0;
+    while t >= 0 {
+        match core::Core::types()[t].kind {
+            Unresolved u => {
+                return true;
+            },
+            Generic g => {
+                return true;
+            },
+            Struct s => {
+                return core::len(s.args) > 0;
+            },
+            Enum e => {
+                return core::len(e.args) > 0;
+            },
+            Array a => {
+                t = a.sub;
+            },
+            Slice s => {
+                t = s.sub;
+            },
+            Ref r => {
+                t = r.sub;
+            },
+            _ => {
+                return false;
+            },
+        }
+    }
+    return false;
+}
+
+// After a node: what L1 adds to d0's text, as a comment.
+fn l1_marks(out: u8[>..]&, nid: i64) / { core::Core } {
+    let node = core::Core::nodes()[nid];
+    var open = false;
+    let ci = node.call_info;
+    if ci >= 0 {
+        let info = core::Core::callinfos()[ci];
+        if info.spec_ >= 0 {
+            open = l1_open(out, open);
+            out.append("-> ");
+            l1_spec_name(out, info.spec_);
+        }
+        let nd = core::len(info.dispatch);
+        if nd > 0 {
+            open = l1_open(out, open);
+            out.append("dispatch");
+            for k in 0..nd {
+                let d = core::at(info.dispatch, k);
+                out.push(' ');
+                if d >= 0 {
+                    l1_spec_name(out, d);
+                } else {
+                    out.push('-');
+                }
+            }
+        }
+    }
+    if node.nobc {
+        open = l1_open(out, open);
+        out.append("nobc");
+    }
+    if node.countdown {
+        open = l1_open(out, open);
+        out.append("countdown");
+    }
+    if node.sum_red {
+        open = l1_open(out, open);
+        out.append("sum_red");
+    }
+    if open {
+        out.append("*/");
+    }
+}
+
+fn l1_open(out: u8[>..]&, open: bool) -> bool {
+    out.append(if open {
+        " "
+    } else {
+        " /*"
+    });
+    return true;
+}
+
+// Whether a function's declaration is outside the program's own files.
+fn l1_library(sf: i64) -> bool / { core::Core } {
+    let file = core::Core::functions()[sf].line.file_idx;
+    return core::Core::sc().prelude_file == file || core::stdlib_file(file);
+}
+
+// One spec: `spec name(params) -> rets /*facts*/ body`.
+fn l1_spec(out: u8[>..]&, sp: i64) / { core::Core } {
+    let s = core::spec_at(sp);
+    let f = s.sf;
+    out.append("spec ");
+    l1_spec_name(out, sp);
+    out.push('(');
+    for i in 0..core::len(s.params) {
+        comma(out, i);
+        let vd = core::at(s.params, i);
+        if core::Core::vardefs()[vd].is_var {
+            out.append("var ");
+        }
+        put(out, core::Core::vardefs()[vd].name);
+        let t = core::Core::vardefs()[vd].ty;
+        if t >= 0 {
+            out.append(": ");
+            dump_type(out, t);
+        }
+        var open = false;
+        if l1_is_ref(t) && i < core::len(s.arg_rights) {
+            open = l1_open(out, open);
+            l1_right(out, core::at(s.arg_rights, i));
+        }
+        if i < core::len(s.roots) {
+            let ra = core::Core::rootargs()[core::at(s.roots, i)];
+            if ra.cls > 0 {
+                open = l1_open(out, open);
+                out.append("root ");
+                format(out, ra.cls);
+                if ra.writable {
+                    out.append(" w");
+                }
+            }
+        }
+        if open {
+            out.append("*/");
+        }
+    }
+    out.push(')');
+    if core::len(s.rets) > 0 {
+        out.append(" -> ");
+        for i in 0..core::len(s.rets) {
+            comma(out, i);
+            dump_type(out, core::at(s.rets, i));
+        }
+    }
+    var open = false;
+    let sfn = core::Core::functions()[f];
+    if sfn.is_nested {
+        open = l1_open(out, open);
+        out.append("nested");
+    }
+    if s.in_cycle {
+        open = l1_open(out, open);
+        out.append("cycle");
+    }
+    if sfn.checkfree {
+        open = l1_open(out, open);
+        out.append("abortfree");
+    }
+    if s.out_of_line {
+        open = l1_open(out, open);
+        out.append("out_of_line");
+    }
+    // A handler member lowered to a function (le), and what it handles.
+    if core::surface_handler_with_has(f) {
+        let w = core::surface_handler_with(f);
+        open = l1_open(out, open);
+        out.append("handler at ");
+        format(out, f"{w.line}:{w.col}");
+    }
+    if sfn.handled_original >= 0 {
+        open = l1_open(out, open);
+        out.append("handles ");
+        put(out, core::Core::functions()[sfn.handled_original].qname);
+    }
+    if open {
+        out.append("*/");
+    }
+    out.push(' ');
+    dump_node(out, s.body, 0, false);
+    out.push('\n');
+}
+
+// The program's L1 text: its globals, then each spec with a body that is
+// not failed (after opt, each live one), in pool order; the prelude's and
+// the standard library's are left out, as d0 leaves out their declarations.
+fn l1_program(out: u8[>..]&, live_only: bool) / { core::Core } {
+    core::Core::sc().l1_text = true;
+    for i in 0..core::globals_len() {
+        let g = core::globals_at(i);
+        let file = core::Core::nodes()[g].line.file_idx;
+        if core::Core::sc().prelude_file == file || core::stdlib_file(file) {
+            continue;
+        }
+        dump_node(out, g, 0, false);
+        out.append(";\n");
+    }
+    for sp in 0..core::fnspecs_len() {
+        let s = core::spec_at(sp);
+        if s.body < 0 || s.failed || (live_only && !s.live) || l1_library(s.sf) {
+            continue;
+        }
+        l1_spec(out, sp);
+    }
+    core::Core::sc().l1_text = false;
+}
