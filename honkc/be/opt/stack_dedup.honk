@@ -1,0 +1,150 @@
+// Stack-check dedup (Validated). A stack_check (Check::stack before a
+// call re-entering a recursive cycle) that another stack_check of the
+// same activation dominates is removed: the earlier one ran on every way
+// to it, against the same stack (an activation's stack depth does not
+// change between its calls: a callee's frames are gone when it returns,
+// and a budget a callee set up, gs_on_stack's, is restored by then), and
+// a failed check never resumes (Check::stack ensures false), so the later
+// check passes whenever it is reached. stack_dedup_check re-derives this
+// from the snapshot: the layout and every block's other instructions as
+// they were, each removed one a stack_check with a stack_check now before
+// it in its block or in a block strictly dominating it.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.ir.ir;
+import .util;
+import .vsnap;
+
+// Per block of f (local numbers), into first: its first placed
+// stack_check, or -1.
+fn first_checks(f: i64, first: i64[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    first.resize(fr.nblocks, -1);
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            if ir::Ir::insts()[i].op == ir::Op.StackCheck {
+                first[b - fr.bbase] = i;
+                break;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+}
+
+// Whether a block strictly dominating b (local number) holds a placed
+// stack_check (first: first_checks').
+fn checked_above(b: i64, idom: const i64[:], first: const i64[:]) -> bool {
+    var x = b;
+    while idom[x] >= 0 && idom[x] != x {
+        x = idom[x];
+        if first[x] >= 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Removes f's dominated stack_checks; how many.
+fn stack_dedup_func(f: i64, cfg: Config) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    var first: i64[>..<] = [];
+    first_checks(f, first);
+    var any = 0;
+    for x in first {
+        if x >= 0 {
+            any += 1;
+        }
+    }
+    if any == 0 {
+        return 0;
+    }
+    dom_tree(f, order, rpo, idom);
+    // Which blocks are checked on entry, from the dominator tree before
+    // any removal (a block's first check stays unless one above it).
+    var above: bool[>..<] = [];
+    above.resize(fr.nblocks, false);
+    for b in order {
+        above[b - fr.bbase] = checked_above(b - fr.bbase, idom, first);
+    }
+    var n = 0;
+    for b in order {
+        var covered = above[b - fr.bbase];
+        var prev = -1;
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            let nx = x.next;
+            if x.op == ir::Op.StackCheck {
+                // (Config.break_pass, a test of the validator, removes the
+                // first one, which nothing dominates.)
+                let brk = cfg.break_pass == PASS_STACK_DEDUP && n == 0 && !covered;
+                if covered || brk {
+                    unlink(i, prev);
+                    n += 1;
+                    i = nx;
+                    continue;
+                }
+                covered = true;
+            }
+            prev = i;
+            i = nx;
+        }
+    }
+    return n;
+}
+
+// How many of the pass's rewrites (or other changes) the snapshot s does
+// not justify.
+fn stack_dedup_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
+    if !same_layout(f, s) {
+        return 1;
+    }
+    let fr = ir::Ir::funcs()[f];
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    var first: i64[>..<] = [];
+    first_checks(f, first);
+    dom_tree(f, order, rpo, idom);
+    var bad = 0;
+    var ops: i64[>..] = [];
+    for k in 0..s.blocks.len {
+        let b = s.blocks[k];
+        let lb = b - fr.bbase;
+        var seen = false;   // a stack_check now earlier in b
+        var i = ir::Ir::blocks()[b].first;
+        for q in s.bstart[k]..s.bstart[k + 1] {
+            let old = s.insts[q];
+            if i == old {
+                if ir::Ir::insts()[i].op != s.recs[q].op || !ops_now(f, s, q, ops) {
+                    bad += 1;
+                } else {
+                    for j in 0..s.ostart[q + 1] - s.ostart[q] {
+                        if ops[j] != s.ops[s.ostart[q] + j] {
+                            bad += 1;
+                        }
+                    }
+                }
+                if s.recs[q].op == ir::Op.StackCheck {
+                    seen = true;
+                }
+                i = ir::Ir::insts()[i].next;
+                continue;
+            }
+            // old was removed: a stack_check, with one before it.
+            if s.recs[q].op != ir::Op.StackCheck || rpo[lb] < 0 || !(seen || checked_above(lb, idom, first)) {
+                bad += 1;
+            }
+        }
+        if i >= 0 {
+            bad += 1;
+        }
+    }
+    return bad;
+}
