@@ -29,12 +29,13 @@ root struct Em {
     ecount: i64[>..] = [],
     plabels: i64[>..] = [],   // per pool entry
     stubs: i64[>..] = [],   // per trap code: its stub's label, or -1
-    slot_off: i64[>..] = [],   // per IR slot: its offset from rbp
+    slot_off: i64[>..] = [],   // per IR slot: its offset from the frame's base (frame)
     saved: i64[>..] = [],   // the callee-saved registers pushed, in order
-    spill_base: i64 = 0,   // spill slot s is at rbp - spill_base - slot(s + 1)
+    spill_base: i64 = 0,   // spill slot s is at the base - spill_base - slot(s + 1)
     slot: i64 = 8,   // a spill slot's bytes: 16 in a function with vectors (VCode.vec)
-    ret_off: i64 = 0,   // the hidden result area's offset from rbp
+    ret_off: i64 = 0,   // the hidden result area's offset from the base
     sub: i64 = 0,   // what the prologue subtracts from rsp
+    base: i64 = 0,   // the base's offset from rsp in the body (rsp + base: the entry's rsp - 8)
     next: i64 = -1,   // the label emitted next, for fallthrough
     table: i64 = -1,   // the jump table JtAddr addressed
     stk_stub: i64 = -1,   // StackCheck's failure call, or -1
@@ -67,7 +68,12 @@ fn opx(rf: const ra::Func&, o: const ra::Out&, i: i64, k: i64) -> Xmm {
 }
 
 fn spill_mem(e: const Em&, s: i64) -> Mem {
-    return Mem.Base { base: RBP, disp: -(e.spill_base + e.slot * (s + 1)) };
+    return fmem(e, -(e.spill_base + e.slot * (s + 1)));
+}
+
+// The frame's byte at offset d from its base, addressed from rsp.
+fn fmem(e: const Em&, d: i64) -> Mem {
+    return Mem.Base { base: RSP, disp: e.base + d };
 }
 
 fn wty(t: be::Ty) -> be::Ty {
@@ -80,12 +86,22 @@ fn wty(t: be::Ty) -> be::Ty {
 
 // --- frame -----------------------------------------------------------------------
 
+// The frame, with no frame pointer: its base is the entry's rsp - 8,
+// 16-byte aligned; the callee-saved registers are pushed from the base
+// down (the first at the base), then the prologue subtracts sub, which
+// leaves rsp 16-byte aligned at the base - align(16) of the slots, the
+// spill slots, the hidden result area and the outgoing arguments. Every
+// frame address is rsp-relative: rsp does not move in the body.
 fn frame(vc: const VCode&, o: const ra::Out&, e: Em&) {
     for p in o.callee_saved {
         need(p >= 0 && p < 16);
         e.saved.push(p);
     }
-    var cur = 8 * e.saved.len;
+    var cur = if e.saved.len > 0 {
+        8 * e.saved.len - 8
+    } else {
+        0
+    };
     for k in 0..vc.slots.len / 2 {
         let align = vc.slots[2 * k + 1];
         if align > 16 {
@@ -101,12 +117,11 @@ fn frame(vc: const VCode&, o: const ra::Out&, e: Em&) {
     e.spill_base = cur;
     cur = cur + e.slot * o.slots + vc.ret_area;
     e.ret_off = -cur;
-    e.sub = align_up(cur + vc.out_args, 16) - 8 * e.saved.len;
+    e.base = align_up(cur + vc.out_args, 16);
+    e.sub = e.base + 8 - 8 * e.saved.len;
 }
 
 fn prologue(c: Code&, e: const Em&, vc: const VCode&) {
-    push_r(c, RBP);
-    mov_rr(c, be::Ty.I64, RBP, RSP);
     for p in e.saved {
         push_r(c, Gpr { n: p });
     }
@@ -125,16 +140,16 @@ fn prologue(c: Code&, e: const Em&, vc: const VCode&) {
             mov_ri(c, be::Ty.I64, R11, words);
             let again = new_label(c);
             bind(c, again);
-            mov_mi(c, be::Ty.I64, Mem.Index { base: RBP, index: R11, scale: 8, disp: off - 8 }, 0);
+            mov_mi(c, be::Ty.I64, Mem.Index { base: RSP, index: R11, scale: 8, disp: e.base + off - 8 }, 0);
             alu_ri(c, Alu.Sub, be::Ty.I64, R11, 1);
             jcc(c, Cond.Ne, again);
         } else {
             for w in 0..words {
-                mov_mi(c, be::Ty.I64, Mem.Base { base: RBP, disp: off + 8 * w }, 0);
+                mov_mi(c, be::Ty.I64, fmem(e, off + 8 * w), 0);
             }
         }
         for byte in 8 * words..size {
-            mov_mi(c, be::Ty.I8, Mem.Base { base: RBP, disp: off + byte }, 0);
+            mov_mi(c, be::Ty.I8, fmem(e, off + byte), 0);
         }
     }
 }
@@ -146,13 +161,14 @@ fn epilogue(c: Code&, e: const Em&) {
 
 // The epilogue up to its ret: rsp back at the return address.
 fn unwind_frame(c: Code&, e: const Em&) {
-    lea(c, be::Ty.I64, RSP, Mem.Base { base: RBP, disp: -8 * e.saved.len });
+    if e.sub > 0 {
+        alu_ri(c, Alu.Add, be::Ty.I64, RSP, e.sub);
+    }
     var k = e.saved.len;
     while k > 0 {
         k--;
         pop_r(c, Gpr { n: e.saved[k] });
     }
-    pop_r(c, RBP);
 }
 
 // A return_call's end: the frame unwound, then jmp to the callee
@@ -526,7 +542,7 @@ fn branch2(c: Code&, e: const Em&, cond: Cond, kind: i64, yes: i64, no: i64) {
 // (if any) is operand k, its index (with a scale) operand k + 1.
 fn mem_of(e: const Em&, m: MInst, rf: const ra::Func&, o: const ra::Out&, i: i64, k: i64) -> Mem {
     return if m.aux >= 0 {
-        Mem.Base { base: RBP, disp: e.slot_off[m.aux] + m.imm }
+        fmem(e, e.slot_off[m.aux] + m.imm)
     } else if m.scale > 0 {
         Mem.Index { base: opg(rf, o, i, k), index: opg(rf, o, i, k + 1), scale: m.scale, disp: m.imm }
     } else {
@@ -553,11 +569,11 @@ fn load_val(c: Code&, t: be::Ty, m: Mem, rf: const ra::Func&, o: const ra::Out&,
 
 fn emit_mem(c: Code&, e: const Em&, m: MInst, rf: const ra::Func&, o: const ra::Out&, s: const Syms&, i: i64) {
     match m.op {
-        LoadArg => load_val(c, m.ty, Mem.Base { base: RBP, disp: 16 + m.imm }, rf, o, i, 0),
+        LoadArg => load_val(c, m.ty, fmem(e, 16 + m.imm), rf, o, i, 0),
         StoreArg => store_val(c, m.ty, Mem.Base { base: RSP, disp: m.imm }, rf, o, i, 0),
-        StoreTailArg => store_val(c, m.ty, Mem.Base { base: RBP, disp: 16 + m.imm }, rf, o, i, 0),
-        RetArea => lea(c, be::Ty.I64, opg(rf, o, i, 0), Mem.Base { base: RBP, disp: e.ret_off }),
-        LoadRet => load_val(c, m.ty, Mem.Base { base: RBP, disp: e.ret_off + m.imm }, rf, o, i, 0),
+        StoreTailArg => store_val(c, m.ty, fmem(e, 16 + m.imm), rf, o, i, 0),
+        RetArea => lea(c, be::Ty.I64, opg(rf, o, i, 0), fmem(e, e.ret_off)),
+        LoadRet => load_val(c, m.ty, fmem(e, e.ret_off + m.imm), rf, o, i, 0),
         StoreRet => store_val(c, m.ty, Mem.Base { base: opg(rf, o, i, 0), disp: m.imm }, rf, o, i, 1),
         Load => {
             let k = if m.aux >= 0 {
@@ -605,7 +621,7 @@ fn emit_mem(c: Code&, e: const Em&, m: MInst, rf: const ra::Func&, o: const ra::
             }
         },
         StoreImm => mov_mi(c, m.from, mem_of(e, m, rf, o, i, 0), sext(m.from, m.val)),
-        StackAddr => lea(c, be::Ty.I64, opg(rf, o, i, 0), Mem.Base { base: RBP, disp: e.slot_off[m.aux] + m.imm }),
+        StackAddr => lea(c, be::Ty.I64, opg(rf, o, i, 0), fmem(e, e.slot_off[m.aux] + m.imm)),
         FuncAddr => {
             if s.local[m.aux] {
                 lea(c, be::Ty.I64, opg(rf, o, i, 0), Mem.RipSym { sym: s.funcs[m.aux], addend: 0 });
