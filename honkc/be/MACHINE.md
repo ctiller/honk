@@ -574,8 +574,12 @@ call passing p on to such a function passes and takes the cache; anything
 that could reach the word another way synchronizes with memory: other
 calls (publish, then reload), loads and stores through addresses not made
 from a top, a stack slot or the header parameter's 16 bytes (publish;
-stores reload after), and traps and stack checks (publish only: a failure
-may unwind to a catch frame that reads the word). Callers passing any other
+stores reload after), and, in a module where a failed check can be
+handled (a catch region, a contained worker or child run, a stack
+budget), traps and stack checks (publish only: the handler's code may
+read the word). Elsewhere a failure ends the process, so they need none;
+together with stack checks made by the guard fault (be/x64/stkguard.honk)
+that leaves bintrees' make no store of its top at all. Callers passing any other
 pointer load the word before the call and store the returned top after it.
 The validator re-derives each call's top and its store, each return's
 cache, and the publication before each access that could reach the word.
@@ -599,5 +603,6 @@ fix it).
    components' pass-through arguments: from where a callee's own
    allocation wants them (the entry shuffles), and results in more than
    rax and rdx.
-3. *A publication only on a stack check's failure path*, where tops by
-   value now store the top before every stack check.
+3. *A publication only on a stack check's failure path*, for modules
+   where a failure can be handled: there tops by value still store the top
+   before every stack check.
