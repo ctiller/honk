@@ -354,9 +354,10 @@ skips intermediate `defer` blocks (findings: unwind-skips-defers).
    The probe and its table live in emission and are rewritten when step 5
    replaces x64 isel; that cost is accepted to get stack checks off the call
    path now.
-3. **Machine IR.** Decide adoption of Cranelift's x64 instruction set and
-   operand model (late uses, vector class); VCode and allocated-VCode text,
-   printed and parsed, for it; ra::check on a64.
+3. **Machine IR.** Decide adoption of Cranelift's x64 instruction set
+   (honkc/be/MACHINE.md); ra::check on a64 first, then the regalloc2 port
+   (step 4) ahead of the rest of step 3 (MACHINE.md §7); VCode and
+   allocated-VCode text, printed and parsed.
 4. **Allocator.** Critical edges split, regalloc2 port behind an adapted
    ra::check, judged by icount and time per benchmark.
 5. **Instruction selection.** Port the lowering rules for the adopted set,

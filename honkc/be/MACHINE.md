@@ -447,3 +447,38 @@ be/a64/isel.honk:41-42) and no edge splitting, so Q3, Q5 and Q6 apply to it.
 Risks: honkc's own compile time and memory with a large AsmOp enum; CL moves
 fast, so the port pins b738a892 and cites each rule's line; the step-2b probe
 lives in emission and is rewritten when step 5 replaces isel.
+
+## 7. Decisions (2026-11-28)
+
+Craig: backend internals are the implementor's choice, judged by speed
+("the backend optimizer doesn't change semantics so I just want the fastest
+possible"). After a falsification round, these settle §6 and amend §5. Where
+they conflict with the sections above, this section wins; the sections are
+corrected as each step lands.
+
+- **Order: the allocator first.** The regalloc2 port reads only ra::Func and
+  Target (be_ra:1-7) and `Alloc` already selects allocators, so it needs
+  nothing from 3a or 3c–3e. Order: 3b (ra::check on a64), then step 4, then
+  3c–3e and step 5. Critical edges are split inside the port's adapter, and
+  edits in split blocks map back onto `edge_edits` (be_ra:240-248); no L3
+  pass. Late uses wait for a selector that emits them. 3d then lands under
+  regalloc2, where operand order is free, so the Store/StoreRet order hazard
+  of the linear scan does not arise.
+- **Q1: no Vector class.** Spill-slot size is per function (8, or 16 when the
+  function has vectors), as regalloc2's `spillslot_size` allows.
+  ARCHITECTURE §4's "a vector class" is dropped.
+- **Q5: annotate edits.** The port fills `Edit.vreg` from regalloc2's
+  `to_vreg`, plus block-param sources, so ra::check keeps checking values.
+- **returns_twice:** functions that call one get no spill-slot sharing.
+- **Clobbers:** a64 removes its fixed-def registers from the clobber set, as
+  x64 does (regalloc2 forbids def/clobber overlap).
+- **Q3:** r11 and xmm15 stay scratch until the port runs; then measured.
+- **Q4:** explicit division checks stay (no SIGFPE route; failures are
+  observable).
+- **Q7:** hand encoders stay; AsmOp names are the forms honkc emits
+  (`movzbl_rm`, `movl_mr`, `xorpd_a`, ...). ShiftImm on I8/I16, Move (elided
+  when from == to) and TailCall (SysV, StoreTailArg) are seq/H pseudos.
+- **Q9:** relax isel_fold's single-use/same-block test now, measured.
+- **Q2, Q6, Q8, Q10–Q14:** decided when their step is reached, by icount and
+  time; none blocks step 4.
+- `VCode.vec` (or its derivation) is printed in the L3 decls.
