@@ -1,0 +1,392 @@
+// The tokens of the sources `honkc fix-evidence` plans for: an
+// obligation's span widened to whole tokens and balanced brackets, and
+// where a `by` goes or comes from.
+namespace fixev;
+import os;
+import core.core_all;
+import front.token;
+import front.lexer;
+import front.load_frontmatter;
+import .fix_evidence;
+
+fn ensure_toks(fi: i64) {
+    if F::files()[fi].tbase >= 0 {
+        return;
+    }
+    let src = core::text(core::source_text(F::files()[fi].file));
+    let fm, err = load::split_frontmatter(src);
+    var toks: tok::Tok[>..] = [];
+    lex::lex(src, fm.body_offset, toks) by {
+        runtime_check();
+    };
+    let base = F::toks().len;
+    for t in toks {
+        if t.kind != tok::Kind.Error && t.kind != tok::Kind.Eof {
+            F::toks().push(t);
+            F::tmatch().push(-1);
+        }
+    }
+    let n = F::toks().len - base;
+    F::files()[fi].tbase = base;
+    F::files()[fi].tn = n;
+    var stack: i64[>..] = [];
+    for i in base..(base + n) {
+        let k = F::toks()[i].kind;
+        if k == tok::Kind.LParen || k == tok::Kind.LBracket || k == tok::Kind.LCurly {
+            stack.push(i);
+        } else if k == tok::Kind.RParen || k == tok::Kind.RBracket || k == tok::Kind.RCurly {
+            if stack.len > 0 {
+                let o = stack.pop();
+                F::tmatch()[o] = i;
+                F::tmatch()[i] = o;
+            }
+        }
+    }
+} by {
+    runtime_check();
+}
+
+// The 1-based line and column (in code points, as the parser's) of off.
+fn line_col(fi: i64, off: i64) -> i64, i64 {
+    let info = F::files()[fi];
+    var lo = 0;
+    var hi = info.n - 1;
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if F::lines()[info.base + mid] <= off {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let from = F::lines()[info.base + lo];
+    if info.ascii {
+        return lo + 1, off - from + 1;
+    }
+    let src = core::text(core::source_text(info.file));
+    var col = 1;
+    for q in from..off {
+        if q < src.len && (src[q] & 0xC0) != 0x80 {
+            col++;
+        }
+    }
+    return lo + 1, col;
+} by {
+    runtime_check();
+}
+
+// The index (into F::toks()) of the token holding byte off of file fi,
+// or the first one after it; -1 past the last.
+fn tok_index(fi: i64, off: i64) -> i64 {
+    ensure_toks(fi);
+    let base = F::files()[fi].tbase;
+    let n = F::files()[fi].tn;
+    if off < 0 || n == 0 {
+        return -1;
+    }
+    var lo = 0;
+    var hi = n;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if F::toks()[base + mid].end <= off {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return if lo < n {
+        base + lo
+    } else {
+        -1
+    };
+} by {
+    runtime_check();
+}
+
+fn is_open(k: tok::Kind) -> bool {
+    return k == tok::Kind.LParen || k == tok::Kind.LBracket || k == tok::Kind.LCurly;
+}
+
+fn is_close(k: tok::Kind) -> bool {
+    return k == tok::Kind.RParen || k == tok::Kind.RBracket || k == tok::Kind.RCurly;
+}
+
+// Whether byte off of file fi is inside a string literal's token.
+fn in_string(fi: i64, off: i64) -> bool {
+    let t = tok_index(fi, off);
+    if t < 0 {
+        return false;
+    }
+    let tk = F::toks()[t];
+    return tk.pos < off && (tk.kind == tok::Kind.StrLit || tk.kind == tok::Kind.FStrLit);
+} by {
+    runtime_check();
+}
+
+// The tokens [ts, te] of the span [s, e] (e a token's start), widened
+// until every bracket in it closes in it; -1, -1 if there is none.
+fn tok_span(fi: i64, s: i64, e: i64) -> i64, i64 {
+    var ts = tok_index(fi, s);
+    var te = tok_index(fi, e);
+    if ts < 0 || te < 0 || te < ts {
+        return -1, -1;
+    }
+    var changed = true;
+    while changed {
+        changed = false;
+        for i in ts..(te + 1) {
+            let k = F::toks()[i].kind;
+            let m = F::tmatch()[i];
+            if m < 0 && (is_open(k) || is_close(k)) {
+                return -1, -1;
+            }
+            if is_close(k) && m < ts {
+                ts = m;
+                changed = true;
+            } else if is_open(k) && m > te {
+                te = m;
+                changed = true;
+            }
+        }
+    }
+    return ts, te;
+} by {
+    runtime_check();
+}
+
+// The byte span [start, end) of the obligation spanning [s, e].
+fn span(fi: i64, s: i64, e: i64) -> i64, i64 {
+    let ts, te = tok_span(fi, s, e);
+    if ts < 0 {
+        return -1, -1;
+    }
+    return F::toks()[ts].pos, F::toks()[te].end;
+} by {
+    runtime_check();
+}
+
+fn tok_text(fi: i64, t: i64) -> const u8[:] {
+    let tk = F::toks()[t];
+    let src = core::text(core::source_text(F::files()[fi].file));
+    return src[tk.pos..tk.end];
+} by {
+    runtime_check();
+}
+
+// Whether `<e> by { ... }` must be parenthesized at [s, end): unless the
+// expression is a whole initializer, operand of an assignment, return,
+// argument, element, index, parenthesized, or expression statement.
+fn needs_parens(fi: i64, s: i64, end: i64) -> bool {
+    let ts = tok_index(fi, s);
+    let te = tok_index(fi, end - 1);
+    let base = F::files()[fi].tbase;
+    if ts <= base || te < 0 || te + 1 >= base + F::files()[fi].tn {
+        return true;
+    }
+    let p = F::toks()[ts - 1].kind;
+    let n = F::toks()[te + 1].kind;
+    let next_ends = n == tok::Kind.Semi || n == tok::Kind.RParen || n == tok::Kind.Comma || n == tok::Kind.RBracket;
+    if !next_ends {
+        return true;
+    }
+    let assign_op = p == tok::Kind.Assign || p == tok::Kind.PlusEq || p == tok::Kind.MinusEq || p == tok::Kind.MulEq
+        || p == tok::Kind.DivEq || p == tok::Kind.ModEq || p == tok::Kind.AndEq || p == tok::Kind.OrEq
+        || p == tok::Kind.XorEq || p == tok::Kind.ShlEq || p == tok::Kind.ShrEq || p == tok::Kind.DotAssign;
+    if assign_op || p == tok::Kind.Return {
+        return n != tok::Kind.Semi && n != tok::Kind.Comma;
+    }
+    if p == tok::Kind.LParen || p == tok::Kind.LBracket || p == tok::Kind.Comma {
+        return n == tok::Kind.Semi;
+    }
+    if p == tok::Kind.Semi || p == tok::Kind.LCurly || p == tok::Kind.RCurly {
+        return n != tok::Kind.Semi;
+    }
+    return true;
+} by {
+    runtime_check();
+}
+
+// The offset of the `;` ending the statement whose first token is at s.
+fn stmt_semi(fi: i64, s: i64) -> i64 {
+    var t = tok_index(fi, s);
+    if t < 0 {
+        return -1;
+    }
+    let last = F::files()[fi].tbase + F::files()[fi].tn;
+    while t < last {
+        let k = F::toks()[t].kind;
+        if k == tok::Kind.Semi {
+            return F::toks()[t].pos;
+        }
+        if is_open(k) {
+            if F::tmatch()[t] < 0 {
+                return -1;
+            }
+            t = F::tmatch()[t];
+        } else if is_close(k) {
+            return -1;
+        }
+        t++;
+    }
+    return -1;
+} by {
+    runtime_check();
+}
+
+// The end of the `;` right after byte end (a token's end), else end.
+fn semi_after(fi: i64, end: i64) -> i64 {
+    let t = tok_index(fi, end);
+    if t >= 0 && F::toks()[t].pos >= end && F::toks()[t].kind == tok::Kind.Semi {
+        return F::toks()[t].end;
+    }
+    return end;
+}
+
+// The end of the token at off.
+fn tok_end_at(fi: i64, off: i64) -> i64 {
+    let t = tok_index(fi, off);
+    return if t < 0 {
+        -1
+    } else {
+        F::toks()[t].end
+    };
+}
+
+// The bytes [from, to) to delete for the `by { ... }` whose block opens
+// at open and closes at close: from the end of what it proves (the
+// token before `by`) to the end of its `}`.
+fn by_range(fi: i64, open: i64, close: i64) -> i64, i64 {
+    let t = tok_index(fi, open);
+    let c = tok_index(fi, close);
+    let base = F::files()[fi].tbase;
+    if t < base + 2 || c < 0 || F::toks()[t].kind != tok::Kind.LCurly || F::tmatch()[t] != c {
+        return -1, -1;
+    }
+    if F::toks()[t - 1].kind != tok::Kind.Ident || tok_text(fi, t - 1) != "by" {
+        return -1, -1;
+    }
+    return F::toks()[t - 2].end, F::toks()[c].end;
+} by {
+    runtime_check();
+}
+
+// The `(` before byte s and the `)` after byte e, when they match each
+// other: their offsets, or -1, -1.
+fn around(fi: i64, s: i64, e: i64) -> i64, i64 {
+    if s < 0 {
+        return -1, -1;
+    }
+    let ts = tok_index(fi, s);
+    let te = tok_index(fi, e);
+    let base = F::files()[fi].tbase;
+    if ts <= base || te < 0 {
+        return -1, -1;
+    }
+    let o = ts - 1;
+    // Not a call's or a parenthesized callee's own parentheses.
+    if o > base {
+        let k = F::toks()[o - 1].kind;
+        if k == tok::Kind.Ident || k == tok::Kind.RParen || k == tok::Kind.RBracket || k == tok::Kind.Gt
+            || k == tok::Kind.SelfKw {
+            return -1, -1;
+        }
+    }
+    if F::toks()[o].kind == tok::Kind.LParen && F::tmatch()[o] == te && F::toks()[te].kind == tok::Kind.RParen {
+        return F::toks()[o].pos, F::toks()[te].pos;
+    }
+    return -1, -1;
+} by {
+    runtime_check();
+}
+
+// The end of the `}` at off, -1 if none is there.
+fn close_end_at(fi: i64, off: i64) -> i64 {
+    let t = tok_index(fi, off);
+    if t < 0 || F::toks()[t].pos != off || F::toks()[t].kind != tok::Kind.RCurly {
+        return -1;
+    }
+    return F::toks()[t].end;
+} by {
+    runtime_check();
+}
+
+// Whether candidate c's node is written where it is reported: its
+// operator's token (`[`, `as`, an operator, a call's callee) stands at
+// its position, not compiler-made code given a source position.
+fn written(c: Cand) -> bool {
+    let fi = info_of(c.file);
+    let n = c.node;
+    if fi < 0 || n < 0 {
+        return false;
+    }
+    let off = off_of(core::Core::nodes()[n].line);
+    let t = tok_index(fi, off);
+    if t < 0 || F::toks()[t].pos != off {
+        return false;
+    }
+    let k = F::toks()[t].kind;
+    if c.kind == CK_INDEX || c.kind == CK_SLICE {
+        return k == tok::Kind.LBracket;
+    }
+    if c.kind == CK_CAST {
+        return k == tok::Kind.As;
+    }
+    if c.kind == CK_UNARY {
+        return k == tok::Kind.Minus || k == tok::Kind.BitNot || k == tok::Kind.Not;
+    }
+    if c.kind == CK_BINARY {
+        return k == tok::Kind.Plus || k == tok::Kind.Minus || k == tok::Kind.Mul || k == tok::Kind.Div
+            || k == tok::Kind.Mod || k == tok::Kind.Shl || k == tok::Kind.Shr;
+    }
+    if c.kind == CK_CALL {
+        return k == tok::Kind.Ident || k == tok::Kind.Dot || k == tok::Kind.ColonColon;
+    }
+    return true;
+} by {
+    runtime_check();
+}
+
+// Whether the declaration starting at off is a member of a `handler`,
+// `capability`, `effect` or `extern` block, or of a `with` block's
+// handler: the header before the `{` around it starts with one of those.
+fn member_at(fi: i64, off: i64) -> bool {
+    let base = F::files()[fi].tbase;
+    var t = tok_index(fi, off) - 1;
+    while t >= base {
+        let k = F::toks()[t].kind;
+        if is_close(k) && F::tmatch()[t] >= 0 {
+            t = F::tmatch()[t] - 1;
+            continue;
+        }
+        if k == tok::Kind.LCurly {
+            break;
+        }
+        if is_open(k) {
+            return false;
+        }
+        t--;
+    }
+    if t < base {
+        return false;
+    }
+    // The header: back from the `{` to the end of the previous statement.
+    var h = t - 1;
+    while h >= base {
+        let k = F::toks()[h].kind;
+        if is_close(k) && F::tmatch()[h] >= 0 {
+            h = F::tmatch()[h] - 1;
+            continue;
+        }
+        if k == tok::Kind.Semi || k == tok::Kind.LCurly || k == tok::Kind.RCurly {
+            break;
+        }
+        let w = tok_text(fi, h);
+        if k == tok::Kind.Extern || w == "handler" || w == "capability" || w == "effect" || w == "with" {
+            return true;
+        }
+        h--;
+    }
+    return false;
+} by {
+    runtime_check();
+}

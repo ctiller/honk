@@ -1,0 +1,279 @@
+// The evidence rule's judgment (proofs §4.1, language §9.3), made over L1
+// once the front end's proofs and bce are done: each built-in check an
+// operation of a function body owes that bce did not close (`nobc`, or
+// `nonneg` on arithmetic, ARCHITECTURE.md §2 invariant 13) is open, and
+// marks its candidate (fix_evidence.honk) open with its kind. The same
+// judgment serves every backend and opt level, and `honkc fix-evidence`.
+// The backends emit a check only where it is open here (be/opt may then
+// remove more of them).
+//
+// Every body is judged: each spec's (bce analyzes the specs opt did not
+// reach as well, bce_walks_driver.honk's analyze_dead), each global's
+// initializer, and a function the program never instantiates (a generic
+// one) by its written body alone: with no types to judge it by, each
+// site there that may carry a check is open. A generic function the
+// program does instantiate is judged in each instantiation, a site open
+// in any of them being open.
+//
+// The front end's opt level is the build's (2) for every backend; only
+// a suite case with `// bce:` lines runs opt at level 1 (the suite's own
+// bce tests), and is judged there. HONKC_EVIDENCE_XCHECK's known
+// residue: be/lower stores a string literal's length into a `u8[]`
+// with a check it does not fold, which this judgment closes (the length
+// is a constant that fits).
+namespace fixev;
+import os;
+import core.core_all;
+import front.clone_walk;
+import be.ir.ir;
+import .fix_evidence;
+import .fix_evidence_checks;
+import .fix_evidence_judge;
+import .fix_evidence_ops;
+
+// Records open check code (open_check's) at node n. owner >= 0: n is
+// under standard library function owner's body inlined at site key
+// `site`; at the site's position, n is that body's code (opt_inliner.honk's
+// cp gives it the site's position, as language §9.3's reports want), its
+// check owner's, judged by owner's own evidence.
+fn note_open(n: i64, code: i64, owner0: i64, site: i64) {
+    let k = code % 16;
+    let a0 = if code >= 16 {
+        code / 16
+    } else {
+        -1
+    };
+    var l = core::Core::nodes()[n].line;
+    var own_code = true;
+    match core::Core::nodes()[n].kind {
+        // The block and its arguments' bindings are the call's own.
+        InlineBlock _ => {
+            own_code = false;
+        },
+        VarDecl _ => {
+            own_code = false;
+        },
+        _ => {},
+    }
+    let owner = if own_code && owner0 >= 0 && key_of(l) == site && !core::stdlib_file(l.file_idx) {
+        owner0
+    } else {
+        -1
+    };
+    if owner >= 0 {
+        F::moved().insert(key_of(l), 1);
+        l = core::Core::functions()[owner].line;
+    }
+    if info_of(l.file_idx) < 0 {
+        F::sc().outside_open++;
+        return;
+    }
+    F::sc().in_scope_checks++;
+    let c = if owner >= 0 {
+        -1
+    } else {
+        cand_for(l, k)
+    };
+    if c < 0 {
+        F::sc().unmapped++;
+        F::unmapped_by()[k]++;
+        F::unmapped_at().push(CFail { kind: k, file: l.file_idx, line: l.line, col: l.col, arg0: a0 });
+        return;
+    }
+    F::cands()[c].seen = true;
+    if !F::cands()[c].open {
+        F::cands()[c].why = k;
+        F::cands()[c].arg0 = a0;
+    }
+    F::cands()[c].open = true;
+}
+
+// Judges the typed tree under n (a function declared in it is judged as
+// its own body).
+fn judge_tree(n0: i64) {
+    var stack: i64[>..] = [];
+    var owners: i64[>..] = [];
+    var sites: i64[>..] = [];
+    stack.push(n0);
+    owners.push(-1);
+    sites.push(-1);
+    while stack.len > 0 {
+        let n = stack[stack.len - 1];
+        var owner = owners[owners.len - 1];
+        var site = sites[sites.len - 1];
+        stack.resize(stack.len - 1);
+        owners.resize(owners.len - 1);
+        sites.resize(sites.len - 1);
+        if n < 0 {
+            continue;
+        }
+        match core::Core::nodes()[n].kind {
+            FnDecl _ => {
+                continue;
+            },
+            InlineBlock ib => {
+                site = key_of(core::Core::nodes()[n].line);
+                owner = if ib.sf >= 0 && core::stdlib_file(core::Core::functions()[ib.sf].line.file_idx) {
+                    ib.sf
+                } else {
+                    -1
+                };
+            },
+            _ => {},
+        }
+        let code = open_check(n);
+        if code > 0 {
+            note_open(n, code, owner, site);
+        }
+        clone::children(n) {
+            c => {
+                stack.push(c);
+                owners.push(owner);
+                sites.push(site);
+            }
+        };
+    }
+}
+
+// Whether candidate c of a body judged without types may carry a check:
+// its operation is one that does for some operand type.
+fn may_check(c: Cand) -> bool {
+    let k = c.kind;
+    if k == CK_ASSERT || k == CK_CONTRACT || k == CK_ENSURES || k == CK_FNDEC {
+        return false;
+    }
+    match core::Core::nodes()[c.node].kind {
+        Binary b => {
+            let op = base_op(b.op);
+            return op == core::TType.Plus || op == core::TType.Minus || op == core::TType.Mul || op == core::TType.Div || op == core::TType.Mod;
+        },
+        Unary u => {
+            return u.op == core::TType.Minus;
+        },
+        Call cl => {
+            return checking_name(cl.callee);
+        },
+        VarDecl v => {
+            return v.ty >= 0 && is_limited(v.ty);
+        },
+        ArrayLit a => {
+            return a.fill_count >= 0;
+        },
+        Index _ => {
+            return true;
+        },
+        SliceExpr _ => {
+            return true;
+        },
+        AsCast _ => {
+            return true;
+        },
+        Assign _ => {
+            return true;
+        },
+        IncDec _ => {
+            return true;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// Whether callee n names a built-in with a check (call_check's, and
+// `str`, an f-string's).
+fn checking_name(n: i64) -> bool {
+    var name = -1;
+    match core::Core::nodes()[n].kind {
+        Ident id => {
+            name = id.name;
+        },
+        Dot d => {
+            name = d.name;
+        },
+        _ => {},
+    }
+    if name < 0 {
+        return false;
+    }
+    let t = core::text(name);
+    let names = ["push", "append", "format", "pop", "pop_n", "resize", "index_of", "range_index", "move_from", "check_length", "str"];
+    for x in names {
+        if t == x {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The judgment, after bce: marks open candidates (and records open
+// checks at no candidate).
+fn judge_front() {
+    for i in 0..13 {
+        F::unmapped_by().push(0);
+    }
+    for sp in 0..core::Core::fnspecs().len {
+        let b = core::spec_at(sp).body;
+        if b >= 0 {
+            judge_tree(b);
+        }
+    }
+    core::for_each_root_tree() {
+        n => judge_tree(n);
+    };
+    // A function with no instantiation: by its written body. A handler
+    // member (ids from nfn on) is typed when a spec of the function the
+    // effects' lowering made of it has a body there; globals (the last
+    // ids) are judged as root trees.
+    var untyped: bool[>..] = [];
+    untyped.resize(F::sc().nids, false);
+    for f in 0..F::sc().nfn {
+        let sf = core::Core::functions()[f];
+        untyped[f] = sf.body >= 0 && core::len(sf.specs) == 0 && !sf.is_spec && !sf.is_proof && !sf.is_extern;
+    }
+    let members_end = F::sc().nids - core::globals_len();
+    for f in F::sc().nfn..members_end {
+        untyped[f] = true;
+    }
+    for sp in 0..core::Core::fnspecs().len {
+        let b = core::spec_at(sp).body;
+        if core::spec_at(sp).sf >= F::sc().nfn && b >= 0 {
+            let l = core::Core::nodes()[b].line;
+            if info_of(l.file_idx) >= 0 {
+                let f = fn_at(l.file_idx, off_of(l));
+                if f >= F::sc().nfn && f < members_end {
+                    untyped[f] = false;
+                }
+            }
+        }
+    }
+    for i in 0..F::cands().len {
+        let c = F::cands()[i];
+        if c.fn_id >= 0 && c.fn_id < untyped.len && untyped[c.fn_id] && may_check(c) {
+            F::cands()[i].seen = true;
+            if !c.open {
+                F::cands()[i].why = untyped_code(c);
+                F::cands()[i].arg0 = if untyped_code(c) == ir::CHECK_FAIL {
+                    2
+                } else {
+                    -1
+                };
+            }
+            F::cands()[i].open = true;
+        }
+    }
+}
+
+// The kind an untyped candidate is reported as.
+fn untyped_code(c: Cand) -> i64 {
+    let k = c.kind;
+    return if k == CK_INDEX {
+        ir::CHECK_IDX
+    } else if k == CK_BINARY || k == CK_UNARY || k == CK_INCDEC || k == CK_ASSIGN {
+        ir::CHECK_OVF
+    } else if k == CK_CAST {
+        ir::CHECK_AS_I
+    } else {
+        ir::CHECK_FAIL
+    };
+}

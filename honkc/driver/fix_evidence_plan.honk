@@ -1,0 +1,474 @@
+// `honkc fix-evidence`'s plan: from the sites fix_evidence.honk gathered,
+// one line per obligation site and per `by { runtime_check(); }` site,
+//
+//     <path>:<line>:<col>: <kind> <action> <a> <b> <c> <d> <len>[ <reason>]
+//
+// <kind> is the obligation's (index, range, capacity, overflow, divide,
+// convert, assert, ensures, invariant, decreases, requires, by),
+// <action> one of insert, skip (with a reason), remove, keep (with a
+// reason); <len> is the file's length in bytes, and a to d byte offsets:
+// for insert, the span [a, b) the evidence goes after (b) and c the form
+// (0: `<e> by { ... }`, 1: `(<e> by { ... })`, 2: ` by { ... }` at b
+// only, before a statement's `;` or after a body, 3: `{ <stmt> } by {
+// ... }`, a block proof around a statement); for remove and keep,
+// the bytes [a, b) to delete and c, d the parentheses around the
+// expression to delete with them (-1: none).
+namespace fixev;
+import os;
+import core.core_all;
+import front.token;
+import .fix_evidence;
+import .fix_evidence_tokens;
+import .fix_evidence_judge;
+import be.ir.ir;
+
+fn kind_name(c: Cand) -> const u8[:] {
+    return code_name(c.why, c.arg0);
+}
+
+// The kind of check w (ir::CHECK_*, or 100 + CF_*) with gs_checkfail's
+// kind arg0.
+fn code_name(w: i64, arg0: i64) -> const u8[:] {
+    if w >= 100 {
+        let k = w - 100;
+        return if k == CF_ASSERT {
+            "assert"
+        } else if k == CF_ENSURES {
+            "ensures"
+        } else if k == CF_INVARIANT {
+            "invariant"
+        } else if k == CF_DECREASES {
+            "decreases"
+        } else if k == CF_REQUIRES {
+            "requires"
+        } else {
+            "proof"
+        };
+    }
+    if w == ir::CHECK_IDX {
+        return "index";
+    }
+    if w == ir::CHECK_OVF || w == ir::CHECK_OVF_NEG || w == ir::CHECK_DIVOVF {
+        return "overflow";
+    }
+    if w == ir::CHECK_DIV {
+        return "divide";
+    }
+    if w == ir::CHECK_AS_U || w == ir::CHECK_AS_I {
+        return "convert";
+    }
+    return if arg0 == 3 {
+        "capacity"
+    } else if arg0 == 5 {
+        "divide"
+    } else {
+        "range"
+    };
+}
+
+// The candidate an unproven contract reported at l belongs to, -1.
+fn fail_cand(f: CFail) -> i64 {
+    let l = core::Line { line: f.line, file_idx: f.file, col: f.col };
+    let first = F::at().get(key_of(l));
+    var c = if first {
+        first
+    } else {
+        -1
+    };
+    var other = -1;
+    while c >= 0 {
+        let ck = F::cands()[c].kind;
+        let fits = if f.kind == CF_ASSERT {
+            ck == CK_ASSERT
+        } else if f.kind == CF_ENSURES {
+            ck == CK_ENSURES
+        } else if f.kind == CF_INVARIANT || f.kind == CF_DECREASES {
+            ck == CK_CONTRACT || ck == CK_FNDEC
+        } else if f.kind == CF_REQUIRES {
+            ck == CK_CALL
+        } else {
+            false
+        };
+        if fits {
+            return c;
+        }
+        if f.kind == CF_REQUIRES && ck == CK_OTHER {
+            other = c;
+        }
+        c = F::cands()[c].next;
+    }
+    // proof_ensures reports a return it cannot follow at the function.
+    if other < 0 && f.kind == CF_ENSURES {
+        for i in 0..F::cands().len {
+            let x = F::cands()[i];
+            if x.kind == CK_ENSURES && core::Core::functions()[x.node].line.file_idx == f.file
+                && core::Core::functions()[x.node].line.line == f.line && core::Core::functions()[x.node].line.col == f.col {
+                return i;
+            }
+        }
+    }
+    return other;
+}
+
+fn path_of(file: i64) -> const u8[:] {
+    return core::text(core::source_name(file));
+}
+
+fn line_out(out: u8[>..]&, file: i64, pos: i64, kind: const u8[:], action: const u8[:], a: i64, b: i64, c: i64, d: i64, why: const u8[:]) {
+    let fi = info_of(file);
+    let ln, col = line_col(fi, pos);
+    let len = core::text(core::source_text(file)).len;
+    format(out, f"{path_of(file)}:{ln}:{col}: {kind} {action} {a} {b} {c} {d} {len}");
+    if why.len > 0 {
+        format(out, f" {why}");
+    }
+    out.push('\n');
+}
+
+// Whether candidate c (an open built-in check) can take `<e> by { ... }`
+// itself: an expression written at its position, not an assignment, a
+// place written through, or inside an interpolation.
+fn wrappable(c: Cand) -> bool {
+    let fi = info_of(c.file);
+    return c.kind != CK_ASSIGN && c.kind != CK_INCDEC && c.kind != CK_OTHER && !c.place && !in_string(fi, c.s)
+        && written(c);
+}
+
+// The insert for statement st's evidence (ST_*): `{ <stmt> } by { ... }`
+// around an assignment or expression statement, `(<e> by { ... })` around
+// a declaration's initializer or a return's value; false if it takes none.
+fn stmt_line(out: u8[>..]&, file: i64, pos: i64, kind: const u8[:], st: i64) -> bool {
+    if st < 0 {
+        return false;
+    }
+    let x = F::stmts()[st];
+    let fi = info_of(x.file);
+    if fi < 0 {
+        return false;
+    }
+    if x.kind == ST_WRAP {
+        let s, e = span(fi, x.s, x.e);
+        if s < 0 {
+            return false;
+        }
+        line_out(out, file, pos, kind, "insert", s, semi_after(fi, e), 3, 0, "");
+        return true;
+    }
+    if (x.kind == ST_DECL || x.kind == ST_RET) && x.xs >= 0 {
+        let s, e = span(fi, x.xs, x.xe);
+        if s < 0 {
+            return false;
+        }
+        // honkc rejects `f"..." by { ... }`: the value goes in a block.
+        let t = tok_index(fi, s);
+        if t >= 0 && F::toks()[t].kind == tok::Kind.FStrLit {
+            line_out(out, file, pos, kind, "insert", s, e, 3, 0, "");
+            return true;
+        }
+        line_out(out, file, pos, kind, "insert", s, e, if needs_parens(fi, s, e) {
+            1
+        } else {
+            0
+        }, 0, "");
+        return true;
+    }
+    return false;
+}
+
+// The plan's lines for the unproven obligations with no `by`.
+fn plan_insert(out: u8[>..]&) {
+    // A function whose body has a built-in check that no `by` covers takes
+    // one trailing `by { runtime_check(); }` (proofs §4.1: evidence of each
+    // unproved body obligation) when it can: not when it has an `ensures`
+    // (which the `by` would check at run time too), a `by` already, or is
+    // a handler or capability member (whose grammar has no `by`). Its other
+    // sites take the innermost form that holds them.
+    var fn_by: bool[>..] = [];
+    for f in 0..F::sc().nids {
+        fn_by.push(false);
+    }
+    for i in 0..F::cands().len {
+        let c = F::cands()[i];
+        if c.s >= 0 && c.fn_id >= 0 && verdict(c) == V_NONE && !fn_by[c.fn_id] && fn_level(c.fn_id) {
+            fn_by[c.fn_id] = true;
+            fn_line(out, c.fn_id);
+        }
+    }
+    for u in F::unmapped_at() {
+        let off = off_of(core::Line { line: u.line, file_idx: u.file, col: u.col });
+        let f = fn_at(u.file, off);
+        if off >= 0 && f >= 0 && verdict_at(u.file, off) == V_NONE && !fn_by[f] && fn_level(f) {
+            fn_by[f] = true;
+            fn_line(out, f);
+        }
+    }
+    for i in 0..F::cands().len {
+        let c = F::cands()[i];
+        if !c.open {
+            continue;
+        }
+        let kind = kind_name(c);
+        let fi = info_of(c.file);
+        if fi < 0 || c.s < 0 {
+            continue;
+        }
+        if c.why < 100 {
+            let v = verdict(c);
+            if v == V_OK || (v == V_NONE && c.fn_id >= 0 && fn_by[c.fn_id]) {
+                line_out(out, c.file, c.s, kind, "skip", c.s, c.e, 0, 0, "covered");
+            } else if v == V_BY {
+                line_out(out, c.file, c.s, kind, "skip", c.s, c.e, 0, 0, "by");
+            } else if wrappable(c) {
+                let s, e = span(fi, c.s, c.e);
+                if s < 0 {
+                    line_out(out, c.file, c.s, kind, "skip", c.s, c.e, 0, 0, "unparsed");
+                } else {
+                    line_out(out, c.file, c.s, kind, "insert", s, e, if needs_parens(fi, s, e) {
+                        1
+                    } else {
+                        0
+                    }, 0, "");
+                }
+            } else if !stmt_line(out, c.file, c.s, kind, c.stmt) {
+                line_out(out, c.file, c.s, kind, "skip", c.s, c.e, 0, 0, "statement");
+            }
+            continue;
+        }
+        // A contract the proofs left unproven: honkc's prover takes a call's
+        // `requires` evidence only from a `by` on the call.
+        let o = owner(c);
+        if o >= 0 && (F::bys()[o].kind != BY_FN || c.kind == CK_ENSURES) {
+            line_out(out, c.file, c.s, kind, "skip", c.s, c.e, 0, 0, "covered");
+            continue;
+        }
+        if !written(c) {
+            line_out(out, c.file, c.s, kind, "skip", c.s, c.e, 0, 0, "synthetic");
+            continue;
+        }
+        if c.kind == CK_ASSERT || c.kind == CK_CONTRACT {
+            let at = stmt_semi(fi, c.s);
+            if at < 0 {
+                line_out(out, c.file, c.s, kind, "skip", c.s, c.e, 0, 0, "unparsed");
+            } else {
+                line_out(out, c.file, c.s, kind, "insert", at, at, 2, 0, "");
+            }
+            continue;
+        }
+        if c.kind == CK_ENSURES {
+            let sf = core::Core::functions()[c.node];
+            let at = if sf.body >= 0 {
+                close_end_at(fi, off_of(sf.end))
+            } else {
+                -1
+            };
+            if at < 0 {
+                line_out(out, c.file, c.s, kind, "skip", c.s, c.e, 0, 0, "bodiless");
+            } else {
+                line_out(out, c.file, c.s, kind, "insert", at, at, 2, 0, "");
+            }
+            continue;
+        }
+        let s, e = span(fi, c.s, c.e);
+        if s < 0 {
+            line_out(out, c.file, c.s, kind, "skip", c.s, c.e, 0, 0, "unparsed");
+        } else if c.kind == CK_FNDEC {
+            line_out(out, c.file, c.s, kind, "insert", e, e, 2, 0, "");
+        } else {
+            line_out(out, c.file, c.s, kind, "insert", s, e, if needs_parens(fi, s, e) {
+                1
+            } else {
+                0
+            }, 0, "");
+        }
+    }
+    // The open checks at no candidate.
+    for u in F::unmapped_at() {
+        let off = off_of(core::Line { line: u.line, file_idx: u.file, col: u.col });
+        let f = fn_at(u.file, off);
+        let k = code_name(u.kind, u.arg0);
+        let v = verdict_at(u.file, off);
+        let p = path_of(u.file);
+        if off < 0 || f < 0 {
+            format(out, f"{p}:{u.line}:{u.col}: {k} skip 0 0 0 0 0 unmapped\n");
+        } else if v == V_OK || (v == V_NONE && fn_by[f]) {
+            line_out(out, u.file, off, k, "skip", off, off, 0, 0, "covered");
+        } else if v == V_BY {
+            line_out(out, u.file, off, k, "skip", off, off, 0, 0, "by");
+        } else if !stmt_line(out, u.file, off, k, stmt_at(u.file, off, f)) {
+            line_out(out, u.file, off, k, "skip", off, off, 0, 0, "statement");
+        }
+    }
+}
+
+// The trailing `by` insert for function f.
+fn fn_line(out: u8[>..]&, f: i64) {
+    let sf = core::Core::functions()[f];
+    let fi = info_of(sf.line.file_idx);
+    let at = close_end_at(fi, off_of(sf.end));
+    line_out(out, sf.line.file_idx, off_of(sf.line), "fn", "insert", at, at, 2, 0, "");
+}
+
+// Whether function f can take a trailing `by { runtime_check(); }` for
+// its body's obligations: it has a body ending in `}` and no `by`, no
+// `ensures`, and is not a handler, capability or `extern` member.
+fn fn_level(f: i64) -> bool {
+    if f < 0 || f >= F::sc().nfn {
+        return false;
+    }
+    let sf = core::Core::functions()[f];
+    if sf.body < 0 || sf.by_block >= 0 || sf.is_by_only || sf.is_spec || sf.is_proof || sf.is_extern || has_fn_by(f) {
+        return false;
+    }
+    if f < F::has_ensures().len && F::has_ensures()[f] {
+        return false;
+    }
+    let fi = info_of(sf.line.file_idx);
+    if fi < 0 || close_end_at(fi, off_of(sf.end)) < 0 {
+        return false;
+    }
+    return !member_at(fi, off_of(sf.line));
+}
+
+// Whether node n's kind binds as tightly as a postfix expression.
+fn postfix(n: i64) -> bool {
+    return match core::Core::nodes()[n].kind {
+        Index _ => true,
+        SliceExpr _ => true,
+        Call _ => true,
+        Dot _ => true,
+        Ident _ => true,
+        _ => false,
+    };
+}
+
+// Whether block n (a block proof's) holds one statement or value whose
+// braces may go with its `by`: not a declaration, whose scope they end.
+fn unwrap_block(n: i64) -> bool {
+    return match core::Core::nodes()[n].kind {
+        Block k => if core::len(k.stmts) == 1 && k.tail < 0 {
+            stmt_kind(core::at(k.stmts, 0)) == ST_WRAP
+        } else {
+            core::len(k.stmts) == 0 && k.tail >= 0
+        },
+        _ => false,
+    };
+}
+
+fn keep_around(file: i64, line: i64, col: i64) {
+    let off = off_of(core::Line { line: line, file_idx: file, col: col });
+    for i in 0..F::bys().len {
+        let b = F::bys()[i];
+        if b.file == file && (off < 0 || (b.rs <= off && off <= b.re)) {
+            F::bys()[i].open = true;
+        }
+    }
+}
+
+// The plan's lines for the `by { runtime_check(); }` sites (--remove):
+// remove when nothing it covers is left unproven without it.
+fn plan_remove(out: u8[>..]&) {
+    for i in 0..F::cands().len {
+        let c = F::cands()[i];
+        if c.open {
+            let o = owner(c);
+            if o >= 0 {
+                F::bys()[o].open = true;
+            }
+        }
+    }
+    // An open check or unproven contract at no site keeps every `by`
+    // around its position.
+    for u in F::unmapped_at() {
+        keep_around(u.file, u.line, u.col);
+    }
+    for f in F::fails() {
+        if fail_cand(f) < 0 {
+            keep_around(f.file, f.line, f.col);
+        }
+    }
+    for i in 0..F::bys().len {
+        let b = F::bys()[i];
+        if !b.exact || (b.kind == BY_EXPR) != (F::sc().remove == 1) {
+            continue;
+        }
+        let fi = info_of(b.file);
+        let ds, de = by_range(fi, off_of(core::Core::nodes()[b.blk].line), off_of(core::Core::nodes()[b.blk].end));
+        if ds < 0 {
+            line_out(out, b.file, b.rs, "by", "keep", -1, -1, -1, -1, "unparsed");
+            continue;
+        }
+        let why: const u8[:] = if b.kind == BY_EXPR && is_cast(b.inner) {
+            "cast"
+        } else if b.open {
+            "unproven"
+        } else {
+            ""
+        };
+        if why.len > 0 {
+            line_out(out, b.file, b.rs, "by", "keep", ds, de, -1, -1, why);
+            continue;
+        }
+        var po = -1;
+        var pc = -1;
+        if b.kind == BY_EXPR && postfix(b.inner) {
+            let s, e = span(fi, b.rs, b.re);
+            let o, c = around(fi, s, de);
+            po = o;
+            pc = c;
+        } else if b.kind == BY_EXPR && unwrap_block(b.inner) {
+            // A block proof around one statement: its braces go too.
+            let o = off_of(core::Core::nodes()[b.inner].line);
+            let c = off_of(core::Core::nodes()[b.inner].end);
+            let src = core::text(core::source_text(b.file));
+            if o >= 0 && c > o && c < src.len && src[o] == '{' && src[c] == '}' {
+                po = o;
+                pc = c;
+            }
+        }
+        line_out(out, b.file, b.rs, "by", "remove", ds, de, po, pc, "");
+    }
+}
+
+// The plan (fix_evidence.honk's sites after the judgment) into out, and
+// a summary line for the open checks no candidate holds.
+fn make_plan(out: u8[>..]&) {
+    if F::sc().show_unmapped {
+        for b in F::bys() {
+            Stdio::write_err(f"by kind={b.kind} file={b.file} rs={b.rs} re={b.re} fn={b.fn_id} rc={b.rc} next={b.next_in_fn}\n");
+        }
+        for c in F::cands() {
+            if c.open {
+                Stdio::write_err(f"open cand kind={c.kind} s={c.s} e={c.e} fn={c.fn_id} owner={owner(c)} heads={F::by_head().len}\n");
+            }
+        }
+    }
+    for f in F::fails() {
+        let c = fail_cand(f);
+        if c < 0 {
+            continue;
+        }
+        F::cands()[c].seen = true;
+        if !F::cands()[c].open {
+            F::cands()[c].why = 100 + f.kind;
+        }
+        F::cands()[c].open = true;
+    }
+    if F::sc().remove > 0 {
+        plan_remove(out);
+    } else {
+        plan_insert(out);
+    }
+    format(out, f"# {F::sc().in_scope_checks} checks emitted in scope, {F::sc().unmapped} at no site:");
+    for i in 0..F::unmapped_by().len {
+        if F::unmapped_by()[i] > 0 {
+            format(out, f" code{i}={F::unmapped_by()[i]}");
+        }
+    }
+    var nf = 0;
+    for f in F::fails() {
+        if fail_cand(f) < 0 {
+            nf++;
+        }
+    }
+    format(out, f"; {F::fails().len} contracts unproven, {nf} at no site; {F::sc().outside_open} open checks out of scope\n");
+}

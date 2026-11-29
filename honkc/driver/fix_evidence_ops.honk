@@ -1,0 +1,629 @@
+// The built-in checks an operation of an L1 node owes, and whether bce
+// closed them (fix_evidence_front.honk's judgment): one case per kind of
+// check be/lower emits (be/lower/ops.honk, place*.honk, arr.honk,
+// bi*.honk, img.honk, rz.honk, rel.honk, ew.honk).
+namespace fixev;
+import os;
+import core.core_all;
+import be.ir.ir;
+import .fix_evidence;
+
+// t without references and refinements.
+fn bare(t0: i64) -> i64 {
+    var t = t0;
+    var k = 0;
+    while t >= 0 && k < 16 {
+        k++;
+        match core::Core::types()[t].kind {
+            Ref r => {
+                t = r.sub;
+            },
+            Refined r => {
+                t = r.base;
+            },
+            _ => {
+                return t;
+            },
+        }
+    }
+    return t;
+}
+
+// The integer storage of t (an elementwise operation's: of its elements).
+fn int_of_t(t0: i64) -> core::IntStorage, bool {
+    let t = bare(t0);
+    if t < 0 {
+        return core::IntStorage.I64, false;
+    }
+    match core::Core::types()[t].kind {
+        PrimInt p => {
+            return p.v, true;
+        },
+        Array a => {
+            return int_of_t(a.sub);
+        },
+        Slice s => {
+            return int_of_t(s.sub);
+        },
+        _ => {
+            return core::IntStorage.I64, false;
+        },
+    }
+}
+
+fn is_float_t(t0: i64) -> bool {
+    let t = bare(t0);
+    if t < 0 {
+        return false;
+    }
+    match core::Core::types()[t].kind {
+        PrimFloat _ => {
+            return true;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+fn signed_int(t: i64) -> bool {
+    let s, ok = int_of_t(t);
+    return ok && !core::intstorage_is_unsigned(s);
+}
+
+fn lit_val(n: i64) -> i64, bool {
+    if n < 0 {
+        return 0, false;
+    }
+    match core::Core::nodes()[n].kind {
+        IntLit l => {
+            return l.val, true;
+        },
+        _ => {
+            return 0, false;
+        },
+    }
+}
+
+// The array kind of t (bare), and whether it is an array.
+fn akind_of(t0: i64) -> core::ArrayKind, bool {
+    let t = bare(t0);
+    if t < 0 {
+        return core::ArrayKind.Fixed, false;
+    }
+    match core::Core::types()[t].kind {
+        Array a => {
+            return a.akind, true;
+        },
+        _ => {
+            return core::ArrayKind.Fixed, false;
+        },
+    }
+}
+
+fn fixed_len(t0: i64) -> i64 {
+    let t = bare(t0);
+    if t < 0 {
+        return -1;
+    }
+    match core::Core::types()[t].kind {
+        Array a => {
+            return if a.akind == core::ArrayKind.Fixed {
+                a.size
+            } else {
+                -1
+            };
+        },
+        _ => {
+            return -1;
+        },
+    }
+}
+
+// Whether initializer x is an array literal of a constant length within
+// the capacity of limited array type t.
+fn fits_cap(x: i64, t0: i64) -> bool {
+    let t = bare(t0);
+    var cap = -1;
+    match core::Core::types()[t].kind {
+        Array a => {
+            cap = a.size;
+        },
+        _ => {},
+    }
+    match core::Core::nodes()[x].kind {
+        ArrayLit a => {
+            if a.fill_count >= 0 {
+                let v, known = lit_val(a.fill_count);
+                return known && v >= 0 && v <= cap;
+            }
+            return core::len(a.elems) <= cap;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// Whether t is a limited array type itself (not a reference to one).
+fn value_limited(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Array a => {
+            return a.akind == core::ArrayKind.Limited;
+        },
+        Refined r => {
+            return r.base >= 0 && value_limited(r.base);
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+fn cap_of(t0: i64) -> i64 {
+    let t = bare(t0);
+    if t < 0 {
+        return -1;
+    }
+    match core::Core::types()[t].kind {
+        Array a => {
+            return a.size;
+        },
+        _ => {
+            return -1;
+        },
+    }
+}
+
+// Whether node n is a variable of a limited array type of t's capacity
+// (read as it is, no conversion).
+fn same_limited(n: i64, t: i64) -> bool {
+    let v = core::Core::nodes()[n].vdef;
+    match core::Core::nodes()[n].kind {
+        Ident _ => {
+            if v < 0 {
+                return false;
+            }
+            let vt = core::Core::vardefs()[v].ty;
+            return vt >= 0 && is_limited(vt) && cap_of(vt) == cap_of(t) && cap_of(t) >= 0;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+fn is_limited(t: i64) -> bool {
+    let k, ok = akind_of(t);
+    return ok && k == core::ArrayKind.Limited;
+}
+
+fn base_op(op: core::TType) -> core::TType {
+    return match op {
+        PlusEq => core::TType.Plus,
+        MinusEq => core::TType.Minus,
+        MulEq => core::TType.Mul,
+        DivEq => core::TType.Div,
+        ModEq => core::TType.Mod,
+        _ => op,
+    };
+}
+
+// Check codes: ir::CHECK_* in the low bits, gs_checkfail's kind (2
+// range, 3 capacity, 5 divide) times 16 above them; 0 for none.
+fn fail(kind: i64) -> i64 {
+    return ir::CHECK_FAIL + 16 * kind;
+}
+
+// The check arithmetic op on operands of type t at node n owes, with
+// divisor node d (-1).
+fn arith_check(n: i64, op0: core::TType, t: i64, d: i64) -> i64 {
+    let node = core::Core::nodes()[n];
+    if node.constant_zero_divisor {
+        return ir::CHECK_FAIL_MSG + 16 * 5;
+    }
+    var s, ok = int_of_t(t);
+    if !ok {
+        // Elementwise arithmetic on a struct (be/lower/ew.honk): checked
+        // at each integer leaf, taken as signed.
+        let bt = bare(t);
+        var is_struct = false;
+        if bt >= 0 {
+            match core::Core::types()[bt].kind {
+                Struct _ => {
+                    is_struct = true;
+                },
+                Array a => {
+                    let et = bare(a.sub);
+                    if et >= 0 {
+                        match core::Core::types()[et].kind {
+                            Struct _ => {
+                                is_struct = true;
+                            },
+                            _ => {},
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        if !is_struct {
+            return 0;
+        }
+        s = core::IntStorage.I64;
+    }
+    let closed = node.nobc || node.nonneg;
+    let uns = core::intstorage_is_unsigned(s);
+    let op = base_op(op0);
+    if op == core::TType.Plus || op == core::TType.Minus || op == core::TType.Mul {
+        if uns || closed {
+            return 0;
+        }
+        return ir::CHECK_OVF;
+    }
+    if op == core::TType.Div || op == core::TType.Mod {
+        let v, known = lit_val(d);
+        if known {
+            if v == 0 {
+                return ir::CHECK_FAIL_MSG + 16 * 5;
+            }
+            if uns || v != -1 || op == core::TType.Mod || closed {
+                return 0;
+            }
+            return ir::CHECK_DIVOVF;
+        }
+        if closed {
+            return 0;
+        }
+        return ir::CHECK_DIV;
+    }
+    return 0;
+}
+
+// Whether a value of type t (bare) may store a length narrower than 64
+// bits (`T[]`'s u32, `T[u8]`...: language §3.3, "stored lengths must fit
+// their metadata type"): such an array, or a struct or enum whose size
+// is not fixed; and for an array the largest length it holds.
+fn narrow_len(t0: i64) -> bool, i64 {
+    let t = bare(t0);
+    if t < 0 {
+        return false, 0;
+    }
+    match core::Core::types()[t].kind {
+        Array a => {
+            if a.akind != core::ArrayKind.Var || (a.has_len && a.len_storage == core::IntStorage.Varint) {
+                return false, 0;
+            }
+            let st = if a.has_len {
+                a.len_storage
+            } else {
+                core::IntStorage.U32
+            };
+            if st == core::IntStorage.I64 || st == core::IntStorage.U64 {
+                return false, 0;
+            }
+            let lo, hi = core::int_range(st);
+            return true, hi;
+        },
+        // A struct or enum whose size is not fixed may hold such an array.
+        Struct st => {
+            if st.inst >= 0 {
+                return core::Core::structinsts()[st.inst].sclass != core::SizeClass.Fixed, 0;
+            }
+            let insts = core::Core::structs()[st.st].insts;
+            for i in 0..core::len(insts) {
+                if core::Core::structinsts()[core::at(insts, i)].sclass != core::SizeClass.Fixed {
+                    return true, 0;
+                }
+            }
+            return false, 0;
+        },
+        Enum en => {
+            if !en.varmode {
+                return false, 0;
+            }
+            if en.inst >= 0 {
+                return core::Core::enuminsts()[en.inst].var_class != core::SizeClass.Fixed, 0;
+            }
+            let insts = core::Core::enums()[en.en].insts;
+            for i in 0..core::len(insts) {
+                if core::Core::enuminsts()[core::at(insts, i)].var_class != core::SizeClass.Fixed {
+                    return true, 0;
+                }
+            }
+            return false, 0;
+        },
+        _ => {
+            return false, 0;
+        },
+    }
+}
+
+// A value of a variable array type with a narrow length (narrow_len) is
+// built with its length stored there, which must fit (be/lower/rz.honk's
+// len_set): every such value but a literal of a length that fits.
+fn narrow_check(n: i64) -> i64 {
+    let node = core::Core::nodes()[n];
+    let narrow, max = narrow_len(node.expr_type);
+    if !narrow {
+        return 0;
+    }
+    match node.kind {
+        StrLit s => {
+            if core::len(s.val) <= max {
+                return 0;
+            }
+        },
+        ArrayLit a => {
+            if a.fill_count < 0 && core::len(a.elems) <= max {
+                return 0;
+            }
+        },
+        _ => {},
+    }
+    return fail(2);
+}
+
+// The check node n of a typed body owes and bce left open, 0.
+fn open_check(n: i64) -> i64 {
+    let c = open_check1(n);
+    if c > 0 {
+        return c;
+    }
+    let t = core::Core::nodes()[n].expr_type;
+    if t >= 0 {
+        match core::Core::types()[t].kind {
+            // A relative reference stored or initialized: its offset fits
+            // and is not zero (be/lower/rel.honk, vrel.honk; §3.9).
+            Ref r => {
+                if r.has_len {
+                    return ir::CHECK_AS_I;
+                }
+            },
+            _ => {},
+        }
+        // A value converted to a limited array: within its capacity
+        // (be/lower/img.honk's limited_check, place.honk, place2.honk).
+        if value_limited(t) && !fits_cap(n, t) && !same_limited(n, t) {
+            return fail(3);
+        }
+    }
+    return narrow_check(n);
+}
+
+fn open_check1(n: i64) -> i64 {
+    let node = core::Core::nodes()[n];
+    match node.kind {
+        Binary b => {
+            return arith_check(n, b.op, core::Core::nodes()[b.lhs].expr_type, b.rhs);
+        },
+        Assign a => {
+            if a.op != core::TType.Assign {
+                return arith_check(n, a.op, core::Core::nodes()[a.lhs].expr_type, a.rhs);
+            }
+            // A whole assignment to a limited array: within its capacity.
+            if is_limited(core::Core::nodes()[a.lhs].expr_type) {
+                return fail(3);
+            }
+        },
+        IncDec d => {
+            if signed_int(core::Core::nodes()[d.lhs].expr_type) && !node.nobc {
+                return ir::CHECK_OVF;
+            }
+        },
+        Unary u => {
+            if u.op == core::TType.Minus && signed_int(core::Core::nodes()[u.expr].expr_type) && !node.nobc {
+                let s, ok = int_of_t(core::Core::nodes()[u.expr].expr_type);
+                let lo, hi = core::int_range(s);
+                let v, known = lit_val(u.expr);
+                if !known || v == lo {
+                    return ir::CHECK_OVF_NEG;
+                }
+            }
+        },
+        AsCast c => {
+            return cast_check(n, c.expr, c.ty, c.unchecked);
+        },
+        Index ix => {
+            if node.nobc {
+                return 0;
+            }
+            let ot = core::Core::nodes()[ix.obj].expr_type;
+            let len = fixed_len(ot);
+            let v, known = lit_val(ix.idx);
+            if known && len >= 0 && v >= 0 && v < len {
+                return 0;
+            }
+            let k, isarr = akind_of(ot);
+            let bt = bare(ot);
+            var is_slice = false;
+            if bt >= 0 {
+                match core::Core::types()[bt].kind {
+                    Slice _ => {
+                        is_slice = true;
+                    },
+                    _ => {},
+                }
+            }
+            if isarr || is_slice {
+                return ir::CHECK_IDX;
+            }
+        },
+        SliceExpr _ => {
+            if !node.nobc {
+                return fail(2);
+            }
+        },
+        Call _ => {
+            return call_check(n);
+        },
+        ArrayLit a => {
+            let v, known = lit_val(a.fill_count);
+            if a.fill_count >= 0 && !known {
+                return fail(3);
+            }
+            // `[..n]`: a capacity within 0..2^32-1 (img.honk).
+            let k, kc = lit_val(a.cap_expr);
+            if a.cap_expr >= 0 && (!kc || k < 0 || k > 4294967295) {
+                return fail(3);
+            }
+        },
+        VarDecl v => {
+            // A limited array's initialization: within its capacity.
+            if v.ty >= 0 && core::len(v.inits) > 0 && is_limited(v.ty) && !fits_cap(core::at(v.inits, 0), v.ty) {
+                return fail(3);
+            }
+        },
+        _ => {},
+    }
+    return 0;
+}
+
+// as_cast's checks (be/lower/ops.honk): an index type's bound, and a
+// narrowing conversion's range.
+fn cast_check(n: i64, e: i64, ty0: i64, unchecked: bool) -> i64 {
+    var to = core::to_type_of(n);
+    if to < 0 {
+        to = ty0;
+    }
+    if to < 0 {
+        return 0;
+    }
+    let closed = core::Core::nodes()[n].nobc;
+    if core::Core::types()[to].ix >= 0 {
+        if closed {
+            return 0;
+        }
+        return ir::CHECK_IDX;
+    }
+    if unchecked || closed {
+        return 0;
+    }
+    let bt = bare(to);
+    if bt < 0 {
+        return 0;
+    }
+    var ts = core::IntStorage.I64;
+    match core::Core::types()[bt].kind {
+        PrimInt p => {
+            ts = p.v;
+        },
+        _ => {
+            return 0;
+        },
+    }
+    let st = core::Core::nodes()[e].expr_type;
+    if is_float_t(st) {
+        return ir::CHECK_AS_I;
+    }
+    let sb = bare(st);
+    if sb < 0 {
+        return 0;
+    }
+    var ss = core::IntStorage.I64;
+    match core::Core::types()[sb].kind {
+        PrimInt p => {
+            ss = p.v;
+        },
+        _ => {
+            return 0;
+        },
+    }
+    let slo, shi = core::int_range(ss);
+    let rlo, rhi = core::int_range(ts);
+    if ss == ts || (slo >= rlo && shi <= rhi) {
+        return 0;
+    }
+    let v, known = lit_val(e);
+    if known && v >= rlo && v <= rhi {
+        return 0;
+    }
+    return ir::CHECK_AS_I;
+}
+
+// A built-in call's checks (be/lower/arr.honk, bi.honk, bi3.honk).
+fn call_check(n: i64) -> i64 {
+    let ci = core::Core::nodes()[n].call_info;
+    if ci < 0 || core::Core::callinfos()[ci].builtin < 0 {
+        return 0;
+    }
+    let closed = core::Core::nodes()[n].nobc;
+    match core::builtin_def(core::Core::callinfos()[ci].builtin).kind {
+        Push => {
+            if !closed && recv_limited(n) {
+                return fail(3);
+            }
+        },
+        Append => {
+            if !closed && recv_limited(n) {
+                return fail(3);
+            }
+        },
+        Format => {
+            if !closed && recv_limited(n) {
+                return fail(3);
+            }
+        },
+        Pop => {
+            if !closed {
+                return fail(2);
+            }
+        },
+        PopN => {
+            if !closed {
+                return fail(2);
+            }
+        },
+        Resize => {
+            return fail(2);
+        },
+        IndexOf => {
+            return fail(2);
+        },
+        RangeIndex => {
+            return fail(2);
+        },
+        MoveFrom => {
+            return fail(2);
+        },
+        CheckLength => {
+            return fail(3);
+        },
+        ToBytes => {
+            if any_arg_limited(n) {
+                return fail(3);
+            }
+        },
+        ThreadWait => {
+            if any_arg_limited(n) {
+                return fail(3);
+            }
+        },
+        // An f-string's `u8[]`: its length within its u32 prefix.
+        Str => {
+            return fail(2);
+        },
+        _ => {},
+    }
+    return 0;
+}
+
+// Whether an argument (or the receiver) of call n is a limited array.
+fn any_arg_limited(n: i64) -> bool {
+    if recv_limited(n) {
+        return true;
+    }
+    let an = core::arg_nodes(n);
+    for i in 0..core::len(an) {
+        if is_limited(core::Core::nodes()[core::at(an, i)].expr_type) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether built-in call n's receiver (or first argument) is a limited array.
+fn recv_limited(n: i64) -> bool {
+    let r = core::first_arg(n);
+    return r >= 0 && is_limited(core::Core::nodes()[r].expr_type);
+}

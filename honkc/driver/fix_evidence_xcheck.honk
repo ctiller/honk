@@ -1,0 +1,164 @@
+// HONKC_EVIDENCE_XCHECK=1 (fix_evidence_run.honk): after a lowering to
+// be/ir, each built-in check it emitted unclosed (ir::CheckRec) is
+// looked up among the checks the front end judged open
+// (fix_evidence_front.honk). One the front end did not judge open is a
+// check entering without its evidence: printed as a miss, for whoever
+// keeps the two in step (ARCHITECTURE.md §2 invariant 13).
+namespace fixev;
+import os;
+import core.core_all;
+import be.ir.ir;
+import be.lower.lower;
+import .fix_evidence;
+import .fix_evidence_judge;
+
+// The constant value v has, when it is one (a check's condition on
+// constants, such as `x / 2`'s divisor test, which be/opt folds).
+fn cval(v: i64, depth: i64) -> i64, bool {
+    if v < 0 || v >= ir::Ir::values().len || depth > 8 {
+        return 0, false;
+    }
+    let val = ir::Ir::values()[v];
+    match val.def {
+        Result => {},
+        _ => {
+            return 0, false;
+        },
+    }
+    let i = ir::Ir::insts()[val.at];
+    if i.op == ir::Op.Iconst {
+        return i.imm, true;
+    }
+    if i.args.n < 1 {
+        return 0, false;
+    }
+    let a, ka = cval(ir::Ir::lists()[i.args.first], depth + 1);
+    if i.op == ir::Op.Uextend || i.op == ir::Op.Sextend || i.op == ir::Op.Ireduce {
+        // A width change of 0 or 1 keeps it; another value is not folded.
+        return a, ka && (a == 0 || a == 1);
+    }
+    if i.args.n != 2 {
+        return 0, false;
+    }
+    let b, kb = cval(ir::Ir::lists()[i.args.first + 1], depth + 1);
+    if i.op == ir::Op.Band && ((ka && a == 0) || (kb && b == 0)) {
+        return 0, true;
+    }
+    if !ka || !kb {
+        return 0, false;
+    }
+    if i.op == ir::Op.Band {
+        return a & b, true;
+    }
+    if i.op == ir::Op.Bor {
+        return a | b, true;
+    }
+    if i.op != ir::Op.Icmp {
+        return 0, false;
+    }
+    let m: i64 = -9223372036854775807 - 1;
+    let ua = a ^ m;
+    let ub = b ^ m;
+    let r = match i.cc {
+        Eq => a == b,
+        Ne => a != b,
+        Slt => a < b,
+        Sle => a <= b,
+        Sgt => a > b,
+        Sge => a >= b,
+        Ult => ua < ub,
+        Ule => ua <= ub,
+        Ugt => ua > ub,
+        Uge => ua >= ub,
+        _ => {
+            return 0, false;
+        },
+    };
+    return if r {
+        1
+    } else {
+        0
+    }, true;
+}
+
+// Whether value c is closed at tier proven: the lowering's Range(0, 0),
+// or a constant 0.
+fn closed(c: i64) -> bool {
+    if c < 0 {
+        return false;
+    }
+    let k, known = cval(c, 0);
+    if known && k == 0 {
+        return true;
+    }
+    var x = ir::Ir::values()[c].facts;
+    while x >= 0 {
+        let ft = ir::Ir::facts()[x];
+        if ft.kind == ir::FactKind.Range && ft.tier == ir::Tier.Proven && ft.a == 0 && ft.b == 0 {
+            return true;
+        }
+        x = ft.next;
+    }
+    return false;
+}
+
+fn const_of(v: i64) -> i64 {
+    if v < 0 || v >= ir::Ir::values().len {
+        return -1;
+    }
+    let val = ir::Ir::values()[v];
+    match val.def {
+        Result => {
+            let i = ir::Ir::insts()[val.at];
+            if i.op == ir::Op.Iconst {
+                return i.imm;
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// The cross-check, in the lowering's ir::Ir region.
+fn xcheck() {
+    var open: dictionary<i64, i64> = dictionary<i64, i64> {};
+    var fns: dictionary<i64, i64> = dictionary<i64, i64> {};
+    for c in F::cands() {
+        if c.open && c.why < 100 && c.kind != CK_ENSURES && c.kind != CK_FNDEC {
+            open.insert(key_of(core::Core::nodes()[c.node].line), 1);
+            fns.insert(c.fn_id, 1);
+        }
+    }
+    for u in F::unmapped_at() {
+        open.insert(key_of(core::Line { line: u.line, file_idx: u.file, col: u.col }), 1);
+        let off = off_of(core::Line { line: u.line, file_idx: u.file, col: u.col });
+        fns.insert(fn_at(u.file, off), 1);
+    }
+    var n = 0;
+    var by_fn = 0;
+    var miss = 0;
+    for r in ir::Ir::checks() {
+        let code = const_of(r.last);
+        let rel = r.name == ir::CHECK_ABORT && (code == lower::GS_E_RELNULL || code == lower::GS_E_RELOFF);
+        if (r.name < ir::CHECK_IDX || r.name > ir::CHECK_FAIL_MSG) && !rel {
+            continue;
+        }
+        if info_of(r.file) < 0 || closed(r.cond) {
+            continue;
+        }
+        n++;
+        let l = core::Line { line: r.line, file_idx: r.file, col: r.col };
+        if open.get(key_of(l)) || F::moved().get(key_of(l)) {
+            continue;
+        }
+        let f = fn_at(r.file, off_of(l));
+        if fns.get(f) {
+            by_fn++;
+            continue;
+        }
+        miss++;
+        let p = core::text(core::source_name(r.file));
+        Stdio::write_err(f"evidence xcheck: miss {p}:{r.line}:{r.col} code{r.name} arg0={const_of(r.arg0)} last={code}\n");
+    }
+    Stdio::write_err(f"evidence xcheck: {n} open checks emitted, {by_fn} matched by function only, {miss} missed\n");
+}

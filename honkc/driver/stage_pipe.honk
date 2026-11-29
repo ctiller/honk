@@ -20,6 +20,11 @@ import .stage_ir;
 import .stage_opt_query;
 import .stage_dump;
 import .stage_checks;
+import .fix_evidence;
+import .fix_evidence_checks;
+import .fix_evidence_plan;
+import .fix_evidence_rule;
+import .fix_evidence_run;
 
 // Modes of run_files.
 let MODE_OPT_QUERY: i64 = 14;   // final typed diagnostics, no evaluation/codegen
@@ -35,6 +40,11 @@ let MODE_OBLIGATIONS: i64 = 8;   // `honkc obligations <files>`
 let MODE_PARSE: i64 = 9;   // `honkc parse`: the files loaded, their diagnostics reported
 let MODE_DUMP: i64 = 10;   // `honkc dump`: ... and their declarations printed as source
 let MODE_FUZZ: i64 = 11;   // `honkc generate-fuzzers` (cli_fuzz.honk)
+let MODE_FIX: i64 = 15;   // `honkc fix-evidence` (fix_evidence_cmd.honk)
+
+// Whether builds, checks and the suite enforce the evidence rule
+// (fix_evidence_rule.honk); HONKC_EVIDENCE_RULE=1 turns it on as well.
+let EVIDENCE_RULE: bool = false;
 
 // The check of path (with `extras`, its other modules) up to bce, in the
 // current region; true if the type checker wants another pass.
@@ -50,6 +60,9 @@ fn front(path: const u8[:], extras: u8[:][>..]&, stdlib: const u8[:], known: boo
     }
     if !load::parse_program(path, extras, stdlib) {
         return false;
+    }
+    if fixev::F::sc().on || fixev::F::sc().enforce {
+        fixev::after_parse();
     }
     dump_after(STAGE_PARSE);
     for f in skip {
@@ -104,13 +117,16 @@ fn front(path: const u8[:], extras: u8[:][>..]&, stdlib: const u8[:], known: boo
     if run_opt_bce {
         if core::error_count() == 0 {
             pr::check_proofs(admit);
+            if fixev::F::sc().on {
+                fixev::after_proofs();
+            }
         }
         dump_after(STAGE_PR);
         let t5 = Clock::time_ns();
         suite::mem_note("pr");
         var t5b = t5;
         if core::error_count() == 0 {
-            opt::run(2);
+            opt::run(fixev::F::sc().opt_level);
             dump_after(STAGE_OPT);
             t5b = Clock::time_ns();
             suite::mem_note("opt");
@@ -119,7 +135,12 @@ fn front(path: const u8[:], extras: u8[:][>..]&, stdlib: const u8[:], known: boo
                 format(m2, f"  [after-opt] nodes={core::Core::nodes().len} kids={core::Core::kids().len}\n");
                 Stdio::write_err(m2);
             }
-            bce::run_bce();
+            let marked = evidence_unmark();
+            bce::run_bce(evidence_on());
+            if !admit {
+                evidence_judge();
+            }
+            evidence_remark(marked);
             checks_report();
             dump_after(STAGE_BCE);
         }
@@ -145,6 +166,8 @@ fn front(path: const u8[:], extras: u8[:][>..]&, stdlib: const u8[:], known: boo
         global_eval::eval_proofs();
     }
     return false;
+} by {
+    runtime_check();
 }
 
 // The parse-only modes: the files loaded (parsed, imports followed, type
@@ -233,136 +256,172 @@ fn run_files_in(o: cli::Opts, mode: i64, std_str: i64) -> i64 {
             with clone::Own(clone::State {}) {
                 with inst::Own(inst::State {}) {
                     with pr::Own(pr::State {}, pr::pscalars_new(o.admit)) {
-                        pr::Pr::st().witness = o.witness;
-                        pr::Pr::st().witness_proofs = o.witness_proofs;
-                        let root = suite::str_text(suite::T::named()[0]);
-                        let stdlib = suite::str_text(std_str);
-                        var blob: u8[>..] = [];
-                        var spans: i64[>..] = [];
-                        for k in 1..suite::T::named().len {
-                            spans.push(blob.len);
-                            blob.append(suite::str_text(suite::T::named()[k]));
-                            spans.push(blob.len);
-                        }
-                        var extras: u8[:][>..] = [];
-                        for k in 0..(spans.len / 2) {
-                            extras.push(blob[spans[2 * k]..spans[2 * k + 1]]);
-                        }
-                        if mode <= 1 || mode == 7 || mode == 8 {
-                            again = front(root, extras, stdlib, known, mode != 8 && nskipped == 0, o.admit, mode == MODE_CHECK || mode == MODE_OBLIGATIONS, errfns[..nskipped]);
-                            if !again {
-                                if mode == 8 {
-                                    if core::error_count() == 0 {
-                                        var obuf: u8[>..] = [];
-                                        let opath = suite::T::st().out_path;
-                                        var out_mode = 0;
-                                        if opath > 0 {
-                                            let ot = suite::str_text(opath);
-                                            if pr::ends_with_ext(ot, ".lean") {
-                                                out_mode = 1;
-                                            } else if pr::ends_with_ext(ot, ".smt2") {
-                                                out_mode = 2;
+                        let fx = suite::T::st().fix;
+                        var ev_env: u8[>..] = [];
+                        let rule = EVIDENCE_RULE || (suite::env_text("HONKC_EVIDENCE_RULE", ev_env) && ev_env[..] == "1");
+                        with fixev::Own(fixev::State {}, fixev::FScalars {
+                            on: mode == MODE_FIX,
+                            enforce: rule && mode != MODE_FIX && mode != MODE_OBLIGATIONS && mode != MODE_OPT_QUERY && !o.admit,
+                            remove: if (fx & 2) == 0 {
+                                0
+                            } else if (fx & 8) == 0 {
+                                1
+                            } else {
+                                2
+                            },
+                            stdlib: mode != MODE_FIX || (fx & 4) != 0,
+                            nomain: (fx & 16) != 0,
+                            show_unmapped: (fx & 64) != 0,
+                            opt_level: if (fx & 32) != 0 {
+                                1
+                            } else {
+                                2
+                            }
+                        }) {
+                            pr::Pr::st().witness = o.witness;
+                            pr::Pr::st().witness_proofs = o.witness_proofs;
+                            let root = suite::str_text(suite::T::named()[0]);
+                            let stdlib = suite::str_text(std_str);
+                            var blob: u8[>..] = [];
+                            var spans: i64[>..] = [];
+                            for k in 1..suite::T::named().len {
+                                spans.push(blob.len);
+                                blob.append(suite::str_text(suite::T::named()[k]));
+                                spans.push(blob.len);
+                            }
+                            var extras: u8[:][>..] = [];
+                            for k in 0..(spans.len / 2) {
+                                extras.push(blob[spans[2 * k]..spans[2 * k + 1]]);
+                            }
+                            if mode <= 1 || mode == 7 || mode == 8 {
+                                again = front(root, extras, stdlib, known, mode != 8 && nskipped == 0, o.admit, mode == MODE_CHECK || mode == MODE_OBLIGATIONS, errfns[..nskipped]);
+                                if !again {
+                                    if mode == 8 {
+                                        if core::error_count() == 0 {
+                                            var obuf: u8[>..] = [];
+                                            let opath = suite::T::st().out_path;
+                                            var out_mode = 0;
+                                            if opath > 0 {
+                                                let ot = suite::str_text(opath);
+                                                if pr::ends_with_ext(ot, ".lean") {
+                                                    out_mode = 1;
+                                                } else if pr::ends_with_ext(ot, ".smt2") {
+                                                    out_mode = 2;
+                                                }
                                             }
-                                        }
-                                        pr::check_obligations(o.admit, out_mode);
-                                        // Claims run as compiled code, which is optimized first.
-                                        if pr::Pr::evals().len > 0 && core::error_count() == 0 {
-                                            opt::run(2);
-                                            bce::run_bce();
-                                        }
-                                        global_eval::eval_proofs();
-                                        pr::emit_obligations(o.json, out_mode, obuf);
-                                        if core::error_count() > 0 {
+                                            pr::check_obligations(o.admit, out_mode);
+                                            // Claims run as compiled code, which is optimized first.
+                                            if pr::Pr::evals().len > 0 && core::error_count() == 0 {
+                                                opt::run(2);
+                                                bce::run_bce();
+                                            }
+                                            global_eval::eval_proofs();
+                                            pr::emit_obligations(o.json, out_mode, obuf);
+                                            if core::error_count() > 0 {
+                                                status = if report_all(o) {
+                                                    1
+                                                } else {
+                                                    0
+                                                };
+                                            } else {
+                                                suite::T::cbuf().append(obuf);
+                                            }
+                                        } else {
                                             status = if report_all(o) {
                                                 1
                                             } else {
                                                 0
                                             };
-                                        } else {
-                                            suite::T::cbuf().append(obuf);
                                         }
                                     } else {
-                                        status = if report_all(o) {
-                                            1
-                                        } else {
-                                            0
-                                        };
-                                    }
-                                } else {
-                                    if mode <= 1 {
-                                        if nskipped == 0 {
-                                            sorry_total_form(o, report_checked_warnings(o), stail);
-                                            if mode == 1 {
-                                                emit_c(o, root);
-                                            }
-                                        }
-                                        var fresh = false;
-                                        if core::error_count() > 0 {
-                                            status = 1;
-                                            fresh = collect_errors(o, errs, etext, errfns);
-                                        }
-                                        // honk0 goes on past an abandoned root, which this
-                                        // checker cannot: the next pass skips it as well.
-                                        let ab = core::Core::sc().abandoned_root;
-                                        if nskipped > 0 && !fresh && ab >= 0 {
-                                            var known_ab = false;
-                                            for f in errfns {
-                                                if f == ab {
-                                                    known_ab = true;
+                                        if mode <= 1 {
+                                            if nskipped == 0 {
+                                                sorry_total_form(o, report_checked_warnings(o), stail);
+                                                if mode == 1 {
+                                                    emit_c(o, root);
                                                 }
                                             }
-                                            if !known_ab {
-                                                errfns.push(ab);
-                                                fresh = true;
+                                            var fresh = false;
+                                            if core::error_count() > 0 {
+                                                status = 1;
+                                                fresh = collect_errors(o, errs, etext, errfns);
                                             }
+                                            // honk0 goes on past an abandoned root, which this
+                                            // checker cannot: the next pass skips it as well.
+                                            let ab = core::Core::sc().abandoned_root;
+                                            if nskipped > 0 && !fresh && ab >= 0 {
+                                                var known_ab = false;
+                                                for f in errfns {
+                                                    if f == ab {
+                                                        known_ab = true;
+                                                    }
+                                                }
+                                                if !known_ab {
+                                                    errfns.push(ab);
+                                                    fresh = true;
+                                                }
+                                            }
+                                            if (fresh || nskipped == 0) && errs.len > 0 && errs.len < max_errors && errfns.len > nskipped {
+                                                nskipped = errfns.len;
+                                                again = true;
+                                            }
+                                        } else if core::error_count() > 0 {
+                                            let d = core::Core::diagnostics()[core::error_at(0)];
+                                            format(suite::T::cbuf(), f"{d.line} {d.col} {core::text(d.message)}");
+                                            status = 1;
                                         }
-                                        if (fresh || nskipped == 0) && errs.len > 0 && errs.len < max_errors && errfns.len > nskipped {
-                                            nskipped = errfns.len;
-                                            again = true;
-                                        }
-                                    } else if core::error_count() > 0 {
-                                        let d = core::Core::diagnostics()[core::error_at(0)];
-                                        format(suite::T::cbuf(), f"{d.line} {d.col} {core::text(d.message)}");
-                                        status = 1;
                                     }
                                 }
-                            }
-                        } else if mode == MODE_OPT_QUERY {
-                            again = front(root, extras, stdlib, known, true, o.admit, false, [], false);
-                            if !again {
-                                if core::error_count() > 0 {
-                                    report_all(o);
-                                    status = 1;
-                                } else {
-                                    var report: u8[>..] = [];
-                                    opt_query(report);
-                                    suite::T::cbuf().append(report);
+                            } else if mode == MODE_OPT_QUERY {
+                                again = front(root, extras, stdlib, known, true, o.admit, false, [], false);
+                                if !again {
+                                    if core::error_count() > 0 {
+                                        report_all(o);
+                                        status = 1;
+                                    } else {
+                                        var report: u8[>..] = [];
+                                        opt_query(report);
+                                        suite::T::cbuf().append(report);
+                                    }
                                 }
+                            } else if mode == MODE_IR {
+                                again = ir_run_pass(o, root, extras, stdlib, known, status);
+                            } else if mode == MODE_IR_CASE {
+                                again = ir_case_pass(root, extras, stdlib, known);
+                            } else if mode == MODE_FIX {
+                                again = front(root, extras, stdlib, known, true, o.admit, fixev::F::sc().nomain, []);
+                                if !again {
+                                    if core::error_count() > 0 {
+                                        report_all(o);
+                                        status = 1;
+                                    } else {
+                                        suite::T::trim_cbuf(0);
+                                        var plan: u8[>..] = [];
+                                        fixev::make_plan(plan);
+                                        suite::T::cbuf().append(plan);
+                                    }
+                                }
+                            } else if mode >= MODE_PARSE {
+                                status = loaded(o, mode, root, extras, stdlib);
+                            } else if mode == 2 {
+                                suite::fm_read(suite::str_text(suite::T::st().cur_src));
+                            } else if mode == 3 {
+                                again = suite::verify_pass(root, extras, stdlib, pass, known);
+                            } else if mode == 4 {
+                                again = suite::suite_pass(root, extras, stdlib, pass, known);
+                            } else if mode == 5 {
+                                var all: i64[>..] = [];
+                                for f in suite::T::files() {
+                                    all.push(f);
+                                }
+                                suite::counterparts_body(suite::str_text(suite::T::st().cur_root), all[..]);
+                            } else {
+                                var all: i64[>..] = [];
+                                for f in suite::T::files() {
+                                    all.push(f);
+                                }
+                                suite::links_body(suite::str_text(suite::T::st().cur_root), all[..]);
                             }
-                        } else if mode == MODE_IR {
-                            again = ir_run_pass(o, root, extras, stdlib, known, status);
-                        } else if mode == MODE_IR_CASE {
-                            again = ir_case_pass(root, extras, stdlib, known);
-                        } else if mode >= MODE_PARSE {
-                            status = loaded(o, mode, root, extras, stdlib);
-                        } else if mode == 2 {
-                            suite::fm_read(suite::str_text(suite::T::st().cur_src));
-                        } else if mode == 3 {
-                            again = suite::verify_pass(root, extras, stdlib, pass, known);
-                        } else if mode == 4 {
-                            again = suite::suite_pass(root, extras, stdlib, pass, known);
-                        } else if mode == 5 {
-                            var all: i64[>..] = [];
-                            for f in suite::T::files() {
-                                all.push(f);
-                            }
-                            suite::counterparts_body(suite::str_text(suite::T::st().cur_root), all[..]);
-                        } else {
-                            var all: i64[>..] = [];
-                            for f in suite::T::files() {
-                                all.push(f);
-                            }
-                            suite::links_body(suite::str_text(suite::T::st().cur_root), all[..]);
                         }
                     }
                 }
@@ -374,6 +433,8 @@ fn run_files_in(o: cli::Opts, mode: i64, std_str: i64) -> i64 {
         report_errors(o, errs, etext[..], max_errors, stail[..]);
     }
     return status;
+} by {
+    runtime_check();
 }
 
 // Runs suite::T::st().mode on files[0] (the root) and the other files (its modules);

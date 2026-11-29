@@ -1,0 +1,209 @@
+// What the evidence rule (fix_evidence_rule.honk) and `honkc fix-evidence`
+// (fix_evidence_plan.honk) judge alike: which `by` covers an obligation,
+// and whether that evidence admits a run-time check (proofs §4.1: only
+// `runtime_check()` does; any other `by` must prove it).
+namespace fixev;
+import os;
+import core.core_all;
+import .fix_evidence;
+
+// The `by` sites of each function, chained (F::by_head, By.next_in_fn).
+fn index_bys() {
+    if F::by_head().len > 0 || F::bys().len == 0 {
+        return;
+    }
+    F::by_head().resize(F::sc().nids, -1);
+    for i in 0..F::bys().len {
+        let f = F::bys()[i].fn_id;
+        if f >= 0 && f < F::by_head().len {
+            F::bys()[i].next_in_fn = F::by_head()[f];
+            F::by_head()[f] = i;
+        }
+    }
+}
+
+// The innermost `by` site of function f whose evidence covers the
+// obligation of kind ck spanning [s, e] of file, -1: an assert's or loop
+// contract's `by` covers only its own obligation, an `ensures` only a
+// function's trailing `by`.
+fn cover(file: i64, s: i64, e: i64, f: i64, ck: i64) -> i64 {
+    if f < 0 {
+        return -1;
+    }
+    index_bys();
+    if f >= F::by_head().len {
+        return -1;
+    }
+    var best = -1;
+    var size = 0;
+    let own_stmt = ck == CK_ASSERT || ck == CK_CONTRACT || ck == CK_FNDEC;
+    var i = F::by_head()[f];
+    while i >= 0 {
+        let at = i;
+        let b = F::bys()[at];
+        i = b.next_in_fn;
+        if b.file != file || b.rs < 0 || s < b.rs || e > b.re {
+            continue;
+        }
+        if b.kind == BY_ASSERT || b.kind == BY_CONTRACT {
+            if !own_stmt || b.rs != s || b.re != e {
+                continue;
+            }
+        }
+        if ck == CK_ENSURES && b.kind != BY_FN {
+            continue;
+        }
+        let sz = b.re - b.rs;
+        if best < 0 || sz < size || (sz == size && (b.kind == BY_ASSERT || b.kind == BY_CONTRACT)) {
+            best = at;
+            size = sz;
+        }
+    }
+    return best;
+}
+
+// Whether function f had a trailing `by` when parsed (erase moves it
+// to the proofs' tables).
+fn has_fn_by(f: i64) -> bool {
+    index_bys();
+    if f < 0 || f >= F::by_head().len {
+        return false;
+    }
+    var i = F::by_head()[f];
+    while i >= 0 {
+        if F::bys()[i].kind == BY_FN {
+            return true;
+        }
+        i = F::bys()[i].next_in_fn;
+    }
+    return false;
+}
+
+// The innermost `by` site whose evidence covers candidate c, -1.
+fn owner(c: Cand) -> i64 {
+    return cover(c.file, c.s, c.e, c.fn_id, c.kind);
+}
+
+// The innermost function in scope whose source region holds byte off of
+// file, -1.
+fn fn_at(file: i64, off: i64) -> i64 {
+    var best = -1;
+    var size = 0;
+    for r in F::fns() {
+        if r.file == file && r.rs >= 0 && r.rs <= off && off <= r.re && (best < 0 || r.re - r.rs < size) {
+            best = r.f;
+            size = r.re - r.rs;
+        }
+    }
+    return best;
+}
+
+// The innermost statement of function f holding byte off of file, -1.
+fn stmt_at(file: i64, off: i64, f: i64) -> i64 {
+    var best = -1;
+    var size = 0;
+    for i in 0..F::stmts().len {
+        let st = F::stmts()[i];
+        if st.fn_id == f && st.file == file && st.s >= 0 && st.s <= off && off <= st.e && (best < 0 || st.e - st.s < size) {
+            best = i;
+            size = st.e - st.s;
+        }
+    }
+    return best;
+}
+
+// Whether node n is a call of the built-in `name` (`fuzz(...)`, `sorry(...)`).
+fn is_call_of(n: i64, name: const u8[:]) -> bool {
+    match core::Core::nodes()[n].kind {
+        Call c => {
+            return match core::Core::nodes()[c.callee].kind {
+                Ident id => core::text(id.name) == name,
+                _ => false,
+            };
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// Whether `by` site o's evidence admits an obligation automation left
+// open: `runtime_check()` checks it (tier checked or checked_fuzz),
+// `fuzz(...)` or `sorry(...)` assume it (tiers fuzz and sorry, proofs
+// §4.1, language §9.3; the finding builtin-check-under-assumed-evidence
+// asks whether the check is still made: honkc makes it). Any other
+// block must prove it.
+fn admits(o: i64) -> bool {
+    let b = F::bys()[o];
+    if b.rc {
+        return true;
+    }
+    if b.blk < 0 {
+        return false;
+    }
+    match core::Core::nodes()[b.blk].kind {
+        Block k => {
+            for i in 0..core::len(k.stmts) {
+                let st = core::at(k.stmts, i);
+                if is_call_of(st, "fuzz") || is_call_of(st, "sorry") {
+                    return true;
+                }
+            }
+            return k.tail >= 0 && (is_call_of(k.tail, "fuzz") || is_call_of(k.tail, "sorry"));
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// Whether some `by` covers node n's position (fix_evidence_run.honk).
+fn by_covers(n: i64) -> bool {
+    let l = core::Core::nodes()[n].line;
+    let off = off_of(l);
+    if off < 0 {
+        return false;
+    }
+    let f = fn_at(l.file_idx, off);
+    return cover(l.file_idx, off, off, f, CK_OTHER) >= 0;
+}
+
+// Verdicts of a built-in check emitted unclosed.
+let V_OK: i64 = 0;   // its `by` admits it (admits()), or it is not judged
+let V_NONE: i64 = 1;   // no `by` covers it
+let V_BY: i64 = 2;   // the `by` covering it neither proves nor runs it
+
+// The verdict of open built-in check candidate c (contracts are judged
+// by proof/).
+fn verdict(c: Cand) -> i64 {
+    if !c.open || c.why >= 100 || info_of(c.file) < 0 {
+        return V_OK;
+    }
+    let o = owner(c);
+    if o < 0 {
+        return V_NONE;
+    }
+    return if admits(o) {
+        V_OK
+    } else {
+        V_BY
+    };
+}
+
+// The verdict of an open check emitted at byte off of file at no
+// candidate: the evidence of the innermost function holding it.
+fn verdict_at(file: i64, off: i64) -> i64 {
+    if info_of(file) < 0 {
+        return V_OK;
+    }
+    let f = fn_at(file, off);
+    let o = cover(file, off, off, f, CK_OTHER);
+    if o < 0 {
+        return V_NONE;
+    }
+    return if admits(o) {
+        V_OK
+    } else {
+        V_BY
+    };
+}
