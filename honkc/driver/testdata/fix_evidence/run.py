@@ -9,6 +9,10 @@ prints <name>.out (green). With <name>.remove the same for fix-evidence
 --remove, on a case honkc accepts as it is. With <name>.reject, honkc
 check's errors for the case (red), which fix-evidence leaves as it is
 unless the case has an <name>.insert as well.
+With <name>.xcheck, the cross-check of the judgment against the checks
+be/lower emits (HONKC_EVIDENCE_XCHECK=2, on `check`'s own lowering and on
+`run --backend x64`'s): each check emitted where nothing was judged open
+(a miss) and each position judged open with none emitted (an extra).
 --update writes the goldens. The evidence rule is on in every run
 (HONKC_EVIDENCE_RULE=1).
 Run from the repository root:
@@ -26,8 +30,8 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 
 
-def run(cmd, cwd=None):
-    env = dict(os.environ, HONKC_EVIDENCE_RULE="1")
+def run(cmd, cwd=None, **extra):
+    env = dict(os.environ, HONKC_EVIDENCE_RULE="1", **extra)
     p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=600, env=env)
     return p.returncode, p.stdout, p.stderr
 
@@ -59,8 +63,26 @@ def reject(a, src, golden, tmp):
     return None
 
 
+def xcheck(a, src, golden):
+    got = ""
+    for cmd in (["check"], ["run", "--backend", "x64"]):
+        rc, out, err = run([a.honkc, *cmd, str(src)], HONKC_EVIDENCE_XCHECK="2")
+        lines = [l for l in err.splitlines() if l.startswith("evidence xcheck: ")]
+        # The case's own lines (the standard library's extras vary with it).
+        mine = [l.replace(str(src), src.name) for l in lines if str(src) in l]
+        missed = [l.split(", ")[1] for l in lines if " open checks emitted, " in l]
+        got += f"{' '.join(cmd)}:\n" + "".join(l + "\n" for l in mine + missed)
+    if a.update:
+        golden.write_text(got)
+    elif got != golden.read_text():
+        return f"{src.stem} xcheck: {got!r}"
+    return None
+
+
 def case(a, src, mode, golden, tmp):
     name = src.stem
+    if mode == "xcheck":
+        return xcheck(a, src, golden)
     if mode == "reject":
         return reject(a, src, golden, tmp)
     rc, out, err = run([a.honkc, "check", str(src)])
@@ -105,7 +127,7 @@ def main():
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         for src in sorted(HERE.glob("*.honk")):
-            for mode in ("insert", "remove", "reject"):
+            for mode in ("insert", "remove", "reject", "xcheck"):
                 golden = src.with_suffix("." + mode)
                 if not golden.exists():
                     continue
