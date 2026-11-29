@@ -95,6 +95,21 @@ canonical: `honk0 run honkfmt/main.honk -- <file>`).
   `HONKC_FACT_CHECK` does not test them: a noalias fact rests on its
   producer's argument alone (`be/lower`'s on the data-stack tops, in
   `facts.honk`: memory only the runtime reaches).
+  Loads are not speculative and have no effect but their result: a
+  `load` runs only where it reads memory the program holds. Every check
+  is explicit (`be/lower` emits a compare and a `trap`/`trapz`/`trapnz`
+  or a branch before an access that could fall outside), and running out
+  of native stack is caught by an explicit probe (`stack_check`, whose
+  fault on the guard is the check), never by an ordinary load faulting.
+  So every pass may delete a load whose result is unused, and may
+  reorder loads among themselves; no pass may make a load run where it
+  might not read held memory (licm moves one only where it cannot trap
+  or would have run anyway, hoist.honk), nor turn a check into a load
+  that faults. The
+  interpreter's trap on a load outside memory reports a broken producer
+  or pass; it is not behaviour a pass must keep. An address made from a
+  stack slot's or data object's address accesses only that object's
+  bytes (hoist.honk's disjointness rules rest on this).
 * **`be/opt`**: passes between `be/lower` and selection, each declaring its
   status (proved, validated, unverified; "Toward proving refinement").
   All are validated per compilation: a validator compares the function
