@@ -1,0 +1,447 @@
+// One register over a loop (beyond regalloc2, ion.honk). regalloc2 cuts a
+// value that loses its register into a bundle per use around a spill
+// bundle, so a value live across a long function and read in a hot loop
+// is reloaded on every trip (words' text base, once per byte), and the
+// pieces between its uses take registers one at a time, with moves on the
+// loop's edges. Here, loops innermost first, each vreg live into a loop's
+// header with uses inside it, best first, gets one register over all of
+// its liveness in the loop when one is free there and that costs fewer
+// moves, weighed by loop depth, than it has: its LRs are cut at the loop's
+// blocks, the pieces inside become one bundle in that register, and the
+// value moves in on the edges into the header and out on the exits where
+// it is still live (into a slot that already holds it: a store ion_store
+// drops).
+namespace ion;
+
+import std;
+import btree;
+import demand.be_ra;
+import .ion_data;
+import .ion_cfg;
+import .ion_live;
+import .ion_moves;
+import .ion_store;
+import .ion_process;
+import .ion_split;
+import .ion_transit;
+
+// Where LR lr lives before slots are given out: its register, or -2 less
+// its spill set (one slot per spill set).
+fn here(e: const Ion&, lr: i64) -> i64 {
+    let b = e.lr_bundle[lr];
+    if e.bu_alloc[b] >= 0 {
+        return e.bu_alloc[b];
+    }
+    return -2 - e.bu_ss[b];
+}
+
+// Where vreg v is at point x (a register preferred where LRs overlap), or -1.
+fn loc_at(e: const Ion&, v: i64, x: i64) -> i64 {
+    var at = -1;
+    for k in e.vr_beg[v]..e.vr_beg[v + 1] {
+        let lr = e.vr_lr[k];
+        if e.lr_from[lr] <= x && x < e.lr_to[lr] {
+            let l = here(e, lr);
+            if at == -1 || l >= 0 {
+                at = l;
+            }
+        }
+    }
+    return at;
+}
+
+// A vreg's case for a loop: its LRs meeting the loop, its liveness there
+// (merged intervals), its uses there by position, the weight of the moves
+// it has there, and the locations it comes from on the edges into the
+// header and goes to on the exits, with their weights.
+root struct Case {
+    xs: i64[>..] = [],
+    cf: i64[>..] = [],
+    ct: i64[>..] = [],
+    us: i64[>..] = [],
+    cost: i64 = 0,
+    bl: i64[>..] = [],
+    bw: i64[>..] = [],
+}
+
+fn promote_loops(f: const ra::Func&, e: Ion&) {
+    let nl = e.lp_head.len;
+    if nl == 0 {
+        return;
+    }
+    vreg_lists(e);
+    var order: i64[>..] = [];
+    for l in 0..nl {
+        order.push(l);
+    }
+    sort(order[..]) {
+        a, b => e.depth[e.lp_head[a]] > e.depth[e.lp_head[b]] || (e.depth[e.lp_head[a]] == e.depth[e.lp_head[b]] && a < b)
+    };
+    var in_l: bool[>..] = [];
+    in_l.resize(e.nb, false);
+    let nv = e.v_head.len;
+    for l in order {
+        let h = e.lp_head[l];
+        if e.cold[h] || e.region[h] {
+            continue;
+        }
+        for k in e.lp_beg[l]..e.lp_beg[l + 1] {
+            in_l[e.lp_blk[k]] = true;
+        }
+        // The candidates, best saving first.
+        var cand: i64[>..] = [];
+        var gain: i64[>..] = [];
+        for v in 0..nv {
+            if !bit(e.live_in, h * e.w, v) {
+                continue;
+            }
+            var c = Case {};
+            if !gather(f, e, in_l, l, v, c) {
+                continue;
+            }
+            let r = pick(e, v, c);
+            if r >= 0 && after_cost(c, r) < c.cost {
+                cand.push(v);
+                gain.push(c.cost - after_cost(c, r));
+            }
+            unpick(e, c);
+        }
+        var idx: i64[>..] = [];
+        for k in 0..cand.len {
+            idx.push(k);
+        }
+        sort(idx[..]) {
+            a, b => gain[a] > gain[b] || (gain[a] == gain[b] && a < b)
+        };
+        for k in idx {
+            let v = cand[k];
+            var c = Case {};
+            if gather(f, e, in_l, l, v, c) {
+                let r = pick(e, v, c);
+                if r >= 0 && after_cost(c, r) < c.cost {
+                    apply(e, in_l, v, c, r);
+                } else {
+                    unpick(e, c);
+                }
+            }
+        }
+        for k in e.lp_beg[l]..e.lp_beg[l + 1] {
+            in_l[e.lp_blk[k]] = false;
+        }
+        if cand.len > 0 {
+            relist(e);
+        }
+    }
+}
+
+// Fills c for vreg v and loop l (its blocks marked in in_l): false when v
+// has no uses there, or one that is a def or wants a fixed register, a
+// slot or a reuse.
+fn gather(f: const ra::Func&, e: const Ion&, in_l: const bool[:], l: i64, v: i64, c: Case&) -> bool {
+    var cf: i64[>..] = [];
+    var ct: i64[>..] = [];
+    for k in e.vr_beg[v]..e.vr_beg[v + 1] {
+        let lr = e.vr_lr[k];
+        let from = e.lr_from[lr];
+        let to = e.lr_to[lr];
+        var meets = false;
+        for blk in e.i_blk[inst(from)]..e.i_blk[inst(to - 1)] + 1 {
+            if in_l[blk] {
+                meets = true;
+                cf.push(std::max(from, before(e.b_first[blk])));
+                ct.push(std::min(to, 2 * e.b_end[blk]));
+            }
+        }
+        if !meets {
+            continue;
+        }
+        c.xs.push(lr);
+        for u in e.lr_ubeg[lr]..e.lr_uend[lr] {
+            if in_l[e.i_blk[inst(e.u_pos[u])]] {
+                let k2 = e.u_cons[u];
+                if k2 == ra::Cons.Fixed || k2 == ra::Cons.Stack || k2 == ra::Cons.Reuse || e.u_def[u] {
+                    return false;
+                }
+                c.us.push(u);
+            }
+        }
+    }
+    if c.us.len == 0 {
+        return false;
+    }
+    var idx: i64[>..] = [];
+    for k in 0..cf.len {
+        idx.push(k);
+    }
+    sort(idx[..]) {
+        a, b => cf[a] < cf[b] || (cf[a] == cf[b] && ct[a] > ct[b])
+    };
+    for k in idx {
+        let n = c.cf.len;
+        if n > 0 && cf[k] <= c.ct[n - 1] {
+            c.ct[n - 1] = std::max(c.ct[n - 1], ct[k]);
+        } else {
+            c.cf.push(cf[k]);
+            c.ct.push(ct[k]);
+        }
+    }
+    sort(c.us[..]) {
+        a, b => e.u_pos[a] < e.u_pos[b] || (e.u_pos[a] == e.u_pos[b] && a < b)
+    };
+    // Its moves in the loop: where an LR starts inside a block in another
+    // location than the value had, and on the loop's own edges where the
+    // two ends differ.
+    for x in c.xs {
+        let s = e.lr_from[x];
+        let blk = e.i_blk[inst(s)];
+        if in_l[blk] && s != before(e.b_first[blk]) {
+            let o = loc_at(e, v, s - 1);
+            if o != -1 && o != here(e, x) {
+                c.cost += point_weight(e, s);
+            }
+        }
+    }
+    let h = e.lp_head[l];
+    for k in e.lp_beg[l]..e.lp_beg[l + 1] {
+        let b = e.lp_blk[k];
+        let top = loc_at(e, v, before(e.b_first[b]));
+        if bit(e.live_in, b * e.w, v) {
+            for q in e.p_beg[b]..e.p_beg[b + 1] {
+                let p = e.p_blk[q];
+                let end = loc_at(e, v, 2 * e.b_end[p] - 1);
+                if in_l[p] {
+                    if end != -1 && top != -1 && end != top {
+                        c.cost += edge_weight(f, e, p, b);
+                    }
+                } else if b == h && end != -1 {
+                    c.bl.push(end);
+                    c.bw.push(edge_weight(f, e, p, b));
+                }
+            }
+        }
+        for q in e.s_beg[b]..e.s_beg[b + 1] {
+            let s = e.s_blk[q];
+            if !in_l[s] && bit(e.live_in, s * e.w, v) {
+                let to = loc_at(e, v, before(e.b_first[s]));
+                if to != -1 {
+                    c.bl.push(to);
+                    c.bw.push(edge_weight(f, e, b, s));
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// The weight of the moves on the loop's boundary with the value in r.
+fn after_cost(c: const Case&, r: i64) -> i64 {
+    var w = 0;
+    for k in 0..c.bl.len {
+        if c.bl[k] != r {
+            w += c.bw[k];
+        }
+    }
+    return w;
+}
+
+// Takes c's LRs in registers off them and returns the cheapest register
+// free over v's liveness in the loop, or -1 (unpick puts them back).
+fn pick(e: Ion&, v: i64, c: const Case&) -> i64 {
+    for x in c.xs {
+        let r = e.bu_alloc[e.lr_bundle[x]];
+        if r >= 0 {
+            remove(e.pmap, pkey(r, e.lr_from[x]));
+        }
+    }
+    let int = e.v_class[v] == ra::Class.Int;
+    let n = if int {
+        e.regs_int.len
+    } else {
+        e.regs_float.len
+    };
+    // The boundary's registers first, then the loop's, then the rest.
+    var regs: i64[>..] = [];
+    for l in c.bl {
+        if l >= 0 {
+            regs.push(l);
+        }
+    }
+    for x in c.xs {
+        if e.bu_alloc[e.lr_bundle[x]] >= 0 {
+            regs.push(e.bu_alloc[e.lr_bundle[x]]);
+        }
+    }
+    for k in 0..n {
+        regs.push(reg_of(e, int, k));
+    }
+    var best = -1;
+    var bc = 0;
+    for p in regs {
+        if best >= 0 && after_cost(c, p) >= bc {
+            continue;
+        }
+        var free = true;
+        for k in 0..c.cf.len {
+            if preg_busy(e, p, c.cf[k], c.ct[k]) {
+                free = false;
+                break;
+            }
+        }
+        if free {
+            best = p;
+            bc = after_cost(c, p);
+        }
+    }
+    return best;
+}
+
+fn unpick(e: Ion&, c: const Case&) {
+    for x in c.xs {
+        let r = e.bu_alloc[e.lr_bundle[x]];
+        if r >= 0 {
+            reserve(e, r, e.lr_from[x], e.lr_to[x], x);
+        }
+    }
+}
+
+// Cuts v's LRs at the loop (their reservations are off) and gives the
+// liveness inside it one bundle in register r.
+fn apply(e: Ion&, in_l: const bool[:], v: i64, c: const Case&, r: i64) {
+    let ss = e.bu_ss[e.lr_bundle[c.xs[0]]];
+    for x in c.xs {
+        trim(e, in_l, x);
+    }
+    let nb = new_bundle(e);
+    e.bu_alloc[nb] = r;
+    e.bu_ss[nb] = ss;
+    let base = e.u_pos.len;
+    for u in c.us {
+        copy_use(e, u);
+    }
+    var at = base;
+    var w = 0;
+    for k in 0..c.cf.len {
+        let lr = new_lr(e, c.cf[k], c.ct[k], v);
+        let lo = at;
+        while at < e.u_pos.len && e.u_pos[at] < c.ct[k] {
+            at++;
+        }
+        e.lr_ubeg[lr] = lo;
+        e.lr_uend[lr] = at;
+        lr_props(e, lr);
+        w += e.lr_weight[lr];
+        bundle_push(e, nb, lr);
+        reserve(e, r, c.cf[k], c.ct[k], lr);
+    }
+    e.bu_weight[nb] = w;
+}
+
+// Leaves LR x its parts outside the loop (the first keeps x, the others
+// are new LRs of its bundle), each with its uses and reservation; with
+// none, x is dead and leaves its bundle.
+fn trim(e: Ion&, in_l: const bool[:], x: i64) {
+    let b = e.lr_bundle[x];
+    let r = e.bu_alloc[b];
+    let from = e.lr_from[x];
+    let to = e.lr_to[x];
+    var pf: i64[>..] = [];
+    var pt: i64[>..] = [];
+    var cur = from;
+    for blk in e.i_blk[inst(from)]..e.i_blk[inst(to - 1)] + 1 {
+        if in_l[blk] {
+            let lo = std::max(from, before(e.b_first[blk]));
+            if cur < lo {
+                pf.push(cur);
+                pt.push(lo);
+            }
+            cur = std::min(to, 2 * e.b_end[blk]);
+        }
+    }
+    if cur < to {
+        pf.push(cur);
+        pt.push(to);
+    }
+    if pf.len == 0 {
+        e.lr_dead[x] = true;
+        var lrs: i64[>..] = [];
+        var y = e.bu_head[b];
+        while y >= 0 {
+            if y != x {
+                lrs.push(y);
+            }
+            y = e.lr_next[y];
+        }
+        e.bu_head[b] = -1;
+        e.bu_tail[b] = -1;
+        for z in lrs {
+            bundle_push(e, b, z);
+        }
+        return;
+    }
+    let ub = e.lr_ubeg[x];
+    let ue = e.lr_uend[x];
+    let def = e.lr_def[x];
+    var u = ub;
+    for k in 0..pf.len {
+        let lr = if k == 0 {
+            x
+        } else {
+            new_lr(e, pf[k], pt[k], e.lr_vreg[x])
+        };
+        e.lr_from[lr] = pf[k];
+        e.lr_to[lr] = pt[k];
+        while u < ue && e.u_pos[u] < pf[k] {
+            u++;
+        }
+        let lo = u;
+        while u < ue && e.u_pos[u] < pt[k] {
+            u++;
+        }
+        e.lr_ubeg[lr] = lo;
+        e.lr_uend[lr] = u;
+        e.lr_def[lr] = def && pf[k] == from;
+        lr_props(e, lr);
+        if k > 0 {
+            bundle_push(e, b, lr);
+        }
+        if r >= 0 {
+            reserve(e, r, pf[k], pt[k], lr);
+        }
+    }
+    if pf.len > 1 {
+        bundle_sort(e, b);
+    }
+}
+
+// vreg_lists again, over the same columns (vr_lr may keep a stale tail).
+fn relist(e: Ion&) {
+    let nv = e.v_head.len;
+    for v in 0..nv + 1 {
+        e.vr_beg[v] = 0;
+    }
+    for lr in 0..e.lr_from.len {
+        if !e.lr_dead[lr] {
+            e.vr_beg[e.lr_vreg[lr] + 1]++;
+        }
+    }
+    for v in 0..nv {
+        e.vr_beg[v + 1] += e.vr_beg[v];
+    }
+    var fill: i64[>..] = [];
+    fill.append(e.vr_beg[..nv]);
+    if e.vr_lr.len < e.vr_beg[nv] {
+        e.vr_lr.resize(e.vr_beg[nv], 0);
+    }
+    for lr in 0..e.lr_from.len {
+        if !e.lr_dead[lr] {
+            let v = e.lr_vreg[lr];
+            e.vr_lr[fill[v]] = lr;
+            fill[v]++;
+        }
+    }
+    for v in 0..nv {
+        sort(e.vr_lr[e.vr_beg[v]..e.vr_beg[v + 1]]) {
+            a, b => e.lr_from[a] < e.lr_from[b]
+        };
+    }
+}
