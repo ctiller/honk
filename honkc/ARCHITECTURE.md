@@ -216,6 +216,52 @@ combine (byte-load trees, and rotates) is two rewrites and becomes two passes.
 promote is one rewrite (a header parameter is stale until the accesses are
 rewritten and the exit stores placed) and stays one, its analyses moved out.
 
+### Design note: facts, producers, one checker, consumers (draft, not yet built)
+
+Today bce, the prover and the evidence rule each derive and consume facts in their own structures, and a fact's
+justification is implicit in the code that made it (the ref model, closure checks and with-copies each found
+unsound corners because nothing re-checks a fact). The redesign separates three roles.
+
+**Fact.** A proposition over a program point (a linear relation, a range, a nonnegativity, a length relation),
+with a *derivation*: the rule that made it and the facts (premises) it rests on. A fact never changes; the set of
+facts only grows.
+
+**Producers** add facts: interval/induction (dominating compares, loop counters), the ref and field model,
+return-range summaries, contracts (`requires` at entry, `ensures` after calls), loop invariants, and checked user
+proofs. They run to a fixpoint and may read each other's facts.
+
+**One checker** admits a fact only when its derivation checks: the rule exists, its side conditions hold, and every
+premise is already admitted. The checker is small and the only trusted part; producers may be wrong.
+
+**Consumers** only look facts up: check removal (bce), narrowing, the evidence rule (an obligation with no `by`),
+and lowering facts to be/ir.
+
+**The automation contract.** A closed, versioned list of rules the compiler guarantees to apply (draft v1: facts
+from dominating comparisons; loop-counter bounds of `for` and of `while` with a monotone counter; `len >= 0`;
+constant folding; `requires` at entry and `ensures` after calls; checked user proofs as premises). Each rule is a
+producer the checker verifies. Every fact carries a *tier*: `contract` when its whole derivation uses contract
+rules and user proofs only, `extra` otherwise. Legality consults only `contract` facts: an obligation with no `by`,
+or a user proof step that leans on automation, holds only if a `contract` fact proves it; otherwise the build
+fails, whatever else the compiler knows. `extra` facts serve optimization only (checks under `runtime_check`,
+be/opt). So whether a program builds is the same across implementations and honkc versions (the contract only
+grows). The contract is a honkc document, kept here, separate from the language spec.
+
+**Both directions.** (1) A checked user proof (invariant, `requires`/`ensures`, `assert`, lemma) enters as a fact
+with derivation "user proof at <site>", tier `contract`, usable by any producer. (2) A user proof relies on
+automation by restating the proposition (a ghost `assert P`, a `by` step); the checker looks P up among admitted
+`contract` facts at that point. Restating, not naming: names would make fact identities part of the language.
+
+**Well-foundedness.** A derivation is a DAG: a fact may cite only facts admitted before it, so no cycle can form.
+A user proof that cites automation is admitted after the facts it cites, and a producer that uses the user proof
+comes after that; iteration is in rounds (all producers, then the checker admits in a fixed order: program point,
+then rule id, then premises' ids), to a fixpoint, which exists because facts only grow over a finite proposition
+space per point (a round bound turns divergence into "not proved"). Determinism: admission order is a total order
+on (point, rule, premise ids), not on producer timing; a verdict depends only on the admitted `contract` set.
+
+**Migration.** Step 1: the current bce runs as one producer whose closed checks are emitted as facts with
+derivation "bce" (tier `extra`) and pass through the checker's well-formedness check; consumers read only facts.
+Later steps split it into rules and move rules into the contract one at a time, each with probes.
+
 ## 4. The back end, shaped for porting
 
 - **IR.** be/ir stays CLIF-like as above, adding memory flags when a ported
