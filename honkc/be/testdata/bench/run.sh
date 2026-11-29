@@ -5,8 +5,7 @@
 #   honkc/be/testdata/bench/run.sh [-n RUNS] [-c CONFIGS] [-r] <honkc> <out dir> [programs...]
 # Programs default to this directory's *.honk and the ports' benchmarks in
 # PORTS below. Per program it builds one executable per configuration
-# (c: `honkc build`; x64-*: `honkc run --backend x64` with HONKC_X64_KEEP,
-# which runs it once), runs each RUNS times (default 5, the configurations
+# (c: `honkc build`; x64-*: `honkc build --backend x64`), runs each RUNS times (default 5, the configurations
 # interleaved so that load hits them alike), every run capped
 # (build/cap.sh) and its stdout compared with the oracle: <name>.out here,
 # the C path's output (`build/honkc run <name>.honk`). A port benchmark
@@ -80,12 +79,7 @@ build() {
     all) extra=(-O2);;
     admit) extra=(-O2 --admit);;
   esac
-  HONKC_X64_KEEP=1 $CAP 10G timeout 1200 $H run --backend x64 "${extra[@]}" $p </dev/null > $O/$n.$cfg.first 2> $O/$n.$cfg.build
-  local d=$(grep -a "^x64: kept" $O/$n.$cfg.build | awk '{print $3}')
-  if [ -n "$d" ] && [ -x "$d/prog" ]; then
-    cp $d/prog $exe
-  fi
-  [ -n "$d" ] && rm -rf "$d"
+  $CAP 10G timeout 1200 $H build --backend x64 "${extra[@]}" $p -o $exe </dev/null > $O/$n.$cfg.build 2>&1
 }
 
 printf "%-16s" program

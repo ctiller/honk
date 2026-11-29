@@ -24,16 +24,15 @@ def main():
             for source in ['relative', 'absolute']:
                 env = {key: value for key, value in os.environ.items() if not key.startswith('HONKC_')}
                 env.pop('GOOSE_STDLIB', None)
-                env.pop('HONK_STDLIB', None)
                 env.pop('PWD', None)
                 if pwd != 'unset':
                     env['PWD'] = {'actual': str(root), 'stale': '/', 'empty': ''}[pwd]
-                if stdlib == 'absolute':
-                    env['HONK_STDLIB'] = str(root / 'stdlib')
                 case = './stdlib/prelude.honk' if source == 'relative' else str(root / 'stdlib/prelude.honk')
                 command = [str(compiler), 'check', case]
-                if stdlib == 'flag':
+                if stdlib == 'absolute':
                     command += ['--stdlib', str(root / 'stdlib')]
+                if stdlib == 'flag':
+                    command += ['--stdlib', './stdlib']
                 result = subprocess.run(command, cwd=root, env=env, text=True,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45)
                 name = '-'.join([pwd, stdlib, source])

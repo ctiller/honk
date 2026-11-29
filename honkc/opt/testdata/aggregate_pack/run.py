@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Packed source outcomes, scalar controls and proof corruption checks."""
+"""Packed source outcomes and proof validation checks."""
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -18,26 +17,20 @@ def main():
     a = ap.parse_args()
     a.out.mkdir(exist_ok=False, parents=True)
     root = here.parents[3]
-    env = {k: v for k, v in os.environ.items() if not k.startswith('HONKC_') and k != 'HONK_STDLIB'}
-    env['HONK_STDLIB'] = str(root / 'stdlib')
     fixtures = [(p, 'PASS\n', p.stem != 'fallback') for p in sorted((here / 'fixtures').glob('*.honk'))]
     fixtures.append((here.parent / 'global_scalars/fixtures/elementwise_global.honk', '26\ntrue\n', True))
     rows = []
     for source, expected, eligible in fixtures:
         for backend in ['c', 'ir', 'a64', 'x64']:
-            modes = ['enabled', 'disabled'] if backend == 'x64' and a.expect == 'candidate' else ['enabled']
-            for mode in modes:
-                e = env.copy()
+            for mode in ['enabled']:
+                # The pack validators run in every ir/x64 lowering and fail the run.
+                cmd = [str(a.compiler), 'run', '--stdlib', str(root / 'stdlib')]
                 if backend != 'c':
-                    e.update(HONKC_OPT_STATS='1', HONKC_IR_DUMP='1', HONKC_OPT_DUMP='1')
-                    if a.expect == 'candidate':
-                        e['HONKC_AGGREGATE_PACK_VALIDATION'] = '1'
-                if mode == 'disabled':
-                    e['HONKC_AGGREGATE_PACK'] = '0'
-                cmd = [str(a.compiler), 'run'] + ([] if backend == 'c' else ['--backend', backend]) + [str(source)]
+                    cmd += ['--opt-stats', '--ir-dump', '--opt-dump', '--backend', backend]
+                cmd.append(str(source))
                 stem = source.stem + '-' + backend + '-' + mode
                 (a.out / (stem + '.command.json')).write_text(json.dumps(cmd, indent=2) + '\n')
-                p = subprocess.run(cmd, cwd=root, env=e, capture_output=True, text=True, timeout=120)
+                p = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=120)
                 (a.out / (stem + '.stdout')).write_text(p.stdout)
                 (a.out / (stem + '.stderr')).write_text(p.stderr)
                 row = dict(case=source.stem, backend=backend, mode=mode, status=p.returncode,

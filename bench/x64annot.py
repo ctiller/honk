@@ -2,7 +2,7 @@
 """x64annot.py <exe> <annot> [<hist> <ops>] [--min N] [--func NAME]: honk-x64's
 code with why each instruction is there.
 
-<annot> is what `HONKC_X64_ANNOT=<annot> honkc run --backend x64` wrote
+<annot> is what `honkc run --backend x64 --x64-annot=<annot>` wrote
 (be/x64/annot.honk): per function, the offsets from its entry at which an
 MInst, an allocator edit, a prologue, an edge block or a stub starts. Each
 instruction of <exe>'s disassembly gets the note it falls under. With an

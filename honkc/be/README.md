@@ -53,12 +53,12 @@ consumes each arm's extent at the original advancement point after cleanup;
 iterator head rereads, length tests and moved-storage repair remain intact.
 
 The semantic stage currently leaves the tree intact and passes explicit
-validated plans to lowering. `HONKC_METADATA_REUSE=0` disables collection for
-comparison; `HONKC_STRIDE_REUSE=0` disables only stride plans. Internal
-[metadata](../opt/testdata/metadata_reuse/README.txt) and
-[stride](../opt/testdata/stride_reuse/README.txt) tests check enabled/disabled
-outcomes and deliberately corrupted validation evidence.
-`HONKC_OPT_STATS=1` reports validated groups and arm plans; machine-code
+validated plans to lowering. Internal
+[metadata](../opt/testdata/metadata_reuse/README.md) and
+[stride](../opt/testdata/stride_reuse/README.txt) tests check the plans' outcomes
+and deliberately corrupted validation evidence; the validators run in every
+`--backend ir`/`x64` lowering, and a failure fails the run.
+`--opt-stats` reports validated groups and arm plans; machine-code
 inspection and measurements are needed to establish the actual benefit.
 
 ### Optimization levels and `--trust` (tools §7.1, targets §5.3)
@@ -127,7 +127,7 @@ canonical: `honk0 run honkfmt/main.honk -- <file>`).
   (`interp_facts.honk`): value ranges and known bits, the instruction
   flags, and memory effects (a read-only or read-none call's stores).
   Willreturn, nounwind, noalias and no-write are not asserted, so
-  `HONKC_FACT_CHECK` does not test them: a noalias fact rests on its
+  the interpreter's fact assertions do not test them: a noalias fact rests on its
   producer's argument alone (`be/lower`'s on the data-stack tops, in
   `facts.honk`: memory only the runtime reaches).
   Loads are not speculative and have no effect but their result: a
@@ -166,7 +166,7 @@ canonical: `honk0 run honkfmt/main.honk -- <file>`).
   `vsfwd.honk` independently checks addresses, intervening writes, and
   preserved instruction order against a snapshot), and `licm` (moved
   instructions pure and fact-free); `vector` (last, for
-  x86-64 alone: Config.vector, `HONKC_VECTOR=0` turns it off) gives a
+  x86-64 alone: Config.vector, always on) gives a
   counted loop of lanewise int work on loads, stores and sums a 16-byte
   vector loop behind a run-time guard, the loop finishing what is left
   (`vvec.honk`: the guard's conditions and the vector body lane by lane
@@ -177,10 +177,9 @@ canonical: `honk0 run honkfmt/main.honk -- <file>`).
   the facts and passes: `-O0` no fact and every check kept (the front
   end's closed checks too), `-O1` `proven` facts, `-O2` facts of any
   tier; `--trust=verified` only proved and validated passes. Debugging
-  knobs: `HONKC_FACT_CHECK=1` (no be/opt; the interpreter asserts
-  trusted facts) or `=after` (be/opt, then the interpreter asserts every
-  trusted fact, the passes' own included), `HONKC_OPT_STATS=1` (what the
-  passes did), `HONKC_OPT_DUMP=1`, `HONKC_OPT_VERIFY_EACH=1` (be/ir's
+  knobs: on `--backend ir` the interpreter always asserts every
+  trusted fact after be/opt (the passes' own included), `--opt-stats` (what the
+  passes did), `--opt-dump`, `--opt-verify-each` (be/ir's
   verifier after each step; always on in `be/opt/test.honk`) (driver:
   `stage_ir_opt.honk`). The pipeline is data (`be/opt/pipeline.honk`:
   steps, `repeat(n, slots) { ... }` and `when(pass) { ... }` items, one
@@ -247,14 +246,14 @@ compiler's `run`); every check states its oracle.
 | `be/ir/test.honk` | hand-worked `; run:` lines (facts asserted under `; check-facts:`), text round-trips |
 | `be/opt/test.honk` | hand-worked `.opt` goldens; `; run:` lines on the interpreter before and after (`; check-facts`: with every trusted fact asserted); `; break:` cases, each pass broken on purpose and its validator required to notice |
 | `be/opt/sfwd_test.honk` | store forwarding vs interpreter outcomes, float bit patterns, traps, and forged witnesses; [fixture command](testdata/opt/sfwd_component/README.txt) |
-| `HONKC_FACT_CHECK=after` over the suite (`--backend ir`) | the interpreter asserting every trusted fact after be/opt |
+| `honkc test --backend ir` over the suite | the interpreter asserting every trusted fact after be/opt |
 | `be/x64/test.honk` | GNU objdump, hand-derived bytes, linked runs |
 | `be/x64/isel_test.honk` | IR interpreter vs native runs (cc-linked) |
 | `be/a64/test.honk` | Arm ARM fields, `llvm-mc-20` |
 | `be/a64/test_isel.honk` | IR interpreter vs the A64 simulator (`be/a64/sim*.honk`, decoding the words independently of the encoder); ld.lld + llvm-objdump-20 |
 | `honkc test --backend a64` | acceptance suite on the A64 simulator; runtime calls are `HLT #k` stubs served by `be/a64/simhost*.honk` |
-| `be/spv/test.honk` | IR interpreter vs the module run on a Vulkan device (`HONKC_SPVRUN`); naga's SPIR-V reader and validator (`HONKC_NAGA`) |
-| `honkc test --backend spv` | acceptance suite on a Vulkan device (`HONKC_SPVRUN` names a runner, `VK_ICD_FILENAMES` the driver: lavapipe here); unsupported cases ranked by reason |
+| `be/spv/test.honk` | IR interpreter vs the module run on a Vulkan device (program arguments `--spv-runner=<runner>`, `--honkc=<honkc>`); naga's SPIR-V reader and validator (`--naga=<naga>`) |
+| `honkc test --backend spv` | acceptance suite on a Vulkan device (`--spv-runner=<runner>` names a runner, `VK_ICD_FILENAMES` the driver: lavapipe here); unsupported cases ranked by reason |
 | `be/ra/test.honk` | regalloc2-style checker, register-machine execution |
 | `be/obj/test.honk` | cc link and run, readelf/objdump goldens, ld.lld |
 

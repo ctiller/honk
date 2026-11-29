@@ -20,7 +20,8 @@ accepts.
   same arguments.
 * Tests: `honk0 run honkc/kernel/test.honk` (or `honkc run`), from the
   repository root: the fixtures in `testdata/`, and Lean's whole `Init` when
-  `HONKC_KERNEL_INIT` names an export of it.
+  the first program argument names an export of it
+  (`honkc run honkc/kernel/test.honk -- <init export>`).
 
 ## Two pipelines over one artifact
 

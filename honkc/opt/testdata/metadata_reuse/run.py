@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Semantic metadata source outcomes, disable control, and validator witnesses."""
+"""Semantic metadata source outcomes and validator witnesses."""
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import shutil
@@ -35,7 +34,6 @@ def main():
     ap.add_argument('--repo-root', type=Path, default=here.parents[3])
     ap.add_argument('--backends', nargs='+', choices=['c', 'ir', 'x64', 'a64'],
                     default=['ir', 'x64', 'a64'])
-    ap.add_argument('--mode', choices=['enabled', 'disabled', 'both'], default='both')
     ap.add_argument('--suite', choices=['sources', 'validator', 'all'], default='all')
     ap.add_argument('--case', action='append', help='fixture stem; repeat to select cases')
     ap.add_argument('--timeout', type=float, default=120)
@@ -60,23 +58,17 @@ def main():
     selected = {n: e for n, e in matrix.items() if not args.case or n in args.case}
     if args.suite != 'sources' and not (root / 'honkc/opt/metadata_adversarial.honk').is_file():
         ap.error('validator suite requires the real metadata_adversarial compiler module')
-    env_base = {k: v for k, v in os.environ.items() if not k.startswith('HONKC_')}
-    env_base['HONK_STDLIB'] = str(root / 'stdlib')
     rows = []
 
-    def execute(name, expected, backend, mode, validator=None):
-        env = dict(env_base)
-        env['HONKC_OPT_STATS'] = '1'
-        if mode == 'disabled':
-            env['HONKC_METADATA_REUSE'] = '0'
-        if validator:
-            env['HONKC_METADATA_VALIDATION'] = validator
+    def execute(name, expected, backend, validator=None):
+        mode = 'enabled'
         source = here / 'fixtures' / (name + '.honk')
-        command = [str(compiler), 'run', '--backend', backend, str(source)]
+        command = [str(compiler), 'run', '--stdlib', str(root / 'stdlib'), '--opt-stats',
+                   '--backend', backend, str(source)]
         row = dict(case=name, backend=backend, mode=mode, validator=validator,
                    command=command, source_sha256=digest(source))
         try:
-            p = subprocess.run(command, cwd=root, env=env, stdin=subprocess.DEVNULL,
+            p = subprocess.run(command, cwd=root, stdin=subprocess.DEVNULL,
                                capture_output=True, text=True, errors='replace', timeout=args.timeout)
             groups = [int(n) for n in re.findall(
                 r'^semantic metadata: (\d+) validated groups$', p.stderr, re.MULTILINE)]
@@ -90,11 +82,18 @@ def main():
             if backend != 'c':
                 coverage = len(groups) == 1
                 if coverage:
-                    goal = 'zero' if mode == 'disabled' else expected['groups']
+                    goal = expected['groups']
                     coverage = groups[0] == 0 if goal == 'zero' else (
                         groups[0] > 0 if goal == 'positive' else True)
-            marker = not validator or 'metadata validation: PASS\n' in p.stderr
-            marker = marker and 'metadata validation: FAIL' not in p.stderr
+            # The validators run in every native lowering; a failure fails the run.
+            marker = True
+            if validator in ('mutate', 'fields', 'cross'):
+                part = {'mutate': 'plans', 'fields': 'fields', 'cross': 'cross'}[validator]
+                marker = marker and bool(re.search(
+                    r'^metadata validation: .*\b' + part + r' PASS\b', p.stderr, re.MULTILINE))
+                marker = marker and bool(groups) and groups[0] > 0
+            elif validator == 'empty':
+                marker = marker and groups == [0]
             ok = bool(outcomes and coverage and marker)
             known = expected.get('known_baseline_mismatch', {})
             known_mismatch = (not outcomes and backend == known.get('backend')
@@ -114,18 +113,13 @@ def main():
             print(row.get('stderr', row.get('error', '')), flush=True)
 
     if args.suite != 'validator':
-        modes = ['enabled', 'disabled'] if args.mode == 'both' else [args.mode]
         for name, expected in sorted(selected.items()):
             for backend in dict.fromkeys(args.backends):
-                for mode in modes:
-                    # C is an optional reference backend and has no consumer.
-                    if backend == 'c' and mode == 'disabled' and args.mode == 'both':
-                        continue
-                    execute(name, expected, backend, mode)
+                execute(name, expected, backend)
     if args.suite != 'sources':
         for name, expected in sorted(selected.items()):
             if expected.get('validator'):
-                execute(name, expected, 'ir', 'enabled', expected['validator'])
+                execute(name, expected, 'ir', expected['validator'])
     if not rows:
         ap.error('selected suite has no cases')
     failed = sum(not r['ok'] for r in rows)

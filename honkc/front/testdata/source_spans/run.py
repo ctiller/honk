@@ -9,7 +9,6 @@ p.add_argument('--out', type=Path, required=True)
 a=p.parse_args();repo=a.repo.resolve();compiler=a.honkc.resolve();out=a.out.resolve()
 out.mkdir(parents=True,exist_ok=False)
 env={k:v for k,v in os.environ.items() if not k.startswith('HONKC_')}
-env['HONK_STDLIB']=str(repo/'stdlib')
 rows=[]
 def run(name,text,token,message):
  source=out/(name+'.honk');source.write_text(text)
@@ -18,7 +17,7 @@ def run(name,text,token,message):
   matches=[(i+1,line.index(token)+1) for i,line in enumerate(text.splitlines()) if token in line]
   assert len(matches)==1,(name,matches)
   expected=matches[0]
- command=[str(compiler),'check',str(source)]
+ command=[str(compiler),'check','--stdlib',str(repo/'stdlib'),str(source)]
  result=subprocess.run(command,cwd=repo,env=env,capture_output=True,text=True,timeout=60)
  (out/(name+'.stdout')).write_text(result.stdout);(out/(name+'.stderr')).write_text(result.stderr)
  loc=re.search(r':(\d+):(\d+): (?:error: )?'+re.escape(message),result.stderr) if token else None

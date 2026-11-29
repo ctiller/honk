@@ -75,13 +75,12 @@ def main():
     if fixture_names != set(matrix):
         ap.error('expectations must cover every probe exactly once')
     env_base = {k: v for k, v in os.environ.items() if not k.startswith('HONKC_')}
-    env_base['HONK_STDLIB'] = str(root / 'stdlib')
     rows = []
     for case, by_backend in matrix.items():
         source = HERE / 'probes' / (case + '.honk')
         for backend in args.backends:
             expected = by_backend[backend]
-            command = [str(compiler), 'run', '--backend', backend, str(source)]
+            command = [str(compiler), 'run', '--stdlib', str(root / 'stdlib'), '--backend', backend, str(source)]
             row = dict(case=case, backend=backend, command=command,
                        source_sha256=sha256(source), compiler_sha256=sha256(compiler),
                        expected=expected)

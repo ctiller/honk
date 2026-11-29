@@ -5,7 +5,7 @@ Requires an already-built semantic candidate compiler. Matching output alone is
 insufficient: positive cases MUST expose the checked relational predicate in
 pre-optimization IR, which also proves the mandatory forgery audit executed.
 """
-import argparse, json, os, re, subprocess
+import argparse, json, re, subprocess
 from pathlib import Path
 
 ap = argparse.ArgumentParser(description=__doc__)
@@ -37,15 +37,13 @@ pattern = re.compile(
 a.out.mkdir(parents=True, exist_ok=False)
 rows = []
 for name, (stdout, coverage) in cases.items():
-    for mode in ('proven', 'none', 'fact-before', 'fact-after'):
-        env = {k: v for k, v in os.environ.items() if not k.startswith('HONKC_')}
-        env['HONK_STDLIB'] = str(a.repo_root.resolve() / 'stdlib')
-        env['HONKC_IR_DUMP'] = '1'
-        if mode == 'fact-before': env['HONKC_FACT_CHECK'] = '1'
-        if mode == 'fact-after': env['HONKC_FACT_CHECK'] = 'after'
-        command = [str(a.honkc.resolve()), 'run', '--backend', 'ir', '-O0' if mode == 'none' else '-O1',
+    # The interpreter always asserts facts after be/opt, so the old
+    # fact-after mode is the proven mode and fact-before is the none mode.
+    for mode in ('proven', 'none'):
+        command = [str(a.honkc.resolve()), 'run', '--stdlib', str(a.repo_root.resolve() / 'stdlib'),
+                   '--ir-dump', '--backend', 'ir', '-O0' if mode == 'none' else '-O1',
                    str(here / (name + '.honk'))]
-        p = subprocess.run(command, cwd=a.repo_root, env=env, capture_output=True,
+        p = subprocess.run(command, cwd=a.repo_root, capture_output=True,
                            text=True, timeout=120)
         count = len(pattern.findall(p.stderr))
         covered = (count > 0 if coverage == 'positive' else True) if mode != 'none' and coverage != 'zero' else count == 0
@@ -54,7 +52,7 @@ for name, (stdout, coverage) in cases.items():
                    expected=stdout, witnesses=count, coverage=coverage, ok=ok, command=command)
         if mode == 'none' and a.baseline_honkc:
             baseline_command = [str(a.baseline_honkc.resolve()), *command[1:]]
-            baseline = subprocess.run(baseline_command, cwd=a.repo_root, env=env,
+            baseline = subprocess.run(baseline_command, cwd=a.repo_root,
                                       capture_output=True, text=True, timeout=120)
             unchanged = (baseline.returncode == p.returncode and baseline.stdout == p.stdout
                          and baseline.stderr == p.stderr)

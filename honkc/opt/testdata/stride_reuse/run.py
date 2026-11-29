@@ -3,7 +3,6 @@
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import shutil
@@ -21,8 +20,7 @@ def main():
     ap.add_argument('--repo-root', type=Path, default=here.parents[3])
     ap.add_argument('--backends', nargs='+', choices=['c', 'ir', 'x64', 'a64'],
                     default=['c', 'ir', 'x64', 'a64'])
-    ap.add_argument('--mode', choices=['enabled', 'disabled', 'both'], default='both')
-    ap.add_argument('--validation', action='store_true', help='require actual validator corruption checks')
+    ap.add_argument('--validation', action='store_true', help='require the validator counts')
     ap.add_argument('--case', action='append', help='fixture stem; repeat to select cases')
     ap.add_argument('--timeout', type=float, default=180)
     ap.add_argument('--out', type=Path, help='optional JSON results file')
@@ -47,29 +45,21 @@ def main():
     if args.case and not set(args.case) <= set(cases):
         ap.error('unknown --case')
     cases = {n: e for n, e in cases.items() if not args.case or n in args.case}
-    modes = ['enabled', 'disabled'] if args.mode == 'both' else [args.mode]
-    base_env = {k: v for k, v in os.environ.items() if not k.startswith('HONKC_')}
-    base_env['HONK_STDLIB'] = str(root / 'stdlib')
+    mode = 'enabled'
     rows = []
     for name, oracle in sorted(cases.items()):
         source = here / 'fixtures' / (name + '.honk')
         for backend in dict.fromkeys(args.backends):
-            for mode in modes:
+            if True:
                 native = backend != 'c'
-                wanted = oracle['stride_arms'] if mode == 'enabled' else 0
-                env = dict(base_env)
-                env['HONKC_OPT_STATS'] = '1'
-                if mode == 'disabled':
-                    env['HONKC_STRIDE_REUSE'] = '0'
-                validation_mode = 'positive' if wanted else 'empty'
-                if args.validation and native:
-                    env['HONKC_STRIDE_VALIDATION'] = validation_mode
-                command = [str(compiler), 'run', '--backend', backend, str(source)]
+                wanted = oracle['stride_arms']
+                command = [str(compiler), 'run', '--stdlib', str(root / 'stdlib'), '--opt-stats',
+                           '--backend', backend, str(source)]
                 row = dict(case=name, backend=backend, mode=mode, command=command,
                            source_sha256=sha256(source), expected_stdout=oracle['stdout'],
                            expected_arms=wanted if native else None)
                 try:
-                    result = subprocess.run(command, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                    result = subprocess.run(command, cwd=root, stdin=subprocess.DEVNULL,
                                             capture_output=True, text=True, errors='replace',
                                             timeout=args.timeout)
                     arms = [int(n) for n in re.findall(
@@ -83,14 +73,13 @@ def main():
                     validator_ok = True
                     counts = []
                     if args.validation and native:
-                        marker = 'stride validation: PASS ' + validation_mode
-                        validator_ok = (marker in result.stderr.splitlines()
-                                        and 'stride validation: FAIL' not in result.stderr)
-                        counts = re.findall(r'^stride validation: (\d+) checks, (\d+) failures$',
+                        validator_ok = True
+                        counts = re.findall(r'^stride validation: (\d+) checks, (\d+) failures, (\d+) uncovered$',
                                             result.stderr, re.MULTILINE)
                         if wanted:
                             validator_ok = (validator_ok and len(counts) == 1
-                                            and int(counts[0][0]) > 0 and int(counts[0][1]) == 0)
+                                            and int(counts[0][0]) > 0 and int(counts[0][1]) == 0
+                                            and int(counts[0][2]) == 0)
                     row.update(ok=bool(outcome_ok and coverage_ok and validator_ok),
                                status=result.returncode, stdout=result.stdout, stderr=result.stderr,
                                actual_arms=arms, actual_metadata=metadata, validator_counts=counts,

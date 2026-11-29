@@ -262,7 +262,7 @@ same Out. Step 4 drops `edge` lines and may drop the vreg (Q5).
 ### 4.3 Worked example: lru's probe loop
 
 honkc inlines all of lru into `%s1_run__i0__with4` (about 1700 IR lines); its
-innermost loop is `find`'s probe. IR from `HONKC_OPT_DUMP=1 honkc run
+innermost loop is `find`'s probe. IR from `honkc run --opt-dump
 --backend x64 bench/honk/lru.honk` with a honkc built at 8e7203964, iconsts
 written as immediates:
 

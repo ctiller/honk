@@ -37,14 +37,13 @@ def main():
     if not matrix or set(matrix) != actual_files or len(matrix) != manifest['cases']:
         parser.error('matrix must select every fixture exactly once and must not be empty')
     env = os.environ.copy()
-    env['HONK_STDLIB'] = str(root / 'stdlib')
     rows = []
     for name, case in sorted(matrix.items()):
         expected = case['expected']
         if expected not in ('accept', 'reject') or (expected == 'reject' and not case.get('diagnostic')):
             parser.error('invalid expectation or missing rejection diagnostic: ' + name)
         try:
-            result = subprocess.run([compiler, 'check', str(here / 'fixtures' / name)],
+            result = subprocess.run([compiler, 'check', '--stdlib', str(root / 'stdlib'), str(here / 'fixtures' / name)],
                                     cwd=root, env=env, stdin=subprocess.DEVNULL,
                                     capture_output=True, text=True, timeout=args.timeout)
             text = result.stdout + result.stderr

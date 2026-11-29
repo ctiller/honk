@@ -4,7 +4,7 @@ still runs as before.
 
 Each case marks a line `// closed` (every overflow or `as` check on the line
 is closed by bce or the proof pass) or `// kept` (at least one stays), read
-from `HONKC_CHECKS=1 honkc check`'s report. The case then runs with
+from `honkc check --checks`'s report. The case then runs with
 `honkc run` (and `--backend x64` with --x64): its exit status is the
 `// exit: N` line's (0 if none) and its output the `// out: ` lines'.
 
@@ -29,13 +29,12 @@ def main():
     here = Path(__file__).resolve().parent
     repo = here.parents[3]
     env = {k: v for k, v in os.environ.items() if not k.startswith("HONKC_")}
-    env.setdefault("HONK_STDLIB", str(repo / "stdlib"))
     cases = [Path(c).resolve() for c in args.cases] or sorted(here.glob("*.honk"))
     bad = 0
     for case in cases:
         text = case.read_text().split("\n")
-        r = subprocess.run([str(args.honkc.resolve()), "check", str(case)], cwd=repo,
-                           env=dict(env, HONKC_CHECKS="1"), capture_output=True,
+        r = subprocess.run([str(args.honkc.resolve()), "check", "--checks", "--stdlib", str(repo / "stdlib"), str(case)], cwd=repo,
+                           env=env, capture_output=True,
                            text=True, timeout=args.timeout)
         errs = []
         if r.returncode != 0:
@@ -65,7 +64,7 @@ def main():
             if src.startswith("// out: "):
                 want_out.append(src[len("// out: "):])
         for backend in (["ir", "x64"] if args.x64 else ["c"]):
-            cmd = [str(args.honkc.resolve()), "run"] + ([] if backend == "c" else ["--backend", backend]) + [str(case)]
+            cmd = [str(args.honkc.resolve()), "run", "--stdlib", str(repo / "stdlib")] + ([] if backend == "c" else ["--backend", backend]) + [str(case)]
             r = subprocess.run(cmd, cwd=repo, env=env, capture_output=True, text=True,
                                timeout=args.timeout)
             if r.returncode != want_exit:

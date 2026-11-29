@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Exercise wrapping conversions against an integer oracle and inspect native IR."""
-import argparse, hashlib, json, math, os, random, re, shutil, struct, subprocess
+import argparse, hashlib, json, math, random, re, struct, subprocess
 from pathlib import Path
 ap=argparse.ArgumentParser(description=__doc__)
 ap.add_argument('--compiler',type=Path,required=True)
@@ -37,17 +37,15 @@ for w,vals in values.items():
  code+=f'    for v in xs{w} '+ '{ print(f"'+' '.join('{v as! '+k+'}' for k in kinds)+'"); }\n'
 code+='}\n'
 (out/'wrap.honk').write_text(code);(out/'expected.stdout').write_text(expected)
-env={k:v for k,v in os.environ.items() if not k.startswith('HONKC_') and k!='HONK_STDLIB'}
-env.update(HONKC_X64_KEEP='1',HONKC_IR_DUMP='1',HONKC_OPT_DUMP='1',TMPDIR=str(out))
-cmd=[str(a.compiler.resolve()),'run','--backend','x64','-O1',str(out/'wrap.honk')]
+cmd=[str(a.compiler.resolve()),'build','--stdlib',str(a.source.resolve()/'stdlib'),'--ir-dump','--opt-dump','--backend','x64','-O1','-o',str(out/'program'),str(out/'wrap.honk')]
 (out/'input.json').write_text(json.dumps(dict(command=cmd,source=str(a.source.resolve()),compiler_sha256=sha(a.compiler),runner_sha256=sha(__file__),case_sha256=sha(out/'wrap.honk')),indent=2)+'\n')
-p=subprocess.run(cmd,cwd=a.source,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=500)
-(out/'actual.stdout').write_bytes(p.stdout);(out/'build.log').write_bytes(p.stderr)
+p=subprocess.run(cmd,cwd=a.source,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=500)
+(out/'build.log').write_bytes(p.stderr)
 assert p.returncode==0,(p.returncode,str(out/'build.log'))
-assert p.stdout.decode()==expected,'semantic mismatch'
-kept=re.findall(rb'^x64: kept (.+)$',p.stderr,re.M);assert len(kept)==1
-binary=Path(os.fsdecode(kept[0]))/'prog';assert binary.resolve().is_relative_to(out)
-shutil.copy2(binary,out/'program')
+r=subprocess.run([str(out/'program')],cwd=a.source,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=500)
+(out/'actual.stdout').write_bytes(r.stdout)
+assert r.returncode==0,(r.returncode,r.stderr)
+assert r.stdout.decode()==expected,'semantic mismatch'
 with (out/'program.asm').open('w') as f:subprocess.run(['objdump','-d','-Mintel',out/'program'],stdout=f,check=True)
 functions=re.findall(r'^function %s0_main[^\n]*\n[\s\S]*?^}\n',p.stderr.decode(),re.M);assert len(functions)==2,len(functions)
 for phase,txt in zip(['before','after'],functions): (out/(phase+'.clif')).write_text(txt)

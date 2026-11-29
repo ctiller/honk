@@ -28,7 +28,6 @@ print('results:', a.out, flush=True)
 here = Path(__file__).resolve().parent
 rows = []
 env = {k: v for k, v in os.environ.items() if not k.startswith('HONKC_')}
-env['HONK_STDLIB'] = str(a.root / 'stdlib')
 # Root file identity must survive JSON escaping, not just be valid JSON syntax.
 escaped = a.out / 'quoted"back\\slash.honk'
 escaped.write_bytes((here / 'fixtures/standalone.honk').read_bytes())
@@ -111,7 +110,7 @@ def decoded(value):
 for name, source in cases.items():
     repeats = []
     for repeat in range(2):
-        command = [str(a.compiler), 'opt-obligations', '--json', str(source)]
+        command = [str(a.compiler), 'opt-obligations', '--stdlib', str(a.root / 'stdlib'), '--json', str(source)]
         timed_out = False
         try:
             result = subprocess.run(command, cwd=a.root, env=env, capture_output=True,

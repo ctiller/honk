@@ -28,11 +28,10 @@ def main():
     if args.out:
         output.mkdir(parents=True, exist_ok=False)
     env = {k: v for k, v in os.environ.items() if not k.startswith("HONKC_")}
-    env["HONK_STDLIB"] = str(repo / "stdlib")
     rows = []
     for filename, oracle in expected.items():
         source = here / filename
-        command = [str(compiler), "run" if oracle.get("run") else "check", str(source)]
+        command = [str(compiler), "run" if oracle.get("run") else "check", "--stdlib", str(repo / "stdlib"), str(source)]
         try:
             result = subprocess.run(command, cwd=repo, env=env, capture_output=True,
                                     text=True, timeout=args.timeout)

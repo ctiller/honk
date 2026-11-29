@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Source outcomes, disable control, exact IR use and corrupted-plan checks."""
+"""Source outcomes, exact IR use and global-scalar validation counts."""
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -57,24 +56,17 @@ def main():
     matrix = json.loads((here / 'expectations.json').read_text())
     assert set(matrix) == {p.stem for p in (here / 'fixtures').glob('*.honk')}
     rows = []
-    env = {k: v for k, v in os.environ.items() if not k.startswith('HONKC_') and k != 'HONK_STDLIB'}
-    env['HONK_STDLIB'] = str(root / 'stdlib')
     for name, oracle in matrix.items():
         for backend in a.backends:
-            modes = ['enabled'] if backend == 'c' or a.expect == 'before' else ['enabled', 'disabled']
-            for mode in modes:
-                e = env.copy()
-                if backend != 'c':
-                    e.update(HONKC_OPT_STATS='1', HONKC_IR_DUMP='1', HONKC_OPT_DUMP='1')
-                    if mode == 'disabled':
-                        e['HONKC_GLOBAL_SCALARS'] = '0'
-                    elif a.expect == 'candidate':
-                        e['HONKC_GLOBAL_SCALAR_VALIDATION'] = '1'
+            for mode in ['enabled']:
                 source = here / 'fixtures' / (name + '.honk')
-                cmd = [str(a.compiler), 'run'] + ([] if backend == 'c' else ['--backend', backend]) + [str(source)]
+                cmd = [str(a.compiler), 'run', '--stdlib', str(root / 'stdlib')]
+                if backend != 'c':
+                    cmd += ['--opt-stats', '--ir-dump', '--opt-dump', '--backend', backend]
+                cmd.append(str(source))
                 stem = name + '-' + backend + '-' + mode
                 (a.out / (stem + '.command.json')).write_text(json.dumps(cmd, indent=2) + '\n')
-                p = subprocess.run(cmd, cwd=root, env=e, capture_output=True, text=True, timeout=120)
+                p = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=120)
                 (a.out / (stem + '.stdout')).write_text(p.stdout)
                 (a.out / (stem + '.stderr')).write_text(p.stderr)
                 row = dict(case=name, backend=backend, mode=mode, returncode=p.returncode, stdout=p.stdout,

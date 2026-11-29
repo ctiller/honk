@@ -6,12 +6,12 @@ Run with an already-built compiler, from the repository root:
 python3 honkc/opt/testdata/metadata_reuse/run.py --honkc build/honkc
 ```
 
-The default runs all 12 source fixtures with IR, x64, and A64, with metadata reuse enabled and disabled, then six adversarial-validator runs through the actual typed-Core pipeline. Runs are serial; the script does not build a compiler. The repository root defaults to the installed script location. For an external copy, pass `--repo-root /path/to/checkout`. Optional `--out results.json` records executable/source hashes, exact commands, outputs, actual trap kinds, and group counts.
+The default runs all 12 source fixtures with IR, x64, and A64, then six adversarial-validator runs through the actual typed-Core pipeline. Runs are serial; the script does not build a compiler. The repository root defaults to the installed script location. For an external copy, pass `--repo-root /path/to/checkout`. Optional `--out results.json` records executable/source hashes, exact commands, outputs, actual trap kinds, and group counts.
 
 Useful smaller runs:
 
 ```sh
-python3 honkc/opt/testdata/metadata_reuse/run.py --honkc build/honkc --suite sources --backends ir --mode both
+python3 honkc/opt/testdata/metadata_reuse/run.py --honkc build/honkc --suite sources --backends ir
 python3 honkc/opt/testdata/metadata_reuse/run.py --honkc build/honkc --suite validator
 python3 honkc/opt/testdata/metadata_reuse/run.py --honkc build/honkc --case prefix_widths --backends ir
 ```
@@ -26,9 +26,9 @@ Trap matching inspects only a line beginning `honk runtime error:` and classifie
 
 ## Coverage controls and actual validator
 
-All native source runs enable `HONKC_OPT_STATS=1`. Positive prefix/field/type, trap-order, empty-index and inline-binder fixtures must report at least one validated group; call/write/branch/reference-field/index-call exclusions must report zero. No fixture requires an exact positive group count. Disabled runs set `HONKC_METADATA_REUSE=0`, require zero groups, and retain exactly the same source output/trap oracles. Group counts are coverage checks, not proof of semantic correctness or performance benefit. Other inherited HONKC_* controls are removed before running.
+All native source runs pass `--opt-stats`. Positive prefix/field/type, trap-order, empty-index and inline-binder fixtures must report at least one validated group; call/write/branch/reference-field/index-call exclusions must report zero. No fixture requires an exact positive group count. Group counts are coverage checks, not proof of semantic correctness or performance benefit.
 
-The validator suite sets `HONKC_METADATA_VALIDATION` on actual IR runs:
+The validators run in every native lowering (a failure fails the run); the validator suite reads their `--opt-stats` lines on actual IR runs:
 
 | Fixture | Mode | Required behavior |
 | --- | --- | --- |
@@ -39,6 +39,6 @@ The validator suite sets `HONKC_METADATA_VALIDATION` on actual IR runs:
 | write_mutation | empty | zero plans; direct write still executes |
 | branch_empty | empty | zero plans; branch avoids empty indexing |
 
-Each validator run also requires its source runtime oracle, group expectation, and exact `metadata validation: PASS` marker with no FAIL marker. Positive modes cannot pass on zero plans. The harness is the compiler's `honkc/opt/metadata_adversarial.honk`, invoked by its real semantic stage; no duplicated producer/checker or synthetic equivalent consumer is embedded in this runner. The current adversarial harness mutates Plan records, including valid foreign IDs. It does not claim reversible Core-AST topology mutation coverage.
+Each validator run also requires its source runtime oracle, group expectation, and `metadata validation: plans PASS, fields ..., cross ...` line (`mutate` requires `plans PASS`, `fields` and `cross` runs require that part to pass; `empty` runs require `semantic metadata: 0 validated groups`). Positive modes cannot pass on zero plans. The harness is the compiler's `honkc/opt/metadata_adversarial.honk`, invoked by its real semantic stage; no duplicated producer/checker or synthetic equivalent consumer is embedded in this runner. The current adversarial harness mutates Plan records, including valid foreign IDs. It does not claim reversible Core-AST topology mutation coverage.
 
 The runner checks package hashes and requires every fixture to be listed. It fails an empty selected suite. `--timeout` bounds each invocation. Fixtures originated outside acceptance tests; no specification or global acceptance expectation is changed.

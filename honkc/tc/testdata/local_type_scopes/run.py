@@ -44,12 +44,11 @@ def main():
         output.mkdir(parents=True, exist_ok=False)
     copied = materialize_sources(here, output)
     env = {k: v for k, v in os.environ.items() if not k.startswith("HONKC_")}
-    env["HONK_STDLIB"] = str(repo / "stdlib")
     rows = []
     for filename, oracle in expected.items():
         source = here / filename
         compile_source = copied / (filename[:-3] if filename.endswith(".honk.in") else filename)
-        command = [str(compiler), "check", str(compile_source)]
+        command = [str(compiler), "check", "--stdlib", str(repo / "stdlib"), str(compile_source)]
         try:
             result = subprocess.run(command, cwd=repo, env=env, capture_output=True,
                                     text=True, timeout=args.timeout)

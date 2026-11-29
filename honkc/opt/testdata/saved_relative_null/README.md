@@ -19,10 +19,11 @@ independent recursive branches with sum phis, and optional local rebinding
 through present/null/other-null field values. The source shape is motivated by
 bintrees/tree; these are correctness probes, not timing benchmarks.
 
-IR runs each case in proven, none, fact-before and fact-after modes (12 runs).
-The documented fact-before mode disables optimization, so it requires one
-unoptimized dump and checks behavior/facts without claiming consumption. The
-proven/after recursive cases require actual minted events, successful map
+IR runs each case in proven (-O1) and none (-O0) modes (6 runs). The
+interpreter always asserts facts after be/opt, so the former fact-after mode is
+the proven mode; the former fact-before mode (no be/opt) was dropped as -O0 is
+the none mode. The
+proven recursive cases require actual minted events, successful map
 transport and consumption, absent decoded-pointer truth guards, and decoded
 pointers retained as recursive arguments. Their before/after comparison is
 self-contained: the same compiler's IR after be/opt at -O0, which keeps every

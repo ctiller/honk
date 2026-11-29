@@ -4,3 +4,36 @@
 * [Reference semantics](../docs/design/05-reference-semantics.md), [rewrites and `lower`](../docs/design/05.3-compiled-code-and-lower.md)
 * [Proofs and the Lean kernel](../docs/design/04-proofs-and-lean-kernel.md)
 * [Proof obligations through Lean and `honki`](proof/lean/README.md)
+
+## Inputs and hidden options
+
+honkc reads no environment variable (`honkc/gate/noenv.py`). The standard
+library is `--stdlib <dir>` (default `stdlib`), the C compiler `--cc <cc>`
+(default: the first of `cc`, `gcc`, `clang` that starts, spawned by name),
+the temp directory `/tmp`, and caches live in a directory of the command's
+own that it removes when it ends.
+
+Options for debugging honkc, left out of the usage (cli_args.honk's
+`debug_name`; each `--<name>` or `--<name>=<value>`, read by
+`suite::debug_opt`):
+
+| Option | Prints or does |
+|---|---|
+| `--opt-stats` | what be/opt and the semantic plans (and their validators) did, on stderr |
+| `--opt-dump`, `--ir-dump` | the be/ir module after be/opt, after lowering |
+| `--ir-tree` | the live specs as be/lower sees them |
+| `--opt-verify-each` | be/ir's verifier after each be/opt step |
+| `--zero-trace` | be/opt's ZeroEq events |
+| `--ir-nocatch` | lowers once without catching a failed check, so it reports where |
+| `--checks` | after bce, each built-in check that stays (stage_checks.honk) |
+| `--time`, `--mem` | phase times; peak and current resident size per phase |
+| `--x64-annot=<file>` | be/x64's per-instruction annotations (bench/x64annot.py) |
+| `--evidence-xcheck[=2]` | fix-evidence's cross-check against be/lower's checks |
+| `--only=<text>`, `--list-unsupported` | `test --backend ir`: only paths containing text; each unsupported case's reason |
+| `--spv-runner=<runner>`, `--spv-fuel=<n>`, `--spv-seconds=<n>`, `--spv-keep` | `--backend spv`: the Vulkan runner, a case bound, a time bound, keep the module |
+
+The validators of the semantic plans (aggregate packs, global scalars,
+metadata, stride, pool origin) and the non-null store audit run on every
+`--backend ir`/`x64` lowering; one that fails makes the run fail. On the
+interpreter every fact of a trusted tier is asserted as the program runs.
+`build --backend x64 -o <exe>` keeps an x64 executable.

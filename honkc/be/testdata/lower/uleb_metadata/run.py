@@ -26,13 +26,12 @@ def main():
     root, compiler = args.root.resolve(), args.compiler.resolve()
     args.out.mkdir(exist_ok=False, parents=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith("HONKC_")}
-    env["HONK_STDLIB"] = str(root / "stdlib")
     rows = []
     for name, oracle in EXPECTED.items():
         source = root / "honkc/be/testdata/lower" / (name + ".honk")
         for backend in args.backends:
             result = subprocess.run(
-                [str(compiler), "run", "--backend", backend, str(source)],
+                [str(compiler), "run", "--stdlib", str(root / "stdlib"), "--backend", backend, str(source)],
                 cwd=root, env=env, capture_output=True, text=True, timeout=90)
             ok = result.returncode == 0 and result.stdout == oracle
             rows.append({"case": name, "backend": backend, "ok": ok,

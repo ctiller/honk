@@ -11,17 +11,15 @@ if [ "${1:-}" = --one ]; then
   H=$2; O=$3; p=$4
   n=$(basename $p .honk)
   for cfg in none proven all admit-all; do
-    env=(HONKC_X64_KEEP=1 HONKC_OPT_STATS=1)
     case $cfg in
       none) extra=(-O0);;
       proven) extra=(-O1);;
       all) extra=(-O2);;
       admit-all) extra=(-O2 --admit);;
     esac
-    env "${env[@]}" timeout 900 $H run --backend x64 "${extra[@]}" $p </dev/null > $O/$n.$cfg.out 2> $O/$n.$cfg.err
-    d=$(grep -a "^x64: kept" $O/$n.$cfg.err | awk '{print $3}')
-    if [ -z "$d" ] || [ ! -x "$d/prog" ]; then echo "$n $cfg FAILED $(grep -a -m2 . $O/$n.$cfg.err | tr '\n' ' ' | head -c 300)"; continue; fi
-    cp $d/prog $O/$n.$cfg.exe; rm -rf $d
+    rm -f $O/$n.$cfg.exe
+    timeout 900 $H build --opt-stats --backend x64 "${extra[@]}" $p -o $O/$n.$cfg.exe </dev/null > $O/$n.$cfg.out 2> $O/$n.$cfg.err
+    if [ ! -x $O/$n.$cfg.exe ]; then echo "$n $cfg FAILED $(grep -a -m2 . $O/$n.$cfg.err | tr '\n' ' ' | head -c 300)"; continue; fi
   done
   for k in 1 2 3 4 5; do
     for cfg in none proven all admit-all; do

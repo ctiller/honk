@@ -26,7 +26,6 @@ def main():
     output = args.out.resolve()
     output.mkdir(parents=True, exist_ok=False)
     env = {k: v for k, v in os.environ.items() if not k.startswith('HONKC_')}
-    env['HONK_STDLIB'] = str(repo / 'stdlib')
 
     def invoke(command):
         try:
@@ -41,7 +40,7 @@ def main():
     for case in cases:
         source = here / case['file']
         parsed = invoke([str(compiler), 'parse', str(source)])
-        checked = invoke([str(compiler), 'check', str(source)])
+        checked = invoke([str(compiler), 'check', "--stdlib", str(repo / "stdlib"), str(source)])
         ok = parsed.get('status') == 0
         expected_status = 0 if case['expect_ok'] else 1
         ok = ok and checked.get('status') == expected_status
@@ -50,7 +49,7 @@ def main():
         runtime = []
         if ok and case['expect_ok'] and not args.check_only:
             for backend in ['c', 'x64']:
-                command = [str(compiler), 'run']
+                command = [str(compiler), 'run', '--stdlib', str(repo / 'stdlib')]
                 if backend != 'c':
                     command += ['--backend', backend]
                 run = invoke(command + [str(source)])

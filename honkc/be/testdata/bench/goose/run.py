@@ -117,22 +117,12 @@ def compare(args, name, size):
           args.goose_root, directory / "goose.build.log")
     build([args.cc, "-O2", "-DGS_STACK_RESERVE=2147483648ull", gc,
            "-o", gexe, "-pthread", "-lm", "-ldl"], directory, directory / "cc.build.log")
-    env = {k: v for k, v in os.environ.items() if not k.startswith("HONKC_")}
-    env.update(HONKC_X64_KEEP="1", HONKC_OPT_STATS="1",
-               HONK_STDLIB=str(ROOT / "stdlib"), HONK_CC=args.cc, TMPDIR=str(directory))
-    result = build([args.honkc, "run", "--backend", "x64", "-O1", hsrc], ROOT,
-                   directory / "honk.build.log", env)
-    match = re.search(rb"^x64: kept (.+)$", result.stderr, re.M)
-    if not match:
-        raise RuntimeError("honkc did not report a kept x64 executable")
-    kept = Path(os.fsdecode(match[1])).resolve()
-    if not kept.is_relative_to(directory) or not (kept / "prog").is_file():
-        raise RuntimeError(f"unexpected x64 output directory: {kept}")
-    shutil.copyfile(kept / "prog", hexe)
-    hexe.chmod(0o755)
+    build([args.honkc, "build", "--stdlib", ROOT / "stdlib", "--cc", args.cc, "--opt-stats",
+           "--backend", "x64", "-O1", "-o", hexe, hsrc], ROOT, directory / "honk.build.log")
     expected, _ = measure(gexe, directory, "goose-oracle")
-    if not expected or result.stdout != expected:
-        raise RuntimeError(f"{name}/{size}: compiler-run checksum differs from Goose")
+    honk_output, _ = measure(hexe, directory, "honk-oracle")
+    if not expected or honk_output != expected:
+        raise RuntimeError(f"{name}/{size}: compiler-built checksum differs from Goose")
     samples = {"honk": [], "goose": []}
     executables = {"honk": hexe, "goose": gexe}
     # Two warmups, then alternate which implementation runs first.
