@@ -9,6 +9,7 @@ import .clone_walk;
 import proof.proof_state;
 import proof.proof_ensures;
 import proof.proof_runtime_check;
+import proof.proof_vc;
 
 struct ContractLowering {
     fid: i64, name: i64, ns: i64,
@@ -462,7 +463,106 @@ fn ens_facts_safe(nid: i64, params: core::List) -> bool {
     return ok;
 }
 
+// A `return ... from f` name's last segment (`m::f` and `::f` name f).
+fn return_leaf(name: i64) -> i64 {
+    let t = core::text(name);
+    var k = t.len;
+    while k >= 2 && !(t[k - 1] == ':' && t[k - 2] == ':') {
+        k--;
+    }
+    return if k >= 2 {
+        core::intern(t[k..])
+    } else {
+        name
+    };
+}
+
+// Classifies the `return ... from` nodes of a body `nid` of the function
+// `chain`'s last entry (`chain`: the lexically enclosing functions' ids,
+// outermost first; `direct`: not inside a block literal or a handler
+// member). One written directly in its own function, unqualified, is that
+// function's own return; any other may leave any function of its name
+// (`names`). `seen` lists them all.
+fn classify_returns(nid: i64, chain: core::List, direct: bool, seen: core::List&, names: core::List&) {
+    if nid < 0 {
+        return;
+    }
+    match core::Core::nodes()[nid].kind {
+        FnDecl d => {
+            classify_returns(core::Core::functions()[d.v].body, core::push(chain, d.v), true, seen, names);
+            return;
+        },
+        FunVal _ => {
+            clone::children(nid) {
+                c => classify_returns(c, chain, false, seen, names)
+            };
+            return;
+        },
+        WithExpr w => {
+            classify_returns(w.body, chain, direct, seen, names);
+            return;
+        },
+        Return r => {
+            if r.from_ != 0 {
+                seen = core::push(seen, nid);
+                let leaf = return_leaf(r.from_);
+                let own = core::at(chain, core::len(chain) - 1);
+                let plain = leaf == r.from_;
+                // Any other lands in the innermost active function of that
+                // name, which need not be one around it lexically.
+                if !(plain && direct && core::Core::functions()[own].name == leaf) && !core::contains(names, leaf) {
+                    names = core::push(names, leaf);
+                }
+            }
+        },
+        _ => {},
+    }
+    clone::children(nid) {
+        c => classify_returns(c, chain, direct, seen, names)
+    };
+}
+
+// The functions (by name) some `return ... from` may leave other than by
+// their own returns: from a nested function, block literal or helper, by a
+// qualified name, or in a handler member, a default or an initializer
+// (every node not in a body is scanned). That exit takes none of the function's returns, so its
+// `ensures` is neither checked nor proved there (proofs §4.1).
+fn foreign_return_targets() -> core::List {
+    var seen = core::empty();
+    var names = core::empty();
+    for fid in 0..core::Core::functions().len {
+        let f = core::Core::functions()[fid];
+        if !f.is_nested && f.body >= 0 {
+            classify_returns(f.body, core::one(fid), true, seen, names);
+        }
+    }
+    for nid in 0..core::Core::nodes().len {
+        match core::Core::nodes()[nid].kind {
+            Return r => {
+                if r.from_ != 0 && !core::contains(seen, nid) && !core::contains(seen, clone::origin_of(nid)) {
+                    let leaf = return_leaf(r.from_);
+                    if !core::contains(names, leaf) {
+                        names = core::push(names, leaf);
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return names;
+}
+
+fn has_ensures_contract(sf: core::SFunction) -> bool {
+    for i in 0..core::len(sf.contracts) {
+        if core::Core::contracts()[core::at(sf.contracts, i)].kind == core::ContractKind.Ensures {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn lower_runtime_contracts(fields: core::List) {
+    let foreign = foreign_return_targets();
     for fid in 0..core::Core::functions().len {
         let sf = core::Core::functions()[fid];
         if sf.body < 0 || sf.is_spec || sf.is_proof || sf.is_property || sf.is_demand || sf.is_by_only {
@@ -523,6 +623,14 @@ fn lower_runtime_contracts(fields: core::List) {
         }
         // Each `ensures` holds of a call's result (bce), checked at every
         // return or resting on its evidence (proof_ensures validate_ens_facts).
+        if has_ensures_contract(sf) && core::contains(foreign, sf.name) {
+            // By name: a same-named function elsewhere is rejected too.
+            facts = core::empty();
+            if !pr::Pr::st().admit && !pr::Pr::st().witness {
+                pr::report_proof_err(sf.line, sf.end,
+                    "failed to prove ensures: a `return ... from` this function outside its body exits it unchecked");
+            }
+        }
         if !pr::Pr::st().witness && ens_facts_safe(sf.body, sf.params) {
             core::Core::functions()[fid].ens_facts = facts;
         }
