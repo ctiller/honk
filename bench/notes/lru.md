@@ -2,6 +2,16 @@
 
 State at ed2de2b69: 153.9 instructions per operation inside the executable
 (bench/icount.c, N = 100000, `setarch -R`); clang's whole loop is about 84.
+Since then (2026-11-29): the port's masks are `i64` (below) and be/opt
+narrow splits the slot load (below): 142.2/op. The groups below still give
+the ed2de2b69 counts unless they say otherwise; a full re-itemisation of
+the miss and evict paths (about 44.6/op) is still owed.
+
+Standard (Craig, 2026-11-29): no bounds, overflow or `as` check is a final
+"required" entry. Each hot one must be removable by a proof added to the
+port; where honkc cannot use such a proof to drop the check, that is a
+honkc gap. Goose's release build keeps its bounds checks (GS_IDX) and
+asserts; it skips only `as` and overflow checks.
 Counts below are executions per operation from `HONKC_X64_ANNOT` and
 bench/x64annot.py on `s1_run` (the inlined `run`). Each group says whether
 Honk's semantics require it, or names it a honkc gap. Each claim can be
@@ -30,29 +40,37 @@ the invalidation path (0.06), the hit path (0.62) or the miss path (0.32).
   each link written is `sub base`. (Whether Goose's generated C does the
   same arithmetic is not yet checked.)
 
-## Required by Honk's semantics, likely absent from Goose release (unverified against its C)
+## Checks a proof removes (each a port proof or a honkc gap)
 
-To falsify one of these, show the check is provable from facts honkc has,
-or that the spec lets it go.
-
-- **Bounds checks on `slots[i]`**: `cmp len, i; jae` in every probe
-  iteration (1.16) and again for `slots[at]` in `run` (1.0). `i` is masked
-  by `len - 1`, but that only bounds it if `len` is a power of two, which
-  nothing in the program states. Goose's release build has no bounds
-  checks. A `slots.len` power-of-two invariant on `find`'s parameter (a
-  port proof) would remove both.
-- **Checked `as` conversions**: `(slots.len - 1) as u64`, which tests for
-  a negative length (`cmp $0; jl`, 1.0), and `key as u64` in `home`
-  (`cmp $0; jl`, 1.0). On a miss, `key as i32` and `(key % 1000) as i32`
+- **Bounds check on the probe's `slots[i]`** (was 1.16/op): gone. `x & m`
+  lies in `0..=m` for any `m >= 0` (no power of two needed), and with
+  `m = len - 1` after a `len > 0` guard bce proves `i < len` itself
+  (bce_domain_terms.honk ranged_op_term). The port's old `u64` mask, its
+  `as u64`/`as!` casts and the call to `home` hid that from bce; the port
+  now writes the mask as `i64` and `home` out in `find`.
+- **Bounds check on `slots[at]` in `run`** (1.0/op): `find`'s result is
+  its masked `i`, so `ensures 0 <= result && result < slots.len` holds.
+  honkc gaps: an `ensures` of a function that is not `verified` is checked
+  at every return whatever its trailing `by` says (front/
+  runtime_contracts.honk lower_runtime_contracts), so `by { sorry(..); }`
+  does not even drop that check, and nothing turns a callee's `ensures`
+  into a fact at the call. An `assert at < slots.len by { sorry(..); }`
+  after the call does drop the check (tried); proof automation cannot yet
+  prove `k & mask >= 0` (review's m4.honk), a prover gap for the real
+  proof.
+- **Checked `as` conversions**: the mask's `as u64` is gone with the
+  `i64` mask (the `len > 0` guard replaces its test). `key as u64` in
+  the hash (`cmp $0; jl`, 1.0) remains. On a miss, `key as i32` and `(key % 1000) as i32`
   are two range checks each (`BrChain`, about 4 × 0.32). Goose's release
   build skips `as` checks. Facts at the call (`key >= 0`, because it is
   `(a*a)/KEYS` with `a >= 0`) would remove the `home` check.
 - **Overflow checks**: `f.val += 1` (`add; jo`, 0.62) and `count++` on a
-  miss (0.32) are checked i32/i64 adds. Goose release wraps.
+  miss (0.32) are checked i32/i64 adds. Goose release wraps. See the
+  review's gaps below for the proofs that would remove them.
 - **The `assert p != null` / `q != null` in `unlink` and `link_front`**:
   `cmp $0; je` × 2 on the hit path (×0.62). They are `runtime_check()`s
-  the port asks for; whether Goose's release build keeps its asserts is
-  not yet checked.
+  the port asks for, as Goose's asserts are (its release build keeps
+  them). A list invariant (sentinels: no link is null) would prove them.
 
 ## honkc gaps (no semantic reason)
 
@@ -76,20 +94,47 @@ or that the spec lets it go.
     not yet checked against its disassembly.
 - **The loop counter** (`v58`): reloaded on both paths into the latch,
   incremented and stored (3/op).
-- **The 8-byte `Slot` load split into halves**: `mov 8(...)`, `mov`,
-  `shr 32`, `mov r32,r32`, then `movslq` (4 + 0.81 per probe iteration).
-  Two 4-byte loads at the same point (`movl 4(p)`, `movslq (p)`) are 2.
-  This is a be/opt rewrite still to be made (load narrowing).
-- **`mov %edi,%edi` after `shr $32`** (1.16): a zero extension of a value
-  whose top half is already zero. A known-bits fold of
-  `uextend(ireduce(ushr x, 32))` to `ushr x, 32` removes it (it goes away
-  anyway with the narrowing above).
+- **The 8-byte `Slot` load split into halves**: done. be/opt narrow makes
+  the two `ireduce`s two 4-byte loads at the 8-byte load's place, and x64
+  takes `[base + index*8]` as each one's operand and folds the extensions
+  in: `movl 4(b,i,8)` and `movl (b,i,8)` then `movslq` (0.81) remain.
+  The `movslq` could be a `movslq (b,i,8)` if the low half's load sat in
+  its use's block, which needs the load placed after the first half's
+  branch (a sinking of loads be/opt does not do).
 - **The `jmp` closing the probe loop** (1.16): the probe loop's bounds
   check sits at the bottom with an unconditional jump back. A rotated
   layout (test at the bottom branching to the top) saves one per
   iteration.
 - **Spill stores** (4.05/op): the RNG state (1.0) and the counters on
   their own paths (about 3). These go with the reloads above.
+
+## Gaps the falsification review found (2026-11-29), not yet fixed
+
+Largest first. Each is a honkc gap unless it says otherwise.
+
+- **The probe's exit is not threaded** (about 7.9/op): `slots[at].node`
+  in `run` loads and checks again the slot the probe's last iteration
+  loaded and tested. The slots header is loaded before the loop (`v328`,
+  `v329`) and again in the inlined `find` (`v444`, `v445`); be/opt does
+  not see them equal (loads are CSE'd only within a block), and the probe's
+  last load does not reach the exit's use. clang-20 threads it.
+- **Pool-relative offset arithmetic** (about 4.3 + 1.86/op):
+  `isub(iadd(base, off), base)` is not folded to `off`; three
+  `lea disp(%rbx)` before loads are not folded into the loads' operands.
+- **A compare against 0 of a value known non-negative** (`cmp $0; jl`,
+  1.0): honkc already uses the unsigned magic for it but keeps the test.
+  `(key % 1000) as i32` is in range from the `srem` alone and its sign
+  fix-up is dead once `key >= 0`; `key as i32` follows from
+  `a` in `0..KEYS` (about 2.57 of BrChain plus 1 of fix-up).
+- **Read-modify-write increments**: `f.val += 1` is 6 instructions where
+  a checked `addl $1, 4(%rbx); jo` is 2; the counters reload, add and
+  spill where clang uses `incq mem`.
+- **`xs_mod` and the square**: 14 instructions to clang's 10 (`a < 25000`
+  allows a 32-bit magic; the `movabs` is made twice). `op % 16`: 6 to 3
+  (a `test` after `and`). The xorshift has 3 extra copies, not 4.
+- **Overflow checks**: `count++` can be discharged by a loop invariant
+  (bce reads invariants; untested here); `f.val += 1` needs a forall
+  invariant over the nodes, which honkc does not use today (a gap).
 
 ## Not yet accounted
 
