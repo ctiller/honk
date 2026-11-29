@@ -7,9 +7,16 @@
 // against 0 so (`if b`, a short-circuit's merged value): the merge block
 // is then a lone brif on its parameter, which thread sends its
 // predecessors past, so each branches on its own comparison and
-// selection fuses it (no setcc, test and branch). brnz_check derives each
-// rewritten brif again from the snapshot: its old condition followed
-// through the same chain gives the new one and the edge order.
+// selection fuses it (no setcc, test and branch). A brif in a block B
+// whose one predecessor edge is from a brif on c, testing (through such
+// a chain) the value c's own chain tests, knows that value there (0 on
+// the edge taken when it is 0, else nonzero): it becomes a jump to the
+// target it takes (be/lower's `a && b && c` tests the first merge's bool
+// again on its false edge; with that test gone, thread can pass the
+// merge). brnz_check derives each rewritten brif again from the
+// snapshot: its old condition followed through the same chain gives the
+// new one and the edge order, and a jump the edge its one predecessor's
+// test decides.
 namespace beopt;
 import demand.be_ir;
 import demand.be_opt;
@@ -60,8 +67,88 @@ fn zero_chain(c: i64) -> i64, bool / { ir::Ir } {
     return v, swap;
 }
 
+// For each block of f (local): how many edges reach it, and the brif
+// (instruction) and edge index of the last one that does (-1 when that
+// is no brif's).
+fn brnz_preds(f: i64, np: i64[>..]&, pt: i64[>..]&, pe: i64[>..]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    np.resize(fr.nblocks, 0);
+    pt.resize(fr.nblocks, -1);
+    pe.resize(fr.nblocks, -1);
+    for k in 0..fr.layout.n {
+        let t = ir::Ir::blocks()[ir::at(fr.layout, k)].last;
+        if t < 0 {
+            continue;
+        }
+        let x = ir::Ir::insts()[t];
+        for e in 0..x.calls.n {
+            let d = ir::Ir::calls()[x.calls.first + e].dest - fr.bbase;
+            np[d] += 1;
+            pt[d] = if x.op == ir::Op.Brif && x.calls.n == 2 {
+                t
+            } else {
+                -1
+            };
+            pe[d] = e;
+        }
+    }
+}
+
+// The edge brif t (condition d) in block b takes, when b's one
+// predecessor edge is edge e of brif p (condition c) and d's chain tests
+// the value c's chain does; else -1.
+fn known_edge(c: i64, e: i64, d: i64) -> i64 / { ir::Ir } {
+    let rc, cs = zero_chain(c);
+    let rd, ds = zero_chain(d);
+    if rc != rd {
+        return -1;
+    }
+    // rc is nonzero exactly on the edge p takes on a nonzero c (edge 0)
+    // unless c's chain swaps.
+    let nz = (e == 0) != cs;
+    return if nz != ds {
+        0
+    } else {
+        1
+    };
+}
+
 fn brnz_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
     let fr = ir::Ir::funcs()[f];
+    var np: i64[>..] = [];
+    var pt: i64[>..] = [];
+    var pe: i64[>..] = [];
+    brnz_preds(f, np, pt, pe);
+    // Decided first, all from the brifs as they were.
+    var jt: i64[>..] = [];
+    var jk: i64[>..] = [];
+    for k in 1..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        let t = ir::Ir::blocks()[b].last;
+        let lb = b - fr.bbase;
+        if t < 0 || ir::Ir::insts()[t].op != ir::Op.Brif || np[lb] != 1 || pt[lb] < 0 || pt[lb] == t {
+            continue;
+        }
+        let take = known_edge(ir::at(ir::Ir::insts()[pt[lb]].args, 0), pe[lb], ir::at(ir::Ir::insts()[t].args, 0));
+        if take >= 0 {
+            jt.push(t);
+            jk.push(take);
+        }
+    }
+    for j in 0..jt.len {
+        let t = jt[j];
+        let x = ir::Ir::insts()[t];
+        // (A test of the validator, Config.break_pass, takes the other edge.)
+        let take = if cfg.break_pass == PASS_BRNZ {
+            1 - jk[j]
+        } else {
+            jk[j]
+        };
+        ir::Ir::insts()[t].op = ir::Op.Jump;
+        ir::Ir::insts()[t].args = ir::Run { first: x.args.first, n: 0 };
+        ir::Ir::insts()[t].calls = ir::Run { first: x.calls.first + take, n: 1 };
+        st.brnz += 1;
+    }
     for k in 0..fr.layout.n {
         let t = ir::Ir::blocks()[ir::at(fr.layout, k)].last;
         if t < 0 || ir::Ir::insts()[t].op != ir::Op.Brif {
@@ -115,6 +202,55 @@ fn brnz_ok(f: i64, s: Snap&, q: i64) -> bool / { ir::Ir } {
     return true;
 }
 
+// Whether old brif q, ending block p, is now the jump its one
+// predecessor edge decides (known_edge, from the snapshot's edges).
+fn jump_ok(f: i64, s: Snap&, p: i64, q: i64) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let x = ir::Ir::insts()[s.insts[q]];
+    if p == 0 || x.op != ir::Op.Jump || x.calls.n != 1 || s.cstart[q + 1] - s.cstart[q] != 2 {
+        return false;
+    }
+    let b = s.blocks[p];
+    var n = 0;
+    var pq = -1;
+    var pe = -1;
+    for r in 0..s.blocks.len {
+        let lq = s.bstart[r + 1] - 1;
+        if lq < s.bstart[r] {
+            continue;
+        }
+        for c in s.cstart[lq]..s.cstart[lq + 1] {
+            if s.cdest[c] == b {
+                n += 1;
+                pq = lq;
+                pe = c - s.cstart[lq];
+            }
+        }
+    }
+    if n != 1 || pq == q || s.recs[pq].op != ir::Op.Brif || s.cstart[pq + 1] - s.cstart[pq] != 2 {
+        return false;
+    }
+    let take = known_edge(s.ops[s.ostart[pq]] + fr.vbase, pe, s.ops[s.ostart[q]] + fr.vbase);
+    if take < 0 {
+        return false;
+    }
+    let bc = ir::Ir::calls()[x.calls.first];
+    let sc = s.cstart[q] + take;
+    if bc.dest != s.cdest[sc] || bc.args.n != s.cn[sc] {
+        return false;
+    }
+    var o = s.ostart[q] + 1;
+    if take == 1 {
+        o += s.cn[s.cstart[q]];
+    }
+    for j in 0..bc.args.n {
+        if ir::at(bc.args, j) - fr.vbase != s.ops[o + j] {
+            return false;
+        }
+    }
+    return true;
+}
+
 // The validator (per compilation): every old instruction in its place
 // with its operands, but brifs, each the one brnz_ok derives. Returns
 // how many checks fail.
@@ -134,7 +270,7 @@ fn brnz_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
             }
             let old = s.recs[q];
             let same = x.op == old.op && x.imm == old.imm && x.ref == old.ref && ops_now(f, s, q, now) && same_ops(s, q, now) && same_dests(s, q);
-            if !same && !(old.op == ir::Op.Brif && x.next < 0 && brnz_ok(f, s, q)) {
+            if !same && !(old.op == ir::Op.Brif && x.next < 0 && (brnz_ok(f, s, q) || jump_ok(f, s, p, q))) {
                 bad += 1;
             }
             q += 1;
