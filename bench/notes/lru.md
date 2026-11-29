@@ -1,13 +1,39 @@
 # lru: where honk-x64's instructions go
 
-State at ed2de2b69: 153.9 instructions per operation inside the executable
-(bench/icount.c, N = 100000, `setarch -R`); clang's whole loop is about 84.
-Since then (2026-11-29): the port's masks are `i64` (below) and be/opt
-narrow splits the slot load (below): 142.2/op; `find`'s proved `ensures`
-drops `run`'s `slots[at]` check, and is itself no longer checked at run
-time (only `runtime_check()` evidence checks, proofs §4.1): 138.2/op. The
-groups below still give the ed2de2b69 counts unless they say otherwise; a
-full re-itemisation of the miss and evict paths (about 44.6/op) is still owed.
+State at github main after this change: 119.0 instructions per operation
+inside the executable (bench/icount.c, N = 100000, `setarch -R`); clang's
+whole loop is about 84. History: 153.9 at ed2de2b69; 142.2 with the port's
+`i64` masks and be/opt narrow; 138.2 with `find`'s proved `ensures`
+(no `slots[at]` check); then, from the falsification review's gaps: a loop
+view's slice passed to `find` (no header reload), simplify's
+`(p + q) - p`, fold's bounds from how a value is made, and the x64 folds
+(flags after `and`, a 4-byte load's own register as its zero-extension,
+`p + c` in every memory operand): 119.0. The table below itemises it; the
+sections after it say which items Honk requires and which are gaps.
+
+## Per operation, by path (116.8 of 119.0 annotated)
+
+| instr/op | where |
+|---:|---|
+| 28.2 | register allocator: moves, reloads, spill stores |
+| 16.6 | `find` in `run`: guard, hash, probe (1.16 iterations), the jump into the probe loop |
+| 13.3 | no source line (line 197): magic sequences of `xs_mod`, `/ KEYS`, `% 1000`; the slot's two words packed for its store |
+| 9.0 | xorshift step and the key's square |
+| 7.8 | `unlink` (hit 0.62, evict 0.16) |
+| 6.6 | `link_front` (hit 0.62, miss 0.32) |
+| 5.6 | hit path: checked `f.val += 1`, `hits++` |
+| 5.2 | miss path: `misses++`, `count == CAP`, `as i32`, the slot's store, `count++` |
+| 4.9 | `alloc` (freelist pop or push) |
+| 4.0 | `slots[at].node`: the probe exit's reload and null test |
+| 3.1 | `map_remove` (invalidation 0.06, evict 0.16) |
+| 2.4 | evict's own lines: `tail.prev`, `find`, `free.push`, the refind |
+| 2.2 | the final walk (once, over CAP nodes) |
+| 2.0 | `op % 16` and its branch |
+| 2.0 | the loop counter (line 13) |
+| 1.7 | setup: `resize`, sentinels |
+| 2.2 | other: `KEYS` operand 1.0, `count == CAP` 0.6, `home` 0.5, invalidation 0.1 |
+
+The rest (2.2) runs outside `run` (start-up, printing).
 
 Standard (Craig, 2026-11-29): no bounds, overflow or `as` check is a final
 "required" entry. Each hot one must be removable by a proof added to the
@@ -25,6 +51,9 @@ Per operation, the loop runs: the RNG step and key (1.0), `find` with
 the invalidation path (0.06), the hit path (0.62) or the miss path (0.32).
 
 ## Required by Honk's semantics (and by the computation itself)
+
+(Counts in this section and the next two are ed2de2b69's unless they
+say otherwise; the table above is current.)
 
 - **xorshift64 step** (`xs_next`): 3 shifts and 3 xors, plus the 3 copies
   x86's two-operand forms need because `v` stays live across each shift
@@ -112,35 +141,43 @@ the invalidation path (0.06), the hit path (0.62) or the miss path (0.32).
 - **Spill stores** (4.05/op): the RNG state (1.0) and the counters on
   their own paths (about 3). These go with the reloads above.
 
-## Gaps the falsification review found (2026-11-29), not yet fixed
+## Gaps the falsification review found (2026-11-29)
 
-Largest first. Each is a honkc gap unless it says otherwise.
+Done:
+- **The slots header loaded twice**: `find`'s slice argument now comes
+  from `run`'s loop view of `slots` (be/lower, 65a8da91a), so the probe
+  and `slots[at]` use one data pointer and length. -7.1.
+- **`isub(iadd(base, off), base)`** is `off` (simplify, 0bbb01e2c) and
+  the i32 written back is the loaded one; the extensions of 4-byte loads
+  are their registers (x64). The three `lea disp(%rbx)` fold into each
+  load's and store's operand, in any block (x64 const_form).
+- **Compares against 0 of values known non-negative** and the key's
+  `as i32` checks, the `% 1000` sign fix-up: fold's bounds from how a
+  value is made (shape.honk, b68967dc8). The upper `key as i32` test
+  (0.32) remains: the key's bound needs the square's operand, which fold
+  sees only as a block parameter at its last run before the magic.
+- **`op % 16`**: the `test` after `and` goes (x64 reuses ZF).
+- **amode_at**: a constant plus an offset past 32 bits no longer folds
+  into a missing index register (b74f82340, isel case amode_far).
 
-- **The probe's exit is not threaded** (about 7.9/op): `slots[at].node`
-  in `run` loads and checks again the slot the probe's last iteration
-  loaded and tested. The slots header is loaded before the loop (`v328`,
-  `v329`) and again in the inlined `find` (`v444`, `v445`); be/opt does
-  not see them equal (loads are CSE'd only within a block), and the probe's
-  last load does not reach the exit's use. clang-20 threads it.
-- **Pool-relative offset arithmetic** (about 4.3 + 1.86/op):
-  `isub(iadd(base, off), base)` is not folded to `off`; three
-  `lea disp(%rbx)` before loads are not folded into the loads' operands.
-- **A compare against 0 of a value known non-negative** (`cmp $0; jl`,
-  1.0): honkc already uses the unsigned magic for it but keeps the test.
-  `(key % 1000) as i32` is in range from the `srem` alone and its sign
-  fix-up is dead once `key >= 0`; `key as i32` follows from
-  `a` in `0..KEYS` (about 2.57 of BrChain plus 1 of fix-up).
-- **Read-modify-write increments**: `f.val += 1` is 6 instructions where
-  a checked `addl $1, 4(%rbx); jo` is 2; the counters reload, add and
-  spill where clang uses `incq mem`.
-- **`xs_mod` and the square**: 14 instructions to clang's 10 (`a < 25000`
-  allows a 32-bit magic; the `movabs` is made twice). `op % 16`: 6 to 3
-  (a `test` after `and`). The xorshift has 3 extra copies, not 4.
-- **Overflow checks**: `count++` can be discharged by a loop invariant
-  (bce reads invariants; untested here); `f.val += 1` needs a forall
-  invariant over the nodes, which honkc does not use today (a gap).
+Open, largest first:
+- **The probe's exit is not threaded** (4.0 + 1.9): `slots[at].node` loads
+  the slot the probe tested again, and `f0`'s null test is a `sete`
+  tested after `op % 16`. Needs forwarding the probe's load of the slot
+  through its two exits (null slot, key found) and then threading the
+  known null test into the hit and miss paths; with `find` no longer
+  guarding `len > 0` both exits leave the probe block directly. clang-20
+  threads it.
+- **Register allocation** (28.2): the RNG state and counters spilled
+  across each operation, copies around two-operand instructions.
+- **Read-modify-write increments**: `f.val += 1` loads, adds, `jo`s and
+  stores in two blocks; a checked `addl $1, 4(%rbx); jo` would change
+  the memory before the trap path reads the old value, so it needs that
+  path to read the new one. The counters are spilled values (an RA
+  matter).
+- **`xs_mod` and the square**: `a < 25000` allows a 32-bit magic; the
+  64-bit magic constant is made twice (two iconsts). The xorshift has 3
+  copies more than needed.
+- **Overflow checks**: `count++` can be discharged by a loop invariant;
+  `f.val += 1` needs a forall invariant over the nodes.
 
-## Not yet accounted
-
-Smaller groups under 0.3/op each (the eviction path's `find` and
-`map_remove`, `alloc`'s freelist `pop`) are not itemised.
