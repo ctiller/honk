@@ -118,9 +118,9 @@ def compare(args, name, size):
     build([args.cc, "-O2", "-DGS_STACK_RESERVE=2147483648ull", gc,
            "-o", gexe, "-pthread", "-lm", "-ldl"], directory, directory / "cc.build.log")
     env = {k: v for k, v in os.environ.items() if not k.startswith("HONKC_")}
-    env.update(HONKC_X64_KEEP="1", HONKC_OPT_TRUST="proven", HONKC_OPT_STATS="1",
+    env.update(HONKC_X64_KEEP="1", HONKC_OPT_STATS="1",
                HONK_STDLIB=str(ROOT / "stdlib"), HONK_CC=args.cc, TMPDIR=str(directory))
-    result = build([args.honkc, "run", "--backend", "x64", hsrc], ROOT,
+    result = build([args.honkc, "run", "--backend", "x64", "-O1", hsrc], ROOT,
                    directory / "honk.build.log", env)
     match = re.search(rb"^x64: kept (.+)$", result.stderr, re.M)
     if not match:

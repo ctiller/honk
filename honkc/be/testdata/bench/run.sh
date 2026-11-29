@@ -1,6 +1,7 @@
 #!/bin/bash
 # The backend benchmarks: honkc's C path against --backend x64 under each
-# HONKC_OPT_TRUST level (and --admit with all, the "speed of light").
+# optimization level: none -O0, proven -O1, all -O2 (and admit, --admit
+# with -O2, the "speed of light").
 #   honkc/be/testdata/bench/run.sh [-n RUNS] [-c CONFIGS] [-r] <honkc> <out dir> [programs...]
 # Programs default to this directory's *.honk and the ports' benchmarks in
 # PORTS below. Per program it builds one executable per configuration
@@ -72,9 +73,14 @@ build() {
     $CAP 10G timeout 1200 $H build $p -o $exe </dev/null > $O/$n.$cfg.build 2>&1
     return
   fi
-  local trust=$cfg extra=()
-  if [ $cfg = admit ]; then trust=all; extra=(--admit); fi
-  HONKC_X64_KEEP=1 HONKC_OPT_TRUST=$trust $CAP 10G timeout 1200 $H run --backend x64 "${extra[@]}" $p </dev/null > $O/$n.$cfg.first 2> $O/$n.$cfg.build
+  local extra=()
+  case $cfg in
+    none) extra=(-O0);;
+    proven) extra=(-O1);;
+    all) extra=(-O2);;
+    admit) extra=(-O2 --admit);;
+  esac
+  HONKC_X64_KEEP=1 $CAP 10G timeout 1200 $H run --backend x64 "${extra[@]}" $p </dev/null > $O/$n.$cfg.first 2> $O/$n.$cfg.build
   local d=$(grep -a "^x64: kept" $O/$n.$cfg.build | awk '{print $3}')
   if [ -n "$d" ] && [ -x "$d/prog" ]; then
     cp $d/prog $exe

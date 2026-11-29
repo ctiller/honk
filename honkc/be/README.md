@@ -137,11 +137,12 @@ canonical: `honk0 run honkfmt/main.honk -- <file>`).
   (`vvec.honk`: the guard's conditions and the vector body lane by lane
   derived again from the scalar loop; be/a64 selects no vector types, so
   its tests skip a module with them). Each validator has
-  a test that breaks its pass on purpose (`Config.break_pass`). Hidden
-  knobs until spec text exists
-  (`docs/findings/optimization-levels-evidence.md`): `HONKC_OPT_TRUST=
-  none|proven|all` (default proven), `HONKC_OPT_PASSES=verified|all`,
-  `HONKC_OPT=0`, `HONKC_FACT_CHECK=1` (no be/opt; the interpreter asserts
+  a test that breaks its pass on purpose (`Config.break_pass`). The
+  optimization level and `--trust` (tools §7.1, targets §5.3) choose
+  the facts and passes: `-O0` no fact and every check kept (the front
+  end's closed checks too), `-O1` `proven` facts, `-O2` facts of any
+  tier; `--trust=verified` only proved and validated passes. Debugging
+  knobs: `HONKC_FACT_CHECK=1` (no be/opt; the interpreter asserts
   trusted facts) or `=after` (be/opt, then the interpreter asserts every
   trusted fact, the passes' own included), `HONKC_OPT_STATS=1` (what the
   passes did), `HONKC_OPT_DUMP=1`, `HONKC_OPT_VERIFY_EACH=1` (be/ir's

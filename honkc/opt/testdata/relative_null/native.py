@@ -32,8 +32,8 @@ for name,(expected,coverage) in cases.items():
   label=name+'-'+mode;tmp=a.out/label;tmp.mkdir()
   env={k:v for k,v in os.environ.items() if not k.startswith('HONKC_')}
   env.update(HONK_STDLIB=str(a.repo_root.resolve()/'stdlib'),HONKC_IR_DUMP='1',HONKC_OPT_DUMP='1',
-             HONKC_X64_KEEP='1',HONKC_OPT_TRUST=mode,TMPDIR=str(tmp.resolve()))
-  cmd=[str(a.honkc.resolve()),'run','--backend','x64',str(here/(name+'.honk'))]
+             HONKC_X64_KEEP='1',TMPDIR=str(tmp.resolve()))
+  cmd=[str(a.honkc.resolve()),'run','--backend','x64','-O1' if mode=='proven' else '-O0',str(here/(name+'.honk'))]
   p=subprocess.run(cmd,cwd=a.repo_root,env=env,capture_output=True,text=True,timeout=120)
   (tmp/'stderr.log').write_text(p.stderr);(tmp/'stdout.log').write_text(p.stdout)
   row=dict(case=name,mode=mode,status=p.returncode,stdout=p.stdout,expected=expected,command=cmd)

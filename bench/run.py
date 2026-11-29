@@ -15,9 +15,9 @@ not is marked BAD and left out of every comparison.
   Rust    rustc -O -C codegen-units=1, when Goose's bench/rust exists;
   Honk    bench/honk/<file>.honk through honkc: `honkc build` (the C
           path) as honk-c; `honkc run --backend x64` with HONKC_X64_KEEP
-          (its kept executable) as honk-x64 (HONKC_OPT_TRUST's default,
-          proven), honk-x64-all (HONKC_OPT_TRUST=all) and honk-x64-admit
-          (all, and --admit).
+          (its kept executable) at -O1 (proven facts) as honk-x64, at -O2
+          (facts of any evidence) as honk-x64-all, and at -O2 with --admit
+          as honk-x64-admit.
 
 Builds run in parallel, each under build/cap.sh; the timed runs run one at a
 time, each in its own memory-capped systemd scope in honk.slice (as
@@ -59,9 +59,9 @@ C_LINK = ["-pthread", "-lm", "-ldl"]
 
 HONK_CFGS = {
     "honk-c": dict(kind="c"),
-    "honk-x64": dict(kind="x64", trust=None, admit=False),
-    "honk-x64-all": dict(kind="x64", trust="all", admit=False),
-    "honk-x64-admit": dict(kind="x64", trust="all", admit=True),
+    "honk-x64": dict(kind="x64", level="-O1", admit=False),
+    "honk-x64-all": dict(kind="x64", level="-O2", admit=False),
+    "honk-x64-admit": dict(kind="x64", level="-O2", admit=True),
 }
 
 
@@ -267,10 +267,7 @@ class Harness:
             ok = run_log([self.honkc, "build", src, "-o", exe], log, cap="10G")
             return (exe, None) if ok else (None, "honkc build failed")
         env = dict(os.environ, HONKC_X64_KEEP="1")
-        env.pop("HONKC_OPT_TRUST", None)
-        if c["trust"]:
-            env["HONKC_OPT_TRUST"] = c["trust"]
-        argv = [self.honkc, "run", "--backend", "x64"] + (["--admit"] if c["admit"] else [])
+        argv = [self.honkc, "run", "--backend", "x64", c["level"]] + (["--admit"] if c["admit"] else [])
         # The build runs the program once; its exit status does not matter here
         # (honkc bounds that run's time), only the executable it keeps.
         run_log(argv + [src], log, env=env, cap="10G")
@@ -413,8 +410,8 @@ def report(state, path):
              f"{state['warmups']} discarded warm-up run(s); memory is the largest peak RSS. "
              "Each run is in its own memory-capped scope; nothing is pinned.")
     W.append("* Honk rows: `honk-c` is `honkc build` (the C path); `honk-x64` is honkc's own "
-             "x64 backend at the default HONKC_OPT_TRUST (proven); `-all` trusts every fact "
-             "tier; `-admit` is `all` with `--admit`.\n")
+             "x64 backend at -O1 (proven facts); `-all` is -O2 (facts of any evidence); "
+             "`-admit` is -O2 with `--admit`.\n")
     # Aggregate.
     honk_x64 = ["honk-x64"]
     comps = [("Goose (gcc)", "goose", ["gcc"]), ("Goose (clang)", "goose", ["clang"]),
@@ -552,7 +549,7 @@ def main():
                 exe, note = built[row]
                 slot = res.setdefault(b["name"], {}).setdefault(label, {}).setdefault(tc, {})
                 if kind == "honk" and "x64" in tc and label in timed_out:
-                    # The other trust levels run the same code shape; another
+                    # The other optimization levels run the same code shape; another
                     # --timeout each would say nothing new.
                     slot[sname] = dict(ok=False, note="skipped: another x64 row timed out")
                     print(f"  {label:<40} {tc:<15} skipped")

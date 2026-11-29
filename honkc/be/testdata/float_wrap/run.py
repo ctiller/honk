@@ -38,8 +38,8 @@ for w,vals in values.items():
 code+='}\n'
 (out/'wrap.honk').write_text(code);(out/'expected.stdout').write_text(expected)
 env={k:v for k,v in os.environ.items() if not k.startswith('HONKC_') and k!='HONK_STDLIB'}
-env.update(HONKC_X64_KEEP='1',HONKC_OPT_TRUST='proven',HONKC_IR_DUMP='1',HONKC_OPT_DUMP='1',TMPDIR=str(out))
-cmd=[str(a.compiler.resolve()),'run','--backend','x64',str(out/'wrap.honk')]
+env.update(HONKC_X64_KEEP='1',HONKC_IR_DUMP='1',HONKC_OPT_DUMP='1',TMPDIR=str(out))
+cmd=[str(a.compiler.resolve()),'run','--backend','x64','-O1',str(out/'wrap.honk')]
 (out/'input.json').write_text(json.dumps(dict(command=cmd,source=str(a.source.resolve()),compiler_sha256=sha(a.compiler),runner_sha256=sha(__file__),case_sha256=sha(out/'wrap.honk')),indent=2)+'\n')
 p=subprocess.run(cmd,cwd=a.source,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=500)
 (out/'actual.stdout').write_bytes(p.stdout);(out/'build.log').write_bytes(p.stderr)

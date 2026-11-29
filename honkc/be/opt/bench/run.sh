@@ -1,9 +1,9 @@
 #!/bin/bash
 # Times be/opt's configurations on these programs, natively (--backend x64).
 #   honkc/be/opt/bench/run.sh <honkc> <out dir> [programs...]
-# Per program, in one capped scope (build/cap.sh): compiles it with
-# HONKC_OPT_TRUST=none, proven, all, and --admit with all (every
-# obligation assumed: the "speed of light"), checks nothing but that each
+# Per program, in one capped scope (build/cap.sh): compiles it at -O0
+# (none: every check kept), -O1 (proven), -O2 (all), and --admit with -O2
+# (every obligation assumed: the "speed of light"), checks nothing but that each
 # runs, and prints each executable's best user+system CPU time of five
 # runs, the five, its output's start and be/opt's statistics.
 set -u
@@ -12,12 +12,11 @@ if [ "${1:-}" = --one ]; then
   n=$(basename $p .honk)
   for cfg in none proven all admit-all; do
     env=(HONKC_X64_KEEP=1 HONKC_OPT_STATS=1)
-    extra=()
     case $cfg in
-      none) env+=(HONKC_OPT_TRUST=none);;
-      proven) env+=(HONKC_OPT_TRUST=proven);;
-      all) env+=(HONKC_OPT_TRUST=all);;
-      admit-all) env+=(HONKC_OPT_TRUST=all); extra=(--admit);;
+      none) extra=(-O0);;
+      proven) extra=(-O1);;
+      all) extra=(-O2);;
+      admit-all) extra=(-O2 --admit);;
     esac
     env "${env[@]}" timeout 900 $H run --backend x64 "${extra[@]}" $p </dev/null > $O/$n.$cfg.out 2> $O/$n.$cfg.err
     d=$(grep -a "^x64: kept" $O/$n.$cfg.err | awk '{print $3}')

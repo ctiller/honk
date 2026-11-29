@@ -41,10 +41,10 @@ for name, (stdout, coverage) in cases.items():
         env = {k: v for k, v in os.environ.items() if not k.startswith('HONKC_')}
         env['HONK_STDLIB'] = str(a.repo_root.resolve() / 'stdlib')
         env['HONKC_IR_DUMP'] = '1'
-        env['HONKC_OPT_TRUST'] = 'none' if mode == 'none' else 'proven'
         if mode == 'fact-before': env['HONKC_FACT_CHECK'] = '1'
         if mode == 'fact-after': env['HONKC_FACT_CHECK'] = 'after'
-        command = [str(a.honkc.resolve()), 'run', '--backend', 'ir', str(here / (name + '.honk'))]
+        command = [str(a.honkc.resolve()), 'run', '--backend', 'ir', '-O0' if mode == 'none' else '-O1',
+                   str(here / (name + '.honk'))]
         p = subprocess.run(command, cwd=a.repo_root, env=env, capture_output=True,
                            text=True, timeout=120)
         count = len(pattern.findall(p.stderr))

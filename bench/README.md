@@ -40,9 +40,9 @@ Each implementation is built as follows:
 | `cpp` (g++, clang++) | `c++ -O2 -std=c++20 -DBENCH_N=n -DVARIANT=v -pthread -lm -ldl` |
 | `rust` | `rustc -O -C codegen-units=1` |
 | `honk-c` | `honkc build` (the C path; the C compiler honkc finds) |
-| `honk-x64` | `honkc run --backend x64` with `HONKC_X64_KEEP`, its executable kept; the default `HONKC_OPT_TRUST` (proven) |
-| `honk-x64-all` | the same with `HONKC_OPT_TRUST=all` |
-| `honk-x64-admit` | the same with `HONKC_OPT_TRUST=all` and `--admit` |
+| `honk-x64` | `honkc run --backend x64 -O1` (proven facts) with `HONKC_X64_KEEP`, its executable kept |
+| `honk-x64-all` | the same at `-O2` (facts of any evidence) |
+| `honk-x64-admit` | the same at `-O2` with `--admit` |
 
 Sizes are baked in as Goose's harness does: the `// BENCH_N` line of a
 Goose, Rust or Honk source is rewritten in a copy; C++ takes `-DBENCH_N`.
