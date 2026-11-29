@@ -1,0 +1,329 @@
+// Load narrowing (Validated). A full-width int load L whose every use is
+// `ireduce.t v` (bytes 0.. of t's size) or `ushr v, c` (c a multiple of
+// 8) read only by `ireduce.t`s (bytes c / 8..), and whose bytes those
+// ireduces cover together, is replaced by them: each ireduce R becomes a
+// load of its bytes from L's address, moved to L's place, and L and its
+// shifts go. The loads run where L ran and read every byte it read (so
+// trap where it would have, as combine's one load for its byte loads),
+// and each R's value is what it was: L's memory at L's point. R's new
+// place dominates its old one (L dominated R) and so its uses. No other
+// thread writes this memory: Honk threads share no mutable memory but
+// atomic globals (§11.2), which are runtime calls, not loads. Targets
+// and the interpreter are little-endian. On x64 the 4-byte halves of an
+// 8-byte word are then two `movl`s instead of a load, a shift and
+// copies. narrow_check derives each rewrite again from the snapshot.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import .util;
+import .fold;
+import .vsnap;
+import .vpass;
+import .thread;
+import .combine;
+
+let NARROW_MAX: i64 = 8;
+
+fn narrow_int(t: be::Ty) -> bool {
+    return t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
+}
+
+// Local value a as bytes of a candidate load: the load and the byte
+// offset (`ushr` by 8 * offset), else -1.
+fn bytes_of(f: i64, a: i64, cand: const i64[:], shr: const i64[:]) -> i64, i64 / { ir::Ir } {
+    if cand[a] >= 0 {
+        return cand[a], 0;
+    }
+    let u = shr[a];
+    if u < 0 {
+        return -1, 0;
+    }
+    let c, isk = const_val(ir::arg(u, 1));
+    return cand[ir::arg(u, 0) - ir::Ir::funcs()[f].vbase], c / 8;
+}
+
+// Instruction i's predecessor in its block, -1 if first.
+fn prev_of(i: i64) -> i64 / { ir::Ir } {
+    var p = -1;
+    var y = ir::Ir::blocks()[ir::Ir::insts()[i].blk].first;
+    while y != i {
+        p = y;
+        y = ir::Ir::insts()[y].next;
+    }
+    return p;
+}
+
+// Takes instruction i out of its block, its results kept.
+fn detach(i: i64) / { ir::Ir } {
+    let p = prev_of(i);
+    let b = ir::Ir::insts()[i].blk;
+    let n = ir::Ir::insts()[i].next;
+    if p < 0 {
+        ir::Ir::blocks()[b].first = n;
+    } else {
+        ir::Ir::insts()[p].next = n;
+    }
+    if ir::Ir::blocks()[b].last == i {
+        ir::Ir::blocks()[b].last = p;
+    }
+}
+
+fn narrow_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let vb = fr.vbase;
+    var uses: i64[>..<] = [];
+    use_counts(f, uses);
+    var cand: i64[>..<] = [];
+    cand.resize(fr.nvals, -1);
+    var shr: i64[>..<] = [];
+    shr.resize(fr.nvals, -1);
+    var good: i64[>..<] = [];
+    good.resize(fr.nvals, 0);
+    var cover: i64[>..<] = [];
+    cover.resize(fr.nvals, 0);
+    var any = false;
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if x.op == ir::Op.Load && x.results.n == 1 && x.args.n == 1 && narrow_int(x.ty) && x.size == be::ty_size(x.ty) {
+                cand[ir::at(x.results, 0) - vb] = i;
+                any = true;
+            }
+            i = x.next;
+        }
+    }
+    if !any {
+        return;
+    }
+    // The shifts of candidates, then the ireduces of either.
+    var rs: i64[>..<] = [];
+    for pass in 0..2 {
+        for k in 0..fr.layout.n {
+            var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+            while i >= 0 {
+                let x = ir::Ir::insts()[i];
+                if pass == 0 && x.op == ir::Op.Ushr && cand[ir::at(x.args, 0) - vb] >= 0 {
+                    let c, isk = const_val(ir::at(x.args, 1));
+                    if isk && c > 0 && c % 8 == 0 && c < ir::bits(x.ty) {
+                        shr[ir::at(x.results, 0) - vb] = i;
+                        good[ir::at(x.args, 0) - vb] += 1;
+                    }
+                } else if pass == 1 && x.op == ir::Op.Ireduce && x.facts < 0 && ir::Ir::values()[ir::at(x.results, 0)].facts < 0 {
+                    let a = ir::at(x.args, 0) - vb;
+                    let l, off = bytes_of(f, a, cand, shr);
+                    let n = be::ty_size(x.ty);
+                    if l >= 0 && off + n <= ir::Ir::insts()[l].size {
+                        good[a] += 1;
+                        let lv = ir::at(ir::Ir::insts()[l].results, 0) - vb;
+                        cover[lv] = cover[lv] | (((1 << n) - 1) << off);
+                        rs.push(i);
+                    }
+                }
+                i = x.next;
+            }
+        }
+    }
+    // A load narrows if every use of it and of its shifts is understood
+    // and its bytes are covered.
+    var ok: bool[>..<] = [];
+    ok.resize(fr.nvals, false);
+    var count: i64[>..<] = [];
+    count.resize(fr.nvals, 0);
+    for v in 0..fr.nvals {
+        if cand[v] >= 0 {
+            ok[v] = uses[v] > 0 && good[v] == uses[v] && cover[v] == (1 << ir::Ir::insts()[cand[v]].size) - 1;
+        }
+    }
+    for w in 0..fr.nvals {
+        if shr[w] >= 0 && good[w] != uses[w] {
+            ok[ir::arg(shr[w], 0) - vb] = false;
+        }
+    }
+    for r in rs {
+        let l, off = bytes_of(f, ir::arg(r, 0) - vb, cand, shr);
+        count[ir::res(l, 0) - vb] += 1;
+    }
+    for v in 0..fr.nvals {
+        if ok[v] && count[v] > NARROW_MAX {
+            ok[v] = false;
+        }
+    }
+    // (A test of the validator, Config.break_pass, loads a byte further on.)
+    let wrong = if cfg.break_pass == PASS_NARROW {
+        1
+    } else {
+        0
+    };
+    // Each R becomes its load, after L (after the ones before it).
+    var last: i64[>..<] = [];
+    last.resize(fr.nvals, -1);
+    for r in rs {
+        let l, off = bytes_of(f, ir::arg(r, 0) - vb, cand, shr);
+        let lv = ir::res(l, 0) - vb;
+        if !ok[lv] {
+            continue;
+        }
+        let y = ir::Ir::insts()[l];
+        let n = be::ty_size(ir::Ir::insts()[r].ty);
+        detach(r);
+        ir::Ir::lists()[ir::Ir::insts()[r].args.first] = ir::at(y.args, 0);
+        ir::Ir::insts()[r].op = ir::Op.Load;
+        ir::Ir::insts()[r].size = n;
+        ir::Ir::insts()[r].signed = false;
+        ir::Ir::insts()[r].imm = y.imm + off + wrong;
+        ir::Ir::insts()[r].ref = y.ref;
+        let at = if last[lv] < 0 {
+            l
+        } else {
+            last[lv]
+        };
+        ir::Ir::insts()[r].blk = y.blk;
+        ir::Ir::insts()[r].next = ir::Ir::insts()[at].next;
+        ir::Ir::insts()[at].next = r;
+        if ir::Ir::blocks()[y.blk].last == at {
+            ir::Ir::blocks()[y.blk].last = r;
+        }
+        last[lv] = r;
+        st.narrowed += 1;
+    }
+    // L and its shifts go.
+    for w in 0..fr.nvals {
+        if shr[w] >= 0 && ok[ir::arg(shr[w], 0) - vb] {
+            unlink(shr[w], prev_of(shr[w]));
+        }
+    }
+    for v in 0..fr.nvals {
+        if ok[v] {
+            unlink(cand[v], prev_of(cand[v]));
+        }
+    }
+}
+
+// Old ireduce q, now a load: the snapshot load it reads bytes of (its
+// operand that load's result, or `ushr` of it by 8m) and those bytes'
+// mask, the load reading them from that load's address; -1 if not so.
+fn narrowed_of(f: i64, s: Snap&, defk: const i64[:], q: i64) -> i64, i64 / { ir::Ir } {
+    let vb = ir::Ir::funcs()[f].vbase;
+    let x = ir::Ir::insts()[s.insts[q]];
+    let old = s.recs[q];
+    if old.op != ir::Op.Ireduce || x.op != ir::Op.Load || x.ty != old.ty || x.size != be::ty_size(old.ty) || x.signed || x.args.n != 1
+        || x.calls.n != 0 || old.facts >= 0 || x.facts >= 0 || x.results.n != 1 || ir::at(x.results, 0) - vb != s.res[s.rstart[q]]
+        || ir::Ir::values()[ir::at(x.results, 0)].facts >= 0 {
+        return -1, 0;
+    }
+    var off = 0;
+    var d = sdef(defk, s.ops[s.ostart[q]]);
+    if d >= 0 && s.recs[d].op == ir::Op.Ushr {
+        let c, isk = sconst(s, defk, s.ops[s.ostart[d] + 1]);
+        if !isk || c <= 0 || c % 8 != 0 {
+            return -1, 0;
+        }
+        off = c / 8;
+        d = sdef(defk, s.ops[s.ostart[d]]);
+    }
+    if d < 0 {
+        return -1, 0;
+    }
+    let l = s.recs[d];
+    if l.op != ir::Op.Load || !narrow_int(l.ty) || l.size != be::ty_size(l.ty) || l.args.n != 1 || off + x.size > l.size
+        || x.imm != l.imm + off || x.ref != l.ref || ir::at(x.args, 0) - vb != s.ops[s.ostart[d]] {
+        return -1, 0;
+    }
+    return d, ((1 << x.size) - 1) << off;
+}
+
+// The validator (per compilation): the old instructions in their order,
+// unchanged, but for loads gone, each replaced in its place by the
+// ireduces narrowed_of derives from it, covering its bytes; gone shifts;
+// and nothing gone still used. Returns how many checks fail.
+fn narrow_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
+    if !same_layout(f, s) {
+        return 1;
+    }
+    var bad = 0;
+    var keys: i64[>..] = [];
+    var vals: i64[>..] = [];
+    placed_now(f, keys, vals);
+    var used: bool[>..] = [];
+    used_now(f, used);
+    var defk: i64[>..<] = [];
+    snap_defs(s, defk);
+    // The narrowed ireduces: their loads, the bytes covered per load and
+    // how many per load.
+    var of: i64[>..<] = [];
+    of.resize(s.insts.len, -1);
+    var mask: i64[>..<] = [];
+    mask.resize(s.insts.len, 0);
+    var cnt: i64[>..<] = [];
+    cnt.resize(s.insts.len, 0);
+    for q in 0..s.insts.len {
+        let x = ir::Ir::insts()[s.insts[q]];
+        if hm_get(keys, vals, s.insts[q]) < 0 || x.op == s.recs[q].op {
+            continue;
+        }
+        let d, m = narrowed_of(f, s, defk, q);
+        if d < 0 {
+            bad += 1;
+            continue;
+        }
+        of[q] = d;
+        mask[d] = mask[d] | m;
+        cnt[d] += 1;
+    }
+    var now: i64[>..] = [];
+    for p in 0..s.blocks.len {
+        if !same_params(f, s, p) {
+            bad += 1;
+        }
+        var i = ir::Ir::blocks()[s.blocks[p]].first;
+        for q in s.bstart[p]..s.bstart[p + 1] {
+            if of[q] >= 0 {
+                continue;
+            }
+            let old = s.recs[q];
+            if hm_get(keys, vals, s.insts[q]) < 0 {
+                for r in s.rstart[q]..s.rstart[q + 1] {
+                    if used[s.res[r]] {
+                        bad += 1;
+                    }
+                }
+                if old.op == ir::Op.Ushr {
+                    continue;
+                }
+                if old.op != ir::Op.Load || cnt[q] == 0 || mask[q] != (1 << old.size) - 1 {
+                    bad += 1;
+                    continue;
+                }
+                // Its narrowed loads, here.
+                for j in 0..cnt[q] {
+                    let k = if i < 0 {
+                        -1
+                    } else {
+                        hm_get(s.hkeys, s.hvals, i)
+                    };
+                    if k < 0 || of[k] != q {
+                        return bad + 1;
+                    }
+                    i = ir::Ir::insts()[i].next;
+                }
+                continue;
+            }
+            if i != s.insts[q] {
+                return bad + 1;
+            }
+            let x = ir::Ir::insts()[i];
+            if !(x.op == old.op && x.ty == old.ty && x.imm == old.imm && x.ref == old.ref && x.size == old.size && x.signed == old.signed
+                && ops_now(f, s, q, now) && same_ops(s, q, now) && same_dests(s, q)) {
+                bad += 1;
+            }
+            i = x.next;
+        }
+        if i >= 0 {
+            bad += 1;
+        }
+    }
+    return bad;
+}
