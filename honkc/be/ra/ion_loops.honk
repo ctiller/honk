@@ -10,7 +10,11 @@
 // blocks, the pieces inside become one bundle in that register, and the
 // value moves in on the edges into the header and out on the exits where
 // it is still live (into a slot that already holds it: a store ion_store
-// drops).
+// drops). When no register is free over all of it, the blocks of the loop
+// where one register is free over its liveness there can take it the
+// same way, the value moving in and out on the edges between them and
+// the rest (a call on a path that seldom runs, words' push of a word in
+// its byte loop). Moves are weighed by ion_freq's block frequencies.
 namespace ion;
 
 import std;
@@ -24,6 +28,7 @@ import .ion_store;
 import .ion_process;
 import .ion_split;
 import .ion_transit;
+import .ion_freq;
 
 // Where LR lr lives before slots are given out: its register, or -2 less
 // its spill set (one slot per spill set).
@@ -64,12 +69,28 @@ root struct Case {
     bw: i64[>..] = [],
 }
 
+// The weight of a move at point x: its block's frequency, nothing when cold.
+fn freq_at(e: const Ion&, x: i64) -> i64 {
+    let b = e.i_blk[inst(x)];
+    if e.cold[b] {
+        return 0;
+    }
+    return e.freq[b] >> 10;
+}
+
+fn freq_edge(f: const ra::Func&, e: const Ion&, p: i64, t: i64) -> i64 {
+    return freq_at(e, move_place(f, e, p, t) >> 3);
+}
+
 fn promote_loops(f: const ra::Func&, e: Ion&) {
     let nl = e.lp_head.len;
     if nl == 0 {
         return;
     }
     vreg_lists(e);
+    block_freqs(e);
+    var sub: bool[>..] = [];
+    sub.resize(e.nb, false);
     var order: i64[>..] = [];
     for l in 0..nl {
         order.push(l);
@@ -90,6 +111,7 @@ fn promote_loops(f: const ra::Func&, e: Ion&) {
         }
         // The candidates, best saving first.
         var cand: i64[>..] = [];
+        var part: i64[>..] = [];
         var gain: i64[>..] = [];
         for v in 0..nv {
             if !bit(e.live_in, h * e.w, v) {
@@ -100,11 +122,19 @@ fn promote_loops(f: const ra::Func&, e: Ion&) {
                 continue;
             }
             let r = pick(e, v, c);
+            unpick(e, c);
             if r >= 0 && after_cost(c, r) < c.cost {
                 cand.push(v);
+                part.push(-1);
                 gain.push(c.cost - after_cost(c, r));
+            } else if r < 0 {
+                let p, g = best_part(f, e, in_l, l, v, c, sub);
+                if p >= 0 {
+                    cand.push(v);
+                    part.push(p);
+                    gain.push(g);
+                }
             }
-            unpick(e, c);
         }
         var idx: i64[>..] = [];
         for k in 0..cand.len {
@@ -116,13 +146,32 @@ fn promote_loops(f: const ra::Func&, e: Ion&) {
         for k in idx {
             let v = cand[k];
             var c = Case {};
-            if gather(f, e, in_l, l, v, c) {
+            if !gather(f, e, in_l, l, v, c) {
+                continue;
+            }
+            if part[k] < 0 {
                 let r = pick(e, v, c);
                 if r >= 0 && after_cost(c, r) < c.cost {
                     apply(e, in_l, v, c, r);
                 } else {
                     unpick(e, c);
                 }
+                continue;
+            }
+            lift(e, c);
+            region(e, in_l, l, c, part[k], sub);
+            unpick(e, c);
+            var c2 = Case {};
+            if gather(f, e, sub, l, v, c2) {
+                let r = pick(e, v, c2);
+                if r >= 0 && after_cost(c2, r) < c2.cost {
+                    apply(e, sub, v, c2, r);
+                } else {
+                    unpick(e, c2);
+                }
+            }
+            for q in e.lp_beg[l]..e.lp_beg[l + 1] {
+                sub[e.lp_blk[q]] = false;
             }
         }
         for k in e.lp_beg[l]..e.lp_beg[l + 1] {
@@ -197,13 +246,15 @@ fn gather(f: const ra::Func&, e: const Ion&, in_l: const bool[:], l: i64, v: i64
         if in_l[blk] && s != before(e.b_first[blk]) {
             let o = loc_at(e, v, s - 1);
             if o != -1 && o != here(e, x) {
-                c.cost += point_weight(e, s);
+                c.cost += freq_at(e, s);
             }
         }
     }
-    let h = e.lp_head[l];
     for k in e.lp_beg[l]..e.lp_beg[l + 1] {
         let b = e.lp_blk[k];
+        if !in_l[b] {
+            continue;
+        }
         let top = loc_at(e, v, before(e.b_first[b]));
         if bit(e.live_in, b * e.w, v) {
             for q in e.p_beg[b]..e.p_beg[b + 1] {
@@ -211,11 +262,11 @@ fn gather(f: const ra::Func&, e: const Ion&, in_l: const bool[:], l: i64, v: i64
                 let end = loc_at(e, v, 2 * e.b_end[p] - 1);
                 if in_l[p] {
                     if end != -1 && top != -1 && end != top {
-                        c.cost += edge_weight(f, e, p, b);
+                        c.cost += freq_edge(f, e, p, b);
                     }
-                } else if b == h && end != -1 {
+                } else if end != -1 {
                     c.bl.push(end);
-                    c.bw.push(edge_weight(f, e, p, b));
+                    c.bw.push(freq_edge(f, e, p, b));
                 }
             }
         }
@@ -225,7 +276,7 @@ fn gather(f: const ra::Func&, e: const Ion&, in_l: const bool[:], l: i64, v: i64
                 let to = loc_at(e, v, before(e.b_first[s]));
                 if to != -1 {
                     c.bl.push(to);
-                    c.bw.push(edge_weight(f, e, b, s));
+                    c.bw.push(freq_edge(f, e, b, s));
                 }
             }
         }
@@ -244,15 +295,76 @@ fn after_cost(c: const Case&, r: i64) -> i64 {
     return w;
 }
 
-// Takes c's LRs in registers off them and returns the cheapest register
-// free over v's liveness in the loop, or -1 (unpick puts them back).
-fn pick(e: Ion&, v: i64, c: const Case&) -> i64 {
+// Takes c's LRs in registers off them (unpick puts them back).
+fn lift(e: Ion&, c: const Case&) {
     for x in c.xs {
         let r = e.bu_alloc[e.lr_bundle[x]];
         if r >= 0 {
             remove(e.pmap, pkey(r, e.lr_from[x]));
         }
     }
+}
+
+// Marks in sub the blocks of loop l (in in_l) over whose part of c's
+// liveness p is free (c's LRs lifted).
+fn region(e: Ion&, in_l: const bool[:], l: i64, c: const Case&, p: i64, sub: bool[>..]&) {
+    for k in e.lp_beg[l]..e.lp_beg[l + 1] {
+        let b = e.lp_blk[k];
+        let lo = before(e.b_first[b]);
+        let hi = 2 * e.b_end[b];
+        var free = in_l[b];
+        for q in 0..c.cf.len {
+            if !free {
+                break;
+            }
+            let a = std::max(lo, c.cf[q]);
+            let z = std::min(hi, c.ct[q]);
+            if a < z && preg_busy(e, p, a, z) {
+                free = false;
+            }
+        }
+        sub[b] = free;
+    }
+}
+
+// For v, with no register free over all of its liveness in loop l (c
+// its case there): the register whose region (the blocks where it is
+// free) saves the most, and that saving; -1 when none saves. Leaves sub
+// clear.
+fn best_part(f: const ra::Func&, e: Ion&, in_l: const bool[:], l: i64, v: i64, c: const Case&, sub: bool[>..]&) -> i64, i64 {
+    let int = e.v_class[v] == ra::Class.Int;
+    let n = if int {
+        e.regs_int.len
+    } else {
+        e.regs_float.len
+    };
+    var best = -1;
+    var bg = 0;
+    for k in 0..n {
+        let p = reg_of(e, int, k);
+        lift(e, c);
+        region(e, in_l, l, c, p, sub);
+        unpick(e, c);
+        var c2 = Case {};
+        if gather(f, e, sub, l, v, c2) {
+            let r = pick(e, v, c2);
+            unpick(e, c2);
+            if r >= 0 && c2.cost - after_cost(c2, r) > bg {
+                best = p;
+                bg = c2.cost - after_cost(c2, r);
+            }
+        }
+        for q in e.lp_beg[l]..e.lp_beg[l + 1] {
+            sub[e.lp_blk[q]] = false;
+        }
+    }
+    return best, bg;
+}
+
+// Takes c's LRs in registers off them and returns the cheapest register
+// free over v's liveness in the loop, or -1 (unpick puts them back).
+fn pick(e: Ion&, v: i64, c: const Case&) -> i64 {
+    lift(e, c);
     let int = e.v_class[v] == ra::Class.Int;
     let n = if int {
         e.regs_int.len
