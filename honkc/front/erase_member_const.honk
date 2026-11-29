@@ -30,15 +30,173 @@ fn member_bool(value: bool) -> MemberConstant {
 }
 
 fn member_const(ns: i64, params: core::List, n: i64, depth: i64) -> i64, i64 {
-    let v = member_constant(ns, params, n, depth);
+    let v = member_constant(ns, params, n, depth, -1);
     return v.kind, v.value;
 }
 
-fn member_constant(ns: i64, params: core::List, n: i64, depth: i64) -> MemberConstant {
+// Value v as one of type ty (-1: as it is): a value-preserving integer or
+// a bool, else unknown.
+fn member_typed(v: MemberConstant, ty: i64) -> MemberConstant {
+    if ty < 0 || v.kind == CV_NONE {
+        return v;
+    }
+    var r = v;
+    match core::Core::types()[ty].kind {
+        PrimInt p => {
+            if v.kind != CV_INT || p.v == core::IntStorage.Varint
+                || !core::fits_int_storage(v.value, v.storage == core::IntStorage.U64 && v.value < 0, p.v) {
+                return MemberConstant {};
+            }
+            r.storage = p.v;
+            r.typed = true;
+        },
+        PrimBool => {
+            if v.kind != CV_BOOL {
+                return MemberConstant {};
+            }
+        },
+        _ => {
+            return MemberConstant {};
+        },
+    }
+    return r;
+}
+
+// An evaluation's names (env, a List pair id, -1 for none): entries of
+// ENV_W ints, the name, the node it stands for, that node's own env,
+// namespace and member parameters (a List pair id), and its declared type.
+let ENV_W: i64 = 6;
+
+fn env_bind(env: i64, name: i64, node: i64, node_env: i64, ns: i64, params: i64, ty: i64) -> i64 {
+    var l = core::pair_list(env);
+    l = core::push(l, name);
+    l = core::push(l, node);
+    l = core::push(l, node_env);
+    l = core::push(l, ns);
+    l = core::push(l, params);
+    l = core::push(l, ty);
+    return core::list_pair(l);
+}
+
+// The value of leaf name in env, and whether env names it.
+fn env_value(env: i64, leaf: i64, depth: i64) -> MemberConstant, bool {
+    let l = core::pair_list(env);
+    var i = core::len(l) - ENV_W;
+    while i >= 0 {
+        if core::at(l, i) == leaf {
+            let v = member_constant(core::at(l, i + 3), core::pair_list(core::at(l, i + 4)), core::at(l, i + 1), depth + 1, core::at(l, i + 2));
+            return member_typed(v, core::at(l, i + 5)), true;
+        }
+        i -= ENV_W;
+    }
+    return MemberConstant {}, false;
+}
+
+// A compile-time-evaluable call (language §3.1): of the one function the
+// name means, neither generic, extern nor effectful, whose body is `let`s
+// ending in its result, with no contract; each argument and each `let` a
+// constant.
+fn member_call(ns: i64, params: core::List, n: i64, c_callee: i64, c_args: core::List, c_trailing: i64, depth: i64, env: i64) -> MemberConstant {
+    if c_trailing >= 0 {
+        return MemberConstant {};
+    }
+    var name: i64 = 0;
+    var use_ns = ns;
+    match core::Core::nodes()[c_callee].kind {
+        Ident id => {
+            name = id.name;
+            if id.ns != 0 {
+                use_ns = id.ns;
+            }
+            let leaf, qns, qualified = core::split_name(id.name, id.ns);
+            if !qualified {
+                let ev, found = env_value(env, leaf, depth);
+                if found {
+                    return MemberConstant {};
+                }
+                for i in 0..core::len(params) {
+                    if core::Core::params()[core::at(params, i)].name == leaf {
+                        return MemberConstant {};
+                    }
+                }
+            }
+        },
+        _ => {
+            return MemberConstant {};
+        },
+    }
+    let fs = core::lookup_functions_in(name, use_ns, core::std_at(core::Core::nodes()[n].line));
+    if core::len(fs) != 1 {
+        return MemberConstant {};
+    }
+    let sf = core::Core::functions()[core::at(fs, 0)];
+    if core::len(sf.generics) > 0 || sf.is_extern || sf.body < 0 || core::len(sf.effects) > 0
+        || core::len(sf.contracts) > 0 || core::len(sf.rets) != 1 || core::len(sf.params) != core::len(c_args) {
+        return MemberConstant {};
+    }
+    var fenv: i64 = -1;
+    let ppair = core::list_pair(params);
+    for i in 0..core::len(c_args) {
+        let a = core::at(c_args, i);
+        let p = core::Core::params()[core::at(sf.params, i)];
+        if p.is_var || member_typed(member_constant(ns, params, a, depth + 1, env), p.ty).kind == CV_NONE {
+            return MemberConstant {};
+        }
+        fenv = env_bind(fenv, p.name, a, env, ns, ppair, p.ty);
+    }
+    var tail = -1;
+    var stmts = core::empty();
+    match core::Core::nodes()[sf.body].kind {
+        Block b => {
+            tail = b.tail;
+            stmts = b.stmts;
+        },
+        _ => {
+            return MemberConstant {};
+        },
+    }
+    let none = core::list_pair(core::empty());
+    for i in 0..core::len(stmts) {
+        let st = core::at(stmts, i);
+        match core::Core::nodes()[st].kind {
+            VarDecl d => {
+                if d.is_var || d.by_ref || d.is_global || core::len(d.names) != 1 || core::len(d.inits) != 1 {
+                    return MemberConstant {};
+                }
+                fenv = env_bind(fenv, core::at(d.names, 0), core::at(d.inits, 0), fenv, sf.ns, none, d.ty);
+                // Each let runs, in order, whether or not the result reads
+                // it: one that is no constant (it may trap, §3.1) leaves the
+                // call unknown.
+                let lv, bound = env_value(fenv, core::at(d.names, 0), depth);
+                if !bound || lv.kind == CV_NONE {
+                    return MemberConstant {};
+                }
+            },
+            Return r => {
+                if r.from_ != 0 || core::len(r.vals) != 1 {
+                    return MemberConstant {};
+                }
+                return member_typed(member_constant(sf.ns, core::empty(), core::at(r.vals, 0), depth + 1, fenv), core::at(sf.rets, 0));
+            },
+            _ => {
+                return MemberConstant {};
+            },
+        }
+    }
+    if tail < 0 {
+        return MemberConstant {};
+    }
+    return member_typed(member_constant(sf.ns, core::empty(), tail, depth + 1, fenv), core::at(sf.rets, 0));
+}
+
+fn member_constant(ns: i64, params: core::List, n: i64, depth: i64, env: i64) -> MemberConstant {
     if depth > 32 {
         return MemberConstant {};
     }
     match core::Core::nodes()[n].kind {
+        Call c => {
+            return member_call(ns, params, n, c.callee, c.args, c.trailing, depth, env);
+        },
         BoolLit b => {
             return member_bool(b.v);
         },
@@ -54,7 +212,7 @@ fn member_constant(ns: i64, params: core::List, n: i64, depth: i64) -> MemberCon
             };
         },
         Unary u => {
-            var v = member_constant(ns, params, u.expr, depth + 1);
+            var v = member_constant(ns, params, u.expr, depth + 1, env);
             if v.kind == CV_BOOL && u.op == core::TType.Not {
                 return member_bool(v.value == 0);
             }
@@ -81,8 +239,8 @@ fn member_constant(ns: i64, params: core::List, n: i64, depth: i64) -> MemberCon
             return MemberConstant {};
         },
         Binary b => {
-            let l = member_constant(ns, params, b.lhs, depth + 1);
-            let r = member_constant(ns, params, b.rhs, depth + 1);
+            let l = member_constant(ns, params, b.lhs, depth + 1, env);
+            let r = member_constant(ns, params, b.rhs, depth + 1, env);
             if l.kind == CV_NONE || l.kind != r.kind {
                 return MemberConstant {};
             }
@@ -165,6 +323,10 @@ fn member_constant(ns: i64, params: core::List, n: i64, depth: i64) -> MemberCon
         Ident id => {
             let leaf, qns, qualified = core::split_name(id.name, id.ns);
             if !qualified {
+                let ev, found = env_value(env, leaf, depth);
+                if found {
+                    return ev;
+                }
                 if leaf == core::intern("result") {
                     return MemberConstant {};
                 }
@@ -203,28 +365,8 @@ fn member_constant(ns: i64, params: core::List, n: i64, depth: i64) -> MemberCon
                     if d.is_var || d.by_ref || core::len(d.names) != 1 || core::len(d.inits) != 1 {
                         return MemberConstant {};
                     }
-                    var v = member_constant(d.ns, core::empty(), core::at(d.inits, 0), depth + 1);
-                    if d.ty >= 0 {
-                        match core::Core::types()[d.ty].kind {
-                            PrimInt p => {
-                                if v.kind != CV_INT || p.v == core::IntStorage.Varint
-                                    || !core::fits_int_storage(v.value, v.storage == core::IntStorage.U64 && v.value < 0, p.v) {
-                                    return MemberConstant {};
-                                }
-                                v.storage = p.v;
-                                v.typed = true;
-                            },
-                            PrimBool => {
-                                if v.kind != CV_BOOL {
-                                    return MemberConstant {};
-                                }
-                            },
-                            _ => {
-                                return MemberConstant {};
-                            },
-                        }
-                    }
-                    return v;
+                    let v = member_constant(d.ns, core::empty(), core::at(d.inits, 0), depth + 1, -1);
+                    return member_typed(v, d.ty);
                 },
                 _ => {},
             }
