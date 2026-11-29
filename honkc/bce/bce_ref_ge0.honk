@@ -1,0 +1,417 @@
+// Integers that are never negative though lent by reference.
+//
+// A modelled `excl i64&` parameter (bce_ref_ints) is *monotone* when its
+// function never makes its target smaller: every write of it, directly or
+// through an inlined call's reference parameter bound to it, is `++` or
+// `+= k` (k a non-negative literal), and every call it is lent to lends it
+// to a monotone parameter of each function the call may reach. (Writes that
+// overflow trap, language §6.2, so `++` and `+= k` never decrease it.)
+//
+// A variable is *never negative* in its function (OM_REF_GE0, read by ge0)
+// when every value it holds there is >= 0:
+// * a monotone parameter whose every call site lends it a never-negative
+//   variable, the function's sites all being known (not OM_OPAQUE_SITES);
+// * a local i64 declared with a non-negative literal whose uses are the
+//   ones bce_ref_ints follows and whose writes are `++`, `+= k`, `= k`, or
+//   lending it to monotone parameters.
+// Both are the greatest sets closed under these rules: removing what breaks
+// a rule until nothing does, so a recursive function's own sites count.
+// They are fixed for the whole program, computed once (find_ref_ge0) after
+// build_call_graph.
+namespace bce;
+import core.core;
+import demand.core;
+import .bce;
+import demand.bce;
+import core.list;
+import .bce_owners;
+import front.clone_walk;
+import core.core_ast_nodes;
+import .bce_sets;
+import .bce_state;
+import .bce_ref_ints;
+import core.builtins;
+
+fn nonneg_lit(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        IntLit l => {
+            return l.val >= 0;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// The variable a call argument lends (`x` or `&x`), -1 for none.
+fn lent_var(a: i64) -> i64 {
+    if a < 0 {
+        return -1;
+    }
+    var x = a;
+    match core::Core::nodes()[x].kind {
+        Unary u => {
+            if u.op == core::TType.BitAnd {
+                x = u.expr;
+            }
+        },
+        _ => {},
+    }
+    match core::Core::nodes()[x].kind {
+        Ident _ => {
+            return core::Core::nodes()[x].vdef;
+        },
+        _ => {
+            return -1;
+        },
+    }
+}
+
+// The functions call c may reach, into out; false when not all are known.
+fn call_targets(c: i64, out: i64[>..]&) -> bool {
+    let ci = core::Core::nodes()[c].call_info;
+    if ci < 0 {
+        return false;
+    }
+    let info = core::Core::callinfos()[ci];
+    if info.spec_ >= 0 {
+        if info.builtin >= 0 {
+            return false;
+        }
+        out.push(info.spec_);
+    }
+    for i in 0..core::len(info.dispatch) {
+        out.push(core::at(info.dispatch, i));
+    }
+    return out.len > 0;
+}
+
+// The variables that stand for v in body: v and the inlined reference
+// parameters bound to it, transitively, into out.
+fn alias_set(body: i64, v: i64, out: i64[>..]&) {
+    out.push(v);
+    var k = 0;
+    while k < out.len {
+        alias_scan(body, out[k], out);
+        k++;
+    }
+}
+
+fn alias_scan(n: i64, v: i64, out: i64[>..]&) {
+    if n < 0 {
+        return;
+    }
+    match core::Core::nodes()[n].kind {
+        VarDecl vd => {
+            if core::Core::nodes()[n].inline_arg && core::len(vd.inits) == 1 && lends_var(core::at(vd.inits, 0), v) {
+                let defs = core::defs_of(n);
+                if core::len(defs) == 1 {
+                    out.push(core::at(defs, 0));
+                }
+            }
+        },
+        _ => {},
+    }
+    clone::children(n) {
+        ch => alias_scan(ch, v, out)
+    };
+}
+
+fn in_set(xs: const i64[:], v: i64) -> bool {
+    for x in xs {
+        if x == v {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn names_any(n: i64, xs: const i64[:]) -> bool {
+    if n < 0 {
+        return false;
+    }
+    match core::Core::nodes()[n].kind {
+        Ident _ => {
+            return in_set(xs, core::Core::nodes()[n].vdef);
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// Whether call c is to a builtin that only reads its integer arguments
+// (printing, formatting, asserting, exiting, copying out bytes).
+fn reads_args_builtin(c: i64) -> bool {
+    let ci = core::Core::nodes()[c].call_info;
+    if ci < 0 {
+        return false;
+    }
+    let b = core::Core::callinfos()[ci].builtin;
+    return b == core::kind_index(core::BuiltinKind.Print) || b == core::kind_index(core::BuiltinKind.Str)
+        || b == core::kind_index(core::BuiltinKind.Format) || b == core::kind_index(core::BuiltinKind.Assert)
+        || b == core::kind_index(core::BuiltinKind.Abort) || b == core::kind_index(core::BuiltinKind.Exit)
+        || b == core::kind_index(core::BuiltinKind.Assume) || b == core::kind_index(core::BuiltinKind.ToBytes);
+}
+
+// How many of call c's arguments (core::arg_nodes) come before its
+// parenthesized ones: 1 for a method call's receiver, else 0.
+fn receiver_args(c: i64) -> i64 {
+    match core::Core::nodes()[c].kind {
+        Call k => {
+            return core::len(core::arg_nodes(c)) - core::len(k.args);
+        },
+        _ => {},
+    }
+    return 0;
+}
+
+// Whether a lend of one of xs by argument i of call c (an index into
+// core::arg_nodes, the receiver first) is to a monotone parameter of every
+// function c may reach (a by-value parameter reads it).
+fn lend_ok(c: i64, i: i64) -> bool {
+    var ts: i64[>..] = [];
+    if !call_targets(c, ts) {
+        return reads_args_builtin(c);
+    }
+    for t in ts {
+        let ps = core::spec_at(t).params;
+        if i >= core::len(ps) || core::len(core::arg_nodes(c)) != core::len(ps) {
+            return false;
+        }
+        let q = core::at(ps, i);
+        let qt = core::Core::vardefs()[q].ty;
+        if qt >= 0 && core::type_ref_sub(core::Core::types()[qt]) < 0 {
+            continue;
+        }
+        if !om_has(OM_REF_MONO, q) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether every write of xs in n keeps it from decreasing (or, when
+// `reset`, also allows `= k` for a non-negative literal k).
+fn writes_up(n: i64, xs: const i64[:], reset: bool) -> bool {
+    if n < 0 {
+        return true;
+    }
+    match core::Core::nodes()[n].kind {
+        IncDec d => {
+            if names_any(d.lhs, xs) {
+                return d.op == core::TType.Inc;
+            }
+        },
+        Assign a => {
+            if names_any(a.lhs, xs) {
+                let up = a.op == core::TType.PlusEq && nonneg_lit(a.rhs);
+                let set = reset && a.op == core::TType.Assign && nonneg_lit(a.rhs);
+                if !up && !set {
+                    return false;
+                }
+            }
+        },
+        Call c => {
+            if names_any(c.trailing, xs) || (c.trailing >= 0 && in_set(xs, lent_var(c.trailing))) {
+                return false;
+            }
+            let an = core::arg_nodes(n);
+            for i in 0..core::len(an) {
+                let lv = lent_var(core::at(an, i));
+                if lv >= 0 && in_set(xs, lv) && !lend_ok(n, i) {
+                    return false;
+                }
+            }
+        },
+        _ => {},
+    }
+    var ok = true;
+    clone::children(n) {
+        ch => if ok && !writes_up(ch, xs, reset) {
+            ok = false;
+        }
+    };
+    return ok;
+}
+
+struct GeCand {
+    v: i64,   // VarDefId
+    body: i64,   // the spec body it belongs to
+    param: bool,   // a modelled parameter, else a local
+}
+struct GeSite {
+    q: i64,   // the parameter lent to
+    y: i64,   // the variable lent, -1 for something else
+}
+
+fn i64_local_decl(n: i64) -> i64 {
+    match core::Core::nodes()[n].kind {
+        VarDecl vd => {
+            let defs = core::defs_of(n);
+            if core::Core::nodes()[n].inline_arg || vd.by_ref || core::len(defs) != 1 || core::len(vd.inits) != 1
+                || !nonneg_lit(core::at(vd.inits, 0)) {
+                return -1;
+            }
+            let d = core::at(defs, 0);
+            let x = core::Core::vardefs()[d];
+            if x.captured || x.is_global || x.is_param || x.ty < 0 {
+                return -1;
+            }
+            match core::Core::types()[x.ty].kind {
+                PrimInt p => {
+                    return if p.v == core::IntStorage.I64 {
+                        d
+                    } else {
+                        -1
+                    };
+                },
+                _ => {
+                    return -1;
+                },
+            }
+        },
+        _ => {
+            return -1;
+        },
+    }
+}
+
+fn ge0_scan(n: i64, body: i64, cands: GeCand[>..]&, sites: GeSite[>..]&, al: core::Pair[>..]&) {
+    if n < 0 {
+        return;
+    }
+    let d = i64_local_decl(n);
+    if d >= 0 {
+        cands.push(GeCand { v: d, body: body, param: false });
+    }
+    match core::Core::nodes()[n].kind {
+        VarDecl vd => {
+            let defs = core::defs_of(n);
+            if core::Core::nodes()[n].inline_arg && core::len(defs) == 1 && core::len(vd.inits) == 1 {
+                let x = lent_var(core::at(vd.inits, 0));
+                if x >= 0 {
+                    al.push(core::Pair { a: core::at(defs, 0), b: x });
+                }
+            }
+        },
+        Call c => {
+            var ts: i64[>..] = [];
+            if call_targets(n, ts) {
+                for t in ts {
+                    let ps = core::spec_at(t).params;
+                    for i in 0..core::len(ps) {
+                        let q = core::at(ps, i);
+                        if is_ref_int(q) {
+                            let y = if core::len(c.args) == core::len(ps) {
+                                lent_var(core::at(c.args, i))
+                            } else {
+                                -1
+                            };
+                            sites.push(GeSite { q: q, y: y });
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    clone::children(n) {
+        ch => ge0_scan(ch, body, cands, sites, al)
+    };
+}
+
+fn ge0_resolve(y: i64, al: const core::Pair[:]) -> i64 {
+    var cur = y;
+    for hop in 0..8 {
+        var next = -1;
+        for p in al {
+            if p.a == cur {
+                next = p.b;
+            }
+        }
+        if next < 0 {
+            return cur;
+        }
+        cur = next;
+    }
+    return -1;
+}
+
+fn find_ref_ge0() {
+    om_clear(OM_REF_MONO);
+    om_clear(OM_REF_GE0);
+    if om_is_empty(OM_REF_INTS) {
+        return;
+    }
+    var cands: GeCand[>..] = [];
+    var sites: GeSite[>..] = [];
+    var al: core::Pair[>..] = [];
+    let nf = core::Core::fnspecs().len;
+    for sp in 0..nf {
+        let s = core::spec_at(sp);
+        if !s.live || s.body < 0 {
+            continue;
+        }
+        for j in 0..core::len(s.params) {
+            let p = core::at(s.params, j);
+            if is_ref_int(p) {
+                cands.push(GeCand { v: p, body: s.body, param: true });
+                om_add(OM_REF_MONO, p);
+                if !om_has(OM_OPAQUE_SITES, sp) {
+                    om_add(OM_REF_GE0, p);
+                }
+            }
+        }
+        let first = cands.len;
+        ge0_scan(s.body, s.body, cands, sites, al);
+        for k in first..cands.len {
+            let c = cands[k];
+            if !c.param && ref_uses_ok(c.body, c.v, c.body) {
+                om_add(OM_REF_GE0, c.v);
+            }
+        }
+    }
+    core::for_each_root_tree() {
+        rt => ge0_scan(rt, rt, cands, sites, al);
+    };
+    var changed = true;
+    while changed {
+        changed = false;
+        for c in cands {
+            let mono = om_has(OM_REF_MONO, c.v);
+            let ge0 = om_has(OM_REF_GE0, c.v);
+            if !mono && !ge0 {
+                continue;
+            }
+            var xs: i64[>..] = [];
+            alias_set(c.body, c.v, xs);
+            if c.param {
+                if mono && !writes_up(c.body, xs[..], false) {
+                    om_del(OM_REF_MONO, c.v);
+                    changed = true;
+                }
+                if ge0 && !om_has(OM_REF_MONO, c.v) {
+                    om_del(OM_REF_GE0, c.v);
+                    changed = true;
+                }
+            } else if ge0 && !writes_up(c.body, xs[..], true) {
+                om_del(OM_REF_GE0, c.v);
+                changed = true;
+            }
+        }
+        for st in sites {
+            if om_has(OM_REF_GE0, st.q) {
+                let y = if st.y >= 0 {
+                    ge0_resolve(st.y, al[..])
+                } else {
+                    -1
+                };
+                if y < 0 || !om_has(OM_REF_GE0, y) {
+                    om_del(OM_REF_GE0, st.q);
+                    changed = true;
+                }
+            }
+        }
+    }
+}

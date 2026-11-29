@@ -1,0 +1,387 @@
+// Integer fields behind `excl` references as bce variables.
+//
+// Inside a function, an `excl` parameter's target is disjoint from
+// everything its other parameters, captures and globals reach (language
+// §9.6), so only what the function does through the parameter changes it.
+// An integer field `p.f` of such a parameter p is a variable here (a
+// synthetic VarDef, OM_FIELD_VARS) when every use of p in the body is one
+// the model follows:
+// * `p.g` for any field g, read as a value, or written whole by `=`, `+=`,
+//   `-=`, `*=`, `++` or `--` (a write of `p.f` is a write of its variable);
+// * p lent to a call, as an argument or a method's receiver: the call may
+//   write any field, so each of p's field variables gets a new value;
+// * an inlined call's reference parameter bound to p (OM_FIELD_ALIAS, per
+//   body) whose own uses are such uses.
+// Any other use of p (rebinding or writing it whole, binding it, a capture,
+// a `with`) leaves p out. A field `p.f` that is lent (`&p.f`, a reference
+// parameter's argument, a builtin's argument, a method receiver) or written
+// in any other way is left out, the other fields kept.
+namespace bce;
+import core.core;
+import demand.core;
+import .bce;
+import demand.bce;
+import core.list;
+import .bce_owners;
+import front.clone_walk;
+import core.core_ast_nodes;
+import core.core_ast_types;
+import .bce_sets;
+import .bce_state;
+import .bce_mod;
+import .bce_domain;
+import .bce_ref_ints;
+import .bce_ref_ge0;
+import .bce_ref_results;
+
+fn field_key(p: i64, name: i64) -> i64 {
+    return p * 4294967296 + name;
+}
+
+// The modelled parameter v stands for (v itself or what an inlined
+// reference parameter is bound to), -1 for none.
+fn field_owner(v: i64) -> i64 {
+    if v < 0 {
+        return -1;
+    }
+    if om_has(OM_FIELD_PARAMS, v) {
+        return v;
+    }
+    return om_get(OM_FIELD_ALIAS, v);
+}
+
+// The variable a field read or write `x.f` stands for, -1 for none.
+fn field_var_of(n: i64) -> i64 {
+    if n < 0 {
+        return -1;
+    }
+    match core::Core::nodes()[n].kind {
+        Dot d => {
+            if d.ns != 0 {
+                return -1;
+            }
+            match core::Core::nodes()[d.obj].kind {
+                Ident _ => {
+                    let p = field_owner(core::Core::nodes()[d.obj].vdef);
+                    if p < 0 {
+                        return -1;
+                    }
+                    return om_get(OM_FIELD_VARS, field_key(p, d.name));
+                },
+                _ => {
+                    return -1;
+                },
+            }
+        },
+        _ => {
+            return -1;
+        },
+    }
+}
+
+// `v.g`: g, else -1.
+fn dot_of(n: i64, v: i64) -> i64 {
+    if n < 0 {
+        return -1;
+    }
+    match core::Core::nodes()[n].kind {
+        Dot d => {
+            if d.ns == 0 && names_var(d.obj, v) {
+                return d.name;
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// `&e` or `e`: e.
+fn unref(n: i64) -> i64 {
+    match core::Core::nodes()[n].kind {
+        Unary u => {
+            if u.op == core::TType.BitAnd {
+                return u.expr;
+            }
+        },
+        _ => {},
+    }
+    return n;
+}
+
+// Whether argument i of call c is by value for every function c may reach.
+fn arg_by_value(c: i64, i: i64) -> bool {
+    var ts: i64[>..] = [];
+    if !call_targets(c, ts) {
+        return reads_args_builtin(c);
+    }
+    for t in ts {
+        let ps = core::spec_at(t).params;
+        if i >= core::len(ps) || core::len(core::arg_nodes(c)) != core::len(ps) {
+            return false;
+        }
+        let qt = core::Core::vardefs()[core::at(ps, i)].ty;
+        if qt < 0 || core::type_ref_sub(core::Core::types()[qt]) >= 0 || ty_is_ref(qt) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether every use of v in n (within the spec body `body`) is one the
+// model follows; the fields that may not be modelled go into bad.
+fn fuses_ok(n: i64, v: i64, body: i64, bad: i64[>..]&) -> bool {
+    if n < 0 {
+        return true;
+    }
+    match core::Core::nodes()[n].kind {
+        Ident _ => {
+            return core::Core::nodes()[n].vdef != v;
+        },
+        FunVal _ => {
+            return !mentions_var(n, v);
+        },
+        WithExpr _ => {
+            return !mentions_var(n, v);
+        },
+        Dot d => {
+            if d.ns == 0 && names_var(d.obj, v) {
+                return true;
+            }
+        },
+        IncDec d => {
+            if dot_of(d.lhs, v) >= 0 {
+                return true;
+            }
+        },
+        Unary u => {
+            let g = dot_of(u.expr, v);
+            if u.op == core::TType.BitAnd && g >= 0 {
+                bad.push(g);
+                return true;
+            }
+        },
+        Assign a => {
+            let g = dot_of(a.lhs, v);
+            if g >= 0 {
+                if a.op != core::TType.Assign && a.op != core::TType.PlusEq && a.op != core::TType.MinusEq
+                    && a.op != core::TType.MulEq {
+                    bad.push(g);
+                }
+                return fuses_ok(a.rhs, v, body, bad);
+            }
+        },
+        Call c => {
+            if !fuses_ok(c.trailing, v, body, bad) {
+                return false;
+            }
+            var callee_ok = false;
+            match core::Core::nodes()[c.callee].kind {
+                Dot d => {
+                    if names_var(d.obj, v) {
+                        if !lend_result_ok(n, lend_target(v)) {
+                            return false;
+                        }
+                        callee_ok = true;
+                    }
+                    let g = dot_of(d.obj, v);
+                    if g >= 0 {
+                        bad.push(g);
+                        callee_ok = true;
+                    }
+                },
+                _ => {},
+            }
+            if !callee_ok && !fuses_ok(c.callee, v, body, bad) {
+                return false;
+            }
+            for i in 0..core::len(c.args) {
+                let a = core::at(c.args, i);
+                let x = unref(a);
+                if names_var(x, v) {
+                    if !lend_result_ok(n, lend_target(v)) {
+                        return false;
+                    }
+                    continue;
+                }
+                let g = dot_of(x, v);
+                if g >= 0 {
+                    if x != a || !arg_by_value(n, i + receiver_args(n)) {
+                        bad.push(g);
+                    }
+                    continue;
+                }
+                if !fuses_ok(a, v, body, bad) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        VarDecl vd => {
+            let defs = core::defs_of(n);
+            for i in 0..core::len(vd.inits) {
+                let init = core::at(vd.inits, i);
+                let x = unref(init);
+                if names_var(x, v) {
+                    if !core::Core::nodes()[n].inline_arg || core::len(defs) != 1 || core::len(vd.inits) != 1 {
+                        return false;
+                    }
+                    let d = core::at(defs, 0);
+                    let dd = core::Core::vardefs()[d];
+                    if dd.is_var || dd.captured || dd.ty < 0 || !ty_is_ref(dd.ty) || !fuses_ok(body, d, body, bad) {
+                        return false;
+                    }
+                    continue;
+                }
+                let g = dot_of(x, v);
+                // A binding of reference type aliases the field, `&` or not
+                // (an inlined call's reference parameter is bound so).
+                let dref = i < core::len(defs) && core::Core::vardefs()[core::at(defs, i)].ty >= 0
+                    && ty_is_ref(core::Core::vardefs()[core::at(defs, i)].ty);
+                if g >= 0 && (x != init || vd.by_ref || dref || i >= core::len(defs)) {
+                    bad.push(g);
+                    continue;
+                }
+                if !fuses_ok(init, v, body, bad) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        _ => {},
+    }
+    var ok = true;
+    clone::children(n) {
+        ch => if ok && !fuses_ok(ch, v, body, bad) {
+            ok = false;
+        }
+    };
+    return ok;
+}
+
+// The integer fields read or written through v or its aliases xs in n, into out.
+fn field_cands(n: i64, xs: const i64[:], out: i64[>..]&) {
+    if n < 0 {
+        return;
+    }
+    match core::Core::nodes()[n].kind {
+        Dot d => {
+            let et = core::Core::nodes()[n].expr_type;
+            if d.ns == 0 && names_any(d.obj, xs) && et >= 0 && machine_int(et) && !in_set(out[..], d.name) {
+                out.push(d.name);
+                out.push(et);
+            }
+        },
+        _ => {},
+    }
+    clone::children(n) {
+        ch => field_cands(ch, xs, out)
+    };
+}
+
+// An `excl` reference (no pool, not optional) to something other than an integer.
+fn excl_ref_type(t: i64) -> bool {
+    if t < 0 || !core::Core::types()[t].excl_ {
+        return false;
+    }
+    match core::Core::types()[t].kind {
+        Ref r => {
+            return !r.optional && r.pool < 0 && r.sub >= 0 && !machine_int(r.sub);
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// Fills OM_FIELD_VARS, OM_FIELD_PARAMS and OM_FIELD_LIST from every live
+// spec's parameters.
+fn find_ref_fields() {
+    om_clear(OM_FIELD_VARS);
+    om_clear(OM_FIELD_PARAMS);
+    om_clear(OM_FIELD_LIST);
+    let nf = core::Core::fnspecs().len;
+    for sp in 0..nf {
+        let s = core::spec_at(sp);
+        if !s.live || s.body < 0 {
+            continue;
+        }
+        for j in 0..core::len(s.params) {
+            let p = core::at(s.params, j);
+            let vd = core::Core::vardefs()[p];
+            if vd.captured || vd.is_global || !excl_ref_type(vd.ty) || om_has(OM_FIELD_PARAMS, p) {
+                continue;
+            }
+            var bad: i64[>..] = [];
+            if !fuses_ok(s.body, p, s.body, bad) {
+                continue;
+            }
+            var xs: i64[>..] = [];
+            alias_set(s.body, p, xs);
+            var cs: i64[>..] = [];
+            field_cands(s.body, xs[..], cs);
+            var k = 0;
+            var svs = core::empty();
+            while k < cs.len {
+                if !in_set(bad[..], cs[k]) {
+                    let sv = core::new_var_def(cs[k], vd.line);
+                    core::Core::vardefs()[sv].ty = cs[k + 1];
+                    core::Core::vardefs()[sv].is_var = true;
+                    om_set(OM_FIELD_VARS, field_key(p, cs[k]), sv);
+                    svs = core::push(svs, sv);
+                }
+                k += 2;
+            }
+            if core::len(svs) > 0 {
+                om_add(OM_FIELD_PARAMS, p);
+                map_list_set(OM_FIELD_LIST, p, svs);
+            }
+        }
+    }
+}
+
+// An inlined call's reference parameter d bound to x by decl n (bce_mark):
+// d stands for the parameter x stands for, if bce models its fields.
+fn note_field_alias(n: i64, d: i64, x: i64) {
+    let p = field_owner(x);
+    if p >= 0 && core::Core::nodes()[n].inline_arg && !core::Core::vardefs()[d].is_var {
+        om_set(OM_FIELD_ALIAS, d, p);
+    }
+}
+
+// A call lends each modelled parameter an argument or its receiver names:
+// whatever the callee does, each of its field variables has a new value.
+fn kill_ref_field_args(c: i64) {
+    if om_is_empty(OM_FIELD_PARAMS) {
+        return;
+    }
+    var an = core::arg_nodes(c);
+    match core::Core::nodes()[c].kind {
+        Call k => {
+            if k.trailing >= 0 {
+                an = core::push(an, k.trailing);
+            }
+            match core::Core::nodes()[k.callee].kind {
+                Dot d => {
+                    an = core::push(an, d.obj);
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    for i in 0..core::len(an) {
+        let a = unref(core::at(an, i));
+        match core::Core::nodes()[a].kind {
+            Ident _ => {
+                let p = field_owner(core::Core::nodes()[a].vdef);
+                if p >= 0 {
+                    let svs = map_list_get(OM_FIELD_LIST, p);
+                    for j in 0..core::len(svs) {
+                        kill_int_var(core::at(svs, j));
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}

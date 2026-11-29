@@ -1,0 +1,373 @@
+// Integers behind references as bce variables.
+//
+// Inside a function, an `excl` parameter's target is disjoint from
+// everything its other parameters, captures and globals reach (language
+// §9.6), so only what the function does through the parameter itself
+// changes it: a write `p = e`, `p += e`, `p++`, or a call it is lent to.
+// Such an `excl i64&` parameter is a variable here (int_base_var), its base
+// the value of its target, when every use of it in the body is one of those,
+// a read of the value (an operand, an index or bound, an `as`, the right
+// side of `=`, a by-value binding's initializer), or an inlined call's
+// reference parameter bound to it whose own uses are such uses. Any other use
+// (rebinding it, borrowing it into another binding, a field or a result, a
+// capture by a nested function or handler, a `match` on it) leaves it out.
+//
+// An inlined call's reference parameter bound to an integer variable, or to
+// such a parameter, stands for it (OM_INT_ALIAS, per body): its reads are
+// the variable's value and its writes the variable's. The variable's
+// address is taken there, so a write through any other reference that may
+// reach it already makes it a new value (reachable_ints).
+namespace bce;
+import core.core;
+import demand.core;
+import .bce;
+import demand.bce;
+import core.list;
+import .bce_owners;
+import front.clone_walk;
+import core.core_ast_nodes;
+import core.core_ast_ints;
+import .bce_sets;
+import .bce_state;
+
+// OM_REF_INTS holds the parameters modelled, filled once by find_ref_ints.
+fn is_ref_int(v: i64) -> bool {
+    return v >= 0 && om_has(OM_REF_INTS, v);
+}
+
+// The integer variable reference v stands for, -1 for none.
+fn int_alias_target(v: i64) -> i64 {
+    if v < 0 {
+        return -1;
+    }
+    return om_get(OM_INT_ALIAS, v);
+}
+
+// The variable a write through v, or v itself, changes, when bce models it:
+// a modelled parameter, or what an inlined reference parameter stands for.
+fn int_write_target(v: i64) -> i64 {
+    if is_ref_int(v) {
+        return v;
+    }
+    return int_alias_target(v);
+}
+
+// An `excl i64&` (no pool, not optional).
+fn ref_int_type(t: i64) -> bool {
+    if t < 0 || !core::Core::types()[t].excl_ {
+        return false;
+    }
+    return ref_to_i64(t);
+}
+
+fn ref_to_i64(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Ref r => {
+            if r.optional || r.pool >= 0 || r.sub < 0 {
+                return false;
+            }
+            match core::Core::types()[r.sub].kind {
+                PrimInt p => {
+                    return p.v == core::IntStorage.I64;
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+fn names_var(n: i64, v: i64) -> bool {
+    if n < 0 {
+        return false;
+    }
+    match core::Core::nodes()[n].kind {
+        Ident _ => {
+            return core::Core::nodes()[n].vdef == v;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// `v` or `&v`.
+fn lends_var(n: i64, v: i64) -> bool {
+    if names_var(n, v) {
+        return true;
+    }
+    match core::Core::nodes()[n].kind {
+        Unary u => {
+            return u.op == core::TType.BitAnd && names_var(u.expr, v);
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+fn mentions_var(n: i64, v: i64) -> bool {
+    if n < 0 {
+        return false;
+    }
+    if names_var(n, v) {
+        return true;
+    }
+    var found = false;
+    clone::children(n) {
+        ch => if !found && mentions_var(ch, v) {
+            found = true;
+        }
+    };
+    return found;
+}
+
+// A read of the value: `v` itself, else whatever n is, judged by ref_uses_ok.
+fn read_ok(n: i64, v: i64, body: i64) -> bool {
+    return names_var(n, v) || ref_uses_ok(n, v, body);
+}
+
+// An inlined call's reference parameter bound to v at decl n: a `let` of an
+// i64 reference whose own uses in body are ones the model follows.
+fn inline_alias_ok(n: i64, body: i64) -> bool {
+    let defs = core::defs_of(n);
+    if !core::Core::nodes()[n].inline_arg || core::len(defs) != 1 {
+        return false;
+    }
+    let d = core::at(defs, 0);
+    let vd = core::Core::vardefs()[d];
+    if vd.is_var || vd.captured || vd.ty < 0 || !ref_to_i64(vd.ty) {
+        return false;
+    }
+    return ref_uses_ok(body, d, body);
+}
+
+// Whether every use of v in n (within the spec body `body`) is one the
+// model follows (above).
+fn ref_uses_ok(n: i64, v: i64, body: i64) -> bool {
+    if n < 0 {
+        return true;
+    }
+    match core::Core::nodes()[n].kind {
+        Ident _ => {
+            return core::Core::nodes()[n].vdef != v;
+        },
+        FunVal _ => {
+            return !mentions_var(n, v);
+        },
+        WithExpr _ => {
+            return !mentions_var(n, v);
+        },
+        IncDec d => {
+            return names_var(d.lhs, v) || ref_uses_ok(d.lhs, v, body);
+        },
+        Assign a => {
+            let w = a.op == core::TType.Assign || a.op == core::TType.PlusEq
+                || a.op == core::TType.MinusEq || a.op == core::TType.MulEq;
+            let lhs_ok = if names_var(a.lhs, v) {
+                w
+            } else {
+                ref_uses_ok(a.lhs, v, body)
+            };
+            let rhs_ok = if names_var(a.rhs, v) {
+                a.op != core::TType.DotAssign
+            } else {
+                ref_uses_ok(a.rhs, v, body)
+            };
+            return lhs_ok && rhs_ok;
+        },
+        Call c => {
+            if !ref_uses_ok(c.callee, v, body) || !ref_uses_ok(c.trailing, v, body) {
+                return false;
+            }
+            for i in 0..core::len(c.args) {
+                let a = core::at(c.args, i);
+                // A lend to a call whose result may hold a reference into
+                // the target outlives the call: not followed.
+                if lends_var(a, v) && !lend_result_ok(n, lend_target(v)) {
+                    return false;
+                }
+                if !lends_var(a, v) && !ref_uses_ok(a, v, body) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        Binary b => {
+            return read_ok(b.lhs, v, body) && read_ok(b.rhs, v, body);
+        },
+        Unary u => {
+            if u.op == core::TType.Minus || u.op == core::TType.Plus || u.op == core::TType.BitNot {
+                return read_ok(u.expr, v, body);
+            }
+            return ref_uses_ok(u.expr, v, body);
+        },
+        AsCast c => {
+            return read_ok(c.expr, v, body);
+        },
+        Index x => {
+            return ref_uses_ok(x.obj, v, body) && read_ok(x.idx, v, body);
+        },
+        SliceExpr s => {
+            return ref_uses_ok(s.obj, v, body) && read_ok(s.lo, v, body) && read_ok(s.hi, v, body);
+        },
+        VarDecl vd => {
+            let defs = core::defs_of(n);
+            for i in 0..core::len(vd.inits) {
+                let init = core::at(vd.inits, i);
+                if lends_var(init, v) && core::len(vd.inits) == 1 && inline_alias_ok(n, body) {
+                    continue;
+                }
+                if names_var(init, v) {
+                    if vd.by_ref || core::len(defs) != core::len(vd.inits) {
+                        return false;
+                    }
+                    let dt = core::Core::vardefs()[core::at(defs, i)].ty;
+                    if dt < 0 {
+                        return false;
+                    }
+                    match core::Core::types()[dt].kind {
+                        PrimInt _ => {},
+                        _ => {
+                            return false;
+                        },
+                    }
+                } else if !ref_uses_ok(init, v, body) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        _ => {},
+    }
+    var ok = true;
+    clone::children(n) {
+        ch => if ok && !ref_uses_ok(ch, v, body) {
+            ok = false;
+        }
+    };
+    return ok;
+}
+
+// Fills OM_REF_INTS from every live spec's parameters.
+fn find_ref_ints() {
+    om_clear(OM_REF_INTS);
+    let nf = core::Core::fnspecs().len;
+    for sp in 0..nf {
+        let s = core::spec_at(sp);
+        if !s.live || s.body < 0 {
+            continue;
+        }
+        for j in 0..core::len(s.params) {
+            let p = core::at(s.params, j);
+            let vd = core::Core::vardefs()[p];
+            if vd.captured || vd.is_global || vd.ty < 0 || !ref_int_type(vd.ty) {
+                continue;
+            }
+            if ref_uses_ok(s.body, p, s.body) {
+                om_add(OM_REF_INTS, p);
+            }
+        }
+    }
+}
+
+// An inlined call's reference parameter d bound to the variable x by decl
+// n (bce_mark): what d stands for, if bce models it.
+fn note_int_alias(n: i64, d: i64, x: i64) {
+    let dt = core::Core::vardefs()[d].ty;
+    if !core::Core::nodes()[n].inline_arg || core::Core::vardefs()[d].is_var || dt < 0 {
+        return;
+    }
+    var target = int_alias_target(x);
+    if target < 0 && is_ref_int(x) {
+        target = x;
+    }
+    if target < 0 {
+        let xt = core::Core::vardefs()[x].ty;
+        if xt >= 0 && core::type_ref_sub(core::Core::types()[xt]) < 0 && int_base_var(x) {
+            target = x;
+        }
+    }
+    if target < 0 {
+        return;
+    }
+    // The same integer type: its terms are the target's.
+    let sub = core::type_ref_sub(core::Core::types()[dt]);
+    var tt = core::Core::vardefs()[target].ty;
+    if is_ref_int(target) {
+        tt = core::type_ref_sub(core::Core::types()[tt]);
+    }
+    if prim_storage(sub) < 0 || prim_storage(sub) != prim_storage(tt) {
+        return;
+    }
+    om_set(OM_INT_ALIAS, d, target);
+}
+
+// A machine integer type's storage as a number, -1 for none.
+fn prim_storage(t: i64) -> i64 {
+    if t < 0 {
+        return -1;
+    }
+    match core::Core::types()[t].kind {
+        PrimInt p => {
+            return core::int_bits(p.v) * 2 + (if core::intstorage_is_unsigned(p.v) {
+                1
+            } else {
+                0
+            });
+        },
+        _ => {
+            return -1;
+        },
+    }
+}
+
+// A call lends each modelled variable a reference argument names: whatever
+// the callee does, the value after the call is a new one.
+fn kill_ref_int_args(c: i64) {
+    var an = core::arg_nodes(c);
+    match core::Core::nodes()[c].kind {
+        Call k => {
+            if k.trailing >= 0 {
+                an = core::push(an, k.trailing);
+            }
+        },
+        _ => {},
+    }
+    for i in 0..core::len(an) {
+        var a = core::at(an, i);
+        match core::Core::nodes()[a].kind {
+            Unary u => {
+                if u.op == core::TType.BitAnd {
+                    a = u.expr;
+                }
+            },
+            _ => {},
+        }
+        let v = core::Core::nodes()[a].vdef;
+        if names_var(a, v) {
+            let t = int_write_target(v);
+            if t >= 0 {
+                kill_int_var(t);
+            }
+        }
+    }
+}
+
+// The type of what a lend of v lends: a reference's referent, else v's own.
+fn lend_target(v: i64) -> i64 {
+    let t = core::Core::vardefs()[v].ty;
+    if t >= 0 {
+        match core::Core::types()[t].kind {
+            Ref r => {
+                return r.sub;
+            },
+            _ => {},
+        }
+    }
+    return t;
+}
