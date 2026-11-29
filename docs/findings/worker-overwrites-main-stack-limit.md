@@ -1,5 +1,7 @@
 # A worker's start overwrites the main thread's stack limit
 
+Worker threads: `docs/design/language/11.2-concurrency.md`.
+
 `gs_thread_main` (`crates/honk0/src/runtime/threads.rs`) calls
 `gs_native_stack_init()` before setting `gs_current_thread_id`, so
 `GS_SET_STACK_LIMIT` also stores the worker's limit into the global

@@ -28,10 +28,6 @@ Both accept `unlink(head)`, the same program with self-relative links
 `unlink` is written inline in `run`. Goose accepts the same LRU shape
 (its `bench/goose/lru.goose`, a `reusable` global pool).
 
-The LRU benchmark port re-derives each node from its index before
-unlinking it, a subtraction and a bounds check per use that Goose's row
-does not pay.
-
 Options: accept the store (a reference loaded from a pool-relative link
 has the pool as its exact root whatever the reference it was loaded
 through, §9.2's exact roots), or state in

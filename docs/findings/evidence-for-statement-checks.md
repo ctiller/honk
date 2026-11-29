@@ -1,9 +1,11 @@
 # Evidence for checks that no expression holds
 
-Proofs §4.1 makes every `Check` an obligation that, unproven by
+Proofs §4.1 (`docs/design/04-proofs-and-lean-kernel.md`) makes every `Check` an obligation that, unproven by
 automation, needs `by { ... }`, and gives the forms `e by { ... }`,
 `assert P by { ... };`, contract `by`s, a function's trailing `by`, and
-block proofs (`{ ... } by { ... }`). Language §9.3 and §14.1 leave three
+block proofs (`{ ... } by { ... }`). Language §9.3 and §14.1
+(`docs/design/language/09.3-runtime-checks.md`,
+`docs/design/language/14.1-statements-and-expressions.md`) leave three
 kinds of check without an expression of their own:
 
 1. **Assignment statements.** `x += y`, `x++`, `x--` and a whole

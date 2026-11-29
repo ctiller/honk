@@ -1,9 +1,10 @@
 # Is a global constant's value a fact for proofs?
 
-proofs §4.2's floor lists the facts automation starts from: contracts,
+proofs §4.2's floor (`docs/design/04.2-proof-automation.md`) lists the facts automation starts from: contracts,
 parameter refinements, each initialization or assignment of a *local* or
 struct field, branch and loop conditions, asserts, invariants. A global
-constant (`let V = 1000000;`, language §11.1, never modified) is not on
+constant (`let V = 1000000;`, language §11.1,
+`docs/design/language/11.1-modules-and-globals.md`, never modified) is not on
 the list, and neither is a refinement written on one
 (`let V: i64 where it > 0 = 1000000;`). honkc follows the floor: `V > 0`
 is unprovable, and even `assert V > 0 by { runtime_check(); };` stops
