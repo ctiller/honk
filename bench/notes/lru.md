@@ -3,9 +3,11 @@
 State at ed2de2b69: 153.9 instructions per operation inside the executable
 (bench/icount.c, N = 100000, `setarch -R`); clang's whole loop is about 84.
 Since then (2026-11-29): the port's masks are `i64` (below) and be/opt
-narrow splits the slot load (below): 142.2/op. The groups below still give
-the ed2de2b69 counts unless they say otherwise; a full re-itemisation of
-the miss and evict paths (about 44.6/op) is still owed.
+narrow splits the slot load (below): 142.2/op; `find`'s proved `ensures`
+drops `run`'s `slots[at]` check, and is itself no longer checked at run
+time (only `runtime_check()` evidence checks, proofs §4.1): 138.2/op. The
+groups below still give the ed2de2b69 counts unless they say otherwise; a
+full re-itemisation of the miss and evict paths (about 44.6/op) is still owed.
 
 Standard (Craig, 2026-11-29): no bounds, overflow or `as` check is a final
 "required" entry. Each hot one must be removable by a proof added to the
@@ -48,16 +50,18 @@ the invalidation path (0.06), the hit path (0.62) or the miss path (0.32).
   (bce_domain_terms.honk ranged_op_term). The port's old `u64` mask, its
   `as u64`/`as!` casts and the call to `home` hid that from bce; the port
   now writes the mask as `i64` and `home` out in `find`.
-- **Bounds check on `slots[at]` in `run`** (1.0/op): `find`'s result is
-  its masked `i`, so `ensures 0 <= result && result < slots.len` holds.
-  honkc gaps: an `ensures` of a function that is not `verified` is checked
-  at every return whatever its trailing `by` says (front/
-  runtime_contracts.honk lower_runtime_contracts), so `by { sorry(..); }`
-  does not even drop that check, and nothing turns a callee's `ensures`
-  into a fact at the call. An `assert at < slots.len by { sorry(..); }`
-  after the call does drop the check (tried); proof automation cannot yet
-  prove `k & mask >= 0` (review's m4.honk), a prover gap for the real
-  proof.
+- **Bounds check on `slots[at]` in `run`** (was 1.0/op): gone, by a real
+  proof. `find` now `requires slots.len > 0` (the prover shows it at each
+  call) and `ensures 0 <= result && result < slots.len`, with the probe's
+  `invariant 0 <= i && i < slots.len` and the return inside the loop. Gaps
+  closed for it: honkc checked every decidable `ensures` at run time
+  whatever its evidence (now only `runtime_check()` evidence does, as 04
+  says), bce takes a callee's `ensures` as facts about the call's result
+  (bce_ensures.honk), and the prover knows `0 <= l & r <= r` for `r >= 0`
+  (proof_bitwise.honk). 142.2 -> 138.2/op.
+  Still a prover gap: after a `loop` left by `break` nothing is assumed
+  (proof_loops.honk exec_loop_expr), so the ensures could not be proved
+  with the old `break; ... return i;` shape.
 - **Checked `as` conversions**: the mask's `as u64` is gone with the
   `i64` mask (the `len > 0` guard replaces its test). `key as u64` in
   the hash (`cmp $0; jl`, 1.0) remains. On a miss, `key as i32` and `(key % 1000) as i32`
