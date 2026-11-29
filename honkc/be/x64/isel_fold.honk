@@ -132,7 +132,7 @@ fn amode_at(vc: const VCode&, i: i64, any: bool) -> Amode / { ir::Ir } {
     let a = ir::arg(i, ak);
     let none = Amode { base: a, disp: n.imm };
     let d = def_inst(a);
-    if slot_addr(a) || d < 0 || ir::Ir::insts()[d].op != ir::Op.Iadd || vc.uses[vidx(vc, a)] != 1 || ir::Ir::insts()[d].blk != n.blk {
+    if slot_addr(a) || d < 0 || ir::Ir::insts()[d].op != ir::Op.Iadd || (vc.uses[vidx(vc, a)] != 1 && !is_fused(vc, d)) || ir::Ir::insts()[d].blk != n.blk {
         return none;
     }
     let x = ir::arg(d, 0);
@@ -215,16 +215,33 @@ fn flag_to_branch(vc: const VCode&, i: i64) -> bool / { ir::Ir } {
     return b.op == ir::Op.Brif && ir::arg(n.next, 0) == flag && vc.uses[vidx(vc, flag)] == 1;
 }
 
+// Whether address iadd d gives every memory operand the one form,
+// whatever its displacement: neither operand a constant nor a foldable
+// `z + c` (amode_at then takes [x + y*scale] for each user alike).
+fn same_form(vc: const VCode&, d: i64) -> bool / { ir::Ir } {
+    let x = ir::arg(d, 0);
+    let y = ir::arg(d, 1);
+    let blk = ir::Ir::insts()[d].blk;
+    let zx, cx, ox = offset_of(vc, x, blk);
+    let zy, cy, oy = offset_of(vc, y, blk);
+    return !imm_const(x) && !imm_const(y) && ox < 0 && oy < 0;
+}
+
 // The folding decisions over function f, once uses are counted: address
 // computations a memory operand takes are marked fused (not lowered),
 // flags a branch reads are marked in flag_br. A scaling every use of which
 // is a memory operand's index, whatever its block, is fused first: each
 // operand scales its operand itself (free in [base + index * scale]).
+// So is an address iadd every use of which is the address of a load or
+// store in its block (be/opt narrow's halves of one word): each takes
+// its sum as its own memory operand.
 fn fold_decide(f: i64, vc: VCode&) / { ir::Ir } {
     let fr = ir::Ir::funcs()[f];
     vc.rmw.resize(vc.fused.len, false);
     var folds: i64[>..] = [];
     folds.resize(vc.fused.len, 0);
+    var adds: i64[>..] = [];
+    adds.resize(vc.fused.len, 0);
     for k in 0..fr.layout.n {
         var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
         while i >= 0 {
@@ -233,6 +250,16 @@ fn fold_decide(f: i64, vc: VCode&) / { ir::Ir } {
                 let m = amode_at(vc, i, true);
                 if m.mul >= 0 {
                     folds[inst_index(vc, m.mul)]++;
+                }
+                let a = ir::arg(i, if op == ir::Op.Load {
+                    0
+                } else {
+                    1
+                });
+                let d = def_inst(a);
+                if d >= 0 && !slot_addr(a) && ir::Ir::insts()[d].op == ir::Op.Iadd && ir::Ir::insts()[d].blk == ir::Ir::insts()[i].blk
+                    && vc.uses[vidx(vc, a)] > 1 && same_form(vc, d) {
+                    adds[inst_index(vc, d)]++;
                 }
             }
             i = ir::Ir::insts()[i].next;
@@ -243,6 +270,9 @@ fn fold_decide(f: i64, vc: VCode&) / { ir::Ir } {
         while i >= 0 {
             let x = inst_index(vc, i);
             if folds[x] > 0 && folds[x] == vc.uses[vidx(vc, ir::res(i, 0))] {
+                vc.fused[x] = true;
+            }
+            if adds[x] > 0 && adds[x] == vc.uses[vidx(vc, ir::res(i, 0))] {
                 vc.fused[x] = true;
             }
             i = ir::Ir::insts()[i].next;
@@ -320,9 +350,10 @@ fn div_pow2(i: i64) -> i64 / { ir::Ir } {
     return k;
 }
 
-// The load an extension i takes over: a single-use int load right before
-// it that does not extend (it reads its type's width), so the two are
-// one extending load; else -1.
+// The load an extension i takes over: a single-use int load before it in
+// its block, with at most 4 instructions between, each a load or pure
+// (nothing between writes memory), that does not extend (it reads its
+// type's width), so the two are one extending load; else -1.
 fn ext_load(vc: const VCode&, i: i64) -> i64 / { ir::Ir } {
     let n = ir::Ir::insts()[i];
     if n.op != ir::Op.Uextend && n.op != ir::Op.Sextend {
@@ -334,8 +365,17 @@ fn ext_load(vc: const VCode&, i: i64) -> i64 / { ir::Ir } {
         return -1;
     }
     let ld = ir::Ir::insts()[d];
-    if ld.op != ir::Op.Load || ld.next != i || be::ty_is_float(ld.ty) || 8 * ld.size != 8 * be::ty_size(ld.ty) {
+    if ld.op != ir::Op.Load || ld.blk != n.blk || be::ty_is_float(ld.ty) || 8 * ld.size != 8 * be::ty_size(ld.ty) {
         return -1;
+    }
+    var j = ld.next;
+    var k = 0;
+    while j != i {
+        if j < 0 || k >= 4 || !(pure(ir::Ir::insts()[j].op) || ir::Ir::insts()[j].op == ir::Op.Load) {
+            return -1;
+        }
+        j = ir::Ir::insts()[j].next;
+        k += 1;
     }
     return d;
 }
