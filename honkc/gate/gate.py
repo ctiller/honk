@@ -24,16 +24,187 @@ Items:
   branches  every worktree whose head has commits not on origin/main, or
             that has uncommitted changes: unlanded work
 """
-import argparse, os, re, subprocess, sys
+import argparse, concurrent.futures, os, re, shutil, subprocess, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 GATE = ROOT / "honkc" / "gate"
 LEVELS = ["-O0", "-O1", "-O2"]
 BACKENDS = {"c": [], "x64": ["--backend", "x64"], "ir": ["--backend", "ir"]}
-# Each gated testdata runner: its argv after `python3 <run.py>`, with
-# {honkc} and {out} substituted. A runner missing here fails the gate.
-RUNNERS = {}
+# Each gated testdata runner: the argv lists it runs with after
+# `python3 <run.py>`, one run per list, with {honkc}, {out} (a fresh
+# directory per run), {root} (the repository) and {honkfmt} (honkfmt, built
+# by the gate with honkc) substituted. A runner that compares against a
+# "baseline" compiler gets honkc itself: the gate has no other compiler.
+# A runner missing here fails the gate.
+RUNNERS = {
+    "honkc/bce/testdata/format_capacity/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/bce/testdata/overflow/run.py": [
+        ["--honkc", "{honkc}"],
+        ["--honkc", "{honkc}", "--x64"],
+    ],
+    "honkc/be/testdata/checked_reduction_width/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/be/testdata/conditional_reduction/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}", "--expect", "candidate"],
+    ],
+    "honkc/be/testdata/float_wrap/run.py": [
+        ["--compiler", "{honkc}", "--out", "{out}", "--expect", "candidate"],
+    ],
+    "honkc/be/testdata/lane_forward/run.py": [
+        ["--compiler", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/be/testdata/packed_float/run.py": [
+        ["--compiler", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/be/testdata/packed_forward/run.py": [
+        ["--compiler", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/be/testdata/packed_span/run.py": [
+        ["--compiler", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/be/testdata/pool_null/run.py": [
+        ["--compiler", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/be/testdata/vector_m2r/run.py": [
+        ["--compiler", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/cg/testdata/evaluation_order/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/cg/testdata/value_semantics/run.py": [
+        ["--honkc", "{honkc}"],
+    ],
+    "honkc/driver/testdata/dstack_alloc/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/driver/testdata/fix_evidence/run.py": [
+        ["--honkc", "{honkc}", "--honkfmt", "{honkfmt}"],
+    ],
+    "honkc/front/testdata/loader_current_dir/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/front/testdata/source_spans/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/opt/testdata/aggregate_pack/run.py": [
+        ["--compiler", "{honkc}", "--out", "{out}", "--expect", "candidate"],
+    ],
+    "honkc/opt/testdata/global_scalars/run.py": [
+        ["--compiler", "{honkc}", "--out", "{out}", "--expect", "candidate"],
+    ],
+    "honkc/opt/testdata/metadata_reuse/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/opt/testdata/opportunities/run.py": [
+        ["--compiler", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/opt/testdata/relative_null/run.py": [
+        ["--honkc", "{honkc}", "--baseline-honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/opt/testdata/relative_query/run.py": [
+        ["--honkc", "{honkc}", "--baseline-honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/opt/testdata/relative_read_query/run.py": [
+        ["--compiler", "{honkc}", "--baseline", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/opt/testdata/relative_store/run.py": [
+        ["--honkc", "{honkc}", "--baseline-honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/opt/testdata/saved_relative_null/run.py": [
+        ["--honkc", "{honkc}", "--baseline-honkc", "{honkc}", "--out", "{out}", "--native"],
+    ],
+    "honkc/opt/testdata/stride_reuse/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}", "--validation"],
+    ],
+    "honkc/proof/testdata/enum_discharge/run.py": [
+        ["--honkc", "{honkc}"],
+    ],
+    "honkc/tc/testdata/block_function_lends/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/call_tyargs/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/callee_empty_joins/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/callee_empty_slots/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/captured_parameter_lends/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/const_append/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/constant_types/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/default_field_identity/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/default_type_arguments/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/effect_defaults/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/exclusive_escape/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/exclusive_lends/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/global_extents/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/handler_lifetime/run.py": [
+        ["--honkc", "{honkc}"],
+    ],
+    "honkc/tc/testdata/holder_reset/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/init_order_constants/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/local_type_scopes/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/method_receivers/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/mixed_string_branches/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/nominal_defaults/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/nominal_lexical/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/optional_branch_context/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/owned_parameter_moves/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/owner_relay/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/scalar_ref_holders/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/self_array_holders/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/whole_array_borrow/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+}
 
 
 class Gate:
@@ -96,18 +267,36 @@ class Gate:
     def runners(self):
         found = sorted(ROOT.glob("honkc/**/testdata/*/run.py"))
         fails, detail = 0, []
+        work = ROOT / "target" / "gate"
+        honkfmt = work / "honkfmt"
+        work.mkdir(parents=True, exist_ok=True)
+        p = self.run([self.a.honkc, "build", "--stdlib", ROOT / "stdlib", "honkfmt/main.honk", "-o", honkfmt])
+        if p.returncode != 0:
+            fails += 1
+            detail.append(f"honkfmt does not build: {(p.stdout + p.stderr).decode(errors='replace').strip()[-160:]}")
+        jobs = []
         for r in found:
             rel = str(r.relative_to(ROOT))
             if rel not in RUNNERS:
                 fails += 1
                 detail.append(f"not gated: {rel}")
                 continue
-            out = ROOT / "target" / "gate" / rel.replace("/", "_")
-            argv = [x.format(honkc=self.a.honkc, out=out) for x in RUNNERS[rel]]
-            p = self.run(["python3", r, *argv])
+            for k, argv in enumerate(RUNNERS[rel]):
+                out = work / f"{rel.replace('/', '_')}.{k}"
+                shutil.rmtree(out, ignore_errors=True)
+                argv = [x.format(honkc=self.a.honkc, out=out, root=ROOT, honkfmt=honkfmt) for x in argv]
+                jobs.append((rel, r, argv))
+        # The runners are independent: several at once (cap.sh bounds them).
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            done = list(pool.map(lambda j: self.run(["python3", j[1], *j[2]]), jobs))
+        for (rel, _, argv), p in zip(jobs, done):
             if p.returncode != 0:
                 fails += 1
-                detail.append(f"failed: {rel}: {(p.stdout + p.stderr).decode(errors='replace').strip()[-160:]}")
+                detail.append(f"failed: {rel} {' '.join(argv[2:])}: "
+                              f"{(p.stdout + p.stderr).decode(errors='replace').strip()[-160:]}")
+        for rel in sorted(set(RUNNERS) - {str(r.relative_to(ROOT)) for r in found}):
+            fails += 1
+            detail.append(f"listed but missing: {rel}")
         self.record("runners", fails, detail)
 
     def caps(self):
