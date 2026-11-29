@@ -289,10 +289,15 @@ GS_API GS_NORETURN void gs_asfail_f(const char *why, double d, int f32, const ch
    free (the compiler guarantees this at emission). The failing arm's int64_t
    gives the result the type of (i) and an int64_t together, and its call is
    one the C compiler knows does not return, also where gs_idxfail is in the
-   runtime object. */
+   runtime object.
+   The compare is a call so that a check the operands' types already decide
+   (a u8 index into 256 elements, an unsigned bound against 0: every check
+   stays at -O0) is no -Wtype-limits error; the C compiler folds it alike. */
+static inline int gs_idx_lt(uint64_t i, uint64_t n) { return i < n; }
+static inline int gs_idx_le(uint64_t i, uint64_t n) { return i <= n; }
 #define GS_IDX(i, n, f, l) \
-    ((uint64_t)(i) < (uint64_t)(n) ? (i) \
-                                   : (gs_idxfail((int64_t)(i), (n), (f), (l)), (int64_t)0))
+    (gs_idx_lt((uint64_t)(i), (uint64_t)(n)) ? (i) \
+                                            : (gs_idxfail((int64_t)(i), (n), (f), (l)), (int64_t)0))
 
 /* Statically unreachable spots (e.g. an ADT tag no variant matches): checked
    under GS_DEBUG, an optimizer hint without it. */
