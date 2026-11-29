@@ -1,0 +1,553 @@
+// Copy forwarding (Validated). A stack slot S whose address does not
+// escape (hoist.honk's escaping), every store to which lies in one block
+// B and stores, at S + c, the value of a load of the same size from
+// R + d + c (one root R and one d for all of them: a copy of the memory
+// at R + d into S, as `for e in log` or `let e = a[i]` makes for an
+// aggregate), with nothing from the copy's first load to its last store
+// that may write the bytes it copies (no call that may write, no stack
+// check, every other store disjoint: hoist.honk's mem_disjoint) nor read
+// S, holds after the copy what R + d held then. A load of S at c (n
+// bytes, each one the copy wrote) that B dominates, after the copy if in
+// B, to which no path from the copy passes a write that may reach the
+// bytes the copy read, reads what R + d + c holds when it runs: it
+// becomes a load of R + d + c (its type, size and extension kept). R
+// is defined before the copy's loads and B dominates the load, so R
+// dominates it, holding what it held at the copy. When every load of S
+// has become one, the copy's stores go (nothing reads S), and its loads
+// whose values nothing else uses go too: a load whose value is unused
+// has no effect (be/lower loads only memory the program holds). A slot
+// whose copy reads a slot this round changes waits for the next round.
+// cfwd_check derives each rewrite again from the snapshot, finding the
+// clear paths by a forward dataflow where cfwd_func walks the region
+// between the copy and the load.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.verify;
+import .util;
+import .fold;
+import .vsnap;
+import .vpass;
+import .thread;
+import .combine;
+import .hoist;
+import .narrow;
+
+// Slot S's copy: the layout position of B, the snapshot indices of its
+// first load and last store, R, d, and the span [lo, hi) of S it writes
+// (pos -1: S has none).
+struct CfGroup {
+    pos: i64 = -1,
+    first: i64 = -1,
+    last: i64 = -1,
+    root: i64 = -1,
+    d: i64 = 0,
+    lo: i64 = 0,
+    hi: i64 = 0,
+}
+
+// What the pass and its validator read off the snapshot: per instruction
+// its layout position, and for a load or store of a slot the slot (local
+// number, else -1) and the offset in it; per slot its stores (slot sl's
+// at sst[sl]..sst[sl + 1] in stl); per layout position its successors
+// and predecessors (positions).
+root struct CfIndex {
+    qpos: i64[>..<] = [],
+    qslot: i64[>..<] = [],
+    qoff: i64[>..<] = [],
+    sst: i64[>..<] = [],
+    stl: i64[>..<] = [],
+    sstart: i64[>..<] = [],
+    succ: i64[>..<] = [],
+    pstart: i64[>..<] = [],
+    pred: i64[>..<] = [],
+}
+
+fn cf_index(f: i64, s: Snap&, x: CfIndex&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let n = s.insts.len;
+    x.qpos.resize(n, -1);
+    x.qslot.resize(n, -1);
+    x.qoff.resize(n, 0);
+    for p in 0..s.blocks.len {
+        for q in s.bstart[p]..s.bstart[p + 1] {
+            x.qpos[q] = p;
+            let r = s.recs[q];
+            if r.op == ir::Op.Load || r.op == ir::Op.Store {
+                let j = if r.op == ir::Op.Load {
+                    0
+                } else {
+                    1
+                };
+                let sl, off = slot_off(fr.vbase + s.ops[s.ostart[q] + j]);
+                if sl >= 0 && small(off + r.imm) {
+                    x.qslot[q] = sl - fr.sbase;
+                    x.qoff[q] = off + r.imm;
+                }
+            }
+        }
+    }
+    x.sst.resize(fr.nslots + 1, 0);
+    for q in 0..n {
+        if x.qslot[q] >= 0 && s.recs[q].op == ir::Op.Store {
+            x.sst[x.qslot[q] + 1] += 1;
+        }
+    }
+    for sl in 0..fr.nslots {
+        x.sst[sl + 1] += x.sst[sl];
+    }
+    x.stl.resize(x.sst[fr.nslots], 0);
+    var at: i64[>..<] = [];
+    for sl in 0..fr.nslots {
+        at.push(x.sst[sl]);
+    }
+    for q in 0..n {
+        let sl = x.qslot[q];
+        if sl >= 0 && s.recs[q].op == ir::Op.Store {
+            x.stl[at[sl]] = q;
+            at[sl] += 1;
+        }
+    }
+    // Edges as (from, to) pairs, then grouped both ways.
+    let nb = s.blocks.len;
+    var ef: i64[>..<] = [];
+    var et: i64[>..<] = [];
+    var tmp: i64[>..<] = [];
+    for p in 0..nb {
+        tmp.clear();
+        ir::successors(ir::Ir::blocks()[s.blocks[p]].last, tmp);
+        for b in tmp {
+            let t = s.pos[b - fr.bbase];
+            if t >= 0 {
+                ef.push(p);
+                et.push(t);
+            }
+        }
+    }
+    x.sstart.resize(nb + 1, 0);
+    x.pstart.resize(nb + 1, 0);
+    for k in 0..ef.len {
+        x.sstart[ef[k] + 1] += 1;
+        x.pstart[et[k] + 1] += 1;
+    }
+    for p in 0..nb {
+        x.sstart[p + 1] += x.sstart[p];
+        x.pstart[p + 1] += x.pstart[p];
+    }
+    x.succ.resize(ef.len, 0);
+    x.pred.resize(ef.len, 0);
+    var sa: i64[>..<] = [];
+    var pa: i64[>..<] = [];
+    for p in 0..nb {
+        sa.push(x.sstart[p]);
+        pa.push(x.pstart[p]);
+    }
+    for k in 0..ef.len {
+        x.succ[sa[ef[k]]] = et[k];
+        sa[ef[k]] += 1;
+        x.pred[pa[et[k]]] = ef[k];
+        pa[et[k]] += 1;
+    }
+}
+
+// Slots whose every access cfwd cannot see marked as escaping, beyond
+// escaping's: a value made from a slot's address in any way (through any
+// instruction but a load, whose result is what memory held, or a block
+// call) used other than as a load's or store's
+// address that slot_off resolves to that slot, or as the first operand
+// of an iadd of a constant whose result slot_off resolves (a large
+// constant or a long chain defeats slot_off, and escaping would let it
+// by).
+fn cf_opaque(f: i64, s: Snap&, esc: bool[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var taint: i64[>..<] = [];
+    taint.resize(s.nvals, -1);
+    var ch = true;
+    while ch {
+        ch = false;
+        for q in 0..s.insts.len {
+            let r = s.recs[q];
+            var t = if r.op == ir::Op.StackAddr {
+                r.ref - fr.sbase
+            } else {
+                -1
+            };
+            for j in s.ostart[q]..s.ostart[q + 1] {
+                if t < 0 {
+                    t = taint[s.ops[j]];
+                }
+            }
+            if t >= 0 && r.op != ir::Op.Load {
+                for k in s.rstart[q]..s.rstart[q + 1] {
+                    if taint[s.res[k]] < 0 {
+                        taint[s.res[k]] = t;
+                        ch = true;
+                    }
+                }
+            }
+        }
+        // Block parameters passed a tainted value.
+        for p in 0..s.blocks.len {
+            let t = ir::Ir::blocks()[s.blocks[p]].last;
+            let q = hm_get(s.hkeys, s.hvals, t);
+            if q < 0 {
+                continue;
+            }
+            var o = s.ostart[q] + s.recs[q].args.n;
+            for c in s.cstart[q]..s.cstart[q + 1] {
+                let tp = s.pos[s.cdest[c] - fr.bbase];
+                for j in 0..s.cn[c] {
+                    let tv = taint[s.ops[o + j]];
+                    if tv >= 0 && tp >= 0 && s.pstart[tp] + j < s.pstart[tp + 1] && taint[s.params[s.pstart[tp] + j]] < 0 {
+                        taint[s.params[s.pstart[tp] + j]] = tv;
+                        ch = true;
+                    }
+                }
+                o += s.cn[c];
+            }
+        }
+    }
+    for q in 0..s.insts.len {
+        let r = s.recs[q];
+        let na = r.args.n;
+        for j in s.ostart[q]..s.ostart[q + 1] {
+            let t = taint[s.ops[j]];
+            if t < 0 {
+                continue;
+            }
+            let k = j - s.ostart[q];
+            let a = fr.vbase + s.ops[j];
+            var fine = false;
+            if k < na && ((r.op == ir::Op.Load && k == 0) || (r.op == ir::Op.Store && k == 1)) {
+                let sl, off = slot_off(a);
+                fine = sl - fr.sbase == t && small(off + r.imm);
+            } else if k == 0 && na == 2 && r.op == ir::Op.Iadd && s.rstart[q + 1] == s.rstart[q] + 1 {
+                let kk, isk = const_val(fr.vbase + s.ops[j + 1]);
+                let sl, off = slot_off(fr.vbase + s.res[s.rstart[q]]);
+                fine = isk && sl - fr.sbase == t;
+            }
+            if !fine {
+                esc[t] = true;
+            }
+        }
+    }
+}
+
+// Whether snapshot instruction q may write any of the bytes g copied.
+fn cf_writes(f: i64, cfg: Config, s: Snap&, esc: const bool[:], g: CfGroup, q: i64) -> bool / { ir::Ir } {
+    let r = s.recs[q];
+    if r.op == ir::Op.Store {
+        let a = ir::Ir::funcs()[f].vbase + s.ops[s.ostart[q] + 1];
+        return !mem_disjoint(f, cfg, esc, g.root, g.d + g.lo, g.hi - g.lo, a, r.imm, r.size);
+    }
+    if r.op == ir::Op.Call {
+        return call_writes(cfg, s.insts[q]);
+    }
+    return r.op == ir::Op.CallIndirect || r.op == ir::Op.StackCheck;
+}
+
+// Whether any of snapshot instructions from..to-1 may write what g copied.
+fn cf_dirty(f: i64, cfg: Config, s: Snap&, esc: const bool[:], g: CfGroup, from: i64, to: i64) -> bool / { ir::Ir } {
+    for q in from..to {
+        if cf_writes(f, cfg, s, esc, g, q) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Slot sl's (local) copy as the snapshot has it.
+fn cf_group(f: i64, cfg: Config, s: Snap&, defk: const i64[:], esc: const bool[:], x: CfIndex&, sl: i64) -> CfGroup / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var g = CfGroup {};
+    if esc[sl] || x.sst[sl] == x.sst[sl + 1] {
+        return g;
+    }
+    var n = 0;
+    for k in x.sst[sl]..x.sst[sl + 1] {
+        let q = x.stl[k];
+        let size = s.recs[q].size;
+        let lq = sdef(defk, s.ops[s.ostart[q]]);
+        if lq < 0 || lq > q || x.qpos[lq] != x.qpos[q] || s.recs[lq].op != ir::Op.Load || s.recs[lq].size != size || s.recs[lq].args.n != 1 {
+            return CfGroup {};
+        }
+        let rt, ro = mem_root(fr.vbase + s.ops[s.ostart[lq]]);
+        let e = ro + s.recs[lq].imm;
+        let c = x.qoff[q];
+        if !small(e) {
+            return CfGroup {};
+        }
+        if n == 0 {
+            g = CfGroup { pos: x.qpos[q], first: lq, last: q, root: rt, d: e - c, lo: c, hi: c + size };
+        } else if x.qpos[q] != g.pos || rt != g.root || e - c != g.d {
+            return CfGroup {};
+        }
+        if lq < g.first {
+            g.first = lq;
+        }
+        if q > g.last {
+            g.last = q;
+        }
+        if c < g.lo {
+            g.lo = c;
+        }
+        if c + size > g.hi {
+            g.hi = c + size;
+        }
+        n += 1;
+    }
+    if !small(g.d) || !small(g.d + g.hi) {
+        return CfGroup {};
+    }
+    let k, rs, ri = root_kind(g.root);
+    if k == 1 && rs - fr.sbase == sl {
+        return CfGroup {};
+    }
+    for q in g.first..g.last + 1 {
+        if x.qslot[q] == sl {
+            if s.recs[q].op == ir::Op.Load {
+                return CfGroup {};
+            }
+        } else if cf_writes(f, cfg, s, esc, g, q) {
+            return CfGroup {};
+        }
+    }
+    return g;
+}
+
+// Whether each of the n bytes of slot sl from c is one its copy writes.
+fn cf_covered(s: Snap&, x: CfIndex&, sl: i64, c: i64, n: i64) -> bool {
+    for b in c..c + n {
+        var w = false;
+        for k in x.sst[sl]..x.sst[sl + 1] {
+            let q = x.stl[k];
+            if x.qoff[q] <= b && b < x.qoff[q] + s.recs[q].size {
+                w = true;
+            }
+        }
+        if !w {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Per layout position, whether its block may write what g copied; a
+// block fwd leaves out counts as one that may.
+fn cf_bdirty(f: i64, cfg: Config, s: Snap&, esc: const bool[:], g: CfGroup, fwd: const bool[:], bd: bool[>..<]&) / { ir::Ir } {
+    bd.resize(s.blocks.len, false);
+    for p in 0..s.blocks.len {
+        bd[p] = !fwd[p] || cf_dirty(f, cfg, s, esc, g, s.bstart[p], s.bstart[p + 1]);
+    }
+}
+
+// The blocks reachable from g's block's successors without passing it.
+fn cf_fwd(s: Snap&, x: CfIndex&, g: CfGroup, fwd: bool[>..<]&) {
+    fwd.resize(s.blocks.len, false);
+    for p in 0..s.blocks.len {
+        fwd[p] = false;
+    }
+    var work: i64[>..<] = [];
+    for k in x.sstart[g.pos]..x.sstart[g.pos + 1] {
+        work.push(x.succ[k]);
+    }
+    while work.len > 0 {
+        let y = work.pop();
+        if y == g.pos || fwd[y] {
+            continue;
+        }
+        fwd[y] = true;
+        for k in x.sstart[y]..x.sstart[y + 1] {
+            work.push(x.succ[k]);
+        }
+    }
+}
+
+// Whether load q of a slot whose copy is g may read from g's source (the
+// pass's test): its bytes copied, B dominating it (after the copy if in
+// B), and no write on the way: in B after the copy, in q's block before
+// q, and in every block reachable from B's successors without passing B
+// (fwd) that reaches q's block without passing B. Each pass of q's block
+// before the one that reaches q lies on such a path.
+// (tail: whether B after the copy may write; rc: per block, whether its
+// region was found clear, 1, or not, 0, or not looked at yet, -1.)
+fn cf_load_ok(f: i64, cfg: Config, s: Snap&, esc: const bool[:], x: CfIndex&, g: CfGroup, bd: const bool[:], fwd: const bool[:], tail: bool, rc: i64[>..<]&, q: i64, idom: const i64[:], rpo: const i64[:]) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let sl = x.qslot[q];
+    if !cf_covered(s, x, sl, x.qoff[q], s.recs[q].size) || !small(x.qoff[q] + g.d) {
+        return false;
+    }
+    let p = x.qpos[q];
+    if p == g.pos {
+        return q > g.last && !cf_dirty(f, cfg, s, esc, g, g.last + 1, q);
+    }
+    let cl = s.blocks[p] - fr.bbase;
+    if rpo[cl] < 0 || !ir::dominates(s.blocks[g.pos] - fr.bbase, cl, idom) {
+        return false;
+    }
+    if tail || cf_dirty(f, cfg, s, esc, g, s.bstart[p], q) {
+        return false;
+    }
+    if rc[p] >= 0 {
+        return rc[p] == 1;
+    }
+    rc[p] = 0;
+    var back: bool[>..<] = [];
+    back.resize(s.blocks.len, false);
+    var work: i64[>..<] = [];
+    for k in x.pstart[p]..x.pstart[p + 1] {
+        work.push(x.pred[k]);
+    }
+    while work.len > 0 {
+        let y = work.pop();
+        if y == g.pos || !fwd[y] || back[y] {
+            continue;
+        }
+        if bd[y] {
+            return false;
+        }
+        back[y] = true;
+        for k in x.pstart[y]..x.pstart[y + 1] {
+            work.push(x.pred[k]);
+        }
+    }
+    rc[p] = 1;
+    return true;
+}
+
+fn cfwd_func(f: i64, cfg: Config, st: Stats&, s: Snap&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if fr.nslots == 0 {
+        return;
+    }
+    var esc: bool[>..<] = [];
+    escaping(f, esc);
+    cf_opaque(f, s, esc);
+    var defk: i64[>..<] = [];
+    snap_defs(s, defk);
+    var x = CfIndex {};
+    cf_index(f, s, x);
+    var nld: i64[>..<] = [];
+    nld.resize(fr.nslots, 0);
+    for q in 0..s.insts.len {
+        if x.qslot[q] >= 0 && s.recs[q].op == ir::Op.Load {
+            nld[x.qslot[q]] += 1;
+        }
+    }
+    var gs: CfGroup[>..<] = [];
+    gs.resize(fr.nslots, CfGroup {});
+    var any = false;
+    for sl in 0..fr.nslots {
+        if nld[sl] > 0 {
+            gs[sl] = cf_group(f, cfg, s, defk, esc, x, sl);
+            any = any || gs[sl].pos >= 0;
+        }
+    }
+    if !any {
+        return;
+    }
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    let nb = s.blocks.len;
+    var ok: bool[>..<] = [];
+    ok.resize(s.insts.len, false);
+    var nok: i64[>..<] = [];
+    nok.resize(fr.nslots, 0);
+    var bd: bool[>..<] = [];
+    var fwd: bool[>..<] = [];
+    var rc: i64[>..<] = [];
+    for sl in 0..fr.nslots {
+        let g = gs[sl];
+        if g.pos < 0 {
+            continue;
+        }
+        cf_fwd(s, x, g, fwd);
+        cf_bdirty(f, cfg, s, esc, g, fwd, bd);
+        let tail = cf_dirty(f, cfg, s, esc, g, g.last + 1, s.bstart[g.pos + 1]);
+        rc.resize(nb, -1);
+        for p in 0..nb {
+            rc[p] = -1;
+        }
+        for q in 0..s.insts.len {
+            if x.qslot[q] == sl && s.recs[q].op == ir::Op.Load && cf_load_ok(f, cfg, s, esc, x, g, bd, fwd, tail, rc, q, idom, rpo) {
+                ok[q] = true;
+                nok[sl] += 1;
+            }
+        }
+    }
+    // A slot whose copy reads a slot that changes waits.
+    var keep: bool[>..<] = [];
+    keep.resize(fr.nslots, false);
+    for sl in 0..fr.nslots {
+        if nok[sl] > 0 {
+            let k, t, ti = root_kind(gs[sl].root);
+            keep[sl] = !(k == 1 && nok[t - fr.sbase] > 0);
+        }
+    }
+    // (A test of the validator, Config.break_pass, reads a byte further on.)
+    var wrong = if cfg.break_pass == PASS_CFWD {
+        1
+    } else {
+        0
+    };
+    for q in 0..s.insts.len {
+        let sl = x.qslot[q];
+        if !ok[q] || !keep[sl] {
+            continue;
+        }
+        let i = s.insts[q];
+        ir::Ir::lists()[ir::Ir::insts()[i].args.first] = gs[sl].root;
+        ir::Ir::insts()[i].imm = x.qoff[q] + gs[sl].d + wrong;
+        wrong = 0;
+        st.copyfwd += 1;
+    }
+    // The copies nothing reads go, then their loads nothing else uses.
+    var gone: bool[>..<] = [];
+    gone.resize(s.insts.len, false);
+    var src: bool[>..<] = [];
+    src.resize(s.insts.len, false);
+    var anygone = false;
+    for sl in 0..fr.nslots {
+        if !keep[sl] || nok[sl] != nld[sl] {
+            continue;
+        }
+        for k in x.sst[sl]..x.sst[sl + 1] {
+            let q = x.stl[k];
+            gone[q] = true;
+            src[sdef(defk, s.ops[s.ostart[q]])] = true;
+            anygone = true;
+        }
+    }
+    if !anygone {
+        return;
+    }
+    cf_unlink(s, gone);
+    var uses: i64[>..<] = [];
+    use_counts(f, uses);
+    for q in 0..s.insts.len {
+        gone[q] = src[q] && uses[s.res[s.rstart[q]]] == 0;
+    }
+    cf_unlink(s, gone);
+}
+
+// Unlinks the snapshot's instructions marked gone, block by block.
+fn cf_unlink(s: Snap&, gone: const bool[:]) / { ir::Ir } {
+    for p in 0..s.blocks.len {
+        var prev = -1;
+        var i = ir::Ir::blocks()[s.blocks[p]].first;
+        while i >= 0 {
+            let nx = ir::Ir::insts()[i].next;
+            let q = hm_get(s.hkeys, s.hvals, i);
+            if q >= 0 && gone[q] {
+                unlink(i, prev);
+            } else {
+                prev = i;
+            }
+            i = nx;
+        }
+    }
+}

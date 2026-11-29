@@ -1,0 +1,219 @@
+// cfwd's validator (cfwd.honk): each rewrite derived again from the
+// snapshot, the clear paths found by a forward dataflow.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.verify;
+import .util;
+import .fold;
+import .vsnap;
+import .vpass;
+import .thread;
+import .combine;
+import .hoist;
+import .cfwd;
+
+// The validator (per compilation): the old instructions in their order,
+// unchanged, but for loads of slots now reading their copy's source and
+// copies gone. Each rewritten load: its slot's copy derived from the
+// snapshot (cf_group), its bytes copied, its block dominated by the
+// copy's (after the copy if the same), no write that may reach the
+// copied bytes on any path from the copy to it (a forward dataflow over
+// the snapshot's instructions), its address the copy's root and its
+// offset the copy's shift of its own, and that root no slot changed
+// here. Each gone store: a copy's whose every load was rewritten; each
+// gone load: the value of a gone store, unused now. Returns how many
+// checks fail.
+fn cfwd_check(f: i64, cfg: Config, s: Snap&) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !same_layout(f, s) {
+        return 1;
+    }
+    var keys: i64[>..] = [];
+    var vals: i64[>..] = [];
+    placed_now(f, keys, vals);
+    var used: bool[>..] = [];
+    used_now(f, used);
+    var bad = 0;
+    var rw: bool[>..<] = [];
+    rw.resize(s.insts.len, false);
+    var gone: bool[>..<] = [];
+    gone.resize(s.insts.len, false);
+    var now: i64[>..] = [];
+    var anyc = false;
+    for p in 0..s.blocks.len {
+        if !same_params(f, s, p) {
+            bad += 1;
+        }
+        var i = ir::Ir::blocks()[s.blocks[p]].first;
+        for q in s.bstart[p]..s.bstart[p + 1] {
+            if hm_get(keys, vals, s.insts[q]) < 0 {
+                gone[q] = true;
+                anyc = true;
+                continue;
+            }
+            if i != s.insts[q] {
+                return bad + 1;
+            }
+            let y = ir::Ir::insts()[i];
+            let old = s.recs[q];
+            let same = y.op == old.op && y.ty == old.ty && y.ref == old.ref && y.size == old.size && y.signed == old.signed;
+            if same && y.imm == old.imm && ops_now(f, s, q, now) && same_ops(s, q, now) && same_dests(s, q) {
+                i = y.next;
+                continue;
+            }
+            if same && old.op == ir::Op.Load && y.args.n == 1 && y.calls.n == 0 && y.facts == old.facts && y.results.n == 1
+                && ir::at(y.results, 0) - fr.vbase == s.res[s.rstart[q]] {
+                rw[q] = true;
+                anyc = true;
+            } else {
+                bad += 1;
+            }
+            i = y.next;
+        }
+        if i >= 0 {
+            bad += 1;
+        }
+    }
+    if !anyc || bad > 0 {
+        return bad;
+    }
+    var esc: bool[>..<] = [];
+    escaping(f, esc);
+    cf_opaque(f, s, esc);
+    var defk: i64[>..<] = [];
+    snap_defs(s, defk);
+    var x = CfIndex {};
+    cf_index(f, s, x);
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    // Per slot: its copy; whether a load of it was rewritten, a store of
+    // it gone, a load of it left as it was.
+    var gs: CfGroup[>..<] = [];
+    gs.resize(fr.nslots, CfGroup {});
+    var srw: bool[>..<] = [];
+    srw.resize(fr.nslots, false);
+    var sgone: bool[>..<] = [];
+    sgone.resize(fr.nslots, false);
+    var sleft: bool[>..<] = [];
+    sleft.resize(fr.nslots, false);
+    for q in 0..s.insts.len {
+        let sl = x.qslot[q];
+        if sl < 0 {
+            if rw[q] || gone[q] && s.recs[q].op == ir::Op.Store {
+                bad += 1;
+            }
+            continue;
+        }
+        if s.recs[q].op == ir::Op.Load {
+            if rw[q] {
+                srw[sl] = true;
+            } else {
+                sleft[sl] = true;
+            }
+        } else if gone[q] {
+            sgone[sl] = true;
+        }
+    }
+    for sl in 0..fr.nslots {
+        if srw[sl] || sgone[sl] {
+            gs[sl] = cf_group(f, cfg, s, defk, esc, x, sl);
+        }
+    }
+    let nb = s.blocks.len;
+    var bd: bool[>..<] = [];
+    var fwd: bool[>..<] = [];
+    var din: bool[>..<] = [];
+    var dout: bool[>..<] = [];
+    for sl in 0..fr.nslots {
+        if !srw[sl] {
+            continue;
+        }
+        let g = gs[sl];
+        if g.pos < 0 {
+            bad += 1;
+            continue;
+        }
+        let k, t, ti = root_kind(g.root);
+        if k == 1 && (srw[t - fr.sbase] || sgone[t - fr.sbase]) {
+            bad += 1;
+            continue;
+        }
+        // Whether a write that may reach the copied bytes may have run
+        // since the copy, on entry to each block (least fixed point; the
+        // entry block counts as one).
+        cf_fwd(s, x, g, fwd);
+        cf_bdirty(f, cfg, s, esc, g, fwd, bd);
+        let tail = cf_dirty(f, cfg, s, esc, g, g.last + 1, s.bstart[g.pos + 1]);
+        din.clear();
+        din.resize(nb, false);
+        dout.clear();
+        dout.resize(nb, false);
+        din[0] = true;
+        var ch = true;
+        while ch {
+            ch = false;
+            for p in 0..nb {
+                let o = if p == g.pos {
+                    tail
+                } else {
+                    din[p] || bd[p]
+                };
+                if o && !dout[p] {
+                    dout[p] = true;
+                    ch = true;
+                    for k2 in x.sstart[p]..x.sstart[p + 1] {
+                        din[x.succ[k2]] = true;
+                    }
+                }
+            }
+        }
+        for q in 0..s.insts.len {
+            if x.qslot[q] != sl || !rw[q] {
+                continue;
+            }
+            let y = ir::Ir::insts()[s.insts[q]];
+            let p = x.qpos[q];
+            let cl = s.blocks[p] - fr.bbase;
+            let clear = if p == g.pos {
+                q > g.last && !cf_dirty(f, cfg, s, esc, g, g.last + 1, q)
+            } else {
+                rpo[cl] >= 0 && ir::dominates(s.blocks[g.pos] - fr.bbase, cl, idom) && !din[p] && !cf_dirty(f, cfg, s, esc, g, s.bstart[p], q)
+            };
+            if !clear || !cf_covered(s, x, sl, x.qoff[q], s.recs[q].size) || ir::at(y.args, 0) != g.root || y.imm != x.qoff[q] + g.d {
+                bad += 1;
+            }
+        }
+    }
+    var src: bool[>..<] = [];
+    src.resize(s.insts.len, false);
+    for q in 0..s.insts.len {
+        if gone[q] && s.recs[q].op == ir::Op.Store && x.qslot[q] >= 0 {
+            let d = sdef(defk, s.ops[s.ostart[q]]);
+            if d >= 0 {
+                src[d] = true;
+            }
+        }
+    }
+    for q in 0..s.insts.len {
+        if !gone[q] {
+            continue;
+        }
+        let sl = x.qslot[q];
+        if s.recs[q].op == ir::Op.Store {
+            if sl < 0 || gs[sl].pos < 0 || sleft[sl] {
+                bad += 1;
+            }
+            continue;
+        }
+        // A copy's load: a gone store stored its value; unused now.
+        if s.recs[q].op != ir::Op.Load || !src[q] || s.rstart[q + 1] != s.rstart[q] + 1 || used[s.res[s.rstart[q]]] {
+            bad += 1;
+        }
+    }
+    return bad;
+}
