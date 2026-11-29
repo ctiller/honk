@@ -122,7 +122,7 @@ class Gate:
         fails, detail = 0, []
         for argv in (["cargo", "fmt", "--all", "--", "--check"],
                      ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
-                     ["cargo", "test", "--workspace"]):
+                     ["cargo", "test", "--workspace", "--no-fail-fast"]):
             p = self.run(argv, secs=7200)
             if p.returncode != 0:
                 fails += 1
