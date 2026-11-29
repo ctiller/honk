@@ -28,7 +28,7 @@ def run(name, cmd, expected=0):
 
 def native(name, directory):
     out, err = run(name, [a.compiler, 'run', 'honkc/be/x64/isel_test.honk', '--', directory])
-    assert '328 runs (0 interpreter-only), 656 native outcomes compared, 0 modules failed' in out, (out, err)
+    assert '328 runs (0 interpreter-only), 984 native outcomes compared, 0 modules failed' in out, (out, err)
     for allocator in ['ra', 'spill']:
         obj = root / 'build/be_x64_isel' / ('span_' + allocator + '.o')
         saved = a.out / (name + '-' + allocator + '.o')

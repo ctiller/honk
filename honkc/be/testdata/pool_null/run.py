@@ -13,5 +13,5 @@ comments='\n'.join(x for x in (here/'raw_decode.clif').read_text().splitlines() 
 dest.write_text(comments+'\n'+dest.read_text())
 for name,directory in [('original',here),('optimized',opt)]:
  out=run(name,[a.compiler,'run','honkc/be/x64/isel_test.honk','--',directory])
- assert '24 runs (0 interpreter-only), 48 native outcomes compared, 0 modules failed' in out,out
+ assert '24 runs (0 interpreter-only), 72 native outcomes compared, 0 modules failed' in out,out
 (a.out/'result.json').write_text(json.dumps(dict(status='PASS',native_outcomes=96,raw_ir_proof_events=0))+'\n')

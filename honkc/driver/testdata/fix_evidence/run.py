@@ -11,7 +11,7 @@ check's errors for the case (red), which fix-evidence leaves as it is
 unless the case has an <name>.insert as well.
 With <name>.xcheck, the cross-check of the judgment against the checks
 be/lower emits (HONKC_EVIDENCE_XCHECK=2, on `check`'s own lowering and on
-`run --backend x64`'s): each check emitted where nothing was judged open
+`run --backend x64 -O1`'s): each check emitted where nothing was judged open
 (a miss) and each position judged open with none emitted (an extra).
 --update writes the goldens. The evidence rule is on in every run
 (HONKC_EVIDENCE_RULE=1).
@@ -65,7 +65,8 @@ def reject(a, src, golden, tmp):
 
 def xcheck(a, src, golden):
     got = ""
-    for cmd in (["check"], ["run", "--backend", "x64"]):
+    # -O1: -O0 (run's default) keeps every check (tools §7.1), closed or not.
+    for cmd in (["check"], ["run", "--backend", "x64", "-O1"]):
         rc, out, err = run([a.honkc, *cmd, str(src)], HONKC_EVIDENCE_XCHECK="2")
         lines = [l for l in err.splitlines() if l.startswith("evidence xcheck: ")]
         # The case's own lines (the standard library's extras vary with it).

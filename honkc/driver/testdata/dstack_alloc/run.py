@@ -109,10 +109,15 @@ def main():
     emitted = run('emit', [compiler, 'run', emitter])
     assert emitted.returncode == 0, 'actual glue emission failed'
     (args.out / 'glue.c').write_bytes(emitted.stdout)
-    matches = re.findall(r'^void \*gs_ir_dstack\([^\n]+\n.*?^}',
-                         emitted.stdout.decode(), re.M | re.S)
-    assert len(matches) == 1, 'expected one actual emitted allocation helper'
-    helper = matches[0] + '\n'
+    # The allocation helper and what it calls: the guard gap, the mapping.
+    text = emitted.stdout.decode()
+    helper = ''
+    for pattern in [r'^static int64_t gs_ir_gap;$',
+                    r'^static void \*gs_ir_map\([^\n]+\n.*?^}',
+                    r'^void \*gs_ir_dstack\([^\n]+\n.*?^}']:
+        matches = re.findall(pattern, text, re.M | re.S)
+        assert len(matches) == 1, 'expected one actual emitted ' + pattern
+        helper += matches[0] + '\n'
     (args.out / 'emitted-helper.c').write_text(helper)
     # One generated temporary translation unit. No repository C/include shards.
     unit = HOOKS + '\n#define mmap injected_mmap\n#define mprotect injected_mprotect\n#define gs_panic injected_panic\n' + helper + '\n#undef mmap\n#undef mprotect\n#undef gs_panic\n' + MAIN

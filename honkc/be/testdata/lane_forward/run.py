@@ -1,4 +1,4 @@
-"""Bit-exact lane projections, corrupted proofs, and both native allocators."""
+"""Bit-exact lane projections, corrupted proofs, and every native allocator."""
 import argparse
 import hashlib
 import json
@@ -62,7 +62,7 @@ if not a.component_only:
                                    ('direct', fixtures / 'direct', 8),
                                    ('optimized', optimized, len(paths) + 8)]:
         out = run(name, [a.compiler, 'run', 'honkc/be/x64/isel_test.honk', '--', directory])
-        assert f'{count} runs (0 interpreter-only), {2 * count} native outcomes compared, 0 modules failed' in out, out
+        assert f'{count} runs (0 interpreter-only), {3 * count} native outcomes compared, 0 modules failed' in out, out
 result = dict(status='PASS', proof_checks=checks, component_only=a.component_only,
               fixture_hashes={str(p.relative_to(fixtures)): hashlib.sha256(p.read_bytes()).hexdigest()
                               for p in sorted(fixtures.rglob('*.clif'))})

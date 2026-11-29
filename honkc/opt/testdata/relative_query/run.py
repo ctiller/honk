@@ -19,14 +19,15 @@ def parse(result):
 def check(name,repeat,source,result,expect):
  assert result.returncode==0,'query failed'
  assert 'MUST_NOT_EXECUTE' not in result.stdout,'input program executed'
- opportunities,summary=parse(result);relative=[x for x in opportunities if x['transform']=='relative_null_guard'];payload=[x for x in opportunities if x['transform']=='payload_copy_view'];stores=[x for x in opportunities if x['transform']=='relative_store_encode_null_mask']
- assert len(relative)+len(payload)+len(stores)==len(opportunities)
+ opportunities,summary=parse(result);relative=[x for x in opportunities if x['transform']=='relative_null_guard'];payload=[x for x in opportunities if x['transform']=='payload_copy_view'];stores=[x for x in opportunities if x['transform']=='relative_store_encode_null_mask'];pools=[x for x in opportunities if x['transform']=='pool_origin_reuse']
+ assert len(relative)+len(payload)+len(stores)+len(pools)==len(opportunities)
+ assert summary['pool_origin_opportunities']==len(pools)
  assert summary['relative_store_opportunities']==len(stores)
  assert summary['opportunities']==len(opportunities)<=256
  assert summary['relative_null_opportunities']==len(relative) and summary['payload_copy_opportunities']==len(payload)
  assert summary['execution']=='none' and summary['full_compilation_validated'] is False
  assert summary['claims_evaluation']=='deferred' and summary['embed_resolution']=='deferred' and summary['global_initializers']=='not_evaluated'
- assert summary['stage']=='post_static_front_opt_bce_pre_evaluation' and summary['row_order']=='payload_then_relative_then_store_not_priority'
+ assert summary['stage']=='post_static_front_opt_bce_pre_evaluation' and summary['row_order']=='payload_then_relative_then_store_then_pool_not_priority'
  assert summary['ranking_basis']=='static_unprofiled_unsorted' and summary['limit']==256
  assert summary['candidate_counts_complete'] is True
  assert summary['omitted_candidates']==sum(summary['omitted_by_transform'].values())==summary['omitted_candidates_lower_bound']
