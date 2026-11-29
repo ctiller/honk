@@ -1,0 +1,247 @@
+// A callee's `ensures` as facts about a call's result (proofs §4.1): each
+// `ensures` in the callee's `ens_facts` is checked at every return of the
+// callee, or the check is closed by the proof pass's evidence for it
+// (front/runtime_contracts.honk, proof/proof_ensures.honk), so it holds of
+// the value a call returns, with each parameter the value the call passed.
+// The facts rest on that evidence: the caller's facts take the weakest tier
+// of the functions it reaches (driver fact_tiers).
+//
+// Only what is fixed for the whole call is read from the arguments: a
+// machine-integer parameter that is not `var` (the argument's value), and
+// the length of a slice parameter (the argument's length when passed),
+// each as its term where the arguments were evaluated. An `ensures` is a
+// conjunction of comparisons of such terms, `result`, integer literals and
+// their sums and differences with a constant; a conjunct of any other form
+// adds nothing.
+//
+// Recursion (7.8): these run inside the walk cycle, so locals are ids,
+// Lists and records only.
+namespace bce;
+import core.core;
+import demand.core;
+import .bce;
+import demand.bce;
+import core.list;
+import core.sym;
+import .bce_owners;
+import .bce_sets;
+import .bce_state;
+import .bce_mod;
+import .bce_domain_terms;
+import .bce_judge_cond;
+import .bce_nodes_call;
+import .bce_nodes_mark_expr;
+import .bce_nodes_stmt;
+import .bce_domain;
+import .bce_walks_util;
+
+// Scratch entries per parameter: its value's term, then its length's.
+let ENS_ROW: i64 = 10;
+
+// Whether type t is a machine integer whose terms are exact.
+fn ens_int_type(t: i64) -> bool {
+    return t >= 0 && machine_int(t);
+}
+
+// Function sf's `ensures` facts apply to a call: a single machine-integer
+// result, and no parameter named `result`.
+fn ens_applies(sf: i64) -> bool {
+    if sf < 0 || bce::Bc::st().mode == Mode.Kills {
+        return false;
+    }
+    let f = core::Core::functions()[sf];
+    if core::len(f.ens_facts) == 0 || core::len(f.rets) != 1 || !ens_int_type(core::at(f.rets, 0)) {
+        return false;
+    }
+    for i in 0..core::len(f.params) {
+        if core::Core::params()[core::at(f.params, i)].name == core::intern("result") {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Pushes parameter i's two terms for argument a, evaluated now: its value
+// (an integer parameter not `var`) and its length (a slice parameter).
+fn ens_push_arg(sf: i64, i: i64, a: i64) {
+    let p = core::Core::params()[core::at(core::Core::functions()[sf].params, i)];
+    var it = term_default();
+    var lt = term_default();
+    if a >= 0 && !p.is_var && ens_int_type(p.ty) && ens_int_type(core::Core::nodes()[a].expr_type) {
+        let t = term_of(a);
+        let s, isint = prim_int(p.ty);
+        if isint && no_wrap(t, s) && cmp_admissible(t) {
+            it = t;
+        }
+    }
+    if a >= 0 && !p.is_var && p.ty >= 0 && is_slice(p.ty) {
+        var t = len_term_of(a);
+        if !t.ok {
+            t = slice_len_opt(a);
+        }
+        if t.ok && cmp_admissible(t) {
+            lt = t;
+        }
+    }
+    tm_push(it);
+    tm_push(lt);
+}
+
+// The index of sf's parameter named `name`; -1 for none.
+fn ens_param(sf: i64, name: i64) -> i64 {
+    let ps = core::Core::functions()[sf].params;
+    for i in 0..core::len(ps) {
+        if core::Core::params()[core::at(ps, i)].name == name {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// The term of the `ensures` expression e: rows at eb, the result res.
+fn ens_term(e: i64, sf: i64, eb: i64, res: Term) -> Term {
+    if e < 0 {
+        return term_default();
+    }
+    match core::Core::nodes()[e].kind {
+        IntLit l => {
+            if !l.is_uns && l.val > -CCAP && l.val < CCAP {
+                return ok_term(z(), l.val);
+            }
+        },
+        Ident id => {
+            if id.ns != 0 {
+                return term_default();
+            }
+            if id.name == core::intern("result") {
+                return res;
+            }
+            let i = ens_param(sf, id.name);
+            if i >= 0 {
+                return tm_at(eb + i * ENS_ROW);
+            }
+        },
+        Dot d => {
+            if d.ns == 0 && d.name == core::intern("len") {
+                match core::Core::nodes()[d.obj].kind {
+                    Ident id => {
+                        let i = if id.ns == 0 {
+                            ens_param(sf, id.name)
+                        } else {
+                            -1
+                        };
+                        if i >= 0 {
+                            return tm_at(eb + i * ENS_ROW + 5);
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        Binary b => {
+            if b.op == core::TType.Plus || b.op == core::TType.Minus {
+                let l = ens_term(b.lhs, sf, eb, res);
+                let r = ens_term(b.rhs, sf, eb, res);
+                if !l.ok || !r.ok {
+                    return term_default();
+                }
+                if r.b.kind == BaseKind.Zero {
+                    let off = if b.op == core::TType.Plus {
+                        sadd(l.off, r.off)
+                    } else {
+                        ssub(l.off, r.off)
+                    };
+                    if off > -CCAP && off < CCAP {
+                        return ok_term(l.b, off);
+                    }
+                } else if l.b.kind == BaseKind.Zero && b.op == core::TType.Plus {
+                    let off = sadd(l.off, r.off);
+                    if off > -CCAP && off < CCAP {
+                        return ok_term(r.b, off);
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    return term_default();
+}
+
+// Adds the facts of the `ensures` condition e (a conjunction of comparisons).
+fn ens_cond(e: i64, sf: i64, eb: i64, res: Term) {
+    if e < 0 {
+        return;
+    }
+    match core::Core::nodes()[e].kind {
+        Binary b => {
+            if b.op == core::TType.AndAnd {
+                ens_cond(b.lhs, sf, eb, res);
+                ens_cond(b.rhs, sf, eb, res);
+                return;
+            }
+            let cmp = b.op == core::TType.Lt || b.op == core::TType.Gt || b.op == core::TType.LtEq
+                || b.op == core::TType.GtEq || b.op == core::TType.Eq;
+            if !cmp {
+                return;
+            }
+            let lt = ens_term(b.lhs, sf, eb, res);
+            let rt = ens_term(b.rhs, sf, eb, res);
+            if lt.ok && rt.ok && cmp_admissible(lt) && cmp_admissible(rt) {
+                add_cmp(lt, rt, b.op);
+            }
+        },
+        _ => {},
+    }
+}
+
+// The result of a call (or inlined body) n of sf, its parameters' terms at
+// eb: a fresh term with sf's `ensures` facts, n's term from now on (`res`,
+// when n already has one).
+fn ens_result_facts(n: i64, sf: i64, eb: i64, res0: Term) {
+    var res = res0;
+    if !res.ok {
+        res = ok_term(tmp_base(), 0);
+        derived_insert(n, res, bce::Bc::st().next_gen);
+    }
+    let fs = core::Core::functions()[sf].ens_facts;
+    for i in 0..core::len(fs) {
+        ens_cond(core::Core::contracts()[core::at(fs, i)].expr, sf, eb, res);
+    }
+}
+
+// An inlined body's parameters (its leading `inline_arg` declarations,
+// stmts), each parameter's terms pushed as a call's are, evaluated at the
+// body's entry; false when evaluating them may change what they read.
+fn ens_inline_args(sf: i64, stmts: core::List) -> bool {
+    let np = core::len(core::Core::functions()[sf].params);
+    var k = 0;
+    while k < core::len(stmts) && core::Core::nodes()[core::at(stmts, k)].inline_arg {
+        match core::Core::nodes()[core::at(stmts, k)].kind {
+            VarDecl vd => {
+                if core::len(vd.inits) != 1 || has_kill_effects(core::at(vd.inits, 0)) {
+                    return false;
+                }
+            },
+            _ => {
+                return false;
+            },
+        }
+        k++;
+    }
+    for i in 0..np {
+        let name = core::Core::params()[core::at(core::Core::functions()[sf].params, i)].name;
+        var a = -1;
+        for j in 0..k {
+            match core::Core::nodes()[core::at(stmts, j)].kind {
+                VarDecl vd => {
+                    if core::len(vd.names) == 1 && core::at(vd.names, 0) == name {
+                        a = core::at(vd.inits, 0);
+                    }
+                },
+                _ => {},
+            }
+        }
+        ens_push_arg(sf, i, a);
+    }
+    return true;
+}

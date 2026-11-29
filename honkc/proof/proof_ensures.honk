@@ -11,6 +11,140 @@ import .proof_vc;
 import .proof_runtime_check;
 import .proof_spec_conversions;
 import .proof_export;
+import .proof_loops;
+import front.clone_walk;
+
+// Whether a body's value `tail` is a `loop` no `break` leaves: it gives no
+// value to check (language §6.4).
+fn diverging_tail(tail: i64) -> bool / { Pr, core::Core } {
+    match core::Core::nodes()[unwrap_expr(tail)].kind {
+        LoopExpr l => {
+            return !loop_body_breaks(l.body);
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// Whether this pass checked the returns of `f`, or of the function `f` is
+// a copy of (as a handler's instantiation makes, declared at the same place).
+fn ens_checked_at(f: i64) -> bool / { Pr, core::Core } {
+    let at = core::Core::functions()[f].line;
+    for g in 0..Pr::fn_info().len {
+        let l = core::Core::functions()[g].line;
+        if Pr::fn_info()[g].ens_checked && l.file_idx == at.file_idx && l.line == at.line && l.col == at.col {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A function's `ensures` evidenced otherwise than by `runtime_check()` is
+// not checked at run time (proofs §4.1, §4.4): its `ens_facts` (bce's facts
+// at a call) rest on this pass alone, so they are dropped where this pass
+// did not check the function's returns itself, and for a nested function
+// (checked in its declaring body's state, not with what it captures at
+// each call).
+fn validate_ens_facts() / { Pr, core::Core } {
+    // Each return the pass did not follow (a value `loop` or block it does
+    // not run) is an `ensures` it did not prove: with no evidence, an error;
+    // with `sorry` or `fuzz`, assumed, but no fact for a caller.
+    for g in 0..Pr::fn_info().len {
+        let ev = block_evidence(ensures_by_block(g));
+        if ev == EV_CHECKED || !has_ensures(g) || returns_seen(g, orig_fn_body(g)) {
+            continue;
+        }
+        Pr::fn_info()[g].ens_checked = false;
+        if ev != EV_NONE && ev != EV_PROOF {
+            continue;
+        }
+        let sf = core::Core::functions()[g];
+        let saved = Pr::st().cur_fn;
+        Pr::st().cur_fn = g;
+        let at = add_ob(sf.line, "ensures", TIER_UNVERIFIED, 0, core::intern("a return the prover does not follow"), -1, core::empty());
+        Pr::st().cur_fn = saved;
+        if at >= 0 && !Pr::st().admit {
+            report_proof_err(sf.line, sf.end, "failed to prove ensures: the prover does not follow a return of this function");
+        }
+    }
+    for f in 0..core::Core::functions().len {
+        let sf = core::Core::functions()[f];
+        if core::len(sf.ens_facts) == 0 || block_evidence(ensures_by_block(f)) == EV_CHECKED {
+            continue;
+        }
+        if sf.is_nested || !ens_checked_at(f) {
+            core::Core::functions()[f].ens_facts = core::empty();
+        }
+    }
+}
+
+// A Return node `nid` of the function being checked: its `ensures`, and,
+// in the function's own check, that the return was reached.
+fn check_return_ensures_at(nid: i64, vals: core::List) / { Pr, core::Core } {
+    check_return_ensures(Pr::st().cur_fn, vals);
+    if Pr::st().call_depth == 0 {
+        let l = core::Core::nodes()[nid].line;
+        Pr::ens_seen().push(Pr::st().cur_fn);
+        Pr::ens_seen().push(l.file_idx);
+        Pr::ens_seen().push(l.line);
+        Pr::ens_seen().push(l.col);
+    }
+}
+
+// Whether function `g` (with a body the pass checks) has an `ensures`.
+fn has_ensures(g: i64) -> bool / { Pr, core::Core } {
+    let sf = core::Core::functions()[g];
+    if orig_fn_body(g) < 0 || sf.is_spec || sf.is_proof || sf.is_property || sf.is_demand || sf.is_by_only {
+        return false;
+    }
+    let cs = orig_fn_contracts(g);
+    for i in 0..core::len(cs) {
+        if core::Core::contracts()[core::at(cs, i)].kind == core::ContractKind.Ensures {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether the function's own check reached every return of `g` in `n` (its
+// nested functions' and block literals' bodies are theirs).
+fn returns_seen(g: i64, n: i64) -> bool / { Pr, core::Core } {
+    if n < 0 {
+        return true;
+    }
+    match core::Core::nodes()[n].kind {
+        FnDecl _ => {
+            return true;
+        },
+        FunVal _ => {
+            return true;
+        },
+        Return r => {
+            if r.from_ == 0 || r.from_ == core::Core::functions()[g].name {
+                var seen = false;
+                var k = 0;
+                let l = core::Core::nodes()[n].line;
+                while !seen && k + 3 < Pr::ens_seen().len {
+                    seen = Pr::ens_seen()[k] == g && Pr::ens_seen()[k + 1] == l.file_idx
+                        && Pr::ens_seen()[k + 2] == l.line && Pr::ens_seen()[k + 3] == l.col;
+                    k += 4;
+                }
+                if !seen {
+                    return false;
+                }
+            }
+        },
+        _ => {},
+    }
+    var ok = true;
+    clone::children(n) {
+        c => if ok && !returns_seen(g, c) {
+            ok = false;
+        }
+    };
+    return ok;
+}
 
 // Checks all `ensures` clauses of `fn_id` against `ret_vals`.
 fn check_return_ensures(fn_id: i64, ret_vals: core::List) / { Pr, core::Core } {
@@ -62,6 +196,10 @@ fn check_return_ensures(fn_id: i64, ret_vals: core::List) / { Pr, core::Core } {
             if !ok && ev != EV_CHECKED {
                 pr_ensure_fn(fn_id);
                 Pr::fn_info()[fn_id].unverified_ens = true;
+            }
+            if Pr::st().call_depth == 0 {
+                pr_ensure_fn(fn_id);
+                Pr::fn_info()[fn_id].ens_checked = true;
             }
         }
     }
