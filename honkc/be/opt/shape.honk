@@ -1,0 +1,229 @@
+// Bounds from how a value is made (fold.honk's structural bounds): the
+// signed range an int value lies in by its defining instruction and its
+// operands', when no Range fact on it gives one. A constant is its own
+// range; a trusted Range fact gives its range, a trusted NonNeg fact
+// [0, max]; then by the operation, each in the result type's signed
+// range (no case below can wrap, or it gives no bounds):
+//   urem x, c (c > 0): [0, c - 1], and below x's top when x >= 0;
+//   srem x, c (c > 0) with x >= 0: as urem;
+//   udiv x, c (c > 0): x's range over c when x >= 0, else [0, umax / c]
+//   (c >= 2); sdiv x, c (c > 0) with x >= 0: x's range over c;
+//   ushr x, k (0 < k < bits): x's range shifted when x >= 0, else
+//   [0, umax >> k];
+//   band x, c or band c, x (c >= 0): [0, c], and below x's top when x >= 0;
+//   uextend x: x's range when x >= 0, else [0, 2^n - 1] (x of n bits);
+//   sextend x: x's range;
+//   iadd, and sadd_overflow's sum: the sum of the ranges, when it fits;
+//   imul, and smul_overflow's product, of x, y >= 0: the product of the
+//   ranges, when it fits.
+// Depth is bounded (SHAPE_DEPTH operations deep); deeper is unknown.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.facts;
+import .util;
+
+let SHAPE_DEPTH: i64 = 8;
+
+// The largest signed value of int type t, and its width in bits.
+fn smax_of(t: be::Ty) -> i64, i64 {
+    let bits = be::ty_size(t) * 8;
+    return if bits >= 64 {
+        0x7fffffffffffffff
+    } else {
+        (1 << (bits - 1)) - 1
+    }, bits;
+}
+
+fn is_scalar_int(t: be::Ty) -> bool {
+    return t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
+}
+
+// The range of int value v from its trusted facts or its constant: the
+// narrowest Range fact's, else [0, max] for a NonNeg fact on it or on its
+// defining instruction.
+fn fact_range(cfg: Config, v: i64) -> i64, i64, bool / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    if d.def == ir::Def.Result && ir::Ir::insts()[d.at].op == ir::Op.Iconst {
+        let k = ir::Ir::insts()[d.at].imm;
+        return k, k, true;
+    }
+    if !cfg.facts {
+        return 0, 0, false;
+    }
+    var lo = 0;
+    var hi = 0;
+    var have = false;
+    var nonneg = false;
+    var x = d.facts;
+    while x >= 0 {
+        let ft = ir::Ir::facts()[x];
+        if ir::admits(ft.tier, cfg.min) {
+            if ft.kind == ir::FactKind.Range && (!have || (ft.a >= lo && ft.b <= hi)) {
+                lo = ft.a;
+                hi = ft.b;
+                have = true;
+            } else if ft.kind == ir::FactKind.NonNeg {
+                nonneg = true;
+            }
+        }
+        x = ft.next;
+    }
+    if !have && !nonneg && d.def == ir::Def.Result && d.idx == 0 {
+        nonneg = ir::find_fact(ir::Ir::insts()[d.at].facts, ir::FactKind.NonNeg, cfg.min) >= 0;
+    }
+    if have {
+        return lo, hi, true;
+    }
+    let mx, bits = smax_of(d.ty);
+    return 0, mx, nonneg;
+}
+
+// The bounds of int value v (lo, hi, known) by the rules above; brk (a
+// test of the validator) takes urem's top one lower.
+fn shape_bounds(cfg: Config, v: i64, brk: bool) -> i64, i64, bool / { ir::Ir } {
+    return shape_at(cfg, v, brk, SHAPE_DEPTH);
+}
+
+fn shape_at(cfg: Config, v: i64, brk: bool, depth: i64) -> i64, i64, bool / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    if !is_scalar_int(d.ty) {
+        return 0, 0, false;
+    }
+    let flo, fhi, fok = fact_range(cfg, v);
+    if fok || depth <= 0 || d.def != ir::Def.Result {
+        return flo, fhi, fok;
+    }
+    let x = ir::Ir::insts()[d.at];
+    let mx, bits = smax_of(d.ty);
+    let op = x.op;
+    if x.args.n == 1 {
+        let a = ir::at(x.args, 0);
+        if !is_scalar_int(ir::ty_of(a)) || d.idx != 0 {
+            return 0, 0, false;
+        }
+        let lo, hi, ok = shape_at(cfg, a, brk, depth - 1);
+        if op == ir::Op.Sextend && ok {
+            return lo, hi, true;
+        }
+        if op == ir::Op.Uextend {
+            if ok && lo >= 0 {
+                return lo, hi, true;
+            }
+            let amx, abits = smax_of(ir::ty_of(a));
+            if abits < bits {
+                return 0, amx * 2 + 1, true;
+            }
+        }
+        return 0, 0, false;
+    }
+    if x.args.n != 2 || d.idx != 0 {
+        return 0, 0, false;
+    }
+    let a = ir::at(x.args, 0);
+    let b = ir::at(x.args, 1);
+    if ir::ty_of(a) != d.ty || ir::ty_of(b) != d.ty {
+        return 0, 0, false;
+    }
+    let lo1, hi1, ok1 = shape_at(cfg, a, brk, depth - 1);
+    let lo2, hi2, ok2 = shape_at(cfg, b, brk, depth - 1);
+    let c = if ok2 && lo2 == hi2 {
+        lo2
+    } else {
+        0
+    };
+    if (op == ir::Op.Urem || op == ir::Op.Srem) && c > 0 {
+        let top = if brk && op == ir::Op.Urem {
+            c - 2
+        } else {
+            c - 1
+        };
+        if ok1 && lo1 >= 0 {
+            return 0, if hi1 < top {
+                hi1
+            } else {
+                top
+            }, true;
+        }
+        return 0, top, op == ir::Op.Urem;
+    }
+    if (op == ir::Op.Udiv || op == ir::Op.Sdiv) && c > 0 {
+        if ok1 && lo1 >= 0 {
+            return lo1 / c, hi1 / c, true;
+        }
+        if op == ir::Op.Udiv && c >= 2 {
+            // umax / c, umax = 2 * mx + 1 (unsigned arithmetic).
+            let um = (mx as! u64) * 2 + 1;
+            return 0, (um / (c as! u64)) as! i64, true;
+        }
+        return 0, 0, false;
+    }
+    if op == ir::Op.Ushr && ok2 && lo2 == hi2 && c > 0 && c < bits {
+        if ok1 && lo1 >= 0 {
+            return lo1 >> c, hi1 >> c, true;
+        }
+        return 0, mx >> (c - 1), true;
+    }
+    if op == ir::Op.Band {
+        // The constant mask k (either operand) and the other's range.
+        let right = ok2 && lo2 == hi2 && lo2 >= 0;
+        let left = ok1 && lo1 == hi1 && lo1 >= 0;
+        if !right && !left {
+            return 0, 0, false;
+        }
+        var k = lo1;
+        var olo = lo2;
+        var ohi = hi2;
+        var ook = ok2;
+        if right {
+            k = lo2;
+            olo = lo1;
+            ohi = hi1;
+            ook = ok1;
+        }
+        return 0, if ook && olo >= 0 && ohi < k {
+            ohi
+        } else {
+            k
+        }, true;
+    }
+    if !ok1 || !ok2 {
+        return 0, 0, false;
+    }
+    let lim = 1 << 62;
+    if (op == ir::Op.Iadd || op == ir::Op.SaddOverflow) && lo1 > -lim && hi1 < lim && lo2 > -lim && hi2 < lim {
+        let lo = lo1 + lo2;
+        let hi = hi1 + hi2;
+        if lo >= -mx - 1 && hi <= mx {
+            return lo, hi, true;
+        }
+        return 0, 0, false;
+    }
+    if (op == ir::Op.Imul || op == ir::Op.SmulOverflow) && lo1 >= 0 && lo2 >= 0 {
+        if hi1 == 0 || hi2 <= mx / hi1 {
+            return lo1 * lo2, hi1 * hi2, true;
+        }
+    }
+    return 0, 0, false;
+}
+
+// Whether sdiv, srem or sshr i (or the udiv, urem or ushr it became)
+// computes what its unsigned form does: its first operand is >= 0 by
+// shape_bounds, and a division's or remainder's second is > 0.
+fn shape_unsigned(cfg: Config, i: i64) -> bool / { ir::Ir } {
+    let x = ir::Ir::insts()[i];
+    if x.args.n != 2 {
+        return false;
+    }
+    let lo1, hi1, ok1 = shape_bounds(cfg, ir::at(x.args, 0), false);
+    if !ok1 || lo1 < 0 {
+        return false;
+    }
+    if x.op == ir::Op.Sshr || x.op == ir::Op.Ushr {
+        return true;
+    }
+    let lo2, hi2, ok2 = shape_bounds(cfg, ir::at(x.args, 1), false);
+    return ok2 && lo2 > 0;
+}
