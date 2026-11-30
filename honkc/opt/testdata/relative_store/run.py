@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Check real admitted store proofs, populated opt-in corruptions and execution."""
 from pathlib import Path
-import argparse,hashlib,json,os,re,subprocess
-ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--honkc',type=Path,required=True);ap.add_argument('--baseline-honkc',type=Path,required=True);ap.add_argument('--out',type=Path,required=True);ap.add_argument('--backends',default='ir,x64');a=ap.parse_args();a.out=a.out.resolve();a.out.mkdir(parents=True,exist_ok=False);a.honkc=a.honkc.resolve();a.baseline_honkc=a.baseline_honkc.resolve()
+import argparse,hashlib,json,os,re,shutil,subprocess
+ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--honkc',type=Path,required=True);ap.add_argument('--baseline-honkc',type=Path,required=True);ap.add_argument('--out',type=Path,required=True);ap.add_argument('--backends',default='ir,x64');a=ap.parse_args();a.out=a.out.resolve();shutil.rmtree(a.out,ignore_errors=True);a.out.mkdir(parents=True);a.honkc=a.honkc.resolve();a.baseline_honkc=a.baseline_honkc.resolve()
 here=Path(__file__).resolve().parent;root=here.parents[3];cases=json.loads((here/'cases.json').read_text());required={'construct':1,'rebind':2,'self_zero':1,'offset_fit':1,'widths':4};rows=[]
 def digest(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def modules(text):
@@ -22,10 +22,10 @@ def masks(text):
 for name,case in cases.items():
  for backend in a.backends.split(','):
   for mode in (['proven','none','fact-before','fact-after'] if backend=='ir' else ['proven','none']):
-   label=name+'-'+backend+'-'+mode;directory=a.out/label;directory.mkdir();env={k:v for k,v in os.environ.items() if not k.startswith('HONKC_') and k!='HONK_STDLIB'};env.update(HONKC_OPT_TRUST='none' if mode=='none' else 'proven',HONKC_IR_DUMP='1',HONKC_OPT_DUMP='1',HONKC_NONNULL_STORE_AUDIT='1',TMPDIR=str(directory))
+   label=name+'-'+backend+'-'+mode;directory=a.out/label;directory.mkdir();env={k:v for k,v in os.environ.items() if not k.startswith('HONKC_') and k!='HONK_STDLIB'};env.update(HONKC_IR_DUMP='1',HONKC_OPT_DUMP='1',HONKC_NONNULL_STORE_AUDIT='1',TMPDIR=str(directory))
    if mode=='fact-before':env['HONKC_FACT_CHECK']='1'
    if mode=='fact-after':env['HONKC_FACT_CHECK']='after'
-   command=[str(a.honkc),'run','--backend',backend,str(here/(name+'.honk'))];r=subprocess.run(command,cwd=root,env=env,capture_output=True,text=True,timeout=120);(directory/'stdout.log').write_text(r.stdout);(directory/'stderr.log').write_text(r.stderr);row=dict(case=name,backend=backend,mode=mode,status=r.returncode,stdout=r.stdout,command=command,source_sha256=digest(here/(name+'.honk')))
+   command=[str(a.honkc),'run','--backend',backend,'-O0' if mode=='none' else '-O1',str(here/(name+'.honk'))];r=subprocess.run(command,cwd=root,env=env,capture_output=True,text=True,timeout=120);(directory/'stdout.log').write_text(r.stdout);(directory/'stderr.log').write_text(r.stderr);row=dict(case=name,backend=backend,mode=mode,status=r.returncode,stdout=r.stdout,command=command,source_sha256=digest(here/(name+'.honk')))
    try:
     assert r.returncode==(70 if case['kind']=='trap' else 0),'execution failed/trap changed';assert r.stdout==case['stdout'],'behavior oracle changed'
     if case['kind']=='trap':

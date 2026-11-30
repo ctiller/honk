@@ -58,6 +58,7 @@ def check_chosen_uses(old,new,name):
  assert len(evidence)==2*len(previous),'missing replaced uses'
  return evidence
 
+def digest(path):return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 p=Path(__file__).resolve().parents[4]
 fixtures=Path(__file__).resolve().parent
 ap=argparse.ArgumentParser(description=__doc__)
@@ -65,7 +66,7 @@ ap.add_argument('--honkc',type=Path,required=True)
 ap.add_argument('--baseline-honkc',type=Path,required=True)
 ap.add_argument('--out',type=Path,required=True)
 ap.add_argument('--native',action='store_true')
-a=ap.parse_args();a.out.mkdir(parents=True,exist_ok=False);rows=[]
+a=ap.parse_args();shutil.rmtree(a.out,ignore_errors=True);a.out.mkdir(parents=True);rows=[]
 cases=json.loads((fixtures/'cases.json').read_text())
 base_env={k:v for k,v in os.environ.items() if not k.startswith('HONKC_') and k!='HONK_STDLIB'}
 def parts(stderr, unoptimized=False):
@@ -77,7 +78,8 @@ def parts(stderr, unoptimized=False):
  end=re.search(r'^x64: kept ',stderr[starts[1]:],re.M)
  return stderr[starts[0]:starts[1]],stderr[starts[1]:starts[1]+end.start() if end else len(stderr)]
 def target(post,name):
- return re.findall(r'^function %([^ (]*_'+name+r')[^\n]*\n(.*?^})',post,re.M|re.S)
+ # The function itself and any copy of it (be/opt's self-inline, `<name>__self`).
+ return re.findall(r'^function %([^ (]*_'+name+r'(?:__self)?)\([^\n]*\n(.*?^})',post,re.M|re.S)
 def decoded_guards(body):
  # Identify nullable decode Select results independently of event trace.
  decodes=set(re.findall(r'^\s*(v\d+) = select v\d+, v\d+, v\d+$',body,re.M))
@@ -85,11 +87,11 @@ def decoded_guards(body):
 for name,case in cases.items():
  for mode in (['proven','none'] if a.native else ['proven','none','fact-before','fact-after']):
   directory=a.out/(name+'-'+mode);directory.mkdir()
-  env=dict(base_env,HONKC_IR_DUMP='1',HONKC_OPT_DUMP='1',HONKC_ZERO_TRACE='1',HONKC_OPT_TRUST='none' if mode=='none' else 'proven')
+  env=dict(base_env,HONKC_IR_DUMP='1',HONKC_OPT_DUMP='1',HONKC_ZERO_TRACE='1')
   if mode=='fact-before':env['HONKC_FACT_CHECK']='1'
   if mode=='fact-after':env['HONKC_FACT_CHECK']='after'
   if a.native:env.update(HONKC_X64_KEEP='1',TMPDIR=str(directory.resolve()))
-  command=[str(a.honkc.resolve()),'run','--backend','x64' if a.native else 'ir',str(fixtures/(name+'.honk'))]
+  command=[str(a.honkc.resolve()),'run','--backend','x64' if a.native else 'ir','-O0' if mode=='none' else '-O1',str(fixtures/(name+'.honk'))]
   r=subprocess.run(command,cwd=p,env=env,capture_output=True,text=True,timeout=120)
   (directory/'stderr.log').write_text(r.stderr);(directory/'stdout.log').write_text(r.stdout)
   row={'case':name,'mode':mode,'status':r.returncode,'stdout':r.stdout,'expected':case['stdout'],'ok':r.returncode==0 and r.stdout==case['stdout'],'command':command}
@@ -108,8 +110,11 @@ for name,case in cases.items():
     br=subprocess.run([str(a.baseline_honkc.resolve()),*command[1:]],cwd=p,env=env,capture_output=True,text=True,timeout=120)
     (directory/'baseline.stderr.log').write_text(br.stderr);bp,bq=parts(br.stderr)
     assert br.returncode==0 and br.stdout==case['stdout'] and bp==pre,'baseline behavior or before-IR changed'
-    row['chosen_recursive_uses']=check_chosen_uses(bq,post,case['target'])
-    row['ok']=row['ok'] and len(events)>=2 and sum(e['maps']>0 and e['uses']>0 for e in events)>=2 and row['target_decoded_guards']==0 and row['decoded_recursive_arguments']==0 and len(row['chosen_recursive_uses'])==2
+    # The before/after comparison needs a baseline without the rewrite: one
+    # identical to the candidate (the gate's invocation) has no before.
+    same=digest(a.baseline_honkc)==digest(a.honkc)
+    row['chosen_recursive_uses']=None if same else check_chosen_uses(bq,post,case['target'])
+    row['ok']=row['ok'] and len(events)>=2 and sum(e['maps']>0 and e['uses']>0 for e in events)>=2 and row['target_decoded_guards']==0 and row['decoded_recursive_arguments']==0 and (same or len(row['chosen_recursive_uses'])==2)
    if mode=='none':
     br=subprocess.run([str(a.baseline_honkc.resolve()),*command[1:]],cwd=p,env=env,capture_output=True,text=True,timeout=120)
     (directory/'baseline.stderr.log').write_text(br.stderr);bp,bq=parts(br.stderr)
