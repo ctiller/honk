@@ -58,6 +58,9 @@ RUNNERS = {
         ["--honkc", "{honkc}"],
         ["--honkc", "{honkc}", "--x64"],
     ],
+    "honkc/be/testdata/a64/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
     "honkc/be/testdata/checked_reduction_width/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
