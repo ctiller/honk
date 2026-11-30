@@ -1,0 +1,680 @@
+// Port of honk0 crates/honk0/src/optimize/mod.rs, continued from
+// opt_mod.honk: reachability, the facts pass (analyze), and the statement
+// walk (opt, opt_block, opt_stmt, scan, opt_body, opt_global).
+namespace opt;
+import core.core;
+import demand.core;
+import .opt;
+import demand.opt;
+import core.list;
+import core.sym;
+import core.builtins;
+import front.clone;
+import front.clone_walk;
+import core.core_ast;
+import core.core_ast_diag;
+import core.core_ast_ints;
+import core.core_ast_names;
+import core.core_ast_nodes;
+import core.core_ast_surface;
+import core.core_ast_types;
+import core.core_ast_vec;
+import .opt_state;
+import .opt_mod;
+
+fn reach(sp: i64) {
+    if core::spec_at(sp).live {
+        return;
+    }
+    core::spec_at(sp).live = true;
+    let body = core::spec_at(sp).body;
+    if body < 0 {
+        return;
+    }
+    reach_tree(body);
+    ::opt::Opt::postorder().push(sp);
+}
+
+fn reach_roots() {
+    let mainsf = core::main_function();
+    if mainsf >= 0 {
+        let specs = core::Core::functions()[mainsf].specs;
+        if core::len(specs) > 0 {
+            reach(core::at(specs, 0));
+        }
+    }
+    let nf = core::Core::functions().len;
+    for f in 0..nf {
+        let sf = core::Core::functions()[f];
+        if (sf.is_thread || sf.is_export) && core::len(sf.specs) > 0 {
+            reach(core::at(sf.specs, 0));
+        }
+    }
+    let ng = core::globals_len();
+    for i in 0..ng {
+        reach_tree(core::globals_at(i));
+    }
+}
+
+fn reach_tree(n: i64) {
+    match core::Core::nodes()[n].kind {
+        Ident x => {
+            return;
+        },
+        IntLit x => {
+            return;
+        },
+        FltLit x => {
+            return;
+        },
+        BoolLit x => {
+            return;
+        },
+        StrLit x => {
+            return;
+        },
+        NullLit => {
+            return;
+        },
+        Continue => {
+            return;
+        },
+        _ => {},
+    }
+    let cii = core::Core::nodes()[n].call_info;
+    if cii >= 0 {
+        let ci = core::Core::callinfos()[cii];
+        if ci.spec_ >= 0 {
+            if ci.builtin < 0 {
+                core::spec_at(ci.spec_).uses += 1;
+            }
+            reach(ci.spec_);
+        }
+        for i in 0..core::len(ci.fmt_specs) {
+            let fs = core::Core::pairs()[core::at(ci.fmt_specs, i)].b;
+            core::spec_at(fs).uses += 1;
+            reach(fs);
+        }
+        for i in 0..core::len(ci.dispatch) {
+            let d = core::at(ci.dispatch, i);
+            core::spec_at(d).uses += 1;
+            reach(d);
+        }
+    }
+    clone::run_children(n) {
+        ch => reach_tree(ch);
+    };
+}
+
+fn analyze(n: i64) {
+    match core::Core::nodes()[n].kind {
+        Ident x => {
+            return;
+        },
+        IntLit x => {
+            return;
+        },
+        FltLit x => {
+            return;
+        },
+        BoolLit x => {
+            return;
+        },
+        StrLit x => {
+            return;
+        },
+        NullLit => {
+            return;
+        },
+        Continue => {
+            return;
+        },
+        Assign a => {
+            let vdef = core::Core::nodes()[a.lhs].vdef;
+            if vdef >= 0 {
+                facts_bump_writes(vdef, 1);
+            }
+        },
+        IncDec a => {
+            let vdef = core::Core::nodes()[a.lhs].vdef;
+            if vdef >= 0 {
+                facts_bump_writes(vdef, 1);
+            }
+        },
+        Unary u => {
+            if u.op == core::TType.BitAnd {
+                let vdef = core::Core::nodes()[u.expr].vdef;
+                if vdef >= 0 {
+                    facts_bump_addrof(vdef, 1);
+                }
+            }
+        },
+        Call c => {
+            let an = core::arg_nodes(n);
+            for k in 0..core::len(an) {
+                let vdef = core::Core::nodes()[core::at(an, k)].vdef;
+                if vdef >= 0 && hooked_by_ref(n, k) {
+                    facts_bump_addrof(vdef, 1);
+                }
+            }
+        },
+        _ => {},
+    }
+    clone::run_children(n) {
+        ch => analyze(ch);
+    };
+}
+
+// Optimizer::around: how much deeper child ch of n sits (-1 for a flat if's
+// then branch).
+fn around(n: i64, ch: i64) -> i64 {
+    match core::Core::nodes()[n].kind {
+        IfExpr i => {
+            if ch == i.then_b {
+                return if core::Core::nodes()[n].flat {
+                    -1
+                } else {
+                    0
+                };
+            }
+            return if ch == i.else_b && !is_block(ch) {
+                1
+            } else {
+                0
+            };
+        },
+        MatchExpr m => {
+            return if ch != m.scrutinee {
+                2
+            } else {
+                0
+            };
+        },
+        Binary b => {
+            return if ch == b.rhs && (b.op == core::TType.AndAnd || b.op == core::TType.OrOr) {
+                1
+            } else {
+                0
+            };
+        },
+        While w => {
+            return if ch == w.cond {
+                1
+            } else {
+                0
+            };
+        },
+        Call c => {
+            let ci = core::Core::nodes()[n].call_info;
+            var fvb = -1;
+            if ci >= 0 {
+                fvb = core::Core::callinfos()[ci].fv_body;
+            }
+            return if fvb >= 0 && ch != c.callee && ch != fvb {
+                1
+            } else {
+                0
+            };
+        },
+        ArrayLit a => {
+            return if ch == a.fill_val {
+                1
+            } else {
+                0
+            };
+        },
+        _ => {
+            return 0;
+        },
+    }
+}
+
+fn opt(n: i64) -> i64 {
+    let r = opt_node(n);
+    core::Core::nodes()[r].no_value = core::Core::nodes()[r].no_value || core::Core::nodes()[n].no_value;
+    // What replaces a temporary a const reference names is one too.
+    if r != n && core::surface_temp_refs_has(n) {
+        core::surface_temp_refs_add(r);
+    }
+    return r;
+}
+
+fn opt_in(n: i64, ch0: i64) -> i64 {
+    let k = around(n, ch0);
+    ::opt::Opt::st().depth += k;
+    let ch = opt(ch0);
+    ::opt::Opt::st().depth -= k;
+    return ch;
+}
+
+fn viewed(n: i64) -> bool {
+    if ::opt::Opt::st().viewed == n {
+        return true;
+    }
+    let t = core::Core::nodes()[n].expr_type;
+    if t < 0 {
+        return false;
+    }
+    match core::Core::types()[t].kind {
+        Slice s => {
+            return true;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+fn opt_viewed(n: i64, any_type: bool) -> i64 {
+    let outer = ::opt::Opt::st().viewed;
+    ::opt::Opt::st().viewed = n;
+    let r = opt(n);
+    ::opt::Opt::st().viewed = outer;
+    let is_path_or_storage = if any_type {
+        is_path(r)
+    } else {
+        names_storage(r)
+    };
+    if r == n || !is_path_or_storage {
+        return r;
+    }
+    let line = core::Core::nodes()[r].line;
+    let expr_type = core::Core::nodes()[r].expr_type;
+    let b = core::new_node(core::NodeKind.Block { stmts: core::empty(), tail: r, broken_at: -1 }, line);
+    core::Core::nodes()[b].expr_type = expr_type;
+    return b;
+}
+
+fn opt_rendered(n: i64) -> i64 {
+    return opt_viewed(n, true);
+}
+
+fn hooked(c: i64, k: i64) -> bool {
+    let cii = core::Core::nodes()[c].call_info;
+    if cii < 0 {
+        return false;
+    }
+    let ci = core::Core::callinfos()[cii];
+    let first = if ci.builtin == core::kind_index(core::BuiltinKind.Format) {
+        1
+    } else {
+        0
+    };
+    if k >= first && k - first < core::len(ci.fmt_contexts) {
+        let fc = core::at(ci.fmt_contexts, k - first);
+        let fcii = core::Core::nodes()[fc].call_info;
+        return fcii >= 0 && core::len(core::Core::callinfos()[fcii].fmt_specs) > 0;
+    }
+    return false;
+}
+
+fn hooked_by_ref(c: i64, k: i64) -> bool {
+    if !hooked(c, k) {
+        return false;
+    }
+    let ci = core::Core::callinfos()[core::Core::nodes()[c].call_info];
+    let first = if ci.builtin == core::kind_index(core::BuiltinKind.Format) {
+        1
+    } else {
+        0
+    };
+    let fc = core::at(ci.fmt_contexts, k - first);
+    let fcii = core::Core::nodes()[fc].call_info;
+    if fcii >= 0 {
+        let fs = core::Core::callinfos()[fcii].fmt_specs;
+        for i in 0..core::len(fs) {
+            let sp = core::Core::pairs()[core::at(fs, i)].b;
+            let spec = core::spec_at(sp);
+            if core::len(spec.arg_types) > 1 {
+                match core::Core::types()[core::at(spec.arg_types, 1)].kind {
+                    Ref r => {
+                        return true;
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn is_path(n0: i64) -> bool {
+    var n = n0;
+    match core::Core::nodes()[n].kind {
+        Unary u => {
+            if u.op == core::TType.BitAnd {
+                let et = core::Core::nodes()[u.expr].expr_type;
+                if et >= 0 {
+                    var is_ref = false;
+                    match core::Core::types()[et].kind {
+                        Ref r => {
+                            is_ref = true;
+                        },
+                        _ => {},
+                    }
+                    if !is_ref {
+                        n = u.expr;
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    match core::Core::nodes()[n].kind {
+        Ident i => {
+            return true;
+        },
+        Index x => {
+            return true;
+        },
+        Dot d => {
+            return core::node_is_field(n);
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+fn names_storage(n: i64) -> bool {
+    if !is_path(n) {
+        return false;
+    }
+    let t = core::Core::nodes()[n].expr_type;
+    if t < 0 {
+        return false;
+    }
+    match core::Core::types()[t].kind {
+        Array a => {
+            return true;
+        },
+        Struct s => {
+            return true;
+        },
+        Enum e => {
+            return true;
+        },
+        Variant v => {
+            return true;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+fn code_free(n: i64) -> bool {
+    if as_literal(n) >= 0 {
+        return true;
+    }
+    match core::Core::nodes()[n].kind {
+        Ident i => {
+            return true;
+        },
+        Unary u => {
+            return code_free(u.expr);
+        },
+        AsCast a => {
+            return code_free(a.expr);
+        },
+        Binary b => {
+            return code_free(b.lhs) && code_free(b.rhs);
+        },
+        Dot d => {
+            return code_free(d.obj);
+        },
+        Index x => {
+            return code_free(x.obj) && code_free(x.idx);
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+fn opt_block(b: i64) {
+    ::opt::Opt::st().depth += 1;
+    var stmts = core::empty();
+    var tail = -1;
+    match core::Core::nodes()[b].kind {
+        Block bl => {
+            stmts = bl.stmts;
+            tail = bl.tail;
+        },
+        _ => {},
+    }
+    let mark = ::opt::Opt::scratch().len;
+    var dead = false;
+    for i in 0..core::len(stmts) {
+        if dead {
+            break;
+        }
+        let r = opt_stmt(core::at(stmts, i));
+        if r >= 0 {
+            dead = jumps(r);
+            ::opt::Opt::scratch().push(r);
+        }
+    }
+    var new_tail = -1;
+    if tail >= 0 {
+        if dead {
+            core::Core::nodes()[b].expr_type = core::Core::sc().void_type;
+        } else {
+            new_tail = opt(tail);
+        }
+    }
+    let out = close(mark);
+    match core::Core::nodes()[b].kind {
+        Block bl => {
+            core::Core::nodes()[b].kind = core::NodeKind.Block { stmts: out, tail: new_tail, broken_at: bl.broken_at };
+        },
+        _ => {},
+    }
+    ::opt::Opt::st().depth -= 1;
+}
+
+// A VarDecl's initializers, optimized (each through opt), stored back.
+fn opt_inits(n: i64) {
+    match core::Core::nodes()[n].kind {
+        VarDecl v => {
+            let mark = ::opt::Opt::scratch().len;
+            for i in 0..core::len(v.inits) {
+                ::opt::Opt::scratch().push(opt(core::at(v.inits, i)));
+            }
+            let new_inits = close(mark);
+            match core::Core::nodes()[n].kind {
+                VarDecl w => {
+                    core::Core::nodes()[n].kind = core::NodeKind.VarDecl {
+                        is_var: w.is_var, is_const: w.is_const, is_global: w.is_global, is_pub: w.is_pub,
+                        by_ref: w.by_ref, results: w.results, names: w.names, ns: w.ns, ty: w.ty,
+                        inits: new_inits, doc: w.doc,
+                    };
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+}
+
+// Optimizer::opt_stmt: the optimized statement, or -1 when it is dropped.
+fn opt_stmt(n: i64) -> i64 {
+    opt_inits(n);
+    match core::Core::nodes()[n].kind {
+        VarDecl v => {
+            let defs = core::defs_of(n);
+            if core::len(v.names) == 1 && core::len(v.inits) == 1 && core::len(defs) == 1 {
+                let d = core::at(defs, 0);
+                let lit = as_literal(core::at(v.inits, 0));
+                if lit >= 0 && unwritten(d) {
+                    const_set(d, lit);
+                    if !core::Core::vardefs()[d].captured {
+                        return -1;
+                    }
+                }
+            }
+            return n;
+        },
+        _ => {},
+    }
+    let r = opt(n);
+    match core::Core::nodes()[r].kind {
+        Block b => {
+            if core::len(b.stmts) == 0 && b.tail < 0 {
+                return -1;
+            }
+        },
+        _ => {},
+    }
+    return r;
+}
+
+// Optimizer::scan's check on a callee k: 1 = no inlining, 2 = nested calls.
+fn scan_check(k: i64, sp: i64) -> i64 {
+    var r = 0;
+    if core::len(core::spec_at(k).fn_vals) > 0 || core::contains(core::spec_at(k).needs, sp) {
+        r = r | 1;
+    }
+    if core::spec_at(k).lex_parent >= 0 {
+        r = r | 2;
+    }
+    return r;
+}
+
+fn scan(sp: i64) {
+    let sf = core::spec_at(sp).sf;
+    var noin = core::Core::functions()[sf].is_rec || core::spec_at(sp).in_cycle || core::Core::functions()[sf].is_thread || core::Core::functions()[sf].is_export || core::spec_at(sp).rel_named_result || has_become(core::spec_at(sp).body);
+    let multiret = core::len(core::spec_at(sp).rets) > 1;
+    var node_count = 0;
+    var nest = 0;
+    var nested_calls = false;
+
+    let sp_body = core::spec_at(sp).body;
+    if sp_body >= 0 {
+        let mark = ::opt::Opt::scratch().len;
+        ::opt::Opt::scratch().push(sp_body);
+        ::opt::Opt::scratch().push(0);
+        while ::opt::Opt::scratch().len > mark {
+            let top = ::opt::Opt::scratch().len;
+            let n = ::opt::Opt::scratch()[top - 2];
+            var d = ::opt::Opt::scratch()[top - 1];
+            ::opt::Opt::trim_scratch(top - 2);
+            // An assumed contract (`\x1fassume`, runtime_contracts) emits no code.
+            let aci = core::Core::nodes()[n].call_info;
+            if aci >= 0 && core::Core::callinfos()[aci].builtin == core::kind_index(core::BuiltinKind.Assume) {
+                continue;
+            }
+            node_count += 1;
+            if is_block(n) {
+                d += 1;
+                if d > nest {
+                    nest = d;
+                }
+            }
+            let cii = core::Core::nodes()[n].call_info;
+            if cii >= 0 {
+                let ci = core::Core::callinfos()[cii];
+                if ci.builtin < 0 && ci.spec_ >= 0 {
+                    let r = scan_check(ci.spec_, sp);
+                    if (r & 1) != 0 {
+                        noin = true;
+                    }
+                    if (r & 2) != 0 {
+                        nested_calls = true;
+                    }
+                }
+                for i in 0..core::len(ci.dispatch) {
+                    let r = scan_check(core::at(ci.dispatch, i), sp);
+                    if (r & 1) != 0 {
+                        noin = true;
+                    }
+                    if (r & 2) != 0 {
+                        nested_calls = true;
+                    }
+                }
+            }
+            let dd = d;
+            clone::run_children(n) {
+                ch => {
+                    ::opt::Opt::scratch().push(ch);
+                    ::opt::Opt::scratch().push(dd + around(n, ch));
+                }
+            };
+        }
+    }
+
+    info_set(sp, InlineInfo {
+        node_count: node_count,
+        nest: nest,
+        nested_calls: nested_calls,
+        no_inline: noin || multiret,
+        c_inlinable: !noin,
+    });
+}
+
+fn opt_body(sp: i64) {
+    let uses = core::spec_at(sp).uses;
+    let body = core::spec_at(sp).body;
+    if body < 0 {
+        return;
+    }
+    ::opt::Opt::st().defer_once = uses > 1;
+    ::opt::Opt::trim_deferred(0);
+    opt_block(body);
+    ::opt::Opt::st().defer_once = false;
+    if ::opt::Opt::deferred().len == 0 {
+        return;
+    }
+    scan(sp);
+    let info = info_get(sp);
+    let nc = ::opt::Opt::st().nc;
+    let ncu = ::opt::Opt::st().ncu;
+    let u1 = if uses > 1 {
+        uses
+    } else {
+        1
+    };
+    let m2 = (ncu * LOOP_NCU - 1) / u1;
+    let maxsize = if nc - 1 > m2 {
+        nc - 1
+    } else {
+        m2
+    };
+    let inlinable = !info.no_inline && info.node_count <= maxsize;
+    var size = info.node_count;
+    var any = false;
+    let nd = ::opt::Opt::deferred().len;
+    for i in 0..nd {
+        let k = ::opt::Opt::deferred()[i];
+        let ksize = info_get(k).node_count;
+        if !inlinable || size + ksize <= maxsize {
+            size += ksize;
+            any = true;
+        } else {
+            core::spec_at(k).uses = uses;
+        }
+    }
+    ::opt::Opt::trim_deferred(0);
+    if any {
+        opt_block(body);
+    }
+}
+
+fn opt_global(g: i64) {
+    ::opt::Opt::st().depth = 1;
+    opt_inits(g);
+    ::opt::Opt::st().depth = 0;
+    match core::Core::nodes()[g].kind {
+        VarDecl v => {
+            let defs = core::defs_of(g);
+            if core::len(v.names) == 1 && core::len(defs) > 0 && core::len(v.inits) > 0 {
+                let d = core::at(defs, 0);
+                let lit = as_literal(core::at(v.inits, 0));
+                if lit >= 0 && unwritten(d) {
+                    const_set(d, lit);
+                }
+            }
+        },
+        _ => {},
+    }
+}
