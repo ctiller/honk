@@ -95,7 +95,6 @@ class Run:
         def one(item):
             rel, k, argv = item
             out = work / f"{k}-{rel.replace('/', '_')}"
-            out.mkdir()
             argv = [x.format(honkc=self.honkc, out=out, root=self.root, honkfmt=fmt) for x in argv]
             return rel, k, self.sh(["python3", "-B", self.root / rel, *argv], secs=3600).returncode
 
