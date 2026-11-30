@@ -23,9 +23,11 @@ Items:
             (repo_gates included)
   branches  every worktree whose head has commits not on origin/main, or
             that has uncommitted changes: unlanded work
-  honki-test   honki (built by honkc) `test --failing` over the acceptance
-            suite: every case it does not pass, every listed case that
-            passes, and every tests/baseline/honki.txt entry counts
+  honki-test   honki (built by honkc --admit) `test --failing` over the
+            acceptance suite: every error of `honkc check` on honki (an
+            obligation honkc cannot prove), every case it does not pass,
+            every listed case that passes, and every tests/baseline/honki.txt
+            entry counts
   honki-fuzz   honki/tools/fuzz_gate.sh: every demand's fuzz evidence on
             100000 samples; each fuzzer FAIL counts
   metamorphic  honki/tools/metamorphic.py: every verdict a rewrite changes,
@@ -353,22 +355,33 @@ class Gate:
 
 
     def honki(self):
-        """honki built by the gate's honkc: its path, or None and why."""
+        """honki built by the gate's honkc: (path or None, the errors of its
+        check without --admit). Each obligation honkc cannot prove in honki
+        is a failure; honki is then built with --admit (the obligations as
+        runtime checks, tools 7.1) so that its suite run still happens."""
         if getattr(self, "_honki", None):
-            return self._honki, ""
+            return self._honki
         work = ROOT / "target" / "gate"
         work.mkdir(parents=True, exist_ok=True)
         exe = work / "honki"
-        p = self.run([self.a.honkc, "build", "--stdlib", ROOT / "stdlib", "honki/driver/main.honk", "-o", exe])
+        p = self.run([self.a.honkc, "check", "--stdlib", ROOT / "stdlib", "honki/driver/main.honk"])
+        text = (p.stdout + p.stderr).decode(errors="replace").splitlines()
+        unproven = [l.replace(str(ROOT) + "/", "") for l in text if ": error: " in l]
+        if p.returncode != 0 and not unproven:
+            unproven = [f"honkc check of honki: exit {p.returncode}: " + " | ".join(text[-3:])]
+        p = self.run([self.a.honkc, "build", "--admit", "--stdlib", ROOT / "stdlib", "honki/driver/main.honk",
+                      "-o", exe])
         if p.returncode != 0:
-            return None, f"honki does not build: {(p.stdout + p.stderr).decode(errors='replace').strip()[-300:]}"
-        self._honki = exe
-        return exe, ""
+            unproven.append(f"honki does not build with --admit: "
+                            f"{(p.stdout + p.stderr).decode(errors='replace').strip()[-300:]}")
+            exe = None
+        self._honki = (exe, unproven)
+        return self._honki
 
     def honki_test(self):
-        exe, err = self.honki()
+        exe, unproven = self.honki()
         if exe is None:
-            self.record("honki-test", 1, [err])
+            self.record("honki-test", len(unproven), unproven)
             return
         p = self.run([exe, "test", "--root", ROOT, "--failing"], mem=self.a.honki_mem, secs=14400)
         out = p.stdout.decode(errors="replace").splitlines()
@@ -382,9 +395,9 @@ class Gate:
             if l.strip() and not l.lstrip().startswith("#"):
                 case = l.split()[-1]
                 bad[case] = bad.get(case, "not judged") + " [listed in tests/baseline/honki.txt]"
-        detail = [f"{c}: {why}" for c, why in sorted(bad.items())]
+        detail = [f"honki unproven: {u}" for u in unproven] + [f"{c}: {why}" for c, why in sorted(bad.items())]
         summary = [l for l in out if l.startswith("honki test: ")]
-        fails = len(bad)
+        fails = len(bad) + len(unproven)
         if not summary:
             fails += 1
             detail.insert(0, f"no summary line (exit {p.returncode}): "
@@ -408,9 +421,9 @@ class Gate:
         self.record("honki-fuzz", fails, detail)
 
     def metamorphic(self):
-        exe, err = self.honki()
+        exe, unproven = self.honki()
         if exe is None:
-            self.record("metamorphic", 1, [err])
+            self.record("metamorphic", 1, unproven[-1:])
             return
         env = dict(self.env, HONK_CAPPED="1")
         argv = ["python3", ROOT / "honki/tools/metamorphic.py", "--honki", exe, "--jobs", "6"]
@@ -435,7 +448,7 @@ class Gate:
     def cgate(self, mode, level):
         item = f"c-{mode}{level}"
         p = self.run(["python3", GATE / "cgate.py", "--honkc", self.a.honkc, "--root", ROOT, "--mode", mode,
-                      "--level", level, "--out", ROOT / "target" / "gate" / item], mem="16G", secs=14400)
+                      f"--level={level}", "--out", ROOT / "target" / "gate" / item], mem="16G", secs=14400)
         out = p.stdout.decode(errors="replace").splitlines()
         bad = [l for l in out if l.startswith("FAIL")]
         fails = len(bad) + (1 if p.returncode != 0 and not bad else 0)

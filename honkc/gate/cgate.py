@@ -138,7 +138,7 @@ CHUNKS = {
 def file_text(root, name):
     parts = []
     for f, const in CHUNKS[name]:
-        rs = (root / "crates/honk0/src/runtime" / f"{f}.rs").read_text()
+        rs = (root / "crates/honk0/src/runtime" / f"{f}.rs").read_text(encoding="utf-8")
         head = f'pub const {const}: &str = r#####"'
         s = rs.index(head) + len(head)
         e = rs.index('"#####', s)
@@ -206,7 +206,7 @@ def run(argv, cwd, secs, env=None):
 
 
 def case(a, k, path, rt):
-    root, fm = a.root, frontmatter(path.read_text(errors="replace"))
+    root, fm = a.root, frontmatter(path.read_text(encoding="utf-8", errors="replace"))
     d = a.out / str(k)
     shutil.rmtree(d, ignore_errors=True)
     (d / "cwd").mkdir(parents=True)
@@ -214,7 +214,7 @@ def case(a, k, path, rt):
     code, so, se = run([a.honkc, "build", a.level, "--stdlib", root / "stdlib", path, "-o", d / "prog.c"], root, 600)
     if code != 0:
         return f"{rel}: honkc build failed: " + ("timed out" if code is None else (so + se).strip()[-400:])
-    c = (d / "prog.c").read_text(errors="replace")
+    c = (d / "prog.c").read_text(encoding="utf-8", errors="replace")
     secs = TIMEOUTS.get(fm.get("timeout", "short"), 5) * SLOW[a.mode]
     if a.mode == "sanitize":
         code, so, se = run([a.cc, *STRICT, "-O1", "-pthread", *SAN, d / "prog.c", rt, "-o", d / "prog",
@@ -224,7 +224,7 @@ def case(a, k, path, rt):
         env = dict(os.environ, ASAN_OPTIONS="detect_leaks=1", UBSAN_OPTIONS="print_stacktrace=1")
         code, so, se = run([d / "prog"], d / "cwd", secs, env)
     else:
-        (d / "prog.jit.c").write_text(jit_form(c, root))
+        (d / "prog.jit.c").write_text(jit_form(c, root), encoding="utf-8")
         code, so, se = run([a.jit, d / "prog.jit.c", path], d / "cwd", secs)
     if code is None:
         return f"{rel}: timed out after {secs} s"
@@ -251,11 +251,11 @@ def main():
     shutil.rmtree(a.out, ignore_errors=True)
     a.out.mkdir(parents=True)
     cases = [Path(c).resolve() for c in a.cases] or sorted((a.root / "tests").rglob("*.honk"))
-    cases = [c for c in cases if frontmatter(c.read_text(errors="replace")).get("expect") == "ok"]
+    cases = [c for c in cases if frontmatter(c.read_text(encoding="utf-8", errors="replace")).get("expect") == "ok"]
     rt = None
     if a.mode == "sanitize":
         src, _ = runtime_source(a.root)
-        (a.out / "runtime.c").write_text(src)
+        (a.out / "runtime.c").write_text(src, encoding="utf-8")
         rt = a.out / "runtime.o"
         code, so, se = run([a.cc, *STRICT, "-O1", "-pthread", *SAN, "-c", a.out / "runtime.c", "-o", rt], a.out, 900)
         if code != 0:
