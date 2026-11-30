@@ -23,6 +23,17 @@ Items:
             (repo_gates included)
   branches  every worktree whose head has commits not on origin/main, or
             that has uncommitted changes: unlanded work
+  honki-test   honki (built by honkc) `test --failing` over the acceptance
+            suite: every case it does not pass, every listed case that
+            passes, and every tests/baseline/honki.txt entry counts
+  honki-fuzz   honki/tools/fuzz_gate.sh: every demand's fuzz evidence on
+            100000 samples; each fuzzer FAIL counts
+  metamorphic  honki/tools/metamorphic.py: every verdict a rewrite changes,
+            and every tests/baseline/metamorphic.txt entry, counts
+  c-sanitize-<level>  each runnable expect "ok" case's C (`honkc build
+            <level> -o x.c`) and the runtime under the strict C99 flags plus
+            -fsanitize=address,undefined, run against its oracle (cgate.py)
+  c-jit-<level>  the same C run in process through libtcc (cgate.py)
 """
 import argparse, concurrent.futures, os, re, shutil, subprocess, sys
 from pathlib import Path
@@ -341,6 +352,99 @@ class Gate:
         self.record("branches", len(detail), detail)
 
 
+    def honki(self):
+        """honki built by the gate's honkc: its path, or None and why."""
+        if getattr(self, "_honki", None):
+            return self._honki, ""
+        work = ROOT / "target" / "gate"
+        work.mkdir(parents=True, exist_ok=True)
+        exe = work / "honki"
+        p = self.run([self.a.honkc, "build", "--stdlib", ROOT / "stdlib", "honki/driver/main.honk", "-o", exe])
+        if p.returncode != 0:
+            return None, f"honki does not build: {(p.stdout + p.stderr).decode(errors='replace').strip()[-300:]}"
+        self._honki = exe
+        return exe, ""
+
+    def honki_test(self):
+        exe, err = self.honki()
+        if exe is None:
+            self.record("honki-test", 1, [err])
+            return
+        p = self.run([exe, "test", "--root", ROOT, "--failing"], mem=self.a.honki_mem, secs=14400)
+        out = p.stdout.decode(errors="replace").splitlines()
+        bad = {}
+        for l in out:
+            for pre in ("FAILING: ", "FAIL: ", "PASSES (listed): "):
+                if l.startswith(pre):
+                    bad.setdefault(l[len(pre):].split(" ", 1)[0], l)
+        # A baseline entry is a failure whatever honki made of its case.
+        for l in (ROOT / "tests/baseline/honki.txt").read_text().splitlines():
+            if l.strip() and not l.lstrip().startswith("#"):
+                case = l.split()[-1]
+                bad[case] = bad.get(case, "not judged") + " [listed in tests/baseline/honki.txt]"
+        detail = [f"{c}: {why}" for c, why in sorted(bad.items())]
+        summary = [l for l in out if l.startswith("honki test: ")]
+        fails = len(bad)
+        if not summary:
+            fails += 1
+            detail.insert(0, f"no summary line (exit {p.returncode}): "
+                          + (p.stdout + p.stderr).decode(errors="replace").strip()[-300:])
+        else:
+            detail.insert(0, summary[-1])
+            if p.returncode != 0 and not bad:
+                fails += 1
+        self.record("honki-test", fails, detail)
+
+    def honki_fuzz(self):
+        env = dict(self.env, HONKC=str(Path(self.a.honkc).resolve()), STDLIB=str(ROOT / "stdlib"))
+        argv = ["bash", ROOT / "honki/tools/fuzz_gate.sh", "100000"]
+        if self.a.cap:
+            argv = [self.a.cap, "16G", "timeout", "7200", *argv]
+        p = subprocess.run([str(x) for x in argv], cwd=ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True)
+        text = (p.stdout + p.stderr).decode(errors="replace").splitlines()
+        bad = [l for l in text if re.search(r": FAIL\b", l)]
+        fails = len(bad) + (1 if p.returncode != 0 and not bad else 0)
+        detail = bad if bad else ([f"exit {p.returncode}: " + " | ".join(text[-5:])] if fails else [])
+        self.record("honki-fuzz", fails, detail)
+
+    def metamorphic(self):
+        exe, err = self.honki()
+        if exe is None:
+            self.record("metamorphic", 1, [err])
+            return
+        env = dict(self.env, HONK_CAPPED="1")
+        argv = ["python3", ROOT / "honki/tools/metamorphic.py", "--honki", exe, "--jobs", "6"]
+        if self.a.cap:
+            argv = [self.a.cap, self.a.honki_mem, "timeout", "28800", *argv]
+        p = subprocess.run([str(x) for x in argv], cwd=ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True)
+        out = p.stdout.decode(errors="replace").splitlines()
+        diffs = [l for l in out if l.startswith("DIFF ")]
+        listed = [l.strip() for l in (ROOT / "tests/baseline/metamorphic.txt").read_text().splitlines()
+                  if l.strip() and not l.startswith("#")]
+        summary = [l for l in out if re.match(r"\d+ cases; ", l)]
+        fails = len(diffs) + len(listed)
+        detail = (summary[-1:] + diffs + [f"listed in tests/baseline/metamorphic.txt: {l}" for l in listed])
+        if not summary:
+            fails += 1
+            detail.insert(0, f"no summary line (exit {p.returncode}): "
+                          + (p.stdout + p.stderr).decode(errors="replace").strip()[-300:])
+        elif p.returncode != 0 and fails == 0:
+            fails = 1
+        self.record("metamorphic", fails, detail)
+
+    def cgate(self, mode, level):
+        item = f"c-{mode}{level}"
+        p = self.run(["python3", GATE / "cgate.py", "--honkc", self.a.honkc, "--root", ROOT, "--mode", mode,
+                      "--level", level, "--out", ROOT / "target" / "gate" / item], mem="16G", secs=14400)
+        out = p.stdout.decode(errors="replace").splitlines()
+        bad = [l for l in out if l.startswith("FAIL")]
+        fails = len(bad) + (1 if p.returncode != 0 and not bad else 0)
+        detail = [l for l in out if l.startswith("cgate: ")] + bad
+        if fails and not bad:
+            detail.append(f"exit {p.returncode}: " + (p.stdout + p.stderr).decode(errors="replace").strip()[-300:])
+        self.record(item, fails, detail)
+
+
 def ok_cases():
     n = 0
     for f in (ROOT / "tests").rglob("*.honk"):
@@ -355,6 +459,7 @@ def main():
     ap.add_argument("--honkc", required=True)
     ap.add_argument("--cap", default=None)
     ap.add_argument("--only", default=None)
+    ap.add_argument("--honki-mem", default="8G", help="the memory cap of honki's runs")
     a = ap.parse_args()
     g = Gate(a)
     items = [("noenv", lambda: g.script("noenv", "noenv.py")),
@@ -366,7 +471,11 @@ def main():
     items += [("opt", lambda: g.program("opt", "honkc/be/opt/test.honk")),
               ("isel", lambda: g.program("isel", "honkc/be/x64/isel_test.honk")),
               ("ra", lambda: g.program("ra", "honkc/be/ra/test.honk")),
-              ("runners", g.runners), ("caps", g.caps), ("repo", g.repo), ("branches", g.branches)]
+              ("runners", g.runners), ("caps", g.caps), ("repo", g.repo), ("branches", g.branches),
+              ("honki-test", g.honki_test), ("honki-fuzz", g.honki_fuzz), ("metamorphic", g.metamorphic)]
+    for mode in ("sanitize", "jit"):
+        for lv in LEVELS:
+            items.append((f"c-{mode}{lv}", lambda mode=mode, lv=lv: g.cgate(mode, lv)))
     only = set(a.only.split(",")) if a.only else None
     for name, fn in items:
         if only is None or name in only or any(name.startswith(o) for o in only):
