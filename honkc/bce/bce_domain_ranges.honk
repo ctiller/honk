@@ -1,0 +1,291 @@
+// Port of honk0 crates/honk0/src/bce/domain.rs, continued from
+// bce_domain_terms.honk: ranged operations' terms, non-negativity and the
+// unsigned judgment of a division, casts, and whether arithmetic fits.
+namespace bce;
+import core.core;
+import demand.core;
+import .bce;
+import demand.bce;
+import core.list;
+import .bce_owners;
+import front.clone;
+import front.clone_walk;
+import core.builtins;
+import core.core_ast_ints;
+import core.core_ast_types;
+import .bce_sets;
+import .bce_state;
+import .bce_mod;
+import .bce_domain;
+import .bce_sides;
+import .bce_ref_ints;
+import .bce_ref_fields;
+import .bce_domain_terms;
+
+fn ranged_op_term(b: i64) -> Term {
+    if bce::Bc::st().mode == Mode.Kills {
+        return term_default();
+    }
+    let ot = op_type(b);
+    if ot < 0 {
+        return term_default();
+    }
+    let s, isint = prim_int(ot);
+    if isint && s == core::IntStorage.Varint {
+        return term_default();
+    }
+    let lhs, rhs, op = bin_args(b);
+    if lhs < 0 {
+        return term_default();
+    }
+    let rt = term_of(rhs);
+    if !rt.ok {
+        return term_default();
+    }
+    let m = tmp_base();
+    let pos = query(z(), rt.b, rt.off);
+    if op == core::TType.Mod {
+        if (isint && core::intstorage_is_unsigned(s)) || non_neg(lhs) {
+            ge_zero(m);
+        }
+        let c = if pos {
+            rt.off - 1
+        } else {
+            ssub(-rt.off, 1)
+        };
+        let target = if pos {
+            rt.b
+        } else {
+            z()
+        };
+        if pos || (rt.b.kind == BaseKind.Zero && rt.off < 0) {
+            fact(m, target, c);
+        }
+    } else if cmp_admissible(rt) && pos {
+        ge_zero(m);
+        fact(m, rt.b, rt.off);
+    }
+    return ok_term(m, 0);
+}
+
+fn non_neg(n: i64) -> bool {
+    let t = term_of(n);
+    if t.ok && cmp_admissible(t) && query(z(), t.b, t.off) {
+        return true;
+    }
+    let lhs, rhs, op = bin_args(n);
+    if lhs < 0 {
+        return false;
+    }
+    let ok_op = op == core::TType.Minus && !om_has(OM_EFFECTFUL_TERMS, n);
+    if !(ok_op && machine_int(op_type(n))) {
+        return false;
+    }
+    let lt = term_of(lhs);
+    if !lt.ok {
+        return false;
+    }
+    let rt = term_of(rhs);
+    if !rt.ok {
+        return false;
+    }
+    let le = query(rt.b, lt.b, ssub(lt.off, rt.off));
+    let both_adm = cmp_admissible(lt) && cmp_admissible(rt);
+    return both_adm && query(z(), rt.b, rt.off) && le;
+}
+
+fn judge_unsigned(b: i64) {
+    if !(bce::Bc::st().mode == Mode.Judge && !om_has(OM_EFFECTFUL_TERMS, b)) {
+        return;
+    }
+    let ot = op_type(b);
+    if ot < 0 {
+        return;
+    }
+    let s, isint = prim_int(ot);
+    if !isint {
+        return;
+    }
+    if !(s != core::IntStorage.Varint && !core::intstorage_is_unsigned(s)) {
+        return;
+    }
+    let lhs, rhs, op = bin_args(b);
+    if lhs < 0 {
+        return;
+    }
+    if !non_neg(lhs) {
+        return;
+    }
+    // A divisor the terms cannot express (`-k`, a call's value) is not known
+    // positive: unsigned division would read a negative one as huge.
+    var bad_rhs = false;
+    if op != core::TType.Shr {
+        let rt = term_of(rhs);
+        bad_rhs = !rt.ok || !cmp_admissible(rt) || !query(z(), rt.b, ssub(rt.off, 1));
+    }
+    if bad_rhs {
+        return;
+    }
+    core::Core::nodes()[b].nonneg = true;
+}
+
+// The range of a non-varint integer type, and whether t is one.
+fn range_of_type(t: i64) -> i64, i64, bool {
+    if t < 0 {
+        return 0, 0, false;
+    }
+    let s, isint = prim_int(t);
+    if isint && s != core::IntStorage.Varint {
+        let lo, hi = core::int_range(s);
+        return lo, hi, true;
+    }
+    return 0, 0, false;
+}
+
+fn cast_term(ac: i64) -> Term {
+    if bce::Bc::st().mode == Mode.Kills {
+        return term_default();
+    }
+    var expr = -1;
+    var ty = -1;
+    match core::Core::nodes()[ac].kind {
+        AsCast c => {
+            expr = c.expr;
+            ty = if core::to_type_of(ac) >= 0 {
+                core::to_type_of(ac)
+            } else {
+                c.ty
+            };
+        },
+        _ => {
+            return term_default();
+        },
+    }
+    let slo, shi, ok_s = range_of_type(core::Core::nodes()[expr].expr_type);
+    if !ok_s {
+        return term_default();
+    }
+    let tlo, thi, ok_t = range_of_type(ty);
+    if !ok_t {
+        return term_default();
+    }
+    let ct = term_of(expr);
+    if !ct.ok {
+        return term_default();
+    }
+    let ok1 = slo >= tlo || query(z(), ct.b, ssub(ct.off, tlo));
+    let ok2 = shi <= thi || query(ct.b, z(), ssub(thi, ct.off));
+    return if ok1 && ok2 {
+        ct
+    } else {
+        term_default()
+    };
+}
+
+fn cmp_admissible(t: Term) -> bool {
+    let is_base = t.b.kind == BaseKind.Zero || t.b.kind == BaseKind.Len;
+    return t.ok && (is_base || t.off == 0 || no_wrap(t, core::IntStorage.I64));
+}
+
+fn no_wrap(t: Term, s: core::IntStorage) -> bool {
+    if !t.ok || t.off == 0 || t.b.kind == BaseKind.Zero {
+        return t.ok;
+    }
+    let lo, hi = core::int_range(s);
+    let c_lo = if lo > 1 - CCAP {
+        lo
+    } else {
+        1 - CCAP
+    };
+    let c_hi = if hi < CCAP - 1 {
+        hi
+    } else {
+        CCAP - 1
+    };
+    if t.off > 0 {
+        return query(t.b, z(), ssub(c_hi, t.off));
+    }
+    return query(z(), t.b, ssub(t.off, c_lo));
+}
+
+// A bounded result term does not prove the operation producing it was in range.
+fn arithmetic_fits(lhs: i64, rhs: i64, op: core::TType, s: core::IntStorage) -> bool {
+    let lt = term_of(lhs);
+    let rt = term_of(rhs);
+    let a = bounds_of(lt);
+    let b = bounds_of(rt);
+    if !a.ok || !b.ok {
+        // A constant operand: the other's bound on the side it moves to.
+        if rt.ok && rt.b.kind == BaseKind.Zero && lt.ok {
+            return const_step_fits(lt, op, rt.off, s, false);
+        }
+        if lt.ok && lt.b.kind == BaseKind.Zero && rt.ok {
+            return const_step_fits(rt, op, lt.off, s, true);
+        }
+        return false;
+    }
+    let lo, hi = core::int_range(s);
+    let xs: i64[2] = [a.lo, a.hi];
+    let ys: i64[2] = [b.lo, b.hi];
+    for x in xs {
+        for y in ys {
+            var value = 0;
+            var overflow = true;
+            if op == core::TType.Plus {
+                value, overflow = core::add_ov(x, y);
+            }
+            if op == core::TType.Minus {
+                value, overflow = core::sub_ov(x, y);
+            }
+            if op == core::TType.Mul {
+                value, overflow = core::mul_ov(x, y);
+            }
+            if overflow || value < lo || value > hi {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn le_len_holds(vb: Base, v: i64, pid: i64) -> bool {
+    if !om_has(OM_REBOUND, pid) {
+        return true;
+    }
+    let vid = var_id_get(v);
+    if vid < 0 {
+        return false;
+    }
+    if !base_eq(vb, var_base_for(v)) {
+        return false;
+    }
+    // le_stated.binary_search(&vid).is_ok()
+    let ls = bce::Bc::st().flow.le_stated;
+    var lo = 0;
+    var hi = core::len(ls);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let x = core::at(ls, mid);
+        if x == vid {
+            return true;
+        }
+        if x < vid {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return false;
+}
+
+fn int_base_var(v: i64) -> bool {
+    if v < 0 {
+        return false;
+    }
+    let t = core::Core::vardefs()[v].ty;
+    if t < 0 {
+        return false;
+    }
+    // An `excl i64&` parameter bce_ref_ints models stands for its target.
+    return machine_int(t) || core::is_index_t(core::Core::types()[t]) || om_has(OM_REF_INTS, v);
+}

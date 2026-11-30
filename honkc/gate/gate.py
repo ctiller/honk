@@ -61,6 +61,9 @@ RUNNERS = {
         ["--honkc", "{honkc}"],
         ["--honkc", "{honkc}", "--x64"],
     ],
+    "honkc/bce/testdata/signed_division/run.py": [
+        ["--honkc", "{honkc}"],
+    ],
     "honkc/be/testdata/a64/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
