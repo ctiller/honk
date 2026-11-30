@@ -12,9 +12,12 @@ Items:
   evidence  the evidence rule is enforced with no switch (evidence.py)
   levels    -O0/-O1/-O2 keep the checks each must keep, every backend (levels.py)
   suite-<backend>-<level>  the acceptance suite on c, x64 and ir at -O0, -O1
-            and -O2: every FAIL, every KNOWN (a baseline-excused failure),
-            every front-end reject, every unsupported case, and every
-            expect "ok" case the runner did not run counts
+            and -O2, counted by case from honkc test's summary line: every
+            expect "ok" case that failed (a KNOWN, baseline-excused, one
+            included), that the front end rejected, that is unsupported, or
+            that the runner did not run; on c also every other failure (a
+            rejection or tool case's, a suite rule's, a baseline entry's). A
+            case that fails two ways counts once
   opt, isel, ra  be/opt's goldens, be/x64's isel test, be/ra's tests
   runners   every honkc/**/testdata/*/run.py: one not listed in RUNNERS
             below with its invocation fails as "not gated"
@@ -243,7 +246,7 @@ class Gate:
             print(f"    {d}", flush=True)
 
     def script(self, item, name, extra=()):
-        p = self.run(["python3", GATE / name, *extra])
+        p = self.run(["python3", "-B", GATE / name, *extra])
         out = p.stdout.decode(errors="replace").splitlines()
         fails = sum(1 for l in out if l.startswith("FAIL"))
         if p.returncode != 0 and fails == 0:
@@ -254,26 +257,31 @@ class Gate:
         return ["--honkc", self.a.honkc, "--stdlib", ROOT / "stdlib"] + (["--cap", self.a.cap] if self.a.cap else [])
 
     def suite(self, backend, level):
+        # Every backend prints `honkc test --backend <b>: P passed, F failed,
+        # U unsupported, R rejected by the front end` over the expect "ok"
+        # cases; the C backend adds `; O other failure(s)` (a rejection or
+        # tool case, a suite rule, the run itself). Failed, unsupported,
+        # rejected, other, and every expect "ok" case not among them count.
         p = self.run([self.a.honkc, "test", *BACKENDS[backend], level, "--stdlib", ROOT / "stdlib"], secs=7200)
         out = p.stdout.decode(errors="replace")
         err = p.stderr.decode(errors="replace").splitlines()
-        bad = [l for l in err if l.startswith(("FAIL", "KNOWN"))]
-        fails = len(bad)
-        detail = list(bad)
-        if backend != "c":
-            m = re.search(r"(\d+) passed, (\d+) failed, (\d+) unsupported, (\d+) rejected by the front end", out)
-            if not m:
-                self.record(f"suite-{backend}{level}", 1, ["no summary line: " + out[-200:]])
-                return
-            passed, failed, unsup, front = map(int, m.groups())
-            ran = passed + failed + unsup + front
-            unrun = ok_cases() - ran
-            fails = failed + unsup + front + max(unrun, 0)
-            detail += [f"{unsup} unsupported", f"{front} rejected by the front end",
-                       f"{unrun} expect-ok cases not run"]
-        elif p.returncode != 0 and fails == 0:
+        detail = [l for l in err if l.startswith(("FAIL", "KNOWN"))]
+        # The summary line: c's follows `honkc test: ...; ` on its line.
+        m = re.search(r"(?m)^(?:honkc test: [^\n]*?; )?honkc test --backend (\w+): (\d+) passed, (\d+) failed, "
+                      r"(\d+) unsupported, (\d+) rejected by the front end(?:; (\d+) other failure\(s\))?$", out)
+        if not m or m.group(1) != backend or (backend == "c") != (m.group(6) is not None):
+            self.record(f"suite-{backend}{level}", 1, ["no summary line: " + out[-200:]] + detail)
+            return
+        passed, failed, unsup, front = map(int, m.groups()[1:5])
+        other = int(m.group(6) or 0)
+        unrun = ok_cases() - (passed + failed + unsup + front)
+        fails = failed + unsup + front + other + max(unrun, 0)
+        if p.returncode != 0 and fails == 0:
             fails = 1
-            detail.append(f"exit {p.returncode}: {out[-200:]}")
+            detail.append(f"exit {p.returncode} with no failure counted")
+        counts = [f"{passed} passed, {failed} failed, {unsup} unsupported, {front} rejected by the front end, "
+                  f"{unrun} expect-ok cases not run" + (f", {other} other failure(s)" if backend == "c" else "")]
+        detail = counts + detail
         self.record(f"suite-{backend}{level}", fails, detail)
 
     def program(self, item, path, ok_rc=0):
