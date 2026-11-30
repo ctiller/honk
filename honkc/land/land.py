@@ -45,6 +45,9 @@ class Run:
         self.a, self.root, self.honkc = a, Path(root), str(Path(honkc).resolve())
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("HONK")}
         self.res, self.lock = {}, threading.Lock()
+        # Acceptance cases write files relative to the tree (a fixed
+        # scratch directory): one suite run per tree at a time.
+        self.suite_lock = threading.Lock()
 
     def sh(self, argv, mem="12G", secs=3600, env=None, cwd=None):
         if self.a.cap:
@@ -62,7 +65,8 @@ class Run:
 
     # ---- checks ----
     def suite(self, b, lv):
-        p = self.sh([self.honkc, "test", *BACKENDS[b], lv, "--stdlib", self.root / "stdlib"], secs=7200)
+        with self.suite_lock:
+            p = self.sh([self.honkc, "test", *BACKENDS[b], lv, "--stdlib", self.root / "stdlib"], secs=7200)
         t = self.text(p)
         cases = {m.group(1) for l in t.splitlines() if (m := CASE_LINE.match(l))}
         m = re.search(r"honkc test --backend \w+: (\d+) passed, (\d+) failed, (\d+) unsupported, "
@@ -121,7 +125,8 @@ class Run:
             p = self.sh([prev, "build", "--stdlib", self.root / "stdlib", "honkc/main.honk", "-o", o], secs=1800)
             if p.returncode != 0:
                 shutil.rmtree(d, ignore_errors=True)
-                return self.put("fixed-point", {f"stage {i} build fails: " + self.text(p).strip()[-200:]})
+                err = [l for l in self.text(p).splitlines() if "error" in l] or self.text(p).splitlines()[-1:]
+                return self.put("fixed-point", {f"stage {i} build exit {p.returncode}: " + " | ".join(err[:3])})
             bins.append(o)
             prev = o
         same = bins[0].read_bytes() == bins[1].read_bytes()
@@ -237,6 +242,10 @@ def main():
         b = Run(a, tmp, a.base_honkc)
         bjobs = [j for j in jobs if j[0] != "fixed-point"]
         threads.append(threading.Thread(target=lambda: run_jobs(b, bjobs, a.jobs)))
+    fp = [j for j in jobs if j[0] == "fixed-point"]
+    jobs[:] = [j for j in jobs if j[0] != "fixed-point"]
+    if fp:  # two honkc builds: alone, so nothing else competes for memory
+        print(f"land: fixed point took {run_jobs(cand, fp, 1)}s", flush=True)
     for t in threads:
         t.start()
     for t in threads:
@@ -256,7 +265,10 @@ def main():
             print(f"{'WORSE  ' if bad else 'ok     '} {n}: {c['fails']} {' '.join(c['cases'][:5])}")
             worse += bad
             continue
-        new = sorted(set(c["cases"]) - set(bb["cases"]))
+        # A base record that does not name each of its failures (an older
+        # runner) is compared by count alone.
+        named = len(bb["cases"]) >= bb["fails"]
+        new = sorted(set(c["cases"]) - set(bb["cases"])) if named else []
         if new or c["fails"] > bb["fails"]:
             worse += 1
             print(f"WORSE   {n}: {bb['fails']} -> {c['fails']}; newly failing: {', '.join(new[:20])}")
