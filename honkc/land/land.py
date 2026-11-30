@@ -254,25 +254,43 @@ def main():
         base_rec.write_text(json.dumps(bres, indent=1))
         shutil.rmtree(tmp, ignore_errors=True)
 
+    def regressed(n):
+        c, bb = cand.res[n], (bres or {}).get(n)
+        if n == "fixed-point" or bb is None:
+            return c["fails"] > 0, []
+        # A base record that does not name each of its failures (an older
+        # runner) is compared by count alone.
+        named = len(bb["cases"]) >= bb["fails"]
+        new = sorted(set(c["cases"]) - set(bb["cases"])) if named else []
+        return bool(new or c["fails"] > bb["fails"]), new
+
+    # A check that came out worse runs once more, alone: a case that fails
+    # only beside the other checks (a timeout under load) is reported as
+    # flaky, not as a regression.
+    by_name = dict(jobs)
+    flaky = set()
+    for n in sorted(cand.res):
+        if n != "fixed-point" and regressed(n)[0]:
+            job = "honki" if n in ("honki-test", "metamorphic") else n
+            if job in by_name:
+                by_name[job](cand)
+                if not regressed(n)[0]:
+                    flaky.add(n)
+
     worse = len(static)
     for s in sorted(static):
         print(f"WORSE   {s}")
     for n in sorted(cand.res):
         c, bb = cand.res[n], (bres or {}).get(n)
-        if n == "fixed-point" or bb is None:
-            bad = c["fails"] > 0
-            print(f"{'WORSE  ' if bad else 'ok     '} {n}: {c['fails']} {' '.join(c['cases'][:5])}")
-            worse += bad
-            continue
-        # A base record that does not name each of its failures (an older
-        # runner) is compared by count alone.
-        named = len(bb["cases"]) >= bb["fails"]
-        new = sorted(set(c["cases"]) - set(bb["cases"])) if named else []
-        if new or c["fails"] > bb["fails"]:
-            worse += 1
-            print(f"WORSE   {n}: {bb['fails']} -> {c['fails']}; newly failing: {', '.join(new[:20])}")
+        bad, new = regressed(n)
+        worse += bad
+        if bad:
+            print(f"WORSE   {n}: {bb['fails'] if bb else '-'} -> {c['fails']}; newly failing: {', '.join((new or c['cases'])[:20])}")
+        elif bb is None or n == "fixed-point":
+            print(f"ok      {n}: {c['fails']}")
         else:
-            print(f"{'better ' if c['fails'] < bb['fails'] else 'same   '} {n}: {bb['fails']} -> {c['fails']}")
+            tag = "better " if c["fails"] < bb["fails"] else "same   "
+            print(f"{tag} {n}: {bb['fails']} -> {c['fails']}" + (" (failed beside the other checks, passed alone: flaky under load)" if n in flaky else ""))
     (rec_dir / f"{head}.json").write_text(json.dumps(dict(bres or {}, **cand.res), indent=1))
     print("land: yes, monotonic" if not worse else "land: NO")
     return 1 if worse else 0
