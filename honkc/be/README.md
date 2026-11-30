@@ -61,6 +61,41 @@ outcomes and deliberately corrupted validation evidence.
 `HONKC_OPT_STATS=1` reports validated groups and arm plans; machine-code
 inspection and measurements are needed to establish the actual benefit.
 
+### Optimization levels and `--trust` (tools §7.1, targets §5.3)
+
+Every closed check (a node's `nobc` or `nonneg`, set by bce, by the
+prover, or by a written proof) carries the evidence tier its closing
+rests on (core `Node.ev`, from the driver's `stage_ir_opt.honk`
+`node_tiers`): the weakest of the obligations of its function, of every
+function it calls (their `ensures`), of every caller of a function with
+a `requires` (the discharge its body assumes), and of any obligation not
+local to a function (a refinement, a demand). Once the evidence rule has
+judged the program, `fix_evidence_run.honk`'s `level_marks` keeps a mark
+only where the level lets its tier drive optimization: none at `-O0`,
+`proven` at `-O1`, any at `-O2`. So the C backend, which reads the marks,
+elides only those checks; `be/lower` records the facts of the marks left
+at that tier, and `be/opt` uses the facts its level trusts
+(`Config.facts`, `Config.min`).
+
+Each optional pass declares its status; `--trust=verified` runs only
+proved and validated ones (driver `stage_passes.honk`, `be/opt/opt.honk`'s
+`pass_status`):
+
+| pass | where | status |
+|---|---|---|
+| front-end optimizer: inlining, folding, base-case copying, global constants, loop shaping | `honkc/opt` (`opt_mod.honk`) | unverified: no validator |
+| reachability; tail-recursion elimination, which gives `become` its frame | `honkc/opt` | required: runs at every trust |
+| aggregate pack, global scalars, metadata reuse, stride reuse, pool origin | `honkc/opt/*_pass.honk` (driver `stage_ir.honk`) | validated: each plan accepted by its own checker (`*_check.honk`, `pool_origin.honk`'s `check`) |
+| every `be/opt` pass, `vector` included | `be/opt` | validated (`pass_note` names each validator) |
+| the C backend (`cg`) and the host C compiler; `be/lower`, isel, `be/ra` | | the backend itself, not an optional pass |
+
+None of the passes outside `be/opt` transforms code on evidence: the
+front-end optimizer only copies marks into what it inlines (before
+`level_marks` filters every node), and the semantic passes read none, so
+the level needs no other say over them.
+`lower-emit` (a `lower(p)` site's bytes) runs at the level and trust of
+the build that asks for it.
+
 Representation lowering remains in `be/lower`: packed layouts and ULEB
 decoding are target-independent, but already below Honk tree operations.
 The single-byte ULEB fast path belongs here. Scalar SSA cleanup belongs in
