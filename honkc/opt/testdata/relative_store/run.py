@@ -21,11 +21,11 @@ def masks(text):
  return found
 for name,case in cases.items():
  for backend in a.backends.split(','):
-  for mode in (['proven','none','fact-before','fact-after'] if backend=='ir' else ['proven','none']):
-   label=name+'-'+backend+'-'+mode;directory=a.out/label;directory.mkdir();env={k:v for k,v in os.environ.items() if not k.startswith('HONKC_') and k!='HONK_STDLIB'};env.update(HONKC_IR_DUMP='1',HONKC_OPT_DUMP='1',HONKC_NONNULL_STORE_AUDIT='1',TMPDIR=str(directory))
-   if mode=='fact-before':env['HONKC_FACT_CHECK']='1'
-   if mode=='fact-after':env['HONKC_FACT_CHECK']='after'
-   command=[str(a.honkc),'run','--backend',backend,'-O0' if mode=='none' else '-O1',str(here/(name+'.honk'))];r=subprocess.run(command,cwd=root,env=env,capture_output=True,text=True,timeout=120);(directory/'stdout.log').write_text(r.stdout);(directory/'stderr.log').write_text(r.stderr);row=dict(case=name,backend=backend,mode=mode,status=r.returncode,stdout=r.stdout,command=command,source_sha256=digest(here/(name+'.honk')))
+  # The interpreter asserts every trusted fact on every run, and the
+  # non-null store audit always runs (honkc/README.md).
+  for mode in ['proven','none']:
+   label=name+'-'+backend+'-'+mode;directory=a.out/label;directory.mkdir();env=dict(os.environ)
+   command=[str(a.honkc),'run','--backend',backend,'-O0' if mode=='none' else '-O1','--ir-dump','--opt-dump','--stdlib',str(root/'stdlib'),str(here/(name+'.honk'))];r=subprocess.run(command,cwd=root,env=env,capture_output=True,text=True,timeout=120);(directory/'stdout.log').write_text(r.stdout);(directory/'stderr.log').write_text(r.stderr);row=dict(case=name,backend=backend,mode=mode,status=r.returncode,stdout=r.stdout,command=command,source_sha256=digest(here/(name+'.honk')))
    try:
     assert r.returncode==(70 if case['kind']=='trap' else 0),'execution failed/trap changed';assert r.stdout==case['stdout'],'behavior oracle changed'
     if case['kind']=='trap':
@@ -33,16 +33,16 @@ for name,case in cases.items():
      assert len(re.findall(r'^honk runtime error: '+re.escape(message)+r' \('+re.escape(str(here/(name+'.honk')))+r':\d+\)$',r.stderr,re.M))==1,'wrong trap diagnostic'
     pre,post=modules(r.stderr);count=witnesses(pre);row.update(witnesses=count,pre_masks=len(masks(pre)),post_masks=len(masks(post)))
     assert count==(required.get(name,0) if mode!='none' else 0),'positive audit not exercised or fallback admitted'
-    if name in required and mode in ['proven','fact-after']:
+    if name in required and mode=='proven':
      assert masks(pre),'no populated original mask';assert not masks(post),'checked encode mask was not consumed'
      assert 'isub ' in post,'offset arithmetic disappeared'
     if mode=='none' or name not in required:
-     control_env={k:v for k,v in env.items() if k!='HONKC_NONNULL_STORE_AUDIT'};base=subprocess.run([str(a.baseline_honkc),*command[1:]],cwd=root,env=control_env,capture_output=True,text=True,timeout=120);(directory/'baseline.stderr.log').write_text(base.stderr)
+     base=subprocess.run([str(a.baseline_honkc),*command[1:]],cwd=root,env=env,capture_output=True,text=True,timeout=120);(directory/'baseline.stderr.log').write_text(base.stderr)
      assert (r.returncode,r.stdout)==(base.returncode,base.stdout),'trust-none/fallback runtime changed'
      # Native traps contain random temp paths and ASLR frame addresses.
      # Preserve exact IR and diagnostics, and compare frame offsets separately.
      def stable_stderr(text):
-      pattern='^'+re.escape(str(directory))+r'/honkc-x64-[0-9a-f]{8}-[0-9]+-[0-9]+/prog\(\+0x([0-9a-f]+)\) \[0x[0-9a-f]+\]$'
+      pattern=r'^[^\n]*/honkc-x64-[0-9a-f]{8}-[0-9]+-[0-9]+/prog\(\+0x([0-9a-f]+)\) \[0x[0-9a-f]+\]$'
       return re.sub(pattern,r'<native frame +0x\1>',text,flags=re.M)
      assert stable_stderr(r.stderr)==stable_stderr(base.stderr),'trust-none/fallback IR, diagnostic or frame offsets changed'
      row['baseline_none_or_fallback_exact_except_native_frame_paths_and_aslr']=True

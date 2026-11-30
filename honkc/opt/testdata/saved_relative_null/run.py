@@ -94,7 +94,7 @@ ap.add_argument('--out',type=Path,required=True)
 ap.add_argument('--native',action='store_true')
 a=ap.parse_args();shutil.rmtree(a.out,ignore_errors=True);a.out.mkdir(parents=True);rows=[]
 cases=json.loads((fixtures/'cases.json').read_text())
-base_env={k:v for k,v in os.environ.items() if not k.startswith('HONKC_') and k!='HONK_STDLIB'}
+base_env=dict(os.environ)
 def parts(stderr, unoptimized=False):
  starts=[m.start() for m in re.finditer(r'^data %gs_stacks ',stderr,re.M)]
  if unoptimized:
@@ -103,6 +103,17 @@ def parts(stderr, unoptimized=False):
  if len(starts)!=2:raise ValueError('expected pre/post module dumps')
  end=re.search(r'^x64: kept ',stderr[starts[1]:],re.M)
  return stderr[starts[0]:starts[1]],stderr[starts[1]:starts[1]+end.start() if end else len(stderr)]
+def execute(honkc,level,name,directory):
+ # The program at level with the IR dumps and ZeroEq trace on stderr: on the
+ # interpreter, or (--native) built by be/x64 into directory/prog and run.
+ flags=[level,'--ir-dump','--opt-dump','--zero-trace','--stdlib',str(p/'stdlib')];src=str(fixtures/(name+'.honk'))
+ if not a.native:
+  r=subprocess.run([str(honkc.resolve()),'run','--backend','ir',*flags,src],cwd=p,env=base_env,capture_output=True,text=True,timeout=120);r.binary=None;return r
+ directory.mkdir(exist_ok=True);binary=directory/'prog'
+ b=subprocess.run([str(honkc.resolve()),'build','--backend','x64',*flags,src,'-o',str(binary)],cwd=p,env=base_env,capture_output=True,text=True,timeout=120)
+ if b.returncode!=0:b.binary=None;return b
+ r=subprocess.run([str(binary)],cwd=p,env=base_env,capture_output=True,text=True,timeout=120)
+ r.stderr=b.stderr+r.stderr;r.binary=binary;return r
 def target(post,name):
  # The function itself and any copy of it (be/opt's self-inline, `<name>__self`).
  return re.findall(r'^function %([^ (]*_'+name+r'(?:__self)?)\([^\n]*\n(.*?^})',post,re.M|re.S)
@@ -111,31 +122,26 @@ def decoded_guards(body):
  decodes=set(re.findall(r'^\s*(v\d+) = select v\d+, v\d+, v\d+$',body,re.M))
  return sum(len(re.findall(r'\b(?:brif|icmp (?:eq|ne)) '+v+r'(?:,|\b)',body)) for v in decodes)
 for name,case in cases.items():
- for mode in (['proven','none'] if a.native else ['proven','none','fact-before','fact-after']):
+ # The interpreter asserts every trusted fact on every run (honkc/README.md).
+ for mode in ['proven','none']:
   directory=a.out/(name+'-'+mode);directory.mkdir()
-  env=dict(base_env,HONKC_IR_DUMP='1',HONKC_OPT_DUMP='1',HONKC_ZERO_TRACE='1')
-  if mode=='fact-before':env['HONKC_FACT_CHECK']='1'
-  if mode=='fact-after':env['HONKC_FACT_CHECK']='after'
-  if a.native:env.update(HONKC_X64_KEEP='1',TMPDIR=str(directory.resolve()))
-  command=[str(a.honkc.resolve()),'run','--backend','x64' if a.native else 'ir','-O0' if mode=='none' else '-O1',str(fixtures/(name+'.honk'))]
-  r=subprocess.run(command,cwd=p,env=env,capture_output=True,text=True,timeout=120)
+  level='-O0' if mode=='none' else '-O1'
+  command=[str(a.honkc.resolve()),'build' if a.native else 'run','--backend','x64' if a.native else 'ir',level,str(fixtures/(name+'.honk'))]
+  r=execute(a.honkc,level,name,directory)
   (directory/'stderr.log').write_text(r.stderr);(directory/'stdout.log').write_text(r.stdout)
   row={'case':name,'mode':mode,'status':r.returncode,'stdout':r.stdout,'expected':case['stdout'],'ok':r.returncode==0 and r.stdout==case['stdout'],'command':command}
   try:
-   pre,post=parts(r.stderr,mode=='fact-before');(directory/'before.clif').write_text(pre);(directory/'after.clif').write_text(post)
+   pre,post=parts(r.stderr);(directory/'before.clif').write_text(pre);(directory/'after.clif').write_text(post)
    events=[dict(zip(['event','func','generation','sid','node','field','width','maps','uses'],map(int,m))) for m in re.findall(r'zero-eq: event=(\d+) func=(\d+) generation=(\d+) sid=(\d+) node=(\d+) field=(\d+) width=(\d+) maps=(\d+) uses=(\d+)',r.stderr)]
    row['events']=events;targets=target(post,case['target']);row['target_symbols']=[t[0] for t in targets]
-   if mode=='fact-before':
-    row['optimizer_not_run']=True
-    row['ok']=row['ok'] and not events
-   if mode in ['proven','fact-after'] and name in ['bintrees_saved','tree_saved']:
+   if mode=='proven' and name in ['bintrees_saved','tree_saved']:
     if not targets:raise ValueError('missing recursive target function')
     row['target_decoded_guards']=sum(decoded_guards(body) for _,body in targets)
     row['decoded_recursive_arguments']=sum(len(set(re.findall(r'^\s*(v\d+) = select v\d+, v\d+, v\d+$',body,re.M)) & set(re.findall(r'\bv\d+\b',' '.join(re.findall(r'call %[^\n]+',body))))) for _,body in targets)
     # Real event, successful checker alias transport and real guard rewrite,
     # judged against the same compiler's -O0 IR (no other compiler needed).
-    ref=directory/'O0';ref.mkdir();renv=dict(env,TMPDIR=str(ref.resolve())) if a.native else env
-    br=subprocess.run([*command[:4],'-O0',*command[5:]],cwd=p,env=renv,capture_output=True,text=True,timeout=120)
+    ref=directory/'O0';ref.mkdir()
+    br=execute(a.honkc,'-O0',name,ref)
     (ref/'stderr.log').write_text(br.stderr);bp,bq=parts(br.stderr);(ref/'after.clif').write_text(bq)
     bare=lambda ir:re.sub(r' ![^=\n]*(?= = )','',re.sub(r'^zero-eq: .*\n','',ir,flags=re.M))
     assert br.returncode==0 and br.stdout==case['stdout'] and bare(bp)==bare(pre),'-O0 behavior or before-IR (facts aside) differs'
@@ -144,14 +150,13 @@ for name,case in cases.items():
    if mode=='none':
     row['ok']=row['ok'] and not events
     if a.baseline_honkc:
-     br=subprocess.run([str(a.baseline_honkc.resolve()),*command[1:]],cwd=p,env=env,capture_output=True,text=True,timeout=120)
+     br=execute(a.baseline_honkc,level,name,directory/'baseline')
      (directory/'baseline.stderr.log').write_text(br.stderr);bp,bq=parts(br.stderr)
      row['baseline_none_ir_unchanged']=br.returncode==r.returncode and br.stdout==r.stdout and bp==pre and bq==post
      row['ok']=row['ok'] and row['baseline_none_ir_unchanged']
    if a.native:
-    kept=re.findall(r'^x64: kept (.+)$',r.stderr,re.M)
-    if len(kept)!=1:raise ValueError('missing retained executable')
-    binary=Path(kept[0])/'prog';row['binary']=str(binary);row['binary_sha256']=hashlib.sha256(binary.read_bytes()).hexdigest()
+    if r.binary is None:raise ValueError('missing executable')
+    binary=r.binary;row['binary']=str(binary);row['binary_sha256']=hashlib.sha256(binary.read_bytes()).hexdigest()
     if shutil.which('objdump'):
      with (directory/'honk.asm').open('w') as f:subprocess.run(['objdump','-d','-Mintel',str(binary)],stdout=f,check=True)
   except (AssertionError,ValueError,OSError,subprocess.SubprocessError) as e:row.update(ok=False,error=str(e))
