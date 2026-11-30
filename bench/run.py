@@ -14,10 +14,10 @@ not is marked BAD and left out of every comparison.
           -pthread -lm -ldl, by g++ and by clang++;
   Rust    rustc -O -C codegen-units=1, when Goose's bench/rust exists;
   Honk    bench/honk/<file>.honk through honkc: `honkc build` (the C
-          path) as honk-c; `honkc run --backend x64` with HONKC_X64_KEEP
-          (its kept executable) at -O1 (proven facts) as honk-x64, at -O2
-          (facts of any evidence) as honk-x64-all, and at -O2 with --admit
-          as honk-x64-admit.
+          path) as honk-c; `honkc build --backend x64 -o <exe>` with build's
+          defaults (-O1, proven facts; --trust=verified) as honk-x64, at
+          -O2 (facts of any evidence) as honk-x64-all, and at -O2 with
+          --admit as honk-x64-admit.
 
 Builds run in parallel, each under build/cap.sh; the timed runs run one at a
 time, each in its own memory-capped systemd scope in honk.slice (as
@@ -59,9 +59,9 @@ C_LINK = ["-pthread", "-lm", "-ldl"]
 
 HONK_CFGS = {
     "honk-c": dict(kind="c"),
-    "honk-x64": dict(kind="x64", level="-O1", admit=False),
-    "honk-x64-all": dict(kind="x64", level="-O2", admit=False),
-    "honk-x64-admit": dict(kind="x64", level="-O2", admit=True),
+    "honk-x64": dict(kind="x64", level=[], admit=False),
+    "honk-x64-all": dict(kind="x64", level=["-O2"], admit=False),
+    "honk-x64-admit": dict(kind="x64", level=["-O2"], admit=True),
 }
 
 
@@ -266,21 +266,11 @@ class Harness:
         if c["kind"] == "c":
             ok = run_log([self.honkc, "build", src, "-o", exe], log, cap="10G")
             return (exe, None) if ok else (None, "honkc build failed")
-        env = dict(os.environ, HONKC_X64_KEEP="1")
-        argv = [self.honkc, "run", "--backend", "x64", c["level"]] + (["--admit"] if c["admit"] else [])
-        # The build runs the program once; its exit status does not matter here
-        # (honkc bounds that run's time), only the executable it keeps.
-        run_log(argv + [src], log, env=env, cap="10G")
-        text = Path(log).read_text(errors="replace")
-        m = re.search(r"^x64: kept (\S+)", text, re.M)
-        if not m:
-            return None, "honkc x64 failed"
-        d = Path(m.group(1))
-        prog = d / "prog"
-        if prog.exists():
-            shutil.copy(prog, exe)
-        shutil.rmtree(d, ignore_errors=True)
-        return (exe, None) if Path(exe).exists() else (None, "honkc x64 failed")
+        # What `honkc build --backend x64` makes, with build's defaults
+        # (tools §7.1: --trust=verified, and -O1 unless the row names a level).
+        argv = [self.honkc, "build", "--backend", "x64"] + c["level"] + (["--admit"] if c["admit"] else [])
+        ok = run_log(argv + [src, "-o", exe], log, cap="10G")
+        return (exe, None) if ok and Path(exe).exists() else (None, "honkc x64 build failed")
 
     # --- timing --------------------------------------------------------------
 
