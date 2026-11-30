@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What each optimization level promises, observed (tools §7.1, targets §5.3).
 
-Each program in levels/ makes an index or overflow check fail at run time,
+Each program in levels/ makes an index, slice or overflow check fail at run time,
 behind evidence that claims it cannot: sorry, fuzz, an admitted `requires`,
 a `requires` a caller (or its caller) discharges by sorry or fuzz, an
 `ensures` assumed by sorry, a global's refinement assumed by sorry, or
@@ -30,6 +30,7 @@ PROBES = {
     "sorry_requires_chain.honk": ([], ["-O0", "-O1"]),
     "sorry_ensures.honk": ([], ["-O0", "-O1"]),
     "sorry_global_refinement.honk": ([], ["-O0", "-O1"]),
+    "sorry_stdlib_requires.honk": ([], ["-O0", "-O1"]),
 }
 BACKENDS = {"c": [], "x64": ["--backend", "x64"], "ir": ["--backend", "ir"]}
 
