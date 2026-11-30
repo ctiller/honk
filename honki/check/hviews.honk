@@ -14,190 +14,130 @@ import .capstate;
 import .retfrom;
 import .call;
 import .staterender;
-// Records at store time which handler state parameter(s) value v may view
-// when stored into handler state parameter q (§3.7).
-fn ret_from_slot(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, slot: i64) -> i64 {
-    let fd = fn_decl_of(a, g.fns[f].decl); if fd.body < 0 || fd.params.n > 62 { return RF_ALL; }
-    let lo = a.nodes[fd.body].pos; let hi = a.nodes[fd.body].end; var bits = 0; var saw = false;
-    for e in 0..a.nodes.len {
-        if a.nodes[e].pos < lo || a.nodes[e].end > hi { continue; }
-        match a.nodes[e].e {
-            Return r => { if r.from.tok < 0 && (r.vals.n > slot || r.vals.n == 1) { bits = bits | value_roots_g(g, a, src, fd, hast::at(a, r.vals, if r.vals.n > slot { slot } else { 0 }), 0); saw = true; } },
-            _ => {},
-        }
-    }
-    match a.nodes[fd.body].e { Block b => { if b.tail >= 0 { bits = bits | value_roots_g(g, a, src, fd, b.tail, 0); saw = true; } }, _ => {} }
-    return if saw { bits } else { ret_from(g, a, src, f) };
-}
-
-fn ty_has_slice_of(g: Prog&, t0: i64, elem_ty: i64, depth: i64) -> bool {
-    if t0 < 0 || depth > 12 { return false; }
-    let u = g.types[settle(g, t0)];
-    if u.k == TK.Slice || u.k == TK.Ref || (u.k == TK.Opt && g.types[settle(g, u.a)].k != TK.Slice) { let eu = g.types[settle(g, u.a)]; let ev = g.types[elem_ty]; return (eu.k == ev.k && eu.a == ev.a && eu.b == ev.b) || ty_has_slice_of(g, u.a, elem_ty, depth + 1); }
-    if u.k == TK.Ref || u.k == TK.Opt || u.k == TK.Array || u.k == TK.Arr { return ty_has_slice_of(g, u.a, elem_ty, depth + 1); }
-    if u.k == TK.Struct { let s = g.structs[u.a]; for i in 0..s.n { if ty_has_slice_of(g, g.flds[s.first + i].ty, elem_ty, depth + 1) { return true; } } }
-    if u.k == TK.Enum { let en = g.enums[u.a]; for i in 0..en.n { let v = g.vars[en.first + i]; for j in 0..v.fn_ { if ty_has_slice_of(g, g.flds[v.ffirst + j].ty, elem_ty, depth + 1) { return true; } } } }
-    if u.k == TK.Variant { let v = g.vars[g.enums[u.a].first + u.b]; for j in 0..v.fn_ { if ty_has_slice_of(g, g.flds[v.ffirst + j].ty, elem_ty, depth + 1) { return true; } } }
-    return false;
-}
-
-fn is_shadowed_at(a: hast::Ast&, src: const u8[:], fd: hast::FnDecl, at: i64, tok: i64) -> bool {
-    for i in 0..fd.params.n { if same_name(a, src, a.params[hast::at(a, fd.params, i)].name, tok) { return true; } }
-    if fd.body < 0 { return false; }
-    let lo = a.nodes[fd.body].pos;
-    for nd in 0..a.nodes.len { if a.nodes[nd].pos >= lo && a.nodes[nd].pos <= at && a.nodes[nd].end >= at { match a.nodes[nd].e { Block b => { for si in 0..b.stmts.n { let st = hast::at(a, b.stmts, si); if a.nodes[st].pos < at { match a.nodes[st].e { VarDecl vd => { for ni in 0..vd.names.n { if same_name(a, src, hast::at(a, vd.names, ni), tok) { return true; } } }, _ => {} } } } }, For fx => { if (fx.name >= 0 && same_name(a, src, fx.name, tok)) || (fx.idx >= 0 && same_name(a, src, fx.idx, tok)) { return true; } }, _ => {} } } }
-    return false;
-}
-
-fn hparam_by_name(g: Prog&, a: hast::Ast&, src: const u8[:], fd: hast::FnDecl, lr: i64, tok: i64) -> i64 {
-    if g.nres[lr] != R_NONE { if g.nres[lr] != R_UPVAL || g.ncapture[lr] < 0 { return -1; } let sn = g.snaps[g.ncapture[lr]].name; for q in 0..g.hviews_n { if g.scopes[g.hbase + q].name == sn { return q; } } return -1; }
-    if is_shadowed_at(a, src, fd, a.nodes[lr].pos, tok) { return -1; }
-    for q in 0..g.hviews_n { if same_name(a, src, g.scopes[g.hbase + q].name, tok) { return q; } }
-    return -1;
-}
-
-fn nested_param_targets(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, pi: i64, depth: i64) -> u64 {
-    if depth > 6 || f < 0 || f >= g.fns.len || g.fns[f].decl < 0 { return 0; }
-    let fi = g.fns[f]; let fd = fn_decl_of(a, fi.decl); if fd.body < 0 { return 0; }
-    let lo = a.nodes[fd.body].pos; let hi = a.nodes[fd.body].end; var qm: u64 = 0;
-    for e in 0..a.nodes.len {
-        if a.nodes[e].pos < lo || a.nodes[e].end > hi { continue; }
-        match a.nodes[e].e {
-            Assign asgn => {
-                for li in 0..asgn.lhs.n {
-                    let lr = place_root(a, hast::at(a, asgn.lhs, li)); var q = -1;
-                    if lr >= 0 { match a.nodes[lr].e { Ident id => { q = hparam_by_name(g, a, src, fd, lr, id.name.tok); }, _ => {} } }
-                    if q < 0 { continue; }
-                    for ri in 0..asgn.rhs.n { let bits = value_roots(a, src, fd, hast::at(a, asgn.rhs, ri), 0); if bits == RF_ALL || (pi < 62 && ((bits >> pi) & 1) != 0) { qm = qm | ((1 as u64) << q); } }
-                }
-            },
-            Call c => {
-                match a.nodes[c.callee].e {
-                    Dot d => {
-                        let lr = place_root(a, d.obj); var q = -1;
-                        if lr >= 0 { match a.nodes[lr].e { Ident id => { q = hparam_by_name(g, a, src, fd, lr, id.name.tok); }, _ => {} } }
-                        let mn = name_text(a, src, d.name);
-                        if q >= 0 && (mn == "push" || mn == "append" || mn == "resize") { for ai in 0..c.args.n { let bits = value_roots(a, src, fd, hast::at(a, c.args, ai), 0); if bits == RF_ALL || (pi < 62 && ((bits >> pi) & 1) != 0) { qm = qm | ((1 as u64) << q); } } }
-                    },
-                    Ident cid => {
-                        for nf in 0..g.fns.len {
-                            if nf == f || g.fns[nf].outer < 0 || g.fns[nf].decl < 0 { continue; }
-                            if !same_name(a, src, fn_decl_of(a, g.fns[nf].decl).name.tok, cid.name.tok) { continue; }
-                            if g.ctl_md >= 0 && (a.decls[g.fns[nf].decl].pos < a.decls[g.ctl_md].pos || a.decls[g.fns[nf].decl].end > a.decls[g.ctl_md].end) { continue; }
-                            for ai in 0..c.args.n { let bits = value_roots(a, src, fd, hast::at(a, c.args, ai), 0); if bits == RF_ALL || (pi < 62 && ((bits >> pi) & 1) != 0) { qm = qm | nested_param_targets(g, a, src, nf, ai, depth + 1); } }
-                        }
-                    },
-                    _ => {},
-                }
-            },
-            _ => {},
-        }
-    }
-    return qm;
-}
-
+import .hviews_params;
+import .hviews_components;
 fn note_nested_hviews(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, recv: i64, args: hast::List, depth: i64) {
-    if f < 0 || f >= g.fns.len { return; }
-    for pi in 0..g.fns[f].n { let qm = nested_param_targets(g, a, src, f, pi, depth); if qm == 0 { continue; } let ax = arg_at(a, recv, args, pi); if ax >= 0 { for q in 0..g.hviews_n { if ((qm >> q) & 1) != 0 { note_handler_view(g, a, src, q, ax, false, 0); } } } }
-}
-
-fn note_expr_cap_hviews(g: Prog&, a: hast::Ast&, src: const u8[:], q: i64, fi: FnInfo, body: i64, e: i64, depth: i64) {
-    if e < 0 || depth > 12 { return; }
-    match a.nodes[e].e {
-        If ix => { note_expr_cap_hviews(g, a, src, q, fi, body, ix.then_b, depth + 1); note_expr_cap_hviews(g, a, src, q, fi, body, ix.else_b, depth + 1); return; },
-        Match m => { for i in 0..m.arms.n { note_expr_cap_hviews(g, a, src, q, fi, body, a.arms[hast::at(a, m.arms, i)].body, depth + 1); } return; },
-        Block b => { if b.tail >= 0 { note_expr_cap_hviews(g, a, src, q, fi, body, b.tail, depth + 1); } return; },
-        Slice sl => { note_expr_cap_hviews(g, a, src, q, fi, body, sl.obj, depth + 1); return; },
-        Unary u => { if u.op == htok::Kind.BitAnd { note_expr_cap_hviews(g, a, src, q, fi, body, u.expr, depth + 1); } return; },
-        Index ix => { if g.nty[e] < 0 || g.nref[e] || holds_view(g, g.nty[e]) { note_expr_cap_hviews(g, a, src, q, fi, body, ix.obj, depth + 1); } return; },
-        Dot d => {
-            let mn = name_text(a, src, d.name); if mn == "len" || mn == "cap" { return; }
-            match a.nodes[d.obj].e { Ident id => { let shad = g.nres[d.obj] == R_NONE && fi.decl >= 0 && is_shadowed_at(a, src, fn_decl_of(a, fi.decl), a.nodes[d.obj].pos, id.name.tok); if g.nres[d.obj] == R_UPVAL || (g.nres[d.obj] == R_NONE && !shad) { for p in 0..g.hviews_n { if same_name(a, src, id.name.tok, g.scopes[g.hbase + p].name) && is_root(g, g.scopes[g.hbase + p].ty) { let fnm = root_comp_decl(g, a, src, p, d.name); if fnm >= 0 { add_hcomp(g, p, fnm); } return; } } } }, _ => {} }
-            note_expr_cap_hviews(g, a, src, q, fi, body, d.obj, depth + 1); return;
-        },
-        StructLit sl => { for i in 0..sl.inits.n { let fi0 = a.inits[hast::at(a, sl.inits, i)]; if sfield_holds_view(g, a, src, g.nty[e], sl.ty, fi0.name, i) { note_expr_cap_hviews(g, a, src, q, fi, body, fi0.val, depth + 1); } } return; },
-        ArrayLit al => { for i in 0..al.elems.n { note_expr_cap_hviews(g, a, src, q, fi, body, hast::at(a, al.elems, i), depth + 1); } if al.fill >= 0 { note_expr_cap_hviews(g, a, src, q, fi, body, al.fill, depth + 1); } return; },
-        Call c => {
-            var bits = RF_ALL;
-            match a.nodes[c.callee].e {
-                Dot d => { note_expr_cap_hviews(g, a, src, q, fi, body, d.obj, depth + 1); },
-                Ident cid => {
-                    var any_nf = false;
-                    for nf in 0..g.fns.len { if g.fns[nf].outer >= 0 && g.fns[nf].decl >= 0 && same_name(a, src, fn_decl_of(a, g.fns[nf].decl).name.tok, cid.name.tok) && (g.ctl_md < 0 || (a.decls[g.fns[nf].decl].pos >= a.decls[g.ctl_md].pos && a.decls[g.fns[nf].decl].end <= a.decls[g.ctl_md].end)) { note_fn_cap_hviews(g, a, src, q, nf, depth + 1); any_nf = true; } }
-                    if !any_nf && cid.name.parts == 1 { var tb = 0; var any_tf = false; for tf in 0..g.fns.len { if g.fns[tf].outer < 0 && g.fns[tf].decl >= 0 && g.fns[tf].name >= 0 && same_name(a, src, g.fns[tf].name, cid.name.tok) { tb = tb | ret_from(g, a, src, tf); any_tf = true; } } if any_tf { bits = tb; } }
-                },
-                _ => {},
-            }
-            for i in 0..c.args.n { if bits == RF_ALL || (i < 62 && ((bits >> i) & 1) != 0) { note_expr_cap_hviews(g, a, src, q, fi, body, hast::at(a, c.args, i), depth + 1); } } return;
-        },
-        Ident id => {
-            var hit = false;
-            let shad = g.nres[e] == R_NONE && fi.decl >= 0 && is_shadowed_at(a, src, fn_decl_of(a, fi.decl), a.nodes[e].pos, id.name.tok);
-            if g.nres[e] == R_UPVAL || (g.nres[e] == R_NONE && !shad) { for p in 0..g.hviews_n { let pn = g.scopes[g.hbase + p].name; if !same_name(a, src, id.name.tok, pn) { continue; } for si in 0..fi.snap_n { if g.snaps[fi.snap_first + si].name == pn { g.hviews[q] = g.hviews[q] | ((1 as u64) << p); hit = true; } } } }
-            if !hit && body >= 0 {
-                let lo = a.nodes[body].pos; let hi = a.nodes[body].end;
-                for nd in 0..a.nodes.len {
-                    if a.nodes[nd].pos < lo || a.nodes[nd].end > hi { continue; }
-                    match a.nodes[nd].e {
-                        VarDecl vd => { for ni in 0..vd.names.n { if same_name(a, src, hast::at(a, vd.names, ni), id.name.tok) && ni < vd.inits.n { note_expr_cap_hviews(g, a, src, q, fi, body, hast::at(a, vd.inits, ni), depth + 1); } } },
-                        Assign asgn => { if asgn.lhs.n == 1 && asgn.rhs.n == 1 { match a.nodes[hast::at(a, asgn.lhs, 0)].e { Ident lid => { if same_name(a, src, lid.name.tok, id.name.tok) { note_expr_cap_hviews(g, a, src, q, fi, body, hast::at(a, asgn.rhs, 0), depth + 1); } }, _ => {} } } },
-                        _ => {},
-                    }
+    if f < 0 || f >= g.fns.len {
+        return;
+    }
+    for pi in 0..g.fns[f].n {
+        let qm = nested_param_targets(g, a, src, f, pi, depth);
+        if qm == 0 {
+            continue;
+        }
+        let ax = arg_at(a, recv, args, pi);
+        if ax >= 0 {
+            for q in 0..g.hviews_n {
+                if ((qm >> q) & 1) != 0 {
+                    note_handler_view(g, a, src, q, ax, false, 0);
                 }
             }
-            return;
-        },
-        _ => {},
+        }
     }
-}
-
-fn note_fn_cap_hviews(g: Prog&, a: hast::Ast&, src: const u8[:], q: i64, f: i64, depth: i64 = 0, slot: i64 = -1) {
-    if depth > 6 { return; }
-    let fi = g.fns[f]; if fi.outer < 0 || fi.decl < 0 { return; }
-    let fd = fn_decl_of(a, fi.decl); if fd.body < 0 { return; }
-    if slot < 0 { note_expr_cap_hviews(g, a, src, q, fi, fd.body, fd.body, depth); }
-    let lo = a.nodes[fd.body].pos; let hi = a.nodes[fd.body].end;
-    for nd in 0..a.nodes.len { if a.nodes[nd].pos >= lo && a.nodes[nd].end <= hi { match a.nodes[nd].e { Return r => { if r.from.tok < 0 { if slot >= 0 { if slot < r.vals.n { note_expr_cap_hviews(g, a, src, q, fi, fd.body, hast::at(a, r.vals, slot), depth); } } else { for i in 0..r.vals.n { note_expr_cap_hviews(g, a, src, q, fi, fd.body, hast::at(a, r.vals, i), depth); } } } }, _ => {} } } }
 }
 
 fn note_handler_view(g: Prog&, a: hast::Ast&, src: const u8[:], q: i64, v: i64, at: bool, depth: i64, slot: i64 = -1) {
-    if q < 0 || q >= g.hviews_n || v < 0 || depth > 8 { return; }
+    if q < 0 || q >= g.hviews_n || v < 0 || depth > 8 {
+        return;
+    }
     match a.nodes[v].e {
         If x => {
             note_handler_view(g, a, src, q, x.then_b, at, depth + 1, slot);
-            if x.else_b >= 0 { note_handler_view(g, a, src, q, x.else_b, at, depth + 1, slot); }
+            if x.else_b >= 0 {
+                note_handler_view(g, a, src, q, x.else_b, at, depth + 1, slot);
+            }
             return;
         },
         Match m => {
-            for i in 0..m.arms.n { note_handler_view(g, a, src, q, a.arms[hast::at(a, m.arms, i)].body, at, depth + 1, slot); }
+            for i in 0..m.arms.n {
+                note_handler_view(g, a, src, q, a.arms[hast::at(a, m.arms, i)].body, at, depth + 1, slot);
+            }
             return;
         },
-        Block b => { if b.tail >= 0 { note_handler_view(g, a, src, q, b.tail, at, depth + 1, slot); } return; },
-        Slice s => { note_handler_view(g, a, src, q, s.obj, true, depth + 1); return; },
+        Block b => {
+            if b.tail >= 0 {
+                note_handler_view(g, a, src, q, b.tail, at, depth + 1, slot);
+            }
+            return;
+        },
+        Slice s => {
+            note_handler_view(g, a, src, q, s.obj, true, depth + 1);
+            return;
+        },
         StructLit sl => {
-            for i in 0..sl.inits.n { let fi0 = a.inits[hast::at(a, sl.inits, i)]; if sfield_holds_view(g, a, src, g.nty[v], sl.ty, fi0.name, i) { note_handler_view(g, a, src, q, fi0.val, sfield_is_ref(g, a, src, g.nty[v], sl.ty, fi0.name, i), depth + 1); } }
+            for i in 0..sl.inits.n {
+                let fi0 = a.inits[hast::at(a, sl.inits, i)];
+                if sfield_holds_view(g, a, src, g.nty[v], sl.ty, fi0.name, i) {
+                    note_handler_view(g, a, src, q, fi0.val, sfield_is_ref(g, a, src, g.nty[v], sl.ty, fi0.name, i), depth + 1);
+                }
+            }
             return;
         },
         ArrayLit al => {
-            for i in 0..al.elems.n { note_handler_view(g, a, src, q, hast::at(a, al.elems, i), false, depth + 1); }
-            if al.fill >= 0 { note_handler_view(g, a, src, q, al.fill, false, depth + 1); }
+            for i in 0..al.elems.n {
+                note_handler_view(g, a, src, q, hast::at(a, al.elems, i), false, depth + 1);
+            }
+            if al.fill >= 0 {
+                note_handler_view(g, a, src, q, al.fill, false, depth + 1);
+            }
             return;
         },
         Call c => {
             if g.nres[v] == R_BUILTIN && g.naux[v] == B_BYTES_OF {
-                let recv = match a.nodes[c.callee].e { Dot d => { d.obj }, _ => { -1 } };
-                if recv >= 0 { note_handler_view(g, a, src, q, recv, true, depth + 1); }
-                else if c.args.n == 1 { note_handler_view(g, a, src, q, hast::at(a, c.args, 0), true, depth + 1); }
+                let recv = match a.nodes[c.callee].e {
+                    Dot d => {
+                        d.obj
+                    },
+                    _ => {
+                        -1
+                    }
+                };
+                if recv >= 0 {
+                    note_handler_view(g, a, src, q, recv, true, depth + 1);
+                } else if c.args.n == 1 {
+                    note_handler_view(g, a, src, q, hast::at(a, c.args, 0), true, depth + 1);
+                }
             }
             if g.nres[v] == R_FN && g.naux[v] >= 0 && g.naux[v] < g.fns.len {
-                let pre_c = g.hcomp_n; let pre_v = g.hviews[q];
+                let pre_c = g.hcomp_n;
+                let pre_v = g.hviews[q];
                 note_fn_cap_hviews(g, a, src, q, g.naux[v], 0, slot);
-                let bits = if slot >= 0 { ret_from_slot(g, a, src, g.naux[v], slot) } else { ret_from(g, a, src, g.naux[v]) };
-                let recv = match a.nodes[c.callee].e { Dot d => { d.obj }, _ => { -1 } };
-                let extra = if recv >= 0 { 1 } else { 0 };
-                if recv >= 0 && (bits == RF_ALL || (bits & 1) != 0) { note_handler_view(g, a, src, q, recv, false, depth + 1); }
-                for i in 0..c.args.n { let pi = i + extra; if bits == RF_ALL || (pi < 62 && ((bits >> pi) & 1) != 0) { let pty = if pi < g.fns[g.naux[v]].n { settle(g, g.pinfo[g.fns[g.naux[v]].first + pi].ty) } else { -1 }; let at_arg = pty >= 0 && g.types[pty].k == TK.Ref && !(g.types[settle(g, g.types[pty].a)].k == TK.Arr && holds_view(g, settle(g, g.types[settle(g, g.types[pty].a)].a))); note_handler_view(g, a, src, q, hast::at(a, c.args, i), at_arg, depth + 1); } }
-                if slot >= 0 || g.hcomp_n > pre_c || g.hviews[q] != pre_v { return; }
+                let bits = if slot >= 0 {
+                    ret_from_slot(g, a, src, g.naux[v], slot)
+                } else {
+                    ret_from(g, a, src, g.naux[v])
+                };
+                let recv = match a.nodes[c.callee].e {
+                    Dot d => {
+                        d.obj
+                    },
+                    _ => {
+                        -1
+                    }
+                };
+                let extra = if recv >= 0 {
+                    1
+                } else {
+                    0
+                };
+                if recv >= 0 && (bits == RF_ALL || (bits & 1) != 0) {
+                    note_handler_view(g, a, src, q, recv, false, depth + 1);
+                }
+                for i in 0..c.args.n {
+                    let pi = i + extra;
+                    if bits == RF_ALL || (pi < 62 && ((bits >> pi) & 1) != 0) {
+                        let pty = if pi < g.fns[g.naux[v]].n {
+                            settle(g, g.pinfo[g.fns[g.naux[v]].first + pi].ty)
+                        } else {
+                            -1
+                        };
+                        let at_arg = pty >= 0 && g.types[pty].k == TK.Ref && !(g.types[settle(g, g.types[pty].a)].k == TK.Arr && holds_view(g, settle(g, g.types[settle(g, g.types[pty].a)].a)));
+                        note_handler_view(g, a, src, q, hast::at(a, c.args, i), at_arg, depth + 1);
+                    }
+                }
+                if slot >= 0 || g.hcomp_n > pre_c || g.hviews[q] != pre_v {
+                    return;
+                }
             }
         },
         _ => {},
@@ -206,25 +146,86 @@ fn note_handler_view(g: Prog&, a: hast::Ast&, src: const u8[:], q: i64, v: i64, 
     var direct = at;
     var base = v;
     match a.nodes[v].e {
-        Unary u => { if u.op == htok::Kind.BitAnd { direct = true; base = u.expr; } },
+        Unary u => {
+            if u.op == htok::Kind.BitAnd {
+                direct = true;
+                base = u.expr;
+            }
+        },
         Dot _ => {
             let qt0 = settle(g, g.scopes[g.hbase + q].ty);
-            let vt0 = if g.nty[v] >= 0 { settle(g, g.nty[v]) } else { g.t_unit };
-            if (g.types[vt0].k == TK.Array || g.types[vt0].k == TK.Arr) && (!holds_view(g, settle(g, g.types[vt0].a)) || ty_has_slice_of(g, qt0, settle(g, g.types[vt0].a), 0)) { direct = true; }
+            let vt0 = if g.nty[v] >= 0 {
+                settle(g, g.nty[v])
+            } else {
+                g.t_unit
+            };
+            if (g.types[vt0].k == TK.Array || g.types[vt0].k == TK.Arr) && (!holds_view(g, settle(g, g.types[vt0].a)) || ty_has_slice_of(g, qt0, settle(g, g.types[vt0].a), 0)) {
+                direct = true;
+            }
         },
         Ident _ => {
             let lk = scope_of(g, v);
             if lk >= g.hscope {
-                let pre_c = g.hcomp_n; let pre_v = g.hviews[q];
-                let ie = if g.scopes[lk].rinit >= 0 { g.scopes[lk].rinit } else { g.scopes[lk].init };
+                let pre_c = g.hcomp_n;
+                let pre_v = g.hviews[q];
+                let ie = if g.scopes[lk].rinit >= 0 {
+                    g.scopes[lk].rinit
+                } else {
+                    g.scopes[lk].init
+                };
                 var mv = false;
-                if g.ctl_md >= 0 { let lo = a.decls[g.ctl_md].pos; let hi = a.decls[g.ctl_md].end; for nd in 0..a.nodes.len { if a.nodes[nd].pos >= lo && a.nodes[nd].end <= hi { match a.nodes[nd].e { VarDecl vd => { for ni in 0..vd.names.n { if hast::at(a, vd.names, ni) == g.scopes[lk].name { if vd.names.n > 1 && vd.inits.n == 1 { mv = true; note_handler_view(g, a, src, q, hast::at(a, vd.inits, 0), false, depth + 1, ni); } else if ie < 0 && ni < vd.inits.n { note_handler_view(g, a, src, q, hast::at(a, vd.inits, ni), false, depth + 1); } } } }, Assign ag => { if ag.rhs.n == 1 { for li in 0..ag.lhs.n { if scope_of(g, hast::at(a, ag.lhs, li)) == lk { note_handler_view(g, a, src, q, hast::at(a, ag.rhs, 0), false, depth + 1, if ag.lhs.n > 1 { li } else { -1 }); } } } }, _ => {} } } } }
-                if !mv && ie >= 0 { note_handler_view(g, a, src, q, ie, false, depth + 1); }
-                if g.hcomp_n > pre_c || g.hviews[q] != pre_v || mv { return; }
+                if g.ctl_md >= 0 {
+                    let lo = a.decls[g.ctl_md].pos;
+                    let hi = a.decls[g.ctl_md].end;
+                    for nd in 0..a.nodes.len {
+                        if a.nodes[nd].pos >= lo && a.nodes[nd].end <= hi {
+                            match a.nodes[nd].e {
+                                VarDecl vd => {
+                                    for ni in 0..vd.names.n {
+                                        if hast::at(a, vd.names, ni) == g.scopes[lk].name {
+                                            if vd.names.n > 1 && vd.inits.n == 1 {
+                                                mv = true;
+                                                note_handler_view(g, a, src, q, hast::at(a, vd.inits, 0), false, depth + 1, ni);
+                                            } else if ie < 0 && ni < vd.inits.n {
+                                                note_handler_view(g, a, src, q, hast::at(a, vd.inits, ni), false, depth + 1);
+                                            }
+                                        }
+                                    }
+                                },
+                                Assign ag => {
+                                    if ag.rhs.n == 1 {
+                                        for li in 0..ag.lhs.n {
+                                            if scope_of(g, hast::at(a, ag.lhs, li)) == lk {
+                                                note_handler_view(g, a, src, q, hast::at(a, ag.rhs, 0), false, depth + 1, if ag.lhs.n > 1 {
+                                                    li
+                                                } else {
+                                                    -1
+                                                });
+                                            }
+                                        }
+                                    }
+                                },
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if !mv && ie >= 0 {
+                    note_handler_view(g, a, src, q, ie, false, depth + 1);
+                }
+                if g.hcomp_n > pre_c || g.hviews[q] != pre_v || mv {
+                    return;
+                }
             }
             let qt0 = settle(g, g.scopes[g.hbase + q].ty);
-            let vt0 = if g.nty[v] >= 0 { settle(g, g.nty[v]) } else { g.t_unit };
-            if (g.types[vt0].k == TK.Array || g.types[vt0].k == TK.Arr) && (!holds_view(g, settle(g, g.types[vt0].a)) || ty_has_slice_of(g, qt0, settle(g, g.types[vt0].a), 0)) { direct = true; }
+            let vt0 = if g.nty[v] >= 0 {
+                settle(g, g.nty[v])
+            } else {
+                g.t_unit
+            };
+            if (g.types[vt0].k == TK.Array || g.types[vt0].k == TK.Arr) && (!holds_view(g, settle(g, g.types[vt0].a)) || ty_has_slice_of(g, qt0, settle(g, g.types[vt0].a), 0)) {
+                direct = true;
+            }
         },
         _ => {},
     }
@@ -235,15 +236,23 @@ fn note_handler_view(g: Prog&, a: hast::Ast&, src: const u8[:], q: i64, v: i64, 
             if j < 0 && g.nres[pr] == R_UPVAL && g.ncapture[pr] >= 0 {
                 let rn = g.snaps[g.ncapture[pr]].name;
                 for hj in g.hbase..g.hscope {
-                    if g.scopes[hj].name == rn { j = hj; }
+                    if g.scopes[hj].name == rn {
+                        j = hj;
+                    }
                 }
             }
             if j >= g.hbase && j < g.hscope {
                 let p = j - g.hbase;
                 if is_root(g, g.scopes[j].ty) && pr != base {
                     let o = owner(g, a, base);
-                    let fnm = if o.name >= 0 { o.name } else { root_comp_decl(g, a, src, p, root_comp_tok(a, base, pr)) };
-                    if fnm >= 0 { add_hcomp(g, p, fnm); }
+                    let fnm = if o.name >= 0 {
+                        o.name
+                    } else {
+                        root_comp_decl(g, a, src, p, root_comp_tok(a, base, pr))
+                    };
+                    if fnm >= 0 {
+                        add_hcomp(g, p, fnm);
+                    }
                 } else if p < n {
                     g.hviews[q] = g.hviews[q] | ((1 as u64) << p);
                 }
@@ -252,8 +261,13 @@ fn note_handler_view(g: Prog&, a: hast::Ast&, src: const u8[:], q: i64, v: i64, 
     }
     var rs: i64[>..] = [];
     let rv = root(g, a, v);
-    if rv.name >= 0 { rs.push(rv.depth); rs.push(rv.name); }
-    if is_place(g, a, v) || is_call(a, v) { value_roots(g, a, v, rs); }
+    if rv.name >= 0 {
+        rs.push(rv.depth);
+        rs.push(rv.name);
+    }
+    if is_place(g, a, v) || is_call(a, v) {
+        value_roots(g, a, v, rs);
+    }
     var i = 0;
     while i < rs.len {
         var matched = false;
@@ -266,11 +280,17 @@ fn note_handler_view(g: Prog&, a: hast::Ast&, src: const u8[:], q: i64, v: i64, 
         if !matched && !direct {
             for p in 0..n {
                 let pt0 = settle(g, g.scopes[g.hbase + p].ty);
-                let pt = if g.types[pt0].k == TK.Ref { g.types[pt0].a } else { pt0 };
+                let pt = if g.types[pt0].k == TK.Ref {
+                    g.types[pt0].a
+                } else {
+                    pt0
+                };
                 if g.types[pt].k == TK.Struct && g.structs[g.types[pt].a].root {
                     let st = g.structs[g.types[pt].a];
                     for fi in 0..st.n {
-                        if g.flds[st.first + fi].name == rs[i + 1] && param_used_in_md(g, a, src, g.scopes[g.hbase + p].name, rs[i + 1]) { add_hcomp(g, p, rs[i + 1]); }
+                        if g.flds[st.first + fi].name == rs[i + 1] && param_used_in_md(g, a, src, g.scopes[g.hbase + p].name, rs[i + 1]) {
+                            add_hcomp(g, p, rs[i + 1]);
+                        }
                     }
                 }
             }
@@ -279,122 +299,49 @@ fn note_handler_view(g: Prog&, a: hast::Ast&, src: const u8[:], q: i64, v: i64, 
     }
 }
 
-fn param_used_in_md(g: Prog&, a: hast::Ast&, src: const u8[:], pn: i64, fnm: i64) -> bool {
-    if g.ctl_md < 0 { return true; }
-    let lo = a.decls[g.ctl_md].pos; let hi = a.decls[g.ctl_md].end;
-    for nd in 0..a.nodes.len {
-        if a.nodes[nd].pos < lo || a.nodes[nd].end > hi { continue; }
-        match a.nodes[nd].e {
-            Slice sl => { let pr = place_root(a, sl.obj); if pr >= 0 { match a.nodes[pr].e { Ident id => { if same_name(a, src, id.name.tok, pn) && root_comp_tok(a, sl.obj, pr) >= 0 && name_text(a, src, root_comp_tok(a, sl.obj, pr)) == name_text(a, src, fnm) { return true; } }, _ => {} } } },
-            Index ix => { let pr = place_root(a, ix.obj); if pr >= 0 { match a.nodes[pr].e { Ident id => { if same_name(a, src, id.name.tok, pn) && root_comp_tok(a, ix.obj, pr) >= 0 && name_text(a, src, root_comp_tok(a, ix.obj, pr)) == name_text(a, src, fnm) { return true; } }, _ => {} } } },
-            Unary u => { if u.op == htok::Kind.BitAnd { let pr = place_root(a, u.expr); if pr >= 0 { match a.nodes[pr].e { Ident id => { if same_name(a, src, id.name.tok, pn) && root_comp_tok(a, u.expr, pr) >= 0 && name_text(a, src, root_comp_tok(a, u.expr, pr)) == name_text(a, src, fnm) { return true; } }, _ => {} } } } },
-            Call c => { for ai in 0..c.args.n { let pr = place_root(a, hast::at(a, c.args, ai)); if pr >= 0 { match a.nodes[pr].e { Ident id => { if same_name(a, src, id.name.tok, pn) { return true; } }, _ => {} } } } },
-            _ => {},
-        }
-    }
-    return false;
-}
-
-fn root_comp_tok(a: hast::Ast&, e: i64, root_node: i64) -> i64 {
-    var q = e;
-    while q >= 0 && q != root_node {
-        match a.nodes[q].e {
-            Dot d => { if d.obj == root_node { return d.name; } q = d.obj; },
-            Index ix => { q = ix.obj; },
-            Slice s => { q = s.obj; },
-            Unary u => { if u.op == htok::Kind.BitAnd { q = u.expr; } else { return -1; } },
-            Excl ex => { q = ex.expr; },
-            _ => { return -1; },
-        }
-    }
-    return -1;
-}
-
 fn handler_shrink_owner(g: Prog&, a: hast::Ast&, recv: i64, o: Root) -> Root {
-    if o.name >= 0 || g.hviews_n <= 0 { return o; }
+    if o.name >= 0 || g.hviews_n <= 0 {
+        return o;
+    }
     let pr = place_root(a, recv);
-    let k = if pr >= 0 { scope_of(g, pr) } else { -1 };
-    if k < g.hbase || k >= g.hbase + g.hviews_n { return o; }
-    let fnm = if is_root(g, g.scopes[k].ty) { root_comp_tok(a, recv, pr) } else { -1 };
-    return Root { depth: 0, name: if fnm >= 0 { fnm } else { g.scopes[k].name } };
-}
-
-fn root_view_field(g: Prog&, a: hast::Ast&, src: const u8[:], e0: i64, st_idx: i64, ftok: i64) -> i64 {
-    var e = e0;
-    while e >= 0 {
-        match a.nodes[e].e {
-            Excl ex => { e = ex.expr; },
-            Unary u => { if u.op == htok::Kind.BitAnd { e = u.expr; } else { return -1; } },
-            Slice sl => { e = sl.obj; },
-            Index ix => { e = ix.obj; },
-            Dot dt => {
-                let ot0 = if dt.obj >= 0 && g.nty[dt.obj] >= 0 { settle(g, g.nty[dt.obj]) } else { -1 };
-                let ot = if ot0 >= 0 && g.types[ot0].k == TK.Ref { g.types[ot0].a } else { ot0 };
-                if ot >= 0 && g.types[ot].k == TK.Struct && g.types[ot].a == st_idx {
-                    if ftok >= 0 && name_text(a, src, dt.name) == name_text(a, src, ftok) { return -1; }
-                    let st = g.structs[st_idx];
-                    for fi in 0..st.n {
-                        if name_text(a, src, g.flds[st.first + fi].name) == name_text(a, src, dt.name) && (ftok >= 0 || resizable(g, settle(g, g.flds[st.first + fi].ty), 0)) {
-                            return g.flds[st.first + fi].name;
-                        }
-                    }
-                    return -1;
-                }
-                e = dt.obj;
-            },
-            _ => { return -1; },
-        }
+    let k = if pr >= 0 {
+        scope_of(g, pr)
+    } else {
+        -1
+    };
+    if k < g.hbase || k >= g.hbase + g.hviews_n {
+        return o;
     }
-    return -1;
-}
-
-fn lhs_is_root_dst(g: Prog&, a: hast::Ast&, src: const u8[:], e0: i64, st_idx: i64, ftok: i64) -> bool {
-    var e = e0;
-    while e >= 0 {
-        match a.nodes[e].e {
-            Index ix => { e = ix.obj; },
-            Dot dt => {
-                let ot0 = if dt.obj >= 0 && g.nty[dt.obj] >= 0 { settle(g, g.nty[dt.obj]) } else { -1 };
-                let ot = if ot0 >= 0 && g.types[ot0].k == TK.Ref { g.types[ot0].a } else { ot0 };
-                if ot >= 0 && g.types[ot].k == TK.Struct && g.types[ot].a == st_idx {
-                    if ftok >= 0 { return name_text(a, src, dt.name) == name_text(a, src, ftok); }
-                    let st = g.structs[st_idx];
-                    for fi in 0..st.n {
-                        if name_text(a, src, g.flds[st.first + fi].name) == name_text(a, src, dt.name) {
-                            return holds_view(g, settle(g, g.flds[st.first + fi].ty));
-                        }
-                    }
-                    return false;
-                }
-                e = dt.obj;
-            },
-            _ => { return false; },
+    let fnm = if is_root(g, g.scopes[k].ty) {
+        root_comp_tok(a, recv, pr)
+    } else {
+        -1
+    };
+    return Root {
+        depth: 0,
+        name: if fnm >= 0 {
+            fnm
+        } else {
+            g.scopes[k].name
         }
-    }
-    return false;
-}
-
-fn root_comp_decl(g: Prog&, a: hast::Ast&, src: const u8[:], p: i64, tok: i64) -> i64 {
-    if tok < 0 { return -1; }
-    let ty0 = settle(g, g.scopes[g.hbase + p].ty);
-    let ty = if g.types[ty0].k == TK.Ref { g.types[ty0].a } else { ty0 };
-    if g.types[ty].k == TK.Struct && g.structs[g.types[ty].a].root {
-        let st = g.structs[g.types[ty].a];
-        for fi in 0..st.n {
-            if name_text(a, src, g.flds[st.first + fi].name) == name_text(a, src, tok) { return g.flds[st.first + fi].name; }
-        }
-    }
-    return tok;
+    };
 }
 
 fn note_self_hview(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, d: i64, p: i64, ftok: i64) {
     let ty0 = settle(g, g.scopes[g.hbase + p].ty);
-    let ty = if g.types[ty0].k == TK.Ref { g.types[ty0].a } else { ty0 };
+    let ty = if g.types[ty0].k == TK.Ref {
+        g.types[ty0].a
+    } else {
+        ty0
+    };
     if !(g.types[ty].k == TK.Struct && g.structs[g.types[ty].a].root) {
         g.hviews[p] = g.hviews[p] | ((1 as u64) << p);
         return;
     }
-    let st_idx = g.types[ty].a; let fd = fn_decl_of(a, g.tops[t]); var added = false; var missed = false;
+    let st_idx = g.types[ty].a;
+    let fd = fn_decl_of(a, g.tops[t]);
+    var added = false;
+    var missed = false;
     for j in g.toff[t]..g.toff[t + 1] {
         let nd = g.tnodes[j];
         match a.nodes[nd].e {
@@ -406,15 +353,30 @@ fn note_self_hview(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, d: i64, p:
                         if (mn == "push" || mn == "append") && cd.obj >= 0 {
                             match a.nodes[cd.obj].e {
                                 Dot pd => {
-                                    let ot0 = if pd.obj >= 0 && g.nty[pd.obj] >= 0 { settle(g, g.nty[pd.obj]) } else { -1 };
-                                    let ot = if ot0 >= 0 && g.types[ot0].k == TK.Ref { g.types[ot0].a } else { ot0 };
+                                    let ot0 = if pd.obj >= 0 && g.nty[pd.obj] >= 0 {
+                                        settle(g, g.nty[pd.obj])
+                                    } else {
+                                        -1
+                                    };
+                                    let ot = if ot0 >= 0 && g.types[ot0].k == TK.Ref {
+                                        g.types[ot0].a
+                                    } else {
+                                        ot0
+                                    };
                                     if ot >= 0 && g.types[ot].k == TK.Struct && g.types[ot].a == st_idx && (ftok < 0 || name_text(a, src, pd.name) == name_text(a, src, ftok)) {
                                         handled_push = true;
                                         for ai in 0..c.args.n {
                                             let ax = hast::at(a, c.args, ai);
                                             let fnm = root_view_field(g, a, src, ax, st_idx, pd.name);
-                                            if fnm >= 0 { add_hcomp(g, p, fnm); added = true; }
-                                            else if g.nty[ax] >= 0 && holds_view(g, g.nty[ax]) { let b = value_roots(a, src, fd, ax, 0); if b == RF_ALL || (d < 62 && ((b >> d) & 1) != 0) { missed = true; } }
+                                            if fnm >= 0 {
+                                                add_hcomp(g, p, fnm);
+                                                added = true;
+                                            } else if g.nty[ax] >= 0 && holds_view(g, g.nty[ax]) {
+                                                let b = value_roots(a, src, fd, ax, 0);
+                                                if b == RF_ALL || (d < 62 && ((b >> d) & 1) != 0) {
+                                                    missed = true;
+                                                }
+                                            }
                                         }
                                     }
                                 },
@@ -424,16 +386,32 @@ fn note_self_hview(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, d: i64, p:
                     },
                     _ => {},
                 }
-                if !handled_push && g.nres[nd] == R_FN { for ai in 0..c.args.n { if lhs_is_root_dst(g, a, src, hast::at(a, c.args, ai), st_idx, ftok) { missed = true; } } }
+                if !handled_push && g.nres[nd] == R_FN {
+                    for ai in 0..c.args.n {
+                        if lhs_is_root_dst(g, a, src, hast::at(a, c.args, ai), st_idx, ftok) {
+                            missed = true;
+                        }
+                    }
+                }
             },
             Assign asgn => {
                 var hit = false;
-                for li in 0..asgn.lhs.n { if lhs_is_root_dst(g, a, src, hast::at(a, asgn.lhs, li), st_idx, ftok) { hit = true; } }
-                if !hit { continue; }
+                for li in 0..asgn.lhs.n {
+                    if lhs_is_root_dst(g, a, src, hast::at(a, asgn.lhs, li), st_idx, ftok) {
+                        hit = true;
+                    }
+                }
+                if !hit {
+                    continue;
+                }
                 for ri in 0..asgn.rhs.n {
                     var rv = hast::at(a, asgn.rhs, ri);
                     let fnm = root_view_field(g, a, src, rv, st_idx, ftok);
-                    if fnm >= 0 { add_hcomp(g, p, fnm); added = true; continue; }
+                    if fnm >= 0 {
+                        add_hcomp(g, p, fnm);
+                        added = true;
+                        continue;
+                    }
                     var found_id = false;
                     match a.nodes[rv].e {
                         Ident id => {
@@ -443,7 +421,11 @@ fn note_self_hview(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, d: i64, p:
                                         for ni in 0..vd.names.n {
                                             if same_name(a, src, hast::at(a, vd.names, ni), id.name.tok) && ni < vd.inits.n {
                                                 let fn2 = root_view_field(g, a, src, hast::at(a, vd.inits, ni), st_idx, ftok);
-                                                if fn2 >= 0 { add_hcomp(g, p, fn2); added = true; found_id = true; }
+                                                if fn2 >= 0 {
+                                                    add_hcomp(g, p, fn2);
+                                                    added = true;
+                                                    found_id = true;
+                                                }
                                             }
                                         }
                                     },
@@ -454,8 +436,16 @@ fn note_self_hview(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, d: i64, p:
                                                     if same_name(a, src, lid.name.tok, id.name.tok) && li < as2.rhs.n {
                                                         let rx = hast::at(a, as2.rhs, li);
                                                         let fn2 = root_view_field(g, a, src, rx, st_idx, ftok);
-                                                        if fn2 >= 0 { add_hcomp(g, p, fn2); added = true; found_id = true; }
-                                                        else if g.nty[rx] >= 0 && holds_view(g, g.nty[rx]) { let b = value_roots(a, src, fd, rx, 0); if b == RF_ALL || (d < 62 && ((b >> d) & 1) != 0) { missed = true; } }
+                                                        if fn2 >= 0 {
+                                                            add_hcomp(g, p, fn2);
+                                                            added = true;
+                                                            found_id = true;
+                                                        } else if g.nty[rx] >= 0 && holds_view(g, g.nty[rx]) {
+                                                            let b = value_roots(a, src, fd, rx, 0);
+                                                            if b == RF_ALL || (d < 62 && ((b >> d) & 1) != 0) {
+                                                                missed = true;
+                                                            }
+                                                        }
                                                     }
                                                 },
                                                 _ => {},
@@ -468,22 +458,20 @@ fn note_self_hview(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, d: i64, p:
                         },
                         _ => {},
                     }
-                    if !found_id && g.nty[rv] >= 0 && holds_view(g, g.nty[rv]) { let b = value_roots(a, src, fd, rv, 0); if b == RF_ALL || (d < 62 && ((b >> d) & 1) != 0) { missed = true; } }
+                    if !found_id && g.nty[rv] >= 0 && holds_view(g, g.nty[rv]) {
+                        let b = value_roots(a, src, fd, rv, 0);
+                        if b == RF_ALL || (d < 62 && ((b >> d) & 1) != 0) {
+                            missed = true;
+                        }
+                    }
                 }
             },
             _ => {},
         }
     }
-    if !added || missed { g.hviews[p] = g.hviews[p] | ((1 as u64) << p); }
-}
-
-fn add_hcomp(g: Prog&, p: i64, fnm: i64) {
-    var ci = 0;
-    while ci + 1 < g.hcomp_n {
-        if g.hcomp[ci] == p && g.hcomp[ci + 1] == fnm { return; }
-        ci += 2;
+    if !added || missed {
+        g.hviews[p] = g.hviews[p] | ((1 as u64) << p);
     }
-    if g.hcomp_n + 2 <= 64 { g.hcomp[g.hcomp_n] = p; g.hcomp[g.hcomp_n + 1] = fnm; g.hcomp_n += 2; }
 }
 
 fn note_summary_hviews(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, t: i64, d: i64, recv: i64, args: hast::List, sm: u64, k0: i64) {
@@ -491,28 +479,48 @@ fn note_summary_hviews(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, t: i64
     if k >= g.hscope && g.scopes[k].is_ref {
         let rn = g.scopes[k].rname;
         for hj in g.hbase..g.hbase + g.hviews_n {
-            if g.scopes[hj].name == rn { k = hj; }
+            if g.scopes[hj].name == rn {
+                k = hj;
+            }
         }
     }
-    if g.hviews_n <= 0 || k < g.hbase || k >= g.hbase + g.hviews_n { return; }
+    if g.hviews_n <= 0 || k < g.hbase || k >= g.hbase + g.hviews_n {
+        return;
+    }
     let fi = g.fns[f];
     let q = k - g.hbase;
     for s in 0..fi.n {
-        if s >= 64 || (sm >> s) & 1 == 0 { continue; }
+        if s >= 64 || (sm >> s) & 1 == 0 {
+            continue;
+        }
         let sx = arg_at(a, recv, args, s);
-        if sx < 0 { continue; }
+        if sx < 0 {
+            continue;
+        }
         var sb = strip_lend(a, sx);
-        match a.nodes[sb].e { Slice sl => { sb = sl.obj; }, _ => {} }
+        match a.nodes[sb].e {
+            Slice sl => {
+                sb = sl.obj;
+            },
+            _ => {}
+        }
         let sr = place_root(a, sb);
-        if sr < 0 { note_handler_view(g, a, src, q, sx, false, 0); continue; }
+        if sr < 0 {
+            note_handler_view(g, a, src, q, sx, false, 0);
+            continue;
+        }
         let ks = scope_of(g, sr);
         if ks >= g.hbase && ks < g.hbase + g.hviews_n {
             let p = ks - g.hbase;
             if is_root(g, g.scopes[ks].ty) {
                 let fnm = root_comp_decl(g, a, src, p, root_comp_tok(a, sx, sr));
-                if fnm >= 0 { add_hcomp(g, p, fnm); }
-                else if ks == k { note_self_hview(g, a, src, t, d, p, -1); }
-                else { g.hviews[q] = g.hviews[q] | ((1 as u64) << p); }
+                if fnm >= 0 {
+                    add_hcomp(g, p, fnm);
+                } else if ks == k {
+                    note_self_hview(g, a, src, t, d, p, -1);
+                } else {
+                    g.hviews[q] = g.hviews[q] | ((1 as u64) << p);
+                }
             } else {
                 g.hviews[q] = g.hviews[q] | ((1 as u64) << p);
             }
@@ -522,17 +530,6 @@ fn note_summary_hviews(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, t: i64
     }
 }
 
-// §3.7: a shrink of handler state parameter p that another state parameter q
-// (or a view field inside p itself) may view is an error at the shrink in
-// the member's body, whichever members the region calls.
-fn nested_shrinks_comp_fn(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, ptok: i64, ctok: i64, depth: i64) -> bool {
-    if depth > 6 || f < 0 || f >= g.fns.len || g.fns[f].decl < 0 { return false; }
-    let bd = fn_decl_of(a, g.fns[f].decl).body; if bd < 0 { return false; }
-    let lo = a.nodes[bd].pos; let hi = a.nodes[bd].end;
-    for nd in 0..a.nodes.len { if a.nodes[nd].pos >= lo && a.nodes[nd].end <= hi { var x = -1; match a.nodes[nd].e { Call c => { match a.nodes[c.callee].e { Dot d => { let w = name_text(a, src, d.name); if w == "clear" || w == "pop" || w == "pop_n" || (w == "resize" && c.args.n == 1) { x = d.obj; } }, _ => { if g.nres[nd] == R_FN && g.naux[nd] >= 0 && g.naux[nd] != f && g.fns[g.naux[nd]].outer >= 0 && nested_shrinks_comp_fn(g, a, src, g.naux[nd], ptok, ctok, depth + 1) { return true; } } } if x < 0 { for ai in 0..c.args.n { match a.nodes[hast::at(a, c.args, ai)].e { Excl ex => { x = ex.expr; }, _ => {} } } } }, Assign s => { if s.op == htok::Kind.Assign && s.lhs.n == 1 { x = hast::at(a, s.lhs, 0); } }, _ => {} } if x >= 0 { match a.nodes[x].e { Dot d2 => { match a.nodes[d2.obj].e { Ident id => { if same_name(a, src, id.name.tok, ptok) && same_name(a, src, d2.name, ctok) { return true; } }, _ => {} } }, _ => {} } } } }
-    return false;
-}
-
 fn nested_shrinks_comp(g: Prog&, a: hast::Ast&, src: const u8[:], node: i64, ptok: i64, ctok: i64) -> bool {
     return node >= 0 && g.nres[node] == R_FN && nested_shrinks_comp_fn(g, a, src, g.naux[node], ptok, ctok, 0);
 }
@@ -540,18 +537,53 @@ fn nested_shrinks_comp(g: Prog&, a: hast::Ast&, src: const u8[:], node: i64, pto
 fn handler_param_shrinks(g: Prog&, a: hast::Ast&, src: const u8[:], h: i64, mark: i64, smark: i64) {
     let hi = g.hans[h];
     let n = g.hviews_n;
-    if failed(g) || n < 1 || hi.cap < 0 { return; }
+    if failed(g) || n < 1 || hi.cap < 0 {
+        return;
+    }
     for mid in 0..n {
         let bit = (1 as u64) << mid;
-        for q in 0..n { if (g.hviews[q] & bit) != 0 { g.hviews[q] = g.hviews[q] | g.hviews[mid]; } }
+        for q in 0..n {
+            if (g.hviews[q] & bit) != 0 {
+                g.hviews[q] = g.hviews[q] | g.hviews[mid];
+            }
+        }
     }
     for i in smark..g.shrinks.len {
         let sh = g.shrinks[i];
-        if sh.op == M_FREEZE { continue; }
-        let op = if sh.op == M_POP { "pop" } else if sh.op == M_POP_N { "pop_n" } else if sh.op == M_CLEAR { "clear" } else if sh.op == M_RESIZE { "resize" } else if sh.op == M_ASSIGN { "assign" } else { "shrink" };
-        let pr = if sh.recv >= 0 { place_root(a, sh.recv) } else { -1 };
-        var rk = if pr >= 0 { scope_of(g, pr) } else { -1 };
-        if rk < 0 && pr >= 0 && g.nres[pr] == R_UPVAL && g.ncapture[pr] >= 0 { let rn = g.snaps[g.ncapture[pr]].name; for hj in mark..mark + n { if g.scopes[hj].name == rn { rk = hj; } } }
+        if sh.op == M_FREEZE {
+            continue;
+        }
+        let op = if sh.op == M_POP {
+            "pop"
+        } else if sh.op == M_POP_N {
+            "pop_n"
+        } else if sh.op == M_CLEAR {
+            "clear"
+        } else if sh.op == M_RESIZE {
+            "resize"
+        } else if sh.op == M_ASSIGN {
+            "assign"
+        } else {
+            "shrink"
+        };
+        let pr = if sh.recv >= 0 {
+            place_root(a, sh.recv)
+        } else {
+            -1
+        };
+        var rk = if pr >= 0 {
+            scope_of(g, pr)
+        } else {
+            -1
+        };
+        if rk < 0 && pr >= 0 && g.nres[pr] == R_UPVAL && g.ncapture[pr] >= 0 {
+            let rn = g.snaps[g.ncapture[pr]].name;
+            for hj in mark..mark + n {
+                if g.scopes[hj].name == rn {
+                    rk = hj;
+                }
+            }
+        }
         var ci = 0;
         while ci + 1 < g.hcomp_n {
             if (sh.arr == g.hcomp[ci + 1] && ((sh.recv < 0 && rk < 0) || rk == mark + g.hcomp[ci])) || (rk == mark + g.hcomp[ci] && (sh.arr == g.scopes[mark + g.hcomp[ci]].name || name_text(a, src, sh.arr) == name_text(a, src, g.hcomp[ci + 1]))) || (sh.op == M_CALL && sh.recv < 0 && sh.arr == g.scopes[mark + g.hcomp[ci]].name && nested_shrinks_comp(g, a, src, sh.node, g.scopes[mark + g.hcomp[ci]].name, g.hcomp[ci + 1])) {
@@ -563,10 +595,14 @@ fn handler_param_shrinks(g: Prog&, a: hast::Ast&, src: const u8[:], h: i64, mark
             ci += 2;
         }
         for p in 0..n {
-            if !(sh.arr == g.scopes[mark + p].name || rk == mark + p) { continue; }
+            if !(sh.arr == g.scopes[mark + p].name || rk == mark + p) {
+                continue;
+            }
             let bit = (1 as u64) << p;
             for q in 0..n {
-                if (g.hviews[q] & bit) == 0 { continue; }
+                if (g.hviews[q] & bit) == 0 {
+                    continue;
+                }
                 var m: u8[>..] = [];
                 format(m, f"cannot {op} {name_text(a, src, g.caps[hi.cap].name)}.{name_text(a, src, g.scopes[mark + p].name)}: {name_text(a, src, g.caps[hi.cap].name)}.{name_text(a, src, g.scopes[mark + q].name)} may hold a reference into it (§3.7)");
                 error(g, a.nodes[sh.node].pos, m);

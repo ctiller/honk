@@ -9,95 +9,10 @@ import .decls;
 import .expr;
 import .roots;
 import .places;
+import .liveops_live;
 
 // A live operand kind at or above it: a view read out of a local holder.
 let L_HELD: i64 = 16;
-
-// Argument x, bound to a parameter of type pt: a reference or view into
-// an array stays live through the statement's later operands (§5.1 rule 1).
-fn live_operand(g: Prog&, a: hast::Ast&, x: i64, pt: i64) {
-    if x < 0 || failed(g) {
-        return;
-    }
-    let u = g.types[pt];
-    if u.k != TK.Ref && u.k != TK.Slice && !holds_view(g, pt) {
-        return;
-    }
-    var px = strip_excl(a, x);
-    match a.nodes[px].e {
-        Unary u => {
-            if u.op == htok::Kind.BitAnd {
-                px = u.expr;
-            }
-        },
-        _ => {}
-    }
-    // A view computed in place (`a[..]`) is rooted where it views.
-    let view = (u.k == TK.Slice || holds_view(g, pt)) && !is_place(g, a, px) && holds_view(g, g.nty[px]);
-    if !view && !is_place(g, a, px) {
-        return;
-    }
-    // (what the storage passed holds, when the callee may read views in
-    // it; unless the holder is emptied before the shrink, judged there)
-    let hk = if view {
-        0
-    } else {
-        held_kind(g, a, px, true)
-    };
-    let sub = if u.k == TK.Ref || u.k == TK.Slice {
-        u.a
-    } else {
-        pt
-    };
-    if sub >= 0 && holds_view(g, settle(g, sub)) {
-        push_held_roots(g, if view {
-            root(g, a, px)
-        } else {
-            owner(g, a, px)
-        }, x, hk);
-    }
-    // A view read out of a variable or an element of one may be any view
-    // that storage holds (§5.1 rule 1).
-    if !view && g.nty[px] >= 0 && holds_view(g, settle(g, g.nty[px])) {
-        let sv = viewing_slice(g, a, px);
-        if sv >= 0 {
-            push_viewed_holders(g, sv, x, u.k == TK.Ref);
-        } else if u.k != TK.Ref {
-            let ek = held_kind(g, a, px, false);
-            if ek >= L_HELD {
-                push_held_roots(g, owner(g, a, px), x, ek);
-            }
-        }
-    }
-    if view {
-        var vr: i64[>..] = [];
-        value_roots(g, a, px, vr);
-        var vi = 0;
-        while vi < vr.len {
-            let r0 = Root { depth: vr[vi], name: vr[vi + 1] };
-            if r0.name >= 0 { push_live(g, r0, x, 0); }
-            vi += 2;
-        }
-    }
-    if u.k != TK.Ref && u.k != TK.Slice {
-        return;
-    }
-    if u.k == TK.Ref && !via_element(g, a, px) {
-        return;
-    }   // the whole array is a borrow
-    let o = if view {
-        root(g, a, px)
-    } else {
-        owner(g, a, px)
-    };
-    if o.name < 0 {
-        return;
-    }
-    g.liveops.push(o.depth);
-    g.liveops.push(o.name);
-    g.liveops.push(x);
-    g.liveops.push(0);
-}
 
 // The elements of obj (of type t), indexed or sliced: the statement reads
 // them after the index or bounds (§5.1 rule 1).
@@ -110,7 +25,66 @@ fn live_elements(g: Prog&, a: hast::Ast&, obj: i64, t: i64) {
     if k == TK.Arr && is_place(g, a, obj) {
         o = owner(g, a, obj);
     } else if k == TK.Slice {
-        var p0 = obj; while p0 >= 0 { match a.nodes[p0].e { Slice s => { p0 = s.obj; }, Excl ex => { p0 = ex.expr; }, ProofBy pb => { p0 = pb.expr; }, _ => { break; } } } if p0 >= 0 && g.nres[p0] == R_PERFORM { let mi, inst = performed(g, p0); if mi >= 0 && g.mems[mi].sinm != 0 { for p in 0..64 { if ((g.mems[mi].sinm >> p) & 1) != 0 { let pr = state_root(g, a, inst, p); if pr.name >= 0 { push_live(g, pr, obj, 1); } } } if g.mems[mi].sargm != 0 { match a.nodes[p0].e { Call c => { for i in 0..c.args.n { if i < 64 && ((g.mems[mi].sargm >> i) & 1) != 0 { let ax = strip_excl(a, hast::at(a, c.args, i)); let at = g.nty[ax]; let pt = if i < g.mems[mi].pn { g.pinfo[g.mems[mi].pfirst + i].ty } else { -1 }; if at >= 0 && (holds_view(g, settle(g, at)) || g.nref[ax]) { let ar = root(g, a, ax); if ar.name >= 0 { push_live(g, ar, obj, 1); } } if is_place(g, a, ax) && pt >= 0 && g.types[settle(g, pt)].k == TK.Ref { let ow = owner(g, a, ax); if ow.name >= 0 { push_live(g, ow, obj, 1); } } } } }, _ => {} } } } }
+        var p0 = obj;
+        while p0 >= 0 {
+            match a.nodes[p0].e {
+                Slice s => {
+                    p0 = s.obj;
+                },
+                Excl ex => {
+                    p0 = ex.expr;
+                },
+                ProofBy pb => {
+                    p0 = pb.expr;
+                },
+                _ => {
+                    break;
+                }
+            }
+        }
+        if p0 >= 0 && g.nres[p0] == R_PERFORM {
+            let mi, inst = performed(g, p0);
+            if mi >= 0 && g.mems[mi].sinm != 0 {
+                for p in 0..64 {
+                    if ((g.mems[mi].sinm >> p) & 1) != 0 {
+                        let pr = state_root(g, a, inst, p);
+                        if pr.name >= 0 {
+                            push_live(g, pr, obj, 1);
+                        }
+                    }
+                }
+                if g.mems[mi].sargm != 0 {
+                    match a.nodes[p0].e {
+                        Call c => {
+                            for i in 0..c.args.n {
+                                if i < 64 && ((g.mems[mi].sargm >> i) & 1) != 0 {
+                                    let ax = strip_excl(a, hast::at(a, c.args, i));
+                                    let at = g.nty[ax];
+                                    let pt = if i < g.mems[mi].pn {
+                                        g.pinfo[g.mems[mi].pfirst + i].ty
+                                    } else {
+                                        -1
+                                    };
+                                    if at >= 0 && (holds_view(g, settle(g, at)) || g.nref[ax]) {
+                                        let ar = root(g, a, ax);
+                                        if ar.name >= 0 {
+                                            push_live(g, ar, obj, 1);
+                                        }
+                                    }
+                                    if is_place(g, a, ax) && pt >= 0 && g.types[settle(g, pt)].k == TK.Ref {
+                                        let ow = owner(g, a, ax);
+                                        if ow.name >= 0 {
+                                            push_live(g, ow, obj, 1);
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+            }
+        }
         o = root(g, a, obj);
     }
     if o.name < 0 {
@@ -127,427 +101,24 @@ fn live_elements(g: Prog&, a: hast::Ast&, obj: i64, t: i64) {
     }
 }
 
-// Root o's local storage, holding views: what its stores may point into,
-// live with node e (as kind) through the statement's later operands
-// (§5.1 rules 1 and 4).
-// A store naming another local holding views (a reference to a slice
-// variable) reaches what that one's stores point into as well.
-fn push_held_roots(g: Prog&, o: Root, e: i64, kind: i64) {
-    held_roots_from(g, o, e, kind, 0);
-}
-
-fn held_roots_from(g: Prog&, o: Root, e: i64, kind: i64, depth: i64) {
-    if o.name < 0 || depth > 8 {
-        return;
-    }
-    for k in 0..g.scopes.len {
-        let s = g.scopes[k];
-        if s.name != o.name || s.depth != o.depth || s.is_ref || s.fnv {
-            continue;
-        }
-        held_root(g, Root { depth: s.rdepth, name: s.rname }, e, kind, depth);
-        if s.rname2 != -2 {
-            held_root(g, Root { depth: s.rdepth2, name: s.rname2 }, e, kind, depth);
-        }
-        var x = s.xr;
-        while x >= 0 {
-            held_root(g, Root { depth: g.xroots[x], name: g.xroots[x + 1] }, e, kind, depth);
-            x = g.xroots[x + 2];
-        }
-    }
-}
-
-// (A slice variable named so is emptied only by overwriting it whole,
-// which drops what it held.)
-fn held_root(g: Prog&, r: Root, e: i64, kind: i64, depth: i64) {
-    push_live(g, r, e, kind);
-    for k in 0..g.scopes.len {
-        let s = g.scopes[k];
-        if s.name == r.name && s.depth == r.depth && !s.is_ref && !s.fnv && s.ty >= 0 && holds_view(g, s.ty) {
-            held_roots_from(g, r, e, kind, depth + 1);
-            return;
-        }
-    }
-}
-
-// The live operand kind of a view read out of place p: L_HELD plus the
-// local holder's declaration, which a shrink checks for emptying
-// (shrinks.honk); 0 when p is no local's (or, unless fields, is reached
-// through a field).
-fn held_kind(g: Prog&, a: hast::Ast&, p: i64, fields: bool) -> i64 {
-    var q = p;
-    while true {
-        match a.nodes[q].e {
-            Index x => {
-                let ot = g.nty[x.obj];
-                if g.nref[q] || ot < 0 {
-                    return 0;
-                }
-                // (an element of a slice variable viewing one local holder:
-                // that holder's, §5.1)
-                if g.types[settle(g, ot)].k == TK.Slice {
-                    return viewed_holder(g, a, x.obj);
-                }
-                q = x.obj;
-            },
-            Excl x => {
-                q = x.expr;
-            },
-            Dot d => {
-                if (!fields && !elem_below(g, a, d.obj)) || g.nref[q] {
-                    return 0;
-                }
-                q = d.obj;
-            },
-            Ident _ => {
-                if g.nres[q] != R_LOCAL || q >= g.ndecl.len || g.ndecl[q] < 0 {
-                    return 0;
-                }
-                return L_HELD + g.ndecl[q];
-            },
-            _ => {
-                return 0;
-            },
-        }
-    }
-    return 0;
-}
-
-// The sequence for loop e traverses by value: a slice, or a fixed array
-// iterated in place, stays live across the body; a resizable array is
-// re-read on every iteration (§5.1, §6.5).
-fn live_sequence(g: Prog&, a: hast::Ast&, e: i64, iter: i64) {
-    let t = g.nty[iter];
-    if t < 0 {
-        return;
-    }
-    let u = g.types[settle(g, t)];
-    var o = Root { depth: 0, name: -1 };
-    let place = is_place(g, a, iter);
-    if u.k == TK.Slice {
-        o = root(g, a, iter);
-    } else if (u.k == TK.Array || (u.k == TK.Arr && u.b == A_VAR)) && place {
-        o = owner(g, a, iter);
-    }
-    // A temporary traversed in place: what its elements view.
-    else if (u.k == TK.Array || u.k == TK.Arr) && !place {
-        o = root(g, a, iter);
-    }
-    push_live(g, o, e, 3);
-    // A view built from several arguments may view any of them (§9.2).
-    match a.nodes[iter].e {
-        Call c => {
-            for i in 0..c.args.n {
-                let x = hast::at(a, c.args, i);
-                if holds_view(g, g.nty[x]) {
-                    push_live(g, root(g, a, x), e, 3);
-                }
-            }
-        },
-        _ => {},
-    }
-    // References and slices on the access path are read again on every
-    // iteration: from the elements of a resizable array, which must last
-    // (§6.5).
-    // (`for x in &s` reads the reference once, §6.5.)
-    if g.seq_once {
-        return;
-    }
-    var p = iter;
-    var going = true;
-    while going {
-        match a.nodes[p].e {
-            Dot d => {
-                p = d.obj;
-            },
-            Index x => {
-                let ot = g.nty[x.obj];
-                // (the sequence itself, when a reference stored there: §6.5)
-                if (p != iter || g.nref[p]) && ot >= 0 && is_arr(g, settle(g, ot)) && (g.types[settle(g, ot)].b == A_GROW || g.types[settle(g, ot)].b == A_GROWSHRINK) && is_place(g, a, x.obj) {
-                    push_live(g, owner(g, a, x.obj), e, 3);
-                }
-                p = x.obj;
-            },
-            _ => {
-                going = false;
-            },
-        }
-    }
-}
-
-fn push_live(g: Prog&, o: Root, e: i64, kind: i64) {
-    if o.name < 0 {
-        return;
-    }
-    g.liveops.push(o.depth);
-    g.liveops.push(o.name);
-    g.liveops.push(e);
-    g.liveops.push(kind);
-}
-
-// An assignment's destination l, in an array's elements (an element, or
-// what a reference variable bound to one names): the assignment writes it
-// after its value (§5.1 rule 1).
-fn live_dest(g: Prog&, a: hast::Ast&, l: i64) {
-    let o = dest_elems(g, a, l);
-    if o.name < 0 {
-        return;
-    }
-    g.liveops.push(o.depth);
-    g.liveops.push(o.name);
-    g.liveops.push(l);
-    g.liveops.push(2);
-}
-
-// The storage whose elements place p is in, or no root.
-fn dest_elems(g: Prog&, a: hast::Ast&, p: i64) -> Root {
-    match a.nodes[p].e {
-        Ident _ => {
-            let k = scope_of(g, p);
-            if k >= 0 && g.scopes[k].is_ref && g.scopes[k].elem {
-                return owner(g, a, p);
-            }
-        },
-        Dot d => {
-            if !g.nref[p] {
-                return dest_elems(g, a, d.obj);
-            }
-        },
-        Index x => {
-            let t = g.nty[x.obj];
-            if t >= 0 && g.types[settle(g, t)].k == TK.Arr && is_place(g, a, x.obj) {
-                return owner(g, a, x.obj);
-            }
-            if t >= 0 && g.types[settle(g, t)].k == TK.Slice {
-                return root(g, a, x.obj);
-            }
-            return dest_elems(g, a, x.obj);
-        },
-        _ => {},
-    }
-    return Root { depth: 0, name: -1 };
-}
-
-// The held kind of the one local holder slice variable v views, or 0.
-fn viewed_holder(g: Prog&, a: hast::Ast&, v: i64) -> i64 {
-    match a.nodes[v].e {
-        Ident _ => {},
-        _ => {
-            return 0;
-        }
-    }
-    let k = scope_of(g, v);
-    if k < 0 {
-        return 0;
-    }
-    let s = g.scopes[k];
-    if s.is_ref || s.fnv || s.rname < 0 || s.rname2 != -2 || s.xr >= 0 || s.rname == s.name {
-        return 0;
-    }
-    for j in 0..g.scopes.len {
-        let h = g.scopes[j];
-        if h.name == s.rname && h.depth == s.rdepth && !h.is_ref && !h.fnv {
-            return L_HELD + h.name;
-        }
-    }
-    return 0;
-}
-
-// Whether place p is reached through an element of an array (a field of
-// an element is followed as the element is, §5.1).
-fn elem_below(g: Prog&, a: hast::Ast&, p: i64) -> bool {
-    var q = p;
-    while true {
-        match a.nodes[q].e {
-            Index _ => {
-                return true;
-            },
-            Dot d => {
-                if g.nref[q] {
-                    return false;
-                }
-                q = d.obj;
-            },
-            _ => {
-                return false;
-            },
-        }
-    }
-    return false;
-}
-
-// The local slice variable whose element place p is (or is a field of),
-// or -1.
-fn viewing_slice(g: Prog&, a: hast::Ast&, p: i64) -> i64 {
-    var q = p;
-    while true {
-        match a.nodes[q].e {
-            Dot d => {
-                if g.nref[q] {
-                    return -1;
-                }
-                q = d.obj;
-            },
-            Index x => {
-                let ot = g.nty[x.obj];
-                if g.nref[q] || ot < 0 {
-                    return -1;
-                }
-                if g.types[settle(g, ot)].k != TK.Slice {
-                    return -1;
-                }
-                match a.nodes[x.obj].e {
-                    Ident _ => {},
-                    _ => {
-                        return -1;
-                    }
-                }
-                let k = scope_of(g, x.obj);
-                return if k >= 0 && !g.scopes[k].is_ref && !g.scopes[k].fnv && g.scopes[k].rname != g.scopes[k].name {
-                    k
-                } else {
-                    -1
-                };
-            },
-            _ => {
-                return -1;
-            },
-        }
-    }
-    return -1;
-}
-
-// An element read out of slice variable k: what each local holder it may
-// view holds, each holder's emptying judged at the shrink (§5.1, §9.2).
-fn push_viewed_holders(g: Prog&, k: i64, x: i64, by_ref: bool) {
-    let s = g.scopes[k];
-    var rs: i64[>..] = [];
-    if s.rname >= 0 {
-        rs.push(s.rdepth);
-        rs.push(s.rname);
-    }
-    if s.rname2 >= 0 {
-        rs.push(s.rdepth2);
-        rs.push(s.rname2);
-    }
-    var xr = s.xr;
-    while xr >= 0 {
-        rs.push(g.xroots[xr]);
-        rs.push(g.xroots[xr + 1]);
-        xr = g.xroots[xr + 2];
-    }
-    var i = 0;
-    while i < rs.len {
-        if by_ref {
-            push_live(g, Root { depth: rs[i], name: rs[i + 1] }, x, 0);
-        }
-        for j in 0..g.scopes.len {
-            let h = g.scopes[j];
-            if h.name == rs[i + 1] && h.depth == rs[i] && !h.is_ref && !h.fnv {
-                push_held_roots(g, Root { depth: h.depth, name: h.name }, x, L_HELD + h.name);
-            }
-        }
-        i += 2;
-    }
-}
-
-// The left operand l (of type t) of == or !=, an array in place: compared
-// with an operand of another array type, it is viewed as a slice (§4.5),
-// live through the right one (§5.1 rule 1), kind 6; judged once that
-// type is known (unlive).
-fn live_array_operand(g: Prog&, a: hast::Ast&, l: i64, t: i64) {
-    if t < 0 || failed(g) {
-        return;
-    }
-    let k = g.types[settle(g, t)].k;
-    if (k != TK.Array && k != TK.Arr) || !is_place(g, a, l) {
-        return;
-    }
-    let o = owner(g, a, l);
-    if o.name < 0 {
-        return;
-    }
-    g.liveops.push(o.depth);
-    g.liveops.push(o.name);
-    g.liveops.push(l);
-    g.liveops.push(6);
-}
-
-// Whether == compares operands of types lt and rt as slices: of
-// different array types of one element type (§4.5).
-fn as_slices(g: Prog&, lt: i64, rt: i64) -> bool {
-    if lt < 0 || rt < 0 || settle(g, lt) == settle(g, rt) {
-        return false;
-    }
-    let u = g.types[settle(g, lt)];
-    let v = g.types[settle(g, rt)];
-    let arrs = (u.k == TK.Array || u.k == TK.Arr || u.k == TK.Slice) && (v.k == TK.Array || v.k == TK.Arr || v.k == TK.Slice);
-    return arrs && settle(g, u.a) == settle(g, v.a);
-}
-
-// Operand l, compared by value after all: the shrinks since smark that
-// took it for the operand still referring take the one before it, among
-// liveops[..upto], instead.
-fn unlive(g: Prog&, smark: i64, l: i64, upto: i64) {
-    for i in smark..g.shrinks.len {
-        if g.shrinks[i].early != l || g.shrinks[i].ekind != 6 {
-            continue;
-        }
-        var early = -1;
-        var ekind = 0;
-        var q = 0;
-        while q + 3 < upto {
-            if g.liveops[q + 1] == g.shrinks[i].arr && (early < 0 || (ekind >= L_HELD && g.liveops[q + 3] < L_HELD)) {
-                early = g.liveops[q + 2];
-                ekind = g.liveops[q + 3];
-            }
-            q += 4;
-        }
-        g.shrinks[i].early = early;
-        g.shrinks[i].ekind = ekind;
-    }
-}
-
-fn field_given(g: Prog&, a: hast::Ast&, inits: hast::List, j: i64) -> bool {
-    for i in 0..inits.n {
-        let fi = a.inits[hast::at(a, inits, i)];
-        var idx = i;
-        if fi.val >= 0 {
-            var q = g.lit_fidx.len - 2;
-            while q >= 0 {
-                if g.lit_fidx[q] == fi.val { idx = g.lit_fidx[q + 1]; q = -1; }
-                else { q -= 2; }
-            }
-        }
-        if idx == j { return true; }
-    }
-    return false;
-}
-
-fn struct_lit_roots(g: Prog&, a: hast::Ast&, e: i64, inits: hast::List, out: i64[>..]&) {
-    let t = g.nty[e];
-    for i in 0..inits.n {
-        let fv = a.inits[hast::at(a, inits, i)].val; if fv < 0 || g.nty[fv] < 0 { continue; }
-        let ft = g.nty[fv]; let ftk = g.types[settle(g, ft)].k;
-        if g.nborrow[fv] || (is_place(g, a, fv) && ftk != TK.Ref && ftk != TK.Opt && ((!holds_view(g, ft) && ref_field(g, t, i, fv)) || exact_ref_field(g, t, i, fv))) {
-            let fk = match a.nodes[fv].e { Ident _ => { scope_of(g, fv) }, _ => { -1 } };
-            if fk >= 0 && g.scopes[fk].is_ref && g.scopes[fk].rname >= 0 { roots_of(g, g.scopes[fk], out); } else { let ow = owner(g, a, fv); if ow.name >= 0 { out.push(ow.depth); out.push(ow.name); } }
-        }
-        if holds_view(g, settle(g, ft)) || g.nref[fv] { value_roots(g, a, fv, out); }
-    }
-    if t < 0 { return; }
-    let u = g.types[settle(g, t)]; if u.k != TK.Struct && u.k != TK.Variant { return; }
-    let first = if u.k == TK.Struct { g.structs[u.a].first } else { g.vars[g.enums[u.a].first + u.b].ffirst };
-    let n = if u.k == TK.Struct { g.structs[u.a].n } else { g.vars[g.enums[u.a].first + u.b].fn_ };
-    for j in 0..n { let f = g.flds[first + j]; if f.default >= 0 && holds_view(g, settle(g, f.ty)) && !field_given(g, a, inits, j) { value_roots(g, a, f.default, out); } }
-}
-
 fn add_omitted_default_roots(g: Prog&, a: hast::Ast&, k: i64, v: i64, inits: hast::List, depth: i64) {
-    if g.nty[v] < 0 { return; }
+    if g.nty[v] < 0 {
+        return;
+    }
     let u = g.types[settle(g, g.nty[v])];
-    if u.k != TK.Struct && u.k != TK.Variant { return; }
-    let first = if u.k == TK.Struct { g.structs[u.a].first } else { g.vars[g.enums[u.a].first + u.b].ffirst };
-    let n = if u.k == TK.Struct { g.structs[u.a].n } else { g.vars[g.enums[u.a].first + u.b].fn_ };
+    if u.k != TK.Struct && u.k != TK.Variant {
+        return;
+    }
+    let first = if u.k == TK.Struct {
+        g.structs[u.a].first
+    } else {
+        g.vars[g.enums[u.a].first + u.b].ffirst
+    };
+    let n = if u.k == TK.Struct {
+        g.structs[u.a].n
+    } else {
+        g.vars[g.enums[u.a].first + u.b].fn_
+    };
     for j in 0..n {
         let f = g.flds[first + j];
         if f.default >= 0 && holds_view(g, settle(g, f.ty)) && !field_given(g, a, inits, j) {
@@ -557,90 +128,277 @@ fn add_omitted_default_roots(g: Prog&, a: hast::Ast&, k: i64, v: i64, inits: has
 }
 
 fn with_cap_bit(g: Prog&, a: hast::Ast&, src: const u8[:], inl: bool, h: hast::QName) -> u64 {
-    if inl { let c = find_cap(g, a, src, q_leaf(h)); return if c >= 2 && c < 64 { (1 as u64) << c } else { 0 }; }
-    var m: u64 = 0; for i in 0..g.hans.len { if same_name(a, src, g.hans[i].name, q_leaf(h)) && g.hans[i].cap >= 2 && g.hans[i].cap < 64 { m = m | ((1 as u64) << g.hans[i].cap); } } return m;
+    if inl {
+        let c = find_cap(g, a, src, q_leaf(h));
+        return if c >= 2 && c < 64 {
+            (1 as u64) << c
+        } else {
+            0
+        };
+    }
+    var m: u64 = 0;
+    for i in 0..g.hans.len {
+        if same_name(a, src, g.hans[i].name, q_leaf(h)) && g.hans[i].cap >= 2 && g.hans[i].cap < 64 {
+            m = m | ((1 as u64) << g.hans[i].cap);
+        }
+    }
+    return m;
 }
+
 fn lhs_holds_view(g: Prog&, a: hast::Ast&, src: const u8[:], l: i64, base_ty: i64) -> bool {
-    if l < 0 { return false; }
-    if g.nty[l] >= 0 { let lt = settle(g, g.nty[l]); return g.types[lt].k == TK.Ref || holds_view(g, lt); }
+    if l < 0 {
+        return false;
+    }
+    if g.nty[l] >= 0 {
+        let lt = settle(g, g.nty[l]);
+        return g.types[lt].k == TK.Ref || holds_view(g, lt);
+    }
     match a.nodes[l].e {
-        Dot d => { match a.nodes[d.obj].e { Ident _ => {}, _ => { return lhs_holds_view(g, a, src, d.obj, base_ty); } } let ft = cap_sfield_ty(g, a, src, base_ty, -1, d.name, 0); return ft < 0 || g.types[settle(g, ft)].k == TK.Ref || holds_view(g, settle(g, ft)); },
-        _ => { return true; },
+        Dot d => {
+            match a.nodes[d.obj].e {
+                Ident _ => {},
+                _ => {
+                    return lhs_holds_view(g, a, src, d.obj, base_ty);
+                }
+            }
+            let ft = cap_sfield_ty(g, a, src, base_ty, -1, d.name, 0);
+            return ft < 0 || g.types[settle(g, ft)].k == TK.Ref || holds_view(g, settle(g, ft));
+        },
+        _ => {
+            return true;
+        },
     }
 }
+
 fn expr_perform_breaks_src(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, body: i64, out: i64[>..]&, depth: i64, top: bool = true, sk: u64 = 0) {
-    if e < 0 || depth > 10 { return; }
+    if e < 0 || depth > 10 {
+        return;
+    }
     match a.nodes[e].e {
-        Break br => { if br.val >= 0 { expr_perform_roots_src(g, a, src, br.val, body, out, depth + 1, sk); } },
-        Block b => { if b.keyword && !top { return; } for i in 0..b.stmts.n { expr_perform_breaks_src(g, a, src, hast::at(a, b.stmts, i), body, out, depth + 1, false, sk); } if b.tail >= 0 { expr_perform_breaks_src(g, a, src, b.tail, body, out, depth + 1, false, sk); } },
-        If ix => { expr_perform_breaks_src(g, a, src, ix.then_b, body, out, depth + 1, false, sk); expr_perform_breaks_src(g, a, src, ix.else_b, body, out, depth + 1, false, sk); },
-        Match mm => { for j in 0..mm.arms.n { expr_perform_breaks_src(g, a, src, a.arms[hast::at(a, mm.arms, j)].body, body, out, depth + 1, false, sk); } },
-        With w => { expr_perform_breaks_src(g, a, src, w.body, body, out, depth + 1, false, sk | with_cap_bit(g, a, src, w.inline, w.handler)); },
-        Guard gd => { expr_perform_breaks_src(g, a, src, gd.else_b, body, out, depth + 1, false, sk); }, _ => {},
+        Break br => {
+            if br.val >= 0 {
+                expr_perform_roots_src(g, a, src, br.val, body, out, depth + 1, sk);
+            }
+        },
+        Block b => {
+            if b.keyword && !top {
+                return;
+            }
+            for i in 0..b.stmts.n {
+                expr_perform_breaks_src(g, a, src, hast::at(a, b.stmts, i), body, out, depth + 1, false, sk);
+            }
+            if b.tail >= 0 {
+                expr_perform_breaks_src(g, a, src, b.tail, body, out, depth + 1, false, sk);
+            }
+        },
+        If ix => {
+            expr_perform_breaks_src(g, a, src, ix.then_b, body, out, depth + 1, false, sk);
+            expr_perform_breaks_src(g, a, src, ix.else_b, body, out, depth + 1, false, sk);
+        },
+        Match mm => {
+            for j in 0..mm.arms.n {
+                expr_perform_breaks_src(g, a, src, a.arms[hast::at(a, mm.arms, j)].body, body, out, depth + 1, false, sk);
+            }
+        },
+        With w => {
+            expr_perform_breaks_src(g, a, src, w.body, body, out, depth + 1, false, sk | with_cap_bit(g, a, src, w.inline, w.handler));
+        },
+        Guard gd => {
+            expr_perform_breaks_src(g, a, src, gd.else_b, body, out, depth + 1, false, sk);
+        },
+        _ => {},
     }
 }
+
 fn expr_perform_rets_src(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, body: i64, out: i64[>..]&, depth: i64, sk: u64 = 0) {
-    if e < 0 || depth > 10 { return; }
+    if e < 0 || depth > 10 {
+        return;
+    }
     match a.nodes[e].e {
-        Return r => { for j in 0..r.vals.n { expr_perform_roots_src(g, a, src, hast::at(a, r.vals, j), body, out, depth + 1, sk); } },
-        Block b => { for i in 0..b.stmts.n { expr_perform_rets_src(g, a, src, hast::at(a, b.stmts, i), body, out, depth + 1, sk); } if b.tail >= 0 { expr_perform_rets_src(g, a, src, b.tail, body, out, depth + 1, sk); } },
-        If ix => { expr_perform_rets_src(g, a, src, ix.then_b, body, out, depth + 1, sk); expr_perform_rets_src(g, a, src, ix.else_b, body, out, depth + 1, sk); },
-        Match mm => { for j in 0..mm.arms.n { expr_perform_rets_src(g, a, src, a.arms[hast::at(a, mm.arms, j)].body, body, out, depth + 1, sk); } },
-        Loop lp => { expr_perform_rets_src(g, a, src, lp.body, body, out, depth + 1, sk); }, While wh => { expr_perform_rets_src(g, a, src, wh.body, body, out, depth + 1, sk); }, For fr => { expr_perform_rets_src(g, a, src, fr.body, body, out, depth + 1, sk); },
-        With w => { expr_perform_rets_src(g, a, src, w.body, body, out, depth + 1, sk | with_cap_bit(g, a, src, w.inline, w.handler)); },
-        Guard gd => { expr_perform_rets_src(g, a, src, gd.else_b, body, out, depth + 1, sk); }, _ => {},
+        Return r => {
+            for j in 0..r.vals.n {
+                expr_perform_roots_src(g, a, src, hast::at(a, r.vals, j), body, out, depth + 1, sk);
+            }
+        },
+        Block b => {
+            for i in 0..b.stmts.n {
+                expr_perform_rets_src(g, a, src, hast::at(a, b.stmts, i), body, out, depth + 1, sk);
+            }
+            if b.tail >= 0 {
+                expr_perform_rets_src(g, a, src, b.tail, body, out, depth + 1, sk);
+            }
+        },
+        If ix => {
+            expr_perform_rets_src(g, a, src, ix.then_b, body, out, depth + 1, sk);
+            expr_perform_rets_src(g, a, src, ix.else_b, body, out, depth + 1, sk);
+        },
+        Match mm => {
+            for j in 0..mm.arms.n {
+                expr_perform_rets_src(g, a, src, a.arms[hast::at(a, mm.arms, j)].body, body, out, depth + 1, sk);
+            }
+        },
+        Loop lp => {
+            expr_perform_rets_src(g, a, src, lp.body, body, out, depth + 1, sk);
+        },
+        While wh => {
+            expr_perform_rets_src(g, a, src, wh.body, body, out, depth + 1, sk);
+        },
+        For fr => {
+            expr_perform_rets_src(g, a, src, fr.body, body, out, depth + 1, sk);
+        },
+        With w => {
+            expr_perform_rets_src(g, a, src, w.body, body, out, depth + 1, sk | with_cap_bit(g, a, src, w.inline, w.handler));
+        },
+        Guard gd => {
+            expr_perform_rets_src(g, a, src, gd.else_b, body, out, depth + 1, sk);
+        },
+        _ => {},
     }
 }
+
 fn expr_perform_roots_src(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, body: i64, out: i64[>..]&, depth: i64, sk: u64 = 0) {
-    if e < 0 || depth > 10 || (g.nty[e] >= 0 && g.types[settle(g, g.nty[e])].k != TK.Ref && !holds_view(g, settle(g, g.nty[e]))) { return; }
+    if e < 0 || depth > 10 || (g.nty[e] >= 0 && g.types[settle(g, g.nty[e])].k != TK.Ref && !holds_view(g, settle(g, g.nty[e]))) {
+        return;
+    }
     match a.nodes[e].e {
         Block b => {
-            if b.tail >= 0 { expr_perform_roots_src(g, a, src, b.tail, body, out, depth + 1, sk); }
-            if body == e { expr_perform_rets_src(g, a, src, e, body, out, depth + 1, sk); }
-            if b.keyword { expr_perform_breaks_src(g, a, src, e, body, out, depth + 1, true, sk); }
+            if b.tail >= 0 {
+                expr_perform_roots_src(g, a, src, b.tail, body, out, depth + 1, sk);
+            }
+            if body == e {
+                expr_perform_rets_src(g, a, src, e, body, out, depth + 1, sk);
+            }
+            if b.keyword {
+                expr_perform_breaks_src(g, a, src, e, body, out, depth + 1, true, sk);
+            }
         },
-        Loop lp => { expr_perform_breaks_src(g, a, src, lp.body, body, out, depth + 1, false, sk); },
-        If ix => { expr_perform_roots_src(g, a, src, ix.then_b, body, out, depth + 1, sk); expr_perform_roots_src(g, a, src, ix.else_b, body, out, depth + 1, sk); },
-        Match mm => { for j in 0..mm.arms.n { expr_perform_roots_src(g, a, src, a.arms[hast::at(a, mm.arms, j)].body, body, out, depth + 1, sk); } },
-        With w => { expr_perform_roots_src(g, a, src, w.body, body, out, depth + 1, sk | with_cap_bit(g, a, src, w.inline, w.handler)); },
-        Slice s => { expr_perform_roots_src(g, a, src, s.obj, body, out, depth + 1, sk); },
-        Excl ex => { expr_perform_roots_src(g, a, src, ex.expr, body, out, depth + 1, sk); },
-        Dot d => { let dn = name_text(a, src, d.name); if dn != "len" && dn != "cap" { expr_perform_roots_src(g, a, src, d.obj, body, out, depth + 1, sk); } },
-        Index ix => { expr_perform_roots_src(g, a, src, ix.obj, body, out, depth + 1, sk); },
+        Loop lp => {
+            expr_perform_breaks_src(g, a, src, lp.body, body, out, depth + 1, false, sk);
+        },
+        If ix => {
+            expr_perform_roots_src(g, a, src, ix.then_b, body, out, depth + 1, sk);
+            expr_perform_roots_src(g, a, src, ix.else_b, body, out, depth + 1, sk);
+        },
+        Match mm => {
+            for j in 0..mm.arms.n {
+                expr_perform_roots_src(g, a, src, a.arms[hast::at(a, mm.arms, j)].body, body, out, depth + 1, sk);
+            }
+        },
+        With w => {
+            expr_perform_roots_src(g, a, src, w.body, body, out, depth + 1, sk | with_cap_bit(g, a, src, w.inline, w.handler));
+        },
+        Slice s => {
+            expr_perform_roots_src(g, a, src, s.obj, body, out, depth + 1, sk);
+        },
+        Excl ex => {
+            expr_perform_roots_src(g, a, src, ex.expr, body, out, depth + 1, sk);
+        },
+        Dot d => {
+            let dn = name_text(a, src, d.name);
+            if dn != "len" && dn != "cap" {
+                expr_perform_roots_src(g, a, src, d.obj, body, out, depth + 1, sk);
+            }
+        },
+        Index ix => {
+            expr_perform_roots_src(g, a, src, ix.obj, body, out, depth + 1, sk);
+        },
         StructLit sl => {
             var si = -1;
-            if g.nty[e] >= 0 && g.types[settle(g, g.nty[e])].k == TK.Struct { si = g.types[settle(g, g.nty[e])].a; }
-            else if sl.ty >= 0 { match a.types[sl.ty].t { Named nt => { if nt.name.parts == 1 { si = find_struct(g, a, src, nt.name.tok); } }, _ => {} } }
+            if g.nty[e] >= 0 && g.types[settle(g, g.nty[e])].k == TK.Struct {
+                si = g.types[settle(g, g.nty[e])].a;
+            } else if sl.ty >= 0 {
+                match a.types[sl.ty].t {
+                    Named nt => {
+                        if nt.name.parts == 1 {
+                            si = find_struct(g, a, src, nt.name.tok);
+                        }
+                    },
+                    _ => {}
+                }
+            }
             for j in 0..sl.inits.n {
                 let fi0 = a.inits[hast::at(a, sl.inits, j)];
                 let ft = cap_sfield_ty(g, a, src, g.nty[e], sl.ty, fi0.name, j);
-                if ft < 0 || g.types[settle(g, ft)].k == TK.Ref || holds_view(g, settle(g, ft)) { expr_perform_roots_src(g, a, src, fi0.val, body, out, depth + 1, sk); }
+                if ft < 0 || g.types[settle(g, ft)].k == TK.Ref || holds_view(g, settle(g, ft)) {
+                    expr_perform_roots_src(g, a, src, fi0.val, body, out, depth + 1, sk);
+                }
             }
             if si >= 0 {
                 let st = g.structs[si];
                 for j in 0..st.n {
                     let f = g.flds[st.first + j];
-                    if f.default < 0 || !holds_view(g, settle(g, f.ty)) { continue; }
+                    if f.default < 0 || !holds_view(g, settle(g, f.ty)) {
+                        continue;
+                    }
                     var given = false;
-                    for i in 0..sl.inits.n { let fi = a.inits[hast::at(a, sl.inits, i)]; if (fi.name < 0 && i == j) || (fi.name >= 0 && same_name(a, src, fi.name, f.name)) { given = true; } }
-                    if !given { expr_perform_roots_src(g, a, src, f.default, -1, out, depth + 1, sk); }
+                    for i in 0..sl.inits.n {
+                        let fi = a.inits[hast::at(a, sl.inits, i)];
+                        if (fi.name < 0 && i == j) || (fi.name >= 0 && same_name(a, src, fi.name, f.name)) {
+                            given = true;
+                        }
+                    }
+                    if !given {
+                        expr_perform_roots_src(g, a, src, f.default, -1, out, depth + 1, sk);
+                    }
                 }
             }
         },
-        ArrayLit al => { for j in 0..al.elems.n { expr_perform_roots_src(g, a, src, hast::at(a, al.elems, j), body, out, depth + 1, sk); } expr_perform_roots_src(g, a, src, al.fill, body, out, depth + 1, sk); },
+        ArrayLit al => {
+            for j in 0..al.elems.n {
+                expr_perform_roots_src(g, a, src, hast::at(a, al.elems, j), body, out, depth + 1, sk);
+            }
+            expr_perform_roots_src(g, a, src, al.fill, body, out, depth + 1, sk);
+        },
         Ident id => {
             if body >= 0 && id.name.parts == 1 {
-                let pos = a.nodes[e].pos; var def_nd = -1; var def_init = -1;
+                let pos = a.nodes[e].pos;
+                var def_nd = -1;
+                var def_init = -1;
                 for nd in 0..a.nodes.len {
                     if in_scope_vd(a, body, nd, pos) {
-                        match a.nodes[nd].e { VarDecl vd => { for ni in 0..vd.names.n { if same_name(a, src, hast::at(a, vd.names, ni), id.name.tok) && (def_nd < 0 || a.nodes[nd].pos > a.nodes[def_nd].pos) { def_nd = nd; def_init = if ni < vd.inits.n { hast::at(a, vd.inits, ni) } else if vd.inits.n == 1 { hast::at(a, vd.inits, 0) } else { -1 }; } } }, _ => {} }
+                        match a.nodes[nd].e {
+                            VarDecl vd => {
+                                for ni in 0..vd.names.n {
+                                    if same_name(a, src, hast::at(a, vd.names, ni), id.name.tok) && (def_nd < 0 || a.nodes[nd].pos > a.nodes[def_nd].pos) {
+                                        def_nd = nd;
+                                        def_init = if ni < vd.inits.n {
+                                            hast::at(a, vd.inits, ni)
+                                        } else if vd.inits.n == 1 {
+                                            hast::at(a, vd.inits, 0)
+                                        } else {
+                                            -1
+                                        };
+                                    }
+                                }
+                            },
+                            _ => {}
+                        }
                     }
                 }
                 if def_nd >= 0 {
-                    if def_init >= 0 { expr_perform_roots_src(g, a, src, def_init, body, out, depth + 1, sk); }
+                    if def_init >= 0 {
+                        expr_perform_roots_src(g, a, src, def_init, body, out, depth + 1, sk);
+                    }
                     for nd in 0..a.nodes.len {
                         if assign_targets(a, src, body, def_nd, pos, nd, id.name.tok) {
-                            match a.nodes[nd].e { Assign ag => { if ag.lhs.n == 1 && ag.rhs.n == 1 { let lp = place_root(a, hast::at(a, ag.lhs, 0)); if lp >= 0 { match a.nodes[lp].e { Ident lid => { if same_name(a, src, lid.name.tok, id.name.tok) { expr_perform_roots_src(g, a, src, hast::at(a, ag.rhs, 0), body, out, depth + 1, sk); } }, _ => {} } } } }, _ => {} }
+                            match a.nodes[nd].e {
+                                Assign ag => {
+                                    if ag.lhs.n == 1 && ag.rhs.n == 1 {
+                                        let lp = place_root(a, hast::at(a, ag.lhs, 0));
+                                        if lp >= 0 {
+                                            match a.nodes[lp].e {
+                                                Ident lid => {
+                                                    if same_name(a, src, lid.name.tok, id.name.tok) {
+                                                        expr_perform_roots_src(g, a, src, hast::at(a, ag.rhs, 0), body, out, depth + 1, sk);
+                                                    }
+                                                },
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                },
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -652,12 +410,30 @@ fn expr_perform_roots_src(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, bod
                     if q.name.parts == 2 {
                         let cap = find_cap(g, a, src, q.name.tok);
                         if cap >= 2 && (cap >= 64 || ((sk >> cap) & 1) == 0) {
-                            let ic = inst_of_cap(g, cap); let m = find_member(g, a, src, cap, q.name.tok + 2);
+                            let ic = inst_of_cap(g, cap);
+                            let m = find_member(g, a, src, cap, q.name.tok + 2);
                             if ic >= 0 && m >= 0 {
-                                let inst = g.types[ic].a; let mi = g.insts[inst].mfirst + (m - g.caps[cap].first);
+                                let inst = g.types[ic].a;
+                                let mi = g.insts[inst].mfirst + (m - g.caps[cap].first);
                                 if mi >= 0 && mi < g.mems.len {
-                                    if g.mems[mi].sret >= 0 { let pr = state_root(g, a, inst, g.mems[mi].sret); if pr.name >= 0 { out.push(pr.depth); out.push(pr.name); } }
-                                    if g.mems[mi].sinm != 0 { for p in 0..64 { if ((g.mems[mi].sinm >> p) & 1) != 0 { let pr = state_root(g, a, inst, p); if pr.name >= 0 { out.push(pr.depth); out.push(pr.name); } } } }
+                                    if g.mems[mi].sret >= 0 {
+                                        let pr = state_root(g, a, inst, g.mems[mi].sret);
+                                        if pr.name >= 0 {
+                                            out.push(pr.depth);
+                                            out.push(pr.name);
+                                        }
+                                    }
+                                    if g.mems[mi].sinm != 0 {
+                                        for p in 0..64 {
+                                            if ((g.mems[mi].sinm >> p) & 1) != 0 {
+                                                let pr = state_root(g, a, inst, p);
+                                                if pr.name >= 0 {
+                                                    out.push(pr.depth);
+                                                    out.push(pr.name);
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -666,7 +442,11 @@ fn expr_perform_roots_src(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, bod
                             let fr = g.fns[g.naux[e]].ret;
                             if fr < 0 || g.types[settle(g, fr)].k == TK.Ref || holds_view(g, settle(g, fr)) {
                                 let bits = ret_from(g, a, src, g.naux[e]);
-                                for j in 0..c.args.n { if bits == RF_ALL || (j < 62 && ((bits >> j) & 1) != 0) { expr_perform_roots_src(g, a, src, hast::at(a, c.args, j), body, out, depth + 1, sk); } }
+                                for j in 0..c.args.n {
+                                    if bits == RF_ALL || (j < 62 && ((bits >> j) & 1) != 0) {
+                                        expr_perform_roots_src(g, a, src, hast::at(a, c.args, j), body, out, depth + 1, sk);
+                                    }
+                                }
                                 let bd = fn_decl_of(a, g.fns[g.naux[e]].decl).body;
                                 expr_perform_roots_src(g, a, src, bd, bd, out, depth + 1, sk);
                             }
@@ -674,9 +454,15 @@ fn expr_perform_roots_src(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, bod
                             for u in 0..g.fns.len {
                                 if g.fns[u].outer < 0 && g.fns[u].tmpl < 0 && g.fns[u].decl >= 0 && g.fns[u].name >= 0 && same_name(a, src, g.fns[u].name, q.name.tok) {
                                     let fr = g.fns[u].ret;
-                                    if fr >= 0 && g.types[settle(g, fr)].k != TK.Ref && !holds_view(g, settle(g, fr)) { continue; }
+                                    if fr >= 0 && g.types[settle(g, fr)].k != TK.Ref && !holds_view(g, settle(g, fr)) {
+                                        continue;
+                                    }
                                     let bits = ret_from(g, a, src, u);
-                                    for j in 0..c.args.n { if bits == RF_ALL || (j < 62 && ((bits >> j) & 1) != 0) { expr_perform_roots_src(g, a, src, hast::at(a, c.args, j), body, out, depth + 1, sk); } }
+                                    for j in 0..c.args.n {
+                                        if bits == RF_ALL || (j < 62 && ((bits >> j) & 1) != 0) {
+                                            expr_perform_roots_src(g, a, src, hast::at(a, c.args, j), body, out, depth + 1, sk);
+                                        }
+                                    }
                                     let bd = fn_decl_of(a, g.fns[u].decl).body;
                                     expr_perform_roots_src(g, a, src, bd, bd, out, depth + 1, sk);
                                 }
@@ -690,52 +476,127 @@ fn expr_perform_roots_src(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, bod
         _ => {},
     }
 }
+
 fn add_call_perform_roots(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64, v: i64) {
-    if k < 0 || v < 0 { return; }
-    var rs: i64[>..] = []; expr_perform_roots_src(g, a, src, v, -1, rs, 0);
-    var i = 0; while i < rs.len { add_root(g, k, Root { depth: rs[i], name: rs[i + 1] }); i += 2; }
-}
-fn add_call_perform_roots_lhs(g: Prog&, a: hast::Ast&, src: const u8[:], l: i64, v: i64, body: i64 = -1) {
-    if l < 0 || v < 0 || g.nty[l] < 0 || !holds_view(g, settle(g, g.nty[l])) { return; }
-    let pr = place_root(a, l); if pr < 0 { return; }
-    let k = scope_of(g, pr); if k < 0 { return; }
-    var rs: i64[>..] = []; expr_perform_roots_src(g, a, src, v, body, rs, 0);
+    if k < 0 || v < 0 {
+        return;
+    }
+    var rs: i64[>..] = [];
+    expr_perform_roots_src(g, a, src, v, -1, rs, 0);
     var i = 0;
     while i < rs.len {
-        let r0 = Root { depth: rs[i], name: rs[i + 1] };
-        if !g.scopes[k].is_ref { add_root(g, k, r0); } else { add_root(g, param_holder(g, a, l), r0); store_candidates(g, g.scopes[k], r0); }
+        add_root(g, k, Root { depth: rs[i], name: rs[i + 1] });
         i += 2;
     }
 }
-fn root_container_perform(g: Prog&, a: hast::Ast&, src: const u8[:], recv: i64, x: i64) {
-    var rs: i64[>..] = []; expr_perform_roots_src(g, a, src, x, -1, rs, 0);
-    var i = 0; while i < rs.len { root_container_at(g, a, recv, Root { depth: rs[i], name: rs[i + 1] }); i += 2; }
+
+fn add_call_perform_roots_lhs(g: Prog&, a: hast::Ast&, src: const u8[:], l: i64, v: i64, body: i64 = -1) {
+    if l < 0 || v < 0 || g.nty[l] < 0 || !holds_view(g, settle(g, g.nty[l])) {
+        return;
+    }
+    let pr = place_root(a, l);
+    if pr < 0 {
+        return;
+    }
+    let k = scope_of(g, pr);
+    if k < 0 {
+        return;
+    }
+    var rs: i64[>..] = [];
+    expr_perform_roots_src(g, a, src, v, body, rs, 0);
+    var i = 0;
+    while i < rs.len {
+        let r0 = Root { depth: rs[i], name: rs[i + 1] };
+        if !g.scopes[k].is_ref {
+            add_root(g, k, r0);
+        } else {
+            add_root(g, param_holder(g, a, l), r0);
+            store_candidates(g, g.scopes[k], r0);
+        }
+        i += 2;
+    }
 }
+
+fn root_container_perform(g: Prog&, a: hast::Ast&, src: const u8[:], recv: i64, x: i64) {
+    var rs: i64[>..] = [];
+    expr_perform_roots_src(g, a, src, x, -1, rs, 0);
+    var i = 0;
+    while i < rs.len {
+        root_container_at(g, a, recv, Root { depth: rs[i], name: rs[i + 1] });
+        i += 2;
+    }
+}
+
 fn apply_call_perform_stores(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, recv: i64, args: hast::List) {
-    if f < 0 || f >= g.fns.len || g.fns[f].decl < 0 { return; }
-    let fi = g.fns[f]; let bd = fn_decl_of(a, fi.decl).body; if bd < 0 { return; }
-    let lo = a.nodes[bd].pos; let hi = a.nodes[bd].end;
+    if f < 0 || f >= g.fns.len || g.fns[f].decl < 0 {
+        return;
+    }
+    let fi = g.fns[f];
+    let bd = fn_decl_of(a, fi.decl).body;
+    if bd < 0 {
+        return;
+    }
+    let lo = a.nodes[bd].pos;
+    let hi = a.nodes[bd].end;
     for i in 0..fi.n {
-        let pt = g.pinfo[fi.first + i].ty; if pt < 0 { continue; }
+        let pt = g.pinfo[fi.first + i].ty;
+        if pt < 0 {
+            continue;
+        }
         let u = g.types[settle(g, pt)];
-        if u.k != TK.Ref || u.b == 1 || u.b == 4 || !holds_view(g, settle(g, u.a)) { continue; }
-        let ax = arg_at(a, recv, args, i); if ax < 0 { continue; }
+        if u.k != TK.Ref || u.b == 1 || u.b == 4 || !holds_view(g, settle(g, u.a)) {
+            continue;
+        }
+        let ax = arg_at(a, recv, args, i);
+        if ax < 0 {
+            continue;
+        }
         let pn = g.pinfo[fi.first + i].name;
         for nd in 0..a.nodes.len {
-            if a.nodes[nd].pos < lo || a.nodes[nd].end > hi { continue; }
-            match a.nodes[nd].e { Assign ag => { if ag.lhs.n == 1 && ag.rhs.n == 1 { let lh = hast::at(a, ag.lhs, 0); let lp = place_root(a, lh); if lp >= 0 && lhs_holds_view(g, a, src, lh, u.a) { match a.nodes[lp].e { Ident lid => { if same_name(a, src, lid.name.tok, pn) { add_call_perform_roots_lhs(g, a, src, ax, hast::at(a, ag.rhs, 0), bd); } }, _ => {} } } } }, _ => {} }
+            if a.nodes[nd].pos < lo || a.nodes[nd].end > hi {
+                continue;
+            }
+            match a.nodes[nd].e {
+                Assign ag => {
+                    if ag.lhs.n == 1 && ag.rhs.n == 1 {
+                        let lh = hast::at(a, ag.lhs, 0);
+                        let lp = place_root(a, lh);
+                        if lp >= 0 && lhs_holds_view(g, a, src, lh, u.a) {
+                            match a.nodes[lp].e {
+                                Ident lid => {
+                                    if same_name(a, src, lid.name.tok, pn) {
+                                        add_call_perform_roots_lhs(g, a, src, ax, hast::at(a, ag.rhs, 0), bd);
+                                    }
+                                },
+                                _ => {}
+                            }
+                        }
+                    }
+                },
+                _ => {}
+            }
         }
     }
 }
 
 fn live_perform_src(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64, pt: i64) {
-    if failed(g) || x < 0 || pt < 0 || g.nty[x] < 0 { return; }
+    if failed(g) || x < 0 || pt < 0 || g.nty[x] < 0 {
+        return;
+    }
     let px = strip_excl(a, x);
-    if is_place(g, a, px) || !holds_view(g, settle(g, g.nty[px])) { return; }
+    if is_place(g, a, px) || !holds_view(g, settle(g, g.nty[px])) {
+        return;
+    }
     var rs: i64[>..] = [];
     expr_perform_roots_src(g, a, src, px, -1, rs, 0);
     var i = 0;
-    while i < rs.len { let r0 = Root { depth: rs[i], name: rs[i + 1] }; if r0.name >= 0 { push_live(g, r0, x, 0); } i += 2; }
+    while i < rs.len {
+        let r0 = Root { depth: rs[i], name: rs[i + 1] };
+        if r0.name >= 0 {
+            push_live(g, r0, x, 0);
+        }
+        i += 2;
+    }
 }
 
 fn root_container_views(g: Prog&, a: hast::Ast&, recv: i64, x: i64, el: i64) {
@@ -743,6 +604,10 @@ fn root_container_views(g: Prog&, a: hast::Ast&, recv: i64, x: i64, el: i64) {
     if el >= 0 && holds_view(g, settle(g, el)) {
         var rs: i64[>..] = [];
         value_roots(g, a, x, rs);
-        var i = 0; while i < rs.len { root_container_at(g, a, recv, Root { depth: rs[i], name: rs[i + 1] }); i += 2; }
+        var i = 0;
+        while i < rs.len {
+            root_container_at(g, a, recv, Root { depth: rs[i], name: rs[i + 1] });
+            i += 2;
+        }
     }
 }

@@ -14,6 +14,7 @@ import .roots;
 import .expr;
 import .places;
 import .ownlocal;
+import .ownstore_paths;
 
 // Top function t's stores into what the parameters in dmask refer to
 // may store the references the parameters in omask are themselves.
@@ -100,8 +101,12 @@ fn own_mask(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, v: i64, slot_ref:
         },
         ArrayLit x => {
             var m: u64 = 0;
-            if x.fill >= 0 { m = own_mask(g, a, src, t, x.fill, slot_ref); }
-            for i in 0..x.elems.n { m = m | own_mask(g, a, src, t, hast::at(a, x.elems, i), slot_ref); }
+            if x.fill >= 0 {
+                m = own_mask(g, a, src, t, x.fill, slot_ref);
+            }
+            for i in 0..x.elems.n {
+                m = m | own_mask(g, a, src, t, hast::at(a, x.elems, i), slot_ref);
+            }
             return m;
         },
         _ => {},
@@ -109,148 +114,283 @@ fn own_mask(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, v: i64, slot_ref:
     return 0;
 }
 
-// Type of receiver path e inside top function t (checked fn fi), or -1.
-fn recv_path_ty(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, fi: FnInfo, e: i64, depth: i64) -> i64 {
-    if e < 0 || depth > 8 { return -1; }
-    match a.nodes[e].e {
-        Excl x => { return recv_path_ty(g, a, src, t, fi, x.expr, depth + 1); },
-        Unary u => { return if u.op == htok::Kind.BitAnd { recv_path_ty(g, a, src, t, fi, u.expr, depth + 1) } else { -1 }; },
-        Ident q => {
-            if q.name.parts != 1 || q.name.global { return -1; }
-            for i in 0..fi.n { if same_name(a, src, g.pinfo[fi.first + i].name, q.name.tok) { return g.pinfo[fi.first + i].ty; } }
-            var best_ty = -1; var best_pos = -1;
-            for j in g.toff[t]..g.toff[t + 1] {
-                let nd = g.tnodes[j];
-                if a.nodes[nd].pos >= a.nodes[e].pos || a.nodes[e].pos >= decl_scope_end(g, a, t, nd) { continue; }
-                match a.nodes[nd].e {
-                    VarDecl v => { if v.names.n == 1 && v.inits.n == 1 && same_name(a, src, hast::at(a, v.names, 0), q.name.tok) && a.nodes[nd].pos > best_pos { let rt = recv_path_ty(g, a, src, t, fi, hast::at(a, v.inits, 0), depth + 1); if rt >= 0 { best_ty = rt; best_pos = a.nodes[nd].pos; } } },
-                    Assign asg => { if asg.lhs.n == 1 && asg.rhs.n == 1 && a.nodes[nd].pos > best_pos { match a.nodes[hast::at(a, asg.lhs, 0)].e { Ident lq => { if lq.name.parts == 1 && !lq.name.global && same_name(a, src, lq.name.tok, q.name.tok) { let rt = recv_path_ty(g, a, src, t, fi, hast::at(a, asg.rhs, 0), depth + 1); if rt >= 0 { best_ty = rt; best_pos = a.nodes[nd].pos; } } }, _ => {} } } },
-                    _ => {},
+// Array-element nesting depth to a reference/optional leaf (0 = immediate elem is Ref/Opt), or -1.
+fn ast_arr_elem_depth(a: hast::Ast&, src: const u8[:], ty: i64, depth: i64) -> i64 {
+    if ty < 0 || depth > 8 {
+        return -1;
+    }
+    match a.types[ty].t {
+        Ref r => {
+            return ast_arr_elem_depth(a, src, r.sub, depth + 1);
+        },
+        Opt o => {
+            return ast_arr_elem_depth(a, src, o.sub, depth + 1);
+        },
+        Named n => {
+            let tn = leaf(n.name);
+            for dl in 0..a.decls.len {
+                match a.decls[dl].d {
+                    Alias al => {
+                        if same_name(a, src, leaf(al.name), tn) {
+                            return ast_arr_elem_depth(a, src, al.ty, depth + 1);
+                        }
+                    },
+                    _ => {}
                 }
             }
-            return best_ty;
-        },
-        Dot d => {
-            var bt = recv_path_ty(g, a, src, t, fi, d.obj, depth + 1); if bt < 0 { return -1; }
-            bt = settle(g, bt); if g.types[bt].k == TK.Ref || g.types[bt].k == TK.Opt { bt = settle(g, g.types[bt].a); }
-            if g.types[bt].k != TK.Struct { return -1; }
-            let si = g.structs[g.types[bt].a];
-            for i in 0..si.n { if same_name(a, src, g.flds[si.first + i].name, d.name) { return g.flds[si.first + i].ty; } }
             return -1;
         },
-        Index x => {
-            var bt = recv_path_ty(g, a, src, t, fi, x.obj, depth + 1); if bt < 0 { return -1; }
-            bt = settle(g, bt); if g.types[bt].k == TK.Ref || g.types[bt].k == TK.Opt { bt = settle(g, g.types[bt].a); }
-            let u = g.types[bt];
-            return if u.k == TK.Arr || u.k == TK.Array || u.k == TK.Slice { u.a } else { -1 };
+        Array x => {
+            return ast_leaf_depth(a, src, x.elem, 0);
         },
-        If f => { let rt = recv_path_ty(g, a, src, t, fi, f.then_b, depth + 1); return if rt >= 0 { rt } else { recv_path_ty(g, a, src, t, fi, f.else_b, depth + 1) }; },
-        Match m => { for i in 0..m.arms.n { let rt = recv_path_ty(g, a, src, t, fi, a.arms[hast::at(a, m.arms, i)].body, depth + 1); if rt >= 0 { return rt; } } return -1; },
-        Block b => { return if b.tail >= 0 { recv_path_ty(g, a, src, t, fi, b.tail, depth + 1) } else { -1 }; },
-        _ => { return -1; },
+        _ => {
+            return -1;
+        },
     }
 }
 
-// Array-element nesting depth to a reference/optional leaf (0 = immediate elem is Ref/Opt), or -1.
-fn ast_arr_elem_depth(a: hast::Ast&, src: const u8[:], ty: i64, depth: i64) -> i64 {
-    if ty < 0 || depth > 8 { return -1; }
-    match a.types[ty].t {
-        Ref r => { return ast_arr_elem_depth(a, src, r.sub, depth + 1); },
-        Opt o => { return ast_arr_elem_depth(a, src, o.sub, depth + 1); },
-        Named n => {
-            let tn = leaf(n.name);
-            for dl in 0..a.decls.len { match a.decls[dl].d { Alias al => { if same_name(a, src, leaf(al.name), tn) { return ast_arr_elem_depth(a, src, al.ty, depth + 1); } }, _ => {} } }
-            return -1;
-        },
-        Array x => { return ast_leaf_depth(a, src, x.elem, 0); },
-        _ => { return -1; },
-    }
-}
 fn ast_leaf_depth(a: hast::Ast&, src: const u8[:], ty: i64, d: i64) -> i64 {
-    if ty < 0 || d > 8 { return -1; }
+    if ty < 0 || d > 8 {
+        return -1;
+    }
     match a.types[ty].t {
-        Ref _ => { return d; }, Opt _ => { return d; },
+        Ref _ => {
+            return d;
+        },
+        Opt _ => {
+            return d;
+        },
         Named n => {
             let tn = leaf(n.name);
-            for dl in 0..a.decls.len { match a.decls[dl].d { Alias al => { if same_name(a, src, leaf(al.name), tn) { return ast_leaf_depth(a, src, al.ty, d); } }, _ => {} } }
+            for dl in 0..a.decls.len {
+                match a.decls[dl].d {
+                    Alias al => {
+                        if same_name(a, src, leaf(al.name), tn) {
+                            return ast_leaf_depth(a, src, al.ty, d);
+                        }
+                    },
+                    _ => {}
+                }
+            }
             return -1;
         },
-        Array x => { return ast_leaf_depth(a, src, x.elem, d + 1); },
-        _ => { return -1; },
+        Array x => {
+            return ast_leaf_depth(a, src, x.elem, d + 1);
+        },
+        _ => {
+            return -1;
+        },
     }
 }
 
 fn ast_unwrap_ty(a: hast::Ast&, src: const u8[:], ty: i64) -> i64 {
-    var bt = ty; var lim = 0;
+    var bt = ty;
+    var lim = 0;
     while lim < 12 && bt >= 0 {
         match a.types[bt].t {
-            Ref r => { bt = r.sub; lim++; },
-            Opt o => { bt = o.sub; lim++; },
-            Named n => {
-                let tn = leaf(n.name); var next = -1;
-                for dl in 0..a.decls.len { match a.decls[dl].d { Alias al => { if same_name(a, src, leaf(al.name), tn) { next = al.ty; } }, _ => {} } }
-                if next >= 0 { bt = next; lim++; } else { lim = 12; }
+            Ref r => {
+                bt = r.sub;
+                lim++;
             },
-            _ => { lim = 12; },
+            Opt o => {
+                bt = o.sub;
+                lim++;
+            },
+            Named n => {
+                let tn = leaf(n.name);
+                var next = -1;
+                for dl in 0..a.decls.len {
+                    match a.decls[dl].d {
+                        Alias al => {
+                            if same_name(a, src, leaf(al.name), tn) {
+                                next = al.ty;
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+                if next >= 0 {
+                    bt = next;
+                    lim++;
+                } else {
+                    lim = 12;
+                }
+            },
+            _ => {
+                lim = 12;
+            },
         }
     }
     return bt;
 }
 
 fn ast_recv_ty(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, fd: hast::FnDecl, e: i64, depth: i64) -> i64 {
-    if e < 0 || depth > 8 { return -1; }
+    if e < 0 || depth > 8 {
+        return -1;
+    }
     match a.nodes[e].e {
-        Excl x => { return ast_recv_ty(g, a, src, t, fd, x.expr, depth + 1); },
-        Unary u => { return if u.op == htok::Kind.BitAnd { ast_recv_ty(g, a, src, t, fd, u.expr, depth + 1) } else { -1 }; },
+        Excl x => {
+            return ast_recv_ty(g, a, src, t, fd, x.expr, depth + 1);
+        },
+        Unary u => {
+            return if u.op == htok::Kind.BitAnd {
+                ast_recv_ty(g, a, src, t, fd, u.expr, depth + 1)
+            } else {
+                -1
+            };
+        },
         Ident q => {
-            if q.name.parts != 1 || q.name.global { return -1; }
-            for i in 0..fd.params.n { let p = a.params[hast::at(a, fd.params, i)]; if same_name(a, src, p.name, q.name.tok) { return p.ty; } }
-            var best_ty = -1; var best_pos = -1;
+            if q.name.parts != 1 || q.name.global {
+                return -1;
+            }
+            for i in 0..fd.params.n {
+                let p = a.params[hast::at(a, fd.params, i)];
+                if same_name(a, src, p.name, q.name.tok) {
+                    return p.ty;
+                }
+            }
+            var best_ty = -1;
+            var best_pos = -1;
             for j in g.toff[t]..g.toff[t + 1] {
                 let nd = g.tnodes[j];
-                if a.nodes[nd].pos >= a.nodes[e].pos || a.nodes[e].pos >= decl_scope_end(g, a, t, nd) { continue; }
+                if a.nodes[nd].pos >= a.nodes[e].pos || a.nodes[e].pos >= decl_scope_end(g, a, t, nd) {
+                    continue;
+                }
                 match a.nodes[nd].e {
-                    VarDecl v => { if v.names.n == 1 && same_name(a, src, hast::at(a, v.names, 0), q.name.tok) && a.nodes[nd].pos > best_pos { if v.ty >= 0 { best_ty = v.ty; best_pos = a.nodes[nd].pos; } else if v.inits.n == 1 { let rt = ast_recv_ty(g, a, src, t, fd, hast::at(a, v.inits, 0), depth + 1); if rt >= 0 { best_ty = rt; best_pos = a.nodes[nd].pos; } } } },
-                    Assign asg => { if asg.lhs.n == 1 && asg.rhs.n == 1 && a.nodes[nd].pos > best_pos { match a.nodes[hast::at(a, asg.lhs, 0)].e { Ident lq => { if lq.name.parts == 1 && !lq.name.global && same_name(a, src, lq.name.tok, q.name.tok) { let rt = ast_recv_ty(g, a, src, t, fd, hast::at(a, asg.rhs, 0), depth + 1); if rt >= 0 { best_ty = rt; best_pos = a.nodes[nd].pos; } } }, _ => {} } } },
+                    VarDecl v => {
+                        if v.names.n == 1 && same_name(a, src, hast::at(a, v.names, 0), q.name.tok) && a.nodes[nd].pos > best_pos {
+                            if v.ty >= 0 {
+                                best_ty = v.ty;
+                                best_pos = a.nodes[nd].pos;
+                            } else if v.inits.n == 1 {
+                                let rt = ast_recv_ty(g, a, src, t, fd, hast::at(a, v.inits, 0), depth + 1);
+                                if rt >= 0 {
+                                    best_ty = rt;
+                                    best_pos = a.nodes[nd].pos;
+                                }
+                            }
+                        }
+                    },
+                    Assign asg => {
+                        if asg.lhs.n == 1 && asg.rhs.n == 1 && a.nodes[nd].pos > best_pos {
+                            match a.nodes[hast::at(a, asg.lhs, 0)].e {
+                                Ident lq => {
+                                    if lq.name.parts == 1 && !lq.name.global && same_name(a, src, lq.name.tok, q.name.tok) {
+                                        let rt = ast_recv_ty(g, a, src, t, fd, hast::at(a, asg.rhs, 0), depth + 1);
+                                        if rt >= 0 {
+                                            best_ty = rt;
+                                            best_pos = a.nodes[nd].pos;
+                                        }
+                                    }
+                                },
+                                _ => {}
+                            }
+                        }
+                    },
                     _ => {},
                 }
             }
             return best_ty;
         },
         Dot d => {
-            let bt = ast_unwrap_ty(a, src, ast_recv_ty(g, a, src, t, fd, d.obj, depth + 1)); if bt < 0 { return -1; }
+            let bt = ast_unwrap_ty(a, src, ast_recv_ty(g, a, src, t, fd, d.obj, depth + 1));
+            if bt < 0 {
+                return -1;
+            }
             match a.types[bt].t {
                 Named n => {
                     let tn = leaf(n.name);
-                    for dl in 0..a.decls.len { match a.decls[dl].d { Struct sd => { if same_name(a, src, leaf(sd.name), tn) { for k in 0..sd.fields.n { let f = a.fields[hast::at(a, sd.fields, k)]; if same_name(a, src, f.name, d.name) { return f.ty; } } } }, _ => {} } }
+                    for dl in 0..a.decls.len {
+                        match a.decls[dl].d {
+                            Struct sd => {
+                                if same_name(a, src, leaf(sd.name), tn) {
+                                    for k in 0..sd.fields.n {
+                                        let f = a.fields[hast::at(a, sd.fields, k)];
+                                        if same_name(a, src, f.name, d.name) {
+                                            return f.ty;
+                                        }
+                                    }
+                                }
+                            },
+                            _ => {}
+                        }
+                    }
                 },
                 _ => {},
             }
             return -1;
         },
         Index x => {
-            let bt = ast_unwrap_ty(a, src, ast_recv_ty(g, a, src, t, fd, x.obj, depth + 1)); if bt < 0 { return -1; }
-            match a.types[bt].t { Array ax => { return ax.elem; }, Slice sx => { return sx.elem; }, _ => {} }
+            let bt = ast_unwrap_ty(a, src, ast_recv_ty(g, a, src, t, fd, x.obj, depth + 1));
+            if bt < 0 {
+                return -1;
+            }
+            match a.types[bt].t {
+                Array ax => {
+                    return ax.elem;
+                },
+                Slice sx => {
+                    return sx.elem;
+                },
+                _ => {}
+            }
             return -1;
         },
-        If f => { let rt = ast_recv_ty(g, a, src, t, fd, f.then_b, depth + 1); return if rt >= 0 { rt } else { ast_recv_ty(g, a, src, t, fd, f.else_b, depth + 1) }; },
-        Match m => { for i in 0..m.arms.n { let rt = ast_recv_ty(g, a, src, t, fd, a.arms[hast::at(a, m.arms, i)].body, depth + 1); if rt >= 0 { return rt; } } return -1; },
-        Block b => { return if b.tail >= 0 { ast_recv_ty(g, a, src, t, fd, b.tail, depth + 1) } else { -1 }; },
-        _ => { return -1; },
+        If f => {
+            let rt = ast_recv_ty(g, a, src, t, fd, f.then_b, depth + 1);
+            return if rt >= 0 {
+                rt
+            } else {
+                ast_recv_ty(g, a, src, t, fd, f.else_b, depth + 1)
+            };
+        },
+        Match m => {
+            for i in 0..m.arms.n {
+                let rt = ast_recv_ty(g, a, src, t, fd, a.arms[hast::at(a, m.arms, i)].body, depth + 1);
+                if rt >= 0 {
+                    return rt;
+                }
+            }
+            return -1;
+        },
+        Block b => {
+            return if b.tail >= 0 {
+                ast_recv_ty(g, a, src, t, fd, b.tail, depth + 1)
+            } else {
+                -1
+            };
+        },
+        _ => {
+            return -1;
+        },
     }
 }
 
 fn fi_recv_elem_depth(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, fi: FnInfo, e: i64) -> i64 {
     var rt = recv_path_ty(g, a, src, t, fi, e, 0);
-    if rt < 0 { return -1; }
-    rt = settle(g, rt); if g.types[rt].k == TK.Ref || g.types[rt].k == TK.Opt { rt = settle(g, g.types[rt].a); }
+    if rt < 0 {
+        return -1;
+    }
+    rt = settle(g, rt);
+    if g.types[rt].k == TK.Ref || g.types[rt].k == TK.Opt {
+        rt = settle(g, g.types[rt].a);
+    }
     let u = g.types[rt];
-    if (u.k != TK.Arr && u.k != TK.Array) || u.a < 0 { return -1; }
+    if (u.k != TK.Arr && u.k != TK.Array) || u.a < 0 {
+        return -1;
+    }
     var et = settle(g, u.a);
     var n = 0;
-    while n < 8 && (g.types[et].k == TK.Array || g.types[et].k == TK.Arr) && g.types[et].a >= 0 { et = settle(g, g.types[et].a); n++; }
+    while n < 8 && (g.types[et].k == TK.Array || g.types[et].k == TK.Arr) && g.types[et].a >= 0 {
+        et = settle(g, g.types[et].a);
+        n++;
+    }
     let ek = g.types[et].k;
-    return if ek == TK.Ref || ek == TK.Opt { n } else { -1 };
+    return if ek == TK.Ref || ek == TK.Opt {
+        n
+    } else {
+        -1
+    };
 }
 
 // Array-element nesting depth to a reference/optional leaf for receiver e in top function t, or -1 (§3.8, §9.2).
@@ -258,15 +398,24 @@ fn recv_elem_depth(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, e: i64) ->
     let d = g.tops[t];
     for f in 0..g.fns.len {
         let fi = g.fns[f];
-        if fi.decl == d && fi.tmpl < 0 && !fi.generic { return fi_recv_elem_depth(g, a, src, t, fi, e); }
+        if fi.decl == d && fi.tmpl < 0 && !fi.generic {
+            return fi_recv_elem_depth(g, a, src, t, fi, e);
+        }
     }
-    match a.decls[d].d { Fn fd => { return ast_arr_elem_depth(a, src, ast_recv_ty(g, a, src, t, fd.f, e, 0), 0); }, _ => {} }
+    match a.decls[d].d {
+        Fn fd => {
+            return ast_arr_elem_depth(a, src, ast_recv_ty(g, a, src, t, fd.f, e, 0), 0);
+        },
+        _ => {}
+    }
     return -1;
 }
 
 // Concrete own-store mask for destination param d of an instantiated generic fn fi (top t).
 fn inst_own_mask(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, fi: FnInfo, d: i64) -> u64 {
-    if t < 0 || fi.tmpl < 0 || g.sum_off[t] < 0 { return 0; }
+    if t < 0 || fi.tmpl < 0 || g.sum_off[t] < 0 {
+        return 0;
+    }
     let amark = g.amarks[t];
     let dbit = (1 as u64) << d;
     var om: u64 = 0;
@@ -277,14 +426,23 @@ fn inst_own_mask(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, fi: FnInfo, 
                 match a.nodes[c.callee].e {
                     Dot dot => {
                         let mn = name_text(a, src, dot.name);
-                        if mn != "push" && mn != "append" && mn != "resize" { continue; }
-                        if (dest_mask(g, a, src, t, dot.obj, amark) & dbit) == 0 { continue; }
+                        if mn != "push" && mn != "append" && mn != "resize" {
+                            continue;
+                        }
+                        if (dest_mask(g, a, src, t, dot.obj, amark) & dbit) == 0 {
+                            continue;
+                        }
                         let ed = fi_recv_elem_depth(g, a, src, t, fi, dot.obj);
-                        if ed < 0 { continue; }
+                        if ed < 0 {
+                            continue;
+                        }
                         for i in 0..c.args.n {
                             let arg = hast::at(a, c.args, i);
-                            if mn == "append" { om = om | own_mask_at(g, a, src, t, arg, ed + 1); }
-                            else if mn == "push" || (mn == "resize" && i == 1) { om = om | own_mask_at(g, a, src, t, arg, ed); }
+                            if mn == "append" {
+                                om = om | own_mask_at(g, a, src, t, arg, ed + 1);
+                            } else if mn == "push" || (mn == "resize" && i == 1) {
+                                om = om | own_mask_at(g, a, src, t, arg, ed);
+                            }
                         }
                     },
                     _ => {},
@@ -297,21 +455,49 @@ fn inst_own_mask(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, fi: FnInfo, 
 }
 
 fn own_mask_at(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, e: i64, d: i64) -> u64 {
-    if e < 0 { return 0; }
-    if d <= 0 { return own_mask(g, a, src, t, e, true); }
+    if e < 0 {
+        return 0;
+    }
+    if d <= 0 {
+        return own_mask(g, a, src, t, e, true);
+    }
     match a.nodes[e].e {
         ArrayLit x => {
             var m: u64 = 0;
-            if x.fill >= 0 { m = own_mask_at(g, a, src, t, x.fill, d - 1); }
-            for i in 0..x.elems.n { m = m | own_mask_at(g, a, src, t, hast::at(a, x.elems, i), d - 1); }
+            if x.fill >= 0 {
+                m = own_mask_at(g, a, src, t, x.fill, d - 1);
+            }
+            for i in 0..x.elems.n {
+                m = m | own_mask_at(g, a, src, t, hast::at(a, x.elems, i), d - 1);
+            }
             return m;
         },
-        Block b => { return if b.tail >= 0 { own_mask_at(g, a, src, t, b.tail, d) } else { 0 }; },
-        If f => { return own_mask_at(g, a, src, t, f.then_b, d) | own_mask_at(g, a, src, t, f.else_b, d); },
-        Match m => { var r: u64 = 0; for i in 0..m.arms.n { r = r | own_mask_at(g, a, src, t, a.arms[hast::at(a, m.arms, i)].body, d); } return r; },
-        With w => { return own_mask_at(g, a, src, t, w.body, d); },
-        Excl x => { return own_mask_at(g, a, src, t, x.expr, d); },
-        ProofBy p => { return own_mask_at(g, a, src, t, p.expr, d); },
+        Block b => {
+            return if b.tail >= 0 {
+                own_mask_at(g, a, src, t, b.tail, d)
+            } else {
+                0
+            };
+        },
+        If f => {
+            return own_mask_at(g, a, src, t, f.then_b, d) | own_mask_at(g, a, src, t, f.else_b, d);
+        },
+        Match m => {
+            var r: u64 = 0;
+            for i in 0..m.arms.n {
+                r = r | own_mask_at(g, a, src, t, a.arms[hast::at(a, m.arms, i)].body, d);
+            }
+            return r;
+        },
+        With w => {
+            return own_mask_at(g, a, src, t, w.body, d);
+        },
+        Excl x => {
+            return own_mask_at(g, a, src, t, x.expr, d);
+        },
+        ProofBy p => {
+            return own_mask_at(g, a, src, t, p.expr, d);
+        },
         _ => {},
     }
     return own_mask(g, a, src, t, e, false);
@@ -320,81 +506,13 @@ fn own_mask_at(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, e: i64, d: i64
 // Own-store mask for array growth method argument i of mname on receiver recv.
 fn method_own_mask(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, mname: const u8[:], recv: i64, arg: i64, i: i64) -> u64 {
     let ed = recv_elem_depth(g, a, src, t, recv);
-    if ed >= 0 && mname == "append" { return own_mask_at(g, a, src, t, arg, ed + 1); }
-    if ed >= 0 && (mname == "push" || (mname == "resize" && i == 1)) { return own_mask_at(g, a, src, t, arg, ed); }
+    if ed >= 0 && mname == "append" {
+        return own_mask_at(g, a, src, t, arg, ed + 1);
+    }
+    if ed >= 0 && (mname == "push" || (mname == "resize" && i == 1)) {
+        return own_mask_at(g, a, src, t, arg, ed);
+    }
     return own_mask(g, a, src, t, arg, false);
-}
-
-// Whether the field named at token fname of the struct (or variant) type
-// node ty names is declared a reference or an optional one: found by name
-// among the declarations, only where one declaration has that name.
-fn lit_field_ref(a: hast::Ast&, src: const u8[:], ty: i64, fname: i64) -> bool {
-    if ty < 0 || fname < 0 {
-        return false;
-    }
-    var tname = -1;
-    var vname = -1;
-    match a.types[ty].t {
-        Named n => {
-            tname = leaf(n.name);
-        },
-        Variant v => {
-            vname = v.name;
-            match a.types[v.adt].t {
-                Named n => {
-                    tname = leaf(n.name);
-                },
-                _ => {}
-            }
-        },
-        _ => {},
-    }
-    if tname < 0 {
-        return false;
-    }
-    var fields = hast::List { first: 0, n: 0 };
-    var found = 0;
-    for d in 0..a.decls.len {
-        match a.decls[d].d {
-            Struct x => {
-                if vname < 0 && same_name(a, src, leaf(x.name), tname) {
-                    found++;
-                    fields = x.fields;
-                }
-            },
-            Enum x => {
-                if vname >= 0 && same_name(a, src, leaf(x.name), tname) {
-                    found++;
-                    for k in 0..x.variants.n {
-                        let vr = a.variants[hast::at(a, x.variants, k)];
-                        if same_name(a, src, vr.name, vname) {
-                            fields = vr.fields;
-                        }
-                    }
-                }
-            },
-            _ => {},
-        }
-    }
-    if found != 1 {
-        return false;
-    }
-    var hit = false;
-    for k in 0..fields.n {
-        let f = a.fields[hast::at(a, fields, k)];
-        if same_name(a, src, f.name, fname) && f.ty >= 0 {
-            match a.types[f.ty].t {
-                Ref _ => {
-                    hit = true;
-                },
-                Opt _ => {
-                    hit = true;
-                },
-                _ => {}
-            }
-        }
-    }
-    return hit;
 }
 
 // The storage argument place x names for a reference parameter: a
@@ -403,7 +521,9 @@ fn lit_field_ref(a: hast::Ast&, src: const u8[:], ty: i64, fname: i64) -> bool {
 fn named_storage(g: Prog&, a: hast::Ast&, x: i64) -> Root {
     if x >= 0 && g.nty[x] >= 0 {
         let xk = g.types[settle(g, g.nty[x])].k;
-        if xk == TK.Opt || xk == TK.Ref { return root(g, a, x); }
+        if xk == TK.Opt || xk == TK.Ref {
+            return root(g, a, x);
+        }
     }
     match a.nodes[x].e {
         Ident _ => {
@@ -412,7 +532,11 @@ fn named_storage(g: Prog&, a: hast::Ast&, x: i64) -> Root {
                 return root(g, a, x);
             }
         },
-        Index _ => { if g.nref[x] { return root(g, a, x); } },
+        Index _ => {
+            if g.nref[x] {
+                return root(g, a, x);
+            }
+        },
         _ => {},
     }
     return owner(g, a, x);

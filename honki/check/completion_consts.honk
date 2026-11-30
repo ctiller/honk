@@ -1,0 +1,450 @@
+// Which returns a body makes, and the constant evaluation of conditions that completion asks.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .generic;
+import .expr;
+import .consts;
+import .completion;
+
+// Whether some `return … from fname` is written: a call of fname can
+// complete through it (§7.9).
+fn returned_from(a: hast::Ast&, src: const u8[:], fname: const u8[:]) -> bool {
+    for t in 0..a.toks.len - 1 {
+        if hast::text(a, src, t) == "from" && hast::text(a, src, t + 1) == fname {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether the source of e holds a `return` of function fname's own: not
+// one in a nested function, nor a `return … from` another (§7.9). (A
+// block literal's return is its writer's, §7.6.)
+fn plain_return(a: hast::Ast&, src: const u8[:], e: i64, fname: const u8[:]) -> bool {
+    let from = a.nodes[e].pos;
+    let to = a.nodes[e].end;
+    // (The tokens are in source order: the first at or after `from`.)
+    var lo = 0;
+    var hi = a.toks.len;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if a.toks[mid].pos < from {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    var t = lo;
+    while t < a.toks.len && a.toks[t].pos < to {
+        let k = a.toks[t].kind;
+        if k == htok::Kind.Fn && t + 1 < a.toks.len && a.toks[t + 1].kind == htok::Kind.Ident {
+            // A nested function: past its body.
+            var j = t;
+            while j < a.toks.len && a.toks[j].kind != htok::Kind.LCurly {
+                j++;
+            }
+            var depth = 0;
+            while j < a.toks.len {
+                if a.toks[j].kind == htok::Kind.LCurly {
+                    depth++;
+                }
+                if a.toks[j].kind == htok::Kind.RCurly {
+                    depth--;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                j++;
+            }
+            t = j + 1;
+            continue;
+        }
+        if k == htok::Kind.Return && !returns_elsewhere(a, src, t, to, fname) {
+            return true;
+        }
+        t++;
+    }
+    return false;
+}
+
+// Whether the `return` at token t names another function with `from`.
+fn returns_elsewhere(a: hast::Ast&, src: const u8[:], t: i64, to: i64, fname: const u8[:]) -> bool {
+    var j = t + 1;
+    var depth = 0;
+    while j < a.toks.len && a.toks[j].pos < to {
+        let k = a.toks[j].kind;
+        if k == htok::Kind.LCurly || k == htok::Kind.LParen || k == htok::Kind.LBracket {
+            depth++;
+        }
+        if k == htok::Kind.RCurly || k == htok::Kind.RParen || k == htok::Kind.RBracket {
+            if depth == 0 {
+                return false;
+            }
+            depth--;
+        }
+        if depth == 0 && k == htok::Kind.Semi {
+            return false;
+        }
+        if depth == 0 && k == htok::Kind.Ident && hast::text(a, src, j) == "from" && j + 1 < a.toks.len {
+            return hast::text(a, src, j + 1) != fname;
+        }
+        j++;
+    }
+    return false;
+}
+
+fn ce_lookup(a: hast::Ast&, src: const u8[:], tok: i64, pn: i64[64]&, pv: i64[64]&, pb: bool[64]&, base: i64, top: i64, want_bool: bool) -> i64, i64 {
+    var i = top - 1;
+    while i >= base {
+        if same_name(a, src, pn[i], tok) {
+            return if pb[i] == want_bool {
+                1
+            } else {
+                -1
+            }, pv[i];
+        }
+        i--;
+    }
+    return 0, 0;
+}
+
+fn ce_find_pure_fn(g: Prog&, a: hast::Ast&, src: const u8[:], q: hast::QName, nargs: i64) -> i64 {
+    if q.parts != 1 || nargs > 8 {
+        return -1;
+    }
+    let br = fn_rank(g, a, src, q.tok);
+    if br < 0 {
+        return -1;
+    }
+    var found = -1;
+    for i in 0..g.fns.len {
+        let fi = g.fns[i];
+        if fi.tmpl >= 0 || fi.outer >= 0 || fi.decl < 0 || !same_name(a, src, fi.name, q.tok) || rank_fn(g, a, src, fi.decl, q.tok) != br {
+            continue;
+        }
+        if found >= 0 {
+            return -1;
+        }
+        found = i;
+    }
+    if found < 0 {
+        return -1;
+    }
+    let fi = g.fns[found];
+    if fi.generic || fi.ext >= 0 || fi.n != nargs {
+        return -1;
+    }
+    let fd = fn_decl_of(a, fi.decl);
+    if fd.kind != hast::FnKind.Plain || fd.generics.n > 0 || fd.body < 0 || fd.params.n != nargs || fd.contracts.n > 0 {
+        return -1;
+    }
+    if (fd.has_row && fd.rows.n > 0) || (fi.ret != g.t_bool && fi.ret != g.t_i64) {
+        return -1;
+    }
+    for pi in 0..fi.n {
+        let p = g.pinfo[fi.first + pi];
+        if (p.ty != g.t_bool && p.ty != g.t_i64) || p.pred >= 0 {
+            return -1;
+        }
+    }
+    return found;
+}
+
+fn ce_bind_args(g: Prog&, a: hast::Ast&, src: const u8[:], fi: FnInfo, fd: hast::FnDecl, args: hast::List, pn: i64[64]&, pv: i64[64]&, pb: bool[64]&, base: i64, top: i64, in_fn: bool, depth: i64) -> i64 {
+    if top + args.n > 64 {
+        return -1;
+    }
+    var av = default<i64[8]>();
+    var ab = default<bool[8]>();
+    for i in 0..args.n {
+        let ax = hast::at(a, args, i);
+        let pt = g.pinfo[fi.first + i].ty;
+        if pt == g.t_bool {
+            let bok, bv = const_eval_bool(g, a, src, ax, pn, pv, pb, base, top, false, in_fn, depth + 1);
+            if !bok {
+                return -1;
+            }
+            av[i] = if bv {
+                1
+            } else {
+                0
+            };
+            ab[i] = true;
+        } else {
+            if !in_fn && is_u64_operand(g, a, src, ax, 0) {
+                return -1;
+            }
+            let iok, iv = const_eval_int(g, a, src, ax, pn, pv, pb, base, top, false, in_fn, depth + 1);
+            if !iok {
+                return -1;
+            }
+            av[i] = iv;
+            ab[i] = false;
+        }
+    }
+    for i in 0..args.n {
+        pn[top + i] = a.params[hast::at(a, fd.params, i)].name;
+        pv[top + i] = av[i];
+        pb[top + i] = ab[i];
+    }
+    return top + args.n;
+}
+
+fn const_eval_int(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, pn: i64[64]&, pv: i64[64]&, pb: bool[64]&, base: i64, top: i64, ret_ok: bool, in_fn: bool, depth: i64) -> bool, i64 {
+    if e < 0 || depth > 16 {
+        return false, 0;
+    }
+    if !in_fn && const_operand(g, a, src, e, 0) && !failed(g) {
+        return const_int(g, a, src, e, "a constant", 0);
+    }
+    let mn = -9223372036854775807 - 1;
+    match a.nodes[e].e {
+        IntLit l => {
+            let v, ok = hlex::int_value(src, a.toks[l.tok]);
+            if ok && v <= 9223372036854775807 {
+                return true, v as! i64;
+            }
+            if in_fn {
+                return false, 0;
+            }
+        },
+        Unary u => {
+            if u.op == htok::Kind.Minus || u.op == htok::Kind.Plus {
+                let ok, v = const_eval_int(g, a, src, u.expr, pn, pv, pb, base, top, false, in_fn, depth + 1);
+                if ok && u.op == htok::Kind.Minus && v != mn {
+                    return true, 0 - v;
+                }
+                if ok && u.op == htok::Kind.Plus {
+                    return true, v;
+                }
+            }
+            if in_fn {
+                return false, 0;
+            }
+        },
+        Ident q => {
+            if q.name.parts == 1 && !q.name.global {
+                let hit, v = ce_lookup(a, src, q.name.tok, pn, pv, pb, base, top, false);
+                if hit != 0 {
+                    return hit > 0, v;
+                }
+            }
+            if in_fn {
+                if q.name.parts == 1 {
+                    let gi = find_global(g, a, src, q.name.tok);
+                    if gi >= 0 && g.globals[gi].kind == G_LET && g.globals[gi].ty == g.t_i64 {
+                        return const_eval_int(g, a, src, g.globals[gi].init, pn, pv, pb, top, top, false, true, depth + 1);
+                    }
+                }
+                return false, 0;
+            }
+        },
+        Block b => {
+            for i in 0..b.stmts.n {
+                match a.nodes[hast::at(a, b.stmts, i)].e {
+                    DeclStmt _ => {
+                        return false, 0;
+                    },
+                    _ => {}
+                }
+            }
+            var nt = top;
+            for i in 0..b.stmts.n {
+                match a.nodes[hast::at(a, b.stmts, i)].e {
+                    Return r => {
+                        if ret_ok && r.vals.n == 1 {
+                            return const_eval_int(g, a, src, hast::at(a, r.vals, 0), pn, pv, pb, base, nt, false, in_fn, depth + 1);
+                        }
+                        return false, 0;
+                    },
+                    VarDecl vd => {
+                        if vd.kind != hast::DeclKind.Let || vd.names.n != 1 || vd.inits.n != 1 || vd.ty >= 0 || nt >= 64 {
+                            return false, 0;
+                        }
+                        let init = hast::at(a, vd.inits, 0);
+                        if !in_fn && is_u64_operand(g, a, src, init, 0) {
+                            return false, 0;
+                        }
+                        let ok, v = const_eval_int(g, a, src, init, pn, pv, pb, base, nt, false, in_fn, depth + 1);
+                        if !ok {
+                            return false, 0;
+                        }
+                        pn[nt] = hast::at(a, vd.names, 0);
+                        pv[nt] = v;
+                        pb[nt] = false;
+                        nt++;
+                    },
+                    _ => {
+                        return false, 0;
+                    },
+                }
+            }
+            return const_eval_int(g, a, src, b.tail, pn, pv, pb, base, nt, ret_ok, in_fn, depth + 1);
+        },
+        If ix => {
+            let ck, cv = const_eval_bool(g, a, src, ix.cond, pn, pv, pb, base, top, false, in_fn, depth + 1);
+            if ck && ix.else_b >= 0 {
+                return const_eval_int(g, a, src, if cv {
+                    ix.then_b
+                } else {
+                    ix.else_b
+                }, pn, pv, pb, base, top, ret_ok, in_fn, depth + 1);
+            }
+            return false, 0;
+        },
+        Call c => {
+            match a.nodes[c.callee].e {
+                Ident q => {
+                    let f = ce_find_pure_fn(g, a, src, q.name, c.args.n);
+                    if f < 0 || g.fns[f].ret != g.t_i64 {
+                        return false, 0;
+                    }
+                    let fd = fn_decl_of(a, g.fns[f].decl);
+                    let nt = ce_bind_args(g, a, src, g.fns[f], fd, c.args, pn, pv, pb, base, top, in_fn, depth);
+                    if nt < 0 {
+                        return false, 0;
+                    }
+                    return const_eval_int(g, a, src, fd.body, pn, pv, pb, top, nt, true, true, depth + 1);
+                },
+                _ => {
+                    return false, 0;
+                },
+            }
+        },
+        Binary b => {
+            if (b.op == htok::Kind.Plus || b.op == htok::Kind.Minus || b.op == htok::Kind.Mul || b.op == htok::Kind.Div || b.op == htok::Kind.Mod) && (in_fn || (!is_u64_operand(g, a, src, b.lhs, 0) && !is_u64_operand(g, a, src, b.rhs, 0))) {
+                let ok1, l = const_eval_int(g, a, src, b.lhs, pn, pv, pb, base, top, false, in_fn, depth + 1);
+                let ok2, r = const_eval_int(g, a, src, b.rhs, pn, pv, pb, base, top, false, in_fn, depth + 1);
+                if ok1 && ok2 {
+                    if b.op == htok::Kind.Plus {
+                        let v = ((l as! u64) + (r as! u64)) as! i64;
+                        if (l >= 0) != (r >= 0) || (v >= 0) == (l >= 0) {
+                            return true, v;
+                        }
+                        return false, 0;
+                    }
+                    if b.op == htok::Kind.Minus {
+                        let v = ((l as! u64) - (r as! u64)) as! i64;
+                        if (l >= 0) == (r >= 0) || (v >= 0) == (l >= 0) {
+                            return true, v;
+                        }
+                        return false, 0;
+                    }
+                    if b.op == htok::Kind.Mul {
+                        if l == 0 || r == 0 {
+                            return true, 0;
+                        }
+                        if l == -1 {
+                            return r != mn, if r != mn {
+                                0 - r
+                            } else {
+                                0
+                            };
+                        }
+                        if r == -1 {
+                            return l != mn, if l != mn {
+                                0 - l
+                            } else {
+                                0
+                            };
+                        }
+                        let v = ((l as! u64) * (r as! u64)) as! i64;
+                        return v / l == r, v;
+                    }
+                    if b.op == htok::Kind.Div && r != 0 && !(l == mn && r == -1) {
+                        return true, l / r;
+                    }
+                    if b.op == htok::Kind.Mod && r != 0 {
+                        return true, if l == mn && r == -1 {
+                            0
+                        } else {
+                            l % r
+                        };
+                    }
+                    return false, 0;
+                }
+            }
+            if in_fn {
+                return false, 0;
+            }
+        },
+        _ => {},
+    }
+    return false, 0;
+}
+
+// Whether e is a compile-time integer constant operand (including an
+// annotated global `let`, §3.1) that const_int can evaluate without error.
+fn const_operand(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, depth: i64) -> bool {
+    if e < 0 || depth > 16 {
+        return false;
+    }
+    if int_shape(g, a, src, e, depth) {
+        return true;
+    }
+    match a.nodes[e].e {
+        Unary u => {
+            return const_operand(g, a, src, u.expr, depth + 1);
+        },
+        Binary b => {
+            return !is_cmp(b.op) && const_operand(g, a, src, b.lhs, depth + 1) && const_operand(g, a, src, b.rhs, depth + 1);
+        },
+        Ident q => {
+            if q.name.parts != 1 {
+                return false;
+            }
+            if !q.name.global && lookup(g, a, src, q.name.tok) >= 0 {
+                return false;
+            }
+            let gi = find_global(g, a, src, q.name.tok);
+            return gi >= 0 && g.globals[gi].kind == G_LET && const_operand(g, a, src, g.globals[gi].init, depth + 1);
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether constant operand e has unsigned 64-bit type (so comparisons must
+// be unsigned rather than signed i64).
+fn is_u64_operand(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, depth: i64) -> bool {
+    if e < 0 || depth > 16 {
+        return false;
+    }
+    if g.nty[e] >= 0 && settle(g, g.nty[e]) == g.t_u64 {
+        return true;
+    }
+    match a.nodes[e].e {
+        Ident q => {
+            if q.name.parts != 1 || (!q.name.global && lookup(g, a, src, q.name.tok) >= 0) {
+                return false;
+            }
+            let gi = find_global(g, a, src, q.name.tok);
+            if gi < 0 {
+                return false;
+            }
+            let gt = if g.globals[gi].ty >= 0 {
+                g.globals[gi].ty
+            } else if g.globals[gi].tn >= 0 {
+                resolve(g, a, src, g.globals[gi].tn)
+            } else {
+                -1
+            };
+            return gt >= 0 && settle(g, gt) == g.t_u64;
+        },
+        Unary u => {
+            return is_u64_operand(g, a, src, u.expr, depth + 1);
+        },
+        Binary b => {
+            return is_u64_operand(g, a, src, b.lhs, depth + 1) || is_u64_operand(g, a, src, b.rhs, depth + 1);
+        },
+        IntLit l => {
+            let v, ok = hlex::int_value(src, a.toks[l.tok]);
+            return ok && v > 9223372036854775807;
+        },
+        _ => {},
+    }
+    return false;
+}

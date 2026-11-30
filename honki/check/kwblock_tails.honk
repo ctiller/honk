@@ -1,0 +1,219 @@
+// Block tails: the optional, view, slice and storage branches a block ends in.
+namespace hchk;
+import syntax.ast;
+import .types;
+import .expr;
+import .roots;
+import .kwblock;
+
+// A block whose value is wanted falls through with none (§2.3, §6.4):
+// reported at its `{`.
+fn no_tail(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
+    var at = a.nodes[e].pos;
+    while at < src.len && src[at] != '{' {
+        at++;
+    }
+    if !failed(g) {
+        error(g, at, "block used as a value must end in an expression");
+    }
+}
+
+fn is_str_or_fstr_tail(a: hast::Ast&, e: i64) -> bool {
+    if e < 0 {
+        return false;
+    }
+    match a.nodes[e].e {
+        StrLit _ => {
+            return true;
+        },
+        FStr _ => {
+            return true;
+        },
+        Block b => {
+            return !b.keyword && b.tail >= 0 && is_str_or_fstr_tail(a, b.tail);
+        },
+        If x => {
+            return x.else_b >= 0 && is_str_or_fstr_tail(a, x.then_b) && is_str_or_fstr_tail(a, x.else_b);
+        },
+        Match m => {
+            if m.arms.n == 0 {
+                return false;
+            }
+            for i in 0..m.arms.n {
+                let r = a.arms[hast::at(a, m.arms, i)];
+                if r.expansion >= 0 || !is_str_or_fstr_tail(a, r.body) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        _ => {}
+    }
+    return false;
+}
+
+// Whether an if's branches tb (of type t) and eb (of f) bind at optional
+// destination want by reference (§4.1): at least one names storage of
+// its pointee, each other is null, never, or a reference or optional
+// that is one; each storage branch is then judged as storage stored in
+// want, and marked bound by reference (Prog.nborrow), evaluated as a
+// reference to it (Prog.nwant).
+fn block_tail(a: hast::Ast&, e: i64) -> i64 {
+    var cur = e;
+    for _ in 0..32 {
+        match a.nodes[cur].e {
+            Block b => {
+                if b.tail >= 0 {
+                    cur = b.tail;
+                } else {
+                    return cur;
+                }
+            },
+            _ => {
+                return cur;
+            }
+        }
+    }
+    return cur;
+}
+
+fn is_opt_param_if(a: hast::Ast&, root: i64, pos: i64) -> bool {
+    if root < 0 {
+        return false;
+    }
+    let t = block_tail(a, root);
+    if a.nodes[root].pos == pos || a.nodes[t].pos == pos {
+        return true;
+    }
+    match a.nodes[t].e {
+        If x => {
+            return is_opt_param_if(a, x.then_b, pos) || (x.else_b >= 0 && is_opt_param_if(a, x.else_b, pos));
+        },
+        Match m => {
+            for i in 0..m.arms.n {
+                if is_opt_param_if(a, a.arms[hast::at(a, m.arms, i)].body, pos) {
+                    return true;
+                }
+            }
+        },
+        With w => {
+            return is_opt_param_if(a, w.body, pos);
+        },
+        _ => {},
+    }
+    return false;
+}
+
+fn opt_branches(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, tb: i64, eb: i64, t: i64, f: i64, want: i64) -> bool {
+    if t < 0 || f < 0 || failed(g) {
+        return false;
+    }
+    let p = settle(g, g.types[want].a);
+    let x = block_tail(a, tb);
+    let y = block_tail(a, eb);
+    let xs = storage_branch(g, a, x, t, p);
+    let ys = storage_branch(g, a, y, f, p);
+    let allow_ro = is_opt_param_if(a, g.opt_param, pos);
+    if !(xs || ys) || !(xs || ref_branch(g, t, want, allow_ro)) || !(ys || ref_branch(g, f, want, allow_ro)) {
+        return false;
+    }
+    // (slot destinations reject read-only storage here; function parameters
+    // specialize constness via judge_constness, §9.5)
+    if xs {
+        if !allow_ro {
+            ro_store(g, a, src, x, want);
+        }
+        g.nborrow[x] = true;
+        g.nwant[x] = true;
+    }
+    if ys && !failed(g) {
+        if !allow_ro {
+            ro_store(g, a, src, y, want);
+        }
+        g.nborrow[y] = true;
+        g.nwant[y] = true;
+    }
+    return true;
+}
+
+// Whether a branch of type t is null, never, or a reference or optional
+// that optional want takes.
+fn ref_branch(g: Prog&, t: i64, want: i64, allow_ro: bool) -> bool {
+    if t == g.t_null || t == g.t_never {
+        return true;
+    }
+    let k = g.types[t].k;
+    if k != TK.Ref && k != TK.Opt {
+        return false;
+    }
+    return widens(g, t, want) || (allow_ro && g.types[want].b == 0 && g.types[t].b == 1 && settle(g, g.types[t].a) == settle(g, g.types[want].a));
+}
+
+// A fixed array branch b viewed as the slice its if joins at (§6.4 rule
+// 7): storage it names; an array it builds (a literal, a call's value) is
+// a temporary of the branch, which the view does not outlive (§9.2);
+// honki does not define other shapes here yet.
+fn view_branch(g: Prog&, a: hast::Ast&, b: i64) {
+    let x = bare_tail(a, b);
+    if failed(g) || is_place(g, a, x) {
+        return;
+    }
+    match a.nodes[x].e {
+        ArrayLit _ => {
+            error(g, a.nodes[x].pos, "the block's value is a slice rooted at a temporary, which does not outlive it");
+        },
+        Call _ => {
+            error(g, a.nodes[x].pos, "the block's value is a slice rooted at a temporary, which does not outlive it");
+        },
+        _ => {
+            unsupported(g, a.nodes[x].pos, "a slice viewing an array branch that names no storage");
+        },
+    }
+}
+
+// A slice (or string) beside an array of its element type: that slice,
+// the array viewed whole (§6.4 rule 6); else -1.
+fn slice_join(g: Prog&, x: i64, y: i64) -> i64 {
+    if x < 0 || y < 0 {
+        return -1;
+    }
+    let u = g.types[x];
+    let v = g.types[y];
+    if (u.k == TK.Slice || u.k == TK.Str) && (v.k == TK.Array || v.k == TK.Arr) {
+        let e = if u.k == TK.Str {
+            g.t_u8
+        } else {
+            settle(g, u.a)
+        };
+        if settle(g, v.a) == e {
+            return if u.k == TK.Str {
+                g.t_bytes
+            } else {
+                x
+            };
+        }
+    }
+    if (v.k == TK.Slice || v.k == TK.Str) && (u.k == TK.Array || u.k == TK.Arr) {
+        return slice_join(g, y, x);
+    }
+    return -1;
+}
+
+// Whether e is a call of a generic function's instance with a defaulted
+// type parameter (one a wanted type could decide instead, §7.1).
+fn defaulted_call(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    if !is_call(a, e) || g.nres[e] != R_FN || g.naux[e] < 0 {
+        return false;
+    }
+    let fi = g.fns[g.naux[e]];
+    if fi.tmpl < 0 {
+        return false;
+    }
+    let gens = fn_generics(a, g.fns[fi.tmpl].decl);
+    for k in 0..gens.n {
+        if a.generics[hast::at(a, gens, k)].default >= 0 {
+            return true;
+        }
+    }
+    return false;
+}
