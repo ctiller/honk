@@ -3,6 +3,15 @@
 //! program with `stack(n)` runs on (gs_on_stack).
 
 pub const RUNTIME_NATIVE: &str = r#####"
+/* The native stack pointer, near enough: the frame's own address. (A
+   local's address is not one under AddressSanitizer's fake stacks, which
+   move address-taken locals to the heap.) */
+#if defined(__GNUC__) || defined(__clang__) || defined(__TINYC__)
+#define GS_SP() ((uintptr_t)__builtin_frame_address(0))
+#else
+static GS_UNUSED uintptr_t gs_sp_here(void) { volatile char h = 0; return (uintptr_t)&h; }
+#define GS_SP() gs_sp_here()
+#endif
 #undef gs_stack_check
 GS_API GS_NORETURN void gs_stack_check_fail(void) {
     GS_FAIL_KIND(7, 0, 0, 0);
@@ -10,8 +19,7 @@ GS_API GS_NORETURN void gs_stack_check_fail(void) {
 }
 
 GS_API void gs_stack_check(void) {
-    char here;
-    if ((uintptr_t)&here < gs_stack_limit) {
+    if (GS_SP() < gs_stack_limit) {
         gs_stack_check_fail();
     }
 }
@@ -45,8 +53,7 @@ static GS_TLS size_t gs_onst_dead_size[GS_ONST_DEAD];
 static GS_TLS int gs_onst_ndead;
 
 static void gs_onst_unmap(uint8_t *base, size_t size) {
-    char here;
-    if ((uintptr_t)&here - (uintptr_t)base >= size) {
+    if (GS_SP() - (uintptr_t)base >= size) {
         munmap(base, size);
     } else if (gs_onst_ndead < GS_ONST_DEAD) {
         gs_onst_dead_base[gs_onst_ndead] = base;
@@ -214,8 +221,7 @@ static GS_NORETURN void gs_onst_longjmp(gs_onst *to, jmp_buf *jb) {
 
 /* Without a stack to switch to, the budget bounds the calls on this one. */
 GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
-    char here;
-    uintptr_t sp = (uintptr_t)&here, saved = gs_stack_limit;
+    uintptr_t sp = GS_SP(), saved = gs_stack_limit;
     uintptr_t want = budget > 0 && sp > (uintptr_t)budget ? sp - (uintptr_t)budget : sp;
     if (want > gs_stack_limit) GS_SET_STACK_LIMIT(want);
     f(arg);

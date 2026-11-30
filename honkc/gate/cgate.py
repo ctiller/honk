@@ -167,8 +167,29 @@ def jit_form(c, root):
     banner = "/* ==== runtime.h ==== */\n"
     at = c.index(banner)
     head = re.sub(r"(?m)^#define GS_RUNTIME_VERSION \w+\n", "", c[:at])
-    jit = f"#define GS_EMBEDDED_JIT 1\n/* ==== jit_c.h ==== */\n{file_text(root, 'jit_c.h')}\n"
-    return head + jit + c[at:] + "\nvoid gs_jit_cleanup(void) { free(gs_stks); gs_stks = NULL; gs_nstks = 0; }\n"
+    jit = (f"#define GS_EMBEDDED_JIT 1\n/* ==== jit_c.h ==== */\n{file_text(root, 'jit_c.h')}\n"
+           "void *gs_jit_tls_slot(int64_t k, size_t n);\n")
+    return head + jit + jit_tls(c[at:]) + "\nvoid gs_jit_cleanup(void) { free(gs_stks); gs_stks = NULL; gs_nstks = 0; }\n"
+
+
+TLS = re.compile(r"(?m)^((?:static |GS_PROGRAM_STATE )*)GS_TLS ([^;=(]*?)(\w+)((?:\[[^\]]*\])*);$")
+
+
+def jit_tls(c):
+    """The unit's thread-local variables, which libtcc's in-memory output
+    cannot place, as per-thread slots of the hosted runtime
+    (gs_jit_tls_slot, crates/honk0/build.rs), zeroed as static storage is.
+    A thread-local with an initializer fails the unit (its line stays)."""
+    slots = {}
+
+    def slot(m):
+        name = m.group(3)
+        if name in slots:
+            return ""
+        slots[name] = len(slots)
+        return (f"typedef {m.group(2)}gs_jt_{name}{m.group(4)};\n"
+                f"#define {name} (*(gs_jt_{name} *)gs_jit_tls_slot({slots[name]}, sizeof(gs_jt_{name})))")
+    return TLS.sub(slot, c)
 
 
 # ---- the oracle (testing.md; honkc driver/stage_exec.honk verify_job_output) ----

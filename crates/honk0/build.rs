@@ -212,8 +212,55 @@ static void gs_jit_exit(int code) {
     gs_onst_longjmp(NULL, &gs_jit_jump);
 }
 
+/* Thread-local storage for JIT-compiled code, which libtcc's in-memory
+   output cannot give it: slot k of the calling thread, n zeroed bytes, made
+   on first use and freed when the thread ends (or the JIT run does). The
+   table's entry 0 is its length. */
+static GS_TLS void **gs_jit_slots;
+static void gs_jit_slots_free(void *p) {
+    void **t = (void **)p;
+    if (!t) return;
+    for (intptr_t k = 1; k < (intptr_t)t[0]; k++) free(t[k]);
+    free(t);
+}
+#ifndef _WIN32
+static pthread_key_t gs_jit_slots_key;
+static pthread_once_t gs_jit_slots_once = PTHREAD_ONCE_INIT;
+static void gs_jit_slots_make(void) {
+    if (pthread_key_create(&gs_jit_slots_key, gs_jit_slots_free)) gs_panic("cannot make a thread key");
+}
+#endif
+void *gs_jit_tls_slot(int64_t k, size_t n) {
+    intptr_t len = gs_jit_slots ? (intptr_t)gs_jit_slots[0] : 0;
+    if (k + 1 >= len) {
+        intptr_t m = (k + 2) * 2;
+        void **t = (void **)realloc(gs_jit_slots, (size_t)m * sizeof(void *));
+        if (!t) gs_panic("out of memory");
+        for (intptr_t i = len ? len : 1; i < m; i++) t[i] = NULL;
+        t[0] = (void *)m;
+        gs_jit_slots = t;
+#ifndef _WIN32
+        pthread_once(&gs_jit_slots_once, gs_jit_slots_make);
+        pthread_setspecific(gs_jit_slots_key, t);
+#endif
+    }
+    if (!gs_jit_slots[k + 1]) {
+        gs_jit_slots[k + 1] = calloc(1, n ? n : 1);
+        if (!gs_jit_slots[k + 1]) gs_panic("out of memory");
+    }
+    return gs_jit_slots[k + 1];
+}
+static void gs_jit_slots_reset(void) {
+    gs_jit_slots_free(gs_jit_slots);
+    gs_jit_slots = NULL;
+#ifndef _WIN32
+    pthread_once(&gs_jit_slots_once, gs_jit_slots_make);
+    pthread_setspecific(gs_jit_slots_key, NULL);
+#endif
+}
+
 const GooseJitSymbol *goose_jit_symbols(void) {
-    static GooseJitSymbol gs_jit_symbols[256];
+    static GooseJitSymbol gs_jit_symbols[512];
     static int ready = 0;
     if (!ready) {
 #define GS_JIT_SYMBOL(f) { #f, (const void *)f },
@@ -231,6 +278,7 @@ const GooseJitSymbol *goose_jit_symbols(void) {
             GS_JIT_SYMBOL(free)
             GS_JIT_SYMBOL(abs)
             GS_JIT_SYMBOL(_setjmp)
+            GS_JIT_SYMBOL(gs_jit_tls_slot)
 #define GS_JIT_MATH(fn) GS_JIT_SYMBOL(fn) GS_JIT_SYMBOL(fn##f)
             GS_JIT_MATH(sqrt)
             GS_JIT_MATH(sin)
@@ -281,10 +329,12 @@ int goose_jit_run(int (*entry)(int, char **), void (*cleanup)(void),
     gs_jit_resource_dir = resource_dir;
     gs_thread_cap = INT64_MAX;
     gs_jit_status = 0;
+    gs_jit_slots_reset();
     if (!setjmp(gs_jit_jump)) gs_jit_status = entry(argc, argv);
     fflush(NULL);
     gs_rt_release();
     cleanup();
+    gs_jit_slots_reset();
     gs_jit_resource_dir = NULL;
     return gs_jit_status;
 }
