@@ -21,49 +21,75 @@ def reaches(edges,entry,goal,removed=None):
   seen.add(b);todo.extend(z for n,z in enumerate(edges[b]) if (b,n)!=removed)
  return False
 
+def decodes(defs):
+ # Each nullable decode `select (icmp eq raw, 0), 0, (iadd base, raw)`:
+ # select value -> (raw offset, chosen non-null arm).
+ zero=lambda v:bool(re.fullmatch(r'iconst\.i\d+ 0',defs.get(v,'')))
+ out={}
+ for value,d in defs.items():
+  m=re.fullmatch(r'select (v\d+), (v\d+), (v\d+)',d)
+  if not m:continue
+  predicate,yes,no=m.groups();c=re.fullmatch(r'icmp (eq|ne) (v\d+), (v\d+)',defs.get(predicate,''))
+  if not c or zero(c[2])==zero(c[3]):continue
+  raw=c[3] if zero(c[2]) else c[2];null,chosen=(yes,no) if c[1]=='eq' else (no,yes)
+  address=re.fullmatch(r'iadd (v\d+), (v\d+)',defs.get(chosen,'').split(' = ')[-1])
+  if zero(null) and address and raw in address.groups():out[value]=(raw,chosen)
+ return out
+
 def check_chosen_uses(old,new,name):
+ # old is the IR after be/opt at -O0 and new at -O1, both from the compiler
+ # under test: -O0 keeps every nullable decode, and has the same functions,
+ # blocks and value names. Facts aside, new must be old with uses of a decode
+ # replaced by its chosen arm (a test of the decode by a test of its offset),
+ # the defs left dead dropped, a chosen arm's def free to move, and nothing
+ # else changed; each replaced use must sit behind a nonzero edge of a test
+ # of that offset; no recursive call may still pass a decode.
  previous=target(old,name);current=dict(target(new,name));assert previous and len(previous)==len(current),'missing target identity'
+ bare=lambda line:re.sub(r'^(v\d+) ![^=]*(?= = )',r'\1',line)
  evidence=[]
  for symbol,body in previous:
   assert symbol in current,'changed function identity';after=current[symbol]
-  defs=dict(re.findall(r'^\s*(v\d+) = ([^\n]+)$',body,re.M));newdefs=dict(re.findall(r'^\s*(v\d+) = ([^\n]+)$',after,re.M))
-  calls=lambda text:re.findall(r'^\s*(v\d+) = call %'+re.escape(symbol)+r'\(([^)]*)\)$',text,re.M)
-  oldcalls=calls(body);newcalls=calls(after);assert len(oldcalls)==len(newcalls)==2,'expected both recursive uses'
+  pat=r'^\s*(v\d+)(?: ![^=\n]*)? = ([^\n]+)$'
+  defs=dict(re.findall(pat,body,re.M));newdefs=dict(re.findall(pat,after,re.M))
+  dec=decodes(defs);sub={v:chosen for v,(raw,chosen) in dec.items()};floating=set(sub.values())
   blocks,edges=graph(body);newblocks,newedges=graph(after);assert edges==newedges,'changed target CFG';entry=next(iter(blocks))
-  for (result,args),(newresult,newargs) in zip(oldcalls,newcalls):
-   assert result==newresult,'changed call identity';expected=args.split(', ');changed=0
-   useblock=next(b for b,lines in blocks.items() if any(line.startswith(result+' = call ') for line in lines))
-   assert any(line.startswith(result+' = call ') for line in newblocks[useblock]),'call moved to a different block'
-   for arg,value in enumerate(expected):
-    select=re.fullmatch(r'select (v\d+), (v\d+), (v\d+)',defs.get(value,''))
-    if not select:continue
-    predicate,yes,no=select.groups();compare=re.fullmatch(r'icmp (eq|ne) (v\d+), (v\d+)',defs.get(predicate,''));assert compare,'missing exact offset predicate'
-    cc,a,z=compare.groups();zero=lambda v:bool(re.fullmatch(r'iconst\.i\d+ 0',defs.get(v,'')))
-    assert zero(a)!=zero(z),'ambiguous zero comparison';raw=z if zero(a) else a
-    null,chosen=(yes,no) if cc=='eq' else (no,yes);assert zero(null),'missing nullable zero arm'
-    address=re.fullmatch(r'iadd (v\d+), (v\d+)',defs.get(chosen,''));assert address and raw in address.groups(),'missing exact storage address addition'
-    assert newdefs.get(chosen)==defs[chosen],'chosen address calculation changed'
-    assert newdefs.get(raw)==defs[raw],'raw offset definition changed'
-    gates=[]
-    for b,lines in blocks.items():
-     guard=re.fullmatch(r'brif '+raw+r', block(\d+)(?:\([^)]*\))?, block(\d+)(?:\([^)]*\))?',lines[-1])
-     if not guard:continue
-     nonnull,nullblock=map(int,guard.groups())
-     if nonnull!=nullblock and nonnull!=entry and reaches(edges,entry,useblock) and not reaches(edges,entry,useblock,(b,0)):
-      gates.append((b,nonnull))
-    assert gates,'no exact nonzero edge dominates old use'
-    expected[arg]=chosen;changed+=1;evidence.append(dict(function=symbol,call_result=result,argument=arg,old_selected=value,chosen=chosen,raw=raw,guard_edges=gates))
-   assert changed==1,'expected one nullable argument per recursive call'
-   assert newargs.split(', ')==expected,'exact chosen arm not used or unrelated argument changed'
- assert len(evidence)==2*len(previous),'missing replaced uses'
+  used=set(re.findall(r'\bv\d+\b',re.sub(r'^\s*v\d+(?: ![^=\n]*)? = ','',after,flags=re.M)))
+  def guarded(raw,useblock):
+   for b,lines in newblocks.items():
+    g=re.fullmatch(r'brif '+raw+r', block(\d+)(?:\([^)]*\))?, block(\d+)(?:\([^)]*\))?',lines[-1])
+    if g and g[1]!=g[2] and int(g[1])!=entry and not reaches(newedges,entry,useblock,(b,0)):return True
+   return False
+  def rewrite(rhs):return re.sub(r'\bv\d+\b',lambda m:sub.get(m[0],m[0]),rhs)
+  defined=lambda line:(re.match(r'(v\d+) = ',line) or [None,None])[1]
+  for v in floating&used:
+   assert v in newdefs and bare(newdefs[v]) in (defs[v],rewrite(defs[v])),f'{symbol}: chosen arm {v} changed'
+  for b,lines in blocks.items():
+   have=[bare(x) for x in newblocks[b] if defined(bare(x)) not in floating];i=0
+   for line in (bare(x) for x in lines):
+    if defined(line) in floating:continue
+    lhs,sep,rhs=line.rpartition(' = ') if defined(line) else ('','',line)
+    br=re.fullmatch(r'brif (v\d+), (.*)',rhs)
+    r=lhs+sep+(f'brif {dec[br[1]][0]}, {br[2]}' if br and br[1] in dec else rewrite(rhs))
+    if i<len(have) and have[i]==line:i+=1
+    elif i<len(have) and have[i]==r:
+     i+=1
+     for v in ([] if br else set(re.findall(r'\bv\d+\b',rhs))&set(sub)):
+      assert guarded(dec[v][0],b),f'{symbol} block{b}: {v} replaced by {sub[v]} without a nonzero test of {dec[v][0]} before it'
+      call=re.fullmatch(r'(v\d+) = call %([^(]*)\((.*)\)',r)
+      if call:evidence.append(dict(function=symbol,block=b,call=call[1],old_selected=v,chosen=sub[v],raw=dec[v][0]))
+    else:
+     assert defined(line) and defined(line) not in used,f'{symbol} block{b}: {line!r} changed or dropped while used'
+   assert i==len(have),f'{symbol} block{b}: {have[i]!r} is not in the -O0 IR'
+  for result,args in re.findall(r'^\s*(v\d+) = call %[^ (]*_'+name+r'(?:__self)?\(([^)]*)\)$',after,re.M):
+   assert not set(args.split(', '))&set(dec),f'{symbol}: {result} still passes a nullable decode'
+ assert len(evidence)>=2,'fewer than two recursive uses replaced'
  return evidence
 
-def digest(path):return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 p=Path(__file__).resolve().parents[4]
 fixtures=Path(__file__).resolve().parent
 ap=argparse.ArgumentParser(description=__doc__)
 ap.add_argument('--honkc',type=Path,required=True)
-ap.add_argument('--baseline-honkc',type=Path,required=True)
+ap.add_argument('--baseline-honkc',type=Path,help='a compiler to compare -O0 output with byte for byte (none mode)')
 ap.add_argument('--out',type=Path,required=True)
 ap.add_argument('--native',action='store_true')
 a=ap.parse_args();shutil.rmtree(a.out,ignore_errors=True);a.out.mkdir(parents=True);rows=[]
@@ -106,20 +132,22 @@ for name,case in cases.items():
     if not targets:raise ValueError('missing recursive target function')
     row['target_decoded_guards']=sum(decoded_guards(body) for _,body in targets)
     row['decoded_recursive_arguments']=sum(len(set(re.findall(r'^\s*(v\d+) = select v\d+, v\d+, v\d+$',body,re.M)) & set(re.findall(r'\bv\d+\b',' '.join(re.findall(r'call %[^\n]+',body))))) for _,body in targets)
-    # Real event, successful checker alias transport and real guard rewrite.
-    br=subprocess.run([str(a.baseline_honkc.resolve()),*command[1:]],cwd=p,env=env,capture_output=True,text=True,timeout=120)
-    (directory/'baseline.stderr.log').write_text(br.stderr);bp,bq=parts(br.stderr)
-    assert br.returncode==0 and br.stdout==case['stdout'] and bp==pre,'baseline behavior or before-IR changed'
-    # The before/after comparison needs a baseline without the rewrite: one
-    # identical to the candidate (the gate's invocation) has no before.
-    same=digest(a.baseline_honkc)==digest(a.honkc)
-    row['chosen_recursive_uses']=None if same else check_chosen_uses(bq,post,case['target'])
-    row['ok']=row['ok'] and len(events)>=2 and sum(e['maps']>0 and e['uses']>0 for e in events)>=2 and row['target_decoded_guards']==0 and row['decoded_recursive_arguments']==0 and (same or len(row['chosen_recursive_uses'])==2)
+    # Real event, successful checker alias transport and real guard rewrite,
+    # judged against the same compiler's -O0 IR (no other compiler needed).
+    ref=directory/'O0';ref.mkdir();renv=dict(env,TMPDIR=str(ref.resolve())) if a.native else env
+    br=subprocess.run([*command[:4],'-O0',*command[5:]],cwd=p,env=renv,capture_output=True,text=True,timeout=120)
+    (ref/'stderr.log').write_text(br.stderr);bp,bq=parts(br.stderr);(ref/'after.clif').write_text(bq)
+    bare=lambda ir:re.sub(r' ![^=\n]*(?= = )','',re.sub(r'^zero-eq: .*\n','',ir,flags=re.M))
+    assert br.returncode==0 and br.stdout==case['stdout'] and bare(bp)==bare(pre),'-O0 behavior or before-IR (facts aside) differs'
+    row['chosen_recursive_uses']=check_chosen_uses(bq,post,case['target'])
+    row['ok']=row['ok'] and len(events)>=2 and sum(e['maps']>0 and e['uses']>0 for e in events)>=2 and row['target_decoded_guards']==0 and row['decoded_recursive_arguments']==0 and len(row['chosen_recursive_uses'])>=2
    if mode=='none':
-    br=subprocess.run([str(a.baseline_honkc.resolve()),*command[1:]],cwd=p,env=env,capture_output=True,text=True,timeout=120)
-    (directory/'baseline.stderr.log').write_text(br.stderr);bp,bq=parts(br.stderr)
-    row['baseline_none_ir_unchanged']=br.returncode==r.returncode and br.stdout==r.stdout and bp==pre and bq==post
-    row['ok']=row['ok'] and not events and row['baseline_none_ir_unchanged']
+    row['ok']=row['ok'] and not events
+    if a.baseline_honkc:
+     br=subprocess.run([str(a.baseline_honkc.resolve()),*command[1:]],cwd=p,env=env,capture_output=True,text=True,timeout=120)
+     (directory/'baseline.stderr.log').write_text(br.stderr);bp,bq=parts(br.stderr)
+     row['baseline_none_ir_unchanged']=br.returncode==r.returncode and br.stdout==r.stdout and bp==pre and bq==post
+     row['ok']=row['ok'] and row['baseline_none_ir_unchanged']
    if a.native:
     kept=re.findall(r'^x64: kept (.+)$',r.stderr,re.M)
     if len(kept)!=1:raise ValueError('missing retained executable')

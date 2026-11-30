@@ -1,11 +1,14 @@
 # Checked saved relative-null guards
 
-Run with a candidate compiler and the exact source-base compiler:
+Run with the compiler under test (gate.py runs both):
 
 ```sh
-python3 honkc/opt/testdata/saved_relative_null/run.py --honkc /path/to/candidate --baseline-honkc /path/to/baseline --out /tmp/saved-relative-ir
-python3 honkc/opt/testdata/saved_relative_null/run.py --native --honkc /path/to/candidate --baseline-honkc /path/to/baseline --out /tmp/saved-relative-native
+python3 honkc/opt/testdata/saved_relative_null/run.py --honkc /path/to/honkc --out /tmp/saved-relative-ir
+python3 honkc/opt/testdata/saved_relative_null/run.py --native --honkc /path/to/honkc --out /tmp/saved-relative-native
 ```
+
+`--baseline-honkc <compiler>` adds a byte-for-byte comparison of the none
+mode's IR and behavior with another compiler's.
 
 Use a fresh output directory and the repository memory guard. This runner has
 no external package dependencies and never imports proof authority. It keeps
@@ -21,8 +24,12 @@ The documented fact-before mode disables optimization, so it requires one
 unoptimized dump and checks behavior/facts without claiming consumption. The
 proven/after recursive cases require actual minted events, successful map
 transport and consumption, absent decoded-pointer truth guards, and decoded
-pointers retained as recursive arguments. None requires byte-exact pre/post IR
-and behavior against the supplied baseline, with no events.
+pointers retained as recursive arguments. Their before/after comparison is
+self-contained: the same compiler's IR after be/opt at -O0, which keeps every
+nullable decode, is the before. Facts aside, the -O1 IR must be it with uses
+of a decode replaced by the decode's chosen (non-null) arm, each behind a
+nonzero test of its offset, dead defs dropped and nothing else changed, and
+no recursive call may still pass a decode. None requires no events.
 
 Native repeats proven/none (six runs), keeps binaries and checks the same
 consumption and output properties. Width/layout validation controls remain in

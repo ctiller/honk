@@ -131,7 +131,8 @@ RUNNERS = {
         ["--honkc", "{honkc}", "--baseline-honkc", "{honkc}", "--out", "{out}"],
     ],
     "honkc/opt/testdata/saved_relative_null/run.py": [
-        ["--honkc", "{honkc}", "--baseline-honkc", "{honkc}", "--out", "{out}", "--native"],
+        ["--honkc", "{honkc}", "--out", "{out}", "--native"],
+        ["--honkc", "{honkc}", "--out", "{out}"],
     ],
     "honkc/opt/testdata/stride_reuse/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}", "--validation"],
