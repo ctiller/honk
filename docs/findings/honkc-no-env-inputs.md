@@ -2,9 +2,8 @@
 
 The project owner has banned honkc from reading environment variables
 (a command's options are its only configuration; no document in `docs/`
-says so yet), and the gate's `noenv` item
-(`honkc/gate/noenv.py`) fails on every read. The spec and the acceptance
-suite still name two as inputs:
+says so yet). The spec and the acceptance suite still name two as
+inputs:
 
 - `docs/design/07.1-commands.md` §7.1, "A command's inputs are ... and the
   environment variables `HONK_STDLIB` (language §11.1) and `HONK_CC` (the

@@ -1,0 +1,183 @@
+"""Each testdata runner land.py runs: the argv lists it runs with after
+`python3 <run.py>`, one run per list, with {honkc}, {out} (a fresh directory
+per run), {root} (the repository) and {honkfmt} (honkfmt, built with honkc)
+substituted. A runner under honkc/**/testdata/ missing here is reported."""
+
+RUNNERS = {
+    "honkc/bce/testdata/format_capacity/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/bce/testdata/overflow/run.py": [
+        ["--honkc", "{honkc}"],
+        ["--honkc", "{honkc}", "--x64"],
+    ],
+    "honkc/bce/testdata/signed_division/run.py": [
+        ["--honkc", "{honkc}"],
+    ],
+    "honkc/be/testdata/a64/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/be/testdata/checked_reduction_width/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/be/testdata/conditional_reduction/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}", "--expect", "candidate"],
+    ],
+    "honkc/be/testdata/float_wrap/run.py": [
+        ["--compiler", "{honkc}", "--out", "{out}", "--expect", "candidate"],
+    ],
+    "honkc/be/testdata/lane_forward/run.py": [
+        ["--compiler", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/be/testdata/packed_float/run.py": [
+        ["--compiler", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/be/testdata/packed_forward/run.py": [
+        ["--compiler", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/be/testdata/packed_span/run.py": [
+        ["--compiler", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/be/testdata/pool_null/run.py": [
+        ["--compiler", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/be/testdata/vector_m2r/run.py": [
+        ["--compiler", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/cg/testdata/evaluation_order/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/cg/testdata/value_semantics/run.py": [
+        ["--honkc", "{honkc}"],
+    ],
+    "honkc/driver/testdata/dstack_alloc/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/driver/testdata/levels/run.py": [
+        ["--honkc", "{honkc}"],
+    ],
+    "honkc/driver/testdata/fix_evidence/run.py": [
+        ["--honkc", "{honkc}", "--honkfmt", "{honkfmt}"],
+    ],
+    "honkc/front/testdata/loader_current_dir/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/front/testdata/source_spans/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/opt/testdata/aggregate_pack/run.py": [
+        ["--compiler", "{honkc}", "--out", "{out}", "--expect", "candidate"],
+    ],
+    "honkc/opt/testdata/global_scalars/run.py": [
+        ["--compiler", "{honkc}", "--out", "{out}", "--expect", "candidate"],
+    ],
+    "honkc/opt/testdata/metadata_reuse/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/opt/testdata/opportunities/run.py": [
+        ["--compiler", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/opt/testdata/relative_null/run.py": [
+        ["--honkc", "{honkc}", "--baseline-honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/opt/testdata/relative_query/run.py": [
+        ["--honkc", "{honkc}", "--baseline-honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/opt/testdata/relative_read_query/run.py": [
+        ["--compiler", "{honkc}", "--baseline", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/opt/testdata/relative_store/run.py": [
+        ["--honkc", "{honkc}", "--baseline-honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/opt/testdata/saved_relative_null/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}", "--native"],
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/opt/testdata/stride_reuse/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}", "--validation"],
+    ],
+    "honkc/proof/testdata/enum_discharge/run.py": [
+        ["--honkc", "{honkc}"],
+    ],
+    "honkc/tc/testdata/block_function_lends/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/call_tyargs/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/callee_empty_joins/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/callee_empty_slots/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/captured_parameter_lends/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/const_append/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/constant_types/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/default_field_identity/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/default_type_arguments/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/effect_defaults/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/exclusive_escape/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/exclusive_lends/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/global_extents/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/handler_lifetime/run.py": [
+        ["--honkc", "{honkc}"],
+    ],
+    "honkc/tc/testdata/holder_reset/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/init_order_constants/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/local_type_scopes/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/method_receivers/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/mixed_string_branches/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/nominal_defaults/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/nominal_lexical/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/optional_branch_context/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/owned_parameter_moves/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/owner_relay/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/scalar_ref_holders/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/self_array_holders/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/whole_array_borrow/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+}

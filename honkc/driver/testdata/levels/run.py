@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What each optimization level promises, observed (tools §7.1, targets §5.3).
 
-Each program in levels/ makes an index, slice or overflow check fail at run time,
+Each program here makes an index, slice or overflow check fail at run time,
 behind evidence that claims it cannot: sorry, fuzz, an admitted `requires`,
 a `requires` a caller (or its caller) discharges by sorry or fuzz, an
 `ensures` assumed by sorry, a global's refinement assumed by sorry, or
@@ -10,7 +10,7 @@ and -O2. Where the evidence's tier may not drive optimization at that
 level, the check must fire: exit status 70, nothing on stdout. Anything
 else (a crash, a wrong value, a clean exit) fails.
 
-  honkc/gate/levels.py --honkc <honkc> --stdlib <dir> [--cap <cap.sh>]
+  honkc/driver/testdata/levels/run.py --honkc <honkc> [--stdlib <dir>]
 """
 import argparse, os, subprocess, sys
 from pathlib import Path
@@ -38,7 +38,7 @@ BACKENDS = {"c": [], "x64": ["--backend", "x64"], "ir": ["--backend", "ir"]}
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--honkc", required=True)
-    ap.add_argument("--stdlib", required=True)
+    ap.add_argument("--stdlib", default=str(HERE.parents[3] / "stdlib"))
     ap.add_argument("--cap", default=None, help="a capping wrapper: <cap> <mem> timeout <s> cmd...")
     a = ap.parse_args()
     env = {k: v for k, v in os.environ.items() if not k.startswith("HONK")}
@@ -47,7 +47,7 @@ def main():
     for probe, (extra, must) in PROBES.items():
         for bname, bflags in BACKENDS.items():
             for level in ["-O0", "-O1", "-O2"]:
-                cmd = [a.honkc, "run", *bflags, level, *extra, "--stdlib", a.stdlib, str(HERE / "levels" / probe)]
+                cmd = [a.honkc, "run", *bflags, level, *extra, "--stdlib", a.stdlib, str(HERE / probe)]
                 if a.cap:
                     cmd = [a.cap, "4G", "timeout", "300", *cmd]
                 p = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=600)

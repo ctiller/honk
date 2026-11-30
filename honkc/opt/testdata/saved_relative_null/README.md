@@ -1,6 +1,6 @@
 # Checked saved relative-null guards
 
-Run with the compiler under test (gate.py runs both):
+Run with the compiler under test (land.py runs both):
 
 ```sh
 python3 honkc/opt/testdata/saved_relative_null/run.py --honkc /path/to/honkc --out /tmp/saved-relative-ir
