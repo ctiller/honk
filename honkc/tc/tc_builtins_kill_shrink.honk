@@ -71,7 +71,7 @@ fn gos_partial_array_shrink(at: i64) -> bool {
 }
 
 // honk0's closure over the variables a shrink meets.
-fn gos_scan_var(c: i64, op: i64, what: i64, vd: i64, bound: i64, arrtype: i64, v: i64) {
+fn gos_scan_var(c: i64, op: i64, what: i64, vd: i64, bound: i64, arrtype: i64, arr: i64, v: i64) {
     let vty = core::Core::vardefs()[v].ty;
     if vty < 0 {
         return;
@@ -99,6 +99,8 @@ fn gos_scan_var(c: i64, op: i64, what: i64, vd: i64, bound: i64, arrtype: i64, v
         let pt = tc::pointee_of(t);
         let byte_view = core::Core::vardefs()[v].ref_prov.byte_view;
         let into = !path && tc::shrink_may_free(vd, bound, true, pt, byte_view)
+            && !(bound < 0 && !byte_view && tail_spares(arr, arrtype, pt))
+            && !(bound < 0 && exact_sibling_ref(v, vd, c))
             && tc::ref_may_point_into(v, vd, true, bound);
         var held: i64 = -1;
         if bk_is_ref(t) {
@@ -157,7 +159,7 @@ fn gos_scan_var(c: i64, op: i64, what: i64, vd: i64, bound: i64, arrtype: i64, v
                 m.append("cannot call ");
                 m.append(core::text(mc1));
                 m.append(": it shrinks ");
-                m.append(core::text(what));
+                m.append(core::text(tc::call_shrunk_what(mc0, vd, what)));
                 m.append(" while ");
                 m.append(core::text(vname));
                 m.append(" is still used: ");
@@ -248,7 +250,7 @@ fn gos_scan_var(c: i64, op: i64, what: i64, vd: i64, bound: i64, arrtype: i64, v
             m.append("cannot call ");
             m.append(core::text(written));
             m.append(": it shrinks ");
-            m.append(core::text(what));
+            m.append(core::text(tc::call_shrunk_what(mc0, vd, what)));
             m.append(" while ");
             m.append(core::text(vn0));
             m.append(" is still used: ");
@@ -280,14 +282,15 @@ fn gos_scan_var(c: i64, op: i64, what: i64, vd: i64, bound: i64, arrtype: i64, v
         var m: u8[>..] = [];
         m.append("cannot call ");
         m.append(core::text(mc1));
+        let shrunk = tc::call_shrunk_what(mc0, vd, what);
         m.append(": it shrinks ");
-        m.append(core::text(what));
+        m.append(core::text(shrunk));
         m.append(" while ");
         m.append(core::text(vn));
         m.append(" is still used, and ");
         m.append(core::text(vn));
         m.append(" may refer into ");
-        m.append(core::text(what));
+        m.append(core::text(shrunk));
         m.append(" (§9.6)");
         tc::error_line(at, core::intern(m));
     }
@@ -335,13 +338,13 @@ fn grow_only_shrink_at(c: i64, op: i64, vd: i64, target: GrowShrinkTarget) {
                 while ci >= 0 {
                     let comp = core::at(comps, ci);
                     if comp >= 0 {
-                        tc::gos_scan_var(c, op, what, vd, bound, arrtype, comp);
+                        tc::gos_scan_var(c, op, what, vd, bound, arrtype, arr, comp);
                     }
                     ci -= 1;
                 }
             }
         }
-        tc::gos_scan_var(c, op, what, vd, bound, arrtype, v);
+        tc::gos_scan_var(c, op, what, vd, bound, arrtype, arr, v);
     };
     if viaclass {
         tc::Tc::st().shrunkclass = saved_shrunkclass;
@@ -354,9 +357,233 @@ fn grow_only_shrink_at(c: i64, op: i64, vd: i64, target: GrowShrinkTarget) {
     if core::Core::vardefs()[vd].is_global {
         tc::note_global_shrink(c, prefix2, vd, bound);
     }
-    tc::note_live_views(c, prefix2, vd, what, true, bound);
+    tc::note_live_views(c, prefix2, vd, what, true, bound, tc::call_shrunk_what(c, vd, what), arr);
     tc::note_shrink(vd, bound, core::ShrinkBalance.Unbalanced);
     tc::note_shrink_order(vd, bound);
     tc::Tc::st().shrunkclass = saved_shrunkclass;
     tc::Tc::st().shrunkclasstype = saved_shrunkclasstype;
+}
+
+// The call in v's own function through which a member call `call` of the
+// innermost frame is reached: callers between them that do not see v
+// (a generic function, a helper a field default calls) run within that
+// call, which is the excl use v is live across (§5.1, §9.6).
+fn outermost_member_call(v: i64, call: i64) -> i64 {
+    let v_depth = tc::depth(v);
+    let min_scope = if v_depth - 1 > 0 {
+        v_depth - 1
+    } else {
+        0
+    };
+    var ocall = call;
+    var fi = tc::Tc::frames().len - 2;
+    while fi >= 0 {
+        let g = tc::Tc::frames()[fi + 1];
+        let outer = tc::Tc::frames()[fi];
+        if outer.sf < 0 || outer.call < 0 || g.isfunval || outer.isfunval
+            || v_depth > outer.scopebase || tc::is_region_fn(outer.sf) {
+            break;
+        }
+        let of = core::Core::functions()[outer.sf];
+        if of.is_nested && of.body >= 0
+            && tc::mentions_name(of.body, core::Core::vardefs()[v].name, min_scope, tc::tcb_seen_new()) {
+            break;
+        }
+        ocall = outer.call;
+        fi -= 1;
+    }
+    return ocall;
+}
+
+// What a call's message says it shrinks: the one `excl` argument of `call`
+// written as a field path of `vd` (`each(excl s.items)` shrinks s.items),
+// or `what` (§5.1).
+fn call_shrunk_what(call: i64, vd: i64, what: i64) -> i64 {
+    if call < 0 || vd < 0 || what != tc::var_display(vd) {
+        return what;
+    }
+    var args = core::empty();
+    match core::Core::nodes()[call].kind {
+        Call c => {
+            args = c.args;
+        },
+        _ => {
+            return what;
+        },
+    }
+    var found = -1;
+    for i in 0..core::len(args) {
+        let a = core::at(args, i);
+        if !core::has_excl_at(a) {
+            continue;
+        }
+        var n = a;
+        var path = false;
+        loop {
+            match core::Core::nodes()[n].kind {
+                Dot d => {
+                    n = d.obj;
+                    path = true;
+                },
+                _ => {
+                    break;
+                },
+            }
+        }
+        var root = -1;
+        match core::Core::nodes()[n].kind {
+            Ident x => {
+                root = core::Core::nodes()[n].vdef;
+            },
+            _ => {},
+        }
+        if root == vd {
+            if found >= 0 {
+                return what;
+            }
+            found = if path {
+                a
+            } else {
+                -2
+            };
+        }
+    }
+    return if found >= 0 {
+        tc::expr_str(found)
+    } else {
+        what
+    };
+}
+
+// Shrinking `arr`, a tail field of the root whose whole type is `whole`,
+// frees only that array's elements: a reference whose pointee neither fits
+// inside them nor holds the array refers to a sibling field, or to another
+// variable it was merged with, and not into the shrunk elements (§5.1
+// rule 4).
+fn tail_spares(arr: i64, whole: i64, pt: i64) -> bool {
+    if arr < 0 || whole < 0 || pt < 0 || tc::type_eq(arr, whole) || !tc::is_array_type(arr)
+        || tc::is_void_type(pt) {
+        return false;
+    }
+    // Conservative in const and in enum shape: a `const T&` view can point
+    // at a `T&` element, a variant reference into an enum's elements.
+    return !tc::may_hold_value_of(arr, pt) && !tc::may_hold_value_of(pt, arr);
+}
+
+// The field path of place `n` within variable `root` (`s.a.b` is ".a.b",
+// `s` itself ""), through struct fields held in place only; 0 when `n` is
+// no such place.
+fn place_field_path(n0: i64, root: i64) -> i64 {
+    var n = tc::lent(n0);
+    var names = core::empty();
+    loop {
+        match core::Core::nodes()[n].kind {
+            Dot d => {
+                let ot = core::Core::nodes()[d.obj].expr_type;
+                if ot < 0 || !tc::is_struct_type(ot) {
+                    return 0;
+                }
+                names = core::push(names, d.name);
+                n = d.obj;
+            },
+            Ident x => {
+                if core::Core::nodes()[n].vdef != root {
+                    return 0;
+                }
+                break;
+            },
+            _ => {
+                return 0;
+            },
+        }
+    }
+    var t: u8[>..] = [];
+    var i = core::len(names) - 1;
+    while i >= 0 {
+        t.append(".");
+        t.append(core::text(core::at(names, i)));
+        i--;
+    }
+    return core::intern(t);
+}
+
+// Whether field paths a and b (each "" or ".f.g") name disjoint storage:
+// neither is the other or a prefix of it at a field boundary.
+fn field_paths_disjoint(a: i64, b: i64) -> bool {
+    let x = core::text(a);
+    let y = core::text(b);
+    let n = if x.len < y.len {
+        x.len
+    } else {
+        y.len
+    };
+    if x[..n] != y[..n] {
+        return true;
+    }
+    let longer = if x.len > y.len {
+        x
+    } else {
+        y
+    };
+    return longer.len > n && longer[n] != '.';
+}
+
+// A `let` reference bound exactly to a field of `root` beside the field the
+// shrink `c` names as its receiver: an exact reference to a sibling field
+// does not refer into the shrunk elements (§5.1 rule 4).
+fn exact_sibling_ref(v: i64, root: i64, c: i64) -> bool {
+    let d = core::Core::vardefs()[v];
+    if d.is_var || !d.ref_root_known || d.ty < 0 || !bk_is_ref(d.ty) || d.ref_prov.byte_view
+        || core::len(d.ref_prov.roots.alts) != 1 || d.ref_prov.roots.unknown || v >= tc::Tc::var_info().len {
+        return false;
+    }
+    let a = core::roots_alt(d.ref_prov.roots, 0);
+    if a.root != root || !a.exact || a.slotread || a.classread || a.projected || a.from_ >= 0 {
+        return false;
+    }
+    let decl = tc::Tc::var_info()[v].decl;
+    if decl < 0 {
+        return false;
+    }
+    var init = -1;
+    match core::Core::nodes()[decl].kind {
+        VarDecl x => {
+            if x.is_var || core::len(x.names) != 1 || core::len(x.inits) != 1 {
+                return false;
+            }
+            init = core::at(x.inits, 0);
+        },
+        _ => {
+            return false;
+        },
+    }
+    // Only a builtin shrink's receiver is the place it shrinks.
+    let ci = core::Core::nodes()[c].call_info;
+    if ci < 0 {
+        return false;
+    }
+    let kind = core::Core::callinfos()[ci].builtin;
+    if kind != core::kind_index(core::BuiltinKind.Pop) && kind != core::kind_index(core::BuiltinKind.PopN)
+        && kind != core::kind_index(core::BuiltinKind.Resize) && kind != core::kind_index(core::BuiltinKind.Clear) {
+        return false;
+    }
+    var recv = -1;
+    match core::Core::nodes()[c].kind {
+        Call x => {
+            match core::Core::nodes()[x.callee].kind {
+                Dot cd => {
+                    recv = cd.obj;
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    if init < 0 || recv < 0 {
+        return false;
+    }
+    let rp = place_field_path(init, root);
+    let qp = place_field_path(recv, root);
+    return rp != 0 && qp != 0 && core::text(rp).len > 0 && core::text(qp).len > 0
+        && field_paths_disjoint(rp, qp);
 }
