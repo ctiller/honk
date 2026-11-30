@@ -83,8 +83,8 @@ proved and validated ones (driver `stage_passes.honk`, `be/opt/opt.honk`'s
 
 | pass | where | status |
 |---|---|---|
-| front-end optimizer: inlining, folding, base-case copying, global constants, loop shaping | `honkc/opt` (`opt_mod.honk`) | unverified: no validator |
-| reachability; tail-recursion elimination, which gives `become` its frame | `honkc/opt` | required: runs at every trust |
+| front-end optimizer: inlining, base-case copying, loop shaping | `honkc/opt` (`opt_mod.honk`) | unverified: no validator |
+| reachability; tail-recursion elimination, which gives `become` its frame; folding (with nothing inlined), which gives literal expressions their meaning (language §6.2, §6.3) | `honkc/opt` | required: runs at every trust |
 | aggregate pack, global scalars, metadata reuse, stride reuse, pool origin | `honkc/opt/*_pass.honk` (driver `stage_ir.honk`) | validated: each plan accepted by its own checker (`*_check.honk`, `pool_origin.honk`'s `check`) |
 | every `be/opt` pass, `vector` included | `be/opt` | validated (`pass_note` names each validator) |
 | the C backend (`cg`) and the host C compiler; `be/lower`, isel, `be/ra` | | the backend itself, not an optional pass |
