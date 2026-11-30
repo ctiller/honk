@@ -40,7 +40,7 @@ Items:
             -fsanitize=address,undefined, run against its oracle (cgate.py)
   c-jit-<level>  the same C run in process through libtcc (cgate.py)
 """
-import argparse, concurrent.futures, os, re, shutil, subprocess, sys
+import argparse, concurrent.futures, os, re, shutil, subprocess, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -507,7 +507,9 @@ def main():
     only = set(a.only.split(",")) if a.only else None
     for name, fn in items:
         if only is None or name in only or any(name.startswith(o) for o in only):
+            t0 = time.monotonic()
             fn()
+            print(f"    time: {name} {time.monotonic() - t0:.0f}s", flush=True)
     total = sum(f for _, f in g.results)
     print(f"gate: {len(g.results)} items, {sum(1 for _, f in g.results if f)} failing, {total} failure(s)")
     return 1 if total else 0
