@@ -423,7 +423,9 @@ extern long double strtold (const char *__nptr, char **__endptr);
 
 #define INCLUDE_STACK_SIZE  32
 #define IFDEF_STACK_SIZE    64
-#define VSTACK_SIZE         512
+/* honk0 passes a flattened aggregate as one argument per field: honki has
+   calls of over 700 arguments, each a value on this stack. */
+#define VSTACK_SIZE         8192
 #define STRING_MAX_SIZE     1024
 #define TOKSTR_MAX_SIZE     256
 #define PACK_STACK_SIZE     8
