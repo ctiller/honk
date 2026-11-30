@@ -52,20 +52,21 @@ def parse_value(s, i):
             out.append(l[len(indent):] if l.startswith(indent) else "")
         return "\n".join(out), e + 3
     if s[i] == '"':
-        out, j = [], i + 1
+        # (a string is bytes: `\xNN` is one byte, language 2.2)
+        out, j = bytearray(), i + 1
         esc = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "\\": "\\", '"': '"', "'": "'"}
         while s[j] != '"':
             if s[j] == "\\":
                 if s[j + 1] == "x":
-                    out.append(chr(int(s[j + 2:j + 4], 16)))
+                    out.append(int(s[j + 2:j + 4], 16))
                     j += 4
                     continue
-                out.append(esc[s[j + 1]])
+                out += esc[s[j + 1]].encode()
                 j += 2
                 continue
-            out.append(s[j])
+            out += s[j].encode()
             j += 1
-        return "".join(out), j + 1
+        return out.decode(errors="replace"), j + 1
     if s[i] in "[{":
         close = "]" if s[i] == "[" else "}"
         items, j = [], i + 1
