@@ -3,7 +3,8 @@
 
 Each program in levels/ makes an index or overflow check fail at run time,
 behind evidence that claims it cannot: sorry, fuzz, an admitted `requires`,
-or `by { runtime_check(); }`. Every backend (C, x64, ir) runs it at -O0,
+a `requires` a caller (or its caller) discharges by sorry or fuzz, an
+`ensures` assumed by sorry, or `by { runtime_check(); }`. Every backend (C, x64, ir) runs it at -O0,
 -O1 and -O2. Where the evidence's tier may not drive optimization at that
 level, the check must fire: exit status 70, nothing on stdout. Anything
 else (a crash, a wrong value, a clean exit) fails.
@@ -23,6 +24,10 @@ PROBES = {
     "admit_requires.honk": (["--admit"], ["-O0", "-O1"]),
     "sorry_overflow.honk": ([], ["-O0", "-O1"]),
     "runtime_check_index.honk": ([], ["-O0", "-O1", "-O2"]),
+    "sorry_callsite_requires.honk": ([], ["-O0", "-O1"]),
+    "fuzz_callsite_requires.honk": ([], ["-O0", "-O1"]),
+    "sorry_requires_chain.honk": ([], ["-O0", "-O1"]),
+    "sorry_ensures.honk": ([], ["-O0", "-O1"]),
 }
 BACKENDS = {"c": [], "x64": ["--backend", "x64"], "ir": ["--backend", "ir"]}
 
