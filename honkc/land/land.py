@@ -22,9 +22,9 @@ The checks follow from what the change touches (`git diff base...HEAD`):
 Each check yields the set of cases it fails. The change lands when no
 check fails a case that passes on base and no check's count rises; it
 need not reach zero (zero is the goal of the work, not of each step).
-Base's results are read from target/land/<base sha>.json, written when the
-base itself landed; when absent they are computed from a `git archive` of
-base with --base-honkc. A landing writes target/land/<HEAD sha>.json for
+Base's results are read from <git common dir>/land/<base sha>.json, written when the
+base itself landed (shared by every worktree); when absent they are computed from a `git archive` of
+base with --base-honkc. A landing writes <git common dir>/land/<HEAD sha>.json for
 the next one. Prints one line per check and `land: yes` or `land: NO`.
 """
 import argparse, concurrent.futures, json, os, re, shutil, subprocess, sys, tempfile, threading, time
@@ -170,7 +170,7 @@ def git(root, *argv):
 
 
 def plan(changed):
-    hc = any(f.startswith(("honkc/", "stdlib/")) for f in changed)
+    hc = any(f.startswith(("honkc/", "stdlib/")) and not f.startswith("honkc/land/") for f in changed)
     tests = any(f.startswith("tests/") for f in changed)
     hk = any(f.startswith("honki/") for f in changed) or tests
     jobs = []
@@ -225,7 +225,8 @@ def main():
         if NAMES.search(line):
             static.add(f"message: {line.strip()[:80]}")
 
-    rec_dir = root / "target" / "land"
+    # Records are shared by every worktree of the repository.
+    rec_dir = (root / git(root, "rev-parse", "--git-common-dir").strip()).resolve() / "land"
     rec_dir.mkdir(parents=True, exist_ok=True)
     base_rec = rec_dir / f"{base}.json"
     cand = Run(a, root, a.honkc)
