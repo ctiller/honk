@@ -188,7 +188,7 @@ canonical: `honk0 run honkfmt/main.honk -- <file>`).
   name it; a pass with a host (`pass_host`: split_slot under mem2reg,
   sfwd under cse, tailsink under sink, dead_slots under dce,
   fold_select, plain and zero_guard under fold, select_uses under
-  simplify, selfinline under inline) is skipped with its host.
+  simplify, selfinline and baseinline under inline) is skipped with its host.
   `be/lower` records Range facts on values read from storage of index
   and refinement types (the driver hands it the refinements' bounds,
   read from their predicates before erasure loses them).

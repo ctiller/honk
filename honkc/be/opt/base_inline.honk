@@ -1,0 +1,279 @@
+// Base-case inlining's first step (Validated). A recursive function f
+// whose entry block is pure (loads allowed) and ends in a brif without
+// arguments, one target of which (its base case: no parameters, at most
+// BASE_INLINE_MAX instructions, no call, stack check or slot) returns,
+// gets a copy g: the entry as it is, the base case as it is, and in the
+// other target's place a block calling f with g's parameters and returning
+// what it returns. g computes what f does: f run again takes the same edge
+// (its entry is pure and reads what g's did), so f's calls of itself call
+// g instead. The inliner then copies g (small, not recursive itself) into
+// f at those calls: a call reaching the base case runs it in place, as a
+// C compiler's partial inlining does, the rest still call f. self_inline
+// unrolls the recursion once; this takes the leaves its copies still call.
+// base_clone_check re-derives this step from the snapshot: f is as it was
+// but for those calls, g's entry and base case f's under one renaming, its
+// other block that call.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .util;
+import .vsnap;
+import .inline;
+import .vinline;
+
+let BASE_INLINE_MAX: i64 = 16;
+
+// g's name for its origin f.
+fn base_name(f: i64, out: u8[>..]&) / { ir::Ir } {
+    out.append(ir::name_of(ir::Ir::funcs()[f].name));
+    out.append("__base");
+} by {
+    runtime_check();
+}
+
+// Whether an entry instruction of op may run once more, in a caller before
+// the call: pure, or a load.
+fn base_entry_op(op: ir::Op) -> bool {
+    return pure_op(op) || op == ir::Op.Load;
+}
+
+// Whether block b of f is a base case: no parameters, at most
+// BASE_INLINE_MAX instructions, none a call, stack check, slot address or
+// of vector type, and it returns.
+fn base_block(b: i64) -> bool / { ir::Ir } {
+    if ir::Ir::blocks()[b].params.n != 0 {
+        return false;
+    }
+    var n = 0;
+    var i = ir::Ir::blocks()[b].first;
+    while i >= 0 {
+        let x = ir::Ir::insts()[i];
+        n += 1;
+        if n > BASE_INLINE_MAX || x.op == ir::Op.Call || x.op == ir::Op.CallIndirect || x.op == ir::Op.ReturnCall
+            || x.op == ir::Op.ReturnExit || x.op == ir::Op.StackCheck || x.op == ir::Op.StackAddr || x.calls.n != 0 {
+            return false;
+        }
+        for j in 0..x.results.n {
+            if be::ty_is_vector(ir::ty_of(ir::at(x.results, j))) {
+                return false;
+            }
+        }
+        if x.next < 0 && x.op != ir::Op.Return {
+            return false;
+        }
+        i = x.next;
+    }
+    return n > 0;
+} by {
+    runtime_check();
+}
+
+// Whether base case b reads only values of the entry e (its parameters
+// and results) and its own earlier results.
+fn base_reads(f: i64, e: i64, b: i64) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var have: bool[>..<] = [];
+    have.resize(fr.nvals, false);
+    let ps = ir::Ir::blocks()[e].params;
+    for j in 0..ps.n {
+        have[ir::at(ps, j) - fr.vbase] = true;
+    }
+    for blk in [e, b] {
+        var i = ir::Ir::blocks()[blk].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            for j in 0..x.args.n {
+                if !have[ir::at(x.args, j) - fr.vbase] {
+                    return false;
+                }
+            }
+            for j in 0..x.results.n {
+                have[ir::at(x.results, j) - fr.vbase] = true;
+            }
+            i = x.next;
+        }
+    }
+    return true;
+} by {
+    runtime_check();
+}
+
+// f's base case: the position (0 or 1) of its entry brif's target that is
+// one, or -1 (f has no such entry).
+fn base_side(f: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !fr.has_body || fr.layout.n < 3 || (fr.facts >= 0 && ir::Ir::fact_cfg().check) {
+        return -1;
+    }
+    let e = ir::at(fr.layout, 0);
+    var i = ir::Ir::blocks()[e].first;
+    while i >= 0 && ir::Ir::insts()[i].next >= 0 {
+        let x = ir::Ir::insts()[i];
+        if !base_entry_op(x.op) || x.calls.n != 0 {
+            return -1;
+        }
+        for j in 0..x.results.n {
+            if be::ty_is_vector(ir::ty_of(ir::at(x.results, j))) {
+                return -1;
+            }
+        }
+        i = x.next;
+    }
+    if i < 0 || ir::Ir::insts()[i].op != ir::Op.Brif {
+        return -1;
+    }
+    let cs = ir::Ir::insts()[i].calls;
+    let t0 = ir::Ir::calls()[cs.first];
+    let t1 = ir::Ir::calls()[cs.first + 1];
+    if t0.args.n != 0 || t1.args.n != 0 || t0.dest == t1.dest || t0.dest == e || t1.dest == e {
+        return -1;
+    }
+    return if base_block(t0.dest) && base_reads(f, e, t0.dest) {
+        0
+    } else if base_block(t1.dest) && base_reads(f, e, t1.dest) {
+        1
+    } else {
+        -1
+    };
+} by {
+    runtime_check();
+}
+
+// Whether f is a candidate: recursive (it calls itself, no return_call or
+// indirect call), with a base case, and no copy made yet.
+fn base_inlinable(f: i64) -> bool / { ir::Ir } {
+    if base_side(f) < 0 {
+        return false;
+    }
+    let fr = ir::Ir::funcs()[f];
+    var calls_self = false;
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if x.op == ir::Op.ReturnCall || x.op == ir::Op.CallIndirect {
+                return false;
+            }
+            if x.op == ir::Op.Call && x.ref == f {
+                calls_self = true;
+            }
+            i = x.next;
+        }
+    }
+    if !calls_self {
+        return false;
+    }
+    var name: u8[>..] = [];
+    base_name(f, name);
+    return ir::func_named(name[..]) < 0;
+} by {
+    runtime_check();
+}
+
+// Copies instruction x into the current block, operands renamed by vmap
+// (f's local numbers, each with its copy: base_reads); its results
+// recorded there.
+fn base_copy_inst(x: ir::Inst, vbase: i64, vmap: i64[>..<]&) / { ir::Ir } {
+    var xa: i64[>..<] = [];
+    for j in 0..x.args.n {
+        xa.push(vmap[ir::at(x.args, j) - vbase]);
+    }
+    let ni = ir::new_inst(x.op, x.ty, xa);
+    ir::Ir::insts()[ni].cc = x.cc;
+    ir::Ir::insts()[ni].size = x.size;
+    ir::Ir::insts()[ni].signed = x.signed;
+    ir::Ir::insts()[ni].imm = x.imm;
+    ir::Ir::insts()[ni].ref = x.ref;
+    ir::Ir::insts()[ni].facts = copy_facts(x.facts);
+    var ts: be::Ty[>..<] = [];
+    for j in 0..x.results.n {
+        ts.push(ir::ty_of(ir::at(x.results, j)));
+    }
+    if ts.len > 0 {
+        ir::add_results(ni, ts);
+    }
+    for j in 0..x.results.n {
+        let nv = ir::at(ir::Ir::insts()[ni].results, j);
+        ir::Ir::values()[nv].facts = copy_facts(ir::Ir::values()[ir::at(x.results, j)].facts);
+        vmap[ir::at(x.results, j) - vbase] = nv;
+    }
+} by {
+    runtime_check();
+}
+
+// Makes f's copy g and points f's calls of itself at it; returns g, or -1.
+// brk (Config.break_pass, a test of the validator): the brif's edges
+// swapped, the base case where f's other edge goes.
+fn base_clone(f: i64, brk: bool) -> i64 / { ir::Ir } {
+    if !base_inlinable(f) {
+        return -1;
+    }
+    let side = base_side(f);
+    let fr = ir::Ir::funcs()[f];
+    let e = ir::at(fr.layout, 0);
+    let br = ir::Ir::blocks()[e].last;
+    let cs = ir::Ir::insts()[br].calls;
+    let base = ir::Ir::calls()[cs.first + side].dest;
+    var name: u8[>..] = [];
+    base_name(f, name);
+    let g = ir::declare_func(name[..], fr.sig);
+    ir::Ir::funcs()[g].facts = copy_facts(fr.facts);
+    ir::begin_body(g);
+    var vmap: i64[>..<] = [];
+    vmap.resize(fr.nvals, -1);
+    let ge = ir::create_block();
+    let gcall = ir::create_block();
+    let gbase = ir::create_block();
+    var params: i64[>..<] = [];
+    let ps = ir::Ir::blocks()[e].params;
+    for j in 0..ps.n {
+        let pv = ir::at(ps, j);
+        let nv = ir::block_param(ge, ir::ty_of(pv));
+        ir::Ir::values()[nv].facts = copy_facts(ir::Ir::values()[pv].facts);
+        vmap[pv - fr.vbase] = nv;
+        params.push(nv);
+    }
+    ir::switch_to(ge);
+    var i = ir::Ir::blocks()[e].first;
+    while i != br {
+        let x = ir::Ir::insts()[i];
+        base_copy_inst(x, fr.vbase, vmap);
+        i = x.next;
+    }
+    let c = vmap[ir::arg(br, 0) - fr.vbase];
+    if (side == 0) != brk {
+        ir::brif(c, gbase, [], gcall, []);
+    } else {
+        ir::brif(c, gcall, [], gbase, []);
+    }
+    ir::switch_to(gcall);
+    let k = ir::call(f, params);
+    var rs: i64[>..<] = [];
+    for j in 0..ir::Ir::insts()[k].results.n {
+        rs.push(ir::res(k, j));
+    }
+    ir::ret(rs);
+    ir::switch_to(gbase);
+    i = ir::Ir::blocks()[base].first;
+    while i >= 0 {
+        let x = ir::Ir::insts()[i];
+        base_copy_inst(x, fr.vbase, vmap);
+        i = x.next;
+    }
+    ir::end_body();
+    for k2 in 0..fr.layout.n {
+        var j = ir::Ir::blocks()[ir::at(fr.layout, k2)].first;
+        while j >= 0 {
+            if ir::Ir::insts()[j].op == ir::Op.Call && ir::Ir::insts()[j].ref == f {
+                ir::Ir::insts()[j].ref = g;
+            }
+            j = ir::Ir::insts()[j].next;
+        }
+    }
+    return g;
+} by {
+    runtime_check();
+}
