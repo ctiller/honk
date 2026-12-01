@@ -3,13 +3,15 @@
 // brif to a body block B or out, whose B (H's only successor in the loop,
 // with H its one predecessor) ends `jump H(..)` passing iv + 1 for iv,
 // whose other predecessor P jumps to H passing a constant a for iv, so
-// that it runs T = K - a times (1 <= T <= UNROLL_TRIPS), and whose B has
-// at most UNROLL_BODY instructions: P jumps instead to a new block U
+// that it runs T = K - a times (1 <= T <= UNROLL_TRIPS), and whose B's
+// instructions but constants, T times, are at most UNROLL_SIZE: P jumps instead to a new block U
 // holding T copies of B, copy j with `iconst a + j` for iv and the values
 // the copy before it passed (P's, for the first) for H's other
-// parameters, then `jump H(..)` with the last copy's values. H then tests
-// a + T < K, false, and leaves as before (its parameters, which the code
-// after the loop reads, keep their meaning). Each copy keeps B's facts:
+// parameters, then `jump H(..)` with the last copy's values. H would
+// then test a + T < K, false, and leave as before (its parameters, which
+// the code after the loop reads, keep their meaning); as H's only other
+// predecessor is B, entered only by H's then edge, H's brif becomes its
+// else edge's jump (B unreached, for dce). Each copy keeps B's facts:
 // they hold on every iteration. Constants in place of the induction then
 // fold (bench scene's 3 x 3 products). unroll_check matches U against
 // the snapshot's B copy by copy.
@@ -29,7 +31,7 @@ import .vec;
 import .vec_emit;
 
 let UNROLL_TRIPS: i64 = 8;
-let UNROLL_BODY: i64 = 24;
+let UNROLL_SIZE: i64 = 192;   // trips times the body's instructions but constants
 
 // The loop headed by h (an id), if it unrolls: its body, the parameter
 // index of iv, its first value a, the trip count, and P's jump's call;
@@ -89,15 +91,15 @@ fn unroll_shape(f: i64, h: i64, np: const i64[:]) -> i64, i64, i64, i64, i64 / {
     if ni.op != ir::Op.Iadd || ni.args.n != 2 || ir::at(ni.args, 0) != ivv || !ook || one != 1 {
         return none, 0, 0, 0, 0;
     }
-    // The body's size.
+    // The body's size: its instructions but constants (which fold).
     var n = 0;
     var j = ir::Ir::blocks()[b].first;
     while j >= 0 {
-        n += 1;
+        let op = ir::Ir::insts()[j].op;
+        if op != ir::Op.Iconst && op != ir::Op.F32const && op != ir::Op.F64const {
+            n += 1;
+        }
         j = ir::Ir::insts()[j].next;
-    }
-    if n - 1 > UNROLL_BODY {
-        return none, 0, 0, 0, 0;
     }
     // P: the other predecessor, by a jump passing a constant for iv.
     for k in 0..fr.layout.n {
@@ -106,7 +108,7 @@ fn unroll_shape(f: i64, h: i64, np: const i64[:]) -> i64, i64, i64, i64, i64 / {
         if q != b && x.op == ir::Op.Jump && ir::Ir::calls()[x.calls.first].dest == h {
             let a, aok = const_val(ir::at(ir::Ir::calls()[x.calls.first].args, ivk));
             let trips = kk - a;
-            if aok && small(a) && small(kk) && trips >= 1 && trips <= UNROLL_TRIPS {
+            if aok && small(a) && small(kk) && trips >= 1 && trips <= UNROLL_TRIPS && trips * (n - 1) <= UNROLL_SIZE {
                 return b, ivk, a, trips, x.calls.first;
             }
         }
@@ -202,6 +204,12 @@ fn unroll_one(f: i64, h: i64, b: i64, ivk: i64, a: i64, trips: i64, pc: i64, wit
         }
     }
     ir::jump(h, env);
+    // H leaves at once (U passes K for iv): its brif is its else edge.
+    let t = ir::Ir::blocks()[h].last;
+    let tx = ir::Ir::insts()[t];
+    ir::Ir::insts()[t].op = ir::Op.Jump;
+    ir::Ir::insts()[t].args = ir::Run { first: tx.args.first, n: 0 };
+    ir::Ir::insts()[t].calls = ir::Run { first: tx.calls.first + 1, n: 1 };
     wit.push(h);
     wit.push(u);
     wit.push(a);
@@ -297,6 +305,8 @@ fn unroll_check(f: i64, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
     }
     var pq: i64[>..<] = [];
     pq.resize(nl, -1);
+    var qh: i64[>..<] = [];
+    qh.resize(nl, -1);
     var bad = 0;
     var last_pos = -1;
     for p in 0..s.blocks.len {
@@ -317,7 +327,15 @@ fn unroll_check(f: i64, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
             } else {
                 x.ref
             };
-            if x.op != old.op || x.ty != old.ty || x.imm != old.imm || r != old.ref || x.size != old.size || x.signed != old.signed || x.cc != old.cc {
+            let hl = head_of(wit, nl, cur);
+            if hl >= 0 && x.next < 0 && old.op == ir::Op.Brif && x.op == ir::Op.Jump {
+                // H's brif, now its else edge's jump.
+                if qh[hl] >= 0 || !else_jump(f, s, q, i, ob) {
+                    bad += 1;
+                } else {
+                    qh[hl] = q;
+                }
+            } else if x.op != old.op || x.ty != old.ty || x.imm != old.imm || r != old.ref || x.size != old.size || x.signed != old.signed || x.cc != old.cc {
                 bad += 1;
             } else if !same_local_ops(f, s, q, ob) {
                 // P's jump, now to U.
@@ -341,11 +359,20 @@ fn unroll_check(f: i64, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
             bad += 1;
         }
     }
+    // Each block's predecessors as they were (by block calls).
+    var npred: i64[>..<] = [];
+    npred.resize(fr.nblocks, 0);
+    for c in s.cdest {
+        let d = c - ob;
+        if d >= 0 && d < npred.len {
+            npred[d] += 1;
+        }
+    }
     for k in 0..nl {
-        if pq[k] < 0 {
+        if pq[k] < 0 || qh[k] < 0 {
             bad += 1;
         } else {
-            bad += copies_ok(f, s, pq[k], wit[2 + 4 * k], wit[3 + 4 * k], wit[4 + 4 * k], wit[5 + 4 * k]);
+            bad += copies_ok(f, s, pq[k], qh[k], npred, ob, wit[2 + 4 * k], wit[3 + 4 * k], wit[4 + 4 * k], wit[5 + 4 * k]);
         }
     }
     return bad;
@@ -353,14 +380,55 @@ fn unroll_check(f: i64, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
     runtime_check();
 }
 
-// U against the loop at h: 0 if it holds the copies (unroll_check).
-fn copies_ok(f: i64, s: Snap&, q: i64, h: i64, u: i64, a: i64, trips: i64) -> i64 / { ir::Ir } {
+// The witness entry whose H is block b, or -1.
+fn head_of(wit: const i64[:], nl: i64, b: i64) -> i64 {
+    for k in 0..nl {
+        if wit[2 + 4 * k] == b {
+            return k;
+        }
+    }
+    return -1;
+} by {
+    runtime_check();
+}
+
+// Whether instruction i, a jump, is the else edge of the brif recorded
+// at q: the same target and arguments.
+fn else_jump(f: i64, s: Snap&, q: i64, i: i64, ob: i64) -> bool / { ir::Ir } {
     let fr = ir::Ir::funcs()[f];
-    let t = ir::Ir::insts()[ir::Ir::blocks()[h].last];
-    if t.op != ir::Op.Brif {
+    let x = ir::Ir::insts()[i];
+    if s.cstart[q + 1] - s.cstart[q] != 2 || x.args.n != 0 || x.calls.n != 1 || s.ostart[q + 1] - s.ostart[q] < 1 {
+        return false;
+    }
+    let ce = s.cstart[q] + 1;
+    let jc = ir::Ir::calls()[x.calls.first];
+    if jc.dest != s.cdest[ce] - ob + fr.bbase || jc.args.n != s.cn[ce] {
+        return false;
+    }
+    // The else call's arguments: after the condition and the then call's.
+    let o0 = s.ostart[q] + 1 + s.cn[s.cstart[q]];
+    if o0 + jc.args.n != s.ostart[q + 1] {
+        return false;
+    }
+    for k in 0..jc.args.n {
+        if ir::at(jc.args, k) != s.ops[o0 + k] + fr.vbase {
+            return false;
+        }
+    }
+    return true;
+} by {
+    runtime_check();
+}
+
+// U against the loop at h: 0 if it holds the copies (unroll_check). qh:
+// H's brif as recorded; npred: each block's predecessors as they were,
+// H's two (P and B) and B's one (H), so only U enters the loop now.
+fn copies_ok(f: i64, s: Snap&, q: i64, qh: i64, npred: const i64[:], ob: i64, h: i64, u: i64, a: i64, trips: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if s.recs[qh].op != ir::Op.Brif || s.cstart[qh + 1] - s.cstart[qh] != 2 || s.cn[s.cstart[qh]] != 0 {
         return 1;
     }
-    let cd = ir::Ir::values()[ir::at(t.args, 0)];
+    let cd = ir::Ir::values()[s.ops[s.ostart[qh]] + fr.vbase];
     if cd.def != ir::Def.Result {
         return 1;
     }
@@ -377,9 +445,9 @@ fn copies_ok(f: i64, s: Snap&, q: i64, h: i64, u: i64, a: i64, trips: i64) -> i6
             ivk = k;
         }
     }
-    let c0 = ir::Ir::calls()[t.calls.first];
-    let b = c0.dest;
-    if ivk < 0 || c0.args.n != 0 || ir::Ir::blocks()[b].params.n != 0 {
+    let b = s.cdest[s.cstart[qh]] - ob + fr.bbase;
+    let be0 = s.cdest[s.cstart[qh] + 1] - ob + fr.bbase;
+    if ivk < 0 || b == h || be0 == b || ir::Ir::blocks()[b].params.n != 0 || npred[h - fr.bbase] != 2 || npred[b - fr.bbase] != 1 {
         return 1;
     }
     let bt = ir::Ir::insts()[ir::Ir::blocks()[b].last];
