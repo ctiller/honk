@@ -101,7 +101,7 @@ def main():
     def run(label, command):
         (args.out / (label + '.command.json')).write_text(json.dumps(list(map(str, command)), indent=2) + '\n')
         result = subprocess.run(list(map(str, command)), cwd=root, env=env,
-                                capture_output=True, timeout=120)
+                                capture_output=True, timeout=900)  # a hang guard: emit compiles honkc itself
         (args.out / (label + '.stdout.log')).write_bytes(result.stdout)
         (args.out / (label + '.stderr.log')).write_bytes(result.stderr)
         return result
