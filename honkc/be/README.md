@@ -186,7 +186,7 @@ canonical: `honk0 run honkfmt/main.honk -- <file>`).
   driver loop in `pipeline_run.honk`); `honkc --print-pipeline` prints it.
   Every pass has its own registry entry (`opt.honk`), so `; skip:` can
   name it; a pass with a host (`pass_host`: split_slot under mem2reg,
-  sfwd under cse, tailsink under sink, dead_slots under dce,
+  sfwd and dse under cse, tailsink under sink, dead_slots under dce,
   fold_select, plain and zero_guard under fold, select_uses under
   simplify, selfinline and baseinline under inline) is skipped with its host.
   `be/lower` records Range facts on values read from storage of index

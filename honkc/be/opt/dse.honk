@@ -1,0 +1,233 @@
+// Dead stores (Validated). In a block, a store S whose every byte a later
+// store T of the same block writes again (one root, by sfwd.honk's
+// sf_addr: T's offset range covers S's), with nothing between them that
+// may read those bytes, is removed: between them only pure instructions
+// (pure_op), other stores, and loads that cannot overlap S (sf_disjoint,
+// or hoist.honk's mem_disjoint with the facts cfg trusts). A call, a
+// stack check, a trapz or trapnz, any other instruction ends the search
+// (each may read memory, or leave the block with S's bytes observable).
+// What reaches T's bytes after it sees T's value either way. dse_check
+// re-derives each removal from the snapshot: the removed stores are the
+// only instructions gone, nothing else changed, and each is followed in
+// its old block by a store covering it with only such instructions
+// between.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import .util;
+import .vsnap;
+import .vpass;
+import .hoist;
+import .sfwd;
+
+fn dse_covers(a: SfAddr, n: i64, t: SfAddr, tn: i64) -> bool {
+    return a.ok && t.ok && a.base == t.base && t.off <= a.off && a.off + n <= t.off + tn;
+} by {
+    runtime_check();
+}
+
+// What instruction x (i) is to a store at a (address value av, offset
+// ao, n bytes) waiting to be overwritten: 1 a store (the search goes on;
+// 2 when it covers the waiting one), 0 an instruction it may pass, -1 an
+// end of the search.
+fn dse_step(f: i64, cfg: Config, esc: const bool[:], a: SfAddr, av: i64, ao: i64, n: i64, x: ir::Inst, i: i64, xa: i64) -> i64 / { ir::Ir } {
+    if x.op == ir::Op.Store {
+        if x.args.n != 2 || x.results.n != 0 {
+            return -1;
+        }
+        return if dse_covers(a, n, sf_addr(xa, x.imm), x.size) {
+            2
+        } else {
+            1
+        };
+    }
+    if x.op == ir::Op.Load {
+        if x.args.n != 1 {
+            return -1;
+        }
+        let la = sf_addr(xa, x.imm);
+        return if sf_disjoint(a, n, la, x.size) || cfg.facts && mem_disjoint(f, cfg, esc, av, ao, n, xa, x.imm, x.size) {
+            0
+        } else {
+            -1
+        };
+    }
+    return if pure_op(x.op) {
+        0
+    } else {
+        -1
+    };
+} by {
+    runtime_check();
+}
+
+fn dse_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var esc: bool[>..<] = [];
+    var have_esc = false;
+    var insts: i64[>..<] = [];
+    var dead: bool[>..<] = [];
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        insts.clear();
+        var i = ir::Ir::blocks()[b].first;
+        var stores = 0;
+        while i >= 0 {
+            insts.push(i);
+            if ir::Ir::insts()[i].op == ir::Op.Store {
+                stores += 1;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+        if stores < 2 {
+            continue;
+        }
+        if !have_esc {
+            escaping(f, esc);
+            have_esc = true;
+        }
+        dead.clear();
+        dead.resize(insts.len, false);
+        for p in 0..insts.len {
+            let s = ir::Ir::insts()[insts[p]];
+            if s.op != ir::Op.Store || s.args.n != 2 || s.results.n != 0 {
+                continue;
+            }
+            let av = ir::arg(insts[p], 1);
+            let a = sf_addr(av, s.imm);
+            if !a.ok {
+                continue;
+            }
+            for q in p + 1..insts.len {
+                let x = ir::Ir::insts()[insts[q]];
+                let xa = if x.op == ir::Op.Store && x.args.n == 2 {
+                    ir::arg(insts[q], 1)
+                } else if x.op == ir::Op.Load && x.args.n == 1 {
+                    ir::arg(insts[q], 0)
+                } else {
+                    -1
+                };
+                let r = dse_step(f, cfg, esc, a, av, s.imm, s.size, x, insts[q], xa);
+                if r == 2 {
+                    dead[p] = true;
+                }
+                if r == 2 || r < 0 {
+                    break;
+                }
+            }
+        }
+        // (A test of the validator, Config.break_pass, removes the first
+        // store of a block holding a dead one, dead or not.)
+        if cfg.break_pass == PASS_DSE {
+            for p in 0..insts.len {
+                if dead[p] {
+                    for p0 in 0..p {
+                        if ir::Ir::insts()[insts[p0]].op == ir::Op.Store {
+                            dead[p0] = true;
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        var prev = -1;
+        for p in 0..insts.len {
+            if dead[p] {
+                unlink(insts[p], prev);
+                st.dead_stores += 1;
+            } else {
+                prev = insts[p];
+            }
+        }
+    }
+} by {
+    runtime_check();
+}
+
+// The validator (per compilation): 0 if f is s with only dead stores
+// removed, as the header says, else how many checks fail.
+fn dse_check(f: i64, cfg: Config, s: Snap&) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !same_layout(f, s) {
+        return 1;
+    }
+    var keys: i64[>..] = [];
+    var vals: i64[>..] = [];
+    placed_now(f, keys, vals);
+    var esc: bool[>..<] = [];
+    escaping(f, esc);
+    var bad = 0;
+    var now: i64[>..] = [];
+    for p in 0..s.blocks.len {
+        if !same_params(f, s, p) {
+            bad += 1;
+        }
+        // The placed instructions now: the old ones in order, some stores gone.
+        var q = s.bstart[p];
+        var i = ir::Ir::blocks()[s.blocks[p]].first;
+        while i >= 0 {
+            while q < s.bstart[p + 1] && s.insts[q] != i {
+                q += 1;
+            }
+            if q >= s.bstart[p + 1] {
+                bad += 1;
+                break;
+            }
+            q += 1;
+            i = ir::Ir::insts()[i].next;
+        }
+        for k in s.bstart[p]..s.bstart[p + 1] {
+            let gone = hm_get(keys, vals, s.insts[k]) < 0;
+            if !ops_now(f, s, k, now) {
+                bad += 1;
+                continue;
+            }
+            for j in 0..s.ostart[k + 1] - s.ostart[k] {
+                if now[j] != s.ops[s.ostart[k] + j] {
+                    bad += 1;
+                }
+            }
+            if !gone {
+                continue;
+            }
+            let x = s.recs[k];
+            if x.op != ir::Op.Store || x.args.n != 2 || x.results.n != 0 {
+                bad += 1;
+                continue;
+            }
+            let av = fr.vbase + s.ops[s.ostart[k] + 1];
+            let a = sf_addr(av, x.imm);
+            var found = false;
+            for t in k + 1..s.bstart[p + 1] {
+                let y = s.recs[t];
+                let ya = if y.op == ir::Op.Store && y.args.n == 2 {
+                    fr.vbase + s.ops[s.ostart[t] + 1]
+                } else if y.op == ir::Op.Load && y.args.n == 1 {
+                    fr.vbase + s.ops[s.ostart[t]]
+                } else {
+                    -1
+                };
+                let r = if a.ok {
+                    dse_step(f, cfg, esc, a, av, x.imm, x.size, y, s.insts[t], ya)
+                } else {
+                    -1
+                };
+                if r == 2 {
+                    found = true;
+                }
+                if r == 2 || r < 0 {
+                    break;
+                }
+            }
+            if !found {
+                bad += 1;
+            }
+        }
+    }
+    return bad;
+} by {
+    runtime_check();
+}
