@@ -31,6 +31,7 @@ import argparse, concurrent.futures, json, os, re, shutil, subprocess, sys, temp
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True  # no __pycache__ in the tree
 sys.path.insert(0, str(HERE))
 from runners import RUNNERS  # noqa: E402
 
