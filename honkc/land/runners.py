@@ -99,6 +99,9 @@ RUNNERS = {
     "honkc/proof/testdata/enum_discharge/run.py": [
         ["--honkc", "{honkc}"],
     ],
+    "honkc/proof/testdata/ref_writes/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}"],
+    ],
     "honkc/tc/testdata/block_function_lends/run.py": [
         ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
     ],

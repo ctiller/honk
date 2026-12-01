@@ -5,7 +5,10 @@ namespace pr;
 import core.core;
 import core.list;
 import core.sym;
+import core.core_resource_flow;
+import tc.tc_resource_data;
 import tc.tc_resource_places;
+import .proof_spec_bridge;
 import .proof_state;
 import .proof_env;
 import .proof_paths;
@@ -75,9 +78,21 @@ fn ref_value_lin(idx: i64) -> i64 / { Pr, core::Core } {
     if t == -1 {
         return -1;
     }
-    if t < 0 {
-        return lin_unknown();
+    // Read through every hop: a target that is itself a reference binding
+    // names that binding's referent. Through an unknown referent each read
+    // is a new value (a write may change it between reads).
+    let rt = if t >= 0 {
+        resolved_ref_place(t)
+    } else {
+        -1
+    };
+    if rt < 0 {
+        return fresh_path_lin();
     }
+    return referent_value_lin(rt);
+}
+
+fn referent_value_lin(t: i64) -> i64 / { Pr, core::Core } {
     let owner = proof_place_binding(t);
     if owner < 0 {
         return lin_unknown();
@@ -107,6 +122,11 @@ fn resolved_ref_place(place: i64) -> i64 / { Pr, core::Core } {
         if current < 0 {
             return -1;
         }
+        // A reference stored in a field or element (a slot of reference
+        // type) names a referent this run does not track.
+        if ref_slot(current) {
+            return -1;
+        }
         let owner = proof_place_binding(current);
         if owner < 0 {
             return current;
@@ -121,6 +141,125 @@ fn resolved_ref_place(place: i64) -> i64 / { Pr, core::Core } {
         current = resource_place::project(next, core::Core::pairs()[current].b);
     }
     return -1;
+}
+
+// A field or element place (not a binding itself) whose type is a
+// reference: writing it writes that reference's referent.
+fn ref_slot(place: i64) -> bool / { Pr, core::Core } {
+    if place < 0 || core::text(core::Core::pairs()[place].b).len == 0 {
+        return false;
+    }
+    return ref_type(proof_place_type(place));
+}
+
+// An array or slice type whose elements are references.
+fn ref_elements(ty: i64) -> bool / { Pr, core::Core } {
+    if ty < 0 {
+        return false;
+    }
+    match core::Core::types()[ty].kind {
+        Array a => {
+            return ref_type(a.sub);
+        },
+        Slice x => {
+            return ref_type(x.sub);
+        },
+        Ref r => {
+            return ref_elements(r.sub);
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// The binding a reference binding named by Ident `n` is, or -1 if `n`
+// names no recorded reference binding.
+fn ref_binding_of(n: i64) -> i64 / { Pr, core::Core } {
+    if n < 0 {
+        return -1;
+    }
+    match core::Core::nodes()[n].kind {
+        Ident id => {
+            let bound = proof_place_binding(direct_proof_place(n));
+            let idx = if bound >= 0 {
+                bound
+            } else {
+                find_env_var(id.name)
+            };
+            return if idx >= 0 && ref_target_of(idx) != -1 {
+                idx
+            } else {
+                -1
+            };
+        },
+        _ => {
+            return -1;
+        },
+    }
+}
+
+// The binding at the root of place expression `n` (through fields and
+// elements) is a reference binding whose referent is not exactly known:
+// its target is unknown (a call's result, a multi-value binding, a rebound
+// reference) or a hop of its chain is.
+fn ref_through_unknown(n0: i64) -> bool / { Pr, core::Core } {
+    return ref_reach_unknown(n0, true);
+}
+
+// As ref_through_unknown, but a reference held in a field or element
+// counts only if `slots` (a length's place is the binding's, not the slot's).
+fn ref_reach_unknown(n0: i64, slots: bool) -> bool / { Pr, core::Core } {
+    var n = unwrap_expr(n0);
+    for depth in 0..64 {
+        if n < 0 {
+            return false;
+        }
+        match core::Core::nodes()[n].kind {
+            Dot d => {
+                let at = ref_write_place(n);
+                if slots && ref_slot(if at >= 0 {
+                    at
+                } else {
+                    direct_proof_place(n)
+                }) {
+                    return true;
+                }
+                n = unwrap_expr(d.obj);
+            },
+            Index x => {
+                if slots && ref_elements(proof_place_type(direct_proof_place(unwrap_expr(x.obj)))) {
+                    return true;
+                }
+                n = unwrap_expr(x.obj);
+            },
+            Ident _ => {
+                let idx = ref_binding_of(n);
+                if idx < 0 {
+                    return untracked_ref(n);
+                }
+                let t = ref_target_of(idx);
+                return t < 0 || resolved_ref_place(t) < 0;
+            },
+            _ => {
+                return false;
+            },
+        }
+    }
+    return true;
+}
+
+// A rebinding `n .= …` of a reference binding: from here on its referent is
+// not exactly known on every path (rebinding may happen in one branch, a
+// later loop iteration or a nested function), so its target becomes unknown
+// for the rest of this run. True if `n` names a reference binding.
+fn rebind_ref_target(n0: i64) -> bool / { Pr, core::Core } {
+    let idx = ref_binding_of(unwrap_expr(n0));
+    if idx < 0 {
+        return false;
+    }
+    Pr::ref_targets().insert(Pr::vars()[idx].vdef, -2);
+    return true;
 }
 
 // The place a write through reference binding `n` lands on, or -1.
@@ -171,4 +310,294 @@ fn ref_write_place(n: i64) -> i64 / { Pr, core::Core } {
             return -1;
         },
     }
+}
+
+// A write rooted at a value computed here (a call's result, a branch's
+// value) that may be a writable reference: it can land on any storage that
+// value can lead to.
+fn computed_writer_root(nid0: i64) -> bool / { Pr, core::Core } {
+    var nid = unwrap_expr(nid0);
+    for depth in 0..64 {
+        if nid < 0 {
+            return false;
+        }
+        match core::Core::nodes()[nid].kind {
+            Dot d => {
+                nid = unwrap_expr(d.obj);
+            },
+            Index x => {
+                nid = unwrap_expr(x.obj);
+            },
+            Call _ => {
+                return may_hold_writer(core::Core::nodes()[nid].expr_type, 0);
+            },
+            IfExpr _ => {
+                return may_hold_writer(core::Core::nodes()[nid].expr_type, 0);
+            },
+            MatchExpr _ => {
+                return may_hold_writer(core::Core::nodes()[nid].expr_type, 0);
+            },
+            Block _ => {
+                return may_hold_writer(core::Core::nodes()[nid].expr_type, 0);
+            },
+            _ => {
+                return false;
+            },
+        }
+    }
+    return true;
+}
+
+// The place a field projection of `base` starts from: its referent's when
+// `base` lies in a reference binding, -1 if that referent is not exactly
+// known.
+fn deref_base(base: i64) -> i64 / { Pr, core::Core } {
+    if base < 0 {
+        return -1;
+    }
+    let owner = proof_place_binding(base);
+    let referent = if owner >= 0 {
+        ref_target_of(owner)
+    } else {
+        -1
+    };
+    if referent == -1 {
+        return base;
+    }
+    let target = if referent >= 0 {
+        resolved_ref_place(referent)
+    } else {
+        -1
+    };
+    return if target >= 0 {
+        resource_place::project(target, core::Core::pairs()[base].b)
+    } else {
+        -1
+    };
+}
+
+// A later name of a multi-value binding (`let a, b .= f(…)`): a reference
+// it binds names a place the call chose, so its referent is unknown.
+fn declare_later_name(nid: i64, i: i64, vname: i64, is_global: bool) / { Pr, core::Core } {
+    declare_env_var(vname, fresh_path_lin());
+    let defs = core::defs_of(nid);
+    let vdef = if Pr::st().cur_spec >= 0 && !is_global {
+        proof_decl_vdef(nid, i, vname)
+    } else if i < core::len(defs) {
+        core::at(defs, i)
+    } else {
+        proof_decl_vdef(nid, i, vname)
+    };
+    if vdef >= 0 && ref_type(core::Core::vardefs()[vdef].ty) {
+        Pr::vars()[find_env_var(vname)].vdef = vdef;
+        Pr::ref_targets().insert(vdef, -2);
+    }
+}
+
+// A read through a reference whose referent is not exactly known: a new
+// value at each read.
+fn unknown_ref_read() -> i64 / { Pr, core::Core } {
+    return fresh_path_lin();
+}
+
+// A scrutinee that names storage (a binding, its field or element, a
+// borrow of one, or a computed reference) rather than a fresh temporary:
+// a binder borrowing it reaches that storage, not a private copy.
+fn storage_scrutinee(nid0: i64) -> bool / { Pr, core::Core } {
+    var nid = unwrap_expr(nid0);
+    for depth in 0..64 {
+        if nid < 0 {
+            return false;
+        }
+        match core::Core::nodes()[nid].kind {
+            Unary u => {
+                if u.op != core::TType.BitAnd {
+                    return false;
+                }
+                nid = unwrap_expr(u.expr);
+            },
+            Dot d => {
+                nid = unwrap_expr(d.obj);
+            },
+            Index x => {
+                nid = unwrap_expr(x.obj);
+            },
+            Ident _ => {
+                return true;
+            },
+            _ => {
+                return computed_writer_root(nid);
+            },
+        }
+    }
+    return true;
+}
+
+// The write analysis says `n` may store into a field or element of
+// reference type: the store lands on that reference's referent.
+fn writes_ref_slot(n: i64) -> bool / { Pr, core::Core } {
+    let id = if Pr::st().cur_spec >= 0 {
+        bridge_write(n, Pr::st().cur_spec)
+    } else {
+        core::resource_write_get(n)
+    };
+    if id < 0 {
+        return false;
+    }
+    let targets = resource_data::decode(id);
+    for i in 0..core::len(targets.places) {
+        // An element write may name the whole array as its target.
+        let at = core::at(targets.places, i);
+        let pair = core::Core::pairs()[at];
+        let place = resource_place::id(pair.a, resource_place::without_address(pair.b));
+        if ref_slot(place) || ref_elements(proof_place_type(place)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A callee given a value that holds a reference may write wherever that
+// reference leads: any field, length, or `var` binding's value, except a
+// frame-private `let` binding's.
+fn forget_held_reference_reach() / { Pr, core::Core } {
+    for i in 0..Pr::fields().len {
+        if unreachable_let(Pr::fields()[i].owner) {
+            continue;
+        }
+        let key = core::text(Pr::fields()[i].field_name);
+        if key.len >= 7 && key[..7] == "#avail:" {
+            continue;
+        }
+        Pr::fields()[i].lin = -1;
+        Pr::fields()[i].prop = -1;
+        // A slice's own length stays, as its binding's does below.
+        if Pr::fields()[i].len_lin >= 0 && !(key == "#place:" && slice_binding(Pr::fields()[i].owner)) {
+            Pr::fields()[i].len_lin = fresh_length_lin();
+        }
+    }
+    for i in 0..Pr::vars().len {
+        if unreachable_let(i) {
+            continue;
+        }
+        let vdef = Pr::vars()[i].vdef;
+        // A slice's length is its own (a view never grows).
+        let slice = slice_binding(i);
+        if Pr::vars()[i].len_lin >= 0 && !slice {
+            Pr::vars()[i].len_lin = fresh_length_lin();
+        }
+        if vdef < 0 {
+            continue;
+        }
+        let vd = core::Core::vardefs()[vdef];
+        var writable = vd.is_var;
+        if !writable && vd.ty >= 0 {
+            match core::Core::types()[vd.ty].kind {
+                Ref _ => {
+                    writable = true;
+                },
+                _ => {},
+            }
+        }
+        if writable {
+            let l = fresh_path_lin();
+            Pr::vars()[i].lin = l;
+            Pr::vars()[i].prop = prop_rel(REL_NE, l, lin_const(0));
+        }
+    }
+}
+
+// Binding `idx` is a slice: a view whose length never changes.
+fn slice_binding(idx: i64) -> bool / { Pr, core::Core } {
+    if idx < 0 || idx >= Pr::vars().len {
+        return false;
+    }
+    let vdef = Pr::vars()[idx].vdef;
+    var ty = if vdef >= 0 {
+        core::Core::vardefs()[vdef].ty
+    } else {
+        -1
+    };
+    // A parameter of the function being checked may have no definition.
+    if vdef < 0 && idx >= Pr::st().fn_vmark && idx < Pr::st().fn_param_end && Pr::st().cur_fn >= 0 {
+        let ps = core::Core::functions()[Pr::st().cur_fn].params;
+        let k = idx - Pr::st().fn_vmark;
+        if k < core::len(ps) {
+            ty = core::Core::params()[core::at(ps, k)].ty;
+        }
+    }
+    if ty < 0 {
+        return false;
+    }
+    match core::Core::types()[ty].kind {
+        Slice _ => {
+            return true;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// Ident `n` names a reference binding this run records no target for (a
+// loop's element binder bound by reference): its referent is unknown. A
+// parameter is its own stand-in, so it is not one.
+fn untracked_ref(n: i64) -> bool / { Pr, core::Core } {
+    var name = 0;
+    match core::Core::nodes()[n].kind {
+        Ident id => {
+            name = id.name;
+        },
+        _ => {
+            return false;
+        },
+    }
+    let v = core::Core::nodes()[n].vdef;
+    let idx = find_env_var(name);
+    if v < 0 || idx < 0 || Pr::vars()[idx].vdef >= 0 || !ref_type(core::Core::vardefs()[v].ty) {
+        return false;
+    }
+    return idx < Pr::st().fn_vmark || idx >= Pr::st().fn_param_end;
+}
+
+// The value read through Ident `n` bound at `idx`: a recorded reference's
+// referent, a new value through an untracked one, or -1 if neither.
+fn ref_value_lin_at(idx: i64, n: i64) -> i64 / { Pr, core::Core } {
+    if ref_target_of(idx) == -1 && untracked_ref(n) {
+        return fresh_path_lin();
+    }
+    return ref_value_lin(idx);
+}
+
+// A `for` loop `nid` over a collection whose elements are references binds
+// each element's reference: which one is not exactly known, so a write
+// through binder `name` (the last one pushed) may land on anything a
+// reference can reach. Its target becomes unknown, and every reach is
+// forgotten. False (nothing done) for any other loop.
+fn bind_loop_ref_binder(nid: i64, name: i64, iter0: i64) -> bool / { Pr, core::Core } {
+    let iter = unwrap_expr(iter0);
+    if name <= 0 || iter < 0 {
+        return false;
+    }
+    var place = -1;
+    match core::Core::nodes()[iter].kind {
+        Ident _ => {
+            place = direct_proof_place(iter);
+        },
+        _ => {},
+    }
+    if !ref_elements(core::Core::nodes()[iter].expr_type) && !ref_elements(proof_place_type(place)) {
+        return false;
+    }
+    forget_held_reference_reach();
+    let idx = find_env_var(name);
+    var v = core::Core::nodes()[nid].vdef;
+    if v < 0 && Pr::st().cur_spec >= 0 {
+        v = bridge_binding_at(nid, 0, Pr::st().cur_spec);
+    }
+    if idx >= 0 && v >= 0 {
+        Pr::vars()[idx].vdef = v;
+        Pr::ref_targets().insert(v, -2);
+    }
+    return true;
 }
