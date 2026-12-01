@@ -29,6 +29,9 @@ HERE = Path(__file__).resolve().parent
 
 
 def run(cmd, cwd=None):
+    # Every honkc command here judges with the evidence rule on.
+    if len(cmd) > 1 and cmd[1] in ("run", "check", "build", "fix-evidence"):
+        cmd = [cmd[0], cmd[1], "--evidence-rule", *cmd[2:]]
     p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=600)
     return p.returncode, p.stdout, p.stderr
 
