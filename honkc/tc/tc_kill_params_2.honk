@@ -1,0 +1,400 @@
+// tc_kill_params.honk, continued.
+namespace tc;
+import core.arena_span;
+import core.core;
+import demand.core;
+import demand.tc;
+import core.sym;
+import core.list;
+import front.clone_walk;
+import .tc;
+import .tc_kill_escape;
+
+// The text of a plain path (`a.b.c`) as a symbol, or -1.
+fn path_text(n: i64) -> i64 {
+    match core::Core::nodes()[n].kind {
+        Ident id => {
+            return id.name;
+        },
+        Dot d => {
+            let p = tc::path_text(d.obj);
+            if p < 0 {
+                return -1;
+            }
+            var t: u8[>..] = [];
+            t.append(core::text(p));
+            t.append(".");
+            t.append(core::text(d.name));
+            return core::intern(t);
+        },
+        _ => {
+            return -1;
+        },
+    }
+} by {
+    runtime_check();
+}
+
+// A whole assignment to a field whose right-hand side names another
+// field of the same holder `v`, which its shrink invalidates, reports
+// that use (§4.4, §5.1).
+fn rhs_names_holder(v: i64) {
+    let rr = tc::Tc::st().rebuild_rhs;
+    if rr < 0 {
+        return;
+    }
+    let rhs = core::Core::pairs()[rr].a;
+    let lhs = core::Core::pairs()[rr].b;
+    // Another field of the value assigned.
+    var lb = lhs;
+    while true {
+        match core::Core::nodes()[lb].kind {
+            Dot d => {
+                lb = d.obj;
+            },
+            _ => {
+                break;
+            },
+        }
+    }
+    if lb == lhs || core::Core::nodes()[lb].vdef != v {
+        return;
+    }
+    let name = core::Core::vardefs()[v].name;
+    let assigned = tc::expr_str(lhs);
+    let path = tc::field_path_of(rhs, name, assigned);
+    if path >= 0 {
+        let shown = tc::expr_str(path);
+        var base = path;
+        while true {
+            match core::Core::nodes()[base].kind {
+                Dot d => {
+                    base = d.obj;
+                },
+                _ => {
+                    break;
+                },
+            }
+        }
+        let at = core::Core::nodes()[base].line;
+        var m: u8[>..] = [];
+        m.append("cannot use ");
+        m.append(core::text(shown));
+        m.append(" in the value assigned to ");
+        m.append(core::text(assigned));
+        m.append(" (§4.4, §5.1)");
+        tc::error_line(at, core::intern(m));
+    }
+} by {
+    runtime_check();
+}
+
+// The first `lhs` of a `.=` of reference `name` in `n` (outside nested
+// functions and blocks), or -1.
+fn kp_find_rebind(n: i64, name: i64, vd: i64) -> i64 {
+    match core::Core::nodes()[n].kind {
+        FnDecl d => {
+            return -1;
+        },
+        FunVal f => {
+            return -1;
+        },
+        Assign a => {
+            if a.op == core::TType.DotAssign {
+                match core::Core::nodes()[a.lhs].kind {
+                    Ident id => {
+                        if id.name == name
+                            && (vd < 0 || core::Core::nodes()[a.lhs].vdef < 0 || core::Core::nodes()[a.lhs].vdef == vd) {
+                            return a.lhs;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    var found: i64 = -1;
+    clone::children(n) {
+        c =>
+            if found < 0 {
+            found = tc::kp_find_rebind(c, name, vd);
+        }
+    };
+    return found;
+} by {
+    runtime_check();
+}
+
+// A whole assignment through reference `lhs` whose right-hand side
+// rebinds `lhs` (`r = { r .= excl b; [..] }`): the value may not access
+// the array or any reference to it, the one assigned through included
+// (§4.4).
+fn rhs_rebinds_target(lhs: i64, rhs: i64) {
+    var name: i64 = 0;
+    match core::Core::nodes()[lhs].kind {
+        Ident id => {
+            name = id.name;
+        },
+        _ => {
+            return;
+        },
+    }
+    let et = core::Core::nodes()[lhs].expr_type;
+    if et < 0 {
+        return;
+    }
+    var isref = false;
+    match core::Core::types()[et].kind {
+        Ref r => {
+            isref = true;
+        },
+        _ => {},
+    }
+    if !isref {
+        return;
+    }
+    let vd = core::Core::nodes()[lhs].vdef;
+    let at = tc::kp_find_rebind(rhs, name, vd);
+    if at >= 0 {
+        let line = core::Core::nodes()[at].line;
+        var m: u8[>..] = [];
+        m.append("cannot use ");
+        m.append(core::text(name));
+        m.append(" in the value assigned to ");
+        m.append(core::text(name));
+        m.append(": a whole assignment's value may not rebind the reference it is assigned through (§4.4)");
+        tc::error_line(line, core::intern(m));
+    }
+} by {
+    runtime_check();
+}
+
+// Where the stores behind parameter `v` (class `cr`) that may still
+// be there begin: after each field of its pointee that can hold a view
+// into `arr` was last emptied (`s.refs = []`), if every one was.
+fn fields_emptied_since(v: i64, cr: i64, t: i64, arr: i64) -> i64 {
+    var sub: i64 = -1;
+    match core::Core::types()[t].kind {
+        Ref r => {
+            sub = r.sub;
+        },
+        _ => {
+            return 0;
+        },
+    }
+    let st = tc::load_type(sub);
+    var isstruct = false;
+    match core::Core::types()[st].kind {
+        Struct s => {
+            isstruct = true;
+        },
+        _ => {},
+    }
+    if !isstruct {
+        return 0;
+    }
+    let si = tc::get_struct_inst(st);
+    let ftypes = core::Core::structinsts()[si].ftypes;
+    let fields = core::Core::structs()[core::Core::structinsts()[si].st].fields;
+    var since: i64 = 0;
+    for i in 0..core::len(fields) {
+        let f = core::Core::fields()[core::at(fields, i)];
+        if i >= core::len(ftypes) {
+            continue;
+        }
+        let ft = core::at(ftypes, i);
+        if ft < 0 {
+            continue;
+        }
+        if f.is_pad || !tc::can_hold_view_into(ft, arr) {
+            continue;
+        }
+        let path = core::concat(core::intern("."), core::text(f.name));
+        var found = false;
+        var last: i64 = 0;
+        let kills = tc::Tc::st().cur.kills;
+        for ki in 0..arena_span::len(kills) {
+            let k = arena_span::at(tc::Tc::kills(), kills, ki);
+            if k.container == cr && k.base == v && k.path == path {
+                if !found || k.at > last {
+                    last = k.at;
+                }
+                found = true;
+            }
+        }
+        if found {
+            if last > since {
+                since = last;
+            }
+        } else {
+            return 0;
+        }
+    }
+    return since;
+} by {
+    runtime_check();
+}
+
+// The field path of excl parameter class `root` that holds references
+// its caller stored into that storage itself, other than the path
+// `what` shrinks: `t.e` for `t.r` (a symbol, -1 for none).
+fn caller_stored_holder(spec: i64, root: i64, what: i64) -> i64 {
+    let params = core::spec_at(spec).params;
+    var p: i64 = -1;
+    for i in 0..core::len(params) {
+        if p < 0 && tc::ref_root_of(core::at(params, i)) == root {
+            p = core::at(params, i);
+        }
+    }
+    if p < 0 {
+        return -1;
+    }
+    let pt = core::Core::vardefs()[p].ty;
+    if pt < 0 {
+        return -1;
+    }
+    var sub: i64 = -1;
+    match core::Core::types()[pt].kind {
+        Ref r => {
+            sub = r.sub;
+        },
+        _ => {
+            return -1;
+        },
+    }
+    if !core::Core::types()[pt].excl_ {
+        return -1;
+    }
+    // (A caller that owns it; a caller lent it judges its own call.)
+    let from = core::Core::vardefs()[root].class_from;
+    if from < 0 {
+        return -1;
+    }
+    var wl = no_line();
+    var hit: i64 = 0;
+    var via: i64 = -1;
+    if tc::is_class_root(from) || !tc::holder_may_point_into(from, from, -1, 0, wl, hit, via) {
+        return -1;
+    }
+    let st = tc::load_type(sub);
+    var isstruct = false;
+    match core::Core::types()[st].kind {
+        Struct s => {
+            isstruct = true;
+        },
+        _ => {},
+    }
+    if !isstruct {
+        return -1;
+    }
+    let si = tc::get_struct_inst(st);
+    let ftypes = core::Core::structinsts()[si].ftypes;
+    let fields = core::Core::structs()[core::Core::structinsts()[si].st].fields;
+    let pn = core::Core::vardefs()[p].name;
+    for i in 0..core::len(fields) {
+        if i >= core::len(ftypes) {
+            continue;
+        }
+        let ft = core::at(ftypes, i);
+        if ft < 0 {
+            continue;
+        }
+        let f = core::Core::fields()[core::at(fields, i)];
+        var t: u8[>..] = [];
+        t.append(core::text(pn));
+        t.append(".");
+        t.append(core::text(f.name));
+        let path = core::intern(t);
+        if !f.is_pad && path != what
+            && (core::is_ref_or_slice(core::Core::types()[ft]) || tc::holds_plain_ref(ft)) {
+            return path;
+        }
+    }
+    return -1;
+} by {
+    runtime_check();
+}
+
+fn kp_base(b0: i64) -> i64 {
+    var b = b0;
+    while true {
+        match core::Core::nodes()[b].kind {
+            Dot d => {
+                b = d.obj;
+            },
+            Index i => {
+                b = i.obj;
+            },
+            _ => {
+                break;
+            },
+        }
+    }
+    return core::Core::nodes()[b].vdef;
+} by {
+    runtime_check();
+}
+
+// Only references carry shrink authority through an argument. A scalar read
+// such as gs.len must not exempt gs merely because it shares the same base.
+fn shrink_argument_borrow(arg: i64) -> bool {
+    let t = core::Core::nodes()[arg].expr_type;
+    if t >= 0 {
+        if core::is_ref_or_slice(core::Core::types()[t]) {
+            return true;
+        }
+        if tc::class_of(t) == core::SizeClass.Fixed {
+            return false;
+        }
+    }
+    // Overload discovery can create an auto-ref before Call.args is replaced.
+    // Use its recorded value without rechecking the argument's effects.
+    let id = tc::get_node_val_id(arg);
+    if id < 0 {
+        return false;
+    }
+    let v = core::Core::vals()[id];
+    if t < 0 && v.ty >= 0 && core::is_ref_or_slice(core::Core::types()[v.ty]) {
+        return true;
+    }
+    return tc::is_non_fixed_lvalue(v) && !v.storagebranches && tc::referenceable(arg, v);
+} by {
+    runtime_check();
+}
+
+// The variable shrink `at` is made through (its receiver's base), and
+// those its call passes, through which a callee's shrink is made.
+fn shrink_receivers(atn: i64) -> i64, core::List {
+    match core::Core::nodes()[atn].kind {
+        Call c => {
+            var recv: i64 = -1;
+            match core::Core::nodes()[c.callee].kind {
+                Dot d => {
+                    recv = kp_base(d.obj);
+                },
+                _ => {},
+            }
+            let mark = core::Core::scratch().len;
+            for i in 0..core::len(c.args) {
+                let arg = core::at(c.args, i);
+                if !shrink_argument_borrow(arg) {
+                    continue;
+                }
+                let b = kp_base(tc::lent(arg));
+                if b >= 0 {
+                    core::Core::scratch().push(b);
+                }
+            }
+            return recv, core::close(mark);
+        },
+        Assign a => {
+            return kp_base(a.lhs), core::empty();
+        },
+        _ => {
+            return -1, core::empty();
+        },
+    }
+} by {
+    runtime_check();
+}

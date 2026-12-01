@@ -1,0 +1,398 @@
+// tc_calls_match.honk, continued.
+namespace tc;
+import core.core;
+import demand.core;
+import demand.tc;
+import core.sym;
+import core.list;
+import .tc;
+import .tc_state;
+import .tc_call_tyargs;
+
+// How late an argument is matched: 0 typed, 1 float literal, 2 integer literal, 3 empty array or null.
+fn tm_late(av: core::Val) -> i64 {
+    if av.emptyarr || av.isnull {
+        return 3;
+    }
+    if av.litelems {
+        let leaf = tc::array_leaf(av.ty);
+        var is_float = false;
+        match core::Core::types()[leaf].kind {
+            PrimFloat f => {
+                is_float = true;
+            },
+            _ => {},
+        }
+        return if is_float {
+            1
+        } else {
+            2
+        };
+    }
+    if tc::lit_float(av) {
+        return 1;
+    }
+    if tm_isliteral(av) || av.litint || av.flexint {
+        return 2;
+    }
+    return 0;
+} by {
+    runtime_check();
+}
+
+// honk0's `undecided` closure: a generic left undecided by a parameter's default.
+fn tm_undecided(sf: i64, k_count: i64, p_count: i64, g: i64, why: i64&) -> bool {
+    let params = core::Core::functions()[sf].params;
+    for i in k_count..p_count {
+        let pty = core::Core::params()[core::at(params, i)].ty;
+        if pty >= 0 && tc::names_generic(pty, g) {
+            let pname = core::Core::params()[core::at(params, i)].name;
+            why = core::intern(f"cannot infer {core::text(g)}, which the default of parameter {core::text(pname)} does not decide (use explicit <...>)");
+            return true;
+        }
+    }
+    return false;
+} by {
+    runtime_check();
+}
+
+fn try_match(sf: i64, c: i64, argvals: core::List, mi: MatchInfo&, why: i64&, defaults: bool) -> bool {
+    let sfp = core::Core::functions()[sf].params;
+    let p_count = core::len(sfp);
+    let n_count = core::len(argvals);
+    var r_count = p_count;
+    if defaults {
+        r_count = 0;
+        while r_count < p_count && core::Core::params()[core::at(sfp, r_count)].default_val < 0 {
+            r_count += 1;
+        }
+    }
+    var k_count = if n_count < p_count {
+        n_count
+    } else {
+        p_count
+    };
+    while k_count > r_count && core::Core::vals()[core::at(argvals, k_count - 1)].ty == tc::Tc::st().fntype {
+        k_count -= 1;
+    }
+    if k_count < r_count {
+        let at_least = if r_count < p_count {
+            "at least "
+        } else {
+            ""
+        };
+        why = core::intern(f"too few arguments: {k_count} given, {at_least}{r_count} needed");
+        return false;
+    }
+    for i in k_count..n_count {
+        if core::Core::vals()[core::at(argvals, i)].ty != tc::Tc::st().fntype {
+            why = core::intern("too many arguments");
+            return false;
+        }
+    }
+    mi.nwritten = k_count;
+
+    var tyargs = core::empty();
+    match core::Core::nodes()[c].kind {
+        Call k => {
+            tyargs = k.tyargs;
+        },
+        _ => {},
+    }
+    let sfg = core::Core::functions()[sf].generics;
+    if core::len(tyargs) > core::len(sfg) {
+        why = core::intern("too many explicit type arguments");
+        return false;
+    }
+    for i in 0..core::len(tyargs) {
+        let g = core::Core::generics()[core::at(sfg, i)];
+        if g.braced {
+            let fid = cm_fn_value_tyarg(core::at(tyargs, i));
+            if fid < 0 {
+                why = core::intern(f"{core::text(g.name)} is a function-value parameter: its explicit argument names a function (§7.6)");
+                return false;
+            }
+            mi.fnvals = core::push(mi.fnvals, um_pair(g.name, fid));
+            continue;
+        }
+        cm_type_tyarg_names(core::at(tyargs, i), 0);
+        let st = tc::subst(core::at(tyargs, i));
+        tc::validate_type(st, core::Core::nodes()[c].line, ValidPos.Local);
+        mi.bindings = core::push(mi.bindings, um_pair(core::Core::generics()[core::at(sfg, i)].name, st));
+    }
+    // paramtypes: p_count slots, filled in place below (the list is new).
+    let pmark = core::Core::scratch().len;
+    for i in 0..p_count {
+        core::Core::scratch().push(0);
+    }
+    mi.paramtypes = core::close(pmark);
+
+    var litbound_base = 0;
+    let saved_ownexclude = tc::Tc::st().ownexclude;
+    tc::Tc::st().ownexclude = sfg;
+    let saved_litrecord = tc::Tc::st().litrecord;
+    tc::Tc::st().litrecord = false;
+
+    // order: argument indices by lateness, on Tc's scratch from ob; the
+    // set of literal-bound generics (symbols) above it.
+    let ob = tc::Tc::scratch().len;
+    for k in 0..4 {
+        for i in 0..k_count {
+            if tm_late(core::Core::vals()[core::at(argvals, i)]) == k {
+                tc::Tc::scratch().push(i);
+            }
+        }
+    }
+    let nord = tc::Tc::scratch().len - ob;
+    litbound_base = tc::Tc::scratch().len;
+
+    var paramsok = true;
+    for oi in 0..nord {
+        let i = tc::Tc::scratch()[ob + oi];
+        let p = core::Core::params()[core::at(sfp, i)];
+        let p_is_var = p.is_var;
+        let p_ty = p.ty;
+        let is_extern = core::Core::functions()[sf].is_extern;
+        var unsized_flag = false;
+        if tm_isliteral(core::Core::vals()[core::at(argvals, i)]) && !p_is_var && !is_extern {
+            if p_ty >= 0 {
+                if tm_owngeneric(sf, p_ty) {
+                    var gname = 0;
+                    match core::Core::types()[p_ty].kind {
+                        Generic g => {
+                            gname = g.name;
+                        },
+                        _ => {},
+                    }
+                    let bound = cm_bound(mi.bindings, gname);
+                    var inlit = false;
+                    for k in litbound_base..tc::Tc::scratch().len {
+                        if tc::Tc::scratch()[k] == gname {
+                            inlit = true;
+                        }
+                    }
+                    unsized_flag = !bound || inlit;
+                    if unsized_flag {
+                        tc::Tc::scratch().push(gname);
+                    }
+                }
+            } else {
+                unsized_flag = true;
+            }
+        }
+        if unsized_flag {
+            mi.litparams = core::push(mi.litparams, i);
+        }
+        if p_ty < 0 {
+            if core::Core::vals()[core::at(argvals, i)].ty == tc::Tc::st().fntype {
+                why = core::intern("function values bind to generic parameters, not untyped ones");
+                paramsok = false;
+                break;
+            }
+            let nt = natural_type(core::Core::vals()[core::at(argvals, i)]);
+            if nt < 0 {
+                why = core::intern(f"cannot infer a type for argument {i + 1}");
+                paramsok = false;
+                break;
+            }
+            core::Core::kids()[mi.paramtypes.first + i] = nt;
+            if mi.tier < 1 {
+                mi.tier = 1;
+            }
+            continue;
+        }
+        let ct = unify_arg(p_ty, core::Core::vals()[core::at(argvals, i)], mi.bindings, mi.tier, sf);
+        if ct < 0 {
+            let st = subst_own(p_ty, mi.bindings);
+            var st_is_ref = false;
+            match core::Core::types()[st].kind {
+                Ref r => {
+                    st_is_ref = true;
+                },
+                _ => {},
+            }
+            let atn = if st_is_ref {
+                tc::storage_type(core::Core::vals()[core::at(argvals, i)])
+            } else {
+                core::Core::vals()[core::at(argvals, i)].ty
+            };
+            let at_str = tc::type_str(atn);
+            let pt_str = tc::type_str(p_ty);
+            why = core::intern(f"argument {i + 1}: cannot pass {core::text(at_str)} as {core::text(pt_str)}");
+            var litwhy = 0;
+            var tofloat = false;
+            let av = core::Core::vals()[core::at(argvals, i)];
+            if av.litelems && lit_elems_at(av, st, tofloat, litwhy, true) < 0 && core::text(litwhy).len > 0 {
+                why = core::intern(f"{core::text(why)}: {core::text(litwhy)}");
+            }
+            // A [] takes its elements from the parameter's type (§4.2):
+            // when that names a type variable nothing bound, nothing
+            // decides it (§7.7).
+            var st_is_seq = false;
+            match core::Core::types()[st].kind {
+                Array a => {
+                    st_is_seq = true;
+                },
+                Slice x => {
+                    st_is_seq = true;
+                },
+                _ => {},
+            }
+            if av.emptyarr && st_is_seq {
+                let sfg2 = core::Core::functions()[sf].generics;
+                for gi in 0..core::len(sfg2) {
+                    let gname = core::Core::generics()[core::at(sfg2, gi)].name;
+                    if !cm_bound(mi.bindings, gname) && names_generic(st, gname) {
+                        why = core::intern(f"cannot infer type argument {core::text(gname)} of {core::text(core::Core::functions()[sf].name)} (use explicit <...>)");
+                        break;
+                    }
+                }
+            }
+            paramsok = false;
+            break;
+        }
+        core::Core::kids()[mi.paramtypes.first + i] = ct;
+    }
+    tc::Tc::trim_scratch(ob);
+
+    tc::Tc::st().ownexclude = saved_ownexclude;
+    tc::Tc::st().litrecord = saved_litrecord;
+    if !paramsok {
+        return false;
+    }
+
+    // A parameter neither written nor inferred takes its type from the
+    // call's position where that supplies an expected type, and its default
+    // anywhere else (language §7.1). Defaults may name already bound
+    // earlier parameters, including parameters supplied by earlier defaults.
+    let sfrets = core::Core::functions()[sf].rets;
+    let ret = if core::len(sfrets) == 1 {
+        core::at(sfrets, 0)
+    } else {
+        -1
+    };
+    for gi in 0..core::len(sfg) {
+        let g = core::Core::generics()[core::at(sfg, gi)];
+        if g.default >= 0 && !cm_bound(mi.bindings, g.name) {
+            var ready = true;
+            for oi in 0..core::len(sfg) {
+                let other = core::Core::generics()[core::at(sfg, oi)].name;
+                if tc::names_generic(g.default, other) && (oi >= gi || !cm_bound(mi.bindings, other)) {
+                    ready = false;
+                }
+            }
+            if ready {
+                let exp = tc::Tc::st().callresulttype;
+                var placed = -1;
+                let names_ret = ret >= 0 && tc::names_generic(ret, g.name);
+                if names_ret && exp >= 0 {
+                    var trial = mi.bindings;
+                    if tc::bind_types(ret, exp, trial) {
+                        for ti in 0..core::len(trial) {
+                            let p = core::Core::pairs()[core::at(trial, ti)];
+                            if placed < 0 && p.a == g.name {
+                                placed = p.b;
+                            }
+                        }
+                    }
+                }
+                if placed < 0 && names_ret {
+                    tc::set_defaulted_call(c);
+                }
+                let bt = if placed >= 0 {
+                    placed
+                } else {
+                    subst_own(g.default, mi.bindings)
+                };
+                mi.bindings = core::push(mi.bindings, um_pair(g.name, bt));
+            }
+        }
+    }
+    let umark = core::Core::scratch().len;
+    for gi in 0..core::len(sfg) {
+        let g = core::Core::generics()[core::at(sfg, gi)];
+        if !cm_bound(mi.bindings, g.name) && !cm_bound(mi.fnvals, g.name) {
+            core::Core::scratch().push(g.name);
+        }
+    }
+    let unbound = core::close(umark);
+
+    var trailing = -1;
+    match core::Core::nodes()[c].kind {
+        Call k => {
+            trailing = k.trailing;
+        },
+        _ => {},
+    }
+    let trailing_len = if trailing >= 0 {
+        1
+    } else {
+        0
+    };
+    let need = (n_count - k_count) + trailing_len;
+    if core::len(unbound) != need {
+        if need == 0 {
+            for k in 0..core::len(unbound) {
+                if tm_undecided(sf, k_count, p_count, core::at(unbound, k), why) {
+                    return false;
+                }
+            }
+        }
+        if need > 0 {
+            why = core::intern(f"{need} function value(s) for {core::len(unbound)} unbound generic parameter(s)");
+        } else {
+            // Nothing passed decides it (§7.7).
+            let g = if core::len(unbound) > 0 {
+                core::text(core::at(unbound, 0))
+            } else {
+                core::text(0)
+            };
+            why = core::intern(f"cannot infer type argument {g} of {core::text(core::Core::functions()[sf].name)} (use explicit <...>)");
+        }
+        return false;
+    }
+
+    for k in 0..(n_count - k_count) {
+        if k >= core::len(unbound) {
+            break;
+        }
+        let fnv = core::Core::vals()[core::at(argvals, k_count + k)].fnv;
+        var fid = fnv;
+        if fnv < 0 {
+            core::Core::fnvalbinds().push(core::fnvalbind_default());
+            fid = core::Core::fnvalbinds().len - 1;
+        }
+        mi.fnvals = core::push(mi.fnvals, um_pair(core::at(unbound, k), fid));
+    }
+    if trailing >= 0 {
+        var fb = core::fnvalbind_default();
+        fb.fv = trailing;
+        fb.env = tc::Tc::frames()[tc::Tc::frames().len - 1].lexspec;
+        core::Core::fnvalbinds().push(fb);
+        mi.fnvals = core::push(mi.fnvals, um_pair(core::at(unbound, core::len(unbound) - 1), core::Core::fnvalbinds().len - 1));
+    }
+
+    for i in k_count..p_count {
+        let p_ty = core::Core::params()[core::at(sfp, i)].ty;
+        let saved_ex = tc::Tc::st().ownexclude;
+        tc::Tc::st().ownexclude = sfg;
+        let pt = tc::subst(p_ty);
+        tc::Tc::st().ownexclude = saved_ex;
+        let subst_pt = subst_own(pt, mi.bindings);
+        let ct = tc::decl_type(p_ty, subst_pt);
+        if tc::has_generics(ct) {
+            for k in 0..core::len(unbound) {
+                if tm_undecided(sf, k_count, p_count, core::at(unbound, k), why) {
+                    return false;
+                }
+            }
+            let pname = core::Core::params()[core::at(sfp, i)].name;
+            why = core::intern(f"cannot infer the type of parameter {core::text(pname)}, which its default does not decide (use explicit <...>)");
+            return false;
+        }
+        core::Core::kids()[mi.paramtypes.first + i] = ct;
+    }
+    return true;
+} by {
+    runtime_check();
+}

@@ -1,0 +1,413 @@
+// fb.honk, continued.
+namespace lower;
+import core.core;
+import core.list;
+import core.core_ast_token;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .types;
+import .emit;
+import .expr;
+import .place;
+import .vars;
+import .rz;
+import .img;
+import .adt;
+import .rel;
+import .lower;
+
+// Walks the value of type t at position q (cg's emit_verify_walk); links:
+// the pass that checks self-relative references.
+fn walk(w: Walk, t: i64, links: bool) {
+    if !needs_walk(t) {
+        let sz = size_of(t);
+        if sz > 0 {
+            need(w, k64(sz));
+            adv(w, k64(sz));
+        }
+        return;
+    }
+    let ix = type_ix(t);
+    if ix >= 0 && is_fixed(t) {
+        walk_index(w, t, ix);
+        return;
+    }
+    match core::Core::types()[strip(t)].kind {
+        PrimBool => {
+            need(w, k64(1));
+            let b = load_ty(be::Ty.I8, at_q(w, qv(w)), 0);
+            fail_if_v(w, icmp(ir::Cond.Ugt, b, kc(be::Ty.I8, 1)));
+            adv(w, k64(1));
+        },
+        PrimInt p => {
+            let k, u = uleb_at(w);
+            fail_if_v(w, icmp(ir::Cond.Eq, load_slot(k, be::Ty.I64), k64(0)));
+            adv(w, load_slot(k, be::Ty.I64));
+        },
+        Ref r => {
+            walk_rel(w, t, r.len_storage, links);
+        },
+        Array a => {
+            walk_array(w, t, a.akind, a.sub, links);
+        },
+        Struct s => {
+            let fields, ftypes = struct_fields(t);
+            walk_run(w, fields, ftypes, is_fixed(t), size_of_or0(t), links);
+        },
+        Variant v => {
+            let fields, ftypes = variant_fields(v.adt, variant_of(t));
+            walk_run(w, fields, ftypes, is_fixed(t), size_of_or0(t), links);
+        },
+        Enum e => {
+            walk_enum(w, t, links);
+        },
+        _ => {
+            unsupported(f"from_bytes of a {type_desc(t)}");
+        },
+    }
+} by {
+    runtime_check();
+}
+
+fn size_of_or0(t: i64) -> i64 {
+    return if is_fixed(t) {
+        size_of(t)
+    } else {
+        0
+    };
+}
+
+// An index type's value: within its array's length (or up to it).
+fn walk_index(w: Walk, t: i64, ix: i64) {
+    let arr = core::Core::typeindexes()[ix].arr;
+    if arr < 0 || !core::Core::vardefs()[arr].is_global {
+        unsupported("from_bytes of an index type of a local array");
+        return;
+    }
+    let sz = size_of(t);
+    need(w, k64(sz));
+    let v = resize_int(load_ty(ty_of_size(sz), at_q(w, qv(w)), 0), be::Ty.I64, false);
+    let vs = slot(8);
+    store_slot(vs, v);
+    let el, len = elems_len(var_addr(arr), core::Core::vardefs()[arr].ty);
+    fail_if_v(w, icmp(if core::Core::typeindexes()[ix].upto {
+        ir::Cond.Ugt
+    } else {
+        ir::Cond.Uge
+    }, load_slot(vs, be::Ty.I64), len));
+    adv(w, k64(sz));
+} by {
+    runtime_check();
+}
+
+// A self-relative reference of width ls at q.
+fn walk_rel(w: Walk, t: i64, ls: core::IntStorage, links: bool) {
+    let off = slot(8);
+    var step = -1;
+    if ls == core::IntStorage.Varint {
+        let k, u = uleb_at(w);
+        fail_if_v(w, icmp(ir::Cond.Eq, load_slot(k, be::Ty.I64), k64(0)));
+        let uv = load_slot(u, be::Ty.I64);
+        store_slot(off, bin(ir::Op.Bxor, bin(ir::Op.Ushr, uv, k64(1)), bin(ir::Op.Isub, k64(0), bin(ir::Op.Band, uv, k64(1)))));
+        step = k;
+    } else {
+        let sz = int_size(ls);
+        need(w, k64(sz));
+        if links {
+            // (A self-relative offset is signed whatever its width's name.)
+            store_slot(off, resize_int(load_ty(ty_of_size(sz), at_q(w, qv(w)), 0), be::Ty.I64, true));
+        }
+        step = slot(8);
+        store_slot(step, k64(sz));
+    }
+    if links {
+        walk_link(w, t, off);
+    }
+    adv(w, load_slot(step, be::Ty.I64));
+} by {
+    runtime_check();
+}
+
+// The link at q, offset in slot off (cg's emit_verify_link): to an element
+// start in the payload (of the variant named, when it names one).
+fn walk_link(w: Walk, rt: i64, off: i64) {
+    let pt = ref_sub(rt);
+    let w0, pool, optional = rel_info(rt);
+    var vi = -1;
+    var skip = 0;
+    if variant_of(pt) >= 0 && is_enum(w.elem) {
+        vi = variant_of(pt);
+        skip = enum_tag_size(w.elem);
+    }
+    let skipb = new_block();
+    let check = new_block();
+    if optional {
+        branch(icmp(ir::Cond.Eq, load_slot(off, be::Ty.I64), k64(0)), skipb, check);
+    } else {
+        goto_(check);
+    }
+    start(check);
+    let v = slot(8);
+    store_slot(v, bin(ir::Op.Isub, qv(w), k64(skip)));
+    let o = load_slot(off, be::Ty.I64);
+    let lo = icmp(ir::Cond.Slt, o, bin(ir::Op.Isub, k64(0), load_slot(v, be::Ty.I64)));
+    let hi = icmp(ir::Cond.Sge, load_slot(off, be::Ty.I64), bin(ir::Op.Isub, nv(w), load_slot(v, be::Ty.I64)));
+    fail_if_v(w, bin(ir::Op.Bor, lo, hi));
+    store_slot(v, bin(ir::Op.Iadd, load_slot(v, be::Ty.I64), load_slot(off, be::Ty.I64)));
+    if is_fixed(w.elem) {
+        var fs = size_of(w.elem);
+        if fs < 1 {
+            fs = 1;
+        }
+        fail_if_v(w, icmp(ir::Cond.Ne, bin(ir::Op.Srem, load_slot(v, be::Ty.I64), k64(fs)), k64(0)));
+    } else {
+        fail_if_v(w, icmp(ir::Cond.Eq, bm_get(w, load_slot(v, be::Ty.I64)), kc(be::Ty.I8, 0)));
+    }
+    if vi >= 0 {
+        fail_if_v(w, icmp(ir::Cond.Slt, bin(ir::Op.Isub, nv(w), load_slot(v, be::Ty.I64)), k64(skip)));
+        let tag = resize_int(load_ty(ty_of_size(skip), at_q(w, load_slot(v, be::Ty.I64)), 0), be::Ty.I64, false);
+        fail_if_v(w, icmp(ir::Cond.Ne, tag, k64(vi)));
+    }
+    goto_(skipb);
+    start(skipb);
+} by {
+    runtime_check();
+}
+
+// count (a slot) elements of type sub.
+fn walk_elems(w: Walk, sub: i64, links: bool, count: i64) {
+    let i = slot(8);
+    store_slot(i, k64(0));
+    let head = new_block();
+    let body = new_block();
+    let done = new_block();
+    start(head);
+    branch(icmp(ir::Cond.Slt, load_slot(i, be::Ty.I64), load_slot(count, be::Ty.I64)), body, done);
+    start(body);
+    walk(w, sub, links);
+    store_slot(i, bin(ir::Op.Iadd, load_slot(i, be::Ty.I64), k64(1)));
+    goto_(head);
+    start(done);
+}
+
+fn walk_array(w: Walk, t: i64, ak: core::ArrayKind, sub: i64, links: bool) {
+    if ak == core::ArrayKind.Fixed {
+        let c = slot(8);
+        store_slot(c, k64(array_len(t)));
+        walk_elems(w, sub, links, c);
+        return;
+    }
+    let vn = slot(8);
+    if ak == core::ArrayKind.Var {
+        let ls = len_storage(t);
+        if ls == core::IntStorage.Varint {
+            let k, u = uleb_at(w);
+            fail_if_v(w, icmp(ir::Cond.Eq, load_slot(k, be::Ty.I64), k64(0)));
+            fail_if_v(w, icmp(ir::Cond.Slt, load_slot(u, be::Ty.I64), k64(0)));
+            store_slot(vn, load_slot(u, be::Ty.I64));
+            adv(w, load_slot(k, be::Ty.I64));
+        } else {
+            let sz = int_size(ls);
+            need(w, k64(sz));
+            store_slot(vn, resize_int(load_ty(ty_of_size(sz), at_q(w, qv(w)), 0), be::Ty.I64, !core::intstorage_is_unsigned(ls)));
+            adv(w, k64(sz));
+        }
+        let mb = if is_fixed(sub) && size_of(sub) > 1 {
+            size_of(sub)
+        } else {
+            1
+        };
+        fail_if_v(w, icmp(ir::Cond.Slt, load_slot(vn, be::Ty.I64), k64(0)));
+        fail_if_v(w, icmp(ir::Cond.Sgt, load_slot(vn, be::Ty.I64), bin(ir::Op.Sdiv, bin(ir::Op.Isub, nv(w), qv(w)), k64(mb))));
+        if !needs_walk(sub) {
+            adv(w, bin(ir::Op.Imul, load_slot(vn, be::Ty.I64), k64(size_of(sub))));
+        } else {
+            walk_elems(w, sub, links, vn);
+        }
+        return;
+    }
+    if ak != core::ArrayKind.Limited {
+        unsupported(f"from_bytes of a {type_desc(t)}");
+        return;
+    }
+    let s = slot(8);
+    store_slot(s, qv(w));
+    let step = slot(8);
+    if is_fixed(t) {
+        let fsz = size_of(t);
+        let isz = limited_len_size(t);
+        need(w, k64(fsz));
+        store_slot(vn, resize_int(load_ty(ty_of_size(isz), at_q(w, qv(w)), 0), be::Ty.I64, false));
+        fail_if_v(w, icmp(ir::Cond.Slt, load_slot(vn, be::Ty.I64), k64(0)));
+        fail_if_v(w, icmp(ir::Cond.Sgt, load_slot(vn, be::Ty.I64), k64(array_len(t))));
+        adv(w, k64(isz));
+        store_slot(step, k64(fsz));
+    } else {
+        let fsub = if is_fixed(sub) {
+            size_of(sub)
+        } else {
+            0
+        };
+        let esz = if fsub < 1 {
+            1
+        } else {
+            fsub
+        };
+        need(w, k64(8));
+        let c = slot(8);
+        store_slot(c, resize_int(load_ty(be::Ty.I32, at_q(w, qv(w)), 0), be::Ty.I64, false));
+        store_slot(vn, resize_int(load_ty(be::Ty.I32, at_q(w, qv(w)), 4), be::Ty.I64, false));
+        fail_if_v(w, icmp(ir::Cond.Sgt, load_slot(vn, be::Ty.I64), load_slot(c, be::Ty.I64)));
+        let room = bin(ir::Op.Sdiv, bin(ir::Op.Isub, bin(ir::Op.Isub, nv(w), qv(w)), k64(8)), k64(esz));
+        fail_if_v(w, icmp(ir::Cond.Sgt, load_slot(c, be::Ty.I64), room));
+        adv(w, k64(8));
+        store_slot(step, bin(ir::Op.Iadd, k64(8), bin(ir::Op.Imul, load_slot(c, be::Ty.I64), k64(fsub))));
+    }
+    if needs_walk(sub) {
+        walk_elems(w, sub, links, vn);
+    }
+    store_slot(w.q, bin(ir::Op.Iadd, load_slot(s, be::Ty.I64), load_slot(step, be::Ty.I64)));
+} by {
+    runtime_check();
+}
+
+fn len_storage(t: i64) -> core::IntStorage {
+    match core::Core::types()[strip(t)].kind {
+        Array a => {
+            if a.has_len {
+                return a.len_storage;
+            }
+        },
+        _ => {},
+    }
+    return core::IntStorage.U32;
+} by {
+    runtime_check();
+}
+
+// A run of fields: at their fixed offsets when fixed (total bytes), else
+// one after another, a sized pad skipped.
+fn walk_run(w: Walk, fields: core::List, ftypes: core::List, fixed: bool, total: i64, links: bool) {
+    let start_ = slot(8);
+    if fixed {
+        store_slot(start_, qv(w));
+        need(w, k64(total));
+    }
+    for i in 0..core::len(fields) {
+        let f = core::Core::fields()[core::at(fields, i)];
+        if f.is_pad {
+            if !fixed && f.pad_size > 0 {
+                adv(w, k64(f.pad_size));
+            }
+            continue;
+        }
+        let ft = core::at(ftypes, i);
+        if !fixed || needs_walk(ft) {
+            if fixed {
+                store_slot(w.q, bin(ir::Op.Iadd, load_slot(start_, be::Ty.I64), k64(field_off(fields, ftypes, i))));
+            }
+            walk(w, ft, links);
+        }
+    }
+    if fixed {
+        store_slot(w.q, bin(ir::Op.Iadd, load_slot(start_, be::Ty.I64), k64(total)));
+    }
+} by {
+    runtime_check();
+}
+
+fn walk_enum(w: Walk, t: i64, links: bool) {
+    let en = core::Core::enuminsts()[ei_of(t)].en;
+    let ts = tag_size(en);
+    let nvars = core::len(core::Core::enums()[en].variants);
+    let fix = is_fixed(t);
+    let s = slot(8);
+    store_slot(s, qv(w));
+    need(w, k64(if fix {
+        size_of(t)
+    } else {
+        ts
+    }));
+    let tag = slot(8);
+    store_slot(tag, resize_int(load_ty(ty_of_size(ts), at_q(w, qv(w)), 0), be::Ty.I64, false));
+    fail_if_v(w, icmp(ir::Cond.Uge, load_slot(tag, be::Ty.I64), k64(nvars)));
+    adv(w, k64(ts));
+    let done = new_block();
+    for vi in 0..nvars {
+        let this = new_block();
+        let next = new_block();
+        branch(icmp(ir::Cond.Eq, load_slot(tag, be::Ty.I64), k64(vi)), this, next);
+        start(this);
+        let fields, ftypes = variant_fields(t, vi);
+        if !fix || run_needs(fields, ftypes) {
+            walk_run(w, fields, ftypes, fix, run_size(fields, ftypes), links);
+        }
+        goto_(done);
+        start(next);
+    }
+    goto_(done);
+    start(done);
+    if fix {
+        store_slot(w.q, bin(ir::Op.Iadd, load_slot(s, be::Ty.I64), k64(size_of(t))));
+    }
+} by {
+    runtime_check();
+}
+
+// gs_uleb_check (header_api.rs): the ULEB128 at p, not past end: its byte
+// count, or 0 if it runs past end, past the 64th bit or is not shortest;
+// and its value.
+fn uleb_body(f: i64) {
+    let entry = open_body(f);
+    lower::Lw::sc().cur = -1;
+    let p = lower::Lw::sc().sp;
+    let end = slot(8);
+    store_slot(end, ir::param(entry, 1));
+    let q = slot(8);
+    store_slot(q, load_slot(p, be::Ty.I64));
+    let v = slot(8);
+    store_slot(v, k64(0));
+    let sh = slot(8);
+    store_slot(sh, k64(0));
+    let bad = new_block();
+    let head = new_block();
+    start(head);
+    let more = new_block();
+    branch(icmp(ir::Cond.Uge, load_slot(q, be::Ty.I64), load_slot(end, be::Ty.I64)), bad, more);
+    start(more);
+    let b = slot(8);
+    store_slot(b, resize_int(load_ty(be::Ty.I8, load_slot(q, be::Ty.I64), 0), be::Ty.I64, false));
+    store_slot(q, addr_off(load_slot(q, be::Ty.I64), 1));
+    let s = load_slot(sh, be::Ty.I64);
+    let over = icmp(ir::Cond.Sgt, s, k64(63));
+    let top = bin(ir::Op.Band, icmp(ir::Cond.Eq, load_slot(sh, be::Ty.I64), k64(63)), icmp(ir::Cond.Ne, bin(ir::Op.Band, load_slot(b, be::Ty.I64), k64(0x7e)), k64(0)));
+    let ok1 = new_block();
+    branch(bin(ir::Op.Bor, over, top), bad, ok1);
+    start(ok1);
+    let part = bin(ir::Op.Ishl, bin(ir::Op.Band, load_slot(b, be::Ty.I64), k64(0x7f)), load_slot(sh, be::Ty.I64));
+    store_slot(v, bin(ir::Op.Bor, load_slot(v, be::Ty.I64), part));
+    let last = new_block();
+    let cont = new_block();
+    branch(icmp(ir::Cond.Eq, bin(ir::Op.Band, load_slot(b, be::Ty.I64), k64(0x80)), k64(0)), last, cont);
+    start(cont);
+    store_slot(sh, bin(ir::Op.Iadd, load_slot(sh, be::Ty.I64), k64(7)));
+    goto_(head);
+    start(last);
+    // A redundant high zero group is not shortest.
+    let red = bin(ir::Op.Band, icmp(ir::Cond.Ne, load_slot(sh, be::Ty.I64), k64(0)), icmp(ir::Cond.Eq, load_slot(b, be::Ty.I64), k64(0)));
+    let fine = new_block();
+    branch(red, bad, fine);
+    start(fine);
+    ir::ret([bin(ir::Op.Isub, load_slot(q, be::Ty.I64), load_slot(p, be::Ty.I64)), load_slot(v, be::Ty.I64)]);
+    lower::Lw::sc().dead = true;
+    start(bad);
+    ir::ret([k64(0), k64(0)]);
+    lower::Lw::sc().dead = true;
+    finish_body();
+} by {
+    runtime_check();
+}

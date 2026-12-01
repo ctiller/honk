@@ -1,0 +1,416 @@
+// place.honk, continued.
+namespace lower;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import core.core_ast_ints;
+import core.builtins;
+import core.core;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .lower;
+import .facts;
+import .vars;
+import .types;
+import .vint;
+import .place2;
+import .ew;
+import .place3;
+import .emit;
+import .ops;
+import .expr;
+import .stmt;
+import .call;
+import .bi;
+import .rz;
+import .pool_once;
+import .adt;
+import .img;
+import .rel;
+import .vrel;
+import .rimg;
+import .fvcall;
+import .metadata;
+import .ew;
+
+// The value of builtin member m (len, cap) of obj.
+fn member_val(n: i64, obj: i64, m: i64) -> i64 {
+    let name = core::builtin_def(m).name;
+    let a, t = place_deref(obj);
+    if name == "len" {
+        let length, reused = metadata_length(n, a);
+        if reused {
+            return coerce(length, t_i64(), core::Core::nodes()[n].expr_type);
+        }
+        let e, l = elems_len(a, t);
+        return coerce(l, t_i64(), core::Core::nodes()[n].expr_type);
+    }
+    if name == "cap" {
+        let ak, sub, isarr = array_kind(t);
+        if isarr && ak == core::ArrayKind.Limited {
+            if is_dyn_limited(t) {
+                return coerce(u32_at(a, 0), t_i64(), core::Core::nodes()[n].expr_type);
+            }
+            return coerce(k64(array_len(t)), t_i64(), core::Core::nodes()[n].expr_type);
+        }
+    }
+    return unsupported(f"the member {name}");
+} by {
+    runtime_check();
+}
+
+// --- fixed aggregate values --------------------------------------------------
+
+// Writes the value of node n, of fixed aggregate (or scalar) type, to addr.
+fn val_into(n: i64, addr: i64) {
+    let node = core::Core::nodes()[n];
+    let et = node.expr_type;
+    if is_rel_ref(et) {
+        rel_store_node(n, et, addr);
+        return;
+    }
+    let ty, sc = scalar(et);
+    if sc {
+        store_v(val(n), addr, 0);
+        return;
+    }
+    let from = adt_from(n);
+    if from >= 0 && is_fixed(from) && is_fixed(et) {
+        // A call or inline block making a variant (or another ADT) of
+        // what is et.
+        let tmp = slot(size_of(from));
+        let ta = slot_addr(tmp);
+        match node.kind {
+            Call c => {
+                if call_kind(n) == 3 {
+                    fv_call(n, mem_dst(ta, from));
+                } else {
+                    call_into(n, ta);
+                }
+            },
+            _ => {
+                expr_to(n, mem_dst(ta, from));
+            },
+        }
+        variant_to_adt(slot_addr(tmp), from, et, addr);
+        return;
+    }
+    match node.kind {
+        StructLit s => {
+            struct_lit_into(n, et, addr);
+            return;
+        },
+        ArrayLit al => {
+            array_lit_into(n, et, addr);
+            return;
+        },
+        StrLit sl => {
+            str_lit_into(n, et, addr);
+            return;
+        },
+        SliceExpr se => {
+            let lak, lsub, lis = array_kind(et);
+            if lis && lak == core::ArrayKind.Limited && !is_dyn_limited(et) {
+                // A slice made a limited array's value: its elements, within
+                // the capacity (§5.3).
+                let as_ = slot(8);
+                store_slot(as_, addr);
+                let hs = slot(16);
+                slice_into(n, slot_addr(hs));
+                let ses = slot(8);
+                store_slot(ses, load64(slot_addr(hs), 0));
+                let sls = slot(8);
+                store_slot(sls, load64(slot_addr(hs), 8));
+                lower::Lw::sc().last = n;
+                limited_set(as_, et, ses, sls);
+                return;
+            }
+            slice_into(n, addr);
+            return;
+        },
+        Call c => {
+            call_into(n, addr);
+            return;
+        },
+        NullLit => {
+            zero_bytes(addr, size_of(et));
+            return;
+        },
+        Ident i => {},
+        Dot d => {
+            if node.variant >= 0 {
+                // A variant without a payload: its tag, the rest zero.
+                let en = core::Core::enuminsts()[ei_of(et)].en;
+                zero_bytes(addr, size_of(et));
+                store_v(kc(ty_of_size(tag_size(en)), node.variant), addr, 0);
+                return;
+            }
+        },
+        Index x => {},
+        Unary u => {
+            unary_into(n, u.op, u.expr, et, addr);
+            return;
+        },
+        Binary b => {
+            if ew_type(et) {
+                ew_into(n, b.op, b.lhs, b.rhs, et, addr);
+                return;
+            }
+            unsupported(f"a {type_desc(et)} value of node kind Binary");
+            return;
+        },
+        Block x => {
+            expr_to(n, mem_dst(addr, et));
+            return;
+        },
+        IfExpr x => {
+            expr_to(n, mem_dst(addr, et));
+            return;
+        },
+        InlineBlock x => {
+            expr_to(n, mem_dst(addr, et));
+            return;
+        },
+        EarlyBlock x => {
+            expr_to(n, mem_dst(addr, et));
+            return;
+        },
+        LoopExpr x => {
+            expr_to(n, mem_dst(addr, et));
+            return;
+        },
+        MatchExpr x => {
+            expr_to(n, mem_dst(addr, et));
+            return;
+        },
+        _ => {
+            unsupported(f"a {type_desc(et)} value of node kind {kind_name(n)}");
+            return;
+        },
+    }
+    let a, t = place_val(n);
+    if is_resz(t) || !is_fixed(t) {
+        // A slice of an array.
+        if slice_sub(et) >= 0 {
+            let e, l = elems_len(a, t);
+            store_v(e, addr, 0);
+            store_v(l, addr, 8);
+            return;
+        }
+        if limited_from_place(n, a, t, et, addr) {
+            return;
+        }
+        unsupported(f"a copy of a {type_desc(t)} as a {type_desc(et)}");
+        return;
+    }
+    if slice_sub(et) >= 0 && slice_sub(t) < 0 {
+        let e, l = elems_len(a, t);
+        store_v(e, addr, 0);
+        store_v(l, addr, 8);
+        return;
+    }
+    let lak, lsub, lis = array_kind(et);
+    if lis && lak == core::ArrayKind.Limited && strip(t) != strip(et) {
+        // Elements made a limited array's: its capacity checked.
+        let e, len = elems_len(a, t);
+        let es = slot(8);
+        store_slot(es, e);
+        let ls = slot(8);
+        store_slot(ls, len);
+        let cap = k64(array_len(et));
+        let l1 = load_slot(ls, be::Ty.I64);
+        fail_if(icmp(ir::Cond.Sgt, l1, cap), "gs_checkfail", [kc(be::Ty.I32, 3), l1, cap, k64(0), kc(be::Ty.I32, GS_E_CAPACITY)], core::Core::nodes()[n].line);
+        zero_bytes(addr, size_of(et));
+        let lsz = limited_len_size(et);
+        store_v(resize_int(load_slot(ls, be::Ty.I64), ty_of_size(lsz), false), addr, 0);
+        copy_bytes_dyn(addr_off(addr, lsz), load_slot(es, be::Ty.I64), bin(ir::Op.Imul, load_slot(ls, be::Ty.I64), k64(size_of(lsub))));
+        return;
+    }
+    if variant_of(t) >= 0 && is_enum(et) {
+        // A variable holding a variant, read as its ADT.
+        variant_to_adt(a, t, et, addr);
+        return;
+    }
+    if is_enum(t) && variant_of(et) >= 0 {
+        copy_bytes(addr, addr_off(a, enum_tag_size(t)), size_of(et));
+        return;
+    }
+    copy_val(addr, a, et);
+} by {
+    runtime_check();
+}
+
+fn struct_lit_into(n: i64, t: i64, addr: i64) {
+    if is_enum(t) || variant_of(t) >= 0 {
+        variant_lit_into(n, t, addr);
+        return;
+    }
+    match core::Core::types()[strip(t)].kind {
+        Struct s => {},
+        _ => {
+            unsupported(f"a struct literal of a {type_desc(t)}");
+            return;
+        },
+    }
+    if !is_fixed(t) {
+        unsupported("a literal of a nonfixed struct");
+        return;
+    }
+    let fields, ftypes = struct_fields(t);
+    let size = run_size(fields, ftypes);
+    var inits = core::empty();
+    match core::Core::nodes()[n].kind {
+        StructLit sl => {
+            inits = sl.inits;
+        },
+        _ => {},
+    }
+    let fis = core::field_indices_of(n);
+    // A fresh element (rz.honk's push) no reference can name yet: no
+    // field's target is the field itself, at any offset.
+    let fresh = lower::Lw::sc().fresh_dst;
+    lower::Lw::sc().fresh_dst = false;
+    if !all_leaves_set(fields, ftypes, fis, size) {
+        zero_bytes(addr, size);
+    }
+    let sb = open_self(addr);
+    for i in 0..core::len(fields) {
+        let f = core::Core::fields()[core::at(fields, i)];
+        if f.is_pad {
+            continue;
+        }
+        var init = -1;
+        for kk in 0..core::len(fis) {
+            if core::at(fis, kk) == i && kk < core::len(inits) {
+                init = core::Core::inits()[core::at(inits, kk)].val;
+            }
+        }
+        if init < 0 {
+            continue;
+        }
+        let ft = core::at(ftypes, i);
+        let fo = field_off(fields, ftypes, i);
+        if fo > 0 || fresh && !is_self_ref(init) {
+            mark_apart(ft);
+        }
+        store_typed(init, ft, addr_off(addr, fo));
+        lower::Lw::sc().rel_apart = false;
+    }
+    close_self(sb);
+} by {
+    runtime_check();
+}
+
+// Writes node n's value, converted to type t, at addr.
+fn store_typed(n: i64, t: i64, addr: i64) {
+    if is_varint(t) {
+        unsupported("a store of a varint");
+        return;
+    }
+    if is_rel_ref(t) {
+        rel_store_node(n, t, addr);
+        return;
+    }
+    if is_plain_ref(t) {
+        let as_ = slot(8);
+        store_slot(as_, addr);
+        store_v(ref_arg(n), load_slot(as_, be::Ty.I64), 0);
+        return;
+    }
+    if store_view_slice(n, t, addr) || limited_from_call(n, t, addr) || adt_mode_store(n, t, addr) {
+        return;
+    }
+    let ft0 = core::Core::nodes()[n].expr_type;
+    if slice_sub(t) >= 0 && is_call(n) && call_kind(n) == 0 && core::builtin_def(call_info(n).builtin).kind == core::BuiltinKind.Copy {
+        let x = core::at(core::arg_nodes(n), 0);
+        let xt = operand_t(core::Core::nodes()[x].expr_type);
+        if xt >= 0 && is_fixed(xt) && slice_sub(xt) < 0 && elem_type(xt) >= 0 {
+            // A copy of a fixed array as a slice: the copy in a temporary.
+            let as_ = slot(8);
+            store_slot(as_, addr);
+            let tmp = slot(size_of(xt));
+            store_typed(x, xt, slot_addr(tmp));
+            let e, l = elems_len(slot_addr(tmp), xt);
+            store_v(e, load_slot(as_, be::Ty.I64), 0);
+            store_v(l, load_slot(as_, be::Ty.I64), 8);
+            return;
+        }
+    }
+    // A call's array, or the array a reference names, made a slice.
+    if slice_sub(t) >= 0 && (slice_result_call(n) || (ft0 >= 0 && is_fat_ref(ft0))) {
+        let as_ = slot(8);
+        store_slot(as_, addr);
+        let p, pt = place_deref(n);
+        let e, l = elems_len(p, pt);
+        store_v(e, load_slot(as_, be::Ty.I64), 0);
+        store_v(l, load_slot(as_, be::Ty.I64), 8);
+        return;
+    }
+    let nt = operand_t(core::Core::nodes()[n].expr_type);
+    let ty0, sc0 = scalar(t);
+    let rawt = core::Core::nodes()[n].expr_type;
+    if rawt >= 0 && is_plain_ref(rawt) && !sc0 && is_fixed(t) && value_of_ref(ref_sub(rawt), t) {
+        // A reference where its referent's value goes: a copy of it.
+        let as_ = slot(8);
+        store_slot(as_, addr);
+        let src = val(n);
+        copy_bytes(load_slot(as_, be::Ty.I64), src, size_of(t));
+        return;
+    }
+    if slice_sub(t) >= 0 && nt >= 0 && slice_sub(nt) < 0 && elem_type(nt) >= 0 {
+        // An array where a slice goes: its elements and length.
+        let as_ = slot(8);
+        store_slot(as_, addr);
+        let p, pt = place_deref(n);
+        let e, l = elems_len(p, pt);
+        store_v(e, load_slot(as_, be::Ty.I64), 0);
+        store_v(l, load_slot(as_, be::Ty.I64), 8);
+        return;
+    }
+    if nt >= 0 && slice_sub(nt) >= 0 && slice_sub(t) < 0 && is_fixed(t) && limited_from_slice(n, t, addr) {
+        return;
+    }
+    if nt >= 0 && variant_of(nt) >= 0 && is_enum(t) && is_fixed(t) {
+        // A variant's value made the ADT's.
+        let tmp = slot(size_of(nt));
+        val_into(n, slot_addr(tmp));
+        variant_to_adt(slot_addr(tmp), nt, t, addr);
+        return;
+    }
+    if nt >= 0 && is_enum(nt) && variant_of(t) >= 0 && is_fixed(nt) {
+        // An ADT's value known to hold variant t: its payload.
+        let tmp = slot(size_of(nt));
+        val_into(n, slot_addr(tmp));
+        copy_bytes(addr, addr_off(slot_addr(tmp), enum_tag_size(nt)), size_of(t));
+        return;
+    }
+    let ty, sc = scalar(t);
+    if sc {
+        store_v(val_as(n, t), addr, 0);
+        return;
+    }
+    if is_fixed(t) {
+        val_into(n, addr);
+        return;
+    }
+    unsupported(f"a store of a {type_desc(t)}");
+} by {
+    runtime_check();
+}
+
+let GS_E_CAPACITY: i64 = 0;
+let GS_E_SLICE: i64 = 1;
+let GS_E_ASSERT: i64 = 3;
+let GS_E_POP: i64 = 7;
+let GS_E_POPN: i64 = 15;
+let GS_E_RESIZEFILL: i64 = 5;
+let GS_E_RESIZENEG: i64 = 6;
+let GS_E_RESIZEDOWN: i64 = 20;
+let GS_E_ARRAYLEN: i64 = 17;
+let GS_E_ARRAYSLICE: i64 = 18;
+let GS_E_RELOFF: i64 = 2;
+let GS_E_RELNULL: i64 = 14;

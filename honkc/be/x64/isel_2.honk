@@ -1,0 +1,423 @@
+// isel.honk, continued.
+namespace x64;
+import be.types;
+import demand.be_ir;
+import demand.be_ra;
+import demand.be_x64;
+import demand.be_x64_isel;
+import be.ir.ir;
+import .x64_regs;
+import .x64_abi;
+import be.ra.ra;
+import .isel_ops;
+import .isel_fold;
+import .isel_udiv;
+import .isel_vec;
+import .isel_br;
+import .stkguard;
+
+// Where each of a signature's parameters goes: an argument register (ra's
+// number), or -1 - k for stack argument k. With `hidden`, rdi carries the
+// result area's address.
+fn arg_locs(params: ir::Run, hidden: bool, locs: i64[>..]&) / { ir::Ir } {
+    var ni = if hidden {
+        1
+    } else {
+        0
+    };
+    var nf = 0;
+    var ns = 0;
+    for k in 0..params.n {
+        let t = ir::Ir::tys()[params.first + k];
+        if be::ty_is_float(t) && nf < 8 {
+            locs.push(rx(SYSV_FLOAT_ARGS[nf]));
+            nf++;
+        } else if !be::ty_is_float(t) && ni < 6 {
+            locs.push(rg(SYSV_INT_ARGS[ni]));
+            ni++;
+        } else {
+            ns++;
+            locs.push(-ns);
+        }
+    }
+} by {
+    runtime_check();
+}
+
+// The register of each result of a signature with at most two.
+fn ret_locs(results: ir::Run, locs: i64[>..]&) / { ir::Ir } {
+    var ni = 0;
+    var nf = 0;
+    for k in 0..results.n {
+        if be::ty_is_float(ir::Ir::tys()[results.first + k]) {
+            locs.push(rx(SYSV_FLOAT_RETS[nf]));
+            nf++;
+        } else {
+            locs.push(rg(SYSV_INT_RETS[ni]));
+            ni++;
+        }
+    }
+} by {
+    runtime_check();
+}
+
+fn lower(f: i64, vc: VCode&, rf: ra::Func&) / { ir::Ir } {
+    setup(f, vc);
+    count(f, vc);
+    let fr = ir::Ir::funcs()[f];
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[each_block(f, k)].first;
+        while i >= 0 {
+            if ext_alias(vc, i) && !skipped(vc, i) {
+                vc.vreg[vidx(vc, ir::res(i, 0))] = vreg_of(vc, rf, ir::arg(i, 0));
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    let s = ir::Ir::sigs()[fr.sig];
+    // block 0: the arguments, passed to the IR entry block's parameters
+    let b0 = ra::new_block(rf);
+    var locs: i64[>..] = [];
+    arg_locs(s.params, s.results.n > 2, locs);
+    var vals: i64[>..] = [];
+    for k in 0..s.params.n {
+        vals.push(ra::new_vreg(rf, class_of(ir::Ir::tys()[s.params.first + k])));
+    }
+    ins(vc, rf, ra::InsnKind.Normal, MInst { op: MOp.Args });
+    if s.results.n > 2 {
+        vc.hidden = ra::new_vreg(rf, ra::Class.Int);
+        ra::def_fixed(rf, vc.hidden, rg(RDI));
+    }
+    for k in 0..s.params.n {
+        if locs[k] >= 0 {
+            ra::def_fixed(rf, vals[k], locs[k]);
+        }
+    }
+    for k in 0..s.params.n {
+        if locs[k] < 0 {
+            normal(vc, rf, MInst { op: MOp.LoadArg, ty: ir::Ir::tys()[s.params.first + k], imm: 8 * (-1 - locs[k]) });
+            ra::def_reg(rf, vals[k]);
+        }
+    }
+    ins(vc, rf, ra::InsnKind.Branch, MInst { op: MOp.Jump, aux: rf.edges.len });
+    let e = ra::add_edge(rf, b0, 1);
+    for k in 0..s.params.n {
+        ra::add_arg(rf, e, vals[k]);
+    }
+    for k in 0..fr.layout.n {
+        let b = each_block(f, k);
+        let vb = ra::new_block(rf);
+        let ps = ir::Ir::blocks()[b].params;
+        for p in 0..ps.n {
+            ra::add_param(rf, vb, vreg_of(vc, rf, ir::at(ps, p)));
+        }
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            if !skipped(vc, i) {
+                vc.cur = i;
+                lower_inst(vc, rf, vb, i);
+                vc.cur = -1;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+} by {
+    runtime_check();
+}
+
+// --- calls, returns and control -------------------------------------------------
+
+// Whether the module's stack_checks are made inline (StackCheck): it has
+// one and starts no thread. The check compares the stack with the
+// current thread's limit; the runtime keeps the main thread's in
+// gs_main_stack_limit as well (GS_SET_STACK_LIMIT), so a module that
+// starts no thread (it calls no gs_ir_thread_spawn) compares with that,
+// as the C backend's gs_stack_check macro does without GS_NEED_THREADS.
+// No registers are clobbered on the way. Otherwise each is a call of the
+// runtime's gs_stack_check (StackCall).
+fn stack_check_inline() -> bool / { ir::Ir } {
+    return checks_stack() && ir::func_named("gs_ir_thread_spawn") < 0 && !guard_checks_stack();
+}
+
+// Whether the module has a stack_check (lowering made one).
+fn checks_stack() -> bool / { ir::Ir } {
+    for x in ir::Ir::insts() {
+        if x.op == ir::Op.StackCheck {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn lower_stack_check(vc: VCode&, rf: ra::Func&) / { ir::Ir } {
+    if guard_checks_stack() {
+        return;
+    }
+    if ir::func_named("gs_ir_thread_spawn") < 0 {
+        normal(vc, rf, MInst { op: MOp.StackCheck });
+        return;
+    }
+    normal(vc, rf, MInst { op: MOp.StackCall });
+    call_clobbers(rf, []);
+} by {
+    runtime_check();
+}
+
+fn lower_call(vc: VCode&, rf: ra::Func&, i: i64) / { ir::Ir } {
+    var rv: i64[>..] = [];
+    let n = ir::Ir::insts()[i];
+    for k in 0..n.results.n {
+        rv.push(vreg_of(vc, rf, ir::res(i, k)));
+    }
+    call_into(vc, rf, i, rv);
+} by {
+    runtime_check();
+}
+
+// Call i (call, call_indirect, or a return_call made a call), its results
+// defined in the vregs rv.
+fn call_into(vc: VCode&, rf: ra::Func&, i: i64, rv: const i64[:]) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let ind = n.op == ir::Op.CallIndirect;
+    let sg = if ind {
+        ir::Ir::sigrefs()[n.ref]
+    } else {
+        ir::Ir::funcs()[n.ref].sig
+    };
+    let s = ir::Ir::sigs()[sg];
+    let skip = if ind {
+        1
+    } else {
+        0
+    };
+    let hidden = s.results.n > 2;
+    var locs: i64[>..] = [];
+    arg_locs(s.params, hidden, locs);
+    var nstack = 0;
+    for k in 0..s.params.n {
+        if locs[k] < 0 {
+            let at = 8 * (-1 - locs[k]);
+            normal(vc, rf, MInst { op: MOp.StoreArg, ty: ir::Ir::tys()[s.params.first + k], imm: at });
+            ra::use_reg(rf, vreg_of(vc, rf, ir::arg(i, k + skip)));
+            nstack = at + 8;
+        }
+    }
+    if nstack > vc.out_args {
+        vc.out_args = nstack;
+    }
+    var area = -1;
+    if hidden {
+        area = ra::new_vreg(rf, ra::Class.Int);
+        normal(vc, rf, MInst { op: MOp.RetArea });
+        ra::def_reg(rf, area);
+        if 8 * s.results.n > vc.ret_area {
+            vc.ret_area = 8 * s.results.n;
+        }
+    }
+    let op = if ind {
+        MOp.CallInd
+    } else {
+        MOp.Call
+    };
+    normal(vc, rf, MInst { op: op, aux: n.ref });
+    if ind {
+        ra::use_reg(rf, vreg_of(vc, rf, ir::arg(i, 0)));
+    }
+    if hidden {
+        ra::use_fixed(rf, area, rg(RDI));
+    }
+    for k in 0..s.params.n {
+        if locs[k] >= 0 {
+            ra::use_fixed(rf, vreg_of(vc, rf, ir::arg(i, k + skip)), locs[k]);
+        }
+    }
+    var rl: i64[>..] = [];
+    if !hidden {
+        ret_locs(s.results, rl);
+        for k in 0..s.results.n {
+            ra::def_fixed(rf, rv[k], rl[k]);
+        }
+    }
+    call_clobbers(rf, rl);
+    if !ind && returns_twice(ir::name_of(ir::Ir::funcs()[n.ref].name)) {
+        ra::calls_returns_twice(rf);
+        // As LLVM and Cranelift treat a returns_twice call, no value stays
+        // in a register across it: what is live across lives in its own
+        // spill slot (ra never shares one), which the second return
+        // (a longjmp) finds as the first left it.
+        for r in SYSV_CALLEE_SAVED {
+            if r.n != RBP.n {
+                ra::clobber(rf, rg(r));
+            }
+        }
+    }
+    if hidden {
+        for k in 0..s.results.n {
+            normal(vc, rf, MInst { op: MOp.LoadRet, ty: ir::Ir::tys()[s.results.first + k], imm: 8 * k });
+            ra::def_reg(rf, rv[k]);
+        }
+    }
+} by {
+    runtime_check();
+}
+
+// The registers a call clobbers, those it defines (rl) aside.
+fn call_clobbers(rf: ra::Func&, rl: const i64[:]) {
+    for r in SYSV_CALLER_SAVED {
+        if r.n != R11.n && !fixed_def(rl, rg(r)) {
+            ra::clobber(rf, rg(r));
+        }
+    }
+    for x in 0..15 {
+        if !fixed_def(rl, 16 + x) {
+            ra::clobber(rf, 16 + x);
+        }
+    }
+} by {
+    runtime_check();
+}
+
+// Whether a function of this name may return twice (by name, as GCC's
+// special_function_p and clang's setjmp builtins recognize them).
+fn returns_twice(name: const u8[:]) -> bool {
+    return name == "setjmp" || name == "_setjmp" || name == "sigsetjmp" || name == "__sigsetjmp"
+        || name == "savectx" || name == "vfork" || name == "getcontext";
+}
+
+fn fixed_def(rl: const i64[:], p: i64) -> bool {
+    for r in rl {
+        if r == p {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn lower_return(vc: VCode&, rf: ra::Func&, i: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    var vs: i64[>..] = [];
+    for k in 0..n.args.n {
+        vs.push(vreg_of(vc, rf, ir::arg(i, k)));
+    }
+    return_vregs(vc, rf, vs);
+} by {
+    runtime_check();
+}
+
+// Returns the vregs vs, of the function's result types.
+fn return_vregs(vc: VCode&, rf: ra::Func&, vs: const i64[:]) / { ir::Ir } {
+    let s = ir::Ir::sigs()[ir::Ir::funcs()[vc.func].sig];
+    if vc.hidden >= 0 {
+        for k in 0..vs.len {
+            normal(vc, rf, MInst { op: MOp.StoreRet, ty: ir::Ir::tys()[s.results.first + k], imm: 8 * k });
+            ra::use_reg(rf, vc.hidden);
+            ra::use_reg(rf, vs[k]);
+        }
+        ins(vc, rf, ra::InsnKind.Ret, MInst { op: MOp.Ret });
+        ra::use_fixed(rf, vc.hidden, rg(RAX));
+        return;
+    }
+    var rl: i64[>..] = [];
+    ret_locs(s.results, rl);
+    ins(vc, rf, ra::InsnKind.Ret, MInst { op: MOp.Ret });
+    for k in 0..vs.len {
+        ra::use_fixed(rf, vs[k], rl[k]);
+    }
+} by {
+    runtime_check();
+}
+
+// How many stack arguments a signature's parameters take.
+fn stack_args(params: ir::Run, hidden: bool) -> i64 / { ir::Ir } {
+    var locs: i64[>..] = [];
+    arg_locs(params, hidden, locs);
+    var ns = 0;
+    for l in locs {
+        if l < 0 {
+            ns++;
+        }
+    }
+    return ns;
+} by {
+    runtime_check();
+}
+
+// return_call i: its stack arguments over the function's own incoming
+// ones, its register arguments (and the function's own result area) in
+// place, then the epilogue and a jump. A callee wanting more stack
+// arguments than the function has is called, and its results returned.
+fn lower_return_call(vc: VCode&, rf: ra::Func&, i: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let s = ir::Ir::sigs()[ir::Ir::funcs()[n.ref].sig];
+    let own = ir::Ir::sigs()[ir::Ir::funcs()[vc.func].sig];
+    let hidden = s.results.n > 2;
+    if stack_args(s.params, hidden) > stack_args(own.params, own.results.n > 2) {
+        var rv: i64[>..] = [];
+        for k in 0..s.results.n {
+            rv.push(ra::new_vreg(rf, class_of(ir::Ir::tys()[s.results.first + k])));
+        }
+        call_into(vc, rf, i, rv);
+        return_vregs(vc, rf, rv);
+        return;
+    }
+    var locs: i64[>..] = [];
+    arg_locs(s.params, hidden, locs);
+    for k in 0..s.params.n {
+        if locs[k] < 0 {
+            normal(vc, rf, MInst { op: MOp.StoreTailArg, ty: ir::Ir::tys()[s.params.first + k], imm: 8 * (-1 - locs[k]) });
+            ra::use_reg(rf, vreg_of(vc, rf, ir::arg(i, k)));
+        }
+    }
+    ins(vc, rf, ra::InsnKind.Ret, MInst { op: MOp.TailCall, aux: n.ref });
+    if hidden {
+        ra::use_fixed(rf, vc.hidden, rg(RDI));
+    }
+    for k in 0..s.params.n {
+        if locs[k] >= 0 {
+            ra::use_fixed(rf, vreg_of(vc, rf, ir::arg(i, k)), locs[k]);
+        }
+    }
+} by {
+    runtime_check();
+}
+
+fn lower_br_table(vc: VCode&, rf: ra::Func&, vb: i64, i: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    let x = ir::arg(i, 0);
+    let addr = ra::new_vreg(rf, ra::Class.Int);
+    normal(vc, rf, MInst { op: MOp.JtAddr, from: ir::ty_of(x), imm: n.calls.n - 1 });
+    ra::use_reg(rf, vreg_of(vc, rf, x));
+    ra::early_def_reg(rf, addr);
+    ins(vc, rf, ra::InsnKind.Branch, MInst { op: MOp.JmpTable, imm: n.calls.n - 1, aux: rf.edges.len });
+    ra::use_reg(rf, addr);
+    for c in n.calls.first..n.calls.first + n.calls.n {
+        edge(vc, rf, vb, c);
+    }
+} by {
+    runtime_check();
+}
+
+fn lower_control(vc: VCode&, rf: ra::Func&, vb: i64, i: i64) / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    match n.op {
+        Jump => {
+            ins(vc, rf, ra::InsnKind.Branch, MInst { op: MOp.Jump, aux: rf.edges.len });
+            edge(vc, rf, vb, n.calls.first);
+        },
+        Brif => lower_brif(vc, rf, vb, i),
+        BrTable => lower_br_table(vc, rf, vb, i),
+        Return => lower_return(vc, rf, i),
+        ReturnCall => lower_return_call(vc, rf, i),
+        Trap => {
+            ins(vc, rf, ra::InsnKind.Ret, MInst { op: MOp.Trap, imm: n.imm });
+            ra::set_cold(rf);
+        },
+        _ => {
+            let c = ir::arg(i, 0);
+            normal(vc, rf, MInst { op: MOp.TrapIf, iop: n.op, from: ir::ty_of(c), imm: n.imm });
+            ra::use_reg(rf, vreg_of(vc, rf, c));
+        },
+    }
+} by {
+    runtime_check();
+}

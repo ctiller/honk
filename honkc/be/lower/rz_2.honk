@@ -1,0 +1,436 @@
+// rz.honk, continued.
+namespace lower;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import core.core_borrowed_pools;
+import core.core_ast_scopes;
+import core.builtins;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import be.ir.interp;
+import .state;
+import .lower;
+import .vars;
+import .types;
+import .emit;
+import .ops;
+import .expr;
+import .place;
+import .stmt;
+import .call;
+import .bi;
+import .img;
+import .render;
+import .rel;
+import .vint;
+import .vrel;
+import .place2;
+import .rz2;
+import .rimg;
+import .stkneed;
+import .place3;
+
+fn is_fat_ref(t: i64) -> bool {
+    match core::Core::types()[strip(t)].kind {
+        Ref r => {
+            return !r.has_len && is_resz(r.sub);
+        },
+        _ => {
+            return false;
+        },
+    }
+} by {
+    runtime_check();
+}
+
+// Whether global vd is the slot of a pool a handler borrows (effects
+// §3.7, cg's cg_borrowed_pools.honk): a fat reference the `with` region
+// binds.
+fn is_borrowed_pool(vd: i64) -> bool {
+    return core::borrowed_pool_has_global(core::Core::vardefs()[vd].name);
+} by {
+    runtime_check();
+}
+
+// After local d is bound: if it is a region's reference to a pool its
+// handler borrows, the pool's slot refers where it does until the scope
+// ends.
+fn bind_borrowed_pool(d: i64) {
+    let gname = core::borrowed_pool_global(core::Core::vardefs()[d].name);
+    if gname < 0 {
+        return;
+    }
+    let g = core::lookup_global(gname, 0);
+    if g < 0 {
+        return;
+    }
+    let defs = core::defs_of(g);
+    if core::len(defs) == 0 {
+        return;
+    }
+    let gd = core::at(defs, 0);
+    let data = global_data(gd);
+    here();
+    let da = ir::data_addr(data, 0);
+    let prev = slot(16);
+    copy_bytes(slot_addr(prev), da, 16);
+    let h, st = rz_ref_arg_of(d);
+    store_v(h, da, 0);
+    store_v(st, da, 8);
+    lower::Lw::saves().push(Save { stk: -1, base: prev, pool: data });
+} by {
+    runtime_check();
+}
+
+// The header and stack addresses of local d (resizable, or a fat
+// reference to one).
+fn rz_ref_arg_of(d: i64) -> i64, i64 {
+    let t = core::Core::vardefs()[d].ty;
+    if is_fat_ref(t) {
+        let r = var_addr(d);
+        return load64(r, 0), load64(r, 8);
+    }
+    let s = vstk_of(d);
+    if s < 0 {
+        unsupported("a pool's region reference of no stack");
+        return 0, 0;
+    }
+    return var_addr(d), load_slot(s, be::Ty.I64);
+} by {
+    runtime_check();
+}
+
+// The stack index of resizable global vd.
+fn global_stack(vd: i64) -> i64 {
+    let g = lower::Lw::gstk()[vd];
+    if g >= 0 {
+        return g;
+    }
+    let n = lower::Lw::sc().nglobal_stacks;
+    lower::Lw::sc().nglobal_stacks = n + 1;
+    lower::Lw::gstk()[vd] = n;
+    return n;
+} by {
+    runtime_check();
+}
+
+// A new variable array's image at the top of the stack whose address is
+// in slot stk: its length 0, the top past it; a slot holding its address.
+fn image_new(stk: i64, t: i64) -> i64 {
+    let s = load_slot(stk, be::Ty.I64);
+    let img = slot(8);
+    store_slot(img, top_of(s));
+    let psz = var_prefix(t);
+    store_v(kc(ty_of_size(psz), 0), load_slot(img, be::Ty.I64), 0);
+    store_v(addr_off(load_slot(img, be::Ty.I64), psz), load_slot(stk, be::Ty.I64), 0);
+    return img;
+}
+
+// A temporary resizable value (or variable array) of node n's type on a
+// fresh stack of the scope: its header's (image's) address.
+fn rz_temp_of(n: i64) -> i64 {
+    return rz_temp_as(n, core::Core::nodes()[n].expr_type);
+} by {
+    runtime_check();
+}
+
+// rz_temp_of with node n's value made a value of type t.
+fn rz_temp_as(n: i64, t: i64) -> i64 {
+    if is_image(t) {
+        let stk = take_stack();
+        save_top(stk);
+        let img = img_begin(stk, t);
+        construct(n, Dst { kind: D_STACK, slot: img, ty: t, stk: stk });
+        return load_slot(img, be::Ty.I64);
+    }
+    let h = slot(resz_size(t));
+    let stk = take_stack();
+    save_top(stk);
+    rz_init(slot_addr(h), load_slot(stk, be::Ty.I64), t);
+    construct(n, stack_dst(h, stk, t));
+    return slot_addr(h);
+}
+
+// A destination appending to the header in slot h on the stack whose
+// address is in slot stk.
+fn stack_dst(h: i64, stk: i64, t: i64) -> Dst {
+    let hs = slot(8);
+    store_slot(hs, slot_addr(h));
+    return Dst { kind: D_STACK, slot: hs, ty: t, stk: stk };
+}
+
+// A destination appending to the header at address h (a value) on the
+// stack at address stk (a value).
+fn stack_dst_at(h: i64, stk: i64, t: i64) -> Dst {
+    let hs = slot(8);
+    store_slot(hs, h);
+    let ss = slot(8);
+    store_slot(ss, stk);
+    return Dst { kind: D_STACK, slot: hs, ty: t, stk: ss };
+}
+
+// A frame object's value (node n) built at d: its fixed fields in place,
+// its tail on d's stack.
+fn fo_construct(n: i64, d: Dst) {
+    let t = d.ty;
+    let node = core::Core::nodes()[n];
+    match node.kind {
+        StructLit sl => {
+            let fields, ftypes = struct_fields(t);
+            let fis = core::field_indices_of(n);
+            let h0 = load_slot(d.slot, be::Ty.I64);
+            rz_init(h0, load_slot(d.stk, be::Ty.I64), t);
+            for i in 0..core::len(fields) {
+                let f = core::Core::fields()[core::at(fields, i)];
+                if f.is_pad {
+                    continue;
+                }
+                var init = -1;
+                for kk in 0..core::len(fis) {
+                    if core::at(fis, kk) == i && kk < core::len(sl.inits) {
+                        init = core::Core::inits()[core::at(sl.inits, kk)].val;
+                    }
+                }
+                if init < 0 {
+                    continue;
+                }
+                let ft = core::at(ftypes, i);
+                let fa = addr_off(load_slot(d.slot, be::Ty.I64), field_off(fields, ftypes, i));
+                if is_resz(ft) {
+                    construct(init, stack_dst_at(fa, load_slot(d.stk, be::Ty.I64), ft));
+                } else {
+                    store_typed(init, ft, fa);
+                }
+            }
+            return;
+        },
+        Call c => {
+            call_construct(n, d);
+            return;
+        },
+        Ident x => {},
+        Dot x => {},
+        Index x => {},
+        _ => {
+            expr_to(n, d);
+            return;
+        },
+    }
+    // A copy: the fixed fields, then the tail's elements.
+    let a, at = place_deref(n);
+    let as_ = slot(8);
+    store_slot(as_, a);
+    let o, tt = fo_tail(t);
+    let h0 = load_slot(d.slot, be::Ty.I64);
+    copy_bytes(h0, load_slot(as_, be::Ty.I64), o);
+    let tail = addr_off(load_slot(as_, be::Ty.I64), o);
+    let e, len = elems_len(tail, tt);
+    let ha = addr_off(load_slot(d.slot, be::Ty.I64), o);
+    let stk = load_slot(d.stk, be::Ty.I64);
+    store_v(top_of(stk), ha, 0);
+    store_v(k64(0), ha, 8);
+    append_elems_of(stack_dst_at(ha, stk, tt), e, len, elem_type(tt));
+} by {
+    runtime_check();
+}
+
+// An empty resizable value of type t at h on the stack at stk: its
+// header (a frame object's tail's) at the stack's top, its fixed fields 0.
+fn rz_init(h: i64, stk: i64, t: i64) {
+    if is_rimg(t) {
+        rimg_init(h, stk, t);
+        return;
+    }
+    if is_var_array(t) {
+        unsupported("a variable array's image in place");
+        return;
+    }
+    var off = 0;
+    if is_frame_obj(t) {
+        zero_bytes(h, size_of(t));
+        let o, tt = fo_tail(t);
+        off = o;
+    }
+    store_v(top_of(stk), h, off);
+    store_v(k64(0), h, off + 8);
+} by {
+    runtime_check();
+}
+
+// --- appending ---------------------------------------------------------------------
+
+// Appends count elements of esz bytes from src to the destination.
+// The element count of the value of type t whose header (or image) is at h.
+fn len_get(h: i64, t: i64) -> i64 {
+    if is_vprefix(t) {
+        return vprefix_len(h);
+    }
+    if is_var_array(t) {
+        return resize_int(load_ty(ty_of_size(var_prefix(t)), h, 0), be::Ty.I64, false);
+    }
+    return load64(h, 8);
+}
+
+// (stk: the slot holding the address of the stack the value is built
+// on, at whose top its elements end; -1 if unknown.)
+fn len_set(h: i64, t: i64, v: i64, stk: i64) {
+    len_set_at(h, t, v, stk, false, cur_line());
+}
+
+// Where the length check of a value built at d is reported: a push's or
+// append's call when d is what it builds onto, else the node lowered last.
+fn len_line(d: Dst) -> core::Line {
+    if d.slot == lower::Lw::sc().appending {
+        return lower::Lw::sc().appending_ln;
+    }
+    return cur_line();
+}
+
+// len_set; fits: the length is known to fit the prefix (a fresh literal's,
+// lit_fits), so its check is folded.
+fn len_set_at(h: i64, t: i64, v: i64, stk: i64, fits: bool, ln: core::Line) {
+    if is_vprefix(t) {
+        if stk < 0 {
+            unsupported("a T[varint] length set aside from its stack");
+            return;
+        }
+        vprefix_set(h, v, stk);
+        return;
+    }
+    if is_var_array(t) {
+        let psz = var_prefix(t);
+        if psz < 8 && !fits {
+            // A length past the prefix's width: GS_E_ARRAYLEN.
+            let max = (1 << (psz * 8)) - 1;
+            fail_if(icmp(ir::Cond.Ugt, v, k64(max)), "gs_checkfail", [kc(be::Ty.I32, 2), v, k64(max), k64(0), kc(be::Ty.I32, 17)], ln);
+        }
+        store_v(resize_int(v, ty_of_size(var_prefix(t)), false), h, 0);
+        return;
+    }
+    store_v(v, h, 8);
+} by {
+    runtime_check();
+}
+
+// Whether a value built at d goes onto elements it already holds: a
+// push's or append's array (arr.honk), or a value still being built
+// there (an early exit from inside it, mret.honk), so not a fresh value.
+fn onto_old(d: Dst) -> bool {
+    if d.slot == lower::Lw::sc().appending {
+        return true;
+    }
+    var k = 0;
+    for b in lower::Lw::bld() {
+        if b == d.slot {
+            k++;
+        }
+    }
+    return k > 1;
+} by {
+    runtime_check();
+}
+
+// Whether a fresh literal of k elements of type t has a length that fits
+// its prefix (GS_E_ARRAYLEN cannot fail building it).
+fn lit_fits(t: i64, k: i64) -> bool {
+    if !is_var_array(t) || is_vprefix(t) {
+        return true;
+    }
+    let psz = var_prefix(t);
+    return psz >= 8 || k <= (1 << (psz * 8)) - 1;
+} by {
+    runtime_check();
+}
+
+fn append_elems(d: Dst, src: i64, count: i64, esz: i64) {
+    let h = load_slot(d.slot, be::Ty.I64);
+    let stk = load_slot(d.stk, be::Ty.I64);
+    let top = top_of(stk);
+    let n = if esz == 1 {
+        count
+    } else {
+        bin(ir::Op.Imul, count, k64(esz))
+    };
+    copy_bytes_dyn(top, src, n);
+    store_v(bin(ir::Op.Iadd, top, n), stk, 0);
+    len_set_at(h, d.ty, bin(ir::Op.Iadd, len_get(h, d.ty), count), d.stk, d.slot == lower::Lw::sc().fits_dst, len_line(d));
+}
+
+// Appends node e's value as one element of type sub; the new element's
+// address.
+fn append_one(d: Dst, e: i64, sub: i64) -> i64 {
+    if is_vrel(sub) {
+        // The reference encoded at the top (the element's address).
+        let at = slot(8);
+        store_slot(at, top_at(d.stk));
+        vrel_push(e, sub, d.stk);
+        let h = load_slot(d.slot, be::Ty.I64);
+        len_set_at(h, d.ty, bin(ir::Op.Iadd, len_get(h, d.ty), k64(1)), d.stk, d.slot == lower::Lw::sc().fits_dst, len_line(d));
+        return load_slot(at, be::Ty.I64);
+    }
+    if is_varint(sub) {
+        // Its value encoded at the top (the element's address).
+        let v = slot(8);
+        store_slot(v, val_as(e, t_i64()));
+        let at = slot(8);
+        store_slot(at, top_at(d.stk));
+        vint_push(load_slot(v, be::Ty.I64), d.stk);
+        let h = load_slot(d.slot, be::Ty.I64);
+        len_set_at(h, d.ty, bin(ir::Op.Iadd, len_get(h, d.ty), k64(1)), d.stk, d.slot == lower::Lw::sc().fits_dst, len_line(d));
+        return load_slot(at, be::Ty.I64);
+    }
+    if is_image(sub) {
+        // Built in place at the top, as its own image.
+        let s = img_begin(d.stk, sub);
+        construct(e, Dst { kind: D_STACK, slot: s, ty: sub, stk: d.stk });
+        let h = load_slot(d.slot, be::Ty.I64);
+        len_set_at(h, d.ty, bin(ir::Op.Iadd, len_get(h, d.ty), k64(1)), d.stk, d.slot == lower::Lw::sc().fits_dst, len_line(d));
+        return load_slot(s, be::Ty.I64);
+    }
+    let esz = size_of(sub);
+    // The value first (it may grow the array itself: push's order), then
+    // the slot; a large one is built where it goes.
+    var tmp = -1;
+    if esz <= NATIVE_VALUE_LIMIT && !rel_here(sub, e) {
+        tmp = slot(esz);
+        store_typed(e, sub, slot_addr(tmp));
+    }
+    let stk0 = load_slot(d.stk, be::Ty.I64);
+    let top = top_of(stk0);
+    let at = slot(8);
+    store_slot(at, top);
+    store_v(bin(ir::Op.Iadd, top, k64(esz)), stk0, 0);
+    if tmp >= 0 {
+        copy_val(load_slot(at, be::Ty.I64), slot_addr(tmp), sub);
+    } else {
+        lower::Lw::sc().fresh_dst = is_struct_lit(e);
+        store_typed(e, sub, load_slot(at, be::Ty.I64));
+        lower::Lw::sc().fresh_dst = false;
+    }
+    let h = load_slot(d.slot, be::Ty.I64);
+    len_set_at(h, d.ty, bin(ir::Op.Iadd, len_get(h, d.ty), k64(1)), d.stk, d.slot == lower::Lw::sc().fits_dst, len_line(d));
+    return load_slot(at, be::Ty.I64);
+} by {
+    runtime_check();
+}
+
+// Appends the value of node n (an array, slice or resizable value) to the
+// resizable destination d (cg's gen_construct).
+fn construct(n: i64, d: Dst) {
+    // (A check made building it is n's, cur_line, until a part is lowered.)
+    lower::Lw::sc().last = n;
+    lower::Lw::bld().push(d.slot);
+    construct_in(n, d);
+    lower::Lw::trim_bld(lower::Lw::bld().len - 1);
+} by {
+    runtime_check();
+}
+
+fn field_type(t: i64, k: i64) -> i64 {
+    let fields, ftypes = struct_fields(t);
+    return core::at(ftypes, k);
+}

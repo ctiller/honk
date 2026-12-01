@@ -1,0 +1,388 @@
+// proof_loops.honk, continued.
+namespace pr;
+import core.core;
+import core.list;
+import core.core_resource_flow;
+import front.clone_walk;
+import .proof_state;
+import .proof_runtime_check;
+import .proof_env;
+import .proof_norm;
+import .proof_omega;
+import .proof_exec;
+import .proof_paths;
+import .proof_calls;
+import .proof_place_values;
+import .proof_ordered_scalar;
+import .proof_vc;
+import .proof_measures;
+import .proof_export;
+
+// Binds a range-for variable to `value` (nothing for other loops).
+fn bind_loop_var(shape: LoopShape, value: i64) / { Pr } {
+    if shape.var_ == 0 {
+        return;
+    }
+    Pr::vars().push(EnvVar { name: shape.var_, vdef: -1, lin: value, prop: -1,
+        st_id: -1, len_lin: -1, entry_lin: value });
+} by {
+    runtime_check();
+}
+
+// The loop head on entry, before the condition is first evaluated: each
+// invariant holds and each measure is a natural, a range variable at the
+// range's start (language §6.4).
+fn loop_entry_checks(shape: LoopShape, cm: i64) / { Pr, core::Core } {
+    let vmark = Pr::vars().len;
+    bind_loop_var(shape, shape.lo);
+    for k in cm..Pr::loop_cs().len {
+        let c = Pr::loop_cs()[k];
+        let goal = if c.is_dec {
+            prop_rel(REL_GE, eval_lin(c.expr), lin_const(0))
+        } else {
+            eval_prop(c.expr)
+        };
+        Pr::loop_cs()[k].entry_ok = omega_prove(Pr::hyps()[..], goal);
+        let _v = note_vc_held(c.expr, if c.is_dec {
+            VC_NAT
+        } else {
+            VC_PRED
+        }, goal, VI_ENTRY, c.nid, -1, Pr::loop_cs()[k].entry_ok);
+    }
+    Pr::trim_vars(vmark);
+} by {
+    runtime_check();
+}
+
+// A return to the loop head (the body completing, or a `continue`): each
+// invariant holds again and each measure is a natural below its value at
+// the head the iteration began from, a range variable one past its value.
+fn head_return_checks(f: LoopFrame, inst: i64) / { Pr, core::Core } {
+    if omega_prove(Pr::hyps()[..], prop_bool(false)) {
+        for k in f.cm..Pr::loop_cs().len {
+            let c = Pr::loop_cs()[k];
+            let _v = note_vc(c.expr, VC_DEAD, prop_bool(false), inst, c.nid, -1);
+        }
+        return;
+    }
+    let vmark = Pr::vars().len;
+    let next = if f.shape.var_ != 0 {
+        lin_add(f.shape.v, lin_const(1))
+    } else {
+        -1
+    };
+    bind_loop_var(f.shape, next);
+    for k in f.cm..Pr::loop_cs().len {
+        let c = Pr::loop_cs()[k];
+        let goal = if c.is_dec {
+            let d = eval_lin(c.expr);
+            prop_and(prop_rel(REL_GE, d, lin_const(0)), prop_rel(REL_LT, d, c.head))
+        } else {
+            eval_prop(c.expr)
+        };
+        let held = omega_prove(Pr::hyps()[..], goal);
+        if !held {
+            Pr::loop_cs()[k].back_ok = false;
+        }
+        let _v = note_vc_held(c.expr, if c.is_dec {
+            VC_STEP
+        } else {
+            VC_PRED
+        }, goal, inst, c.nid, c.head, held);
+    }
+    Pr::trim_vars(vmark);
+} by {
+    runtime_check();
+}
+
+// `continue` returns to the innermost loop's head. Where that loop's
+// iteration is modelled, its contracts are checked here, and the path ends.
+fn exec_continue(nid: i64) / { Pr, core::Core } {
+    let n = Pr::loop_frames().len;
+    if n == 0 {
+        return;
+    }
+    let f = Pr::loop_frames()[n - 1];
+    if f.cm < 0 {
+        return;
+    }
+    pr_ensure_node(nid);
+    if Pr::node_info()[nid].cont_seen != f.epoch {
+        Pr::node_info()[nid].cont_seen = f.epoch;
+        Pr::loop_frames()[n - 1].seen++;
+    }
+    // The body's own bindings are out of scope at the head.
+    let saved = save_env();
+    Pr::trim_vars(f.vmark);
+    head_return_checks(f, VI_CONTINUE);
+    restore_env(saved);
+    Pr::hyps().push(prop_bool(false));
+} by {
+    runtime_check();
+}
+
+fn push_loop_frame(shape: LoopShape, cm: i64, own: i64) -> i64 / { Pr } {
+    Pr::st().loop_epoch++;
+    Pr::loop_frames().push(LoopFrame { shape: shape, cm: cm, epoch: Pr::st().loop_epoch,
+        own: own, seen: 0, vmark: Pr::vars().len });
+    return Pr::loop_frames().len - 1;
+} by {
+    runtime_check();
+}
+
+// Records each contract statement's obligation from the loop head on entry
+// and at every return to it, and restores the statements' roles.
+fn finish_loop_contracts(cm: i64, sm: i64) / { Pr, core::Core } {
+    for k in cm..Pr::loop_cs().len {
+        let c = Pr::loop_cs()[k];
+        let ok = c.entry_ok && c.back_ok;
+        let kind: const u8[:] = if c.is_dec {
+            "decreases"
+        } else {
+            "invariant"
+        };
+        let rc = runtime_check_of(c.expr);
+        if rc >= 0 {
+            add_checked_ob(c.line, kind, c.expr, rc);
+            continue;
+        }
+        Pr::st().vc_owner = c.nid;
+        add_evidenced_ob(c.line, c.line, kind, evidence_of(c.expr), ok, c.expr,
+            if ok {
+                prop_bool(true)
+            } else {
+                -1
+            });
+        Pr::st().vc_owner = -1;
+    }
+    Pr::trim_loop_cs(cm);
+    restore_loop_modes(sm);
+} by {
+    runtime_check();
+}
+
+// Checks one arbitrary iteration from the havocked head state `before`.
+// Invariants that hold on entry are assumed at the head; if one does not
+// hold again at every return to it, the iteration is checked again without
+// assumptions, discarding what the first pass recorded.
+fn exec_loop_iteration(shape: LoopShape, body: i64, cm: i64, before: ProofEnv) / { Pr, core::Core } {
+    let own = own_continues(body);
+    var assume = true;
+    let return_mark = Pr::return_paths().len;
+    let returning = Pr::st().call_returning;
+    while true {
+        let obmark = Pr::obs().len;
+        let vcmark = Pr::vcs().len;
+        let errmark = core::error_count();
+        for k in cm..Pr::loop_cs().len {
+            Pr::loop_cs()[k].back_ok = true;
+        }
+        if shape.var_ != 0 {
+            bind_loop_var(shape, shape.v);
+            Pr::hyps().push(prop_rel(REL_GE, shape.v, shape.lo));
+            Pr::hyps().push(prop_rel(REL_LT, shape.v, shape.hi));
+        }
+        var assumed = false;
+        if assume {
+            for k in cm..Pr::loop_cs().len {
+                let c = Pr::loop_cs()[k];
+                if !c.is_dec && c.entry_ok {
+                    Pr::hyps().push(eval_prop(c.expr));
+                    assumed = true;
+                }
+            }
+        }
+        // Measures at the head, before the condition is evaluated.
+        for k in cm..Pr::loop_cs().len {
+            if Pr::loop_cs()[k].is_dec {
+                Pr::loop_cs()[k].head = eval_lin(Pr::loop_cs()[k].expr);
+            }
+        }
+        if shape.cond >= 0 {
+            // Later condition evaluations run from an arbitrary loop-head state.
+            Pr::hyps().push(prop_rel(REL_NE, exec_ordered_scalar(shape.cond), lin_const(0)));
+        }
+        let fi = push_loop_frame(shape, cm, own);
+        exec_stmt(body);
+        let f = Pr::loop_frames()[fi];
+        head_return_checks(f, VI_BACK);
+        if f.seen < f.own {
+            // A `continue` the iteration did not reach was not checked.
+            for k in cm..Pr::loop_cs().len {
+                Pr::loop_cs()[k].back_ok = false;
+            }
+        }
+        Pr::trim_loop_frames(fi);
+        restore_env(before);
+        var failed = false;
+        for k in cm..Pr::loop_cs().len {
+            let c = Pr::loop_cs()[k];
+            if !c.is_dec && c.entry_ok && !c.back_ok {
+                failed = true;
+            }
+        }
+        if !assumed || !failed || core::error_count() > errmark {
+            return;
+        }
+        Pr::trim_obs(obmark);
+        Pr::trim_vcs(vcmark);
+        if Pr::st().vc_claim > vcmark {
+            Pr::st().vc_claim = vcmark;
+        }
+        Pr::trim_return_paths(return_mark);
+        Pr::st().call_returning = returning;
+        assume = false;
+    }
+} by {
+    runtime_check();
+}
+
+// After the loop exits normally (language §6.4): invariants that hold at the
+// head hold where the condition was found false. Not after a `break`, nor
+// past a condition that writes.
+fn assume_loop_exit(shape: LoopShape, body: i64, cm: i64) / { Pr, core::Core } {
+    if loop_body_breaks(body) || expr_may_write(shape.cond) {
+        return;
+    }
+    for k in cm..Pr::loop_cs().len {
+        let c = Pr::loop_cs()[k];
+        if c.is_dec || !c.entry_ok || !c.back_ok {
+            continue;
+        }
+        if shape.var_ != 0 && expr_mentions(c.expr, shape.var_) {
+            continue;
+        }
+        Pr::hyps().push(eval_prop(c.expr));
+    }
+} by {
+    runtime_check();
+}
+
+// The body never runs, or runs at most once: no return to the head.
+fn finish_without_back_edge(cm: i64, sm: i64) / { Pr, core::Core } {
+    for k in cm..Pr::loop_cs().len {
+        Pr::loop_cs()[k].back_ok = true;
+    }
+    finish_loop_contracts(cm, sm);
+} by {
+    runtime_check();
+}
+
+fn exec_while(cond_nid: i64, body: i64) / { Pr, core::Core } {
+    let cm = Pr::loop_cs().len;
+    let sm = Pr::loop_saved().len;
+    leading_contracts(body, LOOP_DEFER);
+    let shape = LoopShape { cond: cond_nid, var_: 0, v: -1, lo: -1, hi: -1 };
+    loop_entry_checks(shape, cm);
+    if block_always_breaks(body) && !contains_continue(body) {
+        exec_if(cond_nid, body, -1);
+        finish_without_back_edge(cm, sm);
+        return;
+    }
+    let cond = prop_rel(REL_NE, exec_ordered_scalar(cond_nid), lin_const(0));
+    if omega_prove(Pr::hyps()[..], prop_not(cond)) {
+        finish_without_back_edge(cm, sm);
+        return;
+    }
+    havoc_writes(cond_nid);
+    havoc_writes(body);
+    let before = save_env();
+    exec_loop_iteration(shape, body, cm, before);
+    havoc_writes(cond_nid);
+    havoc_writes(body);
+    assume_loop_exit(shape, body, cm);
+    finish_loop_contracts(cm, sm);
+} by {
+    runtime_check();
+}
+
+// `loop { ... }` leaves only through `break`, so nothing is assumed after it.
+fn exec_loop_expr(body: i64) / { Pr, core::Core } {
+    let cm = Pr::loop_cs().len;
+    let sm = Pr::loop_saved().len;
+    leading_contracts(body, LOOP_DEFER);
+    let shape = LoopShape { cond: -1, var_: 0, v: -1, lo: -1, hi: -1 };
+    loop_entry_checks(shape, cm);
+    havoc_writes(body);
+    let before = save_env();
+    exec_loop_iteration(shape, body, cm, before);
+    havoc_writes(body);
+    finish_loop_contracts(cm, sm);
+} by {
+    runtime_check();
+}
+
+fn exec_range_for(var_: i64, lo_nid: i64, hi_nid: i64, body: i64) / { Pr, core::Core } {
+    let cm = Pr::loop_cs().len;
+    let sm = Pr::loop_saved().len;
+    leading_contracts(body, LOOP_DEFER);
+    let lo = exec_ordered_scalar(lo_nid);
+    let hi = exec_ordered_scalar(hi_nid);
+    let shape = LoopShape { cond: -1, var_: var_, v: fresh_path_lin(), lo: lo, hi: hi };
+    loop_entry_checks(shape, cm);
+    if omega_prove(Pr::hyps()[..], prop_rel(REL_GE, lo, hi)) {
+        finish_without_back_edge(cm, sm);
+        return;
+    }
+    havoc_writes(body);
+    let before = save_env();
+    exec_loop_iteration(shape, body, cm, before);
+    havoc_writes(body);
+    assume_loop_exit(shape, body, cm);
+    finish_loop_contracts(cm, sm);
+} by {
+    runtime_check();
+}
+
+// Loops whose iterations are not modelled: their contract statements are
+// never established, and their `continue`s are not checked. A collection
+// loop's element and index variables (var_, idx_var; 0 for none) name one
+// arbitrary element: each read of one names the same value in the body.
+fn exec_unmodelled_loop(body: i64, var_: i64, idx_var: i64) / { Pr, core::Core } {
+    let sm = Pr::loop_saved().len;
+    leading_contracts(body, LOOP_NESTED);
+    havoc_writes(body);
+    let before = save_env();
+    for name in [var_, idx_var] {
+        if name <= 0 {
+            continue;
+        }
+        let v = fresh_path_lin();
+        Pr::vars().push(EnvVar { name: name, vdef: -1, lin: v, prop: -1, st_id: -1, len_lin: -1, entry_lin: v });
+    }
+    let fi = push_loop_frame(LoopShape { cond: -1, var_: 0, v: -1, lo: -1, hi: -1 }, -1, 0);
+    exec_stmt(body);
+    Pr::trim_loop_frames(fi);
+    restore_env(before);
+    havoc_writes(body);
+    restore_loop_modes(sm);
+} by {
+    runtime_check();
+}
+
+// `invariant P;` / `decreases D;` where it sits: a modelled loop records its
+// obligation; one leading an unmodelled loop is unverified.
+fn exec_contract_stmt(nid: i64, c: core::Contract) / { Pr, core::Core } {
+    let mode = if nid < Pr::node_info().len {
+        Pr::node_info()[nid].loop_mode
+    } else {
+        LOOP_FREE
+    };
+    if mode == LOOP_DEFER {
+        return;
+    }
+    let is_dec = c.kind == core::ContractKind.Decreases;
+    let kind: const u8[:] = if is_dec {
+        "decreases"
+    } else {
+        "invariant"
+    };
+    let rc = runtime_check_of(c.expr);
+    if rc >= 0 {
+        add_checked_ob(c.line, kind, c.expr, rc);
+        return;
+    }
+    add_evidenced_ob(c.line, c.line, kind, evidence_of(c.expr), false, c.expr, -1);
+} by {
+    runtime_check();
+}
