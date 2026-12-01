@@ -10,7 +10,11 @@
 // needs); every such guard narrows x's bounds. nowrap_check re-derives
 // each rewrite from the function as it is: the snapshot's operation and
 // constant, the bounds the guards give now, and the flag's uses now a
-// new iconst 0.
+// new iconst 0. A signed quotient or remainder whose dividend the guards
+// (or its definition, bounds.honk) bound to at least 0 and whose divisor
+// to at least 1 becomes the unsigned one (it rounds the same way, and
+// magic then makes it a multiplication, which a remainder and a quotient
+// of the same operands share); nowrap_check derives each again.
 namespace beopt;
 import demand.be_ir;
 import demand.be_opt;
@@ -24,24 +28,7 @@ import .vsnap;
 import .vpass;
 import .thread;
 import .divs;
-
-// The signed or unsigned range of a `bits`-bit int (bits 32 or 64), as
-// i64s; an unsigned 64-bit maximum is -1 read unsigned.
-fn smax(bits: i64) -> i64 {
-    return if bits == 64 {
-        0x7fff_ffff_ffff_ffff
-    } else {
-        (1 << (bits - 1)) - 1
-    };
-} by {
-    runtime_check();
-}
-
-fn smin(bits: i64) -> i64 {
-    return -smax(bits) - 1;
-} by {
-    runtime_check();
-}
+import .bounds;
 
 // cc with its operands swapped (a cc b is b swapped(cc) a).
 fn swapped(cc: ir::Cond) -> ir::Cond {
@@ -72,34 +59,6 @@ fn negated(cc: ir::Cond) -> ir::Cond {
         Ugt => ir::Cond.Ule,
         _ => ir::Cond.Ult,
     };
-}
-
-// Bounds on an int value: signed [slo, shi] and unsigned [0, uhi] (uhi
-// read unsigned; ulo below).
-struct Bnd { slo: i64, shi: i64, ulo: i64, uhi: i64 }
-
-fn full(bits: i64) -> Bnd {
-    let um = if bits == 64 {
-        -1
-    } else {
-        (1 << bits) - 1
-    };
-    return Bnd { slo: smin(bits), shi: smax(bits), ulo: 0, uhi: um };
-} by {
-    runtime_check();
-}
-
-// k plus or minus 1 as unsigned 64-bit arithmetic (wrapping), bits kept.
-fn inc(k: i64) -> i64 {
-    return ((k as! u64) + 1) as! i64;
-}
-
-fn dec(k: i64) -> i64 {
-    return ((k as! u64) - 1) as! i64;
-}
-
-fn ule(a: i64, b: i64) -> bool {
-    return (a as! u64) <= (b as! u64);
 }
 
 // Narrows b by `x cc y` holding, y a constant k when isk.
@@ -190,6 +149,7 @@ fn guard_bounds(f: i64, b: i64, x: i64, idom: const i64[:], npred: const i64[:])
         // (A constant's immediate is sign-extended from its type.)
         return Bnd { slo: kx, shi: kx, ulo: kx, uhi: kx };
     }
+    def_bounds(x, bits, bd);
     var l = b - fr.bbase;
     var n = 0;
     // The initial function call enters without traversing any backedge.
@@ -402,7 +362,8 @@ fn nowrap_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
     for q in 0..fr0.layout.n {
         var i = ir::Ir::blocks()[ir::at(fr0.layout, q)].first;
         while i >= 0 {
-            if guarded_op(ir::Ir::insts()[i].op) || ir::Ir::insts()[i].op == ir::Op.Icmp {
+            let op = ir::Ir::insts()[i].op;
+            if guarded_op(op) || op == ir::Op.Icmp || op == ir::Op.Sdiv || op == ir::Op.Srem {
                 any = true;
             }
             i = ir::Ir::insts()[i].next;
@@ -447,6 +408,12 @@ fn nowrap_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
                     undefine(flag);
                     st.nowrap += 1;
                     changed = true;
+                }
+            } else if (x.op == ir::Op.Sdiv || x.op == ir::Op.Srem) && x.args.n == 2 && x.results.n == 1 {
+                // (A test of the validator, Config.break_pass, needs no bounds.)
+                if cfg.break_pass == PASS_NOWRAP || unsigned_div_ok(f, b, i, idom, npred) {
+                    ir::Ir::insts()[i].op = unsigned_of(x.op);
+                    st.nowrap += 1;
                 }
             } else if x.op == ir::Op.Icmp && !brc[ir::at(x.results, 0) - fr.vbase] {
                 var r = icmp_by_guards(f, x.blk, x.cc, ir::at(x.args, 0), ir::at(x.args, 1), idom, npred);
@@ -555,6 +522,11 @@ fn nowrap_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
                     if x.op != ir::Op.Iconst || x.args.n != 0 || r < 0 || x.imm != r || x.ty != be::Ty.I8 {
                         bad += 1;
                     }
+                } else if x.op != old.op && (old.op == ir::Op.Sdiv || old.op == ir::Op.Srem) {
+                    // An unsigned division, its operands the old ones (checked below).
+                    if x.op != unsigned_of(old.op) || x.results.n != 1 || !unsigned_div_ok(f, x.blk, s.insts[q], idom, npred) {
+                        bad += 1;
+                    }
                 } else if x.op != old.op {
                     if !nowrap_ok(f, s, defk, q, idom, npred) {
                         bad += 1;
@@ -631,6 +603,21 @@ fn nowrap_ok(f: i64, s: Snap&, defk: const i64[:], q: i64, idom: const i64[:], n
         return false;
     }
     return closed(old.op, k, guard_bounds(f, x.blk, fr.vbase + xv, idom, npred), bits);
+} by {
+    runtime_check();
+}
+
+// Whether division i (signed or not) in block b has a dividend the guards
+// bound to at least 0 and a divisor to at least 1 (32- or 64-bit ints).
+fn unsigned_div_ok(f: i64, b: i64, i: i64, idom: const i64[:], npred: const i64[:]) -> bool / { ir::Ir } {
+    let x = ir::Ir::insts()[i];
+    let bits = 8 * be::ty_size(ir::ty_of(ir::at(x.args, 0)));
+    if x.args.n != 2 || (bits != 32 && bits != 64) || be::ty_is_float(ir::ty_of(ir::at(x.args, 0))) {
+        return false;
+    }
+    let bn = guard_bounds(f, b, ir::at(x.args, 0), idom, npred);
+    let bd = guard_bounds(f, b, ir::at(x.args, 1), idom, npred);
+    return bn.slo >= 0 && bn.shi >= bn.slo && bd.slo >= 1;
 } by {
     runtime_check();
 }
