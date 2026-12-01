@@ -36,6 +36,67 @@ def decodes(defs):
   if zero(null) and address and raw in address.groups():out[value]=(raw,chosen)
  return out
 
+def align(body,after):
+ # after (-O1) with its values renamed to body's (-O0) names. The two
+ # number the values be/opt's later copies make (recursive unrolling, base
+ # cases inlined: the copies are of the function as each level optimized
+ # it, so their sizes differ) differently; names are not semantic. Block by
+ # block, each -O1 line is matched to the first later -O0 line (as it is,
+ # or with uses of a decode replaced by its chosen arm) equal to it up to a
+ # one-to-one renaming of values consistent with the lines matched before;
+ # unmatched -O1 defs (a chosen arm moved) to any unmatched -O0 line so.
+ # The check that follows judges the renamed text as before.
+ bare=lambda line:re.sub(r'^(v\d+) ![^=]*(?= = )',r'\1',line)
+ defs=dict(re.findall(r'^\s*(v\d+)(?: ![^=\n]*)? = ([^\n]+)$',body,re.M))
+ sub={v:chosen for v,(raw,chosen) in decodes(defs).items()}
+ raws={v:raw for v,(raw,chosen) in decodes(defs).items()}
+ def variants(line):
+  out=[line];lhs,sep,rhs=line.rpartition(' = ') if re.match(r'v\d+ = ',line) else ('','',line)
+  br=re.fullmatch(r'brif (v\d+), (.*)',rhs)
+  if br and br[1] in raws:out.append(f'brif {raws[br[1]]}, {br[2]}')
+  else:out.append(lhs+sep+re.sub(r'\bv\d+\b',lambda m:sub.get(m[0],m[0]),rhs))
+  return out
+ ren={}
+ def unify(a,b):
+  ta=re.split(r'(\bv\d+\b)',a);tb=re.split(r'(\bv\d+\b)',b)
+  if len(ta)!=len(tb):return None
+  m={}
+  for x,y in zip(ta,tb):
+   if re.fullmatch(r'v\d+',x) and re.fullmatch(r'v\d+',y):
+    have=ren.get(y,m.get(y))
+    if have is None:
+     if x in ren.values() or x in m.values():return None
+     m[y]=x
+    elif have!=x:return None
+   elif x!=y:return None
+  return m
+ def best(o,line):
+  # The renaming that keeps the most names as they are (the -O1 line may
+  # use a chosen arm where -O0 used its decode, or not).
+  ms=[m for v in variants(o) if (m:=unify(v,line)) is not None]
+  return max(ms,key=lambda m:sum(k==v for k,v in m.items()),default=None)
+ ob,_=graph(body);nb,_=graph(after);left=[];spare=[]
+ for b,lines in nb.items():
+  old=[bare(x) for x in ob.get(b,[])];j=0
+  for line in (bare(x) for x in lines):
+   for k in range(j,len(old)):
+    m=best(old[k],line)
+    if m is not None:ren.update(m);spare+=old[j:k];j=k+1;break
+   else:left.append(line)
+  spare+=old[j:]
+ for line in left:
+  for k,o in enumerate(spare):
+   m=best(o,line)
+   if m is not None:ren.update(m);del spare[k];break
+ top=max([int(v[1:]) for v in re.findall(r'\bv\d+\b',body+after)]+[0])
+ fresh={}
+ def name(m):
+  v=m[0]
+  if v in ren:return ren[v]
+  if v not in fresh:fresh[v]=f'v{top+1+len(fresh)}'
+  return fresh[v]
+ return re.sub(r'\bv\d+\b',name,after)
+
 def check_chosen_uses(old,new,name):
  # old is the IR after be/opt at -O0 and new at -O1, both from the compiler
  # under test: -O0 keeps every nullable decode, and has the same functions,
@@ -45,6 +106,7 @@ def check_chosen_uses(old,new,name):
  # else changed; each replaced use must sit behind a nonzero edge of a test
  # of that offset; no recursive call may still pass a decode.
  previous=target(old,name);current=dict(target(new,name));assert previous and len(previous)==len(current),'missing target identity'
+ current={symbol:align(body,current[symbol]) for symbol,body in previous if symbol in current}
  bare=lambda line:re.sub(r'^(v\d+) ![^=]*(?= = )',r'\1',line)
  evidence=[]
  for symbol,body in previous:
