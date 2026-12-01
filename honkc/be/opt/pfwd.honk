@@ -1,0 +1,323 @@
+// Parameter forwarding, thread's first step (Validated). A block T (not
+// the entry) whose one instruction is `brif p, A(xs), B(ys)`, p one of
+// its parameters, can be threaded past (thread.honk) only while nothing
+// past T uses T's parameters. Where each of A and B is entered only by
+// T's edge (one predecessor edge, A != B, neither T), a use of a
+// parameter q of T in a block A dominates reads what A's new parameter
+// q', passed q on that edge, holds; likewise for B. When every use of
+// T's parameters past T lies under A or B, each gets that new
+// parameter (bench graph: a list walk's header `brif cur`, cur read by
+// the body, whose latch passes select(o == 0, 0, p); threaded, the latch
+// branches on the offset itself, dupbr's test). pfwd_check derives each
+// replaced operand again: a new parameter of a block with one
+// predecessor edge, passed the old operand there, the block dominating
+// the use.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import be.ir.edit;
+import be.ir.verify;
+import .util;
+import .vsnap;
+
+// The block (local) each use of local value q outside block t sits in:
+// instruction operands and block-call arguments, appended to out.
+fn use_blocks(f: i64, t: i64, q: i64, out: i64[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        if b == t {
+            continue;
+        }
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            var n = 0;
+            for j in 0..x.args.n {
+                if ir::at(x.args, j) - fr.vbase == q {
+                    n += 1;
+                }
+            }
+            for c in x.calls.first..x.calls.first + x.calls.n {
+                let a = ir::Ir::calls()[c].args;
+                for j in 0..a.n {
+                    if ir::at(a, j) - fr.vbase == q {
+                        n += 1;
+                    }
+                }
+            }
+            if n > 0 {
+                out.push(b - fr.bbase);
+            }
+            i = x.next;
+        }
+    }
+} by {
+    runtime_check();
+}
+
+// Operands of the instructions in blocks (local) under s (a successor,
+// local) by idom that are local value q become value nv.
+fn rename_under(f: i64, s: i64, q: i64, nv: i64, idom: const i64[:]) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        if idom[b - fr.bbase] < 0 || !ir::dominates(s, b - fr.bbase, idom) {
+            continue;
+        }
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            for j in 0..x.args.n {
+                if ir::at(x.args, j) - fr.vbase == q {
+                    ir::Ir::lists()[x.args.first + j] = nv;
+                }
+            }
+            for c in x.calls.first..x.calls.first + x.calls.n {
+                let a = ir::Ir::calls()[c].args;
+                for j in 0..a.n {
+                    if ir::at(a, j) - fr.vbase == q {
+                        ir::Ir::lists()[a.first + j] = nv;
+                    }
+                }
+            }
+            i = x.next;
+        }
+    }
+} by {
+    runtime_check();
+}
+
+// Block call c with value v appended to its arguments.
+fn call_append(c: i64, v: i64) / { ir::Ir } {
+    let a = ir::Ir::calls()[c].args;
+    var out: i64[>..<] = [];
+    for j in 0..a.n {
+        out.push(ir::at(a, j));
+    }
+    out.push(v);
+    ir::Ir::calls()[c].args = ir::list_of(out);
+} by {
+    runtime_check();
+}
+
+// Whether block t (an id) is a lone brif on one of its parameters with
+// two distinct successors, neither t nor the entry, each entered by t's
+// edge alone (npred: predecessor edges per local block), and another
+// block jumps to t.
+fn pfwd_site(f: i64, t: i64, npred: const i64[:]) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let b = ir::Ir::blocks()[t];
+    if t == ir::at(fr.layout, 0) || b.first < 0 || b.first != b.last {
+        return false;
+    }
+    let x = ir::Ir::insts()[b.first];
+    if x.op != ir::Op.Brif || x.calls.n != 2 {
+        return false;
+    }
+    var onp = false;
+    for j in 0..b.params.n {
+        onp = onp || ir::at(b.params, j) == ir::at(x.args, 0);
+    }
+    let a = ir::Ir::calls()[x.calls.first].dest;
+    let c = ir::Ir::calls()[x.calls.first + 1].dest;
+    if !onp || a == c || a == t || c == t || npred[a - fr.bbase] != 1 || npred[c - fr.bbase] != 1 {
+        return false;
+    }
+    // Some block jumps to t (what thread then sends past it).
+    for k in 0..fr.layout.n {
+        let y = ir::Ir::insts()[ir::Ir::blocks()[ir::at(fr.layout, k)].last];
+        if y.op == ir::Op.Jump && ir::Ir::calls()[y.calls.first].dest == t && ir::at(fr.layout, k) != t {
+            return true;
+        }
+    }
+    return false;
+} by {
+    runtime_check();
+}
+
+// Forwards the parameters of every such T; how many new parameters.
+fn pfwd_func(f: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var npred: i64[>..<] = [];
+    pred_counts(f, npred);
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    // The plan: (t, parameter's local, successor local, side) per new one.
+    var plan: i64[>..<] = [];
+    for k in 0..fr.layout.n {
+        let t = ir::at(fr.layout, k);
+        if !pfwd_site(f, t, npred) || idom[t - fr.bbase] < 0 {
+            continue;
+        }
+        let x = ir::Ir::insts()[ir::Ir::blocks()[t].first];
+        var sides: i64[2] = [ir::Ir::calls()[x.calls.first].dest - fr.bbase, ir::Ir::calls()[x.calls.first + 1].dest - fr.bbase];
+        var mine: i64[>..<] = [];
+        var ok = true;
+        let ps = ir::Ir::blocks()[t].params;
+        for j in 0..ps.n {
+            let q = ir::at(ps, j) - fr.vbase;
+            var ub: i64[>..<] = [];
+            use_blocks(f, t, q, ub);
+            var under: bool[2] = [false, false];
+            for u in ub {
+                var hit = false;
+                for e in 0..2 {
+                    if ir::dominates(sides[e], u, idom) {
+                        under[e] = true;
+                        hit = true;
+                    }
+                }
+                ok = ok && hit;
+            }
+            for e in 0..2 {
+                if under[e] {
+                    mine.push(t);
+                    mine.push(q);
+                    mine.push(sides[e]);
+                    mine.push(e);
+                }
+            }
+        }
+        if ok {
+            plan.append(mine);
+        }
+    }
+    if plan.len == 0 {
+        return 0;
+    }
+    ir::reopen_body(f);
+    let vb = ir::Ir::funcs()[f].vbase;
+    for p in 0..plan.len / 4 {
+        let t = plan[4 * p];
+        let q = plan[4 * p + 1];
+        let s = plan[4 * p + 2];
+        let e = plan[4 * p + 3];
+        let nv = ir::block_param(s + fr.bbase, ir::ty_of(vb + q));
+        let br = ir::Ir::insts()[ir::Ir::blocks()[t].first];
+        call_append(br.calls.first + e, vb + q);
+        rename_under(f, s, q, nv, idom);
+    }
+    ir::close_reopened();
+    return plan.len / 4;
+} by {
+    runtime_check();
+}
+
+// The validator: f against s as it was. The layout and every instruction
+// are s's; each operand now is its old one, or a parameter of a block S
+// that is not s's (new), S has one predecessor edge, which passes the old
+// operand for it, and S dominates the operand's block; a block call may
+// end in more arguments than it had, one for each new parameter of its
+// target. Returns how many checks fail.
+fn pfwd_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !same_layout(f, s) {
+        return 1;
+    }
+    var npred: i64[>..<] = [];
+    pred_counts(f, npred);
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    var bad = 0;
+    var now: i64[>..] = [];
+    for p in 0..s.blocks.len {
+        let b = s.blocks[p];
+        let ps = ir::Ir::blocks()[b].params;
+        let np = s.pstart[p + 1] - s.pstart[p];
+        if ps.n < np {
+            bad += 1;
+            continue;
+        }
+        for j in 0..np {
+            if ir::at(ps, j) - fr.vbase != s.params[s.pstart[p] + j] {
+                bad += 1;
+            }
+        }
+        var q = s.bstart[p];
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 && q < s.bstart[p + 1] {
+            let x = ir::Ir::insts()[i];
+            if s.insts[q] != i || x.op != s.recs[q].op || !ops_now(f, s, q, now) {
+                bad += 1;
+            } else {
+                for j in 0..s.ostart[q + 1] - s.ostart[q] {
+                    let old = s.ops[s.ostart[q] + j];
+                    if now[j] != old && !forwarded(f, s, now[j], old, b - fr.bbase, npred, idom) {
+                        bad += 1;
+                    }
+                }
+                bad += extra_args(f, s, q);
+            }
+            q += 1;
+            i = x.next;
+        }
+        if i >= 0 || q != s.bstart[p + 1] {
+            bad += 1;
+        }
+    }
+    return bad;
+} by {
+    runtime_check();
+}
+
+// Whether local value v, used in block u (local), is a new parameter of a
+// block S with one predecessor edge passing old for it, S dominating u.
+fn forwarded(f: i64, s: Snap&, v: i64, old: i64, u: i64, npred: const i64[:], idom: const i64[:]) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if v < s.nvals {
+        return false;
+    }
+    let d = ir::Ir::values()[fr.vbase + v];
+    if d.def != ir::Def.Param {
+        return false;
+    }
+    let sb = d.at - fr.bbase;
+    if sb < 0 || sb >= npred.len || npred[sb] != 1 || idom[sb] < 0 || !ir::dominates(sb, u, idom) {
+        return false;
+    }
+    for k in 0..fr.layout.n {
+        let t = ir::Ir::blocks()[ir::at(fr.layout, k)].last;
+        let cs = ir::Ir::insts()[t].calls;
+        for c in cs.first..cs.first + cs.n {
+            let bc = ir::Ir::calls()[c];
+            if bc.dest == d.at {
+                return d.idx < bc.args.n && ir::at(bc.args, d.idx) - fr.vbase == old;
+            }
+        }
+    }
+    return false;
+} by {
+    runtime_check();
+}
+
+// Snapshot instruction q's block calls: each argument past the old count
+// must be for a new parameter of its target (count them; 0 if so).
+fn extra_args(f: i64, s: Snap&, q: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let x = ir::Ir::insts()[s.insts[q]];
+    var bad = 0;
+    for c in 0..x.calls.n {
+        let bc = ir::Ir::calls()[x.calls.first + c];
+        let tp = s.pos[bc.dest - fr.bbase];
+        if tp < 0 {
+            bad += 1;
+            continue;
+        }
+        let ps = ir::Ir::blocks()[bc.dest].params;
+        let nold = s.pstart[tp + 1] - s.pstart[tp];
+        if bc.args.n != ps.n || s.cn[s.cstart[q] + c] != nold {
+            bad += 1;
+        }
+    }
+    return bad;
+} by {
+    runtime_check();
+}
