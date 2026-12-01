@@ -31,6 +31,18 @@ fn lower_vec(vc: VCode&, rf: ra::Func&, i: i64) / { ir::Ir } {
         Fdiv => binary(vc, rf, i, MInst { op: MOp.Falu, iop: n.op, ty: n.ty }),
         Imul => {
             let lt = be::ty_lane(n.ty);
+            if lt == be::Ty.I16 || lt == be::Ty.I32 {
+                // By a splat of 2^k: a shift, not a multiply.
+                for k in 0..2 {
+                    let sh = pow2_splat(ir::arg(i, k), 8 * be::ty_size(lt));
+                    if sh >= 0 {
+                        normal(vc, rf, MInst { op: MOp.VShift, iop: ir::Op.Ishl, ty: n.ty, imm: sh });
+                        ra::use_reg(rf, vr(vc, rf, ir::arg(i, 1 - k)));
+                        ra::def_reuse(rf, r0(vc, rf, i), 0);
+                        return;
+                    }
+                }
+            }
             if lt == be::Ty.I32 {
                 normal(vc, rf, MInst { op: MOp.VMul32, ty: n.ty });
                 ra::use_reg(rf, a0(vc, rf, i));
@@ -68,12 +80,24 @@ fn lower_vec(vc: VCode&, rf: ra::Func&, i: i64) / { ir::Ir } {
         SwidenLow,
         SwidenHigh,
         UwidenLow,
-        UwidenHigh => {
-            normal(vc, rf, MInst { op: MOp.VWiden, iop: n.op, ty: n.ty, from: ir::ty_of(ir::arg(i, 0)) });
-            ra::use_reg(rf, a0(vc, rf, i));
-            ra::early_def_reg(rf, r0(vc, rf, i));
-        },
+        UwidenHigh => unary_reuse(vc, rf, i, MInst { op: MOp.VWiden, iop: n.op, ty: n.ty, from: ir::ty_of(ir::arg(i, 0)) }),
         Inarrow => {
+            // imm 1: both inputs' lanes are below the narrow lane's
+            // signed maximum, so the saturating pack truncates them.
+            let wt = be::ty_lane(ir::ty_of(ir::arg(i, 0)));
+            let lim = (1 << (8 * be::ty_size(be::ty_lane(n.ty)) - 1)) - 1;
+            let fits = if wt == be::Ty.I16 {
+                2 * lim + 1
+            } else {
+                lim
+            };
+            let a = lane_max(ir::arg(i, 0), 24);
+            let b = lane_max(ir::arg(i, 1), 24);
+            let inr = a >= 0 && a <= fits && b >= 0 && b <= fits;
+            if inr {
+                binary(vc, rf, i, MInst { op: MOp.VNarrow, ty: n.ty, from: ir::ty_of(ir::arg(i, 0)), imm: 1 });
+                return;
+            }
             normal(vc, rf, MInst { op: MOp.VNarrow, ty: n.ty, from: ir::ty_of(ir::arg(i, 0)) });
             ra::use_reg(rf, a0(vc, rf, i));
             ra::use_reg(rf, a1(vc, rf, i));
@@ -88,6 +112,110 @@ fn lower_vec(vc: VCode&, rf: ra::Func&, i: i64) / { ir::Ir } {
         },
         _ => abort("x64: a vector instruction it cannot select"),
     }
+} by {
+    runtime_check();
+}
+
+// k when v is a splat of the constant 2^k (1 <= k < bits) in lanes of
+// the given width, else -1.
+fn pow2_splat(v: i64, bits: i64) -> i64 / { ir::Ir } {
+    guard def_op(v, ir::Op.Splat) else {
+        return -1;
+    }
+    let c = ir::arg(def_inst(v), 0);
+    guard def_op(c, ir::Op.Iconst) else {
+        return -1;
+    }
+    let x = const_of(c) & ((1 << bits) - 1);
+    for k in 1..bits {
+        if x == 1 << k {
+            return k;
+        }
+    }
+    return -1;
+} by {
+    runtime_check();
+}
+
+// A bound on every lane of the I16 or I32 vector v read as unsigned, or
+// -1: lanes zero-widened from a narrower vector, sums and products that
+// stay below the lane's range (so no lane wraps), constant shifts, ands
+// and constant splats, looked through to the given depth.
+fn lane_max(v: i64, depth: i64) -> i64 / { ir::Ir } {
+    let lt = be::ty_lane(ir::ty_of(v));
+    guard depth > 0 && (lt == be::Ty.I16 || lt == be::Ty.I32) else {
+        return -1;
+    }
+    let bits = 8 * be::ty_size(lt);
+    let top = (1 << bits) - 1;
+    let d = def_inst(v);
+    guard d >= 0 else {
+        return -1;
+    }
+    let n = ir::Ir::insts()[d];
+    return match n.op {
+        Splat => if def_op(ir::arg(d, 0), ir::Op.Iconst) {
+            const_of(ir::arg(d, 0)) & top
+        } else {
+            -1
+        },
+        UwidenLow,
+        UwidenHigh => (1 << (8 * be::ty_size(be::ty_lane(ir::ty_of(ir::arg(d, 0)))))) - 1,
+        Iadd => {
+            let a = lane_max(ir::arg(d, 0), depth - 1);
+            let b = if a >= 0 {
+                lane_max(ir::arg(d, 1), depth - 1)
+            } else {
+                -1
+            };
+            if a >= 0 && b >= 0 && a + b <= top {
+                a + b
+            } else {
+                -1
+            }
+        },
+        Imul => {
+            let a = lane_max(ir::arg(d, 0), depth - 1);
+            let b = if a >= 0 {
+                lane_max(ir::arg(d, 1), depth - 1)
+            } else {
+                -1
+            };
+            if a >= 0 && b >= 0 && (a == 0 || b <= top / a) {
+                a * b
+            } else {
+                -1
+            }
+        },
+        Band => {
+            let a = lane_max(ir::arg(d, 0), depth - 1);
+            let b = lane_max(ir::arg(d, 1), depth - 1);
+            if a >= 0 && (b < 0 || a <= b) {
+                a
+            } else {
+                b
+            }
+        },
+        Ishl,
+        Ushr => if def_op(ir::arg(d, 1), ir::Op.Iconst) {
+            let k = const_of(ir::arg(d, 1)) & (bits - 1);
+            let a = lane_max(ir::arg(d, 0), depth - 1);
+            if n.op == ir::Op.Ushr {
+                (if a >= 0 {
+                    a
+                } else {
+                    top
+                }) >> k
+            } else if a >= 0 && a <= top >> k {
+                a << k
+            } else {
+                -1
+            }
+        } else {
+            -1
+        },
+        _ => -1,
+    };
 } by {
     runtime_check();
 }
