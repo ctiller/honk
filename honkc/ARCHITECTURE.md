@@ -41,7 +41,7 @@ only if L1 keeps its optimizing role (§2).
 |---|---|---|---|---|
 | L0 Surface | core pool tree after load/resolve | `honkc dump` (d0, Honk source; omits prelude and stdlib decls) | none separate (resolve is a pass) | none: dump to parse is not tested |
 | L1 Elaborated | the same tree after erase, le, tc, proofs, opt, bce: live FnSpecs (bodies are clones), types, rights, roots, `nobc` | none: d0 (a port of honk0's dump module) prints top-level declarations, not spec bodies | none stated | end to end against honki (honk0 runs the same ported passes, so it is no oracle for opt) |
-| L2 IR | be/ir: CLIF-like SSA (deviations below) with facts | print and parse, round trip tested | `be/ir/verify`, after lowering and after the whole be/opt pipeline | `be/ir/interp`: asserts range/known/instruction facts and the no-store half of ReadOnly/ReadNone; not WillReturn, NoUnwind, ArgMem, NoAlias, ParamReadOnly |
+| L2 IR | be/ir: CLIF-like SSA (deviations below) with facts | print and parse, round trip tested | `be/ir/verify`, after lowering and after the whole be/opt pipeline | `be/ir/interp`: asserts range/known/instruction facts (not Invariant) and the no-store half of ReadOnly/ReadNone; not WillReturn, NoUnwind, ArgMem, NoAlias, ParamReadOnly |
 | L3 Machine | VCode: MInst + ra::Func | a64 print only, in testdata | `ra::verify` (the ra::Func half) | none local: isel_check (x64, its own modules) and the a64 sim test L2 to L5 end to end |
 | L4 Allocated | VCode + ra::Out | none | `ra::check` (x64 only; a64 is unchecked) | ra's test_exec on its own cases |
 | L5 Code | bytes, relocations, objects | objdump goldens | x64 encoders vs objdump, a64 vs llvm-mc and llvm-objdump | native run; a64 simulator |
