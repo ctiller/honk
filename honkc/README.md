@@ -30,7 +30,7 @@ Options for debugging honkc, left out of the usage (cli_args.honk's
 | `--x64-annot=<file>` | be/x64's per-instruction annotations (bench/x64annot.py) |
 | `--evidence-xcheck[=2]` | fix-evidence's cross-check against be/lower's checks |
 | `--evidence-rule` | builds, checks and runs enforce the evidence rule (it is not yet on by default) |
-| `--only=<text>`, `--list-unsupported` | `test --backend ir`: only paths containing text; each unsupported case's reason |
+| `--only=<text>` | `test --backend ir`: only paths containing text |
 | `--spv-runner=<runner>`, `--spv-fuel=<n>`, `--spv-seconds=<n>`, `--spv-keep` | `--backend spv`: the Vulkan runner, a case bound, a time bound, keep the module |
 
 The validators of the semantic plans (aggregate packs, global scalars,
