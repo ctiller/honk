@@ -43,13 +43,16 @@ The marks backends read (`Node.nobc`, `Node.nonneg`) are the used `closed`
 and `unsigned` facts. be/lower gives a used `range` or `nonnull` to the
 variable's value at that point (`be/lower/assume.honk`), so be/opt decides
 the comparisons and null-preserving selects it settles (`be/opt/fold.honk`);
-the C emitter reads neither.
+the C emitter reads neither. The value carries it as a same-type bitcast;
+be/opt drops those carriers last (`drop_carriers`), since selection reads no
+fact and a carrier hid its operand from address folding (bench `words`:
+0.3% more instructions with them left in).
 
 Why this matters: a check that runs teaches be/opt what it checked, through
 its branch. An assumed contract emitted nothing, so proving an `assert`
 made the code slower than checking it (bench `lru` with its four
-`assert p != null` assumed: 17.4% more instructions than checked, 0.4% with
-the `nonnull` fact). Every proposition a check would have taught must reach
+`assert p != null` assumed: 17.4% more instructions than checked; 0.4% more
+with the `nonnull` fact; 7.4% fewer once its carrier is dropped). Every proposition a check would have taught must reach
 be/ir as a fact, or the ratchet costs speed.
 
 Not yet as the design note has it:
@@ -139,7 +142,13 @@ files with ghost code. It and bce share nothing but the assumed contracts
    rules move into the contract one at a time, each with probes.
 4. One checker admits every fact; producers may then be wrong without harm.
 5. be/opt and selection read facts only: their own range and guard analyses
-   become producers or go.
+   become producers or go. Today, besides bce and the prover: be/opt derives
+   bounds from dominating branches and definitions (`guards.honk`,
+   `bounds.honk`, `shape.honk`) and reads no Range fact there; x64 selection
+   derives zero-extension and lane bounds from shape alone
+   (`isel_fold.honk` `zero_upper`, `isel_vec.honk` `lane_max`) and reads no
+   fact at all; the function facts WillReturn, NoUnwind and ParamReadOnly
+   are made (`be/lower/facts.honk`) and read by nothing.
 
 ## 5. Open questions
 
@@ -167,10 +176,11 @@ h. Where does a fact's tier come from once derivations are exact? Today one
 * Every check treated as proven: 0 to 18% fewer instructions executed over
   the bench ports (`calc`, `graph_csr` 17 to 18%; `graph` 13%; `records_var`,
   `sexp` 9%; the rest 7% or less), and no faster on the clock overall.
-* honkc built at `-O2` (every closed check gone) checks honkc in the same
-  time as built at `-O1` (none gone): 110.8 s against 110.3 s.
-* An `assert` assumed instead of checked, with no fact lowered: 17.4% more
-  instructions (bench `lru`, §2).
+* honkc built at `-O2` (every closed check gone) checks honkc 2 to 3%
+  faster than built at `-O1` (none gone): 102.8 s against 105.6 s, the
+  best of three runs each on an idle machine.
+* An `assert` assumed instead of checked (bench `lru`, §2): 17.4% more
+  instructions with no fact lowered, 7.4% fewer with it.
 
 So a closed check's own instructions are the small part. What a proof is
 worth to the backend is what it lets be/opt conclude, and a proof that
