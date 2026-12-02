@@ -1,7 +1,10 @@
 // The fact pass (Validated): decisions facts make. An icmp whose operands'
 // bounds (a constant's, a trusted Range fact's, else shape.honk's from
 // how the value is made) decide it becomes that
-// constant; a brif or conditional trap whose condition a fact or a
+// constant, as does an `eq` or `ne` with 0 of a value a trusted fact shows
+// is not 0; a same-type bitcast such a fact is stated on, of a select with
+// a 0 arm, takes the other arm (the fact rules the 0 out); a brif or
+// conditional trap whose condition a fact or a
 // constant pins to one value is decided; sdiv, srem
 // and sshr with NonNeg, or whose operands shape.honk bounds (shape_unsigned),
 // become udiv, urem and ushr; a sextend of a value a
@@ -24,6 +27,10 @@ let RW_UNSIGNED: i64 = 3;   // made unsigned by the instruction's NonNeg fact
 let RW_EXTEND: i64 = 4;   // a sextend made a uextend: val its operand
 let RW_ICMP: i64 = 5;   // an icmp made a constant: val, val2 its operands, fact, fact2 the
 // Range facts bounding them (-1: a constant), arg the result
+let RW_NONZERO: i64 = 6;   // an icmp eq or ne with 0 made a constant: val the operand fact shows
+// is not 0, val2 the 0, arg the result
+let RW_ARM: i64 = 7;   // a bitcast's operand, a select with a 0 arm, made the other arm val2: val
+// the select's result, fact the bitcast's result's, showing it is not 0
 let SHAPE: i64 = -2;   // as a rewrite's fact: shape.honk's bounds, from how a value is made
 
 struct Rw {
@@ -158,6 +165,65 @@ fn pinned(cfg: Config, v: i64) -> i64, i64, bool / { ir::Ir } {
     runtime_check();
 }
 
+// Whether fact id (of value v) is one cfg trusts that shows v is not 0: an
+// unsigned range from 1 up, or a signed range that leaves 0 out.
+fn shows_nonzero(cfg: Config, v: i64, id: i64) -> bool / { ir::Ir } {
+    if id < 0 || !fact_on(v, id) {
+        return false;
+    }
+    let ft = ir::Ir::facts()[id];
+    if !ir::admits(ft.tier, cfg.min) {
+        return false;
+    }
+    if ft.kind == ir::FactKind.URange {
+        return ft.a != 0 && (ft.a as! u64) <= (ft.b as! u64);
+    }
+    return ft.kind == ir::FactKind.Range && ft.a <= ft.b && (ft.a > 0 || ft.b < 0);
+} by {
+    runtime_check();
+}
+
+// A fact cfg trusts showing value v is not 0, or -1.
+fn nonzero_fact(cfg: Config, v: i64) -> i64 / { ir::Ir } {
+    var x = ir::Ir::values()[v].facts;
+    while x >= 0 {
+        if shows_nonzero(cfg, v, x) {
+            return x;
+        }
+        x = ir::Ir::facts()[x].next;
+    }
+    return -1;
+} by {
+    runtime_check();
+}
+
+// Whether value v is the constant 0.
+fn is_zero(v: i64) -> bool / { ir::Ir } {
+    let k, isk = const_val(v);
+    return isk && k == 0;
+}
+
+// The arm other than the constant 0 of the select defining value s, or
+// -1: s is no select's result, or neither arm (or both) is the constant.
+fn other_arm(s: i64) -> i64 / { ir::Ir } {
+    let d = ir::Ir::values()[s];
+    if d.def != ir::Def.Result || ir::Ir::insts()[d.at].op != ir::Op.Select || ir::Ir::insts()[d.at].args.n != 3 {
+        return -1;
+    }
+    let a = ir::arg(d.at, 1);
+    let b = ir::arg(d.at, 2);
+    if is_zero(a) == is_zero(b) {
+        return -1;
+    }
+    return if is_zero(a) {
+        b
+    } else {
+        a
+    };
+} by {
+    runtime_check();
+}
+
 // A Range fact cfg trusts showing value v >= 0, or -1.
 fn nonneg_range(cfg: Config, v: i64) -> i64 / { ir::Ir } {
     var x = ir::Ir::values()[v].facts;
@@ -252,6 +318,49 @@ fn fold_func(f: i64, cfg: Config, st: Stats&, rws: Rw[>..<]&) / { ir::Ir } {
                     ir::Ir::insts()[i].imm = r;
                     ir::Ir::insts()[i].args = ir::Run { first: x.args.first, n: 0 };
                     st.folded += 1;
+                } else if cfg.facts && (x.cc == ir::Cond.Eq || x.cc == ir::Cond.Ne) && (is_zero(a) || is_zero(b)) {
+                    // Not 0 by a fact, against 0.
+                    let nz = if is_zero(b) {
+                        a
+                    } else {
+                        b
+                    };
+                    let fid = nonzero_fact(cfg, nz);
+                    if fid >= 0 {
+                        let r2 = if x.cc == ir::Cond.Ne {
+                            1
+                        } else {
+                            0
+                        };
+                        rws.push(Rw {
+                            kind: RW_NONZERO,
+                            inst: i,
+                            val: nz,
+                            fact: fid,
+                            arg: r2,
+                            val2: if is_zero(b) {
+                                b
+                            } else {
+                                a
+                            },
+                            cc: x.cc
+                        });
+                        ir::Ir::insts()[i].op = ir::Op.Iconst;
+                        ir::Ir::insts()[i].imm = r2;
+                        ir::Ir::insts()[i].args = ir::Run { first: x.args.first, n: 0 };
+                        st.folded += 1;
+                    }
+                }
+            } else if x.op == ir::Op.Bitcast && cfg.facts && x.args.n == 1 && x.results.n == 1 {
+                // Stated not 0, of a select with a 0 arm: its other arm.
+                let s = ir::at(x.args, 0);
+                let v = ir::at(x.results, 0);
+                let arm = other_arm(s);
+                let fid = nonzero_fact(cfg, v);
+                if arm >= 0 && fid >= 0 && ir::ty_of(arm) == ir::ty_of(v) {
+                    rws.push(Rw { kind: RW_ARM, inst: i, val: s, fact: fid, val2: arm });
+                    ir::Ir::lists()[x.args.first] = arm;
+                    st.folded += 1;
                 }
             } else if x.op == ir::Op.Sextend {
                 let a = ir::at(x.args, 0);
@@ -338,6 +447,18 @@ fn validate(f: i64, cfg: Config, rws: const Rw[:]) -> i64 / { ir::Ir } {
             let a1, b1, oka = bound_of(cfg, r.val, r.fact);
             let a2, b2, okb = bound_of(cfg, r.val2, r.fact2);
             ok = oka && okb && decide(r.cc, a1, b1, a2, b2) == r.arg && x.op == ir::Op.Iconst && x.imm == r.arg;
+        } else if r.kind == RW_NONZERO {
+            let want = if r.cc == ir::Cond.Ne {
+                1
+            } else {
+                0
+            };
+            ok = (r.cc == ir::Cond.Eq || r.cc == ir::Cond.Ne) && shows_nonzero(cfg, r.val, r.fact) && is_zero(r.val2)
+                && r.arg == want && x.op == ir::Op.Iconst && x.imm == want;
+        } else if r.kind == RW_ARM {
+            ok = x.op == ir::Op.Bitcast && x.args.n == 1 && x.results.n == 1 && ir::at(x.args, 0) == r.val2
+                && other_arm(r.val) == r.val2 && shows_nonzero(cfg, ir::at(x.results, 0), r.fact)
+                && ir::ty_of(r.val2) == ir::ty_of(ir::at(x.results, 0));
         } else if r.kind == RW_UNSIGNED && r.fact == SHAPE {
             ok = shape_unsigned(cfg, r.inst);
         } else if r.kind == RW_EXTEND && r.fact == SHAPE {

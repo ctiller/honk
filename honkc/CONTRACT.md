@@ -27,6 +27,7 @@ no fact made, and stops the build (`core/testdata/facts/run.py`).
 | `closed` | an L1 node with a built-in check | the check cannot fire |
 | `unsigned` | a signed `/`, `%` or `>>` node | operands nonnegative, divisor positive |
 | `range` | an assumed contract's node | there, an integer local lies in `[lo, hi]` |
+| `nonnull` | an assumed contract's node | there, an optional-reference local is not null |
 
 | Rule | Premise | Derives | Contract |
 |---|---|---|---|
@@ -34,14 +35,22 @@ no fact made, and stops the build (`core/testdata/facts/run.py`).
 | `prover` | none recorded | `closed` on a cast, `+`, `-`, by `honkc/proof` | no, unless a written `by` covers the node |
 | `instance` | the fact at the generic body's node | the same proposition at an instantiation's node | as its premise |
 | `inline` | the fact at the callee's node | the same proposition at the inlined copy | as its premise |
-| `assume` | none recorded | `range`, from each conjunct `x OP k` of a `requires`, `invariant` or `assert` the front end assumes | no: it closes no check |
+| `assume` | none recorded | `range` from each conjunct `x OP k`, `nonnull` from each `p != null`, of a `requires`, `invariant` or `assert` the front end assumes | no: it closes no check |
 
 The level projects the table: a fact is used where its tier may drive
 optimization (none at `-O0`, `proven` at `-O1`, any at `-O2`), else kept.
 The marks backends read (`Node.nobc`, `Node.nonneg`) are the used `closed`
-and `unsigned` facts. be/lower gives a used `range` to the variable's value
-at that point (`be/lower/assume.honk`), so be/opt decides the comparisons it
-settles; the C emitter reads no `range`.
+and `unsigned` facts. be/lower gives a used `range` or `nonnull` to the
+variable's value at that point (`be/lower/assume.honk`), so be/opt decides
+the comparisons and null-preserving selects it settles (`be/opt/fold.honk`);
+the C emitter reads neither.
+
+Why this matters: a check that runs teaches be/opt what it checked, through
+its branch. An assumed contract emitted nothing, so proving an `assert`
+made the code slower than checking it (bench `lru` with its four
+`assert p != null` assumed: 17.4% more instructions than checked, 0.4% with
+the `nonnull` fact). Every proposition a check would have taught must reach
+be/ir as a fact, or the ratchet costs speed.
 
 Not yet as the design note has it:
 
@@ -121,9 +130,11 @@ files with ghost code. It and bce share nothing but the assumed contracts
    marks as its projection; a checker for well-formedness; `--facts`.
 2. Propositions beyond closed checks: the conditions `bce` assumes as
    facts, lowered to be/ir where a value carries them. Done for an assumed
-   contract's bound of a local by a literal. Not done: relations between
-   two values (`i < xs.len`), which be/ir has no fact for; dominating
-   comparisons (be/opt derives those itself, step 5).
+   contract's bound of a local by a literal and its `p != null`. Not done:
+   relations between two values (`i < xs.len`), which be/ir has no fact
+   for; what a closed check itself said of its operands (the same loss, for
+   a check bce or the prover closes); dominating comparisons (be/opt
+   derives those itself, step 5).
 3. `bce` split into rules, each one producer with its derivation recorded;
    rules move into the contract one at a time, each with probes.
 4. One checker admits every fact; producers may then be wrong without harm.
