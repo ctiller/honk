@@ -95,6 +95,7 @@ array's length; plus derived terms). Integers are machine ints other than
 | S16 P | whole program: every call site of an unexported function; a global, or an `excl i64&`, kept `>= 0` | the weakest bound all sites prove |
 | S17 P | assumed `requires` or loop `invariant` naming `p.f`: p a parameter that is or refers to a struct, f an i64 field | the condition, where bce follows the field (an `excl` parameter's) |
 | S18 P | `ensures` after a direct call naming `p.f`: p an `excl` parameter not `var`, the argument a parameter of the caller whose fields bce follows | the condition on the argument's field once the call returns |
+| S19 P | a local reference rooted exactly at a pool's storage (`let d = Cap::pool();`) | its length, for a cast to the pool's index type (the pool only grows) |
 
 **What is judged** (`closed` unless noted; J6 is the `unsigned` fact).
 
@@ -110,6 +111,7 @@ array's length; plus derived terms). Integers are machine ints other than
 | J12 P | `push`, `append`, literal `format` on a limited array | `len <= cap - n` |
 | J13, J14 P | `pop`, `pop_n(n)` | `len >= 1`; `0 <= n <= len` |
 | J15 P | slice | `0 <= lo <= hi <= len` |
+| J16 P | a contract checked at run time (`requires`, `ensures`, `invariant`, `decreases` under `runtime_check()`) | its condition, a conjunction of comparisons of literals, variables, `p.f` and `x.len`; the check is then not made |
 
 Never closed by bce: `resize`, `index_of`, `range_index`, `move_from`,
 `check_length`, division by zero at an unsigned type.
@@ -128,7 +130,9 @@ checks, `len >= 0`, loop invariants over one arbitrary iteration, and a
 callee's `ensures` where it reads only literals and fields `p.f` of
 reference parameters whose arguments are variables (S18's shape; not
 `result`, though proofs §4.2 puts that in the floor; not on `sorry` or
-`fuzz`). It also closes some casts, `+`, `-`, negations and indexes (rule
+`fuzz`), and an `invariant` of a `while` or `loop` discharged by
+`runtime_check()`, which holds at the head because it is checked there. It
+also closes some casts, `+`, `-`, negations and indexes (rule
 `prover`), only in files with ghost code. It and bce share the assumed
 contracts (S14, S17) and `ensures` (S15 bce only; S18 both).
 
@@ -143,8 +147,10 @@ each loop). What still stands in the way, each seen on `calc` or a probe:
   so an invariant about `c.pos` fails at that loop's back edge. It has no
   reach by type, and does not use that `excl` parameters are disjoint
   (a write of `b.pos` forgets `a.pos`).
-* An `invariant` or call discharged by `runtime_check()` is checked, but
-  the prover does not then assume it.
+* A call discharged by `runtime_check()` is checked, but the prover does
+  not then assume its `requires` (it does a checked `invariant`). Checking
+  costs nothing where J16 closes the check; `calc` is left with one compare
+  a loop iteration, where a loop's writes are forgotten at its head.
 * bce keeps a local stepped in a loop `>= 0` (S13) but not a field; the
   loop needs the `invariant` written.
 * A struct's type `invariant` is assumed by the prover and enforced
@@ -208,9 +214,20 @@ h. Where does a fact's tier come from once derivations are exact? Today one
   instructions with no fact lowered, 7.4% fewer with it.
 * bench `calc` with `c.pos >= 0` stated (four functions' `requires` and
   `ensures`, two loop invariants, two calls checked where the prover
-  cannot follow): its 13 parser index checks close, 4.1% fewer
-  instructions. The port's ceiling is 17 to 18%.
-
+  cannot follow): its 13 parser index checks close, and with J16 ten of its
+  17 contract checks; 8.8% fewer instructions (4.1% before J16). The
+  port's ceiling is 17 to 18%.
+* One `ensures 0 <= result && result < k` on the bench ports' `xs_mod`
+  (its check closed by J16, so free): `graph`, `graph_csr` 5% fewer
+  instructions; `respond`, `sum` 3.2%; `records_fixed` 2.9%; `respond_stream`,
+  `records_var`, `lru` about 2%; `calc` 0.3% more. A build does not inline
+  before bce (`check` does, under `--trust=unverified`), so without it bce
+  knows nothing of a helper's result, and `check --checks` lists checks
+  closed that a build keeps (question b).
+* That `ensures` first made `lru` 3.2% slower: closing `a * a` put a NonNeg
+  fact on `(a * a) / KEYS`, and be/opt took the fact in place of the range
+  the operands give (`shape.honk`, and `fold.honk` likewise for a Range
+  fact), so a later `key as i32` stayed. Each takes the narrower now.
 So a closed check's own instructions are the small part. What a proof is
 worth to the backend is what it lets be/opt conclude, and a proof that
 reaches be/opt as nothing is worth less than the check it replaced.
