@@ -1,0 +1,384 @@
+// CDCL SAT solver with 2-watched literals, 1-UIP conflict analysis, RUP
+// certificate generation, and mandatory independent RUP verification
+// (`proof_rup_check.honk`). Never reports UNSAT unless `rup_verify` accepts
+// the emitted RUP certificate.
+namespace pr;
+
+import .proof_rup_check;
+
+let SAT_UNKNOWN: i64 = 0;
+let SAT_SAT: i64 = 1;
+let SAT_UNSAT: i64 = 2;
+
+root struct SatSolver {
+    nvars: i64 = 0,
+    // Clause pool: clause `c` is `clits[coff[c] .. coff[c + 1]]`.
+    clits: i64[>..] = [],
+    coff: i64[>..] = [],
+    // Watch lists (linked list per literal `0 .. 2*nvars - 1`):
+    whead: i64[>..] = [],
+    wnext: i64[>..] = [],   // watch node -> next watch node (-1 end)
+    wclause: i64[>..] = [], // watch node -> clause id
+    // Assignment & trail:
+    val: i64[>..] = [],     // -1 unassigned, 0 false, 1 true
+    level: i64[>..] = [],   // decision level of variable
+    reason: i64[>..] = [],  // antecedent clause id (-1 decision)
+    trail: i64[>..<] = [],  // assigned literals in order
+    trail_lim: i64[>..<] = [],
+    qhead: i64 = 0,
+    // Activity heuristic + analysis scratch:
+    act: i64[>..] = [],
+    phase: i64[>..] = [],
+    seen: i64[>..] = [],
+    seen_stamp: i64 = 0,
+    learnt: i64[>..<] = [],
+    conflicts: i64 = 0,
+    next_restart: i64 = 64,
+    restart_span: i64 = 64,
+    max_conflicts: i64 = 32768,
+}
+
+fn sat_lit_val(s: const SatSolver&, lit: i64) -> i64 {
+    let v = s.val[lit >> 1];
+    if v < 0 {
+        return -1;
+    }
+    return if (lit & 1) == 0 {
+        v
+    } else {
+        1 - v
+    };
+} by {
+    runtime_check();
+}
+
+fn sat_watch_add(s: SatSolver&, lit: i64, ci: i64) {
+    let nid = s.wclause.len;
+    s.wclause.push(ci);
+    s.wnext.push(s.whead[lit]);
+    s.whead[lit] = nid;
+} by {
+    runtime_check();
+}
+
+fn sat_enqueue(s: SatSolver&, lit: i64, rsn: i64) -> bool {
+    let vr = lit >> 1;
+    let want = 1 - (lit & 1);
+    let cur = s.val[vr];
+    if cur >= 0 {
+        return cur == want;
+    }
+    s.val[vr] = want;
+    s.phase[vr] = want;
+    s.level[vr] = s.trail_lim.len;
+    s.reason[vr] = rsn;
+    s.trail.push(lit);
+    return true;
+} by {
+    runtime_check();
+}
+
+// Adds clause `raw` (deduplicated, filtering level-0 decided literals) to the
+// solver; returns false if immediate UNSAT at level 0.
+fn sat_add_clause_init(s: SatSolver&, raw: const i64[:]) -> bool {
+    var cl: i64[>..] = [];
+    for l in raw {
+        let lv = sat_lit_val(s, l);
+        if lv == 1 {
+            return true;
+        }
+        if lv == 0 {
+            continue;
+        }
+        var dup = false;
+        for prev in cl {
+            if prev == l {
+                dup = true;
+                break;
+            }
+            if prev == (l ^ 1) {
+                return true; // Tautology
+            }
+        }
+        if !dup {
+            cl.push(l);
+        }
+    }
+    if cl.len == 0 {
+        return false;
+    }
+    if cl.len == 1 {
+        return sat_enqueue(s, cl[0], -1);
+    }
+    let ci = s.coff.len - 1;
+    for l in cl {
+        s.clits.push(l);
+    }
+    s.coff.push(s.clits.len);
+    sat_watch_add(s, cl[0], ci);
+    sat_watch_add(s, cl[1], ci);
+    return true;
+} by {
+    runtime_check();
+}
+
+// Unit propagation using 2-watched literals. Returns conflicting clause id, or -1.
+fn sat_propagate(s: SatSolver&) -> i64 {
+    while s.qhead < s.trail.len {
+        let p = s.trail[s.qhead];
+        s.qhead += 1;
+        let false_lit = p ^ 1;
+        var prev_w = -1;
+        var w = s.whead[false_lit];
+        while w >= 0 {
+            let next_w = s.wnext[w];
+            let ci = s.wclause[w];
+            let st = s.coff[ci];
+            let en = s.coff[ci + 1];
+            // Ensure false_lit is at clits[st + 1].
+            if s.clits[st] == false_lit {
+                let tmp = s.clits[st + 1];
+                s.clits[st + 1] = false_lit;
+                s.clits[st] = tmp;
+            }
+            let first = s.clits[st];
+            if sat_lit_val(s, first) == 1 {
+                prev_w = w;
+                w = next_w;
+                continue;
+            }
+            // Look for replacement watch in st + 2 .. en.
+            var found = -1;
+            for k in (st + 2)..en {
+                if sat_lit_val(s, s.clits[k]) != 0 {
+                    found = k;
+                    break;
+                }
+            }
+            if found >= 0 {
+                let nl = s.clits[found];
+                s.clits[found] = false_lit;
+                s.clits[st + 1] = nl;
+                // Unlink `w` from `false_lit`'s watch list and move to `nl`.
+                if prev_w < 0 {
+                    s.whead[false_lit] = next_w;
+                } else {
+                    s.wnext[prev_w] = next_w;
+                }
+                s.wnext[w] = s.whead[nl];
+                s.whead[nl] = w;
+                w = next_w;
+                continue;
+            }
+            // No replacement watch: `first` is unit or conflict!
+            prev_w = w;
+            if sat_lit_val(s, first) == 0 {
+                return ci;
+            }
+            let _ = sat_enqueue(s, first, ci);
+            w = next_w;
+        }
+    }
+    return -1;
+} by {
+    runtime_check();
+}
+
+// 1-UIP conflict analysis: populates `s.learnt` and returns the backtrack level.
+fn sat_analyze(s: excl SatSolver&, confl0: i64) -> i64 {
+    let cur_lvl = s.trail_lim.len;
+    s.learnt.resize(0);
+    s.learnt.push(0); // slot 0 reserved for 1-UIP asserting literal
+    s.seen_stamp += 1;
+    let stamp = s.seen_stamp;
+    var path_c = 0;
+    var p = -1;
+    var confl = confl0;
+    var idx = s.trail.len - 1;
+    while true {
+        let st = s.coff[confl];
+        let en = s.coff[confl + 1];
+        for k in st..en {
+            let q = s.clits[k];
+            if p >= 0 && q == p {
+                continue;
+            }
+            let vr = q >> 1;
+            if s.seen[vr] == stamp {
+                continue;
+            }
+            let lvl = s.level[vr];
+            if lvl == 0 {
+                continue;
+            }
+            s.seen[vr] = stamp;
+            s.act[vr] += 32;
+            if lvl >= cur_lvl {
+                path_c += 1;
+            } else {
+                s.learnt.push(q);
+            }
+        }
+        // Step back along trail to find next marked literal at cur_lvl.
+        while s.seen[s.trail[idx] >> 1] != stamp {
+            idx -= 1;
+        }
+        p = s.trail[idx];
+        idx -= 1;
+        s.seen[p >> 1] = 0;
+        path_c -= 1;
+        if path_c <= 0 {
+            break;
+        }
+        confl = s.reason[p >> 1];
+    }
+    s.learnt[0] = p ^ 1;
+    // Find backtrack level (highest level among learnt[1..]) and move it to learnt[1].
+    if s.learnt.len == 1 {
+        return 0;
+    }
+    var max_i = 1;
+    var max_lvl = s.level[s.learnt[1] >> 1];
+    for k in 2..s.learnt.len {
+        let lv = s.level[s.learnt[k] >> 1];
+        if lv > max_lvl {
+            max_lvl = lv;
+            max_i = k;
+        }
+    }
+    let tmp = s.learnt[1];
+    s.learnt[1] = s.learnt[max_i];
+    s.learnt[max_i] = tmp;
+    return max_lvl;
+} by {
+    runtime_check();
+}
+
+fn sat_backtrack(s: excl SatSolver&, target_lvl: i64) {
+    if s.trail_lim.len <= target_lvl {
+        return;
+    }
+    let cut = s.trail_lim[target_lvl];
+    while s.trail.len > cut {
+        let lit = s.trail.pop();
+        let vr = lit >> 1;
+        s.val[vr] = -1;
+        s.reason[vr] = -1;
+    }
+    s.qhead = s.trail.len;
+    s.trail_lim.resize(target_lvl);
+} by {
+    runtime_check();
+}
+
+fn sat_pick_branch(s: const SatSolver&) -> i64 {
+    var best = -1;
+    var best_act = -1;
+    var v = s.nvars - 1;
+    while v >= 0 {
+        if s.val[v] < 0 && s.act[v] > best_act {
+            best_act = s.act[v];
+            best = v;
+        }
+        v -= 1;
+    }
+    return best;
+} by {
+    runtime_check();
+}
+
+// Solves `cnf`, writing RUP proof steps into `proof` on UNSAT.
+// Before returning `SAT_UNSAT`, ALWAYS verifies `proof` with `rup_verify`.
+fn sat_solve_certified(cnf: const Cnf&, proof: RupProof&) -> i64 {
+    var s = SatSolver { nvars: cnf.nvars };
+    s.coff.push(0);
+    s.whead.resize(2 * cnf.nvars, -1);
+    s.val.resize(cnf.nvars, -1);
+    s.level.resize(cnf.nvars, 0);
+    s.reason.resize(cnf.nvars, -1);
+    s.act.resize(cnf.nvars, 0);
+    s.phase.resize(cnf.nvars, 0);
+    s.seen.resize(cnf.nvars, 0);
+
+    let nclauses = cnf.off.len - 1;
+    for ci in 0..nclauses {
+        let st = cnf.off[ci];
+        let en = cnf.off[ci + 1];
+        if !sat_add_clause_init(s, cnf.lits[st..en]) {
+            let empty: i64[0] = [];
+            rup_add_clause(proof, empty[..]);
+            return if rup_verify(cnf, proof) {
+                SAT_UNSAT
+            } else {
+                SAT_UNKNOWN
+            };
+        }
+    }
+
+    while true {
+        let confl = sat_propagate(s);
+        if confl >= 0 {
+            s.conflicts += 1;
+            if s.trail_lim.len == 0 {
+                let empty: i64[0] = [];
+                rup_add_clause(proof, empty[..]);
+                return if rup_verify(cnf, proof) {
+                    SAT_UNSAT
+                } else {
+                    SAT_UNKNOWN
+                };
+            }
+            if s.conflicts > s.max_conflicts {
+                return SAT_UNKNOWN;
+            }
+            let bt = sat_analyze(excl s, confl);
+            rup_add_clause(proof, s.learnt[..]);
+            sat_backtrack(excl s, bt);
+            if s.learnt.len == 1 {
+                if !sat_enqueue(s, s.learnt[0], -1) {
+                    let empty: i64[0] = [];
+                    rup_add_clause(proof, empty[..]);
+                    return if rup_verify(cnf, proof) {
+                        SAT_UNSAT
+                    } else {
+                        SAT_UNKNOWN
+                    };
+                }
+            } else {
+                let lci = s.coff.len - 1;
+                for l in s.learnt {
+                    s.clits.push(l);
+                }
+                s.coff.push(s.clits.len);
+                sat_watch_add(s, s.learnt[0], lci);
+                sat_watch_add(s, s.learnt[1], lci);
+                let _ = sat_enqueue(s, s.learnt[0], lci);
+            }
+            if (s.conflicts & 63) == 0 {
+                for v in 0..s.nvars {
+                    s.act[v] = s.act[v] >> 1;
+                }
+            }
+            if s.conflicts >= s.next_restart && s.trail_lim.len > 0 {
+                sat_backtrack(excl s, 0);
+                s.restart_span = s.restart_span + (s.restart_span >> 1);
+                s.next_restart = s.conflicts + s.restart_span;
+            }
+        } else {
+            let vr = sat_pick_branch(s);
+            if vr < 0 {
+                return SAT_SAT;
+            }
+            s.trail_lim.push(s.trail.len);
+            let lit = if s.phase[vr] == 1 {
+                cnf_pos(vr)
+            } else {
+                cnf_neg(vr)
+            };
+            let _ = sat_enqueue(s, lit, -1);
+        }
+    }
+    return SAT_UNKNOWN;
+} by {
+    runtime_check();
+}

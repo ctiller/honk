@@ -1,0 +1,343 @@
+// Bit-vector Tseitin bit-blasting circuits (8/16/32/64-bit wrapping arithmetic,
+// bitwise ops, barrel shifts, width casts, signed/unsigned comparisons) into
+// `Cnf` (`proof_rup_check.honk`). All gates constant-fold on `lit_true`/`lit_false`.
+namespace pr;
+
+import .proof_rup_check;
+
+struct BvVal {
+    first: i64 = 0,
+    w: i64 = 0,
+    signed: bool = false,
+}
+
+root struct BvCtx {
+    bits: i64[>..] = [],
+    lit_true: i64 = 0,
+    lit_false: i64 = 1,
+    overflowed: bool = false,
+    max_vars: i64 = 24000,
+}
+
+fn bv_ctx_init(cnf: Cnf&, ctx: BvCtx&) {
+    cnf_init(cnf);
+    let tv = cnf_new_var(cnf);
+    ctx.lit_true = cnf_pos(tv);
+    ctx.lit_false = cnf_neg(tv);
+    cnf_add_unit(cnf, ctx.lit_true);
+}
+
+fn bv_fresh_lit(cnf: Cnf&, ctx: BvCtx&) -> i64 {
+    if cnf.nvars >= ctx.max_vars {
+        ctx.overflowed = true;
+        return ctx.lit_false;
+    }
+    return cnf_pos(cnf_new_var(cnf));
+}
+
+fn bv_push_bits(ctx: BvCtx&, ls: const i64[:], signed: bool) -> BvVal {
+    let first = ctx.bits.len;
+    for l in ls {
+        ctx.bits.push(l);
+    }
+    return BvVal { first: first, w: ls.len, signed: signed };
+}
+
+fn bv_bit(ctx: const BvCtx&, v: BvVal, k: i64) -> i64 {
+    return ctx.bits[v.first + k];
+} by {
+    runtime_check();
+}
+
+fn bv_const(ctx: BvCtx&, val: u64, w: i64, signed: bool) -> BvVal {
+    let first = ctx.bits.len;
+    for k in 0..w {
+        let b = ((val >> (k as! u64)) & 1) != 0;
+        ctx.bits.push(if b { ctx.lit_true } else { ctx.lit_false });
+    }
+    return BvVal { first: first, w: w, signed: signed };
+} by {
+    runtime_check();
+}
+
+fn bv_fresh(cnf: Cnf&, ctx: BvCtx&, w: i64, signed: bool) -> BvVal {
+    let first = ctx.bits.len;
+    for k in 0..w {
+        ctx.bits.push(bv_fresh_lit(cnf, ctx));
+    }
+    return BvVal { first: first, w: w, signed: signed };
+}
+
+// --- Tseitin gate primitives -------------------------------------------------
+
+fn bv_g_not(a: i64) -> i64 {
+    return cnf_not(a);
+}
+
+fn bv_g_and(cnf: Cnf&, ctx: BvCtx&, a: i64, b: i64) -> i64 {
+    if a == ctx.lit_false || b == ctx.lit_false || a == cnf_not(b) { return ctx.lit_false; }
+    if a == ctx.lit_true { return b; }
+    if b == ctx.lit_true || a == b { return a; }
+    let y = bv_fresh_lit(cnf, ctx);
+    cnf_add_bin(cnf, cnf_not(y), a);
+    cnf_add_bin(cnf, cnf_not(y), b);
+    cnf_add_ter(cnf, y, cnf_not(a), cnf_not(b));
+    return y;
+}
+
+fn bv_g_or(cnf: Cnf&, ctx: BvCtx&, a: i64, b: i64) -> i64 {
+    if a == ctx.lit_true || b == ctx.lit_true || a == cnf_not(b) { return ctx.lit_true; }
+    if a == ctx.lit_false { return b; }
+    if b == ctx.lit_false || a == b { return a; }
+    let y = bv_fresh_lit(cnf, ctx);
+    cnf_add_bin(cnf, y, cnf_not(a));
+    cnf_add_bin(cnf, y, cnf_not(b));
+    cnf_add_ter(cnf, cnf_not(y), a, b);
+    return y;
+}
+
+fn bv_g_xor(cnf: Cnf&, ctx: BvCtx&, a: i64, b: i64) -> i64 {
+    if a == ctx.lit_false { return b; }
+    if b == ctx.lit_false { return a; }
+    if a == ctx.lit_true { return cnf_not(b); }
+    if b == ctx.lit_true { return cnf_not(a); }
+    if a == b { return ctx.lit_false; }
+    if a == cnf_not(b) { return ctx.lit_true; }
+    let y = bv_fresh_lit(cnf, ctx);
+    cnf_add_ter(cnf, cnf_not(y), cnf_not(a), cnf_not(b));
+    cnf_add_ter(cnf, cnf_not(y), a, b);
+    cnf_add_ter(cnf, y, cnf_not(a), b);
+    cnf_add_ter(cnf, y, a, cnf_not(b));
+    return y;
+}
+
+fn bv_g_eq(cnf: Cnf&, ctx: BvCtx&, a: i64, b: i64) -> i64 {
+    return cnf_not(bv_g_xor(cnf, ctx, a, b));
+}
+
+fn bv_g_ite(cnf: Cnf&, ctx: BvCtx&, c: i64, t: i64, e: i64) -> i64 {
+    if c == ctx.lit_true { return t; }
+    if c == ctx.lit_false { return e; }
+    if t == e { return t; }
+    if t == ctx.lit_true && e == ctx.lit_false { return c; }
+    if t == ctx.lit_false && e == ctx.lit_true { return cnf_not(c); }
+    let y = bv_fresh_lit(cnf, ctx);
+    cnf_add_ter(cnf, cnf_not(c), cnf_not(t), y);
+    cnf_add_ter(cnf, cnf_not(c), t, cnf_not(y));
+    cnf_add_ter(cnf, c, cnf_not(e), y);
+    cnf_add_ter(cnf, c, e, cnf_not(y));
+    return y;
+}
+
+// --- Bit-vector operations ---------------------------------------------------
+
+fn bv_cast(ctx: BvCtx&, x: BvVal, to_w: i64, to_signed: bool) -> BvVal {
+    if x.w == to_w && x.signed == to_signed { return x; }
+    var out: i64[64] = [0; 64];
+    let sign_bit = if x.signed && x.w > 0 { bv_bit(ctx, x, x.w - 1) } else { ctx.lit_false };
+    for k in 0..to_w {
+        out[k] = if k < x.w { bv_bit(ctx, x, k) } else { sign_bit };
+    }
+    return bv_push_bits(ctx, out[..to_w], to_signed);
+} by {
+    runtime_check();
+}
+
+fn bv_not(ctx: BvCtx&, a: BvVal) -> BvVal {
+    var out: i64[64] = [0; 64];
+    for k in 0..a.w { out[k] = cnf_not(bv_bit(ctx, a, k)); }
+    return bv_push_bits(ctx, out[..a.w], a.signed);
+} by {
+    runtime_check();
+}
+
+fn bv_and(cnf: Cnf&, ctx: BvCtx&, a: BvVal, b: BvVal) -> BvVal {
+    var out: i64[64] = [0; 64];
+    for k in 0..a.w { out[k] = bv_g_and(cnf, ctx, bv_bit(ctx, a, k), bv_bit(ctx, b, k)); }
+    return bv_push_bits(ctx, out[..a.w], a.signed);
+} by {
+    runtime_check();
+}
+
+fn bv_or(cnf: Cnf&, ctx: BvCtx&, a: BvVal, b: BvVal) -> BvVal {
+    var out: i64[64] = [0; 64];
+    for k in 0..a.w { out[k] = bv_g_or(cnf, ctx, bv_bit(ctx, a, k), bv_bit(ctx, b, k)); }
+    return bv_push_bits(ctx, out[..a.w], a.signed);
+} by {
+    runtime_check();
+}
+
+fn bv_xor(cnf: Cnf&, ctx: BvCtx&, a: BvVal, b: BvVal) -> BvVal {
+    var out: i64[64] = [0; 64];
+    for k in 0..a.w { out[k] = bv_g_xor(cnf, ctx, bv_bit(ctx, a, k), bv_bit(ctx, b, k)); }
+    return bv_push_bits(ctx, out[..a.w], a.signed);
+} by {
+    runtime_check();
+}
+
+fn bv_ite(cnf: Cnf&, ctx: BvCtx&, c: i64, a: BvVal, b: BvVal) -> BvVal {
+    var out: i64[64] = [0; 64];
+    for k in 0..a.w { out[k] = bv_g_ite(cnf, ctx, c, bv_bit(ctx, a, k), bv_bit(ctx, b, k)); }
+    return bv_push_bits(ctx, out[..a.w], a.signed);
+} by {
+    runtime_check();
+}
+
+fn bv_add_carry(cnf: Cnf&, ctx: BvCtx&, a: BvVal, b: BvVal, cin0: i64) -> BvVal, i64 {
+    var out: i64[64] = [0; 64];
+    var cin = cin0;
+    for k in 0..a.w {
+        let ak = bv_bit(ctx, a, k);
+        let bk = bv_bit(ctx, b, k);
+        let ax = bv_g_xor(cnf, ctx, ak, bk);
+        out[k] = bv_g_xor(cnf, ctx, ax, cin);
+        let ab = bv_g_and(cnf, ctx, ak, bk);
+        let ac = bv_g_and(cnf, ctx, cin, ax);
+        cin = bv_g_or(cnf, ctx, ab, ac);
+    }
+    return bv_push_bits(ctx, out[..a.w], a.signed), cin;
+} by {
+    runtime_check();
+}
+
+fn bv_add(cnf: Cnf&, ctx: BvCtx&, a: BvVal, b: BvVal) -> BvVal {
+    let s, _ = bv_add_carry(cnf, ctx, a, b, ctx.lit_false);
+    return s;
+}
+
+fn bv_sub_carry(cnf: Cnf&, ctx: BvCtx&, a: BvVal, b: BvVal) -> BvVal, i64 {
+    let nb = bv_not(ctx, b);
+    return bv_add_carry(cnf, ctx, a, nb, ctx.lit_true);
+}
+
+fn bv_sub(cnf: Cnf&, ctx: BvCtx&, a: BvVal, b: BvVal) -> BvVal {
+    let s, _ = bv_sub_carry(cnf, ctx, a, b);
+    return s;
+}
+
+fn bv_neg(cnf: Cnf&, ctx: BvCtx&, a: BvVal) -> BvVal {
+    let z = bv_const(ctx, 0, a.w, a.signed);
+    return bv_sub(cnf, ctx, z, a);
+}
+
+fn bv_mul(cnf: Cnf&, ctx: BvCtx&, a0: BvVal, b0: BvVal) -> BvVal {
+    var na = 0;
+    var nb = 0;
+    for k in 0..a0.w {
+        if bv_bit(ctx, a0, k) != ctx.lit_false { na += 1; }
+        if bv_bit(ctx, b0, k) != ctx.lit_false { nb += 1; }
+    }
+    let a = if na < nb { b0 } else { a0 };
+    let b = if na < nb { a0 } else { b0 };
+    var acc = bv_const(ctx, 0, a.w, a.signed);
+    var has_acc = false;
+    for k in 0..a.w {
+        let bk = bv_bit(ctx, b, k);
+        if bk == ctx.lit_false { continue; }
+        var shifted: i64[64] = [0; 64];
+        for j in 0..a.w {
+            shifted[j] = if j < k { ctx.lit_false } else { bv_g_and(cnf, ctx, bk, bv_bit(ctx, a, j - k)) };
+        }
+        let term = bv_push_bits(ctx, shifted[..a.w], a.signed);
+        acc = if !has_acc { term } else { bv_add(cnf, ctx, acc, term) };
+        has_acc = true;
+    }
+    return acc;
+} by {
+    runtime_check();
+}
+
+fn bv_log2_w(w: i64) -> i64 {
+    if w <= 8 { return 3; }
+    if w <= 16 { return 4; }
+    if w <= 32 { return 5; }
+    return 6;
+}
+
+fn bv_shl(cnf: Cnf&, ctx: BvCtx&, a: BvVal, cnt: BvVal) -> BvVal {
+    let stages = bv_log2_w(a.w);
+    var cur = a;
+    var step = 1;
+    for s in 0..stages {
+        let sb = if s < cnt.w { bv_bit(ctx, cnt, s) } else { ctx.lit_false };
+        if sb != ctx.lit_false {
+            var next: i64[64] = [0; 64];
+            for k in 0..a.w {
+                let shifted = if k >= step { bv_bit(ctx, cur, k - step) } else { ctx.lit_false };
+                next[k] = bv_g_ite(cnf, ctx, sb, shifted, bv_bit(ctx, cur, k));
+            }
+            cur = bv_push_bits(ctx, next[..a.w], a.signed);
+        }
+        step = step * 2;
+    }
+    return cur;
+} by {
+    runtime_check();
+}
+
+fn bv_shr(cnf: Cnf&, ctx: BvCtx&, a: BvVal, cnt: BvVal, arith: bool) -> BvVal {
+    let stages = bv_log2_w(a.w);
+    let fill = if arith && a.w > 0 { bv_bit(ctx, a, a.w - 1) } else { ctx.lit_false };
+    var cur = a;
+    var step = 1;
+    for s in 0..stages {
+        let sb = if s < cnt.w { bv_bit(ctx, cnt, s) } else { ctx.lit_false };
+        if sb != ctx.lit_false {
+            var next: i64[64] = [0; 64];
+            for k in 0..a.w {
+                let shifted = if k + step < a.w { bv_bit(ctx, cur, k + step) } else { fill };
+                next[k] = bv_g_ite(cnf, ctx, sb, shifted, bv_bit(ctx, cur, k));
+            }
+            cur = bv_push_bits(ctx, next[..a.w], a.signed);
+        }
+        step = step * 2;
+    }
+    return cur;
+} by {
+    runtime_check();
+}
+
+// --- Comparisons -------------------------------------------------------------
+
+fn bv_eq(cnf: Cnf&, ctx: BvCtx&, a: BvVal, b: BvVal) -> i64 {
+    var acc = ctx.lit_true;
+    for k in 0..a.w {
+        acc = bv_g_and(cnf, ctx, acc, bv_g_eq(cnf, ctx, bv_bit(ctx, a, k), bv_bit(ctx, b, k)));
+    }
+    return acc;
+} by {
+    runtime_check();
+}
+
+fn bv_ne(cnf: Cnf&, ctx: BvCtx&, a: BvVal, b: BvVal) -> i64 {
+    return cnf_not(bv_eq(cnf, ctx, a, b));
+}
+
+fn bv_ult(cnf: Cnf&, ctx: BvCtx&, a: BvVal, b: BvVal) -> i64 {
+    let _, cout = bv_sub_carry(cnf, ctx, a, b);
+    return cnf_not(cout);
+}
+
+fn bv_ule(cnf: Cnf&, ctx: BvCtx&, a: BvVal, b: BvVal) -> i64 {
+    return cnf_not(bv_ult(cnf, ctx, b, a));
+}
+
+fn bv_slt(cnf: Cnf&, ctx: BvCtx&, a: BvVal, b: BvVal) -> i64 {
+    var fa: i64[64] = [0; 64];
+    var fb: i64[64] = [0; 64];
+    for k in 0..a.w {
+        fa[k] = bv_bit(ctx, a, k);
+        fb[k] = bv_bit(ctx, b, k);
+    }
+    if a.w > 0 {
+        fa[a.w - 1] = cnf_not(fa[a.w - 1]);
+        fb[a.w - 1] = cnf_not(fb[a.w - 1]);
+    }
+    return bv_ult(cnf, ctx, bv_push_bits(ctx, fa[..a.w], false), bv_push_bits(ctx, fb[..a.w], false));
+} by {
+    runtime_check();
+}
+
+fn bv_sle(cnf: Cnf&, ctx: BvCtx&, a: BvVal, b: BvVal) -> i64 {
+    return cnf_not(bv_slt(cnf, ctx, b, a));
+}

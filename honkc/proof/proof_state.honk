@@ -78,6 +78,16 @@ let ATOM_QUOT: i64 = 8;
 // A bitwise operator or shift on SymLin ids base and arg2, not both
 // constants; name is the operator and width (proof_norm.honk bitwise_lin).
 let ATOM_BITS: i64 = 9;
+// Symbolic array read: name = arr_sym, base = version, arg2 = index SymLin.
+let ATOM_ARR_READ: i64 = 10;
+
+struct ArrWrite {
+    arr: i64,
+    prev_ver: i64,
+    new_ver: i64,
+    idx_lin: i64,
+    val_lin: i64,
+}
 
 struct SymAtom {
     kind: i64,          // ATOM_*
@@ -226,6 +236,8 @@ struct PScalars {
     atoms_indexed: i64, // atoms in Pr::atom_keys() and the kind chains
     keep_terms: bool,   // obligations' VCs are emitted: no declaration's terms are released
     vc_claim: i64, vc_owner: i64, // the first VC add_ob may claim; the owner it claims for (proof_export.honk)
+    use_bv: bool = false,         // bv_decide() requested in current obligation's `by` block
+    arr_ver_next: i64 = 1,        // next symbolic array version id
 }
 
 struct ProofFnInfo {
@@ -397,6 +409,10 @@ root struct State {
     atom_prev: i64[>..<] = [],         // by atom id: the previous atom of its kind, or -1
     atom_head: i64[>..] = [],         // by kind: its first atom, or -1
     atom_tail: i64[>..] = [],         // by kind: its last atom, or -1
+    bv_hyps: i64[>..<] = [],          // active AST hyp nodes (>=0 true, <0 negated)
+    bv_stmts: i64[>..<] = [],         // in-scope let/var AST nodes for bv_decide
+    witnesses: i64[>..<] = [],        // recorded `use e;` AST nodes for symbolic exists
+    arr_writes: ArrWrite[>..<] = [],  // symbolic array read-over-write log
 }
 
 capability Pr {
@@ -473,6 +489,14 @@ capability Pr {
     fn atom_prev() -> append i64[>..<]&;
     fn atom_head() -> append i64[>..]&;
     fn atom_tail() -> append i64[>..]&;
+    fn bv_hyps() -> append i64[>..<]&;
+    fn trim_bv_hyps(n: i64) excl(bv_hyps);
+    fn bv_stmts() -> append i64[>..<]&;
+    fn trim_bv_stmts(n: i64) excl(bv_stmts);
+    fn witnesses() -> append i64[>..<]&;
+    fn trim_witnesses(n: i64) excl(witnesses);
+    fn arr_writes() -> append ArrWrite[>..<]&;
+    fn trim_arr_writes(n: i64) excl(arr_writes);
     fn st() -> PScalars&;
 }
 
@@ -570,6 +594,14 @@ handler Own(var s: State, var sc: PScalars) for Pr {
     fn atom_prev() { s.atom_prev }
     fn atom_head() { s.atom_head }
     fn atom_tail() { s.atom_tail }
+    fn bv_hyps() { s.bv_hyps }
+    fn trim_bv_hyps(n: i64) { s.bv_hyps.resize(n) by { runtime_check(); }; }
+    fn bv_stmts() { s.bv_stmts }
+    fn trim_bv_stmts(n: i64) { s.bv_stmts.resize(n) by { runtime_check(); }; }
+    fn witnesses() { s.witnesses }
+    fn trim_witnesses(n: i64) { s.witnesses.resize(n) by { runtime_check(); }; }
+    fn arr_writes() { s.arr_writes }
+    fn trim_arr_writes(n: i64) { s.arr_writes.resize(n) by { runtime_check(); }; }
     fn st() { sc }
 }
 
@@ -692,59 +724,14 @@ fn intern_atom(kind: i64, name: i64, base: i64, arg2: i64) -> i64 / { Pr } {
     return Pr::atoms().len - 1;
 } by { runtime_check(); }
 
-fn new_term(atom: i64, coeff: i64) -> i64 / { Pr } {
-    Pr::terms().push(LinTerm { atom: atom, coeff: coeff });
-    return Pr::terms().len - 1;
-} by { runtime_check(); }
-
-fn lin_unknown() -> i64 / { Pr } {
-    Pr::lins().push(SymLin { known: false, c0: 0, terms: core::empty() });
-    return Pr::lins().len - 1;
-} by { runtime_check(); }
-
-fn lin_const(c: i64) -> i64 / { Pr } {
-    Pr::lins().push(SymLin { known: true, c0: c, terms: core::empty() });
-    return Pr::lins().len - 1;
-} by { runtime_check(); }
-
-// A path atom with `arg2` LENGTH_PATH is an array or slice length.
+fn new_term(atom: i64, coeff: i64) -> i64 / { Pr } { Pr::terms().push(LinTerm { atom: atom, coeff: coeff }); return Pr::terms().len - 1; } by { runtime_check(); }
+fn lin_unknown() -> i64 / { Pr } { Pr::lins().push(SymLin { known: false, c0: 0, terms: core::empty() }); return Pr::lins().len - 1; } by { runtime_check(); }
+fn lin_const(c: i64) -> i64 / { Pr } { Pr::lins().push(SymLin { known: true, c0: c, terms: core::empty() }); return Pr::lins().len - 1; } by { runtime_check(); }
 let LENGTH_PATH: i64 = 1;
-
-// Whether atom `a` is an array or slice length, which is never negative
-// (proofs §4.2).
-fn is_length_atom(a: i64) -> bool / { Pr } {
-    let sa = Pr::atoms()[a];
-    return sa.kind == ATOM_LEN || (sa.kind == ATOM_PATH && sa.arg2 == LENGTH_PATH);
-} by { runtime_check(); }
-
-fn lin_atom(atom: i64) -> i64 / { Pr, core::Core } {
-    let tid = new_term(atom, 1);
-    Pr::lins().push(SymLin { known: true, c0: 0, terms: core::one(tid) });
-    return Pr::lins().len - 1;
-} by { runtime_check(); }
-
-fn prop_bool(v: bool) -> i64 / { Pr } {
-    Pr::props().push(VcProp { kind: PROP_BOOL, op: 0, lhs: -1, rhs: -1, bval: v });
-    return Pr::props().len - 1;
-} by { runtime_check(); }
-
-fn prop_rel(op: i64, lhs: i64, rhs: i64) -> i64 / { Pr } {
-    Pr::props().push(VcProp { kind: PROP_REL, op: op, lhs: lhs, rhs: rhs, bval: false });
-    return Pr::props().len - 1;
-} by { runtime_check(); }
-
-fn prop_and(a: i64, b: i64) -> i64 / { Pr } {
-    Pr::props().push(VcProp { kind: PROP_AND, op: 0, lhs: a, rhs: b, bval: false });
-    return Pr::props().len - 1;
-} by { runtime_check(); }
-
-fn prop_or(a: i64, b: i64) -> i64 / { Pr } {
-    Pr::props().push(VcProp { kind: PROP_OR, op: 0, lhs: a, rhs: b, bval: false });
-    return Pr::props().len - 1;
-} by { runtime_check(); }
-
-fn prop_not(a: i64) -> i64 / { Pr } {
-    if a >= 0 && Pr::props()[a].kind == PROP_NOT { return Pr::props()[a].lhs; }
-    Pr::props().push(VcProp { kind: PROP_NOT, op: 0, lhs: a, rhs: -1, bval: false });
-    return Pr::props().len - 1;
-} by { runtime_check(); }
+fn is_length_atom(a: i64) -> bool / { Pr } { let sa = Pr::atoms()[a]; return sa.kind == ATOM_LEN || (sa.kind == ATOM_PATH && sa.arg2 == LENGTH_PATH); } by { runtime_check(); }
+fn lin_atom(atom: i64) -> i64 / { Pr, core::Core } { let tid = new_term(atom, 1); Pr::lins().push(SymLin { known: true, c0: 0, terms: core::one(tid) }); return Pr::lins().len - 1; } by { runtime_check(); }
+fn prop_bool(v: bool) -> i64 / { Pr } { Pr::props().push(VcProp { kind: PROP_BOOL, op: 0, lhs: -1, rhs: -1, bval: v }); return Pr::props().len - 1; } by { runtime_check(); }
+fn prop_rel(op: i64, lhs: i64, rhs: i64) -> i64 / { Pr } { Pr::props().push(VcProp { kind: PROP_REL, op: op, lhs: lhs, rhs: rhs, bval: false }); return Pr::props().len - 1; } by { runtime_check(); }
+fn prop_and(a: i64, b: i64) -> i64 / { Pr } { Pr::props().push(VcProp { kind: PROP_AND, op: 0, lhs: a, rhs: b, bval: false }); return Pr::props().len - 1; } by { runtime_check(); }
+fn prop_or(a: i64, b: i64) -> i64 / { Pr } { Pr::props().push(VcProp { kind: PROP_OR, op: 0, lhs: a, rhs: b, bval: false }); return Pr::props().len - 1; } by { runtime_check(); }
+fn prop_not(a: i64) -> i64 / { Pr } { if a >= 0 && Pr::props()[a].kind == PROP_NOT { return Pr::props()[a].lhs; } Pr::props().push(VcProp { kind: PROP_NOT, op: 0, lhs: a, rhs: -1, bval: false }); return Pr::props().len - 1; } by { runtime_check(); }

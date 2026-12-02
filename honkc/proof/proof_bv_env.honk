@@ -1,0 +1,401 @@
+// Bit-vector symbolic environment, type/width mapping, and sound signed/cast
+// overflow guards for `bv_decide` (`proof_bv.honk`).
+namespace pr;
+
+import core.core;
+import demand.core;
+import core.sym;
+import core.list;
+import core.core_ast_ints;
+import core.core_ast_names;
+import core.core_ast_types;
+import .proof_state;
+import .proof_norm;
+import .proof_rup_check;
+import .proof_bv_ops;
+
+struct BvBinding {
+    name: i64 = 0,
+    val: BvVal = BvVal {},
+    is_bool: bool = false,
+    enum_id: i64 = -1,
+}
+
+struct BvFieldBinding {
+    var_name: i64 = 0,
+    field_name: i64 = 0,
+    val: BvVal = BvVal {},
+    is_bool: bool = false,
+}
+
+root struct BvEnv {
+    vars: BvBinding[>..<] = [],
+    fields: BvFieldBinding[>..<] = [],
+    depth: i64 = 0,
+    path_cond: i64 = 0,
+    ret_guard: i64 = 1,
+    call_ret_set: bool = false,
+    call_ret_val: BvVal = BvVal {},
+    call_ret_bool: bool = false,
+    call_ret_w: i64 = 64,
+    call_ret_sig: bool = true,
+    call_ret_is_bool: bool = false,
+}
+
+fn bv_storage_info(s: core::IntStorage) -> i64, bool, bool {
+    match s {
+        I8 => { return 8, true, true; },
+        I16 => { return 16, true, true; },
+        I32 => { return 32, true, true; },
+        I64 => { return 64, true, true; },
+        U8 => { return 8, false, true; },
+        U16 => { return 16, false, true; },
+        U32 => { return 32, false, true; },
+        U64 => { return 64, false, true; },
+        Varint => { return 64, true, false; },
+    }
+    return 64, true, false;
+}
+
+fn bv_struct_id(tid0: i64) -> i64 / { core::Core } {
+    var tid = tid0;
+    for _ in 0..8 {
+        if tid < 0 { return -1; }
+        match core::Core::types()[tid].kind {
+            Struct s => { return s.st; },
+            Ref r => { tid = r.sub; },
+            Refined r => { tid = r.base; },
+            _ => { return -1; },
+        }
+    }
+    return -1;
+} by {
+    runtime_check();
+}
+
+fn bv_join_dot(a: i64, b: i64) -> i64 / { core::Core } {
+    var buf: u8[>..] = [];
+    buf.append(core::text(a));
+    buf.push('.');
+    buf.append(core::text(b));
+    return core::intern(buf);
+} by {
+    runtime_check();
+}
+
+// Extracts flattened dot-path symbol for `x` or `x.y` or `x.y.z` (0 if not a dot chain).
+fn bv_dot_key(nid0: i64) -> i64 / { Pr, core::Core } {
+    let nid = unwrap_expr(nid0);
+    if nid < 0 { return 0; }
+    match core::Core::nodes()[nid].kind {
+        Ident id => { return id.name; },
+        Dot d => {
+            let p = bv_dot_key(d.obj);
+            if p != 0 { return bv_join_dot(p, d.name); }
+        },
+        _ => {},
+    }
+    return 0;
+} by {
+    runtime_check();
+}
+
+// Binds fresh BV variables for every scalar field (and 1-level nested struct fields)
+// of a struct parameter `prefix` of type `tid`.
+fn bv_bind_struct_param(cnf: Cnf&, ctx: BvCtx&, env: BvEnv&, prefix: i64, tid: i64, depth: i64) / { core::Core } {
+    let sid = bv_struct_id(tid);
+    if sid < 0 || depth > 2 { return; }
+    let fs = core::Core::structs()[sid].fields;
+    for i in 0..core::len(fs) {
+        let fd = core::Core::fields()[core::at(fs, i)];
+        let w, sig, is_b, ok = bv_type_info(fd.ty);
+        if ok {
+            let fv = bv_fresh(cnf, ctx, w, sig);
+            bv_bind_field(env, prefix, fd.name, fv, is_b);
+        } else if depth < 2 && bv_struct_id(fd.ty) >= 0 {
+            bv_bind_struct_param(cnf, ctx, env, bv_join_dot(prefix, fd.name), fd.ty, depth + 1);
+        }
+    }
+} by {
+    runtime_check();
+}
+
+// Copies bound scalar fields of struct argument `arg_nid` into callee param `param_name`.
+fn bv_copy_struct_arg(env: BvEnv&, param_name: i64, param_ty: i64, arg_nid: i64, depth: i64) / { Pr, core::Core } {
+    let sid = bv_struct_id(param_ty);
+    if sid < 0 || depth > 2 { return; }
+    let src_key = bv_dot_key(arg_nid);
+    if src_key == 0 { return; }
+    let fs = core::Core::structs()[sid].fields;
+    for i in 0..core::len(fs) {
+        let fd = core::Core::fields()[core::at(fs, i)];
+        let fi = bv_lookup_field(env, src_key, fd.name);
+        if fi >= 0 {
+            bv_bind_field(env, param_name, fd.name, env.fields[fi].val, env.fields[fi].is_bool);
+        } else if depth < 2 && bv_struct_id(fd.ty) >= 0 {
+            let sub_src = bv_join_dot(src_key, fd.name);
+            let sub_dst = bv_join_dot(param_name, fd.name);
+            let sfs = core::Core::structs()[bv_struct_id(fd.ty)].fields;
+            for j in 0..core::len(sfs) {
+                let sfd = core::Core::fields()[core::at(sfs, j)];
+                let sfi = bv_lookup_field(env, sub_src, sfd.name);
+                if sfi >= 0 {
+                    bv_bind_field(env, sub_dst, sfd.name, env.fields[sfi].val, env.fields[sfi].is_bool);
+                }
+            }
+        }
+    }
+} by {
+    runtime_check();
+}
+
+fn bv_enum_id(tid0: i64) -> i64 / { core::Core } {
+    var tid = tid0;
+    for _ in 0..8 {
+        if tid < 0 { return -1; }
+        match core::Core::types()[tid].kind {
+            Enum e => { return e.en; },
+            Ref r => { tid = r.sub; },
+            Refined r => { tid = r.base; },
+            _ => { return -1; },
+        }
+    }
+    return -1;
+} by {
+    runtime_check();
+}
+
+fn bv_enum_find_variant(en_id: i64, vname: i64) -> i64 / { core::Core } {
+    if en_id < 0 || en_id >= core::Core::enums().len { return -1; }
+    let vs = core::Core::enums()[en_id].variants;
+    for i in 0..core::len(vs) {
+        if core::Core::variants()[core::at(vs, i)].name == vname { return i; }
+    }
+    return -1;
+} by {
+    runtime_check();
+}
+
+// Resolves an immutable global `let` binding (possibly qualified `ns::name`) to its init NodeId.
+fn bv_global_init_node(id_ns: i64, id_name: i64) -> i64 / { Pr, core::Core } {
+    var gns = if id_ns != 0 { id_ns } else { Pr::st().cur_ns };
+    var gnm = id_name;
+    let txt = core::text(id_name);
+    var sep = -1;
+    var k = 0;
+    while k + 1 < txt.len {
+        if txt[k] == ':' && txt[k + 1] == ':' {
+            sep = k;
+        }
+        k += 1;
+    }
+    if sep >= 0 {
+        gns = core::intern(txt[..sep]);
+        gnm = core::intern(txt[sep + 2..]);
+    }
+    var gnid = core::ns_global(gns, gnm);
+    if gnid < 0 && gns != 0 {
+        gnid = core::ns_global(0, gnm);
+    }
+    if gnid < 0 { return -1; }
+    match core::Core::nodes()[gnid].kind {
+        VarDecl vd => {
+            if !vd.is_var && core::len(vd.inits) > 0 {
+                return core::at(vd.inits, 0);
+            }
+        },
+        _ => {},
+    }
+    return -1;
+} by {
+    runtime_check();
+}
+
+fn bv_type_info(tid0: i64) -> i64, bool, bool, bool / { core::Core } {
+    var tid = tid0;
+    for _ in 0..8 {
+        if tid < 0 { return 64, true, false, false; }
+        match core::Core::types()[tid].kind {
+            PrimBool => { return 1, false, true, true; },
+            PrimInt p => {
+                let w, sig, ok = bv_storage_info(p.v);
+                return w, sig, false, ok;
+            },
+            Enum e => {
+                let nv = core::len(core::Core::enums()[e.en].variants);
+                if nv > 0 && nv <= 256 {
+                    return 8, false, false, true;
+                }
+                return 64, true, false, false;
+            },
+            Ref r => { tid = r.sub; },
+            Refined r => { tid = r.base; },
+            _ => { return 64, true, false, false; },
+        }
+    }
+    return 64, true, false, false;
+} by {
+    runtime_check();
+}
+
+fn bv_lookup_var(env: const BvEnv&, name: i64) -> i64 {
+    var i = env.vars.len - 1;
+    while i >= 0 {
+        if env.vars[i].name == name { return i; }
+        i -= 1;
+    }
+    return -1;
+} by {
+    runtime_check();
+}
+
+fn bv_bind_var(env: BvEnv&, name: i64, v: BvVal, is_bool: bool) {
+    env.vars.push(BvBinding { name: name, val: v, is_bool: is_bool, enum_id: -1 });
+}
+
+fn bv_bind_var_enum(env: BvEnv&, name: i64, v: BvVal, is_bool: bool, en_id: i64) {
+    env.vars.push(BvBinding { name: name, val: v, is_bool: is_bool, enum_id: en_id });
+}
+
+fn bv_set_var(env: BvEnv&, name: i64, v: BvVal, is_bool: bool) {
+    let idx = bv_lookup_var(env, name);
+    if idx >= 0 {
+        env.vars[idx].val = v;
+        env.vars[idx].is_bool = is_bool;
+    } else {
+        bv_bind_var(env, name, v, is_bool);
+    }
+} by {
+    runtime_check();
+}
+
+fn bv_lookup_field(env: const BvEnv&, vname: i64, fname: i64) -> i64 {
+    var i = env.fields.len - 1;
+    while i >= 0 {
+        if env.fields[i].var_name == vname && env.fields[i].field_name == fname { return i; }
+        i -= 1;
+    }
+    return -1;
+} by {
+    runtime_check();
+}
+
+fn bv_bind_field(env: BvEnv&, vname: i64, fname: i64, v: BvVal, is_bool: bool) {
+    env.fields.push(BvFieldBinding { var_name: vname, field_name: fname, val: v, is_bool: is_bool });
+}
+
+fn bv_signed_add_safe(cnf: Cnf&, ctx: BvCtx&, a: BvVal, b: BvVal, is_sub: bool) -> BvVal {
+    let res = if is_sub { bv_sub(cnf, ctx, a, b) } else { bv_add(cnf, ctx, a, b) };
+    let sa = bv_bit(ctx, a, a.w - 1);
+    let sb = bv_bit(ctx, b, b.w - 1);
+    let sr = bv_bit(ctx, res, res.w - 1);
+    let lhs_cond = if is_sub { bv_g_xor(cnf, ctx, sa, sb) } else { bv_g_eq(cnf, ctx, sa, sb) };
+    let ovf = bv_g_and(cnf, ctx, lhs_cond, bv_g_xor(cnf, ctx, sr, sa));
+    let undef = bv_fresh(cnf, ctx, a.w, true);
+    return bv_ite(cnf, ctx, cnf_not(ovf), res, undef);
+}
+
+// Checks whether a 64-bit signed bit-vector fits in signed 32-bit (`bits 32..63 == bit 31`).
+fn bv_fits_s32(cnf: Cnf&, ctx: BvCtx&, x: BvVal) -> i64 {
+    if x.w <= 32 { return ctx.lit_true; }
+    let s31 = bv_bit(ctx, x, 31);
+    var ok = ctx.lit_true;
+    for k in 32..x.w {
+        ok = bv_g_and(cnf, ctx, ok, bv_g_eq(cnf, ctx, bv_bit(ctx, x, k), s31));
+    }
+    return ok;
+} by {
+    runtime_check();
+}
+
+fn bv_signed_mul_safe(cnf: Cnf&, ctx: BvCtx&, a: BvVal, b: BvVal) -> BvVal {
+    if a.w <= 32 {
+        let w2 = a.w * 2;
+        let p2 = bv_mul(cnf, ctx, bv_cast(ctx, a, w2, true), bv_cast(ctx, b, w2, true));
+        let lo = bv_cast(ctx, p2, a.w, true);
+        let no_ovf = bv_eq(cnf, ctx, p2, bv_cast(ctx, lo, w2, true));
+        let undef = bv_fresh(cnf, ctx, a.w, true);
+        return bv_ite(cnf, ctx, no_ovf, lo, undef);
+    }
+    // If both 64-bit operands fit in signed 32-bit, |a*b| <= 2^62 < 2^63, so no i64 overflow!
+    let ok = bv_g_and(cnf, ctx, bv_fits_s32(cnf, ctx, a), bv_fits_s32(cnf, ctx, b));
+    if ok == ctx.lit_false {
+        return bv_fresh(cnf, ctx, a.w, true);
+    }
+    let prod = bv_mul(cnf, ctx, a, b);
+    if ok == ctx.lit_true {
+        return prod;
+    }
+    return bv_ite(cnf, ctx, ok, prod, bv_fresh(cnf, ctx, a.w, true));
+}
+
+fn bv_checked_cast(cnf: Cnf&, ctx: BvCtx&, x: BvVal, to_w: i64, to_signed: bool) -> BvVal {
+    let dst = bv_cast(ctx, x, to_w, to_signed);
+    var ok = ctx.lit_true;
+    if x.signed && !to_signed {
+        ok = bv_g_and(cnf, ctx, ok, cnf_not(bv_bit(ctx, x, x.w - 1)));
+        for k in to_w..x.w { ok = bv_g_and(cnf, ctx, ok, cnf_not(bv_bit(ctx, x, k))); }
+    } else if !x.signed && to_signed {
+        for k in (to_w - 1)..x.w { ok = bv_g_and(cnf, ctx, ok, cnf_not(bv_bit(ctx, x, k))); }
+    } else if !x.signed && !to_signed {
+        for k in to_w..x.w { ok = bv_g_and(cnf, ctx, ok, cnf_not(bv_bit(ctx, x, k))); }
+    } else if to_w < x.w {
+        let sgn = bv_bit(ctx, x, to_w - 1);
+        for k in to_w..x.w { ok = bv_g_and(cnf, ctx, ok, bv_g_eq(cnf, ctx, bv_bit(ctx, x, k), sgn)); }
+    }
+    if ok == ctx.lit_true { return dst; }
+    return bv_ite(cnf, ctx, ok, dst, bv_fresh(cnf, ctx, to_w, to_signed));
+} by {
+    runtime_check();
+}
+
+fn bv_expr_width(nid0: i64, exp_w: i64, exp_signed: bool) -> i64, bool / { Pr, core::Core } {
+    let nid = unwrap_expr(nid0);
+    if nid < 0 { return exp_w, exp_signed; }
+    let st, has_st = proof_int_storage(nid);
+    if has_st {
+        let w, sig, ok = bv_storage_info(st);
+        if ok { return w, sig; }
+    }
+    let et = core::Core::nodes()[nid].expr_type;
+    if et >= 0 {
+        let w, sig, _, ok = bv_type_info(et);
+        if ok { return w, sig; }
+    }
+    return exp_w, exp_signed;
+} by {
+    runtime_check();
+}
+
+// Sound equality substitution for top-level `a == b` hypotheses: first asserts
+// `old_a == old_b` in `cnf` (preserving any existing constraints on both vars),
+// then aliases `b` to `a`'s bit-vector so structural duplicates collapse.
+fn bv_alias_eq_hyp(cnf: Cnf&, ctx: BvCtx&, env: BvEnv&, h: i64) / { Pr, core::Core } {
+    if h < 0 { return; }
+    match core::Core::nodes()[unwrap_expr(h)].kind {
+        Binary eb => {
+            if eb.op != core::TType.Eq { return; }
+            match core::Core::nodes()[unwrap_expr(eb.lhs)].kind {
+                Ident li => {
+                    match core::Core::nodes()[unwrap_expr(eb.rhs)].kind {
+                        Ident ri => {
+                            let a = bv_lookup_var(env, li.name);
+                            let b = bv_lookup_var(env, ri.name);
+                            if a >= 0 && b >= 0 && a != b
+                                && env.vars[a].val.w == env.vars[b].val.w
+                                && env.vars[a].val.signed == env.vars[b].val.signed {
+                                cnf_add_unit(cnf, bv_eq(cnf, ctx, env.vars[a].val, env.vars[b].val));
+                                env.vars[b].val = env.vars[a].val;
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+} by {
+    runtime_check();
+}

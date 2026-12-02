@@ -1,0 +1,426 @@
+// Extended proof constructs inside `by { ... }` and symbolic quantifier /
+// `bv_decide` goal proving (`verify/ARCHITECTURE.md` §3):
+//   - `bv_decide();` inside `by`
+//   - `let x = e;` (`VarDecl`) inside `by`
+//   - `calc { ... }` (`CalcStmt`) inside `by`
+//   - `match e { ... }` (`MatchExpr`) case splits inside `by`
+//   - symbolic `forall x: T, P` intro and symbolic `exists x: T, P` with `use e;`
+namespace pr;
+
+import core.core;
+import demand.core;
+import core.sym;
+import core.list;
+import core.core_ast_ints;
+import .proof_state;
+import .proof_env;
+import .proof_omega;
+import .proof_norm;
+import .proof_opaque;
+import .proof_vc;
+import .proof_bv_env;
+import .proof_bv;
+import .proof_exec;
+import .proof_spec_conversions;
+
+struct BvMarks {
+    use_bv: bool,
+    hyps: i64,
+    stmts: i64,
+    wits: i64,
+    writes: i64,
+}
+
+fn bv_marks_save() -> BvMarks / { Pr } {
+    let m = BvMarks {
+        use_bv: Pr::st().use_bv,
+        hyps: Pr::bv_hyps().len,
+        stmts: Pr::bv_stmts().len,
+        wits: Pr::witnesses().len,
+        writes: Pr::arr_writes().len,
+    };
+    Pr::st().use_bv = false;
+    return m;
+}
+
+fn bv_marks_restore(m: BvMarks) / { Pr } {
+    Pr::st().use_bv = m.use_bv;
+    Pr::trim_bv_hyps(m.hyps);
+    Pr::trim_bv_stmts(m.stmts);
+    Pr::trim_witnesses(m.wits);
+    Pr::trim_arr_writes(m.writes);
+}
+
+// Handles `bv_decide();` and `use e;` inside a `by` block; returns true if handled.
+fn check_by_call_ext(cname: i64, args: core::List) -> bool / { Pr, core::Core } {
+    if is_evidence_name(cname, "bv_decide") {
+        Pr::st().use_bv = true;
+        return true;
+    }
+    if cname == core::intern("use") {
+        if core::len(args) > 0 {
+            Pr::witnesses().push(core::at(args, 0));
+        }
+        return true;
+    }
+    return false;
+} by {
+    runtime_check();
+}
+
+// Proves a `calc` step using `bv_decide` when `use_bv` was requested and omega did not close it.
+fn prove_calc_step_bv(op: core::TType, lhs_nid: i64, rhs_nid: i64) -> bool / { Pr, core::Core } {
+    if !Pr::st().use_bv || lhs_nid < 0 || rhs_nid < 0 {
+        return false;
+    }
+    let cmp = core::new_node(core::NodeKind.Binary { op: op, lhs: lhs_nid, rhs: rhs_nid }, core::Core::nodes()[rhs_nid].line);
+    return bv_prove_goal(cmp, Pr::bv_hyps()[..], Pr::bv_stmts()[..]);
+} by {
+    runtime_check();
+}
+
+// Executes a static `with H(args...) { body }`: binds handler state parameters
+// symbolically in scope before running `body`, preserving existing ArrayLit length logic.
+fn exec_with_static(handler_name: i64, handler_args: core::List, body: i64) / { Pr, core::Core } {
+    if core::len(handler_args) > 0 {
+        let a0 = unwrap_expr(core::at(handler_args, 0));
+        match core::Core::nodes()[a0].kind {
+            ArrayLit al => {
+                set_env_var_len(handler_name, lin_const(core::len(al.elems)));
+            },
+            _ => {},
+        }
+    }
+    let vmark = Pr::vars().len;
+    let fmark = Pr::fields().len;
+    let hmark = Pr::hyps().len;
+    for hi in 0..core::Core::handlers().len {
+        let h = core::Core::handlers()[hi];
+        if h.qname == handler_name || h.name == handler_name {
+            let np = core::len(h.params);
+            let na = core::len(handler_args);
+            let n = if np < na { np } else { na };
+            for k in 0..n {
+                let p = core::Core::params()[core::at(h.params, k)];
+                let a = core::at(handler_args, k);
+                let al = eval_lin(a);
+                let ap = eval_prop(a);
+                declare_env_var(p.name, al);
+                set_env_var_prop(p.name, ap);
+                let st_id = eval_struct_expr(a, p.name);
+                if st_id >= 0 {
+                    set_env_var_struct(p.name, st_id);
+                }
+            }
+            break;
+        }
+    }
+    exec_stmt(body);
+    Pr::trim_hyps(hmark);
+    Pr::trim_fields(fmark);
+    Pr::trim_vars(vmark);
+} by {
+    runtime_check();
+}
+
+// Executes extended `by`-block statements (`VarDecl`, `CalcStmt`, `MatchExpr`).
+fn check_by_ext_stmt(s: i64, is_demand_proof: bool, sorry_out: i64&) -> bool / { Pr, core::Core } {
+    if s < 0 {
+        return false;
+    }
+    match core::Core::nodes()[s].kind {
+        VarDecl vd => {
+            Pr::bv_stmts().push(s);
+            for k in 0..core::len(vd.names) {
+                let nm = core::at(vd.names, k);
+                if k < core::len(vd.inits) {
+                    let in_n = core::at(vd.inits, k);
+                    let ilin = eval_lin(in_n);
+                    let iprop = eval_prop(in_n);
+                    declare_env_var(nm, ilin);
+                    set_env_var_prop(nm, iprop);
+                    let st_id = eval_struct_expr(in_n, nm);
+                    if st_id >= 0 {
+                        set_env_var_struct(nm, st_id);
+                    }
+                    if ilin >= 0 && Pr::lins()[ilin].known {
+                        let va = lin_atom(intern_atom(ATOM_VAR, nm, -1, -1));
+                        Pr::hyps().push(prop_rel(REL_EQ, va, ilin));
+                    }
+                }
+            }
+            return true;
+        },
+        CalcStmt c => {
+            check_calc_stmt(c.v);
+            return true;
+        },
+        MatchExpr me => {
+            check_by_match(me.scrutinee, me.arms, is_demand_proof);
+            return true;
+        },
+        _ => {
+            return false;
+        },
+    }
+} by {
+    runtime_check();
+}
+
+// Finds the enum id of `scrut` (from its expr_type or the enclosing function's params).
+fn match_scrut_enum(scrut0: i64) -> i64 / { Pr, core::Core } {
+    let scrut = unwrap_expr(scrut0);
+    if scrut < 0 { return -1; }
+    let en = bv_enum_id(core::Core::nodes()[scrut].expr_type);
+    if en >= 0 { return en; }
+    match core::Core::nodes()[scrut].kind {
+        Ident id => {
+            let f = Pr::st().cur_fn;
+            if f >= 0 {
+                let ps = core::Core::functions()[f].params;
+                for pk in 0..core::len(ps) {
+                    let p = core::Core::params()[core::at(ps, pk)];
+                    if p.name == id.name { return bv_enum_id(p.ty); }
+                }
+            }
+        },
+        _ => {},
+    }
+    return -1;
+} by {
+    runtime_check();
+}
+
+// Case-splits on `match scrutinee { arm0 => { ... }, ... }` inside a `by` block.
+fn check_by_match(scrut: i64, arms: core::List, is_demand_proof: bool) / { Pr, core::Core } {
+    let slin = eval_lin(scrut);
+    let en_id = match_scrut_enum(scrut);
+    var prev_neg = prop_bool(true);
+    let n = core::len(arms);
+    for i in 0..n {
+        let arm = core::Core::arms()[core::at(arms, i)];
+        var arm_cond = prop_bool(false);
+        var is_wild = false;
+        if arm.pat >= 0 && core::Core::patterns()[arm.pat].is_wildcard {
+            is_wild = true;
+            arm_cond = prev_neg;
+        } else if core::len(arm.variants) > 0 {
+            for k in 0..core::len(arm.variants) {
+                arm_cond = prop_or(arm_cond, prop_rel(REL_EQ, slin, lin_const(core::at(arm.variants, k))));
+            }
+        } else if arm.pat >= 0 {
+            let items = core::Core::patterns()[arm.pat].items;
+            for k in 0..core::len(items) {
+                let pi = core::Core::patitems()[core::at(items, k)];
+                var vtag = -1;
+                if en_id >= 0 {
+                    match core::Core::nodes()[unwrap_expr(pi.lo)].kind {
+                        Ident vid => { vtag = bv_enum_find_variant(en_id, vid.name); },
+                        _ => {},
+                    }
+                }
+                if vtag >= 0 {
+                    arm_cond = prop_or(arm_cond, prop_rel(REL_EQ, slin, lin_const(vtag)));
+                } else {
+                    let lo = eval_lin(pi.lo);
+                    if pi.hi >= 0 {
+                        let hi = eval_lin(pi.hi);
+                        arm_cond = prop_or(arm_cond, prop_and(prop_rel(REL_GE, slin, lo), prop_rel(REL_LE, slin, hi)));
+                    } else {
+                        arm_cond = prop_or(arm_cond, prop_rel(REL_EQ, slin, lo));
+                    }
+                }
+            }
+        }
+        let hmark = Pr::hyps().len;
+        Pr::hyps().push(arm_cond);
+        var dummy = 0;
+        let _m = run_by_block(arm.body, is_demand_proof, dummy);
+        keep_learned_hyps(hmark);
+        if !is_wild {
+            prev_neg = prop_and(prev_neg, prop_not(arm_cond));
+        }
+    }
+} by {
+    runtime_check();
+}
+
+// Records a machine integer type's range hypothesis for a freshly introduced
+// universally quantified variable `vname : ty`.
+fn push_quant_type_range(vname: i64, ty: i64) / { Pr, core::Core } {
+    if ty < 0 {
+        return;
+    }
+    match core::Core::types()[ty].kind {
+        PrimInt p => {
+            if p.v != core::IntStorage.Varint {
+                let lo, hi = core::int_range(p.v);
+                let vl = lin_atom(intern_atom(ATOM_VAR, vname, -1, -1));
+                if p.v != core::IntStorage.U64 {
+                    Pr::hyps().push(prop_rel(REL_GE, vl, lin_const(lo)));
+                    Pr::hyps().push(prop_rel(REL_LE, vl, lin_const(hi)));
+                }
+            }
+        },
+        _ => {},
+    }
+} by {
+    runtime_check();
+}
+
+// Proves `goal_nid`, supporting symbolic `forall` introduction, symbolic `exists`
+// witness elimination (`use e;`), `omega_prove`, and certified `bv_decide`.
+fn prove_goal_node(goal_nid0: i64, wit_cursor: i64&) -> bool / { Pr, core::Core } {
+    let goal_nid = unwrap_expr(goal_nid0);
+    if goal_nid < 0 {
+        return false;
+    }
+    if is_quantifier(goal_nid) {
+        var qname = 0;
+        var args = core::empty();
+        match core::Core::nodes()[goal_nid].kind {
+            Call c => {
+                args = c.args;
+                match core::Core::nodes()[c.callee].kind {
+                    Ident id => { qname = id.name; },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+        let n = core::len(args);
+        if n >= 2 {
+            let body = core::at(args, n - 1);
+            let is_all = qname == core::intern("forall");
+            let vmark = Pr::vars().len;
+            let fmark = Pr::fields().len;
+            let hmark = Pr::hyps().len;
+            let bvs_mark = Pr::bv_stmts().len;
+            var ok = true;
+            for i in 0..(n - 1) {
+                match core::Core::nodes()[core::at(args, i)].kind {
+                    VarDecl vd => {
+                        for j in 0..core::len(vd.names) {
+                            let bname = core::at(vd.names, j);
+                            if is_all {
+                                let fresh_a = intern_atom(ATOM_VAR, bname, -1, -1);
+                                declare_env_var(bname, lin_atom(fresh_a));
+                                push_quant_type_range(bname, vd.ty);
+                                Pr::bv_stmts().push(core::at(args, i));
+                            } else {
+                                if wit_cursor >= Pr::witnesses().len {
+                                    ok = false;
+                                    break;
+                                }
+                                let wexpr = Pr::witnesses()[wit_cursor];
+                                wit_cursor += 1;
+                                let wlin = eval_lin(wexpr);
+                                let wprop = eval_prop(wexpr);
+                                declare_env_var(bname, wlin);
+                                set_env_var_prop(bname, wprop);
+                                let st_id = eval_struct_expr(wexpr, bname);
+                                if st_id >= 0 {
+                                    set_env_var_struct(bname, st_id);
+                                }
+                                // Create a synthetic VarDecl node for `bv_decide` if needed.
+                                let synth = core::new_node(core::NodeKind.VarDecl {
+                                    is_var: false, is_const: false, is_global: false, is_pub: false,
+                                    by_ref: false, results: false, names: core::one(bname), ns: 0,
+                                    ty: vd.ty, inits: core::one(wexpr), doc: 0,
+                                }, core::Core::nodes()[wexpr].line);
+                                Pr::bv_stmts().push(synth);
+                            }
+                        }
+                    },
+                    _ => { ok = false; },
+                }
+                if !ok {
+                    break;
+                }
+            }
+            let res = ok && prove_goal_node(body, wit_cursor);
+            Pr::trim_bv_stmts(bvs_mark);
+            Pr::trim_hyps(hmark);
+            Pr::trim_fields(fmark);
+            Pr::trim_vars(vmark);
+            return res;
+        }
+    }
+    let goal_pid = eval_prop(goal_nid);
+    if omega_prove(Pr::hyps()[..], goal_pid) {
+        return true;
+    }
+    // Split goals whose top-level comparison/expr branches on an `if` condition.
+    match core::Core::nodes()[goal_nid].kind {
+        Binary b => {
+            if b.op == core::TType.AndAnd {
+                var w1 = wit_cursor;
+                if prove_goal_node(b.lhs, w1) && prove_goal_node(b.rhs, w1) {
+                    wit_cursor = w1;
+                    return true;
+                }
+            }
+            if b.op == core::TType.Eq || b.op == core::TType.Neq || b.op == core::TType.Lt
+                || b.op == core::TType.LtEq || b.op == core::TType.Gt || b.op == core::TType.GtEq {
+                let l0 = unwrap_expr(b.lhs);
+                match core::Core::nodes()[l0].kind {
+                    IfExpr ie => {
+                        if ie.else_b >= 0 {
+                            let ln = core::Core::nodes()[goal_nid].line;
+                            let g1 = core::new_node(core::NodeKind.Binary { op: b.op, lhs: ie.then_b, rhs: b.rhs }, ln);
+                            let g2 = core::new_node(core::NodeKind.Binary { op: b.op, lhs: ie.else_b, rhs: b.rhs }, ln);
+                            let cp = eval_prop(ie.cond);
+                            let hm = Pr::hyps().len;
+                            let bhm = Pr::bv_hyps().len;
+                            Pr::hyps().push(cp);
+                            Pr::bv_hyps().push(ie.cond);
+                            var w1 = wit_cursor;
+                            let ok1 = prove_goal_node(g1, w1);
+                            Pr::trim_hyps(hm);
+                            Pr::trim_bv_hyps(bhm);
+                            if ok1 {
+                                Pr::hyps().push(prop_not(cp));
+                                Pr::bv_hyps().push(-ie.cond - 1);
+                                var w2 = wit_cursor;
+                                let ok2 = prove_goal_node(g2, w2);
+                                Pr::trim_hyps(hm);
+                                Pr::trim_bv_hyps(bhm);
+                                if ok2 { return true; }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        IfExpr ie => {
+            if ie.else_b >= 0 {
+                let cp = eval_prop(ie.cond);
+                let hm = Pr::hyps().len;
+                let bhm = Pr::bv_hyps().len;
+                Pr::hyps().push(cp);
+                Pr::bv_hyps().push(ie.cond);
+                var w1 = wit_cursor;
+                let ok1 = prove_goal_node(ie.then_b, w1);
+                Pr::trim_hyps(hm);
+                Pr::trim_bv_hyps(bhm);
+                if ok1 {
+                    Pr::hyps().push(prop_not(cp));
+                    Pr::bv_hyps().push(-ie.cond - 1);
+                    var w2 = wit_cursor;
+                    let ok2 = prove_goal_node(ie.else_b, w2);
+                    Pr::trim_hyps(hm);
+                    Pr::trim_bv_hyps(bhm);
+                    if ok2 { return true; }
+                }
+            }
+        },
+        _ => {},
+    }
+    if Pr::st().use_bv {
+        return bv_prove_goal(goal_nid, Pr::bv_hyps()[..], Pr::bv_stmts()[..]);
+    }
+    return false;
+} by {
+    runtime_check();
+}

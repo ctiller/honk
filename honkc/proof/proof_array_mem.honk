@@ -1,0 +1,285 @@
+// Symbolic array/memory read-over-write theory and struct field equality for
+// `honkc/proof`. Tracks per-array version chains (`Pr::arr_writes()`) and emits
+// exact McCarthy read-over-write axioms `a[i := v][j] == (j == i ? v : a[j])`
+// into `Pr::hyps()` so `omega` proves register-file, spill-slot, and memory
+// preservation invariants automatically.
+namespace pr;
+
+import core.core;
+import demand.core;
+import core.list;
+import .proof_state;
+import .proof_env;
+import .proof_omega;
+import .proof_norm;
+import .proof_terms;
+
+// Returns the latest symbolic version of array symbol `arr_sym` (0 if unwritten).
+fn arr_cur_ver(arr_sym: i64) -> i64 / { Pr } {
+    var i = Pr::arr_writes().len - 1;
+    while i >= 0 {
+        if Pr::arr_writes()[i].arr == arr_sym {
+            return Pr::arr_writes()[i].new_ver;
+        }
+        i -= 1;
+    }
+    return 0;
+} by {
+    runtime_check();
+}
+
+// Finds or allocates an `ATOM_ARR_READ` atom for `arr_sym@ver[idx_lin]`.
+fn find_arr_read_atom(arr_sym: i64, ver: i64, idx_lin: i64) -> i64 / { Pr, core::Core } {
+    var i = first_atom_of(ATOM_ARR_READ);
+    while i >= 0 {
+        let a = Pr::atoms()[i];
+        if a.name == arr_sym && a.base == ver && lin_eq(a.arg2, idx_lin) {
+            return i;
+        }
+        i = next_atom_of(i);
+    }
+    Pr::atoms().push(SymAtom { kind: ATOM_ARR_READ, name: arr_sym, base: ver, arg2: idx_lin });
+    return Pr::atoms().len - 1;
+} by {
+    runtime_check();
+}
+
+// Records a symbolic element write `arr[idx_lin] = val_lin`, bumping `arr`'s version.
+fn arr_record_write(arr_sym: i64, idx_lin: i64, val_lin: i64) / { Pr, core::Core } {
+    if arr_sym == 0 || idx_lin < 0 || !Pr::lins()[idx_lin].known {
+        return;
+    }
+    let prev = arr_cur_ver(arr_sym);
+    let nv = Pr::st().arr_ver_next;
+    Pr::st().arr_ver_next = nv + 1;
+    let vl = if val_lin >= 0 && Pr::lins()[val_lin].known {
+        val_lin
+    } else {
+        lin_atom(intern_atom(ATOM_VAR, make_tmp_var("__arrw", nv, 0), -1, -1))
+    };
+    Pr::arr_writes().push(ArrWrite {
+        arr: arr_sym,
+        prev_ver: prev,
+        new_ver: nv,
+        idx_lin: idx_lin,
+        val_lin: vl,
+    });
+    // Also immediately assert the read-at-written-index identity `arr_new[idx] == vl`.
+    let ra = lin_atom(find_arr_read_atom(arr_sym, nv, idx_lin));
+    Pr::hyps().push(prop_rel(REL_EQ, ra, vl));
+} by {
+    runtime_check();
+}
+
+fn arr_prop_has_ne(pid: i64, a_lin: i64, b_lin: i64, depth: i64) -> bool / { Pr, core::Core } {
+    if pid < 0 || depth > 32 {
+        return false;
+    }
+    let p = Pr::props()[pid];
+    if p.kind == PROP_AND {
+        return arr_prop_has_ne(p.lhs, a_lin, b_lin, depth + 1)
+            || arr_prop_has_ne(p.rhs, a_lin, b_lin, depth + 1);
+    }
+    if p.kind == PROP_REL && (p.op == REL_NE || p.op == REL_LT || p.op == REL_GT) {
+        if (lin_eq(p.lhs, a_lin) && lin_eq(p.rhs, b_lin))
+            || (lin_eq(p.lhs, b_lin) && lin_eq(p.rhs, a_lin)) {
+            return true;
+        }
+    }
+    return false;
+} by {
+    runtime_check();
+}
+
+fn arr_hyps_know_ne(a_lin: i64, b_lin: i64) -> bool / { Pr, core::Core } {
+    for h in Pr::hyps() {
+        if arr_prop_has_ne(h, a_lin, b_lin, 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Evaluates a symbolic array read `arr_sym[idx_lin]` at its current version.
+// Walks past provably non-aliasing writes (`idx != w.idx`) and short-circuits
+// on provably matching writes (`idx == w.idx`) without allocating extra atoms
+// or hypotheses; emits disjunctive read-over-write axioms only when aliasing
+// is symbolically unknown.
+fn arr_read_lin(arr_sym: i64, idx_lin: i64) -> i64 / { Pr, core::Core } {
+    if arr_sym == 0 || idx_lin < 0 || !Pr::lins()[idx_lin].known {
+        return lin_unknown();
+    }
+    var ver = arr_cur_ver(arr_sym);
+    var steps = 0;
+    while ver > 0 && steps < 16 {
+        var found = -1;
+        var i = Pr::arr_writes().len - 1;
+        while i >= 0 {
+            let w = Pr::arr_writes()[i];
+            if w.arr == arr_sym && w.new_ver == ver {
+                found = i;
+                break;
+            }
+            i -= 1;
+        }
+        if found < 0 {
+            break;
+        }
+        let w = Pr::arr_writes()[found];
+        let eq_idx = prop_rel(REL_EQ, idx_lin, w.idx_lin);
+        if lin_eq(idx_lin, w.idx_lin) || omega_prove(Pr::hyps()[..], eq_idx) {
+            return w.val_lin;
+        }
+        let ne_idx = prop_rel(REL_NE, idx_lin, w.idx_lin);
+        if arr_hyps_know_ne(idx_lin, w.idx_lin) || omega_prove(Pr::hyps()[..], ne_idx) {
+            ver = w.prev_ver;
+            steps += 1;
+            continue;
+        }
+        break;
+    }
+    let top_lin = lin_atom(find_arr_read_atom(arr_sym, ver, idx_lin));
+    var bver = ver;
+    var bsteps = 0;
+    while bver > 0 && bsteps < 6 {
+        var found = -1;
+        var i = Pr::arr_writes().len - 1;
+        while i >= 0 {
+            let w = Pr::arr_writes()[i];
+            if w.arr == arr_sym && w.new_ver == bver {
+                found = i;
+                break;
+            }
+            i -= 1;
+        }
+        if found < 0 {
+            break;
+        }
+        let w = Pr::arr_writes()[found];
+        let a_new = lin_atom(find_arr_read_atom(arr_sym, w.new_ver, idx_lin));
+        let a_prev = lin_atom(find_arr_read_atom(arr_sym, w.prev_ver, idx_lin));
+        let eq_idx = prop_rel(REL_EQ, idx_lin, w.idx_lin);
+        let ne_idx = prop_rel(REL_NE, idx_lin, w.idx_lin);
+        let hit = prop_and(eq_idx, prop_rel(REL_EQ, a_new, w.val_lin));
+        let miss = prop_and(ne_idx, prop_rel(REL_EQ, a_new, a_prev));
+        Pr::hyps().push(prop_or(hit, miss));
+        bver = w.prev_ver;
+        bsteps += 1;
+    }
+    return top_lin;
+} by {
+    runtime_check();
+}
+
+// Extracts an array base symbol for `obj` (handles `arr` and `s.arr` as a combined sym).
+fn arr_base_sym(obj0: i64) -> i64 / { Pr, core::Core } {
+    let obj = unwrap_expr(obj0);
+    if obj < 0 {
+        return 0;
+    }
+    match core::Core::nodes()[obj].kind {
+        Ident id => {
+            return id.name;
+        },
+        Dot d => {
+            let inner = arr_base_sym(d.obj);
+            if inner != 0 {
+                return core::intern(f"{core::text(inner)}.{core::text(d.name)}");
+            }
+        },
+        _ => {},
+    }
+    return 0;
+} by {
+    runtime_check();
+}
+
+// Expands struct equality `lhs == rhs` (or `!=`) into conjunction (or negation)
+// of per-field equalities when both sides resolve to the same struct type.
+fn struct_eq_prop(op: i64, lhs0: i64, rhs0: i64) -> i64 / { Pr, core::Core } {
+    if op != REL_EQ && op != REL_NE {
+        return -1;
+    }
+    let lhs = unwrap_expr(lhs0);
+    let rhs = unwrap_expr(rhs0);
+    if lhs < 0 || rhs < 0 {
+        return -1;
+    }
+    let lv = make_tmp_var("__seq_l", lhs, rhs);
+    let rv = make_tmp_var("__seq_r", lhs, rhs);
+    let fmark = Pr::fields().len;
+    let ls = eval_struct_expr(lhs, lv);
+    let rs = eval_struct_expr(rhs, rv);
+    if ls < 0 || ls != rs {
+        Pr::trim_fields(fmark);
+        return -1;
+    }
+    let st = core::Core::structs()[ls];
+    var conj = prop_bool(true);
+    var any = false;
+    for k in 0..core::len(st.fields) {
+        let fd = core::Core::fields()[core::at(st.fields, k)];
+        if fd.is_pad {
+            continue;
+        }
+        let ll = get_field_lin(lv, fd.name);
+        let rl = get_field_lin(rv, fd.name);
+        if ll >= 0 && rl >= 0 && Pr::lins()[ll].known && Pr::lins()[rl].known {
+            conj = prop_and(conj, prop_rel(REL_EQ, ll, rl));
+            any = true;
+        } else {
+            let lp = get_field_prop(lv, fd.name);
+            let rp = get_field_prop(rv, fd.name);
+            if lp >= 0 && rp >= 0 {
+                let iff = prop_or(prop_and(lp, rp), prop_and(prop_not(lp), prop_not(rp)));
+                conj = prop_and(conj, iff);
+                any = true;
+            } else {
+                Pr::trim_fields(fmark);
+                return -1;
+            }
+        }
+    }
+    Pr::trim_fields(fmark);
+    if !any {
+        return prop_bool(op == REL_EQ);
+    }
+    return if op == REL_EQ {
+        conj
+    } else {
+        prop_not(conj)
+    };
+} by {
+    runtime_check();
+}
+
+// Equality/disequality relation with struct field-wise fallback.
+fn eq_or_struct_rel(op: i64, left: i64, right: i64, lhs_node: i64, rhs_node: i64) -> i64 / { Pr, core::Core } {
+    if left < 0 || right < 0 || !Pr::lins()[left].known || !Pr::lins()[right].known {
+        let sp = struct_eq_prop(op, lhs_node, rhs_node);
+        if sp >= 0 {
+            return sp;
+        }
+    }
+    return prop_rel(op, left, right);
+} by {
+    runtime_check();
+}
+
+// Symbolic array-write hook called from `proof_exec.honk` on `Assign`.
+fn exec_assign_arr_hook(lhs: i64, op: core::TType, rhs_lin: i64) / { Pr, core::Core } {
+    if op != core::TType.Assign {
+        return;
+    }
+    match core::Core::nodes()[lhs].kind {
+        Index ix => {
+            let base = arr_base_sym(ix.obj);
+            if base != 0 {
+                arr_record_write(base, eval_lin(ix.idx), rhs_lin);
+            }
+        },
+        _ => {},
+    }
+} by {
+    runtime_check();
+}
