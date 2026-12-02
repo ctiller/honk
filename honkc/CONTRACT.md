@@ -157,4 +157,21 @@ e. bce and the prover each know things the other does not (the prover has
 f. Does a `prover` closing with no written `by` ever count?
 g. `extra` facts under `runtime_check()`: may they remove the check the
    author asked to keep, at any level?
-h. Where does a fact's tier come from once derivations are exact?
+h. Where does a fact's tier come from once derivations are exact? Today one
+   fuzz-evidenced demand anywhere lowers every function's tier, though bce
+   reads no demand: honkc compiling itself makes 39,746 facts, all `fuzz`,
+   so `-O1` (the default) uses none of them (§6).
+
+## 6. Measurements (x64, 2026-12-02)
+
+* Every check treated as proven: 0 to 18% fewer instructions executed over
+  the bench ports (`calc`, `graph_csr` 17 to 18%; `graph` 13%; `records_var`,
+  `sexp` 9%; the rest 7% or less), and no faster on the clock overall.
+* honkc built at `-O2` (every closed check gone) checks honkc in the same
+  time as built at `-O1` (none gone): 110.8 s against 110.3 s.
+* An `assert` assumed instead of checked, with no fact lowered: 17.4% more
+  instructions (bench `lru`, §2).
+
+So a closed check's own instructions are the small part. What a proof is
+worth to the backend is what it lets be/opt conclude, and a proof that
+reaches be/opt as nothing is worth less than the check it replaced.
