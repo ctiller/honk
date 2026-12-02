@@ -218,7 +218,7 @@ h. Where does a fact's tier come from once derivations are exact? Today one
   17 contract checks; 8.8% fewer instructions (4.1% before J16). The
   port's ceiling is 17 to 18%.
 * One `ensures 0 <= result && result < k` on the bench ports' `xs_mod`
-  (its check closed by J16, so free): `graph`, `graph_csr` 5% fewer
+  (`bench/honk/rng.honk`; its check closed by J16, so free at `-O1`): `graph`, `graph_csr` 5% fewer
   instructions; `respond`, `sum` 3.2%; `records_fixed` 2.9%; `respond_stream`,
   `records_var`, `lru` about 2%; `calc` 0.3% more. A build does not inline
   before bce (`check` does, under `--trust=unverified`), so without it bce
