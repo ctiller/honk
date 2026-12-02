@@ -203,39 +203,16 @@ pub fn warning_lines(ast: &Ast) -> Vec<String> {
 }
 
 /// A warning for each written `sorry` in the root package's files (tools
-/// §7.2, §7.5), at the `sorry` with its reason, in source order. Erasure
-/// leaves `by` blocks in the node arena, and a copy shares its original's
-/// position.
+/// §7.2, §7.5), at the `sorry` with its reason, in source order.
 pub fn sorry_warnings(ast: &Ast) -> Vec<String> {
-    use crate::ast::NodeKind;
-    let root = ast.file_pkg.first().copied();
-    let mut found = std::collections::BTreeMap::new();
-    for n in &ast.nodes {
-        let NodeKind::Call { callee, args, .. } = &n.kind else {
-            continue;
-        };
-        if !matches!(&ast.nodes[*callee].kind, NodeKind::Ident { name, ns } if name == "sorry" && ns.is_empty())
-        {
-            continue;
-        }
-        let f = n.line.file_idx;
-        if ast.prelude_file == Some(f) || ast.file_pkg.get(f).copied() != root || ast.stdlib_file(f)
-        {
-            continue;
-        }
-        let reason = match args.first().map(|&a| &ast.nodes[a].kind) {
-            Some(NodeKind::StrLit { val, .. }) => String::from_utf8_lossy(val).into_owned(),
-            _ => String::new(),
-        };
-        found.entry((f, n.line.line, n.line.col)).or_insert(reason);
-    }
-    found
-        .into_iter()
-        .map(|((file_idx, line, col), reason)| {
+    ast.surface
+        .sorry_warnings
+        .iter()
+        .map(|(l, reason)| {
             let d = Diagnostic {
-                file_idx,
-                line,
-                col,
+                file_idx: l.file_idx,
+                line: l.line,
+                col: l.col,
                 message: format!("sorry: {reason}"),
                 warning: true,
                 ..Default::default()

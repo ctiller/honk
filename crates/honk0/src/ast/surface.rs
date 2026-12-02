@@ -171,6 +171,10 @@ pub struct Surface {
     pub type_lifetime: HashMap<super::TypeId, String>,
     /// Pairs `(fn_id, 'a, 'b)` where `'a >= 'b` holds on `fn_id` (§9.7).
     pub fn_lifetime_outlives: HashSet<(super::FnId, String, String)>,
+    /// Raw `(file_idx, line, col)` locations of genuine `sorry` evidence calls in `by` blocks.
+    pub sorry_locs: HashSet<(usize, usize, usize)>,
+    /// Written `sorry` evidence calls in `by` blocks, with their position and reason (§7.2).
+    pub sorry_warnings: Vec<(crate::diag::Line, String)>,
 }
 
 impl Surface {

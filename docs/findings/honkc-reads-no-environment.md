@@ -1,7 +1,7 @@
 # honkc reads no environment variable; the spec still names two
 
 Craig (2026-11-29): honkc is banned from reading environment variables.
-honkc now reads none (`honkc/gate/noenv.py` at 0).
+honkc now reads none.
 
 The spec still lists environment inputs:
 

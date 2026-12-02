@@ -60,12 +60,14 @@ def split_front(s):
     return ("", s) if i < 0 else (s[:i + 5], s[i + 5:])
 
 
-def scan(s):
-    """A mask of s: True where a byte is code (not comment, string or char)."""
+def scan_info(s):
+    """(code, closed): True where a byte is code, and whether comments/strings close."""
     code = [True] * len(s)
+    closed = True
     i, n = 0, len(s)
 
     def string(i, f):   # from the opening quote; returns the index after
+        nonlocal closed
         code[i] = False
         j = i + 1
         while j < n and s[j] != '"':
@@ -80,9 +82,12 @@ def scan(s):
             j += 1
         if j < n:
             code[j] = False
+        else:
+            closed = False
         return j + 1
 
     def hole(j):   # inside an f-string's `{`; returns the index after its `}`
+        nonlocal closed
         d = 1
         while j < n:
             c = s[j]
@@ -101,6 +106,7 @@ def scan(s):
                 if d == 0:
                     return j + 1
             j += 1
+        closed = False
         return j
 
     while i < n:
@@ -117,9 +123,15 @@ def scan(s):
                     d, j = d - 1, j + 2
                 else:
                     j += 1
+            if d:
+                closed = False
         elif s.startswith('"""', i):
-            j = s.find('"""', i + 3)
-            j = n if j < 0 else j + 3
+            k = s.find('"""', i + 3)
+            if k < 0:
+                closed = False
+                j = n
+            else:
+                j = k + 3
         elif c == '"':
             f = i > 0 and s[i - 1] == "f" and not (i > 1 and (s[i - 2].isalnum() or s[i - 2] == "_"))
             i = string(i, f)
@@ -136,7 +148,12 @@ def scan(s):
         for x in range(i, min(j, n)):
             code[x] = False
         i = j
-    return code
+    return code, closed
+
+
+def scan(s):
+    """A mask of s: True where a byte is code (not comment, string or char)."""
+    return scan_info(s)[0]
 
 
 def lines_with_depth(s, code):
@@ -189,10 +206,23 @@ def t_reorder(src):
     return front + pre + "".join(out)
 
 
+def finished_top(src):
+    """Whether src ends at top level outside an unfinished comment, string or declaration."""
+    if not src.endswith("\n"):
+        return False
+    _, body = split_front(src)
+    if module_attr(body):
+        return False
+    code, closed = scan_info(body)
+    if not closed or lines_with_depth(body, code)[-1][1] != 0:
+        return False
+    last = next((body[i] for i in range(len(body) - 1, -1, -1) if code[i] and not body[i].isspace()), "")
+    return last in ("", ";", "}")
+
+
 def appender(decl):
-    def t(src):   # (a file ending mid-line may end in an open literal)
-        front, body = split_front(src)
-        return None if module_attr(body) or not src.endswith("\n") else src + decl
+    def t(src):
+        return src + decl if finished_top(src) else None
     return t
 
 
@@ -299,15 +329,15 @@ def idents(s, code):
 
 
 def t_shadow(src):
-    front, body = split_front(src)
-    if module_attr(body):
+    if not finished_top(src):
         return None
+    _, body = split_front(src)
     names = []
     for w, t in chunks(body)[1]:
         m = re.match(r"(?:pub\s+)?(?:spec\s+|export\s+(?:\"[^\"]*\"\s+)?)?(?:fn|let|atomic|struct|enum|type|tracked\s+struct|root\s+struct|program)\s+([A-Za-z_][A-Za-z0-9_]*)\b(?!::)", t)
         if m and m.group(1) not in names and m.group(1) not in CONTEXTUAL:
             names.append(m.group(1))
-    if not names or not src.endswith("\n"):
+    if not names:
         return None
     ps = ", ".join(f"{n}: i64" for n in names)
     body2 = "".join(f"    {{ let {n} = 1; }}\n    {{ fn {n}() -> i64 {{ 0 }} }}\n" for n in names)
@@ -597,6 +627,9 @@ def main(argv):
     cases = [c for c in cases if not re.search(r'(?m)^expect:\s*"(helper|tool)"', c.read_text(errors="replace"))]
     tmp = Path(tempfile.mkdtemp())
     try:
+        known, bad = load_known()
+        with ThreadPoolExecutor(jobs) as ex:
+            base = dict(zip(cases, ex.map(lambda c: verdict(honki, c, R), cases)))
         work = []   # (transform, case, transformed path)
         copied = set()
         for t in only:
@@ -605,25 +638,31 @@ def main(argv):
                 if e.name != "tests":
                     (tmp / t / e.name).symlink_to(e)
             for c in cases:
+                in_repo = c.is_relative_to(R)
+                key = (t, c.relative_to(R).as_posix() if in_repo else str(c))
+                if t in ("append", "cycle", "shadow") and key not in known and base[c][0] != "0" and "'end of file'" in base[c][1]:
+                    continue
                 new = TRANSFORMS[t](c.read_text(errors="replace"))
                 if new is None:
                     continue
-                d = tmp / t / c.relative_to(R).parent
+                rel_parent = c.relative_to(R).parent if in_repo else Path("_ext")
+                d = tmp / t / rel_parent
                 if d not in copied:   # its helpers, for relative imports
                     copied.add(d)
-                    shutil.copytree(c.parent, d, dirs_exist_ok=True)
+                    if in_repo:
+                        shutil.copytree(c.parent, d, dirs_exist_ok=True)
+                    else:
+                        d.mkdir(parents=True, exist_ok=True)
                 f = d / c.name
                 f.write_text(new)
                 work.append((t, c, f))
         with ThreadPoolExecutor(jobs) as ex:
-            base = dict(zip(cases, ex.map(lambda c: verdict(honki, c, R), cases)))
             got = list(ex.map(lambda w: judge(honki, w[0], w[1], w[2], tmp / w[0], base), work))
-        known, bad = load_known()
         diffs, listed, gone = 0, 0, 0
         counts = {t: 0 for t in only}
         for (t, c, f), v in zip(work, got):
             counts[t] += 1
-            key = (t, c.relative_to(R).as_posix())
+            key = (t, c.relative_to(R).as_posix() if c.is_relative_to(R) else str(c))
             if same(MODE[t], base[c], v):
                 if key in known:
                     gone += 1

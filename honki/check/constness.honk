@@ -18,6 +18,7 @@ import .formats;
 import .decls;
 import .expr;
 import .places;
+import .roslot;
 import .nonneg;
 import .relref;
 import .rebind;
@@ -310,12 +311,13 @@ fn note_write(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: i64) {
     let root = spec_root(g, a, e);
     // (through a let bound to a call's reference result: read-only if the
     // callee may return a read-only one, known once every body is checked)
-    let kr = if root >= 0 && g.nres[root] == R_LOCAL { scope_of(g, root) } else { -1 };
-    if kr >= 0 && g.scopes[kr].rcall >= 0 { g.rcw.push(g.scopes[kr].rcall); g.rcw.push(e); g.rcw.push(if kind == CW_ASSIGN && root != e { CW_PATH } else { kind }); }
+    let wk = if kind == CW_ASSIGN && root != e { CW_PATH } else { kind };
     // (a slice variable assigned whole takes another view: no write through
     // the one it held)
     if root == e && !g.nref[e] && g.nty[e] >= 0 && g.types[g.nty[e]].k == TK.Slice { return; }
-    let wk = if kind == CW_ASSIGN && root != e { CW_PATH } else { kind };
+    var rcalls: i64[>..] = [];
+    each_ro_call(g, a, e, 0, rcalls);
+    for c in rcalls { g.rcw.push(c); g.rcw.push(e); g.rcw.push(wk); g.rcw.push(-1); }
     let cf = call_origin(g, a, e, 0);
     let p = place_param(g, a, src, e);
     if p <= CP_PEND { g.cwp.push(CP_PEND - p); g.cwp.push(e); g.cwp.push(wk); return; }
@@ -348,6 +350,9 @@ fn note_store(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, slot: i64, dest
             }
             return;
         },
+        Match m => { for i in 0..m.arms.n { note_store(g, a, src, bare_tail(a, a.arms[hast::at(a, m.arms, i)].body), slot, dest); } return; },
+        With w => { note_store(g, a, src, w.body, slot, dest); return; },
+        ProofBy pb => { note_store(g, a, src, pb.expr, slot, dest); return; },
         Block b => { if b.tail >= 0 { note_store(g, a, src, b.tail, slot, dest); } return; },
         _ => {},
     }
@@ -357,6 +362,12 @@ fn note_store(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, slot: i64, dest
     let ue = match a.nodes[e].e { Unary u => { if u.op == htok::Kind.BitAnd { u.expr } else { e } }, _ => { e } };
     let st = g.types[slot];
     let sslot = if st.b == 4 && !is_direct_param(g, a, ue, 0, src) { mk(g, st.k, st.a, 0) } else { slot };
+    if st.b != 1 {
+        let dn = if dk >= 0 && g.scopes[dk].rcall >= 0 && st.b != 4 { dest } else { -1 };
+        var scalls: i64[>..] = [];
+        each_ro_call(g, a, e, 0, scalls);
+        for c in scalls { if !(st.b == 4 && receiver_right(g, a, c) == 4) { g.rcw.push(c); g.rcw.push(c); g.rcw.push(CW_STORE - 2 * sslot); g.rcw.push(dn); } }
+    }
     note_view(g, e, p, CW_STORE - 2 * sslot - (if is_amp(a, e) { 1 } else { 0 }));
 }
 
@@ -423,7 +434,9 @@ fn note_constness(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, recv: i64, 
         }
         // (a call's reference result, read-only if its callee, maybe not
         // checked yet, returns one: judged once every body is, §11.1)
-        if is_call(a, x) { g.crod.push(x); g.crod.push(f); g.crod.push(i); }
+        var acalls: i64[>..] = [];
+        each_ro_call(g, a, arg, 0, acalls);
+        for c in acalls { g.crod.push(c); g.crod.push(f); g.crod.push(if !sl && receiver_right(g, a, c) == 4 { -1 - i } else { i }); }
         let pk = g.types[g.pinfo[fi.first + i].ty].k;
         if (pk == TK.Ref || (pk == TK.Opt && (g.nty[x] < 0 || g.types[settle(g, g.nty[x])].k != TK.Opt))) && is_place(g, a, x) { if fi.ext < 0 && !holds_wref(g, fi.ret, 0, g.types[g.pinfo[fi.first + i].ty].a) { note_wref_call(g, a, src, x, a.nodes[x].pos, f, i); } else { note_wref(g, a, src, x, a.nodes[x].pos); } }
         note_cf(g, a, src, f, i, x);
@@ -432,7 +445,11 @@ fn note_constness(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, recv: i64, 
     // makes the instance read-only too.
     for i in n..fi.n {
         let d = param_default(a, fi, i);
-        if d >= 0 && specializes(g, g.pinfo[fi.first + i].ty) && ro_given(g, a, g.pinfo[fi.first + i].ty, d) { g.cro.push(f); g.cro.push(i); }
+        if d < 0 || !specializes(g, g.pinfo[fi.first + i].ty) { continue; }
+        if ro_given(g, a, g.pinfo[fi.first + i].ty, d) { g.cro.push(f); g.cro.push(i); continue; }
+        var dcalls: i64[>..] = [];
+        each_ro_call(g, a, d, 0, dcalls);
+        for c in dcalls { g.crod.push(c); g.crod.push(f); g.crod.push(i); }
     }
 }
 
@@ -575,16 +592,19 @@ fn judge_constness(g: Prog&, a: hast::Ast&, src: const u8[:]) {
         for i in 0..g.cfp.len / 3 {
             if g.cfp[3 * i + 2] != -1 { continue; }
             let caller = g.cfp[3 * i];
-            let callee = g.cfp[3 * i + 1];
-            var ro = false;
-            for f in g.ro_ret { if f == callee { ro = true; } }
-            if !ro { continue; }
+            let c = g.cfp[3 * i + 1];
+            if !(returns_read_only(g, a, c) || ro_instance(g, a, c, 0)) { continue; }
             var have = false;
             for f in g.ro_ret { if f == caller { have = true; } }
             if !have { g.ro_ret.push(caller); more = true; }
         }
+        for i in 0..g.ro_uses.len / 2 {
+            let u = g.ro_uses[2 * i];
+            let sl = g.nty[u] >= 0 && g.types[settle(g, g.nty[u])].k == TK.Slice;
+            if !g.nro[u] && init_now_ro(g, a, g.ro_uses[2 * i + 1], sl) { g.nro[u] = true; more = true; }
+        }
     }
-    for i in 0..g.crod.len / 3 { if returns_read_only(g, a, g.crod[3 * i]) { g.cro.push(g.crod[3 * i + 1]); g.cro.push(g.crod[3 * i + 2]); } }
+    for i in 0..g.crod.len / 3 { let c = g.crod[3 * i]; if returns_read_only(g, a, c) || ro_instance(g, a, c, 0) { g.cro.push(g.crod[3 * i + 1]); g.cro.push(g.crod[3 * i + 2]); } }
     // Records through nested functions checked after their callers, and
     // writes through calls whose callee returns a read-only reference (§9.5).
     for i in 0..g.cwp.len / 3 {
@@ -616,14 +636,26 @@ fn judge_constness(g: Prog&, a: hast::Ast&, src: const u8[:]) {
     judge_nonneg(g, a, src);
     if failed(g) { return; }
     // (writes through a let bound to a result read-only after all, §9.5)
-    for i in 0..g.rcw.len / 3 {
-        if !returns_read_only(g, a, g.rcw[3 * i]) { continue; }
-        let kind = g.rcw[3 * i + 2];
-        let pos = a.nodes[g.rcw[3 * i + 1]].pos;
-        if kind == CW_ASSIGN { error(g, pos, "cannot assign through this path; cannot write through this reference: non-writable provenance (§9.5)"); }
+    for i in 0..g.rcw.len / 4 {
+        let c = g.rcw[4 * i];
+        let dn = g.rcw[4 * i + 3];
+        if (dn >= 0 && dn < g.nro.len && g.nro[dn]) || !(returns_read_only(g, a, c) || ro_instance(g, a, c, 0)) { continue; }
+        let kind = g.rcw[4 * i + 2];
+        let pos = a.nodes[g.rcw[4 * i + 1]].pos;
+        if kind <= CW_STORE {
+            let slot = (CW_STORE - kind) / 2;
+            let st = g.types[slot];
+            var m: u8[>..] = [];
+            m.append(if st.k == TK.Slice { "storing a read-only slice of type " } else { "storing a read-only reference of type " });
+            type_name(g, a, src, mk(g, if st.k == TK.Opt { TK.Ref } else { st.k }, st.a, 0), m);
+            m.append(" (read-only in this instantiation) in a slot of type ");
+            type_name(g, a, src, slot, m);
+            error(g, pos, m);
+        }
+        else if kind == CW_ASSIGN { error(g, pos, "cannot assign through this path; cannot write through this reference: non-writable provenance (§9.5)"); }
         else if kind == CW_PATH { error(g, pos, "cannot assign through this path (const, or a read-only instantiation, §9.5)"); }
         else if kind == CW_MODIFY { error(g, pos, "cannot modify through this path (const, or a read-only instantiation, §9.5)"); }
-        else { var m: u8[>..] = []; format(m, f"cannot .{name_text(a, src, kind)} through a non-writable value (let, const, or a read-only instantiation, §9.5)"); error(g, pos, m); }
+        else { let mtok = if kind >= CW_GROW { kind - CW_GROW } else { kind }; var m: u8[>..] = []; format(m, f"cannot .{name_text(a, src, mtok)} through a non-writable value (let, const, or a read-only instantiation, §9.5)"); error(g, pos, m); }
         return;
     }
     for i in 0..g.cro.len / 2 {

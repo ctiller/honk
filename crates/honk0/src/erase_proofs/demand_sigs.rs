@@ -14,7 +14,14 @@ pub(super) fn same_params(ast: &Ast, d: FnId, t: FnId) -> bool {
     if a.params.len() != b.params.len() {
         return false;
     }
-    if !a.generics.is_empty() || !b.generics.is_empty() {
+    let a_braced = a.generics.iter().filter(|g| g.braced).count();
+    let b_braced = b.generics.iter().filter(|g| g.braced).count();
+    let a_tygens = a.generics.len() - a_braced;
+    let b_tygens = b.generics.len() - b_braced;
+    if a_braced != b_braced || a_tygens != b_tygens {
+        return false;
+    }
+    if a_tygens > 0 {
         return true;
     }
     a.params

@@ -322,12 +322,14 @@ fn enforce_acceptance_test_frontmatter_links() {
             let fm_end_line = frontmatter.lines().count() + 2;
             let mut line_num: Option<usize> = None;
             let mut col_num: Option<usize> = None;
+            let mut is_parse = false;
             for line in frontmatter.lines() {
                 if let Some(v) = line.strip_prefix("line: ") {
                     line_num = v.trim().parse().ok();
                 } else if let Some(v) = line.strip_prefix("column: ") {
                     col_num = v.trim().parse().ok();
                 } else if let Some(v) = line.strip_prefix("phase: ") {
+                    is_parse = v.trim() == "\"parse\"";
                     assert!(
                         matches!(v.trim(), "\"parse\"" | "\"typecheck\"" | "\"proof\""),
                         "{} has invalid phase `{v}`",
@@ -337,19 +339,23 @@ fn enforce_acceptance_test_frontmatter_links() {
             }
             let ln = line_num.unwrap_or(0);
             let col = col_num.unwrap_or(0);
+            let eof_ok =
+                is_parse && content.ends_with('\n') && ln == all_lines.len() + 1 && col == 1;
             assert!(
-                ln > fm_end_line && ln <= all_lines.len(),
+                ln > fm_end_line && (ln <= all_lines.len() || eof_ok),
                 "{} line {ln} out of bounds (frontmatter ends at {fm_end_line}, total {})",
                 rel.display(),
                 all_lines.len()
             );
-            let target = all_lines[ln - 1];
-            assert!(
-                !target.trim().is_empty() && col >= 1 && col <= target.len() + 1,
-                "{} line {ln} column {col} invalid for target line of len {}",
-                rel.display(),
-                target.len()
-            );
+            if !eof_ok {
+                let target = all_lines[ln - 1];
+                assert!(
+                    !target.trim().is_empty() && col >= 1 && col <= target.len() + 1,
+                    "{} line {ln} column {col} invalid for target line of len {}",
+                    rel.display(),
+                    target.len()
+                );
+            }
         }
         let mut spec_count = 0;
         for line in frontmatter.lines() {

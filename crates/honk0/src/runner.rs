@@ -209,6 +209,8 @@ pub fn check_files(
             crate::global_eval::eval_global_initializers(path, &src, &mut ast);
             lap.mark("global_eval");
         }
+    } else {
+        crate::erase_proofs::collect_sorries(&mut ast);
     }
     Ok((fm, ast))
 }

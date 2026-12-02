@@ -1,0 +1,695 @@
+// Collecting written `sorry` evidence statements of `by` blocks before proof
+// erasure detaches them (tools §7.2, proofs §4.1, language §7.6, §11.1).
+namespace erase;
+import core.core;
+import core.list;
+import core.sym;
+import core.core_ast;
+import core.core_ast_names;
+import core.core_ast_surface;
+import core.core_ast_vec;
+import .clone;
+import .clone_walk;
+import .erase_demands;
+import proof.proof_state;
+
+fn is_prog_file(f: i64) -> bool {
+    return f >= 0 && f != core::Core::sc().prelude_file && !core::stdlib_file(f);
+} by {
+    runtime_check();
+}
+
+fn prog_decl(ns: i64, name: i64) -> bool {
+    let bi = core::name_binding(ns, name);
+    if bi < 0 {
+        return false;
+    }
+    let nb = core::Core::name_bindings()[bi];
+    if is_prog_file(nb.kind_file) {
+        return true;
+    }
+    if nb.struct_id >= 0 && is_prog_file(core::Core::structs()[nb.struct_id].line.file_idx) {
+        return true;
+    }
+    if nb.enum_id >= 0 && is_prog_file(core::Core::enums()[nb.enum_id].line.file_idx) {
+        return true;
+    }
+    if nb.alias_id >= 0 && is_prog_file(core::Core::aliases()[nb.alias_id].line.file_idx) {
+        return true;
+    }
+    if nb.effect_id >= 0 && is_prog_file(core::Core::effects()[nb.effect_id].line.file_idx) {
+        return true;
+    }
+    if nb.handler_id >= 0 && is_prog_file(core::Core::handlers()[nb.handler_id].line.file_idx) {
+        return true;
+    }
+    if nb.global_id >= 0 && is_prog_file(core::Core::nodes()[nb.global_id].line.file_idx) {
+        return true;
+    }
+    for i in 0..core::len(nb.functions) {
+        let fid = core::at(nb.functions, i);
+        if is_prog_file(core::Core::functions()[fid].line.file_idx) {
+            return true;
+        }
+    }
+    return false;
+} by {
+    runtime_check();
+}
+
+// Column of a `sorry` evidence call (at `sorry`, past a leading `::` or `std::`).
+fn sorry_col(nid: i64) -> i64 {
+    let n = core::Core::nodes()[nid];
+    var col = n.line.col;
+    match n.kind {
+        Call c => {
+            let cn = core::Core::nodes()[c.callee];
+            if cn.line.line == n.line.line {
+                match cn.kind {
+                    Ident id => {
+                        let t = core::text(id.name);
+                        if t == "::sorry" {
+                            col += 2;
+                        } else if t == "std::sorry" {
+                            col += 5;
+                        } else if t == "::std::sorry" {
+                            col += 7;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    return col;
+} by {
+    runtime_check();
+}
+
+fn is_sorry_stmt(st: i64, cur_ns: i64, hs: bool, hstd: bool) -> bool {
+    let s_sorry = core::intern("sorry");
+    let s_gsorry = core::intern("::sorry");
+    let s_std = core::intern("std");
+    let s_std_sorry = core::intern("std::sorry");
+    let s_gstd_sorry = core::intern("::std::sorry");
+    let n = core::Core::nodes()[st];
+    match n.kind {
+        Call c => {
+            match core::Core::nodes()[c.callee].kind {
+                Ident id => {
+                    if id.name == s_gsorry {
+                        return !prog_decl(0, s_sorry);
+                    }
+                    if id.name == s_sorry {
+                        return !hs && !prog_decl(cur_ns, s_sorry) && !prog_decl(0, s_sorry);
+                    }
+                    if id.name == s_std_sorry {
+                        return !hstd && !prog_decl(cur_ns, s_std) && !prog_decl(0, s_std) && !prog_decl(s_std, s_sorry);
+                    }
+                    if id.name == s_gstd_sorry {
+                        return !prog_decl(s_std, s_sorry);
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return false;
+} by {
+    runtime_check();
+}
+
+fn add_generics_flags(gs: core::List, hs: bool&, hstd: bool&) {
+    let s_sorry = core::intern("sorry");
+    let s_std = core::intern("std");
+    for i in 0..core::len(gs) {
+        let nm = core::Core::generics()[core::at(gs, i)].name;
+        if nm == s_sorry {
+            hs = true;
+        }
+        if nm == s_std {
+            hstd = true;
+        }
+    }
+} by {
+    runtime_check();
+}
+
+fn walk_sorry_type(tid: i64, ns: i64, hs: bool, hstd: bool, vis: bool[>..]&) {
+    if tid < 0 || tid >= core::Core::types().len {
+        return;
+    }
+    match core::Core::types()[tid].kind {
+        Refined r => {
+            walk_sorry_type(r.base, ns, hs, hstd, vis);
+            walk_sorry_node(r.pred, ns, hs, hstd, vis);
+        },
+        Array a => {
+            walk_sorry_type(a.sub, ns, hs, hstd, vis);
+            if a.size_expr >= 0 {
+                walk_sorry_node(a.size_expr, ns, hs, hstd, vis);
+            }
+        },
+        Slice s => {
+            walk_sorry_type(s.sub, ns, hs, hstd, vis);
+        },
+        Ref r => {
+            walk_sorry_type(r.sub, ns, hs, hstd, vis);
+        },
+        Unresolved u => {
+            for i in 0..core::len(u.args) {
+                walk_sorry_type(core::at(u.args, i), ns, hs, hstd, vis);
+            }
+        },
+        Generic g => {
+            for i in 0..core::len(g.args) {
+                walk_sorry_type(core::at(g.args, i), ns, hs, hstd, vis);
+            }
+        },
+        Struct s => {
+            for i in 0..core::len(s.args) {
+                walk_sorry_type(core::at(s.args, i), ns, hs, hstd, vis);
+            }
+        },
+        Enum e => {
+            for i in 0..core::len(e.args) {
+                walk_sorry_type(core::at(e.args, i), ns, hs, hstd, vis);
+            }
+        },
+        _ => {},
+    }
+} by {
+    runtime_check();
+}
+
+fn add_params_flags(ps: core::List, ns: i64, hs: bool&, hstd: bool&, vis: bool[>..]&) {
+    let s_sorry = core::intern("sorry");
+    let s_std = core::intern("std");
+    for i in 0..core::len(ps) {
+        let p = core::Core::params()[core::at(ps, i)];
+        if p.ty >= 0 {
+            walk_sorry_type(p.ty, ns, hs, hstd, vis);
+        }
+        if p.default_val >= 0 {
+            walk_sorry_node(p.default_val, ns, hs, hstd, vis);
+        }
+    }
+    for i in 0..core::len(ps) {
+        let nm = core::Core::params()[core::at(ps, i)].name;
+        if nm == s_sorry {
+            hs = true;
+        }
+        if nm == s_std {
+            hstd = true;
+        }
+    }
+} by {
+    runtime_check();
+}
+
+fn block_decl_sym(nid: i64) -> i64 {
+    match core::Core::nodes()[nid].kind {
+        FnDecl d => {
+            return core::Core::functions()[d.v].name;
+        },
+        StructDecl d => {
+            return core::Core::structs()[d.v].name;
+        },
+        EnumDecl d => {
+            return core::Core::enums()[d.v].name;
+        },
+        AliasDecl d => {
+            return core::Core::aliases()[d.v].name;
+        },
+        _ => {},
+    }
+    return -1;
+} by {
+    runtime_check();
+}
+
+fn note_sorry_by_stmt(st: i64, ns: i64, hs: bool, hstd: bool, vis: bool[>..]&) {
+    if st < 0 {
+        return;
+    }
+    let s_sorry = core::intern("sorry");
+    let s_std = core::intern("std");
+    match core::Core::nodes()[st].kind {
+        Block _ => {
+            note_sorry_by(st, ns, hs, hstd, vis);
+            return;
+        },
+        IfExpr ie => {
+            walk_sorry_node(ie.cond, ns, hs, hstd, vis);
+            note_sorry_by_stmt(ie.then_b, ns, hs, hstd, vis);
+            if ie.else_b >= 0 {
+                note_sorry_by_stmt(ie.else_b, ns, hs, hstd, vis);
+            }
+            return;
+        },
+        MatchExpr m => {
+            walk_sorry_node(m.scrutinee, ns, hs, hstd, vis);
+            for i in 0..core::len(m.arms) {
+                let arm = core::Core::arms()[core::at(m.arms, i)];
+                let pb = if arm.pat >= 0 {
+                    core::Core::patterns()[arm.pat].binder
+                } else {
+                    0
+                };
+                note_sorry_by_stmt(arm.body, ns, hs || pb == s_sorry, hstd || pb == s_std, vis);
+            }
+            return;
+        },
+        _ => {},
+    }
+    if is_sorry_stmt(st, ns, hs, hstd) {
+        pr::pr_ensure_node(st);
+        pr::Pr::node_info()[st].is_sorry = true;
+    }
+    walk_sorry_node(st, ns, hs, hstd, vis);
+} by {
+    runtime_check();
+}
+
+fn note_sorry_by(b: i64, ns: i64, hs0: bool, hstd0: bool, vis: bool[>..]&) {
+    if b < 0 {
+        return;
+    }
+    let s_sorry = core::intern("sorry");
+    let s_std = core::intern("std");
+    var hs = hs0;
+    var hstd = hstd0;
+    match core::Core::nodes()[b].kind {
+        Block bl => {
+            var v_sorry = false;
+            var v_std = false;
+            for i in 0..core::len(bl.stmts) {
+                let s = core::at(bl.stmts, i);
+                match core::Core::nodes()[s].kind {
+                    VarDecl v => {
+                        if core::contains(v.names, s_sorry) {
+                            v_sorry = true;
+                        }
+                        if core::contains(v.names, s_std) {
+                            v_std = true;
+                        }
+                    },
+                    _ => {
+                        let dnm = block_decl_sym(s);
+                        if dnm == s_sorry && !v_sorry {
+                            hs = true;
+                        }
+                        if dnm == s_std && !v_std {
+                            hstd = true;
+                        }
+                    },
+                }
+            }
+            for i in 0..core::len(bl.stmts) {
+                let s = core::at(bl.stmts, i);
+                match core::Core::nodes()[s].kind {
+                    VarDecl v => {
+                        if v.ty >= 0 {
+                            walk_sorry_type(v.ty, ns, hs, hstd, vis);
+                        }
+                        for j in 0..core::len(v.inits) {
+                            walk_sorry_node(core::at(v.inits, j), ns, hs, hstd, vis);
+                        }
+                        if core::contains(v.names, s_sorry) {
+                            hs = true;
+                        }
+                        if core::contains(v.names, s_std) {
+                            hstd = true;
+                        }
+                    },
+                    _ => {
+                        let dnm = block_decl_sym(s);
+                        if dnm == s_sorry {
+                            hs = true;
+                        }
+                        if dnm == s_std {
+                            hstd = true;
+                        }
+                        note_sorry_by_stmt(s, ns, hs, hstd, vis);
+                    },
+                }
+            }
+            if bl.tail >= 0 {
+                note_sorry_by_stmt(bl.tail, ns, hs, hstd, vis);
+            }
+            return;
+        },
+        _ => {},
+    }
+    note_sorry_by_stmt(b, ns, hs, hstd, vis);
+} by {
+    runtime_check();
+}
+
+fn walk_sorry_fn(fid: i64, hs0: bool, hstd0: bool, vis: bool[>..]&) {
+    if fid < 0 || fid >= vis.len || vis[fid] {
+        return;
+    }
+    vis[fid] = true;
+    let sf = core::Core::functions()[fid];
+    var hs = hs0;
+    var hstd = hstd0;
+    add_generics_flags(sf.generics, hs, hstd);
+    if sf.is_by_only {
+        let s_sorry = core::intern("sorry");
+        let s_std = core::intern("std");
+        for tid in 0..core::Core::functions().len {
+            let tf = core::Core::functions()[tid];
+            if tid != fid && !tf.is_by_only && !tf.is_nested && tf.ns == sf.ns && tf.name == sf.name && tf.is_proof == sf.is_proof && tf.is_spec == sf.is_spec
+                && ((core::len(sf.params) == 0 && core::len(sf.generics) == 0 && !sf.has_rets) || same_params(fid, tid)) {
+                add_generics_flags(tf.generics, hs, hstd);
+                for i in 0..core::len(tf.params) {
+                    let nm = core::Core::params()[core::at(tf.params, i)].name;
+                    if nm == s_sorry {
+                        hs = true;
+                    }
+                    if nm == s_std {
+                        hstd = true;
+                    }
+                }
+            }
+        }
+    }
+    add_params_flags(sf.params, sf.ns, hs, hstd, vis);
+    for i in 0..core::len(sf.rets) {
+        walk_sorry_type(core::at(sf.rets, i), sf.ns, hs, hstd, vis);
+    }
+    for i in 0..core::len(sf.contracts) {
+        walk_sorry_node(core::Core::contracts()[core::at(sf.contracts, i)].expr, sf.ns, hs, hstd, vis);
+    }
+    if sf.body >= 0 {
+        walk_sorry_node(sf.body, sf.ns, hs, hstd, vis);
+    }
+    if sf.by_block >= 0 {
+        note_sorry_by(sf.by_block, sf.ns, hs, hstd, vis);
+    }
+} by {
+    runtime_check();
+}
+
+fn walk_sorry_node(nid: i64, ns: i64, hs0: bool, hstd0: bool, vis: bool[>..]&) {
+    if nid < 0 {
+        return;
+    }
+    let s_sorry = core::intern("sorry");
+    let s_std = core::intern("std");
+    var hs = hs0;
+    var hstd = hstd0;
+    match core::Core::nodes()[nid].kind {
+        FnDecl d => {
+            walk_sorry_fn(d.v, hs, hstd, vis);
+            return;
+        },
+        Block bl => {
+            var v_sorry = false;
+            var v_std = false;
+            for i in 0..core::len(bl.stmts) {
+                let s = core::at(bl.stmts, i);
+                match core::Core::nodes()[s].kind {
+                    VarDecl v => {
+                        if core::contains(v.names, s_sorry) {
+                            v_sorry = true;
+                        }
+                        if core::contains(v.names, s_std) {
+                            v_std = true;
+                        }
+                    },
+                    _ => {
+                        let dnm = block_decl_sym(s);
+                        if dnm == s_sorry && !v_sorry {
+                            hs = true;
+                        }
+                        if dnm == s_std && !v_std {
+                            hstd = true;
+                        }
+                    },
+                }
+            }
+            for i in 0..core::len(bl.stmts) {
+                let s = core::at(bl.stmts, i);
+                match core::Core::nodes()[s].kind {
+                    VarDecl v => {
+                        if v.ty >= 0 {
+                            walk_sorry_type(v.ty, ns, hs, hstd, vis);
+                        }
+                        for j in 0..core::len(v.inits) {
+                            walk_sorry_node(core::at(v.inits, j), ns, hs, hstd, vis);
+                        }
+                        if core::contains(v.names, s_sorry) {
+                            hs = true;
+                        }
+                        if core::contains(v.names, s_std) {
+                            hstd = true;
+                        }
+                    },
+                    _ => {
+                        let dnm = block_decl_sym(s);
+                        if dnm == s_sorry {
+                            hs = true;
+                        }
+                        if dnm == s_std {
+                            hstd = true;
+                        }
+                        walk_sorry_node(s, ns, hs, hstd, vis);
+                    },
+                }
+            }
+            if bl.tail >= 0 {
+                walk_sorry_node(bl.tail, ns, hs, hstd, vis);
+            }
+            return;
+        },
+        ForLoop fl => {
+            if fl.var_type >= 0 {
+                walk_sorry_type(fl.var_type, ns, hs, hstd, vis);
+            }
+            if fl.idx_type >= 0 {
+                walk_sorry_type(fl.idx_type, ns, hs, hstd, vis);
+            }
+            walk_sorry_node(fl.iter, ns, hs, hstd, vis);
+            walk_sorry_node(fl.body, ns, hs || fl.var_ == s_sorry || fl.idx_var == s_sorry, hstd || fl.var_ == s_std || fl.idx_var == s_std, vis);
+            return;
+        },
+        ConstFor c => {
+            let cf = core::Core::constfors()[c.v];
+            for i in 0..core::len(cf.constants) {
+                walk_sorry_node(core::at(cf.constants, i), ns, hs, hstd, vis);
+            }
+            for i in 0..core::len(cf.types) {
+                walk_sorry_type(core::at(cf.types, i), ns, hs, hstd, vis);
+            }
+            let bhs = hs || core::contains(cf.names, s_sorry);
+            let bhstd = hstd || core::contains(cf.names, s_std);
+            for i in 0..core::len(cf.inits) {
+                walk_sorry_node(core::Core::inits()[core::at(cf.inits, i)].val, ns, bhs, bhstd, vis);
+            }
+            for i in 0..core::len(cf.arms) {
+                let arm = core::Core::arms()[core::at(cf.arms, i)];
+                let pb = if arm.pat >= 0 {
+                    core::Core::patterns()[arm.pat].binder
+                } else {
+                    0
+                };
+                walk_sorry_node(arm.body, ns, bhs || pb == s_sorry, bhstd || pb == s_std, vis);
+            }
+            if cf.body >= 0 {
+                walk_sorry_node(cf.body, ns, bhs, bhstd, vis);
+            }
+            return;
+        },
+        MatchExpr m => {
+            walk_sorry_node(m.scrutinee, ns, hs, hstd, vis);
+            for i in 0..core::len(m.arms) {
+                let arm = core::Core::arms()[core::at(m.arms, i)];
+                let pb = if arm.pat >= 0 {
+                    core::Core::patterns()[arm.pat].binder
+                } else {
+                    0
+                };
+                walk_sorry_node(arm.body, ns, hs || pb == s_sorry, hstd || pb == s_std, vis);
+            }
+            return;
+        },
+        FunVal fv => {
+            var fhs = hs;
+            var fhstd = hstd;
+            add_params_flags(fv.params, ns, fhs, fhstd, vis);
+            walk_sorry_node(fv.body, ns, fhs, fhstd, vis);
+            return;
+        },
+        WithExpr w => {
+            for i in 0..core::len(w.handler_args) {
+                walk_sorry_node(core::at(w.handler_args, i), ns, hs, hstd, vis);
+            }
+            for i in 0..core::len(w.inline_members) {
+                let hm = core::Core::hmembers()[core::at(w.inline_members, i)];
+                var mhs = hs;
+                var mhstd = hstd;
+                add_params_flags(hm.params, ns, mhs, mhstd, vis);
+                walk_sorry_node(hm.body, ns, mhs, mhstd, vis);
+            }
+            let inst = core::surface_with_instance(nid);
+            walk_sorry_node(w.body, ns, hs || inst == s_sorry, hstd || inst == s_std, vis);
+            return;
+        },
+        AsCast ac => {
+            walk_sorry_node(ac.expr, ns, hs, hstd, vis);
+            walk_sorry_type(ac.ty, ns, hs, hstd, vis);
+            return;
+        },
+        AssertStmt a => {
+            walk_sorry_node(a.expr, ns, hs, hstd, vis);
+            note_sorry_by(a.by_block, ns, hs, hstd, vis);
+            return;
+        },
+        ProofBy p => {
+            walk_sorry_node(p.expr, ns, hs, hstd, vis);
+            note_sorry_by(p.by_block, ns, hs, hstd, vis);
+            return;
+        },
+        CalcStmt c => {
+            for i in 0..core::len(c.v) {
+                let st = core::Core::calcsteps()[core::at(c.v, i)];
+                if st.lhs >= 0 {
+                    walk_sorry_node(st.lhs, ns, hs, hstd, vis);
+                }
+                walk_sorry_node(st.rhs, ns, hs, hstd, vis);
+                note_sorry_by(st.by_block, ns, hs, hstd, vis);
+            }
+            return;
+        },
+        _ => {},
+    }
+    clone::children(nid) {
+        ch => walk_sorry_node(ch, ns, hs, hstd, vis)
+    };
+} by {
+    runtime_check();
+}
+
+fn collect_sorries() {
+    var vis: bool[>..] = [];
+    for i in 0..core::Core::functions().len {
+        vis.push(false);
+    }
+    for i in 0..core::topdecls_len() {
+        let nid = core::topdecls_at(i);
+        match core::Core::nodes()[nid].kind {
+            VarDecl v => {
+                if v.is_global {
+                    if v.ty >= 0 {
+                        walk_sorry_type(v.ty, v.ns, false, false, vis);
+                    }
+                    for j in 0..core::len(v.inits) {
+                        walk_sorry_node(core::at(v.inits, j), v.ns, false, false, vis);
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    for s in 0..core::Core::structs().len {
+        let st = core::Core::structs()[s];
+        var hs = false;
+        var hstd = false;
+        add_generics_flags(st.generics, hs, hstd);
+        for i in 0..core::len(st.fields) {
+            let f = core::Core::fields()[core::at(st.fields, i)];
+            if f.ty >= 0 {
+                walk_sorry_type(f.ty, st.ns, hs, hstd, vis);
+            }
+            if f.default_val >= 0 {
+                walk_sorry_node(f.default_val, st.ns, hs, hstd, vis);
+            }
+        }
+        for i in 0..core::len(st.invariants) {
+            walk_sorry_node(core::at(st.invariants, i), st.ns, hs, hstd, vis);
+        }
+    }
+    for e in 0..core::Core::enums().len {
+        let en = core::Core::enums()[e];
+        var hs = false;
+        var hstd = false;
+        add_generics_flags(en.generics, hs, hstd);
+        for i in 0..core::len(en.variants) {
+            let v = core::Core::variants()[core::at(en.variants, i)];
+            for j in 0..core::len(v.fields) {
+                let f = core::Core::fields()[core::at(v.fields, j)];
+                if f.ty >= 0 {
+                    walk_sorry_type(f.ty, en.ns, hs, hstd, vis);
+                }
+                if f.default_val >= 0 {
+                    walk_sorry_node(f.default_val, en.ns, hs, hstd, vis);
+                }
+            }
+        }
+        for i in 0..core::len(en.invariants) {
+            walk_sorry_node(core::at(en.invariants, i), en.ns, hs, hstd, vis);
+        }
+    }
+    for a in 0..core::Core::aliases().len {
+        let al = core::Core::aliases()[a];
+        var hs = false;
+        var hstd = false;
+        add_generics_flags(al.generics, hs, hstd);
+        walk_sorry_type(al.ty, al.ns, hs, hstd, vis);
+    }
+    for ef in 0..core::Core::effects().len {
+        let ed = core::Core::effects()[ef];
+        var hs = false;
+        var hstd = false;
+        add_generics_flags(ed.generics, hs, hstd);
+        for i in 0..core::len(ed.members) {
+            let m = core::Core::members()[core::at(ed.members, i)];
+            var mhs = hs;
+            var mhstd = hstd;
+            add_generics_flags(m.generics, mhs, mhstd);
+            add_params_flags(m.params, ed.ns, mhs, mhstd, vis);
+            for j in 0..core::len(m.contracts) {
+                walk_sorry_node(core::Core::contracts()[core::at(m.contracts, j)].expr, ed.ns, mhs, mhstd, vis);
+            }
+            if m.default >= 0 {
+                walk_sorry_node(m.default, ed.ns, mhs, mhstd, vis);
+            }
+        }
+    }
+    for h in 0..core::Core::handlers().len {
+        let hd = core::Core::handlers()[h];
+        var hs = false;
+        var hstd = false;
+        add_generics_flags(hd.generics, hs, hstd);
+        add_params_flags(hd.params, hd.ns, hs, hstd, vis);
+        for i in 0..core::len(hd.members) {
+            let hm = core::Core::hmembers()[core::at(hd.members, i)];
+            var mhs = hs;
+            var mhstd = hstd;
+            add_params_flags(hm.params, hd.ns, mhs, mhstd, vis);
+            walk_sorry_node(hm.body, hd.ns, mhs, mhstd, vis);
+        }
+    }
+    for fid in 0..core::Core::functions().len {
+        if !core::Core::functions()[fid].is_nested {
+            walk_sorry_fn(fid, false, false, vis);
+        }
+    }
+    for fid in 0..core::Core::functions().len {
+        walk_sorry_fn(fid, false, false, vis);
+    }
+    let mark = core::Core::scratch().len;
+    for s in 0..pr::Pr::node_info().len {
+        if pr::Pr::node_info()[s].is_sorry {
+            let l = core::Core::nodes()[s].line;
+            core::Core::scratch().push((l.file_idx * 1000000 + l.line) * 10000 + l.col);
+        }
+    }
+    pr::Pr::st().sorry_locs = core::close(mark);
+} by {
+    runtime_check();
+}

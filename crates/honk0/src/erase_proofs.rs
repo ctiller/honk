@@ -5,6 +5,9 @@ use crate::clone::children;
 use crate::diag::Diagnostic;
 
 mod demand_sigs;
+mod sorries;
+
+pub use sorries::collect_sorries;
 
 fn is_expr_ident_name(ast: &Ast, nid: NodeId, vname: &str) -> bool {
     let mut cur = nid;
@@ -108,10 +111,15 @@ fn connect_demands_and_by_blocks(ast: &mut Ast) {
         for t in 0..fn_len {
             if t != f
                 && !ast.functions[t].is_by_only
+                && !ast.functions[t].is_nested
                 && ast.functions[t].ns == ns
                 && ast.functions[t].name == name
                 && ast.functions[t].is_proof == is_proof
                 && ast.functions[t].is_spec == is_spec
+                && ((ast.functions[f].params.is_empty()
+                    && ast.functions[f].generics.is_empty()
+                    && !ast.functions[f].has_rets)
+                    || demand_sigs::same_params(ast, f, t))
             {
                 found = true;
                 if ast.functions[t].by_block.is_none() {
@@ -347,6 +355,7 @@ fn check_tracked_linear_obligations(ast: &mut Ast) {
 /// honk0 always runs as `--admit` (tools §7.6): every proof is assumed,
 /// so none is checked here.
 pub fn erase_proofs(ast: &mut Ast) {
+    collect_sorries(ast);
     connect_demands_and_by_blocks(ast);
     check_tracked_linear_obligations(ast);
     crate::spec_types::check_ghost_types(ast);

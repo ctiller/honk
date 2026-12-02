@@ -18,20 +18,35 @@ fn evidence(ast: &Ast, id: NodeId, shadowed: &[String]) -> Option<&'static str> 
     let NodeKind::Call { callee, .. } = &ast.nodes[id].kind else {
         return None;
     };
-    let NodeKind::Ident { name, ns } = &ast.nodes[*callee].kind else {
+    let NodeKind::Ident { name, .. } = &ast.nodes[*callee].kind else {
         return None;
     };
-    if !ns.is_empty() {
-        return None;
+    if matches!(
+        name.as_str(),
+        "sorry" | "::sorry" | "std::sorry" | "::std::sorry"
+    ) {
+        let l = ast.nodes[id].line;
+        return ast
+            .surface
+            .sorry_locs
+            .contains(&(l.file_idx, l.line, l.col))
+            .then_some("sorry");
     }
-    let bare = match name.strip_prefix("::") {
-        Some(rest) => rest,
-        None if shadowed.iter().any(|s| s == name) => return None,
-        None => name,
+    let bare = if let Some(rest) = name.strip_prefix("::std::") {
+        rest
+    } else if let Some(rest) = name.strip_prefix("::") {
+        rest
+    } else if let Some(rest) = name.strip_prefix("std::") {
+        if shadowed.iter().any(|s| s == "std") {
+            return None;
+        }
+        rest
+    } else if shadowed.iter().any(|s| s == name) {
+        return None;
+    } else {
+        name.as_str()
     };
-    ["sorry", "fuzz", "runtime_check"]
-        .into_iter()
-        .find(|e| bare == *e)
+    ["fuzz", "runtime_check"].into_iter().find(|e| bare == *e)
 }
 
 struct Scan<'s> {
@@ -88,12 +103,29 @@ impl Scan<'_> {
         if self.proven {
             return;
         }
-        let NodeKind::Block { stmts, tail, .. } = &ast.nodes[b].kind else {
-            return;
-        };
-        for &st in stmts.iter().chain(tail.iter()) {
-            if evidence(ast, st, self.shadowed) == Some("sorry") {
-                errors.push((st, format!("verified({p}) forbids sorry")));
+        match &ast.nodes[b].kind {
+            NodeKind::Block { stmts, tail, .. } => {
+                for &st in stmts.iter().chain(tail.iter()) {
+                    self.by_sorry(ast, st, errors);
+                }
+            }
+            NodeKind::IfExpr { then_b, else_b, .. } => {
+                self.by_sorry(ast, *then_b, errors);
+                if let Some(eb) = else_b {
+                    self.by_sorry(ast, *eb, errors);
+                }
+            }
+            NodeKind::MatchExpr { arms, .. } => {
+                for arm in arms {
+                    if let Some(ab) = arm.body {
+                        self.by_sorry(ast, ab, errors);
+                    }
+                }
+            }
+            _ => {
+                if evidence(ast, b, self.shadowed) == Some("sorry") {
+                    errors.push((b, format!("verified({p}) forbids sorry")));
+                }
             }
         }
     }
@@ -155,10 +187,15 @@ pub(crate) fn evidence_line(ast: &Ast, at: NodeId) -> Line {
     let mut line = ast.nodes[at].line;
     if let NodeKind::Call { callee, .. } = &ast.nodes[at].kind
         && let NodeKind::Ident { name, .. } = &ast.nodes[*callee].kind
-        && name.starts_with("::")
         && ast.nodes[*callee].line == line
     {
-        line.col += 2;
+        if name.starts_with("::std::") {
+            line.col += 7;
+        } else if name.starts_with("std::") {
+            line.col += 5;
+        } else if name.starts_with("::") {
+            line.col += 2;
+        }
     }
     line
 }
@@ -215,13 +252,40 @@ fn block_uses(ast: &Ast, id: NodeId, shadowed: &[String], uses: &mut Vec<(Line, 
         _ => Vec::new(),
     };
     for b in by_blocks {
-        if let NodeKind::Block { stmts, tail, .. } = &ast.nodes[b].kind {
+        block_by_sorries(ast, b, shadowed, uses);
+    }
+    children(ast, id, |c| block_uses(ast, c, shadowed, uses));
+}
+
+fn block_by_sorries(
+    ast: &Ast,
+    b: NodeId,
+    shadowed: &[String],
+    uses: &mut Vec<(Line, &'static str)>,
+) {
+    match &ast.nodes[b].kind {
+        NodeKind::Block { stmts, tail, .. } => {
             for &st in stmts.iter().chain(tail.iter()) {
-                if evidence(ast, st, shadowed) == Some("sorry") {
-                    uses.push((evidence_line(ast, st), "sorry"));
+                block_by_sorries(ast, st, shadowed, uses);
+            }
+        }
+        NodeKind::IfExpr { then_b, else_b, .. } => {
+            block_by_sorries(ast, *then_b, shadowed, uses);
+            if let Some(eb) = else_b {
+                block_by_sorries(ast, *eb, shadowed, uses);
+            }
+        }
+        NodeKind::MatchExpr { arms, .. } => {
+            for arm in arms {
+                if let Some(ab) = arm.body {
+                    block_by_sorries(ast, ab, shadowed, uses);
                 }
             }
         }
+        _ => {
+            if evidence(ast, b, shadowed) == Some("sorry") {
+                uses.push((evidence_line(ast, b), "sorry"));
+            }
+        }
     }
-    children(ast, id, |c| block_uses(ast, c, shadowed, uses));
 }
