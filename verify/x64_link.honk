@@ -1,0 +1,265 @@
+// In-memory ELF/Obj linker into machine/x64 (`x64m`) flat memory, plus trap
+// table lookup and SysV AMD64 call runner (verify/ARCHITECTURE.md §2).
+namespace verify;
+
+import honkc from "../honkc";
+import honkc.be.types;
+import honkc.demand.be_ir;
+import honkc.demand.be_obj;
+import honkc.demand.be_x64_isel;
+import honkc.be.ir.ir;
+import honkc.be.obj.obj;
+import honkc.be.x64.emit_obj;
+import x64m from "../machine/x64";
+
+let LINK_TEXT_BASE: u64 = 0x100000;
+let LINK_DATA_BASE: u64 = 0x200000;
+let LINK_GOT_BASE: u64 = 0x300000;
+let LINK_EXT_BASE: u64 = 0x400000;
+let LINK_STACK_BASE: u64 = 0x500000;
+let LINK_STACK_SIZE: u64 = 0x40000;
+let LINK_TLS_BASE: u64 = 0x600000;
+let LINK_TLS_SIZE: u64 = 0x1000;
+let LINK_HALT_RIP: u64 = 0xdeadbeef00000000;
+
+struct LinkedTrap {
+    addr: u64,
+    code: i64,
+}
+
+root struct LinkedImage {
+    text: u8[>..] = [],
+    data: u8[>..] = [],
+    got: u8[>..] = [],
+    tbss_size: u64 = 0,
+    fs_base: u64 = 0x600800,
+    sec_base: u64[>..] = [],
+    sym_addr: u64[>..] = [],
+    func_addr: u64[>..] = [],
+    ext_syms: i64[>..] = [],
+    ext_ir_funcs: i64[>..] = [],
+    traps: LinkedTrap[>..] = [],
+    ext_lo: u64 = 0x400000,
+    ext_hi: u64 = 0x400000,
+}
+
+fn put_le32(buf: u8[>..]&, off: i64, v: u64) {
+    for k in 0..4 {
+        buf[off + k] = ((v >> ((8 * k) as! u64)) & 0xff) as! u8;
+    }
+} by {
+    runtime_check();
+}
+
+fn put_le64(buf: u8[>..]&, off: i64, v: u64) {
+    for k in 0..8 {
+        buf[off + k] = ((v >> ((8 * k) as! u64)) & 0xff) as! u8;
+    }
+} by {
+    runtime_check();
+}
+
+fn collect_sec(o: const obj::Obj&, sec: i64, out: u8[>..]&) {
+    if sec < 0 {
+        return;
+    }
+    for ch in o.chunks {
+        if ch.sec == sec {
+            for k in 0..ch.len {
+                out.push(o.data[ch.start + k]);
+            }
+        }
+    }
+} by {
+    runtime_check();
+}
+
+// Relocates `o` + `m` (from x64::compile_module) into a flat LinkedImage ready for x64m.
+fn link_obj(o: const obj::Obj&, m: const x64::Module&, img: LinkedImage&) {
+    collect_sec(o, m.text, img.text);
+    collect_sec(o, m.data, img.data);
+    img.sec_base.resize(o.secs.len, 0);
+    if m.text >= 0 {
+        img.sec_base[m.text] = LINK_TEXT_BASE;
+    }
+    if m.data >= 0 {
+        img.sec_base[m.data] = LINK_DATA_BASE;
+    }
+    var tbss_sec = -1;
+    for sc in 0..o.secs.len {
+        if (o.secs[sc].sh_flags & obj::SHF_TLS) != 0 {
+            tbss_sec = sc;
+            img.tbss_size = o.secs[sc].size as! u64;
+            let aligned_tbss = (img.tbss_size + 15) & ~15;
+            img.fs_base = LINK_TLS_BASE + aligned_tbss;
+            img.sec_base[sc] = LINK_TLS_BASE;
+        }
+    }
+    // Assign addresses to all symbols; undefined symbols get stub addresses in [ext_lo, ext_hi).
+    var next_ext = LINK_EXT_BASE;
+    img.ext_lo = LINK_EXT_BASE;
+    for s in 0..o.syms.len {
+        let sym = o.syms[s];
+        if sym.sec >= 0 {
+            img.sym_addr.push(img.sec_base[sym.sec] + (sym.value as! u64));
+        } else {
+            img.sym_addr.push(next_ext);
+            img.ext_syms.push(s);
+            var ir_f = -1;
+            for f in 0..m.syms.len {
+                if m.syms[f] == s {
+                    ir_f = f;
+                    break;
+                }
+            }
+            img.ext_ir_funcs.push(ir_f);
+            next_ext += 16;
+        }
+    }
+    img.ext_hi = next_ext;
+    // Record per-IR-function entry addresses.
+    for f in 0..m.syms.len {
+        img.func_addr.push(img.sym_addr[m.syms[f]]);
+    }
+    // Build GOT entries (8 bytes per symbol) and apply relocations in .text and .data.
+    for s in 0..o.syms.len {
+        let off = img.got.len;
+        img.got.resize(off + 8, 0);
+        put_le64(img.got, off, img.sym_addr[s]);
+    }
+    for rel in o.rels {
+        let r = rel.r;
+        let p_base = img.sec_base[rel.sec];
+        let p = p_base + (r.at as! u64);
+        let s_addr = img.sym_addr[r.sym];
+        let a = r.addend as! u64;
+        if rel.sec == m.text {
+            match r.kind {
+                Abs64 => put_le64(img.text, r.at, s_addr + a),
+                Pc32 => put_le32(img.text, r.at, s_addr + a - p),
+                Plt32 => put_le32(img.text, r.at, s_addr + a - p),
+                GotPcRel => {
+                    let g_addr = LINK_GOT_BASE + ((8 * r.sym) as! u64);
+                    put_le32(img.text, r.at, g_addr + a - p);
+                },
+                GotPcRelNoRex => {
+                    let g_addr = LINK_GOT_BASE + ((8 * r.sym) as! u64);
+                    put_le32(img.text, r.at, g_addr + a - p);
+                },
+                TpOff32 => {
+                    put_le32(img.text, r.at, s_addr + a - img.fs_base);
+                },
+                _ => {},
+            }
+        } else if rel.sec == m.data {
+            match r.kind {
+                Abs64 => put_le64(img.data, r.at, s_addr + a),
+                Pc32 => put_le32(img.data, r.at, s_addr + a - p),
+                _ => {},
+            }
+        }
+    }
+    // Map per-function trap offsets into absolute .text addresses.
+    for tr in m.traps {
+        img.traps.push(LinkedTrap { addr: img.func_addr[tr.func] + (tr.at as! u64), code: tr.code });
+    }
+} by {
+    runtime_check();
+}
+
+// Looks up the IR trap code for a ud2 at `rip`, or -1.
+fn find_trap(img: const LinkedImage&, rip: u64) -> i64 {
+    for tr in img.traps {
+        if tr.addr == rip {
+            return tr.code;
+        }
+    }
+    return -1;
+}
+
+// Executes IR function `f` inside x64m using SysV AMD64 integer calling convention.
+fn run_x64m_func(img: const LinkedImage&, f: i64, args: const u64[:], tape: const u64[:], fuel: i64) -> x64::VcResult {
+    var m = x64m::Machine {};
+    m.rip = img.func_addr[f];
+    m.rflags = x64m::RFLAGS_FIXED;
+    m.halt = x64m::Halt.Running;
+    m.fuel = fuel;
+    m.stop_rip = LINK_HALT_RIP;
+    m.extern_lo = img.ext_lo;
+    m.extern_hi = img.ext_hi;
+    if img.text.len > 0 {
+        x64m::map_region(m, LINK_TEXT_BASE, img.text.len as! u64, x64m::PERM_RX, img.text[..], true);
+    }
+    if img.data.len > 0 {
+        x64m::map_region(m, LINK_DATA_BASE, img.data.len as! u64, x64m::PERM_RW, img.data[..], true);
+    }
+    if img.got.len > 0 {
+        x64m::map_region(m, LINK_GOT_BASE, img.got.len as! u64, x64m::PERM_R, img.got[..], true);
+    }
+    let empty: u8[0] = [];
+    x64m::map_region(m, LINK_STACK_BASE, LINK_STACK_SIZE, x64m::PERM_RW, empty[..], true);
+    x64m::map_region(m, LINK_TLS_BASE, LINK_TLS_SIZE, x64m::PERM_RW, empty[..], true);
+    m.fs_base = img.fs_base;
+    let _ = x64m::write_mem(m, img.fs_base, 8, img.fs_base);
+    // SysV AMD64 integer arguments: rdi, rsi, rdx, rcx, r8, r9, then stack [rsp+8], [rsp+16], ...
+    let sysv_regs: i64[6] = [x64m::RDI, x64m::RSI, x64m::RDX, x64m::RCX, x64m::R8, x64m::R9];
+    let nstack = if args.len > 6 {
+        args.len - 6
+    } else {
+        0
+    };
+    // Ensure rsp % 16 == 8 at callee entry (return address sits at [rsp]).
+    let align_pad = if (nstack & 1) == 1 {
+        8
+    } else {
+        0
+    };
+    let top = LINK_STACK_BASE + LINK_STACK_SIZE - ((align_pad + 8 * nstack + 8) as! u64);
+    m.regs[x64m::RSP] = top;
+    let _ = x64m::write_mem(m, top, 8, LINK_HALT_RIP);
+    for k in 0..args.len {
+        if k < 6 {
+            m.regs[sysv_regs[k]] = args[k];
+        } else {
+            let _ = x64m::write_mem(m, top + ((8 * (k - 6 + 1)) as! u64), 8, args[k]);
+        }
+    }
+    for c in tape {
+        m.tape.push(c);
+    }
+    x64m::run_machine(m);
+    if m.halt == x64m::Halt.Ok {
+        var r = x64::VcResult { code: ir::RUN_RETURNED, nvals: 2 };
+        r.vals[0] = m.regs[x64m::RAX];
+        r.vals[1] = m.regs[x64m::RDX];
+        return r;
+    }
+    if m.halt == x64m::Halt.Ud2 {
+        let code = find_trap(img, m.rip);
+        return x64::VcResult { code: code };
+    }
+    if m.halt == x64m::Halt.DivideError {
+        let code = find_trap(img, m.rip);
+        return x64::VcResult { code: if code >= 0 {
+            code
+        } else {
+            ir::TRAP_INT_DIVZ
+        } };
+    }
+    if m.halt == x64m::Halt.OutOfFuel {
+        return x64::VcResult { code: ir::RUN_FUEL };
+    }
+    if m.halt == x64m::Halt.ExternCall {
+        var ef = -1;
+        if m.rip >= img.ext_lo && m.rip < img.ext_hi {
+            let idx = ((m.rip - img.ext_lo) / 16) as! i64;
+            if idx >= 0 && idx < img.ext_ir_funcs.len {
+                ef = img.ext_ir_funcs[idx];
+            }
+        }
+        return x64::VcResult { code: ir::RUN_EXTERN, ext_func: ef };
+    }
+    return x64::VcResult { code: ir::RUN_BAD_CALL };
+} by {
+    runtime_check();
+}

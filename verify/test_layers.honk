@@ -1,0 +1,544 @@
+// 6-way end-to-end differential verification over the unified front-end AST:
+//   L0 (honki) == L1 (elaborated core) == L2 (be/ir/interp)
+//              == L3 (VCode) == L4 (SpillPlain) == L5 (machine/x64 / x64m)
+// Every program is parsed ONCE by honki's parser (`hparse::parse_file`),
+// checked & executed by `honki`, bridged into `honkc/core` (`ast_bridge`),
+// lowered through real `honkc` passes (`resolve -> erase -> le -> tc ->
+// opt(0, false) -> be/lower -> x64::lower_plain -> alloc_spill -> emit_obj`),
+// and run across all six semantic layers — including pure `with` capability
+// handlers lowered by `le` (zero OS syscalls / zero externs in x64m!).
+import os;
+import honki from "../honki";
+import token from "../honki/demand";
+import honki.demand.ast;
+import honki.syntax.parser;
+import honki.check.types;
+import honki.check.fixpoint;
+import honki.run.value;
+import honki.run.state;
+import honki.run.outcome;
+import honkc from "../honkc";
+import honkc.demand.core;
+import honkc.demand.be_ir;
+import honkc.demand.be_obj;
+import honkc.demand.be_x64_isel;
+import honkc.driver.drive;
+import honkc.core.core;
+import honkc.core.core_own;
+import honkc.core.core_ast;
+import honkc.core.core_ast_diag;
+import honkc.front.clone;
+import honkc.front.erase;
+import honkc.le.inst;
+import honkc.le.le_mod;
+import honkc.tc.tc_mod;
+import honkc.opt.opt_mod;
+import honkc.proof.proof_state;
+import honkc.opt.metadata_types;
+import honkc.opt.stride_types;
+import honkc.opt.global_scalar_types;
+import honkc.be.ir.ir;
+import honkc.be.ir.verify;
+import honkc.be.ir.interp;
+import honkc.be.lower.lower;
+import honkc.be.obj.obj;
+import honkc.be.x64.emit_obj;
+import honkc.be.x64.vcode_interp;
+import x64m from "../machine/x64";
+import .ast_bridge;
+import .l1_ops;
+import .l1_interp;
+import .x64_link;
+
+fn extern_to_vout(ir_func: i64) -> verify::VerifyOut / { ir::Ir } {
+    if ir_func < 0 || ir_func >= ir::Ir::funcs().len {
+        return verify::VerifyOut { kind: verify::VOUT_ERR };
+    }
+    let fr = ir::Ir::funcs()[ir_func];
+    let nm = ir::Ir::bytes()[fr.name.first..fr.name.first + fr.name.n];
+    if nm == "gs_ovf" || nm == "gs_ovf_neg" || nm == "gs_divovf" {
+        return verify::VerifyOut { kind: verify::VOUT_CHECK, ck: verify::VCK_OVERFLOW };
+    }
+    if nm == "gs_divfail" {
+        return verify::VerifyOut { kind: verify::VOUT_CHECK, ck: verify::VCK_DIVIDE };
+    }
+    if nm == "gs_asfail_i" || nm == "gs_asfail_u" {
+        return verify::VerifyOut { kind: verify::VOUT_CHECK, ck: verify::VCK_CONVERT };
+    }
+    if nm == "gs_idxfail" {
+        return verify::VerifyOut { kind: verify::VOUT_CHECK, ck: verify::VCK_INDEX };
+    }
+    if nm == "gs_abort" || nm == "gs_abort_msg" {
+        return verify::VerifyOut { kind: verify::VOUT_ABORT };
+    }
+    return verify::VerifyOut { kind: verify::VOUT_ERR };
+} by {
+    runtime_check();
+}
+
+fn vc_to_vout(r: x64::VcResult) -> verify::VerifyOut / { ir::Ir } {
+    if r.code == ir::RUN_RETURNED {
+        return verify::VerifyOut { kind: verify::VOUT_OK, val: r.vals[0] };
+    }
+    if r.code == ir::RUN_EXTERN {
+        return extern_to_vout(r.ext_func);
+    }
+    if r.code == ir::RUN_FUEL {
+        return verify::VerifyOut { kind: verify::VOUT_FUEL };
+    }
+    if r.code == ir::TRAP_INT_OVF {
+        return verify::VerifyOut { kind: verify::VOUT_CHECK, ck: verify::VCK_OVERFLOW };
+    }
+    if r.code == ir::TRAP_INT_DIVZ {
+        return verify::VerifyOut { kind: verify::VOUT_CHECK, ck: verify::VCK_DIVIDE };
+    }
+    return verify::VerifyOut { kind: verify::VOUT_ERR };
+}
+
+fn run_l2_ir(f: i64, fuel: i64) -> verify::VerifyOut / { ir::Ir } {
+    var m = ir::Machine {};
+    ir::setup(m);
+    let init_r = ir::enter(m, f);
+    if init_r != ir::RUN_RETURNED {
+        return verify::VerifyOut { kind: verify::VOUT_ERR };
+    }
+    var rem = fuel;
+    while rem > 0 {
+        rem -= 1;
+        let c = ir::step(excl m);
+        if c == -1 {
+            continue;
+        }
+        if c == ir::RUN_RETURNED {
+            let rv = if m.tmp.len > 0 { m.tmp[0] } else { 0 };
+            return verify::VerifyOut { kind: verify::VOUT_OK, val: rv };
+        }
+        if c == ir::RUN_EXTERN {
+            let fi = m.frames.len - 1;
+            let n = ir::Ir::insts()[m.frames[fi].inst];
+            if n.op == ir::Op.StackCheck {
+                m.frames[fi].inst = n.next;
+                continue;
+            }
+            return extern_to_vout(n.ref);
+        }
+        if c == ir::TRAP_INT_OVF {
+            return verify::VerifyOut { kind: verify::VOUT_CHECK, ck: verify::VCK_OVERFLOW };
+        }
+        if c == ir::TRAP_INT_DIVZ {
+            return verify::VerifyOut { kind: verify::VOUT_CHECK, ck: verify::VCK_DIVIDE };
+        }
+        return verify::VerifyOut { kind: verify::VOUT_ERR };
+    }
+    return verify::VerifyOut { kind: verify::VOUT_FUEL };
+} by {
+    runtime_check();
+}
+
+fn vout_eq(a: verify::VerifyOut, b: verify::VerifyOut) -> bool {
+    if a.kind != b.kind {
+        return false;
+    }
+    if a.kind == verify::VOUT_OK {
+        return a.val == b.val;
+    }
+    if a.kind == verify::VOUT_CHECK {
+        return a.ck == b.ck;
+    }
+    return true;
+}
+
+fn honki_settle_carry(src: const u8[:], carry: i64[>..]&, label: const u8[:]) / { Stdio } {
+    var rounds = 0;
+    while rounds < 4 {
+        var a = hast::Ast {};
+        var g = hchk::Prog {};
+        if hparse::parse_file(a, src, 0) < 0 {
+            Stdio::write_err(f"FAIL {label}: honki parse failed\n");
+            abort("honki parse");
+        }
+        g.lib.push(false);
+        g.fstarts.push(0);
+        g.fnames.append("test.honk");
+        g.fname_end.push(g.fnames.len);
+        g.fdirs.append("");
+        g.fdir_end.push(0);
+        g.finit.push(0);
+        let ck = hchk::check_settled(g, a, src, carry);
+        if ck == hchk::CK_OK {
+            return;
+        }
+        if ck == hchk::CK_AGAIN {
+            rounds += 1;
+        } else {
+            Stdio::write_err(f"FAIL {label}: honki check failed: {g.err}\n");
+            abort("honki check");
+        }
+    }
+} by {
+    runtime_check();
+}
+
+fn check_program(src: const u8[:], label: const u8[:]) / { Stdio, Fs } {
+    // 1. Parse ONCE with honki's parser and typecheck + execute in honki (L0).
+    var carry: i64[>..] = [];
+    honki_settle_carry(src, carry, label);
+    var a = hast::Ast {};
+    var g = hchk::Prog {};
+    if hparse::parse_file(a, src, 0) < 0 {
+        Stdio::write_err(f"FAIL {label}: honki parse failed\n");
+        abort("honki parse");
+    }
+    g.lib.push(false);
+    g.fstarts.push(0);
+    g.fnames.append("test.honk");
+    g.fname_end.push(g.fnames.len);
+    g.fdirs.append("");
+    g.fdir_end.push(0);
+    g.finit.push(0);
+    if hchk::check_settled(g, a, src, carry) != hchk::CK_OK {
+        Stdio::write_err(f"FAIL {label}: honki check failed: {g.err}\n");
+        abort("honki check");
+    }
+    let main_f = honki::find_fn(a, g, src, "main");
+    if main_f < 0 {
+        Stdio::write_err(f"FAIL {label}: honki missing main\n");
+        abort("missing main");
+    }
+    var st = hrun::St {};
+    let empty_u64: u64[0] = [];
+    let empty_str: (const u8[:])[0] = [];
+    let empty_bool: bool[0] = [];
+    let o0, _ = honki::run(a, g, src, st, 500000, honki::HOST_STACK, empty_u64[..], honki::RUN_MAIN, main_f, empty_str[..], empty_u64[..], empty_bool[..]);
+    var l0 = verify::VerifyOut { kind: verify::VOUT_ERR };
+    if o0.k == hrun::OUT_NORMAL || o0.k == hrun::OUT_RETURN {
+        let rt = g.fns[main_f].ret;
+        let rv = if rt >= 0 && hchk::is_int(g, rt) {
+            st.vs[0].b
+        } else {
+            0
+        };
+        l0 = verify::VerifyOut { kind: verify::VOUT_OK, val: rv };
+    } else if o0.k == hrun::OUT_CHECK {
+        l0 = verify::VerifyOut { kind: verify::VOUT_CHECK, ck: o0.code };
+    } else if o0.k == hrun::OUT_ABORT {
+        l0 = verify::VerifyOut { kind: verify::VOUT_ABORT };
+    } else if o0.k == hrun::OUT_FUEL {
+        l0 = verify::VerifyOut { kind: verify::VOUT_FUEL };
+    }
+
+    // 2. Bridge the exact same `hast::Ast` into `honkc/core`, run front-end ->
+    //    L1 -> L2 -> L3 -> L4 -> L5_O0 (SpillPlain) AND L5_O2 (opt(2) + Ra/Ion/isel_fold/frameless/ipra)!
+    var l1 = verify::VerifyOut {};
+    var l2 = verify::VerifyOut {};
+    var l3 = verify::VerifyOut {};
+    var l4 = verify::VerifyOut {};
+    var l5 = verify::VerifyOut {};
+    var l5_opt = verify::VerifyOut {};
+    var known: bool[>..] = [];
+    var again = true;
+    while again {
+        again = false;
+        with core::Own(core::State {}) {
+            with clone::Own(clone::State {}) {
+                with inst::Own(inst::State {}) {
+                    with pr::Own(pr::State {}, pr::pscalars_new(true)) {
+                    if !verify::bridge_ast_to_core(a, src, "test.honk") {
+                        Stdio::write_err(f"FAIL {label}: bridge_ast_to_core errors={core::error_count()}\n");
+                        abort("bridge failed");
+                    }
+                    erase::erase_proofs();
+                    if core::error_count() == 0 {
+                        le::lower_effects();
+                    }
+                    if core::error_count() == 0 {
+                        if tc::typecheck_program(false, false, known) {
+                            again = true;
+                        }
+                    }
+                    if !again {
+                        if core::error_count() > 0 {
+                            Stdio::write_err(f"FAIL {label}: honkc front-end errors={core::error_count()}\n");
+                            for d in core::Core::diagnostics() {
+                                Stdio::write_err(f"  diag: {core::text(d.message)}\n");
+                            }
+                            abort("honkc front failed");
+                        }
+                        opt::run(0, false);
+                        // L1: elaborated monomorphic core semantics
+                        l1 = verify::l1_run_main(500000);
+                        // L2..L5_O0: lower to be/ir and compile via Alloc.SpillPlain to x64m
+                        with ir::Own(ir::State {}) {
+                            let empty_i: i64[0] = [];
+                            let empty_m: semeta::Plan[0] = [];
+                            let empty_s: sestride::Plan[0] = [];
+                            let empty_g: seglobal::Plan[0] = [];
+                            let _, _ = lower::lower_program_stacks(false, 65536, false, empty_i[..], empty_i[..], empty_m[..], empty_s[..], empty_g[..]);
+                            var verr: u8[>..] = [];
+                            if ir::verify(verr) > 0 {
+                                Stdio::write_err(f"FAIL {label}: ir::verify: {verr}\n");
+                                abort("ir verify");
+                            }
+                            let gsm = ir::func_named("gs_main");
+                            // L2: be/ir/interp
+                            l2 = run_l2_ir(gsm, 500000);
+                            // L3: unallocated plain VCode
+                            var p3 = x64::VcProg {};
+                            x64::build_vc_prog(p3, false);
+                            l3 = vc_to_vout(x64::vc_run(p3, gsm, empty_u64[..], 500000));
+                            // L4: allocated VCode (Alloc.SpillPlain)
+                            var p4 = x64::VcProg {};
+                            x64::build_vc_prog(p4, true);
+                            l4 = vc_to_vout(x64::vc_run(p4, gsm, empty_u64[..], 500000));
+                            // L5_O0: emitted x86-64 bytes (SpillPlain) linked and run on x64m
+                            var o = obj::Obj {};
+                            obj::init(o, obj::Machine.X86_64);
+                            var xm = x64::Module {};
+                            x64::compile_module(o, "", x64::Alloc.SpillPlain, xm);
+                            var img = verify::LinkedImage {};
+                            verify::link_obj(o, xm, img);
+                            l5 = vc_to_vout(verify::run_x64m_func(img, gsm, empty_u64[..], empty_u64[..], 500000));
+                        }
+                        // L5_O2: full optimizing pipeline (opt(2) + isel_fold + frameless + Alloc.Ra + ipra) on x64m!
+                        opt::run(2, false);
+                        with ir::Own(ir::State {}) {
+                            let empty_i: i64[0] = [];
+                            let empty_m: semeta::Plan[0] = [];
+                            let empty_s: sestride::Plan[0] = [];
+                            let empty_g: seglobal::Plan[0] = [];
+                            let _, _ = lower::lower_program_stacks(false, 65536, false, empty_i[..], empty_i[..], empty_m[..], empty_s[..], empty_g[..]);
+                            let gsm_opt = ir::func_named("gs_main");
+                            var o_opt = obj::Obj {};
+                            obj::init(o_opt, obj::Machine.X86_64);
+                            var xm_opt = x64::Module {};
+                            x64::compile_module(o_opt, "", x64::Alloc.Ra, xm_opt);
+                            var img_opt = verify::LinkedImage {};
+                            verify::link_obj(o_opt, xm_opt, img_opt);
+                            l5_opt = vc_to_vout(verify::run_x64m_func(img_opt, gsm_opt, empty_u64[..], empty_u64[..], 500000));
+                        }
+                    }
+                    }
+                }
+            }
+        }
+    }
+
+    if !vout_eq(l0, l1) || !vout_eq(l0, l2) || !vout_eq(l0, l3) || !vout_eq(l0, l4) || !vout_eq(l0, l5) || !vout_eq(l0, l5_opt) {
+        Stdio::write_err(f"FAIL {label}: mismatch!\n");
+        Stdio::write_err(f"  L0(honki) = ({l0.kind}, {l0.val}, ck={l0.ck})\n");
+        Stdio::write_err(f"  L1(core)  = ({l1.kind}, {l1.val}, ck={l1.ck})\n");
+        Stdio::write_err(f"  L2(ir)    = ({l2.kind}, {l2.val}, ck={l2.ck})\n");
+        Stdio::write_err(f"  L3(vcode) = ({l3.kind}, {l3.val}, ck={l3.ck})\n");
+        Stdio::write_err(f"  L4(spill) = ({l4.kind}, {l4.val}, ck={l4.ck})\n");
+        Stdio::write_err(f"  L5_O0(x64)= ({l5.kind}, {l5.val}, ck={l5.ck})\n");
+        Stdio::write_err(f"  L5_O2(x64)= ({l5_opt.kind}, {l5_opt.val}, ck={l5_opt.ck})\n");
+        abort("layer mismatch");
+    }
+} by {
+    runtime_check();
+}
+
+let P_ARITH: const u8[:] = """
+fn step(a: i64, b: i64) -> i64 {
+    let x = a * 3 + b;
+    let y = (x ^ (b << 2)) - (a >> 1);
+    return y + (x % 7);
+}
+program main() -> i64 / {} {
+    return step(19, 11);
+}
+""";
+
+let P_LOOP_FIB: const u8[:] = """
+fn fib(n: i64) -> i64 {
+    if n < 2 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+program main() -> i64 / {} {
+    var acc: i64 = 0;
+    var i: i64 = 0;
+    while i < 10 {
+        acc += fib(i);
+        i++;
+    }
+    return acc;
+}
+""";
+
+let P_UNSIGNED_CAST: const u8[:] = """
+program main() -> i64 / {} {
+    let a: u32 = 0xffffffff;
+    let b: u32 = a + 5;
+    let c: i64 = (b as i64) * 10 + ((a >> 28) as i64);
+    return c;
+}
+""";
+
+let P_CHECK_OVF: const u8[:] = """
+fn add2(a: i64, b: i64) -> i64 {
+    return a + b;
+}
+program main() -> i64 / {} {
+    let big: i64 = 9223372036854775800;
+    return add2(big, 100);
+}
+""";
+
+let P_CHECK_DIV0: const u8[:] = """
+fn div2(a: i64, b: i64) -> i64 {
+    return a / b;
+}
+program main() -> i64 / {} {
+    return div2(42, 0);
+}
+""";
+
+let P_PURE_EFFECT_HANDLER: const u8[:] = """
+capability Out {
+    fn emit(v: i64);
+    fn total() -> i64;
+}
+handler TapeOut(var sum: i64, var mult: i64) for Out {
+    fn emit(v: i64) {
+        sum = sum * mult + v;
+    }
+    fn total() -> i64 {
+        return sum;
+    }
+}
+fn work(n: i64) / { Out } {
+    var i: i64 = 1;
+    while i <= n {
+        Out::emit(i * i);
+        i++;
+    }
+}
+program main() -> i64 / {} {
+    return with TapeOut(0, 3) {
+        work(5);
+        Out::total()
+    };
+}
+""";
+
+let P_CHECK_CONV: const u8[:] = """
+fn narrow(x: i64) -> i8 {
+    return x as i8;
+}
+program main() -> i64 / {} {
+    return narrow(300) as i64;
+}
+""";
+
+let P_FLOAT_SSE2: const u8[:] = """
+fn poly(x: f64) -> f64 {
+    let a = x * x + 2.5 * x - 1.25;
+    let b = a / 2.0;
+    if b > 10.0 {
+        return b - 3.5;
+    }
+    return b + 1.5;
+}
+program main() -> i64 / {} {
+    let r = poly(4.0) + poly(-1.5);
+    return (r * 100.0) as! i64;
+}
+""";
+
+let P_STRUCT_REF: const u8[:] = """
+struct Point {
+    x: i64,
+    y: i64,
+}
+fn move_pt(p: Point&, dx: i64, dy: i64) {
+    p.x += dx;
+    p.y += dy;
+}
+program main() -> i64 / {} {
+    var pt = Point { x: 10, y: 20 };
+    move_pt(pt, 7, -5);
+    move_pt(pt, 3, 12);
+    return pt.x * 100 + pt.y;
+}
+""";
+
+let P_ENUM_MATCH: const u8[:] = """
+enum Op {
+    Add,
+    Sub,
+    Mul,
+    Xor,
+}
+fn apply(op: Op, a: i64, b: i64) -> i64 {
+    return match op {
+        Add => a + b,
+        Sub => a - b,
+        Mul => a * b,
+        Xor => a ^ b,
+    };
+}
+program main() -> i64 / {} {
+    var v: i64 = 10;
+    v = apply(Op.Add, v, 5);
+    v = apply(Op.Mul, v, 3);
+    v = apply(Op.Sub, v, 7);
+    v = apply(Op.Xor, v, 19);
+    return v;
+}
+""";
+
+let P_FIXED_ARRAY: const u8[:] = """
+program main() -> i64 / {} {
+    var a: i64[6] = [3, 1, 4, 1, 5, 9];
+    a[2] = a[0] + a[5];
+    var sum: i64 = 0;
+    var i: i64 = 0;
+    while i < 6 {
+        sum = sum * 3 + a[i];
+        i++;
+    }
+    return sum;
+}
+""";
+
+let P_CHECK_INDEX: const u8[:] = """
+fn get_at(k: i64) -> i64 {
+    let a: i64[4] = [10, 20, 30, 40];
+    return a[k];
+}
+program main() -> i64 / {} {
+    return get_at(5);
+}
+""";
+
+let P_GLOBAL_CONST: const u8[:] = """
+let G_SCALE: i64 = 7;
+let G_BIAS: i64 = 13;
+fn mix(k: i64) -> i64 {
+    return k * G_SCALE + G_BIAS;
+}
+program main() -> i64 / {} {
+    let a = mix(3);
+    let b = mix(a);
+    return a + b;
+}
+""";
+
+program main(args: const u8[:][:]) / { Os, Foreign } stack(64 << 20) {
+    check_program(P_ARITH, "arith");
+    check_program(P_LOOP_FIB, "loop_fib");
+    check_program(P_UNSIGNED_CAST, "unsigned_cast");
+    check_program(P_CHECK_OVF, "check_overflow");
+    check_program(P_CHECK_DIV0, "check_div0");
+    check_program(P_CHECK_CONV, "check_convert");
+    check_program(P_PURE_EFFECT_HANDLER, "pure_effect_handler");
+    check_program(P_FLOAT_SSE2, "float_sse2");
+    check_program(P_STRUCT_REF, "struct_and_ref");
+    check_program(P_ENUM_MATCH, "enum_match");
+    check_program(P_FIXED_ARRAY, "fixed_array_sum");
+    check_program(P_CHECK_INDEX, "check_index_oob");
+    check_program(P_GLOBAL_CONST, "global_const");
+    print("verify/test_layers: ALL 13 programs matched across 7 layers L0(honki) == L1 == L2 == L3 == L4 == L5_O0 == L5_O2(x64m)!\n");
+}

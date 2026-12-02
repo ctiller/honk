@@ -1,0 +1,190 @@
+// End-to-end RUP certificate export bridge: runs honkc's real `sat_solve_certified`
+// on bit-blasted x86-64 ModRM round-trip and 8-bit wrapping arithmetic CNF, exports
+// the emitted RUP proof certificates directly to Lean 4 (`honkc/proof/lean/HonkRup.lean`),
+// and kernel-verifies UNSAT via `HonkRup.rupCheck_sound ... (by decide)`.
+import os;
+import honkc from "../../honkc";
+import honkc.proof.proof_rup_check;
+import honkc.proof.proof_sat;
+import honkc.proof.proof_bv_ops;
+
+fn check(cond: bool, msg: const u8[:]) {
+    if !cond {
+        abort(msg);
+    }
+}
+
+fn emit_clause_list(out: u8[>..]&, lits: const i64[:], offs: const i64[:]) {
+    out.append("[");
+    let n = offs.len - 1;
+    for ci in 0..n {
+        if ci > 0 { out.append(", "); }
+        out.append("[");
+        let s = offs[ci];
+        let e = offs[ci + 1];
+        for j in s..e {
+            if j > s { out.append(", "); }
+            format(out, f"{lits[j]}");
+        }
+        out.append("]");
+    }
+    out.append("]");
+} by {
+    runtime_check();
+}
+
+// Builds bit-blasted CNF asserting the negation of x86-64 ModRM encode/decode round-trip:
+//   for all 2-bit md, 3-bit reg, 3-bit rm:
+//     let b = (md << 6) | (reg << 3) | rm;
+//     ((b >> 6) & 3) == md && ((b >> 3) & 7) == reg && (b & 7) == rm
+fn build_modrm_bv_cnf(c: pr::Cnf&) {
+    var ctx = pr::BvCtx {};
+    pr::bv_ctx_init(c, ctx);
+    let md = pr::bv_fresh(c, ctx, 2, false);
+    let reg = pr::bv_fresh(c, ctx, 3, false);
+    let rm = pr::bv_fresh(c, ctx, 3, false);
+    let md8 = pr::bv_cast(ctx, md, 8, false);
+    let reg8 = pr::bv_cast(ctx, reg, 8, false);
+    let rm8 = pr::bv_cast(ctx, rm, 8, false);
+    let s6 = pr::bv_shl(c, ctx, md8, pr::bv_const(ctx, 6, 8, false));
+    let s3 = pr::bv_shl(c, ctx, reg8, pr::bv_const(ctx, 3, 8, false));
+    let b = pr::bv_or(c, ctx, pr::bv_or(c, ctx, s6, s3), rm8);
+    let d_md = pr::bv_and(c, ctx, pr::bv_shr(c, ctx, b, pr::bv_const(ctx, 6, 8, false), false), pr::bv_const(ctx, 3, 8, false));
+    let d_reg = pr::bv_and(c, ctx, pr::bv_shr(c, ctx, b, pr::bv_const(ctx, 3, 8, false), false), pr::bv_const(ctx, 7, 8, false));
+    let d_rm = pr::bv_and(c, ctx, b, pr::bv_const(ctx, 7, 8, false));
+    let ok0 = pr::bv_eq(c, ctx, d_md, md8);
+    let ok1 = pr::bv_eq(c, ctx, d_reg, reg8);
+    let ok2 = pr::bv_eq(c, ctx, d_rm, rm8);
+    let all_ok = pr::bv_g_and(c, ctx, pr::bv_g_and(c, ctx, ok0, ok1), ok2);
+    pr::cnf_add_unit(c, pr::cnf_not(all_ok));
+}
+
+// Builds bit-blasted CNF asserting negation of 4-bit wrapping identity `((a + b) - b) == a`.
+fn build_add_sub_u4_cnf(c: pr::Cnf&) {
+    var ctx = pr::BvCtx {};
+    pr::bv_ctx_init(c, ctx);
+    let a = pr::bv_fresh(c, ctx, 4, false);
+    let b = pr::bv_fresh(c, ctx, 4, false);
+    let sum = pr::bv_add(c, ctx, a, b);
+    let diff = pr::bv_sub(c, ctx, sum, b);
+    let eq = pr::bv_eq(c, ctx, diff, a);
+    pr::cnf_add_unit(c, pr::cnf_not(eq));
+}
+
+// Builds PHP(4, 3) CNF (requires non-trivial CDCL learnt RUP clauses; bare [[]] fails UP).
+fn build_php43_cnf(c: pr::Cnf&) {
+    pr::cnf_init(c);
+    for _ in 0..12 {
+        let _ = pr::cnf_new_var(c);
+    }
+    for p in 0..4 {
+        var cl: i64[>..] = [];
+        for h in 0..3 {
+            cl.push(pr::cnf_pos(p * 3 + h));
+        }
+        pr::cnf_add_clause(c, cl[..]);
+    }
+    for h in 0..3 {
+        for p1 in 0..4 {
+            for p2 in p1 + 1..4 {
+                pr::cnf_add_bin(c, pr::cnf_neg(p1 * 3 + h), pr::cnf_neg(p2 * 3 + h));
+            }
+        }
+    }
+} by {
+    runtime_check();
+}
+
+fn run_lean(out_path: const u8[:], so: excl u8[>..]&, se: excl u8[>..]&) -> i64 / { Process } {
+    var argv0: (const u8[:])[2] = ["/usr/local/google/home/ctiller/.elan/bin/lean", out_path];
+    match Process::run(argv0[..], "", so, se) {
+        Ok rc0 => { if rc0.value == 0 { return 0; } },
+        Err _ => {},
+    }
+    var argv1: (const u8[:])[2] = ["lean", out_path];
+    so.clear();
+    se.clear();
+    match Process::run(argv1[..], "", so, se) {
+        Ok rc1 => { return rc1.value; },
+        Err _ => { return 1; },
+    }
+}
+
+program main(args: const u8[:][:]) -> i64 / { Os, Foreign } {
+    // 1. Solve ModRM BV CNF and certify RUP proof in honkc's independent checker.
+    var c1 = pr::Cnf {};
+    build_modrm_bv_cnf(c1);
+    var p1 = pr::RupProof {};
+    pr::rup_init(p1);
+    check(pr::sat_solve_certified(c1, p1) == pr::SAT_UNSAT, "ModRM CNF must be UNSAT");
+    check(pr::rup_verify(c1, p1), "ModRM RUP proof must verify in honkc");
+
+    // 2. Solve 4-bit `(a + b) - b == a` BV CNF and certify RUP proof in honkc.
+    var c2 = pr::Cnf {};
+    build_add_sub_u4_cnf(c2);
+    var p2 = pr::RupProof {};
+    pr::rup_init(p2);
+    check(pr::sat_solve_certified(c2, p2) == pr::SAT_UNSAT, "u4 add-sub CNF must be UNSAT");
+    check(pr::rup_verify(c2, p2), "u4 add-sub RUP proof must verify in honkc");
+
+    // 3. Solve PHP(4, 3) CNF (non-trivial CDCL RUP chain) and certify RUP proof in honkc.
+    var c3 = pr::Cnf {};
+    build_php43_cnf(c3);
+    var p3 = pr::RupProof {};
+    pr::rup_init(p3);
+    check(pr::sat_solve_certified(c3, p3) == pr::SAT_UNSAT, "PHP(4,3) CNF must be UNSAT");
+    check(pr::rup_verify(c3, p3), "PHP(4,3) RUP proof must verify in honkc");
+
+    // 4. Export all three real RUP certificates into a Lean 4 file backed by HonkRup.lean.
+    var lean_src: u8[>..] = [];
+    match Fs::read_file("honkc/proof/lean/HonkRup.lean") {
+        Ok bs => { lean_src.append(bs.value); },
+        Err _ => { abort("failed to read honkc/proof/lean/HonkRup.lean"); },
+    }
+    lean_src.append("\nset_option maxRecDepth 200000\n");
+    lean_src.append("-- Auto-exported real RUP certificates from honkc/proof/proof_sat.honk:\n");
+    lean_src.append("def exportedModrmCnf : HonkRup.Cnf := ");
+    emit_clause_list(lean_src, c1.lits[..], c1.off[..]);
+    lean_src.append("\ndef exportedModrmProof : HonkRup.RupProof := ");
+    emit_clause_list(lean_src, p1.lits[..], p1.off[..]);
+    lean_src.append("\ntheorem exported_modrm_unsat : ∀ σ : Nat → Bool, HonkRup.cnfEval σ exportedModrmCnf = false :=\n");
+    lean_src.append("  HonkRup.rupCheck_sound exportedModrmCnf exportedModrmProof (by decide)\n\n");
+
+    lean_src.append("def exportedAddSubCnf : HonkRup.Cnf := ");
+    emit_clause_list(lean_src, c2.lits[..], c2.off[..]);
+    lean_src.append("\ndef exportedAddSubProof : HonkRup.RupProof := ");
+    emit_clause_list(lean_src, p2.lits[..], p2.off[..]);
+    lean_src.append("\ntheorem exported_add_sub_u4_unsat : ∀ σ : Nat → Bool, HonkRup.cnfEval σ exportedAddSubCnf = false :=\n");
+    lean_src.append("  HonkRup.rupCheck_sound exportedAddSubCnf exportedAddSubProof (by decide)\n");
+    lean_src.append("theorem exported_add_sub_forged_rejected : HonkRup.rupCheck exportedAddSubCnf [[]] = false := by decide\n\n");
+
+    lean_src.append("def exportedPhp43Cnf : HonkRup.Cnf := ");
+    emit_clause_list(lean_src, c3.lits[..], c3.off[..]);
+    lean_src.append("\ndef exportedPhp43Proof : HonkRup.RupProof := ");
+    emit_clause_list(lean_src, p3.lits[..], p3.off[..]);
+    lean_src.append("\ntheorem exported_php43_unsat : ∀ σ : Nat → Bool, HonkRup.cnfEval σ exportedPhp43Cnf = false :=\n");
+    lean_src.append("  HonkRup.rupCheck_sound exportedPhp43Cnf exportedPhp43Proof (by decide)\n");
+    lean_src.append("theorem exported_php43_forged_rejected : HonkRup.rupCheck exportedPhp43Cnf [[]] = false := by decide\n");
+
+    let out_path = "/tmp/honk_rup_cert_check.lean";
+    match Fs::write_file(out_path, lean_src[..]) {
+        Ok _ => {},
+        Err _ => { abort("failed to write /tmp/honk_rup_cert_check.lean"); },
+    }
+
+    var so: u8[>..] = [];
+    var se: u8[>..] = [];
+    let rc = run_lean(out_path, excl so, excl se);
+    var rm_argv: (const u8[:])[3] = ["rm", "-f", out_path];
+    var rm_o: u8[>..] = [];
+    var rm_e: u8[>..] = [];
+    let _ = Process::run(rm_argv[..], "", rm_o, rm_e);
+    if rc != 0 {
+        Stdio::write_err(f"Lean 4 verification failed (rc={rc}):\n{se}\n{so}\n");
+        return 1;
+    }
+    print(f"test_rup_lean_bridge: Lean 4 kernel verified real honkc RUP certificates (ModRM: {c1.off.len - 1} clauses / {p1.off.len - 1} RUP steps; u4 add-sub: {c2.off.len - 1} clauses / {p2.off.len - 1} RUP steps; PHP43: {c3.off.len - 1} clauses / {p3.off.len - 1} RUP steps)!\n");
+    return 0;
+} by {
+    runtime_check();
+}

@@ -1,0 +1,664 @@
+// Unified front-end AST bridge (verify/ARCHITECTURE.md §2): translates honki's
+// parsed surface AST (`hast::Ast` + `src`) directly into `honkc`'s `core::Core`
+// pools so the verified compiler path ingests the exact same parsed AST that
+// `honki` checks and executes.
+namespace verify;
+
+import binary;
+import honki from "../honki";
+import honki.demand.token;
+import honki.demand.ast;
+import honki.syntax.lexer;
+import honki.syntax.lexer_values;
+import honki.run.value;
+import honkc from "../honkc";
+import honkc.demand.core;
+import honkc.core.core;
+import honkc.core.sym;
+import honkc.core.list;
+import honkc.core.core_ast;
+import honkc.core.core_ast_nodes;
+import honkc.core.core_ast_names;
+import honkc.core.core_ast_decls;
+import honkc.core.core_ast_vec;
+import honkc.core.core_ast_surface;
+import honkc.core.core_ast_programs;
+import honkc.front.load_state;
+import honkc.front.resolve;
+import .bridge_tokens;
+
+fn br_kid(a: const hast::Ast&, l: hast::List, i: i64) -> i64 {
+    return a.kids[l.first + i];
+} by {
+    runtime_check();
+}
+
+fn br_tok_text(a: const hast::Ast&, src: const u8[:], t: i64) -> const u8[:] {
+    let k = a.toks[t];
+    return src[k.pos..k.end];
+} by {
+    runtime_check();
+}
+
+fn br_line(src: const u8[:], file_idx: i64, pos: i64) -> core::Line {
+    if pos < 0 || pos > src.len {
+        return core::Line { line: 1, file_idx: file_idx, col: 1 };
+    }
+    let ln, col = hlex::line_col(src, pos);
+    return core::Line { line: ln, file_idx: file_idx, col: col };
+} by {
+    runtime_check();
+}
+
+fn br_strip_global(ns0: i64) -> i64 / { core::Core } {
+    return if ns0 == core::intern("::") { 0 } else { ns0 };
+}
+
+fn br_qname(a: const hast::Ast&, src: const u8[:], q: hast::QName) -> i64, i64 / { core::Core } {
+    if q.tok < 0 || q.parts <= 0 {
+        return 0, 0;
+    }
+    if q.mtok >= 0 {
+        var nbuf: u8[>..] = [];
+        for k in 0..q.parts {
+            if k > 0 { nbuf.append("::"); }
+            nbuf.append(br_tok_text(a, src, q.tok + 2 * k));
+        }
+        return core::intern(nbuf), core::intern(br_tok_text(a, src, q.mtok));
+    }
+    if q.parts == 1 {
+        let nm = core::intern(br_tok_text(a, src, q.tok));
+        return if q.global { core::intern("::") } else { 0 }, nm;
+    }
+    var nbuf: u8[>..] = [];
+    for k in 0..(q.parts - 1) {
+        if k > 0 { nbuf.append("::"); }
+        nbuf.append(br_tok_text(a, src, q.tok + 2 * k));
+    }
+    let last_tok = q.tok + 2 * (q.parts - 1);
+    return core::intern(nbuf), core::intern(br_tok_text(a, src, last_tok));
+} by {
+    runtime_check();
+}
+
+fn br_unit_type(l: core::Line) -> i64 / { core::Core } {
+    return core::new_type(core::TypeKind.Unresolved {
+        name: core::intern("Unit"), ns: core::intern("platform"),
+        args: core::empty(), varmode: false, expansion_binding: 0, expansion_error: 0,
+    }, l);
+}
+
+fn br_is_unit_type(t: i64) -> bool / { core::Core } {
+    match core::Core::types()[t].kind {
+        Unresolved u => {
+            return u.name == core::intern("Unit") && u.ns == core::intern("platform") && core::len(u.args) == 0;
+        },
+        _ => { return false; },
+    }
+} by {
+    runtime_check();
+}
+
+fn br_type(a: const hast::Ast&, src: const u8[:], fidx: i64, tid: i64) -> i64 / { core::Core } {
+    if tid < 0 { return -1; }
+    let tn = a.types[tid];
+    let l = br_line(src, fidx, tn.pos);
+    var res = -1;
+    match tn.t {
+        Unit => { res = br_unit_type(l); },
+        Prim p => {
+            res = match p.kind {
+                TBool => core::new_type(core::TypeKind.PrimBool, l),
+                TI8 => core::new_type(core::TypeKind.PrimInt { v: core::IntStorage.I8 }, l),
+                TI16 => core::new_type(core::TypeKind.PrimInt { v: core::IntStorage.I16 }, l),
+                TI32 => core::new_type(core::TypeKind.PrimInt { v: core::IntStorage.I32 }, l),
+                TI64 => core::new_type(core::TypeKind.PrimInt { v: core::IntStorage.I64 }, l),
+                TU8 => core::new_type(core::TypeKind.PrimInt { v: core::IntStorage.U8 }, l),
+                TU16 => core::new_type(core::TypeKind.PrimInt { v: core::IntStorage.U16 }, l),
+                TU32 => core::new_type(core::TypeKind.PrimInt { v: core::IntStorage.U32 }, l),
+                TU64 => core::new_type(core::TypeKind.PrimInt { v: core::IntStorage.U64 }, l),
+                TVarint => core::new_type(core::TypeKind.PrimInt { v: core::IntStorage.Varint }, l),
+                TF32 => core::new_type(core::TypeKind.PrimFloat { is_f32: true }, l),
+                TF64 => core::new_type(core::TypeKind.PrimFloat { is_f32: false }, l),
+                _ => core::new_type(core::TypeKind.Void, l),
+            };
+        },
+        Named nm => {
+            let ns0, name = br_qname(a, src, nm.name);
+            let qnm = core::qualified(br_strip_global(ns0), name);
+            let mark = core::Core::scratch().len;
+            for k in 0..nm.args.n {
+                core::Core::scratch().push(br_type(a, src, fidx, br_kid(a, nm.args, k)));
+            }
+            res = core::new_type(core::TypeKind.Unresolved {
+                name: qnm, ns: 0, args: core::close(mark),
+                varmode: false, expansion_binding: 0, expansion_error: 0,
+            }, l);
+        },
+        Ref r => {
+            res = core::new_type(core::TypeKind.Ref {
+                sub: br_type(a, src, fidx, r.sub), optional: false,
+                len_storage: core::IntStorage.I8, has_len: false, pool_name: 0, pool_ns: 0, pool: -1,
+            }, l);
+        },
+        Slice s => {
+            res = core::new_type(core::TypeKind.Slice { sub: br_type(a, src, fidx, s.elem) }, l);
+        },
+        Array ar => {
+            let ak = match ar.kind {
+                Fixed => core::ArrayKind.Fixed,
+                Var => core::ArrayKind.Var,
+                Limited => core::ArrayKind.Limited,
+                Grow => core::ArrayKind.Grow,
+                GrowShrink => core::ArrayKind.GrowShrink,
+            };
+            res = core::new_type(core::TypeKind.Array {
+                akind: ak, sub: br_type(a, src, fidx, ar.elem),
+                size_expr: if ar.size >= 0 { br_expr(a, src, fidx, ar.size) } else { -1 },
+                len_storage: core::IntStorage.I8, has_len: false, size: -1,
+            }, l);
+        },
+        _ => { abort("ast_bridge: unsupported type"); },
+    }
+    if tn.right == hast::Right.Const { core::Core::types()[res].cq = true; }
+    else if tn.right == hast::Right.Excl { core::Core::types()[res].excl_ = true; }
+    return res;
+} by {
+    runtime_check();
+}
+
+fn br_params(a: const hast::Ast&, src: const u8[:], fidx: i64, ps: hast::List) -> core::List / { core::Core } {
+    let mark = core::Core::scratch().len;
+    for k in 0..ps.n {
+        let p = a.params[br_kid(a, ps, k)];
+        let defv = if p.default >= 0 { br_expr(a, src, fidx, p.default) } else { -1 };
+        core::Core::params().push(core::Param {
+            name: core::intern(br_tok_text(a, src, p.name)),
+            ty: br_type(a, src, fidx, p.ty), default_val: defv,
+            is_var: p.is_var, is_tracked: p.tracked, line: br_line(src, fidx, p.pos),
+        });
+        core::Core::scratch().push(core::Core::params().len - 1);
+    }
+    return core::close(mark);
+} by {
+    runtime_check();
+}
+
+fn br_rets(a: const hast::Ast&, src: const u8[:], fidx: i64, rs: hast::List) -> core::List / { core::Core } {
+    let mark = core::Core::scratch().len;
+    for k in 0..rs.n {
+        core::Core::scratch().push(br_type(a, src, fidx, br_kid(a, rs, k)));
+    }
+    let out = core::close(mark);
+    if core::len(out) == 1 && br_is_unit_type(core::at(out, 0)) {
+        return core::empty();
+    }
+    return out;
+} by {
+    runtime_check();
+}
+
+fn br_rows(a: const hast::Ast&, src: const u8[:], fidx: i64, rows: hast::List) -> core::List / { core::Core } {
+    let mark = core::Core::scratch().len;
+    for k in 0..rows.n {
+        let ri = a.rows[br_kid(a, rows, k)];
+        let ns0, nm = br_qname(a, src, ri.name);
+        let amark = core::Core::scratch().len;
+        for j in 0..ri.args.n {
+            core::Core::scratch().push(br_type(a, src, fidx, br_kid(a, ri.args, j)));
+        }
+        core::Core::effectrefs().push(core::EffectRef {
+            name: core::qualified(br_strip_global(ns0), nm), ns: 0, args: core::close(amark), line: br_line(src, fidx, ri.pos),
+        });
+        core::Core::scratch().push(core::Core::effectrefs().len - 1);
+    }
+    return core::close(mark);
+} by {
+    runtime_check();
+}
+
+fn br_expr(a: const hast::Ast&, src: const u8[:], fidx: i64, nid: i64) -> i64 / { core::Core } {
+    if nid < 0 { return -1; }
+    let n = a.nodes[nid];
+    let l = br_line(src, fidx, n.pos);
+    let el = br_line(src, fidx, n.end);
+    var id = -1;
+    match n.e {
+        IntLit il => {
+            let v, _ = hlex::int_value(src, a.toks[il.tok]);
+            id = core::new_node(core::NodeKind.IntLit { val: v as! i64, attr: 0, is_uns: v > 9223372036854775807 }, l);
+        },
+        FltLit fl => {
+            let bits = hval::literal(hval::T_F64, br_tok_text(a, src, fl.tok));
+            id = core::new_node(core::NodeKind.FltLit { val: ::binary::f64_of_bits(bits), attr: 0 }, l);
+        },
+        BoolLit bl => { id = core::new_node(core::NodeKind.BoolLit { v: bl.v }, l); },
+        StrLit sl => {
+            var buf: u8[>..] = [];
+            hlex::str_value(src, a.toks[sl.tok], buf);
+            let mark = core::Core::scratch().len;
+            for b in buf { core::Core::scratch().push(b); }
+            id = core::new_node(core::NodeKind.StrLit { val: core::close(mark), multiline: false }, l);
+        },
+        NullLit => { id = core::new_node(core::NodeKind.NullLit, l); },
+        Ident idn => {
+            let ns0, nm = br_qname(a, src, idn.name);
+            id = core::new_node(core::NodeKind.Ident { name: core::qualified(br_strip_global(ns0), nm), ns: 0 }, l);
+        },
+        Unary u => {
+            id = core::new_node(core::NodeKind.Unary { op: br_ttype(u.op), expr: br_expr(a, src, fidx, u.expr) }, l);
+        },
+        Binary b => {
+            let lhs = br_expr(a, src, fidx, b.lhs);
+            let rhs = br_expr(a, src, fidx, b.rhs);
+            id = core::new_node(core::NodeKind.Binary { op: br_ttype(b.op), lhs: lhs, rhs: rhs }, l);
+        },
+        As ac => {
+            let sub = br_expr(a, src, fidx, ac.expr);
+            id = core::new_node(core::NodeKind.AsCast { expr: sub, ty: br_type(a, src, fidx, ac.ty), unchecked: ac.unchecked }, l);
+        },
+        Dot d => {
+            let obj = br_expr(a, src, fidx, d.obj);
+            id = core::new_node(core::NodeKind.Dot { obj: obj, name: core::intern(br_tok_text(a, src, d.name)), ns: 0, incomplete: false }, l);
+        },
+        Index ix => {
+            let obj = br_expr(a, src, fidx, ix.obj);
+            let idx = br_expr(a, src, fidx, ix.idx);
+            id = core::new_node(core::NodeKind.Index { obj: obj, idx: idx }, l);
+        },
+        ArrayLit al => {
+            let emark = core::Core::scratch().len;
+            for k in 0..al.elems.n { core::Core::scratch().push(br_expr(a, src, fidx, br_kid(a, al.elems, k))); }
+            let elems = core::close(emark);
+            let fv = if al.fill >= 0 { br_expr(a, src, fidx, al.fill) } else { -1 };
+            let fc = if al.count >= 0 { br_expr(a, src, fidx, al.count) } else { -1 };
+            let ce = if al.cap >= 0 { br_expr(a, src, fidx, al.cap) } else { -1 };
+            id = core::new_node(core::NodeKind.ArrayLit { elems: elems, fill_val: fv, fill_count: fc, cap_expr: ce }, l);
+        },
+        StructLit sl => {
+            let sty = br_type(a, src, fidx, sl.ty);
+            let imark = core::Core::scratch().len;
+            for k in 0..sl.inits.n {
+                let fi = a.inits[br_kid(a, sl.inits, k)];
+                let fnm = core::intern(br_tok_text(a, src, fi.name));
+                let fv = br_expr(a, src, fidx, fi.val);
+                let fl = br_line(src, fidx, fi.pos);
+                core::Core::inits().push(core::FieldInit {
+                    name: fnm, val: fv, from_default: false, expansion_binding: 0, accessor_owner: -1, name_at: fl,
+                });
+                core::Core::scratch().push(core::Core::inits().len - 1);
+            }
+            id = core::new_node(core::NodeKind.StructLit { ty: sty, inits: core::close(imark), default_all: sl.rest }, l);
+        },
+        Match m => {
+            let scr = br_expr(a, src, fidx, m.scrutinee);
+            let amark = core::Core::scratch().len;
+            for k in 0..m.arms.n {
+                let arm = a.arms[br_kid(a, m.arms, k)];
+                let al = br_line(src, fidx, arm.pos);
+                let pmark = core::Core::scratch().len;
+                if arm.variant >= 0 {
+                    let vn = core::new_node(core::NodeKind.Ident { name: core::intern(br_tok_text(a, src, arm.variant)), ns: 0 }, al);
+                    core::finish(vn, al);
+                    core::Core::patitems().push(core::PatItem { lo: vn, hi: -1, variant_owner: -1 });
+                    core::Core::scratch().push(core::Core::patitems().len - 1);
+                } else {
+                    for j in 0..arm.items.n {
+                        let pi = a.patitems[br_kid(a, arm.items, j)];
+                        let lo = br_expr(a, src, fidx, pi.lo);
+                        let hi = if pi.hi >= 0 { br_expr(a, src, fidx, pi.hi) } else { -1 };
+                        core::Core::patitems().push(core::PatItem { lo: lo, hi: hi, variant_owner: -1 });
+                        core::Core::scratch().push(core::Core::patitems().len - 1);
+                    }
+                }
+                let pitems = core::close(pmark);
+                let bnm = if arm.binder >= 0 { core::intern(br_tok_text(a, src, arm.binder)) } else { 0 };
+                core::Core::patterns().push(core::Pattern {
+                    is_wildcard: arm.wild, items: pitems, by_ref: arm.by_ref, binder: bnm, at: al, binder_at: al,
+                });
+                let pid = core::Core::patterns().len - 1;
+                let abody = br_expr(a, src, fidx, arm.body);
+                core::Core::arms().push(core::MatchArm {
+                    pat: pid, body: abody, expansion: -1, generated: false,
+                    variants: core::empty(), binder: -1, ranges: core::empty(),
+                });
+                core::Core::scratch().push(core::Core::arms().len - 1);
+            }
+            id = core::new_node(core::NodeKind.MatchExpr { scrutinee: scr, arms: core::close(amark) }, l);
+        },
+        Call c => {
+            let callee = br_expr(a, src, fidx, c.callee);
+            let tmark = core::Core::scratch().len;
+            for k in 0..c.tyargs.n { core::Core::scratch().push(br_type(a, src, fidx, br_kid(a, c.tyargs, k))); }
+            let tyargs = core::close(tmark);
+            let amark = core::Core::scratch().len;
+            for k in 0..c.args.n { core::Core::scratch().push(br_expr(a, src, fidx, br_kid(a, c.args, k))); }
+            let args = core::close(amark);
+            let tr = if c.trailing >= 0 { br_expr(a, src, fidx, c.trailing) } else { -1 };
+            id = core::new_node(core::NodeKind.Call { callee: callee, tyargs: tyargs, args: args, trailing: tr }, l);
+        },
+        Block blk => {
+            let smark = core::Core::scratch().len;
+            for k in 0..blk.stmts.n { core::Core::scratch().push(br_expr(a, src, fidx, br_kid(a, blk.stmts, k))); }
+            let stmts = core::close(smark);
+            let tail = if blk.tail >= 0 { br_expr(a, src, fidx, blk.tail) } else { -1 };
+            id = core::new_node(core::NodeKind.Block { stmts: stmts, tail: tail, broken_at: -1 }, l);
+        },
+        If ie => {
+            let cond = br_expr(a, src, fidx, ie.cond);
+            let tb = br_expr(a, src, fidx, ie.then_b);
+            let eb = if ie.else_b >= 0 { br_expr(a, src, fidx, ie.else_b) } else { -1 };
+            id = core::new_node(core::NodeKind.IfExpr { cond: cond, then_b: tb, else_b: eb }, l);
+        },
+        While w => {
+            id = core::new_node(core::NodeKind.While { cond: br_expr(a, src, fidx, w.cond), body: br_expr(a, src, fidx, w.body) }, l);
+        },
+        Loop lp => {
+            id = core::new_node(core::NodeKind.LoopExpr { body: br_expr(a, src, fidx, lp.body) }, l);
+        },
+        Return r => {
+            let vmark = core::Core::scratch().len;
+            for k in 0..r.vals.n { core::Core::scratch().push(br_expr(a, src, fidx, br_kid(a, r.vals, k))); }
+            let fns, fnm = br_qname(a, src, r.from);
+            id = core::new_node(core::NodeKind.Return { vals: core::close(vmark), from_: fnm, ns: fns }, l);
+        },
+        Break brk => {
+            id = core::new_node(core::NodeKind.Break { v: if brk.val >= 0 { br_expr(a, src, fidx, brk.val) } else { -1 } }, l);
+        },
+        Continue => { id = core::new_node(core::NodeKind.Continue, l); },
+        Assign asg => {
+            let lhs = br_expr(a, src, fidx, br_kid(a, asg.lhs, 0));
+            let rhs = br_expr(a, src, fidx, br_kid(a, asg.rhs, 0));
+            id = core::new_node(core::NodeKind.Assign { op: br_ttype(asg.op), lhs: lhs, rhs: rhs }, l);
+        },
+        IncDec inc => {
+            id = core::new_node(core::NodeKind.IncDec { op: br_ttype(inc.op), lhs: br_expr(a, src, fidx, inc.lhs) }, l);
+        },
+        VarDecl vd => {
+            let nmark = core::Core::scratch().len;
+            for k in 0..vd.names.n { core::Core::scratch().push(core::intern(br_tok_text(a, src, br_kid(a, vd.names, k)))); }
+            let names = core::close(nmark);
+            let imark = core::Core::scratch().len;
+            for k in 0..vd.inits.n { core::Core::scratch().push(br_expr(a, src, fidx, br_kid(a, vd.inits, k))); }
+            let inits = core::close(imark);
+            id = core::new_node(core::NodeKind.VarDecl {
+                is_var: vd.kind == hast::DeclKind.Var, is_const: false, is_global: false,
+                is_pub: false, by_ref: false, results: false, names: names, ns: 0,
+                ty: br_type(a, src, fidx, vd.ty), inits: inits, doc: 0,
+            }, l);
+        },
+        With w => {
+            let hns0, hnm = br_qname(a, src, w.handler);
+            let hq = core::qualified(br_strip_global(hns0), hnm);
+            let amark = core::Core::scratch().len;
+            for k in 0..w.args.n { core::Core::scratch().push(br_expr(a, src, fidx, br_kid(a, w.args, k))); }
+            let hargs = core::close(amark);
+            let tmark = core::Core::scratch().len;
+            for k in 0..w.tyargs.n { core::Core::scratch().push(br_type(a, src, fidx, br_kid(a, w.tyargs, k))); }
+            let ityargs = core::close(tmark);
+            let mmark = core::Core::scratch().len;
+            for k in 0..w.members.n {
+                let md = a.decls[br_kid(a, w.members, k)];
+                match md.d {
+                    Fn mf => {
+                        let mnm = core::intern(br_tok_text(a, src, mf.f.name.tok));
+                        let mps = br_params(a, src, fidx, mf.f.params);
+                        let mb = br_expr(a, src, fidx, mf.f.body);
+                        core::Core::hmembers().push(core::HandlerMember {
+                            name: mnm, params: mps, body: mb,
+                            line: br_line(src, fidx, md.pos), is_effect: mf.f.kind == hast::FnKind.Effect,
+                        });
+                        core::Core::scratch().push(core::Core::hmembers().len - 1);
+                    },
+                    _ => {},
+                }
+            }
+            id = core::new_node(core::NodeKind.WithExpr {
+                handler_name: hq, handler_args: hargs, inline_tyargs: ityargs,
+                inline_members: core::close(mmark), is_inline: w.inline, body: br_expr(a, src, fidx, w.body),
+            }, l);
+        },
+        ProofBy pb => {
+            id = core::new_node(core::NodeKind.ProofBy { expr: br_expr(a, src, fidx, pb.expr), by_block: br_expr(a, src, fidx, pb.by) }, l);
+        },
+        _ => { abort("ast_bridge: unsupported expr"); },
+    }
+    return core::finish(id, el);
+} by {
+    runtime_check();
+}
+
+fn br_register_unit() / { core::Core } {
+    let pns = core::intern("platform");
+    let unm = core::intern("Unit");
+    if core::ns_struct(pns, unm) >= 0 { return; }
+    let l = core::Line { line: 1, file_idx: 0, col: 1 };
+    core::Core::structs().push(core::SStruct {
+        name: unm, ns: pns, qname: core::qualified(pns, unm), is_root: false, is_tracked: false,
+        is_open: false, generics: core::empty(), fields: core::empty(), invariants: core::empty(),
+        discharge_req: -1, broken: false, unknown: false, insts: core::empty(),
+        line: l, name_at: l, end: l, doc: 0,
+    });
+    let sid = core::Core::structs().len - 1;
+    core::ns_set_struct(pns, unm, sid);
+    let sn = core::new_node(core::NodeKind.StructDecl { v: sid }, l);
+    core::finish(sn, l);
+    core::topdecls_push(sn);
+} by {
+    runtime_check();
+}
+
+fn br_decl(a: const hast::Ast&, src: const u8[:], fidx: i64, did: i64) / { core::Core } {
+    let dn = a.decls[did];
+    let l = br_line(src, fidx, dn.pos);
+    let el = br_line(src, fidx, dn.end);
+    match dn.d {
+        Fn f => {
+            let fd = f.f;
+            let ns0, nm = br_qname(a, src, fd.name);
+            let ns = br_strip_global(ns0);
+            let ps = br_params(a, src, fidx, fd.params);
+            let rs = br_rets(a, src, fidx, fd.rets);
+            let effs = br_rows(a, src, fidx, fd.rows);
+            let body = br_expr(a, src, fidx, fd.body);
+            let byb = if fd.by >= 0 { br_expr(a, src, fidx, fd.by) } else { -1 };
+            core::Core::functions().push(core::SFunction {
+                name: nm, ns: ns, qname: core::qualified(ns, nm), cname: 0, dylib: 0,
+                is_pub: dn.is_pub, is_nested: false, is_extern: fd.kind == hast::FnKind.Extern,
+                is_export: fd.kind == hast::FnKind.Export, is_rec: false, nonrec_read: false,
+                is_thread: false, is_spec: fd.kind == hast::FnKind.Spec,
+                is_property: fd.kind == hast::FnKind.Property, is_proof: fd.kind == hast::FnKind.Proof,
+                is_demand: body < 0, is_by_only: false, checkfree: false, reads_all_tops: false,
+                takes_loc: false, verified_props: core::empty(), outer: -1, generics: core::empty(),
+                params: ps, has_rets: fd.has_rets, rets: rs, has_effect_row: fd.has_row, effects: effs,
+                contracts: core::empty(), body: body, by_block: byb, broken: false, broken_sig: false,
+                handled_original: -1, specs: core::empty(), line: l, name_at: l, end: el, doc: 0,
+            });
+            let fn_id = core::Core::functions().len - 1;
+            if fd.kind == hast::FnKind.Program {
+                core::surface_set_programs(fn_id, if fd.stack >= 0 { br_expr(a, src, fidx, fd.stack) } else { -1 });
+            }
+            core::ns_add_function(ns, nm, fn_id);
+            let nid = core::new_node(core::NodeKind.FnDecl { v: fn_id }, l);
+            core::finish(nid, el);
+            core::topdecls_push(nid);
+        },
+        Capability cap => {
+            let ns0, nm = br_qname(a, src, cap.name);
+            let ns = br_strip_global(ns0);
+            let mmark = core::Core::scratch().len;
+            for k in 0..cap.members.n {
+                let md = a.decls[br_kid(a, cap.members, k)];
+                match md.d {
+                    Fn mf => {
+                        let mnm = core::intern(br_tok_text(a, src, mf.f.name.tok));
+                        let mps = br_params(a, src, fidx, mf.f.params);
+                        let mrs = br_rets(a, src, fidx, mf.f.rets);
+                        let mdef = if mf.f.body >= 0 { br_expr(a, src, fidx, mf.f.body) } else { -1 };
+                        core::Core::members().push(core::EffectMember {
+                            name: mnm, generics: core::empty(), params: mps, rets: mrs,
+                            contracts: core::empty(), line: br_line(src, fidx, md.pos),
+                            is_effect: mf.f.kind == hast::FnKind.Effect, excl_: core::none(),
+                            default: mdef, checkfree: false,
+                        });
+                        core::Core::scratch().push(core::Core::members().len - 1);
+                    },
+                    _ => {},
+                }
+            }
+            core::Core::effects().push(core::SEffect {
+                name: nm, ns: ns, qname: core::qualified(ns, nm), is_pub: dn.is_pub,
+                generics: core::empty(), members: core::close(mmark), broken: false, line: l, end: el,
+            });
+            let eid = core::Core::effects().len - 1;
+            core::ns_set_effect(ns, nm, eid);
+            let nid = core::new_node(core::NodeKind.EffectDecl { v: eid }, l);
+            core::finish(nid, el);
+            core::topdecls_push(nid);
+        },
+        Handler h => {
+            let ns0, nm = br_qname(a, src, h.name);
+            let ns = br_strip_global(ns0);
+            let cns0, cnm = br_qname(a, src, h.cap);
+            let cq = core::qualified(br_strip_global(cns0), cnm);
+            let hps = br_params(a, src, fidx, h.params);
+            let mmark = core::Core::scratch().len;
+            for k in 0..h.members.n {
+                let md = a.decls[br_kid(a, h.members, k)];
+                match md.d {
+                    Fn mf => {
+                        let mnm = core::intern(br_tok_text(a, src, mf.f.name.tok));
+                        let mps = br_params(a, src, fidx, mf.f.params);
+                        let mb = br_expr(a, src, fidx, mf.f.body);
+                        core::Core::hmembers().push(core::HandlerMember {
+                            name: mnm, params: mps, body: mb,
+                            line: br_line(src, fidx, md.pos), is_effect: mf.f.kind == hast::FnKind.Effect,
+                        });
+                        core::Core::scratch().push(core::Core::hmembers().len - 1);
+                    },
+                    _ => {},
+                }
+            }
+            core::Core::handlers().push(core::SHandler {
+                name: nm, ns: ns, qname: core::qualified(ns, nm), is_pub: dn.is_pub,
+                generics: core::empty(), params: hps, effect_name: cq, effect_args: core::empty(),
+                members: core::close(mmark), is_default: false, broken: false,
+                line: l, end: el, name_at: l, effect_at: l,
+            });
+            let hid = core::Core::handlers().len - 1;
+            core::ns_set_handler(ns, nm, hid);
+            let nid = core::new_node(core::NodeKind.HandlerDecl { v: hid }, l);
+            core::finish(nid, el);
+            core::topdecls_push(nid);
+        },
+        Struct st => {
+            let ns0, nm = br_qname(a, src, st.name);
+            let ns = br_strip_global(ns0);
+            let fmark = core::Core::scratch().len;
+            for k in 0..st.fields.n {
+                let fd = a.fields[br_kid(a, st.fields, k)];
+                let fnm = core::intern(br_tok_text(a, src, fd.name));
+                let fty = br_type(a, src, fidx, fd.ty);
+                let fdef = if fd.default >= 0 { br_expr(a, src, fidx, fd.default) } else { -1 };
+                core::Core::fields().push(core::Field {
+                    name: fnm, ty: fty, default_val: fdef,
+                    is_const: fd.mode == hast::FieldMode.Const || fd.mode == hast::FieldMode.Let,
+                    is_spec: fd.mode == hast::FieldMode.Spec, is_pad: fd.mode == hast::FieldMode.Pad,
+                    pad_size: fd.pad_size, line: br_line(src, fidx, fd.pos), doc: 0,
+                });
+                core::Core::scratch().push(core::Core::fields().len - 1);
+            }
+            core::Core::structs().push(core::SStruct {
+                name: nm, ns: ns, qname: core::qualified(ns, nm), is_root: st.root, is_tracked: st.tracked,
+                is_open: st.open, generics: core::empty(), fields: core::close(fmark), invariants: core::empty(),
+                discharge_req: -1, broken: false, unknown: false, insts: core::empty(),
+                line: l, name_at: l, end: el, doc: 0,
+            });
+            let sid = core::Core::structs().len - 1;
+            core::ns_set_struct(ns, nm, sid);
+            let nid = core::new_node(core::NodeKind.StructDecl { v: sid }, l);
+            core::finish(nid, el);
+            core::topdecls_push(nid);
+        },
+        Enum en => {
+            let ns0, nm = br_qname(a, src, en.name);
+            let ns = br_strip_global(ns0);
+            let vmark = core::Core::scratch().len;
+            for k in 0..en.variants.n {
+                let vr = a.variants[br_kid(a, en.variants, k)];
+                let vnm = core::intern(br_tok_text(a, src, vr.name));
+                let fmark = core::Core::scratch().len;
+                for j in 0..vr.fields.n {
+                    let fd = a.fields[br_kid(a, vr.fields, j)];
+                    core::Core::fields().push(core::Field {
+                        name: core::intern(br_tok_text(a, src, fd.name)),
+                        ty: br_type(a, src, fidx, fd.ty),
+                        default_val: if fd.default >= 0 { br_expr(a, src, fidx, fd.default) } else { -1 },
+                        is_const: false, is_spec: false, is_pad: false, pad_size: 0,
+                        line: br_line(src, fidx, fd.pos), doc: 0,
+                    });
+                    core::Core::scratch().push(core::Core::fields().len - 1);
+                }
+                core::Core::variants().push(core::SVariant {
+                    name: vnm, has_payload: vr.payload, fields: core::close(fmark),
+                    discharge_req: -1, line: br_line(src, fidx, vr.pos), doc: 0,
+                });
+                core::Core::scratch().push(core::Core::variants().len - 1);
+            }
+            core::Core::enums().push(core::SEnum {
+                name: nm, ns: ns, qname: core::qualified(ns, nm), is_tracked: en.tracked,
+                generics: core::empty(), variants: core::close(vmark), invariants: core::empty(),
+                broken: false, insts: core::empty(), line: l, end: el, doc: 0,
+            });
+            let eid = core::Core::enums().len - 1;
+            core::ns_set_enum(ns, nm, eid);
+            let nid = core::new_node(core::NodeKind.EnumDecl { v: eid }, l);
+            core::finish(nid, el);
+            core::topdecls_push(nid);
+        },
+        Global gv => {
+            let ns0, nm = br_qname(a, src, gv.name);
+            let ns = br_strip_global(ns0);
+            let ty = if gv.ty >= 0 { br_type(a, src, fidx, gv.ty) } else { -1 };
+            let inits = if gv.init >= 0 { core::one(br_expr(a, src, fidx, gv.init)) } else { core::empty() };
+            let nid = core::new_node(core::NodeKind.VarDecl {
+                is_var: gv.kind == hast::DeclKind.Var, is_const: false, is_global: true,
+                is_pub: dn.is_pub, by_ref: false, results: false, names: core::one(nm),
+                ns: ns, ty: ty, inits: inits, doc: 0,
+            }, l);
+            core::finish(nid, el);
+            core::ns_set_global(ns, nm, nid);
+            core::globals_push(nid);
+            core::topdecls_push(nid);
+        },
+        _ => {},
+    }
+} by {
+    runtime_check();
+}
+
+// Populates `core::Core` directly from `honki`'s parsed `hast::Ast` + `src`,
+// then runs layer splitting and type-name resolution.
+fn bridge_ast_to_core(a: const hast::Ast&, src: const u8[:], filename: const u8[:]) -> bool / { core::Core } {
+    core::ast_init();
+    core::Core::packages().push(load::package_new(core::intern("main"), core::intern("."), false));
+    let fidx = core::sources_push(core::intern(filename), core::intern(src), false);
+    core::file_pkg_push(0);
+    br_register_unit();
+    for m in 0..a.modules.len {
+        let mo = a.modules[m];
+        for k in 0..mo.decls.n {
+            br_decl(a, src, fidx, br_kid(a, mo.decls, k));
+        }
+    }
+    if core::error_count() == 0 {
+        core::split_layers();
+        core::check_namespace_names();
+    }
+    if core::error_count() == 0 {
+        resolve::resolve_type_names();
+    }
+    return core::error_count() == 0;
+} by {
+    runtime_check();
+}

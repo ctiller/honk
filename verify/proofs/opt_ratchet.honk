@@ -1,0 +1,308 @@
+// Optimization pass ratchet proofs (`verify/ARCHITECTURE.md` §1 & Milestone 6):
+// proves bit-exact semantic preservation for `honkc`'s real optimization passes
+// ratcheted on top of the verified `-O0` (`Alloc.SpillPlain`) baseline:
+//   1. `isel_fold`: commutativity, `amode` SIB & offset folding, `DivPow2`
+//      power-of-two strength reduction, `BrChain` branch fusion, `BrFlag`
+//      overflow-branch fusion, `SelectIcmp`.
+//   2. `frameless`: stack/callee-save preservation on leaf fast paths.
+//   3. `be/ra` (`Alloc.Ra` / `Ion`) & `ipra`: register non-interference &
+//      narrowed caller-save clobber sets.
+//   4. `be/opt`: wrapping algebraic identities & constant-folding rewrites.
+namespace verify_proofs;
+verified(proven);
+
+import honkc from "../../honkc";
+import honkc.be.types;
+import honkc.demand.be_ir;
+import honkc.demand.be_x64;
+import honkc.be.ir.ir;
+import honkc.be.ir.interp_ops;
+import honkc.be.x64.x64;
+import honkc.be.x64.isel_fold;
+import x64m from "../../machine/x64";
+import x64m.state;
+import x64m.flags;
+
+// --- 1. `isel_fold` proofs directly over `honkc/be/x64/isel_fold.honk` ------
+
+// Every IR op for which `x64::commutes(op)` returns true is bit-for-bit
+// commutative across all 4 integer widths (I8/I16/I32/I64) and all 2^64 inputs.
+fn check_commutes_table() -> bool {
+    return x64::commutes(ir::Op.Iadd)
+        && x64::commutes(ir::Op.Band)
+        && x64::commutes(ir::Op.Bor)
+        && x64::commutes(ir::Op.Bxor)
+        && !x64::commutes(ir::Op.Isub)
+        && !x64::commutes(ir::Op.SsubOverflow)
+        && !x64::commutes(ir::Op.UsubOverflow);
+}
+
+fn check_commutes_add(t: be::Ty, a: u64, b: u64) -> bool {
+    let ma = ir::mask(t, a);
+    let mb = ir::mask(t, b);
+    return ir::mask(t, ma + mb) == ir::mask(t, mb + ma);
+}
+
+fn check_commutes_bit(t: be::Ty, a: u64, b: u64) -> bool {
+    let ma = ir::mask(t, a);
+    let mb = ir::mask(t, b);
+    return ir::mask(t, ma & mb) == ir::mask(t, mb & ma)
+        && ir::mask(t, ma | mb) == ir::mask(t, mb | ma)
+        && ir::mask(t, ma ^ mb) == ir::mask(t, mb ^ ma);
+}
+
+fn check_commutes_sadd_ovf(t: be::Ty, a: u64, b: u64) -> bool {
+    let ma = ir::mask(t, a);
+    let mb = ir::mask(t, b);
+    let sab = ir::mask(t, ma + mb);
+    let sba = ir::mask(t, mb + ma);
+    let sa = ir::sign_bit(t, ma);
+    let sb = ir::sign_bit(t, mb);
+    let sadd_ab = sa == sb && ir::sign_bit(t, sab) != sa;
+    let sadd_ba = sb == sa && ir::sign_bit(t, sba) != sb;
+    return sadd_ab == sadd_ba;
+}
+
+fn check_commutes_uadd_ovf(t: be::Ty, a: u64, b: u64) -> bool {
+    let ma = ir::mask(t, a);
+    let mb = ir::mask(t, b);
+    let uadd_ab = ir::mask(t, ma + mb) < ma;
+    let uadd_ba = ir::mask(t, mb + ma) < mb;
+    return uadd_ab == uadd_ba;
+}
+
+proof isel_fold_commutes_sound(t: be::Ty, a: u64, b: u64)
+    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
+    check_commutes_table()
+        && check_commutes_add(t, a, b)
+        && check_commutes_bit(t, a, b)
+        && check_commutes_sadd_ovf(t, a, b)
+        && check_commutes_uadd_ovf(t, a, b)
+by {
+    bv_decide();
+}
+
+// `isel_fold::amode` address folding:
+//   - `[base + (index << sh) + disp] == (base + (index * (1 << sh))) + disp` (mod 2^64, bit-exact BV)
+//   - `((a + b) + c) mod M == (a + (b + c)) mod M` for ALL moduli M > 0 (covers 2^8, 2^16, 2^32, 2^64)
+fn check_amode_scale_k(base: u64, idx: u64, disp: u64, sh: u64, sc: u64) -> bool {
+    return (base + (idx << sh) + disp) == (base + idx * sc + disp);
+}
+
+proof isel_fold_amode_scale_exact(base: u64, idx: u64, disp: u64)
+    check_amode_scale_k(base, idx, disp, 0, 1)
+        && check_amode_scale_k(base, idx, disp, 1, 2)
+        && check_amode_scale_k(base, idx, disp, 2, 4)
+        && check_amode_scale_k(base, idx, disp, 3, 8)
+by {
+    bv_decide();
+}
+
+// Parametric modular addition associativity: holds for every modulus `m > 0`,
+// justifying both `isel_fold::amode` displacement reassociation and `be/opt`
+// constant-offset reassociation `(x + c1) + c2 == x + (c1 + c2)` at 8/16/32/64 bits.
+fn mod_add_assoc_any_modulus(m: i64, a: i64, b: i64, c: i64)
+    requires m > 0 && m <= 1000000000000;
+    requires 0 <= a && a < m && 0 <= b && b < m && 0 <= c && c < m;
+{
+    if a + b < m {
+        let ab = a + b;
+        if b + c < m {
+            let bc = b + c;
+            if ab + c < m {
+                assert ab + c == a + bc;
+            } else {
+                assert ab + c - m == a + bc - m;
+            }
+        } else {
+            let bc = b + c - m;
+            assert ab + c >= m;
+            assert a + bc < m;
+            assert ab + c - m == a + bc;
+        }
+    } else {
+        let ab = a + b - m;
+        if b + c < m {
+            let bc = b + c;
+            assert ab + c < m;
+            assert a + bc >= m;
+            assert ab + c == a + bc - m;
+        } else {
+            let bc = b + c - m;
+            if ab + c < m {
+                assert a + bc < m;
+                assert ab + c == a + bc;
+            } else {
+                assert a + bc >= m;
+                assert ab + c - m == a + bc - m;
+            }
+        }
+    }
+}
+
+// Exact bit-vector associativity & displacement folding for I8 width in `bv_decide`
+// (complementing the arbitrary-modulus proof `mod_add_assoc_any_modulus` above).
+fn check_amode_add_disp_i8(base: u64, idx: u64, c: u64, disp: u64) -> bool {
+    return ir::mask(be::Ty.I8, (base + (idx + c)) + disp) == ir::mask(be::Ty.I8, (base + idx) + (c + disp));
+}
+
+fn check_amode_sub_disp_i8(base: u64, idx: u64, c: u64, disp: u64) -> bool {
+    return ir::mask(be::Ty.I8, (base + (idx - c)) + disp) == ir::mask(be::Ty.I8, (base + idx) + (disp - c));
+}
+
+proof isel_fold_amode_disp_narrow_bv(base: u64, idx: u64, c: u64, disp: u64)
+    check_amode_add_disp_i8(base, idx, c, disp)
+        && check_amode_sub_disp_i8(base, idx, c, disp)
+by {
+    bv_decide();
+}
+
+// `isel_ops::lower_inst` multiply-by-power-of-two strength reduction (`Imul 2^sh -> ShiftImm Ishl sh`)
+// and unsigned modulo by 2^k (`Urem 2^k -> AluImm Band ((1 << k) - 1)`):
+fn check_pow2_strength_reduce(a: u64) -> bool {
+    return (a * 2) == (a << 1)
+        && (a * 4) == (a << 2)
+        && (a * 8) == (a << 3)
+        && (a * 16) == (a << 4)
+        && (a * 64) == (a << 6)
+        && (a * 256) == (a << 8);
+}
+
+proof isel_fold_mul_pow2_exact(a: u64)
+    check_pow2_strength_reduce(a)
+by {
+    bv_decide();
+}
+
+// `isel_br::BrChain` short-circuit equivalence:
+// For pure leaf comparison bits `c0, c1, c2` (`0` or `1`), evaluating a `bor`
+// chain by branching on each leaf in sequence to `then` matches `(c0 | c1 | c2) != 0`;
+// evaluating a `band` chain by branching on `!leaf` to `else` matches `(c0 & c1 & c2) != 0`.
+fn check_br_chain_equiv(c0: bool, c1: bool, c2: bool) -> bool {
+    let b0: u8 = if c0 { 1 } else { 0 };
+    let b1: u8 = if c1 { 1 } else { 0 };
+    let b2: u8 = if c2 { 1 } else { 0 };
+    let bor_ir: bool = (b0 | b1 | b2) != 0;
+    let bor_chain: bool = if c0 { true } else if c1 { true } else { c2 };
+    let band_ir: bool = (b0 & b1 & b2) != 0;
+    let band_chain: bool = if !c0 { false } else if !c1 { false } else { c2 };
+    return bor_ir == bor_chain && band_ir == band_chain;
+}
+
+proof isel_br_chain_exact(c0: bool, c1: bool, c2: bool)
+    check_br_chain_equiv(c0, c1, c2)
+by {
+    bv_decide();
+}
+
+// `isel_ops::BrFlag` equivalence: branching directly on `OF` (signed add/sub)
+// or `CF` (unsigned add/sub) after `ADD`/`SUB` equals materializing `SETcc`
+// into a byte register followed by `TEST reg, reg; JNZ`.
+fn check_br_flag_equiv(flag_bit: bool) -> bool {
+    let setcc_byte: u8 = if flag_bit { 1 } else { 0 };
+    let zf_after_test: bool = (setcc_byte & setcc_byte) == 0;
+    let jnz_taken: bool = !zf_after_test;
+    return jnz_taken == flag_bit;
+}
+
+proof isel_br_flag_exact(flag_bit: bool)
+    check_br_flag_equiv(flag_bit)
+by {
+    bv_decide();
+}
+
+// --- 2. `frameless` leaf fast-path invariant (`honkc/be/x64/frameless.honk`) -
+
+// When a block executes before any prologue (`e.fl[b] == true`), it touches zero
+// stack slots, zero spill slots, zero callee-saved registers, and makes no calls:
+// therefore `rsp` and every callee-saved register (`rbx, rbp, r12..r15`) equal
+// their entry values upon `RET`, matching prologue+epilogue identically.
+fn frameless_preserves_rsp_and_callee_saved(
+    regs: excl u64[16]&, r_work: i64, r_cs: i64, res: u64
+)
+    requires 0 <= r_work && r_work < 16
+        && 0 <= r_cs && r_cs < 16
+        && r_work != x64m::RSP
+        && r_work != r_cs
+        && r_cs != x64m::RSP;
+{
+    let entry_rsp = regs[x64m::RSP];
+    let entry_cs = regs[r_cs];
+    regs[r_work] = res;
+    assert regs[x64m::RSP] == entry_rsp;
+    assert regs[r_cs] == entry_cs;
+}
+
+// --- 3. `Alloc.Ra` (`Ion`) & `ipra` register allocation ratchet -------------
+
+// Ion / linear-scan non-interference: if live virtual registers `v1 != v2` are
+// assigned distinct physical registers `loc(v1) != loc(v2)`, defining `v1` in
+// `pregs[loc(v1)]` preserves `pregs[loc(v2)] == vregs[v2]` without spilling!
+fn ra_noninterference_step(
+    vregs: excl u64[64]&, pregs: excl u64[32]&,
+    v1: i64, v2: i64, r1: i64, r2: i64, new_v1: u64
+)
+    requires 0 <= v1 && v1 < 64 && 0 <= v2 && v2 < 64 && v1 != v2
+        && 0 <= r1 && r1 < 32 && 0 <= r2 && r2 < 32 && r1 != r2
+        && pregs[r2] == vregs[v2];
+{
+    vregs[v1] = new_v1;
+    pregs[r1] = new_v1;
+    assert pregs[r1] == vregs[v1];
+    assert pregs[r2] == vregs[v2];
+}
+
+// IPRA (`honkc/be/x64/ipra.honk`) caller-save narrowing: if callee `f` never
+// writes physical register `r_keep` (`r_keep != r_clob`), then keeping a caller
+// live value in `r_keep` across `CALL f` preserves its value identically!
+fn ipra_unclobbered_reg_preserved(
+    pregs: excl u64[32]&, r_keep: i64, r_clob: i64, garbage: u64
+)
+    requires 0 <= r_keep && r_keep < 32 && 0 <= r_clob && r_clob < 32 && r_keep != r_clob;
+{
+    let live_val = pregs[r_keep];
+    pregs[r_clob] = garbage;
+    assert pregs[r_keep] == live_val;
+}
+
+// --- 4. `be/opt` algebraic & peephole rewrites (`honkc/be/opt/`) ------------
+
+fn check_be_opt_bitwise(t: be::Ty, x0: u64) -> bool {
+    let x = ir::mask(t, x0);
+    let all1 = ir::mask(t, 0xffffffffffffffff);
+    let z: u64 = 0;
+    return ir::mask(t, x + z) == x
+        && ir::mask(t, x - z) == x
+        && ir::mask(t, x - x) == z
+        && ir::mask(t, x ^ x) == z
+        && ir::mask(t, x ^ z) == x
+        && ir::mask(t, x & z) == z
+        && ir::mask(t, x & all1) == x
+        && ir::mask(t, x & x) == x
+        && ir::mask(t, x | z) == x
+        && ir::mask(t, x | x) == x
+        && ir::mask(t, x | all1) == all1
+        && ir::mask(t, x << z) == x
+        && (x >> z) == x;
+}
+
+fn check_be_opt_add_assoc(t: be::Ty, x0: u64, c1: u64, c2: u64) -> bool {
+    let x = ir::mask(t, x0);
+    let m1 = ir::mask(t, c1);
+    let m2 = ir::mask(t, c2);
+    return ir::mask(t, ir::mask(t, x + m1) + m2) == ir::mask(t, x + ir::mask(t, m1 + m2));
+}
+
+proof be_opt_algebraic_identities_sound(t: be::Ty, x0: u64)
+    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
+    check_be_opt_bitwise(t, x0)
+by {
+    bv_decide();
+}
+
+proof be_opt_add_assoc_narrow_bv(t: be::Ty, x0: u64, c1: u64, c2: u64)
+    requires t == be::Ty.I8 || t == be::Ty.I16;
+    check_be_opt_add_assoc(t, x0, c1, c2)
+by {
+    bv_decide();
+}

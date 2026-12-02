@@ -1,0 +1,646 @@
+// Executable semantics for L1 (elaborated monomorphic `honkc/core` FnSpecs
+// after `erase -> le -> tc -> opt(0, false)`), over the vertical-slice core
+// (verify/ARCHITECTURE.md §2). Pure arithmetic/cast helpers live in l1_ops.honk.
+namespace verify;
+
+import binary;
+import honkc from "../honkc";
+import honkc.demand.core;
+import honkc.core.core;
+import honkc.core.list;
+import honkc.core.builtins;
+import honkc.core.core_ast_nodes;
+import honkc.core.core_ast_decls;
+import honkc.core.core_ast_names;
+import honkc.core.core_ast_vec;
+import honkc.be.types;
+import honkc.demand.be_ir;
+import honkc.be.ir.interp_ops;
+import honkc.be.x64.vcode_ops;
+import .l1_ops;
+
+root struct L1State {
+    cells: u64[>..] = [],
+    vcell: i64[>..] = [],
+    save_vd: i64[>..] = [],
+    save_old: i64[>..] = [],
+    fuel: i64 = 0,
+    depth: i64 = 0,
+}
+
+fn l1_alloc_cell(st: L1State&, v: u64) -> i64 {
+    let id = st.cells.len;
+    st.cells.push(v);
+    return id;
+}
+
+fn l1_bind_vd(st: L1State&, vd: i64, v: u64) {
+    while st.vcell.len <= vd {
+        st.vcell.push(-1);
+    }
+    st.save_vd.push(vd);
+    st.save_old.push(st.vcell[vd]);
+    st.vcell[vd] = l1_alloc_cell(st, v);
+} by {
+    runtime_check();
+}
+
+fn l1_unbind_to(st: excl L1State&, mark: i64) {
+    while st.save_vd.len > mark {
+        let vd = st.save_vd.pop();
+        let old = st.save_old.pop();
+        st.vcell[vd] = old;
+    }
+} by {
+    runtime_check();
+}
+
+fn l1_place_cell(st: const L1State&, vd: i64) -> i64 / { core::Core } {
+    let c = st.vcell[vd];
+    if l1_is_ref_ty(core::Core::vardefs()[vd].ty) {
+        return st.cells[c] as! i64;
+    }
+    return c;
+} by {
+    runtime_check();
+}
+
+fn l1_deref_ty(tid: i64) -> i64 / { core::Core } {
+    if tid < 0 { return -1; }
+    match core::Core::types()[tid].kind {
+        Ref r => { return r.sub; },
+        _ => { return tid; },
+    }
+} by {
+    runtime_check();
+}
+
+fn l1_struct_field_idx(tid0: i64, fname: i64) -> i64, i64 / { core::Core } {
+    let tid = l1_deref_ty(tid0);
+    if tid < 0 { return -1, -1; }
+    match core::Core::types()[tid].kind {
+        Struct s => {
+            let st = core::Core::structs()[s.st];
+            for k in 0..core::len(st.fields) {
+                let fd = core::Core::fields()[core::at(st.fields, k)];
+                if fd.name == fname {
+                    return k, fd.ty;
+                }
+            }
+        },
+        _ => {},
+    }
+    return -1, -1;
+} by {
+    runtime_check();
+}
+
+fn l1_is_aggregate(tid0: i64) -> bool / { core::Core } {
+    let tid = l1_deref_ty(tid0);
+    if tid < 0 { return false; }
+    match core::Core::types()[tid].kind {
+        Struct _ => { return true; },
+        Array _ => { return true; },
+        _ => { return false; },
+    }
+} by {
+    runtime_check();
+}
+
+fn l1_clone_val(st: L1State&, tid: i64, v: u64) -> u64 / { core::Core } {
+    if tid < 0 { return v; }
+    match core::Core::types()[tid].kind {
+        Struct s => {
+            let nf = core::len(core::Core::structs()[s.st].fields);
+            let src = v as! i64;
+            let dst = st.cells.len;
+            for k in 0..nf { st.cells.push(st.cells[src + k]); }
+            return dst as! u64;
+        },
+        Array ar => {
+            let src = v as! i64;
+            let n = st.cells[src] as! i64;
+            let dst = st.cells.len;
+            st.cells.push(n as! u64);
+            for k in 0..n { st.cells.push(st.cells[src + 1 + k]); }
+            return dst as! u64;
+        },
+        _ => { return v; },
+    }
+} by {
+    runtime_check();
+}
+
+// Resolves an lvalue expression (Ident, Dot field, or Index element) to its cell id, type, and signal.
+fn l1_eval_lval(st: excl L1State&, nid: i64) -> i64, i64, L1Res / { core::Core } {
+    let n = core::Core::nodes()[nid];
+    if n.vdef >= 0 {
+        let vd_ty = core::Core::vardefs()[n.vdef].ty;
+        let pc = l1_place_cell(st, n.vdef);
+        return pc, l1_deref_ty(vd_ty), L1Res { sig: L1_NORM };
+    }
+    match n.kind {
+        Dot d => {
+            let ob_ty = core::Core::nodes()[d.obj].expr_type;
+            let fidx, fty = l1_struct_field_idx(ob_ty, d.name);
+            if fidx < 0 { return -1, -1, L1Res { sig: L1_ERR }; }
+            let base_c, _, br = l1_eval_lval(excl st, d.obj);
+            if br.sig != L1_NORM { return -1, -1, br; }
+            let base = if l1_is_aggregate(ob_ty) { st.cells[base_c] as! i64 } else { base_c };
+            return base + fidx, fty, L1Res { sig: L1_NORM };
+        },
+        Index ix => {
+            let ob_ty = l1_deref_ty(core::Core::nodes()[ix.obj].expr_type);
+            var elem_ty = n.expr_type;
+            match core::Core::types()[ob_ty].kind {
+                Array ar => { elem_ty = ar.sub; },
+                _ => {},
+            }
+            let base_c, _, br = l1_eval_lval(excl st, ix.obj);
+            if br.sig != L1_NORM { return -1, -1, br; }
+            let ir_ = l1_eval(excl st, ix.idx);
+            if ir_.sig != L1_NORM { return -1, -1, ir_; }
+            let ibt, isig, _ = l1_int_info(core::Core::nodes()[ix.idx].expr_type);
+            let idx = if isig { ir::sx(ibt, ir_.val) } else { ir::mask(ibt, ir_.val) as! i64 };
+            let arr_base = st.cells[base_c] as! i64;
+            let alen = st.cells[arr_base] as! i64;
+            if idx < 0 || idx >= alen {
+                return -1, -1, L1Res { sig: L1_CHECK, ck: VCK_INDEX };
+            }
+            return arr_base + 1 + idx, elem_ty, L1Res { sig: L1_NORM };
+        },
+        _ => { return -1, -1, L1Res { sig: L1_ERR }; },
+    }
+} by {
+    runtime_check();
+}
+
+fn l1_call_spec(st: excl L1State&, sp: i64, arg_vals: const u64[:]) -> L1Res / { core::Core } {
+    if st.depth >= 1024 {
+        return L1Res { sig: L1_ERR };
+    }
+    let s = core::spec_at(sp);
+    if s.body < 0 {
+        return L1Res { sig: L1_ERR };
+    }
+    st.depth += 1;
+    let mark = st.save_vd.len;
+    for k in 0..core::len(s.params) {
+        let vd = core::at(s.params, k);
+        let av = if k < arg_vals.len { arg_vals[k] } else { 0 };
+        l1_bind_vd(st, vd, av);
+    }
+    var r = l1_eval(excl st, s.body);
+    if r.sig == L1_RET {
+        r = L1Res { sig: L1_NORM, val: r.val };
+    }
+    l1_unbind_to(excl st, mark);
+    st.depth -= 1;
+    return r;
+} by {
+    runtime_check();
+}
+
+fn l1_eval(st: excl L1State&, nid: i64) -> L1Res / { core::Core } {
+    if nid < 0 {
+        return L1Res { sig: L1_NORM, val: 0 };
+    }
+    if st.fuel <= 0 {
+        return L1Res { sig: L1_FUEL };
+    }
+    st.fuel -= 1;
+    let n = core::Core::nodes()[nid];
+    match n.kind {
+        IntLit il => {
+            let bt, _, _ = l1_int_info(n.expr_type);
+            return L1Res { sig: L1_NORM, val: ir::mask(bt, il.val as! u64) };
+        },
+        FltLit fl => {
+            let fty, _ = l1_float_info(n.expr_type);
+            let bits = if fty == be::Ty.F32 {
+                ::binary::bits_of_f32(fl.val as f32) as u64
+            } else {
+                ::binary::bits_of_f64(fl.val)
+            };
+            return L1Res { sig: L1_NORM, val: bits };
+        },
+        BoolLit bl => {
+            return L1Res { sig: L1_NORM, val: if bl.v { 1 } else { 0 } };
+        },
+        NullLit => {
+            return L1Res { sig: L1_NORM, val: 0 };
+        },
+        StructLit sl => {
+            let tid = l1_deref_ty(n.expr_type);
+            var nf = 0;
+            var sid = -1;
+            var si_id = -1;
+            match core::Core::types()[tid].kind {
+                Struct s => {
+                    si_id = s.inst;
+                    sid = s.st;
+                    nf = core::len(core::Core::structs()[sid].fields);
+                },
+                _ => {},
+            }
+            if sid < 0 { return L1Res { sig: L1_NORM, val: 0 }; }
+            let base = st.cells.len;
+            for _ in 0..nf { st.cells.push(0); }
+            let fields = core::Core::structs()[sid].fields;
+            for k in 0..core::len(sl.inits) {
+                let fi = core::Core::inits()[core::at(sl.inits, k)];
+                let vr = l1_eval(excl st, fi.val);
+                if vr.sig != L1_NORM { return vr; }
+                for fk in 0..nf {
+                    let fd = core::Core::fields()[core::at(fields, fk)];
+                    if fd.name == fi.name {
+                        st.cells[base + fk] = l1_coerce(vr.val, core::Core::nodes()[fi.val].expr_type, fd.ty);
+                        break;
+                    }
+                }
+            }
+            return L1Res { sig: L1_NORM, val: base as! u64 };
+        },
+        ArrayLit al => {
+            if al.fill_val >= 0 {
+                let vr = l1_eval(excl st, al.fill_val);
+                if vr.sig != L1_NORM { return vr; }
+                var cnt = 0;
+                match core::Core::types()[l1_deref_ty(n.expr_type)].kind {
+                    Array ar => { cnt = ar.size; },
+                    _ => {},
+                }
+                let base = st.cells.len;
+                st.cells.push(cnt as! u64);
+                for _ in 0..cnt { st.cells.push(vr.val); }
+                return L1Res { sig: L1_NORM, val: base as! u64 };
+            }
+            let cnt = core::len(al.elems);
+            var vals: u64[64] = [0; 64];
+            for k in 0..cnt {
+                let er = l1_eval(excl st, core::at(al.elems, k));
+                if er.sig != L1_NORM { return er; }
+                vals[k] = er.val;
+            }
+            let base = st.cells.len;
+            st.cells.push(cnt as! u64);
+            for k in 0..cnt { st.cells.push(vals[k]); }
+            return L1Res { sig: L1_NORM, val: base as! u64 };
+        },
+        Dot d => {
+            // 1. Unit enum variant tag (`E.Variant`)
+            let dt = l1_deref_ty(n.expr_type);
+            if dt >= 0 {
+                match core::Core::types()[dt].kind {
+                    Enum en => {
+                        let se = core::Core::enums()[en.en];
+                        for vk in 0..core::len(se.variants) {
+                            if core::Core::variants()[core::at(se.variants, vk)].name == d.name {
+                                return L1Res { sig: L1_NORM, val: vk as! u64 };
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            // 2. Fixed array `.len`
+            let ob_ty = l1_deref_ty(core::Core::nodes()[d.obj].expr_type);
+            if ob_ty >= 0 {
+                match core::Core::types()[ob_ty].kind {
+                    Array ar => {
+                        if core::text(d.name) == "len" {
+                            return L1Res { sig: L1_NORM, val: ar.size as! u64 };
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            // 3. Struct field read
+            let fidx, _ = l1_struct_field_idx(core::Core::nodes()[d.obj].expr_type, d.name);
+            if fidx < 0 { return L1Res { sig: L1_ERR }; }
+            let or_ = l1_eval(excl st, d.obj);
+            if or_.sig != L1_NORM { return or_; }
+            let ob_raw = or_.val as! i64;
+            let base = if l1_is_ref_ty(core::Core::nodes()[d.obj].expr_type) { st.cells[ob_raw] as! i64 } else { ob_raw };
+            return L1Res { sig: L1_NORM, val: st.cells[base + fidx] };
+        },
+        Index ix => {
+            let or_ = l1_eval(excl st, ix.obj);
+            if or_.sig != L1_NORM { return or_; }
+            let ir_ = l1_eval(excl st, ix.idx);
+            if ir_.sig != L1_NORM { return ir_; }
+            let ibt, isig, _ = l1_int_info(core::Core::nodes()[ix.idx].expr_type);
+            let idx = if isig { ir::sx(ibt, ir_.val) } else { ir::mask(ibt, ir_.val) as! i64 };
+            let ob_raw = or_.val as! i64;
+            let arr_base = if l1_is_ref_ty(core::Core::nodes()[ix.obj].expr_type) { st.cells[ob_raw] as! i64 } else { ob_raw };
+            let alen = st.cells[arr_base] as! i64;
+            if idx < 0 || idx >= alen {
+                return L1Res { sig: L1_CHECK, ck: VCK_INDEX };
+            }
+            return L1Res { sig: L1_NORM, val: st.cells[arr_base + 1 + idx] };
+        },
+        MatchExpr me => {
+            let sr = l1_eval(excl st, me.scrutinee);
+            if sr.sig != L1_NORM { return sr; }
+            for ak in 0..core::len(me.arms) {
+                let arm = core::Core::arms()[core::at(me.arms, ak)];
+                var matched = false;
+                if arm.pat >= 0 && core::Core::patterns()[arm.pat].is_wildcard {
+                    matched = true;
+                } else if core::len(arm.variants) > 0 {
+                    for vk in 0..core::len(arm.variants) {
+                        if (core::at(arm.variants, vk) as! u64) == sr.val { matched = true; break; }
+                    }
+                } else if core::len(arm.ranges) > 0 {
+                    let sv = sr.val as! i64;
+                    for rk in 0..core::len(arm.ranges) {
+                        let rg = core::Core::armranges()[core::at(arm.ranges, rk)];
+                        if sv >= rg.lo && sv <= rg.hi { matched = true; break; }
+                    }
+                }
+                if matched { return l1_eval(excl st, arm.body); }
+            }
+            return L1Res { sig: L1_NORM, val: 0 };
+        },
+        Ident id => {
+            if n.vdef >= 0 {
+                let pc = l1_place_cell(st, n.vdef);
+                if l1_is_ref_ty(n.expr_type) {
+                    return L1Res { sig: L1_NORM, val: pc as! u64 };
+                }
+                return L1Res { sig: L1_NORM, val: st.cells[pc] };
+            }
+            return L1Res { sig: L1_ERR };
+        },
+        Unary u => {
+            if u.op == core::TType.BitAnd {
+                let sub_vd = core::Core::nodes()[u.expr].vdef;
+                if sub_vd >= 0 {
+                    return L1Res { sig: L1_NORM, val: l1_place_cell(st, sub_vd) as! u64 };
+                }
+                let sub = l1_eval(excl st, u.expr);
+                if sub.sig != L1_NORM { return sub; }
+                return L1Res { sig: L1_NORM, val: l1_alloc_cell(st, sub.val) as! u64 };
+            }
+            let sub = l1_eval(excl st, u.expr);
+            if sub.sig != L1_NORM { return sub; }
+            if u.op == core::TType.Not {
+                return L1Res { sig: L1_NORM, val: if (sub.val & 1) == 0 { 1 } else { 0 } };
+            }
+            let bt, sig, _ = l1_int_info(n.expr_type);
+            if u.op == core::TType.BitNot {
+                return L1Res { sig: L1_NORM, val: ir::mask(bt, ~sub.val) };
+            }
+            if u.op == core::TType.Minus {
+                let fty, is_flt = l1_float_info(n.expr_type);
+                if is_flt {
+                    return L1Res { sig: L1_NORM, val: ir::float_unary(ir::Op.Fneg, fty, sub.val) };
+                }
+                if sig {
+                    let rv, ovf = x64::vc_ovf(ir::Op.SsubOverflow, bt, 0, sub.val);
+                    if ovf != 0 { return L1Res { sig: L1_CHECK, ck: VCK_OVERFLOW }; }
+                    return L1Res { sig: L1_NORM, val: rv };
+                }
+                let zero: u64 = 0;
+                return L1Res { sig: L1_NORM, val: ir::mask(bt, zero - sub.val) };
+            }
+            return L1Res { sig: L1_ERR };
+        },
+        Binary b => {
+            if b.op == core::TType.AndAnd {
+                let lr = l1_eval(excl st, b.lhs);
+                if lr.sig != L1_NORM { return lr; }
+                if (lr.val & 1) == 0 { return L1Res { sig: L1_NORM, val: 0 }; }
+                return l1_eval(excl st, b.rhs);
+            }
+            if b.op == core::TType.OrOr {
+                let lr = l1_eval(excl st, b.lhs);
+                if lr.sig != L1_NORM { return lr; }
+                if (lr.val & 1) != 0 { return L1Res { sig: L1_NORM, val: 1 }; }
+                return l1_eval(excl st, b.rhs);
+            }
+            let lr = l1_eval(excl st, b.lhs);
+            if lr.sig != L1_NORM { return lr; }
+            let rr = l1_eval(excl st, b.rhs);
+            if rr.sig != L1_NORM { return rr; }
+            let lt = core::Core::nodes()[b.lhs].expr_type;
+            let rt = core::Core::nodes()[b.rhs].expr_type;
+            let cmp_ty = if b.op == core::TType.Eq || b.op == core::TType.Neq || b.op == core::TType.Lt
+                || b.op == core::TType.LtEq || b.op == core::TType.Gt || b.op == core::TType.GtEq {
+                let lbt, _, _ = l1_int_info(lt);
+                let rbt, _, _ = l1_int_info(rt);
+                if be::ty_size(rbt) > be::ty_size(lbt) { rt } else { lt }
+            } else {
+                n.expr_type
+            };
+            let lv = l1_coerce(lr.val, lt, cmp_ty);
+            let rv = if b.op == core::TType.Shl || b.op == core::TType.Shr {
+                rr.val
+            } else {
+                l1_coerce(rr.val, rt, cmp_ty)
+            };
+            return l1_binop(b.op, n.expr_type, cmp_ty, lv, rv);
+        },
+        AsCast ac => {
+            let sr = l1_eval(excl st, ac.expr);
+            if sr.sig != L1_NORM { return sr; }
+            return l1_cast(sr.val, core::Core::nodes()[ac.expr].expr_type, n.expr_type, ac.unchecked);
+        },
+        Block blk => {
+            let mark = st.save_vd.len;
+            for k in 0..core::len(blk.stmts) {
+                let sr = l1_eval(excl st, core::at(blk.stmts, k));
+                if sr.sig != L1_NORM {
+                    l1_unbind_to(excl st, mark);
+                    return sr;
+                }
+            }
+            var res = L1Res { sig: L1_NORM, val: 0 };
+            if blk.tail >= 0 {
+                res = l1_eval(excl st, blk.tail);
+            }
+            l1_unbind_to(excl st, mark);
+            return res;
+        },
+        EarlyBlock eb => {
+            let r = l1_eval(excl st, eb.v);
+            if r.sig == L1_BRK { return L1Res { sig: L1_NORM, val: r.val }; }
+            return r;
+        },
+        InlineBlock ib => {
+            let r = l1_eval(excl st, ib.body);
+            if r.sig == L1_RET { return L1Res { sig: L1_NORM, val: r.val }; }
+            return r;
+        },
+        IfExpr ie => {
+            let cr = l1_eval(excl st, ie.cond);
+            if cr.sig != L1_NORM { return cr; }
+            if (cr.val & 1) != 0 { return l1_eval(excl st, ie.then_b); }
+            if ie.else_b >= 0 { return l1_eval(excl st, ie.else_b); }
+            return L1Res { sig: L1_NORM, val: 0 };
+        },
+        While w => {
+            while true {
+                let cr = l1_eval(excl st, w.cond);
+                if cr.sig != L1_NORM { return cr; }
+                if (cr.val & 1) == 0 { return L1Res { sig: L1_NORM, val: 0 }; }
+                let br = l1_eval(excl st, w.body);
+                if br.sig == L1_BRK { return L1Res { sig: L1_NORM, val: br.val }; }
+                if br.sig != L1_NORM && br.sig != L1_CONT { return br; }
+            }
+            return L1Res { sig: L1_NORM, val: 0 };
+        },
+        LoopExpr lp => {
+            while true {
+                let br = l1_eval(excl st, lp.body);
+                if br.sig == L1_BRK { return L1Res { sig: L1_NORM, val: br.val }; }
+                if br.sig != L1_NORM && br.sig != L1_CONT { return br; }
+            }
+            return L1Res { sig: L1_NORM, val: 0 };
+        },
+        Return r => {
+            var v: u64 = 0;
+            if core::len(r.vals) > 0 {
+                let vr = l1_eval(excl st, core::at(r.vals, 0));
+                if vr.sig != L1_NORM { return vr; }
+                v = vr.val;
+            }
+            return L1Res { sig: L1_RET, val: v };
+        },
+        Break brk => {
+            var v: u64 = 0;
+            if brk.v >= 0 {
+                let vr = l1_eval(excl st, brk.v);
+                if vr.sig != L1_NORM { return vr; }
+                v = vr.val;
+            }
+            return L1Res { sig: L1_BRK, val: v };
+        },
+        Continue => {
+            return L1Res { sig: L1_CONT };
+        },
+        VarDecl vd => {
+            let defs = core::defs_of(nid);
+            for k in 0..core::len(defs) {
+                let d = core::at(defs, k);
+                var iv: u64 = 0;
+                if k < core::len(vd.inits) {
+                    let in_n = core::at(vd.inits, k);
+                    let ir_ = l1_eval(excl st, in_n);
+                    if ir_.sig != L1_NORM { return ir_; }
+                    iv = l1_clone_val(st, core::Core::vardefs()[d].ty, l1_coerce(ir_.val, core::Core::nodes()[in_n].expr_type, core::Core::vardefs()[d].ty));
+                }
+                l1_bind_vd(st, d, iv);
+            }
+            return L1Res { sig: L1_NORM, val: 0 };
+        },
+        Assign asg => {
+            let pc, lt, lr = l1_eval_lval(excl st, asg.lhs);
+            if lr.sig != L1_NORM { return lr; }
+            let rr = l1_eval(excl st, asg.rhs);
+            if rr.sig != L1_NORM { return rr; }
+            let rt = core::Core::nodes()[asg.rhs].expr_type;
+            if asg.op == core::TType.Assign {
+                st.cells[pc] = l1_clone_val(st, lt, l1_coerce(rr.val, rt, lt));
+                return L1Res { sig: L1_NORM, val: 0 };
+            }
+            let bop = l1_base_assign(asg.op);
+            let rv = if bop == core::TType.Shl || bop == core::TType.Shr {
+                rr.val
+            } else {
+                l1_coerce(rr.val, rt, lt)
+            };
+            let br = l1_binop(bop, lt, lt, st.cells[pc], rv);
+            if br.sig != L1_NORM { return br; }
+            st.cells[pc] = br.val;
+            return L1Res { sig: L1_NORM, val: 0 };
+        },
+        IncDec inc => {
+            let pc, lt, lr = l1_eval_lval(excl st, inc.lhs);
+            if lr.sig != L1_NORM { return lr; }
+            let bop = if inc.op == core::TType.Inc { core::TType.Plus } else { core::TType.Minus };
+            let br = l1_binop(bop, lt, lt, st.cells[pc], 1);
+            if br.sig != L1_NORM { return br; }
+            st.cells[pc] = br.val;
+            return L1Res { sig: L1_NORM, val: 0 };
+        },
+        Call c => {
+            let ci_id = n.call_info;
+            if ci_id < 0 { return L1Res { sig: L1_ERR }; }
+            let ci = core::Core::callinfos()[ci_id];
+            if ci.builtin >= 0 {
+                if ci.builtin == core::kind_index(core::BuiltinKind.Abort) {
+                    return L1Res { sig: L1_ABORT };
+                }
+                return L1Res { sig: L1_ERR };
+            }
+            let sp = ci.spec_;
+            if sp < 0 { return L1Res { sig: L1_ERR }; }
+            let s = core::spec_at(sp);
+            var vals: u64[16] = [0; 16];
+            let nargs = core::len(c.args);
+            for k in 0..nargs {
+                let ae = core::at(c.args, k);
+                let pt = core::at(s.arg_types, k);
+                if l1_is_ref_ty(pt) {
+                    let lc, _, lrr = l1_eval_lval(excl st, ae);
+                    if lrr.sig == L1_NORM {
+                        vals[k] = lc as! u64;
+                        continue;
+                    }
+                    if lrr.sig != L1_ERR { return lrr; }
+                }
+                let ar = l1_eval(excl st, ae);
+                if ar.sig != L1_NORM { return ar; }
+                vals[k] = if l1_is_ref_ty(pt) {
+                    ar.val
+                } else {
+                    l1_clone_val(st, pt, l1_coerce(ar.val, core::Core::nodes()[ae].expr_type, pt))
+                };
+            }
+            return l1_call_spec(excl st, sp, vals[..nargs]);
+        },
+        FnDecl fd => {
+            return L1Res { sig: L1_NORM, val: 0 };
+        },
+        _ => {
+            return L1Res { sig: L1_ERR };
+        },
+    }
+} by {
+    runtime_check();
+}
+
+fn l1_run_main(fuel: i64) -> VerifyOut / { core::Core } {
+    let mf = core::main_function();
+    if mf < 0 || core::len(core::Core::functions()[mf].specs) == 0 {
+        return VerifyOut { kind: VOUT_ERR };
+    }
+    let sp = core::at(core::Core::functions()[mf].specs, 0);
+    var st = L1State { fuel: fuel };
+    for gn in core::Core::v_globals() {
+        let gr = l1_eval(excl st, gn);
+        if gr.sig != L1_NORM {
+            if gr.sig == L1_CHECK { return VerifyOut { kind: VOUT_CHECK, ck: gr.ck }; }
+            if gr.sig == L1_ABORT { return VerifyOut { kind: VOUT_ABORT }; }
+            return VerifyOut { kind: VOUT_ERR };
+        }
+    }
+    let empty: u64[0] = [];
+    let r = l1_call_spec(excl st, sp, empty[..]);
+    if r.sig == L1_NORM || r.sig == L1_RET {
+        let rets = core::spec_at(sp).rets;
+        var out_v: u64 = 0;
+        if core::len(rets) == 1 {
+            let bt, sig, _ = l1_int_info(core::at(rets, 0));
+            out_v = if sig { ir::sx(bt, r.val) as! u64 } else { ir::mask(bt, r.val) };
+        }
+        return VerifyOut { kind: VOUT_OK, val: out_v };
+    }
+    if r.sig == L1_CHECK { return VerifyOut { kind: VOUT_CHECK, ck: r.ck }; }
+    if r.sig == L1_ABORT { return VerifyOut { kind: VOUT_ABORT }; }
+    if r.sig == L1_FUEL { return VerifyOut { kind: VOUT_FUEL }; }
+    return VerifyOut { kind: VOUT_ERR };
+} by {
+    runtime_check();
+}

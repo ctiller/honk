@@ -1,0 +1,353 @@
+// Pure L1 scalar/cast/arithmetic/comparison helpers (split from l1_interp.honk).
+namespace verify;
+
+import honkc from "../honkc";
+import honkc.demand.core;
+import honkc.core.core;
+import honkc.core.core_ast_ints;
+import honkc.core.core_ast_token;
+import honkc.be.types;
+import honkc.demand.be_ir;
+import honkc.be.ir.interp_ops;
+import honkc.be.x64.vcode_ops;
+
+// Uniform semantic outcome across all 6 layers (L0..L5).
+let VOUT_OK: i64 = 0;
+let VOUT_CHECK: i64 = 1;
+let VOUT_ABORT: i64 = 2;
+let VOUT_FUEL: i64 = 3;
+let VOUT_ERR: i64 = 4;
+
+// Check kinds matching honki/run/value.honk CK_*.
+let VCK_NONE: i64 = 0;
+let VCK_OVERFLOW: i64 = 1;
+let VCK_DIVIDE: i64 = 2;
+let VCK_CONVERT: i64 = 3;
+let VCK_INDEX: i64 = 6;
+
+// Internal L1 control-flow signal.
+let L1_NORM: i64 = 0;
+let L1_RET: i64 = 1;
+let L1_BRK: i64 = 2;
+let L1_CONT: i64 = 3;
+let L1_CHECK: i64 = 4;
+let L1_ABORT: i64 = 5;
+let L1_FUEL: i64 = 6;
+let L1_ERR: i64 = 7;
+
+struct L1Res {
+    sig: i64 = 0,
+    val: u64 = 0,
+    ck: i64 = 0,
+}
+
+struct VerifyOut {
+    kind: i64 = 0,   // VOUT_*
+    val: u64 = 0,
+    ck: i64 = 0,     // VCK_*
+}
+
+fn l1_int_info(tid: i64) -> be::Ty, bool, bool / { core::Core } {
+    if tid < 0 {
+        return be::Ty.I64, false, false;
+    }
+    var t = tid;
+    match core::Core::types()[t].kind {
+        Ref r => {
+            t = r.sub;
+        },
+        _ => {},
+    }
+    match core::Core::types()[t].kind {
+        PrimInt p => {
+            let ty = match p.v {
+                I8, U8 => be::Ty.I8,
+                I16, U16 => be::Ty.I16,
+                I32, U32 => be::Ty.I32,
+                _ => be::Ty.I64,
+            };
+            return ty, !core::intstorage_is_unsigned(p.v), true;
+        },
+        PrimBool => {
+            return be::Ty.I8, false, false;
+        },
+        _ => {
+            return be::Ty.I64, false, false;
+        },
+    }
+} by {
+    runtime_check();
+}
+
+fn l1_float_info(tid: i64) -> be::Ty, bool / { core::Core } {
+    if tid < 0 { return be::Ty.F64, false; }
+    var t = tid;
+    match core::Core::types()[t].kind {
+        Ref r => { t = r.sub; },
+        _ => {},
+    }
+    match core::Core::types()[t].kind {
+        PrimFloat pf => {
+            return if pf.is_f32 { be::Ty.F32 } else { be::Ty.F64 }, true;
+        },
+        _ => { return be::Ty.F64, false; },
+    }
+} by {
+    runtime_check();
+}
+
+fn l1_is_ref_ty(tid: i64) -> bool / { core::Core } {
+    if tid < 0 {
+        return false;
+    }
+    match core::Core::types()[tid].kind {
+        Ref r => {
+            return true;
+        },
+        _ => {
+            return false;
+        },
+    }
+} by {
+    runtime_check();
+}
+
+fn l1_coerce(v: u64, from_ty: i64, to_ty: i64) -> u64 / { core::Core } {
+    if from_ty < 0 || to_ty < 0 {
+        return v;
+    }
+    let fbt, fsig, fint = l1_int_info(from_ty);
+    let tbt, tsig, tint = l1_int_info(to_ty);
+    if !fint || !tint {
+        return v;
+    }
+    if fsig {
+        return ir::mask(tbt, ir::sx(fbt, v) as! u64);
+    }
+    return ir::mask(tbt, ir::mask(fbt, v));
+}
+
+fn l1_cast(v: u64, from_ty: i64, to_ty: i64, unchecked: bool) -> L1Res / { core::Core } {
+    let fflt, is_ff = l1_float_info(from_ty);
+    let tflt, is_tf = l1_float_info(to_ty);
+    let fbt, fsig, fint = l1_int_info(from_ty);
+    let tbt, tsig, tint = l1_int_info(to_ty);
+    if is_ff || is_tf {
+        if is_ff && is_tf {
+            if fflt == tflt { return L1Res { sig: L1_NORM, val: v }; }
+            let iop = if tflt == be::Ty.F64 { ir::Op.Fpromote } else { ir::Op.Fdemote };
+            let r, _ = ir::convert_value(iop, fflt, tflt, v);
+            return L1Res { sig: L1_NORM, val: r };
+        }
+        if fint && is_tf {
+            let iop = if fsig { ir::Op.FcvtFromSint } else { ir::Op.FcvtFromUint };
+            let r, _ = ir::convert_value(iop, fbt, tflt, v);
+            return L1Res { sig: L1_NORM, val: r };
+        }
+        if is_ff && tint {
+            let iop = if tsig {
+                if unchecked { ir::Op.FcvtToSintSat } else { ir::Op.FcvtToSint }
+            } else if unchecked {
+                ir::Op.FcvtToUintSat
+            } else {
+                ir::Op.FcvtToUint
+            };
+            let r, tr = ir::convert_value(iop, fflt, tbt, v);
+            if tr != 0 { return L1Res { sig: L1_CHECK, ck: VCK_CONVERT }; }
+            return L1Res { sig: L1_NORM, val: r };
+        }
+        return L1Res { sig: L1_NORM, val: v };
+    }
+    if !fint && !tint {
+        return L1Res { sig: L1_NORM, val: v };
+    }
+    if !fint && tint {
+        let b: u64 = if (v & 1) != 0 {
+            1
+        } else {
+            0
+        };
+        return L1Res { sig: L1_NORM, val: b };
+    }
+    if fint && !tint {
+        return L1Res { sig: L1_NORM, val: if ir::mask(fbt, v) != 0 {
+            1
+        } else {
+            0
+        } };
+    }
+    if !unchecked {
+        let tb = be::ty_size(tbt) * 8;
+        if fsig {
+            let sv = ir::sx(fbt, v);
+            if tsig {
+                let lo: i64 = if tb == 64 {
+                    -9223372036854775807 - 1
+                } else {
+                    -(1 << (tb - 1))
+                };
+                let hi: i64 = if tb == 64 {
+                    9223372036854775807
+                } else {
+                    (1 << (tb - 1)) - 1
+                };
+                if sv < lo || sv > hi {
+                    return L1Res { sig: L1_CHECK, ck: VCK_CONVERT };
+                }
+            } else {
+                if sv < 0 {
+                    return L1Res { sig: L1_CHECK, ck: VCK_CONVERT };
+                }
+                if tb < 64 && (sv as! u64) >= ((1 as u64) << (tb as! u64)) {
+                    return L1Res { sig: L1_CHECK, ck: VCK_CONVERT };
+                }
+            }
+        } else {
+            let uv = ir::mask(fbt, v);
+            if tsig {
+                let hi: u64 = if tb == 64 {
+                    9223372036854775807
+                } else {
+                    ((1 as u64) << ((tb - 1) as! u64)) - 1
+                };
+                if uv > hi {
+                    return L1Res { sig: L1_CHECK, ck: VCK_CONVERT };
+                }
+            } else {
+                if tb < 64 && uv >= ((1 as u64) << (tb as! u64)) {
+                    return L1Res { sig: L1_CHECK, ck: VCK_CONVERT };
+                }
+            }
+        }
+    }
+    if fsig {
+        return L1Res { sig: L1_NORM, val: ir::mask(tbt, ir::sx(fbt, v) as! u64) };
+    }
+    return L1Res { sig: L1_NORM, val: ir::mask(tbt, ir::mask(fbt, v)) };
+} by {
+    runtime_check();
+}
+
+fn l1_binop(op: core::TType, ty: i64, l_ty: i64, a0: u64, b0: u64) -> L1Res / { core::Core } {
+    let is_cmp = op == core::TType.Eq || op == core::TType.Neq || op == core::TType.Lt
+        || op == core::TType.LtEq || op == core::TType.Gt || op == core::TType.GtEq;
+    if is_cmp {
+        let fty, is_flt = l1_float_info(l_ty);
+        if is_flt {
+            let cc = match op {
+                Eq => ir::Cond.Eq,
+                Neq => ir::Cond.Ne,
+                Lt => ir::Cond.Lt,
+                LtEq => ir::Cond.Le,
+                Gt => ir::Cond.Gt,
+                _ => ir::Cond.Ge,
+            };
+            return L1Res { sig: L1_NORM, val: if ir::fcmp_holds(cc, fty, a0, b0) { 1 } else { 0 } };
+        }
+        let bt, sig, is_int = l1_int_info(l_ty);
+        if !is_int {
+            let ok = if op == core::TType.Eq { a0 == b0 } else { a0 != b0 };
+            return L1Res { sig: L1_NORM, val: if ok { 1 } else { 0 } };
+        }
+        let cc = match op {
+            Eq => ir::Cond.Eq,
+            Neq => ir::Cond.Ne,
+            Lt => if sig { ir::Cond.Slt } else { ir::Cond.Ult },
+            LtEq => if sig { ir::Cond.Sle } else { ir::Cond.Ule },
+            Gt => if sig { ir::Cond.Sgt } else { ir::Cond.Ugt },
+            _ => if sig { ir::Cond.Sge } else { ir::Cond.Uge },
+        };
+        return L1Res { sig: L1_NORM, val: x64::vc_icmp(cc, bt, a0, b0) };
+    }
+    let fty, is_flt = l1_float_info(ty);
+    if is_flt {
+        let fop = match op {
+            Plus => ir::Op.Fadd,
+            Minus => ir::Op.Fsub,
+            Mul => ir::Op.Fmul,
+            _ => ir::Op.Fdiv,
+        };
+        return L1Res { sig: L1_NORM, val: ir::float_binary(fop, fty, a0, b0) };
+    }
+    let bt, sig, is_int = l1_int_info(ty);
+    if !is_int {
+        let ba = a0 & 1;
+        let bb = b0 & 1;
+        let r = match op {
+            BitAnd => ba & bb,
+            BitOr => ba | bb,
+            _ => ba ^ bb,
+        };
+        return L1Res { sig: L1_NORM, val: r };
+    }
+    let a = ir::mask(bt, a0);
+    let b = ir::mask(bt, b0);
+    if op == core::TType.BitAnd {
+        return L1Res { sig: L1_NORM, val: ir::mask(bt, a & b) };
+    }
+    if op == core::TType.BitOr {
+        return L1Res { sig: L1_NORM, val: ir::mask(bt, a | b) };
+    }
+    if op == core::TType.Xor {
+        return L1Res { sig: L1_NORM, val: ir::mask(bt, a ^ b) };
+    }
+    if op == core::TType.Shl {
+        return L1Res { sig: L1_NORM, val: x64::vc_shift(ir::Op.Ishl, bt, a, b0) };
+    }
+    if op == core::TType.Shr {
+        let sop = if sig { ir::Op.Sshr } else { ir::Op.Ushr };
+        return L1Res { sig: L1_NORM, val: x64::vc_shift(sop, bt, a, b0) };
+    }
+    if op == core::TType.Plus || op == core::TType.Minus || op == core::TType.Mul {
+        if !sig {
+            let rv = match op {
+                Plus => ir::mask(bt, a + b),
+                Minus => ir::mask(bt, a - b),
+                _ => ir::mask(bt, a * b),
+            };
+            return L1Res { sig: L1_NORM, val: rv };
+        }
+        let ovop = match op {
+            Plus => ir::Op.SaddOverflow,
+            Minus => ir::Op.SsubOverflow,
+            _ => ir::Op.SmulOverflow,
+        };
+        let rv, ovf = x64::vc_ovf(ovop, bt, a, b);
+        if ovf != 0 {
+            return L1Res { sig: L1_CHECK, ck: VCK_OVERFLOW };
+        }
+        return L1Res { sig: L1_NORM, val: rv };
+    }
+    if op == core::TType.Div || op == core::TType.Mod {
+        let dop = if sig {
+            if op == core::TType.Div { ir::Op.Sdiv } else { ir::Op.Srem }
+        } else {
+            if op == core::TType.Div { ir::Op.Udiv } else { ir::Op.Urem }
+        };
+        let q, r, tr = x64::vc_div(dop, bt, a, b);
+        if tr != 0 {
+            let ck = if tr == ir::TRAP_INT_OVF { VCK_OVERFLOW } else { VCK_DIVIDE };
+            return L1Res { sig: L1_CHECK, ck: ck };
+        }
+        return L1Res { sig: L1_NORM, val: if op == core::TType.Div { q } else { r } };
+    }
+    return L1Res { sig: L1_ERR };
+} by {
+    runtime_check();
+}
+
+fn l1_base_assign(op: core::TType) -> core::TType {
+    return match op {
+        PlusEq => core::TType.Plus,
+        MinusEq => core::TType.Minus,
+        MulEq => core::TType.Mul,
+        DivEq => core::TType.Div,
+        ModEq => core::TType.Mod,
+        AndEq => core::TType.BitAnd,
+        OrEq => core::TType.BitOr,
+        XorEq => core::TType.Xor,
+        ShlEq => core::TType.Shl,
+        ShrEq => core::TType.Shr,
+        _ => core::TType.Assign,
+    };
+}

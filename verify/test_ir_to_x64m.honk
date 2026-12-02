@@ -1,0 +1,193 @@
+// 4-way differential verification of the minimal -O0 backend path:
+//   L2 (be/ir/interp) == L3 (vcode_interp virtual) == L4 (vcode_interp SpillPlain) == L5 (x64m)
+// Runs on integer/memory/control/call IR modules, checking exact equality of
+// return values and trap codes across all four semantic layers.
+import os;
+import honkc from "../honkc";
+import honkc.be.types;
+import honkc.demand.be_ir;
+import honkc.demand.be_obj;
+import honkc.demand.be_x64_isel;
+import honkc.be.ir.ir;
+import honkc.be.ir.parse;
+import honkc.be.ir.verify;
+import honkc.be.ir.interp;
+import honkc.be.ir.interp_ops;
+import honkc.be.obj.obj;
+import honkc.be.x64.emit_obj;
+import honkc.be.x64.vcode_interp;
+import x64m from "../machine/x64";
+import .x64_link;
+
+fn check_run(ir_src: const u8[:], fn_name: const u8[:], args: const u64[:], label: const u8[:]) / { Stdio } {
+    with ir::Own(ir::State {}) {
+        var err: u8[>..] = [];
+        if !ir::parse(ir_src, err) || ir::verify(err) > 0 {
+            Stdio::write_err(f"FAIL {label}: parse/verify: {err}\n");
+            abort("ir parse failed");
+        }
+        let f = ir::func_named(fn_name);
+        if f < 0 {
+            Stdio::write_err(f"FAIL {label}: missing func {fn_name}\n");
+            abort("missing func");
+        }
+        let sig = ir::Ir::sigs()[ir::Ir::funcs()[f].sig];
+        let nres = sig.results.n;
+        // L2: be/ir/interp
+        var l2_res: u64[>..] = [];
+        let l2_code = ir::run(f, args, l2_res, 100000);
+        // L3: unallocated VCode
+        var p3 = x64::VcProg {};
+        x64::build_vc_prog(p3, false);
+        let r3 = x64::vc_run(p3, f, args, 100000);
+        // L4: allocated VCode (Alloc.SpillPlain)
+        var p4 = x64::VcProg {};
+        x64::build_vc_prog(p4, true);
+        let r4 = x64::vc_run(p4, f, args, 100000);
+        // L5: emitted x86-64 bytes linked and run on x64m!
+        var o = obj::Obj {};
+        obj::init(o, obj::Machine.X86_64);
+        var xm = x64::Module {};
+        x64::compile_module(o, "", x64::Alloc.SpillPlain, xm);
+        var img = verify::LinkedImage {};
+        verify::link_obj(o, xm, img);
+        let empty_tape: u64[0] = [];
+        let r5 = verify::run_x64m_func(img, f, args, empty_tape[..], 100000);
+
+        if l2_code != r3.code || l2_code != r4.code || l2_code != r5.code {
+            Stdio::write_err(f"FAIL {label}: code mismatch L2={l2_code} L3={r3.code} L4={r4.code} L5={r5.code}\n");
+            abort("code mismatch");
+        }
+        if l2_code != ir::RUN_RETURNED {
+            return;
+        }
+        for k in 0..nres {
+            let rt = ir::Ir::tys()[sig.results.first + k];
+            let v2 = ir::mask(rt, l2_res[k]);
+            let v3 = ir::mask(rt, r3.vals[k]);
+            let v4 = ir::mask(rt, r4.vals[k]);
+            let v5 = ir::mask(rt, r5.vals[k]);
+            if v2 != v3 || v2 != v4 || v2 != v5 {
+                Stdio::write_err(f"FAIL {label}[{k}]: L2={v2} L3={v3} L4={v4} L5={v5}\n");
+                abort("value mismatch");
+            }
+        }
+    }
+} by {
+    runtime_check();
+}
+
+let PROG_ARITH: const u8[:] = """
+function %arith(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iadd v0, v1
+    v3 = imul v2, v0
+    v4 = isub v3, v1
+    v5 = bxor v4, v0
+    return v5
+}
+""";
+
+let PROG_LOOP: const u8[:] = """
+function %sum_to(i64) -> i64 {
+block0(v0: i64):
+    v1 = iconst.i64 0
+    v2 = iconst.i64 0
+    jump block1(v1, v2)
+block1(v3: i64, v4: i64):
+    v5 = icmp slt v3, v0
+    brif v5, block2, block3
+block2:
+    v6 = iadd v4, v3
+    v7 = iconst.i64 1
+    v8 = iadd v3, v7
+    jump block1(v8, v6)
+block3:
+    return v4
+}
+""";
+
+let PROG_CALL_REC: const u8[:] = """
+function %fib(i64) -> i64 {
+block0(v0: i64):
+    v1 = iconst.i64 2
+    v2 = icmp slt v0, v1
+    brif v2, block1, block2
+block1:
+    return v0
+block2:
+    v3 = iconst.i64 1
+    v4 = isub v0, v3
+    v5 = call %fib(v4)
+    v6 = iconst.i64 2
+    v7 = isub v0, v6
+    v8 = call %fib(v7)
+    v9 = iadd v5, v8
+    return v9
+}
+""";
+
+let PROG_OVF_DIV: const u8[:] = """
+function %checked_div(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2, v3 = sadd_overflow v0, v1
+    trapnz v3, int_ovf
+    v4 = sdiv v2, v1
+    return v4
+}
+""";
+
+let PROG_SLOTS_MEM: const u8[:] = """
+function %slot_swap(i64, i64) -> i64 {
+    ss0 = explicit_slot 16, align = 8
+block0(v0: i64, v1: i64):
+    v2 = stack_addr.i64 ss0
+    store v0, v2
+    store v1, v2+8
+    v3 = load.i64 v2
+    v4 = load.i64 v2+8
+    v5 = isub v4, v3
+    return v5
+}
+""";
+
+let PROG_STACK_ARGS: const u8[:] = """
+function %sum8(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 {
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64):
+    v8 = iadd v0, v1
+    v9 = iadd v8, v2
+    v10 = iadd v9, v3
+    v11 = iadd v10, v4
+    v12 = iadd v11, v5
+    v13 = iadd v12, v6
+    v14 = iadd v13, v7
+    return v14
+}
+function %caller8(i64) -> i64 {
+block0(v0: i64):
+    v1 = iconst.i64 1
+    v2 = iconst.i64 2
+    v3 = iconst.i64 3
+    v4 = iconst.i64 4
+    v5 = iconst.i64 5
+    v6 = iconst.i64 6
+    v7 = iconst.i64 7
+    v8 = call %sum8(v0, v1, v2, v3, v4, v5, v6, v7)
+    return v8
+}
+""";
+
+program main(args: const u8[:][:]) / { Stdio, Foreign } {
+    check_run(PROG_ARITH, "arith", [7, 13], "arith(7,13)");
+    check_run(PROG_ARITH, "arith", [0xfffffffffffffff0, 42], "arith(neg,42)");
+    check_run(PROG_LOOP, "sum_to", [0], "sum_to(0)");
+    check_run(PROG_LOOP, "sum_to", [25], "sum_to(25)");
+    check_run(PROG_CALL_REC, "fib", [0], "fib(0)");
+    check_run(PROG_CALL_REC, "fib", [10], "fib(10)");
+    check_run(PROG_OVF_DIV, "checked_div", [100, 7], "checked_div(100,7)");
+    check_run(PROG_OVF_DIV, "checked_div", [100, 0], "checked_div_divz");
+    check_run(PROG_OVF_DIV, "checked_div", [0x7fffffffffffffff, 1], "checked_div_ovf");
+    check_run(PROG_SLOTS_MEM, "slot_swap", [10, 55], "slot_swap(10,55)");
+    check_run(PROG_STACK_ARGS, "caller8", [100], "caller8(100)");
+    print("verify/test_ir_to_x64m: ALL 11 cases matched across L2 == L3 == L4 == L5 (x64m)!\n");
+}

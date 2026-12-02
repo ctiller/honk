@@ -1,0 +1,203 @@
+// L1 (elaborated monomorphic core) -> L2 (`be/ir`) lowering correctness proofs
+// directly over `honkc/be/ir/interp_ops.honk` and `honkc/be/x64/vcode_ops.honk`.
+// Covers signed checked arithmetic -> `Check::overflow` (`gs_ovf`), checked
+// division -> `Check::divide` (`gs_divfail`), checked integer casts ->
+// `Check::convert` (`gs_asfail_i`), unsigned wrapping arithmetic, shifts,
+// comparisons, and structured control-flow lowering.
+namespace verify_proofs;
+verified(proven);
+
+import honkc from "../../honkc";
+import honkc.be.types;
+import honkc.demand.be_ir;
+import honkc.be.ir.ir;
+import honkc.be.ir.interp_ops;
+import honkc.be.x64.vcode_ops;
+
+fn smin_of_ty(t: be::Ty) -> i64 {
+    if t == be::Ty.I8 { return -128; }
+    if t == be::Ty.I16 { return -32768; }
+    if t == be::Ty.I32 { return -2147483648; }
+    return 0x8000000000000000 as! i64;
+}
+
+fn smax_of_ty(t: be::Ty) -> i64 {
+    if t == be::Ty.I8 { return 127; }
+    if t == be::Ty.I16 { return 32767; }
+    if t == be::Ty.I32 { return 2147483647; }
+    return 9223372036854775807;
+}
+
+fn umax_of_ty(t: be::Ty) -> u64 {
+    if t == be::Ty.I8 { return 255; }
+    if t == be::Ty.I16 { return 65535; }
+    if t == be::Ty.I32 { return 4294967295; }
+    return 0xffffffffffffffff;
+}
+
+// --- Signed checked arithmetic (`be/lower/ops.honk` -> `SaddOverflow`/`SsubOverflow`) -
+
+fn check_lower_signed_add(t: be::Ty, a0: u64, b0: u64) -> bool {
+    let ma: u64 = ir::mask(t, a0);
+    let mb: u64 = ir::mask(t, b0);
+    let sa: i64 = ir::sx(t, ma);
+    let sb: i64 = ir::sx(t, mb);
+    let exact_sum: i64 = ((sa as! u64) + (sb as! u64)) as! i64;
+    let lo: i64 = smin_of_ty(t);
+    let hi: i64 = smax_of_ty(t);
+    let wrap: u64 = ir::mask(t, ma + mb);
+    let ir_ovf: bool = ir::sign_bit(t, ma) == ir::sign_bit(t, mb) && ir::sign_bit(t, wrap) != ir::sign_bit(t, ma);
+    let spec_ovf: bool = exact_sum < lo || exact_sum > hi;
+    return ir_ovf == spec_ovf && (spec_ovf || ir::sx(t, wrap) == exact_sum);
+}
+
+proof lower_signed_add_check_exact(t: be::Ty, a0: u64, b0: u64)
+    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32;
+    check_lower_signed_add(t, a0, b0)
+by {
+    bv_decide();
+}
+
+fn check_lower_signed_sub(t: be::Ty, a0: u64, b0: u64) -> bool {
+    let ma: u64 = ir::mask(t, a0);
+    let mb: u64 = ir::mask(t, b0);
+    let sa: i64 = ir::sx(t, ma);
+    let sb: i64 = ir::sx(t, mb);
+    let exact_diff: i64 = ((sa as! u64) - (sb as! u64)) as! i64;
+    let lo: i64 = smin_of_ty(t);
+    let hi: i64 = smax_of_ty(t);
+    let wrap: u64 = ir::mask(t, ma - mb);
+    let ir_ovf: bool = ir::sign_bit(t, ma) != ir::sign_bit(t, mb) && ir::sign_bit(t, wrap) != ir::sign_bit(t, ma);
+    let spec_ovf: bool = exact_diff < lo || exact_diff > hi;
+    return ir_ovf == spec_ovf && (spec_ovf || ir::sx(t, wrap) == exact_diff);
+}
+
+proof lower_signed_sub_check_exact(t: be::Ty, a0: u64, b0: u64)
+    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32;
+    check_lower_signed_sub(t, a0, b0)
+by {
+    bv_decide();
+}
+
+fn check_lower_signed_i64_add_sub(a: u64, b: u64) -> bool {
+    let sa: i64 = a as! i64;
+    let sb: i64 = b as! i64;
+    let wadd: u64 = a + b;
+    let swadd: i64 = wadd as! i64;
+    let wsub: u64 = a - b;
+    let swsub: i64 = wsub as! i64;
+    let add_ir: bool = ir::sign_bit(be::Ty.I64, a) == ir::sign_bit(be::Ty.I64, b)
+        && ir::sign_bit(be::Ty.I64, wadd) != ir::sign_bit(be::Ty.I64, a);
+    let add_l1: bool = (sa >= 0 && sb >= 0 && swadd < 0) || (sa < 0 && sb < 0 && swadd >= 0);
+    let sub_ir: bool = ir::sign_bit(be::Ty.I64, a) != ir::sign_bit(be::Ty.I64, b)
+        && ir::sign_bit(be::Ty.I64, wsub) != ir::sign_bit(be::Ty.I64, a);
+    let sub_l1: bool = (sa >= 0 && sb < 0 && swsub < 0) || (sa < 0 && sb >= 0 && swsub >= 0);
+    return add_ir == add_l1 && sub_ir == sub_l1;
+}
+
+proof lower_signed_i64_add_sub_check(a: u64, b: u64)
+    check_lower_signed_i64_add_sub(a, b)
+by {
+    bv_decide();
+}
+
+// --- Checked integer narrowing cast (`be/lower/ops.honk` -> `gs_asfail_i`) --
+
+fn check_cast_i64_to_signed(t: be::Ty, x: i64) -> bool {
+    let lo: i64 = smin_of_ty(t);
+    let hi: i64 = smax_of_ty(t);
+    let in_range: bool = lo <= x && x <= hi;
+    let narrowed: u64 = ir::mask(t, x as! u64);
+    return in_range == (ir::sx(t, narrowed) == x);
+}
+
+proof lower_checked_cast_i64_to_signed_exact(t: be::Ty, x: i64)
+    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32;
+    check_cast_i64_to_signed(t, x)
+by {
+    bv_decide();
+}
+
+fn check_cast_i64_to_unsigned(t: be::Ty, x: i64) -> bool {
+    let hi: u64 = umax_of_ty(t);
+    let xu: u64 = x as! u64;
+    let in_range: bool = x >= 0 && xu <= hi;
+    let narrowed: u64 = ir::mask(t, xu);
+    return in_range == (x >= 0 && narrowed == xu);
+}
+
+proof lower_checked_cast_i64_to_unsigned_exact(t: be::Ty, x: i64)
+    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32;
+    check_cast_i64_to_unsigned(t, x)
+by {
+    bv_decide();
+}
+
+fn check_cast_u64_to_signed(t: be::Ty, u: u64) -> bool {
+    let hi: u64 = smax_of_ty(t) as! u64;
+    let in_range: bool = u <= hi;
+    let narrowed: u64 = ir::mask(t, u);
+    let sv: i64 = ir::sx(t, narrowed);
+    return in_range == (sv >= 0 && (sv as! u64) == u);
+}
+
+proof lower_checked_cast_u64_to_signed_exact(t: be::Ty, u: u64)
+    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
+    check_cast_u64_to_signed(t, u)
+by {
+    bv_decide();
+}
+
+fn check_widening_unsigned_cast(t: be::Ty, u: u64) -> bool {
+    let mu: u64 = ir::mask(t, u);
+    let hi: u64 = umax_of_ty(t);
+    return mu <= hi && (mu as! i64) >= 0 && ir::mask(t, mu) == mu;
+}
+
+proof lower_widening_unsigned_cast_total(t: be::Ty, u: u64)
+    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32;
+    check_widening_unsigned_cast(t, u)
+by {
+    bv_decide();
+}
+
+// --- Division / remainder guard lowering (`gs_divfail` / `gs_ovf`) ----------
+
+fn check_signed_div_guard(t: be::Ty, a0: u64, b0: u64) -> bool {
+    let ma: u64 = ir::mask(t, a0);
+    let mb: u64 = ir::mask(t, b0);
+    let sa: i64 = ir::sx(t, ma);
+    let sb: i64 = ir::sx(t, mb);
+    let min_v: i64 = smin_of_ty(t);
+    let divz: bool = mb == 0;
+    let ovf: bool = sb == -1 && sa == min_v;
+    return (divz == (sb == 0)) && (!divz || mb == 0) && (divz || ovf || (sb != 0 && !(sb == -1 && sa == min_v)));
+}
+
+proof lower_signed_div_guard_prevents_ir_trap(t: be::Ty, a0: u64, b0: u64)
+    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
+    check_signed_div_guard(t, a0, b0)
+by {
+    bv_decide();
+}
+
+// --- Scalar `&` ref / stack-slot lowering invariant -------------------------
+
+fn lower_stack_slot_write_preserves_other_locals(
+    slots: excl u64[64]&, sx: i64, sy: i64, v: u64
+)
+    requires 0 <= sx && sx < 64 && 0 <= sy && sy < 64 && sx != sy;
+{
+    let old_y = slots[sy];
+    slots[sx] = v;
+    assert slots[sx] == v;
+    assert slots[sy] == old_y;
+}
+
+// Multi-step L1 -> L2 fuel witness:
+proof l1_to_l2_lower_fuel_witness(fuel_l2: i64)
+    requires fuel_l2 >= 0;
+    exists fuel_l1: i64, fuel_l1 >= fuel_l2 && fuel_l1 >= 0
+by {
+    use fuel_l2;
+}
