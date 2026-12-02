@@ -197,19 +197,31 @@ e. bce and the prover each know things the other does not (the prover has
 f. Does a `prover` closing with no written `by` ever count?
 g. `extra` facts under `runtime_check()`: may they remove the check the
    author asked to keep, at any level?
-h. Where does a fact's tier come from once derivations are exact? Today one
-   fuzz-evidenced demand anywhere lowers every function's tier, though bce
-   reads no demand: honkc compiling itself makes 39,746 facts, all `fuzz`,
-   so `-O1` (the default) uses none of them (§6).
+h. Where does a fact's tier come from once derivations are exact? Today it
+   is its function's weakest obligation, its callees' and (for a function
+   with a `requires`) its callers', and the weakest of every obligation
+   that is not local to a function. A fuzzed or `sorry` claim (`proof`)
+   used to be one of those, though nothing can assume it (the prover
+   applies a `proof` only once proved; `reject/claim_fuzzed_applied.honk`):
+   honkc compiling itself made every fact `fuzz`, so `-O1` used none. It
+   no longer counts (§6). Refinements, properties and globals still lower
+   every function's tier; calls a `proof`'s own body makes still lower
+   their callees' (2% of honkc's facts).
 
 ## 6. Measurements (x64, 2026-12-02)
 
 * Every check treated as proven: 0 to 18% fewer instructions executed over
   the bench ports (`calc`, `graph_csr` 17 to 18%; `graph` 13%; `records_var`,
   `sexp` 9%; the rest 7% or less), and no faster on the clock overall.
-* honkc built at `-O2` (every closed check gone) checks honkc 2 to 3%
-  faster than built at `-O1` (none gone): 102.8 s against 105.6 s, the
-  best of three runs each on an idle machine.
+  The ports' time is memory and dependency chains; a check is a predicted
+  branch beside them (`sum` spends most of its time outside its loops).
+* honkc built at `-O2` (every closed check gone) checked honkc 2 to 3%
+  faster than built at `-O1` when `-O1` used none of its facts: 102.8 s
+  against 105.6 s, the best of three runs each on an idle machine.
+* honkc compiling itself at `-O1`: 21,761 of its 22,506 facts are used,
+  where none were (question h); it checks honkc 3 to 5% faster (user time,
+  three alternating pairs: 119.5 to 113.9 s, 107.6 to 104.4 s, 108.2 to
+  104.3 s) and is 1.6% smaller.
 * An `assert` assumed instead of checked (bench `lru`, §2): 17.4% more
   instructions with no fact lowered, 7.4% fewer with it.
 * bench `calc` with `c.pos >= 0` stated (four functions' `requires` and

@@ -10,6 +10,7 @@
    and one that says an optional reference is not null a `nonnull` fact;
    on the IR path the compares and selects it decides are gone from -O1
    when proven, and stay below -O2 when it rests on `sorry`.
+5. A fuzzed claim nothing applies lowers no other fact's tier.
 
   honkc/core/testdata/facts/run.py --honkc <honkc> [--stdlib <dir>]
 """
@@ -51,6 +52,7 @@ def main():
         ("loop.honk", "-O1"): ["closed", "bce", "proven", "used", "loop.honk:10:15"],
         ("sorry_index.honk", "-O1"): ["closed", "bce", "sorry", "kept", "sorry_index.honk:8:13"],
         ("sorry_index.honk", "-O2"): ["closed", "bce", "sorry", "used", "sorry_index.honk:8:13"],
+        ("claim.honk", "-O1"): ["closed", "bce", "proven", "used", "claim.honk:20:18"],
     }
     for (probe, level), line in want.items():
         src = HERE / probe if (HERE / probe).exists() else ROOT / "honkc/driver/testdata/levels" / probe
