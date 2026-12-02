@@ -74,22 +74,22 @@ array's length; plus derived terms). Integers are machine ints other than
 
 | | Source | Gives |
 |---|---|---|
-| S1 | integer type narrower than 64 bits | its range |
+| S1 P | integer type narrower than 64 bits | its range |
 | S2 | any length | `0 <= len <= cap` (at most 2^48) |
 | S3 P | fixed array | its length is the constant |
 | S4 | index or bound type (`I in a`, `I upto a`) | `0 <= v < a.len` (or `<=`) |
 | S5 P | dominating comparison: `if`/`else`, early exit, `guard`, `&&`/`||` operands, `while` condition, `match` arm ranges | the comparison (`!=` only with one side known) |
 | S6 P | `for` counter: range, count, array index | `lo <= i < hi` |
-| S7 | step counter: a variable stepped by 0 or 1 per iteration | `v <= i + c` |
+| S7 P | step counter: a variable stepped by 0 or 1 per iteration | `v <= i + c` |
 | S8 P | pushes counted over a range or count loop (a count known `>= 0`) | the length after the loop |
 | S9 P | `v = e`, `v++`, `v += k`, `v -= k` (provably not wrapping) | `v` equals, or shifts with its facts |
 | S10 P | literals, slices, bindings; `push`, `pop`, `pop_n`, `clear`, `resize`, `append` | the new length exactly or its direction |
 | S11 P | a check that has run: index, slice, index cast, `pop` | what it checked |
 | S12 P | `x % m`, `x & m` (mask on the right only), `x / k`, `x >> k`, `x * k`, bounded sums | the result's bounds |
-| S13 | inferred over the function: a local kept `>= 0`, kept `<= len + c`, only increased | that, at every write |
+| S13 P | inferred over the function: a local kept `>= 0`, kept `<= len + c`, only increased | that, at every write |
 | S14 P | assumed contract: `requires`, `invariant` (hoisted to the head for `while` only), `assert`; i64 names, `.len`, literals, `+`, `-` | the condition |
 | S15 P | `ensures` after a direct call: `result`, parameters, `.len`, constants; `<`, `<=`, `==` conjunctions | the condition on the result |
-| S16 | whole program: every call site of an unexported function; a global, or an `excl i64&`, kept `>= 0` | the weakest bound all sites prove |
+| S16 P | whole program: every call site of an unexported function; a global, or an `excl i64&`, kept `>= 0` | the weakest bound all sites prove |
 
 **What is judged** (`closed` unless noted; J6 is the `unsigned` fact).
 
@@ -102,7 +102,7 @@ array's length; plus derived terms). Integers are machine ints other than
 | J5 P | negation | `x > min` |
 | J6 P | signed `/ % >>` done unsigned (closes the zero and `-1` checks) | dividend `>= 0`, divisor `>= 1` |
 | J7-J11 P | `x += e`, `x -= e`, `x *= e`, `x++`, `x--` | as J4 on the variable |
-| J12 | `push`, `append`, literal `format` on a limited array | `len <= cap - n` |
+| J12 P | `push`, `append`, literal `format` on a limited array | `len <= cap - n` |
 | J13, J14 P | `pop`, `pop_n(n)` | `len >= 1`; `0 <= n <= len` |
 | J15 P | slice | `0 <= lo <= hi <= len` |
 
