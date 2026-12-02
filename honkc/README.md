@@ -26,6 +26,7 @@ Options for debugging honkc, left out of the usage (cli_args.honk's
 | `--zero-trace` | be/opt's ZeroEq events |
 | `--ir-nocatch` | lowers once without catching a failed check, so it reports where |
 | `--checks` | after bce, each built-in check that stays (stage_checks.honk) |
+| `--facts` | once the level has chosen, each fact: proposition, derivation, tier, used or kept, position (stage_facts.honk; [CONTRACT.md](CONTRACT.md)); `--facts-break` breaks the table on purpose |
 | `--time`, `--mem` | phase times; peak and current resident size per phase |
 | `--x64-annot=<file>` | be/x64's per-instruction annotations (bench/x64annot.py) |
 | `--evidence-xcheck[=2]` | fix-evidence's cross-check against be/lower's checks |
