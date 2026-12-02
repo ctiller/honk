@@ -1,0 +1,199 @@
+// Witness-tape search for machine/x64 hardware fuzzing (machine/README.md).
+// Uses draw-liveness tracking: draws overwritten without being read are fixed to 0,
+// draws surviving in final RFLAGS are fixed directly from `want.rflags`, and
+// backtracking explores only intermediate undefined draws actually read by later
+// instructions.
+namespace x64fuzz;
+
+import x64m from "..";
+
+fn flag_bit_of_draw(kind: i64) -> i64 {
+    if kind == x64m::DRAW_FLAG_CF {
+        return x64m::FLAG_CF;
+    }
+    if kind == x64m::DRAW_FLAG_PF {
+        return x64m::FLAG_PF;
+    }
+    if kind == x64m::DRAW_FLAG_AF {
+        return x64m::FLAG_AF;
+    }
+    if kind == x64m::DRAW_FLAG_ZF {
+        return x64m::FLAG_ZF;
+    }
+    if kind == x64m::DRAW_FLAG_SF {
+        return x64m::FLAG_SF;
+    }
+    if kind == x64m::DRAW_FLAG_OF {
+        return x64m::FLAG_OF;
+    }
+    return -1;
+}
+
+// Runs x64m recording every nondeterministic draw, its current reg value,
+// whether an instruction read it, and which draws survive in final RFLAGS.
+fn run_recorded(code: const u8[:], init: x64m::Obs, tape: const u64[:], fuel: i64,
+    draws: excl x64m::DrawLog[>..]&, final_fd: i64[6]&) -> x64m::Obs {
+    draws.clear();
+    var m = x64m::Machine {};
+    x64m::init_machine(m, code, init, tape, fuel);
+    m.record_draws = true;
+    x64m::run_machine(m);
+    for d in m.draws {
+        draws.push(d);
+    }
+    for s in 0..6 {
+        final_fd[s] = m.flag_draw[s];
+    }
+    return x64m::snapshot(m);
+} by {
+    runtime_check();
+}
+
+// Removes trailing zero entries (a spent tape yields 0 automatically).
+fn trim_tape(t: excl u64[>..]&) {
+    while t.len > 0 && t[t.len - 1] == 0 {
+        let _ = t.pop();
+    }
+} by {
+    runtime_check();
+}
+
+// Aligns every draw surviving in final RFLAGS to `want.rflags` and every
+// DRAW_UNDEF_REG to its recorded current register value (standard x86-64 silicon).
+fn apply_final_flags(want: x64m::Obs, draws: const x64m::DrawLog[:], final_fd: i64[6], cur: u64[>..]&) {
+    while cur.len < draws.len {
+        cur.push(0);
+    }
+    for i in 0..draws.len {
+        if draws[i].kind == x64m::DRAW_UNDEF_REG {
+            cur[i] = draws[i].cur_val;
+        }
+    }
+    let bits: i64[6] = [x64m::FLAG_CF, x64m::FLAG_PF, x64m::FLAG_AF, x64m::FLAG_ZF, x64m::FLAG_SF, x64m::FLAG_OF];
+    for s in 0..6 {
+        let id = final_fd[s];
+        if id >= 0 && id < cur.len {
+            cur[id] = (want.rflags >> (bits[s] as! u64)) & 1;
+        }
+    }
+} by {
+    runtime_check();
+}
+
+// Dynamic DFS over only those draw indices that were actually read by an instruction.
+// At each leaf, aligns final surviving RFLAGS draws in O(1) and checks exact equality.
+fn dfs_live(code: const u8[:], init: x64m::Obs, want: x64m::Obs, fuel: i64,
+    live_idxs: const i64[:], pos: i64, cur: excl u64[>..]&, budget: i64&) -> bool {
+    if budget <= 0 {
+        return false;
+    }
+    if pos >= live_idxs.len {
+        budget -= 1;
+        var draws: x64m::DrawLog[>..] = [];
+        var fd: i64[6] = [-1; 6];
+        let obs = run_recorded(code, init, cur[..], fuel, excl draws, fd);
+        if obs == want {
+            return true;
+        }
+        // Re-align final surviving flags and current-reg values for this branch path.
+        apply_final_flags(want, draws[..], fd, cur);
+        if x64m::run(code, init, cur[..], fuel) == want {
+            return true;
+        }
+        // If this path took a new branch exposing another live unread draw, explore it once.
+        for i in 0..draws.len {
+            if draws[i].read_by_insn && draws[i].bound == 2 {
+                var already = false;
+                for prev in live_idxs {
+                    if prev == i {
+                        already = true;
+                    }
+                }
+                if !already && budget > 0 {
+                    let saved = cur[i];
+                    cur[i] = 1 - (saved & 1);
+                    budget -= 1;
+                    var draws2: x64m::DrawLog[>..] = [];
+                    var fd2: i64[6] = [-1; 6];
+                    let _ = run_recorded(code, init, cur[..], fuel, excl draws2, fd2);
+                    apply_final_flags(want, draws2[..], fd2, cur);
+                    if x64m::run(code, init, cur[..], fuel) == want {
+                        return true;
+                    }
+                    cur[i] = saved;
+                }
+            }
+        }
+        return false;
+    }
+    let idx = live_idxs[pos];
+    let saved = cur[idx];
+    // Try current value first, then flip bit.
+    if dfs_live(code, init, want, fuel, live_idxs, pos + 1, excl cur, budget) {
+        return true;
+    }
+    cur[idx] = 1 - (saved & 1);
+    if dfs_live(code, init, want, fuel, live_idxs, pos + 1, excl cur, budget) {
+        return true;
+    }
+    cur[idx] = saved;
+    return false;
+} by {
+    runtime_check();
+}
+
+// Searches for a witness tape `out_tape` making `x64m::run(code, init, out_tape, fuel) == want`.
+fn find_witness(code: const u8[:], init: x64m::Obs, want: x64m::Obs, fuel: i64, out_tape: excl u64[>..]&) -> bool {
+    out_tape.clear();
+    var draws: x64m::DrawLog[>..] = [];
+    var fd: i64[6] = [-1; 6];
+    let empty: u64[0] = [];
+    let obs0 = run_recorded(code, init, empty[..], fuel, excl draws, fd);
+    if obs0 == want {
+        return true;
+    }
+    if draws.len == 0 {
+        return false;
+    }
+    var cur: u64[>..] = [];
+    cur.resize(draws.len, 0);
+    apply_final_flags(want, draws[..], fd, cur);
+    if x64m::run(code, init, cur[..], fuel) == want {
+        for v in cur {
+            out_tape.push(v);
+        }
+        trim_tape(excl out_tape);
+        return true;
+    }
+    // Re-record under `cur` (after setting DRAW_UNDEF_REG to cur_val) and collect live read draws.
+    var draws1: x64m::DrawLog[>..] = [];
+    var fd1: i64[6] = [-1; 6];
+    let _ = run_recorded(code, init, cur[..], fuel, excl draws1, fd1);
+    apply_final_flags(want, draws1[..], fd1, cur);
+    if x64m::run(code, init, cur[..], fuel) == want {
+        for v in cur {
+            out_tape.push(v);
+        }
+        trim_tape(excl out_tape);
+        return true;
+    }
+    var live: i64[>..] = [];
+    for i in 0..draws1.len {
+        if draws1[i].read_by_insn && draws1[i].bound == 2 {
+            live.push(i);
+        }
+    }
+    if live.len > 0 && live.len <= 12 {
+        var budget = 4096;
+        if dfs_live(code, init, want, fuel, live[..], 0, excl cur, budget) {
+            for v in cur {
+                out_tape.push(v);
+            }
+            trim_tape(excl out_tape);
+            return true;
+        }
+    }
+    return false;
+} by {
+    runtime_check();
+}

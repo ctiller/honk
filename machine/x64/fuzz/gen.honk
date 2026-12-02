@@ -1,0 +1,737 @@
+// Random and structured x86-64 instruction generator for hardware fuzzing
+// (machine/README.md). Generates valid encodings over the x64m integer,
+// memory, control, stack, and fault core without importing honkc.
+namespace x64fuzz;
+
+import x64m from "..";
+
+struct Rng {
+    s: u64 = 0x9e3779b97f4a7c15,
+}
+
+fn next_u64(r: Rng&) -> u64 {
+    // SplitMix64
+    r.s += 0x9e3779b97f4a7c15;
+    var z = r.s;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
+fn next_n(r: Rng&, n: i64) -> i64 {
+    return (next_u64(r) % (n as! u64)) as! i64;
+} by {
+    runtime_check();
+}
+
+let EDGE_VALS: u64[18] = [
+    0, 1, 2, 0x7f, 0x80, 0xff, 0x100, 0x7fff, 0x8000, 0xffff,
+    0x7fffffff, 0x80000000, 0xffffffff, 0x7fffffffffffffff,
+    0x8000000000000000, 0xffffffffffffffff, 0xdeadbeef12345678, 0x0123456789abcdef,
+];
+
+fn pick_val(r: Rng&) -> u64 {
+    if next_n(r, 3) != 0 {
+        return EDGE_VALS[next_n(r, 18)];
+    }
+    return next_u64(r);
+} by {
+    runtime_check();
+}
+
+// Non-RSP register in 0..15 (avoids corrupting stack pointer unless intended).
+fn pick_reg(r: Rng&) -> i64 {
+    var reg = next_n(r, 15);
+    if reg >= 4 {
+        reg += 1;
+    }
+    return reg;
+}
+
+// Register other than RSP (4) and RBP (5) (RBP holds DATA_BASE for memory ops).
+fn pick_work_reg(r: Rng&) -> i64 {
+    var reg = next_n(r, 14);
+    if reg >= 4 {
+        reg += 2;
+    }
+    return reg;
+}
+
+fn put8(code: u8[>..]&, v: i64) {
+    code.push((v & 0xff) as! u8);
+}
+
+fn put16(code: u8[>..]&, v: i64) {
+    put8(code, v);
+    put8(code, v >> 8);
+} by {
+    runtime_check();
+}
+
+fn put32(code: u8[>..]&, v: i64) {
+    put16(code, v);
+    put16(code, v >> 16);
+} by {
+    runtime_check();
+}
+
+fn put64(code: u8[>..]&, v: u64) {
+    put32(code, (v & 0xffffffff) as! i64);
+    put32(code, (v >> 32) as! i64);
+}
+
+fn emit_rex(code: u8[>..]&, w: bool, r: i64, x: i64, b: i64, force: bool) {
+    var v = 0x40 | (((r >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1);
+    if w {
+        v |= 8;
+    }
+    if v != 0x40 || force {
+        put8(code, v);
+    }
+} by {
+    runtime_check();
+}
+
+fn emit_modrm(code: u8[>..]&, md: i64, reg: i64, rm: i64) {
+    put8(code, (md << 6) | ((reg & 7) << 3) | (rm & 7));
+} by {
+    runtime_check();
+}
+
+fn emit_rr(code: u8[>..]&, pfx: i64, w: bool, op: i64, reg: i64, rm: i64, force_rex: bool) {
+    if pfx != 0 {
+        put8(code, pfx);
+    }
+    emit_rex(code, w, reg, 0, rm, force_rex);
+    if op > 0xff {
+        put8(code, op >> 8);
+    }
+    put8(code, op);
+    emit_modrm(code, 3, reg, rm);
+} by {
+    runtime_check();
+}
+
+// Emits a memory operand inside DATA_BASE[0..56] using RBP (= DATA_BASE),
+// optionally via SIB [RBP + R14*scale + disp] (R14 in 0..3) or [disp32].
+fn emit_mem_op(code: u8[>..]&, r: Rng&, pfx: i64, w: bool, op: i64, reg: i64, force_rex: bool) {
+    let mode = next_n(r, 4);
+    let disp = next_n(r, 24);
+    if pfx != 0 {
+        put8(code, pfx);
+    }
+    if mode == 0 {
+        // [rbp + disp8] (mod=1, rm=5)
+        emit_rex(code, w, reg, 0, x64m::RBP, force_rex);
+        if op > 0xff {
+            put8(code, op >> 8);
+        }
+        put8(code, op);
+        emit_modrm(code, 1, reg, x64m::RBP);
+        put8(code, disp);
+    } else if mode == 1 {
+        // [rbp + disp32] (mod=2, rm=5)
+        emit_rex(code, w, reg, 0, x64m::RBP, force_rex);
+        if op > 0xff {
+            put8(code, op >> 8);
+        }
+        put8(code, op);
+        emit_modrm(code, 2, reg, x64m::RBP);
+        put32(code, disp);
+    } else if mode == 2 {
+        // SIB [rbp + r14*scale + disp8], where r14 is kept in 0..3, scale in 1,2,4,8
+        let sc = next_n(r, 4);
+        emit_rex(code, w, reg, x64m::R14, x64m::RBP, force_rex);
+        if op > 0xff {
+            put8(code, op >> 8);
+        }
+        put8(code, op);
+        emit_modrm(code, 1, reg, 4);
+        put8(code, (sc << 6) | ((x64m::R14 & 7) << 3) | (x64m::RBP & 7));
+        put8(code, disp);
+    } else {
+        // SIB [r14*scale + DATA_BASE + disp], no base (mod=0, rm=4, base=5)
+        let sc = next_n(r, 4);
+        emit_rex(code, w, reg, x64m::R14, 0, force_rex);
+        if op > 0xff {
+            put8(code, op >> 8);
+        }
+        put8(code, op);
+        emit_modrm(code, 0, reg, 4);
+        put8(code, (sc << 6) | ((x64m::R14 & 7) << 3) | 5);
+        put32(code, (x64m::DATA_BASE as! i64) + disp);
+    }
+} by {
+    runtime_check();
+}
+
+fn size_pfx(sz: i64) -> i64 {
+    return if sz == 2 {
+        0x66
+    } else {
+        0
+    };
+}
+
+// Emits one random integer/memory/control/stack instruction from category `cat` (0..19).
+fn emit_cat(code: u8[>..]&, r: Rng&, cat: i64) {
+    let sizes: i64[4] = [1, 2, 4, 8];
+    let wide_sizes: i64[3] = [2, 4, 8];
+    if cat == 0 {
+        // ALU reg, reg (all 8 ops, all 4 widths, with/without REX for 8-bit AH..BH vs SPL..DIL)
+        let alu = next_n(r, 8);
+        let sz = sizes[next_n(r, 4)];
+        let d = pick_work_reg(r);
+        let s = pick_work_reg(r);
+        let dir = next_n(r, 2);
+        let opc = alu * 8 + (if sz == 1 {
+            0
+        } else {
+            1
+        }) + dir * 2;
+        let force = sz == 1 && next_n(r, 2) == 0;
+        let reg = if dir == 0 {
+            s
+        } else {
+            d
+        };
+        let rm = if dir == 0 {
+            d
+        } else {
+            s
+        };
+        emit_rr(code, size_pfx(sz), sz == 8, opc, reg, rm, force);
+        return;
+    }
+    if cat == 1 {
+        // ALU r/m, imm (80/81/83 and 04/05 AL/rAX forms)
+        let alu = next_n(r, 8);
+        let sz = sizes[next_n(r, 4)];
+        let d = pick_work_reg(r);
+        let imm = pick_val(r) as! i64;
+        if next_n(r, 4) == 0 {
+            // AL/rAX short form
+            if size_pfx(sz) != 0 {
+                put8(code, 0x66);
+            }
+            if sz == 8 {
+                put8(code, 0x48);
+            }
+            put8(code, alu * 8 + (if sz == 1 {
+                4
+            } else {
+                5
+            }));
+            if sz == 1 {
+                put8(code, imm);
+            } else if sz == 2 {
+                put16(code, imm);
+            } else {
+                put32(code, imm);
+            }
+            return;
+        }
+        let use_83 = sz != 1 && next_n(r, 2) == 0;
+        let opc = if sz == 1 {
+            0x80
+        } else if use_83 {
+            0x83
+        } else {
+            0x81
+        };
+        let force = sz == 1 && next_n(r, 2) == 0;
+        emit_rr(code, size_pfx(sz), sz == 8, opc, alu, d, force);
+        if sz == 1 || use_83 {
+            put8(code, imm);
+        } else if sz == 2 {
+            put16(code, imm);
+        } else {
+            put32(code, imm);
+        }
+        return;
+    }
+    if cat == 2 {
+        // ALU memory load or store
+        let alu = next_n(r, 8);
+        let sz = sizes[next_n(r, 4)];
+        let d = pick_work_reg(r);
+        let to_mem = next_n(r, 2) == 0;
+        let opc = alu * 8 + (if sz == 1 {
+            0
+        } else {
+            1
+        }) + (if to_mem {
+            0
+        } else {
+            2
+        });
+        let force = sz == 1 && next_n(r, 2) == 0;
+        emit_mem_op(code, r, size_pfx(sz), sz == 8, opc, d, force);
+        return;
+    }
+    if cat == 3 {
+        // MOV reg/mem/imm (88/89/8A/8B, B0..BF, C6/C7)
+        let sz = sizes[next_n(r, 4)];
+        let form = next_n(r, 4);
+        let d = pick_work_reg(r);
+        let s = pick_work_reg(r);
+        let force = sz == 1 && next_n(r, 2) == 0;
+        if form == 0 {
+            emit_rr(code, size_pfx(sz), sz == 8, if sz == 1 {
+                0x88
+            } else {
+                0x89
+            }, s, d, force);
+        } else if form == 1 {
+            let to_mem = next_n(r, 2) == 0;
+            let opc = if sz == 1 {
+                if to_mem {
+                    0x88
+                } else {
+                    0x8a
+                }
+            } else if to_mem {
+                0x89
+            } else {
+                0x8b
+            };
+            emit_mem_op(code, r, size_pfx(sz), sz == 8, opc, d, force);
+        } else if form == 2 {
+            if size_pfx(sz) != 0 {
+                put8(code, 0x66);
+            }
+            emit_rex(code, sz == 8, 0, 0, d, force);
+            put8(code, (if sz == 1 {
+                0xb0
+            } else {
+                0xb8
+            }) + (d & 7));
+            let v = pick_val(r);
+            if sz == 1 {
+                put8(code, v as! i64);
+            } else if sz == 2 {
+                put16(code, v as! i64);
+            } else if sz == 4 {
+                put32(code, v as! i64);
+            } else {
+                put64(code, v);
+            }
+        } else {
+            let opc = if sz == 1 {
+                0xc6
+            } else {
+                0xc7
+            };
+            let v = pick_val(r) as! i64;
+            if next_n(r, 2) == 0 {
+                emit_rr(code, size_pfx(sz), sz == 8, opc, 0, d, force);
+            } else {
+                emit_mem_op(code, r, size_pfx(sz), sz == 8, opc, 0, force);
+            }
+            if sz == 1 {
+                put8(code, v);
+            } else if sz == 2 {
+                put16(code, v);
+            } else {
+                put32(code, v);
+            }
+        }
+        return;
+    }
+    if cat == 4 {
+        // MOVZX / MOVSX / MOVSXD / CBW / CWD
+        let kind = next_n(r, 5);
+        let d = pick_work_reg(r);
+        let s = pick_work_reg(r);
+        let to_sz = wide_sizes[next_n(r, 3)];
+        if kind == 0 || kind == 1 {
+            let src16 = kind == 1 && to_sz > 2 && next_n(r, 2) == 0;
+            let opc = if kind == 0 {
+                if src16 {
+                    0x0fb7
+                } else {
+                    0x0fb6
+                }
+            } else if src16 {
+                0x0fbf
+            } else {
+                0x0fbe
+            };
+            let force = !src16 && next_n(r, 2) == 0;
+            if next_n(r, 2) == 0 {
+                emit_rr(code, size_pfx(to_sz), to_sz == 8, opc, d, s, force);
+            } else {
+                emit_mem_op(code, r, size_pfx(to_sz), to_sz == 8, opc, d, false);
+            }
+        } else if kind == 2 {
+            // MOVSXD
+            if next_n(r, 2) == 0 {
+                emit_rr(code, size_pfx(to_sz), to_sz == 8, 0x63, d, s, false);
+            } else {
+                emit_mem_op(code, r, size_pfx(to_sz), to_sz == 8, 0x63, d, false);
+            }
+        } else if kind == 3 {
+            // CBW / CWDE / CDQE
+            if size_pfx(to_sz) != 0 {
+                put8(code, 0x66);
+            }
+            if to_sz == 8 {
+                put8(code, 0x48);
+            }
+            put8(code, 0x98);
+        } else {
+            // CWD / CDQ / CQO
+            if size_pfx(to_sz) != 0 {
+                put8(code, 0x66);
+            }
+            if to_sz == 8 {
+                put8(code, 0x48);
+            }
+            put8(code, 0x99);
+        }
+        return;
+    }
+    if cat == 5 {
+        // LEA (reg, mem including RIP-relative)
+        let sz = wide_sizes[next_n(r, 3)];
+        let d = pick_work_reg(r);
+        if next_n(r, 4) == 0 {
+            // RIP-relative LEA
+            if size_pfx(sz) != 0 {
+                put8(code, 0x66);
+            }
+            emit_rex(code, sz == 8, d, 0, 0, false);
+            put8(code, 0x8d);
+            emit_modrm(code, 0, d, 5);
+            put32(code, next_n(r, 64) - 32);
+        } else {
+            emit_mem_op(code, r, size_pfx(sz), sz == 8, 0x8d, d, false);
+        }
+        return;
+    }
+    if cat == 6 {
+        // TEST, NOT, NEG
+        let sz = sizes[next_n(r, 4)];
+        let d = pick_work_reg(r);
+        let s = pick_work_reg(r);
+        let form = next_n(r, 4);
+        let force = sz == 1 && next_n(r, 2) == 0;
+        if form == 0 {
+            emit_rr(code, size_pfx(sz), sz == 8, if sz == 1 {
+                0x84
+            } else {
+                0x85
+            }, s, d, force);
+        } else if form == 1 {
+            let opc = if sz == 1 {
+                0xf6
+            } else {
+                0xf7
+            };
+            emit_rr(code, size_pfx(sz), sz == 8, opc, 0, d, force);
+            let imm = pick_val(r) as! i64;
+            if sz == 1 {
+                put8(code, imm);
+            } else if sz == 2 {
+                put16(code, imm);
+            } else {
+                put32(code, imm);
+            }
+        } else {
+            let opc = if sz == 1 {
+                0xf6
+            } else {
+                0xf7
+            };
+            let ext = if form == 2 {
+                2
+            } else {
+                3
+            };
+            if next_n(r, 2) == 0 {
+                emit_rr(code, size_pfx(sz), sz == 8, opc, ext, d, force);
+            } else {
+                emit_mem_op(code, r, size_pfx(sz), sz == 8, opc, ext, force);
+            }
+        }
+        return;
+    }
+    if cat == 7 {
+        // IMUL 2-op / 3-op and MUL / IMUL 1-op
+        let form = next_n(r, 3);
+        let d = pick_work_reg(r);
+        let s = pick_work_reg(r);
+        if form == 0 {
+            let sz = wide_sizes[next_n(r, 3)];
+            if next_n(r, 2) == 0 {
+                emit_rr(code, size_pfx(sz), sz == 8, 0x0faf, d, s, false);
+            } else {
+                emit_mem_op(code, r, size_pfx(sz), sz == 8, 0x0faf, d, false);
+            }
+        } else if form == 1 {
+            let sz = wide_sizes[next_n(r, 3)];
+            let use_6b = next_n(r, 2) == 0;
+            let opc = if use_6b {
+                0x6b
+            } else {
+                0x69
+            };
+            emit_rr(code, size_pfx(sz), sz == 8, opc, d, s, false);
+            let v = pick_val(r) as! i64;
+            if use_6b {
+                put8(code, v);
+            } else if sz == 2 {
+                put16(code, v);
+            } else {
+                put32(code, v);
+            }
+        } else {
+            let sz = sizes[next_n(r, 4)];
+            let ext = if next_n(r, 2) == 0 {
+                4
+            } else {
+                5
+            };
+            let opc = if sz == 1 {
+                0xf6
+            } else {
+                0xf7
+            };
+            let force = sz == 1 && next_n(r, 2) == 0;
+            emit_rr(code, size_pfx(sz), sz == 8, opc, ext, s, force);
+        }
+        return;
+    }
+    if cat == 8 {
+        // DIV / IDIV (all 4 widths, both valid and #DE faulting cases!)
+        let sz = sizes[next_n(r, 4)];
+        let ext = if next_n(r, 2) == 0 {
+            6
+        } else {
+            7
+        };
+        let s = pick_work_reg(r);
+        let opc = if sz == 1 {
+            0xf6
+        } else {
+            0xf7
+        };
+        let force = sz == 1 && next_n(r, 2) == 0;
+        emit_rr(code, size_pfx(sz), sz == 8, opc, ext, s, force);
+        return;
+    }
+    if cat == 9 {
+        // Shifts and rotates (ROL, ROR, RCL, RCR, SHL, SHR, SAR) x (imm8, 1, CL)
+        let sz = sizes[next_n(r, 4)];
+        let sh_ops: i64[7] = [0, 1, 2, 3, 4, 5, 7];
+        let ext = sh_ops[next_n(r, 7)];
+        let d = pick_work_reg(r);
+        let form = next_n(r, 3);
+        let force = sz == 1 && next_n(r, 2) == 0;
+        let opc = if form == 0 {
+            if sz == 1 {
+                0xc0
+            } else {
+                0xc1
+            }
+        } else if form == 1 {
+            if sz == 1 {
+                0xd0
+            } else {
+                0xd1
+            }
+        } else if sz == 1 {
+            0xd2
+        } else {
+            0xd3
+        };
+        if next_n(r, 4) == 0 {
+            emit_mem_op(code, r, size_pfx(sz), sz == 8, opc, ext, force);
+        } else {
+            emit_rr(code, size_pfx(sz), sz == 8, opc, ext, d, force);
+        }
+        if form == 0 {
+            let cnts: i64[15] = [0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 255];
+            put8(code, cnts[next_n(r, 15)]);
+        }
+        return;
+    }
+    if cat == 10 {
+        // BSF, BSR, POPCNT
+        let sz = wide_sizes[next_n(r, 3)];
+        let d = pick_work_reg(r);
+        let s = pick_work_reg(r);
+        let kind = next_n(r, 3);
+        if kind == 2 {
+            // POPCNT: F3 [66] [REX] 0F B8 /r
+            put8(code, 0xf3);
+            emit_rr(code, size_pfx(sz), sz == 8, 0x0fb8, d, s, false);
+        } else {
+            let opc = if kind == 0 {
+                0x0fbc
+            } else {
+                0x0fbd
+            };
+            emit_rr(code, size_pfx(sz), sz == 8, opc, d, s, false);
+        }
+        return;
+    }
+    if cat == 11 {
+        // SETcc (all 16 cc, reg8 and mem) and CMOVcc (all 16 cc, 16/32/64, reg and mem)
+        let cc = next_n(r, 16);
+        let d = pick_work_reg(r);
+        let s = pick_work_reg(r);
+        if next_n(r, 2) == 0 {
+            let force = next_n(r, 2) == 0;
+            if next_n(r, 3) == 0 {
+                emit_mem_op(code, r, 0, false, 0x0f90 + cc, 0, false);
+            } else {
+                emit_rr(code, 0, false, 0x0f90 + cc, 0, d, force);
+            }
+        } else {
+            let sz = wide_sizes[next_n(r, 3)];
+            if next_n(r, 3) == 0 {
+                emit_mem_op(code, r, size_pfx(sz), sz == 8, 0x0f40 + cc, d, false);
+            } else {
+                emit_rr(code, size_pfx(sz), sz == 8, 0x0f40 + cc, d, s, false);
+            }
+        }
+        return;
+    }
+    if cat == 12 {
+        // Forward Jcc (rel8 or rel32) or forward JMP (rel8 or rel32) skipping `add rax, 1` (4B).
+        let kind = next_n(r, 4);
+        if kind == 0 {
+            put8(code, 0xeb);
+            put8(code, 4);
+        } else if kind == 1 {
+            put8(code, 0xe9);
+            put32(code, 4);
+        } else if kind == 2 {
+            put8(code, 0x70 + next_n(r, 16));
+            put8(code, 4);
+        } else {
+            put8(code, 0x0f);
+            put8(code, 0x80 + next_n(r, 16));
+            put32(code, 4);
+        }
+        // Skipped instruction: add rax, 1 (4 bytes)
+        put8(code, 0x48);
+        put8(code, 0x83);
+        put8(code, 0xc0);
+        put8(code, 0x01);
+        return;
+    }
+    if cat == 13 {
+        // PUSH + POP (reg64, imm8, imm32, mem64)
+        let d = pick_work_reg(r);
+        let s = pick_work_reg(r);
+        let kind = next_n(r, 4);
+        if kind == 0 {
+            emit_rex(code, false, 0, 0, s, false);
+            put8(code, 0x50 + (s & 7));
+        } else if kind == 1 {
+            put8(code, 0x6a);
+            put8(code, pick_val(r) as! i64);
+        } else if kind == 2 {
+            put8(code, 0x68);
+            put32(code, pick_val(r) as! i64);
+        } else {
+            emit_mem_op(code, r, 0, false, 0xff, 6, false);
+        }
+        emit_rex(code, false, 0, 0, d, false);
+        put8(code, 0x58 + (d & 7));
+        return;
+    }
+    if cat == 14 {
+        // CALL rel32 + RET subroutine (call +2; jmp +5; add rax, 7 (4B); ret (1B))
+        put8(code, 0xe8);
+        put32(code, 2);
+        put8(code, 0xeb);
+        put8(code, 5);
+        put8(code, 0x48);
+        put8(code, 0x83);
+        put8(code, 0xc0);
+        put8(code, 0x07);
+        put8(code, 0xc3);
+        return;
+    }
+    if cat == 15 {
+        // Multi-byte SDM NOPs (1..9 bytes)
+        let nops: u8[45] = [
+            0x90,
+            0x66, 0x90,
+            0x0f, 0x1f, 0x00,
+            0x0f, 0x1f, 0x40, 0x00,
+            0x0f, 0x1f, 0x44, 0x00, 0x00,
+            0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00,
+            0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00,
+            0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let k = 1 + next_n(r, 9);
+        let at = k * (k - 1) / 2;
+        for i in 0..k {
+            code.push(nops[at + i]);
+        }
+        return;
+    }
+    if cat == 16 {
+        // Faults: UD2, INT3, or unmapped PageFault
+        let kind = next_n(r, 3);
+        if kind == 0 {
+            put8(code, 0x0f);
+            put8(code, 0x0b);
+        } else if kind == 1 {
+            put8(code, 0xcc);
+        } else {
+            // mov rax, [0] -> 48 8b 04 25 00 00 00 00
+            put8(code, 0x48);
+            put8(code, 0x8b);
+            put8(code, 0x04);
+            put8(code, 0x25);
+            put32(code, 0);
+        }
+        return;
+    }
+    // Indirect CALL/JMP via lea rip + offset: lea r11, [rip+6]; call r11; jmp +5; xor eax, 5 (3B) + nop (1B); ret
+    // lea r11, [rip+5] (7B): 4c 8d 1d 05 00 00 00
+    // call r11 (3B): 41 ff d3
+    // jmp +5 (2B): eb 05
+    // add rax, 9 (4B): 48 83 c0 09
+    // ret (1B): c3
+    put8(code, 0x4c);
+    put8(code, 0x8d);
+    put8(code, 0x1d);
+    put32(code, 5);
+    put8(code, 0x41);
+    put8(code, 0xff);
+    put8(code, 0xd3);
+    put8(code, 0xeb);
+    put8(code, 5);
+    put8(code, 0x48);
+    put8(code, 0x83);
+    put8(code, 0xc0);
+    put8(code, 0x09);
+    put8(code, 0xc3);
+} by {
+    runtime_check();
+}
+
+// Initializes a random Obs with RBP = DATA_BASE and R14 in 0..3 for safe SIB memory ops.
+fn gen_init(r: Rng&) -> x64m::Obs {
+    var init = x64m::Obs {};
+    init.rflags = (next_u64(r) & x64m::RFLAGS_STATUS_MASK) | x64m::RFLAGS_FIXED;
+    for i in 0..16 {
+        init.regs[i] = pick_val(r);
+    }
+    init.regs[x64m::RSP] = 0; // let init_machine / harness set canonical stack top
+    init.regs[x64m::RBP] = x64m::DATA_BASE;
+    init.regs[x64m::R14] = next_n(r, 4) as! u64;
+    for i in 0..x64m::OBS_MEM_LEN {
+        init.mem[i] = (next_u64(r) & 0xff) as! u8;
+    }
+    return init;
+} by {
+    runtime_check();
+}

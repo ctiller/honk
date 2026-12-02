@@ -1,0 +1,355 @@
+// Architectural state and flat byte-addressed memory for the x86-64 model
+// (Intel SDM Vol. 1 §3.4; machine/README.md). Stdlib-free and capability-free
+// so closed proofs evaluate directly via honkc proof-by-evaluation.
+namespace x64m;
+
+// General-purpose register indices (SDM Vol. 2A Table 2-2).
+let RAX: i64 = 0;
+let RCX: i64 = 1;
+let RDX: i64 = 2;
+let RBX: i64 = 3;
+let RSP: i64 = 4;
+let RBP: i64 = 5;
+let RSI: i64 = 6;
+let RDI: i64 = 7;
+let R8: i64 = 8;
+let R9: i64 = 9;
+let R10: i64 = 10;
+let R11: i64 = 11;
+let R12: i64 = 12;
+let R13: i64 = 13;
+let R14: i64 = 14;
+let R15: i64 = 15;
+
+// RFLAGS bit positions (SDM Vol. 1 §3.4.3).
+let FLAG_CF: i64 = 0;
+let FLAG_PF: i64 = 2;
+let FLAG_AF: i64 = 4;
+let FLAG_ZF: i64 = 6;
+let FLAG_SF: i64 = 7;
+let FLAG_OF: i64 = 11;
+
+// Bit 1 of RFLAGS is always 1; status mask covers CF, PF, AF, ZF, SF, OF.
+let RFLAGS_FIXED: u64 = 0x2;
+let RFLAGS_STATUS_MASK: u64 = 0x8d5;
+
+// Memory region permission bits.
+let PERM_NONE: i64 = 0;
+let PERM_R: i64 = 1;
+let PERM_W: i64 = 2;
+let PERM_X: i64 = 4;
+let PERM_RW: i64 = 3;
+let PERM_RX: i64 = 5;
+let PERM_RWX: i64 = 7;
+
+// Default flat addresses used by the closed-proof `run` entrypoint and harness.
+let CODE_BASE: u64 = 0x100000;
+let DATA_BASE: u64 = 0x200000;
+let STACK_BASE: u64 = 0x300000;
+let STACK_SIZE: u64 = 0x1000;
+let HALT_RIP: u64 = 0xdeadbeef00000000;
+let OBS_MEM_LEN: i64 = 64;
+
+// Why execution stopped (or Running while stepping).
+enum Halt {
+    Running,
+    Ok,
+    OutOfFuel,
+    Ud2,
+    Int3,
+    DivideError,
+    PageFault,
+    DecodeError,
+    ExternCall,
+}
+
+// Observable snapshot for hardware-fuzzing evidence proofs (`machine/README.md`).
+// Fixed-size so `==` compares snapshots directly in closed `proof` declarations.
+struct Obs {
+    halt: Halt = Halt.Running,
+    rip: u64 = 0,
+    rflags: u64 = 2,
+    regs: u64[16] = [0; 16],
+    mem: u8[64] = [0; 64],
+}
+
+// One contiguous address range in Machine's memory map.
+struct Region {
+    base: u64,
+    len: u64,
+    perm: i64,
+    data_off: i64,
+}
+
+// Draw kind recorded when draw logging is enabled (for witness-tape search).
+let DRAW_FLAG_CF: i64 = 1;
+let DRAW_FLAG_PF: i64 = 2;
+let DRAW_FLAG_AF: i64 = 3;
+let DRAW_FLAG_ZF: i64 = 4;
+let DRAW_FLAG_SF: i64 = 5;
+let DRAW_FLAG_OF: i64 = 6;
+let DRAW_UNDEF_REG: i64 = 7;
+let DRAW_UNINIT_MEM: i64 = 8;
+
+struct DrawLog {
+    kind: i64,
+    bound: u64,
+    info: i64,
+    cur_val: u64 = 0,
+    read_by_insn: bool = false,
+}
+
+// Full mutable machine state, threaded by reference with explicit fuel and tape.
+root struct Machine {
+    regs: u64[16] = [0; 16],
+    xmm: u64[32] = [0; 32],
+    fs_base: u64 = 0,
+    rip: u64 = 0,
+    rflags: u64 = 2,
+    halt: Halt = Halt.Running,
+    fault_addr: u64 = 0,
+    bad_byte: u8 = 0,
+    fuel: i64 = 0,
+    stop_rip: u64 = 0xdeadbeef00000000,
+    extern_lo: u64 = 0,
+    extern_hi: u64 = 0,
+    regions: Region[>..] = [],
+    mem: u8[>..] = [],
+    written: bool[>..] = [],
+    tape: u64[>..] = [],
+    tp_at: i64 = 0,
+    record_draws: bool = false,
+    draws: DrawLog[>..] = [],
+    flag_draw: i64[6] = [-1; 6],
+}
+
+// Maps a fresh region `[base, base + len)` with permissions `perm`.
+// If `init_all` is true, all bytes start marked written (0 unless copied from `bytes`).
+fn map_region(m: Machine&, base: u64, len: u64, perm: i64, bytes: const u8[:], init_all: bool) {
+    let off = m.mem.len;
+    let n = len as! i64;
+    for i in 0..n {
+        if i < bytes.len {
+            m.mem.push(bytes[i]);
+            m.written.push(true);
+        } else {
+            m.mem.push(0);
+            m.written.push(init_all);
+        }
+    }
+    m.regions.push(Region { base: base, len: len, perm: perm, data_off: off });
+} by {
+    runtime_check();
+}
+
+// Maps an inaccessible guard region `[base, base + len)` (no backing bytes).
+fn map_guard(m: Machine&, base: u64, len: u64) {
+    m.regions.push(Region { base: base, len: len, perm: PERM_NONE, data_off: -1 });
+}
+
+// Draws from the machine's tape (machine/README.md).
+fn draw_choice(m: Machine&, kind: i64, bound: u64, info: i64) -> u64 {
+    if m.record_draws {
+        let cv: u64 = if kind == DRAW_UNDEF_REG && info >= 0 && info < 16 {
+            m.regs[info]
+        } else {
+            0
+        };
+        m.draws.push(DrawLog { kind: kind, bound: bound, info: info, cur_val: cv });
+    }
+    var v: u64 = 0;
+    if m.tp_at >= 0 && m.tp_at < m.tape.len {
+        v = m.tape[m.tp_at];
+        m.tp_at += 1;
+    }
+    if bound == 0 {
+        return v;
+    }
+    return v % bound;
+} by {
+    runtime_check();
+}
+
+// Locates `addr` with required permission bit `need_perm`. Returns backing index or -1.
+fn find_byte(m: const Machine&, addr: u64, need_perm: i64) -> i64 {
+    for r in m.regions {
+        if addr >= r.base && (addr - r.base) < r.len {
+            if (r.perm & need_perm) == need_perm && r.data_off >= 0 {
+                return r.data_off + ((addr - r.base) as! i64);
+            }
+            return -1;
+        }
+    }
+    return -1;
+} by {
+    runtime_check();
+}
+
+// Reads one byte at `addr` with `need_perm` (PERM_R or PERM_X); faults with PageFault if invalid.
+fn read_byte(m: Machine&, addr: u64, need_perm: i64) -> u8, bool {
+    let idx = find_byte(m, addr, need_perm);
+    if idx < 0 {
+        m.halt = Halt.PageFault;
+        m.fault_addr = addr;
+        return 0, false;
+    }
+    if !m.written[idx] {
+        let b = draw_choice(m, DRAW_UNINIT_MEM, 256, idx) as! u8;
+        m.mem[idx] = b;
+        m.written[idx] = true;
+    }
+    return m.mem[idx], true;
+} by {
+    runtime_check();
+}
+
+// Writes one byte at `addr` requiring PERM_W; faults with PageFault if invalid.
+fn write_byte(m: Machine&, addr: u64, val: u8) -> bool {
+    let idx = find_byte(m, addr, PERM_W);
+    if idx < 0 {
+        m.halt = Halt.PageFault;
+        m.fault_addr = addr;
+        return false;
+    }
+    m.mem[idx] = val;
+    m.written[idx] = true;
+    return true;
+} by {
+    runtime_check();
+}
+
+// Checks whether all `size` bytes at `addr` are mapped with `need_perm`.
+// Prevents partial memory writes when a multi-byte access straddles an unmapped boundary.
+fn check_range(m: Machine&, addr: u64, size: i64, need_perm: i64) -> bool {
+    for k in 0..size {
+        let a = addr + (k as! u64);
+        if find_byte(m, a, need_perm) < 0 {
+            m.halt = Halt.PageFault;
+            m.fault_addr = a;
+            return false;
+        }
+    }
+    return true;
+} by {
+    runtime_check();
+}
+
+// Reads a little-endian integer of `size` bytes (1, 2, 4, or 8).
+fn read_mem(m: Machine&, addr: u64, size: i64) -> u64, bool {
+    if !check_range(m, addr, size, PERM_R) {
+        return 0, false;
+    }
+    var v: u64 = 0;
+    for k in 0..size {
+        let b, ok = read_byte(m, addr + (k as! u64), PERM_R);
+        if !ok {
+            return 0, false;
+        }
+        v |= (b as u64) << ((8 * k) as! u64);
+    }
+    return v, true;
+} by {
+    runtime_check();
+}
+
+// Writes a little-endian integer of `size` bytes (1, 2, 4, or 8).
+fn write_mem(m: Machine&, addr: u64, size: i64, val: u64) -> bool {
+    if !check_range(m, addr, size, PERM_W) {
+        return false;
+    }
+    for k in 0..size {
+        let b = ((val >> ((8 * k) as! u64)) & 0xff) as! u8;
+        if !write_byte(m, addr + (k as! u64), b) {
+            return false;
+        }
+    }
+    return true;
+} by {
+    runtime_check();
+}
+
+// Reads GPR `idx` at operand width `size` (1, 2, 4, or 8).
+// SDM Vol. 2A §2.2.1.2: without REX, byte regs 4..7 address AH, CH, DH, BH.
+fn get_reg(m: const Machine&, idx: i64, size: i64, has_rex: bool) -> u64 {
+    if size == 1 {
+        if !has_rex && idx >= 4 && idx < 8 {
+            return (m.regs[idx - 4] >> 8) & 0xff;
+        }
+        return m.regs[idx] & 0xff;
+    }
+    if size == 2 {
+        return m.regs[idx] & 0xffff;
+    }
+    if size == 4 {
+        return m.regs[idx] & 0xffffffff;
+    }
+    return m.regs[idx];
+} by {
+    runtime_check();
+}
+
+// Writes GPR `idx` at operand width `size` (1, 2, 4, or 8).
+// SDM Vol. 1 §3.4.1.1: 8- and 16-bit writes preserve upper bits; 32-bit writes zero-extend to 64 bits.
+fn set_reg(m: Machine&, idx: i64, size: i64, has_rex: bool, val: u64) {
+    if size == 1 {
+        if !has_rex && idx >= 4 && idx < 8 {
+            let r = idx - 4;
+            m.regs[r] = (m.regs[r] & 0xffffffffffff00ff) | ((val & 0xff) << 8);
+            return;
+        }
+        m.regs[idx] = (m.regs[idx] & 0xffffffffffffff00) | (val & 0xff);
+        return;
+    }
+    if size == 2 {
+        m.regs[idx] = (m.regs[idx] & 0xffffffffffff0000) | (val & 0xffff);
+        return;
+    }
+    if size == 4 {
+        m.regs[idx] = val & 0xffffffff;
+        return;
+    }
+    m.regs[idx] = val;
+} by {
+    runtime_check();
+}
+
+// XMM 128-bit register helpers: reg `idx` (0..15) stored at xmm[2*idx] (lo), xmm[2*idx+1] (hi).
+fn get_xmm_lo(m: const Machine&, idx: i64) -> u64 {
+    return m.xmm[idx * 2];
+} by {
+    runtime_check();
+}
+
+fn get_xmm_hi(m: const Machine&, idx: i64) -> u64 {
+    return m.xmm[idx * 2 + 1];
+} by {
+    runtime_check();
+}
+
+fn set_xmm_128(m: Machine&, idx: i64, lo: u64, hi: u64) {
+    m.xmm[idx * 2] = lo;
+    m.xmm[idx * 2 + 1] = hi;
+} by {
+    runtime_check();
+}
+
+// Reads 128 bits (little-endian lo, hi) from memory.
+fn read_mem128(m: Machine&, addr: u64) -> u64, u64, bool {
+    if !check_range(m, addr, 16, PERM_R) {
+        return 0, 0, false;
+    }
+    let lo, ok0 = read_mem(m, addr, 8);
+    let hi, ok1 = read_mem(m, addr + 8, 8);
+    if !ok0 || !ok1 {
+        return 0, 0, false;
+    }
+    return lo, hi, true;
+}
+
+// Writes 128 bits (little-endian lo, hi) to memory.
+fn write_mem128(m: Machine&, addr: u64, lo: u64, hi: u64) -> bool {
+    if !check_range(m, addr, 16, PERM_W) {
+        return false;
+    }
+    return write_mem(m, addr, 8, lo) && write_mem(m, addr + 8, 8, hi);
+}

@@ -1,0 +1,556 @@
+// Hardware fuzzing driver for machine/x64 (`x64m`, machine/README.md).
+// Generates random & structured instruction sequences, runs them on real x86-64
+// silicon via harness.c, searches for witness tapes making x64m match silicon,
+// and optionally emits checked-in evidence proof files.
+//
+// Usage:
+//   honkc run machine/x64/fuzz/fuzz.honk -- [--cases N] [--seed S] [--emit-evidence FILE]
+import os;
+import x64m from "..";
+import .search;
+import .gen;
+import .gen_sse;
+
+struct Case {
+    cat: i64 = 0,
+    code_off: i64 = 0,
+    code_len: i64 = 0,
+    init: x64m::Obs = x64m::Obs {},
+    hw: x64m::Obs = x64m::Obs {},
+    tape_off: i64 = 0,
+    tape_len: i64 = 0,
+}
+
+root struct Batch {
+    cases: Case[>..] = [],
+    codes: u8[>..] = [],
+    tapes: u64[>..] = [],
+}
+
+let HEX: const u8[:] = "0123456789abcdef";
+
+let CAT_NAMES: const u8[:][29] = [
+    "alu_rr",
+    "alu_imm",
+    "alu_mem",
+    "mov",
+    "ext_cbw_cwd",
+    "lea",
+    "test_not_neg",
+    "mul_imul",
+    "div_idiv",
+    "shift_rot",
+    "bitops",
+    "setcc_cmovcc",
+    "branch",
+    "push_pop",
+    "call_ret",
+    "nop",
+    "fault",
+    "indirect_call",
+    "seq",
+    "sse_f32",
+    "sse_f64",
+    "sse_vec_fp",
+    "sse_ucomis",
+    "sse_cvt",
+    "sse_mov_logic",
+    "sse_palu",
+    "sse_pshift",
+    "sse_pshuf_pack",
+    "sse_seq",
+];
+
+fn append_hex_u8(out: u8[>..]&, b: u8) {
+    out.push(HEX[(b >> 4) & 0xf]);
+    out.push(HEX[b & 0xf]);
+} by {
+    runtime_check();
+}
+
+fn append_hex_u64(out: u8[>..]&, v: u64) {
+    var k = 16;
+    while k > 0 {
+        k -= 1;
+        out.push(HEX[((v >> ((k * 4) as! u64)) & 0xf) as! i64]);
+    }
+} by {
+    runtime_check();
+}
+
+fn hex_digit(c: u8) -> u64 {
+    if c >= '0' && c <= '9' {
+        return c - '0';
+    }
+    if c >= 'a' && c <= 'f' {
+        return c - 'a' + 10;
+    }
+    if c >= 'A' && c <= 'F' {
+        return c - 'A' + 10;
+    }
+    return 0;
+} by {
+    runtime_check();
+}
+
+fn parse_hex_u64(s: const u8[:], pos: i64&) -> u64 {
+    while pos < s.len && (s[pos] == ' ' || s[pos] == '\n' || s[pos] == '\r') {
+        pos += 1;
+    }
+    var v: u64 = 0;
+    while pos < s.len && s[pos] != ' ' && s[pos] != '\n' && s[pos] != '\r' {
+        v = (v << 4) | hex_digit(s[pos]);
+        pos += 1;
+    }
+    return v;
+} by {
+    runtime_check();
+}
+
+fn parse_dec_i64(s: const u8[:], pos: i64&) -> i64 {
+    while pos < s.len && (s[pos] == ' ' || s[pos] == '\n' || s[pos] == '\r') {
+        pos += 1;
+    }
+    var v: i64 = 0;
+    while pos < s.len && s[pos] >= '0' && s[pos] <= '9' {
+        v = v * 10 + (s[pos] - '0');
+        pos += 1;
+    }
+    return v;
+} by {
+    runtime_check();
+}
+
+fn halt_of_id(id: i64) -> x64m::Halt {
+    if id == 1 {
+        return x64m::Halt.Ok;
+    }
+    if id == 3 {
+        return x64m::Halt.Ud2;
+    }
+    if id == 4 {
+        return x64m::Halt.Int3;
+    }
+    if id == 5 {
+        return x64m::Halt.DivideError;
+    }
+    if id == 6 {
+        return x64m::Halt.PageFault;
+    }
+    return x64m::Halt.DecodeError;
+}
+
+fn halt_name(h: x64m::Halt) -> const u8[:] {
+    return match h {
+        Running => "Running",
+        Ok => "Ok",
+        OutOfFuel => "OutOfFuel",
+        Ud2 => "Ud2",
+        Int3 => "Int3",
+        DivideError => "DivideError",
+        PageFault => "PageFault",
+        DecodeError => "DecodeError",
+        ExternCall => "ExternCall",
+    };
+}
+
+fn format_batch_line(out: u8[>..]&, code: const u8[:], init: x64m::Obs) {
+    for b in code {
+        append_hex_u8(out, b);
+    }
+    out.push(' ');
+    append_hex_u64(out, init.rflags);
+    for i in 0..16 {
+        out.push(' ');
+        append_hex_u64(out, init.regs[i]);
+    }
+    out.push(' ');
+    for i in 0..x64m::OBS_MEM_LEN {
+        append_hex_u8(out, init.mem[i]);
+    }
+    out.push('\n');
+} by {
+    runtime_check();
+}
+
+fn parse_obs_line(s: const u8[:], pos: i64&) -> x64m::Obs {
+    let hid = parse_dec_i64(s, pos);
+    let rip = parse_hex_u64(s, pos);
+    let rf = parse_hex_u64(s, pos);
+    var obs = x64m::Obs { halt: halt_of_id(hid), rip: rip, rflags: rf };
+    for i in 0..16 {
+        obs.regs[i] = parse_hex_u64(s, pos);
+    }
+    while pos < s.len && s[pos] == ' ' {
+        pos += 1;
+    }
+    for i in 0..x64m::OBS_MEM_LEN {
+        if pos + 1 < s.len {
+            obs.mem[i] = ((hex_digit(s[pos]) << 4) | hex_digit(s[pos + 1])) as! u8;
+            pos += 2;
+        }
+    }
+    while pos < s.len && s[pos] != '\n' {
+        pos += 1;
+    }
+    if pos < s.len {
+        pos += 1;
+    }
+    return obs;
+} by {
+    runtime_check();
+}
+
+fn format_obs_lit(out: u8[>..]&, o: x64m::Obs) {
+    out.append("x64m::Obs {\n");
+    format(out, f"    halt: x64m::Halt.{halt_name(o.halt)},\n");
+    out.append("    rip: 0x");
+    append_hex_u64(out, o.rip);
+    out.append(",\n    rflags: 0x");
+    append_hex_u64(out, o.rflags);
+    out.append(",\n    regs: [\n        ");
+    for i in 0..16 {
+        out.append("0x");
+        append_hex_u64(out, o.regs[i]);
+        if i < 15 {
+            out.append(if i % 4 == 3 {
+                ",\n        "
+            } else {
+                ", "
+            });
+        }
+    }
+    out.append(",\n    ],\n    mem: [\n        ");
+    for i in 0..x64m::OBS_MEM_LEN {
+        out.append("0x");
+        append_hex_u8(out, o.mem[i]);
+        if i < x64m::OBS_MEM_LEN - 1 {
+            out.append(if i % 16 == 15 {
+                ",\n        "
+            } else {
+                ", "
+            });
+        }
+    }
+    out.append(",\n    ],\n}");
+} by {
+    runtime_check();
+}
+
+fn emit_evidence_file(path: const u8[:], ev: const Batch&, start: i64, end: i64) / { Fs, Stdio } {
+    var out: u8[>..] = [];
+    out.append("// Hardware-validated x86-64 evidence proofs (machine/README.md).\n");
+    out.append("// Generated by machine/x64/fuzz/fuzz.honk against host x86-64 silicon.\n");
+    out.append("import x64m from \"..\";\n\n");
+    for k in start..end {
+        let c = ev.cases[k];
+        let code = ev.codes[c.code_off..c.code_off + c.code_len];
+        let tape = ev.tapes[c.tape_off..c.tape_off + c.tape_len];
+        format(out, f"let CODE_{k}: u8[{code.len}] = [");
+        for i in 0..code.len {
+            out.append("0x");
+            append_hex_u8(out, code[i]);
+            if i + 1 < code.len {
+                out.append(", ");
+            }
+        }
+        out.append("];\n");
+        format(out, f"let INIT_{k}: x64m::Obs = ");
+        format_obs_lit(out, c.init);
+        out.append(";\n");
+        format(out, f"let OBS_{k}: x64m::Obs = ");
+        format_obs_lit(out, c.hw);
+        out.append(";\n");
+        format(out, f"verified(proven) proof case_{k}_{CAT_NAMES[c.cat]}()\n");
+        format(out, f"    exists t: u64[], x64m::run(CODE_{k}[..], INIT_{k}, t, 1000) == OBS_{k}\nby {{\n");
+        out.append("    use [");
+        if tape.len == 0 {
+            out.append("0");
+        } else {
+            for i in 0..tape.len {
+                out.append("0x");
+                append_hex_u64(out, tape[i]);
+                if i + 1 < tape.len {
+                    out.append(", ");
+                }
+            }
+        }
+        out.append("];\n};\n\n");
+    }
+    out.append("program main(args: const u8[:][:]) / {} {}\n");
+    let res = Fs::write_file(path, out[..]);
+    match res {
+        Ok _ => {},
+        Err _ => {
+            Stdio::write_err(f"failed to write {path}\n");
+            abort("write failed");
+        },
+    }
+} by {
+    runtime_check();
+}
+
+fn report_mismatch(idx: i64, b: const Batch&, j: i64, model: x64m::Obs) / { Stdio } {
+    let c = b.cases[j];
+    let code = b.codes[c.code_off..c.code_off + c.code_len];
+    var msg: u8[>..] = [];
+    format(msg, f"MISMATCH case {idx} ({CAT_NAMES[c.cat]}): code=");
+    for byte in code {
+        append_hex_u8(msg, byte);
+    }
+    msg.append("\n  init.rf=0x");
+    append_hex_u64(msg, c.init.rflags);
+    msg.append("  hw.halt=");
+    msg.append(halt_name(c.hw.halt));
+    msg.append(" rip=0x");
+    append_hex_u64(msg, c.hw.rip);
+    msg.append(" rf=0x");
+    append_hex_u64(msg, c.hw.rflags);
+    msg.append("\n  md.halt=");
+    msg.append(halt_name(model.halt));
+    msg.append(" rip=0x");
+    append_hex_u64(msg, model.rip);
+    msg.append(" rf=0x");
+    append_hex_u64(msg, model.rflags);
+    msg.append("\n");
+    for i in 0..16 {
+        if c.hw.regs[i] != model.regs[i] {
+            format(msg, f"  r{i}: init=0x");
+            append_hex_u64(msg, c.init.regs[i]);
+            msg.append(" hw=0x");
+            append_hex_u64(msg, c.hw.regs[i]);
+            msg.append(" md=0x");
+            append_hex_u64(msg, model.regs[i]);
+            msg.append("\n");
+        }
+    }
+    for i in 0..x64m::OBS_MEM_LEN {
+        if c.hw.mem[i] != model.mem[i] {
+            format(msg, f"  mem[{i}]: hw=0x");
+            append_hex_u8(msg, c.hw.mem[i]);
+            msg.append(" md=0x");
+            append_hex_u8(msg, model.mem[i]);
+            msg.append("\n");
+        }
+    }
+    Stdio::write_err(msg[..]);
+} by {
+    runtime_check();
+}
+
+fn compile_harness(bin: const u8[:]) -> bool / { Process, Stdio } {
+    var full: (const u8[:])[>..] = [];
+    full.push("cc");
+    full.push("-O2");
+    full.push("-Wall");
+    full.push("-Wextra");
+    full.push("-Werror");
+    full.push("machine/x64/fuzz/harness.c");
+    full.push("-o");
+    full.push(bin);
+    var so: u8[>..] = [];
+    var se: u8[>..] = [];
+    let r = Process::run(full[..], "", so, se);
+    match r {
+        Ok st => {
+            if st.value != 0 {
+                Stdio::write_err(se[..]);
+                return false;
+            }
+            return true;
+        },
+        Err _ => {
+            Stdio::write_err("failed to invoke cc\n");
+            return false;
+        },
+    }
+}
+
+fn run_batch(bin: const u8[:], b: Batch&) -> bool / { Process, Stdio } {
+    var inp: u8[>..] = [];
+    for i in 0..b.cases.len {
+        let c = b.cases[i];
+        format_batch_line(inp, b.codes[c.code_off..c.code_off + c.code_len], c.init);
+    }
+    var so: u8[>..] = [];
+    var se: u8[>..] = [];
+    let argv: (const u8[:])[1] = [bin];
+    let r = Process::run(argv[..], inp[..], so, se);
+    match r {
+        Ok st => {
+            if st.value != 0 {
+                Stdio::write_err(se[..]);
+                return false;
+            }
+        },
+        Err _ => {
+            Stdio::write_err("failed to execute harness\n");
+            return false;
+        },
+    }
+    var pos = 0;
+    for i in 0..b.cases.len {
+        b.cases[i].hw = parse_obs_line(so[..], pos);
+    }
+    return true;
+} by {
+    runtime_check();
+}
+
+program main(args: const u8[:][:]) -> i64 / { Os, Foreign } {
+    var ncases = 5000;
+    var seed: u64 = 0x20261202;
+    var sse_mode = false;
+    var emit_dir: u8[>..] = [];
+    var ai = 1;
+    while ai < args.len {
+        if args[ai] == "--cases" && ai + 1 < args.len {
+            var p = 0;
+            ncases = parse_dec_i64(args[ai + 1], p);
+            ai += 2;
+        } else if args[ai] == "--seed" && ai + 1 < args.len {
+            var p = 0;
+            seed = parse_dec_i64(args[ai + 1], p) as! u64;
+            ai += 2;
+        } else if args[ai] == "--sse" {
+            sse_mode = true;
+            ai += 1;
+        } else if args[ai] == "--emit-evidence" && ai + 1 < args.len {
+            emit_dir.clear();
+            emit_dir.append(args[ai + 1]);
+            ai += 2;
+        } else {
+            ai += 1;
+        }
+    }
+    let bin = "/tmp/x64m_fuzz_harness";
+    if !compile_harness(bin) {
+        return 2;
+    }
+    var rng = x64fuzz::Rng { s: seed };
+    var ev = Batch {};
+    var total = 0;
+    var failures = 0;
+    var wit_nonempty = 0;
+    let batch_sz = 500;
+    while total < ncases {
+        let cur_n = if ncases - total < batch_sz {
+            ncases - total
+        } else {
+            batch_sz
+        };
+        var b = Batch {};
+        for j in 0..cur_n {
+            var c = Case {};
+            c.code_off = b.codes.len;
+            let idx = total + j;
+            if sse_mode {
+                if idx < 18 {
+                    let cat = idx % 9;
+                    c.init = x64fuzz::gen_sse_init(rng, cat);
+                    c.cat = 19 + cat;
+                    x64fuzz::emit_sse_case(b.codes, rng, cat, 1);
+                } else {
+                    let cat = x64fuzz::next_n(rng, 9);
+                    c.init = x64fuzz::gen_sse_init(rng, cat);
+                    c.cat = 28;
+                    x64fuzz::emit_sse_case(b.codes, rng, -1, 1 + x64fuzz::next_n(rng, 3));
+                }
+            } else {
+                c.init = x64fuzz::gen_init(rng);
+                if idx < 36 {
+                    let cat = idx % 18;
+                    c.cat = cat;
+                    x64fuzz::emit_cat(b.codes, rng, cat);
+                } else {
+                    let nins = 1 + x64fuzz::next_n(rng, 6);
+                    c.cat = 18;
+                    for step in 0..nins {
+                        let cat = if step + 1 == nins && x64fuzz::next_n(rng, 12) == 0 {
+                            16
+                        } else {
+                            let raw = x64fuzz::next_n(rng, 17);
+                            if raw >= 16 {
+                                17
+                            } else {
+                                raw
+                            }
+                        };
+                        x64fuzz::emit_cat(b.codes, rng, cat);
+                    }
+                }
+            }
+            c.code_len = b.codes.len - c.code_off;
+            b.cases.push(c);
+        }
+        if !run_batch(bin, b) {
+            return 2;
+        }
+        for j in 0..b.cases.len {
+            var wit: u64[>..] = [];
+            let c = b.cases[j];
+            let code = b.codes[c.code_off..c.code_off + c.code_len];
+            let ok = x64fuzz::find_witness(code, c.init, c.hw, 1000, excl wit);
+            if !ok {
+                let empty: u64[0] = [];
+                let model = x64m::run(code, c.init, empty[..], 1000);
+                report_mismatch(total + j, b, j, model);
+                failures += 1;
+                if failures >= 10 {
+                    Stdio::write_err("stopping after 10 failures\n");
+                    return 1;
+                }
+            } else {
+                if wit.len > 0 {
+                    wit_nonempty += 1;
+                }
+                if emit_dir.len > 0 && (total + j < 36 || (ev.cases.len < 72 && (wit.len > 0 || total + j < 72))) {
+                    var ec = c;
+                    ec.code_off = ev.codes.len;
+                    for byte in code {
+                        ev.codes.push(byte);
+                    }
+                    ec.code_len = code.len;
+                    ec.tape_off = ev.tapes.len;
+                    for w in wit {
+                        ev.tapes.push(w);
+                    }
+                    ec.tape_len = wit.len;
+                    ev.cases.push(ec);
+                }
+            }
+        }
+        total += cur_n;
+    }
+    print(f"x64m hardware fuzz: {total} cases, {failures} failures, {wit_nonempty} nontrivial witness tapes\n");
+    if failures > 0 {
+        return 1;
+    }
+    if emit_dir.len > 0 {
+        if sse_mode {
+            if ev.cases.len >= 18 {
+                var p: u8[>..] = [];
+                format(p, f"{emit_dir}/sse_0.honk");
+                emit_evidence_file(p[..], ev, 0, 18);
+                print(f"wrote 18 hardware-validated SSE2 evidence proofs to {p}\n");
+            }
+        } else {
+            // Split evidence into 4 compact files (18 cases each -> well under 750 LOC per file):
+            // core_0/core_1 cover every instruction/fault category; random_0/random_1 record random multi-instruction programs.
+            let files: (const u8[:])[4] = ["core_0.honk", "core_1.honk", "random_0.honk", "random_1.honk"];
+            for fidx in 0..4 {
+                let s = fidx * 18;
+                let e = s + 18;
+                if e <= ev.cases.len {
+                    var p: u8[>..] = [];
+                    format(p, f"{emit_dir}/{files[fidx]}");
+                    emit_evidence_file(p[..], ev, s, e);
+                    print(f"wrote 18 hardware-validated evidence proofs to {p}\n");
+                }
+            }
+        }
+    }
+    return 0;
+} by {
+    runtime_check();
+}

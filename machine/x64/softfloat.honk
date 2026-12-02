@@ -1,0 +1,558 @@
+// Pure integer IEEE-754 binary32 / binary64 arithmetic matching Intel x86-64
+// SSE2 / SSE4.1 hardware semantics (SDM Vol. 1 §4.8.3, Table 4-7; Vol. 2A/2B).
+// Stdlib-free and capability-free so closed proofs evaluate via proof-by-evaluation.
+namespace x64m;
+
+let F32_SIGN: u64 = 0x80000000;
+let F32_EXP_MASK: u64 = 0x7f800000;
+let F32_FRAC_MASK: u64 = 0x007fffff;
+let F32_QNAN_BIT: u64 = 0x00400000;
+let F32_INDEF: u64 = 0xffc00000;
+
+let F64_SIGN: u64 = 0x8000000000000000;
+let F64_EXP_MASK: u64 = 0x7ff0000000000000;
+let F64_FRAC_MASK: u64 = 0x000fffffffffffff;
+let F64_QNAN_BIT: u64 = 0x0008000000000000;
+let F64_INDEF: u64 = 0xfff8000000000000;
+
+fn sf_clz64(v: u64) -> i64 {
+    if v == 0 {
+        return 64;
+    }
+    var x = v;
+    var n = 0;
+    if (x & 0xffffffff00000000) == 0 { n += 32; x <<= 32; }
+    if (x & 0xffff000000000000) == 0 { n += 16; x <<= 16; }
+    if (x & 0xff00000000000000) == 0 { n += 8; x <<= 8; }
+    if (x & 0xf000000000000000) == 0 { n += 4; x <<= 4; }
+    if (x & 0xc000000000000000) == 0 { n += 2; x <<= 2; }
+    if (x & 0x8000000000000000) == 0 { n += 1; }
+    return n;
+}
+
+// Shifts `v` right by `sh`, OR-ing 1 into bit 0 if any shifted-out bit was 1.
+fn sf_shr_sticky(v: u64, sh: i64) -> u64 {
+    if sh <= 0 {
+        return v;
+    }
+    if sh >= 64 {
+        return if v != 0 { 1 } else { 0 };
+    }
+    let u = sh as! u64;
+    let mask: u64 = (1 << u) - 1;
+    let st: u64 = if (v & mask) != 0 { 1 } else { 0 };
+    return (v >> u) | st;
+} by {
+    runtime_check();
+}
+
+// Exact 64x64 -> 128-bit unsigned product (hi, lo).
+fn sf_mul64_wide(a: u64, b: u64) -> u64, u64 {
+    let a0 = a & 0xffffffff;
+    let a1 = a >> 32;
+    let b0 = b & 0xffffffff;
+    let b1 = b >> 32;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >> 32) + (p01 & 0xffffffff) + (p10 & 0xffffffff);
+    let lo = (p00 & 0xffffffff) | (mid << 32);
+    let hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+    return hi, lo;
+}
+
+fn sf_is_nan(is_f64: bool, bits: u64) -> bool {
+    if is_f64 {
+        return (bits & F64_EXP_MASK) == F64_EXP_MASK && (bits & F64_FRAC_MASK) != 0;
+    }
+    let b = bits & 0xffffffff;
+    return (b & F32_EXP_MASK) == F32_EXP_MASK && (b & F32_FRAC_MASK) != 0;
+}
+
+fn sf_is_inf(is_f64: bool, bits: u64) -> bool {
+    if is_f64 {
+        return (bits & F64_EXP_MASK) == F64_EXP_MASK && (bits & F64_FRAC_MASK) == 0;
+    }
+    let b = bits & 0xffffffff;
+    return (b & F32_EXP_MASK) == F32_EXP_MASK && (b & F32_FRAC_MASK) == 0;
+}
+
+fn sf_is_zero(is_f64: bool, bits: u64) -> bool {
+    return if is_f64 {
+        (bits & 0x7fffffffffffffff) == 0
+    } else {
+        (bits & 0x7fffffff) == 0
+    };
+}
+
+fn sf_sign(is_f64: bool, bits: u64) -> u64 {
+    return if is_f64 { (bits >> 63) & 1 } else { (bits >> 31) & 1 };
+}
+
+fn sf_quiet_nan(is_f64: bool, bits: u64) -> u64 {
+    return if is_f64 { bits | F64_QNAN_BIT } else { (bits & 0xffffffff) | F32_QNAN_BIT };
+}
+
+fn sf_indef(is_f64: bool) -> u64 {
+    return if is_f64 { F64_INDEF } else { F32_INDEF };
+}
+
+fn sf_pack_inf(is_f64: bool, sign: u64) -> u64 {
+    return if is_f64 {
+        (sign << 63) | F64_EXP_MASK
+    } else {
+        (sign << 31) | F32_EXP_MASK
+    };
+}
+
+fn sf_pack_zero(is_f64: bool, sign: u64) -> u64 {
+    return if is_f64 { sign << 63 } else { sign << 31 };
+}
+
+// Unpacks a finite nonzero float into (sign, unbiased_exp, sig_with_implicit_bit).
+// sig is normalized into [1 << frac_bits, 2 << frac_bits).
+fn sf_unpack_norm(is_f64: bool, bits: u64) -> u64, i64, u64 {
+    let frac_bits = if is_f64 { 52 } else { 23 };
+    let bias = if is_f64 { 1023 } else { 127 };
+    let s = sf_sign(is_f64, bits);
+    let raw_exp = if is_f64 {
+        ((bits >> 52) & 0x7ff) as! i64
+    } else {
+        ((bits >> 23) & 0xff) as! i64
+    };
+    let frac = if is_f64 { bits & F64_FRAC_MASK } else { bits & F32_FRAC_MASK };
+    if raw_exp != 0 {
+        return s, raw_exp - bias, frac | (1 << (frac_bits as! u64));
+    }
+    // Subnormal: normalize frac so bit `frac_bits` is set.
+    let lz = sf_clz64(frac);
+    let target_lz = 63 - frac_bits;
+    let sh = lz - target_lz;
+    return s, 1 - bias - sh, frac << (sh as! u64);
+} by {
+    runtime_check();
+}
+
+// Rounds and packs a finite value with 3 low rounding bits [G, R, S].
+// Input `sig` has its implicit 1 at bit `frac_bits + 3` (i.e. in [1<<(f+3), 2<<(f+3))).
+fn sf_round_pack(is_f64: bool, sign: u64, var exp: i64, var sig: u64) -> u64 {
+    let frac_bits = if is_f64 { 52 } else { 23 };
+    let bias = if is_f64 { 1023 } else { 127 };
+    let max_exp = if is_f64 { 2047 } else { 255 };
+    let frac_mask = if is_f64 { F64_FRAC_MASK } else { F32_FRAC_MASK };
+    let lead: u64 = 1 << (frac_bits as! u64);
+    let top_bit: u64 = lead << 3;
+    if sig == 0 {
+        return sf_pack_zero(is_f64, sign);
+    }
+    while sig >= (top_bit << 1) {
+        sig = sf_shr_sticky(sig, 1);
+        exp += 1;
+    }
+    while sig < top_bit {
+        sig <<= 1;
+        exp -= 1;
+    }
+    var bexp = exp + bias;
+    if bexp <= 0 {
+        sig = sf_shr_sticky(sig, 1 - bexp);
+        bexp = 0;
+    }
+    let grs = sig & 7;
+    var main = sig >> 3;
+    if grs > 4 || (grs == 4 && (main & 1) == 1) {
+        main += 1;
+    }
+    if bexp == 0 {
+        if main >= lead {
+            bexp = 1;
+            main &= frac_mask;
+        }
+    } else if main >= (lead << 1) {
+        main >>= 1;
+        bexp += 1;
+    }
+    if bexp >= max_exp {
+        return sf_pack_inf(is_f64, sign);
+    }
+    let sb = if is_f64 { sign << 63 } else { sign << 31 };
+    return sb | ((bexp as! u64) << (frac_bits as! u64)) | (main & frac_mask);
+} by {
+    runtime_check();
+}
+
+// IEEE-754 ordered comparison: returns -1 (a<b), 0 (a==b), 1 (a>b), 2 (unordered).
+fn sf_cmp(is_f64: bool, a: u64, b: u64) -> i64 {
+    if sf_is_nan(is_f64, a) || sf_is_nan(is_f64, b) {
+        return 2;
+    }
+    if sf_is_zero(is_f64, a) && sf_is_zero(is_f64, b) {
+        return 0;
+    }
+    let sa = sf_sign(is_f64, a);
+    let sb = sf_sign(is_f64, b);
+    if sa != sb {
+        return if sa == 1 { -1 } else { 1 };
+    }
+    let ma = if is_f64 { a & 0x7fffffffffffffff } else { a & 0x7fffffff };
+    let mb = if is_f64 { b & 0x7fffffffffffffff } else { b & 0x7fffffff };
+    if ma == mb {
+        return 0;
+    }
+    let mag_lt = ma < mb;
+    if sa == 0 {
+        return if mag_lt { -1 } else { 1 };
+    }
+    return if mag_lt { 1 } else { -1 };
+}
+
+// Intel SDM MINSS/MINSD (is_max=false) and MAXSS/MAXSD (is_max=true).
+// Returns `a` iff strictly ordered `a < b` (min) or `a > b` (max); else returns `b` unchanged!
+fn sf_minmax(is_f64: bool, is_max: bool, a: u64, b: u64) -> u64 {
+    let c = sf_cmp(is_f64, a, b);
+    let pick_a = if is_max { c == 1 } else { c == -1 };
+    let res = if pick_a { a } else { b };
+    return if is_f64 { res } else { res & 0xffffffff };
+}
+
+fn sf_add_sub(is_f64: bool, a: u64, b_raw: u64, is_sub: bool) -> u64 {
+    if sf_is_nan(is_f64, a) {
+        return sf_quiet_nan(is_f64, a);
+    }
+    if sf_is_nan(is_f64, b_raw) {
+        return sf_quiet_nan(is_f64, b_raw);
+    }
+    let b = if is_sub {
+        b_raw ^ (if is_f64 { F64_SIGN } else { F32_SIGN })
+    } else {
+        b_raw
+    };
+    let sa = sf_sign(is_f64, a);
+    let sb = sf_sign(is_f64, b);
+    let a_inf = sf_is_inf(is_f64, a);
+    let b_inf = sf_is_inf(is_f64, b);
+    if a_inf || b_inf {
+        if a_inf && b_inf && sa != sb {
+            return sf_indef(is_f64);
+        }
+        return if a_inf { sf_pack_inf(is_f64, sa) } else { sf_pack_inf(is_f64, sb) };
+    }
+    let a_z = sf_is_zero(is_f64, a);
+    let b_z = sf_is_zero(is_f64, b);
+    if a_z && b_z {
+        return sf_pack_zero(is_f64, sa & sb);
+    }
+    if a_z {
+        return if is_f64 { b } else { b & 0xffffffff };
+    }
+    if b_z {
+        return if is_f64 { a } else { a & 0xffffffff };
+    }
+    let _, ea0, ma0 = sf_unpack_norm(is_f64, a);
+    let _, eb0, mb0 = sf_unpack_norm(is_f64, b);
+    var s1 = sa;
+    var e1 = ea0;
+    var m1 = ma0 << 3;
+    var s2 = sb;
+    var e2 = eb0;
+    var m2 = mb0 << 3;
+    if e1 < e2 || (e1 == e2 && m1 < m2) {
+        let ts = s1; s1 = s2; s2 = ts;
+        let te = e1; e1 = e2; e2 = te;
+        let tm = m1; m1 = m2; m2 = tm;
+    }
+    let m2s = sf_shr_sticky(m2, e1 - e2);
+    if s1 == s2 {
+        return sf_round_pack(is_f64, s1, e1, m1 + m2s);
+    }
+    if m1 == m2s {
+        return sf_pack_zero(is_f64, 0);
+    }
+    return sf_round_pack(is_f64, s1, e1, m1 - m2s);
+} by {
+    runtime_check();
+}
+
+fn sf_mul(is_f64: bool, a: u64, b: u64) -> u64 {
+    if sf_is_nan(is_f64, a) {
+        return sf_quiet_nan(is_f64, a);
+    }
+    if sf_is_nan(is_f64, b) {
+        return sf_quiet_nan(is_f64, b);
+    }
+    let s = sf_sign(is_f64, a) ^ sf_sign(is_f64, b);
+    let a_inf = sf_is_inf(is_f64, a);
+    let b_inf = sf_is_inf(is_f64, b);
+    let a_z = sf_is_zero(is_f64, a);
+    let b_z = sf_is_zero(is_f64, b);
+    if (a_inf && b_z) || (b_inf && a_z) {
+        return sf_indef(is_f64);
+    }
+    if a_inf || b_inf {
+        return sf_pack_inf(is_f64, s);
+    }
+    if a_z || b_z {
+        return sf_pack_zero(is_f64, s);
+    }
+    let _, ea, ma = sf_unpack_norm(is_f64, a);
+    let _, eb, mb = sf_unpack_norm(is_f64, b);
+    if !is_f64 {
+        // ma, mb in [2^23, 2^24) -> product in [2^46, 2^48); shift right by 20 into [2^26, 2^28).
+        let prod = ma * mb;
+        return sf_round_pack(false, s, ea + eb, sf_shr_sticky(prod, 20));
+    }
+    // ma, mb in [2^52, 2^53) -> product in [2^104, 2^106). Shift right by 49 into [2^55, 2^57).
+    let hi, lo = sf_mul64_wide(ma, mb);
+    let st: u64 = if (lo & 0x1ffffffffffff) != 0 { 1 } else { 0 };
+    let sig = (hi << 15) | (lo >> 49) | st;
+    return sf_round_pack(true, s, ea + eb, sig);
+}
+
+fn sf_div(is_f64: bool, a: u64, b: u64) -> u64 {
+    if sf_is_nan(is_f64, a) {
+        return sf_quiet_nan(is_f64, a);
+    }
+    if sf_is_nan(is_f64, b) {
+        return sf_quiet_nan(is_f64, b);
+    }
+    let s = sf_sign(is_f64, a) ^ sf_sign(is_f64, b);
+    let a_inf = sf_is_inf(is_f64, a);
+    let b_inf = sf_is_inf(is_f64, b);
+    let a_z = sf_is_zero(is_f64, a);
+    let b_z = sf_is_zero(is_f64, b);
+    if (a_inf && b_inf) || (a_z && b_z) {
+        return sf_indef(is_f64);
+    }
+    if a_inf || b_z {
+        return sf_pack_inf(is_f64, s);
+    }
+    if a_z || b_inf {
+        return sf_pack_zero(is_f64, s);
+    }
+    let _, ea, ma0 = sf_unpack_norm(is_f64, a);
+    var ma = ma0;
+    let _, eb, mb = sf_unpack_norm(is_f64, b);
+    var exp = ea - eb;
+    if ma < mb {
+        ma <<= 1;
+        exp -= 1;
+    }
+    // Exact binary long division producing `nbits` bits (frac_bits + 3) + sticky remainder.
+    let nbits = if is_f64 { 55 } else { 26 };
+    var q: u64 = 0;
+    var rem = ma;
+    for _ in 0..nbits {
+        q <<= 1;
+        if rem >= mb {
+            rem -= mb;
+            q |= 1;
+        }
+        rem <<= 1;
+    }
+    let st: u64 = if rem != 0 { 1 } else { 0 };
+    return sf_round_pack(is_f64, s, exp, (q << 1) | st);
+} by {
+    runtime_check();
+}
+
+fn sf_sqrt(is_f64: bool, a: u64) -> u64 {
+    if sf_is_nan(is_f64, a) {
+        return sf_quiet_nan(is_f64, a);
+    }
+    let s = sf_sign(is_f64, a);
+    if sf_is_zero(is_f64, a) {
+        return sf_pack_zero(is_f64, s);
+    }
+    if s == 1 {
+        return sf_indef(is_f64);
+    }
+    if sf_is_inf(is_f64, a) {
+        return sf_pack_inf(is_f64, 0);
+    }
+    let _, e0, m0 = sf_unpack_norm(is_f64, a);
+    var e = e0;
+    var m = m0;
+    if (e & 1) != 0 {
+        m <<= 1;
+        e -= 1;
+    }
+    let re = e >> 1;
+    if !is_f64 {
+        // m in [2^23, 2^25); scale by 2^27 -> [2^50, 2^52), sqrt in [2^25, 2^26).
+        let rad = m << 27;
+        var q: u64 = 0;
+        var bit = 25;
+        while bit >= 0 {
+            let cand = q | (1 << (bit as! u64));
+            if cand * cand <= rad {
+                q = cand;
+            }
+            bit -= 1;
+        }
+        let st: u64 = if q * q != rad { 1 } else { 0 };
+        return sf_round_pack(false, 0, re, (q << 1) | st);
+    }
+    // m in [2^52, 2^54); scale by 2^56 -> [2^108, 2^110), sqrt in [2^54, 2^55).
+    let rhi = m >> 8;
+    let rlo = m << 56;
+    var q: u64 = 0;
+    var bit = 54;
+    while bit >= 0 {
+        let cand = q | (1 << (bit as! u64));
+        let phi, plo = sf_mul64_wide(cand, cand);
+        if phi < rhi || (phi == rhi && plo <= rlo) {
+            q = cand;
+        }
+        bit -= 1;
+    }
+    let phi, plo = sf_mul64_wide(q, q);
+    let st: u64 = if phi != rhi || plo != rlo { 1 } else { 0 };
+    return sf_round_pack(true, 0, re, (q << 1) | st);
+} by {
+    runtime_check();
+}
+
+// CVTSI2SS / CVTSI2SD: signed 32-bit or 64-bit integer -> f32 / f64.
+fn sf_from_sint(is_f64: bool, src_bits: u64, src_size: i64) -> u64 {
+    let val = if src_size == 4 {
+        let s32 = src_bits & 0xffffffff;
+        if (s32 & 0x80000000) != 0 { s32 | 0xffffffff00000000 } else { s32 }
+    } else {
+        src_bits
+    };
+    if val == 0 {
+        return sf_pack_zero(is_f64, 0);
+    }
+    let neg = (val & 0x8000000000000000) != 0;
+    let sign: u64 = if neg { 1 } else { 0 };
+    let mag: u64 = if neg { 0 - val } else { val };
+    let msb = 63 - sf_clz64(mag);
+    let target = if is_f64 { 55 } else { 26 };
+    let sig = if msb > target {
+        sf_shr_sticky(mag, msb - target)
+    } else {
+        mag << ((target - msb) as! u64)
+    };
+    return sf_round_pack(is_f64, sign, msb, sig);
+} by {
+    runtime_check();
+}
+
+// CVTTSS2SI / CVTTSD2SI: f32 / f64 -> signed 32-bit or 64-bit integer (truncate toward 0).
+// Returns integer indefinite (0x80000000 or 0x8000000000000000) on NaN/Inf/out-of-range.
+fn sf_to_sint_trunc(is_f64: bool, bits: u64, dst_size: i64) -> u64 {
+    let indef: u64 = if dst_size == 4 { 0x80000000 } else { 0x8000000000000000 };
+    if sf_is_nan(is_f64, bits) || sf_is_inf(is_f64, bits) {
+        return indef;
+    }
+    if sf_is_zero(is_f64, bits) {
+        return 0;
+    }
+    let s, e, m = sf_unpack_norm(is_f64, bits);
+    if e < 0 {
+        return 0;
+    }
+    let limit = if dst_size == 4 { 31 } else { 63 };
+    if e >= limit {
+        return indef;
+    }
+    let frac_bits = if is_f64 { 52 } else { 23 };
+    let mag = if e >= frac_bits {
+        m << ((e - frac_bits) as! u64)
+    } else {
+        m >> ((frac_bits - e) as! u64)
+    };
+    let res = if s == 1 { 0 - mag } else { mag };
+    return if dst_size == 4 { res & 0xffffffff } else { res };
+} by {
+    runtime_check();
+}
+
+// CVTSS2SD (`from_f64 = false`) and CVTSD2SS (`from_f64 = true`).
+fn sf_cvt_ff(from_f64: bool, bits: u64) -> u64 {
+    let to_f64 = !from_f64;
+    let s = sf_sign(from_f64, bits);
+    if sf_is_nan(from_f64, bits) {
+        if to_f64 {
+            let payload = (bits & F32_FRAC_MASK) << 29;
+            return (s << 63) | F64_EXP_MASK | F64_QNAN_BIT | payload;
+        }
+        let payload = (bits & F64_FRAC_MASK) >> 29;
+        return (s << 31) | F32_EXP_MASK | F32_QNAN_BIT | payload;
+    }
+    if sf_is_inf(from_f64, bits) {
+        return sf_pack_inf(to_f64, s);
+    }
+    if sf_is_zero(from_f64, bits) {
+        return sf_pack_zero(to_f64, s);
+    }
+    let _, e, m = sf_unpack_norm(from_f64, bits);
+    if to_f64 {
+        return sf_round_pack(true, s, e, m << 32);
+    }
+    return sf_round_pack(false, s, e, sf_shr_sticky(m, 26));
+}
+
+// SSE4.1 ROUNDSS / ROUNDSD (imm8[1:0]: 0=nearest-even, 1=floor, 2=ceil, 3=trunc).
+fn sf_round_int(is_f64: bool, bits: u64, mode: i64) -> u64 {
+    if sf_is_nan(is_f64, bits) {
+        return sf_quiet_nan(is_f64, bits);
+    }
+    if sf_is_inf(is_f64, bits) || sf_is_zero(is_f64, bits) {
+        return if is_f64 { bits } else { bits & 0xffffffff };
+    }
+    let s, e, m = sf_unpack_norm(is_f64, bits);
+    let frac_bits = if is_f64 { 52 } else { 23 };
+    if e >= frac_bits {
+        return if is_f64 { bits } else { bits & 0xffffffff };
+    }
+    let rm = mode & 3;
+    if e < 0 {
+        let up = if rm == 0 {
+            e == -1 && (m & ((1 << (frac_bits as! u64)) - 1)) != 0
+        } else if rm == 1 {
+            s == 1
+        } else if rm == 2 {
+            s == 0
+        } else {
+            false
+        };
+        if !up {
+            return sf_pack_zero(is_f64, s);
+        }
+        return if is_f64 {
+            (s << 63) | (1023 << 52)
+        } else {
+            (s << 31) | (127 << 23)
+        };
+    }
+    let fshift = (frac_bits - e) as! u64;
+    let fmask: u64 = (1 << fshift) - 1;
+    let rem = m & fmask;
+    var int_m = m >> fshift;
+    let half: u64 = 1 << (fshift - 1);
+    let inc = if rem == 0 {
+        false
+    } else if rm == 0 {
+        rem > half || (rem == half && (int_m & 1) == 1)
+    } else if rm == 1 {
+        s == 1
+    } else if rm == 2 {
+        s == 0
+    } else {
+        false
+    };
+    if inc {
+        int_m += 1;
+    }
+    let target = frac_bits + 3;
+    let sig = if e >= target {
+        int_m << ((e - target) as! u64)
+    } else {
+        int_m << ((target - e) as! u64)
+    };
+    return sf_round_pack(is_f64, s, e, sig);
+} by {
+    runtime_check();
+}

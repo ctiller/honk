@@ -1,0 +1,312 @@
+// Instruction step loop, data movement, control flow, stack operations, and the
+// pure `run` entrypoint for closed proofs (Intel SDM Vol. 2A/2B).
+namespace x64m;
+
+import .state;
+import .flags;
+import .insn;
+import .decode;
+import .exec_alu;
+import .exec_sse;
+
+// Executes one decoded instruction, updating m.rip unless control flow sets it.
+fn exec_insn(m: Machine&, ins: Insn) {
+    let next_rip = m.rip + (ins.len as! u64);
+    match ins.op {
+        Mov => {
+            if ins.dst_is_rm {
+                let v = get_reg(m, ins.reg, ins.size, ins.has_rex);
+                if !write_rm(m, ins.rm, ins.size, ins.has_rex, next_rip, v) {
+                    return;
+                }
+            } else {
+                let v, ok = read_rm(m, ins.rm, ins.size, ins.has_rex, next_rip);
+                if !ok {
+                    return;
+                }
+                set_reg(m, ins.reg, ins.size, ins.has_rex, v);
+            }
+            m.rip = next_rip;
+        },
+        MovImm => {
+            if !write_rm(m, ins.rm, ins.size, ins.has_rex, next_rip, ins.imm) {
+                return;
+            }
+            m.rip = next_rip;
+        },
+        Movzx => {
+            let v, ok = read_rm(m, ins.rm, ins.src_size, ins.has_rex, next_rip);
+            if !ok {
+                return;
+            }
+            set_reg(m, ins.reg, ins.size, ins.has_rex, v & size_mask(ins.src_size));
+            m.rip = next_rip;
+        },
+        Movsx => {
+            let v, ok = read_rm(m, ins.rm, ins.src_size, ins.has_rex, next_rip);
+            if !ok {
+                return;
+            }
+            set_reg(m, ins.reg, ins.size, ins.has_rex, sext_val(v, ins.src_size));
+            m.rip = next_rip;
+        },
+        Movsxd => {
+            let v, ok = read_rm(m, ins.rm, 4, ins.has_rex, next_rip);
+            if !ok {
+                return;
+            }
+            let val = if ins.size == 8 {
+                sext_val(v, 4)
+            } else {
+                v
+            };
+            set_reg(m, ins.reg, ins.size, ins.has_rex, val);
+            m.rip = next_rip;
+        },
+        Lea => {
+            let addr = effective_addr(m, ins.rm, next_rip);
+            set_reg(m, ins.reg, ins.size, ins.has_rex, addr);
+            m.rip = next_rip;
+        },
+        Cbw => {
+            // CBW (AL->AX), CWDE (AX->EAX), CDQE (EAX->RAX) (SDM Vol. 2A CBW).
+            let src_sz = ins.size / 2;
+            let v = get_reg(m, RAX, src_sz, false);
+            set_reg(m, RAX, ins.size, ins.has_rex, sext_val(v, src_sz));
+            m.rip = next_rip;
+        },
+        Cwd => {
+            // CWD (AX->DX:AX), CDQ (EAX->EDX:EAX), CQO (RAX->RDX:RAX) (SDM Vol. 2A CWD).
+            let v = get_reg(m, RAX, ins.size, ins.has_rex);
+            let fill: u64 = if (v & sign_bit(ins.size)) != 0 {
+                0xffffffffffffffff
+            } else {
+                0
+            };
+            set_reg(m, RDX, ins.size, ins.has_rex, fill);
+            m.rip = next_rip;
+        },
+        Setcc => {
+            let v: u64 = if eval_cond(m, ins.cc) {
+                1
+            } else {
+                0
+            };
+            if !write_rm(m, ins.rm, 1, ins.has_rex, next_rip, v) {
+                return;
+            }
+            m.rip = next_rip;
+        },
+        Cmovcc => {
+            // SDM Vol. 2A CMOVcc: memory source is always read; 32-bit dest always zero-extends even if false.
+            let src, ok = read_rm(m, ins.rm, ins.size, ins.has_rex, next_rip);
+            if !ok {
+                return;
+            }
+            if eval_cond(m, ins.cc) {
+                set_reg(m, ins.reg, ins.size, ins.has_rex, src);
+            } else if ins.size == 4 {
+                m.regs[ins.reg] = m.regs[ins.reg] & 0xffffffff;
+            }
+            m.rip = next_rip;
+        },
+        JmpRel => {
+            m.rip = next_rip + ins.imm;
+        },
+        JmpRm => {
+            let target, ok = read_rm(m, ins.rm, 8, ins.has_rex, next_rip);
+            if !ok {
+                return;
+            }
+            m.rip = target;
+        },
+        Jcc => {
+            if eval_cond(m, ins.cc) {
+                m.rip = next_rip + ins.imm;
+            } else {
+                m.rip = next_rip;
+            }
+        },
+        CallRel => {
+            let new_rsp = m.regs[RSP] - 8;
+            if !write_mem(m, new_rsp, 8, next_rip) {
+                return;
+            }
+            m.regs[RSP] = new_rsp;
+            m.rip = next_rip + ins.imm;
+        },
+        CallRm => {
+            let target, ok = read_rm(m, ins.rm, 8, ins.has_rex, next_rip);
+            if !ok {
+                return;
+            }
+            let new_rsp = m.regs[RSP] - 8;
+            if !write_mem(m, new_rsp, 8, next_rip) {
+                return;
+            }
+            m.regs[RSP] = new_rsp;
+            m.rip = target;
+        },
+        Ret => {
+            let target, ok = read_mem(m, m.regs[RSP], 8);
+            if !ok {
+                return;
+            }
+            m.regs[RSP] += 8;
+            m.rip = target;
+        },
+        PushR => {
+            let v = get_reg(m, ins.reg, ins.size, ins.has_rex);
+            let new_rsp = m.regs[RSP] - (ins.size as! u64);
+            if !write_mem(m, new_rsp, ins.size, v) {
+                return;
+            }
+            m.regs[RSP] = new_rsp;
+            m.rip = next_rip;
+        },
+        PushI => {
+            let new_rsp = m.regs[RSP] - (ins.size as! u64);
+            if !write_mem(m, new_rsp, ins.size, ins.imm) {
+                return;
+            }
+            m.regs[RSP] = new_rsp;
+            m.rip = next_rip;
+        },
+        PushRm => {
+            let v, ok = read_rm(m, ins.rm, ins.size, ins.has_rex, next_rip);
+            if !ok {
+                return;
+            }
+            let new_rsp = m.regs[RSP] - (ins.size as! u64);
+            if !write_mem(m, new_rsp, ins.size, v) {
+                return;
+            }
+            m.regs[RSP] = new_rsp;
+            m.rip = next_rip;
+        },
+        PopR => {
+            let v, ok = read_mem(m, m.regs[RSP], ins.size);
+            if !ok {
+                return;
+            }
+            m.regs[RSP] += ins.size as! u64;
+            set_reg(m, ins.reg, ins.size, ins.has_rex, v);
+            m.rip = next_rip;
+        },
+        Ud2 => {
+            m.halt = Halt.Ud2;
+        },
+        Int3 => {
+            m.rip = next_rip;
+            m.halt = Halt.Int3;
+        },
+        Nop => {
+            m.rip = next_rip;
+        },
+        _ => {
+            if is_sse_op(ins.op) {
+                if exec_sse_dispatch(m, ins, next_rip) {
+                    m.rip = next_rip;
+                }
+            } else if exec_alu_dispatch(m, ins, next_rip) {
+                m.rip = next_rip;
+            }
+        },
+    }
+} by {
+    runtime_check();
+}
+
+// Executes a single machine step, spending 1 unit of fuel.
+fn step(m: Machine&) {
+    if m.halt != Halt.Running {
+        return;
+    }
+    if m.rip == m.stop_rip {
+        m.halt = Halt.Ok;
+        return;
+    }
+    if m.extern_hi > m.extern_lo && m.rip >= m.extern_lo && m.rip < m.extern_hi {
+        m.halt = Halt.ExternCall;
+        m.fault_addr = m.rip;
+        return;
+    }
+    if m.fuel <= 0 {
+        m.halt = Halt.OutOfFuel;
+        return;
+    }
+    m.fuel -= 1;
+    let ins = decode(m);
+    if ins.fault != Halt.Running {
+        m.halt = ins.fault;
+        m.bad_byte = ins.imm as! u8;
+        return;
+    }
+    exec_insn(m, ins);
+}
+
+// Steps until m.halt != Halt.Running.
+fn run_machine(m: Machine&) {
+    while m.halt == Halt.Running {
+        step(m);
+    }
+}
+
+// Initializes a Machine from `code`, `init`, `tape`, and `fuel` for the closed-proof
+// `run` model: code at CODE_BASE (appended with nothing; falling off `code.len` halts Ok),
+// 64-byte data scratch at DATA_BASE, 4 KiB zeroed stack at STACK_BASE with HALT_RIP pushed.
+fn init_machine(m: Machine&, code: const u8[:], init: Obs, tape_choices: const u64[:], fuel: i64) {
+    m.regs = init.regs;
+    m.rip = if init.rip == 0 {
+        CODE_BASE
+    } else {
+        init.rip
+    };
+    m.rflags = (init.rflags & RFLAGS_STATUS_MASK) | RFLAGS_FIXED;
+    m.halt = Halt.Running;
+    m.fuel = fuel;
+    m.stop_rip = CODE_BASE + (code.len as! u64);
+    map_region(m, CODE_BASE, code.len as! u64, PERM_RX, code, true);
+    map_region(m, DATA_BASE, STACK_SIZE, PERM_RW, init.mem[..], true);
+    let empty: u8[0] = [];
+    map_region(m, STACK_BASE, STACK_SIZE, PERM_RW, empty[..], true);
+    if m.regs[RSP] == 0 {
+        m.regs[RSP] = STACK_BASE + STACK_SIZE - 8;
+        let _ = write_mem(m, m.regs[RSP], 8, m.stop_rip);
+    }
+    for c in tape_choices {
+        m.tape.push(c);
+    }
+    m.tp_at = 0;
+} by {
+    runtime_check();
+}
+
+// Extracts the observable snapshot from a halted Machine.
+fn snapshot(m: const Machine&) -> Obs {
+    var obs = Obs {
+        halt: m.halt,
+        rip: m.rip,
+        rflags: (m.rflags & RFLAGS_STATUS_MASK) | RFLAGS_FIXED,
+        regs: m.regs,
+    };
+    // Region 1 is DATA_BASE[0..OBS_MEM_LEN].
+    if m.regions.len > 1 {
+        let off = m.regions[1].data_off;
+        for i in 0..OBS_MEM_LEN {
+            obs.mem[i] = m.mem[off + i];
+        }
+    }
+    return obs;
+} by {
+    runtime_check();
+}
+
+// Pure closed-proof entrypoint (machine/README.md):
+//   proof case_0042() exists t: u64[], x64m::run(CODE, INIT, t, FUEL) == OBSERVED by { use [...]; };
+fn run(code: const u8[:], init: Obs, tape_choices: const u64[:], fuel: i64) -> Obs {
+    var m = Machine {};
+    init_machine(m, code, init, tape_choices, fuel);
+    run_machine(m);
+    return snapshot(m);
+}

@@ -1,0 +1,477 @@
+// SSE2 / SSE4.1 floating-point and 128-bit packed integer execution for x64m
+// (Intel SDM Vol. 2A/2B). Uses pure integer `softfloat.honk` so closed proofs
+// evaluate directly without host floats or stdlib dependencies.
+namespace x64m;
+
+import .state;
+import .flags;
+import .insn;
+import .exec_alu;
+import .softfloat;
+
+fn read_xmm_rm128(m: Machine&, a: Addr, next_rip: u64) -> u64, u64, bool {
+    if !a.is_mem {
+        return get_xmm_lo(m, a.reg), get_xmm_hi(m, a.reg), true;
+    }
+    return read_mem128(m, effective_addr(m, a, next_rip));
+}
+
+fn read_xmm_rm_scalar(m: Machine&, a: Addr, is_f64: bool, next_rip: u64) -> u64, bool {
+    if !a.is_mem {
+        let v = get_xmm_lo(m, a.reg);
+        return if is_f64 { v } else { v & 0xffffffff }, true;
+    }
+    return read_mem(m, effective_addr(m, a, next_rip), if is_f64 { 8 } else { 4 });
+}
+
+fn lane_get(lo: u64, hi: u64, lane_sz: i64, idx: i64) -> u64 {
+    let bits = lane_sz * 8;
+    let total_bit = idx * bits;
+    let word = if total_bit < 64 { lo } else { hi };
+    let sh = (total_bit & 63) as! u64;
+    let mask: u64 = if bits == 64 { 0xffffffffffffffff } else { (1 << (bits as! u64)) - 1 };
+    return (word >> sh) & mask;
+} by {
+    runtime_check();
+}
+
+fn lane_set(lo: u64&, hi: u64&, lane_sz: i64, idx: i64, val: u64) {
+    let bits = lane_sz * 8;
+    let total_bit = idx * bits;
+    let sh = (total_bit & 63) as! u64;
+    let mask: u64 = if bits == 64 { 0xffffffffffffffff } else { (1 << (bits as! u64)) - 1 };
+    let masked = (val & mask) << sh;
+    if total_bit < 64 {
+        lo = (lo & ~(mask << sh)) | masked;
+    } else {
+        hi = (hi & ~(mask << sh)) | masked;
+    }
+} by {
+    runtime_check();
+}
+
+fn sse_apply_scalar(op: Op, is_f64: bool, a: u64, b: u64) -> u64 {
+    return match op {
+        SseAdd => sf_add_sub(is_f64, a, b, false),
+        SseSub => sf_add_sub(is_f64, a, b, true),
+        SseMul => sf_mul(is_f64, a, b),
+        SseDiv => sf_div(is_f64, a, b),
+        SseSqrt => sf_sqrt(is_f64, b),
+        SseMin => sf_minmax(is_f64, false, a, b),
+        _ => sf_minmax(is_f64, true, a, b),
+    };
+}
+
+fn pshift_lane(v: u64, lane_sz: i64, cc: i64, cnt: u64) -> u64 {
+    let bits = (lane_sz * 8) as! u64;
+    let mask: u64 = if bits == 64 { 0xffffffffffffffff } else { (1 << bits) - 1 };
+    let val = v & mask;
+    if cc == 6 {
+        // psll
+        return if cnt >= bits { 0 } else { (val << cnt) & mask };
+    }
+    if cc == 2 {
+        // psrl
+        return if cnt >= bits { 0 } else { val >> cnt };
+    }
+    // psra (arithmetic right shift; sign bit fills when cnt >= bits)
+    let sign_bit: u64 = 1 << (bits - 1);
+    let is_neg = (val & sign_bit) != 0;
+    if cnt >= bits {
+        return if is_neg { mask } else { 0 };
+    }
+    let shifted = val >> cnt;
+    if !is_neg || cnt == 0 {
+        return shifted;
+    }
+    let fill = mask & ~((1 << (bits - cnt)) - 1);
+    return (shifted | fill) & mask;
+} by {
+    runtime_check();
+}
+
+fn sat_i16_to_u8(v: u64) -> u64 {
+    let sv = if (v & 0x8000) != 0 { (v | 0xffffffffffff0000) as! i64 } else { v as! i64 };
+    if sv < 0 { return 0; }
+    if sv > 255 { return 255; }
+    return sv as! u64;
+}
+
+fn sat_i32_to_i16(v: u64) -> u64 {
+    let sv = if (v & 0x80000000) != 0 { (v | 0xffffffff00000000) as! i64 } else { v as! i64 };
+    if sv < -32768 { return 0x8000; }
+    if sv > 32767 { return 0x7fff; }
+    return (sv as! u64) & 0xffff;
+}
+
+// Returns true iff `op` is an SSE2 / SSE4.1 / packed-integer op.
+fn is_sse_op(op: Op) -> bool {
+    return match op {
+        Movss, Movsd, Movaps, Movups, Movdqu, MovXg, MovGx,
+        SseAdd, SseSub, SseMul, SseDiv, SseSqrt, SseMin, SseMax,
+        Ucomis, CvtSi2s, CvttS2si, CvtS2s, SseLogic, RoundS,
+        Padd, Psub, Pmullw, Pand, Por, Pxor, PshiftImm, PshiftX,
+        Punpck, Pshufd, Pshuflw, Packuswb, Packssdw => true,
+        _ => false,
+    };
+}
+
+// Dispatches SSE2 / SSE4.1 / packed-integer instructions. Returns true if m.rip should advance.
+fn exec_sse_dispatch(m: Machine&, ins: Insn, next_rip: u64) -> bool {
+    match ins.op {
+        Movss => {
+            if ins.dst_is_rm {
+                let v = get_xmm_lo(m, ins.reg) & 0xffffffff;
+                if ins.rm.is_mem {
+                    return write_mem(m, effective_addr(m, ins.rm, next_rip), 4, v);
+                }
+                let old_lo = get_xmm_lo(m, ins.rm.reg);
+                m.xmm[ins.rm.reg * 2] = (old_lo & 0xffffffff00000000) | v;
+                return true;
+            }
+            if ins.rm.is_mem {
+                let v, ok = read_mem(m, effective_addr(m, ins.rm, next_rip), 4);
+                if !ok { return false; }
+                set_xmm_128(m, ins.reg, v & 0xffffffff, 0);
+                return true;
+            }
+            let v = get_xmm_lo(m, ins.rm.reg) & 0xffffffff;
+            let old_lo = get_xmm_lo(m, ins.reg);
+            m.xmm[ins.reg * 2] = (old_lo & 0xffffffff00000000) | v;
+            return true;
+        },
+        Movsd => {
+            if ins.dst_is_rm {
+                let v = get_xmm_lo(m, ins.reg);
+                if ins.rm.is_mem {
+                    return write_mem(m, effective_addr(m, ins.rm, next_rip), 8, v);
+                }
+                m.xmm[ins.rm.reg * 2] = v;
+                return true;
+            }
+            if ins.rm.is_mem {
+                let v, ok = read_mem(m, effective_addr(m, ins.rm, next_rip), 8);
+                if !ok { return false; }
+                set_xmm_128(m, ins.reg, v, 0);
+                return true;
+            }
+            m.xmm[ins.reg * 2] = get_xmm_lo(m, ins.rm.reg);
+            return true;
+        },
+        Movaps, Movups, Movdqu => {
+            if ins.dst_is_rm {
+                let lo = get_xmm_lo(m, ins.reg);
+                let hi = get_xmm_hi(m, ins.reg);
+                if ins.rm.is_mem {
+                    let addr = effective_addr(m, ins.rm, next_rip);
+                    if ins.op == Op.Movaps && (addr & 15) != 0 {
+                        m.halt = Halt.PageFault;
+                        m.fault_addr = addr;
+                        return false;
+                    }
+                    return write_mem128(m, addr, lo, hi);
+                }
+                set_xmm_128(m, ins.rm.reg, lo, hi);
+                return true;
+            }
+            if ins.rm.is_mem {
+                let addr = effective_addr(m, ins.rm, next_rip);
+                if ins.op == Op.Movaps && (addr & 15) != 0 {
+                    m.halt = Halt.PageFault;
+                    m.fault_addr = addr;
+                    return false;
+                }
+                let lo, hi, ok = read_mem128(m, addr);
+                if !ok { return false; }
+                set_xmm_128(m, ins.reg, lo, hi);
+                return true;
+            }
+            set_xmm_128(m, ins.reg, get_xmm_lo(m, ins.rm.reg), get_xmm_hi(m, ins.rm.reg));
+            return true;
+        },
+        MovXg => {
+            let v, ok = read_rm(m, ins.rm, ins.size, ins.has_rex, next_rip);
+            if !ok { return false; }
+            let lo = if ins.size == 4 { v & 0xffffffff } else { v };
+            set_xmm_128(m, ins.reg, lo, 0);
+            return true;
+        },
+        MovGx => {
+            let v = get_xmm_lo(m, ins.reg);
+            let out = if ins.size == 4 { v & 0xffffffff } else { v };
+            return write_rm(m, ins.rm, ins.size, ins.has_rex, next_rip, out);
+        },
+        SseAdd, SseSub, SseMul, SseDiv, SseSqrt, SseMin, SseMax => {
+            if ins.sse_kind == 0 {
+                let b, ok = read_xmm_rm_scalar(m, ins.rm, false, next_rip);
+                if !ok { return false; }
+                let old_lo = get_xmm_lo(m, ins.reg);
+                let res = sse_apply_scalar(ins.op, false, old_lo & 0xffffffff, b);
+                m.xmm[ins.reg * 2] = (old_lo & 0xffffffff00000000) | (res & 0xffffffff);
+                return true;
+            }
+            if ins.sse_kind == 1 {
+                let b, ok = read_xmm_rm_scalar(m, ins.rm, true, next_rip);
+                if !ok { return false; }
+                let a = get_xmm_lo(m, ins.reg);
+                m.xmm[ins.reg * 2] = sse_apply_scalar(ins.op, true, a, b);
+                return true;
+            }
+            let slo, shi, ok = read_xmm_rm128(m, ins.rm, next_rip);
+            if !ok { return false; }
+            let dlo = get_xmm_lo(m, ins.reg);
+            let dhi = get_xmm_hi(m, ins.reg);
+            if ins.sse_kind == 3 {
+                // Packed f64 (2 lanes)
+                let r0 = sse_apply_scalar(ins.op, true, dlo, slo);
+                let r1 = sse_apply_scalar(ins.op, true, dhi, shi);
+                set_xmm_128(m, ins.reg, r0, r1);
+                return true;
+            }
+            // Packed f32 (4 lanes)
+            var rlo: u64 = 0;
+            var rhi: u64 = 0;
+            for k in 0..4 {
+                let av = lane_get(dlo, dhi, 4, k);
+                let bv = lane_get(slo, shi, 4, k);
+                lane_set(rlo, rhi, 4, k, sse_apply_scalar(ins.op, false, av, bv));
+            }
+            set_xmm_128(m, ins.reg, rlo, rhi);
+            return true;
+        },
+        Ucomis => {
+            let is_f64 = ins.sse_kind == 1;
+            let b, ok = read_xmm_rm_scalar(m, ins.rm, is_f64, next_rip);
+            if !ok { return false; }
+            let a = if is_f64 { get_xmm_lo(m, ins.reg) } else { get_xmm_lo(m, ins.reg) & 0xffffffff };
+            let c = sf_cmp(is_f64, a, b);
+            write_flag(m, FLAG_OF, false);
+            write_flag(m, FLAG_SF, false);
+            write_flag(m, FLAG_AF, false);
+            if c == 2 {
+                write_flag(m, FLAG_ZF, true);
+                write_flag(m, FLAG_PF, true);
+                write_flag(m, FLAG_CF, true);
+            } else if c == 0 {
+                write_flag(m, FLAG_ZF, true);
+                write_flag(m, FLAG_PF, false);
+                write_flag(m, FLAG_CF, false);
+            } else if c == -1 {
+                write_flag(m, FLAG_ZF, false);
+                write_flag(m, FLAG_PF, false);
+                write_flag(m, FLAG_CF, true);
+            } else {
+                write_flag(m, FLAG_ZF, false);
+                write_flag(m, FLAG_PF, false);
+                write_flag(m, FLAG_CF, false);
+            }
+            return true;
+        },
+        CvtSi2s => {
+            let v, ok = read_rm(m, ins.rm, ins.src_size, ins.has_rex, next_rip);
+            if !ok { return false; }
+            let is_f64 = ins.sse_kind == 1;
+            let res = sf_from_sint(is_f64, v, ins.src_size);
+            if is_f64 {
+                m.xmm[ins.reg * 2] = res;
+            } else {
+                let old_lo = get_xmm_lo(m, ins.reg);
+                m.xmm[ins.reg * 2] = (old_lo & 0xffffffff00000000) | (res & 0xffffffff);
+            }
+            return true;
+        },
+        CvttS2si => {
+            let is_f64 = ins.sse_kind == 1;
+            let v, ok = read_xmm_rm_scalar(m, ins.rm, is_f64, next_rip);
+            if !ok { return false; }
+            let iv = sf_to_sint_trunc(is_f64, v, ins.size);
+            set_reg(m, ins.reg, ins.size, ins.has_rex, iv);
+            return true;
+        },
+        CvtS2s => {
+            let from_f64 = ins.sse_kind == 1;
+            let v, ok = read_xmm_rm_scalar(m, ins.rm, from_f64, next_rip);
+            if !ok { return false; }
+            let res = sf_cvt_ff(from_f64, v);
+            if !from_f64 {
+                m.xmm[ins.reg * 2] = res;
+            } else {
+                let old_lo = get_xmm_lo(m, ins.reg);
+                m.xmm[ins.reg * 2] = (old_lo & 0xffffffff00000000) | (res & 0xffffffff);
+            }
+            return true;
+        },
+        SseLogic => {
+            let slo, shi, ok = read_xmm_rm128(m, ins.rm, next_rip);
+            if !ok { return false; }
+            let dlo = get_xmm_lo(m, ins.reg);
+            let dhi = get_xmm_hi(m, ins.reg);
+            var rlo: u64 = 0;
+            var rhi: u64 = 0;
+            if ins.cc == 0 {
+                rlo = dlo & slo;
+                rhi = dhi & shi;
+            } else if ins.cc == 1 {
+                rlo = (~dlo) & slo;
+                rhi = (~dhi) & shi;
+            } else if ins.cc == 2 {
+                rlo = dlo | slo;
+                rhi = dhi | shi;
+            } else {
+                rlo = dlo ^ slo;
+                rhi = dhi ^ shi;
+            }
+            set_xmm_128(m, ins.reg, rlo, rhi);
+            return true;
+        },
+        RoundS => {
+            let is_f64 = ins.sse_kind == 1;
+            let v, ok = read_xmm_rm_scalar(m, ins.rm, is_f64, next_rip);
+            if !ok { return false; }
+            let res = sf_round_int(is_f64, v, (ins.imm & 3) as! i64);
+            if is_f64 {
+                m.xmm[ins.reg * 2] = res;
+            } else {
+                let old_lo = get_xmm_lo(m, ins.reg);
+                m.xmm[ins.reg * 2] = (old_lo & 0xffffffff00000000) | (res & 0xffffffff);
+            }
+            return true;
+        },
+        Padd, Psub => {
+            let slo, shi, ok = read_xmm_rm128(m, ins.rm, next_rip);
+            if !ok { return false; }
+            let dlo = get_xmm_lo(m, ins.reg);
+            let dhi = get_xmm_hi(m, ins.reg);
+            let nlanes = 16 / ins.size;
+            var rlo: u64 = 0;
+            var rhi: u64 = 0;
+            for k in 0..nlanes {
+                let a = lane_get(dlo, dhi, ins.size, k);
+                let b = lane_get(slo, shi, ins.size, k);
+                let r = if ins.op == Op.Padd { a + b } else { a - b };
+                lane_set(rlo, rhi, ins.size, k, r);
+            }
+            set_xmm_128(m, ins.reg, rlo, rhi);
+            return true;
+        },
+        Pmullw => {
+            let slo, shi, ok = read_xmm_rm128(m, ins.rm, next_rip);
+            if !ok { return false; }
+            let dlo = get_xmm_lo(m, ins.reg);
+            let dhi = get_xmm_hi(m, ins.reg);
+            var rlo: u64 = 0;
+            var rhi: u64 = 0;
+            for k in 0..8 {
+                let a = lane_get(dlo, dhi, 2, k);
+                let b = lane_get(slo, shi, 2, k);
+                lane_set(rlo, rhi, 2, k, (a * b) & 0xffff);
+            }
+            set_xmm_128(m, ins.reg, rlo, rhi);
+            return true;
+        },
+        Pand, Por, Pxor => {
+            let slo, shi, ok = read_xmm_rm128(m, ins.rm, next_rip);
+            if !ok { return false; }
+            let dlo = get_xmm_lo(m, ins.reg);
+            let dhi = get_xmm_hi(m, ins.reg);
+            let rlo = if ins.op == Op.Pand { dlo & slo } else if ins.op == Op.Por { dlo | slo } else { dlo ^ slo };
+            let rhi = if ins.op == Op.Pand { dhi & shi } else if ins.op == Op.Por { dhi | shi } else { dhi ^ shi };
+            set_xmm_128(m, ins.reg, rlo, rhi);
+            return true;
+        },
+        PshiftImm, PshiftX => {
+            let dst = if ins.op == Op.PshiftImm { ins.rm.reg } else { ins.reg };
+            var cnt: u64 = ins.imm;
+            if ins.op == Op.PshiftX {
+                let slo, _, ok = read_xmm_rm128(m, ins.rm, next_rip);
+                if !ok { return false; }
+                cnt = slo;
+            }
+            let dlo = get_xmm_lo(m, dst);
+            let dhi = get_xmm_hi(m, dst);
+            let nlanes = 16 / ins.size;
+            var rlo: u64 = 0;
+            var rhi: u64 = 0;
+            for k in 0..nlanes {
+                let a = lane_get(dlo, dhi, ins.size, k);
+                lane_set(rlo, rhi, ins.size, k, pshift_lane(a, ins.size, ins.cc, cnt));
+            }
+            set_xmm_128(m, dst, rlo, rhi);
+            return true;
+        },
+        Punpck => {
+            let slo, shi, ok = read_xmm_rm128(m, ins.rm, next_rip);
+            if !ok { return false; }
+            let dlo = get_xmm_lo(m, ins.reg);
+            let dhi = get_xmm_hi(m, ins.reg);
+            let half = 8 / ins.size;
+            let base = if ins.cc == 1 { half } else { 0 };
+            var rlo: u64 = 0;
+            var rhi: u64 = 0;
+            for k in 0..half {
+                lane_set(rlo, rhi, ins.size, 2 * k, lane_get(dlo, dhi, ins.size, base + k));
+                lane_set(rlo, rhi, ins.size, 2 * k + 1, lane_get(slo, shi, ins.size, base + k));
+            }
+            set_xmm_128(m, ins.reg, rlo, rhi);
+            return true;
+        },
+        Pshufd => {
+            let slo, shi, ok = read_xmm_rm128(m, ins.rm, next_rip);
+            if !ok { return false; }
+            var rlo: u64 = 0;
+            var rhi: u64 = 0;
+            for k in 0..4 {
+                let sel = ((ins.imm >> ((2 * k) as! u64)) & 3) as! i64;
+                lane_set(rlo, rhi, 4, k, lane_get(slo, shi, 4, sel));
+            }
+            set_xmm_128(m, ins.reg, rlo, rhi);
+            return true;
+        },
+        Pshuflw => {
+            let slo, shi, ok = read_xmm_rm128(m, ins.rm, next_rip);
+            if !ok { return false; }
+            var rlo: u64 = 0;
+            var rhi = shi;
+            for k in 0..4 {
+                let sel = ((ins.imm >> ((2 * k) as! u64)) & 3) as! i64;
+                lane_set(rlo, rhi, 2, k, lane_get(slo, shi, 2, sel));
+            }
+            set_xmm_128(m, ins.reg, rlo, rhi);
+            return true;
+        },
+        Packuswb => {
+            let slo, shi, ok = read_xmm_rm128(m, ins.rm, next_rip);
+            if !ok { return false; }
+            let dlo = get_xmm_lo(m, ins.reg);
+            let dhi = get_xmm_hi(m, ins.reg);
+            var rlo: u64 = 0;
+            var rhi: u64 = 0;
+            for k in 0..8 {
+                lane_set(rlo, rhi, 1, k, sat_i16_to_u8(lane_get(dlo, dhi, 2, k)));
+                lane_set(rlo, rhi, 1, 8 + k, sat_i16_to_u8(lane_get(slo, shi, 2, k)));
+            }
+            set_xmm_128(m, ins.reg, rlo, rhi);
+            return true;
+        },
+        Packssdw => {
+            let slo, shi, ok = read_xmm_rm128(m, ins.rm, next_rip);
+            if !ok { return false; }
+            let dlo = get_xmm_lo(m, ins.reg);
+            let dhi = get_xmm_hi(m, ins.reg);
+            var rlo: u64 = 0;
+            var rhi: u64 = 0;
+            for k in 0..4 {
+                lane_set(rlo, rhi, 2, k, sat_i32_to_i16(lane_get(dlo, dhi, 4, k)));
+                lane_set(rlo, rhi, 2, 4 + k, sat_i32_to_i16(lane_get(slo, shi, 4, k)));
+            }
+            set_xmm_128(m, ins.reg, rlo, rhi);
+            return true;
+        },
+        _ => {
+            m.halt = Halt.DecodeError;
+            return false;
+        },
+    }
+} by {
+    runtime_check();
+}

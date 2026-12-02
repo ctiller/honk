@@ -1,0 +1,732 @@
+// Execution rules for integer ALU, multiply/divide, shifts/rotates, and bit ops
+// (Intel SDM Vol. 2A/2B). Each rule reads/writes Machine state and draws from
+// the tape wherever the architecture leaves a flag or destination undefined.
+namespace x64m;
+
+import .state;
+import .flags;
+import .insn;
+
+// Reads an r/m operand (register or memory).
+fn read_rm(m: Machine&, a: Addr, size: i64, has_rex: bool, next_rip: u64) -> u64, bool {
+    if !a.is_mem {
+        return get_reg(m, a.reg, size, has_rex), true;
+    }
+    return read_mem(m, effective_addr(m, a, next_rip), size);
+}
+
+// Writes an r/m operand (register or memory).
+fn write_rm(m: Machine&, a: Addr, size: i64, has_rex: bool, next_rip: u64, val: u64) -> bool {
+    if !a.is_mem {
+        set_reg(m, a.reg, size, has_rex, val);
+        return true;
+    }
+    return write_mem(m, effective_addr(m, a, next_rip), size, val);
+}
+
+// Unsigned 64x64 -> 128-bit product (lo, hi).
+fn mul128(a: u64, b: u64) -> u64, u64 {
+    let lo_mask: u64 = 0xffffffff;
+    let a0 = a & lo_mask;
+    let a1 = a >> 32;
+    let b0 = b & lo_mask;
+    let b1 = b >> 32;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid1 = (p00 >> 32) + (p01 & lo_mask) + (p10 & lo_mask);
+    let lo = (p00 & lo_mask) | ((mid1 & lo_mask) << 32);
+    let hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid1 >> 32);
+    return lo, hi;
+}
+
+// Signed 64x64 -> 128-bit two's-complement product (lo, hi).
+fn imul128(a: u64, b: u64) -> u64, u64 {
+    var lo, hi = mul128(a, b);
+    if (a >> 63) != 0 {
+        hi -= b;
+    }
+    if (b >> 63) != 0 {
+        hi -= a;
+    }
+    return lo, hi;
+}
+
+// Unsigned 128-by-64 division: (hi:lo) / d -> (quot, rem, ok); false signals #DE.
+fn udiv128(hi: u64, lo: u64, d: u64) -> u64, u64, bool {
+    if d == 0 || hi >= d {
+        return 0, 0, false;
+    }
+    var r = hi;
+    var q: u64 = 0;
+    for bit in 0..64 {
+        let msb = (r >> 63) != 0;
+        let in_bit = (lo >> ((63 - bit) as! u64)) & 1;
+        r = (r << 1) | in_bit;
+        q = q << 1;
+        if msb || r >= d {
+            r -= d;
+            q |= 1;
+        }
+    }
+    return q, r, true;
+} by {
+    runtime_check();
+}
+
+// Signed 128-by-64 division: (hi:lo) / d -> (quot, rem, ok); false signals #DE.
+fn idiv128(hi: u64, lo: u64, d: u64) -> u64, u64, bool {
+    if d == 0 {
+        return 0, 0, false;
+    }
+    let neg_num = (hi >> 63) != 0;
+    let neg_den = (d >> 63) != 0;
+    let zero: u64 = 0;
+    var alo = lo;
+    var ahi = hi;
+    if neg_num {
+        alo = zero - lo;
+        ahi = ~hi + (if alo == 0 {
+            1
+        } else {
+            0
+        });
+    }
+    let ad = if neg_den {
+        zero - d
+    } else {
+        d
+    };
+    let uq, ur, ok = udiv128(ahi, alo, ad);
+    if !ok {
+        return 0, 0, false;
+    }
+    let neg_q = neg_num != neg_den;
+    let max_pos: u64 = 0x7fffffffffffffff;
+    let max_neg: u64 = 0x8000000000000000;
+    if neg_q {
+        if uq > max_neg {
+            return 0, 0, false;
+        }
+    } else if uq > max_pos {
+        return 0, 0, false;
+    }
+    let q = if neg_q {
+        zero - uq
+    } else {
+        uq
+    };
+    let r = if neg_num {
+        zero - ur
+    } else {
+        ur
+    };
+    return q, r, true;
+}
+
+// Signed or unsigned 64x64 -> 128-bit multiply.
+fn mul128_sel(signed: bool, a: u64, b: u64) -> u64, u64 {
+    if signed {
+        return imul128(a, b);
+    }
+    return mul128(a, b);
+}
+
+// Signed or unsigned 128-by-64 divide.
+fn div128_sel(signed: bool, hi: u64, lo: u64, d: u64) -> u64, u64, bool {
+    if signed {
+        return idiv128(hi, lo, d);
+    }
+    return udiv128(hi, lo, d);
+}
+
+// ADD, OR, ADC, SBB, AND, SUB, XOR, CMP (SDM Vol. 2A/2B).
+fn exec_alu(m: Machine&, ins: Insn, next_rip: u64) -> bool {
+    var a: u64 = 0;
+    var b: u64 = 0;
+    var ok = true;
+    if ins.dst_is_rm {
+        a, ok = read_rm(m, ins.rm, ins.size, ins.has_rex, next_rip);
+        if !ok {
+            return false;
+        }
+        b = if ins.has_imm {
+            ins.imm
+        } else {
+            get_reg(m, ins.reg, ins.size, ins.has_rex)
+        };
+    } else {
+        a = get_reg(m, ins.reg, ins.size, ins.has_rex);
+        b, ok = read_rm(m, ins.rm, ins.size, ins.has_rex, next_rip);
+        if !ok {
+            return false;
+        }
+    }
+    let mask = size_mask(ins.size);
+    var res: u64 = 0;
+    var write_back = true;
+    match ins.op {
+        Add => {
+            res = eval_add(m, ins.size, a, b, false);
+        },
+        Adc => {
+            res = eval_add(m, ins.size, a, b, read_cf(m));
+        },
+        Sub => {
+            res = eval_sub(m, ins.size, a, b, false);
+        },
+        Sbb => {
+            res = eval_sub(m, ins.size, a, b, read_cf(m));
+        },
+        Cmp => {
+            let _ = eval_sub(m, ins.size, a, b, false);
+            write_back = false;
+        },
+        And => {
+            res = (a & b) & mask;
+            set_logic_flags(m, ins.size, res);
+        },
+        Or => {
+            res = (a | b) & mask;
+            set_logic_flags(m, ins.size, res);
+        },
+        Xor => {
+            res = (a ^ b) & mask;
+            set_logic_flags(m, ins.size, res);
+        },
+        _ => {
+            return false;
+        },
+    }
+    if !write_back {
+        return true;
+    }
+    if ins.dst_is_rm {
+        return write_rm(m, ins.rm, ins.size, ins.has_rex, next_rip, res);
+    }
+    set_reg(m, ins.reg, ins.size, ins.has_rex, res);
+    return true;
+}
+
+// TEST, NOT, NEG (SDM Vol. 2B).
+fn exec_unary_test(m: Machine&, ins: Insn, next_rip: u64) -> bool {
+    let a, ok = read_rm(m, ins.rm, ins.size, ins.has_rex, next_rip);
+    if !ok {
+        return false;
+    }
+    let mask = size_mask(ins.size);
+    match ins.op {
+        Test => {
+            let b = if ins.has_imm {
+                ins.imm
+            } else {
+                get_reg(m, ins.reg, ins.size, ins.has_rex)
+            };
+            set_logic_flags(m, ins.size, (a & b) & mask);
+            return true;
+        },
+        Not => {
+            return write_rm(m, ins.rm, ins.size, ins.has_rex, next_rip, (~a) & mask);
+        },
+        Neg => {
+            let res = eval_neg(m, ins.size, a);
+            return write_rm(m, ins.rm, ins.size, ins.has_rex, next_rip, res);
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// IMUL 2-operand and 3-operand forms (SDM Vol. 2A IMUL).
+fn exec_imul_multi(m: Machine&, ins: Insn, next_rip: u64) -> bool {
+    let src, ok = read_rm(m, ins.rm, ins.size, ins.has_rex, next_rip);
+    if !ok {
+        return false;
+    }
+    let lhs = if ins.op == Op.Imul3 {
+        src
+    } else {
+        get_reg(m, ins.reg, ins.size, ins.has_rex)
+    };
+    let rhs = if ins.op == Op.Imul3 {
+        ins.imm
+    } else {
+        src
+    };
+    let mask = size_mask(ins.size);
+    var res: u64 = 0;
+    var ovf = false;
+    if ins.size == 8 {
+        let lo, hi = imul128(lhs, rhs);
+        res = lo;
+        let expected_hi: u64 = if (lo >> 63) != 0 {
+            0xffffffffffffffff
+        } else {
+            0
+        };
+        ovf = hi != expected_hi;
+    } else {
+        let sa = sext_val(lhs, ins.size) as! i64;
+        let sb = sext_val(rhs, ins.size) as! i64;
+        let prod = ((sa as! u64) * (sb as! u64));
+        res = prod & mask;
+        ovf = sext_val(res, ins.size) != prod;
+    }
+    set_reg(m, ins.reg, ins.size, ins.has_rex, res);
+    set_mul_flags(m, ovf);
+    return true;
+}
+
+// MUL / IMUL 1-operand forms (SDM Vol. 2A IMUL, Vol. 2B MUL).
+fn exec_mul1(m: Machine&, ins: Insn, next_rip: u64) -> bool {
+    let src, ok = read_rm(m, ins.rm, ins.size, ins.has_rex, next_rip);
+    if !ok {
+        return false;
+    }
+    let signed = ins.op == Op.Imul1;
+    let a = get_reg(m, RAX, ins.size, ins.has_rex);
+    var ovf = false;
+    if ins.size == 1 {
+        let prod = if signed {
+            (sext_val(a, 1) * sext_val(src, 1)) & 0xffff
+        } else {
+            (a * src) & 0xffff
+        };
+        set_reg(m, RAX, 2, false, prod);
+        ovf = if signed {
+            (sext_val(prod & 0xff, 1) & 0xffff) != prod
+        } else {
+            (prod >> 8) != 0
+        };
+    } else if ins.size == 2 {
+        let prod = if signed {
+            (sext_val(a, 2) * sext_val(src, 2)) & 0xffffffff
+        } else {
+            (a * src) & 0xffffffff
+        };
+        let lo = prod & 0xffff;
+        let hi = (prod >> 16) & 0xffff;
+        set_reg(m, RAX, 2, false, lo);
+        set_reg(m, RDX, 2, false, hi);
+        ovf = if signed {
+            (sext_val(lo, 2) & 0xffffffff) != prod
+        } else {
+            hi != 0
+        };
+    } else if ins.size == 4 {
+        let prod = if signed {
+            sext_val(a, 4) * sext_val(src, 4)
+        } else {
+            a * src
+        };
+        let lo = prod & 0xffffffff;
+        let hi = prod >> 32;
+        set_reg(m, RAX, 4, false, lo);
+        set_reg(m, RDX, 4, false, hi);
+        ovf = if signed {
+            sext_val(lo, 4) != prod
+        } else {
+            hi != 0
+        };
+    } else {
+        let lo, hi = mul128_sel(signed, a, src);
+        set_reg(m, RAX, 8, true, lo);
+        set_reg(m, RDX, 8, true, hi);
+        ovf = if signed {
+            let exp: u64 = if (lo >> 63) != 0 {
+                0xffffffffffffffff
+            } else {
+                0
+            };
+            hi != exp
+        } else {
+            hi != 0
+        };
+    }
+    set_mul_flags(m, ovf);
+    return true;
+}
+
+// DIV / IDIV 1-operand forms (SDM Vol. 2A DIV, IDIV).
+fn exec_div1(m: Machine&, ins: Insn, next_rip: u64) -> bool {
+    let src, ok = read_rm(m, ins.rm, ins.size, ins.has_rex, next_rip);
+    if !ok {
+        return false;
+    }
+    let signed = ins.op == Op.Idiv1;
+    if ins.size == 1 {
+        let ax = get_reg(m, RAX, 2, false);
+        let d = if signed {
+            sext_val(src, 1)
+        } else {
+            src & 0xff
+        };
+        let num = if signed {
+            sext_val(ax, 2)
+        } else {
+            ax
+        };
+        let hi: u64 = if signed && (num >> 63) != 0 {
+            0xffffffffffffffff
+        } else {
+            0
+        };
+        let q, r, dok = div128_sel(signed, hi, num, d);
+        if !dok {
+            m.halt = Halt.DivideError;
+            return false;
+        }
+        let fit = if signed {
+            sext_val(q & 0xff, 1) == q
+        } else {
+            q <= 0xff
+        };
+        if !fit {
+            m.halt = Halt.DivideError;
+            return false;
+        }
+        set_reg(m, RAX, 2, false, (q & 0xff) | ((r & 0xff) << 8));
+    } else if ins.size == 2 {
+        let dx = get_reg(m, RDX, 2, false);
+        let ax = get_reg(m, RAX, 2, false);
+        let num32 = (dx << 16) | ax;
+        let d = if signed {
+            sext_val(src, 2)
+        } else {
+            src & 0xffff
+        };
+        let num = if signed {
+            sext_val(num32, 4)
+        } else {
+            num32
+        };
+        let hi: u64 = if signed && (num >> 63) != 0 {
+            0xffffffffffffffff
+        } else {
+            0
+        };
+        let q, r, dok = div128_sel(signed, hi, num, d);
+        if !dok {
+            m.halt = Halt.DivideError;
+            return false;
+        }
+        let fit = if signed {
+            sext_val(q & 0xffff, 2) == q
+        } else {
+            q <= 0xffff
+        };
+        if !fit {
+            m.halt = Halt.DivideError;
+            return false;
+        }
+        set_reg(m, RAX, 2, false, q & 0xffff);
+        set_reg(m, RDX, 2, false, r & 0xffff);
+    } else if ins.size == 4 {
+        let edx = get_reg(m, RDX, 4, false);
+        let eax = get_reg(m, RAX, 4, false);
+        let num64 = (edx << 32) | eax;
+        let d = if signed {
+            sext_val(src, 4)
+        } else {
+            src & 0xffffffff
+        };
+        let hi: u64 = if signed && (num64 >> 63) != 0 {
+            0xffffffffffffffff
+        } else {
+            0
+        };
+        let q, r, dok = div128_sel(signed, hi, num64, d);
+        if !dok {
+            m.halt = Halt.DivideError;
+            return false;
+        }
+        let fit = if signed {
+            sext_val(q & 0xffffffff, 4) == q
+        } else {
+            q <= 0xffffffff
+        };
+        if !fit {
+            m.halt = Halt.DivideError;
+            return false;
+        }
+        set_reg(m, RAX, 4, false, q & 0xffffffff);
+        set_reg(m, RDX, 4, false, r & 0xffffffff);
+    } else {
+        let rdx = get_reg(m, RDX, 8, true);
+        let rax = get_reg(m, RAX, 8, true);
+        let q, r, dok = div128_sel(signed, rdx, rax, src);
+        if !dok {
+            m.halt = Halt.DivideError;
+            return false;
+        }
+        set_reg(m, RAX, 8, true, q);
+        set_reg(m, RDX, 8, true, r);
+    }
+    set_div_flags(m);
+    return true;
+}
+
+// SHL, SHR, SAR, ROL, ROR, RCL, RCR (SDM Vol. 2B SAL/SAR/SHL/SHR, RCL/RCR/ROL/ROR).
+fn exec_shift(m: Machine&, ins: Insn, next_rip: u64) -> bool {
+    let orig, ok = read_rm(m, ins.rm, ins.size, ins.has_rex, next_rip);
+    if !ok {
+        return false;
+    }
+    let w = (8 * ins.size) as! u64;
+    let mask = size_mask(ins.size);
+    let sb = sign_bit(ins.size);
+    let raw_cnt = if ins.use_cl {
+        m.regs[RCX] & 0xff
+    } else {
+        ins.imm & 0xff
+    };
+    let cmask: u64 = if ins.size == 8 {
+        63
+    } else {
+        31
+    };
+    let cnt = raw_cnt & cmask;
+    let is_rot = ins.op == Op.Rol || ins.op == Op.Ror || ins.op == Op.Rcl || ins.op == Op.Rcr;
+    if cnt == 0 {
+        // SDM Vol. 2B: when masked count is 0, flags are untouched,
+        // and on x86-64 a 32-bit register operand still zero-extends bits [63:32].
+        if !ins.rm.is_mem && ins.size == 4 {
+            set_reg(m, ins.rm.reg, 4, ins.has_rex, orig);
+        }
+        return true;
+    }
+    let x = orig & mask;
+    if !is_rot {
+        var res: u64 = 0;
+        var cf_def = true;
+        var cf = false;
+        match ins.op {
+            Shl => {
+                if cnt < w {
+                    res = (x << cnt) & mask;
+                    cf = ((x >> (w - cnt)) & 1) != 0;
+                } else if cnt == w {
+                    res = 0;
+                    cf = (x & 1) != 0;
+                } else {
+                    res = 0;
+                    cf_def = false;
+                }
+            },
+            Shr => {
+                if cnt < w {
+                    res = (x >> cnt) & mask;
+                    cf = ((x >> (cnt - 1)) & 1) != 0;
+                } else if cnt == w {
+                    res = 0;
+                    cf = (x & sb) != 0;
+                } else {
+                    res = 0;
+                    cf_def = false;
+                }
+            },
+            Sar => {
+                let sgn = (x & sb) != 0;
+                if cnt < w {
+                    let sx = sext_val(x, ins.size);
+                    let shifted = ((sx as! i64) >> (cnt as! i64)) as! u64;
+                    res = shifted & mask;
+                    cf = ((x >> (cnt - 1)) & 1) != 0;
+                } else {
+                    res = if sgn {
+                        mask
+                    } else {
+                        0
+                    };
+                    if cnt == w {
+                        cf = sgn;
+                    } else {
+                        cf_def = false;
+                    }
+                }
+            },
+            _ => {
+                return false;
+            },
+        }
+        if !write_rm(m, ins.rm, ins.size, ins.has_rex, next_rip, res) {
+            return false;
+        }
+        if cf_def {
+            write_flag(m, FLAG_CF, cf);
+        } else {
+            draw_flag(m, FLAG_CF, DRAW_FLAG_CF);
+        }
+        if cnt == 1 {
+            let of = match ins.op {
+                Shl => ((res & sb) != 0) != cf,
+                Shr => (x & sb) != 0,
+                _ => false,
+            };
+            write_flag(m, FLAG_OF, of);
+        } else {
+            draw_flag(m, FLAG_OF, DRAW_FLAG_OF);
+        }
+        draw_flag(m, FLAG_AF, DRAW_FLAG_AF);
+        set_szp(m, ins.size, res);
+        return true;
+    }
+    // Rotates: ROL, ROR, RCL, RCR.
+    if ins.op == Op.Rol || ins.op == Op.Ror {
+        let rot = cnt % w;
+        let res = if rot == 0 {
+            x
+        } else if ins.op == Op.Rol {
+            ((x << rot) | (x >> (w - rot))) & mask
+        } else {
+            ((x >> rot) | (x << (w - rot))) & mask
+        };
+        if !write_rm(m, ins.rm, ins.size, ins.has_rex, next_rip, res) {
+            return false;
+        }
+        let cf = if ins.op == Op.Rol {
+            (res & 1) != 0
+        } else {
+            (res & sb) != 0
+        };
+        write_flag(m, FLAG_CF, cf);
+        if cnt == 1 {
+            let of = if ins.op == Op.Rol {
+                ((res & sb) != 0) != cf
+            } else {
+                ((res & sb) != 0) != (((res << 1) & sb) != 0)
+            };
+            write_flag(m, FLAG_OF, of);
+        } else {
+            draw_flag(m, FLAG_OF, DRAW_FLAG_OF);
+        }
+        return true;
+    }
+    // RCL / RCR: modulo (w + 1) for 8-bit and 16-bit operands (SDM Vol. 2B RCL/RCR).
+    let eff_cnt = if ins.size == 1 {
+        cnt % 9
+    } else if ins.size == 2 {
+        cnt % 17
+    } else {
+        cnt
+    };
+    if eff_cnt == 0 {
+        return true;
+    }
+    var cur = x;
+    var cf = read_cf(m);
+    for _ in 0..(eff_cnt as! i64) {
+        if ins.op == Op.Rcl {
+            let next_cf = (cur & sb) != 0;
+            cur = ((cur << 1) | (if cf {
+                1
+            } else {
+                0
+            })) & mask;
+            cf = next_cf;
+        } else {
+            let next_cf = (cur & 1) != 0;
+            cur = ((cur >> 1) | (if cf {
+                sb
+            } else {
+                0
+            })) & mask;
+            cf = next_cf;
+        }
+    }
+    if !write_rm(m, ins.rm, ins.size, ins.has_rex, next_rip, cur) {
+        return false;
+    }
+    write_flag(m, FLAG_CF, cf);
+    if cnt == 1 {
+        let of = if ins.op == Op.Rcl {
+            ((cur & sb) != 0) != cf
+        } else {
+            ((cur & sb) != 0) != (((cur << 1) & sb) != 0)
+        };
+        write_flag(m, FLAG_OF, of);
+    } else {
+        draw_flag(m, FLAG_OF, DRAW_FLAG_OF);
+    }
+    return true;
+} by {
+    runtime_check();
+}
+
+// BSF, BSR, POPCNT (SDM Vol. 2A BSF/BSR, Vol. 2B POPCNT).
+fn exec_bitops(m: Machine&, ins: Insn, next_rip: u64) -> bool {
+    let src0, ok = read_rm(m, ins.rm, ins.size, ins.has_rex, next_rip);
+    if !ok {
+        return false;
+    }
+    let mask = size_mask(ins.size);
+    let src = src0 & mask;
+    let w = 8 * ins.size;
+    if ins.op == Op.Popcnt {
+        var c: u64 = 0;
+        var v = src;
+        while v != 0 {
+            v &= v - 1;
+            c += 1;
+        }
+        set_reg(m, ins.reg, ins.size, ins.has_rex, c);
+        set_popcnt_flags(m, src == 0);
+        return true;
+    }
+    if src == 0 {
+        // SDM Vol. 2A BSF/BSR: ZF=1 and destination content is undefined.
+        let undef = draw_choice(m, DRAW_UNDEF_REG, 0, ins.reg);
+        m.regs[ins.reg] = undef;
+        set_bitscan_flags(m, true);
+        return true;
+    }
+    var idx: u64 = 0;
+    if ins.op == Op.Bsf {
+        var k = 0;
+        while k < w && ((src >> (k as! u64)) & 1) == 0 {
+            k += 1;
+        }
+        idx = k as! u64;
+    } else {
+        var k = w - 1;
+        while k > 0 && ((src >> (k as! u64)) & 1) == 0 {
+            k -= 1;
+        }
+        idx = k as! u64;
+    }
+    set_reg(m, ins.reg, ins.size, ins.has_rex, idx);
+    set_bitscan_flags(m, false);
+    return true;
+} by {
+    runtime_check();
+}
+
+// Dispatches all ALU, multiply/divide, shift/rotate, and bit-operation rules.
+fn exec_alu_dispatch(m: Machine&, ins: Insn, next_rip: u64) -> bool {
+    let op = ins.op;
+    if op == Op.Add || op == Op.Or || op == Op.Adc || op == Op.Sbb || op == Op.And || op == Op.Sub || op == Op.Xor || op == Op.Cmp {
+        return exec_alu(m, ins, next_rip);
+    }
+    if op == Op.Test || op == Op.Not || op == Op.Neg {
+        return exec_unary_test(m, ins, next_rip);
+    }
+    if op == Op.Imul2 || op == Op.Imul3 {
+        return exec_imul_multi(m, ins, next_rip);
+    }
+    if op == Op.Mul1 || op == Op.Imul1 {
+        return exec_mul1(m, ins, next_rip);
+    }
+    if op == Op.Div1 || op == Op.Idiv1 {
+        return exec_div1(m, ins, next_rip);
+    }
+    if op == Op.Rol || op == Op.Ror || op == Op.Rcl || op == Op.Rcr || op == Op.Shl || op == Op.Shr || op == Op.Sar {
+        return exec_shift(m, ins, next_rip);
+    }
+    if op == Op.Bsf || op == Op.Bsr || op == Op.Popcnt {
+        return exec_bitops(m, ins, next_rip);
+    }
+    m.halt = Halt.DecodeError;
+    return false;
+}

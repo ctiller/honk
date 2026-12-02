@@ -103,28 +103,31 @@ checks them again.
 
 ## Toward the refinement proof
 
-The statement: for every program the checker accepts, every machine tape
-and every machine outcome, there is a `honki` tape giving that outcome in
-`honki` (targets §5.1, §5.3; "unless a `sorry` or `fuzz` fact was false").
+The statement: for every program `honki` accepts, every machine tape `t_m`,
+and every fuel bound `fuel_m`, either `x64m` finishes with an observable
+outcome and output trace that some `honki` run `(t_h, fuel_h)` reproduces,
+or `x64m` exhausts fuel with a trace prefix that some `honki` run reproduces
+(unless `honki` hits `OUT_REQUIRES` or a proof hole from `sorry`/`fuzz`/`--admit`;
+targets §5.1, §5.3).
 
-* The proof goes per level, following honkc's pipeline: AST to IR
-  (`honkc/be/lower`), IR to IR (`be/opt`), IR to VCode (isel), VCode to
-  machine code (`be/ra`, emit), and machine code under the model. Each level gets a simulation
-  relation, and the levels compose.
-* The IR interpreter (`honkc/be/ir`) is the middle semantics. It already runs the
-  whole acceptance suite.
-* Translation validation comes first: a validator per compilation that is
-  proved once, as `be/opt`'s validators and `be/ra`'s checker are today.
-  Passes proved outright come later.
-* The proofs live in Lean, over the `honkic` translations of `honki`, the IR
-  interpreter and these models.
+* Proofs live in Honk itself (under `verify/`), proved directly over the real
+  executable passes and interpreters using `honkc`'s prover (with
+  certificate-producing solvers ratcheting into `honkc/kernel`).
+* The proof composes five semantic layers: `honki` (source AST, with target
+  frame-size accounting per §5.1), L1 (elaborated `core` AST), L2 (`be/ir`
+  interpreter), L3/L4 (`VCode` / allocated `VCode`), and L5 (`x64m`).
+* Verification is CompCert-style direct pass verification, starting from a
+  minimal `-O0` verified baseline (`be/lower`, plain `isel`, `Alloc.Spill`,
+  `emit`) on a thin vertical slice, then widening language features and
+  ratcheting optimizations (`isel_fold`, `frameless`, `Ion`, `ipra`,
+  `be/opt`) into the verified pipeline. See [`verify/ARCHITECTURE.md`](../verify/ARCHITECTURE.md).
 
 ## Layout
 
-* `machine/x64/`: the x86-64 model (namespace `x64m`); its decoder, its
-  rules by group, and its hardware fuzz harness.
+* `machine/x64/`: the x86-64 model (namespace `x64m`); state, flags, byte
+  decoder, instruction rules by group, hardware fuzz harness, and checked-in
+  `evidence/` proofs.
 * `machine/a64/`: the aarch64 model (namespace `a64m`).
-* `machine/tape.honk`: the shared tape, its witness search and its
-  shrinking.
+* `machine/tape.honk`: the shared tape, witness search, and shrinking.
 
-Like `honki`, nothing here imports `honkc`; `honkc` may import these.
+Like `honki`, nothing here imports `honkc`; `honkc` and `verify` may import these.

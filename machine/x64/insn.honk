@@ -1,0 +1,304 @@
+// Decoded x86-64 instruction representation, byte fetcher, and ModRM/SIB/EA
+// decoding (Intel SDM Vol. 2A ch. 2, Tables 2-2 & 2-3).
+namespace x64m;
+
+import .state;
+import .flags;
+
+enum Op {
+    Invalid,
+    Mov,
+    MovImm,
+    Movzx,
+    Movsx,
+    Movsxd,
+    Lea,
+    Cbw,
+    Cwd,
+    Add,
+    Or,
+    Adc,
+    Sbb,
+    And,
+    Sub,
+    Xor,
+    Cmp,
+    Test,
+    Not,
+    Neg,
+    Imul2,
+    Imul3,
+    Mul1,
+    Imul1,
+    Div1,
+    Idiv1,
+    Rol,
+    Ror,
+    Rcl,
+    Rcr,
+    Shl,
+    Shr,
+    Sar,
+    Bsf,
+    Bsr,
+    Popcnt,
+    Setcc,
+    Cmovcc,
+    JmpRel,
+    JmpRm,
+    Jcc,
+    CallRel,
+    CallRm,
+    Ret,
+    PushR,
+    PopR,
+    PushI,
+    PushRm,
+    Ud2,
+    Int3,
+    Nop,
+    // SSE2 / SSE4.1 floating-point & 128-bit packed integer ops.
+    Movss,
+    Movsd,
+    Movaps,
+    Movups,
+    Movdqu,
+    MovXg,
+    MovGx,
+    SseAdd,
+    SseSub,
+    SseMul,
+    SseDiv,
+    SseSqrt,
+    SseMin,
+    SseMax,
+    Ucomis,
+    CvtSi2s,
+    CvttS2si,
+    CvtS2s,
+    SseLogic,
+    RoundS,
+    Padd,
+    Psub,
+    Pmullw,
+    Pand,
+    Por,
+    Pxor,
+    PshiftImm,
+    PshiftX,
+    Punpck,
+    Pshufd,
+    Pshuflw,
+    Packuswb,
+    Packssdw,
+}
+
+// Decoded r/m operand: either a GPR/XMM reg or an effective memory address.
+struct Addr {
+    is_mem: bool = false,
+    reg: i64 = 0,
+    has_base: bool = false,
+    base: i64 = 0,
+    has_index: bool = false,
+    index: i64 = 0,
+    scale: i64 = 1,
+    rip_rel: bool = false,
+    has_fs: bool = false,
+    disp: i64 = 0,
+}
+
+// Decoded instruction.
+struct Insn {
+    op: Op = Op.Invalid,
+    size: i64 = 4,
+    src_size: i64 = 4,
+    sse_kind: i64 = 0, // 0=ss(f32), 1=sd(f64), 2=ps(4xf32), 3=pd(2xf64)
+    has_rex: bool = false,
+    reg: i64 = 0,
+    rm: Addr = Addr {},
+    dst_is_rm: bool = false,
+    has_imm: bool = false,
+    use_cl: bool = false,
+    imm: u64 = 0,
+    cc: i64 = 0,
+    len: i64 = 0,
+    fault: Halt = Halt.Running,
+}
+
+// Cursor for fetching up to 15 instruction bytes starting at m.rip (SDM Vol. 2A §2.3.11).
+struct Fetch {
+    base: u64,
+    off: i64 = 0,
+    fault: Halt = Halt.Running,
+}
+
+fn fetch_u8(m: Machine&, f: Fetch&) -> u8, bool {
+    if f.off >= 15 {
+        f.fault = Halt.DecodeError;
+        return 0, false;
+    }
+    let b, ok = read_byte(m, f.base + (f.off as! u64), PERM_X);
+    if !ok {
+        f.fault = m.halt;
+        return 0, false;
+    }
+    f.off += 1;
+    return b, true;
+} by {
+    runtime_check();
+}
+
+fn fetch_u16(m: Machine&, f: Fetch&) -> u64, bool {
+    let b0, ok0 = fetch_u8(m, f);
+    let b1, ok1 = fetch_u8(m, f);
+    if !ok0 || !ok1 {
+        return 0, false;
+    }
+    return b0 | ((b1 as u64) << 8), true;
+}
+
+fn fetch_u32(m: Machine&, f: Fetch&) -> u64, bool {
+    let lo, ok0 = fetch_u16(m, f);
+    let hi, ok1 = fetch_u16(m, f);
+    if !ok0 || !ok1 {
+        return 0, false;
+    }
+    return lo | (hi << 16), true;
+}
+
+fn fetch_u64(m: Machine&, f: Fetch&) -> u64, bool {
+    let lo, ok0 = fetch_u32(m, f);
+    let hi, ok1 = fetch_u32(m, f);
+    if !ok0 || !ok1 {
+        return 0, false;
+    }
+    return lo | (hi << 32), true;
+}
+
+fn fetch_unsigned(m: Machine&, f: Fetch&, n: i64) -> u64, bool {
+    if n == 1 {
+        let b, ok = fetch_u8(m, f);
+        return b, ok;
+    }
+    if n == 2 {
+        return fetch_u16(m, f);
+    }
+    if n == 4 {
+        return fetch_u32(m, f);
+    }
+    return fetch_u64(m, f);
+}
+
+fn fetch_sext(m: Machine&, f: Fetch&, n: i64) -> u64, bool {
+    let v, ok = fetch_unsigned(m, f, n);
+    if !ok {
+        return 0, false;
+    }
+    return sext_val(v, n), true;
+}
+
+// Effective address of a memory operand given `next_rip` (SDM Vol. 2A §2.2.1.6).
+fn effective_addr(m: const Machine&, a: Addr, next_rip: u64) -> u64 {
+    var addr: u64 = a.disp as! u64;
+    if a.rip_rel {
+        addr = next_rip + addr;
+    } else {
+        if a.has_base {
+            addr += m.regs[a.base];
+        }
+        if a.has_index {
+            addr += m.regs[a.index] * (a.scale as! u64);
+        }
+    }
+    if a.has_fs {
+        addr += m.fs_base;
+    }
+    return addr;
+} by {
+    runtime_check();
+}
+
+// Decodes ModRM, optional SIB, and displacement (SDM Vol. 2A Tables 2-2 & 2-3).
+fn decode_modrm(m: Machine&, f: Fetch&, rex_r: i64, rex_x: i64, rex_b: i64, reg_out: i64&, reg_lo_out: i64&, rm_out: Addr&) -> bool {
+    let b0, ok0 = fetch_u8(m, f);
+    if !ok0 {
+        return false;
+    }
+    let b = b0 as i64;
+    let md = (b >> 6) & 3;
+    let rlo = (b >> 3) & 7;
+    let mlo = b & 7;
+    reg_lo_out = rlo;
+    reg_out = rlo | (rex_r << 3);
+    if md == 3 {
+        rm_out = Addr { is_mem: false, reg: mlo | (rex_b << 3) };
+        return true;
+    }
+    var a = Addr { is_mem: true };
+    var disp_sz = 0;
+    if mlo == 4 {
+        let s0, oks = fetch_u8(m, f);
+        if !oks {
+            return false;
+        }
+        let sib = s0 as i64;
+        let sc = (sib >> 6) & 3;
+        a.scale = 1 << sc;
+        let idx = ((sib >> 3) & 7) | (rex_x << 3);
+        let blo = sib & 7;
+        let base = blo | (rex_b << 3);
+        if idx != 4 {
+            a.has_index = true;
+            a.index = idx;
+        }
+        if md == 0 && blo == 5 {
+            a.has_base = false;
+            disp_sz = 4;
+        } else {
+            a.has_base = true;
+            a.base = base;
+            disp_sz = if md == 1 {
+                1
+            } else if md == 2 {
+                4
+            } else {
+                0
+            };
+        }
+    } else if md == 0 && mlo == 5 {
+        a.rip_rel = true;
+        disp_sz = 4;
+    } else {
+        a.has_base = true;
+        a.base = mlo | (rex_b << 3);
+        disp_sz = if md == 1 {
+            1
+        } else if md == 2 {
+            4
+        } else {
+            0
+        };
+    }
+    if disp_sz == 1 || disp_sz == 4 {
+        let d, okd = fetch_sext(m, f, disp_sz);
+        if !okd {
+            return false;
+        }
+        a.disp = d as! i64;
+    }
+    rm_out = a;
+    return true;
+} by {
+    runtime_check();
+}
+
+fn bad_insn(f: Fetch, bad: u8) -> Insn {
+    var ins = Insn {};
+    ins.fault = if f.fault != Halt.Running {
+        f.fault
+    } else {
+        Halt.DecodeError
+    };
+    ins.imm = bad;
+    return ins;
+}

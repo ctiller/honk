@@ -1,0 +1,316 @@
+// Random and structured SSE2 / SSE4.1 / packed-integer instruction generator
+// for hardware fuzzing `machine/x64` against host x86-64 silicon.
+namespace x64fuzz;
+
+import x64m from "..";
+import .gen;
+
+// Corner-case IEEE-754 binary64 bit patterns (zeros, subnormals, normals, ties,
+// int-conversion boundaries, infinities, quiet/signaling NaNs with payloads).
+let EDGE_F64: u64[26] = [
+    0x0000000000000000, // +0.0
+    0x8000000000000000, // -0.0
+    0x0000000000000001, // +min subnormal
+    0x8000000000000001, // -min subnormal
+    0x000fffffffffffff, // +max subnormal
+    0x0010000000000000, // +min normal
+    0x3fd0000000000000, // +0.25
+    0x3fe0000000000000, // +0.5
+    0x3ff0000000000000, // +1.0
+    0x3ff8000000000000, // +1.5
+    0xbfe0000000000000, // -0.5
+    0xbff0000000000000, // -1.0
+    0xbff8000000000000, // -1.5
+    0x4000000000000000, // +2.0
+    0x4008000000000000, // +3.0
+    0x3fefffffffffffff, // 1.0 - 2^-53
+    0x41dfffffffc00000, // 2^31 - 1
+    0x41e0000000000000, // 2^31
+    0xc1e0000000000000, // -2^31
+    0x4330000000000000, // 2^52
+    0x43e0000000000000, // 2^63
+    0xc3e0000000000000, // -2^63
+    0x7fefffffffffffff, // +max finite
+    0x7ff0000000000000, // +inf
+    0xfff0000000000000, // -inf
+    0x7ff8000000000123, // QNaN with payload
+];
+
+let EDGE_F32: u64[24] = [
+    0x00000000, // +0.0
+    0x80000000, // -0.0
+    0x00000001, // +min subnormal
+    0x80000001, // -min subnormal
+    0x007fffff, // +max subnormal
+    0x00800000, // +min normal
+    0x3e800000, // +0.25
+    0x3f000000, // +0.5
+    0x3f800000, // +1.0
+    0x3fc00000, // +1.5
+    0xbf000000, // -0.5
+    0xbf800000, // -1.0
+    0xbfc00000, // -1.5
+    0x40000000, // +2.0
+    0x40400000, // +3.0
+    0x3f7fffff, // 1.0 - 2^-24
+    0x4f000000, // 2^31
+    0xcf000000, // -2^31
+    0x5f000000, // 2^63
+    0xdf000000, // -2^63
+    0x7f7fffff, // +max finite
+    0x7f800000, // +inf
+    0xff800000, // -inf
+    0x7fc00055, // QNaN with payload
+];
+
+fn pick_f64(r: Rng&) -> u64 {
+    let k = next_n(r, 10);
+    if k < 6 {
+        return EDGE_F64[next_n(r, 26)];
+    }
+    if k == 6 {
+        // SNaN (bit 51 clear, payload nonzero)
+        return 0x7ff0000000000001 | ((next_u64(r) & 1) << 63) | (next_u64(r) & 0x0007ffffffffffff);
+    }
+    return next_u64(r);
+} by {
+    runtime_check();
+}
+
+fn pick_f32(r: Rng&) -> u64 {
+    let k = next_n(r, 10);
+    if k < 6 {
+        return EDGE_F32[next_n(r, 24)];
+    }
+    if k == 6 {
+        return 0x7f800001 | ((next_u64(r) & 1) << 31) | (next_u64(r) & 0x003fffff);
+    }
+    return next_u64(r) & 0xffffffff;
+} by {
+    runtime_check();
+}
+
+fn put_le32_mem(mem: u8[64]&, off: i64, v: u64) {
+    for k in 0..4 {
+        mem[off + k] = ((v >> ((8 * k) as! u64)) & 0xff) as! u8;
+    }
+} by {
+    runtime_check();
+}
+
+fn put_le64_mem(mem: u8[64]&, off: i64, v: u64) {
+    for k in 0..8 {
+        mem[off + k] = ((v >> ((8 * k) as! u64)) & 0xff) as! u8;
+    }
+} by {
+    runtime_check();
+}
+
+// Emits `movdqu xmm_r, [rbp + disp8]` (F3 [REX] 0F 6F mod=1 reg rm=5 disp8).
+fn emit_load_xmm(code: u8[>..]&, r: i64, disp: i64) {
+    put8(code, 0xf3);
+    emit_rex(code, false, r, 0, x64m::RBP, false);
+    put8(code, 0x0f);
+    put8(code, 0x6f);
+    emit_modrm(code, 1, r, x64m::RBP);
+    put8(code, disp);
+}
+
+// Emits `movdqu [rbp + disp8], xmm_r` (F3 [REX] 0F 7F mod=1 reg rm=5 disp8).
+fn emit_store_xmm(code: u8[>..]&, r: i64, disp: i64) {
+    put8(code, 0xf3);
+    emit_rex(code, false, r, 0, x64m::RBP, false);
+    put8(code, 0x0f);
+    put8(code, 0x7f);
+    emit_modrm(code, 1, r, x64m::RBP);
+    put8(code, disp);
+}
+
+// Generates initial Obs with float/vector corner values in DATA_BASE[0..32].
+fn gen_sse_init(r: Rng&, cat: i64) -> x64m::Obs {
+    var init = gen_init(r);
+    if cat == 0 || cat == 2 || (cat == 3 && next_n(r, 2) == 0) {
+        // Fill DATA_BASE[0..32] with 8 f32 values.
+        for k in 0..8 {
+            put_le32_mem(init.mem, k * 4, pick_f32(r));
+        }
+    } else if cat == 1 || cat == 3 || cat == 4 || cat == 5 {
+        // Fill DATA_BASE[0..32] with 4 f64 values.
+        for k in 0..4 {
+            put_le64_mem(init.mem, k * 8, pick_f64(r));
+        }
+    }
+    return init;
+} by {
+    runtime_check();
+}
+
+// Emits one SSE2 / SSE4.1 / packed-integer instruction for category `cat` (0..8).
+// Assumes xmm0, xmm1 are loaded from [rbp+0], [rbp+16]; leaves results in xmm0, xmm1, GPRs, or RFLAGS.
+fn emit_sse_op(code: u8[>..]&, r: Rng&, cat: i64) {
+    let arith_ops: i64[7] = [0x0f58, 0x0f5c, 0x0f59, 0x0f5e, 0x0f51, 0x0f5d, 0x0f5f];
+    let dst = next_n(r, 2); // xmm0 or xmm1
+    let src = next_n(r, 2);
+    if cat == 0 {
+        // Scalar f32: add/sub/mul/div/sqrt/min/max, movss, roundss
+        let k = next_n(r, 9);
+        if k < 7 {
+            emit_rr(code, 0xf3, false, arith_ops[k], dst, src, false);
+        } else if k == 7 {
+            if next_n(r, 2) == 0 {
+                emit_rr(code, 0xf3, false, 0x0f10, dst, src, false);
+            } else {
+                // movss xmm, [rbp + disp] (zeroes upper 96 bits!)
+                put8(code, 0xf3);
+                emit_rex(code, false, dst, 0, x64m::RBP, false);
+                put8(code, 0x0f);
+                put8(code, 0x10);
+                emit_modrm(code, 1, dst, x64m::RBP);
+                put8(code, next_n(r, 4) * 4);
+            }
+        } else {
+            // roundss 66 0F 3A 0A /r imm8
+            put8(code, 0x66);
+            put8(code, 0x0f);
+            put8(code, 0x3a);
+            put8(code, 0x0a);
+            emit_modrm(code, 3, dst, src);
+            put8(code, 8 + next_n(r, 4));
+        }
+        return;
+    }
+    if cat == 1 {
+        // Scalar f64: add/sub/mul/div/sqrt/min/max, movsd, roundsd
+        let k = next_n(r, 9);
+        if k < 7 {
+            emit_rr(code, 0xf2, false, arith_ops[k], dst, src, false);
+        } else if k == 7 {
+            if next_n(r, 2) == 0 {
+                emit_rr(code, 0xf2, false, 0x0f10, dst, src, false);
+            } else {
+                put8(code, 0xf2);
+                emit_rex(code, false, dst, 0, x64m::RBP, false);
+                put8(code, 0x0f);
+                put8(code, 0x10);
+                emit_modrm(code, 1, dst, x64m::RBP);
+                put8(code, next_n(r, 2) * 8);
+            }
+        } else {
+            put8(code, 0x66);
+            put8(code, 0x0f);
+            put8(code, 0x3a);
+            put8(code, 0x0b);
+            emit_modrm(code, 3, dst, src);
+            put8(code, 8 + next_n(r, 4));
+        }
+        return;
+    }
+    if cat == 2 {
+        // Packed f32 (ps, no prefix) or packed f64 (pd, 0x66 prefix)
+        let op = arith_ops[next_n(r, 7)];
+        let pfx = if next_n(r, 2) == 0 { 0 } else { 0x66 };
+        emit_rr(code, pfx, false, op, dst, src, false);
+        return;
+    }
+    if cat == 3 {
+        // ucomiss / ucomisd
+        let pfx = if next_n(r, 2) == 0 { 0 } else { 0x66 };
+        emit_rr(code, pfx, false, 0x0f2e, dst, src, false);
+        return;
+    }
+    if cat == 4 {
+        // Conversions: cvtsi2ss/sd, cvttss2si/sd2si, cvtss2sd/sd2ss
+        let kind = next_n(r, 3);
+        let pfx = if next_n(r, 2) == 0 { 0xf3 } else { 0xf2 };
+        let w = next_n(r, 2) == 0;
+        let g = pick_work_reg(r);
+        if kind == 0 {
+            emit_rr(code, pfx, w, 0x0f2a, dst, g, false);
+        } else if kind == 1 {
+            emit_rr(code, pfx, w, 0x0f2c, g, src, false);
+        } else {
+            emit_rr(code, pfx, false, 0x0f5a, dst, src, false);
+        }
+        return;
+    }
+    if cat == 5 {
+        // movd/movq GPR<->XMM, movaps/movups, andps/andnps/orps/xorps
+        let kind = next_n(r, 4);
+        let g = pick_work_reg(r);
+        let w = next_n(r, 2) == 0;
+        if kind == 0 {
+            emit_rr(code, 0x66, w, 0x0f6e, dst, g, false);
+        } else if kind == 1 {
+            emit_rr(code, 0x66, w, 0x0f7e, src, g, false);
+        } else if kind == 2 {
+            let op = if next_n(r, 2) == 0 { 0x0f28 } else { 0x0f10 };
+            emit_rr(code, 0, false, op, dst, src, false);
+        } else {
+            let op = 0x0f54 + next_n(r, 4);
+            let pfx = if next_n(r, 2) == 0 { 0 } else { 0x66 };
+            emit_rr(code, pfx, false, op, dst, src, false);
+        }
+        return;
+    }
+    if cat == 6 {
+        // Packed integer ALU: padd b/w/d/q, psub b/w/d/q, pmullw, pand, por, pxor
+        let ops: i64[12] = [0x0ffc, 0x0ffd, 0x0ffe, 0x0fd4, 0x0ff8, 0x0ff9, 0x0ffa, 0x0ffb, 0x0fd5, 0x0fdb, 0x0feb, 0x0fef];
+        emit_rr(code, 0x66, false, ops[next_n(r, 12)], dst, src, false);
+        return;
+    }
+    if cat == 7 {
+        // Packed integer shifts: psll/psrl/psra imm8 and xmm-count
+        if next_n(r, 2) == 0 {
+            let opc = 0x0f71 + next_n(r, 3);
+            let digs: i64[3] = [2, 4, 6];
+            var dig = digs[next_n(r, 3)];
+            if opc == 0x0f73 && dig == 4 {
+                dig = 2; // psraq does not exist in SSE2
+            }
+            emit_rr(code, 0x66, false, opc, dig, dst, false);
+            let cnts: i64[9] = [0, 1, 3, 7, 15, 16, 31, 63, 64];
+            put8(code, cnts[next_n(r, 9)]);
+        } else {
+            let ops: i64[8] = [0x0fd1, 0x0fd2, 0x0fd3, 0x0fe1, 0x0fe2, 0x0ff1, 0x0ff2, 0x0ff3];
+            // Clamp shift count xmm2 via movq xmm2, rcx after masking rcx to 0..70
+            emit_rr(code, 0x66, false, ops[next_n(r, 8)], dst, src, false);
+        }
+        return;
+    }
+    // cat == 8: punpckl/h, pshufd, pshuflw, packuswb, packssdw
+    let kind = next_n(r, 4);
+    if kind == 0 {
+        let ops: i64[8] = [0x0f60, 0x0f61, 0x0f62, 0x0f6c, 0x0f68, 0x0f69, 0x0f6a, 0x0f6d];
+        emit_rr(code, 0x66, false, ops[next_n(r, 8)], dst, src, false);
+    } else if kind == 1 {
+        emit_rr(code, 0x66, false, 0x0f70, dst, src, false);
+        put8(code, next_n(r, 256));
+    } else if kind == 2 {
+        emit_rr(code, 0xf2, false, 0x0f70, dst, src, false);
+        put8(code, next_n(r, 256));
+    } else {
+        let op = if next_n(r, 2) == 0 { 0x0f67 } else { 0x0f6b };
+        emit_rr(code, 0x66, false, op, dst, src, false);
+    }
+} by {
+    runtime_check();
+}
+
+// Emits a complete self-contained SSE2 test program:
+//   movdqu xmm0, [rbp+0]
+//   movdqu xmm1, [rbp+16]
+//   <1..nops SSE2/SSE4.1/packed-int ops>
+//   movdqu [rbp+32], xmm0
+//   movdqu [rbp+48], xmm1
+fn emit_sse_case(code: u8[>..]&, r: Rng&, cat: i64, nops: i64) {
+    emit_load_xmm(code, 0, 0);
+    emit_load_xmm(code, 1, 16);
+    for _ in 0..nops {
+        let c = if cat < 0 { next_n(r, 9) } else { cat };
+        emit_sse_op(code, r, c);
+    }
+    emit_store_xmm(code, 0, 32);
+    emit_store_xmm(code, 1, 48);
+} by {
+    runtime_check();
+}
