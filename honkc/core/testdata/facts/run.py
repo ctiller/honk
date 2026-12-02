@@ -6,6 +6,9 @@
 2. A check bce closes is a `closed bce proven` fact, kept at -O0 and used
    from -O1; one resting on `sorry` is kept at -O1 and used at -O2.
 3. A mark with no fact stops the build (`--facts-break`).
+4. An assumed contract that bounds an integer variable is a `range` fact;
+   on the IR path a branch it decides is gone from -O1 when proven, and
+   stays below -O2 when it rests on `sorry`.
 
   honkc/core/testdata/facts/run.py --honkc <honkc> [--stdlib <dir>]
 """
@@ -20,10 +23,13 @@ MARK = re.compile(r"nodes\(\)\[[^\]]*\]\.(nobc|nonneg)\s*=[^=]")
 
 
 def facts(a, src, level, extra=()):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HONK")}
     with tempfile.TemporaryDirectory() as d:
         p = subprocess.run([a.honkc, "build", level, "--facts", *extra, "--stdlib", a.stdlib, str(src), "-o",
-                            str(Path(d) / "x")], capture_output=True, text=True,
-                           env={k: v for k, v in os.environ.items() if not k.startswith("HONK")})
+                            str(Path(d) / "x")], capture_output=True, text=True, env=env)
+        if "--opt-dump" in extra and p.returncode == 0:
+            p.stderr += "\nOUT " + subprocess.run([str(Path(d) / "x")], capture_output=True, text=True,
+                                                 env=env).stdout.strip()
     name = Path(src).name
     return p.returncode, [l.split()[1:5] + [l.rsplit("/", 1)[-1]] for l in p.stderr.splitlines()
                           if l.startswith("FACT ") and l.rsplit("/", 1)[-1].startswith(name + ":")], p.stderr
@@ -53,6 +59,23 @@ def main():
     rc, got, err = facts(a, HERE / "loop.honk", "-O1", ["--facts-break"])
     if rc == 0 or "fact table: a closed mark with no fact" not in err:
         bad.append(f"--facts-break: the build went on (exit {rc})")
+    # 4: the function's compares after be/opt, and what the program prints.
+    def compares(err, fn):
+        body = re.search(r"^function %s\d+_" + fn + r"\(.*?^}", err, re.S | re.M)
+        return len(re.findall(r"\bicmp\b", body.group(0))) if body else -1
+    for probe, fn, level, tier_used, ncmp, out in [
+            ("range.honk", "clamp_idx", "-O0", "proven kept", 2, "1"),
+            ("range.honk", "clamp_idx", "-O1", "proven used", 0, "1"),
+            ("range_sorry.honk", "pick", "-O1", "sorry kept", 1, "-7"),
+            ("range_sorry.honk", "pick", "-O2", "sorry used", 0, None)]:
+        rc, got, err = facts(a, HERE / probe, level, ["--backend", "x64", "--opt-dump"])
+        line = [l for l in got if l[0] == "range" and l[1] == "assume"]
+        if rc != 0 or not line or " ".join(line[0][2:4]) != tier_used:
+            bad.append(f"{probe} {level}: no `range assume {tier_used}` (exit {rc}; got {got[:4]})")
+        elif compares(err, fn) != ncmp:
+            bad.append(f"{probe} {level}: {compares(err, fn)} compares left in {fn}, expected {ncmp}")
+        elif out is not None and not err.endswith("\nOUT " + out):
+            bad.append(f"{probe} {level}: prints {err.rsplit('OUT ', 1)[-1]!r}, expected {out!r}")
     for b in bad:
         print("FAIL", b)
     print(f"facts: {len(bad)} failure(s)")
