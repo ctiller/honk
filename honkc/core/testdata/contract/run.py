@@ -8,6 +8,8 @@ Each case marks a line with what must be so of the checks on it:
   // unsigned  an `unsigned` fact derived by bce (a signed `/`, `%`, `>>`)
   // signed    no such fact
 read from `honkc build --facts --checks`. The case then runs and must exit 0.
+A case under reject/ begins `// reject: <text>`: `honkc check` must refuse it
+with <text> among its errors.
 
   honkc/core/testdata/contract/run.py --honkc <honkc> [--stdlib <dir>] [case.honk ...]
 """
@@ -60,6 +62,13 @@ def main():
         for e in errs:
             print(f"FAIL {case.name}: {e}")
         bad += len(errs)
+    for case in [] if a.cases else sorted((HERE / "reject").glob("*.honk")):
+        n += 1
+        want = case.read_text().split("\n")[0].removeprefix("// reject: ")
+        p = subprocess.run([a.honkc, "check", "--stdlib", a.stdlib, str(case)], capture_output=True, text=True, env=env)
+        if p.returncode == 0 or want not in p.stderr:
+            print(f"FAIL reject/{case.name}: exit {p.returncode}, want `{want}`: {p.stderr[-300:]}")
+            bad += 1
     print(f"contract: {n} marked lines, {bad} failure(s)")
     return 1 if bad else 0
 

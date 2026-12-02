@@ -93,6 +93,8 @@ array's length; plus derived terms). Integers are machine ints other than
 | S14 P | assumed contract: `requires`, `invariant` (hoisted to the head for `while` only), `assert`; i64 names, `.len`, literals, `+`, `-` | the condition |
 | S15 P | `ensures` after a direct call: `result`, parameters, `.len`, constants; `<`, `<=`, `==` conjunctions | the condition on the result |
 | S16 P | whole program: every call site of an unexported function; a global, or an `excl i64&`, kept `>= 0` | the weakest bound all sites prove |
+| S17 P | assumed `requires` or loop `invariant` naming `p.f`: p a parameter that is or refers to a struct, f an i64 field | the condition, where bce follows the field (an `excl` parameter's) |
+| S18 P | `ensures` after a direct call naming `p.f`: p an `excl` parameter not `var`, the argument a parameter of the caller whose fields bce follows | the condition on the argument's field once the call returns |
 
 **What is judged** (`closed` unless noted; J6 is the `unsigned` fact).
 
@@ -122,10 +124,32 @@ so a callee is judged with its caller's facts; S16 reads every call site.
 linear-arithmetic engine (Fourier-Motzkin with case splits, fuel 256) over
 symbolic execution; hypotheses are the function's `requires`, parameter
 ranges (not for i64 or u64), branch conditions, earlier asserts, executed
-checks, `len >= 0`, loop invariants over one arbitrary iteration. It also
-closes some casts, `+`, `-`, negations and indexes (rule `prover`), only in
-files with ghost code. It and bce share nothing but the assumed contracts
-(S14) and `ensures` (S15, bce only).
+checks, `len >= 0`, loop invariants over one arbitrary iteration, and a
+callee's `ensures` where it reads only literals and fields `p.f` of
+reference parameters whose arguments are variables (S18's shape; not
+`result`, though proofs §4.2 puts that in the floor; not on `sorry` or
+`fuzz`). It also closes some casts, `+`, `-`, negations and indexes (rule
+`prover`), only in files with ghost code. It and bce share the assumed
+contracts (S14, S17) and `ensures` (S15 bce only; S18 both).
+
+**What a cursor needs.** A parser that keeps its position in a struct
+behind an `excl` parameter (bench `calc`) had every `text[c.pos]` open:
+nothing said `c.pos >= 0` after a call. S17 and S18 let the author say it
+(`requires` and `ensures c.pos >= 0` on each function, an `invariant` in
+each loop). What still stands in the way, each seen on `calc` or a probe:
+
+* The prover forgets every field a reference could reach when a call is
+  passed a value holding a reference (`pool.push(Expr.Bin { l: lhs, .. })`),
+  so an invariant about `c.pos` fails at that loop's back edge. It has no
+  reach by type, and does not use that `excl` parameters are disjoint
+  (a write of `b.pos` forgets `a.pos`).
+* An `invariant` or call discharged by `runtime_check()` is checked, but
+  the prover does not then assume it.
+* bce keeps a local stepped in a loop `>= 0` (S13) but not a field; the
+  loop needs the `invariant` written.
+* A struct's type `invariant` is assumed by the prover and enforced
+  nowhere (`docs/findings/type-invariant-unenforced.md`); bce does not
+  read it.
 
 ## 4. Steps
 
@@ -161,8 +185,9 @@ c. The fact limit and the term cache make it depend on program size and
 d. S13 is inferred, not stated by the author. Contract, or must the author
    write the invariant?
 e. bce and the prover each know things the other does not (the prover has
-   no `ensures` at calls; bce has no general linear arithmetic). One
-   engine, or two producers into this table?
+   no `ensures` about `result`; bce has no general linear arithmetic). One
+   engine, or two producers into this table? A `requires` bce could close
+   is today an error if the prover cannot.
 f. Does a `prover` closing with no written `by` ever count?
 g. `extra` facts under `runtime_check()`: may they remove the check the
    author asked to keep, at any level?
@@ -181,6 +206,10 @@ h. Where does a fact's tier come from once derivations are exact? Today one
   best of three runs each on an idle machine.
 * An `assert` assumed instead of checked (bench `lru`, §2): 17.4% more
   instructions with no fact lowered, 7.4% fewer with it.
+* bench `calc` with `c.pos >= 0` stated (four functions' `requires` and
+  `ensures`, two loop invariants, two calls checked where the prover
+  cannot follow): its 13 parser index checks close, 4.1% fewer
+  instructions. The port's ceiling is 17 to 18%.
 
 So a closed check's own instructions are the small part. What a proof is
 worth to the backend is what it lets be/opt conclude, and a proof that
