@@ -11,6 +11,20 @@
 // only instructions gone, nothing else changed, and each is followed in
 // its old block by a store covering it with only such instructions
 // between.
+//
+// Repeated stores. A store S of 8 bytes is also removed when its bytes
+// already hold its value: an earlier store that stays wrote the same
+// value at the same address value and offset, or the value is what an
+// earlier 8-byte load read there, and between that and S come only
+// instructions that write no memory (quiet_op), stores that are the same
+// as S again, and stores into slots whose addresses do not escape
+// (hoist.honk's escaping: nothing else reaches such a slot, and S is not
+// one of these). Earlier: in S's block, or back through blocks reached
+// by one edge each, from a block that ends in a jump or a brif (a check's
+// branch to its failure splits a block; what was known holds past it),
+// no more than DSE_FAR instructions back. (A data-stack top's publication
+// before each load that may read it, tops_args.honk, is one store where
+// the top has not moved.) dse_check derives these again too.
 namespace beopt;
 import demand.be_ir;
 import demand.be_opt;
@@ -63,12 +77,215 @@ fn dse_step(f: i64, cfg: Config, esc: const bool[:], a: SfAddr, av: i64, ao: i64
     runtime_check();
 }
 
+// Whether x is a store dse repeats: 8 bytes, a value and an address.
+fn dse_word(x: ir::Inst) -> bool {
+    return x.op == ir::Op.Store && x.args.n == 2 && x.results.n == 0 && x.size == 8;
+} by {
+    runtime_check();
+}
+
+// The slot store x (at address value a) writes when that slot's address
+// does not escape (esc, by slot less sbase), else -1.
+fn dse_private(x: ir::Inst, a: i64, esc: const bool[:], sbase: i64) -> i64 / { ir::Ir } {
+    if x.op != ir::Op.Store || x.args.n != 2 {
+        return -1;
+    }
+    let sl, off = slot_off(a);
+    if sl < sbase || sl - sbase >= esc.len || esc[sl - sbase] {
+        return -1;
+    }
+    return sl;
+} by {
+    runtime_check();
+}
+
+let DSE_FAR: i64 = 4096;
+let DSE_LOADS: i64 = 4;   // the latest loads remembered
+let DSE_STATE: i64 = 6 + 4 * 4;   // a block's end: see dse_repeats
+
+// Marks dead each repeated store of insts (a block's, in order) not dead
+// yet (see above). st[at..at + DSE_STATE] is what is known coming in, and
+// going out: whether the word at address value ka, offset kimm holds kv,
+// since the instruction numbered kpos; the number of the latest
+// instruction; a count of loads; and the latest loads' value, address,
+// offset and number. What a word is known to hold comes from the latest
+// store alone: a load counts only back to the store before, and a store
+// of anything else, whatever becomes of it, ends what was known.
+fn dse_repeats(insts: const i64[:], dead: bool[>..<]&, st: i64[>..<]&, at: i64, esc: const bool[:], sbase: i64) / { ir::Ir } {
+    var known = st[at] != 0;
+    var kv = st[at + 1];
+    var ka = st[at + 2];
+    var kimm = st[at + 3];
+    var kpos = st[at + 4];
+    var pos = st[at + 5];
+    let ring = at + 6;
+    for p in 0..insts.len {
+        let i = insts[p];
+        let x = ir::Ir::insts()[i];
+        pos += 1;
+        if x.op != ir::Op.Store {
+            if p == insts.len - 1 && (x.op == ir::Op.Jump || x.op == ir::Op.Brif) {
+                continue;
+            }
+            if !quiet_op(x.op) {
+                known = false;
+                for r in 0..DSE_LOADS {
+                    st[ring + 4 * r] = -1;
+                }
+            } else if x.op == ir::Op.Load && x.args.n == 1 && x.results.n == 1 && x.size == 8 && x.ty == be::Ty.I64 {
+                // The oldest goes.
+                var old = 0;
+                for r in 1..DSE_LOADS {
+                    if st[ring + 4 * r] < 0 || (st[ring + 4 * old] >= 0 && st[ring + 4 * r + 3] < st[ring + 4 * old + 3]) {
+                        old = r;
+                    }
+                }
+                st[ring + 4 * old] = ir::res(i, 0);
+                st[ring + 4 * old + 1] = ir::arg(i, 0);
+                st[ring + 4 * old + 2] = x.imm;
+                st[ring + 4 * old + 3] = pos;
+            }
+            continue;
+        }
+        if x.args.n == 2 && dse_private(x, ir::arg(i, 1), esc, sbase) >= 0 {
+            // Its slot's own business: nothing known here is there.
+            continue;
+        }
+        var again = false;
+        if dse_word(x) {
+            let v = ir::arg(i, 0);
+            let a = ir::arg(i, 1);
+            again = known && kv == v && ka == a && kimm == x.imm && pos - kpos <= DSE_FAR;
+            if !again {
+                var read = -1;
+                for r in 0..DSE_LOADS {
+                    let q = ring + 4 * r;
+                    if st[q] == v && st[q + 1] == a && st[q + 2] == x.imm && pos - st[q + 3] <= DSE_FAR {
+                        read = st[q + 3];
+                    }
+                }
+                again = read >= 0;
+                known = again || !dead[p];
+                kv = v;
+                ka = a;
+                kimm = x.imm;
+                kpos = if again {
+                    read
+                } else {
+                    pos
+                };
+            }
+        } else {
+            known = false;
+        }
+        if again {
+            dead[p] = true;
+        }
+        for r in 0..DSE_LOADS {
+            st[ring + 4 * r] = -1;
+        }
+    }
+    st[at] = if known {
+        1
+    } else {
+        0
+    };
+    st[at + 1] = kv;
+    st[at + 2] = ka;
+    st[at + 3] = kimm;
+    st[at + 4] = kpos;
+    st[at + 5] = pos;
+} by {
+    runtime_check();
+}
+
+// The validator's side: whether the store at k of snapshot s (block
+// position p), gone now, repeats what its bytes held, by the snapshot
+// alone, which instructions stay (keys, vals: placed_now) and the edges
+// (npred, pred: block_preds).
+fn dse_repeat_ok(f: i64, s: Snap&, p: i64, k: i64, keys: const i64[:], vals: const i64[:], npred: const i64[:], pred: const i64[:], esc: const bool[:]) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let x = s.recs[k];
+    if !dse_word(x) {
+        return false;
+    }
+    let v = s.ops[s.ostart[k]];
+    let a = s.ops[s.ostart[k] + 1];
+    let own = dse_private(x, fr.vbase + a, esc, fr.sbase);
+    var bp = p;
+    var t = k;
+    var far = 0;
+    var hops = 0;
+    loop {
+        while t > s.bstart[bp] {
+            t -= 1;
+            far += 1;
+            if far > DSE_FAR {
+                return false;
+            }
+            let y = s.recs[t];
+            if y.op == ir::Op.Store {
+                if !dse_word(y) || s.ops[s.ostart[t]] != v || s.ops[s.ostart[t] + 1] != a || y.imm != x.imm {
+                    let other = if y.args.n == 2 {
+                        dse_private(y, fr.vbase + s.ops[s.ostart[t] + 1], esc, fr.sbase)
+                    } else {
+                        -1
+                    };
+                    if other >= 0 && other != own {
+                        continue;
+                    }
+                    return false;
+                }
+                if hm_get(keys, vals, s.insts[t]) >= 0 {
+                    return true;
+                }
+                continue;
+            }
+            if bp != p && t == s.bstart[bp + 1] - 1 {
+                if y.op != ir::Op.Jump && y.op != ir::Op.Brif {
+                    return false;
+                }
+                continue;
+            }
+            if !quiet_op(y.op) {
+                return false;
+            }
+            if y.op == ir::Op.Load && y.args.n == 1 && y.results.n == 1 && y.size == 8 && y.ty == be::Ty.I64 && y.imm == x.imm
+                && s.ops[s.ostart[t]] == a && s.res[s.rstart[t]] == v && hm_get(keys, vals, s.insts[t]) >= 0 {
+                return true;
+            }
+        }
+        // Back over the one edge into this block.
+        let b = s.blocks[bp] - fr.bbase;
+        hops += 1;
+        if npred[b] != 1 || hops > s.blocks.len {
+            return false;
+        }
+        bp = s.pos[pred[b] - fr.bbase];
+        if bp < 0 || s.bstart[bp + 1] == s.bstart[bp] {
+            return false;
+        }
+        t = s.bstart[bp + 1];
+    }
+} by {
+    runtime_check();
+}
+
 fn dse_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
     let fr = ir::Ir::funcs()[f];
     var esc: bool[>..<] = [];
     var have_esc = false;
     var insts: i64[>..<] = [];
     var dead: bool[>..<] = [];
+    // What dse_repeats knows at each block's end (by local number, once
+    // done), for the blocks one edge reaches.
+    var npred: i64[>..<] = [];
+    var pred: i64[>..<] = [];
+    block_preds(f, npred, pred);
+    var ends: i64[>..<] = [];
+    ends.resize(fr.nblocks * DSE_STATE, 0);
+    var done: bool[>..<] = [];
+    done.resize(fr.nblocks, false);
     for k in 0..fr.layout.n {
         let b = ir::at(fr.layout, k);
         insts.clear();
@@ -81,16 +298,16 @@ fn dse_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
             }
             i = ir::Ir::insts()[i].next;
         }
-        if stores < 2 {
-            continue;
-        }
-        if !have_esc {
+        if stores >= 1 && !have_esc {
             escaping(f, esc);
             have_esc = true;
         }
         dead.clear();
         dead.resize(insts.len, false);
         for p in 0..insts.len {
+            if stores < 2 {
+                break;
+            }
             let s = ir::Ir::insts()[insts[p]];
             if s.op != ir::Op.Store || s.args.n != 2 || s.results.n != 0 {
                 continue;
@@ -118,6 +335,25 @@ fn dse_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
                 }
             }
         }
+        let at = (b - fr.bbase) * DSE_STATE;
+        var from = -1;
+        if npred[b - fr.bbase] == 1 && done[pred[b - fr.bbase] - fr.bbase] {
+            let last = ir::Ir::blocks()[pred[b - fr.bbase]].last;
+            if last >= 0 && (ir::Ir::insts()[last].op == ir::Op.Jump || ir::Ir::insts()[last].op == ir::Op.Brif) {
+                from = (pred[b - fr.bbase] - fr.bbase) * DSE_STATE;
+            }
+        }
+        for j in 0..DSE_STATE {
+            ends[at + j] = if from >= 0 {
+                ends[from + j]
+            } else if j >= 6 && (j - 6) % 4 == 0 {
+                -1
+            } else {
+                0
+            };
+        }
+        dse_repeats(insts[..], dead, ends, at, esc[..], fr.sbase);
+        done[b - fr.bbase] = true;
         // (A test of the validator, Config.break_pass, removes the first
         // store of a block holding a dead one, dead or not.)
         if cfg.break_pass == PASS_DSE {
@@ -159,6 +395,9 @@ fn dse_check(f: i64, cfg: Config, s: Snap&) -> i64 / { ir::Ir } {
     placed_now(f, keys, vals);
     var esc: bool[>..<] = [];
     escaping(f, esc);
+    var npred: i64[>..<] = [];
+    var pred: i64[>..<] = [];
+    block_preds(f, npred, pred);
     var bad = 0;
     var now: i64[>..] = [];
     for p in 0..s.blocks.len {
@@ -222,7 +461,7 @@ fn dse_check(f: i64, cfg: Config, s: Snap&) -> i64 / { ir::Ir } {
                     break;
                 }
             }
-            if !found {
+            if !found && !dse_repeat_ok(f, s, p, k, keys[..], vals[..], npred[..], pred[..], esc[..]) {
                 bad += 1;
             }
         }
