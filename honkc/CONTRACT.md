@@ -208,7 +208,7 @@ h. Where does a fact's tier come from once derivations are exact? Today it
    every function's tier; calls a `proof`'s own body makes still lower
    their callees' (2% of honkc's facts).
 
-## 6. Measurements (x64, 2026-12-02)
+## 6. Measurements (x64, 2026-12-02 and -03)
 
 * Every check treated as proven: 0 to 18% fewer instructions executed over
   the bench ports (`calc`, `graph_csr` 17 to 18%; `graph` 13%; `records_var`,
@@ -240,12 +240,26 @@ h. Where does a fact's tier come from once derivations are exact? Today it
   fact on `(a * a) / KEYS`, and be/opt took the fact in place of the range
   the operands give (`shape.honk`, and `fold.honk` likewise for a Range
   fact), so a later `key as i32` stayed. Each takes the narrower now.
-* honkc built by its own x64 backend checks honkc in about 175 s, built
-  through C in about 109 s: on the compiler itself the native backend is
-  60% slower, though it is 1.3 times faster over the bench ports. With
-  every remaining check treated as proven the x64 build is 20% smaller
-  and about 3% faster (168.8 to 174.8 s against 174.2 to 182.9 s), so
-  checks are not where it loses. Not profiled.
+* honkc built by its own x64 backend (`-O2 --trust=unverified`) was the
+  slower compiler: checking honkc took it about 175 s against 109 s
+  built through C, and `build --backend x64 honkc/main.honk` 789 s
+  against 586 s (2026-12-02). Profiled since, none of it was checks:
+  a quadratic scan in x64's ipra (both builds); every slot cleared in
+  every prologue (a 30 KB frame a call in tc); a data stack's top
+  published before each load; packed records copied a word at a time,
+  so that a field read after the copy straddled two stores; match arms
+  of many variants as a compare each; fields read ahead of the test that
+  wants them. With those gone (2026-12-03) the same build takes the
+  x64-built compiler 282 to 283 s and the C-built one 362 to 372 s
+  (three pairs, at 363000f3). Of that margin most is one thing that is
+  no backend improvement: with `--trust=verified` hard the build is
+  mostly be/ra's checker sweeping every location, and its sweeps now run
+  over views, which x64 vectorizes and gcc (as cg emits them) does not.
+  Before `--trust=verified` was hard, with be/opt in the build, the two
+  were within noise of each other (313 to 321 s against 319 to 329 s).
+  What x64 still lacks, and the checker's change works around: it knows
+  nothing of which stores can reach an array's header, so a loop that
+  stores through an array reads the header again on each trip.
 * The C emitter emits nothing for an assumed contract. bench `lru` with
   its asserts assumed runs as many instructions through C as checked
   (through x64, 7.3% fewer), and giving gcc each assumed condition as
