@@ -1,0 +1,304 @@
+// Slots cleared where they are first needed (Validated, under dead_slots).
+// A slot not marked init begins as zero bytes, and x64's prologue clears
+// it; a function of many arms, each with its own temporaries (a match
+// over node kinds whose arms call with records to fill), clears every
+// arm's slots on every call, though one arm runs. Slot.late names a
+// block the slot may be cleared at the start of instead: one that
+// dominates every block that could touch the slot's bytes, and that runs
+// at most once a call (it is on no cycle), so the bytes are zero before
+// anything reaches them and are not cleared again after.
+//
+// What could touch a slot: an instruction that is not pure (a load, a
+// store, a call, a terminator: slot_carries) with an operand made from
+// the slot's address. Made from: its stack_addr's result, a pure
+// instruction's result with such an operand, a block parameter passed
+// one. A value made from two slots' addresses counts for neither, and
+// its block as touching both (what uses it is dominated by that block);
+// an address that leaves through memory or a call left at such an
+// instruction, which the block dominates in turn.
+//
+// slot_late_func finds the block by nearest common dominators and
+// reverse postorder (a block between a retreating edge's ends may be on
+// a cycle); slot_late_check takes each claim apart again: dominance by
+// walking up from each touching block, and no cycle by a search from the
+// block's successors.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.ir.ir;
+import be.ir.verify;
+import .util;
+
+let SL_NONE: i64 = -1;
+let SL_MANY: i64 = -2;
+let SL_MAX_BLOCKS: i64 = 20000;   // larger functions keep the prologue's clears
+
+// Whether an instruction of op only makes values of its operands: an
+// operand's address goes no further than its results.
+fn slot_carries(op: ir::Op) -> bool {
+    return pure_op(op) && op != ir::Op.Load;
+} by {
+    runtime_check();
+}
+
+// Joins slot s into value v's (local) in of: whether it changed. many
+// gets set when v is now of two slots.
+fn sl_join(of: i64[>..<]&, v: i64, s: i64) -> bool {
+    if s < 0 || of[v] == s || of[v] == SL_MANY {
+        return false;
+    }
+    of[v] = if of[v] == SL_NONE {
+        s
+    } else {
+        SL_MANY
+    };
+    return true;
+} by {
+    runtime_check();
+}
+
+// The blocks (local) that could touch each of f's slots (local), as
+// pairs appended to out (a pair may repeat), over the reachable blocks
+// order.
+fn slot_touches(f: i64, order: const i64[:], out: i64[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var of: i64[>..<] = [];
+    of.resize(fr.nvals, SL_NONE);
+    var uses: i64[>..<] = [];
+    var changed = true;
+    while changed {
+        changed = false;
+        uses.clear();
+        for g in order {
+            let b = g - fr.bbase;
+            var i = ir::Ir::blocks()[g].first;
+            while i >= 0 {
+                let x = ir::Ir::insts()[i];
+                if x.op == ir::Op.StackAddr && x.results.n == 1 && x.ref >= fr.sbase && x.ref < fr.sbase + fr.nslots {
+                    if sl_join(of, ir::at(x.results, 0) - fr.vbase, x.ref - fr.sbase) {
+                        changed = true;
+                    }
+                } else if slot_carries(x.op) && x.results.n > 0 {
+                    for r in 0..x.results.n {
+                        let v = ir::at(x.results, r) - fr.vbase;
+                        for j in 0..x.args.n {
+                            if sl_join(of, v, of[ir::at(x.args, j) - fr.vbase]) {
+                                changed = true;
+                            }
+                        }
+                        if of[v] == SL_MANY {
+                            for j in 0..x.args.n {
+                                let s = of[ir::at(x.args, j) - fr.vbase];
+                                if s >= 0 {
+                                    uses.push(b);
+                                    uses.push(s);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for j in 0..x.args.n {
+                        let s = of[ir::at(x.args, j) - fr.vbase];
+                        if s >= 0 {
+                            uses.push(b);
+                            uses.push(s);
+                        }
+                    }
+                }
+                for c in x.calls.first..x.calls.first + x.calls.n {
+                    let bc = ir::Ir::calls()[c];
+                    let pr = ir::Ir::blocks()[bc.dest].params;
+                    for j in 0..bc.args.n {
+                        let s = of[ir::at(bc.args, j) - fr.vbase];
+                        if s < 0 {
+                            continue;
+                        }
+                        if j >= pr.n {
+                            uses.push(b);
+                            uses.push(s);
+                            continue;
+                        }
+                        let p = ir::at(pr, j) - fr.vbase;
+                        if sl_join(of, p, s) {
+                            changed = true;
+                        }
+                        if of[p] == SL_MANY {
+                            uses.push(bc.dest - fr.bbase);
+                            uses.push(s);
+                        }
+                    }
+                }
+                i = x.next;
+            }
+        }
+    }
+    for u in uses {
+        out.push(u);
+    }
+} by {
+    runtime_check();
+}
+
+// Sets each of f's slots' late block (see above), -1 where the prologue
+// is to clear it.
+fn slot_late_func(f: i64) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var any = false;
+    for s in 0..fr.nslots {
+        ir::Ir::slots()[fr.sbase + s].late = -1;
+        let sl = ir::Ir::slots()[fr.sbase + s];
+        any = any || (sl.size > 0 && !sl.init);
+    }
+    if !any || fr.layout.n < 2 || fr.nblocks > SL_MAX_BLOCKS {
+        return;
+    }
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    var uses: i64[>..<] = [];
+    slot_touches(f, order, uses);
+    // Per position in order: how many retreating edges it lies between
+    // the ends of (a running sum of starts and ends).
+    var cyc: i64[>..<] = [];
+    cyc.resize(order.len + 1, 0);
+    var succ: i64[>..<] = [];
+    for g in order {
+        succ.clear();
+        ir::successors(ir::Ir::blocks()[g].last, succ);
+        let from = rpo[g - fr.bbase];
+        for t in succ {
+            let to = rpo[t - fr.bbase];
+            if to >= 0 && to <= from {
+                cyc[to] += 1;
+                cyc[from + 1] -= 1;
+            }
+        }
+    }
+    for k in 0..order.len {
+        cyc[k + 1] += cyc[k];
+    }
+    var at: i64[>..<] = [];   // per slot: the block so far, -1 none yet
+    at.resize(fr.nslots, -1);
+    for k in 0..uses.len / 2 {
+        var a = uses[2 * k];
+        let s = uses[2 * k + 1];
+        if rpo[a] < 0 {
+            continue;
+        }
+        var b = at[s];
+        if b < 0 {
+            at[s] = a;
+            continue;
+        }
+        while a != b {
+            while rpo[a] > rpo[b] {
+                a = idom[a];
+            }
+            while rpo[b] > rpo[a] {
+                b = idom[b];
+            }
+        }
+        at[s] = a;
+    }
+    for s in 0..fr.nslots {
+        let sl = ir::Ir::slots()[fr.sbase + s];
+        var d = at[s];
+        if d < 0 || sl.size <= 0 || sl.init {
+            continue;
+        }
+        while rpo[d] > 0 && cyc[rpo[d]] > 0 {
+            d = idom[d];
+        }
+        if rpo[d] > 0 {
+            ir::Ir::slots()[fr.sbase + s].late = d + fr.bbase;
+        }
+    }
+} by {
+    runtime_check();
+}
+
+// How many of f's late claims fail: the block is a reachable one other
+// than the entry, on no cycle, and it dominates each block that could
+// touch the slot.
+fn slot_late_check(f: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var claims = 0;
+    for s in 0..fr.nslots {
+        if ir::Ir::slots()[fr.sbase + s].late >= 0 {
+            claims += 1;
+        }
+    }
+    if claims == 0 {
+        return 0;
+    }
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    var uses: i64[>..<] = [];
+    slot_touches(f, order, uses);
+    var bad = 0;
+    // Per block claimed (local): 1 once shown on no cycle, 2 on one.
+    var seen: i64[>..<] = [];
+    seen.resize(fr.nblocks, 0);
+    var mark: i64[>..<] = [];
+    mark.resize(fr.nblocks, -1);
+    var work: i64[>..<] = [];
+    var succ: i64[>..<] = [];
+    for s in 0..fr.nslots {
+        let sl = ir::Ir::slots()[fr.sbase + s];
+        if sl.late < 0 {
+            continue;
+        }
+        let d = sl.late - fr.bbase;
+        if d < 0 || d >= fr.nblocks || rpo[d] <= 0 || sl.init {
+            bad += 1;
+            continue;
+        }
+        if seen[d] == 0 {
+            // Whether d's successors reach d.
+            seen[d] = 1;
+            work.clear();
+            work.push(d);
+            while work.len > 0 && seen[d] == 1 {
+                let b = work[work.len - 1];
+                work.pop();
+                succ.clear();
+                ir::successors(ir::Ir::blocks()[b + fr.bbase].last, succ);
+                for t in succ {
+                    let n = t - fr.bbase;
+                    if n == d {
+                        seen[d] = 2;
+                    } else if mark[n] != d {
+                        mark[n] = d;
+                        work.push(n);
+                    }
+                }
+            }
+        }
+        if seen[d] != 1 {
+            bad += 1;
+        }
+    }
+    for k in 0..uses.len / 2 {
+        var a = uses[2 * k];
+        let late = ir::Ir::slots()[fr.sbase + uses[2 * k + 1]].late;
+        if late < 0 || rpo[a] < 0 {
+            continue;
+        }
+        let d = late - fr.bbase;
+        if d < 0 || d >= fr.nblocks || rpo[d] <= 0 {
+            continue;
+        }
+        while rpo[a] > rpo[d] {
+            a = idom[a];
+        }
+        if a != d {
+            bad += 1;
+        }
+    }
+    return bad;
+} by {
+    runtime_check();
+}
