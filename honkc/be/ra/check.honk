@@ -20,7 +20,6 @@ root struct Chk {
     cur: i64[>..] = [],
     edge: i64[>..] = [],   // the state after a block's branch
     fresh: bool[>..] = [],   // per location: written by a rename in the group at hand
-    efresh: bool[>..] = [],
     // o.edits at point p: pbeg[p]..pbeg[p + 1]; edge e's: gbeg[e]..gbeg[e + 1].
     pbeg: i64[>..] = [],
     gbeg: i64[>..] = [],
@@ -31,6 +30,24 @@ root struct Chk {
     param_index: i64[>..] = [],
     rt_owner: i64[>..] = [],   // per spill slot in a returns_twice function: live vreg across a returns_twice call, or -1
     errors: i64 = 0,
+    // What keeps the checker from sweeping every location at every
+    // instruction (check_cells.honk): the blocks whose entry state changed
+    // since they last ran; the locations fresh may be set at (fresh_n of
+    // them), and those saved for a block's edges; and per vreg, the
+    // locations that may hold it since the state was last loaded.
+    dirty: bool[>..] = [],
+    fresh_at: i64[>..] = [],
+    fresh_n: i64 = 0,
+    efresh_at: i64[>..] = [],
+    efresh_n: i64 = 0,
+    indexed: bool = false,
+    epoch: i64 = 0,
+    hold_epoch: i64[>..] = [],   // per vreg: the epoch hold_head is of
+    hold_head: i64[>..] = [],
+    hold_loc: i64[>..] = [],   // nodes: a location, the vreg's next node
+    hold_next: i64[>..] = [],
+    hold_n: i64 = 0,
+    touched: bool = false,   // cur or fresh changed since this was cleared
 }
 
 fn chk_fail(c: Chk&, err: u8[>..]&, msg: const u8[:]) {
@@ -175,7 +192,9 @@ fn check(f: const Func&, t: const Target&, o: const Out&, err: u8[>..]&) {
     c.cur.resize(c.nloc, UNK);
     c.edge.resize(c.nloc, UNK);
     c.fresh.resize(c.nloc, false);
-    c.efresh.resize(c.nloc, false);
+    c.dirty.resize(nb, false);
+    c.hold_epoch.resize(f.classes.len, 0);
+    c.hold_head.resize(f.classes.len, -1);
     if f.returns_twice {
         c.rt_owner.resize(o.slots, -1);
     }
@@ -183,12 +202,18 @@ fn check(f: const Func&, t: const Target&, o: const Out&, err: u8[>..]&) {
         return;
     }
     c.seen[0] = true;
+    c.dirty[0] = true;
+    // A block whose entry state is as it was when it last ran would give
+    // its successors what it gave them then: only the others run again.
     var changed = true;
     while changed {
         changed = false;
         for b in 0..nb {
-            if c.seen[b] && flow_block(f, t, o, c, b, false, err) {
-                changed = true;
+            if c.seen[b] && c.dirty[b] {
+                c.dirty[b] = false;
+                if flow_block(f, t, o, c, b, false, err) {
+                    changed = true;
+                }
             }
         }
     }
@@ -313,7 +338,8 @@ fn edit_ends_ok(t: const Target&, c: Chk&, ed: Edit, what: const u8[:], err: u8[
 // made on it or just before its branch.
 fn flow_block(f: const Func&, t: const Target&, o: const Out&, c: Chk&, b: i64, report: bool, err: u8[>..]&) -> bool {
     copy_cells(c.cur[0..c.nloc], c.ins[b * c.nloc..(b + 1) * c.nloc]);
-    clear_flags(c.fresh[0..c.nloc]);
+    c.indexed = false;
+    clear_fresh(c);
     let blk = f.blocks[b];
     for i in blk.first..blk.end {
         group(f, o, c, c.pbeg[2 * i], c.pbeg[2 * i + 1], i, -1, report, err);
@@ -322,19 +348,34 @@ fn flow_block(f: const Func&, t: const Target&, o: const Out&, c: Chk&, b: i64, 
             group(f, o, c, c.pbeg[2 * i + 1], c.pbeg[2 * i + 2], -1, -1, report, err);
         }
     }
-    copy_cells(c.edge[0..c.nloc], c.cur[0..c.nloc]);
-    copy_flags(c.efresh[0..c.nloc], c.fresh[0..c.nloc]);
+    // The state after the branch is kept aside only where a second edge
+    // needs it again, and brought back only where an edge changed it.
+    let several = c.sbeg[b + 1] - c.sbeg[b] > 1;
+    if several {
+        copy_cells(c.edge[0..c.nloc], c.cur[0..c.nloc]);
+    }
+    save_fresh(c);
+    var whole = true;   // cur and fresh are as the branch left them
     var changed = false;
     for k in c.sbeg[b]..c.sbeg[b + 1] {
         let e = c.sedge[k];
-        copy_cells(c.cur[0..c.nloc], c.edge[0..c.nloc]);
-        copy_flags(c.fresh[0..c.nloc], c.efresh[0..c.nloc]);
+        if !whole {
+            copy_cells(c.cur[0..c.nloc], c.edge[0..c.nloc]);
+            c.indexed = false;
+            restore_fresh(c);
+            whole = true;
+        }
+        c.touched = false;
         group(f, o, c, c.gbeg[e], c.gbeg[e + 1], -1, e, report, err);
         let tb = f.blocks[f.edges[e].to];
         for k2 in tb.param_start..tb.param_start + tb.param_count {
             void_stale(c, f.params[k2]);
         }
+        if c.touched {
+            whole = false;
+        }
         if !report && meet(c, f.edges[e].to) {
+            c.dirty[f.edges[e].to] = true;
             changed = true;
         }
     }
@@ -345,16 +386,14 @@ fn flow_block(f: const Func&, t: const Target&, o: const Out&, c: Chk&, b: i64, 
 
 // Locations holding a copy of v made before the fresh ones lose it.
 fn void_stale(c: Chk&, v: i64) {
-    void_stale_cells(c.cur[0..c.nloc], c.fresh[0..c.nloc], v);
-} by {
-    runtime_check();
+    void_stale_held(c, v);
 }
 
 // Edits [lo, hi) of o.edits before instruction `before` (-1: after one),
 // or of o.edge_edits on edge `edge`.
 fn group(f: const Func&, o: const Out&, c: Chk&, lo: i64, hi: i64, before: i64, edge: i64, report: bool, err: u8[>..]&) {
     if edge < 0 {
-        clear_flags(c.fresh[0..c.nloc]);
+        clear_fresh(c);
     }
     for x in lo..hi {
         let ed = if edge >= 0 {
@@ -430,9 +469,9 @@ fn apply(f: const Func&, c: Chk&, ed: Edit, before: i64, edge: i64, report: bool
             chk_fail(c, err, f"edit at point {ed.point} on edge {edge}: v{ed.src} becomes v{ed.vreg} where no edge passes it so");
         }
     }
-    c.cur[b] = apply_dst_val(ok, ed.vreg);
+    set_cur(c, b, apply_dst_val(ok, ed.vreg));
     // A copy of a fresh value is fresh too.
-    c.fresh[b] = apply_dst_fresh(ok, rename, c.fresh[a]);
+    set_fresh(c, b, apply_dst_fresh(ok, rename, c.fresh[a]));
 } by {
     runtime_check();
 }
@@ -558,7 +597,7 @@ fn run_insn(f: const Func&, t: const Target&, o: const Out&, c: Chk&, i: i64, re
         // Early defs, then clobbers, then defs.
         if pass == 1 {
             for k in ins.clob_start..ins.clob_start + ins.clob_count {
-                c.cur[f.clobbers[k]] = UNK;
+                set_cur(c, f.clobbers[k], UNK);
             }
             continue;
         }
@@ -571,8 +610,8 @@ fn run_insn(f: const Func&, t: const Target&, o: const Out&, c: Chk&, i: i64, re
             let l = lidx(c, o.allocs[j]);
             if f.ops[j].kind == kind && l >= 0 {
                 // A definition voids the copies of the vreg's last value.
-                def_void_cells(c.cur[0..c.nloc], f.ops[j].vreg);
-                c.cur[l] = f.ops[j].vreg;
+                def_void_held(c, f.ops[j].vreg);
+                set_cur(c, l, f.ops[j].vreg);
             }
         }
     }
