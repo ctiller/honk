@@ -1,0 +1,743 @@
+// Unbounded per-parameter return reachability (language §9.5).
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .places;
+import .constness;
+import .retfrom;
+import .generic;
+import .names;
+import .cycles;
+import .retparams_blk;
+import .formats;
+import .tuples;
+import .leafroot;
+
+fn push_seen_pair(xs: i64[>..]&, a0: i64, b0: i64) -> bool {
+    for i in 0..xs.len / 2 {
+        if xs[2 * i] == a0 && xs[2 * i + 1] == b0 {
+            return true;
+        }
+    }
+    xs.push(a0);
+    xs.push(b0);
+    return false;
+}
+
+fn mark_all_params_may(g: Prog&, fi: FnInfo) {
+    for i in 0..fi.n {
+        g.pinfo_ret[fi.first + i] = true;
+    }
+}
+
+fn collect_body_nodes(
+    g: Prog&,
+    a: hast::Ast&,
+    src: const u8[:],
+    f: i64,
+    fi: FnInfo,
+    body: i64,
+    vdecls: i64[>..]&,
+    assigns: i64[>..]&,
+    floops: i64[>..]&,
+    funvals: i64[>..]&,
+    ret_exprs: i64[>..]&,
+    calls: i64[>..]&,
+) {
+    var cyc = Cyc {};
+    var stk: i64[>..] = [body];
+    var snest: bool[>..] = [false];
+    var at = 0;
+    while at < stk.len {
+        let e = stk[at];
+        let nested = snest[at];
+        at++;
+        if e < 0 {
+            continue;
+        }
+        if e < g.nres.len && g.nres[e] == R_CONSTFOR {
+            for ci in 0..g.nx[e] {
+                stk.push(g.cfx[g.naux[e] + ci]);
+                snest.push(nested);
+            }
+        }
+        match a.nodes[e].e {
+            DeclStmt ds => {
+                let nfd = fn_decl_of(a, ds.decl);
+                if nfd.body >= 0 {
+                    stk.push(nfd.body);
+                    snest.push(true);
+                }
+                continue;
+            },
+            FunVal fv => {
+                if !nested {
+                    funvals.push(e);
+                }
+                stk.push(fv.body);
+                snest.push(nested);
+                continue;
+            },
+            Become b => {
+                if !nested {
+                    ret_exprs.push(b.call);
+                    stk.push(b.call);
+                    snest.push(false);
+                    continue;
+                }
+            },
+            VarDecl _ => {
+                if !nested {
+                    vdecls.push(e);
+                }
+            },
+            Assign _ => {
+                if !nested {
+                    assigns.push(e);
+                }
+            },
+            For _ => {
+                if !nested {
+                    floops.push(e);
+                }
+            },
+            Call _ => {
+                if !nested {
+                    calls.push(e);
+                }
+            },
+            Return r => {
+                let targets_f = if r.from.tok < 0 {
+                    !nested
+                } else if e < g.nx.len && g.nx[e] >= 0 {
+                    g.nx[e] == f || (fi.tmpl >= 0 && g.nx[e] == fi.tmpl)
+                } else {
+                    fi.name >= 0 && same_name(a, src, r.from.tok, fi.name)
+                };
+                if targets_f {
+                    for j in 0..r.vals.n {
+                        ret_exprs.push(hast::at(a, r.vals, j));
+                    }
+                }
+            },
+            _ => {},
+        }
+        let mark = cyc.kid.len;
+        kids(a, e, cyc);
+        for i in mark..cyc.kid.len {
+            stk.push(cyc.kid[i]);
+            snest.push(nested);
+        }
+        cyc.kid.resize(mark);
+    }
+}
+
+fn inside_funval(a: hast::Ast&, funvals: const i64[:], e: i64) -> bool {
+    for fv_nd in funvals {
+        if a.nodes[fv_nd].pos <= a.nodes[e].pos && a.nodes[e].end <= a.nodes[fv_nd].end {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn vd_init_at(a: hast::Ast&, inits: hast::List, vi: i64) -> i64 {
+    return if vi < inits.n {
+        hast::at(a, inits, vi)
+    } else if inits.n == 1 {
+        hast::at(a, inits, 0)
+    } else {
+        -1
+    };
+}
+
+fn walk_ret_expr_iter(
+    g: Prog&,
+    a: hast::Ast&,
+    src: const u8[:],
+    f: i64,
+    fd: hast::FnDecl,
+    vdecls: const i64[:],
+    assigns: const i64[:],
+    floops: const i64[:],
+    funvals: const i64[:],
+    calls: const i64[:],
+    root_e: i64,
+    must_mode: bool,
+    hits: bool[>..]&,
+    root_slot: i64 = -1,
+) -> bool {
+    let body_checked = fd.body >= 0 && fd.body < g.nty.len && g.nty[fd.body] >= 0;
+    var work: i64[>..] = [root_e];
+    var wsl: i64[>..] = [root_slot];
+    var seen: i64[>..] = [];
+    var any_op = false;
+    var w = 0;
+    while w < work.len {
+        let e = work[w];
+        let sl = wsl[w];
+        w++;
+        if e < 0 || push_seen_pair(seen, e, sl) {
+            continue;
+        }
+        if body_checked && e < g.nty.len && g.nty[e] < 0 && !inside_funval(a, funvals, e) {
+            continue;
+        }
+        match a.nodes[e].e {
+            Ident q => {
+                if q.name.parts != 1 {
+                    continue;
+                }
+                if e < g.ndecl.len && g.ndecl[e] >= 0 {
+                    let dtok = g.ndecl[e];
+                    var matched_param = false;
+                    for i in 0..fd.params.n {
+                        if a.params[hast::at(a, fd.params, i)].name == dtok {
+                            hits[i] = true;
+                            matched_param = true;
+                        }
+                    }
+                    if matched_param {
+                        continue;
+                    }
+                    let wm0 = work.len;
+                    let bpr = push_block_param_args(g, a, f, calls, dtok, work);
+                    while wsl.len < work.len {
+                        wsl.push(-1);
+                    }
+                    if bpr > 0 {
+                        if bpr == 2 {
+                            any_op = true;
+                        }
+                        continue;
+                    }
+                    let _ = wm0;
+                    var matched_local = false;
+                    for nd in vdecls {
+                        match a.nodes[nd].e {
+                            VarDecl vd => {
+                                for vi in 0..vd.names.n {
+                                    if hast::at(a, vd.names, vi) == dtok {
+                                        matched_local = true;
+                                        if vd.ty < 0 {
+                                            let ini = vd_init_at(a, vd.inits, vi);
+                                            if ini >= 0 {
+                                                work.push(ini);
+                                                wsl.push(if vd.names.n > 1 && vd.inits.n == 1 {
+                                                    vi
+                                                } else {
+                                                    -1
+                                                });
+                                            }
+                                            for an in assigns {
+                                                match a.nodes[an].e {
+                                                    Assign ax => {
+                                                        for li in 0..ax.lhs.n {
+                                                            let lh = hast::at(a, ax.lhs, li);
+                                                            if lh < g.ndecl.len && g.ndecl[lh] == dtok {
+                                                                if ax.lhs.n > 1 && ax.rhs.n == 1 {
+                                                                    work.push(hast::at(a, ax.rhs, 0));
+                                                                    wsl.push(li);
+                                                                } else if li < ax.rhs.n {
+                                                                    work.push(hast::at(a, ax.rhs, li));
+                                                                    wsl.push(-1);
+                                                                }
+                                                            }
+                                                        }
+                                                    },
+                                                    _ => {},
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    if matched_local {
+                        continue;
+                    }
+                    var matched_for = false;
+                    for fn_nd in floops {
+                        match a.nodes[fn_nd].e {
+                            For fx => {
+                                if fx.name == dtok {
+                                    matched_for = true;
+                                    work.push(fx.iter);
+                                    wsl.push(-1);
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    if matched_for || (e < g.nres.len && g.nres[e] == R_GLOBAL) {
+                        continue;
+                    }
+                    any_op = true;
+                    continue;
+                }
+                let fvr = resolve_funval_param(g, a, src, funvals, calls, e, q.name.tok, work);
+                while wsl.len < work.len {
+                    wsl.push(-1);
+                }
+                if fvr > 0 {
+                    if fvr == 2 {
+                        any_op = true;
+                    }
+                    continue;
+                }
+                var shadowed = false;
+                for nd in vdecls {
+                    if !in_scope_vd(a, fd.body, nd, a.nodes[e].pos) {
+                        continue;
+                    }
+                    match a.nodes[nd].e {
+                        VarDecl vd => {
+                            for vi in 0..vd.names.n {
+                                if same_name(a, src, hast::at(a, vd.names, vi), q.name.tok) {
+                                    shadowed = true;
+                                    if vd.ty < 0 {
+                                        let ini = vd_init_at(a, vd.inits, vi);
+                                        if ini >= 0 {
+                                            work.push(ini);
+                                            wsl.push(if vd.names.n > 1 && vd.inits.n == 1 {
+                                                vi
+                                            } else {
+                                                -1
+                                            });
+                                        }
+                                        for an in assigns {
+                                            if !assign_targets(a, src, fd.body, nd, a.nodes[e].pos, an, q.name.tok) {
+                                                continue;
+                                            }
+                                            match a.nodes[an].e {
+                                                Assign ax => {
+                                                    for li in 0..ax.lhs.n {
+                                                        let lh = hast::at(a, ax.lhs, li);
+                                                        match a.nodes[lh].e {
+                                                            Ident lq => {
+                                                                if lq.name.parts == 1 && same_name(a, src, lq.name.tok, q.name.tok) {
+                                                                    if ax.lhs.n > 1 && ax.rhs.n == 1 {
+                                                                        work.push(hast::at(a, ax.rhs, 0));
+                                                                        wsl.push(li);
+                                                                    } else if li < ax.rhs.n {
+                                                                        work.push(hast::at(a, ax.rhs, li));
+                                                                        wsl.push(-1);
+                                                                    }
+                                                                }
+                                                            },
+                                                            _ => {},
+                                                        }
+                                                    }
+                                                },
+                                                _ => {},
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                if shadowed {
+                    continue;
+                }
+                var for_bound = false;
+                for fn_nd in floops {
+                    match a.nodes[fn_nd].e {
+                        For fx => {
+                            if fx.body >= 0 && a.nodes[fx.body].pos <= a.nodes[e].pos && a.nodes[e].pos <= a.nodes[fx.body].end && fx.name >= 0 && same_name(a, src, fx.name, q.name.tok) {
+                                for_bound = true;
+                                work.push(fx.iter);
+                                wsl.push(-1);
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                if for_bound {
+                    continue;
+                }
+                var is_p = false;
+                for i in 0..fd.params.n {
+                    if same_name(a, src, a.params[hast::at(a, fd.params, i)].name, q.name.tok) {
+                        hits[i] = true;
+                        is_p = true;
+                    }
+                }
+                if !is_p && g.fns[f].outer >= 0 {
+                    any_op = true;
+                }
+            },
+            Dot d => {
+                work.push(d.obj);
+                wsl.push(-1);
+            },
+            Index x => {
+                work.push(x.obj);
+                wsl.push(-1);
+            },
+            Slice s => {
+                work.push(s.obj);
+                wsl.push(-1);
+            },
+            Unary u => {
+                work.push(u.expr);
+                wsl.push(sl);
+            },
+            Excl x => {
+                work.push(x.expr);
+                wsl.push(sl);
+            },
+            ProofBy p => {
+                work.push(p.expr);
+                wsl.push(sl);
+            },
+            With wi => {
+                work.push(wi.body);
+                wsl.push(sl);
+            },
+            If x => {
+                work.push(x.then_b);
+                wsl.push(sl);
+                work.push(x.else_b);
+                wsl.push(sl);
+            },
+            Match m => {
+                for j in 0..m.arms.n {
+                    work.push(a.arms[hast::at(a, m.arms, j)].body);
+                    wsl.push(sl);
+                }
+            },
+            Block b => {
+                if b.keyword {
+                    collect_ret_kw_breaks_s(a, e, true, sl, work, wsl);
+                }
+                if b.tail >= 0 {
+                    work.push(b.tail);
+                    wsl.push(sl);
+                }
+            },
+            Loop lp => {
+                collect_ret_kw_breaks_s(a, lp.body, false, sl, work, wsl);
+            },
+            StructLit slt => {
+                let ty = if e < g.nty.len {
+                    g.nty[e]
+                } else {
+                    -1
+                };
+                for i in 0..slt.inits.n {
+                    let fi0 = a.inits[hast::at(a, slt.inits, i)];
+                    if sfield_holds_view(g, a, src, ty, slt.ty, fi0.name, i) {
+                        work.push(fi0.val);
+                        wsl.push(-1);
+                    }
+                }
+            },
+            Call c => {
+                if e < g.nres.len && g.nres[e] == R_BUILTIN && g.naux[e] == B_COPY && e < g.nty.len && g.nty[e] >= 0 && !holds_view(g, g.nty[e]) {
+                    continue;
+                }
+                let cf = call_callee_fn(g, a, src, e, c.callee, c.args.n, c.trailing >= 0);
+                if cf >= 0 && !g.fns[cf].generic && g.fns[cf].outer < 0 {
+                    let recv = match a.nodes[c.callee].e {
+                        Dot d => {
+                            d.obj
+                        },
+                        _ => {
+                            -1
+                        }
+                    };
+                    let extra = if e < g.nres.len && g.nres[e] != 0 {
+                        if g.nres[e] == R_METHOD && recv >= 0 {
+                            1
+                        } else {
+                            0
+                        }
+                    } else if recv >= 0 {
+                        1
+                    } else {
+                        0
+                    };
+                    let n_given = c.args.n + extra;
+                    let eff_sl = if sl >= 0 {
+                        sl
+                    } else if g.fns[cf].ret >= 0 && is_tuple(g, g.fns[cf].ret) {
+                        0
+                    } else {
+                        -1
+                    };
+                    let c_tup = eff_sl >= 0 && g.fns[cf].ret >= 0 && is_tuple(g, g.fns[cf].ret);
+                    for j in 0..g.fns[cf].n {
+                        if !specializes(g, g.pinfo[g.fns[cf].first + j].ty) {
+                            continue;
+                        }
+                        let idx = g.fns[cf].first + j;
+                        let reach = if c_tup {
+                            slot_reach_lookup(g, encode_fn_slot(g, cf, eff_sl), j, must_mode)
+                        } else if must_mode {
+                            idx < g.pinfo_ret_must.len && g.pinfo_ret_must[idx]
+                        } else {
+                            idx >= g.pinfo_ret.len || g.pinfo_ret[idx]
+                        };
+                        if reach {
+                            let ax = if j < extra {
+                                recv
+                            } else if j < n_given {
+                                hast::at(a, c.args, j - extra)
+                            } else {
+                                param_default(a, g.fns[cf], j)
+                            };
+                            if ax >= 0 {
+                                work.push(ax);
+                                wsl.push(-1);
+                            }
+                        }
+                    }
+                } else {
+                    any_op = true;
+                }
+            },
+            IntLit _ => {},
+            StrLit _ => {},
+            BoolLit _ => {},
+            NullLit => {},
+            _ => {
+                any_op = true;
+            },
+        }
+    }
+    return any_op;
+}
+
+fn push_unvisited_callees(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, stk: i64[>..<]&) {
+    let fi = g.fns[f];
+    if fi.decl < 0 || fi.n == 0 {
+        return;
+    }
+    let fd = fn_decl_of(a, fi.decl);
+    if fd.body < 0 {
+        return;
+    }
+    var d1: i64[>..] = [];
+    var d2: i64[>..] = [];
+    var d3: i64[>..] = [];
+    var d4: i64[>..] = [];
+    var d5: i64[>..] = [];
+    var calls: i64[>..] = [];
+    collect_body_nodes(g, a, src, f, fi, fd.body, d1, d2, d3, d4, d5, calls);
+    for bf in 0..g.fns.len {
+        let bfi = g.fns[bf];
+        if bfi.blk >= 0 && bfi.blk < g.blks.len && g.blks[bfi.blk].return_to == f {
+            let bbody = fn_body(g, a, bf);
+            if bbody >= 0 {
+                collect_body_nodes(g, a, src, f, fi, bbody, d1, d2, d3, d4, d5, calls);
+            }
+        }
+    }
+    for e in calls {
+        match a.nodes[e].e {
+            Call c => {
+                let cf = call_callee_fn(g, a, src, e, c.callee, c.args.n, c.trailing >= 0);
+                if cf >= 0 && !g.fns[cf].generic && g.fns[cf].outer < 0 && !g.pinfo_ret_done[cf] {
+                    stk.push(cf);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn compute_pinfo_ret_one(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64) {
+    let fi = g.fns[f];
+    if fi.decl < 0 || fi.n == 0 {
+        return;
+    }
+    let fd = fn_decl_of(a, fi.decl);
+    if fd.body < 0 {
+        mark_all_params_may(g, fi);
+        return;
+    }
+    let lo = a.nodes[fd.body].pos;
+    let hi = a.nodes[fd.body].end;
+    var vdecls: i64[>..] = [];
+    var assigns: i64[>..] = [];
+    var floops: i64[>..] = [];
+    var funvals: i64[>..] = [];
+    var ret_exprs: i64[>..] = [];
+    var calls: i64[>..] = [];
+    collect_body_nodes(g, a, src, f, fi, fd.body, vdecls, assigns, floops, funvals, ret_exprs, calls);
+    for bf in 0..g.fns.len {
+        let bfi = g.fns[bf];
+        if bfi.blk >= 0 && bfi.blk < g.blks.len && g.blks[bfi.blk].return_to == f {
+            let bbody = fn_body(g, a, bf);
+            if bbody >= 0 {
+                collect_body_nodes(g, a, src, f, fi, bbody, vdecls, assigns, floops, funvals, ret_exprs, calls);
+            }
+        }
+    }
+    let has_ext_from = has_external_from(g, a, src, f, lo, hi);
+    match a.nodes[fd.body].e {
+        Block b => {
+            if b.tail >= 0 {
+                ret_exprs.push(b.tail);
+            }
+        },
+        _ => {},
+    }
+    let np = fd.params.n;
+    var may_hits: bool[>..] = [];
+    var must_hits: bool[>..] = [];
+    for i in 0..np {
+        may_hits.push(false);
+        must_hits.push(false);
+    }
+    var any = has_ext_from;
+    for rv in ret_exprs {
+        if walk_ret_expr_iter(g, a, src, f, fd, vdecls[..], assigns[..], floops[..], funvals[..], calls[..], rv, false, may_hits) {
+            any = true;
+        }
+        let _ = walk_ret_expr_iter(g, a, src, f, fd, vdecls[..], assigns[..], floops[..], funvals[..], calls[..], rv, true, must_hits);
+    }
+    for i in 0..fi.n {
+        let mh = if i < np {
+            may_hits[i]
+        } else {
+            true
+        };
+        let sh = if i < np {
+            must_hits[i]
+        } else {
+            false
+        };
+        g.pinfo_ret[fi.first + i] = any || mh;
+        g.pinfo_ret_must[fi.first + i] = sh;
+    }
+    if fi.ret >= 0 && is_tuple(g, fi.ret) {
+        let nslots = g.structs[g.types[fi.ret].a].n;
+        for ri in 0..nslots {
+            var se: i64[>..] = [];
+            var ssl: i64[>..] = [];
+            collect_tuple_slot_exprs(g, a, src, f, fd, lo, hi, nslots, ri, se, ssl);
+            var smay: bool[>..] = [];
+            var smust: bool[>..] = [];
+            for i in 0..np {
+                smay.push(false);
+                smust.push(false);
+            }
+            var sany = has_ext_from;
+            for k in 0..se.len {
+                if walk_ret_expr_iter(g, a, src, f, fd, vdecls[..], assigns[..], floops[..], funvals[..], calls[..], se[k], false, smay, ssl[k]) {
+                    sany = true;
+                }
+                let _ = walk_ret_expr_iter(g, a, src, f, fd, vdecls[..], assigns[..], floops[..], funvals[..], calls[..], se[k], true, smust, ssl[k]);
+            }
+            for i in 0..fi.n {
+                let mbit = if sany || (if i < np {
+                    smay[i]
+                } else {
+                    true
+                }) {
+                    1
+                } else {
+                    0
+                };
+                let sbit = if i < np && smust[i] {
+                    2
+                } else {
+                    0
+                };
+                set_slot_reach(g, encode_fn_slot(g, f, ri), i, mbit | sbit);
+            }
+        }
+    }
+}
+
+fn ensure_pinfo_ret(g: Prog&, a: hast::Ast&, src: const u8[:], root_f: i64) {
+    if root_f < 0 || root_f >= g.fns.len || g.fns[root_f].generic {
+        return;
+    }
+    while g.pinfo_ret.len < g.pinfo.len {
+        g.pinfo_ret.push(true);
+    }
+    while g.pinfo_ret_must.len < g.pinfo.len {
+        g.pinfo_ret_must.push(false);
+    }
+    while g.pinfo_ret_done.len < g.fns.len {
+        g.pinfo_ret_done.push(false);
+    }
+    if g.pinfo_ret_done[root_f] {
+        return;
+    }
+    ensure_ret_nodes(g, a);
+    var stk: i64[>..<] = [root_f];
+    while stk.len > 0 {
+        let top = stk.pop();
+        if top < 0 {
+            compute_pinfo_ret_one(g, a, src, -1 - top);
+            continue;
+        }
+        if g.pinfo_ret_done[top] {
+            continue;
+        }
+        g.pinfo_ret_done[top] = true;
+        stk.push(-1 - top);
+        push_unvisited_callees(g, a, src, top, stk);
+    }
+}
+
+fn refresh_pinfo_ret(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    for i in 0..g.pinfo_ret_done.len {
+        g.pinfo_ret_done[i] = false;
+    }
+    for f in 0..g.fns.len {
+        ensure_pinfo_ret(g, a, src, f);
+    }
+}
+
+fn param_may_return(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, i: i64) -> bool {
+    if f < 0 || f >= g.fns.len || g.fns[f].generic || i < 0 || i >= g.fns[f].n {
+        return true;
+    }
+    ensure_pinfo_ret(g, a, src, f);
+    let idx = g.fns[f].first + i;
+    return if idx < g.pinfo_ret.len {
+        g.pinfo_ret[idx]
+    } else {
+        true
+    };
+}
+
+fn param_must_return(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, i: i64) -> bool {
+    if f < 0 || f >= g.fns.len || g.fns[f].generic || i < 0 || i >= g.fns[f].n {
+        return false;
+    }
+    ensure_pinfo_ret(g, a, src, f);
+    let idx = g.fns[f].first + i;
+    return if idx < g.pinfo_ret_must.len {
+        g.pinfo_ret_must[idx]
+    } else {
+        false
+    };
+}
+
+fn param_in_ret(g: Prog&, f: i64, i: i64) -> bool {
+    if f < 0 || f >= g.fns.len || g.fns[f].generic || i < 0 || i >= g.fns[f].n {
+        return true;
+    }
+    if f >= g.pinfo_ret_done.len || !g.pinfo_ret_done[f] {
+        return true;
+    }
+    let idx = g.fns[f].first + i;
+    return if idx < g.pinfo_ret.len {
+        g.pinfo_ret[idx]
+    } else {
+        true
+    };
+}

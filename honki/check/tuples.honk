@@ -8,6 +8,7 @@ import .array;
 import .roots;
 import .nonneg;
 import syntax.ast;
+import syntax.token;
 import .types;
 import .decls;
 import .expr;
@@ -17,6 +18,18 @@ import .rterms;
 import .effects;
 import .roslot;
 import .shrinks;
+import .places;
+import .constness;
+import .condstore;
+import .retparams;
+import .retparams_blk;
+import .formats;
+import .optional;
+import .refresult;
+import .extent;
+import .floats;
+import .retfrom;
+import .cycles;
 
 // The tuple of the types tpool[first..first+n].
 fn tuple_type(g: Prog&, first: i64, n: i64) -> i64 {
@@ -72,7 +85,12 @@ fn is_tuple(g: Prog&, t: i64) -> bool {
 }
 
 // `return v0, v1, ...` against tuple type rt.
-fn check_return_tuple(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, vals: hast::List, rt: i64) {
+fn check_return_tuple(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, vals: hast::List, rt: i64, target_fn: i64 = -1) {
+    let tf = if target_fn >= 0 {
+        target_fn
+    } else {
+        g.cur
+    };
     if !is_tuple(g, rt) || g.structs[g.types[rt].a].n != vals.n {
         var m: u8[>..] = [];
         let has = if is_tuple(g, rt) {
@@ -100,10 +118,45 @@ fn check_return_tuple(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, vals:
             let vt = settle(g, check_ref(g, a, src, v, g.types[ft].a));
             let pe = settle(g, g.types[ft].a);
             if (vt == pe && (is_place(g, a, v) || g.nref[v])) || (g.types[vt].k == TK.Ref && settle(g, g.types[vt].a) == pe) {
-                note_rret(g, a, src, g.cur, i, v);
+                if tf != g.cur {
+                    let _ = bind_generic_ref_leaf(g, a, v, ft);
+                } else if !block_value_escapes(g, a, src, v) {
+                    want_ref(g, a, src, v, ft);
+                }
+                note_ro_return_slot(g, a, tf, ft, i, v);
+                if tf == g.cur && g.types[ft].b == 4 {
+                    note_store(g, a, src, v, ft, -1);
+                }
+                note_rret(g, a, src, tf, i, v);
                 live_operand(g, a, v, ft);
                 continue;
             }
+        }
+        if g.types[ft].k == TK.Opt && !is_null(a, v) {
+            let vt = check_opt_ret(g, a, src, v, ft);
+            if vt != g.t_never && g.types[settle(g, vt)].k != TK.Opt {
+                if tf != g.cur {
+                    let _ = bind_generic_ref_leaf(g, a, v, mk(g, TK.Ref, g.types[ft].a, g.types[ft].b));
+                } else if !block_value_escapes(g, a, src, v) {
+                    want_ref(g, a, src, v, mk(g, TK.Ref, g.types[ft].a, g.types[ft].b));
+                }
+                note_ro_return_slot(g, a, tf, ft, i, v);
+                if tf == g.cur && g.types[ft].b == 4 {
+                    note_store(g, a, src, v, ft, -1);
+                }
+            } else if vt != g.t_never && !widens(g, vt, ft) && !ro_opt_widens(g, vt, ft) && !failed(g) {
+                mismatch(g, a, src, a.nodes[v].pos, ft, vt);
+            } else if vt != g.t_never {
+                if tf == g.cur {
+                    check_return_root(g, a, src, v, pos);
+                    if g.types[ft].b == 4 {
+                        note_store(g, a, src, v, ft, -1);
+                    }
+                }
+                note_ro_return_slot(g, a, tf, ft, i, v);
+            }
+            live_operand(g, a, v, ft);
+            continue;
         }
         let oba = g.ob_at;
         g.ob_at = pos;
@@ -169,10 +222,11 @@ fn check_var_tuple(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast
         // (a reference result to a non-fixed value binds a reference to it, §3.8, §4.1)
         let ft = g.flds[g.structs[g.types[dt].a].first + i].ty;
         let deref = g.types[ft].k == TK.Ref && g.types[ft].a >= 0 && (rebind || non_fixed(g, g.types[ft].a));
-        // (a writable slice result of a read-only instance is a read-only
-        // one, and so is the variable it initializes, §9.5)
-        let bt = if g.types[ft].k == TK.Slice && g.types[ft].b == 0 && ro_args(g, a, init, TK.Slice, 0) {
-            mk(g, TK.Slice, g.types[ft].a, 1)
+        let sro = (g.types[ft].k == TK.Slice || g.types[ft].k == TK.Opt) && g.types[ft].b == 0 && ro_tuple_slot_now(g, a, src, init, i, g.types[ft].k == TK.Slice);
+        let rro = deref && (g.types[ft].b == 1 || g.types[ft].b == 4 || (g.types[ft].b == 0 && ro_tuple_slot_now(g, a, src, init, i, false)));
+        // (a writable slice or optional result of a read-only instance is read-only, §9.5)
+        let bt = if sro {
+            mk(g, g.types[ft].k, g.types[ft].a, 1)
         } else {
             ft
         };
@@ -182,7 +236,8 @@ fn check_var_tuple(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast
                 return;
             }
         }   // (a copy of what a reference result names, §3.9)
-        let off = bind(g, hast::at(a, names, i), if deref {
+        let dtok = hast::at(a, names, i);
+        let off = bind(g, dtok, if deref {
             g.types[ft].a
         } else {
             bt
@@ -190,9 +245,13 @@ fn check_var_tuple(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast
         if first < 0 {
             first = off;
         }
-        g.scopes[g.scopes.len - 1].ro = deref && g.types[ft].b == 1;
+        let k = g.scopes.len - 1;
+        let letb = kind != hast::DeclKind.Var;
+        g.scopes[k].letb = letb;
+        g.scopes[k].rslot = i;
+        g.scopes[k].ro = (deref && rro) || (g.types[bt].k == TK.Opt && (g.types[bt].b == 1 || g.types[bt].b == 4));
         if deref {
-            g.scopes[g.scopes.len - 1].right = if g.types[ft].b == 0 {
+            g.scopes[k].right = if g.types[ft].b == 0 {
                 2
             } else {
                 g.types[ft].b
@@ -200,18 +259,28 @@ fn check_var_tuple(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast
         }
         // (each takes its result's right, §9.7)
         if deref && g.types[ft].b == 0 && is_call(a, init) {
-            g.scopes[g.scopes.len - 1].rtm = rcap(g, rcall(g, a, src, init, i), 2);
+            g.scopes[k].rtm = rcap(g, rcall(g, a, src, init, i), 2);
+        }
+        if deref || g.types[bt].k == TK.Opt || g.types[bt].k == TK.Slice {
+            if letb && (deref || g.types[bt].k == TK.Opt) {
+                g.scopes[k].rinit = init;
+            }
+            if !g.scopes[k].ro && !(g.types[bt].k == TK.Slice && g.types[bt].b == 1) {
+                g.scopes[k].rcall = init;
+            }
+            g.scopes[k].cparam = binding_param_slot(g, a, src, init, i);
+            note_slot_params_at(g, a, src, dtok, init, i);
         }
         // What each holds, or names, is rooted where the call's result is,
         // as a single binding's is (§9.2).
         if deref || holds_view(g, ft) {
             let r = root(g, a, init);
-            if temp_bound(g, a, src, hast::at(a, names, i), init, ft, deref, r) {
+            if temp_bound(g, a, src, dtok, init, ft, deref, r) {
                 return;
             }
-            g.scopes[g.scopes.len - 1].rdepth = r.depth;
-            g.scopes[g.scopes.len - 1].rname = r.name;
-            note_nl_flow_expr(g, a, hast::at(a, names, i), init, 0);
+            g.scopes[k].rdepth = r.depth;
+            g.scopes[k].rname = r.name;
+            note_nl_flow_expr(g, a, dtok, init, 0);
         }
     }
     res(g, e, R_LOCAL, first);
@@ -371,4 +440,246 @@ fn tuple_adapts(g: Prog&, x: i64, y: i64) -> bool {
         return false;
     }
     return true;
+}
+
+fn binding_param_slot(g: Prog&, a: hast::Ast&, src: const u8[:], init: i64, slot: i64) -> i64 {
+    var x = init;
+    match a.nodes[x].e {
+        Unary u => {
+            if u.op == htok::Kind.BitAnd {
+                x = u.expr;
+            }
+        },
+        _ => {},
+    }
+    match a.nodes[x].e {
+        Block b => {
+            if b.tail >= 0 {
+                return binding_param_slot(g, a, src, b.tail, slot);
+            }
+            return -1;
+        },
+        If y => {
+            if y.else_b < 0 {
+                return -1;
+            }
+            let p1 = binding_param_slot(g, a, src, bare_tail(a, y.then_b), slot);
+            let p2 = binding_param_slot(g, a, src, bare_tail(a, y.else_b), slot);
+            if p1 >= 0 && p2 >= 0 && p1 != p2 && g.scopes.len > 0 {
+                g.scopes[g.scopes.len - 1].cparam2 = p2;
+            }
+            return if p1 >= 0 {
+                p1
+            } else {
+                p2
+            };
+        },
+        Call c => {
+            let f = if g.nres[x] == R_FN || g.nres[x] == R_METHOD {
+                g.naux[x]
+            } else {
+                -1
+            };
+            if f < 0 || !is_tuple(g, g.fns[f].ret) {
+                return -1;
+            }
+            var recv = -1;
+            match a.nodes[c.callee].e {
+                Dot d => {
+                    recv = d.obj;
+                },
+                _ => {},
+            }
+            let extra = if g.nres[x] == R_METHOD && recv >= 0 {
+                1
+            } else {
+                0
+            };
+            var p = -1;
+            var p2 = -1;
+            for j in 0..c.args.n + extra {
+                let y = if j < extra {
+                    recv
+                } else {
+                    hast::at(a, c.args, j - extra)
+                };
+                if j >= g.fns[f].n || !specializes(g, g.pinfo[g.fns[f].first + j].ty) {
+                    continue;
+                }
+                if !param_may_return_slot(g, a, src, f, slot, j) {
+                    continue;
+                }
+                let q = place_param(g, a, src, y);
+                if (q < 0 && q > CP_PEND) || q == p {
+                    continue;
+                }
+                if p < 0 {
+                    p = q;
+                } else if p2 < 0 {
+                    p2 = q;
+                } else {
+                    return -1;
+                }
+            }
+            if p2 >= 0 && g.scopes.len > 0 {
+                g.scopes[g.scopes.len - 1].cparam2 = p2;
+            }
+            return p;
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+fn ret_owner_fn(g: Prog&, r: i64) -> i64 {
+    var i = g.ret_owners.len - 2;
+    while i >= 0 {
+        if g.ret_owners[i] == r {
+            return g.ret_owners[i + 1];
+        }
+        i -= 2;
+    }
+    for f in 0..g.fns.len {
+        if g.fns[f].nlo <= r && r < g.fns[f].nhi {
+            return f;
+        }
+    }
+    return -1;
+}
+
+fn note_ro_return_vals_to(g: Prog&, a: hast::Ast&, tgt: i64, vals: hast::List, owner_f: i64 = -2) {
+    if tgt < 0 || g.fns[tgt].ret < 0 {
+        return;
+    }
+    let rt = g.fns[tgt].ret;
+    if vals.n == 1 {
+        note_ro_return_to(g, a, tgt, rt, hast::at(a, vals, 0), owner_f);
+        return;
+    }
+    if vals.n > 1 && is_tuple(g, rt) {
+        let si = g.structs[g.types[rt].a];
+        if si.n == vals.n {
+            for i in 0..vals.n {
+                note_ro_return_slot(g, a, tgt, g.flds[si.first + i].ty, i, hast::at(a, vals, i), -1, owner_f);
+            }
+        }
+    }
+}
+
+fn generic_from_many_tuple(g: Prog&, a: hast::Ast&, r: i64, s: i64, vals: hast::List) -> bool {
+    let rt = g.fns[s].ret;
+    if !is_tuple(g, rt) || g.structs[g.types[rt].a].n != vals.n {
+        unsupported(g, a.nodes[r].pos, "returning several values from a generic function");
+        return false;
+    }
+    let si = g.structs[g.types[rt].a];
+    let ow = ret_owner_fn(g, r);
+    for i in 0..vals.n {
+        let v = hast::at(a, vals, i);
+        let vt0 = g.nty[v];
+        if vt0 < 0 {
+            unsupported(g, a.nodes[r].pos, "returning several values from a generic function");
+            return false;
+        }
+        let vt = settle(g, vt0);
+        let ft = g.flds[si.first + i].ty;
+        if g.types[ft].k == TK.Ref || g.types[ft].k == TK.Opt {
+            for bad in g.gen_from_bad {
+                if bad == v {
+                    error(g, a.nodes[r].pos, "a long-distance return may only carry references to globals or static data");
+                    return false;
+                }
+            }
+            note_ro_return_slot(g, a, s, ft, i, v, -1, ow);
+            if g.nwant[v] {
+                if vt == settle(g, g.types[ft].a) {
+                    continue;
+                }
+                unsupported(g, a.nodes[r].pos, "a return from a generic function reaching specializations with different results");
+                return false;
+            }
+            if (g.types[ft].k == TK.Ref || (g.types[ft].k == TK.Opt && !is_null(a, v) && g.types[vt].k != TK.Opt)) && vt == settle(g, g.types[ft].a) {
+                if !bind_generic_ref_leaf(g, a, v, mk(g, TK.Ref, g.types[ft].a, g.types[ft].b)) {
+                    return false;
+                }
+                continue;
+            }
+            if returns_as(g, vt, ft) || ro_opt_widens(g, vt, ft) {
+                continue;
+            }
+            unsupported(g, a.nodes[r].pos, "returning several values from a generic function");
+            return false;
+        }
+        if non_fixed(g, vt) || !returns_as(g, vt, ft) {
+            unsupported(g, a.nodes[r].pos, "returning several values from a generic function");
+            return false;
+        }
+    }
+    return true;
+}
+
+fn check_generic_from_tuple(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, vals: hast::List, u: i64) -> bool {
+    if u < 0 || vals.n <= 1 || !is_tuple(g, g.fns[u].ret) || g.structs[g.types[g.fns[u].ret].a].n != vals.n {
+        return false;
+    }
+    let si = g.structs[g.types[g.fns[u].ret].a];
+    for i in 0..vals.n {
+        let v = hast::at(a, vals, i);
+        let ft = g.flds[si.first + i].ty;
+        if g.types[ft].k == TK.Ref || g.types[ft].k == TK.Opt {
+            from_value(g, a, src, v, ft);
+            note_ro_return_slot(g, a, u, ft, i, v);
+            if !failed(g) && g.cur != u && !is_null(a, v) && !from_param_root(g, a, v, u) {
+                unsupported(g, pos, "a reference returned from a generic function by a block, rooted other than at what that function gives the block");
+            }
+            consume(g, a, src, v);
+        } else {
+            let vt = settle(g, check(g, a, src, v, -1));
+            if vt == g.t_f64 && (float_adapts(g, a, v) || adapt_ident(g, a, src, v)) {
+                mark_fadapt(g, a, v, 0);
+            }
+            consume(g, a, src, v);
+        }
+    }
+    return true;
+}
+
+fn ensure_ret_nodes(g: Prog&, a: hast::Ast&) {
+    while g.ret_nodes_n < a.nodes.len {
+        let e = g.ret_nodes_n;
+        g.ret_nodes_n++;
+        match a.nodes[e].e {
+            Return _ => {
+                g.ret_nodes.push(e);
+            },
+            Become _ => {
+                g.ret_nodes.push(e);
+            },
+            _ => {},
+        }
+    }
+}
+
+fn flush_crod(g: Prog&, a: hast::Ast&, src: const u8[:]) -> bool {
+    var added = false;
+    for i in 0..g.crod.len / 3 {
+        let c = g.crod[3 * i];
+        if !call_ro_settled(g, a, c, src) {
+            continue;
+        }
+        let tf = g.crod[3 * i + 1];
+        let tp = g.crod[3 * i + 2];
+        var have = false;
+        for k in 0..g.cro.len / 2 {
+            if g.cro[2 * k] == tf && g.cro[2 * k + 1] == tp {
+                have = true;
+            }
+        }
+        if !have {
+            g.cro.push(tf);
+            g.cro.push(tp);
+            added = true;
+        }
+    }
+    return added;
 }

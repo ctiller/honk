@@ -1,0 +1,724 @@
+// Per-call-tuple conditional constness and unbounded per-slot parameter
+// tracking for local and captured reference/view bindings (language §9.5).
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .places;
+import .constness;
+import .roslot;
+import .retfrom;
+import .retparams;
+import .retparams_blk;
+import .formats;
+import .nested;
+import .tuples;
+import .leafroot;
+
+fn push_unique(xs: i64[>..]&, v: i64) {
+    for x in xs {
+        if x == v {
+            return;
+        }
+    }
+    xs.push(v);
+}
+
+fn contains_val(xs: const i64[:], v: i64) -> bool {
+    for x in xs {
+        if x == v {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn push_slot_recorded(g: Prog&, decl_fn: i64, dtok: i64, out: i64[>..]&) {
+    if decl_fn < -1 || dtok < 0 {
+        return;
+    }
+    var idx = sc_head_of(g, decl_fn);
+    while idx >= 0 {
+        if g.sc_params[idx] == dtok {
+            push_unique(out, g.sc_params[idx + 1]);
+        }
+        idx = g.sc_params[idx + 2];
+    }
+}
+
+fn push_kw_break_nodes(a: hast::Ast&, e: i64, top: bool, work: i64[>..]&) {
+    if e < 0 {
+        return;
+    }
+    match a.nodes[e].e {
+        Break br => {
+            if br.val >= 0 {
+                work.push(br.val);
+            }
+        },
+        Block b => {
+            if b.keyword && !top {
+                return;
+            }
+            for i in 0..b.stmts.n {
+                push_kw_break_nodes(a, hast::at(a, b.stmts, i), false, work);
+            }
+            if b.tail >= 0 {
+                push_kw_break_nodes(a, b.tail, false, work);
+            }
+        },
+        If x => {
+            push_kw_break_nodes(a, x.then_b, false, work);
+            if x.else_b >= 0 {
+                push_kw_break_nodes(a, x.else_b, false, work);
+            }
+        },
+        Match m => {
+            for i in 0..m.arms.n {
+                push_kw_break_nodes(a, a.arms[hast::at(a, m.arms, i)].body, false, work);
+            }
+        },
+        With w => {
+            push_kw_break_nodes(a, w.body, false, work);
+        },
+        Guard gd => {
+            push_kw_break_nodes(a, gd.else_b, false, work);
+        },
+        _ => {},
+    }
+}
+
+fn direct_param_code(g: Prog&, a: hast::Ast&, rt: i64) -> i64 {
+    if rt < 0 || rt >= g.ndecl.len || g.ndecl[rt] < 0 {
+        return -1;
+    }
+    let dtok = g.ndecl[rt];
+    var anc = g.cur;
+    while anc >= 0 {
+        let fi = g.fns[anc];
+        for i in 0..fi.n {
+            if g.pinfo[fi.first + i].name == dtok && specializes(g, g.pinfo[fi.first + i].ty) {
+                return anc * CP_FN + i;
+            }
+        }
+        anc = fi.outer;
+    }
+    return -1;
+}
+
+fn push_place_spec(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64, must: bool, work: i64[>..]&, wslot: i64[>..]&, out: i64[>..]&) {
+    let rt = spec_root(g, a, x);
+    let pc = direct_param_code(g, a, rt);
+    if !must {
+        if pc >= 0 {
+            push_unique(out, pc);
+        }
+        let tc = tok_cparam(g, rt);
+        if tc >= 0 || tc <= CP_PEND {
+            push_unique(out, tc);
+        }
+        let sp = spec_param_at(g, a, src, x);
+        if sp >= 0 || sp <= CP_PEND {
+            push_unique(out, sp);
+        }
+        let decl_fn, dtok = ident_decl_fn_tok(g, a, g.cur, rt);
+        push_slot_recorded(g, decl_fn, dtok, out);
+        let rci, rcs = tok_rcall_slot(g, a, rt);
+        if rci >= 0 {
+            work.push(rci);
+            wslot.push(rcs);
+        }
+        return;
+    }
+    if pc >= 0 {
+        push_unique(out, pc);
+        return;
+    }
+    let rci, rcs = tok_rcall_slot(g, a, rt);
+    if rci >= 0 {
+        work.push(rci);
+        wslot.push(rcs);
+    }
+}
+
+// Collects specializing parameter codes (`owner * CP_FN + idx` or `CP_PEND - nf`)
+// reachable through `root_expr`. When `must` is true, collects only parameters
+// whose read-only instantiation definitely makes `root_expr` read-only.
+fn expr_spec_params(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, root_expr: i64, out: i64[>..]&, must: bool = false, root_slot: i64 = -1) {
+    if root_expr < 0 {
+        return;
+    }
+    let c0 = g.cur;
+    let base_f = if f >= -1 {
+        f
+    } else {
+        c0
+    };
+    var work: i64[>..] = [root_expr];
+    var wslot: i64[>..] = [root_slot];
+    var wfn: i64[>..] = [base_f];
+    var seen: i64[>..] = [];
+    var w = 0;
+    while w < work.len {
+        let x = work[w];
+        let sl = wslot[w];
+        let wf = wfn[w];
+        w++;
+        if x < 0 || push_seen_pair(seen, x, sl) {
+            continue;
+        }
+        let cur_f = node_owner_fn(g, a, wf, x);
+        g.cur = cur_f;
+        match a.nodes[x].e {
+            Unary u => {
+                if u.op == htok::Kind.BitAnd {
+                    work.push(u.expr);
+                    wslot.push(sl);
+                }
+            },
+            Excl v => {
+                work.push(v.expr);
+                wslot.push(sl);
+            },
+            Block b => {
+                if b.keyword {
+                    let wm0 = work.len;
+                    push_kw_break_nodes(a, x, true, work);
+                    while wslot.len < work.len {
+                        wslot.push(sl);
+                    }
+                    let _ = wm0;
+                }
+                if b.tail >= 0 {
+                    work.push(b.tail);
+                    wslot.push(sl);
+                }
+            },
+            Loop lp => {
+                push_kw_break_nodes(a, lp.body, false, work);
+                while wslot.len < work.len {
+                    wslot.push(sl);
+                }
+            },
+            If y => {
+                if y.else_b >= 0 {
+                    work.push(bare_tail(a, y.then_b));
+                    wslot.push(sl);
+                    work.push(bare_tail(a, y.else_b));
+                    wslot.push(sl);
+                }
+            },
+            Match m => {
+                for j in 0..m.arms.n {
+                    work.push(bare_tail(a, a.arms[hast::at(a, m.arms, j)].body));
+                    wslot.push(sl);
+                }
+            },
+            With wi => {
+                work.push(wi.body);
+                wslot.push(sl);
+            },
+            ProofBy pb => {
+                work.push(pb.expr);
+                wslot.push(sl);
+            },
+            Slice s => {
+                work.push(s.obj);
+                wslot.push(-1);
+            },
+            StructLit slt => {
+                if !must {
+                    for j in 0..slt.inits.n {
+                        work.push(a.inits[hast::at(a, slt.inits, j)].val);
+                        wslot.push(-1);
+                    }
+                }
+            },
+            Dot d => {
+                if is_place(g, a, x) {
+                    push_place_spec(g, a, src, x, must, work, wslot, out);
+                }
+                work.push(d.obj);
+                wslot.push(-1);
+            },
+            Index ix => {
+                if is_place(g, a, x) {
+                    push_place_spec(g, a, src, x, must, work, wslot, out);
+                }
+                work.push(ix.obj);
+                wslot.push(-1);
+            },
+            Call c => {
+                let xt = if g.nty[x] >= 0 {
+                    settle(g, g.nty[x])
+                } else {
+                    -1
+                };
+                let xk = if xt >= 0 {
+                    g.types[xt].k
+                } else {
+                    TK.Unit
+                };
+                let tup = sl >= 0 && xt >= 0 && is_tuple(g, xt) && sl < g.structs[g.types[xt].a].n;
+                let tup_ft = if tup {
+                    g.flds[g.structs[g.types[xt].a].first + sl].ty
+                } else {
+                    -1
+                };
+                let tup_ok = tup && (g.types[tup_ft].k == TK.Ref || g.types[tup_ft].k == TK.Opt || g.types[tup_ft].k == TK.Slice);
+                if g.nref[x] || xk == TK.Ref || xk == TK.Opt || xk == TK.Slice || tup_ok {
+                    let cf = if (g.nres[x] == R_FN || g.nres[x] == R_METHOD) && g.naux[x] >= 0 && !g.fns[g.naux[x]].generic {
+                        g.naux[x]
+                    } else {
+                        -1
+                    };
+                    var recv = -1;
+                    match a.nodes[c.callee].e {
+                        Dot d => {
+                            recv = d.obj;
+                        },
+                        _ => {},
+                    }
+                    if g.nres[x] == R_AMETHOD && recv >= 0 {
+                        work.push(recv);
+                        wslot.push(-1);
+                    } else {
+                        let extra = if g.nres[x] == R_METHOD && recv >= 0 {
+                            1
+                        } else {
+                            0
+                        };
+                        let n_given = c.args.n + extra;
+                        let n_tot = if cf >= 0 && g.fns[cf].n > n_given {
+                            g.fns[cf].n
+                        } else {
+                            n_given
+                        };
+                        for j in 0..n_tot {
+                            let y = if j < extra {
+                                recv
+                            } else if j < n_given {
+                                hast::at(a, c.args, j - extra)
+                            } else {
+                                param_default(a, g.fns[cf], j)
+                            };
+                            if y < 0 {
+                                continue;
+                            }
+                            if cf >= 0 && (j >= g.fns[cf].n || !specializes(g, g.pinfo[g.fns[cf].first + j].ty)) {
+                                continue;
+                            }
+                            let eff_sl = if tup_ok {
+                                sl
+                            } else if sl < 0 && cf >= 0 && g.fns[cf].ret >= 0 && is_tuple(g, g.fns[cf].ret) {
+                                0
+                            } else {
+                                -1
+                            };
+                            let reach = if cf < 0 {
+                                true
+                            } else if eff_sl >= 0 {
+                                if must {
+                                    param_must_return_slot(g, a, src, cf, eff_sl, j)
+                                } else {
+                                    param_may_return_slot(g, a, src, cf, eff_sl, j)
+                                }
+                            } else if must {
+                                param_must_return(g, a, src, cf, j)
+                            } else {
+                                param_may_return(g, a, src, cf, j)
+                            };
+                            if !reach {
+                                continue;
+                            }
+                            while wfn.len < work.len {
+                                wfn.push(cur_f);
+                            }
+                            work.push(y);
+                            wslot.push(-1);
+                            wfn.push(if j >= n_given && cf >= 0 {
+                                g.fns[cf].outer
+                            } else {
+                                cur_f
+                            });
+                        }
+                        if !tup_ok && cf >= 0 && g.fns[cf].outer >= 0 {
+                            let qp = call_param(g, a, src, x);
+                            if qp >= 0 || qp <= CP_PEND {
+                                push_unique(out, qp);
+                            }
+                        } else if !tup_ok && !must {
+                            let qp = call_param(g, a, src, x);
+                            if qp >= 0 || qp <= CP_PEND {
+                                push_unique(out, qp);
+                            }
+                        }
+                    }
+                }
+            },
+            _ => {
+                if is_place(g, a, x) {
+                    push_place_spec(g, a, src, x, must, work, wslot, out);
+                }
+            },
+        }
+        while wfn.len < work.len {
+            wfn.push(cur_f);
+        }
+    }
+    g.cur = c0;
+}
+
+fn add_slot_param(g: Prog&, decl_fn: i64, dtok: i64, q: i64) {
+    if decl_fn < -1 || dtok < 0 || (q < 0 && q > CP_PEND) {
+        return;
+    }
+    while g.sc_head.len <= decl_fn + 1 {
+        g.sc_head.push(-1);
+    }
+    var idx = g.sc_head[decl_fn + 1];
+    while idx >= 0 {
+        if g.sc_params[idx] == dtok && g.sc_params[idx + 1] == q {
+            return;
+        }
+        idx = g.sc_params[idx + 2];
+    }
+    let head = g.sc_params.len;
+    g.sc_params.push(dtok);
+    g.sc_params.push(q);
+    g.sc_params.push(g.sc_head[decl_fn + 1]);
+    g.sc_head[decl_fn + 1] = head;
+}
+
+fn note_slot_params_at(g: Prog&, a: hast::Ast&, src: const u8[:], dtok: i64, expr: i64, slot: i64) {
+    if dtok < 0 || expr < 0 {
+        return;
+    }
+    var qs: i64[>..] = [];
+    expr_spec_params(g, a, src, g.cur, expr, qs, false, slot);
+    for q in qs {
+        add_slot_param(g, g.cur, dtok, q);
+    }
+}
+
+fn note_slot_params(g: Prog&, a: hast::Ast&, src: const u8[:], dtok: i64, expr: i64) {
+    note_slot_params_at(g, a, src, dtok, expr, -1);
+}
+
+fn note_write_sc(g: Prog&, a: hast::Ast&, root: i64, e: i64, wk: i64) {
+    let decl_fn, dtok = ident_decl_fn_tok(g, a, g.cur, root);
+    if decl_fn < -1 || dtok < 0 {
+        return;
+    }
+    var idx = sc_head_of(g, decl_fn);
+    while idx >= 0 {
+        if g.sc_params[idx] == dtok {
+            let q = g.sc_params[idx + 1];
+            if q <= CP_PEND {
+                g.cwp.push(CP_PEND - q);
+                g.cwp.push(e);
+                g.cwp.push(wk);
+            } else if q >= 0 {
+                g.cw.push(q / CP_FN);
+                g.cw.push(q % CP_FN);
+                g.cw.push(e);
+                g.cw.push(wk);
+            }
+        }
+        idx = g.sc_params[idx + 2];
+    }
+}
+
+fn note_cf_sc(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, i: i64, u: i64) {
+    let decl_fn, dtok = ident_decl_fn_tok(g, a, g.cur, spec_root(g, a, u));
+    if decl_fn < -1 || dtok < 0 {
+        return;
+    }
+    let cf_i = if is_direct_param(g, a, u, 0, src) {
+        i
+    } else {
+        -1 - i
+    };
+    var idx = sc_head_of(g, decl_fn);
+    while idx >= 0 {
+        if g.sc_params[idx] == dtok {
+            let q = g.sc_params[idx + 1];
+            if q <= CP_PEND {
+                g.cfp.push(CP_PEND - q);
+                g.cfp.push(f);
+                g.cfp.push(i);
+            } else if q >= 0 {
+                g.cf.push(q / CP_FN);
+                g.cf.push(q % CP_FN);
+                g.cf.push(f);
+                g.cf.push(cf_i);
+            }
+        }
+        idx = g.sc_params[idx + 2];
+    }
+}
+
+fn note_cond_store(g: Prog&, a: hast::Ast&, src: const u8[:], dest: i64, q: i64, e: i64, st_b: i64, vk: i64) -> bool {
+    if dest < 0 || (q < 0 && q > CP_PEND) || st_b == 4 || g.cur < 0 {
+        return false;
+    }
+    let rcall, rslot = dest_rcall_slot(g, a, dest);
+    if rcall < 0 {
+        return false;
+    }
+    var pjs: i64[>..] = [];
+    expr_spec_params(g, a, src, node_owner_fn(g, a, g.cur, rcall), rcall, pjs, true, rslot);
+    if pjs.len == 1 && pjs[0] == q {
+        return true;
+    }
+    g.ccond.push(g.cur);
+    g.ccond.push(q);
+    g.ccond.push(encode_rcall_slot(g, rcall, rslot));
+    g.ccond.push(e);
+    g.ccond.push(vk);
+    g.ccond.push(pjs.len);
+    for pj in pjs {
+        g.ccond.push(pj);
+    }
+    return true;
+}
+
+fn note_store_all(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, dest: i64, p: i64, st_b: i64, vk: i64) {
+    var qs: i64[>..] = [];
+    if p >= 0 || p <= CP_PEND {
+        push_unique(qs, p);
+    }
+    expr_spec_params(g, a, src, g.cur, e, qs);
+    for q in qs {
+        if !note_cond_store(g, a, src, dest, q, e, st_b, vk) {
+            note_view(g, e, q, vk);
+        }
+    }
+    let decl_fn, dtok = ident_decl_fn_tok(g, a, g.cur, dest);
+    if decl_fn >= -1 && dtok >= 0 {
+        for q in qs {
+            add_slot_param(g, decl_fn, dtok, q);
+        }
+    }
+}
+
+fn note_extern_sc(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, p: i64, vk: i64) {
+    var rcalls: i64[>..] = [];
+    each_ro_call(g, a, e, 0, rcalls);
+    for c in rcalls {
+        g.rcw.push(c);
+        g.rcw.push(e);
+        g.rcw.push(vk);
+        g.rcw.push(-1);
+    }
+    var qs: i64[>..] = [];
+    if p >= 0 || p <= CP_PEND {
+        push_unique(qs, p);
+    }
+    expr_spec_params(g, a, src, g.cur, e, qs);
+    for q in qs {
+        note_view(g, e, q, vk);
+    }
+}
+
+fn collect_fwd_params(g: Prog&, a: hast::Ast&, src: const u8[:], arg: i64, out: i64[>..]&) {
+    expr_spec_params(g, a, src, g.cur, arg, out, false);
+}
+
+fn note_call_mask(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, recv: i64, args: hast::List, nargs: i64) {
+    let fi = g.fns[f];
+    let n = nargs + (if recv >= 0 {
+        1
+    } else {
+        0
+    });
+    var entries: i64[>..] = [];
+    for i in 0..fi.n {
+        if !specializes(g, g.pinfo[fi.first + i].ty) {
+            continue;
+        }
+        let arg = if i < n {
+            if recv >= 0 {
+                if i == 0 {
+                    recv
+                } else {
+                    hast::at(a, args, i - 1)
+                }
+            } else {
+                hast::at(a, args, i)
+            }
+        } else {
+            param_default(a, fi, i)
+        };
+        if arg < 0 {
+            continue;
+        }
+        if ro_given(g, a, g.pinfo[fi.first + i].ty, arg) {
+            entries.push(i);
+            entries.push(0);
+            entries.push(0);
+            continue;
+        }
+        var acalls: i64[>..] = [];
+        each_ro_call(g, a, arg, 0, acalls);
+        for c in acalls {
+            entries.push(i);
+            entries.push(1);
+            entries.push(c);
+        }
+        var fwds: i64[>..] = [];
+        collect_fwd_params(g, a, src, arg, fwds);
+        for q in fwds {
+            entries.push(i);
+            entries.push(2);
+            entries.push(q);
+        }
+    }
+    g.cmask.push(g.cur);
+    g.cmask.push(f);
+    g.cmask.push(entries.len / 3);
+    for v in entries {
+        g.cmask.push(v);
+    }
+}
+
+fn propagate_ro_tuples(
+    g: Prog&,
+    a: hast::Ast&,
+    tfn: i64[>..]&,
+    tstart: i64[>..]&,
+    tlen: i64[>..]&,
+    tparams: i64[>..]&,
+    src: const u8[:] = "",
+) {
+    var more = true;
+    while more {
+        more = false;
+        let tn = tfn.len;
+        for ti in 0..tn {
+            let cf = tfn[ti];
+            let cstart = tstart[ti];
+            let clen = tlen[ti];
+            for nf in 0..g.fns.len {
+                if cf >= 0 && !g.fns[nf].generic && g.fns[nf].outer == cf && !has_ext_cmask_caller(g, nf) {
+                    if add_ro_tuple(tfn, tstart, tlen, tparams, nf, tparams[cstart..cstart + clen]) {
+                        more = true;
+                    }
+                }
+            }
+            var sk = 0;
+            while sk < g.cmask.len {
+                let site_caller = g.cmask[sk];
+                let site_callee = g.cmask[sk + 1];
+                let nent = g.cmask[sk + 2];
+                let entries = g.cmask[sk + 3..sk + 3 + 3 * nent];
+                if site_caller == cf {
+                    var ps: i64[>..] = [];
+                    site_tuple(g, a, entries, site_callee, tparams[cstart..cstart + clen], ps, src);
+                    if add_ro_tuple(tfn, tstart, tlen, tparams, site_callee, ps[..]) {
+                        more = true;
+                    }
+                }
+                sk += 3 + 3 * nent;
+            }
+        }
+    }
+}
+
+fn judge_ccond(g: Prog&, a: hast::Ast&, src: const u8[:] = "") {
+    if g.ccond.len == 0 {
+        return;
+    }
+    var tfn: i64[>..] = [];
+    var tstart: i64[>..] = [];
+    var tlen: i64[>..] = [];
+    var tparams: i64[>..] = [];
+    let empty: i64[>..] = [];
+    add_ro_tuple(tfn, tstart, tlen, tparams, -1, empty[..]);
+    for f in 0..g.fns.len {
+        if !g.fns[f].generic && g.fns[f].outer < 0 && !has_ext_cmask_caller(g, f) {
+            add_ro_tuple(tfn, tstart, tlen, tparams, f, empty[..]);
+        }
+    }
+    propagate_ro_tuples(g, a, tfn, tstart, tlen, tparams, src);
+    var seeded_dead = false;
+    for f in 0..g.fns.len {
+        if !g.fns[f].generic && g.fns[f].outer < 0 && !contains_val(tfn[..], f) {
+            add_ro_tuple(tfn, tstart, tlen, tparams, f, empty[..]);
+            seeded_dead = true;
+        }
+    }
+    if seeded_dead {
+        propagate_ro_tuples(g, a, tfn, tstart, tlen, tparams, src);
+    }
+    var ci = 0;
+    while ci < g.ccond.len {
+        let site_fn = g.ccond[ci];
+        let q_raw = g.ccond[ci + 1];
+        let rc_enc = g.ccond[ci + 2];
+        let e = g.ccond[ci + 3];
+        let vk = g.ccond[ci + 4];
+        let npj = g.ccond[ci + 5];
+        let pjs = g.ccond[ci + 6..ci + 6 + npj];
+        ci += 6 + npj;
+        let rq = if q_raw <= CP_PEND {
+            pend_param(g, q_raw)
+        } else {
+            q_raw
+        };
+        if rq < 0 {
+            continue;
+        }
+        let rcall, rslot = decode_rcall_slot(g, rc_enc);
+        if rcall < 0 {
+            continue;
+        }
+        let sl = if rslot >= 0 {
+            let ct = if g.nty[rcall] >= 0 {
+                settle(g, g.nty[rcall])
+            } else {
+                -1
+            };
+            ct >= 0 && is_tuple(g, ct) && rslot < g.structs[g.types[ct].a].n && g.types[g.flds[g.structs[g.types[ct].a].first + rslot].ty].k == TK.Slice
+        } else {
+            g.nty[rcall] >= 0 && g.types[settle(g, g.nty[rcall])].k == TK.Slice
+        };
+        if init_now_ro(g, a, rcall, sl, rslot, src) {
+            continue;
+        }
+        var bad = false;
+        for ti in 0..tfn.len {
+            if tfn[ti] != site_fn {
+                continue;
+            }
+            let ro = tparams[tstart[ti]..tstart[ti] + tlen[ti]];
+            if !contains_val(ro, rq) {
+                continue;
+            }
+            var init_ro = false;
+            for pj_raw in pjs {
+                let rpj = if pj_raw <= CP_PEND {
+                    pend_param(g, pj_raw)
+                } else {
+                    pj_raw
+                };
+                if rpj >= 0 && contains_val(ro, rpj) {
+                    init_ro = true;
+                }
+            }
+            if !init_ro {
+                bad = true;
+            }
+        }
+        if bad {
+            g.cw.push(rq / CP_FN);
+            g.cw.push(rq % CP_FN);
+            g.cw.push(e);
+            g.cw.push(vk);
+            g.cro.push(rq / CP_FN);
+            g.cro.push(rq % CP_FN);
+        }
+    }
+}

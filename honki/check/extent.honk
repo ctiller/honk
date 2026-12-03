@@ -24,6 +24,7 @@ import .roots;
 import .retroots;
 import .places;
 import .carried_from;
+import .tuples;
 
 root struct Ext {
     state: i64[>..] = [],   // per function: 0 not reached, 1 being walked, 2 walked
@@ -31,14 +32,25 @@ root struct Ext {
     req: i64[>..] = [],   // triples: a function, a target it needs active, and for a generic target the return (else -1)
 }
 
-// Whether f (or its template) is a function of target t's.
-fn is_target(g: Prog&, f: i64, t: i64) -> bool {
-    return f == t || g.fns[f].tmpl == t;
+// Whether f (or its template) is a function of target t's (including
+// sibling top-level overloads sharing __Return_f, §7.9).
+fn is_target(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, t: i64) -> bool {
+    if f == t || g.fns[f].tmpl == t {
+        return true;
+    }
+    let b = if g.fns[f].tmpl >= 0 {
+        g.fns[f].tmpl
+    } else {
+        f
+    };
+    return g.fns[t].outer < 0 && g.fns[b].outer < 0 && g.fns[t].decl >= 0 && g.fns[b].decl >= 0
+        && ns_at(g, a, a.decls[g.fns[t].decl].pos) == ns_at(g, a, a.decls[g.fns[b].decl].pos)
+        && same_name(a, src, g.fns[t].name, g.fns[b].name);
 }
 
-fn active_target(g: Prog&, x: Ext&, t: i64) -> bool {
+fn active_target(g: Prog&, a: hast::Ast&, src: const u8[:], x: Ext&, t: i64) -> bool {
     for i in 0..x.active.len {
-        if is_target(g, x.active[i], t) {
+        if is_target(g, a, src, x.active[i], t) {
             return true;
         }
     }
@@ -56,8 +68,8 @@ fn needs(x: Ext&, f: i64, t: i64, r: i64) -> bool {
     return false;
 }
 
-fn need(g: Prog&, x: Ext&, f: i64, t: i64, r: i64) {
-    if !is_target(g, f, t) && !needs(x, f, t, r) {
+fn need(g: Prog&, a: hast::Ast&, src: const u8[:], x: Ext&, f: i64, t: i64, r: i64) {
+    if !is_target(g, a, src, f, t) && !needs(x, f, t, r) {
         x.req.push(f);
         x.req.push(t);
         x.req.push(r);
@@ -65,13 +77,13 @@ fn need(g: Prog&, x: Ext&, f: i64, t: i64, r: i64) {
 }
 
 // The innermost active function of target t's, f (being walked) first.
-fn innermost(g: Prog&, x: Ext&, f: i64, t: i64) -> i64 {
-    if is_target(g, f, t) {
+fn innermost(g: Prog&, a: hast::Ast&, src: const u8[:], x: Ext&, f: i64, t: i64) -> i64 {
+    if is_target(g, a, src, f, t) {
         return f;
     }
     var i = x.active.len - 1;
     while i >= 0 {
-        if is_target(g, x.active[i], t) {
+        if is_target(g, a, src, x.active[i], t) {
             return x.active[i];
         }
         i--;
@@ -177,7 +189,11 @@ fn check_generic_from(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, vals:
     // (through blocks calling it, as their parameters record): v is checked
     // against it as a returned value is, a place of its pointee binding it
     // (§7.9, §7.3).
-    var u = -1;
+    var u = if g.cur >= 0 && g.fns[g.cur].tmpl == f {
+        g.cur
+    } else {
+        -1
+    };
     var b = g.cur;
     var steps = 0;
     while u < 0 && b >= 0 && g.fns[b].blk >= 0 && g.fns[b].n >= 1 && steps < 64 {
@@ -188,17 +204,21 @@ fn check_generic_from(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, vals:
         b = c;
         steps++;
     }
+    if check_generic_from_tuple(g, a, src, pos, vals, u) {
+        return;
+    }
     let rt = if u >= 0 && vals.n == 1 {
         g.fns[u].ret
     } else {
         -1
     };
-    if rt >= 0 && g.types[rt].k == TK.Ref {
+    if rt >= 0 && (g.types[rt].k == TK.Ref || g.types[rt].k == TK.Opt) {
         let v = hast::at(a, vals, 0);
         from_value(g, a, src, v, rt);
+        note_ro_return_to(g, a, u, rt, v);
         // (its root joins that instance's returns': one its own parameter
         // gives the block, as the call of it gives that parameter)
-        if !failed(g) && !from_param_root(g, a, v, u) {
+        if !failed(g) && g.cur != u && !is_null(a, v) && !from_param_root(g, a, v, u) {
             unsupported(g, pos, "a reference returned from a generic function by a block, rooted other than at what that function gives the block");
         }
         consume(g, a, src, v);
@@ -209,6 +229,16 @@ fn check_generic_from(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, vals:
         let vt = settle(g, check(g, a, src, v, -1));
         if vt == g.t_f64 && (float_adapts(g, a, v) || adapt_ident(g, a, src, v)) {
             mark_fadapt(g, a, v, 0);
+        }
+        if !failed(g) && u < 0 && g.cur != f {
+            let cm = if holds_view(g, vt) {
+                dest_mode(g, vt)
+            } else {
+                0
+            };
+            if !carried_leaves(g, a, f, v, pos, 0, cm) {
+                g.gen_from_bad.push(v);
+            }
         }
         consume(g, a, src, v);
     }
@@ -242,30 +272,56 @@ fn from_param_root(g: Prog&, a: hast::Ast&, v: i64, u: i64) -> bool {
     return true;
 }
 
-// Return r of several values reaching specialization s, whose result is
-// that many: each a fixed-size value that converts to its result's type
-// (§7.3) is judged; anything else is not defined yet.
 fn generic_from_many(g: Prog&, a: hast::Ast&, r: i64, s: i64, vals: hast::List) -> bool {
-    let rt = g.fns[s].ret;
-    var ok = rt >= 0 && g.types[rt].k == TK.Struct;
-    let si = if ok {
-        g.structs[g.types[rt].a]
-    } else {
-        g.structs[0]
-    };
-    ok = ok && si.name == -1 && si.decl == -1 && si.n == vals.n;
-    for i in 0..vals.n {
-        if !ok {
-            break;
-        }
-        let vt0 = g.nty[hast::at(a, vals, i)];
-        let ft = g.flds[si.first + i].ty;
-        ok = vt0 >= 0 && !non_fixed(g, settle(g, vt0)) && returns_as(g, settle(g, vt0), ft);
+    return generic_from_many_tuple(g, a, r, s, vals);
+}
+
+fn bind_generic_ref_leaf(g: Prog&, a: hast::Ast&, e: i64, rt: i64) -> bool {
+    if e < 0 || failed(g) || g.nty[e] == g.t_never {
+        return true;
     }
-    if !ok {
-        unsupported(g, a.nodes[r].pos, "returning several values from a generic function");
+    match a.nodes[e].e {
+        Block b => {
+            return bind_generic_ref_leaf(g, a, b.tail, rt);
+        },
+        If x => {
+            return bind_generic_ref_leaf(g, a, x.then_b, rt) && bind_generic_ref_leaf(g, a, x.else_b, rt);
+        },
+        Match m => {
+            for i in 0..m.arms.n {
+                if !bind_generic_ref_leaf(g, a, a.arms[hast::at(a, m.arms, i)].body, rt) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        ProofBy p => {
+            return bind_generic_ref_leaf(g, a, p.expr, rt);
+        },
+        _ => {},
     }
-    return ok;
+    let lt = settle(g, g.nty[e]);
+    if g.types[lt].k == TK.Ref {
+        return true;
+    }
+    if !is_place(g, a, e) {
+        error(g, a.nodes[e].pos, "a reference result names storage: a variable, field or element");
+        return false;
+    }
+    if g.types[rt].b >= 2 && !is_varint(g, g.types[rt].a) && (ref_of_read_only(g, a, e) || read_only_path(g, a, e)) {
+        error(g, a.nodes[e].pos, "a writable reference result cannot name read-only storage");
+        return false;
+    }
+    g.nwant[e] = true;
+    return true;
+}
+
+fn bind_generic_ref_from(g: Prog&, a: hast::Ast&, s: i64, rt: i64, v1: i64, owner_f: i64 = -2) -> bool {
+    if !bind_generic_ref_leaf(g, a, v1, rt) {
+        return false;
+    }
+    note_ro_return_to(g, a, s, rt, v1, owner_f);
+    return !failed(g);
 }
 
 // Whether a value of type v converts to result type rt where returned
@@ -310,14 +366,29 @@ fn generic_from_ok(g: Prog&, a: hast::Ast&, src: const u8[:], r: i64, s: i64, po
         },
         _ => {}
     }
+    let ow = ret_owner_fn(g, r);
+    if v1 >= 0 {
+        note_ro_return_to(g, a, s, rt, v1, ow);
+    }
     if v1 >= 0 && g.nwant[v1] {
-        if rt >= 0 && g.types[rt].k == TK.Ref && vt == settle(g, g.types[rt].a) {
+        if rt >= 0 && (g.types[rt].k == TK.Ref || g.types[rt].k == TK.Opt) && vt == settle(g, g.types[rt].a) {
             return true;
         }
         unsupported(g, pos, "a return from a generic function reaching specializations with different results");
         return false;
     }
-    if vt >= 0 && rt >= 0 && returns_as(g, vt, rt) {
+    if v1 >= 0 && rt >= 0 && (g.types[rt].k == TK.Ref || g.types[rt].k == TK.Opt) {
+        for bad in g.gen_from_bad {
+            if bad == v1 {
+                error(g, a.nodes[r].pos, "a long-distance return may only carry references to globals or static data");
+                return false;
+            }
+        }
+    }
+    if v1 >= 0 && rt >= 0 && (g.types[rt].k == TK.Ref || (g.types[rt].k == TK.Opt && !is_null(a, v1) && g.types[vt].k != TK.Opt)) && vt == settle(g, g.types[rt].a) {
+        return bind_generic_ref_from(g, a, s, rt, v1, ow);
+    }
+    if vt >= 0 && rt >= 0 && (returns_as(g, vt, rt) || ro_opt_widens(g, vt, rt)) {
         return copies_none(g, a, src, r, rt, pos);
     }
     if vt < 0 || rt < 0 {
@@ -393,22 +464,22 @@ fn extent_walk(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, e: i64, x: Ext
         Return r => {
             if r.from.tok >= 0 && g.nx[e] >= 0 {
                 let t = g.nx[e];
-                if !is_target(g, f, t) && !active_target(g, x, t) {
+                if !is_target(g, a, src, f, t) && !active_target(g, a, src, x, t) {
                     var m: u8[>..] = [];
                     format(m, f"return from {name_text(a, src, r.from.tok)}: no enclosing call of {name_text(a, src, r.from.tok)} on this compile-time call path");
                     error(g, a.nodes[e].pos, m);
                     return;
                 }
                 let gen = g.fns[t].generic;
+                let tgt = innermost(g, a, src, x, f, t);
+                if tgt >= 0 && r.vals.n >= 1 {
+                    note_ro_return_vals_to(g, a, tgt, r.vals, f);
+                }
                 // (Returning from itself, a specialization's own result.)
-                if gen && is_target(g, f, t) && !generic_from_ok(g, a, src, e, f, a.nodes[e].pos) {
+                if tgt >= 0 && (gen || tgt != t) && !generic_from_ok(g, a, src, e, tgt, a.nodes[e].pos) {
                     return;
                 }
-                need(g, x, f, t, if gen {
-                    e
-                } else {
-                    -1
-                });
+                need(g, a, src, x, f, t, e);
             }
         },
         _ => {},
@@ -436,16 +507,25 @@ fn extent_walk(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, e: i64, x: Ext
         if x.req[i] == h {
             let t = x.req[i + 1];
             let r = x.req[i + 2];
-            if !is_target(g, f, t) && !active_target(g, x, t) {
+            if !is_target(g, a, src, f, t) && !active_target(g, a, src, x, t) {
                 var m: u8[>..] = [];
                 format(m, f"call to {cyc_name(g, a, src, h)} requires an enclosing call of {cyc_name(g, a, src, t)}");
                 error(g, a.nodes[e].pos, m);
                 return;
             }
-            if r >= 0 && !generic_from_ok(g, a, src, r, innermost(g, x, f, t), a.nodes[e].pos) {
+            let tgt = innermost(g, a, src, x, f, t);
+            if r >= 0 && tgt >= 0 {
+                match a.nodes[r].e {
+                    Return rv => {
+                        note_ro_return_vals_to(g, a, tgt, rv.vals, ret_owner_fn(g, r));
+                    },
+                    _ => {},
+                }
+            }
+            if r >= 0 && tgt >= 0 && (g.fns[t].generic || tgt != t) && !generic_from_ok(g, a, src, r, tgt, a.nodes[e].pos) {
                 return;
             }
-            need(g, x, f, t, r);
+            need(g, a, src, x, f, t, r);
         }
         i += 3;
     }
@@ -463,16 +543,110 @@ fn extent_fn(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, x: Ext&, c: Cyc&
     x.state[f] = 2;
 }
 
+fn propagate_from_walk(g: Prog&, a: hast::Ast&, src: const u8[:], tgt: i64, e: i64, seen: i64[>..]&, c: Cyc&) {
+    if e < 0 {
+        return;
+    }
+    match a.nodes[e].e {
+        FunVal _ => {
+            return;
+        },
+        DeclStmt _ => {
+            return;
+        },
+        Return r => {
+            if r.from.tok >= 0 && r.vals.n >= 1 && g.nx[e] >= 0 && is_target(g, a, src, tgt, g.nx[e]) {
+                if g.fns[g.nx[e]].generic || tgt != g.nx[e] {
+                    generic_from_ok(g, a, src, e, tgt, a.nodes[e].pos);
+                }
+                note_ro_return_vals_to(g, a, tgt, r.vals, ret_owner_fn(g, e));
+            }
+        },
+        _ => {},
+    }
+    let mark = c.kid.len;
+    kids(a, e, c);
+    let n = c.kid.len - mark;
+    for i in 0..n {
+        propagate_from_walk(g, a, src, tgt, c.kid[mark + i], seen, c);
+    }
+    c.kid.resize(mark);
+    let h = callee_of(g, a, e);
+    if h < 0 || is_target(g, a, src, h, tgt) {
+        return;
+    }
+    for s in seen {
+        if s == h {
+            return;
+        }
+    }
+    seen.push(h);
+    propagate_from_walk(g, a, src, tgt, fn_body(g, a, h), seen, c);
+}
+
+fn propagate_from_ro(g: Prog&, a: hast::Ast&, src: const u8[:], visited: const i64[:]) {
+    var rets: i64[>..] = [];
+    for e in 0..a.nodes.len {
+        match a.nodes[e].e {
+            Return r => {
+                if r.from.tok >= 0 && r.vals.n >= 1 && g.nx[e] >= 0 {
+                    rets.push(g.nx[e]);
+                }
+            },
+            _ => {},
+        }
+    }
+    if rets.len == 0 {
+        return;
+    }
+    var c = Cyc {};
+    for f in 0..g.fns.len {
+        if f < visited.len && visited[f] != 0 {
+            continue;
+        }
+        let rt = g.fns[f].ret;
+        if g.fns[f].generic || rt < 0 || (g.types[rt].k != TK.Ref && g.types[rt].k != TK.Opt && !is_tuple(g, rt)) {
+            continue;
+        }
+        var match_any = false;
+        for t in rets {
+            if is_target(g, a, src, f, t) {
+                match_any = true;
+            }
+        }
+        if !match_any {
+            continue;
+        }
+        var seen: i64[>..] = [f];
+        propagate_from_walk(g, a, src, f, fn_body(g, a, f), seen, c);
+    }
+}
+
 fn check_extents(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    check_overload_from_rets(g, a, src);
+    if failed(g) {
+        return;
+    }
     var x = Ext {};
     var c = Cyc {};
     for f in 0..g.fns.len {
         x.state.push(0);
     }
-    for f in 0..g.fns.len {
-        if g.fns[f].kind == hast::FnKind.Program && !g.fns[f].generic {
-            extent_fn(g, a, src, f, x, c);
+    var more = true;
+    while more && !failed(g) {
+        let prev_req = x.req.len;
+        for f in 0..g.fns.len {
+            x.state[f] = 0;
         }
+        for f in 0..g.fns.len {
+            if g.fns[f].kind == hast::FnKind.Program && !g.fns[f].generic {
+                extent_fn(g, a, src, f, x, c);
+            }
+        }
+        more = x.req.len > prev_req;
+    }
+    if !failed(g) {
+        propagate_from_ro(g, a, src, x.state[..]);
     }
 }
 
@@ -539,6 +713,15 @@ fn copies_none(g: Prog&, a: hast::Ast&, src: const u8[:], r: i64, rt: i64, pos: 
 // The value v of a `return ... from` a function with result rt: a
 // reference result binds one, as a plain return does (§7.3, §7.9).
 fn from_value(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, rt: i64) {
+    if rt >= 0 && g.types[rt].k == TK.Opt && !is_null(a, v) {
+        let t = check_opt_ret(g, a, src, v, rt);
+        if t != g.t_never && g.types[settle(g, t)].k != TK.Opt {
+            want_ref(g, a, src, v, mk(g, TK.Ref, g.types[rt].a, g.types[rt].b));
+        } else if t != g.t_never && !widens(g, t, rt) && !ro_opt_widens(g, t, rt) && !failed(g) {
+            mismatch(g, a, src, a.nodes[v].pos, rt, t);
+        }
+        return;
+    }
     if rt < 0 || g.types[rt].k != TK.Ref {
         expect(g, a, src, v, rt);
         return;

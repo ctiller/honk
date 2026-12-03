@@ -1,0 +1,721 @@
+// Higher-order block-parameter return reachability and read-only block
+// parameter propagation helpers (language §7.6, §9.5).
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .places;
+import .generic;
+import .overload;
+import .funval;
+import .names;
+import .cycles;
+import .constness;
+import .leafroot;
+
+fn find_single_fn(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64, min_args: i64, has_trailing: bool) -> i64 {
+    var hit = -1;
+    for k in 0..g.fns.len {
+        let fi = g.fns[k];
+        if fi.outer >= 0 || fi.tmpl >= 0 || fi.name < 0 || !same_name(a, src, fi.name, tok) {
+            continue;
+        }
+        if !fi.generic {
+            if has_trailing || fi.n < min_args {
+                continue;
+            }
+            var defs_ok = true;
+            for j in min_args..fi.n {
+                if param_default(a, fi, j) < 0 {
+                    defs_ok = false;
+                }
+            }
+            if !defs_ok {
+                continue;
+            }
+        } else {
+            let fvw = fnval_generics(a, src, fi.decl, 0);
+            if has_trailing && fvw < 1 {
+                continue;
+            }
+            let min_val = if min_args > fvw {
+                min_args - fvw
+            } else {
+                0
+            };
+            if fi.n < min_val {
+                continue;
+            }
+        }
+        if hit >= 0 {
+            return -1;
+        }
+        hit = k;
+    }
+    return hit;
+}
+
+fn call_callee_fn(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, callee: i64, nargs: i64, has_trailing: bool) -> i64 {
+    if e < g.nres.len && (g.nres[e] == R_FN || g.nres[e] == R_METHOD) && g.naux[e] >= 0 && g.naux[e] < g.fns.len {
+        return g.naux[e];
+    }
+    match a.nodes[callee].e {
+        Ident cq => {
+            if cq.name.parts == 1 {
+                return find_single_fn(g, a, src, cq.name.tok, nargs, has_trailing);
+            }
+        },
+        Dot d => {
+            return find_single_fn(g, a, src, d.name, nargs + 1, has_trailing);
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+fn call_arg_at(g: Prog&, a: hast::Ast&, ce: i64, callee: i64, args: hast::List, cf: i64, hj: i64) -> i64 {
+    let recv = match a.nodes[callee].e {
+        Dot d => {
+            d.obj
+        },
+        _ => {
+            -1
+        }
+    };
+    let extra = if ce < g.nres.len && g.nres[ce] != 0 {
+        if g.nres[ce] == R_METHOD && recv >= 0 {
+            1
+        } else {
+            0
+        }
+    } else if recv >= 0 {
+        1
+    } else {
+        0
+    };
+    if hj < extra {
+        return recv;
+    }
+    if hj - extra < args.n {
+        return hast::at(a, args, hj - extra);
+    }
+    return param_default(a, g.fns[cf], hj);
+}
+
+fn push_block_param_args(g: Prog&, a: hast::Ast&, f: i64, calls: const i64[:], dtok: i64, work: i64[>..]&) -> i64 {
+    var matched = false;
+    var pushed = 0;
+    for bf in 0..g.fns.len {
+        let bfi = g.fns[bf];
+        if bfi.blk < 0 {
+            continue;
+        }
+        for pi in 0..bfi.n {
+            let bp = g.pinfo[bfi.first + pi];
+            if bp.name != dtok {
+                continue;
+            }
+            matched = true;
+            if bfi.blk < g.blks.len && g.blks[bfi.blk].return_to != f {
+                continue;
+            }
+            if bfi.ptemp || bp.evid < 0 || bp.from < 0 {
+                return 2;
+            }
+            for ce in calls {
+                if ce < g.naux.len && g.naux[ce] == bp.evid {
+                    match a.nodes[ce].e {
+                        Call c => {
+                            let ax = call_arg_at(g, a, ce, c.callee, c.args, bp.evid, bp.from);
+                            if ax < 0 {
+                                return 2;
+                            }
+                            work.push(ax);
+                            pushed++;
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+    if !matched {
+        return 0;
+    }
+    return if pushed > 0 {
+        1
+    } else {
+        2
+    };
+}
+
+fn find_hof_fv_gen(g: Prog&, a: hast::Ast&, src: const u8[:], cf: i64, c: hast::Expr, fv_nd: i64, arg_idx: i64) -> i64 {
+    let hfd = fn_decl_of(a, g.fns[cf].decl);
+    let gens = fn_generics(a, g.fns[cf].decl);
+    if hfd.body < 0 || gens.n == 0 {
+        return -1;
+    }
+    if !g.fns[cf].generic && g.fns[cf].targs >= 0 {
+        for gk in 0..gens.n {
+            let tv = g.targs[g.fns[cf].targs + gk].ty;
+            if tv <= -2 && fbind_kind(tv) == 0 {
+                let bi = fbind_x(tv);
+                if bi >= 0 && bi < g.blks.len && g.blks[bi].node == fv_nd {
+                    return a.generics[hast::at(a, gens, gk)].name;
+                }
+            }
+        }
+    }
+    var ntyargs = 0;
+    var nargs = 0;
+    var trailing = -1;
+    match c {
+        Call cx => {
+            ntyargs = cx.tyargs.n;
+            nargs = cx.args.n;
+            trailing = cx.trailing;
+        },
+        _ => {
+            return -1;
+        },
+    }
+    var fv_gens: i64[>..] = [];
+    for gk in ntyargs..gens.n {
+        let gp = a.generics[hast::at(a, gens, gk)];
+        var named = gp.default >= 0;
+        for i in 0..hfd.params.n {
+            if mentions(a, src, a.params[hast::at(a, hfd.params, i)].ty, gp.name) {
+                named = true;
+            }
+        }
+        if !named {
+            fv_gens.push(gp.name);
+        }
+    }
+    if trailing == fv_nd && fv_gens.len >= 1 {
+        return fv_gens[fv_gens.len - 1];
+    }
+    if arg_idx >= 0 {
+        let from_end = (nargs - arg_idx) + (if trailing >= 0 {
+            1
+        } else {
+            0
+        });
+        if from_end >= 1 && from_end <= fv_gens.len {
+            return fv_gens[fv_gens.len - from_end];
+        }
+    }
+    return -1;
+}
+
+fn resolve_funval_param(
+    g: Prog&,
+    a: hast::Ast&,
+    src: const u8[:],
+    funvals: const i64[:],
+    calls: const i64[:],
+    e: i64,
+    qtok: i64,
+    work: i64[>..]&,
+) -> i64 {
+    var best_fv = -1;
+    var best_span = -1;
+    var best_pi = -1;
+    for fv_nd in funvals {
+        if a.nodes[fv_nd].pos <= a.nodes[e].pos && a.nodes[e].end <= a.nodes[fv_nd].end {
+            match a.nodes[fv_nd].e {
+                FunVal fv => {
+                    if fv.explicit {
+                        for i in 0..fv.params.n {
+                            if same_name(a, src, a.params[hast::at(a, fv.params, i)].name, qtok) {
+                                let sp = a.nodes[fv_nd].end - a.nodes[fv_nd].pos;
+                                if best_fv < 0 || sp < best_span {
+                                    best_fv = fv_nd;
+                                    best_span = sp;
+                                    best_pi = i;
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    if best_fv < 0 {
+        return 0;
+    }
+    var hit_ce = -1;
+    var arg_idx = -1;
+    for ce in calls {
+        match a.nodes[ce].e {
+            Call c => {
+                if c.trailing == best_fv {
+                    if hit_ce >= 0 {
+                        return 2;
+                    }
+                    hit_ce = ce;
+                }
+                for ai in 0..c.args.n {
+                    if hast::at(a, c.args, ai) == best_fv {
+                        if hit_ce >= 0 {
+                            return 2;
+                        }
+                        hit_ce = ce;
+                        arg_idx = ai;
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if hit_ce < 0 {
+        return 2;
+    }
+    var c_callee = -1;
+    var c_args = hast::List { first: 0, n: 0 };
+    var c_trailing = -1;
+    match a.nodes[hit_ce].e {
+        Call c => {
+            c_callee = c.callee;
+            c_args = c.args;
+            c_trailing = c.trailing;
+        },
+        _ => {
+            return 2;
+        },
+    }
+    let cf = call_callee_fn(g, a, src, hit_ce, c_callee, c_args.n, c_trailing >= 0);
+    if cf < 0 || g.fns[cf].decl < 0 {
+        return 2;
+    }
+    let gname = find_hof_fv_gen(g, a, src, cf, a.nodes[hit_ce].e, best_fv, arg_idx);
+    if gname < 0 {
+        return 2;
+    }
+    let hfd = fn_decl_of(a, g.fns[cf].decl);
+    var cyc = Cyc {};
+    var stk: i64[>..] = [hfd.body];
+    var hvds: i64[>..] = [];
+    var fcalls: i64[>..] = [];
+    var at = 0;
+    while at < stk.len {
+        let nd = stk[at];
+        at++;
+        if nd < 0 {
+            continue;
+        }
+        match a.nodes[nd].e {
+            DeclStmt _ => {
+                continue;
+            },
+            VarDecl _ => {
+                hvds.push(nd);
+            },
+            Call fc => {
+                var is_fcall = false;
+                match a.nodes[fc.callee].e {
+                    Ident fq => {
+                        if fq.name.parts == 1 && same_name(a, src, fq.name.tok, gname) {
+                            is_fcall = true;
+                        }
+                    },
+                    _ => {},
+                }
+                if is_fcall {
+                    fcalls.push(nd);
+                    for ai in 0..fc.args.n {
+                        stk.push(hast::at(a, fc.args, ai));
+                    }
+                    if fc.trailing >= 0 {
+                        stk.push(fc.trailing);
+                    }
+                    continue;
+                }
+            },
+            Ident iq => {
+                if iq.name.parts == 1 && same_name(a, src, iq.name.tok, gname) {
+                    return 2;
+                }
+            },
+            _ => {},
+        }
+        let mark = cyc.kid.len;
+        kids(a, nd, cyc);
+        for i in mark..cyc.kid.len {
+            stk.push(cyc.kid[i]);
+        }
+        cyc.kid.resize(mark);
+    }
+    var pushed = 0;
+    for fc_nd in fcalls {
+        match a.nodes[fc_nd].e {
+            Call fc => {
+                if best_pi >= fc.args.n {
+                    return 2;
+                }
+                let farg = hast::at(a, fc.args, best_pi);
+                match a.nodes[farg].e {
+                    Ident faq => {
+                        if faq.name.parts != 1 {
+                            return 2;
+                        }
+                        for vnd in hvds {
+                            if !in_scope_vd(a, hfd.body, vnd, a.nodes[farg].pos) {
+                                continue;
+                            }
+                            match a.nodes[vnd].e {
+                                VarDecl vd => {
+                                    for vi in 0..vd.names.n {
+                                        if same_name(a, src, hast::at(a, vd.names, vi), faq.name.tok) {
+                                            return 2;
+                                        }
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                        var hj = -1;
+                        for pi in 0..hfd.params.n {
+                            if same_name(a, src, a.params[hast::at(a, hfd.params, pi)].name, faq.name.tok) {
+                                hj = pi;
+                            }
+                        }
+                        if hj < 0 {
+                            return 2;
+                        }
+                        let ax = call_arg_at(g, a, hit_ce, c_callee, c_args, cf, hj);
+                        if ax < 0 {
+                            return 2;
+                        }
+                        work.push(ax);
+                        pushed++;
+                    },
+                    _ => {
+                        return 2;
+                    },
+                }
+            },
+            _ => {},
+        }
+    }
+    return if pushed > 0 {
+        1
+    } else {
+        2
+    };
+}
+
+fn cro_reaches_without_fn(g: Prog&, avoid_f: i64, target_f: i64, target_p: i64) -> bool {
+    var qf: i64[>..] = [];
+    var qp: i64[>..] = [];
+    for i in 0..g.cro.len / 2 {
+        let cf0 = g.cro[2 * i];
+        let raw = g.cro[2 * i + 1];
+        let cp0 = if raw < 0 {
+            -1 - raw
+        } else {
+            raw
+        };
+        if cf0 == avoid_f {
+            continue;
+        }
+        qf.push(cf0);
+        qp.push(cp0);
+    }
+    var at = 0;
+    while at < qf.len {
+        let f0 = qf[at];
+        let p0 = qp[at];
+        at++;
+        if f0 == target_f && p0 == target_p {
+            return true;
+        }
+        for j in 0..g.cf.len / 4 {
+            if g.cf[4 * j] == f0 && g.cf[4 * j + 1] == p0 {
+                let nf = g.cf[4 * j + 2];
+                let raw_np = g.cf[4 * j + 3];
+                let np = if raw_np < 0 {
+                    -1 - raw_np
+                } else {
+                    raw_np
+                };
+                if nf == avoid_f {
+                    continue;
+                }
+                var seen = false;
+                for k in 0..qf.len {
+                    if qf[k] == nf && qp[k] == np {
+                        seen = true;
+                    }
+                }
+                if !seen {
+                    qf.push(nf);
+                    qp.push(np);
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn encode_rcall_slot(g: Prog&, rcall: i64, rslot: i64) -> i64 {
+    if rcall < 0 || rslot < 0 {
+        return rcall;
+    }
+    for i in 0..g.tslot_calls.len / 2 {
+        if g.tslot_calls[2 * i] == rcall && g.tslot_calls[2 * i + 1] == rslot {
+            return -1 - i;
+        }
+    }
+    let idx = g.tslot_calls.len / 2;
+    g.tslot_calls.push(rcall);
+    g.tslot_calls.push(rslot);
+    return -1 - idx;
+}
+
+fn decode_rcall_slot(g: Prog&, enc: i64) -> i64, i64 {
+    if enc >= 0 {
+        return enc, -1;
+    }
+    let idx = -1 - enc;
+    if idx >= 0 && 2 * idx + 1 < g.tslot_calls.len {
+        return g.tslot_calls[2 * idx], g.tslot_calls[2 * idx + 1];
+    }
+    return -1, -1;
+}
+
+fn encode_fn_slot(g: Prog&, f: i64, ri: i64) -> i64 {
+    let slot = if ri < 0 {
+        0
+    } else {
+        ri
+    };
+    for i in 0..g.fn_slots.len / 2 {
+        if g.fn_slots[2 * i] == f && g.fn_slots[2 * i + 1] == slot {
+            return i;
+        }
+    }
+    let idx = g.fn_slots.len / 2;
+    g.fn_slots.push(f);
+    g.fn_slots.push(slot);
+    return idx;
+}
+
+fn decode_fn_slot(g: Prog&, code: i64) -> i64, i64 {
+    if code >= 0 && 2 * code + 1 < g.fn_slots.len {
+        return g.fn_slots[2 * code], g.fn_slots[2 * code + 1];
+    }
+    return -1, 0;
+}
+
+fn set_slot_reach(g: Prog&, key: i64, i: i64, bits: i64) {
+    for m in 0..g.pinfo_ret_s.len / 3 {
+        if g.pinfo_ret_s[3 * m] == key && g.pinfo_ret_s[3 * m + 1] == i {
+            g.pinfo_ret_s[3 * m + 2] = bits;
+            return;
+        }
+    }
+    g.pinfo_ret_s.push(key);
+    g.pinfo_ret_s.push(i);
+    g.pinfo_ret_s.push(bits);
+}
+
+fn slot_reach_lookup(g: Prog&, key: i64, j: i64, must: bool) -> bool {
+    let bit = if must {
+        2
+    } else {
+        1
+    };
+    for i in 0..g.pinfo_ret_s.len / 3 {
+        if g.pinfo_ret_s[3 * i] == key && g.pinfo_ret_s[3 * i + 1] == j {
+            return (g.pinfo_ret_s[3 * i + 2] & bit) != 0;
+        }
+    }
+    return !must;
+}
+
+fn dest_rcall_slot(g: Prog&, a: hast::Ast&, dest: i64) -> i64, i64 {
+    if dest < 0 {
+        return -1, -1;
+    }
+    match a.nodes[dest].e {
+        Ident _ => {
+            if g.nres[dest] == R_UPVAL {
+                let u = upvalue_scope(g, dest);
+                return if u >= 0 {
+                    g.snaps[u].rcall
+                } else {
+                    -1
+                }, if u >= 0 {
+                    g.snaps[u].rslot
+                } else {
+                    -1
+                };
+            }
+            let k = scope_of(g, dest);
+            return if k >= 0 {
+                g.scopes[k].rcall
+            } else {
+                -1
+            }, if k >= 0 {
+                g.scopes[k].rslot
+            } else {
+                -1
+            };
+        },
+        _ => {},
+    }
+    return -1, -1;
+}
+
+fn tok_rcall_slot(g: Prog&, a: hast::Ast&, rt: i64) -> i64, i64 {
+    let dr, ds = dest_rcall_slot(g, a, rt);
+    if dr >= 0 {
+        return dr, ds;
+    }
+    let dtok = if rt >= 0 && rt < g.ndecl.len && g.ndecl[rt] >= 0 {
+        g.ndecl[rt]
+    } else {
+        -1
+    };
+    if dtok >= 0 {
+        var k = g.scopes.len - 1;
+        while k >= g.sfloor {
+            if !g.scopes[k].fnv && g.scopes[k].name == dtok {
+                return g.scopes[k].rcall, g.scopes[k].rslot;
+            }
+            k--;
+        }
+        var f = g.cur;
+        while f >= 0 && g.fns[f].outer >= 0 {
+            let fi = g.fns[f];
+            var u = fi.snap_first + fi.snap_n - 1;
+            while u >= fi.snap_first {
+                if !g.snaps[u].fnv && g.snaps[u].name == dtok {
+                    return g.snaps[u].rcall, g.snaps[u].rslot;
+                }
+                u--;
+            }
+            f = fi.outer;
+        }
+    }
+    return -1, -1;
+}
+
+fn node_owner_fn(g: Prog&, a: hast::Ast&, cur_f: i64, nd: i64) -> i64 {
+    if cur_f < 0 || nd < 0 || nd >= a.nodes.len {
+        return cur_f;
+    }
+    let npos = a.nodes[nd].pos;
+    var anc = cur_f;
+    while anc >= 0 {
+        let b = fn_body(g, a, anc);
+        if b >= 0 && a.nodes[b].pos <= npos && npos <= a.nodes[b].end {
+            return anc;
+        }
+        anc = g.fns[anc].outer;
+    }
+    return cur_f;
+}
+
+fn tok_rcall(g: Prog&, a: hast::Ast&, rt: i64) -> i64 {
+    let rc, _ = tok_rcall_slot(g, a, rt);
+    return rc;
+}
+
+fn tok_cparam(g: Prog&, rt: i64) -> i64 {
+    if rt >= 0 && rt < g.nres.len {
+        if g.nres[rt] == R_UPVAL {
+            let u = upvalue_scope(g, rt);
+            if u >= 0 {
+                let cp = g.snaps[u].cparam;
+                if cp >= 0 || cp <= CP_PEND {
+                    return cp;
+                }
+            }
+        } else if g.nres[rt] == R_LOCAL {
+            let k = scope_of(g, rt);
+            if k >= 0 {
+                let cp = g.scopes[k].cparam;
+                if cp >= 0 || cp <= CP_PEND {
+                    return cp;
+                }
+            }
+        }
+    }
+    let dtok = if rt >= 0 && rt < g.ndecl.len && g.ndecl[rt] >= 0 {
+        g.ndecl[rt]
+    } else {
+        -1
+    };
+    if dtok < 0 {
+        return -1;
+    }
+    var k = g.scopes.len - 1;
+    while k >= g.sfloor {
+        if !g.scopes[k].fnv && g.scopes[k].name == dtok {
+            let cp = g.scopes[k].cparam;
+            if cp >= 0 || cp <= CP_PEND {
+                return cp;
+            }
+        }
+        k--;
+    }
+    var f = g.cur;
+    while f >= 0 && g.fns[f].outer >= 0 {
+        let fi = g.fns[f];
+        var u = fi.snap_first + fi.snap_n - 1;
+        while u >= fi.snap_first {
+            if !g.snaps[u].fnv && g.snaps[u].name == dtok {
+                let cp = g.snaps[u].cparam;
+                if cp >= 0 || cp <= CP_PEND {
+                    return cp;
+                }
+            }
+            u--;
+        }
+        f = fi.outer;
+    }
+    return -1;
+}
+
+fn ident_ro_for_fn(g: Prog&, a: hast::Ast&, f: i64, owner_f: i64, x: i64) -> bool {
+    if f < 0 || f >= g.fns.len || owner_f < -1 || owner_f >= g.fns.len {
+        return false;
+    }
+    let decl_fn, dtok = ident_decl_fn_tok(g, a, owner_f, x);
+    if decl_fn < -1 || decl_fn >= g.fns.len || dtok < 0 {
+        return false;
+    }
+    if decl_fn >= 0 {
+        let dfi = g.fns[decl_fn];
+        for pi in 0..dfi.n {
+            if g.pinfo[dfi.first + pi].name == dtok {
+                return decl_fn != f && cro_reaches_without_fn(g, f, decl_fn, pi);
+            }
+        }
+    }
+    var idx = sc_head_of(g, decl_fn);
+    while idx >= 0 {
+        if g.sc_params[idx] == dtok {
+            let q_raw = g.sc_params[idx + 1];
+            let rq = if q_raw <= CP_PEND {
+                pend_param(g, q_raw)
+            } else {
+                q_raw
+            };
+            if rq >= 0 {
+                let bf = rq / CP_FN;
+                let pi = rq % CP_FN;
+                if bf != f && cro_reaches_without_fn(g, f, bf, pi) {
+                    return true;
+                }
+            }
+        }
+        idx = g.sc_params[idx + 2];
+    }
+    return false;
+}

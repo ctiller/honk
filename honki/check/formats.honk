@@ -5,6 +5,16 @@ import .types;
 import .expr;
 import .array;
 import .relref;
+import .decls;
+import .constness;
+import .places;
+import .condstore;
+import .retparams;
+import .retparams_blk;
+import .tuples;
+import .roslot;
+import .leafroot;
+import .cycles;
 
 // The overload `fn format(out: u8[>..]&, v: T)` for type t, or -1 (§3.7).
 fn fmt_fn(g: Prog&, t: i64) -> i64 {
@@ -287,4 +297,399 @@ fn hooked_part(g: Prog&, t: i64, seen: i64[>..]&, depth: i64) -> i64 {
         }
     }
     return -1;
+}
+
+fn note_fmt_ro_cmask(g: Prog&, f: i64) {
+    g.cmask.push(g.cur);
+    g.cmask.push(f);
+    g.cmask.push(1);
+    g.cmask.push(1);
+    g.cmask.push(0);
+    g.cmask.push(0);
+}
+
+fn render_defer_walk(g: Prog&, t: i64, rcalls: const i64[:], fwds: const i64[:], seen: i64[>..]&) {
+    if listed_type(seen, t) {
+        return;
+    }
+    seen.push(t);
+    if is_varint(g, t) {
+        return;
+    }
+    let f = fmt_fn(g, t);
+    if f >= 0 {
+        let pt = g.types[g.pinfo[g.fns[f].first + 1].ty];
+        if (pt.k == TK.Slice || pt.k == TK.Ref || pt.k == TK.Opt) && pt.b == 0 {
+            for c in rcalls {
+                g.crod.push(c);
+                g.crod.push(f);
+                g.crod.push(1);
+            }
+            for q in fwds {
+                if q <= CP_PEND {
+                    g.cfp.push(CP_PEND - q);
+                    g.cfp.push(f);
+                    g.cfp.push(1);
+                } else if q >= 0 {
+                    g.cf.push(q / CP_FN);
+                    g.cf.push(q % CP_FN);
+                    g.cf.push(f);
+                    g.cf.push(-2);
+                }
+            }
+            g.cmask.push(g.cur);
+            g.cmask.push(f);
+            g.cmask.push(rcalls.len + fwds.len);
+            for c in rcalls {
+                g.cmask.push(1);
+                g.cmask.push(1);
+                g.cmask.push(c);
+            }
+            for q in fwds {
+                g.cmask.push(1);
+                g.cmask.push(2);
+                g.cmask.push(q);
+            }
+        }
+        return;
+    }
+    let u = g.types[t];
+    match u.k {
+        Struct => {
+            let si = g.structs[u.a];
+            for i in 0..si.n {
+                render_defer_walk(g, g.flds[si.first + i].ty, rcalls, fwds, seen);
+            }
+        },
+        Enum => {
+            if u.b != 0 {
+                let en = g.enums[u.a];
+                for v in 0..en.n {
+                    let vi = g.vars[en.first + v];
+                    for j in 0..vi.fn_ {
+                        render_defer_walk(g, g.flds[vi.ffirst + j].ty, rcalls, fwds, seen);
+                    }
+                }
+            }
+        },
+        Variant => {
+            render_defer_walk(g, mk(g, TK.Enum, u.a, 0), rcalls, fwds, seen);
+        },
+        Array => {
+            render_defer_walk(g, u.a, rcalls, fwds, seen);
+        },
+        Arr => {
+            render_defer_walk(g, u.a, rcalls, fwds, seen);
+        },
+        Slice => {
+            if u.b == 0 {
+                render_defer_walk(g, u.a, rcalls, fwds, seen);
+            }
+        },
+        Ref => {
+            if u.b == 0 && (u.c != 0 || fmt_fn(g, u.a) >= 0) {
+                render_defer_walk(g, u.a, rcalls, fwds, seen);
+            }
+        },
+        Opt => {
+            if u.b == 0 && u.a >= 0 && (u.c != 0 || fmt_fn(g, u.a) >= 0) {
+                render_defer_walk(g, u.a, rcalls, fwds, seen);
+            }
+        },
+        _ => {},
+    }
+}
+
+fn report_extern_rcw(g: Prog&, a: hast::Ast&, src: const u8[:], kind: i64, pos: i64) {
+    let xf = g.fns[(CW_EXTERN - kind) / CP_FN];
+    let p = g.pinfo[xf.first + (CW_EXTERN - kind) % CP_FN];
+    var m: u8[>..] = [];
+    format(m, f"extern fn {name_text(a, src, xf.name)}: parameter {name_text(a, src, p.name)} of type ");
+    type_name(g, a, src, p.ty, m);
+    m.append(" takes a writable value; a read-only one needs the parameter declared const");
+    error(g, pos, m);
+}
+
+fn note_render_deferred(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, t: i64) {
+    var rcalls: i64[>..] = [];
+    each_ro_call(g, a, e, 0, rcalls);
+    var fwds: i64[>..] = [];
+    collect_fwd_params(g, a, src, e, fwds);
+    var seen: i64[>..] = [];
+    render_defer_walk(g, t, rcalls[..], fwds[..], seen);
+}
+
+fn blk_param_ro_for_fn(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, owner_f: i64, v: i64, root_slot: i64 = -1) -> bool {
+    var work: i64[>..] = [v];
+    var wsl: i64[>..] = [root_slot];
+    var wown: i64[>..] = [owner_f];
+    var seen: i64[>..] = [];
+    var at = 0;
+    while at < work.len {
+        let x = work[at];
+        let sl = wsl[at];
+        let wf = wown[at];
+        at++;
+        if x < 0 || push_seen_pair(seen, x, sl) {
+            continue;
+        }
+        let cur_own = node_owner_fn(g, a, wf, x);
+        match a.nodes[x].e {
+            Unary u => {
+                work.push(u.expr);
+                wsl.push(sl);
+            },
+            Dot d => {
+                work.push(d.obj);
+                wsl.push(-1);
+            },
+            Index ix => {
+                work.push(ix.obj);
+                wsl.push(-1);
+            },
+            Slice s => {
+                work.push(s.obj);
+                wsl.push(-1);
+            },
+            Excl ex => {
+                work.push(ex.expr);
+                wsl.push(sl);
+            },
+            ProofBy p => {
+                work.push(p.expr);
+                wsl.push(sl);
+            },
+            Call c => {
+                if (g.nres[x] == R_FN || g.nres[x] == R_METHOD) && g.naux[x] >= 0 && g.naux[x] < g.fns.len && !g.fns[g.naux[x]].generic {
+                    let cf = g.naux[x];
+                    let extra = match a.nodes[c.callee].e {
+                        Dot _ => {
+                            if g.nres[x] == R_METHOD {
+                                1
+                            } else {
+                                0
+                            }
+                        },
+                        _ => {
+                            0
+                        }
+                    };
+                    let eff_sl = if sl >= 0 {
+                        sl
+                    } else if g.fns[cf].ret >= 0 && is_tuple(g, g.fns[cf].ret) {
+                        0
+                    } else {
+                        -1
+                    };
+                    for j in 0..g.fns[cf].n {
+                        if !specializes(g, g.pinfo[g.fns[cf].first + j].ty) {
+                            continue;
+                        }
+                        let reach = if eff_sl >= 0 {
+                            param_in_ret_slot(g, cf, eff_sl, j)
+                        } else {
+                            param_in_ret(g, cf, j)
+                        };
+                        if reach {
+                            let ax = call_arg_at(g, a, x, c.callee, c.args, cf, j);
+                            if ax >= 0 {
+                                work.push(ax);
+                                wsl.push(-1);
+                                wown.push(if j >= extra + c.args.n {
+                                    g.fns[cf].outer
+                                } else {
+                                    cur_own
+                                });
+                            }
+                        }
+                    }
+                }
+            },
+            _ => {
+                if ident_ro_for_fn(g, a, f, cur_own, x) {
+                    return true;
+                }
+            },
+        }
+        while wown.len < work.len {
+            wown.push(cur_own);
+        }
+    }
+    return false;
+}
+
+fn step_ro_ret_exprs(g: Prog&, a: hast::Ast&, src: const u8[:]) -> bool {
+    var changed = false;
+    for i in 0..g.ro_ret_exprs.len / 4 {
+        let f_code = g.ro_ret_exprs[4 * i];
+        let f, ri = decode_fn_slot(g, f_code);
+        if f < 0 || contains_val(g.ro_ret_s[..], f_code) {
+            continue;
+        }
+        let owner_f = g.ro_ret_exprs[4 * i + 1];
+        let v = g.ro_ret_exprs[4 * i + 2];
+        let vslot = g.ro_ret_exprs[4 * i + 3];
+        let ro = (vslot < 0 && (ref_of_read_only(g, a, v) || (is_place(g, a, v) && read_only_path(g, a, v))))
+            || blk_param_ro_for_fn(g, a, src, f, owner_f, v, vslot);
+        if ro && mark_ro_ret_slot(g, f, ri) {
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+fn add_ro_tuple(tfn: i64[>..]&, tstart: i64[>..]&, tlen: i64[>..]&, tparams: i64[>..]&, f: i64, ps: const i64[:]) -> bool {
+    for i in 0..tfn.len {
+        if tfn[i] != f || tlen[i] != ps.len {
+            continue;
+        }
+        let existing = tparams[tstart[i]..tstart[i] + tlen[i]];
+        var same = true;
+        for v in ps {
+            if !contains_val(existing, v) {
+                same = false;
+            }
+        }
+        if same {
+            return false;
+        }
+    }
+    tfn.push(f);
+    tstart.push(tparams.len);
+    tlen.push(ps.len);
+    tparams.append(ps);
+    return true;
+}
+
+fn has_ext_cmask_caller(g: Prog&, target: i64) -> bool {
+    var sk = 0;
+    while sk < g.cmask.len {
+        let caller = g.cmask[sk];
+        let callee = g.cmask[sk + 1];
+        let nent = g.cmask[sk + 2];
+        if callee == target && caller != target {
+            return true;
+        }
+        sk += 3 + 3 * nent;
+    }
+    return false;
+}
+
+fn inherit_anc_env(g: Prog&, callee: i64, caller_env: const i64[:], out: i64[>..]&) {
+    if callee < 0 || g.fns[callee].outer < 0 {
+        return;
+    }
+    for code in caller_env {
+        let owner = code / CP_FN;
+        var anc = g.fns[callee].outer;
+        while anc >= 0 {
+            if anc == owner {
+                push_unique(out, code);
+                break;
+            }
+            anc = g.fns[anc].outer;
+        }
+    }
+}
+
+fn site_tuple(
+    g: Prog&,
+    a: hast::Ast&,
+    entries: const i64[:],
+    callee: i64,
+    caller_env: const i64[:],
+    out: i64[>..]&,
+    src: const u8[:] = "",
+) {
+    inherit_anc_env(g, callee, caller_env, out);
+    for j in 0..entries.len / 3 {
+        let pcode = callee * CP_FN + entries[3 * j];
+        let kind = entries[3 * j + 1];
+        let val = entries[3 * j + 2];
+        if kind == 0 {
+            push_unique(out, pcode);
+        } else if kind == 1 {
+            if call_ro_settled(g, a, val, src) {
+                push_unique(out, pcode);
+            }
+        } else {
+            let rq = if val <= CP_PEND {
+                pend_param(g, val)
+            } else {
+                val
+            };
+            if rq >= 0 && contains_val(caller_env, rq) {
+                push_unique(out, pcode);
+            }
+        }
+    }
+}
+
+fn collect_tuple_slot_exprs(
+    g: Prog&,
+    a: hast::Ast&,
+    src: const u8[:],
+    f: i64,
+    fd: hast::FnDecl,
+    lo: i64,
+    hi: i64,
+    nslots: i64,
+    ri: i64,
+    out_e: i64[>..]&,
+    out_sl: i64[>..]&,
+) {
+    let _ = lo;
+    let _ = hi;
+    let fi = g.fns[f];
+    collect_tuple_tree(g, a, src, f, fi, fd.body, nslots, ri, out_e, out_sl);
+    for bf in 0..g.fns.len {
+        let bfi = g.fns[bf];
+        if bfi.blk >= 0 && bfi.blk < g.blks.len && g.blks[bfi.blk].return_to == f {
+            let bb = fn_body(g, a, bf);
+            if bb >= 0 {
+                collect_tuple_tree(g, a, src, f, fi, bb, nslots, ri, out_e, out_sl);
+            }
+        }
+    }
+    match a.nodes[fd.body].e {
+        Block b => {
+            if b.tail >= 0 {
+                out_e.push(b.tail);
+                out_sl.push(ri);
+            }
+        },
+        _ => {},
+    }
+}
+
+fn param_may_return_slot(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, ri: i64, i: i64) -> bool {
+    if ri < 0 || f < 0 || f >= g.fns.len || g.fns[f].generic || i < 0 || i >= g.fns[f].n {
+        return param_may_return(g, a, src, f, i);
+    }
+    ensure_pinfo_ret(g, a, src, f);
+    if g.fns[f].ret < 0 || !is_tuple(g, g.fns[f].ret) {
+        return param_may_return(g, a, src, f, i);
+    }
+    return slot_reach_lookup(g, encode_fn_slot(g, f, ri), i, false);
+}
+
+fn param_must_return_slot(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, ri: i64, i: i64) -> bool {
+    if ri < 0 || f < 0 || f >= g.fns.len || g.fns[f].generic || i < 0 || i >= g.fns[f].n {
+        return param_must_return(g, a, src, f, i);
+    }
+    ensure_pinfo_ret(g, a, src, f);
+    if g.fns[f].ret < 0 || !is_tuple(g, g.fns[f].ret) {
+        return param_must_return(g, a, src, f, i);
+    }
+    return slot_reach_lookup(g, encode_fn_slot(g, f, ri), i, true);
+}
+
+fn param_in_ret_slot(g: Prog&, f: i64, ri: i64, i: i64) -> bool {
+    if ri < 0 || f < 0 || f >= g.fns.len || g.fns[f].generic || i < 0 || i >= g.fns[f].n {
+        return param_in_ret(g, f, i);
+    }
+    if f >= g.pinfo_ret_done.len || !g.pinfo_ret_done[f] || g.fns[f].ret < 0 || !is_tuple(g, g.fns[f].ret) {
+        return param_in_ret(g, f, i);
+    }
+    return slot_reach_lookup(g, encode_fn_slot(g, f, ri), i, false);
 }

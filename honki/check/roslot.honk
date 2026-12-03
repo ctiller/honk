@@ -12,6 +12,9 @@ import .constness;
 import .array;
 import .rterms;
 import .nonneg;
+import .retparams;
+import .retparams_blk;
+import .tuples;
 
 // Whether expression e directly names a `const append` reference/optional (`right == 4`)
 // not reached through a read-only container (§9.5, §9.6).
@@ -101,6 +104,9 @@ fn ro_store(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, slot: i64, dest: 
         note_store(g, a, src, e, slot, dest);
         return;
     }
+    if defer_ro_store(g, a, dest, x, slot, g.ro_inst, 0) {
+        return;
+    }
     var m: u8[>..] = [];
     m.append(if sl {
         "storing a read-only slice of type "
@@ -180,8 +186,8 @@ fn ro_part(g: Prog&, a: hast::Ast&, e: i64, slice: bool, ca_ok: bool = false, sr
         },
         // (a reference result is as writable as what the callee returns)
         Call _ => {
-            let opt = g.nty[e] >= 0 && g.types[settle(g, g.nty[e])].k == TK.Opt;
-            if ro_instance(g, a, e, 0, ca_ok, src) || (!slice && (g.nref[e] || opt) && returns_read_only(g, a, e)) {
+            let ref_or_opt = g.nref[e] || (g.nty[e] >= 0 && (g.types[settle(g, g.nty[e])].k == TK.Opt || g.types[settle(g, g.nty[e])].k == TK.Ref));
+            if ro_instance(g, a, e, 0, ca_ok, src) || (!slice && ref_or_opt && returns_read_only(g, a, e)) {
                 g.ro_inst = true;
                 return e;
             }
@@ -409,8 +415,11 @@ fn ro_instance(g: Prog&, a: hast::Ast&, e: i64, depth: i64, ca_ok: bool = false,
         return false;
     }
     let fi = g.fns[g.naux[e]];
-    if fi.ret < 0 {
+    if fi.generic || fi.ret < 0 {
         return false;
+    }
+    if is_tuple(g, fi.ret) && e >= 0 && e < g.nty.len && g.nty[e] >= 0 && !is_tuple(g, settle(g, g.nty[e])) {
+        return ro_instance_slot(g, a, e, 0, depth, ca_ok, src);
     }
     let rt = g.types[fi.ret];
     if !((rt.k == TK.Slice || rt.k == TK.Ref || rt.k == TK.Opt) && (rt.b == 0 || rt.b == 4)) {
@@ -465,7 +474,7 @@ fn ro_args(g: Prog&, a: hast::Ast&, e: i64, k: TK, depth: i64, ca_ok: bool = fal
         } else {
             pt.k
         };
-        if !((pt.k == TK.Slice || pt.k == TK.Ref || pt.k == TK.Opt) && pt.b == 0) || pk != k {
+        if !((pt.k == TK.Slice || pt.k == TK.Ref || pt.k == TK.Opt) && pt.b == 0) || pk != k || !param_in_ret(g, g.naux[e], i) {
             continue;
         }
         let x = if i < extra {
@@ -486,9 +495,207 @@ fn ro_args(g: Prog&, a: hast::Ast&, e: i64, k: TK, depth: i64, ca_ok: bool = fal
             pt.k
         };
         let d = param_default(a, fi, i);
-        if d >= 0 && (pt.k == TK.Slice || pt.k == TK.Ref || pt.k == TK.Opt) && pt.b == 0 && pk == k && ro_part(g, a, d, pt.k == TK.Slice, ca_ok && pt.k != TK.Slice, src) >= 0 {
+        if d >= 0 && (pt.k == TK.Slice || pt.k == TK.Ref || pt.k == TK.Opt) && pt.b == 0 && pk == k && param_in_ret(g, g.naux[e], i) && ro_part(g, a, d, pt.k == TK.Slice, ca_ok && pt.k != TK.Slice, src) >= 0 {
             return true;
         }
     }
     return false;
+}
+
+// The deferred initializer expression `rcall` of unannotated local or
+// captured variable `dest`, or -1.
+fn dest_rcall(g: Prog&, a: hast::Ast&, dest: i64) -> i64 {
+    if dest < 0 {
+        return -1;
+    }
+    match a.nodes[dest].e {
+        Ident _ => {
+            if g.nres[dest] == R_UPVAL {
+                let u = upvalue_scope(g, dest);
+                return if u >= 0 {
+                    g.snaps[u].rcall
+                } else {
+                    -1
+                };
+            }
+            let k = scope_of(g, dest);
+            return if k >= 0 {
+                g.scopes[k].rcall
+            } else {
+                -1
+            };
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+fn ro_instance_slot(g: Prog&, a: hast::Ast&, e: i64, ri: i64, depth: i64, ca_ok: bool = false, src: const u8[:] = "") -> bool {
+    if ri < 0 {
+        return ro_instance(g, a, e, depth, ca_ok, src);
+    }
+    if depth > 8 || (g.nres[e] != R_FN && g.nres[e] != R_METHOD) || g.naux[e] < 0 || g.naux[e] >= g.fns.len {
+        return false;
+    }
+    let f = g.naux[e];
+    let fi = g.fns[f];
+    if fi.generic || fi.ret < 0 {
+        return false;
+    }
+    if !is_tuple(g, fi.ret) {
+        return ri == 0 && ro_instance(g, a, e, depth, ca_ok, src);
+    }
+    let si = g.structs[g.types[fi.ret].a];
+    if ri >= si.n {
+        return false;
+    }
+    let rt = g.types[g.flds[si.first + ri].ty];
+    if !((rt.k == TK.Slice || rt.k == TK.Ref || rt.k == TK.Opt) && (rt.b == 0 || rt.b == 4)) {
+        return false;
+    }
+    let want_k = if rt.k == TK.Opt {
+        TK.Ref
+    } else {
+        rt.k
+    };
+    var args = hast::List { first: 0, n: 0 };
+    var recv = -1;
+    match a.nodes[e].e {
+        Call c => {
+            args = c.args;
+            if g.nres[e] == R_METHOD {
+                match a.nodes[c.callee].e {
+                    Dot d => {
+                        recv = d.obj;
+                    },
+                    _ => {}
+                }
+            }
+        },
+        _ => {
+            return false;
+        }
+    }
+    let extra = if recv >= 0 {
+        1
+    } else {
+        0
+    };
+    for i in 0..args.n + extra {
+        if i >= fi.n {
+            continue;
+        }
+        let pt = g.types[g.pinfo[fi.first + i].ty];
+        let pk = if pt.k == TK.Opt {
+            TK.Ref
+        } else {
+            pt.k
+        };
+        let reach = param_in_ret_slot(g, f, ri, i);
+        if !((pt.k == TK.Slice || pt.k == TK.Ref || pt.k == TK.Opt) && pt.b == 0) || pk != want_k || !reach {
+            continue;
+        }
+        let x = if i < extra {
+            recv
+        } else {
+            hast::at(a, args, i - extra)
+        };
+        if ro_part(g, a, x, pt.k == TK.Slice, ca_ok && rt.b == 4 && pt.k != TK.Slice, src) >= 0 {
+            return true;
+        }
+    }
+    for i in args.n + extra..fi.n {
+        let pt = g.types[g.pinfo[fi.first + i].ty];
+        let pk = if pt.k == TK.Opt {
+            TK.Ref
+        } else {
+            pt.k
+        };
+        let d = param_default(a, fi, i);
+        let reach = param_in_ret_slot(g, f, ri, i);
+        if d >= 0 && (pt.k == TK.Slice || pt.k == TK.Ref || pt.k == TK.Opt) && pt.b == 0 && pk == want_k && reach && ro_part(g, a, d, pt.k == TK.Slice, ca_ok && rt.b == 4 && pt.k != TK.Slice, src) >= 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn ro_tuple_slot_now(g: Prog&, a: hast::Ast&, src: const u8[:], init: i64, ri: i64, sl: bool) -> bool {
+    var calls: i64[>..] = [];
+    each_ro_call(g, a, init, 0, calls, ri);
+    for c in calls {
+        if call_ro_settled(g, a, c, src) {
+            return true;
+        }
+    }
+    return !is_call(a, init) && ro_part(g, a, init, sl, false, src) >= 0;
+}
+
+// Defers a read-only store rejection on an unannotated local `dest` whose
+// initializer contains calls whose return constness settles in judge_constness.
+fn defer_ro_store(g: Prog&, a: hast::Ast&, dest: i64, x: i64, slot: i64, ro_inst: bool, msg_kind: i64) -> bool {
+    if dest < 0 || slot < 0 || g.types[slot].b == 4 {
+        return false;
+    }
+    let rcall, rslot = dest_rcall_slot(g, a, dest);
+    if rcall < 0 {
+        return false;
+    }
+    var calls: i64[>..] = [];
+    each_ro_call(g, a, rcall, 0, calls, rslot);
+    if calls.len == 0 {
+        return false;
+    }
+    if !g.nro[dest] {
+        g.ro_uses.push(dest);
+        g.ro_uses.push(encode_rcall_slot(g, rcall, rslot));
+    }
+    g.rreb.push(dest);
+    g.rreb.push(x);
+    g.rreb.push(slot);
+    g.rreb.push(msg_kind * 2 + (if ro_inst {
+        1
+    } else {
+        0
+    }));
+    return true;
+}
+
+fn judge_rreb(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    for i in 0..g.rreb.len / 4 {
+        let dest = g.rreb[4 * i];
+        if dest >= 0 && dest < g.nro.len && g.nro[dest] {
+            continue;
+        }
+        let x = g.rreb[4 * i + 1];
+        let slot = g.rreb[4 * i + 2];
+        let flags = g.rreb[4 * i + 3];
+        if flags / 2 == 1 {
+            error(g, a.nodes[x].pos, "a writable reference cannot name read-only storage");
+            return;
+        }
+        let st = g.types[slot];
+        let sl = st.k == TK.Slice;
+        let rk = if st.k == TK.Opt {
+            TK.Ref
+        } else {
+            st.k
+        };
+        var m: u8[>..] = [];
+        m.append(if sl {
+            "storing a read-only slice of type "
+        } else {
+            "storing a read-only reference of type "
+        });
+        if flags % 2 == 1 {
+            type_name(g, a, src, mk(g, rk, st.a, 0), m);
+            m.append(" (read-only in this instantiation)");
+        } else {
+            type_name(g, a, src, mk(g, rk, st.a, 1), m);
+        }
+        m.append(" in a slot of type ");
+        type_name(g, a, src, slot, m);
+        error(g, a.nodes[x].pos, m);
+        return;
+    }
 }

@@ -7,6 +7,7 @@ import syntax.token;
 import syntax.lexer;
 import .types;
 import .roslot;
+import .retparams_blk;
 import .rootstruct;
 import .relref;
 import .floats;
@@ -162,7 +163,48 @@ fn ref_of_read_only(g: Prog&, a: hast::Ast&, e: i64) -> bool {
         _ => {},
     }
     let t = g.nty[e];
-    return t >= 0 && (g.types[t].k == TK.Ref || g.types[t].k == TK.Opt) && (g.types[t].b == 1 || g.types[t].b == 4);
+    if t < 0 { return false; }
+    let st = settle(g, t);
+    return (g.types[st].k == TK.Ref || g.types[st].k == TK.Opt) && (g.types[st].b == 1 || g.types[st].b == 4);
+}
+
+fn ro_opt_widens(g: Prog&, t: i64, rt: i64) -> bool {
+    if t < 0 || rt < 0 { return false; }
+    let st = settle(g, t); let sr = settle(g, rt);
+    return g.types[st].k == TK.Opt && g.types[sr].k == TK.Opt && g.types[sr].b == 0 && (g.types[st].b == 1 || g.types[st].b == 4) && settle(g, g.types[st].a) == settle(g, g.types[sr].a);
+}
+
+fn check_opt_ret(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, rt: i64) -> i64 {
+    let prev = g.opt_param; g.opt_param = v;
+    let t0 = check(g, a, src, v, rt);
+    g.opt_param = prev;
+    return if g.types[rt].a == g.t_f32 && fadapt_ref_storage(g, a, v) { g.t_f64 } else { t0 };
+}
+
+fn is_enclosing_fn(g: Prog&, f: i64, cur: i64) -> bool {
+    var anc = cur;
+    while anc >= 0 {
+        let b = if g.fns[anc].tmpl >= 0 { g.fns[anc].tmpl } else { anc };
+        if anc == f || b == f { return true; }
+        anc = g.fns[anc].outer;
+    }
+    return false;
+}
+
+fn mark_ro_ret_slot(g: Prog&, f: i64, ri: i64) -> bool {
+    if f < 0 { return false; }
+    let slot = if ri < 0 { 0 } else { ri };
+    let code = encode_fn_slot(g, f, slot);
+    var added = false;
+    var have_s = false;
+    for s in g.ro_ret_s { if s == code { have_s = true; } }
+    if !have_s { g.ro_ret_s.push(code); added = true; }
+    if slot == 0 && (f >= g.fns.len || !is_tuple(g, g.fns[f].ret)) {
+        var have = false;
+        for q in g.ro_ret { if q == f { have = true; } }
+        if !have { g.ro_ret.push(f); added = true; }
+    }
+    return added;
 }
 
 // Whether function call e, of a result written `T&`, may return a
@@ -172,24 +214,47 @@ fn returns_read_only(g: Prog&, a: hast::Ast&, e: i64) -> bool {
     if e >= 0 && e < g.nro.len && g.nro[e] { return true; }
     if (g.nres[e] != R_FN && g.nres[e] != R_METHOD) || g.naux[e] < 0 || g.naux[e] >= g.fns.len { return false; }
     let rt = g.fns[g.naux[e]].ret;
+    if rt >= 0 && is_tuple(g, rt) && e >= 0 && e < g.nty.len && g.nty[e] >= 0 && !is_tuple(g, settle(g, g.nty[e])) { return returns_read_only_slot(g, a, e, 0); }
     if rt >= 0 && (g.types[rt].k == TK.Ref || g.types[rt].k == TK.Opt || (g.types[rt].k == TK.Slice && g.types[rt].b == 1)) && (g.types[rt].b == 1 || g.types[rt].b == 4) { return true; }
     for f in g.ro_ret { if f == g.naux[e] { return true; } }
     return false;
 }
 
-fn ro_kw_breaks(g: Prog&, a: hast::Ast&, e: i64, depth: i64, top: bool, out: i64[>..]&) {
+fn returns_read_only_slot(g: Prog&, a: hast::Ast&, e: i64, ri: i64) -> bool {
+    if ri < 0 { return returns_read_only(g, a, e); }
+    if e >= 0 && e < g.nro.len && g.nro[e] { return true; }
+    if (g.nres[e] != R_FN && g.nres[e] != R_METHOD) || g.naux[e] < 0 || g.naux[e] >= g.fns.len { return false; }
+    let f = g.naux[e]; let rt = g.fns[f].ret;
+    if !is_tuple(g, rt) { return ri == 0 && returns_read_only(g, a, e); }
+    let si = g.structs[g.types[rt].a];
+    if ri >= si.n { return false; }
+    let ft = g.flds[si.first + ri].ty;
+    if (g.types[ft].k == TK.Ref || g.types[ft].k == TK.Opt || (g.types[ft].k == TK.Slice && g.types[ft].b == 1)) && (g.types[ft].b == 1 || g.types[ft].b == 4) { return true; }
+    let code = encode_fn_slot(g, f, ri);
+    for s in g.ro_ret_s { if s == code { return true; } }
+    return false;
+}
+
+fn call_ro_settled(g: Prog&, a: hast::Ast&, c_enc: i64, src: const u8[:] = "") -> bool {
+    if c_enc >= 0 { return returns_read_only(g, a, c_enc) || ro_instance(g, a, c_enc, 0, false, src); }
+    let cn, cs = decode_rcall_slot(g, c_enc);
+    if cn < 0 || cs < 0 { return false; }
+    return returns_read_only_slot(g, a, cn, cs) || ro_instance_slot(g, a, cn, cs, 0, false, src);
+}
+
+fn ro_kw_breaks(g: Prog&, a: hast::Ast&, e: i64, depth: i64, top: bool, out: i64[>..]&, slot: i64 = -1) {
     if e < 0 || depth > 16 { return; }
     match a.nodes[e].e {
-        Break br => { if br.val >= 0 { each_ro_call(g, a, br.val, depth + 1, out); } },
+        Break br => { if br.val >= 0 { each_ro_call(g, a, br.val, depth + 1, out, slot); } },
         Block b => {
             if b.keyword && !top { return; }
-            for i in 0..b.stmts.n { ro_kw_breaks(g, a, hast::at(a, b.stmts, i), depth + 1, false, out); }
-            if b.tail >= 0 { ro_kw_breaks(g, a, b.tail, depth + 1, false, out); }
+            for i in 0..b.stmts.n { ro_kw_breaks(g, a, hast::at(a, b.stmts, i), depth + 1, false, out, slot); }
+            if b.tail >= 0 { ro_kw_breaks(g, a, b.tail, depth + 1, false, out, slot); }
         },
-        If x => { ro_kw_breaks(g, a, x.then_b, depth + 1, false, out); if x.else_b >= 0 { ro_kw_breaks(g, a, x.else_b, depth + 1, false, out); } },
-        Match m => { for i in 0..m.arms.n { ro_kw_breaks(g, a, a.arms[hast::at(a, m.arms, i)].body, depth + 1, false, out); } },
-        With w => { ro_kw_breaks(g, a, w.body, depth + 1, false, out); },
-        Guard gd => { ro_kw_breaks(g, a, gd.else_b, depth + 1, false, out); },
+        If x => { ro_kw_breaks(g, a, x.then_b, depth + 1, false, out, slot); if x.else_b >= 0 { ro_kw_breaks(g, a, x.else_b, depth + 1, false, out, slot); } },
+        Match m => { for i in 0..m.arms.n { ro_kw_breaks(g, a, a.arms[hast::at(a, m.arms, i)].body, depth + 1, false, out, slot); } },
+        With w => { ro_kw_breaks(g, a, w.body, depth + 1, false, out, slot); },
+        Guard gd => { ro_kw_breaks(g, a, gd.else_b, depth + 1, false, out, slot); },
         _ => {},
     }
 }
@@ -197,95 +262,150 @@ fn ro_kw_breaks(g: Prog&, a: hast::Ast&, e: i64, depth: i64, top: bool, out: i64
 // Each reference- or optional-returning call reachable as e's value or
 // storage origin (through branches, block tails/breaks, paths and let
 // reference bindings), for deferred constness judgements (§9.5, §11.1).
-fn each_ro_call(g: Prog&, a: hast::Ast&, e: i64, depth: i64, out: i64[>..]&) {
+fn each_ro_call(g: Prog&, a: hast::Ast&, e: i64, depth: i64, out: i64[>..]&, slot: i64 = -1) {
     if e < 0 || depth > 16 { return; }
     match a.nodes[e].e {
-        Unary u => { if u.op == htok::Kind.BitAnd { each_ro_call(g, a, u.expr, depth + 1, out); } },
-        Excl x => { each_ro_call(g, a, x.expr, depth + 1, out); },
-        ProofBy p => { each_ro_call(g, a, p.expr, depth + 1, out); },
+        Unary u => { if u.op == htok::Kind.BitAnd { each_ro_call(g, a, u.expr, depth + 1, out, slot); } },
+        Excl x => { each_ro_call(g, a, x.expr, depth + 1, out, slot); },
+        ProofBy p => { each_ro_call(g, a, p.expr, depth + 1, out, slot); },
         Dot d => { each_ro_call(g, a, d.obj, depth + 1, out); },
         Index i => { each_ro_call(g, a, i.obj, depth + 1, out); },
         Slice s => { each_ro_call(g, a, s.obj, depth + 1, out); },
         Block b => {
-            if b.keyword { ro_kw_breaks(g, a, e, depth + 1, true, out); }
-            if b.tail >= 0 { each_ro_call(g, a, b.tail, depth + 1, out); }
+            if b.keyword { ro_kw_breaks(g, a, e, depth + 1, true, out, slot); }
+            if b.tail >= 0 { each_ro_call(g, a, b.tail, depth + 1, out, slot); }
         },
-        Loop lp => { ro_kw_breaks(g, a, lp.body, depth + 1, false, out); },
-        If x => { each_ro_call(g, a, x.then_b, depth + 1, out); if x.else_b >= 0 { each_ro_call(g, a, x.else_b, depth + 1, out); } },
-        Match m => { for i in 0..m.arms.n { each_ro_call(g, a, a.arms[hast::at(a, m.arms, i)].body, depth + 1, out); } },
-        With w => { each_ro_call(g, a, w.body, depth + 1, out); },
+        Loop lp => { ro_kw_breaks(g, a, lp.body, depth + 1, false, out, slot); },
+        If x => { each_ro_call(g, a, x.then_b, depth + 1, out, slot); if x.else_b >= 0 { each_ro_call(g, a, x.else_b, depth + 1, out, slot); } },
+        Match m => { for i in 0..m.arms.n { each_ro_call(g, a, a.arms[hast::at(a, m.arms, i)].body, depth + 1, out, slot); } },
+        With w => { each_ro_call(g, a, w.body, depth + 1, out, slot); },
         Call _ => {
-            let vk = if g.nty[e] >= 0 { g.types[settle(g, g.nty[e])].k } else { TK.Unit };
-            if (g.nref[e] || vk == TK.Opt || vk == TK.Slice) && (g.nres[e] == R_FN || g.nres[e] == R_METHOD) && g.naux[e] >= 0 {
-                for c in out { if c == e { return; } }
-                out.push(e);
+            if (g.nres[e] != R_FN && g.nres[e] != R_METHOD) || g.naux[e] < 0 { return; }
+            let vt = if g.nty[e] >= 0 { settle(g, g.nty[e]) } else { -1 };
+            let vk = if vt >= 0 { g.types[vt].k } else { TK.Unit };
+            if slot >= 0 && vt >= 0 && is_tuple(g, vt) {
+                let si = g.structs[g.types[vt].a];
+                if slot < si.n {
+                    let fk = g.types[g.flds[si.first + slot].ty].k;
+                    if fk == TK.Ref || fk == TK.Opt || fk == TK.Slice {
+                        let enc = encode_rcall_slot(g, e, slot);
+                        for c in out { if c == enc { return; } }
+                        out.push(enc);
+                    }
+                }
+                return;
+            }
+            if g.nref[e] || vk == TK.Ref || vk == TK.Opt || vk == TK.Slice {
+                let item = if g.naux[e] < g.fns.len && is_tuple(g, g.fns[g.naux[e]].ret) { encode_rcall_slot(g, e, 0) } else { e };
+                for c in out { if c == item { return; } }
+                out.push(item);
             }
         },
         Ident _ => {
             if g.nres[e] == R_LOCAL {
                 let k = scope_of(g, e);
                 let ini = if k < 0 { -1 } else if g.scopes[k].rinit >= 0 { g.scopes[k].rinit } else { g.scopes[k].rcall };
-                if ini >= 0 { each_ro_call(g, a, ini, depth + 1, out); }
+                let isl = if k < 0 { -1 } else { g.scopes[k].rslot };
+                if ini >= 0 { each_ro_call(g, a, ini, depth + 1, out, isl); }
             } else if g.nres[e] == R_UPVAL {
                 let u = upvalue_scope(g, e);
                 let ini = if u < 0 { -1 } else if g.snaps[u].rinit >= 0 { g.snaps[u].rinit } else { g.snaps[u].rcall };
-                if ini >= 0 { each_ro_call(g, a, ini, depth + 1, out); }
+                let isl = if u < 0 { -1 } else { g.snaps[u].rslot };
+                if ini >= 0 { each_ro_call(g, a, ini, depth + 1, out, isl); }
             }
         },
         _ => {},
     }
 }
 
-fn init_now_ro(g: Prog&, a: hast::Ast&, init: i64, sl: bool) -> bool {
-    if ro_part(g, a, init, sl) >= 0 { return true; }
+fn init_now_ro(g: Prog&, a: hast::Ast&, init: i64, sl: bool, rslot: i64 = -1, src: const u8[:] = "") -> bool {
+    if rslot >= 0 { if ro_tuple_slot_now(g, a, src, init, rslot, sl) { return true; } }
+    else if ro_part(g, a, init, sl, false, src) >= 0 { return true; }
     var cs: i64[>..] = [];
-    each_ro_call(g, a, init, 0, cs);
-    for c in cs { if returns_read_only(g, a, c) || ro_instance(g, a, c, 0) { return true; } }
+    each_ro_call(g, a, init, 0, cs, rslot);
+    for c in cs { if call_ro_settled(g, a, c, src) { return true; } }
     return false;
 }
 
-fn ro_return_breaks(g: Prog&, a: hast::Ast&, e: i64, depth: i64, top: bool) {
+fn ro_return_breaks(g: Prog&, a: hast::Ast&, f: i64, ft: i64, ri: i64, e: i64, depth: i64, top: bool, vslot: i64, owner_f: i64) {
     if e < 0 || depth > 16 { return; }
     match a.nodes[e].e {
-        Break br => { if br.val >= 0 { note_ro_return(g, a, br.val); } },
+        Break br => { if br.val >= 0 { note_ro_return_slot(g, a, f, ft, ri, br.val, vslot, owner_f); } },
         Block b => {
             if b.keyword && !top { return; }
-            for i in 0..b.stmts.n { ro_return_breaks(g, a, hast::at(a, b.stmts, i), depth + 1, false); }
-            if b.tail >= 0 { ro_return_breaks(g, a, b.tail, depth + 1, false); }
+            for i in 0..b.stmts.n { ro_return_breaks(g, a, f, ft, ri, hast::at(a, b.stmts, i), depth + 1, false, vslot, owner_f); }
+            if b.tail >= 0 { ro_return_breaks(g, a, f, ft, ri, b.tail, depth + 1, false, vslot, owner_f); }
         },
-        If x => { ro_return_breaks(g, a, x.then_b, depth + 1, false); if x.else_b >= 0 { ro_return_breaks(g, a, x.else_b, depth + 1, false); } },
-        Match m => { for i in 0..m.arms.n { ro_return_breaks(g, a, a.arms[hast::at(a, m.arms, i)].body, depth + 1, false); } },
-        With w => { ro_return_breaks(g, a, w.body, depth + 1, false); },
-        Guard gd => { ro_return_breaks(g, a, gd.else_b, depth + 1, false); },
+        If x => { ro_return_breaks(g, a, f, ft, ri, x.then_b, depth + 1, false, vslot, owner_f); if x.else_b >= 0 { ro_return_breaks(g, a, f, ft, ri, x.else_b, depth + 1, false, vslot, owner_f); } },
+        Match m => { for i in 0..m.arms.n { ro_return_breaks(g, a, f, ft, ri, a.arms[hast::at(a, m.arms, i)].body, depth + 1, false, vslot, owner_f); } },
+        With w => { ro_return_breaks(g, a, f, ft, ri, w.body, depth + 1, false, vslot, owner_f); },
+        Guard gd => { ro_return_breaks(g, a, f, ft, ri, gd.else_b, depth + 1, false, vslot, owner_f); },
         _ => {},
     }
+}
+
+fn note_ro_return_slot(g: Prog&, a: hast::Ast&, f: i64, ft: i64, ri: i64, v: i64, vslot: i64 = -1, owner_f: i64 = -2) {
+    if v < 0 || f < 0 || ft < 0 || (g.types[ft].k != TK.Ref && g.types[ft].k != TK.Opt) || g.types[ft].b != 0 { return; }
+    let ow = if owner_f >= -1 { owner_f } else { g.cur };
+    match a.nodes[v].e {
+        Block b => {
+            if b.keyword { ro_return_breaks(g, a, f, ft, ri, v, 0, true, vslot, ow); }
+            if b.tail >= 0 { note_ro_return_slot(g, a, f, ft, ri, b.tail, vslot, ow); }
+            return;
+        },
+        Loop lp => { ro_return_breaks(g, a, f, ft, ri, lp.body, 0, false, vslot, ow); return; },
+        If x => { note_ro_return_slot(g, a, f, ft, ri, x.then_b, vslot, ow); if x.else_b >= 0 { note_ro_return_slot(g, a, f, ft, ri, x.else_b, vslot, ow); } return; },
+        Match m => { for i in 0..m.arms.n { note_ro_return_slot(g, a, f, ft, ri, a.arms[hast::at(a, m.arms, i)].body, vslot, ow); } return; },
+        With w => { note_ro_return_slot(g, a, f, ft, ri, w.body, vslot, ow); return; },
+        ProofBy p => { note_ro_return_slot(g, a, f, ft, ri, p.expr, vslot, ow); return; },
+        _ => {},
+    }
+    var calls: i64[>..] = [];
+    each_ro_call(g, a, v, 0, calls, vslot);
+    let fcode = encode_fn_slot(g, f, ri);
+    for c in calls {
+        let cn, _ = decode_rcall_slot(g, c);
+        if cn >= 0 && g.naux[cn] >= 0 { g.cfp.push(fcode); g.cfp.push(c); g.cfp.push(-2); }
+    }
+    if vslot < 0 && (ref_of_read_only(g, a, v) || (is_place(g, a, v) && read_only_path(g, a, v))) {
+        let _ = mark_ro_ret_slot(g, f, ri);
+        return;
+    }
+    g.ro_ret_exprs.push(fcode); g.ro_ret_exprs.push(ow); g.ro_ret_exprs.push(v); g.ro_ret_exprs.push(vslot);
 }
 
 // A value v the current function returns: a read-only reference, where
 // its result is written `T&` (§9.5, §9.7 Returns).
-fn note_ro_return(g: Prog&, a: hast::Ast&, v: i64) {
-    if v < 0 || g.cur < 0 || g.ret < 0 || (g.types[g.ret].k != TK.Ref && g.types[g.ret].k != TK.Opt) || g.types[g.ret].b != 0 { return; }
-    match a.nodes[v].e {
-        Block b => {
-            if b.keyword { ro_return_breaks(g, a, v, 0, true); }
-            if b.tail >= 0 { note_ro_return(g, a, b.tail); }
-            return;
-        },
-        Loop lp => { ro_return_breaks(g, a, lp.body, 0, false); return; },
-        If x => { note_ro_return(g, a, x.then_b); if x.else_b >= 0 { note_ro_return(g, a, x.else_b); } return; },
-        Match m => { for i in 0..m.arms.n { note_ro_return(g, a, a.arms[hast::at(a, m.arms, i)].body); } return; },
-        With w => { note_ro_return(g, a, w.body); return; },
-        ProofBy p => { note_ro_return(g, a, p.expr); return; },
-        _ => {},
+fn note_ro_return(g: Prog&, a: hast::Ast&, v: i64, owner_f: i64 = -2) {
+    if v < 0 || g.cur < 0 || g.ret < 0 { return; }
+    let ow = if owner_f >= -1 { owner_f } else { g.cur };
+    if is_tuple(g, g.ret) {
+        let si = g.structs[g.types[g.ret].a];
+        for ri in 0..si.n { note_ro_return_slot(g, a, g.cur, g.flds[si.first + ri].ty, ri, v, ri, ow); }
+        return;
     }
-    var calls: i64[>..] = [];
-    each_ro_call(g, a, v, 0, calls);
-    for c in calls {
-        if g.naux[c] >= 0 { g.cfp.push(g.cur); g.cfp.push(c); g.cfp.push(-1); }
+    note_ro_return_slot(g, a, g.cur, g.ret, 0, v, -1, ow);
+}
+
+fn note_ro_return_to(g: Prog&, a: hast::Ast&, f: i64, rt: i64, v: i64, owner_f: i64 = -2) {
+    if f < 0 || rt < 0 { return; }
+    let ow = if owner_f >= -1 { owner_f } else { g.cur };
+    let c0 = g.cur; let r0 = g.ret; g.cur = f; g.ret = rt;
+    note_ro_return(g, a, v, ow);
+    g.cur = c0; g.ret = r0;
+}
+
+fn note_ro_return_from(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, v: i64) {
+    if !is_enclosing_fn(g, f, g.cur) { return; }
+    if g.fns[f].generic {
+        var anc = g.cur;
+        while anc >= 0 {
+            if g.fns[anc].tmpl == f { note_ro_return_to(g, a, anc, g.fns[anc].ret, v); }
+            anc = g.fns[anc].outer;
+        }
+        return;
     }
-    if !(ref_of_read_only(g, a, v) || (is_place(g, a, v) && read_only_path(g, a, v))) { return; }
-    for f in g.ro_ret { if f == g.cur { return; } }
-    g.ro_ret.push(g.cur);
+    note_ro_return_to(g, a, f, g.fns[f].ret, v);
 }
 
 // Whether a place is reached through a read-only path (§9.5): a const
@@ -320,7 +440,7 @@ fn read_only_path(g: Prog&, a: hast::Ast&, e: i64) -> bool {
         },
         ProofBy p => { return read_only_path(g, a, p.expr); },
         Excl x => { return read_only_path(g, a, x.expr); },
-        Call _ => { return g.nref[e] && (returns_read_only(g, a, e) || ro_instance(g, a, e, 0)); },
+        Call _ => { return (g.nref[e] || (g.nty[e] >= 0 && g.types[settle(g, g.nty[e])].k == TK.Ref)) && (returns_read_only(g, a, e) || ro_instance(g, a, e, 0)); },
         Index x => {
             let ot = g.nty[x.obj];
             if ot < 0 { return false; }

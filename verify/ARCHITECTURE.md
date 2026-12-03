@@ -81,7 +81,7 @@ What the proof modules can see of `honki`, measured from their imports by
 <!-- honki-binding:begin -->
 ```text
 proof modules: 10
-honki files in their import closure: 3 of 244
+honki files in their import closure: 3 of 248
   honki/demand/token.honk
   honki/run/float.honk
   honki/run/value.honk
