@@ -12,4 +12,5 @@
 * [Formatter (`honkfmt`)](honkfmt/README.md)
 * [Standard and proof library (`stdlib`)](stdlib/README.md)
 * [Library ports (`ports`)](ports/README.md)
+* [Website and Honk TLS server (`web`)](web/README.md)
 * [Language acceptance cases (`tests`)](tests/README.md)

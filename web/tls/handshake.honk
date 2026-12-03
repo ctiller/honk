@@ -1,0 +1,145 @@
+// TLS 1.3 server: X25519, ChaCha20-Poly1305, RSA-PSS-SHA256, HTTP/1.1.
+namespace tls;
+import std;
+import os;
+import ffi;
+import .record;
+import .hello;
+import .x25519;
+import .rsa;
+import net from "../net";
+import digest from "../../ports/digest";
+
+fn derive(secret: const u8[32]&, label: const u8[:], transcript: const u8[:]) -> u8[32] {
+    let hash = digest::sha256(transcript);
+    var out: u8[32] = [0; 32];
+    expand_label(secret[..], label, hash[..], out[..]);
+    return out;
+}
+
+fn finished(secret: const u8[32]&, transcript: const u8[:]) -> u8[32] {
+    var key: u8[32] = [0; 32];
+    expand_label(secret[..], "finished", "", key[..]);
+    let hash = digest::sha256(transcript);
+    return extract(key[..], hash[..]);
+}
+
+fn receive_hello(fd: i32, out: u8[>..]&) -> bool / { Foreign } {
+    var head: u8[5] = [0; 5];
+    var body: u8[16384] = [0; 16384];
+    let started = net::now();
+    // Bound record fragmentation as well as total bytes.
+    for record in 64 {
+        if net::now() - started >= 10 { return false; }
+        if !exact(fd, head[..]) || head[0] != 22 || head[1] != 3 || head[2] < 1 || head[2] > 3 { return false; }
+        let n = be16(head[..], 3);
+        if n == 0 || n > 16384 - out.len || !exact(fd, body[..n]) { return false; }
+        out.append(body[..n]);
+        if out.len >= 4 {
+            let wanted = be24(out, 1) + 4;
+            if wanted > 16384 || out.len > wanted { return false; }
+            if out.len == wanted { return true; }
+        }
+    }
+    return false;
+} by { runtime_check(); }
+
+// Input is a concatenation of DER certificates, leaf first.
+fn certificates(der: const u8[:], out: u8[>..]&) -> bool {
+    if der.len == 0 || der.len > 12000 { return false; }
+    var list: u8[>..] = [];
+    var at: i64 = 0;
+    while at < der.len {
+        if der.len - at < 2 || der[at] != 0x30 { return false; }
+        var length = der[at + 1] as i64;
+        var head: i64 = 2;
+        if length >= 128 {
+            let width = length - 128;
+            if width < 1 || width > 3 || der.len - at < width + 2 { return false; }
+            length = 0;
+            for i in width { length = length * 256 + der[at + 2 + i]; }
+            head += width;
+        }
+        if length == 0 || length > der.len - at - head { return false; }
+        let end = at + head + length;
+        put24(list, head + length); list.append(der[at..end]); put16(list, 0);
+        at = end;
+    }
+    out.push(0); put24(out, list.len); out.append(list);
+    return true;
+} by { runtime_check(); }
+
+pub fn handshake(fd: i32, key: const rsa::Key&, chain: const u8[:], channel: Channel&) -> bool / { Foreign } {
+    var transcript: u8[>..] = [];
+    if !receive_hello(fd, transcript) { return false; }
+    var hello = Hello {};
+    if !client_hello(transcript, hello) { return false; }
+    var ephemeral: u8[32] = [0; 32];
+    var random: u8[32] = [0; 32];
+    if !net::random(ephemeral[..]) || !net::random(random[..]) { return false; }
+    var shared: u8[32] = [0; 32];
+    if !curve25519::shared(ephemeral, hello.share, shared) { return false; }
+    var base: u8[32] = [0; 32]; base[0] = 9;
+    let public = curve25519::x25519(ephemeral, base);
+    var sh: u8[>..] = [];
+    put16(sh, 0x303); sh.append(random[..]);
+    sh.push(hello.session_len as u8); sh.append(hello.session[..hello.session_len]);
+    put16(sh, 0x1303); sh.push(0); put16(sh, 46);
+    put16(sh, 43); put16(sh, 2); put16(sh, 0x304);
+    put16(sh, 51); put16(sh, 36); put16(sh, 29); put16(sh, 32); sh.append(public[..]);
+    var server_hello: u8[>..] = []; message(server_hello, 2, sh);
+    if !plaintext(fd, 22, server_hello) { return false; }
+    transcript.append(server_hello);
+    var zero: u8[32] = [0; 32];
+    let early = extract(zero[..], zero[..]);
+    let early_derived = derive(early, "derived", "");
+    let hs = extract(early_derived[..], shared[..]);
+    let client_hs = derive(hs, "c hs traffic", transcript);
+    let server_hs = derive(hs, "s hs traffic", transcript);
+    var read_state = traffic(client_hs);
+    var write_state = traffic(server_hs);
+    var flight: u8[>..] = [];
+    var extensions: u8[>..] = [];
+    if hello.alpn {
+        put16(extensions, 15); put16(extensions, 16); put16(extensions, 11);
+        put16(extensions, 9); extensions.push(8); extensions.append("http/1.1");
+    } else { put16(extensions, 0); }
+    message(flight, 8, extensions);
+    transcript.append(flight);
+    var cert: u8[>..] = [];
+    if !certificates(chain, cert) { return false; }
+    var cert_message: u8[>..] = []; message(cert_message, 11, cert);
+    flight.append(cert_message); transcript.append(cert_message);
+    let th = digest::sha256(transcript);
+    var signing: u8[>..] = [];
+    for i in 64 { signing.push(32); }
+    signing.append("TLS 1.3, server CertificateVerify"); signing.push(0); signing.append(th[..]);
+    let hash = digest::sha256(signing);
+    var salt: u8[32] = [0; 32];
+    if !net::random(salt[..]) { return false; }
+    var sig: u8[256] = [0; 256];
+    if !rsa::sign(key, hash, salt, sig) { return false; }
+    var cv: u8[>..] = []; put16(cv, 0x804); put16(cv, 256); cv.append(sig[..]);
+    var cv_message: u8[>..] = []; message(cv_message, 15, cv);
+    flight.append(cv_message); transcript.append(cv_message);
+    let verify = finished(server_hs, transcript);
+    var fin: u8[>..] = []; message(fin, 20, verify[..]);
+    flight.append(fin); transcript.append(fin);
+    if !send_record(fd, write_state, 22, flight) { return false; }
+    let hs_derived = derive(hs, "derived", "");
+    let master = extract(hs_derived[..], zero[..]);
+    let client_app = derive(master, "c ap traffic", transcript);
+    let server_app = derive(master, "s ap traffic", transcript);
+    var incoming: u8[>..] = [];
+    for fragment in 36 {
+        var part: u8[>..] = [];
+        let kind = receive(fd, read_state, part, fragment == 0);
+        if kind != 22 || part.len == 0 || part.len > 36 - incoming.len { return false; }
+        incoming.append(part);
+        if incoming.len == 36 { break; }
+    }
+    let expected = finished(client_hs, transcript);
+    if incoming.len != 36 || incoming[0] != 20 || be24(incoming, 1) != 32 || !equal(incoming[4..], expected[..]) { return false; }
+    channel.rx = traffic(client_app); channel.tx = traffic(server_app);
+    return true;
+} by { runtime_check(); }

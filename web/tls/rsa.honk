@@ -1,0 +1,126 @@
+// RSA-2048 PSS-SHA256 signing. Fixed-size Montgomery arithmetic, no CRT.
+namespace rsa;
+import std;
+import digest from "../../ports/digest";
+
+pub struct Integer { limb: u64[128] = [0; 128] }
+pub struct Key { n: Integer, d: Integer, r2: Integer, inverse: u64 }
+
+fn subtract(a: Integer&, high: u64, n: const Integer&) {
+    var diff = Integer {};
+    var borrow: i64 = 0;
+    for i in 128 {
+        let v = (a.limb[i] as i64) - (n.limb[i] as i64) - borrow;
+        diff.limb[i] = (v as! u64) & 65535;
+        borrow = (v >> 63) & 1;
+    }
+    let under = ((high as i64) - borrow) >> 63;
+    let mask = (under as! u64) ^ 0xffffffffffffffff;
+    for i in 128 { a.limb[i] ^= mask & (a.limb[i] ^ diff.limb[i]); }
+} by { runtime_check(); }
+
+fn mont(a: const Integer&, b: const Integer&, key: const Key&) -> Integer {
+    var t: u64[129] = [0; 129];
+    for i in 128 {
+        var carry: u64 = 0;
+        for j in 128 {
+            let v = t[j] + a.limb[j] * b.limb[i] + carry;
+            t[j] = v & 65535;
+            carry = v >> 16;
+        }
+        t[128] += carry;
+        let m = (t[0] * key.inverse) & 65535;
+        carry = 0;
+        for j in 128 {
+            let v = t[j] + m * key.n.limb[j] + carry;
+            if j > 0 { t[j - 1] = v & 65535; }
+            carry = v >> 16;
+        }
+        let v = t[128] + carry;
+        t[127] = v & 65535;
+        t[128] = v >> 16;
+    }
+    var out = Integer {};
+    for i in 128 { out.limb[i] = t[i]; }
+    subtract(out, t[128], key.n);
+    return out;
+} by { runtime_check(); }
+
+fn decode(data: const u8[:]) -> Integer {
+    var n = Integer {};
+    for i in 128 { n.limb[i] = data[255 - i * 2] | ((data[254 - i * 2] as u64) << 8); }
+    return n;
+} by { runtime_check(); }
+
+pub fn load(data: const u8[:], key: Key&) -> bool {
+    // Provisioning format: 256-byte big-endian modulus, then private exponent.
+    if data.len != 512 || (data[0] & 128) == 0 || (data[255] & 1) == 0 { return false; }
+    key.n = decode(data[..256]);
+    key.d = decode(data[256..]);
+    var inverse: u64 = 1;
+    for i in 4 { inverse = (inverse * (2 - key.n.limb[0] * inverse)) & 65535; }
+    key.inverse = (0 - inverse) & 65535;
+    key.r2 = Integer {};
+    key.r2.limb[0] = 1;
+    for step in 4096 {
+        var carry: u64 = 0;
+        for i in 128 {
+            let v = 2 * key.r2.limb[i] + carry;
+            key.r2.limb[i] = v & 65535;
+            carry = v >> 16;
+        }
+        subtract(key.r2, carry, key.n);
+    }
+    return true;
+} by { runtime_check(); }
+
+fn power(base: const Integer&, exponent: const Integer&, key: const Key&) -> Integer {
+    var one = Integer {};
+    one.limb[0] = 1;
+    let b = mont(base, key.r2, key);
+    var acc = mont(one, key.r2, key);
+    var i: i64 = 2047;
+    while i >= 0 {
+        acc = mont(acc, acc, key);
+        let product = mont(acc, b, key);
+        let bit = (exponent.limb[i / 16] >> (i % 16)) & 1;
+        let mask: u64 = 0 - bit;
+        for j in 128 { acc.limb[j] ^= mask & (acc.limb[j] ^ product.limb[j]); }
+        i -= 1;
+    }
+    return mont(acc, one, key);
+} by { runtime_check(); }
+
+pub fn sign(key: const Key&, hash: const u8[32]&, salt: const u8[32]&, out: u8[256]&) -> bool {
+    var m: u8[72] = [0; 72];
+    m[8..40].move_from(hash[..]);
+    m[40..].move_from(salt[..]);
+    let h = digest::sha256(m[..]);
+    var encoded: u8[256] = [0; 256];
+    encoded[190] = 1;
+    encoded[191..223].move_from(salt[..]);
+    var seed: u8[36] = [0; 36];
+    seed[..32].move_from(h[..]);
+    for i in 7 {
+        seed[35] = i as u8;
+        let mask = digest::sha256(seed[..]);
+        for j in 32 { if i * 32 + j < 223 { encoded[i * 32 + j] ^= mask[j]; } }
+    }
+    encoded[0] &= 127;
+    encoded[223..255].move_from(h[..]);
+    encoded[255] = 0xbc;
+    let message = decode(encoded[..]);
+    let signed = power(message, key.d, key);
+    var exponent = Integer {};
+    exponent.limb[0] = 1; exponent.limb[1] = 1;
+    // Verify before releasing a signature, including against corrupted key data.
+    let recovered = power(signed, exponent, key);
+    var different: u64 = 0;
+    for i in 128 { different |= recovered.limb[i] ^ message.limb[i]; }
+    if different != 0 { return false; }
+    for i in 128 {
+        out[255 - i * 2] = signed.limb[i] as! u8;
+        out[254 - i * 2] = (signed.limb[i] >> 8) as u8;
+    }
+    return true;
+} by { runtime_check(); }

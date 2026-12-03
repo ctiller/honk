@@ -1,0 +1,100 @@
+namespace tls;
+import std;
+import os;
+import ffi;
+import net from "../net";
+import .kdf;
+import .aead;
+
+pub struct Traffic {
+    secret: u8[32] = [0; 32], key: u8[32] = [0; 32], iv: u8[12] = [0; 12], sequence: u64 = 0,
+}
+pub struct Channel { rx: Traffic = Traffic {}, tx: Traffic = Traffic {} }
+
+pub fn equal(a: const u8[:], b: const u8[:]) -> bool {
+    if a.len != b.len { return false; }
+    var diff: u8 = 0;
+    for i in a.len { diff |= a[i] ^ b[i]; }
+    return diff == 0;
+} by { runtime_check(); }
+
+pub fn traffic(secret: const u8[32]&) -> Traffic {
+    var state = Traffic {};
+    state.secret[..].move_from(secret[..]);
+    expand_label(secret[..], "key", "", state.key[..]);
+    expand_label(secret[..], "iv", "", state.iv[..]);
+    return state;
+}
+
+pub fn be16(data: const u8[:], at: i64) -> i64 { (data[at] as i64) * 256 + data[at + 1] } by { runtime_check(); }
+pub fn be24(data: const u8[:], at: i64) -> i64 { (data[at] as i64) * 65536 + be16(data, at + 1) } by { runtime_check(); }
+pub fn put16(out: u8[>..]&, n: i64) { out.push((n >> 8) as! u8); out.push(n as! u8); }
+pub fn put24(out: u8[>..]&, n: i64) { out.push((n >> 16) as! u8); put16(out, n); }
+
+pub fn message(out: u8[>..]&, kind: u8, body: const u8[:]) {
+    out.push(kind); put24(out, body.len); out.append(body);
+}
+
+pub fn exact(fd: i32, out: u8[:]) -> bool / { Foreign } {
+    var at: i64 = 0;
+    let started = net::now();
+    while at < out.len {
+        if net::now() - started >= 5 { return false; }
+        let n = net::read(fd, out[at..]);
+        if n <= 0 || n > out.len - at { return false; }
+        at += n;
+    }
+    return true;
+} by { runtime_check(); }
+
+pub fn plaintext(fd: i32, kind: u8, body: const u8[:]) -> bool / { Foreign } {
+    if body.len > 16384 { return false; }
+    var head: u8[5] = [kind, 3, 3, (body.len >> 8) as! u8, body.len as! u8];
+    return net::write(fd, head[..]) && net::write(fd, body);
+} by { runtime_check(); }
+
+fn nonce(state: const Traffic&) -> u8[12] {
+    var out = copy(state.iv);
+    for i in 8 { out[11 - i] ^= (state.sequence >> (8 * i)) as! u8; }
+    return out;
+} by { runtime_check(); }
+
+pub fn send_record(fd: i32, state: Traffic&, kind: u8, body: const u8[:]) -> bool / { Foreign } {
+    if body.len > 16384 || state.sequence >= 0x1000000 { return false; }
+    var input: u8[>..] = [];
+    input.append(body); input.push(kind);
+    var cipher: u8[>..] = [];
+    cipher.resize(input.len + 16, 0);
+    var head: u8[5] = [23, 3, 3, (cipher.len >> 8) as! u8, cipher.len as! u8];
+    let iv = nonce(state);
+    if !aead::seal(state.key, iv, head[..], input, cipher) { return false; }
+    state.sequence += 1;
+    return net::write(fd, head[..]) && net::write(fd, cipher);
+} by { runtime_check(); }
+
+// CCS is accepted only while waiting for the client's Finished, at most once.
+pub fn receive(fd: i32, state: Traffic&, out: u8[>..]&, allow_ccs: bool) -> i64 / { Foreign } {
+    if state.sequence >= 0x1000000 || out.len != 0 { return -1; }
+    var head: u8[5] = [0; 5];
+    if !exact(fd, head[..]) { return -1; }
+    if head[0] == 20 && allow_ccs {
+        if head[..] != "\x14\x03\x03\x00\x01" { return -1; }
+        var ccs: u8[1] = [0];
+        if !exact(fd, ccs[..]) || ccs[0] != 1 || !exact(fd, head[..]) { return -1; }
+    }
+    let n = be16(head[..], 3);
+    if head[0] != 23 || head[1] != 3 || head[2] != 3 || n < 17 || n > 16640 { return -1; }
+    var cipher: u8[16640] = [0; 16640];
+    if !exact(fd, cipher[..n]) { return -1; }
+    var plain: u8[16624] = [0; 16624];
+    let iv = nonce(state);
+    if !aead::open(state.key, iv, head[..], cipher[..n], plain[..n - 16]) { return -1; }
+    state.sequence += 1;
+    var last = n - 17;
+    while last >= 0 && plain[last] == 0 { last -= 1; }
+    if last < 0 || last > 16384 { return -1; }
+    let kind = plain[last] as i64;
+    if kind != 21 && kind != 22 && kind != 23 { return -1; }
+    out.append(plain[..last]);
+    return kind;
+} by { runtime_check(); }
