@@ -1,0 +1,433 @@
+// Pre-unwind catch handler thunks and defer-unwind thunks (effects §3.3,
+// language §6.6): when a check or abort fires inside a `with Check`/`with Abort`
+// region, the caught handler runs BEFORE intermediate `defer` blocks unwind in
+// reverse order, and a second unwind leaving a `defer` aborts immediately.
+namespace lower;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .types;
+import .emit;
+import .expr;
+import .stmt;
+import .rz;
+import .dump;
+import .fv;
+import .call;
+import .nlr;
+import .lower;
+import .place2;
+
+// Whether call node `cond` is `platform::catch_check()` or `platform::catch_abort()`.
+// Returns (is_check, is_catch).
+fn catch_cond(cond: i64) -> bool, bool {
+    if cond < 0 || !is_call(cond) {
+        return false, false;
+    }
+    let ci = core::Core::nodes()[cond].call_info;
+    if ci < 0 {
+        return false, false;
+    }
+    let sp = core::Core::callinfos()[ci].spec_;
+    if sp < 0 {
+        return false, false;
+    }
+    let fd = core::Core::functions()[core::spec_at(sp).sf];
+    if !fd.is_extern {
+        return false, false;
+    }
+    let nm = core::text(fd.cname);
+    if nm == "gs_catch_check" {
+        return true, true;
+    }
+    if nm == "gs_catch_abort" {
+        return false, true;
+    }
+    return false, false;
+} by {
+    runtime_check();
+}
+
+fn call_extern_is(n: i64, want: const u8[:]) -> bool {
+    if n < 0 || !is_call(n) {
+        return false;
+    }
+    let ci = core::Core::nodes()[n].call_info;
+    if ci < 0 {
+        return false;
+    }
+    let sp = core::Core::callinfos()[ci].spec_;
+    if sp < 0 {
+        return false;
+    }
+    let fd = core::Core::functions()[core::spec_at(sp).sf];
+    return fd.is_extern && core::text(fd.cname) == want;
+} by {
+    runtime_check();
+}
+
+// Whether defer node `d` is an internal catch-bookkeeping defer
+// (`platform::catch_end` or `let _ = platform::check_set(...)`), which does
+// not push onto the runtime user-defer unwind stack.
+fn is_internal_catch_defer(d: i64) -> bool {
+    var body = d;
+    match core::Core::nodes()[d].kind {
+        Defer df => {
+            body = df.v;
+        },
+        _ => {},
+    }
+    var st = body;
+    match core::Core::nodes()[body].kind {
+        Block bl => {
+            if core::len(bl.stmts) == 1 && bl.tail < 0 {
+                st = core::at(bl.stmts, 0);
+            } else if core::len(bl.stmts) == 0 && bl.tail >= 0 {
+                st = bl.tail;
+            } else {
+                return false;
+            }
+        },
+        _ => {},
+    }
+    if call_extern_is(st, "gs_catch_end") || call_extern_is(st, "gs_check_top_set") {
+        return true;
+    }
+    match core::Core::nodes()[st].kind {
+        VarDecl vd => {
+            if core::len(vd.inits) == 1 && call_extern_is(core::at(vd.inits, 0), "gs_check_top_set") {
+                return true;
+            }
+        },
+        _ => {},
+    }
+    return false;
+} by {
+    runtime_check();
+}
+
+fn thunk_add_var(vd: i64, out: i64[>..]&) {
+    if vd < 0 || vd >= lower::Lw::vslot().len || core::Core::vardefs()[vd].is_global {
+        return;
+    }
+    if lower::Lw::vslot()[vd] < 0 && lower::Lw::vaddr()[vd] < 0 {
+        return;
+    }
+    for x in out {
+        if x == vd {
+            return;
+        }
+    }
+    out.push(vd);
+} by {
+    runtime_check();
+}
+
+// Collects all local/param/captured VarDefs of the current function referenced
+// directly or via nested-function calls inside AST subtree `root`.
+fn collect_thunk_vars(root: i64, out: i64[>..]&) {
+    var work: i64[>..] = [root];
+    var ks: i64[>..] = [];
+    while work.len > 0 {
+        let n = work.pop();
+        if n < 0 {
+            continue;
+        }
+        let nd = core::Core::nodes()[n];
+        if nd.vdef >= 0 {
+            thunk_add_var(nd.vdef, out);
+        }
+        if nd.call_info >= 0 {
+            let ci = core::Core::callinfos()[nd.call_info];
+            if ci.spec_ >= 0 {
+                var fi = fv_first(ci.spec_);
+                while fi >= 0 {
+                    thunk_add_var(lower::Lw::fv_var()[fi], out);
+                    fi = fv_after(fi);
+                }
+            }
+            for k in 0..core::len(ci.dispatch) {
+                var fi = fv_first(core::at(ci.dispatch, k));
+                while fi >= 0 {
+                    thunk_add_var(lower::Lw::fv_var()[fi], out);
+                    fi = fv_after(fi);
+                }
+            }
+            if ci.fv_body >= 0 {
+                work.push(ci.fv_body);
+            }
+        }
+        ks.clear();
+        kids(n, ks);
+        for k in ks {
+            work.push(k);
+        }
+    }
+} by {
+    runtime_check();
+}
+
+// Packs `callee_sp()`, destination `d`, and captured variables `vars` into a
+// stack-allocated environment buffer and returns its address.
+fn pack_thunk_env(d: Dst, vars: const i64[:]) -> i64 {
+    let nwords = 3 + 2 * vars.len;
+    let env = slot(8 * nwords);
+    let ea = slot_addr(env);
+    let spv = if lower::Lw::sc().sp >= 0 {
+        callee_sp()
+    } else {
+        k64(0)
+    };
+    store_v(spv, ea, 0);
+    if d.kind == D_SLOT {
+        store_v(slot_addr(d.slot), ea, 8);
+        store_v(k64(0), ea, 16);
+    } else if d.kind == D_MEM {
+        store_v(load_slot(d.slot, be::Ty.I64), ea, 8);
+        store_v(k64(0), ea, 16);
+    } else if d.kind == D_STACK {
+        store_v(load_slot(d.slot, be::Ty.I64), ea, 8);
+        store_v(load_slot(d.stk, be::Ty.I64), ea, 16);
+    } else {
+        store_v(k64(0), ea, 8);
+        store_v(k64(0), ea, 16);
+    }
+    for i in 0..vars.len {
+        let vd = vars[i];
+        let a = if lower::Lw::vslot()[vd] >= 0 {
+            slot_addr(lower::Lw::vslot()[vd])
+        } else {
+            load_slot(lower::Lw::vaddr()[vd], be::Ty.I64)
+        };
+        store_v(a, ea, 8 * (3 + 2 * i));
+        let st = if lower::Lw::vstk()[vd] >= 0 {
+            load_slot(lower::Lw::vstk()[vd], be::Ty.I64)
+        } else {
+            k64(0)
+        };
+        store_v(st, ea, 8 * (3 + 2 * i + 1));
+    }
+    return ea;
+} by {
+    runtime_check();
+}
+
+// Declares a pending catch-handler or defer-unwind thunk and packs its env.
+fn enqueue_cthunk(node: i64, is_defer: bool, d: Dst) -> i64, i64 {
+    var vars: i64[>..] = [];
+    collect_thunk_vars(node, vars);
+    let first = lower::Lw::cthunk_vars().len;
+    for vd in vars {
+        lower::Lw::cthunk_vars().push(vd);
+        lower::Lw::cthunk_vars().push(if lower::Lw::vstk()[vd] >= 0 {
+            1
+        } else {
+            0
+        });
+    }
+    let idx = lower::Lw::cthunks().len;
+    var name: u8[>..] = [];
+    if is_defer {
+        format(name, f"gs_dthunk_{idx}");
+    } else {
+        format(name, f"gs_cthunk_{idx}");
+    }
+    let irf = ir::declare_func(name, ir::sig([be::Ty.I64], []));
+    lower::Lw::cthunks().push(CThunk {
+        irf: irf, spec_: lower::Lw::sc().cur, node: node, is_defer: is_defer,
+        stk_off: lower::Lw::sc().stknext, dst_kind: d.kind, dst_ty: d.ty,
+        vars_first: first, vars_n: vars.len,
+    });
+    let env = pack_thunk_env(d, vars);
+    return irf, env;
+} by {
+    runtime_check();
+}
+
+// Lowers `if cond { then_b } else { else_b }`, intercepting catch regions
+// (`platform::catch_check` / `platform::catch_abort`) with a pre-unwind
+// handler callback so the handler runs before defers unwind.
+fn if_to_impl(cond: i64, then_b: i64, else_b: i64, d: Dst) {
+    let is_check, is_catch = catch_cond(cond);
+    if is_catch && else_b >= 0 {
+        catch_if_to(is_check, then_b, else_b, d);
+        return;
+    }
+    let c = truth(cond);
+    let tb = new_block();
+    let done = new_block();
+    if else_b >= 0 {
+        let eb = new_block();
+        branch(c, tb, eb);
+        start(eb);
+        expr_to(else_b, d);
+        goto_(done);
+    } else {
+        branch(c, tb, done);
+    }
+    start(tb);
+    expr_to(then_b, d);
+    goto_(done);
+    start(done);
+}
+
+// Handles `platform::caught_slice()` extern aggregate return into `addr`.
+fn try_extern_into(n: i64, addr: i64) -> bool {
+    if !call_extern_is(n, "gs_caught_slice") {
+        return false;
+    }
+    let fn_name: const u8[:] = if lower::Lw::sc().native {
+        "gs_caught_slice_into"
+    } else {
+        "gs_caught_slice"
+    };
+    here();
+    let f = rt_func(fn_name, [be::Ty.I64], []);
+    ir::call(f, [addr]);
+    return true;
+}
+
+fn catch_if_to(is_check: bool, then_b: i64, else_b: i64, d: Dst) {
+    let irf, env = enqueue_cthunk(else_b, false, d);
+    let tb = new_block();
+    let cb = new_block();
+    let done = new_block();
+    if lower::Lw::sc().native {
+        let push = rt_func("gs_catch_push", [be::Ty.I32], [be::Ty.I64]);
+        let jb = call1(push, [kc(be::Ty.I32, if is_check {
+            1
+        } else {
+            0
+        })]);
+        here();
+        let fn_v = ir::func_addr(irf);
+        let seth = rt_func("gs_catch_set_handler", [be::Ty.I64, be::Ty.I64], []);
+        ir::call(seth, [fn_v, env]);
+        let sj = rt_func("_setjmp", [be::Ty.I64], [be::Ty.I32]);
+        let r = call1(sj, [jb]);
+        let c = icmp(ir::Cond.Eq, r, kc(be::Ty.I32, 0));
+        branch(c, tb, cb);
+        start(tb);
+        expr_to(then_b, d);
+        goto_(done);
+        start(cb);
+        rf_check_cur();
+        goto_(done);
+        start(done);
+        return;
+    }
+    let cfn = rt_func(if is_check {
+        "gs_catch_check"
+    } else {
+        "gs_catch_abort"
+    }, [], [be::Ty.I8]);
+    let c = call1(cfn, []);
+    branch(c, tb, cb);
+    start(tb);
+    here();
+    let fn_v = ir::func_addr(irf);
+    let seth = rt_func("gs_catch_set_handler", [be::Ty.I64, be::Ty.I64], []);
+    ir::call(seth, [fn_v, env]);
+    expr_to(then_b, d);
+    goto_(done);
+    start(cb);
+    rf_check_cur();
+    goto_(done);
+    start(done);
+} by {
+    runtime_check();
+}
+
+// Registers defer node `d` on the runtime unwind stack when the module has any
+// catch region; returns true if pushed.
+fn push_defer_thunk(d: i64) -> bool {
+    if !lower::Lw::sc().has_catch || is_internal_catch_defer(d) {
+        return false;
+    }
+    let irf, env = enqueue_cthunk(d, true, dst_none());
+    here();
+    let fn_v = ir::func_addr(irf);
+    let pf = rt_func("gs_defer_push", [be::Ty.I64, be::Ty.I64], []);
+    ir::call(pf, [fn_v, env]);
+    return true;
+} by {
+    runtime_check();
+}
+
+fn pop_defer_thunk() {
+    here();
+    let pf = rt_func("gs_defer_pop", [], []);
+    ir::call(pf, []);
+} by {
+    runtime_check();
+}
+
+// Lowers all pending catch-handler and defer-unwind thunks.
+fn lower_cthunks() {
+    var i = 0;
+    while i < lower::Lw::cthunks().len {
+        let ct = lower::Lw::cthunks()[i];
+        lower::Lw::sc().cur = ct.spec_;
+        lower::Lw::sc().in_cthunk = true;
+        let entry = open_body(ct.irf);
+        let env = ir::param(entry, 0);
+        store_slot(lower::Lw::sc().sp, load64(env, 0));
+        for k in 0..ct.vars_n {
+            let vd = lower::Lw::cthunk_vars()[ct.vars_first + 2 * k];
+            let has_stk = lower::Lw::cthunk_vars()[ct.vars_first + 2 * k + 1] != 0;
+            let as_ = slot(8);
+            store_slot(as_, load64(env, 8 * (3 + 2 * k)));
+            lower::Lw::vslot()[vd] = -1;
+            lower::Lw::vaddr()[vd] = as_;
+            if has_stk {
+                let ss = slot(8);
+                store_slot(ss, load64(env, 8 * (3 + 2 * k + 1)));
+                lower::Lw::vstk()[vd] = ss;
+            }
+        }
+        if ct.is_defer {
+            defer_body(ct.node);
+        } else if ct.dst_kind == D_SLOT {
+            let ty, sc = scalar(ct.dst_ty);
+            let pslot = slot(8);
+            store_slot(pslot, load64(env, 8));
+            let val_slot = slot(be::ty_size(ty));
+            let sc0 = open_scope();
+            expr_to(ct.node, Dst { kind: D_SLOT, slot: val_slot, ty: ct.dst_ty, stk: -1 });
+            close_scope(sc0);
+            if !is_dead() {
+                store_v(load_slot(val_slot, ty), load_slot(pslot, be::Ty.I64), 0);
+            }
+        } else if ct.dst_kind == D_MEM {
+            let dst = mem_dst(load64(env, 8), ct.dst_ty);
+            let sc0 = open_scope();
+            expr_to(ct.node, dst);
+            close_scope(sc0);
+        } else if ct.dst_kind == D_STACK {
+            let dst = stack_dst_at(load64(env, 8), load64(env, 16), ct.dst_ty);
+            let sc0 = open_scope();
+            expr_to(ct.node, dst);
+            close_scope(sc0);
+        } else {
+            let sc0 = open_scope();
+            expr_to(ct.node, dst_none());
+            close_scope(sc0);
+        }
+        if !is_dead() {
+            ir::ret([]);
+            lower::Lw::sc().dead = true;
+        }
+        finish_body();
+        lower::Lw::sc().in_cthunk = false;
+        lower::Lw::sc().cur = -1;
+        i++;
+    }
+} by {
+    runtime_check();
+}

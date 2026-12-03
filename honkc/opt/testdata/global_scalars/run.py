@@ -60,7 +60,7 @@ def main():
         for backend in a.backends:
             for mode in ['enabled']:
                 source = here / 'fixtures' / (name + '.honk')
-                cmd = [str(a.compiler), 'run', '--stdlib', str(root / 'stdlib')]
+                cmd = [str(a.compiler), 'run', '-O1', '--trust=unverified', '--stdlib', str(root / 'stdlib')]
                 if backend != 'c':
                     cmd += ['--opt-stats', '--ir-dump', '--opt-dump', '--backend', backend]
                 cmd.append(str(source))

@@ -1,0 +1,320 @@
+// Independent -O0 L1 (`core::Core`) -> L2 (`ir::Ir`) translation validator.
+//
+// Runs automatically inside `lower_program_stacks` / `lower_program_raw_stacks`
+// whenever `keep_checks` is set (`-O0` or `--trust=verified`).
+//
+// Validates:
+// 1. Zero unverified optimization plans or relative-null assumptions are active.
+// 2. Exact 1-to-1 injective `FnSpec` -> `ir::Func` bijection with independent
+//    IR signature `(params, results)` re-derivation.
+// 3. `gs_init_globals` and `gs_main` existence, signatures, and entry calls.
+// 4. Enum tag size and scalar layout invariants.
+// 5. Per-AST-node check- and opcode-preservation over every lowered `FnSpec`
+//    using `Inst.node` provenance (`validate_ops.honk`).
+namespace lower;
+
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import core.core_ast_ints;
+import core.core_ast_names;
+import core.core_ast_vec;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import demand.be_ir;
+import be.ir.ir;
+import .state;
+import .types;
+import .types_2;
+import .fv;
+import .place3;
+import .call;
+import .img;
+import .rel;
+import .rz_2;
+import .validate_ops;
+
+fn lv_check_spec_sig(sp: i64, f: i64, err: u8[>..]&) {
+    let s = core::spec_at(sp);
+    var exp_ps: be::Ty[>..] = [be::Ty.I64];
+    var exp_rs: be::Ty[>..] = [];
+    for k in 0..core::len(s.rets) {
+        let rt = core::at(s.rets, k);
+        let ty, sc = scalar(rt);
+        if sc {
+            exp_rs.push(ty);
+        } else if is_grown(rt) {
+            exp_ps.push(be::Ty.I64);
+            exp_ps.push(be::Ty.I64);
+        } else if is_fixed(rt) {
+            exp_ps.push(be::Ty.I64);
+        }
+    }
+    for i in 0..core::len(s.arg_types) {
+        let pt = core::at(s.arg_types, i);
+        let ty, sc = scalar(pt);
+        if sc {
+            exp_ps.push(ty);
+        } else if is_fat_ref(pt) || rz_param(pt) || slice_sub(pt) >= 0 {
+            exp_ps.push(be::Ty.I64);
+            exp_ps.push(be::Ty.I64);
+        } else if reg_leaves(pt) > 0 {
+            leaf_tys(pt, exp_ps);
+        } else if is_fixed(pt) || is_image(pt) || is_vrel(pt) {
+            exp_ps.push(be::Ty.I64);
+        }
+    }
+    fv_param_tys(sp, exp_ps);
+    let sg = ir::Ir::sigs()[ir::Ir::funcs()[f].sig];
+    if sg.params.n != exp_ps.len || sg.results.n != exp_rs.len {
+        lv_fail(err, f"spec {sp} func {f}: signature arity mismatch");
+        return;
+    }
+    for k in 0..exp_ps.len {
+        if ir::Ir::tys()[sg.params.first + k] != exp_ps[k] {
+            lv_fail(err, f"spec {sp} func {f}: param {k} type mismatch");
+            return;
+        }
+    }
+    for k in 0..exp_rs.len {
+        if ir::Ir::tys()[sg.results.first + k] != exp_rs[k] {
+            lv_fail(err, f"spec {sp} func {f}: result {k} type mismatch");
+            return;
+        }
+    }
+} by {
+    runtime_check();
+}
+
+fn lv_check_layouts(err: u8[>..]&) {
+    for en in 0..core::Core::enums().len {
+        let nv = core::len(core::Core::enums()[en].variants);
+        if tag_size(en) != lv_tag_bytes(nv) {
+            lv_fail(err, f"enum {en}: tag_size mismatch");
+        }
+    }
+    for tid in 0..core::Core::types().len {
+        match core::Core::types()[tid].kind {
+            PrimInt p => {
+                if p.v != core::IntStorage.Varint {
+                    if int_size(p.v) != lv_int_size(p.v) || int_ty(p.v) != lv_int_ty(p.v) {
+                        lv_fail(err, f"type {tid}: int size/ty mismatch");
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+} by {
+    runtime_check();
+}
+
+struct RtIds {
+    ovf: i64,
+    ovf_neg: i64,
+    divfail: i64,
+    divovf: i64,
+    asfail_u: i64,
+    asfail_i: i64,
+    f2uchk: i64,
+    f2ichk: i64,
+    idxfail: i64,
+    checkfail: i64,
+    checkfail_msg: i64,
+    fmod_d: i64,
+    fmod_f: i64,
+}
+
+fn lv_collect_ir_nodes(nops: u64[>..]&, ncc: u64[>..]&, err: u8[>..]&) {
+    let rt = RtIds {
+        ovf: ir::func_named("gs_ovf"),
+        ovf_neg: ir::func_named("gs_ovf_neg"),
+        divfail: ir::func_named("gs_divfail"),
+        divovf: ir::func_named("gs_divovf"),
+        asfail_u: ir::func_named("gs_asfail_u"),
+        asfail_i: ir::func_named("gs_asfail_i"),
+        f2uchk: ir::func_named("gs_ir_f2uchk"),
+        f2ichk: ir::func_named("gs_ir_f2ichk"),
+        idxfail: ir::func_named("gs_idxfail"),
+        checkfail: ir::func_named("gs_checkfail"),
+        checkfail_msg: ir::func_named("gs_checkfail_msg"),
+        fmod_d: ir::func_named("fmod"),
+        fmod_f: ir::func_named("fmodf"),
+    };
+    let n_nodes = nops.len;
+    for fid in 0..ir::Ir::funcs().len {
+        let fn_ = ir::Ir::funcs()[fid];
+        if !fn_.has_body {
+            continue;
+        }
+        if fn_.layout.n <= 0 {
+            lv_fail(err, f"func {fid}: has_body but empty layout");
+            continue;
+        }
+        for bi in 0..fn_.layout.n {
+            let b = ir::Ir::lists()[fn_.layout.first + bi];
+            let blk = ir::Ir::blocks()[b];
+            if blk.last < 0 || !ir::ends_block(blk.last) {
+                lv_fail(err, f"func {fid} blk {b}: missing block terminator");
+            }
+            var ins = blk.first;
+            while ins >= 0 {
+                let st = ir::Ir::insts()[ins];
+                let nd = st.node;
+                if nd >= 0 && nd < n_nodes {
+                    var bits = NF_ANY | lv_op_bit(st.op);
+                    if st.op == ir::Op.Icmp {
+                        ncc[nd] = ncc[nd] | lv_cond_bit(st.cc, false);
+                    } else if st.op == ir::Op.Fcmp {
+                        ncc[nd] = ncc[nd] | lv_cond_bit(st.cc, true);
+                    } else if st.op == ir::Op.Call {
+                        let callee = st.ref;
+                        if callee >= 0 {
+                            if callee == rt.ovf {
+                                bits = bits | NF_CALL_OVF;
+                            } else if callee == rt.ovf_neg {
+                                bits = bits | NF_CALL_OVF_NEG;
+                            } else if callee == rt.divfail {
+                                bits = bits | NF_CALL_DIVFAIL;
+                            } else if callee == rt.divovf {
+                                bits = bits | NF_CALL_DIVOVF;
+                            } else if callee == rt.asfail_u {
+                                bits = bits | NF_CALL_ASFAIL_U;
+                            } else if callee == rt.asfail_i {
+                                bits = bits | NF_CALL_ASFAIL_I;
+                            } else if callee == rt.f2uchk {
+                                bits = bits | NF_CALL_F2UCHK;
+                            } else if callee == rt.f2ichk {
+                                bits = bits | NF_CALL_F2ICHK;
+                            } else if callee == rt.idxfail {
+                                bits = bits | NF_CALL_IDXFAIL;
+                            } else if callee == rt.checkfail {
+                                bits = bits | NF_CALL_CHECKFAIL;
+                            } else if callee == rt.checkfail_msg {
+                                bits = bits | NF_CALL_CHECKFAIL_MSG;
+                            } else if callee == rt.fmod_d || callee == rt.fmod_f {
+                                bits = bits | NF_CALL_FMOD;
+                            }
+                        }
+                    }
+                    nops[nd] = nops[nd] | bits;
+                }
+                ins = st.next;
+            }
+        }
+    }
+} by {
+    runtime_check();
+}
+
+fn validate_plain_lower(err: u8[>..]&) -> bool {
+    if !lower::Lw::sc().keep_checks {
+        lv_fail(err, "keep_checks must be enabled in plain validation mode");
+    }
+    if !lv_keep_checks_forbids_plans(lower::Lw::metadata_plans().len, lower::Lw::stride_plans().len,
+        lower::Lw::global_scalar_plans().len, lower::Lw::aggregate_pack_plans().len,
+        lower::Lw::sc().pool_origin_enabled, lower::Lw::sc().relative_null_min) {
+        lv_fail(err, "unverified optimization plan or relative-null assumption active at -O0");
+    }
+    lv_check_layouts(err);
+    let nf = ir::Ir::funcs().len;
+    var seen_fn: bool[>..] = [];
+    for _ in 0..nf {
+        seen_fn.push(false);
+    }
+    var nspecs = 0;
+    for sp in 0..core::Core::fnspecs().len {
+        let s = core::spec_at(sp);
+        let should = s.live && s.body >= 0 && !core::Core::functions()[s.sf].is_extern;
+        let fid = lower::Lw::spec_func()[sp];
+        if !should {
+            if fid != -1 {
+                lv_fail(err, f"spec {sp}: non-lowered spec has func {fid}");
+            }
+            continue;
+        }
+        if fid < 0 || fid >= nf {
+            lv_fail(err, f"spec {sp}: missing IR func");
+            continue;
+        }
+        if seen_fn[fid] {
+            lv_fail(err, f"spec {sp}: duplicate IR func {fid}");
+            continue;
+        }
+        seen_fn[fid] = true;
+        if !ir::Ir::funcs()[fid].has_body {
+            lv_fail(err, f"spec {sp} func {fid}: missing body");
+            continue;
+        }
+        lv_check_spec_sig(sp, fid, err);
+        nspecs += 1;
+    }
+    let init_f = ir::func_named("gs_init_globals");
+    let main_f = ir::func_named("gs_main");
+    if init_f < 0 || !ir::Ir::funcs()[init_f].has_body {
+        lv_fail(err, "missing gs_init_globals body");
+    }
+    if main_f < 0 || !ir::Ir::funcs()[main_f].has_body {
+        lv_fail(err, "missing gs_main body");
+    } else {
+        var calls_init = false;
+        var calls_main = false;
+        let mainsf = core::main_function();
+        let want_main = if mainsf >= 0 && core::len(core::Core::functions()[mainsf].specs) > 0 {
+            lower::Lw::spec_func()[core::at(core::Core::functions()[mainsf].specs, 0)]
+        } else {
+            -1
+        };
+        let mf = ir::Ir::funcs()[main_f];
+        for bi in 0..mf.layout.n {
+            let b = ir::Ir::lists()[mf.layout.first + bi];
+            var ins = ir::Ir::blocks()[b].first;
+            while ins >= 0 {
+                let st = ir::Ir::insts()[ins];
+                if st.op == ir::Op.Call {
+                    if st.ref == init_f {
+                        calls_init = true;
+                    }
+                    if want_main >= 0 && st.ref == want_main {
+                        calls_main = true;
+                    }
+                }
+                ins = st.next;
+            }
+        }
+        if !calls_init {
+            lv_fail(err, "gs_main does not call gs_init_globals");
+        }
+        if want_main >= 0 && !calls_main {
+            lv_fail(err, "gs_main does not call main spec");
+        }
+    }
+    let n_nodes = core::Core::nodes().len;
+    var nops: u64[>..] = [];
+    var ncc: u64[>..] = [];
+    var visited: bool[>..] = [];
+    for _ in 0..n_nodes {
+        nops.push(0);
+        ncc.push(0);
+        visited.push(false);
+    }
+    lv_collect_ir_nodes(nops, ncc, err);
+    var checks = 0;
+    for sp in 0..core::Core::fnspecs().len {
+        let s = core::spec_at(sp);
+        if s.live && s.body >= 0 && !core::Core::functions()[s.sf].is_extern {
+            lv_walk_body(s.body, visited, nops[..], ncc[..], checks, err);
+        }
+    }
+    if err.len == 0 {
+        ir::Ir::fact_cfg().lower_val_ok = true;
+        ir::Ir::fact_cfg().lower_val_specs = nspecs;
+        ir::Ir::fact_cfg().lower_val_checks = checks;
+        return true;
+    }
+    ir::Ir::fact_cfg().lower_val_ok = false;
+    return false;
+} by {
+    runtime_check();
+}

@@ -28,6 +28,7 @@ root struct Chk {
     npred: i64[>..] = [],
     param_block: i64[>..] = [],   // per vreg: the block it is a parameter of, or -1
     param_index: i64[>..] = [],
+    rt_owner: i64[>..] = [],   // per spill slot in a returns_twice function: live vreg across a returns_twice call, or -1
     errors: i64 = 0,
 }
 
@@ -118,6 +119,18 @@ fn cons_ok_pure(cons: Cons, preg: i64, loc: i64, reg: bool, slot: bool) -> bool 
     };
 }
 
+fn fixed_cons_valid(loc: i64, np: i64, reg_cls: Class, vreg_cls: Class) -> bool {
+    return loc >= 0 && loc < np && reg_cls == vreg_cls;
+}
+
+fn def_clobber_ok(kind: Kind, loc: i64, clob: i64) -> bool {
+    return kind != Kind.EarlyDef || loc != clob;
+}
+
+fn rt_slot_owner_ok(owner: i64, vreg: i64) -> bool {
+    return owner < 0 || owner == vreg;
+}
+
 fn use_val_ok(cur_v: i64, want_v: i64) -> bool {
     return cur_v == want_v;
 }
@@ -162,6 +175,9 @@ fn check(f: const Func&, t: const Target&, o: const Out&, err: u8[>..]&) {
     c.edge.resize(c.nloc, UNK);
     c.fresh.resize(c.nloc, false);
     c.efresh.resize(c.nloc, false);
+    if f.returns_twice {
+        c.rt_owner.resize(o.slots, -1);
+    }
     if nb == 0 {
         return;
     }
@@ -181,6 +197,9 @@ fn check(f: const Func&, t: const Target&, o: const Out&, err: u8[>..]&) {
         }
     }
     check_callee_saved(f, t, o, c, err);
+    if f.returns_twice {
+        check_returns_twice_slots(f, o, c, err);
+    }
 } by {
     runtime_check();
 }
@@ -492,13 +511,42 @@ fn val_name(v: i64) -> u8[] {
 fn cons_ok(f: const Func&, t: const Target&, c: const Chk&, op: Operand, loc: i64) -> bool {
     let reg = loc >= 0 && loc < c.np && t.pregs[loc].allocatable && t.pregs[loc].class == f.classes[op.vreg];
     let slot = is_slot(loc) && lidx(c, loc) >= 0;
+    if op.cons == Cons.Fixed {
+        return cons_ok_pure(op.cons, op.preg, loc, reg, slot)
+            && loc >= 0 && loc < c.np && fixed_cons_valid(loc, c.np, t.pregs[loc].class, f.classes[op.vreg]);
+    }
     return cons_ok_pure(op.cons, op.preg, loc, reg, slot);
+} by {
+    runtime_check();
+}
+
+fn is_rt_call_insn(f: const Func&, t: const Target&, i: i64) -> bool {
+    let ins = f.insns[i];
+    for k in ins.clob_start..ins.clob_start + ins.clob_count {
+        let p = f.clobbers[k];
+        if p >= 0 && p < t.pregs.len && t.pregs[p].callee_saved {
+            return true;
+        }
+    }
+    return false;
 } by {
     runtime_check();
 }
 
 fn run_insn(f: const Func&, t: const Target&, o: const Out&, c: Chk&, i: i64, report: bool, err: u8[>..]&) {
     let ins = f.insns[i];
+    if report && f.returns_twice && is_rt_call_insn(f, t, i) {
+        for s in 0..o.slots {
+            let v = c.cur[c.np + s];
+            if v != UNK {
+                if !rt_slot_owner_ok(c.rt_owner[s], v) {
+                    chk_fail(c, err, f"insn {i}: returns_twice spill slot {s} shared by v{c.rt_owner[s]} and v{v}");
+                } else {
+                    c.rt_owner[s] = v;
+                }
+            }
+        }
+    }
     let j0 = ins.op_start;
     let j1 = ins.op_start + ins.op_count;
     for j in j0..j1 {
@@ -579,6 +627,11 @@ fn def_ok(f: const Func&, t: const Target&, o: const Out&, c: Chk&, i: i64, j: i
             chk_fail(c, err, f"insn {i}: early def v{op.vreg} at {loc_name(loc)}, where a use is read");
         }
     }
+    for k in ins.clob_start..ins.clob_start + ins.clob_count {
+        if !def_clobber_ok(op.kind, loc, f.clobbers[k]) {
+            chk_fail(c, err, f"insn {i}: early def of v{op.vreg} collides with clobber at {loc_name(loc)}");
+        }
+    }
 } by {
     runtime_check();
 }
@@ -591,6 +644,10 @@ fn check_callee_saved(f: const Func&, t: const Target&, o: const Out&, c: Chk&, 
     for r in o.callee_saved {
         if r < 0 || r >= c.np || !t.pregs[r].callee_saved {
             chk_fail(c, err, f"callee_saved lists r{r}, which is not callee-saved");
+            continue;
+        }
+        if listed[r] {
+            chk_fail(c, err, f"callee_saved lists r{r} more than once");
             continue;
         }
         listed[r] = true;
@@ -629,6 +686,39 @@ fn written_ok(t: const Target&, c: Chk&, ed: Edit, listed: bool[>..]&, err: u8[>
     if !callee_saved_written_ok(ed.from, r, c.np, is_cs, is_listed) {
         chk_fail(c, err, f"r{r} is written by an edit but not listed callee-saved");
         listed[r] = true;
+    }
+} by {
+    runtime_check();
+}
+
+// In a `returns_twice` function, no spill slot live across a returns_twice call
+// may be overwritten with a different vreg anywhere in the function.
+fn check_returns_twice_slots(f: const Func&, o: const Out&, c: Chk&, err: u8[>..]&) {
+    for ed in o.edits {
+        if is_slot(ed.to) && slot_of(ed.to) < o.slots {
+            let s = slot_of(ed.to);
+            if !rt_slot_owner_ok(c.rt_owner[s], ed.vreg) {
+                chk_fail(c, err, f"returns_twice: edit writes v{ed.vreg} to slot {s}, live across call as v{c.rt_owner[s]}");
+            }
+        }
+    }
+    for ed in o.edge_edits {
+        if is_slot(ed.to) && slot_of(ed.to) < o.slots {
+            let s = slot_of(ed.to);
+            if !rt_slot_owner_ok(c.rt_owner[s], ed.vreg) {
+                chk_fail(c, err, f"returns_twice: edge edit writes v{ed.vreg} to slot {s}, live across call as v{c.rt_owner[s]}");
+            }
+        }
+    }
+    for j in 0..f.ops.len {
+        let op = f.ops[j];
+        let loc = o.allocs[j];
+        if op.kind != Kind.Use && is_slot(loc) && slot_of(loc) < o.slots {
+            let s = slot_of(loc);
+            if !rt_slot_owner_ok(c.rt_owner[s], op.vreg) {
+                chk_fail(c, err, f"returns_twice: def writes v{op.vreg} to slot {s}, live across call as v{c.rt_owner[s]}");
+            }
+        }
     }
 } by {
     runtime_check();

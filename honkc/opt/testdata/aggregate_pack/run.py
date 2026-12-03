@@ -24,7 +24,7 @@ def main():
         for backend in ['c', 'ir', 'a64', 'x64']:
             for mode in ['enabled']:
                 # The pack validators run in every ir/x64 lowering and fail the run.
-                cmd = [str(a.compiler), 'run', '--stdlib', str(root / 'stdlib')]
+                cmd = [str(a.compiler), 'run', '-O1', '--trust=unverified', '--stdlib', str(root / 'stdlib')]
                 if backend != 'c':
                     cmd += ['--opt-stats', '--ir-dump', '--opt-dump', '--backend', backend]
                 cmd.append(str(source))

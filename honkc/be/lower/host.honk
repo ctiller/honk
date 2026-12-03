@@ -26,14 +26,15 @@ let EXIT_CALLED: i64 = -1000;   // (never a status: gs_exit's own status is kept
 let STATUS_CRASH: i64 = 139;   // what a trap in the program stands for
 
 // The runtime functions the host serves.
-let HOST_FUNCS: const u8[:][42] = [
+let HOST_FUNCS: const u8[:][48] = [
     "gs_ir_memcpy", "gs_out_bytes", "gs_fmt_i64", "gs_fmt_u64", "gs_fmt_bool", "gs_fmt_f64",
     "gs_fmt_f32", "gs_ir_f2iwrap", "gs_ir_f2ichk", "gs_ir_f2uchk", "fmod", "fmodf", "gs_ovf", "gs_ovf_neg",
     "gs_divfail", "gs_divovf", "gs_idxfail", "gs_checkfail", "gs_checkfail_msg", "gs_abort",
     "gs_abort_msg", "gs_contract_fail", "gs_asfail_i", "gs_asfail_u", "gs_exit", "gs_os_arg_count",
     "gs_os_arg", "gs_hardware_threads", "gs_err_bytes", "gs_os_exit", "gs_ir_memmove", "gs_ir_memset", "gs_fmt_quoted",
     "gs_catch_abort", "gs_catch_check", "gs_catch_depth", "gs_catch_end", "gs_caught_kind",
-    "gs_caught_arg", "gs_caught_msg", "gs_atomic_written", "gs_ir_memeq",
+    "gs_caught_arg", "gs_caught_msg", "gs_caught_slice", "gs_check_top_get", "gs_check_top_set",
+    "gs_catch_set_handler", "gs_defer_push", "gs_defer_pop", "gs_atomic_written", "gs_ir_memeq",
 ];
 
 // Whether the host serves the runtime function named name.
@@ -72,7 +73,29 @@ fn go_on() -> Served {
 // A `with Abort` or `with Check` region's catch frame (gs_catch_push): the
 // interpreter frame its gs_catch_abort / gs_catch_check call is in, and
 // that call.
-struct Catch { check: bool, frame: i64, inst: i64 }
+struct Catch {
+    check: bool,
+    frame: i64,
+    inst: i64,
+    prev_check: i64 = -1,
+    defer_depth: i64 = 0,
+    handler_fn: u64 = 0,
+    handler_env: u64 = 0,
+}
+
+struct DeferFrame { fn_addr: u64, env: u64 }
+
+struct UnwindTask {
+    phase: i64,
+    target_frame: i64,
+    target_inst: i64,
+    target_catch: i64,
+    target_defer: i64,
+    saved_check: i64,
+    prev_unw: bool,
+    prev_floor: i64,
+    return_depth: i64,
+}
 
 // The host's state: the program's stderr, its catch frames and what the
 // last one to take a failure caught (catch.rs), and the failing check's
@@ -81,6 +104,15 @@ root struct Host {
     err: u8[>..] = [],
     catches: Catch[>..] = [],   // the frames in use are the first ncatch
     ncatch: i64 = 0,
+    check_top: i64 = -1,
+    defers: DeferFrame[>..] = [],
+    ndefer: i64 = 0,
+    unwinding: bool = false,
+    unwind_floor: i64 = 0,
+    unwinds: UnwindTask[>..] = [],
+    nunwind: i64 = 0,
+    double_unwind: bool = false,
+    caught_off: i64 = 0,   // offset in reserved arena stack 4095 for gs_caught_slice
     caught: u8[>..] = [],   // the texts caught; the last at caught_from
     caught_from: i64 = 0,
     caught_k: i64 = 0,
@@ -104,29 +136,81 @@ fn fail_kind(h: Host&, k: i64, a: i64, b: i64, c: i64) {
     h.args[2] = c;
 }
 
+// Finishes an unwind task by popping frames back to target_frame and resuming
+// past the catch call with result 0.
+fn finish_unwind(m: excl ir::Machine&, h: Host&, frame: i64, inst: i64, target_catch: i64, saved_check: i64) / { ir::Ir } {
+    h.ncatch = target_catch;
+    h.check_top = saved_check;
+    while m.frames.len - 1 > frame {
+        let fr = m.frames.pop();
+        m.regs.resize(fr.base);
+        m.mem.resize(fr.sp);
+    }
+    let fr = m.frames[frame];
+    let n = ir::Ir::insts()[inst];
+    ir::set(m, fr, ir::at(n.results, 0), 0);
+    m.frames[frame].inst = n.next;
+} by {
+    runtime_check();
+}
+
+// Advances the topmost pending UnwindTask after a handler or defer thunk returns.
+fn advance_unwind(m: excl ir::Machine&, h: Host&) / { ir::Ir } {
+    let idx = h.nunwind - 1;
+    let t = h.unwinds[idx];
+    if t.phase == 1 {
+        h.unwinds[idx].phase = 2;
+        h.unwinding = true;
+        h.unwind_floor = t.target_catch;
+    }
+    if h.ndefer > t.target_defer {
+        h.ndefer -= 1;
+        let d = h.defers[h.ndefer];
+        let f = ir::func_at(d.fn_addr);
+        if f >= 0 {
+            m.tmp.clear();
+            m.tmp.push(d.env);
+            let _c = ir::enter(m, f);
+            return;
+        }
+    }
+    h.nunwind -= 1;
+    let done = h.unwinds[h.nunwind];
+    h.unwinding = done.prev_unw;
+    h.unwind_floor = done.prev_floor;
+    finish_unwind(excl m, h, done.target_frame, done.target_inst, done.target_catch, done.saved_check);
+} by {
+    runtime_check();
+}
+
 // A failure's way to a catch frame (gs_catch_throw): a failed check to the
-// nearest `with Check` one, failing that a `with Abort` one; the frames
-// above it go, and its gs_catch_* call returns false. Whether one took it.
+// active `with Check` frame (h.check_top), failing that a `with Abort` one;
+// runs the catch handler before unwinding intermediate defers in LIFO order.
 fn throw_to(m: excl ir::Machine&, h: Host&, msg: const u8[:]) -> bool / { ir::Ir } {
     var at = -1;
     if h.kind != 0 {
-        var i = h.ncatch - 1;
-        while i >= h.cfloor && at < 0 {
-            if h.catches[i].check {
-                at = i;
-            }
-            i--;
+        if h.check_top >= h.cfloor && h.check_top < h.ncatch && h.catches[h.check_top].check {
+            at = h.check_top;
         }
     }
     var j = h.ncatch - 1;
     while j >= h.cfloor && at < 0 {
-        if !h.catches[j].check {
+        if !h.catches[j].check && h.kind != 7 {
             at = j;
         }
         j--;
     }
     let kind = h.kind;
     h.kind = 0;
+    if h.unwinding && (at < 0 || at < h.unwind_floor) {
+        h.double_unwind = true;
+        h.unwinding = false;
+        h.ncatch = h.cfloor;
+        h.check_top = -1;
+        h.ndefer = 0;
+        h.nunwind = 0;
+        return false;
+    }
     if at < 0 {
         return false;
     }
@@ -142,15 +226,42 @@ fn throw_to(m: excl ir::Machine&, h: Host&, msg: const u8[:]) -> bool / { ir::Ir
         h.caught_a[k] = h.args[k];
     }
     h.ncatch = at;
-    while m.frames.len - 1 > c.frame {
-        let fr = m.frames.pop();
-        m.regs.resize(fr.base);
-        m.mem.resize(fr.sp);
+    h.check_top = c.prev_check;
+    if c.handler_fn != 0 || h.ndefer > c.defer_depth {
+        let ut = UnwindTask {
+            phase: if c.handler_fn != 0 {
+                1
+            } else {
+                2
+            },
+            target_frame: c.frame,
+            target_inst: c.inst,
+            target_catch: at,
+            target_defer: c.defer_depth,
+            saved_check: c.prev_check,
+            prev_unw: h.unwinding,
+            prev_floor: h.unwind_floor,
+            return_depth: m.frames.len,
+        };
+        if h.nunwind < h.unwinds.len {
+            h.unwinds[h.nunwind] = ut;
+        } else {
+            h.unwinds.push(ut);
+        }
+        h.nunwind += 1;
+        if c.handler_fn != 0 {
+            let hf = ir::func_at(c.handler_fn);
+            if hf >= 0 {
+                m.tmp.clear();
+                m.tmp.push(c.handler_env);
+                let _c = ir::enter(m, hf);
+                return true;
+            }
+        }
+        advance_unwind(excl m, h);
+        return true;
     }
-    let fr = m.frames[c.frame];
-    let n = ir::Ir::insts()[c.inst];
-    ir::set(m, fr, ir::at(n.results, 0), 0);
-    m.frames[c.frame].inst = n.next;
+    finish_unwind(excl m, h, c.frame, c.inst, at, c.prev_check);
     return true;
 } by {
     runtime_check();
@@ -194,6 +305,11 @@ fn put_bytes(m: ir::Machine&, addr: u64, text: const u8[:]) -> bool {
 fn fail_msg(m: excl ir::Machine&, h: Host&, msg: const u8[:], file: u64, line: u64) -> Served {
     if throw_to(excl m, h, msg) {
         return Served { ended: false, status: 0, thrown: true };
+    }
+    if h.double_unwind {
+        h.double_unwind = false;
+        h.err.append("honk runtime error: unwind out of defer during unwind\n");
+        return Served { ended: true, status: EXIT_RUNTIME_ERROR };
     }
     var t: u8[>..] = [];
     t.append(msg);

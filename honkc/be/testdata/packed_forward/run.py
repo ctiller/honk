@@ -46,7 +46,7 @@ for path in paths:
     (optimized / path.name).write_text(comments + '\n' + out)
 for name, directory in [('native', fixtures), ('optimized-native', optimized)]:
     out, err = run(name, [a.compiler, 'run', 'honkc/be/x64/isel_test.honk', '--', directory])
-    assert f'{len(paths)} runs (0 interpreter-only), {3 * len(paths)} native outcomes compared, 0 modules failed' in out, (out, err)
+    assert f'{len(paths)} runs (0 interpreter-only), {4 * len(paths)} native outcomes compared, 0 modules failed' in out, (out, err)
 result = dict(status='PASS', component_cases=len(paths), native_outcomes=4 * len(paths),
               fixture_hashes={p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths})
 (a.out / 'result.json').write_text(json.dumps(result, indent=2) + '\n')

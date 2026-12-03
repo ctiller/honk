@@ -20,6 +20,7 @@ import core.list;
 import front.clone;
 import front.clone_walk;
 import .le_state;
+import .le_rows;
 import .le_handlers;
 import .le_exits;
 
@@ -112,44 +113,64 @@ fn text_type(line: core::Line) -> i64 {
     runtime_check();
 }
 
-// `var m: u8[>..] = []; platform::caught_msg(m);` pushed on scratch, and `m`.
+// `let __caught_K: const u8[:] = platform::caught_slice();` pushed on scratch,
+// and `__caught_K`. The slice points into persistent runtime storage, so
+// `unwind msg` outlives the catch block (§9.2).
 fn caught_msg(k: i64, line: core::Line) -> i64 {
     let name = core::intern(f"__caught_{k}");
-    let lit = mk(core::NodeKind.ArrayLit { elems: core::empty(), fill_val: -1, fill_count: -1, cap_expr: -1 }, line);
-    let u8t = core::new_type(core::TypeKind.PrimInt { v: core::IntStorage.U8 }, line);
-    let ty = core::new_type(core::TypeKind.Array {
-        akind: core::ArrayKind.Grow, sub: u8t, size_expr: -1, len_storage: core::IntStorage.I64, has_len: false, size: -1,
-    }, line);
-    let d = decl_node(name, true, ty, lit, line);
-    let m = sident(name, line);
-    let c = ccall("caught_msg", "platform", core::one(m), line);
+    let c = ccall("caught_slice", "platform", core::empty(), line);
+    let d = decl_node(name, false, text_type(line), c, line);
     core::Core::scratch().push(d);
-    core::Core::scratch().push(c);
     return sident(name, line);
 } by {
     runtime_check();
 }
 
-// Whether `n` is a `with Abort` or `with Check` (with inline members).
-fn is_catch(n: i64) -> bool {
+// 0 = not catch, 1 = Abort (inline or named), 2 = Check (inline or named).
+fn catch_kind(n: i64) -> i64 {
     match core::Core::nodes()[n].kind {
         WithExpr w => {
-            return w.is_inline && (is(w.handler_name, "Abort") || is(w.handler_name, "Check"));
+            if w.is_inline {
+                if is(w.handler_name, "Check") {
+                    return 2;
+                }
+                if is(w.handler_name, "Abort") {
+                    return 1;
+                }
+                return 0;
+            }
+            let h = named_handler(w.handler_name);
+            if h >= 0 {
+                let en = core::Core::handlers()[h].effect_name;
+                let leaf, q_ns, qd = core::split_name(en, 0);
+                if is(leaf, "Check") {
+                    return 2;
+                }
+                if is(leaf, "Abort") {
+                    return 1;
+                }
+            }
         },
-        _ => {
-            return false;
-        },
+        _ => {},
+    }
+    return 0;
+} by {
+    runtime_check();
+}
+
+fn ensure_owners() {
+    while le::Le::owners().len < core::Core::nodes().len {
+        le::Le::owners().push(-1);
     }
 } by {
     runtime_check();
 }
 
-// Lowers every `with Abort` / `with Check` region and `Abort::abort` call.
+// Lowers every `with Abort` / `with Check` region (inline or named) and
+// `Abort::abort` call, and wraps passer-scoped function-value arguments when
+// any `with Check` region is present (§3.4).
 fn lower_catches() {
-    let n0 = core::Core::nodes().len;
-    for i in 0..n0 {
-        le::Le::owners().push(-1);
-    }
+    ensure_owners();
     for f in 0..core::Core::functions().len {
         let b = core::Core::functions()[f].body;
         if b >= 0 {
@@ -157,7 +178,10 @@ fn lower_catches() {
         }
     }
     var next = 0;
-    for n in 0..n0 {
+    var has_check = false;
+    var n = 0;
+    while n < core::Core::nodes().len {
+        ensure_owners();
         let own = le::Le::owners()[n];
         match core::Core::nodes()[n].kind {
             Call c => {
@@ -173,10 +197,25 @@ fn lower_catches() {
             },
             _ => {},
         }
-        if is_catch(n) {
+        let ck = catch_kind(n);
+        if ck > 0 {
+            if ck == 2 {
+                has_check = true;
+            }
             next++;
-            lower_one(n, own, next);
+            lower_one(n, own, next, ck == 2);
         }
+        n++;
+    }
+    if has_check {
+        ensure_owners();
+        for f in 0..core::Core::functions().len {
+            let b = core::Core::functions()[f].body;
+            if b >= 0 {
+                mark_owner(b, f);
+            }
+        }
+        wrap_passer_checks(next);
     }
 } by {
     runtime_check();
@@ -199,17 +238,32 @@ fn mark_owner(n: i64, f: i64) {
     runtime_check();
 }
 
-fn lower_one(n: i64, owner: i64, k: i64) {
+fn lower_one(n: i64, owner: i64, k: i64, check: bool) {
     match core::Core::nodes()[n].kind {
         WithExpr w => {
             let line = core::Core::nodes()[n].line;
-            let check = is(w.handler_name, "Check");
             let mark = core::Core::scratch().len;
+            var members = w.inline_members;
+            if !w.is_inline {
+                let h = named_handler(w.handler_name);
+                if h >= 0 {
+                    let hd = core::Core::handlers()[h];
+                    var pi = 0;
+                    while pi < core::len(hd.params) && pi < core::len(w.handler_args) {
+                        let p = core::Core::params()[core::at(hd.params, pi)];
+                        let a = core::at(w.handler_args, pi);
+                        core::surface_handler_param_add(line, p.name);
+                        core::Core::scratch().push(decl_node(p.name, p.is_var, p.ty, a, line));
+                        pi++;
+                    }
+                    members = hd.members;
+                }
+            }
             let region = core::intern(f"__region_c{k}");
             core::surface_catch_region_add(region, check);
             core::Core::scratch().push(func_decl(region, core::empty(), w.body, owner, line));
-            for mi in 0..core::len(w.inline_members) {
-                let m = core::Core::hmembers()[core::at(w.inline_members, mi)];
+            for mi in 0..core::len(members) {
+                let m = core::Core::hmembers()[core::at(members, mi)];
                 let name = core::intern(f"__catch{k}_{core::text(m.name)}");
                 core::surface_catch_handler_add(name, region);
                 let pm = core::Core::scratch().len;
@@ -231,8 +285,21 @@ fn lower_one(n: i64, owner: i64, k: i64) {
                     }
                 }
                 let mb = clone::clone_tree(m.body);
+                ensure_owners();
+                mark_owner(mb, owner);
                 rewrite_exits(mb, 0);
                 core::Core::scratch().push(func_decl(name, params, mb, owner, line));
+            }
+            var else_b = -1;
+            if check {
+                else_b = check_dispatch(k, line);
+            } else {
+                let em = core::Core::scratch().len;
+                let msg = caught_msg(k, line);
+                // (A `with Abort` implements its one member, §3.1.)
+                let tail = scall(core::intern(f"__catch{k}_abort"), core::one(msg), line);
+                let es = core::close(em);
+                else_b = block_node(es, tail, line);
             }
             let depth = core::intern(f"__catch_depth_{k}");
             let dcall = ccall("catch_depth", "platform", core::empty(), line);
@@ -249,22 +316,271 @@ fn lower_one(n: i64, owner: i64, k: i64) {
             }
             let rcall = scall(region, core::empty(), line);
             let then_b = block_node(core::empty(), rcall, line);
-            var else_b = -1;
-            if check {
-                else_b = check_dispatch(k, line);
-            } else {
-                let em = core::Core::scratch().len;
-                let msg = caught_msg(k, line);
-                // (A `with Abort` implements its one member, §3.1.)
-                let tail = scall(core::intern(f"__catch{k}_abort"), core::one(msg), line);
-                let es = core::close(em);
-                else_b = block_node(es, tail, line);
-            }
             let iff = mk(core::NodeKind.IfExpr { cond: cond, then_b: then_b, else_b: else_b }, line);
             let stmts = core::close(mark);
             core::Core::nodes()[n].kind = core::NodeKind.Block { stmts: stmts, tail: iff, broken_at: -1 };
         },
         _ => {},
+    }
+} by {
+    runtime_check();
+}
+
+// Whether function type `tid` explicitly lists `Check` in its effect row (§3.4).
+fn fn_bound_has_check(tid: i64) -> bool {
+    if tid < 0 {
+        return false;
+    }
+    let es = core::Core::types()[tid].effects;
+    for i in 0..core::len(es) {
+        let e = core::Core::effectrefs()[core::at(es, i)];
+        let leaf, q_ns, qd = core::split_name(e.name, e.ns);
+        if is(leaf, "Check") {
+            return true;
+        }
+    }
+    return false;
+} by {
+    runtime_check();
+}
+
+// Wraps expression/block `body` so it runs under `platform::check_set(chk)` and
+// restores the previous `Check` handler on exit.
+fn wrap_check_body(body: i64, chk: i64, k: i64, line: core::Line) -> i64 {
+    let old = core::intern(f"__chk_old_{k}");
+    let sc = ccall("check_set", "platform", core::one(sident(chk, line)), line);
+    let d_old = decl_node(old, false, -1, sc, line);
+    let rc = ccall("check_set", "platform", core::one(sident(old, line)), line);
+    let rdecl = decl_node(core::intern("_"), false, -1, rc, line);
+    let def = mk(core::NodeKind.Defer { v: block_node(core::one(rdecl), -1, line) }, line);
+    match core::Core::nodes()[body].kind {
+        Block bl => {
+            let m = core::Core::scratch().len;
+            core::Core::scratch().push(d_old);
+            core::Core::scratch().push(def);
+            for i in 0..core::len(bl.stmts) {
+                core::Core::scratch().push(core::at(bl.stmts, i));
+            }
+            return block_node(core::close(m), bl.tail, line);
+        },
+        _ => {
+            let m = core::Core::scratch().len;
+            core::Core::scratch().push(d_old);
+            core::Core::scratch().push(def);
+            return block_node(core::close(m), body, line);
+        },
+    }
+} by {
+    runtime_check();
+}
+
+// Resolves a simple identifier call callee to a unique target function id, or -1.
+fn resolve_single_fn(callee: i64, owner: i64) -> i64 {
+    match core::Core::nodes()[callee].kind {
+        Ident id => {
+            let leaf, q_ns, qd = core::split_name(id.name, id.ns);
+            if !qd && owner >= 0 {
+                var c = owner;
+                while c >= 0 {
+                    for g in 0..core::Core::functions().len {
+                        let sg = core::Core::functions()[g];
+                        if sg.is_nested && sg.name == leaf && sg.outer == c {
+                            return g;
+                        }
+                    }
+                    c = core::Core::functions()[c].outer;
+                }
+            }
+            let fs = ns_functions(q_ns, leaf);
+            if core::len(fs) == 1 {
+                return core::at(fs, 0);
+            }
+        },
+        _ => {},
+    }
+    return -1;
+} by {
+    runtime_check();
+}
+
+// Wraps passer-scoped function-value arguments (those whose generic bound does
+// not name `Check`, §3.4) so calls to them see the passer's `Check` handler.
+fn wrap_passer_checks(next0: i64) {
+    var seq = next0;
+    let limit = core::Core::nodes().len;
+    for n in 0..limit {
+        let own = le::Le::owners()[n];
+        if own < 0 {
+            continue;
+        }
+        match core::Core::nodes()[n].kind {
+            Call c => {
+                let target = resolve_single_fn(c.callee, own);
+                if target < 0 {
+                    continue;
+                }
+                let tsf = core::Core::functions()[target];
+                let ng = core::len(tsf.generics);
+                if ng == 0 {
+                    continue;
+                }
+                let line = core::Core::nodes()[n].line;
+                var need_any = false;
+                for gi in 0..ng {
+                    let g = core::Core::generics()[core::at(tsf.generics, gi)];
+                    if g.bound >= 0 {
+                        match core::Core::types()[g.bound].kind {
+                            Fn _ => {
+                                if !fn_bound_has_check(g.bound) {
+                                    if gi < core::len(c.tyargs) || c.trailing >= 0 {
+                                        need_any = true;
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+                if !need_any {
+                    continue;
+                }
+                let mark = core::Core::scratch().len;
+                var changed = false;
+                seq++;
+                let chk = core::intern(f"__chk_pass_{seq}");
+                let topc = ccall("check_top", "platform", core::empty(), line);
+                core::Core::scratch().push(decl_node(chk, false, -1, topc, line));
+                var new_tas: i64[>..] = [];
+                for gi in 0..core::len(c.tyargs) {
+                    var ta = core::at(c.tyargs, gi);
+                    if gi < ng {
+                        let g = core::Core::generics()[core::at(tsf.generics, gi)];
+                        if g.bound >= 0 && !fn_bound_has_check(g.bound) {
+                            var is_fn = false;
+                            var has_sig = false;
+                            var fargs = core::empty();
+                            var frets = core::empty();
+                            match core::Core::types()[g.bound].kind {
+                                Fn ft => {
+                                    is_fn = true;
+                                    has_sig = ft.has_sig;
+                                    fargs = ft.args;
+                                    frets = ft.rets;
+                                },
+                                _ => {},
+                            }
+                            if is_fn {
+                                var tname: i64 = 0;
+                                var tns: i64 = 0;
+                                match core::Core::types()[ta].kind {
+                                    Unresolved u => {
+                                        tname = u.name;
+                                        tns = u.ns;
+                                    },
+                                    Generic gg => {
+                                        tname = gg.name;
+                                    },
+                                    _ => {},
+                                }
+                                if tname != 0 {
+                                    seq++;
+                                    let pname = core::intern(f"__pass_chk_{seq}");
+                                    let arity = if has_sig {
+                                        core::len(fargs)
+                                    } else {
+                                        0
+                                    };
+                                    var p_ids: i64[>..] = [];
+                                    var a_nodes: i64[>..] = [];
+                                    for ai in 0..arity {
+                                        let aname = core::intern(f"__pa_{seq}_{ai}");
+                                        let pty = if has_sig && ai < core::len(fargs) {
+                                            core::at(fargs, ai)
+                                        } else {
+                                            -1
+                                        };
+                                        core::Core::params().push(core::Param {
+                                            name: aname, ty: pty, default_val: -1, is_var: false,
+                                            is_tracked: false, line: line,
+                                        });
+                                        p_ids.push(core::Core::params().len - 1);
+                                        a_nodes.push(sident(aname, line));
+                                    }
+                                    let pm = core::Core::scratch().len;
+                                    for pid in p_ids {
+                                        core::Core::scratch().push(pid);
+                                    }
+                                    let wparams = core::close(pm);
+                                    let am = core::Core::scratch().len;
+                                    for an in a_nodes {
+                                        core::Core::scratch().push(an);
+                                    }
+                                    let wargs = core::close(am);
+                                    let call_t = call_node(ident_node(tname, tns, line), wargs, line);
+                                    let inner_b = if has_sig && core::len(frets) == 0 {
+                                        block_node(core::one(call_t), -1, line)
+                                    } else {
+                                        block_node(core::empty(), call_t, line)
+                                    };
+                                    let wbody = wrap_check_body(inner_b, chk, seq, line);
+                                    let fdecl = func_decl(pname, wparams, wbody, own, line);
+                                    core::Core::scratch().push(fdecl);
+                                    ta = core::new_type(core::TypeKind.Generic {
+                                        name: pname, ns: 0, args: core::empty(), varmode: false,
+                                        expansion_binding: 0, expansion_error: 0, opaque: false,
+                                    }, line);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    new_tas.push(ta);
+                }
+                let tm = core::Core::scratch().len;
+                for ta in new_tas {
+                    core::Core::scratch().push(ta);
+                }
+                let new_tyargs = core::close(tm);
+                if c.trailing >= 0 {
+                    // Check if any unbound Fn generic (not covered by tyargs) lacks Check.
+                    var trail_passer = false;
+                    for gi in core::len(c.tyargs)..ng {
+                        let g = core::Core::generics()[core::at(tsf.generics, gi)];
+                        if g.bound >= 0 && !fn_bound_has_check(g.bound) {
+                            match core::Core::types()[g.bound].kind {
+                                Fn _ => {
+                                    trail_passer = true;
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                    if trail_passer {
+                        match core::Core::nodes()[c.trailing].kind {
+                            FunVal fv => {
+                                seq++;
+                                let wb = wrap_check_body(fv.body, chk, seq, line);
+                                core::Core::nodes()[c.trailing].kind = core::NodeKind.FunVal {
+                                    params: fv.params, explicit_params: fv.explicit_params, body: wb,
+                                };
+                                changed = true;
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+                if !changed {
+                    core::Core::trim(mark);
+                    continue;
+                }
+                let new_call = mk(core::NodeKind.Call {
+                    callee: c.callee, tyargs: new_tyargs, args: c.args, trailing: c.trailing,
+                }, line);
+                let stmts = core::close(mark);
+                core::Core::nodes()[n].kind = core::NodeKind.Block { stmts: stmts, tail: new_call, broken_at: -1 };
+            },
+            _ => {},
+        }
     }
 } by {
     runtime_check();

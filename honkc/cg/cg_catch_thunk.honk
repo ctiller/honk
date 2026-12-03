@@ -1,0 +1,453 @@
+// Pre-unwind catch handler thunks and defer-unwind thunks for C codegen
+// (effects §3.3, language §6.6): when a check or abort fires inside a
+// `with Check`/`with Abort` region, the handler runs before intermediate
+// `defer` blocks unwind in reverse order, and a second unwind leaving a
+// `defer` aborts immediately.
+namespace cg;
+import core.core;
+import core.list;
+import demand.core;
+import demand.cg;
+import front.clone_walk;
+import .cg;
+import .cg_state;
+import .cg_mod;
+import .cg_frames_scopes;
+import .cg_local_spellings;
+import .cg_variable_state;
+import .cg_emit_spec;
+
+fn cg_call_extern_is(n: i64, want: const u8[:]) -> bool {
+    if n < 0 {
+        return false;
+    }
+    var is_c = false;
+    match core::Core::nodes()[n].kind {
+        Call _ => {
+            is_c = true;
+        },
+        _ => {},
+    }
+    if !is_c {
+        return false;
+    }
+    let ci = core::Core::nodes()[n].call_info;
+    if ci < 0 {
+        return false;
+    }
+    let sp = core::Core::callinfos()[ci].spec_;
+    if sp < 0 {
+        return false;
+    }
+    let fd = core::Core::functions()[core::spec_at(sp).sf];
+    return fd.is_extern && core::text(fd.cname) == want;
+} by {
+    runtime_check();
+}
+
+// Whether call node `cond` is `platform::catch_check()` or `platform::catch_abort()`.
+// Returns (is_check, is_catch).
+fn cg_catch_cond(cond: i64) -> bool, bool {
+    if cg_call_extern_is(cond, "gs_catch_check") {
+        return true, true;
+    }
+    if cg_call_extern_is(cond, "gs_catch_abort") {
+        return false, true;
+    }
+    return false, false;
+}
+
+// Whether defer node `d` is an internal catch-bookkeeping defer
+// (`platform::catch_end` or `let _ = platform::check_set(...)`), which does
+// not push onto the runtime user-defer unwind stack.
+fn cg_is_internal_catch_defer(d: i64) -> bool {
+    if node_pool_restore(d) >= 0 {
+        return true;
+    }
+    var body = d;
+    match core::Core::nodes()[d].kind {
+        Defer df => {
+            body = df.v;
+        },
+        _ => {},
+    }
+    var st = body;
+    match core::Core::nodes()[body].kind {
+        Block bl => {
+            if core::len(bl.stmts) == 1 && bl.tail < 0 {
+                st = core::at(bl.stmts, 0);
+            } else if core::len(bl.stmts) == 0 && bl.tail >= 0 {
+                st = bl.tail;
+            } else {
+                return false;
+            }
+        },
+        _ => {},
+    }
+    if cg_call_extern_is(st, "gs_catch_end") || cg_call_extern_is(st, "gs_check_top_set") {
+        return true;
+    }
+    match core::Core::nodes()[st].kind {
+        VarDecl vd => {
+            if core::len(vd.inits) == 1 && cg_call_extern_is(core::at(vd.inits, 0), "gs_check_top_set") {
+                return true;
+            }
+        },
+        _ => {},
+    }
+    return false;
+} by {
+    runtime_check();
+}
+
+fn cg_thunk_add_var(vd: i64, out: i64[>..]&) {
+    if vd < 0 || core::Core::vardefs()[vd].is_global {
+        return;
+    }
+    if core::Core::vardefs()[vd].ty < 0 {
+        return;
+    }
+    if !has_spelled_name(vd) && variable_alias(vd) < 0 {
+        return;
+    }
+    for x in out {
+        if x == vd {
+            return;
+        }
+    }
+    out.push(vd);
+} by {
+    runtime_check();
+}
+
+fn cg_collect_thunk_vars(root: i64, out: i64[>..]&) {
+    var work: i64[>..] = [root];
+    while work.len > 0 {
+        let n = work.pop();
+        if n < 0 {
+            continue;
+        }
+        let nd = core::Core::nodes()[n];
+        if nd.vdef >= 0 {
+            cg_thunk_add_var(nd.vdef, out);
+        }
+        if nd.call_info >= 0 {
+            let ci = core::Core::callinfos()[nd.call_info];
+            if ci.spec_ >= 0 && sinfo_has(ci.spec_) {
+                let fvs = sinfo_of(ci.spec_).freevars;
+                for k in 0..core::len(fvs) {
+                    cg_thunk_add_var(core::at(fvs, k), out);
+                }
+            }
+            for di in 0..core::len(ci.dispatch) {
+                let dsp = core::at(ci.dispatch, di);
+                if dsp >= 0 && sinfo_has(dsp) {
+                    let fvs = sinfo_of(dsp).freevars;
+                    for k in 0..core::len(fvs) {
+                        cg_thunk_add_var(core::at(fvs, k), out);
+                    }
+                }
+            }
+            if ci.fv_body >= 0 {
+                work.push(ci.fv_body);
+            }
+        }
+        clone::run_children(n) {
+            ch => work.push(ch);
+        };
+    }
+} by {
+    runtime_check();
+}
+
+// Declares a C catch-handler or defer-unwind thunk and its env struct in protos;
+// returns the thunk index in `Cg::cthunks()`.
+fn cg_declare_cthunk(node: i64, is_defer: bool, d: Dst) -> i64 {
+    var vars: i64[>..] = [];
+    cg_collect_thunk_vars(node, vars);
+    let idx = cg::Cg::cthunks().len;
+    var tn: u8[>..] = [];
+    if is_defer {
+        format(tn, f"gs_dthunk_{idx}");
+    } else {
+        format(tn, f"gs_cthunk_{idx}");
+    }
+    let tname = str_of(tn);
+    let etype = str_of(f"gs_ce_{idx}");
+    let sp = cg::Cg::st().curspec;
+    let needssp = sp >= 0 && sinfo_has(sp) && sinfo_of(sp).needssp;
+    var dk = d.k;
+    if dk == DstKind.LValue && (d.t < 0 || is_void_t(d.t)) {
+        dk = DstKind.Discard;
+    }
+    let has_len = dk == DstKind.Stack && str_text(d.lenlv).len != 0;
+    let has_env = needssp || dk != DstKind.Discard || vars.len > 0;
+    let first = cg::Cg::cthunk_vars().len;
+    if has_env {
+        format(cg::Cg::protos(), f"struct {str_text(etype)} {{\n");
+        if needssp {
+            cg::Cg::protos().append("    int64_t sp;\n");
+        }
+        if dk == DstKind.LValue {
+            let cty = ct(d.t, true);
+            format(cg::Cg::protos(), f"    {str_text(cty)} *dst;\n");
+        } else if dk == DstKind.Stack {
+            emit_core_types();
+            cg::Cg::protos().append("    gs_stack *dst_stk;\n");
+            if has_len {
+                if d.t >= 0 && is_frame_obj(d.t) {
+                    let rzc = rz_ct(d.t);
+                    format(cg::Cg::protos(), f"    {str_text(rzc)} *dst_len;\n");
+                } else {
+                    cg::Cg::protos().append("    int64_t *dst_len;\n");
+                }
+            }
+        }
+        for i in 0..vars.len {
+            let vd = vars[i];
+            let ty = core::Core::vardefs()[vd].ty;
+            if variable_alias(vd) >= 0 {
+                let cty = var_ct(vd);
+                format(cg::Cg::protos(), f"    {str_text(cty)} v{i};\n");
+                cg::Cg::cthunk_vars().push(CgCThunkVar { vd: vd, kind: 3, has_stk: false });
+            } else if is_resz(ty) {
+                emit_core_types();
+                let rzc = rz_ct(ty);
+                format(cg::Cg::protos(), f"    {str_text(rzc)} *v{i};\n    gs_stack *v{i}_stk;\n");
+                cg::Cg::cthunk_vars().push(CgCThunkVar { vd: vd, kind: 1, has_stk: true });
+            } else if is_bytes_t(ty) {
+                let hs = has_spelled_stack(vd);
+                format(cg::Cg::protos(), f"    uint8_t *v{i};\n");
+                if hs {
+                    emit_core_types();
+                    format(cg::Cg::protos(), f"    gs_stack *v{i}_stk;\n");
+                }
+                cg::Cg::cthunk_vars().push(CgCThunkVar { vd: vd, kind: 2, has_stk: hs });
+            } else {
+                let cty = var_ct(vd);
+                format(cg::Cg::protos(), f"    {str_text(cty)} *v{i};\n");
+                cg::Cg::cthunk_vars().push(CgCThunkVar { vd: vd, kind: 0, has_stk: false });
+            }
+        }
+        cg::Cg::protos().append("};\n");
+    }
+    format(cg::Cg::protos(), f"static void {str_text(tname)}(void *gs_vp);\n");
+    cg::Cg::cthunks().push(CgCThunk {
+        name: tname, env_type: etype, sp: sp, node: node, is_defer: is_defer,
+        needssp: needssp, stkbase: cg::Cg::st().stknext, dst_kind: dk, dst_ty: d.t,
+        dst_has_len: has_len, vars_first: first, vars_n: vars.len,
+    });
+    return idx;
+} by {
+    runtime_check();
+}
+
+// Declares a C catch-handler or defer-unwind thunk and emits its local env
+// initialization; returns (thunk_name_str, env_ptr_expr_str).
+fn cg_enqueue_cthunk(node: i64, is_defer: bool, d: Dst) -> i64, i64 {
+    let idx = cg_declare_cthunk(node, is_defer, d);
+    let ct = cg::Cg::cthunks()[idx];
+    let has_env = ct.needssp || ct.dst_kind != DstKind.Discard || ct.vars_n > 0;
+    if !has_env {
+        return ct.name, lits("NULL");
+    }
+    let env = t();
+    l(f"struct {str_text(ct.env_type)} {str_text(env)};");
+    if ct.needssp {
+        var spx: u8[>..] = [];
+        spx.append(cg::Cg::spexpr());
+        l(f"{str_text(env)}.sp = {spx};");
+    }
+    if ct.dst_kind == DstKind.LValue {
+        l(f"{str_text(env)}.dst = &({str_text(d.s)});");
+    } else if ct.dst_kind == DstKind.Stack {
+        l(f"{str_text(env)}.dst_stk = {str_text(d.s)};");
+        if ct.dst_has_len {
+            l(f"{str_text(env)}.dst_len = &({str_text(d.lenlv)});");
+        }
+    }
+    for i in 0..ct.vars_n {
+        let tv = cg::Cg::cthunk_vars()[ct.vars_first + i];
+        let vd = tv.vd;
+        if tv.kind == 3 {
+            let lv = var_loc(vd);
+            l(f"{str_text(env)}.v{i} = {str_text(lv.s)};");
+        } else if tv.kind == 1 {
+            let nm = v_name(vd);
+            let pfx: const u8[:] = if variable_free_pointer(vd) {
+                ""
+            } else {
+                "&"
+            };
+            let st = v_stk_of(vd);
+            l(f"{str_text(env)}.v{i} = {pfx}{str_text(nm)};\n{str_text(env)}.v{i}_stk = {str_text(st)};");
+        } else if tv.kind == 2 {
+            let nm = v_name(vd);
+            l(f"{str_text(env)}.v{i} = {str_text(nm)};");
+            if tv.has_stk {
+                let st = v_stk_of(vd);
+                l(f"{str_text(env)}.v{i}_stk = {str_text(st)};");
+            }
+        } else {
+            let nm = v_name(vd);
+            let pfx: const u8[:] = if variable_free_pointer(vd) {
+                ""
+            } else {
+                "&"
+            };
+            l(f"{str_text(env)}.v{i} = {pfx}{str_text(nm)};");
+        }
+    }
+    return ct.name, str_of(f"&{str_text(env)}");
+} by {
+    runtime_check();
+}
+
+// Emits `if platform::catch_check() { then_b } else { else_b }` with a
+// pre-unwind handler callback so `else_b` runs before intermediate defers.
+fn cg_catch_if_any(is_check: bool, then_b: i64, else_b: i64, d: Dst) {
+    var eff_d = d;
+    var br_var = 0;
+    if d.k == DstKind.Branch {
+        br_var = t();
+        l(f"uint8_t {str_text(br_var)} = 0;");
+        eff_d = dst_lvalue(br_var, core::Core::sc().bool_type);
+    }
+    let tname, env_expr = cg_enqueue_cthunk(else_b, false, eff_d);
+    let jb = t();
+    let kind_arg: const u8[:] = if is_check {
+        "1"
+    } else {
+        "0"
+    };
+    l(f"void *{str_text(jb)} = gs_catch_push({kind_arg});");
+    l(f"gs_catch_set_handler({str_text(tname)}, {str_text(env_expr)});");
+    l(f"if (gs_catch_setjmp({str_text(jb)}) == 0) {{");
+    in_scope() {
+        gen_block_inner(then_b, eff_d, 0, -1);
+    };
+    let cur = cg::Cg::st().curspec;
+    if cur >= 0 && !cg::Cg::st().norfcheck && (spec_return_id(cur) >= 0 || (sinfo_has(cur) && sinfo_of(cur).hasrf)) {
+        l("} else {");
+        cg::Cg::st().ind += 1;
+        emit_rf_check_cur();
+        cg::Cg::st().ind -= 1;
+        l("}");
+    } else {
+        l("}");
+    }
+    if d.k == DstKind.Branch {
+        if d.when {
+            l(f"if ({str_text(br_var)}) {{");
+        } else {
+            l(f"if (!{str_text(br_var)}) {{");
+        }
+        cg::Cg::st().ind += 1;
+        if d.exitscope >= 0 {
+            emit_exit_restores(d.exitscope);
+        }
+        l(f"goto {str_text(d.s)};");
+        cg::Cg::st().ind -= 1;
+        l("}");
+    }
+    cg::Cg::st().termjump = false;
+} by {
+    runtime_check();
+}
+
+// Pushes a runtime defer-unwind thunk when registering user defer `d`.
+fn cg_push_defer_thunk(d: i64) {
+    if !cg::Cg::st().has_catch || cg_is_internal_catch_defer(d) {
+        return;
+    }
+    let tname, env_expr = cg_enqueue_cthunk(d, true, dst_discard());
+    l(f"gs_defer_push({str_text(tname)}, {str_text(env_expr)});");
+} by {
+    runtime_check();
+}
+
+// Emits all pending C catch-handler and defer-unwind thunk bodies.
+fn emit_cg_cthunks() {
+    if cg::Cg::cthunks().len == 0 {
+        return;
+    }
+    unit_marker("<catch>");
+    var ti = 0;
+    while ti < cg::Cg::cthunks().len {
+        let ct = cg::Cg::cthunks()[ti];
+        cg::Cg::st().curspec = ct.sp;
+        cg::Cg::st().emiter = false;
+        reset_fn_state();
+        cg::Cg::st().stknext = ct.stkbase;
+        cg::Cg::st().stkmax = ct.stkbase;
+        cg::Cg::st().in_cthunk = true;
+        cg::Cg::trim_spexpr(0);
+        cg::Cg::spexpr().append(if ct.needssp {
+            "gs_e->sp"
+        } else {
+            "0"
+        });
+        let has_env = ct.needssp || ct.dst_kind != DstKind.Discard || ct.vars_n > 0;
+        if has_env {
+            l(f"struct {str_text(ct.env_type)} *gs_e = (struct {str_text(ct.env_type)} *)gs_vp;");
+            l("(void)gs_e;");
+        }
+        for i in 0..ct.vars_n {
+            let tv = cg::Cg::cthunk_vars()[ct.vars_first + i];
+            set_spelled_name(tv.vd, str_of(f"gs_e->v{i}"));
+            if tv.kind == 1 {
+                set_spelled_stack(tv.vd, str_of(f"gs_e->v{i}_stk"));
+                mark_variable_free_pointer(tv.vd);
+            } else if tv.kind == 2 {
+                if tv.has_stk {
+                    set_spelled_stack(tv.vd, str_of(f"gs_e->v{i}_stk"));
+                }
+            } else if tv.kind == 0 {
+                mark_variable_free_pointer(tv.vd);
+            }
+        }
+        push_sc(SC_FN);
+        if ct.is_defer {
+            emit_defer_body_raw(ct.node);
+        } else if ct.dst_kind == DstKind.LValue {
+            let dst = dst_lvalue(lits("(*gs_e->dst)"), ct.dst_ty);
+            ne_emit_b(ct.node, dst);
+        } else if ct.dst_kind == DstKind.Stack {
+            let llv = if ct.dst_has_len {
+                lits("(*gs_e->dst_len)")
+            } else {
+                0
+            };
+            let dst = dst_stack(lits("gs_e->dst_stk"), ct.dst_ty, llv);
+            ne_emit_b(ct.node, dst);
+        } else {
+            ne_emit_b(ct.node, dst_discard());
+        }
+        pop_sc();
+        if ct.sp >= 0 && cg::Cg::st().stkmax > 0 {
+            note_stack_own(ct.sp, cg::Cg::st().stkmax);
+        }
+        var body_copy: u8[>..] = [];
+        body_copy.append(cg::Cg::body());
+        var decls: u8[>..] = [];
+        var bodyh: u8[>..] = [];
+        hoist_aggregate_decls(body_copy, decls, bodyh);
+        var fnbody: u8[>..] = [];
+        fnbody.append(decls);
+        for i in 0..cg::Cg::poolbases().len {
+            let pb = cg::Cg::poolbases()[i];
+            format(fnbody, f"    uint8_t *{str_text(pb.b)} = {str_text(global_name(pb.a))}.base;\n");
+        }
+        fnbody.append(bodyh);
+        var pruned: u8[>..] = [];
+        prune_dead_locals(fnbody, pruned);
+        var params2: u8[>..] = [];
+        mark_unused_params("void *gs_vp", pruned, params2);
+        format(cg::Cg::code(), f"static void {str_text(ct.name)}({params2}) {{\n{pruned}}}\n\n");
+        cg::Cg::st().in_cthunk = false;
+        cg::Cg::st().curspec = -1;
+        ti += 1;
+    }
+} by {
+    runtime_check();
+}

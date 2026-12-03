@@ -247,12 +247,18 @@ fn iv_op(rf: const ra::Func&, vi: i64, k: i64) -> ra::Operand {
     runtime_check();
 }
 
+fn iv_check_kind(rf: const ra::Func&, vi: i64, knd: ra::InsnKind, nops: i64) -> bool {
+    return rf.insns[vi].kind == knd && rf.insns[vi].op_count == nops;
+} by {
+    runtime_check();
+}
+
 fn iv_check_use(rf: const ra::Func&, vi: i64, k: i64, vreg: i64) -> bool {
     if k >= rf.insns[vi].op_count {
         return false;
     }
     let op = iv_op(rf, vi, k);
-    return op.kind == ra::Kind.Use && op.vreg == vreg;
+    return op.kind == ra::Kind.Use && op.cons == ra::Cons.Reg && op.vreg == vreg;
 } by {
     runtime_check();
 }
@@ -272,7 +278,27 @@ fn iv_check_def(rf: const ra::Func&, vi: i64, k: i64, vreg: i64) -> bool {
         return false;
     }
     let op = iv_op(rf, vi, k);
-    return op.kind != ra::Kind.Use && op.vreg == vreg;
+    return op.kind == ra::Kind.Def && op.cons == ra::Cons.Reg && op.vreg == vreg;
+} by {
+    runtime_check();
+}
+
+fn iv_check_early_def(rf: const ra::Func&, vi: i64, k: i64, vreg: i64) -> bool {
+    if k >= rf.insns[vi].op_count {
+        return false;
+    }
+    let op = iv_op(rf, vi, k);
+    return op.kind == ra::Kind.EarlyDef && op.cons == ra::Cons.Reg && op.vreg == vreg;
+} by {
+    runtime_check();
+}
+
+fn iv_check_def_reuse(rf: const ra::Func&, vi: i64, k: i64, vreg: i64, in_k: i64) -> bool {
+    if k >= rf.insns[vi].op_count {
+        return false;
+    }
+    let op = iv_op(rf, vi, k);
+    return op.kind == ra::Kind.Def && op.cons == ra::Cons.Reuse && op.input == in_k && op.vreg == vreg;
 } by {
     runtime_check();
 }
@@ -282,7 +308,7 @@ fn iv_check_def_fixed(rf: const ra::Func&, vi: i64, k: i64, vreg: i64, preg: i64
         return false;
     }
     let op = iv_op(rf, vi, k);
-    return op.kind != ra::Kind.Use && op.cons == ra::Cons.Fixed && op.vreg == vreg && op.preg == preg;
+    return op.kind == ra::Kind.Def && op.cons == ra::Cons.Fixed && op.vreg == vreg && op.preg == preg;
 } by {
     runtime_check();
 }
@@ -316,6 +342,16 @@ fn validate_plain_isel(f: i64, vc: const VCode&, rf: const ra::Func&, err: u8[>.
     if rf.blocks.len != fr.layout.n + 1 {
         return iv_fail(err, "isel_validate: block count mismatch");
     }
+    // Verify exact IR stack-slot bijection (size, align, init).
+    if vc.slots.len != 2 * fr.nslots || vc.slot_init.len != fr.nslots {
+        return iv_fail(err, "isel_validate: stack slot table length mismatch");
+    }
+    for k in 0..fr.nslots {
+        let sl = ir::Ir::slots()[fr.sbase + k];
+        if vc.slots[2 * k] != sl.size || vc.slots[2 * k + 1] != sl.align || vc.slot_init[k] != sl.init {
+            return iv_fail(err, f"isel_validate: stack slot {k} size/align/init mismatch");
+        }
+    }
     // Verify injective IR-value -> vreg map with matching register classes.
     var vreg_owner: i64[>..] = [];
     vreg_owner.resize(rf.classes.len, -1);
@@ -347,6 +383,8 @@ fn validate_plain_isel(f: i64, vc: const VCode&, rf: const ra::Func&, err: u8[>.
             return iv_fail(err, "isel_validate: entry hidden arg mismatch");
         }
         opk++;
+    } else if vc.hidden != -1 {
+        return iv_fail(err, "isel_validate: unexpected hidden vreg for <=2 results");
     }
     for k in 0..s.params.n {
         if locs[k] >= 0 {
@@ -354,24 +392,33 @@ fn validate_plain_isel(f: i64, vc: const VCode&, rf: const ra::Func&, err: u8[>.
                 return iv_fail(err, "isel_validate: missing entry reg arg");
             }
             let op = iv_op(rf, b0.first, opk);
-            if op.kind == ra::Kind.Use || op.cons != ra::Cons.Fixed || op.preg != locs[k] {
+            if op.kind != ra::Kind.Def || op.cons != ra::Cons.Fixed || op.preg != locs[k] {
                 return iv_fail(err, f"isel_validate: bad entry reg arg {k}");
             }
             entry_vals[k] = op.vreg;
             opk++;
         }
     }
+    if !iv_check_kind(rf, b0.first, ra::InsnKind.Normal, opk) {
+        return iv_fail(err, "isel_validate: entry Args kind/op_count mismatch");
+    }
     var cur = b0.first + 1;
     for k in 0..s.params.n {
         if locs[k] < 0 {
-            if cur >= b0.end || vc.insts[cur].op != MOp.LoadArg || vc.insts[cur].imm != 8 * (-1 - locs[k]) || rf.insns[cur].op_count != 1 {
+            let pty = ir::Ir::tys()[s.params.first + k];
+            if cur >= b0.end || vc.insts[cur].op != MOp.LoadArg || vc.insts[cur].ty != pty
+                || vc.insts[cur].imm != 8 * (-1 - locs[k]) || !iv_check_kind(rf, cur, ra::InsnKind.Normal, 1) {
                 return iv_fail(err, f"isel_validate: bad entry LoadArg {k}");
             }
-            entry_vals[k] = iv_op(rf, cur, 0).vreg;
+            let op = iv_op(rf, cur, 0);
+            if op.kind != ra::Kind.Def || op.cons != ra::Cons.Reg {
+                return iv_fail(err, f"isel_validate: bad entry LoadArg {k} def constraint");
+            }
+            entry_vals[k] = op.vreg;
             cur++;
         }
     }
-    if cur + 1 != b0.end || vc.insts[cur].op != MOp.Jump {
+    if cur + 1 != b0.end || vc.insts[cur].op != MOp.Jump || !iv_check_kind(rf, cur, ra::InsnKind.Branch, 0) {
         return iv_fail(err, "isel_validate: entry block must end in Jump");
     }
     let e0 = vc.insts[cur].aux;

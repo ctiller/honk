@@ -166,10 +166,11 @@ fn handles_around(n: i64, g: i64, effects: core::List, inside0: bool) -> bool {
 }
 
 // Replaces each call of `g` in `n` with the block's body, its parameters
-// bound to the call's arguments.
-fn inline_calls(n: i64, g: i64, params: core::List, body: i64) {
+// bound to the call's arguments, and records the inlined body's allowed
+// receiver-side capability constraints (§3.4).
+fn inline_calls(n: i64, g: i64, params: core::List, body: i64, effrefs: core::List) {
     clone::children(n) {
-        ch => inline_calls(ch, g, params, body);
+        ch => inline_calls(ch, g, params, body, effrefs);
     };
     match core::Core::nodes()[n].kind {
         Call c => {
@@ -186,11 +187,175 @@ fn inline_calls(n: i64, g: i64, params: core::List, body: i64) {
                 core::Core::scratch().push(decl_node(p.name, false, p.ty, core::at(c.args, i), line));
             }
             let b = clone::clone_tree(body);
+            le::Le::inlined_fv_scopes().push(InlinedFvScope { node: b, effects: effrefs });
             let stmts = core::close(mark);
             core::Core::nodes()[n].kind = core::NodeKind.Block { stmts: stmts, tail: b, broken_at: -1 };
         },
         _ => {},
     }
+} by {
+    runtime_check();
+}
+
+// Syntactic type equality for matching handler type arguments against a
+// function-value parameter's effect constraint before typechecking (§3.4).
+fn le_type_eq(a: i64, b: i64) -> bool {
+    if a == b {
+        return true;
+    }
+    if a < 0 || b < 0 {
+        return false;
+    }
+    let ta = core::Core::types()[a];
+    let tb = core::Core::types()[b];
+    if ta.cq != tb.cq || ta.excl_ != tb.excl_ {
+        return false;
+    }
+    match ta.kind {
+        PrimInt pa => {
+            match tb.kind {
+                PrimInt pb => {
+                    return pa.v == pb.v;
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+        PrimFloat pa => {
+            match tb.kind {
+                PrimFloat pb => {
+                    return pa.is_f32 == pb.is_f32;
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+        PrimBool => {
+            match tb.kind {
+                PrimBool => {
+                    return true;
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+        Void => {
+            match tb.kind {
+                Void => {
+                    return true;
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+        Unresolved ua => {
+            match tb.kind {
+                Unresolved ub => {
+                    if ua.name != ub.name || ua.ns != ub.ns || core::len(ua.args) != core::len(ub.args) {
+                        return false;
+                    }
+                    for i in 0..core::len(ua.args) {
+                        if !le_type_eq(core::at(ua.args, i), core::at(ub.args, i)) {
+                            return false;
+                        }
+                    }
+                    return true;
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+        Slice sa => {
+            match tb.kind {
+                Slice sb => {
+                    return le_type_eq(sa.sub, sb.sub);
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+        Ref ra => {
+            match tb.kind {
+                Ref rb => {
+                    return ra.optional == rb.optional && le_type_eq(ra.sub, rb.sub);
+                },
+                _ => {
+                    return false;
+                },
+            }
+        },
+        _ => {
+            return false;
+        },
+    }
+} by {
+    runtime_check();
+}
+
+fn with_matches_effrefs(eff: i64, wargs: core::List, effrefs: core::List) -> bool {
+    for i in 0..core::len(effrefs) {
+        let er = core::Core::effectrefs()[core::at(effrefs, i)];
+        if effect_qname(er.name, er.ns) != eff {
+            continue;
+        }
+        if core::len(er.args) == 0 || core::len(wargs) == 0 {
+            return true;
+        }
+        if core::len(er.args) == core::len(wargs) {
+            var ok = true;
+            for k in 0..core::len(er.args) {
+                if !le_type_eq(core::at(er.args, k), core::at(wargs, k)) {
+                    ok = false;
+                }
+            }
+            if ok {
+                return true;
+            }
+        }
+    }
+    return false;
+} by {
+    runtime_check();
+}
+
+// When entering a block literal inlined into a receiver copy, drops receiver-
+// installed handlers not named by the function-value parameter's constraint
+// so passer-scoped capabilities resolve to the passer's handlers (§3.4).
+fn filter_inlined_env(n: i64, env: core::List) -> core::List {
+    let ns = le::Le::inlined_fv_scopes().len;
+    if ns == 0 || core::len(env) == 0 {
+        return env;
+    }
+    let orig = clone::origin_of(n);
+    var effs = core::none();
+    for i in 0..ns {
+        let sc = le::Le::inlined_fv_scopes()[i];
+        if sc.node == n || sc.node == orig {
+            effs = sc.effects;
+            break;
+        }
+    }
+    if core::is_none(effs) {
+        return env;
+    }
+    let cur_owner = le::Le::st().owner;
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(env) {
+        let pr = core::at(env, i);
+        let eff = core::Core::pairs()[pr].a;
+        let w = core::Core::pairs()[pr].b;
+        if le::Le::withs()[w].owner == cur_owner && !with_matches_effrefs(eff, le::Le::withs()[w].args, effs) {
+            continue;
+        }
+        core::Core::scratch().push(pr);
+    }
+    return core::close(mark);
 } by {
     runtime_check();
 }
@@ -362,9 +527,10 @@ fn copy_receivers() {
             core::Core::functions()[c].is_pub = false;
             core::Core::functions()[c].generics = core::empty();
             core::Core::functions()[c].specs = core::empty();
+            let f_effrefs = core::Core::types()[core::Core::generics()[core::at(core::Core::functions()[f].generics, 0)].bound].effects;
             let cbody = core::Core::functions()[c].body;
             if cbody >= 0 {
-                inline_calls(cbody, g, fparams, body);
+                inline_calls(cbody, g, fparams, body, f_effrefs);
             }
             match core::Core::nodes()[call].kind {
                 Call cc => {

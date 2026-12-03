@@ -18,6 +18,7 @@ let CTX: i64 = 69;   // a saved register state: Sim.r up to R_PC (X0..X30, SP, V
 let MAIN_RET: u64 = 0x5eed_0000;   // a64sim::RETURN_TO: gs_main's return
 let STACK_RET: u64 = 0x5eed_0010;   // a gs_on_stack thunk's
 let THREAD_RET: u64 = 0x5eed_0020;   // a worker's thunk's
+let UNWIND_RET: u64 = 0x5eed_0030;   // a catch-handler or defer-unwind thunk's
 let MAIN_STACK: i64 = 8 << 20;
 let THREAD_STACK: i64 = 8 << 20;
 let HEADROOM: u64 = 128 << 10;   // GS_STACK_HEADROOM
@@ -86,9 +87,25 @@ root struct Host {
     // (CTX words) and stacks (STK words).
     c_check: bool[>..] = [],
     c_set: bool[>..] = [],
+    c_prev_chk: i64[>..] = [],
+    c_defer_d: i64[>..] = [],
+    c_hfn: u64[>..] = [],
+    c_henv: u64[>..] = [],
     c_ctx: u64[>..] = [],
     c_stk: u64[>..] = [],
     ncatch: i64 = 0,   // the running thread's
+    check_top: i64 = -1,
+    d_fn: u64[>..] = [],
+    d_env: u64[>..] = [],
+    ndefer: i64 = 0,
+    unwinding: bool = false,
+    unwind_floor: i64 = 0,
+    unw_at: i64 = -1,
+    unw_target_defer: i64 = 0,
+    unw_saved_check: i64 = -1,
+    unw_prev_unw: bool = false,
+    unw_prev_floor: i64 = 0,
+    unw_phase: i64 = 0,
     jb_base: u64 = 0,
     caught: u8[>..] = [],   // the texts caught; the last at caught_from
     caught_from: i64 = 0,
@@ -277,11 +294,35 @@ fn catch_push(h: Host&, check: bool) -> u64 {
     if h.c_check.len <= i {
         h.c_check.resize(i + 1, false);
         h.c_set.resize(i + 1, false);
+        h.c_prev_chk.resize(i + 1, -1);
+        h.c_defer_d.resize(i + 1, 0);
+        h.c_hfn.resize(i + 1, 0);
+        h.c_henv.resize(i + 1, 0);
     }
     h.c_check[i] = check;
     h.c_set[i] = false;
+    h.c_prev_chk[i] = h.check_top;
+    h.c_defer_d[i] = h.ndefer;
+    h.c_hfn[i] = 0;
+    h.c_henv[i] = 0;
+    if check {
+        h.check_top = h.ncatch;
+    }
     h.ncatch++;
     return h.jb_base + (i as! u64) * JB_SIZE;
+} by {
+    runtime_check();
+}
+
+fn catch_end_to(h: Host&, d: i64) {
+    let base = h.cur * CATCH_MAX;
+    while d >= 0 && h.ncatch > d {
+        h.ncatch--;
+        let i = base + h.ncatch;
+        if i < h.c_check.len && h.c_check[i] {
+            h.check_top = h.c_prev_chk[i];
+        }
+    }
 } by {
     runtime_check();
 }
@@ -309,30 +350,81 @@ fn catch_set(s: a64sim::Sim&, h: Host&, jb: u64) -> bool {
     runtime_check();
 }
 
-// gs_catch_throw: a failed check goes to the nearest Check frame, failing
-// that it and an abort to the nearest Abort frame, whose _setjmp then
-// returns 1. Whether one took it.
+// gs_catch_throw: a failed check goes to the active Check frame (check_top);
+// failing that, non-stack checks and aborts go to the nearest Abort frame.
+// Runs the handler thunk before unwinding user defers in LIFO order.
+fn finish_a64_unwind(s: a64sim::Sim&, h: Host&) {
+    let at = h.unw_at;
+    let base = h.cur * CATCH_MAX;
+    h.unwinding = h.unw_prev_unw;
+    h.unwind_floor = h.unw_prev_floor;
+    h.ncatch = at - base;
+    h.check_top = h.unw_saved_check;
+    h.unw_phase = 0;
+    load_ctx(s, h.c_ctx, at * CTX);
+    h.lo = h.c_stk[at * STK];
+    h.hi = h.c_stk[at * STK + 1];
+    h.limit = h.c_stk[at * STK + 2];
+    h.nstk = h.c_stk[at * STK + 3] as! i64;
+    s.r[0] = 1;
+} by {
+    runtime_check();
+}
+
+fn step_a64_unwind(s: a64sim::Sim&, h: Host&) {
+    if h.unw_phase == 1 {
+        h.unw_prev_unw = h.unwinding;
+        h.unw_prev_floor = h.unwind_floor;
+        h.unwinding = true;
+        h.unwind_floor = h.unw_at - h.cur * CATCH_MAX;
+        h.unw_phase = 2;
+    }
+    while h.ndefer > h.unw_target_defer {
+        h.ndefer--;
+        let f = h.d_fn[h.ndefer];
+        let e = h.d_env[h.ndefer];
+        if f != 0 {
+            s.r[0] = e;
+            s.r[30] = UNWIND_RET;
+            s.r[a64sim::R_PC] = f;
+            return;
+        }
+    }
+    finish_a64_unwind(s, h);
+} by {
+    runtime_check();
+}
+
 fn throw_to(s: a64sim::Sim&, h: Host&, msg: const u8[:]) -> bool {
     let base = h.cur * CATCH_MAX;
     var at = -1;
-    if h.kind != 0 {
-        var i = base + h.ncatch - 1;
-        while i >= base && at < 0 {
-            if h.c_check[i] {
-                at = i;
-            }
-            i--;
+    if h.kind != 0 && h.check_top >= 0 && h.check_top < h.ncatch {
+        let ci = base + h.check_top;
+        if h.c_check[ci] {
+            at = ci;
         }
     }
-    var j = base + h.ncatch - 1;
-    while j >= base && at < 0 {
-        if !h.c_check[j] {
-            at = j;
+    if at < 0 && h.kind != 7 {
+        var j = base + h.ncatch - 1;
+        while j >= base && at < 0 {
+            if !h.c_check[j] {
+                at = j;
+            }
+            j--;
         }
-        j--;
     }
     let kind = h.kind;
     h.kind = 0;
+    if h.unwinding && (at < 0 || at - base < h.unwind_floor) {
+        h.unwinding = false;
+        h.ncatch = 0;
+        h.check_top = -1;
+        h.ndefer = 0;
+        h.unw_phase = 0;
+        h.err.append("honk runtime error: unwind out of defer during unwind\n");
+        h.status = EXIT_RUNTIME_ERROR;
+        return false;
+    }
     if at < 0 || !h.c_set[at] {
         return false;
     }
@@ -348,13 +440,22 @@ fn throw_to(s: a64sim::Sim&, h: Host&, msg: const u8[:]) -> bool {
     for k in 0..3 {
         h.caught_a[k] = h.args[k];
     }
+    let hfn = h.c_hfn[at];
+    let henv = h.c_henv[at];
+    h.unw_at = at;
+    h.unw_target_defer = h.c_defer_d[at];
+    h.unw_saved_check = h.c_prev_chk[at];
     h.ncatch = at - base;
-    load_ctx(s, h.c_ctx, at * CTX);
-    h.lo = h.c_stk[at * STK];
-    h.hi = h.c_stk[at * STK + 1];
-    h.limit = h.c_stk[at * STK + 2];
-    h.nstk = h.c_stk[at * STK + 3] as! i64;
-    s.r[0] = 1;
+    h.check_top = h.unw_saved_check;
+    if hfn != 0 {
+        h.unw_phase = 1;
+        s.r[0] = henv;
+        s.r[30] = UNWIND_RET;
+        s.r[a64sim::R_PC] = hfn;
+        return true;
+    }
+    h.unw_phase = 1;
+    step_a64_unwind(s, h);
     return true;
 } by {
     runtime_check();
@@ -382,6 +483,9 @@ fn c_text(s: a64sim::Sim&, addr: u64, out: u8[>..]&) {
 fn fail(s: a64sim::Sim&, h: Host&, msg: const u8[:], file: u64, line: u64) -> i64 {
     if throw_to(s, h, msg) {
         return JUMPED;
+    }
+    if h.status == EXIT_RUNTIME_ERROR {
+        return ENDED;
     }
     var t: u8[>..] = [];
     t.append(msg);
@@ -561,6 +665,10 @@ fn run_program(elf: const u8[:], fs: const i64[:], fuel: i64, out: u8[>..]&, err
             }
             if s.r[a64sim::R_PC] == STACK_RET && h.nstk > 0 {
                 leave_stack(s, h);
+                continue;
+            }
+            if s.r[a64sim::R_PC] == UNWIND_RET && h.unw_phase > 0 {
+                step_a64_unwind(s, h);
                 continue;
             }
             if s.r[a64sim::R_PC] == THREAD_RET && h.cur > 0 {

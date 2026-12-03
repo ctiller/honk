@@ -29,7 +29,7 @@ def run(name, command, expected):
 
 
 out, err = run('native', [a.compiler, *base, fixtures], 0)
-assert '1244 runs (0 interpreter-only), 3732 native outcomes compared, 0 modules failed' in out, (out, err)
+assert '1244 runs (0 interpreter-only), 4976 native outcomes compared, 0 modules failed' in out, (out, err)
 out, err = run('invalid', [a.compiler, *base, fixtures / 'invalid'], 1)
 assert '7 modules failed' in out, (out, err)
 for name in ['mixed_lanes', 'integer_float_op', 'min_vector', 'copysign_vector',

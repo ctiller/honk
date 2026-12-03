@@ -45,7 +45,7 @@ for path in paths:
 for name, directory in [('before', fixtures), ('after', optimized)]:
     out = run('native-' + name,
               [a.compiler, 'run', 'honkc/be/x64/isel_test.honk', '--', directory])
-    assert f'{runs} runs (0 interpreter-only), {3*runs} native outcomes compared, 0 modules failed' in out, out
+    assert f'{runs} runs (0 interpreter-only), {4*runs} native outcomes compared, 0 modules failed' in out, out
 result = dict(status='PASS', proof_checks=checks, fixtures=len(paths),
               native_outcomes=4*runs,
               fixture_hashes={p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths})

@@ -14,10 +14,9 @@
 //      all intra-block edits `0..o.edits.len`, and all edge blocks/edits:
 //      - Exact byte decoding of every `NOTE_EDIT` & `NOTE_EDGE_EDIT` (moves,
 //        spills, reloads, verified against independent `ev_spill_disp`).
-//      - Exact byte decoding of `Args`, `DivHi`, `Move`, `Ret`, `TailCall`,
-//        `Call`, `StackCall`, `CallInd`, `Trap`, `TrapIf`, `Jump`, `Brif`,
-//        `LoadArg`, `StoreArg`, `StoreTailArg`, `RetArea`, `LoadRet`, `StackAddr`,
-//        `FuncAddr`, `DataAddr`, `Alu`, `Iconst`, plus trap/stack stubs.
+//      - Exact byte decoding of EVERY plain `-O0` `MOp` (all 52 variants
+//        exhaustively matched; non-plain fused `MOp`s explicitly rejected),
+//        prologue IR stack-slot zeroing (`pcur == first_body_at`), and trap/stack stubs.
 //
 // Pure core helpers (`ev_*`) are shared directly with universal proofs in
 // `verify/proofs/l4_to_l5_frame.honk` and pass-mutation tested in `gate.sh`.
@@ -34,6 +33,7 @@ import be.ra.ra;
 import .x64;
 import .annot;
 import .x64_regs;
+import .emit_validate_dec;
 import .emit_validate_ops;
 
 // --- Pure verifiable core helpers (imported by l4_to_l5_frame.honk) ----------
@@ -196,98 +196,23 @@ fn ev_dec_unwind(bs: const u8[:], p: i64, end: i64, saved: const i64[:], sub: i6
 
 // Decodes `[REX] 0x89 ModRM(3, src, dst)` for 64-bit GPR move; returns next offset or -1.
 fn ev_dec_mov_rr64(bs: const u8[:], p: i64, end: i64, dst: i64, src: i64) -> i64 {
-    let want_rex = 0x48 | (((src >> 3) & 1) << 2) | ((dst >> 3) & 1);
-    let want_mrm = 0xc0 | ((src & 7) << 3) | (dst & 7);
-    if p + 3 > end || bs[p] != want_rex || bs[p + 1] != 0x89 || bs[p + 2] != want_mrm {
-        return -1;
-    }
-    return p + 3;
-} by {
-    runtime_check();
+    return ev_dec_rr(bs, p, end, 0, true, 0x89, src, dst, false);
 }
 
 // Decodes `[REX] 0x0f 0x28 ModRM(3, dst, src)` for `movaps xmm, xmm`.
 fn ev_dec_movaps_rr(bs: const u8[:], p: i64, end: i64, dst: i64, src: i64) -> i64 {
-    var cur = p;
-    let want_rex = 0x40 | (((dst >> 3) & 1) << 2) | ((src >> 3) & 1);
-    if want_rex != 0x40 {
-        if cur >= end || bs[cur] != want_rex {
-            return -1;
-        }
-        cur++;
-    }
-    let want_mrm = 0xc0 | ((dst & 7) << 3) | (src & 7);
-    if cur + 3 > end || bs[cur] != 0x0f || bs[cur + 1] != 0x28 || bs[cur + 2] != want_mrm {
-        return -1;
-    }
-    return cur + 3;
-} by {
-    runtime_check();
+    return ev_dec_rr(bs, p, end, 0, false, 0x0f28, dst, src, false);
 }
 
 // Decodes an `[rsp + disp]` memory instruction (prefix, REX, 1-or-2-byte opcode,
 // ModRM with rm=4, SIB=0x24, disp0/disp8/disp32). Checks exact `reg` and `disp`.
-// Returns next offset or -1.
 fn ev_dec_rsp_mem(bs: const u8[:], p: i64, end: i64, pfx_b: i64, rex_w: bool, op1: i64, op2: i64, reg: i64, want_disp: i64) -> i64 {
-    var cur = p;
-    if pfx_b != 0 {
-        if cur >= end || bs[cur] != pfx_b {
-            return -1;
-        }
-        cur++;
-    }
-    let want_rex = 0x40 | (if rex_w {
-        8
+    let op = if op2 >= 0 {
+        (op1 << 8) | op2
     } else {
-        0
-    }) | (((reg >> 3) & 1) << 2);
-    if want_rex != 0x40 {
-        if cur >= end || bs[cur] != want_rex {
-            return -1;
-        }
-        cur++;
-    }
-    if cur >= end || bs[cur] != op1 {
-        return -1;
-    }
-    cur++;
-    if op2 >= 0 {
-        if cur >= end || bs[cur] != op2 {
-            return -1;
-        }
-        cur++;
-    }
-    if cur + 2 > end {
-        return -1;
-    }
-    let mrm: i64 = bs[cur];
-    let sib: i64 = bs[cur + 1];
-    cur += 2;
-    let md = (mrm >> 6) & 3;
-    let rfield = (mrm >> 3) & 7;
-    let rm = mrm & 7;
-    if rfield != (reg & 7) || rm != 4 || sib != 0x24 || md == 3 {
-        return -1;
-    }
-    var disp = 0;
-    if md == 1 {
-        if cur + 1 > end {
-            return -1;
-        }
-        disp = ev_sext8(bs[cur]);
-        cur++;
-    } else if md == 2 {
-        if cur + 4 > end {
-            return -1;
-        }
-        disp = ev_sext32(ev_le32(bs, cur));
-        cur += 4;
-    }
-    return if disp == want_disp {
-        cur
-    } else {
-        -1
+        op1
     };
+    return ev_dec_rm_base(bs, p, end, pfx_b, rex_w, op, reg, 4, want_disp, false);
 } by {
     runtime_check();
 }
@@ -409,37 +334,47 @@ fn ev_has_trap_site(c: const Code&, traps: const TrapSite[:], at: i64, code: i64
 
 // Decodes `test r, r` at width `t`; returns next offset or -1.
 fn ev_dec_test_self(bs: const u8[:], p: i64, end: i64, t: be::Ty, r: i64) -> i64 {
-    var cur = p;
-    if t == be::Ty.I16 {
-        if cur >= end || bs[cur] != 0x66 {
-            return -1;
-        }
-        cur++;
-    }
     let is8 = t == be::Ty.I8;
-    let w = t == be::Ty.I64;
-    let force = is8 && r >= 4 && r < 8;
-    let want_rex = 0x40 | (if w {
-        8
-    } else {
-        0
-    }) | (((r >> 3) & 1) << 2) | ((r >> 3) & 1);
-    if want_rex != 0x40 || force {
-        if cur >= end || bs[cur] != want_rex {
+    return ev_dec_rr(
+        bs, p, end, ev_ty_pfx(t), t == be::Ty.I64,
+        if is8 {
+            0x84
+        } else {
+            0x85
+        },
+        r, r, is8 && ev_rex_byte(r)
+    );
+}
+
+// Decodes prologue IR stack-slot zeroing bytes matching `emit.honk:prologue`.
+fn ev_dec_prologue_slots(bs: const u8[:], p: i64, end: i64, vc: const VCode&, base: i64, slot_off: const i64[:]) -> i64 {
+    var cur = p;
+    for k in 0..slot_off.len {
+        let size = vc.slots[2 * k];
+        let off = slot_off[k];
+        let words = size / 8;
+        if words > 8 {
+            cur = ev_dec_mov_ri(bs, cur, end, be::Ty.I64, 11, words);
+            let again = cur;
+            cur = ev_dec_rm_index(bs, cur, end, 0, true, 0xc7, 0, 4, 11, 8, base + off - 8, false);
+            cur = ev_dec_imm_n(bs, cur, end, 4, 0);
+            cur = ev_dec_alu_ri(bs, cur, end, 5, be::Ty.I64, 11, 1);
+            cur = ev_dec_jcc(bs, cur, end, 5, again);
+        } else {
+            for w in 0..words {
+                cur = ev_dec_rm_base(bs, cur, end, 0, true, 0xc7, 0, 4, base + off + 8 * w, false);
+                cur = ev_dec_imm_n(bs, cur, end, 4, 0);
+            }
+        }
+        for byte in 8 * words..size {
+            cur = ev_dec_rm_base(bs, cur, end, 0, false, 0xc6, 0, 4, base + off + byte, false);
+            cur = ev_dec_imm_n(bs, cur, end, 1, 0);
+        }
+        if cur < 0 {
             return -1;
         }
-        cur++;
     }
-    let want_op = if is8 {
-        0x84
-    } else {
-        0x85
-    };
-    let want_mrm = 0xc0 | ((r & 7) << 3) | (r & 7);
-    if cur + 2 > end || bs[cur] != want_op || bs[cur + 1] != want_mrm {
-        return -1;
-    }
-    return cur + 2;
+    return cur;
 } by {
     runtime_check();
 }
@@ -573,8 +508,11 @@ fn validate_plain_emit(
     edge_at.resize(rf.edges.len, -1);
     var trap_at: i64[>..] = [];
     trap_at.resize(256, -1);
+    var stk_stub_at = -1;
     var inst_seen: bool[>..] = [];
     inst_seen.resize(vc.insts.len, false);
+    var edge_edit_seen: bool[>..] = [];
+    edge_edit_seen.resize(o.edge_edits.len, false);
     var prev_pos = 0;
     for k in 0..nnotes {
         let lbl = c.notes[3 * k];
@@ -600,6 +538,9 @@ fn validate_plain_emit(
         if kind == NOTE_TRAP_STUB && a >= 0 && a < trap_at.len {
             trap_at[a] = p;
         }
+        if kind == NOTE_STACK_STUB {
+            stk_stub_at = p;
+        }
     }
     // Find each block's entry byte offset (first note in block b: either its first edit or first inst).
     var first_body_at = c.bytes.len;
@@ -609,7 +550,7 @@ fn validate_plain_emit(
             break;
         }
     }
-    // 5. Independently verify prologue pushes + `sub rsp, sub` at entry_at..first_body_at.
+    // 5. Independently verify prologue pushes + `sub rsp, sub` + IR stack-slot zeroing.
     var pcur = entry_at;
     for r in saved {
         pcur = ev_dec_push(c.bytes, pcur, first_body_at, r);
@@ -620,6 +561,10 @@ fn validate_plain_emit(
     pcur = ev_dec_rsp_imm(c.bytes, pcur, first_body_at, false, sub);
     if pcur < 0 {
         return ev_fail(err, "emit_validate: prologue sub rsp mismatch");
+    }
+    pcur = ev_dec_prologue_slots(c.bytes, pcur, first_body_at, vc, base, slot_off);
+    if pcur != first_body_at {
+        return ev_fail(err, "emit_validate: prologue stack-slot zeroing or trailing bytes mismatch");
     }
     // Map each block b to its starting byte offset from notes (first edit or inst of block b).
     for k in 0..nnotes {
@@ -642,6 +587,7 @@ fn validate_plain_emit(
     var next_inst = 0;
     var next_edit = 0;
     var cur_edge = -1;
+    var jt_target = -1;
     for k in 0..nnotes {
         let p = npos[k];
         let end = if k + 1 < nnotes {
@@ -669,7 +615,7 @@ fn validate_plain_emit(
             }
             next_inst++;
             inst_seen[a] = true;
-            if !ev_check_inst(vc, rf, o, s, c, traps, a, p, end, rf.insns[a].blk, base, ret_off, slot_off, saved, sub, blk_at, edge_at, trap_at, err) {
+            if !ev_check_inst(vc, rf, o, s, c, traps, a, p, end, rf.insns[a].blk, base, ret_off, slot_off, saved, sub, blk_at, edge_at, trap_at, stk_stub_at, jt_target, err) {
                 return false;
             }
         } else if kind == NOTE_EDGE {
@@ -681,6 +627,7 @@ fn validate_plain_emit(
             if cur_edge < 0 || a < 0 || a >= o.edge_edits.len || o.edge_edits[a].edge != cur_edge {
                 return ev_fail(err, f"emit_validate: edge edit {a} edge mismatch");
             }
+            edge_edit_seen[a] = true;
             let ed_end = ev_dec_edit(c.bytes, p, end, o.edge_edits[a], base, spill_base, slot_sz);
             if ed_end < 0 {
                 return ev_fail(err, f"emit_validate: edge edit {a} byte mismatch");
@@ -709,8 +656,14 @@ fn validate_plain_emit(
             }
         }
     }
-    if next_inst != vc.insts.len || next_edit != o.edits.len {
-        return ev_fail(err, "emit_validate: missing emitted instructions or edits");
+    if next_inst != vc.insts.len || next_edit != o.edits.len || jt_target >= 0 {
+        return ev_fail(err, "emit_validate: missing emitted instructions, edits, or jump table");
+    }
+    for k in 0..o.edge_edits.len {
+        let ed = o.edge_edits[k];
+        if ed.from != ed.to && !edge_edit_seen[k] {
+            return ev_fail(err, f"emit_validate: non-noop edge edit {k} not emitted");
+        }
     }
     return true;
 } by {

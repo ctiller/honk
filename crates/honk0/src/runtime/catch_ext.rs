@@ -24,7 +24,12 @@ int _setjmp(void *);
 #endif
 #endif
 GS_API int64_t gs_catch_depth(void);
+GS_API int64_t gs_check_top_get(void);
+GS_API int64_t gs_check_top_set(int64_t top);
 GS_API void *gs_catch_push(int check);
+GS_API void gs_catch_set_handler(void (*fn)(void *), void *env);
+GS_API void gs_defer_push(void (*fn)(void *), void *env);
+GS_API void gs_defer_pop(void);
 GS_API void gs_catch_end(int64_t depth);
 GS_API int64_t gs_caught_kind(void);
 GS_API int64_t gs_caught_fail_kind(void);
@@ -79,8 +84,12 @@ static GS_UNUSED void gs_atomic_written(sl_u8 name) {
 GS_API int64_t gs_caught_arg(int64_t i);
 GS_API const uint8_t *gs_caught_data(void);
 GS_API int64_t gs_caught_size(void);
+GS_API const uint8_t *gs_caught_dup(void);
 static GS_UNUSED void gs_caught_msg(gs_rref out) {
     gs_bld_append(out, gs_caught_data(), gs_caught_size());
+}
+static GS_UNUSED sl_u8 gs_caught_slice(void) {
+    return (sl_u8){ .data = (uint8_t *)gs_caught_dup(), .len = gs_caught_size() };
 }
 #define gs_catch_abort() (gs_catch_setjmp(gs_catch_push(0)) == 0)
 #define gs_catch_check() (gs_catch_setjmp(gs_catch_push(1)) == 0)

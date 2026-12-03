@@ -63,7 +63,7 @@ def main():
     def execute(name, expected, backend, validator=None):
         mode = 'enabled'
         source = here / 'fixtures' / (name + '.honk')
-        command = [str(compiler), 'run', '--stdlib', str(root / 'stdlib'), '--opt-stats',
+        command = [str(compiler), 'run', '-O1', '--trust=unverified', '--stdlib', str(root / 'stdlib'), '--opt-stats',
                    '--backend', backend, str(source)]
         row = dict(case=name, backend=backend, mode=mode, validator=validator,
                    command=command, source_sha256=digest(source))

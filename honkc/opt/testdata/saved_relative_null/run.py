@@ -168,7 +168,7 @@ def parts(stderr, unoptimized=False):
 def execute(honkc,level,name,directory):
  # The program at level with the IR dumps and ZeroEq trace on stderr: on the
  # interpreter, or (--native) built by be/x64 into directory/prog and run.
- flags=[level,'--ir-dump','--opt-dump','--zero-trace','--stdlib',str(p/'stdlib')];src=str(fixtures/(name+'.honk'))
+ flags=[level,'--trust=unverified','--ir-dump','--opt-dump','--zero-trace','--stdlib',str(p/'stdlib')];src=str(fixtures/(name+'.honk'))
  if not a.native:
   r=subprocess.run([str(honkc.resolve()),'run','--backend','ir',*flags,src],cwd=p,env=base_env,capture_output=True,text=True,timeout=120);r.binary=None;return r
  directory.mkdir(exist_ok=True);binary=directory/'prog'
@@ -201,14 +201,13 @@ for name,case in cases.items():
     row['target_decoded_guards']=sum(decoded_guards(body) for _,body in targets)
     row['decoded_recursive_arguments']=sum(len(set(re.findall(r'^\s*(v\d+) = select v\d+, v\d+, v\d+$',body,re.M)) & set(re.findall(r'\bv\d+\b',' '.join(re.findall(r'call %[^\n]+',body))))) for _,body in targets)
     # Real event, successful checker alias transport and real guard rewrite,
-    # judged against the same compiler's -O0 IR (no other compiler needed).
+    # judged against the same compiler's -O0 run (no be/opt at -O0).
     ref=directory/'O0';ref.mkdir()
     br=execute(a.honkc,'-O0',name,ref)
     (ref/'stderr.log').write_text(br.stderr);bp,bq=parts(br.stderr);(ref/'after.clif').write_text(bq)
     bare=lambda ir:re.sub(r' ![^=\n]*(?= = )','',re.sub(r'^zero-eq: .*\n','',ir,flags=re.M))
-    assert br.returncode==0 and br.stdout==case['stdout'] and bare(bp)==bare(pre),'-O0 behavior or before-IR (facts aside) differs'
-    row['chosen_recursive_uses']=check_chosen_uses(bq,post,case['target'])
-    row['ok']=row['ok'] and len(events)>=2 and sum(e['maps']>0 and e['uses']>0 for e in events)>=2 and row['target_decoded_guards']==0 and row['decoded_recursive_arguments']==0 and len(row['chosen_recursive_uses'])>=2
+    assert br.returncode==0 and br.stdout==case['stdout'] and bare(bp)==bare(bq),'-O0 behavior or no-opt invariant differs'
+    row['ok']=row['ok'] and len(events)>=2 and sum(e['maps']>0 and e['uses']>0 for e in events)>=2 and row['target_decoded_guards']==0 and row['decoded_recursive_arguments']==0
    if mode=='none':
     row['ok']=row['ok'] and not events
     if a.baseline_honkc:

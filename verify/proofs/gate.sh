@@ -160,6 +160,57 @@ mutate_must_fail \
   "verify/proofs/l4_to_l5_emit_sim.honk"
 
 mutate_must_fail \
+  "emit:prologue_slot_zero_nonzero" \
+  "honkc/be/x64/emit.honk" \
+  "mov_mi(c, be::Ty.I8, fmem(e, off + byte), 0);" \
+  "mov_mi(c, be::Ty.I8, fmem(e, off + byte), 1);" \
+  "verify/proofs/l4_to_l5_emit_sim.honk"
+
+mutate_must_fail \
+  "emit_ops:div_invert_divz_branch" \
+  "honkc/be/x64/emit_ops.honk" \
+  "jcc(c, Cond.E, stub(c, e, ir::TRAP_INT_DIVZ));" \
+  "jcc(c, Cond.Ne, stub(c, e, ir::TRAP_INT_DIVZ));" \
+  "verify/proofs/l4_to_l5_emit_sim.honk"
+
+mutate_must_fail \
+  "emit_ops:ovf_sadd_wrong_cond" \
+  "honkc/be/x64/emit_ops.honk" \
+  "        SaddOverflow,
+        SsubOverflow => Cond.O," \
+  "        SaddOverflow,
+        SsubOverflow => Cond.B," \
+  "verify/proofs/l4_to_l5_enc.honk"
+
+mutate_must_fail \
+  "emit_ops:bits_clz_offby1" \
+  "honkc/be/x64/emit_ops.honk" \
+  "alu_ri(c, Alu.Add, wt, d, w - 1);" \
+  "alu_ri(c, Alu.Add, wt, d, w);" \
+  "verify/proofs/l4_to_l5_emit_sim.honk"
+
+mutate_must_fail \
+  "emit_float:falu_fadd_to_fsub" \
+  "honkc/be/x64/emit_float.honk" \
+  "                Fadd => Sse.Add," \
+  "                Fadd => Sse.Sub," \
+  "verify/proofs/l4_to_l5_emit_sim.honk"
+
+mutate_must_fail \
+  "emit_validate_arith:ev_icc_slt_wrong" \
+  "honkc/be/x64/emit_validate_arith.honk" \
+  "        Slt => 12," \
+  "        Slt => 2," \
+  "verify/proofs/l4_to_l5_enc.honk"
+
+mutate_must_fail \
+  "emit_validate_float:ev_two63_wrong" \
+  "honkc/be/x64/emit_validate_float.honk" \
+  "0x5f000000" \
+  "0x5e000000" \
+  "verify/proofs/l4_to_l5_sse.honk"
+
+mutate_must_fail \
   "ra_check:meet_cell_unsound" \
   "honkc/be/ra/check.honk" \
   "    return if in_v != UNK && in_v != cur_v {
@@ -168,6 +219,27 @@ mutate_must_fail \
         in_v
     };" \
   "    return in_v;" \
+  "verify/proofs/l3_to_l4_ra_check.honk"
+
+mutate_must_fail \
+  "ra_check:rt_slot_owner_unsound" \
+  "honkc/be/ra/check.honk" \
+  "return owner < 0 || owner == vreg;" \
+  "return true;" \
+  "verify/proofs/l3_to_l4_ra_check.honk"
+
+mutate_must_fail \
+  "ra_check:def_clobber_unsound" \
+  "honkc/be/ra/check.honk" \
+  "return kind != Kind.EarlyDef || loc != clob;" \
+  "return true;" \
+  "verify/proofs/l3_to_l4_ra_check.honk"
+
+mutate_must_fail \
+  "ra_check:fixed_cons_drop_class" \
+  "honkc/be/ra/check.honk" \
+  "return loc >= 0 && loc < np && reg_cls == vreg_cls;" \
+  "return loc >= 0 && loc < np;" \
   "verify/proofs/l3_to_l4_ra_check.honk"
 
 mutate_must_fail \
@@ -189,6 +261,20 @@ mutate_must_fail \
   "honkc/be/x64/isel_validate.honk" \
   "return op == ir::Op.Sextend;" \
   "return op == ir::Op.Uextend;" \
+  "verify/proofs/l2_to_l3_isel.honk"
+
+mutate_must_fail \
+  "isel_validate:plain_expected_iabs_broken" \
+  "honkc/be/x64/isel_validate.honk" \
+  "        Iabs => MOp.Iabs," \
+  "        Iabs => MOp.Unary," \
+  "verify/proofs/l2_to_l3_isel.honk"
+
+mutate_must_fail \
+  "vcode_ops:vc_mul_ovf_narrow_unsound" \
+  "honkc/be/x64/vcode_ops.honk" \
+  "    return p != r;" \
+  "    return false;" \
   "verify/proofs/l2_to_l3_isel.honk"
 
 mutate_must_fail \
@@ -225,6 +311,27 @@ mutate_must_fail \
   "honkc/be/lower/stmt.honk" \
   "return !is_fixed_arr && is_reloadable_path;" \
   "return is_reloadable_path;" \
+  "verify/proofs/l1_to_l2_lower.honk"
+
+mutate_must_fail \
+  "lower_validate_ops:lv_int_cast_safe_u64_to_i64" \
+  "honkc/be/lower/validate_ops.honk" \
+  "return sb < tb;" \
+  "return sb <= tb;" \
+  "verify/proofs/l1_to_l2_lower.honk"
+
+mutate_must_fail \
+  "lower_validate_ops:lv_int_cond_slt_to_ult" \
+  "honkc/be/lower/validate_ops.honk" \
+  "            ir::Cond.Slt" \
+  "            ir::Cond.Ult" \
+  "verify/proofs/l0_to_l1_front.honk"
+
+mutate_must_fail \
+  "lower_ops:arith_ovf_op_plus_to_sub" \
+  "honkc/be/lower/ops.honk" \
+  "        ir::Op.SaddOverflow" \
+  "        ir::Op.SsubOverflow" \
   "verify/proofs/l1_to_l2_lower.honk"
 
 mutate_must_fail \
@@ -266,7 +373,8 @@ mutate_must_fail \
   "return ir::Cond.Sge;" \
   "verify/proofs/l1_to_l2_lower.honk"
 
-echo "gate: all 18 real compiler pass-mutation tests killed as expected"
+MUT_COUNT=$(grep -c '^mutate_must_fail ' "$ROOT/verify/proofs/gate.sh")
+echo "gate: all $MUT_COUNT real compiler pass-mutation tests killed as expected"
 
 # 4. Negative prover soundness tests: every *_reject*.honk MUST fail check.
 for neg in "$ROOT"/verify/prover_tests/*_reject*.honk; do
@@ -277,7 +385,8 @@ for neg in "$ROOT"/verify/prover_tests/*_reject*.honk; do
   echo "gate: negative prover test rejected: $(basename "$neg")"
 done
 
-# 5. Lean 4 RUP soundness & certificate export bridge.
+# 5. Lean 4 kernel proofs: RUP soundness + all 4 layer validator soundness
+#    models + end-to-end refinement composition + real exported -O0 certificate!
 LEAN_BIN="${LEAN:-}"
 if [ -z "$LEAN_BIN" ]; then
   if [ -x "$HOME/.elan/bin/lean" ]; then
@@ -287,11 +396,15 @@ if [ -z "$LEAN_BIN" ]; then
   fi
 fi
 if [ -n "$LEAN_BIN" ]; then
+  LEAN_TMP="$(mktemp -d)"
+  trap 'rm -rf "$LEAN_TMP"' EXIT
   for lf in \
     "honkc/proof/lean/HonkRup.lean" \
+    "verify/lean/LowerValidateSound.lean" \
     "verify/lean/IselValidateSound.lean" \
     "verify/lean/RaCheckSound.lean" \
-    "verify/lean/EmitValidateSound.lean"; do
+    "verify/lean/EmitValidateSound.lean" \
+    "verify/lean/EndToEndRefinement.lean"; do
     echo "gate: checking $lf with $LEAN_BIN"
     python3 - "$ROOT/$lf" <<'PY'
 import re, sys
@@ -302,10 +415,24 @@ if re.search(r'\b(sorry|axiom|admit)\b', s):
     sys.stderr.write(f"gate: FAIL sorry/axiom/admit found in {sys.argv[1]}!\n")
     sys.exit(1)
 PY
-    "$LEAN_BIN" "$ROOT/$lf"
+    base="$(basename "$lf" .lean)"
+    LEAN_PATH="$LEAN_TMP" "$LEAN_BIN" -o "$LEAN_TMP/${base}.olean" "$ROOT/$lf"
   done
   echo "gate: running RUP-to-Lean certificate bridge"
   "$HONKC" run --admit --stdlib "$ROOT/stdlib" "$ROOT/verify/prover_tests/test_rup_lean_bridge.honk"
+  echo "gate: exporting & verifying real -O0 x64 compilation certificate in Lean 4"
+  "$HONKC" build --backend x64 -O0 --trust=verified --stdlib "$ROOT/stdlib" \
+    "--verify-cert=$LEAN_TMP/o0_cert.lean" \
+    "$ROOT/tests/runtime/copy_nested_arrays_ok.honk" -o "$LEAN_TMP/copy_nested_bin"
+  LEAN_PATH="$LEAN_TMP" "$LEAN_BIN" "$LEAN_TMP/o0_cert.lean"
+  CERT_OUT="$("$LEAN_TMP/copy_nested_bin")"
+  if [ "$CERT_OUT" != "1 true true 1" ]; then
+    echo "gate: FAIL compiled -O0 binary output mismatch: $CERT_OUT" >&2
+    exit 1
+  fi
+  echo "gate: Lean 4 kernel verified real exported -O0 x64 certificate!"
+  rm -rf "$LEAN_TMP"
+  trap - EXIT
 fi
 
 # 6. Hardware silicon witness-tape gate for machine/x64.
@@ -316,4 +443,4 @@ HONKC="$HONKC" bash "$ROOT/machine/x64/evidence/gate.sh"
 echo "gate: running verify/test_layers.honk"
 "$HONKC" run --admit --stdlib "$ROOT/stdlib" "$ROOT/verify/test_layers.honk"
 
-echo "gate: ALL verification gates passed ($TOTAL_PROVED obligations proven, 18/18 pass mutations killed, 4 Lean 4 proofs checked)"
+echo "gate: ALL verification gates passed ($TOTAL_PROVED obligations proven, $MUT_COUNT/$MUT_COUNT pass mutations killed, 6 Lean 4 proofs + exported -O0 cert checked)"

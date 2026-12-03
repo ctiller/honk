@@ -1,0 +1,700 @@
+// Pure verifiable cores and per-AST-node check/op validators for the -O0
+// L1 (`core::Core`) -> L2 (`ir::Ir`) translation validator (`validate.honk`).
+//
+// All `lv_*` pure functions are directly proved equivalent to `honki` (`hval::*`)
+// and `be/lower` in `verify/proofs/l1_to_l2_lower.honk`.
+namespace lower;
+
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import core.core_ast_ints;
+import core.core_ast_names;
+import core.builtins;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import demand.be_ir;
+import be.ir.ir;
+import .state;
+import .types;
+import .expr;
+import .expr_2;
+import .place;
+
+// --- Pure verifiable cores (shared with `verify/proofs/l1_to_l2_lower.honk`) ---
+
+fn lv_int_size(s: core::IntStorage) -> i64 {
+    return match s {
+        I8,
+        U8 => 1,
+        I16,
+        U16 => 2,
+        I32,
+        U32 => 4,
+        _ => 8,
+    };
+}
+
+fn lv_int_ty(s: core::IntStorage) -> be::Ty {
+    return match s {
+        I8,
+        U8 => be::Ty.I8,
+        I16,
+        U16 => be::Ty.I16,
+        I32,
+        U32 => be::Ty.I32,
+        _ => be::Ty.I64,
+    };
+}
+
+fn lv_int_cast_safe(ss: core::IntStorage, ts: core::IntStorage) -> bool {
+    if ss == ts {
+        return true;
+    }
+    let su = core::intstorage_is_unsigned(ss);
+    let tu = core::intstorage_is_unsigned(ts);
+    let sb = core::int_bits(ss);
+    let tb = core::int_bits(ts);
+    if (su && tu) || (!su && !tu) {
+        return sb <= tb;
+    }
+    if su && !tu {
+        return sb < tb;
+    }
+    return false;
+}
+
+fn lv_int_cond(op: core::TType, signed: bool) -> ir::Cond {
+    return match op {
+        Eq => ir::Cond.Eq,
+        Neq => ir::Cond.Ne,
+        Lt => if signed {
+            ir::Cond.Slt
+        } else {
+            ir::Cond.Ult
+        },
+        LtEq => if signed {
+            ir::Cond.Sle
+        } else {
+            ir::Cond.Ule
+        },
+        Gt => if signed {
+            ir::Cond.Sgt
+        } else {
+            ir::Cond.Ugt
+        },
+        _ => if signed {
+            ir::Cond.Sge
+        } else {
+            ir::Cond.Uge
+        },
+    };
+}
+
+fn lv_float_cond(op: core::TType) -> ir::Cond {
+    return match op {
+        Eq => ir::Cond.Eq,
+        Neq => ir::Cond.Ne,
+        Lt => ir::Cond.Lt,
+        LtEq => ir::Cond.Le,
+        Gt => ir::Cond.Gt,
+        _ => ir::Cond.Ge,
+    };
+}
+
+fn lv_arith_ir_op(op: core::TType, signed: bool, is_float: bool) -> ir::Op {
+    if is_float {
+        return match op {
+            Plus => ir::Op.Fadd,
+            Minus => ir::Op.Fsub,
+            Mul => ir::Op.Fmul,
+            Div => ir::Op.Fdiv,
+            _ => ir::Op.Trap,
+        };
+    }
+    return match op {
+        Plus => if signed {
+            ir::Op.SaddOverflow
+        } else {
+            ir::Op.Iadd
+        },
+        Minus => if signed {
+            ir::Op.SsubOverflow
+        } else {
+            ir::Op.Isub
+        },
+        Mul => if signed {
+            ir::Op.SmulOverflow
+        } else {
+            ir::Op.Imul
+        },
+        Div => if signed {
+            ir::Op.Sdiv
+        } else {
+            ir::Op.Udiv
+        },
+        Mod => if signed {
+            ir::Op.Srem
+        } else {
+            ir::Op.Urem
+        },
+        BitAnd => ir::Op.Band,
+        BitOr => ir::Op.Bor,
+        Xor => ir::Op.Bxor,
+        Shl => ir::Op.Ishl,
+        Shr => if signed {
+            ir::Op.Sshr
+        } else {
+            ir::Op.Ushr
+        },
+        _ => ir::Op.Trap,
+    };
+}
+
+fn lv_shift_mask(t: be::Ty) -> i64 {
+    return match t {
+        I8 => 7,
+        I16 => 15,
+        I32 => 31,
+        _ => 63,
+    };
+}
+
+fn lv_index_oob_cond() -> ir::Cond {
+    return ir::Cond.Uge;
+}
+
+fn lv_upto_oob_cond() -> ir::Cond {
+    return ir::Cond.Ugt;
+}
+
+fn lv_op_needs_ovf(op: core::TType, signed: bool) -> bool {
+    return signed && (op == core::TType.Plus || op == core::TType.Minus || op == core::TType.Mul);
+}
+
+fn lv_div_needs_ovf(op: core::TType, signed: bool) -> bool {
+    return signed && op == core::TType.Div;
+}
+
+fn lv_tag_bytes(nvariants: i64) -> i64 {
+    return if nvariants <= 256 {
+        1
+    } else {
+        2
+    };
+}
+
+fn lv_keep_checks_forbids_plans(nmeta: i64, nstride: i64, nglob: i64, npack: i64, origin_on: bool, rel_null_min: i64) -> bool {
+    return nmeta == 0 && nstride == 0 && nglob == 0 && npack == 0 && !origin_on && rel_null_min >= 3;
+}
+
+// --- Per-node instruction provenance bitmasks ---
+
+let NF_ANY: u64 = 1 << 0;
+let NF_IADD: u64 = 1 << 1;
+let NF_ISUB: u64 = 1 << 2;
+let NF_IMUL: u64 = 1 << 3;
+let NF_SADD_OVF: u64 = 1 << 4;
+let NF_SSUB_OVF: u64 = 1 << 5;
+let NF_SMUL_OVF: u64 = 1 << 6;
+let NF_SDIV: u64 = 1 << 7;
+let NF_SREM: u64 = 1 << 8;
+let NF_UDIV: u64 = 1 << 9;
+let NF_UREM: u64 = 1 << 10;
+let NF_BAND: u64 = 1 << 11;
+let NF_BOR: u64 = 1 << 12;
+let NF_BXOR: u64 = 1 << 13;
+let NF_ISHL: u64 = 1 << 14;
+let NF_SSHR: u64 = 1 << 15;
+let NF_USHR: u64 = 1 << 16;
+let NF_FADD: u64 = 1 << 17;
+let NF_FSUB: u64 = 1 << 18;
+let NF_FMUL: u64 = 1 << 19;
+let NF_FDIV: u64 = 1 << 20;
+let NF_FNEG: u64 = 1 << 21;
+let NF_CALL_OVF: u64 = 1 << 22;
+let NF_CALL_OVF_NEG: u64 = 1 << 23;
+let NF_CALL_DIVFAIL: u64 = 1 << 24;
+let NF_CALL_DIVOVF: u64 = 1 << 25;
+let NF_CALL_ASFAIL_U: u64 = 1 << 26;
+let NF_CALL_ASFAIL_I: u64 = 1 << 27;
+let NF_CALL_F2UCHK: u64 = 1 << 28;
+let NF_CALL_F2ICHK: u64 = 1 << 29;
+let NF_CALL_IDXFAIL: u64 = 1 << 30;
+let NF_CALL_CHECKFAIL: u64 = 1 << 31;
+let NF_CALL_CHECKFAIL_MSG: u64 = 1 << 32;
+let NF_CALL_FMOD: u64 = 1 << 33;
+
+fn lv_op_bit(op: ir::Op) -> u64 {
+    return match op {
+        Iadd => NF_IADD,
+        Isub => NF_ISUB,
+        Imul => NF_IMUL,
+        SaddOverflow => NF_SADD_OVF,
+        SsubOverflow => NF_SSUB_OVF,
+        SmulOverflow => NF_SMUL_OVF,
+        Sdiv => NF_SDIV,
+        Srem => NF_SREM,
+        Udiv => NF_UDIV,
+        Urem => NF_UREM,
+        Band => NF_BAND,
+        Bor => NF_BOR,
+        Bxor => NF_BXOR,
+        Ishl => NF_ISHL,
+        Sshr => NF_SSHR,
+        Ushr => NF_USHR,
+        Fadd => NF_FADD,
+        Fsub => NF_FSUB,
+        Fmul => NF_FMUL,
+        Fdiv => NF_FDIV,
+        Fneg => NF_FNEG,
+        _ => 0,
+    };
+}
+
+fn lv_cond_bit(cc: ir::Cond, is_float: bool) -> u64 {
+    let idx: u64 = match cc {
+        Eq => 0,
+        Ne => 1,
+        Slt => 2,
+        Sle => 3,
+        Sgt => 4,
+        Sge => 5,
+        Ult => 6,
+        Ule => 7,
+        Ugt => 8,
+        Uge => 9,
+        Ord => 10,
+        Uno => 11,
+        One => 12,
+        Ueq => 13,
+        Lt => 14,
+        Le => 15,
+        Gt => 16,
+        Ge => 17,
+    };
+    let sh: u64 = if is_float {
+        idx + 20
+    } else {
+        idx
+    };
+    return (1 as! u64) << sh;
+}
+
+fn lv_fail(err: u8[>..]&, msg: const u8[:]) {
+    if err.len < 4096 {
+        format(err, f"lower validate: {msg}\n");
+    }
+}
+
+fn lv_is_index_of_same(obj: i64, idx: i64) -> bool {
+    let ov = core::Core::nodes()[obj].vdef;
+    let is_id = match core::Core::nodes()[obj].kind {
+        Ident x => true,
+        _ => false,
+    };
+    let is_call = match core::Core::nodes()[idx].kind {
+        Call c => true,
+        _ => false,
+    };
+    if !is_id || ov < 0 || !is_call {
+        return false;
+    }
+    let ci = core::Core::nodes()[idx].call_info;
+    if ci < 0 || core::Core::callinfos()[ci].builtin < 0
+        || core::builtin_def(core::Core::callinfos()[ci].builtin).kind != core::BuiltinKind.IndexOf {
+        return false;
+    }
+    let an = core::arg_nodes(idx);
+    if core::len(an) != 2 || core::Core::nodes()[core::at(an, 0)].vdef != ov {
+        return false;
+    }
+    return match core::Core::nodes()[core::at(an, 0)].kind {
+        Ident x => true,
+        _ => false,
+    };
+} by {
+    runtime_check();
+}
+
+fn lv_deref_type(t0: i64) -> i64 {
+    if t0 < 0 {
+        return -1;
+    }
+    var t = strip(t0);
+    for _ in 0..8 {
+        match core::Core::types()[t].kind {
+            Ref r => {
+                t = strip(r.sub);
+            },
+            _ => {
+                return t;
+            },
+        }
+    }
+    return t;
+} by {
+    runtime_check();
+}
+
+fn lv_check_scalar_arith(n: i64, op: core::TType, lt: i64, ops: u64, ccs: u64, checks: i64&, err: u8[>..]&) {
+    let ls, isint = int_of(lt);
+    let isf, _ = float_of(lt);
+    if isint {
+        let signed = !core::intstorage_is_unsigned(ls);
+        if is_compare(op) {
+            let need_cc = lv_cond_bit(lv_int_cond(op, signed), false);
+            if (ccs & need_cc) == 0 {
+                lv_fail(err, f"node {n}: missing integer comparison cond");
+            }
+            checks += 1;
+            return;
+        }
+        if core::Core::nodes()[n].constant_zero_divisor {
+            if (ops & NF_CALL_CHECKFAIL_MSG) == 0 {
+                lv_fail(err, f"node {n}: missing constant zero divisor check");
+            }
+            checks += 1;
+            return;
+        }
+        let need_op = lv_op_bit(lv_arith_ir_op(op, signed, false));
+        if need_op != 0 && (ops & need_op) == 0 {
+            lv_fail(err, f"node {n}: missing expected integer IR op");
+        }
+        if lv_op_needs_ovf(op, signed) && (ops & NF_CALL_OVF) == 0 {
+            lv_fail(err, f"node {n}: missing signed overflow check (gs_ovf)");
+        }
+        if op == core::TType.Div || op == core::TType.Mod {
+            if (ops & NF_CALL_DIVFAIL) == 0 {
+                lv_fail(err, f"node {n}: missing divide-by-zero check (gs_divfail)");
+            }
+            if lv_div_needs_ovf(op, signed) && (ops & (NF_CALL_DIVOVF | NF_CALL_OVF)) == 0 {
+                lv_fail(err, f"node {n}: missing signed division overflow check");
+            }
+        }
+        if (op == core::TType.Shl || op == core::TType.Shr) && (ops & NF_BAND) == 0 {
+            lv_fail(err, f"node {n}: missing shift-count width mask (Band)");
+        }
+        checks += 1;
+        return;
+    }
+    if isf {
+        if is_compare(op) {
+            let need_cc = lv_cond_bit(lv_float_cond(op), true);
+            if (ccs & need_cc) == 0 {
+                lv_fail(err, f"node {n}: missing float comparison cond");
+            }
+            checks += 1;
+            return;
+        }
+        if op == core::TType.Mod {
+            if (ops & NF_CALL_FMOD) == 0 {
+                lv_fail(err, f"node {n}: missing fmod/fmodf call");
+            }
+            checks += 1;
+            return;
+        }
+        let need_op = lv_op_bit(lv_arith_ir_op(op, false, true));
+        if need_op != 0 && (ops & need_op) == 0 {
+            lv_fail(err, f"node {n}: missing expected float IR op");
+        }
+        checks += 1;
+    }
+} by {
+    runtime_check();
+}
+
+fn lv_check_as_cast(n: i64, expr_n: i64, ty0: i64, unchecked0: bool, ops: u64, ccs: u64, checks: i64&, err: u8[>..]&) {
+    var to = core::to_type_of(n);
+    if to < 0 {
+        to = ty0;
+    }
+    if to < 0 {
+        return;
+    }
+    let ix = core::Core::types()[to].ix;
+    if ix >= 0 {
+        let need_cc = lv_cond_bit(if core::Core::typeindexes()[ix].upto {
+            lv_upto_oob_cond()
+        } else {
+            lv_index_oob_cond()
+        }, false);
+        if (ccs & need_cc) == 0 || (ops & NF_CALL_IDXFAIL) == 0 {
+            lv_fail(err, f"node {n}: missing index-type cast bounds check");
+        }
+        checks += 1;
+    }
+    if unchecked0 {
+        return;
+    }
+    let ts, isint = int_of(to);
+    if !isint {
+        return;
+    }
+    let st = operand_t(core::Core::nodes()[expr_n].expr_type);
+    let sflt, _ = float_of(st);
+    if sflt {
+        let need_chk = if ts == core::IntStorage.U64 {
+            NF_CALL_F2UCHK
+        } else {
+            NF_CALL_F2ICHK
+        };
+        if (ops & need_chk) == 0 {
+            lv_fail(err, f"node {n}: missing checked float-to-int conversion call");
+        }
+        checks += 1;
+        return;
+    }
+    let ss, sint = int_of(st);
+    if !sint || lv_int_cast_safe(ss, ts) {
+        return;
+    }
+    if ss == core::IntStorage.U64 {
+        if (ccs & lv_cond_bit(ir::Cond.Ugt, false)) == 0 || (ops & NF_CALL_ASFAIL_U) == 0 {
+            lv_fail(err, f"node {n}: missing u64 checked cast guard (gs_asfail_u)");
+        }
+    } else {
+        let need_cc = lv_cond_bit(ir::Cond.Slt, false) | lv_cond_bit(ir::Cond.Sgt, false);
+        if (ccs & need_cc) != need_cc || (ops & NF_CALL_ASFAIL_I) == 0 {
+            lv_fail(err, f"node {n}: missing signed checked cast guard (gs_asfail_i)");
+        }
+    }
+    checks += 1;
+} by {
+    runtime_check();
+}
+
+fn lv_check_node(n: i64, nops: const u64[:], ncc: const u64[:], checks: i64&, err: u8[>..]&) {
+    let ops = nops[n];
+    let ccs = ncc[n];
+    let node = core::Core::nodes()[n];
+    match node.kind {
+        Binary b => {
+            if b.op == core::TType.AndAnd || b.op == core::TType.OrOr
+                || b.op == core::TType.DotEq || b.op == core::TType.DotNeq
+                || is_null(b.lhs) || is_null(b.rhs) {
+                return;
+            }
+            let lt = operand_t(core::Core::nodes()[b.lhs].expr_type);
+            lv_check_scalar_arith(n, b.op, lt, ops, ccs, checks, err);
+        },
+        Unary u => {
+            if u.op == core::TType.Minus {
+                let ot = operand_t(core::Core::nodes()[u.expr].expr_type);
+                let isf, _ = float_of(ot);
+                if isf {
+                    if (ops & NF_FNEG) == 0 {
+                        lv_fail(err, f"node {n}: missing Fneg");
+                    }
+                    checks += 1;
+                    return;
+                }
+                let s, isint = int_of(ot);
+                if isint && !core::intstorage_is_unsigned(s) {
+                    if (ops & NF_CALL_OVF_NEG) == 0 || (ops & NF_ISUB) == 0 {
+                        lv_fail(err, f"node {n}: missing signed negation overflow check");
+                    }
+                    checks += 1;
+                }
+            }
+        },
+        AsCast ac => {
+            lv_check_as_cast(n, ac.expr, ac.ty, ac.unchecked, ops, ccs, checks, err);
+        },
+        Index x => {
+            let ot = lv_deref_type(core::Core::nodes()[x.obj].expr_type);
+            if ot >= 0 && elem_type(ot) >= 0 && !lv_is_index_of_same(x.obj, x.idx) {
+                if (ccs & lv_cond_bit(lv_index_oob_cond(), false)) == 0 || (ops & NF_CALL_IDXFAIL) == 0 {
+                    lv_fail(err, f"node {n}: missing array/slice index bounds check");
+                }
+                checks += 1;
+            }
+        },
+        SliceExpr s => {
+            let need_cc = lv_cond_bit(ir::Cond.Slt, false) | lv_cond_bit(ir::Cond.Sgt, false);
+            if (ccs & need_cc) != need_cc || (ops & NF_CALL_CHECKFAIL) == 0 {
+                lv_fail(err, f"node {n}: missing slice bounds check");
+            }
+            checks += 1;
+        },
+        IncDec i => {
+            let lt = lv_deref_type(core::Core::nodes()[i.lhs].expr_type);
+            let op = if i.op == core::TType.Inc {
+                core::TType.Plus
+            } else {
+                core::TType.Minus
+            };
+            lv_check_scalar_arith(n, op, lt, ops, ccs, checks, err);
+        },
+        Assign a => {
+            if a.op != core::TType.Assign && a.op != core::TType.DotAssign {
+                let lt = lv_deref_type(core::Core::nodes()[a.lhs].expr_type);
+                lv_check_scalar_arith(n, base_op(a.op), lt, ops, ccs, checks, err);
+            }
+        },
+        _ => {},
+    }
+} by {
+    runtime_check();
+}
+
+fn lv_walk_body(root: i64, visited: bool[>..]&, nops: const u64[:], ncc: const u64[:], checks: i64&, err: u8[>..]&) {
+    if root < 0 {
+        return;
+    }
+    var work: i64[>..] = [root];
+    while work.len > 0 {
+        let n = work.pop();
+        if n < 0 || n >= visited.len || visited[n] {
+            continue;
+        }
+        visited[n] = true;
+        lv_check_node(n, nops, ncc, checks, err);
+        match core::Core::nodes()[n].kind {
+            Unary u => {
+                work.push(u.expr);
+            },
+            Binary b => {
+                work.push(b.lhs);
+                work.push(b.rhs);
+            },
+            AsCast a => {
+                work.push(a.expr);
+            },
+            Dot d => {
+                work.push(d.obj);
+            },
+            Index x => {
+                work.push(x.obj);
+                work.push(x.idx);
+            },
+            SliceExpr s => {
+                work.push(s.obj);
+                if s.lo >= 0 {
+                    work.push(s.lo);
+                }
+                if s.hi >= 0 {
+                    work.push(s.hi);
+                }
+            },
+            Call c => {
+                let ci = core::Core::nodes()[n].call_info;
+                if ci >= 0 && core::Core::callinfos()[ci].builtin >= 0
+                    && core::builtin_def(core::Core::callinfos()[ci].builtin).kind == core::BuiltinKind.Assume {
+                    continue;
+                }
+                work.push(c.callee);
+                for k in 0..core::len(c.args) {
+                    work.push(core::at(c.args, k));
+                }
+            },
+            ArrayLit a => {
+                for k in 0..core::len(a.elems) {
+                    work.push(core::at(a.elems, k));
+                }
+                if a.fill_val >= 0 {
+                    work.push(a.fill_val);
+                }
+                if a.fill_count >= 0 {
+                    let ak, _, isarr = array_kind(core::Core::nodes()[n].expr_type);
+                    if !isarr || ak != core::ArrayKind.Fixed {
+                        work.push(a.fill_count);
+                    }
+                }
+            },
+            StructLit s => {
+                for k in 0..core::len(s.inits) {
+                    work.push(core::Core::inits()[core::at(s.inits, k)].val);
+                }
+            },
+            Block b => {
+                for k in 0..core::len(b.stmts) {
+                    work.push(core::at(b.stmts, k));
+                }
+                if b.tail >= 0 {
+                    work.push(b.tail);
+                }
+            },
+            EarlyBlock e => {
+                work.push(e.v);
+            },
+            IfExpr i => {
+                work.push(i.cond);
+                work.push(i.then_b);
+                if i.else_b >= 0 {
+                    work.push(i.else_b);
+                }
+            },
+            While w => {
+                work.push(w.cond);
+                work.push(w.body);
+            },
+            LoopExpr l => {
+                work.push(l.body);
+            },
+            ForLoop f => {
+                work.push(f.iter);
+                work.push(f.body);
+            },
+            RangeExpr r => {
+                work.push(r.lo);
+                work.push(r.hi);
+            },
+            MatchExpr m => {
+                work.push(m.scrutinee);
+                for k in 0..core::len(m.arms) {
+                    let a = core::Core::arms()[core::at(m.arms, k)];
+                    if a.expansion >= 0 {
+                        work.push(a.expansion);
+                    } else if a.body >= 0 {
+                        work.push(a.body);
+                    }
+                }
+            },
+            Return r => {
+                for k in 0..core::len(r.vals) {
+                    work.push(core::at(r.vals, k));
+                }
+            },
+            Break b => {
+                if b.v >= 0 {
+                    work.push(b.v);
+                }
+            },
+            Defer d => {
+                work.push(d.v);
+            },
+            Assign a => {
+                work.push(a.lhs);
+                work.push(a.rhs);
+            },
+            IncDec i => {
+                work.push(i.lhs);
+            },
+            InlineBlock ib => {
+                work.push(ib.body);
+            },
+            VarDecl v => {
+                for k in 0..core::len(v.inits) {
+                    work.push(core::at(v.inits, k));
+                }
+            },
+            WithExpr w => {
+                for k in 0..core::len(w.handler_args) {
+                    work.push(core::at(w.handler_args, k));
+                }
+                for k in 0..core::len(w.inline_members) {
+                    work.push(core::Core::hmembers()[core::at(w.inline_members, k)].body);
+                }
+                work.push(w.body);
+            },
+            ProofBy p => {
+                work.push(p.expr);
+            },
+            _ => {},
+        }
+    }
+} by {
+    runtime_check();
+}

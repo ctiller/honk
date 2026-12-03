@@ -53,7 +53,7 @@ def main():
             if True:
                 native = backend != 'c'
                 wanted = oracle['stride_arms']
-                command = [str(compiler), 'run', '--stdlib', str(root / 'stdlib'), '--opt-stats',
+                command = [str(compiler), 'run', '-O1', '--trust=unverified', '--stdlib', str(root / 'stdlib'), '--opt-stats',
                            '--backend', backend, str(source)]
                 row = dict(case=name, backend=backend, mode=mode, command=command,
                            source_sha256=sha256(source), expected_stdout=oracle['stdout'],

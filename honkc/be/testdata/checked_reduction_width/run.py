@@ -64,7 +64,7 @@ def main():
     assert len(re.findall(r'^OUTCOME ', log, re.M)) == 60
     assert '6 producer controls, 60 interpreter outcomes, 2 independent old-rewrite rejections, 0 failed' in log
     native = run('native', [compiler, 'run', 'honkc/be/x64/isel_test.honk', '--', out / 'matrix'])
-    assert '6 modules, 30 runs (0 interpreter-only), 90 native outcomes compared, 0 modules failed' in native
+    assert '6 modules, 30 runs (0 interpreter-only), 120 native outcomes compared, 0 modules failed' in native
     result = dict(status='PASS', producer_controls=6, interpreter_outcomes=60,
                   old_rewrite_rejections=2, native_ir_runs=30, native_outcomes=90,
                   retained_old_ir_sha256=sha(old), rows=rows, replays=replays)
