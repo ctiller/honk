@@ -240,6 +240,17 @@ h. Where does a fact's tier come from once derivations are exact? Today it
   fact on `(a * a) / KEYS`, and be/opt took the fact in place of the range
   the operands give (`shape.honk`, and `fold.honk` likewise for a Range
   fact), so a later `key as i32` stayed. Each takes the narrower now.
+* honkc built by its own x64 backend checks honkc in about 175 s, built
+  through C in about 109 s: on the compiler itself the native backend is
+  60% slower, though it is 1.3 times faster over the bench ports. With
+  every remaining check treated as proven the x64 build is 20% smaller
+  and about 3% faster (168.8 to 174.8 s against 174.2 to 182.9 s), so
+  checks are not where it loses. Not profiled.
+* The C emitter emits nothing for an assumed contract. bench `lru` with
+  its asserts assumed runs as many instructions through C as checked
+  (through x64, 7.3% fewer), and giving gcc each assumed condition as
+  `if (!c) __builtin_unreachable()` changed nothing there.
+
 So a closed check's own instructions are the small part. What a proof is
 worth to the backend is what it lets be/opt conclude, and a proof that
 reaches be/opt as nothing is worth less than the check it replaced.
