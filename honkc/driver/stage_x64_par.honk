@@ -1,0 +1,132 @@
+// The x64 module's code, its functions shared out among forked workers
+// where they do not depend on one another: with the SpillPlain allocator
+// (-O0, --trust=verified) a function's code uses nothing of another's, and
+// selecting, allocating, checking and emitting them one after another was
+// most of a large program's build on one core of many. Each worker makes
+// a stretch of the functions (in the order compile_module makes them) and
+// leaves its part in a file; the parts are added in that order, so the
+// object is the one a single process makes. A worker that fails (an abort,
+// no file) sends the whole module back to this process, which then reports
+// what the worker met.
+namespace stage;
+import os;
+import be.ir.ir;
+import be.obj.obj;
+import be.x64.x64;
+import be.x64.emit_obj;
+import be.x64.emit_part;
+import .stage_state;
+import .stage_util;
+import .stage_tool;
+import .stage_process;
+import .stage_x64;
+
+let X64_PAR_MIN: i64 = 256;   // fewer functions than this are not worth workers
+let X64_PAR_MAX: i64 = 48;   // the most workers
+
+fn x64_compile_module(o: obj::Obj&, m: x64::Module&, dir: const u8[:]) {
+    let how = x64_alloc();
+    var s = x64::Syms {};
+    var mk = x64::Made {};
+    x64::module_open(o, X64_PREFIX, m, s, mk);
+    if how != x64::Alloc.SpillPlain || !x64_parts(dir, how, s, m, mk) {
+        x64::compile_span(0, mk.order.len, how, s, m, mk);
+    }
+    x64::module_close(o, s, m, mk);
+} by {
+    runtime_check();
+}
+
+// What a function costs to make, about: its size, and its size again for
+// each of its values (the allocation checker's state is a cell a value).
+fn x64_weight(f: i64) -> i64 {
+    let fr = ir::Ir::funcs()[f];
+    if !fr.has_body {
+        return 0;
+    }
+    return 64 + fr.nvals + fr.nvals * fr.nvals / 256;
+} by {
+    runtime_check();
+}
+
+// Makes every function's code in workers: false, with m and mk as they
+// were, if there are too few functions or cores or a worker failed.
+fn x64_parts(dir: const u8[:], how: x64::Alloc, s: const x64::Syms&, m: x64::Module&, mk: x64::Made&) -> bool {
+    let n = mk.order.len;
+    var bodies = 0;
+    var total = 0;
+    for q in 0..n {
+        let w = x64_weight(mk.order[q]);
+        total += w;
+        if w > 0 {
+            bodies += 1;
+        }
+    }
+    var workers = platform::hardware_threads();
+    if workers > X64_PAR_MAX {
+        workers = X64_PAR_MAX;
+    }
+    if bodies < X64_PAR_MIN || workers < 2 || suite::debug_on("x64-serial") {
+        return false;
+    }
+    // Stretches of about equal weight: cuts[k]..cuts[k + 1].
+    var cuts: i64[>..] = [];
+    cuts.push(0);
+    var acc = 0;
+    for q in 0..n {
+        acc += x64_weight(mk.order[q]);
+        if acc * workers >= total * cuts.len && cuts.len < workers && q + 1 < n {
+            cuts.push(q + 1);
+        }
+    }
+    cuts.push(n);
+    var pids: i64[>..] = [];
+    var ok = true;
+    for k in 0..cuts.len - 1 {
+        var path: u8[>..] = [];
+        format(path, f"{dir}/x64_part{k}.bin");
+        remove_file(path);
+        let pid = platform::worker_fork();
+        if pid == 0 {
+            var failed = false;
+            with Abort {
+                effect abort(msg) {
+                    failed = true;
+                    unwind
+                }
+            } {
+                x64::compile_span(cuts[k], cuts[k + 1], how, s, m, mk);
+            }
+            var part: u8[>..] = [];
+            let done = !failed && x64::part_write(cuts[k], cuts[k + 1], 0, m, mk, part) && write_all(path, part);
+            platform::worker_exit(if done {
+                0
+            } else {
+                2
+            });
+        }
+        if pid < 0 {
+            ok = false;
+        }
+        pids.push(pid);
+    }
+    for pid in pids {
+        if pid > 0 && platform::worker_wait(pid) != 0 {
+            ok = false;
+        }
+    }
+    for k in 0..cuts.len - 1 {
+        var path: u8[>..] = [];
+        format(path, f"{dir}/x64_part{k}.bin");
+        if ok {
+            var part: u8[>..] = [];
+            if !read_all(path, part) || !x64::part_read(part[..], cuts[k], cuts[k + 1], m, mk) {
+                abort(f"a worker's part {k} of the module's code cannot be read");
+            }
+        }
+        remove_file(path);
+    }
+    return ok;
+} by {
+    runtime_check();
+}

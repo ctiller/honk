@@ -29,6 +29,7 @@ Options for debugging honkc, left out of the usage (cli_args.honk's
 | `--facts` | once the level has chosen, each fact: proposition, derivation, tier, used or kept, position (stage_facts.honk; [CONTRACT.md](CONTRACT.md)); `--facts-break` breaks the table on purpose |
 | `--time`, `--mem` | phase times; peak and current resident size per phase |
 | `--x64-annot=<file>` | be/x64's per-instruction annotations (bench/x64annot.py) |
+| `--x64-serial` | be/x64 makes every function's code in this process (no workers: driver/stage_x64_par.honk) |
 | `--evidence-xcheck[=2]` | fix-evidence's cross-check against be/lower's checks |
 | `--evidence-rule` | builds, checks and runs enforce the evidence rule (it is not yet on by default) |
 | `--only=<text>` | `test --backend ir`: only paths containing text |
