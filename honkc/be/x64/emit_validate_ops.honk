@@ -1,0 +1,325 @@
+// Per-MInst byte-level validation for `x64::validate_plain_emit` (`emit_validate.honk`).
+namespace x64;
+
+import std;
+import be.types;
+import demand.be_ir;
+import demand.be_ra;
+import demand.be_x64;
+import demand.be_x64_isel;
+import be.ir.ir;
+import be.ra.ra;
+import .x64;
+import .x64_regs;
+import .emit_validate;
+
+fn ev_check_iconst(bs: const u8[:], pos: i64, end: i64, t: be::Ty, d: i64, imm: i64) -> bool {
+    var cur = pos;
+    if imm == 0 {
+        let want_rex = 0x40 | (((d >> 3) & 1) << 2) | ((d >> 3) & 1);
+        if want_rex != 0x40 {
+            if cur >= end || bs[cur] != want_rex {
+                return false;
+            }
+            cur++;
+        }
+        let mrm = 0xc0 | ((d & 7) << 3) | (d & 7);
+        return cur + 2 == end && bs[cur] == 0x31 && bs[cur + 1] == mrm;
+    }
+    if t != be::Ty.I64 || (imm >= 0 && imm <= 0xffffffff) {
+        if d >= 8 {
+            if cur >= end || bs[cur] != 0x41 {
+                return false;
+            }
+            cur++;
+        }
+        return cur + 5 == end && bs[cur] == 0xb8 + (d & 7)
+            && (ev_le32(bs, cur + 1) & 0xffffffff) == (imm & 0xffffffff);
+    }
+    if imm >= -2147483648 && imm <= 2147483647 {
+        let want_rex = 0x48 | ((d >> 3) & 1);
+        return cur + 7 == end && bs[cur] == want_rex && bs[cur + 1] == 0xc7
+            && bs[cur + 2] == 0xc0 + (d & 7) && ev_sext32(ev_le32(bs, cur + 3)) == imm;
+    }
+    let want_rex = 0x48 | ((d >> 3) & 1);
+    return cur + 10 == end && bs[cur] == want_rex && bs[cur + 1] == 0xb8 + (d & 7)
+        && ev_le64(bs, cur + 2) == (imm as! u64);
+} by {
+    runtime_check();
+}
+
+fn ev_check_alu(bs: const u8[:], pos: i64, end: i64, m: MInst, a: i64, bl: i64, d: i64) -> bool {
+    if ra::is_slot(bl) {
+        return end > pos;
+    }
+    let b = bl;
+    let w = m.ty == be::Ty.I64;
+    if m.iop == ir::Op.Iadd && d != a && d != b {
+        // lea d, [a + b]
+        return end > pos && (bs[pos] == 0x8d || (pos + 1 < end && bs[pos + 1] == 0x8d));
+    }
+    var cur = pos;
+    if m.iop == ir::Op.Imul {
+        let want_rex = 0x40 | (if w {
+            8
+        } else {
+            0
+        }) | (((d >> 3) & 1) << 2) | ((b >> 3) & 1);
+        if want_rex != 0x40 {
+            if cur >= end || bs[cur] != want_rex {
+                return false;
+            }
+            cur++;
+        }
+        let mrm = 0xc0 | ((d & 7) << 3) | (b & 7);
+        return cur + 3 == end && bs[cur] == 0x0f && bs[cur + 1] == 0xaf && bs[cur + 2] == mrm;
+    }
+    let src = if m.iop == ir::Op.Iadd && d != a && d == b {
+        a
+    } else {
+        b
+    };
+    let op = match m.iop {
+        Iadd => 0x01,
+        Isub => 0x29,
+        Band => 0x21,
+        Bor => 0x09,
+        Bxor => 0x31,
+        _ => -1,
+    };
+    if op < 0 {
+        return false;
+    }
+    let want_rex = 0x40 | (if w {
+        8
+    } else {
+        0
+    }) | (((src >> 3) & 1) << 2) | ((d >> 3) & 1);
+    if want_rex != 0x40 {
+        if cur >= end || bs[cur] != want_rex {
+            return false;
+        }
+        cur++;
+    }
+    let mrm = 0xc0 | ((src & 7) << 3) | (d & 7);
+    return cur + 2 == end && bs[cur] == op && bs[cur + 1] == mrm;
+} by {
+    runtime_check();
+}
+
+// Validates a single emitted MInst `i` spanning `c.bytes[pos..end)`.
+fn ev_check_inst(
+    vc: const VCode&, rf: const ra::Func&, o: const ra::Out&, s: const Syms&, c: const Code&, traps: const TrapSite[:],
+    i: i64, pos: i64, end: i64, blk: i64, base: i64, ret_off: i64, slot_off: const i64[:],
+    saved: const i64[:], sub: i64, blk_at: const i64[:], edge_at: const i64[:], trap_at: const i64[:], err: u8[>..]&
+) -> bool {
+    let m = vc.insts[i];
+    let bs = c.bytes;
+    let op0 = rf.insns[i].op_start;
+    match m.op {
+        Args,
+        DivHi => {
+            return pos == end || ev_fail(err, f"emit_validate: pseudo inst {i} emitted bytes");
+        },
+        Iconst => {
+            return ev_check_iconst(bs, pos, end, m.ty, o.allocs[op0], m.imm)
+                || ev_fail(err, f"emit_validate: Iconst {i} byte mismatch");
+        },
+        Alu => {
+            return ev_check_alu(bs, pos, end, m, o.allocs[op0], o.allocs[op0 + 1], o.allocs[op0 + 2])
+                || ev_fail(err, f"emit_validate: Alu {i} byte mismatch");
+        },
+        Move => {
+            let from = o.allocs[op0];
+            let to = o.allocs[op0 + 1];
+            if from == to {
+                return pos == end || ev_fail(err, f"emit_validate: no-op Move {i} emitted bytes");
+            }
+            let nx = if rf.classes[rf.ops[op0].vreg] == ra::Class.Int {
+                ev_dec_mov_rr64(bs, pos, end, to, from)
+            } else {
+                ev_dec_movaps_rr(bs, pos, end, to - 16, from - 16)
+            };
+            return nx == end || ev_fail(err, f"emit_validate: Move {i} byte mismatch");
+        },
+        Ret => {
+            let nx = ev_dec_unwind(bs, pos, end, saved, sub);
+            return (nx >= 0 && nx + 1 == end && bs[nx] == 0xc3) || ev_fail(err, f"emit_validate: Ret {i} epilogue mismatch");
+        },
+        TailCall => {
+            let nx = ev_dec_unwind(bs, pos, end, saved, sub);
+            let ok = nx >= 0 && nx + 5 == end && bs[nx] == 0xe9
+                && ev_has_reloc(c, nx + 1, be::RelocKind.Plt32, s.funcs[m.aux], -4);
+            return ok || ev_fail(err, f"emit_validate: TailCall {i} byte/reloc mismatch");
+        },
+        Call => {
+            let ok = pos + 5 == end && bs[pos] == 0xe8
+                && ev_has_reloc(c, pos + 1, be::RelocKind.Plt32, s.funcs[m.aux], -4);
+            return ok || ev_fail(err, f"emit_validate: Call {i} byte/reloc mismatch");
+        },
+        StackCall => {
+            let ok = pos + 5 == end && bs[pos] == 0xe8
+                && ev_has_reloc(c, pos + 1, be::RelocKind.Plt32, s.stk_call, -4);
+            return ok || ev_fail(err, f"emit_validate: StackCall {i} byte/reloc mismatch");
+        },
+        CallInd => {
+            let r = o.allocs[op0];
+            var cur = pos;
+            if r >= 8 {
+                if cur >= end || bs[cur] != 0x41 {
+                    return ev_fail(err, f"emit_validate: CallInd {i} missing REX.B");
+                }
+                cur++;
+            }
+            return (cur + 2 == end && bs[cur] == 0xff && bs[cur + 1] == 0xd0 + (r & 7))
+                || ev_fail(err, f"emit_validate: CallInd {i} byte mismatch");
+        },
+        Trap => {
+            let ok = pos + 2 == end && bs[pos] == 0x0f && bs[pos + 1] == 0x0b
+                && ev_has_trap_site(c, traps, pos, m.imm);
+            return ok || ev_fail(err, f"emit_validate: Trap {i} ud2/site mismatch");
+        },
+        TrapIf => {
+            let r = o.allocs[op0];
+            let t_end = ev_dec_test_self(bs, pos, end, m.from, r);
+            let ccn = if m.iop == ir::Op.Trapz {
+                4
+            } else {
+                5
+            };
+            let stub_pos = if m.imm >= 0 && m.imm < trap_at.len {
+                trap_at[m.imm]
+            } else {
+                -1
+            };
+            let j_end = if t_end >= 0 && stub_pos >= 0 {
+                ev_dec_jcc(bs, t_end, end, ccn, stub_pos)
+            } else {
+                -1
+            };
+            return (j_end == end && ev_has_trap_site(c, traps, stub_pos, m.imm))
+                || ev_fail(err, f"emit_validate: TrapIf {i} test/jcc/stub mismatch");
+        },
+        Jump => {
+            let ed = m.aux;
+            let tgt = if edge_at[ed] >= 0 {
+                edge_at[ed]
+            } else {
+                blk_at[rf.edges[ed].to]
+            };
+            if pos == end {
+                return (edge_at[ed] < 0 && rf.edges[ed].to == blk + 1)
+                    || ev_fail(err, f"emit_validate: Jump {i} invalid empty fallthrough");
+            }
+            return ev_dec_jmp(bs, pos, end, tgt) == end || ev_fail(err, f"emit_validate: Jump {i} target mismatch");
+        },
+        Brif => {
+            let r = o.allocs[op0];
+            let t_end = ev_dec_test_self(bs, pos, end, m.from, r);
+            if t_end < 0 {
+                return ev_fail(err, f"emit_validate: Brif {i} missing test");
+            }
+            let ed_y = m.aux;
+            let ed_n = m.aux + 1;
+            let ty = if edge_at[ed_y] >= 0 {
+                edge_at[ed_y]
+            } else {
+                blk_at[rf.edges[ed_y].to]
+            };
+            let tn = if edge_at[ed_n] >= 0 {
+                edge_at[ed_n]
+            } else {
+                blk_at[rf.edges[ed_n].to]
+            };
+            let y_falls = edge_at[ed_y] < 0 && rf.edges[ed_y].to == blk + 1;
+            if y_falls {
+                return ev_dec_jcc(bs, t_end, end, 4, tn) == end || ev_fail(err, f"emit_validate: Brif {i} inverted jcc mismatch");
+            }
+            let j1 = ev_dec_jcc(bs, t_end, end, 5, ty);
+            if j1 < 0 {
+                return ev_fail(err, f"emit_validate: Brif {i} jne target mismatch");
+            }
+            if j1 == end {
+                return (edge_at[ed_n] < 0 && rf.edges[ed_n].to == blk + 1)
+                    || ev_fail(err, f"emit_validate: Brif {i} invalid no-edge fallthrough");
+            }
+            return ev_dec_jmp(bs, j1, end, tn) == end || ev_fail(err, f"emit_validate: Brif {i} jmp-no target mismatch");
+        },
+        LoadArg,
+        StoreTailArg => {
+            let disp = base + 16 + m.imm;
+            let r = o.allocs[op0];
+            let is_load = m.op == MOp.LoadArg;
+            let nx = if be::ty_is_float(m.ty) {
+                let pf = if m.ty == be::Ty.F32 {
+                    0xf3
+                } else {
+                    0xf2
+                };
+                ev_dec_rsp_mem(bs, pos, end, pf, false, 0x0f, if is_load {
+                    0x10
+                } else {
+                    0x11
+                }, r - 16, disp)
+            } else {
+                ev_dec_rsp_mem(bs, pos, end, 0, true, if is_load {
+                    0x8b
+                } else {
+                    0x89
+                }, -1, r, disp)
+            };
+            return nx == end || ev_fail(err, f"emit_validate: LoadArg/StoreTailArg {i} disp/byte mismatch");
+        },
+        StoreArg => {
+            let r = o.allocs[op0];
+            let nx = if be::ty_is_float(m.ty) {
+                let pf = if m.ty == be::Ty.F32 {
+                    0xf3
+                } else {
+                    0xf2
+                };
+                ev_dec_rsp_mem(bs, pos, end, pf, false, 0x0f, 0x11, r - 16, m.imm)
+            } else {
+                ev_dec_rsp_mem(bs, pos, end, 0, true, 0x89, -1, r, m.imm)
+            };
+            return nx == end || ev_fail(err, f"emit_validate: StoreArg {i} disp/byte mismatch");
+        },
+        RetArea => {
+            let nx = ev_dec_rsp_mem(bs, pos, end, 0, true, 0x8d, -1, o.allocs[op0], base + ret_off);
+            return nx == end || ev_fail(err, f"emit_validate: RetArea {i} disp/byte mismatch");
+        },
+        LoadRet => {
+            let disp = base + ret_off + m.imm;
+            let r = o.allocs[op0];
+            let nx = if be::ty_is_float(m.ty) {
+                let pf = if m.ty == be::Ty.F32 {
+                    0xf3
+                } else {
+                    0xf2
+                };
+                ev_dec_rsp_mem(bs, pos, end, pf, false, 0x0f, 0x10, r - 16, disp)
+            } else {
+                ev_dec_rsp_mem(bs, pos, end, 0, true, 0x8b, -1, r, disp)
+            };
+            return nx == end || ev_fail(err, f"emit_validate: LoadRet {i} disp/byte mismatch");
+        },
+        StackAddr => {
+            let disp = base + slot_off[m.aux] + m.imm;
+            let nx = ev_dec_rsp_mem(bs, pos, end, 0, true, 0x8d, -1, o.allocs[op0], disp);
+            return nx == end || ev_fail(err, f"emit_validate: StackAddr {i} disp/byte mismatch");
+        },
+        FuncAddr => {
+            return (end > pos && ev_has_reloc_in(c, pos, end, s.funcs[m.aux]))
+                || ev_fail(err, f"emit_validate: FuncAddr {i} missing symbol reloc");
+        },
+        DataAddr => {
+            return (end > pos && ev_has_reloc_in(c, pos, end, s.datas[m.aux]))
+                || ev_fail(err, f"emit_validate: DataAddr {i} missing data reloc");
+        },
+        _ => {
+            return end > pos || ev_fail(err, f"emit_validate: inst {i} emitted 0 bytes");
+        },
+    }
+} by {
+    runtime_check();
+}

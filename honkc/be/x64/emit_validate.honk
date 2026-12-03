@@ -1,0 +1,718 @@
+// Independent L4 -> L5 byte-level translation validator for minimal -O0 emission
+// (`Alloc.SpillPlain`, `vc.plain == true`).
+//
+// Given `(vc, rf, o, s, c, entry, traps)` after `emit` + `finish(c)` with
+// `c.annot == true`, independently verifies WITHOUT calling `emit`'s layout or
+// encoder functions:
+//   1. Frame geometry & SysV AMD64 16-byte stack alignment (`ev_frame_align_ok`,
+//      `ev_slots_fit_frame`, `ev_spill_disp`, IR stack-slot alignment & disjointness).
+//   2. Literal pool bytes verbatim at `c.bytes[0..8*vc.pool.len]`.
+//   3. Prologue exact `push` + `sub rsp, sub` byte decoding at `c.labels[entry]`.
+//   4. Every `Fixup` (`Jmp`, `Jcc`, `Field`, `Align`) decoded directly from
+//      `c.bytes` against `c.labels`, and every `Reloc` bounds/opcode/addend.
+//   5. Exact lockstep note-stream coverage of all instructions `0..vc.insts.len`,
+//      all intra-block edits `0..o.edits.len`, and all edge blocks/edits:
+//      - Exact byte decoding of every `NOTE_EDIT` & `NOTE_EDGE_EDIT` (moves,
+//        spills, reloads, verified against independent `ev_spill_disp`).
+//      - Exact byte decoding of `Args`, `DivHi`, `Move`, `Ret`, `TailCall`,
+//        `Call`, `StackCall`, `CallInd`, `Trap`, `TrapIf`, `Jump`, `Brif`,
+//        `LoadArg`, `StoreArg`, `StoreTailArg`, `RetArea`, `LoadRet`, `StackAddr`,
+//        `FuncAddr`, `DataAddr`, `Alu`, `Iconst`, plus trap/stack stubs.
+//
+// Pure core helpers (`ev_*`) are shared directly with universal proofs in
+// `verify/proofs/l4_to_l5_frame.honk` and pass-mutation tested in `gate.sh`.
+namespace x64;
+
+import std;
+import be.types;
+import demand.be_ir;
+import demand.be_ra;
+import demand.be_x64;
+import demand.be_x64_isel;
+import be.ir.ir;
+import be.ra.ra;
+import .x64;
+import .annot;
+import .x64_regs;
+import .emit_validate_ops;
+
+// --- Pure verifiable core helpers (imported by l4_to_l5_frame.honk) ----------
+
+fn ev_frame_align_ok(base: i64, nsaved: i64, sub: i64) -> bool {
+    return base >= 0 && sub >= 0 && sub == base + 8 - 8 * nsaved
+        && ((8 + 8 * nsaved + sub) & 15) == 0;
+}
+
+fn ev_spill_disp(base: i64, spill_base: i64, slot_sz: i64, s: i64) -> i64 {
+    return base - spill_base - slot_sz * (s + 1);
+}
+
+fn ev_slots_fit_frame(nsaved: i64, spill_base: i64, slot_sz: i64, nslots: i64, ret_area: i64, out_args: i64, base: i64) -> bool {
+    let saved_lo = if nsaved > 0 {
+        8 * nsaved - 8
+    } else {
+        0
+    };
+    return (slot_sz == 8 || slot_sz == 16) && saved_lo <= spill_base && nslots >= 0
+        && ret_area >= 0 && out_args >= 0
+        && spill_base + slot_sz * nslots + ret_area + out_args <= base;
+}
+
+fn ev_sext8(b: u8) -> i64 {
+    let x: i64 = b;
+    return if x >= 128 {
+        x - 256
+    } else {
+        x
+    };
+}
+
+fn ev_sext32(v: i64) -> i64 {
+    let m = v & 0xffffffff;
+    return if m >= 0x80000000 {
+        m - 0x100000000
+    } else {
+        m
+    };
+}
+
+fn ev_rel8_ok(target: i64, next_ip: i64, b: u8) -> bool {
+    return ev_sext8(b) == target - next_ip;
+}
+
+fn ev_rel32_ok(target: i64, next_ip: i64, raw32: i64) -> bool {
+    return ev_sext32(raw32) == target - next_ip;
+}
+
+// --- Independent byte decoders -----------------------------------------------
+
+fn ev_fail(err: u8[>..]&, msg: const u8[:]) -> bool {
+    if err.len < 4096 {
+        err.append(msg);
+        err.push('\n');
+    }
+    return false;
+} by {
+    runtime_check();
+}
+
+fn ev_le32(bs: const u8[:], at: i64) -> i64 {
+    return bs[at] | ((bs[at + 1] as i64) << 8) | ((bs[at + 2] as i64) << 16) | ((bs[at + 3] as i64) << 24);
+} by {
+    runtime_check();
+}
+
+fn ev_le64(bs: const u8[:], at: i64) -> u64 {
+    var v: u64 = 0;
+    for k in 0..8 {
+        v = v | ((bs[at + k] as u64) << ((8 * k) as u64));
+    }
+    return v;
+} by {
+    runtime_check();
+}
+
+// Decodes one push r64 (`[0x41] 0x50+(r&7)`); returns next offset or -1.
+fn ev_dec_push(bs: const u8[:], p: i64, end: i64, r: i64) -> i64 {
+    var cur = p;
+    if r >= 8 {
+        if cur >= end || bs[cur] != 0x41 {
+            return -1;
+        }
+        cur++;
+    }
+    if cur >= end || bs[cur] != 0x50 + (r & 7) {
+        return -1;
+    }
+    return cur + 1;
+} by {
+    runtime_check();
+}
+
+// Decodes one pop r64 (`[0x41] 0x58+(r&7)`); returns next offset or -1.
+fn ev_dec_pop(bs: const u8[:], p: i64, end: i64, r: i64) -> i64 {
+    var cur = p;
+    if r >= 8 {
+        if cur >= end || bs[cur] != 0x41 {
+            return -1;
+        }
+        cur++;
+    }
+    if cur >= end || bs[cur] != 0x58 + (r & 7) {
+        return -1;
+    }
+    return cur + 1;
+} by {
+    runtime_check();
+}
+
+// Decodes `sub rsp, imm` (`reg_ext=5`, modrm `0xec`) or `add rsp, imm` (`reg_ext=0`, modrm `0xc4`).
+fn ev_dec_rsp_imm(bs: const u8[:], p: i64, end: i64, is_add: bool, want: i64) -> i64 {
+    if want == 0 {
+        return p;
+    }
+    let rm = if is_add {
+        0xc4
+    } else {
+        0xec
+    };
+    if p + 4 <= end && bs[p] == 0x48 && bs[p + 1] == 0x83 && bs[p + 2] == rm {
+        return if ev_sext8(bs[p + 3]) == want {
+            p + 4
+        } else {
+            -1
+        };
+    }
+    if p + 7 <= end && bs[p] == 0x48 && bs[p + 1] == 0x81 && bs[p + 2] == rm {
+        return if ev_sext32(ev_le32(bs, p + 3)) == want {
+            p + 7
+        } else {
+            -1
+        };
+    }
+    return -1;
+} by {
+    runtime_check();
+}
+
+// Decodes `unwind_frame` (`add rsp, sub` + pops in reverse order); returns next offset or -1.
+fn ev_dec_unwind(bs: const u8[:], p: i64, end: i64, saved: const i64[:], sub: i64) -> i64 {
+    var cur = ev_dec_rsp_imm(bs, p, end, true, sub);
+    if cur < 0 {
+        return -1;
+    }
+    var k = saved.len;
+    while k > 0 {
+        k--;
+        cur = ev_dec_pop(bs, cur, end, saved[k]);
+        if cur < 0 {
+            return -1;
+        }
+    }
+    return cur;
+} by {
+    runtime_check();
+}
+
+// Decodes `[REX] 0x89 ModRM(3, src, dst)` for 64-bit GPR move; returns next offset or -1.
+fn ev_dec_mov_rr64(bs: const u8[:], p: i64, end: i64, dst: i64, src: i64) -> i64 {
+    let want_rex = 0x48 | (((src >> 3) & 1) << 2) | ((dst >> 3) & 1);
+    let want_mrm = 0xc0 | ((src & 7) << 3) | (dst & 7);
+    if p + 3 > end || bs[p] != want_rex || bs[p + 1] != 0x89 || bs[p + 2] != want_mrm {
+        return -1;
+    }
+    return p + 3;
+} by {
+    runtime_check();
+}
+
+// Decodes `[REX] 0x0f 0x28 ModRM(3, dst, src)` for `movaps xmm, xmm`.
+fn ev_dec_movaps_rr(bs: const u8[:], p: i64, end: i64, dst: i64, src: i64) -> i64 {
+    var cur = p;
+    let want_rex = 0x40 | (((dst >> 3) & 1) << 2) | ((src >> 3) & 1);
+    if want_rex != 0x40 {
+        if cur >= end || bs[cur] != want_rex {
+            return -1;
+        }
+        cur++;
+    }
+    let want_mrm = 0xc0 | ((dst & 7) << 3) | (src & 7);
+    if cur + 3 > end || bs[cur] != 0x0f || bs[cur + 1] != 0x28 || bs[cur + 2] != want_mrm {
+        return -1;
+    }
+    return cur + 3;
+} by {
+    runtime_check();
+}
+
+// Decodes an `[rsp + disp]` memory instruction (prefix, REX, 1-or-2-byte opcode,
+// ModRM with rm=4, SIB=0x24, disp0/disp8/disp32). Checks exact `reg` and `disp`.
+// Returns next offset or -1.
+fn ev_dec_rsp_mem(bs: const u8[:], p: i64, end: i64, pfx_b: i64, rex_w: bool, op1: i64, op2: i64, reg: i64, want_disp: i64) -> i64 {
+    var cur = p;
+    if pfx_b != 0 {
+        if cur >= end || bs[cur] != pfx_b {
+            return -1;
+        }
+        cur++;
+    }
+    let want_rex = 0x40 | (if rex_w {
+        8
+    } else {
+        0
+    }) | (((reg >> 3) & 1) << 2);
+    if want_rex != 0x40 {
+        if cur >= end || bs[cur] != want_rex {
+            return -1;
+        }
+        cur++;
+    }
+    if cur >= end || bs[cur] != op1 {
+        return -1;
+    }
+    cur++;
+    if op2 >= 0 {
+        if cur >= end || bs[cur] != op2 {
+            return -1;
+        }
+        cur++;
+    }
+    if cur + 2 > end {
+        return -1;
+    }
+    let mrm: i64 = bs[cur];
+    let sib: i64 = bs[cur + 1];
+    cur += 2;
+    let md = (mrm >> 6) & 3;
+    let rfield = (mrm >> 3) & 7;
+    let rm = mrm & 7;
+    if rfield != (reg & 7) || rm != 4 || sib != 0x24 || md == 3 {
+        return -1;
+    }
+    var disp = 0;
+    if md == 1 {
+        if cur + 1 > end {
+            return -1;
+        }
+        disp = ev_sext8(bs[cur]);
+        cur++;
+    } else if md == 2 {
+        if cur + 4 > end {
+            return -1;
+        }
+        disp = ev_sext32(ev_le32(bs, cur));
+        cur += 4;
+    }
+    return if disp == want_disp {
+        cur
+    } else {
+        -1
+    };
+} by {
+    runtime_check();
+}
+
+// Decodes one allocator edit at `[p, end)`; returns next offset or -1.
+fn ev_dec_edit(bs: const u8[:], p: i64, end: i64, ed: ra::Edit, base: i64, spill_base: i64, slot_sz: i64) -> i64 {
+    if ed.from == ed.to {
+        return p;
+    }
+    let is_int = ed.cls == ra::Class.Int;
+    if ra::is_slot(ed.from) {
+        let disp = ev_spill_disp(base, spill_base, slot_sz, ra::slot_of(ed.from));
+        if is_int {
+            return ev_dec_rsp_mem(bs, p, end, 0, true, 0x8b, -1, ed.to, disp);
+        }
+        let pfx_b = if slot_sz == 16 {
+            0
+        } else {
+            0xf2
+        };
+        return ev_dec_rsp_mem(bs, p, end, pfx_b, false, 0x0f, 0x10, ed.to - 16, disp);
+    }
+    if ra::is_slot(ed.to) {
+        let disp = ev_spill_disp(base, spill_base, slot_sz, ra::slot_of(ed.to));
+        if is_int {
+            return ev_dec_rsp_mem(bs, p, end, 0, true, 0x89, -1, ed.from, disp);
+        }
+        let pfx_b = if slot_sz == 16 {
+            0
+        } else {
+            0xf2
+        };
+        return ev_dec_rsp_mem(bs, p, end, pfx_b, false, 0x0f, 0x11, ed.from - 16, disp);
+    }
+    if is_int {
+        return ev_dec_mov_rr64(bs, p, end, ed.to, ed.from);
+    }
+    return ev_dec_movaps_rr(bs, p, end, ed.to - 16, ed.from - 16);
+} by {
+    runtime_check();
+}
+
+// Decodes a `jmp rel8` or `jmp rel32` at `[p, end)` and checks its exact target.
+// Returns next offset or -1.
+fn ev_dec_jmp(bs: const u8[:], p: i64, end: i64, want_target: i64) -> i64 {
+    if p + 2 <= end && bs[p] == 0xeb {
+        return if ev_rel8_ok(want_target, p + 2, bs[p + 1]) {
+            p + 2
+        } else {
+            -1
+        };
+    }
+    if p + 5 <= end && bs[p] == 0xe9 {
+        return if ev_rel32_ok(want_target, p + 5, ev_le32(bs, p + 1)) {
+            p + 5
+        } else {
+            -1
+        };
+    }
+    return -1;
+} by {
+    runtime_check();
+}
+
+// Decodes a `jcc rel8` or `jcc rel32` at `[p, end)` with condition nibble `ccn`
+// and checks its exact target; returns next offset or -1.
+fn ev_dec_jcc(bs: const u8[:], p: i64, end: i64, ccn: i64, want_target: i64) -> i64 {
+    if p + 2 <= end && bs[p] == 0x70 + ccn {
+        return if ev_rel8_ok(want_target, p + 2, bs[p + 1]) {
+            p + 2
+        } else {
+            -1
+        };
+    }
+    if p + 6 <= end && bs[p] == 0x0f && bs[p + 1] == 0x80 + ccn {
+        return if ev_rel32_ok(want_target, p + 6, ev_le32(bs, p + 2)) {
+            p + 6
+        } else {
+            -1
+        };
+    }
+    return -1;
+} by {
+    runtime_check();
+}
+
+fn ev_has_reloc(c: const Code&, at: i64, kind: be::RelocKind, sym: i64, addend: i64) -> bool {
+    for r in c.relocs {
+        if r.at == at && r.kind == kind && r.sym == sym && r.addend == addend {
+            return true;
+        }
+    }
+    return false;
+} by {
+    runtime_check();
+}
+
+fn ev_has_reloc_in(c: const Code&, lo: i64, hi: i64, sym: i64) -> bool {
+    for r in c.relocs {
+        if r.at >= lo && r.at + 4 <= hi && r.sym == sym {
+            return true;
+        }
+    }
+    return false;
+} by {
+    runtime_check();
+}
+
+fn ev_has_trap_site(c: const Code&, traps: const TrapSite[:], at: i64, code: i64) -> bool {
+    for tr in traps {
+        if tr.label >= 0 && tr.label < c.labels.len && c.labels[tr.label] == at && tr.code == code {
+            return true;
+        }
+    }
+    return false;
+} by {
+    runtime_check();
+}
+
+// Decodes `test r, r` at width `t`; returns next offset or -1.
+fn ev_dec_test_self(bs: const u8[:], p: i64, end: i64, t: be::Ty, r: i64) -> i64 {
+    var cur = p;
+    if t == be::Ty.I16 {
+        if cur >= end || bs[cur] != 0x66 {
+            return -1;
+        }
+        cur++;
+    }
+    let is8 = t == be::Ty.I8;
+    let w = t == be::Ty.I64;
+    let force = is8 && r >= 4 && r < 8;
+    let want_rex = 0x40 | (if w {
+        8
+    } else {
+        0
+    }) | (((r >> 3) & 1) << 2) | ((r >> 3) & 1);
+    if want_rex != 0x40 || force {
+        if cur >= end || bs[cur] != want_rex {
+            return -1;
+        }
+        cur++;
+    }
+    let want_op = if is8 {
+        0x84
+    } else {
+        0x85
+    };
+    let want_mrm = 0xc0 | ((r & 7) << 3) | (r & 7);
+    if cur + 2 > end || bs[cur] != want_op || bs[cur + 1] != want_mrm {
+        return -1;
+    }
+    return cur + 2;
+} by {
+    runtime_check();
+}
+
+fn ev_check_fixups_relocs_traps(c: const Code&, traps: const TrapSite[:], err: u8[>..]&) -> bool {
+    let n = c.bytes.len;
+    for f in c.fixups {
+        if f.label < 0 || f.label >= c.labels.len || c.labels[f.label] < 0 || c.labels[f.label] > n {
+            return ev_fail(err, "emit_validate: fixup targets unbound/oob label");
+        }
+        let target = c.labels[f.label] + f.addend;
+        match f.kind {
+            Field => {
+                if f.at < 0 || f.at + 4 > n || !ev_rel32_ok(target, f.end, ev_le32(c.bytes, f.at)) {
+                    return ev_fail(err, "emit_validate: Field fixup rel32 mismatch");
+                }
+            },
+            Jmp => {
+                if ev_dec_jmp(c.bytes, f.at, n, target) < 0 {
+                    return ev_fail(err, "emit_validate: Jmp fixup byte/target mismatch");
+                }
+            },
+            Jcc => {
+                if ev_dec_jcc(c.bytes, f.at, n, cc(f.cond), target) < 0 {
+                    return ev_fail(err, "emit_validate: Jcc fixup byte/target mismatch");
+                }
+            },
+            Align => {
+                if f.at < 0 || f.end < 0 || f.at + f.end > n || (f.addend > 0 && (f.at + f.end) % f.addend != 0) {
+                    return ev_fail(err, "emit_validate: Align fixup misaligned");
+                }
+            },
+        }
+    }
+    for r in c.relocs {
+        if r.at < 0 || r.at + 4 > n || r.sym < 0 {
+            return ev_fail(err, "emit_validate: relocation oob or negative sym");
+        }
+        if r.kind == be::RelocKind.Plt32 {
+            if r.at < 1 || (c.bytes[r.at - 1] != 0xe8 && c.bytes[r.at - 1] != 0xe9) || r.addend != -4 {
+                return ev_fail(err, "emit_validate: Plt32 reloc bad opcode/addend");
+            }
+        }
+    }
+    for tr in traps {
+        if tr.label < 0 || tr.label >= c.labels.len {
+            return ev_fail(err, "emit_validate: trap site label oob");
+        }
+        let at = c.labels[tr.label];
+        if at < 0 || at + 2 > n || c.bytes[at] != 0x0f || c.bytes[at + 1] != 0x0b {
+            return ev_fail(err, "emit_validate: trap site does not point to ud2");
+        }
+    }
+    return true;
+} by {
+    runtime_check();
+}
+
+// Independently validates emitted machine code for a plain `-O0` function.
+fn validate_plain_emit(
+    vc: const VCode&, rf: const ra::Func&, o: const ra::Out&, s: const Syms&,
+    c: const Code&, entry: i64, traps: const TrapSite[:], err: u8[>..]&
+) -> bool {
+    if !vc.plain || !c.annot {
+        return ev_fail(err, "emit_validate: requires vc.plain && c.annot");
+    }
+    if entry < 0 || entry >= c.labels.len || c.labels[entry] < 0 || c.labels[entry] > c.bytes.len {
+        return ev_fail(err, "emit_validate: invalid entry label");
+    }
+    // 1. Independently reconstruct and check frame geometry + SysV 16-byte alignment.
+    var saved: i64[>..] = [];
+    for p in o.callee_saved {
+        if p < 0 || p >= 16 {
+            return ev_fail(err, "emit_validate: callee_saved reg out of range");
+        }
+        saved.push(p);
+    }
+    var cur = if saved.len > 0 {
+        8 * saved.len - 8
+    } else {
+        0
+    };
+    var slot_off: i64[>..] = [];
+    for k in 0..vc.slots.len / 2 {
+        let sz = vc.slots[2 * k];
+        let al = vc.slots[2 * k + 1];
+        if sz < 0 || al <= 0 || al > 16 {
+            return ev_fail(err, "emit_validate: invalid stack slot size/align");
+        }
+        cur = (cur + sz + al - 1) / al * al;
+        slot_off.push(-cur);
+    }
+    let slot_sz = if vc.vec {
+        16
+    } else {
+        8
+    };
+    cur = (cur + slot_sz - 1) / slot_sz * slot_sz;
+    let spill_base = cur;
+    cur = cur + slot_sz * o.slots + vc.ret_area;
+    let ret_off = -cur;
+    let base = ((cur + vc.out_args) + 15) & ~15;
+    let sub = base + 8 - 8 * saved.len;
+    if !ev_frame_align_ok(base, saved.len, sub)
+        || !ev_slots_fit_frame(saved.len, spill_base, slot_sz, o.slots, vc.ret_area, vc.out_args, base) {
+        return ev_fail(err, "emit_validate: frame alignment or non-overlap violated");
+    }
+    // 2. Verify literal pool bytes verbatim before entry.
+    let entry_at = c.labels[entry];
+    let pool_bytes = vc.pool.len * 8;
+    if entry_at != pool_bytes || pool_bytes > c.bytes.len {
+        return ev_fail(err, "emit_validate: entry offset != literal pool size");
+    }
+    for k in 0..vc.pool.len {
+        if ev_le64(c.bytes, 8 * k) != vc.pool[k] {
+            return ev_fail(err, f"emit_validate: literal pool word {k} byte mismatch");
+        }
+    }
+    // 3. Verify all fixups, relocations, and trap sites directly against c.bytes.
+    if !ev_check_fixups_relocs_traps(c, traps, err) {
+        return false;
+    }
+    // 4. Parse note stream, verify monotonicity, record block/edge/trap offsets.
+    let nnotes = c.notes.len / 3;
+    var npos: i64[>..] = [];
+    var nkind: i64[>..] = [];
+    var narg: i64[>..] = [];
+    var blk_at: i64[>..] = [];
+    blk_at.resize(rf.blocks.len, -1);
+    var edge_at: i64[>..] = [];
+    edge_at.resize(rf.edges.len, -1);
+    var trap_at: i64[>..] = [];
+    trap_at.resize(256, -1);
+    var inst_seen: bool[>..] = [];
+    inst_seen.resize(vc.insts.len, false);
+    var prev_pos = 0;
+    for k in 0..nnotes {
+        let lbl = c.notes[3 * k];
+        let kind = c.notes[3 * k + 1];
+        let a = c.notes[3 * k + 2];
+        if lbl < 0 || lbl >= c.labels.len || c.labels[lbl] < 0 || c.labels[lbl] > c.bytes.len {
+            return ev_fail(err, "emit_validate: note label unbound/oob");
+        }
+        let p = c.labels[lbl];
+        if p < prev_pos {
+            return ev_fail(err, "emit_validate: non-monotonic note offsets");
+        }
+        prev_pos = p;
+        npos.push(p);
+        nkind.push(kind);
+        narg.push(a);
+        if kind == NOTE_PROLOGUE {
+            return ev_fail(err, "emit_validate: unexpected mid-body frameless prologue in plain mode");
+        }
+        if kind == NOTE_EDGE && a >= 0 && a < edge_at.len {
+            edge_at[a] = p;
+        }
+        if kind == NOTE_TRAP_STUB && a >= 0 && a < trap_at.len {
+            trap_at[a] = p;
+        }
+    }
+    // Find each block's entry byte offset (first note in block b: either its first edit or first inst).
+    var first_body_at = c.bytes.len;
+    for k in 0..nnotes {
+        if nkind[k] == NOTE_INST || nkind[k] == NOTE_EDIT {
+            first_body_at = npos[k];
+            break;
+        }
+    }
+    // 5. Independently verify prologue pushes + `sub rsp, sub` at entry_at..first_body_at.
+    var pcur = entry_at;
+    for r in saved {
+        pcur = ev_dec_push(c.bytes, pcur, first_body_at, r);
+        if pcur < 0 {
+            return ev_fail(err, "emit_validate: prologue push mismatch");
+        }
+    }
+    pcur = ev_dec_rsp_imm(c.bytes, pcur, first_body_at, false, sub);
+    if pcur < 0 {
+        return ev_fail(err, "emit_validate: prologue sub rsp mismatch");
+    }
+    // Map each block b to its starting byte offset from notes (first edit or inst of block b).
+    for k in 0..nnotes {
+        var b = -1;
+        if nkind[k] == NOTE_INST {
+            b = rf.insns[narg[k]].blk;
+        } else if nkind[k] == NOTE_EDIT {
+            b = rf.insns[o.edits[narg[k]].point / 2].blk;
+        }
+        if b >= 0 && blk_at[b] < 0 {
+            blk_at[b] = npos[k];
+        }
+    }
+    for b in 0..rf.blocks.len {
+        if blk_at[b] < 0 {
+            return ev_fail(err, f"emit_validate: block {b} missing from emitted code");
+        }
+    }
+    // 6. Walk every note in lockstep: verify every edit, inst, edge block, stack stub, trap stub.
+    var next_inst = 0;
+    var next_edit = 0;
+    var cur_edge = -1;
+    for k in 0..nnotes {
+        let p = npos[k];
+        let end = if k + 1 < nnotes {
+            npos[k + 1]
+        } else {
+            c.bytes.len
+        };
+        let kind = nkind[k];
+        let a = narg[k];
+        if kind == NOTE_POOL {
+            if p != 0 || end < entry_at {
+                return ev_fail(err, "emit_validate: pool note range mismatch");
+            }
+        } else if kind == NOTE_EDIT {
+            if a != next_edit || a < 0 || a >= o.edits.len {
+                return ev_fail(err, "emit_validate: intra-block edit out of order");
+            }
+            next_edit++;
+            if ev_dec_edit(c.bytes, p, end, o.edits[a], base, spill_base, slot_sz) != end {
+                return ev_fail(err, f"emit_validate: edit {a} byte mismatch");
+            }
+        } else if kind == NOTE_INST {
+            if a != next_inst || a < 0 || a >= vc.insts.len {
+                return ev_fail(err, "emit_validate: MInst emitted out of order");
+            }
+            next_inst++;
+            inst_seen[a] = true;
+            if !ev_check_inst(vc, rf, o, s, c, traps, a, p, end, rf.insns[a].blk, base, ret_off, slot_off, saved, sub, blk_at, edge_at, trap_at, err) {
+                return false;
+            }
+        } else if kind == NOTE_EDGE {
+            cur_edge = a;
+            if p != end {
+                return ev_fail(err, f"emit_validate: edge {a} unexpected bytes before edge edits");
+            }
+        } else if kind == NOTE_EDGE_EDIT {
+            if cur_edge < 0 || a < 0 || a >= o.edge_edits.len || o.edge_edits[a].edge != cur_edge {
+                return ev_fail(err, f"emit_validate: edge edit {a} edge mismatch");
+            }
+            let ed_end = ev_dec_edit(c.bytes, p, end, o.edge_edits[a], base, spill_base, slot_sz);
+            if ed_end < 0 {
+                return ev_fail(err, f"emit_validate: edge edit {a} byte mismatch");
+            }
+            let is_last_edge_edit = k + 1 >= nnotes || nkind[k + 1] != NOTE_EDGE_EDIT;
+            if is_last_edge_edit {
+                let to_at = blk_at[rf.edges[cur_edge].to];
+                if ev_dec_jmp(c.bytes, ed_end, end, to_at) != end {
+                    return ev_fail(err, f"emit_validate: edge {cur_edge} tail jmp mismatch");
+                }
+            } else if ed_end != end {
+                return ev_fail(err, f"emit_validate: edge edit {a} trailing bytes");
+            }
+        } else if kind == NOTE_STACK_STUB {
+            let ok = p + 7 == end && c.bytes[p] == 0xe8
+                && ev_has_reloc(c, p + 1, be::RelocKind.Plt32, s.stk_fail, -4)
+                && c.bytes[p + 5] == 0x0f && c.bytes[p + 6] == 0x0b;
+            if !ok {
+                return ev_fail(err, "emit_validate: stack stub byte/reloc mismatch");
+            }
+        } else if kind == NOTE_TRAP_STUB {
+            let ok = p + 2 == end && c.bytes[p] == 0x0f && c.bytes[p + 1] == 0x0b
+                && ev_has_trap_site(c, traps, p, a);
+            if !ok {
+                return ev_fail(err, f"emit_validate: trap stub {a} ud2/site mismatch");
+            }
+        }
+    }
+    if next_inst != vc.insts.len || next_edit != o.edits.len {
+        return ev_fail(err, "emit_validate: missing emitted instructions or edits");
+    }
+    return true;
+} by {
+    runtime_check();
+}

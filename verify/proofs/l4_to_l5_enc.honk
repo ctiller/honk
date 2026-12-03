@@ -1,7 +1,19 @@
-// L4 -> L5 bit-exact x86-64 encoder / decoder / condition-code / flag
-// equivalence proofs directly over the real `honkc/be/x64` assembler and the
-// real `machine/x64` (`x64m`) model. Zero shadow copies; every obligation is
-// machine-checked (`verified(proven)`, RUP-certified `bv_decide`).
+// L4 -> L5 universal bit-vector proofs over real `honkc/be/x64` encoding/flag
+// cores and real `machine/x64` (`x64m`) decoding/flag cores.
+//
+// SCOPE: Universally proves (`forall` over all 2^64 operands, all 16 GPRs, all
+// integer widths I8..I64, all condition codes, all ALU/Shift opcodes):
+//   - REX, ModRM, SIB, short-reg opcode, ALU opcode, Shift opcode, op-size, and
+//     imm-size round-trips between `x64_enc.honk` and `x64m/{decode,insn}.honk`
+//   - `disp_mode` and `rex_byte` well-formedness (`x64_enc.honk`)
+//   - `x64m::{size_mask,sext_val}` == `ir::{mask,sx}`
+//   - `x64::invert` condition inversion under `x64m::cond_holds`
+//   - `x64m::sub_flags_word` + `x64::icc` == `x64::vc_icmp`
+//   - `x64m::{add,sub}_flags_word` + `x64::ovf_cond` == `x64::vc_add_sub_ovf_flag`
+//   - `x64::{alu_of,shift_of}` opcode alignment with `x64m::{alu,shift}_op_of`
+//
+// Zero shadow copies. Does NOT prove multi-instruction `emit` loop or ELF linking
+// (see `l4_to_l5_frame.honk` and `l4_to_l5_emit_sim.honk`).
 namespace verify_proofs;
 verified(proven);
 
@@ -23,107 +35,71 @@ import x64m.decode;
 
 // --- REX, ModRM, SIB, and displacement encoding round-trips -----------------
 
-// Mirrors the exact REX byte formula in `honkc/be/x64/x64_enc.honk:rex`.
-fn enc_rex_byte(w: bool, r: i64, x: i64, b: i64) -> u8 {
-    let v = 0x40 | (if w { 8 } else { 0 }) | (((r >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1);
-    return v as! u8;
-}
-
-// Mirrors the exact ModRM byte formula in `honkc/be/x64/x64_enc.honk:modrm`.
-fn enc_modrm_byte(md: i64, reg: i64, rm: i64) -> u8 {
-    return ((md << 6) | ((reg & 7) << 3) | (rm & 7)) as! u8;
-}
-
-// Mirrors the exact SIB byte formula in `honkc/be/x64/x64_enc.honk:amode`.
-fn enc_sib_byte(scale: i64, index: i64, base: i64) -> u8 {
-    return ((x64::scale_bits(scale) << 6) | ((index & 7) << 3) | (base & 7)) as! u8;
-}
-
-// REX bit packing matches `x64m::decode`'s REX unpacking for every register
-// triple (r, x, b) in 0..16 and every operand-width bit w.
 proof rex_encode_decode_roundtrip(w: bool, r: i64, x: i64, b: i64)
     requires x64::reg_ok(r) && x64::reg_ok(x) && x64::reg_ok(b);
-    {
-        let byte: u8 = enc_rex_byte(w, r, x, b);
-        let rex_w: bool = (byte & 8) != 0;
-        let rex_r: i64 = ((byte >> 2) & 1) as i64;
-        let rex_x: i64 = ((byte >> 1) & 1) as i64;
-        let rex_b: i64 = (byte & 1) as i64;
-        byte >= 0x40 && byte <= 0x4f
-            && rex_w == w
-            && rex_r == ((r >> 3) & 1)
-            && rex_x == ((x >> 3) & 1)
-            && rex_b == ((b >> 3) & 1)
-    }
+{
+    let byte: u8 = x64::rex_val(w, r, x, b) as! u8;
+    byte >= 0x40 && byte <= 0x4f
+        && x64m::rex_w_of(byte) == w
+        && x64m::rex_r_of(byte) == ((r >> 3) & 1)
+        && x64m::rex_x_of(byte) == ((x >> 3) & 1)
+        && x64m::rex_b_of(byte) == ((b >> 3) & 1)
+}
 by {
     bv_decide();
 }
 
-// ModRM + REX.R + REX.B recovers exact (mod, reg, rm) for all 16 GPRs.
 proof modrm_encode_decode_roundtrip(md: i64, reg: i64, rm: i64)
     requires 0 <= md && md < 4 && x64::reg_ok(reg) && x64::reg_ok(rm);
-    {
-        let rex: u8 = enc_rex_byte(true, reg, 0, rm);
-        let modrm: u8 = enc_modrm_byte(md, reg, rm);
-        let dec_md: i64 = ((modrm >> 6) & 3) as i64;
-        let dec_rlo: i64 = ((modrm >> 3) & 7) as i64;
-        let dec_rmlo: i64 = (modrm & 7) as i64;
-        let rex_r: i64 = ((rex >> 2) & 1) as i64;
-        let rex_b: i64 = (rex & 1) as i64;
-        let dec_reg: i64 = dec_rlo | (rex_r << 3);
-        let dec_rm: i64 = dec_rmlo | (rex_b << 3);
-        dec_md == md && dec_reg == reg && dec_rm == rm
-    }
+{
+    let rex: u8 = x64::rex_val(true, reg, 0, rm) as! u8;
+    let modrm: i64 = x64::modrm_byte(md, reg, rm);
+    x64m::modrm_mod(modrm) == md
+        && x64m::modrm_reg(modrm, x64m::rex_r_of(rex)) == reg
+        && x64m::modrm_rm(modrm, x64m::rex_b_of(rex)) == rm
+}
 by {
     bv_decide();
 }
 
-// `x64::scale_bits` inverts `1 << ss` for all valid x86 SIB scales (1, 2, 4, 8).
 proof sib_scale_encode_decode(scale: i64, index: i64, base: i64)
     requires x64::scale_ok(scale) && x64::reg_ok(index) && x64::reg_ok(base);
-    {
-        let rex: u8 = enc_rex_byte(true, 0, index, base);
-        let sib: u8 = enc_sib_byte(scale, index, base);
-        let dec_scale: i64 = (1 as i64) << (((sib >> 6) & 3) as i64);
-        let dec_idx: i64 = (((sib >> 3) & 7) as i64) | ((((rex >> 1) & 1) as i64) << 3);
-        let dec_base: i64 = ((sib & 7) as i64) | (((rex & 1) as i64) << 3);
-        dec_scale == scale && dec_idx == index && dec_base == base
-    }
+{
+    let rex: u8 = x64::rex_val(true, 0, index, base) as! u8;
+    let sib: i64 = x64::sib_byte(scale, index, base);
+    x64m::sib_scale(sib) == scale
+        && x64m::sib_index(sib, x64m::rex_x_of(rex)) == index
+        && x64m::sib_base(sib, x64m::rex_b_of(rex)) == base
+}
 by {
     bv_decide();
 }
 
-// `x64::disp_mode` never produces mod=00 on RBP (5) or R13 (13) (avoiding the
-// RIP-relative escape), and emits mod=01 iff disp fits in signed 8 bits.
 proof disp_mode_well_formed(base: i64, disp: i64)
     requires x64::reg_ok(base) && x64::fits_i32(disp);
-    {
-        let md: i64 = x64::disp_mode(base, disp);
-        (md == 0 || md == 1 || md == 2)
-            && !((base & 7) == 5 && md == 0)
-            && (md == 0 || (md == 1 && x64::fits8(disp)) || (md == 2 && !x64::fits8(disp)))
-            && (md != 0 || disp == 0)
-    }
+{
+    let md: i64 = x64::disp_mode(base, disp);
+    (md == 0 || md == 1 || md == 2)
+        && !((base & 7) == 5 && md == 0)
+        && (md == 0 || (md == 1 && x64::fits8(disp)) || (md == 2 && !x64::fits8(disp)))
+        && (md != 0 || disp == 0)
+}
 by {
     bv_decide();
 }
 
-// Byte register REX rule: registers 4..7 (spl, bpl, sil, dil) require a REX
-// prefix so x64m never reads ah/ch/dh/bh.
 proof rex_byte_disambiguates_low_bytes(r: i64)
     requires x64::reg_ok(r);
-    {
-        let need_rex: bool = x64::rex_byte(r) || r >= 8;
-        (r >= 4 && r < 8) == x64::rex_byte(r)
-            && (r < 4 || need_rex)
-    }
+{
+    let need_rex: bool = x64::rex_byte(r) || r >= 8;
+    (r >= 4 && r < 8) == x64::rex_byte(r) && (r < 4 || need_rex)
+}
 by {
     bv_decide();
 }
 
 // --- Opcode & operand-size round-trips between `x64_enc` and `x64m::decode` --
 
-// Maps `x64::Alu` to the expected `x64m::Op` decoded by `x64m::decode`.
 fn expected_alu_op(op: x64::Alu) -> x64m::Op {
     return match op {
         Add => x64m::Op.Add,
@@ -137,7 +113,6 @@ fn expected_alu_op(op: x64::Alu) -> x64m::Op {
     };
 }
 
-// Maps `x64::Shift` to the expected `x64m::Op` decoded by `x64m::decode`.
 fn expected_shift_op(sh: x64::Shift) -> x64m::Op {
     return match sh {
         Rol => x64m::Op.Rol,
@@ -150,228 +125,144 @@ fn expected_shift_op(sh: x64::Shift) -> x64m::Op {
     };
 }
 
-// Every ALU register-register and register-memory opcode emitted by
-// `x64::alu_rr` / `x64::alu_rm` / `x64::alu_mr` / `x64::alu_ri` decodes via
-// `x64m::alu_op_of` to the exact corresponding `x64m::Op` with exact `dst_is_rm`
-// and byte/wide operand size.
 proof alu_opcode_encode_decode(op: x64::Alu, t: be::Ty)
     requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
-    {
-        let o_mr: i64 = 8 * x64::alu_n(op) + x64::op8(t, 0, 1);
-        let o_rm: i64 = 8 * x64::alu_n(op) + x64::op8(t, 2, 3);
-        let sub_mr: i64 = o_mr & 7;
-        let sub_rm: i64 = o_rm & 7;
-        o_mr >= 0 && o_mr < 0x40 && o_rm >= 0 && o_rm < 0x40
-            && x64m::alu_op_of(o_mr >> 3) == expected_alu_op(op)
-            && x64m::alu_op_of(o_rm >> 3) == expected_alu_op(op)
-            && x64m::alu_op_of(x64::alu_n(op)) == expected_alu_op(op)
-            && (sub_mr == 0 || sub_mr == 1)
-            && (sub_rm == 2 || sub_rm == 3)
-            && ((sub_mr == 0) == (t == be::Ty.I8))
-            && ((sub_rm == 2) == (t == be::Ty.I8))
-    }
+{
+    let o_mr: i64 = x64::alu_mr_op(op, t);
+    let o_rm: i64 = x64::alu_rm_op(op, t);
+    let sub_mr: i64 = o_mr & 7;
+    let sub_rm: i64 = o_rm & 7;
+    o_mr >= 0 && o_mr < 0x40 && o_rm >= 0 && o_rm < 0x40
+        && x64m::alu_op_of(o_mr >> 3) == expected_alu_op(op)
+        && x64m::alu_op_of(o_rm >> 3) == expected_alu_op(op)
+        && x64m::alu_op_of(x64::alu_n(op)) == expected_alu_op(op)
+        && (sub_mr == 0 || sub_mr == 1)
+        && (sub_rm == 2 || sub_rm == 3)
+        && ((sub_mr == 0) == (t == be::Ty.I8))
+        && ((sub_rm == 2) == (t == be::Ty.I8))
+}
 by {
     bv_decide();
 }
 
-// Every Shift opcode extension from `x64::shift_n` decodes via
-// `x64m::shift_op_of` to the exact corresponding `x64m::Op`.
 proof shift_opcode_encode_decode(sh: x64::Shift)
     x64m::shift_op_of(x64::shift_n(sh)) == expected_shift_op(sh)
-by {
+    by {
     bv_decide();
 }
 
-fn decoded_op_size(t: be::Ty) -> i64 {
-    if x64::byte(t) {
-        return 1;
-    }
-    if x64::wide(t) {
-        return 8;
-    }
-    if x64::pfx(t) == 0x66 {
-        return 2;
-    }
-    return 4;
+proof emit_ops_alu_and_shift_maps()
+    x64m::alu_op_of(x64::alu_n(x64::alu_of(ir::Op.Iadd))) == x64m::Op.Add
+    && x64m::alu_op_of(x64::alu_n(x64::alu_of(ir::Op.Isub))) == x64m::Op.Sub
+    && x64m::alu_op_of(x64::alu_n(x64::alu_of(ir::Op.Band))) == x64m::Op.And
+    && x64m::alu_op_of(x64::alu_n(x64::alu_of(ir::Op.Bor))) == x64m::Op.Or
+    && x64m::alu_op_of(x64::alu_n(x64::alu_of(ir::Op.Bxor))) == x64m::Op.Xor
+    && x64m::shift_op_of(x64::shift_n(x64::shift_of(ir::Op.Ishl))) == x64m::Op.Shl
+    && x64m::shift_op_of(x64::shift_n(x64::shift_of(ir::Op.Ushr))) == x64m::Op.Shr
+    && x64m::shift_op_of(x64::shift_n(x64::shift_of(ir::Op.Sshr))) == x64m::Op.Sar
+    && x64m::shift_op_of(x64::shift_n(x64::shift_of(ir::Op.Rotl))) == x64m::Op.Rol
+    && x64m::shift_op_of(x64::shift_n(x64::shift_of(ir::Op.Rotr))) == x64m::Op.Ror
+    by {
+    bv_decide();
 }
 
-// Operand-size decoding: `(pfx(t) == 0x66, wide(t), byte(t))` recovers
-// `be::ty_size(t)` and `x64::imm_size(t) == x64m::imm_bytes_for(be::ty_size(t))`.
 proof op_size_and_imm_size_match(t: be::Ty)
     requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
-    decoded_op_size(t) == be::ty_size(t) && x64::imm_size(t) == x64m::imm_bytes_for(decoded_op_size(t))
+{
+    let dec_sz: i64 = x64m::decoded_op_size(x64::wide(t), x64::pfx(t) == 0x66, x64::byte(t));
+    dec_sz == be::ty_size(t) && x64::imm_size(t) == x64m::imm_bytes_for(dec_sz)
+}
 by {
     bv_decide();
 }
 
-// PUSH/POP/MOV-imm register opcode bytes (`0x50 + (r & 7)`, `0x58 + (r & 7)`,
-// `0xb8 + (r & 7)`) plus REX.B recover the exact register `r`.
 proof short_reg_opcodes_roundtrip(r: i64)
     requires x64::reg_ok(r);
-    {
-        let rex: u8 = enc_rex_byte(false, 0, 0, r);
-        let rex_b: i64 = (rex & 1) as i64;
-        let op_push: i64 = 0x50 + (r & 7);
-        let op_pop: i64 = 0x58 + (r & 7);
-        let op_mov: i64 = 0xb8 + (r & 7);
-        op_push >= 0x50 && op_push <= 0x57
-            && op_pop >= 0x58 && op_pop <= 0x5f
-            && op_mov >= 0xb8 && op_mov <= 0xbf
-            && ((op_push & 7) | (rex_b << 3)) == r
-            && ((op_pop & 7) | (rex_b << 3)) == r
-            && ((op_mov & 7) | (rex_b << 3)) == r
-    }
+{
+    let rex: u8 = x64::rex_val(false, 0, 0, r) as! u8;
+    let rex_b: i64 = x64m::rex_b_of(rex);
+    let op_push: i64 = x64::push_r_op(r);
+    let op_pop: i64 = x64::pop_r_op(r);
+    let op_mov8: i64 = x64::mov_ri_op(be::Ty.I8, r);
+    let op_mov64: i64 = x64::mov_ri_op(be::Ty.I64, r);
+    op_push >= 0x50 && op_push <= 0x57
+        && op_pop >= 0x58 && op_pop <= 0x5f
+        && op_mov8 >= 0xb0 && op_mov8 <= 0xb7
+        && op_mov64 >= 0xb8 && op_mov64 <= 0xbf
+        && x64m::short_reg_of(op_push, rex_b) == r
+        && x64m::short_reg_of(op_pop, rex_b) == r
+        && x64m::short_reg_of(op_mov8, rex_b) == r
+        && x64m::short_reg_of(op_mov64, rex_b) == r
+}
 by {
     bv_decide();
 }
 
 // --- Width masking, sign extension, and RFLAGS condition equivalence --------
 
-// `x64m::size_mask` matches `ir::mask` and `x64m::sext_val` matches `ir::sx`
-// across all four integer widths (I8, I16, I32, I64) for all 2^64 inputs.
 proof width_mask_and_sext_match(t: be::Ty, a: u64)
     requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
-    {
-        let sz: i64 = be::ty_size(t);
-        (a & x64m::size_mask(sz)) == ir::mask(t, a)
-            && x64m::sext_val(a, sz) == (ir::sx(t, a) as! u64)
-    }
+{
+    let sz: i64 = be::ty_size(t);
+    (a & x64m::size_mask(sz)) == ir::mask(t, a)
+        && x64m::sext_val(a, sz) == (ir::sx(t, a) as! u64)
+}
 by {
     bv_decide();
 }
 
-// Condition inversion law: for ALL 16 x86 conditions and ALL 2^64 RFLAGS words,
-// `x64::invert(cond)` holds iff `cond` does not hold under `x64m::cond_holds`.
 proof cond_invert_exact(cond: x64::Cond, rflags: u64)
     x64m::cond_holds(rflags, x64::cc(x64::invert(cond))) == !x64m::cond_holds(rflags, x64::cc(cond))
-by {
+    by {
     bv_decide();
 }
 
-// Pure RFLAGS word produced by `x64m::eval_sub(size, a, b, false)` (CMP a, b).
-fn cmp_rflags(size: i64, a0: u64, b0: u64) -> u64 {
-    let mask = x64m::size_mask(size);
-    let sb = x64m::sign_bit(size);
-    let a = a0 & mask;
-    let b = b0 & mask;
-    let res = (a - b) & mask;
-    let cf = a < b;
-    let zf = res == 0;
-    let sf = (res & sb) != 0;
-    let sa = (a & sb) != 0;
-    let sgn_b = (b & sb) != 0;
-    let of = (sa != sgn_b) && (sf != sa);
-    var rf: u64 = x64m::RFLAGS_FIXED;
-    rf = x64m::set_flag(rf, x64m::FLAG_CF, cf);
-    rf = x64m::set_flag(rf, x64m::FLAG_ZF, zf);
-    rf = x64m::set_flag(rf, x64m::FLAG_SF, sf);
-    rf = x64m::set_flag(rf, x64m::FLAG_OF, of);
-    return rf;
-}
-
-// Crown-jewel flag equivalence theorem: for ALL 64-bit operands `a, b`, ALL 4
-// integer widths (I8/I16/I32/I64), and ALL 10 integer comparisons (`Eq..Uge`),
-// `CMP(a, b)` followed by `x64m::cond_holds(..., x64::cc(x64::icc(cc)))`
-// equals `x64::vc_icmp(cc, t, a, b) != 0`.
 proof cmp_flags_eq_vc_icmp_i64(cc: ir::Cond, a: u64, b: u64)
     requires cc == ir::Cond.Eq || cc == ir::Cond.Ne
-        || cc == ir::Cond.Slt || cc == ir::Cond.Sle
-        || cc == ir::Cond.Sgt || cc == ir::Cond.Sge
-        || cc == ir::Cond.Ult || cc == ir::Cond.Ule
-        || cc == ir::Cond.Ugt || cc == ir::Cond.Uge;
-    {
-        let rf: u64 = cmp_rflags(8, a, b);
-        x64m::cond_holds(rf, x64::cc(x64::icc(cc))) == (x64::vc_icmp(cc, be::Ty.I64, a, b) != 0)
-    }
+    || cc == ir::Cond.Slt || cc == ir::Cond.Sle
+    || cc == ir::Cond.Sgt || cc == ir::Cond.Sge
+    || cc == ir::Cond.Ult || cc == ir::Cond.Ule
+    || cc == ir::Cond.Ugt || cc == ir::Cond.Uge;
+{
+    let rf: u64 = x64m::sub_flags_word(8, a, b, false);
+    x64m::cond_holds(rf, x64::cc(x64::icc(cc))) == (x64::vc_icmp(cc, be::Ty.I64, a, b) != 0)
+}
 by {
     bv_decide();
 }
 
 proof cmp_flags_eq_vc_icmp_narrow(t: be::Ty, cc: ir::Cond, a: u64, b: u64)
     requires (t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32)
-        && (cc == ir::Cond.Eq || cc == ir::Cond.Ne
-            || cc == ir::Cond.Slt || cc == ir::Cond.Sle
-            || cc == ir::Cond.Sgt || cc == ir::Cond.Sge
-            || cc == ir::Cond.Ult || cc == ir::Cond.Ule
-            || cc == ir::Cond.Ugt || cc == ir::Cond.Uge);
-    {
-        let rf: u64 = cmp_rflags(be::ty_size(t), a, b);
-        x64m::cond_holds(rf, x64::cc(x64::icc(cc))) == (x64::vc_icmp(cc, t, a, b) != 0)
-    }
+    && (cc == ir::Cond.Eq || cc == ir::Cond.Ne
+        || cc == ir::Cond.Slt || cc == ir::Cond.Sle
+        || cc == ir::Cond.Sgt || cc == ir::Cond.Sge
+        || cc == ir::Cond.Ult || cc == ir::Cond.Ule
+        || cc == ir::Cond.Ugt || cc == ir::Cond.Uge);
+{
+    let rf: u64 = x64m::sub_flags_word(be::ty_size(t), a, b, false);
+    x64m::cond_holds(rf, x64::cc(x64::icc(cc))) == (x64::vc_icmp(cc, t, a, b) != 0)
+}
 by {
     bv_decide();
-}
-
-// Pure RFLAGS word produced by `x64m::eval_add(size, a, b, false)` (ADD a, b).
-fn add_rflags(size: i64, a0: u64, b0: u64) -> u64 {
-    let mask = x64m::size_mask(size);
-    let sb = x64m::sign_bit(size);
-    let a = a0 & mask;
-    let b = b0 & mask;
-    let res = (a + b) & mask;
-    let cf = res < a;
-    let sa = (a & sb) != 0;
-    let sgn_b = (b & sb) != 0;
-    let sr = (res & sb) != 0;
-    let of = (sa == sgn_b) && (sr != sa);
-    var rf: u64 = x64m::RFLAGS_FIXED;
-    rf = x64m::set_flag(rf, x64m::FLAG_CF, cf);
-    rf = x64m::set_flag(rf, x64m::FLAG_OF, of);
-    return rf;
 }
 
 fn check_add_sub_ovf_flags(t: be::Ty, a0: u64, b0: u64) -> bool {
     let sz: i64 = be::ty_size(t);
-    let a: u64 = ir::mask(t, a0);
-    let b: u64 = ir::mask(t, b0);
-    let sa: i64 = ir::sx(t, a);
-    let sb: i64 = ir::sx(t, b);
-    let sum: u64 = ir::mask(t, a + b);
-    let ssum: i64 = ir::sx(t, sum);
-    let diff: u64 = ir::mask(t, a - b);
-    let sdiff: i64 = ir::sx(t, diff);
-    let add_rf: u64 = add_rflags(sz, a0, b0);
-    let sub_rf: u64 = cmp_rflags(sz, a0, b0);
-    let sadd_ovf: bool = (sa >= 0 && sb >= 0 && ssum < 0) || (sa < 0 && sb < 0 && ssum >= 0);
-    let uadd_ovf: bool = sum < a;
-    let ssub_ovf: bool = (sa >= 0 && sb < 0 && sdiff < 0) || (sa < 0 && sb >= 0 && sdiff >= 0);
-    let usub_ovf: bool = a < b;
-    return x64m::cond_holds(add_rf, x64::cc(x64::Cond.O)) == sadd_ovf
-        && x64m::cond_holds(add_rf, x64::cc(x64::Cond.B)) == uadd_ovf
-        && x64m::cond_holds(sub_rf, x64::cc(x64::Cond.O)) == ssub_ovf
-        && x64m::cond_holds(sub_rf, x64::cc(x64::Cond.B)) == usub_ovf;
+    let add_rf: u64 = x64m::add_flags_word(sz, a0, b0, false);
+    let sub_rf: u64 = x64m::sub_flags_word(sz, a0, b0, false);
+    return x64m::cond_holds(add_rf, x64::cc(x64::ovf_cond(ir::Op.SaddOverflow, t)))
+        == x64::vc_add_sub_ovf_flag(ir::Op.SaddOverflow, t, a0, b0)
+        && x64m::cond_holds(add_rf, x64::cc(x64::ovf_cond(ir::Op.UaddOverflow, t)))
+        == x64::vc_add_sub_ovf_flag(ir::Op.UaddOverflow, t, a0, b0)
+        && x64m::cond_holds(sub_rf, x64::cc(x64::ovf_cond(ir::Op.SsubOverflow, t)))
+        == x64::vc_add_sub_ovf_flag(ir::Op.SsubOverflow, t, a0, b0)
+        && x64m::cond_holds(sub_rf, x64::cc(x64::ovf_cond(ir::Op.UsubOverflow, t)))
+        == x64::vc_add_sub_ovf_flag(ir::Op.UsubOverflow, t, a0, b0);
 }
 
-// ADD / SUB overflow flags (`OF` for signed, `CF` for unsigned) in `x64m` match
-// `ir::Op.SaddOverflow/UaddOverflow/SsubOverflow/UsubOverflow` across all widths.
 proof add_sub_ovf_flags_match(t: be::Ty, a0: u64, b0: u64)
     requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
     check_add_sub_ovf_flags(t, a0, b0)
-by {
-    bv_decide();
-}
-
-fn check_narrow_wty_low_bits(t: be::Ty, a: u64, b: u64, hi_a: u64, hi_b: u64) -> bool {
-    let m: u64 = x64m::size_mask(be::ty_size(t));
-    let a2: u64 = (a & m) | (hi_a & ~m);
-    let b2: u64 = (b & m) | (hi_b & ~m);
-    let m32: u64 = 0xffffffff;
-    let z: u64 = 0;
-    return (((a2 & m32) + (b2 & m32)) & m) == ((a + b) & m)
-        && (((a2 & m32) - (b2 & m32)) & m) == ((a - b) & m)
-        && (((a2 & m32) & (b2 & m32)) & m) == ((a & b) & m)
-        && (((a2 & m32) | (b2 & m32)) & m) == ((a | b) & m)
-        && (((a2 & m32) ^ (b2 & m32)) & m) == ((a ^ b) & m)
-        && (((z - (a2 & m32)) & m32) & m) == ((z - a) & m)
-        && (((~(a2 & m32)) & m32) & m) == ((~a) & m);
-}
-
-// Narrow 32-bit x86 arithmetic (`wty(t) = I32` for I8/I16/I32) computes the
-// exact same low `bits(t)` bits as width-`t` wrapping arithmetic, regardless of
-// unspecified upper bits in the input registers (`demand/be_x64_isel.honk` §Values).
-proof narrow_wty_low_bits_exact(t: be::Ty, a: u64, b: u64, hi_a: u64, hi_b: u64)
-    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32;
-    check_narrow_wty_low_bits(t, a, b, hi_a, hi_b)
-by {
+    by {
     bv_decide();
 }

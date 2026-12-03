@@ -1,0 +1,420 @@
+// Independent translation validator for minimal -O0 instruction selection
+// (`x64::lower_plain`, `vc.plain == true`).
+//
+// Given verified IR function `f` and its lowered `(vc, rf)`, checks without
+// re-running `isel_ops`:
+//   1. `vc.plain == true`, block bijection (`rf.blocks.len == fr.layout.n + 1`),
+//      injective IR-value-to-vreg map with matching register classes, and entry
+//      block SysV ABI `Args` / `LoadArg` / `Jump` wiring.
+//   2. Per-block parameter bijection and lockstep per-IR-instruction validation
+//      via `vc.origin`: exact `MOp`, `iop`, `ty`, `from`, `cc`, `signed`, `sat`,
+//      `imm`, literal-pool bits, operand vregs/kinds/fixed-regs, and CFG edges.
+//
+// Pure rule-table functions (`plain_*`) are called directly by both
+// `validate_plain_isel` and universal proofs in `verify/proofs/l2_to_l3_isel.honk`.
+namespace x64;
+
+import std;
+import be.types;
+import demand.be_ir;
+import demand.be_ra;
+import demand.be_x64;
+import demand.be_x64_isel;
+import be.ir.ir;
+import be.ra.ra;
+import .x64_regs;
+import .isel;
+import .isel_ops;
+import .isel_2;
+import .isel_vec;
+import .stkguard;
+import .isel_validate_ops;
+
+// --- Pure rule-table cores (shared with universal proofs) --------------------
+
+fn plain_expected_mop(op: ir::Op, arg0_ty: be::Ty, res_ty: be::Ty) -> MOp {
+    return match op {
+        Iconst => MOp.Iconst,
+        F32const,
+        F64const => MOp.Fconst,
+        Iadd,
+        Isub,
+        Band,
+        Bor,
+        Bxor,
+        Imul => MOp.Alu,
+        Ineg,
+        Bnot => MOp.Unary,
+        Iabs => MOp.Iabs,
+        Smin,
+        Smax,
+        Umin,
+        Umax => MOp.MinMax,
+        Clz,
+        Ctz,
+        Popcnt => MOp.Bits,
+        Ishl,
+        Ushr,
+        Sshr,
+        Rotl,
+        Rotr => MOp.Shift,
+        Sdiv,
+        Udiv,
+        Srem,
+        Urem => MOp.Div,
+        Umulhi,
+        Smulhi => if arg0_ty == be::Ty.I64 {
+            MOp.MulHi
+        } else {
+            MOp.MulHiNarrow
+        },
+        SaddOverflow,
+        UaddOverflow,
+        SsubOverflow,
+        UsubOverflow,
+        SmulOverflow => MOp.Ovf,
+        UmulOverflow => if arg0_ty == be::Ty.I64 {
+            MOp.UmulOvf64
+        } else {
+            MOp.Ovf
+        },
+        Icmp => MOp.Icmp,
+        Fcmp => MOp.Fcmp,
+        Select => MOp.Select,
+        Uextend,
+        Sextend => MOp.Ext,
+        Ireduce => MOp.Move,
+        Bitcast => if be::ty_is_float(arg0_ty) == be::ty_is_float(res_ty) {
+            MOp.Move
+        } else {
+            MOp.Bitcast
+        },
+        Fpromote,
+        Fdemote => MOp.CvtFF,
+        FcvtToSint,
+        FcvtToUint,
+        FcvtToSintSat,
+        FcvtToUintSat => MOp.CvtFI,
+        FcvtFromSint,
+        FcvtFromUint => MOp.CvtIF,
+        Fadd,
+        Fsub,
+        Fmul,
+        Fdiv => MOp.Falu,
+        Fmin,
+        Fmax => MOp.FMinMax,
+        Fneg,
+        Fabs => MOp.FSign,
+        Fcopysign => MOp.Fcopysign,
+        Sqrt,
+        Ceil,
+        Floor,
+        Trunc,
+        Nearest => MOp.FUnary,
+        Load => MOp.Load,
+        Store => MOp.Store,
+        StackAddr => MOp.StackAddr,
+        FuncAddr => MOp.FuncAddr,
+        DataAddr => MOp.DataAddr,
+        Jump => MOp.Jump,
+        Brif => MOp.Brif,
+        BrTable => MOp.JmpTable,
+        Return => MOp.Ret,
+        ReturnCall => MOp.TailCall,
+        Call => MOp.Call,
+        CallIndirect => MOp.CallInd,
+        Trap => MOp.Trap,
+        Trapz,
+        Trapnz => MOp.TrapIf,
+        _ => MOp.StackCheck,
+    };
+}
+
+fn plain_preserves_iop(op: ir::Op) -> bool {
+    return match op {
+        Iadd,
+        Isub,
+        Band,
+        Bor,
+        Bxor,
+        Imul,
+        Ineg,
+        Bnot,
+        Smin,
+        Smax,
+        Umin,
+        Umax,
+        Clz,
+        Ctz,
+        Popcnt,
+        Ishl,
+        Ushr,
+        Sshr,
+        Rotl,
+        Rotr,
+        Sdiv,
+        Udiv,
+        Srem,
+        Urem,
+        Umulhi,
+        Smulhi,
+        SaddOverflow,
+        UaddOverflow,
+        SsubOverflow,
+        UsubOverflow,
+        SmulOverflow,
+        UmulOverflow,
+        Fadd,
+        Fsub,
+        Fmul,
+        Fdiv,
+        Fmin,
+        Fmax,
+        Fneg,
+        Fabs,
+        Sqrt,
+        Ceil,
+        Floor,
+        Trunc,
+        Nearest,
+        Trapz,
+        Trapnz => true,
+        _ => false,
+    };
+}
+
+fn plain_ext_signed(op: ir::Op) -> bool {
+    return op == ir::Op.Sextend;
+}
+
+fn plain_cvt_signed(op: ir::Op) -> bool {
+    return op == ir::Op.FcvtToSint || op == ir::Op.FcvtToSintSat || op == ir::Op.FcvtFromSint;
+}
+
+fn plain_cvt_sat(op: ir::Op) -> bool {
+    return op == ir::Op.FcvtToSintSat || op == ir::Op.FcvtToUintSat;
+}
+
+fn plain_div_is_quot(op: ir::Op) -> bool {
+    return op == ir::Op.Sdiv || op == ir::Op.Udiv;
+}
+
+fn plain_shift_needs_mask(op: ir::Op, t: be::Ty) -> bool {
+    return (t == be::Ty.I8 || t == be::Ty.I16) && op != ir::Op.Rotl && op != ir::Op.Rotr;
+}
+
+fn plain_shift_mask_imm(t: be::Ty) -> i64 {
+    return if t == be::Ty.I8 {
+        7
+    } else if t == be::Ty.I16 {
+        15
+    } else if t == be::Ty.I32 {
+        31
+    } else {
+        63
+    };
+}
+
+fn plain_class_ok(t: be::Ty, cls: ra::Class) -> bool {
+    return cls == class_of(t);
+}
+
+// --- Structural validation helpers -------------------------------------------
+
+fn iv_fail(err: u8[>..]&, msg: const u8[:]) -> bool {
+    if err.len < 4096 {
+        err.append(msg);
+        err.push('\n');
+    }
+    return false;
+} by {
+    runtime_check();
+}
+
+fn iv_vreg(vc: const VCode&, v: i64) -> i64 / { ir::Ir } {
+    let k = v - ir::Ir::funcs()[vc.func].vbase;
+    if k < 0 || k >= vc.vreg.len {
+        return -1;
+    }
+    return vc.vreg[k];
+} by {
+    runtime_check();
+}
+
+fn iv_op(rf: const ra::Func&, vi: i64, k: i64) -> ra::Operand {
+    return rf.ops[rf.insns[vi].op_start + k];
+} by {
+    runtime_check();
+}
+
+fn iv_check_use(rf: const ra::Func&, vi: i64, k: i64, vreg: i64) -> bool {
+    if k >= rf.insns[vi].op_count {
+        return false;
+    }
+    let op = iv_op(rf, vi, k);
+    return op.kind == ra::Kind.Use && op.vreg == vreg;
+} by {
+    runtime_check();
+}
+
+fn iv_check_use_fixed(rf: const ra::Func&, vi: i64, k: i64, vreg: i64, preg: i64) -> bool {
+    if k >= rf.insns[vi].op_count {
+        return false;
+    }
+    let op = iv_op(rf, vi, k);
+    return op.kind == ra::Kind.Use && op.cons == ra::Cons.Fixed && op.vreg == vreg && op.preg == preg;
+} by {
+    runtime_check();
+}
+
+fn iv_check_def(rf: const ra::Func&, vi: i64, k: i64, vreg: i64) -> bool {
+    if k >= rf.insns[vi].op_count {
+        return false;
+    }
+    let op = iv_op(rf, vi, k);
+    return op.kind != ra::Kind.Use && op.vreg == vreg;
+} by {
+    runtime_check();
+}
+
+fn iv_check_def_fixed(rf: const ra::Func&, vi: i64, k: i64, vreg: i64, preg: i64) -> bool {
+    if k >= rf.insns[vi].op_count {
+        return false;
+    }
+    let op = iv_op(rf, vi, k);
+    return op.kind != ra::Kind.Use && op.cons == ra::Cons.Fixed && op.vreg == vreg && op.preg == preg;
+} by {
+    runtime_check();
+}
+
+fn iv_check_edge(f: i64, vc: const VCode&, rf: const ra::Func&, vb: i64, e_idx: i64, ir_call: i64) -> bool / { ir::Ir } {
+    if e_idx < 0 || e_idx >= rf.edges.len {
+        return false;
+    }
+    let re = rf.edges[e_idx];
+    let bc = ir::Ir::calls()[ir_call];
+    if re.from != vb || re.to != vblock(f, bc.dest) || re.arg_count != bc.args.n {
+        return false;
+    }
+    for k in 0..bc.args.n {
+        if rf.args[re.arg_start + k] != iv_vreg(vc, ir::at(bc.args, k)) {
+            return false;
+        }
+    }
+    return true;
+} by {
+    runtime_check();
+}
+
+// Validates that `(vc, rf)` is a faithful plain `-O0` lowering of verified IR
+// function `f`. Returns true and leaves `err` empty iff every check passes.
+fn validate_plain_isel(f: i64, vc: const VCode&, rf: const ra::Func&, err: u8[>..]&) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !vc.plain || vc.func != f || vc.insts.len != rf.insns.len || vc.origin.len != vc.insts.len {
+        return iv_fail(err, "isel_validate: VCode header/plain/origin mismatch");
+    }
+    if rf.blocks.len != fr.layout.n + 1 {
+        return iv_fail(err, "isel_validate: block count mismatch");
+    }
+    // Verify injective IR-value -> vreg map with matching register classes.
+    var vreg_owner: i64[>..] = [];
+    vreg_owner.resize(rf.classes.len, -1);
+    for k in 0..fr.nvals {
+        let vr = vc.vreg[k];
+        if vr >= 0 {
+            if vr >= rf.classes.len || !plain_class_ok(ir::ty_of(fr.vbase + k), rf.classes[vr]) {
+                return iv_fail(err, f"isel_validate: value v{k} class/vreg mismatch");
+            }
+            if vreg_owner[vr] >= 0 {
+                return iv_fail(err, f"isel_validate: non-injective vreg {vr} for v{vreg_owner[vr]} and v{k}");
+            }
+            vreg_owner[vr] = k;
+        }
+    }
+    // Entry block 0: Args + LoadArgs + Jump to block 1.
+    let s = ir::Ir::sigs()[fr.sig];
+    let b0 = rf.blocks[0];
+    if b0.param_count != 0 || b0.end <= b0.first || vc.insts[b0.first].op != MOp.Args {
+        return iv_fail(err, "isel_validate: entry block header invalid");
+    }
+    var locs: i64[>..] = [];
+    arg_locs(s.params, s.results.n > 2, locs);
+    var entry_vals: i64[>..] = [];
+    entry_vals.resize(s.params.n, -1);
+    var opk = 0;
+    if s.results.n > 2 {
+        if !iv_check_def_fixed(rf, b0.first, opk, vc.hidden, rg(RDI)) {
+            return iv_fail(err, "isel_validate: entry hidden arg mismatch");
+        }
+        opk++;
+    }
+    for k in 0..s.params.n {
+        if locs[k] >= 0 {
+            if opk >= rf.insns[b0.first].op_count {
+                return iv_fail(err, "isel_validate: missing entry reg arg");
+            }
+            let op = iv_op(rf, b0.first, opk);
+            if op.kind == ra::Kind.Use || op.cons != ra::Cons.Fixed || op.preg != locs[k] {
+                return iv_fail(err, f"isel_validate: bad entry reg arg {k}");
+            }
+            entry_vals[k] = op.vreg;
+            opk++;
+        }
+    }
+    var cur = b0.first + 1;
+    for k in 0..s.params.n {
+        if locs[k] < 0 {
+            if cur >= b0.end || vc.insts[cur].op != MOp.LoadArg || vc.insts[cur].imm != 8 * (-1 - locs[k]) || rf.insns[cur].op_count != 1 {
+                return iv_fail(err, f"isel_validate: bad entry LoadArg {k}");
+            }
+            entry_vals[k] = iv_op(rf, cur, 0).vreg;
+            cur++;
+        }
+    }
+    if cur + 1 != b0.end || vc.insts[cur].op != MOp.Jump {
+        return iv_fail(err, "isel_validate: entry block must end in Jump");
+    }
+    let e0 = vc.insts[cur].aux;
+    if e0 < 0 || e0 >= rf.edges.len || rf.edges[e0].from != 0 || rf.edges[e0].to != 1 || rf.edges[e0].arg_count != s.params.n {
+        return iv_fail(err, "isel_validate: entry edge mismatch");
+    }
+    for k in 0..s.params.n {
+        if rf.args[rf.edges[e0].arg_start + k] != entry_vals[k] {
+            return iv_fail(err, f"isel_validate: entry edge arg {k} mismatch");
+        }
+    }
+    // Check each laid-out IR block k -> VCode block k + 1.
+    for k in 0..fr.layout.n {
+        let b = each_block(f, k);
+        let vb = k + 1;
+        let ps = ir::Ir::blocks()[b].params;
+        let vblk = rf.blocks[vb];
+        if vblk.param_count != ps.n {
+            return iv_fail(err, f"isel_validate: block {vb} param count mismatch");
+        }
+        for p in 0..ps.n {
+            let want_v = iv_vreg(vc, ir::at(ps, p));
+            if want_v < 0 || rf.params[vblk.param_start + p] != want_v {
+                return iv_fail(err, f"isel_validate: block {vb} param {p} mismatch");
+            }
+        }
+        var vi = vblk.first;
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let lo = vi;
+            while vi < vblk.end && vc.origin[vi] == i {
+                vi++;
+            }
+            if !iv_check_inst(f, vc, rf, vb, i, lo, vi, err) {
+                return false;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+        if vi != vblk.end {
+            return iv_fail(err, f"isel_validate: block {vb} has unattributed trailing VCode insns");
+        }
+    }
+    return true;
+} by {
+    runtime_check();
+}

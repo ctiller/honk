@@ -1,0 +1,230 @@
+// Backend simulation helpers shared by `verify/proofs/` closed executable
+// checks (L2 `ir::run`, L3/L4 `x64::vc_run` + `ra::check`, L5 `x64m::run_machine`).
+namespace verify;
+
+import honkc from "../honkc";
+import honkc.be.types;
+import honkc.demand.be_ir;
+import honkc.demand.be_ra;
+import honkc.demand.be_obj;
+import honkc.demand.be_x64_isel;
+import honkc.be.ir.ir;
+import honkc.be.ir.parse;
+import honkc.be.ir.verify;
+import honkc.be.ir.interp;
+import honkc.be.ir.interp_ops;
+import honkc.be.ra.ra;
+import honkc.be.ra.check;
+import honkc.be.obj.obj;
+import honkc.be.x64.isel;
+import honkc.be.x64.isel_spill;
+import honkc.be.x64.isel_validate;
+import honkc.be.x64.emit_obj;
+import honkc.be.x64.vcode_interp;
+import x64m from "../machine/x64";
+import .x64_link;
+
+// Checks that compiling `ir_src` with `Alloc.SpillPlain` (`x64::emit`) and
+// running `fn_name(args)` on `x64m::run_machine` matches `x64::vc_run` (L4).
+fn sim_l4_eq_l5(ir_src: const u8[:], fn_name: const u8[:], args: const u64[:]) -> bool {
+    var ok_all = false;
+    with ir::Own(ir::State {}) {
+        var err: u8[>..] = [];
+        if !ir::parse(ir_src, err) || ir::verify(err) > 0 {
+            return false;
+        }
+        let f = ir::func_named(fn_name);
+        if f < 0 {
+            return false;
+        }
+        let sig = ir::Ir::sigs()[ir::Ir::funcs()[f].sig];
+        let nres = sig.results.n;
+        var p4 = x64::VcProg {};
+        x64::build_vc_prog(p4, true);
+        let r4 = x64::vc_run(p4, f, args, 100000);
+        var o = obj::Obj {};
+        obj::init(o, obj::Machine.X86_64);
+        var xm = x64::Module {};
+        x64::compile_module(o, "", x64::Alloc.SpillPlain, xm);
+        if xm.ra_errors.len > 0 {
+            return false;
+        }
+        var img = LinkedImage {};
+        link_obj(o, xm, img);
+        let empty_tape: u64[0] = [];
+        let r5 = run_x64m_func(img, f, args, empty_tape[..], 100000);
+        if r4.code != r5.code {
+            return false;
+        }
+        if r4.code != ir::RUN_RETURNED {
+            return true;
+        }
+        ok_all = true;
+        for k in 0..nres {
+            let rt = ir::Ir::tys()[sig.results.first + k];
+            if ir::mask(rt, r4.vals[k]) != ir::mask(rt, r5.vals[k]) {
+                ok_all = false;
+            }
+        }
+    }
+    return ok_all;
+} by {
+    runtime_check();
+}
+
+// Checks that `x64::alloc_spill` passes `ra::check` on every function in `ir_src`
+// and that `x64::vc_run` on L4 matches `x64::vc_run` on L3.
+fn sim_l3_eq_l4(ir_src: const u8[:], fn_name: const u8[:], args: const u64[:]) -> bool {
+    var ok_all = false;
+    with ir::Own(ir::State {}) {
+        var err: u8[>..] = [];
+        if !ir::parse(ir_src, err) || ir::verify(err) > 0 {
+            return false;
+        }
+        let f = ir::func_named(fn_name);
+        if f < 0 {
+            return false;
+        }
+        var t = ra::Target {};
+        x64::target(t);
+        for fi in 0..ir::Ir::funcs().len {
+            if !ir::Ir::funcs()[fi].has_body {
+                continue;
+            }
+            var vc = x64::VCode {};
+            var rf = ra::Func {};
+            var o = ra::Out {};
+            x64::lower_plain(fi, vc, rf);
+            x64::alloc_spill(rf, t, o);
+            var ra_err: u8[>..] = [];
+            ra::check(rf, t, o, ra_err);
+            if ra_err.len > 0 {
+                return false;
+            }
+        }
+        let sig = ir::Ir::sigs()[ir::Ir::funcs()[f].sig];
+        let nres = sig.results.n;
+        var p3 = x64::VcProg {};
+        x64::build_vc_prog(p3, false);
+        let r3 = x64::vc_run(p3, f, args, 100000);
+        var p4 = x64::VcProg {};
+        x64::build_vc_prog(p4, true);
+        let r4 = x64::vc_run(p4, f, args, 100000);
+        if r3.code != r4.code {
+            return false;
+        }
+        if r3.code != ir::RUN_RETURNED {
+            return true;
+        }
+        ok_all = true;
+        for k in 0..nres {
+            let rt = ir::Ir::tys()[sig.results.first + k];
+            if ir::mask(rt, r3.vals[k]) != ir::mask(rt, r4.vals[k]) {
+                ok_all = false;
+            }
+        }
+    }
+    return ok_all;
+} by {
+    runtime_check();
+}
+
+// Checks that `x64::lower_plain` passes `x64::validate_plain_isel` on every
+// function in `ir_src` and matches `ir::run` (L2 == L3) on `fn_name(args)`.
+fn sim_l2_eq_l3(ir_src: const u8[:], fn_name: const u8[:], args: const u64[:]) -> bool {
+    var ok_all = false;
+    with ir::Own(ir::State {}) {
+        var err: u8[>..] = [];
+        if !ir::parse(ir_src, err) || ir::verify(err) > 0 {
+            return false;
+        }
+        let f = ir::func_named(fn_name);
+        if f < 0 {
+            return false;
+        }
+        for fi in 0..ir::Ir::funcs().len {
+            if !ir::Ir::funcs()[fi].has_body {
+                continue;
+            }
+            var vc = x64::VCode {};
+            var rf = ra::Func {};
+            x64::lower_plain(fi, vc, rf);
+            var iv_err: u8[>..] = [];
+            if !x64::validate_plain_isel(fi, vc, rf, iv_err) {
+                return false;
+            }
+        }
+        let sig = ir::Ir::sigs()[ir::Ir::funcs()[f].sig];
+        let nres = sig.results.n;
+        var l2_res: u64[>..] = [];
+        let l2_code = ir::run(f, args, l2_res, 100000);
+        var p3 = x64::VcProg {};
+        x64::build_vc_prog(p3, false);
+        let r3 = x64::vc_run(p3, f, args, 100000);
+        if l2_code != r3.code {
+            return false;
+        }
+        if l2_code != ir::RUN_RETURNED {
+            return true;
+        }
+        ok_all = true;
+        for k in 0..nres {
+            let rt = ir::Ir::tys()[sig.results.first + k];
+            if ir::mask(rt, l2_res[k]) != ir::mask(rt, r3.vals[k]) {
+                ok_all = false;
+            }
+        }
+    }
+    return ok_all;
+} by {
+    runtime_check();
+}
+
+// Checks that compiling `ir_src` with `Alloc.SpillPlain` (`validate_plain_isel`
+// + `ra::check` + `validate_plain_emit`) and running `fn_name(args)` on
+// `x64m::run_machine` (L5) matches `ir::run` (L2). Covers `return_call`,
+// `br_table`, and >2-result hidden-return ABI functions.
+fn sim_l2_eq_l5(ir_src: const u8[:], fn_name: const u8[:], args: const u64[:]) -> bool {
+    var ok_all = false;
+    with ir::Own(ir::State {}) {
+        var err: u8[>..] = [];
+        if !ir::parse(ir_src, err) || ir::verify(err) > 0 {
+            return false;
+        }
+        let f = ir::func_named(fn_name);
+        if f < 0 {
+            return false;
+        }
+        let sig = ir::Ir::sigs()[ir::Ir::funcs()[f].sig];
+        let nres = sig.results.n;
+        var l2_res: u64[>..] = [];
+        let l2_code = ir::run(f, args, l2_res, 100000);
+        var o = obj::Obj {};
+        obj::init(o, obj::Machine.X86_64);
+        var xm = x64::Module {};
+        x64::compile_module(o, "", x64::Alloc.SpillPlain, xm);
+        if xm.ra_errors.len > 0 {
+            return false;
+        }
+        var img = LinkedImage {};
+        link_obj(o, xm, img);
+        let empty_tape: u64[0] = [];
+        let r5 = run_x64m_func(img, f, args, empty_tape[..], 100000);
+        if l2_code != r5.code {
+            return false;
+        }
+        if l2_code != ir::RUN_RETURNED {
+            return true;
+        }
+        ok_all = true;
+        for k in 0..nres {
+            let rt = ir::Ir::tys()[sig.results.first + k];
+            if ir::mask(rt, l2_res[k]) != ir::mask(rt, r5.vals[k]) {
+                ok_all = false;
+            }
+        }
+    }
+    return ok_all;
+} by {
+    runtime_check();
+}

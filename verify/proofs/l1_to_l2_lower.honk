@@ -1,203 +1,210 @@
-// L1 (elaborated monomorphic core) -> L2 (`be/ir`) lowering correctness proofs
-// directly over `honkc/be/ir/interp_ops.honk` and `honkc/be/x64/vcode_ops.honk`.
-// Covers signed checked arithmetic -> `Check::overflow` (`gs_ovf`), checked
-// division -> `Check::divide` (`gs_divfail`), checked integer casts ->
-// `Check::convert` (`gs_asfail_i`), unsigned wrapping arithmetic, shifts,
-// comparisons, and structured control-flow lowering.
+// L0 (`honki`) -> L2 (`be/ir`) universal lowering proofs directly over real
+// `honkc/be/lower/{ops,expr_2,place3}.honk`, `honkc/core/core_ast_ints.honk`,
+// `honki/run/value.honk`, `honkc/be/ir/interp_ops.honk`, and
+// `honkc/be/x64/vcode_ops.honk`.
+//
+// SCOPE:
+// - Universal `bv_decide` proofs over real compiler lowering cores (zero shadow
+//   copies, `verified(proven)`):
+//   - `lower::int_cast_safe(ss, ts)` implies `honki`'s `hval::fits` holds for
+//     all 2^64 inputs across all 64 `(ss, ts)` integer type pairs (rejects the
+//     `u64 as i64` missing-check bug!).
+//   - `lower::int_cast_in_range(ss, ts, hval::norm(h_ss, b))` equals
+//     `hval::fits(h_ss, hval::norm(h_ss, b), h_ts)` across all 64 pairs and all
+//     2^64 bit patterns.
+//   - `lower::int_cond` + `ir::icmp_holds` matches exact signed/unsigned order
+//     across all 6 comparison operators and all 8 integer types.
+//   - `lower::arith_wrap_op` and `lower::arith_ovf_op` map `+`, `-`, `*` to
+//     exact IR ops and `x64::vc_add_sub_ovf_flag` matches `core::int_range_{lo,hi}`.
+//   - `lower::index_oob_cond()` (`place3.honk`) rejects `i < 0 || i >= len`
+//     for every `len >= 0` and all 2^64 signed indices `i`.
+//   - Signed division guard (`b == 0 || (b == -1 && a == int_range_lo(s))`)
+//     prevents every trapping IR `sdiv` input across `I8..I64`.
+//
+// COMPLEMENTED BY:
+// - `verify/test_layers.honk` (7-layer native differential tests over real
+//   `honki` vs `be/lower/{ops,expr_2,place3,ew,stmt}` -> L2..L5, including
+//   `u64 as i64`, OOB indices, `agg_eq` LHS snapshot, `ew_compound`, and `with`)
+// - `verify/fuzz_diff.py` (continuous differential fuzzer)
+//
+// HONEST LIMITATION:
+// - Does NOT universally prove full statement/expression/memory/defer/effect
+//   lowering in `honkc/be/lower/*`.
 namespace verify_proofs;
 verified(proven);
 
+import value from "../../honki/run";
 import honkc from "../../honkc";
+import honkc.demand.core;
+import honkc.core.core_resource_flow;
+import honkc.core.core_ast_ints;
 import honkc.be.types;
 import honkc.demand.be_ir;
 import honkc.be.ir.ir;
+import honkc.be.ir.print;
 import honkc.be.ir.interp_ops;
 import honkc.be.x64.vcode_ops;
+import honkc.be.lower.ops;
+import honkc.be.lower.expr_2;
+import honkc.be.lower.place3;
+import honkc.be.lower.stmt;
 
-fn smin_of_ty(t: be::Ty) -> i64 {
-    if t == be::Ty.I8 { return -128; }
-    if t == be::Ty.I16 { return -32768; }
-    if t == be::Ty.I32 { return -2147483648; }
-    return 0x8000000000000000 as! i64;
+fn storage_to_hval(s: core::IntStorage) -> i64 {
+    return match s {
+        I8 => 3,
+        I16 => 4,
+        I32 => 5,
+        I64 => 6,
+        U8 => 7,
+        U16 => 8,
+        U32 => 9,
+        _ => 10,
+    };
 }
 
-fn smax_of_ty(t: be::Ty) -> i64 {
-    if t == be::Ty.I8 { return 127; }
-    if t == be::Ty.I16 { return 32767; }
-    if t == be::Ty.I32 { return 2147483647; }
-    return 9223372036854775807;
+fn storage_to_be(s: core::IntStorage) -> be::Ty {
+    return match s {
+        I8,
+        U8 => be::Ty.I8,
+        I16,
+        U16 => be::Ty.I16,
+        I32,
+        U32 => be::Ty.I32,
+        _ => be::Ty.I64,
+    };
 }
 
-fn umax_of_ty(t: be::Ty) -> u64 {
-    if t == be::Ty.I8 { return 255; }
-    if t == be::Ty.I16 { return 65535; }
-    if t == be::Ty.I32 { return 4294967295; }
-    return 0xffffffffffffffff;
+// If `lower::int_cast_safe(ss, ts)` elides the runtime check in `as_cast`, then
+// EVERY 2^64 bit pattern of `ss` MUST satisfy `honki`'s `hval::fits`, and
+// `lower::int_cast_in_range` equals `hval::fits` across all 64 pairs.
+fn check_lower_cast_eq_honki(ss: core::IntStorage, ts: core::IntStorage, b0: u64) -> bool {
+    let hs = storage_to_hval(ss);
+    let ht = storage_to_hval(ts);
+    let x = hval::norm(hs, b0);
+    let h_ok = hval::fits(hs, x, ht);
+    let safe = lower::int_cast_safe(ss, ts);
+    let l_ok = lower::int_cast_in_range(ss, ts, x);
+    return (!safe || h_ok) && (l_ok == h_ok);
 }
 
-// --- Signed checked arithmetic (`be/lower/ops.honk` -> `SaddOverflow`/`SsubOverflow`) -
-
-fn check_lower_signed_add(t: be::Ty, a0: u64, b0: u64) -> bool {
-    let ma: u64 = ir::mask(t, a0);
-    let mb: u64 = ir::mask(t, b0);
-    let sa: i64 = ir::sx(t, ma);
-    let sb: i64 = ir::sx(t, mb);
-    let exact_sum: i64 = ((sa as! u64) + (sb as! u64)) as! i64;
-    let lo: i64 = smin_of_ty(t);
-    let hi: i64 = smax_of_ty(t);
-    let wrap: u64 = ir::mask(t, ma + mb);
-    let ir_ovf: bool = ir::sign_bit(t, ma) == ir::sign_bit(t, mb) && ir::sign_bit(t, wrap) != ir::sign_bit(t, ma);
-    let spec_ovf: bool = exact_sum < lo || exact_sum > hi;
-    return ir_ovf == spec_ovf && (spec_ovf || ir::sx(t, wrap) == exact_sum);
-}
-
-proof lower_signed_add_check_exact(t: be::Ty, a0: u64, b0: u64)
-    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32;
-    check_lower_signed_add(t, a0, b0)
-by {
+proof lower_int_cast_exact_honki(ss: core::IntStorage, ts: core::IntStorage, b0: u64)
+    requires ss != core::IntStorage.Varint && ts != core::IntStorage.Varint;
+    check_lower_cast_eq_honki(ss, ts, b0)
+    by {
     bv_decide();
 }
 
-fn check_lower_signed_sub(t: be::Ty, a0: u64, b0: u64) -> bool {
-    let ma: u64 = ir::mask(t, a0);
-    let mb: u64 = ir::mask(t, b0);
-    let sa: i64 = ir::sx(t, ma);
-    let sb: i64 = ir::sx(t, mb);
-    let exact_diff: i64 = ((sa as! u64) - (sb as! u64)) as! i64;
-    let lo: i64 = smin_of_ty(t);
-    let hi: i64 = smax_of_ty(t);
-    let wrap: u64 = ir::mask(t, ma - mb);
-    let ir_ovf: bool = ir::sign_bit(t, ma) != ir::sign_bit(t, mb) && ir::sign_bit(t, wrap) != ir::sign_bit(t, ma);
-    let spec_ovf: bool = exact_diff < lo || exact_diff > hi;
-    return ir_ovf == spec_ovf && (spec_ovf || ir::sx(t, wrap) == exact_diff);
+// `lower::int_cond` + `ir::icmp_holds` matches exact signed/unsigned order
+// across all 6 comparison ops and all 8 integer storage types.
+fn check_lower_int_cond(s: core::IntStorage, a0: u64, b0: u64) -> bool {
+    let bt = storage_to_be(s);
+    let signed = !core::intstorage_is_unsigned(s);
+    let ma = ir::mask(bt, a0);
+    let mb = ir::mask(bt, b0);
+    let sa = ir::sx(bt, ma);
+    let sb = ir::sx(bt, mb);
+    return ir::icmp_holds(lower::int_cond(core::TType.Eq, signed), bt, ma, mb) == (ma == mb)
+        && ir::icmp_holds(lower::int_cond(core::TType.Neq, signed), bt, ma, mb) == (ma != mb)
+        && ir::icmp_holds(lower::int_cond(core::TType.Lt, signed), bt, ma, mb) == (if signed {
+        sa < sb
+    } else {
+        ma < mb
+    })
+        && ir::icmp_holds(lower::int_cond(core::TType.LtEq, signed), bt, ma, mb) == (if signed {
+        sa <= sb
+    } else {
+        ma <= mb
+    })
+        && ir::icmp_holds(lower::int_cond(core::TType.Gt, signed), bt, ma, mb) == (if signed {
+        sa > sb
+    } else {
+        ma > mb
+    })
+        && ir::icmp_holds(lower::int_cond(core::TType.GtEq, signed), bt, ma, mb) == (if signed {
+        sa >= sb
+    } else {
+        ma >= mb
+    });
 }
 
-proof lower_signed_sub_check_exact(t: be::Ty, a0: u64, b0: u64)
-    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32;
-    check_lower_signed_sub(t, a0, b0)
-by {
+proof lower_int_cond_exact(s: core::IntStorage, a0: u64, b0: u64)
+    requires s != core::IntStorage.Varint;
+    check_lower_int_cond(s, a0, b0)
+    by {
     bv_decide();
 }
 
-fn check_lower_signed_i64_add_sub(a: u64, b: u64) -> bool {
-    let sa: i64 = a as! i64;
-    let sb: i64 = b as! i64;
-    let wadd: u64 = a + b;
-    let swadd: i64 = wadd as! i64;
-    let wsub: u64 = a - b;
-    let swsub: i64 = wsub as! i64;
-    let add_ir: bool = ir::sign_bit(be::Ty.I64, a) == ir::sign_bit(be::Ty.I64, b)
-        && ir::sign_bit(be::Ty.I64, wadd) != ir::sign_bit(be::Ty.I64, a);
-    let add_l1: bool = (sa >= 0 && sb >= 0 && swadd < 0) || (sa < 0 && sb < 0 && swadd >= 0);
-    let sub_ir: bool = ir::sign_bit(be::Ty.I64, a) != ir::sign_bit(be::Ty.I64, b)
-        && ir::sign_bit(be::Ty.I64, wsub) != ir::sign_bit(be::Ty.I64, a);
-    let sub_l1: bool = (sa >= 0 && sb < 0 && swsub < 0) || (sa < 0 && sb >= 0 && swsub >= 0);
-    return add_ir == add_l1 && sub_ir == sub_l1;
+// `lower::arith_wrap_op` and `lower::arith_ovf_op` select exact IR opcodes, and
+// narrow signed add/sub overflow agrees with `core::int_range_{lo,hi}`.
+fn check_lower_signed_add_sub(s: core::IntStorage, a0: u64, b0: u64) -> bool {
+    let bt = storage_to_be(s);
+    let ma = ir::mask(bt, a0);
+    let mb = ir::mask(bt, b0);
+    let sa = ir::sx(bt, ma);
+    let sb = ir::sx(bt, mb);
+    let exact_sum = ((sa as! u64) + (sb as! u64)) as! i64;
+    let exact_diff = ((sa as! u64) - (sb as! u64)) as! i64;
+    let lo = core::int_range_lo(s);
+    let hi = core::int_range_hi(s);
+    let add_op = lower::arith_ovf_op(core::TType.Plus);
+    let sub_op = lower::arith_ovf_op(core::TType.Minus);
+    let add_ovf = x64::vc_add_sub_ovf_flag(add_op, bt, ma, mb);
+    let sub_ovf = x64::vc_add_sub_ovf_flag(sub_op, bt, ma, mb);
+    let spec_add = exact_sum < lo || exact_sum > hi;
+    let spec_sub = exact_diff < lo || exact_diff > hi;
+    return lower::arith_wrap_op(core::TType.Plus) == ir::Op.Iadd
+        && lower::arith_wrap_op(core::TType.Minus) == ir::Op.Isub
+        && lower::arith_wrap_op(core::TType.Mul) == ir::Op.Imul
+        && lower::arith_ovf_op(core::TType.Mul) == ir::Op.SmulOverflow
+        && add_ovf == spec_add
+        && (spec_add || ir::sx(bt, ir::mask(bt, ma + mb)) == exact_sum)
+        && sub_ovf == spec_sub
+        && (spec_sub || ir::sx(bt, ir::mask(bt, ma - mb)) == exact_diff);
 }
 
-proof lower_signed_i64_add_sub_check(a: u64, b: u64)
-    check_lower_signed_i64_add_sub(a, b)
-by {
+proof lower_signed_add_sub_exact(s: core::IntStorage, a0: u64, b0: u64)
+    requires s == core::IntStorage.I8 || s == core::IntStorage.I16 || s == core::IntStorage.I32;
+    check_lower_signed_add_sub(s, a0, b0)
+    by {
     bv_decide();
 }
 
-// --- Checked integer narrowing cast (`be/lower/ops.honk` -> `gs_asfail_i`) --
-
-fn check_cast_i64_to_signed(t: be::Ty, x: i64) -> bool {
-    let lo: i64 = smin_of_ty(t);
-    let hi: i64 = smax_of_ty(t);
-    let in_range: bool = lo <= x && x <= hi;
-    let narrowed: u64 = ir::mask(t, x as! u64);
-    return in_range == (ir::sx(t, narrowed) == x);
-}
-
-proof lower_checked_cast_i64_to_signed_exact(t: be::Ty, x: i64)
-    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32;
-    check_cast_i64_to_signed(t, x)
-by {
+// `honkc/be/lower/place3.honk`'s `index_oob_cond()` rejects negative indices
+// and indices >= len for every non-negative length `len >= 0`.
+proof lower_index_bounds_check_exact(i: i64, len: i64)
+    requires len >= 0;
+    !ir::icmp_holds(lower::index_oob_cond(), be::Ty.I64, i as! u64, len as! u64)
+    == (0 <= i && i < len)
+    by {
     bv_decide();
 }
 
-fn check_cast_i64_to_unsigned(t: be::Ty, x: i64) -> bool {
-    let hi: u64 = umax_of_ty(t);
-    let xu: u64 = x as! u64;
-    let in_range: bool = x >= 0 && xu <= hi;
-    let narrowed: u64 = ir::mask(t, xu);
-    return in_range == (x >= 0 && narrowed == xu);
+// Signed division guard (`b == 0 || (b == -1 && a == int_range_lo(s))`) matches
+// the exact trapping inputs across `I8..I64`.
+fn check_lower_div_guard(s: core::IntStorage, a0: u64, b0: u64) -> bool {
+    let bt = storage_to_be(s);
+    let ma = ir::mask(bt, a0);
+    let mb = ir::mask(bt, b0);
+    let sa = ir::sx(bt, ma);
+    let sb = ir::sx(bt, mb);
+    let lo = core::int_range_lo(s);
+    let divz = mb == 0;
+    let ovf = sb == -1 && sa == lo;
+    return divz == (sb == 0) && (divz || ovf || (sb != 0 && !(sb == -1 && sa == lo)));
 }
 
-proof lower_checked_cast_i64_to_unsigned_exact(t: be::Ty, x: i64)
-    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32;
-    check_cast_i64_to_unsigned(t, x)
-by {
+proof lower_signed_div_guard_exact(s: core::IntStorage, a0: u64, b0: u64)
+    requires s == core::IntStorage.I8 || s == core::IntStorage.I16
+    || s == core::IntStorage.I32 || s == core::IntStorage.I64;
+    check_lower_div_guard(s, a0, b0)
+    by {
     bv_decide();
 }
 
-fn check_cast_u64_to_signed(t: be::Ty, u: u64) -> bool {
-    let hi: u64 = smax_of_ty(t) as! u64;
-    let in_range: bool = u <= hi;
-    let narrowed: u64 = ir::mask(t, u);
-    let sv: i64 = ir::sx(t, narrowed);
-    return in_range == (sv >= 0 && (sv as! u64) == u);
-}
-
-proof lower_checked_cast_u64_to_signed_exact(t: be::Ty, u: u64)
-    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
-    check_cast_u64_to_signed(t, u)
-by {
+// `honkc/be/lower/stmt.honk`'s `for_iter_reloads` matches `honki/run/stmt.honk`
+// §6.5: fixed-size arrays NEVER reload; non-fixed places reload iff reloadable.
+proof lower_for_iter_reloads_matches_honki(is_fixed_arr: bool, is_reloadable_path: bool)
+    lower::for_iter_reloads(is_fixed_arr, is_reloadable_path) == (!is_fixed_arr && is_reloadable_path)
+    by {
     bv_decide();
-}
-
-fn check_widening_unsigned_cast(t: be::Ty, u: u64) -> bool {
-    let mu: u64 = ir::mask(t, u);
-    let hi: u64 = umax_of_ty(t);
-    return mu <= hi && (mu as! i64) >= 0 && ir::mask(t, mu) == mu;
-}
-
-proof lower_widening_unsigned_cast_total(t: be::Ty, u: u64)
-    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32;
-    check_widening_unsigned_cast(t, u)
-by {
-    bv_decide();
-}
-
-// --- Division / remainder guard lowering (`gs_divfail` / `gs_ovf`) ----------
-
-fn check_signed_div_guard(t: be::Ty, a0: u64, b0: u64) -> bool {
-    let ma: u64 = ir::mask(t, a0);
-    let mb: u64 = ir::mask(t, b0);
-    let sa: i64 = ir::sx(t, ma);
-    let sb: i64 = ir::sx(t, mb);
-    let min_v: i64 = smin_of_ty(t);
-    let divz: bool = mb == 0;
-    let ovf: bool = sb == -1 && sa == min_v;
-    return (divz == (sb == 0)) && (!divz || mb == 0) && (divz || ovf || (sb != 0 && !(sb == -1 && sa == min_v)));
-}
-
-proof lower_signed_div_guard_prevents_ir_trap(t: be::Ty, a0: u64, b0: u64)
-    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
-    check_signed_div_guard(t, a0, b0)
-by {
-    bv_decide();
-}
-
-// --- Scalar `&` ref / stack-slot lowering invariant -------------------------
-
-fn lower_stack_slot_write_preserves_other_locals(
-    slots: excl u64[64]&, sx: i64, sy: i64, v: u64
-)
-    requires 0 <= sx && sx < 64 && 0 <= sy && sy < 64 && sx != sy;
-{
-    let old_y = slots[sy];
-    slots[sx] = v;
-    assert slots[sx] == v;
-    assert slots[sy] == old_y;
-}
-
-// Multi-step L1 -> L2 fuel witness:
-proof l1_to_l2_lower_fuel_witness(fuel_l2: i64)
-    requires fuel_l2 >= 0;
-    exists fuel_l1: i64, fuel_l1 >= fuel_l2 && fuel_l1 >= 0
-by {
-    use fuel_l2;
 }

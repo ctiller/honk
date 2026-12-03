@@ -1,0 +1,325 @@
+// L3 -> L4 register-allocation validation proofs (`honkc/be/ra/check.honk` +
+// `honkc/be/x64/isel_spill.honk` + `honkc/be/x64/vcode_interp.honk`).
+//
+// SCOPE:
+// 1. Universal `bv_decide` proofs over the real pure transition and constraint
+//    cores inside `honkc/be/ra/check.honk` (zero shadow copies):
+//    - location index injectivity (`lidx_pure`, `slot_loc`, `is_slot`, `slot_of`)
+//    - CFG join meet soundness (`meet_cell`)
+//    - edit/rename coupling preservation (`apply_dst_val`, `apply_dst_fresh`)
+//    - stale-copy voiding on edge renames and redefinitions (`void_stale_cell`,
+//      `def_void_cell`)
+//    - operand constraint, reuse, use-value, def-collision, edit-end, and
+//      callee-saved checks (`cons_ok_pure`, `reuse_loc_ok`, `use_val_ok`,
+//      `def_collision_kind`, `edit_loc_valid`, `edit_not_slot_to_slot`,
+//      `edit_class_ok`, `callee_saved_written_ok`)
+// 2. Closed executable simulation checks (`verify::sim_l3_eq_l4`) running real
+//    `x64::lower_plain` -> `x64::alloc_spill` -> `ra::check` -> `vc_run(L3) == vc_run(L4)`,
+//    including a 16-parameter cyclic swap loop (>= 14 params), mixed int/float
+//    18-parameter loop, self-rename + fanout edge moves, and L4 == L5 checks.
+//
+// NOT PROVED UNIVERSALLY HERE: full CFG fixpoint induction across arbitrary
+// graphs and whole-function simulation of `ra::check`'s outer loop.
+namespace verify_proofs;
+verified(proven);
+
+import honkc from "../../honkc";
+import honkc.demand.be_ra;
+import honkc.be.ra.ra;
+import honkc.be.ra.check;
+import x64m from "../../machine/x64";
+import verify from "..";
+import verify.sim_be;
+
+// -----------------------------------------------------------------------------
+// 1. Universal proofs over real `honkc/be/ra/check.honk`
+// -----------------------------------------------------------------------------
+
+proof ra_lidx_injective_and_disjoint(
+    np: i64,
+    nslots: i64,
+    r: i64,
+    s: i64,
+    loc1: i64,
+    loc2: i64,
+)
+    requires np >= 0 && np <= 64;
+    requires nslots >= 0 && nslots <= 100000;
+    requires r >= 0 && r < np;
+    requires s >= 0 && s < nslots;
+{
+    let nloc = np + nslots;
+    let ir = ra::lidx_pure(np, nloc, r);
+    let isl = ra::lidx_pure(np, nloc, ra::slot_loc(s));
+    let i1 = ra::lidx_pure(np, nloc, loc1);
+    let i2 = ra::lidx_pure(np, nloc, loc2);
+    ir == r
+        && !ra::is_slot(r)
+        && ra::is_slot(ra::slot_loc(s))
+        && ra::slot_of(ra::slot_loc(s)) == s
+        && isl == np + s
+        && ir != isl
+        && (!(i1 >= 0 && i2 >= 0 && i1 == i2) || loc1 == loc2)
+}
+by {
+    bv_decide();
+}
+
+proof ra_meet_cell_sound_glb(in_v: i64, cur_v: i64)
+{
+    let m = ra::meet_cell(in_v, cur_v);
+    (m == ra::UNK || (m == in_v && m == cur_v))
+        && ra::meet_cell(in_v, in_v) == in_v
+        && ra::meet_cell(ra::UNK, cur_v) == ra::UNK
+        && (!(in_v != ra::UNK && cur_v != in_v) || m == ra::UNK)
+}
+by {
+    bv_decide();
+}
+
+// Concrete-to-abstract coupling for one edit `from -> to` carrying `src -> vreg`:
+// if `cur_from == src` implies concrete `m_from == v_src`, then after copying
+// `m_to_next = m_from` (and binding `v_dst = v_src` on rename), whenever the
+// checker records a known vreg (`dst_val != UNK`) at `to`, `m_to_next` holds
+// that vreg's value, and `dst_fresh` tracks freshness accurately.
+proof ra_apply_edit_coupling(
+    cur_from: i64,
+    src_fresh: bool,
+    src: i64,
+    vreg: i64,
+    rename: bool,
+    m_from: u64,
+    v_src: u64,
+)
+    requires src >= 0 && vreg >= 0;
+    requires cur_from != src || m_from == v_src;
+{
+    let ok = cur_from == src;
+    let dst_val = ra::apply_dst_val(ok, vreg);
+    let dst_fresh = ra::apply_dst_fresh(ok, rename, src_fresh);
+    let m_to_next = m_from;
+    (dst_val == ra::UNK || (ok && dst_val == vreg && m_to_next == v_src))
+        && (ok || (dst_val == ra::UNK && !dst_fresh))
+        && (!(ok && rename) || dst_fresh)
+        && (!(ok && !rename) || dst_fresh == src_fresh)
+}
+by {
+    bv_decide();
+}
+
+proof ra_void_stale_sound(cur_v: i64, fresh: bool, v: i64)
+    requires v >= 0;
+{
+    let after = ra::void_stale_cell(cur_v, fresh, v);
+    (!(cur_v == v && !fresh) || after == ra::UNK)
+        && (!(cur_v == v && fresh) || after == v)
+        && (cur_v == v || after == cur_v)
+}
+by {
+    bv_decide();
+}
+
+proof ra_def_void_sound(cur_v: i64, v: i64)
+    requires v >= 0;
+{
+    let after = ra::def_void_cell(cur_v, v);
+    after != v && (cur_v == v || after == cur_v)
+}
+by {
+    bv_decide();
+}
+
+proof ra_def_collision_sound(
+    op_kind: ra::Kind,
+    other_kind: ra::Kind,
+    k: i64,
+    j: i64,
+    same_loc: bool,
+)
+{
+    let col = ra::def_collision_kind(k, j, same_loc, op_kind, other_kind);
+    (!(!same_loc || k == j) || col == 0)
+        && (!(same_loc && k < j && other_kind != ra::Kind.Use) || col == 1)
+        && (!(same_loc && k != j && op_kind == ra::Kind.EarlyDef && other_kind == ra::Kind.Use) || col == 2)
+        && (col != 0 || !(same_loc && k < j && other_kind != ra::Kind.Use))
+        && (col != 0 || !(same_loc && k != j && op_kind == ra::Kind.EarlyDef && other_kind == ra::Kind.Use))
+}
+by {
+    bv_decide();
+}
+
+proof ra_cons_reuse_use_sound(
+    cons: ra::Cons,
+    preg: i64,
+    loc: i64,
+    in_loc: i64,
+    reg: bool,
+    slot: bool,
+    cur_v: i64,
+    want_v: i64,
+)
+{
+    let cok = ra::cons_ok_pure(cons, preg, loc, reg, slot);
+    let rok = ra::reuse_loc_ok(cons, loc, in_loc);
+    let uok = ra::use_val_ok(cur_v, want_v);
+    (cons != ra::Cons.Reg || cok == reg)
+        && (cons != ra::Cons.Any || cok == (reg || slot))
+        && (cons != ra::Cons.Stack || cok == slot)
+        && (cons != ra::Cons.Fixed || cok == (loc == preg))
+        && (cons != ra::Cons.Reuse || (cok == reg && rok == (loc == in_loc)))
+        && (cons == ra::Cons.Reuse || rok)
+        && (uok == (cur_v == want_v))
+}
+by {
+    bv_decide();
+}
+
+proof ra_edit_ends_and_callee_saved_sound(
+    a: i64,
+    b: i64,
+    from: i64,
+    to: i64,
+    np: i64,
+    reg_cls: ra::Class,
+    ed_cls: ra::Class,
+    is_cs: bool,
+    is_listed: bool,
+)
+    requires np >= 0 && np <= 64;
+{
+    let loc_ok = ra::edit_loc_valid(a, b);
+    let mem_ok = ra::edit_not_slot_to_slot(from, to);
+    let cls_ok = ra::edit_class_ok(a, np, reg_cls, ed_cls);
+    let cs_ok = ra::callee_saved_written_ok(from, to, np, is_cs, is_listed);
+    (loc_ok == (a >= 0 && b >= 0))
+        && (!(from != to && ra::is_slot(from) && ra::is_slot(to)) || !mem_ok)
+        && (from != to || mem_ok)
+        && (!(a >= 0 && a < np && reg_cls != ed_cls) || !cls_ok)
+        && (!(from != to && to >= 0 && to < np && is_cs && !is_listed) || !cs_ok)
+        && (!is_listed || cs_ok)
+}
+by {
+    bv_decide();
+}
+
+// -----------------------------------------------------------------------------
+// 2. Closed executable L3 == L4 + `ra::check` simulations over real `alloc_spill`
+// -----------------------------------------------------------------------------
+
+// 16-parameter cyclic rotation loop: exceeds the 13 allocatable x64 GPRs, so
+// `alloc_spill` MUST sequentialize edge moves using `cycle_slot` + R11 scratch
+// and pass `ra::check`.
+let IR_SWAP16_LOOP: const u8[:] = """
+function %swap16(i64) -> i64 {
+block0(v0: i64):
+    v1 = iconst.i64 1
+    v2 = iconst.i64 2
+    v3 = iconst.i64 3
+    v4 = iconst.i64 4
+    v5 = iconst.i64 5
+    v6 = iconst.i64 6
+    v7 = iconst.i64 7
+    v8 = iconst.i64 8
+    v9 = iconst.i64 9
+    v10 = iconst.i64 10
+    v11 = iconst.i64 11
+    v12 = iconst.i64 12
+    v13 = iconst.i64 13
+    v14 = iconst.i64 14
+    v15 = iconst.i64 15
+    v16 = iconst.i64 16
+    jump block1(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16)
+block1(v20: i64, v21: i64, v22: i64, v23: i64, v24: i64, v25: i64, v26: i64, v27: i64, v28: i64, v29: i64, v30: i64, v31: i64, v32: i64, v33: i64, v34: i64, v35: i64, v36: i64):
+    v37 = iconst.i64 0
+    v38 = icmp sgt v20, v37
+    brif v38, block2, block3
+block2:
+    v39 = iconst.i64 1
+    v40 = isub v20, v39
+    jump block1(v40, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36, v21)
+block3:
+    v41 = iadd v21, v29
+    v42 = imul v41, v36
+    return v42
+}
+""";
+
+// Self-rename (`v10 -> v10`) combined with fanout (`v10 -> v11`) and update
+// across a loop back-edge.
+let IR_SELF_RENAME_FANOUT: const u8[:] = """
+function %fanout(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 3
+    v3 = iconst.i64 5
+    jump block1(v0, v1, v2, v3)
+block1(v10: i64, v11: i64, v12: i64, v13: i64):
+    v14 = iconst.i64 0
+    v15 = icmp sgt v11, v14
+    brif v15, block2, block3
+block2:
+    v16 = iconst.i64 1
+    v17 = isub v11, v16
+    v18 = iadd v12, v13
+    jump block1(v10, v17, v10, v18)
+block3:
+    v19 = iadd v10, v12
+    v20 = iadd v19, v13
+    return v20
+}
+""";
+
+// Mixed integer + float loop with 18 block params (10 int + 8 float) rotating
+// both classes so both Int (R11) and Float (XMM15) scratch paths are checked.
+let IR_MIXED18_FLOAT_INT: const u8[:] = """
+function %mix18(i64) -> i64 {
+block0(v0: i64):
+    v1 = f64const 0x1.0p0
+    v2 = f64const 0x1.0p1
+    v3 = f64const 0x1.8p1
+    v4 = f64const 0x1.0p2
+    v5 = f64const 0x1.4p2
+    v6 = f64const 0x1.8p2
+    v7 = f64const 0x1.cp2
+    v8 = f64const 0x1.0p3
+    v9 = iconst.i64 1
+    v10 = iconst.i64 2
+    v11 = iconst.i64 3
+    v12 = iconst.i64 4
+    v13 = iconst.i64 5
+    v14 = iconst.i64 6
+    v15 = iconst.i64 7
+    v16 = iconst.i64 8
+    v17 = iconst.i64 9
+    jump block1(v0, v9, v10, v11, v12, v13, v14, v15, v16, v17, v1, v2, v3, v4, v5, v6, v7, v8)
+block1(v20: i64, v21: i64, v22: i64, v23: i64, v24: i64, v25: i64, v26: i64, v27: i64, v28: i64, v29: i64, v30: f64, v31: f64, v32: f64, v33: f64, v34: f64, v35: f64, v36: f64, v37: f64):
+    v38 = iconst.i64 0
+    v39 = icmp sgt v20, v38
+    brif v39, block2, block3
+block2:
+    v40 = iconst.i64 1
+    v41 = isub v20, v40
+    jump block1(v41, v22, v23, v24, v25, v26, v27, v28, v29, v21, v31, v32, v33, v34, v35, v36, v37, v30)
+block3:
+    v42 = fadd v30, v37
+    v43 = fcvt_to_sint.i64 v42
+    v44 = iadd v43, v21
+    v45 = iadd v44, v29
+    return v45
+}
+""";
+
+proof spill_sim_swap16_loop()
+    verify::sim_l3_eq_l4(IR_SWAP16_LOOP, "swap16", [5])
+    && verify::sim_l3_eq_l4(IR_SWAP16_LOOP, "swap16", [17])
+    && verify::sim_l4_eq_l5(IR_SWAP16_LOOP, "swap16", [5])
+    by {};
+
+proof spill_sim_self_rename_fanout()
+    verify::sim_l3_eq_l4(IR_SELF_RENAME_FANOUT, "fanout", [11, 4])
+    && verify::sim_l4_eq_l5(IR_SELF_RENAME_FANOUT, "fanout", [11, 4])
+    by {};
+
+proof spill_sim_mixed18_int_float()
+    verify::sim_l3_eq_l4(IR_MIXED18_FLOAT_INT, "mix18", [3])
+    && verify::sim_l4_eq_l5(IR_MIXED18_FLOAT_INT, "mix18", [3])
+    by {};

@@ -41,17 +41,107 @@ fn chk_fail(c: Chk&, err: u8[>..]&, msg: const u8[:]) {
     runtime_check();
 }
 
-// The state index of a location, or -1 if it is none.
-fn lidx(c: const Chk&, loc: i64) -> i64 {
-    if loc >= 0 && loc < c.np {
+// Pure state-index map for a location (shared by `lidx` and verification proofs).
+fn lidx_pure(np: i64, nloc: i64, loc: i64) -> i64 {
+    if loc >= 0 && loc < np {
         return loc;
     }
-    if is_slot(loc) && slot_of(loc) < c.nloc - c.np {
-        return c.np + slot_of(loc);
+    if is_slot(loc) && slot_of(loc) < nloc - np {
+        return np + slot_of(loc);
     }
     return -1;
 } by {
     runtime_check();
+}
+
+// The state index of a location, or -1 if it is none.
+fn lidx(c: const Chk&, loc: i64) -> i64 {
+    return lidx_pure(c.np, c.nloc, loc);
+}
+
+// Pure transition/check cores called directly by `ra::check` and proved in `verify/proofs/`.
+fn edit_loc_valid(a: i64, b: i64) -> bool {
+    return a >= 0 && b >= 0;
+}
+
+fn edit_not_slot_to_slot(from: i64, to: i64) -> bool {
+    return from == to || !is_slot(from) || !is_slot(to);
+}
+
+fn edit_class_ok(idx: i64, np: i64, reg_cls: Class, ed_cls: Class) -> bool {
+    return idx >= np || reg_cls == ed_cls;
+}
+
+fn meet_cell(in_v: i64, cur_v: i64) -> i64 {
+    return if in_v != UNK && in_v != cur_v {
+        UNK
+    } else {
+        in_v
+    };
+}
+
+fn apply_dst_val(ok: bool, vreg: i64) -> i64 {
+    return if ok {
+        vreg
+    } else {
+        UNK
+    };
+}
+
+fn apply_dst_fresh(ok: bool, rename: bool, src_fresh: bool) -> bool {
+    return ok && (rename || src_fresh);
+}
+
+fn void_stale_cell(cur_v: i64, fresh: bool, v: i64) -> i64 {
+    return if cur_v == v && !fresh {
+        UNK
+    } else {
+        cur_v
+    };
+}
+
+fn def_void_cell(cur_v: i64, v: i64) -> i64 {
+    return if cur_v == v {
+        UNK
+    } else {
+        cur_v
+    };
+}
+
+fn cons_ok_pure(cons: Cons, preg: i64, loc: i64, reg: bool, slot: bool) -> bool {
+    return match cons {
+        Reg => reg,
+        Any => reg || slot,
+        Stack => slot,
+        Fixed => loc == preg,
+        Reuse => reg,
+    };
+}
+
+fn use_val_ok(cur_v: i64, want_v: i64) -> bool {
+    return cur_v == want_v;
+}
+
+fn reuse_loc_ok(cons: Cons, loc: i64, in_loc: i64) -> bool {
+    return cons != Cons.Reuse || loc == in_loc;
+}
+
+// 0 = ok, 1 = two defs at same location, 2 = early def collides with use.
+fn def_collision_kind(k: i64, j: i64, same_loc: bool, op_kind: Kind, other_kind: Kind) -> i64 {
+    if k == j || !same_loc {
+        return 0;
+    }
+    if other_kind != Kind.Use && k < j {
+        return 1;
+    }
+    if other_kind == Kind.Use && op_kind == Kind.EarlyDef {
+        return 2;
+    }
+    return 0;
+}
+
+fn callee_saved_written_ok(from: i64, r: i64, np: i64, is_cs: bool, is_listed: bool) -> bool {
+    return from == r || r < 0 || r >= np || !is_cs || is_listed;
 }
 
 fn check(f: const Func&, t: const Target&, o: const Out&, err: u8[>..]&) {
@@ -170,14 +260,24 @@ fn index_edits(f: const Func&, t: const Target&, o: const Out&, c: Chk&, err: u8
 fn edit_ends_ok(t: const Target&, c: Chk&, ed: Edit, what: const u8[:], err: u8[>..]&) {
     let a = lidx(c, ed.from);
     let b = lidx(c, ed.to);
-    if a < 0 || b < 0 {
+    if !edit_loc_valid(a, b) {
         chk_fail(c, err, f"{what}: no such location");
         return;
     }
-    if ed.from != ed.to && is_slot(ed.from) && is_slot(ed.to) {
+    if !edit_not_slot_to_slot(ed.from, ed.to) {
         chk_fail(c, err, f"{what}: from one slot to another");
     }
-    if (a < c.np && t.pregs[a].class != ed.cls) || (b < c.np && t.pregs[b].class != ed.cls) {
+    let ca_ok = if a < c.np {
+        edit_class_ok(a, c.np, t.pregs[a].class, ed.cls)
+    } else {
+        true
+    };
+    let cb_ok = if b < c.np {
+        edit_class_ok(b, c.np, t.pregs[b].class, ed.cls)
+    } else {
+        true
+    };
+    if !ca_ok || !cb_ok {
         chk_fail(c, err, f"{what}: a register of another class");
     }
 } by {
@@ -232,9 +332,7 @@ fn flow_block(f: const Func&, t: const Target&, o: const Out&, c: Chk&, b: i64, 
 // Locations holding a copy of v made before the fresh ones lose it.
 fn void_stale(c: Chk&, v: i64) {
     for l in 0..c.nloc {
-        if c.cur[l] == v && !c.fresh[l] {
-            c.cur[l] = UNK;
-        }
+        c.cur[l] = void_stale_cell(c.cur[l], c.fresh[l], v);
     }
 } by {
     runtime_check();
@@ -281,8 +379,9 @@ fn meet(c: Chk&, s: i64) -> bool {
     }
     var changed = false;
     for l in 0..c.nloc {
-        if c.ins[base + l] != UNK && c.ins[base + l] != c.cur[l] {
-            c.ins[base + l] = UNK;
+        let next = meet_cell(c.ins[base + l], c.cur[l]);
+        if next != c.ins[base + l] {
+            c.ins[base + l] = next;
             changed = true;
         }
     }
@@ -331,13 +430,9 @@ fn apply(f: const Func&, c: Chk&, ed: Edit, before: i64, edge: i64, report: bool
             chk_fail(c, err, f"edit at point {ed.point} on edge {edge}: v{ed.src} becomes v{ed.vreg} where no edge passes it so");
         }
     }
-    c.cur[b] = if ok {
-        ed.vreg
-    } else {
-        UNK
-    };
+    c.cur[b] = apply_dst_val(ok, ed.vreg);
     // A copy of a fresh value is fresh too.
-    c.fresh[b] = ok && (rename || c.fresh[a]);
+    c.fresh[b] = apply_dst_fresh(ok, rename, c.fresh[a]);
 } by {
     runtime_check();
 }
@@ -397,13 +492,7 @@ fn val_name(v: i64) -> u8[] {
 fn cons_ok(f: const Func&, t: const Target&, c: const Chk&, op: Operand, loc: i64) -> bool {
     let reg = loc >= 0 && loc < c.np && t.pregs[loc].allocatable && t.pregs[loc].class == f.classes[op.vreg];
     let slot = is_slot(loc) && lidx(c, loc) >= 0;
-    return match op.cons {
-        Reg => reg,
-        Any => reg || slot,
-        Stack => slot,
-        Fixed => loc == op.preg,
-        Reuse => reg,
-    };
+    return cons_ok_pure(op.cons, op.preg, loc, reg, slot);
 } by {
     runtime_check();
 }
@@ -423,7 +512,7 @@ fn run_insn(f: const Func&, t: const Target&, o: const Out&, c: Chk&, i: i64, re
             continue;
         }
         let l = lidx(c, loc);
-        if c.cur[l] != op.vreg {
+        if !use_val_ok(c.cur[l], op.vreg) {
             chk_fail(c, err, f"insn {i}: v{op.vreg} read from {loc_name(loc)}, which holds {val_name(c.cur[l])}");
         }
     }
@@ -454,9 +543,7 @@ fn run_insn(f: const Func&, t: const Target&, o: const Out&, c: Chk&, i: i64, re
             if f.ops[j].kind == kind && l >= 0 {
                 // A definition voids the copies of the vreg's last value.
                 for l2 in 0..c.nloc {
-                    if c.cur[l2] == f.ops[j].vreg {
-                        c.cur[l2] = UNK;
-                    }
+                    c.cur[l2] = def_void_cell(c.cur[l2], f.ops[j].vreg);
                 }
                 c.cur[l] = f.ops[j].vreg;
             }
@@ -475,18 +562,20 @@ fn def_ok(f: const Func&, t: const Target&, o: const Out&, c: Chk&, i: i64, j: i
     if !cons_ok(f, t, c, op, loc) {
         chk_fail(c, err, f"insn {i}: def of v{op.vreg} at {loc_name(loc)} breaks its constraint");
     }
-    if op.cons == Cons.Reuse && loc != o.allocs[ins.op_start + op.input] {
+    let in_loc = if op.cons == Cons.Reuse {
+        o.allocs[ins.op_start + op.input]
+    } else {
+        -1
+    };
+    if !reuse_loc_ok(op.cons, loc, in_loc) {
         chk_fail(c, err, f"insn {i}: v{op.vreg} at {loc_name(loc)} is not where operand {op.input} is");
     }
     for k in ins.op_start..ins.op_start + ins.op_count {
-        if k == j || o.allocs[k] != loc {
-            continue;
-        }
-        let other = f.ops[k];
-        if other.kind != Kind.Use && k < j {
+        let col = def_collision_kind(k, j, o.allocs[k] == loc, op.kind, f.ops[k].kind);
+        if col == 1 {
             chk_fail(c, err, f"insn {i}: two defs at {loc_name(loc)}");
         }
-        if other.kind == Kind.Use && op.kind == Kind.EarlyDef {
+        if col == 2 {
             chk_fail(c, err, f"insn {i}: early def v{op.vreg} at {loc_name(loc)}, where a use is read");
         }
     }
@@ -535,7 +624,9 @@ fn check_callee_saved(f: const Func&, t: const Target&, o: const Out&, c: Chk&, 
 
 fn written_ok(t: const Target&, c: Chk&, ed: Edit, listed: bool[>..]&, err: u8[>..]&) {
     let r = ed.to;
-    if ed.from != r && r >= 0 && r < c.np && t.pregs[r].callee_saved && !listed[r] {
+    let is_cs = r >= 0 && r < c.np && t.pregs[r].callee_saved;
+    let is_listed = r >= 0 && r < c.np && listed[r];
+    if !callee_saved_written_ok(ed.from, r, c.np, is_cs, is_listed) {
         chk_fail(c, err, f"r{r} is written by an edit but not listed callee-saved");
         listed[r] = true;
     }

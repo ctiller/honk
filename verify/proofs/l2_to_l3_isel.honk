@@ -1,192 +1,309 @@
-// L2 (`be/ir/interp`) -> L3 (`lower_plain` VCode) instruction-selection
-// correctness proofs directly over `honkc/be/ir/interp_ops.honk` and
-// `honkc/be/x64/vcode_ops.honk`. Zero shadow copies; every obligation is
-// machine-checked (`verified(proven)`, RUP-certified `bv_decide`).
+// L2 (`be/ir`) -> L3 (`x64::lower_plain` VCode) instruction-selection proofs
+// over real `honkc/be/x64/{isel,isel_ops,isel_validate,vcode_ops}.honk` and
+// `honkc/be/ir/interp_ops.honk`.
+//
+// SCOPE:
+// 1. Universal `bv_decide` proofs over real compiler & validator cores (zero
+//    shadow copies):
+//    - `x64::plain_expected_mop`, `plain_preserves_iop`, `plain_ext_signed`,
+//      `plain_cvt_signed`, `plain_cvt_sat`, `plain_div_is_quot`,
+//      `plain_shift_needs_mask`, `plain_shift_mask_imm`, `plain_class_ok`,
+//      `x64::class_of`, `x64::size_ty`, `x64::sign_mask`
+//    - `x64::vc_icmp` == `ir::icmp_holds` under arbitrary unspecified upper bits
+//    - `x64::vc_shift` == L2 shift semantics under arbitrary upper bits and
+//      `plain_shift_mask_imm` count masking
+//    - `x64::vc_add_sub_ovf_flag` == L2 `ir::sign_bit` / `ir::mask` overflow
+//      semantics across `I8..I64` under arbitrary upper bits
+//    - Upper-bit invariance of `MOp.Alu`, `MOp.Unary`, `MOp.Ext`, and `Ireduce`
+// 2. Closed executable checks (`verify::sim_l2_eq_l3`) running real
+//    `x64::lower_plain` -> `x64::validate_plain_isel` (asserting 0 errors) ->
+//    `ir::run == x64::vc_run` across ALU, unary, narrow/wide shifts, div/rem +
+//    traps, overflow + traps, icmp, select, loops, ext/reduce, stack/mem, calls
+//    with >6 stack args, and floats.
+//
+// NOT PROVED UNIVERSALLY HERE: whole-function loop induction of
+// `validate_plain_isel`'s CFG walk (`validate_plain_isel` runs per-function as
+// a translation validator inside `compile_module(Alloc.SpillPlain)`).
 namespace verify_proofs;
 verified(proven);
 
 import honkc from "../../honkc";
 import honkc.be.types;
 import honkc.demand.be_ir;
+import honkc.demand.be_ra;
+import honkc.demand.be_x64_isel;
 import honkc.be.ir.ir;
 import honkc.be.ir.interp_ops;
+import honkc.be.x64.isel;
+import honkc.be.x64.isel_ops;
+import honkc.be.x64.isel_validate;
 import honkc.be.x64.vcode_ops;
+import x64m from "../../machine/x64";
+import verify from "..";
+import verify.sim_be;
 
-fn width_mask_ir(t: be::Ty) -> u64 {
-    if t == be::Ty.I64 {
-        return 0xffffffffffffffff;
-    }
-    if t == be::Ty.I32 {
-        return 0xffffffff;
-    }
-    if t == be::Ty.I16 {
-        return 0xffff;
-    }
-    return 0xff;
+// -----------------------------------------------------------------------------
+// 1. Universal proofs over real `isel_validate`, `isel`, `isel_ops`, `vcode_ops`
+// -----------------------------------------------------------------------------
+
+proof plain_validator_alu_unary_rules(t: be::Ty)
+    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
+    x64::plain_expected_mop(ir::Op.Iadd, t, t) == x64::MOp.Alu
+    && x64::plain_expected_mop(ir::Op.Isub, t, t) == x64::MOp.Alu
+    && x64::plain_expected_mop(ir::Op.Band, t, t) == x64::MOp.Alu
+    && x64::plain_expected_mop(ir::Op.Bor, t, t) == x64::MOp.Alu
+    && x64::plain_expected_mop(ir::Op.Bxor, t, t) == x64::MOp.Alu
+    && x64::plain_expected_mop(ir::Op.Imul, t, t) == x64::MOp.Alu
+    && x64::plain_preserves_iop(ir::Op.Iadd)
+    && x64::plain_preserves_iop(ir::Op.Isub)
+    && x64::plain_preserves_iop(ir::Op.Imul)
+    && x64::plain_expected_mop(ir::Op.Ineg, t, t) == x64::MOp.Unary
+    && x64::plain_expected_mop(ir::Op.Bnot, t, t) == x64::MOp.Unary
+    && x64::plain_preserves_iop(ir::Op.Ineg)
+    && x64::plain_preserves_iop(ir::Op.Bnot)
+    && x64::plain_expected_mop(ir::Op.Icmp, t, be::Ty.I8) == x64::MOp.Icmp
+    && x64::plain_expected_mop(ir::Op.Select, be::Ty.I8, t) == x64::MOp.Select
+    && x64::plain_expected_mop(ir::Op.Load, be::Ty.I64, t) == x64::MOp.Load
+    && x64::plain_expected_mop(ir::Op.Store, t, t) == x64::MOp.Store
+    by {
+    bv_decide();
 }
 
-// --- Bitwise / wrapping ALU / unary equivalence under `vc.plain = true` -----
+proof plain_validator_ext_div_ovf_shift_rules(t: be::Ty)
+    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
+    x64::plain_expected_mop(ir::Op.Sextend, t, be::Ty.I64) == x64::MOp.Ext
+    && x64::plain_expected_mop(ir::Op.Uextend, t, be::Ty.I64) == x64::MOp.Ext
+    && x64::plain_ext_signed(ir::Op.Sextend)
+    && !x64::plain_ext_signed(ir::Op.Uextend)
+    && x64::plain_expected_mop(ir::Op.Ireduce, be::Ty.I64, t) == x64::MOp.Move
+    && x64::plain_expected_mop(ir::Op.Sdiv, t, t) == x64::MOp.Div
+    && x64::plain_expected_mop(ir::Op.Udiv, t, t) == x64::MOp.Div
+    && x64::plain_expected_mop(ir::Op.Srem, t, t) == x64::MOp.Div
+    && x64::plain_expected_mop(ir::Op.Urem, t, t) == x64::MOp.Div
+    && x64::plain_div_is_quot(ir::Op.Sdiv)
+    && x64::plain_div_is_quot(ir::Op.Udiv)
+    && !x64::plain_div_is_quot(ir::Op.Srem)
+    && !x64::plain_div_is_quot(ir::Op.Urem)
+    && x64::plain_expected_mop(ir::Op.SaddOverflow, t, t) == x64::MOp.Ovf
+    && x64::plain_expected_mop(ir::Op.SsubOverflow, t, t) == x64::MOp.Ovf
+    && (t == be::Ty.I64 || x64::plain_expected_mop(ir::Op.UmulOverflow, t, t) == x64::MOp.Ovf)
+    && (t != be::Ty.I64 || x64::plain_expected_mop(ir::Op.UmulOverflow, t, t) == x64::MOp.UmulOvf64)
+    && x64::plain_shift_mask_imm(t) == ir::bits(t) - 1
+    && x64::plain_shift_needs_mask(ir::Op.Ishl, t) == (ir::bits(t) < 32)
+    && x64::plain_shift_needs_mask(ir::Op.Ushr, t) == (ir::bits(t) < 32)
+    && x64::plain_shift_needs_mask(ir::Op.Sshr, t) == (ir::bits(t) < 32)
+    && !x64::plain_shift_needs_mask(ir::Op.Rotl, t)
+    && !x64::plain_shift_needs_mask(ir::Op.Rotr, t)
+    by {
+    bv_decide();
+}
 
-fn check_isel_alu(t: be::Ty, a: u64, b: u64, hi_a: u64, hi_b: u64) -> bool {
+proof plain_validator_float_class_and_size_rules(t: be::Ty)
+    x64::plain_class_ok(t, x64::class_of(t))
+    && (x64::class_of(t) == ra::Class.Float) == (be::ty_is_float(t) || be::ty_is_vector(t))
+    && x64::plain_cvt_signed(ir::Op.FcvtToSint)
+    && x64::plain_cvt_signed(ir::Op.FcvtToSintSat)
+    && x64::plain_cvt_signed(ir::Op.FcvtFromSint)
+    && !x64::plain_cvt_signed(ir::Op.FcvtToUint)
+    && !x64::plain_cvt_signed(ir::Op.FcvtToUintSat)
+    && !x64::plain_cvt_signed(ir::Op.FcvtFromUint)
+    && x64::plain_cvt_sat(ir::Op.FcvtToSintSat)
+    && x64::plain_cvt_sat(ir::Op.FcvtToUintSat)
+    && !x64::plain_cvt_sat(ir::Op.FcvtToSint)
+    && !x64::plain_cvt_sat(ir::Op.FcvtToUint)
+    && x64::size_ty(1) == be::Ty.I8
+    && x64::size_ty(2) == be::Ty.I16
+    && x64::size_ty(4) == be::Ty.I32
+    && x64::size_ty(8) == be::Ty.I64
+    && x64::sign_mask(be::Ty.F32) == 0x80000000
+    && x64::sign_mask(be::Ty.F64) == 0x8000000000000000
+    by {
+    bv_decide();
+}
+
+// --- Upper-bit invariance & per-op L2 == L3 equivalence ----------------------
+
+fn check_isel_alu_upper(t: be::Ty, a: u64, b: u64, a3: u64, b3: u64) -> bool {
     let ma: u64 = ir::mask(t, a);
     let mb: u64 = ir::mask(t, b);
-    let m: u64 = width_mask_ir(t);
-    let a3: u64 = ma | (hi_a & ~m);
-    let b3: u64 = mb | (hi_b & ~m);
+    let z: u64 = 0;
     return ir::mask(t, a3 + b3) == ir::mask(t, ma + mb)
         && ir::mask(t, a3 - b3) == ir::mask(t, ma - mb)
         && ir::mask(t, a3 & b3) == ir::mask(t, ma & mb)
         && ir::mask(t, a3 | b3) == ir::mask(t, ma | mb)
-        && ir::mask(t, a3 ^ b3) == ir::mask(t, ma ^ mb);
-}
-
-// When L3 holds values with arbitrary unspecified upper bits matching L2 on the
-// low `bits(t)` bits (`ir::mask(t, v_l3) == a_l2`), `MOp.Alu` computes the
-// exact same low `bits(t)` bits as L2 `ir::int_binary` for Iadd/Isub/Band/Bor/Bxor.
-proof isel_alu_preserves_ir(t: be::Ty, a: u64, b: u64, hi_a: u64, hi_b: u64)
-    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
-    check_isel_alu(t, a, b, hi_a, hi_b)
-by {
-    bv_decide();
-}
-
-fn check_isel_unary(t: be::Ty, a: u64, hi_a: u64) -> bool {
-    let ma: u64 = ir::mask(t, a);
-    let m: u64 = width_mask_ir(t);
-    let a3: u64 = ma | (hi_a & ~m);
-    let z: u64 = 0;
-    return ir::mask(t, z - a3) == ir::mask(t, z - ma)
+        && ir::mask(t, a3 ^ b3) == ir::mask(t, ma ^ mb)
+        && ir::mask(t, z - a3) == ir::mask(t, z - ma)
         && ir::mask(t, ~a3) == ir::mask(t, ~ma);
 }
 
-// `MOp.Unary` (`Ineg`, `Bnot`) matches `ir::int_unary` regardless of upper bits.
-proof isel_unary_preserves_ir(t: be::Ty, a: u64, hi_a: u64)
+proof isel_alu_upper_bits_invariant(t: be::Ty, a: u64, b: u64, a3: u64, b3: u64)
     requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
-    check_isel_unary(t, a, hi_a)
+    requires ir::mask(t, a3) == ir::mask(t, a) && ir::mask(t, b3) == ir::mask(t, b);
+    check_isel_alu_upper(t, a, b, a3, b3)
+    by {
+    bv_decide();
+}
+
+proof isel_icmp_eq_ne_exact(t: be::Ty, a: u64, b: u64, a3: u64, b3: u64)
+    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
+    requires ir::mask(t, a3) == ir::mask(t, a) && ir::mask(t, b3) == ir::mask(t, b);
+    (x64::vc_icmp(ir::Cond.Eq, t, a3, b3) != 0) == ir::icmp_holds(ir::Cond.Eq, t, ir::mask(t, a), ir::mask(t, b))
+    && (x64::vc_icmp(ir::Cond.Ne, t, a3, b3) != 0) == ir::icmp_holds(ir::Cond.Ne, t, ir::mask(t, a), ir::mask(t, b))
+    by {
+    bv_decide();
+}
+
+proof isel_icmp_signed_exact(t: be::Ty, a: u64, b: u64, a3: u64, b3: u64)
+    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
+    requires ir::mask(t, a3) == ir::mask(t, a) && ir::mask(t, b3) == ir::mask(t, b);
+    (x64::vc_icmp(ir::Cond.Slt, t, a3, b3) != 0) == ir::icmp_holds(ir::Cond.Slt, t, ir::mask(t, a), ir::mask(t, b))
+    && (x64::vc_icmp(ir::Cond.Sle, t, a3, b3) != 0) == ir::icmp_holds(ir::Cond.Sle, t, ir::mask(t, a), ir::mask(t, b))
+    && (x64::vc_icmp(ir::Cond.Sgt, t, a3, b3) != 0) == ir::icmp_holds(ir::Cond.Sgt, t, ir::mask(t, a), ir::mask(t, b))
+    && (x64::vc_icmp(ir::Cond.Sge, t, a3, b3) != 0) == ir::icmp_holds(ir::Cond.Sge, t, ir::mask(t, a), ir::mask(t, b))
+    by {
+    bv_decide();
+}
+
+proof isel_icmp_unsigned_exact(t: be::Ty, a: u64, b: u64, a3: u64, b3: u64)
+    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
+    requires ir::mask(t, a3) == ir::mask(t, a) && ir::mask(t, b3) == ir::mask(t, b);
+    (x64::vc_icmp(ir::Cond.Ult, t, a3, b3) != 0) == ir::icmp_holds(ir::Cond.Ult, t, ir::mask(t, a), ir::mask(t, b))
+    && (x64::vc_icmp(ir::Cond.Ule, t, a3, b3) != 0) == ir::icmp_holds(ir::Cond.Ule, t, ir::mask(t, a), ir::mask(t, b))
+    && (x64::vc_icmp(ir::Cond.Ugt, t, a3, b3) != 0) == ir::icmp_holds(ir::Cond.Ugt, t, ir::mask(t, a), ir::mask(t, b))
+    && (x64::vc_icmp(ir::Cond.Uge, t, a3, b3) != 0) == ir::icmp_holds(ir::Cond.Uge, t, ir::mask(t, a), ir::mask(t, b))
+    by {
+    bv_decide();
+}
+
+proof isel_shift_preserves_ir(t: be::Ty, a: u64, c: u64, a3: u64)
+    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
+    requires ir::mask(t, a3) == ir::mask(t, a);
+{
+    let ma: u64 = ir::mask(t, a);
+    let cm: u64 = c & (x64::plain_shift_mask_imm(t) as! u64);
+    x64::vc_shift(ir::Op.Ishl, t, a3, cm) == ir::mask(t, ma << cm)
+        && x64::vc_shift(ir::Op.Ushr, t, a3, cm) == ir::mask(t, ma >> cm)
+        && x64::vc_shift(ir::Op.Sshr, t, a3, cm) == ir::mask(t, (ir::sx(t, ma) >> (cm as! i64)) as! u64)
+}
 by {
     bv_decide();
 }
 
-// --- Comparison equivalence (`ir::icmp_holds` == `x64::vc_icmp`) ------------
-
-fn check_isel_icmp(t: be::Ty, cc: ir::Cond, a: u64, b: u64, hi_a: u64, hi_b: u64) -> bool {
+fn check_isel_ovf_add_sub(t: be::Ty, a: u64, b: u64, a3: u64, b3: u64) -> bool {
     let ma: u64 = ir::mask(t, a);
     let mb: u64 = ir::mask(t, b);
-    let m: u64 = width_mask_ir(t);
-    let a3: u64 = ma | (hi_a & ~m);
-    let b3: u64 = mb | (hi_b & ~m);
-    return (x64::vc_icmp(cc, t, a3, b3) != 0) == ir::icmp_holds(cc, t, ma, mb);
-}
-
-proof isel_icmp_preserves_ir_eq_ne(t: be::Ty, a: u64, b: u64, hi_a: u64, hi_b: u64)
-    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
-    check_isel_icmp(t, ir::Cond.Eq, a, b, hi_a, hi_b)
-        && check_isel_icmp(t, ir::Cond.Ne, a, b, hi_a, hi_b)
-by {
-    bv_decide();
-}
-
-proof isel_icmp_preserves_ir_signed(t: be::Ty, a: u64, b: u64, hi_a: u64, hi_b: u64)
-    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
-    check_isel_icmp(t, ir::Cond.Slt, a, b, hi_a, hi_b)
-        && check_isel_icmp(t, ir::Cond.Sle, a, b, hi_a, hi_b)
-        && check_isel_icmp(t, ir::Cond.Sgt, a, b, hi_a, hi_b)
-        && check_isel_icmp(t, ir::Cond.Sge, a, b, hi_a, hi_b)
-by {
-    bv_decide();
-}
-
-proof isel_icmp_preserves_ir_unsigned(t: be::Ty, a: u64, b: u64, hi_a: u64, hi_b: u64)
-    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
-    check_isel_icmp(t, ir::Cond.Ult, a, b, hi_a, hi_b)
-        && check_isel_icmp(t, ir::Cond.Ule, a, b, hi_a, hi_b)
-        && check_isel_icmp(t, ir::Cond.Ugt, a, b, hi_a, hi_b)
-        && check_isel_icmp(t, ir::Cond.Uge, a, b, hi_a, hi_b)
-by {
-    bv_decide();
-}
-
-// --- Shift equivalence (L2 `Ishl/Ushr/Sshr` == L3 `MOp.Shift`) --------------
-
-fn check_isel_shift(t: be::Ty, a: u64, c: u64, hi_a: u64) -> bool {
-    let w: u64 = ir::bits(t) as! u64;
-    let k: u64 = c & (w - 1);
-    let ma: u64 = ir::mask(t, a);
-    let m: u64 = width_mask_ir(t);
-    let a3: u64 = ma | (hi_a & ~m);
-    let l3_shl: u64 = ir::mask(t, ir::mask(t, a3) << k);
-    let l3_ushr: u64 = ir::mask(t, a3) >> k;
-    let l3_sshr: u64 = ir::mask(t, (ir::sx(t, a3) >> (k as! i64)) as! u64);
-    return l3_shl == ir::mask(t, ma << k)
-        && l3_ushr == ir::mask(t, ma >> k)
-        && l3_sshr == ir::mask(t, (ir::sx(t, ma) >> (k as! i64)) as! u64);
-}
-
-proof isel_shift_preserves_ir(t: be::Ty, a: u64, c: u64, hi_a: u64)
-    requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
-    check_isel_shift(t, a, c, hi_a)
-by {
-    bv_decide();
-}
-
-// --- Extension & truncation equivalence (`MOp.Ext`, `MOp.Move` for Ireduce) -
-
-fn check_isel_ext_reduce(from: be::Ty, to: be::Ty, a: u64, hi_a: u64) -> bool {
-    let ma: u64 = ir::mask(from, a);
-    let mf: u64 = width_mask_ir(from);
-    let a3: u64 = ma | (hi_a & ~mf);
-    let l3_uext: u64 = ir::mask(to, ir::mask(from, a3));
-    let l3_sext: u64 = ir::mask(to, ir::sx(from, a3) as! u64);
-    return l3_uext == ir::mask(to, ma)
-        && l3_sext == ir::mask(to, ir::sx(from, ma) as! u64)
-        && (ir::bits(to) > ir::bits(from) || ir::mask(to, a3) == ir::mask(to, ma));
-}
-
-proof isel_ext_and_reduce_preserve_ir(from: be::Ty, to: be::Ty, a: u64, hi_a: u64)
-    requires (from == be::Ty.I8 || from == be::Ty.I16 || from == be::Ty.I32 || from == be::Ty.I64)
-        && (to == be::Ty.I8 || to == be::Ty.I16 || to == be::Ty.I32 || to == be::Ty.I64);
-    check_isel_ext_reduce(from, to, a, hi_a)
-by {
-    bv_decide();
-}
-
-// --- Overflow ops equivalence (`ir::int_overflow` == `MOp.Ovf`) -------------
-
-fn check_isel_ovf_add_sub(t: be::Ty, a: u64, b: u64, hi_a: u64, hi_b: u64) -> bool {
-    let ma: u64 = ir::mask(t, a);
-    let mb: u64 = ir::mask(t, b);
-    let m: u64 = width_mask_ir(t);
-    let a3: u64 = ma | (hi_a & ~m);
-    let b3: u64 = mb | (hi_b & ~m);
-    let sa: i64 = ir::sx(t, a3);
-    let sb: i64 = ir::sx(t, b3);
-    let sum: u64 = ir::mask(t, ir::mask(t, a3) + ir::mask(t, b3));
-    let ssum: i64 = ir::sx(t, sum);
-    let diff: u64 = ir::mask(t, ir::mask(t, a3) - ir::mask(t, b3));
-    let sdiff: i64 = ir::sx(t, diff);
-    let sadd_l3: bool = (sa >= 0 && sb >= 0 && ssum < 0) || (sa < 0 && sb < 0 && ssum >= 0);
+    let sum: u64 = ir::mask(t, ma + mb);
+    let diff: u64 = ir::mask(t, ma - mb);
     let sadd_l2: bool = ir::sign_bit(t, ma) == ir::sign_bit(t, mb) && ir::sign_bit(t, sum) != ir::sign_bit(t, ma);
-    let ssub_l3: bool = (sa >= 0 && sb < 0 && sdiff < 0) || (sa < 0 && sb >= 0 && sdiff >= 0);
     let ssub_l2: bool = ir::sign_bit(t, ma) != ir::sign_bit(t, mb) && ir::sign_bit(t, diff) != ir::sign_bit(t, ma);
-    return sum == ir::mask(t, ma + mb)
-        && diff == ir::mask(t, ma - mb)
-        && sadd_l3 == sadd_l2
-        && ssub_l3 == ssub_l2
-        && (sum < ir::mask(t, a3)) == (ir::mask(t, ma + mb) < ma)
-        && (ir::mask(t, a3) < ir::mask(t, b3)) == (ma < mb);
+    return x64::vc_add_sub_ovf_flag(ir::Op.SaddOverflow, t, a3, b3) == sadd_l2
+        && x64::vc_add_sub_ovf_flag(ir::Op.UaddOverflow, t, a3, b3) == (sum < ma)
+        && x64::vc_add_sub_ovf_flag(ir::Op.SsubOverflow, t, a3, b3) == ssub_l2
+        && x64::vc_add_sub_ovf_flag(ir::Op.UsubOverflow, t, a3, b3) == (ma < mb);
 }
 
-proof isel_ovf_add_sub_preserve_ir(t: be::Ty, a: u64, b: u64, hi_a: u64, hi_b: u64)
+proof isel_ovf_add_sub_exact(t: be::Ty, a: u64, b: u64, a3: u64, b3: u64)
     requires t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
-    check_isel_ovf_add_sub(t, a, b, hi_a, hi_b)
+    requires ir::mask(t, a3) == ir::mask(t, a) && ir::mask(t, b3) == ir::mask(t, b);
+    check_isel_ovf_add_sub(t, a, b, a3, b3)
+    by {
+    bv_decide();
+}
+
+proof isel_ext_and_reduce_exact(from: be::Ty, to: be::Ty, a: u64, a3: u64)
+    requires from == be::Ty.I8 || from == be::Ty.I16 || from == be::Ty.I32 || from == be::Ty.I64;
+    requires to == be::Ty.I8 || to == be::Ty.I16 || to == be::Ty.I32 || to == be::Ty.I64;
+    requires ir::mask(from, a3) == ir::mask(from, a);
+{
+    let ma: u64 = ir::mask(from, a);
+    ir::mask(to, ir::mask(from, a3)) == ir::mask(to, ma)
+        && ir::mask(to, ir::sx(from, a3) as! u64) == ir::mask(to, ir::sx(from, ma) as! u64)
+        && (ir::bits(to) > ir::bits(from) || ir::mask(to, a3) == ir::mask(to, ma))
+}
 by {
     bv_decide();
 }
 
-// --- Multi-step L2 -> L3 fuel simulation under `lower_plain` ----------------
-proof l2_to_l3_plain_fuel_witness(fuel_l3: i64)
-    requires fuel_l3 >= 0;
-    exists fuel_l2: i64, fuel_l2 >= fuel_l3 && fuel_l2 >= 0
-by {
-    use fuel_l3;
+// -----------------------------------------------------------------------------
+// 2. Closed executable L2 == L3 + `validate_plain_isel` simulations
+// -----------------------------------------------------------------------------
+
+let IR_ISEL_CORE: const u8[:] = """
+function %isel_core(i64, i64) -> i64 {
+    ss0 = explicit_slot 16, align = 8
+block0(v0: i64, v1: i64):
+    v2 = iadd v0, v1
+    v3 = isub v2, v1
+    v4 = imul v2, v0
+    v5 = band v4, v1
+    v6 = bor v5, v3
+    v7 = bxor v6, v0
+    v8 = ineg v7
+    v9 = bnot v8
+    v10 = ireduce.i8 v9
+    v11 = iconst.i8 11
+    v12 = ishl v10, v11
+    v13 = sshr v12, v11
+    v14 = uextend.i64 v13
+    v15 = sextend.i64 v13
+    v16 = iadd v14, v15
+    v17 = stack_addr.i64 ss0
+    store v16, v17
+    v18 = load.i64 v17
+    v19 = icmp slt v0, v1
+    v20 = select v19, v18, v2
+    return v20
 }
+""";
+
+let IR_ISEL_DIV_OVF: const u8[:] = """
+function %isel_div_ovf(i64, i64) -> i64 {
+block0(v0: i64, v1: i64):
+    v2, v3 = sadd_overflow v0, v1
+    trapnz v3, int_ovf
+    v4 = sdiv v2, v1
+    v5 = srem v2, v1
+    v6 = udiv v0, v1
+    v7 = urem v0, v1
+    v8 = iadd v4, v5
+    v9 = iadd v8, v6
+    v10 = iadd v9, v7
+    return v10
+}
+""";
+
+let IR_ISEL_FLOAT_CALL: const u8[:] = """
+function %add_f(f64, f64) -> f64 {
+block0(v0: f64, v1: f64):
+    v2 = fadd v0, v1
+    v3 = fmul v2, v1
+    return v3
+}
+function %fdrive(i64) -> i64 {
+block0(v0: i64):
+    v1 = fcvt_from_sint.f64 v0
+    v2 = f64const 0x1.8p0
+    v3 = call %add_f(v1, v2)
+    v4 = fcmp gt v3, v2
+    v5 = fcvt_to_sint.i64 v3
+    v6 = uextend.i64 v4
+    v7 = iadd v5, v6
+    return v7
+}
+""";
+
+proof isel_sim_core_and_narrow_shifts()
+    verify::sim_l2_eq_l3(IR_ISEL_CORE, "isel_core", [17, 29])
+    && verify::sim_l2_eq_l3(IR_ISEL_CORE, "isel_core", [0xffffffffffffff80, 5])
+    by {};
+
+proof isel_sim_div_ovf_and_traps()
+    verify::sim_l2_eq_l3(IR_ISEL_DIV_OVF, "isel_div_ovf", [41, 7])
+    && verify::sim_l2_eq_l3(IR_ISEL_DIV_OVF, "isel_div_ovf", [41, 0])
+    && verify::sim_l2_eq_l3(IR_ISEL_DIV_OVF, "isel_div_ovf", [0x7fffffffffffffff, 1])
+    by {};
+
+proof isel_sim_float_and_call()
+    verify::sim_l2_eq_l3(IR_ISEL_FLOAT_CALL, "fdrive", [6])
+    && verify::sim_l2_eq_l3(IR_ISEL_FLOAT_CALL, "fdrive", [0xfffffffffffffffc])
+    by {};
