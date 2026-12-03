@@ -1,12 +1,19 @@
 // Sinking (Validated). A pure instruction whose every use lies in one
 // other block S, where S's only predecessor is the instruction's own
 // block B (and B's terminator does not use it), moves to the start of
-// S: it then runs only on the path that needs it. This is what takes a
+// S: it then runs only on the path that needs it. (Uses in several
+// blocks, or in one further on: S is the successor that dominates them
+// all, sink_child, and from S it may move on the same way.) This is what
+// takes a
 // failed check's message arguments (constants and addresses be/lower
-// computes before the branch) out of the hot path. Facts go with the
-// move (licm's rule), and vpass.honk's licm_check validates it: the
-// moved instructions are pure and fact-free and everything else keeps
-// its order; the verifier then checks that definitions still dominate.
+// computes before the branch) out of the hot path. A load moves the same
+// way when nothing after it in B may write memory (quiet_op, then a jump
+// or a brif): at the start of S it reads what it read (a record's fields
+// read ahead of the test that decides whether they are wanted, each a
+// cache line, are then read past it). Facts go with the move (licm's
+// rule), and vpass.honk's licm_check validates it: the moved instructions
+// are pure or such loads and fact-free and everything else keeps its
+// order; the verifier then checks that definitions still dominate.
 namespace beopt;
 import demand.be_ir;
 import demand.be_opt;
@@ -52,6 +59,12 @@ fn sink_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
             i = x.next;
         }
     }
+    // For values used in several blocks, once one is met: the dominator
+    // tree and each value's uses' nearest common dominator (sink_doms).
+    var have_dom = false;
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    var ncd: i64[>..<] = [];
     var order: i64[>..<] = [];
     for k in 0..fr.layout.n {
         let b = ir::at(fr.layout, k);
@@ -65,11 +78,20 @@ fn sink_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
             i = ir::Ir::insts()[i].next;
         }
         var n = order.len;
+        // Whether nothing after the instruction at n may write memory.
+        var quiet = true;
         while n > 0 {
             n -= 1;
             let x = ir::Ir::insts()[order[n]];
-            // (A test of the validator, Config.break_pass, also moves loads.)
-            if !(pure_op(x.op) || (x.op == ir::Op.Load && cfg.break_pass == PASS_SINK)) || x.results.n == 0 {
+            let was = quiet;
+            let stays = if n == order.len - 1 {
+                x.op == ir::Op.Jump || x.op == ir::Op.Brif
+            } else {
+                quiet_op(x.op)
+            };
+            quiet = quiet && stays;
+            // (A test of the validator, Config.break_pass, moves any load.)
+            if !(pure_op(x.op) || (x.op == ir::Op.Load && (was || cfg.break_pass == PASS_SINK))) || x.results.n == 0 {
                 continue;
             }
             var dest = -1;
@@ -79,6 +101,23 @@ fn sink_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
                     dest = -2;
                 } else if u >= 0 && dest == -1 {
                     dest = u;
+                }
+            }
+            if (dest == -2 && x.results.n == 1 || dest >= 0 && dest != b && !has(succ, dest)) && cfg.break_pass != PASS_SINK {
+                // Used in several blocks, or in one further on: the
+                // successor that dominates them (from there it may go on).
+                if !have_dom {
+                    sink_doms(f, rpo, idom, ncd);
+                    have_dom = true;
+                }
+                let d = if dest == -2 {
+                    ncd[ir::at(x.results, 0) - fr.vbase]
+                } else {
+                    dest - fr.bbase
+                };
+                let c = sink_child(rpo, idom, d, b - fr.bbase);
+                if c >= 0 {
+                    dest = c + fr.bbase;
                 }
             }
             if dest < 0 || dest == b || npred[dest - fr.bbase] != 1 || !has(succ, dest) {
@@ -149,6 +188,81 @@ fn move_to_start(i: i64, b: i64) / { ir::Ir } {
     ir::Ir::insts()[i].next = ir::Ir::blocks()[b].first;
     ir::Ir::insts()[i].blk = b;
     ir::Ir::blocks()[b].first = i;
+} by {
+    runtime_check();
+}
+
+// f's reverse postorder numbers and immediate dominators (local), and per
+// value (local) the nearest block that dominates every block using it
+// (as note_use counts uses): -1 for no use, -3 with a use in a block
+// nothing reaches.
+fn sink_doms(f: i64, rpo: i64[>..<]&, idom: i64[>..<]&, ncd: i64[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var order: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    ncd.resize(fr.nvals, -1);
+    for k in 0..fr.layout.n {
+        let g = ir::at(fr.layout, k);
+        var i = ir::Ir::blocks()[g].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            for j in 0..x.args.n {
+                sink_dom_use(rpo, idom, ncd, ir::at(x.args, j) - fr.vbase, g - fr.bbase);
+            }
+            for c in x.calls.first..x.calls.first + x.calls.n {
+                let a = ir::Ir::calls()[c].args;
+                for j in 0..a.n {
+                    sink_dom_use(rpo, idom, ncd, ir::at(a, j) - fr.vbase, g - fr.bbase);
+                }
+            }
+            i = x.next;
+        }
+    }
+} by {
+    runtime_check();
+}
+
+fn sink_dom_use(rpo: const i64[:], idom: const i64[:], ncd: i64[>..<]&, v: i64, b: i64) {
+    if rpo[b] < 0 || ncd[v] == -3 {
+        ncd[v] = -3;
+        return;
+    }
+    if ncd[v] < 0 {
+        ncd[v] = b;
+        return;
+    }
+    var a = ncd[v];
+    var c = b;
+    while a != c {
+        while rpo[a] > rpo[c] {
+            a = idom[a];
+        }
+        while rpo[c] > rpo[a] {
+            c = idom[c];
+        }
+    }
+    ncd[v] = a;
+} by {
+    runtime_check();
+}
+
+// The block b immediately dominates on the way down to d (a value's
+// uses' common dominator, as sink_doms gives it), which dominates every
+// use then; -1 if d is b, or not below it, or far below.
+fn sink_child(rpo: const i64[:], idom: const i64[:], d: i64, b: i64) -> i64 {
+    if d < 0 || d == b || rpo[b] < 0 {
+        return -1;
+    }
+    var c = d;
+    var steps = 0;
+    while rpo[c] > rpo[b] && steps < 256 {
+        if idom[c] == b {
+            return c;
+        }
+        c = idom[c];
+        steps += 1;
+    }
+    return -1;
 } by {
     runtime_check();
 }
