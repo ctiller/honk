@@ -12,6 +12,7 @@ import demand.be_lower;
 import be.types;
 import be.ir.ir;
 import be.ir.build;
+import be.ir.facts;
 import .state;
 import .facts;
 import .vars;
@@ -30,6 +31,7 @@ import .rz;
 import .adt;
 import .img;
 import .rel;
+import .pool_once;
 import .rimg;
 import .ew;
 import .place;
@@ -142,24 +144,30 @@ fn null_word(o: i64) -> i64 {
 
 // Copies the fixed value of type t (holding no self-relative reference)
 // at src to dst: field by field and element by element, each leaf with
-// its own width, when it is small. A value is often copied just after it
-// was built aside leaf by leaf; a wider load over narrower stores cannot
-// be forwarded from them (a stall), and mem2reg promotes a slot only
-// where loads match the stores. Bytes between leaves go as bytes.
+// its own width, when copy_bytes would copy it inline. A value is often
+// copied just after it was built aside leaf by leaf, or read field by
+// field just after it was copied (`let x = table[i]`, then x.a and x.b):
+// a load over stores of other widths or at other offsets cannot be
+// forwarded from them (a stall; a packed record's fields sit at any
+// offset, so copied a word at a time most of its fields read that way),
+// and be/opt forwards a copy and mem2reg promotes a slot only where
+// loads match the stores. Bytes between leaves go as bytes.
 fn copy_fixed(dst: i64, src: i64, t: i64) {
     let n = size_of(t);
-    if n > 64 || leaf_count(t, 0) > 16 {
+    if n > COPY_INLINE || leaf_count(t, 0) > COPY_LEAVES {
         copy_bytes(dst, src, n);
         return;
     }
     copy_leaves(dst, src, t, 0, 0);
 }
 
-// The leaves copy_leaves copies a value of type t in (17 or more past
-// what it takes).
+let COPY_LEAVES: i64 = 128;   // the most leaves copy_fixed copies one by one
+
+// The leaves copy_leaves copies a value of type t in (more than
+// COPY_LEAVES past what it takes).
 fn leaf_count(t: i64, depth: i64) -> i64 {
     if depth > 4 {
-        return 17;
+        return COPY_LEAVES + 1;
     }
     let ty, sc = scalar(t);
     if sc && be::ty_size(ty) == size_of(t) {
@@ -178,13 +186,13 @@ fn leaf_count(t: i64, depth: i64) -> i64 {
         },
         Array a => {
             if a.akind != core::ArrayKind.Fixed || a.size < 0 || a.size > 16 {
-                return 17;
+                return COPY_LEAVES + 1;
             }
             return a.size * leaf_count(a.sub, depth + 1);
         },
         Variant v => {
             if v.variant < 0 {
-                return 17;
+                return COPY_LEAVES + 1;
             }
             let fields, ftypes = variant_fields(v.adt, v.variant);
             var c = 0;
@@ -196,7 +204,7 @@ fn leaf_count(t: i64, depth: i64) -> i64 {
             return c;
         },
         _ => {
-            return 17;
+            return COPY_LEAVES + 1;
         },
     }
 } by {
@@ -549,6 +557,72 @@ fn indexed(obj: i64) -> i64, i64, i64 {
     let a, t = place_deref(obj);
     let e, l = elems_len(a, t);
     return t, e, l;
+} by {
+    runtime_check();
+}
+
+// The elements' address and length of the handler storage array node obj
+// names (storage_array; its header at a), and whether it is one. Its
+// header is in memory while the capability is held, and its elements
+// never move (§13.1), so their address reads the same all through the
+// call: a loop indexing the array reads it once (be/opt's licm, cse), and
+// its length again.
+fn storage_elems(obj: i64, a: i64, t: i64) -> i64, i64, bool {
+    if !storage_array(obj, t) {
+        return 0, 0, false;
+    }
+    let e = invariant (load64(a, 0));
+    ir::inst_fact(ir::Ir::values()[e].at, ir::FactKind.NoTrap, ir::Tier.Proven);
+    let l = load64(a, 8);
+    ir::inst_fact(ir::Ir::values()[l].at, ir::FactKind.NoTrap, ir::Tier.Proven);
+    return e, l, true;
+} by {
+    runtime_check();
+}
+
+// Whether node obj (of type t) names a resizable array of a handler's
+// own storage from code its capability runs: a field of the handler's
+// argument (`__i<n>_arg_<name>`, le's name for it), as the handler's
+// accessor returns it (`&s.insts`) and as that reads where the accessor
+// is expanded in place; or a call of the accessor
+// (`__honk_op_<capability>___i<n>_<member>`, le_lower2.honk).
+fn storage_array(obj: i64, t: i64) -> bool {
+    let ak, sub, isarr = array_kind(t);
+    if !isarr || (ak != core::ArrayKind.Grow && ak != core::ArrayKind.GrowShrink) {
+        return false;
+    }
+    var name = 0;
+    var o = obj;
+    match core::Core::nodes()[o].kind {
+        Unary u => {
+            o = u.expr;
+        },
+        _ => {},
+    }
+    match core::Core::nodes()[o].kind {
+        Dot d => {
+            match core::Core::nodes()[d.obj].kind {
+                Ident x => {
+                    let nm = core::text(x.name);
+                    return core::starts_with(nm, "__i") && core::find_from(nm, "_arg_", 3) >= 0;
+                },
+                _ => {},
+            }
+        },
+        Call c => {
+            let ci = core::Core::nodes()[o].call_info;
+            if core::len(c.args) == 0 && ci >= 0 && core::Core::callinfos()[ci].spec_ >= 0 {
+                name = core::Core::functions()[core::spec_at(core::Core::callinfos()[ci].spec_).sf].qname;
+            }
+        },
+        _ => {},
+    }
+    if name == 0 {
+        return false;
+    }
+    let q = core::text(name);
+    let at = core::find_from(q, "__honk_op_", 0);
+    return at >= 0 && core::find_from(q, "__i", at + 10) >= 0;
 } by {
     runtime_check();
 }
