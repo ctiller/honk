@@ -237,72 +237,165 @@ fn emit_reprefix(sp: i64, dd: Dst, base: i64, cnt: i64) {
     runtime_check();
 }
 
-fn emit_rf_check(callee: i64) {
+fn cscope_has_matching_ib_rf(callee: i64) -> bool {
+    var i = cg::Cg::cscopes().len - 1;
+    while i >= 0 {
+        let sc = cg::Cg::cscopes()[i];
+        if sc.kind == SC_IB && sc.ibspec >= 0 && spec_return_id(sc.ibspec) >= 0 {
+            if callee < 0 || core::contains(core::spec_at(callee).needs, sc.ibspec) {
+                return true;
+            }
+        }
+        if sc.kind == SC_FN {
+            break;
+        }
+        i -= 1;
+    }
+    return false;
+} by {
+    runtime_check();
+}
+
+fn cscope_needs_rf_check(callee: i64) -> bool {
+    if cg::Cg::st().norfcheck {
+        return false;
+    }
+    let cur = cg::Cg::st().curspec;
+    let cix = sar_cur_ix();
+    let hasrf = cix >= 0 && cg::Cg::sinfos()[cix].hasrf;
+    let cthunk_rf = cix >= 0 && cg::Cg::sinfos()[cix].cthunk_rf;
+    let cur_rf = cur >= 0 && (spec_return_id(cur) >= 0 || hasrf);
+    if cg::Cg::st().in_cthunk {
+        return cscope_has_matching_ib_rf(callee) || cur_rf || (cur >= 0 && cthunk_rf);
+    }
+    if cur_rf {
+        return true;
+    }
+    return cscope_has_matching_ib_rf(callee);
+} by {
+    runtime_check();
+}
+
+fn emit_rf_ib_land(si: i64, ibsp: i64, tid: i64) {
+    ensure_from_channels(ibsp);
+    l(f"if (gs_rf == {tid}) {{");
+    cg::Cg::st().ind += 1;
+    l("gs_rf = 0;");
+    let dd = cg::Cg::cscopes()[si].dst;
+    let rets = core::spec_at(ibsp).rets;
+    if core::len(rets) == 1 {
+        let rt = core::at(rets, 0);
+        if dd.k != DstKind.Discard && !is_void_t(rt) && !needs_result_location(rt) {
+            if is_bytes_t(rt) {
+                let top0 = scope_top0(si);
+                let fv = str_of(f"gs_fval_{tid}_0");
+                land_value(dd.s, top0, fv, rt, dd.lenlv);
+                if is_resz(rt) {
+                    l(f"{str_text(dd.lenlv)} = gs_lret_{tid}_0;");
+                }
+            } else if dd.k == DstKind.LValue {
+                l(f"{str_text(dd.s)} = gs_lret_{tid}_0;");
+            }
+        }
+    }
+    cg::Cg::st().returning = true;
+    emit_exit_restores(si);
+    cg::Cg::st().returning = false;
+    cg::Cg::cscopes()[si].usedbrk = true;
+    let brklbl = cg::Cg::cscopes()[si].brklbl;
+    l(f"goto {str_text(brklbl)};");
+    cg::Cg::st().ind -= 1;
+    l("} else {");
+    cg::Cg::st().ind += 1;
+} by {
+    runtime_check();
+}
+
+fn emit_rf_check_impl(callee: i64) {
     if cg::Cg::st().norfcheck {
         return;
     }
-    if cg::Cg::st().in_cthunk {
-        l("if (gs_rf) {");
-        cg::Cg::st().ind += 1;
-        exit_epilogue();
-        l("return;");
-        cg::Cg::st().ind -= 1;
-        l("}");
-        cg::Cg::st().termjump = false;
+    let in_ct = cg::Cg::st().in_cthunk;
+    let cur = cg::Cg::st().curspec;
+    let cix = sar_cur_ix();
+    let hasrf = cix >= 0 && cg::Cg::sinfos()[cix].hasrf;
+    let cur_tid = if cur >= 0 {
+        spec_return_id(cur)
+    } else {
+        -1
+    };
+    let match_cur = !in_ct && cur_tid >= 0 && (callee < 0 || core::contains(core::spec_at(callee).needs, cur));
+    if !in_ct && !cscope_has_matching_ib_rf(callee) && !match_cur && !hasrf {
         return;
     }
     l("if (gs_rf) {");
     cg::Cg::st().ind += 1;
-    let cur = cg::Cg::st().curspec;
-    var caught = -1;
-    if cur >= 0 && core::contains(core::spec_at(callee).needs, cur) {
-        caught = cur;
-    }
-    if caught >= 0 {
-        let tid = spec_return_id(cur);
-        let cret = cg::Cg::sinfos()[sar_cur_ix()].cret;
-        ensure_from_channels(cur);
-        l(f"if (gs_rf == {tid}) {{");
-        cg::Cg::st().ind += 1;
-        l("gs_rf = 0;");
-        var retv = 0;
-        let cur_rets = core::spec_at(cur).rets;
-        for i in 0..core::len(cur_rets) {
-            let rt = core::at(cur_rets, i);
-            if needs_result_location(rt) {
-                continue;
-            }
-            let lret = str_of(f"gs_lret_{tid}_{i}");
-            if is_bytes_t(rt) {
-                let dst = str_of(f"gs_dst{i}");
-                let top0 = dst_top0(i);
-                let fv = str_of(f"gs_fval_{tid}_{i}");
-                land_value(dst, top0, fv, rt, lret);
-            }
-            if is_resz(rt) {
-                l(f"*gs_rl{i} = {str_text(lret)};");
-            } else if !is_bytes_t(rt) {
-                if i == cret {
-                    retv = lret;
-                } else {
-                    l(f"*gs_r{i} = {str_text(lret)};");
-                }
+    var opened = 0;
+    var si = cg::Cg::cscopes().len - 1;
+    while si >= 0 {
+        let sc = cg::Cg::cscopes()[si];
+        if sc.kind == SC_IB && sc.ibspec >= 0 {
+            let ibtid = spec_return_id(sc.ibspec);
+            if ibtid >= 0 && (callee < 0 || core::contains(core::spec_at(callee).needs, sc.ibspec)) {
+                emit_rf_ib_land(si, sc.ibspec, ibtid);
+                opened += 1;
             }
         }
-        epilogue(retv);
-        cg::Cg::st().ind -= 1;
-        l("} else {");
-        cg::Cg::st().ind += 1;
+        if sc.kind == SC_FN {
+            break;
+        }
+        si -= 1;
     }
-    let cix = sar_cur_ix();
-    if cix >= 0 && cg::Cg::sinfos()[cix].hasrf {
-        propagate_return(0);
+    if in_ct {
+        exit_epilogue();
+        l("return;");
     } else {
-        l("gs_panic(\"unexpected long-distance return\");");
+        if match_cur {
+            let cret = cg::Cg::sinfos()[cix].cret;
+            ensure_from_channels(cur);
+            l(f"if (gs_rf == {cur_tid}) {{");
+            cg::Cg::st().ind += 1;
+            l("gs_rf = 0;");
+            var retv = 0;
+            let cur_rets = core::spec_at(cur).rets;
+            for i in 0..core::len(cur_rets) {
+                let rt = core::at(cur_rets, i);
+                if needs_result_location(rt) {
+                    continue;
+                }
+                let lret = str_of(f"gs_lret_{cur_tid}_{i}");
+                if is_bytes_t(rt) {
+                    let dst = str_of(f"gs_dst{i}");
+                    let top0 = dst_top0(i);
+                    let fv = str_of(f"gs_fval_{cur_tid}_{i}");
+                    land_value(dst, top0, fv, rt, lret);
+                }
+                if is_resz(rt) {
+                    l(f"*gs_rl{i} = {str_text(lret)};");
+                } else if !is_bytes_t(rt) {
+                    if i == cret {
+                        retv = lret;
+                    } else {
+                        l(f"*gs_r{i} = {str_text(lret)};");
+                    }
+                }
+            }
+            epilogue(retv);
+            cg::Cg::st().ind -= 1;
+            l("} else {");
+            cg::Cg::st().ind += 1;
+            opened += 1;
+        }
+        if hasrf {
+            propagate_return(0);
+        } else {
+            l("gs_panic(\"unexpected long-distance return\");");
+        }
     }
-    if caught >= 0 {
+    while opened > 0 {
         cg::Cg::st().ind -= 1;
         l("}");
+        opened -= 1;
     }
     cg::Cg::st().ind -= 1;
     l("}");
@@ -311,81 +404,17 @@ fn emit_rf_check(callee: i64) {
     runtime_check();
 }
 
+fn emit_rf_check(callee: i64) {
+    emit_rf_check_impl(callee);
+} by {
+    runtime_check();
+}
+
 // Checks whether a catch-handler thunk left a `return ... from` in flight in
-// `gs_rf`, landing it if `curspec` is the target or propagating out otherwise.
+// `gs_rf`, landing it if `curspec` or an active InlineBlock is the target, or
+// propagating out otherwise.
 fn emit_rf_check_cur() {
-    if cg::Cg::st().norfcheck {
-        return;
-    }
-    if cg::Cg::st().in_cthunk {
-        l("if (gs_rf) {");
-        cg::Cg::st().ind += 1;
-        exit_epilogue();
-        l("return;");
-        cg::Cg::st().ind -= 1;
-        l("}");
-        cg::Cg::st().termjump = false;
-        return;
-    }
-    let cur = cg::Cg::st().curspec;
-    if cur < 0 {
-        return;
-    }
-    let tid = spec_return_id(cur);
-    let cix = sar_cur_ix();
-    let hasrf = cix >= 0 && cg::Cg::sinfos()[cix].hasrf;
-    if tid < 0 && !hasrf {
-        return;
-    }
-    l("if (gs_rf) {");
-    cg::Cg::st().ind += 1;
-    if tid >= 0 {
-        let cret = cg::Cg::sinfos()[cix].cret;
-        ensure_from_channels(cur);
-        l(f"if (gs_rf == {tid}) {{");
-        cg::Cg::st().ind += 1;
-        l("gs_rf = 0;");
-        var retv = 0;
-        let cur_rets = core::spec_at(cur).rets;
-        for i in 0..core::len(cur_rets) {
-            let rt = core::at(cur_rets, i);
-            if needs_result_location(rt) {
-                continue;
-            }
-            let lret = str_of(f"gs_lret_{tid}_{i}");
-            if is_bytes_t(rt) {
-                let dst = str_of(f"gs_dst{i}");
-                let top0 = dst_top0(i);
-                let fv = str_of(f"gs_fval_{tid}_{i}");
-                land_value(dst, top0, fv, rt, lret);
-            }
-            if is_resz(rt) {
-                l(f"*gs_rl{i} = {str_text(lret)};");
-            } else if !is_bytes_t(rt) {
-                if i == cret {
-                    retv = lret;
-                } else {
-                    l(f"*gs_r{i} = {str_text(lret)};");
-                }
-            }
-        }
-        epilogue(retv);
-        cg::Cg::st().ind -= 1;
-        l("} else {");
-        cg::Cg::st().ind += 1;
-    }
-    if hasrf {
-        propagate_return(0);
-    } else {
-        l("gs_panic(\"unexpected long-distance return\");");
-    }
-    if tid >= 0 {
-        cg::Cg::st().ind -= 1;
-        l("}");
-    }
-    cg::Cg::st().ind -= 1;
-    l("}");
-    cg::Cg::st().termjump = false;
+    emit_rf_check_impl(-1);
 } by {
     runtime_check();
 }

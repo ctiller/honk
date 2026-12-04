@@ -33,7 +33,9 @@ import .call;
 import .img;
 import .rel;
 import .rz_2;
+import .place_2;
 import .validate_ops;
+import .validate_ext;
 
 fn lv_check_spec_sig(sp: i64, f: i64, err: u8[>..]&) {
     let s = core::spec_at(sp);
@@ -124,9 +126,59 @@ struct RtIds {
     checkfail_msg: i64,
     fmod_d: i64,
     fmod_f: i64,
+    memset_f: i64,
+    abort_f: i64,
 }
 
-fn lv_collect_ir_nodes(nops: u64[>..]&, ncc: u64[>..]&, err: u8[>..]&) {
+fn lv_is_stack_addr_in(v: i64, depth: i64) -> bool {
+    if v < 0 || depth > 6 {
+        return false;
+    }
+    let d = ir::Ir::values()[v];
+    if d.def != ir::Def.Result {
+        return false;
+    }
+    let ins = ir::Ir::insts()[d.at];
+    if ins.op == ir::Op.StackAddr {
+        return true;
+    }
+    if ins.op != ir::Op.Iadd {
+        return false;
+    }
+    for k in 0..ins.args.n {
+        if lv_is_stack_addr_in(ir::Ir::lists()[ins.args.first + k], depth + 1) {
+            return true;
+        }
+    }
+    return false;
+} by {
+    runtime_check();
+}
+
+fn lv_is_stack_addr_val(v: i64) -> bool {
+    return lv_is_stack_addr_in(v, 0);
+}
+
+fn lv_is_reloff_call(ins: i64, abort_f: i64) -> bool {
+    let st = ir::Ir::insts()[ins];
+    if abort_f < 0 || st.ref != abort_f || st.args.n < 1 {
+        return false;
+    }
+    let a0 = ir::Ir::lists()[st.args.first];
+    if a0 < 0 {
+        return false;
+    }
+    let vd = ir::Ir::values()[a0];
+    if vd.def != ir::Def.Result {
+        return false;
+    }
+    let cs = ir::Ir::insts()[vd.at];
+    return cs.op == ir::Op.Iconst && cs.imm == GS_E_RELOFF;
+} by {
+    runtime_check();
+}
+
+fn lv_collect_ir_nodes(nops: u64[>..]&, ncc: u64[>..]&, first_eff_ord: i64[>..]&, eff_fn: i64[>..]&, first_chk_ord: i64[>..]&, chk_fn: i64[>..]&, fn_of_node: i64[>..]&, fn_has_reloff: bool[>..]&, used_data: bool[>..]&, init_data: bool[>..]&, init_f: i64, err: u8[>..]&) {
     let rt = RtIds {
         ovf: ir::func_named("gs_ovf"),
         ovf_neg: ir::func_named("gs_ovf_neg"),
@@ -141,8 +193,11 @@ fn lv_collect_ir_nodes(nops: u64[>..]&, ncc: u64[>..]&, err: u8[>..]&) {
         checkfail_msg: ir::func_named("gs_checkfail_msg"),
         fmod_d: ir::func_named("fmod"),
         fmod_f: ir::func_named("fmodf"),
+        memset_f: ir::func_named("gs_ir_memset"),
+        abort_f: ir::func_named("gs_abort"),
     };
     let n_nodes = nops.len;
+    let ndata = ir::Ir::datas().len;
     for fid in 0..ir::Ir::funcs().len {
         let fn_ = ir::Ir::funcs()[fid];
         if !fn_.has_body {
@@ -152,6 +207,7 @@ fn lv_collect_ir_nodes(nops: u64[>..]&, ncc: u64[>..]&, err: u8[>..]&) {
             lv_fail(err, f"func {fid}: has_body but empty layout");
             continue;
         }
+        var ord = 0;
         for bi in 0..fn_.layout.n {
             let b = ir::Ir::lists()[fn_.layout.first + bi];
             let blk = ir::Ir::blocks()[b];
@@ -161,9 +217,30 @@ fn lv_collect_ir_nodes(nops: u64[>..]&, ncc: u64[>..]&, err: u8[>..]&) {
             var ins = blk.first;
             while ins >= 0 {
                 let st = ir::Ir::insts()[ins];
+                if st.op == ir::Op.DataAddr && st.ref >= 0 && st.ref < ndata {
+                    if fid == init_f {
+                        init_data[st.ref] = true;
+                    } else {
+                        used_data[st.ref] = true;
+                    }
+                }
                 let nd = st.node;
                 if nd >= 0 && nd < n_nodes {
+                    if fn_of_node[nd] < 0 {
+                        fn_of_node[nd] = fid;
+                    }
                     var bits = NF_ANY | lv_op_bit(st.op);
+                    var is_eff = st.op == ir::Op.Call || st.op == ir::Op.CallIndirect;
+                    if st.op == ir::Op.Store && st.args.n >= 2 && !lv_is_stack_addr_val(ir::Ir::lists()[st.args.first + 1]) {
+                        is_eff = true;
+                    }
+                    if is_eff {
+                        bits = bits | NF_HAS_EFFECT;
+                        if first_eff_ord[nd] < 0 {
+                            first_eff_ord[nd] = ord;
+                            eff_fn[nd] = fid;
+                        }
+                    }
                     if st.op == ir::Op.Icmp {
                         ncc[nd] = ncc[nd] | lv_cond_bit(st.cc, false);
                     } else if st.op == ir::Op.Fcmp {
@@ -191,15 +268,26 @@ fn lv_collect_ir_nodes(nops: u64[>..]&, ncc: u64[>..]&, err: u8[>..]&) {
                                 bits = bits | NF_CALL_IDXFAIL;
                             } else if callee == rt.checkfail {
                                 bits = bits | NF_CALL_CHECKFAIL;
+                                first_chk_ord[nd] = ord;
+                                chk_fn[nd] = fid;
                             } else if callee == rt.checkfail_msg {
                                 bits = bits | NF_CALL_CHECKFAIL_MSG;
                             } else if callee == rt.fmod_d || callee == rt.fmod_f {
                                 bits = bits | NF_CALL_FMOD;
+                            } else if callee == rt.memset_f {
+                                bits = bits | NF_CALL_MEMSET;
+                            }
+                            if lv_is_reloff_call(ins, rt.abort_f) {
+                                bits = bits | NF_CALL_RELOFF;
+                                fn_has_reloff[fid] = true;
                             }
                         }
                     }
                     nops[nd] = nops[nd] | bits;
+                } else if st.op == ir::Op.Call && lv_is_reloff_call(ins, rt.abort_f) {
+                    fn_has_reloff[fid] = true;
                 }
+                ord += 1;
                 ins = st.next;
             }
         }
@@ -291,29 +379,63 @@ fn validate_plain_lower(err: u8[>..]&) -> bool {
         }
     }
     let n_nodes = core::Core::nodes().len;
+    let ndata = ir::Ir::datas().len;
     var nops: u64[>..] = [];
     var ncc: u64[>..] = [];
     var visited: bool[>..] = [];
+    var visited_ext: bool[>..] = [];
+    var first_eff_ord: i64[>..] = [];
+    var eff_fn: i64[>..] = [];
+    var first_chk_ord: i64[>..] = [];
+    var chk_fn: i64[>..] = [];
+    var fn_of_node: i64[>..] = [];
+    var fn_has_reloff: bool[>..] = [];
+    var used_data: bool[>..] = [];
+    var init_data: bool[>..] = [];
     for _ in 0..n_nodes {
         nops.push(0);
         ncc.push(0);
         visited.push(false);
+        visited_ext.push(false);
+        first_eff_ord.push(-1);
+        eff_fn.push(-1);
+        first_chk_ord.push(-1);
+        chk_fn.push(-1);
+        fn_of_node.push(-1);
     }
-    lv_collect_ir_nodes(nops, ncc, err);
+    for _ in 0..nf {
+        fn_has_reloff.push(false);
+    }
+    for _ in 0..ndata {
+        used_data.push(false);
+        init_data.push(false);
+    }
+    lv_collect_ir_nodes(nops, ncc, first_eff_ord, eff_fn, first_chk_ord, chk_fn, fn_of_node, fn_has_reloff, used_data, init_data, init_f, err);
     var checks = 0;
+    var rel_checks = 0;
+    var thunks_n = 0;
+    var globs_n = 0;
     for sp in 0..core::Core::fnspecs().len {
         let s = core::spec_at(sp);
         if s.live && s.body >= 0 && !core::Core::functions()[s.sf].is_extern {
             lv_walk_body(s.body, visited, nops[..], ncc[..], checks, err);
+            lv_walk_ext(s.body, lower::Lw::spec_func()[sp], visited_ext, nops[..], first_eff_ord[..], eff_fn[..], first_chk_ord[..], chk_fn[..], fn_of_node[..], fn_has_reloff[..], rel_checks, err);
         }
     }
+    lv_check_thunks(visited, visited_ext, nops[..], ncc[..], first_eff_ord[..], eff_fn[..], first_chk_ord[..], chk_fn[..], fn_of_node[..], fn_has_reloff[..], checks, rel_checks, thunks_n, err);
+    lv_check_globals_init(used_data[..], init_data[..], globs_n, err);
     if err.len == 0 {
         ir::Ir::fact_cfg().lower_val_ok = true;
         ir::Ir::fact_cfg().lower_val_specs = nspecs;
         ir::Ir::fact_cfg().lower_val_checks = checks;
+        ir::Ir::fact_cfg().lower_val_thunks = thunks_n;
+        ir::Ir::fact_cfg().lower_val_globals = globs_n;
+        ir::Ir::fact_cfg().lower_val_rel_checks = rel_checks;
+        ir::Ir::fact_cfg().lower_val_contracts_ok = true;
         return true;
     }
     ir::Ir::fact_cfg().lower_val_ok = false;
+    ir::Ir::fact_cfg().lower_val_contracts_ok = false;
     return false;
 } by {
     runtime_check();

@@ -1,0 +1,267 @@
+// Wide 64-bit pointer capture and rebasing for temporary fill values
+// containing finite-width self-relative references (rel.honk, arr.honk).
+// While `fill_tmp_impl` initializes a temporary fill element `tmp`, stores
+// inside `[fill_base, fill_base + fill_size)` record their full 64-bit target
+// pointer and `apart` flag into parallel wide slots instead of checking
+// `GS_E_RELOFF` / truncating against `tmp`; `fill_at_impl` then rebases each
+// element cleanly to its true destination `ea` and checks `GS_E_RELOFF` there.
+namespace lower;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .types;
+import .types_2;
+import .emit;
+import .expr;
+import .place;
+import .place_2;
+import .adt;
+import .rel;
+import .non_null_store;
+
+fn find_fill_wide(tmp: i64) -> i64 {
+    var i = lower::Lw::fill_wides().len - 1;
+    while i >= 0 {
+        let fw = lower::Lw::fill_wides()[i];
+        if fw.tmp == tmp && fw.tmp >= lower::Lw::sc().vbase {
+            return i;
+        }
+        i--;
+    }
+    return -1;
+} by {
+    runtime_check();
+}
+
+fn copy_val_impl(dst: i64, src: i64, t: i64) {
+    copy_val_at_impl(dst, src, t, frame_addr(dst));
+}
+
+fn copy_val_at_impl(dst: i64, src: i64, t: i64, frame: bool) {
+    if !has_self_rel(t) {
+        copy_fixed(dst, src, t);
+        return;
+    }
+    let ds = slot(8);
+    store_slot(ds, dst);
+    let ss = slot(8);
+    store_slot(ss, src);
+    copy_bytes(load_slot(ds, be::Ty.I64), load_slot(ss, be::Ty.I64), size_of(t));
+    rebase_in_wide(ds, ss, k64(0), t, size_of(t), 0, frame, -1);
+}
+
+fn rebase_in_wide(ds: i64, ss: i64, off: i64, t: i64, size: i64, depth: i64, frame: bool, fw_idx: i64) {
+    if depth > 8 || !self_rel_in(t, 0) {
+        return;
+    }
+    let os = slot(8);
+    store_slot(os, off);
+    if is_rel_ref(t) {
+        let sa = bin(ir::Op.Iadd, load_slot(ss, be::Ty.I64), load_slot(os, be::Ty.I64));
+        let p = slot(8);
+        let apart_s = slot(1);
+        store_slot(apart_s, kc(be::Ty.I8, 0));
+        if fw_idx >= 0 {
+            let fw = lower::Lw::fill_wides()[fw_idx];
+            let has_ptr = bin(ir::Op.Iadd, slot_addr(fw.has), load_slot(os, be::Ty.I64));
+            let has_v = load_ty(be::Ty.I8, has_ptr, 0);
+            let wide_b = new_block();
+            let raw_b = new_block();
+            let merged_b = new_block();
+            branch(icmp(ir::Cond.Ne, has_v, kc(be::Ty.I8, 0)), wide_b, raw_b);
+            start(wide_b);
+            let wptr = bin(ir::Op.Iadd, slot_addr(fw.wide), bin(ir::Op.Imul, load_slot(os, be::Ty.I64), k64(8)));
+            store_slot(p, load64(wptr, 0));
+            let fptr = bin(ir::Op.Iadd, slot_addr(fw.flags), load_slot(os, be::Ty.I64));
+            let flg = load_ty(be::Ty.I8, fptr, 0);
+            let ap = icmp(ir::Cond.Ne, bin(ir::Op.Band, flg, kc(be::Ty.I8, 2)), kc(be::Ty.I8, 0));
+            store_slot(apart_s, ap);
+            goto_(merged_b);
+            start(raw_b);
+            store_slot(p, rel_load(sa, t));
+            goto_(merged_b);
+            start(merged_b);
+        } else {
+            store_slot(p, rel_load(sa, t));
+        }
+        let pv = load_slot(p, be::Ty.I64);
+        let sv = load_slot(ss, be::Ty.I64);
+        let in_rng = bin(ir::Op.Band, icmp(ir::Cond.Uge, pv, sv), icmp(ir::Cond.Ult, pv, addr_off(sv, size)));
+        let inside = bin(ir::Op.Band, icmp(ir::Cond.Ne, pv, k64(0)), in_rng);
+        let moved = bin(ir::Op.Iadd, bin(ir::Op.Isub, load_slot(p, be::Ty.I64), load_slot(ss, be::Ty.I64)), load_slot(ds, be::Ty.I64));
+        here();
+        let np = ir::select(inside, moved, load_slot(p, be::Ty.I64));
+        let nps = slot(8);
+        store_slot(nps, np);
+        let da = bin(ir::Op.Iadd, load_slot(ds, be::Ty.I64), load_slot(os, be::Ty.I64));
+        rel_store_bound_apart(da, t, load_slot(nps, be::Ty.I64), frame, false, if fw_idx >= 0 {
+            load_slot(apart_s, be::Ty.I8)
+        } else {
+            -1
+        }, NonnullStoreSite {});
+        return;
+    }
+    match core::Core::types()[strip(t)].kind {
+        Struct s => {
+            let fields, ftypes = struct_fields(t);
+            for i in 0..core::len(ftypes) {
+                let ft = core::at(ftypes, i);
+                if self_rel_in(ft, 0) {
+                    let fo = field_off(fields, ftypes, i);
+                    rebase_in_wide(ds, ss, addr_off(load_slot(os, be::Ty.I64), fo), ft, size, depth + 1, frame, fw_idx);
+                }
+            }
+        },
+        Variant v => {
+            let vi = variant_of(t);
+            if vi < 0 {
+                return;
+            }
+            let fields, ftypes = variant_fields(v.adt, vi);
+            for i in 0..core::len(ftypes) {
+                let ft = core::at(ftypes, i);
+                if self_rel_in(ft, 0) {
+                    let fo = field_off(fields, ftypes, i);
+                    rebase_in_wide(ds, ss, addr_off(load_slot(os, be::Ty.I64), fo), ft, size, depth + 1, frame, fw_idx);
+                }
+            }
+        },
+        Enum e => {
+            let ei = ei_of(t);
+            if ei < 0 {
+                return;
+            }
+            let ts = enum_tag_size(t);
+            let sa = bin(ir::Op.Iadd, load_slot(ss, be::Ty.I64), load_slot(os, be::Ty.I64));
+            let tag = resize_int(load_ty(ty_of_size(ts), sa, 0), be::Ty.I64, false);
+            let ts_slot = slot(8);
+            store_slot(ts_slot, tag);
+            let done_e = new_block();
+            let nv = core::len(core::Core::enuminsts()[ei].vftypes);
+            for vi in 0..nv {
+                let fields, ftypes = variant_fields(t, vi);
+                var has = false;
+                for fk in 0..core::len(ftypes) {
+                    if self_rel_in(core::at(ftypes, fk), 0) {
+                        has = true;
+                        break;
+                    }
+                }
+                if !has {
+                    continue;
+                }
+                let arm_b = new_block();
+                let next_b = new_block();
+                branch(icmp(ir::Cond.Eq, load_slot(ts_slot, be::Ty.I64), k64(vi)), arm_b, next_b);
+                start(arm_b);
+                for fk in 0..core::len(ftypes) {
+                    let ft = core::at(ftypes, fk);
+                    if self_rel_in(ft, 0) {
+                        let fo = ts + field_off(fields, ftypes, fk);
+                        rebase_in_wide(ds, ss, addr_off(load_slot(os, be::Ty.I64), fo), ft, size, depth + 1, frame, fw_idx);
+                    }
+                }
+                goto_(done_e);
+                start(next_b);
+            }
+            goto_(done_e);
+            start(done_e);
+        },
+        Array a => {
+            let sa = bin(ir::Op.Iadd, load_slot(ss, be::Ty.I64), load_slot(os, be::Ty.I64));
+            let e, l = elems_len(sa, t);
+            let eo = slot(8);
+            store_slot(eo, bin(ir::Op.Isub, e, load_slot(ss, be::Ty.I64)));
+            let n = slot(8);
+            store_slot(n, l);
+            let i = slot(8);
+            store_slot(i, k64(0));
+            let head = new_block();
+            let body = new_block();
+            let done = new_block();
+            start(head);
+            branch(icmp(ir::Cond.Slt, load_slot(i, be::Ty.I64), load_slot(n, be::Ty.I64)), body, done);
+            start(body);
+            let at = bin(ir::Op.Iadd, load_slot(eo, be::Ty.I64), bin(ir::Op.Imul, load_slot(i, be::Ty.I64), k64(size_of(a.sub))));
+            rebase_in_wide(ds, ss, at, a.sub, size, depth + 1, frame, fw_idx);
+            store_slot(i, bin(ir::Op.Iadd, load_slot(i, be::Ty.I64), k64(1)));
+            goto_(head);
+            start(done);
+        },
+        _ => {},
+    }
+} by {
+    runtime_check();
+}
+
+fn fill_tmp_impl(fill: i64, sub: i64) -> i64 {
+    if is_rel_ref(sub) {
+        let p = slot(8);
+        store_slot(p, rel_ptr(fill));
+        return p;
+    }
+    let sz = size_of(sub);
+    let tmp = slot(sz);
+    if sz > 0 && has_self_rel(sub) {
+        if sz > 16384 {
+            return unsupported("fill element with self-relative references exceeds 16384 bytes");
+        }
+        let fbase = slot(8);
+        store_slot(fbase, slot_addr(tmp));
+        let fhas = slot(sz);
+        let fflags = slot(sz);
+        let fwide = slot(8 * sz);
+        zero_bytes(slot_addr(fhas), sz);
+        let old_base = lower::Lw::sc().fill_base;
+        let old_size = lower::Lw::sc().fill_size;
+        let old_has = lower::Lw::sc().fill_has;
+        let old_flags = lower::Lw::sc().fill_flags;
+        let old_wide = lower::Lw::sc().fill_wide;
+        lower::Lw::sc().fill_base = fbase;
+        lower::Lw::sc().fill_size = sz;
+        lower::Lw::sc().fill_has = fhas;
+        lower::Lw::sc().fill_flags = fflags;
+        lower::Lw::sc().fill_wide = fwide;
+        store_typed(fill, sub, slot_addr(tmp));
+        lower::Lw::sc().fill_base = old_base;
+        lower::Lw::sc().fill_size = old_size;
+        lower::Lw::sc().fill_has = old_has;
+        lower::Lw::sc().fill_flags = old_flags;
+        lower::Lw::sc().fill_wide = old_wide;
+        lower::Lw::fill_wides().push(FillWide {
+            tmp: tmp, size: sz, has: fhas, flags: fflags, wide: fwide,
+        });
+        return tmp;
+    }
+    store_typed(fill, sub, slot_addr(tmp));
+    return tmp;
+} by {
+    runtime_check();
+}
+
+fn fill_at_impl(ea: i64, tmp: i64, sub: i64) {
+    if is_rel_ref(sub) {
+        rel_store(ea, sub, load_slot(tmp, be::Ty.I64));
+        return;
+    }
+    let fw_idx = find_fill_wide(tmp);
+    if fw_idx < 0 {
+        copy_val_impl(ea, slot_addr(tmp), sub);
+        return;
+    }
+    let frame = frame_addr(ea);
+    let ds = slot(8);
+    store_slot(ds, ea);
+    let ss = slot(8);
+    store_slot(ss, slot_addr(tmp));
+    copy_bytes(load_slot(ds, be::Ty.I64), load_slot(ss, be::Ty.I64), size_of(sub));
+    rebase_in_wide(ds, ss, k64(0), sub, size_of(sub), 0, frame, fw_idx);
+} by {
+    runtime_check();
+}

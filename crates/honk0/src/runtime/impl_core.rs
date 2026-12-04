@@ -242,7 +242,16 @@ GS_API GS_NORETURN void gs_asfail_u(const char *why, uint64_t v, const char *typ
 GS_API GS_NORETURN void gs_asfail_f(const char *why, double d, int f32, const char *type,
                                     const char *file, int line) {
     uint8_t num[32];
-    GS_FAIL_KIND(6, (int64_t)d, 0, 0);
+    uint64_t bits = 0;
+    if (f32) {
+        float fv = (float)d;
+        uint32_t b32 = 0;
+        memcpy(&b32, &fv, sizeof b32);
+        bits = (uint64_t)b32;
+    } else {
+        memcpy(&bits, &d, sizeof bits);
+    }
+    GS_FAIL_KIND(6, (int64_t)bits, 0, 0);
     num[f32 ? gs_fmt_f32(num, (float)d) : gs_fmt_f64(num, d)] = 0;
     gs_asfail(why, (const char *)num, type, file, line);
 }

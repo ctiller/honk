@@ -11,7 +11,10 @@ fn is_ident_byte(b: u8) -> bool {
 fn mentions(body: &str, name: &str) -> bool {
     let bytes = body.as_bytes();
     body.match_indices(name).any(|(i, _)| {
+        let before = body[..i].trim_end();
         (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && !before.ends_with('.')
+            && !before.ends_with("->")
             && bytes.get(i + name.len()).is_none_or(|&b| !is_ident_byte(b))
     })
 }

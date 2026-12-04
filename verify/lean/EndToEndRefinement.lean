@@ -58,13 +58,13 @@ def obsOfEmit : EmitValidateSound.Outcome → ObsOutcome
     observable outcome as L0 `honki` execution for EVERY fuel bound `fuel`! -/
 theorem end_to_end_o0_refinement
     -- L0 -> L2 (`LowerValidateSound`)
-    {Op0 I2 : Type} {keepChecks : Bool} {unverifiedPlans : Nat}
+    {Op0 I2 : Type} {keepChecks thunksSafe globalsInited contractsSafe : Bool} {unverifiedPlans : Nat}
     {vmap02 : LowerValidateSound.VarId → LowerValidateSound.IRVal}
     {step0 : Op0 → LowerValidateSound.State0 → LowerValidateSound.StepRes LowerValidateSound.State0}
     {step2a : I2 → LowerValidateSound.State2 → LowerValidateSound.StepRes LowerValidateSound.State2}
     {cfg0 : LowerValidateSound.BlockId → LowerValidateSound.Block0 Op0}
     {cfg2a : LowerValidateSound.BlockId → LowerValidateSound.Block2 I2}
-    (hLower : LowerValidateSound.LowerValid keepChecks unverifiedPlans vmap02 step0 step2a cfg0 cfg2a)
+    (hLower : LowerValidateSound.LowerValid keepChecks unverifiedPlans thunksSafe globalsInited contractsSafe vmap02 step0 step2a cfg0 cfg2a)
     -- L2 -> L3 (`IselValidateSound`)
     {I2b I3 : Type} {vmap23 : IselValidateSound.IRVal → IselValidateSound.VReg}
     {step2b : I2b → IselValidateSound.State2 → IselValidateSound.StepRes IselValidateSound.State2}
@@ -150,6 +150,10 @@ structure CompileCert where
   lowerValOk : Bool
   lowerSpecs : Nat
   lowerChecks : Nat
+  lowerThunks : Nat
+  lowerGlobals : Nat
+  lowerRelChecks : Nat
+  contractsSafe : Bool
   raErrors : Nat
   funcs : List FuncCert
   deriving DecidableEq
@@ -183,6 +187,7 @@ def certCheck (c : CompileCert) : Bool :=
   c.keepChecks &&
   decide (c.unverifiedPlans = 0) &&
   c.lowerValOk &&
+  c.contractsSafe &&
   decide (c.lowerSpecs > 0) &&
   decide (c.raErrors = 0) &&
   decide (c.funcs.length > 0) &&
@@ -208,6 +213,7 @@ def CertValid (c : CompileCert) : Prop :=
   c.keepChecks = true ∧
   c.unverifiedPlans = 0 ∧
   c.lowerValOk = true ∧
+  c.contractsSafe = true ∧
   c.lowerSpecs > 0 ∧
   c.raErrors = 0 ∧
   c.funcs.length > 0 ∧
@@ -222,7 +228,7 @@ theorem funcCertCheck_sound (f : FuncCert) (h : funcCertCheck f = true) : FuncVa
 theorem certCheck_sound (c : CompileCert) (h : certCheck c = true) : CertValid c := by
   unfold certCheck at h
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
-  rcases h with ⟨⟨⟨⟨⟨⟨⟨hopt, hkc⟩, hup⟩, hlv⟩, hls⟩, hre⟩, hfl⟩, hall⟩
-  exact ⟨hopt, hkc, hup, hlv, hls, hre, hfl, fun f hf => funcCertCheck_sound f (hall f hf)⟩
+  rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨hopt, hkc⟩, hup⟩, hlv⟩, hcs⟩, hls⟩, hre⟩, hfl⟩, hall⟩
+  exact ⟨hopt, hkc, hup, hlv, hcs, hls, hre, hfl, fun f hf => funcCertCheck_sound f (hall f hf)⟩
 
 end EndToEndRefinement

@@ -82,7 +82,7 @@ theorem rel_write_temp {vmap : VarId → IRVal} {s0 : State0} {s2 : State2}
   simp [hne]
   exact hr.2 v
 
-/-- Checked AST node kind (mirrors `lv_check_node` in `validate_ops.honk`). -/
+/-- Checked AST node kind (mirrors `lv_check_node` in `validate_ops.honk` + `validate_ext.honk`). -/
 inductive CheckKind where
   | none
   | signedArith (ovfCheck : Bool)
@@ -90,6 +90,10 @@ inductive CheckKind where
   | checkedCast (guardCheck : Bool)
   | indexBounds (oobCheck : Bool)
   | sliceBounds (sliceCheck : Bool)
+  | relRefRange (reloffCheck : Bool)
+  | fillNoRawMemset (rebaseSafe : Bool)
+  | resizeOrder (orderOk : Bool)
+  | signedMinLit (foldedOk : Bool)
   deriving DecidableEq
 
 /-- A Core AST operation node paired with its `NodeId` and required check kind. -/
@@ -138,8 +142,8 @@ def execSlices2 {I2 : Type} (step2 : I2 → State2 → StepRes State2) :
     | StepRes.trap c m => StepRes.trap c m
     | StepRes.ok s' => execSlices2 step2 rest s'
 
-/-- Per-node check-preservation predicate enforced by `lv_check_node`:
-    every required runtime check is present (never elided when `keep_checks = true`). -/
+/-- Per-node check-preservation predicate enforced by `lv_check_node` & `lv_check_node_ext`:
+    every required runtime check & ordering invariant is present (never elided when `keep_checks = true`). -/
 def CheckPreserved (k : CheckKind) : Prop :=
   match k with
   | CheckKind.none => True
@@ -148,6 +152,10 @@ def CheckPreserved (k : CheckKind) : Prop :=
   | CheckKind.checkedCast g => g = true
   | CheckKind.indexBounds b => b = true
   | CheckKind.sliceBounds b => b = true
+  | CheckKind.relRefRange r => r = true
+  | CheckKind.fillNoRawMemset m => m = true
+  | CheckKind.resizeOrder o => o = true
+  | CheckKind.signedMinLit s => s = true
 
 /-- Per-node local simulation obligation checked by `validate_plain_lower`
     (discharged per scalar/cast/cond/index core by universal `bv_decide`
@@ -206,13 +214,18 @@ def TermValid (vmap : VarId → IRVal) : Term VarId → Term IRVal → Prop
   | _, _ => False
 
 /-- Whole-function plain lowering validation judgment (`validate_plain_lower`
-    passes with `keep_checks = true`, zero unverified plans, and layout check). -/
+    passes with `keep_checks = true`, zero unverified plans, safe thunk env ABI,
+    full `gs_init_globals` coverage, verified contract exits, and layout check). -/
 structure LowerValid {Op0 I2 : Type} (keepChecks : Bool) (unverifiedPlans : Nat)
+    (thunksSafe globalsInited contractsSafe : Bool)
     (vmap : VarId → IRVal)
     (step0 : Op0 → State0 → StepRes State0) (step2 : I2 → State2 → StepRes State2)
     (cfg0 : BlockId → Block0 Op0) (cfg2 : BlockId → Block2 I2) : Prop where
   keepChecks_eq : keepChecks = true
   zeroPlans : unverifiedPlans = 0
+  thunksSafe_eq : thunksSafe = true
+  globalsInited_eq : globalsInited = true
+  contractsSafe_eq : contractsSafe = true
   inj : Injective vmap
   blks : ∀ b,
     BodyValid vmap step0 step2 (cfg0 b).nodes (cfg2 b).slices ∧
@@ -254,10 +267,11 @@ def runL2 {I2 : Type} (step2 : I2 → State2 → StepRes State2) (cfg2 : BlockId
     ANY fuel bound `fuel`, and ANY matching initial state `(s0, s2)`,
     L2 `be/ir` execution produces the EXACT same observable `Outcome` as L0/L1! -/
 theorem lower_validate_cfg_sound {Op0 I2 : Type} {keepChecks : Bool} {unverifiedPlans : Nat}
+    {thunksSafe globalsInited contractsSafe : Bool}
     {vmap : VarId → IRVal}
     {step0 : Op0 → State0 → StepRes State0} {step2 : I2 → State2 → StepRes State2}
     {cfg0 : BlockId → Block0 Op0} {cfg2 : BlockId → Block2 I2}
-    (hval : LowerValid keepChecks unverifiedPlans vmap step0 step2 cfg0 cfg2) :
+    (hval : LowerValid keepChecks unverifiedPlans thunksSafe globalsInited contractsSafe vmap step0 step2 cfg0 cfg2) :
     ∀ fuel b s0 s2, Rel vmap s0 s2 →
       runL2 step2 cfg2 fuel b s2 = runL0 step0 cfg0 fuel b s0 := by
   intro fuel

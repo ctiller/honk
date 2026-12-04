@@ -225,14 +225,9 @@ impl<'a> CodeGen<'a> {
                 let max = (1u64 << bits) - 1;
                 self.l(format!("#if GS_STACK_RESERVE >= (1ull << {bits})\nif ((uint64_t){off} > {max}ull) gs_abort(GS_E_RELOFF, {la});\n#endif"));
             } else {
-                let (guarded, b1) = (inroot && self.relrootmax <= (1i64 << (bits - 1)), bits - 1);
-                if guarded {
-                    self.l(format!("#if GS_STACK_RESERVE > (1ull << {b1})"));
-                }
+                let b1 = bits - 1;
+                let _ = inroot;
                 self.l(format!("if ({off} < -(1LL << {b1}) || {off} >= (1LL << {b1})) gs_abort(GS_E_RELOFF, {la});"));
-                if guarded {
-                    self.l("#endif");
-                }
             }
         }
     }

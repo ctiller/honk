@@ -28,6 +28,15 @@ GS_API int64_t gs_check_top_get(void);
 GS_API int64_t gs_check_top_set(int64_t top);
 GS_API void *gs_catch_push(int check);
 GS_API void gs_catch_set_handler(void (*fn)(void *), void *env);
+static GS_UNUSED GS_NOINLINE int gs_catch_try(void *p, void (*fn)(void *), void *env) {
+    void (*volatile vfn)(void *) = fn;
+    void *volatile venv = env;
+    if (gs_catch_setjmp(p) == 0) {
+        vfn(venv);
+        return 0;
+    }
+    return 1;
+}
 GS_API void gs_defer_push(void (*fn)(void *), void *env);
 GS_API void gs_defer_pop(void);
 GS_API void gs_catch_end(int64_t depth);

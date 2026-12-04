@@ -10,10 +10,55 @@ use super::state::*;
 /// A program's `stack(n)` budget when it is a constant expression of
 /// integers.
 fn budget_value(ast: &Ast, n: NodeId) -> Option<i64> {
+    budget_value_depth(ast, n, 0)
+}
+
+fn budget_value_depth(ast: &Ast, n: NodeId, depth: usize) -> Option<i64> {
+    if depth > 32 {
+        return None;
+    }
+    if let Some(s) = ast.nodes[n].const_size
+        && s >= 0
+    {
+        return Some(s);
+    }
     match &ast.nodes[n].kind {
         NodeKind::IntLit { val, .. } => Some(*val),
+        NodeKind::Ident { name, ns } => {
+            if let Some(d) = ast.nodes[n].vdef {
+                let vd = &ast.vardefs[d];
+                if !vd.is_var && vd.const_int {
+                    return Some(vd.const_val);
+                }
+            }
+            let g = ast.lookup_global(name, ns)?;
+            if let NodeKind::VarDecl { is_var, inits, .. } = &ast.nodes[g].kind
+                && !*is_var
+                && inits.len() == 1
+            {
+                if let Some(&dd) = ast.nodes[g].defs.first()
+                    && ast.vardefs[dd].const_int
+                {
+                    return Some(ast.vardefs[dd].const_val);
+                }
+                return budget_value_depth(ast, inits[0], depth + 1);
+            }
+            None
+        }
+        NodeKind::Unary { op, expr } => {
+            let a = budget_value_depth(ast, *expr, depth + 1)?;
+            match op {
+                TType::Minus => a.checked_neg(),
+                TType::Plus => Some(a),
+                TType::BitNot => Some(!a),
+                _ => None,
+            }
+        }
         NodeKind::Binary { op, lhs, rhs } => {
-            let (a, b) = (budget_value(ast, *lhs)?, budget_value(ast, *rhs)?);
+            let (a, b) = (
+                budget_value_depth(ast, *lhs, depth + 1)?,
+                budget_value_depth(ast, *rhs, depth + 1)?,
+            );
             match op {
                 TType::Plus => a.checked_add(b),
                 TType::Minus => a.checked_sub(b),
@@ -21,6 +66,7 @@ fn budget_value(ast: &Ast, n: NodeId) -> Option<i64> {
                 TType::Div => a.checked_div(b),
                 TType::Shl => u32::try_from(b).ok().and_then(|s| a.checked_shl(s)),
                 TType::BitOr => Some(a | b),
+                TType::BitAnd => Some(a & b),
                 _ => None,
             }
         }

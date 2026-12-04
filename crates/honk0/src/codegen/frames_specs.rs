@@ -575,11 +575,7 @@ impl<'a> CodeGen<'a> {
                             }
                             if self.ast.types[recv].is_array_kind(crate::token::ArrayKind::Limited)
                             {
-                                for &a in &an[1..] {
-                                    let ctx = self.fmt_context(n, a);
-                                    let at = self.ast.nodes[a].expr_type.unwrap();
-                                    needssp |= !self.simple_text(ctx, at);
-                                }
+                                needssp = true;
                             }
                         }
                     }

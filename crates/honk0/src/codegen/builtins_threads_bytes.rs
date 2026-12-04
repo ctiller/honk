@@ -412,4 +412,167 @@ impl<'a> CodeGen<'a> {
         self.close_rz_dest(&mut rd, &format!("({ok} ? {cnt} : 0)"));
         vec![rd.hdr, ok]
     }
+
+    fn fmt_is_ref_or_bytes(&self, t: TypeId) -> bool {
+        matches!(
+            self.ast.types[t].kind,
+            TypeKind::Ref { .. } | TypeKind::Array { .. } | TypeKind::Slice { .. }
+        )
+    }
+
+    fn fmt_is_prim_scalar(&self, t: TypeId) -> bool {
+        matches!(
+            self.ast.types[t].kind,
+            TypeKind::PrimInt { .. }
+                | TypeKind::PrimFloat { .. }
+                | TypeKind::PrimBool
+                | TypeKind::Void
+        )
+    }
+
+    fn fmt_piece_may_exit(&self, a: NodeId, c: NodeId) -> bool {
+        let ty = self.ast.nodes[a].expr_type.unwrap();
+        if !self.simple_text(self.fmt_context(c, a), ty) {
+            return true;
+        }
+        let mut stk = vec![a];
+        while let Some(k) = stk.pop() {
+            match &self.ast.nodes[k].kind {
+                NodeKind::IntLit { .. }
+                | NodeKind::FltLit { .. }
+                | NodeKind::BoolLit(_)
+                | NodeKind::StrLit { .. }
+                | NodeKind::NullLit
+                | NodeKind::Ident { .. }
+                | NodeKind::Dot { .. } => {
+                    crate::clone::walk::run_children(self.ast, k, |ch| stk.push(ch));
+                }
+                _ => return true,
+            }
+        }
+        false
+    }
+
+    pub fn fmt_later_reads_recv(&self, recv: NodeId, an: &[NodeId], from_i: usize) -> bool {
+        let mut r = recv;
+        loop {
+            match &self.ast.nodes[r].kind {
+                NodeKind::Unary {
+                    op: crate::token::TType::BitAnd,
+                    expr,
+                } => r = *expr,
+                NodeKind::Dot { obj, .. } if self.ast.nodes[r].is_field() => r = *obj,
+                _ => break,
+            }
+        }
+        let rd = if matches!(self.ast.nodes[r].kind, NodeKind::Ident { .. }) {
+            self.ast.nodes[r].vdef
+        } else {
+            None
+        };
+        let mut stk: Vec<NodeId> = an[from_i..].to_vec();
+        while let Some(k) = stk.pop() {
+            if rd.is_some() && self.ast.nodes[k].vdef == rd {
+                return true;
+            }
+            match &self.ast.nodes[k].kind {
+                NodeKind::Ident { .. } => {
+                    if self.ast.nodes[k]
+                        .expr_type
+                        .is_some_and(|t| self.fmt_is_ref_or_bytes(t))
+                    {
+                        return true;
+                    }
+                    if rd.is_none()
+                        && self.ast.nodes[k]
+                            .expr_type
+                            .is_some_and(|t| !self.fmt_is_prim_scalar(t))
+                    {
+                        return true;
+                    }
+                }
+                NodeKind::Call { .. } => {
+                    if rd.is_none() {
+                        return true;
+                    }
+                    let d = rd.unwrap();
+                    let ci = self.ast.nodes[k].call_info.as_ref();
+                    if let Some(sp) = ci.and_then(|c| c.spec) {
+                        let sf = &self.ast.functions[self.ast.fnspecs[sp].sf];
+                        let sinfo = self.sinfo.get(&sp);
+                        let is_glob = self.ast.vardefs[d].is_global;
+                        if sf.is_nested
+                            || sf.is_extern
+                            || sinfo.is_some_and(|si| si.readsalltops || !si.freevars.is_empty())
+                            || (is_glob && sinfo.is_some_and(|si| !si.globals.is_empty()))
+                            || self.ast.arg_nodes(k).iter().any(|&a| {
+                                self.ast.nodes[a]
+                                    .expr_type
+                                    .is_some_and(|t| !self.fmt_is_prim_scalar(t))
+                            })
+                        {
+                            return true;
+                        }
+                    } else if !ci.is_some_and(|c| c.builtin >= 0) {
+                        return true;
+                    }
+                }
+                NodeKind::Index { .. } | NodeKind::SliceExpr { .. } if rd.is_none() => return true,
+                _ => {}
+            }
+            crate::clone::walk::run_children(self.ast, k, |ch| stk.push(ch));
+        }
+        false
+    }
+
+    pub fn emit_format(&mut self, c: NodeId, an: &[NodeId], ln: Line) {
+        let lv = self.recv_loc(an[0]);
+        if self.array_kind(lv.t.unwrap()) == ArrayKind::Limited {
+            let b = self.temp_builder();
+            for &a in &an[1..] {
+                self.emit_format_into(b.clone(), a, ln, c);
+            }
+            let n = self.t();
+            self.l(format!("int64_t {n} = {}.len;", b.hdr));
+            self.append_bytes(&lv, &format!("(const uint8_t *)({}.base)", b.hdr), &n, ln);
+            return;
+        }
+        let v = self.array_view(&lv);
+        self.note_len(&lv.stk, &v.lenlv, &lv.lenroot);
+        let cnt = self.t();
+        self.l(format!("int64_t {cnt} = 0;"));
+        let u8_t = self.grow_u8();
+        for i in 1..an.len() {
+            let a = an[i];
+            if i > 1 && self.fmt_piece_may_exit(a, c) && !self.fmt_later_reads_recv(an[0], an, i) {
+                self.l(format!("if ({cnt}) {{ {} += {cnt}; {cnt} = 0; }}", v.lenlv));
+                self.mark_flush("*");
+            }
+            let ctx = self.fmt_context(c, a);
+            let ty = self.ast.nodes[a].expr_type.unwrap();
+            if !self.simple_text(ctx, ty) {
+                let (sh, tp) = (self.t(), self.top(&lv.stk));
+                self.l(format!("gs_rhdr {sh} = {{ {tp}, 0 }};"));
+                let bsub = Loc {
+                    t: Some(u8_t),
+                    stk: lv.stk.clone(),
+                    hdr: sh.clone(),
+                    s: format!("{sh}.base"),
+                    lenlv: format!("{sh}.len"),
+                    ..Default::default()
+                };
+                self.emit_format_into(bsub, a, ln, c);
+                self.l(format!("{cnt} += {sh}.len;"));
+            } else {
+                let b = Loc {
+                    t: Some(u8_t),
+                    stk: lv.stk.clone(),
+                    lenlv: cnt.clone(),
+                    ..Default::default()
+                };
+                self.emit_format_into(b, a, ln, c);
+            }
+        }
+        self.l(format!("{} += {cnt};", v.lenlv));
+    }
 }

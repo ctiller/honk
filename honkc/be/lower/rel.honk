@@ -32,6 +32,8 @@ import .vrel;
 import .place3;
 import .rroot;
 import .non_null_store;
+import .adt;
+import .fill_rel;
 
 fn is_rel_ref(t: i64) -> bool {
     if t < 0 {
@@ -190,12 +192,47 @@ fn rel_store_k(fa: i64, t: i64, p: i64, frame: bool, apart: bool) {
 }
 
 fn rel_store_bound(fa: i64, t: i64, p: i64, frame: bool, apart: bool, site: NonnullStoreSite, origin: OriginStoreSite = OriginStoreSite {}) {
+    rel_store_bound_apart(fa, t, p, frame, apart, -1, site, origin);
+}
+
+fn rel_store_bound_apart(fa: i64, t: i64, p: i64, frame: bool, apart: bool, apart_v: i64, site: NonnullStoreSite, origin: OriginStoreSite = OriginStoreSite {}) {
     let w, pool, opt = rel_info(t);
     let ln = cur_line();
     let fs = slot(8);
     store_slot(fs, fa);
     let ps = slot(8);
     store_slot(ps, p);
+    var fill_done = -1;
+    if pool < 0 && lower::Lw::sc().fill_base >= 0 {
+        let fav = load_slot(fs, be::Ty.I64);
+        let fbase = load_slot(lower::Lw::sc().fill_base, be::Ty.I64);
+        let fsz = k64(lower::Lw::sc().fill_size);
+        let in_fill = bin(ir::Op.Band, icmp(ir::Cond.Uge, fav, fbase), icmp(ir::Cond.Ult, fav, bin(ir::Op.Iadd, fbase, fsz)));
+        let keep_b = new_block();
+        let norm_b = new_block();
+        fill_done = new_block();
+        branch(in_fill, keep_b, norm_b);
+        start(keep_b);
+        let foff = bin(ir::Op.Isub, load_slot(fs, be::Ty.I64), load_slot(lower::Lw::sc().fill_base, be::Ty.I64));
+        let ha = bin(ir::Op.Iadd, slot_addr(lower::Lw::sc().fill_has), foff);
+        store_v(kc(be::Ty.I8, 1), ha, 0);
+        let flg = kc(be::Ty.I8, (if opt {
+            1
+        } else {
+            0
+        }) | (if apart {
+            2
+        } else {
+            0
+        }));
+        let fla = bin(ir::Op.Iadd, slot_addr(lower::Lw::sc().fill_flags), foff);
+        store_v(flg, fla, 0);
+        let wa = bin(ir::Op.Iadd, slot_addr(lower::Lw::sc().fill_wide), bin(ir::Op.Imul, foff, k64(8)));
+        store_v(load_slot(ps, be::Ty.I64), wa, 0);
+        store_v(kc(ty_of_size(w), 0), load_slot(fs, be::Ty.I64), 0);
+        goto_(fill_done);
+        start(norm_b);
+    }
     let org = rel_origin(load_slot(fs, be::Ty.I64), t);
     let pv = load_slot(ps, be::Ty.I64);
     var off = bin(ir::Op.Isub, pv, org);
@@ -208,7 +245,10 @@ fn rel_store_bound(fa: i64, t: i64, p: i64, frame: bool, apart: bool, site: Nonn
     store_slot(os, off);
     if opt && pool < 0 && !apart {
         let o = load_slot(os, be::Ty.I64);
-        let bad = bin(ir::Op.Band, icmp(ir::Cond.Ne, load_slot(ps, be::Ty.I64), k64(0)), icmp(ir::Cond.Eq, o, k64(0)));
+        var bad = bin(ir::Op.Band, icmp(ir::Cond.Ne, load_slot(ps, be::Ty.I64), k64(0)), icmp(ir::Cond.Eq, o, k64(0)));
+        if apart_v >= 0 {
+            bad = bin(ir::Op.Band, bad, icmp(ir::Cond.Eq, apart_v, kc(be::Ty.I8, 0)));
+        }
         fail_if(bad, "gs_abort", [kc(be::Ty.I32, GS_E_RELNULL)], ln);
     }
     let bits = w * 8;
@@ -226,6 +266,10 @@ fn rel_store_bound(fa: i64, t: i64, p: i64, frame: bool, apart: bool, site: Nonn
     }
     store_v(resize_int(load_slot(os, be::Ty.I64), ty_of_size(w), false), load_slot(fs, be::Ty.I64), 0);
     origin_note_write(origin, t, ir::Ir::blocks()[ir::Ir::cursor().blk].last);
+    if fill_done >= 0 {
+        goto_(fill_done);
+        start(fill_done);
+    }
 } by {
     runtime_check();
 }
@@ -435,13 +479,30 @@ fn rel_in(t: i64, depth: i64, pooled: bool) -> bool {
             return false;
         },
         Variant v => {
-            if v.variant < 0 {
+            let vi = variant_of(t);
+            if vi < 0 {
                 return false;
             }
-            let fields, ftypes = variant_fields(v.adt, v.variant);
+            let fields, ftypes = variant_fields(v.adt, vi);
             for i in 0..core::len(ftypes) {
                 if rel_in(core::at(ftypes, i), depth + 1, pooled) {
                     return true;
+                }
+            }
+            return false;
+        },
+        Enum e => {
+            let ei = ei_of(t);
+            if ei < 0 {
+                return false;
+            }
+            let nv = core::len(core::Core::enuminsts()[ei].vftypes);
+            for vi in 0..nv {
+                let _, ftypes = variant_fields(t, vi);
+                for i in 0..core::len(ftypes) {
+                    if rel_in(core::at(ftypes, i), depth + 1, pooled) {
+                        return true;
+                    }
                 }
             }
             return false;
@@ -454,113 +515,24 @@ fn rel_in(t: i64, depth: i64, pooled: bool) -> bool {
     runtime_check();
 }
 
-// Copies the fixed value of type t at src to dst. Its self-relative
-// references that name a target inside the value move with it (their
-// bytes stay); those naming one outside it are made again at dst, to name
-// the same target (cg's emit_rel_store_at on a copy).
+// Copies the fixed value of type t at src to dst.
 fn copy_val(dst: i64, src: i64, t: i64) {
-    copy_val_at(dst, src, t, frame_addr(dst));
+    copy_val_impl(dst, src, t);
 }
 
 // copy_val, dst in the frame when frame (rel_fits).
 fn copy_val_at(dst: i64, src: i64, t: i64, frame: bool) {
-    if !has_self_rel(t) {
-        copy_fixed(dst, src, t);
-        return;
-    }
-    let ds = slot(8);
-    store_slot(ds, dst);
-    let ss = slot(8);
-    store_slot(ss, src);
-    copy_bytes(load_slot(ds, be::Ty.I64), load_slot(ss, be::Ty.I64), size_of(t));
-    rebase_in(ds, ss, k64(0), t, size_of(t), 0, frame);
+    copy_val_at_impl(dst, src, t, frame);
 }
 
-// The self-relative references of the value of type t at offset off (an
-// I64) from the copy's start (slots ds, ss hold dst and src), the whole
-// copy size bytes (dst in the frame when frame).
-fn rebase_in(ds: i64, ss: i64, off: i64, t: i64, size: i64, depth: i64, frame: bool) {
-    if depth > 8 || !self_rel_in(t, 0) {
-        return;
-    }
-    let os = slot(8);
-    store_slot(os, off);
-    if is_rel_ref(t) {
-        let sa = bin(ir::Op.Iadd, load_slot(ss, be::Ty.I64), load_slot(os, be::Ty.I64));
-        let p = slot(8);
-        store_slot(p, rel_load(sa, t));
-        let pv = load_slot(p, be::Ty.I64);
-        let sv = load_slot(ss, be::Ty.I64);
-        let inside = bin(ir::Op.Band, icmp(ir::Cond.Uge, pv, sv), icmp(ir::Cond.Ult, pv, addr_off(sv, size)));
-        let moved = bin(ir::Op.Iadd, bin(ir::Op.Isub, load_slot(p, be::Ty.I64), load_slot(ss, be::Ty.I64)), load_slot(ds, be::Ty.I64));
-        here();
-        let np = ir::select(inside, moved, load_slot(p, be::Ty.I64));
-        let nps = slot(8);
-        store_slot(nps, np);
-        let da = bin(ir::Op.Iadd, load_slot(ds, be::Ty.I64), load_slot(os, be::Ty.I64));
-        rel_store_at(da, t, load_slot(nps, be::Ty.I64), frame);
-        return;
-    }
-    match core::Core::types()[strip(t)].kind {
-        Struct s => {
-            let fields, ftypes = struct_fields(t);
-            for i in 0..core::len(ftypes) {
-                let ft = core::at(ftypes, i);
-                if self_rel_in(ft, 0) {
-                    let fo = field_off(fields, ftypes, i);
-                    rebase_in(ds, ss, addr_off(load_slot(os, be::Ty.I64), fo), ft, size, depth + 1, frame);
-                }
-            }
-        },
-        Array a => {
-            // Each element, those past a limited array's length left be.
-            let sa = bin(ir::Op.Iadd, load_slot(ss, be::Ty.I64), load_slot(os, be::Ty.I64));
-            let e, l = elems_len(sa, t);
-            let eo = slot(8);
-            store_slot(eo, bin(ir::Op.Isub, e, load_slot(ss, be::Ty.I64)));
-            let n = slot(8);
-            store_slot(n, l);
-            let i = slot(8);
-            store_slot(i, k64(0));
-            let head = new_block();
-            let body = new_block();
-            let done = new_block();
-            start(head);
-            branch(icmp(ir::Cond.Slt, load_slot(i, be::Ty.I64), load_slot(n, be::Ty.I64)), body, done);
-            start(body);
-            let at = bin(ir::Op.Iadd, load_slot(eo, be::Ty.I64), bin(ir::Op.Imul, load_slot(i, be::Ty.I64), k64(size_of(a.sub))));
-            rebase_in(ds, ss, at, a.sub, size, depth + 1, frame);
-            store_slot(i, bin(ir::Op.Iadd, load_slot(i, be::Ty.I64), k64(1)));
-            goto_(head);
-            start(done);
-        },
-        _ => {},
-    }
-} by {
-    runtime_check();
-}
-
-// A fill value (node fill, of element type sub) evaluated once, for
-// fill_at: in a slot of the frame, or, for a relative reference, the
-// address it names (made again at each element it is stored at).
+// A fill value (node fill, of element type sub) evaluated once, for fill_at.
 fn fill_tmp(fill: i64, sub: i64) -> i64 {
-    if is_rel_ref(sub) {
-        let p = slot(8);
-        store_slot(p, rel_ptr(fill));
-        return p;
-    }
-    let tmp = slot(size_of(sub));
-    store_typed(fill, sub, slot_addr(tmp));
-    return tmp;
+    return fill_tmp_impl(fill, sub);
 }
 
 // Stores the fill value fill_tmp made (slot tmp) at the element at ea.
 fn fill_at(ea: i64, tmp: i64, sub: i64) {
-    if is_rel_ref(sub) {
-        rel_store(ea, sub, load_slot(tmp, be::Ty.I64));
-        return;
-    }
-    copy_val(ea, slot_addr(tmp), sub);
+    fill_at_impl(ea, tmp, sub);
 }
 
 // Whether call n is of a spec whose result is a relative reference (it
@@ -665,12 +637,21 @@ fn names_self(n0: i64) -> bool {
 // variable naming a target elsewhere, so its store is checked. On x64 a
 // data stack reserves GS_STACK_RESERVE (stage_ir.honk), so 32-bit offsets
 // fit up to its default 2 GB.
-fn rel_fits(bits: i64, pooled: bool, frame: bool) -> bool {
-    if pooled {
-        return stack_bytes() < 1 << bits;
+fn rel_fits_for_stack(bits: i64, pooled: bool, frame: bool, stack_sz: i64) -> bool {
+    if bits >= 64 {
+        return true;
     }
-    let lim = 1 << (bits - 1);
-    return !frame && stack_bytes() <= lim && rel_root() <= lim;
+    if bits < 0 {
+        return false;
+    }
+    if pooled {
+        return stack_sz < 1 << bits;
+    }
+    return false;
+}
+
+fn rel_fits(bits: i64, pooled: bool, frame: bool) -> bool {
+    return rel_fits_for_stack(bits, pooled, frame, stack_bytes());
 } by {
     runtime_check();
 }

@@ -195,7 +195,7 @@ impl<'a> CodeGen<'a> {
     }
 
     pub fn plan_top_classes(&mut self, sp: FnSpecId) {
-        c! { self.topown = false; self.topglob = false; self.topcap = false; self.topdst = false; self.reftops = false; }
+        c! { self.topown = false; self.topglob = false; self.topcap = false; self.topdst = false; self.reftops = false; self.cachetops = false; }
         let fvs = self
             .sinfo
             .get(&sp)
@@ -272,7 +272,7 @@ impl<'a> CodeGen<'a> {
             self.topcap = self.topglob && capresz && !farreturn;
             self.topdst = self.topglob && !capresz && !globals && nonfixedret && !farreturn && !self.fromids.contains_key(&sp);
             self.reftops = !self.topglob && self.ref_tops_ok(sp, farreturn);
-            self.cachetops = self.topown || self.reftops;
+            self.cachetops = self.ast.surface.catch_regions.is_empty() && (self.topown || self.reftops);
         }
     }
 
@@ -487,7 +487,7 @@ impl<'a> CodeGen<'a> {
             let needs_sp = self.sinfo.get(&sp).is_some_and(|info| info.needssp);
             self.spexpr = if needs_sp { "gs_sp" } else { "0" }.to_string();
             self.find_ref_aliases(sp); self.plan_top_classes(sp);
-            self.markers = true; self.push_sc(SC_FN);
+            self.markers = self.ast.surface.catch_regions.is_empty(); self.push_sc(SC_FN);
         }
         let params = self.sig_params(sp, true, er);
         if self.reftops {

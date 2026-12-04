@@ -25,6 +25,111 @@ fn hash(k: CalleeRemap) -> u64 {
     return hash_combine(hash_mix(k.callee as! u64), hash_mix(k.node as! u64));
 }
 
+struct RFWork { op: i64, node: i64 }
+
+// Scans AST inside `root` for exits leaving a catch thunk (`then_b`/`else_b`)
+// to an outer function or enclosing InlineBlock, assigning return ids upfront.
+fn collect_cthunk_rfs(root: i64) -> bool {
+    if root < 0 {
+        return false;
+    }
+    var local_ibs: i64[>..] = [];
+    var mark_stk: i64[>..] = [];
+    var work: RFWork[>..] = [RFWork { op: 0, node: root }];
+    var cthunk_mark = -1;
+    var cthunk_rf = false;
+    while work.len > 0 {
+        let w = work.pop();
+        if w.op == 1 {
+            local_ibs.pop();
+            continue;
+        }
+        if w.op == 2 {
+            mark_stk.push(cthunk_mark);
+            cthunk_mark = local_ibs.len;
+            continue;
+        }
+        if w.op == 3 {
+            cthunk_mark = mark_stk.pop();
+            continue;
+        }
+        let n = w.node;
+        if n < 0 {
+            continue;
+        }
+        var handled = false;
+        match core::Core::nodes()[n].kind {
+            FnDecl f => {
+                handled = true;
+            },
+            IfExpr ie => {
+                let _, is_catch = cg_catch_cond(ie.cond);
+                if is_catch && ie.else_b >= 0 {
+                    work.push(RFWork { op: 3, node: -1 });
+                    work.push(RFWork { op: 0, node: ie.else_b });
+                    work.push(RFWork { op: 2, node: -1 });
+                    work.push(RFWork { op: 3, node: -1 });
+                    work.push(RFWork { op: 0, node: ie.then_b });
+                    work.push(RFWork { op: 2, node: -1 });
+                    handled = true;
+                }
+            },
+            InlineBlock ib => {
+                local_ibs.push(ib.sf);
+                work.push(RFWork { op: 1, node: -1 });
+                work.push(RFWork { op: 0, node: ib.body });
+                handled = true;
+            },
+            Return r => {
+                if cthunk_mark >= 0 {
+                    let target = core::target_of(n);
+                    var found_local = false;
+                    var i = cthunk_mark;
+                    while i < local_ibs.len {
+                        if local_ibs[i] == target {
+                            found_local = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if !found_local {
+                        let tsp = core::target_spec_of(n);
+                        if tsp >= 0 {
+                            ensure_spec_return_id(tsp);
+                        }
+                        cthunk_rf = true;
+                    }
+                }
+            },
+            _ => {},
+        }
+        if handled {
+            continue;
+        }
+        if cthunk_mark >= 0 {
+            let cix = core::Core::nodes()[n].call_info;
+            if cix >= 0 {
+                let ci = core::Core::callinfos()[cix];
+                if ci.spec_ >= 0 && core::len(core::spec_at(ci.spec_).needs) != 0 {
+                    cthunk_rf = true;
+                }
+                for k in 0..core::len(ci.dispatch) {
+                    let dsp = core::at(ci.dispatch, k);
+                    if dsp >= 0 && core::len(core::spec_at(dsp).needs) != 0 {
+                        cthunk_rf = true;
+                    }
+                }
+            }
+        }
+        clone::run_children(n) {
+            ch => work.push(RFWork { op: 0, node: ch });
+        };
+    }
+    return cthunk_rf;
+} by {
+    runtime_check();
+}
+
 fn collect_specs() {
     var name_counts = dictionary<i64, i64> {};
     for sp in 0..core::Core::fnspecs().len {
@@ -215,14 +320,7 @@ fn collect_specs() {
                             _ => {},
                         }
                         if core::is_array_kind(core::Core::types()[recv], core::ArrayKind.Limited) {
-                            for k in 1..core::len(an) {
-                                let a = core::at(an, k);
-                                let ctx = fmt_context(n, a);
-                                let aty = core::Core::nodes()[a].expr_type;
-                                if !simple_text(ctx, aty) {
-                                    needssp = true;
-                                }
-                            }
+                            needssp = true;
                         }
                     }
                 }
@@ -264,9 +362,16 @@ fn collect_specs() {
                 c => stk.push(c);
             };
         }
+        var has_cthunk_rf = false;
+        if body >= 0 {
+            has_cthunk_rf = collect_cthunk_rfs(body);
+        }
         var s = cg::Cg::sinfos()[spec_info_index(sp)];
         if needssp {
             s.needssp = true;
+        }
+        if has_cthunk_rf {
+            s.cthunk_rf = true;
         }
         if readsalltops {
             s.readsalltops = true;

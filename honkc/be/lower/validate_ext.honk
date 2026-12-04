@@ -1,0 +1,562 @@
+// Extended -O0 L1 (`core::Core`) -> L2 (`ir::Ir`) validation checks.
+//
+// Enforces invariants required so backend/frontend miscompile classes cannot
+// bypass `validate_plain_lower`:
+// 1. Thunk ABI safety (`gs_dthunk_*`, `gs_cthunk_*`, `gs_tmain*`): bodies exist,
+//    env param 0 is never treated directly as `sp`, and thunk AST nodes are
+//    fully checked.
+// 2. Global initialization coverage: every reachable non-pool global data
+//    object is initialized inside `gs_init_globals`.
+// 3. Finite-width self-relative reference range checks (`GS_E_RELOFF`) and
+//    banning un-rebased `gs_ir_memset` on elements with self-relative refs.
+// 4. `arr.resize(cnt, fill)` bounds checks precede `fill` side effects.
+// 5. No unfolded unary negation on fixed signed `I64_MIN` integer literals.
+namespace lower;
+
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import core.core_ast_ints;
+import core.builtins;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import demand.be_ir;
+import be.ir.ir;
+import .state;
+import .types;
+import .place_2;
+import .rel;
+import .rz_2;
+import .bi;
+import .validate_ops;
+
+fn lv_push_body_kids(n: i64, out: i64[>..]&) {
+    match core::Core::nodes()[n].kind {
+        FnDecl _ => {},
+        FunVal _ => {},
+        Unary u => {
+            out.push(u.expr);
+        },
+        Binary b => {
+            out.push(b.lhs);
+            out.push(b.rhs);
+        },
+        AsCast a => {
+            out.push(a.expr);
+        },
+        Dot d => {
+            out.push(d.obj);
+        },
+        Index x => {
+            out.push(x.obj);
+            out.push(x.idx);
+        },
+        SliceExpr s => {
+            out.push(s.obj);
+            if s.lo >= 0 {
+                out.push(s.lo);
+            }
+            if s.hi >= 0 {
+                out.push(s.hi);
+            }
+        },
+        Call c => {
+            let ci = core::Core::nodes()[n].call_info;
+            if ci >= 0 && core::Core::callinfos()[ci].builtin >= 0
+                && core::builtin_def(core::Core::callinfos()[ci].builtin).kind == core::BuiltinKind.Assume {
+                return;
+            }
+            out.push(c.callee);
+            for k in 0..core::len(c.args) {
+                out.push(core::at(c.args, k));
+            }
+        },
+        ArrayLit a => {
+            for k in 0..core::len(a.elems) {
+                out.push(core::at(a.elems, k));
+            }
+            if a.fill_val >= 0 {
+                out.push(a.fill_val);
+            }
+            if a.fill_count >= 0 {
+                out.push(a.fill_count);
+            }
+        },
+        StructLit s => {
+            for k in 0..core::len(s.inits) {
+                out.push(core::Core::inits()[core::at(s.inits, k)].val);
+            }
+        },
+        Block b => {
+            for k in 0..core::len(b.stmts) {
+                out.push(core::at(b.stmts, k));
+            }
+            if b.tail >= 0 {
+                out.push(b.tail);
+            }
+        },
+        EarlyBlock e => {
+            out.push(e.v);
+        },
+        IfExpr i => {
+            out.push(i.cond);
+            out.push(i.then_b);
+            if i.else_b >= 0 {
+                out.push(i.else_b);
+            }
+        },
+        While w => {
+            out.push(w.cond);
+            out.push(w.body);
+        },
+        LoopExpr l => {
+            out.push(l.body);
+        },
+        ForLoop f => {
+            out.push(f.iter);
+            out.push(f.body);
+        },
+        RangeExpr r => {
+            out.push(r.lo);
+            out.push(r.hi);
+        },
+        MatchExpr m => {
+            out.push(m.scrutinee);
+            for k in 0..core::len(m.arms) {
+                let a = core::Core::arms()[core::at(m.arms, k)];
+                if a.expansion >= 0 {
+                    out.push(a.expansion);
+                } else if a.body >= 0 {
+                    out.push(a.body);
+                }
+            }
+        },
+        Return r => {
+            for k in 0..core::len(r.vals) {
+                out.push(core::at(r.vals, k));
+            }
+        },
+        Break b => {
+            if b.v >= 0 {
+                out.push(b.v);
+            }
+        },
+        Defer d => {
+            out.push(d.v);
+        },
+        Assign a => {
+            out.push(a.lhs);
+            out.push(a.rhs);
+        },
+        IncDec i => {
+            out.push(i.lhs);
+        },
+        InlineBlock ib => {
+            out.push(ib.body);
+        },
+        VarDecl v => {
+            for k in 0..core::len(v.inits) {
+                out.push(core::at(v.inits, k));
+            }
+        },
+        WithExpr w => {
+            for k in 0..core::len(w.handler_args) {
+                out.push(core::at(w.handler_args, k));
+            }
+            for k in 0..core::len(w.inline_members) {
+                out.push(core::Core::hmembers()[core::at(w.inline_members, k)].body);
+            }
+            out.push(w.body);
+        },
+        ProofBy p => {
+            out.push(p.expr);
+        },
+        _ => {},
+    }
+} by {
+    runtime_check();
+}
+
+fn lv_subtree_has_ops(root: i64, mask: u64, nops: const u64[:]) -> bool {
+    if root < 0 {
+        return false;
+    }
+    var work: i64[>..] = [root];
+    var ks: i64[>..] = [];
+    while work.len > 0 {
+        let n = work.pop();
+        if n < 0 || n >= nops.len {
+            continue;
+        }
+        if (nops[n] & mask) != 0 {
+            return true;
+        }
+        ks.clear();
+        lv_push_body_kids(n, ks);
+        for c in ks {
+            if c >= 0 {
+                work.push(c);
+            }
+        }
+    }
+    return false;
+} by {
+    runtime_check();
+}
+
+fn lv_subtree_fid(root: i64, fn_of_node: const i64[:]) -> i64 {
+    if root < 0 {
+        return -1;
+    }
+    var work: i64[>..] = [root];
+    var ks: i64[>..] = [];
+    while work.len > 0 {
+        let n = work.pop();
+        if n < 0 || n >= fn_of_node.len {
+            continue;
+        }
+        if fn_of_node[n] >= 0 {
+            return fn_of_node[n];
+        }
+        ks.clear();
+        lv_push_body_kids(n, ks);
+        for c in ks {
+            if c >= 0 {
+                work.push(c);
+            }
+        }
+    }
+    return -1;
+} by {
+    runtime_check();
+}
+
+fn lv_subtree_min_eff_ord(root: i64, fid: i64, first_eff_ord: const i64[:], eff_fn: const i64[:]) -> i64 {
+    if root < 0 || fid < 0 {
+        return -1;
+    }
+    var best = -1;
+    var work: i64[>..] = [root];
+    var ks: i64[>..] = [];
+    while work.len > 0 {
+        let n = work.pop();
+        if n < 0 || n >= first_eff_ord.len {
+            continue;
+        }
+        let o = first_eff_ord[n];
+        if o >= 0 && eff_fn[n] == fid && (best < 0 || o < best) {
+            best = o;
+        }
+        ks.clear();
+        lv_push_body_kids(n, ks);
+        for c in ks {
+            if c >= 0 {
+                work.push(c);
+            }
+        }
+    }
+    return best;
+} by {
+    runtime_check();
+}
+
+fn lv_subtree_min_chk_ord(root: i64, first_chk_ord: const i64[:], chk_fn: const i64[:]) -> i64, i64 {
+    if root < 0 {
+        return -1, -1;
+    }
+    var best = -1;
+    var bfid = -1;
+    var work: i64[>..] = [root];
+    var ks: i64[>..] = [];
+    while work.len > 0 {
+        let n = work.pop();
+        if n < 0 || n >= first_chk_ord.len {
+            continue;
+        }
+        let o = first_chk_ord[n];
+        if o >= 0 && chk_fn[n] >= 0 && (best < 0 || o < best) {
+            best = o;
+            bfid = chk_fn[n];
+        }
+        ks.clear();
+        lv_push_body_kids(n, ks);
+        for c in ks {
+            if c >= 0 {
+                work.push(c);
+            }
+        }
+    }
+    return best, bfid;
+} by {
+    runtime_check();
+}
+
+fn lv_is_null_lit(n: i64) -> bool {
+    if n < 0 {
+        return false;
+    }
+    return match core::Core::nodes()[n].kind {
+        NullLit => true,
+        _ => false,
+    };
+}
+
+fn lv_finite_self_rel(t: i64) -> bool {
+    if t < 0 || !is_rel_ref(t) {
+        return false;
+    }
+    let w, pool, _ = rel_info(t);
+    return pool < 0 && !lv_rel_fits(w * 8, false, stack_bytes(), 0);
+} by {
+    runtime_check();
+}
+
+fn lv_struct_has_finite_self_rel_init(n: i64, t: i64) -> bool {
+    if t < 0 {
+        return false;
+    }
+    let tk = core::Core::types()[strip(t)].kind;
+    let is_s_or_v = match tk {
+        Struct _ => true,
+        Variant _ => true,
+        _ => false,
+    };
+    if !is_s_or_v {
+        return false;
+    }
+    var inits = core::empty();
+    match core::Core::nodes()[n].kind {
+        StructLit sl => {
+            inits = sl.inits;
+        },
+        _ => {
+            return false;
+        },
+    }
+    if core::len(inits) == 0 {
+        return false;
+    }
+    let fis = core::field_indices_of(n);
+    for kk in 0..core::len(inits) {
+        let iv = core::Core::inits()[core::at(inits, kk)].val;
+        if iv >= 0 && !lv_is_null_lit(iv) {
+            let it = core::Core::nodes()[iv].expr_type;
+            if it >= 0 && lv_finite_self_rel(it) {
+                return true;
+            }
+            if kk < core::len(fis) {
+                let fi = core::at(fis, kk);
+                if match tk {
+                    Struct _ => true,
+                    _ => false,
+                } {
+                    let _, ftypes = struct_fields(t);
+                    if fi >= 0 && fi < core::len(ftypes) && lv_finite_self_rel(core::at(ftypes, fi)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+} by {
+    runtime_check();
+}
+
+fn lv_check_node_ext(n: i64, default_fid: i64, nops: const u64[:], first_eff_ord: const i64[:], eff_fn: const i64[:], first_chk_ord: const i64[:], chk_fn: const i64[:], fn_of_node: const i64[:], fn_has_reloff: const bool[:], rel_checks: i64&, err: u8[>..]&) {
+    let ops = nops[n];
+    let node = core::Core::nodes()[n];
+    match node.kind {
+        Unary u => {
+            if u.op == core::TType.Minus && u.expr >= 0 {
+                match core::Core::nodes()[u.expr].kind {
+                    IntLit il => {
+                        if !lv_signed_min_neg_safe(core::fixed_type_of(u.expr) >= 0 || il.attr != 0, il.is_uns, il.val) {
+                            lv_fail(err, f"node {n}: unfolded Unary Minus on fixed signed I64_MIN literal");
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        ArrayLit a => {
+            if a.fill_val >= 0 && node.expr_type >= 0 {
+                var sub = elem_type(strip(node.expr_type));
+                if sub < 0 {
+                    sub = slice_sub(strip(node.expr_type));
+                }
+                if sub >= 0 && !lv_memset_fill_safe(is_rel_ref(sub), has_self_rel(sub)) {
+                    if lv_subtree_has_ops(n, NF_CALL_MEMSET, nops) {
+                        lv_fail(err, f"node {n}: un-rebased gs_ir_memset used for self-relative fill element");
+                    }
+                }
+            }
+        },
+        Call c => {
+            let ci = node.call_info;
+            if ci >= 0 && core::Core::callinfos()[ci].builtin >= 0
+                && core::builtin_def(core::Core::callinfos()[ci].builtin).kind == core::BuiltinKind.Resize
+                && core::len(c.args) >= 2 {
+                let rt = recv_type(core::at(c.args, 0));
+                let sub = if rt >= 0 {
+                    elem_type(strip(rt))
+                } else {
+                    -1
+                };
+                if sub >= 0 && !lv_memset_fill_safe(is_rel_ref(sub), has_self_rel(sub))
+                    && lv_subtree_has_ops(n, NF_CALL_MEMSET, nops) {
+                    lv_fail(err, f"node {n}: un-rebased gs_ir_memset used in arr.resize self-relative fill");
+                }
+                let chk_ord, cfid = lv_subtree_min_chk_ord(n, first_chk_ord, chk_fn);
+                if chk_ord >= 0 && cfid >= 0 {
+                    if core::len(c.args) >= 3 {
+                        let eff_ord = lv_subtree_min_eff_ord(core::at(c.args, 2), cfid, first_eff_ord, eff_fn);
+                        if eff_ord >= 0 && eff_ord < chk_ord {
+                            lv_fail(err, f"node {n}: arr.resize evaluated fill side effect before length/shrink check");
+                        }
+                    }
+                } else if (ops & NF_ANY) != 0 && (ops & NF_CALL_CHECKFAIL) == 0 {
+                    lv_fail(err, f"node {n}: arr.resize missing or misattributed gs_checkfail guard");
+                }
+            }
+        },
+        Assign a => {
+            if a.op == core::TType.Assign || a.op == core::TType.DotAssign {
+                let lt = lv_deref_type(core::Core::nodes()[a.lhs].expr_type);
+                if lt >= 0 && lv_finite_self_rel(lt) && !lv_is_null_lit(a.rhs) {
+                    var fid = lv_subtree_fid(n, fn_of_node);
+                    if fid < 0 {
+                        fid = default_fid;
+                    }
+                    if !lv_subtree_has_ops(n, NF_CALL_RELOFF, nops) && (fid < 0 || !fn_has_reloff[fid]) {
+                        lv_fail(err, f"node {n}: finite-width self-relative assignment missing GS_E_RELOFF check");
+                    }
+                    rel_checks += 1;
+                }
+            }
+        },
+        StructLit s => {
+            if node.expr_type >= 0 && lv_struct_has_finite_self_rel_init(n, node.expr_type) {
+                var fid = lv_subtree_fid(n, fn_of_node);
+                if fid < 0 {
+                    fid = default_fid;
+                }
+                if lv_subtree_has_ops(n, NF_ANY, nops) && !lv_subtree_has_ops(n, NF_CALL_RELOFF, nops)
+                    && (fid < 0 || !fn_has_reloff[fid]) {
+                    lv_fail(err, f"node {n}: finite-width self-relative struct literal missing GS_E_RELOFF check");
+                }
+                rel_checks += 1;
+            }
+        },
+        _ => {},
+    }
+} by {
+    runtime_check();
+}
+
+fn lv_walk_ext(root: i64, default_fid: i64, visited: bool[>..]&, nops: const u64[:], first_eff_ord: const i64[:], eff_fn: const i64[:], first_chk_ord: const i64[:], chk_fn: const i64[:], fn_of_node: const i64[:], fn_has_reloff: const bool[:], rel_checks: i64&, err: u8[>..]&) {
+    if root < 0 {
+        return;
+    }
+    var work: i64[>..] = [root];
+    var fids: i64[>..] = [default_fid];
+    var ks: i64[>..] = [];
+    while work.len > 0 {
+        let n = work.pop();
+        var pfid = fids.pop();
+        if n < 0 || n >= visited.len || visited[n] {
+            continue;
+        }
+        visited[n] = true;
+        if fn_of_node[n] >= 0 {
+            pfid = fn_of_node[n];
+        }
+        lv_check_node_ext(n, pfid, nops, first_eff_ord, eff_fn, first_chk_ord, chk_fn, fn_of_node, fn_has_reloff, rel_checks, err);
+        ks.clear();
+        lv_push_body_kids(n, ks);
+        for c in ks {
+            if c >= 0 {
+                work.push(c);
+                fids.push(pfid);
+            }
+        }
+    }
+} by {
+    runtime_check();
+}
+
+fn lv_check_thunks(visited_ops: bool[>..]&, visited_ext: bool[>..]&, nops: const u64[:], ncc: const u64[:], first_eff_ord: const i64[:], eff_fn: const i64[:], first_chk_ord: const i64[:], chk_fn: const i64[:], fn_of_node: const i64[:], fn_has_reloff: const bool[:], checks: i64&, rel_checks: i64&, thunks_n: i64&, err: u8[>..]&) {
+    let nf = ir::Ir::funcs().len;
+    for k in 0..lower::Lw::cthunks().len {
+        let ct = lower::Lw::cthunks()[k];
+        if ct.irf < 0 || ct.irf >= nf {
+            lv_fail(err, f"cthunk {k}: missing IR func");
+            continue;
+        }
+        let fn_ = ir::Ir::funcs()[ct.irf];
+        if !fn_.has_body || fn_.layout.n <= 0 {
+            lv_fail(err, f"cthunk {k} func {ct.irf}: missing body or empty layout");
+            continue;
+        }
+        let sg = ir::Ir::sigs()[fn_.sig];
+        if sg.params.n != 1 || sg.results.n != 0 || ir::Ir::tys()[sg.params.first] != be::Ty.I64 {
+            lv_fail(err, f"cthunk {k} func {ct.irf}: invalid signature");
+            continue;
+        }
+        let entry = ir::Ir::lists()[fn_.layout.first];
+        let env = ir::param(entry, 0);
+        for bi in 0..fn_.layout.n {
+            let b = ir::Ir::lists()[fn_.layout.first + bi];
+            var ins = ir::Ir::blocks()[b].first;
+            while ins >= 0 {
+                let st = ir::Ir::insts()[ins];
+                if st.op == ir::Op.Iadd || st.op == ir::Op.Isub {
+                    for ak in 0..st.args.n {
+                        if ir::arg(ins, ak) == env {
+                            lv_fail(err, f"cthunk {k} func {ct.irf}: env parameter 0 used as direct sp arithmetic");
+                            break;
+                        }
+                    }
+                }
+                ins = st.next;
+            }
+        }
+        lv_walk_body(ct.node, visited_ops, nops, ncc, checks, err);
+        lv_walk_ext(ct.node, ct.irf, visited_ext, nops, first_eff_ord, eff_fn, first_chk_ord, chk_fn, fn_of_node, fn_has_reloff, rel_checks, err);
+        thunks_n += 1;
+    }
+    for sp in lower::Lw::thunks() {
+        var name: u8[>..] = [];
+        format(name, f"gs_tmain{sp}");
+        let tf = ir::func_named(name);
+        if tf < 0 || !ir::Ir::funcs()[tf].has_body || ir::Ir::funcs()[tf].layout.n <= 0 {
+            lv_fail(err, f"thread thunk gs_tmain{sp}: missing body");
+            continue;
+        }
+        thunks_n += 1;
+    }
+} by {
+    runtime_check();
+}
+
+fn lv_check_globals_init(used_data: const bool[:], init_data: const bool[:], globs_n: i64&, err: u8[>..]&) {
+    for vd in 0..core::Core::vardefs().len {
+        let vdef = core::Core::vardefs()[vd];
+        if !vdef.is_global {
+            continue;
+        }
+        let d = lower::Lw::gdata()[vd];
+        if d < 0 || is_borrowed_pool(vd) {
+            continue;
+        }
+        globs_n += 1;
+        if d < used_data.len && used_data[d] && !init_data[d] {
+            if !is_root_struct(vdef.ty) || core::len(vdef.components) > 0 {
+                lv_fail(err, f"global vardef {vd} (data {d}) used in code but omitted from gs_init_globals");
+            }
+        }
+    }
+} by {
+    runtime_check();
+}

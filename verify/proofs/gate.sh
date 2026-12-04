@@ -78,19 +78,20 @@ echo "gate: all ${#PROOFS[@]} proof modules passed ($TOTAL_PROVED distinct oblig
 
 # 3. Real compiler pass-mutation tests in an isolated temp workspace copy.
 TMP_WS="$(mktemp -d /tmp/honk-gate-mutate-XXXXXX)"
-trap 'rm -rf "$TMP_WS"' EXIT
+trap 'rm -rf "$TMP_WS" "${LEAN_TMP:-}"' EXIT
 cp -a "$ROOT/honkc" "$TMP_WS/honkc"
 cp -a "$ROOT/machine" "$TMP_WS/machine"
 cp -a "$ROOT/verify" "$TMP_WS/verify"
 cp -a "$ROOT/honki" "$TMP_WS/honki"
 ln -s "$ROOT/stdlib" "$TMP_WS/stdlib"
 
-mutate_must_fail() {
-  local label="$1"
-  local rel_file="$2"
-  local old_str="$3"
-  local new_str="$4"
-  local proof_file="$5"
+_mutate_cmd() {
+  local mode="$1"
+  local label="$2"
+  local rel_file="$3"
+  local old_str="$4"
+  local new_str="$5"
+  local test_file="$6"
   local target="$TMP_WS/$rel_file"
   local bak="$TMP_WS/.mutate_bak"
   cp "$target" "$bak"
@@ -107,13 +108,26 @@ if s2 == s:
     sys.exit(2)
 open(path, "w").write(s2)
 PY
-  if "$HONKC" check --stdlib "$TMP_WS/stdlib" "$TMP_WS/$proof_file" >/dev/null 2>&1; then
-    cp "$bak" "$target"
-    echo "gate: FAIL pass-mutation [$label] SURVIVED! Breaking $rel_file did NOT break $proof_file!" >&2
-    exit 1
+  local survived=0
+  if [ "$mode" = "check" ]; then
+    "$HONKC" check --stdlib "$TMP_WS/stdlib" "$TMP_WS/$test_file" >/dev/null 2>&1 && survived=1 || true
+  else
+    "$HONKC" run --admit --stdlib "$TMP_WS/stdlib" "$TMP_WS/$test_file" >/dev/null 2>&1 && survived=1 || true
   fi
   cp "$bak" "$target"
-  echo "gate: pass-mutation [$label] killed by $proof_file"
+  if [ "$survived" -eq 1 ]; then
+    echo "gate: FAIL pass-mutation [$label] SURVIVED! Breaking $rel_file did NOT break $test_file!" >&2
+    exit 1
+  fi
+  echo "gate: pass-mutation [$label] killed by $test_file"
+}
+
+mutate_must_fail() {
+  _mutate_cmd check "$@"
+}
+
+mutate_run_must_fail() {
+  _mutate_cmd run "$@"
 }
 
 mutate_must_fail \
@@ -373,16 +387,159 @@ mutate_must_fail \
   "return ir::Cond.Sge;" \
   "verify/proofs/l1_to_l2_lower.honk"
 
-MUT_COUNT=$(grep -c '^mutate_must_fail ' "$ROOT/verify/proofs/gate.sh")
+mutate_must_fail \
+  "lower_validate_ops:lv_rel_fits_elide_u32" \
+  "honkc/be/lower/validate_ops.honk" \
+  "    return false;
+}" \
+  "    return bits == 32;
+}" \
+  "verify/proofs/l1_to_l2_lower.honk"
+
+mutate_must_fail \
+  "lower_validate_ops:lv_memset_fill_ignore_nested_rel" \
+  "honkc/be/lower/validate_ops.honk" \
+  "return !is_rel && !has_self_rel;" \
+  "return !is_rel;" \
+  "verify/proofs/l1_to_l2_lower.honk"
+
+mutate_must_fail \
+  "lower_validate_ops:lv_signed_min_neg_allow_trap" \
+  "honkc/be/lower/validate_ops.honk" \
+  "return !(has_fixed_ty && !is_uns && val == core::I64_MIN);" \
+  "return true;" \
+  "verify/proofs/l1_to_l2_lower.honk"
+
+mutate_must_fail \
+  "lower_rel:rel_fits_for_stack_frame_elide" \
+  "honkc/be/lower/rel.honk" \
+  "    if pooled {
+        return stack_sz < 1 << bits;
+    }
+    return false;" \
+  "    if pooled || frame {
+        return stack_sz < 1 << bits;
+    }
+    return false;" \
+  "verify/proofs/l1_to_l2_lower.honk"
+
+mutate_must_fail \
+  "lower_place2_2:memset_fill_ignore_nested_rel" \
+  "honkc/be/lower/place2_2.honk" \
+  "return !is_rel && !has_srel && (esz == 1 || esz == 2 || esz == 4 || esz == 8);" \
+  "return !is_rel && (esz == 1 || esz == 2 || esz == 4 || esz == 8);" \
+  "verify/proofs/l1_to_l2_lower.honk"
+
+mutate_must_fail \
+  "front_p0_lex:int_lit_is_uns_threshold_offby1" \
+  "honkc/front/p0_lex.honk" \
+  "return ok && v > 0x7FFFFFFFFFFFFFFF;" \
+  "return ok && v > 0x8000000000000000;" \
+  "verify/proofs/l0_to_l1_front.honk"
+
+mutate_run_must_fail \
+  "lower_arr:resize_fill_inside_up" \
+  "honkc/be/lower/arr.honk" \
+  "    start(notdown);
+    var fv = -1;
+    if fill >= 0 {
+        fv = fill_tmp(fill, r.sub);
+        src_at(n);
+    }
+    branch(icmp(ir::Cond.Sgt, load_slot(ns, be::Ty.I64), load_slot(os, be::Ty.I64)), up, done);
+    start(up);" \
+  "    start(notdown);
+    var fv = -1;
+    branch(icmp(ir::Cond.Sgt, load_slot(ns, be::Ty.I64), load_slot(os, be::Ty.I64)), up, done);
+    start(up);
+    if fill >= 0 {
+        fv = fill_tmp(fill, r.sub);
+        src_at(n);
+    }" \
+  "verify/prover_tests/test_lower_arr_resize.honk"
+
+mutate_run_must_fail \
+  "proof_ensures:drop_become_detection" \
+  "honkc/proof/proof_ensures.honk" \
+  "if core::text(r.ns) == \"#become\" {" \
+  "if false {" \
+  "verify/prover_tests/test_ensures_become.honk"
+
+mutate_run_must_fail \
+  "cg_calls_2:drop_in_cthunk_guard" \
+  "honkc/cg/cg_calls_2.honk" \
+  "fn emit_rf_check_impl(callee: i64) {
+    if cg::Cg::st().norfcheck {
+        return;
+    }
+    let in_ct = cg::Cg::st().in_cthunk;" \
+  "fn emit_rf_check_impl(callee: i64) {
+    if cg::Cg::st().norfcheck {
+        return;
+    }
+    let in_ct = false;" \
+  "verify/prover_tests/test_cg_cthunk.honk"
+
+mutate_run_must_fail \
+  "cg_builtins_core2:resize_fill_inside_up" \
+  "honkc/cg/cg_builtins_core2.honk" \
+  "        var fv: i64 = 0;
+        if fillbyte < 0 {
+            if relref {
+                fv = t();
+                let x = gen_x(core::at(an, 2));
+                l(f\"uint8_t *{str_text(fv)} = (uint8_t *)({str_text(x)});\");
+            } else {
+                fv = gen_pure(core::at(an, 2));
+            }
+        }
+        l(f\"if ({str_text(nn)} > {str_text(ol)}) {{\");
+        cg::Cg::st().ind += 1;
+        bi_resize_fill(rlv, v, ak, relref, elem, esz, nn, ol, fillbyte, fv, ln);" \
+  "        var fv: i64 = 0;
+        l(f\"if ({str_text(nn)} > {str_text(ol)}) {{\");
+        cg::Cg::st().ind += 1;
+        if fillbyte < 0 {
+            if relref {
+                fv = t();
+                let x = gen_x(core::at(an, 2));
+                l(f\"uint8_t *{str_text(fv)} = (uint8_t *)({str_text(x)});\");
+            } else {
+                fv = gen_pure(core::at(an, 2));
+            }
+        }
+        bi_resize_fill(rlv, v, ak, relref, elem, esz, nn, ol, fillbyte, fv, ln);" \
+  "verify/prover_tests/test_lower_arr_resize.honk"
+
+mutate_run_must_fail \
+  "cg_builtins_core2:resize_fill_before_down_check" \
+  "honkc/cg/cg_builtins_core2.honk" \
+  "    let nn = gen_pure(core::at(an, 1));
+    let ol = t();" \
+  "    let nn = gen_pure(core::at(an, 1));
+    if core::len(an) > 2 && !is_rel_ref(elem) {
+        let _ = gen_pure(core::at(an, 2));
+    }
+    let ol = t();" \
+  "verify/prover_tests/test_lower_arr_resize.honk"
+
+MUT_COUNT=$(grep -Ec '^(mutate_must_fail|mutate_run_must_fail) ' "$ROOT/verify/proofs/gate.sh")
 echo "gate: all $MUT_COUNT real compiler pass-mutation tests killed as expected"
 
-# 4. Negative prover soundness tests: every *_reject*.honk MUST fail check.
+# 4. Negative prover soundness tests: every *_reject*.honk MUST fail check,
+#    and runnable compiler pass self-tests MUST pass unmutated.
 for neg in "$ROOT"/verify/prover_tests/*_reject*.honk; do
   if "$HONKC" check --stdlib "$ROOT/stdlib" "$neg" >/dev/null 2>&1; then
     echo "gate: FAIL negative prover test unexpectedly passed: $neg" >&2
     exit 1
   fi
   echo "gate: negative prover test rejected: $(basename "$neg")"
+done
+for pos in \
+  "$ROOT/verify/prover_tests/test_ensures_become.honk" \
+  "$ROOT/verify/prover_tests/test_cg_cthunk.honk" \
+  "$ROOT/verify/prover_tests/test_lower_arr_resize.honk"; do
+  "$HONKC" run --admit --stdlib "$ROOT/stdlib" "$pos"
 done
 
 # 5. Lean 4 kernel proofs: RUP soundness + all 4 layer validator soundness
@@ -397,7 +554,7 @@ if [ -z "$LEAN_BIN" ]; then
 fi
 if [ -n "$LEAN_BIN" ]; then
   LEAN_TMP="$(mktemp -d)"
-  trap 'rm -rf "$LEAN_TMP"' EXIT
+  trap 'rm -rf "$TMP_WS" "$LEAN_TMP"' EXIT
   for lf in \
     "honkc/proof/lean/HonkRup.lean" \
     "verify/lean/LowerValidateSound.lean" \
@@ -432,7 +589,7 @@ PY
   fi
   echo "gate: Lean 4 kernel verified real exported -O0 x64 certificate!"
   rm -rf "$LEAN_TMP"
-  trap - EXIT
+  trap 'rm -rf "$TMP_WS"' EXIT
 fi
 
 # 6. Hardware silicon witness-tape gate for machine/x64.

@@ -446,10 +446,8 @@ impl<'a> Lexer<'a> {
                     0
                 }
             };
-            let suf = self.parse_suffix(ast);
-            let is_uns = suf
-                .as_deref()
-                .map_or(val > i64::MAX as u64, |s| s.starts_with('u'));
+            let _suf = self.parse_suffix(ast);
+            let is_uns = val > i64::MAX as u64;
             self.next = TType::IntLit;
             self.nextival = val as i64;
             self.nextis_uns = is_uns;
@@ -488,10 +486,8 @@ impl<'a> Lexer<'a> {
                     0
                 }
             };
-            let suf = self.parse_suffix(ast);
-            let is_uns = suf
-                .as_deref()
-                .map_or(val > i64::MAX as u64, |s| s.starts_with('u'));
+            let _suf = self.parse_suffix(ast);
+            let is_uns = val > i64::MAX as u64;
             self.next = TType::IntLit;
             self.nextival = val as i64;
             self.nextis_uns = is_uns;
@@ -580,9 +576,7 @@ impl<'a> Lexer<'a> {
                     0
                 }
             };
-            let is_uns = suf
-                .as_deref()
-                .map_or(val > i64::MAX as u64, |s| s.starts_with('u'));
+            let is_uns = val > i64::MAX as u64;
             self.next = TType::IntLit;
             self.nextival = val as i64;
             self.nextis_uns = is_uns;

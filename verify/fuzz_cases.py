@@ -551,4 +551,179 @@ program main() -> i64 / { Stdio, Foreign } {
 }
 """,
         ),
+        (
+            "format_temp_builder_self_alias",
+            """import os;
+program main() -> i64 / { Stdio, Foreign } {
+    var s: u8[>..] = "ab";
+    format(s, f"{s}{s}");
+    var t: u8[>..] = "xy";
+    format(t, f"-{t}-");
+    print(f"{s}|{t}");
+    return 0;
+}
+""",
+        ),
+        (
+            "arr_resize_fill_eval_order",
+            """import os;
+fn bump(x: i64&) -> i64 { x = x * 10 + 7; return 5; }
+program main() -> i64 / { Stdio, Foreign } {
+    var a: i64[>..] = [1, 2];
+    var x: i64 = 3;
+    a.resize(2, bump(x));
+    let r = with Check {
+        effect capacity(need: i64, cap: i64) { unwind -44 }
+        effect index(i: i64, len: i64) { unwind -1 }
+        effect range(lo: i64, hi: i64, len: i64) { unwind -1 }
+        effect overflow() { unwind -1 }
+        effect divide() { unwind -1 }
+        effect convert(v: i64) { unwind -1 }
+        effect stack() { unwind -1 }
+        effect contract(m: const u8[:]) { unwind -1 }
+    } {
+        a.resize(1, bump(x));
+        0
+    };
+    print(f"{x},{a.len},{r}");
+    return 0;
+}
+""",
+        ),
+        (
+            "relref_assign_and_cross_root_oob",
+            """import os;
+struct Node { v: i64, p: Node&<u8>? }
+program main() -> i64 / { Stdio, Foreign } {
+    var xs: Node[2] = [Node { v: 10, p: null }, Node { v: 20, p: null }];
+    xs[0].p = xs[1];
+    let r .= xs[0].p;
+    let okv = if r { r.v } else { -1 };
+    var out = Node { v: 99, p: null };
+    let trapped = with Check {
+        effect convert(v: i64) { unwind -77 }
+        effect index(i: i64, len: i64) { unwind -1 }
+        effect range(lo: i64, hi: i64, len: i64) { unwind -1 }
+        effect capacity(need: i64, cap: i64) { unwind -1 }
+        effect overflow() { unwind -1 }
+        effect divide() { unwind -1 }
+        effect stack() { unwind -1 }
+        effect contract(m: const u8[:]) { unwind -1 }
+    } {
+        xs[0].p = out;
+        0
+    };
+    print(f"{okv},{trapped}");
+    return 0;
+}
+""",
+        ),
+        (
+            "nested_fn_and_generic_runtime_check",
+            """import os;
+fn id_req<T>(x: i64) -> i64 requires x > 0 { return x; }
+fn outer(x: i64) -> i64 {
+    fn inner(y: i64) -> i64 requires y > 0 { return y + 10; }
+    return inner(x) by { runtime_check(); };
+}
+program main() -> i64 / { Stdio, Foreign } {
+    let a = outer(5);
+    let b = id_req<u8>(7) by { runtime_check(); };
+    let c = with Check {
+        effect contract(m: const u8[:]) { unwind -88 }
+        effect index(i: i64, len: i64) { unwind -1 }
+        effect range(lo: i64, hi: i64, len: i64) { unwind -1 }
+        effect capacity(need: i64, cap: i64) { unwind -1 }
+        effect overflow() { unwind -1 }
+        effect divide() { unwind -1 }
+        effect convert(v: i64) { unwind -1 }
+        effect stack() { unwind -1 }
+    } { outer(0) };
+    print(f"{a},{b},{c}");
+    return 0;
+}
+""",
+        ),
+        (
+            "catch_region_defer_loops_and_globals",
+            """import os;
+handler CatchChk(tag: i64, log: i64[>..]&) for Check {
+    effect index(i: i64, len: i64) { log.push(tag * 10 + 1); unwind -100 - tag }
+    effect range(lo: i64, hi: i64, len: i64) { log.push(tag * 10 + 2); unwind -200 - tag }
+    effect capacity(need: i64, cap: i64) { log.push(tag * 10 + 3); unwind -300 - tag }
+    effect overflow() { log.push(tag * 10 + 4); unwind -400 - tag }
+    effect divide() { log.push(tag * 10 + 5); unwind -500 - tag }
+    effect convert(val: i64) { log.push(tag * 10 + 6); unwind -600 - tag }
+    effect stack() { log.push(tag * 10 + 7); unwind -700 - tag }
+    effect contract(m: const u8[:]) { log.push(tag * 10 + 8); unwind -800 - tag }
+}
+fn test_loops(log: i64[>..]&) -> i64 {
+    var acc: i64 = 0;
+    for i in 0..5 {
+        defer {
+            var k = 0;
+            while k < 4 {
+                k++;
+                if k == 2 { continue; }
+                if k == 4 { break; }
+                log.push(100 + i * 10 + k);
+            }
+        }
+        if i == 1 { continue; }
+        let r = with CatchChk(1, log) {
+            defer log.push(200 + i);
+            if i == 2 { let z = 0; 10 / z }
+            else if i == 3 { break; }
+            else { i * 7 }
+        };
+        acc += r;
+    }
+    return acc;
+}
+let G_CAUGHT: i64 = with Check {
+    effect divide() { unwind -77 }
+    effect index(i: i64, len: i64) { unwind -1 }
+    effect range(lo: i64, hi: i64, len: i64) { unwind -1 }
+    effect capacity(need: i64, cap: i64) { unwind -1 }
+    effect overflow() { unwind -1 }
+    effect convert(v: i64) { unwind -1 }
+    effect stack() { unwind -1 }
+    effect contract(m: const u8[:]) { unwind -1 }
+} { 10 / 0 };
+program main() -> i64 / { Stdio, Foreign } {
+    var log: i64[>..] = [];
+    let r = test_loops(log);
+    let m: i64 = -9223372036854775808i64;
+    print(f"{r},{G_CAUGHT},{m},{log}");
+    return 0;
+}
+""",
+        ),
+        (
+            "format_unwind_and_setjmp_mut",
+            """import os;
+handler Catch() for Check {
+    effect index(i: i64, len: i64) { unwind -1 }
+    effect range(lo: i64, hi: i64, len: i64) { unwind -1 }
+    effect capacity(need: i64, cap: i64) { unwind -1 }
+    effect overflow() { unwind -1 }
+    effect divide() { unwind -5 }
+    effect convert(v: i64) { unwind -1 }
+    effect stack() { unwind -1 }
+    effect contract(m: const u8[:]) { unwind -1 }
+}
+fn boom(n: i64) -> i64 { let z = n - n; return 10 / z; }
+program main() -> i64 / { Stdio, Foreign } {
+    var x: i64 = 1;
+    var s: u8[>..] = "ab";
+    let r = with Catch() {
+        x = 2;
+        format(s, f"-{s}-{boom(1)}");
+        0
+    };
+    print(f"x={x},r={r},s={s}");
+    return 0;
+}
+""",
+        ),
     ]

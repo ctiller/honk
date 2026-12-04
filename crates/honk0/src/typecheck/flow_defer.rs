@@ -3,20 +3,64 @@ use crate::clone::walk::{named_result_of, run_children};
 
 use super::state::*;
 
+fn is_internal_call(ast: &Ast, n: NodeId, fn_name: &str, arg_pref: &str) -> bool {
+    let NodeKind::Call { callee, args, .. } = &ast.nodes[n].kind else {
+        return false;
+    };
+    if args.len() != 1 {
+        return false;
+    }
+    let ok_fn = match &ast.nodes[*callee].kind {
+        NodeKind::Dot { obj, name, .. } => {
+            name == fn_name
+                && matches!(&ast.nodes[*obj].kind, NodeKind::Ident { name: mname, .. } if mname == "platform")
+        }
+        NodeKind::Ident { name, ns, .. } => name == fn_name && (ns.is_empty() || ns == "platform"),
+        _ => false,
+    };
+    if !ok_fn {
+        return false;
+    }
+    matches!(&ast.nodes[args[0]].kind, NodeKind::Ident { name: an, .. } if an.starts_with(arg_pref))
+}
+
+fn is_internal_catch_defer_ast(ast: &Ast, d: NodeId) -> bool {
+    let body = match ast.nodes[d].kind {
+        NodeKind::Defer(b) => b,
+        _ => d,
+    };
+    let st = match &ast.nodes[body].kind {
+        NodeKind::Block { stmts, tail, .. } if stmts.len() == 1 && tail.is_none() => stmts[0],
+        NodeKind::Block {
+            stmts,
+            tail: Some(t),
+            ..
+        } if stmts.is_empty() => *t,
+        _ => body,
+    };
+    if is_internal_call(ast, st, "catch_end", "__catch_depth_") {
+        return true;
+    }
+    matches!(&ast.nodes[st].kind, NodeKind::VarDecl { inits, .. } if inits.len() == 1 && is_internal_call(ast, inits[0], "check_set", "__chk_old_"))
+}
+
 impl<'a> TypeCheck<'a> {
     pub fn check_defer(&mut self, d: NodeId) {
         let real_fi = self.real_frame_index();
-        if self.frames.last().is_some_and(|f| f.isdefault)
-            || self.frames[real_fi].sf.is_none()
-            || self.frames[real_fi].spec.is_none()
+        let internal = is_internal_catch_defer_ast(self.ast, d);
+        if !internal
+            && (self.frames.last().is_some_and(|f| f.isdefault)
+                || self.frames[real_fi].sf.is_none()
+                || self.frames[real_fi].spec.is_none())
         {
             self.error(
                 d,
                 "defer outside of a function: a global initializer has no scope exit (§6.6)",
             );
         }
-        let spec = self.frames[real_fi].spec.unwrap();
-        self.ast.fnspecs[spec].has_defer = true;
+        if let Some(spec) = self.frames[real_fi].spec {
+            self.ast.fnspecs[spec].has_defer = true;
+        }
         let saved = self.save_flow();
         for e in &saved.locals {
             if self.ast.vardefs[e.var].is_var {

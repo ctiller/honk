@@ -93,10 +93,7 @@ impl<'a> CodeGen<'a> {
             }
             BuiltinKind::Str => self.emit_str(c, &an, d0, ln),
             BuiltinKind::Format => {
-                let lv = self.recv_loc(an[0]);
-                for &a in &an[1..] {
-                    self.emit_format_into(lv.clone(), a, ln, c);
-                }
+                self.emit_format(c, &an, ln);
                 vec![]
             }
             BuiltinKind::Assert => {
@@ -561,16 +558,6 @@ impl<'a> CodeGen<'a> {
                     self.note_len(&rlv.stk, &v.lenlv, &rlv.lenroot);
                 }
                 let nn = self.gen_pure(an[1]);
-                let mut fv = String::new();
-                if an.len() > 2 {
-                    if relref {
-                        fv = self.t();
-                        let x = self.gen_x(an[2]);
-                        self.l(format!("uint8_t *{fv} = (uint8_t *)({x});"));
-                    } else {
-                        fv = self.gen_pure(an[2]);
-                    }
-                }
                 let ol = self.t();
                 let loc_args = self.loc_args(ln);
                 self.l(format!("int64_t {ol} = {};", v.len));
@@ -579,7 +566,7 @@ impl<'a> CodeGen<'a> {
                 ));
                 self.l(format!("if ({nn} < {ol}) {{"));
                 self.ind += 1;
-                if !fv.is_empty() {
+                if an.len() > 2 {
                     // resize(n, v) only grows (§3.3).
                     self.l(format!(
                         "gs_checkfail(2, {ol}, {nn}, {ol}, GS_E_RESIZEDOWN, {loc_args});"
@@ -595,13 +582,34 @@ impl<'a> CodeGen<'a> {
                     ));
                 }
                 self.ind -= 1;
-                self.l(format!("}} else if ({nn} > {ol}) {{"));
-                self.ind += 1;
-                if fv.is_empty() {
+                if an.len() <= 2 {
+                    self.l(format!("}} else if ({nn} > {ol}) {{"));
+                    self.ind += 1;
                     self.l(format!(
                         "gs_checkfail(2, {nn}, {ol}, {ol}, GS_E_RESIZEFILL, {loc_args});"
                     ));
+                    self.ind -= 1;
+                    self.l("}");
                 } else {
+                    self.l("} else {");
+                    self.ind += 1;
+                    let fillbyte = if ak != ArrayKind::Limited && !relref {
+                        self.uniform_fill_byte(an[2], elem)
+                    } else {
+                        None
+                    };
+                    let mut fv = String::new();
+                    if fillbyte.is_none() {
+                        if relref {
+                            fv = self.t();
+                            let x = self.gen_x(an[2]);
+                            self.l(format!("uint8_t *{fv} = (uint8_t *)({x});"));
+                        } else {
+                            fv = self.gen_pure(an[2]);
+                        }
+                    }
+                    self.l(format!("if ({nn} > {ol}) {{"));
+                    self.ind += 1;
                     if ak == ArrayKind::Limited {
                         let cap = self.limited_cap(&rlv);
                         self.l(format!(
@@ -614,11 +622,6 @@ impl<'a> CodeGen<'a> {
                         let top = self.top(&rlv.stk);
                         self.l(format!("uint8_t *{cur} = {top};"));
                     }
-                    let fillbyte = if !cur.is_empty() && !relref {
-                        self.uniform_fill_byte(an[2], elem)
-                    } else {
-                        None
-                    };
                     if let Some(fillbyte) = fillbyte {
                         let bytes = format!("({nn} - {ol}) * {esz}");
                         self.l(format!(
@@ -671,9 +674,11 @@ impl<'a> CodeGen<'a> {
                     }
                     let lencast = self.len_cast(&rlv);
                     self.l(format!("{} = ({lencast}){nn};", v.lenlv));
+                    self.ind -= 1;
+                    self.l("}");
+                    self.ind -= 1;
+                    self.l("}");
                 }
-                self.ind -= 1;
-                self.l("}");
                 vec![]
             }
             BuiltinKind::Clear => {
