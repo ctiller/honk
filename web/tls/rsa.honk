@@ -1,54 +1,58 @@
-// RSA-2048 PSS-SHA256 signing. Fixed-size Montgomery arithmetic, no CRT.
+// RSA-2048 PSS-SHA256 signing. Radix-2^32 Montgomery arithmetic, fixed-window signing, no CRT.
 namespace rsa;
 import std;
 import digest from "../../ports/digest";
 
-pub struct Integer { limb: u64[128] = [0; 128] }
+pub struct Integer { limb: u64[64] = [0; 64] }
 pub struct Key { n: Integer, d: Integer, r2: Integer, inverse: u64 }
 
 fn subtract(a: Integer&, high: u64, n: const Integer&) {
     var diff = Integer {};
     var borrow: i64 = 0;
-    for i in 128 {
+    for i in 64 {
         let v = (a.limb[i] as i64) - (n.limb[i] as i64) - borrow;
-        diff.limb[i] = (v as! u64) & 65535;
+        diff.limb[i] = (v as! u64) & 0xffffffff;
         borrow = (v >> 63) & 1;
     }
     let under = ((high as i64) - borrow) >> 63;
     let mask = (under as! u64) ^ 0xffffffffffffffff;
-    for i in 128 { a.limb[i] ^= mask & (a.limb[i] ^ diff.limb[i]); }
+    for i in 64 { a.limb[i] ^= mask & (a.limb[i] ^ diff.limb[i]); }
 } by { runtime_check(); }
 
 fn mont(a: const Integer&, b: const Integer&, key: const Key&) -> Integer {
-    var t: u64[129] = [0; 129];
-    for i in 128 {
+    var t: u64[65] = [0; 65];
+    for i in 64 {
         var carry: u64 = 0;
-        for j in 128 {
+        for j in 64 {
+            // t[j], both limbs and carry are <= B-1, B=2^32;
+            // t[j] + a*b + carry is therefore <= B^2-1 and fits u64.
             let v = t[j] + a.limb[j] * b.limb[i] + carry;
-            t[j] = v & 65535;
-            carry = v >> 16;
+            t[j] = v & 0xffffffff;
+            carry = v >> 32;
         }
-        t[128] += carry;
-        let m = (t[0] * key.inverse) & 65535;
+        t[64] += carry;
+        let m = (t[0] * key.inverse) & 0xffffffff;
         carry = 0;
-        for j in 128 {
+        for j in 64 {
             let v = t[j] + m * key.n.limb[j] + carry;
-            if j > 0 { t[j - 1] = v & 65535; }
-            carry = v >> 16;
+            if j > 0 { t[j - 1] = v & 0xffffffff; }
+            carry = v >> 32;
         }
-        let v = t[128] + carry;
-        t[127] = v & 65535;
-        t[128] = v >> 16;
+        let v = t[64] + carry;
+        t[63] = v & 0xffffffff;
+        t[64] = v >> 32;
     }
     var out = Integer {};
-    for i in 128 { out.limb[i] = t[i]; }
-    subtract(out, t[128], key.n);
+    for i in 64 { out.limb[i] = t[i]; }
+    subtract(out, t[64], key.n);
     return out;
 } by { runtime_check(); }
 
 fn decode(data: const u8[:]) -> Integer {
     var n = Integer {};
-    for i in 128 { n.limb[i] = data[255 - i * 2] | ((data[254 - i * 2] as u64) << 8); }
+    for i in 64 {
+        for j in 4 { n.limb[i] |= (data[255 - i * 4 - j] as u64) << (j * 8); }
+    }
     return n;
 } by { runtime_check(); }
 
@@ -58,36 +62,56 @@ pub fn load(data: const u8[:], key: Key&) -> bool {
     key.n = decode(data[..256]);
     key.d = decode(data[256..]);
     var inverse: u64 = 1;
-    for i in 4 { inverse = (inverse * (2 - key.n.limb[0] * inverse)) & 65535; }
-    key.inverse = (0 - inverse) & 65535;
+    for i in 5 { inverse = (inverse * (2 - key.n.limb[0] * inverse)) & 0xffffffff; }
+    key.inverse = (0 - inverse) & 0xffffffff;
     key.r2 = Integer {};
     key.r2.limb[0] = 1;
     for step in 4096 {
         var carry: u64 = 0;
-        for i in 128 {
+        for i in 64 {
             let v = 2 * key.r2.limb[i] + carry;
-            key.r2.limb[i] = v & 65535;
-            carry = v >> 16;
+            key.r2.limb[i] = v & 0xffffffff;
+            carry = v >> 32;
         }
         subtract(key.r2, carry, key.n);
     }
     return true;
 } by { runtime_check(); }
 
+// Every private exponent uses the same squares, multiplies and table reads.
+// Select all 16 entries with masks; never index memory by a secret digit.
 fn power(base: const Integer&, exponent: const Integer&, key: const Key&) -> Integer {
     var one = Integer {};
     one.limb[0] = 1;
-    let b = mont(base, key.r2, key);
-    var acc = mont(one, key.r2, key);
-    var i: i64 = 2047;
-    while i >= 0 {
-        acc = mont(acc, acc, key);
-        let product = mont(acc, b, key);
-        let bit = (exponent.limb[i / 16] >> (i % 16)) & 1;
-        let mask: u64 = 0 - bit;
-        for j in 128 { acc.limb[j] ^= mask & (acc.limb[j] ^ product.limb[j]); }
-        i -= 1;
+    var table: Integer[16] = [Integer {}; 16];
+    table[0] = mont(one, key.r2, key);
+    table[1] = mont(base, key.r2, key);
+    for i in 2..16 { table[i] = mont(table[i - 1], table[1], key); }
+    var acc = table[0];
+    var window: i64 = 511;
+    while window >= 0 {
+        for square in 4 { acc = mont(acc, acc, key); }
+        let digit = (exponent.limb[window / 8] >> ((window % 8) * 4)) & 15;
+        var selected = Integer {};
+        for entry in 16 {
+            let difference = (entry as u64) ^ digit;
+            let mask: u64 = 0 - ((difference - 1) >> 63);
+            for limb in 64 { selected.limb[limb] |= table[entry].limb[limb] & mask; }
+        }
+        acc = mont(acc, selected, key);
+        window -= 1;
     }
+    return mont(acc, one, key);
+} by { runtime_check(); }
+
+// Public exponent 65537 = 2^16 + 1: 16 squares and one multiply.
+fn recover(signature: const Integer&, key: const Key&) -> Integer {
+    var one = Integer {};
+    one.limb[0] = 1;
+    let base = mont(signature, key.r2, key);
+    var acc = base;
+    for i in 16 { acc = mont(acc, acc, key); }
+    acc = mont(acc, base, key);
     return mont(acc, one, key);
 } by { runtime_check(); }
 
@@ -111,16 +135,13 @@ pub fn sign(key: const Key&, hash: const u8[32]&, salt: const u8[32]&, out: u8[2
     encoded[255] = 0xbc;
     let message = decode(encoded[..]);
     let signed = power(message, key.d, key);
-    var exponent = Integer {};
-    exponent.limb[0] = 1; exponent.limb[1] = 1;
     // Verify before releasing a signature, including against corrupted key data.
-    let recovered = power(signed, exponent, key);
+    let recovered = recover(signed, key);
     var different: u64 = 0;
-    for i in 128 { different |= recovered.limb[i] ^ message.limb[i]; }
+    for i in 64 { different |= recovered.limb[i] ^ message.limb[i]; }
     if different != 0 { return false; }
-    for i in 128 {
-        out[255 - i * 2] = signed.limb[i] as! u8;
-        out[254 - i * 2] = (signed.limb[i] >> 8) as u8;
+    for i in 64 {
+        for j in 4 { out[255 - i * 4 - j] = (signed.limb[i] >> (j * 8)) as! u8; }
     }
     return true;
 } by { runtime_check(); }
