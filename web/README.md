@@ -11,3 +11,4 @@
 * [Native build and check runner](checks/run.py), [socket activation checks](checks/activation.py), [TLS state checks](checks/tls_state.py)
 * [Server latency measurements](checks/latency.py)
 * [Access records](server/access.honk), [logging checks](checks/access.py), [log rotation](deploy/rotate-access.py)
+* [Session tickets](tls/ticket.honk), [resumption checks](checks/resumption.py)

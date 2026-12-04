@@ -7,6 +7,7 @@ import .record;
 import .hello;
 import .x25519;
 import .rsa;
+import .ticket;
 import net from "../net";
 import digest from "../../ports/digest";
 
@@ -69,11 +70,21 @@ fn certificates(der: const u8[:], out: u8[>..]&) -> bool {
     return true;
 } by { runtime_check(); }
 
-pub fn handshake(fd: i32, key: const rsa::Key&, chain: const u8[:], channel: Channel&) -> bool / { Foreign } {
+pub fn handshake(fd: i32, key: const rsa::Key&, chain: const u8[:], channel: Channel&, tickets: const ticket::Keys&) -> bool / { Foreign } {
     var transcript: u8[>..] = [];
     if !receive_hello(fd, transcript) { return false; }
     var hello = Hello {};
     if !client_hello(transcript, hello) { return false; }
+    var psk: u8[32] = [0; 32];
+    var authenticated = net::millis(true);
+    let resumed = ticket::restore(tickets, hello, chain, psk, authenticated);
+    var zero: u8[32] = [0; 32];
+    let early = extract(zero[..], psk[..]);
+    if resumed {
+        let binder_key = derive(early, "res binder", "");
+        let binder = finished(binder_key, transcript[..hello.binder_at]);
+        if !equal(binder[..], hello.binder) { return false; }
+    } else if !hello.signature { return false; }
     var ephemeral: u8[32] = [0; 32];
     var random: u8[32] = [0; 32];
     if !net::random(ephemeral[..]) || !net::random(random[..]) { return false; }
@@ -84,14 +95,13 @@ pub fn handshake(fd: i32, key: const rsa::Key&, chain: const u8[:], channel: Cha
     var sh: u8[>..] = [];
     put16(sh, 0x303); sh.append(random[..]);
     sh.push(hello.session_len as u8); sh.append(hello.session[..hello.session_len]);
-    put16(sh, 0x1303); sh.push(0); put16(sh, 46);
+    put16(sh, 0x1303); sh.push(0); put16(sh, if resumed { 52 } else { 46 });
     put16(sh, 43); put16(sh, 2); put16(sh, 0x304);
     put16(sh, 51); put16(sh, 36); put16(sh, 29); put16(sh, 32); sh.append(public[..]);
+    if resumed { put16(sh, 41); put16(sh, 2); put16(sh, 0); }
     var server_hello: u8[>..] = []; message(server_hello, 2, sh);
     if !plaintext(fd, 22, server_hello) { return false; }
     transcript.append(server_hello);
-    var zero: u8[32] = [0; 32];
-    let early = extract(zero[..], zero[..]);
     let early_derived = derive(early, "derived", "");
     let hs = extract(early_derived[..], shared[..]);
     let client_hs = derive(hs, "c hs traffic", transcript);
@@ -106,22 +116,24 @@ pub fn handshake(fd: i32, key: const rsa::Key&, chain: const u8[:], channel: Cha
     } else { put16(extensions, 0); }
     message(flight, 8, extensions);
     transcript.append(flight);
-    var cert: u8[>..] = [];
-    if !certificates(chain, cert) { return false; }
-    var cert_message: u8[>..] = []; message(cert_message, 11, cert);
-    flight.append(cert_message); transcript.append(cert_message);
-    let th = digest::sha256(transcript);
-    var signing: u8[>..] = [];
-    for i in 64 { signing.push(32); }
-    signing.append("TLS 1.3, server CertificateVerify"); signing.push(0); signing.append(th[..]);
-    let hash = digest::sha256(signing);
-    var salt: u8[32] = [0; 32];
-    if !net::random(salt[..]) { return false; }
-    var sig: u8[256] = [0; 256];
-    if !rsa::sign(key, hash, salt, sig) { return false; }
-    var cv: u8[>..] = []; put16(cv, 0x804); put16(cv, 256); cv.append(sig[..]);
-    var cv_message: u8[>..] = []; message(cv_message, 15, cv);
-    flight.append(cv_message); transcript.append(cv_message);
+    if !resumed {
+        var cert: u8[>..] = [];
+        if !certificates(chain, cert) { return false; }
+        var cert_message: u8[>..] = []; message(cert_message, 11, cert);
+        flight.append(cert_message); transcript.append(cert_message);
+        let th = digest::sha256(transcript);
+        var signing: u8[>..] = [];
+        for i in 64 { signing.push(32); }
+        signing.append("TLS 1.3, server CertificateVerify"); signing.push(0); signing.append(th[..]);
+        let hash = digest::sha256(signing);
+        var salt: u8[32] = [0; 32];
+        if !net::random(salt[..]) { return false; }
+        var sig: u8[256] = [0; 256];
+        if !rsa::sign(key, hash, salt, sig) { return false; }
+        var cv: u8[>..] = []; put16(cv, 0x804); put16(cv, 256); cv.append(sig[..]);
+        var cv_message: u8[>..] = []; message(cv_message, 15, cv);
+        flight.append(cv_message); transcript.append(cv_message);
+    }
     let verify = finished(server_hs, transcript);
     var fin: u8[>..] = []; message(fin, 20, verify[..]);
     flight.append(fin); transcript.append(fin);
@@ -141,5 +153,8 @@ pub fn handshake(fd: i32, key: const rsa::Key&, chain: const u8[:], channel: Cha
     let expected = finished(client_hs, transcript);
     if incoming.len != 36 || incoming[0] != 20 || be24(incoming, 1) != 32 || !equal(incoming[4..], expected[..]) { return false; }
     channel.rx = traffic(client_app); channel.tx = traffic(server_app);
-    return true;
+    channel.resumed = resumed;
+    transcript.append(incoming);
+    let resumption_master = derive(master, "res master", transcript);
+    return ticket::issue(fd, channel.tx, resumption_master, hello, chain, tickets, authenticated);
 } by { runtime_check(); }

@@ -51,6 +51,7 @@ if [ ! -e "$state/logs/access.jsonl" ]; then
 fi
 install -m 0600 "$credentials/server.key" "$state/credentials/server.key"
 install -m 0600 "$credentials/chain.der" "$state/credentials/chain.der"
+(umask 077; head -c 32 /dev/urandom > "$state/credentials/ticket.key")
 install -m 0644 "$here/user/honk-site.socket" "$units/honk-site.socket"
 install -m 0644 "$here/user/honk-site@.service" "$units/honk-site@.service"
 systemd-analyze --user verify "$units/honk-site.socket" "$units/honk-site@.service"

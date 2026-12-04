@@ -1,0 +1,74 @@
+// TLS 1.3 stateless, one-hour PSK tickets. Only PSK-DHE; never 0-RTT.
+namespace ticket;
+import std;
+import os;
+import ffi;
+import .record;
+import .hello;
+import .aead;
+import net from "../net";
+import digest from "../../ports/digest";
+
+pub struct Keys { enabled: bool = false, secret: u8[32] = [0; 32] }
+
+fn put64(out: u8[>..]&, n: i64) {
+    for i in 8 { out.push((n >> ((7 - i) * 8)) as! u8); }
+} by { runtime_check(); }
+fn get64(data: const u8[:], at: i64) -> i64 {
+    var n: u64 = 0;
+    for i in 8 { n = (n << 8) | data[at + i]; }
+    return n as! i64;
+} by { runtime_check(); }
+fn encryption_key(keys: const Keys&) -> u8[32] {
+    var out: u8[32] = [0; 32];
+    tls::expand_label(keys.secret[..], "honk ticket v1", "", out[..]);
+    return out;
+}
+
+pub fn restore(keys: const Keys&, hello: const tls::Hello&, chain: const u8[:],
+    psk: u8[32]&, authenticated: i64&) -> bool / { Foreign } {
+    if !keys.enabled || !hello.psk_dhe || hello.ticket.len != 145 || hello.binder.len != 32 { return false; }
+    var nonce: u8[12] = [0; 12]; nonce[..].move_from(hello.ticket[..12]);
+    var plain: u8[117] = [0; 117];
+    let key = encryption_key(keys);
+    if !aead::open(key, nonce, "honk tls ticket v1", hello.ticket[12..], plain[..]) { return false; }
+    let issued = get64(plain[..], 0);
+    let origin = get64(plain[..], 8);
+    let now = net::millis(true);
+    // Limit renewal chains too: a fresh certificate handshake at least daily.
+    if issued < 0 || issued > now || now - issued > 3600000
+        || origin < 0 || origin > issued || now - origin > 86400000 { return false; }
+    let certificate = digest::sha256(chain);
+    let name = digest::sha256(hello.name);
+    if !tls::equal(plain[52..84], certificate[..]) || !tls::equal(plain[84..116], name[..])
+        || plain[116] != hello.protocol { return false; }
+    psk[..].move_from(plain[20..52]);
+    authenticated = origin;
+    return true;
+} by { runtime_check(); }
+
+pub fn issue(fd: i32, state: tls::Traffic&, master: const u8[32]&, hello: const tls::Hello&,
+    chain: const u8[:], keys: const Keys&, authenticated: i64) -> bool / { Foreign } {
+    if !keys.enabled || !hello.psk_dhe { return true; }
+    var random: u8[24] = [0; 24];
+    if !net::random(random[..]) { return false; }
+    var psk: u8[32] = [0; 32];
+    tls::expand_label(master[..], "resumption", random[..8], psk[..]);
+    var plain: u8[>..] = [];
+    put64(plain, net::millis(true)); put64(plain, authenticated);
+    plain.append(random[8..12]); plain.append(psk[..]);
+    let certificate = digest::sha256(chain);
+    let name = digest::sha256(hello.name);
+    plain.append(certificate[..]); plain.append(name[..]); plain.push(hello.protocol);
+    var nonce: u8[12] = [0; 12]; nonce[..].move_from(random[12..]);
+    var cipher: u8[133] = [0; 133];
+    let key = encryption_key(keys);
+    if !aead::seal(key, nonce, "honk tls ticket v1", plain, cipher[..]) { return false; }
+    var body: u8[>..] = [];
+    body.append("\x00\x00\x0e\x10"); body.append(random[8..12]);
+    body.push(8); body.append(random[..8]);
+    tls::put16(body, 145); body.append(nonce[..]); body.append(cipher[..]);
+    tls::put16(body, 0);
+    var message: u8[>..] = []; tls::message(message, 4, body);
+    return tls::send_record(fd, state, 22, message);
+} by { runtime_check(); }

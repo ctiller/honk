@@ -10,6 +10,8 @@ manager needs lingering enabled for service after logout and reboot. Legacy
 system-wide installation on port 443 is available through web/deploy/install.sh.
 The RSA key format is 256 bytes of big-endian modulus followed by 256 bytes of
 private exponent; chain.der contains leaf-first concatenated DER certificates.
+The optional third credential is a persistent 32-byte random session-ticket key.
+Replacing it invalidates outstanding tickets; tickets expire after one hour.
 The server never loads libcrypto or libssl. Python is used only by build/check tools.
 """
 import argparse

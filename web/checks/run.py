@@ -44,6 +44,7 @@ def main():
     check('access', bundle, credentials)
     check('log_rotation')
     check('tls_state', bundle, credentials)
+    check('resumption', bundle, credentials)
 
     # Refuse an occupied port before starting our listener; never stop another
     # process or accidentally run the probes against it.
