@@ -1,0 +1,59 @@
+#!/bin/sh
+# First installation as the serving user, without sudo:
+#   sh web/deploy/install-user.sh /path/to/bundle /path/to/exported-credentials
+# The socket listens on 9443; forward public TCP 443 to this port. The user's
+# systemd manager must have lingering enabled to serve after logout and reboot.
+set -eu
+if [ "$#" -ne 2 ]; then
+    echo 'usage: install-user.sh <bundle> <exported-credentials>' >&2
+    exit 2
+fi
+if [ "$(id -u)" -eq 0 ]; then
+    echo 'run as the serving user, without sudo' >&2
+    exit 1
+fi
+bundle=$(realpath -- "$1")
+credentials=$(realpath -- "$2")
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+site="$HOME/.local/share/honk-site"
+state="$HOME/.local/state/honk-site"
+units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+for file in bin/honk-https web/site/index.html web/site/style.css web/site/spec.html LICENSE; do
+    test -f "$bundle/$file"
+done
+test -f "$credentials/server.key"
+test -f "$credentials/chain.der"
+test "$(wc -c < "$credentials/server.key")" -eq 512
+test "$(wc -c < "$credentials/chain.der")" -gt 0
+test "$(wc -c < "$credentials/chain.der")" -le 12000
+for path in "$site" "$state/credentials" "$units/honk-site.socket" "$units/honk-site@.service"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then
+        echo "refusing to replace existing installation: $path" >&2
+        exit 1
+    fi
+done
+systemctl --user show-environment >/dev/null
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT HUP INT TERM
+cp -- "$here/user/honk-site.socket" "$scratch/"
+sed 's|ExecStart=%h/.local/share/honk-site/bin/honk-https|ExecStart=/usr/bin/true|' \
+    "$here/user/honk-site@.service" > "$scratch/honk-site@.service"
+systemd-analyze --user verify "$scratch/honk-site.socket" "$scratch/honk-site@.service"
+install -d -m 0755 "$site" "$site/bin" "$site/web" "$site/web/site" "$units"
+install -m 0755 "$bundle/bin/honk-https" "$site/bin/honk-https"
+for file in index.html style.css spec.html; do
+    install -m 0644 "$bundle/web/site/$file" "$site/web/site/$file"
+done
+install -m 0644 "$bundle/LICENSE" "$site/LICENSE"
+install -d -m 0700 "$state" "$state/credentials"
+install -m 0600 "$credentials/server.key" "$state/credentials/server.key"
+install -m 0600 "$credentials/chain.der" "$state/credentials/chain.der"
+install -m 0644 "$here/user/honk-site.socket" "$units/honk-site.socket"
+install -m 0644 "$here/user/honk-site@.service" "$units/honk-site@.service"
+systemd-analyze --user verify "$units/honk-site.socket" "$units/honk-site@.service"
+systemctl --user daemon-reload
+systemctl --user enable --now honk-site.socket
+echo 'User-owned Honk HTTPS socket enabled on port 9443.'
+if [ "$(loginctl show-user "$(id -un)" -p Linger --value)" != yes ]; then
+    echo 'Enable lingering for this user before relying on service across logout/reboot.' >&2
+fi

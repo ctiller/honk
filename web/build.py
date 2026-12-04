@@ -4,8 +4,10 @@
   python3 web/build.py --compiler /path/to/honkc --output /tmp/honk-site
 
 The output contains the Honk executable, static assets and systemd unit templates.
-Install the bundle at /srv/honk-site and units in /etc/systemd/system only after
-providing /etc/honk-site/server.key and chain.der and checking external DNS.
+Use web/deploy/install-user.sh with the bundle and exported credentials to serve
+on port 9443 without sudo; forward public TCP 443 to that port. The user service
+manager needs lingering enabled for service after logout and reboot. Legacy
+system-wide installation on port 443 is available through web/deploy/install.sh.
 The RSA key format is 256 bytes of big-endian modulus followed by 256 bytes of
 private exponent; chain.der contains leaf-first concatenated DER certificates.
 The server never loads libcrypto or libssl. Python is used only by build/check tools.
