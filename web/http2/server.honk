@@ -1,0 +1,180 @@
+// Bounded HTTP/2 origin server: eight concurrent streams, 64 requests/connection.
+namespace h2;
+import std;
+import os;
+import ffi;
+import .state;
+import .frame;
+import .hpack;
+import server from "../server";
+import net from "../net";
+
+fn settings(connection: transport::Connection&, state: excl State&, frame: Frame&) -> i64 / { Foreign } {
+    if frame.stream != 0 { return 1; }
+    if frame.flags & 1 != 0 { return if frame.size == 0 { 0 } else { 6 }; }
+    if frame.size % 6 != 0 { return 6; }
+    for i in frame.size / 6 {
+        let at = i * 6;
+        let kind = (frame.data[at] as i64) * 256 + frame.data[at + 1];
+        let value = word(frame.data[..], at + 2);
+        if kind == 2 && value > 1 { return 1; }
+        if kind == 4 {
+            if value > 0x7fffffff { return 3; }
+            let delta = value - state.initial_window;
+            for j in 8 {
+                if state.streams[j].active {
+                    if state.streams[j].window + delta > 0x7fffffff { return 3; }
+                    state.streams[j].window += delta;
+                }
+            }
+            state.initial_window = value;
+        }
+        if kind == 5 && (value < 16384 || value > 16777215) { return 1; }
+    }
+    if !send(connection, 4, 1, 0, "") { return -1; }
+    return 0;
+} by { runtime_check(); }
+
+fn headers(connection: transport::Connection&, state: excl State&, frame: Frame&) -> i64 / { Fs, Foreign, Stdio } {
+    var at: i64 = 0;
+    var end = frame.size;
+    if frame.kind == 1 {
+        if frame.stream == 0 || frame.stream % 2 == 0 { return 1; }
+        state.end_stream = frame.flags & 1 != 0;
+        state.trailer = frame.stream <= state.last;
+        if state.trailer {
+            var found = false;
+            for i in 8 {
+                if state.streams[i].active && state.streams[i].waiting && state.streams[i].id == frame.stream { found = true; }
+            }
+            if !found || !state.end_stream { return 1; }
+        } else { state.last = frame.stream; state.request_started = net::millis(false); }
+        if frame.flags & 8 != 0 {
+            if end == 0 { return 1; }
+            end -= frame.data[0]; at = 1;
+            if end < at { return 1; }
+        }
+        if frame.flags & 32 != 0 {
+            if end - at < 5 { return 6; }
+            if word(frame.data[..], at) & 0x7fffffff == frame.stream { return 1; }
+            at += 5;
+        }
+    }
+    if end - at > 32768 - state.header_block.len { return 11; }
+    state.header_block.append(frame.data[at..end]);
+    if frame.flags & 4 == 0 { state.continuation = frame.stream; return 0; }
+    state.continuation = 0;
+    return respond(connection, excl state, frame.stream);
+} by { runtime_check(); }
+
+fn process(connection: transport::Connection&, state: excl State&, frame: Frame&) -> i64 / { Fs, Foreign, Stdio } {
+    if state.continuation != 0 {
+        if frame.kind != 9 || frame.stream != state.continuation { return 1; }
+        return headers(connection, excl state, frame);
+    }
+    if frame.kind == 9 { return 1; }
+    if frame.kind == 1 { return headers(connection, excl state, frame); }
+    if frame.kind == 4 { return settings(connection, excl state, frame); }
+    if frame.kind == 6 {
+        if frame.stream != 0 { return 1; }
+        if frame.size != 8 { return 6; }
+        if frame.flags & 1 == 0 && !send(connection, 6, 1, 0, frame.data[..8]) { return -1; }
+        return 0;
+    }
+    if frame.kind == 7 {
+        if frame.stream != 0 { return 1; }
+        if frame.size < 8 { return 6; }
+        return -1;
+    }
+    if frame.kind == 8 {
+        if frame.size != 4 { return 6; }
+        let increment = word(frame.data[..], 0) & 0x7fffffff;
+        if frame.stream == 0 {
+            if increment == 0 { return 1; }
+            if state.window + increment > 0x7fffffff { return 3; }
+            state.window += increment;
+        } else {
+            if frame.stream > state.last { return 1; }
+            for i in 8 {
+                if state.streams[i].active && state.streams[i].id == frame.stream {
+                    if increment == 0 || state.streams[i].window + increment > 0x7fffffff {
+                        reset(connection, frame.stream, if increment == 0 { 1 } else { 3 });
+                        finish(connection, state.streams[i], false);
+                    } else { state.streams[i].window += increment; }
+                }
+            }
+        }
+        return 0;
+    }
+    if frame.kind == 3 {
+        if frame.stream == 0 || frame.stream > state.last { return 1; }
+        if frame.size != 4 { return 6; }
+        for i in 8 {
+            if state.streams[i].active && state.streams[i].id == frame.stream { finish(connection, state.streams[i], false); }
+        }
+        return 0;
+    }
+    if frame.kind == 2 {
+        if frame.stream == 0 { return 1; }
+        if frame.size != 5 { return 6; }
+        if word(frame.data[..], 0) & 0x7fffffff == frame.stream { reset(connection, frame.stream, 1); }
+        return 0;
+    }
+    if frame.kind == 5 { return 1; }
+    if frame.kind == 0 {
+        if frame.stream == 0 || frame.stream > state.last { return 1; }
+        var size = frame.size;
+        if frame.flags & 8 != 0 {
+            if size == 0 || frame.data[0] >= size { return 1; }
+            size -= 1 + frame.data[0];
+        }
+        var found = false;
+        for i in 8 {
+            let stream = &state.streams[i];
+            if stream.active && stream.id == frame.stream {
+                found = true;
+                if !stream.waiting { reset(connection, frame.stream, 5); finish(connection, stream, false); }
+                else {
+                    stream.received += size;
+                    if stream.received > 1048576 { reset(connection, frame.stream, 11); finish(connection, stream, false); }
+                    else if frame.flags & 1 != 0 {
+                        let result = ready(connection, stream);
+                        if result != 0 { return result; }
+                    } else if frame.size > 0 {
+                        var update: u8[>..] = []; put_word(update, frame.size);
+                        if !send(connection, 8, 0, frame.stream, update) { return -1; }
+                    }
+                }
+            }
+        }
+        if !found { reset(connection, frame.stream, 5); }
+        if frame.size > 0 {
+            var update: u8[>..] = []; put_word(update, frame.size);
+            if !send(connection, 8, 0, 0, update) { return -1; }
+        }
+        return 0;
+    }
+    return 0; // Unknown extension frame types must be ignored.
+} by { runtime_check(); }
+
+pub fn serve(connection: transport::Connection&) / { Fs, Foreign, Stdio } {
+    var state = State {};
+    hpack::initialize(state.decoder.tree);
+    var preface: u8[24] = [0; 24];
+    if !exact(connection, preface[..]) || preface[..] != "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" { return; }
+    // SETTINGS_MAX_CONCURRENT_STREAMS=8, SETTINGS_MAX_HEADER_LIST_SIZE=16384.
+    if !send(connection, 4, 0, 0, "\x00\x03\x00\x00\x00\x08\x00\x06\x00\x00\x40\x00") { return; }
+    let started = net::now();
+    var error: i64 = 0;
+    for iteration in 2048 {
+        if net::now() - started >= 15 { break; }
+        var frame = Frame {};
+        error = receive(connection, frame);
+        if error != 0 { break; }
+        if iteration == 0 && (frame.kind != 4 || frame.flags & 1 != 0) { error = 1; break; }
+        error = process(connection, excl state, frame);
+        if error != 0 || !flush(connection, excl state) { break; }
+    }
+    if error >= 0 { goaway(connection, state.last, error); }
+    for i in 8 { if state.streams[i].active { finish(connection, state.streams[i], false); } }
+} by { runtime_check(); }

@@ -1,0 +1,114 @@
+namespace h2;
+import std;
+import os;
+import ffi;
+import .hpack;
+import .frame;
+import .headers;
+import server from "../server";
+
+pub struct Stream {
+    waiting: bool = false, head: bool = false, received: i64 = 0, expected: i64 = -1,
+    headers: u8[..1024] = [],
+    active: bool = false, id: i64 = 0, window: i64 = 65535,
+    start: i64 = 0, length: i64 = 0, sent: i64 = 0,
+    log: access::Entry = access::Entry {},
+}
+pub struct State {
+    streams: Stream[8] = [Stream {}; 8], decoder: hpack::Decoder = hpack::Decoder {},
+    last: i64 = 0, window: i64 = 65535, initial_window: i64 = 65535,
+    request_started: i64 = 0, trailer: bool = false, continuation: i64 = 0, end_stream: bool = false, requests: i64 = 0,
+    header_block: u8[..32768] = [], data: u8[>..] = [],
+}
+
+pub fn finish(connection: transport::Connection&, stream: Stream&, complete: bool) / { Foreign, Stdio } {
+    stream.active = false; stream.log.complete = complete;
+    access::emit(stream.log, "request");
+}
+
+pub fn flush(connection: transport::Connection&, state: excl State&) -> bool / { Foreign, Stdio } {
+    var remaining = true;
+    while remaining && state.window > 0 {
+        remaining = false;
+        for i in 8 {
+            let stream = &state.streams[i];
+            if !stream.active || stream.waiting || stream.window <= 0 { continue; }
+            let n = min(16384, min(state.window, min(stream.window, stream.length - stream.sent)));
+            if n <= 0 { continue; }
+            let last = n == stream.length - stream.sent;
+            if !send(connection, 0, if last { 1 } else { 0 }, stream.id,
+                state.data[stream.start + stream.sent..stream.start + stream.sent + n]) { return false; }
+            stream.sent += n; stream.window -= n; state.window -= n;
+            stream.log.bytes += n + 9;
+            if last { finish(connection, stream, true); } else { remaining = true; }
+        }
+    }
+    var active = false;
+    for i in 8 { if state.streams[i].active { active = true; } }
+    if !active { state.data.clear(); }
+    return true;
+} by { runtime_check(); }
+
+// Return a connection error code, or zero after accepting/refusing a request.
+pub fn respond(connection: transport::Connection&, state: excl State&, id: i64) -> i64 / { Fs, Foreign, Stdio } {
+    var fields: u8[>..] = [];
+    if !hpack::decode(state.decoder, state.header_block, fields) { return 9; }
+    state.header_block.clear();
+    if state.trailer {
+        for i in 8 {
+            if state.streams[i].active && state.streams[i].id == id {
+                if !trailers(fields) { reset(connection, id, 1); finish(connection, state.streams[i], false); return 0; }
+                return ready(connection, state.streams[i]);
+            }
+        }
+        return 1;
+    }
+    var raw: u8[>..] = [];
+    var expected: i64 = -1;
+    if !request(fields, raw, expected) {
+        var bad = copy(connection.log); bad.protocol = 2; bad.stream = id; bad.bytes = 0;
+        access::emit(bad, "request_invalid");
+        reset(connection, id, 1); return 0;
+    }
+    var slot: i64 = -1;
+    for i in 8 { if !state.streams[i].active && slot < 0 { slot = i; } }
+    var log = copy(connection.log);
+    log.protocol = 2; log.stream = id; log.bytes = 0; log.request_started = state.request_started;
+    access::capture(log, raw);
+    if slot < 0 || state.requests >= 64 {
+        access::emit(log, "request_refused"); reset(connection, id, 7); return 0;
+    }
+    state.requests += 1;
+    var parsed = http::parse(raw);
+    var body: u8[>..] = [];
+    let mime = site::response(parsed, body);
+    if body.len > 1048576 || state.data.len + body.len > 8388608 { return 11; }
+    log.status = parsed.status;
+    var headers: u8[>..] = [];
+    var status: u8[>..] = []; format(status, parsed.status);
+    hpack::field(headers, ":status", status);
+    hpack::field(headers, "content-type", mime);
+    var length: u8[>..] = []; format(length, body.len);
+    hpack::field(headers, "content-length", length);
+    hpack::field(headers, "x-content-type-options", "nosniff");
+    hpack::field(headers, "content-security-policy", "default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'");
+    if parsed.status == 405 { hpack::field(headers, "allow", "GET, HEAD"); }
+    state.streams[slot] = Stream { active: true, waiting: true, head: parsed.head, expected: expected,
+        id: id, window: state.initial_window, start: state.data.len, length: body.len, log: log };
+    state.streams[slot].headers.append(headers);
+    state.data.append(body);
+    if state.end_stream { return ready(connection, state.streams[slot]); }
+    return 0;
+} by { runtime_check(); }
+
+pub fn ready(connection: transport::Connection&, stream: Stream&) -> i64 / { Foreign, Stdio } {
+    if stream.expected >= 0 && stream.received != stream.expected {
+        reset(connection, stream.id, 1); finish(connection, stream, false); return 0;
+    }
+    stream.waiting = false;
+    let empty = stream.head || stream.length == 0;
+    if !send(connection, 1, if empty { 5 } else { 4 }, stream.id, stream.headers) { return -1; }
+    stream.log.bytes = stream.headers.len + 9;
+    if empty { finish(connection, stream, true); }
+    return 0;
+} by { runtime_check(); }

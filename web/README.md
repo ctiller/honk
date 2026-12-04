@@ -12,3 +12,5 @@
 * [Server latency measurements](checks/latency.py)
 * [Access records](server/access.honk), [logging checks](checks/access.py), [log rotation](deploy/rotate-access.py)
 * [Session tickets](tls/ticket.honk), [resumption checks](checks/resumption.py)
+* [HTTP/2 server](http2/server.honk), [HPACK](http2/hpack.honk), [HTTP/2 interoperability](checks/http2.py), [HPACK differential checks](checks/header_compression.py)
+* [External HTTP/2 conformance runner](checks/conformance.py)

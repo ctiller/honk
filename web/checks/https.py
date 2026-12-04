@@ -13,7 +13,7 @@ def main():
     args = p.parse_args()
     ctx = ssl.create_default_context(cafile=args.certificate)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-    ctx.set_alpn_protocols(['h2', 'http/1.1'])
+    ctx.set_alpn_protocols(['http/1.1'])
 
     def exchange(request, expected=200):
         with socket.create_connection(('127.0.0.1', args.port), timeout=5) as raw:

@@ -59,6 +59,8 @@ def main():
             assert end['status'] == status and end['path'] == path
             assert end['response_bytes'] == len(response)
             assert end['elapsed_ms'] >= end['handshake_ms'] >= 0
+            assert 0 <= end['request_ms'] <= end['elapsed_ms']
+            assert end['recorded_at_ms'] >= end['timestamp_ms']
             assert end['timestamp_ms'] > 1_700_000_000_000
             assert b'never-log' not in out and b'192.0.2.99' not in out
             if request and b'evil' in request:

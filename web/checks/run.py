@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build and check the native website, using disposable localhost credentials.
 
-Requires Python cryptography and markdown-it-py. The output must be a new
+Requires Python cryptography, markdown-it-py and h2. The output must be a new
 directory. The listener checks need localhost port 8443 to be free.
 """
 import argparse
@@ -30,11 +30,12 @@ def main():
     def check(name, *arguments):
         run(sys.executable, ROOT / 'web/checks' / (name + '.py'), *arguments)
 
-    for name in ['crypto', 'crypto_tool', 'rsa']:
+    for name in ['crypto', 'crypto_tool', 'rsa', 'hpack']:
         run(compiler, 'build', '--backend', 'x64',
             ROOT / 'web/checks' / (name + '.honk'), '-o', output / name)
     run(output / 'crypto')
     check('differential', output / 'crypto_tool')
+    check('header_compression', output / 'hpack')
     credentials = output / 'credentials'
     check('rsa', output / 'rsa', credentials)
     bundle = output / 'bundle'
@@ -45,6 +46,7 @@ def main():
     check('log_rotation')
     check('tls_state', bundle, credentials)
     check('resumption', bundle, credentials)
+    check('http2', bundle, credentials)
 
     # Refuse an occupied port before starting our listener; never stop another
     # process or accidentally run the probes against it.

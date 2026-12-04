@@ -1,0 +1,125 @@
+// Bounded HPACK decoder; response headers use literals without indexing.
+namespace hpack;
+import std;
+import .tables;
+
+pub struct Decoder {
+    tree: Huffman = Huffman {}, bytes: u8[4096] = [0; 4096],
+    names: i64[128] = [0; 128], lengths: i64[128] = [0; 128],
+    count: i64 = 0, used: i64 = 0, size: i64 = 0, limit: i64 = 4096,
+}
+
+fn integer(data: const u8[:], at: i64&, bits: i64) -> i64 {
+    if at >= data.len { return -1; }
+    let mask = (1 << bits) - 1;
+    var n = (data[at] as i64) & mask; at += 1;
+    if n < mask { return n; }
+    var shift: i64 = 0;
+    while at < data.len && shift <= 28 {
+        let byte = data[at] as i64; at += 1;
+        n += (byte & 127) << shift;
+        if n > 0x7fffffff { return -1; }
+        if byte < 128 { return n; }
+        shift += 7;
+    }
+    return -1;
+} by { runtime_check(); }
+
+fn string(state: Decoder&, data: const u8[:], at: i64&, out: u8[>..]&) -> bool {
+    if at >= data.len { return false; }
+    let encoded = data[at] & 128 != 0;
+    let n = integer(data, at, 7);
+    if n < 0 || n > data.len - at || n > 16384 { return false; }
+    let part = data[at..at + n]; at += n;
+    if encoded { return huffman(state.tree, part, out); }
+    out.append(part);
+    return true;
+} by { runtime_check(); }
+
+fn lookup(state: Decoder&, index: i64, name: u8[>..]&, value: u8[>..]&) -> bool {
+    if index <= 61 { return static_field(index, name, value); }
+    let slot = index - 62;
+    if slot >= state.count { return false; }
+    var at: i64 = 0;
+    for i in slot { at += state.lengths[i]; }
+    let n = state.names[slot];
+    name.append(state.bytes[at..at + n]);
+    value.append(state.bytes[at + n..at + state.lengths[slot]]);
+    return true;
+} by { runtime_check(); }
+
+fn evict(state: Decoder&, required: i64) {
+    while state.count > 0 && state.size + required > state.limit {
+        state.count -= 1;
+        state.used -= state.lengths[state.count];
+        state.size -= state.lengths[state.count] + 32;
+    }
+} by { runtime_check(); }
+
+fn insert(state: Decoder&, name: const u8[:], value: const u8[:]) {
+    let n = name.len + value.len;
+    evict(state, n + 32);
+    if n + 32 > state.limit { return; }
+    for i in state.used { state.bytes[state.used - i - 1 + n] = state.bytes[state.used - i - 1]; }
+    for i in state.count {
+        let from = state.count - i - 1;
+        state.names[from + 1] = state.names[from]; state.lengths[from + 1] = state.lengths[from];
+    }
+    state.bytes[..name.len].move_from(name);
+    state.bytes[name.len..n].move_from(value);
+    state.names[0] = name.len; state.lengths[0] = n;
+    state.count += 1; state.used += n; state.size += n + 32;
+} by { runtime_check(); }
+
+// Output: repeated name-length, value-length (u16), name, value.
+pub fn decode(state: Decoder&, data: const u8[:], out: u8[>..]&) -> bool {
+    var at: i64 = 0;
+    var fields = false;
+    var total: i64 = 0;
+    while at < data.len {
+        let code = data[at];
+        if code & 0xe0 == 0x20 {
+            if fields { return false; }
+            let limit = integer(data, at, 5);
+            if limit < 0 || limit > 4096 { return false; }
+            state.limit = limit; evict(state, 0); continue;
+        }
+        fields = true;
+        var name: u8[>..] = []; var value: u8[>..] = [];
+        if code & 128 != 0 {
+            let index = integer(data, at, 7);
+            if index < 1 || !lookup(state, index, name, value) { return false; }
+        } else {
+            let indexed = code & 64 != 0;
+            let index = integer(data, at, if indexed { 6 } else { 4 });
+            if index < 0 { return false; }
+            if index == 0 {
+                if !string(state, data, at, name) { return false; }
+            } else {
+                var unused: u8[>..] = [];
+                if !lookup(state, index, name, unused) { return false; }
+            }
+            if !string(state, data, at, value) { return false; }
+            if indexed { insert(state, name, value); }
+        }
+        total += name.len + value.len + 32;
+        if total > 16384 { return false; }
+        out.push((name.len >> 8) as! u8); out.push(name.len as! u8);
+        out.push((value.len >> 8) as! u8); out.push(value.len as! u8);
+        out.append(name); out.append(value);
+    }
+    return true;
+} by { runtime_check(); }
+
+fn put_integer(out: u8[>..]&, value: i64) {
+    if value < 127 { out.push(value as u8); return; }
+    out.push(127);
+    var left = value - 127;
+    while left >= 128 { out.push(((left & 127) | 128) as u8); left >>= 7; }
+    out.push(left as u8);
+}
+pub fn field(out: u8[>..]&, name: const u8[:], value: const u8[:]) {
+    out.push(0);
+    put_integer(out, name.len); out.append(name);
+    put_integer(out, value.len); out.append(value);
+}
