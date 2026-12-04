@@ -15,7 +15,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 bundle=$(realpath -- "$1")
 credentials=$(realpath -- "$2")
-for file in bin/honk-https web/site/index.html web/site/style.css web/site/spec.html LICENSE systemd/honk-site.socket systemd/honk-site@.service; do
+for file in bin/honk-https web/site/index.html web/site/style.css web/site/spec.html web/site/mascot.webp web/site/favicon.ico LICENSE systemd/honk-site.socket systemd/honk-site@.service; do
     test -f "$bundle/$file"
 done
 test -f "$credentials/server.key"
@@ -41,7 +41,7 @@ sed 's|ExecStart=/srv/honk-site/bin/honk-https|ExecStart=/usr/bin/true|' \
 systemd-analyze verify "$scratch/honk-site.socket" "$scratch/honk-site@.service"
 install -d -m 0755 /srv/honk-site /srv/honk-site/bin /srv/honk-site/web /srv/honk-site/web/site
 install -m 0755 "$bundle/bin/honk-https" /srv/honk-site/bin/honk-https
-for file in index.html style.css spec.html; do
+for file in index.html style.css spec.html mascot.webp favicon.ico; do
     install -m 0644 "$bundle/web/site/$file" "/srv/honk-site/web/site/$file"
 done
 install -m 0644 "$bundle/LICENSE" /srv/honk-site/LICENSE

@@ -1,5 +1,6 @@
 # Honk website
 
+* [Mascot source](art/mascot.png), [horn source](art/horn.png), [web mascot](site/mascot.webp), [favicon](site/favicon.ico)
 * [Site](site/index.html), [styles](site/style.css), [specification renderer](build_site.py)
 * [HTTP server](server/main.honk), [HTTPS server](server/https.honk), [socket effects](../stdlib/net.honk), [server I/O policy](io/io.honk)
 * [TLS handshake](tls/handshake.honk), [record layer](tls/record.honk)

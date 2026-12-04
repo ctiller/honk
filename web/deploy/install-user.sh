@@ -18,7 +18,7 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 site="$HOME/.local/share/honk-site"
 state="$HOME/.local/state/honk-site"
 units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-for file in bin/honk-https web/site/index.html web/site/style.css web/site/spec.html LICENSE; do
+for file in bin/honk-https web/site/index.html web/site/style.css web/site/spec.html web/site/mascot.webp web/site/favicon.ico LICENSE; do
     test -f "$bundle/$file"
 done
 test -f "$credentials/server.key"
@@ -41,7 +41,7 @@ sed 's|ExecStart=%h/.local/share/honk-site/bin/honk-https|ExecStart=/usr/bin/tru
 systemd-analyze --user verify "$scratch/honk-site.socket" "$scratch/honk-site@.service"
 install -d -m 0755 "$site" "$site/bin" "$site/web" "$site/web/site" "$units"
 install -m 0755 "$bundle/bin/honk-https" "$site/bin/honk-https"
-for file in index.html style.css spec.html; do
+for file in index.html style.css spec.html mascot.webp favicon.ico; do
     install -m 0644 "$bundle/web/site/$file" "$site/web/site/$file"
 done
 install -m 0644 "$bundle/LICENSE" "$site/LICENSE"
