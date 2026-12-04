@@ -15,3 +15,5 @@
 * [HTTP/2 server](http2/server.honk), [HPACK](http2/hpack.honk), [HTTP/2 interoperability](checks/http2.py), [HPACK differential checks](checks/header_compression.py)
 * [External HTTP/2 conformance runner](checks/conformance.py)
 * [OS handler checks](checks/socket_effects.honk), [native socket checks](checks/sockets.py)
+* [TLS demands](tls/demand.honk), [HTTP/1.1 demands](server/demand.honk), [request demands](server/http_demand.honk), [HTTP/2 demands](http2/demand.honk)
+* [Round-trip property checks](checks/roundtrip.honk), [demand mutation checks](checks/demands.py), [socket model](io/model.honk)
