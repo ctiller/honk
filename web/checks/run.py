@@ -30,9 +30,11 @@ def main():
     def check(name, *arguments):
         run(sys.executable, ROOT / 'web/checks' / (name + '.py'), *arguments)
 
-    for name in ['crypto', 'crypto_tool', 'rsa', 'hpack']:
+    for name in ['crypto', 'crypto_tool', 'rsa', 'hpack', 'socket_effects', 'socket_native']:
         run(compiler, 'build', '--backend', 'x64',
             ROOT / 'web/checks' / (name + '.honk'), '-o', output / name)
+    run(output / 'socket_effects')
+    check('sockets', output / 'socket_native')
     run(output / 'crypto')
     check('differential', output / 'crypto_tool')
     check('header_compression', output / 'hpack')

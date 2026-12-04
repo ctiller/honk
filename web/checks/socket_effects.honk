@@ -1,0 +1,133 @@
+// Deterministic protocol checks: every host operation is handled, no Foreign.
+import os;
+import std;
+import net;
+import host;
+import io from "../io";
+import server from "../server";
+import tls from "../tls";
+import digest from "../../ports/digest";
+
+fn check(ok: bool, step: const u8[:]) { if !ok { abort(f"socket effect check failed: {step}"); } }
+
+struct Wire {
+    input: u8[..256] = [], output: u8[..4096] = [], at: i64 = 0,
+    writes: i64 = 0, failure: i64 = 0, closed: bool = false,
+    drained: bool = false, shutdown: bool = false,
+}
+
+handler FakeSockets(wire: Wire&) for Sockets {
+    fn listen(address: const u8[4]&, port: i64, backlog: i32) { abort("unexpected listen") }
+    fn connect(address: const u8[4]&, port: i64) { abort("unexpected connect") }
+    fn accept(listener: Socket) { abort("unexpected accept") }
+    fn read(socket: Socket, data: u8[:]) {
+        check(socket.handle == 71, "socket identity");
+        let n = min(3, min(data.len, wire.input.len - wire.at));
+        data[..n].move_from(wire.input[wire.at..wire.at + n]); wire.at += n;
+        Result<i64, IoError>.Ok { value: n }
+    }
+    fn try_read(socket: Socket, data: u8[:]) { wire.drained = true; Result<i64, IoError>.Ok { value: 0 } }
+    fn write(socket: Socket, data: const u8[:]) {
+        wire.writes += 1;
+        if wire.writes == 1 { return Result<i64, IoError>.Err { error: IoError.Interrupted }; }
+        if wire.failure == 1 { return Result<i64, IoError>.Err { error: IoError.Denied }; }
+        if wire.failure == 2 { return Result<i64, IoError>.Ok { value: 0 }; }
+        if wire.failure == 3 { return Result<i64, IoError>.Ok { value: data.len + 1 }; }
+        let n = min(7, data.len); wire.output.append(data[..n]);
+        Result<i64, IoError>.Ok { value: n }
+    }
+    fn timeout(socket: Socket, milliseconds: i64) { check(milliseconds == 5000, "socket timeout"); Result<(), IoError>.Ok { value: () } }
+    fn peer_ip(socket: Socket, out: append u8[>..]&) { out.append("192.0.2.1"); Result<(), IoError>.Ok { value: () } }
+    fn shutdown_write(socket: Socket) { wire.shutdown = true; Result<(), IoError>.Ok { value: () } }
+    fn wait_readable(socket: Socket, milliseconds: i32) { check(milliseconds > 0 && milliseconds <= 100, "drain deadline"); Result<bool, IoError>.Ok { value: true } }
+    fn close(socket: Socket) { wire.closed = true; Result<(), IoError>.Ok { value: () } }
+}
+
+handler Files for Fs {
+    fn read_file(path: const u8[:]) {
+        check(path == "web/site/index.html", "requested file");
+        Result<u8[>..], IoError>.Ok { value: "hello from effects" }
+    }
+    fn write_file(path: const u8[:], data: const u8[:]) { abort("unexpected file write") }
+    fn write_file_atomic(path: const u8[:], data: const u8[:]) { abort("unexpected file write") }
+    fn append_file(path: const u8[:], data: const u8[:]) { abort("unexpected file append") }
+    fn file_exists(path: const u8[:]) { abort("unexpected exists") }
+    fn delete_file(path: const u8[:]) { abort("unexpected delete") }
+    fn rename_file(from: const u8[:], to: const u8[:]) { abort("unexpected rename") }
+    fn make_dir(path: const u8[:]) { abort("unexpected mkdir") }
+    fn is_dir(path: const u8[:]) { abort("unexpected is_dir") }
+    fn delete_dir(path: const u8[:]) { abort("unexpected rmdir") }
+    fn list_dir(path: const u8[:]) { abort("unexpected list") }
+    fn stat(path: const u8[:]) { abort("unexpected stat") }
+    fn lstat(path: const u8[:]) { abort("unexpected lstat") }
+}
+
+fn checks() / { Clock, Fs, Descriptors, ProcessInfo, Stdio, Entropy } {
+    let socket = Socket { handle: 71 };
+    var wire = Wire {};
+    wire.input.append("GET / HTTP/1.1\r\nHost: example.test\r\n\r\n");
+    with FakeSockets(wire) {
+        let configured = web_io::configure(socket); check(configured, "configure");
+        var connection = transport::Connection { fd: socket, log: access::begin(socket) };
+        site::serve(connection);
+        check(connection.log.complete && connection.log.status == 200, "HTTP completion");
+        check(connection.log.path == "/" && connection.log.peer == "192.0.2.1", "request metadata");
+        check(connection.log.bytes == wire.output.len && wire.writes > 3, "partial writes");
+        check(wire.output[wire.output.len - 18..] == "hello from effects", "response body");
+        access::emit(connection.log, "request");
+        web_io::finish(socket); transport::close(connection);
+        check(wire.closed && wire.drained && wire.shutdown, "graceful close");
+        // Short writes and EINTR are retried; hard failure and no progress aren't.
+        for failure in 1..4 {
+            wire.writes = 0; wire.failure = failure;
+            let wrote = web_io::write(socket, "payload"); check(!wrote, "write failure");
+            check(wire.writes == 2, "interrupted write retry");
+        }
+        // TLS record reader also uses the handler and handles fragmented EOF.
+        wire.input.clear(); wire.input.append("abcde"); wire.at = 0;
+        var exact: u8[5] = [0; 5];
+        let read = tls::exact(socket, exact[..]); check(read && exact[..] == "abcde", "fragmented TLS read");
+        let eof = tls::exact(socket, exact[..]); check(!eof, "TLS EOF");
+    }
+    var secret: u8[32] = [0; 32];
+    let random = web_io::random(secret[..]); check(!random, "entropy failure");
+} by { runtime_check(); }
+
+handler Time(ticks: i64&) for Clock {
+    fn clock_ns() { ticks += 1000000; ticks }
+    fn time_ns() { 1700000000000000000 }
+    fn sleep_ms(ms: i64) { abort("unexpected sleep") }
+}
+handler Logs(records: i64&) for Descriptors {
+    fn write(fd: i32, data: const u8[:]) {
+        check(fd == 1 && data.len > 100 && data[data.len - 1] == '\n', "atomic log record");
+        records += 1; Result<i64, IoError>.Ok { value: data.len }
+    }
+}
+handler Identity for ProcessInfo { fn id() { 42 } }
+handler FailedEntropy for Entropy {
+    fn fill(data: u8[:]) { Result<(), IoError>.Err { error: IoError.Denied } }
+}
+handler NoStdio for Stdio {
+    fn write_out(text: const u8[:]) { abort("unexpected stdout") }
+    fn write_err(text: const u8[:]) { abort("unexpected stderr") }
+    fn flush_out() { abort("unexpected flush") }
+    fn read_line() { abort("unexpected stdin") }
+    fn read_in(max: i64) { abort("unexpected stdin") }
+}
+
+program main() / {} {
+    var ticks: i64 = 1000000000; var records: i64 = 0;
+    with Time(ticks) {
+        with Logs(records) {
+            with Identity {
+                with FailedEntropy {
+                    with NoStdio {
+                        with Files { checks(); }
+                    }
+                }
+            }
+        }
+    }
+    check(records == 2, "two access records");
+} by { runtime_check(); }

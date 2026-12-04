@@ -1,7 +1,7 @@
 # Honk website
 
 * [Site](site/index.html), [styles](site/style.css), [specification renderer](build_site.py)
-* [HTTP server](server/main.honk), [HTTPS server](server/https.honk), [Linux sockets](net/net.honk)
+* [HTTP server](server/main.honk), [HTTPS server](server/https.honk), [socket effects](../stdlib/net.honk), [server I/O policy](io/io.honk)
 * [TLS handshake](tls/handshake.honk), [record layer](tls/record.honk)
 * [Key derivation](tls/kdf.honk), [X25519](tls/x25519.honk), [ChaCha20-Poly1305](tls/aead.honk), [RSA-PSS](tls/rsa.honk)
 * [Build and packaging](build.py), [socket unit](deploy/honk-site.socket), [connection unit](deploy/honk-site@.service)
@@ -14,3 +14,4 @@
 * [Session tickets](tls/ticket.honk), [resumption checks](checks/resumption.py)
 * [HTTP/2 server](http2/server.honk), [HPACK](http2/hpack.honk), [HTTP/2 interoperability](checks/http2.py), [HPACK differential checks](checks/header_compression.py)
 * [External HTTP/2 conformance runner](checks/conformance.py)
+* [OS handler checks](checks/socket_effects.honk), [native socket checks](checks/sockets.py)
