@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check image GET/HEAD bytes, MIME and CSP through both native HTTP stacks."""
+"""Check static page, image and PDF GET/HEAD bytes, MIME and CSP in both HTTP stacks."""
 import argparse
 from pathlib import Path
 import socket
@@ -17,11 +17,15 @@ def main():
     parser.add_argument('credentials', type=Path)
     args = parser.parse_args()
     bundle, credentials = args.bundle.resolve(), args.credentials.resolve()
-    assets = [('mascot.webp', 'image/webp'), ('favicon.ico', 'image/vnd.microsoft.icon')]
+    assets = [('tour', 'tour.html', 'text/html; charset=utf-8'),
+              ('status', 'status.html', 'text/html; charset=utf-8'),
+              ('honk.pdf', 'honk.pdf', 'application/pdf'),
+              ('mascot.webp', 'mascot.webp', 'image/webp'),
+              ('favicon.ico', 'favicon.ico', 'image/vnd.microsoft.icon')]
     for protocol in ['http/1.1', 'h2']:
         ctx = ssl.create_default_context(cafile=str(credentials / 'localhost.pem'))
         ctx.set_alpn_protocols([protocol])
-        for name, mime in assets:
+        for name, file, mime in assets:
             for method in ['GET', 'HEAD']:
                 client, server = socket.socketpair()
                 process = subprocess.Popen([str(bundle / 'bin/honk-https'), '--connection',
@@ -67,7 +71,7 @@ def main():
                                     tls.sendall(pending)
                             conn.close_connection()
                             tls.sendall(conn.data_to_send())
-                        expected = (bundle / 'web/site' / name).read_bytes()
+                        expected = (bundle / 'web/site' / file).read_bytes()
                         assert headers['content-type'] == mime, headers
                         assert int(headers['content-length']) == len(expected)
                         assert bytes(body) == (expected if method == 'GET' else b'')
@@ -79,7 +83,7 @@ def main():
                     if process.poll() is None:
                         process.kill()
                     process.wait()
-    print('Mascot/favicon GET and HEAD passed through HTTP/1.1 and HTTP/2')
+    print('Static page, image and PDF GET and HEAD passed through HTTP/1.1 and HTTP/2')
 
 
 if __name__ == '__main__':

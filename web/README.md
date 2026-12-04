@@ -1,7 +1,7 @@
 # Honk website
 
 * [Mascot source](art/mascot.png), [horn source](art/horn.png), [web mascot](site/mascot.webp), [favicon](site/favicon.ico)
-* [Site](site/index.html), [styles](site/style.css), [specification renderer](build_site.py)
+* [Homepage](pages/index.html), [tour](pages/tour.html), [status](pages/status.html), [slides](site/honk.pdf), [styles](site/style.css), [specification renderer](build_site.py), [introductory page renderer](build_intro.py)
 * [HTTP server](server/main.honk), [HTTPS server](server/https.honk), [socket effects](../stdlib/net.honk), [server I/O policy](io/io.honk)
 * [TLS handshake](tls/handshake.honk), [record layer](tls/record.honk)
 * [Key derivation](tls/kdf.honk), [X25519](tls/x25519.honk), [ChaCha20-Poly1305](tls/aead.honk), [RSA-PSS](tls/rsa.honk)
@@ -17,4 +17,5 @@
 * [External HTTP/2 conformance runner](checks/conformance.py)
 * [OS handler checks](checks/socket_effects.honk), [native socket checks](checks/sockets.py)
 * [TLS demands](tls/demand.honk), [HTTP/1.1 demands](server/demand.honk), [request demands](server/http_demand.honk), [HTTP/2 demands](http2/demand.honk)
+* [Static page, image and PDF checks](checks/assets.py)
 * [Round-trip property checks](checks/roundtrip.honk), [demand mutation checks](checks/demands.py), [socket model](io/model.honk)

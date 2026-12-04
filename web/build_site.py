@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 from urllib.parse import unquote
 from markdown_it import MarkdownIt
+from build_intro import build as build_intro
 
 ROOT = Path(__file__).resolve().parents[1]
 DESIGN = ROOT / 'docs/design'
@@ -76,7 +77,7 @@ def main():
                         child.type = 'html_inline'
                         child.content = '<span class="source-reference" title="' + escape('Repository reference: ' + href, quote=True) + '">'
         chunks.append(f'<section class="spec-section" id="{escape(anchor(path))}">' + md.renderer.render(tokens, md.options, {}) + '</section>')
-    page = '''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Honk language specification</title><link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48 64x64"><link rel="stylesheet" href="/style.css"></head><body class="spec"><a class="skip" href="#main">Skip to content</a><header><a class="wordmark" href="/">honk.</a><nav><a href="#contents">Contents</a><a href="/">Home</a></nav></header><main id="main"><h1>Language specification</h1><p>The repository's current design documents. Compiler support is evolving.</p><details id="contents" open><summary>Contents</summary><ul>'''
+    page = '''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Honk language specification</title><link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48 64x64"><link rel="stylesheet" href="/style.css"></head><body class="spec"><a class="skip" href="#main">Skip to content</a><header><a class="wordmark" href="/">honk.</a><nav><a href="/tour">Tour</a><a href="#contents">Contents</a><a href="/status">Status</a></nav></header><main id="main"><h1>Language specification</h1><p>The repository's current design documents. Compiler support is evolving.</p><details id="contents" open><summary>Contents</summary><ul>'''
     rendered = ''.join(chunks)
     ids = set(re.findall(r'id="([^"]+)"', rendered))
     def local_link(match):
@@ -90,6 +91,7 @@ def main():
     page += '</main><footer><a href="/">Honk home</a><a href="/license">License</a></footer></body></html>'
     (SITE / 'spec.html').write_text(page)
     print(f'Rendered {len(chunks)} specification documents ({len(page.encode())} bytes)')
+    build_intro()
 
 
 if __name__ == '__main__':
