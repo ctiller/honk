@@ -58,7 +58,9 @@ def main():
                                 'first_byte_s': first_byte - started,
                                 'total_s': finished - started, 'body_bytes': len(body)})
             out, err = process.communicate(timeout=5)
-            assert process.returncode == 0 and not out, err
+            assert process.returncode == 0, err
+            records = [json.loads(line) for line in out.splitlines()]
+            assert len(records) == 2 and records[-1]['event'] == 'request'
         finally:
             client.close()
             if process.poll() is None:

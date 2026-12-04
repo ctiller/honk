@@ -41,6 +41,8 @@ def main():
     run(sys.executable, ROOT / 'web/build.py', '--compiler', compiler,
         '--backend', 'x64', '--output', bundle)
     check('activation', bundle, credentials)
+    check('access', bundle, credentials)
+    check('log_rotation')
     check('tls_state', bundle, credentials)
 
     # Refuse an occupied port before starting our listener; never stop another

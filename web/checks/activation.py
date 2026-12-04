@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the actual per-connection executable with an inherited socket."""
 import argparse
+import json
 from html.parser import HTMLParser
 from pathlib import Path
 import socket
@@ -32,7 +33,10 @@ def main():
                     response.extend(piece)
             out, err = process.communicate(timeout=5)
             assert process.returncode == 0, (process.returncode, err)
-            assert out == b'', 'HTTP bytes leaked to stdout rather than the inherited socket'
+            records = [json.loads(line) for line in out.splitlines()]
+            assert len(records) == 2 and records[-1]['event'] == 'request'
+            assert records[-1]['path'] == route and records[-1]['status'] == 200
+            assert records[-1]['response_bytes'] == len(response)
             header, body = bytes(response).split(b'\r\n\r\n', 1)
             assert header.startswith(b'HTTP/1.1 200 ')
             length = next(int(line.split(b':', 1)[1]) for line in header.split(b'\r\n') if line.lower().startswith(b'content-length:'))

@@ -45,13 +45,20 @@ for file in index.html style.css spec.html; do
     install -m 0644 "$bundle/web/site/$file" "$site/web/site/$file"
 done
 install -m 0644 "$bundle/LICENSE" "$site/LICENSE"
-install -d -m 0700 "$state" "$state/credentials"
+install -d -m 0700 "$state" "$state/credentials" "$state/logs"
+if [ ! -e "$state/logs/access.jsonl" ]; then
+    install -m 0600 /dev/null "$state/logs/access.jsonl"
+fi
 install -m 0600 "$credentials/server.key" "$state/credentials/server.key"
 install -m 0600 "$credentials/chain.der" "$state/credentials/chain.der"
 install -m 0644 "$here/user/honk-site.socket" "$units/honk-site.socket"
 install -m 0644 "$here/user/honk-site@.service" "$units/honk-site@.service"
 systemd-analyze --user verify "$units/honk-site.socket" "$units/honk-site@.service"
+install -m 0755 "$here/rotate-access.py" "$site/bin/rotate-access.py"
+install -m 0644 "$here/user/honk-site-logs.service" "$units/honk-site-logs.service"
+install -m 0644 "$here/user/honk-site-logs.timer" "$units/honk-site-logs.timer"
 systemctl --user daemon-reload
+systemctl --user enable --now honk-site-logs.timer
 systemctl --user enable --now honk-site.socket
 echo 'User-owned Honk HTTPS socket enabled on port 9443.'
 if [ "$(loginctl show-user "$(id -un)" -p Linger --value)" != yes ]; then
