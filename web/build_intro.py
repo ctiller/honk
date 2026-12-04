@@ -15,6 +15,10 @@ def excerpt(path, start, end=None):
     return dedent(source[a:b]).strip()
 
 
+def development_notice():
+    return (ROOT / 'web/pages/disclaimer.html').read_text().strip()
+
+
 def build():
     demand = excerpt('web/server/http_demand.honk', 'proof request_roundtrip_holds')
     snippets = {
@@ -28,6 +32,8 @@ def build():
     for name in ['index', 'tour', 'status']:
         template = (ROOT / 'web/pages' / (name + '.html')).read_text()
         def substitute(match):
+            if match.group(1) == "development_notice":
+                return development_notice()
             return escape(snippets[match.group(1)])
         page = re.sub(r'\{\{(\w+)\}\}', substitute, template)
         (SITE / (name + '.html')).write_text(page)
