@@ -31,10 +31,12 @@ import .proof_enum_exec;
 import .proof_enum_values;
 import .proof_runtime_check;
 import .proof_spec_conversions;
+import .proof_refinements;
 import core.builtins;
 import tc.tc_resource_places;
 import .proof_export;
 import .proof_block_literals;
+import .proof_evidence_scope;
 import .proof_array_mem;
 import .proof_by;
 // Execute statements and embedded proof obligations in source order. The
@@ -50,11 +52,8 @@ fn exec_stmt_in(nid: i64) / { Pr, core::Core } {
     if nid < 0 { return; }
     if Pr::st().call_depth > 0 && Pr::st().call_returning { return; }
     // Check if `nid` had an attached `by` block (`e by { ... }`)
-    var by_nid = -1;
-    if nid >= 0 && nid < Pr::node_info().len && Pr::node_info()[nid].by_node >= 0 {
-        let pr = core::Core::pairs()[Pr::node_info()[nid].by_node];
-        by_nid = pr.b;
-    }
+    var by_nid = by_block_of(nid);
+
     match core::Core::nodes()[nid].kind {
         ProofBy p => {
             by_nid = p.by_block;
@@ -67,15 +66,7 @@ fn exec_stmt_in(nid: i64) / { Pr, core::Core } {
 } by { runtime_check(); }
 
 fn exec_stmt_inner(nid: i64, by_nid: i64) / { Pr, core::Core } {
-    if nid < 0 { return; }
-    var is_block = false;
-    match core::Core::nodes()[nid].kind {
-        Block b => { is_block = true; },
-        _ => {},
-    }
-    if by_nid >= 0 && !is_block {
-        var dummy = 0;
-        let _m = run_by_block(by_nid, false, dummy);
+    if nid < 0 { return;
     }
     match core::Core::nodes()[nid].kind {
         AssertStmt a => {
@@ -129,8 +120,7 @@ fn exec_stmt_inner(nid: i64, by_nid: i64) / { Pr, core::Core } {
                         if !vd.by_ref { set_availability(owned, prop_bool(true)); }
                     }
                     if vd.ty >= 0 {
-                        check_spec_conversion(core::Core::nodes()[nid].line, init_nid, vd.ty, ilin);
-                        check_var_refinement(core::Core::nodes()[nid].line, vd.ty, vname, ilin);
+                        check_binding_refinement(nid, init_nid, vd.ty, vname, ilin);
                     }
                 } else { declare_later_name(nid, i, vname, vd.is_global); }
             }
@@ -247,14 +237,17 @@ fn exec_stmt_inner(nid: i64, by_nid: i64) / { Pr, core::Core } {
                 }
             }
             if tail >= 0 && !stopped {
-                if Pr::st().call_depth > 0 && Pr::st().cur_fn >= 0 && nid == orig_fn_body(Pr::st().cur_fn) {
+                let root = Pr::st().cur_fn >= 0 && nid == orig_fn_body(Pr::st().cur_fn);
+                if root && return_value_refined(tail, 0) {
+                    let captured = exec_ordered_scalar(tail);
+                    check_return_refinement_value(tail, tail, 0, captured);
+                    if Pr::st().call_depth > 0 { Pr::st().call_result_lin = captured; }
+                } else if Pr::st().call_depth > 0 && root {
                     Pr::st().call_result_lin = exec_ordered_scalar(tail);
                 } else { exec_stmt(tail); }
             }
-            if by_nid >= 0 {
-                var dummy = 0;
-                let _m = run_by_block(by_nid, false, dummy);
-            }
+            validate_evidence_block(by_nid);
+
             if Pr::st().cur_fn < 0 || nid != orig_fn_body(Pr::st().cur_fn) {
                 leave_scope(vmark);
             }
@@ -287,7 +280,11 @@ fn exec_stmt_inner(nid: i64, by_nid: i64) / { Pr, core::Core } {
             var result = lin_unknown();
             for i in 0..core::len(r.vals) {
                 let value = core::at(r.vals, i);
-                if i == 0 && Pr::st().call_depth > 0 { result = exec_ordered_scalar(value); }
+                if return_value_refined(nid, i) {
+                    let captured = exec_ordered_scalar(value);
+                    check_return_refinement_value(nid, value, i, captured);
+                    if i == 0 && Pr::st().call_depth > 0 { result = captured; }
+                } else if i == 0 && Pr::st().call_depth > 0 { result = exec_ordered_scalar(value); }
                 else { exec_expr_obligations(value); }
             }
             if Pr::st().cur_fn >= 0 {
@@ -341,12 +338,10 @@ fn block_always_returns(nid: i64) -> bool / { Pr, core::Core } {
 // `g::items().push(...)` updating length, and mutating calls like `bump_doc(&d, delta)`.
 fn exec_expr_obligations(nid0: i64) / { Pr, core::Core } {
     if nid0 < 0 { return; }
-    var by_nid = -1;
     var nid = nid0;
-    if nid >= 0 && nid < Pr::node_info().len && Pr::node_info()[nid].by_node >= 0 {
-        let pr = core::Core::pairs()[Pr::node_info()[nid].by_node];
-        by_nid = pr.b;
-    }
+    var
+        by_nid = by_block_of(nid);
+
     match core::Core::nodes()[nid].kind {
         ProofBy p => {
             by_nid = p.by_block;
@@ -356,22 +351,16 @@ fn exec_expr_obligations(nid0: i64) / { Pr, core::Core } {
     }
     let hmark = Pr::hyps().len;
     let rmark = Pr::revealed().len;
-    if by_nid >= 0 {
-        var dummy = 0;
-        let _m = run_by_block(by_nid, false, dummy);
-    }
-    match core::Core::nodes()[nid].kind {
-        AsCast c => { check_cast_refinement(nid, cast_lin(eval_lin(c.expr), c.ty, c.unchecked)); },
-        _ => {},
-    }
+
     let check_mark = Pr::hyps().len;
     match core::Core::nodes()[nid].kind {
         AsCast c => {
-            exec_expr_obligations(c.expr);
+            let captured = exec_ordered_scalar(c.expr);
+            check_cast_refinement(nid, cast_lin(captured, c.ty, c.unchecked));
             let ix = if c.ty >= 0 { core::Core::types()[c.ty].ix } else { -1 };
             if ix >= 0 {
                 let ti = core::Core::typeindexes()[ix];
-                let elin = eval_lin(c.expr);
+                let elin = captured;
                 let alen = get_index_target_len(ti.ns, ti.name);
                 let g1 = prop_rel(REL_GE, elin, lin_const(0));
                 let g2 = prop_rel(if ti.upto { REL_LE } else { REL_LT }, elin, alen);
@@ -389,7 +378,7 @@ fn exec_expr_obligations(nid0: i64) / { Pr, core::Core } {
                     match core::Core::types()[et].kind {
                         PrimInt pi => {
                             if pi.v != core::IntStorage.Varint {
-                                let elin = eval_lin(c.expr);
+                                let elin = captured;
                                 if Pr::lins()[elin].known {
                                     let lo, hi = core::int_range(pi.v);
                                     let g1 = prop_rel(REL_GE, elin, lin_const(lo));
@@ -483,6 +472,7 @@ fn exec_expr_obligations(nid0: i64) / { Pr, core::Core } {
         _ => {},
     }
     apply_move_event(nid);
+    validate_evidence_block(by_nid);
     retain_runtime_facts(hmark, rmark, check_mark);
 } by { runtime_check(); }
 
@@ -593,22 +583,24 @@ fn check_call_requires(call_nid: i64, fn_id: i64, args: core::List, snaps: CallS
     let cs = orig_fn_contracts(fn_id);
     if core::len(cs) == 0 { return; }
     // `by { runtime_check(); }` checks the `requires` where the call is made.
+    let evidence_scope = begin_node_evidence(call_nid);
+    // `by { runtime_check(); }` checks the `requires` where the call is made.
     let rc = if call_nid < Pr::node_info().len { Pr::node_info()[call_nid].rc_at } else { -1 };
-    if rc >= 0 {
+
         // An unwrapped `e by { ... }` keeps the `by`'s position; the call's
         // is the saved expression's.
         var line = core::Core::nodes()[call_nid].line;
-        let by_node = Pr::node_info()[call_nid].by_node;
+        let by_node = if call_nid < Pr::node_info().len { Pr::node_info()[call_nid].by_node } else { -1 };
         if by_node >= 0 && core::Core::pairs()[by_node].a >= 0 {
             line = core::Core::nodes()[core::Core::pairs()[by_node].a].line;
         }
-        for i in 0..core::len(cs) {
+        if rc >= 0 { for i in 0..core::len(cs) {
             let c = core::Core::contracts()[core::at(cs, i)];
             if c.kind == core::ContractKind.Requires {
                 add_checked_ob(line, "requires", c.expr, rc);
             }
         }
-        return;
+        restore_evidence_context(evidence_scope); return;
     }
     let params = core::Core::functions()[fn_id].params;
     let nparams = core::len(params);
@@ -655,7 +647,6 @@ fn check_call_requires(call_nid: i64, fn_id: i64, args: core::List, snaps: CallS
     // the declaration's evidence (proofs §4.1 asks it of functions).
     let ev0 = if call_nid < Pr::node_info().len { Pr::node_info()[call_nid].by_ev } else { EV_NONE };
     let ev = if ev0 == EV_NONE { Pr::st().proof_ev } else { ev0 };
-    let line = core::Core::nodes()[call_nid].line;
     let own = Pr::st().call_depth == 0;
     for i in 0..core::len(cs) {
         let c = core::Core::contracts()[core::at(cs, i)];
@@ -676,67 +667,10 @@ fn check_call_requires(call_nid: i64, fn_id: i64, args: core::List, snaps: CallS
                 let at = if Pr::st().in_proven { 0 } else {
                     add_ob(line, "requires", TIER_UNVERIFIED, 0, fmt_expr(c.expr), -1, core::empty())
                 };
-                if at >= 0 && !Pr::st().admit && !Pr::st().spec_body { report_proof_err(line, line, "failed to prove requires at call"); }
+                if at >= 0 && !Pr::st().admit && !Pr::st().spec_body { report_proof_err(line, line, if Pr::st().claim_prerequisite { "failed to prove requires condition" } else { "failed to prove requires at call" }); }
             }
         }
     }
     Pr::trim_vars(vmark);
     Pr::trim_fields(fmark);
-} by { runtime_check(); }
-
-fn check_var_refinement(line: core::Line, ty0: i64, var_name: i64, val_lin: i64) / { Pr, core::Core } {
-    var ty = ty0;
-    match core::Core::types()[ty].kind {
-        Unresolved u => {
-            for a in 0..core::Core::aliases().len {
-                if core::Core::aliases()[a].name == u.name {
-                    let orig_t = if u.name >= 0 && u.name < Pr::sym_info().len { Pr::sym_info()[u.name].alias_type } else { -1 };
-                    if orig_t >= 0 { ty = orig_t; break; }
-                }
-            }
-        },
-        _ => {},
-    }
-    let pr, refined = refined_type(ty);
-    if refined {
-        check_pred_refinement(line, pr.b, val_lin);
-    }
-} by { runtime_check(); }
-
-fn check_pred_refinement(line: core::Line, pred: i64, val_lin: i64) / { Pr, core::Core } {
-    let saved_it = Pr::st().has_it;
-    let saved_lin = Pr::st().it_lin;
-    Pr::st().has_it = true;
-    Pr::st().it_lin = val_lin;
-    let rprop = eval_prop(pred);
-    Pr::st().has_it = saved_it;
-    Pr::st().it_lin = saved_lin;
-    let estr = fmt_expr(pred);
-    if omega_prove(Pr::hyps()[..], rprop) {
-        add_ob(line, "refinement", TIER_PROVEN, 0, estr, rprop, core::empty());
-    } else {
-        add_ob(line, "refinement", TIER_UNVERIFIED, 0, estr, -1, core::empty());
-        // A value bound or converted to `T where P` must meet `P`; `add_ob`
-        // already reports the failure in a `verified(proven)` context.
-        if !Pr::st().admit && !Pr::st().in_proven {
-            report_failed_expr(line, line, "failed to prove refinement: ", estr);
-        }
-    }
-    Pr::hyps().push(rprop);
-} by { runtime_check(); }
-
-// The `where` predicate of a checked cast `e as (T where P)` at `nid`,
-// for the converted value `val_lin`.
-fn check_cast_refinement(nid: i64, val_lin: i64) / { Pr, core::Core } {
-    if nid < 0 || nid >= Pr::node_info().len { return; }
-    let cast = Pr::node_info()[nid].cast_type;
-    if cast < 0 { return; }
-    // An unwrapped `e by { ... }` node keeps the `by` expression's position;
-    // the cast itself is the saved expression's.
-    var line = core::Core::nodes()[nid].line;
-    let by_node = Pr::node_info()[nid].by_node;
-    if by_node >= 0 && core::Core::pairs()[by_node].a >= 0 {
-        line = core::Core::nodes()[core::Core::pairs()[by_node].a].line;
-    }
-    check_pred_refinement(line, core::Core::pairs()[cast].b, val_lin);
-} by { runtime_check(); }
+restore_evidence_context(evidence_scope); } by { runtime_check(); }

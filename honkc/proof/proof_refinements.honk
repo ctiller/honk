@@ -1,0 +1,264 @@
+// Ordinary value refinements and their local evidence (proofs §4.8).
+namespace pr;
+import .proof_exec;
+import .proof_state;
+import .proof_env;
+import .proof_norm;
+import .proof_omega;
+import .proof_vc;
+import .proof_runtime_check;
+import .proof_evidence_scope;
+import .proof_spec_conversions;
+import .proof_paths;
+import core.core;
+import core.list;
+import core.sym;
+// Preserve the original refinement through both parsed alias forms. A
+// parameterized alias is represented by Generic even when its arguments are
+// concrete; an unbound type parameter has no alias declaration to follow.
+fn proof_alias_type(name: i64, ns: i64, current_ns: i64) -> i64, i64 / { core::Core } {
+    for pass in 0..2 {
+        let target = if ns != 0 {
+            ns
+        } else if pass == 0 {
+            current_ns
+        } else {
+            0
+        };
+        for a in core::Core::aliases() {
+            if a.name == name && a.ns == target {
+                return a.ty, a.ns;
+            }
+        }
+    }
+    return -1, current_ns;
+}
+
+fn proof_refinement_type(ty0: i64, ns: i64) -> i64 / { Pr, core::Core } {
+    var ty = ty0;
+    var depth = 0;
+    var current_ns = ns;
+    while ty >= 0 && depth < 40 {
+        // Erasure replaces this node's kind with its base; the saved
+        // refinement takes precedence over following that base as an alias.
+        if is_refined_type(ty) {
+            break;
+        }
+        var next = -1;
+        match (core::Core::types()[ty] by runtime_check()).kind {
+            Unresolved u => {
+                let t, scope = proof_alias_type(u.name, u.ns, current_ns);
+                next = t;
+                current_ns = scope;
+            },
+            Generic g => {
+                if core::len(g.args) == 0 {
+                    break;
+                }
+                let t, scope = proof_alias_type(g.name, g.ns, current_ns);
+                next = t;
+                current_ns = scope;
+            },
+            _ => {
+                break;
+            },
+        }
+        if next < 0 || next == ty {
+            break;
+        }
+        ty = next;
+        depth++;
+    }
+    return ty;
+}
+
+fn check_var_refinement(owner: i64, line: core::Line, ty0: i64, var_name: i64, val_lin: i64) / { Pr, core::Core } {
+    let ty = proof_refinement_type(ty0, Pr::st().cur_ns);
+    if ty < 0 {
+        return;
+    }
+    let pred, refined = refined_type(ty);
+    if refined {
+        check_local_refinement(owner, line, pred.b, val_lin);
+    }
+}
+
+fn check_pred_refinement(line: core::Line, pred: i64, val_lin: i64) / { Pr, core::Core } {
+    let saved_it = Pr::st().has_it;
+    let saved_lin = Pr::st().it_lin;
+    {
+        Pr::st().has_it = true;
+    } by runtime_check()
+    {
+        Pr::st().it_lin = val_lin;
+    } by runtime_check()
+    let rprop = eval_prop(pred);
+    {
+        Pr::st().has_it = saved_it;
+    } by runtime_check()
+    {
+        Pr::st().it_lin = saved_lin;
+    } by runtime_check()
+    let estr = fmt_expr(pred);
+    if omega_prove(Pr::hyps()[..] by runtime_check(), rprop) {
+        add_ob(line, "refinement", TIER_PROVEN, 0, estr, rprop, core::empty());
+    } else {
+        add_ob(line, "refinement", TIER_UNVERIFIED, 0, estr, -1 by runtime_check(), core::empty());
+        // A value bound or converted to `T where P` must meet `P`; `add_ob`
+        // already reports the failure in a `verified(proven)` context.
+        if !Pr::st().admit && !Pr::st().in_proven {
+            report_failed_expr(line, line, "failed to prove refinement: ", estr);
+        }
+    }
+    Pr::hyps().push(rprop) by runtime_check();
+}
+
+// The `where` predicate of a checked cast `e as (T where P)` at `nid`,
+// for the converted value `val_lin`.
+fn check_cast_refinement(nid: i64, val_lin: i64) / { Pr, core::Core } {
+    if nid < 0 || nid >= Pr::node_info().len {
+        return;
+    }
+    let cast = (Pr::node_info()[nid] by runtime_check()).cast_type;
+    if cast < 0 {
+        return;
+    }
+    // An unwrapped `e by { ... }` node keeps the `by` expression's position;
+    // the cast itself is the saved expression's.
+    var line = (core::Core::nodes()[nid] by runtime_check()).line;
+    let by_node = (Pr::node_info()[nid] by runtime_check()).by_node;
+    if by_node >= 0 && (core::Core::pairs()[by_node] by runtime_check()).a >= 0 {
+        {
+            line = core::Core::nodes()[core::Core::pairs()[by_node].a].line;
+        } by runtime_check()
+    }
+    let evidence_scope = begin_node_evidence(nid);
+    let effect_mark = Pr::hyps().len;
+    check_local_refinement(nid, line, (core::Core::pairs()[cast] by runtime_check()).b, val_lin);
+    restore_evidence_claims(evidence_scope, effect_mark);
+}
+fn check_binding_refinement(nid: i64, expr: i64, ty: i64, name: i64, value: i64) / { Pr, core::Core } {
+    let evidence_scope = begin_node_evidence(value_evidence_node(expr));
+    let effect_mark = Pr::hyps().len;
+    check_spec_conversion((core::Core::nodes()[nid] by runtime_check()).line, expr, ty, value);
+    check_var_refinement(expr, (core::Core::nodes()[nid] by runtime_check()).line, ty, name, value);
+    restore_evidence_claims(evidence_scope, effect_mark);
+}
+
+// The value's nearest evidence owns its conversion; function evidence does not.
+fn check_local_refinement(owner: i64, line: core::Line, pred: i64, value: i64) / { Pr, core::Core } {
+    let site = value_evidence_node(owner);
+    let saved = begin_node_evidence(site);
+    let mark = Pr::hyps().len;
+    if evidence_of(site) == EV_CHECKED {
+        let rc = runtime_check_of_block(by_block_of(site));
+        if rc >= 0 {
+            add_checked_ob(line, "refinement", pred, rc);
+            let has_it = Pr::st().has_it;
+            let it = Pr::st().it_lin;
+            Pr::st().has_it = true;
+            Pr::st().it_lin = value;
+            let goal = eval_prop(pred);
+            Pr::st().has_it = has_it;
+            Pr::st().it_lin = it;
+            Pr::hyps().push(goal);
+        } else {
+            report_proof_err(line, line, "runtime refinement has no executable evidence");
+        }
+    } else {
+        check_pred_refinement(line, pred, value);
+    }
+    restore_evidence_claims(saved, mark);
+}
+
+// A local literal return has an inferred result; an explicit nonlocal return
+// uses the named destination even while checking that literal's body.
+fn refinement_return_function(nid: i64) -> i64 / { Pr, core::Core } {
+    let cur = Pr::st().cur_fn;
+    match (core::Core::nodes()[nid] by runtime_check()).kind {
+        Return r => {
+            if r.from_ == 0 {
+                return if Pr::st().refinement_literal {
+                    -1
+                } else {
+                    cur
+                };
+            }
+            if cur >= 0 {
+                let sf = core::Core::functions()[cur] by runtime_check();
+                if r.from_ == sf.name && (r.ns == 0 || r.ns == sf.ns) {
+                    return cur;
+                }
+            }
+            for pass in 0..2 {
+                var target = -1;
+                let ns = if r.ns != 0 {
+                    r.ns
+                } else if pass == 0 {
+                    Pr::st().cur_ns
+                } else {
+                    0
+                };
+                for i in 0..core::Core::functions().len {
+                    let sf = core::Core::functions()[i] by runtime_check();
+                    if sf.name == r.from_ && sf.ns == ns {
+                        // Erasure rejects ambiguous refined destinations.
+                        if target >= 0 {
+                            return -1;
+                        }
+                        target = i;
+                    }
+                }
+                if target >= 0 {
+                    return target;
+                }
+            }
+            return -1;
+        },
+        _ => {
+            return if Pr::st().refinement_literal {
+                -1
+            } else {
+                cur
+            };
+        },
+    }
+}
+
+fn return_value_refined(nid: i64, index: i64) -> bool / { Pr, core::Core } {
+    let fid = refinement_return_function(nid);
+    if fid < 0 {
+        return false;
+    }
+    let sf = core::Core::functions()[fid] by runtime_check();
+    if sf.is_spec || index >= core::len(sf.rets) {
+        return false;
+    }
+    let ty = proof_refinement_type(core::at(sf.rets, index), sf.ns);
+    return ty >= 0 && is_refined_type(ty);
+}
+
+// The caller supplies the value captured before a later result can write its
+// source. Do not replay the expression or read its mutable source again.
+fn check_return_refinement_value(nid: i64, value: i64, index: i64, captured: i64) / { Pr, core::Core } {
+    let fid = refinement_return_function(nid);
+    if fid < 0 {
+        return;
+    }
+    let sf = core::Core::functions()[fid] by runtime_check();
+    if sf.is_spec || index >= core::len(sf.rets) {
+        return;
+    }
+    let ty = proof_refinement_type(core::at(sf.rets, index), sf.ns);
+    if ty < 0 {
+        return;
+    }
+    let pred, refined = refined_type(ty);
+    if !refined {
+        return;
+    }
+    let ns = Pr::st().cur_ns;
+    Pr::st().cur_ns = sf.ns;
+    check_local_refinement(value, (core::Core::nodes()[nid] by runtime_check()).line, pred.b, captured);
+    Pr::st().cur_ns = ns;
+}
