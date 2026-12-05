@@ -53,8 +53,7 @@ pub(super) fn checks(
         }
         for pred in predicates {
             if checks.evaluable(ast, pred, &sf.ns, at) {
-                let cond = clone_tree(ast, pred);
-                refinements::rename_it(ast, cond, &p.name);
+                let cond = refinements::predicate_value(ast, pred, &p.name);
                 // Only the predicate's own local evidence covers its calls.
                 checks.walk(ast, cond, &sf.ns, None);
                 stmts.push(check(ast, cond, "refinement contract failed", site));

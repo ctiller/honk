@@ -122,26 +122,17 @@ pub(super) fn generic_alias(ast: &Ast, ty: TypeId, ns: &str, seen: &mut HashSet<
     }
 }
 
-pub(super) fn rename_it(ast: &mut Ast, id: NodeId, name: &str) {
-    if matches!(
-        ast.nodes[id].kind,
-        NodeKind::FnDecl(_) | NodeKind::FunVal { .. }
-    ) {
-        return;
+/// Bind the implicit subject lexically so predicate-local names keep their scope.
+/// Borrow the subject: testing a refinement must not copy or move its value.
+pub(super) fn predicate_value(ast: &mut Ast, pred: NodeId, name: &str) -> NodeId {
+    let line = ast.nodes[pred].line;
+    let subject = ident(ast, name, line);
+    let alias = binding(ast, "it", subject, line);
+    if let NodeKind::VarDecl { by_ref, .. } = &mut ast.nodes[alias].kind {
+        *by_ref = true;
     }
-    // Explicit qualification is encoded in `name`; `ns` is lexical context.
-    if let NodeKind::Ident { name: n, ns } = &mut ast.nodes[id].kind
-        && n == "it"
-    {
-        *n = name.to_owned();
-        ns.clear();
-        return;
-    }
-    let mut kids = vec![];
-    children(ast, id, |child| kids.push(child));
-    for child in kids {
-        rename_it(ast, child, name);
-    }
+    let value = clone_tree(ast, pred);
+    block(ast, vec![alias], Some(value), line)
 }
 
 fn checked_value(
@@ -179,8 +170,7 @@ fn checked_value(
     let mut stmts = vec![bound];
     for pred in predicates {
         if checks.evaluable(ast, pred, ns, at) {
-            let cond = clone_tree(ast, pred);
-            rename_it(ast, cond, &name);
+            let cond = predicate_value(ast, pred, &name);
             stmts.push(check(ast, cond, "refinement contract failed", line));
         }
     }
@@ -296,8 +286,7 @@ fn walk(
                     let mut stmts = vec![bound];
                     for pred in predicates {
                         if checks.evaluable(ast, pred, &function.ns, at) {
-                            let cond = clone_tree(ast, pred);
-                            rename_it(ast, cond, &name);
+                            let cond = predicate_value(ast, pred, &name);
                             stmts.push(check(ast, cond, "refinement contract failed", line));
                         }
                     }
