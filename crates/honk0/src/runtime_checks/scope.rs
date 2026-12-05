@@ -10,6 +10,23 @@ pub(super) fn inherit(ast: &mut Ast) {
             .iter()
             .flat_map(|h| h.members.iter().map(|m| m.body)),
     );
+    for f in ast.functions.clone() {
+        if let Some(by) = f.by_block {
+            walk(ast, by, None);
+        }
+        for c in f.contracts {
+            // The contract's own evidence proves its claim, not its computation.
+            let root = match ast.nodes[c.expr].kind {
+                NodeKind::ProofBy { expr, by_block } => {
+                    walk(ast, by_block, None);
+                    expr
+                }
+                _ => c.expr,
+            };
+            walk(ast, root, None);
+        }
+    }
+    bodies.extend(ast.globals.iter().copied());
     for body in bodies {
         walk(ast, body, None);
     }
@@ -40,12 +57,16 @@ fn walk(ast: &mut Ast, id: NodeId, enclosing: Option<NodeId>) {
         }
         NodeKind::ProofBy { expr, by_block } => {
             walk(ast, expr, Some(by_block));
+            walk(ast, by_block, None);
             return;
         }
         NodeKind::AssertStmt { expr, by_block } => {
             by = by_block.or(by);
             ast.nodes[id].kind = NodeKind::AssertStmt { expr, by_block: by };
             walk(ast, expr, enclosing);
+            if let Some(proof) = by_block {
+                walk(ast, proof, None);
+            }
             return;
         }
         NodeKind::CalcStmt(mut steps) => {
@@ -60,12 +81,16 @@ fn walk(ast: &mut Ast, id: NodeId, enclosing: Option<NodeId>) {
                     walk(ast, lhs, enclosing);
                 }
                 walk(ast, step.rhs, enclosing);
+                if let Some(proof) = step.by_block {
+                    walk(ast, proof, None);
+                }
             }
             return;
         }
         NodeKind::ContractStmt(mut contract) => {
-            if let NodeKind::ProofBy { expr, .. } = ast.nodes[contract.expr].kind {
+            if let NodeKind::ProofBy { expr, by_block } = ast.nodes[contract.expr].kind {
                 walk(ast, expr, enclosing);
+                walk(ast, by_block, None);
                 return;
             }
             if let Some(by_block) = by {
