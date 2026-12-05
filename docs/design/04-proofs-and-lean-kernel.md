@@ -76,12 +76,12 @@ code emission):
     compile error.
 * **Expression and out-of-line function proofs (`by { ... }`)**:
   * `e by { ... }` evaluates `e` once at run time, keeping its type, value, and
-    lifetime, and discharges `e`'s obligations with `{ ... }`.
+    lifetime, and discharges `e`'s obligations with `{ ... }` (§4.8).
   * `fn name(params) -> Ret by { ... }` (or trailing `by { ... }`) attaches a
     proof block (`result`, parameters in scope) to the matching `fn` body or
     bodiless `fn` demand in the namespace (inheriting onto the body when paired)
-    as evidence of each `ensures` and unproved body obligation:
-    `{ ... } by { runtime_check(); }` checks them at run time. `return by { ... }`
+    as evidence of its declared or inherited `ensures` only, never body
+    obligations (§4.8). `return by { ... }`
     attaches one to a bare `return`.
 * **Refinement types (`T where P(it)`)**:
   subtype of `T` with predicate `P(it)`, including index refinements
