@@ -460,7 +460,11 @@ impl crate::parser::Parser<'_, '_> {
         let NodeKind::Block { tail: Some(t), .. } = self.ast.nodes[b].kind else {
             return;
         };
-        if !matches!(self.ast.nodes[t].kind, NodeKind::Call { .. }) {
+        let mut call = t;
+        while let NodeKind::ProofBy { expr, .. } = self.ast.nodes[call].kind {
+            call = expr;
+        }
+        if !matches!(self.ast.nodes[call].kind, NodeKind::Call { .. }) {
             return;
         }
         let line = self.ast.nodes[t].line;
