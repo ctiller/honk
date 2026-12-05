@@ -637,6 +637,9 @@ def main(argv):
             for e in R.iterdir():   # paths like ../../ports/x resolve as in R
                 if e.name != "tests":
                     (tmp / t / e.name).symlink_to(e)
+            # A selected batch may import sibling package fixtures. Preserve
+            # the complete fixture tree, then rewrite only the selected cases.
+            shutil.copytree(R / "tests", tmp / t / "tests")
             for c in cases:
                 in_repo = c.is_relative_to(R)
                 key = (t, c.relative_to(R).as_posix() if in_repo else str(c))
@@ -649,7 +652,7 @@ def main(argv):
                 d = tmp / t / rel_parent
                 if d not in copied:   # its helpers, for relative imports
                     copied.add(d)
-                    if in_repo:
+                    if in_repo and not c.is_relative_to(R / "tests"):
                         shutil.copytree(c.parent, d, dirs_exist_ok=True)
                     else:
                         d.mkdir(parents=True, exist_ok=True)
