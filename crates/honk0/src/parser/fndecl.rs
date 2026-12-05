@@ -358,10 +358,10 @@ impl<'a, 'b> Parser<'a, 'b> {
             is_demand = true;
         } else if !self.ast.functions[fn_id].contracts.is_empty()
             && self.lex.token != TType::LCurly
-            && !(self.is_contextual("by") && self.lex.next == TType::LCurly)
+            && !self.at_evidence()
         {
             is_demand = true;
-        } else if self.is_contextual("by") && self.lex.next == TType::LCurly {
+        } else if self.at_evidence() {
             self.advance();
             is_by_only = true;
             self.fn_depth += 1;
@@ -384,7 +384,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             if self.ast.functions[fn_id].rets.len() > 1 {
                 self.forward_tail_call(b);
             }
-            if self.is_contextual("by") && self.lex.next == TType::LCurly {
+            if self.at_evidence() {
                 self.advance();
                 by_block = Some(self.parse_by_block());
                 if self.lex.token == TType::Semi {

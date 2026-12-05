@@ -88,6 +88,7 @@ The base language reference:
 * [4.4 Validation demands and evidence hierarchy](04.4-demands-and-evidence.md)
 * [4.5 Fuzzing](04.5-fuzzing.md)
 * [4.6 Spec types](04.6-spec-types.md)
+* [4.7 Evidence spelling](04.7-evidence-syntax.md)
 * [5. Reference semantics](05-reference-semantics.md) (§5.1 The reference checker and `honki`)
 * [5.2 Demands through `honki`](05.2-demands-through-honki.md)
 * [5.3 Compiled code and `lower`](05.3-compiled-code-and-lower.md)

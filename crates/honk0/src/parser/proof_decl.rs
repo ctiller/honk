@@ -98,14 +98,13 @@ impl Parser<'_, '_> {
         let mut by_block = None;
         self.fn_depth += 1;
         let saved_fn = self.cur_fn.replace(fn_id);
-        let at_by_or_semi = (self.is_contextual("by") && self.lex.next == TType::LCurly)
-            || self.lex.token == TType::Semi;
+        let at_by_or_semi = self.at_evidence() || self.lex.token == TType::Semi;
         if at_by_or_semi {
             let has_ensures = contracts.iter().any(|c| c.kind == ContractKind::Ensures);
             if name.is_empty() && !has_ensures {
                 self.fail_at(line, "an unnamed proof must state a proposition");
             }
-            if self.is_contextual("by") && self.lex.next == TType::LCurly {
+            if self.at_evidence() {
                 self.advance();
                 by_block = Some(self.parse_by_block());
             }
@@ -134,7 +133,7 @@ impl Parser<'_, '_> {
             };
             body = Some(b);
             contracts.extend(self.parse_contracts(false));
-            if self.is_contextual("by") && self.lex.next == TType::LCurly {
+            if self.at_evidence() {
                 self.advance();
                 by_block = Some(self.parse_by_block());
             }
@@ -283,11 +282,52 @@ impl Parser<'_, '_> {
 }
 
 impl Parser<'_, '_> {
-    /// A `by` block, in which a statement beginning with `use` is a
-    /// `usestmt` (language §14.1).
+    pub fn at_evidence(&self) -> bool {
+        self.is_contextual("by") && matches!(self.lex.next, TType::LCurly | TType::Ident)
+    }
+
+    /// Block evidence, or a named call desugared to its sole statement (§4.7).
     pub fn parse_by_block(&mut self) -> NodeId {
         let saved = std::mem::replace(&mut self.in_by, true);
-        let b = self.parse_block_expr();
+        let b = if self.lex.token == TType::LCurly {
+            self.parse_block_expr()
+        } else {
+            let at = self.loc();
+            let context = (self.in_cond, self.stmt_level, self.stmt_ended);
+            (self.in_cond, self.stmt_level, self.stmt_ended) = (true, false, false);
+            let mut call = self.parse_primary();
+            // Evidence ends at the first call; a following parenthesized
+            // expression may begin the next statement after a block.
+            if !matches!(self.ast.nodes[call].kind, NodeKind::Call { .. })
+                && self.lex.token == TType::LParen
+            {
+                self.advance();
+                call = self.parse_call_rest(call, Vec::new(), self.ast.nodes[call].line);
+            }
+            (self.in_cond, self.stmt_level, self.stmt_ended) = context;
+            let named = match &self.ast.nodes[call].kind {
+                NodeKind::Call {
+                    callee,
+                    trailing: None,
+                    ..
+                } => {
+                    matches!(self.ast.nodes[*callee].kind, NodeKind::Ident { .. })
+                }
+                _ => false,
+            };
+            if !named {
+                self.fail_at(at, "expected a named proof call after 'by'");
+            }
+            let b = self.ast.new_node(
+                NodeKind::Block {
+                    stmts: vec![call],
+                    tail: None,
+                    broken_at: 0,
+                },
+                at,
+            );
+            self.ast.finish(b, self.prev_loc())
+        };
         self.in_by = saved;
         b
     }
