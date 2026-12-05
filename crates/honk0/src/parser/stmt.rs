@@ -320,7 +320,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             {
                 expr = inner;
                 by_block = Some(b);
-            } else if self.is_contextual("by") && self.lex.next == TType::LCurly {
+            } else if self.at_evidence() {
                 self.advance();
                 by_block = Some(self.parse_by_block());
             }
@@ -346,7 +346,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                             self.ast.nodes[rhs_e].kind
                         {
                             (expr, Some(by_block))
-                        } else if self.is_contextual("by") && self.lex.next == TType::LCurly {
+                        } else if self.at_evidence() {
                             self.advance();
                             (rhs_e, Some(self.parse_by_block()))
                         } else {
@@ -361,7 +361,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                             if let NodeKind::ProofBy { expr, by_block } = self.ast.nodes[e].kind {
                                 bb = Some(by_block);
                                 expr
-                            } else if self.is_contextual("by") && self.lex.next == TType::LCurly {
+                            } else if self.at_evidence() {
                                 self.advance();
                                 bb = Some(self.parse_by_block());
                                 e

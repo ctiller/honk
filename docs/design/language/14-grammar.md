@@ -38,17 +38,17 @@ handlermember := ("fn" | "effect") ident generics? "(" params? ")" ("->" rettype
 
 fndecl := verifiedattr? fnqual? "fn" declname generics?
   "(" params? ")" ("->" rettypes)? ("/" "{" rowlist? "}")?
-  contract* (blockexpr ("by" blockexpr ";"? )? | "by" blockexpr ";"? | ("=" strlit)? ";")
+  contract* (blockexpr ("by" evidence ";"? )? | "by" evidence ";"? | ("=" strlit)? ";")
 fnqual := "property"? "spec" | "export" strlit? | "extern" strlit?
   (an "extern" fndecl's row, if written, is "/" "{" "}", as in externmember)
 programdecl := "program" declname generics? "(" params? ")" ("->" rettypes)?
-  "/" "{" rowlist? "}" ("stack" "(" expr ")")? blockexpr ("by" blockexpr)?
+  "/" "{" rowlist? "}" ("stack" "(" expr ")")? blockexpr ("by" evidence)?
 proofdecl := verifiedattr? "proof" (declname generics?)? "(" params? ")"
-  contract* (expr contract*)? ("by" blockexpr)? ";"?
+  contract* (expr contract*)? ("by" evidence)? ";"?
 verifiedattr := "verified" ("(" ident ("," ident)* ","? ")")?
 rowlist := rowitem ("," rowitem)* ","?
 rowitem := exclmember? qname tyargs?
-contract := ("requires" | "ensures") expr ";"? | "decreases" expr ("by" blockexpr)? ";"?
+contract := ("requires" | "ensures") expr ";"? | "decreases" expr ("by" evidence)? ";"?
 
 externblock := "extern" strlit "{" externmember* "}"
 externmember := "fn" declname "(" params? ")" ("->" rettypes)?

@@ -66,7 +66,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             TType::LCurly => {
                 let mut b = self.parse_block_expr();
-                if self.is_contextual("by") && self.lex.next == TType::LCurly {
+                if self.at_evidence() {
                     let by_line = self.loc();
                     self.advance();
                     let by_block = self.parse_by_block();
@@ -126,6 +126,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 if self.lex.token != TType::Semi
                     && self.lex.token != TType::RCurly
                     && !self.at_return_from()
+                    && !self.at_evidence()
                 {
                     loop {
                         vals.push(self.parse_expr());
@@ -145,7 +146,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 (self.stmt_level, self.stmt_ended) = saved;
                 let mut r = self.ast.new_node(NodeKind::Return { vals, from, ns }, line);
                 r = self.ast.finish(r, self.prev_loc());
-                if self.is_contextual("by") && self.lex.next == TType::LCurly {
+                if self.at_evidence() {
                     let by_line = self.loc();
                     self.advance();
                     let by_block = self.parse_by_block();
@@ -178,7 +179,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             TType::Ident if self.at_quantifier() => self.parse_quantifier(),
             _ => {
                 let mut lhs = self.parse_binary(1);
-                if self.is_contextual("by") && self.lex.next == TType::LCurly {
+                if self.at_evidence() {
                     let by_line = self.loc();
                     self.advance();
                     let by_block = self.parse_by_block();
