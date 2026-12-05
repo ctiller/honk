@@ -355,6 +355,7 @@ fn check_tracked_linear_obligations(ast: &mut Ast) {
 /// honk0 always runs as `--admit` (tools §7.6): every proof is assumed,
 /// so none is checked here.
 pub fn erase_proofs(ast: &mut Ast) {
+    crate::lower_effects::bind_source_names(ast);
     collect_sorries(ast);
     connect_demands_and_by_blocks(ast);
     check_tracked_linear_obligations(ast);

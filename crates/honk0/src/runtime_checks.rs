@@ -14,6 +14,7 @@ use crate::token::TType;
 mod evidence;
 mod loops;
 mod measures;
+mod scope;
 
 const CALC_STEP: &str = "runtime_check cannot discharge a calc step: a step is proof, not code";
 
@@ -24,15 +25,25 @@ pub(crate) fn runtime_check_in(ast: &Ast, by_block: Option<NodeId>) -> Option<No
     };
     stmts.iter().chain(tail.iter()).copied().find(|&s| {
         matches!(&ast.nodes[s].kind, NodeKind::Call { callee, .. }
-            if is_runtime_check_name(&ast.nodes[*callee].kind))
+            if is_runtime_check_name(ast, *callee))
     })
 }
 
-/// Whether `callee` names the `runtime_check` builtin, as `runtime_check`
-/// or from the global namespace as `::runtime_check` (language §11.1).
-pub(crate) fn is_runtime_check_name(callee: &NodeKind) -> bool {
-    matches!(callee, NodeKind::Ident { name, .. }
-        if name == "runtime_check" || name == "::runtime_check")
+/// Resolve lexical and namespace declarations before recognizing builtin evidence.
+pub(crate) fn is_runtime_check_name(ast: &Ast, callee: NodeId) -> bool {
+    let NodeKind::Ident { name, ns } = &ast.nodes[callee].kind else {
+        return false;
+    };
+    matches!(
+        name.as_str(),
+        "runtime_check" | "::runtime_check" | "std::runtime_check" | "::std::runtime_check"
+    ) && !ast
+        .surface
+        .runtime_check_shadows
+        .contains(&crate::clone::origin_of(ast, callee))
+        && ast
+            .lookup_kind(name, ns, ast.std_at(ast.nodes[callee].line))
+            .is_none()
 }
 
 fn names(ast: &Ast, id: NodeId, what: &[&str]) -> bool {
@@ -270,6 +281,34 @@ impl Checks<'_> {
     /// `requires` goes through a twin that checks it first, reporting the
     /// call's line.
     fn calls(&mut self, ast: &mut Ast, id: NodeId, ns: &str, at: NodeId) {
+        if matches!(
+            ast.nodes[id].kind,
+            NodeKind::FnDecl(_) | NodeKind::FunVal { .. } | NodeKind::ProofBy { .. }
+        ) {
+            return;
+        }
+        if let NodeKind::AssertStmt { expr, .. } = ast.nodes[id].kind {
+            self.calls(ast, expr, ns, at);
+            return;
+        }
+        if let NodeKind::ContractStmt(contract) = &ast.nodes[id].kind {
+            let expr = match ast.nodes[contract.expr].kind {
+                NodeKind::ProofBy { expr, .. } => expr,
+                _ => contract.expr,
+            };
+            self.calls(ast, expr, ns, at);
+            return;
+        }
+        if let NodeKind::WithExpr {
+            handler_args, body, ..
+        } = ast.nodes[id].kind.clone()
+        {
+            for arg in handler_args {
+                self.calls(ast, arg, ns, at);
+            }
+            self.calls(ast, body, ns, at);
+            return;
+        }
         let mut kids = Vec::new();
         children(ast, id, |c| kids.push(c));
         for c in kids {
@@ -349,7 +388,7 @@ impl Checks<'_> {
                 }
             }
             NodeKind::Call { callee, .. } if forbid.is_some() => {
-                if is_runtime_check_name(&ast.nodes[callee].kind) {
+                if is_runtime_check_name(ast, callee) {
                     let p = forbid.unwrap_or_default();
                     self.errors
                         .push((id, format!("verified({p}) forbids runtime_check")));
@@ -497,6 +536,7 @@ pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
         twins: HashMap::new(),
         errors: Vec::new(),
     };
+    scope::inherit(ast);
     evidence::record_block_evidence(ast);
     let nfns = ast.functions.len();
     for fid in 0..nfns {

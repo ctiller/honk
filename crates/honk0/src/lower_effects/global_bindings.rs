@@ -107,6 +107,13 @@ impl Binder {
                         .local_functions
                         .insert(crate::clone::origin_of(ast, n), fns.clone());
                 }
+                if (!qualified && name == "runtime_check" && self.binding(&name).is_some())
+                    || (qualified && name.starts_with("std::") && self.binding("std").is_some())
+                {
+                    ast.surface
+                        .runtime_check_shadows
+                        .insert(crate::clone::origin_of(ast, n));
+                }
                 if (qualified || self.binding(&name).is_none())
                     && ast
                         .lookup_global_in(&name, &ns, ast.std_at(ast.nodes[n].line))
@@ -150,6 +157,12 @@ impl Binder {
                     self.hide(&g.name);
                 }
                 self.params(ast, &sf.params);
+                for c in &sf.contracts {
+                    self.walk(ast, c.expr);
+                }
+                if let Some(by) = sf.by_block {
+                    self.walk(ast, by);
+                }
                 if let Some(body) = sf.body {
                     self.walk(ast, body);
                 }

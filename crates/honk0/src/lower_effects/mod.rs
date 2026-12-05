@@ -12,6 +12,7 @@ mod excl_touch;
 mod exits;
 mod freeze;
 mod global_bindings;
+pub(crate) use global_bindings::bind_globals as bind_source_names;
 mod handlers;
 mod index_pools;
 mod loop_exits;
