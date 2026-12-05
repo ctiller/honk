@@ -161,6 +161,22 @@ fn enforce_findings_format_and_links() {
     }
 }
 
+fn numbered_shard(stem: &str) -> bool {
+    stem.as_bytes()
+        .windows(6)
+        .any(|name| &name[..5] == b"_part" && name[5].is_ascii_digit())
+}
+
+#[test]
+fn numbered_shards_require_a_number() {
+    for name in ["code_part1", "code_part2", "code_part12", "code_part3_ops"] {
+        assert!(numbered_shard(name), "{name}");
+    }
+    for name in ["emit_part", "partition", "code_partition", "code_parts"] {
+        assert!(!numbered_shard(name), "{name}");
+    }
+}
+
 #[test]
 fn enforce_impl_loc_and_module_hygiene() {
     let root = repo_root();
@@ -180,7 +196,7 @@ fn enforce_impl_loc_and_module_hygiene() {
         let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let rel = file.strip_prefix(&root).unwrap_or(&file);
         assert!(
-            !stem.contains("_part"),
+            !numbered_shard(stem),
             "{} uses banned numbered shard filename",
             rel.display()
         );
