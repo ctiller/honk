@@ -20,6 +20,12 @@ import .runtime_contracts;
 import .runtime_contracts_2;
 import .spec_exact;
 import .runtime_checks_helpers;
+import .runtime_refinements;
+import .runtime_arguments;
+import .evidence_scope;
+import .evidence_binding;
+import .runtime_evidence_regions;
+import .runtime_contract_evidence;
 import proof.proof_state;
 
 // Builtin `what` written plain, `::what`, `std::what`, or `::std::what` (§11.1).
@@ -36,7 +42,7 @@ fn is_runtime_check_call(s: i64) -> bool {
         Call c => {
             match core::Core::nodes()[c.callee].kind {
                 Ident id => {
-                    return names_builtin(id.name, "runtime_check");
+                    return runtime_check_callee(c.callee);
                 },
                 _ => {},
             }
@@ -180,14 +186,14 @@ fn twin_named(f: i64, name: i64) -> i64 {
 
 // A function forwarding to `f` after checking `f`'s `requires`, a failure
 // reported at `site`.
-fn rc_twin(f: i64, fields: core::List, site: core::Line) -> i64 {
+fn rc_twin(f: i64, fields: core::List, site: core::Line, by: i64) -> i64 {
     let sfx = twin_suffix(site);
     let made = twin_named(f, twin_name(core::Core::functions()[f].name, sfx));
     if made >= 0 {
         return made;
     }
     let sf = core::Core::functions()[f];
-    var stmts = core::empty();
+    var stmts = argument_checks(f, fields, site, by);
     for i in 0..core::len(sf.contracts) {
         var c = core::Core::contracts()[core::at(sf.contracts, i)];
         if c.kind == core::ContractKind.Requires && x_runnable(c.expr, sf.ns, fields) {
@@ -195,7 +201,7 @@ fn rc_twin(f: i64, fields: core::List, site: core::Line) -> i64 {
             stmts = core::push(stmts, contract_check(c, 0));
         }
     }
-    return forwarder(f, core::text(sfx), stmts, 0);
+    return argument_forwarder(f, core::text(sfx), stmts);
 } by {
     runtime_check();
 }
@@ -244,7 +250,8 @@ fn forwarder(f: i64, suffix: const u8[:], stmts: core::List, extra: i64) -> i64 
     tw.is_rec = false;
     tw.contracts = core::empty();
     tw.by_block = -1;
-    tw.body = contract_block(stmts, forward, line);
+    let ret = core::new_node(core::NodeKind.Return { vals: core::one(forward), from_: 0, ns: core::intern("#become") }, line);
+    tw.body = contract_block(core::push(stmts, ret), -1, line);
     tw.specs = core::empty();
     tw.params = params;
     let fid = core::Core::functions().len;
@@ -268,8 +275,32 @@ fn forwarder(f: i64, suffix: const u8[:], stmts: core::List, extra: i64) -> i64 
 // `e by { runtime_check(); }`: each call in `e` whose callee has a
 // `requires` goes through the callee's twin.
 fn rc_calls(nid: i64, ns: i64, cur_fn: i64, fields: core::List, rc: i64) {
-    if nid < 0 {
+    if nid < 0 || rc_region_calls(nid, ns, cur_fn, fields, rc) {
         return;
+    }
+    match core::Core::nodes()[nid].kind {
+        FnDecl _ => {
+            return;
+        },
+        FunVal _ => {
+            return;
+        },
+        ProofBy _ => {
+            return;
+        },
+        AssertStmt a => {
+            rc_calls(a.expr, ns, cur_fn, fields, rc);
+            return;
+        },
+        ContractStmt c => {
+            let expr = match core::Core::nodes()[c.v.expr].kind {
+                ProofBy p => p.expr,
+                _ => c.v.expr,
+            };
+            rc_calls(expr, ns, cur_fn, fields, rc);
+            return;
+        },
+        _ => {},
     }
     clone::children(nid) {
         c => rc_calls(c, ns, cur_fn, fields, rc)
@@ -293,7 +324,7 @@ fn rc_calls(nid: i64, ns: i64, cur_fn: i64, fields: core::List, rc: i64) {
             var any = false;
             for i in 0..core::len(targets) {
                 let t = core::at(targets, i);
-                if has_requires(t) {
+                if has_requires(t) || has_refined_parameters(t) {
                     any = true;
                 }
             }
@@ -303,7 +334,7 @@ fn rc_calls(nid: i64, ns: i64, cur_fn: i64, fields: core::List, rc: i64) {
             let site = core::Core::nodes()[nid].line;
             let sfx = twin_suffix(site);
             for i in 0..core::len(targets) {
-                let _t = rc_twin(core::at(targets, i), fields, site);
+                let _t = rc_twin(core::at(targets, i), fields, site, pr::by_block_of(nid));
             }
             match core::Core::nodes()[c.callee].kind {
                 Ident id => {
@@ -324,107 +355,6 @@ fn rc_calls(nid: i64, ns: i64, cur_fn: i64, fields: core::List, rc: i64) {
     runtime_check();
 }
 
-// The evidence a `by` block gives (proofs §4.1): pr::EV_SORRY, EV_FUZZ, or
-// EV_CHECKED when one of its statements calls `sorry`, `fuzz`, or
-// `runtime_check`, and otherwise EV_PROOF.
-fn by_evidence(by_nid: i64) -> i64 {
-    if by_nid < 0 {
-        return pr::EV_NONE;
-    }
-    match core::Core::nodes()[by_nid].kind {
-        Block b => {
-            let n = core::len(b.stmts);
-            for i in 0..(n + 1) {
-                let s = if i < n {
-                    core::at(b.stmts, i)
-                } else {
-                    b.tail
-                };
-                if s < 0 {
-                    continue;
-                }
-                if pr::is_sorry_node(s) {
-                    return pr::EV_SORRY;
-                }
-                match core::Core::nodes()[s].kind {
-                    Block _ => {
-                        let inner = by_evidence(s);
-                        if inner != pr::EV_PROOF {
-                            return inner;
-                        }
-                    },
-                    Call c => {
-                        match core::Core::nodes()[c.callee].kind {
-                            Ident id => {
-                                if names_builtin(id.name, "fuzz") {
-                                    return pr::EV_FUZZ;
-                                }
-                                if names_builtin(id.name, "runtime_check") {
-                                    return pr::EV_CHECKED;
-                                }
-                            },
-                            _ => {},
-                        }
-                    },
-                    _ => {},
-                }
-            }
-        },
-        _ => {},
-    }
-    return pr::EV_PROOF;
-} by {
-    runtime_check();
-}
-
-// Each call in `nid` takes the evidence `ev` of the `by` around it, unless
-// a nearer `by` gives its own (ev_walk visits that one later).
-fn mark_by_evidence(nid: i64, ev: i64) {
-    if nid < 0 {
-        return;
-    }
-    match core::Core::nodes()[nid].kind {
-        FnDecl _ => {
-            return;
-        },
-        Call _ => {
-            pr::pr_ensure_node(nid);
-            pr::Pr::node_info()[nid].by_ev = ev;
-        },
-        _ => {},
-    }
-    clone::children(nid) {
-        c => mark_by_evidence(c, ev)
-    };
-} by {
-    runtime_check();
-}
-
-// Marks the calls under each `e by { ... }` in `nid` with its evidence, for
-// the proof pass to judge their `requires` (proofs §4.1).
-fn ev_walk(nid: i64) {
-    if nid < 0 {
-        return;
-    }
-    match core::Core::nodes()[nid].kind {
-        FnDecl _ => {
-            return;
-        },
-        ProofBy p => {
-            let ev = by_evidence(p.by_block);
-            pr::pr_ensure_node(nid);
-            pr::Pr::node_info()[nid].by_ev = ev;
-            mark_by_evidence(p.expr, ev);
-        },
-        _ => {},
-    }
-    clone::children(nid) {
-        c => ev_walk(c)
-    };
-} by {
-    runtime_check();
-}
-
 fn rc_walk(nid: i64, ns: i64, cur_fn: i64, fields: core::List) {
     if nid < 0 {
         return;
@@ -434,7 +364,8 @@ fn rc_walk(nid: i64, ns: i64, cur_fn: i64, fields: core::List) {
             return;
         },
         // A loop contract's `by` proves the contract itself (runtime_invariants).
-        ContractStmt _ => {
+        ContractStmt c => {
+            rc_contract_payload(c.v.expr, ns, cur_fn, fields);
             return;
         },
         ProofBy p => {
@@ -707,6 +638,7 @@ fn find_blocks(nid: i64, gens: core::List) {
 }
 
 fn lower_runtime_checks(fields: core::List) {
+    lower_handler_evidence(fields);
     let n = core::Core::functions().len;
     for fid in 0..n {
         let sf = core::Core::functions()[fid];
@@ -715,20 +647,22 @@ fn lower_runtime_checks(fields: core::List) {
         }
         find_blocks(sf.body, sf.generics);
     }
+    lower_contract_evidence(fields, n);
     for fid in 0..n {
         let sf = core::Core::functions()[fid];
-        ev_walk(sf.body);
+        scope_evidence(sf.body, -1);
         let body0 = if fid < pr::Pr::fn_info().len {
             pr::Pr::fn_info()[fid].fn_body
         } else {
             -1
         };
         if body0 >= 0 && body0 != sf.body {
-            ev_walk(body0);
+            scope_evidence(body0, -1);
         }
         if sf.body < 0 || sf.is_spec || sf.is_proof || sf.is_property || sf.is_demand || sf.is_by_only {
             continue;
         }
+        lower_runtime_refinements(fid, sf.body, fields);
         rc_walk(sf.body, sf.ns, fid, fields);
         let orig = if fid < pr::Pr::fn_info().len {
             pr::Pr::fn_info()[fid].fn_body
@@ -736,6 +670,7 @@ fn lower_runtime_checks(fields: core::List) {
             -1
         };
         if orig >= 0 && orig != sf.body {
+            lower_runtime_refinements(fid, orig, fields);
             rc_walk(orig, sf.ns, fid, fields);
         }
         if !pr::Pr::st().witness {
