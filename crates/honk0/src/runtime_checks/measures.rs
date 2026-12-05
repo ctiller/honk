@@ -62,7 +62,7 @@ impl Graph {
 pub(super) fn lower(checks: &mut Checks, ast: &mut Ast, nfns: usize) {
     let mut measured: HashMap<FnId, NodeId> = HashMap::new();
     for f in 0..nfns {
-        let sf = &ast.functions[f];
+        let sf = ast.functions[f].clone();
         if sf.body.is_none()
             || sf.is_spec
             || sf.is_proof
@@ -79,6 +79,15 @@ pub(super) fn lower(checks: &mut Checks, ast: &mut Ast, nfns: usize) {
         else {
             continue;
         };
+        // Explicit evidence inside a ghost measure is checked even when the
+        // measure's own claim has no runtime evidence.
+        let value = match ast.nodes[c.expr].kind {
+            NodeKind::ProofBy { expr, .. } => expr,
+            _ => c.expr,
+        };
+        let ns = sf.ns.clone();
+        let forbid = super::forbidding(&sf.verified_props);
+        checks.walk(ast, value, &ns, forbid);
         let NodeKind::ProofBy { expr, by_block } = ast.nodes[c.expr].kind else {
             continue;
         };
@@ -90,11 +99,6 @@ pub(super) fn lower(checks: &mut Checks, ast: &mut Ast, nfns: usize) {
                 .errors
                 .push((at, format!("verified({p}) forbids runtime_check")));
         }
-        let ns = sf.ns.clone();
-        let forbid = super::forbidding(&sf.verified_props);
-        // Claim evidence does not cover this computation, but a local
-        // expression proof must run before any snapshot/twin copies it.
-        checks.walk(ast, expr, &ns, forbid);
         if checks.evaluable(ast, expr, &ns, at) {
             measured.insert(f, expr);
         }

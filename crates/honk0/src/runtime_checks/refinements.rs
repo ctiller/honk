@@ -172,6 +172,9 @@ fn checked_value(
         if checks.evaluable(ast, pred, ns, at) {
             let cond = predicate_value(ast, pred, &name);
             stmts.push(check(ast, cond, "refinement contract failed", line));
+        } else if checks.typed {
+            let (_, message) = checks.errors.pop().expect("eligibility diagnostic");
+            stmts.push(deferred_error(ast, at, message));
         }
     }
     let result = ident(ast, &name, line);
@@ -215,7 +218,17 @@ fn walk(
     children(ast, id, |child| kids.push(child));
     for child in kids {
         let local = local && !matches!(ast.nodes[id].kind, NodeKind::FunVal { .. });
+        let typed = checks.typed;
+        // Proof blocks are erased, so their explicit eligibility errors cannot
+        // wait for ordinary typechecking. The proved payload keeps its context.
+        let proof = match &ast.nodes[id].kind {
+            NodeKind::ProofBy { by_block, .. } => *by_block == child,
+            NodeKind::AssertStmt { .. } | NodeKind::ContractStmt(_) | NodeKind::CalcStmt(_) => true,
+            _ => false,
+        };
+        checks.typed &= !proof;
         walk(checks, ast, child, function, ns, local, evidence);
+        checks.typed = typed;
     }
     match ast.nodes[id].kind.clone() {
         NodeKind::AsCast { ty, .. } => {
@@ -288,6 +301,9 @@ fn walk(
                         if checks.evaluable(ast, pred, &function.ns, at) {
                             let cond = predicate_value(ast, pred, &name);
                             stmts.push(check(ast, cond, "refinement contract failed", line));
+                        } else if checks.typed {
+                            let (_, message) = checks.errors.pop().expect("eligibility diagnostic");
+                            stmts.push(deferred_error(ast, at, message));
                         }
                     }
                     let ret = ast.new_node(ast.nodes[id].kind.clone(), ast.nodes[id].line);
@@ -317,6 +333,7 @@ pub(super) fn lower(checks: &mut Checks<'_>, ast: &mut Ast) {
     let nfns = ast.functions.len();
     for fid in 0..nfns {
         let f = ast.functions[fid].clone();
+        checks.typed = false;
         for c in &f.contracts {
             let root = if c.kind == ContractKind::Decreases {
                 match ast.nodes[c.expr].kind {
@@ -337,6 +354,7 @@ pub(super) fn lower(checks: &mut Checks<'_>, ast: &mut Ast) {
         let Some(body) = f.body else { continue };
         let mut evidence = HashMap::new();
         scopes(ast, body, None, &mut evidence);
+        checks.typed = !(f.is_spec || f.is_proof || f.is_property || f.is_demand || f.is_by_only);
         walk(checks, ast, body, Some(&f), &f.ns, true, &mut evidence);
         if f.rets.len() == 1 {
             let site = value_site(ast, body);
@@ -359,6 +377,7 @@ pub(super) fn lower(checks: &mut Checks<'_>, ast: &mut Ast) {
             }
         }
     }
+    checks.typed = true;
     for handler in ast.handlers.clone() {
         for member in handler.members {
             lower_scope(checks, ast, member.body, None, &handler.ns);
@@ -371,6 +390,7 @@ pub(super) fn lower(checks: &mut Checks<'_>, ast: &mut Ast) {
         };
         lower_scope(checks, ast, root, None, &ns);
     }
+    checks.typed = false;
 }
 
 fn lower_scope(
