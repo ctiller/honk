@@ -241,7 +241,7 @@ fn block_uses(ast: &Ast, id: NodeId, shadowed: &[String], uses: &mut Vec<(Line, 
     let by_blocks: Vec<NodeId> = match &ast.nodes[id].kind {
         NodeKind::FnDecl(_) => return,
         NodeKind::Call { callee, .. } => {
-            if super::is_runtime_check_name(&ast.nodes[*callee].kind) {
+            if super::is_runtime_check_name(ast, *callee) {
                 uses.push((evidence_line(ast, id), "runtime_check"));
             }
             Vec::new()

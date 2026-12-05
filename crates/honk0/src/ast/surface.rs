@@ -30,6 +30,8 @@ pub struct Surface {
     pub default_thunks: HashMap<(FnId, usize), FnId>,
     /// Lexical function bindings of source identifiers, before handler copying.
     pub local_functions: HashMap<NodeId, Vec<FnId>>,
+    /// Lexical declarations hiding runtime_check, independent of call specialization.
+    pub runtime_check_shadows: HashSet<NodeId>,
     /// The source declaration of a syntactic function copy.
     pub function_sources: HashMap<FnId, FnId>,
     /// Namespace-level return targets before specialization removes their names.
@@ -179,6 +181,7 @@ pub struct Surface {
 
 impl Surface {
     pub fn drop_since(&mut self, nodes_len: usize) {
+        self.runtime_check_shadows.retain(|&n| n < nodes_len);
         self.local_functions.retain(|&n, _| n < nodes_len);
         self.return_targets.retain(|&n, _| n < nodes_len);
         self.fliterals.retain(|&n| n < nodes_len);
