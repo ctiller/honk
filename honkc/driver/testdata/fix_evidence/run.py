@@ -95,11 +95,11 @@ def case(a, src, mode, golden, tmp):
         return reject(a, src, golden, tmp)
     rc, out, err = run([a.honkc, "check", str(src)])
     rejected = rc != 0 and ("with no `by`" in err or "failed to prove" in err)
-    if mode == "localize" and rc != 0:
-        return f"{name} localize: original legacy program is rejected: {err.strip()}"
+    if mode in ("localize", "remove") and rc != 0:
+        return f"{name} {mode}: original program is rejected: {err.strip()}"
     if rejected != (mode == "insert"):
         return f"{name} {mode}: honkc {'accepts' if rc == 0 else 'rejects'} the case as it is: {err.strip()}"
-    before = behaviour(a.honkc, src) if mode == "localize" else None
+    before = behaviour(a.honkc, src) if mode in ("localize", "remove") else None
     work = tmp / f"{name}.{mode}.honk"
     shutil.copy(src, work)
     flags = ["--remove"] if mode == "remove" else []
@@ -121,7 +121,7 @@ def case(a, src, mode, golden, tmp):
     want = src.with_suffix(".out")
     got = behaviour(a.honkc, work)
     if before is not None and got != before:
-        return f"{name} localize: behavior changed from {before!r} to {got!r}"
+        return f"{name} {mode}: behavior changed from {before!r} to {got!r}"
     if a.update:
         want.write_text(got)
     elif got != want.read_text():
