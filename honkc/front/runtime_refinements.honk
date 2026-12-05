@@ -1,0 +1,338 @@
+// Value refinements discharged by local runtime evidence, before type erasure.
+namespace erase;
+import core.core;
+import core.list;
+import core.sym;
+import core.core_ast_nodes;
+import .clone;
+import .clone_kind;
+import .clone_walk;
+import .runtime_contracts;
+import .runtime_checks;
+import .evidence_scope;
+import proof.proof_state;
+import proof.proof_runtime_check;
+import proof.proof_vc;
+
+// Alias lookup is lexical. Cyclic aliases are rejected by the type checker.
+fn runtime_refinement(ty: i64, depth: i64, ns: i64) -> i64 {
+    if ty < 0 || depth > 40 {
+        return -1;
+    }
+    match (core::Core::types()[ty] by runtime_check()).kind {
+        Refined r => {
+            return r.pred;
+        },
+        Unresolved u => {
+            return runtime_alias_refinement(u.name, u.ns, ns, depth);
+        },
+        Generic g => {
+            // A bare generic is a type parameter, not a same-named alias.
+            if core::len(g.args) == 0 {
+                return -1;
+            }
+            return runtime_alias_refinement(g.name, g.ns, ns, depth);
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+fn refinement_subst(nid: i64, name: i64) {
+    if nid < 0 {
+        return;
+    }
+    match (core::Core::nodes()[nid] by runtime_check()).kind {
+        Ident id => {
+            if id.name == core::intern("it") && id.ns == 0 {
+                {
+                    core::Core::nodes()[nid].kind = core::NodeKind.Ident { name: name, ns: 0 };
+                } by runtime_check()
+            }
+            return;
+        },
+        FnDecl _ => {
+            return;
+        },
+        FunVal _ => {
+            return;
+        },
+        _ => {},
+    }
+    clone::children(nid) {
+        c => refinement_subst(c, name)
+    };
+}
+
+fn refinement_checked(owner: i64) -> bool {
+    return pr::evidence_of(pr::value_evidence_node(owner)) == pr::EV_CHECKED;
+}
+
+fn refinement_check(pred: i64, name: i64, line: core::Line, ns: i64, fields: core::List, by: i64) -> i64 {
+    if pr::names_quantifier(pred) {
+        let rc = pr::runtime_check_of_block(by);
+        let at = if rc >= 0 {
+            pr::evidence_at(rc)
+        } else {
+            line
+        };
+        core::report(core::diag_new(at.file_idx, at.line, at.col,
+            core::intern("runtime_check needs a decidable obligation: it checks no quantifier at run time")));
+        return -1;
+    }
+    if !rc_decidable(pred, ns, fields) {
+        core::report(core::diag_new(line.file_idx, line.line, line.col,
+            core::intern("runtime refinement needs a decidable executable predicate")));
+        return -1;
+    }
+    let cond = clone::clone_tree(pred);
+    refinement_subst(cond, name);
+    scope_evidence(cond, by);
+    let neg = core::new_node(core::NodeKind.Unary { op: core::TType.Not, expr: cond }, line);
+    let mark = core::Core::scratch().len;
+    for ch in "refinement contract failed" {
+        core::Core::scratch().push(ch) by runtime_check();
+    }
+    let msg = core::new_node(core::NodeKind.StrLit { val: core::close(mark), multiline: false }, line);
+    let call = core::new_node(core::NodeKind.Call {
+        callee: contract_ident(core::intern("\x1fcontract"), line), tyargs: core::empty(),
+        args: core::one(msg), trailing: -1,
+    }, line);
+    return core::new_node(core::NodeKind.IfExpr {
+        cond: neg, then_b: contract_block(core::one(call), -1, line), else_b: -1,
+    }, line);
+}
+
+// Wrap a value, evaluating it once before the predicate. The original node
+// remains the proof pass's conversion site, so the generated binding is untyped.
+fn refinement_value(nid: i64, ty: i64, ctx: ContractLowering&, fields: core::List) {
+    let pred = runtime_refinement(ty, 0, ctx.ns);
+    if !refinement_checked(nid) {
+        return;
+    }
+    if pred == -2 {
+        let line = (core::Core::nodes()[nid] by runtime_check()).line;
+        core::report(core::diag_new(line.file_idx, line.line, line.col,
+            core::intern("runtime generic refined aliases require a concrete refinement type")));
+        return;
+    }
+    if pred < 0 {
+        return;
+    }
+    let line = (core::Core::nodes()[nid] by runtime_check()).line;
+    let name = contract_fresh("refinement", ctx);
+    let owner = pr::value_evidence_node(nid);
+    let check = refinement_check(pred, name, line, ctx.ns, fields, pr::by_block_of(owner));
+    if check < 0 {
+        return;
+    }
+    let value = core::new_node((core::Core::nodes()[nid] by runtime_check()).kind, line);
+    // Copy lexical evidence to the saved expression; the generated check must
+    // not become the source of evidence for the value's own obligations.
+    pr::pr_ensure_node(value);
+    {
+        pr::Pr::node_info()[value] = pr::Pr::node_info()[nid];
+    } by runtime_check()
+    let stmts = core::push(core::one(contract_binding(name, value, -1, line)), check);
+    let tail = contract_ident(name, line);
+    pr::pr_ensure_node(tail);
+    {
+        pr::Pr::node_info()[tail] = pr::Pr::node_info()[owner];
+    } by runtime_check()
+    {
+        core::Core::nodes()[nid].kind = core::NodeKind.Block {
+            stmts: stmts, tail: tail, broken_at: -1,
+        };
+    } by runtime_check()
+}
+
+fn refinement_walk(nid: i64, ctx: ContractLowering&, fields: core::List, local: bool) {
+    if nid < 0 {
+        return;
+    }
+    match (core::Core::nodes()[nid] by runtime_check()).kind {
+        FnDecl _ => {
+            return;
+        },
+        FunVal f => {
+            refinement_walk(f.body, ctx, fields, false);
+            return;
+        },
+        Return r => {
+            for i in 0..core::len(r.vals) {
+                refinement_walk(core::at(r.vals, i), ctx, fields, local);
+            }
+            if r.from_ == 0 && !local {
+                return;
+            }
+            let saved = ctx.rets;
+            let saved_ns = ctx.ns;
+            if r.from_ != 0 && (r.from_ != ctx.name || (r.ns != 0 && r.ns != ctx.ns)) {
+                let target = refinement_return_target(r.from_, r.ns, ctx.ns, (core::Core::nodes()[nid] by runtime_check()).line);
+                if target < 0 {
+                    return;
+                }
+                ctx.rets = (core::Core::functions()[target] by runtime_check()).rets;
+                ctx.ns = (core::Core::functions()[target] by runtime_check()).ns;
+            }
+            if core::len(r.vals) != core::len(ctx.rets) {
+                for i in 0..core::len(ctx.rets) {
+                    if runtime_refinement(core::at(ctx.rets, i), 0, ctx.ns) != -1 {
+                        let line = (core::Core::nodes()[nid] by runtime_check()).line;
+                        core::report(core::diag_new(line.file_idx, line.line, line.col,
+                            core::intern("refined multiple-result forwarding requires explicit bindings")));
+                        ctx.rets = saved;
+                        ctx.ns = saved_ns;
+                        return;
+                    }
+                }
+            }
+            // A named return moves its local. Checking it through an inferred
+            // value binding would instead infer a reference and lose that move.
+            if core::len(r.vals) == 1 && core::len(ctx.rets) == 1 {
+                let value = core::at(r.vals, 0);
+                let pred = runtime_refinement(core::at(ctx.rets, 0), 0, ctx.ns);
+                match (core::Core::nodes()[value] by runtime_check()).kind {
+                    Ident id => {
+                        if id.ns == 0 && pred >= 0 && refinement_checked(value) {
+                            let line = (core::Core::nodes()[value] by runtime_check()).line;
+                            let owner = pr::value_evidence_node(value);
+                            let name = contract_fresh("refinement", ctx);
+                            let check = refinement_check(pred, name, line, ctx.ns, fields, pr::by_block_of(owner));
+                            if check >= 0 {
+                                let ret = core::new_node(core::NodeKind.Return { vals: r.vals, from_: r.from_, ns: r.ns }, line);
+                                { core::Core::nodes()[nid].kind = core::NodeKind.Block {
+                                    stmts: core::push(core::push(core::one(contract_binding(name, value, -1, line)), check), ret), tail: -1, broken_at: -1,
+                                }; } by runtime_check()
+                                ctx.rets = saved;
+                                ctx.ns = saved_ns;
+                                return;
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            for i in 0..core::len(r.vals) {
+                let value = core::at(r.vals, i);
+                if i < core::len(ctx.rets) {
+                    refinement_value(value, core::at(ctx.rets, i), ctx, fields);
+                }
+            }
+            ctx.rets = saved;
+            ctx.ns = saved_ns;
+            return;
+        },
+        AsCast c => {
+            refinement_walk(c.expr, ctx, fields, local);
+            // as! only waives conversion checks; its refinement still holds.
+            refinement_value(nid, c.ty, ctx, fields);
+            return;
+        },
+        VarDecl vd => {
+            if runtime_refinement(vd.ty, 0, ctx.ns) != -1 && (vd.by_ref || core::len(vd.names) != core::len(vd.inits)) {
+                let line = (core::Core::nodes()[nid] by runtime_check()).line;
+                core::report(core::diag_new(line.file_idx, line.line, line.col,
+                    core::intern("refined reference or multiple-result binding requires explicit value bindings")));
+                return;
+            }
+            for i in 0..core::len(vd.inits) {
+                let init = core::at(vd.inits, i);
+                refinement_walk(init, ctx, fields, local);
+                refinement_value(init, vd.ty, ctx, fields);
+            }
+            return;
+        },
+        _ => {},
+    }
+    clone::children(nid) {
+        c => refinement_walk(c, ctx, fields, local)
+    };
+}
+
+fn lower_runtime_refinements(fid: i64, body: i64, fields: core::List) {
+    let sf = core::Core::functions()[fid] by runtime_check();
+    var ctx = ContractLowering { fid: fid, name: sf.name, ns: sf.ns,
+        ensures: core::empty(), entry: core::empty(), rets: sf.rets, serial: 0, value_return: false };
+    refinement_walk(body, ctx, fields, true);
+    match (core::Core::nodes()[body] by runtime_check()).kind {
+        Block b => {
+            if b.tail >= 0 {
+                if core::len(sf.rets) == 1 {
+                    refinement_value(b.tail, core::at(sf.rets, 0), ctx, fields);
+                } else {
+                    for i in 0..core::len(sf.rets) {
+                        if runtime_refinement(core::at(sf.rets, i), 0, sf.ns) != -1 {
+                            let line = (core::Core::nodes()[b.tail] by runtime_check()).line;
+                            core::report(core::diag_new(line.file_idx, line.line, line.col,
+                                core::intern("refined multiple-result forwarding requires explicit bindings")));
+                            break;
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+// Named nonlocal returns use the destination's result type, including when
+// they originate in a block literal. Ambiguous refined targets are refused.
+fn refinement_return_target(name: i64, ns: i64, current_ns: i64, line: core::Line) -> i64 {
+    for pass in 0..2 {
+        let target_ns = if ns != 0 {
+            ns
+        } else if pass == 0 {
+            current_ns
+        } else {
+            0
+        };
+        var found = -1;
+        var count = 0;
+        var refined = false;
+        for i in 0..core::Core::functions().len {
+            let sf = core::Core::functions()[i] by runtime_check();
+            if sf.name != name || sf.ns != target_ns {
+                continue;
+            }
+            found = i;
+            count++;
+            for j in 0..core::len(sf.rets) {
+                refined = refined || runtime_refinement(core::at(sf.rets, j), 0, sf.ns) != -1;
+            }
+        }
+        if count == 1 {
+            return found;
+        }
+        if count > 1 {
+            if refined {
+                core::report(core::diag_new(line.file_idx, line.line, line.col,
+                    core::intern("ambiguous refined nonlocal return requires an unambiguous destination")));
+            }
+            return -1;
+        }
+    }
+    return -1;
+}
+
+fn runtime_alias_refinement(name: i64, ns: i64, current_ns: i64, depth: i64) -> i64 {
+    for pass in 0..2 {
+        let target = if ns != 0 {
+            ns
+        } else if pass == 0 {
+            current_ns
+        } else {
+            0
+        };
+        for a in core::Core::aliases() {
+            if a.name == name && a.ns == target {
+                let pred = runtime_refinement(a.ty, (depth + 1 by runtime_check()), a.ns);
+                if pred >= 0 && core::len(a.generics) > 0 {
+                    return -2;
+                }
+                return pred;
+            }
+        }
+    }
+    return -1;
+}

@@ -1,0 +1,353 @@
+// A checked Resume owns its inherited member postconditions, before erasure.
+namespace erase;
+import core.core;
+import core.list;
+import core.sym;
+import core.core_ast_nodes;
+import core.core_ast_diag;
+import .clone;
+import .clone_walk;
+import .runtime_contracts;
+import .runtime_checks;
+import .clone_evidence;
+import .spec_exact;
+import .evidence_scope;
+import le.le_rows;
+import le.le_handlers;
+
+// Remove a shadowed declaration name from a simultaneous substitution.
+fn resume_without(names: core::List, shadow: core::List) -> core::List {
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(names) {
+        let p = core::Core::pairs()[core::at(names, i)] by runtime_check();
+        var keep = true;
+        for k in 0..core::len(shadow) {
+            if p.a == core::at(shadow, k) {
+                keep = false;
+            }
+        }
+        if keep {
+            core::Core::scratch().push(core::at(names, i)) by runtime_check();
+        }
+    }
+    return core::close(mark);
+}
+
+fn resume_param_names(params: core::List, name: i64) -> core::List {
+    let mark = core::Core::scratch().len;
+    core::Core::scratch().push(name) by runtime_check();
+    for i in 0..core::len(params) {
+        core::Core::scratch().push((core::Core::params()[core::at(params, i)] by runtime_check()).name) by runtime_check();
+    }
+    return core::close(mark);
+}
+
+// Ident.ns is ambient context; explicit qualification is part of the name.
+fn resume_substitute(nid: i64, names: core::List) {
+    if nid < 0 {
+        return;
+    }
+    match (core::Core::nodes()[nid] by runtime_check()).kind {
+        Ident id => {
+            for i in 0..core::len(names) {
+                let p = core::Core::pairs()[core::at(names, i)] by runtime_check();
+                if id.name == p.a {
+                    {
+                        core::Core::nodes()[nid].kind = core::NodeKind.Ident { name: p.b, ns: 0 };
+                    } by runtime_check()
+                    return;
+                }
+            }
+            return;
+        },
+        FnDecl f => {
+            let sf = core::Core::functions()[f.v] by runtime_check();
+            let shadow = resume_param_names(sf.params, sf.name);
+            resume_substitute(sf.body, resume_without(names, shadow));
+            return;
+        },
+        FunVal f => {
+            let shadow = resume_param_names(f.params, 0);
+            resume_substitute(f.body, resume_without(names, shadow));
+            return;
+        },
+        Block b => {
+            var active = names;
+            for i in 0..core::len(b.stmts) {
+                let s = core::at(b.stmts, i);
+                resume_substitute(s, active);
+                match (core::Core::nodes()[s] by runtime_check()).kind {
+                    VarDecl v => {
+                        active = resume_without(active, v.names);
+                    },
+                    _ => {},
+                }
+            }
+            resume_substitute(b.tail, active);
+            return;
+        },
+        ForLoop f => {
+            resume_substitute(f.iter, names);
+            let shadow = core::push(core::one(f.var_), f.idx_var);
+            resume_substitute(f.body, resume_without(names, shadow));
+            return;
+        },
+        MatchExpr m => {
+            resume_substitute(m.scrutinee, names);
+            for i in 0..core::len(m.arms) {
+                let arm = core::Core::arms()[core::at(m.arms, i)] by runtime_check();
+                let binder = if arm.pat >= 0 {
+                    (core::Core::patterns()[arm.pat] by runtime_check()).binder
+                } else {
+                    0
+                };
+                resume_substitute(arm.body, resume_without(names, core::one(binder)));
+            }
+            return;
+        },
+        _ => {},
+    }
+    clone::children(nid) {
+        c => resume_substitute(c, names)
+    };
+}
+
+struct ResumeLowering { effect: i64, args: core::List, member: i64, params: core::List, fields: core::List }
+
+fn resume_pair(from: i64, to: i64) -> i64 {
+    core::Core::pairs().push(core::Pair { a: from, b: to }) by runtime_check();
+    return core::Core::pairs().len - 1;
+}
+
+fn resume_rewrite(nid: i64, by: i64, ctx: ResumeLowering) -> bool {
+    if nid < 0 {
+        return false;
+    }
+    match (core::Core::nodes()[nid] by runtime_check()).kind {
+        FnDecl _ => {
+            return false;
+        },
+        FunVal _ => {
+            return false;
+        },
+        ProofBy p => {
+            return resume_rewrite(p.expr, p.by_block, ctx);
+        },
+        WithExpr w => {
+            var changed = resume_rewrite(w.body, by, ctx);
+            for i in 0..core::len(w.handler_args) {
+                if resume_rewrite(core::at(w.handler_args, i), by, ctx) {
+                    changed = true;
+                }
+            }
+            return changed;
+        },
+        Return r => {
+            if r.from_ != core::intern("#resume") || runtime_check_in(by) < 0 {
+                return false;
+            }
+            let d = core::Core::members()[ctx.member] by runtime_check();
+            var has = false;
+            for i in 0..core::len(d.contracts) {
+                if (core::Core::contracts()[core::at(d.contracts, i)] by runtime_check()).kind == core::ContractKind.Ensures {
+                    has = true;
+                }
+            }
+            if !has {
+                return false;
+            }
+            let line = (core::Core::nodes()[nid] by runtime_check()).line;
+            let tm = core::Core::scratch().len;
+            for i in 0..core::len(d.rets) {
+                let declared = core::at(d.rets, i);
+                let t = if le::mentions(declared, d.generics) {
+                    -1
+                } else {
+                    le::subst(ctx.effect, ctx.args, declared)
+                };
+                if t < 0 {
+                    core::report(core::diag_new(line.file_idx, line.line, line.col, core::intern("runtime_check cannot instantiate this resume result type")));
+                    let _ = core::close(tm);
+                    return false;
+                }
+                core::Core::scratch().push(t) by runtime_check();
+            }
+            let rets = core::close(tm);
+            if core::len(r.vals) != core::len(rets) && !(core::len(r.vals) == 1 && core::len(rets) > 1) {
+                core::report(core::diag_new(line.file_idx, line.line, line.col, core::intern("runtime_check needs the declared resume result shape")));
+                return false;
+            }
+            let nm = core::Core::scratch().len;
+            var p = 0;
+            for i in 0..core::len(d.params) {
+                let dp = core::Core::params()[core::at(d.params, i)] by runtime_check();
+                if dp.is_tracked {
+                    continue;
+                }
+                while p < core::len(ctx.params) && (core::Core::params()[core::at(ctx.params, p)] by runtime_check()).is_tracked {
+                    p += 1;
+                }
+                if p < core::len(ctx.params) {
+                    let hp = core::Core::params()[core::at(ctx.params, p)] by runtime_check();
+                    core::Core::scratch().push(resume_pair(dp.name, hp.name)) by runtime_check();
+                    p += 1;
+                }
+            }
+            let param_names = core::close(nm);
+            let rm = core::Core::scratch().len;
+            for i in 0..core::len(rets) {
+                core::Core::scratch().push(core::intern(f"#resume_{nid}_{i}")) by runtime_check();
+            }
+            let results = core::close(rm);
+            let sm = core::Core::scratch().len;
+            if core::len(r.vals) == 1 && core::len(rets) > 1 {
+                let decl = contract_binding(core::at(results, 0), core::at(r.vals, 0), -1, line);
+                match (core::Core::nodes()[decl] by runtime_check()).kind {
+                    VarDecl v => {
+                        {
+                            core::Core::nodes()[decl].kind = core::NodeKind.VarDecl { is_var: v.is_var, is_const: v.is_const, is_global: v.is_global, is_pub: v.is_pub, by_ref: v.by_ref, results: v.results, names: results, ns: v.ns, ty: v.ty, inits: v.inits, doc: v.doc };
+                        } by runtime_check()
+                    },
+                    _ => {},
+                }
+                core::Core::scratch().push(decl) by runtime_check();
+            } else {
+                for i in 0..core::len(r.vals) {
+                    core::Core::scratch().push(contract_binding(core::at(results, i), core::at(r.vals, i), core::at(rets, i), line)) by runtime_check();
+                }
+            }
+            let stmts = core::close(sm);
+            let mm = core::Core::scratch().len;
+            for i in 0..core::len(param_names) {
+                core::Core::scratch().push(core::at(param_names, i)) by runtime_check();
+            }
+            if core::len(results) > 0 {
+                core::Core::scratch().push(resume_pair(core::intern("result"), core::at(results, 0))) by runtime_check();
+            }
+            let names = core::close(mm);
+            let cm = core::Core::scratch().len;
+            for i in 0..core::len(stmts) {
+                core::Core::scratch().push(core::at(stmts, i)) by runtime_check();
+            }
+            for i in 0..core::len(d.contracts) {
+                let c = core::Core::contracts()[core::at(d.contracts, i)] by runtime_check();
+                if c.kind == core::ContractKind.Ensures {
+                    let expr = clone::clone_tree(c.expr);
+                    clone::retain_evidence(c.expr, expr);
+                    resume_substitute(expr, names);
+                    if !x_runnable(expr, 0, ctx.fields) {
+                        core::report(core::diag_new(line.file_idx, line.line, line.col, core::intern("runtime_check needs a decidable resume postcondition")));
+                        let _ = core::close(cm);
+                        return false;
+                    }
+                    core::Core::scratch().push(core::new_node(core::NodeKind.AssertStmt { expr: expr, by_block: by }, line)) by runtime_check();
+                }
+            }
+            let checks = core::close(cm);
+            let vm = core::Core::scratch().len;
+            for i in 0..core::len(results) {
+                core::Core::scratch().push(contract_ident(core::at(results, i), line)) by runtime_check();
+            }
+            let values = core::close(vm);
+            let resumed = core::new_node(core::NodeKind.Return { vals: values, from_: r.from_, ns: r.ns }, line);
+            let allm = core::Core::scratch().len;
+            for i in 0..core::len(checks) {
+                core::Core::scratch().push(core::at(checks, i)) by runtime_check();
+            }
+            core::Core::scratch().push(resumed) by runtime_check();
+            let all = core::close(allm);
+            {
+                core::Core::nodes()[nid].kind = core::NodeKind.Block { stmts: all, tail: -1, broken_at: -1 };
+            } by runtime_check()
+            return true;
+        },
+        _ => {},
+    }
+    var changed = false;
+    clone::children(nid) {
+        c => if resume_rewrite(c, by, ctx) {
+            changed = true;
+        }
+    };
+    return changed;
+}
+
+fn resume_member(effect: i64, args: core::List, hid: i64, fields: core::List) {
+    let h = core::Core::hmembers()[hid] by runtime_check();
+    let members = (core::Core::effects()[effect] by runtime_check()).members;
+    for i in 0..core::len(members) {
+        let mid = core::at(members, i);
+        if (core::Core::members()[mid] by runtime_check()).name != h.name {
+            continue;
+        }
+        let ctx = ResumeLowering { effect: effect, args: args, member: mid, params: h.params, fields: fields };
+        if resume_rewrite(h.body, -1, ctx) {
+            scope_evidence(h.body, -1);
+            // Original identifiers keep their own ambient namespace.
+            rc_walk(h.body, 0, -1, fields);
+        }
+        return;
+    }
+}
+
+fn resume_effect(name: i64, ns: i64) -> i64 {
+    let q = le::effect_qname(name, ns);
+    for e in 0..core::Core::effects().len {
+        if (core::Core::effects()[e] by runtime_check()).qname == q {
+            return e;
+        }
+    }
+    return -1;
+}
+
+fn lower_runtime_resumes(fields: core::List) {
+    // The declaration is also replayed by the proof pass. Lower its explicit
+    // predicate-local checks before copying it into a handler's checked claim.
+    for e in 0..core::Core::effects().len {
+        let effect = core::Core::effects()[e] by runtime_check();
+        for i in 0..core::len(effect.members) {
+            let member = core::Core::members()[core::at(effect.members, i)] by runtime_check();
+            for j in 0..core::len(member.contracts) {
+                let c = core::Core::contracts()[core::at(member.contracts, j)] by runtime_check();
+                if c.kind != core::ContractKind.Ensures {
+                    continue;
+                }
+                var payload = c.expr;
+                match (core::Core::nodes()[payload] by runtime_check()).kind {
+                    ProofBy p => {
+                        payload = p.expr;
+                    },
+                    _ => {},
+                }
+                scope_evidence(payload, -1);
+                rc_walk(payload, effect.ns, -1, fields);
+            }
+        }
+    }
+    for h in 0..core::Core::handlers().len {
+        let hd = core::Core::handlers()[h] by runtime_check();
+        let e = resume_effect(hd.effect_name, hd.ns);
+        if e >= 0 {
+            for i in 0..core::len(hd.members) {
+                resume_member(e, hd.effect_args, core::at(hd.members, i), fields);
+            }
+        }
+    }
+    let count = core::Core::nodes().len;
+    for n in 0..count {
+        match (core::Core::nodes()[n] by runtime_check()).kind {
+            WithExpr w => {
+                if !w.is_inline {
+                    continue;
+                }
+                let e = resume_effect(w.handler_name, 0);
+                if e >= 0 {
+                    for i in 0..core::len(w.inline_members) {
+                        resume_member(e, w.inline_tyargs, core::at(w.inline_members, i), fields);
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
