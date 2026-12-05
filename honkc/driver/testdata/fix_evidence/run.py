@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
 """Golden tests of `honkc fix-evidence` (honkc/driver/fix_evidence_cmd.honk).
 
+Insertion uses `by runtime_check()`; removal accepts that spelling and
+blocks. Removal preserves evidence needed by declared or inherited ensures,
+including functions that this root does not instantiate.
+
+A .localize case already passes under legacy function evidence; migration
+must preserve its observed behavior while matching the local-evidence golden.
+
 For each case <name>.honk with <name>.insert: honkc rejects the case (red:
 it has an unproven obligation with no `by`), fix-evidence rewrites a copy
 to <name>.insert, a second run changes nothing (idempotent), honkfmt
@@ -88,8 +95,11 @@ def case(a, src, mode, golden, tmp):
         return reject(a, src, golden, tmp)
     rc, out, err = run([a.honkc, "check", str(src)])
     rejected = rc != 0 and ("with no `by`" in err or "failed to prove" in err)
+    if mode == "localize" and rc != 0:
+        return f"{name} localize: original legacy program is rejected: {err.strip()}"
     if rejected != (mode == "insert"):
         return f"{name} {mode}: honkc {'accepts' if rc == 0 else 'rejects'} the case as it is: {err.strip()}"
+    before = behaviour(a.honkc, src) if mode == "localize" else None
     work = tmp / f"{name}.{mode}.honk"
     shutil.copy(src, work)
     flags = ["--remove"] if mode == "remove" else []
@@ -110,6 +120,8 @@ def case(a, src, mode, golden, tmp):
             return f"{name} {mode}: not honkfmt-clean"
     want = src.with_suffix(".out")
     got = behaviour(a.honkc, work)
+    if before is not None and got != before:
+        return f"{name} localize: behavior changed from {before!r} to {got!r}"
     if a.update:
         want.write_text(got)
     elif got != want.read_text():
@@ -128,7 +140,7 @@ def main():
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         for src in sorted(HERE.glob("*.honk")):
-            for mode in ("insert", "remove", "reject", "xcheck"):
+            for mode in ("insert", "localize", "remove", "reject", "xcheck"):
                 golden = src.with_suffix("." + mode)
                 if not golden.exists():
                     continue

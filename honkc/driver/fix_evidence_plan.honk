@@ -1,5 +1,5 @@
 // `honkc fix-evidence`'s plan: from the sites fix_evidence.honk gathered,
-// one line per obligation site and per `by { runtime_check(); }` site,
+// one line per obligation site and per runtime_check evidence site,
 //
 //     <path>:<line>:<col>: <kind> <action> <a> <b> <c> <d> <len>[ <reason>]
 //
@@ -8,9 +8,9 @@
 // <action> one of insert, skip (with a reason), remove, keep (with a
 // reason); <len> is the file's length in bytes, and a to d byte offsets:
 // for insert, the span [a, b) the evidence goes after (b) and c the form
-// (0: `<e> by { ... }`, 1: `(<e> by { ... })`, 2: ` by { ... }` at b
-// only, before a statement's `;` or after a body, 3: `{ <stmt> } by {
-// ... }`, a block proof around a statement); for remove and keep,
+// (0: `<e> by runtime_check()`, 1: `(<e> by runtime_check())`, 2: evidence at b
+// only, before a statement's `;` or after a body, 3: `{ <stmt> } by
+// runtime_check()`, 4: `(<e>) by runtime_check()`); for remove and keep,
 // the bytes [a, b) to delete and c, d the parentheses around the
 // expression to delete with them (-1: none).
 namespace fixev;
@@ -68,6 +68,14 @@ fn code_name(w: i64, arg0: i64) -> const u8[:] {
 
 // The candidate an unproven contract reported at l belongs to, -1.
 fn fail_cand(f: CFail) -> i64 {
+    if f.kind == CF_ENSURES && f.fn_id >= 0 {
+        for i in 0..F::cands().len {
+            let c = F::cands()[i];
+            if c.kind == CK_ENSURES && c.node == f.fn_id {
+                return i;
+            }
+        }
+    }
     let l = core::Line { line: f.line, file_idx: f.file, col: f.col };
     let first = F::at().get(key_of(l));
     var c = if first {
@@ -120,7 +128,19 @@ fn line_out(out: u8[>..]&, file: i64, pos: i64, kind: const u8[:], action: const
     let fi = info_of(file);
     let ln, col = line_col(fi, pos);
     let len = core::text(core::source_text(file)).len;
-    format(out, f"{path_of(file)}:{ln}:{col}: {kind} {action} {a} {b} {c} {d} {len}");
+    // Insert d identifies the lexical body by its source start, which stays
+    // stable when plans for the same file come from different program roots.
+    var detail = d;
+    if action == "insert" {
+        let scope_id = scope_at(file, pos);
+        for r in F::fns() {
+            if r.file == file && r.scope_id == scope_id {
+                detail = r.rs;
+                break;
+            }
+        }
+    }
+    format(out, f"{path_of(file)}:{ln}:{col}: {kind} {action} {a} {b} {c} {detail} {len}");
     if why.len > 0 {
         format(out, f" {why}");
     }
@@ -139,8 +159,8 @@ fn wrappable(c: Cand) -> bool {
 }
 
 // The insert for statement st's evidence (ST_*): `{ <stmt> } by { ... }`
-// around an assignment or expression statement, `(<e> by { ... })` around
-// a declaration's initializer or a return's value; false if it takes none.
+// around an assignment, expression statement or return, `(<e> by { ... })`
+// around a declaration's initializer; false if it takes none.
 fn stmt_line(out: u8[>..]&, file: i64, pos: i64, kind: const u8[:], st: i64) -> bool {
     if st < 0 {
         return false;
@@ -150,7 +170,7 @@ fn stmt_line(out: u8[>..]&, file: i64, pos: i64, kind: const u8[:], st: i64) -> 
     if fi < 0 {
         return false;
     }
-    if x.kind == ST_WRAP {
+    if x.kind == ST_WRAP || x.kind == ST_RET {
         let s, e = span(fi, x.s, x.e);
         if s < 0 {
             return false;
@@ -158,7 +178,7 @@ fn stmt_line(out: u8[>..]&, file: i64, pos: i64, kind: const u8[:], st: i64) -> 
         line_out(out, file, pos, kind, "insert", s, semi_after(fi, e), 3, 0, "");
         return true;
     }
-    if (x.kind == ST_DECL || x.kind == ST_RET) && x.xs >= 0 {
+    if x.kind == ST_DECL && x.xs >= 0 {
         let s, e = span(fi, x.xs, x.xe);
         if s < 0 {
             return false;
@@ -169,7 +189,9 @@ fn stmt_line(out: u8[>..]&, file: i64, pos: i64, kind: const u8[:], st: i64) -> 
             line_out(out, file, pos, kind, "insert", s, e, 3, 0, "");
             return true;
         }
-        line_out(out, file, pos, kind, "insert", s, e, if needs_parens(fi, s, e) {
+        line_out(out, file, pos, kind, "insert", s, e, if F::toks()[tok_index(fi, s)].kind == tok::Kind.Match || F::toks()[tok_index(fi, s)].kind == tok::Kind.If {
+            4
+        } else if needs_parens(fi, s, e) {
             1
         } else {
             0
@@ -183,31 +205,6 @@ fn stmt_line(out: u8[>..]&, file: i64, pos: i64, kind: const u8[:], st: i64) -> 
 
 // The plan's lines for the unproven obligations with no `by`.
 fn plan_insert(out: u8[>..]&) {
-    // A function whose body has a built-in check that no `by` covers takes
-    // one trailing `by { runtime_check(); }` (proofs §4.1: evidence of each
-    // unproved body obligation) when it can: not when it has an `ensures`
-    // (which the `by` would check at run time too), a `by` already, or is
-    // a handler or capability member (whose grammar has no `by`). Its other
-    // sites take the innermost form that holds them.
-    var fn_by: bool[>..] = [];
-    for f in 0..F::sc().nids {
-        fn_by.push(false);
-    }
-    for i in 0..F::cands().len {
-        let c = F::cands()[i];
-        if c.s >= 0 && c.fn_id >= 0 && verdict(c) == V_NONE && !fn_by[c.fn_id] && fn_level(c.fn_id) {
-            fn_by[c.fn_id] = true;
-            fn_line(out, c.fn_id);
-        }
-    }
-    for u in F::unmapped_at() {
-        let off = off_of(core::Line { line: u.line, file_idx: u.file, col: u.col });
-        let f = fn_at(u.file, off);
-        if off >= 0 && f >= 0 && verdict_at(u.file, off) == V_NONE && !fn_by[f] && fn_level(f) {
-            fn_by[f] = true;
-            fn_line(out, f);
-        }
-    }
     for i in 0..F::cands().len {
         let c = F::cands()[i];
         if !c.open {
@@ -219,8 +216,8 @@ fn plan_insert(out: u8[>..]&) {
             continue;
         }
         if c.why < 100 {
-            let v = verdict(c);
-            if v == V_OK || (v == V_NONE && c.fn_id >= 0 && fn_by[c.fn_id]) {
+            let v = local_verdict(c);
+            if v == V_OK {
                 line_out(out, c.file, c.s, kind, "skip", c.s, c.e, 0, 0, "covered");
             } else if v == V_BY {
                 line_out(out, c.file, c.s, kind, "skip", c.s, c.e, 0, 0, "by");
@@ -229,7 +226,9 @@ fn plan_insert(out: u8[>..]&) {
                 if s < 0 {
                     line_out(out, c.file, c.s, kind, "skip", c.s, c.e, 0, 0, "unparsed");
                 } else {
-                    line_out(out, c.file, c.s, kind, "insert", s, e, if needs_parens(fi, s, e) {
+                    line_out(out, c.file, c.s, kind, "insert", s, e, if F::toks()[tok_index(fi, s)].kind == tok::Kind.Match || F::toks()[tok_index(fi, s)].kind == tok::Kind.If {
+                        4
+                    } else if needs_parens(fi, s, e) {
                         1
                     } else {
                         0
@@ -242,7 +241,7 @@ fn plan_insert(out: u8[>..]&) {
         }
         // A contract the proofs left unproven: honkc's prover takes a call's
         // `requires` evidence only from a `by` on the call.
-        let o = owner(c);
+        let o = local_owner(c);
         if o >= 0 && (F::bys()[o].kind != BY_FN || c.kind == CK_ENSURES) {
             line_out(out, c.file, c.s, kind, "skip", c.s, c.e, 0, 0, "covered");
             continue;
@@ -280,7 +279,9 @@ fn plan_insert(out: u8[>..]&) {
         } else if c.kind == CK_FNDEC {
             line_out(out, c.file, c.s, kind, "insert", e, e, 2, 0, "");
         } else {
-            line_out(out, c.file, c.s, kind, "insert", s, e, if needs_parens(fi, s, e) {
+            line_out(out, c.file, c.s, kind, "insert", s, e, if F::toks()[tok_index(fi, s)].kind == tok::Kind.Match || F::toks()[tok_index(fi, s)].kind == tok::Kind.If {
+                4
+            } else if needs_parens(fi, s, e) {
                 1
             } else {
                 0
@@ -292,11 +293,11 @@ fn plan_insert(out: u8[>..]&) {
         let off = off_of(core::Line { line: u.line, file_idx: u.file, col: u.col });
         let f = fn_at(u.file, off);
         let k = code_name(u.kind, u.arg0);
-        let v = verdict_at(u.file, off);
+        let v = local_verdict_at(u.file, off);
         let p = path_of(u.file);
         if off < 0 || f < 0 {
             format(out, f"{p}:{u.line}:{u.col}: {k} skip 0 0 0 0 0 unmapped\n");
-        } else if v == V_OK || (v == V_NONE && fn_by[f]) {
+        } else if v == V_OK {
             line_out(out, u.file, off, k, "skip", off, off, 0, 0, "covered");
         } else if v == V_BY {
             line_out(out, u.file, off, k, "skip", off, off, 0, 0, "by");
@@ -304,39 +305,6 @@ fn plan_insert(out: u8[>..]&) {
             line_out(out, u.file, off, k, "skip", off, off, 0, 0, "statement");
         }
     }
-} by {
-    runtime_check();
-}
-
-// The trailing `by` insert for function f.
-fn fn_line(out: u8[>..]&, f: i64) {
-    let sf = core::Core::functions()[f];
-    let fi = info_of(sf.line.file_idx);
-    let at = close_end_at(fi, off_of(sf.end));
-    line_out(out, sf.line.file_idx, off_of(sf.line), "fn", "insert", at, at, 2, 0, "");
-} by {
-    runtime_check();
-}
-
-// Whether function f can take a trailing `by { runtime_check(); }` for
-// its body's obligations: it has a body ending in `}` and no `by`, no
-// `ensures`, and is not a handler, capability or `extern` member.
-fn fn_level(f: i64) -> bool {
-    if f < 0 || f >= F::sc().nfn {
-        return false;
-    }
-    let sf = core::Core::functions()[f];
-    if sf.body < 0 || sf.by_block >= 0 || sf.is_by_only || sf.is_spec || sf.is_proof || sf.is_extern || has_fn_by(f) {
-        return false;
-    }
-    if f < F::has_ensures().len && F::has_ensures()[f] {
-        return false;
-    }
-    let fi = info_of(sf.line.file_idx);
-    if fi < 0 || close_end_at(fi, off_of(sf.end)) < 0 {
-        return false;
-    }
-    return !member_at(fi, off_of(sf.line));
 } by {
     runtime_check();
 }
@@ -370,11 +338,13 @@ fn unwrap_block(n: i64) -> bool {
     runtime_check();
 }
 
-fn keep_around(file: i64, line: i64, col: i64) {
+fn keep_around(file: i64, line: i64, col: i64, ensures: bool) {
     let off = off_of(core::Line { line: line, file_idx: file, col: col });
+    let scope_id = scope_at(file, off);
     for i in 0..F::bys().len {
         let b = F::bys()[i];
-        if b.file == file && (off < 0 || (b.rs <= off && off <= b.re)) {
+        if (!ensures || ((scope_id < 0 || b.scope_id == scope_id) && b.kind == BY_FN))
+            && b.file == file && (off < 0 || (b.rs <= off && off <= b.re)) {
             F::bys()[i].open = true;
         }
     }
@@ -388,20 +358,25 @@ fn plan_remove(out: u8[>..]&) {
     for i in 0..F::cands().len {
         let c = F::cands()[i];
         if c.open {
-            let o = owner(c);
+            // Removing a function proof before local insertion must retain
+            // any body obligation it still covers under current semantics.
+            var o = local_owner(c);
+            if o < 0 {
+                o = owner(c);
+            }
             if o >= 0 {
                 F::bys()[o].open = true;
             }
         }
     }
-    // An open check or unproven contract at no site keeps every `by`
-    // around its position.
+    // Unmapped body obligations conservatively retain surrounding evidence,
+    // including a legacy function proof; ensures retain function evidence.
     for u in F::unmapped_at() {
-        keep_around(u.file, u.line, u.col);
+        keep_around(u.file, u.line, u.col, false);
     }
     for f in F::fails() {
         if fail_cand(f) < 0 {
-            keep_around(f.file, f.line, f.col);
+            keep_around(f.file, f.line, f.col, f.kind == CF_ENSURES);
         }
     }
     for i in 0..F::bys().len {
@@ -453,12 +428,15 @@ fn plan_remove(out: u8[>..]&) {
 // a summary line for the open checks no candidate holds.
 fn make_plan(out: u8[>..]&) {
     if F::sc().show_unmapped {
+        for st in F::stmts() {
+            Stdio::write_err(f"stmt node={st.node} kind={st.kind} file={st.file} s={st.s} e={st.e} fn={st.fn_id} xs={st.xs} xe={st.xe}\n");
+        }
         for b in F::bys() {
             Stdio::write_err(f"by kind={b.kind} file={b.file} rs={b.rs} re={b.re} fn={b.fn_id} rc={b.rc} next={b.next_in_fn}\n");
         }
         for c in F::cands() {
             if c.open {
-                Stdio::write_err(f"open cand kind={c.kind} s={c.s} e={c.e} fn={c.fn_id} owner={owner(c)} heads={F::by_head().len}\n");
+                Stdio::write_err(f"open cand kind={c.kind} s={c.s} e={c.e} fn={c.fn_id} owner={local_owner(c)} heads={F::by_head().len} stmt={c.stmt}\n");
             }
         }
     }
