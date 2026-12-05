@@ -16,7 +16,6 @@ mod evidence;
 mod loops;
 mod measures;
 mod refinements;
-mod resumes;
 mod scope;
 
 const CALC_STEP: &str = "runtime_check cannot discharge a calc step: a step is proof, not code";
@@ -560,7 +559,6 @@ pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
         errors: Vec::new(),
     };
     scope::inherit(ast);
-    resumes::lower(&mut checks, ast);
     refinements::lower(&mut checks, ast);
     evidence::record_block_evidence(ast);
     let nfns = ast.functions.len();
