@@ -18,6 +18,13 @@ mod measures;
 mod refinements;
 mod scope;
 
+/// A harmless placeholder whose diagnostic follows cloning and typed reachability.
+fn deferred_error(ast: &mut Ast, at: NodeId, message: String) -> NodeId {
+    let node = ast.new_node(NodeKind::BoolLit(false), evidence::evidence_line(ast, at));
+    ast.surface.runtime_eligibility.insert(node, message);
+    node
+}
+
 const CALC_STEP: &str = "runtime_check cannot discharge a calc step: a step is proof, not code";
 
 /// The `runtime_check()` call among a `by` block's statements, if any.
@@ -78,6 +85,7 @@ pub(crate) struct Checks<'a> {
     /// call (language §9.3).
     twins: HashMap<(FnId, usize, usize), FnId>,
     errors: Vec<(NodeId, String)>,
+    typed: bool,
 }
 
 impl Checks<'_> {
@@ -398,13 +406,27 @@ impl Checks<'_> {
                     NodeKind::ProofBy { expr, .. } => expr,
                     _ => c.expr,
                 };
+                let typed = self.typed;
+                self.typed = false;
+                if let NodeKind::ProofBy { by_block, .. } = ast.nodes[c.expr].kind {
+                    self.walk(ast, by_block, ns, forbid);
+                }
                 self.walk(ast, expr, ns, forbid);
+                self.typed = typed;
                 return;
             }
             // A calc step is proof, not code (proofs §4.1).
             NodeKind::CalcStmt(steps) => {
                 for s in &steps {
                     if let Some(at) = runtime_check_in(ast, s.by_block) {
+                        if self.typed {
+                            let error = deferred_error(ast, at, CALC_STEP.to_owned());
+                            ast.nodes[id] = ast.nodes[error].clone();
+                            ast.surface
+                                .runtime_eligibility
+                                .insert(id, CALC_STEP.to_owned());
+                            return;
+                        }
                         self.errors.push((at, CALC_STEP.to_owned()));
                     }
                 }
@@ -426,7 +448,17 @@ impl Checks<'_> {
         let mut kids = Vec::new();
         children(ast, id, |c| kids.push(c));
         for c in kids {
+            let typed = self.typed;
+            let proof = match &ast.nodes[id].kind {
+                NodeKind::ProofBy { by_block, .. } => *by_block == c,
+                NodeKind::AssertStmt { .. } | NodeKind::ContractStmt(_) | NodeKind::CalcStmt(_) => {
+                    true
+                }
+                _ => false,
+            };
+            self.typed &= !proof;
             self.walk(ast, c, ns, forbid);
+            self.typed = typed;
         }
         self.assert(ast, id, ns);
     }
@@ -557,6 +589,7 @@ pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
         fields,
         twins: HashMap::new(),
         errors: Vec::new(),
+        typed: false,
     };
     scope::inherit(ast);
     refinements::lower(&mut checks, ast);
@@ -567,16 +600,36 @@ pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
     // change which contracts execute, or grant their own proof to prerequisites.
     for fid in 0..nfns {
         let sf = ast.functions[fid].clone();
-        if sf.is_spec || sf.is_proof || sf.is_property || sf.is_demand || sf.is_by_only {
-            continue;
-        }
+        let ghost = sf.is_spec || sf.is_proof || sf.is_property || sf.is_demand || sf.is_by_only;
         let forbid = forbidding(&sf.verified_props);
+        if ghost && let Some(body) = sf.body {
+            checks.walk(ast, body, &sf.ns, forbid);
+        }
+        if let Some(by) = sf.by_block {
+            checks.walk(ast, by, &sf.ns, forbid);
+        }
         for c in &sf.contracts {
-            if matches!(c.kind, ContractKind::Requires | ContractKind::Ensures) {
+            if ghost || matches!(c.kind, ContractKind::Requires | ContractKind::Ensures) {
                 checks.walk(ast, c.expr, &sf.ns, forbid);
+            } else if let NodeKind::ProofBy { by_block, .. } = ast.nodes[c.expr].kind {
+                checks.walk(ast, by_block, &sf.ns, forbid);
             }
         }
     }
+    checks.typed = true;
+    for handler in ast.handlers.clone() {
+        for member in handler.members {
+            checks.walk(ast, member.body, &handler.ns, None);
+        }
+    }
+    for global in ast.globals.clone() {
+        let ns = match &ast.nodes[global].kind {
+            NodeKind::VarDecl { ns, .. } => ns.clone(),
+            _ => String::new(),
+        };
+        checks.walk(ast, global, &ns, None);
+    }
+    checks.typed = false;
     for fid in 0..nfns {
         checks.forbidden_evidence(ast, fid);
         let sf = &ast.functions[fid];
@@ -595,7 +648,9 @@ pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
                 .errors
                 .push((at, "verified(abortfree) forbids runtime_check".to_owned()));
         }
+        checks.typed = true;
         checks.walk(ast, body, &ns, forbid);
+        checks.typed = false;
         loops::lower(&mut checks, ast, body, &ns);
         let (mut iv, mut av) = crate::runtime_contracts::param_scope(ast, &ast.functions[fid]);
         let body = ast.functions[fid].body.unwrap();
