@@ -11,9 +11,11 @@ use crate::diag::{Diagnostic, Line};
 use crate::runtime_contracts::{decidable, ghost_functions};
 use crate::token::TType;
 
+mod arguments;
 mod evidence;
 mod loops;
 mod measures;
+mod refinements;
 mod scope;
 
 const CALC_STEP: &str = "runtime_check cannot discharge a calc step: a step is proof, not code";
@@ -161,7 +163,7 @@ pub(crate) fn forwarder(
     ast: &mut Ast,
     f: FnId,
     suffix: &str,
-    stmts: Vec<NodeId>,
+    mut stmts: Vec<NodeId>,
     extra: Option<&str>,
 ) -> FnId {
     let sf = ast.functions[f].clone();
@@ -179,7 +181,17 @@ pub(crate) fn forwarder(
         line,
     );
     let forward = call(ast, callee, args, line);
-    let body = block(ast, stmts, Some(forward), line);
+    // Forward every result, including a valueless call, as `become` does.
+    let ret = ast.new_node(
+        NodeKind::Return {
+            vals: vec![forward],
+            from: "#become".to_owned(),
+            ns: String::new(),
+        },
+        line,
+    );
+    stmts.push(ret);
+    let body = block(ast, stmts, None, line);
     let mut tw = sf.clone();
     tw.name = format!("{}{suffix}", sf.name);
     tw.qname = Ast::qualified_name(&sf.ns, &tw.name);
@@ -326,10 +338,11 @@ impl Checks<'_> {
         let targets = ast.lookup_functions(&name, usens).to_vec();
         if targets.iter().any(|&f| ast.functions[f].is_nested)
             || !targets.iter().any(|&f| {
-                ast.functions[f]
-                    .contracts
-                    .iter()
-                    .any(|c| c.kind == ContractKind::Requires)
+                arguments::has_parameters(ast, f)
+                    || ast.functions[f]
+                        .contracts
+                        .iter()
+                        .any(|c| c.kind == ContractKind::Requires)
             })
         {
             return;
@@ -353,14 +366,16 @@ impl Checks<'_> {
     /// failure reported at `site`.
     fn twin(&mut self, ast: &mut Ast, f: FnId, at: NodeId, suffix: &str, site: Line) -> FnId {
         let sf = ast.functions[f].clone();
-        let mut stmts = Vec::new();
+        let mut stmts = arguments::checks(self, ast, f, at, site);
         for c in &sf.contracts {
             if c.kind == ContractKind::Requires && self.evaluable(ast, c.expr, &sf.ns, at) {
                 let cond = clone_tree(ast, c.expr);
                 stmts.push(check(ast, cond, "requires contract failed", site));
             }
         }
-        forwarder(ast, f, suffix, stmts, None)
+        let twin = forwarder(ast, f, suffix, stmts, None);
+        arguments::unrefine_formals(ast, twin);
+        twin
     }
 
     /// `forbid` names the `verified(...)` property forbidding
@@ -377,6 +392,13 @@ impl Checks<'_> {
                     self.errors
                         .push((at, format!("verified({p}) forbids runtime_check")));
                 }
+                // The claim's proof does not cover computing its predicate.
+                // Predicate-local proofs still lower before loop checks copy it.
+                let expr = match ast.nodes[c.expr].kind {
+                    NodeKind::ProofBy { expr, .. } => expr,
+                    _ => c.expr,
+                };
+                self.walk(ast, expr, ns, forbid);
                 return;
             }
             // A calc step is proof, not code (proofs §4.1).
@@ -537,8 +559,24 @@ pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
         errors: Vec::new(),
     };
     scope::inherit(ast);
+    refinements::lower(&mut checks, ast);
     evidence::record_block_evidence(ast);
     let nfns = ast.functions.len();
+    // Lower explicit predicate-local checks before any checked-call twin or
+    // entry/exit contract snapshot copies these expressions. This does not
+    // change which contracts execute, or grant their own proof to prerequisites.
+    for fid in 0..nfns {
+        let sf = ast.functions[fid].clone();
+        if sf.is_spec || sf.is_proof || sf.is_property || sf.is_demand || sf.is_by_only {
+            continue;
+        }
+        let forbid = forbidding(&sf.verified_props);
+        for c in &sf.contracts {
+            if matches!(c.kind, ContractKind::Requires | ContractKind::Ensures) {
+                checks.walk(ast, c.expr, &sf.ns, forbid);
+            }
+        }
+    }
     for fid in 0..nfns {
         checks.forbidden_evidence(ast, fid);
         let sf = &ast.functions[fid];

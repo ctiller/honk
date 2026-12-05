@@ -91,6 +91,10 @@ pub(super) fn lower(checks: &mut Checks, ast: &mut Ast, nfns: usize) {
                 .push((at, format!("verified({p}) forbids runtime_check")));
         }
         let ns = sf.ns.clone();
+        let forbid = super::forbidding(&sf.verified_props);
+        // Claim evidence does not cover this computation, but a local
+        // expression proof must run before any snapshot/twin copies it.
+        checks.walk(ast, expr, &ns, forbid);
         if checks.evaluable(ast, expr, &ns, at) {
             measured.insert(f, expr);
         }
