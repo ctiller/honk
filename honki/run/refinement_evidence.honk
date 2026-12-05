@@ -1,0 +1,215 @@
+// Local evidence for run-time refinement obligations (§4.8). The checker
+// keeps control targets and predicates in nx, so this annotation belongs
+// to the interpreter and never changes checked-program metadata.
+namespace hrun;
+import syntax.ast;
+import check.types;
+import check.expr;
+import check.dwalk;
+import .state;
+import .stmt;
+import .value;
+import .layout;
+import .eval;
+
+fn refinement_scope(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, root: i64) {
+    var pending: i64[>..<] = [root, 0];
+    while pending.len > 0 {
+        let checked = (pending.pop() by runtime_check()) != 0;
+        let e = pending.pop() by runtime_check();
+        if e < 0 {
+            continue;
+        }
+        {
+            st.ref_runtime[e] = checked;
+        } by runtime_check()
+        match (a.nodes[e] by runtime_check()).e {
+            DeclStmt _ => {
+                continue;
+            },
+            FunVal _ => {
+                continue;
+            },
+            ProofBy p => {
+                let own = p.by >= 0 && hchk::calls_runtime_check(g, a, src, p.by);
+                {
+                    st.ref_runtime[e] = own;
+                } by runtime_check()
+                pending.push(p.expr) by runtime_check();
+                pending.push(if own {
+                    1
+                } else {
+                    0
+                }) by runtime_check();
+                pending.push(p.by) by runtime_check();
+                pending.push(0) by runtime_check();
+                continue;
+            },
+            Assert x => {
+                pending.push(x.expr) by runtime_check();
+                pending.push(if checked {
+                    1
+                } else {
+                    0
+                }) by runtime_check();
+                pending.push(x.by) by runtime_check();
+                pending.push(0) by runtime_check();
+                continue;
+            },
+            Contract c => {
+                match (a.nodes[c.expr] by runtime_check()).e {
+                    ProofBy p => {
+                        // The contract's own proof supplies its claim only.
+                        pending.push(p.expr) by runtime_check();
+                        pending.push(if checked {
+                            1
+                        } else {
+                            0
+                        }) by runtime_check();
+                        pending.push(p.by) by runtime_check();
+                        pending.push(0) by runtime_check();
+                        continue;
+                    },
+                    _ => {}
+                }
+            },
+            _ => {}
+        }
+        var kids: i64[>..<] = [];
+        hchk::node_kids(g, a, e, kids);
+        for kid in kids {
+            pending.push(kid) by runtime_check();
+            pending.push(if checked {
+                1
+            } else {
+                0
+            }) by runtime_check();
+        }
+    }
+}
+
+fn prepare_refinement_evidence(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&) {
+    if st.ref_nodes == a.nodes.len {
+        return;
+    }
+    while st.ref_runtime.len < a.nodes.len {
+        st.ref_runtime.push(false) by runtime_check();
+    }
+    for i in 0..st.ref_runtime.len {
+        {
+            st.ref_runtime[i] = false;
+        } by runtime_check()
+    }
+    for d in a.decls {
+        match d.d {
+            Fn f => {
+                refinement_scope(g, a, src, st, f.f.body);
+                refinement_scope(g, a, src, st, f.f.by);
+                for i in 0..f.f.contracts.n {
+                    let c = a.contracts[hast::at(a, f.f.contracts, i)] by runtime_check();
+                    refinement_scope(g, a, src, st, c.expr);
+                }
+            },
+            Global x => {
+                refinement_scope(g, a, src, st, x.init);
+            },
+            _ => {}
+        }
+    }
+    // A function block is a fresh function even when written inside a by.
+    for n in a.nodes {
+        match n.e {
+            FunVal f => {
+                refinement_scope(g, a, src, st, f.body);
+            },
+            _ => {}
+        }
+    }
+    st.ref_nodes = a.nodes.len;
+}
+
+// An initializer/value's explicit evidence supplies its attached refinement;
+// absent that, the binding/return inherits its enclosing expression scope.
+fn refinement_checked(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, site: i64, value: i64) -> bool {
+    prepare_refinement_evidence(g, a, src, st);
+    var e = value;
+    while e >= 0 {
+        match (a.nodes[e] by runtime_check()).e {
+            ProofBy p => {
+                e = p.expr;
+            },
+            Block b => {
+                if b.tail < 0 {
+                    break;
+                }
+                e = b.tail;
+            },
+            _ => {
+                break;
+            }
+        }
+    }
+    let at = if e >= 0 {
+        e
+    } else {
+        site
+    };
+    return at >= 0 && at < st.ref_runtime.len && (st.ref_runtime[at] by runtime_check());
+}
+
+fn refinement_failure(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, site: i64, value: i64, pos: i64) -> Out {
+    return if refinement_checked(g, a, src, st, site, value) {
+        check_out(hval::CK_CONTRACT, pos)
+    } else {
+        hole(pos)
+    };
+}
+
+// A result refinement uses the returned value's scope, not the function proof.
+fn result_refinement(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, fd: hast::FnDecl, body: Out, base: i64, rsize: i64) -> Out {
+    let pred, binder = hchk::refinement(g, a, src, hast::at(a, fd.rets, 0));
+    if pred < 0 {
+        return normal();
+    }
+    let tail = hchk::tail_of(a, fd.body);
+    let pos = if body.k == OUT_RETURN {
+        body.pos
+    } else {
+        a.nodes[if tail >= 0 {
+            tail
+        } else {
+            fd.body
+        }].pos
+    };
+    for i in 0..rsize {
+        push(st, st.vs[base + i]);
+    }
+    let outcome = eval_pred(g, a, src, st, pred, rsize);
+    let holds = outcome.k == OUT_NORMAL && pop_bits(st) != 0;
+    record(st, OB_REFINEMENT, pos, outcome, holds);
+    if outcome.k != OUT_NORMAL && outcome.k != OUT_UNDECIDED {
+        return outcome;
+    }
+    if outcome.k != OUT_NORMAL || holds {
+        return normal();
+    }
+    let site = if body.k == OUT_RETURN {
+        body.site
+    } else {
+        tail
+    };
+    var value = site;
+    if body.k == OUT_RETURN && site >= 0 {
+        match a.nodes[site].e {
+            Return r => {
+                value = if r.vals.n == 1 {
+                    hast::at(a, r.vals, 0)
+                } else {
+                    -1
+                };
+            },
+            _ => {},
+        }
+    }
+    return refinement_failure(g, a, src, st, site, value, pos);
+}
