@@ -80,7 +80,8 @@ code emission):
   * `fn name(params) -> Ret by { ... }` (or trailing `by { ... }`) attaches a
     proof block (`result`, parameters in scope) to the matching `fn` body or
     bodiless `fn` demand in the namespace (inheriting onto the body when paired)
-    as evidence of each `ensures` and unproved body obligation:
+    as evidence of each `ensures` and unproved body obligation except call
+    preconditions, which take evidence at their call:
     `{ ... } by { runtime_check(); }` checks them at run time. `return by { ... }`
     attaches one to a bare `return`.
 * **Refinement types (`T where P(it)`)**:
