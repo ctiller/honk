@@ -25,6 +25,8 @@ A difference tests/baseline/metamorphic.txt lists (`<transform>: <case>
 <finding>`) is known; the run fails on an unlisted one, on a listed one
 that no longer differs, and on an entry whose finding is gone.
 
+Subset fixture regression: --only append tests/errors/pkg_collision.honk
+
 usage: metamorphic.py [--honki B] [--jobs N] [--only t1,t2] [paths...]
 Re-runs itself under build/cap.sh (else systemd-run) at 6G unless
 HONK_CAPPED is set: every run on this host is capped.
@@ -631,12 +633,20 @@ def main(argv):
         with ThreadPoolExecutor(jobs) as ex:
             base = dict(zip(cases, ex.map(lambda c: verdict(honki, c, R), cases)))
         work = []   # (transform, case, transformed path)
-        copied = set()
+        selected_tops = {c.relative_to(R).parts[0] for c in cases if c.is_relative_to(R)}
         for t in only:
             (tmp / t).mkdir()
+            # Relative imports and package sources need the full fixture tree.
+            shutil.copytree(R / "tests", tmp / t / "tests")
             for e in R.iterdir():   # paths like ../../ports/x resolve as in R
                 if e.name != "tests":
-                    (tmp / t / e.name).symlink_to(e)
+                    if e.name in selected_tops:
+                        if e.is_dir():
+                            shutil.copytree(e, tmp / t / e.name)
+                        else:
+                            shutil.copyfile(e, tmp / t / e.name)
+                    else:
+                        (tmp / t / e.name).symlink_to(e)
             for c in cases:
                 in_repo = c.is_relative_to(R)
                 key = (t, c.relative_to(R).as_posix() if in_repo else str(c))
@@ -647,12 +657,8 @@ def main(argv):
                     continue
                 rel_parent = c.relative_to(R).parent if in_repo else Path("_ext")
                 d = tmp / t / rel_parent
-                if d not in copied:   # its helpers, for relative imports
-                    copied.add(d)
-                    if in_repo:
-                        shutil.copytree(c.parent, d, dirs_exist_ok=True)
-                    else:
-                        d.mkdir(parents=True, exist_ok=True)
+                if not in_repo:
+                    d.mkdir(parents=True, exist_ok=True)
                 f = d / c.name
                 f.write_text(new)
                 work.append((t, c, f))
