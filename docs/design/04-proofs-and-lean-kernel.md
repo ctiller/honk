@@ -2,8 +2,7 @@
 
 ## 4.1 Surface proof language
 
-Proof and demand code uses Honk syntax and types, and is ghost (erased before
-code emission):
+Proof and demand code uses Honk syntax and types; it is ghost (erased before emission):
 
 * **`spec fn`**: pure mathematical functions for specs; may be bodiless
   (`spec fn valid(d: const Doc&) -> bool;`) in a demand and defined elsewhere
@@ -77,12 +76,12 @@ code emission):
 * **Expression and out-of-line function proofs (`by { ... }`)**:
   * `e by { ... }` evaluates `e` once at run time, keeping its type, value, and
     lifetime, and discharges `e`'s obligations with `{ ... }`.
-  * `fn name(params) -> Ret by { ... }` (or trailing `by`) supplies evidence,
-    with `result` and parameters in scope, for the matching body or demand in
-    its namespace. A paired body inherits its demand's evidence.
-    It covers `ensures` and unproved body obligations except call `requires`,
-    whose evidence is at the call.
-    `return by { ... }` attaches evidence to a bare return.
+  * `fn name(params) -> Ret by { ... }` (or trailing `by`) supplies evidence
+    only for declared or inherited `ensures` of the matching body or demand
+    in its namespace (`result`, parameters in scope). A body inherits demand
+    evidence. Body obligations, even return refinements, cannot use it or
+    its proof facts: use expression or block evidence. `return by { ... }`
+    attaches evidence to a bare return.
 * **Refinement types (`T where P(it)`)**:
   subtype of `T` with predicate `P(it)`, including index refinements
   `i64 in a` (`0 <= it && it < a.len`) and `i64 upto a` (`0 <= it && it <= a.len`).
