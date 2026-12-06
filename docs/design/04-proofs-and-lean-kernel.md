@@ -36,11 +36,11 @@ Proof and demand code uses Honk syntax and types; it is ghost (erased before emi
     (stages §6.1, §6.2). Elision follows `-O0`/`-O1`/`-O2` (targets §5.3).
     An assumed obligation (`sorry`, `fuzz`, or `--admit`) without a runtime check
     is a proof hole: compiled code owes nothing past it where false (targets §5.3).
-  * `requires` takes evidence at each call (`f(x) by { ... }`), a function's
-    `ensures` in its trailing `by` block, and a member's `ensures` at each
-    `resume` (effects §3.1); a `by` on `requires` or `ensures` is a compile
-    error (language §14.1). In a `proof` declaration, a call with no `by` of its
-    own takes the declaration's evidence.
+  * Calls supply `requires` evidence; a function's trailing `by` supplies
+    `ensures` evidence; a member's `resume` supplies `ensures` evidence
+    (effects §3.1). A `by` on `requires` or `ensures` is a compile error
+    (language §14.1). Calls in `proof` bodies use declaration evidence only
+    as §4.8's fallback.
 * **Partial types, `spec` fields, and type `invariant`s**:
   * `struct`s may declare ghost `spec` fields (`spec model: T`), type
     `invariant P;` (fields in scope), and trailing `..` (`struct Name { ..., .. }`,
