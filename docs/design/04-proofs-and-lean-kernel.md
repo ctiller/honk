@@ -77,13 +77,12 @@ code emission):
 * **Expression and out-of-line function proofs (`by { ... }`)**:
   * `e by { ... }` evaluates `e` once at run time, keeping its type, value, and
     lifetime, and discharges `e`'s obligations with `{ ... }`.
-  * `fn name(params) -> Ret by { ... }` (or trailing `by { ... }`) attaches a
-    proof block (`result`, parameters in scope) to the matching `fn` body or
-    bodiless `fn` demand in the namespace (inheriting onto the body when paired)
-    as evidence of each `ensures` and unproved body obligation except call
-    preconditions, which take evidence at their call:
-    `{ ... } by { runtime_check(); }` checks them at run time. `return by { ... }`
-    attaches one to a bare `return`.
+  * `fn name(params) -> Ret by { ... }` (or trailing `by`) supplies evidence,
+    with `result` and parameters in scope, for the matching body or demand in
+    its namespace. A paired body inherits its demand's evidence.
+    It covers `ensures` and unproved body obligations except call `requires`,
+    whose evidence is at the call.
+    `return by { ... }` attaches evidence to a bare return.
 * **Refinement types (`T where P(it)`)**:
   subtype of `T` with predicate `P(it)`, including index refinements
   `i64 in a` (`0 <= it && it < a.len`) and `i64 upto a` (`0 <= it && it <= a.len`).
