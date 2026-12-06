@@ -392,6 +392,16 @@ pub fn name_at(ast: &Ast, at: crate::diag::Line, name: &str) -> crate::diag::Lin
 /// in the same namespace, unless both declare functions, to the hidden
 /// table, and puts the program's in the namespace's own (§11.1).
 pub fn split_layers(ast: &mut Ast) {
+    let top_types: std::collections::HashSet<(u8, usize)> = ast
+        .topdecls
+        .iter()
+        .filter_map(|&d| match ast.nodes[d].kind {
+            NodeKind::StructDecl(i) => Some((0, i)),
+            NodeKind::EnumDecl(i) => Some((1, i)),
+            NodeKind::AliasDecl(i) => Some((2, i)),
+            _ => None,
+        })
+        .collect();
     let mut by_name: HashMap<(String, String), Vec<(Decl, bool)>> = HashMap::new();
     let mut add = |ast: &Ast, ns: &str, name: &str, d: Decl, l: crate::diag::Line| {
         by_name
@@ -400,15 +410,19 @@ pub fn split_layers(ast: &mut Ast) {
             .push((d, ast.stdlib_file(l.file_idx)));
     };
     for (i, s) in ast.structs.iter().enumerate() {
-        if !s.unknown {
+        if !s.unknown && top_types.contains(&(0, i)) {
             add(ast, &s.ns, &s.name, Decl::Struct(i), s.line);
         }
     }
     for (i, e) in ast.enums.iter().enumerate() {
-        add(ast, &e.ns, &e.name, Decl::Enum(i), e.line);
+        if top_types.contains(&(1, i)) {
+            add(ast, &e.ns, &e.name, Decl::Enum(i), e.line);
+        }
     }
     for (i, a) in ast.aliases.iter().enumerate() {
-        add(ast, &a.ns, &a.name, Decl::Alias(i), a.line);
+        if top_types.contains(&(2, i)) {
+            add(ast, &a.ns, &a.name, Decl::Alias(i), a.line);
+        }
     }
     for (i, c) in ast.effects.iter().enumerate() {
         add(ast, &c.ns, &c.name, Decl::Cap(i), c.line);

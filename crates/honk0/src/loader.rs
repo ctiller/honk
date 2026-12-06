@@ -581,6 +581,7 @@ pub fn parse_program_files(
         crate::ast::scopes::check_namespace_names(ast);
     }
     if ast.diagnostics.is_empty() {
+        crate::resolve_local::bind(ast);
         crate::resolve::resolve_type_names(ast);
     }
 

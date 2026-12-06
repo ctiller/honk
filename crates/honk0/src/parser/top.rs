@@ -488,7 +488,9 @@ impl<'a, 'b> Parser<'a, 'b> {
                 .ast
                 .find_ns(&ns)
                 .is_some_and(|t| t.type_name_exists(&name));
-        if !shadowed {
+        if is_local {
+            self.check_type_name(&name, name_loc);
+        } else if !shadowed {
             self.check_not_redeclared(&ns, &name, "type", name_loc);
         }
         let qname = Ast::qualified_name(&ns, &name);
@@ -575,12 +577,12 @@ impl<'a, 'b> Parser<'a, 'b> {
             end,
             doc,
         });
-        if self.ast.prelude_file == Some(self.file_idx) && ns.is_empty() {
+        if !is_local && self.ast.prelude_file == Some(self.file_idx) && ns.is_empty() {
             // The stdlib names the prelude's own as `platform::Name`.
             let alias = name.clone();
             self.ast.ns_mut("platform").enum_map.insert(alias, enum_id);
         }
-        if !shadowed {
+        if !is_local && !shadowed {
             self.ast.ns_mut(&ns).enum_map.insert(name, enum_id);
         }
 
@@ -599,7 +601,11 @@ impl<'a, 'b> Parser<'a, 'b> {
         let name_loc = self.loc();
         self.no_local_namespace(is_local);
         let (ns, name) = self.parse_decl_name("type alias");
-        self.check_not_redeclared(&ns, &name, "type", name_loc);
+        if is_local {
+            self.check_type_name(&name, name_loc);
+        } else {
+            self.check_not_redeclared(&ns, &name, "type", name_loc);
+        }
         let qname = Ast::qualified_name(&ns, &name);
         let first_type = self.ast.types.len();
         let saved = self.current_generics.len();
@@ -628,7 +634,9 @@ impl<'a, 'b> Parser<'a, 'b> {
             end,
             doc,
         });
-        self.ast.ns_mut(&ns).alias_map.insert(name, alias_id);
+        if !is_local {
+            self.ast.ns_mut(&ns).alias_map.insert(name, alias_id);
+        }
 
         let node_id = self.ast.new_node(NodeKind::AliasDecl(alias_id), line);
         self.ast.finish(node_id, end);

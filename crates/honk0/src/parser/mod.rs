@@ -616,10 +616,14 @@ impl<'a, 'b> Parser<'a, 'b> {
             doc,
             ..
         } = st_in;
-        if let Some(existing_id) = self
-            .ast
-            .find_ns(&ns)
-            .and_then(|t| t.struct_map.get(&name).copied())
+        if is_local {
+            self.check_type_name(&name, name_loc);
+        }
+        if !is_local
+            && let Some(existing_id) = self
+                .ast
+                .find_ns(&ns)
+                .and_then(|t| t.struct_map.get(&name).copied())
         {
             let ex_open = self.ast.structs[existing_id].is_open;
             if ex_open || is_open {
@@ -695,7 +699,9 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
         }
 
-        self.check_not_redeclared(&ns, &name, "type", name_loc);
+        if !is_local {
+            self.check_not_redeclared(&ns, &name, "type", name_loc);
+        }
         let struct_id = self.ast.structs.len();
         self.ast.structs.push(SStruct {
             name: name.clone(),
@@ -716,7 +722,9 @@ impl<'a, 'b> Parser<'a, 'b> {
             end,
             doc,
         });
-        self.ast.ns_mut(&ns).struct_map.insert(name, struct_id);
+        if !is_local {
+            self.ast.ns_mut(&ns).struct_map.insert(name, struct_id);
+        }
 
         let node_id = self.ast.new_node(NodeKind::StructDecl(struct_id), line);
         self.ast.finish(node_id, end);

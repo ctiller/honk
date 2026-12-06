@@ -27,6 +27,7 @@ pub mod packages;
 pub mod parser;
 pub mod resolve;
 pub mod resolve_alias;
+mod resolve_local;
 pub mod runner;
 pub mod runtime;
 mod runtime_checks;
