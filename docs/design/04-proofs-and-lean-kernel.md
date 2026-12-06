@@ -39,8 +39,9 @@ Proof and demand code uses Honk syntax and types; it is ghost (erased before emi
   * `requires` takes evidence at each call (`f(x) by { ... }`), a function's
     `ensures` in its trailing `by` block, and a member's `ensures` at each
     `resume` (effects §3.1); a `by` on `requires` or `ensures` is a compile
-    error (language §14.1). In a `proof` declaration, a call with no `by` of its
-    own takes the declaration's evidence.
+    error (language §14.1). A call in a `proof` declaration's body takes the
+    declaration's evidence only when no applicable expression or block evidence
+    exists, subject to §4.8's body boundaries.
 * **Partial types, `spec` fields, and type `invariant`s**:
   * `struct`s may declare ghost `spec` fields (`spec model: T`), type
     `invariant P;` (fields in scope), and trailing `..` (`struct Name { ..., .. }`,
