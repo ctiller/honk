@@ -77,6 +77,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.block_depth -= 1;
                 (self.in_cond, self.stmt_level, self.stmt_ended) =
                     (saved_in_cond, saved_sl, saved_se);
+                self.check_block_names(&stmts);
                 let id = self.ast.new_node(
                     NodeKind::Block {
                         stmts,
