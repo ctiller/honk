@@ -187,7 +187,9 @@ def plan(changed):
         jobs += [(f"c-{m}{lv}", lambda r, m=m, lv=lv: r.cgate(m, lv)) for m in ("sanitize", "jit") for lv in LEVELS]
     if hk:
         jobs += [("honki", lambda r: r.honki()), ("honki-fuzz", lambda r: r.fuzz())]
-    if any(f.startswith("crates/") for f in changed):
+    # cargo test's repo gates read docs/, tests/ and every .honk file, not
+    # only crates/.
+    if changed:
         jobs.append(("cargo", lambda r: r.cargo()))
     return jobs
 
