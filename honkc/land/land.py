@@ -187,7 +187,9 @@ def plan(changed):
         jobs += [(f"c-{m}{lv}", lambda r, m=m, lv=lv: r.cgate(m, lv)) for m in ("sanitize", "jit") for lv in LEVELS]
     if hk:
         jobs += [("honki", lambda r: r.honki()), ("honki-fuzz", lambda r: r.fuzz())]
-    if any(f.startswith("crates/") for f in changed):
+    # cargo test's repo gates read docs/, tests/ and every .honk file, not
+    # only crates/.
+    if changed:
         jobs.append(("cargo", lambda r: r.cargo()))
     return jobs
 
@@ -218,10 +220,16 @@ def main():
 
     # Instant checks: size cap, neutrality.
     static = set()
+    # A file already over the cap on base is worse only if it grew.
     for f in changed:
         p = root / f
-        if p.suffix in (".honk", ".rs", ".py") and p.exists() and sum(1 for _ in open(p, errors="replace")) > 750:
-            static.add(f"{f} over 750 lines")
+        if p.suffix not in (".honk", ".rs", ".py") or not p.exists():
+            continue
+        n = sum(1 for _ in open(p, errors="replace"))
+        if n > 750:
+            was = subprocess.run(["git", "show", f"{base}:{f}"], cwd=root, capture_output=True, text=True, errors="replace")
+            if was.returncode != 0 or n > len(was.stdout.splitlines()):
+                static.add(f"{f} over 750 lines")
     for line in git(root, "log", "--format=%H %B", f"{base}..HEAD").splitlines():
         if NAMES.search(line):
             static.add(f"message: {line.strip()[:80]}")
