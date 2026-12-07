@@ -350,6 +350,9 @@ pub fn ends_in_block(ast: &Ast, nid: NodeId) -> bool {
         | NodeKind::WithExpr { .. }
         | NodeKind::ProofBy { .. } => true,
         NodeKind::Call { trailing, .. } => trailing.is_some(),
+        // Statement evidence follows the `;` (language §14.1).
+        NodeKind::AssertStmt { by_block, .. } => by_block.is_some(),
+        NodeKind::ContractStmt(c) => matches!(ast.nodes[c.expr].kind, NodeKind::ProofBy { .. }),
         NodeKind::Defer(b) => match &ast.nodes[*b].kind {
             NodeKind::Block { stmts, tail, .. } => {
                 stmts.len() != 1 || tail.is_some() || ends_in_block(ast, stmts[0])
