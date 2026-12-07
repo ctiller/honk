@@ -126,7 +126,6 @@ impl<'a, 'b> Parser<'a, 'b> {
                 if self.lex.token != TType::Semi
                     && self.lex.token != TType::RCurly
                     && !self.at_return_from()
-                    && !self.at_evidence()
                 {
                     loop {
                         vals.push(self.parse_expr());
@@ -144,18 +143,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                     ns = r_ns;
                 }
                 (self.stmt_level, self.stmt_ended) = saved;
-                let mut r = self.ast.new_node(NodeKind::Return { vals, from, ns }, line);
-                r = self.ast.finish(r, self.prev_loc());
-                if self.at_evidence() {
-                    let by_line = self.loc();
-                    self.advance();
-                    let by_block = self.parse_by_block();
-                    r = self
-                        .ast
-                        .new_node(NodeKind::ProofBy { expr: r, by_block }, by_line);
-                    r = self.ast.finish(r, self.prev_loc());
-                }
-                r
+                let r = self.ast.new_node(NodeKind::Return { vals, from, ns }, line);
+                self.ast.finish(r, self.prev_loc())
             }
             TType::Break => {
                 self.advance();
@@ -615,6 +604,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     );
                     e = self.ast.finish(id, self.prev_loc());
                 }
+                TType::MarkCheck | TType::MarkFuzz => e = self.parse_postfix_mark(e),
                 _ => return e,
             }
         }

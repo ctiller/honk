@@ -475,6 +475,13 @@ impl<'a> Lexer<'a> {
                 }
                 b'0'..=b'9' => self.lex_number(ast, start, c),
                 b'f' if self.source.get(self.pos) == Some(&b'"') => self.lex_fstring(ast, start),
+                // The evidence marks, exactly these bytes (proofs §4.7).
+                0xE2 if self.take_bytes(&[0x9A, 0xA0, 0xEF, 0xB8, 0x8F]) => {
+                    self.set_tok(TType::MarkCheck, start)
+                }
+                0xF0 if self.take_bytes(&[0x9F, 0x8E, 0xB2]) => {
+                    self.set_tok(TType::MarkFuzz, start)
+                }
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' => self.lex_ident(start, c),
                 _ => {
                     let col = self.col_of(start, self.next_tok_line_start);

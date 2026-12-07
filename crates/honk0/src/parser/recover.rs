@@ -125,12 +125,13 @@ impl Parser<'_, '_> {
         }
     }
 
-    /// `excl`, `resume`, `unwind`, and `become` are reserved (§14.1).
+    /// `excl`, `resume`, `unwind`, `become`, `assert`, and `by` are
+    /// reserved (§14.1).
     fn reserved_ident(&mut self) -> bool {
         if self.lex.token == TType::Ident
             && matches!(
                 self.lex.attr.as_str(),
-                "excl" | "resume" | "unwind" | "become" | "assert"
+                "excl" | "resume" | "unwind" | "become" | "assert" | "by"
             )
         {
             let msg = format!("expected identifier, found '{}'", self.lex.attr);

@@ -677,7 +677,7 @@ pub fn dump_node(ast: &Ast, nid: NodeId, s: &mut String, ind: usize, written_onl
             s.push_str("assert ");
             dump_node(ast, *expr, s, ind, written_only);
             if let Some(bb) = by_block {
-                s.push_str(" by ");
+                s.push_str("; by ");
                 dump_node(ast, *bb, s, ind, written_only);
             }
         }
@@ -689,7 +689,14 @@ pub fn dump_node(ast: &Ast, nid: NodeId, s: &mut String, ind: usize, written_onl
                 ContractKind::Invariant => "invariant ",
             };
             s.push_str(kw);
-            dump_node(ast, c.expr, s, ind, written_only);
+            match ast.nodes[c.expr].kind {
+                NodeKind::ProofBy { expr, by_block } => {
+                    dump_node(ast, expr, s, ind, written_only);
+                    s.push_str("; by ");
+                    dump_node(ast, by_block, s, ind, written_only);
+                }
+                _ => dump_node(ast, c.expr, s, ind, written_only),
+            }
         }
         NodeKind::CalcStmt(steps) => {
             s.push_str("calc {");
@@ -702,11 +709,11 @@ pub fn dump_node(ast: &Ast, nid: NodeId, s: &mut String, ind: usize, written_onl
                 s.push_str(step.op.name());
                 s.push(' ');
                 dump_node(ast, step.rhs, s, ind + 1, written_only);
+                s.push(';');
                 if let Some(bb) = step.by_block {
                     s.push_str(" by ");
                     dump_node(ast, bb, s, ind + 1, written_only);
                 }
-                s.push(';');
             }
             nl(s, ind);
             s.push('}');
