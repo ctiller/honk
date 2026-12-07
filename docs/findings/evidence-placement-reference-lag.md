@@ -9,7 +9,7 @@ block proofs and `return by`. `honki/syntax/parse_stmt.honk` and
 fields `by` (`honki/check/`, `honki/run/`).
 
 Cases needing migration include about 527 under `tests/` writing
-`assert P by ...;`, 7 with `invariant`/`decreases P by ...`, block proofs
+`assert P by ...;`, 5 with loop `invariant`/`decreases P by ...`, block proofs
 (`tests/proofs/spec_field_in_spec_code_ok.honk`), `return by`
 (`tests/proofs/by_block_bare_return_ok.honk`), function evidence with no
 `ensures`, and about 20 using `by` as a name (e.g.
