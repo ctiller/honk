@@ -48,8 +48,8 @@ Proof and demand code uses Honk syntax and types; it is ghost (erased before emi
     may carry `invariant P;` (`self` in scope, via `match self`) and per-variant
     `invariant P;` (payload fields in scope).
   * Type `invariant`s hold at construction and field/whole-value mutation
-    (targets §5.2). A multi-assignment (`x.a, x.b = ...;`) defers its checks
-    and allows ghost updates until its end.
+    (targets §5.2). An assignment (`x.a, x.b = ...;`, one target or more) defers
+    its checks to its end and may update `spec` fields.
 * **Quantifiers**: `forall x: T, y: U, P` and `exists x: T, P` are boolean spec
   expressions (in `spec fn`s, contracts, and proofs) whose body `P` extends as
   far as it can. A `by` block proves `exists` with `use e;`, leaving `P` with
@@ -89,7 +89,8 @@ Proof and demand code uses Honk syntax and types; it is ghost (erased before emi
   `tracked struct` and `tracked enum` declare move-only values (exec or ghost).
   One may end its scope unmoved only where its type's (or active variant's)
   `discharge requires P(it);` holds (proved, or assumed under `--admit`); else
-  it must be moved. Storage ownership and tracked values obey the same
+  it must be moved. `discharge p;` discharges tracked local or parameter `p`
+  there, moving it out (evidence: §4.8). Storage ownership and tracked values obey the same
   resource-flow rules (language §9.8) across parameters, results, aggregates,
   and control flow; admission never permits duplication or use after move.
 * **Whole-function and evidence properties (`verified(p, q)`)**:

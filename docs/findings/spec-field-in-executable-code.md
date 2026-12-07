@@ -2,7 +2,7 @@
 
 Proofs §4.6 (`docs/design/04.6-spec-types.md`) specifies that `spec` fields
 are ghost-only: executable code may not read them and may assign them only in
-ghost updates (multi-assignment or block proof `by` blocks), struct literals
+assignment statements, struct literals
 may omit them (value arbitrary, constrained by invariants), and value
 operations (`==`, `copy`, interpolated strings, elementwise operators,
 destructuring, `fields<T>`) ignore them.
