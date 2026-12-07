@@ -667,7 +667,12 @@ impl<'a> TypeCheck<'a> {
     }
 }
 
-pub fn typecheck_program(ast: &mut Ast, unlowered: &Ast, library: bool, nomain: bool) {
+pub fn typecheck_program(
+    ast: &mut Ast,
+    replay: &crate::loader::SourceReplay,
+    library: bool,
+    nomain: bool,
+) {
     // A call cycle (§7.8) is found while checking, but what a function's callers
     // may assume depends on it being in one. So check again from the parsed
     // program, with the cycles found so far marked, until no new one appears.
@@ -718,10 +723,9 @@ pub fn typecheck_program(ast: &mut Ast, unlowered: &Ast, library: bool, nomain: 
             resources::check(ast);
             return;
         }
-        // Retain the smaller parsed program rather than a second copy of all
-        // effect-specialized bodies throughout checking. Recreate those bodies
-        // only when discovering a cycle actually requires another pass.
-        *ast = unlowered.clone();
+        // Reparse the captured inputs only when a newly discovered cycle
+        // requires another pass; do not retain a second node arena.
+        replay.restore(ast);
         crate::erase_proofs::erase_proofs(ast);
         crate::lower_effects::lower_effects(ast);
         if !ast.diagnostics.is_empty() {

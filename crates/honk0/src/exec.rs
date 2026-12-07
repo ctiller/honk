@@ -172,15 +172,15 @@ fn verify_roundtrip_and_compile_dump(
     if !run_dump {
         return Ok(None);
     }
-    let unlowered = again.clone();
+    let replay = crate::loader::SourceReplay::capture(&again);
     crate::erase_proofs::erase_proofs(&mut again);
     if again.diagnostics.is_empty() {
         crate::lower_effects::lower_effects(&mut again);
     }
     if again.diagnostics.is_empty() {
-        crate::typecheck::typecheck_program(&mut again, &unlowered, false, false);
+        crate::typecheck::typecheck_program(&mut again, &replay, false, false);
     }
-    drop(unlowered);
+    drop(replay);
     if again.diagnostics.is_empty() {
         crate::optimize::Optimizer::run(&mut again, 2);
         let mut bce = crate::bce::Bce::new(&mut again);
@@ -248,15 +248,15 @@ fn check_file_for_suite(
     if is_dump_runtime {
         dump_ast(&ast, &mut dumped);
     }
-    let unlowered = ast.clone();
+    let replay = crate::loader::SourceReplay::capture(&ast);
     crate::erase_proofs::erase_proofs(&mut ast);
     if ast.diagnostics.is_empty() {
         crate::lower_effects::lower_effects(&mut ast);
     }
     if ast.diagnostics.is_empty() {
-        crate::typecheck::typecheck_program(&mut ast, &unlowered, false, false);
+        crate::typecheck::typecheck_program(&mut ast, &replay, false, false);
     }
-    drop(unlowered);
+    drop(replay);
     if ast.diagnostics.is_empty() {
         let has_bce = src.contains("// bce:");
         crate::optimize::Optimizer::run(&mut ast, if has_bce { 1 } else { 2 });
