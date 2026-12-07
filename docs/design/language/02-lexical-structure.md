@@ -1,6 +1,6 @@
 # 2. Lexical structure and syntax style
 
-The syntax follows C and Rust: `{}` blocks, `//` and `/* */` comments (block comments nest), semicolon-terminated statements, postfix type annotations (`x: T`). Identifiers match `[A-Za-z_][A-Za-z0-9_]*`. Operators are ASCII (`->`, `=>`, `&&`, `||`, `!`, `!=`, `<=`, `>=`). A UTF-8 byte-order mark at the start of a source file is ignored.
+The syntax follows C and Rust: `{}` blocks, `//` and `/* */` comments (block comments nest), semicolon-terminated statements, postfix type annotations (`x: T`). Identifiers match `[A-Za-z_][A-Za-z0-9_]*`. Outside literals and comments, source is ASCII except the evidence marks `⚠️` and `🎲` (proofs §4.7). A UTF-8 byte-order mark at the start of a source file is ignored.
 
 ## 2.1 Source frontmatter
 

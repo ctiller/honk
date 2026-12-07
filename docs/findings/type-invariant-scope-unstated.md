@@ -5,7 +5,7 @@ and `05.2-demands-through-honki.md` (§5.2) specify type `invariant P;`:
 struct invariants have fields in scope, enum invariants have `self` in scope
 (`match self`), and per-variant invariants have payload fields in scope;
 obligations are recorded at construction and field/whole-value mutation (at
-the construction/mutation's first token, or `by` for a deferred block proof).
+the construction/mutation's first token).
 
 Evidence: `honki/check/decls.honk` currently abstains ("does not define this
 yet") on any struct or enum with an `invariant`, keeping
