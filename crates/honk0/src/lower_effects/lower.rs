@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use super::defaults::only_copies_run;
 use super::handlers::op_function;
 use super::rows::*;
 use crate::ast::*;
@@ -91,7 +92,8 @@ impl<'a> Lowerer<'a> {
         let n = self.ast.functions.len();
         for f in 0..n {
             let sf = &self.ast.functions[f];
-            if sf.is_nested || sf.is_extern {
+            // Only its copies run, each lowered from its body as written.
+            if sf.is_nested || sf.is_extern || only_copies_run(self.ast, self.rows, f) {
                 continue;
             }
             if let Some(b) = sf.body {
