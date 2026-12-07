@@ -138,21 +138,26 @@ pub fn install_defaults(ast: &mut Ast, rows: &Rows) {
     }
 }
 
+/// Whether only handled copies of top-level function `f` run: its row holds
+/// an effect no entry point admits, whose own operations no handler could
+/// take. Handler lowering skips such a function (lower.rs): lowering its
+/// body would copy, for each `with` in it, callees for code that never runs.
+pub fn only_copies_run(ast: &Ast, rows: &Rows, f: FnId) -> bool {
+    let sf = &ast.functions[f];
+    !sf.is_nested
+        && !sf.is_extern
+        && rows.rows.get(f).is_some_and(|r| {
+            r.keys()
+                .any(|e| e != FOREIGN && e != THREAD && !rows.is_platform(ast, e))
+        })
+}
+
 /// Drops the functions only handled copies of which run: those whose row
 /// holds an effect no entry point admits, whose own operations no handler
 /// could take.
 pub fn drop_handled_originals(ast: &mut Ast, rows: &Rows) {
     let n = rows.rows.len().min(ast.functions.len());
-    let mut dead = vec![false; n];
-    for (f, d) in dead.iter_mut().enumerate() {
-        let sf = &ast.functions[f];
-        if sf.is_nested || sf.is_extern {
-            continue;
-        }
-        *d = rows.rows[f]
-            .keys()
-            .any(|e| e != FOREIGN && e != THREAD && !rows.is_platform(ast, e));
-    }
+    let dead: Vec<bool> = (0..n).map(|f| only_copies_run(ast, rows, f)).collect();
     if !dead.iter().any(|&d| d) {
         return;
     }
