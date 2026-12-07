@@ -8,6 +8,9 @@ use crate::lexer::Lexer;
 use crate::packages::*;
 use crate::parser::Parser;
 
+mod replay;
+pub use replay::SourceReplay;
+
 pub(crate) fn clean_path(p: &Path) -> PathBuf {
     if let Ok(canon) = p.canonicalize() {
         let s = canon.to_string_lossy();
@@ -576,6 +579,10 @@ pub fn parse_program_files(
         rank.get(f_idx).copied().unwrap_or(0)
     });
 
+    finish_parse(ast)
+}
+
+fn finish_parse(ast: &mut Ast) -> bool {
     if ast.diagnostics.is_empty() {
         crate::ast::scopes::split_layers(ast);
         crate::ast::scopes::check_namespace_names(ast);

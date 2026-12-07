@@ -175,7 +175,7 @@ pub fn check_files(
             }
         }
         dump_after(&ast, "parse");
-        let unlowered = ast.clone();
+        let replay = crate::loader::SourceReplay::capture(&ast);
         crate::erase_proofs::erase_proofs(&mut ast);
         dump_after(&ast, "erase");
         if ast.diagnostics.is_empty() {
@@ -184,9 +184,9 @@ pub fn check_files(
         lap.mark("lower_effects");
         dump_after(&ast, "lower_effects");
         if ast.diagnostics.is_empty() {
-            crate::typecheck::typecheck_program(&mut ast, &unlowered, library, nomain);
+            crate::typecheck::typecheck_program(&mut ast, &replay, library, nomain);
         }
-        drop(unlowered);
+        drop(replay);
         lap.mark("typecheck");
         dump_after(&ast, "typecheck");
         if ast.diagnostics.is_empty() && !skipping {
@@ -320,15 +320,15 @@ pub fn verify_source_typecheck(
     }
 
     let is_stdlib = !fm.present;
-    let unlowered = ast.clone();
+    let replay = crate::loader::SourceReplay::capture(&ast);
     crate::erase_proofs::erase_proofs(&mut ast);
     if ast.diagnostics.is_empty() {
         crate::lower_effects::lower_effects(&mut ast);
     }
     if ast.diagnostics.is_empty() {
-        crate::typecheck::typecheck_program(&mut ast, &unlowered, false, is_stdlib);
+        crate::typecheck::typecheck_program(&mut ast, &replay, false, is_stdlib);
     }
-    drop(unlowered);
+    drop(replay);
     if ast.diagnostics.is_empty() {
         let has_bce = src.contains("// bce:");
         crate::optimize::Optimizer::run(&mut ast, if has_bce { 1 } else { 2 });
