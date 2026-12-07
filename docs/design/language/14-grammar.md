@@ -48,7 +48,7 @@ proofdecl := verifiedattr? "proof" (declname generics?)? "(" params? ")"
 verifiedattr := "verified" ("(" ident ("," ident)* ","? ")")?
 rowlist := rowitem ("," rowitem)* ","?
 rowitem := exclmember? qname tyargs?
-contract := ("requires" | "ensures") expr ";"? | "decreases" expr ("by" evidence)? ";"?
+contract := ("requires" | "ensures") expr ";"? | "decreases" expr semi?
 
 externblock := "extern" strlit "{" externmember* "}"
 externmember := "fn" declname "(" params? ")" ("->" rettypes)?

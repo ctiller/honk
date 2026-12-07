@@ -14,7 +14,7 @@ selects a runtime check from the function proof; the specified outcome is a
 proof hole. Conversely, local return evidence must select the check without
 requiring any function proof.
 
-Select result-refinement evidence from its producing expression or enclosing
-block, and check it at the return while its handlers remain active. Cover
+Select result-refinement evidence from its producing expression
+(`docs/design/04.8-evidence-scope.md`), and check it at the return while its handlers remain active. Cover
 both explicit and implicit returns, including a function proof that must
 not supply fallback evidence.

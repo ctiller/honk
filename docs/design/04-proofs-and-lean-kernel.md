@@ -48,18 +48,18 @@ Proof and demand code uses Honk syntax and types; it is ghost (erased before emi
     may carry `invariant P;` (`self` in scope, via `match self`) and per-variant
     `invariant P;` (payload fields in scope).
   * Type `invariant`s hold at construction and field/whole-value mutation
-    (targets §5.2). Multi-assignment (`x.a, x.b = ...;`) and block proofs
-    (`{ ... } by { ... }`) defer checks and ghost updates until their end.
+    (targets §5.2). A multi-assignment (`x.a, x.b = ...;`) defers its checks
+    and allows ghost updates until its end.
 * **Quantifiers**: `forall x: T, y: U, P` and `exists x: T, P` are boolean spec
   expressions (in `spec fn`s, contracts, and proofs) whose body `P` extends as
   far as it can. A `by` block proves `exists` with `use e;`, leaving `P` with
   `e` for the bound name; outside `by` blocks `use` is an identifier (language
   §14.1).
 * **Proof statements and blocks**:
-  * `assert P;`, `assert P by { ... };`, and
-    `calc { a == b by { ... }; <= c by { ... }; }`. `assert` is only a
+  * `assert P;`, `assert P; by { ... }`, and
+    `calc { a == b; by { ... } <= c; by { ... } }`. `assert` is only a
     statement (language §14.1); a run-time assertion is
-    `assert P by { runtime_check(); };`. `assert o` for an optional `o` means
+    `assert P;⚠️`. `assert o` for an optional `o` means
     `assert o != null` (language §3.8). Flow typing narrows after `assert` as
     after `if P` (language §3.8), whatever its evidence, adding no check.
   * `fuzz()` and `fuzz(gen)` / `fuzz(gen, inv)` in `by { ... }` discharge an
@@ -75,13 +75,12 @@ Proof and demand code uses Honk syntax and types; it is ghost (erased before emi
     compile error.
 * **Expression and out-of-line function proofs (`by { ... }`)**:
   * `e by { ... }` evaluates `e` once at run time, keeping its type, value, and
-    lifetime, and discharges `e`'s obligations with `{ ... }`.
+    lifetime; `{ ... }` is evidence for the obligations §4.8 gives `e`.
   * `fn name(params) -> Ret by { ... }` (or trailing `by`) supplies evidence
     only for declared or inherited `ensures` of the matching body or demand
     in its namespace (`result`, parameters in scope). A body inherits demand
     evidence. Body obligations, even return refinements, cannot use it or
-    its proof facts: use expression or block evidence. `return by { ... }`
-    attaches evidence to a bare return.
+    its proof facts: use expression or statement evidence (§4.8).
 * **Refinement types (`T where P(it)`)**:
   subtype of `T` with predicate `P(it)`, including index refinements
   `i64 in a` (`0 <= it && it < a.len`) and `i64 upto a` (`0 <= it && it <= a.len`).

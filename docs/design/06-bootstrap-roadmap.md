@@ -38,7 +38,7 @@ Rust crates as appropriate):
 
 `honk0` throws the proof language away (`erase_proofs`, §6.1). `honkc`'s admit
 mode (`--admit`) keeps it and treats every proof as `by sorry`: each `by
-{ ... }`, `assert P by`, `calc` step, and `fuzz` discharge is assumed, not
+{ ... }`, `assert P; by`, `calc` step, and `fuzz` discharge is assumed, not
 checked, while contracts keep their meaning and are assumed wherever a proof
 would establish them (proofs §4). A `runtime_check()` discharge is not a
 proof and still checks at run time.
