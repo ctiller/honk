@@ -38,7 +38,7 @@ def main():
         caller = work / "caller.honk"
         caller.write_text(CALLER)
         command = [str(compiler), "fix-evidence", "--stdlib", str(stdlib),
-                   "--stdlib-sites", "--list", "--inline", "--show-unmapped",
+                   "--stdlib-sites", "--list", "--show-unmapped",
                    str(caller)]
         result = subprocess.run(command, cwd=work, capture_output=True,
                                 text=True, timeout=600)
