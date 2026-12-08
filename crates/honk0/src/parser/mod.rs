@@ -7,6 +7,7 @@ use crate::token::TType;
 
 pub mod capability;
 pub mod destructure;
+mod evidence;
 pub mod expr;
 pub mod fndecl;
 mod fstr;
@@ -45,6 +46,8 @@ pub struct Parser<'a, 'b> {
     pub in_fields: bool,
     pub stmt_level: bool,
     pub stmt_ended: bool,
+    /// The last `e⚠️` or `e🎲` node built (proofs §4.7).
+    pub last_mark: Option<NodeId>,
     /// The last parenthesized expression parsed, with its `(`.
     pub last_paren: Option<(NodeId, Line)>,
     pub had_error: bool,
@@ -90,6 +93,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             in_fields: false,
             stmt_level: false,
             stmt_ended: false,
+            last_mark: None,
             last_paren: None,
             had_error: false,
             bail_out: false,

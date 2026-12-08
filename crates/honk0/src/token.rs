@@ -58,6 +58,10 @@ pub enum TType {
     OrOr,
     Arrow,
     FatArrow,
+    /// `⚠️`, evidence `by runtime_check()` (proofs §4.7).
+    MarkCheck,
+    /// `🎲`, evidence `by fuzz()` (proofs §4.7).
+    MarkFuzz,
     Import,
     Namespace,
     Struct,
@@ -163,6 +167,8 @@ impl TType {
             Self::OrOr => "||",
             Self::Arrow => "->",
             Self::FatArrow => "=>",
+            Self::MarkCheck => "\u{26a0}\u{fe0f}",
+            Self::MarkFuzz => "\u{1f3b2}",
             Self::Import => "import",
             Self::Namespace => "namespace",
             Self::Struct => "struct",

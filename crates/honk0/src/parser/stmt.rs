@@ -94,6 +94,10 @@ impl<'a, 'b> Parser<'a, 'b> {
                 stmts.push(u);
                 continue;
             }
+            if self.starts_discharge() {
+                self.parse_discharge_stmt();
+                continue;
+            }
             let is_decl_or_control = match self.lex.token {
                 TType::Let
                 | TType::Var
@@ -163,8 +167,10 @@ impl<'a, 'b> Parser<'a, 'b> {
                     | TType::ShrEq => {
                         let op = self.lex.token;
                         self.advance();
+                        let e = self.erase_target_mark(e);
                         let rhs = self.parse_expr();
                         self.expect_context(TType::Semi, "assignment statement");
+                        self.skip_stmt_evidence();
                         // `[a, b] = …`, `Point { x, y } = …` (language §4.4).
                         if op == TType::Assign
                             && let Some(p) = self.expr_pattern(e)
@@ -184,7 +190,9 @@ impl<'a, 'b> Parser<'a, 'b> {
                         let op = self.lex.token;
                         self.advance();
                         self.expect_context(TType::Semi, "increment statement");
-                        let id = self.ast.new_node(NodeKind::IncDec { op, lhs: e }, s_line);
+                        self.skip_stmt_evidence();
+                        let lhs = self.erase_target_mark(e);
+                        let id = self.ast.new_node(NodeKind::IncDec { op, lhs }, s_line);
                         stmts.push(self.ast.finish(id, self.prev_loc()));
                         continue;
                     }
@@ -198,6 +206,11 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             if self.lex.token == TType::Semi {
                 self.advance();
+                if self.stmt_ended || self.ended_by_block(e) {
+                    self.reject_redundant_evidence();
+                } else {
+                    self.skip_stmt_evidence();
+                }
                 stmts.push(e);
                 continue;
             }
@@ -205,7 +218,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 tail = Some(e);
                 break;
             }
-            if is_block_ended(&self.ast.nodes[e].kind) {
+            if self.ended_by_block(e) {
                 stmts.push(e);
                 continue;
             }
@@ -284,128 +297,17 @@ impl<'a, 'b> Parser<'a, 'b> {
         let is_inv = self.is_contextual("invariant");
         let contract_ok = std::mem::take(&mut self.contract_ok);
         if self.starts_loop_contract() {
-            if !contract_ok {
-                let what = if is_inv { "invariant" } else { "decreases" };
-                self.fail_at(
-                    line,
-                    format!("{what} must come first in a loop body (§6.4)"),
-                );
-            }
-            self.advance();
-            let kind = if is_inv {
-                ContractKind::Invariant
-            } else {
-                ContractKind::Decreases
-            };
-            let expr = self.parse_expr();
-            self.expect(TType::Semi);
-            let id = self
-                .ast
-                .new_node(NodeKind::ContractStmt(Contract { kind, expr, line }), line);
-            return Some(self.ast.finish(id, self.prev_loc()));
+            return Some(self.parse_loop_contract(line, is_inv, contract_ok));
         }
 
         // A statement beginning with `assert` is always the statement
         // (language §14.1); no function is named `assert`.
         if self.is_contextual("assert") {
-            self.advance();
-            let saved = (self.stmt_level, self.stmt_ended);
-            (self.stmt_level, self.stmt_ended) = (false, false);
-            let mut expr = self.parse_expr();
-            (self.stmt_level, self.stmt_ended) = saved;
-            let mut by_block = None;
-            if let NodeKind::ProofBy {
-                expr: inner,
-                by_block: b,
-            } = self.ast.nodes[expr].kind
-            {
-                expr = inner;
-                by_block = Some(b);
-            } else if self.at_evidence() {
-                self.advance();
-                by_block = Some(self.parse_by_block());
-            }
-            self.expect(TType::Semi);
-            let id = self
-                .ast
-                .new_node(NodeKind::AssertStmt { expr, by_block }, line);
-            return Some(self.ast.finish(id, self.prev_loc()));
+            return Some(self.parse_assert(line));
         }
 
         if self.is_contextual("calc") && self.lex.next == TType::LCurly {
-            self.advance();
-            self.expect(TType::LCurly);
-            let mut steps = Vec::new();
-            while self.lex.token != TType::RCurly && self.lex.token != TType::Eof {
-                let step_line = self.loc();
-                let (lhs, op, rhs, by_block) = match self.lex.token {
-                    TType::Eq | TType::LtEq | TType::Lt | TType::GtEq | TType::Gt => {
-                        let op = self.lex.token;
-                        self.advance();
-                        let rhs_e = self.parse_expr();
-                        let (rhs, bb) = if let NodeKind::ProofBy { expr, by_block } =
-                            self.ast.nodes[rhs_e].kind
-                        {
-                            (expr, Some(by_block))
-                        } else if self.at_evidence() {
-                            self.advance();
-                            (rhs_e, Some(self.parse_by_block()))
-                        } else {
-                            (rhs_e, None)
-                        };
-                        (None, op, rhs, bb)
-                    }
-                    _ => {
-                        let e = self.parse_expr();
-                        let mut bb = None;
-                        let unpacked =
-                            if let NodeKind::ProofBy { expr, by_block } = self.ast.nodes[e].kind {
-                                bb = Some(by_block);
-                                expr
-                            } else if self.at_evidence() {
-                                self.advance();
-                                bb = Some(self.parse_by_block());
-                                e
-                            } else {
-                                e
-                            };
-                        if let NodeKind::Binary { op, lhs, rhs } = self.ast.nodes[unpacked].kind {
-                            if matches!(
-                                op,
-                                TType::Eq | TType::LtEq | TType::Lt | TType::GtEq | TType::Gt
-                            ) {
-                                (Some(lhs), op, rhs, bb)
-                            } else {
-                                self.fail(
-                                    "comparison operator (==, <=, <, >=, >) expected in calc step",
-                                );
-                                (Some(lhs), TType::Eq, rhs, bb)
-                            }
-                        } else {
-                            self.fail(
-                                "comparison operator (==, <=, <, >=, >) expected in calc step",
-                            );
-                            (None, TType::Eq, unpacked, bb)
-                        }
-                    }
-                };
-                if self.lex.token == TType::Semi {
-                    self.advance();
-                }
-                steps.push(CalcStep {
-                    op,
-                    lhs,
-                    rhs,
-                    by_block,
-                    line: step_line,
-                });
-            }
-            self.expect(TType::RCurly);
-            if self.lex.token == TType::Semi {
-                self.advance();
-            }
-            let id = self.ast.new_node(NodeKind::CalcStmt(steps), line);
-            return Some(self.ast.finish(id, self.prev_loc()));
+            return Some(self.parse_calc(line));
         }
 
         let is_rev = self.is_contextual("reveal");
@@ -433,6 +335,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         if matches!(self.lex.token, TType::Let | TType::Var) {
             let vd = self.parse_var_decl(false, false);
             self.expect_context(TType::Semi, "variable declaration");
+            self.skip_stmt_evidence();
             return Some(vd);
         }
 
@@ -469,6 +372,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             let b = self.parse_block_expr();
             if self.lex.token == TType::Semi {
                 self.advance();
+                self.reject_redundant_evidence();
             }
             b
         } else {
@@ -542,6 +446,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
         let rhs = self.parse_expr();
         self.expect_context(TType::Semi, "assignment statement");
+        self.skip_stmt_evidence();
         let mut names = Vec::new();
         for i in 0..targets.len() {
             names.push(format!("result#{}", i + 1));
@@ -689,18 +594,20 @@ impl<'a, 'b> Parser<'a, 'b> {
             | TType::ShrEq => {
                 let op = self.lex.token;
                 self.advance();
+                let lhs = self.erase_target_mark(e);
                 let rhs = self.parse_expr();
                 self.expect_context(TType::Semi, "assignment statement");
-                let id = self
-                    .ast
-                    .new_node(NodeKind::Assign { op, lhs: e, rhs }, line);
+                self.skip_stmt_evidence();
+                let id = self.ast.new_node(NodeKind::Assign { op, lhs, rhs }, line);
                 return self.ast.finish(id, self.prev_loc());
             }
             TType::Inc | TType::Dec => {
                 let op = self.lex.token;
                 self.advance();
                 self.expect_context(TType::Semi, "increment statement");
-                let id = self.ast.new_node(NodeKind::IncDec { op, lhs: e }, line);
+                self.skip_stmt_evidence();
+                let lhs = self.erase_target_mark(e);
+                let id = self.ast.new_node(NodeKind::IncDec { op, lhs }, line);
                 return self.ast.finish(id, self.prev_loc());
             }
             TType::Comma => {
@@ -710,9 +617,14 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
         if self.lex.token == TType::Semi {
             self.advance();
+            if self.stmt_ended || self.ended_by_block(e) {
+                self.reject_redundant_evidence();
+            } else {
+                self.skip_stmt_evidence();
+            }
             return e;
         }
-        if is_block_ended(&self.ast.nodes[e].kind) {
+        if self.ended_by_block(e) {
             return e;
         }
         self.fail(format!(
