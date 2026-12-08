@@ -229,7 +229,7 @@ fn stmt_evidence_scope(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
 
 // Whether statement e has an obligation of its own (§4.8): a loop
 // contract's claim, a discharge, an assignment's or `++`/`--`'s
-// arithmetic (language §6.2: signed or spec-code `+`, `-`, `*`; any
+// arithmetic (language §6.2: signed `+`, `-`, `*` outside spec code; any
 // integer `/`, `%`), or the discharge of a tracked value an assignment
 // overwrites. (Type invariants: honki defines no invariant struct.)
 fn stmt_covers(g: Prog&, a: hast::Ast&, e: i64) -> bool {
@@ -281,6 +281,9 @@ fn arith_ob(g: Prog&, t: i64, op: htok::Kind) -> bool {
     }
     if op == htok::Kind.Div || op == htok::Kind.Mod {
         return true;
+    }
+    if g.sctx > 0 {
+        return false;   // (spec code: nothing wraps or overflows, proofs §4.6)
     }
     if op == htok::Kind.Plus || op == htok::Kind.Minus || op == htok::Kind.Mul {
         return signed_ik(ik(g, t)) || is_spec_num(g, t);
@@ -349,7 +352,8 @@ fn judge_cover(g: Prog&, a: hast::Ast&, src: const u8[:]) {
     for e in 0..a.nodes.len {
         match a.nodes[e].e {
             ProofBy p => {
-                if p.evid >= 0 && e < g.nty.len && g.nty[e] >= 0 && !may_raise(g, a, p.expr) && dest_free(g, a, e, parent[e]) && !in_instance(g, e) {
+                if p.evid >= 0 && e < g.nty.len && g.nty[e] >= 0 && !may_raise(g, a, p.expr) && dest_free(g, a, src, parent, e, parent[e])
+                    && !in_instance(g, e) {
                     error(g, a.nodes[p.evid].pos, "evidence covers no obligation: nothing here demands it (proofs §4.8)");
                     return;
                 }
@@ -468,18 +472,50 @@ fn quiet_op(op: htok::Kind) -> bool {
 }
 
 // Whether converting evidence e's value where it goes (its parent p) has
-// no obligation: a let with no refinement, an argument of a function with
-// no refined parameter or of a builtin, or a statement.
-fn dest_free(g: Prog&, a: hast::Ast&, e: i64, p: i64) -> bool {
+// no obligation: a let with neither a refinement nor a limited array type,
+// an argument of a builtin or of a function with no refined or limited
+// parameter, an operator's operand, a statement, or a return (or body
+// tail) of a function whose result is neither refined nor limited.
+fn dest_free(g: Prog&, a: hast::Ast&, src: const u8[:], parent: const i64[:], e: i64, p: i64) -> bool {
     if p < 0 {
         return false;
     }
     match a.nodes[p].e {
-        VarDecl _ => {
-            return g.nx[p] < 0;
+        VarDecl v => {
+            return g.nx[p] < 0 && !(v.ty >= 0 && array_value(g, g.nty[e]));   // (an array given a declared type may be made a limited one)
         },
         Block b => {
-            return b.tail != e;
+            if b.tail != e {
+                return true;
+            }
+            let d = body_of(g, a, p);
+            return d >= 0 && result_free(g, a, src, d);
+        },
+        Binary _ => {
+            return true;
+        },
+        Unary _ => {
+            return true;
+        },
+        Return r => {
+            if r.vals.n != 1 {
+                return false;
+            }
+            var q = p;
+            while q >= 0 {
+                match a.nodes[q].e {
+                    FunVal _ => {
+                        return false;
+                    },
+                    _ => {},
+                }
+                let d = body_of(g, a, q);
+                if d >= 0 {
+                    return result_free(g, a, src, d);
+                }
+                q = parent[q];
+            }
+            return false;
         },
         Call c => {
             if g.nres[p] == R_BUILTIN {
@@ -490,7 +526,7 @@ fn dest_free(g: Prog&, a: hast::Ast&, e: i64, p: i64) -> bool {
             }
             let f = g.naux[p];
             for i in 0..g.fns[f].n {
-                if g.pinfo[g.fns[f].first + i].pred >= 0 {
+                if g.pinfo[g.fns[f].first + i].pred >= 0 || limited(g, g.pinfo[g.fns[f].first + i].ty) {
                     return false;
                 }
             }
@@ -512,13 +548,14 @@ fn calc_evidence(g: Prog&, a: hast::Ast&, src: const u8[:], step: hast::CalcStep
     g.in_by++;
     check(g, a, src, step.xevid, -1);
     g.in_by--;
+    let raises = may_raise(g, a, step.rhs);   // (the step is spec code, proofs §4.6)
     g.sctx--;
     if failed(g) {
         return;
     }
     if calls_runtime_check(a, src, step.xevid) {
         error(g, a.nodes[runtime_check_call(a, src, step.xevid)].pos, "runtime_check cannot discharge a calc step: a step is proof, not code (proofs §4.1)");
-    } else if !may_raise(g, a, step.rhs) && !in_instance(g, step.rhs) {
+    } else if !raises && !in_instance(g, step.rhs) {
         error(g, a.nodes[step.xevid].pos, "evidence covers no obligation: nothing here demands it (proofs §4.8)");
     }
 }
@@ -600,6 +637,56 @@ fn own_tail(a: hast::Ast&, e: i64) -> i64 {
         _ => {},
     }
     return -1;
+}
+
+// Whether t is a limited array type, which a value converts to with a
+// capacity check (language §3.3).
+fn limited(g: Prog&, t: i64) -> bool {
+    return t >= 0 && g.types[t].k == TK.Arr && g.types[t].b == A_LIMITED;
+}
+
+// Whether t is an array or slice type.
+fn array_value(g: Prog&, t: i64) -> bool {
+    return t >= 0 && (g.types[t].k == TK.Arr || g.types[t].k == TK.Array || g.types[t].k == TK.Slice || g.types[t].k == TK.Str);
+}
+
+// The function declaration whose body block is node b, or -1.
+fn body_of(g: Prog&, a: hast::Ast&, b: i64) -> i64 {
+    for d in 0..a.decls.len {
+        match a.decls[d].d {
+            Fn x => {
+                if x.f.body == b {
+                    return d;
+                }
+            },
+            _ => {},
+        }
+    }
+    return -1;
+}
+
+// Whether function declaration d's one result is neither refined nor
+// limited, so converting a value to it has no obligation.
+fn result_free(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64) -> bool {
+    match a.decls[d].d {
+        Fn x => {
+            if x.f.rets.n != 1 {
+                return false;
+            }
+            let pred, binder = refinement(g, a, src, hast::at(a, x.f.rets, 0));
+            if pred >= 0 {
+                return false;
+            }
+            for i in 0..g.fns.len {
+                if g.fns[i].decl == d && (g.fns[i].ret < 0 || limited(g, g.fns[i].ret)) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        _ => {},
+    }
+    return false;
 }
 
 // Whether node e is in a generic function's instance: covering nothing
