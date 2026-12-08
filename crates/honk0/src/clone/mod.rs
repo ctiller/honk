@@ -599,6 +599,9 @@ pub fn clone_node(ast: &mut Ast, id: NodeId, exp: &mut Option<&mut ExpansionClon
         NodeKind::SliceExpr { .. } => ast.nodes[new_id].cmp_view = ast.nodes[id].cmp_view,
         NodeKind::Block { .. } => {
             ast.nodes[new_id].expansion_boundary = ast.nodes[id].expansion_boundary;
+            if ast.surface.stmt_evid.contains(&id) {
+                ast.surface.stmt_evid.insert(new_id);
+            }
         }
         NodeKind::VarDecl { .. } => ast.nodes[new_id].reusable = ast.nodes[id].reusable,
         NodeKind::ConstFor { .. } => ast.nodes[new_id].bindings = ast.nodes[id].bindings.clone(),

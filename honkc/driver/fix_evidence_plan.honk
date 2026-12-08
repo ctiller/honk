@@ -9,8 +9,10 @@
 // reason); <len> is the file's length in bytes, and a to d byte offsets:
 // for insert, the span [a, b) the evidence goes after (b) and c the form
 // (0: `<e> by runtime_check()`, 1: `(<e> by runtime_check())`, 2: evidence at b
-// only, after a statement's `;` or a body, 3: `{ <stmt> } by
-// runtime_check()`, 4: `(<e>) by runtime_check()`); for remove and keep,
+// only, after a statement's `;` or a body, 4: `(<e>) by runtime_check()`,
+// 5: the mark `<e>⚠️` on an assignment's target, 6: `copy(<e>) by
+// runtime_check()` for a returned non-fixed local, which `<e> by` would
+// not move); for remove and keep,
 // the bytes [a, b) to delete and c, d the parentheses around the
 // expression to delete with them (-1: none).
 namespace fixev;
@@ -18,8 +20,10 @@ import os;
 import core.core_all;
 import front.token;
 import .fix_evidence;
+import .fix_evidence_types;
 import .fix_evidence_tokens;
 import .fix_evidence_judge;
+import .fix_evidence_ops;
 import be.ir.ir;
 
 fn kind_name(c: Cand) -> const u8[:] {
@@ -116,8 +120,6 @@ fn fail_cand(f: CFail) -> i64 {
         }
     }
     return other;
-} by {
-    runtime_check();
 }
 
 fn path_of(file: i64) -> const u8[:] {
@@ -145,8 +147,6 @@ fn line_out(out: u8[>..]&, file: i64, pos: i64, kind: const u8[:], action: const
         format(out, f" {why}");
     }
     out.push('\n');
-} by {
-    runtime_check();
 }
 
 // Whether candidate c (an open built-in check) can take `<e> by { ... }`
@@ -158,10 +158,14 @@ fn wrappable(c: Cand) -> bool {
         && written(c);
 }
 
-// The insert for statement st's evidence (ST_*): `{ <stmt> } by { ... }`
-// around an assignment, expression statement or return, `(<e> by { ... })`
-// around a declaration's initializer; false if it takes none.
-fn stmt_line(out: u8[>..]&, file: i64, pos: i64, kind: const u8[:], st: i64) -> bool {
+// The insert for candidate c's evidence when it is not an expression of
+// its own (proofs §4.8): an interpolated literal's for a check inside it;
+// for an assignment's or `++`/`--`'s own arithmetic, statement evidence
+// after its `;`; a mark on a place written through; expression evidence on
+// an assignment's right side (its conversion), a return's one value, an
+// expression statement, or a declaration's initializer. False if none.
+fn stmt_line(out: u8[>..]&, c: Cand, kind: const u8[:]) -> bool {
+    let st = c.stmt;
     if st < 0 {
         return false;
     }
@@ -170,37 +174,198 @@ fn stmt_line(out: u8[>..]&, file: i64, pos: i64, kind: const u8[:], st: i64) -> 
     if fi < 0 {
         return false;
     }
-    if x.kind == ST_WRAP || x.kind == ST_RET {
-        let s, e = span(fi, x.s, x.e);
-        if s < 0 {
-            return false;
-        }
-        line_out(out, file, pos, kind, "insert", s, semi_after(fi, e), 3, 0, "");
+    if in_string(fi, c.s) {
+        let t = tok_index(fi, c.s);
+        let s = F::toks()[t].pos;
+        let e = F::toks()[t].end;
+        line_out(out, c.file, c.s, kind, "insert", s, e, expr_form(fi, s, e), 0, "");
         return true;
     }
-    if x.kind == ST_DECL && x.xs >= 0 {
-        let s, e = span(fi, x.xs, x.xe);
-        if s < 0 {
-            return false;
-        }
-        // honkc rejects `f"..." by { ... }`: the value goes in a block.
-        let t = tok_index(fi, s);
-        if t >= 0 && F::toks()[t].kind == tok::Kind.FStrLit {
-            line_out(out, file, pos, kind, "insert", s, e, 3, 0, "");
+    if inner_value(c, x) {
+        return value_line(out, c, kind, fi, c.s, c.e);
+    }
+    if x.kind == ST_DECL || x.kind == ST_RET {
+        return x.xs >= 0 && value_line(out, c, kind, fi, x.xs, x.xe);
+    }
+    if x.kind != ST_WRAP {
+        return false;
+    }
+    match core::Core::nodes()[x.node].kind {
+        Assign a => {
+            if c.place && c.kind != CK_ASSIGN {
+                let s, e = span(fi, c.s, c.e);
+                if s < 0 {
+                    return false;
+                }
+                line_out(out, c.file, c.s, kind, "insert", s, e, 5, 0, "");
+                return true;
+            }
+            // A compound operator's arithmetic: statement evidence. An `=`
+            // or `.=` converts its value: evidence on the value (judged by
+            // owner, fix_evidence_judge.honk).
+            if a.op != core::TType.Assign && a.op != core::TType.DotAssign {
+                let s, e = span(fi, x.s, x.e);
+                if s < 0 {
+                    return false;
+                }
+                line_out(out, c.file, c.s, kind, "insert", s, semi_after(fi, e), 2, 0, "");
+                return true;
+            }
+            return x.xs >= 0 && value_line(out, c, kind, fi, x.xs, x.xe);
+        },
+        IncDec _ => {
+            if c.place && c.kind != CK_INCDEC {
+                let s, e = span(fi, c.s, c.e);
+                if s < 0 {
+                    return false;
+                }
+                line_out(out, c.file, c.s, kind, "insert", s, e, 5, 0, "");
+                return true;
+            }
+            let s, e = span(fi, x.s, x.e);
+            if s < 0 {
+                return false;
+            }
+            line_out(out, c.file, c.s, kind, "insert", s, semi_after(fi, e), 2, 0, "");
             return true;
+        },
+        Return _ => {
+            return false;
+        },   // (several values: which one's is not known here)
+        _ => {},
+    }
+    return value_line(out, c, kind, fi, x.s, x.e);
+}
+
+// Whether statement x's value names a local of an array type neither
+// fixed nor limited (which `return a by ...` copies implicitly):
+// `return a` moves it, `return a by ...` is not known to (language §4.1;
+// docs/findings/evidence-on-moved-local.md), so the evidence goes on a copy.
+// The name is looked up among the variables declared in x's function
+// before it (erase lowers the return and leaves the written node unbound).
+fn unfixed_local(x: Stmt) -> bool {
+    if x.val < 0 {
+        return false;
+    }
+    let node = core::Core::nodes()[x.val];
+    let name = match node.kind {
+        Ident id => core::text(id.name),
+        _ => "",
+    };
+    if name.len == 0 {
+        return false;
+    }
+    var rs = -1;
+    var re = -1;
+    for r in F::fns() {
+        if r.f == x.fn_id && r.file == x.file {
+            rs = r.rs;
+            re = r.re;
+            break;
         }
-        line_out(out, file, pos, kind, "insert", s, e, if F::toks()[tok_index(fi, s)].kind == tok::Kind.Match || F::toks()[tok_index(fi, s)].kind == tok::Kind.If {
-            4
-        } else if needs_parens(fi, s, e) {
-            1
-        } else {
-            0
-        }, 0, "");
-        return true;
+    }
+    let at = off_of(node.line);
+    var ty = -1;
+    var best = -1;
+    for d in core::Core::vardefs() {
+        if d.line.file_idx == x.file && d.ty >= 0 && core::text(d.name) == name {
+            let o = off_of(d.line);
+            if o >= rs && o <= at && (rs >= 0 || d.is_param) && o > best {
+                best = o;
+                ty = d.ty;
+            }
+        }
+    }
+    let k, arr = akind_of(ty);
+    return arr && k != core::ArrayKind.Fixed && k != core::ArrayKind.Limited;
+}
+
+// Whether candidate c is an expression strictly inside statement x's
+// value (a struct literal's field value), whose evidence goes on c.
+fn inner_value(c: Cand, x: Stmt) -> bool {
+    if c.node < 0 || x.xs < 0 || c.s < x.xs || c.e > x.xe || (c.s == x.xs && c.e == x.xe) {
+        return false;
+    }
+    return match core::Core::nodes()[c.node].kind {
+        VarDecl _ => false,
+        _ => true,
+    };
+}
+
+// Expression evidence on the expression spanning [xs, xe].
+fn value_line(out: u8[>..]&, c: Cand, kind: const u8[:], fi: i64, xs: i64, xe: i64) -> bool {
+    let s, e = span(fi, xs, xe);
+    if s < 0 {
+        return false;
+    }
+    line_out(out, c.file, c.s, kind, "insert", s, e, cand_form(c, fi, s, e), 0, "");
+    return true;
+}
+
+// The form of candidate c's expression evidence on [s, e): on a copy for
+// a returned non-fixed local, else as expr_form.
+fn cand_form(c: Cand, fi: i64, s: i64, e: i64) -> i64 {
+    let st = if c.stmt >= 0 {
+        c.stmt
+    } else {
+        stmt_at(c.file, c.s, c.fn_id)
+    };
+    // (A return of a refined result reaches here as erase's declaration of
+    // the value; `let b = a;` of a non-fixed local is otherwise rejected.)
+    let k = if st >= 0 {
+        F::stmts()[st].kind
+    } else {
+        ST_NONE
+    };
+    // A value that must stay a place takes a mark: a marked place is
+    // still a place (proofs §4.7), `v by ...` is not said to be.
+    if st >= 0 && F::stmts()[st].xs >= 0 && F::stmts()[st].val >= 0 && postfix(F::stmts()[st].val) && keeps_place(F::stmts()[st]) {
+        let vs, ve = span(fi, F::stmts()[st].xs, F::stmts()[st].xe);
+        if vs == s && ve == e {
+            return 5;
+        }
+    }
+    if (k == ST_RET || k == ST_DECL) && F::stmts()[st].xs >= 0 && unfixed_local(F::stmts()[st]) {
+        let vs, ve = span(fi, F::stmts()[st].xs, F::stmts()[st].xe);
+        if vs == s && ve == e {
+            return 6;
+        }
+    }
+    return expr_form(fi, s, e);
+}
+
+// Whether statement x binds a reference to its value: `.=`, `let r .=`,
+// or a return from a function whose result is a reference.
+fn keeps_place(x: Stmt) -> bool {
+    match core::Core::nodes()[x.node].kind {
+        Assign a => {
+            return a.op == core::TType.DotAssign;
+        },
+        VarDecl v => {
+            return v.by_ref;
+        },
+        Return _ => {
+            if x.fn_id >= 0 {
+                let rs = core::Core::functions()[x.fn_id].rets;
+                return core::len(rs) == 1 && plain_ref(core::at(rs, 0));
+            }
+        },
+        _ => {},
     }
     return false;
-} by {
-    runtime_check();
+}
+
+// The form of expression evidence on [s, e): parenthesized as a whole for
+// an `if` or `match`, around itself where the evidence would bind wider.
+fn expr_form(fi: i64, s: i64, e: i64) -> i64 {
+    let k = F::toks()[tok_index(fi, s)].kind;
+    return if k == tok::Kind.Match || k == tok::Kind.If {
+        4
+    } else if needs_parens(fi, s, e) {
+        1
+    } else {
+        0
+    };
 }
 
 // The plan's lines for the unproven obligations with no `by`.
@@ -226,15 +391,9 @@ fn plan_insert(out: u8[>..]&) {
                 if s < 0 {
                     line_out(out, c.file, c.s, kind, "skip", c.s, c.e, 0, 0, "unparsed");
                 } else {
-                    line_out(out, c.file, c.s, kind, "insert", s, e, if F::toks()[tok_index(fi, s)].kind == tok::Kind.Match || F::toks()[tok_index(fi, s)].kind == tok::Kind.If {
-                        4
-                    } else if needs_parens(fi, s, e) {
-                        1
-                    } else {
-                        0
-                    }, 0, "");
+                    line_out(out, c.file, c.s, kind, "insert", s, e, cand_form(c, fi, s, e), 0, "");
                 }
-            } else if !stmt_line(out, c.file, c.s, kind, c.stmt) {
+            } else if !stmt_line(out, c, kind) {
                 line_out(out, c.file, c.s, kind, "skip", c.s, c.e, 0, 0, "statement");
             }
             continue;
@@ -279,34 +438,39 @@ fn plan_insert(out: u8[>..]&) {
         } else if c.kind == CK_FNDEC {
             line_out(out, c.file, c.s, kind, "insert", e, e, 2, 0, "");
         } else {
-            line_out(out, c.file, c.s, kind, "insert", s, e, if F::toks()[tok_index(fi, s)].kind == tok::Kind.Match || F::toks()[tok_index(fi, s)].kind == tok::Kind.If {
-                4
-            } else if needs_parens(fi, s, e) {
-                1
-            } else {
-                0
-            }, 0, "");
+            line_out(out, c.file, c.s, kind, "insert", s, e, cand_form(c, fi, s, e), 0, "");
         }
     }
-    // The open checks at no candidate.
+    // The open checks at no candidate; the contracts left unproven at
+    // none (a refined result's, reported at its return), but ensures.
     for u in F::unmapped_at() {
-        let off = off_of(core::Line { line: u.line, file_idx: u.file, col: u.col });
-        let f = fn_at(u.file, off);
-        let k = code_name(u.kind, u.arg0);
-        let v = verdict_at(u.file, off);
-        let p = path_of(u.file);
-        if off < 0 || f < 0 {
-            format(out, f"{p}:{u.line}:{u.col}: {k} skip 0 0 0 0 0 unmapped\n");
-        } else if v == V_OK {
-            line_out(out, u.file, off, k, "skip", off, off, 0, 0, "covered");
-        } else if v == V_BY {
-            line_out(out, u.file, off, k, "skip", off, off, 0, 0, "by");
-        } else if !stmt_line(out, u.file, off, k, stmt_at(u.file, off, f)) {
-            line_out(out, u.file, off, k, "skip", off, off, 0, 0, "statement");
+        unmapped_line(out, u, u.kind);
+    }
+    for u in F::fails() {
+        if u.kind != CF_ENSURES && fail_cand(u) < 0 {
+            unmapped_line(out, u, 100 + u.kind);
         }
     }
-} by {
-    runtime_check();
+}
+
+// The insert for obligation u (of code why) at no candidate: by its
+// statement (stmt_line).
+fn unmapped_line(out: u8[>..]&, u: CFail, why: i64) {
+    let off = off_of(core::Line { line: u.line, file_idx: u.file, col: u.col });
+    let f = fn_at(u.file, off);
+    let k = code_name(why, u.arg0);
+    let v = verdict_at(u.file, off);
+    let p = path_of(u.file);
+    if off < 0 || f < 0 {
+        format(out, f"{p}:{u.line}:{u.col}: {k} skip 0 0 0 0 0 unmapped\n");
+    } else if v == V_OK {
+        line_out(out, u.file, off, k, "skip", off, off, 0, 0, "covered");
+    } else if v == V_BY {
+        line_out(out, u.file, off, k, "skip", off, off, 0, 0, "by");
+    } else if !stmt_line(out, Cand { node: -1, kind: CK_OTHER, file: u.file, s: off, e: off, fn_id: f, scope_id: 0, place: false, seen: true, open: true,
+        why: why, arg0: u.arg0, next: -1, stmt: stmt_at(u.file, off, f) }, k) {
+        line_out(out, u.file, off, k, "skip", off, off, 0, 0, "statement");
+    }
 }
 
 // Whether node n's kind binds as tightly as a postfix expression.
@@ -319,8 +483,6 @@ fn postfix(n: i64) -> bool {
         Ident _ => true,
         _ => false,
     };
-} by {
-    runtime_check();
 }
 
 // Whether block n (a block proof's) holds one statement or value whose
@@ -334,8 +496,6 @@ fn unwrap_block(n: i64) -> bool {
         },
         _ => false,
     };
-} by {
-    runtime_check();
 }
 
 fn keep_around(file: i64, line: i64, col: i64, ensures: bool) {
@@ -348,8 +508,6 @@ fn keep_around(file: i64, line: i64, col: i64, ensures: bool) {
             F::bys()[i].open = true;
         }
     }
-} by {
-    runtime_check();
 }
 
 // The plan's lines for the `by { runtime_check(); }` sites (--remove):
@@ -415,8 +573,6 @@ fn plan_remove(out: u8[>..]&) {
         }
         line_out(out, b.file, b.rs, "by", "remove", ds, de, po, pc, "");
     }
-} by {
-    runtime_check();
 }
 
 // The plan (fix_evidence.honk's sites after the judgment) into out, and
@@ -464,6 +620,4 @@ fn make_plan(out: u8[>..]&) {
         }
     }
     format(out, f"; {F::fails().len} contracts unproven, {nf} at no site; {F::sc().outside_open} open checks out of scope\n");
-} by {
-    runtime_check();
 }

@@ -109,7 +109,13 @@ impl Parser<'_, '_> {
                 by_block = Some(self.parse_by_block());
             }
         } else {
-            let mut prop = self.parse_expr();
+            // (a body block's `by` is the proof's evidence, read below, not
+            // evidence on the block)
+            let mut prop = if self.lex.token == TType::LCurly {
+                self.parse_block_expr()
+            } else {
+                self.parse_expr()
+            };
             if let NodeKind::ProofBy {
                 expr: inner,
                 by_block: bb,

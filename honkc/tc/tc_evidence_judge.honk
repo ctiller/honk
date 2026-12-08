@@ -1,0 +1,491 @@
+// Evidence covering no obligation is a compile error (proofs §4.8), judged
+// once every body is checked, on the typed copy of each function body
+// (FnSpec.body) and conservatively: expression evidence on what has no
+// operation that can raise one (may_raise), going where no refinement may
+// be (dest_free), covers none; statement evidence covers the statement's
+// own operation (stmt_covers). Generic bodies are not judged: what one
+// instance's types oblige, another's may not.
+namespace evjudge;
+import core.core;
+import demand.core;
+import core.list;
+import core.sym;
+import core.core_ast;
+import core.core_ast_diag;
+import core.core_ast_decls;
+import front.clone;
+import front.clone_walk;
+import proof.proof_state;
+import .tc_resources;
+
+fn judge_evidence() {
+    var stmt_ev: i64[>..] = [];   // (a statement evidence's `by` block, whether it covers an obligation)
+    for id in 0..core::fnspecs_len() {
+        let spec = core::spec_at(id);
+        if spec.body < 0 || spec.is_fun_val || core::len(spec.bindings) > 0 || in_generic(spec.sf) {
+            continue;
+        }
+        if judge_body(spec.body, spec.sf, stmt_ev) {
+            return;
+        }
+    }
+    // (one `by` after a multiple assignment covers each target's)
+    var i = 0;
+    while i < stmt_ev.len {
+        if stmt_ev[i + 1] == 0 {
+            report(stmt_ev[i], "statement evidence covers no obligation of this statement (proofs §4.8)");
+            return;
+        }
+        i += 2;
+    }
+}
+
+// Whether function f, or one it is nested in, is generic.
+fn in_generic(f: i64) -> bool {
+    var c = f;
+    while c >= 0 {
+        if core::len(core::Core::functions()[c].generics) > 0 {
+            return true;
+        }
+        c = core::Core::functions()[c].outer;
+    }
+    return false;
+}
+
+// Judges the evidence in body; true when it reported an error.
+fn judge_body(body: i64, f: i64, stmt_ev: i64[>..]&) -> bool {
+    var stack: i64[>..] = [body];
+    var par: i64[>..] = [-1];
+    while stack.len > 0 {
+        let n = stack[stack.len - 1];
+        let p = par[par.len - 1];
+        stack.resize(stack.len - 1);
+        par.resize(par.len - 1);
+        if judge_node(n, p, f, body, stmt_ev) {
+            return true;
+        }
+        match core::Core::nodes()[n].kind {
+            FnDecl _ => {
+                continue;
+            },   // (judged in its own specs)
+            FunVal _ => {
+                continue;
+            },
+            _ => {},
+        }
+        let mark = core::Core::scratch().len;
+        clone::children(n) {
+            ch => core::Core::scratch().push(ch);
+        };
+        let kids = core::close(mark);
+        for i in 0..core::len(kids) {
+            let c = core::at(kids, i);
+            if c >= 0 {
+                stack.push(c);
+                par.push(n);
+            }
+        }
+    }
+    return false;
+}
+
+// Judges the evidence on node n (its parent p), if any, noting statement
+// evidence in stmt_ev; true when it reported an error.
+fn judge_node(n: i64, p: i64, f: i64, body: i64, stmt_ev: i64[>..]&) -> bool {
+    if !discharge_ok(n) {
+        return true;
+    }
+    let bn = by_node_of(n);
+    if bn < 0 {
+        return false;
+    }
+    let ev = core::Core::pairs()[bn].b;
+    if ev < 0 {
+        return false;
+    }
+    if is_stmt_evidence(ev) {
+        let covers = if stmt_covers(n) {
+            1
+        } else {
+            0
+        };
+        var i = 0;
+        while i < stmt_ev.len && stmt_ev[i] != ev {
+            i += 2;
+        }
+        if i < stmt_ev.len {
+            stmt_ev[i + 1] = stmt_ev[i + 1] | covers;
+        } else {
+            stmt_ev.push(ev);
+            stmt_ev.push(covers);
+        }
+        return false;
+    }
+    if core::Core::nodes()[n].expr_type < 0 || may_raise(n) {
+        return false;
+    }
+    var target = false;
+    if p >= 0 {
+        match core::Core::nodes()[p].kind {
+            Assign a => {
+                target = a.lhs == n;
+            },
+            IncDec x => {
+                target = x.lhs == n;
+            },
+            _ => {},
+        }
+    }
+    if target || dest_free(n, p, f, body) {
+        report(ev, "evidence covers no obligation: nothing here demands it (proofs §4.8)");
+        return true;
+    }
+    return false;
+}
+
+// The evidence pair (erase's node_info by_node) of n, or of the node it
+// was cloned from (the typed body is a copy, tc/tc_calls_body.honk); -1
+// for none.
+fn by_node_of(n: i64) -> i64 {
+    for m in [n, clone::origin_of(n)] {
+        if m < pr::Pr::node_info().len && pr::Pr::node_info()[m].by_node >= 0 {
+            return pr::Pr::node_info()[m].by_node;
+        }
+    }
+    return -1;
+}
+
+// `discharge p;`, the call `p.#discharge()` (front/erase_discharge.honk):
+// p is tracked. False when it reported an error.
+fn discharge_ok(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        Call c => {
+            match core::Core::nodes()[c.callee].kind {
+                Dot d => {
+                    let t = core::Core::nodes()[d.obj].expr_type;
+                    if is_discharge(d.name) && t >= 0 && !resources::linear(t) {
+                        report(d.obj, "discharge takes a tracked local or parameter (proofs §4.1)");
+                        return false;
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return true;
+}
+
+fn is_discharge(name: i64) -> bool {
+    let t = core::text(name);
+    let d = "#discharge";
+    return t.len >= d.len && t[..d.len] == d;
+}
+
+fn is_stmt_evidence(ev: i64) -> bool {
+    for b in core::Core::stmt_evid() {
+        if b == ev {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn report(ev: i64, msg: const u8[:]) {
+    let l = core::Core::nodes()[ev].line;
+    var d = core::diag_default();
+    d.file_idx = l.file_idx;
+    d.line = l.line;
+    d.col = l.col;
+    d.message = core::intern(msg);
+    d.text = d.message;
+    core::report(d);
+}
+
+// Whether a statement's own operation has an obligation (§4.8): an
+// assignment over a tracked place discharges it, and integer arithmetic
+// may overflow or divide by zero.
+fn stmt_covers(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        Assign a => {
+            let t = core::Core::nodes()[a.lhs].expr_type;
+            if a.op == core::TType.Assign || a.op == core::TType.DotAssign {
+                return t < 0 || resources::linear(t) || in_invariant_struct(a.lhs);
+            }
+            let op = if a.op == core::TType.PlusEq {
+                core::TType.Plus
+            } else if a.op == core::TType.MinusEq {
+                core::TType.Minus
+            } else if a.op == core::TType.MulEq {
+                core::TType.Mul
+            } else if a.op == core::TType.DivEq {
+                core::TType.Div
+            } else if a.op == core::TType.ModEq {
+                core::TType.Mod
+            } else {
+                core::TType.Eof
+            };
+            return arith_ob(t, op);
+        },
+        IncDec x => {
+            return arith_ob(core::Core::nodes()[x.lhs].expr_type, core::TType.Plus);
+        },
+        _ => {},
+    }
+    return true;
+}
+
+// Whether place e is a field of a struct with an invariant, which writing
+// it obliges.
+fn in_invariant_struct(e: i64) -> bool {
+    match core::Core::nodes()[e].kind {
+        Dot d => {
+            let t = core::Core::nodes()[d.obj].expr_type;
+            if t >= 0 {
+                match core::Core::types()[strip_ref(t)].kind {
+                    Struct st => {
+                        let name = core::Core::structs()[st.st].name;
+                        if name < pr::Pr::sym_info().len && core::len(pr::Pr::sym_info()[name].st_invariants) > 0 {
+                            return true;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            return in_invariant_struct(d.obj);
+        },
+        Index x => {
+            return in_invariant_struct(x.obj);
+        },
+        _ => {},
+    }
+    return false;
+}
+
+fn strip_ref(t: i64) -> i64 {
+    match core::Core::types()[t].kind {
+        Ref r => {
+            return r.sub;
+        },
+        _ => {},
+    }
+    return t;
+}
+
+// Whether integer arithmetic op on type t carries an obligation (language
+// §6.2, proofs §4.6); true where t is not known.
+fn arith_ob(t: i64, op: core::TType) -> bool {
+    if t < 0 {
+        return true;
+    }
+    match core::Core::types()[t].kind {
+        PrimInt p => {
+            if op == core::TType.Div || op == core::TType.Mod {
+                return true;
+            }
+            if op == core::TType.Plus || op == core::TType.Minus || op == core::TType.Mul {
+                return p.v != core::IntStorage.U8 && p.v != core::IntStorage.U16 && p.v != core::IntStorage.U32 && p.v != core::IntStorage.U64;
+            }
+            return false;
+        },
+        PrimFloat _ => {
+            return false;
+        },
+        PrimBool => {
+            return false;
+        },
+        _ => {},
+    }
+    return true;
+}
+
+// Whether evaluating e may raise an obligation; true for what is not
+// known to raise none.
+fn may_raise(e: i64) -> bool {
+    if e < 0 {
+        return false;
+    }
+    let o = clone::origin_of(e);
+    if (e < pr::Pr::node_info().len && pr::Pr::node_info()[e].cast_type >= 0) || (o < pr::Pr::node_info().len && pr::Pr::node_info()[o].cast_type >= 0) {
+        return true;
+    }
+    let t = core::Core::nodes()[e].expr_type;
+    match core::Core::nodes()[e].kind {
+        IntLit _ => {
+            return false;
+        },
+        FltLit _ => {
+            return false;
+        },
+        StrLit _ => {
+            return false;
+        },
+        BoolLit _ => {
+            return false;
+        },
+        NullLit => {
+            return false;
+        },
+        SelfRef => {
+            return false;
+        },
+        Ident _ => {
+            return false;
+        },
+        Dot d => {
+            return may_raise(d.obj);
+        },
+        StructLit x => {
+            for i in 0..core::len(x.inits) {
+                if may_raise(core::Core::inits()[core::at(x.inits, i)].val) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        ArrayLit x => {
+            if x.fill_val >= 0 || x.fill_count >= 0 || x.cap_expr >= 0 {
+                return true;
+            }
+            for i in 0..core::len(x.elems) {
+                if may_raise(core::at(x.elems, i)) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        Unary u => {
+            if u.op == core::TType.Minus && arith_ob(t, core::TType.Minus) {
+                return true;
+            }
+            return may_raise(u.expr);
+        },
+        Binary b => {
+            if quiet_op(b.op) || ((b.op == core::TType.Plus || b.op == core::TType.Minus || b.op == core::TType.Mul) && !arith_ob(t, b.op)) {
+                return may_raise(b.lhs) || may_raise(b.rhs);
+            }
+            return true;
+        },
+        _ => {},
+    }
+    return true;
+}
+
+// Operators no operand values make fail (language §6.2: shift counts
+// are masked).
+fn quiet_op(op: core::TType) -> bool {
+    return op == core::TType.Eq || op == core::TType.Neq || op == core::TType.Lt || op == core::TType.Gt
+        || op == core::TType.LtEq || op == core::TType.GtEq || op == core::TType.AndAnd || op == core::TType.OrOr
+        || op == core::TType.BitAnd || op == core::TType.BitOr || op == core::TType.Xor || op == core::TType.Shl
+        || op == core::TType.Shr;
+}
+
+// Whether converting e's value where it goes (its parent p, in function
+// f's body) has no obligation: a let with no declared type, an argument of
+// a function with no refined or limited parameter, an operator's operand,
+// an unrefined place's assignment, a statement of a block, or a return or
+// the body's tail where f's result is neither refined nor limited.
+fn dest_free(e: i64, p: i64, f: i64, body: i64) -> bool {
+    if p < 0 {
+        return false;
+    }
+    match core::Core::nodes()[p].kind {
+        VarDecl v => {
+            return v.ty < 0 && core::len(v.names) == 1 && user_name(core::at(v.names, 0));
+        },
+        Block b => {
+            if b.tail != e {
+                return true;
+            }
+            return p == body && result_free(f);
+        },
+        Call c => {
+            var cf = core::Core::nodes()[p].fnref;
+            let ci = core::Core::nodes()[p].call_info;
+            if cf < 0 && ci >= 0 && core::Core::callinfos()[ci].spec_ >= 0 {
+                cf = core::spec_at(core::Core::callinfos()[ci].spec_).sf;
+            }
+            if cf < 0 || cf >= core::Core::functions().len {
+                return false;
+            }
+            if cf < pr::Pr::fn_info().len && pr::Pr::fn_info()[cf].twin_of >= 0 {
+                cf = pr::Pr::fn_info()[cf].twin_of;   // (a checked call's twin, front/runtime_checks.honk)
+            }
+            let ps = core::Core::functions()[cf].params;
+            for i in 0..core::len(ps) {
+                if !conv_free(core::Core::params()[core::at(ps, i)].ty) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        Binary _ => {
+            return true;
+        },
+        Unary _ => {
+            return true;
+        },
+        Return r => {
+            return core::len(r.vals) == 1 && result_free(f);
+        },
+        Assign a => {
+            return a.rhs == e && (a.op == core::TType.Assign || a.op == core::TType.DotAssign) && !in_invariant_struct(a.lhs)
+                && conv_free(core::Core::nodes()[a.lhs].expr_type) && !resources::linear(strip_ref(core::Core::nodes()[a.lhs].expr_type));
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether function f's one result is a type converting to which has no
+// obligation (a return's or its body's tail value goes there).
+fn result_free(f: i64) -> bool {
+    let rs = core::Core::functions()[f].rets;
+    return core::len(rs) == 1 && conv_free(core::at(rs, 0));
+}
+
+// Whether converting a value to type t has no obligation: t is known,
+// not refined, not a limited array (a capacity check, language §3.3), and
+// not a pool-relative link.
+fn conv_free(t: i64) -> bool {
+    if t < 0 || pr::is_refined_type(t) || unresolved(t) {
+        return false;
+    }
+    match core::Core::types()[t].kind {
+        Ref r => {
+            if r.has_len {
+                return false;   // (a pool-relative link: its offset must fit, language §3.8)
+            }
+        },
+        _ => {},
+    }
+    match core::Core::types()[strip_ref(t)].kind {
+        Array a => {
+            return a.akind != core::ArrayKind.Limited;
+        },
+        _ => {},
+    }
+    return true;
+}
+
+// Whether name was written in the source: a compiler-made local (`#...`,
+// erase's lowering of a return, front/runtime_contracts.honk) may carry
+// a refinement it checks.
+fn user_name(name: i64) -> bool {
+    let t = core::text(name);
+    return t.len > 0 && t[0] != '#' && t[0] != 0x1f;
+}
+
+// Whether type t is a name not resolved in place (an alias may refine it).
+fn unresolved(t: i64) -> bool {
+    match core::Core::types()[t].kind {
+        Unresolved _ => {
+            return true;
+        },
+        Generic _ => {
+            return true;
+        },
+        _ => {},
+    }
+    return false;
+}

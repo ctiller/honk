@@ -71,3 +71,68 @@ pub(super) fn unrefine_formals(ast: &mut Ast, f: FnId) {
         }
     }
 }
+
+/// Records the functions a parameter's type may refine or limit (an
+/// untyped or a generic one may), whose arguments' conversions the evidence
+/// judge counts as obligations, and those whose one result's does not
+/// (typecheck/resources/evidence_judge.rs).
+pub(super) fn record_refined(ast: &mut Ast) {
+    for f in 0..ast.functions.len() {
+        let sf = &ast.functions[f];
+        let refined = sf.params.iter().any(|p| match p.ty {
+            None => true,
+            Some(ty) => conv_obliges(ast, ty, &sf.ns),
+        });
+        if refined {
+            ast.surface.refined_params.insert(f);
+        }
+        if let [ret] = sf.rets[..]
+            && !conv_obliges(ast, ret, &sf.ns)
+        {
+            ast.surface.free_results.insert(f);
+        }
+    }
+}
+
+/// Whether converting a value to type `ty` may oblige: `ty` may be refined,
+/// or is a limited array (a capacity check, language §3.3) or a
+/// pool-relative reference, optional or not (an offset check, §3.9).
+fn conv_obliges(ast: &Ast, ty: TypeId, ns: &str) -> bool {
+    may_refine(ast, ty, ns) || limited(ast, ty, ns, &mut HashSet::new())
+}
+
+fn limited(ast: &Ast, ty: TypeId, ns: &str, seen: &mut HashSet<TypeId>) -> bool {
+    if !seen.insert(ty) {
+        return false;
+    }
+    match &ast.types[ty].kind {
+        TypeKind::Array { akind, .. } => *akind == crate::token::ArrayKind::Limited,
+        TypeKind::Ref {
+            len_storage: Some(_),
+            ..
+        } => true,
+        TypeKind::Ref { sub, .. } | TypeKind::Refined { base: sub, .. } => {
+            limited(ast, *sub, ns, seen)
+        }
+        TypeKind::Unresolved { name, ns: q, .. } => {
+            let lookup = if q.is_empty() { ns } else { q };
+            crate::resolve::lookup_alias(ast, name, lookup, false)
+                .is_some_and(|a| limited(ast, ast.aliases[a].ty, &ast.aliases[a].ns, seen))
+        }
+        _ => false,
+    }
+}
+
+fn may_refine(ast: &Ast, ty: TypeId, ns: &str) -> bool {
+    if let TypeKind::Ref { sub, .. } | TypeKind::Slice { sub } | TypeKind::Array { sub, .. } =
+        ast.types[ty].kind
+        && may_refine(ast, sub, ns)
+    {
+        return true;
+    }
+    matches!(
+        ast.types[ty].kind,
+        TypeKind::Generic { .. } | TypeKind::Refined { .. }
+    ) || !refinements::predicates(ast, ty, ns, &mut HashSet::new()).is_empty()
+        || refinements::generic_alias(ast, ty, ns, &mut HashSet::new())
+}

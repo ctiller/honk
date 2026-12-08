@@ -70,6 +70,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     let by_line = self.loc();
                     self.advance();
                     let by_block = self.parse_by_block();
+                    self.block_evidence(b, by_block);
                     b = self
                         .ast
                         .new_node(NodeKind::ProofBy { expr: b, by_block }, by_line);
@@ -172,6 +173,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     let by_line = self.loc();
                     self.advance();
                     let by_block = self.parse_by_block();
+                    self.block_evidence(lhs, by_block);
                     lhs = self.ast.new_node(
                         NodeKind::ProofBy {
                             expr: lhs,

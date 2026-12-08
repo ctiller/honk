@@ -58,6 +58,7 @@ impl Parser<'_, '_> {
     pub fn parse_postfix_mark(&mut self, e: NodeId) -> NodeId {
         let at = self.loc();
         let by_block = self.parse_mark_block();
+        self.block_evidence(e, by_block);
         let id = self
             .ast
             .new_node(NodeKind::ProofBy { expr: e, by_block }, at);
@@ -72,12 +73,40 @@ impl Parser<'_, '_> {
         crate::parser::stmt::is_block_ended(&self.ast.nodes[e].kind) && self.last_mark != Some(e)
     }
 
-    /// A mark at an assignment target is erased: honk0 checks no proofs.
-    pub fn erase_target_mark(&self, e: NodeId) -> NodeId {
-        match self.ast.nodes[e].kind {
-            NodeKind::ProofBy { expr, .. } if self.last_mark == Some(e) => expr,
-            _ => e,
+    /// A mark on an assignment target (proofs §4.7) stays a ProofBy, which
+    /// erasing proofs unwraps to the place; on a plain name it covers no
+    /// obligation.
+    pub fn unmark_target(&mut self, e: NodeId) -> NodeId {
+        if self.last_mark != Some(e) {
+            return e;
         }
+        if let NodeKind::ProofBy { expr, by_block } = self.ast.nodes[e].kind
+            && matches!(self.ast.nodes[expr].kind, NodeKind::Ident { .. })
+        {
+            self.covers_nothing(
+                by_block,
+                "evidence covers no obligation: nothing here demands it",
+            );
+            return expr;
+        }
+        e
+    }
+
+    /// Evidence on a block is an error (proofs §4.8): it attaches to the
+    /// construct demanding it, `{ let m = n; m⚠️ }`.
+    pub fn block_evidence(&mut self, e: NodeId, by_block: NodeId) {
+        if matches!(self.ast.nodes[e].kind, NodeKind::Block { .. }) {
+            self.covers_nothing(
+                by_block,
+                "a block takes no evidence: attach it to the construct demanding it",
+            );
+        }
+    }
+
+    fn covers_nothing(&mut self, ev: NodeId, what: &str) {
+        let at = self.ast.nodes[ev].line;
+        let msg = format!("{what} (proofs §4.8)");
+        self.ast.surface.deferred.push((at, msg));
     }
 
     /// The statement evidence after a `;` just read (`semi`, language
@@ -100,10 +129,43 @@ impl Parser<'_, '_> {
         Some(self.parse_by_block())
     }
 
-    /// Statement evidence on a declaration, assignment, `++`/`--`, or
-    /// expression statement is parsed and erased: honk0 checks no proofs.
-    pub fn skip_stmt_evidence(&mut self) {
-        self.parse_stmt_evidence();
+    /// Statement evidence on a declaration or expression statement covers
+    /// no obligation of the statement's own (proofs §4.8): an error,
+    /// reported after parsing.
+    pub fn reject_stmt_evidence(&mut self) {
+        if let Some(ev) = self.parse_stmt_evidence() {
+            self.covers_nothing(
+                ev,
+                "statement evidence covers no obligation of a declaration or expression statement",
+            );
+        }
+    }
+
+    /// The statement evidence after an assignment's or `++`/`--`'s `;`, if
+    /// any, on statement `st`: `st` wrapped in a ProofBy that erasing
+    /// proofs unwraps as it does expression evidence, its `by` block noted
+    /// in `stmt_evid` for the evidence judge (typecheck/evidence_judge.rs).
+    pub fn stmt_evidence_for(&mut self, st: NodeId) -> NodeId {
+        let ev = self.parse_stmt_evidence();
+        self.with_stmt_evidence(st, ev)
+    }
+
+    pub fn with_stmt_evidence(&mut self, st: NodeId, ev: Option<NodeId>) -> NodeId {
+        let Some(by_block) = ev else { return st };
+        self.ast.surface.stmt_evid.insert(by_block);
+        let at = self.ast.nodes[st].line;
+        let pb = self
+            .ast
+            .new_node(NodeKind::ProofBy { expr: st, by_block }, at);
+        self.ast.finish(pb, self.prev_loc())
+    }
+
+    /// Statement evidence on a destructuring assignment: not defined yet.
+    pub fn destructure_evidence(&mut self) {
+        let line = self.loc();
+        if self.parse_stmt_evidence().is_some() {
+            self.not_implemented(line, "statement evidence on a destructuring assignment");
+        }
     }
 
     /// `by` or a mark after a redundant `;` is a parse error (§14.1).
@@ -121,14 +183,39 @@ impl Parser<'_, '_> {
             && self.peek_next_next_type() == TType::Semi
     }
 
-    /// `discharge p;` parses, then is rejected until it is implemented.
-    pub fn parse_discharge_stmt(&mut self) {
+    /// `discharge p;` (proofs §4.1): the call `p.#discharge()`, which moves
+    /// `p` in to drop it (erase_proofs/discharge.rs), with its statement
+    /// evidence.
+    pub fn parse_discharge_stmt(&mut self) -> NodeId {
         let line = self.loc();
         self.advance();
-        self.expect_ident();
+        let at_p = self.loc();
+        let name = self.expect_ident();
         self.expect(TType::Semi);
-        self.parse_stmt_evidence();
-        self.not_implemented(line, "a discharge statement");
+        let ns = self.current_ns.clone();
+        let p = self.ast.new_node(NodeKind::Ident { name, ns }, at_p);
+        let p = self.ast.finish(p, at_p);
+        let callee = self.ast.new_node(
+            NodeKind::Dot {
+                obj: p,
+                name: crate::erase_proofs::DISCHARGE.to_owned(),
+                ns: String::new(),
+                incomplete: false,
+            },
+            at_p,
+        );
+        let callee = self.ast.finish(callee, at_p);
+        let call = self.ast.new_node(
+            NodeKind::Call {
+                callee,
+                tyargs: Vec::new(),
+                args: Vec::new(),
+                trailing: None,
+            },
+            line,
+        );
+        let call = self.ast.finish(call, self.prev_loc());
+        self.stmt_evidence_for(call)
     }
 
     fn not_implemented(&mut self, at: Line, what: &str) {
@@ -193,12 +280,20 @@ impl Parser<'_, '_> {
                 TType::Eq | TType::LtEq | TType::Lt | TType::GtEq | TType::Gt => {
                     let op = self.lex.token;
                     self.advance();
-                    (None, op, self.parse_expr())
+                    let r = self.parse_expr();
+                    let r = match self.ast.nodes[r].kind {
+                        NodeKind::ProofBy { expr, by_block } => {
+                            self.calc_rhs_evidence(expr, Some(by_block))
+                        }
+                        _ => r,
+                    };
+                    (None, op, r)
                 }
                 _ => {
                     let mut e = self.parse_expr();
-                    if let NodeKind::ProofBy { expr, .. } = self.ast.nodes[e].kind {
-                        self.not_implemented(step_line, "evidence before a calc step's ';'");
+                    let mut ev = None;
+                    if let NodeKind::ProofBy { expr, by_block } = self.ast.nodes[e].kind {
+                        ev = Some(by_block);
                         e = expr;
                     }
                     match self.ast.nodes[e].kind {
@@ -208,7 +303,7 @@ impl Parser<'_, '_> {
                                 TType::Eq | TType::LtEq | TType::Lt | TType::GtEq | TType::Gt
                             ) =>
                         {
-                            (Some(lhs), op, rhs)
+                            (Some(lhs), op, self.calc_rhs_evidence(rhs, ev))
                         }
                         _ => {
                             self.fail(
@@ -242,5 +337,57 @@ impl Parser<'_, '_> {
         }
         let id = self.ast.new_node(NodeKind::CalcStmt(steps), line);
         self.ast.finish(id, self.prev_loc())
+    }
+
+    /// Evidence before a calc step's `;` (language §14.1): expression
+    /// evidence on the step's right side, covering its operations (proofs
+    /// §4.8); on a name or literal it covers nothing.
+    fn calc_rhs_evidence(&mut self, rhs: NodeId, ev: Option<NodeId>) -> NodeId {
+        let Some(by_block) = ev else { return rhs };
+        if spec_quiet(self.ast, rhs) {
+            self.covers_nothing(
+                by_block,
+                "evidence covers no obligation: nothing here demands it",
+            );
+            return rhs;
+        }
+        let at = self.ast.nodes[by_block].line;
+        let pb = self.ast.new_node(
+            NodeKind::ProofBy {
+                expr: rhs,
+                by_block,
+            },
+            at,
+        );
+        self.ast.finish(pb, self.prev_loc())
+    }
+}
+
+/// Whether spec expression `e` raises nothing (proofs §4.6): names and
+/// literals, and operators other than `/` and `%` on such operands, which in
+/// spec code neither wrap nor overflow.
+fn spec_quiet(ast: &Ast, e: NodeId) -> bool {
+    quiet_syntax(ast, e)
+        || match ast.nodes[e].kind {
+            NodeKind::Binary { op, lhs, rhs } => {
+                !matches!(op, TType::Div | TType::Mod)
+                    && spec_quiet(ast, lhs)
+                    && spec_quiet(ast, rhs)
+            }
+            NodeKind::Unary { expr, .. } => spec_quiet(ast, expr),
+            _ => false,
+        }
+}
+
+/// Whether `e` is a name, a literal, or a field of one: no operation.
+fn quiet_syntax(ast: &Ast, e: NodeId) -> bool {
+    match &ast.nodes[e].kind {
+        NodeKind::Ident { .. }
+        | NodeKind::IntLit { .. }
+        | NodeKind::FltLit { .. }
+        | NodeKind::BoolLit(_)
+        | NodeKind::StrLit { .. } => true,
+        NodeKind::Dot { obj, .. } => quiet_syntax(ast, *obj),
+        _ => false,
     }
 }

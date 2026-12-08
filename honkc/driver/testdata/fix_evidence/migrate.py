@@ -25,7 +25,6 @@ def main():
     parser.add_argument("--stdlib", default="stdlib")
     parser.add_argument("--root", action="append", nargs="+", required=True)
     parser.add_argument("--plans", type=Path, required=True)
-    parser.add_argument("--inline", action="store_true")
     args = parser.parse_args()
     args.plans.mkdir(parents=True, exist_ok=False)
     compiler = str(Path(args.honkc).resolve())
@@ -40,7 +39,7 @@ def main():
             for line in text.splitlines():
                 if " skip " in line and not line.endswith((" covered", " by")):
                     print(f"Review: {line}")
-        run([*base, "--apply", *(["--inline"] if args.inline else []), *plans])
+        run([*base, "--apply", *plans])
 
 
 if __name__ == "__main__":
