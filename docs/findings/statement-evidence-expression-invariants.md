@@ -1,6 +1,6 @@
 # Statement evidence on an expression statement that mutates an invariant
 
-Proofs §4.8 says statement evidence covers the statement's own claim or
+Proofs §4.8 (`docs/design/04.8-evidence-scope.md`) says statement evidence covers the statement's own claim or
 operation, including "the type-invariant checks of what it mutates, at
 the statement's end". honki, honkc and honk0 reject statement evidence on
 every expression statement while parsing ("statement evidence covers no
