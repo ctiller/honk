@@ -23,5 +23,11 @@ Possible answers include `return a; by ...` as statement evidence, or
 
 Until this is decided, `honkc fix-evidence` writes
 `return copy(a) by runtime_check();`
-(honkc/driver/fix_evidence_plan.honk, `returns_unfixed_local`). Both
+(honkc/driver/fix_evidence_plan.honk, `unfixed_local`). Both
 checkers accept that form, and it prints the same output.
+
+The choice has a runtime cost. Restoring local evidence in the ports and
+benchmarks put `copy(...)` on six returns of growable locals, three of
+them in `bench/honk/respond.honk`, because the conversion to the result
+type needs evidence. If `return s by ...` moved `s`, those copies would go
+away.
