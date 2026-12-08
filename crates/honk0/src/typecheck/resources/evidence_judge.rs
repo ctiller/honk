@@ -20,7 +20,8 @@ pub fn judge_evidence(ast: &mut Ast) {
         if spec.is_fun_val || !spec.bindings.is_empty() || in_generic(ast, spec.sf) {
             continue;
         }
-        if let Some((at, msg)) = judge_body(ast, body, &mut stmt_ev) {
+        let f = spec.sf;
+        if let Some((at, msg)) = judge_body(ast, body, f, &mut stmt_ev) {
             report(ast, at, msg);
             return;
         }
@@ -53,11 +54,12 @@ fn report(ast: &mut Ast, at: NodeId, msg: &str) {
 fn judge_body(
     ast: &Ast,
     body: NodeId,
+    f: FnId,
     stmt_ev: &mut Vec<(NodeId, bool)>,
 ) -> Option<(NodeId, &'static str)> {
     let mut stack: Vec<(NodeId, Option<NodeId>)> = vec![(body, None)];
     while let Some((n, p)) = stack.pop() {
-        if let Some(err) = judge_node(ast, n, p, stmt_ev) {
+        if let Some(err) = judge_node(ast, (n, p), (f, body), stmt_ev) {
             return Some(err);
         }
         if matches!(
@@ -73,12 +75,12 @@ fn judge_body(
     None
 }
 
-/// Judges the evidence on node `n` (its parent `p`), if any, noting
-/// statement evidence in `stmt_ev`.
+/// Judges the evidence on node `n` (its parent `p`, in function `f`'s
+/// `body`), if any, noting statement evidence in `stmt_ev`.
 fn judge_node(
     ast: &Ast,
-    n: NodeId,
-    p: Option<NodeId>,
+    (n, p): (NodeId, Option<NodeId>),
+    (f, body): (FnId, NodeId),
     stmt_ev: &mut Vec<(NodeId, bool)>,
 ) -> Option<(NodeId, &'static str)> {
     if let Some(obj) = untracked_discharge(ast, n) {
@@ -104,7 +106,7 @@ fn judge_node(
         NodeKind::Assign { lhs, .. } | NodeKind::IncDec { lhs, .. } => lhs == n,
         _ => false,
     });
-    if target || p.is_some_and(|p| dest_free(ast, n, p)) {
+    if target || p.is_some_and(|p| dest_free(ast, n, p, (f, body))) {
         return Some((
             ev,
             "evidence covers no obligation: nothing here demands it (proofs §4.8)",
@@ -259,15 +261,20 @@ fn quiet_op(op: TType) -> bool {
     )
 }
 
-/// Whether converting `e`'s value where it goes (its parent `p`) has no
-/// obligation: a `let` with no declared type, an argument of a function
-/// with no refined parameter, or a statement of a block.
-fn dest_free(ast: &Ast, e: NodeId, p: NodeId) -> bool {
+/// Whether converting `e`'s value where it goes (its parent `p`, in
+/// function `f`'s `body`) has no obligation: a `let` with no declared type,
+/// an argument of a function with no refined or limited parameter, an
+/// operator's operand, an unrefined place's assignment, a statement of a
+/// block, or a return or the body's tail where `f`'s result is neither
+/// refined nor limited.
+fn dest_free(ast: &Ast, e: NodeId, p: NodeId, (f, body): (FnId, NodeId)) -> bool {
     match &ast.nodes[p].kind {
         NodeKind::VarDecl {
             ty: None, names, ..
         } => names.len() == 1 && user_name(&names[0]),
-        NodeKind::Block { tail, .. } => *tail != Some(e),
+        NodeKind::Block { tail, .. } => {
+            *tail != Some(e) || (p == body && ast.surface.free_results.contains(&f))
+        }
         NodeKind::Call { .. } => {
             let node = &ast.nodes[p];
             let spec_fn = || {
@@ -275,11 +282,40 @@ fn dest_free(ast: &Ast, e: NodeId, p: NodeId) -> bool {
                 Some(ast.fnspecs[spec].sf)
             };
             match node.fnref.or_else(spec_fn) {
-                Some(f) if f < ast.functions.len() => !ast.surface.refined_params.contains(&f),
+                Some(cf) if cf < ast.functions.len() => !ast.surface.refined_params.contains(&cf),
                 _ => false,
             }
         }
+        NodeKind::Binary { .. } | NodeKind::Unary { .. } => true,
+        NodeKind::Return { vals, from, .. } => {
+            vals.len() == 1 && from.is_empty() && ast.surface.free_results.contains(&f)
+        }
+        NodeKind::Assign { op, lhs, rhs } => {
+            let lhs = *lhs;
+            *rhs == e
+                && matches!(op, TType::Assign | TType::DotAssign)
+                && !in_invariant_struct(ast, lhs)
+                && ast.nodes[lhs]
+                    .expr_type
+                    .is_some_and(|t| conv_free(ast, t) && !super::is_linear(ast, strip_ref(ast, t)))
+        }
         _ => false,
+    }
+}
+
+/// Whether converting a value to type `t` has no obligation: `t` is known,
+/// was not refined, and is not a limited array (a capacity check, language
+/// §3.3).
+fn conv_free(ast: &Ast, t: TypeId) -> bool {
+    let s = strip_ref(ast, t);
+    let refined = &ast.surface.refined_types;
+    if refined.contains(&t) || refined.contains(&s) {
+        return false;
+    }
+    match &ast.types[s].kind {
+        TypeKind::Unresolved { .. } | TypeKind::Generic { .. } => false,
+        TypeKind::Array { akind, .. } => *akind != crate::token::ArrayKind::Limited,
+        _ => true,
     }
 }
 

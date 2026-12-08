@@ -393,6 +393,7 @@ pub fn erase_proofs(ast: &mut Ast) {
     // 1. Unwrap TypeKind::Refined in ast.types and aliases
     for tid in 0..ast.types.len() {
         if matches!(ast.types[tid].kind, TypeKind::Refined { .. }) {
+            ast.surface.refined_types.insert(tid);
             let mut cur = tid;
             let mut cq = ast.types[tid].cq;
             let mut tracked = ast.types[tid].tracked;

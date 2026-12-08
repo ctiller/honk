@@ -344,7 +344,7 @@ impl Parser<'_, '_> {
     /// §4.8); on a name or literal it covers nothing.
     fn calc_rhs_evidence(&mut self, rhs: NodeId, ev: Option<NodeId>) -> NodeId {
         let Some(by_block) = ev else { return rhs };
-        if quiet_syntax(self.ast, rhs) {
+        if spec_quiet(self.ast, rhs) {
             self.covers_nothing(
                 by_block,
                 "evidence covers no obligation: nothing here demands it",
@@ -361,6 +361,22 @@ impl Parser<'_, '_> {
         );
         self.ast.finish(pb, self.prev_loc())
     }
+}
+
+/// Whether spec expression `e` raises nothing (proofs §4.6): names and
+/// literals, and operators other than `/` and `%` on such operands, which in
+/// spec code neither wrap nor overflow.
+fn spec_quiet(ast: &Ast, e: NodeId) -> bool {
+    quiet_syntax(ast, e)
+        || match ast.nodes[e].kind {
+            NodeKind::Binary { op, lhs, rhs } => {
+                !matches!(op, TType::Div | TType::Mod)
+                    && spec_quiet(ast, lhs)
+                    && spec_quiet(ast, rhs)
+            }
+            NodeKind::Unary { expr, .. } => spec_quiet(ast, expr),
+            _ => false,
+        }
 }
 
 /// Whether `e` is a name, a literal, or a field of one: no operation.

@@ -184,10 +184,15 @@ pub struct Surface {
     /// Each node a `by` or mark was erased from, and that `by` block, for
     /// the evidence judge after typing (proofs §4.8).
     pub evidence_of: HashMap<NodeId, NodeId>,
-    /// The functions a refinement, an untyped or a generic parameter may
-    /// make an argument's conversion oblige, kept from before refinements
-    /// are erased, with their checking twins.
+    /// The functions a refined, limited-array, untyped or generic parameter
+    /// may make an argument's conversion oblige, kept from before
+    /// refinements are erased, with their checking twins.
     pub refined_params: HashSet<FnId>,
+    /// The functions with one result, of a type converting to which has no
+    /// obligation: neither refined nor a limited array.
+    pub free_results: HashSet<FnId>,
+    /// The types that were refinements before they were erased.
+    pub refined_types: HashSet<TypeId>,
     /// The structs declaring an invariant, kept from before invariants are
     /// erased.
     pub invariant_structs: HashSet<super::StructId>,
