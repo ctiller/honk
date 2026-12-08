@@ -10,6 +10,7 @@ use crate::ast::*;
 use crate::clone::{children, origin_of};
 use crate::diag::Diagnostic;
 use crate::token::{IntStorage, TType};
+use std::collections::HashMap;
 
 pub fn judge_evidence(ast: &mut Ast) {
     // (a statement evidence's `by` block, whether it covers an obligation)
@@ -58,8 +59,13 @@ fn judge_body(
     stmt_ev: &mut Vec<(NodeId, bool)>,
 ) -> Option<(NodeId, &'static str)> {
     let mut stack: Vec<(NodeId, Option<NodeId>)> = vec![(body, None)];
+    // (each node visited and its parent: where a block's value goes)
+    let mut ups: HashMap<NodeId, NodeId> = HashMap::new();
     while let Some((n, p)) = stack.pop() {
-        if let Some(err) = judge_node(ast, (n, p), (f, body), stmt_ev) {
+        if let Some(p) = p {
+            ups.insert(n, p);
+        }
+        if let Some(err) = judge_node(ast, (n, p), (f, body, &ups), stmt_ev) {
             return Some(err);
         }
         if matches!(
@@ -80,7 +86,7 @@ fn judge_body(
 fn judge_node(
     ast: &Ast,
     (n, p): (NodeId, Option<NodeId>),
-    (f, body): (FnId, NodeId),
+    (f, body, ups): (FnId, NodeId, &HashMap<NodeId, NodeId>),
     stmt_ev: &mut Vec<(NodeId, bool)>,
 ) -> Option<(NodeId, &'static str)> {
     if let Some(obj) = untracked_discharge(ast, n) {
@@ -106,7 +112,7 @@ fn judge_node(
         NodeKind::Assign { lhs, .. } | NodeKind::IncDec { lhs, .. } => lhs == n,
         _ => false,
     });
-    if target || p.is_some_and(|p| dest_free(ast, n, p, (f, body))) {
+    if target || p.is_some_and(|p| dest_free(ast, n, p, (f, body, ups))) {
         return Some((
             ev,
             "evidence covers no obligation: nothing here demands it (proofs §4.8)",
@@ -236,8 +242,44 @@ fn may_raise(ast: &Ast, e: NodeId) -> bool {
                     && !arith_ob(ast, t, *op));
             !quiet || may_raise(ast, *lhs) || may_raise(ast, *rhs)
         }
+        NodeKind::Call { callee, args, .. } => call_raises(ast, e, *callee, args),
         _ => true,
     }
+}
+
+/// The function call `p` calls, if known.
+fn callee_of(ast: &Ast, p: NodeId) -> Option<FnId> {
+    let node = &ast.nodes[p];
+    let spec_fn = || {
+        let spec = node.call_info.as_ref()?.spec?;
+        Some(ast.fnspecs[spec].sf)
+    };
+    node.fnref
+        .or_else(spec_fn)
+        .filter(|&cf| cf < ast.functions.len())
+}
+
+/// Whether call `e` may raise an obligation: one not known to call a
+/// function with neither a `requires`, a `decreases`, nor a refined or
+/// limited parameter, or whose callee or arguments may raise one. (A
+/// call's evidence covers its `requires` and arguments, never the callee's
+/// body.)
+fn call_raises(ast: &Ast, e: NodeId, callee: NodeId, args: &[NodeId]) -> bool {
+    let Some(cf) = callee_of(ast, e) else {
+        return true;
+    };
+    let fd = &ast.functions[cf];
+    // (a checked call's twin checks its callee's `requires`, runtime_checks.rs)
+    fd.name.contains("#rc")
+        || in_generic(ast, cf)
+        || ast.surface.refined_params.contains(&cf)
+        || fd
+            .params
+            .iter()
+            .any(|p| !p.ty.is_some_and(|t| conv_free(ast, t)))
+        || !ast.surface.quiet_calls.contains(&cf)
+        || may_raise(ast, callee)
+        || args.iter().any(|&a| may_raise(ast, a))
 }
 
 /// Operators no operand values make fail (language §6.2: shift counts are
@@ -267,24 +309,32 @@ fn quiet_op(op: TType) -> bool {
 /// operator's operand, an unrefined place's assignment, a statement of a
 /// block, or a return or the body's tail where `f`'s result is neither
 /// refined nor limited.
-fn dest_free(ast: &Ast, e: NodeId, p: NodeId, (f, body): (FnId, NodeId)) -> bool {
+fn dest_free(
+    ast: &Ast,
+    e: NodeId,
+    p: NodeId,
+    (f, body, ups): (FnId, NodeId, &HashMap<NodeId, NodeId>),
+) -> bool {
+    // (another block's value, or an `if`'s, goes where the block's does)
+    let onward = || {
+        ups.get(&p)
+            .is_some_and(|&q| dest_free(ast, p, q, (f, body, ups)))
+    };
     match &ast.nodes[p].kind {
         NodeKind::VarDecl {
             ty: None, names, ..
         } => names.len() == 1 && user_name(&names[0]),
         NodeKind::Block { tail, .. } => {
-            *tail != Some(e) || (p == body && ast.surface.free_results.contains(&f))
+            *tail != Some(e)
+                || if p == body {
+                    ast.surface.free_results.contains(&f)
+                } else {
+                    onward()
+                }
         }
+        NodeKind::IfExpr { cond, .. } => *cond == e || onward(),
         NodeKind::Call { .. } => {
-            let node = &ast.nodes[p];
-            let spec_fn = || {
-                let spec = node.call_info.as_ref()?.spec?;
-                Some(ast.fnspecs[spec].sf)
-            };
-            match node.fnref.or_else(spec_fn) {
-                Some(cf) if cf < ast.functions.len() => !ast.surface.refined_params.contains(&cf),
-                _ => false,
-            }
+            callee_of(ast, p).is_some_and(|cf| !ast.surface.refined_params.contains(&cf))
         }
         NodeKind::Binary { .. } | NodeKind::Unary { .. } => true,
         NodeKind::Return { vals, from, .. } => {

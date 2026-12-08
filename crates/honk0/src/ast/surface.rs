@@ -188,6 +188,10 @@ pub struct Surface {
     /// may make an argument's conversion oblige, kept from before
     /// refinements are erased, with their checking twins.
     pub refined_params: HashSet<FnId>,
+    /// The functions with neither a `requires` nor a `decreases`, kept from
+    /// before contracts are erased: a call of one raises no obligation of
+    /// its own for evidence to cover.
+    pub quiet_calls: HashSet<FnId>,
     /// The functions with one result, of a type converting to which has no
     /// obligation: neither refined nor a limited array.
     pub free_results: HashSet<FnId>,

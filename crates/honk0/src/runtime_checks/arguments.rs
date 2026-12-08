@@ -86,6 +86,13 @@ pub(super) fn record_refined(ast: &mut Ast) {
         if refined {
             ast.surface.refined_params.insert(f);
         }
+        if sf
+            .contracts
+            .iter()
+            .all(|c| c.kind == crate::ast::ContractKind::Ensures)
+        {
+            ast.surface.quiet_calls.insert(f);
+        }
         if let [ret] = sf.rets[..]
             && !conv_obliges(ast, ret, &sf.ns)
         {

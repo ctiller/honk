@@ -101,6 +101,13 @@ impl Parser<'_, '_> {
                 "a block takes no evidence: attach it to the construct demanding it",
             );
         }
+        // (the inner evidence owns e's obligations, proofs §4.8)
+        if matches!(self.ast.nodes[e].kind, NodeKind::ProofBy { .. }) {
+            self.covers_nothing(
+                by_block,
+                "evidence covers no obligation: nothing here demands it",
+            );
+        }
     }
 
     fn covers_nothing(&mut self, ev: NodeId, what: &str) {
