@@ -94,8 +94,9 @@ pub(super) fn record_refined(ast: &mut Ast) {
     }
 }
 
-/// Whether converting a value to type `ty` may oblige: `ty` may be refined
-/// or is a limited array (a capacity check, language §3.3).
+/// Whether converting a value to type `ty` may oblige: `ty` may be refined,
+/// or is a limited array (a capacity check, language §3.3) or a
+/// pool-relative reference, optional or not (an offset check, §3.9).
 fn conv_obliges(ast: &Ast, ty: TypeId, ns: &str) -> bool {
     may_refine(ast, ty, ns) || limited(ast, ty, ns, &mut HashSet::new())
 }
@@ -106,6 +107,10 @@ fn limited(ast: &Ast, ty: TypeId, ns: &str, seen: &mut HashSet<TypeId>) -> bool 
     }
     match &ast.types[ty].kind {
         TypeKind::Array { akind, .. } => *akind == crate::token::ArrayKind::Limited,
+        TypeKind::Ref {
+            len_storage: Some(_),
+            ..
+        } => true,
         TypeKind::Ref { sub, .. } | TypeKind::Refined { base: sub, .. } => {
             limited(ast, *sub, ns, seen)
         }

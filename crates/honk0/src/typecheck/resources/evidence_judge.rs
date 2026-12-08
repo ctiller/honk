@@ -304,9 +304,13 @@ fn dest_free(ast: &Ast, e: NodeId, p: NodeId, (f, body): (FnId, NodeId)) -> bool
 }
 
 /// Whether converting a value to type `t` has no obligation: `t` is known,
-/// was not refined, and is not a limited array (a capacity check, language
-/// §3.3).
+/// was not refined, and is neither a limited array (a capacity check,
+/// language §3.3) nor a pool-relative reference, optional or not (an
+/// offset check, §3.9).
 fn conv_free(ast: &Ast, t: TypeId) -> bool {
+    if is_rel_ref(&ast.types[t]) {
+        return false;
+    }
     let s = strip_ref(ast, t);
     let refined = &ast.surface.refined_types;
     if refined.contains(&t) || refined.contains(&s) {
