@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 mod bindings;
 mod calls;
 mod discharge;
+mod evidence_judge;
 mod follows;
 mod length_facts;
 mod place_state;
@@ -532,5 +533,8 @@ pub fn check(ast: &mut Ast) {
     }
     for (l, message) in errors {
         ast.report(Diagnostic::new(l.file_idx, l.line, l.col, message));
+    }
+    if ast.diagnostics.is_empty() {
+        evidence_judge::judge_evidence(ast); // (proofs §4.8)
     }
 }

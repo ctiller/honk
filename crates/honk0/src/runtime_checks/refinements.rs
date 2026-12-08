@@ -27,7 +27,13 @@ fn scopes(ast: &Ast, id: NodeId, by: Option<NodeId>, out: &mut HashMap<NodeId, N
             return;
         }
         NodeKind::ProofBy { expr, by_block } => {
-            scopes(ast, expr, Some(by_block), out);
+            // (statement evidence covers no conversion: proofs §4.8)
+            let inner = if ast.surface.stmt_evid.contains(&by_block) {
+                by
+            } else {
+                Some(by_block)
+            };
+            scopes(ast, expr, inner, out);
             scopes(ast, by_block, None, out);
             return;
         }
