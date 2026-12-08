@@ -176,11 +176,7 @@ pub(crate) fn forwarder(
 ) -> FnId {
     let sf = ast.functions[f].clone();
     let line = sf.line;
-    let args = sf
-        .params
-        .iter()
-        .map(|p| ident(ast, &p.name, line))
-        .collect();
+    let args = sf.params.iter().map(|p| forward(ast, p, line)).collect();
     let callee = ast.new_node(
         NodeKind::Ident {
             name: sf.name.clone(),
@@ -231,6 +227,25 @@ pub(crate) fn forwarder(
         n.function_map.entry(tw.name).or_default().push(fid);
     }
     fid
+}
+
+/// Parameter `p` named as an argument forwarding it; a variable-length
+/// array taken by value is passed on as `copy(p)`: it is not copied
+/// implicitly (language §4.1).
+fn forward(ast: &mut Ast, p: &Param, line: Line) -> NodeId {
+    let arg = ident(ast, &p.name, line);
+    let Some(mut t) = p.ty else { return arg };
+    let excl = ast.types[t].excl;
+    while let TypeKind::Refined { base, .. } = ast.types[t].kind {
+        t = base;
+    }
+    match ast.types[t].kind {
+        TypeKind::Array { akind, .. } if akind != crate::token::ArrayKind::Fixed && !excl => {
+            let callee = ident(ast, "copy", line);
+            call(ast, callee, vec![arg], line)
+        }
+        _ => arg,
+    }
 }
 
 pub(crate) fn int(ast: &mut Ast, val: i64, line: Line) -> NodeId {
@@ -334,9 +349,18 @@ impl Checks<'_> {
         for c in kids {
             self.calls(ast, c, ns, at);
         }
+        self.call_site(ast, id, ns, at);
+    }
+
+    /// Call `id` runs through its callee's twin when that has a `requires`
+    /// or a refined parameter, the checks' evidence at `at`.
+    fn call_site(&mut self, ast: &mut Ast, id: NodeId, ns: &str, at: NodeId) {
         let NodeKind::Call { callee, .. } = ast.nodes[id].kind else {
             return;
         };
+        if ast.surface.fliterals.contains(&id) {
+            return; // (an interpolated literal's `str`: parser/fstr.rs)
+        }
         let (name, qns) = match &ast.nodes[callee].kind {
             NodeKind::Ident { name, ns: q } => (name.clone(), q.clone()),
             NodeKind::Dot { name, .. } => (name.clone(), String::new()),
@@ -383,6 +407,9 @@ impl Checks<'_> {
         }
         let twin = forwarder(ast, f, suffix, stmts, None);
         arguments::unrefine_formals(ast, twin);
+        if ast.surface.refined_params.contains(&f) {
+            ast.surface.refined_params.insert(twin);
+        }
         twin
     }
 
@@ -415,10 +442,16 @@ impl Checks<'_> {
                 self.typed = typed;
                 return;
             }
-            // A calc step is proof, not code (proofs §4.1).
+            // A calc step is proof, not code (proofs §4.1), and so is the
+            // evidence before its `;` (language §14.1).
             NodeKind::CalcStmt(steps) => {
                 for s in &steps {
-                    if let Some(at) = runtime_check_in(ast, s.by_block) {
+                    let before = match ast.nodes[s.rhs].kind {
+                        NodeKind::ProofBy { by_block, .. } => Some(by_block),
+                        _ => None,
+                    };
+                    let rc = runtime_check_in(ast, before);
+                    if let Some(at) = rc.or_else(|| runtime_check_in(ast, s.by_block)) {
                         if self.typed {
                             let error = deferred_error(ast, at, CALC_STEP.to_owned());
                             ast.nodes[id] = ast.nodes[error].clone();
@@ -431,16 +464,34 @@ impl Checks<'_> {
                     }
                 }
             }
-            NodeKind::Call { callee, .. } if forbid.is_some() => {
-                if is_runtime_check_name(ast, callee) {
-                    let p = forbid.unwrap_or_default();
+            NodeKind::ProofBy { expr, by_block } => {
+                if let Some(at) = runtime_check_in(ast, Some(by_block)) {
+                    if !ast.surface.stmt_evid.contains(&by_block) {
+                        self.calls(ast, expr, ns, at);
+                    } else if crate::erase_proofs::is_discharge_call(ast, expr) {
+                        // Statement evidence covers the statement's own
+                        // operation only (proofs §4.8).
+                        self.call_site(ast, expr, ns, at);
+                    }
+                }
+            }
+            // Evidence on an argument covers converting it to its parameter
+            // (proofs §4.8).
+            NodeKind::Call {
+                callee, ref args, ..
+            } => {
+                if let Some(p) = forbid
+                    && is_runtime_check_name(ast, callee)
+                {
                     self.errors
                         .push((id, format!("verified({p}) forbids runtime_check")));
                 }
-            }
-            NodeKind::ProofBy { expr, by_block } => {
-                if let Some(at) = runtime_check_in(ast, Some(by_block)) {
-                    self.calls(ast, expr, ns, at);
+                let rc = args.iter().find_map(|&a| match ast.nodes[a].kind {
+                    NodeKind::ProofBy { by_block, .. } => runtime_check_in(ast, Some(by_block)),
+                    _ => None,
+                });
+                if let Some(at) = rc {
+                    self.call_site(ast, id, ns, at);
                 }
             }
             _ => {}
@@ -591,6 +642,7 @@ pub fn lower(ast: &mut Ast, fields: &HashSet<String>) {
         errors: Vec::new(),
         typed: false,
     };
+    arguments::record_refined(ast);
     scope::inherit(ast);
     refinements::lower(&mut checks, ast);
     evidence::record_block_evidence(ast);

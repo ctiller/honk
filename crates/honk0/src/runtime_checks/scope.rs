@@ -56,7 +56,14 @@ fn walk(ast: &mut Ast, id: NodeId, enclosing: Option<NodeId>) {
             return;
         }
         NodeKind::ProofBy { expr, by_block } => {
-            walk(ast, expr, Some(by_block));
+            // Statement evidence covers only the statement's own claim or
+            // operation, not computing its expressions (proofs §4.8).
+            let inner = if ast.surface.stmt_evid.contains(&by_block) {
+                enclosing
+            } else {
+                Some(by_block)
+            };
+            walk(ast, expr, inner);
             walk(ast, by_block, None);
             return;
         }

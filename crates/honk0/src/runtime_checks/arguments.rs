@@ -71,3 +71,33 @@ pub(super) fn unrefine_formals(ast: &mut Ast, f: FnId) {
         }
     }
 }
+
+/// Records the functions a parameter's type may refine (an untyped or a
+/// generic one may), whose arguments' conversions the evidence judge
+/// counts as obligations (typecheck/evidence_judge.rs).
+pub(super) fn record_refined(ast: &mut Ast) {
+    for f in 0..ast.functions.len() {
+        let sf = &ast.functions[f];
+        let refined = sf.params.iter().any(|p| match p.ty {
+            None => true,
+            Some(ty) => may_refine(ast, ty, &sf.ns),
+        });
+        if refined {
+            ast.surface.refined_params.insert(f);
+        }
+    }
+}
+
+fn may_refine(ast: &Ast, ty: TypeId, ns: &str) -> bool {
+    if let TypeKind::Ref { sub, .. } | TypeKind::Slice { sub } | TypeKind::Array { sub, .. } =
+        ast.types[ty].kind
+        && may_refine(ast, sub, ns)
+    {
+        return true;
+    }
+    matches!(
+        ast.types[ty].kind,
+        TypeKind::Generic { .. } | TypeKind::Refined { .. }
+    ) || !refinements::predicates(ast, ty, ns, &mut HashSet::new()).is_empty()
+        || refinements::generic_alias(ast, ty, ns, &mut HashSet::new())
+}

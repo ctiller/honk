@@ -5,8 +5,10 @@ use crate::clone::children;
 use crate::diag::Diagnostic;
 
 mod demand_sigs;
+mod scope;
 mod sorries;
 
+pub use scope::{DISCHARGE, is_discharge_call};
 pub use sorries::collect_sorries;
 
 fn is_expr_ident_name(ast: &Ast, nid: NodeId, vname: &str) -> bool {
@@ -357,6 +359,8 @@ fn check_tracked_linear_obligations(ast: &mut Ast) {
 pub fn erase_proofs(ast: &mut Ast) {
     crate::lower_effects::bind_source_names(ast);
     collect_sorries(ast);
+    scope::check_function_evidence(ast);
+    scope::add_discharge_methods(ast);
     connect_demands_and_by_blocks(ast);
     check_tracked_linear_obligations(ast);
     crate::spec_types::check_ghost_types(ast);
@@ -371,8 +375,11 @@ pub fn erase_proofs(ast: &mut Ast) {
                 .map(|f| f.name.clone())
         })
         .collect();
-    for s in &mut ast.structs {
+    for (i, s) in ast.structs.iter_mut().enumerate() {
         s.fields.retain(|f| !f.is_spec);
+        if !s.invariants.is_empty() {
+            ast.surface.invariant_structs.insert(i);
+        }
         s.invariants.clear();
     }
     for e in &mut ast.enums {
@@ -420,8 +427,10 @@ pub fn erase_proofs(ast: &mut Ast) {
         if matches!(ast.nodes[nid].kind, NodeKind::ProofBy { .. }) {
             let mut inner = nid;
             let mut reads = Vec::new();
+            let mut by = nid;
             while let NodeKind::ProofBy { expr, by_block } = ast.nodes[inner].kind {
                 reads.extend(ghost_reads(ast, by_block));
+                by = by_block;
                 inner = expr;
             }
             if !reads.is_empty() {
@@ -430,7 +439,16 @@ pub fn erase_proofs(ast: &mut Ast) {
             let inner_kind = ast.nodes[inner].kind.clone();
             let inner_end = ast.nodes[inner].end;
             ast.nodes[nid].kind = inner_kind;
+            // (diagnostics name the expression, not its `by`)
+            ast.nodes[nid].line = ast.nodes[inner].line;
             ast.nodes[nid].end = inner_end;
+            if ast.surface.fliterals.contains(&inner) {
+                ast.surface.fliterals.insert(nid);
+            }
+            if let Some(&ev) = ast.surface.evidence_of.get(&inner) {
+                by = ev;
+            }
+            ast.surface.evidence_of.insert(nid, by);
         }
         if !spec_field_names.is_empty()
             && let NodeKind::StructLit { ref mut inits, .. } = ast.nodes[nid].kind

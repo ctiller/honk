@@ -1,0 +1,290 @@
+//! Evidence covering no obligation is a compile error (proofs §4.8), judged
+//! once every body is checked, on the typed copy of each function body
+//! (`FnSpec::body`) and conservatively: expression evidence on what has no
+//! operation that can raise one (`may_raise`), going where no refinement
+//! may be (`dest_free`), covers none; statement evidence covers the
+//! statement's own operation (`stmt_covers`). Generic bodies are not
+//! judged: what one instance's types oblige, another's may not.
+
+use crate::ast::*;
+use crate::clone::{children, origin_of};
+use crate::diag::Diagnostic;
+use crate::token::{IntStorage, TType};
+
+pub fn judge_evidence(ast: &mut Ast) {
+    // (a statement evidence's `by` block, whether it covers an obligation)
+    let mut stmt_ev: Vec<(NodeId, bool)> = Vec::new();
+    for id in 0..ast.fnspecs.len() {
+        let spec = &ast.fnspecs[id];
+        let Some(body) = spec.body else { continue };
+        if spec.is_fun_val || !spec.bindings.is_empty() || in_generic(ast, spec.sf) {
+            continue;
+        }
+        if let Some((at, msg)) = judge_body(ast, body, &mut stmt_ev) {
+            report(ast, at, msg);
+            return;
+        }
+    }
+    // (one `by` after a multiple assignment covers each target's)
+    if let Some(&(ev, _)) = stmt_ev.iter().find(|(_, covers)| !covers) {
+        let msg = "statement evidence covers no obligation of this statement (proofs §4.8)";
+        report(ast, ev, msg);
+    }
+}
+
+/// Whether function `f`, or one it is nested in, is generic.
+fn in_generic(ast: &Ast, f: FnId) -> bool {
+    let mut c = Some(f);
+    while let Some(g) = c {
+        if !ast.functions[g].generics.is_empty() {
+            return true;
+        }
+        c = ast.functions[g].outer;
+    }
+    false
+}
+
+fn report(ast: &mut Ast, at: NodeId, msg: &str) {
+    let l = ast.nodes[at].line;
+    ast.report(Diagnostic::new(l.file_idx, l.line, l.col, msg.to_owned()));
+}
+
+/// Judges the evidence in `body`: the error to report, if any.
+fn judge_body(
+    ast: &Ast,
+    body: NodeId,
+    stmt_ev: &mut Vec<(NodeId, bool)>,
+) -> Option<(NodeId, &'static str)> {
+    let mut stack: Vec<(NodeId, Option<NodeId>)> = vec![(body, None)];
+    while let Some((n, p)) = stack.pop() {
+        if let Some(err) = judge_node(ast, n, p, stmt_ev) {
+            return Some(err);
+        }
+        if matches!(
+            ast.nodes[n].kind,
+            NodeKind::FnDecl(_) | NodeKind::FunVal { .. }
+        ) {
+            continue; // (judged in its own specs)
+        }
+        let mut kids = Vec::new();
+        children(ast, n, |c| kids.push(c));
+        stack.extend(kids.into_iter().rev().map(|c| (c, Some(n))));
+    }
+    None
+}
+
+/// Judges the evidence on node `n` (its parent `p`), if any, noting
+/// statement evidence in `stmt_ev`.
+fn judge_node(
+    ast: &Ast,
+    n: NodeId,
+    p: Option<NodeId>,
+    stmt_ev: &mut Vec<(NodeId, bool)>,
+) -> Option<(NodeId, &'static str)> {
+    if let Some(obj) = untracked_discharge(ast, n) {
+        return Some((
+            obj,
+            "discharge takes a tracked local or parameter (proofs §4.1)",
+        ));
+    }
+    let ev = *(ast.surface.evidence_of.get(&n))
+        .or_else(|| ast.surface.evidence_of.get(&origin_of(ast, n)))?;
+    if ast.surface.stmt_evid.contains(&ev) {
+        let covers = stmt_covers(ast, n);
+        match stmt_ev.iter_mut().find(|(b, _)| *b == ev) {
+            Some((_, c)) => *c |= covers,
+            None => stmt_ev.push((ev, covers)),
+        }
+        return None;
+    }
+    if ast.nodes[n].expr_type.is_none() || may_raise(ast, n) {
+        return None;
+    }
+    let target = p.is_some_and(|p| match ast.nodes[p].kind {
+        NodeKind::Assign { lhs, .. } | NodeKind::IncDec { lhs, .. } => lhs == n,
+        _ => false,
+    });
+    if target || p.is_some_and(|p| dest_free(ast, n, p)) {
+        return Some((
+            ev,
+            "evidence covers no obligation: nothing here demands it (proofs §4.8)",
+        ));
+    }
+    None
+}
+
+/// `discharge p;`, the call `p.#discharge()` (erase_proofs/scope.rs), of
+/// a `p` not tracked: that `p`.
+fn untracked_discharge(ast: &Ast, n: NodeId) -> Option<NodeId> {
+    if !crate::erase_proofs::is_discharge_call(ast, n) {
+        return None;
+    }
+    let NodeKind::Call { callee, .. } = ast.nodes[n].kind else {
+        return None;
+    };
+    let NodeKind::Dot { obj, .. } = ast.nodes[callee].kind else {
+        return None;
+    };
+    let t = ast.nodes[obj].expr_type?;
+    (!super::is_linear(ast, t)).then_some(obj)
+}
+
+/// Whether a statement's own operation has an obligation (§4.8): an
+/// assignment over a tracked place discharges it, writing a field of a
+/// struct with an invariant obliges it, and integer arithmetic may
+/// overflow or divide by zero.
+fn stmt_covers(ast: &Ast, n: NodeId) -> bool {
+    match ast.nodes[n].kind {
+        NodeKind::Assign { op, lhs, .. } => {
+            let t = ast.nodes[lhs].expr_type;
+            if matches!(op, TType::Assign | TType::DotAssign) {
+                return t.is_none_or(|t| super::is_linear(ast, t)) || in_invariant_struct(ast, lhs);
+            }
+            let op = match op {
+                TType::PlusEq => TType::Plus,
+                TType::MinusEq => TType::Minus,
+                TType::MulEq => TType::Mul,
+                TType::DivEq => TType::Div,
+                TType::ModEq => TType::Mod,
+                _ => TType::Eof,
+            };
+            arith_ob(ast, t, op) || in_invariant_struct(ast, lhs)
+        }
+        NodeKind::IncDec { lhs, .. } => {
+            arith_ob(ast, ast.nodes[lhs].expr_type, TType::Plus) || in_invariant_struct(ast, lhs)
+        }
+        _ => true,
+    }
+}
+
+/// Whether place `e` is a field of a struct with an invariant, which
+/// writing it obliges.
+fn in_invariant_struct(ast: &Ast, e: NodeId) -> bool {
+    match ast.nodes[e].kind {
+        NodeKind::Dot { obj, .. } => {
+            if let Some(t) = ast.nodes[obj].expr_type
+                && let TypeKind::Struct { st, .. } = ast.types[strip_ref(ast, t)].kind
+                && ast.surface.invariant_structs.contains(&st)
+            {
+                return true;
+            }
+            in_invariant_struct(ast, obj)
+        }
+        NodeKind::Index { obj, .. } => in_invariant_struct(ast, obj),
+        _ => false,
+    }
+}
+
+fn strip_ref(ast: &Ast, t: TypeId) -> TypeId {
+    match ast.types[t].kind {
+        TypeKind::Ref { sub, .. } => sub,
+        _ => t,
+    }
+}
+
+/// Whether integer arithmetic `op` on type `t` carries an obligation
+/// (language §6.2, proofs §4.6); true where `t` is not known.
+fn arith_ob(ast: &Ast, t: Option<TypeId>, op: TType) -> bool {
+    let Some(t) = t else { return true };
+    match ast.types[t].kind {
+        TypeKind::PrimInt(s) => match op {
+            TType::Div | TType::Mod => true,
+            TType::Plus | TType::Minus | TType::Mul => !matches!(
+                s,
+                IntStorage::U8 | IntStorage::U16 | IntStorage::U32 | IntStorage::U64
+            ),
+            _ => false,
+        },
+        TypeKind::PrimFloat { .. } | TypeKind::PrimBool => false,
+        _ => true,
+    }
+}
+
+/// Whether evaluating `e` may raise an obligation; true for what is not
+/// known to raise none.
+fn may_raise(ast: &Ast, e: NodeId) -> bool {
+    let t = ast.nodes[e].expr_type;
+    match &ast.nodes[e].kind {
+        NodeKind::IntLit { .. }
+        | NodeKind::FltLit { .. }
+        | NodeKind::StrLit { .. }
+        | NodeKind::BoolLit(_)
+        | NodeKind::NullLit
+        | NodeKind::SelfRef
+        | NodeKind::Ident { .. } => false,
+        NodeKind::Dot { obj, .. } => may_raise(ast, *obj),
+        NodeKind::StructLit { inits, .. } => inits.iter().any(|i| may_raise(ast, i.val)),
+        NodeKind::ArrayLit {
+            elems,
+            fill_val,
+            fill_count,
+            cap_expr,
+        } => {
+            fill_val.is_some()
+                || fill_count.is_some()
+                || cap_expr.is_some()
+                || elems.iter().any(|&x| may_raise(ast, x))
+        }
+        NodeKind::Unary { op, expr } => {
+            (*op == TType::Minus && arith_ob(ast, t, TType::Minus)) || may_raise(ast, *expr)
+        }
+        NodeKind::Binary { op, lhs, rhs } => {
+            let quiet = quiet_op(*op)
+                || (matches!(op, TType::Plus | TType::Minus | TType::Mul)
+                    && !arith_ob(ast, t, *op));
+            !quiet || may_raise(ast, *lhs) || may_raise(ast, *rhs)
+        }
+        _ => true,
+    }
+}
+
+/// Operators no operand values make fail (language §6.2: shift counts are
+/// masked).
+fn quiet_op(op: TType) -> bool {
+    matches!(
+        op,
+        TType::Eq
+            | TType::Neq
+            | TType::Lt
+            | TType::Gt
+            | TType::LtEq
+            | TType::GtEq
+            | TType::AndAnd
+            | TType::OrOr
+            | TType::BitAnd
+            | TType::BitOr
+            | TType::Xor
+            | TType::Shl
+            | TType::Shr
+    )
+}
+
+/// Whether converting `e`'s value where it goes (its parent `p`) has no
+/// obligation: a `let` with no declared type, an argument of a function
+/// with no refined parameter, or a statement of a block.
+fn dest_free(ast: &Ast, e: NodeId, p: NodeId) -> bool {
+    match &ast.nodes[p].kind {
+        NodeKind::VarDecl {
+            ty: None, names, ..
+        } => names.len() == 1 && user_name(&names[0]),
+        NodeKind::Block { tail, .. } => *tail != Some(e),
+        NodeKind::Call { .. } => {
+            let node = &ast.nodes[p];
+            let spec_fn = || {
+                let spec = node.call_info.as_ref()?.spec?;
+                Some(ast.fnspecs[spec].sf)
+            };
+            match node.fnref.or_else(spec_fn) {
+                Some(f) if f < ast.functions.len() => !ast.surface.refined_params.contains(&f),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether `name` was written in the source: a compiler-made local (`#...`)
+/// may carry a refinement it checks.
+fn user_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('#') && !name.starts_with('\u{1f}')
+}

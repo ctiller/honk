@@ -95,7 +95,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                 continue;
             }
             if self.starts_discharge() {
-                self.parse_discharge_stmt();
+                let d = self.parse_discharge_stmt();
+                stmts.push(d);
                 continue;
             }
             let is_decl_or_control = match self.lex.token {
@@ -167,14 +168,14 @@ impl<'a, 'b> Parser<'a, 'b> {
                     | TType::ShrEq => {
                         let op = self.lex.token;
                         self.advance();
-                        let e = self.erase_target_mark(e);
+                        let e = self.unmark_target(e);
                         let rhs = self.parse_expr();
                         self.expect_context(TType::Semi, "assignment statement");
-                        self.skip_stmt_evidence();
                         // `[a, b] = …`, `Point { x, y } = …` (language §4.4).
                         if op == TType::Assign
                             && let Some(p) = self.expr_pattern(e)
                         {
+                            self.destructure_evidence();
                             let line = self.ast.nodes[e].line;
                             let b = self.destructure_assign(&p, rhs, line);
                             stmts.push(b);
@@ -183,17 +184,18 @@ impl<'a, 'b> Parser<'a, 'b> {
                         let id = self
                             .ast
                             .new_node(NodeKind::Assign { op, lhs: e, rhs }, s_line);
-                        stmts.push(self.ast.finish(id, self.prev_loc()));
+                        let id = self.ast.finish(id, self.prev_loc());
+                        stmts.push(self.stmt_evidence_for(id));
                         continue;
                     }
                     TType::Inc | TType::Dec => {
                         let op = self.lex.token;
                         self.advance();
+                        let lhs = self.unmark_target(e);
                         self.expect_context(TType::Semi, "increment statement");
-                        self.skip_stmt_evidence();
-                        let lhs = self.erase_target_mark(e);
                         let id = self.ast.new_node(NodeKind::IncDec { op, lhs }, s_line);
-                        stmts.push(self.ast.finish(id, self.prev_loc()));
+                        let id = self.ast.finish(id, self.prev_loc());
+                        stmts.push(self.stmt_evidence_for(id));
                         continue;
                     }
                     TType::Comma => {
@@ -209,7 +211,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 if self.stmt_ended || self.ended_by_block(e) {
                     self.reject_redundant_evidence();
                 } else {
-                    self.skip_stmt_evidence();
+                    self.reject_stmt_evidence();
                 }
                 stmts.push(e);
                 continue;
@@ -335,7 +337,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         if matches!(self.lex.token, TType::Let | TType::Var) {
             let vd = self.parse_var_decl(false, false);
             self.expect_context(TType::Semi, "variable declaration");
-            self.skip_stmt_evidence();
+            self.reject_stmt_evidence();
             return Some(vd);
         }
 
@@ -446,7 +448,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
         let rhs = self.parse_expr();
         self.expect_context(TType::Semi, "assignment statement");
-        self.skip_stmt_evidence();
+        let ev = self.parse_stmt_evidence();
         let mut names = Vec::new();
         for i in 0..targets.len() {
             names.push(format!("result#{}", i + 1));
@@ -487,7 +489,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 line,
             );
             self.ast.finish(assign, self.prev_loc());
-            stmts.push(assign);
+            stmts.push(self.with_stmt_evidence(assign, ev));
         }
         let b = self.ast.new_node(
             NodeKind::Block {
@@ -594,21 +596,21 @@ impl<'a, 'b> Parser<'a, 'b> {
             | TType::ShrEq => {
                 let op = self.lex.token;
                 self.advance();
-                let lhs = self.erase_target_mark(e);
+                let lhs = self.unmark_target(e);
                 let rhs = self.parse_expr();
                 self.expect_context(TType::Semi, "assignment statement");
-                self.skip_stmt_evidence();
                 let id = self.ast.new_node(NodeKind::Assign { op, lhs, rhs }, line);
-                return self.ast.finish(id, self.prev_loc());
+                let id = self.ast.finish(id, self.prev_loc());
+                return self.stmt_evidence_for(id);
             }
             TType::Inc | TType::Dec => {
                 let op = self.lex.token;
                 self.advance();
+                let lhs = self.unmark_target(e);
                 self.expect_context(TType::Semi, "increment statement");
-                self.skip_stmt_evidence();
-                let lhs = self.erase_target_mark(e);
                 let id = self.ast.new_node(NodeKind::IncDec { op, lhs }, line);
-                return self.ast.finish(id, self.prev_loc());
+                let id = self.ast.finish(id, self.prev_loc());
+                return self.stmt_evidence_for(id);
             }
             TType::Comma => {
                 return self.parse_multi_assign_with_first(e, line);
@@ -620,7 +622,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             if self.stmt_ended || self.ended_by_block(e) {
                 self.reject_redundant_evidence();
             } else {
-                self.skip_stmt_evidence();
+                self.reject_stmt_evidence();
             }
             return e;
         }
