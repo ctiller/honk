@@ -1,0 +1,614 @@
+// Evidence scope (proofs §4.8): a `by` or mark attaches to the nearest
+// construct demanding evidence. One on a block, parenthesized or not, or
+// one covering no obligation, is a compile error.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .quants;
+import .expr;
+import .stmt;
+import .linear;
+import .moves;
+import .dwalk;
+
+// Function evidence covers only the function's declared or inherited
+// `ensures` (demands.honk joins a demand's into its implementation's):
+// with none, it covers nothing. A `proof`'s evidence proves its claim.
+fn fn_evidence_scope(g: Prog&, a: hast::Ast&, fd: hast::FnDecl) {
+    if fd.evid < 0 || fd.kind == hast::FnKind.Proof || fd.kind == hast::FnKind.Property {
+        return;
+    }
+    for i in 0..fd.contracts.n {
+        if a.contracts[hast::at(a, fd.contracts, i)].kind == hast::ContractKind.Ensures {
+            return;
+        }
+    }
+    error(g, a.nodes[fd.evid].pos, "function evidence covers only the function's ensures, and it has none (proofs §4.8)");
+}
+
+// Evidence evid written on a block (proofs §4.8): `{ let m = n; m⚠️ }`
+// attaches it to what demands it.
+fn block_evidence(g: Prog&, a: hast::Ast&, evid: i64) {
+    error(g, a.nodes[evid].pos, "a block takes no evidence: attach it to the construct demanding it (proofs §4.8)");
+}
+
+// runtime_check() expression evidence on e (its call at rc) covers the
+// obligations of e's operations and operands, and of converting its value
+// where it goes; not those in `{ ... }` bodies, nested functions, handler
+// bodies, or operands with evidence of their own (proofs §4.8). Marks each
+// covered node (Prog.nrt), which the run reads where an obligation is
+// false; a covered call's requires may hold no quantifier (§4.1).
+fn cover_rt(g: Prog&, a: hast::Ast&, e: i64, rc: i64) {
+    g.nrt[e] = true;
+    match a.nodes[e].e {
+        ProofBy p => {
+            cover_kids(g, a, p.expr, rc);
+        },
+        _ => {
+            cover_kids(g, a, e, rc);
+        },
+    }
+}
+
+fn cover_kids(g: Prog&, a: hast::Ast&, e: i64, rc: i64) {
+    if e < 0 || e >= g.nrt.len {
+        return;
+    }
+    match a.nodes[e].e {
+        ProofBy _ => {
+            return;
+        },   // (its own evidence owns it, and its value's conversion)
+        _ => {},
+    }
+    g.nrt[e] = true;
+    match a.nodes[e].e {
+        Block _ => {
+            return;
+        },
+        FunVal _ => {
+            return;
+        },
+        Call c => {
+            let f = if g.nres[e] == R_FN || g.nres[e] == R_METHOD {
+                g.naux[e]
+            } else {
+                -1
+            };
+            if f >= 0 {
+                quant_evidence(g, a, requires_quant(g, a, f), rc, "a requires");
+            }
+            match a.nodes[c.callee].e {
+                Dot d => {
+                    cover_kids(g, a, d.obj, rc);
+                },
+                _ => {},
+            }
+            for i in 0..c.args.n {
+                cover_kids(g, a, hast::at(a, c.args, i), rc);
+            }
+        },
+        Unary u => {
+            cover_kids(g, a, u.expr, rc);
+        },
+        Excl u => {
+            cover_kids(g, a, u.expr, rc);
+        },
+        Binary b => {
+            cover_kids(g, a, b.lhs, rc);
+            cover_kids(g, a, b.rhs, rc);
+        },
+        As x => {
+            cover_kids(g, a, x.expr, rc);
+        },
+        Dot d => {
+            cover_kids(g, a, d.obj, rc);
+        },
+        Index x => {
+            cover_kids(g, a, x.obj, rc);
+            cover_kids(g, a, x.idx, rc);
+        },
+        Slice s => {
+            cover_kids(g, a, s.obj, rc);
+            cover_kids(g, a, s.lo, rc);
+            cover_kids(g, a, s.hi, rc);
+        },
+        FStr f => {
+            for i in 0..f.parts.n {
+                cover_kids(g, a, hast::at(a, f.parts, i), rc);
+            }
+        },
+        ArrayLit l => {
+            for i in 0..l.elems.n {
+                cover_kids(g, a, hast::at(a, l.elems, i), rc);
+            }
+            cover_kids(g, a, l.fill, rc);
+            cover_kids(g, a, l.count, rc);
+        },
+        StructLit s => {
+            for i in 0..s.inits.n {
+                cover_kids(g, a, a.inits[hast::at(a, s.inits, i)].val, rc);
+            }
+        },
+        If x => {
+            cover_kids(g, a, x.cond, rc);
+        },
+        Match m => {
+            cover_kids(g, a, m.scrutinee, rc);
+        },
+        Range r => {
+            cover_kids(g, a, r.lo, rc);
+            cover_kids(g, a, r.hi, rc);
+        },
+        _ => {},
+    }
+}
+
+// Bit i: argument i of a call (the receiver first, by method syntax) is
+// covered by runtime_check() evidence, converting it to its parameter
+// (proofs §4.8).
+fn rt_args(g: Prog&, a: hast::Ast&, callee: i64, args: hast::List) -> i64 {
+    var m = 0;
+    var i = 0;
+    match a.nodes[callee].e {
+        Dot d => {
+            if g.nrt[d.obj] {
+                m = 1;
+            }
+            i = 1;
+        },
+        _ => {},
+    }
+    for k in 0..args.n {
+        if i + k < 63 && g.nrt[hast::at(a, args, k)] {
+            m = m | (1 << (i + k));
+        }
+    }
+    return m;
+}
+
+// The statement evidence of statement e (proofs §4.8); -1 if none.
+fn stmt_evid(a: hast::Ast&, e: i64) -> i64 {
+    match a.nodes[e].e {
+        Assign s => {
+            return s.evid;
+        },
+        IncDec s => {
+            return s.evid;
+        },
+        Contract s => {
+            return s.evid;
+        },
+        Discharge s => {
+            return s.evid;
+        },
+        Assert s => {
+            return s.evid;
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// Statement evidence (§4.8) on statement e, checked: ghost code that must
+// cover e's own obligation, which the run checks where it arises (Prog.nrt
+// of e) when it is runtime_check(). (An assert's: stmt.honk.)
+fn stmt_evidence_scope(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
+    let ev = stmt_evid(a, e);
+    if ev < 0 || failed(g) {
+        return;
+    }
+    match a.nodes[e].e {
+        Assert _ => {
+            return;
+        },
+        _ => {},
+    }
+    g.sctx++;
+    g.in_by++;
+    check(g, a, src, ev, -1);
+    g.in_by--;
+    g.sctx--;
+    if failed(g) {
+        return;
+    }
+    if !stmt_covers(g, a, e) && !in_instance(g, e) {
+        error(g, a.nodes[ev].pos, "statement evidence covers no obligation of this statement (proofs §4.8)");
+        return;
+    }
+    if calls_runtime_check(a, src, ev) {
+        g.nrt[e] = true;
+        match a.nodes[e].e {
+            Contract c => {
+                quant_evidence(g, a, quant_kind(g, a, c.expr), runtime_check_call(a, src, ev), "a contract");
+            },
+            _ => {},
+        }
+    }
+}
+
+// Whether statement e has an obligation of its own (§4.8): a loop
+// contract's claim, a discharge, an assignment's or `++`/`--`'s
+// arithmetic (language §6.2: signed or spec-code `+`, `-`, `*`; any
+// integer `/`, `%`), or the discharge of a tracked value an assignment
+// overwrites. (Type invariants: honki defines no invariant struct.)
+fn stmt_covers(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e {
+        Contract _ => {
+            return true;
+        },
+        Discharge _ => {
+            return true;
+        },
+        IncDec x => {
+            return arith_ob(g, g.nty[x.lhs], htok::Kind.Plus);
+        },
+        Assign x => {
+            if x.op == htok::Kind.Assign || x.op == htok::Kind.DotAssign {
+                for i in 0..x.lhs.n {
+                    let t = g.nty[hast::at(a, x.lhs, i)];
+                    if t >= 0 && linear(g, t) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            let op = if x.op == htok::Kind.PlusEq {
+                htok::Kind.Plus
+            } else if x.op == htok::Kind.MinusEq {
+                htok::Kind.Minus
+            } else if x.op == htok::Kind.MulEq {
+                htok::Kind.Mul
+            } else if x.op == htok::Kind.DivEq {
+                htok::Kind.Div
+            } else if x.op == htok::Kind.ModEq {
+                htok::Kind.Mod
+            } else {
+                htok::Kind.Eof
+            };
+            return x.lhs.n == 1 && arith_ob(g, g.nty[hast::at(a, x.lhs, 0)], op);
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether integer arithmetic op on type t carries an obligation (language
+// §6.2, proofs §4.6).
+fn arith_ob(g: Prog&, t: i64, op: htok::Kind) -> bool {
+    if t < 0 || !is_int(g, t) {
+        return false;
+    }
+    if op == htok::Kind.Div || op == htok::Kind.Mod {
+        return true;
+    }
+    if op == htok::Kind.Plus || op == htok::Kind.Minus || op == htok::Kind.Mul {
+        return signed_ik(ik(g, t)) || is_spec_num(g, t);
+    }
+    return false;
+}
+
+// `discharge p;` (proofs §4.1, §4.8): p, a tracked local or parameter,
+// is moved out and discharged there.
+fn check_discharge(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, p: i64) -> i64 {
+    let t = check(g, a, src, p, -1);
+    if failed(g) {
+        return g.t_unit;
+    }
+    if g.nres[p] != R_LOCAL || !linear(g, t) {
+        error(g, a.nodes[p].pos, "discharge takes a tracked local or parameter (proofs §4.1)");
+        return g.t_unit;
+    }
+    consume(g, a, src, p);   // (moved out: discharged at the statement, run/stmt.honk)
+    return g.t_unit;
+}
+
+// Statement evidence on a declaration or an expression statement covers no
+// obligation (§4.8); a destructuring assignment's is not defined yet.
+fn pending_evidence(g: Prog&, a: hast::Ast&) {
+    var i = 0;
+    while i + 1 < a.pending.len {
+        if a.pending[i + 1] == 0 {
+            error(g, a.pending[i], "statement evidence covers no obligation of a declaration or expression statement (proofs §4.8)");
+        } else {
+            unsupported(g, a.pending[i], "statement evidence on a destructuring assignment (proofs §4.8)");
+        }
+        i += 2;
+    }
+}
+
+// Expression evidence covering no obligation is an error (§4.8), judged
+// once every body is checked and conservatively: evidence on what has no
+// operation that can raise one (may_raise), going where no refinement
+// may be (dest_free), covers none.
+fn judge_cover(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    var parent: i64[>..] = [];
+    for k in 0..a.nodes.len {
+        parent.push(-1);
+    }
+    var kids: i64[>..<] = [];
+    for k in 0..a.nodes.len {
+        kids.clear();
+        node_kids(g, a, k, kids);
+        for c in kids {
+            if c >= 0 && c < parent.len {
+                parent[c] = k;
+            }
+        }
+    }
+    // (a covered block tail covers converting the block's value: `{ n⚠️ }`)
+    for e in 0..a.nodes.len {
+        if e < g.nrt.len && g.nrt[e] && is_proof_by(a, e) {
+            var c = e;
+            while parent[c] >= 0 && own_tail(a, parent[c]) == c {
+                c = parent[c];
+                g.nrt[c] = true;
+            }
+        }
+    }
+    for e in 0..a.nodes.len {
+        match a.nodes[e].e {
+            ProofBy p => {
+                if p.evid >= 0 && e < g.nty.len && g.nty[e] >= 0 && !may_raise(g, a, p.expr) && dest_free(g, a, e, parent[e]) && !in_instance(g, e) {
+                    error(g, a.nodes[p.evid].pos, "evidence covers no obligation: nothing here demands it (proofs §4.8)");
+                    return;
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+// Whether evaluating e may raise an obligation; true for what is not
+// known to raise none.
+fn may_raise(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    if e < 0 {
+        return false;
+    }
+    if e >= g.nob.len || g.nob[e] != -1 {
+        return true;
+    }
+    match a.nodes[e].e {
+        IntLit _ => {
+            return false;
+        },
+        FltLit _ => {
+            return false;
+        },
+        StrLit _ => {
+            return false;
+        },
+        BoolLit _ => {
+            return false;
+        },
+        NullLit => {
+            return false;
+        },
+        SelfRef => {
+            return false;
+        },
+        FStrText _ => {
+            return false;
+        },
+        Ident _ => {
+            return false;
+        },
+        Dot d => {
+            return may_raise(g, a, d.obj);
+        },
+        Excl u => {
+            return may_raise(g, a, u.expr);
+        },
+        FStr f => {
+            for i in 0..f.parts.n {
+                if may_raise(g, a, hast::at(a, f.parts, i)) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        StructLit x => {
+            for i in 0..x.inits.n {
+                if may_raise(g, a, a.inits[hast::at(a, x.inits, i)].val) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        ArrayLit x => {
+            if x.count >= 0 || x.cap >= 0 || x.fill >= 0 {
+                return true;
+            }
+            for i in 0..x.elems.n {
+                if may_raise(g, a, hast::at(a, x.elems, i)) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        Unary u => {
+            if u.op == htok::Kind.Minus && arith_ob(g, g.nty[e], htok::Kind.Minus) {
+                return true;
+            }
+            return may_raise(g, a, u.expr);
+        },
+        Binary b => {
+            if quiet_op(b.op) || ((b.op == htok::Kind.Plus || b.op == htok::Kind.Minus || b.op == htok::Kind.Mul) && !arith_ob(g, g.nty[e], b.op)) || ((b.op == htok::Kind.Div || b.op == htok::Kind.Mod) && !is_int(g, g.nty[e])) {
+                return may_raise(g, a, b.lhs) || may_raise(g, a, b.rhs);
+            }
+            return true;
+        },
+        _ => {},
+    }
+    return true;
+}
+
+// Operators no operand values make fail (language §6.2: shift counts
+// are masked).
+fn quiet_op(op: htok::Kind) -> bool {
+    match op {
+        Eq,
+        Neq,
+        Lt,
+        Gt,
+        LtEq,
+        GtEq,
+        AndAnd,
+        OrOr,
+        BitAnd,
+        BitOr,
+        Xor,
+        Shl,
+        Shr => {
+            return true;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether converting evidence e's value where it goes (its parent p) has
+// no obligation: a let with no refinement, an argument of a function with
+// no refined parameter or of a builtin, or a statement.
+fn dest_free(g: Prog&, a: hast::Ast&, e: i64, p: i64) -> bool {
+    if p < 0 {
+        return false;
+    }
+    match a.nodes[p].e {
+        VarDecl _ => {
+            return g.nx[p] < 0;
+        },
+        Block b => {
+            return b.tail != e;
+        },
+        Call c => {
+            if g.nres[p] == R_BUILTIN {
+                return true;
+            }
+            if g.nres[p] != R_FN && g.nres[p] != R_METHOD {
+                return false;
+            }
+            let f = g.naux[p];
+            for i in 0..g.fns[f].n {
+                if g.pinfo[g.fns[f].first + i].pred >= 0 {
+                    return false;
+                }
+            }
+            return true;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Evidence before a calc step's `;` (§14.1), expression evidence on the
+// step's right side: proof, so never runtime_check(), and covering what
+// that side's operations raise.
+fn calc_evidence(g: Prog&, a: hast::Ast&, src: const u8[:], step: hast::CalcStep) {
+    if step.xevid < 0 || failed(g) {
+        return;
+    }
+    g.sctx++;
+    g.in_by++;
+    check(g, a, src, step.xevid, -1);
+    g.in_by--;
+    g.sctx--;
+    if failed(g) {
+        return;
+    }
+    if calls_runtime_check(a, src, step.xevid) {
+        error(g, a.nodes[runtime_check_call(a, src, step.xevid)].pos, "runtime_check cannot discharge a calc step: a step is proof, not code (proofs §4.1)");
+    } else if !may_raise(g, a, step.rhs) && !in_instance(g, step.rhs) {
+        error(g, a.nodes[step.xevid].pos, "evidence covers no obligation: nothing here demands it (proofs §4.8)");
+    }
+}
+
+// The marks on assignment targets lhs (language §14.1, proofs §4.7): each
+// marked target is unwrapped to its place, so the assignment checks and writes
+// the place, and the ProofBy nodes are pushed on Prog.tmarks above the
+// base returned, for judge_target_marks.
+fn target_marks(g: Prog&, a: hast::Ast&, lhs: hast::List) -> i64 {
+    let base = g.tm_n;
+    for i in 0..lhs.n {
+        let k = hast::at(a, lhs, i);
+        match a.nodes[k].e {
+            ProofBy p => {
+                if !p.mark {
+                    continue;   // (whether a `by` keeps a place: docs/findings/evidence-for-statement-checks.md)
+                }
+                if g.tm_n < g.tmarks.len {
+                    g.tmarks[g.tm_n] = k;
+                } else {
+                    g.tmarks.push(k);
+                }
+                g.tm_n++;
+                a.kids[lhs.first + i] = p.expr;
+            },
+            _ => {},
+        }
+    }
+    return base;
+}
+
+// Evidence on assignment targets (§4.8), each checked as ghost code and
+// covering the obligations of computing its place: none is an error.
+fn judge_target_marks(g: Prog&, a: hast::Ast&, src: const u8[:], base: i64) {
+    for i in base..g.tm_n {
+        let k = g.tmarks[i];
+        if failed(g) {
+            continue;
+        }
+        match a.nodes[k].e {
+            ProofBy p => {
+                g.sctx++;
+                g.in_by++;
+                check(g, a, src, p.evid, -1);
+                g.in_by--;
+                g.sctx--;
+                if failed(g) {
+                    continue;
+                }
+                if calls_runtime_check(a, src, p.evid) {
+                    cover_rt(g, a, p.expr, runtime_check_call(a, src, p.evid));
+                }
+                if !may_raise(g, a, p.expr) && !in_instance(g, k) {
+                    error(g, a.nodes[p.evid].pos, "evidence covers no obligation: nothing here demands it (proofs §4.8)");
+                }
+            },
+            _ => {},
+        }
+    }
+    g.tm_n = base;
+}
+
+fn is_proof_by(a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e {
+        ProofBy _ => {
+            return true;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Block e's own tail, -1 for none or for what is no block.
+fn own_tail(a: hast::Ast&, e: i64) -> i64 {
+    match a.nodes[e].e {
+        Block b => {
+            return b.tail;
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// Whether node e is in a generic function's instance: covering nothing
+// there is not judged (docs/findings/evidence-covers-nothing-generic.md).
+fn in_instance(g: Prog&, e: i64) -> bool {
+    for i in 0..g.fns.len {
+        if g.fns[i].nhi > g.fns[i].nlo && e >= g.fns[i].nlo && e < g.fns[i].nhi {
+            return true;
+        }
+    }
+    return false;
+}
