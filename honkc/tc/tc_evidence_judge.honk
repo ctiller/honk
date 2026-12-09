@@ -56,12 +56,15 @@ fn in_generic(f: i64) -> bool {
 fn judge_body(body: i64, f: i64, stmt_ev: i64[>..]&) -> bool {
     var stack: i64[>..] = [body];
     var par: i64[>..] = [-1];
+    var ups: i64[>..] = [];   // (each node visited and its parent, for parent_of)
     while stack.len > 0 {
         let n = stack[stack.len - 1];
         let p = par[par.len - 1];
         stack.resize(stack.len - 1);
         par.resize(par.len - 1);
-        if judge_node(n, p, f, body, stmt_ev) {
+        ups.push(n);
+        ups.push(p);
+        if judge_node(n, p, f, body, stmt_ev, ups) {
             return true;
         }
         match core::Core::nodes()[n].kind {
@@ -91,7 +94,7 @@ fn judge_body(body: i64, f: i64, stmt_ev: i64[>..]&) -> bool {
 
 // Judges the evidence on node n (its parent p), if any, noting statement
 // evidence in stmt_ev; true when it reported an error.
-fn judge_node(n: i64, p: i64, f: i64, body: i64, stmt_ev: i64[>..]&) -> bool {
+fn judge_node(n: i64, p: i64, f: i64, body: i64, stmt_ev: i64[>..]&, ups: const i64[:]) -> bool {
     if !discharge_ok(n) {
         return true;
     }
@@ -136,7 +139,7 @@ fn judge_node(n: i64, p: i64, f: i64, body: i64, stmt_ev: i64[>..]&) -> bool {
             _ => {},
         }
     }
-    if target || dest_free(n, p, f, body) {
+    if target || dest_free(n, p, f, body, ups) {
         report(ev, "evidence covers no obligation: nothing here demands it (proofs §4.8)");
         return true;
     }
@@ -336,6 +339,9 @@ fn may_raise(e: i64) -> bool {
             return may_raise(d.obj);
         },
         StructLit x => {
+            if checked_inside(t, 0) {
+                return true;   // (converting a value to a field with a check)
+            }
             for i in 0..core::len(x.inits) {
                 if may_raise(core::Core::inits()[core::at(x.inits, i)].val) {
                     return true;
@@ -344,6 +350,9 @@ fn may_raise(e: i64) -> bool {
             return false;
         },
         ArrayLit x => {
+            if checked_inside(t, 0) {
+                return true;   // (converting a value to an element with a check)
+            }
             if x.fill_val >= 0 || x.fill_count >= 0 || x.cap_expr >= 0 {
                 return true;
             }
@@ -366,6 +375,9 @@ fn may_raise(e: i64) -> bool {
             }
             return true;
         },
+        Call c => {
+            return call_raises(e, c.callee, c.args);
+        },
         _ => {},
     }
     return true;
@@ -385,7 +397,7 @@ fn quiet_op(op: core::TType) -> bool {
 // a function with no refined or limited parameter, an operator's operand,
 // an unrefined place's assignment, a statement of a block, or a return or
 // the body's tail where f's result is neither refined nor limited.
-fn dest_free(e: i64, p: i64, f: i64, body: i64) -> bool {
+fn dest_free(e: i64, p: i64, f: i64, body: i64, ups: const i64[:]) -> bool {
     if p < 0 {
         return false;
     }
@@ -397,23 +409,25 @@ fn dest_free(e: i64, p: i64, f: i64, body: i64) -> bool {
             if b.tail != e {
                 return true;
             }
-            return p == body && result_free(f);
+            if p == body {
+                return result_free(f);
+            }
+            return dest_free(p, parent_of(ups, p), f, body, ups);   // (another block's value goes where the block's does)
+        },
+        IfExpr x => {
+            return x.cond == e || dest_free(p, parent_of(ups, p), f, body, ups);
+        },
+        MatchExpr x => {
+            return x.scrutinee != e && dest_free(p, parent_of(ups, p), f, body, ups);   // (an arm's value goes where the match's does)
         },
         Call c => {
-            var cf = core::Core::nodes()[p].fnref;
-            let ci = core::Core::nodes()[p].call_info;
-            if cf < 0 && ci >= 0 && core::Core::callinfos()[ci].spec_ >= 0 {
-                cf = core::spec_at(core::Core::callinfos()[ci].spec_).sf;
-            }
-            if cf < 0 || cf >= core::Core::functions().len {
+            let cf = callee_of(p);
+            if cf < 0 {
                 return false;
-            }
-            if cf < pr::Pr::fn_info().len && pr::Pr::fn_info()[cf].twin_of >= 0 {
-                cf = pr::Pr::fn_info()[cf].twin_of;   // (a checked call's twin, front/runtime_checks.honk)
             }
             let ps = core::Core::functions()[cf].params;
             for i in 0..core::len(ps) {
-                if !conv_free(core::Core::params()[core::at(ps, i)].ty) {
+                if !param_free(core::Core::params()[core::at(ps, i)].ty) {
                     return false;
                 }
             }
@@ -426,13 +440,99 @@ fn dest_free(e: i64, p: i64, f: i64, body: i64) -> bool {
             return true;
         },
         Return r => {
-            return core::len(r.vals) == 1 && result_free(f);
+            if core::len(r.vals) != 1 {
+                return false;
+            }
+            if r.from_ == 0 {
+                return result_free(f);
+            }
+            let to = core::Core::return_from_function().get(clone::origin_of(p));
+            if to {
+                return result_free(to);   // (`return … from g`: g's result)
+            }
+            return false;
         },
         Assign a => {
             return a.rhs == e && (a.op == core::TType.Assign || a.op == core::TType.DotAssign) && !in_invariant_struct(a.lhs)
                 && conv_free(core::Core::nodes()[a.lhs].expr_type) && !resources::linear(strip_ref(core::Core::nodes()[a.lhs].expr_type));
         },
         _ => {},
+    }
+    return false;
+}
+
+// The parent of node n in ups (node, parent pairs), -1 if not found.
+fn parent_of(ups: const i64[:], n: i64) -> i64 {
+    var i = 0;
+    while i + 1 < ups.len {
+        if ups[i] == n {
+            return ups[i + 1];
+        }
+        i += 2;
+    }
+    return -1;
+}
+
+// The function call p calls (a checked call's twin's original), -1 if
+// not known.
+fn callee_of(p: i64) -> i64 {
+    var cf = core::Core::nodes()[p].fnref;
+    let ci = core::Core::nodes()[p].call_info;
+    if cf < 0 && ci >= 0 && core::Core::callinfos()[ci].spec_ >= 0 {
+        cf = core::spec_at(core::Core::callinfos()[ci].spec_).sf;
+    }
+    if cf < 0 || cf >= core::Core::functions().len {
+        return -1;
+    }
+    if cf < pr::Pr::fn_info().len && pr::Pr::fn_info()[cf].twin_of >= 0 {
+        cf = pr::Pr::fn_info()[cf].twin_of;   // (a checked call's twin, front/runtime_checks.honk)
+    }
+    return cf;
+}
+
+// Whether call p goes through a checked call's twin.
+fn is_twin(p: i64) -> bool {
+    var cf = core::Core::nodes()[p].fnref;
+    let ci = core::Core::nodes()[p].call_info;
+    if cf < 0 && ci >= 0 && core::Core::callinfos()[ci].spec_ >= 0 {
+        cf = core::spec_at(core::Core::callinfos()[ci].spec_).sf;
+    }
+    return cf >= 0 && cf < pr::Pr::fn_info().len && pr::Pr::fn_info()[cf].twin_of >= 0;
+}
+
+// Whether call e may raise an obligation: one not known to call a function
+// with neither a `requires`, a `decreases`, nor a refined or limited
+// parameter, or whose callee or arguments may raise one. (A call's
+// evidence covers its requires and arguments, never the callee's body.)
+fn call_raises(e: i64, callee: i64, args: core::List) -> bool {
+    let cf = callee_of(e);
+    if cf < 0 || is_twin(e) || in_generic(cf) {
+        return true;   // (a checked call's twin checks its callee's requires, front/runtime_checks.honk)
+    }
+    let fd = core::Core::functions()[cf];
+    for i in 0..core::len(fd.params) {
+        if !param_free(core::Core::params()[core::at(fd.params, i)].ty) {
+            return true;
+        }
+    }
+    // (its contracts as erase kept them, front/erase.honk)
+    let cs = if cf < pr::Pr::fn_info().len {
+        pr::Pr::fn_info()[cf].contracts
+    } else {
+        core::empty()
+    };
+    for i in 0..core::len(cs) {
+        if core::Core::contracts()[core::at(cs, i)].kind != core::ContractKind.Ensures {
+            return true;
+        }
+    }
+    if may_raise(callee) {
+        return true;
+    }
+    for i in 0..core::len(args) {
+        if may_raise(core::at(args, i)) {
+            return true;
+        }
     }
     return false;
 }
@@ -448,7 +548,7 @@ fn result_free(f: i64) -> bool {
 // not refined, not a limited array (a capacity check, language §3.3), and
 // not a pool-relative link.
 fn conv_free(t: i64) -> bool {
-    if t < 0 || pr::is_refined_type(t) || unresolved(t) {
+    if t < 0 || checked_inside(t, 0) || unresolved(t) {
         return false;
     }
     match core::Core::types()[t].kind {
@@ -466,6 +566,23 @@ fn conv_free(t: i64) -> bool {
         _ => {},
     }
     return true;
+}
+
+// Whether passing an argument to a parameter of type t has no
+// obligation: a reference, not pool-relative, binds a place (language
+// §7.2); another type as conv_free.
+fn param_free(t: i64) -> bool {
+    if t >= 0 {
+        match core::Core::types()[t].kind {
+            Ref r => {
+                if !r.has_len {
+                    return true;
+                }
+            },
+            _ => {},
+        }
+    }
+    return conv_free(t);
 }
 
 // Whether name was written in the source: a compiler-made local (`#...`,
@@ -486,6 +603,80 @@ fn unresolved(t: i64) -> bool {
             return true;
         },
         _ => {},
+    }
+    return false;
+}
+
+// Whether converting a value to type t may check something, at any depth:
+// a refinement, a limited or length-typed array's capacity (language
+// §3.3), a pool-relative link's offset (§3.8), or any of these on an
+// element, on a type argument, or on a field of a struct or a variant of
+// an enum it names, not behind a reference; too deep counts.
+fn checked_inside(t: i64, depth: i64) -> bool {
+    if t < 0 {
+        return false;
+    }
+    if depth > 8 || pr::is_refined_type(t) {
+        return true;
+    }
+    match core::Core::types()[t].kind {
+        Refined _ => {
+            return true;
+        },
+        Array x => {
+            return x.akind == core::ArrayKind.Limited || x.has_len || checked_inside(x.sub, depth + 1);
+        },
+        Slice x => {
+            return checked_inside(x.sub, depth + 1);
+        },
+        Ref x => {
+            return x.has_len;   // (binding a place converts nothing, language §7.2)
+        },
+        Struct x => {
+            if args_checked(x.args, depth) {
+                return true;   // (a generic's field of type T is checked as the argument is)
+            }
+            if x.st < 0 || x.st >= core::Core::structs().len {
+                return true;
+            }
+            let fs = core::Core::structs()[x.st].fields;
+            for i in 0..core::len(fs) {
+                if checked_inside(core::Core::fields()[core::at(fs, i)].ty, depth + 1) {
+                    return true;
+                }
+            }
+        },
+        Enum x => {
+            if args_checked(x.args, depth) {
+                return true;
+            }
+            if x.en < 0 || x.en >= core::Core::enums().len {
+                return true;
+            }
+            let vs = core::Core::enums()[x.en].variants;
+            for v in 0..core::len(vs) {
+                let fs = core::Core::variants()[core::at(vs, v)].fields;
+                for i in 0..core::len(fs) {
+                    if checked_inside(core::Core::fields()[core::at(fs, i)].ty, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+        },
+        Variant x => {
+            return checked_inside(x.adt, depth + 1);
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether any of type arguments args is checked_inside.
+fn args_checked(args: core::List, depth: i64) -> bool {
+    for i in 0..core::len(args) {
+        if checked_inside(core::at(args, i), depth + 1) {
+            return true;
+        }
     }
     return false;
 }

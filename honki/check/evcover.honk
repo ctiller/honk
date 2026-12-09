@@ -1,0 +1,360 @@
+// Whether an expression's evaluation may raise an obligation, for judging
+// expression evidence that covers none (proofs §4.8, evscope.honk).
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .dispatch;
+import .decls;
+
+// Whether evaluating e may raise an obligation; true for what is not
+// known to raise none.
+fn may_raise(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> bool {
+    if e < 0 {
+        return false;
+    }
+    if e >= g.nob.len || g.nob[e] != -1 {
+        return true;
+    }
+    match a.nodes[e].e {
+        IntLit _ => {
+            return false;
+        },
+        FltLit _ => {
+            return false;
+        },
+        StrLit _ => {
+            return false;
+        },
+        BoolLit _ => {
+            return false;
+        },
+        NullLit => {
+            return false;
+        },
+        SelfRef => {
+            return false;
+        },
+        FStrText _ => {
+            return false;
+        },
+        Ident _ => {
+            return false;
+        },
+        Dot d => {
+            return may_raise(g, a, src, d.obj);
+        },
+        Excl u => {
+            return may_raise(g, a, src, u.expr);
+        },
+        FStr f => {
+            for i in 0..f.parts.n {
+                if may_raise(g, a, src, hast::at(a, f.parts, i)) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        StructLit x => {
+            let st = settle(g, g.nty[e]);
+            if st < 0 || g.types[st].k != TK.Struct || struct_checked(g, a, src, g.types[st].a, 0) || node_checked(g, a, src, x.ty, 0) {
+                return true;   // (converting a value to a field with a check, at any depth)
+            }
+            for i in 0..x.inits.n {
+                if may_raise(g, a, src, a.inits[hast::at(a, x.inits, i)].val) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        ArrayLit x => {
+            if x.count >= 0 || x.cap >= 0 || x.fill >= 0 || ty_checked(g, a, src, settle(g, g.nty[e]), 0) {
+                return true;
+            }
+            for i in 0..x.elems.n {
+                if may_raise(g, a, src, hast::at(a, x.elems, i)) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        Unary u => {
+            if u.op == htok::Kind.Minus && arith_ob(g, g.nty[e], htok::Kind.Minus) {
+                return true;
+            }
+            return may_raise(g, a, src, u.expr);
+        },
+        Binary b => {
+            if quiet_op(b.op) || ((b.op == htok::Kind.Plus || b.op == htok::Kind.Minus || b.op == htok::Kind.Mul) && !arith_ob(g, g.nty[e], b.op)) || ((b.op == htok::Kind.Div || b.op == htok::Kind.Mod) && !is_int(g, g.nty[e])) {
+                return may_raise(g, a, src, b.lhs) || may_raise(g, a, src, b.rhs);
+            }
+            return true;
+        },
+        ProofBy _ => {
+            return false;   // (an operand with its own evidence, which owns its obligations, §4.8)
+        },
+        Call c => {
+            return call_raises(g, a, src, e, c.callee, c.args);
+        },
+        _ => {},
+    }
+    return true;
+}
+
+// Operators no operand values make fail (language §6.2: shift counts
+// are masked).
+fn quiet_op(op: htok::Kind) -> bool {
+    match op {
+        Eq,
+        Neq,
+        Lt,
+        Gt,
+        LtEq,
+        GtEq,
+        AndAnd,
+        OrOr,
+        BitAnd,
+        BitOr,
+        Xor,
+        Shl,
+        Shr => {
+            return true;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether call e may raise an obligation: one not known to call a function
+// with neither a `requires`, a `decreases`, nor a refined or limited
+// parameter, or whose callee or arguments may raise one. (A call's
+// evidence covers its requires and arguments, never the callee's body.)
+fn call_raises(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, callee: i64, args: hast::List) -> bool {
+    if (g.nres[e] != R_FN && g.nres[e] != R_METHOD) || disp_of(g, e) >= 0 || g.sctx > 0 {
+        return true;   // (judging a calc step, spec code: passing converts as proofs §4.6 gives, which the arguments' types do not show)
+    }
+    let f = g.naux[e];
+    if f < 0 || f >= g.fns.len || g.fns[f].generic || g.fns[f].decl < 0 {
+        return true;
+    }
+    if !params_free(g, a, src, f) {
+        return true;
+    }
+    match a.decls[g.fns[f].decl].d {
+        Fn x => {
+            for i in 0..x.f.contracts.n {
+                match a.contracts[hast::at(a, x.f.contracts, i)].kind {
+                    Ensures => {},
+                    _ => {
+                        return true;
+                    },
+                }
+            }
+        },
+        _ => {
+            return true;
+        },
+    }
+    if may_raise(g, a, src, callee) {
+        return true;
+    }
+    for i in 0..args.n {
+        if may_raise(g, a, src, hast::at(a, args, i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether converting arguments to function f's parameters has no
+// obligation: none is refined, at any depth (a field's or element's type
+// included), or limited.
+fn params_free(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64) -> bool {
+    for i in 0..g.fns[f].n {
+        if g.pinfo[g.fns[f].first + i].pred >= 0 || limited(g, g.pinfo[g.fns[f].first + i].ty) {
+            return false;
+        }
+    }
+    if g.fns[f].decl < 0 {
+        return false;
+    }
+    match a.decls[g.fns[f].decl].d {
+        Fn x => {
+            for i in 0..x.f.params.n {
+                if node_checked(g, a, src, a.params[hast::at(a, x.f.params, i)].ty, 0) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether converting a value to type node tn may check something, at any
+// depth: a refinement, a limited or length-typed array's capacity
+// (language §3.3), a relative reference's offset (§3.8), or any of these
+// on an element, on a type argument, or on a field of a struct or a
+// variant of an enum it names, not behind a reference; too deep counts.
+fn node_checked(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64, depth: i64) -> bool {
+    if tn < 0 {
+        return false;
+    }
+    if depth > 8 {
+        return true;
+    }
+    let p, b = refinement(g, a, src, tn);
+    if p >= 0 {
+        return true;
+    }
+    match a.types[tn].t {
+        Array x => {
+            match x.kind {
+                Limited => {
+                    return true;
+                },
+                _ => {},
+            }
+            return x.len != htok::Kind.Eof || node_checked(g, a, src, x.elem, depth + 1);
+        },
+        Slice x => {
+            return node_checked(g, a, src, x.elem, depth + 1);
+        },
+        Opt x => {
+            return node_checked(g, a, src, x.sub, depth + 1);
+        },
+        Ref x => {
+            return x.rel != htok::Kind.Eof;   // (binding a place converts nothing, language §7.2)
+        },
+        VarMode x => {
+            return node_checked(g, a, src, x.sub, depth + 1);
+        },
+        Rowed x => {
+            return node_checked(g, a, src, x.sub, depth + 1);
+        },
+        Index _ => {
+            return true;
+        },
+        Variant x => {
+            return node_checked(g, a, src, x.adt, depth + 1);
+        },
+        Named n => {
+            for i in 0..n.args.n {
+                if node_checked(g, a, src, hast::at(a, n.args, i), depth + 1) {
+                    return true;   // (a generic's field of type T is checked as the argument is)
+                }
+            }
+            let d = alias_decl(g, a, src, leaf(n.name));
+            if d >= 0 {
+                match a.decls[d].d {
+                    Alias al => {
+                        return node_checked(g, a, src, al.ty, depth + 1);
+                    },
+                    _ => {},
+                }
+            }
+            let s = find_struct(g, a, src, leaf(n.name));
+            if s >= 0 {
+                return struct_checked(g, a, src, s, depth + 1);
+            }
+            let en = find_enum(g, a, src, leaf(n.name));
+            return en >= 0 && enum_checked(g, a, src, en, depth + 1);
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether struct s (an index of Prog.structs) has a field whose type
+// node_checked counts, or, for an instance, whose resolved type ty_checked
+// counts.
+fn struct_checked(g: Prog&, a: hast::Ast&, src: const u8[:], s: i64, depth: i64) -> bool {
+    if depth > 8 {
+        return true;
+    }
+    for i in 0..g.structs[s].n {
+        if ty_checked(g, a, src, g.flds[g.structs[s].first + i].ty, depth + 1) {
+            return true;
+        }
+    }
+    match a.decls[g.structs[s].decl].d {
+        Struct x => {
+            for i in 0..x.fields.n {
+                if node_checked(g, a, src, a.fields[hast::at(a, x.fields, i)].ty, depth + 1) {
+                    return true;
+                }
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether enum en (an index of Prog.enums) has a variant field whose type
+// node_checked counts, or, for an instance, whose resolved type ty_checked
+// counts.
+fn enum_checked(g: Prog&, a: hast::Ast&, src: const u8[:], en: i64, depth: i64) -> bool {
+    if depth > 8 {
+        return true;
+    }
+    for v in 0..g.enums[en].n {
+        let vi = g.vars[g.enums[en].first + v];
+        for i in 0..vi.fn_ {
+            if ty_checked(g, a, src, g.flds[vi.ffirst + i].ty, depth + 1) {
+                return true;
+            }
+        }
+    }
+    match a.decls[g.enums[en].decl].d {
+        Enum x => {
+            for v in 0..x.variants.n {
+                let fs = a.variants[hast::at(a, x.variants, v)].fields;
+                for i in 0..fs.n {
+                    if node_checked(g, a, src, a.fields[hast::at(a, fs, i)].ty, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether converting a value to checked type t may check something, as
+// node_checked: a limited or length-limited array, a relative reference,
+// or such an element, or a struct whose fields node_checked counts.
+fn ty_checked(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, depth: i64) -> bool {
+    if t < 0 || depth > 8 {
+        return t >= 0;
+    }
+    if is_rel(g, t) {
+        return true;
+    }
+    match g.types[t].k {
+        Arr => {
+            return g.types[t].b == A_LIMITED || (g.types[t].b == A_VAR && g.types[t].c >= 0) || ty_checked(g, a, src, g.types[t].a, depth + 1);
+        },
+        Array => {
+            return ty_checked(g, a, src, g.types[t].a, depth + 1);
+        },
+        Slice => {
+            return ty_checked(g, a, src, g.types[t].a, depth + 1);
+        },
+        Opt => {
+            return ty_checked(g, a, src, g.types[t].a, depth + 1);
+        },
+        Struct => {
+            return struct_checked(g, a, src, g.types[t].a, depth + 1);
+        },
+        Enum => {
+            return enum_checked(g, a, src, g.types[t].a, depth + 1);
+        },
+        Variant => {
+            return enum_checked(g, a, src, g.types[t].a, depth + 1);
+        },
+        _ => {},
+    }
+    return false;
+}

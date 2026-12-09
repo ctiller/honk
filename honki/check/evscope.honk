@@ -11,6 +11,7 @@ import .stmt;
 import .linear;
 import .moves;
 import .dwalk;
+import .evcover;
 
 // Function evidence covers only the function's declared or inherited
 // `ensures` (demands.honk joins a demand's into its implementation's):
@@ -352,7 +353,7 @@ fn judge_cover(g: Prog&, a: hast::Ast&, src: const u8[:]) {
     for e in 0..a.nodes.len {
         match a.nodes[e].e {
             ProofBy p => {
-                if p.evid >= 0 && e < g.nty.len && g.nty[e] >= 0 && !may_raise(g, a, p.expr) && dest_free(g, a, src, parent, e, parent[e])
+                if p.evid >= 0 && e < g.nty.len && g.nty[e] >= 0 && !may_raise(g, a, src, p.expr) && (is_proof_by(a, p.expr) || dest_free(g, a, src, parent, e, parent[e]))
                     && !in_instance(g, e) {
                     error(g, a.nodes[p.evid].pos, "evidence covers no obligation: nothing here demands it (proofs §4.8)");
                     return;
@@ -363,117 +364,9 @@ fn judge_cover(g: Prog&, a: hast::Ast&, src: const u8[:]) {
     }
 }
 
-// Whether evaluating e may raise an obligation; true for what is not
-// known to raise none.
-fn may_raise(g: Prog&, a: hast::Ast&, e: i64) -> bool {
-    if e < 0 {
-        return false;
-    }
-    if e >= g.nob.len || g.nob[e] != -1 {
-        return true;
-    }
-    match a.nodes[e].e {
-        IntLit _ => {
-            return false;
-        },
-        FltLit _ => {
-            return false;
-        },
-        StrLit _ => {
-            return false;
-        },
-        BoolLit _ => {
-            return false;
-        },
-        NullLit => {
-            return false;
-        },
-        SelfRef => {
-            return false;
-        },
-        FStrText _ => {
-            return false;
-        },
-        Ident _ => {
-            return false;
-        },
-        Dot d => {
-            return may_raise(g, a, d.obj);
-        },
-        Excl u => {
-            return may_raise(g, a, u.expr);
-        },
-        FStr f => {
-            for i in 0..f.parts.n {
-                if may_raise(g, a, hast::at(a, f.parts, i)) {
-                    return true;
-                }
-            }
-            return false;
-        },
-        StructLit x => {
-            for i in 0..x.inits.n {
-                if may_raise(g, a, a.inits[hast::at(a, x.inits, i)].val) {
-                    return true;
-                }
-            }
-            return false;
-        },
-        ArrayLit x => {
-            if x.count >= 0 || x.cap >= 0 || x.fill >= 0 {
-                return true;
-            }
-            for i in 0..x.elems.n {
-                if may_raise(g, a, hast::at(a, x.elems, i)) {
-                    return true;
-                }
-            }
-            return false;
-        },
-        Unary u => {
-            if u.op == htok::Kind.Minus && arith_ob(g, g.nty[e], htok::Kind.Minus) {
-                return true;
-            }
-            return may_raise(g, a, u.expr);
-        },
-        Binary b => {
-            if quiet_op(b.op) || ((b.op == htok::Kind.Plus || b.op == htok::Kind.Minus || b.op == htok::Kind.Mul) && !arith_ob(g, g.nty[e], b.op)) || ((b.op == htok::Kind.Div || b.op == htok::Kind.Mod) && !is_int(g, g.nty[e])) {
-                return may_raise(g, a, b.lhs) || may_raise(g, a, b.rhs);
-            }
-            return true;
-        },
-        _ => {},
-    }
-    return true;
-}
-
-// Operators no operand values make fail (language §6.2: shift counts
-// are masked).
-fn quiet_op(op: htok::Kind) -> bool {
-    match op {
-        Eq,
-        Neq,
-        Lt,
-        Gt,
-        LtEq,
-        GtEq,
-        AndAnd,
-        OrOr,
-        BitAnd,
-        BitOr,
-        Xor,
-        Shl,
-        Shr => {
-            return true;
-        },
-        _ => {},
-    }
-    return false;
-}
-
 // Whether converting evidence e's value where it goes (its parent p) has
-// no obligation: a let with neither a refinement nor a limited array type,
-// an argument of a builtin or of a function with no refined or limited
+// no obligation: a let whose type checks nothing (node_checked), an
+// argument of a builtin or of a function with no refined or limited
 // parameter, an operator's operand, a statement, or a return (or body
 // tail) of a function whose result is neither refined nor limited.
 fn dest_free(g: Prog&, a: hast::Ast&, src: const u8[:], parent: const i64[:], e: i64, p: i64) -> bool {
@@ -482,14 +375,24 @@ fn dest_free(g: Prog&, a: hast::Ast&, src: const u8[:], parent: const i64[:], e:
     }
     match a.nodes[p].e {
         VarDecl v => {
-            return g.nx[p] < 0 && !(v.ty >= 0 && array_value(g, g.nty[e]));   // (an array given a declared type may be made a limited one)
+            return g.nx[p] < 0 && !(v.ty >= 0 && (array_value(g, g.nty[e]) || node_checked(g, a, src, v.ty, 0)));   // (an array given a declared type may be made a limited one)
         },
         Block b => {
             if b.tail != e {
                 return true;
             }
             let d = body_of(g, a, p);
-            return d >= 0 && result_free(g, a, src, d);
+            return if d >= 0 {
+                result_free(g, a, src, d)
+            } else {
+                dest_free(g, a, src, parent, p, parent[p])
+            };   // (another block's value goes where the block's does)
+        },
+        If x => {
+            return x.cond == e || dest_free(g, a, src, parent, p, parent[p]);
+        },
+        Match m => {
+            return m.scrutinee != e && dest_free(g, a, src, parent, p, parent[p]);   // (an arm's value goes where the match's does)
         },
         Binary _ => {
             return true;
@@ -500,6 +403,14 @@ fn dest_free(g: Prog&, a: hast::Ast&, src: const u8[:], parent: const i64[:], e:
         Return r => {
             if r.vals.n != 1 {
                 return false;
+            }
+            if r.from.tok >= 0 {
+                let t = if p < g.nx.len {
+                    g.nx[p]
+                } else {
+                    -1
+                };   // (`return … from g`: the g typecheck resolved, language §7.9)
+                return t >= 0 && t < g.fns.len && g.fns[t].decl >= 0 && result_free(g, a, src, g.fns[t].decl);
             }
             var q = p;
             while q >= 0 {
@@ -524,13 +435,7 @@ fn dest_free(g: Prog&, a: hast::Ast&, src: const u8[:], parent: const i64[:], e:
             if g.nres[p] != R_FN && g.nres[p] != R_METHOD {
                 return false;
             }
-            let f = g.naux[p];
-            for i in 0..g.fns[f].n {
-                if g.pinfo[g.fns[f].first + i].pred >= 0 || limited(g, g.pinfo[g.fns[f].first + i].ty) {
-                    return false;
-                }
-            }
-            return true;
+            return params_free(g, a, src, g.naux[p]);
         },
         _ => {},
     }
@@ -548,7 +453,7 @@ fn calc_evidence(g: Prog&, a: hast::Ast&, src: const u8[:], step: hast::CalcStep
     g.in_by++;
     check(g, a, src, step.xevid, -1);
     g.in_by--;
-    let raises = may_raise(g, a, step.rhs);   // (the step is spec code, proofs §4.6)
+    let raises = may_raise(g, a, src, step.rhs);   // (the step is spec code, proofs §4.6)
     g.sctx--;
     if failed(g) {
         return;
@@ -633,7 +538,7 @@ fn judge_target_marks(g: Prog&, a: hast::Ast&, src: const u8[:], base: i64) {
                 if calls_runtime_check(a, src, p.evid) {
                     cover_rt(g, a, p.expr, runtime_check_call(a, src, p.evid));
                 }
-                if !may_raise(g, a, p.expr) && !in_instance(g, k) {
+                if !may_raise(g, a, src, p.expr) && !in_instance(g, k) {
                     error(g, a.nodes[p.evid].pos, "evidence covers no obligation: nothing here demands it (proofs §4.8)");
                 }
             },
@@ -698,8 +603,7 @@ fn result_free(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64) -> bool {
             if x.f.rets.n != 1 {
                 return false;
             }
-            let pred, binder = refinement(g, a, src, hast::at(a, x.f.rets, 0));
-            if pred >= 0 {
+            if node_checked(g, a, src, hast::at(a, x.f.rets, 0), 0) {
                 return false;
             }
             for i in 0..g.fns.len {
