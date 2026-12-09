@@ -37,7 +37,7 @@ check spreads over --width processes inside its scope (cgate's and
 metamorphic's jobs, honki test's shards, the runners), so one slot does a
 check's whole work. The fixed point's two builds run beside the rest.
 """
-import argparse, hashlib, heapq, itertools, json, os, re, shutil, subprocess, sys, tempfile, threading, time
+import argparse, contextlib, hashlib, heapq, itertools, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -109,6 +109,9 @@ class Slots:
 class Run:
     def __init__(self, a, root, honkc, side, slots, base_prio):
         self.a, self.root, self.honkc = a, Path(root), str(Path(honkc).resolve())
+        # fuzz_gate.sh writes its program into honki/ while it builds, and
+        # cargo's repo gates read every file there: one at a time per tree.
+        self.tree_lock = threading.Lock()
         self.side, self.slots, self.base_prio = side, slots, base_prio
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("HONK")}
         self.res, self.lock, self.secs, self.local = {}, threading.Lock(), {}, threading.local()
@@ -284,7 +287,8 @@ class Run:
 
     def fuzz(self):
         env = dict(self.env, HONKC=self.honkc, STDLIB=str(self.root / "stdlib"))
-        p = self.sh(["bash", self.root / "honki/tools/fuzz_gate.sh", "100000"], mem="16G", secs=7200, env=env, need=3.5)
+        with self.tree_lock:
+            p = self.sh(["bash", self.root / "honki/tools/fuzz_gate.sh", "100000"], mem="16G", secs=7200, env=env, need=3.5)
         t = self.text(p).splitlines()
         bad = {l.split(":")[0] for l in t if re.search(r": FAIL\b", l)}
         self.put("honki-fuzz", bad or ({f"exit {p.returncode}"} if p.returncode else set()))
@@ -298,7 +302,8 @@ class Run:
                            ("cargo clippy", ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]),
                            ("cargo test", ["cargo", "nextest", "run", "--workspace", "--no-fail-fast"]),
                            ("cargo test", ["cargo", "test", "--workspace", "--doc"])):
-            p = self.sh(argv, mem="16G", secs=7200, tag=" ".join(argv[:3]), need=4.5)
+            with self.tree_lock if argv[1] == "nextest" else contextlib.nullcontext():
+                p = self.sh(argv, mem="16G", secs=7200, tag=" ".join(argv[:3]), need=4.5)
             if p.returncode != 0:
                 bad.add(name)
                 why = [l for l in self.text(p).splitlines() if re.search(r"FAIL|panicked|^error|rejected", l)]
