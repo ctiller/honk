@@ -9,6 +9,8 @@ the running function and for its body's tail, but not for these forms, which
 - `return m⚠️ from f` in a function nested in `f`, with a false refinement:
   `honki` prints `f`'s deferred output, then ends at a hole, where §7.3 fails
   the `runtime_check()` contract before the defers run;
+- `return n⚠️ from f` written in `f` itself, after a `defer`, with a false
+  refinement: the same, the deferred output, then a hole (exit 6);
 - a body tail `with Abort { effect abort(msg) { unwind 7 } } { n⚠️ }`: the
   check happens after the handler's scope ends, at a hole, so the handler
   never sees the failure;

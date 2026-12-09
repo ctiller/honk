@@ -15,5 +15,11 @@ mark's `runtime_check()` covers that conversion, so the run should fail the
 check (exit 70). The judge in `honki/check/evcover.honk` already counts these
 conversions as obligations; `honki/run/` does not check them.
 
-Fix: check field and element refinements where a struct or array literal
-is built and where a value converts to such a type, with an acceptance case.
+A refinement given as a type argument is not checked either:
+`pos(Box { v: b })⚠️` with `struct Box<T> { v: T }` and
+`fn pos(b: Box<(i64 where it > 0)>)` runs with `b = -3`. `honkc` and
+`honk0` check none of these forms, with or without the mark.
+
+Fix: check field and element refinements, a type argument's included,
+where a struct or array literal is built and where a value converts to
+such a type, in each implementation, with an acceptance case.
