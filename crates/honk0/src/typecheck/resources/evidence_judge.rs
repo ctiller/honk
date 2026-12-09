@@ -221,14 +221,19 @@ fn may_raise(ast: &Ast, e: NodeId) -> bool {
         | NodeKind::SelfRef
         | NodeKind::Ident { .. } => false,
         NodeKind::Dot { obj, .. } => may_raise(ast, *obj),
-        NodeKind::StructLit { inits, .. } => inits.iter().any(|i| may_raise(ast, i.val)),
+        // (converting a value to a refined field or element raises one)
+        NodeKind::StructLit { inits, .. } => {
+            t.is_none_or(|t| refined_inside(ast, t, 0))
+                || inits.iter().any(|i| may_raise(ast, i.val))
+        }
         NodeKind::ArrayLit {
             elems,
             fill_val,
             fill_count,
             cap_expr,
         } => {
-            fill_val.is_some()
+            t.is_none_or(|t| refined_inside(ast, t, 0))
+                || fill_val.is_some()
                 || fill_count.is_some()
                 || cap_expr.is_some()
                 || elems.iter().any(|&x| may_raise(ast, x))
@@ -362,8 +367,7 @@ fn conv_free(ast: &Ast, t: TypeId) -> bool {
         return false;
     }
     let s = strip_ref(ast, t);
-    let refined = &ast.surface.refined_types;
-    if refined.contains(&t) || refined.contains(&s) {
+    if refined_inside(ast, t, 0) || refined_inside(ast, s, 0) {
         return false;
     }
     match &ast.types[s].kind {
@@ -377,4 +381,24 @@ fn conv_free(ast: &Ast, t: TypeId) -> bool {
 /// may carry a refinement it checks.
 fn user_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('#') && !name.starts_with('\u{1f}')
+}
+
+/// Whether type `t` is refined at any depth: itself, an element's type, or
+/// a field's of a struct it names; too deep counts as refined.
+fn refined_inside(ast: &Ast, t: TypeId, depth: usize) -> bool {
+    if depth > 8 || ast.surface.refined_types.contains(&t) {
+        return true;
+    }
+    match &ast.types[t].kind {
+        TypeKind::Refined { .. } => true,
+        TypeKind::Array { sub, .. } | TypeKind::Slice { sub } | TypeKind::Ref { sub, .. } => {
+            refined_inside(ast, *sub, depth + 1)
+        }
+        TypeKind::Struct { st, .. } => ast.structs.get(*st).is_none_or(|sd| {
+            sd.fields
+                .iter()
+                .any(|f| f.ty.is_none_or(|ft| refined_inside(ast, ft, depth + 1)))
+        }),
+        _ => false,
+    }
 }
