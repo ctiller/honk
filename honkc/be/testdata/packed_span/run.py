@@ -48,9 +48,10 @@ for name in ['signed', 'narrow', 'integer', 'store']:
     assert name + '.clif:\nrejected:' in err, (name, err)
 optimized = a.out / 'optimized'
 optimized.mkdir()
+# optimize.honk built once, then run per fixture (as `honkc run` would).
+run('build-optimize', [a.compiler, 'build', fixtures / 'optimize.honk', '-o', a.out / 'optimize'])
 for path in sorted(fixtures.glob('*.clif')):
-    out, err = run('optimize-' + path.stem,
-                   [a.compiler, 'run', fixtures / 'optimize.honk', '--', path])
+    out, err = run('optimize-' + path.stem, [a.out / 'optimize', path])
     comments = '\n'.join(x for x in path.read_text().splitlines() if x.startswith(';'))
     (optimized / path.name).write_text(comments + '\n' + out)
 native('optimized-native', optimized)
