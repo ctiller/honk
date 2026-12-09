@@ -1,0 +1,243 @@
+namespace shader;
+import .types;
+import .interface;
+
+struct Leaf { port: Port, ty: i64, variable: i64, wire: i64 }
+fn builtin(t0: i64) -> Builtin {
+    let t = strip(t0);
+    if t < 0 {
+        return Builtin.None;
+    }
+    match core::Core::types()[t].kind {
+        Struct s => {
+            let st = core::Core::structs()[s.st];
+            if !core::stdlib_file(st.line.file_idx) {
+                return Builtin.None;
+            }
+            let name = core::text(st.qname);
+            if name == "gpu::Position" {
+                return Builtin.Position;
+            }
+            if name == "gpu::VertexIndex" {
+                return Builtin.VertexIndex;
+            }
+            if name == "gpu::InstanceIndex" {
+                return Builtin.InstanceIndex;
+            }
+            if name == "gpu::FragDepth" {
+                return Builtin.FragDepth;
+            }
+        },
+        _ => {},
+    }
+    return Builtin.None;
+}
+fn has_position(t: i64) -> bool {
+    if builtin(t) == Builtin.Position {
+        return true;
+    }
+    for i in 0..core::len(fields(t)) {
+        if builtin(core::at(fields(t), i)) == Builtin.Position {
+            return true;
+        }
+    }
+    return false;
+}
+fn add_leaf(w: Writer&, t: i64, b: Builtin, output: bool, location: i64&, leaves: Leaf[>..]&) {
+    var elem = t;
+    var lanes = 1;
+    match core::Core::types()[strip(t)].kind {
+        Array a => {
+            if a.akind != core::ArrayKind.Fixed || a.size < 2 || a.size > 4 {
+                fail(w, "shader: stage arrays must have two to four elements");
+                return;
+            }
+            elem = a.sub;
+            lanes = a.size;
+        },
+        _ => {},
+    }
+    let s = scalar(elem);
+    if s < 1 || s > 3 || lanes < 1 || lanes > 4 {
+        fail(w, "shader: stage locations require f32, i32, u32 or arrays of two to four of them");
+        return;
+    }
+    let st = if s == 1 {
+        Scalar.F32
+    } else if s == 2 {
+        Scalar.I32
+    } else {
+        Scalar.U32
+    };
+    let port = Port {
+        scalar: st,
+        lanes: lanes,
+        builtin: b,
+        location: if b == Builtin.None {
+            location
+        } else {
+            -1
+        }
+    };
+    if b == Builtin.None {
+        location += 1;
+    }
+    var wire = if scalar(elem) == 1 {
+        intern(w, 22, [32])
+    } else {
+        type_id(w, elem)
+    };
+    if lanes > 1 {
+        wire = intern(w, 23, [wire, lanes]);
+    }
+    let storage = if output {
+        3
+    } else {
+        1
+    };
+    let ptr = intern(w, 32, [storage, wire]);
+    let v = id(w);
+    put(w.globals, 59, [ptr, v, storage]);
+    leaves.push(Leaf { port: port, ty: t, variable: v, wire: wire });
+}
+fn collect_ports(w: Writer&, t0: i64, output: bool, location: i64&, leaves: Leaf[>..]&, nested: bool = false) {
+    let t = strip(t0);
+    if scalar(t) == 0 {
+        return;
+    }
+    match core::Core::types()[t].kind {
+        Struct s => {
+            let st = core::Core::structs()[s.st];
+            let q = core::text(st.qname);
+            if core::stdlib_file(st.line.file_idx) && (q == "gpu::GlobalId" || q == "gpu::LocalId" || q == "gpu::WorkgroupId") {
+                fail(w, "shader: compute entry points are not supported yet");
+                return;
+            }
+        },
+        _ => {},
+    }
+    let b = builtin(t);
+    if b != Builtin.None {
+        add_leaf(w, core::at(fields(t), 0), b, output, location, leaves);
+        return;
+    }
+    let fs = fields(t);
+    if core::len(fs) > 0 {
+        if nested {
+            fail(w, "shader: stage structs must be flat");
+            return;
+        }
+        for i in 0..core::len(fs) {
+            collect_ports(w, core::at(fs, i), output, location, leaves, true);
+        }
+    } else {
+        add_leaf(w, t, Builtin.None, output, location, leaves);
+    }
+}
+fn decorate(w: Writer&, stage: Stage, leaves: const Leaf[:], output: bool) {
+    for leaf in leaves {
+        let p = leaf.port;
+        if p.builtin == Builtin.None {
+            put(w.annotations, 71, [leaf.variable, 30, p.location]);
+            if p.scalar != Scalar.F32 && ((stage == Stage.Fragment && !output) || (stage == Stage.Vertex && output)) {
+                put(w.annotations, 71, [leaf.variable, 14]);
+            }
+        } else {
+            let code = match p.builtin {
+                Position => if output {
+                    0
+                } else {
+                    15
+                },
+                VertexIndex => 42,
+                InstanceIndex => 43,
+                FragDepth => 22,
+                _ => -1,
+            };
+            put(w.annotations, 71, [leaf.variable, 11, code]);
+        }
+    }
+}
+fn read_input(w: Writer&, f: Function&, t: i64, leaves: const Leaf[:], index: i64&) -> i64 {
+    let fs = fields(t);
+    if core::len(fs) > 0 {
+        let mark = w.scratch_top;
+        for i in 0..core::len(fs) {
+            let v = read_input(w, f, core::at(fs, i), leaves, index);
+            stash(w, v);
+        }
+        return finish_instruction(w, f, 80, type_id(w, t), mark);
+    }
+    let leaf = leaves[index];
+    index += 1;
+    let v = instruction(w, f, 61, leaf.wire, [leaf.variable]);
+    if leaf.port.lanes == 1 {
+        return if leaf.port.scalar == Scalar.F32 {
+            float_bits(w, f, v)
+        } else {
+            v
+        };
+    }
+    match core::Core::types()[strip(t)].kind {
+        Array a => {
+            var values: i64[>..] = [];
+            for i in 0..a.size {
+                let element = instruction(w, f, 81, if scalar(a.sub) == 1 {
+                    intern(w, 22, [32])
+                } else {
+                    type_id(w, a.sub)
+                }, [v, i]);
+                values.push(if scalar(a.sub) == 1 {
+                    float_bits(w, f, element)
+                } else {
+                    element
+                });
+            }
+            return instruction(w, f, 80, type_id(w, t), values);
+        },
+        _ => {
+            return fail(w, "shader: inconsistent input shape");
+        },
+    }
+}
+fn write_output(w: Writer&, f: Function&, t: i64, value: i64, leaves: const Leaf[:], index: i64&) {
+    if scalar(t) == 0 {
+        return;
+    }
+    let fs = fields(t);
+    if core::len(fs) > 0 {
+        for i in 0..core::len(fs) {
+            let sub = core::at(fs, i);
+            let v = instruction(w, f, 81, type_id(w, sub), [value, i]);
+            write_output(w, f, sub, v, leaves, index);
+        }
+        return;
+    }
+    let leaf = leaves[index];
+    index += 1;
+    var wire = if scalar(t) == 1 {
+        float_value(w, f, value)
+    } else {
+        value
+    };
+    if leaf.port.lanes > 1 {
+        match core::Core::types()[strip(t)].kind {
+            Array a => {
+                var values: i64[>..] = [];
+                for i in 0..a.size {
+                    let element = instruction(w, f, 81, type_id(w, a.sub), [value, i]);
+                    values.push(if scalar(a.sub) == 1 {
+                        float_value(w, f, element)
+                    } else {
+                        element
+                    });
+                }
+                wire = instruction(w, f, 80, leaf.wire, values);
+            },
+            _ => {
+                fail(w, "shader: inconsistent output shape");
+            },
+        }
+    }
+    put(f.code, 62, [leaf.variable, wire]);
+}
