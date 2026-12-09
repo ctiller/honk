@@ -28,4 +28,6 @@ The same question arises for a struct field's default, which
 `docs/design/language/03.2-structs.md` evaluates at construction:
 `take(S { })⚠️` with `struct S { f: i64 = need(Z) }`. `honki` rejects
 the mark (main's ran it and failed `need`'s `requires`), and `honkc` and
-`honk0` print 0.
+`honk0` print 0. A field whose type is refined, `b: (i64 where it > 0) = 1`,
+raises the same question for `S { a: n }⚠️`: `honki` counts the default's
+conversion as the literal's and accepts the mark, where main rejected it.
