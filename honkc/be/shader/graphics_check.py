@@ -20,11 +20,20 @@ def main():
     compiler = args.honkc.resolve()
     expected = {
         "capability": "Graphics: injected capability, transactional output and input rejection passed\n",
+        "draw_options": "Graphics: clip intersection and draw defaults passed\n",
         "render": "".join(
             f"Vulkan device {device}: {size} matches Honk CPU execution\n"
             for device in (0, 1) for size in ("8x8", "16x4")
         ),
         "allocation_failure": None,
+        "compositing": "".join(
+            f"Vulkan device {device}: clipping and alpha compositing passed\n"
+            for device in (0, 1)
+        ),
+        "blend_bounds": "".join(
+            f"Vulkan device {device}: source and blend-factor clamping passed\n"
+            for device in (0, 1)
+        ),
     }
     for opt in (0, 1, 2):
         for name, output in expected.items():
