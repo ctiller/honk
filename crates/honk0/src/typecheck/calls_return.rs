@@ -46,6 +46,8 @@ impl<'a> TypeCheck<'a> {
                 while let Some(sf) = f {
                     if targets.contains(&sf) {
                         tf = i as isize;
+                        let origin = crate::clone::origin_of(self.ast, r);
+                        self.ast.surface.return_from.insert(origin, sf);
                         break;
                     }
                     f = self.ast.functions[sf].handled_original;

@@ -345,7 +345,16 @@ fn dest_free(
         }
         NodeKind::Binary { .. } | NodeKind::Unary { .. } => true,
         NodeKind::Return { vals, from, .. } => {
-            vals.len() == 1 && from.is_empty() && ast.surface.free_results.contains(&f)
+            vals.len() == 1
+                && if from.is_empty() {
+                    ast.surface.free_results.contains(&f)
+                } else {
+                    // (`return … from g`: g's result)
+                    ast.surface
+                        .return_from
+                        .get(&origin_of(ast, p))
+                        .is_some_and(|g| ast.surface.free_results.contains(g))
+                }
         }
         NodeKind::Assign { op, lhs, rhs } => {
             let lhs = *lhs;

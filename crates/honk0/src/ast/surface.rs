@@ -192,6 +192,8 @@ pub struct Surface {
     /// before contracts are erased: a call of one raises no obligation of
     /// its own for evidence to cover.
     pub quiet_calls: HashSet<FnId>,
+    /// The function a `return … from` (keyed by its origin node) returns from.
+    pub return_from: HashMap<NodeId, FnId>,
     /// The functions with one result, of a type converting to which has no
     /// obligation: neither refined nor a limited array.
     pub free_results: HashSet<FnId>,
@@ -208,6 +210,7 @@ impl Surface {
         self.runtime_eligibility.retain(|&n, _| n < nodes_len);
         self.local_functions.retain(|&n, _| n < nodes_len);
         self.return_targets.retain(|&n, _| n < nodes_len);
+        self.return_from.retain(|&n, _| n < nodes_len);
         self.fliterals.retain(|&n| n < nodes_len);
         self.with_instances.retain(|&n, _| n < nodes_len);
         self.bare_ops.retain(|&n, _| n < nodes_len);
