@@ -239,7 +239,9 @@ def case(a, k, path, rt):
     shutil.rmtree(d, ignore_errors=True)
     (d / "cwd").mkdir(parents=True)
     rel = path.relative_to(root)
-    code, so, se = run([a.honkc, "build", a.level, "--stdlib", root / "stdlib", path, "-o", d / "prog.c"], root, 600)
+    # (paths relative to the root, as the C records them: a key then holds
+    # across checkouts)
+    code, so, se = run([a.honkc, "build", a.level, "--stdlib", "stdlib", rel, "-o", d / "prog.c"], root, 600)
     if code != 0:
         return f"{rel}: honkc build failed: " + ("timed out" if code is None else (so + se).strip()[-400:])
     c = (d / "prog.c").read_text(encoding="utf-8", errors="replace")
