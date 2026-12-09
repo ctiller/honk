@@ -21,11 +21,21 @@ def main():
     expected = {
         "capability": "Graphics: injected capability, transactional output and input rejection passed\n",
         "draw_options": "Graphics: clip intersection and draw defaults passed\n",
+        "geometry_cases": "Graphics: vertex layouts, draw ranges and pre-dispatch rejection passed\n",
         "render": "".join(
             f"Vulkan device {device}: {size} matches Honk CPU execution\n"
             for device in (0, 1) for size in ("8x8", "16x4")
         ),
         "allocation_failure": None,
+        "vertex_failure": None,
+        "vertex_stream": "".join(
+            f"Vulkan device {device}: packed vertex stream and draw range passed\n"
+            for device in (0, 1)
+        ),
+        "vertex_formats": "".join(
+            f"Vulkan device {device}: all 13 vertex formats and component defaults passed\n"
+            for device in (0, 1)
+        ),
         "compositing": "".join(
             f"Vulkan device {device}: clipping and alpha compositing passed\n"
             for device in (0, 1)

@@ -6,18 +6,22 @@ It calls the system Vulkan loader and Windows APIs without a C wrapper library
 or new foreign function-pointer syntax. Existing honkc runtime dependencies
 are unchanged.
 
-Current limits: RGBA8 UNORM, triangle lists without vertex buffers, extents
-1..4096 per axis, and compiler-produced compatible shaders without resources.
+Current limits: RGBA8 UNORM, triangle lists, extents 1..4096 per axis, and
+compiler-produced compatible shaders without resources. Geometry can use
+generated vertices or one interleaved vertex stream with bounded draw ranges.
+Streams support scalar and vector f32/u32/i32 attributes and RGBA8 UNORM.
 Draws support normalized clear colors, framebuffer-intersected pixel clips,
 and replacement, straight-alpha or premultiplied-alpha source-over blending.
-Devices and pipelines are recreated per draw. Windowing, presentation, Linux
-bindings, DX12 and WebGPU are unimplemented.
+Buffers, devices and pipelines are recreated per draw. Indices, textures,
+resource bindings, windowing, presentation, Linux bindings, DX12 and WebGPU
+are unimplemented.
 Devices must support `VK_KHR_shader_float_controls` with f32 signed-zero,
 infinity and NaN preservation and round-to-nearest-even.
 
 Demands are in `stdlib/std/graphics/demand.honk`,
+`stdlib/std/graphics/geometry_demand.honk`,
 `stdlib/std/graphics/vulkan/demand.honk`, `stdlib/std/os/memory/demand.honk`
-and `honkc/demand/be_shader.honk`. Output-size and successful-close
+and `honkc/demand/be_shader.honk`. Output-size, successful-close and vertex-range
 postconditions have runtime checks. Foreign-memory obligations are trusted;
 device-loss and indeterminate-wait paths have not been induced on hardware.
 
@@ -27,12 +31,15 @@ Run from the repository root with native Windows honkc:
 python honkc/be/shader/graphics_check.py --honkc build/honkc.exe
 ```
 
-Last result: all eighteen O0/O1/O2 checks passed; GPU runs used Vulkan validation.
+Last result: all thirty O0/O1/O2 checks passed; GPU runs used Vulkan validation.
 Both 8x8 and 16x4 images matched CPU execution exactly on Intel Iris Xe and
-NVIDIA RTX 4090 Laptop. All 33 native allocation failure points cleaned up,
-and failed draws preserved output. `cargo test --workspace` and Clippy passed.
+NVIDIA RTX 4090 Laptop. Host-allocation sweeps cleaned up all 33 generated-draw
+and 35 vertex-stream failure points; failed draws preserved output.
+`cargo test --workspace` and Clippy passed.
 Clip intersection and invalid-clear rejection passed. Both devices matched
 overlapping alpha blends and pre-blend source clamping; RGBA8 blend checks
 allow one byte of rounding variation.
+Both devices passed all thirteen vertex formats, component defaults, packed
+attributes, nonzero first vertices, clipping and empty draw ranges.
 
 The complete example is `honkc/be/shader/testdata/graphics/render.honk`.
