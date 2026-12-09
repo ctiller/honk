@@ -281,7 +281,7 @@ fn call_raises(ast: &Ast, e: NodeId, callee: NodeId, args: &[NodeId]) -> bool {
         || fd
             .params
             .iter()
-            .any(|p| !p.ty.is_some_and(|t| conv_free(ast, t)))
+            .any(|p| !p.ty.is_some_and(|t| param_free(ast, t)))
         || !ast.surface.quiet_calls.contains(&cf)
         || may_raise(ast, callee)
         || args.iter().any(|&a| may_raise(ast, a))
@@ -388,6 +388,18 @@ fn conv_free(ast: &Ast, t: TypeId) -> bool {
     }
 }
 
+/// Whether passing an argument to a parameter of type `t` has no
+/// obligation: a reference, not pool-relative, binds a place (language
+/// §7.2); another type as `conv_free`.
+fn param_free(ast: &Ast, t: TypeId) -> bool {
+    match ast.types[t].kind {
+        TypeKind::Ref {
+            len_storage: None, ..
+        } => true,
+        _ => conv_free(ast, t),
+    }
+}
+
 /// Whether `name` was written in the source: a compiler-made local (`#...`)
 /// may carry a refinement it checks.
 fn user_name(name: &str) -> bool {
@@ -396,8 +408,9 @@ fn user_name(name: &str) -> bool {
 
 /// Whether converting a value to type `t` may check something, at any depth:
 /// a refinement, a limited or length-typed array's capacity (language §3.3),
-/// a pool-relative link's offset (§3.8), or any of these on an element or on
-/// a field of a struct it names; too deep counts.
+/// a pool-relative link's offset (§3.8), or any of these on an element, on a
+/// type argument, or on a field of a struct or a variant of an enum it names,
+/// not behind a reference; too deep counts.
 fn checked_inside(ast: &Ast, t: TypeId, depth: usize) -> bool {
     if depth > 8 || ast.surface.refined_types.contains(&t) {
         return true;
@@ -414,15 +427,29 @@ fn checked_inside(ast: &Ast, t: TypeId, depth: usize) -> bool {
                 || len_storage.is_some()
                 || checked_inside(ast, *sub, depth + 1)
         }
-        TypeKind::Ref {
-            sub, len_storage, ..
-        } => len_storage.is_some() || checked_inside(ast, *sub, depth + 1),
+        // (binding a place converts nothing, language §7.2)
+        TypeKind::Ref { len_storage, .. } => len_storage.is_some(),
         TypeKind::Slice { sub } => checked_inside(ast, *sub, depth + 1),
-        TypeKind::Struct { st, .. } => ast.structs.get(*st).is_none_or(|sd| {
-            sd.fields
-                .iter()
-                .any(|f| f.ty.is_none_or(|ft| checked_inside(ast, ft, depth + 1)))
-        }),
+        // (a generic's field of type T is checked as the argument is)
+        TypeKind::Struct { st, args, .. } => {
+            args.iter().any(|&a| checked_inside(ast, a, depth + 1))
+                || ast.structs.get(*st).is_none_or(|sd| {
+                    sd.fields
+                        .iter()
+                        .any(|f| f.ty.is_none_or(|ft| checked_inside(ast, ft, depth + 1)))
+                })
+        }
+        TypeKind::Enum { en, args, .. } => {
+            args.iter().any(|&a| checked_inside(ast, a, depth + 1))
+                || ast.enums.get(*en).is_none_or(|ed| {
+                    ed.variants.iter().any(|v| {
+                        v.fields
+                            .iter()
+                            .any(|f| f.ty.is_none_or(|ft| checked_inside(ast, ft, depth + 1)))
+                    })
+                })
+        }
+        TypeKind::Variant { adt, .. } => checked_inside(ast, *adt, depth + 1),
         _ => false,
     }
 }
