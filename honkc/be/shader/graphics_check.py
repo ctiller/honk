@@ -28,6 +28,10 @@ def main():
         ),
         "allocation_failure": None,
         "vertex_failure": None,
+        "driver_failure": "".join(
+            f"Vulkan device {device}: all {count} driver failure points cleaned up\n"
+            for device in (0, 1) for count in (18, 22)
+        ),
         "vertex_stream": "".join(
             f"Vulkan device {device}: packed vertex stream and draw range passed\n"
             for device in (0, 1)

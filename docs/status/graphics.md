@@ -1,7 +1,7 @@
 # Vulkan graphics prototype
 
-The Windows x64 offscreen runtime uses Honk shaders, an injected
-`graphics::Graphics` capability and a separate `native_memory::Memory` effect.
+The Windows x64 offscreen runtime uses Honk shaders and injected
+`graphics::Graphics`, `vkdriver::Driver` and `native_memory::Memory` effects.
 It calls the system Vulkan loader and Windows APIs without a C wrapper library
 or new foreign function-pointer syntax. Existing honkc runtime dependencies
 are unchanged.
@@ -20,7 +20,8 @@ infinity and NaN preservation and round-to-nearest-even.
 
 Demands are in `stdlib/std/graphics/demand.honk`,
 `stdlib/std/graphics/geometry_demand.honk`,
-`stdlib/std/graphics/vulkan/demand.honk`, `stdlib/std/os/memory/demand.honk`
+`stdlib/std/graphics/vulkan/demand.honk`,
+`stdlib/std/graphics/vulkan/driver_demand.honk`, `stdlib/std/os/memory/demand.honk`
 and `honkc/demand/be_shader.honk`. Output-size, successful-close and vertex-range
 postconditions have runtime checks. Foreign-memory obligations are trusted;
 device-loss and indeterminate-wait paths have not been induced on hardware.
@@ -31,10 +32,13 @@ Run from the repository root with native Windows honkc:
 python honkc/be/shader/graphics_check.py --honkc build/honkc.exe
 ```
 
-Last result: all thirty O0/O1/O2 checks passed; GPU runs used Vulkan validation.
+Last result: all thirty-three O0/O1/O2 checks passed; GPU runs used Vulkan validation.
 Both 8x8 and 16x4 images matched CPU execution exactly on Intel Iris Xe and
 NVIDIA RTX 4090 Laptop. Host-allocation sweeps cleaned up all 33 generated-draw
 and 35 vertex-stream failure points; failed draws preserved output.
+Injected driver failures covered all 18 generated-draw and 22 vertex-stream
+creation, allocation, binding and mapping calls on each GPU. Failed outputs
+were not released as handles; successful allocations were released once.
 `cargo test --workspace` and Clippy passed.
 Clip intersection and invalid-clear rejection passed. Both devices matched
 overlapping alpha blends and pre-blend source clamping; RGBA8 blend checks
