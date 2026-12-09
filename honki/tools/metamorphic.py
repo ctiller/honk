@@ -630,8 +630,12 @@ def main(argv):
     tmp = Path(tempfile.mkdtemp())
     try:
         known, bad = load_known()
+        # Checks are handed out longest first (originals by size, rewrites by
+        # their original's time), so the slowest are not left for last; the
+        # results keep the cases' order.
         with ThreadPoolExecutor(jobs) as ex:
-            base = dict(zip(cases, ex.map(lambda c: verdict(honki, c, R), cases)))
+            order = sorted(cases, key=lambda c: -c.stat().st_size)
+            base = dict(zip(order, ex.map(lambda c: verdict(honki, c, R), order)))
         work = []   # (transform, case, transformed path)
         selected_tops = {c.relative_to(R).parts[0] for c in cases if c.is_relative_to(R)}
         for t in only:
@@ -663,7 +667,10 @@ def main(argv):
                 f.write_text(new)
                 work.append((t, c, f))
         with ThreadPoolExecutor(jobs) as ex:
-            got = list(ex.map(lambda w: judge(honki, w[0], w[1], w[2], tmp / w[0], base), work))
+            order = sorted(range(len(work)), key=lambda i: -(TIMES[work[i][1]] or 0))
+            got = [None] * len(work)
+            for i, v in zip(order, ex.map(lambda i: judge(honki, work[i][0], work[i][1], work[i][2], tmp / work[i][0], base), order)):
+                got[i] = v
         diffs, listed, gone = 0, 0, 0
         counts = {t: 0 for t in only}
         for (t, c, f), v in zip(work, got):
