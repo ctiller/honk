@@ -79,9 +79,18 @@ pub(super) fn unrefine_formals(ast: &mut Ast, f: FnId) {
 pub(super) fn record_refined(ast: &mut Ast) {
     for f in 0..ast.functions.len() {
         let sf = &ast.functions[f];
+        // (a reference, not pool-relative, binds a place, language §7.2)
         let refined = sf.params.iter().any(|p| match p.ty {
             None => true,
-            Some(ty) => conv_obliges(ast, ty, &sf.ns),
+            Some(ty) => {
+                !matches!(
+                    ast.types[ty].kind,
+                    TypeKind::Ref {
+                        len_storage: None,
+                        ..
+                    }
+                ) && conv_obliges(ast, ty, &sf.ns)
+            }
         });
         if refined {
             ast.surface.refined_params.insert(f);
