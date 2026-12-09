@@ -23,3 +23,9 @@ Options:
 2. A default's obligations need evidence in the default itself
    (`y: i64 = need(Z)⚠️`): the mark covers nothing and is an error, and
    the default without evidence is rejected.
+
+The same question arises for a struct field's default, which
+`docs/design/language/03.2-structs.md` evaluates at construction:
+`take(S { })⚠️` with `struct S { f: i64 = need(Z) }`. `honki` rejects
+the mark (main's ran it and failed `need`'s `requires`), and `honkc` and
+`honk0` print 0.
