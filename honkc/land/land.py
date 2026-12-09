@@ -192,8 +192,9 @@ class Run:
             o = d / f"s{i}"
             argv = [prev, "build", "--stdlib", self.root / "stdlib", "honkc/main.honk", "-o", o]
             p = self.sh(argv, secs=1800, need=9, tag=f"fixed-point stage {i}")
-            if p.returncode in (137, -9):   # killed for memory (honk.slice is shared): again at once, not after the rest
-                say(f"{self.side} fixed-point stage {i} was killed; building it again")
+            if p.returncode != 0:   # (killed for memory, say: honk.slice is shared) again at once, not after the rest
+                say(f"{self.side} fixed-point stage {i} exit {p.returncode}; building it again:\n  "
+                    + "\n  ".join(self.text(p).splitlines()[-8:]))
                 p = self.sh(argv, secs=1800, need=9, tag=f"fixed-point stage {i} (again)")
             if p.returncode != 0:
                 shutil.rmtree(d, ignore_errors=True)
