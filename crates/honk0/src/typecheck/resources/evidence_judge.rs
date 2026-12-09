@@ -223,7 +223,7 @@ fn may_raise(ast: &Ast, e: NodeId) -> bool {
         NodeKind::Dot { obj, .. } => may_raise(ast, *obj),
         // (converting a value to a refined field or element raises one)
         NodeKind::StructLit { inits, .. } => {
-            t.is_none_or(|t| refined_inside(ast, t, 0))
+            t.is_none_or(|t| checked_inside(ast, t, 0))
                 || inits.iter().any(|i| may_raise(ast, i.val))
         }
         NodeKind::ArrayLit {
@@ -232,7 +232,7 @@ fn may_raise(ast: &Ast, e: NodeId) -> bool {
             fill_count,
             cap_expr,
         } => {
-            t.is_none_or(|t| refined_inside(ast, t, 0))
+            t.is_none_or(|t| checked_inside(ast, t, 0))
                 || fill_val.is_some()
                 || fill_count.is_some()
                 || cap_expr.is_some()
@@ -338,6 +338,8 @@ fn dest_free(
                 }
         }
         NodeKind::IfExpr { cond, .. } => *cond == e || onward(),
+        // (an arm's value goes where the match's does)
+        NodeKind::MatchExpr { scrutinee, .. } => *scrutinee != e && onward(),
         NodeKind::Call { .. } => {
             callee_of(ast, p).is_some_and(|cf| !ast.surface.refined_params.contains(&cf))
         }
@@ -367,7 +369,7 @@ fn conv_free(ast: &Ast, t: TypeId) -> bool {
         return false;
     }
     let s = strip_ref(ast, t);
-    if refined_inside(ast, t, 0) || refined_inside(ast, s, 0) {
+    if checked_inside(ast, t, 0) || checked_inside(ast, s, 0) {
         return false;
     }
     match &ast.types[s].kind {
@@ -383,21 +385,34 @@ fn user_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('#') && !name.starts_with('\u{1f}')
 }
 
-/// Whether type `t` is refined at any depth: itself, an element's type, or
-/// a field's of a struct it names; too deep counts as refined.
-fn refined_inside(ast: &Ast, t: TypeId, depth: usize) -> bool {
+/// Whether converting a value to type `t` may check something, at any depth:
+/// a refinement, a limited or length-typed array's capacity (language §3.3),
+/// a pool-relative link's offset (§3.8), or any of these on an element or on
+/// a field of a struct it names; too deep counts.
+fn checked_inside(ast: &Ast, t: TypeId, depth: usize) -> bool {
     if depth > 8 || ast.surface.refined_types.contains(&t) {
         return true;
     }
     match &ast.types[t].kind {
         TypeKind::Refined { .. } => true,
-        TypeKind::Array { sub, .. } | TypeKind::Slice { sub } | TypeKind::Ref { sub, .. } => {
-            refined_inside(ast, *sub, depth + 1)
+        TypeKind::Array {
+            akind,
+            sub,
+            len_storage,
+            ..
+        } => {
+            *akind == crate::token::ArrayKind::Limited
+                || len_storage.is_some()
+                || checked_inside(ast, *sub, depth + 1)
         }
+        TypeKind::Ref {
+            sub, len_storage, ..
+        } => len_storage.is_some() || checked_inside(ast, *sub, depth + 1),
+        TypeKind::Slice { sub } => checked_inside(ast, *sub, depth + 1),
         TypeKind::Struct { st, .. } => ast.structs.get(*st).is_none_or(|sd| {
             sd.fields
                 .iter()
-                .any(|f| f.ty.is_none_or(|ft| refined_inside(ast, ft, depth + 1)))
+                .any(|f| f.ty.is_none_or(|ft| checked_inside(ast, ft, depth + 1)))
         }),
         _ => false,
     }
