@@ -298,8 +298,11 @@ class Run:
                            ("cargo clippy", ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]),
                            ("cargo test", ["cargo", "nextest", "run", "--workspace", "--no-fail-fast"]),
                            ("cargo test", ["cargo", "test", "--workspace", "--doc"])):
-            if self.sh(argv, mem="16G", secs=7200, tag=" ".join(argv[:3]), need=4.5).returncode != 0:
+            p = self.sh(argv, mem="16G", secs=7200, tag=" ".join(argv[:3]), need=4.5)
+            if p.returncode != 0:
                 bad.add(name)
+                why = [l for l in self.text(p).splitlines() if re.search(r"FAIL|panicked|^error|rejected", l)]
+                say(f"{self.side} {' '.join(argv[:3])} failed:\n  " + "\n  ".join(why[:20] or ["(no failure lines)"]))
         self.put("cargo", bad)
 
 
