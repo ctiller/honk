@@ -19,10 +19,16 @@ Every case that fails to build, compile, link or match prints one FAIL line;
 nothing is skipped. Runs get a sanitizer or JIT allowance of SLOW times the
 case's timeout.
 
+With --cache DIR a case that passes leaves a key there: the hash of its C
+(in JIT form for jit), the runtime unit or JIT runner, the compiler and its
+flags, the allowance and the case's path and frontmatter. A later case with
+the same key passes without being compiled and run again (honkc still
+builds its C); every input to its verdict is the same.
+
   cgate.py --honkc H --root R --mode sanitize|jit --level -O1 --out DIR
-           [--jobs N] [cases...]
+           [--jobs N] [--cache DIR] [cases...]
 """
-import argparse, os, re, shutil, subprocess, sys
+import argparse, hashlib, json, os, re, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -238,6 +244,17 @@ def case(a, k, path, rt):
         return f"{rel}: honkc build failed: " + ("timed out" if code is None else (so + se).strip()[-400:])
     c = (d / "prog.c").read_text(encoding="utf-8", errors="replace")
     secs = TIMEOUTS.get(fm.get("timeout", "short"), 5) * SLOW[a.mode]
+    if a.mode == "jit":
+        c = jit_form(c, root)
+    key = None
+    if a.cache:
+        h = hashlib.sha256(json.dumps([a.mode, a.ident, secs, str(rel), fm], sort_keys=True, default=str).encode())
+        h.update(c.encode(errors="replace"))
+        key = a.cache / h.hexdigest()
+        if key.exists():
+            os.utime(key)
+            shutil.rmtree(d, ignore_errors=True)
+            return None
     if a.mode == "sanitize":
         code, so, se = run([a.cc, *STRICT, "-O1", "-pthread", *SAN, d / "prog.c", rt, "-o", d / "prog",
                             "-lm", "-ldl"], d, 900)
@@ -246,13 +263,15 @@ def case(a, k, path, rt):
         env = dict(os.environ, ASAN_OPTIONS="detect_leaks=1", UBSAN_OPTIONS="print_stacktrace=1")
         code, so, se = run([d / "prog"], d / "cwd", secs, env)
     else:
-        (d / "prog.jit.c").write_text(jit_form(c, root), encoding="utf-8")
+        (d / "prog.jit.c").write_text(c, encoding="utf-8")
         code, so, se = run([a.jit, d / "prog.jit.c", path], d / "cwd", secs)
     if code is None:
         return f"{rel}: timed out after {secs} s"
     why = verify(fm, code, so, se)
     if why:
         return f"{rel}: {why}"
+    if key:
+        key.touch()
     shutil.rmtree(d, ignore_errors=True)
     return None
 
@@ -266,6 +285,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--cc", default="cc")
+    ap.add_argument("--cache")
     ap.add_argument("cases", nargs="*")
     a = ap.parse_args()
     a.root, a.out = Path(a.root).resolve(), Path(a.out).resolve()
@@ -290,6 +310,17 @@ def main():
         if code != 0:
             print(f"FAIL jit: run_coverage_jit does not build: {(so + se).strip()[-800:]}")
             return 1
+    # What besides a case's C decides its verdict (--cache).
+    cc = subprocess.run([a.cc, "--version"], capture_output=True, text=True).stdout
+    tool = (a.out / "runtime.c").read_bytes() if a.mode == "sanitize" else a.jit.read_bytes()
+    a.ident = [cc, STRICT, SAN, hashlib.sha256(tool).hexdigest()]
+    if a.cache:
+        a.cache = Path(a.cache).resolve() / a.mode
+        a.cache.mkdir(parents=True, exist_ok=True)
+        old = time.time() - 30 * 86400   # keys unused for 30 days go
+        for k in a.cache.iterdir():
+            if k.stat().st_mtime < old:
+                k.unlink(missing_ok=True)
     with ThreadPoolExecutor(a.jobs) as ex:
         got = list(ex.map(lambda kc: case(a, kc[0], kc[1], rt), enumerate(cases)))
     bad = [g for g in got if g]

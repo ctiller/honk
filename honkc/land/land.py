@@ -3,6 +3,7 @@
 
   honkc/land/land.py --honkc <honkc built from this tree> [--base origin/main]
                      [--base-honkc <honkc built from base>] [--cap <cap.sh>]
+                     [--jobs N] [--width W]
 
 The checks follow from what the change touches (`git diff base...HEAD`):
 
@@ -15,46 +16,123 @@ The checks follow from what the change touches (`git diff base...HEAD`):
   tests/           the acceptance suite as above, and honki's
   honki/           honki test, fuzz_gate.sh and metamorphic.py
                    (docs/rules/review.md#gates)
-  crates/          cargo fmt --check, clippy -D warnings, cargo test
+  crates/          cargo fmt --check, clippy -D warnings, cargo test (its
+                   tests through cargo nextest, and its doctests)
   always           every changed code file <= 750 lines; no model, vendor
                    or agent name or trailer in base..HEAD's messages
 
 Each check yields the set of cases it fails. The change lands when no
 check fails a case that passes on base and no check's count rises; it
 need not reach zero (zero is the goal of the work, not of each step).
-Base's results are read from <git common dir>/land/<base sha>.json, written when the
-base itself landed (shared by every worktree); when absent they are computed from a `git archive` of
-base with --base-honkc. A landing writes <git common dir>/land/<HEAD sha>.json for
-the next one. Prints one line per check and `land: yes` or `land: NO`.
+Base's results are read from <git common dir>/land/<base sha>.json (or
+tree-<base's tree>.json), written when the base itself was gated (shared by
+every worktree); when absent they are computed from a `git archive` of base
+with --base-honkc. A run writes <git common dir>/land/<HEAD sha>.json and
+tree-<HEAD's tree>.json for the next one. Prints one line per check and `land: yes` or `land: NO`.
+
+Every process runs under --cap in a scope of its own. At most --jobs
+scopes run at once (cap.sh's host-wide slots bound them too), granted
+longest check first, by the seconds base's record says each took; each
+check spreads over --width processes inside its scope (cgate's and
+metamorphic's jobs, honki test's shards, the runners), so one slot does a
+check's whole work. The fixed point's two builds run beside the rest.
 """
-import argparse, concurrent.futures, json, os, re, shutil, subprocess, sys, tempfile, threading, time
+import argparse, hashlib, heapq, itertools, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True  # no __pycache__ in the tree
-sys.path.insert(0, str(HERE))
-from runners import RUNNERS  # noqa: E402
 
 LEVELS = ["-O0", "-O1", "-O2"]
 BACKENDS = {"c": [], "x64": ["--backend", "x64"], "ir": ["--backend", "ir"]}
 CASE_LINE = re.compile(r"^(?:FAIL|KNOWN|UNSUPPORTED|REJECTED|FAILING|PASSES \(listed\)):? +(\S+?)(?::|\s|$)")
 NAMES = re.compile(r"\b(claude|anthropic|co-authored-by|generated with)\b", re.I)
+# A check's seconds when no record has its own: the order to start them in.
+GUESS = {"fixed-point": 300, "honki": 400, "metamorphic": 300, "honki-test": 100, "honki-fuzz": 120,
+         "cargo": 150, "runners": 120, "c-sanitize": 60, "c-jit": 40, "suite": 40}
+
+
+_free = [0.0, 0.0]   # when slice_free last read the slice, and what
+
+
+def slice_free():
+    """GB honk.slice (cap.sh's scopes, everyone's) has left under its cap
+    that the kernel cannot reclaim: its cap less its anonymous and shmem
+    pages (tmpfs files a killed honkc left in /tmp stay charged to it).
+    Read at most once a second."""
+    if time.monotonic() - _free[0] < 1:
+        return _free[1]
+    _free[0], _free[1] = time.monotonic(), read_slice_free()
+    return _free[1]
+
+
+def read_slice_free():
+    try:
+        cg = subprocess.run(["systemctl", "--user", "show", "honk.slice", "-p", "ControlGroup", "--value"],
+                            capture_output=True, text=True).stdout.strip()
+        d = Path("/sys/fs/cgroup" + cg)
+        cap = (d / "memory.max").read_text().strip()
+        stat = dict(l.split() for l in (d / "memory.stat").read_text().splitlines())
+        return (int(cap) - int(stat["anon"]) - int(stat["shmem"])) / 2 ** 30
+    except (OSError, KeyError, ValueError):   # no slice, or no cap on it
+        return float("inf")
+
+
+class Slots:
+    """At most n scopes at once whose expected peaks (GB) sum to at most
+    gb, granted lowest priority value first: cap.sh's scopes share
+    honk.slice, whose total cap OOM-kills a scope when they outgrow it."""
+
+    def __init__(self, n, gb):
+        self.n, self.gb, self.cv, self.queue, self.seq = n, gb, threading.Condition(), [], itertools.count()
+
+    def acquire(self, prio, need):
+        need = min(need, self.gb)
+        with self.cv:
+            me = (prio, next(self.seq))
+            heapq.heappush(self.queue, me)
+            while self.n == 0 or self.gb < need or self.queue[0] != me or slice_free() < need:
+                self.cv.wait(2)
+            heapq.heappop(self.queue)
+            self.n -= 1
+            self.gb -= need
+            self.cv.notify_all()
+        return need
+
+    def release(self, need):
+        with self.cv:
+            self.n += 1
+            self.gb += need
+            self.cv.notify_all()
 
 
 class Run:
-    def __init__(self, a, root, honkc):
+    def __init__(self, a, root, honkc, side, slots, base_prio):
         self.a, self.root, self.honkc = a, Path(root), str(Path(honkc).resolve())
+        self.side, self.slots, self.base_prio = side, slots, base_prio
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("HONK")}
-        self.res, self.lock = {}, threading.Lock()
-        # Acceptance cases write files relative to the tree (a fixed
-        # scratch directory): one suite run per tree at a time.
-        self.suite_lock = threading.Lock()
+        self.res, self.lock, self.secs, self.local = {}, threading.Lock(), {}, threading.local()
 
-    def sh(self, argv, mem="12G", secs=3600, env=None, cwd=None):
+    def sh(self, argv, mem="12G", secs=3600, env=None, cwd=None, tag=None, need=2):
+        """Runs argv in a scope capped at mem once a slot and need GB (its
+        expected peak, measured 2026-12-09) are free."""
+        # Off the critical path (the fixed point; honki's build, test and
+        # metamorphic chain), a check yields the CPU to it.
+        if not getattr(self.local, "critical", False):
+            argv = ["nice", "-n", "10", *argv]
         if self.a.cap:
             argv = [self.a.cap, mem, "timeout", str(secs), *argv]
-        return subprocess.run([str(x) for x in argv], cwd=cwd or self.root, env=env or self.env,
-                              stdin=subprocess.DEVNULL, capture_output=True)
+        need = self.slots.acquire(getattr(self.local, "prio", 0), need)
+        t0 = time.monotonic()
+        try:
+            p = subprocess.run([str(x) for x in argv], cwd=cwd or self.root, env=env or self.env,
+                               stdin=subprocess.DEVNULL, capture_output=True)
+        finally:
+            self.slots.release(need)
+            self.local.ran = getattr(self.local, "ran", 0) + time.monotonic() - t0
+        if tag:
+            say(f"{self.side} {tag} took {time.monotonic() - t0:.0f}s")
+        return p
 
     def put(self, name, cases, count=None, note=""):
         cases = sorted({c.removeprefix("./") for c in cases})
@@ -64,12 +142,13 @@ class Run:
     def text(self, p):
         return (p.stdout + p.stderr).decode(errors="replace")
 
+    def cases(self, p):
+        return {m.group(1) for l in self.text(p).splitlines() if (m := CASE_LINE.match(l))}
+
     # ---- checks ----
     def suite(self, b, lv):
-        with self.suite_lock:
-            p = self.sh([self.honkc, "test", *BACKENDS[b], lv, "--stdlib", self.root / "stdlib"], secs=7200)
-        t = self.text(p)
-        cases = {m.group(1) for l in t.splitlines() if (m := CASE_LINE.match(l))}
+        p = self.sh([self.honkc, "test", *BACKENDS[b], lv, "--stdlib", self.root / "stdlib"], secs=7200)
+        t, cases = self.text(p), self.cases(p)
         m = re.search(r"honkc test --backend \w+: (\d+) passed, (\d+) failed, (\d+) unsupported, "
                       r"(\d+) rejected by the front end(?:; (\d+) other failure\(s\))?", t)
         if not m:
@@ -79,7 +158,7 @@ class Run:
         self.put(f"suite-{b}{lv}", cases, max(n, len(cases)), m.group(0))
 
     def program(self, name, path):
-        p = self.sh([self.honkc, "run", "-O1", "--stdlib", self.root / "stdlib", path])
+        p = self.sh([self.honkc, "run", "-O1", "--stdlib", self.root / "stdlib", path], need=1)
         t = self.text(p)
         cases = {l.split(":")[0] for l in t.splitlines() if l.endswith(": prints differently:") or " FAIL" in l}
         if p.returncode != 0 and not cases:
@@ -87,31 +166,17 @@ class Run:
         self.put(name, cases)
 
     def runners(self):
-        work = Path(tempfile.mkdtemp(prefix="land-run-"))
-        fmt = work / "honkfmt"
-        self.sh([self.honkc, "build", "--stdlib", self.root / "stdlib", "honkfmt/main.honk", "-o", fmt])
-        bad = {f"{f.relative_to(self.root)} (not in runners.py)"
-               for f in self.root.glob("honkc/**/testdata/*/run.py") if str(f.relative_to(self.root)) not in RUNNERS}
-
-        def one(item):
-            rel, k, argv = item
-            out = work / f"{k}-{rel.replace('/', '_')}"
-            argv = [x.format(honkc=self.honkc, out=out, root=self.root, honkfmt=fmt) for x in argv]
-            return rel, k, self.sh(["python3", "-B", self.root / rel, *argv], secs=3600).returncode
-
-        items = [(rel, k, argv) for rel, lists in RUNNERS.items() if (self.root / rel).exists()
-                 for k, argv in enumerate(lists)]
-        with concurrent.futures.ThreadPoolExecutor(4) as ex:
-            bad |= {f"{rel}#{k}" for rel, k, rc in ex.map(one, items) if rc != 0}
-        shutil.rmtree(work, ignore_errors=True)
-        self.put("runners", bad)
+        p = self.sh(["python3", "-B", HERE / "par.py", "runners", "--honkc", self.honkc, "--root", self.root,
+                     "--jobs", self.a.width, "--times", self.a.cache_dir / "runner-secs.json"], mem="16G", secs=3600, need=7)
+        bad = {l[5:] for l in self.text(p).splitlines() if l.startswith("FAIL ")}
+        self.put("runners", bad or ({f"<runners exit {p.returncode}>"} if p.returncode else set()))
 
     def cgate(self, mode, lv):
         out = Path(tempfile.mkdtemp(prefix=f"land-c{mode}"))
         p = self.sh(["python3", "-B", HERE / "cgate.py", "--honkc", self.honkc, "--root", self.root, "--mode", mode,
-                     f"--level={lv}", "--out", out], mem="16G", secs=14400)
-        t = self.text(p).splitlines()
-        cases = {m.group(1) for l in t if (m := CASE_LINE.match(l))}
+                     f"--level={lv}", "--out", out, "--jobs", self.a.width, "--cache", self.a.cgate_cache],
+                    mem="16G", secs=14400, need=2.5)
+        cases = self.cases(p)
         if p.returncode != 0 and not cases:
             cases = {f"<cgate exit {p.returncode}>"}
         shutil.rmtree(out, ignore_errors=True)
@@ -122,7 +187,8 @@ class Run:
         prev, bins = self.honkc, []
         for i in (1, 2):
             o = d / f"s{i}"
-            p = self.sh([prev, "build", "--stdlib", self.root / "stdlib", "honkc/main.honk", "-o", o], secs=1800)
+            p = self.sh([prev, "build", "--stdlib", self.root / "stdlib", "honkc/main.honk", "-o", o], secs=1800, need=9,
+                        tag=f"fixed-point stage {i}")
             if p.returncode != 0:
                 shutil.rmtree(d, ignore_errors=True)
                 err = [l for l in self.text(p).splitlines() if "error" in l] or self.text(p).splitlines()[-1:]
@@ -133,37 +199,110 @@ class Run:
         shutil.rmtree(d, ignore_errors=True)
         self.put("fixed-point", set() if same else {"stage 1 and stage 2 differ"})
 
+    def honki_exe(self):
+        """honki built by this honkc from this tree's honki/ and stdlib/, kept
+        in <git common dir>/land/honki/<hash of the three>/ (a build is a
+        function of them), so a change to neither builds it once; None if
+        it does not build."""
+        h = hashlib.sha256(Path(self.honkc).read_bytes())
+        # The tracked files (fuzz_gate.sh writes a program into honki/ while
+        # it runs); base's archive has no git and nothing else in it.
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=self.root, capture_output=True, text=True)
+        p = subprocess.run(["git", "ls-files", "-z", "honki", "stdlib"], cwd=self.root, capture_output=True)
+        mine = top.returncode == 0 and Path(top.stdout.strip()).resolve() == self.root.resolve()
+        files = sorted(self.root / f for f in p.stdout.decode().split("\0") if f) if mine else \
+            sorted(f for top in ("honki", "stdlib") for f in (self.root / top).rglob("*") if f.is_file())
+        for f in files:
+            if f.is_file():
+                h.update(str(f.relative_to(self.root)).encode() + b"\0" + f.read_bytes() + b"\0")
+        keep = self.a.cache_dir / "honki"
+        exe = keep / h.hexdigest() / "honki"
+        if exe.exists():
+            os.utime(exe.parent)
+            return exe
+        tmp = Path(tempfile.mkdtemp(prefix="land-honki-")) / "honki"
+        p = self.sh([self.honkc, "build", "--admit", "--stdlib", self.root / "stdlib", "honki/driver/main.honk",
+                     "-o", tmp], tag="honki build", need=5)
+        if p.returncode != 0 or not tmp.exists():
+            shutil.rmtree(tmp.parent, ignore_errors=True)
+            return None
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        part = exe.with_name(f"honki.{os.getpid()}.{threading.get_ident()}")
+        shutil.copy2(tmp, part)
+        os.replace(part, exe)
+        shutil.rmtree(tmp.parent, ignore_errors=True)
+        old = time.time() - 7 * 86400   # builds unused for a week go
+        for d in keep.iterdir():
+            if d.stat().st_mtime < old:
+                shutil.rmtree(d, ignore_errors=True)
+        return exe
+
     def honki(self):
-        exe = Path(tempfile.mkdtemp(prefix="land-honki-")) / "honki"
-        p = self.sh([self.honkc, "build", "--admit", "--stdlib", self.root / "stdlib", "honki/driver/main.honk", "-o", exe])
-        if p.returncode != 0:
+        exe = self.honki_exe()
+        if exe is None:
             for n in ("honki-test", "metamorphic"):
                 self.put(n, {"honki does not build"})
             return
-        p = self.sh([exe, "test", "--root", self.root, "--failing"], mem=self.a.honki_mem, secs=14400)
+        prio = self.local.prio
+        both = [threading.Thread(target=self.with_prio, args=(prio, f, exe)) for f in (self.honki_test, self.metamorphic)]
+        for t in both:
+            t.start()
+        for t in both:
+            t.join()
+
+    def with_prio(self, prio, f, *args):
+        self.local.prio, self.local.critical, self.local.ran = prio, True, 0
+        f(*args)
+        self.secs[f.__name__.replace("_", "-")] = round(self.local.ran)
+
+    def honki_test(self, exe):
+        # The cases split across width shards (honki test --shard k --shards n):
+        # each prints its own FAILING lines and a summary of its share.
+        n = self.a.width
+        p = self.sh(["python3", "-B", HERE / "par.py", "shards", n, exe, "test", "--root", self.root, "--failing",
+                     "--shard", "{k}", "--shards", "{n}"], mem=self.a.honki_mem, secs=14400, tag="honki test",
+                    need=3)
         t = self.text(p).splitlines()
-        self.put("honki-test", {m.group(1) for l in t if (m := CASE_LINE.match(l))},
-                 note=next((l for l in t if l.startswith("honki test: ")), f"no summary, exit {p.returncode}"))
-        p = self.sh(["python3", self.root / "honki/tools/metamorphic.py", "--honki", exe, "--jobs", "6"],
-                    mem=self.a.honki_mem, secs=28800, env=dict(self.env, HONK_CAPPED="1"))
+        sums = [list(map(int, re.findall(r"\d+", l))) for l in t if l.startswith("honki test: ")]
+        note = (f"honki test: {sum(s[0] for s in sums)} passed, {sum(s[1] for s in sums)} known failures "
+                f"({sum(s[2] for s in sums)} not defined yet), {sum(s[3] for s in sums)} unlisted failures, "
+                f"{sum(s[4] for s in sums)} listed but passing") if len(sums) == n else \
+            f"{len(sums)} of {n} shards gave a summary, exit {p.returncode}"
+        cases = self.cases(p)
+        if len(sums) != n:
+            cases.add(f"<honki test: {n - len(sums)} shard(s) without a summary>")
+        self.put("honki-test", cases, note=note)
+
+    def metamorphic(self, exe):
+        p = self.sh(["python3", self.root / "honki/tools/metamorphic.py", "--honki", exe, "--jobs", self.a.width],
+                    mem=self.a.honki_mem, secs=28800, env=dict(self.env, HONK_CAPPED="1"), tag="metamorphic",
+                    need=4)
         self.put("metamorphic", {l.split(None, 2)[1] + " " + l.split(None, 2)[2].split()[0]
                                  for l in self.text(p).splitlines() if l.startswith("DIFF ") and len(l.split()) > 2})
 
     def fuzz(self):
         env = dict(self.env, HONKC=self.honkc, STDLIB=str(self.root / "stdlib"))
-        p = self.sh(["bash", self.root / "honki/tools/fuzz_gate.sh", "100000"], mem="16G", secs=7200, env=env)
+        p = self.sh(["bash", self.root / "honki/tools/fuzz_gate.sh", "100000"], mem="16G", secs=7200, env=env, need=3.5)
         t = self.text(p).splitlines()
         bad = {l.split(":")[0] for l in t if re.search(r": FAIL\b", l)}
         self.put("honki-fuzz", bad or ({f"exit {p.returncode}"} if p.returncode else set()))
 
     def cargo(self):
+        # cargo test's tests through nextest, which runs the test binaries at
+        # once where cargo test runs them one after another, and its
+        # doctests, which nextest does not run; either failing is `cargo test`.
         bad = set()
-        for argv in (["cargo", "fmt", "--all", "--", "--check"],
-                     ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
-                     ["cargo", "test", "--workspace", "--no-fail-fast"]):
-            if self.sh(argv, mem="16G", secs=7200).returncode != 0:
-                bad.add(" ".join(argv[:2]))
+        for name, argv in (("cargo fmt", ["cargo", "fmt", "--all", "--", "--check"]),
+                           ("cargo clippy", ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]),
+                           ("cargo test", ["cargo", "nextest", "run", "--workspace", "--no-fail-fast"]),
+                           ("cargo test", ["cargo", "test", "--workspace", "--doc"])):
+            if self.sh(argv, mem="16G", secs=7200, tag=" ".join(argv[:3]), need=4.5).returncode != 0:
+                bad.add(name)
         self.put("cargo", bad)
+
+
+def say(s):
+    print(f"land: {s}", flush=True)
 
 
 def git(root, *argv):
@@ -194,21 +333,51 @@ def plan(changed):
     return jobs
 
 
-def run_jobs(r, jobs, n):
-    t0 = time.monotonic()
-    with concurrent.futures.ThreadPoolExecutor(n) as ex:
-        list(ex.map(lambda j: j[1](r), jobs))
-    return round(time.monotonic() - t0)
+def expected(name, rec):
+    """The seconds a check is expected to take: base's record, else a guess."""
+    secs = (rec or {}).get("_secs", {})
+    return secs.get(name, GUESS.get(name, GUESS.get(re.sub(r"(-x64|-c|-ir)?-O\d$", "", name), 30)))
+
+
+def run_jobs(r, jobs, rec):
+    """Every job at once, each on a thread of its own; the slots order them."""
+    def one(name, f):
+        r.local.prio = r.base_prio - expected(name, rec) - (10 ** 6 if name == "fixed-point" else 0)
+        r.local.critical = name.split()[0] in ("fixed-point", "honki")
+        r.local.ran = 0
+        t0 = time.monotonic()
+        try:
+            f(r)
+        except Exception as e:   # a check that cannot finish fails
+            for n in cand_names([name.removesuffix(" (rerun)")]):
+                r.put(n, {f"<land.py: {type(e).__name__}: {e}>"})
+            raise
+        finally:
+            # The seconds its scopes ran (not waited for a slot) order the
+            # next run; honki's are its build's and its longer half's.
+            r.secs[name] = round(r.local.ran + (max(r.secs.get("honki-test", 0), r.secs.get("metamorphic", 0))
+                                                if name == "honki" else 0))
+        say(f"{r.side} {name} took {time.monotonic() - t0:.0f}s ({r.secs[name]}s running)")
+    # Started longest first: a slot free at the start goes to whoever asks.
+    ts = [threading.Thread(target=one, args=j)
+          for j in sorted(jobs, key=lambda j: -expected(j[0], rec) - (10 ** 6 if j[0] == "fixed-point" else 0))]
+    for t in ts:
+        t.start()
+        time.sleep(0.05)
+    return ts
 
 
 def main():
+    t_start = time.monotonic()
     ap = argparse.ArgumentParser()
     ap.add_argument("--honkc", required=True)
     ap.add_argument("--base", default="origin/main")
     ap.add_argument("--base-honkc")
     ap.add_argument("--cap")
-    ap.add_argument("--jobs", type=int, default=3)
+    ap.add_argument("--jobs", type=int, default=5, help="capped scopes at once")
+    ap.add_argument("--width", type=int, default=12, help="processes inside each check's scope")
     ap.add_argument("--honki-mem", default="8G")
+    ap.add_argument("--gb", type=float, default=18, help="GB the scopes' expected peaks may sum to")
     a = ap.parse_args()
     root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").strip())
     base = git(root, "rev-parse", a.base).strip()
@@ -216,7 +385,7 @@ def main():
     changed = [f for f in git(root, "diff", "--name-only", f"{base}...HEAD").splitlines() if f]
     jobs = plan(changed)
     names = [j[0] for j in jobs]
-    print(f"land: {len(changed)} changed file(s) over {base[:9]}; checks: {', '.join(names) or 'none'}", flush=True)
+    say(f"{len(changed)} changed file(s) over {base[:9]}; checks: {', '.join(names) or 'none'}")
 
     # Instant checks: size cap, neutrality.
     static = set()
@@ -237,31 +406,42 @@ def main():
     # Records are shared by every worktree of the repository.
     rec_dir = (root / git(root, "rev-parse", "--git-common-dir").strip()).resolve() / "land"
     rec_dir.mkdir(parents=True, exist_ok=True)
+    a.cache_dir = rec_dir / "cache"
+    a.cache_dir.mkdir(exist_ok=True)
+    a.cgate_cache = a.cache_dir / "cgate"
+    # A record is filed under its commit and its tree: base's results are its
+    # tree's, so a merge or rebase that leaves a gated tree unchanged finds them.
     base_rec = rec_dir / f"{base}.json"
-    cand = Run(a, root, a.honkc)
-    threads = [threading.Thread(target=lambda: print(f"land: candidate checks took {run_jobs(cand, jobs, a.jobs)}s",
-                                                     flush=True))]
-    bres = json.loads(base_rec.read_text()) if base_rec.exists() else None
+    base_tree = rec_dir / f"tree-{git(root, 'rev-parse', base + '^{tree}').strip()}.json"
+    found = next((p for p in (base_rec, base_tree) if p.exists()), None)
+    bres = json.loads(found.read_text()) if found else None
+    # What honk.slice can hold now, less a GB of slack, bounds the estimates.
+    free = slice_free()
+    slots = Slots(a.jobs, min(a.gb, free - 1))
+    if free - 1 < a.gb:
+        say(f"honk.slice has {free:.1f} GB free: scopes' expected peaks capped at {free - 1:.1f} GB")
+    cand = Run(a, root, a.honkc, "candidate", slots, 0)
+    threads = run_jobs(cand, jobs, bres)
     tmp = None
     if bres is None or any(n not in bres for n in cand_names(names)):
         if not a.base_honkc:
             sys.exit(f"land: no record {base_rec} for base's checks; pass --base-honkc (a honkc built from base)")
         tmp = Path(tempfile.mkdtemp(prefix="land-base-"))
         subprocess.run(f"git archive {base} | tar -x -C {tmp}", shell=True, cwd=root, check=True)
-        b = Run(a, tmp, a.base_honkc)
-        bjobs = [j for j in jobs if j[0] != "fixed-point"]
-        threads.append(threading.Thread(target=lambda: run_jobs(b, bjobs, a.jobs)))
-    fp = [j for j in jobs if j[0] == "fixed-point"]
-    jobs[:] = [j for j in jobs if j[0] != "fixed-point"]
-    if fp:  # two honkc builds: alone, so nothing else competes for memory
-        print(f"land: fixed point took {run_jobs(cand, fp, 1)}s", flush=True)
-    for t in threads:
-        t.start()
+        # After every candidate scope: the candidate's results come first.
+        b = Run(a, tmp, a.base_honkc, "base", slots, 10 ** 7)
+        threads += run_jobs(b, [j for j in jobs if j[0] != "fixed-point"], bres)
     for t in threads:
         t.join()
+    # Every check has a result, or it fails.
+    for side in [cand] + ([b] if tmp else []):
+        for n in cand_names(names) + ["fixed-point"] * ("fixed-point" in names and side is cand):
+            if n not in side.res:
+                side.put(n, {"<land.py: no result>"})
     if tmp:
         bres = dict(bres or {}, **b.res)
         base_rec.write_text(json.dumps(bres, indent=1))
+        base_tree.write_text(json.dumps(bres, indent=1))
         shutil.rmtree(tmp, ignore_errors=True)
 
     def regressed(n):
@@ -279,11 +459,14 @@ def main():
     # flaky, not as a regression.
     by_name = dict(jobs)
     flaky = set()
+    # The fixed point reruns only when a build did not finish (killed for
+    # memory, timed out); its two stages differing is never load.
     for n in sorted(cand.res):
-        if n != "fixed-point" and regressed(n)[0]:
+        if regressed(n)[0] and not (n == "fixed-point" and "differ" in "".join(cand.res[n]["cases"])):
             job = "honki" if n in ("honki-test", "metamorphic") else n
             if job in by_name:
-                by_name[job](cand)
+                for t in run_jobs(cand, [(f"{job} (rerun)", by_name[job])], bres):
+                    t.join()
                 if not regressed(n)[0]:
                     flaky.add(n)
 
@@ -301,7 +484,11 @@ def main():
         else:
             tag = "better " if c["fails"] < bb["fails"] else "same   "
             print(f"{tag} {n}: {bb['fails']} -> {c['fails']}" + (" (failed beside the other checks, passed alone: flaky under load)" if n in flaky else ""))
-    (rec_dir / f"{head}.json").write_text(json.dumps(dict(bres or {}, **cand.res), indent=1))
+    secs = dict((bres or {}).get("_secs", {}), **{k: v for k, v in cand.secs.items() if not k.endswith("(rerun)")})
+    rec = json.dumps(dict(bres or {}, **cand.res, _secs=secs), indent=1)
+    (rec_dir / f"{head}.json").write_text(rec)
+    (rec_dir / f"tree-{git(root, 'rev-parse', 'HEAD^{tree}').strip()}.json").write_text(rec)
+    say(f"took {time.monotonic() - t_start:.0f}s")
     print("land: yes, monotonic" if not worse else "land: NO")
     return 1 if worse else 0
 
