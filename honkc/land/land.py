@@ -190,8 +190,11 @@ class Run:
         prev, bins = self.honkc, []
         for i in (1, 2):
             o = d / f"s{i}"
-            p = self.sh([prev, "build", "--stdlib", self.root / "stdlib", "honkc/main.honk", "-o", o], secs=1800, need=9,
-                        tag=f"fixed-point stage {i}")
+            argv = [prev, "build", "--stdlib", self.root / "stdlib", "honkc/main.honk", "-o", o]
+            p = self.sh(argv, secs=1800, need=9, tag=f"fixed-point stage {i}")
+            if p.returncode in (137, -9):   # killed for memory (honk.slice is shared): again at once, not after the rest
+                say(f"{self.side} fixed-point stage {i} was killed; building it again")
+                p = self.sh(argv, secs=1800, need=9, tag=f"fixed-point stage {i} (again)")
             if p.returncode != 0:
                 shutil.rmtree(d, ignore_errors=True)
                 err = [l for l in self.text(p).splitlines() if "error" in l] or self.text(p).splitlines()[-1:]
@@ -352,7 +355,7 @@ def expected(name, rec):
 def run_jobs(r, jobs, rec):
     """Every job at once, each on a thread of its own; the slots order them."""
     def one(name, f):
-        r.local.prio = r.base_prio - expected(name, rec) - (10 ** 6 if name == "fixed-point" else 0)
+        r.local.prio = r.base_prio - expected(name, rec)
         r.local.critical = name.split()[0] in ("fixed-point", "honki")
         r.local.ran = 0
         t0 = time.monotonic()
@@ -370,7 +373,7 @@ def run_jobs(r, jobs, rec):
         say(f"{r.side} {name} took {time.monotonic() - t0:.0f}s ({r.secs[name]}s running)")
     # Started longest first: a slot free at the start goes to whoever asks.
     ts = [threading.Thread(target=one, args=j)
-          for j in sorted(jobs, key=lambda j: -expected(j[0], rec) - (10 ** 6 if j[0] == "fixed-point" else 0))]
+          for j in sorted(jobs, key=lambda j: -expected(j[0], rec))]
     for t in ts:
         t.start()
         time.sleep(0.05)
