@@ -13,7 +13,7 @@ check takes one cap.sh slot however many processes it runs:
                            for each run that exits nonzero and `FAIL <run.py>
                            (not in runners.py)` for each runner it does not list
 """
-import argparse, json, shutil, subprocess, sys, tempfile, time
+import argparse, json, os, shutil, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -56,7 +56,10 @@ def runners(a):
              for k, argv in enumerate(lists)]
     # The slowest first, by the seconds each took last time.
     secs = Path(a.times) if a.times else None
-    last = json.loads(secs.read_text()) if secs and secs.exists() else {}
+    try:   # (base and candidate may share the file: a torn read is no times)
+        last = json.loads(secs.read_text()) if secs and secs.exists() else {}
+    except ValueError:
+        last = {}
     items.sort(key=lambda it: -last.get(f"{it[0]}#{it[1]}", 60))
     with ThreadPoolExecutor(a.jobs) as ex:
         got = list(ex.map(one, items))
@@ -64,7 +67,9 @@ def runners(a):
     for rel, k, _, t in sorted(got, key=lambda g: -g[3])[:5]:
         print(f"runners: {rel}#{k} took {t:.0f}s")
     if secs:
-        secs.write_text(json.dumps({f"{rel}#{k}": round(t, 1) for rel, k, _, t in got}, indent=1))
+        tmp = secs.with_name(f"{secs.name}.{os.getpid()}")
+        tmp.write_text(json.dumps({f"{rel}#{k}": round(t, 1) for rel, k, _, t in got}, indent=1))
+        os.replace(tmp, secs)
     shutil.rmtree(work, ignore_errors=True)
     for b in bad:
         print(f"FAIL {b}")
