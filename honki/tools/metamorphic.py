@@ -27,11 +27,13 @@ that no longer differs, and on an entry whose finding is gone.
 
 Subset fixture regression: --only append tests/errors/pkg_collision.honk
 
-usage: metamorphic.py [--honki B] [--jobs N] [--only t1,t2] [paths...]
+usage: metamorphic.py [--honki B] [--jobs N] [--only t1,t2] [--times F] [paths...]
+(--times F: each check's seconds, read to order checks longest first and
+written back)
 Re-runs itself under build/cap.sh (else systemd-run) at 6G unless
 HONK_CAPPED is set: every run on this host is capped.
 """
-import os, re, shutil, subprocess, sys, tempfile, time
+import json, os, re, shutil, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -550,17 +552,17 @@ def lim(c):
 ATTEMPTS = {}   # rewrite file -> [(original s, limit s)] of each timed-out attempt
 
 
-def judge(honki, t, c, f, root, base):
-    """A rewrite's verdict. If the original timed out, it has no verdict, so
-    its rewrites are not run. If a rewrite times out, load may have shifted
-    since the original was timed: re-run the original, then the rewrite, back
-    to back, and judge the retry against the fresh time; only a second timeout
-    counts."""
+def judge(honki, t, c, f, root, base, first):
+    """A rewrite's verdict, from first, its check run beside the original's
+    and cut off at BASE_LIMIT. If the original timed out, it has no verdict.
+    If the rewrite took longer than lim(c) (it would have been cut off
+    there), load may have shifted since the original was timed: re-run the
+    original, then the rewrite, back to back, and judge the retry against
+    the fresh time; only a second timeout counts."""
     if TIMES[c] is None:
         return "timeout", ""
-    v = verdict(honki, f, root, lim(c))
-    if v[0] != "timeout":
-        return v
+    if TIMES[f] is not None and TIMES[f] <= lim(c):
+        return first
     ATTEMPTS[f] = [(TIMES[c], lim(c))]
     base[c] = verdict(honki, c, R)   # fresh time of the original, now under the current load
     if TIMES[c] is None:
@@ -609,15 +611,17 @@ def main(argv):
             ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=6G", "-p", "MemorySwapMax=0"]
         env = dict(os.environ, HONK_CAPPED="1")
         os.execvpe(pre[0], pre + ["timeout", "7200", sys.executable, __file__] + argv, env)
-    honki, jobs, only, paths = str(R / "build/honki"), 8, list(TRANSFORMS), []
+    honki, jobs, only, paths, times = str(R / "build/honki"), 8, list(TRANSFORMS), [], None
     i = 0
     while i < len(argv):
-        if argv[i] in ("--honki", "--jobs", "--only"):
+        if argv[i] in ("--honki", "--jobs", "--only", "--times"):
             v = argv[i + 1]
             if argv[i] == "--honki":
                 honki = str(Path(v).resolve())
             elif argv[i] == "--jobs":
                 jobs = int(v)
+            elif argv[i] == "--times":
+                times = Path(v).resolve()
             else:
                 only = v.split(",")
             i += 2
@@ -630,12 +634,6 @@ def main(argv):
     tmp = Path(tempfile.mkdtemp())
     try:
         known, bad = load_known()
-        # Checks are handed out longest first (originals by size, rewrites by
-        # their original's time), so the slowest are not left for last; the
-        # results keep the cases' order.
-        with ThreadPoolExecutor(jobs) as ex:
-            order = sorted(cases, key=lambda c: -c.stat().st_size)
-            base = dict(zip(order, ex.map(lambda c: verdict(honki, c, R), order)))
         work = []   # (transform, case, transformed path)
         selected_tops = {c.relative_to(R).parts[0] for c in cases if c.is_relative_to(R)}
         for t in only:
@@ -653,9 +651,6 @@ def main(argv):
                         (tmp / t / e.name).symlink_to(e)
             for c in cases:
                 in_repo = c.is_relative_to(R)
-                key = (t, c.relative_to(R).as_posix() if in_repo else str(c))
-                if t in ("append", "cycle", "shadow") and key not in known and base[c][0] != "0" and "'end of file'" in base[c][1]:
-                    continue
                 new = TRANSFORMS[t](c.read_text(errors="replace"))
                 if new is None:
                     continue
@@ -666,11 +661,39 @@ def main(argv):
                 f = d / c.name
                 f.write_text(new)
                 work.append((t, c, f))
+        # Every rewrite is written before any check runs; originals and
+        # rewrites are then checked together, longest first by the times
+        # --times holds (else by size), so a slow rewrite does not wait for
+        # its original; each rewrite is judged once its original's time is
+        # known (judge). The results keep the cases' order.
+        name = lambda t, c: f"{t}:{c.relative_to(R).as_posix() if c.is_relative_to(R) else c}"
+        items = [("orig", c, c) for c in cases] + work
+        names = [name(t, c) for t, c, f in items]
+        try:   # (two runs may share the file: a torn read is no times)
+            prev = json.loads(times.read_text()) if times and times.exists() else {}
+        except ValueError:
+            prev = {}
+        est = lambda i: prev.get(names[i]) or items[i][2].stat().st_size / 1e4
+        order = sorted(range(len(items)), key=lambda i: -est(i))
+        run = lambda i: verdict(honki, items[i][2], R if i < len(cases) else tmp / items[i][0])
         with ThreadPoolExecutor(jobs) as ex:
-            order = sorted(range(len(work)), key=lambda i: -(TIMES[work[i][1]] or 0))
-            got = [None] * len(work)
-            for i, v in zip(order, ex.map(lambda i: judge(honki, work[i][0], work[i][1], work[i][2], tmp / work[i][0], base), order)):
-                got[i] = v
+            first = dict(zip(order, ex.map(run, order)))
+        if times:
+            part = times.with_name(f"{times.name}.{os.getpid()}")
+            part.write_text(json.dumps({names[i]: round(TIMES[items[i][2]], 2) for i in range(len(items))
+                                        if TIMES[items[i][2]] is not None}, sort_keys=True))
+            os.replace(part, times)
+        base = {c: first[i] for i, c in enumerate(cases)}
+        keep = []
+        for j, (t, c, f) in enumerate(work):
+            key = (t, c.relative_to(R).as_posix() if c.is_relative_to(R) else str(c))
+            if t in ("append", "cycle", "shadow") and key not in known and base[c][0] != "0" and "'end of file'" in base[c][1]:
+                continue
+            keep.append((j, (t, c, f)))
+        with ThreadPoolExecutor(jobs) as ex:
+            got = list(ex.map(lambda jw: judge(honki, jw[1][0], jw[1][1], jw[1][2], tmp / jw[1][0], base,
+                                                 first[len(cases) + jw[0]]), keep))
+        work = [w for j, w in keep]
         diffs, listed, gone = 0, 0, 0
         counts = {t: 0 for t in only}
         for (t, c, f), v in zip(work, got):

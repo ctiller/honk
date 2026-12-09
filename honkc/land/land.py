@@ -274,7 +274,9 @@ class Run:
         self.put("honki-test", cases, note=note)
 
     def metamorphic(self, exe):
-        p = self.sh(["python3", self.root / "honki/tools/metamorphic.py", "--honki", exe, "--jobs", self.a.width],
+        mm = self.root / "honki/tools/metamorphic.py"
+        times = ["--times", self.a.cache_dir / "meta-secs.json"] if "--times" in mm.read_text() else []
+        p = self.sh(["python3", mm, "--honki", exe, "--jobs", self.a.width] + times,
                     mem=self.a.honki_mem, secs=28800, env=dict(self.env, HONK_CAPPED="1"), tag="metamorphic",
                     need=4)
         self.put("metamorphic", {l.split(None, 2)[1] + " " + l.split(None, 2)[2].split()[0]
