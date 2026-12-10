@@ -22,6 +22,7 @@ def main():
         "capability": "Graphics: injected capability, transactional output and input rejection passed\n",
         "draw_options": "Graphics: clip intersection and draw defaults passed\n",
         "geometry_cases": "Graphics: vertex layouts, draw ranges and pre-dispatch rejection passed\n",
+        "index_ranges": "",
         "render": "".join(
             f"Vulkan device {device}: {size} matches Honk CPU execution\n"
             for device in (0, 1) for size in ("8x8", "16x4")

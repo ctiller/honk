@@ -12,9 +12,11 @@ generated vertices or one interleaved vertex stream with bounded draw ranges.
 Streams support scalar and vector f32/u32/i32 attributes and RGBA8 UNORM.
 Draws support normalized clear colors, framebuffer-intersected pixel clips,
 and replacement, straight-alpha or premultiplied-alpha source-over blending.
-Buffers, devices and pipelines are recreated per draw. Indices, textures,
+Buffers, devices and pipelines are recreated per draw. Indexed draws, textures,
 resource bindings, windowing, presentation, Linux bindings, DX12 and WebGPU
 are unimplemented.
+Separate index-stream validation supports little-endian u16/u32 values,
+selected subranges and signed base offsets.
 Devices must support `VK_KHR_shader_float_controls` with f32 signed-zero,
 infinity and NaN preservation and round-to-nearest-even.
 
@@ -22,7 +24,7 @@ Demands are in `stdlib/std/graphics/demand.honk`,
 `stdlib/std/graphics/geometry_demand.honk`,
 `stdlib/std/graphics/vulkan/demand.honk`,
 `stdlib/std/graphics/vulkan/driver_demand.honk`, `stdlib/std/os/memory/demand.honk`
-and `honkc/demand/be_shader.honk`. Output-size, successful-close and vertex-range
+and `honkc/demand/be_shader.honk`. Output-size, successful-close and range
 postconditions have runtime checks. Foreign-memory obligations are trusted;
 device-loss and indeterminate-wait paths have not been induced on hardware.
 
@@ -32,7 +34,7 @@ Run from the repository root with native Windows honkc:
 python honkc/be/shader/graphics_check.py --honkc build/honkc.exe
 ```
 
-Last result: all thirty-three O0/O1/O2 checks passed; GPU runs used Vulkan validation.
+Last result: all thirty-six O0/O1/O2 checks passed; GPU runs used Vulkan validation.
 Both 8x8 and 16x4 images matched CPU execution exactly on Intel Iris Xe and
 NVIDIA RTX 4090 Laptop. Host-allocation sweeps cleaned up all 33 generated-draw
 and 35 vertex-stream failure points; failed draws preserved output.
