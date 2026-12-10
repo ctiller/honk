@@ -34,45 +34,5 @@ is a source `return … from` or a plain `return` that the -O0 lowering
 carries out of an outlined `with` region the same way. Only the plain
 `return` may be cancelled.
 
-Two more paths end the same way: honki exits 70, honkc prints `after` and
-`7` on every backend and level, because a return passing on out through a
-function or region has `gs_rf` held and cleared while that one's `defer`s
-run (cg's `hold_rf`, be/lower's `propagate`):
-
-* the `return … from` passes through an intermediate function whose
-  `defer` aborts:
-
-  ```honk
-  fn f(n: i64) -> i64 / { Stdio } {
-      with Abort { effect abort(msg) { unwind } } {
-          fn mid() / { Stdio } {
-              defer { abort("d"); }
-              fn inner() { if n < 100 { return 5 from f; } }
-              inner();
-          }
-          mid();
-      }
-      print("after");
-      return 7;
-  }
-  ```
-
-* a handler's `return … from` leaves a region whose `defer` aborts:
-
-  ```honk
-  capability E { effect e(); }
-  fn f(n: i64) -> i64 / { Stdio } {
-      with Abort { effect abort(msg) { unwind } } {
-          with E { effect e() { return 9 from f; } } {
-              defer { abort("d"); }
-              E::e();
-          }
-          print("after-inner");
-      }
-      print("after");
-      return 7;
-  }
-  ```
-
-Before that hold, x64 and ir at -O0 printed `5` and `9`: the return was
-neither cancelled nor fatal.
+Two more paths end the same way:
+`docs/findings/return-from-defer-abort-paths.md`.
