@@ -115,6 +115,11 @@ static void gs_catch_throw(const void *msg, int64_t len) {
     int64_t target_defer = gs_catches[at].defer_depth;
     int64_t saved_check = gs_catches[at].prev_check;
     gs_onst *target_onst = gs_catches[at].onst;
+    /* The handler and the defers below may push catch frames of their own
+       into slot `at` and on (a region in a handler): its jump is put back
+       before jumping. */
+    jmp_buf target_jump;
+    memcpy(&target_jump, &gs_catches[at].jump, sizeof(jmp_buf));
     gs_ncatch = at;
     gs_check_top = saved_check;
     if (hfn) {
@@ -132,6 +137,7 @@ static void gs_catch_throw(const void *msg, int64_t len) {
     gs_unwind_floor = prev_floor;
     gs_ncatch = at;
     gs_check_top = saved_check;
+    memcpy(&gs_catches[at].jump, &target_jump, sizeof(jmp_buf));
     gs_onst_longjmp(target_onst, &gs_catches[at].jump);
 }
 
