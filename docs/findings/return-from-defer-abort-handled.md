@@ -33,3 +33,6 @@ check honkc has for a handler's `unwind` (see
 is a source `return … from` or a plain `return` that the -O0 lowering
 carries out of an outlined `with` region the same way. Only the plain
 `return` may be cancelled.
+
+Two more paths end the same way:
+`docs/findings/return-from-defer-abort-paths.md`.

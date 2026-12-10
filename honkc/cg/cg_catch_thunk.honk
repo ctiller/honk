@@ -265,15 +265,23 @@ fn cg_catch_if_any(is_check: bool, then_b: i64, else_b: i64, d: Dst) {
     }
     let bname, benv = cg_enqueue_cthunk(then_b, false, eff_d);
     let tname, env_expr = cg_enqueue_cthunk(else_b, false, eff_d);
+    let rf = cscope_needs_rf_check(-1);
+    let specs = if rf {
+        fval_specs()
+    } else {
+        core::empty()
+    };
+    cg::Cg::cthunks()[cg::Cg::cthunks().len - 1].fval = specs;
     let jb = t();
     let kind_arg: const u8[:] = if is_check {
         "1"
     } else {
         "0"
     };
-    l(f"void *{str_text(jb)} = gs_catch_push({kind_arg});");
-    l(f"gs_catch_set_handler({str_text(tname)}, {str_text(env_expr)});");
-    if cscope_needs_rf_check(-1) {
+    if rf {
+        let held = fval_hold(specs);
+        l(f"void *{str_text(jb)} = gs_catch_push({kind_arg});");
+        l(f"gs_catch_set_handler({str_text(tname)}, {str_text(env_expr)});");
         let ok = t();
         l(f"int {str_text(ok)} = gs_catch_try({str_text(jb)}, {str_text(bname)}, {str_text(benv)});");
         l(f"if ({str_text(ok)} || gs_rf) {{");
@@ -281,7 +289,10 @@ fn cg_catch_if_any(is_check: bool, then_b: i64, else_b: i64, d: Dst) {
         emit_rf_check_cur();
         cg::Cg::st().ind -= 1;
         l("}");
+        fval_put_back(specs, held);
     } else {
+        l(f"void *{str_text(jb)} = gs_catch_push({kind_arg});");
+        l(f"gs_catch_set_handler({str_text(tname)}, {str_text(env_expr)});");
         l(f"(void)gs_catch_try({str_text(jb)}, {str_text(bname)}, {str_text(benv)});");
     }
     if d.k == DstKind.Branch {
@@ -299,6 +310,108 @@ fn cg_catch_if_any(is_check: bool, then_b: i64, else_b: i64, d: Dst) {
         l("}");
     }
     cg::Cg::st().termjump = false;
+}
+
+// The specs a `return ... from` in a catch region of the current spec may
+// return from (it, those it needs, the inline blocks it is in): each one
+// whose results include one built at its destination stack's top.
+fn fval_specs() -> core::List {
+    let mark = core::Core::scratch().len;
+    let cur = cg::Cg::st().curspec;
+    if cur >= 0 {
+        fval_add(cur, mark);
+        let needs = core::spec_at(cur).needs;
+        for k in 0..core::len(needs) {
+            fval_add(core::at(needs, k), mark);
+        }
+    }
+    for si in 0..cg::Cg::cscopes().len {
+        let sc = cg::Cg::cscopes()[si];
+        if sc.kind == SC_IB && sc.ibspec >= 0 {
+            fval_add(sc.ibspec, mark);
+        }
+    }
+    return core::close(mark);
+}
+
+fn fval_add(sp: i64, mark: i64) {
+    if spec_return_id(sp) < 0 {
+        return;
+    }
+    for o in core::Core::scratch()[mark..] {
+        if o == sp {
+            return;
+        }
+    }
+    let rets = core::spec_at(sp).rets;
+    for i in 0..core::len(rets) {
+        if is_bytes_t(core::at(rets, i)) {
+            core::Core::scratch().push(sp);
+            return;
+        }
+    }
+}
+
+// Before a catch region: each spec's gs_fval (where a return from it
+// started building its value at its destination, language §7.3) held in a
+// temporary and cleared, so that a set one in the region's handler is a
+// return the handler cancels (effects §3.1). The temporaries.
+fn fval_hold(specs: core::List) -> core::List {
+    let mark = core::Core::scratch().len;
+    for k in 0..core::len(specs) {
+        let sp = core::at(specs, k);
+        ensure_from_channels(sp);
+        let tid = spec_return_id(sp);
+        let rets = core::spec_at(sp).rets;
+        for i in 0..core::len(rets) {
+            if is_bytes_t(core::at(rets, i)) {
+                let h = t();
+                l(f"uint8_t *{str_text(h)} = gs_fval_{tid}_{i};");
+                l(f"gs_fval_{tid}_{i} = NULL;");
+                core::Core::scratch().push(h);
+            }
+        }
+    }
+    return core::close(mark);
+}
+
+// At the start of a catch region's handler: a return's value built since
+// the region began taken off its destination stack, before the handler
+// builds the region's value there.
+fn fval_drop(specs: core::List) {
+    for k in 0..core::len(specs) {
+        let sp = core::at(specs, k);
+        let tid = spec_return_id(sp);
+        let rets = core::spec_at(sp).rets;
+        for i in 0..core::len(rets) {
+            if is_bytes_t(core::at(rets, i)) {
+                let fv = str_of(f"gs_fval_{tid}_{i}");
+                let topw = top_w(str_of(f"gs_fdst_{tid}_{i}"));
+                l(f"if ({str_text(fv)}) {{");
+                cg::Cg::st().ind += 1;
+                l(f"{str_text(topw)} = {str_text(fv)};");
+                l(f"{str_text(fv)} = NULL;");
+                cg::Cg::st().ind -= 1;
+                l("}");
+            }
+        }
+    }
+}
+
+// After a catch region with no return in flight: gs_fval put back.
+fn fval_put_back(specs: core::List, held: core::List) {
+    var h = 0;
+    for k in 0..core::len(specs) {
+        let sp = core::at(specs, k);
+        let tid = spec_return_id(sp);
+        let rets = core::spec_at(sp).rets;
+        for i in 0..core::len(rets) {
+            if is_bytes_t(core::at(rets, i)) {
+                l(f"gs_fval_{tid}_{i} = {str_text(core::at(held, h))};");
+                h++;
+            }
+        }
+    }
 }
 
 // Pushes a runtime defer-unwind thunk when registering user defer `d`.
@@ -351,6 +464,7 @@ fn emit_cg_cthunks() {
             }
         }
         push_sc(SC_FN);
+        fval_drop(ct.fval);
         if ct.is_defer {
             emit_defer_body_raw(ct.node);
         } else if ct.dst_kind == DstKind.LValue {
