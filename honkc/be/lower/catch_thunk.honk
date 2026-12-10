@@ -281,6 +281,13 @@ fn try_extern_into(n: i64, addr: i64) -> bool {
 
 fn catch_if_to(is_check: bool, then_b: i64, else_b: i64, d: Dst) {
     let irf, env = enqueue_cthunk(else_b, false, d);
+    let specs = lval_specs();
+    lower::Lw::cthunks()[lower::Lw::cthunks().len - 1].lval = specs;
+    let held = lval_hold(specs);
+    let xv = lower::Lw::cthunks().len - 1;
+    let xvn = xv_enter(xv);
+    lower::Lw::cthunks()[xv].xv = xv;
+    lower::Lw::cthunks()[xv].xvn = xvn;
     let tb = new_block();
     let cb = new_block();
     let done = new_block();
@@ -300,12 +307,15 @@ fn catch_if_to(is_check: bool, then_b: i64, else_b: i64, d: Dst) {
         let c = icmp(ir::Cond.Eq, r, kc(be::Ty.I32, 0));
         branch(c, tb, cb);
         start(tb);
+        push_exit(EX_CATCH, xv, -1, -1, xvn, dst_none());
         expr_to(then_b, d);
+        pop_exit();
         goto_(done);
         start(cb);
         rf_check_cur();
         goto_(done);
         start(done);
+        lval_put_back(specs, held);
         return;
     }
     let cfn = rt_func(if is_check {
@@ -320,12 +330,131 @@ fn catch_if_to(is_check: bool, then_b: i64, else_b: i64, d: Dst) {
     let fn_v = ir::func_addr(irf);
     let seth = rt_func("gs_catch_set_handler", [be::Ty.I64, be::Ty.I64], []);
     ir::call(seth, [fn_v, env]);
+    push_exit(EX_CATCH, xv, -1, -1, xvn, dst_none());
     expr_to(then_b, d);
+    pop_exit();
     goto_(done);
     start(cb);
     rf_check_cur();
     goto_(done);
     start(done);
+    lval_put_back(specs, held);
+}
+
+// An exit's value leaving a catch region is built at its destination
+// before the region's `defer`s run (language §6.6, §7.3); one that aborts
+// to the region's handler cancels the exit (effects §3.1). Region `id` has
+// `n` records gs_xv<id>_<k> (k < n: an inline block's return and a
+// `break` carry one value, a return the spec's results): where value k started building and its stack, or 0. They
+// are cleared here, and put back as the data stacks' tops are. Returns n.
+fn xv_enter(id: i64) -> i64 {
+    var n = 1;
+    let cur = lower::Lw::sc().cur;
+    if cur >= 0 && core::len(core::spec_at(cur).rets) > n {
+        n = core::len(core::spec_at(cur).rets);
+    }
+    for k in 0..n {
+        let d = xv_data(id, k);
+        save_data16(d);
+        save_data16(chan16("gs_xh", id, k));
+        here();
+        store_v(k64(0), ir::data_addr(d, 0), 0);
+    }
+    return n;
+}
+
+// gs_xv<id>_<k>: where value k started and its stack; gs_xh: the
+// address of the length of the array it appends to (or 0) and the 8 bytes
+// there then.
+fn xv_data(id: i64, k: i64) -> i64 {
+    return chan16("gs_xv", id, k);
+}
+
+// Where in the header (or image) of an array of type t built on a stack
+// its length is (whose 8 bytes from there an append past the stack's top
+// leaves alone, but for the length), or -1 for another type.
+fn xv_len_at(t: i64) -> i64 {
+    if is_var_array(t) {
+        return 0;
+    }
+    if rz_array(t) && !is_image(t) {
+        return 8;
+    }
+    return -1;
+}
+
+// Before a return of the spec's first n results builds them: xv_mark.
+fn xv_mark_rets(n: i64) {
+    let cur = lower::Lw::sc().cur;
+    for k in 0..n {
+        let ty, sc = scalar(core::at(core::spec_at(cur).rets, k));
+        if !sc {
+            xv_mark(0, k, lower::Lw::rdst()[lower::Lw::sc().rets + k]);
+        }
+    }
+}
+
+// Before an exit builds value k at d: where, in each catch region it
+// leaves (the exits from `from` on).
+fn xv_mark(from: i64, k: i64, d: Dst) {
+    if d.kind != D_STACK || d.stk < 0 {
+        return;
+    }
+    var i = from;
+    while i < lower::Lw::exits().len {
+        let e = lower::Lw::exits()[i];
+        if e.kind == EX_CATCH && k < e.cnt {
+            let x = ir::data_addr(xv_data(e.node, k), 0);
+            here();
+            store_v(top_of(load_slot(d.stk, be::Ty.I64)), x, 0);
+            here();
+            store_v(load_slot(d.stk, be::Ty.I64), ir::data_addr(xv_data(e.node, k), 0), 8);
+            let xh = ir::data_addr(chan16("gs_xh", e.node, k), 0);
+            let lo = xv_len_at(d.ty);
+            here();
+            if lo >= 0 {
+                let h = slot(8);
+                store_slot(h, addr_off(load_slot(d.slot, be::Ty.I64), lo));
+                store_v(load_slot(h, be::Ty.I64), xh, 0);
+                here();
+                store_v(load64(load_slot(h, be::Ty.I64), 0), ir::data_addr(chan16("gs_xh", e.node, k), 0), 8);
+            } else {
+                store_v(k64(0), xh, 0);
+            }
+        }
+        i++;
+    }
+}
+
+// At the start of a catch region's handler: an exit's values built since
+// the region began taken off their stacks, before the handler builds the
+// region's value.
+fn xv_drop(id: i64, n: i64) {
+    for k in 0..n {
+        here();
+        let v = slot(8);
+        store_slot(v, load64(ir::data_addr(xv_data(id, k), 0), 0));
+        let drop = new_block();
+        let on = new_block();
+        branch(icmp(ir::Cond.Ne, load_slot(v, be::Ty.I64), k64(0)), drop, on);
+        start(drop);
+        here();
+        let st = load64(ir::data_addr(xv_data(id, k), 0), 8);
+        store_v(load_slot(v, be::Ty.I64), st, 0);
+        here();
+        store_v(k64(0), ir::data_addr(xv_data(id, k), 0), 0);
+        here();
+        let xh = ir::data_addr(chan16("gs_xh", id, k), 0);
+        let h = slot(8);
+        store_slot(h, load64(xh, 0));
+        let hd = new_block();
+        branch(icmp(ir::Cond.Ne, load_slot(h, be::Ty.I64), k64(0)), hd, on);
+        start(hd);
+        here();
+        store_v(load64(ir::data_addr(chan16("gs_xh", id, k), 0), 8), load_slot(h, be::Ty.I64), 0);
+        goto_(on);
+        start(on);
+    }
 }
 
 // Registers defer node `d` on the runtime unwind stack when the module has any
@@ -374,6 +503,10 @@ fn lower_cthunks() {
                 store_slot(ss, load64(env, 8 * (3 + 2 * k + 1)));
                 lower::Lw::vstk()[vd] = ss;
             }
+        }
+        lval_drop(ct.lval);
+        if ct.xv >= 0 {
+            xv_drop(ct.xv, ct.xvn);
         }
         if ct.is_defer {
             defer_body(ct.node);

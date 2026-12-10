@@ -136,6 +136,12 @@ fn rf_enter(sp: i64, first: i64) {
             continue;
         }
         let d = lower::Lw::rdst()[first + k];
+        if lval_res(rt) {
+            // (Each activation its own: lval_drop.)
+            save_data16(lval_data(sp, k));
+            here();
+            store_v(k64(0), ir::data_addr(lval_data(sp, k), 0), 0);
+        }
         let ch = chan16("gs_lagg", sp, k);
         save_data16(ch);
         here();
@@ -211,6 +217,8 @@ fn return_from(n: i64, vals0: core::List) {
             let ch = ir::data_addr(chan16("gs_lagg", tsp, k), 0);
             let st = slot(8);
             store_slot(st, load64(ch, 8));
+            here();
+            store_v(top_of(load_slot(st, be::Ty.I64)), ir::data_addr(lval_data(tsp, k), 0), 0);
             let s = img_begin(st, rt);
             here();
             store_v(load_slot(s, be::Ty.I64), ir::data_addr(chan16("gs_ltop", tsp, k), 0), 8);
@@ -219,6 +227,10 @@ fn return_from(n: i64, vals0: core::List) {
         }
         if !sc {
             let d = chan_dst(tsp, k);
+            if d.kind == D_STACK {
+                here();
+                store_v(top_of(load_slot(d.stk, be::Ty.I64)), ir::data_addr(lval_data(tsp, k), 0), 0);
+            }
             if rz_array(rt) || fo_result(rt) || rimg_result(rt) {
                 // A fresh header at the stack's top (land moves it down).
                 rz_init(load_slot(d.slot, be::Ty.I64), load_slot(d.stk, be::Ty.I64), rt);
@@ -232,13 +244,34 @@ fn return_from(n: i64, vals0: core::List) {
     }
     // The `defer`s first, then gs_rf (cg's propagate_return): a `defer`
     // that aborts to a handler that unwinds cancels the return (effects
-    // §3.3), so no return may be in flight while one runs.
+    // §3.3), so no return may be in flight while one runs. Its channels are
+    // held while they run, as a call in one may return from tsp too
+    // (language §6.6: the value is built first).
+    let mark = core::Core::scratch().len;
+    core::Core::scratch().push(tsp);
+    let specs = core::close(mark);
+    let held = chans_hold(specs);
     restore_tops(0);
     if !is_dead() {
+        chans_put_back(specs, held);
         here();
         store_v(k64(tsp + 1), ir::data_addr(rf_data(), 0), 0);
     }
     leave_dummy_after(true);
+}
+
+// The data objects holding a return from spec tsp's result k while it is
+// in flight, or -1: its scalar's channel, or where it started building it.
+fn chan_of(tsp: i64, k: i64) -> i64 {
+    let rt = core::at(core::spec_at(tsp).rets, k);
+    let ty, sc = scalar(rt);
+    if sc {
+        return chan_data(tsp, k);
+    }
+    if lval_res(rt) {
+        return lval_data(tsp, k);
+    }
+    return -1;
 }
 
 // Leaves the spec being lowered as `return` does, with zero scalar results.
@@ -287,13 +320,69 @@ fn propagate(rf: i64, restored: bool) {
     if held {
         here();
         store_v(k64(0), ir::data_addr(rf_data(), 0), 0);
+        let specs = prop_specs();
+        let hc = chans_hold(specs);
         restore_tops(0);
         if !is_dead() {
+            chans_put_back(specs, hc);
             here();
             store_v(load_slot(rf, be::Ty.I64), ir::data_addr(rf_data(), 0), 0);
         }
     }
     leave_dummy_after(restored || held);
+}
+
+// The specs a return passing out of the spec being lowered may be from
+// (it and those it needs): their channels are held while its `defer`s
+// run, as a call in one may return from one of them too.
+fn prop_specs() -> core::List {
+    let mark = core::Core::scratch().len;
+    let cur = lower::Lw::sc().cur;
+    if cur >= 0 {
+        if from_ok(cur) {
+            core::Core::scratch().push(cur);
+        }
+        let needs = core::spec_at(cur).needs;
+        for k in 0..core::len(needs) {
+            if from_ok(core::at(needs, k)) {
+                core::Core::scratch().push(core::at(needs, k));
+            }
+        }
+    }
+    return core::close(mark);
+}
+
+// Slots holding chan_of's words of specs.
+fn chans_hold(specs: core::List) -> core::List {
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(specs) {
+        let tsp = core::at(specs, i);
+        for k in 0..core::len(core::spec_at(tsp).rets) {
+            let d = chan_of(tsp, k);
+            if d >= 0 {
+                here();
+                let h = slot(8);
+                store_slot(h, load64(ir::data_addr(d, 0), 0));
+                core::Core::scratch().push(h);
+            }
+        }
+    }
+    return core::close(mark);
+}
+
+fn chans_put_back(specs: core::List, held: core::List) {
+    var h = 0;
+    for i in 0..core::len(specs) {
+        let tsp = core::at(specs, i);
+        for k in 0..core::len(core::spec_at(tsp).rets) {
+            let d = chan_of(tsp, k);
+            if d >= 0 {
+                here();
+                store_v(load_slot(core::at(held, h), be::Ty.I64), ir::data_addr(d, 0), 0);
+                h++;
+            }
+        }
+    }
 }
 
 // Whether a `defer` of the spec being lowered is pending.
@@ -479,5 +568,124 @@ fn land(cur: i64) {
         store_v(bin(ir::Op.Iadd, load_slot(t0, be::Ty.I64), load_slot(ns, be::Ty.I64)), load_slot(st, be::Ty.I64), 0);
         goto_(done);
         start(done);
+    }
+}
+
+// Where a return from spec tsp started building its result k at its
+// destination stack's top (language §7.3), or 0 (cg's gs_fval); saved at
+// tsp's entry and put back as the tops are (rf_enter).
+fn lval_data(tsp: i64, k: i64) -> i64 {
+    return chan16("gs_lval", tsp, k);
+}
+
+// Whether a result of type rt is built at its destination stack's top.
+fn lval_res(rt: i64) -> bool {
+    let ty, sc = scalar(rt);
+    return !sc && (img_result(rt) || is_grown(rt));
+}
+
+// The specs a `return ... from` in a catch region of the spec being lowered
+// may return from (it and those it needs) whose results include one built
+// at its destination stack's top.
+fn lval_specs() -> core::List {
+    let mark = core::Core::scratch().len;
+    let cur = lower::Lw::sc().cur;
+    if cur >= 0 {
+        if rf_target(cur) {
+            lval_add(cur, mark);
+        }
+        let needs = core::spec_at(cur).needs;
+        for k in 0..core::len(needs) {
+            lval_add(core::at(needs, k), mark);
+        }
+    }
+    return core::close(mark);
+}
+
+fn lval_add(sp: i64, mark: i64) {
+    if !from_ok(sp) {
+        return;
+    }
+    for o in core::Core::scratch()[mark..] {
+        if o == sp {
+            return;
+        }
+    }
+    let rets = core::spec_at(sp).rets;
+    for k in 0..core::len(rets) {
+        if lval_res(core::at(rets, k)) {
+            core::Core::scratch().push(sp);
+            return;
+        }
+    }
+}
+
+// Before a catch region: each spec's gs_lval held in a slot and cleared, so
+// that a set one in the region's handler is a return the handler cancels
+// (effects §3.1). The slots.
+fn lval_hold(specs: core::List) -> core::List {
+    let mark = core::Core::scratch().len;
+    for i in 0..core::len(specs) {
+        let sp = core::at(specs, i);
+        let rets = core::spec_at(sp).rets;
+        for k in 0..core::len(rets) {
+            if lval_res(core::at(rets, k)) {
+                here();
+                let h = slot(8);
+                store_slot(h, load64(ir::data_addr(lval_data(sp, k), 0), 0));
+                here();
+                store_v(k64(0), ir::data_addr(lval_data(sp, k), 0), 0);
+                core::Core::scratch().push(h);
+            }
+        }
+    }
+    return core::close(mark);
+}
+
+// At the start of a catch region's handler: a return's value built since
+// the region began taken off its destination stack, before the handler
+// builds the region's value there.
+fn lval_drop(specs: core::List) {
+    for i in 0..core::len(specs) {
+        let sp = core::at(specs, i);
+        let rets = core::spec_at(sp).rets;
+        for k in 0..core::len(rets) {
+            if !lval_res(core::at(rets, k)) {
+                continue;
+            }
+            here();
+            let v = slot(8);
+            store_slot(v, load64(ir::data_addr(lval_data(sp, k), 0), 0));
+            let drop = new_block();
+            let on = new_block();
+            branch(icmp(ir::Cond.Ne, load_slot(v, be::Ty.I64), k64(0)), drop, on);
+            start(drop);
+            here();
+            let st = load64(ir::data_addr(chan16("gs_lagg", sp, k), 0), 8);
+            store_v(load_slot(v, be::Ty.I64), st, 0);
+            here();
+            store_v(k64(0), ir::data_addr(lval_data(sp, k), 0), 0);
+            goto_(on);
+            start(on);
+        }
+    }
+}
+
+// After a catch region: gs_lval put back.
+fn lval_put_back(specs: core::List, held: core::List) {
+    if is_dead() {
+        return;
+    }
+    var h = 0;
+    for i in 0..core::len(specs) {
+        let sp = core::at(specs, i);
+        let rets = core::spec_at(sp).rets;
+        for k in 0..core::len(rets) {
+            if lval_res(core::at(rets, k)) {
+                here();
+                store_v(load_slot(core::at(held, h), be::Ty.I64), ir::data_addr(lval_data(sp, k), 0), 0);
+                h++;
+            }
+        }
     }
 }
