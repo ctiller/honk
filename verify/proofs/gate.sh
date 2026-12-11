@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
-# Verification gate for honkc-vs-honki proofs (`verify/proofs/*.honk`).
-# Enforces:
-#   1. Zero vacuous hypotheses / zero runtime_check / zero cross-proof double-counting.
-#   2. Every proof module passes `check` and `obligations` with 0 sorry/fuzz/checked/unverified.
-#   3. Real compiler pass-mutation tests: injecting a miscompile into each covered
-#      `honkc/...` file (in an isolated temp copy) MUST break the corresponding proof.
-#   4. Negative prover soundness tests (`verify/prover_tests/*_reject*.honk`) MUST fail.
-#   5. Lean 4 RUP soundness (`HonkRup.lean`) + RUP-to-Lean bridge + x64m silicon
-#      evidence gate + 7-layer native differential suite (`verify/test_layers.honk`).
+# The gate of verify/ARCHITECTURE.md §4. It establishes no refinement of
+# honki by a lowering backend: nothing here proves one. It checks
+#   0. what follows honki (verify/reference_gate.sh): the honki-binding
+#      block, the reference executables of `--backend honki`, and the
+#      honki-mutation rule;
+#   1. that no proof module assumes outcome_refines, uses runtime_check(), or
+#      imports another proof module;
+#   2. that every obligation of every proof module (helper lemmas about small
+#      real functions) is `proved`;
+#   3. the pass-mutation rule for those lemmas and the validators' self-tests:
+#      a miscompile injected into the function a lemma names (in a copy of the
+#      tree) must fail it;
+#   4. the prover's negative tests (`verify/prover_tests/*_reject*.honk`);
+#   5. that the Lean files (RUP soundness, and theorems about hand-written
+#      models) compile, the RUP-to-Lean bridge, a validator record, the x64m
+#      silicon evidence gate, and the layers' differential test
+#      (`verify/test_layers.honk`).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -36,6 +44,9 @@ PROOFS=(
   "verify/proofs/l1_to_l2_lower.honk"
   "verify/proofs/l0_to_l1_front.honk"
 )
+
+# 0. What follows honki.
+HONKC="$HONKC" bash "$ROOT/verify/reference_gate.sh"
 
 # 1. Static anti-vacuity & anti-double-counting checks.
 for f in "${PROOFS[@]}"; do
@@ -74,7 +85,7 @@ for f in "${PROOFS[@]}"; do
   N=$(printf '%s\n' "$SUMMARY" | sed -n 's/.*: \([0-9][0-9]*\) proved.*/\1/p')
   TOTAL_PROVED=$((TOTAL_PROVED + N))
 done
-echo "gate: all ${#PROOFS[@]} proof modules passed ($TOTAL_PROVED distinct obligations proven, 0 sorry/fuzz/checked/unverified)"
+echo "gate: all ${#PROOFS[@]} proof modules passed ($TOTAL_PROVED helper lemmas proved, 0 sorry/fuzz/checked/unverified)"
 
 # 3. Real compiler pass-mutation tests in an isolated temp workspace copy.
 TMP_WS="$(mktemp -d /tmp/honk-gate-mutate-XXXXXX)"
@@ -524,7 +535,7 @@ mutate_run_must_fail \
   "verify/prover_tests/test_lower_arr_resize.honk"
 
 MUT_COUNT=$(grep -Ec '^(mutate_must_fail|mutate_run_must_fail) ' "$ROOT/verify/proofs/gate.sh")
-echo "gate: all $MUT_COUNT real compiler pass-mutation tests killed as expected"
+echo "gate: all $MUT_COUNT pass mutations killed by the lemma or self-test that names the mutated function"
 
 # 4. Negative prover soundness tests: every *_reject*.honk MUST fail check,
 #    and runnable compiler pass self-tests MUST pass unmutated.
@@ -542,8 +553,9 @@ for pos in \
   "$HONKC" run --admit --stdlib "$ROOT/stdlib" "$pos"
 done
 
-# 5. Lean 4 kernel proofs: RUP soundness + all 4 layer validator soundness
-#    models + end-to-end refinement composition + real exported -O0 certificate!
+# 5. Lean 4: RUP soundness, the theorems about hand-written models of the
+#    validators and their composition (not about honkc's code or honki), and
+#    a validator record honkc writes.
 LEAN_BIN="${LEAN:-}"
 if [ -z "$LEAN_BIN" ]; then
   if [ -x "$HOME/.elan/bin/lean" ]; then
@@ -561,7 +573,7 @@ if [ -n "$LEAN_BIN" ]; then
     "verify/lean/IselValidateSound.lean" \
     "verify/lean/RaCheckSound.lean" \
     "verify/lean/EmitValidateSound.lean" \
-    "verify/lean/EndToEndRefinement.lean"; do
+    "verify/lean/ModelComposition.lean"; do
     echo "gate: checking $lf with $LEAN_BIN"
     python3 - "$ROOT/$lf" <<'PY'
 import re, sys
@@ -577,17 +589,17 @@ PY
   done
   echo "gate: running RUP-to-Lean certificate bridge"
   "$HONKC" run --admit --stdlib "$ROOT/stdlib" "$ROOT/verify/prover_tests/test_rup_lean_bridge.honk"
-  echo "gate: exporting & verifying real -O0 x64 compilation certificate in Lean 4"
+  echo "gate: checking a validator record of an x64 -O0 build in Lean 4"
   "$HONKC" build --backend x64 -O0 --trust=verified --stdlib "$ROOT/stdlib" \
-    "--verify-cert=$LEAN_TMP/o0_cert.lean" \
+    "--validator-record=$LEAN_TMP/o0_record.lean" \
     "$ROOT/tests/runtime/copy_nested_arrays_ok.honk" -o "$LEAN_TMP/copy_nested_bin"
-  LEAN_PATH="$LEAN_TMP" "$LEAN_BIN" "$LEAN_TMP/o0_cert.lean"
-  CERT_OUT="$("$LEAN_TMP/copy_nested_bin")"
-  if [ "$CERT_OUT" != "1 true true 1" ]; then
-    echo "gate: FAIL compiled -O0 binary output mismatch: $CERT_OUT" >&2
+  LEAN_PATH="$LEAN_TMP" "$LEAN_BIN" "$LEAN_TMP/o0_record.lean"
+  RECORD_OUT="$("$LEAN_TMP/copy_nested_bin")"
+  if [ "$RECORD_OUT" != "1 true true 1" ]; then
+    echo "gate: FAIL compiled -O0 binary output mismatch: $RECORD_OUT" >&2
     exit 1
   fi
-  echo "gate: Lean 4 kernel verified real exported -O0 x64 certificate!"
+  echo "gate: the validator record says every validator passed (honkc's own report, not a proof)"
   rm -rf "$LEAN_TMP"
   trap 'rm -rf "$TMP_WS"' EXIT
 fi
@@ -596,8 +608,8 @@ fi
 echo "gate: running machine/x64/evidence/gate.sh"
 HONKC="$HONKC" bash "$ROOT/machine/x64/evidence/gate.sh"
 
-# 7. 7-layer native differential test (L0 honki == L1 == L2 == L3 == L4 == L5_O0 == L5_O2).
+# 7. The layers' differential test on its fixed programs (a test, not a proof).
 echo "gate: running verify/test_layers.honk"
 "$HONKC" run --admit --stdlib "$ROOT/stdlib" "$ROOT/verify/test_layers.honk"
 
-echo "gate: ALL verification gates passed ($TOTAL_PROVED obligations proven, $MUT_COUNT/$MUT_COUNT pass mutations killed, 6 Lean 4 proofs + exported -O0 cert checked)"
+echo "gate: all checks passed: reference executables follow honki; $TOTAL_PROVED helper lemmas proved; $MUT_COUNT/$MUT_COUNT pass mutations killed; no lowering backend is verified (verify/ARCHITECTURE.md)"

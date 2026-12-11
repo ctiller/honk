@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Continuous multi-backend differential fuzzer for honkc vs honki.
+"""Differential tests of honkc's backends against honki.
 
-Compares the authoritative reference interpreter (`honki`) against:
-  - `honkc` C backend (`-O0 --trust=verified`, `-O2 --trust=unverified`)
-  - `honkc --backend ir` (`-O0 --trust=verified`, `-O2 --trust=unverified`)
-  - `honkc --backend x64` (`-O0 --trust=verified`, `-O1 --trust=unverified`, `-O2 --trust=unverified`)
-  - `honk0` bootstrap compiler (if `--include-honk0`)
+The reference is the interpreter `honki`. Compared with it:
+  - `ref`: `honkc run --backend honki`, the reference runtime (honki itself,
+    built with the program's sources): any difference is a defect of the
+    runtime's driver or of the compile of honki, never of lowering
+  - the lowering backends, none of them verified (verify/ARCHITECTURE.md):
+    C (`-O0`, `-O2`), `--backend ir` (`-O0`, `-O2`), `--backend x64`
+    (`-O0`, `-O1`, `-O2`), and the bootstrap compiler `honk0` with
+    `--include-honk0`
 
-Generates both targeted adversarial tests (`verify/fuzz_cases.py`) and seeded
-random Honk programs. Never silently ignores `UNSUPPORTED` at `-O0`.
+Cases are the targeted programs of `verify/fuzz_cases.py` and seeded random
+programs. `UNSUPPORTED` at `-O0` is never ignored.
 """
 
 import argparse
@@ -73,10 +76,15 @@ def run_backend(cmd: List[str], src_path: str, timeout: float) -> Outcome:
 
 
 def build_backends(
-    honki: str, honkc: str, honk0: Optional[str], stdlib: str, fast: bool, include_honk0: bool
+    honki: str, honkc: str, honk0: Optional[str], stdlib: str, fast: bool, include_honk0: bool,
+    reference_rt: Optional[str] = None,
 ) -> List[Tuple[str, List[str]]]:
     bs: List[Tuple[str, List[str]]] = [
         ("honki", [honki, "run", "--stdlib", stdlib]),
+    ]
+    if reference_rt:
+        bs.append(("ref", [honkc, "run", "--stdlib", stdlib, "--backend", "honki", f"--reference-rt={reference_rt}"]))
+    bs += [
         ("c-O0", [honkc, "run", "--stdlib", stdlib, "-O0", "--trust=verified"]),
         ("ir-O0", [honkc, "run", "--stdlib", stdlib, "--backend", "ir", "-O0", "--trust=verified"]),
         ("x64-O0", [honkc, "run", "--stdlib", stdlib, "--backend", "x64", "-O0", "--trust=verified"]),
@@ -213,11 +221,12 @@ def main() -> int:
     ap.add_argument("--timeout", type=float, default=30.0)
     ap.add_argument("--fast", action="store_true", help="compare core 5 backends only")
     ap.add_argument("--include-honk0", action="store_true", help="also compare legacy bootstrap honk0")
+    ap.add_argument("--reference-rt", default=None, help="the reference runtime (honkc/reference/main.honk, built): adds the `ref` backend")
     ap.add_argument("--out-dir", default="/tmp/honk_fuzz_repros")
     ap.add_argument("--fail-on-diff", action="store_true")
     args = ap.parse_args()
 
-    backends = build_backends(args.honki, args.honkc, args.honk0, args.stdlib, args.fast, args.include_honk0)
+    backends = build_backends(args.honki, args.honkc, args.honk0, args.stdlib, args.fast, args.include_honk0, args.reference_rt)
     rng = random.Random(args.seed)
     cases: List[Tuple[str, str]] = list(targeted_suite())
     for i in range(args.count):

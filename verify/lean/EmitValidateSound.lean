@@ -1,22 +1,15 @@
 /-
-  Inductive CFG & Byte-Stream Soundness Proof for `x64::validate_plain_emit`
-  (`honkc/be/x64/emit_validate.honk`, `emit_validate_ops.honk`).
+  EmitValidateSound.lean: a theorem about a MODEL, written by hand in Lean, of
+  `x64::validate_plain_emit` (honkc/be/x64/emit_validate*.honk).
 
-  Bridges the L4 -> L5 CFG induction gap that straight-line SMT (`bv_decide`)
-  cannot express: given
-    (1) Frame geometry + SysV 16-byte stack alignment + disjoint spill/slot
-        regions (discharged universally by `verify/proofs/l4_to_l5_frame.honk`),
-    (2) Exact block-entry / edge-block / trap-stub offset map `blkAt : BlockId -> PC`
-        and verified fixup/branch targets (`ev_check_fixups_relocs_traps`),
-    (3) Per-edit and per-MInst local byte simulation against the x86-64 machine
-        model `x64m` (discharged per encoder by `l4_to_l5_enc.honk`,
-        `l4_to_l5_sse.honk`, and `l4_to_l5_emit_sim.honk`),
-  we prove by induction on execution fuel (arbitrary loop iterations / arbitrary
-  CFG trace lengths) that executing the emitted machine-code byte stream from
-  `blkAt entry` produces the EXACT same outcome (`ret`, `trap`, or `timeout`) as
-  L4 VCode execution (`vcode_interp`).
+  In the model: if block offsets and fixups are as the model's validator
+  requires, and every edit's and instruction's bytes simulate (a
+  hypothesis), then runs over any control-flow graph agree.
 
-  Self-contained: zero external imports, zero proof holes, zero custom axioms.
+  It does not show that honkc's code is this model, that a hypothesis of the
+  theorem holds of what honkc emits, or anything about honki: nothing
+  connects this file to honkc's or honki's code. It is not evidence that a
+  lowering backend is correct (verify/ARCHITECTURE.md §3).
 -/
 
 namespace EmitValidateSound
@@ -205,7 +198,7 @@ def EmitValid (proj : State5 → State4) (cfg : BlockId → Block4)
     For ANY CFG `cfg`, ANY validated block layout `(blkAt, termAt)`, ANY fuel
     bound `fuel`, and ANY starting block `b` whose initial L5 state satisfies
     `RelAt proj (blkAt b) s4 s5` (established by validated prologue), L5 machine
-    execution produces the EXACT same outcome as L4 VCode execution! -/
+    execution gives, in the model, the outcome of L4 VCode execution. -/
 theorem emit_validate_cfg_sound
     {proj : State5 → State4} {cfg : BlockId → Block4}
     {blkAt termAt : BlockId → PC}

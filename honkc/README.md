@@ -29,6 +29,7 @@ Options for debugging honkc, left out of the usage (cli_args.honk's
 | `--facts` | once the level has chosen, each fact: proposition, derivation, tier, used or kept, position (stage_facts.honk; [CONTRACT.md](CONTRACT.md)); `--facts-break` breaks the table on purpose |
 | `--time`, `--mem` | phase times; peak and current resident size per phase |
 | `--x64-annot=<file>` | be/x64's per-instruction annotations (bench/x64annot.py) |
+| `--validator-record=<file>` | `--backend x64`: what the validators reported of each function, as a Lean file `verify/lean/ModelComposition.lean` checks; honkc's own report, not a proof |
 | `--x64-serial` | be/x64 makes every function's code in this process (no workers: driver/stage_x64_par.honk) |
 | `--evidence-xcheck[=2]` | fix-evidence's cross-check against be/lower's checks |
 | `--evidence-rule` | builds, checks and runs enforce the evidence rule (it is not yet on by default) |
@@ -40,3 +41,10 @@ metadata, stride, pool origin) and the non-null store audit run on every
 `--backend ir`/`x64` lowering; one that fails makes the run fail. On the
 interpreter every fact of a trusted tier is asserted as the program runs.
 `build --backend x64 -o <exe>` keeps an x64 executable.
+
+`build --backend honki --reference-rt=<runtime> -o <exe>` and `run --backend
+honki --reference-rt=<runtime>` use no lowering: the executable is the
+reference runtime (`honkc/reference/main.honk`, built by `honkc build`),
+which is the `honki` library, and the program's sources, so it gives
+`honki`'s outcome by construction
+([verify/ARCHITECTURE.md](../verify/ARCHITECTURE.md)).

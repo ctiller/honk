@@ -1,18 +1,15 @@
 /-
-  LowerValidateSound.lean: Zero-import, kernel-checked inductive soundness proof
-  for the -O0 L0/L1 (`honki` / `core::Core`) -> L2 (`be/ir`) translation
-  validator (`honkc/be/lower/validate.honk` + `validate_ops.honk`).
+  LowerValidateSound.lean: a theorem about a MODEL, written by hand in Lean, of
+  `validate_plain_lower` (honkc/be/lower/validate*.honk).
 
-  Proves by induction on arbitrary execution fuel `n` over arbitrary CFGs
-  (including branches, loops, runtime check traps, checked arithmetic/casts/
-  indices/slices, and global/entry calls) that if `validate_plain_lower`
-  accepts a lowered IR module (zero unverified plans, `keep_checks = true`,
-  injective spec->func map, layout agreement, and per-AST-node check- and
-  opcode-preservation via `Inst.node` provenance), then L2 `be/ir` execution
-  produces the EXACT same observable outcome (`ret`, `trap`, or `timeout`) as
-  L0/L1 `honki` execution.
+  In the model: if the model's validator accepts, and every node the
+  validator matches simulates (a hypothesis), then runs of any fuel over
+  any control-flow graph give the same outcome on both sides.
 
-  Self-contained: zero external imports, zero proof holes, zero custom axioms.
+  It does not show that honkc's code is this model, that a hypothesis of the
+  theorem holds of what honkc emits, or anything about honki: nothing
+  connects this file to honkc's or honki's code. It is not evidence that a
+  lowering backend is correct (verify/ARCHITECTURE.md §3).
 -/
 
 namespace LowerValidateSound
@@ -265,7 +262,7 @@ def runL2 {I2 : Type} (step2 : I2 → State2 → StepRes State2) (cfg2 : BlockId
 /-- Main Inductive Soundness Theorem for `lower::validate_plain_lower`:
     For ANY Core CFG `cfg0`, ANY lowered IR CFG `cfg2` accepted by `LowerValid`,
     ANY fuel bound `fuel`, and ANY matching initial state `(s0, s2)`,
-    L2 `be/ir` execution produces the EXACT same observable `Outcome` as L0/L1! -/
+    L2 `be/ir` execution gives, in the model, the `Outcome` of L0/L1. -/
 theorem lower_validate_cfg_sound {Op0 I2 : Type} {keepChecks : Bool} {unverifiedPlans : Nat}
     {thunksSafe globalsInited contractsSafe : Bool}
     {vmap : VarId → IRVal}

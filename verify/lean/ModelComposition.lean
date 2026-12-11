@@ -1,16 +1,17 @@
 /-
-  EndToEndRefinement.lean: Kernel-checked end-to-end `-O0` compiler refinement
-  composition + decidable compilation certificate checker.
+  ModelComposition.lean: (1) the four model theorems of this directory
+  composed, and (2) a checker for the validator record `honkc
+  --validator-record=<path>` writes.
 
-  Directly imports and composes ALL FOUR per-layer validator soundness theorems:
-    1. L0/L1 -> L2: `LowerValidateSound.lower_validate_cfg_sound` (`validate_plain_lower`)
-    2. L2 -> L3:    `IselValidateSound.isel_validate_cfg_sound`   (`validate_plain_isel`)
-    3. L3 -> L4:    `RaCheckSound.ra_check_cfg_sound`             (`ra::check`)
-    4. L4 -> L5:    `EmitValidateSound.emit_validate_cfg_sound`   (`validate_plain_emit`)
+  (1) is about hand-written MODELS: it composes LowerValidateSound,
+  IselValidateSound, RaCheckSound and EmitValidateSound, each of which takes
+  its steps' simulation as a hypothesis. It is not a refinement theorem
+  about honkc or honki.
 
-  Zero `sorry`, zero custom axioms, zero vacuous `outcome_refines` preconditions.
-  Also provides `certCheck` + `certCheck_sound` to machine-check real exported
-  `-O0` compilation witness certificates emitted by `honkc --verify-cert <path>`.
+  (2) `recordCheck` decides that a record says what a passing x64 build at
+  -O0 says: every validator reported no error for every function. The
+  record is honkc's own report of its validators. It is not a certificate
+  that the compiled code refines honki (verify/ARCHITECTURE.md §3).
 -/
 
 import LowerValidateSound
@@ -18,7 +19,7 @@ import IselValidateSound
 import RaCheckSound
 import EmitValidateSound
 
-namespace EndToEndRefinement
+namespace ModelComposition
 
 /-- Uniform observable program outcome across all 5 layers (return word, trap code, or timeout). -/
 inductive ObsOutcome where
@@ -46,17 +47,12 @@ def obsOfEmit : EmitValidateSound.Outcome → ObsOutcome
   | EmitValidateSound.Outcome.trap c _ => ObsOutcome.trap c
   | EmitValidateSound.Outcome.timeout => ObsOutcome.timeout
 
-/-- End-to-End `-O0` Compiler Refinement Theorem (L0 `honki` -> L5 `x64m`):
-    Composes the four inductive CFG soundness theorems directly (NOT via assumed
-    `outcome_refines` hypotheses) whenever all four translation validators accept
-    and adjacent layer interpreters agree on their shared IR/VCode/L4 models:
-      - `hLower` (`validate_plain_lower` accepts L0/L1 -> L2)
-      - `hIsel`  (`validate_plain_isel` accepts L2 -> L3)
-      - `hRa`    (`ra::check` accepts L3 -> L4)
-      - `hEmit`  (`validate_plain_emit` accepts L4 -> L5)
-    Concludes that L5 x86-64 machine-code execution produces the EXACT same
-    observable outcome as L0 `honki` execution for EVERY fuel bound `fuel`! -/
-theorem end_to_end_o0_refinement
+/-- The four model theorems composed: when each model's validator accepts
+    (`hLower`, `hIsel`, `hRa`, `hEmit`, each carrying its steps' simulation as
+    a hypothesis) and adjacent models agree on the layer they share, the last
+    model's outcome is the first's for every fuel. A statement about the
+    models of this directory, not about honkc or honki. -/
+theorem model_layers_compose
     -- L0 -> L2 (`LowerValidateSound`)
     {Op0 I2 : Type} {keepChecks thunksSafe globalsInited contractsSafe : Bool} {unverifiedPlans : Nat}
     {vmap02 : LowerValidateSound.VarId → LowerValidateSound.IRVal}
@@ -123,7 +119,7 @@ theorem end_to_end_o0_refinement
 -- =============================================================================
 
 /-- Per-function compilation witness exported by `honkc --backend x64 -O0 --verify-cert`. -/
-structure FuncCert where
+structure FuncRecord where
   name : String
   plainMode : Bool
   iselOk : Bool
@@ -142,8 +138,8 @@ structure FuncCert where
   codeBytes : Nat
   deriving DecidableEq
 
-/-- Whole-program `-O0` compilation witness certificate. -/
-structure CompileCert where
+/-- What an x64 build at `-O0` reports of its validators. -/
+structure ValidatorRecord where
   optLevel : Nat
   keepChecks : Bool
   unverifiedPlans : Nat
@@ -155,7 +151,7 @@ structure CompileCert where
   lowerRelChecks : Nat
   contractsSafe : Bool
   raErrors : Nat
-  funcs : List FuncCert
+  funcs : List FuncRecord
   deriving DecidableEq
 
 /-- SysV x86-64 16-byte stack alignment check (exact mirror of `ev_frame_align_ok`). -/
@@ -164,14 +160,14 @@ def frameAlignOk (base nsaved sub : Nat) : Bool :=
   decide ((8 + 8 * nsaved + sub) % 16 = 0)
 
 /-- Disjoint frame region bounds (exact mirror of `ev_slots_fit_frame`). -/
-def frameSlotsOk (f : FuncCert) : Bool :=
+def frameSlotsOk (f : FuncRecord) : Bool :=
   let savedLo := if f.nsaved > 0 then 8 * f.nsaved - 8 else 0
   (decide (f.slotSz = 8) || decide (f.slotSz = 16)) &&
   decide (savedLo ≤ f.spillBase) &&
   decide (f.spillBase + f.slotSz * f.nslots + f.retArea + f.outArgs ≤ f.base)
 
-/-- Single-function certificate check. -/
-def funcCertCheck (f : FuncCert) : Bool :=
+/-- A function's record says its validators passed and its frame adds up. -/
+def funcRecordCheck (f : FuncRecord) : Bool :=
   f.plainMode &&
   f.iselOk &&
   f.raOk &&
@@ -181,8 +177,8 @@ def funcCertCheck (f : FuncCert) : Bool :=
   frameAlignOk f.base f.nsaved f.sub &&
   frameSlotsOk f
 
-/-- Whole-program certificate check. -/
-def certCheck (c : CompileCert) : Bool :=
+/-- A build's record says every validator passed for every function. -/
+def recordCheck (c : ValidatorRecord) : Bool :=
   decide (c.optLevel = 0) &&
   c.keepChecks &&
   decide (c.unverifiedPlans = 0) &&
@@ -191,10 +187,10 @@ def certCheck (c : CompileCert) : Bool :=
   decide (c.lowerSpecs > 0) &&
   decide (c.raErrors = 0) &&
   decide (c.funcs.length > 0) &&
-  c.funcs.all funcCertCheck
+  c.funcs.all funcRecordCheck
 
-/-- Logical soundness invariant implied by `certCheck c = true`. -/
-def FuncValid (f : FuncCert) : Prop :=
+/-- What `funcRecordCheck f = true` says, as a proposition. -/
+def FuncValid (f : FuncRecord) : Prop :=
   let savedLo := if f.nsaved > 0 then 8 * f.nsaved - 8 else 0
   f.plainMode = true ∧
   f.iselOk = true ∧
@@ -208,7 +204,7 @@ def FuncValid (f : FuncCert) : Prop :=
   savedLo ≤ f.spillBase ∧
   f.spillBase + f.slotSz * f.nslots + f.retArea + f.outArgs ≤ f.base
 
-def CertValid (c : CompileCert) : Prop :=
+def RecordSays (c : ValidatorRecord) : Prop :=
   c.optLevel = 0 ∧
   c.keepChecks = true ∧
   c.unverifiedPlans = 0 ∧
@@ -219,16 +215,16 @@ def CertValid (c : CompileCert) : Prop :=
   c.funcs.length > 0 ∧
   ∀ f, f ∈ c.funcs → FuncValid f
 
-theorem funcCertCheck_sound (f : FuncCert) (h : funcCertCheck f = true) : FuncValid f := by
-  unfold funcCertCheck frameAlignOk frameSlotsOk at h
+theorem funcRecordCheck_says (f : FuncRecord) (h : funcRecordCheck f = true) : FuncValid f := by
+  unfold funcRecordCheck frameAlignOk frameSlotsOk at h
   simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
   rcases h with ⟨⟨⟨⟨⟨⟨⟨hp, hi⟩, hr⟩, he⟩, hb⟩, hc⟩, ⟨hsub, hal⟩⟩, ⟨⟨hsz, hlo⟩, hfit⟩⟩
   exact ⟨hp, hi, hr, he, hb, hc, hsub, hal, hsz, hlo, hfit⟩
 
-theorem certCheck_sound (c : CompileCert) (h : certCheck c = true) : CertValid c := by
-  unfold certCheck at h
+theorem recordCheck_says (c : ValidatorRecord) (h : recordCheck c = true) : RecordSays c := by
+  unfold recordCheck at h
   simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
   rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨hopt, hkc⟩, hup⟩, hlv⟩, hcs⟩, hls⟩, hre⟩, hfl⟩, hall⟩
-  exact ⟨hopt, hkc, hup, hlv, hcs, hls, hre, hfl, fun f hf => funcCertCheck_sound f (hall f hf)⟩
+  exact ⟨hopt, hkc, hup, hlv, hcs, hls, hre, hfl, fun f hf => funcRecordCheck_says f (hall f hf)⟩
 
-end EndToEndRefinement
+end ModelComposition
