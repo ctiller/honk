@@ -49,6 +49,12 @@ changing one or both.
   caller of `honki::start`, `honki::run_main`, or `honki::call` may install its
   own `Memory` handler instead (including a tape-driven model or concrete
   runtime).
+* **The host as an effect.** What a run asks of the platform where no
+  handler of the program answers, `honki` asks through its `Host`
+  capability. `honki::run` and `honki::load` install `honki`'s own handler,
+  under which nothing outside the run is asked; a caller of
+  `honki::run_under` may install one that answers from a concrete platform,
+  and that run's writes go to the host, not to the output trace.
 * `honki` tracks **borrow rights and claims** (language §9.5–§9.8) and
   **tracked values** (proofs §4.1) as it runs. A run that breaks a right,
   uses a moved value, moves one twice, or ends a value's scope without its
