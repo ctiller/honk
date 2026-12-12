@@ -46,8 +46,8 @@ On `main`:
   executable region of a laid-out machine holds there. `bash
   verify/proved/gate.sh` (25 minutes) checks them, compares the Lean
   encoders' bytes with the Honk's on 19,456 operand choices, and requires
-  twenty mutations to fail at the proof (nine miscompiles in the
-  encoder, eight wrong models, a mistranslating honkic, two weaker
+  twenty-three mutations to fail at the proof (nine miscompiles in the
+  encoder, eleven wrong models, a mistranslating honkic, two weaker
   statements).
 * How it is proved: Lean's kernel runs the encoder, decoder and executor
   on the known bytes and carries the unknown machine along
@@ -91,9 +91,14 @@ Nothing is in flight on `origin`.
    executable and holds its bytes, written. Next: that the machine
    `x64m::init_machine` makes is such a machine, with the program's bytes
    in its code region at `CODE_BASE` (its stack loop writes 4096 bytes, so
-   state it over `map_region`, not by running); and, by the same
-   induction over the regions as `find_byte_total`, what
-   `x64m::read_mem` and `write_mem` do on a laid-out machine.
+   state it over `map_region`, not by running). `Mem.lean` has what
+   `x64m::read_mem` and `write_mem` do on a laid-out machine
+   (`write_mem_in`, `read_mem_in`, by induction over their loops). Next
+   on memory: a value read back after it was written (the place of byte
+   `k` is the place of byte 0 plus `k`, by `bv_omega`; a byte read back
+   is the one written, by `Array.getElem_setIfInBounds`; the bytes of a
+   value joined give the value at widths 1, 2, 4 and 8), and `storeMem`
+   and `loadMem` of `MovMem.lean` rewritten with these.
 2. **Each `-O0` instruction family** the same way, against the VCode
    interpreter's step (`honkc/be/x64/vcode_interp.honk`).
    `verify/proved/MovMem.lean` is the pattern for an operand that is not

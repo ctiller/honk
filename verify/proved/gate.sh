@@ -18,8 +18,8 @@ trap 'rm -rf "$TMP"' EXIT
 
 MODEL="state flags insn softfloat decode_sse decode exec_alu exec_sse exec"
 ENCODER="honkc/be/types.honk honkc/demand/be_x64.honk honkc/be/x64/x64.honk honkc/be/x64/x64_enc.honk"
-PROOFS="Window MovRR Layout Disp MovMem"
-THEOREMS="Proofs.codeAt_of_bytes Proofs.codeAt_of_region Proofs.laid_alone Proofs.mov_rr_moves Proofs.mov_rr_alone Proofs.mov_mr_stores Proofs.mov_rm_loads"
+PROOFS="Window MovRR Layout Bytes Mem Disp MovMem"
+THEOREMS="Proofs.codeAt_of_bytes Proofs.codeAt_of_region Proofs.laid_alone Proofs.write_byte_in Proofs.read_byte_in Proofs.write_mem_in Proofs.read_mem_in Proofs.mov_rr_moves Proofs.mov_rr_alone Proofs.mov_mr_stores Proofs.mov_rm_loads"
 AXIOMS="propext Quot.sound Classical.choice"
 
 # prove <tree> <dir>: builds honkic's Lean of <tree>'s sources and checks <tree>'s proofs in <dir>.
@@ -164,6 +164,13 @@ mutant "model: the window's bytes are read one address further on" machine/x64/i
   'let b, ok = peek_exec(m, base + (k as! u64));' 'let b, ok = peek_exec(m, base + (k as! u64) + 1);'
 mutant "model: a byte's place in its region is one further on" machine/x64/state.honk \
   'return r.data_off + ((addr - r.base) as! i64);' 'return r.data_off + ((addr - r.base) as! i64) + 1;'
+mutant "model: a written byte is not marked as written" machine/x64/state.honk \
+  '    m.mem[idx] = val;
+    m.written[idx] = true;' '    m.mem[idx] = val;'
+mutant "model: write_mem takes each byte eight bits further up" machine/x64/state.honk \
+  'let b = ((val >> ((8 * k) as! u64)) & 0xff) as! u8;' 'let b = ((val >> ((8 * k + 8) as! u64)) & 0xff) as! u8;'
+mutant "model: read_mem joins each byte eight bits further up" machine/x64/state.honk \
+  'v |= (b as u64) << ((8 * k) as! u64);' 'v |= (b as u64) << ((8 * k + 8) as! u64);'
 mutant "model: a load reads one byte further on" machine/x64/exec_alu.honk \
   'return read_mem(m, effective_addr(m, a, next_rip), size);' \
   'return read_mem(m, effective_addr(m, a, next_rip) + 1, size);'

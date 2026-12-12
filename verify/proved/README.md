@@ -17,6 +17,8 @@ model; [gate.sh](gate.sh) fails when a miscompile is put into the pass.
 | `Proofs.disp8_low8`, `disp32_bytes` ([Disp.lean](Disp.lean)) | a displacement that fits a byte, or 32 bits, is what the decoder makes of the one or four bytes the encoder writes for it | `x64m::sext_val` and the joins of `fetch_u16` and `fetch_u32` |
 | `Proofs.codeAt_of_bytes` ([Window.lean](Window.lean)) | where `x64m::peek_exec` gives the bytes `bs` (at most 15) at a machine's `rip` and the addresses after it, and ends in no Check at any address, the machine's window at `rip` starts with `bs`: the condition `CodeAt` of the theorems above | `x64m::window` and `peek_exec`, which is not unfolded |
 | `Proofs.codeAt_of_region`, `readable_of_laid` ([Layout.lean](Layout.lean)) | on a machine whose regions lie within its memory (`Laid`), `x64m::find_byte` and `peek_exec` end in no Check; and where the first region covering each address of an instruction is executable and holds its bytes, written, the window at `rip` starts with them. `laid_alone`: a machine holding its code alone is laid out | `x64m::find_byte`, `peek_exec`, `window` |
+| `Proofs.write_byte_in`, `read_byte_in` ([Bytes.lean](Bytes.lean)) | on a laid-out machine, where the first region covering an address grants what is asked: `x64m::write_byte` writes the byte at the address's place in that region and nothing else, and the machine stays laid out; `x64m::read_byte` gives a byte that was written, the machine unchanged | `x64m::write_byte`, `read_byte`, `find_byte` |
+| `Proofs.write_mem_in`, `read_mem_in` ([Mem.lean](Mem.lean)) | on a laid-out machine, where the first region covering each byte of a range is one region that grants what is asked: `x64m::write_mem` writes the value's bytes at their places in it, low byte first, and nothing else; `x64m::read_mem` gives the written bytes there joined, low byte first, the machine unchanged. For every size | `x64m::write_mem`, `read_mem`, `check_range` and what they call |
 | `Proofs.step_decoded` ([Step.lean](Step.lean)) | for any machine that takes a step and any window `f` that decodes: where `x64m::window` gives `f` at `rip`, a step executes what `f` decodes to | `x64m::step`, `decode`, `window`, `decode_window`, `exec_insn` |
 
 "Has the bytes at its `rip`" is `CodeAt`: `x64m::window` at `rip` starts
@@ -71,6 +73,12 @@ about a window to a fact about a step.
 Lean's `simp` does not get through the decoder (2,000,000 steps without
 ending, measured); the kernel takes a fraction of a second.
 
+What walks the machine's regions or memory is proved by ordinary
+induction instead (`Layout.lean`, `Bytes.lean`, `Mem.lean`): the loop is
+unfolded, its list generalized, and each turn rewritten from the
+hypotheses about that turn, with the machine general where the loop
+changes it.
+
 To add an instruction: have honkic write its encoder (`--root` in
 `gate.sh`), state what `exec_insn` of its decoded window gives in the
 model's own words, prove it by `kernel_rfl` over its finite operands,
@@ -82,5 +90,5 @@ join it with `step_decoded`, and add mutations of its encoder to
 `bash verify/proved/gate.sh` (needs `lean` 4.33 and a built `honk0`; about
 25 minutes, mutations four at a time): the proofs, 19,456 encodings
 compared, and mutations that must each fail at the proof: nine
-miscompiles in the encoder's source, eight wrong models, a mistranslating
+miscompiles in the encoder's source, eleven wrong models, a mistranslating
 `honkic`, and two weaker statements.
