@@ -72,7 +72,9 @@ shard, other CPUs sending it messages (as Barrelfish); the shard handed to
 whichever CPU handles an exit; one physical CPU for each VM's kernel work;
 or one CPU until milestone 6. How a grant or revocation reaches another
 VM's shard: a request that VM's kernel code applies in its own mm, or a
-temporary mapping. Are vCPUs pinned or scheduled?
+temporary mapping, which gives up DESIGN.md §1's rule that a bug while
+handling one VM never stores into another VM's shard directly. Are vCPUs
+pinned or scheduled?
 
 ## Q7. A failed check in the kernel
 
@@ -99,5 +101,6 @@ on the host of 2026-12, bounds the base guest's)?
 
 ## Q10. Limits
 
-Is the global shard sized at boot for maximum numbers of CPUs, VMs, devices
-and frame ranges, or may it grow while the system runs?
+Is the global shard sized at boot for maximum numbers of CPUs, VMs,
+devices and frame ranges, or may it grow while the system runs? Growing
+gives up DESIGN.md §1's "nothing global grows with the VMs".

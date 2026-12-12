@@ -45,11 +45,11 @@ IOMMU, exits.
 
 ### Shards
 
-Kernel state is split so that nothing global grows with the VMs:
+Kernel state is split so that nothing global grows with the VMs, unless
+Q10 lets the global shard grow:
 
-* The **global shard** is small (sized at boot, Q10): the CPU table, the
-  shard directory, and who owns each device and frame *range* (one VM, or
-  the kernel).
+* The **global shard** is small: the CPU table, the shard directory, and
+  who owns each device and frame *range* (one VM, or the kernel).
 * A **VM shard** holds all of one VM: its records (`Vm`, `Vcpu`, `Grant`,
   device state), its control blocks, nested page tables, IOMMU domain
   tables, posted-interrupt descriptors and intercept bitmaps, and the data

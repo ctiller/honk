@@ -66,24 +66,24 @@ naming neither is implementation work.
    writes to stderr and exits 70
    (`gs_fail`, `crates/honk0/src/runtime/impl_core.rs:112-140`). Q7.
 9. **Threads and queues** are pthreads and `malloc`ed queues
-   (`crates/honk0/src/runtime/threads.rs:225-261`, `:357-380`); atomics exist only as
-   sequentially consistent `atomic` globals, lowered to calls into the glue
-   (`honkc/be/lower/extn.honk:149-170`). Needed from milestone 6. Q6,
-   `docs/findings/handler-storage-between-threads.md`.
+   (`crates/honk0/src/runtime/threads.rs:225-261`, `:357-380`); atomics
+   exist only as sequentially consistent `atomic` globals, lowered to calls
+   into the glue (`honkc/be/lower/extn.honk:149-170`). Needed from
+   milestone 6. Q6, `docs/findings/handler-storage-between-threads.md`.
 
 ## Hardware access
 
-10. **M1. No privileged instructions.** The IR has no system, fence,
-    atomic or volatile operation (`honkc/demand/be_ir.honk:33-83`) and the
-    x86-64 encoder no `in`/`out`, `rdmsr`/`wrmsr`, control-register moves,
+10. **M1. No privileged instructions.** The IR has no system, fence, atomic
+    or volatile operation (`honkc/demand/be_ir.honk:33-83`) and the x86-64
+    encoder no `in`/`out`, `rdmsr`/`wrmsr`, control-register moves,
     `lgdt`/`lidt`, `cli`/`sti`/`hlt`, `invlpg`, `cpuid` or virtualization
     instruction (`honkc/be/x64/x64_enc.honk`). The C backend calls any
     `extern fn` (so assembly stubs work there), but native x64 accepts only
-    the runtime's own externs, `extern "lib"` ones bound from a dynamic
-    library, and one naming the program's own export
-    (`honkc/be/lower/call.honk:331-353`), none of which reaches a stub
-    linked into a freestanding image.
-    Serial output needs `out`. `docs/findings/privileged-instructions.md`.
+    the runtime externs `honkc/be/lower` knows (not `gs_ffi_*`, gap 12),
+    `extern "lib"` ones bound from a dynamic library, and one naming the
+    program's own export (`honkc/be/lower/call.honk:331-353`), none of which
+    reaches a stub linked into a freestanding image. Serial output needs
+    `out`. `docs/findings/privileged-instructions.md`.
 11. **M1. No interrupt entry.** The x86-64 ABI is SysV only
     (`honkc/be/x64/x64_abi.honk`), with no interrupt or naked convention.
     Native code appears not to use the red zone (`SYSV_RED_ZONE` is
