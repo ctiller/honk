@@ -40,7 +40,8 @@ On `main`:
   `mov_rm_loads`: the same for the store `mov [b + disp], r` and the load
   `mov r, [b + disp]` with any displacement the encoder takes: one step
   writes the register through `x64m::write_mem`, or reads it through
-  `x64m::read_mem`. `Proofs.step_decoded`: a step of any machine
+  `x64m::read_mem`; `mov_mr_writes`, `mov_rm_reads`: down to the bytes
+  of a laid-out machine's memory. `Proofs.step_decoded`: a step of any machine
   executes what the window at its `rip` decodes to.
   `Proofs.codeAt_of_region`: that window starts with the bytes an
   executable region of a laid-out machine holds there. `bash
@@ -92,13 +93,13 @@ Nothing is in flight on `origin`.
    `x64m::init_machine` makes is such a machine, with the program's bytes
    in its code region at `CODE_BASE` (its stack loop writes 4096 bytes, so
    state it over `map_region`, not by running). `Mem.lean` has what
-   `x64m::read_mem` and `write_mem` do on a laid-out machine
-   (`write_mem_in`, `read_mem_in`, by induction over their loops). Next
-   on memory: a value read back after it was written (the place of byte
-   `k` is the place of byte 0 plus `k`, by `bv_omega`; a byte read back
-   is the one written, by `Array.getElem_setIfInBounds`; the bytes of a
-   value joined give the value at widths 1, 2, 4 and 8), and `storeMem`
-   and `loadMem` of `MovMem.lean` rewritten with these.
+   `x64m::read_mem` and `write_mem` do on a laid-out machine, and
+   `StoreLoad.lean` the store and load down to memory (`mov_mr_writes`,
+   `mov_rm_reads`). Next on memory: a value read back after it was
+   written (the place of byte `k` is the place of byte 0 plus `k`, by
+   `bv_omega`; a byte read back is the one written, by
+   `Array.getElem_setIfInBounds`; the bytes of a value joined give the
+   value at widths 1, 2, 4 and 8).
 2. **Each `-O0` instruction family** the same way, against the VCode
    interpreter's step (`honkc/be/x64/vcode_interp.honk`).
    `verify/proved/MovMem.lean` is the pattern for an operand that is not
