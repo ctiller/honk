@@ -181,6 +181,8 @@ class Fn(Exprs):
         elif k == "if":
             c, t = self.ex(st[1])
             self.need(t, ("Bool",), st[1])
+            if self.choose(c, st[2], st[3]):
+                return
             self.emit(f"if {c} then")
             self.block(st[2])
             if st[3]:
@@ -264,6 +266,31 @@ class Fn(Exprs):
                 self.pop()
         else:
             raise HonkError(f"{self.where()}: honkic does not translate the statement {k}")
+
+    def choose(self, c, then, other):
+        """An `if` whose blocks each only set one local, to a value that ends in no Check, is that
+        local taking one value or the other: a term, not a branch of the computation. Whether it was."""
+        if len(then) != 1 or len(other) > 1:
+            return False
+        values = []
+        for st in then + other:
+            if st[0] != "assign" or st[1][0] != "var" or st[1][1] not in self.env or st[1][1] != then[0][1][1]:
+                return False
+            saved, self.out = self.out, []
+            target, op, rhs = st[1], st[2], st[3]
+            tt = self.env[target[1]][1]
+            if op:
+                v, t = self.ex(("bin", op, target, rhs))
+                v = widen(v, t, tt, self.where()) if is_int(t) else v
+            else:
+                v = self.coerce(rhs, tt)
+            lines, self.out = self.out, saved
+            if lines:
+                return False
+            values.append(v)
+        name = self.env[then[0][1][1]][0]
+        self.emit(f"{name} := if {c} then {values[0]} else {values[1] if other else name}")
+        return True
 
     def let(self, st):
         _, names, ty, init, _, _ = st
