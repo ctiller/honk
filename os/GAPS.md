@@ -1,0 +1,104 @@
+# What a kernel needs that Honk and honkc lack
+
+Read from main at the time of writing, for the design in
+[DESIGN.md](DESIGN.md); nothing was built to check it. **M1** marks what
+milestone 1 (boot, serial output, an exception handled in Honk) cannot do
+without. Each gap names the finding that holds its open choice; one without
+a finding is implementation work.
+
+## Output and linking
+
+1. **M1. Every CPU build links against a hosted C runtime.** The C path runs
+   `cc … -pthread … -lm -ldl` (`honkc/driver/stage_tool.honk:440`, `:459-476`); the
+   hidden `--backend x64` path links its ELF object with the C runtime's
+   object and a C glue unit through `cc`, and libc's start files supply
+   `_start` (`honkc/driver/stage_x64.honk:1-5`, `:354-363`). The one static,
+   libc-free link is a64's `ld.lld -static -e gs_main` against stubs, for
+   its simulator only (`honkc/driver/stage_a64.honk`). No freestanding mode
+   or flag exists. A kernel needs its object, the boot shim and a kernel
+   runtime linked by `ld` with a linker script it controls.
+   `os-freestanding-target`.
+2. **M1. `lower(p)` lowers only `main` to `HostC`.** Every other program and
+   target reports "honkc does not lower … yet"
+   (`honkc/driver/lower_sites.honk:250-260`), with the CPU export contract
+   open in `docs/findings/lower-cpu-export-contract.md`. Until it lands a
+   kernel is built by the `build` command, not by `lower(kernel)` from a
+   Honk build program.
+3. **Sections, symbols, alignment.** Native objects have fixed `.text`,
+   `.data` and `.tbss` sections aligned to 16
+   (`honkc/be/x64/emit_obj.honk:40-70`) and internal names
+   `s{spec}_{qname}` (`honkc/be/lower/lower.honk:243`); exports with C
+   names exist only in the C backend. A loader header (Multiboot, PVH note)
+   and page-aligned tables therefore go in the assembly shim or in frames
+   the kernel maps (`os-boot-protocol`, `os-mmio-and-physical-memory`).
+
+## Runtime services
+
+4. **M1. The runtime is hosted C.** Lowered code calls `gs_*` symbols for
+   memory (`gs_ir_memcpy`, `gs_ir_memset`, `gs_ir_memeq`), data stacks
+   (`gs_ir_dstack`), check failures (`gs_idxfail`, `gs_ovf`, `gs_divfail`,
+   `gs_checkfail`, `gs_abort`), stack checks, catch frames and `defer`,
+   formatting, threads, queues and atomics (string literals in
+   `honkc/be/lower/` and `honkc/be/lower/host.honk`). Their implementation,
+   honk0's C runtime embedded by `honkc/cg/runtime.honk`, uses stdio,
+   `setjmp`, `mmap`, signals, `execinfo`, pthreads and `dlfcn`
+   (`crates/honk0/src/runtime/impl_core.rs`, `threads.rs`, `os_core.rs`).
+   A kernel needs these symbols over its own console, memory and halt.
+   `os-freestanding-target`.
+5. **M1. Data stacks assume an OS.** They are `mmap(MAP_NORESERVE)`
+   reservations with `mprotect` guard gaps
+   (`honkc/driver/stage_x64.honk:116-130`), overflow caught by the
+   `SIGSEGV` handler. The kernel must reserve them in its own page tables.
+   `os-freestanding-target`.
+6. **M1. Stack overflow relies on a signal.** `honkc/be/x64/stkguard.honk`
+   omits stack checks in a module with no catch region, thread or
+   `stack(n)` and lets the guard fault report through `gs_fault_handler`
+   (`crates/honk0/src/runtime/impl_core.rs:583-633`). In a kernel that
+   fault is a page fault to take on a separate stack (an IST entry).
+7. **M1. Thread-local storage.** `return … from` channels are `.tbss` data
+   reached through `fs:` (`honkc/be/lower/nlr.honk:30-40`), so the kernel
+   must lay out TLS and set each CPU's FS base before running Honk code.
+8. **Abort path.** A failed check longjmps to the nearest catch frame or
+   writes to stderr and exits 70
+   (`gs_fail`, `crates/honk0/src/runtime/impl_core.rs:112-140`). `os-abort-policy`.
+9. **Threads and queues** are pthreads and `malloc`ed queues
+   (`crates/honk0/src/runtime/threads.rs:225-261`); atomics exist only as
+   sequentially consistent `atomic` globals, lowered to calls into the glue
+   (`honkc/be/lower/extn.honk:149-170`). Needed from milestone 6.
+   `os-smp-model`.
+
+## Hardware access
+
+10. **M1. No privileged instructions.** The IR has no system, fence,
+    atomic or volatile operation (`honkc/demand/be_ir.honk:33-83`) and the
+    x86-64 encoder no `in`/`out`, `rdmsr`/`wrmsr`, control-register moves,
+    `lgdt`/`lidt`, `cli`/`sti`/`hlt`, `invlpg`, `cpuid` or virtualization
+    instruction (`honkc/be/x64/x64_enc.honk`). The C backend calls any
+    `extern fn` (so assembly stubs work there), but native x64 rejects an
+    extern outside the runtime's own lists (`honkc/be/lower/call.honk:331-353`).
+    Serial output needs `out`. `os-privileged-instructions`.
+11. **M1. No interrupt entry.** The x86-64 ABI is SysV only
+    (`honkc/be/x64/x64_abi.honk`), with no interrupt or naked convention.
+    Native code appears not to use the red zone (`SYSV_RED_ZONE` is
+    unreferenced) but the C path compiled by `cc` does without
+    `-mno-red-zone`; floats use XMM registers and the `vector` pass, always
+    on for x86-64, emits SSE for integer loops (`honkc/be/README.md:166-170`),
+    so trampolines save that state or kernel code avoids it.
+    `os-interrupt-entry`.
+12. **No memory at a given address.** References have no casts
+    (`docs/design/language/03.8-references.md`), foreign pointers are opaque
+    `u64`s (`stdlib/ffi.honk`), and there is no volatile access or fence.
+    Page tables, MMIO, the memory map and guest memory need one
+    (milestone 2). `os-mmio-and-physical-memory`.
+
+## Present and usable
+
+* Packed layouts (`docs/design/language/13-c-representation.md` §13.2)
+  match hardware records such as descriptors, page-table entries and the
+  SVM control block, given 4 KiB-aligned placement (gap 12).
+* `to_bytes`/`from_bytes` and pool-relative references, the basis of the
+  handover image, are implemented in honkc (`honkc/be/lower/fb.honk`,
+  `honkc/cg/cg_builtins_threads_bytes2.honk`).
+* The ELF writer (`honkc/be/obj/elf.honk`) and a64's static link show the
+  shape of a freestanding link.
+* QEMU is not installed on this machine; `qemu-system-x86` is packaged.
