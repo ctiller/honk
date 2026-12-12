@@ -14,8 +14,8 @@ naming neither is implementation work.
    hidden `--backend x64` path links its ELF object with the C runtime's
    object and a C glue unit through `cc`, and libc's start files supply
    `_start` (`honkc/driver/stage_x64.honk:1-5`, `:354-363`). The one static,
-   libc-free link is a64's `ld.lld -static -e gs_main` against stubs, for
-   its simulator only (`honkc/driver/stage_a64.honk`). No freestanding mode
+   libc-free link is a64's `ld.lld -static` against stubs, for its
+   simulator and tests (`honkc/driver/stage_a64.honk`). No freestanding mode
    or flag exists. A kernel needs its object, the boot shim and a kernel
    runtime linked by `ld` with a linker script it controls.
    `docs/findings/freestanding-target.md`.
@@ -26,7 +26,7 @@ naming neither is implementation work.
    kernel is built by the `build` command, not by `lower(kernel)` from a
    Honk build program.
 3. **Sections, symbols, alignment.** Native objects have fixed `.text`,
-   `.data` and `.tbss` sections aligned to 16
+   `.data` and `.tbss` sections aligned to at least 16
    (`honkc/be/x64/emit_obj.honk:40-70`) and internal names
    `s{spec}_{qname}` (`honkc/be/lower/lower.honk:243`); exports with C
    names exist only in the C backend. A loader header (Multiboot, PVH note)
@@ -91,12 +91,14 @@ naming neither is implementation work.
     on for x86-64, emits SSE for integer loops (`honkc/be/README.md:166-170`),
     so trampolines save that state or kernel code avoids it.
     `docs/findings/hardware-entry-points.md`.
-12. **No memory at a given address.** References have no casts
-    (`docs/design/language/03.8-references.md`), foreign pointers are opaque
-    `u64`s (`stdlib/ffi.honk`), there is no volatile access, and ordering
-    exists only through `atomic` globals (language §11.1).
-    Page tables, MMIO, the memory map and guest memory need one
-    (milestone 2). `docs/findings/address-to-reference.md`.
+12. **No reference to memory at a given address.** `stdlib/ffi.honk` only
+    copies bytes out from a `u64` address an extern returned (on the C
+    path; native x64 rejects such externs, gap 10). References have no
+    casts (`docs/design/language/03.8-references.md`), so nothing writes
+    there or views it in place; there is no volatile access, and ordering
+    exists only through `atomic` globals (language §11.1). Page tables,
+    MMIO, the memory map and guest memory need all of these (milestone 2).
+    `docs/findings/address-to-reference.md`.
 
 ## State across kernel images
 

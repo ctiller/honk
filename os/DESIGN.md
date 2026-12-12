@@ -17,7 +17,7 @@ Honk. From Craig:
 * The objective: the kernel and the guest are developed within the system.
 
 Everything else is proposed. Each choice with real alternatives is a
-question in [QUESTIONS.md](QUESTIONS.md) (Q1 to Q9), named where it
+question in [QUESTIONS.md](QUESTIONS.md) (Q1 to Q10), named where it
 arises. What Honk and honkc lack is in [GAPS.md](GAPS.md); gaps in the
 language itself are findings, named here by their file in `docs/findings/`.
 
@@ -47,9 +47,9 @@ IOMMU, exits.
 
 Kernel state is split so that nothing global grows with the VMs:
 
-* The **global shard** is small, sized at boot for a maximum number of
-  CPUs, VMs, devices and frame ranges: the CPU table, the shard directory,
-  and who owns each device and frame *range* (one VM, or the kernel).
+* The **global shard** is small (sized at boot, Q10): the CPU table, the
+  shard directory, and who owns each device and frame *range* (one VM, or
+  the kernel).
 * A **VM shard** holds all of one VM: its records (`Vm`, `Vcpu`, `Grant`,
   device state), its control blocks, nested page tables, IOMMU domain
   tables, posted-interrupt descriptors and intercept bitmaps, and the data
@@ -102,16 +102,15 @@ In Aegis's terms:
   (a virtual interrupt) and after a deadline takes it, flushing TLBs and
   IOTLBs.
 
-Whether a VM may read which physical resources it holds (exposure) and the
-revocation deadline are Q3; what a VM may be granted (cores or time slices,
-contiguity, vectors) is Q3 and Q6. A grant or revocation started while
-handling one VM changes another VM's shard, which §1 does not map there;
-how that change reaches it is Q6.
+What a VM may be granted (cores or time slices, contiguity, vectors),
+whether it may read what it holds, and the revocation deadline are Q3. A
+grant or revocation started while handling one VM changes another VM's
+shard, which §1 does not map there; how that change reaches it is Q6.
 
 ## 3. Handover
 
 To aim at the ideal, the pause does no work proportional to VMs or memory,
-and work before it does none proportional to VMs:
+and here neither does the work before it (Q4):
 
 * **State is always in handover form.** Nothing is serialized in the
   pause: every shard already lies in place in a format the next kernel
@@ -182,10 +181,11 @@ serial console); from milestone 2 kernel logic also gets `honki` tests.
 8. **Self-hosting**: the base guest builds the kernel and itself, tests the
    kernel, and hands the system over to it while staying up.
 
-Milestone 1 needs the gaps marked M1 in [GAPS.md](GAPS.md), Q1 and Q2, and
-answers to `privileged-instructions`, `freestanding-target` and
-`hardware-entry-points`; milestone 4 needs Q4, Q5 and
-`storage-outliving-program`; milestone 5 needs Q8, and 8 needs Q9.
+Answers each milestone needs: 1, Q1, Q2, Q7, `privileged-instructions`,
+`freestanding-target` and `hardware-entry-points` (the M1 gaps in
+[GAPS.md](GAPS.md)); 2, Q10 and `address-to-reference`; 4, Q4, Q5 and
+`storage-outliving-program`; 5, Q3 and Q8; 6, Q6 and
+`handler-storage-between-threads`; 8, Q9.
 
 ## 6. Prior art
 

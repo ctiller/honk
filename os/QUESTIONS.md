@@ -34,14 +34,18 @@ handles exits and emulates devices: the kernel (as KVM); a per-VM
 monitor at lower privilege (as NOVA, seL4), costing a privilege switch per
 exit; a per-VM monitor in the kernel holding only its VM's capabilities and
 running in its VM's mm; or passthrough only, with the kernel handling only
-architectural exits. Also: may a guest read which physical resources it
-holds, and what deadline does a holder get to return a revoked resource?
+architectural exits. Also: what may a VM be granted (dedicated cores or
+time slices, physically contiguous memory, interrupt vectors); may it read
+which physical resources it holds; and what deadline does a holder get to
+return a revoked resource?
 
 ## Q4. Handover
 
 1. Is the O(1), under-1 ms ideal a bound every choice must meet, or a
    target? May a VM take one slower exit after a handover (lazy adoption
-   or migration, Q5)?
+   or migration, Q5)? May the preparation before the pause grow with the
+   number of VMs (mapping the new image into each mm), or must it not,
+   with every mm sharing the kernel region's page tables?
 2. Does guest-visible time run through the pause (timers fire up to 1 ms
    late) or is the guest's clock held back?
 3. Where does the next image come from (the base guest, a disk, the
@@ -92,3 +96,8 @@ to it, so QEMU with KVM runs inside; QEMU's TCG inside it; or a handover
 with automatic return to the old image. Is the objective met on real
 hardware, or under QEMU with KVM on a development host (whose memory, 30 GB
 on the host of 2026-12, bounds the base guest's)?
+
+## Q10. Limits
+
+Is the global shard sized at boot for maximum numbers of CPUs, VMs, devices
+and frame ranges, or may it grow while the system runs?
