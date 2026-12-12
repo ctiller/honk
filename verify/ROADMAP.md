@@ -38,7 +38,7 @@ No pass is proved. One theorem is proved about a pass's function. On
   register and changes nothing else. `Proofs.step_decoded`: a step of any
   machine executes what the window at its `rip` decodes to. `bash
   verify/proved/gate.sh` (10 minutes) checks them, compares the Lean
-  encoder's bytes with the Honk's for all 1024 moves, and requires nine
+  encoders' bytes with the Honk's on 19,456 operand choices, and requires nine
   mutations to fail at the proof (four miscompiles in `x64_enc.honk`,
   three wrong models, a mistranslating honkic, a weaker statement).
 * How it is proved: Lean's kernel runs the encoder, decoder and executor
@@ -49,8 +49,10 @@ No pass is proved. One theorem is proved about a pass's function. On
 * `honkic/` (Python) writes Honk as Lean 4: all of `machine/x64` (5,366
   lines reproducing the 90 recorded hardware runs, `bash honkic/gate.sh`),
   or what named functions reach (`--root`), skipping declarations it
-  cannot read unless needed. It reads no capabilities, generics, enum
-  payloads, recursion or overloads: not `honki`'s or the passes' code yet.
+  cannot read unless needed. It reads enums with payloads (`x64::Mem`;
+  the memory forms `mov_rm` and `mov_mr` are compared byte for byte with
+  the Honk) but no capabilities, generics, recursion or overloads: not
+  `honki`'s or the passes' code yet.
 * `verify/proofs/`: bit-vector lemmas on scalar helpers and runs of real
   passes on fixed programs, by honkc's prover, which cannot reason about
   state passed by reference. No whole-pass theorem.
@@ -80,11 +82,16 @@ In flight, on `origin`:
    window there; then `CodeAt` follows for every instruction of a loaded
    function.
 3. **Each `-O0` instruction family** the same way, against the VCode
-   interpreter's step (`honkc/be/x64/vcode_interp.honk`): honkic needs
-   enum payloads (`Mem`) for the memory forms; displacements and
-   immediates stay unknown bytes, joined by bit-vector lemmas; memory
-   reads and writes are stated through `x64m::read_mem` and `write_mem`,
-   with lemmas about those proved once over a layout.
+   interpreter's step (`honkc/be/x64/vcode_interp.honk`). Next: the
+   memory forms `mov_rm` and `mov_mr` with `Mem.Base`. The encoder
+   branches on the displacement (`disp_mode`), so its conditions are
+   rewritten from hypotheses (`simp only` over the few functions that
+   test them) before the kernel runs the rest; the displacement's bytes
+   stay unknown in the window and a bit-vector lemma joins what the
+   decoder reassembles with the displacement; what a load or store does
+   is stated through `x64m::read_rm` and `write_rm`, the model's own
+   words, with lemmas about `read_mem` and `write_mem` over a layout
+   proved once.
 4. **A function's code**: labels, fixups, frames, calls, traps, so that
    `validate_plain_emit` accepting implies the bytes simulate the
    allocated VCode.

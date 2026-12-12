@@ -158,13 +158,23 @@ class Parser:
             elif self.opt("enum"):
                 name = self.ident()
                 self.eat("{")
-                vs = []
+                vs, payloads = [], {}
                 while not self.opt("}"):
-                    vs.append(self.ident())
-                    if self.at("{") or self.at("("):
-                        self.fail("an enum variant with a payload")
+                    v = self.ident()
+                    vs.append(v)
+                    if self.at("("):
+                        self.fail("an enum variant with a positional payload")
+                    if self.opt("{"):
+                        # a variant's payload: named fields
+                        fs = []
+                        while not self.opt("}"):
+                            f = self.ident()
+                            self.eat(":")
+                            fs.append((f, self.type()))
+                            self.opt(",")
+                        payloads[v] = fs
                     self.opt(",")
-                decls.append(("enum", name, vs, line))
+                decls.append(("enum", name, vs, payloads, line))
             elif self.at("struct") or self.at("root"):
                 self.opt("root")
                 self.eat("struct")
@@ -388,6 +398,9 @@ class Parser:
                 f = self.ident()
                 if self.at("("):
                     e = ("method", e, f, self.args())
+                elif self.at("{") and not self.no_struct and f[0].isupper() and e[0] == "var" and e[1][0].isupper():
+                    # `Enum.Variant { field: value, ... }`
+                    e = ("variant", e[1], f, self.fields())
                 else:
                     e = ("field", e, f)
             elif self.opt("["):
@@ -406,6 +419,25 @@ class Parser:
                         e = ("index", e, i)
             else:
                 return e
+
+    def fields(self):
+        """`{ field: value, ... }`."""
+        self.eat("{")
+        fs = []
+        while not self.opt("}"):
+            f = self.ident()
+            self.eat(":")
+            fs.append((f, self.expr()))
+            self.opt(",")
+        return fs
+
+    def pattern(self):
+        """A match arm's pattern: a variant's name, then a name for its payload where it has one."""
+        v = self.ident()
+        k, text, _ = self.peek()
+        if k == "id" and text not in KEYWORDS:
+            return (v, self.ident())
+        return (v, None)
 
     def args(self):
         self.eat("(")
@@ -458,9 +490,9 @@ class Parser:
             arms = []
             fn_tail, self.fn_tail = self.fn_tail, False
             while not self.opt("}"):
-                pats = [self.ident()]
+                pats = [self.pattern()]
                 while self.opt("|") or self.opt(","):
-                    pats.append(self.ident())
+                    pats.append(self.pattern())
                 self.eat("=>")
                 arms.append((pats, self.block_any() if self.at("{") else ([], self.expr())))
                 self.opt(",")
@@ -473,14 +505,7 @@ class Parser:
             if self.at("(") :
                 return ("call", name, self.args())
             if self.at("{") and not self.no_struct and name[0].isupper():
-                self.i += 1
-                fs = []
-                while not self.opt("}"):
-                    f = self.ident()
-                    self.eat(":")
-                    fs.append((f, self.expr()))
-                    self.opt(",")
-                return ("struct", name, fs)
+                return ("struct", name, self.fields())
             return ("var", name)
         self.fail("this expression")
 

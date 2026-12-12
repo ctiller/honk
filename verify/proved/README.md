@@ -25,8 +25,10 @@ theorems rest on Lean's axioms `propext`, `Quot.sound` and
 * Lean's kernel.
 * `honkic` and `honkic/Honk.lean`: that the Lean definitions mean what the
   Honk means. Checked, not proved: the Lean of `machine/x64` reproduces the
-  recorded hardware runs (`honkic/gate.sh`), and the Lean of `x64::mov_rr`
-  writes the bytes the Honk writes for all 1024 moves (`gate.sh` here,
+  recorded hardware runs (`honkic/gate.sh`), and the Lean of `x64::mov_rr`,
+  `mov_rm` and `mov_mr` writes the bytes the Honk writes: all 1024
+  register moves, and the memory forms for every width, register and base
+  register with nine displacements (`gate.sh` here,
   [enc_dump.honk](enc_dump.honk) against [EncDump.lean](EncDump.lean)).
 * `machine/x64`: that the model is the processor (its own evidence gate).
 * The statement: `movSpec`, `onlyCode` and `moved` in `MovRR.lean` are the
@@ -60,6 +62,6 @@ join it with `step_decoded`, and add mutations of its encoder to
 ## Running
 
 `bash verify/proved/gate.sh` (needs `lean` 4.33 and a built `honk0`; about
-10 minutes): the proofs, the 1024 encodings compared, and mutations that
+10 minutes): the proofs, 19,456 encodings compared, and mutations that
 must each fail at the proof: four miscompiles in the encoder's source,
 three wrong models, a mistranslating `honkic`, and a weaker statement.
