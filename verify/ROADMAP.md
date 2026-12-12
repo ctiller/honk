@@ -28,9 +28,9 @@ equal; honkc's checker goes once `honki`'s defines all honkc compiles
 
 ## Where it stands (2026-12-12)
 
-No pass is proved. Three functions of one pass have theorems: the x64
-encoder's register move, store and load, each run by the machine model.
-On `main`:
+No pass is proved. Four functions of one pass have theorems: the x64
+encoder's register move, store, load, and `add`, `sub` and `cmp` between
+registers, each run by the machine model. On `main`:
 
 * `verify/proved/` ([README](proved/README.md)): Lean theorems over
   honkic's Lean of the real functions. `Proofs.mov_rr_moves`: for every
@@ -42,8 +42,9 @@ On `main`:
   writes the register through `x64m::write_mem`, or reads it through
   `x64m::read_mem`; `mov_mr_writes`, `mov_rm_reads`: down to the bytes
   of a laid-out machine's memory. `Proofs.alu_rr_steps`: `add`, `sub` and
-  `cmp` of two registers, with all six flags as the model computes them. `Proofs.step_decoded`: a step of any machine
-  executes what the window at its `rip` decodes to.
+  `cmp` of two registers, with all six flags as the model computes them.
+  `Proofs.step_decoded`: a step of any machine executes what the window
+  at its `rip` decodes to.
   `Proofs.codeAt_of_region`: that window starts with the bytes an
   executable region of a laid-out machine holds there. `bash
   verify/proved/gate.sh` (35 minutes) checks them, compares the Lean
