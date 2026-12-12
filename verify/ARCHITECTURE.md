@@ -21,28 +21,36 @@ diagnostics, then has the reference runtime (`honkc/reference/`) write the
 executable: the runtime's own bytes, then the answers the file system gave
 `honki`'s loader for `p` (the bundle). The runtime is the `honki` library,
 compiled, and a driver holding no semantics. Started, it gives `honki`'s
-loader the bundle; the verdict, outcome, output trace and exit status are
-what `honki::load` and `honki::run` return. `honkc`'s lowering, passes and
-backends take no part, so a change to `honki` changes these executables
-with no change to `honkc`.
+loader the bundle. The verdict is what `honki::load` returns; the outcome
+and exit status are what `honki::run_under` returns for the run under the
+runtime's `Host` handler (`honkc/reference/host.honk`); and the output is
+each write as `honki` asks that handler for it, not a trace printed at the
+end. `honkc`'s lowering, passes and backends take no part, so a change to
+`honki` changes these executables with no change to `honkc`.
 
 What such an executable is:
 
-* A run on the empty tape (targets §5.5), with the host stack budget and
-  fuel 2^62. Output is written when the run ends; standard input and the
-  environment are empty; clocks and the seed are the tape's defaults.
-* `Fs` and `Process`, which `honki` does not define yet, stop the run
-  (`not defined by honki yet`, status 2). Threads and a program's own
-  `extern fn` are outside `honki` (targets §5.1).
-* A program `honki` rejects or does not define is refused when built.
+* `honki`'s run of the program with the platform as its host: what the run
+  asks of `honki`'s `Host` capability (targets §5.1), `honkc/reference/host.honk`
+  answers from the platform, member for member. Standard input and output,
+  files, the environment, processes and the clocks are the platform's;
+  output is written as the run goes. The tape is empty and fuel is 2^62.
+  A program asks the host through the capabilities alone: `honki`'s `os`
+  text asks by names holding `$`, which no program's text can spell.
+* Threads and a program's own `extern fn` are outside `honki` (targets
+  §5.1). A program `honki` rejects or does not define is refused when built.
 * Interpreted: about 10^6 loop iterations a second.
+
+`verify/reference_suite.py` runs the acceptance suite's ok cases this way
+and compares with `honki test`: a case `honki` passes must pass.
 
 What it rests on, none of it proved:
 
-* The compile of the `honki` library and the driver by `honkc`'s C backend
-  and the host C compiler. That is one program, tested by the gate's
-  witnesses (§4) and by `honki test`; it is not verified.
-* The driver and bundle code (`honkc/reference/`).
+* The compile of the `honki` library and the runtime's driver by `honkc`'s
+  C backend and the host C compiler. That is one program, tested by the
+  gate's witnesses (§4), `verify/reference_suite.py` and `honki test`; it
+  is not verified.
+* The driver, bundle and host code (`honkc/reference/`), and the platform.
 * `honki` itself, which is the specification.
 
 ## 3. The lowering backends: evidence, none of it a proof of correctness
@@ -67,7 +75,7 @@ What the proof modules can see of `honki`, measured from their imports by
 <!-- honki-binding:begin -->
 ```text
 proof modules: 10
-honki files in their import closure: 3 of 241
+honki files in their import closure: 3 of 243
   honki/demand/token.honk
   honki/run/float.honk
   honki/run/value.honk
@@ -87,7 +95,7 @@ honki names they mention: 15
   hval::shl
   hval::shr
   hval::width
-interpreter files (namespace hrun) in their import closure: 0 of 27
+interpreter files (namespace hrun) in their import closure: 0 of 29
 interpreter names they mention: 0
 ```
 <!-- honki-binding:end -->
@@ -103,7 +111,12 @@ interpreter names they mention: 0
 3. **Reference executable.** The runtime is built from the tree. Witness
    cases built with `--backend honki` and run from another directory must
    print their oracle, among them the cancelled-`return` cases the lowering
-   backends got wrong; a program using `Fs` must stop with status 2.
+   backends got wrong. The cases of `verify/reference` (standard input,
+   files, the environment, a process, the clocks, arguments, the status)
+   must print their expected text as reference executables and from the C
+   backend, and output must reach the host before the run ends. A program
+   spelling a `$` name, or declaring a host extern's C name itself, must
+   write no file, and must write one once that confinement is mutated away.
 4. **Pass-mutation rule**, for the helper lemmas and validators: a mutation
    of the function a lemma or self-test names must fail it.
 5. No `outcome_refines` hypothesis, no `runtime_check()` in a proof module,
@@ -113,10 +126,9 @@ interpreter names they mention: 0
 
 ## 5. Toward a verified compiler
 
-* `honki` answering `Stdio`, `Fs`, `Env` and `Process` from the tape
-  (targets §5.5), with a tape and an output sink its caller supplies, would
-  let a reference executable read input and write output as it runs. That
-  changes `honki/` and needs review.
+* `honki` alone answering `Stdio`, `Fs`, `Env` and `Process` from the tape
+  (targets §5.5), so that a reference executable's run can be recorded as
+  a tape and replayed by `honki run`.
 * Specializing the runtime to its program (targets §5.3's aim), each step
   justified against `honki`'s code.
 * `honkic`, so that a proof is about `honki`'s code and not a model of it.
