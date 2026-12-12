@@ -80,11 +80,11 @@ Kernel state is split so that nothing global grows with the VMs:
   row says which hardware a function can touch. Whether instructions and
   device registers are capability members or builtins is open in
   `privileged-instructions` and `address-to-reference`.
-* **State in handler storage.** Honk has no mutable globals (language
-  §11.1), so a shard is the storage of the handlers the kernel installs for
-  it. How that storage survives the kernel image that made it is
-  `storage-outliving-program`, and how it moves between processors
-  `handler-storage-between-threads`.
+* **State in handler storage.** Honk's only mutable globals, `atomic` ones
+  (language §11.1), are kernel scratch, so a shard is the storage of the
+  handlers the kernel installs for it. How that storage survives the
+  kernel image that made it is `storage-outliving-program`, and how it
+  moves between processors `handler-storage-between-threads`.
 * **Failed checks**: what an unhandled `Abort` or stack overflow does in
   the kernel is Q7.
 * **Two kinds of protection.** Capabilities protect *code* at compile

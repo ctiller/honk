@@ -109,12 +109,13 @@ naming neither is implementation work.
 ## State across kernel images
 
 13. **No storage outlives its program.** Handler storage lasts for its
-    `with` region (`docs/design/03.7-capability-instances.md`). Flat values
-    can be used in place through exports (gap 12), but types with internal
-    references cannot cross that boundary
-    (`docs/design/language/07.10-extern-fn.md`), so a shard built on
-    pool-relative references comes back through `from_bytes`, which
-    validates the whole image
+    `with` region (`docs/design/03.7-capability-instances.md`). A shard
+    built on pool-relative references has no route into a new image:
+    `from_bytes` rejects such types at compile time
+    (`docs/design/language/12-builtins-and-stdlib.md`) and foreign calls
+    cannot take types naming a pool. Flat values can be used in place
+    through exports (gap 12); self-relative data comes back through
+    `from_bytes` only as a validated copy
     (`docs/design/language/03.9-relative-references.md`). The handover
     (DESIGN.md §3), aiming at O(1), needs the next image to use a VM's
     shard in place. Milestone 4. `docs/findings/storage-outliving-program.md`.
@@ -137,8 +138,9 @@ naming neither is implementation work.
 * Packed layouts (`docs/design/language/13-c-representation.md` §13.2)
   match hardware records such as descriptors, page-table entries and the
   SVM control block, given 4 KiB-aligned placement (gap 12).
-* `to_bytes`/`from_bytes` and pool-relative references, which keep a
-  shard meaningful wherever it lies, are implemented in honkc (`honkc/be/lower/fb.honk`,
-  `honkc/cg/cg_builtins_threads_bytes2.honk`).
+* `to_bytes`/`from_bytes` over self-relative references and pool-relative
+  references are implemented in honkc (`honkc/be/lower/fb.honk`,
+  `honkc/cg/cg_builtins_threads_bytes2.honk`), though neither brings a
+  shard into a new image in place (gap 13).
 * The ELF writer (`honkc/be/obj/elf.honk`) and a64's static link show the
   shape of a freestanding link.
