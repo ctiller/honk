@@ -27,7 +27,7 @@ prove() {
   local tree="$1" dir="$2" m
   mkdir -p "$dir"
   (cd "$tree" && python3 -B honkic/honkic.py "$dir/X64m.lean" $(for m in $MODEL; do echo "machine/x64/$m.honk"; done) &&
-    python3 -B honkic/honkic.py "$dir/X64enc.lean" --root mov_rr --namespace x64 $ENCODER) > "$dir/out.txt" 2>&1 || return 1
+    python3 -B honkic/honkic.py "$dir/X64enc.lean" --root mov_rr --root mov_rm --root mov_mr --namespace x64 $ENCODER) > "$dir/out.txt" 2>&1 || return 1
   cp "$tree/honkic/Honk.lean" "$tree"/verify/proved/*.lean "$dir/"
   for m in Honk X64m X64enc Kernel Step; do
     (cd "$dir" && LEAN_PATH="$dir" timeout 900 "$LEAN" -o "$m.olean" "$m.lean") >> "$dir/out.txt" 2>&1 || return 1
@@ -53,19 +53,20 @@ if ! prove "$ROOT" "$TMP/real"; then
 fi
 echo "verify/proved gate: Lean's kernel accepts $THEOREMS over the real x64::mov_rr and x64m::step"
 
-# honkic's Lean of the encoder writes what the Honk writes, on the theorem's whole domain.
+# honkic's Lean of the encoders writes what the Honk writes: on mov_rr's whole domain, and on mov_rm's and
+# mov_mr's for every width, register and base register with nine displacements.
 "$HONK" run --stdlib "$ROOT/stdlib" "$ROOT/verify/proved/enc_dump.honk" > "$TMP/honk.txt" 2> "$TMP/honk.err" || {
   head -5 "$TMP/honk.err" >&2
   echo "verify/proved gate: FAIL $HONK does not run enc_dump.honk" >&2
   exit 1
 }
 (cd "$TMP/real" && LEAN_PATH="$TMP/real" "$LEAN" EncDump.lean) > "$TMP/lean.txt" 2>&1
-if [ "$(wc -l < "$TMP/honk.txt")" != 1024 ] || ! cmp -s "$TMP/honk.txt" "$TMP/lean.txt"; then
+if [ "$(wc -l < "$TMP/honk.txt")" != 19456 ] || ! cmp -s "$TMP/honk.txt" "$TMP/lean.txt"; then
   diff "$TMP/honk.txt" "$TMP/lean.txt" | head -6 >&2 || true
-  echo "verify/proved gate: FAIL honkic's Lean of x64::mov_rr and the Honk write different bytes" >&2
+  echo "verify/proved gate: FAIL honkic's Lean of the encoders and the Honk write different bytes" >&2
   exit 1
 fi
-echo "verify/proved gate: honkic's Lean of x64::mov_rr writes the Honk's bytes for all 1024 moves"
+echo "verify/proved gate: honkic's Lean of x64::mov_rr, mov_rm and mov_mr writes the Honk's bytes on all 19456 operand choices"
 
 # mutant <label> <file> <old> <new>: the tree with <old> replaced by <new> in <file> must fail prove.
 count=0
@@ -134,4 +135,4 @@ mutant "statement: a 32-bit move keeps the high half" verify/proved/MovRR.lean \
   '    | .I32 => src.bv &&& 0xffffffff#64' \
   '    | .I32 => (old.bv &&& 0xffffffff00000000#64) ||| (src.bv &&& 0xffffffff#64)'
 
-echo "verify/proved gate: passed ($THEOREMS; 1024 encodings compared; $count mutations)"
+echo "verify/proved gate: passed ($THEOREMS; 19456 encodings compared; $count mutations)"

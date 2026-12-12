@@ -22,6 +22,7 @@ from parse import HonkError, parse
 class Globals:
     def __init__(self):
         self.enums, self.fields, self.consts, self.fns = {}, {}, {}, {}
+        self.payloads = {}   # enum -> variant -> [(field, type)]
         self.const_val, self.path_of, self.calls = {}, {}, {}
         self.decls, self.skipped, self.state = {}, {}, {}   # by name: what is written, unreadable, under way
         self.types_out, self.texts, self.fn_order = [], {}, []
@@ -257,8 +258,10 @@ class Fn(Exprs):
                 raise HonkError(f"{self.where()}: honkic matches on enums only, not {t}")
             self.emit(f"match {c} with")
             for pats, body in st[2]:
-                self.emit(self.arm_head(pats))
+                self.push()
+                self.emit(self.arm_head(t[1], pats))
                 self.block(body)
+                self.pop()
         else:
             raise HonkError(f"{self.where()}: honkic does not translate the statement {k}")
 
@@ -321,8 +324,12 @@ def declare(g, d, where):
     """Writes the declaration d, after whatever it names (Globals.need)."""
     out = []
     if d[0] == "enum":
+        g.payloads[d[1]] = {v: [(f, g.resolve(t, where)) for f, t in fs] for v, fs in d[3].items()}
         g.enums[d[1]] = d[2]
-        out += [f"inductive {d[1]} where"] + [f"  | {lean_name(v)}" for v in d[2]]
+        out.append(f"inductive {d[1]} where")
+        for v in d[2]:
+            fields = "".join(f" ({lean_name(f)} : {lean_type(t)})" for f, t in g.payloads[d[1]].get(v, []))
+            out.append(f"  | {lean_name(v)}{fields}")
         out += ["  deriving DecidableEq, Repr, Inhabited", ""]
     elif d[0] == "struct":
         g.fields[d[1]] = {}

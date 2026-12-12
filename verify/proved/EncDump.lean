@@ -1,21 +1,33 @@
 import Honk
 import X64enc
 /-!
-What honkic's Lean of `x64::mov_rr` writes for every width and pair of
-general registers, in the lines of verify/proved/enc_dump.honk, which prints
-what the Honk writes: verify/proved/gate.sh compares the two.
+What honkic's Lean of the encoders writes for each operand choice, in the
+lines of verify/proved/enc_dump.honk, which prints what the Honk writes:
+verify/proved/gate.sh compares the two.
 -/
 open Honk
 
-def dumpLine (w : Nat) (t : x64.Ty) (d s : Nat) : String :=
-  match x64.mov_rr {} t { n := I.lit 64 d } { n := I.lit 64 s } with
+def dumpLine (tag : String) (w a b k : Nat) (e : M x64.Code) : String :=
+  match e with
   | .ok c =>
-    let v := (c.bytes.toList.zipIdx.map fun (b, i) => b.bv.toNat <<< (8 * i)).foldl (· + ·) 0
-    s!"{w} {d} {s} {c.bytes.size} {v}"
-  | .error _ => s!"{w} {d} {s} ends in a Check"
+    let part (lo hi : Nat) := ((c.bytes.toList.zipIdx.filter fun (_, i) => lo ≤ i ∧ i < hi).map
+      fun (x, i) => x.bv.toNat <<< (8 * (i - lo))).foldl (· + ·) 0
+    s!"{tag} {w} {a} {b} {k} {c.bytes.size} {part 0 7} {part 7 15}"
+  | .error _ => s!"{tag} {w} {a} {b} {k} ends in a Check"
+
+def widths : List x64.Ty := [.I8, .I16, .I32, .I64]
+def disps : List Int := [0, 1, -1, 127, -128, 128, -129, 2147483647, -2147483648]
+def reg (i : Nat) : x64.Gpr := { n := I.lit 64 i }
 
 #eval do
-  for (t, w) in [x64.Ty.I8, .I16, .I32, .I64].zipIdx do
+  for (t, w) in widths.zipIdx do
     for d in [0:16] do
       for s in [0:16] do
-        IO.println (dumpLine w t d s)
+        IO.println (dumpLine "rr" w d s 0 (x64.mov_rr {} t (reg d) (reg s)))
+  for (t, w) in widths.zipIdx do
+    for r in [0:16] do
+      for b in [0:16] do
+        for (disp, k) in disps.zipIdx do
+          let m := x64.Mem.Base (reg b) (I.lit 64 disp)
+          IO.println (dumpLine "rm" w r b k (x64.mov_rm {} t (reg r) m))
+          IO.println (dumpLine "mr" w r b k (x64.mov_mr {} t m (reg r)))

@@ -146,6 +146,8 @@ class Exprs:
             return ("true" if e[1] else "false"), ("Bool",)
         if k == "var":
             if e[1] in self.env:
+                if self.env[e[1]][1][0] == "Payload":
+                    raise HonkError(f"{self.where()}: honkic reads a payload's fields, not the payload ({e[1]})")
                 return self.env[e[1]]
             self.g.need(e[1])
             if e[1] in self.g.consts:
@@ -158,6 +160,13 @@ class Exprs:
         if k == "cast":
             return self.cast(e[1], e[2], e[3])
         if k == "field":
+            if e[1][0] == "var" and e[1][1] in self.env and self.env[e[1][1]][1][0] == "Payload":
+                # a field of the payload a match arm named
+                stem, (_, enum, variant) = self.env[e[1][1]]
+                for f, t in self.g.payloads[enum][variant]:
+                    if f == e[2]:
+                        return f"{stem}_{lean_name(f)}", t
+                raise HonkError(f"{self.where()}: honkic finds no field {e[2]} of {enum}.{variant}")
             if e[1][0] == "var" and e[1][1] not in self.env:
                 self.g.need(e[1][1])
             if e[1][0] == "var" and e[1][1] in self.g.enums and e[1][1] not in self.env:
@@ -198,6 +207,16 @@ class Exprs:
                 raise HonkError(f"{self.where()}: honkic does not know the struct {e[1]}")
             parts = [f"{lean_name(f)} := {self.coerce(v, self.g.fields[e[1]][f])}" for f, v in e[2]]
             return "({ " + ", ".join(parts) + f" }} : {e[1]})", ("Struct", e[1])
+        if k == "variant":
+            self.g.need(e[1])
+            if e[1] not in self.g.enums or e[2] not in self.g.payloads[e[1]]:
+                raise HonkError(f"{self.where()}: honkic does not know the variant {e[1]}.{e[2]}")
+            fields = self.g.payloads[e[1]][e[2]]
+            given = dict(e[3])
+            if sorted(given) != sorted(f for f, _ in fields):
+                raise HonkError(f"{self.where()}: {e[1]}.{e[2]} takes {[f for f, _ in fields]}")
+            parts = [self.coerce(given[f], t) for f, t in fields]
+            return f"({e[1]}.{lean_name(e[2])} " + " ".join(parts) + ")", ("Enum", e[1])
         if k in ("list", "fill"):
             return self.array(e, want)
         if k == "ifx":
@@ -284,12 +303,33 @@ class Exprs:
         scrut, ts = self.ex(e[1])
         if ts[0] != "Enum":
             raise HonkError(f"{self.where()}: honkic matches on enums only, not {ts}")
-        arms = [self.branch(stmts, tail, want) for _, (stmts, tail) in e[2]]
-        heads = [self.arm_head(pats) for pats, _ in e[2]]
+        arms, heads = [], []
+        for pats, (stmts, tail) in e[2]:
+            self.push()
+            heads.append(self.arm_head(ts[1], pats))
+            arms.append(self.branch(stmts, tail, want))
+            self.pop()
         return self.join(f"match {scrut} with", heads, arms, want)
 
-    def arm_head(self, pats):
-        return "| " + " | ".join("_" if p == "_" else f".{lean_name(p)}" for p in pats) + " =>"
+    def arm_head(self, enum, pats):
+        """The Lean pattern of an arm; a payload's name is declared, its fields as Lean names."""
+        out = []
+        for v, binder in pats:
+            if v == "_":
+                out.append("_")
+                continue
+            if v not in self.g.enums[enum]:
+                raise HonkError(f"{self.where()}: {enum} has no variant {v}")
+            fields = self.g.payloads[enum].get(v, [])
+            if binder is not None and len(pats) > 1:
+                raise HonkError(f"{self.where()}: honkic does not translate a payload named in a pattern of several")
+            if binder is not None and binder != "_":
+                stem = self.fresh(binder)
+                self.env[binder] = (stem, ("Payload", enum, v))
+                out.append(f".{lean_name(v)} " + " ".join(f"{stem}_{lean_name(f)}" for f, _ in fields))
+            else:
+                out.append(f".{lean_name(v)}" + " _" * len(fields))
+        return "| " + " | ".join(out) + " =>"
 
     def join(self, first, rest, arms, want):
         """The value of several branches: a variable each branch sets."""
