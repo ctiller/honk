@@ -147,7 +147,7 @@ def main():
     if a.honki_failing:
         text = open(a.honki_failing, encoding="utf-8", errors="replace").read()
         failing = set(re.findall(r"^(?:FAIL|FAILING):? +(\S+?)(?::|\s|$)", text, re.M))
-        worse = [(rel, v, why) for rel, v, why in results if v in ("fail", "timeout") and rel not in failing]
+        worse = [(rel, v, why) for rel, v, why in results if v in ("fail", "timeout", "undefined") and rel not in failing]
         gained = [rel for rel, v, _ in results if v == "pass" and rel in failing]
         print(f"reference_suite: {len(worse)} case(s) honki test does not fail fail here; {len(gained)} case(s) honki test "
               f"fails pass here")

@@ -67,12 +67,11 @@ In flight, on `origin`:
 
 | Branch | What | State |
 |---|---|---|
-| `token-search` | `honki` took a nested function's effect row for its body when judging completion (fixed, with a case); its narrowing defects (unsorted tokens, holes unread, spelling) as cases, baseline entries and a finding. Three reviews declined wider fixes that read more tokens without resolving names | being reworked; needs the land gate and a fresh review |
 | `hard-verified` | `--trust=verified` checks the program and refuses to build, run or test; tools §7.1, targets §5.3, stages §6.3, tools §7.6; tooling says `--trust=unverified -O0` | land gate yes, `verify/proofs/gate.sh` passes; needs rebasing and review |
 
 ## Next, in order
 
-1. **Land `hard-verified`** (rebase on `main` after `token-search`).
+1. **Land `hard-verified`**.
 2. **The code of a loaded program.** `mov_rr_moves` asks that the
    machine's window at `rip` start with the instruction (`CodeAt`). Prove
    once, over `x64m::find_byte`, `peek_exec` and `window`, that a machine
@@ -123,8 +122,14 @@ Known traps:
 
 * `Ast.toks` is runs, not sorted: a file's tokens, then those of each
   interpolation hole. `honki`'s narrowing and `sole_local` still search
-  them as if sorted, and narrowing matches names by spelling (findings on
-  `token-search`); the fix is to judge nodes and resolve names.
+  them as if sorted, and narrowing matches names by spelling
+  (`docs/findings/honki-narrowing-rebinds-by-token.md`,
+  `docs/findings/honki-sole-local-token-search.md`); the fix is to judge
+  nodes and resolve names, with the finding's four shapes as cases.
+* `honkc/land/land.py` counts a new case `honki` fails as worse even when
+  `tests/baseline/honki.txt` lists it, where `docs/rules/testing.md` has a
+  defect recorded as a case and a baseline entry: until the owner settles
+  which holds, such a defect is recorded as a finding.
 * `honkc build --trust=unverified -O1 honkc/main.honk -o x.c` writes an
   empty file and exits 0. Stages build at `-O0`.
 * From `-O1` the C backend fails on
