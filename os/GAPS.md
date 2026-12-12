@@ -48,8 +48,9 @@ a finding is implementation work.
 5. **M1. Data stacks assume an OS.** They are `mmap(MAP_NORESERVE)`
    reservations with `mprotect` guard gaps
    (`honkc/driver/stage_x64.honk:116-130`), overflow caught by the
-   `SIGSEGV` handler. The kernel must reserve them in its own page tables.
-   `os-freestanding-target`.
+   `SIGSEGV` handler. The kernel must reserve them in its own page tables,
+   once per VM mm for the code handling that VM's exits
+   (DESIGN.md §1). `os-freestanding-target`.
 6. **M1. Stack overflow relies on a signal.** `honkc/be/x64/stkguard.honk`
    omits stack checks in a module with no catch region, thread or
    `stack(n)` and lets the guard fault report through `gs_fault_handler`
@@ -91,13 +92,22 @@ a finding is implementation work.
     Page tables, MMIO, the memory map and guest memory need one
     (milestone 2). `os-mmio-and-physical-memory`.
 
+## State across kernel images
+
+13. **No storage outlives its program.** Handler storage lasts for its
+    `with` region (`docs/design/03.7-capability-instances.md`), and the
+    only route from bytes to typed storage, `from_bytes`, validates the
+    whole image (`docs/design/language/03.9-relative-references.md`). The
+    O(1) handover (DESIGN.md §3) needs the next image to use a VM's shard
+    in place. Milestone 4. `os-shard-adoption`.
+
 ## Present and usable
 
 * Packed layouts (`docs/design/language/13-c-representation.md` §13.2)
   match hardware records such as descriptors, page-table entries and the
   SVM control block, given 4 KiB-aligned placement (gap 12).
-* `to_bytes`/`from_bytes` and pool-relative references, the basis of the
-  handover image, are implemented in honkc (`honkc/be/lower/fb.honk`,
+* `to_bytes`/`from_bytes` and pool-relative references, which keep a
+  shard meaningful wherever it lies, are implemented in honkc (`honkc/be/lower/fb.honk`,
   `honkc/cg/cg_builtins_threads_bytes2.honk`).
 * The ELF writer (`honkc/be/obj/elf.honk`) and a64's static link show the
   shape of a freestanding link.

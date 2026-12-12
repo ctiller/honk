@@ -12,8 +12,9 @@ decides each one.
   monitor; costs a privilege switch per exit.
 * **Per-VM monitor as Honk code in the kernel, isolated by the language**:
   the monitor gets only the capabilities for its VM (rows, effects §3.1,
-  `docs/design/03.7-capability-instances.md`); no switch, but its isolation
-  rests on honkc.
+  `docs/design/03.7-capability-instances.md`) and runs in its VM's mm
+  (`os/DESIGN.md` §1); no privilege switch, but within its shard its
+  isolation rests on honkc.
 * **Passthrough only**: guests get real or paravirtual devices and the
   kernel handles only the architectural exits.
 

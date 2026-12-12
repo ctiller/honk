@@ -1,147 +1,162 @@
 # A hypervisor OS in Honk: design proposal
 
-Status: proposal for review. Craig's brief fixes three points: a small
-hypervisor built for VMs; state that serializes, so the host can boot a new
-kernel without restarting its VMs; and exokernel-style delegation, where the
-kernel multiplexes and protects hardware and the delegatees use what they are
-given directly. Everything else here is proposed, and every choice with real
-alternatives is an open finding (`docs/findings/os-*.md`), named where it
-arises. What Honk and honkc lack for this is in [GAPS.md](GAPS.md).
+Status: proposal for review. Fixed by Craig:
+
+* A small hypervisor built for VMs.
+* Exokernel-style delegation: the kernel multiplexes and protects hardware,
+  and the delegatees use what they are given directly.
+* Serializable state, so the host boots a new kernel without restarting its
+  VMs. A **handover** takes O(1) time, independent of the number of VMs and
+  their memory, pauses VMs under 1 ms, and is otherwise unseen by them.
+* State is sharded: each VM has its own address space (mm) in the kernel,
+  isolating its state across a handover.
+
+Everything else is proposed. Every choice with real alternatives is an open
+finding (`docs/findings/os-*.md`), named where it arises. What Honk and
+honkc lack is in [GAPS.md](GAPS.md).
 
 ## 1. Architecture
 
 Three layers:
 
-1. **Boot shim**: the few dozen instructions Honk cannot express (entry from
-   the loader, a first stack, long mode if the loader leaves the CPU
-   elsewhere), then a call into Honk. How the loader starts it is
+1. **Boot shim**: the instructions Honk cannot express (entry from the
+   loader, a first stack, long mode if needed), then a call into Honk.
    `os-boot-protocol`.
-2. **Kernel**, in Honk: owns the physical resources (memory frames, CPUs,
+2. **Kernel**, in Honk: owns the physical resources (frames, CPUs,
    interrupt vectors, devices, IOMMU domains, time), records who holds each,
-   and programs the hardware protection that makes a holding safe: nested
-   page tables, IOMMU tables, interrupt remapping, I/O and MSR intercept
-   bitmaps. It runs on VM exits, interrupts and the handover request only.
-3. **VMs**, the delegatees. A VM's guest uses what it holds without the
-   kernel: its memory through nested paging, its devices through the IOMMU,
-   its interrupts posted where the hardware can. Where exit handling and any
-   device emulation run (in the kernel, in a per-VM monitor at lower
-   privilege, or nowhere, with passthrough only) is
-   `os-vmm-placement`; whether anything other than a VM is a delegatee is
-   part of the same finding.
+   and programs the hardware that protects a holding: nested page tables,
+   IOMMU and interrupt-remap tables, intercept bitmaps. It runs on VM exits,
+   interrupts and handover only.
+3. **VMs**, the delegatees, using what they hold without the kernel: memory
+   through nested paging, devices through the IOMMU, interrupts posted where
+   the hardware can. Where exit handling and device emulation run, and
+   whether anything but a VM is a delegatee, is `os-vmm-placement`.
 
-The ISA and virtualization extension (x86-64 VMX, x86-64 SVM, both, or
-AArch64 EL2) are `os-virtualization-target`. The design below is written
-against what all of them share: a VM control block per vCPU, nested paging,
-an IOMMU, and exits.
+The ISA and extension (x86-64 VMX, SVM, both, or AArch64 EL2) are
+`os-virtualization-target`; the design uses what they share: a control block
+per vCPU, nested paging, an IOMMU, exits.
+
+### Shards
+
+Kernel state is split so that nothing global grows with the VMs:
+
+* The **global shard** is small and fixed in size: the CPU table, the shard
+  directory, and ownership of devices and of frame *ranges*, each range
+  wholly one VM's or the kernel's.
+* A **VM shard** holds all of one VM: its records (`Vm`, `Vcpu`, `Grant`,
+  device state), its control blocks, nested page tables, IOMMU domain
+  tables, posted-interrupt descriptors and intercept bitmaps, and the data
+  stacks of the kernel code that handles its exits. It lives in frames
+  charged to that VM.
+* **One mm per VM.** Kernel code handling VM X's exit runs in X's kernel
+  address space, where X's shard is mapped at a fixed virtual base and the
+  global shard and kernel image beside it; no other shard is mapped. A bug
+  while handling X can write only X's shard or the global one. Switching
+  is a page-table base write per exit, with tagged TLB entries (PCID or
+  ASID) so it flushes nothing.
+* Records refer to each other only within a shard (index types and
+  pool-relative references, language §3.9, §3.11), and across shards by ID,
+  so each shard means something on its own.
 
 ### Honk's shape, applied
 
 * **Hardware behind capabilities.** Each privileged operation is a `fn`
   member of a capability (`Cpu`, `PhysMem`, `Vcpu`, `Iommu`, `Pci`, ...).
-  The bare-metal handler executes it; a model handler simulates it, so the
-  kernel's logic runs in `honki` and in hosted tests, as a handler stands in
-  for the platform in effects §3.5. A function's row then says which
-  hardware it can touch.
-* **One state value.** Honk has no mutable globals (language §11.1):
-  mutable state lives in locals and handler storage. The kernel's state is
-  therefore the storage of the handlers its entry installs: pools of flat
-  records (`Frame`, `Vm`, `Vcpu`, `Device`, `Grant`) that refer to each
-  other by index types and pool-relative references (language §3.9, §3.11).
-  `to_bytes` writes each pool as an image and `from_bytes` validates one
-  (language §12), with no pointers to fix up.
-* **Two kinds of protection.** Capabilities and rows protect *code*: which
-  kernel function may issue which operation, fixed at compile time.
-  Ownership of *resources* by VMs is run-time data, enforced by the
-  hardware structures the kernel derives from the state. The isolation
-  invariant (no frame, device or vector held by two VMs unless granted as
-  shared, and every hardware table derived from the state) is a Honk
-  `invariant` to prove (proofs §4), not only to check.
+  The bare-metal handler executes it and a model handler simulates it, so
+  kernel logic runs in `honki` and hosted tests (as effects §3.5 lets a
+  handler stand in for the platform), and a row says which hardware a
+  function can touch.
+* **State in handler storage.** Honk has no mutable globals (language
+  §11.1), so a shard is the storage of the handlers the kernel installs for
+  it. How that storage survives the kernel image that made it is
+  `os-shard-adoption`.
+* **Two kinds of protection.** Capabilities protect *code* (which function
+  may issue which operation, fixed at compile time); per-VM mms and the
+  derived hardware tables protect *resources* at run time. The isolation
+  invariant (nothing held by two VMs unless granted as shared, and every
+  hardware table agreeing with the shards) is a Honk `invariant` to prove
+  (proofs §4).
 
 ## 2. Delegation
 
-Exokernel terms, as Aegis used them:
+In Aegis's terms:
 
-* **Secure binding**: a delegation writes one record (`Grant { resource,
-  holder, rights }`) and the hardware entries derived from it: nested
-  page-table entries for frames, an IOMMU domain entry and BAR mappings for
-  a device, a remap entry for an interrupt. After that the kernel is not on
-  the guest's path to the resource.
-* **Visible revocation**: the kernel asks the holder to give a resource
-  back (a virtual interrupt with a reason), and after a deadline takes it:
-  remove the hardware entries, flush TLBs and IOTLBs, then free the record.
-* **Exposure**: a VM can read which physical resources it holds (frame
-  numbers, device IDs), so a guest that knows it is virtualized can manage
-  them itself.
+* **Secure binding**: a delegation writes a `Grant` in the holder's shard
+  and the hardware entries derived from it (nested page-table entries, an
+  IOMMU domain entry and BAR mappings, an interrupt-remap entry). The kernel
+  is then off the guest's path to the resource.
+* **Visible revocation**: the kernel asks the holder to return a resource (a
+  virtual interrupt with a reason) and after a deadline takes it, flushing
+  TLBs and IOTLBs.
+* **Exposure**: a VM can read which physical resources it holds.
 
-What a VM may be granted (dedicated cores or time slices, physical
-contiguity, interrupt vectors), and how much of this the guest sees, is
-`os-vmm-placement` and `os-smp-model`.
+What a VM may be granted (dedicated cores or time slices, contiguity,
+vectors) is `os-vmm-placement` and `os-smp-model`.
 
-## 3. Serializable state and kernel handover
+## 3. Handover
 
-A handover replaces the running kernel with a new image and keeps every VM.
+O(1) and under 1 ms rules out any step proportional to VMs, vCPUs on other
+CPUs, or memory during the pause. So:
 
-Guest memory frames stay in place and are never copied. The state pools
-of §1 and each vCPU's architectural state (registers, control-block fields,
-pending events, timer deadlines) are serialized. The hardware tables
-(kernel and nested page tables, IOMMU and interrupt-remap tables, intercept
-bitmaps) are either rebuilt from the image or adopted live; which, given
-passthrough DMA during the jump and the bound on VM pause time, is
-`os-handover-scope`.
+* **State is always in handover form.** Nothing is serialized in the
+  pause: every shard already lies in place in a format the next kernel
+  reads (`os-state-evolution`), and the handover passes one physical
+  address, the global shard's.
+* **Hardware tables stay live.** Nested page tables, IOMMU and
+  interrupt-remap tables, control blocks and posted-interrupt descriptors
+  stay where they are and in use; rebuilding them is O(memory). Devices
+  keep DMA and interrupts going (no generic way exists to pause a device a
+  guest drives); interrupts arriving in the pause wait in posted-interrupt
+  descriptors.
+* **Slow work comes first.** While VMs run, the old kernel loads and checks
+  the new image and maps it into every mm.
 
 Sequence:
 
-1. **Quiesce**: every CPU takes its vCPU out of guest mode and reaches a
-   handover point; devices keep running.
-2. **Save**: each vCPU's state goes into its `Vcpu` record (reading the
-   control block, or `VMCLEAR` and `VMREAD` where it is opaque).
-3. **Write**: the pools go through `to_bytes` into a handover region of
-   reserved frames, and a small fixed header records its location, length,
-   format version and checksum.
-4. **Jump**: the old kernel loads the new image (where it comes from is
-   `os-handover-scope`) and enters it with the header's physical address.
-5. **Adopt**: the new kernel brings up its CPUs, reserves the frames the
-   image names, validates the image (`from_bytes` for structure, then the
-   isolation invariant as a check), rebuilds the hardware tables and
-   resumes each vCPU.
+1. **Prepare** (VMs running): load, check and map the new image.
+2. **Pause**: an IPI makes every CPU exit its guest, store the vCPU state
+   the hardware keeps in registers (and `VMCLEAR` where the VMCS is
+   opaque), and jump to the new image's per-CPU entry with the global
+   shard's address. CPUs do this in parallel; none is reset or restarted
+   through INIT/SIPI.
+3. **Adopt**: each CPU maps the global shard and resumes the vCPU it was
+   running, adopting that VM's shard. A VM not running at the pause is
+   adopted when it is next scheduled. Each CPU's work is constant.
 
-A guest sees a pause, as after a long exit. How a kernel reads an image an
-older kernel wrote is `os-state-evolution`. A handover into the same image
-is also a recovery path: an unhandled `Abort` in the kernel could hand over
-instead of halting, which is `os-abort-policy`.
+A shard the new kernel rejects affects its VM alone (`os-abort-policy`,
+`os-handover-scope`). Guest time, the image's source and checking, and
+falling back to the old kernel are in `os-handover-scope`.
 
 ## 4. Milestones
 
-Each milestone ends in an acceptance run under QEMU with a memory cap and a
-timeout, the kernel's exit status through QEMU's debug-exit device and its
-console on serial. Kernel logic gets `honki` tests over the model handlers
-from milestone 2 on.
+Each ends in an acceptance run under QEMU with a memory cap and timeout,
+exit status through QEMU's debug-exit device, console on serial; kernel
+logic gets `honki` tests over model handlers from milestone 2.
 
-1. **Boot**: QEMU loads the image; Honk code writes "hello" to the serial
-   port and exits QEMU with a chosen status; a deliberate fault reaches a
-   Honk exception handler that reports the vector. Single CPU.
-2. **Memory and interrupts**: the loader's memory map becomes the `Frame`
-   pool; kernel page tables; data stacks placed by the kernel; a timer
-   interrupt handled in Honk.
-3. **First guest**: virtualization enabled; a guest of a few instructions
-   (port writes, then halt) runs in its own nested address space; its exits
-   are handled and its output checked.
+1. **Boot**: Honk code writes "hello" to serial and exits QEMU with a chosen
+   status; a deliberate fault reaches a Honk exception handler. One CPU.
+2. **Memory and interrupts**: frames from the loader's map into the global
+   shard; kernel page tables and a per-mm layout; data stacks placed by the
+   kernel; a timer interrupt handled in Honk.
+3. **First guest**: a guest of a few instructions (port writes, then halt)
+   in its own shard and mm; its exits handled, its output checked.
 4. **Handover**: a guest counting on a port keeps counting across a
-   handover into the same kernel image; the count shows no restart. Then
-   into a second build of the kernel.
+   handover into the same image, then into a second build; the pause is
+   measured, and stays flat from 1 to 20 VMs and across guest memory sizes
+   (under KVM, as TCG's timing means little).
 5. **Delegation**: grants and revocation for frames and a passthrough
-   device behind the emulated IOMMU; a Linux guest boots.
+   device behind the emulated IOMMU; a Linux guest boots and survives a
+   handover.
 6. **Several CPUs and VMs**, and the isolation invariant proved.
 
-Milestone 1 needs the gaps marked M1 in [GAPS.md](GAPS.md) and the answers
-to `os-boot-protocol`, `os-virtualization-target` (it fixes the ISA),
-`os-privileged-instructions`, `os-freestanding-target` and
-`os-interrupt-entry`.
+Milestone 1 needs the gaps marked M1 in [GAPS.md](GAPS.md) and answers to
+`os-boot-protocol`, `os-virtualization-target`, `os-privileged-instructions`,
+`os-freestanding-target` and `os-interrupt-entry`; milestone 4 needs
+`os-shard-adoption` and `os-state-evolution`.
 
 ## 5. Prior art
 
 Aegis and ExOS (secure bindings, visible revocation); NOVA and seL4's VMMs
-(exit handling outside the kernel); Barrelfish (a kernel per core, messages
-between them, as Honk's share-nothing workers suggest); Xen Live Update and
-Linux's Kexec HandOver (a kernel replaced under running VMs or preserved
+(exits handled outside the kernel); Barrelfish (a kernel per core); Xen Live
+Update and Linux's Kexec HandOver (a kernel replaced under preserved VMs or
 memory).
