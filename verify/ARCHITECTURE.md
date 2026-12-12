@@ -38,7 +38,9 @@ What such an executable is:
   A program asks the host through the capabilities alone: `honki`'s `os`
   text asks by names holding `$`, which no program's text can spell.
 * Threads and a program's own `extern fn` are outside `honki` (targets
-  §5.1). A program `honki` rejects or does not define is refused when built.
+  §5.1). A program `honki`'s checker rejects, or finds it does not define,
+  is refused when built; a run that reaches what `honki` does not define
+  stops there, saying so on standard error, with status 2.
 * Interpreted: about 10^6 loop iterations a second.
 
 `verify/reference_suite.py` runs the acceptance suite's ok cases this way
@@ -76,7 +78,7 @@ What the proof modules can see of `honki`, measured from their imports by
 <!-- honki-binding:begin -->
 ```text
 proof modules: 10
-honki files in their import closure: 3 of 243
+honki files in their import closure: 3 of 244
   honki/demand/token.honk
   honki/run/float.honk
   honki/run/value.honk
