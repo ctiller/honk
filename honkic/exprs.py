@@ -338,6 +338,12 @@ class Exprs:
             ty = unify(ty, t, self.where()) if is_int(ty) and is_int(t) else ty
         if want is not None and is_int(want) and is_int(ty) and widens(ty, want):
             ty = want
+        if all(not lines for lines, _, _ in arms):
+            # no branch computes what may end in a Check: the value is a term, not a step
+            terms = [widen(c, t, ty, self.where()) if is_int(t) else c for _, c, t in arms]
+            if isinstance(rest, str):
+                return f"({first} {terms[0]} {rest} {terms[1]})", ty
+            return "(" + first + " " + " ".join(f"{h} {c}" for h, c in zip(rest, terms)) + ")", ty
         v = self.fresh("v")
         self.emit(f"let mut {v} : {lean_type(ty)} := default")
         heads = [first, rest] if isinstance(rest, str) else rest
