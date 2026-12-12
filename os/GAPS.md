@@ -138,9 +138,9 @@ naming neither is implementation work.
 * Packed layouts (`docs/design/language/13-c-representation.md` §13.2)
   match hardware records such as descriptors, page-table entries and the
   SVM control block, given 4 KiB-aligned placement (gap 12).
-* `to_bytes`/`from_bytes` over self-relative references and pool-relative
-  references are implemented in honkc (`honkc/be/lower/fb.honk`,
-  `honkc/cg/cg_builtins_threads_bytes2.honk`), though neither brings a
-  shard into a new image in place (gap 13).
+* `to_bytes`/`from_bytes` over self-relative references
+  (`honkc/be/lower/fb.honk`, `honkc/cg/cg_builtins_threads_bytes2.honk`),
+  and pool-relative references themselves, are implemented in honkc;
+  neither brings a shard into a new image in place (gap 13).
 * The ELF writer (`honkc/be/obj/elf.honk`) and a64's static link show the
   shape of a freestanding link.
