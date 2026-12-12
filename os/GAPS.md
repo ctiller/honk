@@ -9,7 +9,7 @@ naming neither is implementation work.
 
 ## Output and linking
 
-1. **M1. Every CPU build links against a hosted C runtime.** The C path runs
+1. **M1. No build links for bare metal.** The C path runs
    `cc … -pthread … -lm -ldl` (`honkc/driver/stage_tool.honk:440`, `:459-476`); the
    hidden `--backend x64` path links its ELF object with the C runtime's
    object and a C glue unit through `cc`, and libc's start files supply
@@ -57,6 +57,7 @@ naming neither is implementation work.
    `stack(n)` and lets the guard fault report through `gs_fault_handler`
    (`crates/honk0/src/runtime/impl_core.rs:583-633`). In a kernel that
    fault is a page fault to take on a separate stack (an IST entry).
+   `docs/findings/freestanding-target.md` (`Check::stack`), Q7.
 7. **M1. Thread-local storage.** `return … from` channels are `.tbss` data
    reached through `fs:` (`honkc/be/lower/nlr.honk:30-40`), so the kernel
    must lay out TLS and set each CPU's FS base before running Honk code.
@@ -92,7 +93,8 @@ naming neither is implementation work.
     `docs/findings/hardware-entry-points.md`.
 12. **No memory at a given address.** References have no casts
     (`docs/design/language/03.8-references.md`), foreign pointers are opaque
-    `u64`s (`stdlib/ffi.honk`), and there is no volatile access or fence.
+    `u64`s (`stdlib/ffi.honk`), there is no volatile access, and ordering
+    exists only through `atomic` globals (language §11.1).
     Page tables, MMIO, the memory map and guest memory need one
     (milestone 2). `docs/findings/address-to-reference.md`.
 
@@ -128,4 +130,3 @@ naming neither is implementation work.
   `honkc/cg/cg_builtins_threads_bytes2.honk`).
 * The ELF writer (`honkc/be/obj/elf.honk`) and a64's static link show the
   shape of a freestanding link.
-* QEMU is not installed on this machine; `qemu-system-x86` is packaged.

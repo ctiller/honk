@@ -6,7 +6,8 @@ left, and memory a guest or device changes concurrently. Language §3.8
 (`docs/design/language/03.8-references.md`) gives references only to
 storage Honk created, with no casts; §13.2
 (`docs/design/language/13-c-representation.md`) has no alignment beyond
-packing; and there is no volatile access, ordering or fence.
+packing; there is no volatile access; and ordering exists only through
+`atomic` globals (§11.1), not for device registers or other memory.
 
 1. Is there a way to view an address range as `T&` or `T[:]`: a trusted
    builtin (an assumption like `extern fn … / {}`), a capability whose

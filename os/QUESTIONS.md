@@ -8,7 +8,8 @@ Gaps in Honk itself are findings in `docs/findings/` instead (GAPS.md).
 The ISA and extension; milestone 1 needs one.
 
 * **x86-64 SVM**: control block in ordinary memory; QEMU's TCG emulates it,
-  and this host (AMD, `kvm_amd` nested=1) runs it under KVM.
+  and the development host of 2026-12 (AMD, `kvm_amd` nested=1) runs it
+  under KVM.
 * **x86-64 VMX**: opaque VMCS (`VMREAD`, `VMWRITE`, `VMCLEAR`); TCG does not
   emulate it, so it needs an Intel host with nested KVM.
 * **Both**, behind one `Vcpu` capability.
@@ -89,5 +90,5 @@ built from source inside the system?
 How the base guest tests a kernel it built: nested virtualization exposed
 to it, so QEMU with KVM runs inside; QEMU's TCG inside it; or a handover
 with automatic return to the old image. Is the objective met on real
-hardware, or under QEMU with KVM on a development host (this one has 30 GB,
-which bounds the base guest)?
+hardware, or under QEMU with KVM on a development host (whose memory, 30 GB
+on the host of 2026-12, bounds the base guest's)?
