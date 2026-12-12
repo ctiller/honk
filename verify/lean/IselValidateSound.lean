@@ -1,13 +1,16 @@
--- IselValidateSound.lean: Zero-import, kernel-checked inductive soundness proof
--- for lockstep plain `-O0` instruction-selection translation validation
--- (`honkc/be/x64/isel_validate.honk` + `isel_validate_ops.honk`).
---
--- Proves by induction on arbitrary execution trace length `n` over arbitrary
--- CFGs (including loops, block-parameter parallel copies, branches, jump tables,
--- traps, and memory/observable effects) that if `validate_plain_isel` accepts
--- a lowered VCode function (block bijection, injective IR-value -> vreg map,
--- parameter bijection, per-instruction local simulation, edge bijection), then
--- L3 VCode execution produces the exact same observable outcome as L2 IR!
+/-
+  IselValidateSound.lean: a theorem about a MODEL, written by hand in Lean, of
+  `x64::validate_plain_isel` (honkc/be/x64/isel_validate*.honk).
+
+  In the model: if the model's validator accepts, and every instruction it
+  matches simulates (a hypothesis), then runs of any length over any
+  control-flow graph give the same outcome on both sides.
+
+  It does not show that honkc's code is this model, that a hypothesis of the
+  theorem holds of what honkc emits, or anything about honki: nothing
+  connects this file to honkc's or honki's code. It is not evidence that a
+  lowering backend is correct (verify/ARCHITECTURE.md §3).
+-/
 
 namespace IselValidateSound
 
@@ -275,7 +278,7 @@ theorem map_args_eq {vmap : IRVal → VReg} {s2 : State2} {s3 : State3}
 /-- Main Inductive Soundness Theorem for `validate_plain_isel`:
     For ANY verified IR CFG `cfg2`, ANY lowered VCode CFG `cfg3` accepted by
     `FuncValid`, ANY fuel bound `fuel`, and ANY matching initial state `(s2, s3)`,
-    L3 VCode execution produces the EXACT same observable `Outcome` as L2 IR! -/
+    L3 VCode execution gives, in the model, the `Outcome` of L2 IR. -/
 theorem isel_validate_cfg_sound {I2 I3 : Type} {vmap : IRVal → VReg}
     {step2 : I2 → State2 → StepRes State2} {step3 : I3 → State3 → StepRes State3}
     {cfg2 : BlockId → Block2 I2} {cfg3 : BlockId → Block3 I3}

@@ -1,12 +1,16 @@
--- RaCheckSound.lean: Zero-import, kernel-checked inductive soundness proof for
--- the CFG abstract-interpretation register-allocation validator (`honkc/be/ra/check.honk`).
---
--- Proves by induction on arbitrary execution trace length `n` over arbitrary
--- CFGs (including loops, joins, parallel-copy edge edits, self-renames, and
--- clobbers) that if `ra::check`'s abstract interpretation reaches a valid
--- fixpoint with zero errors, then L4 concrete execution (physical registers +
--- spill slots) preserves every live L3 value and produces the exact same
--- observable outcome (use operands, returns, traps) as L3 execution.
+/-
+  RaCheckSound.lean: a theorem about a MODEL, written by hand in Lean, of
+  `ra::check` (honkc/be/ra/check.honk).
+
+  In the model: if the model's abstract interpretation reaches a fixpoint
+  with no error, the model's allocated execution keeps every live value
+  and gives the same outcome as the unallocated one.
+
+  It does not show that honkc's code is this model, that a hypothesis of the
+  theorem holds of what honkc emits, or anything about honki: nothing
+  connects this file to honkc's or honki's code. It is not evidence that a
+  lowering backend is correct (verify/ARCHITECTURE.md §3).
+-/
 
 namespace RaCheckSound
 
@@ -501,7 +505,7 @@ def runCfg4 (sem : InsnSem) (cfg : BlockId → Block) : Nat → BlockId → Stat
 /-- Main Inductive Soundness Theorem for `ra::check`:
     For ANY CFG `cfg`, ANY instruction semantics `sem`, ANY fuel bound `fuel`,
     and ANY starting block `b` whose initial L4 state matches the checked entry
-    environment `entry b`, L4 execution produces the EXACT same result as L3! -/
+    environment `entry b`, L4 execution gives, in the model, the result of L3. -/
 theorem ra_check_cfg_sound (sem : InsnSem) (cfg : BlockId → Block) (entry : BlockId → Env)
     (hok : CfgCheckOk cfg entry) :
     ∀ fuel b s3 s4, Matches (entry b) s3 s4 →
