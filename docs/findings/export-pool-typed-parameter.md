@@ -11,9 +11,10 @@ types.
 
 An export is an entry point (`docs/design/03.6-entry-points.md`), where
 only defaults are installed, so which installation of the pool an index it
-receives names is unclear. honk0 (2026-12-12) stops with an internal error
-at `crates/honk0/src/typecheck/calls_extern.rs:381` on `export fn f(i: u32
-in Graph.nodes) -> u32 / { Foreign }`.
+receives names is unclear. honk0 (2026-12-12) has no settled answer:
+`check` accepts `export fn f(i: u32 in Graph.nodes) -> u32 / { Foreign }`,
+and `build` stops with an internal error at
+`crates/honk0/src/codegen/emit_globals_main.rs:498`.
 
 Question: is an `export fn` a "foreign call" in the 03.7 sense, so its
 parameters and result may not name a capability pool (index or relative

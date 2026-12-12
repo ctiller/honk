@@ -66,9 +66,9 @@ Q10 lets the global shard grow:
 * **Kernel scratch**: the image's writable data (`atomic` globals) and each
   CPU's stacks and thread-local storage, started afresh by a handover, so
   nothing that must survive lives there.
-* Records refer to each other within a shard by index (pool-relative
-  references, language §3.9, or offsets in flat memory: Q11) and across
-  shards by ID, so each shard stands on its own.
+* Records refer to each other within a shard by index types and
+  pool-relative references (language §3.9, §3.11) or flat offsets (Q11),
+  and across shards by ID, so each shard stands alone.
 
 ### Honk's shape, applied
 

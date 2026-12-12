@@ -112,6 +112,6 @@ and checked links, but such a shard reaches a new image only rebuilt:
 GAPS.md gap 13), or flat records in memory the boot shim passes to exports
 (usable in place by each image if `docs/findings/address-to-reference.md`
 lets a foreign caller pass such memory, language §7.11, with links as
-plain offsets the kernel checks)? This decides how much of
-`storage-outliving-program` and `handler-storage-between-threads` a
-handover needs.
+plain offsets the kernel checks)? This decides how much the handover
+(milestone 4) needs `storage-outliving-program`, and several CPUs
+(milestone 6) `handler-storage-between-threads`.
