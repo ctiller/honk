@@ -41,14 +41,15 @@ On `main`:
   `mov r, [b + disp]` with any displacement the encoder takes: one step
   writes the register through `x64m::write_mem`, or reads it through
   `x64m::read_mem`; `mov_mr_writes`, `mov_rm_reads`: down to the bytes
-  of a laid-out machine's memory. `Proofs.step_decoded`: a step of any machine
+  of a laid-out machine's memory. `Proofs.alu_rr_steps`: `add`, `sub` and
+  `cmp` of two registers, with all six flags as the model computes them. `Proofs.step_decoded`: a step of any machine
   executes what the window at its `rip` decodes to.
   `Proofs.codeAt_of_region`: that window starts with the bytes an
   executable region of a laid-out machine holds there. `bash
-  verify/proved/gate.sh` (25 minutes) checks them, compares the Lean
-  encoders' bytes with the Honk's on 19,456 operand choices, and requires
-  twenty-three mutations to fail at the proof (nine miscompiles in the
-  encoder, eleven wrong models, a mistranslating honkic, two weaker
+  verify/proved/gate.sh` (35 minutes) checks them, compares the Lean
+  encoders' bytes with the Honk's on 27,648 operand choices, and requires
+  twenty-six mutations to fail at the proof (eleven miscompiles in the
+  encoder, twelve wrong models, a mistranslating honkic, two weaker
   statements).
 * How it is proved: Lean's kernel runs the encoder, decoder and executor
   on the known bytes and carries the unknown machine along
@@ -104,11 +105,14 @@ Nothing is in flight on `origin`.
    interpreter's step (`honkc/be/x64/vcode_interp.honk`).
    `verify/proved/MovMem.lean` is the pattern for an operand that is not
    known, and `Disp.lean` joins the decoder's displacement to the
-   encoder's. Next: `mov_ri`, the other `Mem` forms (`Index`, `Scaled`),
-   the ALU forms (where the model branches on
-   data to compute a flag, say it as a conditional value, as `sext_val`
-   now does, so that the kernel carries it), `lea`, pushes and pops,
-   jumps and calls.
+   encoder's. `AluRR.lean` is the pattern where the model consults the machine
+   (give the machine with the field set, as `quiet`). Next: `mov_ri`, the
+   other `Mem` forms (`Index`, `Scaled`), the ALU forms with memory and
+   immediates, the logic operations and shifts (they leave flags
+   undefined, which the model draws from its tape: state them following
+   the draw, or prove the drawn flag is not read before it is written),
+   a specification of the flags apart from the model's words, `lea`,
+   pushes and pops, jumps and calls.
 3. **A function's code**: labels, fixups, frames, calls, traps, so that
    `validate_plain_emit` accepting implies the bytes simulate the
    allocated VCode.

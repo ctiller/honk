@@ -12,6 +12,7 @@ model; [gate.sh](gate.sh) fails when a miscompile is put into the pass.
 |---|---|---|
 | `Proofs.mov_rr_moves` ([MovRR.lean](MovRR.lean)) | for every width of a general register (8, 16, 32, 64 bits), every pair of the 16 registers and every machine that takes a step and has at its `rip` the bytes `x64::mov_rr` writes for the move: one `x64m::step` leaves the destination with the moved value (`movSpec`), passes the instruction, spends one unit of fuel, and changes nothing else | `x64::mov_rr` and what it calls (`honkc/be/x64/x64_enc.honk`, `x64.honk`); `x64m::step` and what it calls (`machine/x64/`) |
 | `Proofs.mov_rr_alone` | its conditions can be met: a machine that holds the move alone, at `CODE_BASE`, is such a machine | the same, and `x64m::window` |
+| `Proofs.alu_rr_steps` ([AluRR.lean](AluRR.lean)) | for `add`, `sub` and `cmp` of two registers, every width, register pair, and machine that takes a step, has `x64::alu_rr`'s bytes at its `rip` and does not record its draws: one `x64m::step` is `aluSem`: the result and all six flags as `x64m::eval_add` and `eval_sub` compute them, the destination written (not for `cmp`), `rip` past the instruction, nothing else. The flags are in the model's words, not yet a specification of their own; `and`, `or`, `xor` (which leave AF undefined) are not proved | `x64::alu_rr` and what it calls; `x64m::step` and what it calls |
 | `Proofs.mov_mr_stores` ([MovMem.lean](MovMem.lean)) | for every width, base register `b`, register `r`, displacement that fits 32 bits (the encoder takes no other), and every machine that takes a step and has at its `rip` the bytes `x64::mov_mr` writes for `mov [b + disp], r`: one `x64m::step` is `storeMem`: the low bits of `r` written by `x64m::write_mem` at `b` plus the displacement, `rip` past the instruction where the write succeeds, and nothing else | `x64::mov_mr`, `enc_rm`, `amode` and what they call; `x64m::step` and what it calls, down to `write_mem`, which is not unfolded |
 | `Proofs.mov_rm_loads` | the same for the load `mov r, [b + disp]`: one step is `loadMem`: `x64m::read_mem` at `b` plus the displacement, and where the read succeeds `r` takes the value at its width and `rip` passes the instruction | `x64::mov_rm` and the same; `read_mem` is not unfolded |
 | `Proofs.mov_mr_writes`, `mov_rm_reads` ([StoreLoad.lean](StoreLoad.lean)) | the store and the load down to memory: on a laid-out machine whose first region covering the range is one writable (readable) region, one step of the store writes the register's low bytes at their places in it, low byte first, and one step of the load leaves the register with the written bytes there joined; `rip` passes the instruction, one unit of fuel is spent, nothing else differs | the two theorems above with `write_mem_in` and `read_mem_in` |
@@ -36,9 +37,9 @@ theorems rest on Lean's axioms `propext`, `Quot.sound` and
 * `honkic` and `honkic/Honk.lean`: that the Lean definitions mean what the
   Honk means. Checked, not proved: the Lean of `machine/x64` reproduces the
   recorded hardware runs (`honkic/gate.sh`), and the Lean of `x64::mov_rr`,
-  `mov_rm` and `mov_mr` writes the bytes the Honk writes: all 1024
-  register moves, and the memory forms for every width, register and base
-  register with nine displacements (`gate.sh` here,
+  `mov_rm`, `mov_mr` and `alu_rr` writes the bytes the Honk writes: all
+  1024 register moves, all 8192 register operations, and the memory forms
+  for every width, register and base register with nine displacements (`gate.sh` here,
   [enc_dump.honk](enc_dump.honk) against [EncDump.lean](EncDump.lean)).
 * `machine/x64`: that the model is the processor (its own evidence gate).
 * The statement: `movSpec`, `onlyCode` and `moved` in `MovRR.lean` are the
@@ -66,6 +67,13 @@ digits). A read or write of memory is stated
 through the model's own `read_rm` and `write_rm`, which the kernel leaves
 standing.
 
+Where the model asks something of the machine that is not known (whether
+it records its draws, before a flag is written), the machine is given
+with that field set (`quiet`), and the theorem is carried to every machine
+whose field has that value. Where the model draws (a flag an instruction
+leaves undefined), the kernel cannot run it to a value: those
+instructions need a statement that follows the model's draw.
+
 That works because `x64m::decode_window` reads a window of bytes and no
 machine (`machine/x64/insn.honk`), and `step_decoded`, proved once by
 ordinary rewriting over the small functions around it, carries a fact
@@ -89,7 +97,7 @@ join it with `step_decoded`, and add mutations of its encoder to
 ## Running
 
 `bash verify/proved/gate.sh` (needs `lean` 4.33 and a built `honk0`; about
-25 minutes, mutations four at a time): the proofs, 19,456 encodings
-compared, and mutations that must each fail at the proof: nine
-miscompiles in the encoder's source, eleven wrong models, a mistranslating
+35 minutes, mutations four at a time): the proofs, 27,648 encodings
+compared, and mutations that must each fail at the proof: eleven
+miscompiles in the encoder's source, twelve wrong models, a mistranslating
 `honkic`, and two weaker statements.

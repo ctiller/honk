@@ -31,3 +31,8 @@ def reg (i : Nat) : x64.Gpr := { n := I.lit 64 i }
           let m := x64.Mem.Base (reg b) (I.lit 64 disp)
           IO.println (dumpLine "rm" w r b k (x64.mov_rm {} t (reg r) m))
           IO.println (dumpLine "mr" w r b k (x64.mov_mr {} t m (reg r)))
+  for (op, o) in [x64.Alu.Add, .Or, .Adc, .Sbb, .And, .Sub, .Xor, .Cmp].zipIdx do
+    for (t, w) in widths.zipIdx do
+      for d in [0:16] do
+        for s in [0:16] do
+          IO.println (dumpLine "al" w d s o (x64.alu_rr {} op t (reg d) (reg s)))

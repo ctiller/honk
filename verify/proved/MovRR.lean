@@ -37,6 +37,13 @@ def movRR (t : x64.Ty) (d s : Fin 16) : M x64.Code := x64.mov_rr {} t (gpr d) (g
 /-- The widths of a general register. -/
 def gprWidth (t : x64.Ty) : Prop := t = .I8 ∨ t = .I16 ∨ t = .I32 ∨ t = .I64
 
+/-- The size in bytes of a width, as `machine/x64` counts it. -/
+def sizeOf : x64.Ty → I 64
+  | .I8 => I.lit 64 1
+  | .I16 => I.lit 64 2
+  | .I32 => I.lit 64 4
+  | _ => I.lit 64 8
+
 /-- What a move of width `t` leaves in a register that held `old`, from one that holds `src`: a
 64-bit move copies; a 32-bit move copies the low half and clears the high; 16- and 8-bit moves
 replace the low bits and keep the rest. -/

@@ -37,13 +37,6 @@ def movMR (t : x64.Ty) (b r : Fin 16) (disp : I 64) : M x64.Code :=
 the last replaced. -/
 def store8 (t : x64.Ty) (b r : Fin 16) (x : U 8) : List (U 8) := (bytesOf (movMR t b r (I.lit 64 1))).dropLast ++ [x]
 
-/-- The size in bytes of a width, as `machine/x64` counts it. -/
-def sizeOf : x64.Ty → I 64
-  | .I8 => I.lit 64 1
-  | .I16 => I.lit 64 2
-  | .I32 => I.lit 64 4
-  | _ => I.lit 64 8
-
 /-- A store of register `r` to the memory at `a`, in the model's words. -/
 def stored (t : x64.Ty) (r : Fin 16) (a : x64m.Addr) (len : Nat) (m : x64m.Machine) : M x64m.Machine := do
   let v ← x64m.get_reg m (I.lit 64 r.val) (sizeOf t) true
