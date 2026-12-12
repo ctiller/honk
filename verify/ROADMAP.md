@@ -33,16 +33,19 @@ No pass is proved. One theorem is proved about a pass's function. On
 
 * `verify/proved/` ([README](proved/README.md)): Lean theorems over
   honkic's Lean of the real functions. `Proofs.mov_rr_moves`: for every
-  integer width, register pair and machine state, what `x64::mov_rr`
-  writes, run by one `x64m::step`, moves the register and changes nothing
-  else. The machine holds that instruction alone. `bash
-  verify/proved/gate.sh` (4 minutes) checks it, compares the Lean
-  encoder's bytes with the Honk's for all 1024 moves, and requires seven
-  mutations to fail (four miscompiles in `x64_enc.honk`, a wrong model, a
-  mistranslating honkic, a weaker statement).
+  integer width, register pair and machine that takes a step and has at
+  its `rip` what `x64::mov_rr` writes, one `x64m::step` moves the
+  register and changes nothing else. `Proofs.step_decoded`: a step of any
+  machine executes what the window at its `rip` decodes to. `bash
+  verify/proved/gate.sh` (10 minutes) checks them, compares the Lean
+  encoder's bytes with the Honk's for all 1024 moves, and requires nine
+  mutations to fail at the proof (four miscompiles in `x64_enc.honk`,
+  three wrong models, a mistranslating honkic, a weaker statement).
 * How it is proved: Lean's kernel runs the encoder, decoder and executor
-  on the known bytes and carries the unknown state along (`kernel_rfl`).
-  `simp` does not get through `x64m::decode` (2,000,000 steps, no end).
+  on the known bytes and carries the unknown machine along
+  (`kernel_rfl`); `x64m::decode_window` reads a window of bytes and no
+  machine, so that it can. `simp` does not get through the decoder
+  (2,000,000 steps, no end).
 * `honkic/` (Python) writes Honk as Lean 4: all of `machine/x64` (5,366
   lines reproducing the 90 recorded hardware runs, `bash honkic/gate.sh`),
   or what named functions reach (`--root`), skipping declarations it
@@ -70,18 +73,12 @@ In flight, on `origin`:
 ## Next, in order
 
 1. **Land `hard-verified`** (rebase on `main` after `token-search`).
-2. **An instruction inside a function's code.** The kernel can run the
-   decoder only on known bytes, and `x64m::decode` reads them through the
-   machine, so a theorem about a machine whose code is not all known
-   needs decoding to depend on the fetched bytes alone. Make
-   `machine/x64` fetch the instruction's bytes into a window (those of
-   the next 15 that are mapped, executable and written) and decode the
-   window with no machine in hand; a byte the decoder needs beyond the
-   window is read as today (a fault, or a draw and another turn), so no
-   run changes. Gates: `machine/x64/evidence/gate.sh`, `honkic/gate.sh`,
-   `verify/proofs/gate.sh`. Then prove once that the window of a machine
-   whose code holds bytes `b` at `rip` starts with `b`, and restate
-   `mov_rr_moves` for any such machine.
+2. **The code of a loaded program.** `mov_rr_moves` asks that the
+   machine's window at `rip` start with the instruction (`CodeAt`). Prove
+   once, over `x64m::find_byte`, `peek_exec` and `window`, that a machine
+   whose executable region holds bytes `b` at an address has them in its
+   window there; then `CodeAt` follows for every instruction of a loaded
+   function.
 3. **Each `-O0` instruction family** the same way, against the VCode
    interpreter's step (`honkc/be/x64/vcode_interp.honk`): honkic needs
    enum payloads (`Mem`) for the memory forms; displacements and

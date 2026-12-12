@@ -17,7 +17,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 MODEL="state flags insn softfloat decode_sse decode exec_alu exec_sse exec"
 ENCODER="honkc/be/types.honk honkc/demand/be_x64.honk honkc/be/x64/x64.honk honkc/be/x64/x64_enc.honk"
-THEOREMS="Proofs.mov_rr_moves"
+THEOREMS="Proofs.mov_rr_moves Proofs.mov_rr_alone"
 AXIOMS="propext Quot.sound Classical.choice"
 
 # prove <tree> <dir>: builds honkic's Lean of <tree>'s sources and checks <tree>'s proofs in <dir>.
@@ -29,7 +29,7 @@ prove() {
   (cd "$tree" && python3 -B honkic/honkic.py "$dir/X64m.lean" $(for m in $MODEL; do echo "machine/x64/$m.honk"; done) &&
     python3 -B honkic/honkic.py "$dir/X64enc.lean" --root mov_rr --namespace x64 $ENCODER) > "$dir/out.txt" 2>&1 || return 1
   cp "$tree/honkic/Honk.lean" "$tree"/verify/proved/*.lean "$dir/"
-  for m in Honk X64m X64enc Kernel; do
+  for m in Honk X64m X64enc Kernel Step; do
     (cd "$dir" && LEAN_PATH="$dir" timeout 900 "$LEAN" -o "$m.olean" "$m.lean") >> "$dir/out.txt" 2>&1 || return 1
   done
   (cd "$dir" && LEAN_PATH="$dir" timeout 1800 "$LEAN" MovRR.lean) > "$dir/proof.txt" 2>&1 || return 2
@@ -116,6 +116,11 @@ mutant "encoder: a 16-bit move loses its operand-size prefix" honkc/be/x64/x64_e
         0x66' '    return if t == be::Ty.I8 {
         0x66'
 # A wrong machine model.
+mutant "model: the decoder takes ModRM.reg from the r/m bits" machine/x64/insn.honk \
+  '    reg_out = modrm_reg(b, rex_r);' '    reg_out = modrm_rm(b, rex_r);'
+mutant "model: a fetched byte is not counted" machine/x64/insn.honk \
+  '    let b = f.win[f.off];
+    f.off += 1;' '    let b = f.win[f.off];'
 mutant "model: a 32-bit write keeps the high half" machine/x64/state.honk \
   '        return val & 0xffffffff;
     }

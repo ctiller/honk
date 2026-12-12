@@ -10,11 +10,15 @@ model; [gate.sh](gate.sh) fails when a miscompile is put into the pass.
 
 | Theorem | Says | Over |
 |---|---|---|
-| `Proofs.mov_rr_moves` ([MovRR.lean](MovRR.lean)) | for every width of a general register (8, 16, 32, 64 bits), every pair of the 16 registers and every machine state: `x64::mov_rr` encodes the move, and one `x64m::step` of a machine holding those bytes leaves the destination with the moved value (`movSpec`), passes the instruction, and changes nothing else | `x64::mov_rr` and what it calls (`honkc/be/x64/x64_enc.honk`, `x64.honk`); `x64m::step` and what it calls (`machine/x64/`) |
+| `Proofs.mov_rr_moves` ([MovRR.lean](MovRR.lean)) | for every width of a general register (8, 16, 32, 64 bits), every pair of the 16 registers and every machine that takes a step and has at its `rip` the bytes `x64::mov_rr` writes for the move: one `x64m::step` leaves the destination with the moved value (`movSpec`), passes the instruction, spends one unit of fuel, and changes nothing else | `x64::mov_rr` and what it calls (`honkc/be/x64/x64_enc.honk`, `x64.honk`); `x64m::step` and what it calls (`machine/x64/`) |
+| `Proofs.mov_rr_alone` | its conditions can be met: a machine that holds the move alone, at `CODE_BASE`, is such a machine | the same, and `x64m::window` |
+| `Proofs.step_decoded` ([Step.lean](Step.lean)) | for any machine that takes a step and any window `f` that decodes: where `x64m::window` gives `f` at `rip`, a step executes what `f` decodes to | `x64m::step`, `decode`, `window`, `decode_window`, `exec_insn` |
 
-Its limits: the machine holds the instruction alone, at `CODE_BASE`
-(`onlyCode`), so the theorem does not yet speak of an instruction inside a
-function's code. It rests on Lean's axioms `propext` and `Quot.sound`.
+"Has the bytes at its `rip`" is `CodeAt`: `x64m::window` at `rip` starts
+with them. That a loaded program's code satisfies it everywhere is not
+proved yet (it needs lemmas about `x64m::find_byte` over a layout). The
+theorems rest on Lean's axioms `propext`, `Quot.sound` and
+`Classical.choice`.
 
 ## What is trusted
 
@@ -32,19 +36,30 @@ function's code. It rests on Lean's axioms `propext` and `Quot.sound`.
 
 `kernel_rfl` ([Kernel.lean](Kernel.lean)) closes `a = b` by having Lean's
 kernel run both sides. The instruction's bytes are known, so the kernel
-runs the encoder, the decoder and the executor on them; what the registers
-hold is not, and is carried along as it is, so one run speaks for every
-state. The claim is split into its cases by width and register (`fin16`),
-1024 runs, about 40 seconds. Where the model computes a value in other
-words than the statement's (`movModel` and `movSpec`), a lemma about bit
-vectors joins them.
+runs the encoder, the decoder and the executor on them; the machine and
+the rest of the window are not, and are carried along as they are, so one
+run speaks for every machine. The claim is split into its cases by width
+and register (`fin16`): 1024 runs, about a minute. Where the model
+computes a value in other words than the statement's (`movModel` and
+`movSpec`), a lemma about bit vectors joins them.
+
+That works because `x64m::decode_window` reads a window of bytes and no
+machine (`machine/x64/insn.honk`), and `step_decoded`, proved once by
+ordinary rewriting over the small functions around it, carries a fact
+about a window to a fact about a step.
 
 Lean's `simp` does not get through the decoder (2,000,000 steps without
 ending, measured); the kernel takes a fraction of a second.
 
+To add an instruction: have honkic write its encoder (`--root` in
+`gate.sh`), state what `exec_insn` of its decoded window gives in the
+model's own words, prove it by `kernel_rfl` over its finite operands,
+join it with `step_decoded`, and add mutations of its encoder to
+`gate.sh` that must fail.
+
 ## Running
 
 `bash verify/proved/gate.sh` (needs `lean` 4.33 and a built `honk0`; about
-8 minutes): the proofs, the 1024 encodings compared, and mutations that
-must each fail: four miscompiles in the encoder's source, a wrong model, a
-mistranslating `honkic`, and a weaker statement.
+10 minutes): the proofs, the 1024 encodings compared, and mutations that
+must each fail at the proof: four miscompiles in the encoder's source,
+three wrong models, a mistranslating `honkic`, and a weaker statement.
