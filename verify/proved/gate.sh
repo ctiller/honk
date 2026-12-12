@@ -18,8 +18,8 @@ trap 'rm -rf "$TMP"' EXIT
 
 MODEL="state flags insn softfloat decode_sse decode exec_alu exec_sse exec"
 ENCODER="honkc/be/types.honk honkc/demand/be_x64.honk honkc/be/x64/x64.honk honkc/be/x64/x64_enc.honk"
-PROOFS="MovRR Disp MovMem"
-THEOREMS="Proofs.mov_rr_moves Proofs.mov_rr_alone Proofs.mov_mr_stores Proofs.mov_rm_loads"
+PROOFS="Window MovRR Layout Disp MovMem"
+THEOREMS="Proofs.codeAt_of_bytes Proofs.codeAt_of_region Proofs.laid_alone Proofs.mov_rr_moves Proofs.mov_rr_alone Proofs.mov_mr_stores Proofs.mov_rm_loads"
 AXIOMS="propext Quot.sound Classical.choice"
 
 # prove <tree> <dir>: builds honkic's Lean of <tree>'s sources and checks <tree>'s proofs in <dir>.
@@ -160,6 +160,10 @@ mutant "model: a 32-bit write keeps the high half" machine/x64/state.honk \
 mutant "honkic: << as >>" honkic/exprs.py '"<<": "shl"' '"<<": "shr"'
 mutant "model: the halves of four fetched bytes are joined at eight bits" machine/x64/insn.honk \
   '    return lo | (hi << 16), true;' '    return lo | (hi << 8), true;'
+mutant "model: the window's bytes are read one address further on" machine/x64/insn.honk \
+  'let b, ok = peek_exec(m, base + (k as! u64));' 'let b, ok = peek_exec(m, base + (k as! u64) + 1);'
+mutant "model: a byte's place in its region is one further on" machine/x64/state.honk \
+  'return r.data_off + ((addr - r.base) as! i64);' 'return r.data_off + ((addr - r.base) as! i64) + 1;'
 mutant "model: a load reads one byte further on" machine/x64/exec_alu.honk \
   'return read_mem(m, effective_addr(m, a, next_rip), size);' \
   'return read_mem(m, effective_addr(m, a, next_rip) + 1, size);'

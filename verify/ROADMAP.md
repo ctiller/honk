@@ -41,11 +41,13 @@ On `main`:
   `mov r, [b + disp]` with any displacement the encoder takes: one step
   writes the register through `x64m::write_mem`, or reads it through
   `x64m::read_mem`. `Proofs.step_decoded`: a step of any machine
-  executes what the window at its `rip` decodes to. `bash
+  executes what the window at its `rip` decodes to.
+  `Proofs.codeAt_of_region`: that window starts with the bytes an
+  executable region of a laid-out machine holds there. `bash
   verify/proved/gate.sh` (25 minutes) checks them, compares the Lean
   encoders' bytes with the Honk's on 19,456 operand choices, and requires
-  eighteen mutations to fail at the proof (nine miscompiles in the
-  encoder, six wrong models, a mistranslating honkic, two weaker
+  twenty mutations to fail at the proof (nine miscompiles in the
+  encoder, eight wrong models, a mistranslating honkic, two weaker
   statements).
 * How it is proved: Lean's kernel runs the encoder, decoder and executor
   on the known bytes and carries the unknown machine along
@@ -81,12 +83,17 @@ Nothing is in flight on `origin`.
 
 ## Next, in order
 
-1. **The code of a loaded program.** `mov_rr_moves` asks that the
-   machine's window at `rip` start with the instruction (`CodeAt`). Prove
-   once, over `x64m::find_byte`, `peek_exec` and `window`, that a machine
-   whose executable region holds bytes `b` at an address has them in its
-   window there; then `CodeAt` follows for every instruction of a loaded
-   function.
+1. **The code of a loaded program.** The instruction theorems ask that
+   the machine's window at `rip` start with the instruction (`CodeAt`).
+   `Proofs.codeAt_of_region` (`verify/proved/Window.lean`, `Layout.lean`)
+   gets that from the machine's layout: its regions lie within its memory
+   (`Laid`), and the first region covering the instruction's addresses is
+   executable and holds its bytes, written. Next: that the machine
+   `x64m::init_machine` makes is such a machine, with the program's bytes
+   in its code region at `CODE_BASE` (its stack loop writes 4096 bytes, so
+   state it over `map_region`, not by running); and, by the same
+   induction over the regions as `find_byte_total`, what
+   `x64m::read_mem` and `write_mem` do on a laid-out machine.
 2. **Each `-O0` instruction family** the same way, against the VCode
    interpreter's step (`honkc/be/x64/vcode_interp.honk`).
    `verify/proved/MovMem.lean` is the pattern for an operand that is not
@@ -95,8 +102,7 @@ Nothing is in flight on `origin`.
    the ALU forms (where the model branches on
    data to compute a flag, say it as a conditional value, as `sext_val`
    now does, so that the kernel carries it), `lea`, pushes and pops,
-   jumps and calls. Then what `x64m::read_mem` and
-   `write_mem` do, over a layout, proved once.
+   jumps and calls.
 3. **A function's code**: labels, fixups, frames, calls, traps, so that
    `validate_plain_emit` accepting implies the bytes simulate the
    allocated VCode.
