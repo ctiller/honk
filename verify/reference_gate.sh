@@ -33,7 +33,7 @@ echo "reference_gate: honki-binding block matches ($(sed -n 2p "$TMP/binding.txt
 
 # 2. The reference runtime and its witnesses.
 RT="$TMP/honk-reference"
-"$HONKC" build --admit --stdlib stdlib honkc/reference/main.honk -o "$RT" 2> "$TMP/rt.err" || {
+"$HONKC" build --admit --trust=unverified -O0 --stdlib stdlib honkc/reference/main.honk -o "$RT" 2> "$TMP/rt.err" || {
   cat "$TMP/rt.err" >&2
   echo "reference_gate: FAIL the reference runtime does not build" >&2
   exit 1
@@ -65,7 +65,7 @@ WITNESSES=(
 )
 for w in "${WITNESSES[@]}"; do
   oracle "$w" > "$TMP/want"
-  "$HONKC" build --backend honki "--reference-rt=$RT" --stdlib stdlib "$w" -o "$TMP/exe" 2> "$TMP/err" || {
+  "$HONKC" build --trust=unverified --backend honki "--reference-rt=$RT" --stdlib stdlib "$w" -o "$TMP/exe" 2> "$TMP/err" || {
     grep -v 'warning:' "$TMP/err" >&2
     echo "reference_gate: FAIL build --backend honki $w" >&2
     exit 1
@@ -115,8 +115,8 @@ host_run() {
 host_case() {
   local name="$1"
   shift
-  "$HONKC" build --backend honki "--reference-rt=$RT" --stdlib stdlib "verify/reference/$name.honk" -o "$TMP/exe.$name" 2> /dev/null
-  "$HONKC" build --stdlib stdlib "verify/reference/$name.honk" -o "$TMP/exe-c.$name" 2> /dev/null
+  "$HONKC" build --trust=unverified --backend honki "--reference-rt=$RT" --stdlib stdlib "verify/reference/$name.honk" -o "$TMP/exe.$name" 2> /dev/null
+  "$HONKC" build --trust=unverified -O0 --stdlib stdlib "verify/reference/$name.honk" -o "$TMP/exe-c.$name" 2> /dev/null
   for exe in "$TMP/exe.$name" "$TMP/exe-c.$name"; do
     host_run "$exe" "$name" "$@"
     cmp -s "verify/reference/$name.out" "$TMP/got" || {
@@ -156,7 +156,7 @@ echo "reference_gate: 4 host cases print their expected text as reference execut
 
 # What honkc rejects is not built.
 printf 'program main() -> i64 / {} { return "x"; }\n' > "$TMP/bad.honk"
-if "$HONKC" build --backend honki "--reference-rt=$RT" --stdlib stdlib "$TMP/bad.honk" -o "$TMP/exe" > /dev/null 2>&1 || [ -e "$TMP/exe" ]; then
+if "$HONKC" build --trust=unverified --backend honki "--reference-rt=$RT" --stdlib stdlib "$TMP/bad.honk" -o "$TMP/exe" > /dev/null 2>&1 || [ -e "$TMP/exe" ]; then
   echo "reference_gate: FAIL a program honkc rejects was built" >&2
   exit 1
 fi
@@ -167,6 +167,34 @@ if "$RT" pack "$TMP/bad2.honk" --stdlib stdlib -o "$TMP/exe" > /dev/null 2>&1 ||
   exit 1
 fi
 echo "reference_gate: rejected programs are refused"
+
+# --trust=verified is hard (tools §7.1): no pass that lowers a program is
+# proved against honki, so a verified build, run or test (build's default
+# trust) lowers nothing: it fails, writes no file and prints nothing.
+OK_CASE="$ROOT/${WITNESSES[0]}"
+hard_refuses() {
+  local label="$1"
+  shift
+  rm -rf "$TMP/hard"
+  mkdir "$TMP/hard"
+  local st=0
+  (cd "$TMP/hard" && "$@" > "$TMP/hard.out" 2> /dev/null) || st=$?
+  if [ "$st" = 0 ] || [ -n "$(ls -A "$TMP/hard")" ] || [ -s "$TMP/hard.out" ]; then
+    echo "reference_gate: FAIL --trust=verified $label (status $st, wrote: $(ls -A "$TMP/hard" | tr '\n' ' '), printed $(wc -c < "$TMP/hard.out") bytes)" >&2
+    exit 1
+  fi
+}
+hard_refuses "built an executable by default" "$HONKC" build --stdlib "$ROOT/stdlib" "$OK_CASE" -o out
+hard_refuses "built an executable" "$HONKC" build --trust=verified -O0 --stdlib "$ROOT/stdlib" "$OK_CASE" -o out
+hard_refuses "wrote C99" "$HONKC" build --stdlib "$ROOT/stdlib" "$OK_CASE" -o out.c
+hard_refuses "built with --backend x64" "$HONKC" build --backend x64 -O0 --stdlib "$ROOT/stdlib" "$OK_CASE" -o out
+hard_refuses "ran a program" "$HONKC" run --trust=verified --stdlib "$ROOT/stdlib" "$OK_CASE"
+hard_refuses "ran a program with --backend ir" "$HONKC" run --trust=verified --backend ir --stdlib "$ROOT/stdlib" "$OK_CASE"
+hard_refuses "ran the suite" "$HONKC" test --trust=verified --root "$ROOT" --stdlib "$ROOT/stdlib"
+hard_refuses "built a reference executable by default" "$HONKC" build --backend honki "--reference-rt=$RT" --stdlib "$ROOT/stdlib" "$OK_CASE" -o out
+hard_refuses "ran a program on the reference runtime" "$HONKC" run --trust=verified --backend honki "--reference-rt=$RT" --stdlib "$ROOT/stdlib" "$OK_CASE"
+rm -rf "$TMP/hard" "$TMP/hard.out"
+echo "reference_gate: --trust=verified is hard: it builds, writes and runs nothing (9 command lines)"
 
 # The host is asked through the capabilities alone: the names honki's own
 # `os` text asks it by are no program's to write, and a program's extern
@@ -193,7 +221,7 @@ echo "reference_gate: a program reaches the host through the capabilities alone 
 # against `honki test` built from the same tree: no case honki passes may
 # fail. REFERENCE_GATE_SUITE=0 skips it (about ten minutes of the gate).
 if [ "${REFERENCE_GATE_SUITE:-1}" != "0" ]; then
-  "$HONKC" build --admit --stdlib stdlib honki/driver/main.honk -o "$TMP/honki" 2> /dev/null || {
+  "$HONKC" build --admit --trust=unverified -O0 --stdlib stdlib honki/driver/main.honk -o "$TMP/honki" 2> /dev/null || {
     echo "reference_gate: FAIL honki's driver does not build" >&2
     exit 1
   }
@@ -236,7 +264,7 @@ for proof in verify/proofs/l0_to_l1_front.honk verify/proofs/l1_to_l2_lower.honk
     exit 1
   }
 done
-"$HONKC" build --admit --stdlib "$WS/stdlib" "$WS/honkc/reference/main.honk" -o "$TMP/rt-control" > /dev/null 2>&1
+"$HONKC" build --admit --trust=unverified -O0 --stdlib "$WS/stdlib" "$WS/honkc/reference/main.honk" -o "$TMP/rt-control" > /dev/null 2>&1
 for w in tests/effects/defer_call_returns_during_return.honk tests/effects/abort_unwind_defer_cancels_return.honk; do
   oracle "$w" > "$TMP/want"
   "$TMP/rt-control" run "$w" --stdlib stdlib > "$TMP/got" 2> /dev/null
@@ -283,7 +311,7 @@ interp_must_change() {
   fi
   cp "$WS/$file" "$TMP/bak"
   mutate "$file" "$old" "$new"
-  "$HONKC" build --admit --stdlib "$WS/stdlib" "$WS/honkc/reference/main.honk" -o "$TMP/rt-mutant" > /dev/null 2>&1 || {
+  "$HONKC" build --admit --trust=unverified -O0 --stdlib "$WS/stdlib" "$WS/honkc/reference/main.honk" -o "$TMP/rt-mutant" > /dev/null 2>&1 || {
     echo "reference_gate: FAIL [$label] the mutated runtime does not build" >&2
     exit 1
   }
@@ -322,7 +350,7 @@ interp_must_change "hrun: print writes to standard error" honki/run/effects.honk
 # executable reads from the platform.
 cp "$WS/honki/run/hostcall.honk" "$TMP/bak"
 mutate honki/run/hostcall.honk "st.vs[base + 1], out[..], pos" "st.vs[base + 1], out[..0], pos"
-"$HONKC" build --admit --stdlib "$WS/stdlib" "$WS/honkc/reference/main.honk" -o "$TMP/rt-mutant" > /dev/null 2>&1 || {
+"$HONKC" build --admit --trust=unverified -O0 --stdlib "$WS/stdlib" "$WS/honkc/reference/main.honk" -o "$TMP/rt-mutant" > /dev/null 2>&1 || {
   echo "reference_gate: FAIL [hostcall] the mutated runtime does not build" >&2
   exit 1
 }
@@ -341,7 +369,7 @@ confined_must_break() {
   local label="$1" file="$2" old="$3" new="$4" name="$5"
   cp "$WS/$file" "$TMP/bak"
   mutate "$file" "$old" "$new"
-  "$HONKC" build --admit --stdlib "$WS/stdlib" "$WS/honkc/reference/main.honk" -o "$TMP/rt-mutant" > /dev/null 2>&1 || {
+  "$HONKC" build --admit --trust=unverified -O0 --stdlib "$WS/stdlib" "$WS/honkc/reference/main.honk" -o "$TMP/rt-mutant" > /dev/null 2>&1 || {
     echo "reference_gate: FAIL [$label] the mutated runtime does not build" >&2
     exit 1
   }

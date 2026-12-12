@@ -40,7 +40,7 @@ def runners(a):
     root, honkc = Path(a.root).resolve(), str(Path(a.honkc).resolve())
     work = Path(tempfile.mkdtemp(prefix="land-run-"))
     fmt = work / "honkfmt"
-    run([honkc, "build", "--stdlib", root / "stdlib", "honkfmt/main.honk", "-o", fmt], cwd=root)
+    run([honkc, "build", "--trust=unverified", "-O0", "--stdlib", root / "stdlib", "honkfmt/main.honk", "-o", fmt], cwd=root)
     bad = [f"{f.relative_to(root)} (not in runners.py)"
            for f in sorted(root.glob("honkc/**/testdata/*/run.py")) if str(f.relative_to(root)) not in RUNNERS]
 

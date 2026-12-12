@@ -21,7 +21,7 @@ def main():
         (root / 'ports').symlink_to(ROOT / 'ports', target_is_directory=True)
 
         def build(source, name):
-            return subprocess.run([compiler, 'build', '--backend', 'x64', source,
+            return subprocess.run([compiler, 'build', '--trust=unverified', '-O0', '--backend', 'x64', source,
                                    '-o', str(root / name)], cwd=root, capture_output=True, text=True, timeout=60)
 
         for path, declaration in [('web/tls/record.honk', 'pub fn send_record('),

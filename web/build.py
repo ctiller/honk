@@ -36,7 +36,7 @@ def main():
     subprocess.run([sys.executable, str(ROOT / 'web/build_site.py')], check=True)
     output.mkdir(parents=True)
     (output / 'bin').mkdir()
-    command = [str(compiler), 'build']
+    command = [str(compiler), 'build', '--trust=unverified', '-O0']
     if args.backend == 'x64':
         command += ['--backend', 'x64']
     command += ['web/server/https.honk', '-o', str(output / 'bin/honk-https')]

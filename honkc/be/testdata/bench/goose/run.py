@@ -117,7 +117,7 @@ def compare(args, name, size):
           args.goose_root, directory / "goose.build.log")
     build([args.cc, "-O2", "-DGS_STACK_RESERVE=2147483648ull", gc,
            "-o", gexe, "-pthread", "-lm", "-ldl"], directory, directory / "cc.build.log")
-    build([args.honkc, "build", "--stdlib", ROOT / "stdlib", "--cc", args.cc, "--opt-stats",
+    build([args.honkc, "build", "--trust=unverified", "--stdlib", ROOT / "stdlib", "--cc", args.cc, "--opt-stats",
            "--backend", "x64", "-O1", "-o", hexe, hsrc], ROOT, directory / "honk.build.log")
     expected, _ = measure(gexe, directory, "goose-oracle")
     honk_output, _ = measure(hexe, directory, "honk-oracle")

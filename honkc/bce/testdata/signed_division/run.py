@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Signed division, remainder and negated literals compute their language
 meaning (language 6.2, 6.3) on every backend (C, x64, ir), at -O0, -O1 and
--O2, under --trust=verified and --trust=unverified: one wrong value
-anywhere fails.
+-O2, all --trust=unverified (nothing runs verified yet, tools 7.1): one
+wrong value anywhere fails.
 
 Each case's expected output is its `// out: ` lines. remainder.honk divides
 by values bce's terms cannot express (`-k`, a call's value, an element),
@@ -34,7 +34,7 @@ def main():
                        if "// out: " in l)
         for b, bf in BACKENDS.items():
             for lv in ["-O0", "-O1", "-O2"]:
-                for tr in ["verified", "unverified"]:
+                for tr in ["unverified"]:
                     cmd = [str(a.honkc.resolve()), "run", *bf, lv, f"--trust={tr}",
                            "--stdlib", str(repo / "stdlib"), str(case)]
                     if a.cap:

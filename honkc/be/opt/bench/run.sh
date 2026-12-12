@@ -18,7 +18,7 @@ if [ "${1:-}" = --one ]; then
       admit-all) extra=(-O2 --admit);;
     esac
     rm -f $O/$n.$cfg.exe
-    timeout 900 $H build --opt-stats --backend x64 "${extra[@]}" $p -o $O/$n.$cfg.exe </dev/null > $O/$n.$cfg.out 2> $O/$n.$cfg.err
+    timeout 900 $H build --trust=unverified --opt-stats --backend x64 "${extra[@]}" $p -o $O/$n.$cfg.exe </dev/null > $O/$n.$cfg.out 2> $O/$n.$cfg.err
     if [ ! -x $O/$n.$cfg.exe ]; then echo "$n $cfg FAILED $(grep -a -m2 . $O/$n.$cfg.err | tr '\n' ' ' | head -c 300)"; continue; fi
   done
   for k in 1 2 3 4 5; do

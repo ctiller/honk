@@ -37,7 +37,7 @@ assert f'{checks} checks, 0 failures' in out, out
 optimized = a.out / 'optimized'
 optimized.mkdir()
 # optimize.honk built once, then run per fixture (as `honkc run` would).
-run('build-optimize', [a.compiler, 'build', fixtures.parent / 'packed_span/optimize.honk', '-o', a.out / 'optimize'])
+run('build-optimize', [a.compiler, 'build', '--trust=unverified', '-O0', fixtures.parent / 'packed_span/optimize.honk', '-o', a.out / 'optimize'])
 for path in paths:
     out = run('optimize-' + path.stem, [a.out / 'optimize', path])
     assert 'function %' in out, (path, out)

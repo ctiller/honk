@@ -39,8 +39,8 @@ Each implementation is built as follows:
 | `goose` (gcc, clang) | `goose -O2 --standalone -o f.c`, then `cc -O2 -DGS_STACK_RESERVE=2147483648ull f.c -pthread -lm -ldl`, as Goose's harness does |
 | `cpp` (g++, clang++) | `c++ -O2 -std=c++20 -DBENCH_N=n -DVARIANT=v -pthread -lm -ldl` |
 | `rust` | `rustc -O -C codegen-units=1` |
-| `honk-c` | `honkc build` (the C path; the C compiler honkc finds) |
-| `honk-x64` | `honkc build --backend x64 -o <exe>` with `build`'s defaults: `-O1` (proven facts), `--trust=verified` |
+| `honk-c` | `honkc build --trust=unverified -O0` (the C path; the C compiler honkc finds) |
+| `honk-x64` | `honkc build --trust=unverified --backend x64 -o <exe>` at `build`'s default level: `-O1` (proven facts) |
 | `honk-x64-all` | the same at `-O2` (facts of any evidence) |
 | `honk-x64-admit` | the same at `-O2` with `--admit` |
 

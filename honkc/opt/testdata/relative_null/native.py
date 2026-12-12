@@ -30,7 +30,7 @@ for name,(expected,coverage) in cases.items():
  for mode in ['proven','none']:
   label=name+'-'+mode;tmp=a.out/label;tmp.mkdir()
   binary=tmp.resolve()/'prog'
-  cmd=[str(a.honkc.resolve()),'build','--stdlib',str(a.repo_root.resolve()/'stdlib'),'--ir-dump','--opt-dump',
+  cmd=[str(a.honkc.resolve()),'build','--trust=unverified','--stdlib',str(a.repo_root.resolve()/'stdlib'),'--ir-dump','--opt-dump',
        '--backend','x64','-O1' if mode=='proven' else '-O0','-o',str(binary),str(here/(name+'.honk'))]
   built=subprocess.run(cmd,cwd=a.repo_root,capture_output=True,text=True,timeout=120)
   if built.returncode==0:p=subprocess.run([str(binary)],cwd=a.repo_root,capture_output=True,text=True,timeout=120)

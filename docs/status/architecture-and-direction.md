@@ -2,7 +2,8 @@
 
 `honkc check honkc/main.honk` runs parsing, proof erasure, effect lowering,
 type checking, proof checking, optimization, and bounds-check elimination.
-`honkc build honkc/main.honk -o stage.c` additionally emits C99.
+`honkc build --trust=unverified -O0 honkc/main.honk -o stage.c` additionally
+emits C99.
 Both commands completed in the Linux bootstrap run.
 
 * **Storage**: there is no shared tagged map; each pass keeps its tables

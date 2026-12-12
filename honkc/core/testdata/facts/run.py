@@ -27,7 +27,7 @@ MARK = re.compile(r"nodes\(\)\[[^\]]*\]\.(nobc|nonneg)\s*=[^=]")
 def facts(a, src, level, extra=()):
     env = {k: v for k, v in os.environ.items() if not k.startswith("HONK")}
     with tempfile.TemporaryDirectory() as d:
-        p = subprocess.run([a.honkc, "build", level, "--facts", *extra, "--stdlib", a.stdlib, str(src), "-o",
+        p = subprocess.run([a.honkc, "build", "--trust=unverified", level, "--facts", *extra, "--stdlib", a.stdlib, str(src), "-o",
                             str(Path(d) / "x")], capture_output=True, text=True, env=env)
         if "--opt-dump" in extra and p.returncode == 0:
             p.stderr += "\nOUT " + subprocess.run([str(Path(d) / "x")], capture_output=True, text=True,

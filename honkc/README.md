@@ -42,9 +42,14 @@ metadata, stride, pool origin) and the non-null store audit run on every
 interpreter every fact of a trusted tier is asserted as the program runs.
 `build --backend x64 -o <exe>` keeps an x64 executable.
 
-`build --backend honki --reference-rt=<runtime> -o <exe>` and `run --backend
-honki --reference-rt=<runtime>` use no lowering: the executable is the
-reference runtime (`honkc/reference/main.honk`, built by `honkc build`),
+Everything above runs under `--trust=unverified` only: `--trust=verified`
+(`build`'s default) refuses, since no lowering pass is proved against
+`honki` (tools §7.1).
+
+`build --trust=unverified --backend honki --reference-rt=<runtime> -o <exe>`
+and `run --backend honki --reference-rt=<runtime>` (unverified too: an
+interpreter is not a verified pass) use no lowering: the executable is the
+reference runtime (`honkc/reference/main.honk`, built by `honkc build --trust=unverified -O0`),
 which is the `honki` library, and the program's sources, so it gives
 `honki`'s outcome by construction
 ([verify/ARCHITECTURE.md](../verify/ARCHITECTURE.md)).

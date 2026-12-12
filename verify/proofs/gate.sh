@@ -590,7 +590,7 @@ PY
   echo "gate: running RUP-to-Lean certificate bridge"
   "$HONKC" run --admit --stdlib "$ROOT/stdlib" "$ROOT/verify/prover_tests/test_rup_lean_bridge.honk"
   echo "gate: checking a validator record of an x64 -O0 build in Lean 4"
-  "$HONKC" build --backend x64 -O0 --trust=verified --stdlib "$ROOT/stdlib" \
+  "$HONKC" build --backend x64 -O0 --trust=unverified --stdlib "$ROOT/stdlib" \
     "--validator-record=$LEAN_TMP/o0_record.lean" \
     "$ROOT/tests/runtime/copy_nested_arrays_ok.honk" -o "$LEAN_TMP/copy_nested_bin"
   LEAN_PATH="$LEAN_TMP" "$LEAN_BIN" "$LEAN_TMP/o0_record.lean"

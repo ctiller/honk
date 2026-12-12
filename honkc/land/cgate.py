@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The generated C99 gate (docs/rules/review.md#gates): every runnable
 acceptance case (`expect: "ok"`, not a tool case) is compiled by honkc to C
-(`honkc build <level> <case> -o x.c`) and run against its oracle (testing.md:
+(`honkc build --trust=unverified <level> <case> -o x.c`: nothing builds
+verified yet, tools 7.1) and run against its oracle (testing.md:
 exit status, stdout, stderr lines, the negative oracles):
 
   --mode sanitize  the C and honkc's runtime unit, compiled by cc with
@@ -241,7 +242,7 @@ def case(a, k, path, rt):
     rel = path.relative_to(root)
     # (paths relative to the root, as the C records them: a key then holds
     # across checkouts)
-    code, so, se = run([a.honkc, "build", a.level, "--stdlib", "stdlib", rel, "-o", d / "prog.c"], root, 600)
+    code, so, se = run([a.honkc, "build", "--trust=unverified", a.level, "--stdlib", "stdlib", rel, "-o", d / "prog.c"], root, 600)
     if code != 0:
         return f"{rel}: honkc build failed: " + ("timed out" if code is None else (so + se).strip()[-400:])
     c = (d / "prog.c").read_text(encoding="utf-8", errors="replace")

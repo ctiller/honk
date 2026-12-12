@@ -37,7 +37,7 @@ for w,vals in values.items():
  code+=f'    for v in xs{w} '+ '{ print(f"'+' '.join('{v as! '+k+'}' for k in kinds)+'"); }\n'
 code+='}\n'
 (out/'wrap.honk').write_text(code);(out/'expected.stdout').write_text(expected)
-cmd=[str(a.compiler.resolve()),'build','--stdlib',str(a.source.resolve()/'stdlib'),'--ir-dump','--opt-dump','--backend','x64','-O1','-o',str(out/'program'),str(out/'wrap.honk')]
+cmd=[str(a.compiler.resolve()),'build','--trust=unverified','--stdlib',str(a.source.resolve()/'stdlib'),'--ir-dump','--opt-dump','--backend','x64','-O1','-o',str(out/'program'),str(out/'wrap.honk')]
 (out/'input.json').write_text(json.dumps(dict(command=cmd,source=str(a.source.resolve()),compiler_sha256=sha(a.compiler),runner_sha256=sha(__file__),case_sha256=sha(out/'wrap.honk')),indent=2)+'\n')
 p=subprocess.run(cmd,cwd=a.source,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=500)
 (out/'build.log').write_bytes(p.stderr)

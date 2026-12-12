@@ -77,9 +77,11 @@ elides only those checks; `be/lower` records the facts of the marks left
 at that tier, and `be/opt` uses the facts its level trusts
 (`Config.facts`, `Config.min`).
 
-Each optional pass declares its status; `--trust=verified` runs only
-proved and validated ones (driver `stage_passes.honk`, `be/opt/opt.honk`'s
-`pass_status`):
+Each optional pass declares its status (driver `stage_passes.honk`,
+`be/opt/opt.honk`'s `pass_status`). `--trust=verified` refuses to build or
+run (tools §7.1: no pass here is proved against `honki`), so it selects
+among these only for `check` and a compile-time `lower`, where it runs
+those declared proved or validated:
 
 | pass | where | status |
 |---|---|---|
@@ -176,7 +178,8 @@ canonical: `honk0 run honkfmt/main.honk -- <file>`).
   optimization level and `--trust` (tools §7.1, targets §5.3) choose
   the facts and passes: `-O0` no fact and every check kept (the front
   end's closed checks too), `-O1` `proven` facts, `-O2` facts of any
-  tier; `--trust=verified` only proved and validated passes. Debugging
+  tier; under `--trust=verified` (which reaches here only through
+  `check` and a compile-time `lower`) be/opt does not run. Debugging
   knobs: on `--backend ir` the interpreter always asserts every
   trusted fact after be/opt (the passes' own included), `--opt-stats` (what the
   passes did), `--opt-dump`, `--opt-verify-each` (be/ir's
