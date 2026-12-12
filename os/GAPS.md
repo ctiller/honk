@@ -101,6 +101,19 @@ a finding is implementation work.
     O(1) handover (DESIGN.md §3) needs the next image to use a VM's shard
     in place. Milestone 4. `os-shard-adoption`.
 
+## Base guest and self-hosting
+
+14. **The hypervisor side of a Linux-ABI guest** is all unbuilt: a boot
+    path for the guest's kernel, firmware tables for it, CPUID and MSR
+    policy, a virtual interrupt controller and timers, and disk, network
+    and console devices, emulated or passed through. Milestone 5.
+    `os-base-guest`, `os-vmm-placement`.
+15. **A Honk library OS** as the base guest needs gaps 1-12 again at guest
+    privilege, plus the system calls glibc, cargo, rustc, `cc` and honkc
+    use. `os-base-guest`.
+16. **Testing a kernel from inside** needs nested virtualization exposed to
+    the guest, or QEMU's TCG run within it. `os-self-hosting`.
+
 ## Present and usable
 
 * Packed layouts (`docs/design/language/13-c-representation.md` §13.2)

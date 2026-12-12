@@ -11,6 +11,9 @@ Status: proposal for review. From Craig:
   traded for it, is `os-handover-scope`; this design aims at it.
 * Shard things: a separate address space (mm) per VM in the kernel, to
   isolate its state across a handover.
+* A base guest, compatible with the Linux ABI, that runs the coding-agent
+  CLI the owner works with, the Rust toolchain and honkc.
+* The objective: the kernel and the guest are developed within the system.
 
 Everything else is proposed. Every choice with real alternatives is an open
 finding (`docs/findings/os-*.md`), named where it arises. What Honk and
@@ -73,11 +76,10 @@ Kernel state is split so that nothing global grows with the VMs:
   §11.1), so a shard is the storage of the handlers the kernel installs for
   it. How that storage survives the kernel image that made it is
   `os-shard-adoption`.
-* **Two kinds of protection.** Capabilities protect *code* (which function
-  may issue which operation, fixed at compile time); per-VM mms and the
-  derived hardware tables protect *resources* at run time. The isolation
-  invariant (nothing held by two VMs unless granted as shared, and every
-  hardware table agreeing with the shards) is a Honk `invariant` to prove
+* **Two kinds of protection.** Capabilities protect *code* at compile
+  time; per-VM mms and hardware tables protect *resources* at run time. The
+  isolation invariant (nothing held by two VMs unless shared by grant, and
+  hardware tables agreeing with the shards) is an `invariant` to prove
   (proofs §4).
 
 ## 2. Delegation
@@ -133,11 +135,30 @@ A shard the new kernel rejects affects its VM alone (`os-abort-policy`,
 `os-handover-scope`). Guest time, the image's source and checking, and
 falling back to the old kernel are in `os-handover-scope`.
 
-## 4. Milestones
+## 4. Base guest and self-hosting
 
-Each ends in an acceptance run under QEMU with a memory cap and timeout,
-exit status through QEMU's debug-exit device, console on serial; kernel
-logic gets `honki` tests over model handlers from milestone 2.
+The base guest is the development machine, so its workloads set its needs.
+The agent CLI here is a dynamically linked x86-64 ELF over glibc (`libc`,
+`libpthread`, `librt`, `libdl`, `libm`) that talks to a network API; cargo
+and rustc spawn processes and link through `cc`; honkc links through `cc`
+too (`honkc/driver/stage_tool.honk`). So the guest needs the x86-64 Linux
+system-call ABI with glibc's loader, processes and threads, a persistent
+filesystem, network egress, a terminal, several vCPUs and memory for a
+honkc self-build. Whether it is a Linux kernel, a Linux-ABI library OS in
+Honk, or the first then the second, and where its disk and network come
+from, is `os-base-guest`.
+
+Self-hosting closes the loop: in the base guest, build a kernel, test it,
+then hand the running system over to it, the guest that built it surviving
+the handover (§3). The base guest needs the right to request a handover
+and supply the image. How a new kernel is tested from inside the system,
+and on what machine the objective is met, is `os-self-hosting`.
+
+## 5. Milestones
+
+Each ends in a QEMU acceptance run (memory cap, timeout, status through the
+debug-exit device, console on serial); kernel logic gets `honki` tests over
+model handlers from milestone 2.
 
 1. **Boot**: Honk code writes "hello" to serial and exits QEMU with a chosen
    status; a deliberate fault reaches a Honk exception handler. One CPU.
@@ -150,19 +171,24 @@ logic gets `honki` tests over model handlers from milestone 2.
    handover into the same image, then into a second build; the pause is
    measured, and stays flat from 1 to 20 VMs and across guest memory sizes
    (under KVM, as TCG's timing means little).
-5. **Delegation**: grants and revocation for frames and a passthrough
-   device behind the emulated IOMMU; a Linux guest boots and survives a
-   handover.
+5. **Delegation and the base guest**: grants and revocation for frames and
+   devices behind the emulated IOMMU; the base guest boots with disk,
+   network and console, and survives a handover.
 6. **Several CPUs and VMs**, and the isolation invariant proved.
+7. **Workloads**: in the base guest, cargo builds honk0, honkc builds
+   itself, and the agent CLI runs against its network API.
+8. **Self-hosting**: the base guest builds the kernel and itself, tests the
+   kernel, and hands the system over to it while staying up.
 
 Milestone 1 needs the gaps marked M1 in [GAPS.md](GAPS.md) and answers to
 `os-boot-protocol`, `os-virtualization-target`, `os-privileged-instructions`,
 `os-freestanding-target` and `os-interrupt-entry`; milestone 4 needs
-`os-shard-adoption` and `os-state-evolution`.
+`os-shard-adoption` and `os-state-evolution`; milestone 5 needs
+`os-base-guest`, and 8 needs `os-self-hosting`.
 
-## 5. Prior art
+## 6. Prior art
 
-Aegis and ExOS (secure bindings, visible revocation); NOVA and seL4's VMMs
-(exits handled outside the kernel); Barrelfish (a kernel per core); Xen Live
-Update and Linux's Kexec HandOver (a kernel replaced under preserved VMs or
-memory).
+Aegis and ExOS (secure bindings, revocation); NOVA and seL4 (exits outside
+the kernel); Barrelfish (a kernel per core); Xen Live Update and Linux's
+Kexec HandOver (a kernel replaced under live VMs or memory); gVisor and
+WSL 1 (the Linux ABI implemented by something other than Linux).
