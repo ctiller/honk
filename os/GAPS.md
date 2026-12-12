@@ -3,8 +3,9 @@
 Read from main at the time of writing, for the design in
 [DESIGN.md](DESIGN.md); nothing was built to check it. **M1** marks what
 milestone 1 (boot, serial output, an exception handled in Honk) cannot do
-without. Each gap names the finding that holds its open choice; one without
-a finding is implementation work.
+without. Each gap names the language finding (`docs/findings/`) or OS
+question ([QUESTIONS.md](QUESTIONS.md)) that holds its open choice; one
+naming neither is implementation work.
 
 ## Output and linking
 
@@ -17,7 +18,7 @@ a finding is implementation work.
    its simulator only (`honkc/driver/stage_a64.honk`). No freestanding mode
    or flag exists. A kernel needs its object, the boot shim and a kernel
    runtime linked by `ld` with a linker script it controls.
-   `os-freestanding-target`.
+   `docs/findings/freestanding-target.md`.
 2. **`lower(p)` lowers only `main` to `HostC`.** Every other program and
    target reports "honkc does not lower … yet"
    (`honkc/driver/lower_sites.honk:250-260`), with the CPU export contract
@@ -30,7 +31,7 @@ a finding is implementation work.
    `s{spec}_{qname}` (`honkc/be/lower/lower.honk:243`); exports with C
    names exist only in the C backend. A loader header (Multiboot, PVH note)
    and page-aligned tables therefore go in the assembly shim or in frames
-   the kernel maps (`os-boot-protocol`, `os-mmio-and-physical-memory`).
+   the kernel maps (Q2, `docs/findings/address-to-reference.md`).
 
 ## Runtime services
 
@@ -44,13 +45,13 @@ a finding is implementation work.
    `setjmp`, `mmap`, signals, `execinfo`, pthreads and `dlfcn`
    (`crates/honk0/src/runtime/impl_core.rs`, `threads.rs`, `os_core.rs`).
    A kernel needs these symbols over its own console, memory and halt.
-   `os-freestanding-target`.
+   `docs/findings/freestanding-target.md`.
 5. **M1. Data stacks assume an OS.** They are `mmap(MAP_NORESERVE)`
    reservations with `mprotect` guard gaps
    (`honkc/driver/stage_x64.honk:116-130`), overflow caught by the
    `SIGSEGV` handler. The kernel must reserve them in its own page tables,
    once per VM mm for the code handling that VM's exits
-   (DESIGN.md §1). `os-freestanding-target`.
+   (DESIGN.md §1). `docs/findings/freestanding-target.md`.
 6. **M1. Stack overflow relies on a signal.** `honkc/be/x64/stkguard.honk`
    omits stack checks in a module with no catch region, thread or
    `stack(n)` and lets the guard fault report through `gs_fault_handler`
@@ -61,12 +62,12 @@ a finding is implementation work.
    must lay out TLS and set each CPU's FS base before running Honk code.
 8. **Abort path.** A failed check longjmps to the nearest catch frame or
    writes to stderr and exits 70
-   (`gs_fail`, `crates/honk0/src/runtime/impl_core.rs:112-140`). `os-abort-policy`.
+   (`gs_fail`, `crates/honk0/src/runtime/impl_core.rs:112-140`). Q7.
 9. **Threads and queues** are pthreads and `malloc`ed queues
    (`crates/honk0/src/runtime/threads.rs:225-261`); atomics exist only as
    sequentially consistent `atomic` globals, lowered to calls into the glue
-   (`honkc/be/lower/extn.honk:149-170`). Needed from milestone 6.
-   `os-smp-model`.
+   (`honkc/be/lower/extn.honk:149-170`). Needed from milestone 6. Q6,
+   `docs/findings/handler-storage-between-threads.md`.
 
 ## Hardware access
 
@@ -75,9 +76,12 @@ a finding is implementation work.
     x86-64 encoder no `in`/`out`, `rdmsr`/`wrmsr`, control-register moves,
     `lgdt`/`lidt`, `cli`/`sti`/`hlt`, `invlpg`, `cpuid` or virtualization
     instruction (`honkc/be/x64/x64_enc.honk`). The C backend calls any
-    `extern fn` (so assembly stubs work there), but native x64 rejects an
-    extern outside the runtime's own lists (`honkc/be/lower/call.honk:331-353`).
-    Serial output needs `out`. `os-privileged-instructions`.
+    `extern fn` (so assembly stubs work there), but native x64 accepts only
+    the runtime's own externs, `extern "lib"` ones bound from a dynamic
+    library, and one naming the program's own export
+    (`honkc/be/lower/call.honk:331-353`), none of which reaches a stub
+    linked into a freestanding image.
+    Serial output needs `out`. `docs/findings/privileged-instructions.md`.
 11. **M1. No interrupt entry.** The x86-64 ABI is SysV only
     (`honkc/be/x64/x64_abi.honk`), with no interrupt or naked convention.
     Native code appears not to use the red zone (`SYSV_RED_ZONE` is
@@ -85,12 +89,12 @@ a finding is implementation work.
     `-mno-red-zone`; floats use XMM registers and the `vector` pass, always
     on for x86-64, emits SSE for integer loops (`honkc/be/README.md:166-170`),
     so trampolines save that state or kernel code avoids it.
-    `os-interrupt-entry`.
+    `docs/findings/hardware-entry-points.md`.
 12. **No memory at a given address.** References have no casts
     (`docs/design/language/03.8-references.md`), foreign pointers are opaque
     `u64`s (`stdlib/ffi.honk`), and there is no volatile access or fence.
     Page tables, MMIO, the memory map and guest memory need one
-    (milestone 2). `os-mmio-and-physical-memory`.
+    (milestone 2). `docs/findings/address-to-reference.md`.
 
 ## State across kernel images
 
@@ -98,8 +102,8 @@ a finding is implementation work.
     `with` region (`docs/design/03.7-capability-instances.md`), and the
     only route from bytes to typed storage, `from_bytes`, validates the
     whole image (`docs/design/language/03.9-relative-references.md`). The
-    O(1) handover (DESIGN.md §3) needs the next image to use a VM's shard
-    in place. Milestone 4. `os-shard-adoption`.
+    handover (DESIGN.md §3), aiming at O(1), needs the next image to use a
+    VM's shard in place. Milestone 4. `docs/findings/storage-outliving-program.md`.
 
 ## Base guest and self-hosting
 
@@ -107,12 +111,12 @@ a finding is implementation work.
     path for the guest's kernel, firmware tables for it, CPUID and MSR
     policy, a virtual interrupt controller and timers, and disk, network
     and console devices, emulated or passed through. Milestone 5.
-    `os-base-guest`, `os-vmm-placement`.
+    Q8, Q3.
 15. **A Honk library OS** as the base guest needs gaps 1-12 again at guest
     privilege, plus the system calls glibc, cargo, rustc, `cc` and honkc
-    use. `os-base-guest`.
+    use. Q8.
 16. **Testing a kernel from inside** needs nested virtualization exposed to
-    the guest, or QEMU's TCG run within it. `os-self-hosting`.
+    the guest, or QEMU's TCG run within it. Q9.
 
 ## Present and usable
 

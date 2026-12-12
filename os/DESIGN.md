@@ -1,44 +1,47 @@
 # A hypervisor OS in Honk: design proposal
 
-Status: proposal for review. From Craig:
+Status: proposal for review. The OS is a project separate from Honk,
+written in it. From Craig:
 
 * A small hypervisor built for VMs.
 * Exokernel-style delegation: the kernel multiplexes and protects hardware,
-  and the delegatees use what they are given directly.
+  and guests and library OSes get direct access to what they are delegated.
 * Serializable state, so the host boots a new kernel without restarting its
   VMs (a **handover**). His stated ideal: an O(1) handover under 1 ms that
   VMs do not notice. Whether that is a bound or a target, and what may be
-  traded for it, is `os-handover-scope`; this design aims at it.
+  traded for it, is Q4; this design aims at it.
 * Shard things: a separate address space (mm) per VM in the kernel, to
   isolate its state across a handover.
 * A base guest, compatible with the Linux ABI, that runs the coding-agent
   CLI the owner works with, the Rust toolchain and honkc.
 * The objective: the kernel and the guest are developed within the system.
 
-Everything else is proposed. Every choice with real alternatives is an open
-finding (`docs/findings/os-*.md`), named where it arises. What Honk and
-honkc lack is in [GAPS.md](GAPS.md).
+Everything else is proposed. Each choice with real alternatives is a
+question in [QUESTIONS.md](QUESTIONS.md) (Q1 to Q9), named where it
+arises. What Honk and honkc lack is in [GAPS.md](GAPS.md); gaps in the
+language itself are findings, named here by their file in `docs/findings/`.
 
 ## 1. Architecture
 
 Three layers:
 
 1. **Boot shim**: the instructions Honk cannot express (entry from the
-   loader, a first stack, long mode if needed), then a call into Honk.
-   `os-boot-protocol`.
+   loader, a first stack, long mode if needed), then a call into Honk
+   (Q2).
 2. **Kernel**, in Honk: owns the physical resources (frames, CPUs,
    interrupt vectors, devices, IOMMU domains, time), records who holds each,
    and programs the hardware that protects a holding: nested page tables,
    IOMMU and interrupt-remap tables, intercept bitmaps. It runs on VM exits,
    interrupts and handover only.
-3. **VMs**, the delegatees, using what they hold without the kernel: memory
-   through nested paging, devices through the IOMMU, interrupts posted where
-   the hardware can. Where exit handling and device emulation run, and
-   whether anything but a VM is a delegatee, is `os-vmm-placement`.
+3. **Delegatees**: guests in VMs, and library OSes, using what they hold
+   without the kernel: memory through nested paging, devices through the
+   IOMMU, interrupts posted where the hardware can. Where exit handling and
+   device emulation run, and whether a library OS runs in a VM or beside
+   the kernel, is Q3. Below, a delegatee is a VM.
 
-The ISA and extension (x86-64 VMX, SVM, both, or AArch64 EL2) are
-`os-virtualization-target`; the design uses what they share: a control block
-per vCPU, nested paging, an IOMMU, exits.
+The ISA and extension (x86-64 VMX, SVM, both, or AArch64 EL2) are Q1; the
+design uses what they share: a control block per vCPU, nested paging, an
+IOMMU, exits.
 
 ### Shards
 
@@ -55,7 +58,10 @@ Kernel state is split so that nothing global grows with the VMs:
 * **One mm per VM.** Kernel code handling VM X's exit runs in X's kernel
   address space, where X's shard is mapped at a fixed virtual base and the
   global shard and kernel image beside it; no other shard is mapped. A bug
-  while handling X can write only X's shard or the global one. Switching
+  while handling X can store only into X's shard or the global one; but X's
+  shard holds X's nested page and IOMMU tables, which can name any frame,
+  so isolation also rests on the code writing them (the invariant below).
+  Switching
   is a page-table base write per exit, with tagged TLB entries (PCID or
   ASID) so it flushes nothing.
 * Records refer to each other only within a shard (index types and
@@ -71,11 +77,12 @@ Kernel state is split so that nothing global grows with the VMs:
   handler stand in for the platform), and a row says which hardware a
   function can touch. Whether instructions and device registers are
   capability members or plain builtins is open in
-  `os-privileged-instructions` and `os-mmio-and-physical-memory`.
+  `privileged-instructions` and `address-to-reference`.
 * **State in handler storage.** Honk has no mutable globals (language
   §11.1), so a shard is the storage of the handlers the kernel installs for
   it. How that storage survives the kernel image that made it is
-  `os-shard-adoption`.
+  `storage-outliving-program`, and how it moves between processors
+  `handler-storage-between-threads`.
 * **Two kinds of protection.** Capabilities protect *code* at compile
   time; per-VM mms and hardware tables protect *resources* at run time. The
   isolation invariant (nothing held by two VMs unless shared by grant, and
@@ -93,12 +100,12 @@ In Aegis's terms:
 * **Visible revocation**: the kernel asks the holder to return a resource (a
   virtual interrupt with a reason) and after a deadline takes it, flushing
   TLBs and IOTLBs.
-* **Exposure**: a VM can read which physical resources it holds.
 
-What a VM may be granted (dedicated cores or time slices, contiguity,
-vectors) is `os-vmm-placement` and `os-smp-model`. A grant or revocation
-started while handling one VM changes another VM's shard, which §1 does not
-map there; how that change reaches the other shard is `os-smp-model`.
+Whether a VM may read which physical resources it holds (exposure) and the
+revocation deadline are Q3; what a VM may be granted (cores or time slices,
+contiguity, vectors) is Q3 and Q6. A grant or revocation started while
+handling one VM changes another VM's shard, which §1 does not map there;
+how that change reaches it is Q6.
 
 ## 3. Handover
 
@@ -107,14 +114,16 @@ and work before it does none proportional to VMs:
 
 * **State is always in handover form.** Nothing is serialized in the
   pause: every shard already lies in place in a format the next kernel
-  reads (`os-state-evolution`), and the handover passes one physical
-  address, the global shard's.
+  reads (Q5), and the handover passes one physical address, the global
+  shard's.
 * **Hardware tables stay live.** Nested page tables, IOMMU and
   interrupt-remap tables, control blocks and posted-interrupt descriptors
   stay where they are and in use; rebuilding them is O(memory). Devices
   keep DMA and interrupts going (no generic way exists to pause a device a
-  guest drives); interrupts arriving in the pause wait in posted-interrupt
-  descriptors.
+  guest drives). Interrupts arriving in the pause wait in posted-interrupt
+  descriptors where the hardware posts them, and otherwise stay pending in
+  each CPU's interrupt controller, masked, until the new kernel delivers
+  them.
 * **Slow work comes first.** While VMs run, the old kernel loads and checks
   the new image and maps it at a second kernel slot. Every mm shares the
   kernel region's page tables, so that mapping is made once, not per VM.
@@ -131,28 +140,28 @@ Sequence:
    running, adopting that VM's shard. A VM not running at the pause is
    adopted when it is next scheduled. Each CPU's work is constant.
 
-A shard the new kernel rejects affects its VM alone (`os-abort-policy`,
-`os-handover-scope`). Guest time, the image's source and checking, and
-falling back to the old kernel are in `os-handover-scope`.
+A shard the new kernel rejects affects its VM alone (Q4, Q7). Guest time,
+the image's source and checking, and falling back to the old kernel are
+Q4.
 
 ## 4. Base guest and self-hosting
 
 The base guest is the development machine, so its workloads set its needs.
-The agent CLI here is a dynamically linked x86-64 ELF over glibc (`libc`,
-`libpthread`, `librt`, `libdl`, `libm`) that talks to a network API; cargo
+The agent CLI here is a dynamically linked x86-64 glibc ELF that talks to
+a network API; cargo
 and rustc spawn processes and link through `cc`; honkc links through `cc`
 too (`honkc/driver/stage_tool.honk`). So the guest needs the x86-64 Linux
 system-call ABI with glibc's loader, processes and threads, a persistent
 filesystem, network egress, a terminal, several vCPUs and memory for a
 honkc self-build. Whether it is a Linux kernel, a Linux-ABI library OS in
 Honk, or the first then the second, and where its disk and network come
-from, is `os-base-guest`.
+from, is Q8.
 
 Self-hosting closes the loop: in the base guest, build a kernel, test it,
 then hand the running system over to it, the guest that built it surviving
 the handover (§3). The base guest needs the right to request a handover
 and supply the image. How a new kernel is tested from inside the system,
-and on what machine the objective is met, is `os-self-hosting`.
+and on what machine the objective is met, is Q9.
 
 ## 5. Milestones
 
@@ -180,15 +189,14 @@ model handlers from milestone 2.
 8. **Self-hosting**: the base guest builds the kernel and itself, tests the
    kernel, and hands the system over to it while staying up.
 
-Milestone 1 needs the gaps marked M1 in [GAPS.md](GAPS.md) and answers to
-`os-boot-protocol`, `os-virtualization-target`, `os-privileged-instructions`,
-`os-freestanding-target` and `os-interrupt-entry`; milestone 4 needs
-`os-shard-adoption` and `os-state-evolution`; milestone 5 needs
-`os-base-guest`, and 8 needs `os-self-hosting`.
+Milestone 1 needs the gaps marked M1 in [GAPS.md](GAPS.md), Q1 and Q2, and
+answers to `privileged-instructions`, `freestanding-target` and
+`hardware-entry-points`; milestone 4 needs Q4, Q5 and
+`storage-outliving-program`; milestone 5 needs Q8, and 8 needs Q9.
 
 ## 6. Prior art
 
 Aegis and ExOS (secure bindings, revocation); NOVA and seL4 (exits outside
-the kernel); Barrelfish (a kernel per core); Xen Live Update and Linux's
-Kexec HandOver (a kernel replaced under live VMs or memory); gVisor and
-WSL 1 (the Linux ABI implemented by something other than Linux).
+the kernel); Barrelfish (a kernel per core); Xen Live Update and Kexec
+HandOver (a kernel replaced under live VMs); gVisor and WSL 1 (the Linux
+ABI without Linux).
