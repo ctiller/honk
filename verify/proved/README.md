@@ -12,7 +12,9 @@ model; [gate.sh](gate.sh) fails when a miscompile is put into the pass.
 |---|---|---|
 | `Proofs.mov_rr_moves` ([MovRR.lean](MovRR.lean)) | for every width of a general register (8, 16, 32, 64 bits), every pair of the 16 registers and every machine that takes a step and has at its `rip` the bytes `x64::mov_rr` writes for the move: one `x64m::step` leaves the destination with the moved value (`movSpec`), passes the instruction, spends one unit of fuel, and changes nothing else | `x64::mov_rr` and what it calls (`honkc/be/x64/x64_enc.honk`, `x64.honk`); `x64m::step` and what it calls (`machine/x64/`) |
 | `Proofs.mov_rr_alone` | its conditions can be met: a machine that holds the move alone, at `CODE_BASE`, is such a machine | the same, and `x64m::window` |
-| `Proofs.mov_mr_stores8` ([MovMem.lean](MovMem.lean)) | for every width, base register `b`, register `r`, displacement that is not zero and fits a byte, and every machine that takes a step and has at its `rip` the bytes `x64::mov_mr` writes for `mov [b + disp], r`: one `x64m::step` is `storeMem`: the low bits of `r` written by `x64m::write_mem` at `b` plus the displacement, `rip` past the instruction where the write succeeds, and nothing else | `x64::mov_mr`, `enc_rm`, `amode` and what they call; `x64m::step` and what it calls, down to `write_mem`, which is not unfolded |
+| `Proofs.mov_mr_stores` ([MovMem.lean](MovMem.lean)) | for every width, base register `b`, register `r`, displacement that fits 32 bits (the encoder takes no other), and every machine that takes a step and has at its `rip` the bytes `x64::mov_mr` writes for `mov [b + disp], r`: one `x64m::step` is `storeMem`: the low bits of `r` written by `x64m::write_mem` at `b` plus the displacement, `rip` past the instruction where the write succeeds, and nothing else | `x64::mov_mr`, `enc_rm`, `amode` and what they call; `x64m::step` and what it calls, down to `write_mem`, which is not unfolded |
+| `Proofs.mov_rm_loads` | the same for the load `mov r, [b + disp]`: one step is `loadMem`: `x64m::read_mem` at `b` plus the displacement, and where the read succeeds `r` takes the value at its width and `rip` passes the instruction | `x64::mov_rm` and the same; `read_mem` is not unfolded |
+| `Proofs.disp8_low8`, `disp32_bytes` ([Disp.lean](Disp.lean)) | a displacement that fits a byte, or 32 bits, is what the decoder makes of the one or four bytes the encoder writes for it | `x64m::sext_val` and the joins of `fetch_u16` and `fetch_u32` |
 | `Proofs.step_decoded` ([Step.lean](Step.lean)) | for any machine that takes a step and any window `f` that decodes: where `x64m::window` gives `f` at `rip`, a step executes what `f` decodes to | `x64m::step`, `decode`, `window`, `decode_window`, `exec_insn` |
 
 "Has the bytes at its `rip`" is `CodeAt`: `x64m::window` at `rip` starts
@@ -52,7 +54,8 @@ that make them; its bytes are unknown bytes of the window, which the
 kernel carries through the decoder (honkic writes a conditional that
 computes nothing checked as a term, so that it can); and what the decoder
 makes of them is joined to the operand by a lemma (`disp8_low8`: checked
-on all 256 bytes, and arithmetic). A read or write of memory is stated
+on all 256 bytes; `disp32_bytes`: arithmetic on the bytes as base-256
+digits). A read or write of memory is stated
 through the model's own `read_rm` and `write_rm`, which the kernel leaves
 standing.
 
@@ -73,6 +76,7 @@ join it with `step_decoded`, and add mutations of its encoder to
 ## Running
 
 `bash verify/proved/gate.sh` (needs `lean` 4.33 and a built `honk0`; about
-20 minutes): the proofs, 19,456 encodings compared, and mutations that
-must each fail at the proof: seven miscompiles in the encoder's source,
-four wrong models, a mistranslating `honkic`, and two weaker statements.
+25 minutes, mutations four at a time): the proofs, 19,456 encodings
+compared, and mutations that must each fail at the proof: nine
+miscompiles in the encoder's source, six wrong models, a mistranslating
+`honkic`, and two weaker statements.

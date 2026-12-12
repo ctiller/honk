@@ -35,15 +35,16 @@ No pass is proved. One theorem is proved about a pass's function. On
   honkic's Lean of the real functions. `Proofs.mov_rr_moves`: for every
   integer width, register pair and machine that takes a step and has at
   its `rip` what `x64::mov_rr` writes, one `x64m::step` moves the
-  register and changes nothing else. `Proofs.mov_mr_stores8`: the same
-  for the store `mov [b + disp], r` with a displacement that is not zero
-  and fits a byte: one step writes the register through
-  `x64m::write_mem`. `Proofs.step_decoded`: a step of any machine
+  register and changes nothing else. `Proofs.mov_mr_stores`,
+  `mov_rm_loads`: the same for the store `mov [b + disp], r` and the load
+  `mov r, [b + disp]` with any displacement the encoder takes: one step
+  writes the register through `x64m::write_mem`, or reads it through
+  `x64m::read_mem`. `Proofs.step_decoded`: a step of any machine
   executes what the window at its `rip` decodes to. `bash
-  verify/proved/gate.sh` (20 minutes) checks them, compares the Lean
+  verify/proved/gate.sh` (25 minutes) checks them, compares the Lean
   encoders' bytes with the Honk's on 19,456 operand choices, and requires
-  fourteen mutations to fail at the proof (seven miscompiles in
-  `x64_enc.honk`, four wrong models, a mistranslating honkic, two weaker
+  eighteen mutations to fail at the proof (nine miscompiles in the
+  encoder, six wrong models, a mistranslating honkic, two weaker
   statements).
 * How it is proved: Lean's kernel runs the encoder, decoder and executor
   on the known bytes and carries the unknown machine along
@@ -73,7 +74,7 @@ In flight, on `origin`:
 
 | Branch | What | State |
 |---|---|---|
-| `hard-verified` | `--trust=verified` checks the program and refuses to build, run or test; tools §7.1, targets §5.3, stages §6.3, tools §7.6; tooling says `--trust=unverified -O0` | land gate yes, `verify/proofs/gate.sh` passes; needs rebasing and review |
+| `hard-verified` | `--trust=verified` checks the program and refuses to build, run or test; tools §7.1, targets §5.3, stages §6.3, tools §7.6; tooling says `--trust=unverified -O0` | review survived, with three findings in `docs/findings/`; landing once its gates pass on the rebased tree |
 
 ## Next, in order
 
@@ -87,9 +88,9 @@ In flight, on `origin`:
 3. **Each `-O0` instruction family** the same way, against the VCode
    interpreter's step (`honkc/be/x64/vcode_interp.honk`).
    `verify/proved/MovMem.lean` is the pattern for an operand that is not
-   known. Next: the store's other displacements (zero; four bytes, whose
-   lemma joins four unknown bytes to the displacement), the load
-   `mov_rm`, then `mov_ri`, the ALU forms (where the model branches on
+   known, and `Disp.lean` joins the decoder's displacement to the
+   encoder's. Next: `mov_ri`, the other `Mem` forms (`Index`, `Scaled`),
+   the ALU forms (where the model branches on
    data to compute a flag, say it as a conditional value, as `sext_val`
    now does, so that the kernel carries it), `lea`, pushes and pops,
    jumps and calls. Then what `x64m::read_mem` and

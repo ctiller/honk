@@ -7,6 +7,7 @@
 # the statement each make it fail.
 #   env: LEAN (default: lean on PATH, else ~/.elan/bin/lean)
 #        HONK (default: target/release/honk0): runs enc_dump.honk
+#        JOBS (default 4): mutations checked at once
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -17,8 +18,8 @@ trap 'rm -rf "$TMP"' EXIT
 
 MODEL="state flags insn softfloat decode_sse decode exec_alu exec_sse exec"
 ENCODER="honkc/be/types.honk honkc/demand/be_x64.honk honkc/be/x64/x64.honk honkc/be/x64/x64_enc.honk"
-PROOFS="MovRR MovMem"
-THEOREMS="Proofs.mov_rr_moves Proofs.mov_rr_alone Proofs.mov_mr_stores8"
+PROOFS="MovRR Disp MovMem"
+THEOREMS="Proofs.mov_rr_moves Proofs.mov_rr_alone Proofs.mov_mr_stores Proofs.mov_rm_loads"
 AXIOMS="propext Quot.sound Classical.choice"
 
 # prove <tree> <dir>: builds honkic's Lean of <tree>'s sources and checks <tree>'s proofs in <dir>.
@@ -55,7 +56,7 @@ if ! prove "$ROOT" "$TMP/real"; then
   echo "verify/proved gate: FAIL Lean does not accept the proofs" >&2
   exit 1
 fi
-echo "verify/proved gate: Lean's kernel accepts $THEOREMS over the real x64::mov_rr, x64::mov_mr and x64m::step"
+echo "verify/proved gate: Lean's kernel accepts $THEOREMS over the real x64::mov_rr, mov_mr, mov_rm and x64m::step"
 
 # honkic's Lean of the encoders writes what the Honk writes: on mov_rr's whole domain, and on mov_rm's and
 # mov_mr's for every width, register and base register with nine displacements.
@@ -72,39 +73,44 @@ if [ "$(wc -l < "$TMP/honk.txt")" != 19456 ] || ! cmp -s "$TMP/honk.txt" "$TMP/l
 fi
 echo "verify/proved gate: honkic's Lean of x64::mov_rr, mov_rm and mov_mr writes the Honk's bytes on all 19456 operand choices"
 
-# mutant <label> <file> <old> <new>: the tree with <old> replaced by <new> in <file> must fail prove.
+# mutant <label> <file> <old> <new>: the tree with <old> replaced by <new> in <file> must fail prove,
+# at the proofs. Mutations are checked JOBS at once; each writes its verdict to $TMP/verdict.<n>.
+JOBS="${JOBS:-4}"
 count=0
-mutant() {
-  local label="$1" file="$2" old="$3" new="$4"
-  rm -rf "$TMP/tree" "$TMP/mutant"
-  mkdir -p "$TMP/tree/honkc/be/x64" "$TMP/tree/honkc/demand" "$TMP/tree/machine" "$TMP/tree/verify"
-  cp "$ROOT/honkc/be/types.honk" "$TMP/tree/honkc/be/"
-  cp "$ROOT/honkc/demand/be_x64.honk" "$TMP/tree/honkc/demand/"
-  cp "$ROOT/honkc/be/x64/x64.honk" "$ROOT/honkc/be/x64/x64_enc.honk" "$TMP/tree/honkc/be/x64/"
-  cp -r "$ROOT/machine/x64" "$TMP/tree/machine/x64"
-  cp -r "$ROOT/honkic" "$TMP/tree/honkic"
-  cp -r "$ROOT/verify/proved" "$TMP/tree/verify/proved"
-  python3 - "$TMP/tree/$file" "$old" "$new" <<'PY'
+one_mutant() {
+  local n="$1" label="$2" file="$3" old="$4" new="$5" tree="$TMP/tree.$1" dir="$TMP/mutant.$1"
+  mkdir -p "$tree/honkc/be/x64" "$tree/honkc/demand" "$tree/machine" "$tree/verify"
+  cp "$ROOT/honkc/be/types.honk" "$tree/honkc/be/"
+  cp "$ROOT/honkc/demand/be_x64.honk" "$tree/honkc/demand/"
+  cp "$ROOT/honkc/be/x64/x64.honk" "$ROOT/honkc/be/x64/x64_enc.honk" "$tree/honkc/be/x64/"
+  cp -r "$ROOT/machine/x64" "$tree/machine/x64"
+  cp -r "$ROOT/honkic" "$tree/honkic"
+  cp -r "$ROOT/verify/proved" "$tree/verify/proved"
+  python3 - "$tree/$file" "$old" "$new" <<'PY' || { echo "FAIL mutation [$label]: its pattern is not in $file exactly once"; return; }
 import sys
 p, old, new = sys.argv[1:4]
 s = open(p).read()
 if s.count(old) != 1:
-    sys.exit(f"verify/proved gate: mutation pattern occurs {s.count(old)} times in {p}")
+    sys.exit(1)
 open(p, "w").write(s.replace(old, new))
 PY
   local rc=0
-  prove "$TMP/tree" "$TMP/mutant" || rc=$?
+  prove "$tree" "$dir" || rc=$?
   if [ "$rc" = 0 ]; then
-    echo "verify/proved gate: FAIL mutation [$label] SURVIVED: the proofs still pass" >&2
-    exit 1
+    echo "FAIL mutation [$label] SURVIVED: the proofs still pass"
+  elif [ "$rc" != 2 ]; then
+    echo "FAIL mutation [$label] left nothing to prove against (honkic or Lean rejects the definitions): $(grep -v "dead code" "$dir/out.txt" | head -2 | tr '\n' ' ')"
+  else
+    echo "mutation [$label] fails the proofs: $(grep -m1 -o "error.*" "$dir/proof.txt" | cut -c1-90)"
   fi
-  if [ "$rc" != 2 ]; then
-    grep -v "dead code" "$TMP/mutant/out.txt" | head -5 >&2
-    echo "verify/proved gate: FAIL mutation [$label] left nothing to prove against (honkic or Lean rejects the definitions)" >&2
-    exit 1
-  fi
+  rm -rf "$tree" "$dir"
+}
+mutant() {
   count=$((count + 1))
-  echo "verify/proved gate: mutation [$label] fails the proofs: $(grep -m1 -o "error.*" "$TMP/mutant/proof.txt" | cut -c1-90)"
+  while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do
+    wait -n || true
+  done
+  one_mutant "$count" "$@" > "$TMP/verdict.$count" 2>&1 &
 }
 
 # Miscompiles in the pass: the real encoder's source, changed.
@@ -123,6 +129,13 @@ mutant "encoder: a 16-bit move loses its operand-size prefix" honkc/be/x64/x64_e
 mutant "encoder: mov_mr writes the load's opcode" honkc/be/x64/x64_enc.honk \
   'enc_rm(c, pfx(t), wide(t), op8(t, 0x88, 0x89), src.n, m, 0, byte(t) && rex_byte(src.n));' \
   'enc_rm(c, pfx(t), wide(t), op8(t, 0x8a, 0x8b), src.n, m, 0, byte(t) && rex_byte(src.n));'
+mutant "encoder: mov_rm writes the store's opcode" honkc/be/x64/x64_enc.honk \
+  'enc_rm(c, pfx(t), wide(t), op8(t, 0x8a, 0x8b), dst.n, m, 0, byte(t) && rex_byte(dst.n));' \
+  'enc_rm(c, pfx(t), wide(t), op8(t, 0x88, 0x89), dst.n, m, 0, byte(t) && rex_byte(dst.n));'
+mutant "encoder: put32 writes its halves in the wrong order" honkc/be/x64/x64.honk \
+  '    put16(c, v);
+    put16(c, v >> 16);' '    put16(c, v >> 16);
+    put16(c, v);'
 mutant "encoder: a base of rsp or r12 gets no SIB byte" honkc/be/x64/x64_enc.honk \
   'if (v.base.n & 7) == 4 {' 'if (v.base.n & 7) == 12 {'
 mutant "encoder: the displacement byte is one too large" honkc/be/x64/x64_enc.honk \
@@ -145,11 +158,29 @@ mutant "model: a 32-bit write keeps the high half" machine/x64/state.honk \
     return val;'
 # A mistranslating honkic.
 mutant "honkic: << as >>" honkic/exprs.py '"<<": "shl"' '"<<": "shr"'
+mutant "model: the halves of four fetched bytes are joined at eight bits" machine/x64/insn.honk \
+  '    return lo | (hi << 16), true;' '    return lo | (hi << 8), true;'
+mutant "model: a load reads one byte further on" machine/x64/exec_alu.honk \
+  'return read_mem(m, effective_addr(m, a, next_rip), size);' \
+  'return read_mem(m, effective_addr(m, a, next_rip) + 1, size);'
 # A weaker reading of the statement: the theorem must not hold of it.
 mutant "statement: a 32-bit store writes the low 16 bits" verify/proved/MovMem.lean \
   '  | .I32, x => U.and x (U.lit 64 0xffffffff)' '  | .I32, x => U.and x (U.lit 64 0xffff)'
 mutant "statement: a 32-bit move keeps the high half" verify/proved/MovRR.lean \
   '    | .I32 => src.bv &&& 0xffffffff#64' \
   '    | .I32 => (old.bv &&& 0xffffffff00000000#64) ||| (src.bv &&& 0xffffffff#64)'
+
+wait
+failed=0
+for n in $(seq 1 "$count"); do
+  verdict="$(cat "$TMP/verdict.$n" 2>/dev/null || true)"
+  case "$verdict" in
+    "mutation ["*"] fails the proofs:"*) echo "verify/proved gate: $verdict" ;;
+    *) echo "verify/proved gate: ${verdict:-FAIL mutation $n gave no verdict}" >&2; failed=1 ;;
+  esac
+done
+if [ "$failed" != 0 ]; then
+  exit 1
+fi
 
 echo "verify/proved gate: passed ($THEOREMS; 19456 encodings compared; $count mutations)"
