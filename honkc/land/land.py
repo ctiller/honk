@@ -12,7 +12,12 @@ The checks follow from what the change touches (`git diff base...HEAD`):
                    be/opt, be/x64 isel and be/ra tests; every testdata
                    runner (runners.py); the generated C99 under strict
                    flags with ASan/UBSan and through libtcc (cgate.py) at
-                   each level
+                   -O0 (under what was build's default trust, which ran no
+                   optional pass, the levels gave one C, checked three
+                   times; the C of -O1 and -O2 is the suite's alone to
+                   check until
+                   tests/effects/funval_check_handled_at_passer_ok.honk
+                   compiles to C at them)
   tests/           the acceptance suite as above, and honki's
   honki/           honki test, fuzz_gate.sh and metamorphic.py
                    (docs/rules/review.md#gates)
@@ -190,7 +195,12 @@ class Run:
         prev, bins = self.honkc, []
         for i in (1, 2):
             o = d / f"s{i}"
-            argv = [prev, "build", "--stdlib", self.root / "stdlib", "honkc/main.honk", "-o", o]
+            # (--trust=unverified: nothing builds verified yet, tools 7.1.
+            # -O0, stages 6.3: what the default trust built while it only
+            # kept optional passes from running. At -O1 unverified, honkc
+            # writes an empty C file for honkc/main.honk and exits 0,
+            # 2026-12-11.)
+            argv = [prev, "build", "--trust=unverified", "-O0", "--stdlib", self.root / "stdlib", "honkc/main.honk", "-o", o]
             p = self.sh(argv, secs=1800, need=9, tag=f"fixed-point stage {i}")
             if p.returncode != 0:   # (killed for memory, say: honk.slice is shared) again at once, not after the rest
                 say(f"{self.side} fixed-point stage {i} exit {p.returncode}; building it again:\n  "
@@ -228,7 +238,8 @@ class Run:
             os.utime(exe.parent)
             return exe
         tmp = Path(tempfile.mkdtemp(prefix="land-honki-")) / "honki"
-        p = self.sh([self.honkc, "build", "--admit", "--stdlib", self.root / "stdlib", "honki/driver/main.honk",
+        p = self.sh([self.honkc, "build", "--admit", "--trust=unverified", "-O0", "--stdlib", self.root / "stdlib",
+                     "honki/driver/main.honk",
                      "-o", tmp], tag="honki build", need=5)
         if p.returncode != 0 or not tmp.exists():
             shutil.rmtree(tmp.parent, ignore_errors=True)
@@ -337,7 +348,7 @@ def plan(changed):
                  ("isel", lambda r: r.program("isel", "honkc/be/x64/isel_test.honk")),
                  ("ra", lambda r: r.program("ra", "honkc/be/ra/test.honk")),
                  ("runners", lambda r: r.runners())]
-        jobs += [(f"c-{m}{lv}", lambda r, m=m, lv=lv: r.cgate(m, lv)) for m in ("sanitize", "jit") for lv in LEVELS]
+        jobs += [(f"c-{m}-O0", lambda r, m=m: r.cgate(m, "-O0")) for m in ("sanitize", "jit")]
     if hk:
         jobs += [("honki", lambda r: r.honki()), ("honki-fuzz", lambda r: r.fuzz())]
     # cargo test's repo gates read docs/, tests/ and every .honk file, not

@@ -16,6 +16,12 @@ enum Color {
     Never,
 }
 
+/// honk0 verifies no pass and has no reference runtime (tools §7.6).
+#[derive(Clone, Copy, ValueEnum)]
+enum Trust {
+    Unverified,
+}
+
 #[derive(ClapParser)]
 #[command(
     name = "honk0",
@@ -26,6 +32,9 @@ struct Cli {
     /// Every proof is assumed (stages §6.2); honk0 always runs this way
     #[arg(long, global = true)]
     admit: bool,
+    /// Unverified passes may run; honk0 always runs this way
+    #[arg(long, global = true, value_enum, value_name = "trust")]
+    trust: Option<Trust>,
     /// The standard library to resolve against
     #[arg(long, global = true, value_name = "dir")]
     stdlib: Option<String>,
@@ -259,6 +268,7 @@ fn main() -> ExitCode {
     }
     let cli = Cli::parse();
     let _ = cli.admit; // accepted as written; honk0 always admits (stages §6.2)
+    let _ = cli.trust; // accepted as written; honk0's builds are unverified (tools §7.6)
     // A panic is an internal compiler error: `internal error: <message>` and
     // status 3 (tools §7.3), never a bare panic trace. The hook only
     // records where it happened; the test runner catches its own cases'.

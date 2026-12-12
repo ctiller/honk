@@ -12,7 +12,8 @@ use rayon::prelude::*;
 use crate::baseline::Failure;
 use crate::frontmatter::{Frontmatter, split_frontmatter};
 
-/// honkc's commands and options that tools §7.6 leaves out of honk0's.
+/// honkc's commands and options that tools §7.6 leaves out of honk0's
+/// (and `--trust=verified`, of `--trust`'s two values).
 const OUTSIDE_SUBSET: &[&str] = &["obligations", "generate-fuzzers", "lsp", "--message-format"];
 
 /// Whether honk0 runs a case with this command line: the words before a
@@ -21,7 +22,7 @@ const OUTSIDE_SUBSET: &[&str] = &["obligations", "generate-fuzzers", "lsp", "--m
 pub fn in_subset(command: &[String]) -> bool {
     command.iter().take_while(|w| *w != "--").all(|w| {
         let word = w.split_once('=').map_or(w.as_str(), |(k, _)| k);
-        !OUTSIDE_SUBSET.contains(&word)
+        !OUTSIDE_SUBSET.contains(&word) && w != "--trust=verified"
     })
 }
 

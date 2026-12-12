@@ -31,7 +31,7 @@ def main():
         run(sys.executable, ROOT / 'web/checks' / (name + '.py'), *arguments)
 
     for name in ['crypto', 'crypto_tool', 'rsa', 'hpack', 'socket_effects', 'socket_native', 'roundtrip']:
-        run(compiler, 'build', '--backend', 'x64',
+        run(compiler, 'build', '--trust=unverified', '-O0', '--backend', 'x64',
             ROOT / 'web/checks' / (name + '.honk'), '-o', output / name)
     run(output / 'roundtrip')
     check('demands', '--compiler', compiler)

@@ -76,8 +76,8 @@ constrain each pass as it is written (proofs §4.4):
    builds the first `honkc` binary; `build/honkc0 test` runs the full
    acceptance and proof suites.
 3. **Stages 2 and 3 (`honkc` fixed point)**:
-   `build/honkc0 build honkc/main.honk -o build/honkc` and
-   `build/honkc build honkc/main.honk -o build/honkc_stage3` produce
+   `build/honkc0 build --trust=unverified -O0 honkc/main.honk -o build/honkc` and
+   `build/honkc build --trust=unverified -O0 honkc/main.honk -o build/honkc_stage3` produce
    byte-identical C99 and DAG-shared proof artifacts, verified by both
    `honkc` and `crates/lean-kernel`.
 4. **`honki`**: the binary built from `honki/driver/` by `honkc` runs the

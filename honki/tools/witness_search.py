@@ -119,7 +119,7 @@ def run(src, mode, tag):
         f.write(src)
     if os.path.exists(exe):
         os.remove(exe)
-    b = subprocess.run([HONKC, "build", mode, path, "-o", exe, "--stdlib", os.path.join(REPO, "stdlib")],
+    b = subprocess.run([HONKC, "build", "--trust=unverified", "-O0", mode, path, "-o", exe, "--stdlib", os.path.join(REPO, "stdlib")],
                        capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120, cwd=d)
     if not os.path.exists(exe):
         err = [l for l in b.stderr.splitlines() + b.stdout.splitlines() if "warning" not in l]

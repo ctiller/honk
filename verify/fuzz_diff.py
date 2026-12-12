@@ -83,11 +83,11 @@ def build_backends(
         ("honki", [honki, "run", "--stdlib", stdlib]),
     ]
     if reference_rt:
-        bs.append(("ref", [honkc, "run", "--stdlib", stdlib, "--backend", "honki", f"--reference-rt={reference_rt}"]))
+        bs.append(("ref", [honkc, "run", "--stdlib", stdlib, "--backend", "honki", "--trust=unverified", f"--reference-rt={reference_rt}"]))
     bs += [
-        ("c-O0", [honkc, "run", "--stdlib", stdlib, "-O0", "--trust=verified"]),
-        ("ir-O0", [honkc, "run", "--stdlib", stdlib, "--backend", "ir", "-O0", "--trust=verified"]),
-        ("x64-O0", [honkc, "run", "--stdlib", stdlib, "--backend", "x64", "-O0", "--trust=verified"]),
+        ("c-O0", [honkc, "run", "--stdlib", stdlib, "-O0", "--trust=unverified"]),
+        ("ir-O0", [honkc, "run", "--stdlib", stdlib, "--backend", "ir", "-O0", "--trust=unverified"]),
+        ("x64-O0", [honkc, "run", "--stdlib", stdlib, "--backend", "x64", "-O0", "--trust=unverified"]),
         ("x64-O2", [honkc, "run", "--stdlib", stdlib, "--backend", "x64", "-O2", "--trust=unverified"]),
     ]
     if not fast:

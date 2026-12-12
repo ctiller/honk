@@ -24,6 +24,6 @@ SRC=fuzz_main_$$.honk
 trap 'rm -rf "$T" "$R/honki/$SRC"' EXIT
 cd "$R/honki"
 cap 4G timeout 300 "$HONKC" generate-fuzzers honki.honk -o "$SRC" --stdlib "$STDLIB"
-cap 12G timeout 1800 "$HONKC" build --admit "$SRC" -o "$T/fuzz" --stdlib "$STDLIB" 2>&1 | grep -v ': warning: ' || true
+cap 12G timeout 1800 "$HONKC" build --admit --trust=unverified -O0 "$SRC" -o "$T/fuzz" --stdlib "$STDLIB" 2>&1 | grep -v ': warning: ' || true
 [ -x "$T/fuzz" ] || { echo "fuzz_gate: the fuzz program did not build" >&2; exit 1; }
 cap 4G timeout 900 "$T/fuzz" all "$SAMPLES" "$SEED"

@@ -69,7 +69,7 @@ build() {
   local p=$1 n=$2 cfg=$3 exe=$O/$2.$3.exe
   rm -f $exe
   if [ $cfg = c ]; then
-    $CAP 10G timeout 1200 $H build $p -o $exe </dev/null > $O/$n.$cfg.build 2>&1
+    $CAP 10G timeout 1200 $H build --trust=unverified -O0 $p -o $exe </dev/null > $O/$n.$cfg.build 2>&1
     return
   fi
   local extra=()
@@ -79,7 +79,7 @@ build() {
     all) extra=(-O2);;
     admit) extra=(-O2 --admit);;
   esac
-  $CAP 10G timeout 1200 $H build --backend x64 "${extra[@]}" $p -o $exe </dev/null > $O/$n.$cfg.build 2>&1
+  $CAP 10G timeout 1200 $H build --trust=unverified --backend x64 "${extra[@]}" $p -o $exe </dev/null > $O/$n.$cfg.build 2>&1
 }
 
 printf "%-16s" program

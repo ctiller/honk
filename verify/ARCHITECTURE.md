@@ -7,16 +7,19 @@ gives the same program. This file says how far that is established.
 
 | Configuration | Agreement with `honki` | Why |
 |---|---|---|
-| `--backend honki` (`build`, `run`) | by construction, for the runs `honki` defines | the executable is `honki` (§2) |
-| every lowering backend (C, `be/ir`, x64, a64, spv), every `-O`, either `--trust` | **not verified** | tested, and checked for known bug classes (§3) |
+| `--trust=verified` (`build`'s default) | nothing is built or run | no pass that lowers a program is verified, so the command is refused (tools §7.1) |
+| `--trust=unverified`: every lowering backend (C, `be/ir`, x64, a64, spv), every `-O` | **not verified** | tested, and checked for known bug classes (§3) |
+| `--trust=unverified --backend honki` (`build`, `run`) | by construction, for the runs `honki` defines | the executable is `honki` (§2); an oracle, not compiled code, so not verified either |
 
-`--trust=verified` keeps unverified rewrite passes from running (targets
-§5.3). It says nothing about lowering and code generation: no proof here
-covers a lowering backend.
+`--trust=verified` means verified passes that emit machine code proved to
+match `honki` (tools §7.1). It is hard: what those passes do not cover is
+refused, never built by an unverified pass under the verified name. Today
+they cover nothing: no proof here covers a lowering backend.
 
 ## 2. `--backend honki`: agreement by construction
 
-`honkc build --backend honki p.honk` checks `p` with `honkc`, for its
+`honkc build --trust=unverified --backend honki p.honk` checks `p` with
+`honkc`, for its
 diagnostics, then has the reference runtime (`honkc/reference/`) write the
 executable: the runtime's own bytes, then the answers the file system gave
 `honki`'s loader for `p` (the bundle). The runtime is the `honki` library,
@@ -60,7 +63,7 @@ What it rests on, none of it proved:
 | Evidence | What it is | What it is not |
 |---|---|---|
 | Helper lemmas (`verify/proofs/*.honk`, `bv_decide`) | universal facts about small real functions: `hval`'s integer rules, x64 encodings, frame layout, cores of `ra::check` and the validators | nothing about lowering statements, calls, returns, `defer`, handlers or memory |
-| Per-compilation validators (`be/lower/validate*`, `x64::validate_plain_isel`, `ra::check`, `x64::validate_plain_emit`) | run on every x64 build at `-O0` or `--trust=verified`; reject known bug classes (a missing check, a wrong opcode, a bad allocation, wrong bytes) | no soundness proof against the code; `validate_plain_lower` checks no control flow |
+| Per-compilation validators (`be/lower/validate*`, `x64::validate_plain_isel`, `ra::check`, `x64::validate_plain_emit`) | run on every x64 build at `-O0`; reject known bug classes (a missing check, a wrong opcode, a bad allocation, wrong bytes) | no soundness proof against the code; `validate_plain_lower` checks no control flow |
 | Lean files (`verify/lean/`) | theorems about models written by hand, each step's simulation a hypothesis | not connected to `honkc`'s code or to `honki` |
 | Lean over the code (`verify/proved/`, by `honkic`, targets §5.1) | `mov_rr_moves`: for every width, register pair and machine state, what `x64::mov_rr` writes, run by one `x64m::step`, moves the register and changes nothing else; the real functions, checked by Lean's kernel | one instruction, alone in memory; no pass, no function's code |
 | `--verify-cert` | a record that the validators reported no error | not a certificate of refinement |
@@ -130,11 +133,3 @@ interpreter names they mention: 0
 ## 5. Toward a verified compiler
 
 The goal, where the work stands and what is next: [ROADMAP.md](ROADMAP.md).
-
-* `honki` alone answering `Stdio`, `Fs`, `Env` and `Process` from the tape
-  (targets §5.5), so that a reference executable's run can be recorded as
-  a tape and replayed by `honki run`.
-* Specializing the runtime to its program (targets §5.3's aim), each step
-  justified against `honki`'s code.
-* `honkic` reading `honki`, so that a proof is about `honki`'s code and not
-  a model of it (it reads `machine/x64` and the x64 encoder today).

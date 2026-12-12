@@ -13,9 +13,10 @@ not is marked BAD and left out of every comparison.
   C++     bench/cpp/<file> with -O2 -std=c++20 -DBENCH_N=n -DVARIANT=v
           -pthread -lm -ldl, by g++ and by clang++;
   Rust    rustc -O -C codegen-units=1, when Goose's bench/rust exists;
-  Honk    bench/honk/<file>.honk through honkc: `honkc build` (the C
-          path) as honk-c; `honkc build --backend x64 -o <exe>` with build's
-          defaults (-O1, proven facts; --trust=verified) as honk-x64, at
+  Honk    bench/honk/<file>.honk through honkc, all --trust=unverified
+          (nothing builds verified yet): `honkc build -O0` (the C
+          path) as honk-c; `honkc build --backend x64 -o <exe>` at build's
+          default level (-O1, proven facts) as honk-x64, at
           -O2 (facts of any evidence) as honk-x64-all, and at -O2 with
           --admit as honk-x64-admit.
 
@@ -264,11 +265,12 @@ class Harness:
         c = HONK_CFGS[cfg]
         log = f"{exe}.log"
         if c["kind"] == "c":
-            ok = run_log([self.honkc, "build", src, "-o", exe], log, cap="10G")
+            ok = run_log([self.honkc, "build", "--trust=unverified", "-O0", src, "-o", exe], log, cap="10G")
             return (exe, None) if ok else (None, "honkc build failed")
-        # What `honkc build --backend x64` makes, with build's defaults
-        # (tools §7.1: --trust=verified, and -O1 unless the row names a level).
-        argv = [self.honkc, "build", "--backend", "x64"] + c["level"] + (["--admit"] if c["admit"] else [])
+        # What `honkc build --trust=unverified --backend x64` makes
+        # (nothing builds verified yet, tools §7.1), at -O1 unless the row
+        # names a level.
+        argv = [self.honkc, "build", "--trust=unverified", "--backend", "x64"] + c["level"] + (["--admit"] if c["admit"] else [])
         ok = run_log(argv + [src, "-o", exe], log, cap="10G")
         return (exe, None) if ok and Path(exe).exists() else (None, "honkc x64 build failed")
 
@@ -399,7 +401,7 @@ def report(state, path):
     W.append(f"* Times are the best of {state['reps']} whole-process wall clocks after "
              f"{state['warmups']} discarded warm-up run(s); memory is the largest peak RSS. "
              "Each run is in its own memory-capped scope; nothing is pinned.")
-    W.append("* Honk rows: `honk-c` is `honkc build` (the C path); `honk-x64` is honkc's own "
+    W.append("* Honk rows, all `--trust=unverified`: `honk-c` is `honkc build -O0` (the C path); `honk-x64` is honkc's own "
              "x64 backend at -O1 (proven facts); `-all` is -O2 (facts of any evidence); "
              "`-admit` is -O2 with `--admit`.\n")
     # Aggregate.

@@ -66,26 +66,27 @@ No pass is proved. One theorem is proved about a pass's function. On
 * `--backend honki` builds a reference executable (`honki` plus the
   program, the platform its host): an oracle, checked by
   `verify/reference_gate.sh`.
-* `--trust=verified` is still soft on `main`: it only keeps optional
-  passes from running.
+* `--trust=verified` is hard (tools §7.1; `honkc/driver/stage_build.honk`
+  `unproved`): `build` and `run` under it check the program and refuse,
+  `test` refuses at once, the reference backend included, and
+  `verify/reference_gate.sh` checks that nine verified command lines
+  build, write and run nothing. What builds says `--trust=unverified`; the
+  stage chain adds `-O0`. Open, in `docs/findings/`:
+  `lower-under-verified-trust.md`, `verified-refusal-and-sorry-count.md`,
+  `build-default-trust-no-case.md`.
 * `verify/lean/` holds hand-written models, connected to no code.
 
-In flight, on `origin`:
-
-| Branch | What | State |
-|---|---|---|
-| `hard-verified` | `--trust=verified` checks the program and refuses to build, run or test; tools §7.1, targets §5.3, stages §6.3, tools §7.6; tooling says `--trust=unverified -O0` | review survived, with three findings in `docs/findings/`; landing once its gates pass on the rebased tree |
+Nothing is in flight on `origin`.
 
 ## Next, in order
 
-1. **Land `hard-verified`**.
-2. **The code of a loaded program.** `mov_rr_moves` asks that the
+1. **The code of a loaded program.** `mov_rr_moves` asks that the
    machine's window at `rip` start with the instruction (`CodeAt`). Prove
    once, over `x64m::find_byte`, `peek_exec` and `window`, that a machine
    whose executable region holds bytes `b` at an address has them in its
    window there; then `CodeAt` follows for every instruction of a loaded
    function.
-3. **Each `-O0` instruction family** the same way, against the VCode
+2. **Each `-O0` instruction family** the same way, against the VCode
    interpreter's step (`honkc/be/x64/vcode_interp.honk`).
    `verify/proved/MovMem.lean` is the pattern for an operand that is not
    known, and `Disp.lean` joins the decoder's displacement to the
@@ -95,16 +96,16 @@ In flight, on `origin`:
    now does, so that the kernel carries it), `lea`, pushes and pops,
    jumps and calls. Then what `x64m::read_mem` and
    `write_mem` do, over a layout, proved once.
-4. **A function's code**: labels, fixups, frames, calls, traps, so that
+3. **A function's code**: labels, fixups, frames, calls, traps, so that
    `validate_plain_emit` accepting implies the bytes simulate the
    allocated VCode.
-5. **`ra::check` sound**, then **`validate_plain_isel` sound**, each
+4. **`ra::check` sound**, then **`validate_plain_isel` sound**, each
    against the interpreters it sits between.
-6. **Lowering to `be/ir`** from the program as `honki`'s checker
+5. **Lowering to `be/ir`** from the program as `honki`'s checker
    elaborates it, rule for rule from `honki/run`: integers, locals,
    `if`/`while`, calls and returns first; then arrays and slices, effects
    and handlers, `defer` and unwinding, generics, floats.
-7. **Composition**, and `--trust=verified` building exactly what the
+6. **Composition**, and `--trust=verified` building exactly what the
    composed theorem covers.
 
 Each step lands with its gate (`verify/proved/gate.sh` for Lean): breaking

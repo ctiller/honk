@@ -32,7 +32,7 @@ def main():
         errs = []
         with tempfile.TemporaryDirectory() as d:
             exe = Path(d) / "x"
-            p = subprocess.run([a.honkc, "build", "--facts", "--checks", "--stdlib", a.stdlib, str(case), "-o", str(exe)],
+            p = subprocess.run([a.honkc, "build", "--trust=unverified", "-O0", "--facts", "--checks", "--stdlib", a.stdlib, str(case), "-o", str(exe)],
                                capture_output=True, text=True, env=env)
             if p.returncode != 0:
                 errs.append(f"build exit {p.returncode}: {p.stderr[-600:]}")
