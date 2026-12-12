@@ -4,14 +4,14 @@ A kernel replaced in place by a new image (a live kernel update) keeps
 state the next image must use where it lies, quickly: ideally without work
 proportional to its size. Handler storage exists only for its `with`
 region (`docs/design/03.7-capability-instances.md`), and state using
-pool-relative references has no route into a new image: `from_bytes` on a
-type holding one is a compile error
+pool-relative references reaches a new image only rebuilt from flat
+values: `from_bytes` on a type holding one is a compile error
 (`docs/design/language/12-builtins-and-stdlib.md`), and foreign calls
 cannot take types naming a capability pool (§3.7). Flat values can be used
 in place when a foreign caller passes them to an `export fn`
 (`docs/design/language/07.11-c-exports.md`;
-`docs/findings/address-to-reference.md`), and self-relative data comes back
-through `from_bytes` only as a copy, after every offset is validated
+`docs/findings/address-to-reference.md`), and self-relative data comes
+back through `from_bytes` only as a copy, after every offset is validated
 (`docs/design/language/03.9-relative-references.md`;
 `docs/design/language/09.4-type-safe-reuse.md`).
 

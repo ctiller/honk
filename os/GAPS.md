@@ -110,15 +110,15 @@ naming neither is implementation work.
 
 13. **No storage outlives its program.** Handler storage lasts for its
     `with` region (`docs/design/03.7-capability-instances.md`). A shard
-    built on pool-relative references has no route into a new image:
-    `from_bytes` rejects such types at compile time
+    built on pool-relative references reaches a new image only rebuilt from
+    flat values: `from_bytes` rejects such types at compile time
     (`docs/design/language/12-builtins-and-stdlib.md`) and foreign calls
     cannot take types naming a pool. Flat values can be used in place
     through exports (gap 12); self-relative data comes back through
     `from_bytes` only as a validated copy
     (`docs/design/language/03.9-relative-references.md`). The handover
-    (DESIGN.md §3), aiming at O(1), needs the next image to use a VM's
-    shard in place. Milestone 4. `docs/findings/storage-outliving-program.md`.
+    (DESIGN.md §3), aiming at O(1), needs the next image to use a VM's shard
+    in place. Milestone 4. `docs/findings/storage-outliving-program.md`.
 
 ## Base guest and self-hosting
 
