@@ -112,9 +112,11 @@ naming neither is implementation work.
     `with` region (`docs/design/03.7-capability-instances.md`). A shard
     built on pool-relative references reaches a new image only rebuilt from
     flat values: `from_bytes` rejects such types at compile time
-    (`docs/design/language/12-builtins-and-stdlib.md`) and foreign calls
-    cannot take types naming a pool. Flat values can be used in place
-    through exports (gap 12); self-relative data comes back through
+    (`docs/design/language/12-builtins-and-stdlib.md`) and a pool, a
+    resizable array, cannot be an export parameter (language §7.11; whether
+    an export may take a pool-typed index is
+    `docs/findings/export-pool-typed-parameter.md`). Flat values can be used
+    in place through exports (gap 12); self-relative data comes back through
     `from_bytes` only as a validated copy
     (`docs/design/language/03.9-relative-references.md`). The handover
     (DESIGN.md §3), aiming at O(1), needs the next image to use a VM's shard
