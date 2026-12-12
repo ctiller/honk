@@ -12,6 +12,7 @@ model; [gate.sh](gate.sh) fails when a miscompile is put into the pass.
 |---|---|---|
 | `Proofs.mov_rr_moves` ([MovRR.lean](MovRR.lean)) | for every width of a general register (8, 16, 32, 64 bits), every pair of the 16 registers and every machine that takes a step and has at its `rip` the bytes `x64::mov_rr` writes for the move: one `x64m::step` leaves the destination with the moved value (`movSpec`), passes the instruction, spends one unit of fuel, and changes nothing else | `x64::mov_rr` and what it calls (`honkc/be/x64/x64_enc.honk`, `x64.honk`); `x64m::step` and what it calls (`machine/x64/`) |
 | `Proofs.mov_rr_alone` | its conditions can be met: a machine that holds the move alone, at `CODE_BASE`, is such a machine | the same, and `x64m::window` |
+| `Proofs.mov_mr_stores8` ([MovMem.lean](MovMem.lean)) | for every width, base register `b`, register `r`, displacement that is not zero and fits a byte, and every machine that takes a step and has at its `rip` the bytes `x64::mov_mr` writes for `mov [b + disp], r`: one `x64m::step` is `storeMem`: the low bits of `r` written by `x64m::write_mem` at `b` plus the displacement, `rip` past the instruction where the write succeeds, and nothing else | `x64::mov_mr`, `enc_rm`, `amode` and what they call; `x64m::step` and what it calls, down to `write_mem`, which is not unfolded |
 | `Proofs.step_decoded` ([Step.lean](Step.lean)) | for any machine that takes a step and any window `f` that decodes: where `x64m::window` gives `f` at `rip`, a step executes what `f` decodes to | `x64m::step`, `decode`, `window`, `decode_window`, `exec_insn` |
 
 "Has the bytes at its `rip`" is `CodeAt`: `x64m::window` at `rip` starts
@@ -45,6 +46,16 @@ and register (`fin16`): 1024 runs, about a minute. Where the model
 computes a value in other words than the statement's (`movModel` and
 `movSpec`), a lemma about bit vectors joins them.
 
+Where an operand is not known (a displacement), the encoder's tests of it
+are first rewritten from hypotheses, by `simp only` over the few functions
+that make them; its bytes are unknown bytes of the window, which the
+kernel carries through the decoder (honkic writes a conditional that
+computes nothing checked as a term, so that it can); and what the decoder
+makes of them is joined to the operand by a lemma (`disp8_low8`: checked
+on all 256 bytes, and arithmetic). A read or write of memory is stated
+through the model's own `read_rm` and `write_rm`, which the kernel leaves
+standing.
+
 That works because `x64m::decode_window` reads a window of bytes and no
 machine (`machine/x64/insn.honk`), and `step_decoded`, proved once by
 ordinary rewriting over the small functions around it, carries a fact
@@ -62,6 +73,6 @@ join it with `step_decoded`, and add mutations of its encoder to
 ## Running
 
 `bash verify/proved/gate.sh` (needs `lean` 4.33 and a built `honk0`; about
-10 minutes): the proofs, 19,456 encodings compared, and mutations that
-must each fail at the proof: four miscompiles in the encoder's source,
-three wrong models, a mistranslating `honkic`, and a weaker statement.
+20 minutes): the proofs, 19,456 encodings compared, and mutations that
+must each fail at the proof: seven miscompiles in the encoder's source,
+four wrong models, a mistranslating `honkic`, and two weaker statements.

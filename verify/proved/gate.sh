@@ -17,7 +17,8 @@ trap 'rm -rf "$TMP"' EXIT
 
 MODEL="state flags insn softfloat decode_sse decode exec_alu exec_sse exec"
 ENCODER="honkc/be/types.honk honkc/demand/be_x64.honk honkc/be/x64/x64.honk honkc/be/x64/x64_enc.honk"
-THEOREMS="Proofs.mov_rr_moves Proofs.mov_rr_alone"
+PROOFS="MovRR MovMem"
+THEOREMS="Proofs.mov_rr_moves Proofs.mov_rr_alone Proofs.mov_mr_stores8"
 AXIOMS="propext Quot.sound Classical.choice"
 
 # prove <tree> <dir>: builds honkic's Lean of <tree>'s sources and checks <tree>'s proofs in <dir>.
@@ -32,10 +33,13 @@ prove() {
   for m in Honk X64m X64enc Kernel Step; do
     (cd "$dir" && LEAN_PATH="$dir" timeout 900 "$LEAN" -o "$m.olean" "$m.lean") >> "$dir/out.txt" 2>&1 || return 1
   done
-  (cd "$dir" && LEAN_PATH="$dir" timeout 1800 "$LEAN" MovRR.lean) > "$dir/proof.txt" 2>&1 || return 2
-  if grep -q "error\|sorry" "$dir/proof.txt"; then
-    return 2
-  fi
+  : > "$dir/proof.txt"
+  for m in $PROOFS; do
+    (cd "$dir" && LEAN_PATH="$dir" timeout 1800 "$LEAN" -o "$m.olean" "$m.lean") >> "$dir/proof.txt" 2>&1 || return 2
+    if grep -q "error\|sorry" "$dir/proof.txt"; then
+      return 2
+    fi
+  done
   for m in $THEOREMS; do
     local line
     line="$(tr '\n' ' ' < "$dir/proof.txt" | sed -n "s/.*'$m' depends on axioms: \[\([^]]*\)\].*/\1/p")"
@@ -51,7 +55,7 @@ if ! prove "$ROOT" "$TMP/real"; then
   echo "verify/proved gate: FAIL Lean does not accept the proofs" >&2
   exit 1
 fi
-echo "verify/proved gate: Lean's kernel accepts $THEOREMS over the real x64::mov_rr and x64m::step"
+echo "verify/proved gate: Lean's kernel accepts $THEOREMS over the real x64::mov_rr, x64::mov_mr and x64m::step"
 
 # honkic's Lean of the encoders writes what the Honk writes: on mov_rr's whole domain, and on mov_rm's and
 # mov_mr's for every width, register and base register with nine displacements.
@@ -116,7 +120,18 @@ mutant "encoder: a 16-bit move loses its operand-size prefix" honkc/be/x64/x64_e
   '    return if t == be::Ty.I16 {
         0x66' '    return if t == be::Ty.I8 {
         0x66'
+mutant "encoder: mov_mr writes the load's opcode" honkc/be/x64/x64_enc.honk \
+  'enc_rm(c, pfx(t), wide(t), op8(t, 0x88, 0x89), src.n, m, 0, byte(t) && rex_byte(src.n));' \
+  'enc_rm(c, pfx(t), wide(t), op8(t, 0x8a, 0x8b), src.n, m, 0, byte(t) && rex_byte(src.n));'
+mutant "encoder: a base of rsp or r12 gets no SIB byte" honkc/be/x64/x64_enc.honk \
+  'if (v.base.n & 7) == 4 {' 'if (v.base.n & 7) == 12 {'
+mutant "encoder: the displacement byte is one too large" honkc/be/x64/x64_enc.honk \
+  '    if md == 1 {
+        put8(c, disp);' '    if md == 1 {
+        put8(c, disp + 1);'
 # A wrong machine model.
+mutant "model: an address through rbp leaves the register out" machine/x64/insn.honk \
+  '        if a.has_base {' '        if a.has_base && a.base != 5 {'
 mutant "model: the decoder takes ModRM.reg from the r/m bits" machine/x64/insn.honk \
   '    reg_out = modrm_reg(b, rex_r);' '    reg_out = modrm_rm(b, rex_r);'
 mutant "model: a fetched byte is not counted" machine/x64/insn.honk \
@@ -131,6 +146,8 @@ mutant "model: a 32-bit write keeps the high half" machine/x64/state.honk \
 # A mistranslating honkic.
 mutant "honkic: << as >>" honkic/exprs.py '"<<": "shl"' '"<<": "shr"'
 # A weaker reading of the statement: the theorem must not hold of it.
+mutant "statement: a 32-bit store writes the low 16 bits" verify/proved/MovMem.lean \
+  '  | .I32, x => U.and x (U.lit 64 0xffffffff)' '  | .I32, x => U.and x (U.lit 64 0xffff)'
 mutant "statement: a 32-bit move keeps the high half" verify/proved/MovRR.lean \
   '    | .I32 => src.bv &&& 0xffffffff#64' \
   '    | .I32 => (old.bv &&& 0xffffffff00000000#64) ||| (src.bv &&& 0xffffffff#64)'
