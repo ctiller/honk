@@ -126,6 +126,8 @@ interpreter names they mention: 0
 
 ## 5. Toward a verified compiler
 
+The goal, where the work stands and what is next: [ROADMAP.md](ROADMAP.md).
+
 * `honki` alone answering `Stdio`, `Fs`, `Env` and `Process` from the tape
   (targets §5.5), so that a reference executable's run can be recorded as
   a tape and replayed by `honki run`.
