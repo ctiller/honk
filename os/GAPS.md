@@ -18,7 +18,7 @@ a finding is implementation work.
    or flag exists. A kernel needs its object, the boot shim and a kernel
    runtime linked by `ld` with a linker script it controls.
    `os-freestanding-target`.
-2. **M1. `lower(p)` lowers only `main` to `HostC`.** Every other program and
+2. **`lower(p)` lowers only `main` to `HostC`.** Every other program and
    target reports "honkc does not lower … yet"
    (`honkc/driver/lower_sites.honk:250-260`), with the CPU export contract
    open in `docs/findings/lower-cpu-export-contract.md`. Until it lands a

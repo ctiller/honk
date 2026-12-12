@@ -16,5 +16,8 @@ needs its shard on each of them, and the global shard is used by all.
   for exit handling), with the global shard changed only by messages.
 * **Single CPU** until milestone 6 and decide then.
 
-Also: does `thread_spawn` on the kernel target start an application
+Also: how does a change to another VM's shard (a grant or revocation
+started while handling one VM, `os/DESIGN.md` §2) reach it: a request the
+other VM's kernel code applies in its own mm, or a temporary mapping of
+that shard? Does `thread_spawn` on the kernel target start an application
 processor, and are vCPUs pinned to physical CPUs or scheduled?

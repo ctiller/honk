@@ -14,7 +14,7 @@ Options:
    without validation, an assumption like `extern fn … / {}`, with the
    invariant shown by the kernel that wrote it (a proof both images check).
 2. **Lazy validation**: `from_bytes` per shard at its VM's first exit after
-   the handover, costing that VM one O(shard) exit.
+   the handover, costing that VM one O(shard) exit that it may notice.
 3. **Persistent storage in the language**: a handler whose storage lives in
    given frames and outlives the program that installed it, with its
    type's layout and invariants as the contract between images.

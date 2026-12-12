@@ -1,15 +1,16 @@
 # A hypervisor OS in Honk: design proposal
 
-Status: proposal for review. Fixed by Craig:
+Status: proposal for review. From Craig:
 
 * A small hypervisor built for VMs.
 * Exokernel-style delegation: the kernel multiplexes and protects hardware,
   and the delegatees use what they are given directly.
 * Serializable state, so the host boots a new kernel without restarting its
-  VMs. A **handover** takes O(1) time, independent of the number of VMs and
-  their memory, pauses VMs under 1 ms, and is otherwise unseen by them.
-* State is sharded: each VM has its own address space (mm) in the kernel,
-  isolating its state across a handover.
+  VMs (a **handover**). His stated ideal: an O(1) handover under 1 ms that
+  VMs do not notice. Whether that is a bound or a target, and what may be
+  traded for it, is `os-handover-scope`; this design aims at it.
+* Shard things: a separate address space (mm) per VM in the kernel, to
+  isolate its state across a handover.
 
 Everything else is proposed. Every choice with real alternatives is an open
 finding (`docs/findings/os-*.md`), named where it arises. What Honk and
@@ -65,7 +66,9 @@ Kernel state is split so that nothing global grows with the VMs:
   The bare-metal handler executes it and a model handler simulates it, so
   kernel logic runs in `honki` and hosted tests (as effects §3.5 lets a
   handler stand in for the platform), and a row says which hardware a
-  function can touch.
+  function can touch. Whether instructions and device registers are
+  capability members or plain builtins is open in
+  `os-privileged-instructions` and `os-mmio-and-physical-memory`.
 * **State in handler storage.** Honk has no mutable globals (language
   §11.1), so a shard is the storage of the handlers the kernel installs for
   it. How that storage survives the kernel image that made it is
@@ -91,12 +94,14 @@ In Aegis's terms:
 * **Exposure**: a VM can read which physical resources it holds.
 
 What a VM may be granted (dedicated cores or time slices, contiguity,
-vectors) is `os-vmm-placement` and `os-smp-model`.
+vectors) is `os-vmm-placement` and `os-smp-model`. A grant or revocation
+started while handling one VM changes another VM's shard, which §1 does not
+map there; how that change reaches the other shard is `os-smp-model`.
 
 ## 3. Handover
 
-O(1) and under 1 ms rules out any step proportional to VMs, vCPUs on other
-CPUs, or memory during the pause. So:
+To aim at the ideal, the pause does no work proportional to VMs or memory,
+and work before it does none proportional to VMs:
 
 * **State is always in handover form.** Nothing is serialized in the
   pause: every shard already lies in place in a format the next kernel
@@ -109,11 +114,12 @@ CPUs, or memory during the pause. So:
   guest drives); interrupts arriving in the pause wait in posted-interrupt
   descriptors.
 * **Slow work comes first.** While VMs run, the old kernel loads and checks
-  the new image and maps it into every mm.
+  the new image and maps it at a second kernel slot. Every mm shares the
+  kernel region's page tables, so that mapping is made once, not per VM.
 
 Sequence:
 
-1. **Prepare** (VMs running): load, check and map the new image.
+1. **Prepare** (VMs running): load, check and map the new image once.
 2. **Pause**: an IPI makes every CPU exit its guest, store the vCPU state
    the hardware keeps in registers (and `VMCLEAR` where the VMCS is
    opaque), and jump to the new image's per-CPU entry with the global

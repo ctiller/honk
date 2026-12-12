@@ -2,8 +2,9 @@
 
 `docs/design/05.6-targets-and-shaders.md` says CPU targets supply the
 `Check`, `Abort`, `Os`, `Foreign` and `Thread` defaults and emit
-`gs_*`/`hk_*` externals on demand; language §10.4 and §13.4
-(`docs/design/language/10-compilation-model.md`) have the runtime reserve
+`gs_*`/`hk_*` externals on demand; language §10.4
+(`docs/design/language/10-compilation-model.md`) and §13.4
+(`docs/design/language/13-c-representation.md`) have the runtime reserve
 data stacks as address-space regions with guard gaps, committed on demand.
 On bare metal no OS provides these (details in `os/GAPS.md`).
 
