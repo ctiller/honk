@@ -35,12 +35,16 @@ No pass is proved. One theorem is proved about a pass's function. On
   honkic's Lean of the real functions. `Proofs.mov_rr_moves`: for every
   integer width, register pair and machine that takes a step and has at
   its `rip` what `x64::mov_rr` writes, one `x64m::step` moves the
-  register and changes nothing else. `Proofs.step_decoded`: a step of any
-  machine executes what the window at its `rip` decodes to. `bash
-  verify/proved/gate.sh` (10 minutes) checks them, compares the Lean
-  encoders' bytes with the Honk's on 19,456 operand choices, and requires nine
-  mutations to fail at the proof (four miscompiles in `x64_enc.honk`,
-  three wrong models, a mistranslating honkic, a weaker statement).
+  register and changes nothing else. `Proofs.mov_mr_stores8`: the same
+  for the store `mov [b + disp], r` with a displacement that is not zero
+  and fits a byte: one step writes the register through
+  `x64m::write_mem`. `Proofs.step_decoded`: a step of any machine
+  executes what the window at its `rip` decodes to. `bash
+  verify/proved/gate.sh` (20 minutes) checks them, compares the Lean
+  encoders' bytes with the Honk's on 19,456 operand choices, and requires
+  fourteen mutations to fail at the proof (seven miscompiles in
+  `x64_enc.honk`, four wrong models, a mistranslating honkic, two weaker
+  statements).
 * How it is proved: Lean's kernel runs the encoder, decoder and executor
   on the known bytes and carries the unknown machine along
   (`kernel_rfl`); `x64m::decode_window` reads a window of bytes and no
@@ -81,16 +85,15 @@ In flight, on `origin`:
    window there; then `CodeAt` follows for every instruction of a loaded
    function.
 3. **Each `-O0` instruction family** the same way, against the VCode
-   interpreter's step (`honkc/be/x64/vcode_interp.honk`). Next: the
-   memory forms `mov_rm` and `mov_mr` with `Mem.Base`. The encoder
-   branches on the displacement (`disp_mode`), so its conditions are
-   rewritten from hypotheses (`simp only` over the few functions that
-   test them) before the kernel runs the rest; the displacement's bytes
-   stay unknown in the window and a bit-vector lemma joins what the
-   decoder reassembles with the displacement; what a load or store does
-   is stated through `x64m::read_rm` and `write_rm`, the model's own
-   words, with lemmas about `read_mem` and `write_mem` over a layout
-   proved once.
+   interpreter's step (`honkc/be/x64/vcode_interp.honk`).
+   `verify/proved/MovMem.lean` is the pattern for an operand that is not
+   known. Next: the store's other displacements (zero; four bytes, whose
+   lemma joins four unknown bytes to the displacement), the load
+   `mov_rm`, then `mov_ri`, the ALU forms (where the model branches on
+   data to compute a flag, say it as a conditional value, as `sext_val`
+   now does, so that the kernel carries it), `lea`, pushes and pops,
+   jumps and calls. Then what `x64m::read_mem` and
+   `write_mem` do, over a layout, proved once.
 4. **A function's code**: labels, fixups, frames, calls, traps, so that
    `validate_plain_emit` accepting implies the bytes simulate the
    allocated VCode.
