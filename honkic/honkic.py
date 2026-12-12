@@ -1,12 +1,14 @@
 """honkic: Honk library source to Lean 4 (targets §5.1).
 
-  honkic.py <out.lean> <file.honk>...
+  honkic.py <out.lean> [--root <name>]... [--namespace <name>] <file.honk>...
 
-The files are one package in dependency order. Each function becomes a
+The files are read as one package. With `--root`, only what the named
+declarations need is written, and a declaration honkic cannot read is an
+error only if one of them needs it; without, every declaration is written. Each function becomes a
 Lean definition in `Honk.M` (honkic/Honk.lean): a parameter passed by
 writable reference is passed as a value and returned after the function's
 own results; statements become a `do` block; a `while` becomes a `for` over
-`Honk.whileFuel` turns that ends in `Abort.fuel` if they run out. honkic
+`Honk.whileTurns` that ends in `Abort.fuel` if they run out. honkic
 and the Lean it writes are trusted (targets §5.4); honkic/gate.sh checks
 them against Honk's own runs.
 """
@@ -21,6 +23,29 @@ class Globals:
     def __init__(self):
         self.enums, self.fields, self.consts, self.fns = {}, {}, {}, {}
         self.const_val, self.path_of, self.calls = {}, {}, {}
+        self.decls, self.skipped, self.state = {}, {}, {}   # by name: what is written, unreadable, under way
+        self.types_out, self.texts, self.fn_order = [], {}, []
+
+    def need(self, name):
+        """Has `name`'s declaration written, once, after what it names: types and constants in the
+        order first needed, functions callees first."""
+        if name in self.state:
+            if self.state[name] == "doing":
+                kind = self.decls[name][0][0][0]
+                what = "recursion" if kind == "fn" else f"a {kind} that names itself"
+                raise HonkError(f"{self.decls[name][0][1]}: honkic does not translate {what} ({name})")
+            return
+        if name not in self.decls:
+            if name in self.skipped:
+                raise HonkError(f"{self.skipped[name]} (needed: {name})")
+            return
+        if len(self.decls[name]) > 1:
+            places = ", ".join(w for _, w in self.decls[name])
+            raise HonkError(f"honkic does not translate overloads or like-named declarations ({name}: {places})")
+        d, where = self.decls[name][0]
+        self.state[name] = "doing"
+        declare(self, d, where)
+        self.state[name] = "done"
 
     def resolve(self, t, where):
         k = t[0]
@@ -29,6 +54,7 @@ class Globals:
                 return INTS[t[1]]
             if t[1] == "bool":
                 return ("Bool",)
+            self.need(t[1])
             if t[1] in self.enums:
                 return ("Enum", t[1])
             if t[1] in self.fields:
@@ -46,8 +72,10 @@ class Globals:
         """An array size: an integer known here."""
         if e[0] == "num":
             return e[1]
-        if e[0] == "var" and e[1] in self.const_val:
-            return self.const_val[e[1]]
+        if e[0] == "var":
+            self.need(e[1])
+            if e[1] in self.const_val:
+                return self.const_val[e[1]]
         raise HonkError(f"{where}: an array size honkic cannot evaluate")
 
 
@@ -145,7 +173,7 @@ class Fn(Exprs):
                 if t[0] != "Vec":
                     raise HonkError(f"{self.where()}: push on {t}")
                 self.store(e[1], f"({c}.push {self.coerce(e[3][0], t[1])})")
-            elif e[0] == "call":
+            elif e[0] in ("call", "matchx", "ifx"):
                 self.ex(e)
             else:
                 raise HonkError(f"{self.where()}: honkic does not translate this statement ({e[0]})")
@@ -160,7 +188,7 @@ class Fn(Exprs):
         elif k == "while":
             done = self.fresh("done")
             self.emit(f"let mut {done} := false")
-            self.emit("for _ in [0:Honk.whileFuel] do")
+            self.emit("for _ in Honk.whileTurns do")
             self.depth += 1
             c, t = self.ex(st[1])
             self.need(t, ("Bool",), st[1])
@@ -192,7 +220,19 @@ class Fn(Exprs):
             self.block(body)
             self.loops.pop()
             self.pop()
+        elif k == "assert":
+            # with `runtime_check()` a false assertion performs Check::contract; otherwise it is ghost
+            if st[2]:
+                c, t = self.ex(st[1])
+                self.need(t, ("Bool",), st[1])
+                self.emit(f"if !{c} then")
+                self.emit("  throw Honk.Abort.contract")
         elif k == "return":
+            if len(st[1]) == 1 and not self.rets:
+                # a block's last expression in a function without results: evaluated, its value dropped
+                self.ex(st[1][0])
+                self.emit(self.ret_line([]))
+                return
             if len(st[1]) == 1 and len(self.rets) > 1:
                 # `return f(...)`: the call's several results, each converted (language §7.1)
                 c, t = self.ex(st[1][0])
@@ -244,87 +284,83 @@ class Fn(Exprs):
         self.emit(f"let mut {self.declare(names[0], t)} : {lean_type(t)} := {c}")
 
 
-def translate(paths, extra=()):
-    """The package at `paths` as Lean text; `extra` is (path, source) pairs read after it."""
+def translate(paths, extra=(), roots=(), namespace=None):
+    """The package at `paths` as Lean text; `extra` is (path, source) pairs read after it.
+
+    With `roots`, only what those names need is written; otherwise every declaration is.
+    """
     g = Globals()
     mods = [(p, parse(open(p, encoding="utf-8").read(), p)) for p in paths]
     mods += [(p, parse(src, p)) for p, src in extra]
-    out = ["namespace " + next(d[1] for _, m in mods for d in m if d[0] == "namespace"), "",
-           "set_option linter.unusedVariables false", ""]
+    names = []
     for path, mod in mods:
         for d in mod:
-            if d[0] == "enum":
-                g.enums[d[1]] = d[2]
-            elif d[0] == "struct":
-                g.fields[d[1]] = {}
-            elif d[0] == "const" and d[3][0] == "num":
-                g.const_val[d[1]] = d[3][1]
-    for path, mod in mods:
-        for d in mod:
-            where = f"{path}:{d[-1]}"
-            if d[0] == "enum":
-                out += [f"inductive {d[1]} where"] + [f"  | {lean_name(v)}" for v in d[2]]
-                out += ["  deriving DecidableEq, Repr, Inhabited", ""]
-            elif d[0] == "struct":
-                g.fields[d[1]] = {f: g.resolve(t, where) for f, t, _ in d[2]}
-            elif d[0] == "const":
-                g.consts[d[1]] = g.resolve(d[2], where)
-                if d[3][0] == "num":
-                    g.const_val[d[1]] = d[3][1]
-            elif d[0] == "fn":
-                if d[1] in g.fns:
-                    raise HonkError(f"{where}: honkic does not translate overloads ({d[1]})")
-                params = []
-                for name, ty, mut in d[2]:
-                    mode = "ref" if ty[0] == "ref" and not ty[2] else ("var" if mut else "val")
-                    params.append((name, g.resolve(ty, where), mode))
-                g.fns[d[1]] = (params, [g.resolve(t, where) for t in d[3]])
-                g.path_of[d[1]] = where
-    # Constants and structures, in the order written (a default may name a constant).
-    for path, mod in mods:
-        for d in mod:
-            if d[0] == "const":
-                f = Fn(g, d[1])
-                g.path_of[d[1]] = f"{path}:{d[-1]}"
-                c = f.coerce(d[3], g.consts[d[1]])
-                if f.out:
-                    raise HonkError(f"{path}:{d[-1]}: a constant whose value may end in a Check")
-                out += [f"def {lean_name(d[1])} : {lean_type(g.consts[d[1]])} := {c}", ""]
-            elif d[0] == "struct":
-                out.append(f"structure {d[1]} where")
-                for fname, _, default in d[2]:
-                    ft = g.fields[d[1]][fname]
-                    line = f"  {lean_name(fname)} : {lean_type(ft)}"
-                    if default is not None:
-                        f = Fn(g, d[1])
-                        g.path_of[d[1]] = f"{path}:{d[-1]}"
-                        c = f.coerce(default, ft)
-                        if f.out:
-                            raise HonkError(f"{path}:{d[-1]}: a default whose value may end in a Check")
-                        line += f" := {c}"
-                    out.append(line)
-                out += ["  deriving DecidableEq, Repr, Inhabited", ""]
-    # Functions: each translated, then written callees first.
-    texts, order, seen = {}, [], set()
-    for path, mod in mods:
-        for d in mod:
-            if d[0] == "fn":
-                texts[d[1]] = function(g, d)
-    def visit(name, stack):
-        if name in seen:
-            return
-        if name in stack:
-            raise HonkError(f"{g.path_of[name]}: honkic does not translate recursion ({name})")
-        for callee in sorted(g.calls.get(name, ())):
-            visit(callee, stack | {name})
-        seen.add(name)
-        order.append(name)
-    for name in texts:
-        visit(name, frozenset())
-    for name in order:
-        out += texts[name] + [""]
-    out.append("end " + out[0].split()[1])
+            if d[0] == "namespace":
+                namespace = namespace or d[1]
+            elif d[0] == "skipped":
+                g.skipped.setdefault(d[1], f"{path}:{d[-1]}: {d[2]}")
+            else:
+                g.decls.setdefault(d[1], []).append((d, f"{path}:{d[-1]}"))
+                names.append(d[1])
+    if not roots:
+        for name in g.skipped:
+            if name not in g.decls:
+                raise HonkError(g.skipped[name])
+    for name in roots or names:
+        if name not in g.decls and name not in g.skipped:
+            raise HonkError(f"honkic finds no declaration named {name}")
+        g.need(name)
+    out = ["import Honk", "", f"namespace {namespace}", "", "set_option linter.unusedVariables false", ""] + g.types_out
+    for name in g.fn_order:
+        out += g.texts[name] + [""]
+    out.append(f"end {namespace}")
     return "\n".join(out) + "\n"
+
+
+def declare(g, d, where):
+    """Writes the declaration d, after whatever it names (Globals.need)."""
+    out = []
+    if d[0] == "enum":
+        g.enums[d[1]] = d[2]
+        out += [f"inductive {d[1]} where"] + [f"  | {lean_name(v)}" for v in d[2]]
+        out += ["  deriving DecidableEq, Repr, Inhabited", ""]
+    elif d[0] == "struct":
+        g.fields[d[1]] = {}
+        g.path_of[d[1]] = where
+        fields = {f: g.resolve(t, where) for f, t, _ in d[2]}
+        out.append(f"structure {d[1]} where")
+        for fname, _, default in d[2]:
+            line = f"  {lean_name(fname)} : {lean_type(fields[fname])}"
+            if default is not None:
+                f = Fn(g, d[1])
+                c = f.coerce(default, fields[fname])
+                if f.out:
+                    raise HonkError(f"{where}: a default whose value may end in a Check")
+                line += f" := {c}"
+            out.append(line)
+        out += ["  deriving DecidableEq, Repr, Inhabited", ""]
+        g.fields[d[1]] = fields
+    elif d[0] == "const":
+        ty = g.resolve(d[2], where)
+        g.path_of[d[1]] = where
+        f = Fn(g, d[1])
+        c = f.coerce(d[3], ty)
+        if f.out:
+            raise HonkError(f"{where}: a constant whose value may end in a Check")
+        g.consts[d[1]] = ty
+        if d[3][0] == "num":
+            g.const_val[d[1]] = d[3][1]
+        out += [f"def {lean_name(d[1])} : {lean_type(ty)} := {c}", ""]
+    elif d[0] == "fn":
+        params = []
+        for name, ty, mut in d[2]:
+            mode = "ref" if ty[0] == "ref" and not ty[2] else ("var" if mut else "val")
+            params.append((name, g.resolve(ty, where), mode))
+        g.fns[d[1]] = (params, [g.resolve(t, where) for t in d[3]])
+        g.path_of[d[1]] = where
+        g.texts[d[1]] = function(g, d)
+        g.fn_order.append(d[1])
+    g.types_out += out
 
 
 def function(g, d):
@@ -353,10 +389,20 @@ def function(g, d):
 
 
 def main(argv):
-    if len(argv) < 3:
+    roots, namespace, paths = [], None, []
+    rest = argv[2:]
+    while rest:
+        a = rest.pop(0)
+        if a == "--root" and rest:
+            roots.append(rest.pop(0))
+        elif a == "--namespace" and rest:
+            namespace = rest.pop(0)
+        else:
+            paths.append(a)
+    if len(argv) < 3 or not paths:
         sys.exit(__doc__)
     try:
-        text = translate(argv[2:])
+        text = translate(paths, roots=roots, namespace=namespace)
     except HonkError as e:
         sys.exit(f"honkic: {e}")
     with open(argv[1], "w", encoding="utf-8") as out:

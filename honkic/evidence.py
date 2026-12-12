@@ -39,7 +39,7 @@ def main(argv):
         text = translate(argv[2:cut], extra)
     except HonkError as e:
         sys.exit(f"honkic: {e}")
-    ns = text.split("\n", 1)[0].split()[1]
+    ns = re.search(r"^namespace (\w+)", text, re.M).group(1)
     lines = [f"namespace {ns}", "", "def evidence : List (String × Bool) := ["]
     for name, code, init, fuel, obs, tape in cases:
         t = ", ".join(f"(Honk.U.lit 64 {int(x, 0)})" for x in tape.replace(" ", "").split(",") if x)

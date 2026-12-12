@@ -147,6 +147,7 @@ class Exprs:
         if k == "var":
             if e[1] in self.env:
                 return self.env[e[1]]
+            self.g.need(e[1])
             if e[1] in self.g.consts:
                 return lean_name(e[1]), self.g.consts[e[1]]
             raise HonkError(f"{self.where()}: honkic does not know the name {e[1]}")
@@ -157,6 +158,8 @@ class Exprs:
         if k == "cast":
             return self.cast(e[1], e[2], e[3])
         if k == "field":
+            if e[1][0] == "var" and e[1][1] not in self.env:
+                self.g.need(e[1][1])
             if e[1][0] == "var" and e[1][1] in self.g.enums and e[1][1] not in self.env:
                 return f"{e[1][1]}.{lean_name(e[2])}", ("Enum", e[1][1])
             c, t = self.ex(e[1])
@@ -190,6 +193,7 @@ class Exprs:
         if k == "call":
             return self.call(e[1], e[2])
         if k == "struct":
+            self.g.need(e[1])
             if e[1] not in self.g.fields:
                 raise HonkError(f"{self.where()}: honkic does not know the struct {e[1]}")
             parts = [f"{lean_name(f)} := {self.coerce(v, self.g.fields[e[1]][f])}" for f, v in e[2]]
@@ -220,6 +224,7 @@ class Exprs:
         return f"(#[{items}] : {lean_type(want)})", want
 
     def call(self, name, args):
+        self.g.need(name)
         if name not in self.g.fns:
             raise HonkError(f"{self.where()}: honkic does not know the function {name}")
         params, rets = self.g.fns[name]

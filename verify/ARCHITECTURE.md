@@ -59,7 +59,8 @@ What it rests on, none of it proved:
 |---|---|---|
 | Helper lemmas (`verify/proofs/*.honk`, `bv_decide`) | universal facts about small real functions: `hval`'s integer rules, x64 encodings, frame layout, cores of `ra::check` and the validators | nothing about lowering statements, calls, returns, `defer`, handlers or memory |
 | Per-compilation validators (`be/lower/validate*`, `x64::validate_plain_isel`, `ra::check`, `x64::validate_plain_emit`) | run on every x64 build at `-O0` or `--trust=verified`; reject known bug classes (a missing check, a wrong opcode, a bad allocation, wrong bytes) | no soundness proof against the code; `validate_plain_lower` checks no control flow |
-| Lean files (`verify/lean/`) | theorems about models written by hand, each step's simulation a hypothesis | not connected to `honkc`'s code or to `honki`; `honkic` (targets §5.1) does not exist |
+| Lean files (`verify/lean/`) | theorems about models written by hand, each step's simulation a hypothesis | not connected to `honkc`'s code or to `honki` |
+| Lean over the code (`verify/proved/`, by `honkic`, targets §5.1) | `mov_rr_moves`: for every width, register pair and machine state, what `x64::mov_rr` writes, run by one `x64m::step`, moves the register and changes nothing else; the real functions, checked by Lean's kernel | one instruction, alone in memory; no pass, no function's code |
 | `--verify-cert` | a record that the validators reported no error | not a certificate of refinement |
 | Differential tests (`verify/fuzz_diff.py`, `verify/test_layers.honk`, the acceptance suite) | backends compared with `honki` on programs | finite |
 
@@ -133,4 +134,5 @@ The goal, where the work stands and what is next: [ROADMAP.md](ROADMAP.md).
   a tape and replayed by `honki run`.
 * Specializing the runtime to its program (targets §5.3's aim), each step
   justified against `honki`'s code.
-* `honkic`, so that a proof is about `honki`'s code and not a model of it.
+* `honkic` reading `honki`, so that a proof is about `honki`'s code and not
+  a model of it (it reads `machine/x64` and the x64 encoder today).

@@ -88,8 +88,9 @@ class Parser:
                 t = ("vec", t)   # T[]: owned, sized by its initializer
             elif self.at(">") and self.peek(1)[1] == "..":
                 self.i += 2
+                self.opt("<")
                 self.eat("]")
-                t = ("vec", t)   # T[>..]: growable
+                t = ("vec", t)   # T[>..], T[>..<]: growable
             elif self.opt(":"):
                 self.eat("]")
                 t = ("vec", t)   # T[:]: a slice, read as its elements
@@ -103,8 +104,43 @@ class Parser:
 
     # ---- declarations ----
     def module(self):
+        """The declarations; one honkic cannot read is ("skipped", name, why, line), an error only if needed."""
         decls = []
         while self.peek()[0] != "eof":
+            start = self.i
+            try:
+                decls += self.declaration()
+            except HonkError as e:
+                self.i = start
+                decls.append(("skipped", self.skip_declaration(), str(e), self.t[start][2]))
+        return decls
+
+    def skip_declaration(self):
+        """Past one top-level declaration: to its `;` or the `}` that closes its first block. Its name."""
+        name, depth = None, 0
+        words = []
+        while self.peek()[0] != "eof":
+            k, text, _ = self.peek()
+            self.i += 1
+            if k == "id" and depth == 0 and len(words) < 6:
+                words.append(text)
+            if text in "{([" and k == "op":
+                depth += 1
+            elif text in "})]" and k == "op":
+                depth -= 1
+                if depth == 0 and text == "}":
+                    self.opt(";")
+                    break
+            elif text == ";" and depth == 0:
+                break
+        for i, w in enumerate(words):
+            if w in ("fn", "struct", "enum", "let", "proof", "capability", "handler") and i + 1 < len(words):
+                name = words[i + 1]
+        return name or (words[0] if words else "?")
+
+    def declaration(self):
+        decls = []
+        if True:
             line = self.peek()[2]
             if self.opt("namespace"):
                 decls.append(("namespace", self.ident(), line))
@@ -236,6 +272,22 @@ class Parser:
                     vals.append(self.expr())
             self.eat(";")
             return ("return", vals, line)
+        if self.at("assert"):
+            self.i += 1
+            c = self.expr()
+            self.eat(";")
+            checked = False
+            if self.opt("by"):
+                # `by { runtime_check(); }`: checked where it runs (proofs §4.1); other evidence is a proof
+                self.eat("{")
+                depth, words = 1, []
+                while depth:
+                    k, text, _ = self.peek()
+                    self.i += 1
+                    depth += (text == "{") - (text == "}")
+                    words.append(text)
+                checked = "runtime_check" in words
+            return ("assert", c, checked, line)
         if self.opt("break"):
             self.eat(";")
             return ("break", line)

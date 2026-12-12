@@ -4,7 +4,7 @@ Honk's scalars, checks and arrays for the Lean that honkic writes
 
 * `U n`, `I n`: an unsigned and a signed integer of `n` bits.
 * `M`: a computation that may end in a `Check` (language §9.3) or run out
-  of the fuel honkic gives a `while`.
+  of the turns honkic gives a `while`.
 * Unsigned arithmetic wraps; signed `+ - *`, unary `-` and `min / -1`
   perform `Check::overflow`; `/` and `%` by zero perform `Check::divide`;
   shift counts are masked to the width; `as` performs `Check::convert`
@@ -13,7 +13,7 @@ Honk's scalars, checks and arrays for the Lean that honkic writes
 namespace Honk
 
 inductive Abort where
-  | overflow | divide | index | convert | fuel | unreachable
+  | overflow | divide | index | convert | contract | fuel | unreachable
   deriving Repr, DecidableEq, Inhabited
 
 abbrev M := Except Abort
@@ -113,7 +113,21 @@ def sliceA (a : Array α) (lo hi : I 64) : M (Array α) :=
 def irange (lo hi : I 64) : List (I 64) :=
   (List.range (hi.bv.toInt - lo.bv.toInt).toNat).map fun k => ⟨lo.bv + BitVec.ofNat 64 k⟩
 
-/-- The turns honkic gives a `while` before the computation is `Abort.fuel`. -/
-def whileFuel : Nat := 1 <<< 40
+/-- The turns of a `while`: a loop honkic writes as `for _ in Honk.whileTurns`, which ends when its
+body breaks, and after `whileTurns.n` turns otherwise (the computation is then `Abort.fuel`). It is a
+structural recursion on the turns left, so that Lean's kernel can run it. -/
+structure Turns where
+  n : Nat
+
+def Turns.forIn {m : Type u → Type v} [Monad m] {β : Type u} (f : Unit → β → m (ForInStep β)) : Nat → β → m β
+  | 0, b => pure b
+  | n + 1, b => do
+    match ← f () b with
+    | .done b => pure b
+    | .yield b => Turns.forIn f n b
+
+instance {m : Type u → Type v} [Monad m] : ForIn m Turns Unit := ⟨fun t b f => Turns.forIn f t.n b⟩
+
+def whileTurns : Turns := ⟨1 <<< 40⟩
 
 end Honk

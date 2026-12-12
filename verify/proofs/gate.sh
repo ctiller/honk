@@ -600,6 +600,9 @@ PY
     exit 1
   fi
   echo "gate: the validator record says every validator passed (honkc's own report, not a proof)"
+  echo "gate: running honkic/gate.sh and verify/proved/gate.sh (Lean over the real functions)"
+  LEAN="$LEAN_BIN" bash "$ROOT/honkic/gate.sh"
+  LEAN="$LEAN_BIN" bash "$ROOT/verify/proved/gate.sh"
   rm -rf "$LEAN_TMP"
   trap 'rm -rf "$TMP_WS"' EXIT
 fi

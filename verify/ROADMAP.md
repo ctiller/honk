@@ -28,10 +28,29 @@ equal; honkc's checker goes once `honki`'s defines all honkc compiles
 
 ## Where it stands (2026-12-12)
 
-Nothing is proved about any pass. On `main`:
+No pass is proved. One theorem is proved about a pass's function. On
+`main`:
 
+* `verify/proved/` ([README](proved/README.md)): Lean theorems over
+  honkic's Lean of the real functions. `Proofs.mov_rr_moves`: for every
+  integer width, register pair and machine state, what `x64::mov_rr`
+  writes, run by one `x64m::step`, moves the register and changes nothing
+  else. The machine holds that instruction alone. `bash
+  verify/proved/gate.sh` (4 minutes) checks it, compares the Lean
+  encoder's bytes with the Honk's for all 1024 moves, and requires seven
+  mutations to fail (four miscompiles in `x64_enc.honk`, a wrong model, a
+  mistranslating honkic, a weaker statement).
+* How it is proved: Lean's kernel runs the encoder, decoder and executor
+  on the known bytes and carries the unknown state along (`kernel_rfl`).
+  `simp` does not get through `x64m::decode` (2,000,000 steps, no end).
+* `honkic/` (Python) writes Honk as Lean 4: all of `machine/x64` (5,366
+  lines reproducing the 90 recorded hardware runs, `bash honkic/gate.sh`),
+  or what named functions reach (`--root`), skipping declarations it
+  cannot read unless needed. It reads no capabilities, generics, enum
+  payloads, recursion or overloads: not `honki`'s or the passes' code yet.
 * `verify/proofs/`: bit-vector lemmas on scalar helpers and runs of real
-  passes on fixed programs. No whole-pass theorem.
+  passes on fixed programs, by honkc's prover, which cannot reason about
+  state passed by reference. No whole-pass theorem.
 * The `-O0` validators (`be/lower/validate*`, `validate_plain_isel`,
   `ra::check`, `validate_plain_emit`) run and have no soundness proof.
 * `--backend honki` builds a reference executable (`honki` plus the
@@ -39,18 +58,6 @@ Nothing is proved about any pass. On `main`:
   `verify/reference_gate.sh`.
 * `--trust=verified` is still soft on `main`: it only keeps optional
   passes from running.
-* honkc's prover cannot reason about state passed by reference. Measured:
-  `ensures s[d] == old(s[r])` on a three-line function taking `i64[16]&`
-  is not proved; one emitted `mov` run by `x64m::run` is proved for a
-  fixed value, not for every value. The model, the interpreters and the
-  passes are all written in that style.
-* `honkic/` (v0, Python) writes `machine/x64` as Lean 4: 5,366 lines that
-  Lean accepts and that reproduce all 90 recorded hardware runs of
-  `machine/x64/evidence/` (`bash honkic/gate.sh`, 90 seconds, with a
-  tampered observation and three mistranslations that must fail). It
-  reads only the subset `machine/x64` is written in: no capabilities,
-  generics, enum payloads, recursion or overloads, so not `honki`'s or
-  the passes' code yet. No theorem is stated over its output yet.
 * `verify/lean/` holds hand-written models, connected to no code.
 
 In flight, on `origin`:
@@ -63,19 +70,24 @@ In flight, on `origin`:
 ## Next, in order
 
 1. **Land `hard-verified`** (rebase on `main` after `token-search`).
-2. **`honkic` reads the encoder**: `x64::mov_rr` and what it reaches in
-   `honkc/be/x64/x64_enc.honk` (`Code`, `Gpr`, `be::Ty`). That needs
-   honkic to translate the functions asked for and what they reach,
-   skipping declarations it cannot read unless something needs them; then
-   enum payloads (`Mem`), for the memory forms. Check it as `machine/x64`
-   is checked: the Lean's bytes against the Honk's on generated operands.
-3. **First theorem**, in Lean over honkic's output: for every register
-   pair and state, the bytes `x64::mov_rr` writes, run by one `x64m` step,
-   move the register and change nothing else. Then each `-O0` instruction
-   family against the VCode interpreter's step
-   (`honkc/be/x64/vcode_interp.honk`). A `while` is a `for` over
-   `Honk.whileFuel` turns and a `for` runs over `Honk.irange`: proofs
-   unfold those.
+2. **An instruction inside a function's code.** The kernel can run the
+   decoder only on known bytes, and `x64m::decode` reads them through the
+   machine, so a theorem about a machine whose code is not all known
+   needs decoding to depend on the fetched bytes alone. Make
+   `machine/x64` fetch the instruction's bytes into a window (those of
+   the next 15 that are mapped, executable and written) and decode the
+   window with no machine in hand; a byte the decoder needs beyond the
+   window is read as today (a fault, or a draw and another turn), so no
+   run changes. Gates: `machine/x64/evidence/gate.sh`, `honkic/gate.sh`,
+   `verify/proofs/gate.sh`. Then prove once that the window of a machine
+   whose code holds bytes `b` at `rip` starts with `b`, and restate
+   `mov_rr_moves` for any such machine.
+3. **Each `-O0` instruction family** the same way, against the VCode
+   interpreter's step (`honkc/be/x64/vcode_interp.honk`): honkic needs
+   enum payloads (`Mem`) for the memory forms; displacements and
+   immediates stay unknown bytes, joined by bit-vector lemmas; memory
+   reads and writes are stated through `x64m::read_mem` and `write_mem`,
+   with lemmas about those proved once over a layout.
 4. **A function's code**: labels, fixups, frames, calls, traps, so that
    `validate_plain_emit` accepting implies the bytes simulate the
    allocated VCode.
@@ -88,9 +100,9 @@ In flight, on `origin`:
 7. **Composition**, and `--trust=verified` building exactly what the
    composed theorem covers.
 
-Each step lands with its gate in `verify/proofs/gate.sh`: breaking the
-real pass must make its validator reject or its proof fail, and breaking
-`honki` must fail the proof. No theorem may take a layer's refinement as
+Each step lands with its gate (`verify/proved/gate.sh` for Lean): breaking
+the real pass must make its validator reject or its proof fail, and
+breaking `honki` must fail the proof. No theorem may take a layer's refinement as
 a hypothesis, and none may restate a pass instead of naming it.
 
 ## Working here
@@ -103,7 +115,9 @@ a hypothesis, and none may restate a pass instead of naming it.
 * Gates before landing: `honkc/land/land.py --honkc <built from the tree>
   --base origin/main --base-honkc <built from base>` must end `land: yes`
   (about 10 minutes); `HONKC=<honkc> bash verify/reference_gate.sh`
-  (17 minutes with the suite); `bash verify/proofs/gate.sh` (30 minutes).
+  (17 minutes with the suite); `bash verify/proofs/gate.sh` (30 minutes);
+  `bash honkic/gate.sh` and `bash verify/proved/gate.sh` (Lean 4.33 on
+  `PATH` or in `~/.elan/bin`).
 * Builds: a honkc stage is about 3 minutes and 9 GB; `honki/driver`
   2.5 minutes; `honki test` in 40 shards through `honkc/land/par.py`
   2 minutes.

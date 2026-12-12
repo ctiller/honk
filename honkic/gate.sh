@@ -19,8 +19,9 @@ MODEL="machine/x64/state.honk machine/x64/flags.honk machine/x64/insn.honk machi
 # evidence <honkic dir> <evidence dir>: prints "<agreeing> of <cases>", or nothing if Lean rejects the file.
 evidence() {
   python3 -B "$1/evidence.py" "$TMP/ev.lean" $MODEL -- "$2"/*.honk
-  cat "$1/Honk.lean" "$TMP/ev.lean" > "$TMP/all.lean"
-  timeout 600 "$LEAN" "$TMP/all.lean" > "$TMP/lean.out" 2>&1 || true
+  cp "$1/Honk.lean" "$TMP/Honk.lean"
+  (cd "$TMP" && "$LEAN" -o Honk.olean Honk.lean) > "$TMP/lean.out" 2>&1 || return 0
+  (cd "$TMP" && LEAN_PATH="$TMP" timeout 600 "$LEAN" ev.lean) >> "$TMP/lean.out" 2>&1 || true
   if grep -q "error" "$TMP/lean.out"; then
     return 0
   fi
@@ -74,7 +75,12 @@ PY
     echo "honkic gate: FAIL honkic-mutation [$label] SURVIVED: every recorded run still agrees" >&2
     exit 1
   fi
-  echo "honkic gate: honkic-mutation [$label] fails the recorded runs (${got:-Lean rejects it})"
+  if [ -z "$got" ]; then
+    grep -m3 "error" "$TMP/lean.out" >&2 || true
+    echo "honkic gate: FAIL honkic-mutation [$label] ran nothing: Lean rejects the mutant's output" >&2
+    exit 1
+  fi
+  echo "honkic gate: honkic-mutation [$label] fails the recorded runs ($got)"
 }
 mutant "translator: ^ as |" exprs.py '"^": "xor"' '"^": "or"'
 mutant "prelude: unsigned + subtracts" Honk.lean 'def add (a b : U n) : U n := ⟨a.bv + b.bv⟩' 'def add (a b : U n) : U n := ⟨a.bv - b.bv⟩'
