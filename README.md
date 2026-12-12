@@ -65,5 +65,6 @@ The declaration lives in [the HTTP demand module](web/server/http_demand.honk).
 * [Proved over the code (`verify/proved`)](verify/proved/README.md)
 * [Standard and proof library (`stdlib`)](stdlib/README.md)
 * [Library ports (`ports`)](ports/README.md)
+* [Hypervisor OS in Honk: design proposal (`os`)](os/DESIGN.md)
 * [Website and Honk TLS server (`web`)](web/README.md)
 * [Language acceptance cases (`tests`)](tests/README.md)
