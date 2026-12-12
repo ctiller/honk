@@ -43,7 +43,8 @@ naming neither is implementation work.
    `honkc/be/lower/` and `honkc/be/lower/host.honk`). Their implementation,
    honk0's C runtime embedded by `honkc/cg/runtime.honk`, uses stdio,
    `setjmp`, `mmap`, signals, `execinfo`, pthreads and `dlfcn`
-   (`crates/honk0/src/runtime/impl_core.rs`, `threads.rs`, `os_core.rs`).
+   (`crates/honk0/src/runtime/impl_core.rs`, `impl_io.rs`, `native.rs`,
+   `threads.rs`, `os_core.rs`).
    A kernel needs these symbols over its own console, memory and halt.
    `docs/findings/freestanding-target.md`.
 5. **M1. Data stacks assume an OS.** They are `mmap(MAP_NORESERVE)`
@@ -92,9 +93,9 @@ naming neither is implementation work.
     so trampolines save that state or kernel code avoids it.
     `docs/findings/hardware-entry-points.md`.
 12. **No reference to memory at a given address.** `stdlib/ffi.honk` only
-    copies bytes out from a `u64` address an extern returned (on the C
-    path; native x64 rejects such externs, gap 10). References have no
-    casts (`docs/design/language/03.8-references.md`), so nothing writes
+    copies bytes out from a `u64` address an extern returned, through its
+    own `gs_ffi_*` externs, which native x64 rejects (gap 10). References
+    have no casts (`docs/design/language/03.8-references.md`), so nothing writes
     there or views it in place; there is no volatile access, and ordering
     exists only through `atomic` globals (language §11.1). Page tables,
     MMIO, the memory map and guest memory need all of these (milestone 2).

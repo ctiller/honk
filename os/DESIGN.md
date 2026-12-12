@@ -62,11 +62,11 @@ Kernel state is split so that nothing global grows with the VMs:
   kernel's scratch (below), but never another VM's shard directly; X's
   shard holds X's nested page and IOMMU tables, which can name any frame,
   so isolation also rests on the code writing them (the invariant below).
-  A switch writes the page-table base; tagged TLBs (PCID, ASID) mean it
-  flushes nothing.
-* **Kernel scratch**: the image's writable data (`atomic` globals, language
-  §11.1) and each CPU's stacks and thread-local storage. A handover starts
-  it afresh from the new image, so nothing that must survive lives there.
+  A switch writes the page-table base; with PCID it flushes nothing,
+  without it (as on the AMD host of Q1) only the per-VM, non-global part.
+* **Kernel scratch**: the image's writable data (`atomic` globals) and each
+  CPU's stacks and thread-local storage, started afresh by a handover, so
+  nothing that must survive lives there.
 * Records refer to each other within a shard by index types and
   pool-relative references (language §3.9, §3.11), and across shards by ID,
   so each shard stands on its own.
@@ -85,6 +85,8 @@ Kernel state is split so that nothing global grows with the VMs:
   it. How that storage survives the kernel image that made it is
   `storage-outliving-program`, and how it moves between processors
   `handler-storage-between-threads`.
+* **Failed checks**: what an unhandled `Abort` or stack overflow does in
+  the kernel is Q7.
 * **Two kinds of protection.** Capabilities protect *code* at compile
   time; per-VM mms and hardware tables protect *resources* at run time. The
   isolation invariant (nothing held by two VMs unless granted shared;
@@ -183,12 +185,11 @@ serial console); from milestone 2 kernel logic also gets `honki` tests.
 
 Answers each milestone needs: 1, Q1, Q2, Q7, `privileged-instructions`,
 `freestanding-target` and `hardware-entry-points` (the M1 gaps in
-[GAPS.md](GAPS.md)); 2, Q10 and `address-to-reference`; 4, Q4, Q5 and
+[GAPS.md](GAPS.md)); 2, Q10 and `address-to-reference`; 3, Q3; 4, Q4, Q5 and
 `storage-outliving-program`; 5, Q3 and Q8; 6, Q6 and
 `handler-storage-between-threads`; 8, Q9.
 
 ## 6. Prior art
 
-Aegis and ExOS (secure bindings); NOVA and seL4 (exits outside the
-kernel); Barrelfish (a kernel per core); Xen Live Update and Kexec HandOver
-(live kernel replacement); gVisor and WSL 1 (Linux ABI without Linux).
+Aegis and ExOS; NOVA and seL4 (exits outside the kernel); Barrelfish;
+Xen Live Update and Kexec HandOver; gVisor and WSL 1.
