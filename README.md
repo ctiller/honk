@@ -61,6 +61,7 @@ The declaration lives in [the HTTP demand module](web/server/http_demand.honk).
 * [Lean kernel checker (`lean-kernel`)](crates/lean-kernel/src/lib.rs)
 * [Self-hosted compiler (`honkc`)](honkc/README.md)
 * [Formatter (`honkfmt`)](honkfmt/README.md)
+* [Honk to Lean (`honkic`)](honkic/README.md)
 * [Standard and proof library (`stdlib`)](stdlib/README.md)
 * [Library ports (`ports`)](ports/README.md)
 * [Website and Honk TLS server (`web`)](web/README.md)

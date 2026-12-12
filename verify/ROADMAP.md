@@ -44,29 +44,38 @@ Nothing is proved about any pass. On `main`:
   is not proved; one emitted `mov` run by `x64m::run` is proved for a
   fixed value, not for every value. The model, the interpreters and the
   passes are all written in that style.
-* `honkic` does not exist. Lean 4 is installed; `verify/lean/` holds
-  hand-written models, connected to no code.
+* `honkic/` (v0, Python) writes `machine/x64` as Lean 4: 5,366 lines that
+  Lean accepts and that reproduce all 90 recorded hardware runs of
+  `machine/x64/evidence/` (`bash honkic/gate.sh`, 90 seconds, with a
+  tampered observation and three mistranslations that must fail). It
+  reads only the subset `machine/x64` is written in: no capabilities,
+  generics, enum payloads, recursion or overloads, so not `honki`'s or
+  the passes' code yet. No theorem is stated over its output yet.
+* `verify/lean/` holds hand-written models, connected to no code.
 
 In flight, on `origin`:
 
 | Branch | What | State |
 |---|---|---|
-| `token-search` | `honki` kept an optional narrowed that a loop rebinds, when interpolated literals lay before the function or the rebinding was written in a hole; four cases, and a finding for `sole_local` | land gate yes; in review |
-| `hard-verified` | `--trust=verified` checks the program and refuses to build, run or test; tools §7.1, targets §5.3, stages §6.3, tools §7.6; tooling says `--trust=unverified -O0` | acceptance suite and fixed point as `main`; needs the land gate, then review |
+| `token-search` | `honki` took a nested function's effect row for its body when judging completion (fixed, with a case); its narrowing defects (unsorted tokens, holes unread, spelling) as cases, baseline entries and a finding. Three reviews declined wider fixes that read more tokens without resolving names | being reworked; needs the land gate and a fresh review |
+| `hard-verified` | `--trust=verified` checks the program and refuses to build, run or test; tools §7.1, targets §5.3, stages §6.3, tools §7.6; tooling says `--trust=unverified -O0` | land gate yes, `verify/proofs/gate.sh` passes; needs rebasing and review |
 
 ## Next, in order
 
 1. **Land `hard-verified`** (rebase on `main` after `token-search`).
-2. **`honkic` v0**: the Honk of `machine/x64` and of the encoder
-   (`honkc/be/x64/x64_enc.honk`) as Lean 4 definitions: state passed and
-   returned, checked arithmetic as an error result, loops by fuel. It is
-   trusted (targets §5.4), so check it: the Lean must reproduce the
-   observed results of `machine/x64/evidence/` (each case there is a
-   closed `x64m::run(code, init, tape, fuel) == observed`).
-3. **First theorem**: for every register pair and state, the bytes
-   `x64::mov_rr` writes, run by one `x64m` step, move the register and
-   change nothing else. Then each `-O0` instruction family against the
-   VCode interpreter's step (`honkc/be/x64/vcode_interp.honk`).
+2. **`honkic` reads the encoder**: `x64::mov_rr` and what it reaches in
+   `honkc/be/x64/x64_enc.honk` (`Code`, `Gpr`, `be::Ty`). That needs
+   honkic to translate the functions asked for and what they reach,
+   skipping declarations it cannot read unless something needs them; then
+   enum payloads (`Mem`), for the memory forms. Check it as `machine/x64`
+   is checked: the Lean's bytes against the Honk's on generated operands.
+3. **First theorem**, in Lean over honkic's output: for every register
+   pair and state, the bytes `x64::mov_rr` writes, run by one `x64m` step,
+   move the register and change nothing else. Then each `-O0` instruction
+   family against the VCode interpreter's step
+   (`honkc/be/x64/vcode_interp.honk`). A `while` is a `for` over
+   `Honk.whileFuel` turns and a `for` runs over `Honk.irange`: proofs
+   unfold those.
 4. **A function's code**: labels, fixups, frames, calls, traps, so that
    `validate_plain_emit` accepting implies the bytes simulate the
    allocated VCode.
@@ -102,9 +111,9 @@ a hypothesis, and none may restate a pass instead of naming it.
 Known traps:
 
 * `Ast.toks` is runs, not sorted: a file's tokens, then those of each
-  interpolation hole. Use `first_tok` (`honki/check/tokfind.honk`, on
-  `token-search`); `sole_local` still searches as if sorted
-  (`docs/findings/honki-sole-local-token-search.md`, same branch).
+  interpolation hole. `honki`'s narrowing and `sole_local` still search
+  them as if sorted, and narrowing matches names by spelling (findings on
+  `token-search`); the fix is to judge nodes and resolve names.
 * `honkc build --trust=unverified -O1 honkc/main.honk -o x.c` writes an
   empty file and exits 0. Stages build at `-O0`.
 * From `-O1` the C backend fails on
