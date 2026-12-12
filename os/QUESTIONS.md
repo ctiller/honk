@@ -104,3 +104,13 @@ on the host of 2026-12, bounds the base guest's)?
 Is the global shard sized at boot for maximum numbers of CPUs, VMs,
 devices and frame ranges, or may it grow while the system runs? Growing
 gives up DESIGN.md §1's "nothing global grows with the VMs".
+
+## Q11. Shard representation
+
+Records in handler storage linked by pool-relative references (index
+types and checked links, but such a shard reaches a new image only
+rebuilt: GAPS.md gap 13), or flat records in memory the boot shim passes
+to exports (usable in place by each image, language §7.11, with links as
+plain offsets the kernel checks)? This decides how much of
+`storage-outliving-program` and `handler-storage-between-threads` a
+handover needs.

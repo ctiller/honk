@@ -1,7 +1,6 @@
 # A hypervisor OS in Honk: design proposal
 
-Status: proposal for review. The OS is its own project, written in
-Honk. From Craig:
+Status: proposal for review. The OS is its own project. From Craig:
 
 * A small hypervisor built for VMs.
 * Exokernel-style delegation: the kernel multiplexes and protects hardware,
@@ -17,7 +16,7 @@ Honk. From Craig:
 * The objective: the kernel and the guest are developed within the system.
 
 Everything else is proposed. Each choice with real alternatives is a
-question in [QUESTIONS.md](QUESTIONS.md) (Q1 to Q10), named where it
+question in [QUESTIONS.md](QUESTIONS.md) (Q1 to Q11), named where it
 arises. What Honk and honkc lack is in [GAPS.md](GAPS.md); gaps in the
 language itself are findings, named here by their file in `docs/findings/`.
 
@@ -67,9 +66,9 @@ Q10 lets the global shard grow:
 * **Kernel scratch**: the image's writable data (`atomic` globals) and each
   CPU's stacks and thread-local storage, started afresh by a handover, so
   nothing that must survive lives there.
-* Records refer to each other within a shard by index types and
-  pool-relative references (language §3.9, §3.11), and across shards by ID,
-  so each shard stands on its own.
+* Records refer to each other within a shard by index (pool-relative
+  references, language §3.9, or offsets in flat memory: Q11) and across
+  shards by ID, so each shard stands on its own.
 
 ### Honk's shape, applied
 
@@ -80,11 +79,11 @@ Q10 lets the global shard grow:
   row says which hardware a function can touch. Whether instructions and
   device registers are capability members or builtins is open in
   `privileged-instructions` and `address-to-reference`.
-* **State in handler storage.** Honk's only mutable globals, `atomic` ones
-  (language §11.1), are kernel scratch, so a shard is the storage of the
-  handlers the kernel installs for it. How that storage survives the
-  kernel image that made it is `storage-outliving-program`, and how it
-  moves between processors `handler-storage-between-threads`.
+* **Where state lives.** Honk's only mutable globals, `atomic` ones
+  (language §11.1), are kernel scratch, so a shard is handler storage or
+  flat memory passed to exports (Q11). How it survives the image that made
+  it is `storage-outliving-program`, and how it moves between processors
+  `handler-storage-between-threads`.
 * **Failed checks**: what an unhandled `Abort` or stack overflow does in
   the kernel is Q7.
 * **Two kinds of protection.** Capabilities protect *code* at compile
@@ -185,8 +184,8 @@ serial console); from milestone 2 kernel logic also gets `honki` tests.
 
 Answers each milestone needs: 1, Q1, Q2, Q7, `privileged-instructions`,
 `freestanding-target` and `hardware-entry-points` (the M1 gaps in
-[GAPS.md](GAPS.md)); 2, Q10 and `address-to-reference`; 3, Q3; 4, Q4, Q5 and
-`storage-outliving-program`; 5, Q3 and Q8; 6, Q6 and
+[GAPS.md](GAPS.md)); 2, Q10 and `address-to-reference`; 3, Q3 and Q11; 4,
+Q4, Q5 and `storage-outliving-program`; 5, Q3 and Q8; 6, Q6 and
 `handler-storage-between-threads`; 8, Q9.
 
 ## 6. Prior art
