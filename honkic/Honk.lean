@@ -130,4 +130,8 @@ instance {m : Type u → Type v} [Monad m] : ForIn m Turns Unit := ⟨fun t b f 
 
 def whileTurns : Turns := ⟨1 <<< 40⟩
 
+/-- How deep a function that calls itself may go before the computation is `Abort.fuel`: honkic
+writes such a function as a recursion on the depth left. -/
+def callDepth : Nat := 1 <<< 16
+
 end Honk

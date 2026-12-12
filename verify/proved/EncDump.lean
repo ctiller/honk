@@ -17,6 +17,9 @@ def dumpLine (tag : String) (w a b k : Nat) (e : M x64.Code) : String :=
 
 def widths : List x64.Ty := [.I8, .I16, .I32, .I64]
 def disps : List Int := [0, 1, -1, 127, -128, 128, -129, 2147483647, -2147483648]
+def imms : List Int := [0, 1, -1, 127, 128, 255, 256, -128, -129, 32767, 65535, 65536, -32768, -32769, 2147483647,
+  2147483648, 4294967295, 4294967296, -2147483648, -2147483649, 1311768467463790320, -1311768467463790320,
+  9223372036854775807, -9223372036854775808]
 def reg (i : Nat) : x64.Gpr := { n := I.lit 64 i }
 
 #eval do
@@ -36,3 +39,7 @@ def reg (i : Nat) : x64.Gpr := { n := I.lit 64 i }
       for d in [0:16] do
         for s in [0:16] do
           IO.println (dumpLine "al" w d s o (x64.alu_rr {} op t (reg d) (reg s)))
+  for (t, w) in widths.zipIdx do
+    for d in [0:16] do
+      for (v, k) in imms.zipIdx do
+        IO.println (dumpLine "ri" w d 0 k (x64.mov_ri {} t (reg d) (I.lit 64 v)))

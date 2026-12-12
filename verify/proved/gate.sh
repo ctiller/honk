@@ -18,8 +18,8 @@ trap 'rm -rf "$TMP"' EXIT
 
 MODEL="state flags insn softfloat decode_sse decode exec_alu exec_sse exec"
 ENCODER="honkc/be/types.honk honkc/demand/be_x64.honk honkc/be/x64/x64.honk honkc/be/x64/x64_enc.honk"
-PROOFS="Window MovRR AluRR Layout Bytes Mem Disp MovMem StoreLoad"
-THEOREMS="Proofs.codeAt_of_bytes Proofs.codeAt_of_region Proofs.laid_alone Proofs.write_byte_in Proofs.read_byte_in Proofs.write_mem_in Proofs.read_mem_in Proofs.mov_rr_moves Proofs.mov_rr_alone Proofs.alu_rr_steps Proofs.mov_mr_stores Proofs.mov_rm_loads Proofs.mov_mr_writes Proofs.mov_rm_reads"
+PROOFS="Window MovRR Disp MovImm AluRR Layout Bytes Mem MovMem StoreLoad"
+THEOREMS="Proofs.codeAt_of_bytes Proofs.codeAt_of_region Proofs.laid_alone Proofs.write_byte_in Proofs.read_byte_in Proofs.write_mem_in Proofs.read_mem_in Proofs.mov_rr_moves Proofs.mov_rr_alone Proofs.mov_ri_sets Proofs.mov_ri_alone Proofs.alu_rr_steps Proofs.mov_mr_stores Proofs.mov_rm_loads Proofs.mov_mr_writes Proofs.mov_rm_reads"
 AXIOMS="propext Quot.sound Classical.choice"
 
 # prove <tree> <dir>: builds honkic's Lean of <tree>'s sources and checks <tree>'s proofs in <dir>.
@@ -29,7 +29,7 @@ prove() {
   local tree="$1" dir="$2" m
   mkdir -p "$dir"
   (cd "$tree" && python3 -B honkic/honkic.py "$dir/X64m.lean" $(for m in $MODEL; do echo "machine/x64/$m.honk"; done) &&
-    python3 -B honkic/honkic.py "$dir/X64enc.lean" --root mov_rr --root mov_rm --root mov_mr --root alu_rr --namespace x64 $ENCODER) > "$dir/out.txt" 2>&1 || return 1
+    python3 -B honkic/honkic.py "$dir/X64enc.lean" --root mov_rr --root mov_rm --root mov_mr --root alu_rr --root mov_ri --namespace x64 $ENCODER) > "$dir/out.txt" 2>&1 || return 1
   cp "$tree/honkic/Honk.lean" "$tree"/verify/proved/*.lean "$dir/"
   for m in Honk X64m X64enc Kernel Step; do
     (cd "$dir" && LEAN_PATH="$dir" timeout 900 "$LEAN" -o "$m.olean" "$m.lean") >> "$dir/out.txt" 2>&1 || return 1
@@ -56,22 +56,23 @@ if ! prove "$ROOT" "$TMP/real"; then
   echo "verify/proved gate: FAIL Lean does not accept the proofs" >&2
   exit 1
 fi
-echo "verify/proved gate: Lean's kernel accepts $THEOREMS over the real x64::mov_rr, mov_mr, mov_rm and x64m::step"
+echo "verify/proved gate: Lean's kernel accepts $THEOREMS over the real x64::mov_rr, mov_ri, mov_mr, mov_rm, alu_rr and x64m::step"
 
 # honkic's Lean of the encoders writes what the Honk writes: on mov_rr's whole domain, and on mov_rm's and
-# mov_mr's for every width, register and base register with nine displacements, and on alu_rr's whole domain.
+# mov_mr's for every width, register and base register with nine displacements, on alu_rr's whole domain, and
+# on mov_ri's for every width and register with 24 constants (where the width does not take one, both end in a Check).
 "$HONK" run --stdlib "$ROOT/stdlib" "$ROOT/verify/proved/enc_dump.honk" > "$TMP/honk.txt" 2> "$TMP/honk.err" || {
   head -5 "$TMP/honk.err" >&2
   echo "verify/proved gate: FAIL $HONK does not run enc_dump.honk" >&2
   exit 1
 }
 (cd "$TMP/real" && LEAN_PATH="$TMP/real" "$LEAN" EncDump.lean) > "$TMP/lean.txt" 2>&1
-if [ "$(wc -l < "$TMP/honk.txt")" != 27648 ] || ! cmp -s "$TMP/honk.txt" "$TMP/lean.txt"; then
+if [ "$(wc -l < "$TMP/honk.txt")" != 29184 ] || ! cmp -s "$TMP/honk.txt" "$TMP/lean.txt"; then
   diff "$TMP/honk.txt" "$TMP/lean.txt" | head -6 >&2 || true
   echo "verify/proved gate: FAIL honkic's Lean of the encoders and the Honk write different bytes" >&2
   exit 1
 fi
-echo "verify/proved gate: honkic's Lean of x64::mov_rr, mov_rm, mov_mr and alu_rr writes the Honk's bytes on all 27648 operand choices"
+echo "verify/proved gate: honkic's Lean of x64::mov_rr, mov_rm, mov_mr, alu_rr and mov_ri writes the Honk's bytes on all 29184 operand choices"
 
 # mutant <label> <file> <old> <new>: the tree with <old> replaced by <new> in <file> must fail prove,
 # at the proofs. Mutations are checked JOBS at once; each writes its verdict to $TMP/verdict.<n>.
@@ -150,7 +151,29 @@ mutant "encoder: the displacement byte is one too large" honkc/be/x64/x64_enc.ho
   '    if md == 1 {
         put8(c, disp);' '    if md == 1 {
         put8(c, disp + 1);'
+mutant "encoder: a negative 64-bit constant is written as the 32-bit move" honkc/be/x64/x64_enc.honk \
+  '        if v >= 0 && v <= 0xffffffff {' '        if v >= -2147483648 && v <= 0xffffffff {'
+mutant "encoder: put64 writes its halves in the wrong order" honkc/be/x64/x64.honk \
+  '    put32(c, v);
+    put32(c, v >> 32);' '    put32(c, v >> 32);
+    put32(c, v);'
+mutant "encoder: mov_ri takes the byte opcode for the wide move" honkc/be/x64/x64_enc.honk \
+  '    return op8(t, 0xb0, 0xb8) + (r & 7);' '    return op8(t, 0xb8, 0xb0) + (r & 7);'
+mutant "encoder: a 16-bit immediate is written as four bytes" honkc/be/x64/x64_enc.honk \
+  '        I16 => put16(c, v),
+        _ => put32(c, v),' '        I16 => put32(c, v),
+        _ => put32(c, v),'
 # A wrong machine model.
+mutant "model: mov r/m, imm32 does not sign-extend its immediate" machine/x64/decode.honk \
+  '        if op == 0xc6 {
+            ins.size = 1;
+        }
+        let im, oki = fetch_sext(f, imm_bytes_for(ins.size));' '        if op == 0xc6 {
+            ins.size = 1;
+        }
+        let im, oki = fetch_unsigned(f, imm_bytes_for(ins.size));'
+mutant "model: the halves of eight fetched bytes are joined at 31 bits" machine/x64/insn.honk \
+  '    return lo | (hi << 32), true;' '    return lo | (hi << 31), true;'
 mutant "model: an address through rbp leaves the register out" machine/x64/insn.honk \
   '        if a.has_base {' '        if a.has_base && a.base != 5 {'
 mutant "model: the decoder takes ModRM.reg from the r/m bits" machine/x64/insn.honk \
@@ -166,6 +189,8 @@ mutant "model: a 32-bit write keeps the high half" machine/x64/state.honk \
     return val;'
 # A mistranslating honkic.
 mutant "honkic: << as >>" honkic/exprs.py '"<<": "shl"' '"<<": "shr"'
+mutant "honkic: a function that calls itself is given no depth to call in" honkic/Honk.lean \
+  'def callDepth : Nat := 1 <<< 16' 'def callDepth : Nat := 0'
 mutant "model: the halves of four fetched bytes are joined at eight bits" machine/x64/insn.honk \
   '    return lo | (hi << 16), true;' '    return lo | (hi << 8), true;'
 mutant "model: the window's bytes are read one address further on" machine/x64/insn.honk \
@@ -190,6 +215,9 @@ mutant "statement: a 32-bit store writes the low 16 bits" verify/proved/MovMem.l
 mutant "statement: a 32-bit move keeps the high half" verify/proved/MovRR.lean \
   '    | .I32 => src.bv &&& 0xffffffff#64' \
   '    | .I32 => (old.bv &&& 0xffffffff00000000#64) ||| (src.bv &&& 0xffffffff#64)'
+mutant "statement: mov_ri takes every constant at every width" verify/proved/MovImm.lean \
+  'def Takes (t : x64.Ty) (v : I 64) : Prop := t = .I64 ∨ x64.imm_ok t v = .ok true' \
+  'def Takes (t : x64.Ty) (v : I 64) : Prop := True'
 
 wait
 failed=0
@@ -204,4 +232,4 @@ if [ "$failed" != 0 ]; then
   exit 1
 fi
 
-echo "verify/proved gate: passed ($THEOREMS; 27648 encodings compared; $count mutations)"
+echo "verify/proved gate: passed ($THEOREMS; 29184 encodings compared; $count mutations)"

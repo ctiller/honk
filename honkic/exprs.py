@@ -243,7 +243,11 @@ class Exprs:
         return f"(#[{items}] : {lean_type(want)})", want
 
     def call(self, name, args):
-        self.g.need(name)
+        if name == self.fname and name in self.g.fns:
+            # a function that calls itself: the call spends one of the depths its Lean has (honkic.function)
+            self.g.recursive.add(name)
+        else:
+            self.g.need(name)
         if name not in self.g.fns:
             raise HonkError(f"{self.where()}: honkic does not know the function {name}")
         params, rets = self.g.fns[name]
@@ -261,7 +265,8 @@ class Exprs:
             else:
                 codes.append(self.coerce(a, pty))
         results = [self.fresh("r") for _ in rets] + [self.fresh("p") for _ in back]
-        action = f"{lean_name(name)} " + " ".join(codes) if codes else lean_name(name)
+        callee = f"{lean_name(name)}_rec depth_1" if name == self.fname else lean_name(name)
+        action = f"{callee} " + " ".join(codes) if codes else callee
         if not results:
             self.emit(f"let _ ← {action}")
         elif len(results) == 1:

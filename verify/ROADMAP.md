@@ -28,15 +28,18 @@ equal; honkc's checker goes once `honki`'s defines all honkc compiles
 
 ## Where it stands (2026-12-12)
 
-No pass is proved. Four functions of one pass have theorems: the x64
-encoder's register move, store, load, and `add`, `sub` and `cmp` between
-registers, each run by the machine model. On `main`:
+No pass is proved. Five functions of one pass have theorems: the x64
+encoder's register move, constant into a register, store, load, and
+`add`, `sub` and `cmp` between registers, each run by the machine model.
+On `main`:
 
-* `verify/proved/` ([README](proved/README.md)): Lean theorems over
-  honkic's Lean of the real functions. `Proofs.mov_rr_moves`: for every
-  integer width, register pair and machine that takes a step and has at
-  its `rip` what `x64::mov_rr` writes, one `x64m::step` moves the
-  register and changes nothing else. `Proofs.mov_mr_stores`,
+* `verify/proved/` ([README](proved/README.md),
+  [THEOREMS](proved/THEOREMS.md)): Lean theorems over honkic's Lean of
+  the real functions. `Proofs.mov_rr_moves`: for every integer width,
+  register pair and machine that takes a step and has at its `rip` what
+  `x64::mov_rr` writes, one `x64m::step` moves the register and changes
+  nothing else. `Proofs.mov_ri_sets`: the same for a constant, in each
+  form `x64::mov_ri` chooses. `Proofs.mov_mr_stores`,
   `mov_rm_loads`: the same for the store `mov [b + disp], r` and the load
   `mov r, [b + disp]` with any displacement the encoder takes: one step
   writes the register through `x64m::write_mem`, or reads it through
@@ -47,11 +50,11 @@ registers, each run by the machine model. On `main`:
   at its `rip` decodes to.
   `Proofs.codeAt_of_region`: that window starts with the bytes an
   executable region of a laid-out machine holds there. `bash
-  verify/proved/gate.sh` (35 minutes) checks them, compares the Lean
-  encoders' bytes with the Honk's on 27,648 operand choices, and requires
-  twenty-six mutations to fail at the proof (eleven miscompiles in the
-  encoder, twelve wrong models, a mistranslating honkic, two weaker
-  statements).
+  verify/proved/gate.sh` (45 minutes; `JOBS=16` shortens it) checks
+  them, compares the Lean encoders' bytes with the Honk's on 29,184
+  operand choices, and requires 34 mutations to fail at the proof (15
+  miscompiles in the encoder, 14 wrong models, 2 mistranslating honkics,
+  3 wrong statements).
 * How it is proved: Lean's kernel runs the encoder, decoder and executor
   on the known bytes and carries the unknown machine along
   (`kernel_rfl`); `x64m::decode_window` reads a window of bytes and no
@@ -60,10 +63,10 @@ registers, each run by the machine model. On `main`:
 * `honkic/` (Python) writes Honk as Lean 4: all of `machine/x64` (5,366
   lines reproducing the 90 recorded hardware runs, `bash honkic/gate.sh`),
   or what named functions reach (`--root`), skipping declarations it
-  cannot read unless needed. It reads enums with payloads (`x64::Mem`;
-  the memory forms `mov_rm` and `mov_mr` are compared byte for byte with
-  the Honk) but no capabilities, generics, recursion or overloads: not
-  `honki`'s or the passes' code yet.
+  cannot read unless needed. It reads enums with payloads (`x64::Mem`)
+  and a function that calls itself (`x64::mov_ri`, a recursion on a
+  depth), but no capabilities, generics, mutual recursion or overloads:
+  not `honki`'s or the passes' code yet.
 * `verify/proofs/`: bit-vector lemmas on scalar helpers and runs of real
   passes on fixed programs, by honkc's prover, which cannot reason about
   state passed by reference. No whole-pass theorem.
@@ -107,8 +110,9 @@ Nothing is in flight on `origin`.
    `verify/proved/MovMem.lean` is the pattern for an operand that is not
    known, and `Disp.lean` joins the decoder's displacement to the
    encoder's. `AluRR.lean` is the pattern where the model consults the machine
-   (give the machine with the field set, as `quiet`). Next: `mov_ri`, the
-   other `Mem` forms (`Index`, `Scaled`), the ALU forms with memory and
+   (give the machine with the field set, as `quiet`). `MovImm.lean` is the pattern for a
+   function that calls itself and for an immediate. Next: the other
+   `Mem` forms (`Index`, `Scaled`), the ALU forms with memory and
    immediates, the logic operations and shifts (they leave flags
    undefined, which the model draws from its tape: state them following
    the draw, or prove the drawn flag is not read before it is written),

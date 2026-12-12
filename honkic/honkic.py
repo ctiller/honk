@@ -8,7 +8,8 @@ error only if one of them needs it; without, every declaration is written. Each 
 Lean definition in `Honk.M` (honkic/Honk.lean): a parameter passed by
 writable reference is passed as a value and returned after the function's
 own results; statements become a `do` block; a `while` becomes a `for` over
-`Honk.whileTurns` that ends in `Abort.fuel` if they run out. honkic
+`Honk.whileTurns` that ends in `Abort.fuel` if they run out, and a function
+that calls itself a recursion on `Honk.callDepth`. honkic
 and the Lean it writes are trusted (targets §5.4); honkic/gate.sh checks
 them against Honk's own runs.
 """
@@ -23,6 +24,7 @@ class Globals:
     def __init__(self):
         self.enums, self.fields, self.consts, self.fns = {}, {}, {}, {}
         self.payloads = {}   # enum -> variant -> [(field, type)]
+        self.recursive = set()   # functions that call themselves
         self.const_val, self.path_of, self.calls = {}, {}, {}
         self.decls, self.skipped, self.state = {}, {}, {}   # by name: what is written, unreadable, under way
         self.types_out, self.texts, self.fn_order = [], {}, []
@@ -419,7 +421,16 @@ def function(g, d):
         f.emit(f.ret_line([]) if not rtypes else "throw Honk.Abort.unreachable")
     f.pop()
     head = f"def {lean_name(name)} " + " ".join(args) + f" : Honk.M {rt} := do"
-    return [head] + f.out
+    if name not in g.recursive:
+        return [head] + f.out
+    # A function that calls itself is a recursion on the depth it has left, which Lean's kernel can
+    # run; out of depth it is `Abort.fuel`, as a `while` out of turns is.
+    names = " ".join(a[1:].split(" : ")[0] for a in args)
+    return ([f"def {lean_name(name)}_rec (depth_ : Nat) " + " ".join(args) + f" : Honk.M {rt} :=",
+             "  match depth_ with", "  | 0 => throw Honk.Abort.fuel", "  | depth_1 + 1 => do"]
+            + ["  " + line for line in f.out]
+            + ["", f"def {lean_name(name)} " + " ".join(args) + f" : Honk.M {rt} :=",
+               f"  {lean_name(name)}_rec Honk.callDepth {names}"])
 
 
 def main(argv):
