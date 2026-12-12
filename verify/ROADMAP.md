@@ -28,8 +28,9 @@ equal; honkc's checker goes once `honki`'s defines all honkc compiles
 
 ## Where it stands (2026-12-12)
 
-No pass is proved. One theorem is proved about a pass's function. On
-`main`:
+No pass is proved. Three functions of one pass have theorems: the x64
+encoder's register move, store and load, each run by the machine model.
+On `main`:
 
 * `verify/proved/` ([README](proved/README.md)): Lean theorems over
   honkic's Lean of the real functions. `Proofs.mov_rr_moves`: for every
