@@ -13,7 +13,7 @@ Honk. From Craig:
 * Shard things: a separate address space (mm) per VM in the kernel, to
   isolate its state across a handover.
 * A base guest, compatible with the Linux ABI, that runs the coding-agent
-  CLI the owner works with, the Rust toolchain and honkc.
+  CLI Craig works with, the Rust toolchain and honkc.
 * The objective: the kernel and the guest are developed within the system.
 
 Everything else is proposed. Each choice with real alternatives is a

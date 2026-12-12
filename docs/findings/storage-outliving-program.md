@@ -3,10 +3,16 @@
 A kernel replaced in place by a new image (a live kernel update) keeps
 state the next image must use where it lies, quickly: ideally without work
 proportional to its size. Handler storage exists only for its `with`
-region (`docs/design/03.7-capability-instances.md`), and the one route
-from bytes to typed storage, `from_bytes`, validates every relative offset
-of the whole image (`docs/design/language/03.9-relative-references.md`,
-§12; `docs/design/language/09.4-type-safe-reuse.md`).
+region (`docs/design/03.7-capability-instances.md`). Flat values can be
+used in place when a foreign caller passes them to an `export fn`
+(`docs/design/language/07.11-c-exports.md`;
+`docs/findings/address-to-reference.md`), but types with internal
+references or resizable arrays cannot cross that boundary
+(`docs/design/language/07.10-extern-fn.md`). A shard built on pool-relative
+references therefore comes back through `from_bytes`, which validates
+every relative offset of the whole image
+(`docs/design/language/03.9-relative-references.md`, §12;
+`docs/design/language/09.4-type-safe-reuse.md`).
 
 Options:
 

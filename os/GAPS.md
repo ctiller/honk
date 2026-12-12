@@ -66,7 +66,7 @@ naming neither is implementation work.
    writes to stderr and exits 70
    (`gs_fail`, `crates/honk0/src/runtime/impl_core.rs:112-140`). Q7.
 9. **Threads and queues** are pthreads and `malloc`ed queues
-   (`crates/honk0/src/runtime/threads.rs:225-261`); atomics exist only as
+   (`crates/honk0/src/runtime/threads.rs:225-261`, `:357-380`); atomics exist only as
    sequentially consistent `atomic` globals, lowered to calls into the glue
    (`honkc/be/lower/extn.honk:149-170`). Needed from milestone 6. Q6,
    `docs/findings/handler-storage-between-threads.md`.
@@ -92,11 +92,16 @@ naming neither is implementation work.
     on for x86-64, emits SSE for integer loops (`honkc/be/README.md:166-170`),
     so trampolines save that state or kernel code avoids it.
     `docs/findings/hardware-entry-points.md`.
-12. **No reference to memory at a given address.** `stdlib/ffi.honk` only
-    copies bytes out from a `u64` address an extern returned, through its
-    own `gs_ffi_*` externs, which native x64 rejects (gap 10). References
-    have no casts (`docs/design/language/03.8-references.md`), so nothing writes
-    there or views it in place; there is no volatile access, and ordering
+12. **Memory at a given address is reached through exports.**
+    `stdlib/ffi.honk` copies bytes out from a `u64` address through its own
+    `gs_ffi_*` externs, which native x64 rejects (gap 10). References have
+    no casts (`docs/design/language/03.8-references.md`), but a foreign
+    caller may pass an `export fn` a `T&` or `T[:]` parameter
+    (`docs/design/language/07.11-c-exports.md`), so the boot shim can hand
+    Honk memory at a fixed address to read and write in place. That works
+    on the C path; native x64 has no C-named exports (gap 3), and §7.11's
+    "Honk storage reachable through references" leaves open whether MMIO
+    or page tables may be passed. There is no volatile access, and ordering
     exists only through `atomic` globals (language §11.1). Page tables,
     MMIO, the memory map and guest memory need all of these (milestone 2).
     `docs/findings/address-to-reference.md`.
@@ -104,11 +109,15 @@ naming neither is implementation work.
 ## State across kernel images
 
 13. **No storage outlives its program.** Handler storage lasts for its
-    `with` region (`docs/design/03.7-capability-instances.md`), and the
-    only route from bytes to typed storage, `from_bytes`, validates the
-    whole image (`docs/design/language/03.9-relative-references.md`). The
-    handover (DESIGN.md §3), aiming at O(1), needs the next image to use a
-    VM's shard in place. Milestone 4. `docs/findings/storage-outliving-program.md`.
+    `with` region (`docs/design/03.7-capability-instances.md`). Flat values
+    can be used in place through exports (gap 12), but types with internal
+    references cannot cross that boundary
+    (`docs/design/language/07.10-extern-fn.md`), so a shard built on
+    pool-relative references comes back through `from_bytes`, which
+    validates the whole image
+    (`docs/design/language/03.9-relative-references.md`). The handover
+    (DESIGN.md §3), aiming at O(1), needs the next image to use a VM's
+    shard in place. Milestone 4. `docs/findings/storage-outliving-program.md`.
 
 ## Base guest and self-hosting
 
