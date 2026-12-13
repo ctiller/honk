@@ -185,8 +185,8 @@ serial console); from milestone 2 kernel logic also gets `honki` tests.
 Answers each milestone needs: 1, Q1, Q2, Q7, `privileged-instructions`,
 `freestanding-target` and `hardware-entry-points` (the M1 gaps in
 [GAPS.md](GAPS.md)); 2, Q10, Q11 and `address-to-reference`; 3, Q3; 4, Q4,
-Q5, `storage-outliving-program` and `export-pool-typed-parameter`; 5, Q3
-and Q8; 6, Q6 and `handler-storage-between-threads`; 8, Q9.
+Q5 and `storage-outliving-program`; 5, Q3 and Q8; 6, Q6 and
+`handler-storage-between-threads`; 8, Q9.
 
 ## 6. Prior art
 
