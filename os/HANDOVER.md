@@ -1,10 +1,11 @@
 # Kernel handover: proposal
 
 Part of [DESIGN.md](DESIGN.md); questions are in [QUESTIONS.md](QUESTIONS.md).
-Proposal for Q5, meeting Q4 and Q10. A VM's **blackout** is the time its
-vCPUs are stopped; the target is under 1 ms, independent of how many VMs
-there are and how much memory they hold. A VM is **degraded** while some of
-its exits wait; how long is said under Sequence. Updating the kernel is a privileged operation: a
+Proposal for Q5, meeting Q4 and Q10. A VM's **blackout** is the time the
+handover stops all its vCPUs; the target is under 1 ms, independent of how
+many VMs there are and how much memory they hold. A VM is **degraded** while
+some of its exits wait for the handover, each stalling the vCPU that made
+it while the others run; how long is said under Sequence. Updating the kernel is a privileged operation: a
 `KernelUpdate` capability, granted to the VM that develops the kernel (DESIGN.md §4),
 which passes the new image.
 
@@ -59,9 +60,9 @@ which passes the new image.
 
 Every VM is degraded from step 2 to step 4: the global module's run plus
 every VM's move, divided by how many moves run at once. That span grows
-with the number of VMs, their records and their mapped memory; within it
-only exits needing a global change wait, and a VM's own exits are not
-delayed outside its blackout.
+with the number of VMs, their records and their mapped memory. Within it,
+exits needing a global change wait, and so, for a VM whose changes did not
+shrink, do its exits changing its own shard, for one more part 1.
 
 Guest time keeps running (Q4): the TSC is not stopped, and a timer due
 during a blackout fires on resume, late by at most the blackout. While both
