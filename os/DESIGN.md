@@ -17,7 +17,7 @@ Status: proposal for review. The OS is its own project. From Craig:
   runs on (Q4).
 
 Craig's answers of 2026-12-13 are in [QUESTIONS.md](QUESTIONS.md), quoted,
-with the questions still open (Q6, Q8, Q9, Q12, Q13); they are named where
+with the questions still open (Q6, Q8, Q9, Q12 to Q14); they are named where
 they apply. Everything else is proposed. What Honk and honkc lack is in
 [GAPS.md](GAPS.md); gaps in the language itself are findings, named here by
 their file in `docs/findings/`.
@@ -29,8 +29,8 @@ Three layers:
 1. **Boot shim**: a UEFI application (Q2). It takes the firmware's memory
    map and ACPI tables, leaves boot services, sets up long-mode page tables
    and a first stack, and calls into Honk. UEFI calls use the Microsoft x64
-   convention and UEFI loads PE images, neither of which honkc produces
-   (GAPS.md gaps 3 and 11), so the shim is assembly or C.
+   convention and UEFI loads PE images, neither of which honkc's native
+   x64 path produces (GAPS.md gaps 3 and 11), so the shim is assembly or C.
 2. **Kernel**, in Honk: owns the physical resources (frames, CPUs,
    interrupt vectors, devices, IOMMU domains, time), records who holds each,
    and programs the hardware that protects a holding: nested page tables,
@@ -42,7 +42,8 @@ Three layers:
    devices. A few are **service VMs** that drive physical hardware directly
    (Q3): a GPU OS, and one or more storage OSes. Proposed: service VMs back
    the application OSes' virtio devices through shared memory they are
-   granted, as Xen's driver domains do.
+   granted, as Xen's driver domains do. Whether a library OS runs in a VM
+   or as Honk code beside the kernel is Q14.
 
 The `Vcpu` capability has handlers for x86-64 SVM and VMX (Q1); the design
 uses what they share: a control block per vCPU, nested paging, an IOMMU,
@@ -114,6 +115,8 @@ is built.
   `verified(proven, abortfree)` (proofs §4.1): every check is proved,
   `Check::stack` is removed by a proven depth bound (language §7.8), and no
   `Abort` escapes. A failing check is a build error, not a run-time path.
+  Data-stack exhaustion is a trap outside `Check` (language §9.3), which
+  these properties do not exclude: `data-stack-exhaustion-evidence`.
 * **Two kinds of protection.** Capabilities protect *code* at compile
   time; per-VM mms and hardware tables protect *resources* at run time. The
   isolation invariant (nothing held by two VMs unless granted shared;

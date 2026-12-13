@@ -15,11 +15,12 @@ instead (GAPS.md).
   and isolation level, some vms can see physical hardware -- i expect a gpu
   os that handles that hardware directly, the same for storage maybe
   multiple, and most application operating systems will be completely
-  isolated". DESIGN.md §1 (Exits), §2. The rest of Q3 is Q12.
+  isolated". DESIGN.md §1 (Exits), §2. The rest of Q3 is Q12 and Q14.
 * **Q4. Handover**: "target, guest time keeps running ticks are handled,
   priviledged operation to update the kernel -- once bootstrapped [the agent]
   will run in a guest os and develop the kernel it's running on, we should
-  have a rollback". HANDOVER.md; DESIGN.md §4. When a handover commits is Q13.
+  have a rollback". HANDOVER.md; DESIGN.md §4. What checks the image,
+  and when a handover commits or rolls back, is Q13.
 * **Q5. State evolution**: "propose that each kernel writes a wasm program
   that can program its state against a set of hooks, and the new kernels
   run that program in an interpreter". The proposal is [HANDOVER.md](HANDOVER.md), for
@@ -72,9 +73,19 @@ What may a VM be granted (dedicated cores or time slices, physically
 contiguous memory, interrupt vectors), and what deadline does a holder get
 to return a revoked resource before it is ejected (Q7)?
 
-### Q13. Committing a handover
+### Q13. Checking and committing a handover
 
-When does a handover commit, so the old image and its state are freed:
-once every VM has moved, after a probation period, or when the VM that
-asked for it says so? What rolls it back: a hook call the new kernel
-rejects, a watchdog, the asking VM, or all three?
+1. Beyond the `KernelUpdate` capability, what checks a new image before
+   the handover: a signature, a proof artifact the old kernel checks, or
+   nothing more?
+2. When a VM's move fails (HANDOVER.md), is that VM stopped, left on the
+   old image, or is the whole handover rolled back? Does a rejected module
+   get repaired, or only rejected?
+3. When does a handover commit, so the old image and its state are freed:
+   once every VM has moved, after a probation period, or when the VM that
+   asked for it says so? What else rolls it back: a watchdog, the asking
+   VM, or both?
+
+### Q14. Library OSes
+
+Does a library OS run in a VM, as Honk code beside the kernel, or both?

@@ -4,7 +4,7 @@ Part of [DESIGN.md](DESIGN.md); questions are in [QUESTIONS.md](QUESTIONS.md).
 Proposal for Q5, meeting Q4 and Q10. A VM's **blackout** is the time its
 vCPUs are stopped; the target is under 1 ms, independent of how many VMs
 there are and how much memory they hold. A VM is **degraded** while some of
-its exits wait. Updating the kernel is a privileged operation: a
+its exits wait; how long is said under Sequence. Updating the kernel is a privileged operation: a
 `KernelUpdate` capability, granted to the VM that develops the kernel (DESIGN.md §4),
 which passes the new image.
 
@@ -23,36 +23,48 @@ which passes the new image.
 * Each hook checks its arguments against the receiver's invariants (no
   frame held twice, tables agreeing with grants), and the interpreter
   bounds a module's instructions and memory, so a wrong module fails the
-  move it carries and starts a rollback.
+  move it carries. What follows a failed move is Q13.
 * Large state moves by physical address, not by copy: nested page, IOMMU
   and interrupt-remap tables, control blocks and guest memory stay in place
-  and in use, so a module grows with a VM's records, not its memory.
+  and in use. A module grows with a VM's records; checking adopted tables
+  against grants walks them, which grows with the VM's mapped memory, so
+  that walk runs before the blackout (step 3).
 
 ## Sequence
 
-1. **Prepare** (every VM on the old image): load, check and map the new
+1. **Prepare** (every VM on the old image): load, check (Q13) and map the new
    image into the kernel region every mm shares, so it is mapped once, not
    per VM. It starts with empty state.
 2. **Global move**: the old image stops changing the global shard (no VM
    starts, grants between VMs or scheduling changes; exits needing these
    wait, so every VM is degraded), emits the global module, and the new
    image runs it.
-3. **Per-VM moves**, several at once: stop VM X's vCPUs (its blackout
-   begins), emit X's module, run it in the new image, and resume X from
-   the new image, which from then on takes X's exits (under VMX each
-   VMCS's host entry points at it; under SVM an exit returns to the image
-   that ran `VMRUN`). Other VMs keep running on
-   whichever image holds them. X's blackout grows with X's records only. If
-   that passes 1 ms, X's module is emitted while X runs and followed by
-   the changes made since, so the blackout covers only those.
+3. **Per-VM moves**, several at once, each in two parts:
+   1. While VM X runs on the old image, the old image emits X's module and
+      the new image runs it, walking X's tables; the old image goes on
+      handling X's exits and marks what they change.
+   2. Stop X's vCPUs (its blackout begins), emit and run a module for the
+      marked changes, and resume X from the new image, which from then on
+      takes X's exits (under VMX each VMCS's host entry points at it;
+      under SVM an exit returns to the image that ran `VMRUN`).
+
+   X's blackout grows with the changes X's exits made during part 1, not
+   with memory or the number of VMs; if they are too many, part 1 repeats
+   over them. Other VMs keep running on whichever image holds them.
 4. **End**: when the last VM has moved, global changes resume on the new
    image. Until the handover commits (Q13), the old image stays mapped, so
    VMs can move back.
+
+Every VM is degraded from step 2 to step 4: the global module's run plus
+every VM's move, divided by how many moves run at once. That span grows
+with the number of VMs, their records and their mapped memory; within it
+only exits needing a global change wait, and a VM's own exits are not
+delayed outside its blackout.
 
 Guest time keeps running (Q4): the TSC is not stopped, and a timer due
 during a blackout fires on resume, late by at most the blackout. While both
 images run, each CPU runs whichever image holds the VM it was running;
 which takes interrupts that belong to no VM (the kernel's timer, IPIs) is
 settled when milestone 4 is built. Milestone 4 measures each VM's blackout
-and how long it is degraded.
+and the degraded span.
 

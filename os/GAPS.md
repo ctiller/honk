@@ -35,7 +35,10 @@ naming neither is implementation work.
    loads PE32+ images, and honkc writes only ELF objects
    (`honkc/be/obj/elf.honk`): the shim's build links them and converts the
    result, as gnu-efi does with `objcopy`, which needs code a loader can
-   relocate. Whether honkc's x64 objects are such code is unchecked.
+   relocate. Whether honkc's x64 objects are such code is unchecked. The C
+   path can instead drive `cl` or `clang-cl` (`honkc/driver/stage_tool.honk:136-150`),
+   which write COFF objects; whether that route links a UEFI image is
+   unchecked too.
 
 ## Runtime services
 
@@ -63,7 +66,9 @@ naming neither is implementation work.
    (`crates/honk0/src/runtime/impl_core.rs:583-633`). In a kernel that
    fault is a page fault to take on a separate stack (an IST entry).
    Under Q7 a proven depth bound removes every kernel `Check::stack`
-   (DESIGN.md §1), so overflow is a kernel bug, the guard page its trap.
+   (DESIGN.md §1), so native-stack overflow is a kernel bug, the guard page
+   its trap; data-stack exhaustion is not covered
+   (`docs/findings/data-stack-exhaustion-evidence.md`).
    `docs/findings/freestanding-target.md` (`Check::stack`).
 7. **M1. Thread-local storage.** `return … from` channels are `.tbss` data
    reached through `fs:` (`honkc/be/lower/nlr.honk:30-40`), so the kernel
@@ -140,7 +145,7 @@ naming neither is implementation work.
     privilege, plus the system calls glibc, cargo, rustc, `cc` and honkc
     use (BASE-GUEST.md). Q8.
 17. **Testing a kernel from inside** needs nested virtualization exposed to
-    the guest, or QEMU's TCG run within it. Q9.
+    the guest, QEMU's TCG run within it, or a handover with rollback. Q9.
 
 ## Present and usable
 
