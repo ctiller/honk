@@ -17,7 +17,7 @@ instead (GAPS.md).
   multiple, and most application operating systems will be completely
   isolated". DESIGN.md §1 (Exits), §2. The rest of Q3 is Q12.
 * **Q4. Handover**: "target, guest time keeps running ticks are handled,
-  priviledged operation to update the kernel -- once bootstrapped claude
+  priviledged operation to update the kernel -- once bootstrapped [the agent]
   will run in a guest os and develop the kernel it's running on, we should
   have a rollback". HANDOVER.md; DESIGN.md §4. When a handover commits is Q13.
 * **Q5. State evolution**: "propose that each kernel writes a wasm program
@@ -26,7 +26,7 @@ instead (GAPS.md).
   Craig's review.
 * **Q7. A failed check in the kernel**: "kernel should never fail - ok to
   eject a misbehaving vm though; consider recovery for central services".
-  DESIGN.md §1 (Failed checks), §2.
+  DESIGN.md §1 (The kernel never fails), §2.
 * **Q10. Limits**: "we can start new vms -- the 1ms O(1) is about blackout
   time -- how long do the vms become degraded". Read as: VMs start while
   the system runs, so global state may grow; the 1 ms O(1) bound is on the
