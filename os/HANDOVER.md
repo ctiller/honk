@@ -56,8 +56,9 @@ image.
    memory or the number of VMs; if they would take it past 1 ms, part 1
    repeats over them. If repeating does not shrink them, each of X's exits
    that would change its shard is held for a while under 1 ms before it is
-   handled (X is degraded), slowing X's changes until part 1 catches up.
-   Either way part 2 stays under 1 ms. Other VMs keep running on whichever
+   handled (X is degraded), slowing X's changes until part 1 catches up;
+   if even holds near 1 ms cannot, X's move, and so the window, does not
+   end until X makes fewer changes. Either way part 2 stays under 1 ms. Other VMs keep running on whichever
    image holds them.
 4. **End**: when the last VM has moved, global changes resume on the new
    image. Until the handover commits (Q13), the old image stays mapped, so
