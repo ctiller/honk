@@ -71,6 +71,18 @@ func signed_word(file: FileAccess) -> int:
     var value := file.get_32()
     return value - 0x100000000 if value >= 0x80000000 else value
 
+var signals := PackedByteArray()
+
+func trace(out: FileAccess, sprite: AnimatedSprite2D):
+    out.store_pascal_string(sprite.animation)
+    out.store_32(sprite.frame)
+    out.store_float(sprite.frame_progress)
+    out.store_float(sprite.get_playing_speed())
+    out.store_8(int(sprite.is_playing()))
+    out.store_32(signals.size())
+    out.store_buffer(signals)
+    signals.clear()
+
 func edit(file: FileAccess, items: Array) -> Node2D:
     var op := file.get_32()
     var node: Node2D = items[file.get_32()]
@@ -90,6 +102,23 @@ func edit(file: FileAccess, items: Array) -> Node2D:
         8: node.rotation = a * 0.125
         9: node.scale = Vector2(a, b)
         10: node.skew = a * 0.125
+        11:
+            var sprite := node as AnimatedSprite2D
+            sprite.play(file.get_pascal_string(), a * 0.125, b != 0)
+            sprite.set_process_internal(false)
+        12:
+            var sprite := node as AnimatedSprite2D
+            if sprite.get_process_delta_time() != 0.125:
+                push_error("expected a fixed 125 ms process delta")
+                quit(1)
+            for tick in a:
+                if sprite.is_playing():
+                    sprite.notification(Node.NOTIFICATION_INTERNAL_PROCESS)
+        13: (node as AnimatedSprite2D).pause()
+        14: (node as AnimatedSprite2D).stop()
+        15: (node as AnimatedSprite2D).set_frame_and_progress(a, b * 0.125)
+        16: (node as AnimatedSprite2D).speed_scale = a * 0.125
+        17: (node as AnimatedSprite2D).frame = a
         _: quit(1)
     return node
 
@@ -99,7 +128,19 @@ func read_project(file: FileAccess, viewport: SubViewport) -> Array:
     var packed := ResourceLoader.load(path) as PackedScene
     var scene := packed.instantiate()
     viewport.add_child(scene)
-    return [scene.get_node(target)]
+    var node := scene.get_node(target)
+    # Drive the engine's own process notification explicitly between
+    # readbacks. Freeze every player, including the root and non-targets.
+    if scene is AnimatedSprite2D:
+        scene.set_process_internal(false)
+    for sprite in scene.find_children("*", "AnimatedSprite2D", true, false):
+        sprite.set_process_internal(false)
+    if node is AnimatedSprite2D:
+        node.frame_changed.connect(func(): signals.append(1))
+        node.animation_changed.connect(func(): signals.append(2))
+        node.animation_looped.connect(func(): signals.append(3))
+        node.animation_finished.connect(func(): signals.append(4))
+    return [node]
 
 func read_scene(file: FileAccess, viewport: SubViewport) -> Array:
     var parent := Node2D.new()
@@ -142,6 +183,7 @@ func run():
     var file := FileAccess.open(OS.get_cmdline_user_args()[0], FileAccess.READ)
     var count := file.get_32()
     var output := FileAccess.open(OS.get_cmdline_user_args()[1], FileAccess.WRITE)
+    var playback := FileAccess.open(OS.get_cmdline_user_args()[2], FileAccess.WRITE)
     for i in count:
         var viewport := SubViewport.new()
         viewport.canvas_cull_mask = file.get_32()
@@ -152,10 +194,13 @@ func run():
         viewport.transparent_bg = true
         viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
         root.add_child(viewport)
+        signals.clear()
         var items := read_project(file, viewport) if (options & 4) != 0 else read_scene(file, viewport)
         var edits := file.get_32()
         for frame in edits + 1:
             var item: Node2D = items[0] if frame == 0 else edit(file, items)
+            if item is AnimatedSprite2D:
+                trace(playback, item)
             for point in [Vector2.ZERO, Vector2.RIGHT, Vector2.DOWN, Vector2(5, -3)]:
                 var world := item.to_global(point)
                 output.store_float(world.x)
@@ -167,4 +212,5 @@ func run():
             output.store_buffer(image.get_data())
         viewport.queue_free()
     output.close()
+    playback.close()
     quit(0)

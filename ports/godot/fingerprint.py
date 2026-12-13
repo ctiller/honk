@@ -45,9 +45,16 @@ def project(godot, work):
     (work / "art/grid.png").write_bytes(
         b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 8, 6, 8, 6, 0, 0, 0))
         + chunk(b"IDAT", stream[:5]) + chunk(b"IDAT", stream[5:]) + chunk(b"IEND", b""))
+    tile = b"\0" + bytes([255, 0, 255, 255]) * 5
+    (work / "art/tile.png").write_bytes(
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 5, 3, 8, 6, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(tile * 3)) + chunk(b"IEND", b""))
     for path in (HERE / "fixtures").glob("*.tscn"):
         shutil.copyfile(path, work / path.name)
-    (work / "project.godot").write_text('config_version=5\n[application]\nconfig/name="Honk parity"\n')
+    # Match --fixed-fps. Otherwise the timer sync adjusts early process
+    # deltas to fit a non-integral number of physics ticks.
+    (work / "project.godot").write_text('config_version=5\n[application]\nconfig/name="Honk parity"\n'
+                                        '[physics]\ncommon/physics_ticks_per_second=8\n')
     run([godot, "--headless", "--path", work, "--import", "--audio-driver", "Dummy"], work)
 
 
@@ -55,7 +62,7 @@ def cases():
     result = {}
     frames = []
     operations = ("position", "move", "reparent", "visible", "z", "y-sort", "remove", "add",
-                  "rotation", "scale", "skew")
+                  "rotation", "scale", "skew", "play", "tick", "pause", "stop", "seek", "speed", "frame")
 
     def node(commands, owner=0, local=IDENTITY, mod=WHITE, own=WHITE,
              visible=True, z=0, relative=True, behind=False, y_sort=False, layer=1):
@@ -277,6 +284,33 @@ def cases():
             sequence.extend(struct.pack("<IIii", operations.index("visible"), 0, visible, 0))
         result[name] = (struct.pack("<II", mask, 4) + string(f"res://{path}.tscn") + string(target)
                         + sequence)
+    tick = ("tick", 1, 0)
+    edits = [tick] * 12 + [
+        ("pause", 0, 0), tick, ("play", 8, 0, ""), ("tick", 3, 0), ("speed", 0, 0), tick,
+        ("speed", -8, 0), tick, ("frame", 2, 0), tick, ("seek", 9, 3), ("tick", 8, 0),
+        ("stop", 0, 0), ("speed", 8, 0), ("play", -8, 1, "cycle"), ("tick", 10, 0),
+        ("play", 8, 0, "once"), tick, tick, tick, tick, ("play", -8, 1, "once"), tick, tick, tick,
+        ("play", 8, 0, "once"), ("tick", 4, 0), ("play", 8, 0, ""), tick,
+        ("play", 12, 0, "bounce"),
+    ] + [tick] * 14 + [
+        ("play", -5, 1, "bounce"), ("tick", 9, 0), ("play", 8, 0, "fast"), tick,
+        ("play", -8, 1, "once"), ("seek", -3, 4), tick, ("stop", 0, 0),
+        ("speed", 0, 0), ("play", -8, 1, ""), ("frame", 0, 0), tick, ("speed", 8, 0), tick,
+    ]
+    for path, target, snap, commands in [
+            ("playback", "Player", 1, edits),
+            ("playback", "Still", 0, [("play", -8, 1, ""), tick, tick, ("tick", 6, 0)]),
+            ("pulse", ".", 0, [tick] * 5), ("pulse", "Echo", 0, [tick] * 5)]:
+        name = f"playback {target} ({path})"
+        frames.append(name)
+        sequence = bytearray(struct.pack("<I", len(commands)))
+        for index, (op, a, b, *args) in enumerate(commands, 1):
+            frames.append(f"{name} {index} {op} {a} {b} {args}")
+            sequence.extend(struct.pack("<IIii", operations.index(op), 0, a, b))
+            if op == "play":
+                sequence.extend(string(args[0]))
+        result[name] = (struct.pack("<II", 1, 4 | snap) + string(f"res://{path}.tscn")
+                        + string(target) + sequence)
     return result, frames
 
 
@@ -300,11 +334,28 @@ def compare(names, ref, got):
                 raise AssertionError(f"{name}: pixel ({pos // 4 % 32},{pos // 128}) {'RGBA'[pos % 4]} Godot={x} Honk={y}")
 
 
+def playback_records(corpus, data):
+    offset = 0
+    records = {}
+    for frame in corpus:
+        if frame.startswith("playback "):
+            size, = struct.unpack_from("<I", data, offset)
+            end = offset + 4 + size
+            count, = struct.unpack_from("<I", data, end + 13)
+            records[frame] = data[offset:end + 17 + count]
+            offset = end + 17 + count
+    if not records or offset != len(data):
+        raise AssertionError("incomplete playback trace")
+    return records
+
+
 def reference(godot, work, corpus, index):
     oracle = work / f"godot-{index}.bin"
+    trace = work / f"trace-{index}.bin"
     log = run([godot, "--verbose", "--gpu-index", str(index), "--rendering-method", "mobile",
                "--rendering-driver", "vulkan", "--audio-driver", "Dummy", "--resolution", "64x64",
-               "--path", work, "--script", HERE / "oracle.gd", "--", work / "cases.bin", oracle], work).decode()
+               "--fixed-fps", "8", "--path", work, "--script", HERE / "oracle.gd", "--",
+               work / "cases.bin", oracle, trace], work).decode()
     names = [line.removeprefix("Adapter=") for line in log.splitlines() if line.startswith("Adapter=")]
     if len(names) != 1 or not names[0] or f"Using Device #{index}:" not in log:
         raise RuntimeError(f"could not identify Godot Vulkan device {index}\n{log}")
@@ -319,8 +370,13 @@ def reference(godot, work, corpus, index):
             shown, hidden, restored = (ref[j * RECORD + 32:(j + 1) * RECORD] for j in range(i, i + 3))
             if shown == hidden or restored != shown:
                 raise AssertionError("CanvasModulate visibility did not change and restore the frame")
+    records = playback_records(corpus, trace.read_bytes())
+    images = {ref[i * RECORD + 32:(i + 1) * RECORD] for i, frame in enumerate(corpus)
+              if frame.startswith("playback Player")}
+    if len(images) != 3:
+        raise AssertionError("expected two different images and an empty animation frame")
     print(f"Godot {VERSION} device {index} {names[0]} {hashlib.sha256(ref).hexdigest()}", flush=True)
-    return names[0], ref, supported
+    return names[0], (ref, records), supported
 
 
 def main():
@@ -350,6 +406,8 @@ def main():
                 (work / "device.bin").write_bytes(struct.pack("<I", device))
                 output = work / "honk.bin"
                 output.unlink(missing_ok=True)
+                trace = work / "playback.bin"
+                trace.unlink(missing_ok=True)
                 adapter = work / "adapter.txt"
                 adapter.unlink(missing_ok=True)
                 run([exe], work)
@@ -365,8 +423,14 @@ def main():
                 for stage in ("vertex", "fragment"):
                     run(["spirv-val", "--target-env", "vulkan1.1", work / f"{stage}.spv"], work)
                 got = output.read_bytes()
-                compare(frames, references[name], got)
+                expected, records = references[name]
+                actual = playback_records(frames, trace.read_bytes())
+                for frame, data in records.items():
+                    if actual[frame] != data:
+                        raise AssertionError(f"{frame} state and signals Godot={data.hex()} Honk={actual[frame].hex()}")
+                compare(frames, expected, got)
                 print(f"PASS -O{opt} device {device} {name} {len(corpus)} scenes {len(frames)} exact frames "
+                      f"{len(records)} playback observations "
                       f"{hashlib.sha256(got).hexdigest()}", flush=True)
 
 

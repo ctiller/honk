@@ -82,6 +82,14 @@ CanvasModulate colors the entire canvas after texture sampling. The supported
 case has at most one visible modulator. Multiple modulators competing for
 activation across edits are outside this subset.
 
+AnimatedSprite2D supports a local SpriteFrames subresource with named
+animations, full PNG textures or null frames, relative durations and
+one-shot, linear or ping-pong playback. Set `sprite_frames` before the
+animation, autoplay and frame properties. Instantiation applies autoplay.
+The caller advances each player with a nonnegative delta and receives
+ordered frame, animation, loop and finish signals. Runtime edits to the
+library, reentrant callbacks and automatic scene scheduling are unsupported.
+
 Each frame uses one indexed batch. Honk vertex and fragment programs read
 the same 68-byte uniform block through `gpu::Uniform`. The fragment program
 samples `gpu::ReadStorage<f32[4]>` at set 0, binding 3. Instances of one
@@ -91,21 +99,23 @@ packed texture share its pixels within a scene and within a frame.
 source PNGs. The disk handler uses `Fs` and resolves project paths and simple
 relative paths. The PNG subset covers non-interlaced 8-bit grayscale, RGB,
 indexed, grayscale-alpha and RGBA, all five filters and transparency.
-Gamma values other than 45455, escaped names, scripts, subresources, binary
+Gamma values other than 45455, escaped names, scripts, other subresources, binary
 resources, the general node lifecycle, linear filtering, text and 3D are
 outside this subset.
 
 The [fingerprinter](../../ports/godot/fingerprint.py) pairs Vulkan devices by
 name. Its Godot oracle uses the mobile renderer and native scene loader.
 Each comparison includes four world-space points and every byte of a 32×32
-RGBA8 frame. See the [run instructions](../../ports/godot/README.md#checks).
+RGBA8 frame. Animation comparisons also include the clip name, frame,
+progress, playing speed, playing flag and signal sequence at fixed 125 ms
+ticks and between edits. See the [run instructions](../../ports/godot/README.md#checks).
 
-All 229 frames from 102 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 317 frames from 106 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. The nearest sampler uses 21 fractional bits for normalized
 coordinates. Sub-texel precision varies across devices, so the comparison
 does not establish identical rounding for arbitrary UVs.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `1bdf205809c64ee163a2256a2b485f8fcf17819733ff3f0dd7c747a865caa547` |
-| NVIDIA RTX 4090 Laptop | `dbbe3eff39e33c1396e724a3e28abf09a4a516591721e051d68f5b8372e8121e` |
+| Intel Iris Xe | `1cb74668b109e7208e855e80ee04f8b2996cd2f06ba8d8c586096e15027de3fd` |
+| NVIDIA RTX 4090 Laptop | `2758a5b1a660bba3004bf3fdc8e4fe056ad579e5064f04a61db16643649e80d5` |
