@@ -15,8 +15,10 @@ Craig's audit; nothing in the language or compilers changed.
   start, with no guard gap and no checked bounds, so overflow goes
   undetected, a hole beside `docs/findings/data-stack-exhaustion-evidence.md`.
 * Defaults (Q3): an unhandled `Check` or `Abort` reports on the serial
-  port and stops the machine, as does `Check::stack` once the shim's
-  1 MiB native stack comes within 64 KiB of its end. There is no `Os` or
+  port and stops the machine, as would `Check::stack` within 64 KiB of
+  the shim's 1 MiB native stack's end; but honkc checks only calls into a
+  recursive cycle, the slice has none, and a deep chain overruns that
+  stack unseen, like the data stacks. There is no `Os` or
   `Thread`. `Foreign` is performed only by the shim's externs.
 * Registers (Q4): everything is built `-mno-red-zone -mgeneral-regs-only`,
   so guest vector state survives exits unsaved.

@@ -145,11 +145,11 @@ __asm__(".globl isr_timer\n"
         "  mov $0x80b, %ecx; xor %eax, %eax; xor %edx, %edx; wrmsr\n" /* x2APIC EOI */
         "  pop %rdx; pop %rcx; pop %rax\n"
         "  iretq\n"
-        /* an NMI the host takes after an NMI exit: nothing to do */
         /* the APIC's spurious vector takes no EOI */
         ".globl isr_spurious\n"
         "isr_spurious:\n"
         "  iretq\n"
+        /* an NMI, after an NMI exit or while the host runs: nothing to do */
         ".globl isr_nmi\n"
         "isr_nmi:\n"
         "  iretq\n"
@@ -188,6 +188,7 @@ u64 host_setup(u64 host_vmcb, u64 hsave) {
     u32 r[4];
     cpuid(1, 0, r);
     if (!(r[2] & (1u << 24))) hv_panic("no TSC-deadline timer");
+    if (!(r[2] & (1u << 21))) hv_panic("no x2APIC");
     wrmsr(0x1b, rdmsr(0x1b) | (3u << 10)); /* x2APIC on */
     wrmsr(0x80f, 0x1ff);                  /* enabled, spurious vector 0xff */
     wrmsr(0x832, 0x20 | (2u << 17));      /* timer: vector 0x20, TSC-deadline */

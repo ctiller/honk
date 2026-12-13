@@ -10,8 +10,9 @@ avoided new entry points, for Craig's audit.
   Why: §7.10 (`docs/design/language/07.10-extern-fn.md`) covers it
   already, and an exit then needs no frame convention, capabilities or
   defaults of its own (its Q1 and Q2).
-* Host interrupts never reach Honk. They stay masked while Honk runs; an
-  interrupt arriving in the guest causes an exit, and Honk then takes it
+* Maskable host interrupts never reach Honk. They stay masked while Honk
+  runs (an NMI does not, but its handler only returns); one arriving in
+  the guest causes an exit, and Honk then takes it
   through `hw_ack_intr` (STI; NOP; CLI) into a C handler
   (`os/hv/shim/hw.c`) that only acknowledges it. So no code is
   interrupted holding borrows (its Q3). Faults on the host stop the

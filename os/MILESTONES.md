@@ -10,8 +10,10 @@ Ubuntu's packages unpacked under `target/`, with no system install.
 The [hypervisor slice](hv/README.md) covers most of milestones 1 and 3:
 Honk boots under UEFI and handles SVM exits. Its guest is Linux, booted
 to a shell with no disk or network, ahead of milestone 5 but with none of
-that milestone's delegation. It uses stand-ins for milestone 1's gaps,
-and skips milestone 2 and the verification the design requires.
+that milestone's delegation. It takes stand-ins for the
+`freestanding-target`, `hardware-entry-points` and `address-to-reference`
+gaps, handles host faults in C rather than Honk, and skips milestone 2
+and the verification the design requires.
 
 1. **Boot**: the UEFI shim starts Honk code, which writes "hello" to serial
    and exits QEMU with a chosen status; a deliberate fault reaches a Honk

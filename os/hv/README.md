@@ -23,7 +23,7 @@ static busybox and python3. Both scripts list their variables. The guest's `/ini
 ([tools/init](tools/init)) prints what it sees, sleeps a second on the
 emulated timer, and writes 0x2a to port 0xf4. The hypervisor stops on
 that write, so QEMU exits 85. With Ubuntu's 6.17 kernel, `/init` starts
-about 1 s into guest time, and the whole run takes about 48,000 exits.
+between 1 and 1.5 s into guest time, and the whole run takes about 49,000 exits.
 `INIT=os/hv/tools/init-spin` boots a guest that spins forever while a
 background timer reports success: it ends only if the host's timer takes
 the CPU back.
@@ -52,7 +52,9 @@ the CPU back.
   Firmware's identity page tables stay in use, and the host keeps no frame
   allocator.
 * The guest reads host MSRs directly (writes are intercepted), so it sees
-  hardware it is not given. INVD is intercepted and skipped. Addresses outside its memory map to one
+  hardware it is not given. INVD is intercepted and skipped. CPUID leaf 7
+  passes through, and Linux warns about a pair of its speculation-control
+  bits the nested host reports inconsistently. Addresses outside its memory map to one
   scratch page (Linux reads AMD's FCH at 0xfed80000).
 * The privileged instructions sit in C and assembly stubs behind ordinary
   `extern fn`s performing `Foreign` ([hw.honk](hw.honk)): the first route
