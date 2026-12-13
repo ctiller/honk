@@ -5,9 +5,9 @@ run ending in an unhandled `Check` or `Abort`, with `Check::stack` removed
 by a proven depth bound (`docs/design/language/07.8-recursion.md`).
 `docs/design/language/09.3-runtime-checks.md` makes a guard-page hit (data
 stack exhaustion) a process-wide trap that terminates "unconditionally",
-outside `Check`. `docs/design/language/10-compilation-model.md` (§10.4)
-puts variable-class locals and resizable frame-object elements on data
-stacks, and lets targets without address-space reservation use "checked
+outside `Check`. `docs/design/language/10-compilation-model.md` puts
+variable-class locals and resizable frame-object elements on data stacks
+(§10.3), and lets targets without address-space reservation use "checked
 bounds" instead.
 
 So a `verified(proven, abortfree)` function can still end its process by

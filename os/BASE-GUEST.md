@@ -21,8 +21,9 @@ Measured on the development host on 2026-12-13 with `strace -f -c`
 Not measured: the CLI's API traffic and its interactive terminal. The CLI
 is a dynamically linked glibc ELF, and its tools run bash, git, ripgrep and
 the build tools as child processes, so the guest runs a general userland.
-Beyond the 77, it needs sockets (`socket`, `connect`, `sendto`,
-`recvfrom`, `epoll_wait`, ...) and terminal control (`ioctl` on a pty).
+Of the socket calls, the 77 include only `socketpair` and `recvfrom`; the
+API traffic adds at least `socket` and `connect`, and the terminal needs
+`ioctl` on a pty.
 TLS and DNS run in user space; TCP/IP does not.
 
 ## A Linux ABI in Honk
@@ -63,16 +64,15 @@ machine "without PCI nor ACPI"):
   and console devices, declared on the kernel command line. Firecracker
   has six emulated devices and quotes under 125 ms to boot.
 
-Linux is built from source with a small configuration. The virtio
-back ends are needed under either option: Q3 has application OSes see only
-virtual devices.
+Linux is built from source with a small configuration. If the base guest's
+devices are virtio (Q8), their back ends are needed under either option.
 
 ## Comparison
 
 The Honk ABI is a library OS: processes, memory, signals, a filesystem, a
 network stack, ptys, about 80 calls plus their semantics, all new. Linux
 directly costs the hypervisor a boot loader of a few structures, an
-interrupt controller, a clock, CPUID policy and a UART, beyond the virtio
+interrupt controller, a clock, CPUID policy and a UART, beyond the device
 back ends both need. By this research Linux directly is the much smaller
 job.
 

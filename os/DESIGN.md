@@ -38,11 +38,11 @@ Three layers:
    interrupts and handover only.
 3. **VMs**, using what they hold without the kernel: memory through nested
    paging, devices through the IOMMU, interrupts posted where the hardware
-   can. Most are application OSes, completely isolated, seeing only virtual
-   devices. A few are **service VMs** that drive physical hardware directly
-   (Q3): a GPU OS, and one or more storage OSes. Proposed: service VMs back
-   the application OSes' virtio devices through shared memory they are
-   granted, as Xen's driver domains do. Whether a library OS runs in a VM
+   can. Most application OSes are completely isolated, seeing only virtual
+   devices. Some VMs see physical hardware (Q3), such as **service VMs**
+   that drive it directly: a GPU OS, and one or more storage OSes.
+   Proposed: service VMs back isolated VMs' virtio devices through shared
+   memory they are granted, as Xen's driver domains do. Whether a library OS runs in a VM
    or as Honk code beside the kernel is Q14.
 
 The `Vcpu` capability has handlers for x86-64 SVM and VMX (Q1); the design
@@ -137,8 +137,9 @@ In Aegis's terms:
   resource past its deadline, or exceeds what it was granted) is stopped
   and its resources reclaimed; the kernel carries on.
 
-Service VMs see physical hardware: their devices are passed through behind
-the IOMMU, and they read which frames they hold, for DMA (Q3). Recovering a
+Service VMs see physical hardware, their devices passed through behind the
+IOMMU (Q3). Whether a VM may read which physical resources it holds is
+Q12. Recovering a
 service VM (Q7) is proposed as a restart from its image, after which its
 clients' virtio devices see a device reset and reconnect.
 
@@ -162,8 +163,8 @@ honkc spawn processes and link through `cc`
 (`honkc/driver/stage_tool.honk`). So the guest needs the x86-64 Linux
 system-call ABI with glibc's loader, processes and threads, a persistent
 filesystem, network egress, a terminal, several vCPUs and memory for a
-honkc self-build. It is an application OS (§1), seeing virtio devices.
-Whether it is Linux or a Linux ABI in Honk is Q8;
+honkc self-build. Whether it is Linux or a Linux ABI in Honk, and whether
+its devices are virtio or passed through, is Q8;
 [BASE-GUEST.md](BASE-GUEST.md) measures the workloads and compares the two.
 
 Self-hosting closes the loop: the agent, in the base guest, builds a

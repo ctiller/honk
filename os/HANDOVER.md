@@ -50,7 +50,9 @@ which passes the new image.
 
    X's blackout grows with the changes X's exits made during part 1, not
    with memory or the number of VMs; if they are too many, part 1 repeats
-   over them. Other VMs keep running on whichever image holds them.
+   over them. If repeating does not shrink them, X's exits that would change
+   its shard wait from then on (X is degraded), so one more part 1 leaves
+   part 2 only the switch. Other VMs keep running on whichever image holds them.
 4. **End**: when the last VM has moved, global changes resume on the new
    image. Until the handover commits (Q13), the old image stays mapped, so
    VMs can move back.

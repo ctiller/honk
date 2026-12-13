@@ -56,8 +56,9 @@ pinned or scheduled?
 Craig: "linux abi written in honk (with just what's needed for target
 apps) unless it's stupidly easy to bring up linux directly - do research
 here". The research is [BASE-GUEST.md](BASE-GUEST.md); whether that counts
-as stupidly easy is his call. Also open: which userland, and must it be
-built from source inside the system?
+as stupidly easy is his call. Also open: are its devices emulated virtio, or
+passed through behind the IOMMU; which userland; and must it be built from
+source inside the system?
 
 ### Q9. Self-hosting
 
@@ -70,8 +71,9 @@ of 2026-12, bounds the base guest's)?
 ### Q12. Grants and revocation
 
 What may a VM be granted (dedicated cores or time slices, physically
-contiguous memory, interrupt vectors), and what deadline does a holder get
-to return a revoked resource before it is ejected (Q7)?
+contiguous memory, interrupt vectors); may it read which physical
+resources it holds; and what deadline does a holder get to return a
+revoked resource before it is ejected (Q7)?
 
 ### Q13. Checking and committing a handover
 
