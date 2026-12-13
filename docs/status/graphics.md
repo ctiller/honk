@@ -83,12 +83,17 @@ case has at most one visible modulator. Multiple modulators competing for
 activation across edits are outside this subset.
 
 AnimatedSprite2D supports a local SpriteFrames subresource with named
-animations, full PNG textures or null frames, relative durations and
+animations, PNG textures, atlas views or null frames, relative durations and
 one-shot, linear or ping-pong playback. Set `sprite_frames` before the
 animation, autoplay and frame properties. Instantiation applies autoplay.
 The caller advances each player with a nonnegative delta and receives
 ordered frame, animation, loop and finish signals. Runtime edits to the
 library, reentrant callbacks and automatic scene scheduling are unsupported.
+
+Sprite2D and AnimatedSprite2D can share nested local AtlasTexture views
+of a PNG. Regions and margins support nonnegative extents. Source
+rectangles are clipped at each level, including after a flip. The
+`filter_clip` option must be off.
 
 Each frame uses one indexed batch. Honk vertex and fragment programs read
 the same 68-byte uniform block through `gpu::Uniform`. The fragment program
@@ -110,12 +115,12 @@ RGBA8 frame. Animation comparisons also include the clip name, frame,
 progress, playing speed, playing flag and signal sequence at fixed 125 ms
 ticks and between edits. See the [run instructions](../../ports/godot/README.md#checks).
 
-All 317 frames from 106 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 324 frames from 107 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. The nearest sampler uses 21 fractional bits for normalized
 coordinates. Sub-texel precision varies across devices, so the comparison
 does not establish identical rounding for arbitrary UVs.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `1cb74668b109e7208e855e80ee04f8b2996cd2f06ba8d8c586096e15027de3fd` |
-| NVIDIA RTX 4090 Laptop | `2758a5b1a660bba3004bf3fdc8e4fe056ad579e5064f04a61db16643649e80d5` |
+| Intel Iris Xe | `1a0833e080557652395a2a61643e90e8c0026eec1eb824c10c54e2331b941e3c` |
+| NVIDIA RTX 4090 Laptop | `fdd1d3d9fb641830fad9f0bb32236f2c71d07a6881a27bf51723e96e4fa92586` |

@@ -300,7 +300,8 @@ def cases():
     for path, target, snap, commands in [
             ("playback", "Player", 1, edits),
             ("playback", "Still", 0, [("play", -8, 1, ""), tick, tick, ("tick", 6, 0)]),
-            ("pulse", ".", 0, [tick] * 5), ("pulse", "Echo", 0, [tick] * 5)]:
+            ("pulse", ".", 0, [tick] * 5), ("pulse", "Echo", 0, [tick] * 5),
+            ("atlas", "Tiles", 0, [tick] * 6)]:
         name = f"playback {target} ({path})"
         frames.append(name)
         sequence = bytearray(struct.pack("<I", len(commands)))
