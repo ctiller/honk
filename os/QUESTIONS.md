@@ -19,10 +19,10 @@ instead (GAPS.md).
 * **Q4. Handover**: "target, guest time keeps running ticks are handled,
   priviledged operation to update the kernel -- once bootstrapped claude
   will run in a guest os and develop the kernel it's running on, we should
-  have a rollback". DESIGN.md §3, §4. When a handover commits is Q13.
+  have a rollback". HANDOVER.md; DESIGN.md §4. When a handover commits is Q13.
 * **Q5. State evolution**: "propose that each kernel writes a wasm program
   that can program its state against a set of hooks, and the new kernels
-  run that program in an interpreter". The proposal is DESIGN.md §3, for
+  run that program in an interpreter". The proposal is [HANDOVER.md](HANDOVER.md), for
   Craig's review.
 * **Q7. A failed check in the kernel**: "kernel should never fail - ok to
   eject a misbehaving vm though; consider recovery for central services".

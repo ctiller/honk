@@ -123,7 +123,7 @@ naming neither is implementation work.
     in a `with` region an entry reaches
     (`docs/findings/hardware-entry-points.md`) or in memory the boot shim
     passes to exports (gap 12). Across a handover no image reads another's
-    records: state moves as a program (DESIGN.md §3, Q5), and hardware
+    records: state moves as a program (HANDOVER.md, Q5), and hardware
     tables are reached in place by physical address (gap 12). Milestone 2.
 14. **Handover machinery** is implementation work: a WebAssembly
     interpreter and module emitter in Honk, a hook set per image, and two
