@@ -6,6 +6,8 @@ subset, reference version, comparison results and limits.
 ## Scene and drawing code
 
 * [SceneTree and Node2D](scene.honk) and [frame traversal](tree.honk)
+* [Camera2D view, limits and snapping](camera.honk)
+* [Transform math capability and host handler](transform_math.honk)
 * [AnimatedSprite2D playback](animation.honk) and [SpriteFrames loader](sprite_frames_text.honk)
 * [AtlasTexture regions](atlas.honk) and [texture reference loader](texture_text.honk)
 * [PackedScene](packed_scene.honk), [resource effect](resource_loader.honk),

@@ -117,6 +117,13 @@ func edit(file: FileAccess, items: Array) -> Node2D:
         15: (node as AnimatedSprite2D).set_frame_and_progress(a, b * 0.125)
         16: (node as AnimatedSprite2D).speed_scale = a * 0.125
         17: (node as AnimatedSprite2D).frame = a
+        18: (node as Camera2D).enabled = a != 0
+        19: (node as Camera2D).make_current()
+        20: (node as Camera2D).zoom = Vector2(a, b) * 0.25
+        21: (node as Camera2D).offset = Vector2(a, b) * 0.5
+        22: (node as Camera2D).ignore_rotation = a != 0
+        23: (node as Camera2D).anchor_mode = a
+        24: (node as Camera2D).limit_enabled = a != 0
         _: quit(1)
     return node
 
@@ -175,6 +182,23 @@ func read_scene(file: FileAccess, viewport: SubViewport) -> Array:
         items.append(node)
     return items
 
+func trace_camera(out: FileAccess, viewport: SubViewport, items: Array, item: Node2D):
+    var camera := viewport.get_camera_2d()
+    var center := Vector2.ZERO
+    if camera:
+        camera.force_update_scroll()
+        center = camera.get_screen_center_position()
+        assert(items.has(camera))
+    out.store_32(items.find(camera))
+    var t := viewport.canvas_transform
+    for pair in [t.x, t.y, t.origin, center]:
+        out.store_float(pair.x)
+        out.store_float(pair.y)
+    for point in [Vector2.ZERO, Vector2.RIGHT, Vector2.DOWN, Vector2(5, -3)]:
+        var screen: Vector2 = item.get_global_transform_with_canvas() * point
+        out.store_float(screen.x)
+        out.store_float(screen.y)
+
 func _initialize():
     run.call_deferred()
 
@@ -184,6 +208,7 @@ func run():
     var count := file.get_32()
     var output := FileAccess.open(OS.get_cmdline_user_args()[1], FileAccess.WRITE)
     var playback := FileAccess.open(OS.get_cmdline_user_args()[2], FileAccess.WRITE)
+    var cameras := FileAccess.open(OS.get_cmdline_user_args()[3], FileAccess.WRITE)
     for i in count:
         var viewport := SubViewport.new()
         viewport.canvas_cull_mask = file.get_32()
@@ -196,9 +221,13 @@ func run():
         root.add_child(viewport)
         signals.clear()
         var items := read_project(file, viewport) if (options & 4) != 0 else read_scene(file, viewport)
+        if options & 8:
+            items.append_array(items[0].find_children("*", "Node2D", true, false))
         var edits := file.get_32()
         for frame in edits + 1:
             var item: Node2D = items[0] if frame == 0 else edit(file, items)
+            if options & 8:
+                trace_camera(cameras, viewport, items, item)
             if item is AnimatedSprite2D:
                 trace(playback, item)
             for point in [Vector2.ZERO, Vector2.RIGHT, Vector2.DOWN, Vector2(5, -3)]:
@@ -213,4 +242,5 @@ func run():
         viewport.queue_free()
     output.close()
     playback.close()
+    cameras.close()
     quit(0)

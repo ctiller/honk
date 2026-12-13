@@ -84,6 +84,18 @@ CanvasModulate colors the entire canvas after texture sampling. The supported
 case has at most one visible modulator. Multiple modulators competing for
 activation across edits are outside this subset.
 
+Camera2D supports both anchor modes, signed zoom, offset, optional rotation,
+rectangular limits and viewport snapping. Use `make_current` to switch and
+`set_camera` to edit settings. Disabling or detaching the active camera selects
+the first enabled camera in tree order. With none, the view is identity.
+`current_view` returns the unsnapped transform and screen center. Drag margins,
+smoothing, interpolation and custom viewports are outside this subset.
+
+The camera port uses idiomatic Honk that matches Honk's specs. The
+`TransformMath` capability isolates single-precision trigonometry and
+square roots. Its host handler uses `Foreign` to call libm. The standard
+`math` module still lacks the Math capability specified in language §12.2.
+
 AnimatedSprite2D supports a local SpriteFrames subresource with named
 animations, PNG textures, atlas views or null frames, relative durations and
 one-shot, linear or ping-pong playback. Set `sprite_frames` before the
@@ -118,10 +130,16 @@ name. Its Godot oracle uses the mobile renderer and native scene loader.
 Each comparison includes four world-space points and every byte of a 32×32
 RGBA8 frame. Animation comparisons also include the clip name, frame,
 progress, playing speed, playing flag and signal sequence at fixed 125 ms
-ticks and between edits. See the [run instructions](../../ports/godot/README.md#checks).
+ticks and between edits. The 535 camera observations include the active
+node, canvas transform, screen center and four screen-space points after
+an explicit Godot scroll update. See the
+[run instructions](../../ports/godot/README.md#checks).
 
-All 344 frames from 124 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
-`-O1` and `-O2`. The shader approximates hardware sampling with 21 fractional
+All 881 frames from 147 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+`-O1` and `-O2`. Vertex snapping uses compensated binary32 dot products
+to approximate the mobile renderer's fused operations. Other rounding
+orders and extreme scales can change coverage near half-pixel boundaries.
+The shader approximates hardware sampling with 21 fractional
 bits for nearest coordinates and eight per linear weight. The fingerprinter
 uses `canvas::filter_precision(session.vendor_id)` for the viewport.
 The RTX profile rounds the product of the weights to eight fractional
@@ -132,5 +150,5 @@ Other devices and arbitrary fractional UVs can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `4ff71748f7012d62fd96284c6420569d819c7cb8b93e995a5c9f20dabd433a43` |
-| NVIDIA RTX 4090 Laptop | `f34a59fe0ce34d4ab5093813e4d14ec1a2069d59143884b27887bb514b2c3cae` |
+| Intel Iris Xe | `35c62e481d0e6b3cf8288e061d27c403d9e0337023a6a8d75a64144a110535d5` |
+| NVIDIA RTX 4090 Laptop | `b57046d59a86beb99cf98805ef086ba67a25de48f7b144c208b13f13a792e354` |

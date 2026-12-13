@@ -1,6 +1,7 @@
 """Compare identical canvas command streams on Godot 4.7.2 and Honk Vulkan."""
 import argparse
 import hashlib
+import math
 from pathlib import Path
 import random
 import re
@@ -62,7 +63,8 @@ def cases():
     result = {}
     frames = []
     operations = ("position", "move", "reparent", "visible", "z", "y-sort", "remove", "add",
-                  "rotation", "scale", "skew", "play", "tick", "pause", "stop", "seek", "speed", "frame")
+                  "rotation", "scale", "skew", "play", "tick", "pause", "stop", "seek", "speed", "frame",
+                  "enabled", "current", "zoom", "offset", "ignore", "anchor", "limit")
 
     def node(commands, owner=0, local=IDENTITY, mod=WHITE, own=WHITE,
              visible=True, z=0, relative=True, behind=False, y_sort=False, layer=1, filtering=1, repeat=0):
@@ -335,6 +337,67 @@ def cases():
         node([sprite(centered=False, region=(-3, -1, 10, 4))], owner=1, filtering=0,
              local=(3, 0, 0, 4, 0, 0))], edits=[
         ("reparent", 3, 2, 0), ("reparent", 3, 0, 0), ("reparent", 3, 1, 0)])
+
+    # Stable depth-first IDs in camera.tscn. Reordering and removal must
+    # preserve the IDs while changing the order for camera handoffs.
+    handoff = [
+        ("enabled", 7, 1, 0), ("current", 3, 0, 0), ("position", 3, 35, -8),
+        ("position", 3, -8, 35), ("limit", 3, 0, 0), ("current", 2, 0, 0),
+        ("move", 6, 0, 0), ("enabled", 2, 0, 0), ("position", 6, 4, -9),
+        ("zoom", 6, 8, 8), ("position", 6, 80, 80), ("offset", 6, 3, -5),
+        ("current", 7, 0, 0), ("zoom", 7, -4, 4), ("anchor", 7, 0, 0),
+        ("enabled", 7, 0, 0), ("enabled", 6, 0, 0), ("enabled", 3, 0, 0),
+        ("enabled", 2, 1, 0), ("remove", 1, 0, 0), ("add", 1, 0, 0),
+        ("enabled", 3, 1, 0), ("reparent", 2, 0, 1), ("current", 2, 0, 0)]
+    tracking = [
+        ("position", 1, 10, 10), ("offset", 2, 1, -3), ("zoom", 2, 6, 5),
+        ("position", 4, 10, 11), ("rotation", 2, 3, 0), ("ignore", 2, 0, 0),
+        ("rotation", 1, -1, 0), ("position", 5, 7, 11), ("rotation", 2, -4, 0),
+        ("anchor", 2, 0, 0), ("position", 4, 20, 15), ("zoom", 2, 4, -6),
+        ("anchor", 2, 1, 0), ("ignore", 2, 1, 0), ("zoom", 2, 4, 4)]
+    cameras = [("handoff", 0, handoff), ("follow", 0, tracking), ("transform", 1, tracking),
+               ("vertex", 2, tracking), ("both", 3, tracking)]
+    for flags in range(4):
+        cameras.append((f"fractional {flags}", flags, [("zoom", 2, 3, 3)]))
+    # Rotate both the camera and its nonuniformly scaled parent. A negative
+    # determinant moves the reflection to Y when restoring the basis scale.
+    rng = random.Random(96211)
+    for case in range(6):
+        x = rng.choice([2, 3, 6, 7, 8, 10, -5])
+        y = rng.choice([2, 3, 5, 6, 8, 10, -7])
+        edits = [("zoom", 2, x, y), ("ignore", 2, 0, 0)]
+        edits.extend(("rotation", rng.choice([1, 2]), rng.randrange(-12, 13), 0) for _ in range(17))
+        cameras.append((f"rotation {case}", 0, edits))
+    # An odd solid sprite parented to the camera puts corners on half
+    # pixels. Its silhouette isolates geometry from texture addressing.
+    turns = []
+    for x, y in [(11, 21), (1, -3), (-15, 8), (14, 1), (0, 0), (5, 8)]:
+        turns.append(("position", 0, x, y))
+        turns.extend(("rotation", 0, angle, 0) for angle in range(-25, 26))
+    for flags in range(4):
+        cameras.append((f"root {flags}", flags, turns if flags == 2 else []))
+
+    def camera(label, flags, edits, path):
+        name = f"camera {label}"
+        frames.append(name)
+        data = struct.pack("<II", 1, 12 | flags) + string(f"res://{path}.tscn") + string(".")
+        sequence = bytearray(struct.pack("<I", len(edits)))
+        for index, (op, target, a, b) in enumerate(edits, 1):
+            frames.append(f"{name} {index} {op} node {target}")
+            sequence.extend(struct.pack("<IIii", operations.index(op), target, a, b))
+        result[name] = data + sequence
+
+    for label, flags, edits in cameras:
+        camera(label, flags, edits, "root_camera" if label.startswith("root ") else "camera")
+
+    # Opposite parent and child rotations cancel in the combined model
+    # matrix. A half-pixel rectangle reveals rounding before cancellation.
+    for angle, y in [(1.5, 21), (2.625, 18)]:
+        c, s = math.cos(angle), math.sin(angle)
+        scene(f"inverse-{angle}", [], parent=(c, s, -s, c, 7, y), local=(c, -s, s, c, 0, 0),
+              children=[node([(-3.5, -3.5, 7, 7, *RED)])], snap_vertices=True, mask=1)
+    camera("distant", 0, [], "distant")
+    camera("limit sum", 0, [], "limit_sum")
     return result, frames
 
 
@@ -373,13 +436,22 @@ def playback_records(corpus, data):
     return records
 
 
+def camera_records(corpus, data):
+    size = struct.calcsize("<i16f")
+    frames = [frame for frame in corpus if frame.startswith("camera ")]
+    if not frames or len(data) != size * len(frames):
+        raise AssertionError("incomplete camera trace")
+    return {frame: data[i * size:(i + 1) * size] for i, frame in enumerate(frames)}
+
+
 def reference(godot, work, corpus, index):
     oracle = work / f"godot-{index}.bin"
     trace = work / f"trace-{index}.bin"
+    cameras = work / f"cameras-{index}.bin"
     log = run([godot, "--verbose", "--gpu-index", str(index), "--rendering-method", "mobile",
                "--rendering-driver", "vulkan", "--audio-driver", "Dummy", "--resolution", "64x64",
                "--fixed-fps", "8", "--path", work, "--script", HERE / "oracle.gd", "--",
-               work / "cases.bin", oracle, trace], work).decode()
+               work / "cases.bin", oracle, trace, cameras], work).decode()
     names = [line.removeprefix("Adapter=") for line in log.splitlines() if line.startswith("Adapter=")]
     if len(names) != 1 or not names[0] or f"Using Device #{index}:" not in log:
         raise RuntimeError(f"could not identify Godot Vulkan device {index}\n{log}")
@@ -400,7 +472,17 @@ def reference(godot, work, corpus, index):
     if len(images) != 3:
         raise AssertionError("expected two different images and an empty animation frame")
     print(f"Godot {VERSION} device {index} {names[0]} {hashlib.sha256(ref).hexdigest()}", flush=True)
-    return names[0], (ref, records), supported
+    views = camera_records(corpus, cameras.read_bytes())
+    if {struct.unpack_from("<i", data)[0] for data in views.values()} != {-1, 0, 2, 3, 6, 7}:
+        raise AssertionError("missing camera handoff")
+    edge = corpus.index("camera root 2") * RECORD + 32 + (20 * 32 + 24) * 4
+    if ref[edge:edge + 4] != bytes([255, 0, 255, 255]):
+        raise AssertionError("missing rotated sprite edge")
+    images = {ref[i * RECORD + 32:(i + 1) * RECORD] for i, frame in enumerate(corpus)
+              if frame.startswith("camera ")}
+    if len(images) < 4:
+        raise AssertionError("expected distinct camera views")
+    return names[0], (ref, records, views), supported
 
 
 def main():
@@ -432,6 +514,8 @@ def main():
                 output.unlink(missing_ok=True)
                 trace = work / "playback.bin"
                 trace.unlink(missing_ok=True)
+                cameras = work / "camera.bin"
+                cameras.unlink(missing_ok=True)
                 adapter = work / "adapter.txt"
                 adapter.unlink(missing_ok=True)
                 run([exe], work)
@@ -447,14 +531,18 @@ def main():
                 for stage in ("vertex", "fragment"):
                     run(["spirv-val", "--target-env", "vulkan1.1", work / f"{stage}.spv"], work)
                 got = output.read_bytes()
-                expected, records = references[name]
+                expected, records, views = references[name]
+                actual = camera_records(frames, cameras.read_bytes())
+                for frame, data in views.items():
+                    if actual[frame] != data:
+                        raise AssertionError(f"{frame} view Godot={data.hex()} Honk={actual[frame].hex()}")
                 actual = playback_records(frames, trace.read_bytes())
                 for frame, data in records.items():
                     if actual[frame] != data:
                         raise AssertionError(f"{frame} state and signals Godot={data.hex()} Honk={actual[frame].hex()}")
                 compare(frames, expected, got)
                 print(f"PASS -O{opt} device {device} {name} {len(corpus)} scenes {len(frames)} exact frames "
-                      f"{len(records)} playback observations "
+                      f"{len(records)} playback observations {len(views)} camera observations "
                       f"{hashlib.sha256(got).hexdigest()}", flush=True)
 
 
