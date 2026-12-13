@@ -226,10 +226,4 @@ __asm__(".globl setjmp\n"
         "  mov %rbx, 0(%rcx); mov %rbp, 8(%rcx); mov %rdi, 16(%rcx); mov %rsi, 24(%rcx)\n"
         "  mov %r12, 32(%rcx); mov %r13, 40(%rcx); mov %r14, 48(%rcx); mov %r15, 56(%rcx)\n"
         "  lea 8(%rsp), %rdx; mov %rdx, 64(%rcx); mov (%rsp), %rdx; mov %rdx, 72(%rcx)\n"
-        "  xor %eax, %eax; ret\n"
-        ".globl longjmp\n"
-        "longjmp:\n"
-        "  mov 0(%rcx), %rbx; mov 8(%rcx), %rbp; mov 16(%rcx), %rdi; mov 24(%rcx), %rsi\n"
-        "  mov 32(%rcx), %r12; mov 40(%rcx), %r13; mov 48(%rcx), %r14; mov 56(%rcx), %r15\n"
-        "  mov 64(%rcx), %rsp; mov %edx, %eax; test %eax, %eax; jnz 1f; inc %eax\n"
-        "1: jmp *72(%rcx)\n");
+        "  xor %eax, %eax; ret\n");

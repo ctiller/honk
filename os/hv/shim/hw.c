@@ -106,10 +106,15 @@ __asm__(".globl svm_enter\n"
         "  mov 64(%rdx), %r8; mov 72(%rdx), %r9; mov 80(%rdx), %r10; mov 88(%rdx), %r11\n"
         "  mov 96(%rdx), %r12; mov 104(%rdx), %r13; mov 112(%rdx), %r14; mov 120(%rdx), %r15\n"
         "  mov 16(%rdx), %rdx\n"
+        /* With V_INTR_MASKING the host's IF at VMRUN admits physical
+           interrupts into the guest, where they exit; GIF = 0 holds one
+           that comes outside VMRUN until hw_ack_intr takes it. */
         "  clgi\n"
+        "  sti\n"
         "  vmload %rax\n"
         "  vmrun %rax\n"
         "  vmsave %rax\n"
+        "  cli\n"
         "  push %rdx\n"
         "  mov 16(%rsp), %rdx\n" /* regs */
         "  mov %rcx, 8(%rdx); mov %rbx, 24(%rdx); mov %rbp, 40(%rdx)\n"

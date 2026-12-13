@@ -13,16 +13,20 @@ slice took a stand-in and logged a finding:
 ## Running it
 
 ```sh
-HC=<honkc binary> os/hv/build.sh
+HC=<honkc binary> CC=<clang> os/hv/build.sh
 KERNEL=<a bzImage> os/hv/run.sh
 ```
 
-`run.sh` needs QEMU with KVM on an AMD host with nested SVM, OVMF, and a
-static busybox. Both scripts list their variables. The guest's `/init`
+`build.sh` needs clang with the x86_64 Windows target and lld-link.
+`run.sh` needs QEMU with KVM on an AMD host with nested SVM, OVMF, a
+static busybox and python3. Both scripts list their variables. The guest's `/init`
 ([tools/init](tools/init)) prints what it sees, sleeps a second on the
 emulated timer, and writes 0x2a to port 0xf4. The hypervisor stops on
 that write, so QEMU exits 85. With Ubuntu's 6.17 kernel, `/init` starts
-about 0.9 s into guest time, and the whole run takes about 45,000 exits.
+about 1 s into guest time, and the whole run takes about 48,000 exits.
+`INIT=os/hv/tools/init-spin` boots a guest that spins forever while a
+background timer reports success: it ends only if the host's timer takes
+the CPU back.
 
 ## What runs where
 
@@ -57,5 +61,8 @@ about 0.9 s into guest time, and the whole run takes about 45,000 exits.
   it needs no stand-in.
 * The guest's XCR0 (XSETBV is not intercepted) stays in the CPU while the
   host runs; the host uses no vector registers, so nothing depends on it.
+* honkc has no library build yet (language §7.11's `honk_init` and
+  `--header`), so `build.sh` renames honkc's C `main` to `honk_main`, and
+  the shim calls that as `honk_init` and declares `hv_run` by hand.
 * Ubuntu's kernel boots with `acpi=off noapic nolapic`: the guest has no
   APIC, ACPI, PCI or virtio, so no disk or network (milestone 5).
