@@ -10,9 +10,11 @@ its Q1 route, the only one the language has today, for Craig's audit.
   Honk reads and writes them byte-wise (`os/hv/mem.honk`).
 * That is sound here only because nothing else touches the memory while
   Honk does. There is one vCPU, and the guest is stopped whenever the
-  hypervisor runs. The CPU reads the VMCB and tables only inside
-  `hw_vmrun`. So no volatile access or ordering was needed (its Q3 and
-  Q4). A guest on another CPU, or device DMA, would need them.
+  hypervisor runs. The CPU reads and writes the VMCB, guest memory and
+  nested tables only inside `hw_vmrun`, which takes all three as writable
+  slices so no caller may assume them unchanged across it. So no volatile
+  access or ordering was needed (its Q3 and Q4). A guest on another CPU,
+  or device DMA, would need them.
 * Physical addresses are plain `u64` the shim passes in. Nothing ties an
   address to its slice (its Q2), and nothing checks 4 KiB alignment (its
   Q5); the shim allocates whole pages.

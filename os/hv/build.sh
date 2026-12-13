@@ -6,7 +6,8 @@
 #   HC     a honkc binary (required)
 #   OUT    where the build goes (default target/os-hv under the repository)
 #   CC     clang (default clang), LINK lld-link (default lld-link)
-#   RUN    a prefix for the honkc run, e.g. a memory cap (default none)
+#   CAP    a command prefix capping the honkc run's memory (default a 6 GiB
+#          systemd scope; CAP= runs it uncapped)
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -15,7 +16,8 @@ OUT=${OUT:-$root/target/os-hv}
 CC=${CC:-clang}
 LINK=${LINK:-lld-link}
 mkdir -p "$OUT/esp/EFI/BOOT"
-timeout 300 $RUN "$HC" build --trust=unverified --stdlib "$root/stdlib" "$here/main.honk" -o "$OUT/hv.c"
+CAP=${CAP-systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0}
+$CAP timeout 300 "$HC" build --trust=unverified --stdlib "$root/stdlib" "$here/main.honk" -o "$OUT/hv.c"
 # runtime.h as honkc emitted it, for the kernel runtime's declarations
 ver=$(sed -n 's/^#define GS_RUNTIME_VERSION //p' "$OUT/hv.c")
 {

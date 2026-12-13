@@ -60,8 +60,10 @@ void hv_exit_qemu(u8 status) {
 }
 
 /* ---- the externs (os/hv/hw.honk) ---- */
-u8 hw_inb(u16 port) { return inb(port); }
-void hw_outb(u16 port, u8 v) { outb(port, v); }
+typedef struct {
+    u8 *data;
+    i64 len;
+} sl_u8;
 u64 hw_rdtsc(void) { return rdtsc(); }
 void hw_cpuid(u32 leaf, u32 sub, sl_u32 out) {
     u32 r[4];
@@ -70,7 +72,6 @@ void hw_cpuid(u32 leaf, u32 sub, sl_u32 out) {
 }
 void hw_serial_out(u8 c) { ser_putc(c); }
 i32 hw_serial_in(void) { return (inb(0x3fd) & 1) ? inb(0x3f8) : -1; }
-void hw_halt(u8 status) { hv_exit_qemu(status); }
 
 /* x2APIC TSC-deadline timer, vector 0x20; an exit for it (INTR) is
    acknowledged by letting the interrupt in for one instruction. */
@@ -80,7 +81,12 @@ void hw_wait(void) { __asm__ volatile("sti; hlt; cli"); }
 
 extern void svm_enter(u64 vmcb_pa, u64 *regs, u64 host_pa);
 static u64 host_vmcb_pa;
-void hw_vmrun(u64 vmcb_pa, sl_u64 regs) {
+/* vmcb, ram and ctl are what the CPU may write during VMRUN; only their
+   being passed matters to the caller. */
+void hw_vmrun(sl_u8 vmcb, u64 vmcb_pa, sl_u8 ram, sl_u8 ctl, sl_u64 regs) {
+    (void)vmcb;
+    (void)ram;
+    (void)ctl;
     if (regs.len < 16) hv_panic("vmrun: fewer than 16 registers");
     svm_enter(vmcb_pa, regs.data, host_vmcb_pa);
 }
@@ -127,12 +133,16 @@ struct idt_entry {
     u32 off2, zero;
 } __attribute__((packed));
 static struct idt_entry idt[256] __attribute__((aligned(16)));
-extern char isr_timer[], isr_fault[];
+extern char isr_timer[], isr_fault[], isr_nmi[];
 __asm__(".globl isr_timer\n"
         "isr_timer:\n"
         "  push %rax; push %rcx; push %rdx\n"
         "  mov $0x80b, %ecx; xor %eax, %eax; xor %edx, %edx; wrmsr\n" /* x2APIC EOI */
         "  pop %rdx; pop %rcx; pop %rax\n"
+        "  iretq\n"
+        /* an NMI the host takes after an NMI exit: nothing to do */
+        ".globl isr_nmi\n"
+        "isr_nmi:\n"
         "  iretq\n"
         ".globl isr_fault\n"
         "isr_fault:\n"
@@ -157,6 +167,7 @@ u64 host_setup(u64 host_vmcb, u64 hsave) {
     u16 cs;
     __asm__ volatile("mov %%cs, %0" : "=r"(cs));
     for (int v = 0; v < 256; v++) set_gate(v, v < 32 ? (void *)isr_fault : (void *)isr_timer, cs);
+    set_gate(2, isr_nmi, cs);
     struct {
         u16 lim;
         u64 base;

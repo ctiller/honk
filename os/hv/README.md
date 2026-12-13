@@ -22,7 +22,7 @@ static busybox. Both scripts list their variables. The guest's `/init`
 ([tools/init](tools/init)) prints what it sees, sleeps a second on the
 emulated timer, and writes 0x2a to port 0xf4. The hypervisor stops on
 that write, so QEMU exits 85. With Ubuntu's 6.17 kernel, `/init` starts
-0.84 s into guest time, and the whole run takes about 45,000 exits.
+under 0.9 s into guest time, and the whole run takes about 45,000 exits.
 
 ## What runs where
 
@@ -50,5 +50,8 @@ that write, so QEMU exits 85. With Ubuntu's 6.17 kernel, `/init` starts
 * The guest reads host MSRs directly (writes are intercepted), so it sees
   hardware it is not given. Addresses outside its memory map to one
   scratch page (Linux reads AMD's FCH at 0xfed80000).
+* The hardware operations in [hw.honk](hw.honk) are ordinary `extern fn`s
+  performing `Foreign`: the slice takes no answer to
+  [privileged-instructions](../../docs/findings/privileged-instructions.md).
 * Ubuntu's kernel boots with `acpi=off noapic nolapic`: the guest has no
   APIC, ACPI, PCI or virtio, so no disk or network (milestone 5).

@@ -191,8 +191,9 @@ uint8_t *gs_reserve_region(gs_stack *stack) {
     if (!p) stop("out of memory for a data stack", NULL, 0);
     return p;
 }
-/* The shim already runs Honk on a stack of its own, larger than any budget
-   the slice names; the limit Check::stack tests is set by the shim. */
+/* Runs f on the stack already in use: the shim's own 1 MiB, whatever the
+   budget. Check::stack is the shim's gs_main_stack_limit, 64 KiB above
+   that stack's base; crossing it stops the machine (gs_stack_check_fail). */
 void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
     (void)budget;
     f(arg);

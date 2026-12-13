@@ -17,9 +17,11 @@ QEMU=${QEMU:-qemu-system-x86_64}
 OVMF=${OVMF:-/usr/share/OVMF}
 cp "$KERNEL" "$OUT/esp/vmlinuz"
 python3 -I "$here/tools/mkinitrd.py" "${BUSYBOX:-/usr/bin/busybox}" "$here/tools/init" "$OUT/esp/initrd"
-[ -f "$OUT/vars.fd" ] || cp "$OVMF/OVMF_VARS_4M.fd" "$OUT/vars.fd"
+cp "$OVMF/OVMF_VARS_4M.fd" "$OUT/vars.fd"  # fresh: no boot entries left from other runs
 exec timeout "${T:-120}" "$QEMU" $QEMU_ARGS -accel kvm -cpu host -m 1024 -nographic -no-reboot \
     -nodefaults -serial stdio -display none \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF/OVMF_CODE_4M.fd" \
-    -drive "if=pflash,format=raw,file=$OUT/vars.fd" -drive "format=raw,file=fat:rw:$OUT/esp" \
+    -drive "if=pflash,format=raw,file=$OUT/vars.fd" \
+    -drive "if=none,id=esp,format=raw,readonly=on,file=fat:$OUT/esp" \
+    -device virtio-blk-pci,drive=esp \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04

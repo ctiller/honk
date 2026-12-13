@@ -7,10 +7,11 @@ serial console); from milestone 2 kernel logic also gets `honki` tests.
 QEMU and OVMF, its UEFI firmware, run on the development host from
 Ubuntu's packages unpacked under `target/`, with no system install.
 
-The [hypervisor slice](hv/README.md) cuts across milestones 1, 3 and 5.
-Honk boots under UEFI and handles SVM exits, and Linux reaches a shell.
-It uses stand-ins for milestone 1's gaps, and skips milestone 2 and the
-verification the design requires.
+The [hypervisor slice](hv/README.md) covers most of milestones 1 and 3:
+Honk boots under UEFI and handles SVM exits. Its guest is Linux, booted
+to a shell with no disk or network, ahead of milestone 5 but with none of
+that milestone's delegation. It uses stand-ins for milestone 1's gaps,
+and skips milestone 2 and the verification the design requires.
 
 1. **Boot**: the UEFI shim starts Honk code, which writes "hello" to serial
    and exits QEMU with a chosen status; a deliberate fault reaches a Honk
