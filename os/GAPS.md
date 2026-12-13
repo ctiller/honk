@@ -112,14 +112,15 @@ naming neither is implementation work.
     `with` region (`docs/design/03.7-capability-instances.md`). A shard
     built on pool-relative references reaches a new image only rebuilt from
     flat values: `from_bytes` rejects such types at compile time
-    (`docs/design/language/12-builtins-and-stdlib.md`) and neither a pool, a
-    resizable array, nor an index into one crosses a foreign interface
-    (language §7.11, `docs/design/language/03.11-index-and-bound-types.md`).
-    Flat values can be used in place through exports (gap 12); self-relative
-    data comes back through `from_bytes` only as a validated copy
-    (`docs/design/language/03.9-relative-references.md`). The handover
-    (DESIGN.md §3), aiming at O(1), needs the next image to use a VM's shard
-    in place. Milestone 4. `docs/findings/storage-outliving-program.md`.
+    (`docs/design/language/12-builtins-and-stdlib.md`) and no foreign
+    interface passes an index type
+    (`docs/design/language/03.11-index-and-bound-types.md`) or a type naming
+    a pool (effects §3.7). Flat values can be used in place through exports
+    (gap 12); self-relative data comes back through `from_bytes` only as a
+    validated copy (`docs/design/language/03.9-relative-references.md`). The
+    handover (DESIGN.md §3), aiming at O(1), needs the next image to use a
+    VM's shard in place. How much this matters is Q11. Milestone 4.
+    `docs/findings/storage-outliving-program.md`.
 
 ## Base guest and self-hosting
 

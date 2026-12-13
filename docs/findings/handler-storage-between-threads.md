@@ -9,10 +9,12 @@ processor ran its vCPU, so the state is needed on several threads in turn.
 Flat state can travel: a foreign caller may pass the same `T&` to exports
 on several threads whose calls do not overlap
 (`docs/design/language/07.11-c-exports.md`), and the export may install a
-handler over it. State in a pool cannot: a pool is a resizable array,
-which an export may not take (§7.11), and a handler installation stays
-with the thread that installed it (effects §3.7). For it the route today
-is to keep it on one worker and message that worker.
+handler over it. A pool itself cannot be an export parameter (§7.11);
+whether a reference to a struct ending in one can is
+`docs/findings/foreign-reference-to-frame-object.md`. A handler
+installation stays with the thread that installed it (effects §3.7), so
+unless that finding admits it, pool state stays on one worker that the
+others message.
 
 Is there to be a way to hand a handler's storage from one thread to
 another, exclusively and with a run-time or proved guarantee that the
