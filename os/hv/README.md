@@ -23,7 +23,8 @@ static busybox and python3. Both scripts list their variables. The guest's `/ini
 ([tools/init](tools/init)) prints what it sees, sleeps a second on the
 emulated timer, and writes 0x2a to port 0xf4. The hypervisor stops on
 that write, so QEMU exits 85. With Ubuntu's 6.17 kernel, `/init` starts
-between 1 and 1.5 s into guest time, and the whole run takes about 49,000 exits.
+about 0.9 s into guest time (later on a loaded host), and the whole run
+takes 47,000 to 50,000 exits.
 `INIT=os/hv/tools/init-spin` boots a guest that spins forever while a
 background timer reports success: it ends only if the host's timer takes
 the CPU back.

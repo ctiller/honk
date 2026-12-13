@@ -14,8 +14,8 @@ avoided new entry points, for Craig's audit.
   runs (an NMI does not, but its handler only returns); one arriving in
   the guest causes an exit, and Honk then takes it
   through `hw_ack_intr` (STI; NOP; CLI) into a C handler
-  (`os/hv/shim/hw.c`) that only acknowledges it. So no code is
-  interrupted holding borrows (its Q3). Faults on the host stop the
+  (`os/hv/shim/hw.c`) that only acknowledges it. So nothing that runs
+  on an interrupt touches Honk state (its Q3). Faults on the host stop the
   machine.
 * The cost is that the CPU waits in VMRUN or HLT, so the design's per-CPU
   scheduler and device interrupts for drivers would need Q1 answered.
