@@ -11,10 +11,8 @@ on several threads whose calls do not overlap
 (`docs/design/language/07.11-c-exports.md`), and the export may install a
 handler over it. A pool itself cannot be an export parameter (§7.11);
 whether a reference to a struct ending in one can is
-`docs/findings/foreign-reference-to-frame-object.md`. A handler
-installation stays with the thread that installed it (effects §3.7), so
-unless that finding admits it, pool state stays on one worker that the
-others message.
+`docs/findings/foreign-reference-to-frame-object.md`. Unless that finding
+admits it, pool state stays on one worker that the others message.
 
 Is there to be a way to hand a handler's storage from one thread to
 another, exclusively and with a run-time or proved guarantee that the
