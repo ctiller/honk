@@ -22,6 +22,7 @@ import .effects;
 import .capdecl;
 import .instances;
 import .rowdefaults;
+import .spans;
 
 let CAP_FOREIGN: i64 = -5;
 let CAP_THREAD: i64 = -6;
@@ -194,26 +195,115 @@ fn fn_row(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64) {
             return;
         },
     }
-    if fi.tmpl >= 0 || fi.generic || has(g.rbusy[..], k) {
+    if fi.tmpl >= 0 || fi.generic {
         return;
     }
+    if has(g.rbusy[..], k) {
+        g.rcut = true;
+        return;
+    }
+    // (For speed alone: an outermost computation reads and writes nothing
+    // else, so a row it finds again whose computation cut no cycle, and so
+    // met nothing the computation around it was finding, is the same.)
+    let outer = g.rdepth == 0;
+    let rbase = g.rm_caps.len;
+    if outer {
+        g.rgen += 1;
+    }
+    while g.rm_gen.len <= k {
+        g.rm_gen.push(-1);
+        g.rm_lo.push(0);
+        g.rm_hi.push(0);
+    }
+    if g.rm_gen[k] == g.rgen {
+        for i in g.rm_lo[k]..g.rm_hi[k] {
+            g.rcaps.push(g.rm_caps[i]);
+        }
+        return;
+    }
+    let cut0 = g.rcut;
+    g.rcut = false;
+    g.rdepth += 1;
+    let cmark = g.rcaps.len;
     let bmark = g.rbusy.len;
     g.rbusy.push(k);
     let mark = g.rstk.len;
     span_uses(g, a, src, a.decls[d].pos, a.decls[d].end, 0, g.norig);
-    // Its uses' capabilities, without their nodes.
+    // Its uses' capabilities, without their nodes, each once (a row's
+    // readers take a capability's first use, or act on it once).
     for i in 0..(g.rstk.len - mark) / 2 {
-        g.rcaps.push(g.rstk[mark + 2 * i]);
+        let c = g.rstk[mark + 2 * i];
+        var seen = false;
+        for j in cmark..g.rcaps.len {
+            if g.rcaps[j] == c {
+                seen = true;
+                break;
+            }
+        }
+        if !seen {
+            g.rcaps.push(c);
+        }
     }
     g.rstk.resize(mark);
     g.rbusy.resize(bmark);
+    g.rdepth -= 1;
+    if !g.rcut {
+        g.rm_gen[k] = g.rgen;
+        g.rm_lo[k] = g.rm_caps.len;
+        for i in cmark..g.rcaps.len {
+            g.rm_caps.push(g.rcaps[i]);
+        }
+        g.rm_hi[k] = g.rm_caps.len;
+    }
+    g.rcut = g.rcut || cut0;
+    if outer {
+        g.rm_caps.resize(rbase);
+    }
 }
 
 // Pushes the uses of the nodes nodes[nlo..nhi] in [lo, hi) (the original
 // ones, or an instance's copy), outside the nested functions declared
 // there, that nothing there handles: pairs of the capability and the call.
 fn span_uses(g: Prog&, a: hast::Ast&, src: const u8[:], lo: i64, hi: i64, nlo: i64, nhi: i64) {
-    for e in nlo..nhi {
+    // The extents of the functions declared inside [lo, hi), and the withs
+    // and calls with a trailing block there that may handle a use, found
+    // once (a nested declaration's DeclStmt lies in the text of the
+    // declaration around it, which nodes_in's span holds whole).
+    let m0 = g.rext.len;
+    let k0, k1, upto = nodes_in(g, a, lo, hi);
+    for k in k0..k1 {
+        match a.nodes[node_at(g, upto, k)].e {
+            DeclStmt x => {
+                let dd = a.decls[x.decl];
+                if dd.pos > lo && dd.pos < hi {
+                    g.rext.push(dd.pos);
+                    g.rext.push(dd.end);
+                }
+            },
+            _ => {},
+        }
+    }
+    let m1 = g.rext.len;
+    let e0, e1 = orig_bounds(g, a, lo, hi, nlo, nhi);
+    for e in e0..e1 {
+        let p = a.nodes[e].pos;
+        if p < lo || p >= hi {
+            continue;
+        }
+        match a.nodes[e].e {
+            With _ => {
+                g.rext.push(e);
+            },
+            Call x => {
+                if x.trailing >= 0 {
+                    g.rext.push(e);
+                }
+            },
+            _ => {},
+        }
+    }
+    let m2 = g.rext.len;
+    for e in e0..e1 {
         let p = a.nodes[e].pos;
         if p < lo || p >= hi {
             continue;
@@ -224,48 +314,43 @@ fn span_uses(g: Prog&, a: hast::Ast&, src: const u8[:], lo: i64, hi: i64, nlo: i
                 continue;
             }
         }
-        if in_nested(a, lo, hi, p) {
+        if in_extents(g, m0, m1, p) {
             continue;
         }
         let mark = g.rcaps.len;
         call_uses(g, a, src, e);
         for j in mark..g.rcaps.len {
             let c = g.rcaps[j];
-            if !handled(g, a, src, lo, hi, p, c, nlo, nhi) {
+            if !handled(g, a, src, m1, m2, p, c) {
                 g.rstk.push(c);
                 g.rstk.push(e);
             }
         }
         g.rcaps.resize(mark);
     }
+    g.rext.resize(m0);
 }
 
-// Whether offset p lies in a function declared inside [lo, hi).
-fn in_nested(a: hast::Ast&, lo: i64, hi: i64, p: i64) -> bool {
-    for e in 0..a.nodes.len {
-        match a.nodes[e].e {
-            DeclStmt x => {
-                let dd = a.decls[x.decl];
-                if dd.pos > lo && dd.pos < hi && p >= dd.pos && p < dd.end {
-                    return true;
-                }
-            },
-            _ => {},
+// Whether offset p lies in one of the extents Prog.rext[lo..hi) holds
+// (pairs).
+fn in_extents(g: Prog&, lo: i64, hi: i64, p: i64) -> bool {
+    var i = lo;
+    while i < hi {
+        if p >= g.rext[i] && p < g.rext[i + 1] {
+            return true;
         }
+        i += 2;
     }
     return false;
 }
 
-// Whether a use of capability c at offset p is handled within [lo, hi):
-// inside a with of c (not in its members), or in a block passed to a
-// receiver whose bound names c.
-fn handled(g: Prog&, a: hast::Ast&, src: const u8[:], lo: i64, hi: i64, p: i64, c: i64, nlo: i64, nhi: i64) -> bool {
-    for e in nlo..nhi {
-        let n = a.nodes[e];
-        if n.pos < lo || n.pos >= hi {
-            continue;
-        }
-        match n.e {
+// Whether a use of capability c at offset p is handled by one of the
+// nodes Prog.rext[lo..hi) holds: inside a with of c (not in its members), or in a block
+// passed to a receiver whose bound names c.
+fn handled(g: Prog&, a: hast::Ast&, src: const u8[:], lo: i64, hi: i64, p: i64, c: i64) -> bool {
+    for i in lo..hi {
+        let e = g.rext[i];
+        match a.nodes[e].e {
             With w => {
                 let wc = if g.nres[e] == R_CAP_WITH {
                     g.naux[e]
@@ -282,7 +367,7 @@ fn handled(g: Prog&, a: hast::Ast&, src: const u8[:], lo: i64, hi: i64, p: i64, 
                 }
             },
             Call x => {
-                if g.nres[e] != R_FN || x.trailing < 0 {
+                if g.nres[e] != R_FN {
                     continue;
                 }
                 let t = a.nodes[x.trailing];
