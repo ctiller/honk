@@ -1,0 +1,170 @@
+# Offscreen reference for fingerprint.py. All drawing is done by Godot.
+extends SceneTree
+
+class Batch extends Node2D:
+    var commands := []
+    func _draw():
+        for cmd in commands:
+            match cmd[0]:
+                0: draw_rect(cmd[1], cmd[2])
+                1: draw_set_transform_matrix(cmd[1])
+                2: draw_colored_polygon(cmd[1], cmd[2])
+                3: draw_texture_rect_region(cmd[1], cmd[2], cmd[3], cmd[4])
+
+func read_transform(file: FileAccess) -> Transform2D:
+    var x := Vector2(file.get_float(), file.get_float())
+    var y := Vector2(file.get_float(), file.get_float())
+    var origin := Vector2(file.get_float(), file.get_float())
+    return Transform2D(x, y, origin)
+
+func read_color(file: FileAccess) -> Color:
+    return Color(file.get_float(), file.get_float(), file.get_float(), file.get_float())
+
+func read_texture(file: FileAccess) -> ImageTexture:
+    var w := file.get_32()
+    var h := file.get_32()
+    var image := Image.create_from_data(w, h, false, Image.FORMAT_RGBA8, file.get_buffer(w*h*4))
+    return ImageTexture.create_from_image(image)
+
+func read_sprite(file: FileAccess, sprite: Sprite2D):
+    if file.get_32() != 1 or file.get_32() != 4:
+        quit(1)
+        return
+    sprite.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+    sprite.texture = read_texture(file)
+    var flags := file.get_32()
+    sprite.centered = (flags & 1) != 0
+    sprite.flip_h = (flags & 2) != 0
+    sprite.flip_v = (flags & 4) != 0
+    sprite.region_enabled = (flags & 8) != 0
+    sprite.hframes = file.get_32()
+    sprite.vframes = file.get_32()
+    sprite.frame = file.get_32()
+    sprite.offset = Vector2(file.get_float(), file.get_float())
+    sprite.region_rect = Rect2(file.get_float(), file.get_float(), file.get_float(), file.get_float())
+
+func read_commands(file: FileAccess, item: Batch):
+    for j in file.get_32():
+        match file.get_32():
+            0:
+                var rect := Rect2(file.get_float(), file.get_float(), file.get_float(), file.get_float())
+                item.commands.append([0, rect, read_color(file)])
+            1:
+                item.commands.append([1, read_transform(file)])
+            2:
+                var points := PackedVector2Array()
+                for k in 3:
+                    points.append(Vector2(file.get_float(), file.get_float()))
+                item.commands.append([2, points, read_color(file)])
+            3:
+                var texture := read_texture(file)
+                var dst := Rect2(file.get_float(), file.get_float(), file.get_float(), file.get_float())
+                var src := Rect2(file.get_float(), file.get_float(), file.get_float(), file.get_float())
+                var tint := read_color(file)
+                item.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+                item.commands.append([3, texture, dst, src, tint])
+            _:
+                quit(1)
+                return
+
+func signed_word(file: FileAccess) -> int:
+    var value := file.get_32()
+    return value - 0x100000000 if value >= 0x80000000 else value
+
+func edit(file: FileAccess, items: Array) -> Node2D:
+    var op := file.get_32()
+    var node: Node2D = items[file.get_32()]
+    var a := signed_word(file)
+    var b := signed_word(file)
+    match op:
+        0: node.position = Vector2(a, b)
+        1: node.get_parent().move_child(node, a)
+        2: node.reparent(items[a], b != 0)
+        3: node.visible = a != 0
+        4: node.z_index = a
+        5: node.y_sort_enabled = a != 0
+        6:
+            node.get_parent().remove_child(node)
+            return items[0]
+        7: items[a].add_child(node)
+        8: node.rotation = a * 0.125
+        9: node.scale = Vector2(a, b)
+        10: node.skew = a * 0.125
+        _: quit(1)
+    return node
+
+func read_project(file: FileAccess, viewport: SubViewport) -> Array:
+    var path := file.get_pascal_string()
+    var target := file.get_pascal_string()
+    var packed := ResourceLoader.load(path) as PackedScene
+    var scene := packed.instantiate()
+    viewport.add_child(scene)
+    return [scene.get_node(target)]
+
+func read_scene(file: FileAccess, viewport: SubViewport) -> Array:
+    var parent := Node2D.new()
+    parent.transform = read_transform(file)
+    parent.modulate = read_color(file)
+    parent.self_modulate = read_color(file)
+    parent.visible = file.get_32() != 0
+    viewport.add_child(parent)
+    var items := []
+    for id in file.get_32():
+        var owner_id := file.get_32()
+        var z := signed_word(file)
+        var flags := file.get_32()
+        var node: Node2D = Sprite2D.new() if (flags & 8) != 0 else Batch.new()
+        node.visibility_layer = file.get_32()
+        node.y_sort_enabled = (flags & 16) != 0
+        node.transform = read_transform(file)
+        node.modulate = read_color(file)
+        node.self_modulate = read_color(file)
+        node.visible = (flags & 1) != 0
+        node.z_as_relative = (flags & 2) != 0
+        node.show_behind_parent = (flags & 4) != 0
+        node.z_index = z
+        if node is Sprite2D:
+            read_sprite(file, node)
+        else:
+            read_commands(file, node)
+        if id == 0:
+            parent.add_child(node)
+        else:
+            items[owner_id].add_child(node)
+        items.append(node)
+    return items
+
+func _initialize():
+    run.call_deferred()
+
+func run():
+    print("Adapter=", RenderingServer.get_video_adapter_name())
+    var file := FileAccess.open(OS.get_cmdline_user_args()[0], FileAccess.READ)
+    var count := file.get_32()
+    var output := FileAccess.open(OS.get_cmdline_user_args()[1], FileAccess.WRITE)
+    for i in count:
+        var viewport := SubViewport.new()
+        viewport.canvas_cull_mask = file.get_32()
+        var options := file.get_32()
+        viewport.snap_2d_transforms_to_pixel = (options & 1) != 0
+        viewport.snap_2d_vertices_to_pixel = (options & 2) != 0
+        viewport.size = Vector2i(32, 32)
+        viewport.transparent_bg = true
+        viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+        root.add_child(viewport)
+        var items := read_project(file, viewport) if (options & 4) != 0 else read_scene(file, viewport)
+        var edits := file.get_32()
+        for frame in edits + 1:
+            var item: Node2D = items[0] if frame == 0 else edit(file, items)
+            for point in [Vector2.ZERO, Vector2.RIGHT, Vector2.DOWN, Vector2(5, -3)]:
+                var world := item.to_global(point)
+                output.store_float(world.x)
+                output.store_float(world.y)
+            viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+            await RenderingServer.frame_post_draw
+            var image := viewport.get_texture().get_image()
+            image.convert(Image.FORMAT_RGBA8)
+            output.store_buffer(image.get_data())
+        viewport.queue_free()
+    output.close()
+    quit(0)

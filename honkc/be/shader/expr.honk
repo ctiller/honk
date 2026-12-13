@@ -4,10 +4,60 @@ import .types;
 import .control;
 import .equality;
 import .divide;
+import .storage;
 import front.p0_float;
 
 fn node_type(n: i64) -> i64 {
     return core::Core::nodes()[n].expr_type;
+}
+// §6.3 unchecked f32 conversion. OpConvertFToU is undefined outside
+// range. Shift the significand in u32 instead, wrapping the low word
+// and discarding the fractional bits. Mask both shifts even on the
+// unselected arm. NaN, infinity and magnitudes below 1 give zero.
+fn truncate_bits(w: Writer&, f: Function&, bits: i64) -> i64 {
+    let zero = div_k(w, 0);
+    let exponent = div_u(w, f, 199, div_u(w, f, 194, bits, div_k(w, 23)), div_k(w, 255));
+    let mantissa = div_u(w, f, 197, div_u(w, f, 199, bits, div_k(w, 0x7fffff)), div_k(w, 0x800000));
+    let shift = div_u(w, f, 130, exponent, div_k(w, 150));
+    let left = div_u(w, f, 196, mantissa, div_u(w, f, 199, shift, div_k(w, 31)));
+    let right = div_u(w, f, 194, mantissa, div_u(w, f, 199, div_u(w, f, 130, zero, shift), div_k(w, 31)));
+    let magnitude = div_select(w, f, false, div_b(w, f, 174, exponent, div_k(w, 150)), left, right);
+    let valid = div_b(w, f, 176, div_u(w, f, 130, exponent, div_k(w, 127)), div_k(w, 55));
+    let positive = div_select(w, f, false, valid, magnitude, zero);
+    let negative = div_b(w, f, 174, bits, div_k(w, 0x80000000));
+    return div_select(w, f, false, negative, div_u(w, f, 130, zero, positive), positive);
+}
+fn storage_length(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        Dot d => core::text(d.name) == "len" && storage_slice(node_type(d.obj)),
+        _ => false,
+    }
+}
+// Array subscripts may carry an implicit widening from a u32 index.
+fn storage_index(w: Writer&, f: Function&, n: i64) -> i64 {
+    let nd = core::Core::nodes()[n];
+    if scalar(nd.expr_type) == 3 {
+        return value(w, f, n);
+    }
+    match nd.kind {
+        Ident v => {
+            if nd.vdef >= 0 && scalar(core::Core::vardefs()[nd.vdef].ty) == 3 {
+                return instruction(w, f, 61, intern(w, 21, [32, 0]), [local(w, f, nd.vdef)]);
+            }
+        },
+        AsCast c => {
+            if nd.implicit && scalar(node_type(c.expr)) == 3 {
+                return value(w, f, c.expr);
+            }
+        },
+        IntLit k => {
+            if k.val >= 0 && k.val <= 0xffffffff {
+                return constant(w, intern(w, 21, [32, 0]), k.val);
+            }
+        },
+        _ => {},
+    }
+    return fail(w, "shader: expected a u32 storage index");
 }
 fn convert(w: Writer&, f: Function&, value: i64, from: i64, to: i64) -> i64 {
     if to < 0 || strip(from) == strip(to) {
@@ -32,6 +82,14 @@ fn convert(w: Writer&, f: Function&, value: i64, from: i64, to: i64) -> i64 {
     }
     if (a == 2 || a == 3) && (b == 2 || b == 3) {
         return instruction(w, f, 124, ty, [value]);
+    }
+    if a == 1 && (b == 2 || b == 3) {
+        let bits = truncate_bits(w, f, value);
+        return if b == 3 {
+            bits
+        } else {
+            instruction(w, f, 124, ty, [bits])
+        };
     }
     return fail(w, "shader: this conversion is not supported yet");
 }
@@ -91,6 +149,12 @@ fn pointer(w: Writer&, f: Function&, n: i64) -> i64 {
             return instruction(w, f, 65, intern(w, 32, [7, type_id(w, nd.expr_type)]), [base, member]);
         },
         Index x => {
+            if storage_slice(node_type(x.obj)) {
+                let v = value(w, f, n);
+                let p = variable(w, f, type_id(w, nd.expr_type));
+                put(f.code, 62, [p, v]);
+                return p;
+            }
             if !nd.nobc || nd.ev < 1 {
                 return fail(w, "shader: indexing requires checked evidence of bounds");
             }
@@ -276,6 +340,17 @@ fn value(w: Writer&, f: Function&, n: i64) -> i64 {
     }
     let nd = core::Core::nodes()[n];
     let t = nd.expr_type;
+    // A slice in this backend represents a descriptor length. A local
+    // array borrowed as a slice has neither that layout nor that binding.
+    if storage_slice(t) {
+        let descriptor = match nd.kind {
+            Ident x => nd.vdef >= 0 && storage_slice(core::Core::vardefs()[nd.vdef].ty),
+            _ => false,
+        };
+        if !descriptor {
+            return fail(w, "shader: expected a storage slice variable");
+        }
+    }
     match nd.kind {
         IntLit x => {
             return value_as(w, f, n, t);
@@ -290,9 +365,21 @@ fn value(w: Writer&, f: Function&, n: i64) -> i64 {
             return instruction(w, f, 61, type_id(w, t), [local(w, f, nd.vdef)]);
         },
         Dot d => {
+            if storage_length(n) {
+                return fail(w, "shader: runtime length requires as! u32 or as! i32");
+            }
             return instruction(w, f, 81, type_id(w, t), [value(w, f, d.obj), nd.field_idx]);
         },
         Index x => {
+            if storage_slice(node_type(x.obj)) {
+                if !nd.nobc || nd.ev < 1 || w.read_buffer == 0 {
+                    return fail(w, "shader: storage indexing requires checked evidence of bounds");
+                }
+                let length = value(w, f, x.obj);
+                let index = storage_index(w, f, x.idx);
+                var word = 0;
+                return unpack_words(w, f, t, w.read_buffer, index, word);
+            }
             return instruction(w, f, 61, type_id(w, t), [pointer(w, f, n)]);
         },
         Unary u => {
@@ -331,6 +418,17 @@ fn value(w: Writer&, f: Function&, n: i64) -> i64 {
         AsCast c => {
             let from = scalar(node_type(c.expr));
             let to = scalar(t);
+            if c.unchecked && storage_length(c.expr) && (to == 2 || to == 3) {
+                let length = match core::Core::nodes()[c.expr].kind {
+                    Dot d => value(w, f, d.obj),
+                    _ => fail(w, "shader: expected a storage length"),
+                };
+                return if to == 3 {
+                    length
+                } else {
+                    instruction(w, f, 124, type_id(w, t), [length])
+                };
+            }
             let widening = (from == 2 || from == 3) && to == 1;
             if !c.unchecked && !widening && (!nd.nobc || nd.ev < 1) && from != to {
                 return fail(w, "shader: checked conversion requires checked evidence");

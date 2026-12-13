@@ -1,0 +1,208 @@
+namespace tscn;
+import .scene_text;
+import .png;
+import os;
+
+// A project can come from disk, a pack, or an in-memory test fixture.
+// The loader resolves paths before dispatching a request.
+capability Resources {
+    fn read(path: const u8[:], out: append u8[>..]&) -> bool;
+}
+fn valid_path(path: const u8[:]) -> bool / {} {
+    if path.len <= 6 || path[..6] != "res://" || path[path.len - 1] == '/' {
+        return false;
+    }
+    for part in split(path[6..], '/') {
+        if part.len == 0 || part == "." || part == ".." || part[part.len - 1] == ' ' || part[part.len - 1] == '.' {
+            return false;
+        }
+        for c in part {
+            if c < 32 || c == '\\' || c == ':' {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+handler Project(directory: const u8[:]) for Resources {
+    fn read(path: const u8[:], out: append u8[>..]&) -> bool {
+        if !valid_path(path) {
+            return false;
+        }
+        var filename: u8[>..] = [];
+        filename.append(directory) by runtime_check();
+        filename.append("/") by runtime_check();
+        filename.append(path[6..]) by runtime_check();
+        match Fs::read_file(filename) {
+            Ok v => {
+                out.append(v.value) by runtime_check();
+                return true;
+            },
+            Err e => {
+                return false;
+            },
+        }
+    }
+}
+
+// Only offsets survive a recursive load. Each document restores the
+// scratch lengths on return, including error paths.
+root struct Scratch { bytes: u8[>..] = [], refs: External[>..] = [] }
+fn request(packed: PackedScene&, path: const u8[:], kind: Kind) -> Result / {} {
+    if !valid_path(path) {
+        return Result { error: Error.Path };
+    }
+    for file, i in packed.files {
+        if text(packed, file.path) == path {
+            if file.kind != kind {
+                return Result { error: Error.Reference, file: i };
+            }
+            if !file.ready {
+                return Result { error: Error.Cycle, file: i };
+            }
+            return Result { file: i };
+        }
+    }
+    let id = packed.files.len;
+    if id >= 65536 {
+        return Result { error: Error.Limit };
+    }
+    let name = store(packed, path);
+    packed.files.push(Asset { path: name, kind: kind });
+    return Result { file: id };
+}
+fn dependency(packed: PackedScene&, id: i64, h: Header) -> Result / {} {
+    let kind = if h.type_name == "Texture2D" {
+        Kind.Texture
+    } else {
+        Kind.Scene
+    };
+    var path: u8[>..] = [];
+    if h.path.len < 6 || h.path[..6] != "res://" {
+        let source = text(packed, (packed.files[id] by runtime_check()).path);
+        var base = source.len;
+        while (source[base - 1] by runtime_check()) != '/' {
+            base -= 1;
+        }
+        path.append(source[..base]);
+    }
+    path.append(h.path);
+    return request(packed, path, kind);
+}
+fn load_file(packed: PackedScene&, scratch: excl Scratch&, id: i64, depth: i64) -> Result / { Resources } {
+    let file = packed.files[id] by runtime_check();
+    if file.ready {
+        return Result { file: id };
+    }
+    if depth > 64 {
+        return Result { error: Error.Limit, file: id };
+    }
+    let start = scratch.bytes.len;
+    let refs = scratch.refs.len;
+    defer {
+        scratch.bytes.resize(start) by runtime_check();
+        scratch.refs.resize(refs) by runtime_check();
+    }
+    if !Resources::read(text(packed, file.path), scratch.bytes) {
+        return Result { error: Error.Missing, file: id };
+    }
+    if file.kind == Kind.Texture {
+        let first = packed.pixels.len;
+        let width, height = png::decode(scratch.bytes[start..] by runtime_check(), packed.pixels);
+        if width == 0 {
+            return Result { error: Error.Image, file: id };
+        }
+        packed.files[id].first = first;
+        packed.files[id].end = packed.pixels.len;
+        packed.files[id].width = width;
+        packed.files[id].height = height;
+    } else {
+        var pos = start;
+        var line: i64 = 1;
+        var first: i64 = -1;
+        loop {
+            var next: i64 = -1;
+            {
+                var r = Cursor { data: scratch.bytes, pos: pos, line: line };
+                if pos == start {
+                    if r.data.len - start >= 3 && (r.data[start] by runtime_check()) == 239 && (r.data[start + 1] by runtime_check()) == 187 && (r.data[start + 2] by runtime_check()) == 191 {
+                        r.pos += 3; by runtime_check()
+                    }
+                    let scene = header(r);
+                    if r.bad || scene.tag != "gd_scene" {
+                        return Result { error: Error.Syntax, file: id, line: r.line };
+                    }
+                    if scene.format != 3 {
+                        return Result { error: Error.Unsupported, file: id, line: r.line };
+                    }
+                }
+                skip(r);
+                if r.pos == r.data.len {
+                    break;
+                }
+                let h = header(r);
+                if r.bad {
+                    return Result { error: Error.Syntax, file: id, line: r.line };
+                }
+                if h.tag == "ext_resource" {
+                    if first >= 0 || h.id.len == 0 || h.path.len == 0 {
+                        return Result { error: Error.Syntax, file: id, line: r.line };
+                    }
+                    if lookup(packed, scratch.refs[refs..] by runtime_check(), h.id) >= 0 {
+                        return Result { error: Error.Duplicate, file: id, line: r.line };
+                    }
+                    if h.type_name != "Texture2D" && h.type_name != "PackedScene" {
+                        return Result { error: Error.Unsupported, file: id, line: r.line };
+                    }
+                    let result = dependency(packed, id, h);
+                    if result.error != Error.Ok {
+                        return result;
+                    }
+                    next = result.file;
+                    scratch.refs.push(External { id: store(packed, h.id), file: next });
+                } else if h.tag == "node" {
+                    if first < 0 {
+                        first = packed.nodes.len;
+                    }
+                    let error = parse_node(r, packed, scratch.refs[refs..] by runtime_check(), first, h);
+                    if error != Error.Ok {
+                        return Result { error: error, file: id, line: r.line };
+                    }
+                } else {
+                    return Result { error: Error.Unsupported, file: id, line: r.line };
+                }
+                pos = r.pos;
+                line = r.line;
+            }
+            if next >= 0 {
+                let result = load_file(packed, excl scratch, next, depth + 1);
+                if result.error != Error.Ok {
+                    return result;
+                }
+            }
+        }
+        if first < 0 {
+            return Result { error: Error.Syntax, file: id, line: line };
+        }
+        packed.files[id]⚠️.first = first;
+        packed.files[id].end = packed.nodes.len;
+    }
+    packed.files[id]⚠️.ready = true;
+    return Result { file: id };
+}
+
+// Load into a fresh pack. On error the file table stays available for
+// diagnostics, but no partially resolved scene can be instantiated.
+fn load_scene(packed: PackedScene&, path: const u8[:]) -> Result / { Resources } {
+    if packed.files.len != 0 {
+        return Result { error: Error.Target };
+    }
+    let root_file = request(packed, path, Kind.Scene);
+    if root_file.error != Error.Ok {
+        return root_file;
+    }
+    var scratch = Scratch {};
+    let result = load_file(packed, excl scratch, root_file.file, 0);
+    packed.loaded = result.error == Error.Ok;
+    return result;
+}

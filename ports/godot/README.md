@@ -1,0 +1,32 @@
+# Godot canvas in Honk
+
+[Graphics status](../../docs/status/graphics.md) lists the supported Godot
+subset, reference version, comparison results and limits.
+
+## Scene and drawing code
+
+* [SceneTree and Node2D](scene.honk) and [frame traversal](tree.honk)
+* [PackedScene](packed_scene.honk), [resource effect](resource_loader.honk),
+  [scene properties](scene_text.honk) and [variant parser](variant_text.honk)
+* [PNG textures](png.honk), [Sprite2D](sprite.honk) and [canvas commands](canvas.honk)
+* [Honk shader programs](shaders.honk) and [shader status](../../docs/status/shaders.md)
+
+## Checks
+
+Run from the repository root on Windows x64. Use the official Godot
+4.7.2 stable console executable, a Vulkan graphics session with validation
+layers and `spirv-val` on PATH.
+
+```powershell
+build/windows-bootstrap/release/honk0.exe build honkc/main.honk -o build/honkc-godot.exe
+foreach ($test in 'tree','scene','png','loader') {
+    build/honkc-godot.exe run "ports/godot/${test}_test.honk"
+}
+py ports/godot/fingerprint.py --honkc build/honkc-godot.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
+```
+
+The [fingerprinter](fingerprint.py) runs [Godot](oracle.gd) and
+[Honk](fingerprint.honk) on the same command stream and [scene files](fixtures).
+Pass `--opt 1` or `--device 0` to narrow the default matrix.
+
+See the [upstream Godot license](LICENSE.godot.txt).

@@ -7,24 +7,33 @@ or new foreign function-pointer syntax. Existing honkc runtime dependencies
 are unchanged.
 
 Current limits: RGBA8 UNORM, triangle lists, extents 1..4096 per axis, and
-compiler-produced compatible shaders without resources. Geometry can use
-generated vertices or one interleaved vertex stream with bounded draw ranges.
+compiler-produced compatible shaders. Both stages can read the same
+`Draw.push_constants` block. Supply `bytes_of` a live one-element array
+of the uniform type. Sizes must be multiples of four up to 128 bytes.
+Both stages can also read one `Draw.storage` descriptor in set 0.
+`Storage.Read` takes a binding number and the bytes of whole elements,
+with a nonzero size divisible by four and at most 128 MiB.
+Matching shader layouts are the caller's responsibility. Geometry can use
+generated vertices or one interleaved vertex stream with bounded draw ranges,
+optionally indexed with little-endian u16/u32 values and a signed base vertex.
 Streams support scalar and vector f32/u32/i32 attributes and RGBA8 UNORM.
 Draws support normalized clear colors, framebuffer-intersected pixel clips,
 and replacement, straight-alpha or premultiplied-alpha source-over blending.
-Buffers, devices and pipelines are recreated per draw. Indexed draws, textures,
-resource bindings, windowing, presentation, Linux bindings, DX12 and WebGPU
+Buffers and pipelines are recreated per draw. A Vulkan session keeps its
+instance, device and queue after a successful readback. Changing adapter,
+validation mode or requesting a missing index feature starts a new device.
+Failed frames go through full cleanup on retry. Hardware image
+samplers, windowing, presentation, Linux bindings, DX12 and WebGPU
 are unimplemented.
-Separate index-stream validation supports little-endian u16/u32 values,
-selected subranges and signed base offsets.
 Devices must support `VK_KHR_shader_float_controls` with f32 signed-zero,
 infinity and NaN preservation and round-to-nearest-even.
+Nonempty u32 indexed draws also require `fullDrawIndexUint32`.
 
 Demands are in `stdlib/std/graphics/demand.honk`,
 `stdlib/std/graphics/geometry_demand.honk`,
 `stdlib/std/graphics/vulkan/demand.honk`,
 `stdlib/std/graphics/vulkan/driver_demand.honk`, `stdlib/std/os/memory/demand.honk`
-and `honkc/demand/be_shader.honk`. Output-size, successful-close and range
+and `honkc/demand/be_shader.honk`. Output-size, successful-close and draw-range
 postconditions have runtime checks. Foreign-memory obligations are trusted;
 device-loss and indeterminate-wait paths have not been induced on hardware.
 
@@ -34,18 +43,69 @@ Run from the repository root with native Windows honkc:
 python honkc/be/shader/graphics_check.py --honkc build/honkc.exe
 ```
 
-Last result: all thirty-six O0/O1/O2 checks passed; GPU runs used Vulkan validation.
+An earlier matrix stopped at `driver_failure -O0` with exit `0xC0000005`;
+its generated C, executable and object were retained. Native failures were also
+observed in indexed-render and baseline vertex-stream checks. Exact-binary
+replays have passed. A later run passed all 45 pre-uniform cases at
+`-O0`, `-O1` and `-O2`. The earlier intermittent failure remains unexplained.
+Both devices passed the push constant test through the last word of a
+128-byte block at all three levels. Host-allocation sweeps use device 0.
 Both 8x8 and 16x4 images matched CPU execution exactly on Intel Iris Xe and
 NVIDIA RTX 4090 Laptop. Host-allocation sweeps cleaned up all 33 generated-draw
-and 35 vertex-stream failure points; failed draws preserved output.
-Injected driver failures covered all 18 generated-draw and 22 vertex-stream
-creation, allocation, binding and mapping calls on each GPU. Failed outputs
+and 35 vertex-stream failure points, plus 36 for u32 indexed draws; failed draws
+preserved output. Injected driver failures covered all 18 generated-draw,
+22 vertex-stream and 26 u16 indexed-draw creation, allocation, binding and
+mapping calls on each GPU. Failed outputs
 were not released as handles; successful allocations were released once.
+The read-only buffer sweep also passed at `-O0` on both devices, covering
+25 driver failure points including descriptor creation and allocation.
+Session tests at all three optimization levels check device creation counts,
+adapter and feature changes, cleanup after a failed upload and recovery
+after injected indeterminate queue and device waits.
 `cargo test --workspace` and Clippy passed.
 Clip intersection and invalid-clear rejection passed. Both devices matched
 overlapping alpha blends and pre-blend source clamping; RGBA8 blend checks
 allow one byte of rounding variation.
 Both devices passed all thirteen vertex formats, component defaults, packed
 attributes, nonzero first vertices, clipping and empty draw ranges.
+Indexed GUI meshes passed with both index widths, signed base offsets and
+interpolated UVs. Simulated absence of `fullDrawIndexUint32` returned `NoDevice`
+without leaks.
 
 The complete example is `honkc/be/shader/testdata/graphics/render.honk`.
+## Godot 4.7.2 canvas
+
+The [offscreen port](../../ports/godot/README.md) supports Node2D transforms,
+relative node paths, reparenting, visibility, modulation, Y and Z sorting,
+pixel snapping, solid geometry and nearest-filtered Sprite2D frames and regions.
+CanvasModulate colors the entire canvas after texture sampling. The supported
+case has at most one visible modulator. Multiple modulators competing for
+activation across edits are outside this subset.
+
+Each frame uses one indexed batch. Honk vertex and fragment programs read
+the same 68-byte uniform block through `gpu::Uniform`. The fragment program
+samples `gpu::ReadStorage<f32[4]>` at set 0, binding 3. Instances of one
+packed texture share its pixels within a scene and within a frame.
+
+`tscn::Resources` supplies format-3 text scenes, external PackedScenes and
+source PNGs. The disk handler uses `Fs` and resolves project paths and simple
+relative paths. The PNG subset covers non-interlaced 8-bit grayscale, RGB,
+indexed, grayscale-alpha and RGBA, all five filters and transparency.
+Gamma values other than 45455, escaped names, scripts, subresources, binary
+resources, the general node lifecycle, linear filtering, text and 3D are
+outside this subset.
+
+The [fingerprinter](../../ports/godot/fingerprint.py) pairs Vulkan devices by
+name. Its Godot oracle uses the mobile renderer and native scene loader.
+Each comparison includes four world-space points and every byte of a 32×32
+RGBA8 frame. See the [run instructions](../../ports/godot/README.md#checks).
+
+All 229 frames from 102 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+`-O1` and `-O2`. The nearest sampler uses 21 fractional bits for normalized
+coordinates. Sub-texel precision varies across devices, so the comparison
+does not establish identical rounding for arbitrary UVs.
+
+| Adapter | Frame stream SHA-256 |
+| --- | --- |
+| Intel Iris Xe | `1bdf205809c64ee163a2256a2b485f8fcf17819733ff3f0dd7c747a865caa547` |
+| NVIDIA RTX 4090 Laptop | `dbbe3eff39e33c1396e724a3e28abf09a4a516591721e051d68f5b8372e8121e` |

@@ -13,7 +13,7 @@ fn reserve(s: Session&, bytes: i64) -> u64 {
     if s.host_failed {
         return 0;
     }
-    let address = native_memory::Memory::allocate(bytes as u64);
+    let address = native_memory::Memory::allocate(bytes as u64 by runtime_check());
     if address == 0 {
         s.host_failed = true;
         return 0;
@@ -21,9 +21,9 @@ fn reserve(s: Session&, bytes: i64) -> u64 {
     if s.live_addresses == s.addresses.len {
         s.addresses.push(address);
     } else {
-        s.addresses[s.live_addresses] = address;
+        s.addresses[s.live_addresses]⚠️ = address;
     }
-    s.live_addresses += 1;
+    s.live_addresses += 1; by runtime_check()
     return address;
 }
 fn keep<T>(s: Session&, values: const T[:]) -> u64 {
@@ -34,7 +34,7 @@ fn keep<T>(s: Session&, values: const T[:]) -> u64 {
     }
     return address;
 }
-fn close(s: Session&) -> graphics::Outcome {
+fn release_frame(s: Session&) -> graphics::Outcome {
     if s.device != 0 && s.pending {
         let code = vkdriver::Driver::device_wait_idle(s.device);
         if code != 0 && code != -4 {
@@ -63,6 +63,24 @@ fn close(s: Session&) -> graphics::Outcome {
         vkdriver::Driver::destroy_pipeline_layout(s.device, s.layout, 0);
         s.layout = 0;
     }
+    if s.descriptor_pool != 0 {
+        // Sets are owned by the pool, including during partial construction.
+        vkdriver::Driver::destroy_descriptor_pool(s.device, s.descriptor_pool, 0);
+        s.descriptor_pool = 0;
+        s.descriptor_set = 0;
+    }
+    if s.descriptor_layout != 0 {
+        vkdriver::Driver::destroy_descriptor_set_layout(s.device, s.descriptor_layout, 0);
+        s.descriptor_layout = 0;
+    }
+    if s.storage_buffer != 0 {
+        vkdriver::Driver::destroy_buffer(s.device, s.storage_buffer, 0);
+        s.storage_buffer = 0;
+    }
+    if s.storage_memory != 0 {
+        vkdriver::Driver::free_memory(s.device, s.storage_memory, 0);
+        s.storage_memory = 0;
+    }
     if s.framebuffer != 0 {
         vkdriver::Driver::destroy_framebuffer(s.device, s.framebuffer, 0);
         s.framebuffer = 0;
@@ -83,6 +101,10 @@ fn close(s: Session&) -> graphics::Outcome {
         vkdriver::Driver::destroy_buffer(s.device, s.vertex_buffer, 0);
         s.vertex_buffer = 0;
     }
+    if s.index_buffer != 0 {
+        vkdriver::Driver::destroy_buffer(s.device, s.index_buffer, 0);
+        s.index_buffer = 0;
+    }
     if s.image != 0 {
         vkdriver::Driver::destroy_image(s.device, s.image, 0);
         s.image = 0;
@@ -95,9 +117,26 @@ fn close(s: Session&) -> graphics::Outcome {
         vkdriver::Driver::free_memory(s.device, s.vertex_memory, 0);
         s.vertex_memory = 0;
     }
+    if s.index_memory != 0 {
+        vkdriver::Driver::free_memory(s.device, s.index_memory, 0);
+        s.index_memory = 0;
+    }
     if s.image_memory != 0 {
         vkdriver::Driver::free_memory(s.device, s.image_memory, 0);
         s.image_memory = 0;
+    }
+    for i in 0..s.live_addresses {
+        native_memory::Memory::release(s.addresses[i] by runtime_check());
+    }
+    s.live_addresses = 0;
+    return graphics::Outcome {};
+}
+
+fn close(s: Session&) -> graphics::Outcome {
+    s.reusable = false;
+    let previous = release_frame(s);
+    if previous.status != graphics::Status.Ok {
+        return previous;
     }
     if s.device != 0 {
         vkdriver::Driver::destroy_device(s.device, 0);
@@ -108,14 +147,11 @@ fn close(s: Session&) -> graphics::Outcome {
         vkdriver::Driver::destroy_instance(s.instance, 0);
         s.instance = 0;
     }
-    for i in 0..s.live_addresses {
-        native_memory::Memory::release(s.addresses[i]);
-    }
-    s.live_addresses = 0;
+    s.adapter_name_len = 0;
     return graphics::Outcome {};
 } by runtime_check()
 
-fn open(s: Session&, index: u32, validation: bool) -> bool {
+fn open(s: Session&, index: u32, validation: bool, full_indices: bool) -> bool {
     let app = keep(s, [vkabi::App { s_type: 0, apiVersion: (1 << 22) | (1 << 12) }]);
     var layers: u64 = 0;
     if validation {
@@ -183,7 +219,17 @@ fn open(s: Session&, index: u32, validation: bool) -> bool {
     let priority: f32[1] = [1.0];
     let queue_info = keep(s, [vkabi::QueueInfo { s_type: 2, family: s.family, count: 1, priorities: keep(s, priority) }]);
     let extensions = keep(s, [keep(s, "VK_KHR_shader_float_controls\0")]);
-    let info = vkabi::Device { s_type: 3, queueCount: 1, queues: queue_info, extCount: 1, exts: extensions };
+    var features: u64 = 0;
+    if full_indices {
+        var available = vkabi::Features {};
+        vkdriver::Driver::get_physical_device_features(physical, available);
+        if available.full_draw_index_uint32 == 0 {
+            s.no_device = true;
+            return false;
+        }
+        features = keep(s, [vkabi::Features { full_draw_index_uint32: 1 }]);
+    }
+    let info = vkabi::Device { s_type: 3, queueCount: 1, queues: queue_info, extCount: 1, exts: extensions, features: features };
     var device: u64 = 0;
     if s.host_failed || !good(s, vkdriver::Driver::create_device(physical, info, 0, device)) {
         return false;
@@ -191,14 +237,26 @@ fn open(s: Session&, index: u32, validation: bool) -> bool {
     s.device = device;
     vkdriver::Driver::get_device_queue(s.device, s.family, 0, s.queue);
     let controls = keep(s, [vkabi::FloatControls {}]);
-    // VkPhysicalDeviceProperties2 is 840 bytes in the native x64 ABI. Its
-    // payload is opaque here; the pNext record carries the requested controls.
+    // VkPhysicalDeviceProperties2 is 840 bytes in the native x64 ABI.
+    // deviceName follows the 16-byte header and five 32-bit fields.
     let properties2 = reserve(s, 840);
     if s.host_failed {
         return false;
     }
     native_memory::Memory::write(properties2, bytes_of([vkabi::Header { s_type: 1000059001, next: controls }]));
     vkdriver::Driver::get_physical_device_properties2(physical, properties2);
+    var name: u8[>..] = [];
+    if !native_memory::Memory::read(properties2 + 36u64, 256, name) || name.len != 256 {
+        s.host_failed = true;
+        return false;
+    }
+    for i in 0..256 {
+        if (name[i] by runtime_check()) == 0 {
+            break;
+        }
+        s.adapter_name[i] = name[i];
+        s.adapter_name_len = i + 1;
+    }
     var float_properties: u8[>..] = [];
     if !native_memory::Memory::read(controls, 88, float_properties) {
         s.host_failed = true;
@@ -220,8 +278,11 @@ fn open(s: Session&, index: u32, validation: bool) -> bool {
         return false;
     }
     for i in 0..520 {
-        s.memory[i] = memory[i];
+        s.memory[i] = memory[i] by runtime_check();
     }
+    s.device_index = index;
+    s.validation = validation;
+    s.full_indices = full_indices;
     return true;
 }
 

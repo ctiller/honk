@@ -16,6 +16,8 @@ ROOT = HERE.parents[2]
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--honkc", type=Path, required=True)
+    parser.add_argument("--case", action="append", help="run only the named test (repeatable)")
+    parser.add_argument("--opt", type=int, choices=(0, 1, 2), action="append")
     args = parser.parse_args()
     compiler = args.honkc.resolve()
     expected = {
@@ -23,15 +25,25 @@ def main():
         "draw_options": "Graphics: clip intersection and draw defaults passed\n",
         "geometry_cases": "Graphics: vertex layouts, draw ranges and pre-dispatch rejection passed\n",
         "index_ranges": "",
+        "indexed_geometry": "",
+        "indexed_failure": None,
+        "indexed_render": "".join(
+            f"Vulkan device {device}: indexed GUI mesh, signed bases and empty draws passed\n"
+            for device in (0, 1)
+        ),
+        "indexed_features": "Vulkan: index feature requirements and unsupported-device cleanup passed\n",
         "render": "".join(
             f"Vulkan device {device}: {size} matches Honk CPU execution\n"
             for device in (0, 1) for size in ("8x8", "16x4")
         ),
         "allocation_failure": None,
+        "push_constants": None,
+        "read_storage": None,
+        "session_reuse": "",
         "vertex_failure": None,
         "driver_failure": "".join(
             f"Vulkan device {device}: all {count} driver failure points cleaned up\n"
-            for device in (0, 1) for count in (18, 22)
+            for device in (0, 1) for count in (18, 22, 26, 25)
         ),
         "vertex_stream": "".join(
             f"Vulkan device {device}: packed vertex stream and draw range passed\n"
@@ -50,8 +62,12 @@ def main():
             for device in (0, 1)
         ),
     }
-    for opt in (0, 1, 2):
+    if args.case and not set(args.case) <= expected.keys():
+        parser.error("unknown test, choose from " + ", ".join(expected))
+    for opt in args.opt or (0, 1, 2):
         for name, output in expected.items():
+            if args.case and name not in args.case:
+                continue
             result = subprocess.run(
                 [str(compiler), "run", f"-O{opt}", str(HERE / "testdata" / "graphics" / f"{name}.honk")],
                 cwd=ROOT, capture_output=True, text=True, timeout=180,

@@ -1,0 +1,250 @@
+// CanvasItem traversal, following renderer_canvas_cull.cpp.
+// A frame contains one root and its descendants. Parents are added first.
+// The root transform stays in the shader uniform. Accumulate item colors
+// during traversal, in the same order used for the visibility cutoff.
+namespace canvas;
+import .canvas;
+import std;
+
+struct Order { z: i32 = 0, relative: bool = true, behind: bool = false, y_sort_enabled: bool = false }
+struct Span { z: i32, first: i64, end: i64 }
+struct Node {
+    state: Item, span: Span, behind: bool,
+    y_sort: bool, group: i64, sort_transform: Transform2D,
+    sort_modulate: f32[4],
+    last_child: i64 = -1, previous: i64 = -1,
+}
+root struct Tree {
+    viewport: Viewport = Viewport {},
+    modulation: f32[4] = [1.0; 4],
+    frame: Item = Item {},
+    nodes: Node[>..] = [],
+    vertices: Vertex[>..] = [],
+    indices: u32[>..] = [],
+    texels: f32[4][>..] = [],
+}
+
+struct DrawList {
+    vertices: const Vertex[:], indices: const u32[:], texels: const f32[4][:],
+}
+
+fn add(tree: Tree&, parent: i64, local: Item, order: Order, list: const Commands&) -> i64 {
+    add_list(tree, parent, local, order, DrawList { vertices: list.vertices, indices: list.indices, texels: list.texels })
+}
+
+// Godot visits a Y-sort owner twice. On its second visit it cancels the
+// local tint in the parent argument before reapplying it. Rounding at the
+// alpha threshold is observable, even when the two tints would cancel.
+fn owner_modulate(local: f32[4], inherited: f32[4]) -> f32[4] / {} {
+    var out: f32[4] = [0.0; 4];
+    for i in 0..4 {
+        if local[i] != 0.0f32 {
+            let inverse = 1.0f32 / local[i];
+            out[i] = local[i] * (inherited[i] * inverse);
+        }
+    }
+    return out;
+}
+
+// Snapshot a draw list. A negative result leaves the tree unchanged.
+fn add_list(tree: Tree&, parent: i64, local: Item, order: Order, list: DrawList, resident: i64 = -1) -> i64
+    ensures result < 0 || result == old(tree.nodes.len) && tree.nodes.len == result + 1;
+    ensures result >= 0 || tree.nodes.len == old(tree.nodes.len) && tree.vertices.len == old(tree.vertices.len)
+    && tree.indices.len == old(tree.indices.len) && tree.texels.len == old(tree.texels.len);
+{
+    if parent < -1 || parent >= tree.nodes.len || (parent == -1) != (tree.nodes.len == 0)
+        || order.z < -4096 || order.z > 4096 || list.vertices.len > 0xffffffff - tree.vertices.len
+        || list.indices.len > 0xffffffff - tree.indices.len || resident < -1
+        || (resident < 0 && list.texels.len > 8388608 - tree.texels.len)
+        || (resident >= 0 && resident > tree.texels.len - list.texels.len) {
+        return -1;
+    }
+    for i in list.indices {
+        if i >= list.vertices.len {
+            return -1;
+        }
+    }
+    for v in list.vertices {
+        if v.image[1] == 0 {
+            continue;
+        }
+        let end = v.image[0] + v.image[1] as u64 * v.image[2];
+        if v.image[2] == 0 || end > list.texels.len as! u64 {
+            return -1;
+        }
+    }
+    let id = tree.nodes.len;
+    var item = local;
+    let snapping = tree.viewport.snap_2d_transforms_to_pixel;
+    if snapping {
+        item.transform.origin = snap(item.transform.origin);
+    }
+    item.visible = item.visible && (item.visibility_layer & tree.viewport.canvas_cull_mask) != 0;
+    var state = item;
+    var z = order.z;
+    var previous = -1;
+    var group = id;
+    var sort_transform = Transform2D {};
+    var sort_modulate: f32[4] = [1.0; 4];
+    if parent < 0 {
+        tree.frame = Item { transform: item.transform, visible: item.visible };
+        state.transform = Transform2D {};
+        // Keep only the integer translation outside the traversal when
+        // snapping. The accumulated parent origin is rounded in canvas space.
+        if snapping {
+            state.transform.x = item.transform.x;
+            state.transform.y = item.transform.y;
+            tree.frame.transform = Transform2D { origin: item.transform.origin };
+        }
+    } else {
+        let p = tree.nodes[parent];
+        var outer = p.state;
+        if snapping && !p.y_sort {
+            outer.transform.origin = snap(outer.transform.origin);
+        }
+        state = inherit(outer, item);
+        if p.y_sort {
+            group = p.group;
+            sort_transform = compose(p.sort_transform, item.transform);
+            let owner = (tree.nodes[group] by runtime_check()).state;
+            state.transform = compose(owner.transform, sort_transform);
+            sort_modulate = multiply(p.sort_modulate, item.modulate);
+            state.modulate = multiply(item.modulate, multiply(owner.modulate, p.sort_modulate));
+        }
+        if order.relative {
+            z = clamp(p.span.z + order.z by runtime_check(), -4096i32, 4096i32);
+        }
+        previous = p.last_child;
+        tree.nodes[parent]⚠️.last_child = id;
+    }
+    // Godot flattens nested Y-sort groups before alpha culling. The
+    // group's other members inherit the tint but pass their own cutoff.
+    let faint = state.modulate[3] < 0.007;
+    if faint && !(order.y_sort_enabled && group != id) {
+        state.visible = false;
+    }
+    let first = tree.indices.len;
+    let modulation = if order.y_sort_enabled && group == id {
+        owner_modulate(item.modulate, state.modulate)
+    } else {
+        state.modulate
+    };
+    if state.visible && modulation[3] >= 0.007 {
+        let base = tree.vertices.len as u32 by runtime_check();
+        let offset = (if resident < 0 {
+            tree.texels.len
+        } else {
+            resident
+        }) as! u32;
+        if resident < 0 {
+            tree.texels.append(list.texels);
+        }
+        let tint = multiply(modulation, state.self_modulate);
+        for v in list.vertices {
+            let image = [offset + v.image[0], v.image[1], v.image[2]];
+            tree.vertices.push(Vertex { point: xform(state.transform, v.point), color: multiply(tint, v.color),
+                uv: v.uv, image: image });
+        }
+        for i in list.indices {
+            tree.indices.push(base + i);
+        }
+    }
+    tree.nodes.push(Node { state: state, span: Span { z: z, first: first, end: tree.indices.len },
+        behind: order.behind, y_sort: order.y_sort_enabled,
+        group: group, sort_transform: sort_transform, sort_modulate: sort_modulate, previous: previous });
+    return id;
+} by runtime_check()
+
+struct Visit { id: i64, emit: bool = false }
+struct YItem { id: i64, y: f32, ordinal: i64 }
+fn y_before(a: YItem, b: YItem) -> bool / {} {
+    // Math::is_equal_approx compares relative to the left operand.
+    let tolerance = 0.00001f32 * max(1.0f32, abs(a.y));
+    if a.y == b.y || abs(a.y - b.y) < tolerance {
+        return a.ordinal < b.ordinal;
+    }
+    return a.y < b.y;
+}
+
+// A Y group includes its owner at local y=0. Only enabled children
+// contribute their descendants to the same sort. Other children resume
+// ordinary traversal at the position assigned to their whole subtree.
+fn push_y_group(tree: const Tree&, root_id: i64, stack: Visit[>..]&) {
+    var pending: i64[>..] = [root_id];
+    var items: YItem[>..] = [];
+    while pending.len > 0 {
+        let id = pending.pop();
+        let node = tree.nodes[id] by runtime_check();
+        if !node.state.visible {
+            continue;
+        }
+        items.push(YItem { id: id, y: node.sort_transform.origin[1], ordinal: items.len });
+        if node.y_sort {
+            var child = node.last_child;
+            while child >= 0 {
+                pending.push(child);
+                child = (tree.nodes[child] by runtime_check()).previous;
+            }
+        }
+    }
+    stable_sort(items) {
+        a, b => y_before(a, b)
+    };
+    while items.len > 0 {
+        let item = items.pop();
+        let node = tree.nodes[item.id] by runtime_check();
+        stack.push(Visit { id: item.id, emit: node.y_sort });
+    }
+}
+fn sorted_indices(tree: const Tree&, out: append u32[>..]&)
+    ensures out.len == old(out.len) + tree.indices.len;
+{
+    if tree.nodes.len == 0 {
+        return;
+    }
+    var stack: Visit[>..] = [Visit { id: 0 }];
+    var spans: Span[>..] = [];
+    while stack.len > 0 {
+        let visit = stack.pop();
+        let node = tree.nodes[visit.id] by runtime_check();
+        if !node.state.visible {
+            continue;
+        }
+        if visit.emit {
+            if node.span.first < node.span.end {
+                spans.push(node.span);
+            }
+            continue;
+        }
+        if node.y_sort {
+            push_y_group(tree, visit.id, stack);
+            continue;
+        }
+        // The stack reverses the sibling chain, preserving insertion order.
+        for behind in [false, true] {
+            if behind {
+                stack.push(Visit { id: visit.id, emit: true });
+            }
+            var child = node.last_child;
+            while child >= 0 {
+                if (tree.nodes[child] by runtime_check()).behind == behind {
+                    stack.push(Visit { id: child });
+                }
+                child = tree.nodes[child].previous;
+            }
+        }
+    }
+    stable_sort(spans) {
+        a, b => a.z < b.z
+    };
+    for span in spans {
+        out.append(tree.indices[span.first..span.end] by runtime_check());
+    }
+} by runtime_check()
+
+fn render_tree(shaders: Shaders, tree: const Tree&, width: u32, height: u32,
+    pixels: append u8[>..]&) -> graphics::Outcome / { graphics::Graphics } {
+    var indices: u32[>..] = [];
+    sorted_indices(tree, indices);
+    render_mesh(shaders, tree.frame, tree.vertices, indices, tree.texels, width, height, pixels, tree.viewport, tree.modulation)
+}

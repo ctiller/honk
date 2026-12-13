@@ -1,0 +1,387 @@
+// Retained Node2D hierarchy. IDs stay stable when nodes move. The first
+// node is the scene root. Unattached branches retain their local state.
+namespace canvas;
+import .tree;
+import math;
+
+struct Components {
+    rotation: f32, scale: f32[2], skew: f32,
+}
+
+fn decompose(t: Transform2D) -> Components / {} {
+    let det = t.x[0] * t.y[1] - t.x[1] * t.y[0];
+    let sign: f32 = if det < 0.0 {
+        -1.0
+    } else if det > 0.0 {
+        1.0
+    } else {
+        0.0
+    };
+    let sx: f32 = sqrt(t.x[0] * t.x[0] + t.x[1] * t.x[1]);
+    let sy: f32 = sqrt(t.y[0] * t.y[0] + t.y[1] * t.y[1]);
+    var dot: f32 = 0.0;
+    if sx != 0.0 && sy != 0.0 {
+        dot = (t.x[0] / sx) * (sign * (t.y[0] / sy)) + (t.x[1] / sx) * (sign * (t.y[1] / sy));
+    }
+    let angle: f32 = acos(clamp(dot, -1.0f32, 1.0f32));
+    return Components { rotation: atan2(t.x[1], t.x[0]), scale: [sx, sign * sy],
+        skew: angle - 1.5707963267948966f32 };
+}
+
+enum CanvasEffect { None, Modulate { color: f32[4] } }
+struct Node2D {
+    name_start: i64 = 0, name_len: i64 = 0,
+    item: Item = Item {},
+    order: Order = Order {},
+    drawing: i64 = -1,
+    effect: CanvasEffect = CanvasEffect.None,
+    components: Components = Components { rotation: 0.0, scale: [1.0; 2], skew: 0.0 },
+    dirty: bool = true,
+}
+
+// Setting a matrix invalidates the decomposed properties. As in Godot,
+// changing any property rebuilds both basis columns, even for position.
+fn set_transform(node: Node2D&, t: Transform2D) / {} {
+    node.item.transform = t;
+    node.dirty = true;
+}
+fn refresh(node: Node2D&) / {} {
+    if node.dirty {
+        node.components = decompose(node.item.transform);
+        node.dirty = false;
+    }
+}
+fn rebuild(node: Node2D&) / {} {
+    let c = node.components;
+    node.item.transform.x = [cos(c.rotation) * c.scale[0], sin(c.rotation) * c.scale[0]];
+    node.item.transform.y = [-sin(c.rotation + c.skew) * c.scale[1], cos(c.rotation + c.skew) * c.scale[1]];
+}
+fn set_position(node: Node2D&, position: f32[2]) / {} {
+    refresh(node);
+    node.item.transform.origin = position;
+    rebuild(node);
+}
+fn set_rotation(node: Node2D&, radians: f32) / {} {
+    refresh(node);
+    node.components.rotation = radians;
+    rebuild(node);
+}
+fn set_skew(node: Node2D&, radians: f32) / {} {
+    refresh(node);
+    node.components.skew = radians;
+    rebuild(node);
+}
+fn set_scale(node: Node2D&, scale: f32[2]) / {} {
+    refresh(node);
+    for i in 0..2 {
+        node.components.scale[i] = if abs(scale[i]) < 0.00001f32 {
+            0.00001f32
+        } else {
+            scale[i]
+        };
+    }
+    rebuild(node);
+}
+struct Branch {
+    node: Node2D,
+    parent: i64 = -1, first: i64 = -1, last: i64 = -1,
+    previous: i64 = -1, next: i64 = -1, children: i64 = 0,
+}
+struct Drawing {
+    vertex: i64, vertex_end: i64, index: i64, index_end: i64, texel: i64, texel_end: i64,
+    texture_owner: i64 = -1,
+}
+root struct SceneTree {
+    names: u8[>..] = [],
+    branches: Branch[>..] = [],
+    drawings: Drawing[>..] = [],
+    vertices: Vertex[>..] = [],
+    indices: u32[>..] = [],
+    texels: f32[4][>..] = [],
+}
+
+fn node_name(scene: const SceneTree&, id: i64) -> const u8[:] / {} {
+    let node = (scene.branches[id] by runtime_check()).node;
+    (scene.names[node.name_start..node.name_start + node.name_len] by runtime_check())
+}
+
+// Resolve a relative NodePath against the current links. Renumbering or
+// reparenting a sibling never invalidates the underlying node ID.
+fn get_node_or_null(scene: const SceneTree&, from: i64, path: const u8[:]) -> i64 / {} {
+    if !valid_node(scene, from) || path.len == 0 || (path[0] by runtime_check()) == '/' {
+        return -1;
+    }
+    var id = from;
+    for part in split(path, '/') {
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            id = (scene.branches[id] by runtime_check()).parent;
+        } else {
+            if part.len == 0 {
+                return -1;
+            }
+            id = (scene.branches[id] by runtime_check()).first;
+            while id >= 0 && node_name(scene, id) != part {
+                id = (scene.branches[id] by runtime_check()).next;
+            }
+        }
+        if id < 0 {
+            return -1;
+        }
+    }
+    return id;
+}
+
+// Commands are copied once and can be shared by several nodes or frames.
+// The drawing's indices and texture offsets remain relative to its slices.
+fn record(scene: SceneTree&, list: const Commands&) -> i64 / {} {
+    record_list(scene, DrawList { vertices: list.vertices, indices: list.indices, texels: list.texels }, -1)
+}
+fn record_list(scene: SceneTree&, list: DrawList, shared: i64) -> i64 / {} {
+    for i in list.indices {
+        if i >= list.vertices.len {
+            return -1;
+        }
+    }
+    let id = scene.drawings.len;
+    if shared < -1 || shared >= id {
+        return -1;
+    }
+    var start = scene.texels.len;
+    var owner = id;
+    if shared >= 0 {
+        let d = scene.drawings[shared];
+        if (d.texel_end - d.texel by runtime_check()) != list.texels.len {
+            return -1;
+        }
+        start = d.texel;
+        owner = d.texture_owner;
+    } else {
+        scene.texels.append(list.texels);
+    }
+    scene.drawings.push(Drawing {
+        vertex: scene.vertices.len, vertex_end: scene.vertices.len + list.vertices.len,
+        index: scene.indices.len, index_end: scene.indices.len + list.indices.len,
+        texel: start, texel_end: (start + list.texels.len by runtime_check()), texture_owner: owner,
+    });
+    scene.vertices.append(list.vertices);
+    scene.indices.append(list.indices);
+    return id;
+}
+fn new_node(scene: SceneTree&, node: Node2D) -> i64 / {} {
+    if node.drawing < -1 || node.drawing >= scene.drawings.len
+        || node.name_start < 0 || node.name_len < 0 || node.name_len > (scene.names.len - node.name_start by runtime_check())
+        || node.order.z < -4096 || node.order.z > 4096 {
+        return -1;
+    }
+    let id = scene.branches.len;
+    scene.branches.push(Branch { node: node });
+    return id;
+}
+fn valid_node(scene: const SceneTree&, id: i64) -> bool / {} {
+    id >= 0 && id < scene.branches.len
+}
+fn can_attach(scene: const SceneTree&, parent: i64, id: i64) -> bool / {} {
+    if !valid_node(scene, parent) || !valid_node(scene, id) || id == 0 {
+        return false;
+    }
+    if (scene.branches[id] by runtime_check()).first < 0 {
+        return parent != id;
+    }
+    var p = parent;
+    while p >= 0 {
+        if p == id {
+            return false;
+        }
+        p = (scene.branches[p] by runtime_check()).parent;
+    }
+    return true;
+}
+fn link_before(scene: SceneTree&, parent: i64, id: i64, next: i64) / {} {
+    let previous = if next < 0 {
+        (scene.branches[parent] by runtime_check()).last
+    } else {
+        (scene.branches[next] by runtime_check()).previous
+    };
+    scene.branches[id]⚠️.parent = parent;
+    scene.branches[id].next = next;
+    scene.branches[id].previous = previous;
+    if previous < 0 {
+        scene.branches[parent]⚠️.first = id;
+    } else {
+        scene.branches[previous]⚠️.next = id;
+    }
+    if next < 0 {
+        scene.branches[parent]⚠️.last = id;
+    } else {
+        scene.branches[next]⚠️.previous = id;
+    }
+    scene.branches[parent]⚠️.children += 1; by runtime_check()
+}
+fn add_child(scene: SceneTree&, parent: i64, id: i64) -> bool / {} {
+    if !can_attach(scene, parent, id) || (scene.branches[id] by runtime_check()).parent >= 0 {
+        return false;
+    }
+    link_before(scene, parent, id, -1);
+    return true;
+}
+fn remove_child(scene: SceneTree&, parent: i64, id: i64) -> bool / {} {
+    if !valid_node(scene, parent) || !valid_node(scene, id) {
+        return false;
+    }
+    let child = scene.branches[id] by runtime_check();
+    if child.parent != parent {
+        return false;
+    }
+    if child.previous < 0 {
+        scene.branches[parent]⚠️.first = child.next;
+    } else {
+        scene.branches[child.previous]⚠️.next = child.next;
+    }
+    if child.next < 0 {
+        scene.branches[parent]⚠️.last = child.previous;
+    } else {
+        scene.branches[child.next]⚠️.previous = child.previous;
+    }
+    scene.branches[parent]⚠️.children -= 1; by runtime_check()
+    scene.branches[id].parent = -1;
+    scene.branches[id].previous = -1;
+    scene.branches[id].next = -1;
+    return true;
+}
+fn move_child(scene: SceneTree&, parent: i64, id: i64, index: i64) -> bool / {} {
+    if !valid_node(scene, parent) {
+        return false;
+    }
+    let count = (scene.branches[parent] by runtime_check()).children;
+    let target = if index < 0 {
+        (count + index by runtime_check())
+    } else {
+        index
+    };
+    if target < 0 || target > count || !remove_child(scene, parent, id) {
+        return false;
+    }
+    var next = scene.branches[parent].first;
+    for i in 0..target {
+        if next < 0 {
+            break;
+        }
+        next = (scene.branches[next] by runtime_check()).next;
+    }
+    link_before(scene, parent, id, next);
+    return true;
+}
+
+// World queries use the unsnapped transforms, even for hidden nodes.
+fn global_transform(scene: const SceneTree&, id: i64) -> Transform2D / {} {
+    var path: i64[>..] = [];
+    var p = id;
+    while p >= 0 {
+        path.push(p);
+        p = (scene.branches[p] by runtime_check()).parent;
+    }
+    var result = Transform2D {};
+    while path.len > 0 {
+        let node = path.pop();
+        result = compose(result, (scene.branches[node] by runtime_check()).node.item.transform);
+    }
+    return result;
+}
+fn reparent(scene: SceneTree&, id: i64, parent: i64, keep_global_transform: bool = true) -> bool / {} {
+    if !can_attach(scene, parent, id) {
+        return false;
+    }
+    let old_parent = (scene.branches[id] by runtime_check()).parent;
+    if old_parent < 0 {
+        return false;
+    }
+    var local = scene.branches[id].node.item.transform;
+    if keep_global_transform {
+        let inverse, ok = affine_inverse(global_transform(scene, parent));
+        if !ok {
+            return false;
+        }
+        local = compose(inverse, global_transform(scene, id));
+    }
+    if old_parent != parent {
+        if !remove_child(scene, old_parent, id) {
+            return false;
+        }
+        link_before(scene, parent, id, -1);
+    }
+    if keep_global_transform {
+        set_transform(scene.branches[id].node, local);
+    }
+    return true;
+}
+
+struct PendingNode { id: i64, parent: i64, visible: bool = true }
+fn snapshot(scene: const SceneTree&, frame: Tree&) -> bool {
+    if scene.branches.len == 0 || frame.nodes.len != 0 {
+        return false;
+    }
+    // Only the first visible user of an image copies its texels into
+    // this frame. Tree order can change independently of drawing order.
+    var offsets: i64[>..] = [];
+    offsets.resize(scene.drawings.len, -1) by runtime_check();
+    var stack: PendingNode[>..] = [PendingNode { id: 0, parent: -1 }];
+    var active = false;
+    while stack.len > 0 {
+        let visit = stack.pop();
+        let branch = scene.branches[visit.id] by runtime_check();
+        let node = branch.node;
+        // CanvasModulate enters the canvas through tree visibility alone.
+        // Neither a layer mask nor alpha culling affects its membership.
+        let visible = visit.visible && node.item.visible;
+        if visible && !active {
+            match node.effect {
+                Modulate m => {
+                    frame.modulation = m.color;
+                    active = true;
+                },
+                None => {},
+            }
+        }
+        if node.drawing < -1 || node.drawing >= scene.drawings.len {
+            return false;
+        }
+        let d = if node.drawing >= 0 {
+            (scene.drawings[node.drawing] by runtime_check())
+        } else {
+            Drawing { vertex: 0, vertex_end: 0, index: 0, index_end: 0, texel: 0, texel_end: 0 }
+        };
+        let list = DrawList { vertices: (scene.vertices[d.vertex..d.vertex_end] by runtime_check()),
+            indices: (scene.indices[d.index..d.index_end] by runtime_check()), texels: (scene.texels[d.texel..d.texel_end] by runtime_check()) };
+        let owner = d.texture_owner;
+        let resident = if owner < 0 {
+            -1
+        } else {
+            (offsets[owner] by runtime_check())
+        };
+        let start = frame.texels.len;
+        let parent = add_list(frame, visit.parent, node.item, node.order, list, resident);
+        if parent < 0 {
+            return false;
+        }
+        if owner >= 0 && frame.texels.len > start {
+            offsets[owner]⚠️ = start;
+        }
+        var child = branch.last;
+        while child >= 0 {
+            stack.push(PendingNode { id: child, parent: parent, visible: visible });
+            child = (scene.branches[child] by runtime_check()).previous;
+        }
+    }
+    return true;
+}
+fn render_scene(shaders: Shaders, scene: const SceneTree&, viewport: Viewport, width: u32, height: u32,
+    pixels: append u8[>..]&) -> graphics::Outcome / { graphics::Graphics } {
+    var frame = Tree { viewport: viewport };
+    if !snapshot(scene, frame) {
+        return graphics::Outcome { status: graphics::Status.InvalidGeometry };
+    }
+    render_tree(shaders, frame, width, height, pixels)
+}
