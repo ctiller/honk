@@ -38,4 +38,3 @@ Answers each milestone needs: 1, `privileged-instructions`,
 [GAPS.md](GAPS.md)); 2, `address-to-reference`; 4, Craig's view of [HANDOVER.md](HANDOVER.md) and
 Q13; 5, Q8 and Q12; 6, Q6, `handler-storage-between-threads`, and an
 Intel host with nested KVM or real hardware for VMX; 8, Q9.
-

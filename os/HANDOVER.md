@@ -6,11 +6,11 @@ Proposal for Q5, meeting Q4 and Q10. A **blackout** of a VM is an interval
 in which the handover keeps all its vCPUs from running guest code, stopped
 or waiting; the target is that each lasts under 1 ms, independent of how
 many VMs there are and how much memory they hold. A VM is **degraded**
-while some of its exits wait for the handover, each stalling the vCPU that
-made it while the others run; how long is said under Sequence. Updating
-the kernel is a privileged operation: a `KernelUpdate` capability, granted
-to the VM that develops the kernel (DESIGN.md §4), which passes the new
-image.
+while the handover stalls some of its vCPUs (an exit waiting, or a slice
+of the handover's work displacing it) while the others run; how long is
+said under Sequence. Updating the kernel is a privileged operation: a
+`KernelUpdate` capability, granted to the VM that develops the kernel
+(DESIGN.md §4), which passes the new image.
 
 ## State moves as a program
 
@@ -66,26 +66,26 @@ image.
 
 The **window** runs from step 2 to step 4: the global module's run plus
 every VM's move, divided by how many moves run at once. It grows with the
-number of VMs, their records and their mapped memory. Within it, exits
-needing a global change wait until it ends, and a VM whose changes did not
-shrink has its own-shard exits held as above. A VM is degraded while some
-of its vCPUs wait so.
+number of VMs, their records and their mapped memory, and stays open while
+a VM whose changes do not shrink keeps its move from ending. Within it,
+exits needing a global change wait until it ends, and a VM whose changes
+did not shrink has its own-shard exits held as above.
 
-A VM's blackouts are then part 2, the holds above and the slices below,
-each under 1 ms, with one exception: a VM all of whose vCPUs wait for a
-global change (a one-vCPU VM making one such exit) is in a blackout until
-the window ends, which grows with the window. Keeping that short, or
-letting global changes go on through the window, is for milestone 4's
-measurements to settle.
+A VM's blackouts are then part 2, the holds above and the slices below.
+Each stalls a vCPU for under 1 ms, and a vCPU so stalled runs guest code
+before the handover stalls it again, so its stalls never join; an interval
+with every vCPU stalled ends when the first resumes, so it too is under
+1 ms. The exception: a VM all of whose vCPUs wait for a global change (a
+one-vCPU VM making one such exit) is in a blackout until the window ends,
+which grows with the window. Keeping that short, or letting global changes
+go on through the window, is for milestone 4's measurements to settle.
 
 Guest time keeps running (Q4): the TSC is not stopped, and a vCPU's timer
 due while it is stopped or waiting fires when it runs again, late by that
 stall. The handover's own work (loading the image, the global module, each
-part 1) runs in slices shorter than 1 ms, each followed by a vCPU run; on
-a CPU with no spare time, each slice stalls the vCPU it displaces, and is
-a blackout of its VM when that VM has no other vCPU running. While both
-images run, each CPU runs whichever image holds the VM it was running;
-which takes interrupts that belong to no VM (the kernel's timer, IPIs) is
-settled when milestone 4 is built. Milestone 4 measures each VM's blackout
-and the degraded span.
-
+part 1) runs in slices shorter than 1 ms; on a CPU with no spare time,
+each slice stalls the vCPU it displaces, and is a blackout of its VM when
+that VM has no other vCPU running. While both images run, each CPU runs
+whichever image holds the VM it was running; which takes interrupts that
+belong to no VM (the kernel's timer, IPIs) is settled when milestone 4 is
+built. Milestone 4 measures each VM's blackout and the degraded span.
