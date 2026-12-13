@@ -424,3 +424,113 @@ fn enforce_acceptance_test_frontmatter_links() {
         );
     }
 }
+
+#[test]
+fn enforce_baseline_sections() {
+    let root = repo_root();
+    let impls = ["honk0", "honkc", "honki"];
+    let order = ["shared", "lag", "unsound", "incomplete"];
+    let mut entries: HashMap<&str, HashMap<String, String>> = HashMap::new();
+
+    for name in impls {
+        let path = root.join("tests/baseline").join(format!("{name}.txt"));
+        let text = fs::read_to_string(&path).expect("read baseline");
+        let mut cur: Option<usize> = None;
+        let mut map = HashMap::new();
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(sec) = line.strip_prefix("## ") {
+                let sec = sec.trim();
+                let idx = order.iter().position(|s| *s == sec).unwrap_or_else(|| {
+                    panic!("{}: unknown baseline section `## {sec}`", path.display())
+                });
+                if let Some(prev) = cur {
+                    assert!(
+                        idx > prev,
+                        "{}: section `## {sec}` out of order",
+                        path.display()
+                    );
+                }
+                cur = Some(idx);
+                continue;
+            }
+            if line.starts_with('#') {
+                continue;
+            }
+            let sec_idx = cur.unwrap_or_else(|| {
+                panic!(
+                    "{}: entry `{line}` precedes any `## ` section",
+                    path.display()
+                )
+            });
+            let case = line.strip_prefix("native: ").unwrap_or(line).trim();
+            assert!(
+                root.join(case).is_file(),
+                "{}: missing case `{case}`",
+                path.display()
+            );
+            assert!(
+                map.insert(case.to_string(), order[sec_idx].to_string())
+                    .is_none(),
+                "{}: duplicate entry `{case}`",
+                path.display()
+            );
+        }
+        entries.insert(name, map);
+    }
+
+    for name in impls {
+        for (case, sec) in &entries[name] {
+            let content = fs::read_to_string(root.join(case)).expect("read case");
+            let fm = honk0::frontmatter::split_frontmatter(&content)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            let is_reject = fm.expect.as_deref() == Some("reject");
+            let is_tool = fm.expect.as_deref() == Some("tool");
+            let honk0_runs_tool = fm
+                .command
+                .as_deref()
+                .is_none_or(honk0::tool_cases::in_subset);
+            let parse_only = content.contains("// parse-only:");
+            let in_all = impls.iter().all(|o| entries[o].contains_key(case));
+            let must_be_lag = !in_all
+                && (!entries["honkc"].contains_key(case)
+                    || (is_tool && honk0_runs_tool && !entries["honk0"].contains_key(case))
+                    || (!is_tool
+                        && is_reject
+                        && match fm.phase.as_deref() {
+                            Some("parse") => impls.iter().any(|o| !entries[o].contains_key(case)),
+                            Some("typecheck") => {
+                                !entries["honki"].contains_key(case)
+                                    || (!parse_only && !entries["honk0"].contains_key(case))
+                            }
+                            _ => false,
+                        }));
+
+            if in_all {
+                assert_eq!(
+                    sec, "shared",
+                    "tests/baseline/{name}.txt: `{case}` is in all baselines so belongs in `## shared`, found `## {sec}`"
+                );
+            } else {
+                assert_ne!(
+                    sec, "shared",
+                    "tests/baseline/{name}.txt: `{case}` is missing from another baseline so cannot be in `## shared`"
+                );
+                if must_be_lag {
+                    assert_eq!(
+                        sec, "lag",
+                        "tests/baseline/{name}.txt: `{case}` passes another implementation with all phases checked so belongs in `## lag`, found `## {sec}`"
+                    );
+                } else if sec == "unsound" {
+                    assert!(
+                        is_reject,
+                        "tests/baseline/{name}.txt: non-rejection `{case}` cannot be in `## unsound`"
+                    );
+                }
+            }
+        }
+    }
+}

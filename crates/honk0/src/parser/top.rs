@@ -394,6 +394,7 @@ impl<'a, 'b> Parser<'a, 'b> {
     ) -> NodeId {
         let first_type = self.ast.types.len();
         let doc = self.lex.leading_doc.clone();
+        let saved_by = std::mem::replace(&mut self.in_by, false);
         self.expect(TType::Struct);
         let name_loc = self.loc();
         self.no_local_namespace(is_local);
@@ -439,6 +440,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             self.expect(TType::RCurly);
         }
         let end = self.prev_loc();
+        self.in_by = saved_by;
         self.current_generics.truncate(saved);
         let outer = if is_local {
             self.current_generics.clone()
@@ -496,6 +498,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         let qname = Ast::qualified_name(&ns, &name);
 
         let saved = self.current_generics.len();
+        let saved_by = std::mem::replace(&mut self.in_by, false);
         let generics = self.parse_generic_params();
         self.expect(TType::LCurly);
         let mut variants = Vec::new();
@@ -553,6 +556,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
         self.expect(TType::RCurly);
         let end = self.prev_loc();
+        self.in_by = saved_by;
         self.current_generics.truncate(saved);
         let outer = if is_local {
             self.current_generics.clone()
@@ -609,10 +613,12 @@ impl<'a, 'b> Parser<'a, 'b> {
         let qname = Ast::qualified_name(&ns, &name);
         let first_type = self.ast.types.len();
         let saved = self.current_generics.len();
+        let saved_by = std::mem::replace(&mut self.in_by, false);
         let generics = self.parse_generic_params();
         self.expect(TType::Assign);
         let ty = self.parse_type(false);
         self.expect(TType::Semi);
+        self.in_by = saved_by;
         let end = self.prev_loc();
         self.current_generics.truncate(saved);
         let outer = if is_local {

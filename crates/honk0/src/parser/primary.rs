@@ -691,7 +691,9 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.ast.drop_since(mark);
             }
         }
+        let saved_by = std::mem::replace(&mut self.in_by, false);
         let body = self.parse_block_body(line);
+        self.in_by = saved_by;
         let id = self.ast.new_node(
             NodeKind::FunVal {
                 params,

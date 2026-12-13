@@ -279,6 +279,7 @@ impl Parser<'_, '_> {
 
     pub fn parse_calc(&mut self, line: Line) -> NodeId {
         self.advance();
+        let saved_by = std::mem::replace(&mut self.in_by, false);
         self.expect(TType::LCurly);
         let mut steps = Vec::new();
         while self.lex.token != TType::RCurly && self.lex.token != TType::Eof {
@@ -338,6 +339,7 @@ impl Parser<'_, '_> {
             });
         }
         self.expect(TType::RCurly);
+        self.in_by = saved_by;
         if self.lex.token == TType::Semi {
             self.advance();
             self.reject_redundant_evidence();

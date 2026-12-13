@@ -41,10 +41,11 @@ R = Path(__file__).resolve().parents[2]
 TOPKW = {"fn", "struct", "enum", "type", "let", "atomic", "import", "namespace",
          "capability", "handler", "proof", "program", "extern", "export", "pub",
          "spec", "verified", "tracked", "root", "property"}
-CONTEXTUAL = {"result", "it", "self", "old", "forall", "exists", "with", "excl", "append",
+CONTEXTUAL = {"result", "it", "self", "old", "forall", "exists", "use", "with", "excl", "append",
               "disjoint", "tracked", "effect", "capability", "handler", "proof", "spec", "by",
               "requires", "ensures", "decreases", "invariant", "program", "unwind", "resume",
               "become", "atomic", "root", "pub", "calc", "reveal", "hide", "stack", "from",
+              "where", "super", "fields", "variants", "types", "int", "nat", "real", "build",
               "upto", "property", "verified", "discharge", "sorry", "fuzz", "runtime_check", "std"}
 CYCLE = """
 fn zz_rot(zz_a: const u8[:], zz_b: const u8[:], zz_c: const u8[:], zz_d: const u8[:], zz_e: const u8[:], zz_g: const u8[:], zz_h: const u8[:], zz_i: const u8[:], zz_j: const u8[:], zz_k: const u8[:], zz_n: i64) -> const u8[:] {

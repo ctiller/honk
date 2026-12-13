@@ -111,6 +111,7 @@ impl Parser<'_, '_> {
         } else {
             // (a body block's `by` is the proof's evidence, read below, not
             // evidence on the block)
+            let saved_by = std::mem::replace(&mut self.in_by, false);
             let mut prop = if self.lex.token == TType::LCurly {
                 self.parse_block_expr()
             } else {
@@ -139,6 +140,7 @@ impl Parser<'_, '_> {
             };
             body = Some(b);
             contracts.extend(self.parse_contracts(false));
+            self.in_by = saved_by;
             if self.at_evidence() {
                 self.advance();
                 by_block = Some(self.parse_by_block());

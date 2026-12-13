@@ -2,32 +2,40 @@
 // contract holds, which runtime_check() cannot discharge (targets §5.2).
 namespace hchk;
 import syntax.ast;
+import syntax.token;
 import .types;
 import .decls;
 import .expr;
+
+fn quant_binder_ty(g: Prog&, a: hast::Ast&, src: const u8[:], ty: i64) -> i64 {
+    match a.types[ty].t {
+        Array x => {
+            match x.kind {
+                Fixed => {},
+                _ => {
+                    return mk(g, TK.Slice, resolve(g, a, src, x.elem), 1);
+                },
+            }
+        },
+        _ => {},
+    }
+    return resolve(g, a, src, ty);
+}
 
 // A quantifier (proofs §4.1): its binders in scope, its body a bool. A
 // binder of a type with unboundedly many values (an array without a fixed
 // length, a slice) makes it unbounded (nx = 1): no run decides it (targets §5.2).
 fn check_quant(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, binders: hast::List, body: i64) -> i64 {
     let mark = g.scopes.len;
+    let qbase = g.qtys.len;
+    g.naux[e] = qbase + 1;
+    for k in 0..binders.n {
+        g.qtys.push(g.t_unit);
+    }
     for i in 0..binders.n {
         let p = a.params[hast::at(a, binders, i)];
-        var t = -1;
-        match a.types[p.ty].t {
-            Array x => {
-                match x.kind {
-                    Fixed => {},
-                    _ => {
-                        t = mk(g, TK.Slice, resolve(g, a, src, x.elem), 1);
-                    },
-                }
-            },
-            _ => {},
-        }
-        if t < 0 {
-            t = resolve(g, a, src, p.ty);
-        }
+        g.qtys[qbase + i] = resolve(g, a, src, p.ty);
+        let t = quant_binder_ty(g, a, src, p.ty);
         let k = g.types[t].k;
         if k == TK.Slice || k == TK.Str {
             g.nx[e] = 1;
@@ -154,4 +162,238 @@ fn quant_evidence(g: Prog&, a: hast::Ast&, q: i64, rc: i64, what: const u8[:]) {
     var m: u8[>..] = [];
     format(m, f"runtime_check cannot discharge {what} with a quantifier");
     error(g, a.nodes[rc].pos, m);
+}
+
+// Appends the `exists` binder types of claim expression c to Prog.use_tys.
+fn collect_exists(g: Prog&, a: hast::Ast&, src: const u8[:], c: i64) {
+    if c < 0 {
+        return;
+    }
+    match a.nodes[c].e {
+        Quant q => {
+            if !q.all {
+                let qb = g.naux[c] - 1;
+                for i in 0..q.binders.n {
+                    if qb >= 0 && qb + i < g.qtys.len {
+                        g.use_tys.push(g.qtys[qb + i]);
+                    } else {
+                        let p = a.params[hast::at(a, q.binders, i)];
+                        let gh = g.ghost;
+                        g.ghost = true;
+                        let wt = resolve(g, a, src, p.ty);
+                        g.ghost = gh;
+                        g.use_tys.push(wt);
+                    }
+                }
+            }
+            collect_exists(g, a, src, q.body);
+        },
+        Block b => {
+            collect_exists(g, a, src, b.tail);
+        },
+        ProofBy p => {
+            collect_exists(g, a, src, p.expr);
+        },
+        Binary b => {
+            if b.op == htok::Kind.AndAnd || b.op == htok::Kind.OrOr {
+                collect_exists(g, a, src, b.lhs);
+                collect_exists(g, a, src, b.rhs);
+            }
+        },
+        If x => {
+            collect_exists(g, a, src, x.then_b);
+            collect_exists(g, a, src, x.else_b);
+        },
+        _ => {},
+    }
+}
+
+// Appends `exists` binder types from obligations expression e raises directly
+// (callee `requires` andparameter/cast refinements, proofs §4.8) to Prog.use_tys.
+fn collect_expr_exists(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) {
+    if e < 0 {
+        return;
+    }
+    match a.nodes[e].e {
+        Quant _ => {
+            collect_exists(g, a, src, e);
+        },
+        Call c => {
+            for i in 0..c.args.n {
+                collect_expr_exists(g, a, src, hast::at(a, c.args, i));
+            }
+            if (g.nres[e] == R_FN || g.nres[e] == R_METHOD) && g.naux[e] >= 0 && g.naux[e] < g.fns.len {
+                let fi = g.fns[g.naux[e]];
+                if fi.decl >= 0 {
+                    match a.decls[fi.decl].d {
+                        Fn x => {
+                            for i in 0..x.f.params.n {
+                                let p = a.params[hast::at(a, x.f.params, i)];
+                                let pred, _ = refinement(g, a, src, p.ty);
+                                collect_exists(g, a, src, pred);
+                            }
+                            for i in 0..x.f.contracts.n {
+                                let ct = a.contracts[hast::at(a, x.f.contracts, i)];
+                                if ct.kind == hast::ContractKind.Requires {
+                                    collect_exists(g, a, src, ct.expr);
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        },
+        As c => {
+            collect_expr_exists(g, a, src, c.expr);
+            let pred, _ = refinement(g, a, src, c.ty);
+            collect_exists(g, a, src, pred);
+        },
+        Unary u => {
+            collect_expr_exists(g, a, src, u.expr);
+        },
+        Excl u => {
+            collect_expr_exists(g, a, src, u.expr);
+        },
+        Binary b => {
+            collect_expr_exists(g, a, src, b.lhs);
+            collect_expr_exists(g, a, src, b.rhs);
+        },
+        Dot d => {
+            collect_expr_exists(g, a, src, d.obj);
+        },
+        Index x => {
+            collect_expr_exists(g, a, src, x.obj);
+            collect_expr_exists(g, a, src, x.idx);
+        },
+        Slice x => {
+            collect_expr_exists(g, a, src, x.obj);
+            collect_expr_exists(g, a, src, x.lo);
+            collect_expr_exists(g, a, src, x.hi);
+        },
+        ArrayLit l => {
+            for i in 0..l.elems.n {
+                collect_expr_exists(g, a, src, hast::at(a, l.elems, i));
+            }
+            collect_expr_exists(g, a, src, l.fill);
+            collect_expr_exists(g, a, src, l.count);
+        },
+        StructLit s => {
+            for i in 0..s.inits.n {
+                collect_expr_exists(g, a, src, a.inits[hast::at(a, s.inits, i)].val);
+            }
+        },
+        _ => {},
+    }
+}
+
+fn run_by_with_uses(g: Prog&, a: hast::Ast&, src: const u8[:], lo: i64, evid: i64) {
+    let olo = g.use_lo;
+    let ohi = g.use_hi;
+    let ocur = g.use_cur;
+    g.use_lo = lo;
+    g.use_hi = g.use_tys.len;
+    g.use_cur = lo;
+    g.sctx++;
+    g.in_by++;
+    check(g, a, src, evid, -1);
+    g.in_by--;
+    g.sctx--;
+    g.use_lo = olo;
+    g.use_hi = ohi;
+    g.use_cur = ocur;
+}
+
+fn check_claim_by(g: Prog&, a: hast::Ast&, src: const u8[:], claim: i64, evid: i64) {
+    let lo = g.use_tys.len;
+    collect_exists(g, a, src, claim);
+    run_by_with_uses(g, a, src, lo, evid);
+}
+
+fn check_fn_by(g: Prog&, a: hast::Ast&, src: const u8[:], fd: hast::FnDecl) {
+    let lo = g.use_tys.len;
+    if fd.kind == hast::FnKind.Proof && fd.body >= 0 {
+        collect_exists(g, a, src, fd.body);
+    }
+    for i in 0..fd.contracts.n {
+        let ct = a.contracts[hast::at(a, fd.contracts, i)];
+        if ct.kind == hast::ContractKind.Ensures {
+            collect_exists(g, a, src, ct.expr);
+        }
+    }
+    run_by_with_uses(g, a, src, lo, fd.evid);
+}
+
+fn check_expr_by(g: Prog&, a: hast::Ast&, src: const u8[:], expr: i64, evid: i64) {
+    let lo = g.use_tys.len;
+    collect_expr_exists(g, a, src, expr);
+    run_by_with_uses(g, a, src, lo, evid);
+}
+
+fn collect_dreq_exists(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64) {
+    if t < 0 {
+        return;
+    }
+    let u = g.types[settle(g, t)];
+    match u.k {
+        Struct => {
+            collect_exists(g, a, src, g.structs[u.a].dreq);
+        },
+        Variant => {
+            collect_exists(g, a, src, g.vars[g.enums[u.a].first + u.b].dreq);
+        },
+        Enum => {
+            for v in 0..g.enums[u.a].n {
+                collect_exists(g, a, src, g.vars[g.enums[u.a].first + v].dreq);
+            }
+        },
+        _ => {},
+    }
+}
+
+fn check_stmt_by(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, evid: i64) {
+    let lo = g.use_tys.len;
+    match a.nodes[e].e {
+        Contract c => {
+            collect_exists(g, a, src, c.expr);
+        },
+        Discharge d => {
+            collect_dreq_exists(g, a, src, g.nty[d.name]);
+        },
+        Assign x => {
+            for i in 0..x.lhs.n {
+                let l = hast::at(a, x.lhs, i);
+                collect_expr_exists(g, a, src, l);
+                collect_dreq_exists(g, a, src, g.nty[l]);
+            }
+            for i in 0..x.rhs.n {
+                collect_expr_exists(g, a, src, hast::at(a, x.rhs, i));
+            }
+        },
+        IncDec x => {
+            collect_expr_exists(g, a, src, x.lhs);
+        },
+        _ => {},
+    }
+    run_by_with_uses(g, a, src, lo, evid);
+}
+
+// Typechecks `use e;` against the next `exists` binder of the enclosing `by`
+// block's obligation (proofs §4.1, language §14.1).
+fn check_use(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, w: i64) -> i64 {
+    if g.use_cur >= g.use_hi {
+        check(g, a, src, w, -1);
+        if !failed(g) {
+            error(g, a.nodes[e].pos, "use has no matching exists binder");
+        }
+        return g.t_unit;
+    }
+    let bt = g.use_tys[g.use_cur];
+    g.use_cur++;
+    let gh = g.ghost;
+    g.ghost = true;
+    expect(g, a, src, w, bt);
+    g.ghost = gh;
+    consume(g, a, src, w);
+    return g.t_unit;
 }

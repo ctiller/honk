@@ -172,7 +172,10 @@ impl<'a, 'b> Parser<'a, 'b> {
             let excl = self.parse_excl_clause();
             let mcontracts = self.parse_contracts(true);
             let default = if self.lex.token == TType::LCurly {
-                Some(self.parse_block_expr())
+                let saved_by = std::mem::replace(&mut self.in_by, false);
+                let b = self.parse_block_expr();
+                self.in_by = saved_by;
+                Some(b)
             } else {
                 // A contract's own `;` may end the member.
                 if mcontracts.is_empty() || self.lex.token == TType::Semi {
@@ -297,7 +300,9 @@ impl<'a, 'b> Parser<'a, 'b> {
         let params = self.parse_params();
         let _ = self.parse_rets();
         let _ = self.parse_contracts(true);
+        let saved_by = std::mem::replace(&mut self.in_by, false);
         let body = self.parse_block_expr();
+        self.in_by = saved_by;
         if !is_effect {
             self.no_exits(body);
         }

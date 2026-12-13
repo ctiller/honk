@@ -110,6 +110,8 @@ def judge(rt, rel, keys):
         shutil.rmtree(cwd, ignore_errors=True)
     out = p.stdout.replace(b"\r\n", b"\n")
     err = p.stderr.replace(b"\r\n", b"\n")
+    if p.returncode == 2 and b"outside honki's scope" in err:
+        return "outside", err.decode(errors="replace").strip().splitlines()[-1][:160]
     if p.returncode == 2 and (b"not defined by honki yet" in err or b"honki does not define this yet" in err):
         return "undefined", err.decode(errors="replace").strip().splitlines()[-1][:160]
     if "stdout" in keys and out != keys["stdout"]:
@@ -137,7 +139,7 @@ def main():
     count = {}
     for _, verdict, _ in results:
         count[verdict] = count.get(verdict, 0) + 1
-    print("reference_suite: " + ", ".join(f"{count.get(k, 0)} {k}" for k in ("pass", "fail", "undefined", "timeout", "unread"))
+    print("reference_suite: " + ", ".join(f"{count.get(k, 0)} {k}" for k in ("pass", "fail", "undefined", "outside", "timeout", "unread"))
           + f" of {len(results)} ok cases")
     if a.list:
         for rel, verdict, why in results:
