@@ -133,7 +133,7 @@ struct idt_entry {
     u32 off2, zero;
 } __attribute__((packed));
 static struct idt_entry idt[256] __attribute__((aligned(16)));
-extern char isr_timer[], isr_fault[], isr_nmi[];
+extern char isr_timer[], isr_fault[], isr_nmi[], isr_spurious[];
 __asm__(".globl isr_timer\n"
         "isr_timer:\n"
         "  push %rax; push %rcx; push %rdx\n"
@@ -141,6 +141,10 @@ __asm__(".globl isr_timer\n"
         "  pop %rdx; pop %rcx; pop %rax\n"
         "  iretq\n"
         /* an NMI the host takes after an NMI exit: nothing to do */
+        /* the APIC's spurious vector takes no EOI */
+        ".globl isr_spurious\n"
+        "isr_spurious:\n"
+        "  iretq\n"
         ".globl isr_nmi\n"
         "isr_nmi:\n"
         "  iretq\n"
@@ -168,6 +172,7 @@ u64 host_setup(u64 host_vmcb, u64 hsave) {
     __asm__ volatile("mov %%cs, %0" : "=r"(cs));
     for (int v = 0; v < 256; v++) set_gate(v, v < 32 ? (void *)isr_fault : (void *)isr_timer, cs);
     set_gate(2, isr_nmi, cs);
+    set_gate(0xff, isr_spurious, cs);
     struct {
         u16 lim;
         u64 base;

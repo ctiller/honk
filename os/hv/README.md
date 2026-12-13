@@ -22,7 +22,7 @@ static busybox. Both scripts list their variables. The guest's `/init`
 ([tools/init](tools/init)) prints what it sees, sleeps a second on the
 emulated timer, and writes 0x2a to port 0xf4. The hypervisor stops on
 that write, so QEMU exits 85. With Ubuntu's 6.17 kernel, `/init` starts
-under 0.9 s into guest time, and the whole run takes about 45,000 exits.
+about 0.9 s into guest time, and the whole run takes about 45,000 exits.
 
 ## What runs where
 
@@ -48,10 +48,14 @@ under 0.9 s into guest time, and the whole run takes about 45,000 exits.
   Firmware's identity page tables stay in use, and the host keeps no frame
   allocator.
 * The guest reads host MSRs directly (writes are intercepted), so it sees
-  hardware it is not given. Addresses outside its memory map to one
+  hardware it is not given. INVD is intercepted and skipped. Addresses outside its memory map to one
   scratch page (Linux reads AMD's FCH at 0xfed80000).
-* The hardware operations in [hw.honk](hw.honk) are ordinary `extern fn`s
-  performing `Foreign`: the slice takes no answer to
-  [privileged-instructions](../../docs/findings/privileged-instructions.md).
+* The privileged instructions sit in C and assembly stubs behind ordinary
+  `extern fn`s performing `Foreign` ([hw.honk](hw.honk)): the first route
+  of [privileged-instructions](../../docs/findings/privileged-instructions.md),
+  without its trusted `/ {}` row. Language §7.10 already allows that, so
+  it needs no stand-in.
+* The guest's XCR0 (XSETBV is not intercepted) stays in the CPU while the
+  host runs; the host uses no vector registers, so nothing depends on it.
 * Ubuntu's kernel boots with `acpi=off noapic nolapic`: the guest has no
   APIC, ACPI, PCI or virtio, so no disk or network (milestone 5).
