@@ -69,7 +69,7 @@ is built.
 
 * The **global shard**: the CPU table, the shard directory, and who owns
   each device and frame *range* (one VM, or the kernel). VMs start while
-  the system runs, so it grows (Q10); a handover moves it in a window
+  the system runs, so it grows (Q10, as read); a handover moves it in a window
   ([HANDOVER.md](HANDOVER.md)) whose length grows with it.
 * A **VM shard** holds all of one VM: its records (`Vm`, `Vcpu`, `Grant`,
   device state), its control blocks, nested page tables, IOMMU domain
@@ -83,8 +83,8 @@ is built.
   kernel's scratch (below), but never another VM's shard directly; X's
   shard holds X's nested page and IOMMU tables, which can name any frame,
   so isolation also rests on the code writing them (the invariant below).
-  A switch writes the page-table base; with PCID it flushes nothing,
-  without it (as on the development host) only the per-VM, non-global part.
+  A switch writes the page-table base; with PCID it flushes nothing, else
+  (as on the development host) only the per-VM, non-global part.
 * **Kernel scratch**: the image's writable data (`atomic` globals) and each
   CPU's stacks and thread-local storage, started afresh by a handover, so
   nothing that must survive lives there.
@@ -157,9 +157,9 @@ revocation started while handling one VM changes another VM's shard, which
 Proposed in [HANDOVER.md](HANDOVER.md), for Q5: each image writes its
 state as a WebAssembly module calling the next image's hooks, VMs move
 separately, several at once, and hardware tables and guest memory stay in
-place. A VM's blackout is then the last step of its own move, unless at
-some point every one of its vCPUs waits for the handover; HANDOVER.md
-says when, and how long VMs are degraded.
+place. Each blackout of a VM (an interval with all its vCPUs kept from
+running) then lasts under 1 ms, unless all its vCPUs wait for a global
+change; HANDOVER.md says when, and how long VMs are degraded.
 
 ## 4. Base guest and self-hosting
 

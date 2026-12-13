@@ -30,9 +30,9 @@ instead (GAPS.md).
   DESIGN.md §1 (The kernel never fails), §2.
 * **Q10. Limits**: "we can start new vms -- the 1ms O(1) is about blackout
   time -- how long do the vms become degraded". Read as: VMs start while
-  the system runs, so global state may grow; the 1 ms O(1) bound is on the
-  time a VM is stopped (blackout), and the design must say how long VMs run
-  degraded. DESIGN.md §1 (Shards), §3.
+  the system runs, so global state may grow; the 1 ms O(1) bound is on
+  each interval a VM is stopped (a blackout), and the design must say how
+  long VMs run degraded. DESIGN.md §1 (Shards), §3.
 * **Q11. Shard representation**: "see previous answers". Derived from Q5:
   the next image rebuilds state by running a program, never reading the
   last image's records, so each image picks its own representation.

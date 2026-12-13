@@ -18,10 +18,10 @@ host.
    checked.
 4. **Handover**: a guest counting on a port keeps counting across a
    handover into the same image, then a second build, and back by
-   rollback; each VM's blackout, measured under KVM, stays under 1 ms and
-   flat from 1 to 20 VMs and across guest memory sizes, for guests making
-   no exit that needs a global change, and how long VMs are degraded is
-   reported.
+   rollback; each blackout of each VM, measured under KVM, lasts under
+   1 ms, flat from 1 to 20 VMs and across guest memory sizes, for guests
+   making no exit that needs a global change, and how long VMs are
+   degraded is reported.
 5. **Delegation, service VMs and the base guest**: grants, revocation and
    ejection for frames and devices behind the emulated IOMMU; a storage
    service VM backing an application OS's disk; the base guest boots with
