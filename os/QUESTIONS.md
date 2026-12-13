@@ -80,9 +80,10 @@ revoked resource before it is ejected (Q7)?
 1. Beyond the `KernelUpdate` capability, what checks a new image before
    the handover: a signature, a proof artifact the old kernel checks, or
    nothing more?
-2. When a VM's move fails (HANDOVER.md), is that VM stopped, left on the
-   old image, or is the whole handover rolled back? Does a rejected module
-   get repaired, or only rejected?
+2. When the global move fails (HANDOVER.md), does every VM stay on the old
+   image? When a VM's move fails, is that VM stopped, left on the old
+   image, or is the whole handover rolled back? Does a rejected module get
+   repaired, or only rejected?
 3. When does a handover commit, so the old image and its state are freed:
    once every VM has moved, after a probation period, or when the VM that
    asked for it says so? What else rolls it back: a watchdog, the asking

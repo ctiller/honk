@@ -26,8 +26,8 @@ host.
    ejection for frames and devices behind the emulated IOMMU; a storage
    service VM backing an application OS's disk; the base guest boots with
    disk, network and console, and survives a handover.
-6. **Several CPUs and VMs**, the VMX handler of `Vcpu`, and the isolation
-   invariant proved.
+6. **Several CPUs**: VMs whose vCPUs run on several CPUs, the VMX handler
+   of `Vcpu`, and the isolation invariant proved.
 7. **Workloads**: in the base guest, cargo builds honk0, honkc builds
    itself, and the agent CLI runs against its network API.
 8. **Self-hosting**: the base guest builds the kernel and itself, tests the

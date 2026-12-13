@@ -7,7 +7,7 @@ Status: proposal for review. The OS is its own project. From Craig:
   and guests and library OSes get direct access to what they are delegated.
 * Serializable state, so the host boots a new kernel without restarting its
   VMs (a **handover**), with a rollback. The O(1), under-1 ms ideal is a
-  target, and it bounds the time a VM is stopped (Q4, Q10).
+  target, and it bounds each interval a VM is stopped (Q4, Q10).
 * Shard things: a separate address space (mm) per VM in the kernel, to
   isolate its state across a handover.
 * A base guest, compatible with the Linux ABI, that runs the coding-agent

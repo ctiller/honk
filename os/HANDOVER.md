@@ -28,8 +28,10 @@ image.
   reverse, the newer image emitting for the older image's hooks.
 * Each hook checks its arguments against the receiver's invariants (no
   frame held twice, tables agreeing with grants), and the interpreter
-  bounds a module's instructions and memory, so a wrong module fails the
-  move it carries. What follows a failed move is Q13.
+  bounds a module's instructions and memory, so a module that breaks an
+  invariant or a bound fails the move it carries; one that passes wrong
+  values breaking neither (a register, a timer deadline) is not caught
+  here. What follows a failed move, global or per VM, is Q13.
 * Large state moves by physical address, not by copy: nested page, IOMMU
   and interrupt-remap tables, control blocks and guest memory stay in place
   and in use. A module grows with a VM's records; checking adopted tables
@@ -47,7 +49,7 @@ image.
    change wait), emits the global module, and the new image runs it.
 3. **Per-VM moves**, several at once, each in two parts:
    1. While VM X runs on the old image, the old image emits X's module and
-      the new image runs it, building X's shard in new frames charged to X
+      the new image runs it, building X's records in new frames charged to X
       and mapped in X's mm beside the old copy, and walking X's tables; the old image goes on
       handling X's exits and marks what they change.
    2. Stop X's vCPUs (its blackout begins), emit and run a module for the
