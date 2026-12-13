@@ -69,8 +69,8 @@ is built.
 
 * The **global shard**: the CPU table, the shard directory, and who owns
   each device and frame *range* (one VM, or the kernel). VMs start while
-  the system runs, so it grows (Q10); nothing in a VM's blackout ([HANDOVER.md](HANDOVER.md))
-  depends on its size.
+  the system runs, so it grows (Q10); a handover moves it in a window
+  ([HANDOVER.md](HANDOVER.md)) whose length grows with it.
 * A **VM shard** holds all of one VM: its records (`Vm`, `Vcpu`, `Grant`,
   device state), its control blocks, nested page tables, IOMMU domain
   tables, posted-interrupt descriptors and intercept bitmaps, and the data
@@ -112,8 +112,9 @@ is built.
   in memory the boot shim passes to exports, is `address-to-reference`. How
   state moves between processors is `handler-storage-between-threads`.
 * **The kernel never fails** (Q7). Every kernel file starts
-  `verified(proven);` and every kernel entry point is `verified(abortfree)`
-  (proofs §4.1): every obligation in kernel code is proved, `proven` being
+  `verified(proven);`, every kernel entry point is `verified(abortfree)`,
+  and the kernel calls only `proven` code, stdlib included (proofs §4.1):
+  every obligation the kernel can reach is proved, `proven` being
   per function, `abortfree` reaching callees; each `Check::stack` is
   removed by a proven depth bound (language §7.8), none handled; and no
   `Abort` escapes. A failing check is then a build error, not a run-time
@@ -154,9 +155,11 @@ revocation started while handling one VM changes another VM's shard, which
 ## 3. Handover
 
 Proposed in [HANDOVER.md](HANDOVER.md), for Q5: each image writes its
-state as a WebAssembly module calling the next image's hooks, VMs move one
-at a time, and hardware tables and guest memory stay in place, so a VM's
-blackout grows with its own records only.
+state as a WebAssembly module calling the next image's hooks, VMs move
+separately, several at once, and hardware tables and guest memory stay in
+place. A VM's blackout is then the last step of its own move, unless at
+some point every one of its vCPUs waits for the handover; HANDOVER.md
+says when, and how long VMs are degraded.
 
 ## 4. Base guest and self-hosting
 

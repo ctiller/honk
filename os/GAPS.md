@@ -140,8 +140,8 @@ naming neither is implementation work.
 
 15. **The hypervisor side of a Linux guest** is all unbuilt: a boot path
     (`boot_params` and an MP table), CPUID and MSR policy, a virtual
-    interrupt controller and clock, a serial console, and virtio back ends
-    in service VMs (DESIGN.md §1). Milestone 5. Q8,
+    interrupt controller and clock, a serial console, and, if its devices
+    are virtio (Q8), back ends in service VMs (DESIGN.md §1). Milestone 5. Q8,
     [BASE-GUEST.md](BASE-GUEST.md).
 16. **A Honk library OS** as the base guest needs gaps 1-12 again at guest
     privilege, plus the system calls glibc, cargo, rustc, `cc` and honkc

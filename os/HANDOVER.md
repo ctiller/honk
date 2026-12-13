@@ -74,8 +74,12 @@ ends: the rest of the window, or one more part 1. Keeping such waits short,
 or letting global changes go on through the window, is for milestone 4's
 measurements to settle.
 
-Guest time keeps running (Q4): the TSC is not stopped, and a timer due
-during a blackout fires on resume, late by at most the blackout. While both
+Guest time keeps running (Q4): the TSC is not stopped, and a vCPU's timer
+due while it is stopped or waiting fires when it runs again, late by that
+stall. The handover's own work (loading the image, the global module, each
+part 1) runs in bounded slices between vCPU runs; on a CPU with no spare
+time, each slice stalls the vCPU it displaces, and counts toward its VM's
+blackout when that VM has no other vCPU running. While both
 images run, each CPU runs whichever image holds the VM it was running;
 which takes interrupts that belong to no VM (the kernel's timer, IPIs) is
 settled when milestone 4 is built. Milestone 4 measures each VM's blackout
