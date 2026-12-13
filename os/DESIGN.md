@@ -1,7 +1,6 @@
 # A hypervisor OS in Honk: design proposal
 
-Status: proposal for review. The OS is its own project, written in
-Honk. From Craig:
+Status: proposal for review. The OS is its own project. From Craig:
 
 * A small hypervisor built for VMs.
 * Exokernel-style delegation: the kernel multiplexes and protects hardware,
@@ -17,7 +16,7 @@ Honk. From Craig:
 * The objective: the kernel and the guest are developed within the system.
 
 Everything else is proposed. Each choice with real alternatives is a
-question in [QUESTIONS.md](QUESTIONS.md) (Q1 to Q10), named where it
+question in [QUESTIONS.md](QUESTIONS.md) (Q1 to Q11), named where it
 arises. What Honk and honkc lack is in [GAPS.md](GAPS.md); gaps in the
 language itself are findings, named here by their file in `docs/findings/`.
 
@@ -45,11 +44,11 @@ IOMMU, exits.
 
 ### Shards
 
-Kernel state is split so that nothing global grows with the VMs:
+Kernel state is split so that nothing global grows with the VMs, unless
+Q10 lets the global shard grow:
 
-* The **global shard** is small (sized at boot, Q10): the CPU table, the
-  shard directory, and who owns each device and frame *range* (one VM, or
-  the kernel).
+* The **global shard** is small: the CPU table, the shard directory, and
+  who owns each device and frame *range* (one VM, or the kernel).
 * A **VM shard** holds all of one VM: its records (`Vm`, `Vcpu`, `Grant`,
   device state), its control blocks, nested page tables, IOMMU domain
   tables, posted-interrupt descriptors and intercept bitmaps, and the data
@@ -68,8 +67,8 @@ Kernel state is split so that nothing global grows with the VMs:
   CPU's stacks and thread-local storage, started afresh by a handover, so
   nothing that must survive lives there.
 * Records refer to each other within a shard by index types and
-  pool-relative references (language §3.9, §3.11), and across shards by ID,
-  so each shard stands on its own.
+  pool-relative references (language §3.9, §3.11) or flat offsets (Q11),
+  and across shards by ID, so each shard stands alone.
 
 ### Honk's shape, applied
 
@@ -80,11 +79,11 @@ Kernel state is split so that nothing global grows with the VMs:
   row says which hardware a function can touch. Whether instructions and
   device registers are capability members or builtins is open in
   `privileged-instructions` and `address-to-reference`.
-* **State in handler storage.** Honk's only mutable globals, `atomic` ones
-  (language §11.1), are kernel scratch, so a shard is the storage of the
-  handlers the kernel installs for it. How that storage survives the
-  kernel image that made it is `storage-outliving-program`, and how it
-  moves between processors `handler-storage-between-threads`.
+* **Where state lives.** Honk's only mutable globals, `atomic` ones
+  (language §11.1), are kernel scratch, so a shard is handler storage or
+  flat memory passed to exports (Q11). How it survives the image that made
+  it is `storage-outliving-program`, and how it moves between processors
+  `handler-storage-between-threads`.
 * **Failed checks**: what an unhandled `Abort` or stack overflow does in
   the kernel is Q7.
 * **Two kinds of protection.** Capabilities protect *code* at compile
@@ -112,7 +111,7 @@ shard, which §1 does not map there; how that change reaches it is Q6.
 ## 3. Handover
 
 To aim at the ideal, the pause does no work proportional to VMs or memory,
-and here neither does the work before it (Q4):
+and neither does the work before it (Q4):
 
 * **State is always in handover form.** Nothing is serialized in the
   pause: every shard already lies in place in a format the next kernel
@@ -120,7 +119,7 @@ and here neither does the work before it (Q4):
   shard's.
 * **Hardware tables stay live**: nested page, IOMMU and interrupt-remap
   tables, control blocks and posted-interrupt descriptors stay in place
-  and in use (rebuilding them is O(memory)). Devices keep DMA and
+  and in use (rebuilding is O(memory)). Devices keep DMA and
   interrupts going, as no generic way pauses a device a guest drives;
   interrupts in the pause wait in posted-interrupt descriptors where the
   hardware posts them, else pending and masked in each CPU's interrupt
@@ -131,21 +130,21 @@ and here neither does the work before it (Q4):
 
 Sequence:
 
-1. **Prepare** (VMs running): load, check and map the new image once.
-2. **Pause**: an IPI makes every CPU exit its guest, store the vCPU state
+1. **Prepare** (VMs running): load, check and map the image once.
+2. **Pause**: an IPI makes every CPU exit its guest, store vCPU state
    held in registers (`VMCLEAR` where the VMCS is opaque), and jump to the
    new image's per-CPU entry with the global shard's address, all in
    parallel; no CPU is reset through INIT/SIPI.
 3. **Adopt**: each CPU maps the global shard and resumes the vCPU it was
    running, adopting that VM's shard. A VM not running at the pause is
-   adopted when it is next scheduled. Each CPU's work is constant.
+   adopted when next scheduled. Each CPU's work is constant.
 
-A shard the new kernel rejects affects its VM alone. Guest time, the
+A shard the new kernel rejects affects only its VM. Guest time, the
 image's source and checking, and fallback are Q4.
 
 ## 4. Base guest and self-hosting
 
-The base guest is the development machine, so its workloads set its needs.
+The base guest is the development machine; its workloads set its needs.
 The agent CLI is a dynamically linked x86-64 glibc ELF using a network API;
 cargo, rustc and honkc spawn processes and link through `cc`
 (`honkc/driver/stage_tool.honk`). So the guest needs the x86-64 Linux
@@ -155,7 +154,7 @@ honkc self-build. What it is (Linux, a Linux-ABI library OS in Honk, or the
 first then the second) and where its devices come from is Q8.
 
 Self-hosting closes the loop: the base guest builds a kernel, tests it,
-and hands the running system over to it, surviving the handover (§3), so it
+and hands the running system over to it, surviving the handover (§3); it
 needs the right to request a handover and supply the image. How it tests a
 kernel, and on what machine, is Q9.
 
@@ -185,8 +184,8 @@ serial console); from milestone 2 kernel logic also gets `honki` tests.
 
 Answers each milestone needs: 1, Q1, Q2, Q7, `privileged-instructions`,
 `freestanding-target` and `hardware-entry-points` (the M1 gaps in
-[GAPS.md](GAPS.md)); 2, Q10 and `address-to-reference`; 3, Q3; 4, Q4, Q5 and
-`storage-outliving-program`; 5, Q3 and Q8; 6, Q6 and
+[GAPS.md](GAPS.md)); 2, Q10, Q11 and `address-to-reference`; 3, Q3; 4, Q4,
+Q5 and `storage-outliving-program`; 5, Q3 and Q8; 6, Q6 and
 `handler-storage-between-threads`; 8, Q9.
 
 ## 6. Prior art
