@@ -52,10 +52,11 @@ the kernel (DESIGN.md §4), which passes the new image.
       under SVM an exit returns to the image that ran `VMRUN`).
 
    Part 2 grows with the changes X's exits made during part 1, not with
-   memory or the number of VMs; if they are too many, part 1 repeats
-   over them. If repeating does not shrink them, X's exits that would change
-   its shard wait from then on (X is degraded), so one more part 1 leaves
-   part 2 only the switch. Other VMs keep running on whichever image holds them.
+   memory or the number of VMs; if they would take it past 1 ms, part 1
+   repeats over them. If repeating does not shrink them, X's exits that
+   would change its shard wait from then on (X is degraded), so one more
+   part 1 leaves part 2 only the switch. Either way part 2 stays under
+   1 ms. Other VMs keep running on whichever image holds them.
 4. **End**: when the last VM has moved, global changes resume on the new
    image. Until the handover commits (Q13), the old image stays mapped, so
    VMs can move back.
@@ -68,18 +69,19 @@ shrink, do its exits changing its own shard, for one more part 1. A VM is
 degraded while some of its vCPUs wait so.
 
 So a VM's blackout is part 2 alone, meeting the 1 ms target, only if no
-point in the window finds all its vCPUs waiting. A VM whose every vCPU
-waits (a one-vCPU VM making one such exit) is in blackout until the wait
-ends: the rest of the window, or one more part 1. Keeping such waits short,
+point in the window finds all its vCPUs waiting or displaced by the
+handover's own work (below). A VM whose every vCPU waits (a one-vCPU VM
+making one such exit) is in blackout until the wait ends: the rest of the
+window, or one more part 1. Keeping such waits short,
 or letting global changes go on through the window, is for milestone 4's
 measurements to settle.
 
 Guest time keeps running (Q4): the TSC is not stopped, and a vCPU's timer
 due while it is stopped or waiting fires when it runs again, late by that
 stall. The handover's own work (loading the image, the global module, each
-part 1) runs in bounded slices between vCPU runs; on a CPU with no spare
-time, each slice stalls the vCPU it displaces, and counts toward its VM's
-blackout when that VM has no other vCPU running. While both
+part 1) runs in slices shorter than 1 ms between vCPU runs; on a CPU with
+no spare time, each slice stalls the vCPU it displaces, and is a blackout
+of its VM when that VM has no other vCPU running. While both
 images run, each CPU runs whichever image holds the VM it was running;
 which takes interrupts that belong to no VM (the kernel's timer, IPIs) is
 settled when milestone 4 is built. Milestone 4 measures each VM's blackout
