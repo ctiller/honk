@@ -88,8 +88,15 @@ Camera2D supports both anchor modes, signed zoom, offset, optional rotation,
 rectangular limits and viewport snapping. Use `make_current` to switch and
 `set_camera` to edit settings. Disabling or detaching the active camera selects
 the first enabled camera in tree order. With none, the view is identity.
-`current_view` returns the unsnapped transform and screen center. Drag margins,
-smoothing, interpolation and custom viewports are outside this subset.
+`current_view` returns the unsnapped transform and screen center.
+
+For one initially current camera, call `advance_camera` with the viewport
+size and a fixed delta before the first draw and each subsequent tick.
+This supports drag margins and offsets, position and rotation smoothing
+and smoothed limits. Edit one setting at a time. Set the `zoom_write`
+argument to true for a repeated zoom assignment. Automatic scheduling,
+switching during smoothing, physics interpolation and custom viewports
+are outside this subset.
 
 The camera port uses idiomatic Honk that matches Honk's specs. The
 `TransformMath` capability isolates single-precision trigonometry and
@@ -130,12 +137,14 @@ name. Its Godot oracle uses the mobile renderer and native scene loader.
 Each comparison includes four world-space points and every byte of a 32×32
 RGBA8 frame. Animation comparisons also include the clip name, frame,
 progress, playing speed, playing flag and signal sequence at fixed 125 ms
-ticks and between edits. The 535 camera observations include the active
+ticks and between edits. The 1,139 camera observations include the active
 node, canvas transform, screen center and four screen-space points after
-an explicit Godot scroll update. See the
+an explicit Godot scroll update. The 595 motion observations also compare
+target position and screen rotation at 125 ms intervals. Camera edits
+use the initial depth-first node order throughout each comparison. See the
 [run instructions](../../ports/godot/README.md#checks).
 
-All 881 frames from 147 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 1487 frames from 167 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping uses compensated binary32 dot products
 to approximate the mobile renderer's fused operations. Other rounding
 orders and extreme scales can change coverage near half-pixel boundaries.
@@ -150,5 +159,5 @@ Other devices and arbitrary fractional UVs can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `35c62e481d0e6b3cf8288e061d27c403d9e0337023a6a8d75a64144a110535d5` |
-| NVIDIA RTX 4090 Laptop | `b57046d59a86beb99cf98805ef086ba67a25de48f7b144c208b13f13a792e354` |
+| Intel Iris Xe | `e49479979c2f4b8b07f4440df79262f29331d0be8df4eb37f327c70fa97d78eb` |
+| NVIDIA RTX 4090 Laptop | `db21995a9ada253b71ee815897f170d3d1aab815b7193529e214f8a9f73e8af0` |

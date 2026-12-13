@@ -64,7 +64,8 @@ def cases():
     frames = []
     operations = ("position", "move", "reparent", "visible", "z", "y-sort", "remove", "add",
                   "rotation", "scale", "skew", "play", "tick", "pause", "stop", "seek", "speed", "frame",
-                  "enabled", "current", "zoom", "offset", "ignore", "anchor", "limit")
+                  "enabled", "current", "zoom", "offset", "ignore", "anchor", "limit", "wait",
+                  "drag-x", "drag-y")
 
     def node(commands, owner=0, local=IDENTITY, mod=WHITE, own=WHITE,
              visible=True, z=0, relative=True, behind=False, y_sort=False, layer=1, filtering=1, repeat=0):
@@ -398,6 +399,51 @@ def cases():
               children=[node([(-3.5, -3.5, 7, 7, *RED)])], snap_vertices=True, mask=1)
     camera("distant", 0, [], "distant")
     camera("limit sum", 0, [], "limit_sum")
+
+    pause = ("wait", 1, 0, 0)
+    follow = [("position", 1, 13, 14), ("position", 1, 20, 17), pause, ("position", 1, 7, 4), pause,
+              ("rotation", 1, 23, 0), ("rotation", 1, -20, 0), pause, ("position", 1, 14, 9),
+              ("position", 1, 40, -16), pause, ("position", 1, -20, 55), pause, pause,
+              ("position", 1, 16, 16), ("rotation", 1, 4, 0), pause, pause, pause]
+    for label, flags, edits in [("motion", 16, follow), ("motion limits", 17, follow), ("motion offsets", 18, follow),
+                                 ("motion spin", 19, follow)]:
+        camera(label, flags, edits, label.replace(" ", "_"))
+    camera("tree order", 0, [
+        ("enabled", 2, 0, 0), ("enabled", 2, 1, 0), ("move", 3, 0, 0),
+        ("current", 2, 0, 0), ("reparent", 2, 3, 1), ("remove", 2, 0, 0),
+        ("add", 2, 1, 0), ("enabled", 3, 0, 0)], "order")
+    camera("motion toggle", 17, [("ignore", 1, 1, 0), ("ignore", 1, 0, 0),
+                               ("offset", 1, 3, -2), ("anchor", 1, 0, 0)], "motion_rotate")
+    camera("motion zoom", 17, [("zoom", 1, 8, 8), ("zoom", 1, 8, 8), pause], "motion_rotate")
+    camera("motion setting", 17, [("position", 1, 29, 15), ("limit", 1, 0, 0),
+                                 ("offset", 1, 3, 1), ("zoom", 1, 3, 3), pause], "motion_limit")
+    camera("motion margin", 17, [("position", 1, -20, 15), ("position", 1, 6, 15)], "motion_drag")
+
+    # Mix setters with tick-only frames. Rotation smoothing can land on
+    # angles where a one-bit difference in the basis changes the trace.
+    rng = random.Random(4619)
+    for index, path in enumerate(["motion_rotate", "motion_limit", "motion_limits", "motion_offsets",
+                                  "motion", "motion_drag", "motion_spin"]):
+        edits = []
+        for _ in range(68):
+            a, b = rng.randint(-24, 24), rng.randint(-24, 24)
+            edits.append(rng.choice([
+                ("position", 1, a, b), ("position", 1, b + 10, a + 10), ("rotation", 1, a, 0),
+                ("zoom", 1, rng.choice([4, 6, 3, -5, 8]), rng.choice([4, 3, 5, 7])),
+                ("offset", 1, a, b), ("ignore", 1, a & 1, 0), ("anchor", 1, b & 1, 0),
+                ("limit", 1, a & 1, 0), pause]))
+        camera(f"motion mix {index}", 16 | (index % 4), edits, path)
+    camera("motion pending", 16, [
+        ("anchor", 0, 0, 0), ("drag-x", 0, 2, 0), ("drag-x", 0, 4, 0), ("anchor", 0, 1, 0),
+        ("drag-y", 0, -4, 0), ("anchor", 0, 0, 0), ("drag-y", 0, -2, 0), ("drag-y", 0, -4, 0),
+        ("anchor", 0, 1, 0)], "motion_pending")
+    camera("motion reselect", 16, [
+        ("position", 0, 16, 0), ("current", 0, 0, 0), ("wait", 0, 0, 0)], "motion_reselect")
+    # The first product is a halfway case. A tiny second term can
+    # decide its rounding even when binary64 addition loses the term.
+    tie = (1.0000007152557373, 0, 2**-60, 1, 0.4999961853027344, 0)
+    scene("halfway probe", [], local=tie, snap_vertices=True)
+    scene("halfway edge", [(5, -3, 8, 12, *RED)], local=tie, snap_vertices=True)
     return result, frames
 
 
@@ -437,11 +483,16 @@ def playback_records(corpus, data):
 
 
 def camera_records(corpus, data):
-    size = struct.calcsize("<i16f")
-    frames = [frame for frame in corpus if frame.startswith("camera ")]
-    if not frames or len(data) != size * len(frames):
+    records = {}
+    offset = 0
+    for frame in corpus:
+        if frame.startswith("camera "):
+            size = struct.calcsize("<i19f" if frame.startswith("camera motion") else "<i16f")
+            records[frame] = data[offset:offset + size]
+            offset += size
+    if not records or len(data) != offset:
         raise AssertionError("incomplete camera trace")
-    return {frame: data[i * size:(i + 1) * size] for i, frame in enumerate(frames)}
+    return records
 
 
 def reference(godot, work, corpus, index):
@@ -450,7 +501,7 @@ def reference(godot, work, corpus, index):
     cameras = work / f"cameras-{index}.bin"
     log = run([godot, "--verbose", "--gpu-index", str(index), "--rendering-method", "mobile",
                "--rendering-driver", "vulkan", "--audio-driver", "Dummy", "--resolution", "64x64",
-               "--fixed-fps", "8", "--path", work, "--script", HERE / "oracle.gd", "--",
+               "--disable-vsync", "--fixed-fps", "8", "--path", work, "--script", HERE / "oracle.gd", "--",
                work / "cases.bin", oracle, trace, cameras], work).decode()
     names = [line.removeprefix("Adapter=") for line in log.splitlines() if line.startswith("Adapter=")]
     if len(names) != 1 or not names[0] or f"Using Device #{index}:" not in log:
@@ -473,7 +524,7 @@ def reference(godot, work, corpus, index):
         raise AssertionError("expected two different images and an empty animation frame")
     print(f"Godot {VERSION} device {index} {names[0]} {hashlib.sha256(ref).hexdigest()}", flush=True)
     views = camera_records(corpus, cameras.read_bytes())
-    if {struct.unpack_from("<i", data)[0] for data in views.values()} != {-1, 0, 2, 3, 6, 7}:
+    if {struct.unpack_from("<i", data)[0] for data in views.values()} != {-1, 0, 1, 2, 3, 6, 7}:
         raise AssertionError("missing camera handoff")
     edge = corpus.index("camera root 2") * RECORD + 32 + (20 * 32 + 24) * 4
     if ref[edge:edge + 4] != bytes([255, 0, 255, 255]):

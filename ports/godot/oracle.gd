@@ -124,6 +124,9 @@ func edit(file: FileAccess, items: Array) -> Node2D:
         22: (node as Camera2D).ignore_rotation = a != 0
         23: (node as Camera2D).anchor_mode = a
         24: (node as Camera2D).limit_enabled = a != 0
+        25: pass # Advance one tick without changing the node.
+        26: (node as Camera2D).drag_horizontal_offset = a * 0.125
+        27: (node as Camera2D).drag_vertical_offset = a * 0.125
         _: quit(1)
     return node
 
@@ -182,10 +185,13 @@ func read_scene(file: FileAccess, viewport: SubViewport) -> Array:
         items.append(node)
     return items
 
-func trace_camera(out: FileAccess, viewport: SubViewport, items: Array, item: Node2D):
+func trace_camera(out: FileAccess, viewport: SubViewport, items: Array, item: Node2D, motion: bool):
     var camera := viewport.get_camera_2d()
     var center := Vector2.ZERO
     if camera:
+        if motion:
+            # make_current can re-enable automatic processing.
+            camera.set_process_internal(false)
         camera.force_update_scroll()
         center = camera.get_screen_center_position()
         assert(items.has(camera))
@@ -194,6 +200,11 @@ func trace_camera(out: FileAccess, viewport: SubViewport, items: Array, item: No
     for pair in [t.x, t.y, t.origin, center]:
         out.store_float(pair.x)
         out.store_float(pair.y)
+    if motion:
+        var target := camera.get_target_position()
+        out.store_float(target.x)
+        out.store_float(target.y)
+        out.store_float(camera.get_screen_rotation())
     for point in [Vector2.ZERO, Vector2.RIGHT, Vector2.DOWN, Vector2(5, -3)]:
         var screen: Vector2 = item.get_global_transform_with_canvas() * point
         out.store_float(screen.x)
@@ -223,19 +234,33 @@ func run():
         var items := read_project(file, viewport) if (options & 4) != 0 else read_scene(file, viewport)
         if options & 8:
             items.append_array(items[0].find_children("*", "Node2D", true, false))
+        if options & 16:
+            var camera := viewport.get_camera_2d()
+            # Explicit scroll ticks only. A transform notification would
+            # otherwise advance rotation again before the image readback.
+            camera.set_process_internal(false)
+            camera.set_notify_transform(false)
+            camera.force_update_transform() # Flush the pending tree-entry notification.
+            if camera.get_process_delta_time() != 0.125:
+                push_error("expected a fixed 125 ms camera delta")
+                quit(1)
         var edits := file.get_32()
         for frame in edits + 1:
             var item: Node2D = items[0] if frame == 0 else edit(file, items)
             if options & 8:
-                trace_camera(cameras, viewport, items, item)
+                trace_camera(cameras, viewport, items, item, (options & 16) != 0)
             if item is AnimatedSprite2D:
                 trace(playback, item)
             for point in [Vector2.ZERO, Vector2.RIGHT, Vector2.DOWN, Vector2(5, -3)]:
                 var world := item.to_global(point)
                 output.store_float(world.x)
                 output.store_float(world.y)
+            var view := viewport.canvas_transform
             viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
             await RenderingServer.frame_post_draw
+            if options & 16 and view != viewport.canvas_transform:
+                push_error("camera advanced during readback")
+                quit(1)
             var image := viewport.get_texture().get_image()
             image.convert(Image.FORMAT_RGBA8)
             output.store_buffer(image.get_data())

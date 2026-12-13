@@ -1,4 +1,4 @@
-// Camera2D for a single viewport, without drag or smoothing.
+// Camera2D for a single viewport. Motion advances on scroll updates.
 // Keep the unsnapped canvas transform separate from the rendering transform.
 namespace canvas;
 import .canvas;
@@ -6,6 +6,17 @@ import .transform_math;
 import math;
 
 enum Anchor { FixedTopLeft, DragCenter }
+struct CameraMotion {
+    initialized: bool = false,
+    target: f32[2] = [0.0; 2],
+    position: f32[2] = [0.0; 2],
+    smoothed: f32[2] = [0.0; 2],
+    size: u32[2] = [0; 2],
+    delta: f32 = 0.0,
+    angle: f32 = 0.0,
+    offset_pending: bool[2] = [false; 2],
+}
+
 struct Camera2D {
     enabled: bool = true,
     anchor: Anchor = Anchor.DragCenter,
@@ -15,10 +26,22 @@ struct Camera2D {
     limit_enabled: bool = true,
     lower: i32[2] = [-10000000; 2],
     upper: i32[2] = [10000000; 2],
+    drag_enabled: bool[2] = [false; 2],
+    drag_before: f32[2] = [0.2; 2],
+    drag_after: f32[2] = [0.2; 2],
+    drag_offset: f32[2] = [0.0; 2],
+    position_smoothing_enabled: bool = false,
+    position_smoothing_speed: f32 = 5.0,
+    limit_smoothing_enabled: bool = false,
+    rotation_smoothing_enabled: bool = false,
+    rotation_smoothing_speed: f32 = 5.0,
+    motion: CameraMotion = CameraMotion {},
 }
 struct CameraView {
     transform: Transform2D = Transform2D {},
     center: f32[2] = [0.0; 2],
+    target: f32[2] = [0.0; 2],
+    angle: f32 = 0.0,
 }
 
 fn valid_zoom(zoom: f32[2]) -> bool / {} {
@@ -49,7 +72,94 @@ fn limit_axis(start: f32, target: f32, lower: i32, upper: i32) -> f32 / {} {
     return start;
 }
 
+// With limit smoothing the unrotated screen rectangle constrains the
+// target before interpolation. This also applies to the fixed anchor.
+fn limit_target(camera: Camera2D, axis: i64, value: f32, size: f32) -> f32 / {} {
+    let lower = camera.lower[axis] by runtime_check();
+    let upper = camera.upper[axis];
+    let start = if camera.anchor == Anchor.DragCenter {
+        value - size * 0.5f32
+    } else {
+        value
+    };
+    if lower > upper - size {
+        return value - (start + (size - upper - lower) * 0.5f32);
+    }
+    if start < lower {
+        return value - (start - lower);
+    }
+    if start + size > upper {
+        return value - (start + size - upper);
+    }
+    return value;
+}
+
+// Each force_update_scroll call in Camera2D integrates once, even if
+// several calls occur in one frame. Leave weights greater than one intact.
+fn step_camera(camera: Camera2D, world: Transform2D, width: u32, height: u32, delta: f32) -> CameraMotion / { TransformMath } {
+    var state = camera.motion;
+    let size = [width, height];
+    state.size = size;
+    state.delta = delta;
+    let weight = max(0.0f32, camera.position_smoothing_speed) * delta;
+    for i in 0..2 {
+        let origin = world.origin[i];
+        // The drag expressions in Camera2D use a double half-extent
+        // and round only when writing the axis back to Vector2.
+        let half: f64 = size[i] * 0.5f64;
+        let scale = 1.0f32 / camera.zoom[i];
+        var target = origin;
+        if !state.initialized && camera.drag_offset[i] != 0.0 {
+            state.offset_pending[i] = true;
+        }
+        if state.initialized && camera.anchor == Anchor.DragCenter {
+            let offset = camera.drag_offset[i];
+            if camera.drag_enabled[i] && !state.offset_pending[i] {
+                let before = (origin + half * scale * camera.drag_before[i]) as! f32;
+                let after = (origin - half * scale * camera.drag_after[i]) as! f32;
+                target = max(min(state.target[i], before), after);
+            } else {
+                let margin = if offset < 0.0 {
+                    camera.drag_after[i]
+                } else {
+                    camera.drag_before[i]
+                };
+                target = (origin + half * margin * offset) as! f32;
+                state.offset_pending[i] = false;
+            }
+        }
+        if state.initialized && camera.limit_enabled && camera.limit_smoothing_enabled {
+            target = limit_target(camera, i, target, size[i] * scale);
+        }
+        state.target[i] = target;
+        if state.initialized && camera.position_smoothing_enabled {
+            state.position[i] = (target - state.smoothed[i]) * weight + state.smoothed[i];
+        } else {
+            state.position[i] = target;
+        }
+    }
+    if !camera.ignore_rotation {
+        let angle: f32 = TransformMath::atan2(world.x[1], world.x[0]);
+        if camera.rotation_smoothing_enabled {
+            let tau = 6.283185307179586f32;
+            let diff = (angle - state.angle) % tau;
+            let shortest = (2.0f32 * diff) % tau - diff;
+            state.angle += shortest * (max(0.0f32, camera.rotation_smoothing_speed) * delta);
+        } else {
+            state.angle = angle;
+        }
+    }
+    state.smoothed = state.position;
+    state.initialized = true;
+    return state;
+}
+
 fn camera_view(camera: Camera2D, world: Transform2D, width: u32, height: u32) -> CameraView / { TransformMath } {
+    let motion = if camera.motion.initialized {
+        camera.motion
+    } else {
+        step_camera(camera, world, width, height, 0.0)
+    };
     let half: f32[2] = [width * 0.5f32, height * 0.5f32];
     let sx = 1.0f32 / camera.zoom[0];
     let sy = 1.0f32 / camera.zoom[1];
@@ -59,7 +169,7 @@ fn camera_view(camera: Camera2D, world: Transform2D, width: u32, height: u32) ->
         pivot = [half[0] * sx, half[1] * sy];
     }
     if !camera.ignore_rotation {
-        let angle: f32 = TransformMath::atan2(world.x[1], world.x[0]);
+        let angle = motion.angle;
         let c: f32 = TransformMath::cos(angle);
         let s: f32 = TransformMath::sin(angle);
         pivot = [pivot[0] * c - pivot[1] * s, pivot[0] * s + pivot[1] * c];
@@ -77,9 +187,9 @@ fn camera_view(camera: Camera2D, world: Transform2D, width: u32, height: u32) ->
         screen.y = [-s / length * signed, c / length * signed];
     }
     for i in 0..2 {
-        var start = world.origin[i] - pivot[i];
-        if camera.limit_enabled {
-            start = limit_axis(start, world.origin[i], camera.lower[i], camera.upper[i]);
+        var start = motion.position[i] - pivot[i];
+        if camera.limit_enabled && (!camera.position_smoothing_enabled || !camera.limit_smoothing_enabled) {
+            start = limit_axis(start, motion.position[i], camera.lower[i], camera.upper[i]);
         }
         screen.origin[i] = start + camera.offset[i];
     }
@@ -87,7 +197,7 @@ fn camera_view(camera: Camera2D, world: Transform2D, width: u32, height: u32) ->
     if !ok {
         return CameraView {};
     }
-    return CameraView { transform: transform, center: xform(screen, half) };
+    return CameraView { transform: transform, center: xform(screen, half), target: motion.target, angle: motion.angle };
 }
 
 // RendererViewport rounds canvas translation down on half ties for even
