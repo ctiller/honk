@@ -66,7 +66,8 @@ naming neither is implementation work.
    (`crates/honk0/src/runtime/impl_core.rs:583-633`). In a kernel that
    fault is a page fault to take on a separate stack (an IST entry).
    Under Q7 a proven depth bound removes every kernel `Check::stack`
-   (DESIGN.md §1), so native-stack overflow is a kernel bug, the guard page
+   (DESIGN.md §1, which also says how every kernel function is `proven`),
+   so native-stack overflow is a kernel bug, the guard page
    its trap; data-stack exhaustion is not covered
    (`docs/findings/data-stack-exhaustion-evidence.md`).
    `docs/findings/freestanding-target.md` (`Check::stack`).
@@ -75,9 +76,10 @@ naming neither is implementation work.
    must lay out TLS and set each CPU's FS base before running Honk code.
 8. **Abort path.** A failed check longjmps to the nearest catch frame or
    writes to stderr and exits 70
-   (`gs_fail`, `crates/honk0/src/runtime/impl_core.rs:112-140`). Kernel
-   entry points are `verified(proven, abortfree)` (Q7, DESIGN.md §1), so
-   kernel code never reaches it, but the link still needs the symbols.
+   (`gs_fail`, `crates/honk0/src/runtime/impl_core.rs:112-140`). With
+   every kernel function `proven` and every entry `abortfree` (Q7,
+   DESIGN.md §1), Honk code in the kernel never reaches it, but the link
+   still needs the symbols.
 9. **Threads and queues** are pthreads and `malloc`ed queues
    (`crates/honk0/src/runtime/threads.rs:225-261`, `:357-380`); atomics
    exist only as sequentially consistent `atomic` globals, lowered to calls

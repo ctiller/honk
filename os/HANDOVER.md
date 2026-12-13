@@ -3,13 +3,13 @@
 Part of [DESIGN.md](DESIGN.md); questions are in [QUESTIONS.md](QUESTIONS.md).
 
 Proposal for Q5, meeting Q4 and Q10. A VM's **blackout** is the time the
-handover stops all its vCPUs; the target is under 1 ms, independent of how
-many VMs there are and how much memory they hold. A VM is **degraded**
-while some of its exits wait for the handover, each stalling the vCPU that
-made it while the others run; how long is said under Sequence. Updating
-the kernel is a privileged operation: a `KernelUpdate` capability, granted
-to the VM that develops the kernel (DESIGN.md §4), which passes the new
-image.
+handover keeps all its vCPUs from running guest code, stopped or waiting;
+the target is under 1 ms, independent of how many VMs there are and how
+much memory they hold. A VM is **degraded** while some of its exits wait
+for the handover, each stalling the vCPU that made it while the others
+run; how long is said under Sequence. Updating the kernel is a privileged
+operation: a `KernelUpdate` capability, granted to the VM that develops
+the kernel (DESIGN.md §4), which passes the new image.
 
 ## State moves as a program
 
@@ -39,9 +39,9 @@ image.
    image into the kernel region every mm shares, so it is mapped once, not
    per VM. It starts with empty state.
 2. **Global move**: the old image stops changing the global shard (no VM
-   starts, grants between VMs or scheduling changes; exits needing these
-   wait, so every VM is degraded), emits the global module, and the new
-   image runs it.
+   starts, no grants between VMs, no vCPU moving to another CPU; each CPU
+   goes on running the vCPUs assigned to it, and exits needing a global
+   change wait), emits the global module, and the new image runs it.
 3. **Per-VM moves**, several at once, each in two parts:
    1. While VM X runs on the old image, the old image emits X's module and
       the new image runs it, walking X's tables; the old image goes on
@@ -51,8 +51,8 @@ image.
       takes X's exits (under VMX each VMCS's host entry points at it;
       under SVM an exit returns to the image that ran `VMRUN`).
 
-   X's blackout grows with the changes X's exits made during part 1, not
-   with memory or the number of VMs; if they are too many, part 1 repeats
+   Part 2 grows with the changes X's exits made during part 1, not with
+   memory or the number of VMs; if they are too many, part 1 repeats
    over them. If repeating does not shrink them, X's exits that would change
    its shard wait from then on (X is degraded), so one more part 1 leaves
    part 2 only the switch. Other VMs keep running on whichever image holds them.
@@ -60,11 +60,19 @@ image.
    image. Until the handover commits (Q13), the old image stays mapped, so
    VMs can move back.
 
-Every VM is degraded from step 2 to step 4: the global module's run plus
-every VM's move, divided by how many moves run at once. That span grows
-with the number of VMs, their records and their mapped memory. Within it,
-exits needing a global change wait, and so, for a VM whose changes did not
-shrink, do its exits changing its own shard, for one more part 1.
+The **window** runs from step 2 to step 4: the global module's run plus
+every VM's move, divided by how many moves run at once. It grows with the
+number of VMs, their records and their mapped memory. Within it, exits
+needing a global change wait, and so, for a VM whose changes did not
+shrink, do its exits changing its own shard, for one more part 1. A VM is
+degraded while some of its vCPUs wait so.
+
+So a VM's blackout is part 2 alone, meeting the 1 ms target, only if no
+point in the window finds all its vCPUs waiting. A VM whose every vCPU
+waits (a one-vCPU VM making one such exit) is in blackout until the wait
+ends: the rest of the window, or one more part 1. Keeping such waits short,
+or letting global changes go on through the window, is for milestone 4's
+measurements to settle.
 
 Guest time keeps running (Q4): the TSC is not stopped, and a timer due
 during a blackout fires on resume, late by at most the blackout. While both

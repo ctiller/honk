@@ -111,10 +111,14 @@ is built.
   `with` region holds is `hardware-entry-points`; the alternative, records
   in memory the boot shim passes to exports, is `address-to-reference`. How
   state moves between processors is `handler-storage-between-threads`.
-* **The kernel never fails** (Q7). Every kernel entry point is
-  `verified(proven, abortfree)` (proofs §4.1): every check is proved,
-  `Check::stack` is removed by a proven depth bound (language §7.8), and no
-  `Abort` escapes. A failing check is a build error, not a run-time path.
+* **The kernel never fails** (Q7). Every kernel file starts
+  `verified(proven);` and every kernel entry point is `verified(abortfree)`
+  (proofs §4.1): every obligation in kernel code is proved, `proven` being
+  per function, `abortfree` reaching callees; each `Check::stack` is
+  removed by a proven depth bound (language §7.8), none handled; and no
+  `Abort` escapes. A failing check is then a build error, not a run-time
+  path, except in `extern fn`s, which §4.1 takes as `abortfree`: the
+  assembly stubs are trusted.
   Data-stack exhaustion is a trap outside `Check` (language §9.3), which
   these properties do not exclude: `data-stack-exhaustion-evidence`.
 * **Two kinds of protection.** Capabilities protect *code* at compile
