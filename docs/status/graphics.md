@@ -80,9 +80,9 @@ The complete example is `honkc/be/shader/testdata/graphics/render.honk`.
 The [offscreen port](../../ports/godot/README.md) supports Node2D transforms,
 relative node paths, reparenting, visibility, modulation, Y and Z sorting,
 pixel snapping, solid geometry and Sprite2D frames and regions.
-CanvasModulate colors the entire canvas after texture sampling. The supported
-case has at most one visible modulator. Multiple modulators competing for
-activation across edits are outside this subset.
+CanvasLayer supports independent stacking, visibility, transforms and
+viewport following. Each canvas supports one visible CanvasModulate
+after texture sampling. Competing modulators are unsupported.
 
 Camera2D supports both anchor modes, signed zoom, offset, optional rotation,
 rectangular limits and viewport snapping. Use `make_current` to switch and
@@ -98,7 +98,7 @@ argument to true for a repeated zoom assignment. Automatic scheduling,
 switching during smoothing, physics interpolation and custom viewports
 are outside this subset.
 
-The camera port uses idiomatic Honk that matches Honk's specs. The
+The camera and layer code is idiomatic Honk that matches Honk's specs. The
 `TransformMath` capability isolates single-precision trigonometry and
 square roots. Its host handler uses `Foreign` to call libm. The standard
 `math` module still lacks the Math capability specified in language §12.2.
@@ -119,9 +119,8 @@ nearest or linear filtering independently of clamp, repeat and mirror
 addressing. The viewport defaults to linear filtering and clamp.
 
 Each frame uses one indexed batch. Honk vertex and fragment programs read
-the same 76-byte uniform block through `gpu::Uniform`. The fragment program
-samples `gpu::ReadStorage<f32[4]>` at set 0, binding 3. Instances of one
-packed texture share its pixels within a scene and within a frame.
+the same 76-byte block through `gpu::Uniform`. Layer transforms, modulation
+and shared texture pixels use `gpu::ReadStorage<f32[4]>` at set 0, binding 3.
 
 `tscn::Resources` supplies format-3 text scenes, external PackedScenes and
 source PNGs. The disk handler uses `Fs` and resolves project paths and simple
@@ -134,17 +133,17 @@ outside this subset.
 
 The [fingerprinter](../../ports/godot/fingerprint.py) pairs Vulkan devices by
 name. Its Godot oracle uses the mobile renderer and native scene loader.
-Each comparison includes four world-space points and every byte of a 32×32
-RGBA8 frame. Animation comparisons also include the clip name, frame,
+Each comparison includes four world-space points (layer-local for
+CanvasLayer itself) and every byte of a 32×32 RGBA8 frame. Animation comparisons also include the clip name, frame,
 progress, playing speed, playing flag and signal sequence at fixed 125 ms
-ticks and between edits. The 1,139 camera observations include the active
-node, canvas transform, screen center and four screen-space points after
+ticks and between edits. The 1,464 camera observations include 325 layer frames.
+They check the active node, canvas transform, center and four screen points after
 an explicit Godot scroll update. The 595 motion observations also compare
 target position and screen rotation at 125 ms intervals. Camera edits
 use the initial depth-first node order throughout each comparison. See the
 [run instructions](../../ports/godot/README.md#checks).
 
-All 1487 frames from 167 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 1812 frames from 176 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping uses compensated binary32 dot products
 to approximate the mobile renderer's fused operations. Other rounding
 orders and extreme scales can change coverage near half-pixel boundaries.
@@ -159,5 +158,5 @@ Other devices and arbitrary fractional UVs can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `e49479979c2f4b8b07f4440df79262f29331d0be8df4eb37f327c70fa97d78eb` |
-| NVIDIA RTX 4090 Laptop | `db21995a9ada253b71ee815897f170d3d1aab815b7193529e214f8a9f73e8af0` |
+| Intel Iris Xe | `508db6649202f268aa64d0132529a5a092583e903f74c9ea4c29e93a35fd6b68` |
+| NVIDIA RTX 4090 Laptop | `e426e54f4587797fb7402f0af0bf1d9662f32dc034206c5a5c827869736585d4` |

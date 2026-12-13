@@ -65,7 +65,7 @@ def cases():
     operations = ("position", "move", "reparent", "visible", "z", "y-sort", "remove", "add",
                   "rotation", "scale", "skew", "play", "tick", "pause", "stop", "seek", "speed", "frame",
                   "enabled", "current", "zoom", "offset", "ignore", "anchor", "limit", "wait",
-                  "drag-x", "drag-y")
+                  "drag-x", "drag-y", "layer", "follow", "ratio", "layer-offset")
 
     def node(commands, owner=0, local=IDENTITY, mod=WHITE, own=WHITE,
              visible=True, z=0, relative=True, behind=False, y_sort=False, layer=1, filtering=1, repeat=0):
@@ -444,6 +444,38 @@ def cases():
     tie = (1.0000007152557373, 0, 2**-60, 1, 0.4999961853027344, 0)
     scene("halfway probe", [], local=tie, snap_vertices=True)
     scene("halfway edge", [(5, -3, 8, 12, *RED)], local=tie, snap_vertices=True)
+
+    # CanvasLayer boundaries break parent visibility, tint and Z inheritance.
+    # Keep probing the original handles after changing siblings and parents.
+    stacking = [
+        ("layer", 5, -2, 0), ("layer", 3, 2, 0), ("layer", 5, 2, 0),
+        ("move", 5, 0, 0), ("move", 5, -1, 0), ("visible", 7, 0, 0),
+        ("visible", 7, 1, 0), ("visible", 0, 0, 0), ("visible", 5, 0, 0),
+        ("visible", 3, 0, 0), ("visible", 5, 1, 0), ("visible", 0, 1, 0),
+        ("visible", 3, 1, 0), ("layer", 3, -1, 0), ("layer", 5, 0, 0),
+        ("reparent", 6, 3, 1), ("reparent", 2, 5, 1), ("reparent", 6, 0, 1),
+        ("reparent", 2, 0, 0), ("reparent", 5, 2, 1), ("wait", 9, 0, 0),
+        ("remove", 5, 0, 0), ("add", 5, 0, 0), ("position", 1, 20, 10)]
+    camera("layers", 0, stacking, "layers")
+    follow_layer = [
+        ("wait", 2, 0, 0), ("position", 1, 9, 13), ("wait", 2, 0, 0),
+        ("ratio", 0, 12, 0), ("zoom", 1, 6, 3), ("wait", 2, 0, 0),
+        ("follow", 0, 0, 0), ("layer-offset", 0, -3, 7), ("scale", 0, 1, 1),
+        ("rotation", 0, -2, 0), ("ratio", 0, 6, 0), ("follow", 0, 1, 0),
+        ("visible", 0, 0, 0), ("wait", 4, 0, 0), ("visible", 0, 1, 0),
+        ("layer", 3, -1, 0), ("reparent", 2, 3, 1), ("wait", 4, 0, 0)]
+    for flags in range(4):
+        camera(f"layers follow {flags}", flags, follow_layer, "hud")
+        rng = random.Random(2143 + flags)
+        edits = [("ignore", 1, 0, 0), ("follow", 3, 1, 0), ("ratio", 3, 4, 0)]
+        for _ in range(52):
+            x, y = rng.randint(-8, 8), rng.randint(-8, 8)
+            edits.append(rng.choice([
+                ("position", 1, x + 14, y + 14), ("rotation", 1, x, 0),
+                ("layer-offset", 0, x, y), ("ratio", 0, rng.choice([3, 4, 8, 9, 12, -4]), 0),
+                ("rotation", 0, x, 0), ("wait", 2, 0, 0), ("layer", 3, x, 0),
+                ("follow", 0, x & 1, 0), ("ratio", 3, rng.choice([4, 6, 8]), 0)]))
+        camera(f"layers mix {flags}", flags, edits, "hud")
     return result, frames
 
 
@@ -529,6 +561,12 @@ def reference(godot, work, corpus, index):
     edge = corpus.index("camera root 2") * RECORD + 32 + (20 * 32 + 24) * 4
     if ref[edge:edge + 4] != bytes([255, 0, 255, 255]):
         raise AssertionError("missing rotated sprite edge")
+    first = corpus.index("camera layers")
+    center = 32 + (16 * 32 + 16) * 4
+    colors = [ref[i * RECORD + center:i * RECORD + center + 4] for i in range(first, first + 6)]
+    red, blue, magenta = (bytes.fromhex(c) for c in ("ff0000ff", "0000ffff", "ff00ffff"))
+    if colors != [red, blue, magenta, red, magenta, red]:
+        raise AssertionError("missing canvas stacking or sibling changes")
     images = {ref[i * RECORD + 32:(i + 1) * RECORD] for i, frame in enumerate(corpus)
               if frame.startswith("camera ")}
     if len(images) < 4:

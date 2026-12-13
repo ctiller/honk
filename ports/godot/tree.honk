@@ -1,5 +1,5 @@
 // CanvasItem traversal, following renderer_canvas_cull.cpp.
-// A frame contains one root and its descendants. Parents are added first.
+// Each canvas has an independent root. Parents are added first.
 // Keep the canvas view in the shader uniform when a camera is active.
 // Accumulate item colors in the order used for the visibility cutoff.
 namespace canvas;
@@ -7,9 +7,28 @@ import .canvas;
 import std;
 
 struct Order { z: i32 = 0, relative: bool = true, behind: bool = false, y_sort_enabled: bool = false }
-struct Span { z: i32, first: i64, end: i64 }
+// Sibling index breaks layer ties. Creation order stands in for Godot's
+// resource ID when both keys coincide, which can differ for unrelated
+// parents or a layer sharing the world canvas's (0, 0) key.
+struct CanvasKey { layer: i32 = 0, sibling: i64 = 0, serial: i64 = -1 }
+struct LayerRoot {
+    id: i64, inverse: Transform2D, slot: u32, modulated: bool = false,
+}
+struct Span { z: i32, first: i64, end: i64, key: CanvasKey = CanvasKey {} }
+fn precedes(a: Span, b: Span) -> bool / {} {
+    if a.key.layer != b.key.layer {
+        return a.key.layer < b.key.layer;
+    }
+    if a.key.sibling != b.key.sibling {
+        return a.key.sibling < b.key.sibling;
+    }
+    if a.key.serial != b.key.serial {
+        return a.key.serial < b.key.serial;
+    }
+    return a.z < b.z;
+}
 struct Node {
-    state: Item, span: Span, behind: bool,
+    state: Item, span: Span, behind: bool, layer: i64 = -1,
     y_sort: bool, group: i64, sort_transform: Transform2D,
     sort_modulate: f32[4],
     last_child: i64 = -1, previous: i64 = -1,
@@ -21,9 +40,32 @@ root struct Tree {
     modulation: f32[4] = [1.0; 4],
     frame: Item = Item {},
     nodes: Node[>..] = [],
+    layers: LayerRoot[>..] = [],
     vertices: Vertex[>..] = [],
     indices: u32[>..] = [],
     texels: f32[4][>..] = [],
+}
+
+// The layer boundary is a separate root, outside its parent's draw
+// order and inherited state. Keep the first row for modulation, then
+// the two transform rows. Slot zero selects the base canvas uniforms.
+fn begin_layer(tree: Tree&, key: CanvasKey, transform: Transform2D, visible: bool) -> i64 / {} {
+    let inverse, ok = affine_inverse(transform);
+    if !ok || tree.texels.len > 8388608 - 3 {
+        return -1;
+    }
+    let id = tree.nodes.len;
+    let layer = tree.layers.len;
+    // A hidden world can still have visible layers.
+    tree.frame.visible = true;
+    tree.texels.push([1.0; 4]);
+    tree.layers.push(LayerRoot { id: id, inverse: inverse, slot: tree.texels.len as! u32 });
+    tree.texels.push([transform.x[0], transform.x[1], transform.y[0], transform.y[1]]);
+    tree.texels.push([transform.origin[0], transform.origin[1], 0.0, 0.0]);
+    tree.nodes.push(Node { state: Item { transform: transform, visible: visible },
+        span: Span { z: 0, first: 0, end: 0, key: key }, layer: layer, group: id,
+        behind: false, y_sort: false, sort_transform: Transform2D {}, sort_modulate: [1.0; 4] });
+    return id;
 }
 
 struct DrawList {
@@ -86,6 +128,9 @@ fn add_list(tree: Tree&, parent: i64, local: Item, order: Order, list: DrawList,
     var z = order.z;
     var previous = -1;
     var group = id;
+    var layer = -1;
+    var behind = order.behind;
+    var key = CanvasKey {};
     var sort_transform = Transform2D {};
     var sort_modulate: f32[4] = [1.0; 4];
     if parent < 0 {
@@ -107,7 +152,15 @@ fn add_list(tree: Tree&, parent: i64, local: Item, order: Order, list: DrawList,
         }
     } else {
         let p = tree.nodes[parent];
+        layer = p.layer;
+        key = p.span.key;
+        let boundary = layer >= 0 && (tree.layers[layer] by runtime_check()).id == parent;
         var outer = p.state;
+        if boundary {
+            behind = false;
+        }
+        // A following canvas can have a fractional translation even
+        // after viewport snapping. Culling rounds the parent again.
         if snapping && !p.y_sort {
             outer.transform.origin = snap(outer.transform.origin);
         }
@@ -150,7 +203,14 @@ fn add_list(tree: Tree&, parent: i64, local: Item, order: Order, list: DrawList,
         }
         let tint = multiply(modulation, state.self_modulate);
         let sampler = sampling(state, tree.viewport);
-        let model = compose(tree.inverse_view, state.transform);
+        var slot: u32 = 0;
+        var inverse = tree.inverse_view;
+        if layer >= 0 {
+            let root = tree.layers[layer] by runtime_check();
+            slot = root.slot;
+            inverse = root.inverse;
+        }
+        let model = compose(inverse, state.transform);
         for v in list.vertices {
             let image = [offset + v.image[0], v.image[1], v.image[2], sampler | (v.image[3] & 16u32)];
             let point = if tree.viewport.snap_2d_vertices_to_pixel {
@@ -159,14 +219,14 @@ fn add_list(tree: Tree&, parent: i64, local: Item, order: Order, list: DrawList,
                 xform(model, v.point)
             };
             tree.vertices.push(Vertex { point: point, color: multiply(tint, v.color),
-                uv: v.uv, image: image, bounds: v.bounds });
+                uv: v.uv, image: image, bounds: v.bounds, slot: slot });
         }
         for i in list.indices {
             tree.indices.push(base + i);
         }
     }
-    tree.nodes.push(Node { state: state, span: Span { z: z, first: first, end: tree.indices.len },
-        behind: order.behind, y_sort: order.y_sort_enabled,
+    tree.nodes.push(Node { state: state, span: Span { z: z, first: first, end: tree.indices.len, key: key },
+        layer: layer, behind: behind, y_sort: order.y_sort_enabled,
         group: group, sort_transform: sort_transform, sort_modulate: sort_modulate, previous: previous });
     return id;
 } by runtime_check()
@@ -219,6 +279,11 @@ fn sorted_indices(tree: const Tree&, out: append u32[>..]&)
         return;
     }
     var stack: Visit[>..] = [Visit { id: 0 }];
+    for layer in tree.layers {
+        if layer.id != 0 {
+            stack.push(Visit { id: layer.id });
+        }
+    }
     var spans: Span[>..] = [];
     while stack.len > 0 {
         let visit = stack.pop();
@@ -251,7 +316,7 @@ fn sorted_indices(tree: const Tree&, out: append u32[>..]&)
         }
     }
     stable_sort(spans) {
-        a, b => a.z < b.z
+        a, b => precedes(a, b)
     };
     for span in spans {
         out.append(tree.indices[span.first..span.end] by runtime_check());
