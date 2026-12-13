@@ -1,0 +1,25 @@
+#!/bin/sh
+# Boots the hypervisor under QEMU with KVM and nested SVM (an AMD host),
+# the guest a Linux bzImage and a busybox initramfs; serial on stdio.
+# QEMU's exit status is (s << 1) | 1 for the hypervisor's status s: 85 when
+# the guest's init reports success (0x2a).
+#   KERNEL   a bzImage (required)
+#   BUSYBOX  a static busybox (default /usr/bin/busybox)
+#   QEMU     qemu-system-x86_64 (default from PATH)
+#   OVMF     a directory with OVMF_CODE_4M.fd and OVMF_VARS_4M.fd
+#            (default /usr/share/OVMF)
+#   OUT      as for build.sh; T the timeout in seconds (default 120)
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+OUT=${OUT:-$root/target/os-hv}
+KERNEL=${KERNEL:?set KERNEL to a bzImage}
+QEMU=${QEMU:-qemu-system-x86_64}
+OVMF=${OVMF:-/usr/share/OVMF}
+cp "$KERNEL" "$OUT/esp/vmlinuz"
+python3 -I "$here/tools/mkinitrd.py" "${BUSYBOX:-/usr/bin/busybox}" "$here/tools/init" "$OUT/esp/initrd"
+[ -f "$OUT/vars.fd" ] || cp "$OVMF/OVMF_VARS_4M.fd" "$OUT/vars.fd"
+exec timeout "${T:-120}" "$QEMU" $QEMU_ARGS -accel kvm -cpu host -m 1024 -nographic -no-reboot \
+    -nodefaults -serial stdio -display none \
+    -drive "if=pflash,format=raw,readonly=on,file=$OVMF/OVMF_CODE_4M.fd" \
+    -drive "if=pflash,format=raw,file=$OUT/vars.fd" -drive "format=raw,file=fat:rw:$OUT/esp" \
+    -device isa-debug-exit,iobase=0xf4,iosize=0x04

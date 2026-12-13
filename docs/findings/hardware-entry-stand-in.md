@@ -1,0 +1,23 @@
+# Stand-in: VM exits return from an extern; interrupts stay in C
+
+Open: `docs/findings/hardware-entry-points.md`. The hypervisor slice
+avoided new entry points, for Craig's audit.
+
+* A VM exit is not an entry. Honk calls `extern fn hw_vmrun(vmcb_pa,
+  regs) / {}` (`os/hv/hw.honk`); its assembly saves the host registers,
+  runs VMRUN, and returns at the exit with the guest's registers in
+  `regs`. The exit loop is ordinary Honk with its own handlers in scope.
+  Why: §7.10 (`docs/design/language/07.10-extern-fn.md`) covers it
+  already, and an exit then needs no frame convention, capabilities or
+  defaults of its own (its Q1 and Q2).
+* Host interrupts never reach Honk. They stay masked while Honk runs; an
+  interrupt arriving in the guest causes an exit, and Honk then takes it
+  through `hw_ack_intr` (STI; NOP; CLI) into a C handler
+  (`os/hv/shim/hw.c`) that only acknowledges it. So no code is
+  interrupted holding borrows (its Q3). Faults on the host stop the
+  machine.
+* The cost is that the CPU waits in VMRUN or HLT, so the design's per-CPU
+  scheduler and device interrupts for drivers would need Q1 answered.
+
+Is "the hardware returns into a blocked extern call" an acceptable
+general shape for exits, with interrupts as their own entry kind later?

@@ -4,8 +4,13 @@ For [DESIGN.md](DESIGN.md); questions are in [QUESTIONS.md](QUESTIONS.md).
 
 Each ends in a QEMU acceptance run (memory cap, timeout, debug-exit status,
 serial console); from milestone 2 kernel logic also gets `honki` tests.
-QEMU and OVMF, its UEFI firmware, are not yet installed on the development
-host.
+QEMU and OVMF, its UEFI firmware, run on the development host from
+Ubuntu's packages unpacked under `target/`, with no system install.
+
+The [hypervisor slice](hv/README.md) cuts across milestones 1, 3 and 5.
+Honk boots under UEFI and handles SVM exits, and Linux reaches a shell.
+It uses stand-ins for milestone 1's gaps, and skips milestone 2 and the
+verification the design requires.
 
 1. **Boot**: the UEFI shim starts Honk code, which writes "hello" to serial
    and exits QEMU with a chosen status; a deliberate fault reaches a Honk
