@@ -1,13 +1,15 @@
 # Kernel handover: proposal
 
 Part of [DESIGN.md](DESIGN.md); questions are in [QUESTIONS.md](QUESTIONS.md).
+
 Proposal for Q5, meeting Q4 and Q10. A VM's **blackout** is the time the
 handover stops all its vCPUs; the target is under 1 ms, independent of how
-many VMs there are and how much memory they hold. A VM is **degraded** while
-some of its exits wait for the handover, each stalling the vCPU that made
-it while the others run; how long is said under Sequence. Updating the kernel is a privileged operation: a
-`KernelUpdate` capability, granted to the VM that develops the kernel (DESIGN.md §4),
-which passes the new image.
+many VMs there are and how much memory they hold. A VM is **degraded**
+while some of its exits wait for the handover, each stalling the vCPU that
+made it while the others run; how long is said under Sequence. Updating
+the kernel is a privileged operation: a `KernelUpdate` capability, granted
+to the VM that develops the kernel (DESIGN.md §4), which passes the new
+image.
 
 ## State moves as a program
 
