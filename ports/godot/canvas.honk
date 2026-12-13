@@ -2,6 +2,7 @@
 // Coordinates are in viewport pixels, with positive Y pointing down.
 namespace canvas;
 import std.graphics;
+import binary;
 
 struct Transform2D {
     x: f32[2] = [1.0, 0.0],
@@ -49,12 +50,44 @@ verified(abortfree) fn multiply(a: f32[4], b: f32[4]) -> f32[4] / {} {
     [a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]]
 }
 
+enum TextureFilter { Inherit, Nearest, Linear }
+enum TextureRepeat { Inherit, Disabled, Enabled, Mirror }
+// Both profiles use eight fractional bits per axis. The fixed profile
+// rounds the product of the two weights to the same precision.
+enum FilterPrecision { Full, Fixed8 }
+fn filter_precision(vendor_id: u32) -> FilterPrecision / {} {
+    if vendor_id == 0x10deu32 {
+        FilterPrecision.Fixed8
+    } else {
+        FilterPrecision.Full
+    }
+}
+fn texture_filter(mode: i64) -> TextureFilter / {} {
+    match mode {
+        1 => TextureFilter.Nearest,
+        2 => TextureFilter.Linear,
+        _ => TextureFilter.Inherit,
+    }
+}
+fn texture_repeat(mode: i64) -> TextureRepeat / {} {
+    match mode {
+        1 => TextureRepeat.Disabled,
+        2 => TextureRepeat.Enabled,
+        3 => TextureRepeat.Mirror,
+        _ => TextureRepeat.Inherit,
+    }
+}
 struct Viewport {
+    texture_filter: TextureFilter = TextureFilter.Linear,
+    texture_repeat: TextureRepeat = TextureRepeat.Disabled,
     canvas_cull_mask: u32 = 0xffffffff,
     snap_2d_transforms_to_pixel: bool = false,
     snap_2d_vertices_to_pixel: bool = false,
+    filter_precision: FilterPrecision = FilterPrecision.Full,
 }
 struct Item {
+    texture_filter: TextureFilter = TextureFilter.Inherit,
+    texture_repeat: TextureRepeat = TextureRepeat.Inherit,
     transform: Transform2D = Transform2D {},
     modulate: f32[4] = [1.0; 4],
     self_modulate: f32[4] = [1.0; 4],
@@ -62,21 +95,66 @@ struct Item {
     visibility_layer: u32 = 1,
 }
 fn inherit(parent: Item, child: Item) -> Item / {} {
-    Item { transform: compose(parent.transform, child.transform),
-        modulate: multiply(parent.modulate, child.modulate), self_modulate: child.self_modulate,
-        visible: parent.visible && child.visible, visibility_layer: child.visibility_layer }
+    Item {
+        texture_filter: if child.texture_filter == TextureFilter.Inherit {
+            parent.texture_filter
+        } else {
+            child.texture_filter
+        },
+        texture_repeat: if child.texture_repeat == TextureRepeat.Inherit {
+            parent.texture_repeat
+        } else {
+            child.texture_repeat
+        },
+        transform: compose(parent.transform, child.transform),
+        modulate: multiply(parent.modulate, child.modulate),
+        self_modulate: child.self_modulate,
+        visible: parent.visible && child.visible,
+        visibility_layer: child.visibility_layer
+    }
+}
+
+// A batch can contain different samplers for the same image. Resolve
+// inherited properties independently at draw time, after any reparenting.
+fn sampling(item: Item, viewport: Viewport) -> u32 / {} {
+    let filter = if item.texture_filter == TextureFilter.Inherit {
+        viewport.texture_filter
+    } else {
+        item.texture_filter
+    };
+    let repeat = if item.texture_repeat == TextureRepeat.Inherit {
+        viewport.texture_repeat
+    } else {
+        item.texture_repeat
+    };
+    let mode: u32 = if filter == TextureFilter.Nearest {
+        1u32
+    } else {
+        2u32
+    };
+    if repeat == TextureRepeat.Enabled {
+        return mode | 4u32;
+    }
+    if repeat == TextureRepeat.Mirror {
+        return mode | 8u32;
+    }
+    return mode;
 }
 
 struct Rect2 { position: f32[2], size: f32[2] }
 struct Texture2D { width: u32, height: u32, data: const f32[4][:] }
 struct Vertex {
     point: f32[2], color: f32[4], uv: f32[2] = [0.0; 2],
-    // First texel, width and height. Zero width denotes a solid shape.
-    image: u32[3] = [0; 3],
+    // First texel, width, height and sampler flags. Zero width denotes
+    // a solid shape. A zero sampler selects the draw's uniform default.
+    image: u32[4] = [0; 4],
+    bounds: f32[4] = [0.0; 4],
 }
 struct Uniforms {
     world: Transform2D, pixel_scale: f32[2], tint: f32[4],
     modulation: f32[4] = [1.0; 4], snap_vertices: u32 = 0,
+    default_sampler: u32 = 1,
+    fixed_weights: u32 = 0,
 }
 struct Shaders { vertex: const u8[:], fragment: const u8[:] }
 root struct Commands {
@@ -90,7 +168,7 @@ fn draw_set_transform_matrix(commands: Commands&, transform: Transform2D) / {} {
     commands.transform = transform;
 }
 fn add_vertex(commands: Commands&, point: f32[2], color: f32[4], uv: f32[2] = [0.0; 2], image: u32[3] = [0; 3]) / {} {
-    let v = Vertex { point: xform(commands.transform, point), color: color, uv: uv, image: image };
+    let v = Vertex { point: xform(commands.transform, point), color: color, uv: uv, image: [image[0], image[1], image[2], 0u32] };
     commands.vertices.push(v);
 }
 fn draw_triangle(commands: Commands&, a: f32[2], b: f32[2], c: f32[2], color: f32[4]) / {} {
@@ -120,24 +198,46 @@ fn quad(commands: Commands&, position: f32[2], size: f32[2], color: f32[4],
 // The sign of either size flips that axis about the center of the region.
 // The destination and source origins stay fixed, as in RendererCanvasCull.
 fn draw_texture_rect_region(commands: Commands&, texture: Texture2D, dst: Rect2, src: Rect2,
-    color: f32[4] = [1.0; 4]) -> bool / {} {
+    color: f32[4] = [1.0; 4], clip_uv: bool = true) -> bool / {} {
     if texture.width == 0 || texture.height == 0 || texture.data.len > 8388608 - commands.texels.len
         || texture.width as u64 * texture.height != texture.data.len as! u64 {
         return false;
     }
     let image = [commands.texels.len as! u32, texture.width, texture.height];
     commands.texels.append(texture.data);
-    texture_quad(commands, dst, src, color, image);
+    texture_quad(commands, dst, src, color, image, clip_uv);
     return true;
+}
+
+// Godot packs each normalized source rectangle component as binary16
+// for the fragment clip. Preserve full binary32 UVs for interpolation.
+fn half_coord(value: f32) -> f32 / {} {
+    let bits = binary::bits_of_f32(value);
+    let magnitude = bits & 0x7fffffffu32;
+    if magnitude >= 0x477ff000u32 {
+        return binary::f32_of_bits((bits & 0x80000000u32) | 0x7f800000u32);
+    }
+    if magnitude < 0x38800000u32 {
+        let subnormal = binary::f32_of_bits(magnitude) + 0.5f32;
+        let rounded = subnormal - 0.5f32;
+        return if value < 0.0f32 {
+            -rounded
+        } else {
+            rounded
+        };
+    }
+    let even = (bits >> 13) & 1u32;
+    return binary::f32_of_bits((bits + 4095u32 + even) & 0xffffe000u32);
 }
 
 // Geometry is independent of texture ownership. Retained sprites may
 // refer to one shared image while using different frames and flips.
-fn texture_quad(commands: Commands&, dst: Rect2, src: Rect2, color: f32[4], image: u32[3]) / {} {
+fn texture_quad(commands: Commands&, dst: Rect2, src: Rect2, color: f32[4], image: u32[3], clip_uv: bool = false) / {} {
     var start = src.position;
     var end = src.position;
     var size = dst.size;
     var pos = dst.position;
+    var bounds: f32[4] = [0.0; 4];
     for i in 0..2 {
         if size[i] < 0.0 {
             size[i] = -size[i];
@@ -155,8 +255,20 @@ fn texture_quad(commands: Commands&, dst: Rect2, src: Rect2, color: f32[4], imag
         let pixel = 1.0f32 / image[i + 1];
         start[i] *= pixel;
         end[i] = start[i] + extent * pixel;
+        if clip_uv {
+            let origin = half_coord(start[i]);
+            bounds[i] = origin + 0.5f32 * pixel;
+            bounds[i + 2] = origin + half_coord(extent * pixel) - 0.5f32 * pixel;
+        }
     }
+    let first = commands.vertices.len;
     quad(commands, pos, size, color, start, end, image);
+    if clip_uv {
+        for i in first..commands.vertices.len {
+            commands.vertices[i].bounds = bounds;
+            commands.vertices[i].image[3] = 16;
+        }
+    }
 }
 
 fn render(shaders: Shaders, item: Item, commands: const Commands&, width: u32, height: u32,
@@ -173,9 +285,10 @@ fn render_mesh(shaders: Shaders, item: Item, points: const Vertex[:], order: con
         graphics::VertexAttribute { location: 0, offset: 0, format: graphics::VertexFormat.Float2 },
         graphics::VertexAttribute { location: 1, offset: 8, format: graphics::VertexFormat.Float4 },
         graphics::VertexAttribute { location: 2, offset: 24, format: graphics::VertexFormat.Float2 },
-        graphics::VertexAttribute { location: 3, offset: 32, format: graphics::VertexFormat.Uint3 },
+        graphics::VertexAttribute { location: 3, offset: 32, format: graphics::VertexFormat.Uint4 },
+        graphics::VertexAttribute { location: 4, offset: 48, format: graphics::VertexFormat.Float4 },
     ];
-    let vertices = graphics::VertexStream { data: bytes_of(points), stride: 44, attributes: attributes };
+    let vertices = graphics::VertexStream { data: bytes_of(points), stride: 64, attributes: attributes };
     let indices = graphics::IndexStream { data: bytes_of(order), format: graphics::IndexFormat.Uint32 };
     let uniforms = [Uniforms {
         world: item.transform,
@@ -183,6 +296,12 @@ fn render_mesh(shaders: Shaders, item: Item, points: const Vertex[:], order: con
         tint: multiply(item.modulate, item.self_modulate),
         modulation: modulation,
         snap_vertices: if viewport.snap_2d_vertices_to_pixel {
+            1u32
+        } else {
+            0u32
+        },
+        default_sampler: sampling(item, viewport),
+        fixed_weights: if viewport.filter_precision == FilterPrecision.Fixed8 {
             1u32
         } else {
             0u32

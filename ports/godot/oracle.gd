@@ -30,7 +30,6 @@ func read_sprite(file: FileAccess, sprite: Sprite2D):
     if file.get_32() != 1 or file.get_32() != 4:
         quit(1)
         return
-    sprite.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
     sprite.texture = read_texture(file)
     var flags := file.get_32()
     sprite.centered = (flags & 1) != 0
@@ -61,7 +60,6 @@ func read_commands(file: FileAccess, item: Batch):
                 var dst := Rect2(file.get_float(), file.get_float(), file.get_float(), file.get_float())
                 var src := Rect2(file.get_float(), file.get_float(), file.get_float(), file.get_float())
                 var tint := read_color(file)
-                item.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
                 item.commands.append([3, texture, dst, src, tint])
             _:
                 quit(1)
@@ -155,6 +153,8 @@ func read_scene(file: FileAccess, viewport: SubViewport) -> Array:
         var z := signed_word(file)
         var flags := file.get_32()
         var node: Node2D = Sprite2D.new() if (flags & 8) != 0 else Batch.new()
+        node.texture_filter = (flags >> 5) & 3
+        node.texture_repeat = (flags >> 7) & 3
         node.visibility_layer = file.get_32()
         node.y_sort_enabled = (flags & 16) != 0
         node.transform = read_transform(file)

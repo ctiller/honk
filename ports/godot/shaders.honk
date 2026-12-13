@@ -2,10 +2,10 @@ import .canvas;
 import std.gpu;
 import std.lower;
 
-struct CanvasVaryings { position: gpu::Position, color: f32[4], uv: f32[2], image: u32[3] }
+struct CanvasVaryings { position: gpu::Position, color: f32[4], uv: f32[2], image: u32[4], bounds: f32[4] }
 
 verified(abortfree) program canvas_vertex<U: gpu::Uniform<canvas::Uniforms>>(
-    point: f32[2], color: f32[4], uv: f32[2], image: u32[3]) -> CanvasVaryings / { U } {
+    point: f32[2], color: f32[4], uv: f32[2], image: u32[4], bounds: f32[4]) -> CanvasVaryings / { U } {
     let params = U::get();
     let world = canvas::xform(params.world, point);
     let snapping = params.snap_vertices != 0u32;
@@ -22,7 +22,7 @@ verified(abortfree) program canvas_vertex<U: gpu::Uniform<canvas::Uniforms>>(
     };
     let x = p[0] * params.pixel_scale[0] - 1.0;
     let y = p[1] * params.pixel_scale[1] - 1.0;
-    CanvasVaryings { position: gpu::Position { v: [x, y, 0.0, 1.0] }, color: color, uv: coords, image: image }
+    CanvasVaryings { position: gpu::Position { v: [x, y, 0.0, 1.0] }, color: color, uv: coords, image: image, bounds: bounds }
 }
 
 verified(abortfree) fn nearest(coord: f32, extent: u32) -> u32 / {} {
@@ -40,21 +40,160 @@ verified(abortfree) fn nearest(coord: f32, extent: u32) -> u32 / {} {
     (normalized * extent) as! u32
 }
 
+// Fold normalized coordinates before choosing texels. Binary32 values
+// beyond 2^23 are already integral. Keep the tile parity for mirroring.
+struct Address { position: f32, reverse: bool }
+verified(abortfree) fn address(coord: f32, mode: u32, fixed: u32) -> Address / {} {
+    if (mode & 12u32) == 0u32 {
+        if coord <= 0.0f32 {
+            return Address { position: 0.0, reverse: false };
+        }
+        if coord >= 1.0f32 {
+            return Address { position: 1.0, reverse: false };
+        }
+        return Address { position: coord, reverse: false };
+    }
+    let whole = (coord as! i32) as f32;
+    // On the full-product adapter, a negative remainder smaller than
+    // one normalized unit can collapse to zero at a repeat seam. The
+    // fixed-product adapter wraps before reducing coordinate precision.
+    let position = if fixed == 0u32 && whole > coord && whole - coord < 0.000000476837158203125f32 {
+        whole
+    } else {
+        coord
+    };
+    let tile: f32 = if position >= 8388608.0f32 || position <= -8388608.0f32 {
+        position
+    } else if whole > position {
+        whole - 1.0f32
+    } else {
+        whole
+    };
+    let reverse = (mode & 8u32) != 0u32 && ((tile as! u32) & 1u32) != 0u32;
+    Address { position: position - tile, reverse: reverse }
+}
+// Mirroring reverses texel indices after rounding down. At an exact
+// interior boundary this differs from rounding the reflected position.
+verified(abortfree) fn nearest_index(axis: Address, extent: u32) -> u32 / {} {
+    let index = nearest(axis.position, extent);
+    if axis.reverse {
+        extent - 1u32 - index
+    } else {
+        index
+    }
+}
+
+struct Footprint { low: u32, high: u32, weight: f32 }
+verified(abortfree) fn footprint(axis: Address, extent: u32, mode: u32) -> Footprint / {} {
+    // Texel centers are at half-integers. Only repeat wraps a pair
+    // straddling a texture edge. Clamp and mirror duplicate the edge.
+    let coord = if axis.reverse {
+        1.0f32 - axis.position
+    } else {
+        axis.position
+    };
+    let pos = coord * extent - 0.5f32;
+    let base: f32 = if pos < 0.0f32 {
+        -1.0f32
+    } else {
+        pos as! u32
+    };
+    let units = ((pos - base) * 256.0f32 + 0.5f32) as! u32;
+    let weight: f32 = units * 0.00390625f32;
+    let last = extent - 1u32;
+    let repeat = (mode & 4u32) != 0u32;
+    if pos < 0.0f32 {
+        let first: u32 = if repeat {
+            last
+        } else {
+            0u32
+        };
+        return Footprint { low: first, high: 0u32, weight: weight };
+    }
+    let low = pos as! u32;
+    if low >= last {
+        let end: u32 = if repeat {
+            0u32
+        } else {
+            last
+        };
+        return Footprint { low: last, high: end, weight: weight };
+    }
+    Footprint { low: low, high: low + 1u32, weight: weight }
+}
+verified(abortfree) fn texel(data: const f32[4][:], index: u32) -> f32[4] / {} {
+    if index < (data.len as! u32) {
+        return data[index];
+    }
+    [0.0; 4]
+}
+verified(abortfree) fn fixed_weight(value: f32) -> f32 / {} {
+    let rounded = (value * 256.0f32 + 0.5f32) as! u32;
+    rounded * 0.00390625f32
+}
+verified(abortfree) fn sample_canvas(data: const f32[4][:], uv: f32[2], image: u32[4], mode: u32, fixed: u32) -> f32[4] / {} {
+    let u = address(uv[0], mode, fixed);
+    let v = address(uv[1], mode, fixed);
+    if (mode & 2u32) == 0u32 {
+        let x = nearest_index(u, image[1]);
+        let y = nearest_index(v, image[2]);
+        return texel(data, image[0] + y * image[1] + x);
+    }
+    let x = footprint(u, image[1], mode);
+    let y = footprint(v, image[2], mode);
+    let top = image[0] + y.low * image[1];
+    let bottom = image[0] + y.high * image[1];
+    let a = texel(data, top + x.low);
+    let b = texel(data, top + x.high);
+    let c = texel(data, bottom + x.low);
+    let d = texel(data, bottom + x.high);
+    let product = x.weight * y.weight;
+    let wd = if fixed == 0u32 {
+        product
+    } else {
+        fixed_weight(product)
+    };
+    let wb = x.weight - wd;
+    let wc = y.weight - wd;
+    let wa = 1.0f32 - wb - wc - wd;
+    [a[0] * wa + b[0] * wb + c[0] * wc + d[0] * wd,
+        a[1] * wa + b[1] * wb + c[1] * wc + d[1] * wd,
+        a[2] * wa + b[2] * wb + c[2] * wc + d[2] * wd,
+        a[3] * wa + b[3] * wb + c[3] * wc + d[3] * wd]
+}
+
+verified(abortfree) fn clip_uv(v: f32, low: f32, high: f32) -> f32 / {} {
+    let bounded = if v < low {
+        low
+    } else {
+        v
+    };
+    if bounded > high {
+        high
+    } else {
+        bounded
+    }
+}
 verified(abortfree) program canvas_fragment<S: gpu::ReadStorage<f32[4]>, U: gpu::Uniform<canvas::Uniforms>>(
-    color: f32[4], uv: f32[2], image: u32[3]) -> f32[4] / { U, S } {
+    color: f32[4], uv: f32[2], image: u32[4], bounds: f32[4]) -> f32[4] / { U, S } {
     let params = U::get();
     let tint = canvas::multiply(color, params.tint);
     if image[1] == 0u32 {
         return canvas::multiply(tint, params.modulation);
     }
     let texels = S::slice();
-    let x = nearest(uv[0], image[1]);
-    let y = nearest(uv[1], image[2]);
-    let index = image[0] + y * image[1] + x;
-    if index < (texels.len as! u32) {
-        return canvas::multiply(canvas::multiply(texels[index], tint), params.modulation);
-    }
-    [0.0; 4]
+    let mode = if (image[3] & 15u32) == 0u32 {
+        params.default_sampler
+    } else {
+        image[3]
+    };
+    let coords: f32[2] = if (image[3] & 16u32) != 0u32 {
+        [clip_uv(uv[0], bounds[0], bounds[2]), clip_uv(uv[1], bounds[1], bounds[3])]
+    } else {
+        uv
+    };
+    let sample = sample_canvas(texels, coords, image, mode, params.fixed_weights);
+    canvas::multiply(canvas::multiply(sample, tint), params.modulation)
 }
 
 fn canvas_shaders() -> canvas::Shaders {

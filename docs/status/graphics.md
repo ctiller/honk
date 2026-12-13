@@ -20,7 +20,9 @@ Streams support scalar and vector f32/u32/i32 attributes and RGBA8 UNORM.
 Draws support normalized clear colors, framebuffer-intersected pixel clips,
 and replacement, straight-alpha or premultiplied-alpha source-over blending.
 Buffers and pipelines are recreated per draw. A Vulkan session keeps its
-instance, device and queue after a successful readback. Changing adapter,
+instance, device and queue after a successful readback. Optional
+`vulkan::prepare` exposes the adapter name and Vulkan vendor ID before
+the first draw. Changing adapter,
 validation mode or requesting a missing index feature starts a new device.
 Failed frames go through full cleanup on retry. Hardware image
 samplers, windowing, presentation, Linux bindings, DX12 and WebGPU
@@ -77,7 +79,7 @@ The complete example is `honkc/be/shader/testdata/graphics/render.honk`.
 
 The [offscreen port](../../ports/godot/README.md) supports Node2D transforms,
 relative node paths, reparenting, visibility, modulation, Y and Z sorting,
-pixel snapping, solid geometry and nearest-filtered Sprite2D frames and regions.
+pixel snapping, solid geometry and Sprite2D frames and regions.
 CanvasModulate colors the entire canvas after texture sampling. The supported
 case has at most one visible modulator. Multiple modulators competing for
 activation across edits are outside this subset.
@@ -92,11 +94,13 @@ library, reentrant callbacks and automatic scene scheduling are unsupported.
 
 Sprite2D and AnimatedSprite2D can share nested local AtlasTexture views
 of a PNG. Regions and margins support nonnegative extents. Source
-rectangles are clipped at each level, including after a flip. The
-`filter_clip` option must be off.
+rectangles are clipped at each level, including after a flip. UV clipping
+supports Sprite2D regions and AtlasTexture's `filter_clip`. Items inherit
+nearest or linear filtering independently of clamp, repeat and mirror
+addressing. The viewport defaults to linear filtering and clamp.
 
 Each frame uses one indexed batch. Honk vertex and fragment programs read
-the same 68-byte uniform block through `gpu::Uniform`. The fragment program
+the same 76-byte uniform block through `gpu::Uniform`. The fragment program
 samples `gpu::ReadStorage<f32[4]>` at set 0, binding 3. Instances of one
 packed texture share its pixels within a scene and within a frame.
 
@@ -104,8 +108,9 @@ packed texture share its pixels within a scene and within a frame.
 source PNGs. The disk handler uses `Fs` and resolves project paths and simple
 relative paths. The PNG subset covers non-interlaced 8-bit grayscale, RGB,
 indexed, grayscale-alpha and RGBA, all five filters and transparency.
+The loader applies default transparent-edge color repair to RGBA8 imports.
 Gamma values other than 45455, escaped names, scripts, other subresources, binary
-resources, the general node lifecycle, linear filtering, text and 3D are
+resources, custom import settings, the general node lifecycle, mipmaps, text and 3D are
 outside this subset.
 
 The [fingerprinter](../../ports/godot/fingerprint.py) pairs Vulkan devices by
@@ -115,12 +120,17 @@ RGBA8 frame. Animation comparisons also include the clip name, frame,
 progress, playing speed, playing flag and signal sequence at fixed 125 ms
 ticks and between edits. See the [run instructions](../../ports/godot/README.md#checks).
 
-All 324 frames from 107 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
-`-O1` and `-O2`. The nearest sampler uses 21 fractional bits for normalized
-coordinates. Sub-texel precision varies across devices, so the comparison
-does not establish identical rounding for arbitrary UVs.
+All 344 frames from 124 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+`-O1` and `-O2`. The shader approximates hardware sampling with 21 fractional
+bits for nearest coordinates and eight per linear weight. The fingerprinter
+uses `canvas::filter_precision(session.vendor_id)` for the viewport.
+The RTX profile rounds the product of the weights to eight fractional
+bits. Other adapters default to the full product observed on Iris Xe.
+These are empirical choices. Additional near-boundary probes have shown
+nearest texel differences on Intel, including at negative repeat coordinates.
+Other devices and arbitrary fractional UVs can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `1a0833e080557652395a2a61643e90e8c0026eec1eb824c10c54e2331b941e3c` |
-| NVIDIA RTX 4090 Laptop | `fdd1d3d9fb641830fad9f0bb32236f2c71d07a6881a27bf51723e96e4fa92586` |
+| Intel Iris Xe | `4ff71748f7012d62fd96284c6420569d819c7cb8b93e995a5c9f20dabd433a43` |
+| NVIDIA RTX 4090 Laptop | `f34a59fe0ce34d4ab5093813e4d14ec1a2069d59143884b27887bb514b2c3cae` |

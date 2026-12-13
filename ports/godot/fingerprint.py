@@ -65,8 +65,9 @@ def cases():
                   "rotation", "scale", "skew", "play", "tick", "pause", "stop", "seek", "speed", "frame")
 
     def node(commands, owner=0, local=IDENTITY, mod=WHITE, own=WHITE,
-             visible=True, z=0, relative=True, behind=False, y_sort=False, layer=1):
-        flags = visible | (relative << 1) | (behind << 2) | (y_sort << 4)
+             visible=True, z=0, relative=True, behind=False, y_sort=False, layer=1, filtering=1, repeat=0):
+        flags = (visible | (relative << 1) | (behind << 2) | (y_sort << 4)
+                 | (filtering << 5) | (repeat << 7))
         if len(commands) == 1 and isinstance(commands[0], bytes) and commands[0][:4] == struct.pack("<I", 4):
             flags |= 8  # Godot constructs a Sprite2D for this item.
         data = struct.pack("<iiII14fI", owner, z, flags, layer, *local, *mod, *own, len(commands))
@@ -78,10 +79,10 @@ def cases():
 
     def scene(name, commands, parent=IDENTITY, local=IDENTITY, tint=WHITE, mod=WHITE,
               own=WHITE, parent_own=WHITE, visible=True, z=0, children=(), y_sort=False,
-              layer=1, mask=0xffffffff, snap_transforms=False, snap_vertices=False, edits=()):
+              layer=1, mask=0xffffffff, snap_transforms=False, snap_vertices=False, edits=(), filtering=1, repeat=0):
         options = snap_transforms | (snap_vertices << 1)
         data = struct.pack("<II14fII", mask, options, *parent, *tint, *parent_own, visible, 1 + len(children))
-        root = node(commands, -1, local, mod, own, z=z, y_sort=y_sort, layer=layer)
+        root = node(commands, -1, local, mod, own, z=z, y_sort=y_sort, layer=layer, filtering=filtering, repeat=repeat)
         frames.append(name)
         sequence = bytearray(struct.pack("<I", len(edits)))
         for frame, (op, target, a, b) in enumerate(edits, 1):
@@ -274,7 +275,7 @@ def cases():
 
     for path, target, mask in (("actor", "Frame", 1), ("level", "Layer/Left actor/Frame", 1),
                                ("level", "Layer/Right actor/Frame", 3), ("level", "Overlay", 2),
-                               ("overrides", "Wider", 1), ("tint", "Tint", 1)):
+                               ("overrides", "Wider", 1), ("tint", "Tint", 1), ("sampling", "Tiled", 1)):
         name = f"project {path} {target}"
         frames.append(name)
         visibility = (0, 1) if path == "tint" else ()
@@ -312,6 +313,28 @@ def cases():
                 sequence.extend(string(args[0]))
         result[name] = (struct.pack("<II", 1, 4 | snap) + string(f"res://{path}.tscn")
                         + string(target) + sequence)
+    scene("linear", [texture((0, 0, 16, 8))], filtering=2)
+    scene("linear-default", [texture((0, 0, 16, 8))], filtering=0)
+    # Separate the diagonal weights into red and blue. Green combines
+    # the other two. Each pixel samples one pair of interpolation weights.
+    corners = struct.pack("<III", 3, 2, 2) + bytes(
+        [0, 0, 255, 255, 0, 255, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255])
+    for page in range(4):
+        scene(f"bilinear-{page}", [
+            corners + struct.pack("<12f", i % 32, i // 32, 1, 1, i % 256 / 256 - 0.5,
+                                  (i // 256 + 4 * page) / 16 - 0.5, 2, 2, *WHITE)
+            for i in range(1024)], filtering=2)
+    for mode in (1, 2, 3):
+        for filtering in (1, 2):
+            scene(f"address-{filtering}-{mode}", [texture((0, 0, 28, 12), (-5, -2, 14, 6))],
+                  filtering=filtering, repeat=mode)
+    for mode in (1, 2, 3):
+        scene(f"boundary-{mode}", [texture((0, 0, 12, 8), (-9, -5, 24, 16))], repeat=mode)
+    scene("filter-reparent", [], filtering=2, repeat=2, children=[
+        node([], filtering=1, repeat=0), node([], filtering=0, repeat=3),
+        node([sprite(centered=False, region=(-3, -1, 10, 4))], owner=1, filtering=0,
+             local=(3, 0, 0, 4, 0, 0))], edits=[
+        ("reparent", 3, 2, 0), ("reparent", 3, 0, 0), ("reparent", 3, 1, 0)])
     return result, frames
 
 
