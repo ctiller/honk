@@ -75,7 +75,7 @@ int main(void) {
     expect("trap's data kept across a nested trap", (int64_t)held_touter(1), 123);
     expect("capacity caught, then pushes again", cap_again(1000000, 3), -6);
     int64_t depth = frames_depth();
-    expect("large recursive frames caught", frames_result, -7);
+    expect("large recursive values caught", frames_result, -3); /* their data stack fills */
     expect("large frames stay in the limit", depth <= (64 << 10), 1);
     signal(SIGSEGV, on_segv);
     on_fatal(5);

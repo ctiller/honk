@@ -518,12 +518,20 @@ static GS_UNUSED void gs_fs_restore_tops(int64_t at) {
    frames that called it: one it does not handle stops the processor. */
 /* Set while generated code is in a call to foreign code (an extern the
    runtime does not define), where it keeps no stack top in a local and the
-   runtime is between operations (docs/findings/trap-fn.md); each entry
-   starts it clear. */
-static int gs_fs_in_extern;
+   runtime is between operations, and while an entry saves or puts back
+   what it stops (docs/findings/trap-fn.md); clear while its Honk code
+   runs. With gs_fs_depth (the entries running), a trap entry reads it
+   asynchronously: both are volatile, and fences keep the stores around
+   them in order. */
+static volatile int gs_fs_in_extern;
+static volatile int64_t gs_fs_depth;
+#define GS_FS_FENCE() __atomic_signal_fence(__ATOMIC_SEQ_CST)
+#define GS_FS_EXTERN_IN() (GS_FS_FENCE(), gs_fs_in_extern = 1, GS_FS_FENCE())
+#define GS_FS_EXTERN_OUT() (GS_FS_FENCE(), gs_fs_in_extern = 0, GS_FS_FENCE())
 #define GS_FS_ENTRY_SAVE()                                                         \
-    int64_t gs_fs_tops_ = gs_fs_save_tops();                                       \
     int gs_fs_inx_ = gs_fs_in_extern;                                              \
+    GS_FS_EXTERN_IN();                                                             \
+    int64_t gs_fs_tops_ = gs_fs_save_tops();                                       \
     uintptr_t gs_fs_lim_ = gs_stack_limit, gs_fs_elim_ = gs_fs_entry_limit;        \
     gs_onst *gs_fs_on_ = gs_onst_head;                                             \
     int64_t gs_fs_floor_ = gs_catch_floor, gs_fs_ncatch_ = gs_ncatch;              \
@@ -531,26 +539,27 @@ static int gs_fs_in_extern;
     int64_t gs_fs_ufloor_ = gs_unwind_floor, gs_fs_depth_ = gs_fs_depth;           \
     int gs_fs_unw_ = gs_unwinding;                                                 \
     gs_onst_head = NULL;                                                           \
-    gs_fs_in_extern = 0;                                                           \
     gs_catch_floor = gs_ncatch;                                                    \
     gs_check_top = -1;                                                             \
     gs_unwinding = 0;
 #define GS_FS_ENTRY_RESTORE()                                                      \
-    (gs_fs_restore_tops(gs_fs_tops_), gs_fs_entry_limit = gs_fs_elim_, GS_SET_STACK_LIMIT(gs_fs_lim_),              \
+    (GS_FS_EXTERN_IN(), gs_fs_restore_tops(gs_fs_tops_), gs_fs_entry_limit = gs_fs_elim_, GS_SET_STACK_LIMIT(gs_fs_lim_),              \
      gs_onst_head = gs_fs_on_, gs_catch_floor = gs_fs_floor_, gs_ncatch = gs_fs_ncatch_, \
      gs_check_top = gs_fs_ctop_, gs_ndefer = gs_fs_ndefer_, gs_unwind_floor = gs_fs_ufloor_, \
-     gs_unwinding = gs_fs_unw_, gs_fs_depth = gs_fs_depth_, gs_fs_in_extern = gs_fs_inx_)
+     gs_unwinding = gs_fs_unw_, gs_fs_depth = gs_fs_depth_, GS_FS_FENCE(), gs_fs_in_extern = gs_fs_inx_, \
+     GS_FS_FENCE())
 
 /* An export's call from the host (GS_FS_EXPORT_ENTER, and LEAVE when it
    returns): its native stack's limit is GS_FS_HOST_STACK below the call.
    It uses the data stacks of the code it may have stopped (from an extern
    that code called), above their tops. */
-static int64_t gs_fs_depth;
 #define GS_FS_EXPORT_ENTER()                                                       \
     GS_FS_ENTRY_SAVE()                                                             \
     gs_fs_entry_limit = gs_fs_limit_below(GS_SP(), GS_FS_HOST_STACK, gs_fs_depth ? gs_fs_lim_ : 0); \
     GS_SET_STACK_LIMIT(gs_fs_entry_limit);                                         \
-    gs_fs_depth++;
+    GS_FS_FENCE();                                                                 \
+    gs_fs_depth = gs_fs_depth + 1;                                                 \
+    GS_FS_EXTERN_OUT();
 #define GS_FS_EXPORT_LEAVE() GS_FS_ENTRY_RESTORE()
 
 /* A trap entry (docs/findings/trap-fn.md), which foreign code a hardware
@@ -575,7 +584,9 @@ static int64_t gs_fs_depth;
     gs_nstks = gs_fs_trap_nstks;                                                   \
     gs_fs_entry_limit = gs_fs_limit_below(GS_SP(), GS_FS_TRAP_STACK, gs_fs_depth ? gs_fs_lim_ : 0); \
     GS_SET_STACK_LIMIT(gs_fs_entry_limit);                                         \
-    gs_fs_depth = 1;
+    GS_FS_FENCE();                                                                 \
+    gs_fs_depth = 1;                                                               \
+    GS_FS_EXTERN_OUT();
 #define GS_FS_TRAP_LEAVE()                                                         \
     ((void)(gs_fs_noret_ && (gs_panic("a trap fn returned to Honk code it stopped outside an extern call"), 0)), \
      gs_stks = gs_fs_stks_, gs_nstks = gs_fs_nstks_, GS_FS_ENTRY_RESTORE())

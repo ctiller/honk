@@ -52,7 +52,10 @@ static GS_UNUSED uint8_t gs_ffi_bytes(uint64_t p, int64_t n, gs_rref out) {
    instruction with a test and a library call at every use, and will not
    vectorize a loop around one. A compiler that has a square root without
    errno uses that instead; the value is the same correctly rounded root
-   either way, and NaN for a negative argument. */
+   either way, and NaN for a negative argument. A freestanding unit, built
+   without floating-point registers, has none of these float helpers
+   (as header_api's gs_f2iwrap). */
+#ifndef GS_FREESTANDING
 #if defined(__has_builtin)
 #if __has_builtin(__builtin_elementwise_sqrt)
 #define GS_SQRT_NO_ERRNO 1
@@ -119,6 +122,7 @@ static GS_UNUSED double gs_mul_add(double x, double y, double z) {
 static GS_UNUSED float gs_mul_addf(float x, float y, float z) {
     return GS_MUL_ADD_CAT(gs_mul_addf_, GS_MUL_ADD_BASE)(x, y, z);
 }
+#endif
 #define gs_mul_add(x, y, z) GS_MUL_ADD_CAT(gs_mul_add_, GS_MUL_ADD_MODE)(x, y, z)
 #define gs_mul_addf(x, y, z) GS_MUL_ADD_CAT(gs_mul_addf_, GS_MUL_ADD_MODE)(x, y, z)
 
