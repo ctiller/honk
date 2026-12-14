@@ -435,8 +435,9 @@ typedef struct gs_onst {
     struct gs_onst *prev;
     uint8_t *base; /* (NULL: a static stack, the emergency or unwind one) */
     uintptr_t outer, inner;
-    int emerg;
+    int emerg; /* 1: the emergency stack; 2: the unwind stack */
 } gs_onst;
+static int gs_fs_unw_busy;
 static gs_onst *gs_onst_head;
 /* The limit of the entry (honk_init, an export or a trap) running now. */
 static uintptr_t gs_fs_entry_limit;
@@ -445,7 +446,8 @@ static uintptr_t gs_fs_entry_limit;
    stack: the stacks it leaves are given back. */
 static GS_NORETURN void gs_onst_longjmp(gs_onst *to, jmp_buf *jb) {
     while (gs_onst_head && gs_onst_head != to) {
-        if (gs_onst_head->emerg) gs_fs_fail_top = gs_fs_emerg + sizeof gs_fs_emerg;
+        if (gs_onst_head->emerg == 1) gs_fs_fail_top = gs_fs_emerg + sizeof gs_fs_emerg;
+        if (gs_onst_head->emerg == 2) gs_fs_unw_busy = 0;
         free(gs_onst_head->base);
         gs_onst_head = gs_onst_head->prev;
     }
@@ -476,7 +478,8 @@ static GS_NORETURN void gs_fs_emerg_fail(void) {
    the failure was, maybe with only GS_FS_SLOP left (after Check::stack):
    honkc's thunk calls its body through this with the body's bound
    (gs_fsd). Without room here the body runs on the unwind stack, entered
-   as gs_on_stack's; without room there it fails Check::stack. */
+   as gs_on_stack's; without room there, or with it in use by code a
+   trap stopped (the trap is on another stack), it fails Check::stack. */
 #ifndef GS_FS_UNWIND_STACK
 #define GS_FS_UNWIND_STACK (64u << 10)
 #endif
@@ -488,18 +491,18 @@ static GS_UNUSED void gs_fs_thunk_call(void (*body)(void *), void *env, int64_t 
         body(env);
         return;
     }
-    if ((sp >= (uintptr_t)gs_fs_unw && sp < (uintptr_t)gs_fs_unw + sizeof gs_fs_unw) ||
-        (uintptr_t)bound + GS_FS_SLOP > sizeof gs_fs_unw)
-        gs_stack_check_fail();
+    if (gs_fs_unw_busy || (uintptr_t)bound + GS_FS_SLOP > sizeof gs_fs_unw) gs_stack_check_fail();
     gs_onst s;
     s.prev = gs_onst_head;
     s.base = NULL;
     s.outer = gs_stack_limit;
     s.inner = (uintptr_t)gs_fs_unw + GS_FS_SLOP;
-    s.emerg = 0;
+    s.emerg = 2;
     gs_onst_head = &s;
     GS_SET_STACK_LIMIT(s.inner);
+    gs_fs_unw_busy = 1;
     gs_fs_call_on(gs_fs_unw + sizeof gs_fs_unw, body, env);
+    gs_fs_unw_busy = 0;
     gs_onst_head = s.prev;
     GS_SET_STACK_LIMIT(s.outer);
 }

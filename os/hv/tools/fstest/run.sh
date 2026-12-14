@@ -15,7 +15,7 @@ mkdir -p "$OUT"
 $CAP timeout 300 "$HC" build --freestanding --trust=unverified --stdlib "$root/stdlib" \
     --header "$OUT/fstest.h" "$here/fstest.honk" -o "$OUT/fstest.c"
 # (Its trap fns call the dispatcher of every case, whose frame bound is
-# more than the default 16 KiB a trap's native stack has.)
+# more than the default 64 KiB a trap's native stack has.)
 $CC -ffreestanding -fno-builtin -fno-stack-protector -mgeneral-regs-only $OPT -w \
     -DGS_FS_TRAP_STACK="(256u << 10)" -c "$OUT/fstest.c" -o "$OUT/fstest.o"
 $CC -O1 $([ "$OPT" = -O0 ] && echo -DFSTEST_O0) -I"$OUT" "$here/host.c" "$OUT/fstest.o" -o "$OUT/fstest"

@@ -88,6 +88,12 @@ int main(void) {
     depth = frames_depth(11);
     expect("ordinary calls under a recursion caught", frames_result, -7);
     expect("their frames stay in the limit", depth <= (64 << 10), 1);
+    depth = frames_depth(12);
+    expect("format calls under a recursion caught", frames_result, -7);
+    expect("format frames stay in the limit", depth <= (64 << 10), 1);
+    depth = frames_depth(13);
+    expect("tail calls under a recursion caught", frames_result, -7);
+    expect("tail call frames stay in the limit", depth <= (64 << 10), 1);
     depth = frames_depth(100);
     expect("a handler after Check::stack", frames_result, 10);
     expect("it stays in the limit", depth <= (64 << 10), 1);
