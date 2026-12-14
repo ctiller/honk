@@ -88,6 +88,10 @@ Static Polygon2D meshes support concave contours, indexed faces, internal
 vertices, inversion, vertex colors, transformed UVs and PNG or AtlasTexture
 sampling. Skeletal deformation and runtime mesh edits are unsupported.
 
+Static Line2D supports open and closed strips, sharp, bevel and round
+joins, box and round caps, and tiled or stretched textures. Width curves
+and gradients are unsupported.
+
 Camera2D supports both anchors, signed zoom, offset, rotation, limits and
 snapping. Use `make_current` to switch and `set_camera` to edit. Disabling
 or detaching the active camera selects the first enabled one in tree
@@ -103,7 +107,7 @@ Parallax2D supports tracking, limits, autoscroll and nested repeats.
 Use `begin_scroll` and `finish_scroll` for fixed ticks under a scrolling
 ancestor. Extra geometry is limited to 128 MiB per frame.
 
-The camera, layer, parallax, polygon and sampling code is idiomatic Honk
+The camera, layer, parallax, polygon, line and sampling code is idiomatic Honk
 that matches Honk's specs. `TransformMath` handles f32 trigonometry and square roots
 through `Foreign` calls to libm. Standard `math` still lacks the Math
 capability specified in language §12.2.
@@ -139,28 +143,29 @@ The [fingerprinter](../../ports/godot/fingerprint.py) pairs Vulkan devices by
 name. Its Godot oracle uses the mobile renderer and native scene loader.
 It compares four world points (local for CanvasLayer) and every byte of a
 32×32 RGBA8 frame. Playback checks include clip, frame, progress, speed,
-playing flag and signals at 125 ms ticks and between edits. The 2,718
+playing flag and signals at 125 ms ticks and between edits. The 3,138
 camera observations cover selection, canvas transform, center and four
-screen points after explicit scroll updates, including 325 layer and 360 polygon frames.
+screen points after scroll updates, including 325 layer, 360 polygon and 420 line frames.
 At 125 ms intervals, 679 motion samples include target and rotation.
 894 frames add 1,964 parallax records covering positions, offsets, repeats
 and processing state. Camera edits use initial depth-first order. See the
 [run instructions](../../ports/godot/README.md#checks).
 
-All 3114 frames from 351 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 3544 frames from 445 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping uses compensated binary32 dot products
 to approximate the mobile renderer's fused operations. Other rounding
 orders and extreme scales can change coverage near half-pixel boundaries.
 
 The 48 nearest grids compare 49,152 samples across clamp, repeat and mirror.
+Ten linear grids check 10,240 samples across mirrored tiles and tinted ramps.
 `canvas::filter_precision(session.vendor_id)` selects the empirical profile.
-RTX rounds nearest coordinates down to 21 fractional bits, or 22 if
-either texture dimension exceeds 8192. Iris Xe (the
-default profile) truncates toward zero to 22. Both use eight fractional
-bits per linear weight. RTX also rounds their product to eight bits.
+RTX rounds UVs down to 21 fractional bits, or 22 if either dimension exceeds
+8192. Iris Xe (the default) truncates toward zero to 22. Both use eight fractional
+bits per linear weight. RTX also rounds their product to eight bits
+and the filtered RGBA8 sample to 16 bits per channel before tinting.
 Other devices and interpolated UVs near boundaries can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `8a79742a760f1ff49f56897c2125fdf57b6a7d180dc0d89663a19be2ae94ed07` |
-| NVIDIA RTX 4090 Laptop | `5e0b1cd5ce79cb2c68630de28d547d268f7f5d1addd31033c3ace22f43e95287` |
+| Intel Iris Xe | `ec45b58ca6c5ac9e931c9ca1d063b5e2bc28415a44ebc5589f00faf2ae2e7fdc` |
+| NVIDIA RTX 4090 Laptop | `53a7c77900aa45791b84ba9f0e83537361df0dc8fa27483063859e1c7d6ea5f1` |

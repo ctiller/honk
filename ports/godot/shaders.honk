@@ -36,7 +36,7 @@ verified(abortfree) program canvas_vertex<S: gpu::ReadStorage<f32[4]>, U: gpu::U
 // profile truncates signed coordinates to 22 fractional bits. The
 // fixed-weight profile floors to 21 (22 for large images).
 // Unsigned conversion wraps, so negative tiles retain the same parity.
-verified(abortfree) fn nearest_units(coord: f32, fixed: u32, large: bool) -> u32 / {} {
+verified(abortfree) fn texture_units(coord: f32, fixed: u32, large: bool) -> u32 / {} {
     if fixed == 0u32 {
         return (coord * 4194304.0f32) as! u32;
     }
@@ -58,106 +58,75 @@ verified(abortfree) fn nearest_units(coord: f32, fixed: u32, large: bool) -> u32
     units * step
 }
 
+struct Address { index: u32, fraction: u32, reverse: bool }
+
 // The texture budget bounds each dimension by 2^23. The rounded
 // product can cross an integer boundary only by landing on it. In that
 // case bit 21 of the exact product distinguishes rounding up from down.
 // Unsigned multiplication preserves all 22 low bits even on overflow.
-verified(abortfree) fn nearest_index(coord: f32, extent: u32, mode: u32, fixed: u32, large: bool) -> u32 / {} {
+verified(abortfree) fn address(coord: f32, extent: u32, mode: u32, fixed: u32, large: bool) -> Address / {} {
     if (mode & 12u32) == 0u32 {
         if coord <= 0.0f32 {
-            return 0u32;
+            return Address { index: 0u32, fraction: 0u32, reverse: false };
         }
         if coord >= 1.0f32 {
-            return extent - 1u32;
+            return Address { index: extent - 1u32, fraction: 0x400000u32, reverse: false };
         }
     }
-    let units = nearest_units(coord, fixed, large);
+    let units = texture_units(coord, fixed, large);
     let fraction = units & 0x3fffffu32;
     let normalized: f32 = fraction * 0.0000002384185791015625f32;
     let position: f32 = normalized * extent;
     let candidate = position as! u32;
     let rounded: f32 = candidate;
-    let index = if position == rounded && ((fraction * extent) & 0x200000u32) != 0u32 {
+    let remainder = (fraction * extent) & 0x3fffffu32;
+    let index = if position == rounded && (remainder & 0x200000u32) != 0u32 {
         candidate - 1u32
     } else {
         candidate
     };
-    if (mode & 8u32) != 0u32 && (units & 0x400000u32) != 0u32 {
-        return extent - 1u32 - index;
-    }
-    index
+    let reverse = (mode & 8u32) != 0u32 && (units & 0x400000u32) != 0u32;
+    Address { index: index, fraction: remainder, reverse: reverse }
 }
 
-// Fold normalized coordinates before choosing texels. Binary32 values
-// beyond 2^23 are already integral. Keep the tile parity for mirroring.
-struct Address { position: f32, reverse: bool }
-verified(abortfree) fn address(coord: f32, mode: u32, fixed: u32) -> Address / {} {
-    if (mode & 12u32) == 0u32 {
-        if coord <= 0.0f32 {
-            return Address { position: 0.0, reverse: false };
-        }
-        if coord >= 1.0f32 {
-            return Address { position: 1.0, reverse: false };
-        }
-        return Address { position: coord, reverse: false };
+verified(abortfree) fn nearest_index(axis: Address, extent: u32) -> u32 / {} {
+    if axis.reverse {
+        return extent - 1u32 - axis.index;
     }
-    let whole = (coord as! i32) as f32;
-    // On the full-product adapter, a negative remainder smaller than
-    // one normalized unit can collapse to zero at a repeat seam. The
-    // fixed-product adapter wraps before reducing coordinate precision.
-    let position = if fixed == 0u32 && whole > coord && whole - coord < 0.000000476837158203125f32 {
-        whole
-    } else {
-        coord
-    };
-    let tile: f32 = if position >= 8388608.0f32 || position <= -8388608.0f32 {
-        position
-    } else if whole > position {
-        whole - 1.0f32
-    } else {
-        whole
-    };
-    let reverse = (mode & 8u32) != 0u32 && ((tile as! u32) & 1u32) != 0u32;
-    Address { position: position - tile, reverse: reverse }
+    axis.index
 }
 
 struct Footprint { low: u32, high: u32, weight: f32 }
 verified(abortfree) fn footprint(axis: Address, extent: u32, mode: u32) -> Footprint / {} {
-    // Texel centers are at half-integers. Only repeat wraps a pair
-    // straddling a texture edge. Clamp and mirror duplicate the edge.
-    let coord = if axis.reverse {
-        1.0f32 - axis.position
-    } else {
-        axis.position
-    };
-    let pos = coord * extent - 0.5f32;
-    let base: f32 = if pos < 0.0f32 {
-        -1.0f32
-    } else {
-        pos as! u32
-    };
-    let units = ((pos - base) * 256.0f32 + 0.5f32) as! u32;
-    let weight: f32 = units * 0.00390625f32;
+    // Round the exact fractional product to eight bits at texel centers.
+    // Only repeat wraps across edges. Mirror reverses texel addresses
+    // after rounding, preserving the order of the two filter weights.
+    let scaled: f32 = axis.fraction * 0.00006103515625f32;
+    let rounded = (scaled + 0.5f32) as! u32;
     let last = extent - 1u32;
     let repeat = (mode & 4u32) != 0u32;
-    if pos < 0.0f32 {
-        let first: u32 = if repeat {
-            last
-        } else {
-            0u32
-        };
-        return Footprint { low: first, high: 0u32, weight: weight };
+    var low = axis.index;
+    var high = axis.index;
+    var units = rounded + 128u32;
+    if axis.fraction < 0x200000u32 {
+        if low != 0u32 {
+            low = low - 1u32;
+        } else if repeat {
+            low = last;
+        }
+    } else {
+        units = rounded - 128u32;
+        if high < last {
+            high = high + 1u32;
+        } else if repeat {
+            high = 0u32;
+        }
     }
-    let low = pos as! u32;
-    if low >= last {
-        let end: u32 = if repeat {
-            0u32
-        } else {
-            last
-        };
-        return Footprint { low: last, high: end, weight: weight };
+    let weight: f32 = units * 0.00390625f32;
+    if axis.reverse {
+        return Footprint { low: last - low, high: last - high, weight: weight };
     }
-    Footprint { low: low, high: low + 1u32, weight: weight }
+    Footprint { low: low, high: high, weight: weight }
 }
 verified(abortfree) fn texel(data: const f32[4][:], index: u32) -> f32[4] / {} {
     if index < (data.len as! u32) {
@@ -169,15 +138,23 @@ verified(abortfree) fn fixed_weight(value: f32) -> f32 / {} {
     let rounded = (value * 256.0f32 + 0.5f32) as! u32;
     rounded * 0.00390625f32
 }
+// Recover the sum of byte texels times integer weights (0..65280).
+// The fixed profile rounds to a 16-bit normalized sample before tint.
+verified(abortfree) fn fixed_sample(value: f32) -> f32 / {} {
+    let sum = (value * 65280.0f32 + 0.5f32) as! u32;
+    let scaled: f32 = (sum * 257u32 + 128u32) * 0.00390625f32;
+    let units: f32 = scaled as! u32;
+    units / 65535.0f32
+}
 verified(abortfree) fn sample_canvas(data: const f32[4][:], uv: f32[2], image: u32[4], mode: u32, fixed: u32) -> f32[4] / {} {
+    let large = image[1] > 8192u32 || image[2] > 8192u32;
+    let u = address(uv[0], image[1], mode, fixed, large);
+    let v = address(uv[1], image[2], mode, fixed, large);
     if (mode & 2u32) == 0u32 {
-        let large = image[1] > 8192u32 || image[2] > 8192u32;
-        let x = nearest_index(uv[0], image[1], mode, fixed, large);
-        let y = nearest_index(uv[1], image[2], mode, fixed, large);
+        let x = nearest_index(u, image[1]);
+        let y = nearest_index(v, image[2]);
         return texel(data, image[0] + y * image[1] + x);
     }
-    let u = address(uv[0], mode, fixed);
-    let v = address(uv[1], mode, fixed);
     let x = footprint(u, image[1], mode);
     let y = footprint(v, image[2], mode);
     let top = image[0] + y.low * image[1];
@@ -195,10 +172,14 @@ verified(abortfree) fn sample_canvas(data: const f32[4][:], uv: f32[2], image: u
     let wb = x.weight - wd;
     let wc = y.weight - wd;
     let wa = 1.0f32 - wb - wc - wd;
-    [a[0] * wa + b[0] * wb + c[0] * wc + d[0] * wd,
+    let color: f32[4] = [a[0] * wa + b[0] * wb + c[0] * wc + d[0] * wd,
         a[1] * wa + b[1] * wb + c[1] * wc + d[1] * wd,
         a[2] * wa + b[2] * wb + c[2] * wc + d[2] * wd,
-        a[3] * wa + b[3] * wb + c[3] * wc + d[3] * wd]
+        a[3] * wa + b[3] * wb + c[3] * wc + d[3] * wd];
+    if fixed != 0u32 {
+        return [fixed_sample(color[0]), fixed_sample(color[1]), fixed_sample(color[2]), fixed_sample(color[3])];
+    }
+    color
 }
 
 verified(abortfree) fn clip_uv(v: f32, low: f32, high: f32) -> f32 / {} {
