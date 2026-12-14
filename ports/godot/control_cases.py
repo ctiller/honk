@@ -87,6 +87,41 @@ def add_control_cases(camera):
         camera(f"presence {action} 2 direction 2", 128, [(action, 1, 0, 0), wait,
                ("direction", 2, 3, 0), ("size", 2, 12, 7), restore, wait], "control/precision")
 
+    for mode in (0, 16):
+        for flags in (0, 1, 2, 3, 256, 259):
+            camera(f"view {mode} {flags}", flags | mode | 128, [
+                ("position", 1, 2, 3), ("wait", 2, 0, 0), ("wait", 3, 0, 0),
+                ("position", 0, 0, 0), ("wait", 1, 0, 0), ("wait", 2, 0, 0),
+                ("position", 1, 7, 6), ("wait", 3, 0, 0)], "control/view")
+    for swap in (0, 1):
+        first = ("current", 5, 0, 0) if swap else ("wait", 0, 0, 0)
+        camera(f"switch {swap}", 128, [first, ("position", 4, 8, 4),
+               ("current", 5, 0, 0), ("wait", 4, 0, 0), ("current", 2, 0, 0),
+               ("position", 1, 2, 3), ("wait", 3, 0, 0)], "control/view")
+    for target in (1, 2, 3):
+        for mode in ("remove", "move", "keep"):
+            take = [("remove", 2, 0, 0), ("wait", 2, 0, 0), ("wait", 3, 0, 0),
+                    ("add", 2, 4, 0)] if mode == "remove" else [("reparent", 2, 4, int(mode == "keep"))]
+            camera(f"offtree {mode} {target}", 128, [
+                ("remove", 1, 0, 0), ("remove", 4, 0, 0), ("wait", target, 0, 0),
+                *take, ("wait", 3, 0, 0), ("position", 4, 9, 4), ("wait", 2, 0, 0),
+                ("wait", 3, 0, 0), ("position", 3, 1, 2), ("add", 4, 0, 0),
+                ("wait", 3, 0, 0), ("add", 1, 0, 0)], "control/offtree")
+
+    for source, destination in ((2, 3), (3, 2)):
+        for mode in ("direct", "read", "local"):
+            for override in (0, 1):
+                edits = [("direction", 1, source, 0), ("direction", 4, destination, 0),
+                         ("direction", 3, 2 if override else 0, 0), ("remove", 4, 0, 0)]
+                if mode == "read":
+                    edits.append(("remove", 2, 0, 0))
+                    edits.append(("add", 2, 4, 0))
+                else:
+                    edits.append(("reparent", 2, 4, int(mode == "direct")))
+                edits.extend([("wait", 3, 0, 0), ("position", 2, 7, 8),
+                              ("add", 4, 0, 0), ("wait", 3, 0, 0)])
+                camera(f"transfer {source} {mode} {override}", 128, edits, "control/transfer")
+
 
 def check_controls(corpus, views, ref, stride):
     counts = {"nested": 4, "pivot": 2, "rtl": 6, "limits": 4, "layers": 3, "presets": 17, "cached": 4}
@@ -96,6 +131,10 @@ def check_controls(corpus, views, ref, stride):
             check_scrolling(frame, views[frame], ref[i * stride + 32:(i + 1) * stride])
         if frame.startswith(("camera show ", "camera precision ", "camera reentry ")):
             check_refresh(frame, views[frame], ref[i * stride:(i + 1) * stride])
+        if frame.startswith(("camera view ", "camera switch ", "camera offtree ")):
+            check_world(frame, views[frame], ref[i * stride:(i + 1) * stride])
+        if frame.startswith("camera transfer "):
+            check_transfer(frame, views[frame])
         if frame.startswith("camera presence "):
             check_presence(frame, views[frame], ref[i * stride:(i + 1) * stride])
         if frame.startswith("camera control "):
@@ -205,3 +244,62 @@ def check_scrolling(frame, trace, pixels):
         raise AssertionError(f"missing direction or autoscroll change in {frame}")
     if not any(pixels[3::4]):
         raise AssertionError(f"empty scrolling scene in {frame}")
+
+
+def check_transfer(frame, trace):
+    words = frame.split()
+    step = int(words[5]) if len(words) > 5 else 0
+    if len(trace) != 328 or struct.unpack_from("<I", trace, 68) != (4,):
+        raise AssertionError(f"missing transfer records in {frame}")
+    if step < 5:
+        return
+    slot, marker = list(struct.iter_unpack("<II14f", trace[72:]))[1:3]
+    read = words[3] == "read"
+    entered = step >= (9 if read else 8)
+    rtl = words[2] == "2" and (not read or entered)
+    if slot[1] != rtl or marker[1] != (rtl and words[4] == "0"):
+        raise AssertionError(f"wrong inherited direction in {frame}")
+    if entered:
+        expected = -20 if read and rtl else 7
+        if slot[2] != expected:
+            raise AssertionError(f"wrong slot position after reentry in {frame}")
+    elif words[3] == "direct" and slot[9] != (-20 if rtl or step < 7 else 7):
+        raise AssertionError(f"wrong detached offset in {frame}")
+
+
+def check_world(frame, trace, record):
+    words = frame.split()
+    switch = words[1] == "switch"
+    fields = 3 if switch else 4
+    step = int(words[fields]) if len(words) > fields else 0
+    x, = struct.unpack_from("<f", record)
+    header = 80 if words[1] == "view" and words[2] == "16" else 68
+    count, = struct.unpack_from("<I", trace, header)
+    camera, = struct.unpack_from("<i", trace)
+    if words[1] == "offtree":
+        if camera != -1 or count != 3:
+            raise AssertionError(f"wrong detached scene in {frame}")
+        mode, target = words[2], int(words[3])
+        # The target of the first read controls which detached ancestors
+        # are cached when the slot loses its parent and gains another.
+        if mode == "remove":
+            cached = 6 if target == 1 else 9
+            expected = {5: cached - 2, 6: cached, 7: 17, 8: cached, 11: cached, 12: 18, 14: 14}
+        else:
+            slot = 20 if mode == "keep" else 17
+            cached = 9 if target == 3 else slot + 2
+            expected = {4: slot, 5: cached, 7: slot, 8: cached, 9: slot + 1, 11: slot - 3}
+        if step in expected and x != expected[step]:
+            raise AssertionError(f"wrong detached transform in {frame}")
+        return
+    alternate = switch and (3 <= step <= 4 or (words[2] == "1" and 1 <= step <= 2))
+    if count != 4 or camera != (5 if alternate else 2) or not any(record[35::4]):
+        raise AssertionError(f"missing active camera or controls in {frame}")
+    if switch:
+        if step in (2, 4) and (x > 8) != (words[2] == "1"):
+            raise AssertionError(f"wrong camera ancestor cache in {frame}")
+    else:
+        center, = struct.unpack_from("<f", trace, 28)
+        local, = struct.unpack_from("<f", trace, header + 12)
+        if 1 <= step <= 6 and (local != 2 or (center > 14) != (step < 4)):
+            raise AssertionError(f"wrong camera center after a tiny move in {frame}")

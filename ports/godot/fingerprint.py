@@ -633,7 +633,7 @@ def reference(godot, work, corpus, index, commands):
     print(f"Godot {VERSION} device {index} {names[0]} {hashlib.sha256(ref).hexdigest()}", flush=True)
     views = camera_records(corpus, cameras.read_bytes(), commands)
     check_controls(corpus, views, ref, RECORD)
-    if {struct.unpack_from("<i", data)[0] for data in views.values()} != {-1, 0, 1, 2, 3, 6, 7}:
+    if {struct.unpack_from("<i", data)[0] for data in views.values()} != {-1, 0, 1, 2, 3, 5, 6, 7}:
         raise AssertionError("missing camera handoff")
     edge = corpus.index("camera root 2") * RECORD + 32 + (20 * 32 + 24) * 4
     if ref[edge:edge + 4] != bytes([255, 0, 255, 255]):
@@ -678,7 +678,7 @@ def main():
         references = {name: ref}
         for opt in args.opt or range(3):
             exe = work / "canvas.exe"
-            run([compiler, "build", f"-O{opt}", "--no-debug", HERE / "fingerprint.honk", "-o", exe], ROOT)
+            run([compiler, "build", "--trust=unverified", f"-O{opt}", "--no-debug", HERE / "fingerprint.honk", "-o", exe], ROOT)
             for device in args.device or [0, 1]:
                 (work / "device.bin").write_bytes(struct.pack("<I", device))
                 output = work / "honk.bin"
