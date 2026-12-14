@@ -15,10 +15,11 @@ and `docs/design/07.1-commands.md` have no text for it yet.
   its start, and data-stack regions come down from its end, committed
   whole (`docs/findings/data-stack-capacity-check.md`).
 * Native stack: each export call takes a limit `GS_FS_HOST_STACK` below
-  it. With no guard page, each function of a recursive cycle checks on
-  entry, and its large values live on a data stack, so its frame stays
-  within the 8 KiB slop below the limit. A deep non-recursive chain
-  overruns unseen. Should every frame check?
+  it. No guard page: a call into a recursive cycle checks room for the
+  callee's frame (the sum of every local its C declares); the callee and
+  a nested export check again once it is allocated, failing on an
+  emergency stack. Deep non-recursive chains overrun unseen. Should every
+  frame check?
 * A failure an entry does not handle never unwinds into foreign frames. It
   keeps its message in `gs_fs_failure` and stops the processor
   (`cli; hlt`). An entry puts every data stack's top back as it returns,

@@ -186,20 +186,30 @@ GS_LIBM float gs_coshf(float x) GS_LIBM1(coshf)
 GS_LIBM float gs_tanhf(float x) GS_LIBM1(tanhf)
 
 /* std's find_any and find_pair over a slice (gs_scan_any, gs_scan_pair); a
-   set is a pointer to std's ByteSet. */
+   set is a pointer to std's ByteSet. Not in a freestanding unit, whose
+   runtime has no gs_scan_any (gcc -O0 keeps unused statics). */
+#ifndef GS_FREESTANDING
 static GS_UNUSED int64_t gs_find_any(sl_u8 s, const void *set) { return gs_scan_any(s.data, s.len, set); }
 static GS_UNUSED int64_t gs_find_pair(sl_u8 s, const void *a, int64_t d, const void *b) {
     return gs_scan_pair(s.data, s.len, a, d, b);
 }
+#endif
 
 /* std's popcount, clz and ctz (64 for zero): the instruction where the C
    compiler has one, and counting under TinyCC. MSVC's popcount is an
-   instruction past x86-64's baseline, which /arch:AVX and up promise. */
+   instruction past x86-64's baseline, which /arch:AVX and up promise. A
+   freestanding unit built by gcc without POPCNT counts by table: gcc's
+   builtin would call libgcc's __popcountdi2, which a kernel may lack. */
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 #endif
 static GS_UNUSED int64_t gs_popcount(uint64_t x) {
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+#if defined(GS_FREESTANDING) && !defined(__clang__) && !defined(__POPCNT__)
+    static const uint8_t nib[16] = {0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4};
+    int64_t n = 0;
+    for (int i = 0; i < 16; i++) n += nib[(x >> (4 * i)) & 15];
+    return n;
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
     return __builtin_popcountll(x);
 #elif defined(_MSC_VER) && defined(_M_X64) && defined(__AVX__)
     return (int64_t)__popcnt64(x);
