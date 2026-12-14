@@ -27,7 +27,10 @@ def main():
         "index_ranges": "",
         "indexed_geometry": "",
         "indexed_failure": None,
-        "blend_changes": "Vulkan: all 40 native allocation failure points cleaned up\n",
+        "blend_changes": "".join(
+            f"Vulkan: all {count} native allocation failure points cleaned up\n"
+            for count in (40, 41)
+        ),
         "indexed_render": "".join(
             f"Vulkan device {device}: indexed GUI mesh, signed bases and empty draws passed\n"
             for device in (0, 1)

@@ -3,7 +3,7 @@
 // Keep the canvas view in the shader uniform when a camera is active.
 // Accumulate item colors in the order used for the visibility cutoff.
 namespace canvas;
-import .parallax;
+import .clipping;
 import std;
 
 struct Order { z: i32 = 0, relative: bool = true, behind: bool = false, y_sort_enabled: bool = false }
@@ -17,6 +17,7 @@ struct LayerRoot {
 struct Span {
     z: i32, first: i64, end: i64, key: CanvasKey = CanvasKey {},
     blend: graphics::Blend = graphics::Blend.StraightAlpha,
+    clip: graphics::Clip = graphics::Clip.Full,
 }
 fn precedes(a: Span, b: Span) -> bool / {} {
     if a.key.layer != b.key.layer {
@@ -32,12 +33,16 @@ fn precedes(a: Span, b: Span) -> bool / {} {
 }
 struct Node {
     grid: RepeatGrid = RepeatGrid {},
+    cull_transform: Transform2D,
+    early_clip: graphics::Clip = graphics::Clip.Full,
     state: Item, span: Span, behind: bool, layer: i64 = -1,
     y_sort: bool, group: i64, sort_transform: Transform2D,
     sort_modulate: f32[4],
     last_child: i64 = -1, previous: i64 = -1,
 }
+struct RepeatUpdate { branch: i64, basis: Transform2D }
 root struct Tree {
+    extent: f32[2] = [0.0; 2],
     viewport: Viewport = Viewport {},
     view: Transform2D = Transform2D {},
     inverse_view: Transform2D = Transform2D {},
@@ -46,6 +51,7 @@ root struct Tree {
     nodes: Node[>..] = [],
     layers: LayerRoot[>..] = [],
     repeat_bytes: i64 = 0,
+    repeat_updates: RepeatUpdate[>..] = [],
     vertices: Vertex[>..] = [],
     indices: u32[>..] = [],
     texels: f32[4][>..] = [],
@@ -67,7 +73,7 @@ fn begin_layer(tree: Tree&, key: CanvasKey, transform: Transform2D, visible: boo
     tree.layers.push(LayerRoot { id: id, inverse: inverse, slot: tree.texels.len as! u32 });
     tree.texels.push([transform.x[0], transform.x[1], transform.y[0], transform.y[1]]);
     tree.texels.push([transform.origin[0], transform.origin[1], 0.0, 0.0]);
-    tree.nodes.push(Node { state: Item { transform: transform, visible: visible },
+    tree.nodes.push(Node { state: Item { transform: transform, visible: visible }, cull_transform: transform,
         span: Span { z: 0, first: 0, end: 0, key: key }, layer: layer, group: id,
         behind: false, y_sort: false, sort_transform: Transform2D {}, sort_modulate: [1.0; 4] });
     return id;
@@ -77,8 +83,8 @@ struct DrawList {
     vertices: const Vertex[:], indices: const u32[:], texels: const f32[4][:],
 }
 
-fn add(tree: Tree&, parent: i64, local: Item, order: Order, list: const Commands&) -> i64 {
-    add_list(tree, parent, local, order, DrawList { vertices: list.vertices, indices: list.indices, texels: list.texels })
+fn add(tree: Tree&, parent: i64, local: Item, order: Order, list: const Commands&, clip: LocalClip = LocalClip.None) -> i64 {
+    add_list(tree, parent, local, order, DrawList { vertices: list.vertices, indices: list.indices, texels: list.texels }, -1, RepeatGrid {}, clip)
 }
 
 // Godot visits a Y-sort owner twice. On its second visit it cancels the
@@ -96,7 +102,7 @@ fn owner_modulate(local: f32[4], inherited: f32[4]) -> f32[4] / {} {
 }
 
 // Snapshot a draw list. A negative result leaves the tree unchanged.
-fn add_list(tree: Tree&, parent: i64, local: Item, order: Order, list: DrawList, resident: i64 = -1, repeat: RepeatGrid = RepeatGrid {}) -> i64
+fn add_list(tree: Tree&, parent: i64, local: Item, order: Order, list: DrawList, resident: i64 = -1, repeat: RepeatGrid = RepeatGrid {}, local_clip: LocalClip = LocalClip.None) -> i64
     ensures result < 0 || result == old(tree.nodes.len) && tree.nodes.len == result + 1;
     ensures result >= 0 || tree.nodes.len == old(tree.nodes.len) && tree.vertices.len == old(tree.vertices.len)
     && tree.indices.len == old(tree.indices.len) && tree.texels.len == old(tree.texels.len);
@@ -135,6 +141,11 @@ fn add_list(tree: Tree&, parent: i64, local: Item, order: Order, list: DrawList,
     }
     item.visible = item.visible && (item.visibility_layer & tree.viewport.canvas_cull_mask) != 0;
     var state = item;
+    // The root transform may live in the shader. Accumulate the cull
+    // transform in viewport space regardless of how vertices are batched.
+    var cull = item.transform;
+    var clip = graphics::Clip.Full;
+    var early = clip;
     var frame = tree.frame;
     var inverse_view = tree.inverse_view;
     var z = order.z;
@@ -156,6 +167,7 @@ fn add_list(tree: Tree&, parent: i64, local: Item, order: Order, list: DrawList,
                 return -1;
             }
             state.transform = compose(tree.view, item.transform);
+            cull = state.transform;
             frame = Item { transform: tree.view, visible: item.visible };
             inverse_view = inverse;
         } else {
@@ -168,6 +180,9 @@ fn add_list(tree: Tree&, parent: i64, local: Item, order: Order, list: DrawList,
         key = p.span.key;
         let boundary = layer >= 0 && (tree.layers[layer] by runtime_check()).id == parent;
         var outer = p.state;
+        var parent_cull = p.cull_transform;
+        clip = p.span.clip;
+        early = p.early_clip;
         if boundary {
             behind = false;
         }
@@ -175,7 +190,9 @@ fn add_list(tree: Tree&, parent: i64, local: Item, order: Order, list: DrawList,
         // after viewport snapping. Culling rounds the parent again.
         if snapping && !p.y_sort {
             outer.transform.origin = snap(outer.transform.origin);
+            parent_cull.origin = snap(parent_cull.origin);
         }
+        cull = compose(parent_cull, item.transform);
         state = inherit(outer, item);
         if boundary {
             // The first item on a layer has no parent CanvasItem.
@@ -184,7 +201,16 @@ fn add_list(tree: Tree&, parent: i64, local: Item, order: Order, list: DrawList,
         if p.y_sort {
             group = p.group;
             sort_transform = compose(p.sort_transform, item.transform);
-            let owner = (tree.nodes[group] by runtime_check()).state;
+            let root = tree.nodes[group] by runtime_check();
+            let owner = root.state;
+            cull = compose(root.cull_transform, sort_transform);
+            clip = root.span.clip;
+            let y = sort_transform.origin[1];
+            early = if y < 0.0 && !equal_approx(y, 0.0) {
+                root.early_clip
+            } else {
+                clip
+            };
             state.transform = compose(owner.transform, sort_transform);
             sort_modulate = multiply(p.sort_modulate, item.modulate);
             state.modulate = multiply(item.modulate, multiply(owner.modulate, p.sort_modulate));
@@ -195,12 +221,46 @@ fn add_list(tree: Tree&, parent: i64, local: Item, order: Order, list: DrawList,
         previous = p.last_child;
     }
     if source {
+        grid.source = id;
         grid.basis = state.transform;
+        grid.cull_basis = cull;
+    } else if grid.source >= 0 {
+        // The repeat source publishes its transform when attached for
+        // drawing. Earlier children cull with the previous frame's basis.
+        // All copies still draw with the current transform.
+        let origin = tree.nodes[grid.source] by runtime_check();
+        if origin.y_sort && group == origin.group {
+            let y = sort_transform.origin[1];
+            let source_y = origin.sort_transform.origin[1];
+            grid.cull_basis = if y < source_y && !equal_approx(y, source_y) {
+                grid.previous
+            } else {
+                origin.cull_transform
+            };
+        } else if parent == grid.source && behind && !origin.y_sort {
+            grid.cull_basis = grid.previous;
+        }
     }
-    // Godot flattens nested Y-sort groups before alpha culling. The
-    // group's other members inherit the tint but pass their own cutoff.
-    let faint = state.modulate[3] < 0.007;
-    if faint && !(order.y_sort_enabled && group != id) {
+    // Sorted members are culled independently. Those above the owner
+    // intersect their own clips before its second visit. Inherited clips
+    // reference the owner's final rectangle when the renderer draws.
+    var culled = state.modulate[3] < 0.007;
+    var skip_owner = false;
+    match local_clip {
+        Bounds b => {
+            let rect = control_clip(early, tree.extent, cull, b.size, grid);
+            clip = graphics::Clip.Bounds { rect: rect };
+            early = clip;
+            culled = culled || rect.width == 0 || rect.height == 0;
+            if order.y_sort_enabled && group == id && !culled {
+                let second = control_clip(clip, tree.extent, cull, b.size, grid);
+                clip = graphics::Clip.Bounds { rect: second };
+                skip_owner = second.width == 0 || second.height == 0;
+            }
+        },
+        None => {},
+    }
+    if culled && !(order.y_sort_enabled && group != id) {
         state.visible = false;
     }
     let first = tree.indices.len;
@@ -209,7 +269,8 @@ fn add_list(tree: Tree&, parent: i64, local: Item, order: Order, list: DrawList,
     } else {
         state.modulate
     };
-    if state.visible && modulation[3] >= 0.007 {
+    if state.visible && !culled && !skip_owner && modulation[3] >= 0.007
+        && touches_viewport(list.vertices, tree.extent, cull, grid) {
         let counts = repeat_counts(grid);
         let copies = counts[0] * counts[1] by runtime_check();
         // Bound the extra upload generated by repeat expansion to 128 MiB
@@ -274,8 +335,8 @@ fn add_list(tree: Tree&, parent: i64, local: Item, order: Order, list: DrawList,
     } else {
         tree.nodes[parent]⚠️.last_child = id;
     }
-    tree.nodes.push(Node { grid: grid, state: state, span: Span { z: z, first: first, end: tree.indices.len, key: key, blend: state.material.blend },
-        layer: layer, behind: behind, y_sort: order.y_sort_enabled,
+    tree.nodes.push(Node { grid: grid, state: state, cull_transform: cull, span: Span { z: z, first: first, end: tree.indices.len, key: key, blend: state.material.blend, clip: clip },
+        layer: layer, behind: behind, y_sort: order.y_sort_enabled, early_clip: early,
         group: group, sort_transform: sort_transform, sort_modulate: sort_modulate, previous: previous });
     return id;
 } by runtime_check()
@@ -329,11 +390,11 @@ fn sorted_indices(tree: const Tree&, out: append u32[>..]&)
     var changes: graphics::BlendChange[>..] = [];
     let initial = sorted_batch(tree, out, changes);
 } by runtime_check()
-fn sorted_batch(tree: const Tree&, out: append u32[>..]&, changes: append graphics::BlendChange[>..]&) -> graphics::Blend
+fn sorted_batch(tree: const Tree&, out: append u32[>..]&, changes: append graphics::BlendChange[>..]&) -> Span
     ensures out.len == old(out.len) + tree.indices.len;
 {
     if tree.nodes.len == 0 {
-        return graphics::Blend.StraightAlpha;
+        return Span { z: 0, first: 0, end: 0 };
     }
     var stack: Visit[>..] = [Visit { id: 0 }];
     for layer in tree.layers {
@@ -377,15 +438,35 @@ fn sorted_batch(tree: const Tree&, out: append u32[>..]&, changes: append graphi
     };
     // Batch only adjacent spans in the final painter's order.
     let start = out.len;
-    var initial = graphics::Blend.StraightAlpha;
+    var initial = Span { z: 0, first: 0, end: 0 };
     var previous = initial;
-    for span in spans {
-        if out.len == start {
-            initial = span.blend;
-        } else if span.blend != previous {
-            changes.push(graphics::BlendChange { offset: ((out.len - start) as u32 by runtime_check()), blend: span.blend });
+    for entry in spans {
+        var span = entry;
+        // RenderingDevice ignores an empty scissor update. Rounding
+        // can move the last half pixel past the viewport's far edge.
+        match span.clip {
+            Bounds b => {
+                if b.rect.width == 0 || b.rect.height == 0 || b.rect.x >= tree.extent[0] || b.rect.y >= tree.extent[1] {
+                    span.clip = if previous.key == span.key {
+                        previous.clip
+                    } else {
+                        graphics::Clip.Full
+                    };
+                }
+            },
+            Full => {},
         }
-        previous = span.blend;
+        if out.len == start {
+            initial = span;
+        } else if span.blend != previous.blend || span.clip != previous.clip {
+            let scissor: graphics::ClipChange = if span.clip == previous.clip {
+                graphics::ClipChange.Keep
+            } else {
+                graphics::ClipChange.Set { clip: span.clip }
+            };
+            changes.push(graphics::BlendChange { offset: ((out.len - start) as u32 by runtime_check()), blend: span.blend, scissor: scissor });
+        }
+        previous = span;
         out.append(tree.indices[span.first..span.end] by runtime_check());
     }
     return initial;
@@ -396,5 +477,5 @@ fn render_tree(shaders: Shaders, tree: const Tree&, width: u32, height: u32,
     var indices: u32[>..] = [];
     var changes: graphics::BlendChange[>..] = [];
     let initial = sorted_batch(tree, indices, changes);
-    render_batch(shaders, tree.frame, tree.vertices, indices, tree.texels, width, height, pixels, tree.viewport, tree.modulation, initial, changes)
+    render_batch(shaders, tree.frame, tree.vertices, indices, tree.texels, width, height, pixels, tree.viewport, tree.modulation, initial.blend, changes, initial.clip)
 }
