@@ -11,10 +11,10 @@ import subprocess
 import tempfile
 import zlib
 if __package__:
-    from .mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_polygon_cases, add_ramp_cases, check_meshes
+    from .mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, check_meshes
     from .nearest_cases import add_nearest_cases, check_nearest
 else:
-    from mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_polygon_cases, add_ramp_cases, check_meshes
+    from mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, check_meshes
     from nearest_cases import add_nearest_cases, check_nearest
 
 HERE = Path(__file__).resolve().parent
@@ -56,8 +56,7 @@ def project(godot, work):
     (work / "art/tile.png").write_bytes(
         b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 5, 3, 8, 6, 0, 0, 0))
         + chunk(b"IDAT", zlib.compress(tile * 3)) + chunk(b"IEND", b""))
-    for path in (HERE / "fixtures").glob("*.tscn"):
-        shutil.copyfile(path, work / path.name)
+    shutil.copytree(HERE / "fixtures", work, dirs_exist_ok=True)
     # Match --fixed-fps. Otherwise the timer sync adjusts early process
     # deltas to fit a non-integral number of physics ticks.
     (work / "project.godot").write_text('config_version=5\n[application]\nconfig/name="Honk parity"\n'
@@ -571,6 +570,7 @@ def cases():
     add_gradient_cases(camera)
     add_curve_cases(camera)
     add_ramp_cases(camera, playback, tick)
+    add_resource_cases(camera, playback, tick)
     return result, frames
 
 

@@ -97,7 +97,27 @@ def add_ramp_cases(camera, playback, tick):
     ramp("center")
 
 
+def add_resource_cases(camera, playback, tick):
+    for shape in ("hdr", "atlas", "row", "polygon", "shared", "round"):
+        for flags in range(4):
+            start, end = ((1, 2), (31, 1)) if shape == "round" else ((12, 13), (21, 17))
+            camera(f"resource {shape} {flags}", flags, [
+                ("position", 1, *start), ("position", 1, *end), ("scale", 1, -1, 1),
+                ("rotation", 1, -1, 0)], f"resource_{shape}")
+    for snap in range(4):
+        playback("resource_frames", "First", snap, [("play", 8, 0, "default"), tick, tick, tick], f" {snap}")
+
+
 def check_meshes(corpus, ref, stride):
+    # A missing dependency can yield a valid but blank scene in Godot.
+    # Every external graph must also match the embedded version frame by frame.
+    indices = {name: i for i, name in enumerate(corpus)}
+    for i, frame in enumerate(corpus):
+        if frame.startswith(("camera resource ", "playback First (resource_frames)")):
+            embedded = frame.replace("resource round", "curve round").replace("resource", "ramp")
+            j = indices[embedded]
+            if ref[i * stride:(i + 1) * stride] != ref[j * stride:(j + 1) * stride]:
+                raise AssertionError(f"external resources differ from {embedded}")
     ramps = {}
     curves = {}
     gradients = {}

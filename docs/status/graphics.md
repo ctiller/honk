@@ -87,10 +87,10 @@ inversion, vertex colors and transformed UVs. Skeletal deformation
 and runtime mesh edits are unsupported.
 
 Static Line2D supports open and closed strips, sharp, bevel and round
-joins, box and round caps, tiled or stretched textures and local width
+joins, box and round caps, tiled or stretched textures and width
 curves baked at 1–1000 samples. Curves accept `_data` and `point_N/`
 fields. Explicit `point_count` assignments stop at 65,536.
-Local Gradients interpolate in sRGB, linear sRGB and Oklab with linear,
+Gradients interpolate in sRGB, linear sRGB and Oklab with linear,
 constant or cubic modes. GradientTexture1D and GradientTexture2D support
 RGBA8 and HDR up to 8,388,608 texels. 2D fills include linear, radial,
 square and conic with clamp, repeat or mirror.
@@ -110,13 +110,14 @@ Parallax2D supports tracking, limits, autoscroll and nested repeats.
 Use `begin_scroll` and `finish_scroll` for fixed ticks under a scrolling
 ancestor. Extra geometry is limited to 128 MiB per frame.
 
-Camera, layer, parallax, polygon, line, gradient, texture, curve and
-sampling code, including the shaders, is idiomatic Honk that matches
-Honk's specs. Loading uses `TransformMath` for trigonometry and square
+Camera, layer, parallax, polygon, line, gradient, texture, curve,
+resource loading and sampling code, including the shaders, is
+idiomatic Honk that matches Honk's specs. Loading uses
+`TransformMath` for trigonometry and square
 roots and `ColorMath` for powers and cube roots. Both host handlers use
 `Foreign`. Standard `math` lacks the Math capability from §12.2.
 
-AnimatedSprite2D supports local SpriteFrames with named clips, relative
+AnimatedSprite2D supports SpriteFrames with named clips, relative
 durations, null frames and one-shot, linear or ping-pong playback.
 Set `sprite_frames` before animation, autoplay and frame properties.
 Instantiation applies autoplay. Nonnegative deltas advance ordered frame,
@@ -132,28 +133,30 @@ Each frame uses one indexed batch. Honk vertex and fragment programs read
 the same 76-byte block through `gpu::Uniform`. Layer transforms, modulation
 and shared texture pixels use `gpu::ReadStorage<f32[4]>` at set 0, binding 3.
 
-`tscn::Resources` supplies format-3 text scenes, external PackedScenes and
-source PNGs. The disk handler uses `Fs` and resolves project paths and simple
-relative paths. The PNG subset covers non-interlaced 8-bit grayscale, RGB,
-indexed, grayscale-alpha and RGBA, all five filters and transparency.
-The loader applies default transparent-edge color repair to RGBA8 imports.
-Gamma values other than 45455, escaped names, scripts, other subresources, binary
-resources, custom import settings, the general node lifecycle, mipmaps, text and 3D are
-outside this subset.
+`tscn::Resources` loads format-3 scenes, external PackedScenes and PNGs.
+Gradient, Curve, GradientTexture1D/2D, AtlasTexture and SpriteFrames
+can be embedded or shared by path as format-3 `.tres` files. The disk
+handler uses `Fs` for project and simple relative paths. Non-interlaced
+8-bit PNGs support grayscale, RGB, indexed, grayscale-alpha and RGBA,
+all five filters and transparency. RGBA8 uses default alpha edge repair.
+Gamma values other than 45455, escaped names, scripts, other resources,
+binary formats, custom imports, general node lifecycle, mipmaps, text
+and 3D are unsupported.
 
 The [fingerprinter](../../ports/godot/fingerprint.py) pairs GPUs by name
 with Godot's mobile renderer and native loader. It compares four world
-points (local for CanvasLayer) and exact 32×32 RGBA8 frames. The 115 playback
+points (local for CanvasLayer) and exact 32×32 RGBA8 frames. 135 playback
 records cover clip, frame, progress, speed, playing flag and signals at
-125 ms ticks and between edits. The 4,818 camera observations cover selection, canvas transform, center and four
-screen points after scroll updates, including 325 layer, 360 polygon,
-740 gradient texture and 1,360 line frames (420 gradients, 520 curves).
+125 ms ticks and between edits. 4,938 camera records track selection,
+canvas transform, center and four screen points after scrolling,
+including 325 layer, 360 polygon, 840 gradient texture and 1,380
+line frames (420 gradients, 540 curves).
 At 125 ms intervals, 679 motion samples include target and rotation.
 894 frames add 1,964 parallax records covering positions, offsets, repeats
 and processing state. Camera edits use initial depth-first order. See the
 [run instructions](../../ports/godot/README.md#checks).
 
-All 5244 frames from 785 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 5384 frames from 813 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping uses compensated binary32 dot products
 to approximate the mobile renderer's fused operations. Other rounding
 orders and extreme scales can change coverage near half-pixel boundaries.
@@ -170,5 +173,5 @@ UV boundaries and rounding ties can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `8bd727fcaafde6d4dc10d718e8b7b5962a29351c244dd41841c0be9549909664` |
-| NVIDIA RTX 4090 Laptop | `1d0bf5e788604a7728f3a6ae6d51a9e0f8f6f2a5a0717fe3565a29ff8601442f` |
+| Intel Iris Xe | `bd1ad2f5ff02c17cc588b6d854047522ce150500b33856bfcbff011a3396295e` |
+| NVIDIA RTX 4090 Laptop | `f0f28431273c6b2eb481e169bbfcaa678a1dfe800597fff8057497856bdb4549` |
