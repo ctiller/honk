@@ -4,20 +4,20 @@ The [offscreen port](../../ports/godot/README.md) supports Node2D transforms,
 relative node paths, reparenting, visibility, modulation, Y and Z sorting,
 pixel snapping and solid geometry.
 Use `apply_sprite` for live Sprite2D grids, frames, flips, offsets and regions.
+`sprite_rect` and `is_pixel_opaque` query local bounds and texture opacity.
 CanvasLayer controls stacking, visibility, transforms and viewport following.
 Each canvas supports one visible CanvasModulate after texture sampling.
 
-Control, ColorRect and TextureRect support anchors, offsets, the 16 anchor presets,
-growth directions, minimum and maximum size, pixel and proportional pivots,
-and inherited or explicit left-to-right and right-to-left layout. Roots
-and children of CanvasLayer anchor to the viewport. Other controls use
-the parent Control's size or zero for a non-Control CanvasItem.
+Control, ColorRect and TextureRect support anchors, offsets, 16 presets,
+growth directions, minimum and maximum size, pixel and proportional pivots
+and inherited or explicit LTR/RTL layout. Roots and CanvasLayer children
+anchor to the viewport. Others use the parent Control's size or zero.
 Direction follows the nearest Control ancestor across both boundaries.
 Rendering snaps control origins independently of logical transforms.
-During scroll ticks, pivot, rotation and scale changes notify descendant
-cameras without position smoothing. In the tree, position and size changes below
-Godot's approximate equality tolerance update the control's rectangle
-without notifying cameras or resizing children.
+During scroll ticks, pivot, rotation and scale edits notify descendant
+cameras without position smoothing. In-tree position and size changes
+within Godot's equality tolerance update the rectangle without notifying
+cameras or resizing children.
 Showing a control refreshes its layout. `global_transform` and
 `with_canvas` take a mutable scene and cache unsnapped transforms.
 In-tree transform notifications invalidate descendants up to layer boundaries.
@@ -131,18 +131,19 @@ The [fingerprinter](../../ports/godot/fingerprint.py) pairs GPUs by name
 with Godot's mobile renderer and compares four world
 points (local for CanvasLayer) and exact 32×32 RGBA8 frames. 135 playback
 records cover clip, frame, progress, speed, playing flag and signals at
-125 ms ticks and between edits. 10,045 camera records track selection,
+125 ms ticks and between edits. 10,147 camera records track selection,
 canvas transform, center and four screen points after scrolling,
 including 258 sprite edit, 120 material, 325 layer, 360 polygon, 840 gradient
 texture and 1,380 line frames (420 gradients, 540 curves). 4,591 UI frames include 243
 clipping and 2,879 TextureRect frames and 13,788 control records of positions, sizes, directions,
 combined pivots, anchors and offsets. 120 frames cover 108 resource name queries.
+102 frames compare 612 sprite bounds and 626,688 opacity queries.
 856 motion samples at 125 ms include target and rotation.
 1,417 frames add 2,679 parallax records of positions, offsets, repeats
 and processing state. 523 frames combine controls and parallax, including
 277 with a camera on a Control. [Edits](../../ports/godot/README.md#checks) use initial depth-first order.
 
-All 10491 frames from 1320 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 10593 frames from 1330 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping approximates fused mobile operations
 with compensated binary32 dot products. Rounding order and extreme
 scales can change coverage near half pixels. Outside this corpus, two
@@ -161,5 +162,5 @@ UV boundaries and rounding ties can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `874401ba2b20bd4154a1abcb19573afb94406c855cdc5049e52d559b5b72d4ee` |
-| NVIDIA RTX 4090 Laptop | `1d3e54517a6b8db08bbf44f3dacfd42fbb1ed73d128072412abbbe618c83324b` |
+| Intel Iris Xe | `9192427d6c3cf2d365942cb98322d6a934d3c8cdb220cc78402601dd5605f4b4` |
+| NVIDIA RTX 4090 Laptop | `3bcf95fd7427d4ad0fa682b821b61a38cc922b7700e79e0b9055d40e8a7b120e` |

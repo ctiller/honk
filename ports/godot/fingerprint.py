@@ -15,14 +15,14 @@ if __package__:
     from .trace_records import camera_records, playback_records
     from .control_cases import add_control_cases, check_controls
     from .texture_cases import add_texture_cases, check_textures
-    from .sprite_cases import add_sprite_cases, check_sprites
+    from .sprite_cases import add_sprite_cases, check_sprites, write_mask, check_picking
     from .nearest_cases import add_nearest_cases, check_nearest
 else:
     from mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, check_meshes
     from trace_records import camera_records, playback_records
     from control_cases import add_control_cases, check_controls
     from texture_cases import add_texture_cases, check_textures
-    from sprite_cases import add_sprite_cases, check_sprites
+    from sprite_cases import add_sprite_cases, check_sprites, write_mask, check_picking
     from nearest_cases import add_nearest_cases, check_nearest
 
 HERE = Path(__file__).resolve().parent
@@ -64,6 +64,7 @@ def project(godot, work):
     (work / "art/tile.png").write_bytes(
         b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 5, 3, 8, 6, 0, 0, 0))
         + chunk(b"IDAT", zlib.compress(tile * 3)) + chunk(b"IEND", b""))
+    write_mask(work, chunk)
     shutil.copytree(HERE / "fixtures", work, dirs_exist_ok=True)
     # Match --fixed-fps. Otherwise the timer sync adjusts early process
     # deltas to fit a non-integral number of physics ticks.
@@ -657,6 +658,7 @@ def reference(godot, work, corpus, index, commands):
     check_controls(corpus, views, ref, RECORD)
     check_textures(corpus, views, ref, RECORD)
     check_sprites(corpus, ref, RECORD)
+    check_picking(views)
     handoffs = {struct.unpack_from("<i", data)[0] for frame, data in views.items()
                 if not frame.startswith("camera clipping ")}
     if handoffs != {-1, 0, 1, 2, 3, 5, 6, 7}:

@@ -1,4 +1,15 @@
 """Live Sprite2D property changes on instantiated scenes."""
+import struct
+import zlib
+
+
+def write_mask(work, chunk):
+    # Adjacent alpha bytes 25 and 26 straddle BitMap's 0.1 threshold.
+    data = b"".join(b"\0" + b"".join(bytes((255, 255, 255, a)) for a in row)
+                    for row in ((0, 25, 26, 255), (26, 25, 255, 0), (255, 26, 0, 25)))
+    (work / "art/mask.png").write_bytes(
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 3, 8, 6, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(data)) + chunk(b"IEND", b""))
 
 
 def add_sprite_cases(camera):
@@ -44,6 +55,59 @@ def add_sprite_cases(camera):
         edit("texture", 3, node=2), edit("visible", 1, node=2), edit("position", 12, 12, 2),
         edit("texture", 2), edit("texture", 5, node=2), edit("texture", 2, node=7),
         edit("texture", -1, node=2), edit("texture", 7, node=2)], "control/swap")
+
+
+    for snap in range(2):
+        def pick(kind, edits, path="picking"):
+            camera(f"picking {kind} {snap}", 512 | snap, edits, path)
+
+        pick("edges", [
+            edit("mirror", 1), edit("mirror", 1, 1), edit("mirror", 0, 1),
+            edit("centered", 1), edit("sprite-offset", 3, -3), edit("visible", 0),
+            edit("texture", -1), edit("texture", 5)])
+        pick("repeat", [
+            edit("region-origin", 1, 1, 3), edit("mirror", 1, 1, 3),
+            edit("reparent", 0, node=3), edit("reparent", 7, node=3),
+            edit("reparent", 2, node=3), edit("region-origin", -9, -7, 3),
+            edit("remove", 0, node=2), edit("add", 0, node=2),
+            edit("remove", 0, node=3), edit("add", 0, node=3)])
+        pick("atlas", [
+            edit("mirror", 1, 0, 4), edit("mirror", 1, 1, 4), edit("texture", 4, node=6),
+            edit("region-size", 8, 9, 6), edit("region-origin", -1, -2, 6),
+            edit("region", 1, node=6), edit("texture", 8, node=4),
+            edit("filter-clip", 1, node=8), edit("visible", 1, node=8)])
+        pick("bounds", [
+            edit("hframes", 2, node=8), edit("vframes", 3, node=8),
+            edit("coords", 1, 2, 8), edit("region-size", 1, 0, 8),
+            edit("region-size", 1, 7, 8), edit("region-size", 0, 0, 8),
+            edit("region", 0, node=8), edit("texture", 1, node=8)])
+        pick("frames", [
+            edit("coords", 0, 1), edit("hframes", 4), edit("coords", 3, 1),
+            edit("vframes", 3), edit("region", 1), edit("region-size", 8, 6),
+            edit("mirror", 1, 1), edit("texture", 5), edit("texture", -1),
+            edit("texture", 3), edit("region", 0)], "sprite_edits")
+
+
+def check_picking(views):
+    for frame, data in views.items():
+        if not frame.startswith("camera picking "):
+            continue
+        shape = frame.split()[2]
+        count, = struct.unpack_from("<I", data, 68)
+        records = {r[0]: r[1:] for r in struct.iter_unpack("<I4f32I", data[72:])}
+        ids = {1, 2, 3, 4, 5, 6} if shape == "frames" else {1, 3, 4, 5, 6, 8}
+        if count != len(ids) or set(records) != ids:
+            raise AssertionError(f"missing sprites in {frame}")
+        if len(frame.split()) == 4 and shape != "frames":
+            # A local 4x3 image spans 8x6 half-pixel samples, with
+            # exclusive right and bottom edges and two bits per texel.
+            rows = [0] * 32
+            for y, mask in enumerate((0xf0, 0x33, 0x0f)):
+                rows[12 + 2*y] = rows[13 + 2*y] = mask << 12
+            if records[1] != (0, 0, 4, 3, *rows) or records[6] != (0, 0, 1, 1, *([0] * 32)):
+                raise AssertionError(f"wrong threshold or empty result in {frame}")
+            if sum(row.bit_count() for row in records[5][4:]) != 60:
+                raise AssertionError(f"gradient lost its default opaque mask in {frame}")
 
 
 def check_sprites(corpus, ref, stride):
