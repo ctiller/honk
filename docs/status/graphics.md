@@ -1,10 +1,9 @@
 # Vulkan graphics prototype
 
-The Windows x64 offscreen runtime uses Honk shaders and injected
+The Windows x64 offscreen runtime uses Honk shaders with injected
 `graphics::Graphics`, `vkdriver::Driver` and `native_memory::Memory` effects.
-It calls the system Vulkan loader and Windows APIs without a C wrapper library
-or new foreign function-pointer syntax. Existing honkc runtime dependencies
-are unchanged.
+It calls Vulkan and Windows APIs directly with existing honkc syntax
+and runtime dependencies.
 
 Current limits: RGBA8 UNORM, triangle lists, extents 1..4096 per axis, and
 compiler-produced compatible shaders. Both stages can read the same
@@ -21,10 +20,9 @@ Draws support normalized clear colors, framebuffer-intersected pixel clips,
 and replacement, straight-alpha or premultiplied-alpha source-over blending.
 Buffers and pipelines are recreated per draw. A Vulkan session keeps its
 instance, device and queue after a successful readback. Optional
-`vulkan::prepare` exposes the adapter name and Vulkan vendor ID before
-the first draw. Changing adapter,
-validation mode or requesting a missing index feature starts a new device.
-Failed frames go through full cleanup on retry. Hardware image
+`vulkan::prepare` returns the adapter name and vendor ID before drawing.
+Adapter or validation changes and missing index features restart the device.
+Retries clean up failed frames. Hardware image
 samplers, windowing, presentation, Linux bindings, DX12 and WebGPU
 are unimplemented.
 Devices must support `VK_KHR_shader_float_controls` with f32 signed-zero,
@@ -39,7 +37,7 @@ and `honkc/demand/be_shader.honk`. Output-size, successful-close and draw-range
 postconditions have runtime checks. Foreign-memory obligations are trusted;
 device-loss and indeterminate-wait paths have not been induced on hardware.
 
-Run from the repository root with native Windows honkc:
+Run with native Windows honkc from the repository root.
 
 ```
 python honkc/be/shader/graphics_check.py --honkc build/honkc.exe
@@ -89,9 +87,10 @@ vertices, inversion, vertex colors, transformed UVs and PNG or AtlasTexture
 sampling. Skeletal deformation and runtime mesh edits are unsupported.
 
 Static Line2D supports open and closed strips, sharp, bevel and round
-joins, box and round caps, and tiled or stretched textures. Local Gradients
-support linear, constant and cubic interpolation in sRGB, linear sRGB
-and Oklab. Width curves are unsupported.
+joins, box and round caps, tiled or stretched textures and local width
+curves baked at 1–1000 samples. Curve point_count is limited to 65,536.
+Local Gradients support linear, constant and cubic interpolation in
+sRGB, linear sRGB and Oklab.
 
 Camera2D supports both anchors, signed zoom, offset, rotation, limits and
 snapping. Use `make_current` to switch and `set_camera` to edit. Disabling
@@ -108,7 +107,7 @@ Parallax2D supports tracking, limits, autoscroll and nested repeats.
 Use `begin_scroll` and `finish_scroll` for fixed ticks under a scrolling
 ancestor. Extra geometry is limited to 128 MiB per frame.
 
-The camera, layer, parallax, polygon, line, gradient and sampling code is
+The camera, layer, parallax, polygon, line, gradient, curve and sampling code is
 idiomatic Honk that matches Honk's specs. `TransformMath` handles trigonometry
 and square roots. `ColorMath` handles powers and cube roots for gradients.
 Both host handlers use `Foreign`. Standard `math` still lacks the Math
@@ -145,16 +144,16 @@ The [fingerprinter](../../ports/godot/fingerprint.py) pairs Vulkan devices by
 name. Its Godot oracle uses the mobile renderer and native scene loader.
 It compares four world points (local for CanvasLayer) and every byte of a
 32×32 RGBA8 frame. Playback checks include clip, frame, progress, speed,
-playing flag and signals at 125 ms ticks and between edits. The 3,558
+playing flag and signals at 125 ms ticks and between edits. The 3,998
 camera observations cover selection, canvas transform, center and four
 screen points after scroll updates, including 325 layer, 360 polygon
-and 840 line frames (420 with gradient fixtures).
+and 1,280 line frames (420 for gradients and 440 for width curves).
 At 125 ms intervals, 679 motion samples include target and rotation.
 894 frames add 1,964 parallax records covering positions, offsets, repeats
 and processing state. Camera edits use initial depth-first order. See the
 [run instructions](../../ports/godot/README.md#checks).
 
-All 3964 frames from 529 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 4404 frames from 617 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping uses compensated binary32 dot products
 to approximate the mobile renderer's fused operations. Other rounding
 orders and extreme scales can change coverage near half-pixel boundaries.
@@ -170,5 +169,5 @@ Other devices and interpolated UVs near boundaries can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `56bd0533bac5266c712a6fe934dc49f4f9ccdfa4b8dc7d8a2121e4c5aff28894` |
-| NVIDIA RTX 4090 Laptop | `fdb9373fcee462384696cdd4e5b8b44166ddea501bc1926babb2f0da1bf38bbc` |
+| Intel Iris Xe | `9c2140ba3f30853b68975fafa60e67ca52203d53f856a2b023be683abd5f7886` |
+| NVIDIA RTX 4090 Laptop | `c6d14720498296a94558fbb9c8af95742bbec99c41999cd062246565568de6ce` |

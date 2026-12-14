@@ -61,9 +61,27 @@ def add_gradient_cases(camera):
                 ("rotation", 1, -1, 0)], f"gradient_{shape}")
 
 
+def add_curve_cases(camera):
+    shapes = ["cubic", "bake1", "bake2", "bake5", "bake1000", "empty", "single",
+              "taper", "caps", "stretch", "tile", "boxes", "domain", "duplicate",
+              "linear", "resize", "negative", "loop", "bevel", "round", "pinch", "instances"]
+    for shape in shapes:
+        for flags in range(4):
+            camera(f"curve {shape} {flags}", flags, [
+                ("position", 1, 1, 2), ("position", 1, 31, 1), ("scale", 1, -1, 1),
+                ("rotation", 1, -1, 0)], f"curve_{shape}")
+
+
 def check_meshes(corpus, ref, stride):
+    curves = {}
     gradients = {}
     for i, frame in enumerate(corpus):
+        if frame.startswith("camera curve ") and len(frame.split()) == 4:
+            pixels = ref[i * stride + 32:(i + 1) * stride]
+            if any(pixels[3::4]) == frame.startswith("camera curve empty "):
+                raise AssertionError(f"unexpected curve coverage {frame}")
+            if frame.endswith(" 0"):
+                curves[frame.split()[2]] = pixels
         if frame.startswith("camera gradient ") and len(frame.split()) == 4:
             pixels = ref[i * stride + 32:(i + 1) * stride]
             if not any(pixels[3::4]):
@@ -85,6 +103,9 @@ def check_meshes(corpus, ref, stride):
             pixels = ref[i * stride + 32:(i + 1) * stride]
             if min(pixels[3::4]) != 255 or len(set(pixels[::4])) < 100:
                 raise AssertionError(f"missing linear samples {frame}")
+    if curves:
+        if len({curves[k] for k in ("bake1", "bake2", "bake5", "cubic", "domain")}) != 5:
+            raise AssertionError("missing curve resolution or domain effects")
     if gradients:
         for mode in ("linear", "constant", "cubic"):
             images = {gradients[f"{mode}_{space}"] for space in ("srgb", "linear", "oklab")}

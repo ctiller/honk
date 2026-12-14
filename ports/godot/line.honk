@@ -4,6 +4,7 @@ namespace canvas;
 import .canvas;
 import .transform_math;
 import .gradient;
+import .curve;
 import math;
 
 enum LineJoint { Sharp, Bevel, Round }
@@ -17,7 +18,10 @@ struct LineStyle {
     // The reference stores this flag without using it in the triangle array.
     antialiased: bool = false,
 }
-struct Line2D { points: const f32[2][:], style: LineStyle = LineStyle {}, gradient: Gradient = Gradient {} }
+struct Line2D {
+    points: const f32[2][:], style: LineStyle = LineStyle {},
+    gradient: Gradient = Gradient {}, width_curve: BakedCurve = BakedCurve {},
+}
 struct LineStrip {
     image: u32[3], color: f32[4], textured: bool, precision: i64,
     up: u32, down: u32,
@@ -163,9 +167,30 @@ fn line_arc(list: Commands&, strip: LineStrip&, center: f32[2], start: f32[2], s
     }
 }
 
+struct LineSeam {
+    rescale: bool = false, pinched: bool = false, up: f32[2] = [0.0; 2], down: f32[2] = [0.0; 2],
+}
+
+fn scale_seam(up: f32[2], down: f32[2], factor: f32) -> f32[2], f32[2] / {} {
+    let center: f32[2] = [(up[0] + down[0]) * 0.5f32, (up[1] + down[1]) * 0.5f32];
+    return line_offset(center, line_delta(up, center), factor), line_offset(center, line_delta(down, center), factor);
+}
+
 fn line_joint(list: Commands&, strip: LineStrip&, style: LineStyle, a: f32[2], b: f32[2], c: f32[2],
-    before: f32[2], after: f32[2], u: f32, closing: bool) / { TransformMath } {
-    let half = style.width * 0.5f32;
+    before: f32[2], after: f32[2], u: f32, factor: f32,
+    seam: LineSeam&, opening: bool, closing: bool) / { TransformMath } {
+    // Non-mitered loops close against the first pair, rescaled about
+    // its midpoint. A zero opening has no finite edge to recover.
+    if closing && seam.pinched {
+        return;
+    }
+    if closing && seam.rescale {
+        let up, down = scale_seam(seam.up, seam.down, factor);
+        line_pair(list, strip, up, down, u, true);
+        return;
+    }
+    let radius = style.width * 0.5f32;
+    let half = radius * factor;
     let left: f32[2] = [before[1], -before[0]];
     let right: f32[2] = [after[1], -after[0]];
     let inner_up = line_dot(left, after) > 0.0;
@@ -180,7 +205,7 @@ fn line_joint(list: Commands&, strip: LineStrip&, style: LineStyle, a: f32[2], b
     let miter = line_delta(outer, b);
     let limit = max(0.0f32, style.sharp_limit);
     let sharp = meets && style.joint_mode == LineJoint.Sharp
-        && line_dot(miter, miter) / (half * half) <= limit * limit;
+        && !(line_dot(miter, miter) / (radius * radius * (factor * factor)) > limit * limit);
     let start = if sharp {
         outer
     } else {
@@ -191,6 +216,27 @@ fn line_joint(list: Commands&, strip: LineStrip&, style: LineStyle, a: f32[2], b
         line_pair(list, strip, inside, start, u, true);
     } else {
         line_pair(list, strip, start, inside, u, true);
+    }
+    if opening && !sharp {
+        if factor != 0.0 {
+            seam.rescale = true;
+            let up = if inner_up {
+                inside
+            } else {
+                start
+            };
+            let down = if inner_up {
+                start
+            } else {
+                inside
+            };
+            let first_up, first_down = scale_seam(up, down, 1.0f32 / factor);
+            seam.up = first_up;
+            seam.down = first_down;
+        } else {
+            // Godot sends non-finite vertices here. Neither triangle survives rasterization.
+            seam.pinched = true;
+        }
     }
     if sharp || closing {
         return;
@@ -225,8 +271,8 @@ fn line_u(style: LineStyle, distance: f32, aspect: f32, total: f32) -> f32 / {} 
 }
 
 fn line_end(list: Commands&, strip: LineStrip&, style: LineStyle, p: f32[2], forward: f32[2],
-    aspect: f32, distance: f32, total: f32, begin: bool) / { TransformMath } {
-    let half = style.width * 0.5f32;
+    aspect: f32, distance: f32, total: f32, factor: f32, begin: bool) / { TransformMath } {
+    let half = style.width * 0.5f32 * factor;
     let normal: f32[2] = [forward[1], -forward[0]];
     var up = line_offset(p, normal, half);
     var down = line_offset(p, normal, -half);
@@ -247,9 +293,9 @@ fn line_end(list: Commands&, strip: LineStrip&, style: LineStyle, p: f32[2], for
     var span: f32 = 0.0;
     if cap == LineCap.Round {
         if style.texture_mode == LineTexture.Tile {
-            span = 1.0f32 / aspect;
+            span = factor / aspect;
         } else if style.texture_mode == LineTexture.Stretch {
-            span = style.width / total;
+            span = style.width * factor / total;
         }
     }
     let pi: f32 = 3.141592653589793f32;
@@ -336,7 +382,19 @@ fn line_mesh(list: Commands&, line: Line2D, image: u32[3] = [0; 3], view_size: f
     let half = style.width * 0.5f32;
     let last = n - 1;
     let stops = line.gradient.stops;
-    let measure = strip.textured || stops.len > 0;
+    let curve = line.width_curve;
+    let variable = curve.values.len > 0;
+    let start_width = if variable {
+        sample_baked(curve, 0.0)
+    } else {
+        1.0f32
+    };
+    let end_width = if variable {
+        sample_baked(curve, 1.0)
+    } else {
+        1.0f32
+    };
+    let measure = strip.textured || stops.len > 0 || variable;
     var total: f32 = 0.0;
     if measure {
         for i in 1..n {
@@ -346,13 +404,13 @@ fn line_mesh(list: Commands&, line: Line2D, image: u32[3] = [0; 3], view_size: f
             total += line_length(line_delta(points[last], points[0]));
         } else {
             if style.begin_cap_mode != LineCap.None {
-                total += half;
+                total += half * start_width;
             }
             if style.end_cap_mode != LineCap.None {
-                total += half;
+                total += half * end_width;
             }
         }
-        if total < 0.00001f32 {
+        if abs(total) < 0.00001f32 {
             return true;
         }
     }
@@ -367,9 +425,9 @@ fn line_mesh(list: Commands&, line: Line2D, image: u32[3] = [0; 3], view_size: f
         if stops.len > 0 {
             strip.color = stops[0].color;
         }
-        line_end(list, strip, style, previous, forward, aspect, distance, total, true);
+        line_end(list, strip, style, previous, forward, aspect, distance, total, start_width, true);
         if style.begin_cap_mode != LineCap.None {
-            distance = half;
+            distance = half * start_width;
         }
     }
     // Closed strips start with a degenerate quad. Revisit the first
@@ -384,6 +442,7 @@ fn line_mesh(list: Commands&, line: Line2D, image: u32[3] = [0; 3], view_size: f
     } else {
         last
     };
+    var seam = LineSeam {};
     for i in first..end {
         let current = points[i % n] by runtime_check();
         let next = points[(i + 1) % n] by runtime_check();
@@ -395,7 +454,13 @@ fn line_mesh(list: Commands&, line: Line2D, image: u32[3] = [0; 3], view_size: f
             strip.color = sample_gradient(line.gradient, distance / total);
         }
         let u = line_u(style, distance, aspect, total);
-        line_joint(list, strip, style, previous, current, next, forward, next_forward, u, i == n);
+        let factor = if variable {
+            sample_baked(curve, distance / total)
+        } else {
+            1.0f32
+        };
+        line_joint(list, strip, style, previous, current, next, forward, next_forward,
+            u, factor, seam, variable && i == 0, i == n);
         previous = current;
         forward = next_forward;
     }
@@ -403,13 +468,13 @@ fn line_mesh(list: Commands&, line: Line2D, image: u32[3] = [0; 3], view_size: f
         if strip.textured {
             distance += line_length(line_delta(previous, points[last]));
             if style.end_cap_mode == LineCap.Box {
-                distance += half;
+                distance += half * end_width;
             }
         }
         if stops.len > 0 {
             strip.color = stops[stops.len - 1].color;
         }
-        line_end(list, strip, style, points[last], forward, aspect, distance, total, false);
+        line_end(list, strip, style, points[last], forward, aspect, distance, total, end_width, false);
     }
     return true;
 }
