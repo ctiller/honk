@@ -175,6 +175,7 @@ func edit(file: FileAccess, items: Array) -> Node:
         53:
             (node as TextureRect).expand_mode = a
             (node as Control).size = Vector2(b >> 8, b & 255)
+        54: (node as TextureRect).texture = null if a < 0 else items[a].texture
         _: quit(1)
     return node
 

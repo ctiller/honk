@@ -45,11 +45,11 @@ which the owner intersects again on its second visit. A scissor rounded
 entirely outside the viewport leaves the previous scissor active on
 that canvas. A drawing whose transformed bounds miss the viewport
 cannot change the scissor. Touching the border counts as an intersection.
-TextureRect supports the seven stretch and six expand modes, flips
-and shared images. `render_scene` flushes deferred fit-mode minimums
-before drawing. Hidden controls invalidate minimums on resize and expand edits.
-Detached controls retain a valid minimum or cache the first read until reentry.
-Edit `Control.texture` via `apply_control`. Live image replacement is unsupported.
+TextureRect supports seven stretch modes, six expand modes and flips.
+`set_texture` replaces or clears shared images. `render_scene` flushes
+deferred minimums. Hidden controls invalidate minimums on resize,
+texture and expand edits. Detached controls retain a valid minimum
+or cache the first read until reentry.
 Atlas tiles wrap in the Honk fragment shader. As in
 Godot, these tiles ignore flips without margins and nonzero margins
 can distort tiling. Containers, locale lookup, themes and input are unsupported.
@@ -80,12 +80,12 @@ order or restores identity. `current_view` returns the unsnapped view and center
 Both `current_view` and `render_scene` take a mutable scene to cache the
 active static camera's world transform and its ancestors.
 
-`advance_camera` supports one initially current camera with drag margins,
-offsets and smoothing of position, rotation and limits. Reentry resets
-tracking without reapplying consumed drag offsets. Supply viewport size
-and fixed delta per draw. Edit one setting per tick, using `zoom_write`
-for repeated zooms. No automatic scheduling, switching during smoothing,
-physics interpolation or custom viewports.
+For one initially current camera, `advance_camera` takes viewport size
+and fixed delta per draw. It supports drag and position, rotation and
+limit smoothing. Reentry resets tracking without replaying offsets.
+`render_scene` calls `finish_camera` for deferred entry updates. Edit
+one setting per tick with `zoom_write` for repeated zooms. No automatic
+scheduling, switching during smoothing, interpolation or custom viewports.
 
 Parallax2D supports tracking, limits, autoscroll and nested repeats.
 Use `begin_scroll` and `finish_scroll` for fixed ticks under a scrolling
@@ -127,22 +127,22 @@ binary formats, custom imports, general node lifecycle, mipmaps, text
 and 3D are unsupported.
 
 The [fingerprinter](../../ports/godot/fingerprint.py) pairs GPUs by name
-with Godot's mobile renderer and native loader. It compares four world
+with Godot's mobile renderer and compares four world
 points (local for CanvasLayer) and exact 32×32 RGBA8 frames. 135 playback
 records cover clip, frame, progress, speed, playing flag and signals at
-125 ms ticks and between edits. 9,478 camera records track selection,
+125 ms ticks and between edits. 9,787 camera records track selection,
 canvas transform, center and four screen points after scrolling,
 including 120 material, 325 layer, 360 polygon, 840 gradient texture and 1,380
-line frames (420 gradients, 540 curves). 4,293 UI frames include 243
-clipping and 2,581 TextureRect frames and 12,079 control records of positions, sizes, directions,
+line frames (420 gradients, 540 curves). 4,582 UI frames include 243
+clipping and 2,870 TextureRect frames and 13,734 control records of positions, sizes, directions,
 combined pivots, anchors and offsets. 120 frames cover 108 resource name queries.
-836 motion samples at 125 ms include target and rotation.
+856 motion samples at 125 ms include target and rotation.
 1,417 frames add 2,679 parallax records of positions, offsets, repeats
 and processing state. 523 frames combine controls and parallax, including
 277 with a camera on a Control. Camera edits use initial depth-first order. See
 [run instructions](../../ports/godot/README.md#checks).
 
-All 9924 frames from 1270 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 10233 frames from 1298 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping approximates fused mobile operations
 with compensated binary32 dot products. Rounding order and extreme
 scales can change coverage near half pixels. Outside this corpus, two
@@ -161,5 +161,5 @@ UV boundaries and rounding ties can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `c645421da4d27fd6a4e4ac34121dd70d249a3003c6a4b91f29b5186d15843cbf` |
-| NVIDIA RTX 4090 Laptop | `b980d63fb8e84b823c0d6592478cd3bd9e3eac269f707ebc1323d5e5ae242616` |
+| Intel Iris Xe | `d4f93dc429638fe89c45522160985599c5aecc6751f50390a03a3ef573a9eb50` |
+| NVIDIA RTX 4090 Laptop | `6f71ddb5265e42b2d58d48209b67820e093b9042302bf77e809d1fda68ee611b` |
