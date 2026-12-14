@@ -1,0 +1,24 @@
+# Variant branch checks
+
+Branches of different variants of one enum, `break` values included,
+widen to the enum: fixed mode when all variants are fixed-size, else
+variable mode (language §6.4 rule 4, §8.2). Branches of two enums stay an
+error. Array literals are typed as on base.
+
+honkc chooses the mode from the branches alone: a later use that needs
+variable mode (an `Enum..&` parameter, an `&` payload binder) does not
+widen the join. §6.4 rule 4 and §8.2 say such a use does; that widening
+is not implemented yet.
+
+honkc also joins a variant with its enum, and an enum in fixed mode with
+one in variable mode. The text does not say which mode the latter takes;
+honkc currently gives it variable mode, pending
+[the finding](../../../../docs/findings/variant-join-mode.md).
+
+The runner checks honkc on each backend at -O0, -O1 and -O2. With
+`--honki <honki>` it also checks that honki prints each accepted case's
+expected output, except for cases marked `honki_differs`, which name the
+finding that says why.
+
+- [Runner](run.py)
+- [Cases](cases.json)
