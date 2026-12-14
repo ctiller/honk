@@ -62,7 +62,7 @@ F = [  # (path, kind, default)  kinds: i=i64 b=bool f=f64 k=ConstKind
 ]
 assert len(F) == len(set(p for p,_,_ in F)) and len(F) <= 64, len(F)
 # Every leaf field of Val is in F, as its kind: one F misses is never stored.
-KIND = {"i64": "i", "bool": "b", "f64": "f", "ConstKind": "k"}
+KIND = {"i64": "i", "i32": "i", "bool": "b", "f64": "f", "ConstKind": "k"}
 LEAVES = dict(leaves(VAL, ""))
 assert set(LEAVES) == set(p for p, _, _ in F), (set(LEAVES) ^ set(p for p, _, _ in F))
 for p, k, d in F:
@@ -169,6 +169,7 @@ w("}\n\n// The Val every field of which is its default here, which is what a fie
 w("\n// The Val whose bytes start at Core::val_bytes()[at].\nfn val_decode(at: i64) -> Val {\n    var p = at;\n    var v = val_base();\n    let m = vb_get(p);")
 for i,(p,k,d) in enumerate(F):
     if k=="b": e=f"v.{p} = {'true' if d=='false' else 'false'};"
+    elif k=="i" and LEAVES[p]=="i32": e=f"v.{p} = vb_geti(p) as i32 by runtime_check();"
     elif k=="i": e=f"v.{p} = vb_geti(p);"
     elif k=="f": e=f"v.{p} = binary::f64_of_bits(vb_get(p));"
     elif k=="k": e=f"let c = vb_get(p);\n        v.{p} = if c == 1 {{\n            ConstKind.Int\n        }} else if c == 2 {{\n            ConstKind.Flt\n        }} else {{\n            ConstKind.None\n        }};"
