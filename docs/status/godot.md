@@ -45,11 +45,11 @@ which the owner intersects again on its second visit. A scissor rounded
 entirely outside the viewport leaves the previous scissor active on
 that canvas. A drawing whose transformed bounds miss the viewport
 cannot change the scissor. Touching the border counts as an intersection.
-TextureRect supports the seven stretch and six expand modes, flips
-and shared images. `render_scene` flushes deferred fit-mode minimums
-before drawing. Hidden controls invalidate minimums on resize and expand edits.
-Detached controls retain a valid minimum or cache the first read until reentry.
-Edit `Control.texture` via `apply_control`. Live image replacement is unsupported.
+TextureRect supports seven stretch modes, six expand modes and flips.
+`set_texture` replaces or clears shared images. `render_scene` flushes
+deferred minimums. Hidden controls invalidate minimums on resize,
+texture and expand edits. Detached controls retain a valid minimum
+or cache the first read until reentry.
 Atlas tiles wrap in the Honk fragment shader. As in
 Godot, these tiles ignore flips without margins and nonzero margins
 can distort tiling. Containers, locale lookup, themes and input are unsupported.
@@ -130,11 +130,11 @@ The [fingerprinter](../../ports/godot/fingerprint.py) pairs GPUs by name
 with Godot's mobile renderer and compares four world
 points (local for CanvasLayer) and exact 32×32 RGBA8 frames. 135 playback
 records cover clip, frame, progress, speed, playing flag and signals at
-125 ms ticks and between edits. 9,498 camera records track selection,
+125 ms ticks and between edits. 9,787 camera records track selection,
 canvas transform, center and four screen points after scrolling,
 including 120 material, 325 layer, 360 polygon, 840 gradient texture and 1,380
-line frames (420 gradients, 540 curves). 4,293 UI frames include 243
-clipping and 2,581 TextureRect frames and 12,079 control records of positions, sizes, directions,
+line frames (420 gradients, 540 curves). 4,582 UI frames include 243
+clipping and 2,870 TextureRect frames and 13,734 control records of positions, sizes, directions,
 combined pivots, anchors and offsets. 120 frames cover 108 resource name queries.
 856 motion samples at 125 ms include target and rotation.
 1,417 frames add 2,679 parallax records of positions, offsets, repeats
@@ -142,7 +142,7 @@ and processing state. 523 frames combine controls and parallax, including
 277 with a camera on a Control. Camera edits use initial depth-first order. See
 [run instructions](../../ports/godot/README.md#checks).
 
-All 9944 frames from 1274 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 10233 frames from 1298 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping approximates fused mobile operations
 with compensated binary32 dot products. Rounding order and extreme
 scales can change coverage near half pixels. Outside this corpus, two
@@ -161,5 +161,5 @@ UV boundaries and rounding ties can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `df93b9fd56e3896c773d3d841ab1c0176876a9bc301986f105a99a8caf7557eb` |
-| NVIDIA RTX 4090 Laptop | `b5cb6ba3ac230aef02bf6abdefd3696700001fb36389cfb7f0ec01ccb67b39ae` |
+| Intel Iris Xe | `d4f93dc429638fe89c45522160985599c5aecc6751f50390a03a3ef573a9eb50` |
+| NVIDIA RTX 4090 Laptop | `6f71ddb5265e42b2d58d48209b67820e093b9042302bf77e809d1fda68ee611b` |

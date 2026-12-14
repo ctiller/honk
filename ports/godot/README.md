@@ -17,7 +17,8 @@ subset, reference version, comparison results and limits.
 * [CanvasLayer transforms and viewport following](canvas_layer.honk)
 * [Control and ColorRect](control.honk), [layout traversal](control_layout.honk), [property loader](control_text.honk),
   [viewport clipping](clipping.honk), [layout traces](control_trace.honk) and [UI comparisons](control_cases.py)
-* [TextureRect sizing and drawing](texture_rect.honk) and [atlas tile sampling](shaders.honk)
+* [TextureRect sizing and drawing](texture_rect.honk), [live texture changes](scene_texture.honk),
+  [replacement cases](texture_cases.py) and [atlas tile sampling](shaders.honk)
 * [CanvasItemMaterial examples](fixtures/material) and [Vulkan blend pipelines](../../stdlib/std/graphics/vulkan/pipeline.honk)
 * [Camera2D view, limits and snapping](camera.honk)
 * [Transform math capability and host handler](transform_math.honk)
