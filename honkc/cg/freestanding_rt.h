@@ -509,11 +509,14 @@ __asm__(".text\n.globl gs_fs_call_on\ngs_fs_call_on:\n"
 #endif
 
 GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
+    /* (No room in GS_FS_POOL for the budget is a native stack's
+       exhaustion. malloc's classes are powers of two, so a budget takes up
+       to twice itself.) */
     size_t need = budget > 0 ? (size_t)budget : 0;
-    if (need > GS_FS_POOL) gs_panic("a native stack budget is larger than GS_FS_POOL");
+    if (need > GS_FS_POOL) gs_stack_check_fail();
     size_t total = (need + GS_FS_SLOP + 15) & ~(size_t)15;
     uint8_t *base = (uint8_t *)malloc(total);
-    if (!base) gs_panic("GS_FS_POOL has no room for a native stack of the program's budget");
+    if (!base) gs_stack_check_fail();
     gs_onst s;
     s.prev = gs_onst_head;
     s.base = base;
@@ -610,6 +613,8 @@ static volatile int64_t gs_fs_depth;
    checks its stack pointer against the limit in force (a host that calls
    back without end fails Check::stack, which stops the processor). */
 #define GS_FS_EXPORT_ENTER()                                                       \
+    if (gs_fs_depth > 0 && !gs_fs_in_extern)                                       \
+        gs_panic("an export was entered while Honk code ran outside an extern call"); \
     GS_FS_ENTRY_SAVE()                                                             \
     if (gs_fs_depth) gs_stack_check_frame();                                       \
     gs_fs_entry_limit = gs_fs_limit_below(GS_SP(), GS_FS_HOST_STACK, gs_fs_depth ? gs_fs_lim_ : 0); \

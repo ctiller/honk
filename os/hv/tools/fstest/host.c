@@ -83,6 +83,9 @@ int main(void) {
     depth = frames_depth(8);
     expect("frames of many values caught", frames_result, -7);
     expect("those frames stay in the limit", depth <= (64 << 10), 1);
+    depth = frames_depth(11);
+    expect("ordinary calls under a recursion caught", frames_result, -7);
+    expect("their frames stay in the limit", depth <= (64 << 10), 1);
 #ifdef FSTEST_O0
     expect("large values up a recursion caught", huge_ret(), -7);
 #else
