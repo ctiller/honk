@@ -148,9 +148,277 @@ def add_control_cases(camera):
         wait, ("scale", 2, 1, 1), wait, ("scale", 2, 2, 1), wait,
         ("position", 3, -3, 1), ("scale", 2, 1, 1), wait,
         ("y-sort", 2, 0, 0), ("scale", 2, 2, 1), wait], "control/early")
+    add_texture_rect_cases(camera)
+
+
+def add_texture_rect_cases(camera):
+    for flags in (0, 259):
+        camera(f"picture overlay {flags}", flags | 128, [
+            ("expand", 1, 2, 0), ("wait", 1, 0, 0)], "control/fit_layer")
+        camera(f"picture parent {flags}", flags | 128, [
+            ("position", 1, 2, 2), ("visible", 1, 1, 0), ("wait", 0, 0, 0)], "control/fit_parent")
+        camera(f"picture lens {flags}", flags | 160, [
+            ("expand", 1, 2, 0), ("wait", 0, 0, 0)], "control/fit_camera")
+        for keep, shape in enumerate(("slot", "restore")):
+            camera(f"picture {shape} {flags}", flags | 128, [
+                ("reparent", 1, 3, keep), ("wait", 0, 0, 0), ("position", 2, 1, 1),
+                ("visible", 1, 1, 0), ("wait", 0, 0, 0)], "control/fit_slot")
+        camera(f"picture growth {flags}", flags | 128, [
+            ("grow", 1, 0, 0), ("wait", 0, 0, 0)], "control/hidden_chain")
+        limits = [("wait", 0, 0, 0), ("visible", 4, 1, 0), ("wait", 0, 0, 0)]
+        for node in (1, 5):
+            limits += [("remove", node, 0, 0), ("expand", node, 1, 0),
+                       ("size", node, 1, 1), ("add", node, 0, 0)]
+        camera(f"picture limits {flags}", flags | 128, limits, "control/fit_limits")
+    for shape in ("picture", "chip", "ramp", "padded"):
+        modes = []
+        for mode in range(7):
+            modes += [("stretch", 0, mode, 0), ("flip", 0, 1, 0),
+                      ("flip", 0, 1, 1), ("flip", 0, 0, 1), ("flip", 0, 0, 0)]
+        for flags in (0, 1, 2, 3, 256, 259):
+            camera(f"picture {shape} {flags}", flags | 128, modes, f"control/{shape}")
+    fits = []
+    for mode in range(6):
+        fits += [("expand", 0, mode, 0), ("edge", 0, 2, 52), ("edge", 0, 3, 76),
+                 ("size", 0, 14, 4), ("edge", 0, 0, 36), ("size", 0, 3, 12)]
+    edits = [("size", 0, 13, 10), ("clip-contents", 1, 1, 0), ("stretch", 1, 3, 0),
+             ("size", 0, 27, 24), ("expand", 1, 3, 0), ("direction", 0, 3, 0),
+             ("expand", 1, 5, 0), ("clip-contents", 1, 0, 0), ("stretch", 1, 6, 0),
+             ("rotation", 1, 2, 0), ("size", 0, 19, 17), ("reparent", 1, 4, 0)]
+    for flags in (0, 1, 2, 3, 256, 259):
+        camera(f"picture fit {flags}", flags | 128, fits, "control/fit")
+        camera(f"picture contact {flags}", flags | 128, edits, "control/contact")
+        anchor = []
+        for change in [("size", 0, 22, 18), ("size", 0, 19, 7), ("expand", 1, 5, 0),
+                       ("anchor-edge", 1, 2, 7), ("size", 0, 10, 4), ("visible", 1, 0, 0),
+                       ("expand", 1, 2, 0), ("size", 0, 25, 13), ("visible", 1, 1, 0),
+                       ("direction", 0, 3, 0), ("expand", 1, 0, 0), ("size", 0, 8, 5)]:
+            anchor += [change, ("wait", 1, 0, 0)]
+        camera(f"picture anchored {flags}", flags | 128, anchor, "control/anchor_image")
+        camera(f"picture hidden {flags}", flags | 128, [
+            ("visible", 0, 0, 0), ("expand", 0, 1, 0), ("size", 0, 2, 4),
+            ("visible", 0, 1, 0), ("wait", 0, 0, 0)], "control/fit")
+        camera(f"picture detached {flags}", flags | 128, [
+            ("remove", 1, 0, 0), ("expand", 1, 1, 0), ("size", 1, 2, 4),
+            ("add", 1, 0, 0), ("wait", 1, 0, 0)], "control/contact")
+        camera(f"picture resize {flags}", flags | 128, [
+            ("visible", 1, 0, 0), ("size", 0, 12, 14), ("size", 0, 19, 7),
+            ("expand", 1, 5, 0), ("size", 0, 24, 12), ("size", 1, 2, 4),
+            ("visible", 1, 1, 0), ("wait", 1, 0, 0)], "control/anchor_image")
+        camera(f"picture nested {flags}", flags | 128, [
+            ("visible", 1, 0, 0), ("size", 0, 24, 6),
+            ("visible", 1, 1, 0), ("wait", 0, 0, 0)], "control/nested_image")
+        camera(f"picture invalidate {flags}", flags | 128, [
+            ("visible", 1, 0, 0), ("expand", 1, 2, 0), ("remove", 1, 0, 0),
+            ("expand", 1, 1, 0), ("size", 1, 2, 4), ("add", 1, 0, 0),
+            ("visible", 1, 1, 0), ("wait", 0, 0, 0)], "control/contact")
+        camera(f"picture preserve {flags}", flags | 128, [
+            ("expand", 1, 2, 0), ("reparent", 1, 4, 1), ("wait", 0, 0, 0)], "control/contact")
+        camera(f"picture settle {flags}", flags | 128, [
+            ("edge", 2, 2, 24), ("edge", 1, 2, 2), ("wait", 1, 0, 0),
+            ("expand", 2, 5, 0), ("expand", 1, 1, 0), ("size", 2, 14, 1),
+            ("wait", 1, 0, 0)], "control/nested_image")
+        paired = []
+        for mode, width, height in [(1, 2, 3), (2, 1, 9), (3, 4, 2),
+                                    (4, 17, 3), (5, 4, 2), (0, 1, 1)]:
+            paired += [("expand-size", 0, mode, (width << 8) | height), ("wait", 0, 0, 0)]
+        camera(f"picture paired {flags}", flags | 128, paired, "control/fit")
+        camera(f"picture short {flags}", flags | 128, [
+            ("expand-size", 0, 5, (4 << 8) | 1), ("wait", 0, 0, 0)], "control/short_image")
+        camera(f"picture origin {flags}", flags | 128, [
+            ("reparent", 1, 2, 1), ("wait", 0, 0, 0)], "control/fit_origin")
+        camera(f"picture entry {flags}", flags | 128, [
+            ("remove", 1, 0, 0), ("expand", 2, 0, 0), ("size", 2, 2, 1),
+            ("add", 1, 0, 0), ("visible", 1, 1, 0), ("wait", 1, 0, 0)], "control/hidden_image")
+        camera(f"picture chain {flags}", flags | 128, [
+            ("wait", 0, 0, 0), ("position", 2, 3, 4), ("expand", 2, 1, 0),
+            ("visible", 0, 1, 0), ("wait", 0, 0, 0)], "control/hidden_chain")
+        camera(f"picture cascade {flags}", flags | 128, [
+            ("expand", 0, 2, 0), ("wait", 0, 0, 0), ("position", 2, 1, 3),
+            ("visible", 2, 1, 0), ("wait", 0, 0, 0)], "control/resize_chain")
+        for name, change in [("empty", ("expand", 2, 2, 0)), ("blank", ("size", 2, 12, 15))]:
+            camera(f"picture {name} {flags}", flags | 128, [
+                change, ("remove", 1, 0, 0), ("expand", 1, 0, 0), ("size", 1, 2, 1),
+                ("add", 1, 0, 0), ("wait", 0, 0, 0)], "control/empty_image")
+        camera(f"picture deferred {flags}", flags | 128, [
+            ("visible", 2, 0, 0), ("size", 0, 24, 5), ("remove", 1, 0, 0),
+            ("expand", 1, 1, 0), ("size", 1, 2, 1), ("add", 1, 0, 0),
+            ("wait", 0, 0, 0)], "control/nested_image")
+        camera(f"picture reveal {flags}", flags | 128, [
+            ("visible", 1, 0, 0), ("expand", 2, 2, 0), ("visible", 1, 1, 0),
+            ("remove", 1, 0, 0), ("expand", 1, 0, 0), ("size", 1, 1, 1),
+            ("add", 1, 0, 0), ("wait", 1, 0, 0)], "control/nested_image")
+        camera(f"picture mirror {flags}", flags | 128, [
+            ("visible", 0, 0, 0), ("expand", 2, 5, 0), ("direction", 1, 3, 0),
+            ("remove", 1, 0, 0), ("expand", 1, 1, 0), ("size", 1, 1, 1),
+            ("add", 1, 0, 0), ("visible", 0, 1, 0), ("wait", 1, 0, 0)], "control/nested_image")
+        for name, mode in [("inherit", 1), ("proportional", 3)]:
+            camera(f"picture {name} {flags}", flags | 128, [
+                ("visible", 0, 0, 0), ("expand", 1, mode, 0), ("direction", 1, 2, 0),
+                ("remove", 1, 0, 0), ("expand", 2, 1, 0), ("size", 2, 1, 1),
+                ("add", 1, 0, 0), ("visible", 0, 1, 0), ("wait", 0, 0, 0)], "control/nested_image")
+        for name, start in [("together", [("expand-size", 1, 0, (1 << 8) | 2)]),
+                            ("apart", [("expand", 1, 0, 0), ("size", 1, 1, 2)])]:
+            camera(f"picture {name} {flags}", flags | 128, start + [
+                ("remove", 1, 0, 0), ("expand", 1, 1, 0), ("size", 1, 1, 1),
+                ("add", 1, 0, 0), ("wait", 0, 0, 0)], "control/nested_image")
+        for name, first in [("cached", ("wait", 2, 0, 0)),
+                            ("direction", ("direction", 1, 2, 0)),
+                            ("ancestor", ("expand", 2, 2, 0)),
+                            ("child", ("size", 2, 12, 15))]:
+            camera(f"picture {name} {flags}", flags | 128, [
+                first, ("remove", 1, 0, 0), ("expand", 1, 0, 0), ("size", 1, 2, 1),
+                ("add", 1, 0, 0), ("wait", 0, 0, 0)], "control/nested_image")
+
+
+def check_pictures(corpus, views, ref, stride):
+    images = {}
+    for i, frame in enumerate(corpus):
+        if not frame.startswith("camera picture "):
+            continue
+        words = frame.split()
+        shape, flags = words[2:4]
+        step = int(words[4]) if len(words) > 4 else 0
+        data = views[frame]
+        count = {"fit": 2, "contact": 4, "anchored": 3, "hidden": 2,
+                 "detached": 4, "resize": 3, "nested": 3, "invalidate": 4,
+                 "preserve": 4, "settle": 3, "paired": 2, "cached": 3,
+                 "ancestor": 3, "child": 3, "direction": 3, "origin": 3,
+                 "together": 3, "apart": 3, "deferred": 3, "inherit": 3,
+                 "proportional": 3, "reveal": 3, "mirror": 3, "entry": 3,
+                 "empty": 3, "blank": 3, "chain": 3, "cascade": 3,
+                 "overlay": 3, "growth": 3, "limits": 6, "parent": 2,
+                 "slot": 4, "restore": 4}.get(shape, 1)
+        if shape == "lens":
+            # The trace precedes the deferred resize. The draw already
+            # uses the new camera transform on the frame of the edit.
+            if (len(data) != 192 or struct.unpack_from("<II", data, 68) != (1, 1)
+                    or struct.unpack_from("<II", data, 136) != (1, 0)):
+                raise AssertionError(f"missing scrolling ancestor in {frame}")
+            pixels = ref[i * stride + 32:(i + 1) * stride]
+            columns = {j % 32 for j, alpha in enumerate(pixels[3::4]) if alpha}
+            if columns != set(range(6, 14 if step == 0 else 20)):
+                raise AssertionError(f"late camera transform after resize in {frame}")
+            continue
+        if len(data) != 72 + count * 64 or struct.unpack_from("<I", data, 68) != (count,):
+            raise AssertionError(f"missing TextureRect layout in {frame}")
+        pixels = ref[i * stride + 32:(i + 1) * stride]
+        if shape in ("hidden", "detached") and step >= 3:
+            # Off-tree size requests retain the old minimum, whereas
+            # hidden controls still invalidate the minimum on edits.
+            if shape == "detached":
+                size = struct.unpack_from("<ff", data, 152)
+                expected = (8, 6) if step == 3 else (28.25, 19)
+            else:
+                size = struct.unpack_from("<ff", data, 88)
+                expected = (2, 4)
+            if size != expected:
+                raise AssertionError(f"wrong minimum after an expand edit in {frame}")
+        elif shape == "limits":
+            sizes = [struct.unpack_from("<ff", data, 88 + 64 * j) for j in range(1, 6)]
+            if step < 2 and sizes != [(10, 6), (6, 6), (6, 10), (23, 12), (6, 6)]:
+                raise AssertionError(f"wrong maximum during hidden entry in {frame}")
+            if (step == 6 and sizes[0] != (1, 1)) or (step == 10 and sizes[4] != (6, 1)):
+                raise AssertionError(f"wrong minimum after hidden exit in {frame}")
+        elif shape == "parent":
+            expected = 6 if step >= 2 else 0
+            if struct.unpack_from("<ff", data, 152) != (1, 6) or sum(a > 0 for a in pixels[3::4]) != expected:
+                raise AssertionError(f"parent settled before child entry in {frame}")
+        elif shape == "restore" and step:
+            if struct.unpack_from("<ff", data, 216) != (20, 9) or (step >= 4 and not any(pixels[3::4])):
+                raise AssertionError(f"lost a child resize during reparent in {frame}")
+        elif shape == "growth":
+            if struct.unpack_from("<ff", data, 216) != ((32, 32) if step else (8, 8)):
+                raise AssertionError(f"lost the resize between growth setters in {frame}")
+        elif shape == "overlay":
+            if struct.unpack_from("<ff", data, 216) != (32, 32) or pixels != bytes((0, 255, 255, 255)) * 1024:
+                raise AssertionError(f"ancestor resize crossed a CanvasLayer in {frame}")
+        elif shape == "cascade" and step >= 2:
+            x, y, width, height = struct.unpack_from("<ffff", data, 208)
+            if (width, height) != (10, 10) or (step >= 3 and (x, y) != (1, 3)):
+                raise AssertionError(f"lost a deferred resize in {frame}")
+        elif shape == "chain":
+            if struct.unpack_from("<ff", data, 216) != (8, 8 if step < 4 else 32):
+                raise AssertionError(f"lost an intermediate parent size in {frame}")
+        elif shape == "entry" and step >= 3:
+            if struct.unpack_from("<ff", data, 216) != ((8, 6) if step == 3 else (18, 26)):
+                raise AssertionError(f"wrong child size after hidden entry in {frame}")
+        elif shape in ("cached", "direction", "ancestor", "child", "empty", "blank") and step >= 4:
+            size = struct.unpack_from("<ff", data, 152)
+            cached = shape in ("cached", "direction")
+            expected = (20, 1) if cached else (8, 6)
+            if step > 4:
+                expected = (24, 21) if cached else (12, 26)
+            if size != expected:
+                raise AssertionError(f"wrong ancestor minimum in {frame}")
+        elif shape in ("together", "apart"):
+            request = 4 if shape == "together" else 5
+            if step >= request:
+                size = struct.unpack_from("<ff", data, 152)
+                expected = (1, 1) if shape == "together" else (8, 6)
+                if step > request:
+                    expected = (5, 21) if shape == "together" else (12, 26)
+                if size != expected:
+                    raise AssertionError(f"out-of-order minimum notifications in {frame}")
+        elif shape in ("reveal", "mirror") and step >= 6:
+            width, height = struct.unpack_from("<ff", data, 152)
+            expected = 20 if shape == "reveal" else 1
+            if (width, height) != ((expected, 1) if step == 6 else (expected + 4, 21)):
+                raise AssertionError(f"wrong parent size after child expand in {frame}")
+        elif shape in ("inherit", "proportional") and step >= 6:
+            height, = struct.unpack_from("<f", data, 220)
+            expected = (2 if shape == "inherit" else 40/3) + (20 if step > 6 else 0)
+            if abs(height - expected) > 0.00001:
+                raise AssertionError(f"wrong hidden minimum after direction change in {frame}")
+        elif shape == "origin" and step:
+            y, width, height = struct.unpack_from("<fff", data, 148)
+            if y != 1.5 or width <= height:
+                raise AssertionError(f"lost the cached fit height at the snap boundary in {frame}")
+        elif shape == "short" and step:
+            # The proportional minimum returns to 3 after the size
+            # setter used 2.25. There is no second resize on the draw.
+            if struct.unpack_from("<ff", data, 88) != (4, 2.25):
+                raise AssertionError(f"unchanged minimum forced a resize in {frame}")
+        elif shape == "paired" and step in (1, 2):
+            size = struct.unpack_from("<ff", data, 88)
+            right, bottom = struct.unpack_from("<f4xf", data, 124)
+            if size != (2, 3) or (right, bottom) != (9, 11):
+                raise AssertionError(f"size setter reused the previous minimum in {frame}")
+        elif shape == "nested" and step >= 3:
+            if struct.unpack_from("<ff", data, 216) != (6, 6):
+                raise AssertionError(f"nested TextureRect missed the show notification in {frame}")
+        elif shape == "anchored":
+            width, height = struct.unpack_from("<ff", data, 152)
+            # Width tracks height only after the resize notification,
+            # including the 17-pixel limit. Showing refreshes immediately.
+            expected = {0: (44/3, 11), 1: (44/3, 17), 2: (68/3, 17),
+                        3: (68/3, 7), 4: (28/3, 7), 5: (28/3, 7),
+                        6: (4.75, 7), 15: (10, 13), 17: (13, 13), 22: (10, 13), 24: (8, 6)}
+            if step in expected and any(abs(a - b) > 0.00001 for a, b in zip((width, height), expected[step])):
+                raise AssertionError(f"wrong fit timing in {frame}")
+            if any(pixels[3::4]) == (11 <= step < 17):
+                raise AssertionError(f"wrong TextureRect visibility in {frame}")
+        elif count == 1 and flags == "0":
+            if not any(pixels[3::4]):
+                raise AssertionError(f"empty TextureRect in {frame}")
+            images.setdefault(shape, []).append(pixels)
+
+    for shape in ("picture", "chip", "padded", "ramp"):
+        frames = images.get(shape, [])
+        if len(frames) != 36 or len(set(frames[1::5])) < 6:
+            raise AssertionError(f"missing stretch modes for {shape}")
+        for mode in range(7):
+            start = 1 + 5 * mode
+            group = frames[start:start + 5]
+            # Tiling an unpadded AtlasTexture uses a zero-margin
+            # nine-patch, where flips do not reverse the sample order.
+            distinct = 1 if shape == "chip" and mode == 1 else 4
+            if len(set(group[1:])) != distinct:
+                raise AssertionError(f"wrong flip coverage for {shape} mode {mode}")
 
 
 def check_controls(corpus, views, ref, stride):
+    check_pictures(corpus, views, ref, stride)
     counts = {"nested": 4, "pivot": 2, "rtl": 6, "limits": 4, "layers": 3, "presets": 17, "cached": 4}
     initial = {}
     for i, frame in enumerate(corpus):

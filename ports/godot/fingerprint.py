@@ -77,7 +77,8 @@ def cases():
                   "drag-x", "drag-y", "layer", "follow", "ratio", "layer-offset",
                   "scroll", "screen", "repeat-size", "repeat-times", "auto", "follow-view",
                   "ignore-camera", "scroll-scale", "begin", "end", "size", "pivot", "pivot-ratio",
-                  "edge", "anchor-edge", "direction", "grow", "clip-contents")
+                  "edge", "anchor-edge", "direction", "grow", "clip-contents",
+                  "stretch", "expand", "flip", "expand-size")
 
     def node(commands, owner=0, local=IDENTITY, mod=WHITE, own=WHITE,
              visible=True, z=0, relative=True, behind=False, y_sort=False, layer=1, filtering=1, repeat=0):
