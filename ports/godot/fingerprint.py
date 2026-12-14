@@ -10,6 +10,10 @@ import struct
 import subprocess
 import tempfile
 import zlib
+if __package__:
+    from .nearest_cases import add_nearest_cases, check_nearest
+else:
+    from nearest_cases import add_nearest_cases, check_nearest
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -557,12 +561,13 @@ def cases():
                 change, ("wait", 0, 0, 0), change, ("wait", 1, 0, 0), ("scale", 1, 1, 1),
                 ("rotation", 1, 4, 0), ("skew", 1, 0, 0), ("position", 2, 10, 13),
                 ("scale", 0, 1, 1), ("rotation", 0, 0, 0), ("wait", 1, 0, 0)], "parallax_rotate")
-    for shape in ("concave", "gradient", "uv", "cutout", "faces", "reverse", "rotate", "linear",
-                  "offset", "internal", "modulated", "atlas", "instances", "degenerate", "point", "edge"):
+    for shape in ("concave", "gradient", "uv", "cutout", "faces", "reverse", "rotate", "linear", "offset",
+                  "internal", "modulated", "atlas", "instances", "degenerate", "point", "edge", "seam", "mirror"):
         for flags in range(4):
             camera(f"polygon {shape} {flags}", flags, [
                 ("position", 1, 1, -1), ("position", 1, 31, 1), ("scale", 1, -1, 1),
                 ("position", 1, 27, -2)], f"polygon_{shape}")
+    add_nearest_cases(scene)
     return result, frames
 
 
@@ -636,6 +641,7 @@ def reference(godot, work, corpus, index):
     ref = oracle.read_bytes()
     if len(ref) != RECORD * len(corpus) or ref[RECORD + 32:RECORD + 36] != bytes([255, 0, 0, 255]):
         raise AssertionError("incomplete or blank Godot readback")
+    check_nearest(corpus, ref, RECORD)
     for i, frame in enumerate(corpus):
         if frame.startswith("camera polygon ") and len(frame.split()) == 4:
             pixels = ref[i * RECORD + 32:(i + 1) * RECORD]

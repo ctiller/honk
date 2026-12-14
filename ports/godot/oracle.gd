@@ -10,6 +10,8 @@ class Batch extends Node2D:
                 1: draw_set_transform_matrix(cmd[1])
                 2: draw_colored_polygon(cmd[1], cmd[2])
                 3: draw_texture_rect_region(cmd[1], cmd[2], cmd[3], cmd[4])
+                5: RenderingServer.canvas_item_add_triangle_array(get_canvas_item(), cmd[1], cmd[2],
+                    PackedColorArray([Color.WHITE]), cmd[3], PackedInt32Array(), PackedFloat32Array(), cmd[4].get_rid())
 
 func read_transform(file: FileAccess) -> Transform2D:
     var x := Vector2(file.get_float(), file.get_float())
@@ -61,6 +63,20 @@ func read_commands(file: FileAccess, item: Batch):
                 var src := Rect2(file.get_float(), file.get_float(), file.get_float(), file.get_float())
                 var tint := read_color(file)
                 item.commands.append([3, texture, dst, src, tint])
+            5:
+                var texture := read_texture(file)
+                var vertices := PackedVector2Array()
+                var coords := PackedVector2Array()
+                var indices := PackedInt32Array()
+                for y in 32:
+                    for x in 32:
+                        var p := Vector2(x, y)
+                        var uv := Vector2(file.get_float(), file.get_float())
+                        var base := vertices.size()
+                        vertices.append_array(PackedVector2Array([p, p + Vector2.DOWN, p + Vector2.ONE, p + Vector2.RIGHT]))
+                        coords.append_array(PackedVector2Array([uv, uv, uv, uv]))
+                        indices.append_array(PackedInt32Array([base, base + 1, base + 2, base, base + 2, base + 3]))
+                item.commands.append([5, indices, vertices, coords, texture])
             _:
                 quit(1)
                 return

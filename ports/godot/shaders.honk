@@ -32,19 +32,60 @@ verified(abortfree) program canvas_vertex<S: gpu::ReadStorage<f32[4]>, U: gpu::U
     CanvasVaryings { position: gpu::Position { v: [x, y, 0.0, 1.0] }, color: color, uv: coords, image: image, bounds: bounds, slot: slot }
 }
 
-verified(abortfree) fn nearest(coord: f32, extent: u32) -> u32 / {} {
-    if coord <= 0.0f32 {
-        return 0u32;
+// Keep the fractional bits and the low tile bit. The full-product
+// profile truncates signed coordinates to 22 fractional bits. The
+// fixed-weight profile floors to 21 (22 for large images).
+// Unsigned conversion wraps, so negative tiles retain the same parity.
+verified(abortfree) fn nearest_units(coord: f32, fixed: u32, large: bool) -> u32 / {} {
+    if fixed == 0u32 {
+        return (coord * 4194304.0f32) as! u32;
     }
-    if coord >= 1.0f32 {
-        return extent - 1u32;
+    let scaled: f32 = if large {
+        coord * 4194304.0f32
+    } else {
+        coord * 2097152.0f32
+    };
+    let step: u32 = if large {
+        1u32
+    } else {
+        2u32
+    };
+    let units = scaled as! u32;
+    let integral: f32 = scaled as! i32;
+    if scaled < 0.0f32 && scaled > -8388608.0f32 && integral > scaled {
+        return (units - 1u32) * step;
     }
-    // Quantize the normalized coordinate before multiplying by the
-    // extent. Boundary sweeps on the mobile Vulkan renderer showed
-    // a 21-bit fractional grid on the reference RTX adapter.
-    let fixed = (coord * 2097152.0f32) as! u32;
-    let normalized: f32 = fixed * 0.000000476837158203125f32;
-    (normalized * extent) as! u32
+    units * step
+}
+
+// The texture budget bounds each dimension by 2^23. The rounded
+// product can cross an integer boundary only by landing on it. In that
+// case bit 21 of the exact product distinguishes rounding up from down.
+// Unsigned multiplication preserves all 22 low bits even on overflow.
+verified(abortfree) fn nearest_index(coord: f32, extent: u32, mode: u32, fixed: u32, large: bool) -> u32 / {} {
+    if (mode & 12u32) == 0u32 {
+        if coord <= 0.0f32 {
+            return 0u32;
+        }
+        if coord >= 1.0f32 {
+            return extent - 1u32;
+        }
+    }
+    let units = nearest_units(coord, fixed, large);
+    let fraction = units & 0x3fffffu32;
+    let normalized: f32 = fraction * 0.0000002384185791015625f32;
+    let position: f32 = normalized * extent;
+    let candidate = position as! u32;
+    let rounded: f32 = candidate;
+    let index = if position == rounded && ((fraction * extent) & 0x200000u32) != 0u32 {
+        candidate - 1u32
+    } else {
+        candidate
+    };
+    if (mode & 8u32) != 0u32 && (units & 0x400000u32) != 0u32 {
+        return extent - 1u32 - index;
+    }
+    index
 }
 
 // Fold normalized coordinates before choosing texels. Binary32 values
@@ -78,16 +119,6 @@ verified(abortfree) fn address(coord: f32, mode: u32, fixed: u32) -> Address / {
     };
     let reverse = (mode & 8u32) != 0u32 && ((tile as! u32) & 1u32) != 0u32;
     Address { position: position - tile, reverse: reverse }
-}
-// Mirroring reverses texel indices after rounding down. At an exact
-// interior boundary this differs from rounding the reflected position.
-verified(abortfree) fn nearest_index(axis: Address, extent: u32) -> u32 / {} {
-    let index = nearest(axis.position, extent);
-    if axis.reverse {
-        extent - 1u32 - index
-    } else {
-        index
-    }
 }
 
 struct Footprint { low: u32, high: u32, weight: f32 }
@@ -139,13 +170,14 @@ verified(abortfree) fn fixed_weight(value: f32) -> f32 / {} {
     rounded * 0.00390625f32
 }
 verified(abortfree) fn sample_canvas(data: const f32[4][:], uv: f32[2], image: u32[4], mode: u32, fixed: u32) -> f32[4] / {} {
-    let u = address(uv[0], mode, fixed);
-    let v = address(uv[1], mode, fixed);
     if (mode & 2u32) == 0u32 {
-        let x = nearest_index(u, image[1]);
-        let y = nearest_index(v, image[2]);
+        let large = image[1] > 8192u32 || image[2] > 8192u32;
+        let x = nearest_index(uv[0], image[1], mode, fixed, large);
+        let y = nearest_index(uv[1], image[2], mode, fixed, large);
         return texel(data, image[0] + y * image[1] + x);
     }
+    let u = address(uv[0], mode, fixed);
+    let v = address(uv[1], mode, fixed);
     let x = footprint(u, image[1], mode);
     let y = footprint(v, image[2], mode);
     let top = image[0] + y.low * image[1];
