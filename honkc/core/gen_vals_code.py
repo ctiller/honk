@@ -9,19 +9,31 @@ DEMAND = os.path.join(HERE, "..", "demand")
 SRC = "".join(open(os.path.join(DEMAND, f)).read() for f in sorted(os.listdir(DEMAND)) if f.startswith("core") and f.endswith(".honk"))
 
 def fields(st):
-    # The fields of core's `struct st`, declared defaults or not.
-    m = re.search(r"^struct " + st + r" \{ *([^}\n]*?) *\}$", SRC, re.M)
-    if m:
-        body = m.group(1).replace(",", "\n")
-    else:
-        m = re.search(r"^struct " + st + r" \{\n(.*?)^\}", SRC, re.S | re.M)
-        body = m.group(1)
+    # The fields of core's `struct st`, declared defaults or not; a piece of
+    # its body that is not a field stops the generator.
+    m = re.search(r"^struct " + st + r" \{(.*?)\}$", SRC, re.M) or \
+        re.search(r"^struct " + st + r" \{\n(.*?)^\}", SRC, re.S | re.M)
+    body = re.sub(r"//[^\n]*", "", m.group(1))
+    pieces, depth, cur = [], 0, ""
+    for c in body:
+        if c in "{([<":
+            depth += 1
+        elif c in "})]>":
+            depth -= 1
+        if c == "," and depth == 0:
+            pieces.append(cur)
+            cur = ""
+        else:
+            cur += c
+    pieces.append(cur)
     out = []
-    for l in body.split("\n"):
-        l = l.split("//")[0].strip()
-        f = re.match(r"(\w+): (\w+)", l)
-        if f:
-            out.append((f.group(1), f.group(2)))
+    for piece in pieces:
+        piece = " ".join(piece.split())
+        if not piece:
+            continue
+        f = re.match(r"^(?:(?:let|const|spec|pub|tracked)\s+)*(\w+)\s*:\s*([\w:]+)", piece)
+        assert f, (st, piece)
+        out.append((f.group(1), f.group(2)))
     return out
 
 VAL, PROV, ROOTS, LIST = fields("Val"), fields("Prov"), fields("Roots"), fields("List")
