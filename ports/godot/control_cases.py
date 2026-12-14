@@ -284,6 +284,15 @@ def add_texture_rect_cases(camera):
         camera(f"mount {shape} 0", 160, [
             ("reparent", 1, 4, 1), ("wait", 1, 0, 0), ("reparent", 1, 0, 1),
             ("wait", 1, 0, 0)], f"control/fit_{shape}")
+    camera("mount drag 0", 160, moves, "control/fit_drag")
+    camera("mount eased 0", 160, moves, "control/fit_drag_eased")
+    camera("mount deferred 0", 160, [
+        ("anchor", 2, 0, 0), ("drag-x", 2, -6, 0), ("drag-y", 2, 4, 0),
+        ("reparent", 1, 3, 1), ("anchor", 2, 1, 0), ("wait", 2, 0, 0),
+        ("reparent", 1, 0, 1), ("wait", 1, 0, 0)], "control/fit_drag_eased")
+    camera("motion drag return", 16, [
+        ("drag-x", 1, 4, 0), ("reparent", 1, 2, 1), ("position", 1, 9, 0),
+        ("drag-x", 1, -2, 0), ("reparent", 1, 0, 1), ("wait", 1, 0, 0)], "motion_drag")
 
 
 def check_mount(frame, data, record):
@@ -295,6 +304,17 @@ def check_mount(frame, data, record):
     if (len(data) != end + 56 or struct.unpack_from("<II", data, 68) != (count, 1)
             or struct.unpack_from("<II", data, end) != (1, 0)):
         raise AssertionError(f"missing camera mount in {frame}")
+    if shape in ("drag", "eased", "deferred"):
+        if struct.unpack_from("<i", data)[0] != 2:
+            raise AssertionError(f"lost drag camera in {frame}")
+        x, y = struct.unpack_from("<2f", data, 28)
+        if shape == "drag" and step and x != -13.200000762939453:
+            raise AssertionError(f"reapplied the drag offset in {frame}")
+        if shape == "eased" and step == 1 and (x, y) != (-13.13671875, -14.841796875):
+            raise AssertionError(f"wrong smoothed drag center in {frame}")
+        if shape == "deferred" and step == 5 and (x, y) != (-4.574485778808594, -2.9526844024658203):
+            raise AssertionError(f"lost an offset while using a fixed anchor in {frame}")
+        return
     if shape == "return":
         if step == 2:
             local, = struct.unpack_from("<f", data, 144)
