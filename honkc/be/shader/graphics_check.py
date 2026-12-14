@@ -27,6 +27,7 @@ def main():
         "index_ranges": "",
         "indexed_geometry": "",
         "indexed_failure": None,
+        "blend_changes": "Vulkan: all 40 native allocation failure points cleaned up\n",
         "indexed_render": "".join(
             f"Vulkan device {device}: indexed GUI mesh, signed bases and empty draws passed\n"
             for device in (0, 1)
@@ -43,7 +44,7 @@ def main():
         "vertex_failure": None,
         "driver_failure": "".join(
             f"Vulkan device {device}: all {count} driver failure points cleaned up\n"
-            for device in (0, 1) for count in (18, 22, 26, 25)
+            for device in (0, 1) for count in (18, 22, 26, 25, 28)
         ),
         "vertex_stream": "".join(
             f"Vulkan device {device}: packed vertex stream and draw range passed\n"

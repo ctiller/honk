@@ -1,0 +1,111 @@
+# Godot 4.7.2 canvas
+
+The [offscreen port](../../ports/godot/README.md) supports Node2D transforms,
+relative node paths, reparenting, visibility, modulation, Y and Z sorting,
+pixel snapping, solid geometry and Sprite2D frames and regions.
+CanvasLayer controls stacking, visibility, transforms and viewport following.
+Each canvas supports one visible CanvasModulate after texture sampling.
+
+CanvasItemMaterial supports mix, add, subtract, multiply, premultiplied
+alpha and disabled blending. Items can inherit a parent's material.
+Unshaded and light-only bypass CanvasModulate. With no lights, light-only
+sets alpha to zero and retains RGB. Lights, particle animation and
+custom ShaderMaterial resources are unsupported.
+
+Static Polygon2D supports concavity, indexed faces, internal vertices,
+inversion, vertex colors and transformed UVs. No skeletal deformation
+or runtime mesh edits.
+
+Static Line2D supports open and closed strips, sharp, bevel and round
+joins, box and round caps, tiled or stretched textures and width
+curves baked at 1–1000 samples. Curves accept `_data` and `point_N/`
+fields. Explicit `point_count` stops at 65,536.
+Gradients interpolate in sRGB, linear sRGB and Oklab with linear,
+constant or cubic modes. GradientTexture1D and GradientTexture2D support
+RGBA8 and HDR up to 8,388,608 texels. 2D fills include linear, radial,
+square and conic with clamp, repeat or mirror.
+
+Camera2D supports both anchors, signed zoom, offset, rotation, limits and
+snapping. Use `make_current` to switch and `set_camera` to edit. Disabling
+or detaching the active camera selects the first enabled one in tree
+order or restores identity. `current_view` returns the unsnapped view and center.
+
+For one initially current camera, `advance_camera` supports drag margins,
+offsets and smoothing of position, rotation and limits. Supply the viewport
+size and fixed delta before each draw. Edit one setting per tick, passing
+`zoom_write` for repeated zoom assignments. Automatic scheduling, switching
+during smoothing, physics interpolation and custom viewports are unsupported.
+
+Parallax2D supports tracking, limits, autoscroll and nested repeats.
+Use `begin_scroll` and `finish_scroll` for fixed ticks under a scrolling
+ancestor. Extra geometry is limited to 128 MiB per frame.
+
+Camera, layer, parallax, polygon, line, gradient, texture, curve,
+material, resource loading and sampling code, including the shaders, is
+idiomatic Honk that matches Honk's specs. Loading uses `TransformMath`
+for trig and square roots, `ColorMath` for powers and cube roots and
+`ResourceNumbers` for decimal names. Host handlers use `Foreign`.
+Standard `math` lacks §12.2's Math capability.
+
+AnimatedSprite2D plays named SpriteFrames clips with relative durations,
+null frames and one-shot, linear or ping-pong playback.
+Set `sprite_frames` before animation, autoplay and frame.
+Autoplay starts on instantiation. Nonnegative deltas advance ordered frame,
+animation, loop and finish signals. No library edits or reentrant callbacks.
+
+Sprites share PNGs, gradient textures and nested AtlasTexture views.
+Nonnegative regions and margins clip at each level after flips.
+UV clipping covers Sprite2D regions and AtlasTexture's `filter_clip`.
+Items inherit filtering (linear or nearest) and addressing (clamp,
+repeat or mirror) independently. Defaults are linear and clamp.
+
+One [Vulkan](graphics.md) render pass per frame. Adjacent items with
+the same blend mode share an indexed draw. Both Honk shader stages read a shared
+76-byte block through `gpu::Uniform`. Layer transforms, modulation
+and shared texture pixels use `gpu::ReadStorage<f32[4]>` at set 0, binding 3.
+
+`tscn::Resources` loads format-3 scenes, external PackedScenes and PNGs.
+Gradient, Curve, GradientTexture1D/2D, AtlasTexture, SpriteFrames
+and CanvasItemMaterial can be embedded or shared as format-3 `.tres`. Tested `resource_name`
+values include strings, StringName, numbers, booleans and null.
+`Fs` reads normalized project and relative paths. Non-interlaced
+8-bit PNGs support grayscale, RGB, indexed, grayscale-alpha and RGBA,
+all five filters and transparency. RGBA8 uses default alpha edge repair.
+Gamma values other than 45455, escaped node names, scripts, other resources,
+binary formats, custom imports, general node lifecycle, mipmaps, text
+and 3D are unsupported.
+
+The [fingerprinter](../../ports/godot/fingerprint.py) pairs GPUs by name
+with Godot's mobile renderer and native loader. It compares four world
+points (local for CanvasLayer) and exact 32×32 RGBA8 frames. 135 playback
+records cover clip, frame, progress, speed, playing flag and signals at
+125 ms ticks and between edits. 5,178 camera records track selection,
+canvas transform, center and four screen points after scrolling,
+including 120 material, 325 layer, 360 polygon, 840 gradient texture and 1,380
+line frames (420 gradients, 540 curves). 120 frames cover 108 resource
+name queries. 679 motion samples at 125 ms include target and rotation.
+894 frames add 1,964 parallax records of positions, offsets, repeats
+and processing state. Camera edits use initial depth-first order. See
+[run instructions](../../ports/godot/README.md#checks).
+
+All 5624 frames from 861 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+`-O1` and `-O2`. Vertex snapping approximates fused mobile operations
+with compensated binary32 dot products. Rounding order and extreme
+scales can change coverage near half pixels. Outside this corpus, two
+successive multiply overlays on Iris Xe produced green 3 instead of 2
+on some pixels. The comparison still requires exact bytes.
+
+48 nearest grids compare 49,152 samples across clamp, repeat and mirror.
+Ten linear grids check 10,240 samples on mirrored tiles and tinted ramps.
+`canvas::filter_precision(session.vendor_id)` selects the empirical profile.
+RTX rounds UVs down to 21 fractional bits, or 22 if either dimension exceeds
+8192. Iris Xe (the default) truncates toward zero to 22. Both use eight fractional
+bits per linear weight. RTX also rounds their product to eight bits
+and the filtered RGBA8 sample to 16 bits per channel before tinting.
+HDR filtering uses a shared exponent and compensated sums. Other devices,
+UV boundaries and rounding ties can differ.
+
+| Adapter | Frame stream SHA-256 |
+| --- | --- |
+| Intel Iris Xe | `de49bbcac4aa5ec5d2c39889f11ce5431b06206b8b425891e713ad3510cb189f` |
+| NVIDIA RTX 4090 Laptop | `99734af138a56e80dce713cc56bdc3160e11ca299167b8107d22eae9f1677752` |

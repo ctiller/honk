@@ -147,10 +147,46 @@ def add_resource_cases(camera, playback, tick):
                 ("rotation", 1, -1, 0)], f"named/{shape}", queries)
 
 
+def add_material_cases(camera):
+    strip = [("position", 1, 12, 13), ("position", 1, 21, 17),
+             ("scale", 1, -1, 1), ("rotation", 1, -1, 0)]
+    cases = {
+        "blend": strip, "light": strip, "shared": strip,
+        "inherit": [("reparent", 2, 4, 1), ("reparent", 3, 0, 1),
+                    ("reparent", 3, 1, 1), ("y-sort", 0, 0, 0)],
+        "layer": [("layer", 2, -1, 0), ("layer", 2, 2, 0),
+                  ("visible", 6, 0, 0), ("layer-offset", 2, 4, -3)],
+        "order": [("z", 3, 4, 0), ("z", 2, 2, 0),
+                  ("visible", 1, 0, 0), ("z", 4, -6, 0)],
+    }
+    for shape, edits in cases.items():
+        for flags in range(4):
+            camera(f"material {shape} {flags}", flags, edits, f"material/{shape}")
+
+
 def check_meshes(corpus, ref, stride):
     # A missing dependency can yield a valid but blank scene in Godot.
     # Every external graph must also match the embedded version frame by frame.
     indices = {name: i for i, name in enumerate(corpus)}
+    for flags in range(4):
+        for shape, pattern in (("blend", "01234"), ("light", "01234"), ("shared", "01234"),
+                               ("inherit", "01200"), ("layer", "01034"), ("order", "01234")):
+            start = indices[f"camera material {shape} {flags}"]
+            images = [ref[j * stride + 32:(j + 1) * stride] for j in range(start, start + 5)]
+            if "".join(str(images.index(p)) for p in images) != pattern:
+                raise AssertionError(f"unexpected material edit sequence {shape} {flags}")
+            if shape in ("blend", "light"):
+                row = images[0][16 * 32 * 4:]
+                bars = [row[x * 4:x * 4 + 4] for x in range(3, 32, 5)]
+                if len(set(bars)) != 6:
+                    raise AssertionError(f"missing material modes {shape} {flags}")
+                if shape == "blend":
+                    mix, add, sub, mul, premul, replace = bars
+                    if not (add[3] > mix[3] == premul[3] > row[3] > sub[3] > mul[3]
+                            and premul[0] > mix[0] and replace == bytes([95, 63, 31, 127])):
+                        raise AssertionError("unexpected canvas blend factors")
+                elif bars[2] != row[:4] or bars[3][3] or bars[4][3] != row[3] or bars[5] != bytes([95, 63, 31, 0]):
+                    raise AssertionError("lost light-only RGB or alpha")
     for i, frame in enumerate(corpus):
         if frame.startswith("camera named ") and len(frame.split()) == 4:
             if not any(ref[i * stride + 35:(i + 1) * stride:4]):

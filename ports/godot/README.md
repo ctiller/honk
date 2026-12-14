@@ -1,6 +1,6 @@
 # Godot canvas in Honk
 
-[Graphics status](../../docs/status/graphics.md) lists the supported Godot
+[Canvas status](../../docs/status/godot.md) lists the supported Godot
 subset, reference version, comparison results and limits.
 
 ## Scene and drawing code
@@ -14,6 +14,7 @@ subset, reference version, comparison results and limits.
 * [Gradient sampling and color math](gradient.honk), [stop ordering](gradient_sort.honk)
   and [gradient loader](gradient_text.honk)
 * [CanvasLayer transforms and viewport following](canvas_layer.honk)
+* [CanvasItemMaterial examples](fixtures/material) and [Vulkan blend pipelines](../../stdlib/std/graphics/vulkan/pipeline.honk)
 * [Camera2D view, limits and snapping](camera.honk)
 * [Transform math capability and host handler](transform_math.honk)
 * [AnimatedSprite2D playback](animation.honk) and [SpriteFrames loader](sprite_frames_text.honk)
