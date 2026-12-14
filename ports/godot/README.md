@@ -14,6 +14,8 @@ subset, reference version, comparison results and limits.
 * [Gradient sampling and color math](gradient.honk), [stop ordering](gradient_sort.honk)
   and [gradient loader](gradient_text.honk)
 * [CanvasLayer transforms and viewport following](canvas_layer.honk)
+* [Control and ColorRect](control.honk), [layout traversal](control_layout.honk), [property loader](control_text.honk),
+  [layout traces](control_trace.honk) and [UI comparisons](control_cases.py)
 * [CanvasItemMaterial examples](fixtures/material) and [Vulkan blend pipelines](../../stdlib/std/graphics/vulkan/pipeline.honk)
 * [Camera2D view, limits and snapping](camera.honk)
 * [Transform math capability and host handler](transform_math.honk)
@@ -41,6 +43,7 @@ py ports/godot/fingerprint.py --honkc build/honkc-godot.exe --godot build/parity
 
 The [fingerprinter](fingerprint.py) runs [Godot](oracle.gd) and
 [Honk](fingerprint.honk) on the same command stream and [scene files](fixtures).
+See [trace records](trace_records.py) for the variable-length data.
 Pass `--opt 1` or `--device 0` to narrow the default matrix.
 
 See the [Godot license](LICENSE.godot.txt) and [Oklab conversion license](LICENSE.ok_color.txt).

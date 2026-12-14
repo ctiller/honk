@@ -157,6 +157,15 @@ func edit(file: FileAccess, items: Array) -> Node:
         39: (node as Parallax2D).scroll_scale = Vector2(a, b) * 0.25
         40: (node as Parallax2D).limit_begin = Vector2(a, b)
         41: (node as Parallax2D).limit_end = Vector2(a, b)
+        42: (node as Control).size = Vector2(a, b)
+        43: (node as Control).pivot_offset = Vector2(a, b) * 0.5
+        44: (node as Control).pivot_offset_ratio = Vector2(a, b) * 0.125
+        45: (node as Control).set_offset(a, b * 0.25)
+        46: (node as Control).set_anchor(a, b * 0.125)
+        47: (node as Control).layout_direction = a
+        48:
+            (node as Control).grow_horizontal = a
+            (node as Control).grow_vertical = b
         _: quit(1)
     return node
 
@@ -241,6 +250,20 @@ func trace_camera(out: FileAccess, viewport: SubViewport, items: Array, item: No
         out.store_float(screen.x)
         out.store_float(screen.y)
 
+func trace_controls(out: FileAccess, items: Array):
+    var controls := items.filter(func(item): return item is Control)
+    out.store_32(controls.size())
+    for node in controls:
+        var c := node as Control
+        out.store_32(items.find(c))
+        out.store_32(int(c.is_layout_rtl()))
+        for pair in [c.position, c.size, c.get_combined_pivot_offset()]:
+            out.store_float(pair.x)
+            out.store_float(pair.y)
+        for side in 4:
+            out.store_float(c.get_anchor(side))
+            out.store_float(c.get_offset(side))
+
 func trace_parallax(out: FileAccess, items: Array):
     var nodes := items.filter(func(n): return n is Parallax2D)
     out.store_32(nodes.size())
@@ -271,6 +294,7 @@ func run():
         var options := file.get_32()
         viewport.snap_2d_transforms_to_pixel = (options & 1) != 0
         viewport.snap_2d_vertices_to_pixel = (options & 2) != 0
+        viewport.gui_snap_controls_to_pixels = (options & 256) == 0
         viewport.size = Vector2i(32, 32)
         viewport.transparent_bg = true
         viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
@@ -317,6 +341,8 @@ func run():
                 if frame == 0:
                     for value in names:
                         cameras.store_pascal_string(value)
+            if options & 128:
+                trace_controls(cameras, items)
             if options & 32:
                 trace_parallax(cameras, items)
                 # Suspend the automatic tick while waiting for frame_post_draw.
@@ -326,7 +352,11 @@ func run():
                 trace(playback, item)
             for point in [Vector2.ZERO, Vector2.RIGHT, Vector2.DOWN, Vector2(5, -3)]:
                 # A CanvasLayer has a local transform but no CanvasItem world.
-                var world: Vector2 = item.transform * point if item is CanvasLayer else item.to_global(point)
+                var world: Vector2
+                if item is Control:
+                    world = item.get_global_transform() * point
+                else:
+                    world = item.transform * point if item is CanvasLayer else item.to_global(point)
                 output.store_float(world.x)
                 output.store_float(world.y)
             var view := viewport.canvas_transform

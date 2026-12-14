@@ -11,10 +11,14 @@ import subprocess
 import tempfile
 import zlib
 if __package__:
-    from .mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, check_meshes, name_record
+    from .mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, check_meshes
+    from .trace_records import camera_records, playback_records
+    from .control_cases import add_control_cases, check_controls
     from .nearest_cases import add_nearest_cases, check_nearest
 else:
-    from mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, check_meshes, name_record
+    from mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, check_meshes
+    from trace_records import camera_records, playback_records
+    from control_cases import add_control_cases, check_controls
     from nearest_cases import add_nearest_cases, check_nearest
 
 HERE = Path(__file__).resolve().parent
@@ -72,7 +76,8 @@ def cases():
                   "enabled", "current", "zoom", "offset", "ignore", "anchor", "limit", "wait",
                   "drag-x", "drag-y", "layer", "follow", "ratio", "layer-offset",
                   "scroll", "screen", "repeat-size", "repeat-times", "auto", "follow-view",
-                  "ignore-camera", "scroll-scale", "begin", "end")
+                  "ignore-camera", "scroll-scale", "begin", "end", "size", "pivot", "pivot-ratio",
+                  "edge", "anchor-edge", "direction", "grow")
 
     def node(commands, owner=0, local=IDENTITY, mod=WHITE, own=WHITE,
              visible=True, z=0, relative=True, behind=False, y_sort=False, layer=1, filtering=1, repeat=0):
@@ -572,6 +577,7 @@ def cases():
     add_ramp_cases(camera, playback, tick)
     add_resource_cases(camera, playback, tick)
     add_material_cases(camera)
+    add_control_cases(camera)
     return result, frames
 
 
@@ -593,42 +599,6 @@ def compare(names, ref, got):
         for pos, (x, y) in enumerate(zip(a[32:], b[32:])):
             if x != y:
                 raise AssertionError(f"{name}: pixel ({pos // 4 % 32},{pos // 128}) {'RGBA'[pos % 4]} Godot={x} Honk={y}")
-
-
-def playback_records(corpus, data):
-    offset = 0
-    records = {}
-    for frame in corpus:
-        if frame.startswith("playback "):
-            size, = struct.unpack_from("<I", data, offset)
-            end = offset + 4 + size
-            count, = struct.unpack_from("<I", data, end + 13)
-            records[frame] = data[offset:end + 17 + count]
-            offset = end + 17 + count
-    if not records or offset != len(data):
-        raise AssertionError("incomplete playback trace")
-    return records
-
-
-def camera_records(corpus, data):
-    records = {}
-    offset = 0
-    for frame in corpus:
-        if frame.startswith("camera "):
-            size = struct.calcsize("<i19f" if frame.startswith("camera motion") else "<i16f")
-            if frame.startswith(("camera parallax ", "camera motion parallax ")):
-                if offset + size + 4 > len(data):
-                    raise AssertionError(f"missing parallax count: {frame}")
-                count, = struct.unpack_from("<I", data, offset + size)
-                if not count:
-                    raise AssertionError(f"empty parallax trace: {frame}")
-                size += 4 + count * struct.calcsize("<IIi10f")
-            size += name_record(frame, data, offset + size)
-            records[frame] = data[offset:offset + size]
-            offset += size
-    if not records or len(data) != offset:
-        raise AssertionError("incomplete camera trace")
-    return records
 
 
 def reference(godot, work, corpus, index):
@@ -662,6 +632,7 @@ def reference(godot, work, corpus, index):
         raise AssertionError("expected two different images and an empty animation frame")
     print(f"Godot {VERSION} device {index} {names[0]} {hashlib.sha256(ref).hexdigest()}", flush=True)
     views = camera_records(corpus, cameras.read_bytes())
+    check_controls(corpus, views, ref, RECORD)
     if {struct.unpack_from("<i", data)[0] for data in views.values()} != {-1, 0, 1, 2, 3, 6, 7}:
         raise AssertionError("missing camera handoff")
     edge = corpus.index("camera root 2") * RECORD + 32 + (20 * 32 + 24) * 4
