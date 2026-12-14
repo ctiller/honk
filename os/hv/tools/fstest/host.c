@@ -57,6 +57,7 @@ int main(void) {
     expect("export usable after nesting", caught(9), 4);
     expect("export's data kept across a nested export", held_outer(1), 123);
     expect("trap's data kept across a nested trap", (int64_t)held_touter(1), 123);
+    expect("capacity caught, then pushes again", cap_again(1000000, 3), -6);
     signal(SIGSEGV, on_segv);
     on_fatal(5);
     printf("unhandled failure returned  FAILED\n");

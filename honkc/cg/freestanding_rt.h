@@ -87,8 +87,23 @@ static void *malloc(size_t n) {
     while (cls < 48 && ((size_t)1 << cls) - sizeof(gs_fs_blk) < n) cls++;
     if (cls >= 48) return NULL;
     gs_fs_blk *b = gs_fs_free[cls];
+    size_t big = cls + 1;
+    while (!b && big < 48 && !gs_fs_free[big]) big++;
     if (b) {
         gs_fs_free[cls] = b->next;
+    } else if (big < 48) {
+        /* No block of this class free: split the smallest larger free
+           one, its upper halves going to the classes between. A large
+           block freed (a native stack's) so serves small ones again. */
+        b = gs_fs_free[big];
+        gs_fs_free[big] = b->next;
+        while (big > cls) {
+            big--;
+            gs_fs_blk *h = (gs_fs_blk *)(void *)((uint8_t *)b + ((size_t)1 << big));
+            h->cls = big;
+            h->next = gs_fs_free[big];
+            gs_fs_free[big] = h;
+        }
     } else {
         size_t sz = (size_t)1 << cls;
         if (gs_fs_hi - gs_fs_lo < sz) return NULL;
@@ -323,10 +338,16 @@ GS_API GS_NORETURN void gs_fs_capfail(int64_t need, int64_t have, const char *fi
    region's last GS_FS_DS_SLACK bytes lie beyond its end, and the generated
    code checks first any write at the top that may not fit in them
    (GS_FS_NEED, with the bytes it will write). */
+/* After a rise of n bytes (at most a prefix's few) through the writable
+   top t: past the end, the top comes back down before the failure, so a
+   handler that catches it leaves the top within the region. */
 #define GS_FS_GREW(s, t, n)                                                     \
     do {                                                                        \
-        if (__builtin_expect((uintptr_t)(t) > (uintptr_t)(s)->end, 0))          \
-            gs_fs_capfail((int64_t)(n), (int64_t)((s)->end - ((t) - (n))), NULL, 0); \
+        if (__builtin_expect((uintptr_t)(t) > (uintptr_t)(s)->end, 0)) {        \
+            int64_t gs_fs_n_ = (int64_t)(n);                                    \
+            (t) -= gs_fs_n_;                                                    \
+            gs_fs_capfail(gs_fs_n_, (int64_t)((s)->end - (t)), NULL, 0);        \
+        }                                                                       \
     } while (0)
 #define GS_FS_NEED(s, t, n)                                                     \
     do {                                                                        \
@@ -428,9 +449,7 @@ __asm__(".text\n.globl gs_fs_call_on\ngs_fs_call_on:\n"
 GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
     size_t need = budget > 0 ? (size_t)budget : 0;
     if (need > GS_FS_POOL) gs_panic("a native stack budget is larger than GS_FS_POOL");
-    /* The slop comes out of a budget that has room for it: the heap's
-       blocks are powers of two, and 8 MiB plus the slop would take 16. */
-    size_t total = need >= 4 * GS_FS_SLOP ? (need + 15) & ~(size_t)15 : (need + GS_FS_SLOP + 15) & ~(size_t)15;
+    size_t total = (need + GS_FS_SLOP + 15) & ~(size_t)15;
     uint8_t *base = (uint8_t *)malloc(total);
     if (!base) gs_panic("GS_FS_POOL has no room for a native stack of the program's budget");
     gs_onst s;
@@ -574,6 +593,7 @@ GS_API void gs_rt_start(int argc, char **argv, uint64_t reserve, uint64_t gap, u
         gs_panic("GS_FS_POOL holds fewer data stacks of GS_STACK_RESERVE bytes than the program needs");
     gs_fs_hi0 = gs_fs_hi;
     gs_fs_entry_limit = gs_fs_limit_below(GS_SP(), GS_FS_HOST_STACK, 0);
+    gs_fs_depth = 1; /* honk_init is an entry until it returns */
     GS_SET_STACK_LIMIT(gs_fs_entry_limit);
 }
 GS_API uint8_t *gs_reserve_region(gs_stack *stack) {

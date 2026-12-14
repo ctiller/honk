@@ -5,11 +5,11 @@ option 2. honkc implements it only under `--freestanding`
 (`docs/findings/freestanding-mode.md`); hosted builds keep guard pages.
 
 * Each region's `end` lies `GS_FS_DS_SLACK` (64 KiB) before its true end.
-  Every rise of a stack's top is checked after it: through `bump`, or
-  `grew` where a prefix's few bytes are added directly
-  (`honkc/cg/cg_stacks.honk`). A write at the top before its rise is
-  checked first (`need`, `need_count`) unless its size is a small bound.
-  So a run fails before writing past a region.
+  `bump` checks a rise of a stack's top before it; `grew` checks a
+  prefix's few bytes after, and lowers the top on failure
+  (`honkc/cg/cg_stacks.honk`). So a top never passes the end, even after
+  a caught failure. A write at the top before its rise is checked first
+  (`need`, `need_count`) unless it is at most 4 KiB.
 * A failure is `Check::capacity(need, have)`: the bytes wanted and the
   bytes left. §10.4's 2^48 limit already uses that member
   (`docs/design/language/10-compilation-model.md`), so handlers and
