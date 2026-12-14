@@ -73,10 +73,29 @@ def add_curve_cases(camera):
                 ("rotation", 1, -1, 0)], f"curve_{shape}")
 
 
+def add_ramp_cases(camera):
+    shapes = [f"{fill}{repeat}" for fill in ("linear", "radial", "square", "conic") for repeat in range(3)]
+    shapes.extend(["defaults", "row", "unit", "column", "collapsed", "empty", "single",
+                   "placeholder", "null", "step", "lab", "light", "rgba", "hdr",
+                   "hdr_row", "hdr_nearest", "atlas", "shared", "polygon", "stroke"])
+    for shape in shapes:
+        for flags in range(4):
+            camera(f"ramp {shape} {flags}", flags, [
+                ("position", 1, 12, 13), ("position", 1, 21, 17), ("scale", 1, -1, 1),
+                ("rotation", 1, -1, 0)], f"ramp_{shape}")
+
+
 def check_meshes(corpus, ref, stride):
+    ramps = {}
     curves = {}
     gradients = {}
     for i, frame in enumerate(corpus):
+        if frame.startswith("camera ramp ") and len(frame.split()) == 4:
+            pixels = ref[i * stride + 32:(i + 1) * stride]
+            if not any(pixels[3::4]):
+                raise AssertionError(f"empty gradient texture {frame}")
+            if frame.endswith(" 0"):
+                ramps[frame.split()[2]] = pixels
         if frame.startswith("camera curve ") and len(frame.split()) == 4:
             pixels = ref[i * stride + 32:(i + 1) * stride]
             if any(pixels[3::4]) == frame.startswith("camera curve empty "):
@@ -104,6 +123,20 @@ def check_meshes(corpus, ref, stride):
             pixels = ref[i * stride + 32:(i + 1) * stride]
             if min(pixels[3::4]) != 255 or len(set(pixels[::4])) < 100:
                 raise AssertionError(f"missing linear samples {frame}")
+    if ramps:
+        for snap in range(4):
+            i = corpus.index(f"playback First (ramp_frames) {snap}")
+            a, b, c, d, e = (ref[j * stride + 32:(j + 1) * stride] for j in range(i, i + 5))
+            # At 8 fps the first tick reaches progress 1 on frame zero.
+            # The next tick emits frame_changed and switches to the HDR image.
+            if a != b or a != c or a == d or a != e:
+                raise AssertionError("gradient animation did not alternate byte and HDR frames")
+        shapes = {ramps[f"{fill}{mode}"] for fill in ("linear", "radial", "square") for mode in range(3)}
+        # Conic offsets already cover one turn, so repeat does not change this image.
+        if len(shapes) != 9 or ramps["conic0"] in shapes or len({ramps[f"conic{m}"] for m in range(3)}) != 1:
+            raise AssertionError("missing gradient fill or repeat modes")
+        if ramps["hdr"] == ramps["rgba"] or len(set(ramps["hdr"][::4])) < 100:
+            raise AssertionError("missing HDR interpolation")
     if curves:
         if len({curves[k] for k in ("bake1", "bake2", "bake5", "cubic", "domain")}) != 5:
             raise AssertionError("missing curve resolution or domain effects")

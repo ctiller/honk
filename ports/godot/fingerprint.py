@@ -11,10 +11,10 @@ import subprocess
 import tempfile
 import zlib
 if __package__:
-    from .mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_polygon_cases, check_meshes
+    from .mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_polygon_cases, add_ramp_cases, check_meshes
     from .nearest_cases import add_nearest_cases, check_nearest
 else:
-    from mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_polygon_cases, check_meshes
+    from mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_polygon_cases, add_ramp_cases, check_meshes
     from nearest_cases import add_nearest_cases, check_nearest
 
 HERE = Path(__file__).resolve().parent
@@ -309,12 +309,8 @@ def cases():
         ("play", -8, 1, "once"), ("seek", -3, 4), tick, ("stop", 0, 0),
         ("speed", 0, 0), ("play", -8, 1, ""), ("frame", 0, 0), tick, ("speed", 8, 0), tick,
     ]
-    for path, target, snap, commands in [
-            ("playback", "Player", 1, edits),
-            ("playback", "Still", 0, [("play", -8, 1, ""), tick, tick, ("tick", 6, 0)]),
-            ("pulse", ".", 0, [tick] * 5), ("pulse", "Echo", 0, [tick] * 5),
-            ("atlas", "Tiles", 0, [tick] * 6)]:
-        name = f"playback {target} ({path})"
+    def playback(path, target, snap, commands, suffix=""):
+        name = f"playback {target} ({path}){suffix}"
         frames.append(name)
         sequence = bytearray(struct.pack("<I", len(commands)))
         for index, (op, a, b, *args) in enumerate(commands, 1):
@@ -324,6 +320,12 @@ def cases():
                 sequence.extend(string(args[0]))
         result[name] = (struct.pack("<II", 1, 4 | snap) + string(f"res://{path}.tscn")
                         + string(target) + sequence)
+
+    playback("playback", "Player", 1, edits)
+    playback("playback", "Still", 0, [("play", -8, 1, ""), tick, tick, ("tick", 6, 0)])
+    playback("pulse", ".", 0, [tick] * 5)
+    playback("pulse", "Echo", 0, [tick] * 5)
+    playback("atlas", "Tiles", 0, [tick] * 6)
     scene("linear", [texture((0, 0, 16, 8))], filtering=2)
     scene("linear-default", [texture((0, 0, 16, 8))], filtering=0)
     # Separate the diagonal weights into red and blue. Green combines
@@ -568,6 +570,9 @@ def cases():
     add_line_cases(camera, scene)
     add_gradient_cases(camera)
     add_curve_cases(camera)
+    add_ramp_cases(camera)
+    for snap in range(4):
+        playback("ramp_frames", "First", snap, [("play", 8, 0, "default"), tick, tick, tick], f" {snap}")
     return result, frames
 
 

@@ -82,16 +82,18 @@ pixel snapping, solid geometry and Sprite2D frames and regions.
 CanvasLayer controls stacking, visibility, transforms and viewport following.
 Each canvas supports one visible CanvasModulate after texture sampling.
 
-Static Polygon2D meshes support concave contours, indexed faces, internal
-vertices, inversion, vertex colors, transformed UVs and PNG or AtlasTexture
-sampling. Skeletal deformation and runtime mesh edits are unsupported.
+Static Polygon2D supports concavity, indexed faces, internal vertices,
+inversion, vertex colors and transformed UVs. Skeletal deformation
+and runtime mesh edits are unsupported.
 
 Static Line2D supports open and closed strips, sharp, bevel and round
 joins, box and round caps, tiled or stretched textures and local width
 curves baked at 1–1000 samples. Curves accept `_data` and `point_N/`
 fields. Explicit `point_count` assignments stop at 65,536.
-Local Gradients support linear, constant and cubic interpolation in
-sRGB, linear sRGB and Oklab.
+Local Gradients interpolate in sRGB, linear sRGB and Oklab with linear,
+constant or cubic modes. GradientTexture1D and GradientTexture2D support
+RGBA8 and HDR up to 8,388,608 texels. 2D fills include linear, radial,
+square and conic with clamp, repeat or mirror.
 
 Camera2D supports both anchors, signed zoom, offset, rotation, limits and
 snapping. Use `make_current` to switch and `set_camera` to edit. Disabling
@@ -108,24 +110,23 @@ Parallax2D supports tracking, limits, autoscroll and nested repeats.
 Use `begin_scroll` and `finish_scroll` for fixed ticks under a scrolling
 ancestor. Extra geometry is limited to 128 MiB per frame.
 
-Camera, layer, parallax, polygon, line, gradient, curve and sampling code
-is idiomatic Honk that matches Honk's specs. `TransformMath` handles trigonometry
-and square roots, `ColorMath` powers and cube roots. Both use `Foreign`
-in host handlers. Standard `math` lacks the Math capability from §12.2.
+Camera, layer, parallax, polygon, line, gradient, texture, curve and
+sampling code is idiomatic Honk that matches Honk's specs. Loading uses
+`TransformMath` for trigonometry and square roots and `ColorMath` for powers
+and cube roots. Both host handlers use `Foreign`. Standard `math` lacks
+the Math capability from §12.2.
 
-AnimatedSprite2D supports a local SpriteFrames subresource with named
-animations, PNG textures, atlas views or null frames, relative durations and
-one-shot, linear or ping-pong playback. Set `sprite_frames` before the
-animation, autoplay and frame properties. Instantiation applies autoplay.
-Advance players by nonnegative deltas for ordered frame, animation, loop
-and finish signals. Library edits and reentrant callbacks are unsupported.
+AnimatedSprite2D supports local SpriteFrames with named clips, relative
+durations, null frames and one-shot, linear or ping-pong playback.
+Set `sprite_frames` before animation, autoplay and frame properties.
+Instantiation applies autoplay. Nonnegative deltas advance ordered frame,
+animation, loop and finish signals. No library edits or reentrant callbacks.
 
-Sprite2D and AnimatedSprite2D can share nested local AtlasTexture views
-of a PNG. Regions and margins support nonnegative extents. Source
-rectangles are clipped at each level, including after a flip. UV clipping
-supports Sprite2D regions and AtlasTexture's `filter_clip`. Items inherit
-nearest or linear filtering independently of clamp, repeat and mirror
-addressing. The viewport defaults to linear filtering and clamp.
+Both sprite types share PNGs, gradient textures and nested AtlasTexture
+views. Nonnegative regions and margins clip at each level after flips.
+UV clipping covers Sprite2D regions and AtlasTexture's `filter_clip`.
+Items inherit nearest or linear filtering independently of clamp, repeat
+or mirror addressing. Defaults are linear and clamp.
 
 Each frame uses one indexed batch. Honk vertex and fragment programs read
 the same 76-byte block through `gpu::Uniform`. Layer transforms, modulation
@@ -140,20 +141,20 @@ Gamma values other than 45455, escaped names, scripts, other subresources, binar
 resources, custom import settings, the general node lifecycle, mipmaps, text and 3D are
 outside this subset.
 
-The [fingerprinter](../../ports/godot/fingerprint.py) pairs Vulkan devices by
-name. Its Godot oracle uses the mobile renderer and native scene loader.
-It compares four world points (local for CanvasLayer) and every byte of a
-32×32 RGBA8 frame. Playback checks include clip, frame, progress, speed,
-playing flag and signals at 125 ms ticks and between edits. The 4,078
+The [fingerprinter](../../ports/godot/fingerprint.py) pairs GPUs by name
+with Godot's mobile renderer and native loader. It compares four world
+points (local for CanvasLayer) and exact 32×32 RGBA8 frames. The 115 playback
+records cover clip, frame, progress, speed, playing flag and signals at
+125 ms ticks and between edits. The 4,718
 camera observations cover selection, canvas transform, center and four
-screen points after scroll updates, including 325 layer, 360 polygon
-and 1,360 line frames (420 for gradients and 520 for width curves).
+screen points after scroll updates, including 325 layer, 360 polygon,
+640 gradient texture and 1,360 line frames (420 gradients, 520 curves).
 At 125 ms intervals, 679 motion samples include target and rotation.
 894 frames add 1,964 parallax records covering positions, offsets, repeats
 and processing state. Camera edits use initial depth-first order. See the
 [run instructions](../../ports/godot/README.md#checks).
 
-All 4484 frames from 633 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 5144 frames from 765 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping uses compensated binary32 dot products
 to approximate the mobile renderer's fused operations. Other rounding
 orders and extreme scales can change coverage near half-pixel boundaries.
@@ -169,5 +170,5 @@ Other devices and interpolated UVs near boundaries can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `e43e1ab359ea64448d71b771fae462030d0dda256e96a528be598aec214b3469` |
-| NVIDIA RTX 4090 Laptop | `aab41b53496eeecedc73bc5d4ffbcb28a13f5c92e8819d0e7b337ef2557bb8ca` |
+| Intel Iris Xe | `642c815b15a09f5900b011e0725b7aaffc4ada55ed31ec4ce0097bf2c4d3edd6` |
+| NVIDIA RTX 4090 Laptop | `a2c215eb732716cbd8933e0354d7809a318de0d050849024233e5e6fe21358ab` |

@@ -9,6 +9,7 @@ subset, reference version, comparison results and limits.
 * [Parallax2D scrolling and repeat grids](parallax.honk) and [camera notifications](scroll.honk)
 * [Polygon2D meshes](polygon.honk), [triangulation](triangulate.honk) and [polygon loader](polygon_text.honk)
 * [Line2D strokes, caps and joins](line.honk) and [mesh comparisons](mesh_cases.py)
+* [Gradient textures](gradient_texture.honk) and [texture generation during loading](gradient_texture_text.honk)
 * [Curve sampling and baking](curve.honk) and [width curve loader](curve_text.honk)
 * [Gradient sampling and color math](gradient.honk), [stop ordering](gradient_sort.honk)
   and [gradient loader](gradient_text.honk)
