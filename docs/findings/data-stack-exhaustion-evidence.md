@@ -22,3 +22,6 @@ Options:
    than 2^48 bytes already is, §10.4), so `abortfree` and `proven` cover it.
 3. Only on targets using §10.4's checked bounds, which then name the
    `Check` they fail.
+
+Craig, 2026-12-14: option 2; exhaustion is a `Check` that `abortfree` and
+`proven` cover and evidence may remove.

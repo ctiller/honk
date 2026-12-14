@@ -21,3 +21,6 @@ its Q1 route, the only one the language has today, for Craig's audit.
 
 Does the export route stay the answer for a kernel, with this
 single-writer condition written down, or does Q2 need a language form?
+
+Craig, 2026-12-14: a capability whose handler maps a physical range and
+returns a slice tied to its address (`address-to-reference.md` Q2).

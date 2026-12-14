@@ -25,3 +25,6 @@ Craig's audit; nothing in the language or compilers changed.
 
 Should the spec name this target and its runtime contract, or should
 honkc gain a freestanding mode that emits the runtime itself?
+
+Craig, 2026-12-14: honkc gains a freestanding mode on `X86` that emits
+the runtime itself, so the `gs_*` list stays internal; `os/hv/krt/` goes.

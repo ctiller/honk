@@ -22,3 +22,6 @@ avoided new entry points, for Craig's audit.
 
 Is "the hardware returns into a blocked extern call" an acceptable
 general shape for exits, with interrupts as their own entry kind later?
+
+Craig, 2026-12-14: no; exits need an entry kind too, designed with the
+one for interrupts and exceptions.
