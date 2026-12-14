@@ -80,11 +80,12 @@ order or restores identity. `current_view` returns the unsnapped view and center
 Both `current_view` and `render_scene` take a mutable scene to cache the
 active static camera's world transform and its ancestors.
 
-For one initially current camera, `advance_camera` supports drag margins,
-offsets and smoothing of position, rotation and limits. Supply the viewport
-size and fixed delta before each draw. Edit one setting per tick, passing
-`zoom_write` for repeated zoom assignments. Automatic scheduling, switching
-during smoothing, physics interpolation and custom viewports are unsupported.
+`advance_camera` supports one initially current camera with drag margins,
+offsets and smoothing of position, rotation and limits. Reentry resets
+tracking without reapplying consumed drag offsets. Supply viewport size
+and fixed delta per draw. Edit one setting per tick, using `zoom_write`
+for repeated zooms. No automatic scheduling, switching during smoothing,
+physics interpolation or custom viewports.
 
 Parallax2D supports tracking, limits, autoscroll and nested repeats.
 Use `begin_scroll` and `finish_scroll` for fixed ticks under a scrolling
@@ -129,19 +130,19 @@ The [fingerprinter](../../ports/godot/fingerprint.py) pairs GPUs by name
 with Godot's mobile renderer and native loader. It compares four world
 points (local for CanvasLayer) and exact 32×32 RGBA8 frames. 135 playback
 records cover clip, frame, progress, speed, playing flag and signals at
-125 ms ticks and between edits. 9,452 camera records track selection,
+125 ms ticks and between edits. 9,478 camera records track selection,
 canvas transform, center and four screen points after scrolling,
 including 120 material, 325 layer, 360 polygon, 840 gradient texture and 1,380
-line frames (420 gradients, 540 curves). 4,274 UI frames include 243
-clipping and 2,562 TextureRect frames and 12,041 control records of positions, sizes, directions,
+line frames (420 gradients, 540 curves). 4,293 UI frames include 243
+clipping and 2,581 TextureRect frames and 12,079 control records of positions, sizes, directions,
 combined pivots, anchors and offsets. 120 frames cover 108 resource name queries.
-829 motion samples at 125 ms include target and rotation.
-1,398 frames add 2,660 parallax records of positions, offsets, repeats
-and processing state. 504 frames combine controls and parallax, including
-258 with a camera on a Control. Camera edits use initial depth-first order. See
+836 motion samples at 125 ms include target and rotation.
+1,417 frames add 2,679 parallax records of positions, offsets, repeats
+and processing state. 523 frames combine controls and parallax, including
+277 with a camera on a Control. Camera edits use initial depth-first order. See
 [run instructions](../../ports/godot/README.md#checks).
 
-All 9898 frames from 1266 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 9924 frames from 1270 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping approximates fused mobile operations
 with compensated binary32 dot products. Rounding order and extreme
 scales can change coverage near half pixels. Outside this corpus, two
@@ -160,5 +161,5 @@ UV boundaries and rounding ties can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `df355c65cd9a363551ab901147ce04b7ddc3ba69ab43270852af977bfc422fe7` |
-| NVIDIA RTX 4090 Laptop | `18b183ba0f11a61792f514f243cb9f141e2a65a7ef7bab93b0f96459d85ce5d9` |
+| Intel Iris Xe | `c645421da4d27fd6a4e4ac34121dd70d249a3003c6a4b91f29b5186d15843cbf` |
+| NVIDIA RTX 4090 Laptop | `b980d63fb8e84b823c0d6592478cd3bd9e3eac269f707ebc1323d5e5ae242616` |
