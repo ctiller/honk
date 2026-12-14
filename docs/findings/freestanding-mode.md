@@ -16,8 +16,9 @@ and `docs/design/07.1-commands.md` lack it.
 * Native stack: each export call takes a limit `GS_FS_HOST_STACK` below
   it. No guard page: entries and calls into a recursive cycle check room
   for the callee's frame (all locals its C declares) plus its deepest
-  call chain outside a cycle; a cycle's function checks again once in.
-  When `Check::stack` comes depends on the C compiler (sooner at -O0).
+  call chain outside a cycle; a cycle's function checks again once in;
+  a handler or defer, run where a failure was, may move to an unwind
+  stack. When `Check::stack` comes depends on the C compiler.
 * A failure an entry does not handle never unwinds into foreign frames. It
   keeps its message in `gs_fs_failure` and stops the processor
   (`cli; hlt`). An entry puts every data stack's top back as it returns,
@@ -25,9 +26,9 @@ and `docs/design/07.1-commands.md` lack it.
   no watermark on an unwind, which §9.3 asks for
   (`docs/design/language/09.3-runtime-checks.md`).
 * Not linked: `Os`, `Thread`, `print`, float text, exact arithmetic,
-  queues, slice pools, and atomics the C compiler leaves to libatomic.
-* Code must be built without the red zone or SSE (as `os/hv/build.sh`
-  does); honkc does not enforce it.
+  queues, slice pools, atomics the C compiler leaves to libatomic.
+* Code must be built without red zone or SSE (as `os/hv/build.sh`
+  does); honkc does not check.
 
-Is this the target's shape, and which of its numbers (pool, stacks) should
-be options of the language rather than C macros?
+Is this the target's shape, and which of its numbers (pool, stacks)
+should be language options rather than C macros?

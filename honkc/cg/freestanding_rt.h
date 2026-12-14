@@ -18,8 +18,10 @@
 #ifndef GS_FS_HOST_STACK
 #define GS_FS_HOST_STACK (64u << 10)
 #endif
+/* (A trap's, as an export's: each frame's bound counts 4 KiB beyond its
+   locals, which a smaller stack would spend on a call or two.) */
 #ifndef GS_FS_TRAP_STACK
-#define GS_FS_TRAP_STACK (16u << 10)
+#define GS_FS_TRAP_STACK (64u << 10)
 #endif
 /* Room below a native stack's limit for the frame that checks it. */
 #define GS_FS_SLOP (8u << 10)
@@ -431,8 +433,9 @@ static void (*gs_fs_emerg_fn)(void) = gs_fs_emerg_fail;
    first: each one's memory, and the limits outside and inside it. */
 typedef struct gs_onst {
     struct gs_onst *prev;
-    uint8_t *base;
+    uint8_t *base; /* (NULL: a static stack, the emergency or unwind one) */
     uintptr_t outer, inner;
+    int emerg;
 } gs_onst;
 static gs_onst *gs_onst_head;
 /* The limit of the entry (honk_init, an export or a trap) running now. */
@@ -442,7 +445,7 @@ static uintptr_t gs_fs_entry_limit;
    stack: the stacks it leaves are given back. */
 static GS_NORETURN void gs_onst_longjmp(gs_onst *to, jmp_buf *jb) {
     while (gs_onst_head && gs_onst_head != to) {
-        if (!gs_onst_head->base) gs_fs_fail_top = gs_fs_emerg + sizeof gs_fs_emerg;
+        if (gs_onst_head->emerg) gs_fs_fail_top = gs_fs_emerg + sizeof gs_fs_emerg;
         free(gs_onst_head->base);
         gs_onst_head = gs_onst_head->prev;
     }
@@ -463,9 +466,42 @@ static GS_NORETURN void gs_fs_emerg_fail(void) {
     s.base = NULL;
     s.outer = gs_stack_limit;
     s.inner = (uintptr_t)gs_fs_emerg + GS_FS_SLOP;
+    s.emerg = 1;
     gs_onst_head = &s;
     GS_SET_STACK_LIMIT(s.inner);
     gs_stack_check_fail();
+}
+
+/* A catch region's handler or a defer, which gs_catch_throw runs where
+   the failure was, maybe with only GS_FS_SLOP left (after Check::stack):
+   honkc's thunk calls its body through this with the body's bound
+   (gs_fsd). Without room here the body runs on the unwind stack, entered
+   as gs_on_stack's; without room there it fails Check::stack. */
+#ifndef GS_FS_UNWIND_STACK
+#define GS_FS_UNWIND_STACK (64u << 10)
+#endif
+static uint8_t gs_fs_unw[GS_FS_UNWIND_STACK] __attribute__((aligned(16)));
+void gs_fs_call_on(void *top, void (*f)(void *), void *arg);
+static GS_UNUSED void gs_fs_thunk_call(void (*body)(void *), void *env, int64_t bound) {
+    uintptr_t sp = GS_SP();
+    if (sp >= gs_stack_limit + (uintptr_t)bound) {
+        body(env);
+        return;
+    }
+    if ((sp >= (uintptr_t)gs_fs_unw && sp < (uintptr_t)gs_fs_unw + sizeof gs_fs_unw) ||
+        (uintptr_t)bound + GS_FS_SLOP > sizeof gs_fs_unw)
+        gs_stack_check_fail();
+    gs_onst s;
+    s.prev = gs_onst_head;
+    s.base = NULL;
+    s.outer = gs_stack_limit;
+    s.inner = (uintptr_t)gs_fs_unw + GS_FS_SLOP;
+    s.emerg = 0;
+    gs_onst_head = &s;
+    GS_SET_STACK_LIMIT(s.inner);
+    gs_fs_call_on(gs_fs_unw + sizeof gs_fs_unw, body, env);
+    gs_onst_head = s.prev;
+    GS_SET_STACK_LIMIT(s.outer);
 }
 
 /* setjmp and longjmp for the catch frames: every register a call
@@ -522,6 +558,7 @@ GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
     s.base = base;
     s.outer = gs_stack_limit;
     s.inner = (uintptr_t)base + GS_FS_SLOP;
+    s.emerg = 0;
     gs_onst_head = &s;
     GS_SET_STACK_LIMIT(s.inner);
     gs_fs_call_on(base + total, f, arg);

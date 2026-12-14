@@ -29,7 +29,9 @@ uint64_t host_irq(uint64_t n) { return held_tinner(n); }
    export wrote, which the export's limit (GS_FS_HOST_STACK, 64 KiB) bounds. */
 static uint8_t frames_stk[1 << 20] __attribute__((aligned(16)));
 static int64_t frames_f, frames_result;
-static void frames_body(void) { frames_result = caught(frames_f); }
+static void frames_body(void) {
+    frames_result = frames_f == 100 ? after_stack(0) : frames_f == 101 ? defer_after(0) : caught(frames_f);
+}
 void fs_call_on(void *top, void (*f)(void));
 __asm__(".text\n.globl fs_call_on\nfs_call_on:\n push %rbp\n mov %rsp, %rbp\n mov %rdi, %rsp\n"
         " call *%rsi\n mov %rbp, %rsp\n pop %rbp\n ret\n");
@@ -86,6 +88,12 @@ int main(void) {
     depth = frames_depth(11);
     expect("ordinary calls under a recursion caught", frames_result, -7);
     expect("their frames stay in the limit", depth <= (64 << 10), 1);
+    depth = frames_depth(100);
+    expect("a handler after Check::stack", frames_result, 10);
+    expect("it stays in the limit", depth <= (64 << 10), 1);
+    depth = frames_depth(101);
+    expect("a defer after Check::stack", frames_result, -7 + 11);
+    expect("it stays in the limit too", depth <= (64 << 10), 1);
 #ifdef FSTEST_O0
     expect("large values up a recursion caught", huge_ret(), -7);
 #else
