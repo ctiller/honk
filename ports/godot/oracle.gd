@@ -175,7 +175,20 @@ func edit(file: FileAccess, items: Array) -> Node:
         53:
             (node as TextureRect).expand_mode = a
             (node as Control).size = Vector2(b >> 8, b & 255)
-        54: (node as TextureRect).texture = null if a < 0 else items[a].texture
+        54: node.texture = null if a < 0 else items[a].texture
+        55: (node as Sprite2D).hframes = a
+        56: (node as Sprite2D).vframes = a
+        57: (node as Sprite2D).frame = a
+        58: (node as Sprite2D).frame_coords = Vector2i(a, b)
+        59: (node as Sprite2D).centered = a != 0
+        60: (node as Sprite2D).offset = Vector2(a, b) * 0.25
+        61:
+            (node as Sprite2D).flip_h = a != 0
+            (node as Sprite2D).flip_v = b != 0
+        62: (node as Sprite2D).region_enabled = a != 0
+        63: (node as Sprite2D).region_rect.position = Vector2(a, b)
+        64: (node as Sprite2D).region_rect.size = Vector2(a, b)
+        65: (node as Sprite2D).region_filter_clip_enabled = a != 0
         _: quit(1)
     return node
 
@@ -274,6 +287,22 @@ func trace_controls(out: FileAccess, items: Array):
             out.store_float(c.get_anchor(side))
             out.store_float(c.get_offset(side))
 
+func trace_sprites(out: FileAccess, items: Array):
+    var sprites := items.filter(func(n): return n is Sprite2D)
+    out.store_32(sprites.size())
+    for sprite: Sprite2D in sprites:
+        out.store_32(items.find(sprite))
+        var rect := sprite.get_rect()
+        for pair in [rect.position, rect.size]:
+            out.store_float(pair.x)
+            out.store_float(pair.y)
+        for y in 32:
+            var row := 0
+            for x in 32:
+                if sprite.is_pixel_opaque(Vector2(x, y) / 2.0 - Vector2(6, 6)):
+                    row |= 1 << x
+            out.store_32(row)
+
 func trace_parallax(out: FileAccess, items: Array):
     var nodes := items.filter(func(n): return n is Parallax2D)
     out.store_32(nodes.size())
@@ -358,6 +387,8 @@ func run():
                 # Suspend the automatic tick while waiting for frame_post_draw.
                 for p in ticking:
                     p.set_process_internal(false)
+            if options & 512:
+                trace_sprites(cameras, items)
             if item is AnimatedSprite2D:
                 trace(playback, item)
             for point in [Vector2.ZERO, Vector2.RIGHT, Vector2.DOWN, Vector2(5, -3)]:

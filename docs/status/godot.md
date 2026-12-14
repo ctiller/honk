@@ -2,21 +2,22 @@
 
 The [offscreen port](../../ports/godot/README.md) supports Node2D transforms,
 relative node paths, reparenting, visibility, modulation, Y and Z sorting,
-pixel snapping, solid geometry and Sprite2D frames and regions.
+pixel snapping and solid geometry.
+Use `apply_sprite` for live Sprite2D grids, frames, flips, offsets and regions.
+`sprite_rect` and `is_pixel_opaque` query local bounds and texture opacity.
 CanvasLayer controls stacking, visibility, transforms and viewport following.
 Each canvas supports one visible CanvasModulate after texture sampling.
 
-Control, ColorRect and TextureRect support anchors, offsets, the 16 anchor presets,
-growth directions, minimum and maximum size, pixel and proportional pivots,
-and inherited or explicit left-to-right and right-to-left layout. Roots
-and children of CanvasLayer anchor to the viewport. Other controls use
-the parent Control's size or zero for a non-Control CanvasItem.
+Control, ColorRect and TextureRect support anchors, offsets, 16 presets,
+growth directions, minimum and maximum size, pixel and proportional pivots
+and inherited or explicit LTR/RTL layout. Roots and CanvasLayer children
+anchor to the viewport. Others use the parent Control's size or zero.
 Direction follows the nearest Control ancestor across both boundaries.
 Rendering snaps control origins independently of logical transforms.
-During scroll ticks, pivot, rotation and scale changes notify descendant
-cameras without position smoothing. In the tree, position and size changes below
-Godot's approximate equality tolerance update the control's rectangle
-without notifying cameras or resizing children.
+During scroll ticks, pivot, rotation and scale edits notify descendant
+cameras without position smoothing. In-tree position and size changes
+within Godot's equality tolerance update the rectangle without notifying
+cameras or resizing children.
 Showing a control refreshes its layout. `global_transform` and
 `with_canvas` take a mutable scene and cache unsnapped transforms.
 In-tree transform notifications invalidate descendants up to layer boundaries.
@@ -46,7 +47,7 @@ entirely outside the viewport leaves the previous scissor active on
 that canvas. A drawing whose transformed bounds miss the viewport
 cannot change the scissor. Touching the border counts as an intersection.
 TextureRect supports seven stretch modes, six expand modes and flips.
-`set_texture` replaces or clears shared images. `render_scene` flushes
+`set_texture` replaces or clears TextureRect and Sprite2D images. `render_scene` flushes
 deferred minimums. Hidden controls invalidate minimums on resize,
 texture and expand edits. Detached controls retain a valid minimum
 or cache the first read until reentry.
@@ -91,8 +92,8 @@ Parallax2D supports tracking, limits, autoscroll and nested repeats.
 Use `begin_scroll` and `finish_scroll` for fixed ticks under a scrolling
 ancestor. Extra geometry is limited to 128 MiB per frame.
 
-The canvas port, including TextureRect, resource loading and both shaders,
-is idiomatic Honk that matches Honk's specs.
+The canvas port, including live sprites and both shaders, is idiomatic
+Honk that matches Honk's specs.
 Loading uses `TransformMath` for trig and square roots,
 `ColorMath` for powers and cube roots and
 `ResourceNumbers` for decimal names. Host handlers use `Foreign`.
@@ -110,15 +111,15 @@ UV clipping covers Sprite2D regions and AtlasTexture's `filter_clip`.
 Items inherit filtering (linear or nearest) and addressing (clamp,
 repeat or mirror) independently. Defaults are linear and clamp.
 
-One [Vulkan](graphics.md) render pass per frame. Adjacent items with
-the same blend mode and clip share an indexed draw. Both Honk shader stages read a shared
-76-byte block through `gpu::Uniform`. Layer transforms, modulation
+One [Vulkan](graphics.md) pass per frame. Adjacent items with matching
+blend and clip share an indexed draw. Both stages read 76 bytes
+through `gpu::Uniform`. Layer transforms, modulation
 and shared texture pixels use `gpu::ReadStorage<f32[4]>` at set 0, binding 3.
 
 `tscn::Resources` loads format-3 scenes, external PackedScenes and PNGs.
 Gradient, Curve, GradientTexture1D/2D, AtlasTexture, SpriteFrames
-and CanvasItemMaterial can be embedded or shared as format-3 `.tres`. Tested `resource_name`
-values include strings, StringName, numbers, booleans and null.
+and CanvasItemMaterial support embedded or format-3 `.tres` resources.
+Tested `resource_name` types include strings, StringName, numbers, booleans and null.
 `Fs` reads normalized project and relative paths. Non-interlaced
 8-bit PNGs support grayscale, RGB, indexed, grayscale-alpha and RGBA,
 all five filters and transparency. RGBA8 uses default alpha edge repair.
@@ -130,19 +131,19 @@ The [fingerprinter](../../ports/godot/fingerprint.py) pairs GPUs by name
 with Godot's mobile renderer and compares four world
 points (local for CanvasLayer) and exact 32×32 RGBA8 frames. 135 playback
 records cover clip, frame, progress, speed, playing flag and signals at
-125 ms ticks and between edits. 9,787 camera records track selection,
+125 ms ticks and between edits. 10,147 camera records track selection,
 canvas transform, center and four screen points after scrolling,
-including 120 material, 325 layer, 360 polygon, 840 gradient texture and 1,380
-line frames (420 gradients, 540 curves). 4,582 UI frames include 243
-clipping and 2,870 TextureRect frames and 13,734 control records of positions, sizes, directions,
+including 258 sprite edit, 120 material, 325 layer, 360 polygon, 840 gradient
+texture and 1,380 line frames (420 gradients, 540 curves). 4,591 UI frames include 243
+clipping and 2,879 TextureRect frames and 13,788 control records of positions, sizes, directions,
 combined pivots, anchors and offsets. 120 frames cover 108 resource name queries.
+102 frames compare 612 sprite bounds and 626,688 opacity queries.
 856 motion samples at 125 ms include target and rotation.
 1,417 frames add 2,679 parallax records of positions, offsets, repeats
 and processing state. 523 frames combine controls and parallax, including
-277 with a camera on a Control. Camera edits use initial depth-first order. See
-[run instructions](../../ports/godot/README.md#checks).
+277 with a camera on a Control. [Edits](../../ports/godot/README.md#checks) use initial depth-first order.
 
-All 10233 frames from 1298 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 10593 frames from 1330 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping approximates fused mobile operations
 with compensated binary32 dot products. Rounding order and extreme
 scales can change coverage near half pixels. Outside this corpus, two
@@ -161,5 +162,5 @@ UV boundaries and rounding ties can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `d4f93dc429638fe89c45522160985599c5aecc6751f50390a03a3ef573a9eb50` |
-| NVIDIA RTX 4090 Laptop | `6f71ddb5265e42b2d58d48209b67820e093b9042302bf77e809d1fda68ee611b` |
+| Intel Iris Xe | `9192427d6c3cf2d365942cb98322d6a934d3c8cdb220cc78402601dd5605f4b4` |
+| NVIDIA RTX 4090 Laptop | `3bcf95fd7427d4ad0fa682b821b61a38cc922b7700e79e0b9055d40e8a7b120e` |

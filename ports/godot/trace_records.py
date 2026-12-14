@@ -26,7 +26,7 @@ def camera_records(frames, data, commands):
     records = {}
     offset = options = 0
     # The first frame of each scene is its command key. All subsequent
-    # edits use that scene's options, including both optional node lists.
+    # edits use that scene's options, including optional node lists.
     for frame in frames:
         if frame in commands:
             options, = struct.unpack_from("<I", commands[frame], 4)
@@ -34,6 +34,8 @@ def camera_records(frames, data, commands):
             raise AssertionError(f"missing camera flag: {frame}")
         if frame.startswith("camera motion ") and not options & 16:
             raise AssertionError(f"missing motion flag: {frame}")
+        if frame.startswith("camera picking ") and not options & 512:
+            raise AssertionError(f"missing sprite flag: {frame}")
         if frame.startswith(("camera parallax ", "camera motion parallax ")) and not options & 32:
             raise AssertionError(f"missing parallax flag: {frame}")
         if not options & 8:
@@ -41,7 +43,7 @@ def camera_records(frames, data, commands):
         start = offset
         offset += struct.calcsize("<i19f" if options & 16 else "<i16f")
         offset += name_record(frame, data, offset)
-        for flag, label, fmt in ((128, "control", "<II14f"), (32, "parallax", "<IIi10f")):
+        for flag, label, fmt in ((128, "control", "<II14f"), (32, "parallax", "<IIi10f"), (512, "sprite", "<I4f32I")):
             if not options & flag:
                 continue
             if offset + 4 > len(data):
