@@ -269,6 +269,74 @@ def add_texture_rect_cases(camera):
             camera(f"picture {name} {flags}", flags | 128, [
                 first, ("remove", 1, 0, 0), ("expand", 1, 0, 0), ("size", 1, 2, 1),
                 ("add", 1, 0, 0), ("wait", 0, 0, 0)], "control/nested_image")
+    moves = [("reparent", 1, 3, 1), ("wait", 1, 0, 0),
+             ("reparent", 1, 0, 1), ("wait", 1, 0, 0)]
+    for flags in (0, 259):
+        camera(f"mount scale {flags}", flags | 160, moves, "control/fit_scale")
+    camera("mount scroll 0", 160, moves, "control/fit_scroll")
+    camera("mount pivot 0", 160, moves, "control/fit_pivot")
+    camera("mount lens 0", 160, moves, "control/fit_lens")
+    camera("mount solid 0", 160, moves, "control/scale_card")
+    camera("mount return 0", 160, [
+        ("remove", 1, 0, 0), ("reparent", 2, 4, 1), ("wait", 2, 0, 0),
+        ("add", 1, 0, 0)], "control/fit_return")
+    for shape in ("branch", "hidden_slot"):
+        camera(f"mount {shape} 0", 160, [
+            ("reparent", 1, 4, 1), ("wait", 1, 0, 0), ("reparent", 1, 0, 1),
+            ("wait", 1, 0, 0)], f"control/fit_{shape}")
+
+
+def check_mount(frame, data, record):
+    words = frame.split()
+    shape = words[2]
+    step = int(words[4]) if len(words) > 4 else 0
+    count = 3 if shape in ("return", "branch", "hidden_slot") else 2
+    end = 72 + 64 * count
+    if (len(data) != end + 56 or struct.unpack_from("<II", data, 68) != (count, 1)
+            or struct.unpack_from("<II", data, end) != (1, 0)):
+        raise AssertionError(f"missing camera mount in {frame}")
+    if shape == "return":
+        if step == 2:
+            local, = struct.unpack_from("<f", data, 144)
+            center, = struct.unpack_from("<f", data, 28)
+            world, = struct.unpack_from("<f", record)
+            if (local, center, world) != (15.9921875, 0, 7.9921875):
+                raise AssertionError(f"missed the returning camera in {frame}")
+        return
+    if shape in ("branch", "hidden_slot"):
+        if shape == "hidden_slot" and step == 1:
+            x, = struct.unpack_from("<f", data, 80)
+            if not -9.34 < x < -9.33 or any(record[35::4]):
+                raise AssertionError(f"camera missed the hidden entry size in {frame}")
+        if step >= 3:
+            x, width = struct.unpack_from("<f4xf", data, 144)
+            parent_width, = struct.unpack_from("<f", data, 88)
+            if x != width or x * 2 != parent_width or not x:
+                raise AssertionError(f"child missed the final width in {frame}")
+        return
+    if shape in ("pivot", "lens"):
+        if step:
+            shift, offset, origin = ((-(2 ** -14), 0, -8) if shape == "pivot" else (2 ** -8, 0.5, -512))
+            local, = struct.unpack_from("<f", data, 80)
+            center, = struct.unpack_from("<f", data, 28)
+            world, = struct.unpack_from("<f", record)
+            if local != (shift if step < 3 else 0) or center != origin + offset or world != origin:
+                raise AssertionError(f"missed a move near the pivot in {frame}")
+        return
+    if shape == "scroll":
+        if step >= 3:
+            # One binary32 step at the world origin's magnitude changes
+            # the local position without invalidating the camera's read.
+            local, = struct.unpack_from("<f", data, 80)
+            world, = struct.unpack_from("<f", record)
+            if local != 0.0234375 - 2 ** -20 or world != -15.953125:
+                raise AssertionError(f"wrong world cache after reparent in {frame}")
+        return
+    scale = 2 if step in (1, 2) else 1
+    x, y, right, down = struct.unpack_from("<ffff", record)
+    area = 48 if shape == "solid" else 38
+    if (right - x, down - y) != (scale, 0) or sum(a > 0 for a in record[35::4]) != area * scale * scale:
+        raise AssertionError(f"wrong camera mount scale in {frame}")
 
 
 def check_pictures(corpus, views, ref, stride):
@@ -422,6 +490,8 @@ def check_controls(corpus, views, ref, stride):
     counts = {"nested": 4, "pivot": 2, "rtl": 6, "limits": 4, "layers": 3, "presets": 17, "cached": 4}
     initial = {}
     for i, frame in enumerate(corpus):
+        if frame.startswith("camera mount "):
+            check_mount(frame, views[frame], ref[i * stride:(i + 1) * stride])
         if frame.startswith("camera clipping "):
             check_clipping(frame, views[frame], ref[i * stride + 32:(i + 1) * stride])
         if frame.startswith(("camera scrolling ", "camera tracking ", "camera threshold ", "camera restore ")):
