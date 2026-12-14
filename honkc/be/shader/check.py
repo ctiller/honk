@@ -67,6 +67,21 @@ def resource_type_cases(compiler, build):
 
 def resource_row_cases(compiler, build):
     path = build / "shader-reject-resource-row.honk"
+    # Host specialization erases resource parameters. The program entry
+    # must still be checked against its original declaration.
+    for params in ("U: gpu::Uniform<u32>", "S: gpu::ReadStorage<u32>",
+                   "S: gpu::ReadStorage<u32>, U: gpu::Uniform<u32>", "C: Local", "T"):
+        path.write_text("import std.gpu; capability Local { fn read() -> u32; }\n"
+                        f"program main<{params}>() -> i64 / {{}} {{ 42 }}\n")
+        p = run([compiler, "check", path], ok=False)
+        if b"program main must be non-generic" not in p.stderr:
+            raise AssertionError(p.stderr)
+    with tempfile.TemporaryDirectory(dir=build) as tmp:
+        lib, root = Path(tmp) / "lib.honk", Path(tmp) / "main.honk"
+        lib.write_text("import std.gpu; program main<U: gpu::Uniform<u32>>() -> i64 / {} { 42 }\n")
+        root.write_text("import .lib; program main() / {} {}\n")
+        run([compiler, "check", root])
+    print("generic main rejected in the root and ignored in an import")
     for entry in ("with lower::SpirV { lower(fetch<gpu::PushConst<u32>>) }",
                   "with gpu::HostUniform<u32>(v) { fetch<gpu::Uniform<u32>>.build(0u32).run() }"):
         source = ("import std.lower; import std.gpu;\n"
