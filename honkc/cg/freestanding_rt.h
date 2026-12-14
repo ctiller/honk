@@ -1,0 +1,495 @@
+/* `honkc build --freestanding`'s runtime (docs/findings/freestanding-mode.md), after runtime.h
+   in the program's own C unit: what runtime.h declares, for a program
+   that is its machine's operating system, on one x86-64 processor in
+   ring 0. Everything comes from one pool in the unit's own storage:
+   the heap grows up from its start, data stack regions come down from
+   its end. A data stack is a region of GS_STACK_RESERVE bytes, committed
+   whole; growth past its end fails Check::capacity (language §9.3), so
+   no guard gap is needed. A failure no handler takes is kept in
+   gs_fs_failure for a debugger, and the processor stops. There is no
+   Os, Thread, floating point or worker; a program that reaches them does
+   not link. */
+
+#ifndef GS_FS_POOL
+#define GS_FS_POOL (64ull << 20)
+#endif
+/* The native stack the host gives honk_init and each export it calls,
+   below the call; and a trap entry's, below the trampoline's call. */
+#ifndef GS_FS_HOST_STACK
+#define GS_FS_HOST_STACK (64u << 10)
+#endif
+#ifndef GS_FS_TRAP_STACK
+#define GS_FS_TRAP_STACK (16u << 10)
+#endif
+/* Room below a native stack's limit for the frame that checks it. */
+#define GS_FS_SLOP (8u << 10)
+/* the bytes past a data stack's end, inside its region, that a write at
+   the top may reach before the bump after it is checked */
+#ifndef GS_FS_DS_SLACK
+#define GS_FS_DS_SLACK (64u << 10)
+#endif
+_Static_assert(GS_STACK_RESERVE > 2 * GS_FS_DS_SLACK, "GS_STACK_RESERVE leaves no room past GS_FS_DS_SLACK");
+
+#define GS_SP() ((uintptr_t)__builtin_frame_address(0))
+
+/* ---- the C library the runtime and the generated code call ---- */
+void *memcpy(void *d, const void *s, size_t n) {
+    void *r = d;
+    __asm__ volatile("rep movsb" : "+D"(d), "+S"(s), "+c"(n) : : "memory");
+    return r;
+}
+void *memmove(void *d, const void *s, size_t n) {
+    if ((uintptr_t)d - (uintptr_t)s >= n) return memcpy(d, s, n);
+    void *r = d;
+    uint8_t *de = (uint8_t *)d + n - 1;
+    const uint8_t *se = (const uint8_t *)s + n - 1;
+    __asm__ volatile("std; rep movsb; cld" : "+D"(de), "+S"(se), "+c"(n) : : "memory");
+    return r;
+}
+void *memset(void *d, int c, size_t n) {
+    void *r = d;
+    __asm__ volatile("rep stosb" : "+D"(d), "+c"(n) : "a"(c) : "memory");
+    return r;
+}
+int memcmp(const void *x, const void *y, size_t n) {
+    const volatile uint8_t *a = x, *b = y;
+    for (size_t i = 0; i < n; i++)
+        if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+    return 0;
+}
+void *memchr(const void *s, int c, size_t n) {
+    const volatile uint8_t *p = s;
+    for (size_t i = 0; i < n; i++)
+        if (p[i] == (uint8_t)c) return (void *)(uintptr_t)(p + i);
+    return NULL;
+}
+size_t strlen(const char *s) {
+    const volatile char *p = s;
+    size_t n = 0;
+    while (p[n]) n++;
+    return n;
+}
+
+/* ---- the pool ---- */
+static uint8_t gs_fs_pool[GS_FS_POOL] __attribute__((aligned(4096)));
+static size_t gs_fs_lo, gs_fs_hi = GS_FS_POOL;
+
+/* The heap: blocks of a power of two bytes, a 16-byte header (the free
+   list's link, then the size class) before what malloc returns. */
+typedef struct gs_fs_blk {
+    struct gs_fs_blk *next;
+    size_t cls;
+} gs_fs_blk;
+static gs_fs_blk *gs_fs_free[48];
+
+void *malloc(size_t n) {
+    size_t cls = 5;
+    while (cls < 48 && ((size_t)1 << cls) - sizeof(gs_fs_blk) < n) cls++;
+    if (cls >= 48) return NULL;
+    gs_fs_blk *b = gs_fs_free[cls];
+    if (b) {
+        gs_fs_free[cls] = b->next;
+    } else {
+        size_t sz = (size_t)1 << cls;
+        if (gs_fs_hi - gs_fs_lo < sz) return NULL;
+        b = (gs_fs_blk *)(void *)(gs_fs_pool + gs_fs_lo);
+        gs_fs_lo += sz;
+    }
+    b->cls = cls;
+    return b + 1;
+}
+void free(void *p) {
+    if (!p) return;
+    gs_fs_blk *b = (gs_fs_blk *)p - 1;
+    b->next = gs_fs_free[b->cls];
+    gs_fs_free[b->cls] = b;
+}
+void *calloc(size_t n, size_t m) {
+    if (m && n > (size_t)-1 / m) return NULL;
+    void *p = malloc(n * m);
+    if (p) memset(p, 0, n * m);
+    return p;
+}
+void *realloc(void *p, size_t n) {
+    if (!p) return malloc(n);
+    size_t have = ((size_t)1 << ((gs_fs_blk *)p - 1)->cls) - sizeof(gs_fs_blk);
+    if (n <= have) return p;
+    void *q = malloc(n);
+    if (q) {
+        memcpy(q, p, have);
+        free(p);
+    }
+    return q;
+}
+
+/* ---- failures (§9.3, effects §3.3) ---- */
+static const char *gs_errmsgs[] = {
+/* @@ERRMSGS@@ */
+};
+_Static_assert(sizeof gs_errmsgs / sizeof gs_errmsgs[0] == GS_E_MOVEFROM + 1,
+               "every runtime error has its message");
+
+static GS_TLS int gs_fail_kind;
+static GS_TLS int64_t gs_fail_args[3];
+#define GS_FAIL_KIND(k, a, b, c) \
+    (gs_fail_kind = (k), gs_fail_args[0] = (a), gs_fail_args[1] = (b), gs_fail_args[2] = (c))
+static void gs_catch_throw(const void *msg, int64_t len);
+
+/* The last failure no handler took, with its location, for a debugger. */
+char gs_fs_failure[256];
+
+static GS_NORETURN void gs_fs_halt(void) {
+    for (;;) __asm__ volatile("cli; hlt");
+}
+
+/* Appends s (n bytes, or up to its NUL when n < 0) to the text at *p
+   before end. */
+static char *gs_fs_put(char *p, char *end, const char *s, int64_t n) {
+    for (int64_t i = 0; (n < 0 ? s[i] != 0 : i < n) && p < end; i++) *p++ = s[i];
+    return p;
+}
+static char *gs_fs_udec(char *p, char *end, uint64_t v) {
+    char b[24];
+    int i = 0;
+    do b[i++] = (char)('0' + v % 10); while ((v /= 10) != 0);
+    while (i && p < end) *p++ = b[--i];
+    return p;
+}
+static char *gs_fs_dec(char *p, char *end, int64_t v) {
+    if (v < 0 && p < end) *p++ = '-';
+    return gs_fs_udec(p, end, v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v);
+}
+
+static GS_NORETURN void gs_fs_stop(const void *msg, int64_t len, const char *file, int line) {
+    char *p = gs_fs_failure, *end = gs_fs_failure + sizeof gs_fs_failure - 1;
+    p = gs_fs_put(p, end, (const char *)msg, len);
+    if (file) {
+        p = gs_fs_put(p, end, " (", -1);
+        p = gs_fs_put(p, end, file, -1);
+        p = gs_fs_put(p, end, ":", -1);
+        p = gs_fs_dec(p, end, line);
+        p = gs_fs_put(p, end, ")", -1);
+    }
+    *p = 0;
+    gs_fs_halt();
+}
+
+/* The end of a failed check or abort(msg): the nearest frame that takes
+   it (gs_catch_throw), else the processor stops. */
+static GS_UNUSED GS_NORETURN void gs_fail(const void *msg, int64_t len, const char *file, int line) {
+    gs_catch_throw(msg, len);
+    gs_fs_stop(msg, len, file, line);
+}
+
+GS_API GS_NORETURN void gs_panic(const char *msg) {
+    gs_fs_stop(msg, (int64_t)strlen(msg), NULL, 0);
+}
+GS_API GS_NORETURN void gs_abort(int err, const char *file, int line) {
+    if (err == GS_E_CAPACITY) GS_FAIL_KIND(3, 0, 0, 0);
+    else if (err == GS_E_SLICE || err == GS_E_RESIZEDOWN || err == GS_E_RESIZENEG ||
+             err == GS_E_POP || err == GS_E_POPN || err == GS_E_MOVEFROM)
+        GS_FAIL_KIND(2, 0, 0, 0);
+    else if (err == GS_E_RELOFF || err == GS_E_RELNULL) GS_FAIL_KIND(6, 0, 0, 0);
+    else if (err == GS_E_ASSERT) GS_FAIL_KIND(8, 0, 0, 0);
+    gs_fail(gs_errmsgs[err], (int64_t)strlen(gs_errmsgs[err]), file, line);
+}
+GS_API GS_NORETURN void gs_checkfail(int k, int64_t a, int64_t b, int64_t c, int err,
+                                     const char *file, int line) {
+    GS_FAIL_KIND(k, a, b, c);
+    gs_fail(gs_errmsgs[err], (int64_t)strlen(gs_errmsgs[err]), file, line);
+}
+GS_API GS_NORETURN void gs_checkfail_msg(int k, int64_t a, int64_t b, int64_t c,
+                                         const uint8_t *msg, int64_t len, const char *file,
+                                         int line) {
+    GS_FAIL_KIND(k, a, b, c);
+    gs_fail(msg, len, file, line);
+}
+GS_API GS_NORETURN void gs_contract_fail(const uint8_t *msg, int64_t len, const char *file, int line) {
+    GS_FAIL_KIND(8, 0, 0, 0);
+    gs_fail(msg, len, file, line);
+}
+GS_API GS_NORETURN void gs_abort_msg(const uint8_t *msg, int64_t len, const char *file, int line) {
+    gs_fail(msg, len, file, line);
+}
+GS_API GS_NORETURN void gs_exit(int64_t code) {
+    char b[48], *p = gs_fs_put(b, b + sizeof b, "exit ", -1);
+    p = gs_fs_dec(p, b + sizeof b, code);
+    gs_fs_stop(b, p - b, NULL, 0);
+}
+GS_API GS_NORETURN void gs_idxfail(int64_t i, int64_t n, const char *file, int line) {
+    char b[96], *e = b + sizeof b, *p = gs_fs_put(b, e, "index ", -1);
+    GS_FAIL_KIND(1, i, n, 0);
+    p = gs_fs_dec(p, e, i);
+    p = gs_fs_put(p, e, " out of bounds (length ", -1);
+    p = gs_fs_dec(p, e, n);
+    p = gs_fs_put(p, e, ")", -1);
+    gs_fail(b, p - b, file, line);
+}
+GS_API GS_NORETURN void gs_divfail(const char *file, int line) {
+    GS_FAIL_KIND(5, 0, 0, 0);
+    gs_fail("division by zero", 16, file, line);
+}
+GS_API GS_NORETURN void gs_divovf(const char *file, int line) {
+    GS_FAIL_KIND(4, 0, 0, 0);
+    gs_fail("integer overflow in division", 28, file, line);
+}
+GS_API GS_NORETURN void gs_ovf(int64_t a, const char *op, int64_t b, const char *type,
+                               const char *file, int line) {
+    char t[160], *e = t + sizeof t, *p = gs_fs_put(t, e, "integer overflow: ", -1);
+    GS_FAIL_KIND(4, 0, 0, 0);
+    p = gs_fs_dec(p, e, a);
+    p = gs_fs_put(p, e, " ", -1);
+    p = gs_fs_put(p, e, op, -1);
+    p = gs_fs_put(p, e, " ", -1);
+    p = gs_fs_dec(p, e, b);
+    p = gs_fs_put(p, e, " at ", -1);
+    p = gs_fs_put(p, e, type, -1);
+    gs_fail(t, p - t, file, line);
+}
+GS_API GS_NORETURN void gs_ovf_neg(int64_t a, const char *type, const char *file, int line) {
+    char t[128], *e = t + sizeof t, *p = gs_fs_put(t, e, "integer overflow: -(", -1);
+    GS_FAIL_KIND(4, 0, 0, 0);
+    p = gs_fs_dec(p, e, a);
+    p = gs_fs_put(p, e, ") at ", -1);
+    p = gs_fs_put(p, e, type, -1);
+    gs_fail(t, p - t, file, line);
+}
+static GS_NORETURN void gs_fs_asfail(const char *why, char *num, char *ne, const char *type,
+                                     const char *file, int line) {
+    char t[160], *e = t + sizeof t, *p = gs_fs_put(t, e, "as conversion ", -1);
+    p = gs_fs_put(p, e, why, -1);
+    p = gs_fs_put(p, e, ": ", -1);
+    p = gs_fs_put(p, e, num, ne - num);
+    p = gs_fs_put(p, e, " as ", -1);
+    p = gs_fs_put(p, e, type, -1);
+    gs_fail(t, p - t, file, line);
+}
+GS_API GS_NORETURN void gs_asfail_i(const char *why, int64_t v, const char *type,
+                                    const char *file, int line) {
+    char num[24];
+    GS_FAIL_KIND(6, v, 0, 0);
+    gs_fs_asfail(why, num, gs_fs_dec(num, num + sizeof num, v), type, file, line);
+}
+GS_API GS_NORETURN void gs_asfail_u(const char *why, uint64_t v, const char *type,
+                                    const char *file, int line) {
+    char num[24];
+    GS_FAIL_KIND(6, (int64_t)v, 0, 0);
+    gs_fs_asfail(why, num, gs_fs_udec(num, num + sizeof num, v), type, file, line);
+}
+/* A data stack's growth past its region: Check::capacity, whose operands
+   are the bytes it needed and the bytes the region had left. */
+GS_API GS_NORETURN void gs_fs_capfail(int64_t need, int64_t have, const char *file, int line) {
+    GS_FAIL_KIND(3, need, have, 0);
+    gs_fail("data stack exhausted", 20, file, line);
+}
+/* Data stack growth (Check::capacity, as `capacity(need, have)`): a bump
+   past the region's end fails after the fact, which is safe because a
+   region's last GS_FS_DS_SLACK bytes lie beyond its end, and the generated
+   code checks first any write at the top that may not fit in them
+   (GS_FS_NEED, with the bytes it will write). */
+#define GS_FS_GREW(s, t, n)                                                     \
+    do {                                                                        \
+        if (__builtin_expect((uintptr_t)(t) > (uintptr_t)(s)->end, 0))          \
+            gs_fs_capfail((int64_t)(n), (int64_t)((s)->end - ((t) - (n))), NULL, 0); \
+    } while (0)
+#define GS_FS_NEED(s, t, n)                                                     \
+    do {                                                                        \
+        if (__builtin_expect((int64_t)(n) > (int64_t)((s)->end - (t)), 0))      \
+            gs_fs_capfail((int64_t)(n), (int64_t)((s)->end - (t)), NULL, 0);    \
+    } while (0)
+GS_API GS_NORETURN void gs_stack_overflow(const void *at) {
+    (void)at;
+    GS_FAIL_KIND(3, 0, 0, 0);
+    gs_fail("data stack exhausted", 20, NULL, 0);
+}
+
+/* ---- native stacks (Check::stack) ---- */
+static uintptr_t gs_stack_limit;
+static GS_UNUSED uintptr_t gs_main_stack_limit;
+#define GS_SET_STACK_LIMIT(v) (gs_stack_limit = gs_main_stack_limit = (v))
+
+GS_API GS_NORETURN void gs_stack_check_fail(void) {
+    GS_FAIL_KIND(7, 0, 0, 0);
+    gs_fail("native call stack overflow", 26, NULL, 0);
+}
+GS_API void gs_stack_check(void) {
+    if (GS_SP() < gs_stack_limit) gs_stack_check_fail();
+}
+
+/* The native stacks gs_on_stack entered and has not left, innermost
+   first: each one's memory, and the limits outside and inside it. */
+typedef struct gs_onst {
+    struct gs_onst *prev;
+    uint8_t *base;
+    uintptr_t outer, inner;
+} gs_onst;
+static gs_onst *gs_onst_head;
+/* The limit of the entry (honk_init, an export or a trap) running now. */
+static uintptr_t gs_fs_entry_limit;
+
+/* A catch region's jump to a frame entered when `to` was the innermost
+   stack: the stacks it leaves are given back. */
+static GS_NORETURN void gs_onst_longjmp(gs_onst *to, jmp_buf *jb) {
+    while (gs_onst_head && gs_onst_head != to) {
+        free(gs_onst_head->base);
+        gs_onst_head = gs_onst_head->prev;
+    }
+    GS_SET_STACK_LIMIT(to ? to->inner : gs_fs_entry_limit);
+    gs_fs_longjmp(*jb, 1);
+}
+
+/* Calls f(arg) with the stack pointer at top (16-byte aligned). */
+/* setjmp and longjmp for the catch frames: every register a call
+   preserves (with RDI and RSI under the Microsoft convention), RSP after
+   the return and the return address, in jmp_buf's ten words. Vector
+   registers are not saved: freestanding code is built without them. */
+#ifdef _WIN32
+__asm__(".text\n.globl gs_fs_setjmp\ngs_fs_setjmp:\n"
+        "  mov %rbx, 0(%rcx)\n  mov %rbp, 8(%rcx)\n  mov %r12, 16(%rcx)\n  mov %r13, 24(%rcx)\n"
+        "  mov %r14, 32(%rcx)\n  mov %r15, 40(%rcx)\n  mov %rdi, 64(%rcx)\n  mov %rsi, 72(%rcx)\n"
+        "  lea 8(%rsp), %rdx\n  mov %rdx, 48(%rcx)\n  mov (%rsp), %rdx\n  mov %rdx, 56(%rcx)\n"
+        "  xor %eax, %eax\n  ret\n"
+        ".globl gs_fs_longjmp\ngs_fs_longjmp:\n"
+        "  mov %edx, %eax\n  test %eax, %eax\n  jnz 1f\n  inc %eax\n1:\n"
+        "  mov 0(%rcx), %rbx\n  mov 8(%rcx), %rbp\n  mov 16(%rcx), %r12\n  mov 24(%rcx), %r13\n"
+        "  mov 32(%rcx), %r14\n  mov 40(%rcx), %r15\n  mov 64(%rcx), %rdi\n  mov 72(%rcx), %rsi\n"
+        "  mov 48(%rcx), %rsp\n  jmp *56(%rcx)\n");
+#else
+__asm__(".text\n.globl gs_fs_setjmp\ngs_fs_setjmp:\n"
+        "  mov %rbx, 0(%rdi)\n  mov %rbp, 8(%rdi)\n  mov %r12, 16(%rdi)\n  mov %r13, 24(%rdi)\n"
+        "  mov %r14, 32(%rdi)\n  mov %r15, 40(%rdi)\n"
+        "  lea 8(%rsp), %rdx\n  mov %rdx, 48(%rdi)\n  mov (%rsp), %rdx\n  mov %rdx, 56(%rdi)\n"
+        "  xor %eax, %eax\n  ret\n"
+        ".globl gs_fs_longjmp\ngs_fs_longjmp:\n"
+        "  mov %esi, %eax\n  test %eax, %eax\n  jnz 1f\n  inc %eax\n1:\n"
+        "  mov 0(%rdi), %rbx\n  mov 8(%rdi), %rbp\n  mov 16(%rdi), %r12\n  mov 24(%rdi), %r13\n"
+        "  mov 32(%rdi), %r14\n  mov 40(%rdi), %r15\n"
+        "  mov 48(%rdi), %rsp\n  jmp *56(%rdi)\n");
+#endif
+
+void gs_fs_call_on(void *top, void (*f)(void *), void *arg);
+#ifdef _WIN32
+__asm__(".text\n.globl gs_fs_call_on\ngs_fs_call_on:\n"
+        "  push %rbp\n  mov %rsp, %rbp\n  mov %rcx, %rsp\n  sub $32, %rsp\n"
+        "  mov %r8, %rcx\n  call *%rdx\n  mov %rbp, %rsp\n  pop %rbp\n  ret\n");
+#else
+__asm__(".text\n.globl gs_fs_call_on\ngs_fs_call_on:\n"
+        "  push %rbp\n  mov %rsp, %rbp\n  mov %rdi, %rsp\n"
+        "  mov %rdx, %rdi\n  call *%rsi\n  mov %rbp, %rsp\n  pop %rbp\n  ret\n");
+#endif
+
+GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
+    size_t need = budget > 0 ? (size_t)budget : 0;
+    if (need > GS_FS_POOL) gs_panic("a native stack budget is larger than GS_FS_POOL");
+    size_t total = (need + GS_FS_SLOP + 15) & ~(size_t)15;
+    uint8_t *base = (uint8_t *)malloc(total);
+    if (!base) gs_panic("GS_FS_POOL has no room for a native stack of the program's budget");
+    gs_onst s;
+    s.prev = gs_onst_head;
+    s.base = base;
+    s.outer = gs_stack_limit;
+    s.inner = (uintptr_t)base + GS_FS_SLOP;
+    gs_onst_head = &s;
+    GS_SET_STACK_LIMIT(s.inner);
+    gs_fs_call_on(base + total, f, arg);
+    gs_onst_head = s.prev;
+    GS_SET_STACK_LIMIT(s.outer);
+    free(base);
+}
+
+/* An export's call from the host (GS_FS_EXPORT_ENTER, and LEAVE when it
+   returns): the outermost sets the native stack's limit GS_FS_HOST_STACK
+   below the call; one the host makes while Honk code runs (from an extern
+   it called) keeps the limit it finds. */
+static int64_t gs_fs_depth;
+#define GS_FS_EXPORT_ENTER()                                     \
+    uintptr_t gs_fs_lim_ = gs_stack_limit, gs_fs_elim_ = gs_fs_entry_limit; \
+    gs_onst *gs_fs_on_ = gs_onst_head;                           \
+    if (gs_fs_depth++ == 0) {                                    \
+        gs_fs_entry_limit = GS_SP() - GS_FS_HOST_STACK + GS_FS_SLOP; \
+        GS_SET_STACK_LIMIT(gs_fs_entry_limit);                   \
+        gs_onst_head = NULL;                                     \
+    }
+#define GS_FS_EXPORT_LEAVE() \
+    (gs_fs_depth--, gs_fs_entry_limit = gs_fs_elim_, GS_SET_STACK_LIMIT(gs_fs_lim_), \
+     gs_onst_head = gs_fs_on_)
+
+/* A trap entry (docs/findings/trap-fn.md), which foreign code a hardware event runs
+   calls on a native stack of its own, maybe while other Honk code is
+   stopped part-way (GS_FS_TRAP_ENTER, and LEAVE when it returns). It uses
+   the trap block of data stacks, not the stopped code's; its catch frames
+   go above the stopped code's, none of which it may take; and its native
+   stack's limit is GS_FS_TRAP_STACK below the call. One may enter while
+   another is stopped part-way (an interrupt in an exit's wait): it goes
+   on above that one in the trap block, as a call would. */
+static gs_stack *gs_fs_trap_stks;
+static int64_t gs_fs_trap_nstks;
+#define GS_FS_TRAP_ENTER()                                                         \
+    gs_stack *gs_fs_stks_ = gs_stks;                                               \
+    int64_t gs_fs_nstks_ = gs_nstks;                                               \
+    uintptr_t gs_fs_lim_ = gs_stack_limit, gs_fs_elim_ = gs_fs_entry_limit;        \
+    gs_onst *gs_fs_on_ = gs_onst_head;                                             \
+    int64_t gs_fs_floor_ = gs_catch_floor, gs_fs_ncatch_ = gs_ncatch;              \
+    int64_t gs_fs_ctop_ = gs_check_top, gs_fs_ndefer_ = gs_ndefer;                 \
+    int64_t gs_fs_ufloor_ = gs_unwind_floor, gs_fs_depth_ = gs_fs_depth;           \
+    int gs_fs_unw_ = gs_unwinding;                                                 \
+    gs_stks = gs_fs_trap_stks;                                                     \
+    gs_nstks = gs_fs_trap_nstks;                                                   \
+    gs_fs_entry_limit = GS_SP() - GS_FS_TRAP_STACK + GS_FS_SLOP;                   \
+    GS_SET_STACK_LIMIT(gs_fs_entry_limit);                                         \
+    gs_onst_head = NULL;                                                           \
+    gs_catch_floor = gs_ncatch;                                                    \
+    gs_check_top = -1;                                                             \
+    gs_unwinding = 0;                                                              \
+    gs_fs_depth = 1;
+#define GS_FS_TRAP_LEAVE()                                                         \
+    (gs_stks = gs_fs_stks_, gs_nstks = gs_fs_nstks_, gs_fs_entry_limit = gs_fs_elim_, \
+     GS_SET_STACK_LIMIT(gs_fs_lim_), gs_onst_head = gs_fs_on_, gs_catch_floor = gs_fs_floor_, \
+     gs_ncatch = gs_fs_ncatch_, gs_check_top = gs_fs_ctop_, gs_ndefer = gs_fs_ndefer_,      \
+     gs_unwind_floor = gs_fs_ufloor_, gs_unwinding = gs_fs_unw_, gs_fs_depth = gs_fs_depth_)
+
+/* The trap block: as many data stacks as the main block, reserved as the
+   program starts (when it has a trap fn). */
+static GS_UNUSED void gs_fs_trap_block(int64_t n) {
+    gs_stack *s = gs_stks;
+    int64_t k = gs_nstks;
+    gs_stack_block(n);
+    gs_fs_trap_stks = gs_stks;
+    gs_fs_trap_nstks = gs_nstks;
+    gs_stks = s;
+    gs_nstks = k;
+}
+
+/* ---- data stack regions ---- */
+static size_t gs_fs_reserve;
+static size_t gs_fs_hi0;
+
+GS_API void gs_register_syms(const gs_fn_sym *syms, int64_t count) {
+    (void)syms;
+    (void)count;
+}
+GS_API int64_t gs_hardware_threads(void) { return 1; }
+
+GS_API void gs_rt_start(int argc, char **argv, uint64_t reserve, uint64_t gap, uint64_t budget,
+                        int64_t mainregions, int64_t workerregions) {
+    (void)argc;
+    (void)argv;
+    (void)gap;
+    (void)budget;
+    (void)workerregions;
+    gs_fs_reserve = (size_t)((reserve + 4095) & ~4095ull);
+    if (mainregions > 0 && (uint64_t)mainregions > (gs_fs_hi - gs_fs_lo) / gs_fs_reserve)
+        gs_panic("GS_FS_POOL holds fewer data stacks of GS_STACK_RESERVE bytes than the program needs");
+    gs_fs_hi0 = gs_fs_hi;
+    gs_fs_entry_limit = GS_SP() - GS_FS_HOST_STACK + GS_FS_SLOP;
+    GS_SET_STACK_LIMIT(gs_fs_entry_limit);
+}
+GS_API uint8_t *gs_reserve_region(gs_stack *stack) {
+    if (gs_fs_hi - gs_fs_lo < gs_fs_reserve) gs_panic("GS_FS_POOL has no room for another data stack");
+    gs_fs_hi -= gs_fs_reserve;
+    stack->end = gs_fs_pool + gs_fs_hi + gs_fs_reserve - GS_FS_DS_SLACK;
+    return gs_fs_pool + gs_fs_hi;
+}
+GS_API void gs_stack_stats(int64_t stacks) { (void)stacks; }
+GS_API void gs_release_regions(void) { gs_fs_hi = gs_fs_hi0; }
+GS_API void gs_rt_stop(void) { gs_fs_hi = gs_fs_hi0; }

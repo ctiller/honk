@@ -51,7 +51,9 @@ pub const RUNTIME_H_DEFS: &str = r#####"
 #define _DEFAULT_SOURCE 1
 #endif
 
-#ifndef GS_EMBEDDED_JIT
+/* GS_FREESTANDING (honkc's --freestanding) declares its own C surface
+   before this, from the compiler's freestanding headers only. */
+#if !defined(GS_EMBEDDED_JIT) && !defined(GS_FREESTANDING)
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>

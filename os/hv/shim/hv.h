@@ -15,4 +15,5 @@ __attribute__((noreturn)) void hv_exit_qemu(u8 status);
 __attribute__((noreturn)) void hv_panic(const char *msg);
 u64 rdtsc(void);
 u64 host_setup(u64 host_vmcb, u64 hsave);
+void svm_enter(u64 vmcb_pa, u64 *regs, u64 host_pa);
 #endif

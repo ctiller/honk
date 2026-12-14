@@ -1,8 +1,8 @@
 #!/bin/sh
 # Builds the hypervisor's UEFI image, $OUT/esp/EFI/BOOT/BOOTX64.EFI: honkc
-# compiles the Honk sources to C against its separate runtime, and clang
-# builds that, the kernel runtime (krt/) and the boot shim (shim/)
-# freestanding for the UEFI target, linked by lld-link.
+# compiles the Honk sources to one freestanding C file with its runtime in
+# it, and its header (language §7.11, docs/findings/freestanding-mode.md), and clang builds that
+# and the boot shim (shim/) for the UEFI target, linked by lld-link.
 #   HC     a honkc binary (required)
 #   OUT    where the build goes (default target/os-hv under the repository)
 #   CC     clang (default clang), LLD lld-link (default lld-link)
@@ -17,21 +17,16 @@ CC=${CC:-clang}
 LLD=${LLD:-lld-link}
 mkdir -p "$OUT/esp/EFI/BOOT"
 CAP=${CAP-systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0}
-$CAP timeout 300 "$HC" build --trust=unverified --stdlib "$root/stdlib" "$here/main.honk" -o "$OUT/hv.c"
-# runtime.h as honkc emitted it, for the kernel runtime's declarations
-ver=$(sed -n 's/^#define GS_RUNTIME_VERSION //p' "$OUT/hv.c")
-{
-    echo "#define GS_RUNTIME_VERSION $ver"
-    sed -n '/^\/\* ==== runtime.h ==== \*\//,/^\/\* ==== runtime_ext.h ==== \*\//p' "$OUT/hv.c" | sed '$d'
-} > "$OUT/gs_rt.h"
+$CAP timeout 300 "$HC" build --freestanding --trust=unverified --stdlib "$root/stdlib" \
+    --header "$OUT/hv_honk.h" "$here/main.honk" -o "$OUT/hv.c"
 RES=$($CC -print-resource-dir)/include
 CF="-target x86_64-unknown-windows -ffreestanding -fno-stack-protector -mno-red-zone
-    -mgeneral-regs-only -fshort-wchar -fno-builtin -O2 -nostdinc -isystem $RES
-    -isystem $here/krt/include -I$OUT"
+    -mgeneral-regs-only -fshort-wchar -fno-builtin -O2 -nostdinc -isystem $RES -I$OUT"
 $CC $CF -Wall -c "$here/shim/main.c" -o "$OUT/main.obj"
 $CC $CF -Wall -c "$here/shim/hw.c" -o "$OUT/hw.obj"
-$CC $CF -Wall -Wno-unused-function -c "$here/krt/krt.c" -o "$OUT/krt.obj"
-# honkc's C main is renamed: the shim calls it as language §7.11's honk_init
-$CC $CF -Dmain=honk_main "-DGS_STACK_RESERVE=(4ull<<20)" -w -c "$OUT/hv.c" -o "$OUT/hv.obj"
+# The shim's 1 MiB stack is Honk's, less what the shim uses: the export
+# and trap fns' native stack limits (honkc's freestanding runtime).
+$CC $CF "-DGS_FS_HOST_STACK=(960u << 10)" "-DGS_FS_TRAP_STACK=(512u << 10)" -w \
+    -c "$OUT/hv.c" -o "$OUT/hv.obj"
 $LLD /subsystem:efi_application /entry:efi_main /nodefaultlib \
-    "/out:$OUT/esp/EFI/BOOT/BOOTX64.EFI" "$OUT/main.obj" "$OUT/hw.obj" "$OUT/krt.obj" "$OUT/hv.obj"
+    "/out:$OUT/esp/EFI/BOOT/BOOTX64.EFI" "$OUT/main.obj" "$OUT/hw.obj" "$OUT/hv.obj"

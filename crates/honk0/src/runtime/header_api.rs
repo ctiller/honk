@@ -345,6 +345,9 @@ static GS_UNUSED uint64_t gs_f2uchk(double d, int f32, const char *file, int lin
 
 typedef struct {
     uint8_t *top;
+#ifdef GS_FREESTANDING
+    uint8_t *end;   /* the region's end: growth past it fails Check::capacity */
+#endif
 } gs_stack;
 
 /* The program defines what goose.h gives C compiled on its own (gs_stack

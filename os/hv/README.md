@@ -3,12 +3,17 @@
 A vertical slice through [DESIGN.md](../DESIGN.md): a UEFI shim starts a
 Honk hypervisor, and the hypervisor boots an unmodified Linux kernel under
 AMD SVM to a busybox shell. Craig asked for it on 2026-12-13: "bring up the
-hypervisor and linux booting". Where the language had no answer, the
-slice took a stand-in and logged a finding:
+hypervisor and linux booting". It uses the language forms honkc gained for
+his answers of 2026-12-14, each logged for audit:
 
-* [kernel-runtime-stand-in](../../docs/findings/kernel-runtime-stand-in.md)
-* [hardware-memory-stand-in](../../docs/findings/hardware-memory-stand-in.md)
-* [hardware-entry-stand-in](../../docs/findings/hardware-entry-stand-in.md)
+* [freestanding-mode](../../docs/findings/freestanding-mode.md): honkc
+  builds the hypervisor and its runtime as one C unit.
+* [trap-fn](../../docs/findings/trap-fn.md): VM exits, the host's timer
+  and host exceptions enter the hypervisor as `trap fn`s.
+* [phys-mem](../../docs/findings/phys-mem.md): memory the shim set aside
+  is mapped through `phys::PhysMem` by physical address.
+* [data-stack-capacity-check](../../docs/findings/data-stack-capacity-check.md):
+  a data stack's exhaustion fails `Check::capacity`.
 
 ## Running it
 
@@ -34,13 +39,15 @@ the CPU back.
 * [shim/](shim/) (C, assembly): loads `vmlinuz` and `initrd` from the boot
   volume, takes memory, leaves boot services, and sets up the host CPU:
   interrupt table, x2APIC TSC-deadline timer, SVM. It holds the externs of
-  [hw.honk](hw.honk), including VMRUN.
-* [krt/](krt/) (C): the runtime honkc's C links to, over a fixed pool.
-* Honk: [main.honk](main.honk) builds nested paging and the permission
-  maps ([vmcb.honk](vmcb.honk)) and loads Linux by its 64-bit boot
-  protocol ([linux.honk](linux.honk)). It then runs the exit loop
-  ([exits.honk](exits.honk)): CPUID filtered, MSR writes mostly dropped,
-  port I/O, HLT, and interrupts offered through V_IRQ. The guest's devices
+  [hw.honk](hw.honk), the VMRUN loop, and the interrupt and exception stubs
+  that enter the trap fns.
+* Honk: [main.honk](main.honk)'s export `hv_boot` builds nested paging
+  and the permission maps ([vmcb.honk](vmcb.honk)) and loads Linux by its
+  64-bit boot protocol ([linux.honk](linux.honk)). Its trap fn `hv_exit`
+  handles each exit ([exits.honk](exits.honk)): CPUID filtered, MSR writes
+  mostly dropped, port I/O, HLT, and interrupts offered through V_IRQ.
+  Between entries the hypervisor's state is its `to_bytes` image in the
+  shim's state pages. The guest's devices
   are an 8259 pair ([pic.honk](pic.honk)), an 8254 ([pit.honk](pit.honk)),
   a 16550A on the host's serial port ([uart.honk](uart.honk)), and a clock
   ([ports.honk](ports.honk)).
@@ -60,12 +67,10 @@ the CPU back.
 * The privileged instructions sit in C and assembly stubs behind ordinary
   `extern fn`s performing `Foreign` ([hw.honk](hw.honk)): the first route
   of [privileged-instructions](../../docs/findings/privileged-instructions.md),
-  without its trusted `/ {}` row. Language §7.10 already allows that, so
-  it needs no stand-in.
+  without its trusted `/ {}` row. Language §7.10 already allows that.
+* It decodes and re-encodes its whole state at every exit, which a
+  handover needs but a fast path would not.
 * The guest's XCR0 (XSETBV is not intercepted) stays in the CPU while the
   host runs; the host uses no vector registers, so nothing depends on it.
-* honkc has no library build yet (language §7.11's `honk_init` and
-  `--header`), so `build.sh` renames honkc's C `main` to `honk_main`, and
-  the shim calls that as `honk_init` and declares `hv_run` by hand.
 * Ubuntu's kernel boots with `acpi=off noapic nolapic`: the guest has no
   APIC, ACPI, PCI or virtio, so no disk or network (milestone 5).

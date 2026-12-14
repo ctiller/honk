@@ -23,6 +23,9 @@ typedef struct { uint8_t *data; int64_t len; } sl_u8;
    the header's count grows. */
 static GS_UNUSED void gs_bld_append(gs_rref b, const void *p, int64_t n) {
     if (n <= 0) return;
+#ifdef GS_FREESTANDING
+    GS_FS_NEED(b.stk, b.stk->top, n);
+#endif
     memcpy(b.stk->top, p, (size_t)n);
     b.stk->top += n;
     b.hdr->len += n;
