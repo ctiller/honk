@@ -75,46 +75,45 @@ interpolated UVs. Simulated absence of `fullDrawIndexUint32` returned `NoDevice`
 without leaks.
 
 The complete example is `honkc/be/shader/testdata/graphics/render.honk`.
+
 ## Godot 4.7.2 canvas
 
 The [offscreen port](../../ports/godot/README.md) supports Node2D transforms,
 relative node paths, reparenting, visibility, modulation, Y and Z sorting,
 pixel snapping, solid geometry and Sprite2D frames and regions.
-CanvasLayer supports independent stacking, visibility, transforms and
-viewport following. Each canvas supports one visible CanvasModulate
-after texture sampling. Competing modulators are unsupported.
+CanvasLayer controls stacking, visibility, transforms and viewport following.
+Each canvas supports one visible CanvasModulate after texture sampling.
 
-Camera2D supports both anchor modes, signed zoom, offset, optional rotation,
-rectangular limits and viewport snapping. Use `make_current` to switch and
-`set_camera` to edit settings. Disabling or detaching the active camera selects
-the first enabled camera in tree order. With none, the view is identity.
-`current_view` returns the unsnapped transform and screen center.
+Static Polygon2D meshes support concave contours, indexed faces, internal
+vertices, inversion, vertex colors, transformed UVs and PNG or AtlasTexture
+sampling. Skeletal deformation and runtime mesh edits are unsupported.
 
-For one initially current camera, call `advance_camera` with the viewport
-size and a fixed delta before the first draw and each subsequent tick.
-This supports drag margins and offsets, position and rotation smoothing
-and smoothed limits. Edit one setting at a time. Set the `zoom_write`
-argument to true for a repeated zoom assignment. Automatic scheduling,
-switching during smoothing, physics interpolation and custom viewports
-are outside this subset.
+Camera2D supports both anchors, signed zoom, offset, rotation, limits and
+snapping. Use `make_current` to switch and `set_camera` to edit. Disabling
+or detaching the active camera selects the first enabled one in tree
+order or restores identity. `current_view` returns the unsnapped view and center.
 
-Parallax2D supports camera tracking, limits, autoscroll and nested repeat
-sources. Use `begin_scroll` and `finish_scroll` for fixed ticks with a camera
-under a scrolling ancestor. Extra repeated geometry is limited to 128 MiB
-per frame.
+For one initially current camera, `advance_camera` supports drag margins,
+offsets and smoothing of position, rotation and limits. Supply the viewport
+size and fixed delta before each draw. Edit one setting per tick, passing
+`zoom_write` for repeated zoom assignments. Automatic scheduling, switching
+during smoothing, physics interpolation and custom viewports are unsupported.
 
-The camera, layer and parallax code is idiomatic Honk that matches Honk's specs. The
-`TransformMath` capability isolates single-precision trigonometry and
-square roots. Its host handler uses `Foreign` to call libm. The standard
-`math` module still lacks the Math capability specified in language §12.2.
+Parallax2D supports tracking, limits, autoscroll and nested repeats.
+Use `begin_scroll` and `finish_scroll` for fixed ticks under a scrolling
+ancestor. Extra geometry is limited to 128 MiB per frame.
+
+The camera, layer, parallax and polygon code is idiomatic Honk that matches
+Honk's specs. `TransformMath` handles f32 trigonometry and square roots
+through `Foreign` calls to libm. Standard `math` still lacks the Math
+capability specified in language §12.2.
 
 AnimatedSprite2D supports a local SpriteFrames subresource with named
 animations, PNG textures, atlas views or null frames, relative durations and
 one-shot, linear or ping-pong playback. Set `sprite_frames` before the
 animation, autoplay and frame properties. Instantiation applies autoplay.
-The caller advances each player with a nonnegative delta and receives
-ordered frame, animation, loop and finish signals. Runtime edits to the
-library, reentrant callbacks and automatic scene scheduling are unsupported.
+Advance players by nonnegative deltas for ordered frame, animation, loop
+and finish signals. Library edits and reentrant callbacks are unsupported.
 
 Sprite2D and AnimatedSprite2D can share nested local AtlasTexture views
 of a PNG. Regions and margins support nonnegative extents. Source
@@ -140,15 +139,15 @@ The [fingerprinter](../../ports/godot/fingerprint.py) pairs Vulkan devices by
 name. Its Godot oracle uses the mobile renderer and native scene loader.
 It compares four world points (local for CanvasLayer) and every byte of a
 32×32 RGBA8 frame. Playback checks include clip, frame, progress, speed,
-playing flag and signals at 125 ms ticks and between edits. The 2,358
+playing flag and signals at 125 ms ticks and between edits. The 2,678
 camera observations cover selection, canvas transform, center and four
-screen points after explicit scroll updates, including 325 layer frames.
+screen points after explicit scroll updates, including 325 layer and 320 polygon frames.
 At 125 ms intervals, 679 motion samples include target and rotation.
 894 frames add 1,964 parallax records covering positions, offsets, repeats
 and processing state. Camera edits use initial depth-first order. See the
 [run instructions](../../ports/godot/README.md#checks).
 
-All 2706 frames from 231 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 3026 frames from 295 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping uses compensated binary32 dot products
 to approximate the mobile renderer's fused operations. Other rounding
 orders and extreme scales can change coverage near half-pixel boundaries.
@@ -163,5 +162,5 @@ Other devices and arbitrary fractional UVs can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `02af9d9664d17943d5b0ab7ad4456e26400336db93fe5b8236917b1e85da15ed` |
-| NVIDIA RTX 4090 Laptop | `2ce9f9b580cedb229522786797123c89635b61e412da5fb28aff57b9d47a033d` |
+| Intel Iris Xe | `c42342ab4b7c17d91cfa579f04637b7e73d94469dbfd996e45de040c314e8846` |
+| NVIDIA RTX 4090 Laptop | `d9a1344dd885b866cec62fd5fd8dfa85c7a95abcb4f1124b8af11e42aa8534d0` |
