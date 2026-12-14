@@ -146,6 +146,102 @@ verified(abortfree) fn fixed_sample(value: f32) -> f32 / {} {
     let units: f32 = scaled as! u32;
     units / 65535.0f32
 }
+// The two HDR profiles align texels to a shared exponent before
+// weighting. At equal weights, a channel of 1 next to cancelling
+// powers of two disappears at 2^28 on RTX and 2^32 on Iris Xe.
+verified(abortfree) fn hdr_abs(v: f32) -> f32 / {} {
+    if v < 0.0f32 {
+        -v
+    } else {
+        v
+    }
+}
+verified(abortfree) fn hdr_max(a: f32, b: f32) -> f32 / {} {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+verified(abortfree) fn align_texel(value: f32, step: f32) -> f32 / {} {
+    let magnitude = hdr_abs(value);
+    let bias = step * 8388608.0f32;
+    if magnitude >= bias {
+        return value;
+    }
+    // At this bias, adjacent binary32 values are exactly one step
+    // apart. Correct upward rounding to truncate the magnitude.
+    let rounded = (bias + magnitude) - bias;
+    let aligned = if rounded > magnitude {
+        rounded - step
+    } else {
+        rounded
+    };
+    if value < 0.0f32 {
+        -aligned
+    } else {
+        aligned
+    }
+}
+
+// Carry the low part of each product and sum through cancellation.
+verified(abortfree) fn hdr_product(value: f32, weight: f32, step: f32) -> f32[2] / {} {
+    let a = align_texel(value, step);
+    let product = a * weight;
+    let ah = canvas::high_part(a);
+    let al = a - ah;
+    let wh = canvas::high_part(weight);
+    let wl = weight - wh;
+    let error = (((ah * wh - product) + ah * wl) + al * wh) + al * wl;
+    [product, error]
+}
+verified(abortfree) fn hdr_sum(a: f32[2], b: f32[2]) -> f32[2] / {} {
+    let sum = a[0] + b[0];
+    let error = canvas::sum_residue(a[0], b[0], sum) + (a[1] + b[1]);
+    [sum, error]
+}
+// A zero-weight neighbor cannot set the exponent for a sample at
+// a texel center or on an axis shared by two texels.
+verified(abortfree) fn hdr_source(value: f32, weight: f32) -> f32 / {} {
+    if weight == 0.0f32 {
+        return 0.0f32;
+    }
+    value
+}
+verified(abortfree) fn hdr_channel(a: f32, b: f32, c: f32, d: f32, weights: f32[4], fixed: u32) -> f32 / {} {
+    let v0 = hdr_source(a, weights[0]);
+    let v1 = hdr_source(b, weights[1]);
+    let v2 = hdr_source(c, weights[2]);
+    let v3 = hdr_source(d, weights[3]);
+    let peak = hdr_max(hdr_max(hdr_abs(v0), hdr_abs(v1)), hdr_max(hdr_abs(v2), hdr_abs(v3)));
+    // Leave room for the 4097 multiplier in high_part.
+    let large = peak > 8.0e34f32;
+    let scale: f32 = if large {
+        0.0001220703125f32
+    } else {
+        1.0f32
+    };
+    let precision: f32 = if fixed == 0u32 {
+        0.00390625f32
+    } else {
+        0.0625f32
+    };
+    let base: f32 = peak * scale * precision;
+    // The next binary32 value above 2^-24 advances a positive normal
+    // significand by one ULP when multiplied by it and added back.
+    let epsilon: f32 = 5.960465188081798e-8f32;
+    let step = (base + base * epsilon) - base;
+    let top = hdr_sum(hdr_product(v0 * scale, weights[0], step), hdr_product(v1 * scale, weights[1], step));
+    let bottom = hdr_sum(hdr_product(v2 * scale, weights[2], step), hdr_product(v3 * scale, weights[3], step));
+    let total = hdr_sum(top, bottom);
+    let value = total[0] + total[1];
+    if large {
+        value * 8192.0f32
+    } else {
+        value
+    }
+}
+
 verified(abortfree) fn sample_canvas(data: const f32[4][:], uv: f32[2], image: u32[4], mode: u32, fixed: u32) -> f32[4] / {} {
     let large = image[1] > 8192u32 || image[2] > 8192u32;
     let u = address(uv[0], image[1], mode, fixed, large);
@@ -163,10 +259,8 @@ verified(abortfree) fn sample_canvas(data: const f32[4][:], uv: f32[2], image: u
     let b = texel(data, top + x.high);
     let c = texel(data, bottom + x.low);
     let d = texel(data, bottom + x.high);
+    let hdr = (image[3] & 32u32) != 0u32;
     let product = x.weight * y.weight;
-    // Float textures retain negative and overbright channels until
-    // modulation. Only RGBA8 rounds the filtered sample to 16 bits.
-    let normalized = fixed != 0u32 && (image[3] & 32u32) == 0u32;
     let wd = if fixed == 0u32 {
         product
     } else {
@@ -175,11 +269,18 @@ verified(abortfree) fn sample_canvas(data: const f32[4][:], uv: f32[2], image: u
     let wb = x.weight - wd;
     let wc = y.weight - wd;
     let wa = 1.0f32 - wb - wc - wd;
+    if hdr {
+        let weights: f32[4] = [wa, wb, wc, wd];
+        return [hdr_channel(a[0], b[0], c[0], d[0], weights, fixed),
+            hdr_channel(a[1], b[1], c[1], d[1], weights, fixed),
+            hdr_channel(a[2], b[2], c[2], d[2], weights, fixed),
+            hdr_channel(a[3], b[3], c[3], d[3], weights, fixed)];
+    }
     let color: f32[4] = [a[0] * wa + b[0] * wb + c[0] * wc + d[0] * wd,
         a[1] * wa + b[1] * wb + c[1] * wc + d[1] * wd,
         a[2] * wa + b[2] * wb + c[2] * wc + d[2] * wd,
         a[3] * wa + b[3] * wb + c[3] * wc + d[3] * wd];
-    if normalized {
+    if fixed != 0u32 {
         return [fixed_sample(color[0]), fixed_sample(color[1]), fixed_sample(color[2]), fixed_sample(color[3])];
     }
     color

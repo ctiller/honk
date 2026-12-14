@@ -73,16 +73,28 @@ def add_curve_cases(camera):
                 ("rotation", 1, -1, 0)], f"curve_{shape}")
 
 
-def add_ramp_cases(camera):
+def add_ramp_cases(camera, playback, tick):
     shapes = [f"{fill}{repeat}" for fill in ("linear", "radial", "square", "conic") for repeat in range(3)]
     shapes.extend(["defaults", "row", "unit", "column", "collapsed", "empty", "single",
                    "placeholder", "null", "step", "lab", "light", "rgba", "hdr",
                    "hdr_row", "hdr_nearest", "atlas", "shared", "polygon", "stroke"])
-    for shape in shapes:
+    def ramp(shape):
         for flags in range(4):
             camera(f"ramp {shape} {flags}", flags, [
                 ("position", 1, 12, 13), ("position", 1, 21, 17), ("scale", 1, -1, 1),
                 ("rotation", 1, -1, 0)], f"ramp_{shape}")
+
+    for shape in shapes:
+        ramp(shape)
+    for snap in range(4):
+        playback("ramp_frames", "First", snap, [("play", 8, 0, "default"), tick, tick, tick], f" {snap}")
+    # Exercise rounding of the same HDR texels at two scales. Both
+    # include blended results close to a change in the green byte.
+    ramp("scaled")
+    ramp("fractional")
+    ramp("cancel")
+    ramp("rows")
+    ramp("center")
 
 
 def check_meshes(corpus, ref, stride):
@@ -124,6 +136,9 @@ def check_meshes(corpus, ref, stride):
             if min(pixels[3::4]) != 255 or len(set(pixels[::4])) < 100:
                 raise AssertionError(f"missing linear samples {frame}")
     if ramps:
+        for name, x, y in (("cancel", 15, 15), ("rows", 16, 16), ("center", 15, 15)):
+            if ramps[name][(y * 32 + x) * 4] != 64:
+                raise AssertionError(f"lost HDR contribution in {name}")
         for snap in range(4):
             i = corpus.index(f"playback First (ramp_frames) {snap}")
             a, b, c, d, e = (ref[j * stride + 32:(j + 1) * stride] for j in range(i, i + 5))

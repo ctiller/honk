@@ -111,10 +111,10 @@ Use `begin_scroll` and `finish_scroll` for fixed ticks under a scrolling
 ancestor. Extra geometry is limited to 128 MiB per frame.
 
 Camera, layer, parallax, polygon, line, gradient, texture, curve and
-sampling code is idiomatic Honk that matches Honk's specs. Loading uses
-`TransformMath` for trigonometry and square roots and `ColorMath` for powers
-and cube roots. Both host handlers use `Foreign`. Standard `math` lacks
-the Math capability from §12.2.
+sampling code, including the shaders, is idiomatic Honk that matches
+Honk's specs. Loading uses `TransformMath` for trigonometry and square
+roots and `ColorMath` for powers and cube roots. Both host handlers use
+`Foreign`. Standard `math` lacks the Math capability from §12.2.
 
 AnimatedSprite2D supports local SpriteFrames with named clips, relative
 durations, null frames and one-shot, linear or ping-pong playback.
@@ -145,30 +145,30 @@ The [fingerprinter](../../ports/godot/fingerprint.py) pairs GPUs by name
 with Godot's mobile renderer and native loader. It compares four world
 points (local for CanvasLayer) and exact 32×32 RGBA8 frames. The 115 playback
 records cover clip, frame, progress, speed, playing flag and signals at
-125 ms ticks and between edits. The 4,718
-camera observations cover selection, canvas transform, center and four
+125 ms ticks and between edits. The 4,818 camera observations cover selection, canvas transform, center and four
 screen points after scroll updates, including 325 layer, 360 polygon,
-640 gradient texture and 1,360 line frames (420 gradients, 520 curves).
+740 gradient texture and 1,360 line frames (420 gradients, 520 curves).
 At 125 ms intervals, 679 motion samples include target and rotation.
 894 frames add 1,964 parallax records covering positions, offsets, repeats
 and processing state. Camera edits use initial depth-first order. See the
 [run instructions](../../ports/godot/README.md#checks).
 
-All 5144 frames from 765 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 5244 frames from 785 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping uses compensated binary32 dot products
 to approximate the mobile renderer's fused operations. Other rounding
 orders and extreme scales can change coverage near half-pixel boundaries.
 
-The 48 nearest grids compare 49,152 samples across clamp, repeat and mirror.
-Ten linear grids check 10,240 samples across mirrored tiles and tinted ramps.
+48 nearest grids compare 49,152 samples across clamp, repeat and mirror.
+Ten linear grids check 10,240 samples on mirrored tiles and tinted ramps.
 `canvas::filter_precision(session.vendor_id)` selects the empirical profile.
 RTX rounds UVs down to 21 fractional bits, or 22 if either dimension exceeds
 8192. Iris Xe (the default) truncates toward zero to 22. Both use eight fractional
 bits per linear weight. RTX also rounds their product to eight bits
 and the filtered RGBA8 sample to 16 bits per channel before tinting.
-Other devices and interpolated UVs near boundaries can differ.
+HDR filtering uses a shared exponent and compensated sums. Other devices,
+UV boundaries and rounding ties can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `642c815b15a09f5900b011e0725b7aaffc4ada55ed31ec4ce0097bf2c4d3edd6` |
-| NVIDIA RTX 4090 Laptop | `a2c215eb732716cbd8933e0354d7809a318de0d050849024233e5e6fe21358ab` |
+| Intel Iris Xe | `8bd727fcaafde6d4dc10d718e8b7b5962a29351c244dd41841c0be9549909664` |
+| NVIDIA RTX 4090 Laptop | `1d0bf5e788604a7728f3a6ae6d51a9e0f8f6f2a5a0717fe3565a29ff8601442f` |

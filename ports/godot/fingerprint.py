@@ -570,9 +570,7 @@ def cases():
     add_line_cases(camera, scene)
     add_gradient_cases(camera)
     add_curve_cases(camera)
-    add_ramp_cases(camera)
-    for snap in range(4):
-        playback("ramp_frames", "First", snap, [("play", 8, 0, "default"), tick, tick, tick], f" {snap}")
+    add_ramp_cases(camera, playback, tick)
     return result, frames
 
 
