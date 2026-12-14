@@ -601,7 +601,7 @@ def compare(names, ref, got):
                 raise AssertionError(f"{name}: pixel ({pos // 4 % 32},{pos // 128}) {'RGBA'[pos % 4]} Godot={x} Honk={y}")
 
 
-def reference(godot, work, corpus, index):
+def reference(godot, work, corpus, index, commands):
     oracle = work / f"godot-{index}.bin"
     trace = work / f"trace-{index}.bin"
     cameras = work / f"cameras-{index}.bin"
@@ -631,7 +631,7 @@ def reference(godot, work, corpus, index):
     if len(images) != 3:
         raise AssertionError("expected two different images and an empty animation frame")
     print(f"Godot {VERSION} device {index} {names[0]} {hashlib.sha256(ref).hexdigest()}", flush=True)
-    views = camera_records(corpus, cameras.read_bytes())
+    views = camera_records(corpus, cameras.read_bytes(), commands)
     check_controls(corpus, views, ref, RECORD)
     if {struct.unpack_from("<i", data)[0] for data in views.values()} != {-1, 0, 1, 2, 3, 6, 7}:
         raise AssertionError("missing camera handoff")
@@ -674,7 +674,7 @@ def main():
         project(godot, work)
         (work / "cases.bin").write_bytes(struct.pack("<I", len(corpus)) + b"".join(corpus.values()))
         # Godot orders adapters independently of the native Vulkan loader.
-        name, ref, supported = reference(godot, work, frames, 0)
+        name, ref, supported = reference(godot, work, frames, 0, corpus)
         references = {name: ref}
         for opt in args.opt or range(3):
             exe = work / "canvas.exe"
@@ -695,7 +695,7 @@ def main():
                 if not name or len(matches) != 1:
                     raise RuntimeError(f"ambiguous or missing Godot adapter {name!r} in {supported}")
                 if name not in references:
-                    actual, ref, _ = reference(godot, work, frames, matches[0])
+                    actual, ref, _ = reference(godot, work, frames, matches[0], corpus)
                     if name != actual:
                         raise RuntimeError(f"Godot selected {actual!r}, expected {name!r}")
                     references[name] = ref
@@ -703,7 +703,7 @@ def main():
                     run(["spirv-val", "--target-env", "vulkan1.1", work / f"{stage}.spv"], work)
                 got = output.read_bytes()
                 expected, records, views = references[name]
-                actual = camera_records(frames, cameras.read_bytes())
+                actual = camera_records(frames, cameras.read_bytes(), corpus)
                 for frame, data in views.items():
                     if actual[frame] != data:
                         raise AssertionError(f"{frame} view Godot={data.hex()} Honk={actual[frame].hex()}")

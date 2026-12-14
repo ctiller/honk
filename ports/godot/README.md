@@ -5,7 +5,8 @@ subset, reference version, comparison results and limits.
 
 ## Scene and drawing code
 
-* [SceneTree](scene.honk), [Node2D](node_2d.honk) and [frame traversal](tree.honk)
+* [SceneTree](scene.honk), [Node2D](node_2d.honk), [world transforms](world.honk)
+  and [frame traversal](tree.honk)
 * [Parallax2D scrolling and repeat grids](parallax.honk) and [camera notifications](scroll.honk)
 * [Polygon2D meshes](polygon.honk), [triangulation](triangulate.honk) and [polygon loader](polygon_text.honk)
 * [Line2D strokes, caps and joins](line.honk) and [mesh comparisons](mesh_cases.py)
