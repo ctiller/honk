@@ -64,7 +64,8 @@ def add_gradient_cases(camera):
 def add_curve_cases(camera):
     shapes = ["cubic", "bake1", "bake2", "bake5", "bake1000", "empty", "single",
               "taper", "caps", "stretch", "tile", "boxes", "domain", "duplicate",
-              "linear", "resize", "negative", "loop", "bevel", "round", "pinch", "instances"]
+              "linear", "resize", "negative", "loop", "bevel", "round", "pinch", "instances",
+              "fields", "modes", "moved", "trailing"]
     for shape in shapes:
         for flags in range(4):
             camera(f"curve {shape} {flags}", flags, [
@@ -106,6 +107,8 @@ def check_meshes(corpus, ref, stride):
     if curves:
         if len({curves[k] for k in ("bake1", "bake2", "bake5", "cubic", "domain")}) != 5:
             raise AssertionError("missing curve resolution or domain effects")
+        if len({curves[k] for k in ("fields", "modes", "moved", "trailing")}) != 4:
+            raise AssertionError("missing distinct curve field edits")
     if gradients:
         for mode in ("linear", "constant", "cubic"):
             images = {gradients[f"{mode}_{space}"] for space in ("srgb", "linear", "oklab")}
