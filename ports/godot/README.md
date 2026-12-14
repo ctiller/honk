@@ -16,7 +16,7 @@ subset, reference version, comparison results and limits.
   and [gradient loader](gradient_text.honk)
 * [CanvasLayer transforms and viewport following](canvas_layer.honk)
 * [Control and ColorRect](control.honk), [layout traversal](control_layout.honk), [property loader](control_text.honk),
-  [layout traces](control_trace.honk) and [UI comparisons](control_cases.py)
+  [viewport clipping](clipping.honk), [layout traces](control_trace.honk) and [UI comparisons](control_cases.py)
 * [CanvasItemMaterial examples](fixtures/material) and [Vulkan blend pipelines](../../stdlib/std/graphics/vulkan/pipeline.honk)
 * [Camera2D view, limits and snapping](camera.honk)
 * [Transform math capability and host handler](transform_math.honk)

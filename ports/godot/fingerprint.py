@@ -77,7 +77,7 @@ def cases():
                   "drag-x", "drag-y", "layer", "follow", "ratio", "layer-offset",
                   "scroll", "screen", "repeat-size", "repeat-times", "auto", "follow-view",
                   "ignore-camera", "scroll-scale", "begin", "end", "size", "pivot", "pivot-ratio",
-                  "edge", "anchor-edge", "direction", "grow")
+                  "edge", "anchor-edge", "direction", "grow", "clip-contents")
 
     def node(commands, owner=0, local=IDENTITY, mod=WHITE, own=WHITE,
              visible=True, z=0, relative=True, behind=False, y_sort=False, layer=1, filtering=1, repeat=0):
@@ -633,7 +633,9 @@ def reference(godot, work, corpus, index, commands):
     print(f"Godot {VERSION} device {index} {names[0]} {hashlib.sha256(ref).hexdigest()}", flush=True)
     views = camera_records(corpus, cameras.read_bytes(), commands)
     check_controls(corpus, views, ref, RECORD)
-    if {struct.unpack_from("<i", data)[0] for data in views.values()} != {-1, 0, 1, 2, 3, 5, 6, 7}:
+    handoffs = {struct.unpack_from("<i", data)[0] for frame, data in views.items()
+                if not frame.startswith("camera clipping ")}
+    if handoffs != {-1, 0, 1, 2, 3, 5, 6, 7}:
         raise AssertionError("missing camera handoff")
     edge = corpus.index("camera root 2") * RECORD + 32 + (20 * 32 + 24) * 4
     if ref[edge:edge + 4] != bytes([255, 0, 255, 255]):

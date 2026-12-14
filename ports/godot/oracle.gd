@@ -166,6 +166,7 @@ func edit(file: FileAccess, items: Array) -> Node:
         48:
             (node as Control).grow_horizontal = a
             (node as Control).grow_vertical = b
+        49: (node as Control).clip_contents = a != 0
         _: quit(1)
     return node
 

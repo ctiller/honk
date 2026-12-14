@@ -122,11 +122,40 @@ def add_control_cases(camera):
                               ("add", 4, 0, 0), ("wait", 3, 0, 0)])
                 camera(f"transfer {source} {mode} {override}", 128, edits, "control/transfer")
 
+    clips = {
+        "scissor": [("clip-contents", 2, 0, 0), ("clip-contents", 1, 0, 0),
+                    ("clip-contents", 2, 1, 0), ("clip-contents", 1, 1, 0),
+                    ("rotation", 1, 3, 0), ("scale", 2, -1, 2), ("position", 8, 21, 12),
+                    ("position", 1, -8, 8), ("size", 1, 0, 0), ("clip-contents", 1, 0, 0)],
+        "subpixel": [("edge", 0, 2, 23), ("edge", 0, 2, 24), ("edge", 0, 2, 32),
+                     ("position", 0, -2, 0), ("size", 0, 4, 8), ("position", 0, 31, 29),
+                     ("position", 0, 32, 32), ("clip-contents", 0, 0, 0)],
+        "sorted": [("edge", 0, 0, 30), ("y-sort", 0, 0, 0), ("y-sort", 0, 1, 0),
+                   ("size", 1, 0, 0), ("position", 1, 24, 21), ("clip-contents", 0, 0, 0),
+                   ("size", 1, 8, 8), ("clip-contents", 0, 1, 0), ("size", 0, 0, 0)],
+        "repeated": [("repeat-times", 0, 3, 0), ("rotation", 0, 2, 0), ("repeat-size", 0, 0, 7),
+                     ("scroll", 0, 3, 2), ("rotation", 1, 2, 0), ("repeat-size", 0, 0, 0)],
+    }
+    for shape, edits in clips.items():
+        for flags in (0, 1, 2, 3, 256, 259):
+            options = flags | 128 | (32 if shape == "repeated" else 0)
+            camera(f"clipping {shape} {flags}", options, edits, f"control/{shape}")
+    camera("clipping boundary 256", 128 | 256, [
+        ("reparent", 4, 0, 0), ("visible", 2, 0, 0), ("visible", 2, 1, 0),
+        ("position", 2, 32, 6), ("position", 2, 33, 6), ("reparent", 4, 3, 0),
+        ("visible", 2, 0, 0), ("reparent", 4, 0, 0)], "control/boundary")
+    camera("clipping early 256", 32 | 128 | 256, [
+        wait, ("scale", 2, 1, 1), wait, ("scale", 2, 2, 1), wait,
+        ("position", 3, -3, 1), ("scale", 2, 1, 1), wait,
+        ("y-sort", 2, 0, 0), ("scale", 2, 2, 1), wait], "control/early")
+
 
 def check_controls(corpus, views, ref, stride):
     counts = {"nested": 4, "pivot": 2, "rtl": 6, "limits": 4, "layers": 3, "presets": 17, "cached": 4}
     initial = {}
     for i, frame in enumerate(corpus):
+        if frame.startswith("camera clipping "):
+            check_clipping(frame, views[frame], ref[i * stride + 32:(i + 1) * stride])
         if frame.startswith(("camera scrolling ", "camera tracking ", "camera threshold ", "camera restore ")):
             check_scrolling(frame, views[frame], ref[i * stride + 32:(i + 1) * stride])
         if frame.startswith(("camera show ", "camera precision ", "camera reentry ")):
@@ -159,6 +188,59 @@ def check_controls(corpus, views, ref, stride):
     for shape in ("pivot", "nested"):
         if initial[shape, "0"] == initial[shape, "256"]:
             raise AssertionError(f"missing Control pixel snap in {shape}")
+
+
+def check_clipping(frame, trace, pixels):
+    words = frame.split()
+    shape, flags = words[2:4]
+    step = int(words[4]) if len(words) > 4 else 0
+    count = {"scissor": 6, "subpixel": 2, "sorted": 3, "repeated": 2, "boundary": 4, "early": 2}[shape]
+    if struct.unpack_from("<i", trace) != (8 if shape == "scissor" else -1,):
+        raise AssertionError(f"wrong camera in {frame}")
+    if struct.unpack_from("<I", trace, 68) != (count,):
+        raise AssertionError(f"missing clip controls in {frame}")
+    if shape in ("repeated", "early") and struct.unpack_from("<I", trace, 72 + 64 * count) != (1,):
+        raise AssertionError(f"missing repeat source in {frame}")
+    covered = sum(a != 0 for a in pixels[3::4])
+    if shape == "early":
+        # The control precedes its source until step 6. Its transformed
+        # width changes immediately, the space between copies one draw later.
+        widths = (14, 20, 16, 10, 14, 20, 20, 10, 10, 10, 20, 20)
+        if covered != widths[step] * 11:
+            raise AssertionError(f"wrong repeat basis during Y sorting in {frame}")
+    if shape == "boundary":
+        # A scissor rounded past the right edge keeps the active scissor.
+        # The spacer resets it only while touching the viewport. The
+        # overlay always begins with the whole viewport.
+        red = sum(pixel == (255, 0, 0, 255) for pixel in struct.iter_unpack("4B", pixels))
+        if red != (1024, 25, 25, 25, 1024, 25, 1024, 1024, 25)[step]:
+            raise AssertionError(f"wrong clip after a layer or offscreen item in {frame}")
+    if shape == "sorted" and flags == "256":
+        # The owner visits the half-pixel edge twice. With Y sorting
+        # disabled the window clips its child to its own 5 by 6 pixels.
+        if covered != (357, 336, 30, 336, 336, 336, 1024, 1024, 336, 0)[step]:
+            raise AssertionError(f"wrong Y-sort clipping in {frame}")
+    if flags != "0":
+        return
+    if shape == "subpixel" and covered != (10, 0, 10, 30, 10, 16, 3, 0, 1024)[step]:
+        raise AssertionError(f"wrong rounded bounds in {frame}")
+    if shape == "repeated" and step < 2 and covered != (24 * 27, 31 * 31)[step]:
+        raise AssertionError(f"wrong repeated bounds in {frame}")
+    if shape == "scissor":
+        def rgba(x, y):
+            pos = (32 * y + x) * 4
+            return tuple(pixels[pos:pos + 4])
+
+        if rgba(27, 26) != (255, 0, 255, 255):
+            raise AssertionError(f"layer inherited a clip in {frame}")
+        if step < 5:
+            green = (0, 255, 0, 255)
+            red = (255, 0, 0, 255)
+            yellow = (255, 255, 0, 255)
+            blue = (0, 0, 255, 255)
+            panel = (green, green) if step in (1, 2) else (red, yellow)
+            if (rgba(8, 9), rgba(8, 17)) != panel or rgba(18, 12) != green or rgba(2, 12) != (green if step == 2 else blue):
+                raise AssertionError(f"wrong clip across material or Z changes in {frame}")
 
 
 def check_presence(frame, trace, record):

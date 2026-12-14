@@ -34,7 +34,19 @@ for the control's pivot.
 `global_transform_const` reads without updating the cache.
 Pass viewport dimensions to `instantiate`. After edits or resizing, call
 `layout_controls` before querying retained transforms or updating cameras.
-Containers, clipping, locale lookup, themes and input handling are unsupported.
+`clip_contents` intersects the transformed axis-aligned control bounds
+with the parent clip or viewport, then rounds origin and size separately.
+An intersection below half a pixel in either axis culls the item.
+Repeated controls use the bounds of the whole grid. When a control
+precedes its repeat source in Y order, spacing for culling uses the
+last rendered basis, initially identity. `render_scene` saves the basis
+after a successful draw. A CanvasLayer
+starts a new clip chain. Flattened Y-sort members use the group's clip,
+which the owner intersects again on its second visit. A scissor rounded
+entirely outside the viewport leaves the previous scissor active on
+that canvas. A drawing whose transformed bounds miss the viewport
+cannot change the scissor. Touching the border counts as an intersection.
+Containers, locale lookup, themes and input handling are unsupported.
 
 CanvasItemMaterial supports mix, add, subtract, multiply, premultiplied
 alpha and disabled blending. Items can inherit a parent's material.
@@ -73,7 +85,7 @@ Use `begin_scroll` and `finish_scroll` for fixed ticks under a scrolling
 ancestor. Extra geometry is limited to 128 MiB per frame.
 
 Camera, layer, parallax, polygon, line, gradient, texture, curve,
-material, Control layout and notifications, world transform cache, resource loading and sampling
+material, Control layout, clipping and notifications, world transform cache, resource loading and sampling
 code, including the shaders, is idiomatic Honk that matches Honk's specs.
 Loading uses `TransformMath` for trig and square roots,
 `ColorMath` for powers and cube roots and
@@ -93,7 +105,7 @@ Items inherit filtering (linear or nearest) and addressing (clamp,
 repeat or mirror) independently. Defaults are linear and clamp.
 
 One [Vulkan](graphics.md) render pass per frame. Adjacent items with
-the same blend mode share an indexed draw. Both Honk shader stages read a shared
+the same blend mode and clip share an indexed draw. Both Honk shader stages read a shared
 76-byte block through `gpu::Uniform`. Layer transforms, modulation
 and shared texture pixels use `gpu::ReadStorage<f32[4]>` at set 0, binding 3.
 
@@ -112,19 +124,19 @@ The [fingerprinter](../../ports/godot/fingerprint.py) pairs GPUs by name
 with Godot's mobile renderer and native loader. It compares four world
 points (local for CanvasLayer) and exact 32×32 RGBA8 frames. 135 playback
 records cover clip, frame, progress, speed, playing flag and signals at
-125 ms ticks and between edits. 6,642 camera records track selection,
+125 ms ticks and between edits. 6,885 camera records track selection,
 canvas transform, center and four screen points after scrolling,
 including 120 material, 325 layer, 360 polygon, 840 gradient texture and 1,380
-line frames (420 gradients, 540 curves). 1,464 UI frames include 5,374
-control records of positions, sizes, directions, combined pivots, anchors
-and offsets. 120 frames cover 108 resource name queries.
+line frames (420 gradients, 540 curves). 1,707 UI frames include 243
+clipping frames and 6,202 control records of positions, sizes, directions,
+combined pivots, anchors and offsets. 120 frames cover 108 resource name queries.
 829 motion samples at 125 ms include target and rotation.
-1,293 frames add 2,555 parallax records of positions, offsets, repeats
-and processing state. 399 frames combine controls and parallax, including
+1,347 frames add 2,609 parallax records of positions, offsets, repeats
+and processing state. 453 frames combine controls and parallax, including
 207 with a camera on a Control. Camera edits use initial depth-first order. See
 [run instructions](../../ports/godot/README.md#checks).
 
-All 7088 frames from 1019 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 7331 frames from 1045 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping approximates fused mobile operations
 with compensated binary32 dot products. Rounding order and extreme
 scales can change coverage near half pixels. Outside this corpus, two
@@ -143,5 +155,5 @@ UV boundaries and rounding ties can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `c8f84778d85e9fc692ee5831ba4377092281646605d90d49c8f634d30c74f2df` |
-| NVIDIA RTX 4090 Laptop | `5e1a24b1e34a5f88153f506ec0cd22ad9883a36c061b71f198a4025221e7ef98` |
+| Intel Iris Xe | `d4eae467eac128d116b236157c785f9eacaa2062a9ef0f32f19b228dc105469b` |
+| NVIDIA RTX 4090 Laptop | `3d29dd94eb4aeff2cd9a2ca7d624d068b2c9cedbeb53a8973ac6571777636939` |

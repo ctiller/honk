@@ -19,8 +19,11 @@ Streams support scalar and vector f32/u32/i32 attributes and RGBA8 UNORM.
 Draws support normalized clear colors, framebuffer-intersected pixel clips,
 replacement, straight-alpha or premultiplied-alpha source-over blending,
 addition, subtraction and multiplication. Indexed triangle lists can
-switch modes at strictly increasing triangle boundaries relative to
-the first index. Each distinct mode uses one pipeline in the same pass.
+switch modes and clips at strictly increasing triangle boundaries relative to
+the first index. `BlendChange.scissor` keeps the current clip by default.
+`ClipChange.Set` replaces it, including a reset to `Clip.Full`.
+Each distinct mode uses one pipeline in the same pass. Only draws with
+clip changes use dynamic scissors through `vkdriver::Driver`.
 Buffers and pipelines are recreated per draw. A Vulkan session keeps its
 instance, device and queue after a successful readback. Optional
 `vulkan::prepare` returns the adapter name and vendor ID before drawing.
@@ -56,7 +59,8 @@ Both devices passed the push constant test through the last word of a
 Both 8x8 and 16x4 images matched CPU execution exactly on Intel Iris Xe and
 NVIDIA RTX 4090 Laptop. Host-allocation sweeps cleaned up all 33 generated-draw
 and 35 vertex-stream failure points, plus 36 for u32 indexed draws and
-40 for three pipelines. Failed draws preserved output. Injected driver failures covered all 18 generated-draw,
+40 for three pipelines and 41 with dynamic scissors. Failed draws preserved
+output. Injected driver failures covered all 18 generated-draw,
 22 vertex-stream and 26 u16 indexed-draw creation, allocation, binding and
 mapping calls on each GPU, plus 28 for three pipelines. Failed outputs
 were not released as handles; successful allocations were released once.
