@@ -1,0 +1,194 @@
+namespace tscn;
+import .variant_text;
+import .packed_scene;
+import .resource_scalar;
+
+// VariantParser uses four hexadecimal digits after \u and six after \U.
+fn name_escape(r: Cursor&, digits: i64) -> i64 / {} {
+    var value = 0;
+    for i in 0..digits {
+        if r.pos >= r.data.len {
+            r.bad = true;
+            return 0;
+        }
+        let d = parse_digit(r.data[r.pos] by runtime_check(), 16);
+        r.pos += 1; by runtime_check()
+        if d < 0 {
+            r.bad = true;
+            return 0;
+        }
+        value = value * 16 + d by runtime_check();
+    }
+    return value;
+}
+
+// String::append_utf8 groups a broken prefix when the next byte
+// interrupts it. A missing byte at EOF costs one replacement per byte.
+// F5–F7 still enter the four-byte branch but cannot encode a scalar.
+fn name_sequence(bytes: const u8[:]) -> i64, bool / {} {
+    let b = bytes[0] by runtime_check();
+    if b < 0x80 {
+        return 1, true;
+    }
+    if b < 0xc2 || b >= 0xf8 {
+        return 1, false;
+    }
+    let width = if b < 0xe0 {
+        2
+    } else if b < 0xf0 {
+        3
+    } else {
+        4
+    };
+    for i in 1..width {
+        if i >= bytes.len {
+            return 1, false;
+        }
+        let c = bytes[i];
+        if c < 0x80 || c > 0xbf {
+            return i, false;
+        }
+        if i == 1 && ((b == 0xe0 && c < 0xa0) || (b == 0xed && c >= 0xa0)
+            || (b == 0xf0 && c < 0x90) || (b == 0xf4 && c >= 0x90)) {
+            return 1, false;
+        }
+    }
+    if b > 0xf4 {
+        return 1, false;
+    }
+    return width, true;
+}
+
+// Retain the decoded name without emitting Godot's Unicode diagnostics.
+fn store_name(packed: PackedScene&, bytes: const u8[:]) -> Text / {} {
+    var pos = 0;
+    if bytes.len >= 3 && bytes[..3] == "\xef\xbb\xbf" {
+        pos = 3;
+    }
+    let start = packed.strings.len;
+    while pos < bytes.len {
+        let size, valid = name_sequence(bytes[pos..] by runtime_check());
+        let end = pos + size by runtime_check();
+        if valid {
+            packed.strings.append(bytes[pos..end] by runtime_check());
+        } else {
+            push_utf8(packed.strings, 0xfffd);
+        }
+        pos = end;
+    }
+    return Text { start: start, size: (packed.strings.len - start by runtime_check()) };
+}
+
+fn read_name(r: Cursor&, packed: PackedScene&) -> Text / {} {
+    var bytes: u8[>..] = [];
+    if r.pos >= r.data.len || (r.data[r.pos] by runtime_check()) != '"' {
+        r.bad = true;
+        return Text {};
+    }
+    r.pos += 1; by runtime_check()
+    var lead = 0;
+    while !r.bad && r.pos < r.data.len {
+        let c = r.data[r.pos] by runtime_check();
+        r.pos += 1; by runtime_check()
+        if c == '\\' {
+            if r.pos >= r.data.len {
+                break;
+            }
+            let code = r.data[r.pos] by runtime_check();
+            r.pos += 1; by runtime_check()
+            var cp = code as i64;
+            if code == 'u' {
+                cp = name_escape(r, 4);
+            } else if code == 'U' {
+                cp = name_escape(r, 6);
+            } else if code == 'n' {
+                cp = 10;
+            } else if code == 'r' {
+                cp = 13;
+            } else if code == 't' {
+                cp = 9;
+            } else if code == 'b' {
+                cp = 8;
+            } else if code == 'f' {
+                cp = 12;
+            }
+            if lead != 0 {
+                if cp < 0xdc00 || cp > 0xdfff {
+                    break;
+                }
+                cp = (lead - 0xd800) * 1024 + cp - 0xdc00 + 0x10000 by runtime_check();
+                lead = 0;
+            } else if cp >= 0xd800 && cp <= 0xdbff {
+                lead = cp;
+                continue;
+            } else if cp >= 0xdc00 && cp <= 0xdfff {
+                break;
+            }
+            // For files, VariantParser converts the accumulated characters
+            // to Latin-1 bytes before interpreting those bytes as UTF-8.
+            // A non-Latin-1 escape becomes a space. Literal UTF-8 survives.
+            if cp == 0 || cp > 255 {
+                bytes.push(' ');
+            } else {
+                bytes.push(cp as u8 by runtime_check());
+            }
+        } else if lead != 0 || c == 0 {
+            break;
+        } else if c == '"' {
+            return store_name(packed, bytes);
+        } else {
+            if c == '\n' {
+                r.line += 1; by runtime_check()
+            }
+            bytes.push(c);
+        }
+    }
+    r.bad = true;
+    return Text {};
+}
+
+// Base Resource assignments can precede, follow or separate class fields.
+fn resource_fields(r: Cursor&, packed: PackedScene&, name: Text&) -> bool / { ResourceNumbers } {
+    while !r.bad {
+        skip(r);
+        if r.pos == r.data.len || (r.data[r.pos] by runtime_check()) == '[' {
+            return false;
+        }
+        var probe = r;
+        if !consume(probe, "resource_name") && !consume(probe, "\"resource_name\"") {
+            return true;
+        }
+        expect(probe, "=");
+        skip(probe);
+        if probe.bad || probe.pos == probe.data.len {
+            r.bad = true;
+            return false;
+        }
+        let first = probe.data[probe.pos] by runtime_check();
+        if first == '"' || first == '&' || first == '@' {
+            // Godot accepts the old @ spelling of StringName, too.
+            // Both markers must immediately precede the opening quote.
+            if first != '"' {
+                probe.pos += 1; by runtime_check()
+            }
+            name = read_name(probe, packed);
+        } else {
+            var converted: u8[>..] = [];
+            // After a number, parse_tag_assign_eof treats trailing text
+            // as the next key. It discards an unfinished key at EOF.
+            let value = token(probe);
+            skip(probe);
+            if !scalar_name(excl converted, value, probe.pos == probe.data.len) {
+                if first == '+' || first == '.' || (first == '-' && (value.len < 2 || value[1] < '0' || value[1] > '9')) {
+                    r.bad = true;
+                    return false;
+                }
+                // Leave other Variant types to the unsupported-field path.
+                return true;
+            }
+            name = store(packed, converted);
+        }
+        r = probe;
+    }
+    return false;
+}

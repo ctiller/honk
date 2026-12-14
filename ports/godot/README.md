@@ -19,6 +19,7 @@ subset, reference version, comparison results and limits.
 * [AnimatedSprite2D playback](animation.honk) and [SpriteFrames loader](sprite_frames_text.honk)
 * [AtlasTexture regions](atlas.honk) and [texture reference loader](texture_text.honk)
 * [PackedScene](packed_scene.honk), [resource effect](resource_loader.honk), [external resource tests](resource_cases.honk),
+  [resource names](resource_names.honk), [scalar conversions](resource_scalar.honk), [named scenes](fixtures/named),
   [scene properties](scene_text.honk) and [variant parser](variant_text.honk)
 * [PNG textures](png.honk), [Sprite2D](sprite.honk) and [canvas commands](canvas.honk)
 * [Honk shader programs](shaders.honk), [host probes](shader_probes.honk) and [shader status](../../docs/status/shaders.md)

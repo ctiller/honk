@@ -11,10 +11,10 @@ import subprocess
 import tempfile
 import zlib
 if __package__:
-    from .mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, check_meshes
+    from .mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, check_meshes, name_record
     from .nearest_cases import add_nearest_cases, check_nearest
 else:
-    from mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, check_meshes
+    from mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, check_meshes, name_record
     from nearest_cases import add_nearest_cases, check_nearest
 
 HERE = Path(__file__).resolve().parent
@@ -387,7 +387,7 @@ def cases():
     for flags in range(4):
         cameras.append((f"root {flags}", flags, turns if flags == 2 else []))
 
-    def camera(label, flags, edits, path):
+    def camera(label, flags, edits, path, queries=b""):
         name = f"camera {label}"
         frames.append(name)
         data = struct.pack("<II", 1, 12 | flags) + string(f"res://{path}.tscn") + string(".")
@@ -395,7 +395,7 @@ def cases():
         for index, (op, target, a, b) in enumerate(edits, 1):
             frames.append(f"{name} {index} {op} node {target}")
             sequence.extend(struct.pack("<IIii", operations.index(op), target, a, b))
-        result[name] = data + sequence
+        result[name] = data + queries + sequence
 
     for label, flags, edits in cameras:
         camera(label, flags, edits, "root_camera" if label.startswith("root ") else "camera")
@@ -622,6 +622,7 @@ def camera_records(corpus, data):
                 if not count:
                     raise AssertionError(f"empty parallax trace: {frame}")
                 size += 4 + count * struct.calcsize("<IIi10f")
+            size += name_record(frame, data, offset + size)
             records[frame] = data[offset:offset + size]
             offset += size
     if not records or len(data) != offset:

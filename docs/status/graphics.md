@@ -83,13 +83,13 @@ CanvasLayer controls stacking, visibility, transforms and viewport following.
 Each canvas supports one visible CanvasModulate after texture sampling.
 
 Static Polygon2D supports concavity, indexed faces, internal vertices,
-inversion, vertex colors and transformed UVs. Skeletal deformation
-and runtime mesh edits are unsupported.
+inversion, vertex colors and transformed UVs. No skeletal deformation
+or runtime mesh edits.
 
 Static Line2D supports open and closed strips, sharp, bevel and round
 joins, box and round caps, tiled or stretched textures and width
 curves baked at 1–1000 samples. Curves accept `_data` and `point_N/`
-fields. Explicit `point_count` assignments stop at 65,536.
+fields. Explicit `point_count` stops at 65,536.
 Gradients interpolate in sRGB, linear sRGB and Oklab with linear,
 constant or cubic modes. GradientTexture1D and GradientTexture2D support
 RGBA8 and HDR up to 8,388,608 texels. 2D fills include linear, radial,
@@ -112,34 +112,35 @@ ancestor. Extra geometry is limited to 128 MiB per frame.
 
 Camera, layer, parallax, polygon, line, gradient, texture, curve,
 resource loading and sampling code, including the shaders, is
-idiomatic Honk that matches Honk's specs. Loading uses
-`TransformMath` for trigonometry and square
-roots and `ColorMath` for powers and cube roots. Both host handlers use
-`Foreign`. Standard `math` lacks the Math capability from §12.2.
+idiomatic Honk that matches Honk's specs. Loading uses `TransformMath`
+for trig and square roots, `ColorMath` for powers and cube roots and
+`ResourceNumbers` for decimal names. Host handlers use `Foreign`.
+Standard `math` lacks §12.2's Math capability.
 
-AnimatedSprite2D supports SpriteFrames with named clips, relative
-durations, null frames and one-shot, linear or ping-pong playback.
-Set `sprite_frames` before animation, autoplay and frame properties.
-Instantiation applies autoplay. Nonnegative deltas advance ordered frame,
+AnimatedSprite2D plays named SpriteFrames clips with relative durations,
+null frames and one-shot, linear or ping-pong playback.
+Set `sprite_frames` before animation, autoplay and frame.
+Autoplay starts on instantiation. Nonnegative deltas advance ordered frame,
 animation, loop and finish signals. No library edits or reentrant callbacks.
 
-Both sprite types share PNGs, gradient textures and nested AtlasTexture
-views. Nonnegative regions and margins clip at each level after flips.
+Sprites share PNGs, gradient textures and nested AtlasTexture views.
+Nonnegative regions and margins clip at each level after flips.
 UV clipping covers Sprite2D regions and AtlasTexture's `filter_clip`.
-Items inherit nearest or linear filtering independently of clamp, repeat
-or mirror addressing. Defaults are linear and clamp.
+Items inherit filtering (linear or nearest) and addressing (clamp,
+repeat or mirror) independently. Defaults are linear and clamp.
 
-Each frame uses one indexed batch. Honk vertex and fragment programs read
-the same 76-byte block through `gpu::Uniform`. Layer transforms, modulation
+One indexed batch per frame. Both Honk shader stages read a shared
+76-byte block through `gpu::Uniform`. Layer transforms, modulation
 and shared texture pixels use `gpu::ReadStorage<f32[4]>` at set 0, binding 3.
 
 `tscn::Resources` loads format-3 scenes, external PackedScenes and PNGs.
 Gradient, Curve, GradientTexture1D/2D, AtlasTexture and SpriteFrames
-can be embedded or shared by path as format-3 `.tres` files. The disk
-handler uses `Fs` for project and simple relative paths. Non-interlaced
+can be embedded or shared as format-3 `.tres`. Tested `resource_name`
+values include strings, StringName, numbers, booleans and null.
+`Fs` reads normalized project and relative paths. Non-interlaced
 8-bit PNGs support grayscale, RGB, indexed, grayscale-alpha and RGBA,
 all five filters and transparency. RGBA8 uses default alpha edge repair.
-Gamma values other than 45455, escaped names, scripts, other resources,
+Gamma values other than 45455, escaped node names, scripts, other resources,
 binary formats, custom imports, general node lifecycle, mipmaps, text
 and 3D are unsupported.
 
@@ -147,19 +148,19 @@ The [fingerprinter](../../ports/godot/fingerprint.py) pairs GPUs by name
 with Godot's mobile renderer and native loader. It compares four world
 points (local for CanvasLayer) and exact 32×32 RGBA8 frames. 135 playback
 records cover clip, frame, progress, speed, playing flag and signals at
-125 ms ticks and between edits. 4,938 camera records track selection,
+125 ms ticks and between edits. 5,058 camera records track selection,
 canvas transform, center and four screen points after scrolling,
 including 325 layer, 360 polygon, 840 gradient texture and 1,380
-line frames (420 gradients, 540 curves).
-At 125 ms intervals, 679 motion samples include target and rotation.
-894 frames add 1,964 parallax records covering positions, offsets, repeats
-and processing state. Camera edits use initial depth-first order. See the
+line frames (420 gradients, 540 curves). 120 frames cover 108 resource
+name queries. 679 motion samples at 125 ms include target and rotation.
+894 frames add 1,964 parallax records of positions, offsets, repeats
+and processing state. Camera edits use initial depth-first order. See
 [run instructions](../../ports/godot/README.md#checks).
 
-All 5384 frames from 813 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
-`-O1` and `-O2`. Vertex snapping uses compensated binary32 dot products
-to approximate the mobile renderer's fused operations. Other rounding
-orders and extreme scales can change coverage near half-pixel boundaries.
+All 5504 frames from 837 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+`-O1` and `-O2`. Vertex snapping approximates fused mobile operations
+with compensated binary32 dot products. Rounding order and extreme
+scales can change coverage near half pixels.
 
 48 nearest grids compare 49,152 samples across clamp, repeat and mirror.
 Ten linear grids check 10,240 samples on mirrored tiles and tinted ramps.
@@ -173,5 +174,5 @@ UV boundaries and rounding ties can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `bd1ad2f5ff02c17cc588b6d854047522ce150500b33856bfcbff011a3396295e` |
-| NVIDIA RTX 4090 Laptop | `f0f28431273c6b2eb481e169bbfcaa678a1dfe800597fff8057497856bdb4549` |
+| Intel Iris Xe | `dab68d0ce1947668f58676a272cafa0d7af2a7c6bc434cbd802584f9e89190a3` |
+| NVIDIA RTX 4090 Laptop | `55e32f0eca6d900f94edc3486399816cc337f96c9b7c664d0acbb8a23d7646e6` |

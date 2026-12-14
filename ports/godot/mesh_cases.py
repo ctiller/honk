@@ -97,6 +97,39 @@ def add_ramp_cases(camera, playback, tick):
     ramp("center")
 
 
+def string_bytes(value):
+    raw = value.encode()
+    return struct.pack("<I", len(raw)) + raw
+
+
+NAMES = {
+    "atlas": {
+        "images/crop.TRES": 'Crop "A" \\ B',
+        "images/sheet.TrEs": "Sky 🌆",
+        "palette.tres": "夕焼け ; # [色]",
+    },
+    "round": {"width.tres": "Width 🖌"},
+    "row": {"row.tscn::g": "A\nB\tC", "row.tscn::t": "Mélange"},
+    "players": {"library.tres": "Sunset & sunrise", "library.tres::h": "Second frame"},
+    "scalars": {
+        f"scalars.tscn::g{i}": value for i, value in enumerate((
+            "false", "true", "<null>", "Ink", "-3", "123.2", "0.00125", "0.0", "4", "4.0",
+            "1234567890.98765", "1000000000000000.4", "My gradient", "2.0"))
+    },
+}
+NAMES["wrapper"] = NAMES["atlas"] | NAMES["row"]
+
+
+def name_record(frame, data, offset):
+    if not frame.startswith("camera named ") or len(frame.split()) != 4:
+        return 0
+    names = NAMES[frame.split()[2]]
+    expected = b"".join(map(string_bytes, names.values()))
+    if data[offset:offset + len(expected)] != expected:
+        raise AssertionError(f"wrong resource names for {frame}: {data[offset:offset + len(expected)]!r}")
+    return len(expected)
+
+
 def add_resource_cases(camera, playback, tick):
     for shape in ("hdr", "atlas", "row", "polygon", "shared", "round"):
         for flags in range(4):
@@ -106,6 +139,12 @@ def add_resource_cases(camera, playback, tick):
                 ("rotation", 1, -1, 0)], f"resource_{shape}")
     for snap in range(4):
         playback("resource_frames", "First", snap, [("play", 8, 0, "default"), tick, tick, tick], f" {snap}")
+    for shape, names in NAMES.items():
+        queries = struct.pack("<I", len(names)) + b"".join(string_bytes("res://named/" + path) for path in names)
+        for flags in range(4):
+            camera(f"named {shape} {flags}", flags | 64, [
+                ("position", 1, 12, 13), ("position", 1, 21, 17), ("scale", 1, -1, 1),
+                ("rotation", 1, -1, 0)], f"named/{shape}", queries)
 
 
 def check_meshes(corpus, ref, stride):
@@ -113,6 +152,9 @@ def check_meshes(corpus, ref, stride):
     # Every external graph must also match the embedded version frame by frame.
     indices = {name: i for i, name in enumerate(corpus)}
     for i, frame in enumerate(corpus):
+        if frame.startswith("camera named ") and len(frame.split()) == 4:
+            if not any(ref[i * stride + 35:(i + 1) * stride:4]):
+                raise AssertionError(f"empty named scene {frame}")
         if frame.startswith(("camera resource ", "playback First (resource_frames)")):
             embedded = frame.replace("resource round", "curve round").replace("resource", "ramp")
             j = indices[embedded]

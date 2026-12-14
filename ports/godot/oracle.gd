@@ -277,6 +277,16 @@ func run():
         root.add_child(viewport)
         signals.clear()
         var items := read_project(file, viewport) if (options & 4) != 0 else read_scene(file, viewport)
+        var names: Array[String] = []
+        if options & 64:
+            for query in file.get_32():
+                var path := file.get_pascal_string()
+                var resource := ResourceLoader.get_cached_ref(path)
+                if resource == null:
+                    push_error("missing resource " + path)
+                    quit(1)
+                    return
+                names.append(resource.resource_name)
         if options & 8:
             items.append_array(items[0].find_children("*", "Node", true, false))
         if options & 16:
@@ -304,6 +314,9 @@ func run():
                         ticking.append(node)
             if options & 8:
                 trace_camera(cameras, viewport, items, item, (options & 16) != 0)
+                if frame == 0:
+                    for value in names:
+                        cameras.store_pascal_string(value)
             if options & 32:
                 trace_parallax(cameras, items)
                 # Suspend the automatic tick while waiting for frame_post_draw.

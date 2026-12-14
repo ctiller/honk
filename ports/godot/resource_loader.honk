@@ -8,18 +8,24 @@ import os;
 capability Resources {
     fn read(path: const u8[:], out: append u8[>..]&) -> bool;
 }
+fn valid_component(part: const u8[:]) -> bool / {} {
+    if part.len == 0 || part[part.len - 1] == ' ' || part[part.len - 1] == '.' {
+        return false;
+    }
+    for c in part {
+        if c < 32 || c == '\\' || c == ':' {
+            return false;
+        }
+    }
+    return true;
+}
 fn valid_path(path: const u8[:]) -> bool / {} {
     if path.len <= 6 || path[..6] != "res://" || path[path.len - 1] == '/' {
         return false;
     }
     for part in split(path[6..], '/') {
-        if part.len == 0 || part == "." || part == ".." || part[part.len - 1] == ' ' || part[part.len - 1] == '.' {
+        if !valid_component(part) {
             return false;
-        }
-        for c in part {
-            if c < 32 || c == '\\' || c == ':' {
-                return false;
-            }
         }
     }
     return true;
@@ -80,10 +86,47 @@ fn fix_alpha_edges(pixels: f32[4][:], width: i64, height: i64) / {} {
 // Only offsets survive a recursive load. Each document restores the
 // scratch lengths on return, including error paths.
 root struct Scratch { bytes: u8[>..] = [], refs: External[>..] = [], locals: LocalResource[>..] = [] }
-fn request(packed: PackedScene&, path: const u8[:], kind: Kind) -> Result / {} {
-    if !valid_path(path) {
+// Canonicalize before cache lookup so aliases share values and cycles
+// are detected before a second read. Never pop the project root.
+fn request(packed: PackedScene&, source: const u8[:], hint: Kind) -> Result / {} {
+    if source.len <= 6 || source[..6] != "res://" {
         return Result { error: Error.Path };
     }
+    var path: u8[>..] = [];
+    path.append("res://");
+    for part in split(source[6..], '/') {
+        if part.len == 0 || part == "." {
+            continue;
+        }
+        if part == ".." {
+            if path.len == 6 {
+                return Result { error: Error.Path };
+            }
+            var end = path.len;
+            while end > 6 && path[end - 1] != '/' {
+                end -= 1;
+            }
+            path.resize(max(6, end - 1)) by runtime_check();
+        } else {
+            if !valid_component(part) {
+                return Result { error: Error.Path };
+            }
+            if path.len > 6 {
+                path.push('/');
+            }
+            path.append(part);
+        }
+    }
+    if path.len == 6 {
+        return Result { error: Error.Path };
+    }
+    // A Texture2D can refer to an imported PNG or a text resource.
+    // Classify the normalized filename, preserving its case for reads.
+    let kind = if hint == Kind.Texture && text_resource(path) {
+        Kind.Resource
+    } else {
+        hint
+    };
     for file, i in packed.files {
         if text(packed, file.path) == path {
             if file.kind != kind {
@@ -119,20 +162,32 @@ fn accepts(asset: Asset, packed: const PackedScene&, hint: const u8[:]) -> bool 
     }
     return text(packed, asset.class_name) == hint;
 }
+fn text_resource(path: const u8[:]) -> bool / {} {
+    if path.len < 5 {
+        return false;
+    }
+    var extension: u8[5] = [0; 5];
+    for c, i in path[path.len - 5..] {
+        extension[i]⚠️ = c;
+    }
+    to_lower(extension);
+    return extension[..] == ".tres";
+}
 fn dependency(packed: PackedScene&, id: i64, h: Header) -> Result / {} {
     let hint = h.type_name;
     var kind = Kind.Resource;
     if hint == "PackedScene" {
         kind = Kind.Scene;
     } else if hint == "Texture2D" {
-        if h.path.len < 5 || h.path[h.path.len - 5..] != ".tres" {
-            kind = Kind.Texture;
-        }
+        kind = Kind.Texture;
     } else if hint != "Resource" && hint != "AtlasTexture" && hint != "GradientTexture1D"
         && hint != "GradientTexture2D" && hint != "Curve" && hint != "Gradient" && hint != "SpriteFrames" {
         return Result { error: Error.Unsupported, file: id };
     }
     var path: u8[>..] = [];
+    if h.path.len == 0 || h.path[0] == '/' {
+        return Result { error: Error.Path, file: id };
+    }
     if h.path.len < 6 || h.path[..6] != "res://" {
         let source = text(packed, (packed.files[id] by runtime_check()).path);
         var base = source.len;
@@ -144,7 +199,7 @@ fn dependency(packed: PackedScene&, id: i64, h: Header) -> Result / {} {
     path.append(h.path);
     return request(packed, path, kind);
 }
-fn load_file(packed: PackedScene&, scratch: excl Scratch&, id: i64, depth: i64) -> Result / { Resources, canvas::TransformMath, canvas::ColorMath } {
+fn load_file(packed: PackedScene&, scratch: excl Scratch&, id: i64, depth: i64) -> Result / { Resources, canvas::TransformMath, canvas::ColorMath, ResourceNumbers } {
     let file = packed.files[id] by runtime_check();
     if file.ready {
         return Result { file: id };
@@ -236,7 +291,7 @@ fn load_file(packed: PackedScene&, scratch: excl Scratch&, id: i64, depth: i64) 
                     if first >= 0 || h.id.len == 0 {
                         return Result { error: Error.Syntax, file: id, line: r.line };
                     }
-                    let error = parse_local(r, packed, scratch.refs[refs..] by runtime_check(), h.id, h.type_name, scratch.locals, locals);
+                    let error = parse_local(r, packed, id, scratch.refs[refs..] by runtime_check(), h.id, h.type_name, scratch.locals, locals);
                     if error != Error.Ok {
                         return Result { error: error, file: id, line: r.line };
                     }
@@ -245,7 +300,7 @@ fn load_file(packed: PackedScene&, scratch: excl Scratch&, id: i64, depth: i64) 
                     // file cache before this document's IDs go out of scope.
                     var kind: u8[>..] = [];
                     kind.append(text(packed, class_name));
-                    let error = parse_local(r, packed, scratch.refs[refs..] by runtime_check(), "", kind, scratch.locals, locals);
+                    let error = parse_local(r, packed, id, scratch.refs[refs..] by runtime_check(), "", kind, scratch.locals, locals);
                     if error != Error.Ok {
                         return Result { error: error, file: id, line: r.line };
                     }
@@ -293,7 +348,7 @@ fn load_file(packed: PackedScene&, scratch: excl Scratch&, id: i64, depth: i64) 
 
 // Load into a fresh pack. On error the file table stays available for
 // diagnostics, but no partially resolved scene can be instantiated.
-fn load_scene(packed: PackedScene&, path: const u8[:]) -> Result / { Resources, canvas::TransformMath, canvas::ColorMath } {
+fn load_scene(packed: PackedScene&, path: const u8[:]) -> Result / { Resources, canvas::TransformMath, canvas::ColorMath, ResourceNumbers } {
     if packed.files.len != 0 {
         return Result { error: Error.Target };
     }
