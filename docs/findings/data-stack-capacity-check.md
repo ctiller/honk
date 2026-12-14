@@ -18,6 +18,9 @@ option 2. honkc implements it only under `--freestanding`
   found three the first audit missed (`resize`'s fill, interpolation's
   copies, C appending to a builder), now checked or, for C, rejected: an
   extern the runtime does not define may not take a `T[>..]&`. A new unchecked site would be a hole.
+* A caught failure's message stays in `platform::caught_text`
+  (`stdlib/prelude.honk`), grow-only so its slices stay valid: in a 1 MiB
+  region some thousands of caught messages exhaust it.
 * Not done: honkc proves no bound, so evidence cannot yet remove the
   check.
 

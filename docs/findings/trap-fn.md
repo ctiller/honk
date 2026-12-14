@@ -21,9 +21,10 @@ now accepts under `--freestanding`, for audit. It proposes a §7.13 beside
   interrupt in an exit's HLT wait does in `os/hv/main.honk`: in a program
   with an entry, every extern call writes back the stack tops it holds,
   so the entry starts above the stopped code's data. Stopped anywhere
-  else (a fault in Honk code), the stopped code's newest stack data may
-  sit above the tops the trap finds. So such an entry must not return to
-  it, and stops the machine if it does (a flag extern calls set).
+  else (a fault, an interrupt while Honk code runs), it may be part way
+  through the runtime (heap, caught failure) or hold newer data than the
+  tops show. So such an entry must not return to it, and stops the
+  machine if it does (a flag calls to foreign code set).
 * Q3, borrows across interrupts: masking stays a convention of the
   trampolines, outside the checker. The slice's Honk runs with interrupts
   masked, and only externs unmask them.

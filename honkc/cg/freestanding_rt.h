@@ -516,8 +516,10 @@ static GS_UNUSED void gs_fs_restore_tops(int64_t at) {
    back as it returns. Its catch frames go above that code's, none of
    which it may take, so a failure never unwinds through the foreign
    frames that called it: one it does not handle stops the processor. */
-/* Set while generated code is in an extern call, where it keeps no stack
-   top in a local (docs/findings/trap-fn.md); each entry starts it clear. */
+/* Set while generated code is in a call to foreign code (an extern the
+   runtime does not define), where it keeps no stack top in a local and the
+   runtime is between operations (docs/findings/trap-fn.md); each entry
+   starts it clear. */
 static int gs_fs_in_extern;
 #define GS_FS_ENTRY_SAVE()                                                         \
     int64_t gs_fs_tops_ = gs_fs_save_tops();                                       \
@@ -558,13 +560,14 @@ static int64_t gs_fs_depth;
    its native stack's limit is GS_FS_TRAP_STACK below the call. One may
    enter while another is stopped in an extern call (an interrupt in an
    exit's wait): it goes on above that one in the trap block, as a call
-   would. Generated code keeps stack tops in locals between calls, so if
-   it enters where other trap code was stopped elsewhere (a fault in it),
-   that code's latest data may lie above the tops it finds: such an entry
-   must not return to the code it stopped, and stops the processor if it
-   does (gs_fs_noret_). */
+   would. If it enters where Honk code of any entry was stopped elsewhere
+   (a fault, or an interrupt while Honk code runs), that code may be part
+   way through the runtime (its heap, its caught failure), and trap code's
+   latest data may lie above the tops it finds: such an entry must not
+   return to the code it stopped, and stops the processor if it does
+   (gs_fs_noret_). */
 #define GS_FS_TRAP_ENTER()                                                         \
-    int gs_fs_noret_ = gs_stks == gs_fs_trap_stks && !gs_fs_in_extern;             \
+    int gs_fs_noret_ = gs_fs_depth > 0 && !gs_fs_in_extern;                        \
     gs_stack *gs_fs_stks_ = gs_stks;                                               \
     int64_t gs_fs_nstks_ = gs_nstks;                                               \
     GS_FS_ENTRY_SAVE()                                                             \
@@ -574,7 +577,7 @@ static int64_t gs_fs_depth;
     GS_SET_STACK_LIMIT(gs_fs_entry_limit);                                         \
     gs_fs_depth = 1;
 #define GS_FS_TRAP_LEAVE()                                                         \
-    ((void)(gs_fs_noret_ && (gs_panic("a trap fn returned to trap code it stopped outside an extern call"), 0)), \
+    ((void)(gs_fs_noret_ && (gs_panic("a trap fn returned to Honk code it stopped outside an extern call"), 0)), \
      gs_stks = gs_fs_stks_, gs_nstks = gs_fs_nstks_, GS_FS_ENTRY_RESTORE())
 
 /* The trap block: as many data stacks as the main block, reserved as the
