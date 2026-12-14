@@ -6,7 +6,7 @@ pixel snapping, solid geometry and Sprite2D frames and regions.
 CanvasLayer controls stacking, visibility, transforms and viewport following.
 Each canvas supports one visible CanvasModulate after texture sampling.
 
-Control and ColorRect support anchors, offsets, the 16 anchor presets,
+Control, ColorRect and TextureRect support anchors, offsets, the 16 anchor presets,
 growth directions, minimum and maximum size, pixel and proportional pivots,
 and inherited or explicit left-to-right and right-to-left layout. Roots
 and children of CanvasLayer anchor to the viewport. Other controls use
@@ -26,11 +26,9 @@ position change and receive no parent transform notifications. Local
 edits reuse the resolved layout direction until reentry. The first
 `is_layout_rtl` query after exit follows the current parent chain, which
 can already include a new detached parent.
-Within a detached subtree, removing a child preserves its cached world
-transform. Parenting invalidates only the child. When reparenting a
-Control to a detached parent with global position preservation enabled,
-Godot uses the previous world origin as the new position before accounting
-for the control's pivot.
+In detached subtrees, removal preserves cached world transforms.
+Parenting invalidates only the child. Reparenting to a detached parent
+with global position preserved uses the old world origin before pivot correction.
 `global_transform_const` reads without updating the cache.
 Pass viewport dimensions to `instantiate`. After edits or resizing, call
 `layout_controls` before querying retained transforms or updating cameras.
@@ -46,7 +44,14 @@ which the owner intersects again on its second visit. A scissor rounded
 entirely outside the viewport leaves the previous scissor active on
 that canvas. A drawing whose transformed bounds miss the viewport
 cannot change the scissor. Touching the border counts as an intersection.
-Containers, locale lookup, themes and input handling are unsupported.
+TextureRect supports the seven stretch and six expand modes, flips
+and shared images. `render_scene` flushes deferred fit-mode minimums
+before drawing. Hidden controls invalidate minimums on resize and expand edits.
+Detached controls retain a valid minimum or cache the first read until reentry.
+Edit `Control.texture` via `apply_control`. Live image replacement is unsupported.
+Atlas tiles wrap in the Honk fragment shader. As in
+Godot, these tiles ignore flips without margins and nonzero margins
+can distort tiling. Containers, locale lookup, themes and input are unsupported.
 
 CanvasItemMaterial supports mix, add, subtract, multiply, premultiplied
 alpha and disabled blending. Items can inherit a parent's material.
@@ -84,9 +89,8 @@ Parallax2D supports tracking, limits, autoscroll and nested repeats.
 Use `begin_scroll` and `finish_scroll` for fixed ticks under a scrolling
 ancestor. Extra geometry is limited to 128 MiB per frame.
 
-Camera, layer, parallax, polygon, line, gradient, texture, curve,
-material, Control layout, clipping and notifications, world transform cache, resource loading and sampling
-code, including the shaders, is idiomatic Honk that matches Honk's specs.
+The canvas port, including TextureRect, resource loading and both shaders,
+is idiomatic Honk that matches Honk's specs.
 Loading uses `TransformMath` for trig and square roots,
 `ColorMath` for powers and cube roots and
 `ResourceNumbers` for decimal names. Host handlers use `Foreign`.
@@ -124,19 +128,19 @@ The [fingerprinter](../../ports/godot/fingerprint.py) pairs GPUs by name
 with Godot's mobile renderer and native loader. It compares four world
 points (local for CanvasLayer) and exact 32×32 RGBA8 frames. 135 playback
 records cover clip, frame, progress, speed, playing flag and signals at
-125 ms ticks and between edits. 6,885 camera records track selection,
+125 ms ticks and between edits. 9,407 camera records track selection,
 canvas transform, center and four screen points after scrolling,
 including 120 material, 325 layer, 360 polygon, 840 gradient texture and 1,380
-line frames (420 gradients, 540 curves). 1,707 UI frames include 243
-clipping frames and 6,202 control records of positions, sizes, directions,
+line frames (420 gradients, 540 curves). 4,229 UI frames include 243
+clipping and 2,522 TextureRect frames and 11,936 control records of positions, sizes, directions,
 combined pivots, anchors and offsets. 120 frames cover 108 resource name queries.
 829 motion samples at 125 ms include target and rotation.
-1,347 frames add 2,609 parallax records of positions, offsets, repeats
-and processing state. 453 frames combine controls and parallax, including
-207 with a camera on a Control. Camera edits use initial depth-first order. See
+1,353 frames add 2,615 parallax records of positions, offsets, repeats
+and processing state. 459 frames combine controls and parallax, including
+213 with a camera on a Control. Camera edits use initial depth-first order. See
 [run instructions](../../ports/godot/README.md#checks).
 
-All 7331 frames from 1045 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 9853 frames from 1257 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping approximates fused mobile operations
 with compensated binary32 dot products. Rounding order and extreme
 scales can change coverage near half pixels. Outside this corpus, two
@@ -155,5 +159,5 @@ UV boundaries and rounding ties can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `d4eae467eac128d116b236157c785f9eacaa2062a9ef0f32f19b228dc105469b` |
-| NVIDIA RTX 4090 Laptop | `3d29dd94eb4aeff2cd9a2ca7d624d068b2c9cedbeb53a8973ac6571777636939` |
+| Intel Iris Xe | `ff1e230bf665ef0387823ea084039c363d0bf06304cf2ef00eede812d356a001` |
+| NVIDIA RTX 4090 Laptop | `988745bef5b0b46a1366d002009684619734df43d922b7e5bea8331afad44144` |

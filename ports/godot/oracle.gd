@@ -167,6 +167,14 @@ func edit(file: FileAccess, items: Array) -> Node:
             (node as Control).grow_horizontal = a
             (node as Control).grow_vertical = b
         49: (node as Control).clip_contents = a != 0
+        50: (node as TextureRect).stretch_mode = a
+        51: (node as TextureRect).expand_mode = a
+        52:
+            (node as TextureRect).flip_h = a != 0
+            (node as TextureRect).flip_v = b != 0
+        53:
+            (node as TextureRect).expand_mode = a
+            (node as Control).size = Vector2(b >> 8, b & 255)
         _: quit(1)
     return node
 

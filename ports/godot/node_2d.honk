@@ -49,6 +49,8 @@ struct Node2D {
     rect_changed: bool = false,
     direction_changed: bool = false,
     parent_direction_read: bool = false,
+    invalidate_parent_minimum: bool = false,
+    minimum_next: i64 = -1,
 }
 
 fn is_layer(node: Node2D) -> bool / {} {
@@ -68,7 +70,7 @@ fn notify_transform(node: Node2D&) / {} {
     node.transform_written = true;
     node.world_invalid = true;
 }
-fn apply_control(node: Node2D&, settings: Control) / {} {
+fn apply_control(node: Node2D&, settings: Control, settled: bool = false) / {} {
     var c = settings;
     match node.effect {
         Gui previous => {
@@ -82,9 +84,34 @@ fn apply_control(node: Node2D&, settings: Control) / {} {
                     c.rtl = right_to_left(c, c.parent);
                 }
             }
-            if c.anchors != old.anchors || c.offsets != old.offsets || c.grow != old.grow
+            // Setters that already resolved the rectangle consume one
+            // measurement. Repeating it here could apply a fit minimum
+            // from the new size before the resize notification.
+            if (!c.measured && (c.anchors != old.anchors || c.offsets != old.offsets || c.grow != old.grow))
                 || c.minimum != old.minimum || c.maximum != old.maximum {
                 c.layout_pending = true;
+            }
+            if c.attached && c.minimum != old.minimum {
+                c.minimum_valid = false;
+            }
+            if c.attached && c.maximum != old.maximum {
+                c.maximum_valid = false;
+            }
+            // Invalidate immediately, even with a notification pending.
+            // A second setter can request the minimum before drawing.
+            if !settled && c.attached && old.attached && (!old.minimum_pending || c.minimum_pending)
+                && c.texture_rect
+                && (c.texture.expand != old.texture.expand || c.texture.size != old.texture.size || layout_changed(c.size, old.size)) {
+                // A resize has just read the minimum. An expand edit
+                // propagates only if the old cache was still valid.
+                if old.minimum_valid || layout_changed(c.size, old.size) {
+                    node.invalidate_parent_minimum = true;
+                }
+                c.minimum_valid = false;
+                c.minimum_pending = c.visible_in_tree;
+                if !c.visible_in_tree {
+                    c.last_minimum = [-1.0; 2];
+                }
             }
             let changed = c.attached && (layout_changed(c.position, old.position) || layout_changed(c.size, old.size));
             if changed {
@@ -97,11 +124,13 @@ fn apply_control(node: Node2D&, settings: Control) / {} {
         },
         _ => {},
     }
+    c.measured = false;
     let shift = pivot_translation(c, node.item.transform);
     node.item.transform.origin = [c.position[0] + shift[0], c.position[1] + shift[1]];
     node.effect = CanvasEffect.Gui { settings: c };
 }
-fn arrange_node(node: Node2D&, parent: Area, viewport: Area, visible: bool) -> Area / {} {
+fn arrange_node(node: Node2D&, parent: Area, viewport: Area, visible: bool, settle: bool = false,
+    post_entry: bool = false, translation: bool = false) -> Area / {} {
     match node.effect {
         Gui g => {
             var c = g.settings;
@@ -109,15 +138,79 @@ fn arrange_node(node: Node2D&, parent: Area, viewport: Area, visible: bool) -> A
             // Its own next layout edit sees the exact parent size, even
             // if the previous resize was too small to send that signal.
             let direction = node.direction_changed || parent.direction_changed;
-            if c.layout_pending || parent.rect_changed || direction || (visible && !c.visible_in_tree) {
+            let showing = visible && !c.visible_in_tree;
+            let entering = !c.attached;
+            if showing || post_entry {
+                c.maximum_valid = false;
+            }
+            // A visible Control receives VISIBILITY_CHANGED before
+            // ENTER_TREE refreshes the theme. Only this first layout
+            // still uses a minimum cached by an off-tree setter.
+            if entering && visible && c.texture_rect {
                 arrange(c, parent);
-            } else {
-                c.parent = parent;
+            }
+            // A parent rectangle notification reads the child's minimum
+            // before the inherited direction change invalidates it.
+            if (c.minimum_valid || parent.rect_changed) && (direction || entering) && !parent.entering {
+                node.invalidate_parent_minimum = true;
+            }
+            if direction || entering || translation {
+                c.minimum_valid = false;
+            }
+            var refresh = c.minimum_pending && (settle || showing || entering);
+            if refresh {
+                c.minimum_pending = false;
+                if settle && visible && c.texture_rect {
+                    refresh = report_minimum(c);
+                }
             }
             c.attached = true;
             c.visible_in_tree = visible;
-            apply_control(node, c);
-            let area = Area { size: c.size, rtl: c.rtl, rect_changed: node.rect_changed, direction_changed: direction };
+            var reported = c.size;
+            var settled = post_entry || translation;
+            if c.layout_pending || entering || settled || parent.rect_changed || direction || showing || refresh {
+                arrange(c, parent);
+                reported = c.size;
+                // A parent's resize reaches its children before its
+                // visibility or direction notification. Both trigger
+                // another measurement, even for a hidden direction edit.
+                let notified_again = !entering && (showing || direction) && parent.rect_changed;
+                if ((settle && visible) || notified_again) && c.texture_rect {
+                    // A fit-mode minimum depends on the other axis. A
+                    // second measurement below the resize tolerance
+                    // updates this control but sends no child notification.
+                    measure_control(c);
+                    settled = true;
+                    if visible {
+                        c.minimum_valid = true;
+                    }
+                    if layout_changed(c.size, reported) {
+                        reported = c.size;
+                    }
+                }
+                if visible && (post_entry || settle) && c.texture_rect {
+                    c.last_minimum = c.cached_minimum;
+                }
+            } else {
+                c.parent = parent;
+            }
+            // A hidden control invalidates its minimum without queuing
+            // a resize. The next setter measures the new minimum even
+            // when the control is still hidden.
+            if !visible {
+                c.minimum_pending = false;
+                if direction || entering {
+                    c.last_minimum = [-1.0; 2];
+                }
+            } else if (direction || showing) && !entering && !settle {
+                // Both direction and visibility changes queue a minimum
+                // read even with an unchanged rectangle. It runs after
+                // descendants invalidate their parents.
+                c.minimum_pending = true;
+            }
+            apply_control(node, c, settled || entering);
+            let area = Area { size: reported, rtl: c.rtl, rect_changed: node.rect_changed,
+                direction_changed: direction, entering: entering || post_entry || translation };
             node.rect_changed = false;
             node.direction_changed = false;
             node.parent_direction_read = false;
@@ -125,7 +218,7 @@ fn arrange_node(node: Node2D&, parent: Area, viewport: Area, visible: bool) -> A
         },
         // Direction crosses non-Control ancestors even when the
         // anchoring rectangle resets to the viewport or to zero.
-        Layer => Area { size: viewport.size, rtl: parent.rtl, direction_changed: parent.direction_changed },
+        Layer => Area { size: viewport.size, rect_changed: viewport.rect_changed, rtl: parent.rtl, direction_changed: parent.direction_changed },
         _ => Area { rtl: parent.rtl, direction_changed: parent.direction_changed },
     }
 }
