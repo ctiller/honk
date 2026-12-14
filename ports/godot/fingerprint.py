@@ -11,10 +11,10 @@ import subprocess
 import tempfile
 import zlib
 if __package__:
-    from .mesh_cases import add_line_cases, add_polygon_cases, check_meshes
+    from .mesh_cases import add_gradient_cases, add_line_cases, add_polygon_cases, check_meshes
     from .nearest_cases import add_nearest_cases, check_nearest
 else:
-    from mesh_cases import add_line_cases, add_polygon_cases, check_meshes
+    from mesh_cases import add_gradient_cases, add_line_cases, add_polygon_cases, check_meshes
     from nearest_cases import add_nearest_cases, check_nearest
 
 HERE = Path(__file__).resolve().parent
@@ -566,6 +566,7 @@ def cases():
     add_polygon_cases(camera)
     add_nearest_cases(scene)
     add_line_cases(camera, scene)
+    add_gradient_cases(camera)
     return result, frames
 
 

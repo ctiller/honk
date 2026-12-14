@@ -49,8 +49,27 @@ def add_line_cases(camera, scene):
         scene(f"linear grid tint {width}", [bytes(samples)], filtering=2, mod=(1, 0.55, 0.125, 1))
 
 
+def add_gradient_cases(camera):
+    shapes = ["defaults", "single", "empty", "repeat", "unsorted", "closed", "textured", "resized",
+              "instances", "partition", "lab_bend", "lab_loop"]
+    for mode in ("linear", "constant", "cubic"):
+        shapes.extend(f"{mode}_{space}" for space in ("srgb", "linear", "oklab"))
+    for shape in shapes:
+        for flags in range(4):
+            camera(f"gradient {shape} {flags}", flags, [
+                ("position", 1, 1, 2), ("position", 1, 31, 1), ("scale", 1, -1, 1),
+                ("rotation", 1, -1, 0)], f"gradient_{shape}")
+
+
 def check_meshes(corpus, ref, stride):
+    gradients = {}
     for i, frame in enumerate(corpus):
+        if frame.startswith("camera gradient ") and len(frame.split()) == 4:
+            pixels = ref[i * stride + 32:(i + 1) * stride]
+            if not any(pixels[3::4]):
+                raise AssertionError(f"empty gradient fixture {frame}")
+            if frame.endswith(" 0"):
+                gradients[frame.split()[2]] = pixels
         if frame.startswith("camera polygon ") and len(frame.split()) == 4:
             pixels = ref[i * stride + 32:(i + 1) * stride]
             if not any(pixels[3::4]):
@@ -66,3 +85,10 @@ def check_meshes(corpus, ref, stride):
             pixels = ref[i * stride + 32:(i + 1) * stride]
             if min(pixels[3::4]) != 255 or len(set(pixels[::4])) < 100:
                 raise AssertionError(f"missing linear samples {frame}")
+    if gradients:
+        for mode in ("linear", "constant", "cubic"):
+            images = {gradients[f"{mode}_{space}"] for space in ("srgb", "linear", "oklab")}
+            if len(images) != (1 if mode == "constant" else 3):
+                raise AssertionError(f"unexpected {mode} gradient color spaces")
+        if len({gradients[f"{mode}_srgb"] for mode in ("linear", "constant", "cubic")}) != 3:
+            raise AssertionError("missing gradient interpolation modes")

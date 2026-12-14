@@ -9,6 +9,8 @@ subset, reference version, comparison results and limits.
 * [Parallax2D scrolling and repeat grids](parallax.honk) and [camera notifications](scroll.honk)
 * [Polygon2D meshes](polygon.honk), [triangulation](triangulate.honk) and [polygon loader](polygon_text.honk)
 * [Line2D strokes, caps and joins](line.honk) and [mesh comparisons](mesh_cases.py)
+* [Gradient sampling and color math](gradient.honk), [stop ordering](gradient_sort.honk)
+  and [gradient loader](gradient_text.honk)
 * [CanvasLayer transforms and viewport following](canvas_layer.honk)
 * [Camera2D view, limits and snapping](camera.honk)
 * [Transform math capability and host handler](transform_math.honk)
@@ -27,7 +29,7 @@ layers and `spirv-val` on PATH.
 
 ```powershell
 build/windows-bootstrap/release/honk0.exe build honkc/main.honk -o build/honkc-godot.exe
-foreach ($test in 'tree','scene','png','loader') {
+foreach ($test in 'tree','scene','png','loader','gradient') {
     build/honkc-godot.exe run "ports/godot/${test}_test.honk"
 }
 py ports/godot/fingerprint.py --honkc build/honkc-godot.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
@@ -37,4 +39,4 @@ The [fingerprinter](fingerprint.py) runs [Godot](oracle.gd) and
 [Honk](fingerprint.honk) on the same command stream and [scene files](fixtures).
 Pass `--opt 1` or `--device 0` to narrow the default matrix.
 
-See the [upstream Godot license](LICENSE.godot.txt).
+See the [Godot license](LICENSE.godot.txt) and [Oklab conversion license](LICENSE.ok_color.txt).
