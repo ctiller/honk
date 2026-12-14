@@ -15,12 +15,14 @@ if __package__:
     from .trace_records import camera_records, playback_records
     from .control_cases import add_control_cases, check_controls
     from .texture_cases import add_texture_cases, check_textures
+    from .sprite_cases import add_sprite_cases, check_sprites
     from .nearest_cases import add_nearest_cases, check_nearest
 else:
     from mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, check_meshes
     from trace_records import camera_records, playback_records
     from control_cases import add_control_cases, check_controls
     from texture_cases import add_texture_cases, check_textures
+    from sprite_cases import add_sprite_cases, check_sprites
     from nearest_cases import add_nearest_cases, check_nearest
 
 HERE = Path(__file__).resolve().parent
@@ -80,7 +82,8 @@ def cases():
                   "scroll", "screen", "repeat-size", "repeat-times", "auto", "follow-view",
                   "ignore-camera", "scroll-scale", "begin", "end", "size", "pivot", "pivot-ratio",
                   "edge", "anchor-edge", "direction", "grow", "clip-contents",
-                  "stretch", "expand", "flip", "expand-size", "texture")
+                  "stretch", "expand", "flip", "expand-size", "texture", "hframes", "vframes", "sprite-frame",
+                  "coords", "centered", "sprite-offset", "mirror", "region", "region-origin", "region-size", "filter-clip")
 
     def node(commands, owner=0, local=IDENTITY, mod=WHITE, own=WHITE,
              visible=True, z=0, relative=True, behind=False, y_sort=False, layer=1, filtering=1, repeat=0):
@@ -589,6 +592,7 @@ def cases():
             ("reparent", 1, 2, keep), ("position", 1, -2, -2),
             ("wait", 1, 0, 0), ("wait", 1, 0, 0)], "motion_reentry")
     add_texture_cases(camera)
+    add_sprite_cases(camera)
     return result, frames
 
 
@@ -652,6 +656,7 @@ def reference(godot, work, corpus, index, commands):
                 raise AssertionError(f"wrong camera update count in {frame}")
     check_controls(corpus, views, ref, RECORD)
     check_textures(corpus, views, ref, RECORD)
+    check_sprites(corpus, ref, RECORD)
     handoffs = {struct.unpack_from("<i", data)[0] for frame, data in views.items()
                 if not frame.startswith("camera clipping ")}
     if handoffs != {-1, 0, 1, 2, 3, 5, 6, 7}:

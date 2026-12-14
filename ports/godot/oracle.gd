@@ -175,7 +175,20 @@ func edit(file: FileAccess, items: Array) -> Node:
         53:
             (node as TextureRect).expand_mode = a
             (node as Control).size = Vector2(b >> 8, b & 255)
-        54: (node as TextureRect).texture = null if a < 0 else items[a].texture
+        54: node.texture = null if a < 0 else items[a].texture
+        55: (node as Sprite2D).hframes = a
+        56: (node as Sprite2D).vframes = a
+        57: (node as Sprite2D).frame = a
+        58: (node as Sprite2D).frame_coords = Vector2i(a, b)
+        59: (node as Sprite2D).centered = a != 0
+        60: (node as Sprite2D).offset = Vector2(a, b) * 0.25
+        61:
+            (node as Sprite2D).flip_h = a != 0
+            (node as Sprite2D).flip_v = b != 0
+        62: (node as Sprite2D).region_enabled = a != 0
+        63: (node as Sprite2D).region_rect.position = Vector2(a, b)
+        64: (node as Sprite2D).region_rect.size = Vector2(a, b)
+        65: (node as Sprite2D).region_filter_clip_enabled = a != 0
         _: quit(1)
     return node
 
