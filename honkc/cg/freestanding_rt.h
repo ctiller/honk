@@ -428,7 +428,9 @@ __asm__(".text\n.globl gs_fs_call_on\ngs_fs_call_on:\n"
 GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
     size_t need = budget > 0 ? (size_t)budget : 0;
     if (need > GS_FS_POOL) gs_panic("a native stack budget is larger than GS_FS_POOL");
-    size_t total = (need + GS_FS_SLOP + 15) & ~(size_t)15;
+    /* The slop comes out of a budget that has room for it: the heap's
+       blocks are powers of two, and 8 MiB plus the slop would take 16. */
+    size_t total = need >= 4 * GS_FS_SLOP ? (need + 15) & ~(size_t)15 : (need + GS_FS_SLOP + 15) & ~(size_t)15;
     uint8_t *base = (uint8_t *)malloc(total);
     if (!base) gs_panic("GS_FS_POOL has no room for a native stack of the program's budget");
     gs_onst s;
@@ -582,4 +584,9 @@ GS_API uint8_t *gs_reserve_region(gs_stack *stack) {
 }
 GS_API void gs_stack_stats(int64_t stacks) { (void)stacks; }
 GS_API void gs_release_regions(void) { gs_fs_hi = gs_fs_hi0; }
-GS_API void gs_rt_stop(void) { gs_fs_hi = gs_fs_hi0; }
+GS_API void gs_rt_stop(void) {
+    gs_fs_hi = gs_fs_hi0;
+    free(gs_fs_trap_stks);
+    gs_fs_trap_stks = NULL;
+    gs_fs_trap_nstks = 0;
+}

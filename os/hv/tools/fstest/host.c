@@ -20,6 +20,10 @@ static void expect(const char *what, int64_t got, int64_t want) {
 
 uint64_t host_raise(uint64_t code) { return on_event(code); }
 int64_t host_call_inner(int64_t n) { return inner(n); }
+uint64_t held_tinner(uint64_t n);
+uint64_t held_touter(uint64_t n);
+int64_t host_cb(int64_t n) { return held_inner(n); }
+uint64_t host_irq(uint64_t n) { return held_tinner(n); }
 
 /* The runtime stops the processor with cli; hlt, which a process may not
    run: the fault is the stop. */
@@ -51,6 +55,8 @@ int main(void) {
     expect("export usable after the traps", caught(0), -1);
     expect("nested export handles its own", outer(0), 0);
     expect("export usable after nesting", caught(9), 4);
+    expect("export's data kept across a nested export", held_outer(1), 123);
+    expect("trap's data kept across a nested trap", (int64_t)held_touter(1), 123);
     signal(SIGSEGV, on_segv);
     on_fatal(5);
     printf("unhandled failure returned  FAILED\n");

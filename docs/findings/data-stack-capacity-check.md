@@ -21,9 +21,9 @@ option 2. honkc implements it only under `--freestanding`
 * Not done: honkc proves no bound, so evidence cannot yet remove the
   check.
 
-Questions:
+Unfinished: Craig's answer covers every target, but hosted builds still
+stop at a guard page (§9.3, `docs/design/language/09.3-runtime-checks.md`).
+Moving them to these checks is the remaining work of that answer.
 
-1. Should hosted targets fail `Check::capacity` too, instead of a guard
-   trap (§9.3, `docs/design/language/09.3-runtime-checks.md`)?
-2. What is the proof obligation evidence discharges: a bound per stack, per
-   function?
+Question: what is the proof obligation evidence discharges, a bound per
+stack or per function?
