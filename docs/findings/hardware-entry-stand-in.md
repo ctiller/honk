@@ -3,8 +3,8 @@
 Open: `docs/findings/hardware-entry-points.md`. The hypervisor slice
 avoided new entry points, for Craig's audit.
 
-* A VM exit is not an entry. Honk calls `extern fn hw_vmrun(vmcb,
-  vmcb_pa, ram, ctl, regs)` (`os/hv/hw.honk`); its assembly saves the host registers,
+* A VM exit is not an entry. Honk calls extern fn hw_vmrun(vmcb,
+  vmcb_pa, ram, ctl, regs) (then in os/hv/hw.honk); its assembly saves the host registers,
   runs VMRUN, and returns at the exit with the guest's registers in
   `regs`. The exit loop is ordinary Honk with its own handlers in scope.
   Why: §7.10 (`docs/design/language/07.10-extern-fn.md`) covers it
@@ -25,3 +25,6 @@ general shape for exits, with interrupts as their own entry kind later?
 
 Craig, 2026-12-14: no; exits need an entry kind too, designed with the
 one for interrupts and exceptions.
+
+Superseded: exits and interrupts enter as trap fns
+(`docs/findings/trap-fn.md`); hw_vmrun was removed.

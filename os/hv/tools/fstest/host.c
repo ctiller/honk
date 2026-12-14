@@ -25,6 +25,22 @@ uint64_t held_touter(uint64_t n);
 int64_t host_cb(int64_t n) { return held_inner(n); }
 uint64_t host_irq(uint64_t n) { return held_tinner(n); }
 
+/* caught(7) on a stack of known contents: how far below its top the
+   export wrote, which the export's limit (GS_FS_HOST_STACK, 64 KiB) bounds. */
+static uint8_t frames_stk[1 << 20] __attribute__((aligned(16)));
+static int64_t frames_result;
+static void frames_body(void) { frames_result = caught(7); }
+void fs_call_on(void *top, void (*f)(void));
+__asm__(".text\n.globl fs_call_on\nfs_call_on:\n push %rbp\n mov %rsp, %rbp\n mov %rdi, %rsp\n"
+        " call *%rsi\n mov %rbp, %rsp\n pop %rbp\n ret\n");
+static int64_t frames_depth(void) {
+    memset(frames_stk, 0xA5, sizeof frames_stk);
+    fs_call_on(frames_stk + sizeof frames_stk, frames_body);
+    size_t lo = 0;
+    while (lo < sizeof frames_stk && frames_stk[lo] == 0xA5) lo++;
+    return (int64_t)(sizeof frames_stk - lo);
+}
+
 /* The runtime stops the processor with cli; hlt, which a process may not
    run: the fault is the stop. */
 static void on_segv(int sig) {
@@ -58,6 +74,9 @@ int main(void) {
     expect("export's data kept across a nested export", held_outer(1), 123);
     expect("trap's data kept across a nested trap", (int64_t)held_touter(1), 123);
     expect("capacity caught, then pushes again", cap_again(1000000, 3), -6);
+    int64_t depth = frames_depth();
+    expect("large recursive frames caught", frames_result, -7);
+    expect("large frames stay in the limit", depth <= (64 << 10), 1);
     signal(SIGSEGV, on_segv);
     on_fatal(5);
     printf("unhandled failure returned  FAILED\n");

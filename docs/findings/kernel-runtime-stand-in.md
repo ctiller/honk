@@ -6,8 +6,8 @@ Craig's audit; nothing in the language or compilers changed.
 
 * Target: `X86` plus a runtime the program supplies (its Q1, third
   option). honkc already emits a program unit against an external runtime
-  (`GS_SEPARATE_RUNTIME`, `honkc/cg/cg_assemble.honk`), so `os/hv/krt/`
-  implements just the `gs_*` symbols that unit links to. Why: no compiler
+  (`GS_SEPARATE_RUNTIME`, `honkc/cg/cg_assemble.honk`), so os/hv/krt/
+  implemented just the `gs_*` symbols that unit links to. Why: no compiler
   change, and the symbols the program needs are the contract. Cost: that
   contract (runtime.h's `GS_API` list) is honkc's internal interface, not
   specified anywhere.
@@ -27,4 +27,7 @@ Should the spec name this target and its runtime contract, or should
 honkc gain a freestanding mode that emits the runtime itself?
 
 Craig, 2026-12-14: honkc gains a freestanding mode on `X86` that emits
-the runtime itself, so the `gs_*` list stays internal; `os/hv/krt/` goes.
+the runtime itself, so the `gs_*` list stays internal; os/hv/krt/ goes.
+
+Superseded: the slice builds with `--freestanding`
+(`docs/findings/freestanding-mode.md`); os/hv/krt/ was removed.

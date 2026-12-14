@@ -9,14 +9,16 @@ and `docs/design/07.1-commands.md` have no text for it yet.
   and its runtime (`honkc/cg/freestanding_rt.h`). Why C only: the
   kernel's own toolchain compiles it. The unit defines `memcpy`,
   `memmove`, `memset` and `memcmp` weakly, and exports `gs_fs_failure` and
-  three `gs_fs_` assembly routines. Nothing else is exported.
+  three `gs_fs_` assembly routines. Nothing else is exported, and an
+  extern or export may not take the C library names it defines.
 * Memory: one static pool (`GS_FS_POOL`, 64 MiB). The heap grows up from
   its start, and data-stack regions come down from its end, committed
   whole (`docs/findings/data-stack-capacity-check.md`).
 * Native stack: each export call takes a limit `GS_FS_HOST_STACK` below
-  it, and `Check::stack` fails there. As hosted, only calls into a
-  recursive cycle check it; with no guard page, a deep non-recursive
-  chain overruns unseen. Should every frame check?
+  it. With no guard page, each function of a recursive cycle checks
+  first, below its whole frame, so a large frame fails `Check::stack`
+  before it is written. A deep non-recursive chain overruns unseen.
+  Should every frame check?
 * A failure an entry does not handle never unwinds into foreign frames. It
   keeps its message in `gs_fs_failure` and stops the processor
   (`cli; hlt`). An entry puts every data stack's top back as it returns,

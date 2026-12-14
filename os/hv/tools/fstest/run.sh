@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds fstest.honk (then reenter.honk) with `honkc build --freestanding` and runs it under
+# Builds fstest.honk (then reenter.honk and trapret.honk) with `honkc build --freestanding` and runs it under
 # host.c in this process's own memory; exits 0 when every check holds.
 #   HC  a honkc binary (required); OUT where the build goes; CC (default cc)
 set -e
@@ -22,3 +22,22 @@ $CC -ffreestanding -fno-builtin -fno-stack-protector -mgeneral-regs-only -O2 -w 
     -c "$OUT/reenter.c" -o "$OUT/reenter.o"
 $CC -O1 -I"$OUT" "$here/reenter_host.c" "$OUT/reenter.o" -o "$OUT/reenter"
 "$OUT/reenter"
+$CAP timeout 300 "$HC" build --freestanding --trust=unverified --stdlib "$root/stdlib" \
+    --header "$OUT/trapret.h" "$here/trapret.honk" -o "$OUT/trapret.c"
+$CC -ffreestanding -fno-builtin -fno-stack-protector -mgeneral-regs-only -O2 -w \
+    -c "$OUT/trapret.c" -o "$OUT/trapret.o"
+$CC -O1 -I"$OUT" "$here/trapret_host.c" "$OUT/trapret.o" -o "$OUT/trapret"
+timeout 60 "$OUT/trapret"
+# What --freestanding rejects: an extern taking a builder, and a C name the runtime defines.
+printf 'extern fn fill(out: u8[>..]&);\nexport fn f() -> i64 {\n    var a: u8[>..] = [];\n    fill(a);\n    return a.len;\n}\n' > "$OUT/rej1.honk"
+printf 'export fn memcpy(n: i64) -> i64 {\n    return n;\n}\n' > "$OUT/rej2.honk"
+for r in rej1:capacity-checked rej2:runtime; do
+    n=${r%%:*}
+    if $CAP timeout 300 "$HC" build --freestanding --trust=unverified --stdlib "$root/stdlib" \
+        "$OUT/$n.honk" -o "$OUT/$n.c" > "$OUT/$n.log" 2>&1; then built=1; else built=0; fi
+    if [ $built = 0 ] && grep -q "${r#*:}" "$OUT/$n.log"; then
+        printf '%-34s ok\n' "rejects $n"
+    else
+        printf '%-34s FAILED\n' "rejects $n"; cat "$OUT/$n.log"; exit 1
+    fi
+done

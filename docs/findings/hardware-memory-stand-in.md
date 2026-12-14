@@ -5,7 +5,7 @@ its Q1 route, the only one the language has today, for Craig's audit.
 
 * The UEFI shim (`os/hv/shim/main.c`) allocates guest memory, the VMCB and
   the nested-paging and permission-map pages. It passes them to
-  `export fn hv_run` as `u8[:]` with their physical addresses beside them
+  export fn hv_run as `u8[:]` with their physical addresses beside them
   (`docs/design/language/07.11-c-exports.md` allows slice parameters).
   Honk reads and writes them byte-wise (`os/hv/mem.honk`).
 * That is sound here only because nothing else touches the memory while
@@ -24,3 +24,6 @@ single-writer condition written down, or does Q2 need a language form?
 
 Craig, 2026-12-14: a capability whose handler maps a physical range and
 returns a slice tied to its address (`address-to-reference.md` Q2).
+
+Superseded: memory is mapped through `std.phys`
+(`docs/findings/phys-mem.md`); hv_run and hw_vmrun were removed.

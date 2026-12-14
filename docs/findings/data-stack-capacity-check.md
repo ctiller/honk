@@ -15,9 +15,9 @@ option 2. honkc implements it only under `--freestanding`
   (`docs/design/language/10-compilation-model.md`), so handlers and
   `abortfree` cover it with no new member.
 * The guarantee rests on a hand audit of the growth sites. A fresh review
-  found two the first audit missed (`resize`'s fill and interpolation's
-  copies), now checked. A new site that writes before checking would be a
-  silent hole.
+  found three the first audit missed (`resize`'s fill, interpolation's
+  copies, C appending to a builder), now checked or, for C, rejected: an
+  extern the runtime does not define may not take a `T[>..]&`. A new unchecked site would be a hole.
 * Not done: honkc proves no bound, so evidence cannot yet remove the
   check.
 
