@@ -33,12 +33,12 @@ _Static_assert(GS_STACK_RESERVE > 2 * GS_FS_DS_SLACK, "GS_STACK_RESERVE leaves n
 #define GS_SP() ((uintptr_t)__builtin_frame_address(0))
 
 /* ---- the C library the runtime and the generated code call ---- */
-void *memcpy(void *d, const void *s, size_t n) {
+__attribute__((weak)) void *memcpy(void *d, const void *s, size_t n) {
     void *r = d;
     __asm__ volatile("rep movsb" : "+D"(d), "+S"(s), "+c"(n) : : "memory");
     return r;
 }
-void *memmove(void *d, const void *s, size_t n) {
+__attribute__((weak)) void *memmove(void *d, const void *s, size_t n) {
     if ((uintptr_t)d - (uintptr_t)s >= n) return memcpy(d, s, n);
     void *r = d;
     uint8_t *de = (uint8_t *)d + n - 1;
@@ -46,24 +46,24 @@ void *memmove(void *d, const void *s, size_t n) {
     __asm__ volatile("std; rep movsb; cld" : "+D"(de), "+S"(se), "+c"(n) : : "memory");
     return r;
 }
-void *memset(void *d, int c, size_t n) {
+__attribute__((weak)) void *memset(void *d, int c, size_t n) {
     void *r = d;
     __asm__ volatile("rep stosb" : "+D"(d), "+c"(n) : "a"(c) : "memory");
     return r;
 }
-int memcmp(const void *x, const void *y, size_t n) {
+__attribute__((weak)) int memcmp(const void *x, const void *y, size_t n) {
     const volatile uint8_t *a = x, *b = y;
     for (size_t i = 0; i < n; i++)
         if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
     return 0;
 }
-void *memchr(const void *s, int c, size_t n) {
+static void *memchr(const void *s, int c, size_t n) {
     const volatile uint8_t *p = s;
     for (size_t i = 0; i < n; i++)
         if (p[i] == (uint8_t)c) return (void *)(uintptr_t)(p + i);
     return NULL;
 }
-size_t strlen(const char *s) {
+static size_t strlen(const char *s) {
     const volatile char *p = s;
     size_t n = 0;
     while (p[n]) n++;
@@ -82,7 +82,7 @@ typedef struct gs_fs_blk {
 } gs_fs_blk;
 static gs_fs_blk *gs_fs_free[48];
 
-void *malloc(size_t n) {
+static void *malloc(size_t n) {
     size_t cls = 5;
     while (cls < 48 && ((size_t)1 << cls) - sizeof(gs_fs_blk) < n) cls++;
     if (cls >= 48) return NULL;
@@ -98,19 +98,19 @@ void *malloc(size_t n) {
     b->cls = cls;
     return b + 1;
 }
-void free(void *p) {
+static void free(void *p) {
     if (!p) return;
     gs_fs_blk *b = (gs_fs_blk *)p - 1;
     b->next = gs_fs_free[b->cls];
     gs_fs_free[b->cls] = b;
 }
-void *calloc(size_t n, size_t m) {
+static void *calloc(size_t n, size_t m) {
     if (m && n > (size_t)-1 / m) return NULL;
     void *p = malloc(n * m);
     if (p) memset(p, 0, n * m);
     return p;
 }
-void *realloc(void *p, size_t n) {
+static void *realloc(void *p, size_t n) {
     if (!p) return malloc(n);
     size_t have = ((size_t)1 << ((gs_fs_blk *)p - 1)->cls) - sizeof(gs_fs_blk);
     if (n <= have) return p;
@@ -158,6 +158,42 @@ static char *gs_fs_udec(char *p, char *end, uint64_t v) {
 static char *gs_fs_dec(char *p, char *end, int64_t v) {
     if (v < 0 && p < end) *p++ = '-';
     return gs_fs_udec(p, end, v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v);
+}
+
+/* Interpolation's integers, bools and nested byte arrays (language §3.7),
+   as the hosted runtime spells them; floats have no text here. */
+GS_API int64_t gs_fmt_u64(uint8_t *dst, uint64_t v) {
+    return (int64_t)(gs_fs_udec((char *)dst, (char *)dst + 24, v) - (char *)dst);
+}
+GS_API int64_t gs_fmt_i64(uint8_t *dst, int64_t v) {
+    return (int64_t)(gs_fs_dec((char *)dst, (char *)dst + 24, v) - (char *)dst);
+}
+GS_API int64_t gs_fmt_bool(uint8_t *dst, int64_t v) {
+    memcpy(dst, v ? "true" : "false", v ? 4 : 5);
+    return v ? 4 : 5;
+}
+GS_API int64_t gs_fmt_quoted(uint8_t *dst, const uint8_t *s, int64_t n) {
+    static const char hex[] = "0123456789abcdef";
+    uint8_t *d = dst;
+    *d++ = '"';
+    for (int64_t i = 0; i < n; i++) {
+        uint8_t c = s[i];
+        const char *e = c == '"' ? "\\\"" : c == '\\' ? "\\\\" : c == '\n' ? "\\n"
+                      : c == '\r' ? "\\r" : c == '\t' ? "\\t" : NULL;
+        if (e) {
+            *d++ = (uint8_t)e[0];
+            *d++ = (uint8_t)e[1];
+        } else if (c < 0x20 || c > 0x7e) {
+            *d++ = '\\';
+            *d++ = 'x';
+            *d++ = (uint8_t)hex[c >> 4];
+            *d++ = (uint8_t)hex[c & 15];
+        } else {
+            *d++ = c;
+        }
+    }
+    *d++ = '"';
+    return (int64_t)(d - dst);
 }
 
 static GS_NORETURN void gs_fs_stop(const void *msg, int64_t len, const char *file, int line) {
@@ -297,6 +333,17 @@ GS_API GS_NORETURN void gs_fs_capfail(int64_t need, int64_t have, const char *fi
         if (__builtin_expect((int64_t)(n) > (int64_t)((s)->end - (t)), 0))      \
             gs_fs_capfail((int64_t)(n), (int64_t)((s)->end - (t)), NULL, 0);    \
     } while (0)
+/* GS_FS_NEED for count elements of esz bytes, with no product that can
+   overflow. */
+#define GS_FS_NEED_N(s, t, count, esz)                                          \
+    do {                                                                        \
+        int64_t gs_fs_c_ = (int64_t)(count);                                    \
+        int64_t gs_fs_h_ = (int64_t)((s)->end - (t));                           \
+        if (__builtin_expect(gs_fs_c_ > 0 && (gs_fs_h_ < 0 ||                   \
+                (uint64_t)gs_fs_c_ > (uint64_t)gs_fs_h_ / (uint64_t)(esz)), 0)) \
+            gs_fs_capfail(gs_fs_c_ > INT64_MAX / (esz) ? INT64_MAX : gs_fs_c_ * (esz), \
+                          gs_fs_h_, NULL, 0);                                   \
+    } while (0)
 GS_API GS_NORETURN void gs_stack_overflow(const void *at) {
     (void)at;
     GS_FAIL_KIND(3, 0, 0, 0);
@@ -338,7 +385,6 @@ static GS_NORETURN void gs_onst_longjmp(gs_onst *to, jmp_buf *jb) {
     gs_fs_longjmp(*jb, 1);
 }
 
-/* Calls f(arg) with the stack pointer at top (16-byte aligned). */
 /* setjmp and longjmp for the catch frames: every register a call
    preserves (with RDI and RSI under the Microsoft convention), RSP after
    the return and the return address, in jmp_buf's ten words. Vector
@@ -367,6 +413,7 @@ __asm__(".text\n.globl gs_fs_setjmp\ngs_fs_setjmp:\n"
         "  mov 48(%rdi), %rsp\n  jmp *56(%rdi)\n");
 #endif
 
+/* Calls f(arg) with the stack pointer at top (16-byte aligned). */
 void gs_fs_call_on(void *top, void (*f)(void *), void *arg);
 #ifdef _WIN32
 __asm__(".text\n.globl gs_fs_call_on\ngs_fs_call_on:\n"
@@ -397,56 +444,99 @@ GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
     free(base);
 }
 
-/* An export's call from the host (GS_FS_EXPORT_ENTER, and LEAVE when it
-   returns): the outermost sets the native stack's limit GS_FS_HOST_STACK
-   below the call; one the host makes while Honk code runs (from an extern
-   it called) keeps the limit it finds. */
-static int64_t gs_fs_depth;
-#define GS_FS_EXPORT_ENTER()                                     \
-    uintptr_t gs_fs_lim_ = gs_stack_limit, gs_fs_elim_ = gs_fs_entry_limit; \
-    gs_onst *gs_fs_on_ = gs_onst_head;                           \
-    if (gs_fs_depth++ == 0) {                                    \
-        gs_fs_entry_limit = GS_SP() - GS_FS_HOST_STACK + GS_FS_SLOP; \
-        GS_SET_STACK_LIMIT(gs_fs_entry_limit);                   \
-        gs_onst_head = NULL;                                     \
-    }
-#define GS_FS_EXPORT_LEAVE() \
-    (gs_fs_depth--, gs_fs_entry_limit = gs_fs_elim_, GS_SET_STACK_LIMIT(gs_fs_lim_), \
-     gs_onst_head = gs_fs_on_)
+/* A native stack limit n bytes below sp, but never below the limit in
+   force when the entry is nested on the same stack (`lim`, below sp): an
+   entry the host makes while Honk code is stopped part-way shares that
+   code's stack. */
+static GS_UNUSED uintptr_t gs_fs_limit_below(uintptr_t sp, uintptr_t n, uintptr_t lim) {
+    uintptr_t l = sp > n ? sp - n + GS_FS_SLOP : GS_FS_SLOP;
+    return lim < sp && lim > l ? lim : l;
+}
 
-/* A trap entry (docs/findings/trap-fn.md), which foreign code a hardware event runs
-   calls on a native stack of its own, maybe while other Honk code is
-   stopped part-way (GS_FS_TRAP_ENTER, and LEAVE when it returns). It uses
-   the trap block of data stacks, not the stopped code's; its catch frames
-   go above the stopped code's, none of which it may take; and its native
-   stack's limit is GS_FS_TRAP_STACK below the call. One may enter while
-   another is stopped part-way (an interrupt in an exit's wait): it goes
-   on above that one in the trap block, as a call would. */
+/* The tops of both blocks of data stacks, which an entry puts back as it
+   returns: nothing it pushed outlives its return to foreign code, which
+   also gives back what a failure its handlers caught left pushed. */
 static gs_stack *gs_fs_trap_stks;
 static int64_t gs_fs_trap_nstks;
-#define GS_FS_TRAP_ENTER()                                                         \
-    gs_stack *gs_fs_stks_ = gs_stks;                                               \
-    int64_t gs_fs_nstks_ = gs_nstks;                                               \
+/* Entries nest and return in reverse order, so their saved tops form a
+   stack of their own. */
+#ifndef GS_FS_SAVED_TOPS
+#define GS_FS_SAVED_TOPS 4096
+#endif
+static uint8_t *gs_fs_saved[GS_FS_SAVED_TOPS];
+static int64_t gs_fs_nsaved;
+static GS_UNUSED int64_t gs_fs_save_tops(void) {
+    int64_t at = gs_fs_nsaved;
+    gs_stack *main = gs_stks == gs_fs_trap_stks ? NULL : gs_stks;
+    int64_t n = (main ? gs_nstks : 0) + gs_fs_trap_nstks;
+    if (n > GS_FS_SAVED_TOPS - at) gs_panic("entries nest deeper than GS_FS_SAVED_TOPS allows");
+    for (int64_t k = 0; main && k < gs_nstks; k++) gs_fs_saved[gs_fs_nsaved++] = main[k].top;
+    for (int64_t k = 0; k < gs_fs_trap_nstks; k++) gs_fs_saved[gs_fs_nsaved++] = gs_fs_trap_stks[k].top;
+    return at;
+}
+static GS_UNUSED void gs_fs_restore_tops(int64_t at) {
+    gs_stack *main = gs_stks == gs_fs_trap_stks ? NULL : gs_stks;
+    int64_t i = at;
+    for (int64_t k = 0; main && k < gs_nstks; k++) main[k].top = gs_fs_saved[i++];
+    for (int64_t k = 0; k < gs_fs_trap_nstks; k++) gs_fs_trap_stks[k].top = gs_fs_saved[i++];
+    gs_fs_nsaved = at;
+}
+
+/* What an entry saves of the Honk code it may stop part-way, and puts
+   back as it returns. Its catch frames go above that code's, none of
+   which it may take, so a failure never unwinds through the foreign
+   frames that called it: one it does not handle stops the processor. */
+#define GS_FS_ENTRY_SAVE()                                                         \
+    int64_t gs_fs_tops_ = gs_fs_save_tops();                                       \
     uintptr_t gs_fs_lim_ = gs_stack_limit, gs_fs_elim_ = gs_fs_entry_limit;        \
     gs_onst *gs_fs_on_ = gs_onst_head;                                             \
     int64_t gs_fs_floor_ = gs_catch_floor, gs_fs_ncatch_ = gs_ncatch;              \
     int64_t gs_fs_ctop_ = gs_check_top, gs_fs_ndefer_ = gs_ndefer;                 \
     int64_t gs_fs_ufloor_ = gs_unwind_floor, gs_fs_depth_ = gs_fs_depth;           \
     int gs_fs_unw_ = gs_unwinding;                                                 \
-    gs_stks = gs_fs_trap_stks;                                                     \
-    gs_nstks = gs_fs_trap_nstks;                                                   \
-    gs_fs_entry_limit = GS_SP() - GS_FS_TRAP_STACK + GS_FS_SLOP;                   \
-    GS_SET_STACK_LIMIT(gs_fs_entry_limit);                                         \
     gs_onst_head = NULL;                                                           \
     gs_catch_floor = gs_ncatch;                                                    \
     gs_check_top = -1;                                                             \
-    gs_unwinding = 0;                                                              \
+    gs_unwinding = 0;
+#define GS_FS_ENTRY_RESTORE()                                                      \
+    (gs_fs_restore_tops(gs_fs_tops_), gs_fs_entry_limit = gs_fs_elim_, GS_SET_STACK_LIMIT(gs_fs_lim_),              \
+     gs_onst_head = gs_fs_on_, gs_catch_floor = gs_fs_floor_, gs_ncatch = gs_fs_ncatch_, \
+     gs_check_top = gs_fs_ctop_, gs_ndefer = gs_fs_ndefer_, gs_unwind_floor = gs_fs_ufloor_, \
+     gs_unwinding = gs_fs_unw_, gs_fs_depth = gs_fs_depth_)
+
+/* An export's call from the host (GS_FS_EXPORT_ENTER, and LEAVE when it
+   returns): its native stack's limit is GS_FS_HOST_STACK below the call.
+   It uses the data stacks of the code it may have stopped (from an extern
+   that code called), above their tops. */
+static int64_t gs_fs_depth;
+#define GS_FS_EXPORT_ENTER()                                                       \
+    GS_FS_ENTRY_SAVE()                                                             \
+    gs_fs_entry_limit = gs_fs_limit_below(GS_SP(), GS_FS_HOST_STACK, gs_fs_depth ? gs_fs_lim_ : 0); \
+    GS_SET_STACK_LIMIT(gs_fs_entry_limit);                                         \
+    gs_fs_depth++;
+#define GS_FS_EXPORT_LEAVE() GS_FS_ENTRY_RESTORE()
+
+/* A trap entry (docs/findings/trap-fn.md), which foreign code a hardware
+   event runs calls on whatever native stack it gives it, maybe while other
+   Honk code is stopped part-way (GS_FS_TRAP_ENTER, and LEAVE when it
+   returns). It uses the trap block of data stacks, not the main one, and
+   its native stack's limit is GS_FS_TRAP_STACK below the call. One may
+   enter while another is stopped in an extern call (an interrupt in an
+   exit's wait): it goes on above that one in the trap block, as a call
+   would. Generated code keeps stack tops in locals between calls, so if
+   it enters where other trap code was stopped elsewhere (a fault in it),
+   that code's latest data may lie above the tops it finds: such an entry
+   must not return to the code it stopped. */
+#define GS_FS_TRAP_ENTER()                                                         \
+    gs_stack *gs_fs_stks_ = gs_stks;                                               \
+    int64_t gs_fs_nstks_ = gs_nstks;                                               \
+    GS_FS_ENTRY_SAVE()                                                             \
+    gs_stks = gs_fs_trap_stks;                                                     \
+    gs_nstks = gs_fs_trap_nstks;                                                   \
+    gs_fs_entry_limit = gs_fs_limit_below(GS_SP(), GS_FS_TRAP_STACK, gs_fs_depth ? gs_fs_lim_ : 0); \
+    GS_SET_STACK_LIMIT(gs_fs_entry_limit);                                         \
     gs_fs_depth = 1;
-#define GS_FS_TRAP_LEAVE()                                                         \
-    (gs_stks = gs_fs_stks_, gs_nstks = gs_fs_nstks_, gs_fs_entry_limit = gs_fs_elim_, \
-     GS_SET_STACK_LIMIT(gs_fs_lim_), gs_onst_head = gs_fs_on_, gs_catch_floor = gs_fs_floor_, \
-     gs_ncatch = gs_fs_ncatch_, gs_check_top = gs_fs_ctop_, gs_ndefer = gs_fs_ndefer_,      \
-     gs_unwind_floor = gs_fs_ufloor_, gs_unwinding = gs_fs_unw_, gs_fs_depth = gs_fs_depth_)
+#define GS_FS_TRAP_LEAVE() (gs_stks = gs_fs_stks_, gs_nstks = gs_fs_nstks_, GS_FS_ENTRY_RESTORE())
 
 /* The trap block: as many data stacks as the main block, reserved as the
    program starts (when it has a trap fn). */
@@ -481,7 +571,7 @@ GS_API void gs_rt_start(int argc, char **argv, uint64_t reserve, uint64_t gap, u
     if (mainregions > 0 && (uint64_t)mainregions > (gs_fs_hi - gs_fs_lo) / gs_fs_reserve)
         gs_panic("GS_FS_POOL holds fewer data stacks of GS_STACK_RESERVE bytes than the program needs");
     gs_fs_hi0 = gs_fs_hi;
-    gs_fs_entry_limit = GS_SP() - GS_FS_HOST_STACK + GS_FS_SLOP;
+    gs_fs_entry_limit = gs_fs_limit_below(GS_SP(), GS_FS_HOST_STACK, 0);
     GS_SET_STACK_LIMIT(gs_fs_entry_limit);
 }
 GS_API uint8_t *gs_reserve_region(gs_stack *stack) {

@@ -134,12 +134,14 @@ extern char isr_timer[], isr_nmi[], isr_spurious[], isr_faults[];
    fault's stub (32 of them, 16 bytes apart, from isr_faults) pushes its
    vector after the CPU's error code (or a zero for one without) and calls
    hv_fault with the vector, the code and RIP, then stops the machine. Each
-   aligns the stack and leaves the 32 bytes the Microsoft x64 convention
-   gives the callee. */
+   aligns the stack, leaves the 32 bytes the Microsoft x64 convention
+   gives the callee, and clears the direction flag the convention wants
+   clear (the runtime's memmove sets it while it copies). */
 __asm__(".globl isr_timer\n"
         "isr_timer:\n"
         "  push %rax; push %rcx; push %rdx; push %r8; push %r9; push %r10; push %r11\n"
         "  push %rbp; mov %rsp, %rbp; and $-16, %rsp; sub $32, %rsp\n"
+        "  cld\n"
         "  call hv_timer\n"
         "  mov %rbp, %rsp; pop %rbp\n"
         "  pop %r11; pop %r10; pop %r9; pop %r8; pop %rdx; pop %rcx; pop %rax\n"
@@ -169,6 +171,7 @@ __asm__(".globl isr_timer\n"
         "  mov 8(%rsp), %rdx\n"   /* error code */
         "  mov 16(%rsp), %r8\n"   /* RIP */
         "  and $-16, %rsp; sub $32, %rsp\n"
+        "  cld\n"
         "  call hv_fault\n"
         "  call host_fault_stop\n"
         "1: hlt; jmp 1b\n");

@@ -5,17 +5,21 @@ option 2. honkc implements it only under `--freestanding`
 (`docs/findings/freestanding-mode.md`); hosted builds keep guard pages.
 
 * Each region's `end` lies `GS_FS_DS_SLACK` (64 KiB) before its true end.
-  Every bump of a stack's top is followed by a check (`bump` in
-  `honkc/cg/cg_stacks.honk`). A write at the top before its bump is
-  checked first (`need`) when its size is not known small. So nothing is
-  written past a region.
+  Every rise of a stack's top is checked after it: through `bump`, or
+  `grew` where a prefix's few bytes are added directly
+  (`honkc/cg/cg_stacks.honk`). A write at the top before its rise is
+  checked first (`need`, `need_count`) unless its size is a small bound.
+  So a run fails before writing past a region.
 * A failure is `Check::capacity(need, have)`: the bytes wanted and the
-  bytes left. That is the member §10.4's 2^48 limit already uses
+  bytes left. §10.4's 2^48 limit already uses that member
   (`docs/design/language/10-compilation-model.md`), so handlers and
   `abortfree` cover it with no new member.
+* The guarantee rests on a hand audit of the growth sites. A fresh review
+  found two the first audit missed (`resize`'s fill and interpolation's
+  copies), now checked. A new site that writes before checking would be a
+  silent hole.
 * Not done: honkc proves no bound, so evidence cannot yet remove the
-  check. Its growth sites were audited by hand, and a new one that
-  writes before checking is a silent hole.
+  check.
 
 Questions:
 

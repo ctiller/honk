@@ -17,8 +17,11 @@ now accepts under `--freestanding`, for audit. It proposes a §7.13 beside
   stopped code's, and it cannot reach those (Q2 of
   `docs/findings/hardware-entry-points.md`): state comes only through its
   arguments and capabilities.
-* It may run while another trap fn is stopped part-way, as an interrupt
-  in an exit's HLT wait does in `os/hv/main.honk`.
+* It may run while another entry is stopped inside an extern call, as an
+  interrupt in an exit's HLT wait does in `os/hv/main.honk`. Stopped
+  anywhere else (a fault in Honk code), the stopped code's newest stack
+  data may sit above the tops the trap finds. So such an entry must not
+  return to it; the slice's fault entry stops the machine.
 * Q3, borrows across interrupts: masking stays a convention of the
   trampolines, outside the checker. The slice's Honk runs with interrupts
   masked, and only externs unmask them.

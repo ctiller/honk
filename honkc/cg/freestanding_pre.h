@@ -15,16 +15,25 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdarg.h>
+/* The C library: the four functions the C compiler itself may call keep
+   their names, as weak definitions a kernel's own replace; the rest are
+   the runtime's own, under gs_fs_ names (freestanding_rt.h). */
 void *memcpy(void *, const void *, size_t);
 void *memmove(void *, const void *, size_t);
 void *memset(void *, int, size_t);
 int memcmp(const void *, const void *, size_t);
-void *memchr(const void *, int, size_t);
-size_t strlen(const char *);
-void *malloc(size_t);
-void *calloc(size_t, size_t);
-void *realloc(void *, size_t);
-void free(void *);
+#define memchr gs_fs_memchr
+#define strlen gs_fs_strlen
+#define malloc gs_fs_malloc
+#define calloc gs_fs_calloc
+#define realloc gs_fs_realloc
+#define free gs_fs_free_
+static void *memchr(const void *, int, size_t);
+static size_t strlen(const char *);
+static void *malloc(size_t);
+static void *calloc(size_t, size_t);
+static void *realloc(void *, size_t);
+static void free(void *);
 /* Floating point is not supported (the runtime defines none of these),
    but the runtime's header helpers name them. */
 #define GS_FS_MATH1(fn) double fn(double); float fn##f(float);
