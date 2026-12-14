@@ -186,12 +186,27 @@ GS_LIBM float gs_coshf(float x) GS_LIBM1(coshf)
 GS_LIBM float gs_tanhf(float x) GS_LIBM1(tanhf)
 
 /* std's find_any and find_pair over a slice (gs_scan_any, gs_scan_pair); a
-   set is a pointer to std's ByteSet. Not in a freestanding unit, whose
-   runtime has no gs_scan_any (gcc -O0 keeps unused statics). */
+   set is a pointer to std's ByteSet. A freestanding unit's runtime has no
+   gs_scan_any: there they test each byte in the set's `members`, its first
+   256 bytes. */
 #ifndef GS_FREESTANDING
 static GS_UNUSED int64_t gs_find_any(sl_u8 s, const void *set) { return gs_scan_any(s.data, s.len, set); }
 static GS_UNUSED int64_t gs_find_pair(sl_u8 s, const void *a, int64_t d, const void *b) {
     return gs_scan_pair(s.data, s.len, a, d, b);
+}
+#else
+static GS_UNUSED int64_t gs_find_any(sl_u8 s, const void *set) {
+    const uint8_t *m = (const uint8_t *)set;
+    for (int64_t i = 0; i < s.len; i++)
+        if (m[s.data[i]]) return i;
+    return -1;
+}
+static GS_UNUSED int64_t gs_find_pair(sl_u8 s, const void *a, int64_t d, const void *b) {
+    const uint8_t *ma = (const uint8_t *)a, *mb = (const uint8_t *)b;
+    if (d < 0 || d >= s.len) return -1;
+    for (int64_t i = 0; i + d < s.len; i++)
+        if (ma[s.data[i]] && mb[s.data[i + d]]) return i;
+    return -1;
 }
 #endif
 

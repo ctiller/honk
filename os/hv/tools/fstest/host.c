@@ -61,6 +61,8 @@ int main(void) {
     expect("exhaustion by interpolation caught", caught(5), -3);
     expect("integer and bool text", caught(6), 9);
     expect("no failure", caught(9), 4);
+    expect("find_any and find_pair", caught(10), 404);
+    expect("100000 caught failures keep no text", many_caught(100000), -100000);
     expect("abort caught", aborted(1), 7);
     expect("no abort", aborted(0), 0);
     uint64_t buf[4] = {1, 2, 3, 4};

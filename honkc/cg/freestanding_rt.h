@@ -396,11 +396,13 @@ GS_API void gs_stack_check(void) {
         if (gs_fs_sp_ < gs_stack_limit + (uintptr_t)(n)) gs_stack_check_fail();   \
     } while (0)
 /* The first statement of a function in a recursive cycle (and of a nested
-   export): its frame is allocated (the probe's address needs it) but not
-   yet written, so the stack pointer is compared with the limit in one asm
-   block that writes nothing. Below it, the failure runs on the emergency
-   stack (gs_fs_emerg_fail), so however large the frame, nothing is written
-   past the limit. */
+   export), once its frame is allocated (the probe's address needs it): the
+   stack pointer is compared with the limit in one asm block that writes
+   nothing, and below it the failure runs on the emergency stack
+   (gs_fs_emerg_fail). The prologue may already have written in the frame
+   (gcc's stack-clash probes, spilled parameters): the caller's
+   gs_fs_call_check is what keeps a frame above the limit; this is the
+   backstop for a call it did not see, through a function value. */
 #ifndef GS_FS_EMERG_STACK
 #define GS_FS_EMERG_STACK (64u << 10)
 #endif
