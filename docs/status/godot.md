@@ -21,14 +21,15 @@ Showing a control refreshes its layout. `global_transform` and
 `with_canvas` take a mutable scene and cache unsnapped transforms.
 In-tree transform notifications invalidate descendants up to layer boundaries.
 Tree exit and entry invalidate the whole subtree.
-Detached controls invalidate their own cached transforms on every
-position change and receive no parent transform notifications. Local
-edits reuse the resolved layout direction until reentry. The first
-`is_layout_rtl` query after exit follows the current parent chain, which
-can already include a new detached parent.
-In detached subtrees, removal preserves cached world transforms.
-Parenting invalidates only the child. Reparenting to a detached parent
-with global position preserved uses the old world origin before pivot correction.
+`reparent` uses `TransformMath` for camera entry between scroll ticks.
+On a Control, `keep_global_transform` restores only the world origin
+after entry callbacks.
+Detached controls invalidate their own world cache on every move and
+receive no parent transform notifications. The first `is_layout_rtl`
+after exit follows the current parents. Edits reuse it until reentry.
+Off-tree removal preserves cached transforms. Parenting invalidates
+only the child. Preserving position under a detached parent uses the
+old world origin before pivot correction.
 `global_transform_const` reads without updating the cache.
 Pass viewport dimensions to `instantiate`. After edits or resizing, call
 `layout_controls` before querying retained transforms or updating cameras.
@@ -128,19 +129,19 @@ The [fingerprinter](../../ports/godot/fingerprint.py) pairs GPUs by name
 with Godot's mobile renderer and native loader. It compares four world
 points (local for CanvasLayer) and exact 32×32 RGBA8 frames. 135 playback
 records cover clip, frame, progress, speed, playing flag and signals at
-125 ms ticks and between edits. 9,407 camera records track selection,
+125 ms ticks and between edits. 9,452 camera records track selection,
 canvas transform, center and four screen points after scrolling,
 including 120 material, 325 layer, 360 polygon, 840 gradient texture and 1,380
-line frames (420 gradients, 540 curves). 4,229 UI frames include 243
-clipping and 2,522 TextureRect frames and 11,936 control records of positions, sizes, directions,
+line frames (420 gradients, 540 curves). 4,274 UI frames include 243
+clipping and 2,562 TextureRect frames and 12,041 control records of positions, sizes, directions,
 combined pivots, anchors and offsets. 120 frames cover 108 resource name queries.
 829 motion samples at 125 ms include target and rotation.
-1,353 frames add 2,615 parallax records of positions, offsets, repeats
-and processing state. 459 frames combine controls and parallax, including
-213 with a camera on a Control. Camera edits use initial depth-first order. See
+1,398 frames add 2,660 parallax records of positions, offsets, repeats
+and processing state. 504 frames combine controls and parallax, including
+258 with a camera on a Control. Camera edits use initial depth-first order. See
 [run instructions](../../ports/godot/README.md#checks).
 
-All 9853 frames from 1257 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 9898 frames from 1266 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping approximates fused mobile operations
 with compensated binary32 dot products. Rounding order and extreme
 scales can change coverage near half pixels. Outside this corpus, two
@@ -159,5 +160,5 @@ UV boundaries and rounding ties can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `ff1e230bf665ef0387823ea084039c363d0bf06304cf2ef00eede812d356a001` |
-| NVIDIA RTX 4090 Laptop | `988745bef5b0b46a1366d002009684619734df43d922b7e5bea8331afad44144` |
+| Intel Iris Xe | `df355c65cd9a363551ab901147ce04b7ddc3ba69ab43270852af977bfc422fe7` |
+| NVIDIA RTX 4090 Laptop | `18b183ba0f11a61792f514f243cb9f141e2a65a7ef7bab93b0f96459d85ce5d9` |
