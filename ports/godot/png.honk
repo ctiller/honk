@@ -1,0 +1,220 @@
+// Decode non-interlaced 8-bit PNGs into straight RGBA for the canvas
+// storage buffer (at most 8,388,608 pixels). Supports absent gAMA or
+// 45455. The caller declares the Honk zlib package at its program root.
+namespace png;
+import std;
+import binary;
+import zlib;
+
+fn paeth(left: u8, up: u8, corner: u8) -> u8 / {} {
+    let a: i64 = left;
+    let b: i64 = up;
+    let c: i64 = corner;
+    let p = a + b - c;
+    let da = abs(p - a);
+    let db = abs(p - b);
+    let dc = abs(p - c);
+    if da <= db && da <= dc {
+        return left;
+    }
+    if db <= dc {
+        return up;
+    }
+    return corner;
+}
+
+fn unfilter(bytes: u8[:], stride: i64, channels: i64) -> bool / {} {
+    var row = 0;
+    while row < bytes.len {
+        let filter = bytes[row] by runtime_check();
+        if filter > 4 {
+            return false;
+        }
+        if filter != 0 {
+            for i in row + 1..(row + stride by runtime_check()) {
+                let l: u8 = if i > (row + channels by runtime_check()) {
+                    (bytes[i - channels] by runtime_check())
+                } else {
+                    0
+                };
+                let u: u8 = if row > 0 {
+                    (bytes[i - stride] by runtime_check())
+                } else {
+                    0
+                };
+                let ul: u8 = if row > 0 && i > (row + channels by runtime_check()) {
+                    (bytes[i - stride - channels] by runtime_check())
+                } else {
+                    0
+                };
+                let prediction: u8 = match filter {
+                    1 => l,
+                    2 => u,
+                    3 => ((l as u32 + u) >> 1) as! u8,
+                    _ => paeth(l, u, ul),
+                };
+                bytes[i]⚠️ += prediction;
+            }
+        }
+        row += stride; by runtime_check()
+    }
+    return true;
+}
+
+// A zero size signals failure without appending pixels. Ancillary
+// metadata other than transparency and gamma is not interpreted.
+fn decode(data: const u8[:], out: append f32[4][>..]&) -> u32, u32 / {} {
+    let signature: u8[8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    if data.len < 33 || data[..8] != signature {
+        return 0, 0;
+    }
+    var pos: i64 = 8;
+    var w: u32 = 0;
+    var h: u32 = 0;
+    var kind: u8 = 0;
+    var channels: i64 = 0;
+    var palette: const u8[:] = data[..0];
+    var alpha: const u8[:] = data[..0];
+    var compressed: u8[>..] = [];
+    var started = false;
+    var ended = false;
+    var gamma = false;
+    var transparency = false;
+    loop {
+        if !binary::range_ok(data, pos, 12) {
+            return 0, 0;
+        }
+        let n: i64 = binary::u32be(data, pos);
+        if !binary::range_ok(data, pos, n + 12 by runtime_check()) {
+            return 0, 0;
+        }
+        let tag = data[pos + 4..pos + 8] by runtime_check();
+        for c, i in tag {
+            if !(c >= 'A' && c <= 'Z') && !(i != 2 && c >= 'a' && c <= 'z') {
+                return 0, 0;
+            }
+        }
+        let bytes = data[pos + 8..pos + 8 + n] by runtime_check();
+        if zlib::crc32(data[pos + 4..pos + 8 + n] by runtime_check()) != binary::u32be(data, pos + 8 + n by runtime_check()) {
+            return 0, 0;
+        }
+        pos += n + 12 by runtime_check(); by runtime_check()
+        if w == 0 {
+            if tag != "IHDR" || n != 13 || (bytes[8] by runtime_check()) != 8 || (bytes[10] by runtime_check()) != 0 || (bytes[11] by runtime_check()) != 0 || (bytes[12] by runtime_check()) != 0 {
+                return 0, 0;
+            }
+            w = binary::u32be(bytes, 0);
+            h = binary::u32be(bytes, 4);
+            if w == 0 || h == 0 || w as u64 * h > 8388608 {
+                return 0, 0;
+            }
+            kind = bytes[9] by runtime_check();
+            channels = match kind {
+                0,
+                3 => 1,
+                2 => 3,
+                4 => 2,
+                6 => 4,
+                _ => 0
+            };
+            if channels == 0 {
+                return 0, 0;
+            }
+        } else if tag == "IDAT" {
+            if ended || (kind == 3 && palette.len == 0) {
+                return 0, 0;
+            }
+            compressed.append(bytes);
+            started = true;
+        } else if tag == "IEND" {
+            if !started || n != 0 || pos != data.len {
+                return 0, 0;
+            }
+            break;
+        } else if tag == "gAMA" {
+            // Other gamma values require a color transfer before sampling.
+            if gamma || started || palette.len > 0 || n != 4 || binary::u32be(bytes, 0) != 45455 {
+                return 0, 0;
+            }
+            gamma = true;
+        } else if tag == "PLTE" {
+            if started || palette.len != 0 || transparency || kind == 0 || kind == 4
+                || n < 3 || n > 768 || n % 3 != 0 {
+                return 0, 0;
+            }
+            palette = bytes;
+        } else if tag == "tRNS" {
+            if started || transparency || (kind == 0 && n != 2) || (kind == 2 && n != 6)
+                || (kind == 3 && (palette.len == 0 || n > palette.len / 3)) || kind == 4 || kind == 6 {
+                return 0, 0;
+            }
+            if kind == 0 || kind == 2 {
+                for b, i in bytes {
+                    if i % 2 == 0 && b != 0 {
+                        return 0, 0;
+                    }
+                }
+            }
+            transparency = true;
+            alpha = bytes;
+        } else {
+            if (tag[0] & 32) == 0 {
+                return 0, 0;
+            }
+            if started {
+                ended = true;
+            }
+        }
+    }
+    let stride = w * channels + 1 by runtime_check();
+    let expected = stride * h by runtime_check();
+    var bytes: u8[>..] = [];
+    if !zlib::uncompress_limited(bytes, compressed, expected, true) || bytes.len != expected
+        || !unfilter(bytes, stride, channels) {
+        return 0, 0;
+    }
+    if kind == 3 {
+        for y in 0..h {
+            let row = y * stride + 1 by runtime_check();
+            for x in 0..w {
+                if (bytes[row + x] by runtime_check()) >= palette.len / 3 {
+                    return 0, 0;
+                }
+            }
+        }
+    }
+    for y in 0..h {
+        var i = y * stride + 1 by runtime_check();
+        for x in 0..w {
+            var r = bytes[i] by runtime_check();
+            var g = r;
+            var b = r;
+            var a: u8 = 255;
+            if kind == 3 {
+                let index: i64 = r;
+                r = palette[index * 3] by runtime_check();
+                g = palette[index * 3 + 1] by runtime_check();
+                b = palette[index * 3 + 2] by runtime_check();
+                if index < alpha.len {
+                    a = alpha[index];
+                }
+            } else if kind == 2 || kind == 6 {
+                g = bytes[i + 1] by runtime_check();
+                b = bytes[i + 2] by runtime_check();
+                if kind == 6 {
+                    a = bytes[i + 3] by runtime_check();
+                } else if alpha.len == 6 && r == binary::u16be(alpha, 0) && g == binary::u16be(alpha, 2)
+                    && b == binary::u16be(alpha, 4) {
+                    a = 0;
+                }
+            } else if kind == 4 {
+                a = bytes[i + 1] by runtime_check();
+            } else if alpha.len == 2 && r == binary::u16be(alpha, 0) {
+                a = 0;
+            }
+            out.push([r / 255.0f32, g / 255.0f32, b / 255.0f32, a / 255.0f32]);
+            i += channels; by runtime_check()
+        }
+    }
+    return w, h;
+}

@@ -1,0 +1,342 @@
+import .canvas;
+import std.gpu;
+import std.lower;
+
+struct CanvasVaryings { position: gpu::Position, color: f32[4], uv: f32[2], image: u32[4], bounds: f32[4], slot: u32 }
+
+verified(abortfree) program canvas_vertex<S: gpu::ReadStorage<f32[4]>, U: gpu::Uniform<canvas::Uniforms>>(
+    point: f32[2], color: f32[4], uv: f32[2], image: u32[4], bounds: f32[4], slot: u32) -> CanvasVaryings / { U, S } {
+    let params = U::get();
+    let data = S::slice();
+    let view = if slot == 0u32 {
+        params.world
+    } else {
+        let axes = texel(data, slot);
+        let origin = texel(data, slot + 1u32);
+        canvas::Transform2D { x: [axes[0], axes[1]], y: [axes[2], axes[3]], origin: [origin[0], origin[1]] }
+    };
+    let snapping = params.snap_vertices != 0u32;
+    let p = if snapping {
+        canvas::snap(canvas::vertex_xform(view, point))
+    } else {
+        canvas::xform(view, point)
+    };
+    // Godot adds 1e-5 to normalized UVs after snapping.
+    let coords: f32[2] = if snapping {
+        [uv[0] + 0.00001f32, uv[1] + 0.00001f32]
+    } else {
+        uv
+    };
+    let x = p[0] * params.pixel_scale[0] - 1.0;
+    let y = p[1] * params.pixel_scale[1] - 1.0;
+    CanvasVaryings { position: gpu::Position { v: [x, y, 0.0, 1.0] }, color: color, uv: coords, image: image, bounds: bounds, slot: slot }
+}
+
+// Keep the fractional bits and the low tile bit. The full-product
+// profile truncates signed coordinates to 22 fractional bits. The
+// fixed-weight profile floors to 21 (22 for large images).
+// Unsigned conversion wraps, so negative tiles retain the same parity.
+verified(abortfree) fn texture_units(coord: f32, fixed: u32, large: bool) -> u32 / {} {
+    if fixed == 0u32 {
+        return (coord * 4194304.0f32) as! u32;
+    }
+    let scaled: f32 = if large {
+        coord * 4194304.0f32
+    } else {
+        coord * 2097152.0f32
+    };
+    let step: u32 = if large {
+        1u32
+    } else {
+        2u32
+    };
+    let units = scaled as! u32;
+    let integral: f32 = scaled as! i32;
+    if scaled < 0.0f32 && scaled > -8388608.0f32 && integral > scaled {
+        return (units - 1u32) * step;
+    }
+    units * step
+}
+
+struct Address { index: u32, fraction: u32, reverse: bool }
+
+// The texture budget bounds each dimension by 2^23. The rounded
+// product can cross an integer boundary only by landing on it. In that
+// case bit 21 of the exact product distinguishes rounding up from down.
+// Unsigned multiplication preserves all 22 low bits even on overflow.
+verified(abortfree) fn address(coord: f32, extent: u32, mode: u32, fixed: u32, large: bool) -> Address / {} {
+    if (mode & 12u32) == 0u32 {
+        if coord <= 0.0f32 {
+            return Address { index: 0u32, fraction: 0u32, reverse: false };
+        }
+        if coord >= 1.0f32 {
+            return Address { index: extent - 1u32, fraction: 0x400000u32, reverse: false };
+        }
+    }
+    let units = texture_units(coord, fixed, large);
+    let fraction = units & 0x3fffffu32;
+    let normalized: f32 = fraction * 0.0000002384185791015625f32;
+    let position: f32 = normalized * extent;
+    let candidate = position as! u32;
+    let rounded: f32 = candidate;
+    let remainder = (fraction * extent) & 0x3fffffu32;
+    let index = if position == rounded && (remainder & 0x200000u32) != 0u32 {
+        candidate - 1u32
+    } else {
+        candidate
+    };
+    let reverse = (mode & 8u32) != 0u32 && (units & 0x400000u32) != 0u32;
+    Address { index: index, fraction: remainder, reverse: reverse }
+}
+
+verified(abortfree) fn nearest_index(axis: Address, extent: u32) -> u32 / {} {
+    if axis.reverse {
+        return extent - 1u32 - axis.index;
+    }
+    axis.index
+}
+
+struct Footprint { low: u32, high: u32, weight: f32 }
+verified(abortfree) fn footprint(axis: Address, extent: u32, mode: u32) -> Footprint / {} {
+    // Round the exact fractional product to eight bits at texel centers.
+    // Only repeat wraps across edges. Mirror reverses texel addresses
+    // after rounding, preserving the order of the two filter weights.
+    let scaled: f32 = axis.fraction * 0.00006103515625f32;
+    let rounded = (scaled + 0.5f32) as! u32;
+    let last = extent - 1u32;
+    let repeat = (mode & 4u32) != 0u32;
+    var low = axis.index;
+    var high = axis.index;
+    var units = rounded + 128u32;
+    if axis.fraction < 0x200000u32 {
+        if low != 0u32 {
+            low = low - 1u32;
+        } else if repeat {
+            low = last;
+        }
+    } else {
+        units = rounded - 128u32;
+        if high < last {
+            high = high + 1u32;
+        } else if repeat {
+            high = 0u32;
+        }
+    }
+    let weight: f32 = units * 0.00390625f32;
+    if axis.reverse {
+        return Footprint { low: last - low, high: last - high, weight: weight };
+    }
+    Footprint { low: low, high: high, weight: weight }
+}
+verified(abortfree) fn texel(data: const f32[4][:], index: u32) -> f32[4] / {} {
+    if index < (data.len as! u32) {
+        return data[index];
+    }
+    [0.0; 4]
+}
+verified(abortfree) fn fixed_weight(value: f32) -> f32 / {} {
+    let rounded = (value * 256.0f32 + 0.5f32) as! u32;
+    rounded * 0.00390625f32
+}
+// Recover the sum of byte texels times integer weights (0..65280).
+// The fixed profile rounds to a 16-bit normalized sample before tint.
+verified(abortfree) fn fixed_sample(value: f32) -> f32 / {} {
+    let sum = (value * 65280.0f32 + 0.5f32) as! u32;
+    let scaled: f32 = (sum * 257u32 + 128u32) * 0.00390625f32;
+    let units: f32 = scaled as! u32;
+    units / 65535.0f32
+}
+// The two HDR profiles align texels to a shared exponent before
+// weighting. At equal weights, a channel of 1 next to cancelling
+// powers of two disappears at 2^28 on RTX and 2^32 on Iris Xe.
+verified(abortfree) fn hdr_abs(v: f32) -> f32 / {} {
+    if v < 0.0f32 {
+        -v
+    } else {
+        v
+    }
+}
+verified(abortfree) fn hdr_max(a: f32, b: f32) -> f32 / {} {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+verified(abortfree) fn align_texel(value: f32, step: f32) -> f32 / {} {
+    let magnitude = hdr_abs(value);
+    let bias = step * 8388608.0f32;
+    if magnitude >= bias {
+        return value;
+    }
+    // At this bias, adjacent binary32 values are exactly one step
+    // apart. Correct upward rounding to truncate the magnitude.
+    let rounded = (bias + magnitude) - bias;
+    let aligned = if rounded > magnitude {
+        rounded - step
+    } else {
+        rounded
+    };
+    if value < 0.0f32 {
+        -aligned
+    } else {
+        aligned
+    }
+}
+
+// Carry the low part of each product and sum through cancellation.
+verified(abortfree) fn hdr_product(value: f32, weight: f32, step: f32) -> f32[2] / {} {
+    let a = align_texel(value, step);
+    let product = a * weight;
+    let ah = canvas::high_part(a);
+    let al = a - ah;
+    let wh = canvas::high_part(weight);
+    let wl = weight - wh;
+    let error = (((ah * wh - product) + ah * wl) + al * wh) + al * wl;
+    [product, error]
+}
+verified(abortfree) fn hdr_sum(a: f32[2], b: f32[2]) -> f32[2] / {} {
+    let sum = a[0] + b[0];
+    let error = canvas::sum_residue(a[0], b[0], sum) + (a[1] + b[1]);
+    [sum, error]
+}
+// A zero-weight neighbor cannot set the exponent for a sample at
+// a texel center or on an axis shared by two texels.
+verified(abortfree) fn hdr_source(value: f32, weight: f32) -> f32 / {} {
+    if weight == 0.0f32 {
+        return 0.0f32;
+    }
+    value
+}
+verified(abortfree) fn hdr_channel(a: f32, b: f32, c: f32, d: f32, weights: f32[4], fixed: u32) -> f32 / {} {
+    let v0 = hdr_source(a, weights[0]);
+    let v1 = hdr_source(b, weights[1]);
+    let v2 = hdr_source(c, weights[2]);
+    let v3 = hdr_source(d, weights[3]);
+    let peak = hdr_max(hdr_max(hdr_abs(v0), hdr_abs(v1)), hdr_max(hdr_abs(v2), hdr_abs(v3)));
+    // Leave room for the 4097 multiplier in high_part.
+    let large = peak > 8.0e34f32;
+    let scale: f32 = if large {
+        0.0001220703125f32
+    } else {
+        1.0f32
+    };
+    let precision: f32 = if fixed == 0u32 {
+        0.00390625f32
+    } else {
+        0.0625f32
+    };
+    let base: f32 = peak * scale * precision;
+    // The next binary32 value above 2^-24 advances a positive normal
+    // significand by one ULP when multiplied by it and added back.
+    let epsilon: f32 = 5.960465188081798e-8f32;
+    let step = (base + base * epsilon) - base;
+    let top = hdr_sum(hdr_product(v0 * scale, weights[0], step), hdr_product(v1 * scale, weights[1], step));
+    let bottom = hdr_sum(hdr_product(v2 * scale, weights[2], step), hdr_product(v3 * scale, weights[3], step));
+    let total = hdr_sum(top, bottom);
+    let value = total[0] + total[1];
+    if large {
+        value * 8192.0f32
+    } else {
+        value
+    }
+}
+
+verified(abortfree) fn sample_canvas(data: const f32[4][:], uv: f32[2], image: u32[4], mode: u32, fixed: u32) -> f32[4] / {} {
+    let large = image[1] > 8192u32 || image[2] > 8192u32;
+    let u = address(uv[0], image[1], mode, fixed, large);
+    let v = address(uv[1], image[2], mode, fixed, large);
+    if (mode & 2u32) == 0u32 {
+        let x = nearest_index(u, image[1]);
+        let y = nearest_index(v, image[2]);
+        return texel(data, image[0] + y * image[1] + x);
+    }
+    let x = footprint(u, image[1], mode);
+    let y = footprint(v, image[2], mode);
+    let top = image[0] + y.low * image[1];
+    let bottom = image[0] + y.high * image[1];
+    let a = texel(data, top + x.low);
+    let b = texel(data, top + x.high);
+    let c = texel(data, bottom + x.low);
+    let d = texel(data, bottom + x.high);
+    let hdr = (image[3] & 32u32) != 0u32;
+    let product = x.weight * y.weight;
+    let wd = if fixed == 0u32 {
+        product
+    } else {
+        fixed_weight(product)
+    };
+    let wb = x.weight - wd;
+    let wc = y.weight - wd;
+    let wa = 1.0f32 - wb - wc - wd;
+    if hdr {
+        let weights: f32[4] = [wa, wb, wc, wd];
+        return [hdr_channel(a[0], b[0], c[0], d[0], weights, fixed),
+            hdr_channel(a[1], b[1], c[1], d[1], weights, fixed),
+            hdr_channel(a[2], b[2], c[2], d[2], weights, fixed),
+            hdr_channel(a[3], b[3], c[3], d[3], weights, fixed)];
+    }
+    let color: f32[4] = [a[0] * wa + b[0] * wb + c[0] * wc + d[0] * wd,
+        a[1] * wa + b[1] * wb + c[1] * wc + d[1] * wd,
+        a[2] * wa + b[2] * wb + c[2] * wc + d[2] * wd,
+        a[3] * wa + b[3] * wb + c[3] * wc + d[3] * wd];
+    if fixed != 0u32 {
+        return [fixed_sample(color[0]), fixed_sample(color[1]), fixed_sample(color[2]), fixed_sample(color[3])];
+    }
+    color
+}
+
+verified(abortfree) fn clip_uv(v: f32, low: f32, high: f32) -> f32 / {} {
+    let bounded = if v < low {
+        low
+    } else {
+        v
+    };
+    if bounded > high {
+        high
+    } else {
+        bounded
+    }
+}
+verified(abortfree) program canvas_fragment<S: gpu::ReadStorage<f32[4]>, U: gpu::Uniform<canvas::Uniforms>>(
+    color: f32[4], uv: f32[2], image: u32[4], bounds: f32[4], slot: u32) -> f32[4] / { U, S } {
+    let params = U::get();
+    let tint = canvas::multiply(color, params.tint);
+    let texels = S::slice();
+    // Both special light modes bypass CanvasModulate. Without lights,
+    // light-only keeps RGB for premultiplied and multiply blending.
+    let modulation: f32[4] = if (image[3] & 128u32) != 0u32 {
+        [1.0, 1.0, 1.0, 0.0]
+    } else if (image[3] & 64u32) != 0u32 {
+        [1.0; 4]
+    } else if slot == 0u32 {
+        params.modulation
+    } else {
+        texel(texels, slot - 1u32)
+    };
+    if image[1] == 0u32 {
+        return canvas::multiply(tint, modulation);
+    }
+    let mode = if (image[3] & 15u32) == 0u32 {
+        params.default_sampler
+    } else {
+        image[3]
+    };
+    let coords: f32[2] = if (image[3] & 16u32) != 0u32 {
+        [clip_uv(uv[0], bounds[0], bounds[2]), clip_uv(uv[1], bounds[1], bounds[3])]
+    } else {
+        uv
+    };
+    let sample = sample_canvas(texels, coords, image, mode, params.fixed_weights);
+    canvas::multiply(canvas::multiply(sample, tint), modulation)
+}
+
+fn canvas_shaders() -> canvas::Shaders {
+    let vertex = with lower::SpirV {
+        lower(canvas_vertex<gpu::ReadStorageBuf<f32[4], 0, 3>, gpu::PushConst<canvas::Uniforms>>)
+    };
+    let fragment = with lower::SpirV {
+        lower(canvas_fragment<gpu::ReadStorageBuf<f32[4], 0, 3>, gpu::PushConst<canvas::Uniforms>>)
+    };
+    canvas::Shaders { vertex: vertex, fragment: fragment }
+}

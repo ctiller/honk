@@ -1,0 +1,58 @@
+"""Record boundaries for the variable-length offscreen scene traces."""
+import struct
+
+if __package__:
+    from .mesh_cases import name_record
+else:
+    from mesh_cases import name_record
+
+
+def playback_records(corpus, data):
+    offset = 0
+    records = {}
+    for frame in corpus:
+        if frame.startswith("playback "):
+            size, = struct.unpack_from("<I", data, offset)
+            end = offset + 4 + size
+            count, = struct.unpack_from("<I", data, end + 13)
+            records[frame] = data[offset:end + 17 + count]
+            offset = end + 17 + count
+    if not records or offset != len(data):
+        raise AssertionError("incomplete playback trace")
+    return records
+
+
+def camera_records(frames, data, commands):
+    records = {}
+    offset = options = 0
+    # The first frame of each scene is its command key. All subsequent
+    # edits use that scene's options, including both optional node lists.
+    for frame in frames:
+        if frame in commands:
+            options, = struct.unpack_from("<I", commands[frame], 4)
+        if frame.startswith("camera ") and not options & 8:
+            raise AssertionError(f"missing camera flag: {frame}")
+        if frame.startswith("camera motion ") and not options & 16:
+            raise AssertionError(f"missing motion flag: {frame}")
+        if frame.startswith(("camera parallax ", "camera motion parallax ")) and not options & 32:
+            raise AssertionError(f"missing parallax flag: {frame}")
+        if not options & 8:
+            continue
+        start = offset
+        offset += struct.calcsize("<i19f" if options & 16 else "<i16f")
+        offset += name_record(frame, data, offset)
+        for flag, label, fmt in ((128, "control", "<II14f"), (32, "parallax", "<IIi10f")):
+            if not options & flag:
+                continue
+            if offset + 4 > len(data):
+                raise AssertionError(f"missing {label} count: {frame}")
+            count, = struct.unpack_from("<I", data, offset)
+            if not count:
+                raise AssertionError(f"empty {label} trace: {frame}")
+            offset += 4 + count * struct.calcsize(fmt)
+        if offset > len(data) or frame in records:
+            raise AssertionError(f"truncated or duplicate camera record: {frame}")
+        records[frame] = data[start:offset]
+    if not records or len(data) != offset:
+        raise AssertionError("incomplete camera trace")
+    return records
