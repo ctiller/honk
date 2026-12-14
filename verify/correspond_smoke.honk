@@ -1,0 +1,257 @@
+// runtime-define: GS_STACK_RESERVE=274877906944
+// (As honki/driver/main.honk: honki's run reserves data stacks lazily.)
+// A smoke test of verify/correspond.honk: the five functions of
+// verify/demand/correspond.honk on eight small programs, each Seen printed,
+// and where the compiled runs and the reference disagree (owes, checked
+// here by its definition). A tool for whoever changes those functions,
+// not a proof or an acceptance test.
+//   build: honkc build --admit --trust=unverified -O0 --stdlib stdlib verify/correspond_smoke.honk -o build/corr-smoke
+import os;
+import honki from "../honki";
+import token from "../honki/demand";
+import honkc from "../honkc";
+import x64m from "../machine/x64";
+import .demand.correspond;
+import .correspond;
+
+let P_PRINT: const u8[:] = """
+import os;
+program main() / { Stdio, Foreign } {
+    print("hello");
+    Stdio::write_err("to stderr\n");
+    print(f"n = {6 * 7}");
+}
+""";
+
+let P_RESULT: const u8[:] = """
+import os;
+fn sq(x: i64) -> i64 {
+    return x * x;
+}
+program main() -> i64 / { Stdio, Foreign } {
+    print(f"sq {sq(5)}");
+    return sq(4) - 3;
+}
+""";
+
+let P_EXIT: const u8[:] = """
+import os;
+program main() -> i64 / { Stdio, Foreign } {
+    print("before exit");
+    exit(-3);
+    return 1;
+}
+""";
+
+let P_INDEX: const u8[:] = """
+import os;
+fn get(k: i64) -> i64 {
+    let a: i64[4] = [10, 20, 30, 40];
+    return a[k];
+}
+program main() -> i64 / { Stdio, Foreign } {
+    print("indexing");
+    return get(5);
+}
+""";
+
+let P_LOOP: const u8[:] = """
+import os;
+program main() -> i64 / { Stdio, Foreign } {
+    var acc: i64 = 0;
+    var i: i64 = 0;
+    while i < 10 {
+        acc += i * i;
+        i++;
+    }
+    print(f"acc {acc}");
+    return acc % 256;
+}
+""";
+
+let P_HANDLER: const u8[:] = """
+import os;
+capability Log {
+    fn emit(v: i64);
+}
+fn work(n: i64) / { Log } {
+    var i: i64 = 1;
+    while i <= n {
+        Log::emit(i * 10);
+        i++;
+    }
+}
+program main() -> i64 / { Stdio, Foreign } {
+    var total: i64 = 0;
+    with Log {
+        fn emit(v: i64) {
+            total += v;
+            print(f"emit {v}");
+        }
+    } {
+        work(3);
+    }
+    return total;
+}
+""";
+
+let P_ABORT: const u8[:] = """
+import os;
+program main() -> i64 / { Stdio, Foreign } {
+    print("about to abort");
+    Stdio::write_err("first\n");
+    abort("boom");
+    return 1;
+}
+""";
+
+let P_OVERFLOW: const u8[:] = """
+import os;
+fn grow(x: i8, d: i8) -> i8 {
+    return x + d;
+}
+program main() -> i64 / { Stdio, Foreign } {
+    print("adding");
+    return grow(100, 28);
+}
+""";
+
+fn end_name(e: corr::End) -> const u8[:] {
+    return match e {
+        Status => "Status",
+        Check => "Check",
+        Abort => "Abort",
+        Requires => "Requires",
+        Hole => "Hole",
+        Fuel => "Fuel",
+        Other => "Other",
+    };
+}
+
+// s as one line: its end, code, and its two streams quoted.
+fn show(label: const u8[:], s: const corr::Seen&) / { Stdio } {
+    var o: u8[>..] = [];
+    var e: u8[>..] = [];
+    if s.outs >= 0 && s.outs <= s.trace.len {
+        o.append(s.trace[..s.outs]);
+        e.append(s.trace[s.outs..]);
+    }
+    var line: u8[>..] = [];
+    format(line, f"  {label}: {end_name(s.end)} {s.code} out=");
+    quote(o[..], line);
+    line.append(" err=");
+    quote(e[..], line);
+    line.push('\n');
+    Stdio::write_out(line);
+}
+
+// t in double quotes, its newlines, quotes and backslashes escaped.
+fn quote(t: const u8[:], out: u8[>..]&) {
+    out.push('"');
+    for c in t {
+        if c == '\n' {
+            out.append("\\n");
+        } else if c == '"' || c == '\\' {
+            out.push('\\');
+            out.push(c);
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('"');
+}
+
+// owes (the demand's spec fn), computed.
+fn owes(r: const corr::Seen&, c: const corr::Seen&) -> bool {
+    if r.end == corr::End.Requires {
+        return true;
+    }
+    if r.outs < 0 || r.outs > r.trace.len || c.outs < 0 || c.outs > c.trace.len {
+        return false;
+    }
+    if r.end == corr::End.Hole || r.end == corr::End.Fuel {
+        let ro = r.trace[..r.outs];
+        let re = r.trace[r.outs..];
+        let co = c.trace[..c.outs];
+        let ce = c.trace[c.outs..];
+        return c.end != corr::End.Requires && c.end != corr::End.Hole && ro.len <= co.len && co[..ro.len] == ro
+            && re.len <= ce.len && ce[..re.len] == re;
+    }
+    return r.end == c.end && r.code == c.code && r.outs == c.outs && r.trace[..] == c.trace[..];
+}
+
+fn note(bad: i64&, what: const u8[:], ok: bool) / { Stdio } {
+    if !ok {
+        bad += 1;
+        Stdio::write_out(f"  DISAGREE: {what}\n");
+    }
+}
+
+// The five functions on src; the disagreements, counted.
+fn case(label: const u8[:], src: const u8[:]) -> i64 / { Stdio } {
+    Stdio::write_out(f"{label}:\n");
+    let acc = corr::accepted(src);
+    Stdio::write_out(f"  accepted: {acc}\n");
+    let r = corr::reference(src);
+    show("reference", r);
+    var bad = 0;
+    for level in 0..3 {
+        let i0 = corr::ir_run(src, level, false);
+        show(f"ir_run -O{level} unoptimized", i0);
+        let i1 = corr::ir_run(src, level, true);
+        show(f"ir_run -O{level} optimized", i1);
+        let x = corr::x64_run(src, level);
+        show(f"x64_run -O{level}", x);
+        let ci = corr::compiled(src, corr::Config { level: level, backend: corr::Backend.Ir });
+        let cx = corr::compiled(src, corr::Config { level: level, backend: corr::Backend.X64 });
+        note(bad, f"-O{level} compiled(Ir) is not ir_run(optimized)", owes(i1, ci) && owes(ci, i1));
+        note(bad, f"-O{level} compiled(X64) is not x64_run", owes(x, cx) && owes(cx, x));
+        if acc && r.end != corr::End.Other {
+            note(bad, f"-O{level} lowers: reference owes ir_run(unoptimized)", owes(r, i0));
+            note(bad, f"-O{level} optimizes: ir_run(unoptimized) owes ir_run(optimized)", owes(i0, i1));
+            note(bad, f"-O{level} emits: ir_run(optimized) owes x64_run", owes(i1, x));
+            note(bad, f"-O{level} corresponds (Ir)", owes(r, ci));
+            note(bad, f"-O{level} corresponds (X64)", owes(r, cx));
+        }
+    }
+    return bad;
+}
+
+program main(args: const u8[:][:]) -> i64 / { Os, Foreign } stack(1 << 36) {
+    var bad = 0;
+    // (With files named, each is the case instead: a fuzzer's failing
+    // sample, say.)
+    if args.len > 1 {
+        for i in 1..args.len {
+            match Fs::read_file(args[i]) {
+                Ok o => {
+                    bad += case(args[i], o.value);
+                },
+                Err e => {
+                    Stdio::write_out(f"cannot read {args[i]}\n");
+                    bad++;
+                },
+            }
+        }
+        Stdio::write_out(f"correspond_smoke: {bad} disagreements\n");
+        return if bad == 0 {
+            0
+        } else {
+            1
+        };
+    }
+    bad += case("print to stdout and stderr", P_PRINT);
+    bad += case("a nonzero result", P_RESULT);
+    bad += case("exit(-3)", P_EXIT);
+    bad += case("an index out of bounds", P_INDEX);
+    bad += case("an i8 overflow", P_OVERFLOW);
+    bad += case("an abort", P_ABORT);
+    bad += case("a loop", P_LOOP);
+    bad += case("a user capability with a handler", P_HANDLER);
+    Stdio::write_out(f"correspond_smoke: {bad} disagreements\n");
+    return if bad == 0 {
+        0
+    } else {
+        1
+    };
+}
