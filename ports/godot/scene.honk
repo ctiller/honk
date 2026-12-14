@@ -1,100 +1,9 @@
 // Retained Node2D hierarchy. IDs stay stable when nodes move. The first
 // node is the scene root. Unattached branches retain their local state.
 namespace canvas;
-import .tree;
-import .canvas_layer;
-import .animation;
+import .node_2d;
 import math;
 
-struct Components {
-    rotation: f32, scale: f32[2], skew: f32,
-}
-
-fn decompose(t: Transform2D) -> Components / { TransformMath } {
-    let det = t.x[0] * t.y[1] - t.x[1] * t.y[0];
-    let sign: f32 = if det < 0.0 {
-        -1.0
-    } else if det > 0.0 {
-        1.0
-    } else {
-        0.0
-    };
-    let sx: f32 = TransformMath::sqrt(t.x[0] * t.x[0] + t.x[1] * t.x[1]);
-    let sy: f32 = TransformMath::sqrt(t.y[0] * t.y[0] + t.y[1] * t.y[1]);
-    var dot: f32 = 0.0;
-    if sx != 0.0 && sy != 0.0 {
-        dot = (t.x[0] / sx) * (sign * (t.y[0] / sy)) + (t.x[1] / sx) * (sign * (t.y[1] / sy));
-    }
-    let angle: f32 = TransformMath::acos(clamp(dot, -1.0f32, 1.0f32));
-    return Components { rotation: TransformMath::atan2(t.x[1], t.x[0]), scale: [sx, sign * sy],
-        skew: angle - 1.5707963267948966f32 };
-}
-
-enum CanvasEffect { None, Modulate { color: f32[4] }, Camera { settings: Camera2D }, Layer { settings: CanvasLayer } }
-struct Node2D {
-    name_start: i64 = 0, name_len: i64 = 0,
-    item: Item = Item {},
-    order: Order = Order {},
-    drawing: i64 = -1,
-    player: AnimatedSprite2D = AnimatedSprite2D {},
-    effect: CanvasEffect = CanvasEffect.None,
-    components: Components = Components { rotation: 0.0, scale: [1.0; 2], skew: 0.0 },
-    dirty: bool = true,
-}
-
-fn is_layer(node: Node2D) -> bool / {} {
-    match node.effect {
-        Layer l => true,
-        _ => false,
-    }
-}
-
-// Setting a matrix invalidates the decomposed properties. As in Godot,
-// changing any property rebuilds both basis columns, even for position.
-fn set_transform(node: Node2D&, t: Transform2D) / {} {
-    node.item.transform = t;
-    node.dirty = true;
-}
-fn refresh(node: Node2D&) / { TransformMath } {
-    if node.dirty {
-        node.components = decompose(node.item.transform);
-        if is_layer(node) {
-            node.components.skew = 0.0;
-        }
-        node.dirty = false;
-    }
-}
-fn rebuild(node: Node2D&) / { TransformMath } {
-    let c = node.components;
-    node.item.transform.x = [TransformMath::cos(c.rotation) * c.scale[0], TransformMath::sin(c.rotation) * c.scale[0]];
-    node.item.transform.y = [-TransformMath::sin(c.rotation + c.skew) * c.scale[1], TransformMath::cos(c.rotation + c.skew) * c.scale[1]];
-}
-fn set_position(node: Node2D&, position: f32[2]) / { TransformMath } {
-    refresh(node);
-    node.item.transform.origin = position;
-    rebuild(node);
-}
-fn set_rotation(node: Node2D&, radians: f32) / { TransformMath } {
-    refresh(node);
-    node.components.rotation = radians;
-    rebuild(node);
-}
-fn set_skew(node: Node2D&, radians: f32) / { TransformMath } {
-    refresh(node);
-    node.components.skew = radians;
-    rebuild(node);
-}
-fn set_scale(node: Node2D&, scale: f32[2]) / { TransformMath } {
-    refresh(node);
-    for i in 0..2 {
-        node.components.scale[i] = if !is_layer(node) && abs(scale[i]) < 0.00001f32 {
-            0.00001f32
-        } else {
-            scale[i]
-        };
-    }
-    rebuild(node);
-}
 struct Branch {
     node: Node2D,
     parent: i64 = -1, first: i64 = -1, last: i64 = -1,
@@ -104,8 +13,23 @@ struct Drawing {
     vertex: i64, vertex_end: i64, index: i64, index_end: i64, texel: i64, texel_end: i64,
     texture_owner: i64 = -1,
 }
+// Entering the tree, explicit selection and viewport fallback issue
+// different numbers of scroll notifications before the next tick.
+enum Selection { Enter, MakeCurrent, Assigned }
+// Reparent restores the old global transform *after* entry callbacks.
+// Preserve both transforms until the viewport delivers these callbacks.
+struct Restore {
+    id: i64 = -1,
+    local: Transform2D = Transform2D {},
+    world: Transform2D = Transform2D {},
+}
 root struct SceneTree {
+    restore: Restore = Restore {},
+    selection: Selection = Selection.Enter,
+    last_camera: i64 = -1,
     current_camera: i64 = -1,
+    camera_transform_pending: bool = false,
+    camera_snap: bool = false,
     names: u8[>..] = [],
     branches: Branch[>..] = [],
     drawings: Drawing[>..] = [],
@@ -204,7 +128,13 @@ fn new_node(scene: SceneTree&, node: Node2D) -> i64 / {} {
         || node.order.z < -4096 || node.order.z > 4096 {
         return -1;
     }
+    var retained = node;
     match node.effect {
+        Parallax state => {
+            var p = normalize_parallax(state.settings);
+            p.pending = true;
+            retained.effect = CanvasEffect.Parallax { settings: p };
+        },
         Layer l => {
             if node.drawing >= 0 || player.animation >= 0 {
                 return -1;
@@ -221,7 +151,7 @@ fn new_node(scene: SceneTree&, node: Node2D) -> i64 / {} {
         _ => {},
     }
     let id = scene.branches.len;
-    scene.branches.push(Branch { node: node });
+    scene.branches.push(Branch { node: retained });
     return id;
 }
 fn valid_node(scene: const SceneTree&, id: i64) -> bool / {} {
@@ -241,6 +171,23 @@ fn camera_enabled(scene: const SceneTree&, id: i64) -> bool / {} {
     }
 }
 
+// Next node in depth-first order without allocating a traversal stack.
+fn next_in_subtree(scene: const SceneTree&, root_id: i64, current: i64) -> i64 / {} {
+    var id = current;
+    let child = (scene.branches[id] by runtime_check()).first;
+    if child >= 0 {
+        return child;
+    }
+    while id != root_id {
+        let branch = scene.branches[id] by runtime_check();
+        if branch.next >= 0 {
+            return branch.next;
+        }
+        id = branch.parent;
+    }
+    return -1;
+}
+
 // Viewport camera groups are ordered by tree position, independently
 // of visibility and drawing order. Walk just the entering subtree.
 fn first_camera(scene: const SceneTree&, root_id: i64) -> i64 / {} {
@@ -252,18 +199,7 @@ fn first_camera(scene: const SceneTree&, root_id: i64) -> i64 / {} {
         if camera_enabled(scene, id) {
             return id;
         }
-        let child = (scene.branches[id] by runtime_check()).first;
-        if child >= 0 {
-            id = child;
-            continue;
-        }
-        while id != root_id && (scene.branches[id] by runtime_check()).next < 0 {
-            id = (scene.branches[id] by runtime_check()).parent;
-        }
-        if id == root_id {
-            break;
-        }
-        id = (scene.branches[id] by runtime_check()).next;
+        id = next_in_subtree(scene, root_id, id);
     }
     return -1;
 }
@@ -272,11 +208,13 @@ fn make_current(scene: SceneTree&, id: i64) -> bool / { TransformMath } {
         return false;
     }
     scene.current_camera = id;
+    scene.selection = Selection.MakeCurrent;
     // make_current forces a scroll update even on the current camera.
     match (scene.branches[id] by runtime_check()).node.effect {
         Camera c => {
             let motion = c.settings.motion;
             if motion.initialized {
+                scene.selection = Selection.Assigned;
                 return advance_camera(scene, motion.size[0], motion.size[1], motion.delta);
             }
         },
@@ -289,6 +227,7 @@ fn clear_current(scene: SceneTree&, id: i64) -> bool / {} {
         return false;
     }
     scene.current_camera = first_camera(scene, 0);
+    scene.selection = Selection.Assigned;
     return true;
 }
 // Each settings edit corresponds to one setter. Zoom also updates the
@@ -319,7 +258,7 @@ fn set_camera(scene: SceneTree&, id: i64, camera: Camera2D, zoom_write: bool = f
                 || settings.lower != old.lower || settings.upper != old.upper;
             if update && scene.current_camera == id && old.motion.initialized {
                 let size = old.motion.size;
-                settings.motion = step_camera(settings, global_transform(scene, id), size[0], size[1], old.motion.delta);
+                camera_step(scene, settings, size[0], size[1], old.motion.delta);
                 // Several setters scroll immediately but restore the position
                 // accumulator for the next tick. The displayed view stays put.
                 if !integrate {
@@ -334,40 +273,76 @@ fn set_camera(scene: SceneTree&, id: i64, camera: Camera2D, zoom_write: bool = f
     scene.branches[id].node.effect = CanvasEffect.Camera { settings: settings };
     if !camera.enabled && scene.current_camera == id {
         scene.current_camera = first_camera(scene, 0);
+        scene.selection = Selection.Assigned;
     } else if camera.enabled && scene.current_camera < 0 && in_tree(scene, id) {
-        scene.current_camera = id;
+        return make_current(scene, id);
     }
     return true;
 }
-fn advance_camera(scene: SceneTree&, width: u32, height: u32, delta: f32) -> bool / { TransformMath } {
+// Deliver a scroll notification before computing the next camera
+// transform. The camera can itself descend from a scrolling node.
+fn camera_step(scene: SceneTree&, camera: Camera2D&, width: u32, height: u32, delta: f32) / { TransformMath } {
+    let id = scene.current_camera;
+    let world = global_transform(scene, id);
+    camera.motion = step_camera(camera, world, width, height, delta);
+    let center = camera_view(camera, world, width, height).center;
+    var parent = (scene.branches[id] by runtime_check()).parent;
+    while parent >= 0 {
+        let branch = scene.branches[parent] by runtime_check();
+        if is_layer(branch.node) {
+            break;
+        }
+        if scroll_node(scene.branches[parent].node, [width, height], scene.camera_snap, 0.0, true, center) {
+            scene.camera_transform_pending = !camera.position_smoothing_enabled;
+        }
+        parent = branch.parent;
+    }
+}
+fn advance_camera(scene: SceneTree&, width: u32, height: u32, delta: f32, flush_entry: bool = true) -> bool / { TransformMath } {
     let id = scene.current_camera;
     if id < 0 || !is_finite(delta) || delta < 0.0 {
         return false;
     }
+    activate_camera(scene, width, height, delta, flush_entry);
     match (scene.branches[id] by runtime_check()).node.effect {
         Camera c => {
             var camera = c.settings;
-            let world = global_transform(scene, id);
-            if !camera.motion.initialized {
-                // An initially current Camera2D updates scroll once in
-                // make_current, then resets its position on tree entry.
-                // Rotation smoothing runs on both calls.
-                camera.motion = step_camera(camera, world, width, height, delta);
-                camera.motion.initialized = false;
-                camera.motion = step_camera(camera, world, width, height, delta);
-                // The initial transform notification triggers a further
-                // scroll update only when position smoothing is off.
-                if !camera.position_smoothing_enabled {
-                    camera.motion = step_camera(camera, world, width, height, delta);
-                }
-            }
-            camera.motion = step_camera(camera, world, width, height, delta);
+            camera_step(scene, camera, width, height, delta);
             scene.branches[id].node.effect = CanvasEffect.Camera { settings: camera };
             return true;
         },
         _ => {
             return false;
         },
+    }
+}
+fn activate_camera(scene: SceneTree&, width: u32, height: u32, delta: f32, flush_entry: bool) / { TransformMath } {
+    let id = scene.current_camera;
+    if id < 0 || scene.selection == Selection.Assigned {
+        return;
+    }
+    match (scene.branches[id] by runtime_check()).node.effect {
+        Camera c => {
+            var camera = c.settings;
+            if scene.selection == Selection.MakeCurrent {
+                camera_step(scene, camera, width, height, delta);
+            } else if scene.selection == Selection.Enter {
+                // An initially current Camera2D updates scroll once in
+                // make_current, then resets its position on tree entry.
+                // Rotation smoothing runs on both calls.
+                camera_step(scene, camera, width, height, delta);
+                camera.motion.initialized = false;
+                camera_step(scene, camera, width, height, delta);
+                // The initial transform notification triggers a further
+                // scroll update only when position smoothing is off.
+                if flush_entry && !camera.position_smoothing_enabled {
+                    camera_step(scene, camera, width, height, delta);
+                }
+            }
+            scene.selection = Selection.Assigned;
+            scene.branches[id].node.effect = CanvasEffect.Camera { settings: camera };
+        },
+        _ => {},
     }
 }
 fn current_view(scene: const SceneTree&, width: u32, height: u32) -> CameraView / { TransformMath } {
@@ -423,7 +398,28 @@ fn link_before(scene: SceneTree&, parent: i64, id: i64, next: i64) / {} {
         let entering = first_camera(scene, id);
         if entering >= 0 && in_tree(scene, parent) {
             scene.current_camera = entering;
+            scene.selection = Selection.Enter;
         }
+    }
+}
+// Tree entry refreshes scroll even if the camera did not move.
+// A sibling reorder is not tree entry. Reparent with keep-global
+// restores the moved node's transform after its entry notification.
+fn enter_scroll(scene: SceneTree&, id: i64, preserve: bool) / {} {
+    var current = id;
+    while current >= 0 {
+        let branch = scene.branches[current] by runtime_check();
+        if current != id || !preserve {
+            match branch.node.effect {
+                Parallax state => {
+                    var p = state.settings;
+                    p.pending = true;
+                    scene.branches[current].node.effect = CanvasEffect.Parallax { settings: p };
+                },
+                _ => {},
+            }
+        }
+        current = next_in_subtree(scene, id, current);
     }
 }
 fn add_child(scene: SceneTree&, parent: i64, id: i64) -> bool / {} {
@@ -431,6 +427,7 @@ fn add_child(scene: SceneTree&, parent: i64, id: i64) -> bool / {} {
         return false;
     }
     link_before(scene, parent, id, -1);
+    enter_scroll(scene, id, false);
     return true;
 }
 fn remove_child(scene: SceneTree&, parent: i64, id: i64) -> bool / {} {
@@ -457,6 +454,7 @@ fn remove_child(scene: SceneTree&, parent: i64, id: i64) -> bool / {} {
     scene.branches[id].next = -1;
     if scene.current_camera >= 0 && !in_tree(scene, scene.current_camera) {
         scene.current_camera = first_camera(scene, 0);
+        scene.selection = Selection.Assigned;
     }
     return true;
 }
@@ -471,6 +469,7 @@ fn move_child(scene: SceneTree&, parent: i64, id: i64, index: i64) -> bool / {} 
         index
     };
     let current = scene.current_camera;
+    let selection = scene.selection;
     if target < 0 || target > count || !remove_child(scene, parent, id) {
         return false;
     }
@@ -483,6 +482,7 @@ fn move_child(scene: SceneTree&, parent: i64, id: i64, index: i64) -> bool / {} 
     }
     link_before(scene, parent, id, next);
     scene.current_camera = current;
+    scene.selection = selection;
     return true;
 }
 
@@ -508,6 +508,11 @@ fn global_transform(scene: const SceneTree&, id: i64) -> Transform2D / {} {
 // has no CanvasItem world basis and reports its final canvas transform.
 fn with_canvas(scene: const SceneTree&, id: i64, view: Transform2D) -> Transform2D / {} {
     let world = global_transform(scene, id);
+    // Detached CanvasItems lose their canvas. A CanvasLayer itself
+    // still answers get_final_transform using its last viewport.
+    if !in_tree(scene, id) && !is_layer((scene.branches[id] by runtime_check()).node) {
+        return world;
+    }
     var p = id;
     while p >= 0 {
         let branch = scene.branches[p] by runtime_check();
@@ -535,19 +540,25 @@ fn reparent(scene: SceneTree&, id: i64, parent: i64, keep_global_transform: bool
         return false;
     }
     var local = scene.branches[id].node.item.transform;
+    var restore = Restore {};
     let preserve = keep_global_transform && !is_layer(scene.branches[id].node);
     if preserve {
         let inverse, ok = affine_inverse(global_transform(scene, parent));
         if !ok {
             return false;
         }
-        local = compose(inverse, global_transform(scene, id));
+        restore = Restore { id: id, local: local, world: global_transform(scene, id) };
+        local = compose(inverse, restore.world);
     }
     if old_parent != parent {
         if !remove_child(scene, old_parent, id) {
             return false;
         }
         link_before(scene, parent, id, -1);
+        enter_scroll(scene, id, preserve);
+        if preserve && scene.selection == Selection.Enter && scene.last_camera >= 0 {
+            scene.restore = restore;
+        }
     }
     if preserve {
         set_transform(scene.branches[id].node, local);
@@ -555,6 +566,25 @@ fn reparent(scene: SceneTree&, id: i64, parent: i64, keep_global_transform: bool
     return true;
 }
 
+// After updating the camera, supply zero delta on entry or for an edit,
+// and the elapsed time on each process tick. Detached nodes stay frozen.
+fn advance_parallax(scene: SceneTree&, viewport: Viewport, width: u32, height: u32, delta: f32) -> bool / { TransformMath } {
+    if !is_finite(delta) || delta < 0.0 || width == 0 || height == 0 || scene.branches.len == 0 {
+        return false;
+    }
+    let view = current_view(scene, width, height);
+    scroll_nodes(scene, viewport, width, height, delta, scene.current_camera >= 0, view.center);
+    return true;
+}
+fn scroll_nodes(scene: SceneTree&, viewport: Viewport, width: u32, height: u32, delta: f32,
+    notify: bool, center: f32[2]) / { TransformMath } {
+    scene.camera_snap = viewport.snap_2d_transforms_to_pixel;
+    var id = 0;
+    while id >= 0 {
+        let changed = scroll_node((scene.branches[id] by runtime_check()).node, [width, height], scene.camera_snap, delta, notify, center);
+        id = next_in_subtree(scene, 0, id);
+    }
+}
 struct PendingNode { id: i64, parent: i64, visible: bool = true, sibling: i64 = 0 }
 // Supply the unsnapped world canvas in frame.view and the viewport
 // dimensions for following layers. render_scene supplies both.
@@ -646,7 +676,11 @@ fn snapshot_item(scene: const SceneTree&, frame: Tree&, offsets: i64[:], parent_
         (offsets[owner] by runtime_check())
     };
     let start = frame.texels.len;
-    let parent = add_list(frame, parent_id, node.item, node.order, list, resident);
+    let repeat = match node.effect {
+        Parallax p => RepeatGrid { size: p.settings.repeat_size, times: p.settings.repeat_times },
+        _ => RepeatGrid {},
+    };
+    let parent = add_list(frame, parent_id, node.item, node.order, list, resident, repeat);
     if parent < 0 {
         return -1;
     }

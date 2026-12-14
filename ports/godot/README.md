@@ -5,7 +5,8 @@ subset, reference version, comparison results and limits.
 
 ## Scene and drawing code
 
-* [SceneTree and Node2D](scene.honk) and [frame traversal](tree.honk)
+* [SceneTree](scene.honk), [Node2D](node_2d.honk) and [frame traversal](tree.honk)
+* [Parallax2D scrolling and repeat grids](parallax.honk) and [camera notifications](scroll.honk)
 * [CanvasLayer transforms and viewport following](canvas_layer.honk)
 * [Camera2D view, limits and snapping](camera.honk)
 * [Transform math capability and host handler](transform_math.honk)
@@ -14,7 +15,7 @@ subset, reference version, comparison results and limits.
 * [PackedScene](packed_scene.honk), [resource effect](resource_loader.honk),
   [scene properties](scene_text.honk) and [variant parser](variant_text.honk)
 * [PNG textures](png.honk), [Sprite2D](sprite.honk) and [canvas commands](canvas.honk)
-* [Honk shader programs](shaders.honk) and [shader status](../../docs/status/shaders.md)
+* [Honk shader programs](shaders.honk), [host probes](shader_probes.honk) and [shader status](../../docs/status/shaders.md)
 
 ## Checks
 

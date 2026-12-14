@@ -65,7 +65,9 @@ def cases():
     operations = ("position", "move", "reparent", "visible", "z", "y-sort", "remove", "add",
                   "rotation", "scale", "skew", "play", "tick", "pause", "stop", "seek", "speed", "frame",
                   "enabled", "current", "zoom", "offset", "ignore", "anchor", "limit", "wait",
-                  "drag-x", "drag-y", "layer", "follow", "ratio", "layer-offset")
+                  "drag-x", "drag-y", "layer", "follow", "ratio", "layer-offset",
+                  "scroll", "screen", "repeat-size", "repeat-times", "auto", "follow-view",
+                  "ignore-camera", "scroll-scale", "begin", "end")
 
     def node(commands, owner=0, local=IDENTITY, mod=WHITE, own=WHITE,
              visible=True, z=0, relative=True, behind=False, y_sort=False, layer=1, filtering=1, repeat=0):
@@ -476,6 +478,85 @@ def cases():
                 ("rotation", 0, x, 0), ("wait", 2, 0, 0), ("layer", 3, x, 0),
                 ("follow", 0, x & 1, 0), ("ratio", 3, rng.choice([4, 6, 8]), 0)]))
         camera(f"layers mix {flags}", flags, edits, "hud")
+    camera("parallax grid", 32, [
+        ("repeat-times", 0, 2, 0), ("repeat-times", 0, 0, 0), ("repeat-size", 0, -3, 6),
+        ("repeat-size", 0, 0, 0), ("auto", 0, -8, 2), ("wait", 0, 0, 0),
+        ("repeat-size", 0, 8, 0), ("screen", 0, 5, -13), ("scale", 0, -1, 2),
+        ("repeat-times", 0, 4, 0), ("scroll", 0, -7, -9), ("rotation", 0, 3, 0),
+        ("auto", 0, 0, 0), ("wait", 1, 0, 0)], "parallax_grid")
+    steps = [
+        ("wait", 2, 0, 0), ("position", 1, 20, 26), ("wait", 5, 0, 0),
+        ("position", 1, 37, -7), ("position", 1, -9, 38), ("position", 1, 16, 16),
+        ("offset", 1, -1, 3), ("zoom", 1, 5, 6), ("ignore", 1, 0, 0),
+        ("rotation", 1, -2, 0), ("rotation", 2, 3, 0), ("scale", 2, 1, -1),
+        ("auto", 2, 0, 0), ("scroll-scale", 2, 3, 1), ("follow-view", 2, 0, 0),
+        ("wait", 2, 0, 0), ("scroll", 2, -4, 2), ("ignore-camera", 8, 0, 0),
+        ("repeat-size", 8, 11, 0), ("screen", 8, 1, 2), ("auto", 8, 0, -5),
+        ("begin", 5, -2, 0), ("end", 5, 36, 37), ("wait", 6, 0, 0),
+        ("visible", 5, 0, 0), ("position", 1, 12, 11), ("visible", 5, 1, 0),
+        ("reparent", 3, 5, 1), ("reparent", 4, 8, 0), ("repeat-size", 5, 0, 0)]
+    for flags in range(4):
+        camera(f"parallax follow {flags}", 32 | flags, steps, "parallax")
+        camera(f"motion parallax {flags}", 48 | flags, [
+            ("rotation", 1, 3, 0), ("position", 1, 19, 7), ("wait", 4, 0, 0),
+            ("position", 1, 21, 17), ("repeat-size", 3, 0, 0), ("wait", 4, 0, 0),
+            ("rotation", 1, -2, 0), ("repeat-size", 3, 10, 11), ("wait", 3, 0, 0),
+            ("repeat-times", 3, 2, 0), ("wait", 4, 0, 0)], "parallax_motion")
+        rng = random.Random(7811 + flags)
+        edits = []
+        for _ in range(80):
+            x, y = rng.randint(-12, 12), rng.randint(-12, 12)
+            p = rng.choice([2, 5, 8])
+            edits.append(rng.choice([
+                ("position", 1, 14 + x, 18 + y), ("offset", 1, x, y), ("rotation", p, x, 0),
+                ("repeat-times", p, x % 6, 0), ("repeat-size", p, x, y), ("auto", p, x, y),
+                ("follow-view", p, x & 1, 0), ("ignore-camera", p, y & 1, 0),
+                ("screen", p, x, y), ("scroll", p, x, y), ("scroll-scale", p, x, y),
+                ("auto", p, 0, 0), ("wait", p, 0, 0), ("begin", p, x, y),
+                ("end", p, 36 + x, 36 + y)]))
+        camera(f"parallax mix {flags}", flags | 32, edits, "parallax")
+    camera("parallax return", 32, [
+        ("scroll-scale", 8, 4, 4), ("remove", 7, 0, 0), ("add", 7, 0, 0),
+        ("auto", 2, 0, 0), ("scroll-scale", 2, -3, 6), ("move", 2, 0, 0),
+        ("remove", 2, 0, 0), ("add", 2, 0, 0), ("remove", 5, 0, 0),
+        ("wait", 1, 0, 0), ("add", 5, 0, 0), ("reparent", 2, 7, 0),
+        ("reparent", 2, 0, 1), ("wait", 3, 0, 0)], "parallax")
+    camera("parallax detached", 32, [
+        ("remove", 7, 0, 0), ("wait", 7, 0, 0), ("layer-offset", 7, 6, 8), ("wait", 8, 0, 0),
+        ("follow", 7, 1, 0), ("ratio", 7, 4, 0), ("position", 1, 15, 11), ("wait", 7, 0, 0),
+        ("wait", 8, 0, 0), ("add", 7, 0, 0), ("wait", 8, 0, 0)], "parallax")
+    feedback = [("wait", 0, 0, 0), ("position", 1, 13, 9), ("wait", 2, 0, 0),
+                ("offset", 1, 1, -3), ("zoom", 1, 3, 6), ("wait", 1, 0, 0),
+                ("scroll", 0, 3, -4), ("wait", 2, 0, 0)]
+    for flags in range(4):
+        camera(f"parallax camera {flags}", 32 | flags, feedback, "parallax_camera")
+        camera(f"motion parallax camera {flags}", 48 | flags, feedback, "parallax_camera")
+        camera(f"parallax reenter {flags}", 32 | flags, [
+            ("remove", 1, 0, 0), ("add", 1, 0, 0), ("wait", 1, 0, 0),
+            ("enabled", 1, 0, 0), ("enabled", 1, 1, 0), ("wait", 2, 0, 0)], "parallax_camera")
+        camera(f"parallax rotate {flags}", 32 | flags, [
+            ("wait", 0, 0, 0), ("rotation", 1, 10, 0), ("wait", 1, 0, 0),
+            ("rotation", 1, -5, 0), ("position", 1, 11, 13), ("wait", 2, 0, 0)], "parallax_rotate")
+        camera(f"parallax select {flags}", 32 | flags, [
+            ("current", 3, 0, 0), ("wait", 3, 0, 0), ("current", 1, 0, 0),
+            ("enabled", 1, 0, 0), ("wait", 3, 0, 0), ("current", 3, 0, 0)], "parallax_select")
+        camera(f"parallax assign {flags}", 32 | flags, [
+            ("wait", 1, 0, 0), ("enabled", 1, 0, 0), ("wait", 3, 0, 0),
+            ("enabled", 1, 1, 0), ("current", 1, 0, 0), ("remove", 1, 0, 0),
+            ("wait", 3, 0, 0), ("add", 1, 0, 0)], "parallax_select")
+        camera(f"parallax reparent {flags}", 32 | flags, [
+            ("reparent", 1, 2, 0), ("wait", 1, 0, 0), ("reparent", 1, 0, 0),
+            ("position", 1, 13, 18), ("reparent", 1, 2, 1), ("wait", 2, 0, 0),
+            ("reparent", 1, 0, 1), ("wait", 1, 0, 0)], "parallax")
+        camera(f"parallax autoscroll {flags}", 32 | flags, [
+            ("repeat-size", 2, 8, 10), ("auto", 2, 2, 3), ("current", 3, 0, 0),
+            ("wait", 3, 0, 0), ("current", 1, 0, 0), ("current", 3, 0, 0),
+            ("wait", 3, 0, 0)], "parallax_select")
+        for prop, change in (("position", ("position", 1, 8, 10)), ("autoscroll", ("auto", 0, 1, 0))):
+            camera(f"parallax write {prop} {flags}", 32 | flags, [
+                change, ("wait", 0, 0, 0), change, ("wait", 1, 0, 0), ("scale", 1, 1, 1),
+                ("rotation", 1, 4, 0), ("skew", 1, 0, 0), ("position", 2, 10, 13),
+                ("scale", 0, 1, 1), ("rotation", 0, 0, 0), ("wait", 1, 0, 0)], "parallax_rotate")
     return result, frames
 
 
@@ -520,6 +601,13 @@ def camera_records(corpus, data):
     for frame in corpus:
         if frame.startswith("camera "):
             size = struct.calcsize("<i19f" if frame.startswith("camera motion") else "<i16f")
+            if frame.startswith(("camera parallax ", "camera motion parallax ")):
+                if offset + size + 4 > len(data):
+                    raise AssertionError(f"missing parallax count: {frame}")
+                count, = struct.unpack_from("<I", data, offset + size)
+                if not count:
+                    raise AssertionError(f"empty parallax trace: {frame}")
+                size += 4 + count * struct.calcsize("<IIi10f")
             records[frame] = data[offset:offset + size]
             offset += size
     if not records or len(data) != offset:
@@ -561,6 +649,11 @@ def reference(godot, work, corpus, index):
     edge = corpus.index("camera root 2") * RECORD + 32 + (20 * 32 + 24) * 4
     if ref[edge:edge + 4] != bytes([255, 0, 255, 255]):
         raise AssertionError("missing rotated sprite edge")
+    grid = corpus.index("camera parallax grid")
+    coverage = [sum(alpha != 0 for alpha in ref[i * RECORD + 35:(i + 1) * RECORD:4])
+                for i in range(grid, grid + 5)]
+    if coverage != [240, 135, 60, 30, 15]:
+        raise AssertionError(f"unexpected parallax grid coverage: {coverage}")
     first = corpus.index("camera layers")
     center = 32 + (16 * 32 + 16) * 4
     colors = [ref[i * RECORD + center:i * RECORD + center + 4] for i in range(first, first + 6)]

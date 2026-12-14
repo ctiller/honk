@@ -131,6 +131,16 @@ func edit(file: FileAccess, items: Array) -> Node:
         29: (node as CanvasLayer).follow_viewport_enabled = a != 0
         30: (node as CanvasLayer).follow_viewport_scale = a * 0.125
         31: (node as CanvasLayer).offset = Vector2(a, b) * 0.5
+        32: (node as Parallax2D).scroll_offset = Vector2(a, b) * 0.25
+        33: (node as Parallax2D).screen_offset = Vector2(a, b) * 0.25
+        34: (node as Parallax2D).repeat_size = Vector2(a, b)
+        35: (node as Parallax2D).repeat_times = a
+        36: (node as Parallax2D).autoscroll = Vector2(a, b)
+        37: (node as Parallax2D).follow_viewport = a != 0
+        38: (node as Parallax2D).ignore_camera_scroll = a != 0
+        39: (node as Parallax2D).scroll_scale = Vector2(a, b) * 0.25
+        40: (node as Parallax2D).limit_begin = Vector2(a, b)
+        41: (node as Parallax2D).limit_end = Vector2(a, b)
         _: quit(1)
     return node
 
@@ -215,10 +225,24 @@ func trace_camera(out: FileAccess, viewport: SubViewport, items: Array, item: No
         out.store_float(screen.x)
         out.store_float(screen.y)
 
+func trace_parallax(out: FileAccess, items: Array):
+    var nodes := items.filter(func(n): return n is Parallax2D)
+    out.store_32(nodes.size())
+    for p: Parallax2D in nodes:
+        out.store_32(items.find(p))
+        out.store_32(int(p.is_processing_internal()))
+        out.store_32(p.repeat_times)
+        for pair in [p.position, p.screen_offset, p.scroll_offset, p.repeat_size, p.get_global_transform_with_canvas().origin]:
+            out.store_float(pair.x)
+            out.store_float(pair.y)
+
 func _initialize():
     run.call_deferred()
 
 func run():
+    # Start on a frame boundary so every readback spans one full
+    # physics tick, including the first scene in a filtered run.
+    await RenderingServer.frame_post_draw
     print("Adapter=", RenderingServer.get_video_adapter_name())
     var file := FileAccess.open(OS.get_cmdline_user_args()[0], FileAccess.READ)
     var count := file.get_32()
@@ -252,8 +276,23 @@ func run():
         var edits := file.get_32()
         for frame in edits + 1:
             var item: Node = items[0] if frame == 0 else edit(file, items)
+            var ticking: Array[Parallax2D] = []
+            if options & 32:
+                for node in items:
+                    if node is Parallax2D and node.is_inside_tree() and node.is_processing_internal():
+                        if frame > 0:
+                            if node.get_process_delta_time() != 0.125:
+                                push_error("unexpected parallax process delta")
+                                quit(1)
+                            node.notification(Node.NOTIFICATION_INTERNAL_PROCESS)
+                        ticking.append(node)
             if options & 8:
                 trace_camera(cameras, viewport, items, item, (options & 16) != 0)
+            if options & 32:
+                trace_parallax(cameras, items)
+                # Suspend the automatic tick while waiting for frame_post_draw.
+                for p in ticking:
+                    p.set_process_internal(false)
             if item is AnimatedSprite2D:
                 trace(playback, item)
             for point in [Vector2.ZERO, Vector2.RIGHT, Vector2.DOWN, Vector2(5, -3)]:
@@ -270,6 +309,8 @@ func run():
             var image := viewport.get_texture().get_image()
             image.convert(Image.FORMAT_RGBA8)
             output.store_buffer(image.get_data())
+            for p in ticking:
+                p.set_process_internal(true)
         viewport.queue_free()
     output.close()
     playback.close()

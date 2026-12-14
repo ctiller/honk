@@ -98,7 +98,12 @@ argument to true for a repeated zoom assignment. Automatic scheduling,
 switching during smoothing, physics interpolation and custom viewports
 are outside this subset.
 
-The camera and layer code is idiomatic Honk that matches Honk's specs. The
+Parallax2D supports camera tracking, limits, autoscroll and nested repeat
+sources. Use `begin_scroll` and `finish_scroll` for fixed ticks with a camera
+under a scrolling ancestor. Extra repeated geometry is limited to 128 MiB
+per frame.
+
+The camera, layer and parallax code is idiomatic Honk that matches Honk's specs. The
 `TransformMath` capability isolates single-precision trigonometry and
 square roots. Its host handler uses `Foreign` to call libm. The standard
 `math` module still lacks the Math capability specified in language §12.2.
@@ -133,17 +138,17 @@ outside this subset.
 
 The [fingerprinter](../../ports/godot/fingerprint.py) pairs Vulkan devices by
 name. Its Godot oracle uses the mobile renderer and native scene loader.
-Each comparison includes four world-space points (layer-local for
-CanvasLayer itself) and every byte of a 32×32 RGBA8 frame. Animation comparisons also include the clip name, frame,
-progress, playing speed, playing flag and signal sequence at fixed 125 ms
-ticks and between edits. The 1,464 camera observations include 325 layer frames.
-They check the active node, canvas transform, center and four screen points after
-an explicit Godot scroll update. The 595 motion observations also compare
-target position and screen rotation at 125 ms intervals. Camera edits
-use the initial depth-first node order throughout each comparison. See the
+It compares four world points (local for CanvasLayer) and every byte of a
+32×32 RGBA8 frame. Playback checks include clip, frame, progress, speed,
+playing flag and signals at 125 ms ticks and between edits. The 2,358
+camera observations cover selection, canvas transform, center and four
+screen points after explicit scroll updates, including 325 layer frames.
+At 125 ms intervals, 679 motion samples include target and rotation.
+894 frames add 1,964 parallax records covering positions, offsets, repeats
+and processing state. Camera edits use initial depth-first order. See the
 [run instructions](../../ports/godot/README.md#checks).
 
-All 1812 frames from 176 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 2706 frames from 231 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping uses compensated binary32 dot products
 to approximate the mobile renderer's fused operations. Other rounding
 orders and extreme scales can change coverage near half-pixel boundaries.
@@ -158,5 +163,5 @@ Other devices and arbitrary fractional UVs can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `508db6649202f268aa64d0132529a5a092583e903f74c9ea4c29e93a35fd6b68` |
-| NVIDIA RTX 4090 Laptop | `e426e54f4587797fb7402f0af0bf1d9662f32dc034206c5a5c827869736585d4` |
+| Intel Iris Xe | `02af9d9664d17943d5b0ab7ad4456e26400336db93fe5b8236917b1e85da15ed` |
+| NVIDIA RTX 4090 Laptop | `2ce9f9b580cedb229522786797123c89635b61e412da5fb28aff57b9d47a033d` |
