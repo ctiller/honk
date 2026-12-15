@@ -8,14 +8,19 @@
 // one atomic_get, a write (store, add, exchange, compare_exchange) is
 // atomic_written and then one atomic_get (a run of one thread never
 // retries its cas). The x86-64 backend calls the runtime at each
-// (gs_atomic_written, gs_ir_atomic_load); be/lower's code for the IR
-// interpreter loads an atomic inline (extn.honk atomic_op), so on the IR
-// a write is seen (its gs_atomic_written) and a load is not.
+// (gs_atomic_written, gs_ir_atomic_load). be/lower's code for the IR
+// interpreter does its atomic_get and atomic_cas inline (extn.honk
+// atomic_op): there a load and a store of an atomic global's bytes are
+// what the run does (ir_access), told apart as ir_access says.
 //
 // Each image is one not produced (ITEM_NONE) until the frame maps come:
 // its v names the build (NONE_TAG, the mode and the level), so that no
 // two compiled runs' images are equal, nor one equal to the reference's.
 namespace corr;
+import honkc from "../honkc";
+import honkc.core.core;
+import honkc.be.ir.ir;
+import honkc.be.ir.interp;
 import .demand.correspond;
 
 let ITEM_NONE: i64 = 12;   // an image the run did not produce (harness only)
@@ -76,20 +81,36 @@ fn host_sync(name: const u8[:]) -> i64 {
 }
 
 // The sync points a run passed, in order; whether an atomic write's
-// atomic_get is still to come.
+// atomic_get is still to come. On the IR: the atomic globals' data objects
+// (atomic_datas), their bytes [lo, hi) once the run has placed them, and
+// where in an operation the run is (IR_*), with the load held (held) while
+// IR_HELD.
 root struct Syncs {
     kinds: i64[>..] = [],
     in_write: bool = false,
+    datas: i64[>..] = [],
+    lo: u64[>..] = [],
+    hi: u64[>..] = [],
+    ir_state: i64 = 0,
+    held: u64 = 0,
 }
+
+let IR_IDLE: i64 = 0;
+let IR_WRITTEN: i64 = 1;   // after atomic_written: its atomic_get's load to come
+let IR_GOT: i64 = 2;   // after that load: a cas's load and store may come
+let IR_HELD: i64 = 3;   // after a load that is the cas's, or a load of its own
 
 // The call of the runtime function name: the sync point it is, if any.
 fn sync_call(sy: Syncs&, name: const u8[:]) {
     let k = host_sync(name);
     if k >= 0 {
+        ir_settle(sy);
         sy.kinds.push(k);
     } else if name == "gs_atomic_written" {
+        ir_settle(sy);
         sy.kinds.push(SYNC_ATOMIC);
         sy.in_write = true;
+        sy.ir_state = IR_WRITTEN;
     } else if name == "gs_ir_atomic_load" || name == "gs_atomic_load" {
         if sy.in_write {
             sy.in_write = false;
@@ -101,7 +122,8 @@ fn sync_call(sy: Syncs&, name: const u8[:]) {
 
 // s with the sync points sy recorded and the run's end, each image not
 // produced, named by mode and level.
-fn with_syncs(s: const Seen&, sy: const Syncs&, mode: i64, level: i64) -> Seen {
+fn with_syncs(s: const Seen&, sy: Syncs&, mode: i64, level: i64) -> Seen {
+    ir_settle(sy);
     var syncs: Sync[>..] = [];
     var items: Item[>..] = [];
     let v = NONE_TAG | (((mode << 8) | level) as! u64);
@@ -125,4 +147,95 @@ fn same_syncs(a: const Seen&, b: const Seen&) -> bool {
         }
     }
     return true;
+}
+
+// The data objects of the program's atomic globals (be/lower place.honk
+// declare_global names a global's g<vardef>_<name>), into sy.datas.
+fn atomic_datas(sy: Syncs&) / { core::Core, ir::Ir } {
+    let ds = ir::Ir::datas();
+    for d in 0..ds.len {
+        let nm = ir::name_of(ds[d].name);
+        if nm.len < 3 || nm[0] != 'g' {
+            continue;
+        }
+        var vd: i64 = 0;
+        var i: i64 = 1;
+        while i < nm.len && nm[i] >= '0' && nm[i] <= '9' && vd < (1 << 40) {
+            vd = vd * 10 + (nm[i] - '0');
+            i++;
+        }
+        if i == 1 || i >= nm.len || nm[i] != '_' || vd >= core::Core::vardefs().len {
+            continue;
+        }
+        let v = core::Core::vardefs()[vd];
+        if v.is_global && nm[i + 1..] == core::text(v.name) && core::Core::atomic_globals().contains(v.name) {
+            sy.datas.push(d);
+        }
+    }
+}
+
+// Where the run placed sy.datas (after ir::setup).
+fn atomic_places(sy: Syncs&, m: const ir::Machine&) / { ir::Ir } {
+    for d in sy.datas {
+        let at = m.data_at[d] as! u64;
+        sy.lo.push(at);
+        sy.hi.push(at + (ir::Ir::datas()[d].size as! u64));
+    }
+}
+
+// Before the IR interpreter steps the instruction at the top of m's
+// frames: a load or store of an atomic global's bytes, given to ir_access.
+fn ir_watch(sy: Syncs&, m: ir::Machine&) / { ir::Ir } {
+    let fr = m.frames[m.frames.len - 1];
+    let n = ir::Ir::insts()[fr.inst];
+    let load = n.op == ir::Op.Load;
+    if !load && n.op != ir::Op.Store {
+        return;
+    }
+    let addr = ir::opnd(m, fr, n, if load {
+        0
+    } else {
+        1
+    }) + (n.imm as! u64);
+    for k in 0..sy.lo.len {
+        if addr >= sy.lo[k] && addr < sy.hi[k] {
+            ir_access(sy, load, addr);
+            return;
+        }
+    }
+}
+
+// An access of an atomic global's bytes by be/lower's inline atomic_get
+// (a load) or atomic_cas (a load, then a store if it was the value
+// expected): an atomic operation is a load alone, or atomic_written, the
+// get's load and perhaps the cas's load and store (stdlib/prelude.honk; a
+// run of one thread never retries). A load after the get's is the cas's
+// if a store to its place follows, else an operation of its own: it is
+// held until that is known. (be/opt may merge the get's load and the
+// cas's: then the store follows the get's.)
+fn ir_access(sy: Syncs&, load: bool, addr: u64) {
+    if load {
+        if sy.ir_state == IR_WRITTEN {
+            sy.ir_state = IR_GOT;
+        } else if sy.ir_state == IR_GOT {
+            sy.ir_state = IR_HELD;
+            sy.held = addr;
+        } else {
+            ir_settle(sy);
+            sy.kinds.push(SYNC_ATOMIC);
+        }
+        return;
+    }
+    if sy.ir_state == IR_HELD && addr != sy.held {
+        ir_settle(sy);
+    }
+    sy.ir_state = IR_IDLE;
+}
+
+// A held load not followed by its store: an operation of its own.
+fn ir_settle(sy: Syncs&) {
+    if sy.ir_state == IR_HELD {
+        sy.kinds.push(SYNC_ATOMIC);
+    }
+    sy.ir_state = IR_IDLE;
 }

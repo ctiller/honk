@@ -3,8 +3,9 @@
 # interprets every program as honki does, targets §5.3): `honkc check` does
 # not sample a `fuzz()` discharge, so this generates the fuzz program for
 # the demands verify/correspond_evidence.honk discharges, builds it with
-# --admit, and runs each fuzzer (lowers, optimizes, emits, corresponds) on
-# SAMPLES generated programs. Any FAIL fails the gate.
+# --admit, and runs each fuzzer (lowers, optimizes, emits, corresponds and
+# their _observed forms) on SAMPLES generated programs. Any FAIL fails the
+# gate. The fuzz program is generated afresh each time, not committed.
 #   usage: verify/correspond_gate.sh [samples] [seed]
 #   env:   HONKC (default build/honkc), STDLIB (default stdlib/)
 # Every step runs under a memory cap with no swap.
