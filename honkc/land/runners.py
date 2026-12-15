@@ -135,6 +135,9 @@ RUNNERS = {
     "honkc/tc/testdata/constant_types/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/tc/testdata/cycle_reads/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
     "honkc/tc/testdata/default_field_identity/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],

@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Check what calls return out of storage, through a recursive cycle and not."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--honkc", type=Path, required=True)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--timeout", type=float, default=60)
+    args = parser.parse_args()
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
+    compiler = args.honkc.resolve()
+    here = Path(__file__).resolve().parent
+    repo = here.parents[3]
+    expected = json.loads((here / "expectations.json").read_text())
+    sources = {p.name for p in here.glob("*.honk")}
+    if not expected or set(expected) != sources:
+        parser.error("fixture manifest differs from source set")
+    output = args.out.resolve() if args.out else Path(tempfile.mkdtemp(prefix="honk-cycle-reads-"))
+    if args.out:
+        output.mkdir(parents=True, exist_ok=False)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HONKC_")}
+    rows = []
+    for filename, oracle in expected.items():
+        source = here / filename
+        command = [str(compiler), "check", "--stdlib", str(repo / "stdlib"), str(source)]
+        try:
+            result = subprocess.run(command, cwd=repo, env=env, capture_output=True,
+                                    text=True, timeout=args.timeout)
+            ok = result.returncode == oracle["status"]
+            if "diagnostic" in oracle:
+                ok = ok and oracle["diagnostic"] in result.stderr
+            row = dict(name=filename, command=command, status=result.returncode,
+                       stdout=result.stdout, stderr=result.stderr, ok=ok)
+        except subprocess.TimeoutExpired:
+            row = dict(name=filename, command=command, ok=False, timed_out=True)
+        row["source_sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+        rows.append(row)
+        print(f"{'PASS' if row['ok'] else 'FAIL'} {filename}", flush=True)
+        if not row["ok"]:
+            print(row.get("stdout", "") + row.get("stderr", ""), flush=True)
+        (output / "results.json").write_text(json.dumps(dict(
+            compiler=str(compiler),
+            compiler_sha256=hashlib.sha256(compiler.read_bytes()).hexdigest(),
+            rows=rows), indent=2) + "\n")
+    print(f"{len(rows)} cases, {sum(not r['ok'] for r in rows)} failures; {output}")
+    return int(any(not r["ok"] for r in rows))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
