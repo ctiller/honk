@@ -3,7 +3,8 @@
 copied to a work directory, has its fuzzer generated, built and run, which
 must report every sample ok. A source given by a path that is not names
 (keywords and primitive types' names excluded) from the output's directory
-is an error, not an import that cannot parse."""
+is an error, not an import that cannot parse; a proof whose inputs cannot
+be generated (declined/) is reported, and the rest still builds."""
 import argparse
 import hashlib
 import json
@@ -62,7 +63,7 @@ def main():
     print('(absolute source path)', 'PASS' if ok else 'FAIL', flush=True)
     # A source path one of whose names is a keyword or a primitive type's
     # name cannot be imported, so it is refused like any other non-name.
-    for bad in ('fn', 'i64', 'sub/struct'):
+    for bad in ('fn', 'i64', 'sub/struct', 'by', 'sub/unwind'):
         with tempfile.TemporaryDirectory() as work:
             dest = Path(work) / (bad + '.honk')
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -73,6 +74,24 @@ def main():
                   and not (Path(work) / 'fz.honk').exists())
         rows.append(dict(file=f'(source named {bad}.honk)', steps=[step], ok=ok))
         print(f'(source named {bad}.honk)', 'PASS' if ok else 'FAIL', flush=True)
+    # Inputs the generator cannot make: each such proof is reported, and
+    # the program written for the rest still builds.
+    for source in sorted((here / 'declined').glob('*.honk')):
+        with tempfile.TemporaryDirectory() as work:
+            stdlib = str(repo / 'stdlib')
+            shutil.copy(source, Path(work) / source.name)
+            steps = [invoke([str(compiler), 'generate-fuzzers', source.name, '-o', 'fz.honk',
+                             '--stdlib', stdlib], work)]
+            want = source.read_text().count('proof ')
+            said = steps[0].get('stderr', '').count('cannot generate inputs for')
+            ok = said == want and (Path(work) / 'fz.honk').exists()
+            if ok:
+                steps.append(invoke([str(compiler), 'build', '--admit', '--trust=unverified', '-O0',
+                                     '--stdlib', stdlib, 'fz.honk', '-o', 'fz'], work))
+                ok = steps[-1].get('status') == 0
+        rows.append(dict(file='declined/' + source.name, steps=steps, ok=ok,
+                         source_sha256=hashlib.sha256(source.read_bytes()).hexdigest()))
+        print('declined/' + source.name, 'PASS' if ok else 'FAIL', flush=True)
     (output / 'results.json').write_text(json.dumps(dict(
         compiler=str(compiler), compiler_sha256=hashlib.sha256(compiler.read_bytes()).hexdigest(),
         passed=sum(r['ok'] for r in rows), failed=sum(not r['ok'] for r in rows),
