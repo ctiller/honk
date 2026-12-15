@@ -1,9 +1,10 @@
 import .mesh_render;
 import .texture_sampling;
+import .normal_math;
 import std.gpu;
 import std.lower;
 
-struct MeshVaryings { position: gpu::Position, slot: u32, uv: f32[2], color: f32[3] }
+struct MeshVaryings { position: gpu::Position, slot: u32, uv: f32[2], color: f32[3], normal: f32[3] }
 
 verified(abortfree) fn project_component(x: f32, y: f32, z: f32, w: f32, p: f32[3]) -> f32 / {} {
     x * p[0] + y * p[1] + z * p[2] + w
@@ -19,12 +20,13 @@ verified(abortfree) fn vertex_linear(data: const f32[4][:], table: u32, value: f
 }
 
 verified(abortfree) program mesh_vertex<S: gpu::ReadStorage<f32[4]>, U: gpu::Uniform<spatial::Projection>>(
-    point: f32[3], vertex_slot: u32, uv: f32[2], color: f32[4]) -> MeshVaryings / { U, S } {
+    point: f32[3], vertex_slot: u32, uv: f32[2], color: f32[4], normal: f32[3]) -> MeshVaryings / { U, S } {
     let m = U::get();
     let data = S::slice();
     let count = data.len as! u32;
     let slot = vertex_slot & 0x7fffffffu32;
     var rgb: f32[3] = [1.0; 3];
+    var n: f32[3] = [0; 3];
     if slot < count && count - slot >= 4u32 && (slot == vertex_slot || slot >= 3u32) {
         var local = point;
         var coords = uv;
@@ -44,6 +46,11 @@ verified(abortfree) program mesh_vertex<S: gpu::ReadStorage<f32[4]>, U: gpu::Uni
             let t = texel(data, slot + 4u32);
             coords = [coords[0] * t[0] + t[2], coords[1] * t[1] + t[3]];
             let mode = texel(data, slot + 5u32)[3] as! u32;
+            if (mode & 128u32) != 0u32 {
+                n = unit_vector(affine_row(texel(data, slot + 7u32), normal),
+                    affine_row(texel(data, slot + 8u32), normal), affine_row(texel(data, slot + 9u32), normal), false);
+                n = half_normal(n);
+            }
             if (mode & 64u32) != 0u32 {
                 let table = (tint[3] as! u32) - 1u32;
                 rgb = [vertex_linear(data, table, color[0]), vertex_linear(data, table, color[1]),
@@ -61,9 +68,9 @@ verified(abortfree) program mesh_vertex<S: gpu::ReadStorage<f32[4]>, U: gpu::Uni
         let y = project_component(m.x[1], m.y[1], m.z[1], m.w[1], p);
         let z = project_component(m.x[2], m.y[2], m.z[2], m.w[2], p);
         let w = project_component(m.x[3], m.y[3], m.z[3], m.w[3], p);
-        return MeshVaryings { position: gpu::Position { v: [x, y, z, w] }, slot: slot, uv: coords, color: rgb };
+        return MeshVaryings { position: gpu::Position { v: [x, y, z, w] }, slot: slot, uv: coords, color: rgb, normal: n };
     }
-    MeshVaryings { position: gpu::Position { v: [0, 0, -1, 1] }, slot: slot, uv: uv, color: rgb }
+    MeshVaryings { position: gpu::Position { v: [0, 0, -1, 1] }, slot: slot, uv: uv, color: rgb, normal: n }
 }
 
 verified(abortfree) fn sample_albedo(data: const f32[4][:], uv: f32[2], image: f32[4]) -> f32[3] / {} {
@@ -102,11 +109,19 @@ verified(abortfree) fn sample_albedo(data: const f32[4][:], uv: f32[2], image: f
 }
 
 // Shift into a binary32 binade with the binary16 step for this
-// channel, including the constant spacing below 2^-14.
+// channel, including the constant spacing below 2^-14. Use 65536
+// as the overflow marker at the half-precision rounding boundary.
 verified(abortfree) fn mobile_half(value: f32) -> f32 / {} {
+    if value >= 65520.0f32 {
+        return 65536.0f32;
+    }
     var bias: f32 = 4096.0f32;
     if value < 0.00390625f32 {
         bias = 16.0f32;
+    } else if value >= 256.0f32 {
+        bias = 268435456.0f32;
+    } else if value >= 1.0f32 {
+        bias = 1048576.0f32;
     }
     if value < bias / 65536.0f32 {
         bias = bias / 16.0f32;
@@ -128,7 +143,76 @@ verified(abortfree) fn mobile_sample(data: const f32[4][:], table: u32, value: f
     texel(data, table + packed)[0]
 }
 
-verified(abortfree) program mesh_fragment<S: gpu::ReadStorage<f32[4]>>(slot: u32, uv: f32[2], color: f32[3]) -> f32[4] / { S } {
+verified(abortfree) fn saturate_channel(value: f32) -> f32 / {} {
+    if value < 0.0f32 {
+        0.0f32
+    } else if value > 1.0f32 {
+        1.0f32
+    } else {
+        value
+    }
+}
+
+verified(abortfree) fn signed_half(value: f32) -> f32 / {} {
+    if value < 0.0f32 {
+        -mobile_half(-value)
+    } else {
+        mobile_half(value)
+    }
+}
+
+verified(abortfree) fn half_normal(n: f32[3]) -> f32[3] / {} {
+    [signed_half(n[0]), signed_half(n[1]), signed_half(n[2])]
+}
+
+// The mobile accumulator rounds after each multiply-add. Finite
+// contributions cannot bring an overflowed channel back into range.
+verified(abortfree) fn accumulate_light(total: f32, intensity: f32, diffuse: f32) -> f32 / {} {
+    if total >= 65536.0f32 || total <= -65536.0f32 {
+        return total;
+    }
+    signed_half(total + intensity * diffuse)
+}
+
+verified(abortfree) fn resolve_light(light: f32, albedo: f32, emission: f32, coarse: bool) -> f32 / {} {
+    // A zero albedo times an overflowed diffuse term produces NaN.
+    // Positive infinity maps to opposite UNORM endpoints on the
+    // two adapters. Negative infinity and NaN both map to black.
+    if light <= -65536.0f32 || (light >= 65536.0f32 && albedo == 0.0f32) {
+        return 0.0f32;
+    }
+    let value = mobile_half(emission) + light * mobile_half(albedo);
+    if light >= 65536.0f32 || value >= 65520.0f32 {
+        return if coarse {
+            0.0f32
+        } else {
+            1.0f32
+        };
+    }
+    saturate_channel(value)
+}
+
+verified(abortfree) fn lambert(data: const f32[4][:], emission: f32[4], normal: f32[3], albedo: f32[3], coarse: bool) -> f32[3] / {} {
+    let v = half_normal(normal);
+    let n = half_normal(unit_vector(v[0], v[1], v[2], false));
+    var light: f32[3] = [0; 3];
+    var i: u32 = 0;
+    while i < 8u32 && i < (emission[3] as! u32) {
+        let d = texel(data, 2u32 * i);
+        let rgb = texel(data, 2u32 * i + 1u32);
+        let cosine = mobile_half(saturate_channel(n[0] * d[0] + n[1] * d[1] + n[2] * d[2]));
+        // Mobile's half(1 / pi) constant truncates to binary16.
+        let diffuse = mobile_half(cosine * 0.318115234375f32);
+        light = [accumulate_light(light[0], rgb[0], diffuse), accumulate_light(light[1], rgb[1], diffuse),
+            accumulate_light(light[2], rgb[2], diffuse)];
+        i = i + 1u32;
+    }
+    [resolve_light(light[0], albedo[0], emission[0], coarse),
+        resolve_light(light[1], albedo[1], emission[1], coarse),
+        resolve_light(light[2], albedo[2], emission[2], coarse)]
+}
+
+verified(abortfree) program mesh_fragment<S: gpu::ReadStorage<f32[4]>>(slot: u32, uv: f32[2], color: f32[3], normal: f32[3]) -> f32[4] / { S } {
     let data = S::slice();
     let count = data.len as! u32;
     if slot >= count || count - slot < 4u32 {
@@ -147,12 +231,15 @@ verified(abortfree) program mesh_fragment<S: gpu::ReadStorage<f32[4]>>(slot: u32
             return [0.0; 4];
         }
         sample = sample_albedo(data, uv, image);
-    } else if (mode & 32u32) == 0u32 {
+    } else if (mode & 160u32) == 0u32 {
         return [0.0; 4];
     }
-    [mobile_sample(data, table, sample[0] * color[0] * tint[0], mode),
-        mobile_sample(data, table, sample[1] * color[1] * tint[1], mode),
-        mobile_sample(data, table, sample[2] * color[2] * tint[2], mode), 1.0f32]
+    var rgb: f32[3] = [sample[0] * color[0] * tint[0], sample[1] * color[1] * tint[1], sample[2] * color[2] * tint[2]];
+    if (mode & 128u32) != 0u32 {
+        rgb = lambert(data, texel(data, slot + 6u32), normal, rgb, (mode & 16u32) != 0u32);
+    }
+    [mobile_sample(data, table, rgb[0], mode), mobile_sample(data, table, rgb[1], mode),
+        mobile_sample(data, table, rgb[2], mode), 1.0f32]
 }
 
 fn mesh_shaders() -> canvas::Shaders {

@@ -27,7 +27,7 @@ This replaces the settings on all surfaces. Mesh ID -1 clears the mesh.
 `spatial::render_scene` uses the [active camera](godot_3d.md#camera3d)
 and draws attached, visible instances with clockwise fronts and shared
 reverse depth. It clears to transparent black even without a camera.
-Each surface uses an opaque unshaded material.
+Each surface uses an opaque material. Direct instances default to unshaded.
 
 [`spatial::add_primitive`](../../ports/godot/primitive_mesh.honk) and the
 [loader](../../ports/godot/mesh_text.honk) support BoxMesh, PlaneMesh,
@@ -72,8 +72,9 @@ UV scales. Rotations near quantization boundaries may round differently.
 
 ## Materials
 
-Embedded and external StandardMaterial3D resources require `shading_mode = 0`
-when active. Use normalized albedo and disabled transparency.
+Active StandardMaterial3D resources can use unshaded (`shading_mode = 0`)
+or per-pixel Lambert (`shading_mode = 1`, `diffuse_mode = 1`,
+`specular_mode = 2`). Use normalized albedo and disabled transparency.
 `material_override` takes priority over `surface_material_override/N`,
 then the material on surface N. Assign the mesh before its zero-based
 surface overrides. Instances copy active materials. Read these settings
@@ -96,13 +97,49 @@ For direct use, pass a [scene texture ID](../../ports/godot/scene_texture.honk)
 in `MeshInstance3D.image` with `spatial::AlbedoTexture`. Supply normalized
 sRGB texels. Shared textures, transforms, materials and the color table
 must fit together in 128 MiB. Atlas views, HDR, mipmap generation,
-anisotropy, live material edits, lighting and shadows are unsupported.
+anisotropy and live material edits are unsupported.
+
+### Directional lighting
+
+Attach up to eight visible [DirectionalLight3D](../../ports/godot/node_3d.honk)
+nodes. Light travels along local −Z. Scale starts disabled. Use
+`light_color` (normalized sRGB), `light_energy` (nonnegative, up to
+65504/π) and `light_negative` to subtract a light's contribution.
+The defaults are white, 1 and false. In Honk, use
+`spatial::directional_node(light)` and `spatial::set_directional(scene, id, light)`.
+
+Set `MeshInstance3D.shading` to `spatial::Shading.Lambert` for diffuse
+lighting. In text resources, enable `emission_enabled` to add normalized
+sRGB `emission` with `emission_energy_multiplier` in [0, 65504].
+In Honk, set `emission` and `emission_energy` directly. Without lights
+only emission contributes. Unshaded surfaces ignore both.
+
+The vertex shader transforms decoded normals by the model basis followed
+by the orthonormal view basis. Like Godot mobile, it uses the model's
+inverse transpose in place of the model basis only when the ratio of
+shortest to longest world basis column is below 0.999. This distinction
+matters under shear, including rotation beneath a scaled parent.
+The fragment shader normalizes the interpolated direction, accumulates
+signed diffuse light, multiplies by linear albedo and adds emission.
+Both read per-draw data through `gpu::ReadStorage`. With an active camera,
+excess visible lights return `InvalidGeometry`. Lit surfaces also return
+it for missing normals, a world transform rejected by `affine_inverse`
+or a nonfinite normal matrix. The inverse checks a binary32 determinant
+before applying the view. Nearly dependent axes can lose precision.
+Use the default environment. Burley diffuse, specular reflections, shadows,
+other light types, light masks and physical units are unsupported.
 
 After `vulkan::prepare`, `spatial::color_precision(session.vendor_id)`
 selects Fraction4 on GeForce and Fraction8 on Iris Xe. Mobile linear
 RGB10 and sRGB conversion use `canvas::ColorMath` and shader arithmetic.
 Arbitrary colors, filtering, UV boundaries, coplanar ties and clipping
-boundaries may differ.
+boundaries may differ. The shader rounds the accumulator after each
+light. Positive overflow maps to black on GeForce and white on Iris Xe.
+Four frontal white lights at energy 16,395 already produce that split
+on white. For predictable colors keep the sum of light energies and
+emission well below 65,504. Near overflow or cancellation, rounding
+or changing the accumulation order can reverse black and white.
+Interpolated normals can also shift the result by several RGB codes.
 
 ## Comparison
 
@@ -113,11 +150,13 @@ py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-godot.exe --godot buil
 The [mesh comparison](../../ports/godot/mesh_3d_fingerprint.py) uses Godot
 4.7.2 mobile, `honkc --trust=unverified` and `spirv-val` on Windows x64.
 On Intel Iris Xe and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`,
-488 offscreen 48×32 RGBA8 frames, 2,187 programmatic surface readbacks
-and 97 packed scene traces matched exactly. Traces include surface
+557 offscreen 48×32 RGBA8 frames, 2,187 programmatic surface readbacks
+and 170 packed scene traces matched exactly. Traces include surface
 names and arrays, shared mesh IDs, active albedo RGB and culling.
 Fourteen scenes use [Godot-saved meshes](../../ports/godot/save_mesh_cases.gd),
 including [mixed compression, repeated dictionary keys and indices 65,535
 and 65,536](../../ports/godot/saved_cases.py).
-In the additional filtered midtone frame, 266 RGB channels on Iris Xe
-and 610 on GeForce differed by one code. Alpha matched exactly.
+Five additional frames allow one code of RGB error. The filtered
+midtone frame differed in 266 channels on Iris Xe and 610 on GeForce.
+Across the four curved [directional lighting cases](../../ports/godot/directional_cases.py)
+the totals were 123 and 180 respectively. Alpha matched exactly.
