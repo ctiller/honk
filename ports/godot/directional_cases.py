@@ -8,13 +8,13 @@ else:
 
 
 def add_directional(work, corpus):
-    def add(label, fields="", light="", kind="QuadMesh", pose="", lens="", extra="", rig=""):
+    def add(label, fields="", light="", kind="QuadMesh", pose="", lens="", extra="", rig="", image="grid"):
         name = "lambert-" + label
         size = "size = Vector2(3, 2)" if kind == "QuadMesh" else ""
         sun = "" if light is None else '[node name="Sun" type="DirectionalLight3D" parent="."]\n' + light
         parent = "Rig" if rig else "."
         scene = f"""[gd_scene format=3]
-[ext_resource type="Texture2D" path="res://grid.png" id="art"]
+[ext_resource type="Texture2D" path="res://{image}.png" id="art"]
 
 [sub_resource type="StandardMaterial3D" id="mat"]
 diffuse_mode = 1
@@ -70,6 +70,16 @@ size = 2
         add(f"four-{energy}", light=f"light_energy = {energy}", extra=three_lights(energy))
     add("overflow-subtract", light="light_energy = 16500", extra=three_lights(16500) + second +
         "light_energy = 15000\nlight_negative = true")
+    for index, blue in enumerate(("0.000000001", "0.00000038", "0.00000039")):
+        add(f"overflow-tint-{index}", light="light_energy = 17000", extra=three_lights(17000),
+            fields=f"albedo_color = Color(1, 0, {blue}, 1)\nemission_enabled = true\nemission = Color(0, 1, 1, 1)")
+    for index, tint in enumerate(("0.00000748", "0.00000751", "0.00000752")):
+        add(f"overflow-texel-{index}", light="light_energy = 17000", extra=three_lights(17000), image="tones",
+            fields=f'albedo_color = Color({tint}, {tint}, {tint}, 1)\nalbedo_texture = ExtResource("art")\n'
+                   'texture_filter = 0\nuv1_scale = Vector3(0, 0, 1)\nuv1_offset = Vector3(0.38, 0.25, 0)')
+    for index, tint in enumerate(("0.000127", "0.000129")):
+        add(f"overflow-knee-{index}", light="light_energy = 17000", extra=three_lights(17000), image="knee",
+            fields=f'albedo_color = Color({tint}, {tint}, {tint}, 1)\nalbedo_texture = ExtResource("art")\ntexture_filter = 0')
     for energy, multiplier in ((16, 65504), (17, 65504), (20000, 46000)):
         add(f"bright-{energy}", light=f"light_energy = {energy}", fields="emission_enabled = true\n"
             f"emission = Color(1, 0, 0, 1)\nemission_energy_multiplier = {multiplier}")
@@ -143,6 +153,15 @@ def validate_directional(frames):
     mixed = bytes((overflow[0], 255, 255, 255)) * (48 * 32)
     if frame("bright-17") != mixed or frame("bright-20000") != mixed:
         raise AssertionError("unexpected emission overflow")
+    for i, blue in enumerate((0, 0, overflow[0])):
+        if frame(f"overflow-tint-{i}") != bytes((overflow[0], 0, blue, 255)) * (48 * 32):
+            raise AssertionError("unexpected half-precision zero times overflow")
+    if frame("overflow-texel-0") != bytes((0, 0, overflow[0], 255)) * (48 * 32) or any(
+            frame(f"overflow-texel-{i}") != overflow for i in (1, 2)):
+        raise AssertionError("unexpected sampled albedo near half-precision zero")
+    for i, green in enumerate((0, overflow[0])):
+        if frame(f"overflow-knee-{i}") != bytes((0, green, overflow[0], 255)) * (48 * 32):
+            raise AssertionError("unexpected sampled albedo at the sRGB breakpoint")
     if frame("grid") != bytes(v if i % 4 == 3 or v == 0 else 188 for i, v in enumerate(grid)):
         raise AssertionError("lighting did not modulate albedo texels")
     for label in ("sphere", "perspective", "cylinder", "capsule"):

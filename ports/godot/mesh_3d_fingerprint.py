@@ -11,6 +11,7 @@ if __package__:
     from .array_cases import add_arrays, compare_arrays, surface, validate_arrays
     from .albedo_cases import add_albedo, write_images
     from .directional_cases import add_directional, validate_directional
+    from .local_light_cases import add_local_lights, validate_local_lights
     from .fingerprint import HERE, ROOT, VERSION, run
     from .primitive_cases import add_primitives, compare_geometry
     from .saved_cases import add_saved, validate_saved
@@ -18,6 +19,7 @@ else:
     from array_cases import add_arrays, compare_arrays, surface, validate_arrays
     from albedo_cases import add_albedo, write_images
     from directional_cases import add_directional, validate_directional
+    from local_light_cases import add_local_lights, validate_local_lights
     from fingerprint import HERE, ROOT, VERSION, run
     from primitive_cases import add_primitives, compare_geometry
     from saved_cases import add_saved, validate_saved
@@ -108,6 +110,7 @@ def validate(corpus, data):
     frames = {key: data[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus)}
     validate_arrays(frames)
     validate_directional(frames)
+    validate_local_lights(frames)
     validate_saved(frames)
     blank = {"empty", "back", "mirror back", "front culled", "outside", "invisible"}
     if {name for name, frame in frames.items() if not any(frame)} != blank:
@@ -148,15 +151,17 @@ def validate(corpus, data):
         raise AssertionError("missing material precedence or shared texture")
 
 
-def compare(corpus, ref, got):
+def compare(corpus, ref, got, iris):
     if len(ref) != len(got) or len(ref) != len(corpus) * SIZE:
         raise AssertionError(f"expected {len(ref)} bytes, got {len(got)}")
-    # Bound filtered sRGB and interpolated curved normals separately.
+    # Bound filtered sRGB, curved normals and local lighting separately.
     # Alpha, coverage and all other frames stay byte exact.
     names = list(corpus)
     differences = 0
     curved = {"lambert-sphere", "lambert-perspective", "lambert-capsule", "lambert-cylinder"}
     lighting = 0
+    local = {"local-perspective", "local-near" if iris else "local-sphere"}
+    positional = 0
     for offset, (a, b) in enumerate(zip(ref, got)):
         if a != b:
             index, byte = divmod(offset, SIZE)
@@ -167,9 +172,12 @@ def compare(corpus, ref, got):
             if names[index] in curved and channel < 3 and abs(a - b) == 1:
                 lighting += 1
                 continue
+            if names[index] in local and channel < 3 and abs(a - b) == 1:
+                positional += 1
+                continue
             raise AssertionError(f"{names[index]} ({pixel % 48},{pixel // 48}) "
                                  f"{'RGBA'[channel]} Godot={a} Honk={b}")
-    return differences, lighting
+    return differences, lighting, positional
 
 
 def main():
@@ -192,6 +200,7 @@ def main():
         add_primitives(work, corpus)
         add_albedo(work, corpus)
         add_directional(work, corpus)
+        add_local_lights(work, corpus)
         add_saved(godot, work, corpus)
         payload = struct.pack("<I", len(corpus)) + b"".join(corpus.values())
         (work / "mesh.bin").write_bytes(bytes(4) + payload)
@@ -223,9 +232,13 @@ def main():
                 expected, trace, arrays = references[name]
                 records = compare_arrays(corpus, arrays, (work / "honk-arrays.bin").read_bytes())
                 scenes = compare_geometry(corpus, trace, (work / "honk-geometry.bin").read_bytes())
-                differences, lighting = compare(corpus, expected, got)
-                print(f"PASS -O{opt} {name} {len(corpus) - 5} exact frames, "
-                      f"RGB deltas of one in filtered tones {differences}, curved surfaces {lighting}, "
+                iris = "Iris(R) Xe" in name
+                differences, lighting, positional = compare(corpus, expected, got, iris)
+                if iris and differences:
+                    raise AssertionError(f"Iris Xe filtered tones differ in {differences} RGB channels")
+                exact = sum(expected[i:i + SIZE] == got[i:i + SIZE] for i in range(0, len(expected), SIZE))
+                print(f"PASS -O{opt} {name} {exact} exact frames, "
+                      f"RGB deltas of one in filtered tones {differences}, curved surfaces {lighting}, local lights {positional}, "
                       f"Godot {hashlib.sha256(expected).hexdigest()} Honk {hashlib.sha256(got).hexdigest()} "
                       f"{scenes} geometry traces {hashlib.sha256(trace).hexdigest()} "
                       f"{records} surfaces {hashlib.sha256(arrays).hexdigest()}", flush=True)

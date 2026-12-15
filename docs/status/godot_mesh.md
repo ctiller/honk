@@ -99,47 +99,8 @@ sRGB texels. Shared textures, transforms, materials and the color table
 must fit together in 128 MiB. Atlas views, HDR, mipmap generation,
 anisotropy and live material edits are unsupported.
 
-### Directional lighting
-
-Attach up to eight visible [DirectionalLight3D](../../ports/godot/node_3d.honk)
-nodes. Light travels along local −Z. Scale starts disabled. Use
-`light_color` (normalized sRGB), `light_energy` (nonnegative, up to
-65504/π) and `light_negative` to subtract a light's contribution.
-The defaults are white, 1 and false. In Honk, use
-`spatial::directional_node(light)` and `spatial::set_directional(scene, id, light)`.
-
-Set `MeshInstance3D.shading` to `spatial::Shading.Lambert` for diffuse
-lighting. In text resources, enable `emission_enabled` to add normalized
-sRGB `emission` with `emission_energy_multiplier` in [0, 65504].
-In Honk, set `emission` and `emission_energy` directly. Without lights
-only emission contributes. Unshaded surfaces ignore both.
-
-The vertex shader transforms decoded normals by the model basis followed
-by the orthonormal view basis. Like Godot mobile, it uses the model's
-inverse transpose in place of the model basis only when the ratio of
-shortest to longest world basis column is below 0.999. This distinction
-matters under shear, including rotation beneath a scaled parent.
-The fragment shader normalizes the interpolated direction, accumulates
-signed diffuse light, multiplies by linear albedo and adds emission.
-Both read per-draw data through `gpu::ReadStorage`. With an active camera,
-excess visible lights return `InvalidGeometry`. Lit surfaces also return
-it for missing normals, a world transform rejected by `affine_inverse`
-or a nonfinite normal matrix. The inverse checks a binary32 determinant
-before applying the view. Nearly dependent axes can lose precision.
-Use the default environment. Burley diffuse, specular reflections, shadows,
-other light types, light masks and physical units are unsupported.
-
-After `vulkan::prepare`, `spatial::color_precision(session.vendor_id)`
-selects Fraction4 on GeForce and Fraction8 on Iris Xe. Mobile linear
-RGB10 and sRGB conversion use `canvas::ColorMath` and shader arithmetic.
-Arbitrary colors, filtering, UV boundaries, coplanar ties and clipping
-boundaries may differ. The shader rounds the accumulator after each
-light. Positive overflow maps to black on GeForce and white on Iris Xe.
-Four frontal white lights at energy 16,395 already produce that split
-on white. For predictable colors keep the sum of light energies and
-emission well below 65,504. Near overflow or cancellation, rounding
-or changing the accumulation order can reverse black and white.
-Interpolated normals can also shift the result by several RGB codes.
+See [3D lighting](godot_lighting.md) for DirectionalLight3D, OmniLight3D,
+SpotLight3D, emission, view limits and device precision.
 
 ## Comparison
 
@@ -150,13 +111,18 @@ py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-godot.exe --godot buil
 The [mesh comparison](../../ports/godot/mesh_3d_fingerprint.py) uses Godot
 4.7.2 mobile, `honkc --trust=unverified` and `spirv-val` on Windows x64.
 On Intel Iris Xe and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`,
-557 offscreen 48×32 RGBA8 frames, 2,187 programmatic surface readbacks
-and 170 packed scene traces matched exactly. Traces include surface
+614 offscreen 48×32 RGBA8 frames, 2,187 programmatic surface readbacks
+and 229 packed scene traces matched exactly. Traces include surface
 names and arrays, shared mesh IDs, active albedo RGB and culling.
 Fourteen scenes use [Godot-saved meshes](../../ports/godot/save_mesh_cases.gd),
 including [mixed compression, repeated dictionary keys and indices 65,535
 and 65,536](../../ports/godot/saved_cases.py).
-Five additional frames allow one code of RGB error. The filtered
-midtone frame differed in 266 channels on Iris Xe and 610 on GeForce.
-Across the four curved [directional lighting cases](../../ports/godot/directional_cases.py)
-the totals were 123 and 180 respectively. Alpha matched exactly.
+The filtered midtone frame also matched exactly on Iris Xe. GeForce
+differed by one code in 610 RGB channels. In four additional curved
+[directional lighting cases](../../ports/godot/directional_cases.py),
+123 RGB channels on Iris Xe and 180 on GeForce differed by one code.
+Of 51 [positional light cases](../../ports/godot/local_light_cases.py),
+49 matched exactly per device. Both differed by one code on a tilted
+perspective view. Iris Xe also differed on a nearby point light and
+GeForce on a sphere, for 21 and 9 differing RGB channels respectively
+across the two frames. Alpha matched exactly throughout.
