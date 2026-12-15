@@ -39,10 +39,37 @@ func instance(file: FileAccess, stage: Node3D, meshes: Array[ArrayMesh]):
     obj.transform = Transform3D(basis, vector(file))
     stage.get_node([".", "Pivot", "Hidden"][parent]).add_child(obj)
 
+func trace_primitives(node: Node, ids: Array[Mesh], trace: FileAccess):
+    if node is MeshInstance3D:
+        trace.store_32(1)
+        var mesh: Mesh = node.mesh
+        if mesh == null:
+            trace.store_32(-1)
+        else:
+            var index := ids.find(mesh)
+            trace.store_32(ids.size() if index < 0 else index)
+            var active: StandardMaterial3D = node.get_active_material(0)
+            trace.store_float(active.albedo_color.r)
+            trace.store_float(active.albedo_color.g)
+            trace.store_float(active.albedo_color.b)
+            trace.store_32(active.cull_mode)
+            if index < 0:
+                ids.append(mesh)
+                var arrays := mesh.surface_get_arrays(0)
+                var points: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+                var order: PackedInt32Array = arrays[Mesh.ARRAY_INDEX]
+                trace.store_32(points.size())
+                trace.store_32(order.size())
+                trace.store_buffer(points.to_byte_array())
+                trace.store_buffer(order.to_byte_array())
+    for child in node.get_children():
+        trace_primitives(child, ids, trace)
+
 func run():
     print("Adapter=", RenderingServer.get_video_adapter_name())
     var file := FileAccess.open("res://mesh.bin", FileAccess.READ)
     var out := FileAccess.open("res://godot.bin", FileAccess.WRITE)
+    var trace := FileAccess.open("res://godot-geometry.bin", FileAccess.WRITE)
     file.get_32() # Native loader device index, selected independently by name.
     var packed: PackedScene = load("res://meshes.tscn")
     for frame in file.get_32():
@@ -52,21 +79,35 @@ func run():
         viewport.own_world_3d = true
         viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
         root.add_child(viewport)
-        var stage: Node3D = packed.instantiate()
-        viewport.add_child(stage)
-        var camera: Camera3D = stage.get_node(["Perspective", "Orthogonal", "Offset", "Side", "Mirror"][file.get_32()])
-        camera.make_current()
-        var surfaces := file.get_32()
-        var objects := file.get_32()
-        var meshes: Array[ArrayMesh] = []
-        for i in surfaces:
-            meshes.append(surface(file))
-        for i in objects:
-            instance(file, stage, meshes)
+        var view := file.get_32()
+        if view == 0xffffffff:
+            var path := file.get_buffer(file.get_32()).get_string_from_utf8()
+            var scene: PackedScene = load(path)
+            if scene == null:
+                quit(1)
+                return
+            var root_3d := scene.instantiate()
+            viewport.add_child(root_3d)
+            var ids: Array[Mesh] = []
+            trace_primitives(root_3d, ids, trace)
+            trace.store_32(0)
+        else:
+            var stage: Node3D = packed.instantiate()
+            viewport.add_child(stage)
+            var camera: Camera3D = stage.get_node(["Perspective", "Orthogonal", "Offset", "Side", "Mirror"][view])
+            camera.make_current()
+            var surfaces := file.get_32()
+            var objects := file.get_32()
+            var meshes: Array[ArrayMesh] = []
+            for i in surfaces:
+                meshes.append(surface(file))
+            for i in objects:
+                instance(file, stage, meshes)
         await RenderingServer.frame_post_draw
         var image := viewport.get_texture().get_image()
         image.convert(Image.FORMAT_RGBA8)
         out.store_buffer(image.get_data())
         viewport.free()
     out.close()
+    trace.close()
     quit(int(file.get_position() != file.get_length()))
