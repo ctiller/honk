@@ -51,6 +51,63 @@ def add_reshape_cases(camera):
             camera(f"reshape {label} {flags}", flags | 4096, edits, path)
 
 
+def add_mesh_edits(camera):
+    add_reshape_cases(camera)
+
+    # Two signed 16-bit coordinates, in quarter pixels.
+    def point(x, y):
+        return (x << 16) | (y & 65535)
+
+    strokes = {
+        "points": ("line_empty", [
+            ("line-add", 2, -1, point(95, 22)), ("line-add", 2, 0, point(12, 24)),
+            ("line-add", 2, 1, point(44, 14)), ("line-point", 2, 2, point(49, 81)),
+            ("line-remove", 2, 1, 0), ("line-remove", 2, 2, 0), ("line-remove", 2, 0, 0),
+            ("line-points", 2, -1, 0), ("line-points", 2, 1, 0), ("line-width", 1, 14, 0),
+            ("line-add", 3, 50, point(99, 94)), ("line-add", 3, 3, point(25, 102))]),
+        "limits": ("line_sharp", [
+            ("line-limit", 1, -2, 0), ("line-joint", 1, 1, 0), ("line-width", 1, 21, 0),
+            ("line-joint", 1, 2, 0), ("line-precision", 1, 0, 0), ("line-caps", 1, 2, 2),
+            ("line-precision", 1, 12, 0), ("line-aa", 1, 1, 0), ("line-closed", 1, 1, 0),
+            ("line-width", 1, -12, 0), ("line-color", 1, 0x842, 7), ("line-width", 1, 30, 0)]),
+        "caps": ("line_round", [
+            ("line-caps", 1, 0, 1), ("line-caps", 1, 1, 0), ("line-caps", 1, 2, 0),
+            ("line-caps", 1, 1, 2), ("line-closed", 1, 1, 0), ("line-remove", 1, 2, 0),
+            ("line-remove", 1, 0, 0), ("line-point", 1, 1, point(112, 91)),
+            ("line-add", 1, -3, point(-7, 99)), ("line-point", 1, 0, point(56, -9)),
+            ("line-closed", 1, 0, 0)]),
+        "textures": ("line_edit", [
+            ("line-mode", 1, 2, 0), ("texture", 1, 3, 0), ("line-mode", 1, 1, 0),
+            ("texture", 2, 6, 0), ("line-mode", 2, 2, 0), ("texture", 1, 4, 0),
+            ("line-mode", 1, 0, 0), ("texture", 1, -1, 0), ("texture", 1, 5, 0),
+            ("line-mode", 1, 1, 0), ("texture", 2, -1, 0), ("texture", 1, 6, 0)]),
+        "resources": ("line_edit", [
+            ("line-curve", 1, 2, 0), ("line-gradient", 1, 2, 0), ("line-gradient", 2, -1, 0),
+            ("line-curve", 2, -1, 0), ("line-width", 1, 32, 0), ("line-caps", 1, 2, 2),
+            ("line-gradient", 2, 1, 0), ("line-curve", 2, 1, 0), ("line-closed", 1, 1, 0),
+            ("line-gradient", 1, -1, 0), ("line-curve", 1, -1, 0), ("line-closed", 1, 0, 0)]),
+        "hidden": ("line_edit", [
+            ("line-point", 6, 1, point(87, 79)), ("line-joint", 6, 2, 0),
+            ("line-caps", 6, 1, 2), ("texture", 6, 4, 0), ("visible", 6, 1, 0),
+            ("move", 6, 0, 0), ("line-points", 1, 6, 0), ("line-points", 6, -1, 0),
+            ("line-points", 2, 1, 0), ("line-point", 1, 1, point(54, 90)),
+            ("line-points", 6, 2, 0), ("line-points", 2, -1, 0)]),
+        "instances": ("line_instances", [
+            ("texture", 1, 2, 0), ("line-point", 1, 0, point(9, 6)), ("line-width", 2, 24, 0),
+            ("line-points", 2, 1, 0), ("line-points", 3, -1, 0), ("texture", 2, -1, 0),
+            ("line-points", 1, -1, 0), ("line-add", 2, 1, point(43, 26)),
+            ("line-points", 3, 2, 0), ("line-closed", 3, 1, 0), ("line-points", 1, 3, 0)]),
+    }
+    for prop in ("curve", "gradient"):
+        op = "line-" + prop
+        strokes[prop] = (prop + "_instances", [
+            (op, 3, 1, 0), (op, 1, 2, 0), (op, 4, -1, 0), (op, 2, -1, 0),
+            (op, 1, 3, 0), (op, 3, -1, 0), (op, 4, 1, 0), ("line-color", 3, 0x841, 8)])
+    for label, (path, edits) in strokes.items():
+        for flags in range(4):
+            camera(f"stroke {label} {flags}", flags | 8192, edits, path)
+
+
 def add_line_cases(camera, scene):
     for shape in ("defaults", "sharp", "limit", "bevel", "round", "coarse", "overlap",
                   "reversal", "duplicate", "closed", "loop", "pair", "tile", "stretch",
@@ -208,6 +265,14 @@ def check_meshes(corpus, ref, stride):
     # A missing dependency can yield a valid but blank scene in Godot.
     # Every external graph must also match the embedded version frame by frame.
     indices = {name: i for i, name in enumerate(corpus)}
+
+    def check_images(kind, label, flags, pattern):
+        start = indices[f"camera {kind} {label} {flags}"]
+        images = [ref[j * stride + 32:(j + 1) * stride] for j in range(start, start + len(pattern))]
+        observed = "".join(chr(65 + images.index(image)) for image in images)
+        if observed != pattern:
+            raise AssertionError(f"unexpected {kind} changes {label} {flags}: {observed}")
+
     for flags in range(4):
         # Check the oracle exercised the setters. A hidden edit should
         # appear on reveal, and clearing a contour must remove its pixels.
@@ -219,11 +284,19 @@ def check_meshes(corpus, ref, stride):
             "internal": "ABBBEEGBIIKL",
             "instances": "ABCDEFGHIIKL",
         }.items():
-            start = indices[f"camera reshape {label} {flags}"]
-            images = [ref[j * stride + 32:(j + 1) * stride] for j in range(start, start + len(pattern))]
-            observed = "".join(chr(65 + images.index(image)) for image in images)
-            if observed != pattern:
-                raise AssertionError(f"unexpected polygon changes {label} {flags}: {observed}")
+            check_images("reshape", label, flags, pattern)
+        for label, pattern in {
+            "points": "ABCDEFGAAJJLM",
+            "limits": "ABBDEDDHHJKKM",
+            "caps": "ABCDEFGHIJKL",
+            "textures": "ABBDEFGHIJKAA",
+            "resources": "ABCDEFGHIJKLM",
+            "hidden": "AAAAAFGHIJKLM",
+            "instances": "ABCDEFGHIJKL",
+            "curve": "ABCDEFGHI",
+            "gradient": "ABCDEFGHI",
+        }.items():
+            check_images("stroke", label, flags, pattern)
         for shape, pattern in (("blend", "01234"), ("light", "01234"), ("shared", "01234"),
                                ("inherit", "01200"), ("layer", "01034"), ("order", "01234")):
             start = indices[f"camera material {shape} {flags}"]
