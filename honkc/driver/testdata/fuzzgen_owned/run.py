@@ -2,7 +2,8 @@
 """Check generate-fuzzers' programs for generators of structs: each case,
 copied to a work directory, has its fuzzer generated, built and run, which
 must report every sample ok. A source given by a path that is not names
-from the output's directory is an error, not an import that cannot parse."""
+(keywords and primitive types' names excluded) from the output's directory
+is an error, not an import that cannot parse."""
 import argparse
 import hashlib
 import json
@@ -59,6 +60,19 @@ def main():
               and not (Path(work) / 'fz.honk').exists())
     rows.append(dict(file='(absolute source path)', steps=[step], ok=ok))
     print('(absolute source path)', 'PASS' if ok else 'FAIL', flush=True)
+    # A source path one of whose names is a keyword or a primitive type's
+    # name cannot be imported, so it is refused like any other non-name.
+    for bad in ('fn', 'i64', 'sub/struct'):
+        with tempfile.TemporaryDirectory() as work:
+            dest = Path(work) / (bad + '.honk')
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(sorted(here.glob('*.honk'))[0], dest)
+            step = invoke([str(compiler), 'generate-fuzzers', bad + '.honk', '-o', 'fz.honk',
+                           '--stdlib', str(repo / 'stdlib')], work)
+            ok = (step.get('status') == 1 and 'is not a sequence of names' in step.get('stderr', '')
+                  and not (Path(work) / 'fz.honk').exists())
+        rows.append(dict(file=f'(source named {bad}.honk)', steps=[step], ok=ok))
+        print(f'(source named {bad}.honk)', 'PASS' if ok else 'FAIL', flush=True)
     (output / 'results.json').write_text(json.dumps(dict(
         compiler=str(compiler), compiler_sha256=hashlib.sha256(compiler.read_bytes()).hexdigest(),
         passed=sum(r['ok'] for r in rows), failed=sum(not r['ok'] for r in rows),
