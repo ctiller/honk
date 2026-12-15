@@ -185,7 +185,7 @@ def check_points(frames, views, ref, stride):
             raise AssertionError("Z, layer and tree changes at the point light limit")
 
 
-def write_normals(work, chunk):
+def write_maps(work, chunk):
     def png(name, size, pixels):
         raw = b"".join(b"\0" + pixels[i:i+size*4] for i in range(0, len(pixels), size*4))
         header = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
@@ -193,13 +193,15 @@ def write_normals(work, chunk):
                                           + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
     png("stone.png", 8, bytes([128, 128, 128, 255]) * 64)
+    png("gloss.png", 4, b"".join(bytes((r, g, b, a)) for a in (255, 32, 128, 192)
+                                for r, g, b in ((255, 255, 255), (255, 0, 0), (0, 255, 0), (0, 0, 255))))
     # Include equal XY pairs with different blue, diagonal and out-of-disk values.
     xy = [(128, 128), (230, 128), (128, 230), (25, 128), (128, 25), (51, 51), (204, 51),
           (204, 204), (51, 204), (255, 255), (255, 0), (0, 0), (0, 255), (128, 128), (128, 230), (230, 128)]
     png("directions.png", 4, b"".join(bytes((x, y, i*17, 255)) for i, (x, y) in enumerate(xy)))
 
 
-def add_normals(camera):
+def add_mapped_lights(camera):
     # Combined lights put a channel at the framebuffer rounding boundary.
     camera("normal rounding 1", 1025, [
         ("light-enabled", 7, 1, 0), ("filter", 0, 2, 0), ("light-height", 7, 89, 0),
@@ -244,9 +246,20 @@ def add_normals(camera):
             ("stretch", 2, 1, 0), ("stretch", 2, 6, 0), ("stretch", 2, 0, 0),
             ("mirror", 1, 1, 0), ("repeat", 1, 2, 0), ("filter", 0, 2, 0),
             ("region", 1, 1, 0), ("region-size", 1, 8, 8), ("filter-clip", 1, 1, 0)], "normal_fallback")
+    add_specular(camera)
+    # The two profiles round differently at diffuse-only boundaries.
+    camera("normal red 0", 1024, [
+        ("filter", 0, 2, 0), ("light-enabled", 7, 1, 0), ("energy", 6, 7, 0),
+        ("light-color", 7, 3266, 3), ("light-height", 7, 97, 0),
+        ("position", 7, 22, 13), ("rotation", 6, -7, 0)], "normals")
+    camera("normal blue 0", 1024, [
+        ("filter", 0, 2, 0), ("light-enabled", 7, 1, 0), ("light-color", 7, 3568, 8),
+        ("light-height", 7, 60, 0), ("rotation", 6, 19, 0), ("energy", 6, 9, 0),
+        ("light-height", 6, 6, 0), ("position", 7, 15, 25)], "normals")
 
 
-def check_normals(frames, views, ref, stride):
+def check_mapped_lights(frames, views, ref, stride):
+    check_specular(frames, views, ref, stride)
     samples = {}
     for i, name in enumerate(frames):
         if not name.startswith("camera normal "):
@@ -272,6 +285,10 @@ def check_normals(frames, views, ref, stride):
         pair = samples["rounding", snap]
         if pair[-2][0] == pair[-1][0] or pair[0] == pair[1]:
             raise AssertionError("precision cases need both lights and a visible final edit")
+    for key in ("red", "blue"):
+        pair = samples[key, 0]
+        if pair[1] == pair[2] or pair[-1] == pair[-2]:
+            raise AssertionError(f"missing diffuse rounding boundary in {key}")
     for snap in (0, 3):
         fallback = samples["fallback", snap]
         region, scaled, polygon, _ = fallback[0]
@@ -313,3 +330,130 @@ def check_normals(frames, views, ref, stride):
             raise AssertionError("camera and canvas layer selection")
         if view[6] == view[7] or view[7] != view[8] or view[8] == view[9] or any(view[10][0]):
             raise AssertionError("layer movement, light reparenting and visibility")
+
+
+def add_specular(camera):
+    for snap in (0, 3):
+        def run(label, edits):
+            camera(f"specular {label} {snap}", 3072 | snap, edits, "specular")
+
+        run("tint", [
+            ("specular-color", 1, 0x346, 8), ("specular-color", 2, 0x008, 8),
+            ("specular-color", 3, 0x080, 8), ("specular-color", 1, 0x800, 8),
+            ("specular-color", 2, 0x000, 8), ("specular-color", 2, 0x888, 8),
+            ("specular-color", 1, 0xF9B, 2), ("specular-color", 3, 0x346, 2)])
+        run("shine", [
+            ("shininess", 1, 0, 0), ("shininess", 2, -128, 0), ("shininess", 3, 128, 0),
+            ("shininess", 1, 512, 0), ("shininess", 1, 768, 0), ("shininess", 2, 1022, 0),
+            ("shininess", 3, 1023, 0), ("shininess", 2, 1024, 0), ("shininess", 2, 1152, 0),
+            ("shininess", 1, 256, 0)])
+        run("images", [
+            ("specular-map", 1, -1, 0), ("specular-map", 3, 10, 0), ("specular-map", 2, 8, 0),
+            ("specular-map", 1, 9, 0), ("normal-map", 2, -1, 0), ("specular-map", 1, -1, 0),
+            ("shininess", 2, 512, 0), ("normal-map", 1, 8, 0), ("normal-map", 4, 8, 0),
+            ("texture", 2, 4, 0), ("specular-map", 4, -1, 0), ("texture", 2, 1, 0)])
+        run("point", [
+            ("light-enabled", 7, 1, 0), ("light-enabled", 6, 0, 0),
+            ("light-height", 7, 96, 0), ("specular-map", 2, -1, 0), ("shininess", 3, 384, 0),
+            ("position", 7, 5, 9), ("light-blend", 7, 2, 0), ("light-enabled", 6, 1, 0),
+            ("light-blend", 7, 1, 0), ("light-blend", 6, 2, 0), ("light-enabled", 7, 0, 0)])
+        run("filter", [
+            ("canvas-filter", 1, 2, 0), ("specular-map", 2, 9, 0), ("shininess", 3, 257, 0),
+            ("specular-color", 2, 0x346, 1), ("specular-map", 2, -1, 0),
+            ("specular-map", 1, 9, 0), ("filter", 1, 2, 0), ("mirror", 1, 1, 1),
+            ("flip", 2, 1, 1), ("rotation", 6, 3, 0), ("light-height", 6, 6, 0)])
+    # Keep the rounding boundaries exposed by mixed-light edits, with
+    # both direct and reflected texture coordinates.
+    camera("specular colored 1", 3073, [
+        ("light-enabled", 7, 1, 0), ("filter", 0, 2, 0), ("shininess", 2, 762, 0),
+        ("light-color", 7, 1622, 3)], "specular")
+    camera("specular neutral 1", 3073, [
+        ("light-enabled", 7, 1, 0), ("filter", 0, 2, 0), ("visible", 6, 0, 0),
+        ("position", 7, 18, 25), ("normal-map", 1, 10, 0), ("light-height", 7, 37, 0)], "specular")
+    camera("specular energy 3", 3075, [
+        ("light-enabled", 7, 1, 0), ("filter", 0, 2, 0), ("energy", 6, 7, 0)], "specular")
+    camera("specular mix 1", 3073, [
+        ("light-enabled", 7, 1, 0), ("filter", 0, 2, 0), ("shininess", 1, 140, 0),
+        ("filter", 1, 1, 0), ("light-blend", 6, 1, 0), ("rotation", 7, -8, 0),
+        ("light-blend", 7, 2, 0)], "specular")
+    camera("specular atlas 0", 3072, [
+        ("canvas-filter", 1, 2, 0), ("specular-map", 1, 6, 0), ("specular-map", 1, 4, 0),
+        ("canvas-filter", 1, 1, 0), ("normal-map", 1, 5, 0), ("normal-map", 1, 3, 0),
+        ("normal-map", 1, 5, 0), ("specular-map", 1, 6, 0)], "specular_atlas")
+    camera("specular center 0", 3072, [
+        ("light-enabled", 6, 0, 0), ("light-enabled", 7, 1, 0), ("light-height", 7, 0, 0),
+        ("position-half", 7, 1, 1), ("shininess", 1, 768, 0), ("light-height", 7, 1, 0),
+        ("light-height", 7, 0, 0), ("shininess", 2, 256, 0), ("position-half", 7, 11, 7),
+        ("position-half", 7, 33, 1), ("position-half", 7, 1, 33)], "specular")
+
+
+def check_specular(frames, views, ref, stride):
+    samples = {}
+    for i, name in enumerate(frames):
+        if not name.startswith("camera specular "):
+            continue
+        words = name.split()
+        trace = views[name]
+        if words[2] == "atlas":
+            expected = [(5, 6), (5, 6), (5, 6), (5, 4), (5, 4), (5, 4), (3, 4), (5, 4), (5, 6)]
+            row = samples.setdefault(("atlas", 0), [])
+            if len(trace) != 256 or struct.unpack_from("<IIii", trace, 220) != (1, 1, *expected[len(row)]):
+                raise AssertionError(f"lost atlas channel identity in {name}")
+            row.append(ref[i*stride+32:(i+1)*stride])
+            continue
+        if len(trace) != 432 or struct.unpack_from("<i", trace)[0] != -1:
+            raise AssertionError(f"unexpected specular trace in {name}")
+        if struct.unpack_from("<3I", trace, 68) != (1, 0, 11) or struct.unpack_from("<I", trace, 300)[0] != 4:
+            raise AssertionError(f"missing specular samplers in {name}")
+        channels = list(struct.iter_unpack("<Iii5f", trace[304:]))
+        if [s[0] for s in channels] != [1, 2, 3, 4] or channels[0][1:] != channels[2][1:]:
+            raise AssertionError(f"expected shared channels in {name}")
+        if len(words) == 4 and (channels[0][1:] != (8, 9, 0.75, 0.5, 0.375, 0.25, 0.25)
+                                or channels[3][1:] != (-1, 9, 1.0, 1.0, 1.0, 1.0, 0.25)):
+            raise AssertionError(f"wrong initial specular state in {name}")
+        start = i * stride + 32
+        pixels = ref[start:start + 4096]
+
+        def quadrant(left):
+            return b"".join(pixels[p:p+64] for p in range(left, left + 2048, 128))
+
+        row = samples.setdefault((words[2], int(words[3])), [])
+        row.append(tuple(map(quadrant, (0, 64, 2048, 2112))))
+    for snap in (0, 3):
+        tint = samples["tint", snap]
+        if tint[0] != tint[1] or tint[0] != tint[8] or tint[6] != tint[7] or len(set(tint[1:7])) != 6:
+            raise AssertionError("specular tint must clamp RGB and ignore color alpha")
+        for sprite, card, mesh, flat in tint + samples["shine", snap]:
+            if sprite != card or sprite != mesh or flat != tint[0][3] or flat == sprite:
+                raise AssertionError("only shared mapped receivers should respond to shading parameters")
+        shine = samples["shine", snap]
+        if shine[0] != shine[10] or shine[1] != shine[2] or len(set(shine[2:8])) != 6:
+            raise AssertionError("shininess range and restoration")
+        if shine[7] != shine[8] or shine[8] != shine[9] or shine[8] != tint[5]:
+            raise AssertionError("shininess at or above the threshold should disable highlights")
+        images = samples["images", snap]
+        if len(set(images[:4])) != 4 or images[4] != images[0] or len(set(images[5:8])) != 1:
+            raise AssertionError("white fallback, image sharing and missing normal")
+        if len(set(images[5])) != 1 or len(set(images[7:])) != 6 or images[10][1] != images[10][3]:
+            raise AssertionError("binding either channel through a second wrapper")
+        point = samples["point", snap]
+        if len(set(point[:8])) != 8 or point[7] != point[8] or len(set(point[8:])) != 4:
+            raise AssertionError("point highlight position, height, blend and light order")
+        filt = samples["filter", snap]
+        if len(set(filt[:5])) != 1 or len(set(filt[4:7])) != 3 or filt[6] != filt[7]:
+            raise AssertionError("only channel replacement should reset inherited filtering")
+        if len(set(filt[7:])) != 5 or filt[9][0] != filt[9][1] or filt[9][0] == filt[9][2]:
+            raise AssertionError("filtered normal and highlight reflection")
+    for key in ("colored", "neutral", "energy", "mix"):
+        rows = samples[key, 3 if key == "energy" else 1]
+        if rows[0] == rows[1] or rows[-1][2] == rows[-2][2]:
+            raise AssertionError(f"missing highlight boundary in {key}")
+    atlas = samples["atlas", 0]
+    if len(atlas) != 9 or atlas[0] == atlas[3] or atlas != [atlas[0]]*3 + [atlas[3]]*3 + [atlas[0]]*3:
+        raise AssertionError("switching between atlas views and their images should reset filtering")
+    center = samples["center", 0]
+    for step, receiver, index in ((4, 0, 0), (5, 0, 0), (7, 0, 0), (9, 0, 53), (10, 1, 0), (11, 2, 0)):
+        if center[step][receiver][index*4:index*4+4] != bytes((16, 16, 16, 255)):
+            raise AssertionError("a coincident zero-height light should leave only ambient color")
+    if center[6][0][0] <= 16 or center[5] != center[7] or center[4] != center[8] or center[4][0][4] <= 16:
+        raise AssertionError("light height, adjacent pixel and shininess restoration")
