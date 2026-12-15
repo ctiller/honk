@@ -250,6 +250,31 @@ func edit(file: FileAccess, items: Array, viewport: SubViewport) -> Node:
         104: (node as Polygon2D).invert_enabled = a != 0
         105: (node as Polygon2D).invert_border = a * 0.25
         106: (node as Polygon2D).antialiased = a != 0
+        107:
+            if a < 0:
+                (node as Line2D).clear_points()
+            else:
+                (node as Line2D).points = items[a].points
+        108, 110:
+            var point := Vector2(b >> 16, (b & 65535) - (65536 if b & 32768 else 0)) * 0.25
+            if op == 108:
+                (node as Line2D).add_point(point, a)
+            else:
+                (node as Line2D).set_point_position(a, point)
+        109: (node as Line2D).remove_point(a)
+        111: (node as Line2D).closed = a != 0
+        112: (node as Line2D).width = a * 0.25
+        113: (node as Line2D).default_color = Color(a & 15, (a >> 4) & 15, (a >> 8) & 15, b) * 0.125
+        114: (node as Line2D).joint_mode = a
+        115:
+            (node as Line2D).begin_cap_mode = a
+            (node as Line2D).end_cap_mode = b
+        116: (node as Line2D).round_precision = a
+        117: (node as Line2D).sharp_limit = a * 0.125
+        118: (node as Line2D).texture_mode = a
+        119: (node as Line2D).antialiased = a != 0
+        120: (node as Line2D).gradient = null if a < 0 else items[a].gradient
+        121: (node as Line2D).width_curve = null if a < 0 else items[a].width_curve
         _: quit(1)
     return node
 
@@ -357,6 +382,40 @@ func channel_node(items: Array, image: Texture2D) -> int:
             if node.texture == image:
                 return i
     return -2
+
+func line_resource_node(items: Array, resource: Resource) -> int:
+    if resource == null:
+        return -1
+    for i in items.size():
+        var node := items[i] as Line2D
+        if node and (node.gradient == resource or node.width_curve == resource):
+            return i
+    return -2
+
+func trace_lines(out: FileAccess, items: Array):
+    var lines := items.filter(func(n): return n is Line2D)
+    out.store_32(lines.size())
+    for line: Line2D in lines:
+        out.store_32(items.find(line))
+        out.store_32(channel_node(items, line.texture))
+        out.store_32(line_resource_node(items, line.gradient))
+        out.store_32(line_resource_node(items, line.width_curve))
+        out.store_32(int(line.closed))
+        out.store_32(line.joint_mode)
+        out.store_32(line.begin_cap_mode)
+        out.store_32(line.end_cap_mode)
+        out.store_32(line.round_precision)
+        out.store_32(line.texture_mode)
+        out.store_32(int(line.antialiased))
+        out.store_float(line.width)
+        out.store_float(line.sharp_limit)
+        for i in 4:
+            out.store_float(line.default_color[i])
+        out.store_32(line.get_point_count())
+        for i in line.get_point_count():
+            var point := line.get_point_position(i)
+            out.store_float(point.x)
+            out.store_float(point.y)
 
 func trace_polygons(out: FileAccess, items: Array):
     var nodes := items.filter(func(n): return n is Polygon2D)
@@ -522,6 +581,8 @@ func run():
                 trace_sampling(cameras, items, viewport, (options & 2048) != 0)
             if options & 4096:
                 trace_polygons(cameras, items)
+            if options & 8192:
+                trace_lines(cameras, items)
             if item is AnimatedSprite2D:
                 trace(playback, item)
             for point in [Vector2.ZERO, Vector2.RIGHT, Vector2.DOWN, Vector2(5, -3)]:

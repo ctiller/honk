@@ -27,9 +27,19 @@ out-of-bounds indices reject the edit. Use `set_texture` to replace
 or clear the image. Edited polygons rebuild their triangles at each
 snapshot. No skeletal deformation or deferred redraw scheduling.
 
-Static Line2D supports open and closed strips, sharp, bevel and round
+Line2D supports open and closed strips, sharp, bevel and round
 joins, box and round caps, tiled or stretched textures and width
-curves baked at 1–1000 samples. Curves accept `_data` and `point_N/`
+curves baked at 1–1000 samples. Use [`read_line`](../../ports/godot/scene_line.honk)
+to populate a `LineEdit`. Edit the points directly or with `add_point`
+and `remove_point`. Change style, texture, gradient or width curve together
+with `apply_line` under `TransformMath` and `ColorMath`. It takes exclusive
+scene access and caches the triangles. Use `LineEdit.texture` for texture
+changes since the aspect ratio affects UVs. Resource IDs are local to the
+scene, with -1 for null. Gradient and baked curve contents are immutable.
+Line edits accept up to 1,048,576 points. The tessellator rejects
+estimates above 1,048,576 vertices.
+
+Curves accept `_data` and `point_N/`
 fields. Explicit `point_count` stops at 65,536.
 Gradients interpolate in sRGB, linear sRGB and Oklab with linear,
 constant or cubic modes. GradientTexture1D and GradientTexture2D support
@@ -96,10 +106,12 @@ The [fingerprinter](../../ports/godot/fingerprint.py) matches GPU names
 with Godot mobile and compares four world points (local for CanvasLayer)
 and exact 32×32 RGBA8 frames. 135 playback records cover clip, frame,
 progress, speed, playing flag and signals at 125 ms ticks and between edits.
-11,431 camera records track selection,
+11,859 camera records track selection,
 canvas transform, center and four screen points after scrolling,
 including 598 lighting, 258 sprite edit, 120 material, 325 layer, 644 polygon, 840 gradient
-texture and 1,380 line frames (420 gradients, 540 curves).
+texture and 1,808 line frames (420 gradient, 540 curve and 428 live edit frames).
+The live line frames compare 1,156 records of points, stroke settings and
+texture, gradient and width curve sharing within each snapshot.
 284 polygon frames compare 668 records of contours, UVs, colors,
 faces, texture identity within the scene and style properties.
 4,871 layout traces include 243
@@ -112,7 +124,7 @@ combined pivots, anchors and offsets. 120 frames cover 108 resource name queries
 and processing state. 523 frames combine controls and parallax, including
 277 with a camera on a Control. [Edits](../../ports/godot/README.md#checks) use initial depth-first order.
 
-All 11877 frames from 1453 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 12305 frames from 1489 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping approximates fused mobile operations
 with compensated binary32 dot products. Rounding order and extreme
 scales can change coverage near half pixels. Outside this corpus, two
@@ -131,5 +143,5 @@ UV boundaries and rounding ties can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `76a228d378a15f64cc5a2d8bdabb47b193dab33df6919688710672747c366fea` |
-| NVIDIA RTX 4090 Laptop | `fb084df9bbb3c2a20f821ae4808e85d7eb2df319e7e9b770c9ab2c7b2a2e2027` |
+| Intel Iris Xe | `44ac2648fae7cde0135280dc59ccb43f176db15aec1e1f8e03e525b5296501e5` |
+| NVIDIA RTX 4090 Laptop | `c99dc3790246b0a9f6f31916da011eca16be51d33b7caa5acd891afc502acbf0` |

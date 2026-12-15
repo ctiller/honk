@@ -23,7 +23,10 @@ operations = ("position", "move", "reparent", "visible", "z", "y-sort", "remove"
               "specular-map", "specular-color", "shininess", "position-half",
               "patch-margin", "patch-axes", "patch-center", "patch-origin", "patch-size",
               "polygon", "uv", "colors", "faces", "vertex", "uv-point", "polygon-color",
-              "polygon-offset", "uv-offset", "uv-scale", "uv-rotation", "invert", "border", "antialiased")
+              "polygon-offset", "uv-offset", "uv-scale", "uv-rotation", "invert", "border", "antialiased",
+              "line-points", "line-add", "line-remove", "line-point", "line-closed", "line-width",
+              "line-color", "line-joint", "line-caps", "line-precision", "line-limit", "line-mode",
+              "line-aa", "line-gradient", "line-curve")
 
 
 def playback_records(corpus, data):
@@ -61,6 +64,8 @@ def camera_records(frames, data, commands):
             raise AssertionError(f"missing channel flag: {frame}")
         if frame.startswith("camera reshape ") and not options & 4096:
             raise AssertionError(f"missing polygon flag: {frame}")
+        if frame.startswith("camera stroke ") and not options & 8192:
+            raise AssertionError(f"missing line flag: {frame}")
         if frame.startswith(("camera parallax ", "camera motion parallax ")) and not options & 32:
             raise AssertionError(f"missing parallax flag: {frame}")
         if not options & 8:
@@ -101,6 +106,15 @@ def camera_records(frames, data, commands):
                 for _ in range(faces):
                     indices, = struct.unpack_from("<I", data, offset)
                     offset += 4 + 4 * indices
+        if options & 8192:
+            count, = struct.unpack_from("<I", data, offset)
+            if not count:
+                raise AssertionError(f"empty line trace: {frame}")
+            offset += 4
+            for _ in range(count):
+                offset += struct.calcsize("<11I6f")
+                points, = struct.unpack_from("<I", data, offset)
+                offset += 4 + points * 8
         if offset > len(data) or frame in records:
             raise AssertionError(f"truncated or duplicate camera record: {frame}")
         records[frame] = data[start:offset]
