@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import zlib
 if __package__:
-    from .mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, check_meshes
+    from .mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, add_reshape_cases, check_meshes
     from .trace_records import camera_records, playback_records, operations
     from .sampling_cases import add_sampling_cases, check_sampling
     from .lighting_cases import add_lighting_cases, check_lights, add_points, check_points, write_maps, add_mapped_lights, check_mapped_lights
@@ -20,7 +20,7 @@ if __package__:
     from .sprite_cases import add_sprite_cases, check_sprites, write_mask, check_picking
     from .nearest_cases import add_nearest_cases, check_nearest
 else:
-    from mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, check_meshes
+    from mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, add_reshape_cases, check_meshes
     from trace_records import camera_records, playback_records, operations
     from sampling_cases import add_sampling_cases, check_sampling
     from lighting_cases import add_lighting_cases, check_lights, add_points, check_points, write_maps, add_mapped_lights, check_mapped_lights
@@ -35,7 +35,6 @@ VERSION = "4.7.2.stable.official.ed1daf0bf"
 IDENTITY = (1, 0, 0, 1, 0, 0)
 WHITE, RED, GREEN, BLUE = (1, 1, 1, 1), (1, 0, 0, 1), (0, 1, 0, 1), (0, 0, 1, 1)
 RECORD = 32 + 32 * 32 * 4
-
 
 def project(godot, work):
     # One source image for both loaders. Exercise every PNG row predictor
@@ -592,6 +591,7 @@ def cases():
     add_points(camera)
     add_mapped_lights(camera)
     add_patches(camera)
+    add_reshape_cases(camera)
     return result, frames
 
 def run(command, cwd):

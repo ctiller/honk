@@ -8,7 +8,8 @@ subset, reference version, comparison results and limits.
 * [SceneTree](scene.honk), [Node2D](node_2d.honk), [world transforms](world.honk)
   [recorded drawings](scene_draw.honk) and [frame traversal](tree.honk)
 * [Parallax2D scrolling and repeat grids](parallax.honk) and [camera notifications](scroll.honk)
-* [Polygon2D meshes](polygon.honk), [triangulation](triangulate.honk) and [polygon loader](polygon_text.honk)
+* [Polygon2D meshes](polygon.honk), [triangulation](triangulate.honk), [polygon loader](polygon_text.honk),
+  [live edits](scene_polygon.honk) and [property traces](polygon_trace.honk)
 * [Line2D strokes, caps and joins](line.honk) and [mesh comparisons](mesh_cases.py)
 * [Gradient textures](gradient_texture.honk) and [texture generation during loading](gradient_texture_text.honk)
 * [Curve sampling and baking](curve.honk) and [width curve loader](curve_text.honk)

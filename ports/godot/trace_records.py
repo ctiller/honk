@@ -21,7 +21,9 @@ operations = ("position", "move", "reparent", "visible", "z", "y-sort", "remove"
               "light-enabled", "energy", "light-blend", "light-layers", "light-color",
               "light-scale", "light-offset", "light-z", "light-cull", "light-mask", "light-height", "normal-map",
               "specular-map", "specular-color", "shininess", "position-half",
-              "patch-margin", "patch-axes", "patch-center", "patch-origin", "patch-size")
+              "patch-margin", "patch-axes", "patch-center", "patch-origin", "patch-size",
+              "polygon", "uv", "colors", "faces", "vertex", "uv-point", "polygon-color",
+              "polygon-offset", "uv-offset", "uv-scale", "uv-rotation", "invert", "border", "antialiased")
 
 
 def playback_records(corpus, data):
@@ -57,6 +59,8 @@ def camera_records(frames, data, commands):
             raise AssertionError(f"missing sampling flag: {frame}")
         if frame.startswith("camera specular ") and not options & 2048:
             raise AssertionError(f"missing channel flag: {frame}")
+        if frame.startswith("camera reshape ") and not options & 4096:
+            raise AssertionError(f"missing polygon flag: {frame}")
         if frame.startswith(("camera parallax ", "camera motion parallax ")) and not options & 32:
             raise AssertionError(f"missing parallax flag: {frame}")
         if not options & 8:
@@ -85,6 +89,18 @@ def camera_records(frames, data, commands):
                 if not count:
                     raise AssertionError(f"empty texture channel trace: {frame}")
                 offset += 4 + count * struct.calcsize("<Iii5f")
+        if options & 4096:
+            count, = struct.unpack_from("<I", data, offset)
+            if not count:
+                raise AssertionError(f"empty polygon trace: {frame}")
+            offset += 4
+            for _ in range(count):
+                offset += struct.calcsize("<5I11f")
+                points, uv, colors, faces = struct.unpack_from("<4I", data, offset)
+                offset += 16 + 8 * (points + uv) + 16 * colors
+                for _ in range(faces):
+                    indices, = struct.unpack_from("<I", data, offset)
+                    offset += 4 + 4 * indices
         if offset > len(data) or frame in records:
             raise AssertionError(f"truncated or duplicate camera record: {frame}")
         records[frame] = data[start:offset]
