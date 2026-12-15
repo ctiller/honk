@@ -18,10 +18,9 @@ During scroll ticks, pivot, rotation and scale edits notify descendant
 cameras without position smoothing. In-tree position and size changes
 within Godot's equality tolerance update the rectangle without notifying
 cameras or resizing children.
-Showing a control refreshes its layout. `global_transform` and
-`with_canvas` take a mutable scene and cache unsnapped transforms.
-In-tree transform notifications invalidate descendants up to layer boundaries.
-Tree exit and entry invalidate the whole subtree.
+Showing a control refreshes layout. `global_transform` and `with_canvas`
+cache unsnapped transforms in the mutable scene. In-tree notifications
+invalidate descendants up to layer boundaries, exit and entry the whole subtree.
 `reparent` uses `TransformMath` for camera entry between scroll ticks.
 On a Control, `keep_global_transform` restores only the world origin
 after entry callbacks.
@@ -36,16 +35,13 @@ Pass viewport dimensions to `instantiate`. After edits or resizing, call
 `layout_controls` before querying retained transforms or updating cameras.
 `clip_contents` intersects the transformed axis-aligned control bounds
 with the parent clip or viewport, then rounds origin and size separately.
-An intersection below half a pixel in either axis culls the item.
-Repeated controls use the bounds of the whole grid. When a control
-precedes its repeat source in Y order, spacing for culling uses the
-last rendered basis, initially identity. `render_scene` saves the basis
-after a successful draw. A CanvasLayer
-starts a new clip chain. Flattened Y-sort members use the group's clip,
-which the owner intersects again on its second visit. A scissor rounded
-entirely outside the viewport leaves the previous scissor active on
-that canvas. A drawing whose transformed bounds miss the viewport
-cannot change the scissor. Touching the border counts as an intersection.
+Overlap below half a pixel on either axis culls the item.
+Repeated controls use whole-grid bounds. Before the repeat source in Y
+order, culling uses the last successfully rendered basis, initially identity.
+CanvasLayer resets clipping. Flattened Y-sort members use the group clip,
+which the owner intersects again on its second visit. Scissors rounded
+outside the viewport leave the canvas's previous scissor active.
+Drawings missing the viewport cannot change it. Border contact counts.
 TextureRect supports seven stretch modes, six expand modes and flips.
 `set_texture` replaces or clears TextureRect and Sprite2D images. `render_scene` flushes
 deferred minimums. Hidden controls invalidate minimums on resize,
@@ -92,7 +88,7 @@ Parallax2D supports tracking, limits, autoscroll and nested repeats.
 Use `begin_scroll` and `finish_scroll` for fixed ticks under a scrolling
 ancestor. Extra geometry is limited to 128 MiB per frame.
 
-The canvas port, including live sprites and both shaders, is idiomatic
+The canvas port, including samplers and both shaders, is idiomatic
 Honk that matches Honk's specs.
 Loading uses `TransformMath` for trig and square roots,
 `ColorMath` for powers and cube roots and
@@ -108,8 +104,11 @@ animation, loop and finish signals. No library edits or reentrant callbacks.
 Sprites share PNGs, gradient textures and nested AtlasTexture views.
 Nonnegative regions and margins clip at each level after flips.
 UV clipping covers Sprite2D regions and AtlasTexture's `filter_clip`.
-Items inherit filtering (linear or nearest) and addressing (clamp,
+Items inherit live filtering (linear or nearest) and addressing (clamp,
 repeat or mirror) independently. Defaults are linear and clamp.
+CanvasTexture overrides either per diffuse draw. Each base pair keeps
+its first sampler per wrapper. Wrappers nested via atlases draw white.
+No cache eviction, normal or specular maps.
 
 One [Vulkan](graphics.md) pass per frame. Adjacent items with matching
 blend and clip share an indexed draw. Both stages read 76 bytes
@@ -117,7 +116,7 @@ through `gpu::Uniform`. Layer transforms, modulation
 and shared texture pixels use `gpu::ReadStorage<f32[4]>` at set 0, binding 3.
 
 `tscn::Resources` loads format-3 scenes, external PackedScenes and PNGs.
-Gradient, Curve, GradientTexture1D/2D, AtlasTexture, SpriteFrames
+Gradient, Curve, GradientTexture1D/2D, AtlasTexture, CanvasTexture, SpriteFrames
 and CanvasItemMaterial support embedded or format-3 `.tres` resources.
 Tested `resource_name` types include strings, StringName, numbers, booleans and null.
 `Fs` reads normalized project and relative paths. Non-interlaced
@@ -127,31 +126,32 @@ Gamma values other than 45455, escaped node names, scripts, other resources,
 binary formats, custom imports, general node lifecycle, mipmaps, text
 and 3D are unsupported.
 
-The [fingerprinter](../../ports/godot/fingerprint.py) pairs GPUs by name
-with Godot's mobile renderer and compares four world
-points (local for CanvasLayer) and exact 32×32 RGBA8 frames. 135 playback
-records cover clip, frame, progress, speed, playing flag and signals at
-125 ms ticks and between edits. 10,147 camera records track selection,
+The [fingerprinter](../../ports/godot/fingerprint.py) matches GPU names
+with Godot mobile and compares four world points (local for CanvasLayer)
+and exact 32×32 RGBA8 frames. 135 playback records cover clip, frame,
+progress, speed, playing flag and signals at 125 ms ticks and between edits.
+10,269 camera records track selection,
 canvas transform, center and four screen points after scrolling,
 including 258 sprite edit, 120 material, 325 layer, 360 polygon, 840 gradient
-texture and 1,380 line frames (420 gradients, 540 curves). 4,591 UI frames include 243
+texture and 1,380 line frames (420 gradients, 540 curves). 4,591 layout traces include 243
 clipping and 2,879 TextureRect frames and 13,788 control records of positions, sizes, directions,
 combined pivots, anchors and offsets. 120 frames cover 108 resource name queries.
-102 frames compare 612 sprite bounds and 626,688 opacity queries.
+224 frames compare 1,405 sprite bounds and 1,438,720 opacity queries.
+122 also compare 1,201 item sampler records.
 856 motion samples at 125 ms include target and rotation.
 1,417 frames add 2,679 parallax records of positions, offsets, repeats
 and processing state. 523 frames combine controls and parallax, including
 277 with a camera on a Control. [Edits](../../ports/godot/README.md#checks) use initial depth-first order.
 
-All 10593 frames from 1330 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 10715 frames from 1342 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping approximates fused mobile operations
 with compensated binary32 dot products. Rounding order and extreme
 scales can change coverage near half pixels. Outside this corpus, two
 successive multiply overlays on Iris Xe produced green 3 instead of 2
 on some pixels. The comparison still requires exact bytes.
 
-48 nearest grids compare 49,152 samples across clamp, repeat and mirror.
-Ten linear grids check 10,240 samples on mirrored tiles and tinted ramps.
+48 nearest grids check 49,152 clamp, repeat and mirror samples.
+Ten linear grids check 10,240 mirrored tile and tinted ramp samples.
 `canvas::filter_precision(session.vendor_id)` selects the empirical profile.
 RTX rounds UVs down to 21 fractional bits, or 22 if either dimension exceeds
 8192. Iris Xe (the default) truncates toward zero to 22. Both use eight fractional
@@ -162,5 +162,5 @@ UV boundaries and rounding ties can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `9192427d6c3cf2d365942cb98322d6a934d3c8cdb220cc78402601dd5605f4b4` |
-| NVIDIA RTX 4090 Laptop | `3bcf95fd7427d4ad0fa682b821b61a38cc922b7700e79e0b9055d40e8a7b120e` |
+| Intel Iris Xe | `d609f7d3e23aecdd324ae30c3b0736d1f764658179095d55cb711839c593345c` |
+| NVIDIA RTX 4090 Laptop | `7db6921fd118d31180665f52b2bf9969c78f6ce6b9288ef42485c235a56b8628` |

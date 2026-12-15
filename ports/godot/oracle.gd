@@ -97,7 +97,15 @@ func trace(out: FileAccess, sprite: AnimatedSprite2D):
     out.store_buffer(signals)
     signals.clear()
 
-func edit(file: FileAccess, items: Array) -> Node:
+func sampler(node: Node) -> CanvasTexture:
+    if not (node is Sprite2D or node is TextureRect or node is Polygon2D or node is Line2D):
+        return null
+    var texture: Texture2D = node.texture
+    while texture is AtlasTexture:
+        texture = texture.atlas
+    return texture as CanvasTexture
+
+func edit(file: FileAccess, items: Array, viewport: SubViewport) -> Node:
     var op := file.get_32()
     var node = items[file.get_32()]
     var a := signed_word(file)
@@ -189,6 +197,12 @@ func edit(file: FileAccess, items: Array) -> Node:
         63: (node as Sprite2D).region_rect.position = Vector2(a, b)
         64: (node as Sprite2D).region_rect.size = Vector2(a, b)
         65: (node as Sprite2D).region_filter_clip_enabled = a != 0
+        66: node.texture_filter = a
+        67: node.texture_repeat = a
+        68: sampler(node).texture_filter = a
+        69: sampler(node).texture_repeat = a
+        70: viewport.canvas_item_default_texture_filter = a
+        71: viewport.canvas_item_default_texture_repeat = a
         _: quit(1)
     return node
 
@@ -287,6 +301,19 @@ func trace_controls(out: FileAccess, items: Array):
             out.store_float(c.get_anchor(side))
             out.store_float(c.get_offset(side))
 
+func trace_sampling(out: FileAccess, items: Array, viewport: SubViewport):
+    out.store_32(viewport.canvas_item_default_texture_filter)
+    out.store_32(viewport.canvas_item_default_texture_repeat)
+    var nodes := items.filter(func(n): return n is CanvasItem)
+    out.store_32(nodes.size())
+    for node: CanvasItem in nodes:
+        out.store_32(items.find(node))
+        out.store_32(node.texture_filter)
+        out.store_32(node.texture_repeat)
+        var texture := sampler(node)
+        out.store_32(texture.texture_filter if texture else 0)
+        out.store_32(texture.texture_repeat if texture else 0)
+
 func trace_sprites(out: FileAccess, items: Array):
     var sprites := items.filter(func(n): return n is Sprite2D)
     out.store_32(sprites.size())
@@ -334,6 +361,9 @@ func run():
         viewport.snap_2d_transforms_to_pixel = (options & 1) != 0
         viewport.snap_2d_vertices_to_pixel = (options & 2) != 0
         viewport.gui_snap_controls_to_pixels = (options & 256) == 0
+        if options & 1024:
+            viewport.canvas_item_default_texture_filter = Viewport.DEFAULT_CANVAS_ITEM_TEXTURE_FILTER_LINEAR
+            viewport.canvas_item_default_texture_repeat = Viewport.DEFAULT_CANVAS_ITEM_TEXTURE_REPEAT_DISABLED
         viewport.size = Vector2i(32, 32)
         viewport.transparent_bg = true
         viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
@@ -364,7 +394,7 @@ func run():
                 quit(1)
         var edits := file.get_32()
         for frame in edits + 1:
-            var item: Node = items[0] if frame == 0 else edit(file, items)
+            var item: Node = items[0] if frame == 0 else edit(file, items, viewport)
             var ticking: Array[Parallax2D] = []
             if options & 32:
                 for node in items:
@@ -389,6 +419,8 @@ func run():
                     p.set_process_internal(false)
             if options & 512:
                 trace_sprites(cameras, items)
+            if options & 1024:
+                trace_sampling(cameras, items, viewport)
             if item is AnimatedSprite2D:
                 trace(playback, item)
             for point in [Vector2.ZERO, Vector2.RIGHT, Vector2.DOWN, Vector2(5, -3)]:
@@ -411,7 +443,12 @@ func run():
             output.store_buffer(image.get_data())
             for p in ticking:
                 p.set_process_internal(true)
-        viewport.queue_free()
+        # Drop mutable resources before the next load, retaining normal
+        # path-based sharing within the scene.
+        if options & 1024:
+            viewport.free()
+        else:
+            viewport.queue_free()
     output.close()
     playback.close()
     cameras.close()

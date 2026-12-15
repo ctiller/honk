@@ -7,6 +7,19 @@ else:
     from mesh_cases import name_record
 
 
+# Opcodes are append-only. Earlier streams retain their encoding.
+operations = ("position", "move", "reparent", "visible", "z", "y-sort", "remove", "add",
+              "rotation", "scale", "skew", "play", "tick", "pause", "stop", "seek", "speed", "frame",
+              "enabled", "current", "zoom", "offset", "ignore", "anchor", "limit", "wait",
+              "drag-x", "drag-y", "layer", "follow", "ratio", "layer-offset",
+              "scroll", "screen", "repeat-size", "repeat-times", "auto", "follow-view",
+              "ignore-camera", "scroll-scale", "begin", "end", "size", "pivot", "pivot-ratio",
+              "edge", "anchor-edge", "direction", "grow", "clip-contents",
+              "stretch", "expand", "flip", "expand-size", "texture", "hframes", "vframes", "sprite-frame",
+              "coords", "centered", "sprite-offset", "mirror", "region", "region-origin", "region-size", "filter-clip",
+              "filter", "repeat", "canvas-filter", "canvas-repeat", "viewport-filter", "viewport-repeat")
+
+
 def playback_records(corpus, data):
     offset = 0
     records = {}
@@ -36,6 +49,8 @@ def camera_records(frames, data, commands):
             raise AssertionError(f"missing motion flag: {frame}")
         if frame.startswith("camera picking ") and not options & 512:
             raise AssertionError(f"missing sprite flag: {frame}")
+        if frame.startswith("camera sampling ") and not options & 1024:
+            raise AssertionError(f"missing sampling flag: {frame}")
         if frame.startswith(("camera parallax ", "camera motion parallax ")) and not options & 32:
             raise AssertionError(f"missing parallax flag: {frame}")
         if not options & 8:
@@ -52,6 +67,13 @@ def camera_records(frames, data, commands):
             if not count:
                 raise AssertionError(f"empty {label} trace: {frame}")
             offset += 4 + count * struct.calcsize(fmt)
+        if options & 1024:
+            if offset + 12 > len(data):
+                raise AssertionError(f"missing viewport sampler: {frame}")
+            count, = struct.unpack_from("<I", data, offset + 8)
+            if not count:
+                raise AssertionError(f"empty sampler trace: {frame}")
+            offset += 12 + count * struct.calcsize("<5I")
         if offset > len(data) or frame in records:
             raise AssertionError(f"truncated or duplicate camera record: {frame}")
         records[frame] = data[start:offset]
