@@ -60,10 +60,9 @@ and colors in one read-only buffer at set 0, binding 3. The same programs
 run under [host handlers](../../ports/godot/mesh_3d_test.honk).
 The Vulkan pass uses clockwise fronts and a shared reverse depth buffer.
 
-Supply `spatial::color_precision(session.vendor_id)` after `vulkan::prepare`.
-Constant colors use `canvas::ColorMath` to approximate the mobile renderer's
-linear RGB10 intermediate and sRGB output once per instance. Fraction4
-models the tested GeForce device and Fraction8 the tested Iris device.
+After `vulkan::prepare`, `spatial::color_precision(session.vendor_id)`
+selects Fraction4 on GeForce and Fraction8 on Iris Xe. `canvas::ColorMath`
+approximates mobile linear RGB10 and sRGB conversion per instance.
 Arbitrary colors, coplanar ties and clipping boundaries may differ.
 Only one opaque unshaded triangle surface per mesh is supported.
 
@@ -79,15 +78,19 @@ Embedded and external StandardMaterial3D resources require `shading_mode = 0`
 when active. Use normalized albedo and disabled transparency.
 `material_override` takes priority over `surface_material_override/0`,
 then the mesh material. Assign the mesh before its surface override.
-Instances copy active materials. Normals, UVs, tangents, live material edits,
-textures, lighting and shadows remain pending.
+Instances copy active materials. Live material edits, 3D textures,
+lighting and shadows remain pending.
+
+[`spatial::surface_get_arrays`](../../ports/godot/mesh_attributes.honk)
+fills `MeshArrays` with positions and indices. Primitives add normals,
+signed tangents, UVs and optional [UV2](../../ports/godot/lightmap_uv.honk)
+via `add_uv2` and `uv2_padding` at the default texel size of 0.2.
 
 The [mesh comparison](../../ports/godot/mesh_3d_fingerprint.py) uses Godot
 4.7.2 mobile, `honkc --trust=unverified` and `spirv-val` on Windows x64.
-All 342 offscreen 48×32 RGBA8 frames and 48 packed scene traces matched
+All 358 offscreen 48×32 RGBA8 frames and 64 packed scene traces matched
 on Intel Iris Xe and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`.
-The traces include binary32 positions, indices, shared mesh IDs, active
-albedo and culling.
+Traces include surface arrays, shared IDs, active albedo and culling.
 
 ## Camera3D
 

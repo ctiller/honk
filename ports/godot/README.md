@@ -16,6 +16,7 @@ list supported features, comparison results and limits.
   and [host capability probes](mesh_3d_test.honk)
 * [Primitive geometry](primitive_mesh.honk), [mesh and material loading](mesh_text.honk)
   and [resource tests](primitive_test.honk)
+* [Surface arrays and direction packing](mesh_attributes.honk) and [lightmap UVs](lightmap_uv.honk)
 * [Parallax2D scrolling and repeat grids](parallax.honk) and [camera notifications](scroll.honk)
 * [Polygon2D meshes](polygon.honk), [triangulation](triangulate.honk), [polygon loader](polygon_text.honk),
   [live edits](scene_polygon.honk) and [property traces](polygon_trace.honk)

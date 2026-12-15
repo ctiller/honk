@@ -62,6 +62,15 @@ func trace_primitives(node: Node, ids: Array[Mesh], trace: FileAccess):
                 trace.store_32(order.size())
                 trace.store_buffer(points.to_byte_array())
                 trace.store_buffer(order.to_byte_array())
+                var normals: PackedVector3Array = arrays[Mesh.ARRAY_NORMAL]
+                var tangents: PackedFloat32Array = arrays[Mesh.ARRAY_TANGENT]
+                var uv: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV]
+                trace.store_buffer(normals.to_byte_array())
+                trace.store_buffer(tangents.to_byte_array())
+                trace.store_buffer(uv.to_byte_array())
+                var uv2: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV2] if arrays[Mesh.ARRAY_TEX_UV2] != null else PackedVector2Array()
+                trace.store_32(uv2.size())
+                trace.store_buffer(uv2.to_byte_array())
     for child in node.get_children():
         trace_primitives(child, ids, trace)
 

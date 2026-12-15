@@ -1,4 +1,4 @@
-"""Compare primitive positions, indices, sharing and active materials before pixel checks."""
+"""Compare primitive surface arrays, sharing and active materials before pixel checks."""
 from pathlib import Path
 import shutil
 import struct
@@ -45,6 +45,21 @@ top_level = true
 
     for kind in ("BoxMesh", "QuadMesh", "PlaneMesh", "SphereMesh", "CapsuleMesh", "CylinderMesh"):
         add(kind, "default", material="cull_mode = 2")
+        add(kind, "uv2", "add_uv2 = true", "cull_mode = 2")
+    for kind, fields in (
+        ("BoxMesh", "size = Vector3(1.6, 0.9, 1.35)\nsubdivide_width = 2\nsubdivide_height = 4\nsubdivide_depth = 5"),
+        ("PlaneMesh", "size = Vector2(0.95, 1.61)\norientation = 0\nsubdivide_width = 13\nsubdivide_depth = 7"),
+        ("QuadMesh", "size = Vector2(1.13, 0.84)\nsubdivide_depth = 3"),
+        ("SphereMesh", "radius = 0.85\nheight = 1.25\nis_hemisphere = true\nradial_segments = 23\nrings = 9"),
+        ("CapsuleMesh", "height = 2.7\nradius = 0.7\nradial_segments = 27\nrings = 5"),
+        ("CylinderMesh", "top_radius = 0.63\nbottom_radius = 0.94\nheight = 1.73\nradial_segments = 33"),
+    ):
+        add(kind, "uv2-flip", fields + "\nadd_uv2 = true\nuv2_padding = 1.75\nflip_faces = true", "cull_mode = 1")
+    add("CylinderMesh", "uv2-cone", "add_uv2 = true\nuv2_padding = 0\ntop_radius = 0\nbottom_radius = 1")
+    add("SphereMesh", "toggle", "add_uv2 = true\nadd_uv2 = false")
+    for padding in (2, 512):
+        add("QuadMesh", f"uv2-wide-{padding}", "size = Vector2(858993472, 1)\n"
+            f"add_uv2 = true\nuv2_padding = {padding}", transform="scale = Vector3(1e-9, 1, 1)")
     add("BoxMesh", "grid", "size = Vector3(1.7, 1.2, 0.7)\nsubdivide_width = 4\nsubdivide_height = 2\nsubdivide_depth = 6")
     add("BoxMesh", "inside", "flip_faces = true", "cull_mode = 1")
     # The 18-digit mantissa rounds separately from its scale. All three
@@ -129,6 +144,13 @@ def geometry(corpus, data):
                 indices = read(f"<{count}I")
                 if max(indices) >= points:
                     raise AssertionError(f"index outside {label}")
+                offset += points * (12 + 16 + 8)  # normal, tangent with sign, UV
+                uv2_count, = read("<I")
+                if uv2_count not in (0, points) or ("-uv2" in label and not uv2_count):
+                    raise AssertionError(f"bad UV2 count in {label}: {uv2_count}")
+                if label == "SphereMesh-toggle" and uv2_count:
+                    raise AssertionError("disabling UV2 left a stale channel")
+                offset += uv2_count * 8
         if not resources or (label == "shared primitives" and ids != [0, 0, 0, 0, -1, 1]):
             raise AssertionError(f"{label} unexpected sharing {ids}")
         records[label] = data[start:offset]
