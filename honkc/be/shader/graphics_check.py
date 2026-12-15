@@ -26,7 +26,10 @@ def main():
         "geometry_cases": "Graphics: vertex layouts, draw ranges and pre-dispatch rejection passed\n",
         "index_ranges": "",
         "indexed_geometry": "",
-        "indexed_failure": None,
+        "indexed_failure": "".join(
+            f"Vulkan: all {count} native allocation failure points cleaned up\n"
+            for count in (36, 38)
+        ),
         "blend_changes": "".join(
             f"Vulkan: all {count} native allocation failure points cleaned up\n"
             for count in (40, 41)
@@ -47,7 +50,7 @@ def main():
         "vertex_failure": None,
         "driver_failure": "".join(
             f"Vulkan device {device}: all {count} driver failure points cleaned up\n"
-            for device in (0, 1) for count in (18, 22, 26, 25, 28)
+            for device in (0, 1) for count in (18, 22, 26, 25, 28, 39)
         ),
         "vertex_stream": "".join(
             f"Vulkan device {device}: packed vertex stream and draw range passed\n"
@@ -74,7 +77,9 @@ def main():
                 continue
             result = subprocess.run(
                 [str(compiler), "run", f"-O{opt}", str(HERE / "testdata" / "graphics" / f"{name}.honk")],
-                cwd=ROOT, capture_output=True, text=True, timeout=180,
+                # The driver sweep compiles three shader entries and recreates
+                # the Vulkan session at every failure point on both devices.
+                cwd=ROOT, capture_output=True, text=True, timeout=600 if name == "driver_failure" else 180,
             )
             matches = result.stdout == output if output is not None else re.fullmatch(
                 r"Vulkan: all [1-9][0-9]* native allocation failure points cleaned up\n", result.stdout)

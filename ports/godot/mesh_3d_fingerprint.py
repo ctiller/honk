@@ -1,0 +1,183 @@
+"""Render identical ArrayMesh streams with Godot mobile and Honk Vulkan."""
+import argparse
+import hashlib
+from pathlib import Path
+import re
+import shutil
+import struct
+import tempfile
+
+if __package__:
+    from .fingerprint import HERE, ROOT, VERSION, run
+else:
+    from fingerprint import HERE, ROOT, VERSION, run
+
+SIZE = 48 * 32 * 4
+RED, GREEN, BLUE = (1, 0, 0), (0, 1, 0), (0, 0, 1)
+IDENTITY = (1, 0, 0, 0, 1, 0, 0, 0, 1)
+
+
+def surface(points, indices):
+    return (struct.pack("<II", len(points), len(indices))
+            + b"".join(struct.pack("<3f", *p) for p in points)
+            + struct.pack(f"<{len(indices)}I", *indices))
+
+
+def instance(mesh=0, color=RED, origin=(0, 0, -3), basis=IDENTITY, parent=0, cull=0, hidden=0):
+    return struct.pack("<4I15f", mesh, parent, cull, hidden, *color, *basis, *origin)
+
+
+def cases():
+    triangle = [(-2, -1, 0), (0, 2, 0), (2, -1, 0)]
+    quad = [(-2, -1, 0), (-2, 1, 0), (2, 1, 0), (2, -1, 0)]
+    order = [0, 1, 2, 2, 3, 0]
+    surfaces = [surface(triangle, [0, 1, 2]), surface(triangle, [2, 1, 0]), surface(quad, order)]
+    for sign in (1, -1):
+        surfaces.append(surface([(x, y, sign * x * 0.75) for x, y, _ in quad], order))
+    surfaces.append(surface([(-1, -1, -2), (0, 0.35, -0.1), (1, -1, -2)], [0, 1, 2]))
+    vertices = [(x, y, z) for z in (-1, 1) for y in (-1, 1) for x in (-1, 1)]
+    box = []
+    for face in [(4, 6, 7, 5), (1, 3, 2, 0), (5, 7, 3, 1),
+                 (0, 2, 6, 4), (6, 2, 3, 7), (0, 4, 5, 1)]:
+        box.extend(face[i] for i in order)
+    surfaces.append(surface(vertices, box))
+    corpus = {}
+
+    def add(name, *objects, camera=0):
+        corpus[name] = (struct.pack("<III", camera, len(surfaces), len(objects))
+                        + b"".join(surfaces) + b"".join(objects))
+
+    add("empty")
+    add("front", instance())
+    add("back", instance(1))
+    add("front culled", instance(cull=1))
+    add("back shown", instance(1, cull=1))
+    add("two sided", instance(1, cull=2))
+    add("reflected", instance(basis=(-1, *IDENTITY[1:])))
+    add("mirror front", instance(), camera=4)
+    add("mirror back", instance(1), camera=4)
+    add("double reflection", instance(basis=(-1, *IDENTITY[1:])), camera=4)
+    add("invisible", instance(hidden=1), instance(parent=2))
+    add("outside", *(instance(origin=p) for p in [(0, 0, 1), (0, 0, -13), (0, 0, -0.25), (20, 0, -3)]))
+    add("near clip", instance(5, GREEN, (0, 0, 0)))
+    add("far clip", instance(3, BLUE, (0, 0, -11.75)))
+    near, far = instance(0, BLUE, (0, 0, -2)), instance(2, GREEN, (0, 0, -4))
+    add("near first", near, far)
+    add("far first", far, near)
+    add("midtone", instance(color=(0.125, 0.25, 0.5)))
+    add("dark", instance(color=(0.01, 0.6, 0.75)))
+    for i in range(256):
+        add(f"ramp {i}", instance(color=(i / 255, i / 256, (i + 0.5) / 256)))
+    for camera in range(5):
+        a, b = instance(3), instance(4, GREEN)
+        add(f"cross {camera}", a, b, camera=camera)
+        add(f"reverse {camera}", b, a, camera=camera)
+        add(f"shared {camera}", instance(parent=1), instance(color=BLUE, origin=(-1.25, 0, -4)),
+            instance(2, GREEN, (1.75, -1, -3.75)), camera=camera)
+        add(f"cube {camera}", instance(6, BLUE, (0.5, -0.25, -3.5),
+            (0.8, 0, -0.6, 0, 0.75, 0, 0.6, 0, 0.8)), instance(2, GREEN, (0, 0, -3)), camera=camera)
+    return corpus
+
+
+def reference(godot, work, index, corpus):
+    output = work / "godot.bin"
+    output.unlink(missing_ok=True)
+    log = run([godot, "--verbose", "--gpu-index", str(index), "--rendering-method", "mobile",
+               "--rendering-driver", "vulkan", "--audio-driver", "Dummy", "--resolution", "64x64",
+               "--disable-vsync", "--path", work, "--script", HERE / "mesh_3d_oracle.gd"], work).decode()
+    names = [line.removeprefix("Adapter=") for line in log.splitlines() if line.startswith("Adapter=")]
+    if len(names) != 1 or not names[0] or f"Using Device #{index}:" not in log:
+        raise RuntimeError(f"could not identify Godot Vulkan device {index}\n{log}")
+    supported = re.findall(r"^\s*#(\d+): (.+) - Supported,", log, re.MULTILINE)
+    data = output.read_bytes()
+    if len(data) != SIZE * len(corpus):
+        raise AssertionError("incomplete Godot readback")
+    return names[0], data, supported
+
+
+def validate(corpus, data):
+    frames = {key: data[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus)}
+    blank = {"empty", "back", "mirror back", "front culled", "outside", "invisible"}
+    if {name for name, frame in frames.items() if not any(frame)} != blank:
+        raise AssertionError("unexpected coverage or empty Godot frame")
+    if any(frames[key] != frames["front"] for key in ("reflected", "back shown", "two sided", "mirror front", "double reflection")):
+        raise AssertionError("winding and culling disagree")
+    if frames["near first"] != frames["far first"]:
+        raise AssertionError("occlusion changed with submission order")
+    center = 4 * (16 * 48 + 24)
+    if frames["midtone"][center:center + 4] != bytes((31, 64, 127, 255)):
+        raise AssertionError("missing mobile 10-bit color conversion")
+    if len({frames[f"ramp {i}"][center:center + 4] for i in range(256)}) < 200:
+        raise AssertionError("missing albedo variation")
+    if len({frames[f"shared {i}"] for i in range(5)}) != 5:
+        raise AssertionError("missing camera transition")
+    for i in range(5):
+        if frames[f"cross {i}"] != frames[f"reverse {i}"]:
+            raise AssertionError("intersecting surfaces depend on draw order")
+    # Both orthographic surfaces project to the same rectangle.
+    cross = frames["cross 1"]
+    left = 4 * (16 * 48 + 19)
+    right = 4 * (16 * 48 + 28)
+    if cross[left:left + 4] != bytes((0, 255, 0, 255)) or cross[right:right + 4] != bytes((255, 0, 0, 255)):
+        raise AssertionError("missing per-fragment depth transition")
+
+
+def compare(corpus, ref, got):
+    if len(ref) != len(got):
+        raise AssertionError(f"expected {len(ref)} bytes, got {len(got)}")
+    for offset, (a, b) in enumerate(zip(ref, got)):
+        if a != b:
+            index, byte = divmod(offset, SIZE)
+            pixel, channel = divmod(byte, 4)
+            raise AssertionError(f"{list(corpus)[index]} ({pixel % 48},{pixel // 48}) "
+                                 f"{'RGBA'[channel]} Godot={a} Honk={b}")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--honkc", type=Path, required=True)
+    parser.add_argument("--godot", type=Path, required=True)
+    parser.add_argument("--opt", type=int, choices=range(3), action="append")
+    parser.add_argument("--device", type=int, action="append")
+    args = parser.parse_args()
+    compiler, godot = args.honkc.resolve(), args.godot.resolve()
+    corpus = cases()
+    payload = struct.pack("<I", len(corpus)) + b"".join(corpus.values())
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        if run([godot, "--version"], work).decode().strip() != VERSION:
+            raise RuntimeError(f"expected Godot {VERSION}")
+        shutil.copy(HERE / "fixtures/spatial/meshes.tscn", work)
+        (work / "project.godot").write_text('config_version=5\n[application]\nconfig/name="Mesh"\n')
+        (work / "mesh.bin").write_bytes(bytes(4) + payload)
+        name, ref, supported = reference(godot, work, 0, corpus)
+        validate(corpus, ref)
+        references = {name: ref}
+        for opt in args.opt or range(3):
+            exe = work / f"mesh{opt}.exe"
+            run([compiler, "build", "--trust=unverified", f"-O{opt}", "--no-debug",
+                 HERE / "mesh_3d_fingerprint.honk", "-o", exe], ROOT)
+            for device in args.device or (0, 1):
+                (work / "mesh.bin").write_bytes(struct.pack("<I", device) + payload)
+                for file in ("adapter.txt", "honk.bin", "vertex.spv", "fragment.spv"):
+                    (work / file).unlink(missing_ok=True)
+                run([exe], work)
+                name = (work / "adapter.txt").read_text(encoding="utf-8")
+                matches = [int(i) for i, desc in supported if desc.endswith(" " + name)]
+                if not name or len(matches) != 1:
+                    raise RuntimeError(f"ambiguous or missing Godot device {name!r}")
+                if name not in references:
+                    actual, ref, _ = reference(godot, work, matches[0], corpus)
+                    if actual != name:
+                        raise RuntimeError(f"expected {name}, got {actual}")
+                    validate(corpus, ref)
+                    references[name] = ref
+                for stage in ("vertex", "fragment"):
+                    run(["spirv-val", "--target-env", "vulkan1.1", work / f"{stage}.spv"], work)
+                got = (work / "honk.bin").read_bytes()
+                compare(corpus, references[name], got)
+                print(f"PASS -O{opt} {name} {len(corpus)} frames {hashlib.sha256(got).hexdigest()}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -24,6 +24,11 @@ the first index. `BlendChange.scissor` keeps the current clip by default.
 `ClipChange.Set` replaces it, including a reset to `Clip.Full`.
 Each distinct mode uses one pipeline in the same pass. Only draws with
 clip changes use dynamic scissors through `vkdriver::Driver`.
+Depth testing and face culling are off by default. `Depth.Reverse` adds
+a D32_SFLOAT attachment cleared to zero, with greater-or-equal comparison
+and depth writes. The device must support this depth format. `Cull.Back`
+keeps clockwise triangles in framebuffer coordinates with y increasing
+downward. `Cull.Front` keeps the opposite winding.
 Buffers and pipelines are recreated per draw. A Vulkan session keeps its
 instance, device and queue after a successful readback. Optional
 `vulkan::prepare` returns the adapter name and vendor ID before drawing.
@@ -66,6 +71,11 @@ mapping calls on each GPU, plus 28 for three pipelines. Failed outputs
 were not released as handles; successful allocations were released once.
 The read-only buffer sweep also passed at `-O0` on both devices, covering
 25 driver failure points including descriptor creation and allocation.
+With reverse depth, indexed geometry, storage and three pipelines,
+the sweep covers 39 driver failure points. The indexed native allocation
+sweep covers 36 points without depth and 38 with it. The coverage test
+switches depth off and on, checks fragments at the clear depth and
+switches from back to front culling.
 Session tests at all three optimization levels check device creation counts,
 adapter and feature changes, cleanup after a failed upload and recovery
 after injected indeterminate queue and device waits.
@@ -81,4 +91,4 @@ without leaks.
 
 The complete example is `honkc/be/shader/testdata/graphics/render.honk`.
 
-See [Godot canvas](godot.md) for the engine port and fingerprints.
+See [Godot canvas](godot.md) and [3D meshes](godot_3d.md) for engine fingerprints.

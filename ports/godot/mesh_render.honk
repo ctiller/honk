@@ -1,0 +1,170 @@
+// Submit opaque unshaded triangle surfaces in one pass with a shared depth buffer.
+namespace spatial;
+import .camera_selection;
+import .gradient;
+import std.graphics;
+import math;
+
+fn add_mesh(scene: canvas::SceneTree&, points: const f32[3][:], indices: const u32[:]) -> i64 / {} {
+    if points.len == 0 || points.len > 0xffffffff || indices.len == 0 || indices.len > 0xffffffff || indices.len % 3 != 0 {
+        return -1;
+    }
+    for p in points {
+        for value in p {
+            if !is_finite(value) {
+                return -1;
+            }
+        }
+    }
+    for i in indices {
+        if i >= points.len {
+            return -1;
+        }
+    }
+    let id = scene.meshes.len;
+    scene.meshes.push(ArrayMesh { first_vertex: scene.mesh_points.len, vertices: points.len,
+        first_index: scene.mesh_indices.len, indices: indices.len });
+    scene.mesh_points.append(points);
+    scene.mesh_indices.append(indices);
+    id
+}
+
+fn set_instance(scene: canvas::SceneTree&, id: i64, instance: MeshInstance3D) -> bool / {} {
+    var n = node(scene, id);
+    let kind = SpatialKind.Mesh { settings: instance };
+    if !is_mesh(n) || !valid_kind(kind) || instance.mesh >= scene.meshes.len {
+        return false;
+    }
+    n.kind = kind;
+    store(scene, id, n);
+    true
+}
+
+struct MeshVertex { point: f32[3], slot: u32 }
+struct Instance { model_view: Transform3D = Transform3D {}, color: f32[4] = [1; 4] }
+root struct SurfaceBatch {
+    objects: Instance[>..] = [],
+    vertices: MeshVertex[>..] = [],
+    indices: u32[>..] = [],
+}
+
+enum ColorPrecision { Fraction8, Fraction4 }
+fn color_precision(vendor_id: u32) -> ColorPrecision / {} {
+    if vendor_id == 0x10deu32 {
+        ColorPrecision.Fraction4
+    } else {
+        ColorPrecision.Fraction8
+    }
+}
+
+// For a constant unshaded material, resolve the mobile linear RGB10
+// intermediate once per instance. The two observed conversion profiles
+// keep four or eight fractional bits after scaling by 1024. Mobile stores
+// half the luminance. Approximate 1023/1024 by subtracting the coarse
+// high bits, then round to the nearest code, breaking ties downward.
+fn mobile_channel(value: f32, precision: ColorPrecision) -> f32 / { canvas::ColorMath } {
+    let linear = canvas::half_coord(canvas::gradient_linear(value));
+    var units = (linear * 131072.0f32) as! u32;
+    if precision == ColorPrecision.Fraction4 {
+        units = units & 0xfffffff0u32;
+    }
+    let packed = (units - ((units >> 11) << 1) + 127u32) >> 8;
+    return canvas::gradient_srgb(packed / 511.5f32);
+}
+
+fn append_surface(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instance: MeshInstance3D,
+    model: Transform3D, view: Transform3D, precision: ColorPrecision) -> bool / { canvas::ColorMath } {
+    let mesh = scene.meshes[instance.mesh] by runtime_check();
+    let both = instance.cull == CullMode.Disabled;
+    let count = if both {
+        mesh.indices * 2 by runtime_check()
+    } else {
+        mesh.indices
+    };
+    if batch.objects.len >= 2097152 || batch.vertices.len > (0xffffffff - mesh.vertices by runtime_check())
+        || batch.indices.len > (0xffffffff - count by runtime_check()) {
+        return false;
+    }
+    let slot = batch.objects.len as! u32;
+    let color = instance.albedo;
+    batch.objects.push(Instance { model_view: compose(view, model),
+        color: [mobile_channel(color[0], precision), mobile_channel(color[1], precision), mobile_channel(color[2], precision), 1] });
+    let base = batch.vertices.len as! u32;
+    for p in (scene.mesh_points[mesh.first_vertex..mesh.first_vertex + mesh.vertices] by runtime_check()) {
+        batch.vertices.push(MeshVertex { point: p, slot: slot });
+    }
+    // Either a reflected camera or a reflected instance flips winding.
+    // Two reflections cancel. Normalize the submitted order
+    // for one clockwise pipeline and emit both sides for disabled culling.
+    let mirrored = (determinant(model.basis) < 0) != (determinant(view.basis) < 0);
+    let reverse = mirrored != (instance.cull == CullMode.Front);
+    let order = scene.mesh_indices[mesh.first_index..mesh.first_index + mesh.indices] by runtime_check();
+    for i in 0..order.len / 3 {
+        let start = i * 3 by runtime_check();
+        let a = base + (order[start] by runtime_check());
+        let b = base + (order[start + 1] by runtime_check());
+        let c = base + (order[start + 2] by runtime_check());
+        if !reverse || both {
+            batch.indices.append([a, b, c]);
+        }
+        if reverse || both {
+            batch.indices.append([a, c, b]);
+        }
+    }
+    true
+}
+
+// Apply Projection::set_depth_correction to the public camera matrix.
+fn clip_column(v: f32[4]) -> f32[4] / {} {
+    [v[0], -v[1], (v[3] - v[2]) * 0.5f32, v[3]]
+}
+
+fn render_scene(shaders: canvas::Shaders, scene: canvas::SceneTree&, width: u32, height: u32,
+    pixels: append u8[>..]&, precision: ColorPrecision = ColorPrecision.Fraction8)
+    -> graphics::Outcome / { canvas::TransformMath, canvas::ColorMath, LensMath, graphics::Graphics } {
+    if !graphics::valid_extent(graphics::Draw { width: width, height: height }) {
+        return graphics::Outcome { status: graphics::Status.InvalidExtent };
+    }
+    var batch = SurfaceBatch {};
+    var projection = Projection {};
+    if current_camera(scene) >= 0 {
+        let viewport: f32[2] = [width, height];
+        let camera, ok = current_view(scene, viewport);
+        let view, invertible = affine_inverse(camera.transform);
+        if !ok || !invertible {
+            return graphics::Outcome { status: graphics::Status.InvalidGeometry };
+        }
+        let m = camera.projection;
+        projection = Projection { x: clip_column(m.x), y: clip_column(m.y), z: clip_column(m.z), w: clip_column(m.w) };
+        var id = 0;
+        while id >= 0 {
+            match node(scene, id).kind {
+                Mesh obj => {
+                    if obj.settings.mesh >= 0 && is_visible_in_tree(scene, id) {
+                        let model = global_transform(scene, id);
+                        if !append_surface(scene, batch, obj.settings, model, view, precision) {
+                            return graphics::Outcome { status: graphics::Status.InvalidGeometry };
+                        }
+                    }
+                },
+                _ => {},
+            }
+            id = canvas::next_in_subtree(scene, 0, id);
+        }
+    }
+    if batch.objects.len == 0 {
+        batch.objects.push(Instance {});
+    }
+    let attributes = [
+        graphics::VertexAttribute { location: 0, offset: 0, format: graphics::VertexFormat.Float3 },
+        graphics::VertexAttribute { location: 1, offset: 12, format: graphics::VertexFormat.Uint },
+    ];
+    let vertices = graphics::VertexStream { data: bytes_of(batch.vertices), stride: 16, attributes: attributes };
+    let indices = graphics::IndexStream { data: bytes_of(batch.indices), format: graphics::IndexFormat.Uint32 };
+    let params = [projection];
+    let draw = graphics::Draw { width: width, height: height,
+        geometry: graphics::Geometry.Indexed { vertices: vertices, indices: indices, count: batch.indices.len as! u32 },
+        push_constants: bytes_of(params), storage: graphics::Storage.Read { binding: 3, data: bytes_of(batch.objects) },
+        depth: graphics::Depth.Reverse, cull: graphics::Cull.Back };
+    graphics::draw(shaders.vertex, shaders.fragment, draw, pixels)
+}
