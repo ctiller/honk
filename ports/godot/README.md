@@ -5,7 +5,8 @@ list supported features, comparison results and limits.
 
 ## Scene and drawing code
 
-* [SceneTree](scene.honk), [Node2D](node_2d.honk), [world transforms](world.honk)
+* [SceneTree](scene.honk), [live names and paths](scene_names.honk),
+  [Node2D](node_2d.honk), [world transforms](world.honk),
   [recorded drawings](scene_draw.honk) and [frame traversal](tree.honk)
 * [Node3D](node_3d.honk), [Transform3D and Basis](transform_3d.honk), [Euler angles](euler.honk),
   [3D scene properties](spatial_text.honk) and [world transforms and edits](spatial_tree.honk)
@@ -52,11 +53,12 @@ layers and `spirv-val` on PATH.
 
 ```powershell
 build/windows-bootstrap/release/honk0.exe build honkc/main.honk -o build/honkc-godot.exe
-foreach ($test in 'tree','scene','png','loader','gradient','curve','spatial') {
+foreach ($test in 'tree','scene','png','loader','gradient','curve','spatial','name') {
     build/honkc-godot.exe run "ports/godot/${test}_test.honk"
 }
 py ports/godot/fingerprint.py --honkc build/honkc-godot.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
 py ports/godot/spatial_fingerprint.py --honkc build/honkc-godot.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
+py ports/godot/name_fingerprint.py --honkc build/honkc-godot.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
 ```
 
 The [fingerprinter](fingerprint.py) runs [Godot](oracle.gd) and
@@ -67,5 +69,9 @@ Pass `--opt 1` or `--device 0` to narrow the default matrix.
 The [headless 3D comparison](spatial_fingerprint.py) runs [Godot](spatial_oracle.gd)
 and [Honk](spatial_fingerprint.honk) on the same [packed scenes](fixtures/spatial).
 It requires no GPU and accepts `--opt`.
+
+The [headless name comparison](name_fingerprint.py) runs [Godot](name_oracle.gd)
+and [Honk](name_fingerprint.honk) on packed trees and runtime edits. It checks
+live names, path strings and the identities returned by path lookups.
 
 See the [Godot license](LICENSE.godot.txt) and [Oklab conversion license](LICENSE.ok_color.txt).
