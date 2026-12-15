@@ -35,7 +35,7 @@ and `remove_point`. Change style, texture, gradient or width curve together
 with `apply_line` under `TransformMath` and `ColorMath`. It takes exclusive
 scene access and caches the triangles. Use `LineEdit.texture` for texture
 changes since the aspect ratio affects UVs. Resource IDs are local to the
-scene, with -1 for null. Gradient and baked curve contents are immutable.
+scene, with -1 for null.
 Line edits accept up to 1,048,576 points. The tessellator rejects
 estimates above 1,048,576 vertices.
 
@@ -46,12 +46,23 @@ constant or cubic modes. GradientTexture1D and GradientTexture2D support
 RGBA8 and HDR up to 8,388,608 texels. 2D fills include linear, radial,
 square and conic with clamp, repeat or mirror.
 
+Use [`read_gradient` and `read_curve`](../../ports/godot/scene_resources.honk)
+with IDs from `LineEdit` or `texture_gradient`. Edit stops, interpolation,
+knots or tangents, then call `apply_gradient` or `apply_curve` to rebuild
+the affected strokes and gradient images under the same math capabilities.
+`set_curve_resolution` rebakes samples. Visible strokes keep their meshes
+until a redraw, including on reveal, tree entry or an item or inherited
+sampler change. These transitions assume one edit per draw.
+`render_scene` takes exclusive scene access and both math capabilities to
+flush redraws. Call `flush_line_redraws` before a manual `snapshot`.
+Loaded curves and `create_curve` retain knots. Curves created from samples
+alone with `create_line_curve` remain read-only.
+
 Camera2D supports both anchors, signed zoom, offset, rotation, limits and
 snapping. Use `make_current` to switch and `set_camera` to edit. Disabling
 or detaching the active camera selects the first enabled one in tree
 order or restores identity. `current_view` returns the unsnapped view and center.
-Both `current_view` and `render_scene` take a mutable scene to cache the
-active static camera's world transform and its ancestors.
+Both calls cache the active static camera's world transform and its ancestors.
 
 For one initially current camera, `advance_camera` takes viewport size
 and fixed delta per draw. It supports drag and position, rotation and
@@ -106,12 +117,16 @@ The [fingerprinter](../../ports/godot/fingerprint.py) matches GPU names
 with Godot mobile and compares four world points (local for CanvasLayer)
 and exact 32×32 RGBA8 frames. 135 playback records cover clip, frame,
 progress, speed, playing flag and signals at 125 ms ticks and between edits.
-11,859 camera records track selection,
+12,459 camera records track selection,
 canvas transform, center and four screen points after scrolling,
 including 598 lighting, 258 sprite edit, 120 material, 325 layer, 644 polygon, 840 gradient
 texture and 1,808 line frames (420 gradient, 540 curve and 428 live edit frames).
 The live line frames compare 1,156 records of points, stroke settings and
 texture, gradient and width curve sharing within each snapshot.
+600 further frames compare 1,532 records of stops, modes, knots, limits,
+resolution and five samples per curve. With no knots Godot leaves baked
+endpoints unwritten. These traces use direct sampling for empty curves
+and zero stroke width between clearing and inserting. Honk bakes zeros.
 284 polygon frames compare 668 records of contours, UVs, colors,
 faces, texture identity within the scene and style properties.
 4,871 layout traces include 243
@@ -124,7 +139,7 @@ combined pivots, anchors and offsets. 120 frames cover 108 resource name queries
 and processing state. 523 frames combine controls and parallax, including
 277 with a camera on a Control. [Edits](../../ports/godot/README.md#checks) use initial depth-first order.
 
-All 12305 frames from 1489 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 12905 frames from 1549 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping approximates fused mobile operations
 with compensated binary32 dot products. Rounding order and extreme
 scales can change coverage near half pixels. Outside this corpus, two
@@ -143,5 +158,5 @@ UV boundaries and rounding ties can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `44ac2648fae7cde0135280dc59ccb43f176db15aec1e1f8e03e525b5296501e5` |
-| NVIDIA RTX 4090 Laptop | `c99dc3790246b0a9f6f31916da011eca16be51d33b7caa5acd891afc502acbf0` |
+| Intel Iris Xe | `28d0406f45352c5f1affdbb49ef6b41c03a7675cc471f127e9d0b141c5f60f14` |
+| NVIDIA RTX 4090 Laptop | `f4648a3b5b6276d9da7edb8923268e5cb88ad86aaf39a89f554924bea9663c67` |

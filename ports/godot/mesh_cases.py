@@ -106,6 +106,78 @@ def add_mesh_edits(camera):
     for label, (path, edits) in strokes.items():
         for flags in range(4):
             camera(f"stroke {label} {flags}", flags | 8192, edits, path)
+    add_resource_edits(camera)
+
+
+def add_resource_edits(camera):
+    # Stop colors use four nibbles in eighths. Offsets, values and
+    # tangent slopes use signed thirty-seconds.
+    streams = {
+        "images": ("resource_edit", [
+            ("stop-color", 1, 1, 0x8808), ("reverse", 3, 0, 0), ("stop-add", 2, 19, 0x7088),
+            ("stop-offset", 4, 1, 23), ("stop-remove", 3, 2, 0), ("interpolation", 1, 1, 0),
+            ("interpolation", 2, 2, 1), ("interpolation", 3, 0, 2), ("wait", 1, 0, 0)]),
+        "stops": ("gradient_instances", [
+            ("stop-color", 4, 0, 0x8408), ("stop-add", 1, 17, 0x8180), ("reverse", 2, 0, 0),
+            ("line-gradient", 3, 4, 0), ("line-gradient", 1, -1, 0), ("stop-offset", 3, 1, 10),
+            ("stop-remove", 4, 0, 0), ("stop-remove", 3, 1, 0), ("stop-color", 3, 0, 0x8284),
+            ("line-gradient", 1, 2, 0), ("reverse", 2, 0, 0)]),
+        "ties": ("gradient_partition", [
+            ("stop-offset", 1, 1, 24), ("reverse", 1, 0, 0), ("stop-add", 1, 16, 0x8048),
+            ("stop-color", 1, 7, 0x8800), ("interpolation", 1, 2, 0), ("stop-remove", 1, 1, 0),
+            ("stop-offset", 1, 3, -4), ("stop-offset", 1, 4, 38), ("reverse", 1, 0, 0)]),
+        "knots": ("curve_instances", [
+            ("knot-value", 4, 1, 9), ("knot-add", 1, 7, 27), ("knot-offset", 4, 1, 27),
+            ("line-curve", 3, 1, 0), ("line-curve", 4, 2, 0), ("knot-remove", 3, 2, 0),
+            ("knot-offset", 2, 1, 24), ("knot-value", 4, 0, 14),
+            # Don't draw through indeterminate baked endpoints between clear and insert.
+            ("line-width", 1, 0, 0), ("line-width", 3, 0, 0), ("clear-knots", 1, 0, 0),
+            ("knot-add", 3, -8, 47), ("line-width", 1, 16, 0), ("line-width", 3, 16, 0),
+            ("knot-add", 1, 43, -4)]),
+        "tangents": ("curve_domain", [
+            ("left-mode", 1, 1, 1), ("right-mode", 1, 1, 1), ("knot-value", 1, 1, 25),
+            ("knot-offset", 1, 2, 6), ("left-tangent", 1, 2, 83), ("right-tangent", 1, 2, -36),
+            ("knot-add", 1, 35, 52), ("right-mode", 1, 3, 1), ("knot-remove", 1, 1, 0),
+            ("knot-offset", 1, 1, -20)]),
+        "bake": ("curve_instances", [
+            ("resolution", 1, 1, 0), ("line-width", 4, 16, 0), ("line-width", 1, 16, 0),
+            ("resolution", 4, 2, 0), ("knot-value", 1, 3, 20), ("resolution", 1, 1000, 0),
+            ("knot-value", 4, 1, 31), ("resolution", 2, 5, 0), ("line-closed", 2, 1, 0)]),
+        "reveal": ("curve_instances", [
+            ("visible", 1, 0, 0), ("resolution", 4, 1, 0), ("visible", 1, 1, 0),
+            ("resolution", 1, 2, 0), ("visible", 0, 0, 0), ("visible", 0, 1, 0),
+            ("resolution", 1, 1, 0), ("remove", 1, 0, 0), ("add", 1, 0, 0),
+            ("reparent", 4, 3, 1)]),
+        "redraw": ("curve_instances", [
+            ("resolution", 1, 1, 0), ("knot-count", 1, 4, 0), ("visible", 1, 1, 0),
+            ("filter", 1, 0, 0), ("filter", 1, 2, 0), ("repeat", 0, 1, 0),
+            ("resolution", 1, 2, 0), ("filter", 0, 1, 0), ("repeat", 1, 1, 0),
+            ("resolution", 4, 1, 0), ("reparent", 1, 3, 1)]),
+        "unchanged": ("line_edit", [
+            ("resolution", 2, 1, 0), ("interpolation", 2, 0, 2), ("visible", 6, 1, 0),
+            ("interpolation", 6, 0, 2), ("line-width", 2, 28, 0)]),
+        "viewport": ("curve_instances", [
+            ("filter", 1, 2, 0), ("repeat", 4, 1, 0), ("resolution", 4, 1, 0),
+            ("viewport-filter", 0, 0, 0), ("viewport-repeat", 0, 1, 0),
+            ("resolution", 1, 2, 0), ("viewport-repeat", 0, 1, 0), ("viewport-filter", 0, 1, 0)]),
+        "empty": ("curve_empty", [
+            ("knot-count", 1, 2, 0), ("knot-offset", 1, 1, 27), ("knot-value", 1, 0, 26),
+            ("knot-count", 1, 3, 0), ("knot-value", 1, 2, 21), ("knot-count", 1, 1, 0),
+            ("line-width", 1, 0, 0), ("clear-knots", 1, 0, 0), ("knot-add", 1, 11, 12),
+            ("line-width", 1, 22, 0)]),
+        "mixed": ("line_edit", [
+            ("line-curve", 1, 6, 0), ("texture", 1, 4, 0), ("knot-value", 6, 0, 27),
+            ("stop-color", 2, 0, 0x8808), ("visible", 6, 1, 0), ("stop-offset", 4, 2, 31),
+            ("knot-add", 2, 24, 8), ("line-curve", 1, -1, 0), ("reverse", 6, 0, 0),
+            ("right-tangent", 6, 0, -24)]),
+    }
+    for shape in ("shared", "atlas", "single"):
+        streams[shape] = ("ramp_" + shape, [
+            ("stop-color", 1, 0, 0x8840), ("stop-add", 1, 9, 0x8018), ("reverse", 1, 0, 0),
+            ("interpolation", 1, 2, 2), ("stop-offset", 1, 0, 7), ("stop-remove", 1, 1, 0)])
+    for label, (path, edits) in streams.items():
+        for flags in range(4):
+            camera(f"resource-edit {label} {flags}", flags | 16384, edits, path)
 
 
 def add_line_cases(camera, scene):
@@ -297,6 +369,26 @@ def check_meshes(corpus, ref, stride):
             "gradient": "ABCDEFGHI",
         }.items():
             check_images("stroke", label, flags, pattern)
+        # Resolution changes alone leave cached strokes alone. Later edits
+        # must still update users of the same resource, including textures.
+        for label, pattern in {
+            "images": "ABCDEFGHII",
+            "stops": "ABCDEFGHIJKL",
+            "ties": "ABCDEFGHIJ",
+            "knots": "ABBBEFFFIJKKKNOP" if flags & 2 else "ABBBEFGGIJKKKNOP",
+            "tangents": "ABBDEEGHHJK" if flags & 2 else "ABCDEEGHHJK",
+            "bake": "AACDDFFFFJ" if flags & 2 else "AACDDFFHHJ",
+            "reveal": "ABBDDFGGIJK",
+            "redraw": "AAAAAFGGIJJI",
+            "unchanged": "AAADDF",
+            "viewport": "AAAAEFFFI",
+            "empty": "AAADDFGAAAK",
+            "mixed": "ABCDEFGHIJJ" if flags & 2 else "ABCDEFGHIJK",
+            "shared": "ABCDEFG",
+            "atlas": "ABCDEFG",
+            "single": "ABCDEFG",
+        }.items():
+            check_images("resource-edit", label, flags, pattern)
         for shape, pattern in (("blend", "01234"), ("light", "01234"), ("shared", "01234"),
                                ("inherit", "01200"), ("layer", "01034"), ("order", "01234")):
             start = indices[f"camera material {shape} {flags}"]
