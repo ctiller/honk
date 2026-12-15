@@ -10,6 +10,7 @@ list supported features, comparison results and limits.
   [recorded drawings](scene_draw.honk) and [frame traversal](tree.honk)
 * [Node3D](node_3d.honk), [Transform3D and Basis](transform_3d.honk), [Euler angles](euler.honk),
   [3D scene properties](spatial_text.honk) and [world transforms and edits](spatial_tree.honk)
+* [Camera3D projections, frusta and picking rays](camera_3d.honk)
 * [Parallax2D scrolling and repeat grids](parallax.honk) and [camera notifications](scroll.honk)
 * [Polygon2D meshes](polygon.honk), [triangulation](triangulate.honk), [polygon loader](polygon_text.honk),
   [live edits](scene_polygon.honk) and [property traces](polygon_trace.honk)
@@ -53,12 +54,13 @@ layers and `spirv-val` on PATH.
 
 ```powershell
 build/windows-bootstrap/release/honk0.exe build honkc/main.honk -o build/honkc-godot.exe
-foreach ($test in 'tree','scene','png','loader','gradient','curve','spatial','name') {
+foreach ($test in 'tree','scene','png','loader','gradient','curve','spatial','name','camera_3d','projection') {
     build/honkc-godot.exe run "ports/godot/${test}_test.honk"
 }
 py ports/godot/fingerprint.py --honkc build/honkc-godot.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
 py ports/godot/spatial_fingerprint.py --honkc build/honkc-godot.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
 py ports/godot/name_fingerprint.py --honkc build/honkc-godot.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
+py ports/godot/camera_3d_fingerprint.py --honkc build/honkc-godot.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
 ```
 
 The [fingerprinter](fingerprint.py) runs [Godot](oracle.gd) and
@@ -73,5 +75,9 @@ It requires no GPU and accepts `--opt`.
 The [headless name comparison](name_fingerprint.py) runs [Godot](name_oracle.gd)
 and [Honk](name_fingerprint.honk) on packed trees and runtime edits. It checks
 live names, path strings and the identities returned by path lookups.
+
+The [Camera3D comparison](camera_3d_fingerprint.py) drives a headless
+[Godot SubViewport](camera_3d_oracle.gd) and a [Honk scene](camera_3d_fingerprint.honk)
+through the same camera edits, resizes and point queries.
 
 See the [Godot license](LICENSE.godot.txt) and [Oklab conversion license](LICENSE.ok_color.txt).

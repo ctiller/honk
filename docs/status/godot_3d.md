@@ -37,10 +37,37 @@ of point conversion for three probes. All bytes matched at `-O0`, `-O1`
 and `-O2` with `honkc`. The SHA-256 was
 `f3674e7abb7f548c8e19c40c17a928168daefe3c53343183fb146e856d77672a`.
 
-This covers Node3D hierarchies. Mixed canvas and spatial traversal,
-3D cameras, meshes, rendering, physics interpolation, callbacks and
-editor gizmos remain outside this comparison. See the
+Mixed canvas and spatial traversal, meshes, 3D rendering, physics
+interpolation, callbacks and editor gizmos remain outside this comparison. See the
 [canvas renderer](godot.md) for shader and GPU coverage.
+
+## Camera3D
+
+Load a [Camera3D](../../ports/godot/camera_3d.honk) from a scene or pass
+`spatial::camera_node(settings)` to `spatial::create`. Cameras start with
+scale disabled. Use `spatial::camera` and `spatial::set_camera` for lens
+edits. Applying a Node3D transform preserves the current lens. Pass an
+attached camera ID and positive pixel dimensions to `spatial::camera_view`.
+Refresh the snapshot after edits or viewport changes. It contains the
+adjusted transform, public projection matrix and six world clipping planes
+in near, far, left, top, right, bottom order.
+
+Use finite, well-conditioned inputs, FOV from 1 to 179 degrees, size
+above 0.00001 and far greater than near. Only orthogonal views allow
+nonpositive near distances. Perspective width retention uses
+`spatial::LensMath` for tangent and arctangent under `spatial::HostLens`.
+Frustum mode uses vertical size for either aspect setting. Its ray
+direction assumes a symmetric frustum while `project_position` uses
+the right and top planes. `unproject_position` reports failure for zero
+homogeneous weight. Camera selection is explicit. Automatic current
+camera changes, viewport stretch and rendering effects are pending.
+
+The [camera comparison](../../ports/godot/camera_3d_fingerprint.py) matched
+948 snapshots and 4,740 queries against headless Godot 4.7.2 at all
+three optimization levels with `honkc`. Each query records ray origin,
+local and world directions, projection at a depth, unprojection, near
+and frustum tests. The camera trace SHA-256 was
+`d98a38900bfd04a8fb2458ab5e98042ce363429fc6325d9b9acc5ddb76bdbec1`.
 
 ## Names and paths
 
