@@ -19,7 +19,8 @@ operations = ("position", "move", "reparent", "visible", "z", "y-sort", "remove"
               "coords", "centered", "sprite-offset", "mirror", "region", "region-origin", "region-size", "filter-clip",
               "filter", "repeat", "canvas-filter", "canvas-repeat", "viewport-filter", "viewport-repeat",
               "light-enabled", "energy", "light-blend", "light-layers", "light-color",
-              "light-scale", "light-offset", "light-z", "light-cull", "light-mask", "light-height", "normal-map")
+              "light-scale", "light-offset", "light-z", "light-cull", "light-mask", "light-height", "normal-map",
+              "specular-map", "specular-color", "shininess", "position-half")
 
 
 def playback_records(corpus, data):
@@ -51,8 +52,10 @@ def camera_records(frames, data, commands):
             raise AssertionError(f"missing motion flag: {frame}")
         if frame.startswith("camera picking ") and not options & 512:
             raise AssertionError(f"missing sprite flag: {frame}")
-        if frame.startswith(("camera sampling ", "camera normal ")) and not options & 1024:
+        if frame.startswith(("camera sampling ", "camera normal ", "camera specular ")) and not options & 1024:
             raise AssertionError(f"missing sampling flag: {frame}")
+        if frame.startswith("camera specular ") and not options & 2048:
+            raise AssertionError(f"missing channel flag: {frame}")
         if frame.startswith(("camera parallax ", "camera motion parallax ")) and not options & 32:
             raise AssertionError(f"missing parallax flag: {frame}")
         if not options & 8:
@@ -76,6 +79,11 @@ def camera_records(frames, data, commands):
             if not count:
                 raise AssertionError(f"empty sampler trace: {frame}")
             offset += 12 + count * struct.calcsize("<5I")
+            if options & 2048:
+                count, = struct.unpack_from("<I", data, offset)
+                if not count:
+                    raise AssertionError(f"empty texture channel trace: {frame}")
+                offset += 4 + count * struct.calcsize("<Iii5f")
         if offset > len(data) or frame in records:
             raise AssertionError(f"truncated or duplicate camera record: {frame}")
         records[frame] = data[start:offset]

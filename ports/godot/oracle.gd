@@ -219,6 +219,10 @@ func edit(file: FileAccess, items: Array, viewport: SubViewport) -> Node:
         81: (node as CanvasItem).light_mask = a
         82: (node as Light2D).height = a * 0.125
         83: sampler(node).normal_texture = null if a < 0 else items[a].texture
+        84: sampler(node).specular_texture = null if a < 0 else items[a].texture
+        85: sampler(node).specular_color = Color(a & 15, (a >> 4) & 15, (a >> 8) & 15, b) * 0.125
+        86: sampler(node).specular_shininess = a / 1024.0
+        87: node.position = Vector2(a, b) * 0.5
         _: quit(1)
     return node
 
@@ -317,7 +321,17 @@ func trace_controls(out: FileAccess, items: Array):
             out.store_float(c.get_anchor(side))
             out.store_float(c.get_offset(side))
 
-func trace_sampling(out: FileAccess, items: Array, viewport: SubViewport):
+func channel_node(items: Array, image: Texture2D) -> int:
+    if image == null:
+        return -1
+    for i in items.size():
+        var node = items[i]
+        if node is Sprite2D or node is TextureRect or node is Polygon2D or node is Line2D or node is PointLight2D:
+            if node.texture == image:
+                return i
+    return -2
+
+func trace_sampling(out: FileAccess, items: Array, viewport: SubViewport, channels: bool):
     out.store_32(viewport.canvas_item_default_texture_filter)
     out.store_32(viewport.canvas_item_default_texture_repeat)
     var nodes := items.filter(func(n): return n is CanvasItem)
@@ -329,6 +343,17 @@ func trace_sampling(out: FileAccess, items: Array, viewport: SubViewport):
         var texture := sampler(node)
         out.store_32(texture.texture_filter if texture else 0)
         out.store_32(texture.texture_repeat if texture else 0)
+    if channels:
+        var mapped := nodes.filter(func(n): return sampler(n) != null)
+        out.store_32(mapped.size())
+        for node in mapped:
+            var surface := sampler(node)
+            out.store_32(items.find(node))
+            out.store_32(channel_node(items, surface.normal_texture))
+            out.store_32(channel_node(items, surface.specular_texture))
+            for i in 4:
+                out.store_float(surface.specular_color[i])
+            out.store_float(surface.specular_shininess)
 
 func trace_sprites(out: FileAccess, items: Array):
     var sprites := items.filter(func(n): return n is Sprite2D)
@@ -436,7 +461,7 @@ func run():
             if options & 512:
                 trace_sprites(cameras, items)
             if options & 1024:
-                trace_sampling(cameras, items, viewport)
+                trace_sampling(cameras, items, viewport, (options & 2048) != 0)
             if item is AnimatedSprite2D:
                 trace(playback, item)
             for point in [Vector2.ZERO, Vector2.RIGHT, Vector2.DOWN, Vector2(5, -3)]:

@@ -1,6 +1,6 @@
 # Canvas lighting
 
-The [canvas port](godot.md) implements diffuse lighting from
+The [canvas port](godot.md) implements diffuse and specular lighting from
 Godot 4.7.2 mobile. [Scene loading](../../ports/godot/scene_text.honk)
 and [live edits](../../ports/godot/directional.honk) support color, energy,
 add, subtract, mix, enablement, editor-only exclusion and inclusive layer ranges.
@@ -16,7 +16,7 @@ Diffuse uses the sampled and tinted color before CanvasModulate.
 Normal materials start with the modulated color. Unshaded bypasses both
 modulation and lighting. Light-only starts with the original RGB and
 scales alpha by summed light alpha, retaining RGB even without lights.
-No shadows, specular or custom light functions.
+No shadows or custom light functions.
 The loader rejects enabled shadows.
 
 ## DirectionalLight2D
@@ -68,10 +68,12 @@ checks slot sharing with a directional light at the canvas limit.
 
 ## CanvasTexture normal maps
 
-Set `normal_texture` to a plain image or use `canvas::set_canvas_normal`
+Set `normal_texture` to an image or use `canvas::set_canvas_normal`
 with the wrapper and image handles. Pass −1 to clear it. Changing the
 channel invalidates cached samplers for that wrapper, including shared
-views. Normal and diffuse use the same UV, filter and repeat settings.
+views. A normal or specular AtlasTexture keeps its own handle while
+sampling the entire underlying image. Both channels use the diffuse
+UV, filter and repeat settings. They cannot bind a CanvasTexture.
 A CanvasTexture wrapping another via an atlas gets a 1×1 white diffuse
 fallback. Its pixel-space source rectangles use that extent for normal
 UVs while opacity queries still address the underlying image.
@@ -91,10 +93,27 @@ positive Z before normalization. Point height scales by mean canvas
 axis length. Texture offset moves the light image independently of the
 light position.
 
-Sixteen paired streams compare 159 frames across Sprite2D, TextureRect,
-Polygon2D and flat controls, including channel replacement, filtering,
-flip signs, negative scale, camera zoom and layer moves. Two streams
-exercise combined lights near framebuffer rounding boundaries. The
-shader compensates the dot and accumulation products and approximates
-inverse length with Newton steps. Outside this corpus two consecutive
-frames on RTX gave red 110 where Godot gave 109 at one pixel.
+Normal map coverage includes 176 frames in 18 paired streams across
+Sprite2D, TextureRect, Polygon2D and flat controls. Outside this corpus
+two consecutive frames on RTX gave red 110 where Godot gave 109 at one
+pixel.
+
+## CanvasTexture specular highlights
+
+Godot mobile uses Blinn highlights when a receiver has a normal map
+and `specular_shininess` is below 0.999. Its default of 1 disables them,
+even with a `specular_texture`. A missing specular image samples white.
+The RGB channels tint the reflection independently of diffuse color.
+Texture alpha scales shininess. The alpha of `specular_color` is ignored.
+
+Read and edit `canvas::Specular` with `get_canvas_specular` and
+`set_canvas_specular`. Image handles follow the normal channel rules.
+Color and shininess edits preserve cached samplers. The
+[Honk shader](../../ports/godot/specular_math.honk) supports RGBA8
+maps. High shininess can amplify device rounding differences.
+
+At zero height a point light has no direction at its exact center.
+Mapped receivers get no highlight there.
+
+Specular coverage includes 159 frames in 16 paired streams and 609
+channel observations.
