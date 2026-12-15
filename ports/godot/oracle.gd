@@ -203,6 +203,13 @@ func edit(file: FileAccess, items: Array, viewport: SubViewport) -> Node:
         69: sampler(node).texture_repeat = a
         70: viewport.canvas_item_default_texture_filter = a
         71: viewport.canvas_item_default_texture_repeat = a
+        72: (node as DirectionalLight2D).enabled = a != 0
+        73: (node as DirectionalLight2D).energy = a * 0.125
+        74: (node as DirectionalLight2D).blend_mode = a
+        75:
+            (node as DirectionalLight2D).range_layer_min = a
+            (node as DirectionalLight2D).range_layer_max = b
+        76: (node as DirectionalLight2D).color = Color(a & 15, (a >> 4) & 15, (a >> 8) & 15, b) * 0.125
         _: quit(1)
     return node
 
