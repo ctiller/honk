@@ -65,6 +65,9 @@ RUNNERS = {
     "honkc/driver/testdata/levels/run.py": [
         ["--honkc", "{honkc}"],
     ],
+    "honkc/driver/testdata/build_outdir/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
     "honkc/driver/testdata/fix_evidence/run.py": [
         ["--honkc", "{honkc}", "--honkfmt", "{honkfmt}"],
     ],

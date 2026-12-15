@@ -1,0 +1,181 @@
+// Point light transforms and selection follow renderer_viewport.cpp
+// and renderer_canvas_render_rd.cpp. The shader samples in screen space.
+namespace canvas;
+import .scene;
+
+fn set_point_light(scene: SceneTree&, id: i64, point: PointLight2D) -> bool / {} {
+    if !valid_node(scene, id) {
+        return false;
+    }
+    match (scene.branches[id] by runtime_check()).node.effect {
+        Point p => {
+            scene.branches[id].node.effect = CanvasEffect.Point { settings: point };
+            return true;
+        },
+        _ => false,
+    }
+}
+
+struct ProjectedLight {
+    settings: PointLight2D, bounds: ScreenBounds, first: i64, width: u32, height: u32,
+}
+
+fn overlaps(a: ScreenBounds, b: ScreenBounds) -> bool / {} {
+    a.low[0] < b.high[0] && a.high[0] > b.low[0] && a.low[1] < b.high[1] && a.high[1] > b.low[1]
+}
+
+fn light_view(scene: const SceneTree&, id: i64, frame: const Tree&, view: Transform2D, width: u32, height: u32) -> Transform2D / {} {
+    var parent = (scene.branches[id] by runtime_check()).parent;
+    while parent >= 0 {
+        let branch = scene.branches[parent] by runtime_check();
+        match branch.node.effect {
+            Layer l => {
+                return render_layer(l.settings, branch.node.item.transform, view, frame.viewport, width, height);
+            },
+            _ => {},
+        }
+        parent = branch.parent;
+    }
+    frame.view
+}
+
+fn project_light(scene: const SceneTree&, id: i64, settings: PointLight2D, texture: TextureResource,
+    view: Transform2D, frame: Tree&, offsets: i64[:], out: append ProjectedLight[>..]&) -> bool / {} {
+    let scale: f32 = if settings.texture_scale == 0.0 {
+        0.00001
+    } else {
+        settings.texture_scale
+    };
+    let w: f32 = texture.image[1] * scale;
+    let h: f32 = texture.image[2] * scale;
+    let local = Transform2D { x: [w, 0.0], y: [0.0, h],
+        origin: [settings.offset[0] - w * 0.5, settings.offset[1] - h * 0.5] };
+    let world = global_transform_const(scene, id);
+    let transform = compose(compose(view, world), local);
+    let bounds = screen_bounds(transform, [1.0; 2], RepeatGrid {});
+    if frame.extent[0] > 0.0 && frame.extent[1] > 0.0 && !overlaps(bounds, ScreenBounds { high: frame.extent }) {
+        return true;
+    }
+    let inverse, ok = affine_inverse(transform);
+    if !ok {
+        return true;
+    }
+    let start = resident_image(scene, frame, offsets, texture);
+    let first = frame.texels.len;
+    let rows = if frame.mapped {
+        4
+    } else {
+        3
+    };
+    if start < 0 || first > 8388608 - rows {
+        return false;
+    }
+    let mode: f32 = match settings.light.blend {
+        Add => 1.0,
+        Subtract => 2.0,
+        Mix => 3.0,
+    };
+    let color = settings.light.color;
+    let energy = settings.light.energy * color[3];
+    let base: f32 = start;
+    frame.texels.push([inverse.x[0], inverse.x[1], inverse.y[0], inverse.y[1]]);
+    frame.texels.push([inverse.origin[0], inverse.origin[1], mode, base]);
+    frame.texels.push([color[0] * energy, color[1] * energy, color[2] * energy, 1.0]);
+    if frame.mapped {
+        frame.texels.push([world.origin[0], world.origin[1], settings.light.height, 0.0]);
+    }
+    out.push(ProjectedLight { settings: settings, bounds: bounds, first: first, width: texture.image[1], height: texture.image[2] });
+    return true;
+}
+
+// Directional lights take the first slots in the mobile canvas light
+// array. Point lights in the layer range follow, even when masked out
+// for a particular item.
+fn point_capacity(frame: const Tree&, layer: i64) -> i64 / {} {
+    var modes = frame.lighting.modes;
+    if layer >= 0 {
+        let slot = (frame.layers[layer] by runtime_check()).slot;
+        modes = (frame.texels[slot as i64 + 1] by runtime_check())[2] as! u32;
+    }
+    var capacity = 256;
+    while modes != 0u32 {
+        if (modes & 3u32) != 0u32 {
+            capacity -= 1; by runtime_check()
+        }
+        modes = modes >> 2;
+    }
+    capacity
+}
+
+// Each item gets at most fifteen entries in registration order. References
+// are one-based so zero can terminate the list without a separate count.
+fn link_points(frame: Tree&, node: Node, lights: const ProjectedLight[:]) -> bool / {} {
+    let span = node.span;
+    if span.first == span.end || node.state.material.light == LightMode.Unshaded {
+        return true;
+    }
+    let start = frame.texels.len;
+    var capacity = point_capacity(frame, node.layer);
+    for light in lights {
+        let p = light.settings;
+        if span.key.layer < p.light.layer_min || span.key.layer > p.light.layer_max {
+            continue;
+        }
+        if capacity == 0 {
+            break;
+        }
+        capacity -= 1; by runtime_check()
+        if span.z < p.z_min || span.z > p.z_max || (node.state.light_mask & p.item_mask) == 0u32
+            || !overlaps(node.bounds, light.bounds) {
+            continue;
+        }
+        let row = frame.texels.len;
+        if row >= 8388608 {
+            return false;
+        }
+        if row > start {
+            (frame.texels[row - 1] by runtime_check())[3] = row + 1;
+        }
+        let first: f32 = light.first;
+        frame.texels.push([first, light.width, light.height, 0.0]);
+        if frame.texels.len == start + 15 {
+            break;
+        }
+    }
+    if frame.texels.len != start {
+        let points = (start + 1) as! u32;
+        for i in span.first..span.end {
+            let index = frame.indices[i] by runtime_check();
+            (frame.vertices[index] by runtime_check()).points = points;
+        }
+    }
+    return true;
+}
+
+fn pack_points(scene: const SceneTree&, frame: Tree&, offsets: i64[:], view: Transform2D, width: u32, height: u32) -> bool / {} {
+    var lights: ProjectedLight[>..] = [];
+    for id in (scene.points[..scene.point_count] by runtime_check()) {
+        let node = (scene.branches[id] by runtime_check()).node;
+        match node.effect {
+            Point p => {
+                if node.texture_id >= 0 && p.settings.light.enabled && !p.settings.light.editor_only && light_visible(scene, id) {
+                    let texture = scene.textures[node.texture_id] by runtime_check();
+                    let canvas_view = light_view(scene, id, frame, view, width, height);
+                    if !project_light(scene, id, p.settings, texture, canvas_view, frame, offsets, lights) {
+                        return false;
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if lights.len > 0 {
+        for i in 0..frame.nodes.len {
+            let node = frame.nodes[i] by runtime_check();
+            if !link_points(frame, node, lights) {
+                return false;
+            }
+        }
+    }
+    return true;
+}

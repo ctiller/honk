@@ -203,13 +203,22 @@ func edit(file: FileAccess, items: Array, viewport: SubViewport) -> Node:
         69: sampler(node).texture_repeat = a
         70: viewport.canvas_item_default_texture_filter = a
         71: viewport.canvas_item_default_texture_repeat = a
-        72: (node as DirectionalLight2D).enabled = a != 0
-        73: (node as DirectionalLight2D).energy = a * 0.125
-        74: (node as DirectionalLight2D).blend_mode = a
+        72: (node as Light2D).enabled = a != 0
+        73: (node as Light2D).energy = a * 0.125
+        74: (node as Light2D).blend_mode = a
         75:
-            (node as DirectionalLight2D).range_layer_min = a
-            (node as DirectionalLight2D).range_layer_max = b
-        76: (node as DirectionalLight2D).color = Color(a & 15, (a >> 4) & 15, (a >> 8) & 15, b) * 0.125
+            (node as Light2D).range_layer_min = a
+            (node as Light2D).range_layer_max = b
+        76: (node as Light2D).color = Color(a & 15, (a >> 4) & 15, (a >> 8) & 15, b) * 0.125
+        77: (node as PointLight2D).texture_scale = a * 0.25
+        78: (node as PointLight2D).offset = Vector2(a, b) * 0.5
+        79:
+            (node as Light2D).range_z_min = a
+            (node as Light2D).range_z_max = b
+        80: (node as Light2D).range_item_cull_mask = a
+        81: (node as CanvasItem).light_mask = a
+        82: (node as Light2D).height = a * 0.125
+        83: sampler(node).normal_texture = null if a < 0 else items[a].texture
         _: quit(1)
     return node
 
