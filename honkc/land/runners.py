@@ -83,6 +83,9 @@ RUNNERS = {
     "honkc/front/testdata/source_spans/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/le/testdata/overload_rows/run.py": [
+        ["--honkc", "{honkc}"],
+    ],
     "honkc/opt/testdata/aggregate_pack/run.py": [
         ["--compiler", "{honkc}", "--out", "{out}", "--expect", "candidate"],
     ],
