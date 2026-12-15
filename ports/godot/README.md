@@ -6,7 +6,7 @@ subset, reference version, comparison results and limits.
 ## Scene and drawing code
 
 * [SceneTree](scene.honk), [Node2D](node_2d.honk), [world transforms](world.honk)
-  and [frame traversal](tree.honk)
+  [recorded drawings](scene_draw.honk) and [frame traversal](tree.honk)
 * [Parallax2D scrolling and repeat grids](parallax.honk) and [camera notifications](scroll.honk)
 * [Polygon2D meshes](polygon.honk), [triangulation](triangulate.honk) and [polygon loader](polygon_text.honk)
 * [Line2D strokes, caps and joins](line.honk) and [mesh comparisons](mesh_cases.py)
@@ -24,6 +24,8 @@ subset, reference version, comparison results and limits.
 * [Transform math capability and host handler](transform_math.honk)
 * [AnimatedSprite2D playback](animation.honk) and [SpriteFrames loader](sprite_frames_text.honk)
 * [AtlasTexture regions](atlas.honk) and [texture reference loader](texture_text.honk)
+* [CanvasTexture and item samplers](scene_sampler.honk), [sampler traces](sampling_trace.honk)
+  and [comparisons](sampling_cases.py)
 * [PackedScene](packed_scene.honk), [resource effect](resource_loader.honk), [external resource tests](resource_cases.honk),
   [resource names](resource_names.honk), [scalar conversions](resource_scalar.honk), [named scenes](fixtures/named),
   [scene properties](scene_text.honk) and [variant parser](variant_text.honk)
