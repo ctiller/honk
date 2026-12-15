@@ -201,6 +201,9 @@ RUNNERS = {
     "honkc/tc/testdata/self_array_holders/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/tc/testdata/temporary_shapes/run.py": [
+        ["--honkc", "{honkc}"],
+    ],
     "honkc/tc/testdata/variant_branches/run.py": [
         ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
     ],
