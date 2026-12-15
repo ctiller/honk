@@ -45,8 +45,8 @@ fn eval_arr_lit(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64
             // `[v; 0]`: v evaluated once, then dropped (§4.2).
             let o = eval_arg(g, a, src, st, fill, u.a);
             if o.k != OUT_NORMAL { return o; }
-            if hchk::linear(g, g.nty[fill]) {
-                let d = discharge_top(g, a, src, st, g.nty[fill], a.nodes[fill].pos);
+            if hchk::linear(g, u.a) {
+                let d = discharge_top(g, a, src, st, u.a, a.nodes[fill].pos);
                 if d.k != OUT_NORMAL { return d; }
             } else { drop_n(st, es); }
         }
@@ -64,7 +64,7 @@ fn eval_arr_lit(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64
         if o.k != OUT_NORMAL { return o; }
         if !replicate(g, st, u.a, n - 1) { return stuck(); }
         var i = n - 1;
-        while i >= 0 { store(st, s, i * es, es); i--; }
+        while i >= 0 { store_val(g, st, u.a, s, i * es); i--; }
         push(st, handle(t, st, s, n));
         return normal();
     }
@@ -72,7 +72,7 @@ fn eval_arr_lit(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64
         let x = if fill >= 0 { fill } else { hast::at(a, elems, i) };
         let o = eval_arg(g, a, src, st, x, u.a);   // (a reference element names its place)
         if o.k != OUT_NORMAL { return o; }
-        store(st, s, i * es, es);
+        store_val(g, st, u.a, s, i * es);
     }
     push(st, handle(t, st, s, n));
     return normal();
@@ -189,6 +189,8 @@ fn eval_method(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64,
     let eu = g.types[elem];
     let o = if (eu.k == hchk::TK.Ref || eu.k == hchk::TK.Opt) && eu.c != 0 { eval_arg(g, a, src, st, hast::at(a, args, 1), elem) } else { eval(g, a, src, st, hast::at(a, args, 1)) };
     if o.k != OUT_NORMAL { return o; }
+    widen(g, st, hchk::settle(g, g.nty[hast::at(a, args, 1)]), elem);
+    check_top(g, st, elem, "a resize");
     h = cell(st, p.s, p.o);
     if k > capacity(g, st, t, h) { st.sp = base; return check_with(st, hval::CK_CAPACITY, pos, k, capacity(g, st, t, h), 0); }
     agrow(st, h.s, k * es);
@@ -516,6 +518,7 @@ fn eval_to(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, x: i64, t: 
 fn convert(g: hchk::Prog&, st: St&, from: i64, to: i64) -> bool {
     if from < 0 || to < 0 || from == to { return true; }
     let f = g.types[from];
+    if f.k == hchk::TK.Variant { widen(g, st, from, to); return true; }
     if f.k == hchk::TK.Struct && g.types[to].k == hchk::TK.Struct && f.a != g.types[to].a && (hchk::tuple_adapts(g, f.a, g.types[to].a) || tuple_decays(g, f.a, g.types[to].a)) { return convert_tuple(g, st, f.a, g.types[to].a); }
     if g.types[to].k == hchk::TK.Array && (f.k == hchk::TK.Str || f.k == hchk::TK.Slice) {
         // A string literal of its length fills a fixed array (§3.7).
@@ -536,6 +539,7 @@ fn convert(g: hchk::Prog&, st: St&, from: i64, to: i64) -> bool {
         return true;
     }
     if f.k == hchk::TK.Array && f.a != g.types[to].a { return convert_elems(g, st, from, to); }
+    if f.k == hchk::TK.Slice && is_nest(g, f.a) && f.a != g.types[to].a { return convert_elems(g, st, from, to); }
     let es = hchk::size(g, g.types[to].a);
     if f.k == hchk::TK.Array {
         let n = f.b;
@@ -574,7 +578,7 @@ fn convert_tuple(g: hchk::Prog&, st: St&, x: i64, y: i64) -> bool {
             if u.k == hchk::TK.Ref {
                 if !valid(st, c.s, c.b) { return false; }
                 ft = hchk::settle(g, u.a);
-                if ft == tt { load(st, c.s, c.o, hchk::size(g, tt)); continue; }   // (a copy of what it names)
+                if ft == tt || is_nest(g, tt) { load_val(g, st, tt, c.s, c.o); continue; }   // (a copy of what it names)
                 c = cell(st, c.s, c.o);
             }
             if ft == tt || g.types[tt].k == hchk::TK.Bool { push(st, c); continue; }
@@ -583,7 +587,7 @@ fn convert_tuple(g: hchk::Prog&, st: St&, x: i64, y: i64) -> bool {
             continue;
         }
         load(st, s, fx.offset, hchk::size(g, fx.ty));
-        widen_variant(g, st, fx.ty, tt);
+        widen(g, st, fx.ty, tt);
     }
     return true;
 }
@@ -608,7 +612,7 @@ fn convert_elems(g: hchk::Prog&, st: St&, from: i64, to: i64) -> bool {
     let f = g.types[from];
     let ea = hchk::size(g, f.a);
     let eb = hchk::size(g, g.types[to].a);
-    if f.k == hchk::TK.Arr {
+    if f.k == hchk::TK.Arr || f.k == hchk::TK.Slice {
         let c = pop(st);
         if !valid(st, c.s, c.b) { return false; }
         let n = c.n;
@@ -616,7 +620,7 @@ fn convert_elems(g: hchk::Prog&, st: St&, from: i64, to: i64) -> bool {
         for i in 0..n {
             for j in 0..ea { push(st, cell(st, c.s, c.o + i * ea + j)); }
             if !convert(g, st, f.a, g.types[to].a) { return false; }
-            store(st, s, i * eb, eb);
+            store_val(g, st, g.types[to].a, s, i * eb);
         }
         push(st, handle(to, st, s, n));
         return true;
@@ -627,7 +631,7 @@ fn convert_elems(g: hchk::Prog&, st: St&, from: i64, to: i64) -> bool {
     for i in 0..n {
         for j in 0..ea { push(st, st.vs[base + i * ea + j]); }
         if !convert(g, st, f.a, g.types[to].a) { return false; }
-        store(st, s, i * eb, eb);
+        store_val(g, st, g.types[to].a, s, i * eb);
     }
     st.sp = base;
     push(st, handle(to, st, s, n));

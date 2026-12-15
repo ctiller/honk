@@ -1,99 +1,390 @@
-// Values of a nest enum's variant types (check/nest.honk): a variant's
-// cells are fewer than its ADT's, so a value going from one type to the
-// other gains or loses the cells after its payload. A linear one's resource
-// state (linear.honk) is the last cell of either.
+// Values of an enum whose payload holds its own variant types by value
+// (check/nest.honk). Each of its variant types has fewer cells than the
+// ADT, so a value's cells depend on which of the two it is typed as. The
+// tag cell's own type says which: the variant type's id, its payload
+// alone following (narrow), or the ADT's, cells up to its largest payload
+// following (wide). A linear one's resource state (linear.honk) is the last
+// cell of either. A place has the layout of the type it was declared with; a
+// reference to the ADT may name a narrow one.
+//
+// These are the only functions that move such a value between the two:
+// convert (array.honk) widens one for a destination, load_val reads one as
+// the type asked for whatever its place's layout, store_ref writes one
+// through a reference, narrow_arg gives a dispatched case its own. A value
+// is otherwise copied as it is, between places of one type. Every
+// evaluation (eval.honk) and typed store checks the layout it has against its
+// type's, so a move that missed its conversion ends the run as an error in
+// honki and never as a wrong value.
 namespace hrun;
+import syntax.ast;
 import check.types;
 import .state;
 import .linear;
 import .array;
 
-// The value of static type `from` on top of the value stack, as one of its
-// ADT `to`: zero cells after its payload. Any other pair stays as it is.
-fn widen_variant(g: hchk::Prog&, st: St&, from: i64, to: i64) {
-    if from < 0 || to < 0 || g.types[from].k != hchk::TK.Variant || g.types[to].k != hchk::TK.Enum {
+// Whether a value of type t has cells of a nest enum among its own.
+fn has_nest(g: hchk::Prog&, t: i64, depth: i64) -> bool {
+    if g.nests == 0 || t < 0 || depth > 64 {
+        return false;
+    }
+    let u = g.types[t];
+    match u.k {
+        Struct => {
+            let si = g.structs[u.a];
+            for i in 0..si.n {
+                if has_nest(g, g.flds[si.first + i].ty, depth + 1) {
+                    return true;
+                }
+            }
+        },
+        Array => {
+            return u.b > 0 && has_nest(g, u.a, depth + 1);
+        },
+        Enum => {
+            let en = g.enums[u.a];
+            if en.nest {
+                return true;
+            }
+            for v in 0..en.n {
+                if variant_has_nest(g, g.vars[en.first + v], depth) {
+                    return true;
+                }
+            }
+        },
+        Variant => {
+            let en = g.enums[u.a];
+            return en.nest || variant_has_nest(g, g.vars[en.first + u.b], depth);
+        },
+        _ => {},
+    }
+    return false;
+}
+
+fn variant_has_nest(g: hchk::Prog&, vi: hchk::VInfo, depth: i64) -> bool {
+    for j in 0..vi.fn_ {
+        if has_nest(g, g.flds[vi.ffirst + j].ty, depth + 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether type t is a nest enum or one of its variant types.
+fn is_nest(g: hchk::Prog&, t: i64) -> bool {
+    if g.nests == 0 || t < 0 {
+        return false;
+    }
+    let u = g.types[t];
+    return (u.k == hchk::TK.Enum || u.k == hchk::TK.Variant) && g.enums[u.a].nest;
+}
+
+// Whether tag cell c starts a value laid out as nest type t.
+fn tag_fits(g: hchk::Prog&, c: Cell, t: i64) -> bool {
+    if c.t < 0 {
+        return false;
+    }
+    let u = g.types[t];
+    let v = g.types[c.t];
+    if v.k != u.k || v.a != u.a || c.b >= g.enums[u.a].n as! u64 {
+        return false;
+    }
+    return u.k == hchk::TK.Enum || (v.b == u.b && c.b == u.b as! u64);
+}
+
+// Whether the cells from value-stack position at are a value of type t:
+// each nest enum's in it laid out as its type there is.
+fn fits(g: hchk::Prog&, st: St&, t: i64, at: i64) -> bool {
+    if !has_nest(g, t, 0) {
+        return true;
+    }
+    if at < 0 || at + hchk::size(g, t) > st.sp {
+        return false;
+    }
+    let u = g.types[t];
+    match u.k {
+        Struct => {
+            let si = g.structs[u.a];
+            for i in 0..si.n {
+                let f = g.flds[si.first + i];
+                if !fits(g, st, f.ty, at + f.offset) {
+                    return false;
+                }
+            }
+        },
+        Array => {
+            let es = hchk::size(g, u.a);
+            for i in 0..u.b {
+                if !fits(g, st, u.a, at + i * es) {
+                    return false;
+                }
+            }
+        },
+        _ => {
+            let c = st.vs[at];
+            if is_nest(g, t) && !tag_fits(g, c, t) {
+                return false;
+            }
+            if c.t < 0 || c.b >= g.enums[u.a].n as! u64 {
+                return false;
+            }
+            let vi = g.vars[g.enums[u.a].first + (c.b as! i64)];
+            for j in 0..vi.fn_ {
+                let f = g.flds[vi.ffirst + j];
+                if !fits(g, st, f.ty, at + 1 + f.offset) {
+                    return false;
+                }
+            }
+        },
+    }
+    return true;
+}
+
+// Ends the run where a value's cells are not its type's: an error in honki.
+fn layout_error(what: const u8[:]) {
+    abort(f"honki internal error: {what}: a variant's value laid out as another type (run/nest.honk)");
+}
+
+// The value on top of the value stack is laid out as type t.
+fn check_top(g: hchk::Prog&, st: St&, t: i64, what: const u8[:]) {
+    if g.nests > 0 && t >= 0 && !fits(g, st, t, st.sp - hchk::size(g, t)) {
+        layout_error(what);
+    }
+}
+
+// Node e's outcome o (eval.honk): its value, if it left one, laid out as e's
+// type, or as the ADT the checker recorded that it converts to.
+fn checked_value(g: hchk::Prog&, a: hast::Ast&, st: St&, e: i64, o: Out) -> Out {
+    if g.nests == 0 || o.k != OUT_NORMAL || e < 0 || g.nty[e] < 0 || gives_ref(g, a, e, 0) {
+        return o;
+    }
+    match a.nodes[e].e {
+        VarDecl _ => {
+            return o;
+        },
+        _ => {},
+    }
+    let t = value_layout(g, a, e);
+    if !fits(g, st, t, st.sp - hchk::size(g, t)) {
+        layout_error("an evaluation");
+    }
+    return o;
+}
+
+// The type node e's value is laid out as once evaluated: the ADT it
+// converts to where the checker recorded one (check/floats.honk conv), else
+// its own. A block's is its tail's.
+fn value_layout(g: hchk::Prog&, a: hast::Ast&, e: i64) -> i64 {
+    var x = e;
+    while g.nests > 0 {
+        if x < g.nconv.len && is_nest(g, g.nconv[x]) {
+            return g.nconv[x];
+        }
+        let was = x;
+        match a.nodes[x].e {
+            Block b => {
+                if !b.keyword && b.tail >= 0 && g.nty[b.tail] >= 0 && is_nest(g, g.nty[b.tail]) {
+                    x = b.tail;
+                }
+            },
+            _ => {},
+        }
+        if x == was {
+            break;
+        }
+    }
+    return hchk::settle(g, g.nty[x]);
+}
+
+// The type of the value block e's tail has left, before any conversion of
+// the block's own.
+fn tail_layout(g: hchk::Prog&, a: hast::Ast&, e: i64) -> i64 {
+    if is_nest(g, g.nty[e]) {
+        match a.nodes[e].e {
+            Block b => {
+                return value_layout(g, a, if b.tail >= 0 {
+                    b.tail
+                } else {
+                    e
+                });
+            },
+            _ => {},
+        }
+    }
+    return g.nty[e];
+}
+
+// Whether node e leaves a reference on the value stack, not a value of its
+// type: a reference result (Prog.nwant, eval.honk eval_node), or a
+// block or conditional giving one.
+fn gives_ref(g: hchk::Prog&, a: hast::Ast&, e: i64, depth: i64) -> bool {
+    if e < 0 || depth > 64 {
+        return false;
+    }
+    if g.nwant[e] {
+        return true;
+    }
+    match a.nodes[e].e {
+        Block b => {
+            return gives_ref(g, a, b.tail, depth + 1);
+        },
+        If x => {
+            return gives_ref(g, a, x.then_b, depth + 1) || gives_ref(g, a, x.else_b, depth + 1);
+        },
+        Match m => {
+            for i in 0..m.arms.n {
+                if gives_ref(g, a, a.arms[hast::at(a, m.arms, i)].body, depth + 1) {
+                    return true;
+                }
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// The value on top of the value stack, of variant type `from`, as one of
+// its ADT `to`: cells up to its largest payload added. One that a node's
+// own conversion widened already stays as it is.
+fn widen(g: hchk::Prog&, st: St&, from: i64, to: i64) {
+    if !is_nest(g, from) || !is_nest(g, to) || g.types[from].k != hchk::TK.Variant || g.types[to].k != hchk::TK.Enum {
         return;
     }
-    let n = hchk::size(g, to) - hchk::size(g, from);
-    if n <= 0 {
+    let n = hchk::size(g, from);
+    let w = hchk::size(g, to);
+    let at = st.sp - n;
+    if at < 0 || !tag_fits(g, st.vs[at], from) {
+        if st.sp < w || !tag_fits(g, st.vs[st.sp - w], to) || st.vs[st.sp - w].b != g.types[from].b as! u64 {
+            layout_error("a conversion");
+        }
         return;
     }
     let lin = g.enums[g.types[to].a].lin;
     let state = if lin {
         pop(st)
     } else {
-        scalar(to, 0)
+        unit_cell()
     };
-    for i in 0..n {
-        push(st, scalar(to, 0));
+    for i in n..w {
+        push(st, scalar(g.t_i64, 0));
     }
     if lin {
         push(st, state);
     }
+    st.vs[at].t = to as i32;
 }
 
-// convert for a node's recorded conversion (eval.honk): also a variant
-// value's to its ADT.
-fn convert_node(g: hchk::Prog&, st: St&, from: i64, to: i64) -> bool {
-    if g.types[to].k != hchk::TK.Enum {
-        return convert(g, st, from, to);
+// The value from position at, laid out as its ADT, as variant type `to`,
+// which it holds: the cells its payload does not take removed, whatever is
+// above them moved down.
+fn narrow_at(g: hchk::Prog&, st: St&, to: i64, at: i64) {
+    let en = g.enums[g.types[to].a];
+    let n = hchk::size(g, to);
+    if at < 0 || at + en.size > st.sp || g.types[st.vs[at].t].k != hchk::TK.Enum || st.vs[at].b != g.types[to].b as! u64 {
+        layout_error("a narrowing");
     }
-    widen_variant(g, st, from, to);
-    return true;
-}
-
-// Pushes the value of type t at (s, o). A reference to a nest enum may name
-// storage made for one of its variant types (a local of type L.B lent as an
-// `L&`), so only the cells its tag's variant has are read, then widened.
-fn load_value(g: hchk::Prog&, st: St&, t: i64, s: i64, o: i64) {
-    let tt = hchk::settle(g, t);
-    if g.types[tt].k == hchk::TK.Enum && g.enums[g.types[tt].a].nest {
-        let en = g.enums[g.types[tt].a];
-        let tag = cell(st, s, o);
-        if tag.t >= 0 && tag.b < en.n as! u64 {
-            let n = 1 + g.vars[en.first + (tag.b as! i64)].size;
-            load(st, s, o, n);
-            for i in n..en.size {
-                push(st, scalar(tt, 0));
-            }
-            // (a linear one read holds its resource: one moved from is an
-            // error where it is read, check/moves.honk)
-            if en.lin {
-                st.vs[st.sp - 1] = state_cell(g, true);
-            }
-            return;
-        }
+    if en.lin {
+        st.vs[at + n - 1] = st.vs[at + en.size - 1];
     }
-    load(st, s, o, hchk::size(g, t));
-}
-
-// Pushes the value at (s, o), of type `from` (an ADT, or the variant type
-// `to` itself), as one of variant type `to`, which it holds.
-fn load_variant(g: hchk::Prog&, st: St&, from: i64, to: i64, s: i64, o: i64) {
-    load(st, s, o, hchk::size(g, to));
-    if g.enums[g.types[to].a].lin {
-        st.vs[st.sp - 1] = cell(st, s, o + hchk::size(g, from) - 1);
+    for i in at + en.size..st.sp {
+        st.vs[i - en.size + n] = st.vs[i];
     }
+    st.sp -= en.size - n;
+    st.vs[at].t = to as i32;
 }
 
 // A dispatching call's argument p, pushed from value-stack position base as
 // its ADT's value, as the variant type t the case takes by value (§8.2);
 // f0 gives the types of the parameters before it.
 fn narrow_arg(g: hchk::Prog&, st: St&, base: i64, f0: i64, p: i64, t: i64) {
-    let n = hchk::size(g, t);
-    let w = g.enums[g.types[t].a].size;
-    if n >= w {
+    if !is_nest(g, t) {
         return;
     }
     var at = base;
     for i in 0..p {
         at += hchk::size(g, g.pinfo[g.fns[f0].first + i].ty);
     }
-    if g.enums[g.types[t].a].lin {
-        st.vs[at + n - 1] = st.vs[at + w - 1];
+    narrow_at(g, st, t, at);
+}
+
+// The cells the value of nest type t at (s, o) has there: its place's
+// layout, which a reference to the ADT does not tell.
+fn place_size(g: hchk::Prog&, st: St&, t: i64, s: i64, o: i64) -> i64 {
+    if is_nest(g, t) {
+        let c = cell(st, s, o);
+        if c.t >= 0 && is_nest(g, c.t) && g.types[c.t].a == g.types[t].a {
+            return hchk::size(g, c.t);
+        }
     }
-    for i in at + w..st.sp {
-        st.vs[i - w + n] = st.vs[i];
+    return hchk::size(g, t);
+}
+
+// Pushes the value of type t at (s, o), laid out as t whatever its place's
+// layout: only the cells its variant has are read.
+fn load_val(g: hchk::Prog&, st: St&, t0: i64, s: i64, o: i64) {
+    let t = hchk::settle(g, t0);
+    let c = if is_nest(g, t) {
+        cell(st, s, o)
+    } else {
+        unit_cell()
+    };
+    if !is_nest(g, t) || c.t < 0 {
+        load(st, s, o, hchk::size(g, t));
+        return;
     }
-    st.sp -= w - n;
+    let u = g.types[t];
+    let en = g.enums[u.a];
+    if !is_nest(g, c.t) || g.types[c.t].a != u.a || c.b >= en.n as! u64 || (u.k == hchk::TK.Variant && c.b != u.b as! u64) {
+        layout_error("a load");
+    }
+    let at = st.sp;
+    load(st, s, o, 1 + g.vars[en.first + (c.b as! i64)].size);
+    let end = at + hchk::size(g, t);
+    let state = if en.lin {
+        cell(st, s, o + hchk::size(g, c.t) - 1)
+    } else {
+        unit_cell()
+    };
+    while st.sp < end {
+        push(st, scalar(g.t_i64, 0));
+    }
+    if en.lin {
+        st.vs[end - 1] = state;
+    }
+    st.vs[at].t = t as i32;
+}
+
+// Pops the value of type t into its place (s, o), one declared with type t.
+fn store_val(g: hchk::Prog&, st: St&, t: i64, s: i64, o: i64) {
+    check_top(g, st, t, "a store");
+    store(st, s, o, hchk::size(g, t));
+}
+
+// Stores the value of x, of type t, on top of the value stack to the place
+// (s, o) a reference names, laid out as that place is. Not defined where the
+// place is of one variant type and the value another's
+// (docs/findings/honki-variant-lent-as-enum.md).
+fn store_ref(g: hchk::Prog&, st: St&, x: i64, t: i64, s: i64, o: i64, pos: i64) -> Out {
+    if !is_nest(g, t) {
+        store_moved(g, st, x, t, s, o);
+        return normal();
+    }
+    check_top(g, st, t, "an assignment");
+    let c = cell(st, s, o);
+    if c.t < 0 || !is_nest(g, c.t) || g.types[c.t].a != g.types[t].a {
+        layout_error("an assignment's place");
+    }
+    if c.t == t as i32 {
+        store_moved(g, st, x, t, s, o);
+        return normal();
+    }
+    let at = st.sp - hchk::size(g, t);
+    if g.types[c.t].k == hchk::TK.Enum {
+        widen(g, st, t, c.t);
+    } else if st.vs[at].b != g.types[c.t].b as! u64 {
+        return Out { k: OUT_UNDEFINED, code: 0, s: -1, o: 0, pos: pos };
+    } else {
+        narrow_at(g, st, c.t, at);
+    }
+    store(st, s, o, hchk::size(g, c.t));
+    return normal();
 }
