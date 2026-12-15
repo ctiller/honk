@@ -1,0 +1,166 @@
+// Editable strokes own their points. Gradient and width resources are
+// shared by scene-local ID. A missing resource is -1.
+namespace canvas;
+import .scene;
+import .line;
+import .mesh_pool;
+import .curve_edit;
+import math;
+
+struct LineGradient { first: i64, end: i64, mode: GradientMode, space: GradientSpace, empty: bool = false }
+struct LineCurve {
+    first: i64, end: i64, domain: f32[2],
+    range: f32[2] = [0.0, 1.0], start: i64 = 0, stop: i64 = 0, editable: bool = false,
+}
+struct LineOffsets { point: i64, vertex: i64, index: i64 }
+struct LineSlot {
+    node: i64, start: LineOffsets, edited: bool = false,
+    rebaked: bool = false, redraw: bool = false,
+    style: LineStyle, gradient: i64, width_curve: i64,
+}
+root struct LineEdit {
+    style: LineStyle = LineStyle {}, texture: i64 = -1, gradient: i64 = -1, width_curve: i64 = -1,
+    points: f32[2][>..] = [],
+}
+
+// Gradient stops must already be in sampling order, including any ties.
+fn create_line_gradient(scene: SceneTree&, g: Gradient) -> i64 / {} {
+    for i in 1..g.stops.len {
+        if g.stops[i].offset < g.stops[i - 1].offset {
+            return -1;
+        }
+    }
+    let first = scene.stops.len;
+    if g.stops.len == 0 {
+        scene.stops.push(GradientStop {});
+    } else {
+        scene.stops.append(g.stops);
+    }
+    let id = scene.gradients.len;
+    scene.gradients.push(LineGradient { first: first, end: scene.stops.len, mode: g.mode, space: g.space, empty: g.stops.len == 0 });
+    return id;
+}
+fn create_line_curve(scene: SceneTree&, c: BakedCurve) -> i64 / {} {
+    if c.values.len < 1 || c.values.len > 1000 || c.domain[0] >= c.domain[1] {
+        return -1;
+    }
+    let first = scene.samples.len;
+    scene.samples.append(c.values);
+    let id = scene.curves.len;
+    scene.curves.push(LineCurve { first: first, end: scene.samples.len, domain: c.domain,
+        start: scene.knots.len, stop: scene.knots.len });
+    return id;
+}
+
+fn line_tail(scene: const SceneTree&) -> LineOffsets / {} {
+    LineOffsets { point: scene.line_points.len, vertex: scene.line_vertices.len, index: scene.line_indices.len }
+}
+fn line_end_offsets(scene: const SceneTree&, slot: i64) -> LineOffsets / {} {
+    if (slot + 1 by runtime_check()) < scene.lines.len {
+        return (scene.lines[slot + 1] by runtime_check()).start;
+    }
+    line_tail(scene)
+}
+fn retain_line(scene: SceneTree&, points: const f32[2][:], style: LineStyle, gradient: i64, curve: i64) -> CanvasEffect / {} {
+    let slot = scene.lines.len;
+    let start = line_tail(scene);
+    scene.lines.push(LineSlot { node: scene.branches.len, start: start, style: style, gradient: gradient, width_curve: curve });
+    scene.line_points.append(points);
+    CanvasEffect.Line { slot: slot }
+}
+fn line_slot(scene: const SceneTree&, id: i64) -> i64 / {} {
+    if !valid_node(scene, id) {
+        return -1;
+    }
+    match (scene.branches[id] by runtime_check()).node.effect {
+        Line l => l.slot,
+        _ => -1,
+    }
+}
+
+fn read_line(scene: const SceneTree&, id: i64, edit: excl LineEdit&) -> bool / {} {
+    let slot = line_slot(scene, id);
+    if slot < 0 {
+        return false;
+    }
+    let line = scene.lines[slot] by runtime_check();
+    let end = line_end_offsets(scene, slot);
+    edit.style = line.style;
+    edit.texture = (scene.branches[id] by runtime_check()).node.texture_id;
+    edit.gradient = line.gradient;
+    edit.width_curve = line.width_curve;
+    edit.points.clear();
+    edit.points.append(scene.line_points[line.start.point..end.point] by runtime_check());
+    return true;
+}
+fn add_point(edit: LineEdit&, point: f32[2], at: i64 = -1) / {} {
+    var i = edit.points.len;
+    edit.points.push(point);
+    if at >= 0 && at < i {
+        while i > at {
+            edit.points[i]⚠️ = edit.points[i - 1] by runtime_check();
+            i -= 1; by runtime_check()
+        }
+        edit.points[at]⚠️ = point;
+    }
+}
+fn remove_point(edit: excl LineEdit&, at: i64) -> bool / {} {
+    if at < 0 || at >= edit.points.len {
+        return false;
+    }
+    for i in at + 1..edit.points.len {
+        edit.points[i - 1]⚠️ = edit.points[i];
+    }
+    edit.points.pop();
+    return true;
+}
+
+// Build before changing any ranges. Unmodified scenes continue using
+// recorded drawings. Subsequent frames reuse the last successful edit
+// without invoking math handlers or allocating a new drawing per frame.
+fn apply_line(scene: excl SceneTree&, id: i64, edit: const LineEdit&) -> bool / { TransformMath, ColorMath } {
+    let slot = line_slot(scene, id);
+    if slot < 0 || edit.texture < -1 || edit.texture >= scene.textures.len
+        || edit.gradient < -1 || edit.gradient >= scene.gradients.len
+        || edit.width_curve < -1 || edit.width_curve >= scene.curves.len
+        || edit.points.len > 1048576 || edit.style.round_precision > 0x7fffffff {
+        return false;
+    }
+    var style = edit.style;
+    style.width = max(0.0f32, style.width);
+    style.sharp_limit = max(0.0f32, style.sharp_limit);
+    style.round_precision = max(1, style.round_precision);
+    let texture = if edit.texture < 0 {
+        TextureResource {}
+    } else {
+        scene.textures[edit.texture] by runtime_check()
+    };
+    var list = Commands {};
+    let stroke = Line2D { points: edit.points, style: style, gradient: scene_gradient(scene, edit.gradient),
+        width_curve: scene_curve(scene, edit.width_curve) };
+    if !line_mesh(list, stroke, texture.image, texture.size) {
+        return false;
+    }
+    texture_flags(list, texture.hdr);
+    let a = (scene.lines[slot] by runtime_check()).start;
+    let b = line_end_offsets(scene, slot);
+    let points = replace_range(excl scene.line_points, a.point, b.point, edit.points);
+    let vertices = replace_range(excl scene.line_vertices, a.vertex, b.vertex, list.vertices);
+    let indices = replace_range(excl scene.line_indices, a.index, b.index, list.indices);
+    if points != 0 || vertices != 0 || indices != 0 {
+        for i in slot + 1..scene.lines.len {
+            var start = scene.lines[i].start;
+            start.point += points; by runtime_check()
+            start.vertex += vertices; by runtime_check()
+            start.index += indices; by runtime_check()
+            scene.lines[i].start = start;
+        }
+    }
+    scene.lines[slot]⚠️ = LineSlot { node: id, start: a, edited: true, style: style,
+        gradient: edit.gradient, width_curve: edit.width_curve };
+    // The texture owner can itself be an unrelated node's drawing.
+    // Only its texel span is used when snapshotting the edited line.
+    scene.branches[id]⚠️.node.drawing = texture.drawing;
+    scene.branches[id]⚠️.node.texture_id = edit.texture;
+    return true;
+}

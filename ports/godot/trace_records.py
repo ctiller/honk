@@ -18,7 +18,18 @@ operations = ("position", "move", "reparent", "visible", "z", "y-sort", "remove"
               "stretch", "expand", "flip", "expand-size", "texture", "hframes", "vframes", "sprite-frame",
               "coords", "centered", "sprite-offset", "mirror", "region", "region-origin", "region-size", "filter-clip",
               "filter", "repeat", "canvas-filter", "canvas-repeat", "viewport-filter", "viewport-repeat",
-              "light-enabled", "energy", "light-blend", "light-layers", "light-color")
+              "light-enabled", "energy", "light-blend", "light-layers", "light-color",
+              "light-scale", "light-offset", "light-z", "light-cull", "light-mask", "light-height", "normal-map",
+              "specular-map", "specular-color", "shininess", "position-half",
+              "patch-margin", "patch-axes", "patch-center", "patch-origin", "patch-size",
+              "polygon", "uv", "colors", "faces", "vertex", "uv-point", "polygon-color",
+              "polygon-offset", "uv-offset", "uv-scale", "uv-rotation", "invert", "border", "antialiased",
+              "line-points", "line-add", "line-remove", "line-point", "line-closed", "line-width",
+              "line-color", "line-joint", "line-caps", "line-precision", "line-limit", "line-mode",
+              "line-aa", "line-gradient", "line-curve",
+              "stop-color", "stop-offset", "stop-add", "stop-remove", "reverse", "interpolation",
+              "knot-value", "knot-offset", "knot-add", "knot-remove", "left-tangent", "right-tangent",
+              "left-mode", "right-mode", "resolution", "clear-knots", "knot-count")
 
 
 def playback_records(corpus, data):
@@ -50,8 +61,16 @@ def camera_records(frames, data, commands):
             raise AssertionError(f"missing motion flag: {frame}")
         if frame.startswith("camera picking ") and not options & 512:
             raise AssertionError(f"missing sprite flag: {frame}")
-        if frame.startswith("camera sampling ") and not options & 1024:
+        if frame.startswith(("camera sampling ", "camera normal ", "camera specular ")) and not options & 1024:
             raise AssertionError(f"missing sampling flag: {frame}")
+        if frame.startswith("camera specular ") and not options & 2048:
+            raise AssertionError(f"missing channel flag: {frame}")
+        if frame.startswith("camera reshape ") and not options & 4096:
+            raise AssertionError(f"missing polygon flag: {frame}")
+        if frame.startswith("camera stroke ") and not options & 8192:
+            raise AssertionError(f"missing line flag: {frame}")
+        if frame.startswith("camera resource-edit ") and not options & 16384:
+            raise AssertionError(f"missing resource flag: {frame}")
         if frame.startswith(("camera parallax ", "camera motion parallax ")) and not options & 32:
             raise AssertionError(f"missing parallax flag: {frame}")
         if not options & 8:
@@ -75,6 +94,44 @@ def camera_records(frames, data, commands):
             if not count:
                 raise AssertionError(f"empty sampler trace: {frame}")
             offset += 12 + count * struct.calcsize("<5I")
+            if options & 2048:
+                count, = struct.unpack_from("<I", data, offset)
+                if not count:
+                    raise AssertionError(f"empty texture channel trace: {frame}")
+                offset += 4 + count * struct.calcsize("<Iii5f")
+        if options & 4096:
+            count, = struct.unpack_from("<I", data, offset)
+            if not count:
+                raise AssertionError(f"empty polygon trace: {frame}")
+            offset += 4
+            for _ in range(count):
+                offset += struct.calcsize("<5I11f")
+                points, uv, colors, faces = struct.unpack_from("<4I", data, offset)
+                offset += 16 + 8 * (points + uv) + 16 * colors
+                for _ in range(faces):
+                    indices, = struct.unpack_from("<I", data, offset)
+                    offset += 4 + 4 * indices
+        if options & 8192:
+            count, = struct.unpack_from("<I", data, offset)
+            if not count:
+                raise AssertionError(f"empty line trace: {frame}")
+            offset += 4
+            for _ in range(count):
+                offset += struct.calcsize("<11I6f")
+                points, = struct.unpack_from("<I", data, offset)
+                offset += 4 + points * 8
+        if options & 16384:
+            count, = struct.unpack_from("<I", data, offset)
+            if not count:
+                raise AssertionError(f"empty resource trace: {frame}")
+            offset += 4
+            for _ in range(count):
+                node, mode, space, stops, resolution, knots = struct.unpack_from("<6I", data, offset)
+                if mode > 3 or space > 2 or resolution > 1000 or (not resolution and knots):
+                    raise AssertionError(f"invalid resource trace: {frame} node {node}")
+                offset += 24 + 20 * stops
+                if resolution:
+                    offset += 36 + 24 * knots
         if offset > len(data) or frame in records:
             raise AssertionError(f"truncated or duplicate camera record: {frame}")
         records[frame] = data[start:offset]

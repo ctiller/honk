@@ -1,0 +1,697 @@
+// Submit opaque triangle surfaces in one pass with a shared depth buffer.
+namespace spatial;
+import .mesh_light_bounds;
+import .gradient;
+import std.graphics;
+import math;
+
+fn add_mesh(scene: canvas::SceneTree&, points: const f32[3][:], indices: const u32[:]) -> i64 / {} {
+    if indices.len == 0 {
+        return -1;
+    }
+    record_triangles(scene, points, indices)
+}
+
+let MAX_MESH_SURFACES: i64 = 256;
+
+fn surface_count(scene: const canvas::SceneTree&, mesh: i64) -> i64 / {} {
+    if mesh < 0 || mesh >= scene.meshes.len {
+        return 0;
+    }
+    scene.meshes[mesh].count
+}
+
+fn surface_index(scene: const canvas::SceneTree&, mesh: i64, surface: i64) -> i64 / {} {
+    if surface < 0 || surface >= surface_count(scene, mesh) {
+        return -1;
+    }
+    var index = (scene.meshes[mesh] by runtime_check()).first;
+    for i in 0..surface {
+        index = (scene.mesh_surfaces[index] by runtime_check()).next;
+    }
+    index
+}
+
+fn record_surface(scene: canvas::SceneTree&, mesh: i64, surface: MeshSurface) -> i64 / {} {
+    let index = scene.mesh_surfaces.len;
+    if mesh == -1 {
+        let id = scene.meshes.len;
+        scene.meshes.push(ArrayMesh { first: index, last: index, count: 1 });
+        scene.mesh_surfaces.push(surface);
+        return id;
+    }
+    if mesh < 0 || mesh >= scene.meshes.len || scene.meshes[mesh].count >= MAX_MESH_SURFACES {
+        return -1;
+    }
+    let last = scene.meshes[mesh].last;
+    (scene.mesh_surfaces[last] by runtime_check()).next = index;
+    scene.mesh_surfaces.push(surface);
+    scene.meshes[mesh].last = index;
+    scene.meshes[mesh].count += 1; by runtime_check()
+    mesh
+}
+
+fn valid_triangles(points: const f32[3][:], indices: const u32[:]) -> bool / {} {
+    if points.len == 0 || points.len > 0xffffffff || indices.len > 0xffffffff || indices.len % 3 != 0
+        || (indices.len == 0 && points.len % 3 != 0) {
+        return false;
+    }
+    for p in points {
+        for value in p {
+            if !is_finite(value) {
+                return false;
+            }
+        }
+    }
+    for i in indices {
+        if i >= points.len {
+            return false;
+        }
+    }
+    true
+}
+
+fn record_triangles(scene: canvas::SceneTree&, points: const f32[3][:], indices: const u32[:], mesh: i64 = -1) -> i64 / {} {
+    if !valid_triangles(points, indices) {
+        return -1;
+    }
+    let id = record_surface(scene, mesh, MeshSurface { first_vertex: scene.mesh_points.len, vertices: points.len,
+        first_index: scene.mesh_indices.len, indices: indices.len });
+    if id < 0 {
+        return -1;
+    }
+    scene.mesh_points.append(points);
+    scene.mesh_indices.append(indices);
+    id
+}
+
+fn set_instance(scene: canvas::SceneTree&, id: i64, instance: MeshInstance3D) -> bool / {} {
+    var n = node(scene, id);
+    let kind = SpatialKind.Mesh { settings: instance };
+    if !is_mesh(n) || !canvas::valid_spatial(scene, kind) {
+        return false;
+    }
+    n.kind = kind;
+    store(scene, id, n);
+    let b = scene.branches[id] by runtime_check();
+    for i in 0..b.material_count {
+        (scene.mesh_materials[b.first_material + i] by runtime_check()) = instance;
+    }
+    true
+}
+
+fn surface_instance(scene: const canvas::SceneTree&, id: i64, surface: i64) -> MeshInstance3D, bool / {} {
+    match node(scene, id).kind {
+        Mesh m => {
+            if surface < 0 || surface >= surface_count(scene, m.settings.mesh) {
+                return MeshInstance3D {}, false;
+            }
+            let b = scene.branches[id] by runtime_check();
+            if surface > 0 && surface <= b.material_count {
+                return scene.mesh_materials[b.first_material + surface - 1] by runtime_check(), true;
+            }
+            return m.settings, true;
+        },
+        _ => {
+            return MeshInstance3D {}, false;
+        },
+    }
+}
+
+// Surface zero lives on the node. Preserve the other bindings before
+// changing it, including any surfaces added since the last edit.
+fn set_surface_instance(scene: canvas::SceneTree&, id: i64, surface: i64, instance: MeshInstance3D) -> bool / {} {
+    let first, ok = surface_instance(scene, id, 0);
+    let count = surface_count(scene, instance.mesh);
+    let kind = SpatialKind.Mesh { settings: instance };
+    if !ok || first.mesh != instance.mesh || surface < 0 || surface >= count || !canvas::valid_spatial(scene, kind) {
+        return false;
+    }
+    let b = scene.branches[id] by runtime_check();
+    var start = b.first_material;
+    if b.material_count < count - 1 {
+        start = scene.mesh_materials.len;
+        for i in 1..count {
+            let current, valid = surface_instance(scene, id, i);
+            scene.mesh_materials.push(current);
+        }
+        (scene.branches[id] by runtime_check()).first_material = start;
+        (scene.branches[id] by runtime_check()).material_count = count - 1 by runtime_check();
+    }
+    if surface == 0 {
+        var n = node(scene, id);
+        n.kind = kind;
+        store(scene, id, n);
+    } else {
+        (scene.mesh_materials[start + surface - 1] by runtime_check()) = instance;
+    }
+    true
+}
+
+struct MeshVertex { point: f32[3], slot: u32, uv: f32[2], color: u8[4], normal: f32[3] }
+root struct SurfaceBatch {
+    data: f32[4][>..] = [],
+    light_count: i64 = 0,
+    local_bounds: LightBounds[>..] = [],
+    textures: i64[>..] = [],
+    table: i64 = -1,
+    vertices: MeshVertex[>..] = [],
+    indices: u32[>..] = [],
+}
+
+enum ColorPrecision { Fraction8, Fraction4 }
+fn color_precision(vendor_id: u32) -> ColorPrecision / {} {
+    if vendor_id == 0x10deu32 {
+        ColorPrecision.Fraction4
+    } else {
+        ColorPrecision.Fraction8
+    }
+}
+
+// Resolve mobile RGB10 once per solid instance or per textured
+// fragment. The two observed conversion profiles
+// keep four or eight fractional bits after scaling by 1024. Mobile stores
+// half the luminance. Approximate 1023/1024 by subtracting the coarse
+// high bits, then round to the nearest code, breaking ties downward.
+verified(abortfree) fn mobile_code(linear: f32, coarse: bool) -> u32 / {} {
+    var units = (linear * 131072.0f32) as! u32;
+    if coarse {
+        units = units & 0xfffffff0u32;
+    }
+    // Each integer here fits in binary32. Scaling by powers of two
+    // is exact and available on both the host and shader targets.
+    let scaled: f32 = units;
+    let high = (scaled * 0.00048828125f32) as! u32;
+    let rounded: f32 = units - high * 2u32 + 127u32;
+    (rounded * 0.00390625f32) as! u32
+}
+
+fn mobile_channel(value: f32, precision: ColorPrecision) -> f32 / { canvas::ColorMath } {
+    let linear = canvas::half_coord(canvas::gradient_linear(value));
+    let packed = mobile_code(linear, precision == ColorPrecision.Fraction4);
+    return canvas::gradient_srgb(packed / 511.5f32);
+}
+
+// The Iris Xe sampler expands sRGB8 to ten bits. Its linear values
+// match a 14-bit table expanded to UNORM16, with one measured
+// exception at the last code in the linear segment.
+fn sampler_linear(code: u32) -> f32 / { canvas::ColorMath } {
+    let expanded = (code << 2u32) | (code >> 6u32);
+    let linear = canvas::gradient_linear(expanded / 1023.0f32);
+    let entry = if code == 10u32 {
+        49u32
+    } else {
+        (linear * 16383.0f32 + 0.5f32) as! u32
+    };
+    ((entry << 2u32) | (entry >> 12u32)) / 65535.0f32
+}
+
+// Encode mobile RGB10 and decode vertex and sampler sRGB8.
+// The table is shared across the entire draw.
+fn color_table(batch: SurfaceBatch&) -> bool / { canvas::ColorMath } {
+    if batch.table < 0 {
+        if batch.data.len > 8388608 - 513 {
+            return false;
+        }
+        batch.table = batch.data.len;
+        for code in 0..513 {
+            let value = canvas::gradient_srgb(code / 511.5f32);
+            let linear = canvas::gradient_linear(min(code, 255) / 255.0f32);
+            let sampled = if code < 256 {
+                sampler_linear(code as! u32)
+            } else {
+                0.0f32
+            };
+            batch.data.push([value, linear, sampled, 0]);
+        }
+    }
+    true
+}
+
+fn albedo_channel(batch: const SurfaceBatch&, value: f32, precision: ColorPrecision) -> f32 / { canvas::ColorMath } {
+    let code = (value * 255.0f32 + 0.5f32) as! u32;
+    if batch.table < 0 || value != code / 255.0f32 {
+        return canvas::gradient_linear(value);
+    }
+    let row = batch.data[batch.table + code] by runtime_check();
+    if precision == ColorPrecision.Fraction8 {
+        row[2]
+    } else {
+        row[1]
+    }
+}
+
+fn albedo_offset(scene: const canvas::SceneTree&, batch: SurfaceBatch&, id: i64, precision: ColorPrecision) -> i64 / { canvas::ColorMath } {
+    batch.textures.resize(scene.textures.len, -1) by runtime_check();
+    let previous = batch.textures[id] by runtime_check();
+    if previous >= 0 {
+        return previous;
+    }
+    let texture = scene.textures[id] by runtime_check();
+    let d = scene.drawings[texture.drawing] by runtime_check();
+    let pixels = scene.texels[d.texel..d.texel_end] by runtime_check();
+    let start = batch.data.len;
+    if pixels.len > 8388608 - start || texture.image[1] as u64 * texture.image[2] != pixels.len as! u64 {
+        return -1;
+    }
+    for c in pixels {
+        for v in c {
+            if !(v >= 0 && v <= 1) {
+                return -1;
+            }
+        }
+        let r = albedo_channel(batch, c[0], precision);
+        let g = albedo_channel(batch, c[1], precision);
+        let b = albedo_channel(batch, c[2], precision);
+        batch.data.push([r, g, b, 1]);
+    }
+    (batch.textures[id] by runtime_check()) = start;
+    start
+}
+
+fn set_directional(scene: canvas::SceneTree&, id: i64, light: DirectionalLight3D) -> bool / {} {
+    var n = node(scene, id);
+    let kind = SpatialKind.Directional { settings: light };
+    if !is_directional(n) || !valid_kind(kind) {
+        return false;
+    }
+    n.kind = kind;
+    store(scene, id, n);
+    true
+}
+
+fn linear_rgb(color: f32[3], energy: f32) -> f32[3] / { canvas::ColorMath } {
+    mul([canvas::gradient_linear(color[0]), canvas::gradient_linear(color[1]), canvas::gradient_linear(color[2])], energy)
+}
+
+fn set_local_light(scene: canvas::SceneTree&, id: i64, light: LocalLight3D) -> bool / {} {
+    var n = node(scene, id);
+    let replacement = local_light_node(light);
+    if !is_local_light(n) || is_spot(n) != is_spot(replacement) || !valid_kind(replacement.kind) {
+        return false;
+    }
+    n.kind = replacement.kind;
+    store(scene, id, n);
+    true
+}
+
+// Keep LightStorage's pi factor separate from the shader's half-precision reciprocal.
+fn light_rgb(color: f32[3], energy: f32, negative: bool, precision: ColorPrecision) -> f32[4] / { canvas::ColorMath } {
+    let power = energy * 3.141592653589793f32;
+    let rgb = linear_rgb(color, if negative {
+        -power
+    } else {
+        power
+    });
+    if precision == ColorPrecision.Fraction4 {
+        return [canvas::half_coord(rgb[0]), canvas::half_coord(rgb[1]), canvas::half_coord(rgb[2]), 0];
+    }
+    [rgb[0], rgb[1], rgb[2], 0]
+}
+
+// Each light occupies four rows: direction or position with kind,
+// intensity, radial falloff and cone axis. The shader accumulates
+// directional lights first, then omni lights, then spots.
+fn collect_lights(scene: canvas::SceneTree&, batch: SurfaceBatch&, view: Transform3D, precision: ColorPrecision)
+    -> bool / { canvas::TransformMath, canvas::ColorMath } {
+    if batch.data.len != 0 {
+        return false;
+    }
+    var omni: f32[4][>..] = [];
+    var spots: f32[4][>..] = [];
+    var cones: LightBounds[>..] = [];
+    var id = 0;
+    while id >= 0 {
+        match node(scene, id).kind {
+            Directional sun => {
+                if is_visible_in_tree(scene, id) {
+                    if batch.data.len == 32 {
+                        return false;
+                    }
+                    let light = sun.settings;
+                    let world = global_transform(scene, id);
+                    let d = normalize(direction(view.basis, world.basis.z));
+                    batch.data.push([canvas::half_coord(d[0]), canvas::half_coord(d[1]), canvas::half_coord(d[2]), 0]);
+                    batch.data.push(light_rgb(light.color, light.energy, light.negative, precision));
+                    batch.data.push([0; 4]);
+                    batch.data.push([0; 4]);
+                }
+            },
+            LocalLight lamp => {
+                let light = lamp.settings;
+                if light.range > 0 && is_visible_in_tree(scene, id) {
+                    let world = global_transform(scene, id);
+                    let p = xform(view, world.origin);
+                    let rgb = light_rgb(light.color, light.energy, light.negative, precision);
+                    let scale = 1.0f32 / max(light.range, 0.001f32);
+                    match light.beam {
+                        Omni => {
+                            if omni.len == 32 {
+                                return false;
+                            }
+                            batch.local_bounds.push(lamp_bounds(world, light.range, 180));
+                            omni.push([p[0], p[1], p[2], 1]);
+                            omni.push(rgb);
+                            omni.push([scale, light.attenuation, 0, 0]);
+                            omni.push([0; 4]);
+                        },
+                        Spot cone => {
+                            if spots.len == 32 {
+                                return false;
+                            }
+                            let d = normalize(direction(view.basis, world.basis.z));
+                            let cosine = canvas::TransformMath::cos(cone.angle * 0.017453292519943295f32);
+                            cones.push(lamp_bounds(world, light.range, cone.angle));
+                            spots.push([p[0], p[1], p[2], 2]);
+                            spots.push(rgb);
+                            spots.push([scale, light.attenuation, cosine, 1.0f32 / cone.attenuation]);
+                            spots.push([d[0], d[1], d[2], 0]);
+                        },
+                    }
+                }
+            },
+            _ => {},
+        }
+        id = canvas::next_in_subtree(scene, 0, id);
+    }
+    batch.data.append(omni);
+    batch.data.append(spots);
+    batch.local_bounds.append(cones);
+    batch.light_count = batch.data.len / 4;
+    true
+}
+
+// RenderGeometryInstanceBase::set_transform compares absolute column
+// lengths, even when a scaled parent and rotated child introduce shear.
+fn non_uniform_scale(b: Basis) -> bool / { canvas::TransformMath } {
+    let x = canvas::TransformMath::sqrt(dot(b.x, b.x));
+    let y = canvas::TransformMath::sqrt(dot(b.y, b.y));
+    let z = canvas::TransformMath::sqrt(dot(b.z, b.z));
+    let largest = max(x, max(y, z));
+    let smallest = min(x, min(y, z));
+    largest > 0 && (smallest / largest) as f64 < 0.999
+}
+
+// A slot starts with three affine rows and a color. The fourth color
+// component is zero for a constant output, or one plus the table base
+// for a linear tint followed by UV and sampler rows. All offsets fit
+// exactly in f32 under the 128 MiB read-storage limit.
+fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instance: MeshInstance3D,
+    model: Transform3D, precision: ColorPrecision, compression: Compression = Compression {},
+    view: Transform3D = Transform3D {}, lights: u32 = 0) -> i64 / { canvas::ColorMath, canvas::TransformMath } {
+    let image = instance.image;
+    let color = instance.albedo;
+    let lit = instance.shading == Shading.Lambert;
+    var normal_rows = Basis {};
+    if lit {
+        // Invert before applying the orthonormal view. Camera rounding
+        // must not make a singular model appear invertible.
+        let inverse, ok = affine_inverse(model);
+        if !ok {
+            return -1;
+        }
+        let basis = if non_uniform_scale(model.basis) {
+            transpose(inverse.basis)
+        } else {
+            model.basis
+        };
+        normal_rows = transpose(product(view.basis, basis));
+        for row in [normal_rows.x, normal_rows.y, normal_rows.z] {
+            for value in row {
+                if !is_finite(value) {
+                    return -1;
+                }
+            }
+        }
+    }
+    let varying = lit || image.texture >= 0 || instance.vertex_color_use_as_albedo;
+    var offset = 0;
+    if varying {
+        if !color_table(batch) {
+            return -1;
+        }
+        if image.texture >= 0 {
+            offset = albedo_offset(scene, batch, image.texture, precision);
+        }
+        if offset < 0 {
+            return -1;
+        }
+    }
+    let rows = if lit {
+        10
+    } else if varying {
+        6
+    } else {
+        4
+    };
+    let extra = if compression.enabled {
+        3
+    } else {
+        0
+    };
+    if batch.data.len > 8388608 - rows - extra {
+        return -1;
+    }
+    // The high bit of the vertex slot marks three preceding decode rows.
+    if compression.enabled {
+        let p = compression.origin;
+        let s = compression.extent;
+        batch.data.push([p[0], p[1], p[2], 0]);
+        batch.data.push([s[0], s[1], s[2], 0]);
+        batch.data.push(compression.uv_scale);
+    }
+    let slot = batch.data.len;
+    let transform = compose(view, model);
+    let b = transform.basis;
+    for i in 0..3 {
+        batch.data.push([b.x[i], b.y[i], b.z[i], transform.origin[i]]);
+    }
+    if !varying {
+        batch.data.push([mobile_channel(color[0], precision), mobile_channel(color[1], precision), mobile_channel(color[2], precision), 0]);
+    } else {
+        var extent: u32[3] = [0; 3];
+        var mode: u32 = 0;
+        if image.texture >= 0 {
+            extent = (scene.textures[image.texture] by runtime_check()).image;
+            mode = if image.linear {
+                2u32
+            } else {
+                1u32
+            };
+            if image.repeat {
+                mode = mode | 4u32;
+            }
+        }
+        if instance.vertex_color_use_as_albedo {
+            mode = mode | 32u32;
+            if instance.vertex_color_is_srgb {
+                mode = mode | 64u32;
+            }
+        }
+        if precision == ColorPrecision.Fraction4 {
+            mode = mode | 16u32;
+        }
+        if lit {
+            mode = mode | 128u32;
+        }
+        batch.data.push([canvas::gradient_linear(color[0]), canvas::gradient_linear(color[1]),
+            canvas::gradient_linear(color[2]), (batch.table + 1 by runtime_check())]);
+        batch.data.push([image.scale[0], image.scale[1], image.offset[0], image.offset[1]]);
+        batch.data.push([offset, extent[1], extent[2], mode]);
+        if lit {
+            let e = linear_rgb(instance.emission, instance.emission_energy);
+            batch.data.push([e[0], e[1], e[2], lights]);
+            for row in [normal_rows.x, normal_rows.y, normal_rows.z] {
+                batch.data.push([row[0], row[1], row[2], 0]);
+            }
+        }
+    }
+    slot
+}
+
+fn append_surface(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instance: MeshInstance3D,
+    model: Transform3D, view: Transform3D, precision: ColorPrecision, surface: i64 = 0) -> bool / { canvas::ColorMath, canvas::TransformMath } {
+    let index = surface_index(scene, instance.mesh, surface);
+    if index < 0 {
+        return false;
+    }
+    let mesh = scene.meshes[instance.mesh] by runtime_check();
+    let lights = paired_lights(scene, mesh, model, batch.light_count, batch.local_bounds);
+    append_geometry(scene, batch, instance, model, view, precision, scene.mesh_surfaces[index] by runtime_check(), lights)
+}
+
+fn vertex_normal(scene: const canvas::SceneTree&, mesh: MeshSurface, i: i64) -> f32[3] / { canvas::TransformMath } {
+    let index = mesh.first_attribute + i by runtime_check();
+    if mesh.compression.enabled {
+        let p = scene.mesh_positions16[mesh.first_vertex + i] by runtime_check();
+        let axis = scene.mesh_axes[index] by runtime_check();
+        let n, t = expand_frame(decode_direction(unpack_pair(axis)), p[3]);
+        return n;
+    }
+    decode_direction(unpack_pair((scene.mesh_attributes[index] by runtime_check()).normal))
+}
+
+fn append_geometry(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instance: MeshInstance3D,
+    model: Transform3D, view: Transform3D, precision: ColorPrecision, mesh: MeshSurface,
+    lights: u32) -> bool / { canvas::ColorMath, canvas::TransformMath } {
+    let both = instance.cull == CullMode.Disabled;
+    let lit = instance.shading == Shading.Lambert;
+    if lit && !mesh.has_normal {
+        return false;
+    }
+    let back_offset = if lit && both {
+        mesh.vertices
+    } else {
+        0
+    };
+    let elements = if mesh.indices == 0 {
+        mesh.vertices
+    } else {
+        mesh.indices
+    };
+    let count = if both {
+        elements * 2 by runtime_check()
+    } else {
+        elements
+    };
+    if batch.vertices.len > (0xffffffff - mesh.vertices - back_offset by runtime_check())
+        || batch.indices.len > (0xffffffff - count by runtime_check()) {
+        return false;
+    }
+    let slot = append_instance(scene, batch, instance, model, precision, mesh.compression, view, lights);
+    if slot < 0 {
+        return false;
+    }
+    let base = batch.vertices.len as! u32;
+    // Reflections switch Godot's cull mode. The shader's side
+    // check still uses screen-space winding before that switch.
+    let mirrored = (determinant(model.basis) < 0) != (determinant(view.basis) < 0);
+    let reverse = !both && (mirrored != (instance.cull == CullMode.Front));
+    let vertex_slot = if mesh.compression.enabled {
+        (slot as! u32) | 0x80000000u32
+    } else {
+        slot as! u32
+    };
+    for i in 0..mesh.vertices {
+        let index = mesh.first_vertex + i by runtime_check();
+        let p = if mesh.compression.enabled {
+            normalized_point(scene.mesh_positions16[index] by runtime_check())
+        } else {
+            scene.mesh_points[index] by runtime_check()
+        };
+        var uv: f32[2] = [0; 2];
+        if mesh.has_uv {
+            uv = if mesh.compression.enabled {
+                normalized_uv(scene.mesh_uv16[mesh.compression.first_uv + i] by runtime_check())
+            } else {
+                (scene.mesh_attributes[mesh.first_attribute + i] by runtime_check()).uv
+            };
+        }
+        var color: u8[4] = [255; 4];
+        if mesh.first_color >= 0 {
+            color = scene.mesh_colors[mesh.first_color + i] by runtime_check();
+        }
+        var normal: f32[3] = [0; 3];
+        if lit {
+            normal = vertex_normal(scene, mesh, i);
+            if reverse && instance.cull == CullMode.Front {
+                normal = mul(normal, -1);
+            }
+        }
+        batch.vertices.push(MeshVertex { point: p, slot: vertex_slot, uv: uv, color: color, normal: normal });
+    }
+    // Front and back copies use one clockwise pipeline.
+    for i in 0..back_offset {
+        var back = batch.vertices[base + i] by runtime_check();
+        back.normal = mul(back.normal, -1);
+        batch.vertices.push(back);
+    }
+    let order = scene.mesh_indices[mesh.first_index..mesh.first_index + mesh.indices] by runtime_check();
+    for i in 0..elements / 3 {
+        let start = i * 3 by runtime_check();
+        var a = base + (start as! u32);
+        var b = a + 1u32;
+        var c = a + 2u32;
+        if order.len > 0 {
+            a = base + (order[start] by runtime_check());
+            b = base + (order[start + 1] by runtime_check());
+            c = base + (order[start + 2] by runtime_check());
+        }
+        if reverse {
+            batch.indices.append([a, c, b]);
+        } else {
+            batch.indices.append([a, b, c]);
+        }
+        if both {
+            let shift = back_offset as! u32;
+            batch.indices.append([a + shift, c + shift, b + shift]);
+        }
+    }
+    true
+}
+
+// Apply Projection::set_depth_correction to the public camera matrix.
+fn clip_column(v: f32[4]) -> f32[4] / {} {
+    [v[0], -v[1], (v[3] - v[2]) * 0.5f32, v[3]]
+}
+
+fn render_scene(shaders: canvas::Shaders, scene: canvas::SceneTree&, width: u32, height: u32,
+    pixels: append u8[>..]&, precision: ColorPrecision = ColorPrecision.Fraction8)
+    -> graphics::Outcome / { canvas::TransformMath, canvas::ColorMath, LensMath, graphics::Graphics } {
+    if !graphics::valid_extent(graphics::Draw { width: width, height: height }) {
+        return graphics::Outcome { status: graphics::Status.InvalidExtent };
+    }
+    var batch = SurfaceBatch {};
+    var projection = Projection {};
+    if current_camera(scene) >= 0 {
+        let viewport: f32[2] = [width, height];
+        let camera, ok = current_view(scene, viewport);
+        let view, invertible = affine_inverse(camera.transform);
+        if !ok || !invertible || !collect_lights(scene, batch, view, precision) {
+            return graphics::Outcome { status: graphics::Status.InvalidGeometry };
+        }
+        let m = camera.projection;
+        projection = Projection { x: clip_column(m.x), y: clip_column(m.y), z: clip_column(m.z), w: clip_column(m.w) };
+        var id = 0;
+        while id >= 0 {
+            match node(scene, id).kind {
+                Mesh obj => {
+                    if obj.settings.mesh >= 0 && is_visible_in_tree(scene, id) {
+                        let model = global_transform(scene, id);
+                        let mesh = scene.meshes[obj.settings.mesh] by runtime_check();
+                        let lights = paired_lights(scene, mesh, model, batch.light_count, batch.local_bounds);
+                        var index = mesh.first;
+                        for surface in 0..mesh.count {
+                            let geometry = scene.mesh_surfaces[index] by runtime_check();
+                            let settings, valid = surface_instance(scene, id, surface);
+                            if !valid || !append_geometry(scene, batch, settings, model, view, precision, geometry, lights) {
+                                return graphics::Outcome { status: graphics::Status.InvalidGeometry };
+                            }
+                            index = geometry.next;
+                        }
+                    }
+                },
+                _ => {},
+            }
+            id = canvas::next_in_subtree(scene, 0, id);
+        }
+    }
+    if batch.data.len == 0 {
+        batch.data.resize(4, [0; 4]) by runtime_check();
+    }
+    let attributes = [
+        graphics::VertexAttribute { location: 0, offset: 0, format: graphics::VertexFormat.Float3 },
+        graphics::VertexAttribute { location: 1, offset: 12, format: graphics::VertexFormat.Uint },
+        graphics::VertexAttribute { location: 2, offset: 16, format: graphics::VertexFormat.Float2 },
+        graphics::VertexAttribute { location: 3, offset: 24, format: graphics::VertexFormat.Rgba8Unorm },
+        graphics::VertexAttribute { location: 4, offset: 28, format: graphics::VertexFormat.Float3 },
+    ];
+    let vertices = graphics::VertexStream { data: bytes_of(batch.vertices), stride: 40, attributes: attributes };
+    let indices = graphics::IndexStream { data: bytes_of(batch.indices), format: graphics::IndexFormat.Uint32 };
+    let params = [projection];
+    let draw = graphics::Draw { width: width, height: height,
+        geometry: graphics::Geometry.Indexed { vertices: vertices, indices: indices, count: batch.indices.len as! u32 },
+        push_constants: bytes_of(params), storage: graphics::Storage.Read { binding: 3, data: bytes_of(batch.data) },
+        depth: graphics::Depth.Reverse, cull: graphics::Cull.Back };
+    graphics::draw(shaders.vertex, shaders.fragment, draw, pixels)
+}

@@ -1,26 +1,47 @@
-# Godot canvas in Honk
+# Godot in Honk
 
-[Canvas status](../../docs/status/godot.md) lists the supported Godot
-subset, reference version, comparison results and limits.
+[Canvas status](../../docs/status/godot.md) and [3D scene status](../../docs/status/godot_3d.md)
+list supported features, comparison results and limits.
 
 ## Scene and drawing code
 
-* [SceneTree](scene.honk), [Node2D](node_2d.honk), [world transforms](world.honk)
+* [SceneTree](scene.honk), [live names and paths](scene_names.honk),
+  [Node2D](node_2d.honk), [world transforms](world.honk),
   [recorded drawings](scene_draw.honk) and [frame traversal](tree.honk)
+* [Node3D](node_3d.honk), [Transform3D and Basis](transform_3d.honk), [Euler angles](euler.honk),
+  [3D scene properties](spatial_text.honk) and [world transforms and edits](spatial_tree.honk)
+* [Camera3D projections, frusta and picking rays](camera_3d.honk)
+* [Camera3D selection](camera_selection.honk) and [viewport registration order](viewport_nodes.honk)
+* [MeshInstance3D and 3D lighting](mesh_render.honk), [Honk mesh shaders](mesh_shaders.honk),
+  [texture sampling](texture_sampling.honk)
+  and [host capability probes](mesh_3d_test.honk)
+* [Primitive geometry](primitive_mesh.honk), [mesh and material loading](mesh_text.honk)
+  and [resource tests](primitive_test.honk)
+* [Surface arrays and direction packing](mesh_attributes.honk), [mesh compression](mesh_compression.honk)
+  and [lightmap UVs](lightmap_uv.honk)
+* [ArrayMesh loader](array_mesh_text.honk), [Godot resource writer](save_mesh_cases.gd)
+  and [saved mesh cases](saved_cases.py)
 * [Parallax2D scrolling and repeat grids](parallax.honk) and [camera notifications](scroll.honk)
-* [Polygon2D meshes](polygon.honk), [triangulation](triangulate.honk) and [polygon loader](polygon_text.honk)
-* [Line2D strokes, caps and joins](line.honk) and [mesh comparisons](mesh_cases.py)
+* [Polygon2D meshes](polygon.honk), [triangulation](triangulate.honk), [polygon loader](polygon_text.honk),
+  [live edits](scene_polygon.honk) and [property traces](polygon_trace.honk)
+* [Line2D strokes, caps and joins](line.honk), [live edits](scene_line.honk),
+  [stroke traces](line_trace.honk), [mesh storage](mesh_pool.honk) and [mesh comparisons](mesh_cases.py)
+* [Shared gradient and curve edits](scene_resources.honk), [control points](curve_edit.honk)
+  and [resource traces](resource_trace.honk)
 * [Gradient textures](gradient_texture.honk) and [texture generation during loading](gradient_texture_text.honk)
 * [Curve sampling and baking](curve.honk) and [width curve loader](curve_text.honk)
 * [Gradient sampling and color math](gradient.honk), [stop ordering](gradient_sort.honk)
   and [gradient loader](gradient_text.honk)
 * [CanvasLayer transforms and viewport following](canvas_layer.honk)
-* [DirectionalLight2D](directional.honk), [canvas shaders](shaders.honk),
+* [DirectionalLight2D](directional.honk), [PointLight2D](point_light.honk), [canvas shaders](shaders.honk),
+  [channel packing](normal_map.honk), [normal math](normal_math.honk), [Blinn highlights](specular_math.honk),
   [lighting comparisons](lighting_cases.py) and [scope](../../docs/status/canvas_lighting.md)
 * [Control and ColorRect](control.honk), [layout traversal](control_layout.honk), [property loader](control_text.honk),
   [viewport clipping](clipping.honk), [layout traces](control_trace.honk) and [UI comparisons](control_cases.py)
 * [TextureRect sizing and drawing](texture_rect.honk), [live texture changes](scene_texture.honk),
   [replacement cases](texture_cases.py) and [atlas tile sampling](shaders.honk)
+* [NinePatchRect](nine_patch.honk), [panel comparisons](texture_cases.py)
+  and [control status](../../docs/status/canvas_controls.md)
 * [CanvasItemMaterial examples](fixtures/material) and [Vulkan blend pipelines](../../stdlib/std/graphics/vulkan/pipeline.honk)
 * [Camera2D view, limits and snapping](camera.honk)
 * [Transform math capability and host handler](transform_math.honk)
@@ -43,15 +64,46 @@ layers and `spirv-val` on PATH.
 
 ```powershell
 build/windows-bootstrap/release/honk0.exe build honkc/main.honk -o build/honkc-godot.exe
-foreach ($test in 'tree','scene','png','loader','gradient','curve') {
+foreach ($test in 'tree','scene','png','loader','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive') {
     build/honkc-godot.exe run "ports/godot/${test}_test.honk"
 }
 py ports/godot/fingerprint.py --honkc build/honkc-godot.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
+py ports/godot/spatial_fingerprint.py --honkc build/honkc-godot.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
+py ports/godot/name_fingerprint.py --honkc build/honkc-godot.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
+py ports/godot/camera_3d_fingerprint.py --honkc build/honkc-godot.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
+py ports/godot/selection_fingerprint.py --honkc build/honkc-godot.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
+py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-godot.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
 ```
 
 The [fingerprinter](fingerprint.py) runs [Godot](oracle.gd) and
 [Honk](fingerprint.honk) on the same command stream and [scene files](fixtures).
 See [trace records](trace_records.py) for the variable-length data.
 Pass `--opt 1` or `--device 0` to narrow the default matrix.
+
+The [headless 3D comparison](spatial_fingerprint.py) runs [Godot](spatial_oracle.gd)
+and [Honk](spatial_fingerprint.honk) on the same [packed scenes](fixtures/spatial).
+It requires no GPU and accepts `--opt`.
+
+The [headless name comparison](name_fingerprint.py) runs [Godot](name_oracle.gd)
+and [Honk](name_fingerprint.honk) on packed trees and runtime edits. It checks
+live names, path strings and the identities returned by path lookups.
+
+The [Camera3D comparison](camera_3d_fingerprint.py) drives a headless
+[Godot SubViewport](camera_3d_oracle.gd) and a [Honk scene](camera_3d_fingerprint.honk)
+through the same camera edits, resizes and point queries.
+
+The [selection comparison](selection_fingerprint.py) checks the active camera
+and its view after each edit on [Godot](selection_oracle.gd) and
+[Honk](selection_fingerprint.honk). It shares [tree trace helpers](tree_trace.honk)
+with the name comparison.
+
+The [mesh comparison](mesh_3d_fingerprint.py) sends the same triangle
+geometry and instance records to [Godot mobile](mesh_3d_oracle.gd) and
+[Honk Vulkan](mesh_3d_fingerprint.honk) under a [camera rig](fixtures/spatial/meshes.tscn).
+See [mesh support and comparison results](../../docs/status/godot_mesh.md),
+[ArrayMesh cases](array_cases.py), [packed cases](primitive_cases.py),
+[albedo cases](albedo_cases.py), [directional](directional_cases.py) and
+[positional lights](local_light_cases.py), [geometry traces](primitive_trace.honk)
+and the [shared mesh fixture](fixtures/primitive/stage.tscn).
 
 See the [Godot license](LICENSE.godot.txt) and [Oklab conversion license](LICENSE.ok_color.txt).

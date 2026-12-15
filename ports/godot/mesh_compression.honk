@@ -1,0 +1,195 @@
+// RenderingServer's 16-bit vertex format stores xyz relative to the
+// surface bounds. The fourth lane and a separate octahedral axis encode
+// a tangent frame. The angle's side of 1/2 gives the binormal sign.
+namespace spatial;
+import .camera_selection;
+import math;
+
+fn normalized_point(p: u16[4]) -> f32[3] / {} {
+    [p[0] / 65535.0f32, p[1] / 65535.0f32, p[2] / 65535.0f32]
+}
+
+fn normalized_uv(uv: u16[2]) -> f32[2] / {} {
+    [uv[0] / 65535.0f32, uv[1] / 65535.0f32]
+}
+
+verified(abortfree) fn expand_position(point: f32[3], origin: f32[3], extent: f32[3]) -> f32[3] / {} {
+    [point[0] * extent[0] + origin[0], point[1] * extent[1] + origin[1], point[2] * extent[2] + origin[2]]
+}
+
+fn finite_position(c: Compression, p: u16[4]) -> bool / {} {
+    let v = expand_position(normalized_point(p), c.origin, c.extent);
+    is_finite(v[0]) && is_finite(v[1]) && is_finite(v[2])
+}
+
+fn unpack_pair(bits: u32) -> f32[2] / {} {
+    [(bits & 65535u32) / 65535.0f32, (bits >> 16u32) / 65535.0f32]
+}
+
+fn decode_direction(pair: f32[2]) -> f32[3] / { canvas::TransformMath } {
+    let x = pair[0] * 2.0f32 - 1.0f32;
+    let y = pair[1] * 2.0f32 - 1.0f32;
+    let z = 1.0f32 - abs(x) - abs(y);
+    let t = clamp(-z, 0.0f32, 1.0f32);
+    normalize([if x >= 0 {
+        x - t
+    } else {
+        x + t
+    }, if y >= 0 {
+        y - t
+    } else {
+        y + t
+    }, z])
+}
+
+fn unorm16(x: f32) -> u16 / {} {
+    (clamp(x * 65535.0f32, 0.0f32, 65535.0f32)) as! u16
+}
+
+fn uv_scaled(scale: f32[4]) -> bool / {} {
+    abs(scale[0]) >= 0.00001 || abs(scale[1]) >= 0.00001 || abs(scale[2]) >= 0.00001 || abs(scale[3]) >= 0.00001
+}
+
+fn uv_range(values: const f32[2][:]) -> f32[2], bool / {} {
+    var span: f32[2] = [0; 2];
+    var unit = true;
+    for uv in values {
+        for i in 0..2 {
+            if uv[i] < 0 || uv[i] > 1 {
+                unit = false;
+            }
+            span[i] = max(span[i], abs(uv[i]));
+        }
+    }
+    return span, unit;
+}
+
+fn compression_bounds(points: const f32[3][:], uv: const f32[2][:], uv2: const f32[2][:]) -> Compression, bool / {} {
+    var c = Compression { enabled: true };
+    if points.len == 0 {
+        return c, false;
+    }
+    c.origin = points[0];
+    var high = points[0];
+    for p in points {
+        for i in 0..3 {
+            c.origin[i] = min(c.origin[i], p[i]);
+            high[i] = max(high[i], p[i]);
+        }
+    }
+    for i in 0..3 {
+        c.extent[i] = max(high[i] - c.origin[i], 0.00001f32);
+        if !is_finite(c.extent[i]) || !is_finite(c.extent[i] + c.origin[i]) {
+            return c, false;
+        }
+    }
+    let primary, first_unit = uv_range(uv);
+    let secondary, second_unit = uv_range(uv2);
+    if !first_unit || !second_unit {
+        c.uv_scale = [primary[0] * 2, primary[1] * 2, secondary[0] * 2, secondary[1] * 2];
+        for n in c.uv_scale {
+            if !is_finite(n) {
+                return c, false;
+            }
+        }
+    }
+    return c, true;
+}
+
+fn quantize_position(c: Compression, p: f32[3], angle: u16) -> u16[4] / {} {
+    let v = sub(p, c.origin);
+    [unorm16(v[0] / c.extent[0]), unorm16(v[1] / c.extent[1]), unorm16(v[2] / c.extent[2]), angle]
+}
+
+fn store_uv16(out: append u16[2][>..]&, values: const f32[2][:], scale: f32[2], scaled: bool) / {} {
+    for uv in values {
+        var v = uv;
+        if scaled {
+            for i in 0..2 {
+                v[i] = if scale[i] == 0 {
+                    0.0f32
+                } else {
+                    v[i] / scale[i] + 0.5f32
+                };
+            }
+        }
+        out.push([unorm16(v[0]), unorm16(v[1])]);
+    }
+}
+
+fn expand_uv16(uv: u16[2], scale: f32[2], scaled: bool) -> f32[2] / {} {
+    let v = normalized_uv(uv);
+    if scaled {
+        return [(v[0] - 0.5f32) * scale[0], (v[1] - 0.5f32) * scale[1]];
+    }
+    v
+}
+
+// At a half-turn the antisymmetric part vanishes. Recover the axis
+// from the largest diagonal term, preferring z and then y on ties.
+fn half_turn_axis(t: f32[3], b: f32[3], n: f32[3]) -> f32[3] / { canvas::TransformMath } {
+    let xx = (t[0] + 1) * 0.5f32;
+    let yy = (b[1] + 1) * 0.5f32;
+    let zz = (n[2] + 1) * 0.5f32;
+    let xy = (t[1] + b[0]) * 0.25f32;
+    let xz = (t[2] + n[0]) * 0.25f32;
+    let yz = (b[2] + n[1]) * 0.25f32;
+    let h = 0.7071067811865476f32;
+    if xx > yy && xx > zz {
+        if xx < 0.00001 {
+            return [0, h, h];
+        }
+        let x = canvas::TransformMath::sqrt(xx);
+        return [x, xy / x, xz / x];
+    }
+    if yy > zz {
+        if yy < 0.00001 {
+            return [h, 0, h];
+        }
+        let y = canvas::TransformMath::sqrt(yy);
+        return [xy / y, y, yz / y];
+    }
+    if zz < 0.00001 {
+        return [h, h, 0];
+    }
+    let z = canvas::TransformMath::sqrt(zz);
+    [xz / z, yz / z, z]
+}
+
+fn frame_rotation(t: f32[3], b: f32[3], n: f32[3]) -> f32[3], f32 / { canvas::TransformMath } {
+    let axis: f32[3] = [n[1] - b[2], t[2] - n[0], b[0] - t[1]];
+    let trace = t[0] + b[1] + n[2];
+    if abs(axis[0]) < 0.00001 && abs(axis[1]) < 0.00001 && abs(axis[2]) < 0.00001 {
+        if abs(trace - 3) < 0.00003 && abs(t[1]) < 0.00001 && abs(t[2]) < 0.00001
+            && abs(b[0]) < 0.00001 && abs(b[2]) < 0.00001 && abs(n[0]) < 0.00001 && abs(n[1]) < 0.00001 {
+            return [0, 1, 0], 0;
+        }
+        return half_turn_axis(t, b, n), 3.141592653589793f32;
+    }
+    return normalize(axis), canvas::TransformMath::acos(clamp((trace - 1) * 0.5f32, -1.0f32, 1.0f32));
+}
+
+fn compressed_frame(normal: f32[3], tangent: f32[4]) -> f32[3], u16 / { canvas::TransformMath } {
+    let n = normalize(normal);
+    let t = normalize([tangent[0], tangent[1], tangent[2]]);
+    let axis, radians = frame_rotation(t, normalize(cross(n, t)), n);
+    let fraction = radians as f64 / 3.141592653589793;
+    let angle = if tangent[3] < 0 {
+        clamp((1.0 - fraction) * 0.5, 0.0, 0.49999)
+    } else {
+        clamp(fraction * 0.5 + 0.5, 0.500008, 1.0)
+    };
+    return axis, unorm16(angle as! f32);
+}
+
+fn expand_frame(axis: f32[3], bits: u16) -> f32[3], f32[4] / { canvas::TransformMath } {
+    let fraction: f32 = bits / 65535.0f32;
+    let radians = abs(fraction as f64 * 2.0 - 1.0) * 3.141592653589793;
+    let rows = transpose(axis_angle(axis, radians as! f32));
+    let t = rows.x;
+    return rows.z, [t[0], t[1], t[2], if fraction > 0.5 {
+        1.0f32
+    } else {
+        -1.0f32
+    }];
+}

@@ -59,8 +59,14 @@ RUNNERS = {
     "honkc/driver/testdata/dstack_alloc/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/driver/testdata/fuzzgen_owned/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
+    ],
     "honkc/driver/testdata/levels/run.py": [
         ["--honkc", "{honkc}"],
+    ],
+    "honkc/driver/testdata/build_outdir/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
     ],
     "honkc/driver/testdata/fix_evidence/run.py": [
         ["--honkc", "{honkc}", "--honkfmt", "{honkfmt}"],
@@ -185,6 +191,9 @@ RUNNERS = {
     ],
     "honkc/tc/testdata/self_array_holders/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/variant_branches/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
     ],
     "honkc/tc/testdata/whole_array_borrow/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],

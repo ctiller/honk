@@ -1,0 +1,74 @@
+# Canvas controls
+
+The [canvas port](godot.md) supports these controls in Godot 4.7.2 format-3
+scenes. Run the [paired checks](../../ports/godot/README.md#checks)
+from the repository root.
+
+## Layout
+
+Control, ColorRect, TextureRect and NinePatchRect support anchors, offsets, 16 presets,
+growth directions, minimum and maximum size, pixel and proportional pivots
+and inherited or explicit LTR/RTL layout. Roots and CanvasLayer children
+anchor to the viewport. Others use the parent Control's size or zero.
+Direction follows the nearest Control ancestor across both boundaries.
+Rendering snaps control origins independently of logical transforms.
+During scroll ticks, pivot, rotation and scale edits notify descendant
+cameras without position smoothing. In-tree position and size changes
+within Godot's equality tolerance update the rectangle without notifying
+cameras or resizing children.
+Showing a control refreshes layout. `global_transform` and `with_canvas`
+cache unsnapped transforms in the mutable scene. In-tree notifications
+invalidate descendants up to layer boundaries, exit and entry the whole subtree.
+`reparent` uses `TransformMath` for camera entry between scroll ticks.
+On a Control, `keep_global_transform` restores only the world origin
+after entry callbacks.
+Detached controls invalidate their own world cache on every move and
+receive no parent transform notifications. The first `is_layout_rtl`
+after exit follows the current parents. Edits reuse it until reentry.
+Off-tree removal preserves cached transforms. Parenting invalidates
+only the child. Preserving position under a detached parent uses the
+old world origin before pivot correction.
+`global_transform_const` reads without updating the cache.
+Pass viewport dimensions to `instantiate`. After edits or resizing, call
+`layout_controls` before querying retained transforms or updating cameras.
+`clip_contents` intersects the transformed axis-aligned control bounds
+with the parent clip or viewport, then rounds origin and size separately.
+Overlap below half a pixel on either axis culls the item.
+Repeated controls use whole-grid bounds. Before the repeat source in Y
+order, culling uses the last successfully rendered basis, initially identity.
+CanvasLayer resets clipping. Flattened Y-sort members use the group clip,
+which the owner intersects again on its second visit. Scissors rounded
+outside the viewport leave the canvas's previous scissor active.
+Drawings missing the viewport cannot change it. Border contact counts.
+
+## TextureRect
+
+TextureRect supports seven stretch modes, six expand modes and flips.
+`set_texture` replaces or clears images on TextureRect, NinePatchRect,
+Sprite2D and PointLight2D. `render_scene` flushes deferred minimums.
+Hidden TextureRects invalidate minimums on resize, texture and expand
+edits. Detached controls retain a valid minimum
+or cache the first read until reentry.
+Atlas tiles wrap in the Honk fragment shader. As in
+Godot, these tiles ignore flips without margins and nonzero margins
+can distort tiling. Containers, locale lookup, themes and input are unsupported.
+
+## NinePatchRect
+
+[Patch panels](../../ports/godot/nine_patch.honk) support stretch, tile
+and tile-fit on each axis, source regions, four margins and optional
+centers. Signed 32-bit sums of opposite margins set the minimum even
+without an image. Changing the region refreshes child layout.
+Edit `Control.patch` with `apply_control`. AtlasTexture uses one region
+lookup. The [Honk fragment shader](../../ports/godot/shaders.honk)
+uses the same uniform and read-only storage capabilities as TextureRect.
+
+Sampling approximates each device's rounding. Near a tile-fit threshold
+the repeat count can differ. Nearest filtering can select the adjacent
+texel or the opposite end of a repeated tile at an exact boundary.
+Collapsed or reversed source spans are device dependent.
+
+## Results
+
+The 4,871 matching layout traces contain 14,614 control records.
+Coverage includes 2,879 TextureRect frames and 280 NinePatchRect frames.

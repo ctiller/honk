@@ -1,80 +1,69 @@
 # Godot 4.7.2 canvas
 
 The [offscreen port](../../ports/godot/README.md) supports Node2D transforms,
-relative node paths, reparenting, visibility, modulation, Y and Z sorting,
+[live names and node paths](godot_3d.md#names-and-paths), reparenting,
+visibility, modulation, Y and Z sorting,
 pixel snapping and solid geometry.
 Use `apply_sprite` for live Sprite2D grids, frames, flips, offsets and regions.
 `sprite_rect` and `is_pixel_opaque` query local bounds and texture opacity.
 CanvasLayer controls stacking, visibility, transforms and viewport following.
 Each canvas supports one visible CanvasModulate after texture sampling.
 
-Control, ColorRect and TextureRect support anchors, offsets, 16 presets,
-growth directions, minimum and maximum size, pixel and proportional pivots
-and inherited or explicit LTR/RTL layout. Roots and CanvasLayer children
-anchor to the viewport. Others use the parent Control's size or zero.
-Direction follows the nearest Control ancestor across both boundaries.
-Rendering snaps control origins independently of logical transforms.
-During scroll ticks, pivot, rotation and scale edits notify descendant
-cameras without position smoothing. In-tree position and size changes
-within Godot's equality tolerance update the rectangle without notifying
-cameras or resizing children.
-Showing a control refreshes layout. `global_transform` and `with_canvas`
-cache unsnapped transforms in the mutable scene. In-tree notifications
-invalidate descendants up to layer boundaries, exit and entry the whole subtree.
-`reparent` uses `TransformMath` for camera entry between scroll ticks.
-On a Control, `keep_global_transform` restores only the world origin
-after entry callbacks.
-Detached controls invalidate their own world cache on every move and
-receive no parent transform notifications. The first `is_layout_rtl`
-after exit follows the current parents. Edits reuse it until reentry.
-Off-tree removal preserves cached transforms. Parenting invalidates
-only the child. Preserving position under a detached parent uses the
-old world origin before pivot correction.
-`global_transform_const` reads without updating the cache.
-Pass viewport dimensions to `instantiate`. After edits or resizing, call
-`layout_controls` before querying retained transforms or updating cameras.
-`clip_contents` intersects the transformed axis-aligned control bounds
-with the parent clip or viewport, then rounds origin and size separately.
-Overlap below half a pixel on either axis culls the item.
-Repeated controls use whole-grid bounds. Before the repeat source in Y
-order, culling uses the last successfully rendered basis, initially identity.
-CanvasLayer resets clipping. Flattened Y-sort members use the group clip,
-which the owner intersects again on its second visit. Scissors rounded
-outside the viewport leave the canvas's previous scissor active.
-Drawings missing the viewport cannot change it. Border contact counts.
-TextureRect supports seven stretch modes, six expand modes and flips.
-`set_texture` replaces or clears TextureRect and Sprite2D images. `render_scene` flushes
-deferred minimums. Hidden controls invalidate minimums on resize,
-texture and expand edits. Detached controls retain a valid minimum
-or cache the first read until reentry.
-Atlas tiles wrap in the Honk fragment shader. As in
-Godot, these tiles ignore flips without margins and nonzero margins
-can distort tiling. Containers, locale lookup, themes and input are unsupported.
+[Control, ColorRect, TextureRect and NinePatchRect](canvas_controls.md)
+support retained layout, clipping and live edits. Containers, locale
+lookup, themes and input are unsupported.
 
 CanvasItemMaterial supports mix, add, subtract, multiply, premultiplied
 alpha and disabled blending. Items can inherit a parent's material.
-[DirectionalLight2D](canvas_lighting.md) supports flat diffuse lighting.
+[DirectionalLight2D and PointLight2D](canvas_lighting.md) support diffuse and specular lighting.
 No particle animation or custom ShaderMaterial.
 
-Static Polygon2D supports concavity, indexed faces, internal vertices,
-inversion, vertex colors and transformed UVs. No skeletal deformation
-or runtime mesh edits.
+Polygon2D supports concavity, indexed faces, internal vertices,
+inversion, vertex colors and transformed UVs. Use
+[`read_polygon`](../../ports/godot/scene_polygon.honk) to copy a node's
+properties into a `PolygonEdit`. Change the arrays or style and call
+`apply_polygon` with exclusive access to the scene. Face ends are
+exclusive offsets into the index array. Invalid face ranges and
+out-of-bounds indices reject the edit. Use `set_texture` to replace
+or clear the image. Edited polygons rebuild their triangles at each
+snapshot. No skeletal deformation or deferred redraw scheduling.
 
-Static Line2D supports open and closed strips, sharp, bevel and round
+Line2D supports open and closed strips, sharp, bevel and round
 joins, box and round caps, tiled or stretched textures and width
-curves baked at 1–1000 samples. Curves accept `_data` and `point_N/`
+curves baked at 1–1000 samples. Use [`read_line`](../../ports/godot/scene_line.honk)
+to populate a `LineEdit`. Edit the points directly or with `add_point`
+and `remove_point`. Change style, texture, gradient or width curve together
+with `apply_line` under `TransformMath` and `ColorMath`. It takes exclusive
+scene access and caches the triangles. Use `LineEdit.texture` for texture
+changes since the aspect ratio affects UVs. Resource IDs are local to the
+scene, with -1 for null.
+Line edits accept up to 1,048,576 points. The tessellator rejects
+estimates above 1,048,576 vertices.
+
+Curves accept `_data` and `point_N/`
 fields. Explicit `point_count` stops at 65,536.
 Gradients interpolate in sRGB, linear sRGB and Oklab with linear,
 constant or cubic modes. GradientTexture1D and GradientTexture2D support
 RGBA8 and HDR up to 8,388,608 texels. 2D fills include linear, radial,
 square and conic with clamp, repeat or mirror.
 
+Use [`read_gradient` and `read_curve`](../../ports/godot/scene_resources.honk)
+with IDs from `LineEdit` or `texture_gradient`. Edit stops, interpolation,
+knots or tangents, then call `apply_gradient` or `apply_curve` to rebuild
+the affected strokes and gradient images under the same math capabilities.
+`set_curve_resolution` rebakes samples. Visible strokes keep their meshes
+until a redraw, including on reveal, tree entry or an item or inherited
+sampler change. These transitions assume one edit per draw.
+`render_scene` takes exclusive scene access and both math capabilities to
+flush redraws. Call `flush_line_redraws` before a manual `snapshot`.
+Loaded curves and `create_curve` retain knots. Curves created from samples
+alone with `create_line_curve` remain read-only.
+
 Camera2D supports both anchors, signed zoom, offset, rotation, limits and
 snapping. Use `make_current` to switch and `set_camera` to edit. Disabling
 or detaching the active camera selects the first enabled one in tree
 order or restores identity. `current_view` returns the unsnapped view and center.
-Both `current_view` and `render_scene` take a mutable scene to cache the
-active static camera's world transform and its ancestors.
+Both calls cache the active static camera's world transform and its ancestors.
 
 For one initially current camera, `advance_camera` takes viewport size
 and fixed delta per draw. It supports drag and position, rotation and
@@ -105,9 +94,9 @@ Nonnegative regions and margins clip at each level after flips.
 UV clipping covers Sprite2D regions and AtlasTexture's `filter_clip`.
 Items inherit live filtering (linear or nearest) and addressing (clamp,
 repeat or mirror) independently. Defaults are linear and clamp.
-CanvasTexture overrides either per diffuse draw. Each base pair keeps
-its first sampler per wrapper. Wrappers nested via atlases draw white.
-No cache eviction, normal or specular maps.
+CanvasTexture overrides either per draw. Each base pair keeps its first
+sampler until a normal or specular image changes. Wrappers nested via
+atlases draw white. No cache eviction.
 
 One [Vulkan](graphics.md) pass per frame. Adjacent items with matching
 blend and clip share an indexed draw. Both stages read 84 bytes
@@ -122,27 +111,36 @@ Tested `resource_name` types include strings, StringName, numbers, booleans and 
 8-bit PNGs support grayscale, RGB, indexed, grayscale-alpha and RGBA,
 all five filters and transparency. RGBA8 uses default alpha edge repair.
 Gamma values other than 45455, escaped node names, scripts, other resources,
-binary formats, custom imports, general node lifecycle, mipmaps, text
-and 3D are unsupported.
+binary formats, custom imports, general node lifecycle, mipmaps and text
+are unsupported. See [3D scenes and mesh rendering](godot_3d.md).
 
 The [fingerprinter](../../ports/godot/fingerprint.py) matches GPU names
 with Godot mobile and compares four world points (local for CanvasLayer)
 and exact 32×32 RGBA8 frames. 135 playback records cover clip, frame,
 progress, speed, playing flag and signals at 125 ms ticks and between edits.
-10,355 camera records track selection,
+12,459 camera records track selection,
 canvas transform, center and four screen points after scrolling,
-including 86 lighting, 258 sprite edit, 120 material, 325 layer, 360 polygon, 840 gradient
-texture and 1,380 line frames (420 gradients, 540 curves). 4,591 layout traces include 243
-clipping and 2,879 TextureRect frames and 13,788 control records of positions, sizes, directions,
+including 598 lighting, 258 sprite edit, 120 material, 325 layer, 644 polygon, 840 gradient
+texture and 1,808 line frames (420 gradient, 540 curve and 428 live edit frames).
+The live line frames compare 1,156 records of points, stroke settings and
+texture, gradient and width curve sharing within each snapshot.
+600 further frames compare 1,532 records of stops, modes, knots, limits,
+resolution and five samples per curve. With no knots Godot leaves baked
+endpoints unwritten. These traces use direct sampling for empty curves
+and zero stroke width between clearing and inserting. Honk bakes zeros.
+284 polygon frames compare 668 records of contours, UVs, colors,
+faces, texture identity within the scene and style properties.
+4,871 layout traces include 243
+clipping, 2,879 TextureRect and 280 NinePatchRect frames and 14,614 control records of positions, sizes, directions,
 combined pivots, anchors and offsets. 120 frames cover 108 resource name queries.
 224 frames compare 1,405 sprite bounds and 1,438,720 opacity queries.
-122 also compare 1,201 item sampler records.
+457 frames compare 4,906 sampler records and 609 channel records.
 856 motion samples at 125 ms include target and rotation.
 1,417 frames add 2,679 parallax records of positions, offsets, repeats
 and processing state. 523 frames combine controls and parallax, including
 277 with a camera on a Control. [Edits](../../ports/godot/README.md#checks) use initial depth-first order.
 
-All 10801 frames from 1350 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 12905 frames from 1549 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping approximates fused mobile operations
 with compensated binary32 dot products. Rounding order and extreme
 scales can change coverage near half pixels. Outside this corpus, two
@@ -161,5 +159,5 @@ UV boundaries and rounding ties can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `a7c2c92879d7d729c427c94a6eb9f731aa189f94be97f8dbe92da5f1be554284` |
-| NVIDIA RTX 4090 Laptop | `61feabaf1929946046cacb0dfdb7af4d3f709b8d71121f3bc97f394fc5512059` |
+| Intel Iris Xe | `28d0406f45352c5f1affdbb49ef6b41c03a7675cc471f127e9d0b141c5f60f14` |
+| NVIDIA RTX 4090 Laptop | `f4648a3b5b6276d9da7edb8923268e5cb88ad86aaf39a89f554924bea9663c67` |
