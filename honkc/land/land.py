@@ -19,7 +19,9 @@ The checks follow from what the change touches (`git diff base...HEAD`):
                    tests/effects/funval_check_handled_at_passer_ok.honk
                    compiles to C at them)
   tests/           the acceptance suite as above, and honki's
-  honki/           honki test, fuzz_gate.sh and metamorphic.py
+  honki/           honki test (of tests/, and of honki's own cases,
+                   honki/tests/, by --root honki), fuzz_gate.sh and
+                   metamorphic.py
                    (docs/rules/review.md#gates)
   crates/          cargo fmt --check, clippy -D warnings, cargo test (its
                    tests through cargo nextest, and its doctests)
@@ -289,7 +291,14 @@ class Run:
         cases = self.cases(p)
         if len(sums) != n:
             cases.add(f"<honki test: {n - len(sums)} shard(s) without a summary>")
-        self.put("honki-test", cases, note=note)
+        # honki's own cases (honki/tests/), named from the tree's root.
+        p = self.sh([exe, "test", "--root", self.root / "honki", "--stdlib", self.root / "stdlib", "--failing"],
+                    mem=self.a.honki_mem, secs=1800, tag="honki test --root honki", need=1)
+        own = [l for l in self.text(p).splitlines() if l.startswith("honki test: ")]
+        cases |= {"honki/" + c for c in self.cases(p)}
+        if not own:
+            cases.add(f"<honki test --root honki: no summary, exit {p.returncode}>")
+        self.put("honki-test", cases, note=note + "; honki/tests: " + (own[0].removeprefix("honki test: ") if own else "-"))
 
     def metamorphic(self, exe):
         mm = self.root / "honki/tools/metamorphic.py"
