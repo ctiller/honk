@@ -41,20 +41,34 @@ Text assignments adjust the other dimension in order.
 fills `MeshArrays` with positions, indices and available channels.
 Normals and signed tangents use octahedral packing. Programmatic arrays
 with normals generate missing tangents. Colors clamp to [0, 1] and
-truncate to RGBA8. UV and UV2 retain binary32 precision.
+truncate to RGBA8. Uncompressed UV and UV2 retain binary32 precision.
 Primitives include normals, tangents, UV and optional [UV2](../../ports/godot/lightmap_uv.honk)
 via `add_uv2` and `uv2_padding` at the default texel size of 0.2.
 
 The [ArrayMesh loader](../../ports/godot/array_mesh_text.honk) reads
 embedded and external text resources in formats 3 and 4. It accepts
-uncompressed version 2 triangle surfaces, including the dynamic update
+version 2 triangle surfaces, including the dynamic update
 flag. Use ResourceSaver field types, finite positions and UVs, and
 PackedByteArray data with bytes in [0, 255] or valid base64. Repeated
 integer fields and buffers take their last value. Indices are 16-bit through 65,536
 positions per surface and 32-bit above that. Custom channels, skinning,
-blend shapes and levels of detail are unsupported. Bounds are parsed
-but unused for culling. Use `spatial::surface_count`, `spatial::surface_get_name`
+blend shapes, levels of detail and bounds-based culling are unsupported.
+Use `spatial::surface_count`, `spatial::surface_get_name`
 and the optional final surface index of `surface_get_arrays` to inspect a mesh.
+
+### Attribute compression
+
+Use `Mesh.ARRAY_FLAG_COMPRESS_ATTRIBUTES` in Godot or pass `true` as the
+last argument of `add_mesh_from_arrays` or `add_surface_from_arrays`.
+[Compressed surfaces](../../ports/godot/mesh_compression.honk) retain
+16-bit positions and UVs. The vertex shader reads bounds and UV scales
+through `gpu::ReadStorage`. Tangents require normals. Their frame uses
+an octahedral axis and a 16-bit angle including handedness.
+
+As in Godot 4.7.2, a compressed surface without normals renders but
+returns an empty position channel in `surface_get_arrays`. Keep the
+original positions if you need them. Use finite bounding extents and
+UV scales. Rotations near quantization boundaries may round differently.
 
 ## Materials
 
@@ -99,11 +113,11 @@ py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-godot.exe --godot buil
 The [mesh comparison](../../ports/godot/mesh_3d_fingerprint.py) uses Godot
 4.7.2 mobile, `honkc --trust=unverified` and `spirv-val` on Windows x64.
 On Intel Iris Xe and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`,
-438 offscreen 48×32 RGBA8 frames, 2,141 programmatic surface readbacks
-and 93 packed scene traces matched exactly. Traces include surface
+488 offscreen 48×32 RGBA8 frames, 2,187 programmatic surface readbacks
+and 97 packed scene traces matched exactly. Traces include surface
 names and arrays, shared mesh IDs, active albedo RGB and culling.
-Ten scenes use [Godot-saved meshes](../../ports/godot/save_mesh_cases.gd).
-The [cases](../../ports/godot/saved_cases.py) exercise repeated dictionary
-keys and indices 65,535 and 65,536.
+Fourteen scenes use [Godot-saved meshes](../../ports/godot/save_mesh_cases.gd),
+including [mixed compression, repeated dictionary keys and indices 65,535
+and 65,536](../../ports/godot/saved_cases.py).
 In the additional filtered midtone frame, 266 RGB channels on Iris Xe
 and 610 on GeForce differed by one code. Alpha matched exactly.

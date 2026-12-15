@@ -1,7 +1,7 @@
 // RenderingServer stores two 16-bit octahedral coordinates per direction.
 // The tangent's second coordinate also encodes its handedness.
 namespace spatial;
-import .mesh_render;
+import .mesh_compression;
 import math;
 
 fn fold_axis(x: f32, y: f32) -> f32 / {} {
@@ -115,19 +115,72 @@ fn color_byte(value: f32) -> u8 / {} {
     (clamp(value, 0.0f32, 1.0f32) as f64 * 255.0) as! u8
 }
 
-fn add_mesh_from_arrays(scene: canvas::SceneTree&, a: const MeshArrays&) -> i64 / { canvas::TransformMath } {
-    record_arrays(scene, -1, a)
+fn add_mesh_from_arrays(scene: canvas::SceneTree&, a: const MeshArrays&, compress: bool = false) -> i64 / { canvas::TransformMath } {
+    record_arrays(scene, -1, a, compress)
 }
 
-fn add_surface_from_arrays(scene: canvas::SceneTree&, id: i64, a: const MeshArrays&) -> bool / { canvas::TransformMath } {
-    id >= 0 && record_arrays(scene, id, a) >= 0
+fn add_surface_from_arrays(scene: canvas::SceneTree&, id: i64, a: const MeshArrays&, compress: bool = false) -> bool / { canvas::TransformMath } {
+    id >= 0 && record_arrays(scene, id, a, compress) >= 0
 }
 
-fn record_arrays(scene: canvas::SceneTree&, target: i64, a: const MeshArrays&) -> i64 / { canvas::TransformMath } {
+fn array_tangent(a: const MeshArrays&, i: i64) -> f32[4] / { canvas::TransformMath } {
+    if a.tangents.len > 0 {
+        return a.tangents[i] by runtime_check();
+    }
+    let n = a.normals[i] by runtime_check();
+    let t = normalize(cross([n[2], -n[0], n[1]], normalize(n)));
+    [t[0], t[1], t[2], 1]
+}
+
+fn record_compressed(scene: canvas::SceneTree&, target: i64, a: const MeshArrays&) -> i64 / { canvas::TransformMath } {
+    if (a.normals.len == 0 && a.tangents.len > 0) || !valid_triangles(a.points, a.indices) {
+        return -1;
+    }
+    let c, ok = compression_bounds(a.points, a.uv, a.uv2);
+    if !ok {
+        return -1;
+    }
+    var mesh = MeshSurface { compression: c, first_vertex: scene.mesh_positions16.len, vertices: a.points.len,
+        first_index: scene.mesh_indices.len, indices: a.indices.len, has_normal: a.normals.len > 0,
+        has_tangent: a.normals.len > 0, has_uv: a.uv.len > 0 };
+    if mesh.has_normal {
+        mesh.first_attribute = scene.mesh_axes.len;
+    }
+    if mesh.has_uv {
+        mesh.compression.first_uv = scene.mesh_uv16.len;
+    }
+    if a.uv2.len > 0 {
+        mesh.first_uv2 = scene.mesh_uv16.len + a.uv.len by runtime_check();
+    }
+    let id = record_surface(scene, target, mesh);
+    if id < 0 {
+        return -1;
+    }
+    for p, i in a.points {
+        var angle: u16 = 0;
+        if mesh.has_normal {
+            let axis, bits = compressed_frame(a.normals[i] by runtime_check(), array_tangent(a, i));
+            scene.mesh_axes.push(pack_normal(axis));
+            angle = bits;
+        }
+        scene.mesh_positions16.push(quantize_position(c, p, angle));
+    }
+    let s = c.uv_scale;
+    store_uv16(scene.mesh_uv16, a.uv, [s[0], s[1]], uv_scaled(s));
+    store_uv16(scene.mesh_uv16, a.uv2, [s[2], s[3]], uv_scaled(s));
+    scene.mesh_indices.append(a.indices);
+    id
+}
+
+fn record_arrays(scene: canvas::SceneTree&, target: i64, a: const MeshArrays&, compress: bool) -> i64 / { canvas::TransformMath } {
     if !valid_channels(a) {
         return -1;
     }
-    let id = record_triangles(scene, a.points, a.indices, target);
+    let id = if compress {
+        record_compressed(scene, target, a)
+    } else {
+        record_triangles(scene, a.points, a.indices, target)
+    };
     if id < 0 {
         return -1;
     }
@@ -136,20 +189,16 @@ fn record_arrays(scene: canvas::SceneTree&, target: i64, a: const MeshArrays&) -
     mesh.has_normal = a.normals.len > 0;
     mesh.has_tangent = mesh.has_normal || a.tangents.len > 0;
     mesh.has_uv = a.uv.len > 0;
-    if mesh.has_tangent || mesh.has_uv {
+    if !compress && (mesh.has_tangent || mesh.has_uv) {
         mesh.first_attribute = scene.mesh_attributes.len;
         for i in 0..a.points.len {
             var attr = PackedAttributes { normal: 0, tangent: 0, uv: [0; 2] };
             if mesh.has_normal {
                 let n = a.normals[i] by runtime_check();
                 attr.normal = pack_normal(n);
-                if a.tangents.len == 0 {
-                    let t = normalize(cross([n[2], -n[0], n[1]], normalize(n)));
-                    attr.tangent = pack_tangent(t, 1);
-                }
             }
-            if a.tangents.len > 0 {
-                let t = a.tangents[i] by runtime_check();
+            if mesh.has_tangent {
+                let t = array_tangent(a, i);
                 attr.tangent = pack_tangent([t[0], t[1], t[2]], t[3]);
             }
             if mesh.has_uv {
@@ -164,7 +213,7 @@ fn record_arrays(scene: canvas::SceneTree&, target: i64, a: const MeshArrays&) -
             scene.mesh_colors.push([color_byte(c[0]), color_byte(c[1]), color_byte(c[2]), color_byte(c[3])]);
         }
     }
-    if a.uv2.len > 0 {
+    if !compress && a.uv2.len > 0 {
         mesh.first_uv2 = scene.mesh_uv2.len;
         scene.mesh_uv2.append(a.uv2);
     }
@@ -179,6 +228,32 @@ fn surface_get_name(scene: const canvas::SceneTree&, id: i64, surface: i64) -> c
     }
     let s = scene.mesh_surfaces[index] by runtime_check();
     scene.names[s.name_start..s.name_start + s.name_len] by runtime_check()
+}
+
+fn read_compressed(scene: const canvas::SceneTree&, mesh: MeshSurface, out: excl MeshArrays&) / { canvas::TransformMath } {
+    let c = mesh.compression;
+    let s = c.uv_scale;
+    let scaled = uv_scaled(s);
+    for i in 0..mesh.vertices {
+        // RenderingServer::_get_array_from_surface skips assigning the
+        // position channel when a compressed surface lacks normals.
+        if mesh.has_normal {
+            let p = scene.mesh_positions16[mesh.first_vertex + i] by runtime_check();
+            out.points.push(expand_position(normalized_point(p), c.origin, c.extent));
+            let axis = scene.mesh_axes[mesh.first_attribute + i] by runtime_check();
+            let n, t = expand_frame(decode_direction(unpack_pair(axis)), p[3]);
+            out.normals.push(n);
+            out.tangents.push(t);
+        }
+        if mesh.has_uv {
+            let uv = scene.mesh_uv16[c.first_uv + i] by runtime_check();
+            out.uv.push(expand_uv16(uv, [s[0], s[1]], scaled));
+        }
+        if mesh.first_uv2 >= 0 {
+            let uv = scene.mesh_uv16[mesh.first_uv2 + i] by runtime_check();
+            out.uv2.push(expand_uv16(uv, [s[2], s[3]], scaled));
+        }
+    }
 }
 
 // Replace the output on a valid ID. Position-only ArrayMeshes leave
@@ -196,9 +271,13 @@ fn surface_get_arrays(scene: const canvas::SceneTree&, id: i64, out: excl MeshAr
     out.colors.clear();
     out.uv.clear();
     out.uv2.clear();
-    out.points.append(scene.mesh_points[mesh.first_vertex..mesh.first_vertex + mesh.vertices] by runtime_check());
+    if mesh.compression.enabled {
+        read_compressed(scene, mesh, excl out);
+    } else {
+        out.points.append(scene.mesh_points[mesh.first_vertex..mesh.first_vertex + mesh.vertices] by runtime_check());
+    }
     out.indices.append(scene.mesh_indices[mesh.first_index..mesh.first_index + mesh.indices] by runtime_check());
-    if mesh.first_attribute >= 0 {
+    if !mesh.compression.enabled && mesh.first_attribute >= 0 {
         let first = mesh.first_attribute;
         for attr in (scene.mesh_attributes[first..first + mesh.vertices] by runtime_check()) {
             if mesh.has_normal {
@@ -218,7 +297,7 @@ fn surface_get_arrays(scene: const canvas::SceneTree&, id: i64, out: excl MeshAr
             out.colors.push([c[0] / 255.0f32, c[1] / 255.0f32, c[2] / 255.0f32, c[3] / 255.0f32]);
         }
     }
-    if mesh.first_uv2 >= 0 {
+    if !mesh.compression.enabled && mesh.first_uv2 >= 0 {
         let first = mesh.first_uv2;
         out.uv2.append(scene.mesh_uv2[first..first + mesh.vertices] by runtime_check());
     }

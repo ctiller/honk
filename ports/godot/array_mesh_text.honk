@@ -32,6 +32,7 @@ fn byte_array(r: Cursor&, out: excl u8[>..]&) / {} {
 struct SurfaceHeader {
     format: i64 = 0, points: i64 = 0, indices: i64 = 0,
     name: Text = Text {}, material: i64 = -1,
+    compression: spatial::Compression = spatial::Compression {},
 }
 
 fn saved_indices(packed: PackedScene&, h: SurfaceHeader, bytes: const u8[:]) -> bool / {} {
@@ -61,11 +62,90 @@ fn saved_indices(packed: PackedScene&, h: SurfaceHeader, bytes: const u8[:]) -> 
     true
 }
 
+fn saved_uv16(packed: PackedScene&, data: const u8[:], start: i64, stride: i64, count: i64) -> i64 / {} {
+    let first = packed.saved_uv16.len;
+    for i in 0..count {
+        let pos = start + stride * i by runtime_check();
+        let x, ok_x = binary::read_u16le(data, pos);
+        let y, ok_y = binary::read_u16le(data, pos + 2 by runtime_check());
+        packed.saved_uv16.push([x, y]);
+    }
+    first
+}
+
+fn compressed_surface(packed: PackedScene&, h: SurfaceHeader, mesh: spatial::MeshSurface&, vertices: const u8[:],
+    attributes: const u8[:], color: bool, uv2: bool) -> Error / {} {
+    if mesh.has_tangent && !mesh.has_normal {
+        return Error.Unsupported;
+    }
+    mesh.compression = h.compression;
+    mesh.compression.enabled = true;
+    mesh.has_tangent = mesh.has_normal;
+    let stride = if mesh.has_normal {
+        12
+    } else {
+        8
+    };
+    var attr_stride = 0;
+    if color {
+        attr_stride += 4;
+    }
+    if mesh.has_uv {
+        attr_stride += 4;
+    }
+    if uv2 {
+        attr_stride += 4;
+    }
+    if vertices.len != h.points * stride || attributes.len != h.points * attr_stride {
+        return Error.Syntax;
+    }
+    var v = binary::reader(vertices);
+    mesh.first_vertex = packed.saved_positions16.len;
+    for i in 0..h.points {
+        var p: u16[4] = [0; 4];
+        for j in 0..4 {
+            let value, ok = binary::read_u16le(v);
+            p[j] = value;
+        }
+        if !spatial::finite_position(mesh.compression, p) {
+            return Error.Syntax;
+        }
+        packed.saved_positions16.push(p);
+    }
+    if mesh.has_normal {
+        mesh.first_attribute = packed.saved_axes.len;
+        for i in 0..h.points {
+            let axis, ok = binary::read_u32le(v);
+            packed.saved_axes.push(axis);
+        }
+    }
+    var start = 0;
+    if color {
+        mesh.first_color = packed.saved_colors.len;
+        for i in 0..h.points {
+            var rgba: u8[4] = [0; 4];
+            for j in 0..4 {
+                rgba[j] = attributes[i * attr_stride + j] by runtime_check();
+            }
+            packed.saved_colors.push(rgba);
+        }
+        start = 4;
+    }
+    if mesh.has_uv {
+        mesh.compression.first_uv = saved_uv16(packed, attributes, start, attr_stride, h.points);
+        start += 4;
+    }
+    if uv2 {
+        mesh.first_uv2 = saved_uv16(packed, attributes, start, attr_stride, h.points);
+    }
+    packed.saved_surfaces.push(SavedSurface { geometry: mesh, material: h.material });
+    Error.Ok
+}
+
 fn decode_surface(packed: PackedScene&, h: SurfaceHeader, vertices: const u8[:], attributes: const u8[:], indices: const u8[:]) -> Error / {} {
-    // Accept ARRAY_FLAG_USE_DYNAMIC_UPDATE. Compression, skinning,
-    // custom channels and 2D positions all require other layouts.
-    let mask = h.format & 0x103f;
-    if h.format - mask != 34359738368 && h.format - mask != 34359738368 + 0x4000000 {
+    // Version 2 with optional dynamic update and attribute compression.
+    let mask = h.format & 0x2400103f;
+    if h.format - mask != 34359738368 {
         return Error.Unsupported;
     }
     if (mask & 1) == 0 || h.points == 0 || ((mask & 4096) != 0) != (h.indices > 0) {
@@ -82,6 +162,12 @@ fn decode_surface(packed: PackedScene&, h: SurfaceHeader, vertices: const u8[:],
     var mesh = spatial::MeshSurface { first_vertex: packed.saved_points.len, vertices: h.points,
         first_index: packed.saved_indices.len, indices: h.indices, name_start: h.name.start, name_len: h.name.size,
         has_normal: normal, has_tangent: tangent, has_uv: uv };
+    if !saved_indices(packed, h, indices) {
+        return Error.Syntax;
+    }
+    if (mask & 0x20000000) != 0 {
+        return compressed_surface(packed, h, mesh, vertices, attributes, color, uv2);
+    }
     var stride = 12;
     var attr_stride = 0;
     if normal {
@@ -104,7 +190,7 @@ fn decode_surface(packed: PackedScene&, h: SurfaceHeader, vertices: const u8[:],
     if normal || tangent || uv {
         mesh.first_attribute = packed.saved_attributes.len;
     }
-    if vertices.len != h.points * stride || attributes.len != h.points * attr_stride || !saved_indices(packed, h, indices) {
+    if vertices.len != h.points * stride || attributes.len != h.points * attr_stride {
         return Error.Syntax;
     }
     var v = binary::reader(vertices);
@@ -181,9 +267,12 @@ fn parse_surface(r: Cursor&, packed: PackedScene&, refs: const External[:], loca
         expect(r, ":");
         if key == "aabb" {
             let box = components(r, "AABB", 6);
+            h.compression.origin = [box[0], box[1], box[2]];
+            h.compression.extent = [box[3], box[4], box[5]];
             bounds = true;
         } else if key == "uv_scale" {
             let scale = components(r, "Vector4", 4);
+            h.compression.uv_scale = [scale[0], scale[1], scale[2], scale[3]];
         } else if key == "format" {
             h.format = surface_integer(r);
         } else if key == "primitive" {

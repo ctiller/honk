@@ -51,22 +51,29 @@ fn record_surface(scene: canvas::SceneTree&, mesh: i64, surface: MeshSurface) ->
     mesh
 }
 
-fn record_triangles(scene: canvas::SceneTree&, points: const f32[3][:], indices: const u32[:], mesh: i64 = -1) -> i64 / {} {
+fn valid_triangles(points: const f32[3][:], indices: const u32[:]) -> bool / {} {
     if points.len == 0 || points.len > 0xffffffff || indices.len > 0xffffffff || indices.len % 3 != 0
         || (indices.len == 0 && points.len % 3 != 0) {
-        return -1;
+        return false;
     }
     for p in points {
         for value in p {
             if !is_finite(value) {
-                return -1;
+                return false;
             }
         }
     }
     for i in indices {
         if i >= points.len {
-            return -1;
+            return false;
         }
+    }
+    true
+}
+
+fn record_triangles(scene: canvas::SceneTree&, points: const f32[3][:], indices: const u32[:], mesh: i64 = -1) -> i64 / {} {
+    if !valid_triangles(points, indices) {
+        return -1;
     }
     let id = record_surface(scene, mesh, MeshSurface { first_vertex: scene.mesh_points.len, vertices: points.len,
         first_index: scene.mesh_indices.len, indices: indices.len });
@@ -230,7 +237,7 @@ fn albedo_offset(scene: const canvas::SceneTree&, batch: SurfaceBatch&, id: i64)
 // for a linear tint followed by UV and sampler rows. All offsets fit
 // exactly in f32 under the 128 MiB read-storage limit.
 fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instance: MeshInstance3D,
-    transform: Transform3D, precision: ColorPrecision) -> i64 / { canvas::ColorMath } {
+    transform: Transform3D, precision: ColorPrecision, compression: Compression = Compression {}) -> i64 / { canvas::ColorMath } {
     let image = instance.image;
     let color = instance.albedo;
     let varying = image.texture >= 0 || instance.vertex_color_use_as_albedo;
@@ -247,6 +254,22 @@ fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
         }
     } else if batch.data.len > 8388608 - 4 {
         return -1;
+    }
+    // The high bit of the vertex slot marks three preceding decode rows.
+    if compression.enabled {
+        let rows = if varying {
+            9
+        } else {
+            7
+        };
+        if batch.data.len > 8388608 - rows {
+            return -1;
+        }
+        let p = compression.origin;
+        let s = compression.extent;
+        batch.data.push([p[0], p[1], p[2], 0]);
+        batch.data.push([s[0], s[1], s[2], 0]);
+        batch.data.push(compression.uv_scale);
     }
     let slot = batch.data.len;
     let b = transform.basis;
@@ -295,6 +318,23 @@ fn append_surface(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instanc
     append_geometry(scene, batch, instance, model, view, precision, scene.mesh_surfaces[index] by runtime_check())
 }
 
+fn normalized_point(p: u16[4]) -> f32[3] / {} {
+    [p[0] / 65535.0f32, p[1] / 65535.0f32, p[2] / 65535.0f32]
+}
+
+fn normalized_uv(uv: u16[2]) -> f32[2] / {} {
+    [uv[0] / 65535.0f32, uv[1] / 65535.0f32]
+}
+
+verified(abortfree) fn expand_position(point: f32[3], origin: f32[3], extent: f32[3]) -> f32[3] / {} {
+    [point[0] * extent[0] + origin[0], point[1] * extent[1] + origin[1], point[2] * extent[2] + origin[2]]
+}
+
+fn finite_position(c: Compression, p: u16[4]) -> bool / {} {
+    let v = expand_position(normalized_point(p), c.origin, c.extent);
+    is_finite(v[0]) && is_finite(v[1]) && is_finite(v[2])
+}
+
 fn append_geometry(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instance: MeshInstance3D,
     model: Transform3D, view: Transform3D, precision: ColorPrecision, mesh: MeshSurface) -> bool / { canvas::ColorMath } {
     let both = instance.cull == CullMode.Disabled;
@@ -312,22 +352,36 @@ fn append_geometry(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
         || batch.indices.len > (0xffffffff - count by runtime_check()) {
         return false;
     }
-    let slot = append_instance(scene, batch, instance, compose(view, model), precision);
+    let slot = append_instance(scene, batch, instance, compose(view, model), precision, mesh.compression);
     if slot < 0 {
         return false;
     }
     let base = batch.vertices.len as! u32;
+    let vertex_slot = if mesh.compression.enabled {
+        (slot as! u32) | 0x80000000u32
+    } else {
+        slot as! u32
+    };
     for i in 0..mesh.vertices {
-        let p = scene.mesh_points[mesh.first_vertex + i] by runtime_check();
+        let index = mesh.first_vertex + i by runtime_check();
+        let p = if mesh.compression.enabled {
+            normalized_point(scene.mesh_positions16[index] by runtime_check())
+        } else {
+            scene.mesh_points[index] by runtime_check()
+        };
         var uv: f32[2] = [0; 2];
         if mesh.has_uv {
-            uv = (scene.mesh_attributes[mesh.first_attribute + i] by runtime_check()).uv;
+            uv = if mesh.compression.enabled {
+                normalized_uv(scene.mesh_uv16[mesh.compression.first_uv + i] by runtime_check())
+            } else {
+                (scene.mesh_attributes[mesh.first_attribute + i] by runtime_check()).uv
+            };
         }
         var color: u8[4] = [255; 4];
         if mesh.first_color >= 0 {
             color = scene.mesh_colors[mesh.first_color + i] by runtime_check();
         }
-        batch.vertices.push(MeshVertex { point: p, slot: slot as! u32, uv: uv, color: color });
+        batch.vertices.push(MeshVertex { point: p, slot: vertex_slot, uv: uv, color: color });
     }
     // Either a reflected camera or a reflected instance flips winding.
     // Two reflections cancel. Normalize the submitted order

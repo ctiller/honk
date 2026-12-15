@@ -41,7 +41,8 @@ func surface(file: FileAccess, trace: FileAccess) -> ArrayMesh:
                 coords.append(Vector2(file.get_float(), file.get_float()))
             arrays[channel] = coords
     var mesh := ArrayMesh.new()
-    mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+    var flags := Mesh.ARRAY_FLAG_COMPRESS_ATTRIBUTES if mask & 32 else 0
+    mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {}, flags)
     trace_arrays(mesh, 0, trace)
     return mesh
 

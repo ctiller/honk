@@ -134,6 +134,7 @@ def geometry(corpus, data):
                 continue
             saved = label.startswith("saved-")
             large = label == "saved-large"
+            hybrid = label.startswith("saved-hybrid")
             surfaces, = read("<I")
             if surfaces != (2 if large else 4 if saved else 1):
                 raise AssertionError(f"bad surface count in {label}")
@@ -150,18 +151,20 @@ def geometry(corpus, data):
                 if name != expected:
                     raise AssertionError(f"bad surface name in {label}: {name!r}")
                 points, count, normals, tangents, colors, uv, uv2 = read("<7I")
-                if not 0 < points <= 1048576 or count > points * 6 or count % 3:
+                no_readback = (label.startswith("saved-compressed") and i == 0) or (
+                    (hybrid or label.startswith("saved-compressed")) and i == 2)
+                if (not no_readback and not 0 < points <= 1048576) or count > points * 6 or count % 3:
                     raise AssertionError(f"bad surface in {label}")
                 if saved:
-                    n = 65536 + i if large else 3
-                    directions = 3 if not large and i & 1 else 0
-                    attrs = 3 if not large and i & 2 else 0
+                    n = 65536 + i if large else 6 if hybrid and i == 3 else 3
+                    directions = n if not large and i & 1 else 0
+                    attrs = n if not large and i & 2 else 0
                     if (points, count, normals, tangents, colors, uv, uv2) != (
-                            n, 3 if large else directions, directions, directions, attrs, attrs, attrs):
+                            0 if no_readback else n, 3 if large or directions else 0, directions, directions, attrs, attrs, attrs):
                         raise AssertionError(f"missing saved channel in {label} surface {i}")
                 elif not count or (normals, tangents, colors, uv) != (points, points, 0, points):
                     raise AssertionError(f"bad primitive channels in {label}")
-                if uv2 not in (0, points) or ("-uv2" in label and not uv2):
+                if (not no_readback and uv2 not in (0, points)) or ("-uv2" in label and not uv2):
                     raise AssertionError(f"bad UV2 count in {label}: {uv2}")
                 if label == "SphereMesh-toggle" and uv2:
                     raise AssertionError("disabling UV2 left a stale channel")

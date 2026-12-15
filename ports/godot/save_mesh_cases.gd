@@ -6,6 +6,8 @@ func save(mesh: ArrayMesh, label: String) -> bool:
 
 func _initialize():
     var mesh := ArrayMesh.new()
+    var compressed := ArrayMesh.new()
+    var hybrid := ArrayMesh.new()
     for i in 4:
         var a := []
         a.resize(Mesh.ARRAY_MAX)
@@ -26,7 +28,21 @@ func _initialize():
         mat.vertex_color_use_as_albedo = (i & 2) != 0
         mesh.surface_set_material(i, mat)
         mesh.surface_set_name(i, "Face %d" % i)
-    if not save(mesh, "numeric"):
+        var flags := Mesh.ARRAY_FLAG_COMPRESS_ATTRIBUTES
+        compressed.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, a, [], {}, flags)
+        if i == 3:
+            # Six vertices force format 4. Reference the second triple.
+            a[Mesh.ARRAY_TANGENT] = PackedFloat32Array([1, 0, 0, -1, 0, 1, 0, 1, 0, 0, 1, -1])
+            for k in [Mesh.ARRAY_VERTEX, Mesh.ARRAY_NORMAL, Mesh.ARRAY_TANGENT, Mesh.ARRAY_COLOR,
+                    Mesh.ARRAY_TEX_UV, Mesh.ARRAY_TEX_UV2]:
+                a[k] = a[k] + a[k]
+            a[Mesh.ARRAY_INDEX] = PackedInt32Array([4, 5, 3])
+        hybrid.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, a, [], {},
+            flags | Mesh.ARRAY_FLAG_USE_DYNAMIC_UPDATE if i >= 2 else 0)
+        for target in [compressed, hybrid]:
+            target.surface_set_material(i, mat)
+            target.surface_set_name(i, mesh.surface_get_name(i))
+    if not save(mesh, "numeric") or not save(compressed, "compressed") or not save(hybrid, "hybrid"):
         quit(1)
         return
     # Exercise both sides of the 16-bit index limit and format 4.

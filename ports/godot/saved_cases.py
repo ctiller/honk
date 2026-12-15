@@ -41,6 +41,14 @@ texture_filter = 0
         corpus[name] = packed(name + ".tscn")
 
     add("numeric", external + camera + mesh + attach)
+    for kind in ("compressed", "hybrid"):
+        resource = (folder / f"{kind}.tres").read_text(encoding="utf-8")
+        if ('PackedByteArray("' in resource) != (kind == "hybrid"):
+            raise AssertionError(f"unexpected encoding for {kind}")
+        source = external.replace("numeric", kind)
+        add(kind, source + camera + mesh + attach)
+        add(kind + "-texture", source + texture + camera + mesh + attach +
+            'surface_material_override/3 = SubResource("tex")\n')
     add("large", external.replace("numeric", "large").replace("ArrayMesh", "Mesh") + camera + mesh + attach)
     inline = numeric.split("\n", 1)[1].replace("[resource]", '[sub_resource type="ArrayMesh" id="m"]')
     add("inline", inline + "\n" + camera + mesh + 'mesh = SubResource("m")\n')
@@ -70,6 +78,10 @@ texture_filter = 0
 def validate_saved(frames):
     base = frames["saved-numeric"]
     slot = frames["saved-slot"]
+    if frames["saved-compressed"] != frames["saved-hybrid"] or frames["saved-compressed-texture"] != frames["saved-hybrid-texture"]:
+        raise AssertionError("compressed surface sharing or vertex layout changed pixels")
+    if frames["saved-compressed"] == frames["saved-compressed-texture"]:
+        raise AssertionError("missing compressed texture")
     if any(frames[f"saved-{k}"] != base for k in ("inline", "repeated", "clear", "replace")):
         raise AssertionError("inline geometry or cleared override changed the mesh")
     if slot != frames["saved-reset"] or slot == base or frames["saved-texture"] == base:
