@@ -12,9 +12,12 @@ uses `graphics::Graphics`.
 ## Surfaces
 
 Create a scene-local [ArrayMesh](../../ports/godot/mesh_render.honk) with
-`spatial::add_mesh(scene, points, indices)`. Supply finite local xyz positions
-and zero-based u32 triangle indices. Invalid input returns -1. Share the
-returned ID between instances. Pass `spatial::mesh_node(instance)` to
+`spatial::add_mesh(scene, points, indices)` for indexed positions or
+`spatial::add_mesh_from_arrays(scene, arrays)` for a `MeshArrays` surface.
+Use finite local xyz positions and zero-based u32 triangle indices.
+An empty index array in `MeshArrays` groups consecutive vertices into
+triangles. Optional arrays need one finite entry per vertex. Invalid input
+returns -1. Share the ID between instances. Pass `spatial::mesh_node(instance)` to
 `spatial::create` and attach with `canvas::add_child`. Update the resource
 ID, opaque sRGB albedo, texture or cull mode with `spatial::set_instance`.
 Mesh ID -1 removes the surface without detaching the node.
@@ -33,9 +36,14 @@ need positive radius and rings. Capsule height must cover the diameter.
 Text assignments adjust the other dimension in order.
 
 [`spatial::surface_get_arrays`](../../ports/godot/mesh_attributes.honk)
-fills `MeshArrays` with positions and indices. Primitives add normals,
-signed tangents, UVs and optional [UV2](../../ports/godot/lightmap_uv.honk)
+fills `MeshArrays` with positions, indices and available channels.
+Normals and signed tangents use octahedral packing. Normals without
+tangents generate them automatically. Colors clamp to [0, 1] and
+truncate to RGBA8. UV and UV2 retain binary32 precision.
+Primitives include normals, tangents, UV and optional [UV2](../../ports/godot/lightmap_uv.honk)
 via `add_uv2` and `uv2_padding` at the default texel size of 0.2.
+Custom arrays are available programmatically. Serialized ArrayMesh
+surfaces and multiple surfaces per mesh are unsupported.
 
 ## Materials
 
@@ -51,6 +59,10 @@ The defaults are 3 and `texture_repeat = true`. Disabling repeat clamps
 to edges. The x and y components of `uv1_scale` and `uv1_offset` apply
 to primary UVs before perspective interpolation. Position-only meshes
 start at UV (0, 0). Opaque materials ignore texture and tint alpha.
+
+`vertex_color_use_as_albedo` multiplies texture and tint by interpolated
+vertex RGB. Missing colors default to white. `vertex_color_is_srgb`
+decodes RGB before interpolation. Both properties default to false.
 
 For direct use, pass a [scene texture ID](../../ports/godot/scene_texture.honk)
 in `MeshInstance3D.image` with `spatial::AlbedoTexture`. Supply normalized
@@ -73,8 +85,9 @@ py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-godot.exe --godot buil
 The [mesh comparison](../../ports/godot/mesh_3d_fingerprint.py) uses Godot
 4.7.2 mobile, `honkc --trust=unverified` and `spirv-val` on Windows x64.
 On Intel Iris Xe and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`,
-376 offscreen 48×32 RGBA8 frames and all 83 packed scene traces matched
-exactly. Traces include surface arrays, shared mesh IDs, active albedo
+428 offscreen 48×32 RGBA8 frames, all 2,141 programmatic surface
+readbacks and all 83 packed scene traces matched exactly. Packed
+traces include surface arrays, shared mesh IDs, active albedo
 RGB and culling. In the additional filtered midtone frame, 266 RGB
 channels on Iris Xe and 610 on GeForce differed by one code. Alpha
 matched exactly.

@@ -1,4 +1,4 @@
-# Read identical indexed surfaces and transforms into Godot's 3D renderer.
+# Read identical triangle surfaces and transforms into Godot's 3D renderer.
 extends SceneTree
 
 func _initialize():
@@ -7,9 +7,10 @@ func _initialize():
 func vector(file: FileAccess) -> Vector3:
     return Vector3(file.get_float(), file.get_float(), file.get_float())
 
-func surface(file: FileAccess) -> ArrayMesh:
+func surface(file: FileAccess, trace: FileAccess) -> ArrayMesh:
     var vertices := file.get_32()
     var count := file.get_32()
+    var mask := file.get_32()
     var points := PackedVector3Array()
     var order := PackedInt32Array()
     for i in vertices:
@@ -19,9 +20,41 @@ func surface(file: FileAccess) -> ArrayMesh:
     var arrays := []
     arrays.resize(Mesh.ARRAY_MAX)
     arrays[Mesh.ARRAY_VERTEX] = points
-    arrays[Mesh.ARRAY_INDEX] = order
+    if count:
+        arrays[Mesh.ARRAY_INDEX] = order
+    if mask & 1:
+        var normals := PackedVector3Array()
+        for i in vertices:
+            normals.append(vector(file))
+        arrays[Mesh.ARRAY_NORMAL] = normals
+    if mask & 2:
+        arrays[Mesh.ARRAY_TANGENT] = file.get_buffer(16 * vertices).to_float32_array()
+    if mask & 4:
+        var colors := PackedColorArray()
+        for i in vertices:
+            colors.append(Color(file.get_float(), file.get_float(), file.get_float(), file.get_float()))
+        arrays[Mesh.ARRAY_COLOR] = colors
+    for channel in [Mesh.ARRAY_TEX_UV, Mesh.ARRAY_TEX_UV2]:
+        if mask & (8 if channel == Mesh.ARRAY_TEX_UV else 16):
+            var coords := PackedVector2Array()
+            for i in vertices:
+                coords.append(Vector2(file.get_float(), file.get_float()))
+            arrays[channel] = coords
     var mesh := ArrayMesh.new()
     mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+    var result := mesh.surface_get_arrays(0)
+    var channels := [Mesh.ARRAY_VERTEX, Mesh.ARRAY_INDEX, Mesh.ARRAY_NORMAL, Mesh.ARRAY_TANGENT,
+        Mesh.ARRAY_COLOR, Mesh.ARRAY_TEX_UV, Mesh.ARRAY_TEX_UV2]
+    for k in channels:
+        if result[k] == null:
+            trace.store_32(0)
+        elif k == Mesh.ARRAY_TANGENT:
+            trace.store_32(result[k].size() / 4)
+        else:
+            trace.store_32(result[k].size())
+    for k in channels:
+        if result[k] != null:
+            trace.store_buffer(result[k].to_byte_array())
     return mesh
 
 func instance(file: FileAccess, stage: Node3D, meshes: Array[ArrayMesh]):
@@ -32,6 +65,12 @@ func instance(file: FileAccess, stage: Node3D, meshes: Array[ArrayMesh]):
     material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
     material.cull_mode = file.get_32()
     obj.visible = file.get_32() == 0
+    var flags := file.get_32()
+    material.vertex_color_use_as_albedo = (flags & 1) != 0
+    material.vertex_color_is_srgb = (flags & 2) != 0
+    if flags & 4:
+        material.albedo_texture = load("res://grid.png")
+        material.texture_filter = BaseMaterial3D.TEXTURE_FILTER_NEAREST
     var color := vector(file)
     material.albedo_color = Color(color.x, color.y, color.z)
     obj.material_override = material
@@ -79,6 +118,7 @@ func run():
     var file := FileAccess.open("res://mesh.bin", FileAccess.READ)
     var out := FileAccess.open("res://godot.bin", FileAccess.WRITE)
     var trace := FileAccess.open("res://godot-geometry.bin", FileAccess.WRITE)
+    var arrays := FileAccess.open("res://godot-arrays.bin", FileAccess.WRITE)
     file.get_32() # Native loader device index, selected independently by name.
     var packed: PackedScene = load("res://meshes.tscn")
     for frame in file.get_32():
@@ -109,7 +149,7 @@ func run():
             var objects := file.get_32()
             var meshes: Array[ArrayMesh] = []
             for i in surfaces:
-                meshes.append(surface(file))
+                meshes.append(surface(file, arrays))
             for i in objects:
                 instance(file, stage, meshes)
         await RenderingServer.frame_post_draw
@@ -119,4 +159,5 @@ func run():
         viewport.free()
     out.close()
     trace.close()
+    arrays.close()
     quit(int(file.get_position() != file.get_length()))

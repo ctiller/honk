@@ -6,7 +6,15 @@ import std.graphics;
 import math;
 
 fn add_mesh(scene: canvas::SceneTree&, points: const f32[3][:], indices: const u32[:]) -> i64 / {} {
-    if points.len == 0 || points.len > 0xffffffff || indices.len == 0 || indices.len > 0xffffffff || indices.len % 3 != 0 {
+    if indices.len == 0 {
+        return -1;
+    }
+    record_triangles(scene, points, indices)
+}
+
+fn record_triangles(scene: canvas::SceneTree&, points: const f32[3][:], indices: const u32[:]) -> i64 / {} {
+    if points.len == 0 || points.len > 0xffffffff || indices.len > 0xffffffff || indices.len % 3 != 0
+        || (indices.len == 0 && points.len % 3 != 0) {
         return -1;
     }
     for p in points {
@@ -40,7 +48,7 @@ fn set_instance(scene: canvas::SceneTree&, id: i64, instance: MeshInstance3D) ->
     true
 }
 
-struct MeshVertex { point: f32[3], slot: u32, uv: f32[2] }
+struct MeshVertex { point: f32[3], slot: u32, uv: f32[2], color: u8[4] }
 root struct SurfaceBatch {
     data: f32[4][>..] = [],
     textures: i64[>..] = [],
@@ -82,19 +90,24 @@ fn mobile_channel(value: f32, precision: ColorPrecision) -> f32 / { canvas::Colo
     return canvas::gradient_srgb(packed / 511.5f32);
 }
 
-// Store each image once, in linear light, together with one shared
-// transfer table for converting mobile RGB10 codes back to sRGB.
-fn albedo_offset(scene: const canvas::SceneTree&, batch: SurfaceBatch&, id: i64) -> i64 / { canvas::ColorMath } {
+// The first component encodes mobile RGB10, the second decodes
+// vertex sRGB8. The table is shared across the entire draw.
+fn color_table(batch: SurfaceBatch&) -> bool / { canvas::ColorMath } {
     if batch.table < 0 {
         if batch.data.len > 8388608 - 513 {
-            return -1;
+            return false;
         }
         batch.table = batch.data.len;
         for code in 0..513 {
             let value = canvas::gradient_srgb(code / 511.5f32);
-            batch.data.push([value, value, value, 1]);
+            let linear = canvas::gradient_linear(min(code, 255) / 255.0f32);
+            batch.data.push([value, linear, 0, 0]);
         }
     }
+    true
+}
+
+fn albedo_offset(scene: const canvas::SceneTree&, batch: SurfaceBatch&, id: i64) -> i64 / { canvas::ColorMath } {
     batch.textures.resize(scene.textures.len, -1) by runtime_check();
     let previous = batch.textures[id] by runtime_check();
     if previous >= 0 {
@@ -127,9 +140,15 @@ fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
     transform: Transform3D, precision: ColorPrecision) -> i64 / { canvas::ColorMath } {
     let image = instance.image;
     let color = instance.albedo;
-    var offset = -1;
-    if image.texture >= 0 {
-        offset = albedo_offset(scene, batch, image.texture);
+    let varying = image.texture >= 0 || instance.vertex_color_use_as_albedo;
+    var offset = 0;
+    if varying {
+        if !color_table(batch) {
+            return -1;
+        }
+        if image.texture >= 0 {
+            offset = albedo_offset(scene, batch, image.texture);
+        }
         if offset < 0 || batch.data.len > 8388608 - 6 {
             return -1;
         }
@@ -141,17 +160,27 @@ fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
     for i in 0..3 {
         batch.data.push([b.x[i], b.y[i], b.z[i], transform.origin[i]]);
     }
-    if image.texture < 0 {
+    if !varying {
         batch.data.push([mobile_channel(color[0], precision), mobile_channel(color[1], precision), mobile_channel(color[2], precision), 0]);
     } else {
-        let extent = (scene.textures[image.texture] by runtime_check()).image;
-        var mode = if image.linear {
-            2u32
-        } else {
-            1u32
-        };
-        if image.repeat {
-            mode = mode | 4u32;
+        var extent: u32[3] = [0; 3];
+        var mode: u32 = 0;
+        if image.texture >= 0 {
+            extent = (scene.textures[image.texture] by runtime_check()).image;
+            mode = if image.linear {
+                2u32
+            } else {
+                1u32
+            };
+            if image.repeat {
+                mode = mode | 4u32;
+            }
+        }
+        if instance.vertex_color_use_as_albedo {
+            mode = mode | 32u32;
+            if instance.vertex_color_is_srgb {
+                mode = mode | 64u32;
+            }
         }
         if precision == ColorPrecision.Fraction4 {
             mode = mode | 16u32;
@@ -168,10 +197,15 @@ fn append_surface(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instanc
     model: Transform3D, view: Transform3D, precision: ColorPrecision) -> bool / { canvas::ColorMath } {
     let mesh = scene.meshes[instance.mesh] by runtime_check();
     let both = instance.cull == CullMode.Disabled;
-    let count = if both {
-        mesh.indices * 2 by runtime_check()
+    let elements = if mesh.indices == 0 {
+        mesh.vertices
     } else {
         mesh.indices
+    };
+    let count = if both {
+        elements * 2 by runtime_check()
+    } else {
+        elements
     };
     if batch.vertices.len > (0xffffffff - mesh.vertices by runtime_check())
         || batch.indices.len > (0xffffffff - count by runtime_check()) {
@@ -185,10 +219,14 @@ fn append_surface(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instanc
     for i in 0..mesh.vertices {
         let p = scene.mesh_points[mesh.first_vertex + i] by runtime_check();
         var uv: f32[2] = [0; 2];
-        if mesh.first_attribute >= 0 {
+        if mesh.has_uv {
             uv = (scene.mesh_attributes[mesh.first_attribute + i] by runtime_check()).uv;
         }
-        batch.vertices.push(MeshVertex { point: p, slot: slot as! u32, uv: uv });
+        var color: u8[4] = [255; 4];
+        if mesh.first_color >= 0 {
+            color = scene.mesh_colors[mesh.first_color + i] by runtime_check();
+        }
+        batch.vertices.push(MeshVertex { point: p, slot: slot as! u32, uv: uv, color: color });
     }
     // Either a reflected camera or a reflected instance flips winding.
     // Two reflections cancel. Normalize the submitted order
@@ -196,11 +234,16 @@ fn append_surface(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instanc
     let mirrored = (determinant(model.basis) < 0) != (determinant(view.basis) < 0);
     let reverse = mirrored != (instance.cull == CullMode.Front);
     let order = scene.mesh_indices[mesh.first_index..mesh.first_index + mesh.indices] by runtime_check();
-    for i in 0..order.len / 3 {
+    for i in 0..elements / 3 {
         let start = i * 3 by runtime_check();
-        let a = base + (order[start] by runtime_check());
-        let b = base + (order[start + 1] by runtime_check());
-        let c = base + (order[start + 2] by runtime_check());
+        var a = base + (start as! u32);
+        var b = a + 1u32;
+        var c = a + 2u32;
+        if order.len > 0 {
+            a = base + (order[start] by runtime_check());
+            b = base + (order[start + 1] by runtime_check());
+            c = base + (order[start + 2] by runtime_check());
+        }
         if !reverse || both {
             batch.indices.append([a, b, c]);
         }
@@ -256,8 +299,9 @@ fn render_scene(shaders: canvas::Shaders, scene: canvas::SceneTree&, width: u32,
         graphics::VertexAttribute { location: 0, offset: 0, format: graphics::VertexFormat.Float3 },
         graphics::VertexAttribute { location: 1, offset: 12, format: graphics::VertexFormat.Uint },
         graphics::VertexAttribute { location: 2, offset: 16, format: graphics::VertexFormat.Float2 },
+        graphics::VertexAttribute { location: 3, offset: 24, format: graphics::VertexFormat.Rgba8Unorm },
     ];
-    let vertices = graphics::VertexStream { data: bytes_of(batch.vertices), stride: 24, attributes: attributes };
+    let vertices = graphics::VertexStream { data: bytes_of(batch.vertices), stride: 28, attributes: attributes };
     let indices = graphics::IndexStream { data: bytes_of(batch.indices), format: graphics::IndexFormat.Uint32 };
     let params = [projection];
     let draw = graphics::Draw { width: width, height: height,
