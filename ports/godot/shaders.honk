@@ -27,7 +27,7 @@ verified(abortfree) program canvas_vertex<S: gpu::ReadStorage<f32[4]>, U: gpu::U
         canvas::xform(view, point)
     };
     // Godot adds 1e-5 to normalized UVs after snapping.
-    let coords: f32[2] = if snapping && (image[3] & 256u32) == 0u32 {
+    let coords: f32[2] = if snapping && (image[3] & (256u32 | 16384u32)) == 0u32 {
         [uv[0] + 0.00001f32, uv[1] + 0.00001f32]
     } else {
         uv
@@ -361,6 +361,94 @@ verified(abortfree) fn atlas_tile(pixel: f32, origin: f32, length: f32, extent: 
     let step = 1.0f32 / width;
     origin * step + fraction * (length * step)
 }
+// The full-product device uses an approximate reciprocal. A Newton
+// step with a fused residual rounds the multiplier before the product.
+// This can put an exact tile boundary just below the next repeat.
+verified(abortfree) fn patch_ratio(distance: f32, area: f32, fixed: u32) -> f32 / {} {
+    if fixed == 0u32 {
+        let r = 1.0f32 / area;
+        let inverse = r * canvas::vertex_dot(-area, r, 1.0f32, 2.0f32);
+        return distance * inverse;
+    }
+    distance * (1.0f32 / area)
+}
+
+// The two end strips stay in local pixels. Tile Fit rounds the repeat
+// count to the nearest whole tile, then scales every tile equally.
+struct PatchSample { uv: f32, middle: bool }
+verified(abortfree) fn patch_sample(pixel: f32, size: f32, begin: f32, end: f32,
+    origin: f32, length: f32, width: u32, tile: bool, fit: bool, fixed: u32) -> PatchSample / {} {
+    let unit = 1.0f32 / length;
+    // Godot passes the reciprocal source size. On the full-product
+    // profile approximate the device's second reciprocal by reflecting
+    // the rounding error across the exact quotient. The extra residual
+    // matters when the two borders consume the entire source.
+    let extent = if fixed == 0u32 {
+        let exact = 1.0f32 / unit;
+        let error = canvas::vertex_dot(exact, unit, -1.0f32, 1.0f32);
+        exact - (exact * error) * 2.0f32
+    } else {
+        length
+    };
+    var middle = false;
+    var pos = pixel;
+    if pixel >= begin {
+        if pixel >= size - end {
+            pos = extent - (size - pixel);
+        } else {
+            middle = true;
+            let source = extent - begin - end;
+            let area = size - begin - end;
+            let distance = pixel - begin;
+            if tile {
+                // Both adapters address the first texel on an axis
+                // where the repeat period vanishes.
+                if source == 0.0f32 {
+                    return PatchSample { uv: 0.0f32, middle: true };
+                }
+                let turns = distance / source;
+                var whole: f32 = turns as! i32;
+                if turns < whole {
+                    whole = whole - 1.0f32;
+                }
+                pos = begin + (distance - whole * source);
+            } else {
+                var ratio = patch_ratio(distance, area, fixed);
+                if fit {
+                    let span: f32 = if source > 0.0000001f32 {
+                        source
+                    } else {
+                        0.0000001f32
+                    };
+                    let count: f32 = (patch_ratio(area, span, fixed) + 0.5f32) as! u32;
+                    if count > 1.0f32 {
+                        ratio = ratio * count;
+                    }
+                    let offset: f32 = ratio as! u32;
+                    ratio = ratio - offset;
+                }
+                if fixed != 0u32 {
+                    pos = begin + ratio * source;
+                } else if fit || source > 0.0f32 {
+                    pos = canvas::vertex_dot(ratio, source, begin, 1.0f32);
+                } else {
+                    // Keep the sign of a collapsed or reversed span
+                    // through the last multiply and addition.
+                    let scale = patch_ratio(source, area, fixed);
+                    pos = canvas::vertex_dot(distance, scale, begin, 1.0f32);
+                }
+            }
+        }
+    }
+    let pixels: f32 = width;
+    let step = 1.0f32 / pixels;
+    let normalized = if fixed == 0u32 {
+        canvas::vertex_dot(pos * unit, length * step, origin, step)
+    } else {
+        pos * unit * (length * step) + origin * step
+    };
+    PatchSample { uv: normalized, middle: middle }
+}
 verified(abortfree) fn lit_channel(value: f32, diffuse: f32, energy: f32, mode: u32, place: u32, incidence: f32) -> f32 / {} {
     // Preserve the low product in a mapped light's accumulation.
     if incidence != 1.0f32 && (mode == place || mode == place * 2u32) {
@@ -518,7 +606,7 @@ verified(abortfree) fn illuminate(data: const f32[4][:], lighting: canvas::Light
 verified(abortfree) program canvas_fragment<S: gpu::ReadStorage<f32[4]>, U: gpu::Uniform<canvas::Uniforms>>(
     color: f32[4], uv: f32[2], image: u32[4], bounds: f32[4], slot: u32, points: u32, pixel: f32[2]) -> f32[4] / { U, S } {
     let params = U::get();
-    let tint = canvas::multiply(color, params.tint);
+    let base = canvas::multiply(color, params.tint);
     let texels = S::slice();
     let modulation = if slot == 0u32 {
         params.modulation
@@ -533,15 +621,27 @@ verified(abortfree) program canvas_fragment<S: gpu::ReadStorage<f32[4]>, U: gpu:
         image[3]
     };
     if image[1] == 0u32 {
-        return illuminate(texels, params.lighting, slot, mode, tint, modulation, points, pixel, params.fixed_weights, uv);
+        return illuminate(texels, params.lighting, slot, mode, base, modulation, points, pixel, params.fixed_weights, uv);
     }
-    let coords: f32[2] = if (image[3] & 256u32) != 0u32 {
-        [atlas_tile(uv[0], bounds[0], bounds[2], image[1]), atlas_tile(uv[1], bounds[1], bounds[3], image[2])]
+    var tint = base;
+    var coords = uv;
+    if (image[3] & 16384u32) != 0u32 {
+        let row = bounds[0] as! u32;
+        let margins = texel(texels, row);
+        let region = texel(texels, row + 1u32);
+        let x = patch_sample(uv[0], bounds[1], margins[0], margins[2], region[0], region[2], image[1],
+            (mode & 0x10000u32) != 0u32, (mode & 0x20000u32) != 0u32, params.fixed_weights);
+        let y = patch_sample(uv[1], bounds[2], margins[1], margins[3], region[1], region[3], image[2],
+            (mode & 0x40000u32) != 0u32, (mode & 0x80000u32) != 0u32, params.fixed_weights);
+        if x.middle && y.middle && (mode & 32768u32) != 0u32 {
+            tint = [base[0], base[1], base[2], 0.0f32];
+        }
+        coords = [x.uv, y.uv];
+    } else if (image[3] & 256u32) != 0u32 {
+        coords = [atlas_tile(uv[0], bounds[0], bounds[2], image[1]), atlas_tile(uv[1], bounds[1], bounds[3], image[2])];
     } else if (image[3] & 16u32) != 0u32 {
-        [clip_uv(uv[0], bounds[0], bounds[2]), clip_uv(uv[1], bounds[1], bounds[3])]
-    } else {
-        uv
-    };
+        coords = [clip_uv(uv[0], bounds[0], bounds[2]), clip_uv(uv[1], bounds[1], bounds[3])];
+    }
     if (image[3] & 8192u32) != 0u32 {
         return illuminate(texels, params.lighting, slot, mode, tint, modulation, points, pixel, params.fixed_weights, coords);
     }

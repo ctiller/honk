@@ -16,7 +16,7 @@ if __package__:
     from .sampling_cases import add_sampling_cases, check_sampling
     from .lighting_cases import add_lighting_cases, check_lights, add_points, check_points, write_maps, add_mapped_lights, check_mapped_lights
     from .control_cases import add_control_cases, check_controls
-    from .texture_cases import add_texture_cases, check_textures
+    from .texture_cases import add_texture_cases, check_textures, add_patches
     from .sprite_cases import add_sprite_cases, check_sprites, write_mask, check_picking
     from .nearest_cases import add_nearest_cases, check_nearest
 else:
@@ -25,7 +25,7 @@ else:
     from sampling_cases import add_sampling_cases, check_sampling
     from lighting_cases import add_lighting_cases, check_lights, add_points, check_points, write_maps, add_mapped_lights, check_mapped_lights
     from control_cases import add_control_cases, check_controls
-    from texture_cases import add_texture_cases, check_textures
+    from texture_cases import add_texture_cases, check_textures, add_patches
     from sprite_cases import add_sprite_cases, check_sprites, write_mask, check_picking
     from nearest_cases import add_nearest_cases, check_nearest
 
@@ -591,8 +591,8 @@ def cases():
     add_lighting_cases(camera)
     add_points(camera)
     add_mapped_lights(camera)
+    add_patches(camera)
     return result, frames
-
 
 def run(command, cwd):
     proc = subprocess.run(command, cwd=cwd, capture_output=True, timeout=240)

@@ -20,7 +20,8 @@ operations = ("position", "move", "reparent", "visible", "z", "y-sort", "remove"
               "filter", "repeat", "canvas-filter", "canvas-repeat", "viewport-filter", "viewport-repeat",
               "light-enabled", "energy", "light-blend", "light-layers", "light-color",
               "light-scale", "light-offset", "light-z", "light-cull", "light-mask", "light-height", "normal-map",
-              "specular-map", "specular-color", "shininess", "position-half")
+              "specular-map", "specular-color", "shininess", "position-half",
+              "patch-margin", "patch-axes", "patch-center", "patch-origin", "patch-size")
 
 
 def playback_records(corpus, data):

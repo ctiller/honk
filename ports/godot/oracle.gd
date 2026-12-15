@@ -98,7 +98,7 @@ func trace(out: FileAccess, sprite: AnimatedSprite2D):
     signals.clear()
 
 func sampler(node: Node) -> CanvasTexture:
-    if not (node is Sprite2D or node is TextureRect or node is Polygon2D or node is Line2D):
+    if not (node is Sprite2D or node is TextureRect or node is NinePatchRect or node is Polygon2D or node is Line2D):
         return null
     var texture: Texture2D = node.texture
     while texture is AtlasTexture:
@@ -223,6 +223,13 @@ func edit(file: FileAccess, items: Array, viewport: SubViewport) -> Node:
         85: sampler(node).specular_color = Color(a & 15, (a >> 4) & 15, (a >> 8) & 15, b) * 0.125
         86: sampler(node).specular_shininess = a / 1024.0
         87: node.position = Vector2(a, b) * 0.5
+        88: (node as NinePatchRect).set_patch_margin(a, b)
+        89:
+            (node as NinePatchRect).axis_stretch_horizontal = a
+            (node as NinePatchRect).axis_stretch_vertical = b
+        90: (node as NinePatchRect).draw_center = a != 0
+        91: (node as NinePatchRect).region_rect.position = Vector2(a, b) * 0.5
+        92: (node as NinePatchRect).region_rect.size = Vector2(a, b) * 0.5
         _: quit(1)
     return node
 
@@ -326,7 +333,7 @@ func channel_node(items: Array, image: Texture2D) -> int:
         return -1
     for i in items.size():
         var node = items[i]
-        if node is Sprite2D or node is TextureRect or node is Polygon2D or node is Line2D or node is PointLight2D:
+        if node is Sprite2D or node is TextureRect or node is NinePatchRect or node is Polygon2D or node is Line2D or node is PointLight2D:
             if node.texture == image:
                 return i
     return -2
