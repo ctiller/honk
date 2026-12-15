@@ -1,4 +1,4 @@
-"""Render identical ArrayMesh streams with Godot mobile and Honk Vulkan."""
+"""Render identical ArrayMesh streams and packed primitive scenes on both stacks."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -9,8 +9,10 @@ import tempfile
 
 if __package__:
     from .fingerprint import HERE, ROOT, VERSION, run
+    from .primitive_cases import add_primitives, compare_geometry
 else:
     from fingerprint import HERE, ROOT, VERSION, run
+    from primitive_cases import add_primitives, compare_geometry
 
 SIZE = 48 * 32 * 4
 RED, GREEN, BLUE = (1, 0, 0), (0, 1, 0), (0, 0, 1)
@@ -82,6 +84,8 @@ def cases():
 def reference(godot, work, index, corpus):
     output = work / "godot.bin"
     output.unlink(missing_ok=True)
+    trace = work / "godot-geometry.bin"
+    trace.unlink(missing_ok=True)
     log = run([godot, "--verbose", "--gpu-index", str(index), "--rendering-method", "mobile",
                "--rendering-driver", "vulkan", "--audio-driver", "Dummy", "--resolution", "64x64",
                "--disable-vsync", "--path", work, "--script", HERE / "mesh_3d_oracle.gd"], work).decode()
@@ -92,7 +96,7 @@ def reference(godot, work, index, corpus):
     data = output.read_bytes()
     if len(data) != SIZE * len(corpus):
         raise AssertionError("incomplete Godot readback")
-    return names[0], data, supported
+    return names[0], data, supported, trace.read_bytes()
 
 
 def validate(corpus, data):
@@ -142,24 +146,25 @@ def main():
     args = parser.parse_args()
     compiler, godot = args.honkc.resolve(), args.godot.resolve()
     corpus = cases()
-    payload = struct.pack("<I", len(corpus)) + b"".join(corpus.values())
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         if run([godot, "--version"], work).decode().strip() != VERSION:
             raise RuntimeError(f"expected Godot {VERSION}")
         shutil.copy(HERE / "fixtures/spatial/meshes.tscn", work)
+        add_primitives(work, corpus)
+        payload = struct.pack("<I", len(corpus)) + b"".join(corpus.values())
         (work / "project.godot").write_text('config_version=5\n[application]\nconfig/name="Mesh"\n')
         (work / "mesh.bin").write_bytes(bytes(4) + payload)
-        name, ref, supported = reference(godot, work, 0, corpus)
+        name, ref, supported, trace = reference(godot, work, 0, corpus)
         validate(corpus, ref)
-        references = {name: ref}
+        references = {name: (ref, trace)}
         for opt in args.opt or range(3):
             exe = work / f"mesh{opt}.exe"
             run([compiler, "build", "--trust=unverified", f"-O{opt}", "--no-debug",
                  HERE / "mesh_3d_fingerprint.honk", "-o", exe], ROOT)
             for device in args.device or (0, 1):
                 (work / "mesh.bin").write_bytes(struct.pack("<I", device) + payload)
-                for file in ("adapter.txt", "honk.bin", "vertex.spv", "fragment.spv"):
+                for file in ("adapter.txt", "honk.bin", "honk-geometry.bin", "vertex.spv", "fragment.spv"):
                     (work / file).unlink(missing_ok=True)
                 run([exe], work)
                 name = (work / "adapter.txt").read_text(encoding="utf-8")
@@ -167,16 +172,19 @@ def main():
                 if not name or len(matches) != 1:
                     raise RuntimeError(f"ambiguous or missing Godot device {name!r}")
                 if name not in references:
-                    actual, ref, _ = reference(godot, work, matches[0], corpus)
+                    actual, ref, _, trace = reference(godot, work, matches[0], corpus)
                     if actual != name:
                         raise RuntimeError(f"expected {name}, got {actual}")
                     validate(corpus, ref)
-                    references[name] = ref
+                    references[name] = (ref, trace)
                 for stage in ("vertex", "fragment"):
                     run(["spirv-val", "--target-env", "vulkan1.1", work / f"{stage}.spv"], work)
                 got = (work / "honk.bin").read_bytes()
-                compare(corpus, references[name], got)
-                print(f"PASS -O{opt} {name} {len(corpus)} frames {hashlib.sha256(got).hexdigest()}", flush=True)
+                expected, trace = references[name]
+                scenes = compare_geometry(corpus, trace, (work / "honk-geometry.bin").read_bytes())
+                compare(corpus, expected, got)
+                print(f"PASS -O{opt} {name} {len(corpus)} frames {hashlib.sha256(got).hexdigest()} "
+                      f"{scenes} geometry traces {hashlib.sha256(trace).hexdigest()}", flush=True)
 
 
 if __name__ == "__main__":

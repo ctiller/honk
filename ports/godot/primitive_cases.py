@@ -1,0 +1,148 @@
+"""Compare primitive positions, indices, sharing and active materials before pixel checks."""
+from pathlib import Path
+import shutil
+import struct
+
+HERE = Path(__file__).resolve().parent
+PACKED = 0xffffffff
+
+
+def packed(path):
+    name = ("res://primitive/" + path).encode()
+    return struct.pack("<II", PACKED, len(name)) + name
+
+
+def add_primitives(work, corpus):
+    dest = work / "primitive"
+    shutil.copytree(HERE / "fixtures/primitive", dest)
+    corpus["shared primitives"] = packed("stage.tscn")
+
+    def add(kind, label, fields="", material="", transform="rotation_degrees = Vector3(23, -31, 9)",
+            before_mesh="", view="position = Vector3(0, 0, 3)\nfov = 55"):
+        name = f"{kind}-{label}"
+        scene = f"""[gd_scene format=3]
+
+[sub_resource type="StandardMaterial3D" id="color"]
+shading_mode = 0
+albedo_color = Color(0.25, 0.5, 1, 1)
+{material}
+
+[sub_resource type="{kind}" id="shape"]
+material = SubResource("color")
+{fields}
+
+[node name="Model" type="MeshInstance3D"]
+{before_mesh}
+mesh = SubResource("shape")
+{transform}
+
+[node name="View" type="Camera3D" parent="."]
+top_level = true
+{view}
+"""
+        (dest / f"{name}.tscn").write_text(scene, encoding="utf-8")
+        corpus[name] = packed(name + ".tscn")
+
+    for kind in ("BoxMesh", "QuadMesh", "PlaneMesh", "SphereMesh", "CapsuleMesh", "CylinderMesh"):
+        add(kind, "default", material="cull_mode = 2")
+    add("BoxMesh", "grid", "size = Vector3(1.7, 1.2, 0.7)\nsubdivide_width = 4\nsubdivide_height = 2\nsubdivide_depth = 6")
+    add("BoxMesh", "inside", "flip_faces = true", "cull_mode = 1")
+    # The 18-digit mantissa rounds separately from its scale. All three
+    # components are close enough to midpoints to expose double rounding.
+    add("BoxMesh", "rounding", "size = Vector3(1.50000029802322388, 150000029802322388e-17, 1.5000002980232238899)")
+    green = """[sub_resource type="StandardMaterial3D" id="green"]
+shading_mode = 0
+albedo_color = Color(0, 1, 0, 1)"""
+    override = 'surface_material_override/0 = SubResource("green")'
+    add("BoxMesh", "early", material=green, before_mesh=override)
+    add("BoxMesh", "late", material=green, transform=override + "\nrotation_degrees = Vector3(23, -31, 9)")
+    for label, width in (("wrap", "9223372036854775808"), ("negate", "-9223372036854775809")):
+        add("QuadMesh", label, f"size = Vector2({width}, 1)", "cull_mode = 2",
+            transform="scale = Vector3(1e-19, 1, 1)")
+    add("QuadMesh", "back", "flip_faces = true", "cull_mode = 1")
+    for axis in range(3):
+        add("PlaneMesh", f"face{axis}", f"orientation = {axis}\nsize = Vector2(2.3, 1.2)\n"
+            "center_offset = Vector3(0.125, -0.25, 0.375)\nsubdivide_width = 6\nsubdivide_depth = 4", "cull_mode = 2")
+    for i, n in enumerate((3, 7, 16, 29)):
+        options = f"radial_segments = {n}\nrings = {i + 1}\n"
+        add("SphereMesh", str(n), options + "height = 1.35\nradius = 0.87")
+        add("SphereMesh", f"half{n}", options + "is_hemisphere = true\nheight = 0.8\nradius = 1.1")
+        add("CylinderMesh", str(n), options + "bottom_radius = 1.12\ntop_radius = 0.25\nheight = 1.6")
+        add("CapsuleMesh", str(n), options + "height = 2.2\nradius = 0.78")
+    add("CapsuleMesh", "clamp", "radius = 1.25\nheight = 1.75\nrings = 0")
+    add("CapsuleMesh", "extend", "height = 1.25\nradius = 1\nrings = 0")
+    add("CylinderMesh", "cone", "top_radius = 0\nbottom_radius = 1.25\nrings = 0")
+    add("CylinderMesh", "open", "cap_top = false\ncap_bottom = false\nradial_segments = 11")
+    add("CylinderMesh", "top", "cap_bottom = false\nradial_segments = 8")
+    add("CylinderMesh", "bottom", "cap_top = false\nradial_segments = 8", "cull_mode = 2")
+    # The gap exceeds the tolerance at the smaller value only.
+    pair = (1.0967199802398682, 1.0967309474945068)
+    for label, values in (("rising", pair), ("falling", pair[::-1])):
+        def twice(key, scale=1):
+            return "".join(f"{key} = {scale * value}\n" for value in values)
+
+        add("CylinderMesh", label, twice("height") + twice("top_radius") + twice("bottom_radius"))
+        add("CylinderMesh", label + "-edge", twice("height"), "cull_mode = 2", transform="",
+            view="position = Vector3(0, 0.548362, 3)\nprojection = 1\nsize = 0.0001")
+        add("SphereMesh", label, twice("height") + twice("radius"))
+        add("CapsuleMesh", label, twice("height", 4) + twice("radius"))
+
+
+def geometry(corpus, data):
+    offset = 0
+    records = {}
+
+    def read(fmt):
+        nonlocal offset
+        size = struct.calcsize(fmt)
+        if offset + size > len(data):
+            raise AssertionError(f"short geometry trace at {offset}")
+        value = struct.unpack_from(fmt, data, offset)
+        offset += size
+        return value
+
+    for label, case in corpus.items():
+        if case[:4] != struct.pack("<I", PACKED):
+            continue
+        start = offset
+        ids = []
+        resources = 0
+        while True:
+            marker, = read("<I")
+            if marker == 0:
+                break
+            key, = read("<i")
+            if marker != 1 or key < -1 or key > resources:
+                raise AssertionError(f"bad resource code in {label}")
+            ids.append(key)
+            if key == -1:
+                continue
+            r, g, b, cull = read("<3fI")
+            if cull > 2 or not all(0 <= x <= 1 for x in (r, g, b)):
+                raise AssertionError(f"bad material in {label}")
+            if key == resources:
+                resources += 1
+                points, count = read("<2I")
+                if not 0 < points <= 1048576 or not 0 < count <= points * 6 or count % 3:
+                    raise AssertionError(f"bad surface in {label}")
+                offset += points * 12
+                indices = read(f"<{count}I")
+                if max(indices) >= points:
+                    raise AssertionError(f"index outside {label}")
+        if not resources or (label == "shared primitives" and ids != [0, 0, 0, 0, -1, 1]):
+            raise AssertionError(f"{label} unexpected sharing {ids}")
+        records[label] = data[start:offset]
+    if offset != len(data):
+        raise AssertionError("extra geometry bytes")
+    return records
+
+
+def compare_geometry(corpus, expected, actual):
+    ref, got = geometry(corpus, expected), geometry(corpus, actual)
+    for label, a in ref.items():
+        b = got[label]
+        if a != b:
+            first = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+            pos = first - first % 4
+            raise AssertionError(f"{label} geometry byte {first}: Godot={a[pos:pos+4].hex()} Honk={b[pos:pos+4].hex()}")
+    return len(ref)

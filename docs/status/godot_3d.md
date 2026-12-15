@@ -25,8 +25,8 @@ Use normalized axes and finite, well-conditioned transforms.
 The graphics code is idiomatic Honk that matches Honk's specs.
 The port reads projects through `tscn::Resources`, backed by `Fs` on disk.
 `canvas::TransformMath` supplies trigonometry and square roots.
-Custom handlers now need `asin`. The Windows host handler narrows
-double-precision sine, cosine and arcsine results to binary32.
+Custom handlers need `asin` and now take binary64 angles for `sin`
+and `cos` to preserve primitive geometry. Results remain binary32.
 
 The [fingerprinter](../../ports/godot/spatial_fingerprint.py) compared
 94 streams and 33,438 node records against headless Godot 4.7.2
@@ -66,17 +66,28 @@ linear RGB10 intermediate and sRGB output once per instance. Fraction4
 models the tested GeForce device and Fraction8 the tested Iris device.
 Arbitrary colors, coplanar ties and clipping boundaries may differ.
 Only one opaque unshaded triangle surface per mesh is supported.
-Mesh resource loading, textures, lighting and shadows remain pending.
 
-The [mesh fingerprinter](../../ports/godot/mesh_3d_fingerprint.py)
-compares 294 offscreen 48×32 RGBA8 frames against Godot 4.7.2 mobile.
-They cover five views including a mirrored camera, reflected and hidden instances, near and
-far clipping, intersecting surfaces in both submission orders, shared
-meshes and a 256-step albedo ramp. The Vulkan implementation uses
-`honkc` with `--trust=unverified`. The runner requires `spirv-val` and
-matches each adapter by name before comparing bytes.
-All 294 frames matched on Intel Iris Xe and GeForce RTX 4090 Laptop
-at `-O0`, `-O1` and `-O2` on Windows x64.
+[`spatial::add_primitive`](../../ports/godot/primitive_mesh.honk) and the
+[loader](../../ports/godot/mesh_text.honk) support BoxMesh, PlaneMesh,
+QuadMesh, SphereMesh, CylinderMesh and CapsuleMesh. The limit is 1,048,576
+positions per primitive and per packed instance, counting shared meshes once.
+Use nonnegative subdivisions and at least four radial segments. Spheres
+need positive radius and rings. Capsule height must cover the diameter.
+Text assignments adjust the other dimension in order.
+
+Embedded and external StandardMaterial3D resources require `shading_mode = 0`
+when active. Use normalized albedo and disabled transparency.
+`material_override` takes priority over `surface_material_override/0`,
+then the mesh material. Assign the mesh before its surface override.
+Instances copy active materials. Normals, UVs, tangents, live material edits,
+textures, lighting and shadows remain pending.
+
+The [mesh comparison](../../ports/godot/mesh_3d_fingerprint.py) uses Godot
+4.7.2 mobile, `honkc --trust=unverified` and `spirv-val` on Windows x64.
+All 342 offscreen 48×32 RGBA8 frames and 48 packed scene traces matched
+on Intel Iris Xe and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`.
+The traces include binary32 positions, indices, shared mesh IDs, active
+albedo and culling.
 
 ## Camera3D
 
