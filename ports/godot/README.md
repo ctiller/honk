@@ -1,0 +1,57 @@
+# Godot canvas in Honk
+
+[Canvas status](../../docs/status/godot.md) lists the supported Godot
+subset, reference version, comparison results and limits.
+
+## Scene and drawing code
+
+* [SceneTree](scene.honk), [Node2D](node_2d.honk), [world transforms](world.honk)
+  [recorded drawings](scene_draw.honk) and [frame traversal](tree.honk)
+* [Parallax2D scrolling and repeat grids](parallax.honk) and [camera notifications](scroll.honk)
+* [Polygon2D meshes](polygon.honk), [triangulation](triangulate.honk) and [polygon loader](polygon_text.honk)
+* [Line2D strokes, caps and joins](line.honk) and [mesh comparisons](mesh_cases.py)
+* [Gradient textures](gradient_texture.honk) and [texture generation during loading](gradient_texture_text.honk)
+* [Curve sampling and baking](curve.honk) and [width curve loader](curve_text.honk)
+* [Gradient sampling and color math](gradient.honk), [stop ordering](gradient_sort.honk)
+  and [gradient loader](gradient_text.honk)
+* [CanvasLayer transforms and viewport following](canvas_layer.honk)
+* [DirectionalLight2D](directional.honk), [canvas shaders](shaders.honk),
+  [lighting comparisons](lighting_cases.py) and [scope](../../docs/status/canvas_lighting.md)
+* [Control and ColorRect](control.honk), [layout traversal](control_layout.honk), [property loader](control_text.honk),
+  [viewport clipping](clipping.honk), [layout traces](control_trace.honk) and [UI comparisons](control_cases.py)
+* [TextureRect sizing and drawing](texture_rect.honk), [live texture changes](scene_texture.honk),
+  [replacement cases](texture_cases.py) and [atlas tile sampling](shaders.honk)
+* [CanvasItemMaterial examples](fixtures/material) and [Vulkan blend pipelines](../../stdlib/std/graphics/vulkan/pipeline.honk)
+* [Camera2D view, limits and snapping](camera.honk)
+* [Transform math capability and host handler](transform_math.honk)
+* [AnimatedSprite2D playback](animation.honk) and [SpriteFrames loader](sprite_frames_text.honk)
+* [AtlasTexture regions](atlas.honk) and [texture reference loader](texture_text.honk)
+* [CanvasTexture and item samplers](scene_sampler.honk), [sampler traces](sampling_trace.honk)
+  and [comparisons](sampling_cases.py)
+* [PackedScene](packed_scene.honk), [resource effect](resource_loader.honk), [external resource tests](resource_cases.honk),
+  [resource names](resource_names.honk), [scalar conversions](resource_scalar.honk), [named scenes](fixtures/named),
+  [scene properties](scene_text.honk) and [variant parser](variant_text.honk)
+* [PNG textures](png.honk), [Sprite2D](sprite.honk), [bounds and opacity](sprite_query.honk),
+  [sprite comparisons](sprite_cases.py) and [canvas commands](canvas.honk)
+* [Honk shader programs](shaders.honk), [host probes](shader_probes.honk) and [shader status](../../docs/status/shaders.md)
+
+## Checks
+
+Run from the repository root on Windows x64. Use the official Godot
+4.7.2 stable console executable, a Vulkan graphics session with validation
+layers and `spirv-val` on PATH.
+
+```powershell
+build/windows-bootstrap/release/honk0.exe build honkc/main.honk -o build/honkc-godot.exe
+foreach ($test in 'tree','scene','png','loader','gradient','curve') {
+    build/honkc-godot.exe run "ports/godot/${test}_test.honk"
+}
+py ports/godot/fingerprint.py --honkc build/honkc-godot.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
+```
+
+The [fingerprinter](fingerprint.py) runs [Godot](oracle.gd) and
+[Honk](fingerprint.honk) on the same command stream and [scene files](fixtures).
+See [trace records](trace_records.py) for the variable-length data.
+Pass `--opt 1` or `--device 0` to narrow the default matrix.
+
+See the [Godot license](LICENSE.godot.txt) and [Oklab conversion license](LICENSE.ok_color.txt).

@@ -1,0 +1,264 @@
+"""Compare loaded meshes under all combinations of canvas snapping."""
+import struct
+
+
+def add_polygon_cases(camera):
+    for shape in ("concave", "gradient", "uv", "cutout", "faces", "reverse", "rotate", "linear", "offset",
+                  "internal", "modulated", "atlas", "instances", "degenerate", "point", "edge", "seam", "mirror"):
+        for flags in range(4):
+            camera(f"polygon {shape} {flags}", flags, [
+                ("position", 1, 1, -1), ("position", 1, 31, 1), ("scale", 1, -1, 1),
+                ("position", 1, 27, -2)], f"polygon_{shape}")
+
+
+def add_line_cases(camera, scene):
+    for shape in ("defaults", "sharp", "limit", "bevel", "round", "coarse", "overlap",
+                  "reversal", "duplicate", "closed", "loop", "pair", "tile", "stretch",
+                  "mirror", "seam", "plain", "atlas", "instances", "empty", "alpha"):
+        for flags in range(4):
+            camera(f"line {shape} {flags}", flags, [
+                ("position", 1, -1, 2), ("position", 1, 31, 1), ("scale", 1, -1, 1),
+                ("rotation", 1, -1, 0)], f"line_{shape}")
+
+    # Isolate the two line texture failure modes. Mirroring changes
+    # which corner receives the rounded joint weight. Six rows put
+    # rounding boundaries between representable normalized coordinates.
+    for dx, dy in ((1, 0), (0, -1), (-1, 1), (0, 0)):
+        for height in (2, 6):
+            samples = bytearray(struct.pack("<III", 5, 2, height))
+            samples.extend(bytes.fromhex("FF0000FF 00FF00FF 0000FFFF 000000FF") * (height // 2))
+            for j in range(1024):
+                x = (j % 32) * 8 + (j // 32) % 8
+                y = (j // 32) * 8
+                tie = 0.5 if j >= 512 or height == 6 else 0
+                u = dx + 0.25 + (x + tie) / 512
+                v = dy + (0.5 + (y + tie) / 256) / height
+                samples.extend(struct.pack("<ff", u, v))
+            scene(f"linear grid {dx} {dy} {height}", [bytes(samples)], filtering=2, repeat=3)
+
+    # Midpoints of consecutive bytes and a full black-to-white ramp
+    # exercise sample rounding before multiplication by a tint.
+    for width in (2, 256):
+        samples = bytearray(struct.pack("<III", 5, width, 1))
+        for i in range(width):
+            value = i * 255 // (width - 1)
+            samples.extend((value, value, value, 255))
+        for j in range(1024):
+            u = (j % 256 + 1) / 256 if width == 256 else 0.25 + (j % 256) / 512
+            samples.extend(struct.pack("<ff", u, 0.5))
+        scene(f"linear grid tint {width}", [bytes(samples)], filtering=2, mod=(1, 0.55, 0.125, 1))
+
+
+def add_gradient_cases(camera):
+    shapes = ["defaults", "single", "empty", "repeat", "unsorted", "closed", "textured", "resized",
+              "instances", "partition", "lab_bend", "lab_loop"]
+    for mode in ("linear", "constant", "cubic"):
+        shapes.extend(f"{mode}_{space}" for space in ("srgb", "linear", "oklab"))
+    for shape in shapes:
+        for flags in range(4):
+            camera(f"gradient {shape} {flags}", flags, [
+                ("position", 1, 1, 2), ("position", 1, 31, 1), ("scale", 1, -1, 1),
+                ("rotation", 1, -1, 0)], f"gradient_{shape}")
+
+
+def add_curve_cases(camera):
+    shapes = ["cubic", "bake1", "bake2", "bake5", "bake1000", "empty", "single",
+              "taper", "caps", "stretch", "tile", "boxes", "domain", "duplicate",
+              "linear", "resize", "negative", "loop", "bevel", "round", "pinch", "instances",
+              "fields", "modes", "moved", "trailing"]
+    for shape in shapes:
+        for flags in range(4):
+            camera(f"curve {shape} {flags}", flags, [
+                ("position", 1, 1, 2), ("position", 1, 31, 1), ("scale", 1, -1, 1),
+                ("rotation", 1, -1, 0)], f"curve_{shape}")
+
+
+def add_ramp_cases(camera, playback, tick):
+    shapes = [f"{fill}{repeat}" for fill in ("linear", "radial", "square", "conic") for repeat in range(3)]
+    shapes.extend(["defaults", "row", "unit", "column", "collapsed", "empty", "single",
+                   "placeholder", "null", "step", "lab", "light", "rgba", "hdr",
+                   "hdr_row", "hdr_nearest", "atlas", "shared", "polygon", "stroke"])
+    def ramp(shape):
+        for flags in range(4):
+            camera(f"ramp {shape} {flags}", flags, [
+                ("position", 1, 12, 13), ("position", 1, 21, 17), ("scale", 1, -1, 1),
+                ("rotation", 1, -1, 0)], f"ramp_{shape}")
+
+    for shape in shapes:
+        ramp(shape)
+    for snap in range(4):
+        playback("ramp_frames", "First", snap, [("play", 8, 0, "default"), tick, tick, tick], f" {snap}")
+    # Exercise rounding of the same HDR texels at two scales. Both
+    # include blended results close to a change in the green byte.
+    ramp("scaled")
+    ramp("fractional")
+    ramp("cancel")
+    ramp("rows")
+    ramp("center")
+
+
+def string_bytes(value):
+    raw = value.encode()
+    return struct.pack("<I", len(raw)) + raw
+
+
+NAMES = {
+    "atlas": {
+        "images/crop.TRES": 'Crop "A" \\ B',
+        "images/sheet.TrEs": "Sky 🌆",
+        "palette.tres": "夕焼け ; # [色]",
+    },
+    "round": {"width.tres": "Width 🖌"},
+    "row": {"row.tscn::g": "A\nB\tC", "row.tscn::t": "Mélange"},
+    "players": {"library.tres": "Sunset & sunrise", "library.tres::h": "Second frame"},
+    "scalars": {
+        f"scalars.tscn::g{i}": value for i, value in enumerate((
+            "false", "true", "<null>", "Ink", "-3", "123.2", "0.00125", "0.0", "4", "4.0",
+            "1234567890.98765", "1000000000000000.4", "My gradient", "2.0"))
+    },
+}
+NAMES["wrapper"] = NAMES["atlas"] | NAMES["row"]
+
+
+def name_record(frame, data, offset):
+    if not frame.startswith("camera named ") or len(frame.split()) != 4:
+        return 0
+    names = NAMES[frame.split()[2]]
+    expected = b"".join(map(string_bytes, names.values()))
+    if data[offset:offset + len(expected)] != expected:
+        raise AssertionError(f"wrong resource names for {frame}: {data[offset:offset + len(expected)]!r}")
+    return len(expected)
+
+
+def add_resource_cases(camera, playback, tick):
+    for shape in ("hdr", "atlas", "row", "polygon", "shared", "round"):
+        for flags in range(4):
+            start, end = ((1, 2), (31, 1)) if shape == "round" else ((12, 13), (21, 17))
+            camera(f"resource {shape} {flags}", flags, [
+                ("position", 1, *start), ("position", 1, *end), ("scale", 1, -1, 1),
+                ("rotation", 1, -1, 0)], f"resource_{shape}")
+    for snap in range(4):
+        playback("resource_frames", "First", snap, [("play", 8, 0, "default"), tick, tick, tick], f" {snap}")
+    for shape, names in NAMES.items():
+        queries = struct.pack("<I", len(names)) + b"".join(string_bytes("res://named/" + path) for path in names)
+        for flags in range(4):
+            camera(f"named {shape} {flags}", flags | 64, [
+                ("position", 1, 12, 13), ("position", 1, 21, 17), ("scale", 1, -1, 1),
+                ("rotation", 1, -1, 0)], f"named/{shape}", queries)
+
+
+def add_material_cases(camera):
+    strip = [("position", 1, 12, 13), ("position", 1, 21, 17),
+             ("scale", 1, -1, 1), ("rotation", 1, -1, 0)]
+    cases = {
+        "blend": strip, "light": strip, "shared": strip,
+        "inherit": [("reparent", 2, 4, 1), ("reparent", 3, 0, 1),
+                    ("reparent", 3, 1, 1), ("y-sort", 0, 0, 0)],
+        "layer": [("layer", 2, -1, 0), ("layer", 2, 2, 0),
+                  ("visible", 6, 0, 0), ("layer-offset", 2, 4, -3)],
+        "order": [("z", 3, 4, 0), ("z", 2, 2, 0),
+                  ("visible", 1, 0, 0), ("z", 4, -6, 0)],
+    }
+    for shape, edits in cases.items():
+        for flags in range(4):
+            camera(f"material {shape} {flags}", flags, edits, f"material/{shape}")
+
+
+def check_meshes(corpus, ref, stride):
+    # A missing dependency can yield a valid but blank scene in Godot.
+    # Every external graph must also match the embedded version frame by frame.
+    indices = {name: i for i, name in enumerate(corpus)}
+    for flags in range(4):
+        for shape, pattern in (("blend", "01234"), ("light", "01234"), ("shared", "01234"),
+                               ("inherit", "01200"), ("layer", "01034"), ("order", "01234")):
+            start = indices[f"camera material {shape} {flags}"]
+            images = [ref[j * stride + 32:(j + 1) * stride] for j in range(start, start + 5)]
+            if "".join(str(images.index(p)) for p in images) != pattern:
+                raise AssertionError(f"unexpected material edit sequence {shape} {flags}")
+            if shape in ("blend", "light"):
+                row = images[0][16 * 32 * 4:]
+                bars = [row[x * 4:x * 4 + 4] for x in range(3, 32, 5)]
+                if len(set(bars)) != 6:
+                    raise AssertionError(f"missing material modes {shape} {flags}")
+                if shape == "blend":
+                    mix, add, sub, mul, premul, replace = bars
+                    if not (add[3] > mix[3] == premul[3] > row[3] > sub[3] > mul[3]
+                            and premul[0] > mix[0] and replace == bytes([95, 63, 31, 127])):
+                        raise AssertionError("unexpected canvas blend factors")
+                elif bars[2] != row[:4] or bars[3][3] or bars[4][3] != row[3] or bars[5] != bytes([95, 63, 31, 0]):
+                    raise AssertionError("lost light-only RGB or alpha")
+    for i, frame in enumerate(corpus):
+        if frame.startswith("camera named ") and len(frame.split()) == 4:
+            if not any(ref[i * stride + 35:(i + 1) * stride:4]):
+                raise AssertionError(f"empty named scene {frame}")
+        if frame.startswith(("camera resource ", "playback First (resource_frames)")):
+            embedded = frame.replace("resource round", "curve round").replace("resource", "ramp")
+            j = indices[embedded]
+            if ref[i * stride:(i + 1) * stride] != ref[j * stride:(j + 1) * stride]:
+                raise AssertionError(f"external resources differ from {embedded}")
+    ramps = {}
+    curves = {}
+    gradients = {}
+    for i, frame in enumerate(corpus):
+        if frame.startswith("camera ramp ") and len(frame.split()) == 4:
+            pixels = ref[i * stride + 32:(i + 1) * stride]
+            if not any(pixels[3::4]):
+                raise AssertionError(f"empty gradient texture {frame}")
+            if frame.endswith(" 0"):
+                ramps[frame.split()[2]] = pixels
+        if frame.startswith("camera curve ") and len(frame.split()) == 4:
+            pixels = ref[i * stride + 32:(i + 1) * stride]
+            if any(pixels[3::4]) == frame.startswith("camera curve empty "):
+                raise AssertionError(f"unexpected curve coverage {frame}")
+            if frame.endswith(" 0"):
+                curves[frame.split()[2]] = pixels
+        if frame.startswith("camera gradient ") and len(frame.split()) == 4:
+            pixels = ref[i * stride + 32:(i + 1) * stride]
+            if not any(pixels[3::4]):
+                raise AssertionError(f"empty gradient fixture {frame}")
+            if frame.endswith(" 0"):
+                gradients[frame.split()[2]] = pixels
+        if frame.startswith("camera polygon ") and len(frame.split()) == 4:
+            pixels = ref[i * stride + 32:(i + 1) * stride]
+            if not any(pixels[3::4]):
+                raise AssertionError(f"empty polygon fixture {frame}")
+            if frame.startswith("camera polygon gradient ") and len(set(pixels[::4])) < 20:
+                raise AssertionError(f"missing vertex color interpolation {frame}")
+        if frame.startswith("camera line ") and len(frame.split()) == 4:
+            pixels = ref[i * stride + 32:(i + 1) * stride]
+            empty = frame.startswith("camera line empty ")
+            if any(pixels[3::4]) == empty:
+                raise AssertionError(f"unexpected line coverage {frame}")
+        if frame.startswith("linear grid "):
+            pixels = ref[i * stride + 32:(i + 1) * stride]
+            if min(pixels[3::4]) != 255 or len(set(pixels[::4])) < 100:
+                raise AssertionError(f"missing linear samples {frame}")
+    if ramps:
+        for name, x, y in (("cancel", 15, 15), ("rows", 16, 16), ("center", 15, 15)):
+            if ramps[name][(y * 32 + x) * 4] != 64:
+                raise AssertionError(f"lost HDR contribution in {name}")
+        for snap in range(4):
+            i = corpus.index(f"playback First (ramp_frames) {snap}")
+            a, b, c, d, e = (ref[j * stride + 32:(j + 1) * stride] for j in range(i, i + 5))
+            # At 8 fps the first tick reaches progress 1 on frame zero.
+            # The next tick emits frame_changed and switches to the HDR image.
+            if a != b or a != c or a == d or a != e:
+                raise AssertionError("gradient animation did not alternate byte and HDR frames")
+        shapes = {ramps[f"{fill}{mode}"] for fill in ("linear", "radial", "square") for mode in range(3)}
+        # Conic offsets already cover one turn, so repeat does not change this image.
+        if len(shapes) != 9 or ramps["conic0"] in shapes or len({ramps[f"conic{m}"] for m in range(3)}) != 1:
+            raise AssertionError("missing gradient fill or repeat modes")
+        if ramps["hdr"] == ramps["rgba"] or len(set(ramps["hdr"][::4])) < 100:
+            raise AssertionError("missing HDR interpolation")
+    if curves:
+        if len({curves[k] for k in ("bake1", "bake2", "bake5", "cubic", "domain")}) != 5:
+            raise AssertionError("missing curve resolution or domain effects")
+        if len({curves[k] for k in ("fields", "modes", "moved", "trailing")}) != 4:
+            raise AssertionError("missing distinct curve field edits")
+    if gradients:
+        for mode in ("linear", "constant", "cubic"):
+            images = {gradients[f"{mode}_{space}"] for space in ("srgb", "linear", "oklab")}
+            if len(images) != (1 if mode == "constant" else 3):
+                raise AssertionError(f"unexpected {mode} gradient color spaces")
+        if len({gradients[f"{mode}_srgb"] for mode in ("linear", "constant", "cubic")}) != 3:
+            raise AssertionError("missing gradient interpolation modes")
