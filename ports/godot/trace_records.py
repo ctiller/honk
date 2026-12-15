@@ -18,7 +18,8 @@ operations = ("position", "move", "reparent", "visible", "z", "y-sort", "remove"
               "stretch", "expand", "flip", "expand-size", "texture", "hframes", "vframes", "sprite-frame",
               "coords", "centered", "sprite-offset", "mirror", "region", "region-origin", "region-size", "filter-clip",
               "filter", "repeat", "canvas-filter", "canvas-repeat", "viewport-filter", "viewport-repeat",
-              "light-enabled", "energy", "light-blend", "light-layers", "light-color")
+              "light-enabled", "energy", "light-blend", "light-layers", "light-color",
+              "light-scale", "light-offset", "light-z", "light-cull", "light-mask")
 
 
 def playback_records(corpus, data):

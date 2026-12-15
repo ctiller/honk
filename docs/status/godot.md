@@ -53,7 +53,7 @@ can distort tiling. Containers, locale lookup, themes and input are unsupported.
 
 CanvasItemMaterial supports mix, add, subtract, multiply, premultiplied
 alpha and disabled blending. Items can inherit a parent's material.
-[DirectionalLight2D](canvas_lighting.md) supports flat diffuse lighting.
+[DirectionalLight2D and PointLight2D](canvas_lighting.md) support flat diffuse lighting.
 No particle animation or custom ShaderMaterial.
 
 Static Polygon2D supports concavity, indexed faces, internal vertices,
@@ -129,9 +129,9 @@ The [fingerprinter](../../ports/godot/fingerprint.py) matches GPU names
 with Godot mobile and compares four world points (local for CanvasLayer)
 and exact 32×32 RGBA8 frames. 135 playback records cover clip, frame,
 progress, speed, playing flag and signals at 125 ms ticks and between edits.
-10,355 camera records track selection,
+10,532 camera records track selection,
 canvas transform, center and four screen points after scrolling,
-including 86 lighting, 258 sprite edit, 120 material, 325 layer, 360 polygon, 840 gradient
+including 263 lighting, 258 sprite edit, 120 material, 325 layer, 360 polygon, 840 gradient
 texture and 1,380 line frames (420 gradients, 540 curves). 4,591 layout traces include 243
 clipping and 2,879 TextureRect frames and 13,788 control records of positions, sizes, directions,
 combined pivots, anchors and offsets. 120 frames cover 108 resource name queries.
@@ -142,7 +142,7 @@ combined pivots, anchors and offsets. 120 frames cover 108 resource name queries
 and processing state. 523 frames combine controls and parallax, including
 277 with a camera on a Control. [Edits](../../ports/godot/README.md#checks) use initial depth-first order.
 
-All 10801 frames from 1350 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 10978 frames from 1367 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping approximates fused mobile operations
 with compensated binary32 dot products. Rounding order and extreme
 scales can change coverage near half pixels. Outside this corpus, two
@@ -161,5 +161,5 @@ UV boundaries and rounding ties can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `a7c2c92879d7d729c427c94a6eb9f731aa189f94be97f8dbe92da5f1be554284` |
-| NVIDIA RTX 4090 Laptop | `61feabaf1929946046cacb0dfdb7af4d3f709b8d71121f3bc97f394fc5512059` |
+| Intel Iris Xe | `349416be319a0b60944b48a7f19843ad6f66da5db489cf65ee32b617f448216f` |
+| NVIDIA RTX 4090 Laptop | `c6a09f1537cddb0703f40796dec74668a63fc775c7f0af409c04507726137ef8` |
