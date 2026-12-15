@@ -12,7 +12,7 @@ list supported features, comparison results and limits.
   [3D scene properties](spatial_text.honk) and [world transforms and edits](spatial_tree.honk)
 * [Camera3D projections, frusta and picking rays](camera_3d.honk)
 * [Camera3D selection](camera_selection.honk) and [viewport registration order](viewport_nodes.honk)
-* [MeshInstance3D and DirectionalLight3D rendering](mesh_render.honk), [Honk mesh shaders](mesh_shaders.honk),
+* [MeshInstance3D and 3D lighting](mesh_render.honk), [Honk mesh shaders](mesh_shaders.honk),
   [texture sampling](texture_sampling.honk)
   and [host capability probes](mesh_3d_test.honk)
 * [Primitive geometry](primitive_mesh.honk), [mesh and material loading](mesh_text.honk)
@@ -102,7 +102,8 @@ geometry and instance records to [Godot mobile](mesh_3d_oracle.gd) and
 [Honk Vulkan](mesh_3d_fingerprint.honk) under a [camera rig](fixtures/spatial/meshes.tscn).
 See [mesh support and comparison results](../../docs/status/godot_mesh.md),
 [ArrayMesh cases](array_cases.py), [packed cases](primitive_cases.py),
-[albedo cases](albedo_cases.py), [lighting cases](directional_cases.py), [geometry traces](primitive_trace.honk)
+[albedo cases](albedo_cases.py), [directional](directional_cases.py) and
+[positional lights](local_light_cases.py), [geometry traces](primitive_trace.honk)
 and the [shared mesh fixture](fixtures/primitive/stage.tscn).
 
 See the [Godot license](LICENSE.godot.txt) and [Oklab conversion license](LICENSE.ok_color.txt).

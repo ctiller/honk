@@ -1,10 +1,10 @@
 import .mesh_render;
 import .texture_sampling;
-import .normal_math;
+import .specular_math;
 import std.gpu;
 import std.lower;
 
-struct MeshVaryings { position: gpu::Position, slot: u32, uv: f32[2], color: f32[3], normal: f32[3] }
+struct MeshVaryings { position: gpu::Position, slot: u32, uv: f32[2], color: f32[3], normal: f32[3], view_point: f32[3] }
 
 verified(abortfree) fn project_component(x: f32, y: f32, z: f32, w: f32, p: f32[3]) -> f32 / {} {
     x * p[0] + y * p[1] + z * p[2] + w
@@ -68,9 +68,9 @@ verified(abortfree) program mesh_vertex<S: gpu::ReadStorage<f32[4]>, U: gpu::Uni
         let y = project_component(m.x[1], m.y[1], m.z[1], m.w[1], p);
         let z = project_component(m.x[2], m.y[2], m.z[2], m.w[2], p);
         let w = project_component(m.x[3], m.y[3], m.z[3], m.w[3], p);
-        return MeshVaryings { position: gpu::Position { v: [x, y, z, w] }, slot: slot, uv: coords, color: rgb, normal: n };
+        return MeshVaryings { position: gpu::Position { v: [x, y, z, w] }, slot: slot, uv: coords, color: rgb, normal: n, view_point: p };
     }
-    MeshVaryings { position: gpu::Position { v: [0, 0, -1, 1] }, slot: slot, uv: uv, color: rgb, normal: n }
+    MeshVaryings { position: gpu::Position { v: [0, 0, -1, 1] }, slot: slot, uv: uv, color: rgb, normal: n, view_point: [0; 3] }
 }
 
 verified(abortfree) fn sample_albedo(data: const f32[4][:], uv: f32[2], image: f32[4]) -> f32[3] / {} {
@@ -168,6 +168,14 @@ verified(abortfree) fn half_normal(n: f32[3]) -> f32[3] / {} {
 // The mobile accumulator rounds after each multiply-add. Finite
 // contributions cannot bring an overflowed channel back into range.
 verified(abortfree) fn accumulate_light(total: f32, intensity: f32, diffuse: f32) -> f32 / {} {
+    if diffuse >= 65536.0f32 {
+        // Infinite attenuation times a zero channel or opposing
+        // infinities produce NaN, which resolves to black like -inf.
+        if intensity <= 0.0f32 || total <= -65536.0f32 {
+            return -65536.0f32;
+        }
+        return 65536.0f32;
+    }
     if total >= 65536.0f32 || total <= -65536.0f32 {
         return total;
     }
@@ -178,10 +186,11 @@ verified(abortfree) fn resolve_light(light: f32, albedo: f32, emission: f32, coa
     // A zero albedo times an overflowed diffuse term produces NaN.
     // Positive infinity maps to opposite UNORM endpoints on the
     // two adapters. Negative infinity and NaN both map to black.
-    if light <= -65536.0f32 || (light >= 65536.0f32 && albedo == 0.0f32) {
+    let tint = mobile_half(albedo);
+    if light <= -65536.0f32 || (light >= 65536.0f32 && tint == 0.0f32) {
         return 0.0f32;
     }
-    let value = mobile_half(emission) + light * mobile_half(albedo);
+    let value = mobile_half(emission) + light * tint;
     if light >= 65536.0f32 || value >= 65520.0f32 {
         return if coarse {
             0.0f32
@@ -192,19 +201,128 @@ verified(abortfree) fn resolve_light(light: f32, albedo: f32, emission: f32, coa
     saturate_channel(value)
 }
 
-verified(abortfree) fn lambert(data: const f32[4][:], emission: f32[4], normal: f32[3], albedo: f32[3], coarse: bool) -> f32[3] / {} {
+verified(abortfree) fn radial_attenuation(distance: f32, inverse: f32, params: f32[4]) -> f32 / {} {
+    let relative = distance * params[0];
+    if relative >= 1.0f32 {
+        return 0.0f32;
+    }
+    let square = relative * relative;
+    let rim = 1.0f32 - square * square;
+    let decay = params[1];
+    var scale: f32 = 1;
+    if decay == 1.0f32 || decay == 2.0f32 {
+        scale = if distance < 0.0001f32 {
+            10000.0f32
+        } else {
+            inverse
+        };
+        if decay == 2.0f32 {
+            scale = scale * scale;
+        }
+    } else if decay != 0.0f32 {
+        // Keep the base in the same unit interval as a Blinn cosine.
+        if distance > 1.0f32 {
+            scale = highlight_power(inverse, decay);
+        } else {
+            let base = if distance < 0.0001f32 {
+                0.0001f32
+            } else {
+                distance
+            };
+            scale = highlight_power(base, -decay);
+        }
+    }
+    mobile_half((rim * rim) * scale)
+}
+
+verified(abortfree) fn cone_attenuation(ray: f32[3], axis: f32[4], params: f32[4]) -> f32 / {} {
+    let cosine = ray[0] * axis[0] + ray[1] * axis[1] + ray[2] * axis[2];
+    let edge = params[2];
+    if cosine <= edge && edge < 1.0f32 {
+        return 0.0f32;
+    }
+    // At very small angles the binary32 cosine rounds to one.
+    // Mobile's max(1e-4, 0/0) then selects the minimum rim.
+    var rim: f32 = 0.0001;
+    if edge < 1.0f32 {
+        let ratio = (1.0f32 - cosine) / (1.0f32 - edge);
+        if ratio > rim {
+            rim = ratio;
+        }
+    }
+    let power = if params[3] == 1.0f32 {
+        rim
+    } else {
+        highlight_power(rim, params[3])
+    };
+    mobile_half(1.0f32 - power)
+}
+
+verified(abortfree) fn lambert(data: const f32[4][:], emission: f32[4], normal: f32[3], albedo: f32[3], point: f32[3], coarse: bool) -> f32[3] / {} {
     let v = half_normal(normal);
     let n = half_normal(unit_vector(v[0], v[1], v[2], false));
     var light: f32[3] = [0; 3];
     var i: u32 = 0;
-    while i < 8u32 && i < (emission[3] as! u32) {
-        let d = texel(data, 2u32 * i);
-        let rgb = texel(data, 2u32 * i + 1u32);
-        let cosine = mobile_half(saturate_channel(n[0] * d[0] + n[1] * d[1] + n[2] * d[2]));
-        // Mobile's half(1 / pi) constant truncates to binary16.
-        let diffuse = mobile_half(cosine * 0.318115234375f32);
-        light = [accumulate_light(light[0], rgb[0], diffuse), accumulate_light(light[1], rgb[1], diffuse),
-            accumulate_light(light[2], rgb[2], diffuse)];
+    let mask = emission[3] as! u32;
+    var bit: u32 = 1;
+    while i < 24u32 && bit <= mask {
+        let start = 4u32 * i;
+        if (mask & bit) != 0u32 {
+            let d = texel(data, start);
+            let rgb = texel(data, start + 1u32);
+            var ray: f32[3] = [d[0], d[1], d[2]];
+            var attenuation: f32 = 1;
+            if d[3] != 0.0f32 {
+                let x = d[0] - point[0];
+                let y = d[1] - point[1];
+                let z = d[2] - point[2];
+                let square = x * x + y * y + z * z;
+                let inverse = inverse_length(square);
+                let direction: f32[3] = [x * inverse, y * inverse, z * inverse];
+                ray = half_normal(direction);
+                let params = texel(data, start + 2u32);
+                attenuation = radial_attenuation(square * inverse, inverse, params);
+                if d[3] == 2.0f32 {
+                    let axis = texel(data, start + 3u32);
+                    // The Fraction4 profile projects the full-precision
+                    // direction onto the spot axis before narrowing it.
+                    let projected = if coarse {
+                        direction
+                    } else {
+                        ray
+                    };
+                    let cone = cone_attenuation(projected, axis, params);
+                    if attenuation < 65536.0f32 {
+                        attenuation = mobile_half(attenuation * cone);
+                    } else if cone == 0.0f32 {
+                        // Infinity times zero yields NaN. Fraction4 skips
+                        // the light at the attenuation test. Fraction8
+                        // propagates the invalid value to all channels.
+                        if !coarse {
+                            return [0; 3];
+                        }
+                        attenuation = 0;
+                    }
+                }
+                // Mobile skips attenuations at or below HALF_FLT_MIN.
+                if attenuation <= 0.00006103515625f32 {
+                    attenuation = 0;
+                }
+            }
+            let cosine = mobile_half(saturate_channel(n[0] * ray[0] + n[1] * ray[1] + n[2] * ray[2]));
+            // Mobile's half(1 / pi) constant truncates to binary16.
+            let diffuse = mobile_half(cosine * 0.318115234375f32);
+            var weight = mobile_half(diffuse * attenuation);
+            if attenuation >= 65536.0f32 {
+                if diffuse == 0.0f32 {
+                    return [0; 3];
+                }
+                weight = 65536.0f32;
+            }
+            light = [accumulate_light(light[0], rgb[0], weight), accumulate_light(light[1], rgb[1], weight),
+                accumulate_light(light[2], rgb[2], weight)];
+        }
+        bit = bit * 2u32;
         i = i + 1u32;
     }
     [resolve_light(light[0], albedo[0], emission[0], coarse),
@@ -212,7 +330,7 @@ verified(abortfree) fn lambert(data: const f32[4][:], emission: f32[4], normal: 
         resolve_light(light[2], albedo[2], emission[2], coarse)]
 }
 
-verified(abortfree) program mesh_fragment<S: gpu::ReadStorage<f32[4]>>(slot: u32, uv: f32[2], color: f32[3], normal: f32[3]) -> f32[4] / { S } {
+verified(abortfree) program mesh_fragment<S: gpu::ReadStorage<f32[4]>>(slot: u32, uv: f32[2], color: f32[3], normal: f32[3], view_point: f32[3]) -> f32[4] / { S } {
     let data = S::slice();
     let count = data.len as! u32;
     if slot >= count || count - slot < 4u32 {
@@ -236,7 +354,7 @@ verified(abortfree) program mesh_fragment<S: gpu::ReadStorage<f32[4]>>(slot: u32
     }
     var rgb: f32[3] = [sample[0] * color[0] * tint[0], sample[1] * color[1] * tint[1], sample[2] * color[2] * tint[2]];
     if (mode & 128u32) != 0u32 {
-        rgb = lambert(data, texel(data, slot + 6u32), normal, rgb, (mode & 16u32) != 0u32);
+        rgb = lambert(data, texel(data, slot + 6u32), normal, rgb, view_point, (mode & 16u32) != 0u32);
     }
     [mobile_sample(data, table, rgb[0], mode), mobile_sample(data, table, rgb[1], mode),
         mobile_sample(data, table, rgb[2], mode), 1.0f32]
