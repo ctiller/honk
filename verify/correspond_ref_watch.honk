@@ -25,11 +25,25 @@ fn skey(s: i64) -> i64 {
     };
 }
 
-// A new watch for the image item `item` (its ITEM_LOCAL), of no cells yet.
-fn watch_new(r: MemRec&, item: i64) -> i64 {
+// A new watch for the image item `item` (its ITEM_LOCAL): the local's n
+// cells at off of frame storage fr, of type t (-1 for a reference's cell),
+// and the arrays its value holds.
+fn watch_local(r: MemRec&, g: hchk::Prog&, item: i64, fr: i64, off: i64, n: i64, t: i64) -> i64 / { hrun::Memory } {
+    let w = r.w_item.len;
     r.w_item.push(item);
     r.w_left.push(0);
-    return r.w_item.len - 1;
+    r.w_pe.push(-1);
+    r.w_plft.push(n);
+    r.w_ty.push(t);
+    r.w_fs.push(fr);
+    r.w_fo.push(off);
+    r.w_a0.push(r.warr_s.len);
+    r.w_an.push(0);
+    watch(r, w, fr, off, n);
+    r.w_pe[w] = r.e_w.len - 1;
+    watch_held(r, g, w, t, fr, off, 0);
+    r.w_an[w] = r.warr_s.len - r.w_a0[w];
+    return w;
 }
 
 // Watch w also covers cells off..off+n of storage s.
@@ -114,6 +128,8 @@ fn watch_held(r: MemRec&, g: hchk::Prog&, w: i64, t: i64, s: i64, o: i64, depth:
             let c = hrun::Memory::cell(s, o);
             if c.t >= 0 && c.s <= -2 && hrun::Memory::valid(c.s as i64, c.b) {
                 let es = hchk::size(g, u.a);
+                r.warr_s.push(c.s as i64);
+                r.warr_b.push(c.b);
                 watch(r, w, c.s as i64, c.o as i64, (c.n as i64) * es);
                 for i in 0..c.n as i64 {
                     watch_held(r, g, w, u.a, c.s as i64, (c.o as i64) + i * es, depth + 1);
@@ -205,11 +221,12 @@ fn on_read(r: MemRec&, s: i64, o: i64, n: i64) {
 
 // The run writes cells o..o+n of storage s: a watch whose cells are now
 // all written ends unread.
-fn on_write(r: MemRec&, s: i64, o: i64, n: i64) {
+fn on_write(r: MemRec&, g: hchk::Prog&, s: i64, o: i64, n: i64) / { hrun::Memory } {
     let k = skey(s);
     if r.quiet || k < 0 || k >= r.shead.len {
         return;
     }
+    var whole: i64[>..] = [];   // watches whose own cells are now all written
     var l = r.shead[k];
     while l >= 0 {
         let lo = r.l_off[l];
@@ -235,6 +252,12 @@ fn on_write(r: MemRec&, s: i64, o: i64, n: i64) {
                         if !r.wbits[b] {
                             r.wbits[b] = true;
                             r.w_left[w]--;
+                            if e == r.w_pe[w] {
+                                r.w_plft[w]--;
+                                if r.w_plft[w] == 0 {
+                                    whole.push(w);
+                                }
+                            }
                         }
                     }
                     if r.w_left[w] == 0 {
@@ -257,6 +280,86 @@ fn on_write(r: MemRec&, s: i64, o: i64, n: i64) {
         }
         l = r.l_next[l];
     }
+    // (a local's own cells all written again: an assignment of its whole
+    // value, which writes all of it unless it still holds an array it held,
+    // one it grew or wrote in place)
+    for w in whole {
+        if r.w_left[w] > 0 && !keeps_array(r, g, w) {
+            r.w_left[w] = -1;
+        }
+    }
+}
+
+// Whether watch w's local's value holds an array it held when watched.
+fn keeps_array(r: MemRec&, g: hchk::Prog&, w: i64) -> bool / { hrun::Memory } {
+    if r.w_an[w] == 0 {
+        return false;
+    }
+    let q = r.quiet;
+    r.quiet = true;
+    var now_s: i64[>..] = [];
+    var now_b: u64[>..] = [];
+    held_now(g, r.w_ty[w], r.w_fs[w], r.w_fo[w], now_s, now_b, 0);
+    r.quiet = q;
+    for i in 0..now_s.len {
+        for j in r.w_a0[w]..r.w_a0[w] + r.w_an[w] {
+            if r.warr_s[j] == now_s[i] && r.warr_b[j] == now_b[i] {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// The arrays a value of type t at (s, o) holds directly (its handles).
+fn held_now(g: hchk::Prog&, t: i64, s: i64, o: i64, out_s: i64[>..]&, out_b: u64[>..]&, depth: i64) / { hrun::Memory } {
+    if t < 0 || depth > 64 || !holds_arr(g, t, 0) {
+        return;
+    }
+    let u = g.types[hchk::settle(g, t)];
+    match u.k {
+        Struct => {
+            let si = g.structs[u.a];
+            for i in 0..si.n {
+                let fl = g.flds[si.first + i];
+                held_now(g, fl.ty, s, o + fl.offset, out_s, out_b, depth + 1);
+            }
+        },
+        Enum => {
+            let c = hrun::Memory::cell(s, o);
+            let ei = g.enums[u.a];
+            if c.t >= 0 && c.b < (ei.n as u64) {
+                held_fields(g, g.vars[ei.first + (c.b as i64)], s, o, out_s, out_b, depth);
+            }
+        },
+        Variant => {
+            let ei = g.enums[u.a];
+            if u.b >= 0 && u.b < ei.n {
+                held_fields(g, g.vars[ei.first + u.b], s, o, out_s, out_b, depth);
+            }
+        },
+        Array => {
+            let es = hchk::size(g, u.a);
+            for i in 0..u.b {
+                held_now(g, u.a, s, o + i * es, out_s, out_b, depth + 1);
+            }
+        },
+        Arr => {
+            let c = hrun::Memory::cell(s, o);
+            if c.t >= 0 && c.s <= -2 {
+                out_s.push(c.s as i64);
+                out_b.push(c.b);
+            }
+        },
+        _ => {},
+    }
+}
+
+fn held_fields(g: hchk::Prog&, v: hchk::VInfo, s: i64, o: i64, out_s: i64[>..]&, out_b: u64[>..]&, depth: i64) / { hrun::Memory } {
+    for j in 0..v.fn_ {
+        let fl = g.flds[v.ffirst + j];
+        held_now(g, fl.ty, s, o + 1 + fl.offset, out_s, out_b, depth + 1);
+    }
 }
 
 // Stack storages s.. end: their watched locals are not read again.
@@ -277,12 +380,12 @@ fn on_free(r: MemRec&, s: i64) {
 
 // Array storage s ends: what its cells held is no local's any more, as if
 // written.
-fn on_adie(r: MemRec&, s: i64) {
+fn on_adie(r: MemRec&, g: hchk::Prog&, s: i64) / { hrun::Memory } {
     let k = skey(s);
     if !r.quiet && k >= 0 && k < r.shead.len {
         var l = r.shead[k];
         while l >= 0 {
-            on_write(r, s, r.l_off[l], r.l_n[l]);
+            on_write(r, g, s, r.l_off[l], r.l_n[l]);
             l = r.l_next[l];
         }
         r.shead[k] = -1;
