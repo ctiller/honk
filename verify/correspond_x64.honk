@@ -22,9 +22,12 @@
 // failure no frame takes ends the run with status 70: an unhandled
 // Check, by the kind the call names, whose report is left out of the
 // trace, or an Abort, whose `honk runtime error: `, message and newline
-// are kept (language §9.3). Not served (Other): threads, stack(n)
-// budgets (gs_on_stack), the file system, the environment, the clocks
-// and randomness.
+// are kept (language §9.3); stack(n) budgets (gs_on_stack,
+// correspond_x64_stk.honk); and the helpers that need no system call
+// (correspond_x64_rt.honk: spec code's exact numbers, libm, the bit
+// helpers, std's slice pools, find_any and find_pair, gs_fmt_quoted,
+// os.trim_memory, and os.env, which finds no variable as NoEnv). Not
+// served (Other): threads, the file system, the clocks and randomness.
 //
 // Its parameters, the machine's and not the native build's: each data
 // stack is DSTK_BYTES with a guard gap after it, the native stack
@@ -51,10 +54,12 @@ import .x64_link;
 import .demand.correspond;
 import .correspond_ir;
 import .correspond_x64_catch;
+import .correspond_x64_stk;
+import .correspond_x64_rt;
 
-let DSTK_BYTES: i64 = 1 << 18;
+let DSTK_BYTES: i64 = 256 << 20;   // as the IR interpreter's (correspond.honk IR_STACK)
 let NSTK_BASE: u64 = 0x10000000;
-let NSTK_BYTES: i64 = 1 << 21;
+let NSTK_BYTES: i64 = 8 << 20;   // the host target's native stack (language §10.4)
 let NSTK_SLACK: u64 = 0x10000;
 let DSTK_AT: u64 = 0x40000000;
 let M_FUEL: i64 = 2000000000;
@@ -94,6 +99,25 @@ root struct MHost {
     ret_rip: u64 = 0,   // THUNK_RET: where a thunk returns to
     jumped: bool = false,   // the registers were set otherwise: the call does not return
     double: bool = false,   // a failure in an unwind went past its floor
+    // The stack limit, the address of gs_main_stack_limit's word (0 if the
+    // image has none), and gs_on_stack's stacks (correspond_x64_stk.honk):
+    // ONST_RET, those entered, where the next is mapped, and per depth its
+    // mapping, the stack pointer and the limit before it.
+    limit: u64 = 0,
+    limit_at: u64 = 0,
+    onst_rip: u64 = 0,
+    nonst: i64 = 0,
+    next_onst: u64 = ONST_AT,
+    os_at: u64[>..] = [],
+    os_len: u64[>..] = [],
+    os_sp: u64[>..] = [],
+    os_limit: u64[>..] = [],
+    // The data stacks (correspond_x64_stk.honk ds_grow): each one's bounds
+    // and how far it is mapped, and the bytes mapped in all.
+    ds_lo: u64[>..] = [],
+    ds_end: u64[>..] = [],
+    ds_top: u64[>..] = [],
+    ds_mapped: u64 = 0,
 }
 
 // The byte at addr (false where it is not mapped readable).
@@ -174,18 +198,18 @@ fn mappend(m: x64m::Machine&, h: MHost&, hdr: u64, stk: u64, text: const u8[:]) 
     }
 }
 
-// Maps n bytes of data stacks of stride bytes each, a guard after each
-// stack's first stride - gap bytes (gs_ir_dstack): their address.
+// Reserves n bytes of data stacks of stride bytes each, a guard after
+// each stack's first stride - gap bytes (gs_ir_dstack): their address.
+// Their bytes are mapped as the run reaches them (ds_grow).
 fn map_dstacks(m: x64m::Machine&, h: MHost&, n: i64, stride: i64, gap: i64) -> u64 {
     let base = h.next_dstk;
-    if n <= 0 || stride <= gap || n > (64 << 20) {
+    if n <= 0 || stride <= gap || h.next_dstk + (n as! u64) > ONST_AT {
         h.other.append(f"data stacks of {n} bytes");
         return 0;
     }
     var at = 0;
-    let empty: u8[0] = [];
     while at + stride <= n {
-        x64m::map_region(m, base + (at as! u64), (stride - gap) as! u64, x64m::PERM_RW, empty[..], true);
+        ds_reserve(m, h, base + (at as! u64), (stride - gap) as! u64);
         x64m::map_guard(m, base + ((at + stride - gap) as! u64), gap as! u64);
         at += stride;
     }
@@ -245,6 +269,8 @@ fn mserve(m: x64m::Machine&, h: MHost&, name: const u8[:], a: const u64[:], r: u
     if name == "gs_ir_memcpy" || name == "gs_ir_memmove" {
         let n = sx(a[2]);
         if n > 0 {
+            ds_cover(m, h, a[0], n);
+            ds_cover(m, h, a[1], n);
             var t: u8[>..] = [];
             if !mbytes(m, a[1], n, t) || !mput(m, a[0], t) {
                 h.other.append("memcpy out of memory");
@@ -255,6 +281,7 @@ fn mserve(m: x64m::Machine&, h: MHost&, name: const u8[:], a: const u64[:], r: u
         return true;
     }
     if name == "gs_ir_memset" {
+        ds_cover(m, h, a[0], sx(a[2]));
         for i in 0..sx(a[2]) {
             if !mwr(m, a[0] + (i as! u64), (a[1] & 255) as! u8) {
                 h.other.append("memset out of memory");
@@ -278,6 +305,9 @@ fn mserve(m: x64m::Machine&, h: MHost&, name: const u8[:], a: const u64[:], r: u
             0
         };
         return true;
+    }
+    if name == "gs_on_stack" {
+        return on_stack(m, h, a);
     }
     if name == "gs_ir_atomic_load" || name == "gs_ir_atomic_cas" {
         // x64's glue (driver/stage_x64.honk): n bytes at a[0], n 1, 2, 4 or else 8.
@@ -432,7 +462,10 @@ fn float_result(f: i64) -> bool / { ir::Ir } {
 // Runs gs_main of the linked image on the machine.
 fn machine_run(o: const obj::Obj&, img: const verify::LinkedImage&, gs_main: i64) -> Seen / { ir::Ir } {
     var h = MHost {};
+    var xs = lower::XState {};
     h.ret_rip = img.ext_hi;
+    h.onst_rip = img.ext_hi + 16;
+    h.limit = NSTK_BASE + NSTK_SLACK;
     if img.text.len > 0x100000 || img.data.len > 0x100000 || img.got.len > 0x100000 || img.tbss_size > 0x800 {
         return ir_other(h.out, h.err, "the image does not fit the machine's layout");
     }
@@ -446,8 +479,9 @@ fn machine_run(o: const obj::Obj&, img: const verify::LinkedImage&, gs_main: i64
     m.fuel = M_FUEL;
     m.stop_rip = verify::LINK_HALT_RIP;
     m.extern_lo = img.ext_lo;
-    // One stub more, past the image's: THUNK_RET (correspond_x64_catch.honk).
-    m.extern_hi = img.ext_hi + 16;
+    // Two stubs more, past the image's: THUNK_RET (correspond_x64_catch.honk)
+    // and ONST_RET (correspond_x64_stk.honk).
+    m.extern_hi = img.ext_hi + 32;
     let empty: u8[0] = [];
     if img.text.len > 0 {
         x64m::map_region(m, verify::LINK_TEXT_BASE, img.text.len as! u64, x64m::PERM_RX, img.text[..], true);
@@ -470,7 +504,8 @@ fn machine_run(o: const obj::Obj&, img: const verify::LinkedImage&, gs_main: i64
     var start = 0;
     for i in 0..ends.len {
         if names[start..ends[i]] == "gs_main_stack_limit" {
-            let _ = x64m::write_mem(m, img.ext_lo + ((16 * i) as! u64), 8, NSTK_BASE + NSTK_SLACK);
+            h.limit_at = img.ext_lo + ((16 * i) as! u64);
+            let _ = x64m::write_mem(m, h.limit_at, 8, h.limit);
         }
         start = ends[i];
     }
@@ -485,17 +520,40 @@ fn machine_run(o: const obj::Obj&, img: const verify::LinkedImage&, gs_main: i64
         if m.halt == x64m::Halt.OutOfFuel {
             return ir_seen(End.Fuel, 0, h.out, h.err);
         }
+        if m.halt == x64m::Halt.PageFault {
+            if ds_grow(m, h, m.fault_addr, 16) {
+                m.halt = x64m::Halt.Running;
+                continue;
+            }
+            if h.other.len > 0 {
+                return ir_other(h.out, h.err, h.other[..]);
+            }
+            let k = stack_fault(h, m.fault_addr);
+            if k == 1 {
+                return failed_seen(CK_STACK, h.out, h.err, "");
+            }
+            if k == 2 {
+                return ir_other(h.out, h.err, f"a stack(n) stack deeper than the {ONST_MAP} bytes the machine maps");
+            }
+        }
         if m.halt != x64m::Halt.ExternCall {
             var why: u8[>..] = [];
             format(why, f"the machine halted ({halt_name(m.halt)}) at {m.rip}");
+            if m.halt == x64m::Halt.PageFault {
+                format(why, f", address {m.fault_addr}");
+            }
             if m.halt == x64m::Halt.Ud2 {
                 format(why, f", trap code {verify::find_trap(img, m.rip)}");
             }
             return ir_other(h.out, h.err, why[..]);
         }
         let idx = ((m.rip - img.ext_lo) / 16) as! i64;
-        if idx == ends.len {
-            if !thunk_returned(m, h) {
+        if idx == ends.len || idx == ends.len + 1 {
+            if !(if idx == ends.len {
+                thunk_returned(m, h)
+            } else {
+                onst_returned(m, h)
+            }) {
                 return ir_other(h.out, h.err, h.other[..]);
             }
             m.halt = x64m::Halt.Running;
@@ -518,8 +576,17 @@ fn machine_run(o: const obj::Obj&, img: const verify::LinkedImage&, gs_main: i64
         while a.len < 8 {
             a.push(0);
         }
+        // What a runtime function writes at a data stack's top (a text it
+        // formats, say) is mapped before it runs.
+        for v in a {
+            ds_near(m, h, v);
+        }
         var r: u64 = 0;
-        if !mserve(m, h, nm, a, r) {
+        if !(if rt_has(nm) {
+            rt_serve(m, h, xs, nm, a, r)
+        } else {
+            mserve(m, h, nm, a, r)
+        }) {
             if h.ended && h.kind >= 0 {
                 return failed_seen(h.kind, h.out, h.err, h.amsg[..]);
             }

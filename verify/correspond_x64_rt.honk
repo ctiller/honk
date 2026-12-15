@@ -1,0 +1,378 @@
+// The C runtime's helpers that need no system call, served on the machine
+// model (correspond_x64.honk) as be/lower's host serves them to the IR
+// interpreter, its code shared where it does not touch the interpreter's
+// memory: spec code's exact numbers (hostx*.honk), libm and ext.rs's bit
+// helpers (hostx3.honk), std's slice pools' span tree (spt.honk,
+// spt2.honk, here over the machine's memory), std's find_any and
+// find_pair (hostos.honk), gs_fmt_quoted (host_2.honk), os.trim_memory,
+// and os.env as correspond_fs.honk's NoEnv answers it.
+namespace corr;
+import binary;
+import honkc.be.lower.host;
+import honkc.be.lower.host_2;
+import honkc.be.lower.hostos;
+import honkc.be.lower.hostx;
+import honkc.be.lower.hostx_2;
+import honkc.be.lower.hostx2;
+import honkc.be.lower.hostx3;
+import honkc.be.lower.spt;
+import honkc.be.lower.spt2;
+import honkc.be.lower.sptmem;
+import x64m from "../machine/x64";
+import .correspond_x64;
+import .correspond_x64_catch;
+import .correspond_x64_stk;
+
+// The span tree's memory (sptmem.honk) on the machine.
+fn lower::spm_has(m: x64m::Machine&, a: u64, n: i64) -> bool {
+    if n < 0 {
+        return false;
+    }
+    var t: u8[>..] = [];
+    return corr::mbytes(m, a, n, t);
+}
+
+fn lower::spm_ld(m: x64m::Machine&, a: u64) -> i64 {
+    let v, ok = x64m::read_mem(m, a, 8);
+    if !ok {
+        lower::corrupt();
+    }
+    return v as! i64;
+}
+
+fn lower::spm_st(m: x64m::Machine&, a: u64, v: i64) {
+    if !x64m::write_mem(m, a, 8, v as! u64) {
+        lower::corrupt();
+    }
+}
+
+fn lower::spm_zero(m: x64m::Machine&, a: u64, n: i64) -> bool {
+    var k = 0;
+    while k < n {
+        if !x64m::write_mem(m, a + (k as! u64), 8, 0) {
+            return false;
+        }
+        k += 8;
+    }
+    return true;
+}
+
+// Whether rt_serve serves the runtime function named name.
+fn rt_has(name: const u8[:]) -> bool {
+    return lower::x_has(name) || name == "gs_slice_pool_place" || name == "gs_slice_pool_free" || name == "gs_slice_pool_regrow" || name == "gs_trim_memory" || name == "gs_find_any" || name == "gs_find_pair" || name == "gs_fmt_quoted" || name == "gs_os_getenv";
+}
+
+// An Abort with message t from a runtime helper (gs_failf, gs_abort):
+// to its catch frame (true, h.jumped) or the run's end.
+fn rt_abort(m: x64m::Machine&, h: MHost&, t: const u8[:]) -> bool {
+    set_fail(h, 0, 0, 0, 0);
+    return mfail_throw(m, h, 0, t);
+}
+
+// Serves the call of name, which rt_has says this file does: its result
+// to r, as mserve.
+fn rt_serve(m: x64m::Machine&, h: MHost&, xs: lower::XState&, name: const u8[:], a: const u64[:], r: u64&) -> bool {
+    var res: u64[>..] = [];
+    if name.len > 5 && name[0..5] == "gs_x_" {
+        xs.fail = lower::X_FAIL_NONE;
+        let op = name[5..];
+        if op == "lit_text" || op == "lit" {
+            var t: u8[>..] = [];
+            if sx(a[1]) > 0 && !mbytes(m, a[0], sx(a[1]), t) {
+                h.other.append("spec code's literal out of memory");
+                return false;
+            }
+            r = lower::x_lit(xs, t[..], a[2] != 0);
+        } else {
+            r = x_op(xs, op, a);
+        }
+        if xs.fail == lower::X_FAIL_NONE {
+            return true;
+        }
+        if xs.fail == lower::X_FAIL_SHIFT {
+            return mpanic(h, "spec code shifts a nonzero integer by more than 2^40 bits");
+        }
+        var t: u8[>..] = [];
+        x_fail_text(xs, t);
+        return rt_abort(m, h, t[..]);
+    }
+    if name == "frexp" {
+        let v, e = lower::frexp_parts(a[0]);
+        if !x64m::write_mem(m, a[1], 4, (e as! u64) & 0xffffffff) {
+            h.other.append("frexp out of memory");
+            return false;
+        }
+        r = v;
+        return true;
+    }
+    if lower::x_has(name) {
+        // Scalars only: the bit helpers and libm.
+        if name == "gs_popcount" || name == "gs_clz" || name == "gs_ctz" {
+            r = bit_count(name, a[0]);
+        } else if name == "gs_f32_from_bits" || name == "gs_f64_from_bits" || name == "gs_f64_to_bits" {
+            r = a[0];
+        } else if name == "gs_f32_to_bits" {
+            r = a[0] & 0xffffffff;
+        } else if name == "ldexp" {
+            r = lower::ldexp_bits(a[0], (a[1] as! u32) as! i32);
+        } else {
+            let b = lower::math_base(name);
+            lower::math_op(b, lower::math_strip(name).len > b.len, a, res);
+            r = res[0];
+        }
+        return true;
+    }
+    if name == "gs_trim_memory" {
+        // The pages above the stacks' tops given back: nothing a run sees.
+        r = 1;
+        return true;
+    }
+    if name == "gs_os_getenv" {
+        // NoEnv: no variable is set.
+        r = 0;
+        return true;
+    }
+    if name == "gs_fmt_quoted" {
+        return fmt_quoted(m, h, a, r);
+    }
+    if name == "gs_find_any" || name == "gs_find_pair" {
+        return find(m, h, name, a, r);
+    }
+    return span_tree(m, h, name, a, r);
+}
+
+// serve_x's exact-number operations but the literals.
+fn x_op(xs: lower::XState&, op: const u8[:], a: const u64[:]) -> u64 {
+    if op == "i64" {
+        return lower::x_i64(xs, sx(a[0]));
+    } else if op == "u64" {
+        return lower::x_u64(xs, a[0]);
+    } else if op == "add" {
+        return lower::x_add(xs, a[0], a[1]);
+    } else if op == "sub" {
+        return lower::x_sub(xs, a[0], a[1]);
+    } else if op == "mul" {
+        return lower::x_mul(xs, a[0], a[1]);
+    } else if op == "div" || op == "mod" {
+        return lower::x_divmod(xs, a[0], a[1], op == "mod");
+    } else if op == "neg" {
+        return lower::x_neg(xs, a[0]);
+    } else if op == "cmp" {
+        return lower::x_cmp(xs, a[0], a[1]) as! u64;
+    } else if op == "and" {
+        return lower::x_bitop(xs, a[0], a[1], 0);
+    } else if op == "or" {
+        return lower::x_bitop(xs, a[0], a[1], 1);
+    } else if op == "xor" {
+        return lower::x_bitop(xs, a[0], a[1], 2);
+    } else if op == "not" {
+        return lower::x_not(xs, a[0]);
+    } else if op == "shl" {
+        return lower::x_shl(xs, a[0], a[1]);
+    } else if op == "shr" {
+        return lower::x_shr(xs, a[0], a[1]);
+    } else if op == "fits" {
+        return if lower::x_in(xs, a[0], sx(a[1])) {
+            1
+        } else {
+            0
+        };
+    } else if op == "bits" {
+        return lower::x_bits(xs, a[0]);
+    } else if op == "to" {
+        return lower::x_to(xs, a[0], sx(a[1]));
+    } else if op == "nat" {
+        if lower::x_cmp(xs, a[0], 1) < 0 {
+            return lower::x_fail(xs, lower::X_FAIL_NEGATIVE);
+        }
+        return a[0];
+    } else if op == "r_int" {
+        return lower::x_r_int(xs, a[0]);
+    } else if op == "r_f64" {
+        return lower::x_r_f64(xs, a[0]);
+    } else if op == "radd" {
+        return lower::x_rop(xs, a[0], a[1], 0);
+    } else if op == "rsub" {
+        return lower::x_rop(xs, a[0], a[1], 1);
+    } else if op == "rmul" {
+        return lower::x_rop(xs, a[0], a[1], 2);
+    } else if op == "rdiv" {
+        return lower::x_rop(xs, a[0], a[1], 3);
+    } else if op == "rneg" {
+        return lower::x_rneg(xs, a[0]);
+    } else if op == "rcmp" {
+        return lower::x_rcmp(xs, a[0], a[1]) as! u64;
+    } else if op == "f64" {
+        return lower::x_round(xs, a[0], false);
+    }
+    return lower::x_round(xs, a[0], true);
+}
+
+// hostx3.honk x_failed's message for xs.fail.
+fn x_fail_text(xs: const lower::XState&, t: u8[>..]&) {
+    if xs.fail == lower::X_FAIL_DIVZERO {
+        t.append("division by zero in spec code's exact arithmetic");
+    } else if xs.fail == lower::X_FAIL_NOT_FINITE {
+        t.append("spec code converts a float that is not finite to real");
+    } else if xs.fail == lower::X_FAIL_NEGATIVE {
+        t.append("spec code's integer is negative where it converts to nat");
+    } else {
+        let names: const u8[:][8] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"];
+        t.append("spec code's integer does not fit ");
+        t.append(names[xs.fail_arg]);
+        t.append(" where it converts to it");
+    }
+}
+
+fn bit_count(name: const u8[:], v0: u64) -> u64 {
+    var n: u64 = 0;
+    var v = v0;
+    if name == "gs_popcount" {
+        while v != 0 {
+            v &= v - 1;
+            n++;
+        }
+    } else if v == 0 {
+        n = 64;
+    } else if name == "gs_clz" {
+        while (v >> 63) == 0 {
+            v <<= 1;
+            n++;
+        }
+    } else {
+        while (v & 1) == 0 {
+            v >>= 1;
+            n++;
+        }
+    }
+    return n;
+}
+
+// gs_fmt_quoted(dst, s, n): s's n bytes quoted and escaped at dst, their
+// length.
+fn fmt_quoted(m: x64m::Machine&, h: MHost&, a: const u64[:], r: u64&) -> bool {
+    var s: u8[>..] = [];
+    if sx(a[2]) > 0 && !mbytes(m, a[1], sx(a[2]), s) {
+        h.other.append("a quoted text out of memory");
+        return false;
+    }
+    let hex = "0123456789abcdef";
+    var t: u8[>..] = [];
+    t.push('"');
+    for c in s {
+        if c == '"' {
+            t.append("\\\"");
+        } else if c == '\\' {
+            t.append("\\\\");
+        } else if c == '\n' {
+            t.append("\\n");
+        } else if c == '\r' {
+            t.append("\\r");
+        } else if c == '\t' {
+            t.append("\\t");
+        } else if c < 0x20 || c > 0x7e {
+            t.append("\\x");
+            t.push(hex[(c >> 4) as i64]);
+            t.push(hex[(c & 15) as i64]);
+        } else {
+            t.push(c);
+        }
+    }
+    t.push('"');
+    if !mput(m, a[0], t[..]) {
+        h.other.append("a quoted text out of memory");
+        return false;
+    }
+    r = t.len as! u64;
+    return true;
+}
+
+// The first of p's bytes from k on in byte set s (std's ByteSet: a byte
+// per value, then its kind and inversion), or -1.
+fn scan(p: const u8[:], k: i64, s: const u8[:]) -> i64 {
+    if s[lower::BS_KIND as! i64] == 0 {
+        return if s[lower::BS_INVERT as! i64] != 0 && k < p.len {
+            k
+        } else {
+            -1
+        };
+    }
+    for i in k..p.len {
+        if s[p[i] as i64] != 0 {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// gs_find_any(s, n, set) and gs_find_pair(s, n, a, d, b): hostos.honk's
+// scan_any and scan_pair.
+fn find(m: x64m::Machine&, h: MHost&, name: const u8[:], a: const u64[:], r: u64&) -> bool {
+    var p: u8[>..] = [];
+    var sa: u8[>..] = [];
+    var sb: u8[>..] = [];
+    let n = sx(a[1]);
+    if (n > 0 && !mbytes(m, a[0], n, p)) || !mbytes(m, a[2], lower::BS_SIZE, sa) || (name == "gs_find_pair" && !mbytes(m, a[4], lower::BS_SIZE, sb)) {
+        h.other.append("a scan out of memory");
+        return false;
+    }
+    var at = -1;
+    if name == "gs_find_any" {
+        at = scan(p[..], 0, sa[..]);
+    } else {
+        let d = sx(a[3]);
+        if d >= 0 && d < n {
+            let np = n - d;
+            if sa[lower::BS_KIND as! i64] == 0 {
+                if sa[lower::BS_INVERT as! i64] != 0 {
+                    at = scan(p[d..], 0, sb[..]);
+                }
+            } else if sb[lower::BS_KIND as! i64] == 0 {
+                if sb[lower::BS_INVERT as! i64] != 0 {
+                    at = scan(p[..np], 0, sa[..]);
+                }
+            } else {
+                for i in 0..np {
+                    if at < 0 && sa[p[i] as i64] != 0 && sb[p[i + d] as i64] != 0 {
+                        at = i;
+                    }
+                }
+            }
+        }
+    }
+    r = at as! u64;
+    return true;
+}
+
+// gs_slice_pool_place, gs_slice_pool_free and gs_slice_pool_regrow
+// (hostsp.honk serve_mem).
+fn span_tree(m: x64m::Machine&, h: MHost&, name: const u8[:], a: const u64[:], r: u64&) -> bool {
+    // The nodes, from their base (hdr's first word) to the stack's top
+    // (stk's) and as many more as a path's splits add, mapped first.
+    let base, ok = x64m::read_mem(m, a[0], 8);
+    let top, ok2 = x64m::read_mem(m, a[1], 8);
+    if ok && ok2 && top >= base {
+        ds_cover(m, h, base, ((top - base) + ((2 * lower::DEPTH * lower::NODE) as! u64)) as! i64);
+    }
+    var bad = false;
+    var v: i64 = 0;
+    with Abort {
+        effect abort(msg) {
+            bad = true;
+            unwind
+        }
+    } {
+        if name == "gs_slice_pool_place" {
+            v = lower::sp_place_at(m, a[0], a[1], a[2], sx(a[3]), sx(a[4]));
+        } else if name == "gs_slice_pool_free" {
+            lower::sp_free(m, a[0], a[1], a[2], sx(a[3]), sx(a[4]));
+        } else {
+            v = lower::sp_regrow(m, a[0], a[1], a[2], sx(a[3]), sx(a[4]), sx(a[5]), sx(a[6]));
+        }
+    }
+    if bad {
+        return rt_abort(m, h, lower::err_msg(lower::E_SPANTREE));
+    }
+    r = v as! u64;
+    return true;
+}
