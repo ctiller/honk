@@ -1,0 +1,173 @@
+namespace vulkan;
+import .session;
+
+fn vertex_format(format: graphics::VertexFormat) -> u32 {
+    match format {
+        Float => 100,
+        Float2 => 103,
+        Float3 => 106,
+        Float4 => 109,
+        Uint => 98,
+        Uint2 => 101,
+        Uint3 => 104,
+        Uint4 => 107,
+        Int => 99,
+        Int2 => 102,
+        Int3 => 105,
+        Int4 => 108,
+        Rgba8Unorm => 37,
+    }
+}
+fn stream_input(s: Session&, stream: graphics::VertexStream) -> vkabi::VertexInput {
+    let binding = keep(s, [vkabi::VertexBinding { stride: stream.stride }]);
+    var attributes: vkabi::VertexAttribute[>..] = [];
+    for a in stream.attributes {
+        attributes.push(vkabi::VertexAttribute { location: a.location, format: vertex_format(a.format), offset: a.offset });
+    }
+    return vkabi::VertexInput { s_type: 19, bindingCount: 1, bindings: binding,
+        attributeCount: (attributes.len as u32 by runtime_check()), attributes: keep(s, attributes) };
+}
+fn vertex_input(s: Session&, geometry: graphics::Geometry) -> vkabi::VertexInput {
+    match geometry {
+        Generated => vkabi::VertexInput { s_type: 19 },
+        Vertices v => stream_input(s, v.stream),
+        Indexed v => stream_input(s, v.vertices),
+    }
+}
+// Even failed uploads return their successfully created resources to the owner.
+struct Upload { buffer: u64 = 0, memory: u64 = 0, ready: bool = false }
+fn upload_buffer(s: Session&, data: const u8[:], usage: u32) -> Upload {
+    var result = Upload {};
+    let info = vkabi::Buffer { s_type: 12, size: data.len as u64, usage: usage };
+    var buffer: u64 = 0;
+    if !good(s, vkdriver::Driver::create_buffer(s.device, info, 0, buffer)) {
+        return result;
+    }
+    result.buffer = buffer;
+    var requirements = vkabi::Requirements {};
+    vkdriver::Driver::get_buffer_memory_requirements(s.device, buffer, requirements);
+    if !allocate(s, requirements, 6, result.memory) {
+        return result;
+    }
+    if !good(s, vkdriver::Driver::bind_buffer_memory(s.device, buffer, result.memory, 0)) {
+        return result;
+    }
+    var address: u64 = 0;
+    if !good(s, vkdriver::Driver::map_memory(s.device, result.memory, 0, data.len as u64, 0, address)) {
+        return result;
+    }
+    defer vkdriver::Driver::unmap_memory(s.device, result.memory);
+    native_memory::Memory::write(address, data);
+    result.ready = true;
+    return result;
+}
+fn upload_geometry(s: Session&, geometry: graphics::Geometry) -> bool {
+    let data = match geometry {
+        Generated => {
+            return true;
+        },
+        Vertices v => {
+            if v.count == 0 {
+                return true;
+            }
+            v.stream.data
+        },
+        Indexed v => {
+            if v.count == 0 {
+                return true;
+            }
+            v.vertices.data
+        },
+    };
+    let vertex = upload_buffer(s, data, 0x80);
+    s.vertex_buffer = vertex.buffer;
+    s.vertex_memory = vertex.memory;
+    if !vertex.ready {
+        return false;
+    }
+    match geometry {
+        Indexed v => {
+            let index = upload_buffer(s, v.indices.data, 0x40);
+            s.index_buffer = index.buffer;
+            s.index_memory = index.memory;
+            return index.ready;
+        },
+        _ => true,
+    }
+}
+fn mode_index(mode: graphics::Blend) -> i64 / {} {
+    match mode {
+        Replace => 0,
+        StraightAlpha => 1,
+        PremultipliedAlpha => 2,
+        Add => 3,
+        Subtract => 4,
+        Multiply => 5,
+    }
+}
+fn bind_mode(s: const Session&, mode: graphics::Blend) {
+    vkdriver::Driver::cmd_bind_pipeline(s.command, 0, s.pipelines[mode_index(mode)] by runtime_check());
+}
+fn dynamic_scissor(draw: graphics::Draw) -> bool / {} {
+    for change in draw.changes {
+        match change.scissor {
+            Set => {
+                return true;
+            },
+            Keep => {},
+        }
+    }
+    return false;
+}
+fn scissor_rect(draw: graphics::Draw) -> vkabi::Rect {
+    let clip = graphics::clip_rect(draw) by runtime_check();
+    vkabi::Rect { offset: vkabi::Offset2 { x: clip.x, y: clip.y },
+        extent: vkabi::Extent2 { width: clip.width, height: clip.height } }
+}
+fn draw_vertices(s: Session&, draw: graphics::Draw) {
+    if dynamic_scissor(draw) {
+        let rect = scissor_rect(draw);
+        vkdriver::Driver::cmd_set_scissor(s.command, rect);
+    }
+    match draw.geometry {
+        Generated g => {
+            if g.count > 0 {
+                vkdriver::Driver::cmd_draw(s.command, g.count, 1, 0, 0);
+            }
+        },
+        Vertices v => {
+            if v.count > 0 {
+                let offset: u64 = 0;
+                vkdriver::Driver::cmd_bind_vertex_buffers(s.command, 0, 1, s.vertex_buffer, offset);
+                vkdriver::Driver::cmd_draw(s.command, v.count, 1, v.first, 0);
+            }
+        },
+        Indexed v => {
+            if v.count > 0 {
+                let offset: u64 = 0;
+                let kind: u32 = match v.indices.format {
+                    Uint16 => 0,
+                    Uint32 => 1
+                };
+                vkdriver::Driver::cmd_bind_vertex_buffers(s.command, 0, 1, s.vertex_buffer, offset);
+                vkdriver::Driver::cmd_bind_index_buffer(s.command, s.index_buffer, 0, kind);
+                var start: u32 = 0;
+                for change in draw.changes {
+                    vkdriver::Driver::cmd_draw_indexed(s.command, change.offset - start, 1, v.first + start, v.base, 0);
+                    bind_mode(s, change.blend);
+                    match change.scissor {
+                        Set c => {
+                            var next = draw;
+                            next.clip = c.clip;
+                            let rect = scissor_rect(next);
+                            vkdriver::Driver::cmd_set_scissor(s.command, rect);
+                        },
+                        Keep => {},
+                    }
+                    start = change.offset;
+                }
+                vkdriver::Driver::cmd_draw_indexed(s.command, v.count - start, 1, v.first + start, v.base, 0);
+            }
+        },
+    }
+}

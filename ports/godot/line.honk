@@ -1,0 +1,480 @@
+// Line2D uses indexed triangle strips with a shared inside corner at
+// each bend. The outside edge can meet at a miter, bevel or round fan.
+namespace canvas;
+import .canvas;
+import .transform_math;
+import .gradient;
+import .curve;
+import math;
+
+enum LineJoint { Sharp, Bevel, Round }
+enum LineCap { None, Box, Round }
+enum LineTexture { None, Tile, Stretch }
+struct LineStyle {
+    closed: bool = false, width: f32 = 10.0, default_color: f32[4] = [1.0; 4],
+    joint_mode: LineJoint = LineJoint.Sharp, sharp_limit: f32 = 2.0,
+    begin_cap_mode: LineCap = LineCap.None, end_cap_mode: LineCap = LineCap.None,
+    round_precision: i64 = 8, texture_mode: LineTexture = LineTexture.None,
+    // The reference stores this flag without using it in the triangle array.
+    antialiased: bool = false,
+}
+struct Line2D {
+    points: const f32[2][:], style: LineStyle = LineStyle {},
+    gradient: Gradient = Gradient {}, width_curve: BakedCurve = BakedCurve {},
+}
+struct LineStrip {
+    image: u32[3], color: f32[4], textured: bool, precision: i64,
+    up: u32, down: u32,
+}
+
+fn line_delta(a: f32[2], b: f32[2]) -> f32[2] / {} {
+    [a[0] - b[0], a[1] - b[1]]
+}
+fn line_offset(p: f32[2], v: f32[2], amount: f32) -> f32[2] / {} {
+    [p[0] + v[0] * amount, p[1] + v[1] * amount]
+}
+fn line_dot(a: f32[2], b: f32[2]) -> f32 / {} {
+    a[0] * b[0] + a[1] * b[1]
+}
+fn line_cross(a: f32[2], b: f32[2]) -> f32 / {} {
+    a[0] * b[1] - a[1] * b[0]
+}
+fn line_length(v: f32[2]) -> f32 / { TransformMath } {
+    TransformMath::sqrt(line_dot(v, v))
+}
+fn line_direction(v: f32[2]) -> f32[2] / { TransformMath } {
+    let length = line_length(v);
+    if length == 0.0 {
+        return [0.0; 2];
+    }
+    [v[0] / length, v[1] / length]
+}
+
+// Intersect the two shifted segments in the first segment's basis.
+// Parallel and disjoint edges restart the strip at the new normal.
+fn line_intersection(a: f32[2], b: f32[2], c: f32[2], d: f32[2]) -> f32[2], bool / {} {
+    let axis = line_delta(b, a);
+    let length_sq = line_dot(axis, axis);
+    if length_sq <= 0.0 {
+        return b, false;
+    }
+    let basis: f32[2] = [axis[0] / length_sq, axis[1] / length_sq];
+    let left = line_delta(c, a);
+    let right = line_delta(d, a);
+    let y = line_cross(basis, left);
+    let z = line_cross(basis, right);
+    let epsilon: f32 = 0.00001f32;
+    if (y < -epsilon && z < -epsilon) || (y > epsilon && z > epsilon)
+        || y == z || abs(y - z) < epsilon * max(1.0f32, abs(y)) {
+        return b, false;
+    }
+    let x = line_dot(right, basis);
+    let amount = x + (line_dot(left, basis) - x) * z / (z - y);
+    if amount < 0.0 || amount > 1.0 {
+        return b, false;
+    }
+    return line_offset(a, axis, amount), true;
+}
+
+fn line_pair(list: Commands&, strip: LineStrip&, up: f32[2], down: f32[2], u: f32, connect: bool) / {} {
+    let i = list.vertices.len as! u32;
+    let bottom: f32 = if strip.textured {
+        1.0
+    } else {
+        0.0
+    };
+    add_vertex(list, up, strip.color, [u, 0.0], strip.image);
+    add_vertex(list, down, strip.color, [u, bottom], strip.image);
+    if connect {
+        list.indices.append([strip.up, i + 1u32, strip.down, strip.up, i, i + 1u32]);
+    }
+    strip.up = i;
+    strip.down = i + 1u32;
+}
+fn line_fan_point(list: Commands&, strip: LineStrip&, point: f32[2], inner_up: bool) / {} {
+    let i = list.vertices.len as! u32;
+    let outer = if inner_up {
+        strip.down
+    } else {
+        strip.up
+    };
+    let uv = (list.vertices[outer] by runtime_check()).uv;
+    add_vertex(list, point, strip.color, uv, strip.image);
+    if inner_up {
+        list.indices.append([strip.down, i, strip.up]);
+        strip.down = i;
+    } else {
+        list.indices.append([strip.up, i, strip.down]);
+        strip.up = i;
+    }
+}
+
+// A round cap maps a square patch of the texture onto a semicircle.
+// A joint instead extends the existing strip with a constant outer UV.
+fn line_arc(list: Commands&, strip: LineStrip&, center: f32[2], start: f32[2], sweep: f32,
+    cap: bool, inner_up: bool, origin: f32, span: f32) / { TransformMath } {
+    let radius = line_length(start);
+    let step = (3.141592653589793 / strip.precision) as! f32;
+    let steps = abs(sweep) / step;
+    let delta = if sweep < 0.0 {
+        -step
+    } else {
+        step
+    };
+    let axis: f32[2] = [1.0, 0.0];
+    let angle = TransformMath::atan2(line_cross(axis, start), line_dot(axis, start));
+    var t = angle;
+    let vertical: f32 = -1.5707963267948966f32;
+    var v: f32 = vertical;
+    let first = list.vertices.len as! u32;
+    let size = (origin + span) - origin;
+    if cap {
+        var uv: f32[2] = [0.0; 2];
+        if strip.textured {
+            uv = [origin + size * 0.5f32, 0.5];
+        }
+        add_vertex(list, center, strip.color, uv, strip.image);
+    }
+    var i = 0;
+    loop {
+        let last = !(i < steps);
+        if last {
+            t = angle + sweep;
+            v = vertical + sweep;
+        }
+        let radial: f32[2] = [TransformMath::cos(t), TransformMath::sin(t)];
+        let point = line_offset(center, radial, radius);
+        if cap {
+            var uv: f32[2] = [0.0; 2];
+            if strip.textured {
+                uv = [origin + size * (0.5f32 * (TransformMath::cos(v) + 1.0f32)),
+                    0.5f32 * (TransformMath::sin(v) + 1.0f32)];
+            }
+            let next = list.vertices.len as! u32;
+            add_vertex(list, point, strip.color, uv, strip.image);
+            if i > 0 {
+                list.indices.append([first, next - 1u32, next]);
+            }
+        } else {
+            line_fan_point(list, strip, point, inner_up);
+        }
+        if last {
+            break;
+        }
+        i += 1; by runtime_check()
+        t += delta;
+        v += delta;
+    }
+}
+
+struct LineSeam {
+    rescale: bool = false, pinched: bool = false, up: f32[2] = [0.0; 2], down: f32[2] = [0.0; 2],
+}
+
+fn scale_seam(up: f32[2], down: f32[2], factor: f32) -> f32[2], f32[2] / {} {
+    let center: f32[2] = [(up[0] + down[0]) * 0.5f32, (up[1] + down[1]) * 0.5f32];
+    return line_offset(center, line_delta(up, center), factor), line_offset(center, line_delta(down, center), factor);
+}
+
+fn line_joint(list: Commands&, strip: LineStrip&, style: LineStyle, a: f32[2], b: f32[2], c: f32[2],
+    before: f32[2], after: f32[2], u: f32, factor: f32,
+    seam: LineSeam&, opening: bool, closing: bool) / { TransformMath } {
+    // Non-mitered loops close against the first pair, rescaled about
+    // its midpoint. A zero opening has no finite edge to recover.
+    if closing && seam.pinched {
+        return;
+    }
+    if closing && seam.rescale {
+        let up, down = scale_seam(seam.up, seam.down, factor);
+        line_pair(list, strip, up, down, u, true);
+        return;
+    }
+    let radius = style.width * 0.5f32;
+    let half = radius * factor;
+    let left: f32[2] = [before[1], -before[0]];
+    let right: f32[2] = [after[1], -after[0]];
+    let inner_up = line_dot(left, after) > 0.0;
+    let distance = if inner_up {
+        half
+    } else {
+        -half
+    };
+    let inside, meets = line_intersection(line_offset(a, left, distance), line_offset(b, left, distance),
+        line_offset(b, right, distance), line_offset(c, right, distance));
+    let outer = line_delta([2.0f32 * b[0], 2.0f32 * b[1]], inside);
+    let miter = line_delta(outer, b);
+    let limit = max(0.0f32, style.sharp_limit);
+    let sharp = meets && style.joint_mode == LineJoint.Sharp
+        && !(line_dot(miter, miter) / (radius * radius * (factor * factor)) > limit * limit);
+    let start = if sharp {
+        outer
+    } else {
+        line_offset(b, left, -distance)
+    };
+    let end = line_offset(b, right, -distance);
+    if inner_up {
+        line_pair(list, strip, inside, start, u, true);
+    } else {
+        line_pair(list, strip, start, inside, u, true);
+    }
+    if opening && !sharp {
+        if factor != 0.0 {
+            seam.rescale = true;
+            let up = if inner_up {
+                inside
+            } else {
+                start
+            };
+            let down = if inner_up {
+                start
+            } else {
+                inside
+            };
+            let first_up, first_down = scale_seam(up, down, 1.0f32 / factor);
+            seam.up = first_up;
+            seam.down = first_down;
+        } else {
+            // Godot sends non-finite vertices here. Neither triangle survives rasterization.
+            seam.pinched = true;
+        }
+    }
+    if sharp || closing {
+        return;
+    }
+    if style.joint_mode == LineJoint.Round {
+        let first = line_delta(start, b);
+        let last = line_delta(end, b);
+        // A turn back on itself sweeps +pi even for a negative zero cross product.
+        let cross = line_cross(first, last);
+        let angle = TransformMath::atan2(if cross == 0.0 {
+            0.0f32
+        } else {
+            cross
+        }, line_dot(first, last));
+        line_arc(list, strip, b, first, angle, false, inner_up, 0.0, 0.0);
+    } else {
+        line_fan_point(list, strip, end, inner_up);
+    }
+    if !meets {
+        line_pair(list, strip, line_offset(b, right, half), line_offset(b, right, -half), u, false);
+    }
+}
+
+fn line_u(style: LineStyle, distance: f32, aspect: f32, total: f32) -> f32 / {} {
+    if style.texture_mode == LineTexture.Tile {
+        return distance / (style.width * aspect);
+    }
+    if style.texture_mode == LineTexture.Stretch {
+        return distance / total;
+    }
+    return 0.0;
+}
+
+fn line_end(list: Commands&, strip: LineStrip&, style: LineStyle, p: f32[2], forward: f32[2],
+    aspect: f32, distance: f32, total: f32, factor: f32, begin: bool) / { TransformMath } {
+    let half = style.width * 0.5f32 * factor;
+    let normal: f32[2] = [forward[1], -forward[0]];
+    var up = line_offset(p, normal, half);
+    var down = line_offset(p, normal, -half);
+    let cap = if begin {
+        style.begin_cap_mode
+    } else {
+        style.end_cap_mode
+    };
+    if cap == LineCap.Box {
+        let shift = if begin {
+            -half
+        } else {
+            half
+        };
+        up = line_offset(up, forward, shift);
+        down = line_offset(down, forward, shift);
+    }
+    var span: f32 = 0.0;
+    if cap == LineCap.Round {
+        if style.texture_mode == LineTexture.Tile {
+            span = factor / aspect;
+        } else if style.texture_mode == LineTexture.Stretch {
+            span = style.width * factor / total;
+        }
+    }
+    let pi: f32 = 3.141592653589793f32;
+    if begin {
+        // Godot's stretched start cap occupies twice the width of the end cap.
+        let u = if style.texture_mode == LineTexture.Tile {
+            span * 0.5f32
+        } else {
+            span
+        };
+        if cap == LineCap.Round {
+            line_arc(list, strip, p, line_delta(up, p), -pi, true, false, 0.0, u * 2.0f32);
+        }
+        line_pair(list, strip, up, down, u, false);
+    } else {
+        let u = line_u(style, distance, aspect, total);
+        line_pair(list, strip, up, down, u, true);
+        if cap == LineCap.Round {
+            line_arc(list, strip, p, line_delta(up, p), pi, true, false, u - span * 0.5f32, span);
+        }
+    }
+}
+
+// Bound tessellation before appending any vertices. A joint emits two
+// endpoints, at most precision + 2 fan points, and possibly a fresh pair.
+fn line_budget(list: const Commands&, style: LineStyle, count: i64, closed: bool, precision: i64) -> bool / {} {
+    if count > 1048576 || precision > 0x7fffffff {
+        return false;
+    }
+    let corners = if closed {
+        count
+    } else {
+        count - 2 by runtime_check()
+    };
+    let joint = if style.joint_mode == LineJoint.Round {
+        precision + 6 by runtime_check()
+    } else {
+        5
+    };
+    var budget = corners * joint + 4 by runtime_check();
+    if !closed {
+        if style.begin_cap_mode == LineCap.Round {
+            budget += precision + 3; by runtime_check()
+        }
+        if style.end_cap_mode == LineCap.Round {
+            budget += precision + 3; by runtime_check()
+        }
+    }
+    if budget < 0 || budget > 1048576 {
+        return false;
+    }
+    return list.vertices.len <= 0xffffffff - budget
+        && list.indices.len <= 0xffffffff - 3 * budget;
+}
+
+// Append a stroke, rejecting estimates above 1,048,576 vertices.
+// Scene instantiation calls this under the same TransformMath handler
+// as scene loading in the fingerprinter.
+fn line_mesh(list: Commands&, line: Line2D, image: u32[3] = [0; 3], view_size: f32[2] = [0.0; 2]) -> bool / { TransformMath, ColorMath } {
+    let points = line.points;
+    let n = points.len;
+    let style = line.style;
+    if n < 2 || style.width <= 0.0 {
+        return true;
+    }
+    let closed = style.closed && n > 2;
+    let precision = max(1, style.round_precision);
+    if !line_budget(list, style, n, closed, precision) || (image[1] == 0) != (image[2] == 0) {
+        return false;
+    }
+    var aspect: f32 = 1.0;
+    if view_size[0] != 0.0 || view_size[1] != 0.0 {
+        if view_size[0] <= 0.0 || view_size[1] <= 0.0 || image[1] == 0 {
+            return false;
+        }
+        aspect = view_size[0] / view_size[1];
+    } else if image[1] != 0 {
+        let width: f32 = image[1];
+        aspect = width / image[2];
+    }
+    let base = list.vertices.len as! u32;
+    var strip = LineStrip { image: image, color: style.default_color, precision: precision,
+        textured: style.texture_mode != LineTexture.None, up: base, down: base };
+    let half = style.width * 0.5f32;
+    let last = n - 1;
+    let stops = line.gradient.stops;
+    let curve = line.width_curve;
+    let variable = curve.values.len > 0;
+    let start_width = if variable {
+        sample_baked(curve, 0.0)
+    } else {
+        1.0f32
+    };
+    let end_width = if variable {
+        sample_baked(curve, 1.0)
+    } else {
+        1.0f32
+    };
+    let measure = strip.textured || stops.len > 0 || variable;
+    var total: f32 = 0.0;
+    if measure {
+        for i in 1..n {
+            total += line_length(line_delta(points[i], points[i - 1]));
+        }
+        if closed {
+            total += line_length(line_delta(points[last], points[0]));
+        } else {
+            if style.begin_cap_mode != LineCap.None {
+                total += half * start_width;
+            }
+            if style.end_cap_mode != LineCap.None {
+                total += half * end_width;
+            }
+        }
+        if abs(total) < 0.00001f32 {
+            return true;
+        }
+    }
+
+    var distance: f32 = 0.0;
+    var previous = points[0];
+    var forward = line_direction(line_delta(points[1], previous));
+    if closed {
+        previous = points[last];
+        forward = line_direction(line_delta(points[0], previous));
+    } else {
+        if stops.len > 0 {
+            strip.color = stops[0].color;
+        }
+        line_end(list, strip, style, previous, forward, aspect, distance, total, start_width, true);
+        if style.begin_cap_mode != LineCap.None {
+            distance = half * start_width;
+        }
+    }
+    // Closed strips start with a degenerate quad. Revisit the first
+    // joint at full distance to close the seam without a second fan.
+    let first = if closed {
+        0
+    } else {
+        1
+    };
+    let end = if closed {
+        n + 1 by runtime_check()
+    } else {
+        last
+    };
+    var seam = LineSeam {};
+    for i in first..end {
+        let current = points[i % n] by runtime_check();
+        let next = points[(i + 1) % n] by runtime_check();
+        let next_forward = line_direction(line_delta(next, current));
+        if measure && i > 0 {
+            distance += line_length(line_delta(current, previous));
+        }
+        if stops.len > 0 {
+            strip.color = sample_gradient(line.gradient, distance / total);
+        }
+        let u = line_u(style, distance, aspect, total);
+        let factor = if variable {
+            sample_baked(curve, distance / total)
+        } else {
+            1.0f32
+        };
+        line_joint(list, strip, style, previous, current, next, forward, next_forward,
+            u, factor, seam, variable && i == 0, i == n);
+        previous = current;
+        forward = next_forward;
+    }
+    if !closed {
+        if strip.textured {
+            distance += line_length(line_delta(previous, points[last]));
+            if style.end_cap_mode == LineCap.Box {
+                distance += half * end_width;
+            }
+        }
+        if stops.len > 0 {
+            strip.color = stops[stops.len - 1].color;
+        }
+        line_end(list, strip, style, points[last], forward, aspect, distance, total, end_width, false);
+    }
+    return true;
+}

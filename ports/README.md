@@ -4,6 +4,7 @@
 
 | Port | Reference | Oracle |
 |---|---|---|
+| [`godot`](godot/README.md) ([fingerprinter](godot/fingerprint.py)) | Godot 2D canvas subset | Godot 4.7.2 stable |
 | [`zlib`](zlib/zlib.honk) ([fuzzer](zlib/fuzz_diff.honk), [bench](zlib/bench.honk)) | zlib | zlib 1.4 |
 | [`digest`](digest/digest.honk) ([fuzzer](digest/fuzz_diff.honk), [bench](digest/bench.honk)) | MD5, SHA-1, SHA-2, HMAC | OpenSSL 3.5.8 |
 | [`xxhash`](xxhash/xxhash.honk) ([fuzzer](xxhash/fuzz_diff.honk), [bench](xxhash/bench.honk)) | xxHash 0.8.3 | xxHash 0.8.3 |
