@@ -1,0 +1,535 @@
+// The values of an image of honki's memory (demand/correspond.honk, a
+// value's items), and the storages its references reach. honki's cells are
+// typed places (run/state.honk Cell): a value of type t takes
+// hchk::size(g, t) cells, a struct its fields' at their offsets, an enum
+// its tag cell then its variant's fields at 1 + their offsets, a fixed
+// array its elements', and an array that is not fixed one cell, its
+// handle, naming the array storage holding its elements. A cell never
+// written within a written value is ITEM_BITS 0, whatever its type.
+namespace corr;
+import honki from "../honki";
+import token from "../honki/demand";
+import honki.demand.ast;
+import honki.check.types;
+import honki.run.state;
+import honki.run.memory;
+import .demand.correspond;
+import .correspond_ref_img;
+
+// What one image is being built from: where each cell an item shows lies
+// (per storage, its cells' entries in m_num and m_at from base, -1 for
+// none yet), the references whose ITEM_REF and ITEM_AT wait for the
+// numbers of what they reach, and the root or storage being shown, with
+// how many ITEM_BITS and ITEM_TAG items of its value come before.
+root struct Img {
+    sbase: i64[>..] = [],   // per stack storage s
+    abase: i64[>..] = [],   // per array storage, at -2 - s
+    m_num: i64[>..] = [],   // a cell's root or storage number, 0 for a cell no item shows
+    m_at: i64[>..] = [],
+    p_item: i64[>..] = [],   // a reference's ITEM_REF item,
+    p_s: i64[>..] = [],   // the storage and offset it names,
+    p_o: i64[>..] = [],
+    p_t: i64[>..] = [],   // its target's type (a slice's: its elements'),
+    p_n: i64[>..] = [],   // and a slice's length (else -1)
+    roots: i64 = 0,
+    nsto: i64 = 0,
+    cur: i64 = 0,
+    at: i64 = 0,
+    // The storages shown (show_storage): each one's storage, number and
+    // count of ITEM_BITS and ITEM_TAG items.
+    st_s: i64[>..] = [],
+    st_num: i64[>..] = [],
+    st_end: i64[>..] = [],
+    // Places in frame storages no root holds that a reference shown after
+    // its storage reaches (resolve): its storage, offset, type and count.
+    x_s: i64[>..] = [],
+    x_o: i64[>..] = [],
+    x_t: i64[>..] = [],
+    x_n: i64[>..] = [],
+}
+
+// Where cell o of storage s is shown: its entry in m_num and m_at, made
+// when make, else -1 where none is.
+fn map_slot(im: Img&, s: i64, o: i64, make: bool) -> i64 / { hrun::Memory } {
+    if o < 0 {
+        return -1;
+    }
+    var base = -1;
+    if s >= 0 {
+        while make && im.sbase.len <= s {
+            im.sbase.push(-1);
+        }
+        if s < im.sbase.len {
+            base = im.sbase[s];
+        }
+        if base < 0 && make {
+            base = new_map(im, hrun::Memory::size(s));
+            im.sbase[s] = base;
+        }
+        if base >= 0 && o >= hrun::Memory::size(s) {
+            return -1;
+        }
+    } else if s <= -2 {
+        let i = -2 - s;
+        while make && im.abase.len <= i {
+            im.abase.push(-1);
+        }
+        if i < im.abase.len {
+            base = im.abase[i];
+        }
+        if base < 0 && make {
+            base = new_map(im, hrun::Memory::acap(s));
+            im.abase[i] = base;
+        }
+        if base >= 0 && o >= hrun::Memory::acap(s) {
+            return -1;
+        }
+    }
+    return if base >= 0 {
+        base + o
+    } else {
+        -1
+    };
+}
+
+fn new_map(im: Img&, n: i64) -> i64 {
+    let base = im.m_num.len;
+    for i in 0..n {
+        im.m_num.push(0);
+        im.m_at.push(0);
+    }
+    return base;
+}
+
+// Cell o of s begins a place of the value being shown.
+fn mark(im: Img&, s: i64, o: i64) / { hrun::Memory } {
+    let k = map_slot(im, s, o, true);
+    if k >= 0 && im.m_num[k] == 0 {
+        im.m_num[k] = im.cur;
+        im.m_at[k] = im.at;
+    }
+}
+
+// A scalar's bits at its width, zero-extended (a bool 0 or 1, a float
+// its IEEE bits); t -1 for the cell's own type.
+fn bits_item(r: MemRec&, im: Img&, g: hchk::Prog&, t: i64, c: hrun::Cell) {
+    let ty = if t >= 0 {
+        t
+    } else {
+        c.t as i64
+    };
+    var w = 64;
+    var b = c.b;
+    if c.t < 0 {
+        b = 0;
+    } else if ty >= 0 {
+        let u = g.types[ty];
+        if u.k == hchk::TK.Bool {
+            b = if b != 0 {
+                1
+            } else {
+                0
+            };
+        } else if u.k == hchk::TK.Int && u.a != hchk::VARINT && u.a < hchk::INT {
+            w = hchk::width_ik(u.a);
+        } else if u.k == hchk::TK.Float && u.a == hchk::F32 {
+            w = 32;
+        }
+    }
+    if w < 64 {
+        b = b & ((1 << (w as u64)) - 1);
+    }
+    put_item(r, ITEM_BITS, b);
+    im.at++;
+}
+
+// Cell o of s was never written: ITEM_BITS 0, whatever its type.
+fn unwritten(r: MemRec&, im: Img&, s: i64, o: i64) -> bool / { hrun::Memory } {
+    if hrun::Memory::cell(s, o).t >= 0 {
+        return false;
+    }
+    mark(im, s, o);
+    put_item(r, ITEM_BITS, 0);
+    im.at++;
+    return true;
+}
+
+// The items of the value of type t at cell o of storage s.
+fn enc(r: MemRec&, im: Img&, g: hchk::Prog&, t: i64, s: i64, o: i64) / { hrun::Memory } {
+    if t < 0 {
+        return;
+    }
+    let tt = hchk::settle(g, t);
+    let u = g.types[tt];
+    match u.k {
+        Struct => {
+            let si = g.structs[u.a];
+            for i in 0..si.n {
+                let fl = g.flds[si.first + i];
+                if !fl.sfield {
+                    enc(r, im, g, fl.ty, s, o + fl.offset);
+                }
+            }
+        },
+        Enum => {
+            enc_enum(r, im, g, u.a, s, o);
+        },
+        Variant => {
+            enc_enum(r, im, g, u.a, s, o);
+        },
+        Array => {
+            let es = hchk::size(g, u.a);
+            for i in 0..u.b {
+                enc(r, im, g, u.a, s, o + i * es);
+            }
+        },
+        Arr => {
+            if unwritten(r, im, s, o) {
+                return;
+            }
+            mark(im, s, o);
+            let c = hrun::Memory::cell(s, o);
+            let n = if c.s <= -2 && hrun::Memory::valid(c.s as i64, c.b) {
+                c.n as i64
+            } else {
+                0
+            };
+            put_item(r, ITEM_LEN, n as u64);
+            let es = hchk::size(g, u.a);
+            for i in 0..n {
+                enc(r, im, g, u.a, c.s as i64, (c.o as i64) + i * es);
+            }
+        },
+        Ref => {
+            enc_ref(r, im, s, o, u.a, -1);
+        },
+        Opt => {
+            enc_ref(r, im, s, o, u.a, -1);
+        },
+        Slice => {
+            enc_ref(r, im, s, o, u.a, 0);
+        },
+        Str => {
+            enc_ref(r, im, s, o, g.t_u8, 0);
+        },
+        Unit => {},
+        Never => {},
+        Inst => {},
+        _ => {
+            mark(im, s, o);
+            bits_item(r, im, g, tt, hrun::Memory::cell(s, o));
+        },
+    }
+}
+
+// An enum value: ITEM_TAG, then its variant's fields.
+fn enc_enum(r: MemRec&, im: Img&, g: hchk::Prog&, en: i64, s: i64, o: i64) / { hrun::Memory } {
+    if unwritten(r, im, s, o) {
+        return;
+    }
+    mark(im, s, o);
+    let tag = hrun::Memory::cell(s, o).b;
+    put_item(r, ITEM_TAG, tag);
+    im.at++;
+    let ei = g.enums[en];
+    if tag < (ei.n as u64) {
+        let v = g.vars[ei.first + (tag as i64)];
+        for j in 0..v.fn_ {
+            let fl = g.flds[v.ffirst + j];
+            if !fl.sfield {
+                enc(r, im, g, fl.ty, s, o + 1 + fl.offset);
+            }
+        }
+    }
+}
+
+// A reference's (n -1) or slice's (n 0: its length from the cell) items:
+// ITEM_REF and ITEM_AT, numbered once the roots are shown (resolve), and
+// a slice's ITEM_LEN. A null optional reaches nothing: ITEM_REF 0, ITEM_AT 0.
+fn enc_ref(r: MemRec&, im: Img&, s: i64, o: i64, target: i64, n: i64) / { hrun::Memory } {
+    if unwritten(r, im, s, o) {
+        return;
+    }
+    mark(im, s, o);
+    let c = hrun::Memory::cell(s, o);
+    var ts = c.s as i64;
+    var to = c.o as i64;
+    if c.s == -1 && c.n == hrun::REL {
+        // (a self-relative link names the value it is in, layout.honk)
+        ts = s;
+        to = o + (c.o as i64);
+    } else if ts == -1 || !hrun::Memory::valid(ts, c.b) {
+        ts = -1;
+    }
+    let len = if n >= 0 {
+        c.n as i64
+    } else {
+        -1
+    };
+    if ts != -1 {
+        im.p_item.push(r.items.len);
+        im.p_s.push(ts);
+        im.p_o.push(to);
+        im.p_t.push(target);
+        im.p_n.push(len);
+    }
+    put_item(r, ITEM_REF, 0);
+    put_item(r, ITEM_AT, 0);
+    if n >= 0 {
+        put_item(r, ITEM_LEN, (if len > 0 {
+            len
+        } else {
+            0
+        }) as u64);
+    }
+}
+
+// --- storages --------------------------------------------------------------
+
+// Each reference's ITEM_REF and ITEM_AT, in the order the image reaches
+// them: a place a root or storage shown holds, else its storage, shown
+// once, after those before it (show_storage). frames: the active calls'
+// frame storages and the globals', whose places no root holds are shown
+// as values alone. False where a reference shown in a storage reaches a
+// place of a frame storage shown before that it does not show: the image
+// is to be taken again, Img.x_* naming the place, so that the storage
+// shows it too.
+fn resolve(r: MemRec&, im: Img&, g: hchk::Prog&, st: hrun::St&, frames: const i64[:]) -> bool / { hrun::Memory } {
+    var k = 0;
+    while k < im.p_item.len {
+        let s = im.p_s[k];
+        let o = im.p_o[k];
+        var slot = map_slot(im, s, o, false);
+        if slot < 0 || im.m_num[slot] == 0 {
+            let w = shown_at(im, s);
+            if w < 0 {
+                show_storage(r, im, g, st, frames, k);
+                slot = map_slot(im, s, o, false);
+            } else if is_frame(frames, s) && !extra_place(im, s, o) {
+                im.x_s.push(s);
+                im.x_o.push(o);
+                im.x_t.push(im.p_t[k]);
+                im.x_n.push(im.p_n[k]);
+                return false;
+            }
+        }
+        if slot >= 0 && im.m_num[slot] != 0 {
+            r.items[im.p_item[k]].v = im.m_num[slot] as u64;
+            r.items[im.p_item[k] + 1].v = im.m_at[slot] as u64;
+        } else {
+            let w = shown_at(im, s);
+            if w >= 0 {
+                // (a place no item of its storage starts at: the items
+                // before the next that does, or all of them)
+                r.items[im.p_item[k]].v = im.st_num[w] as u64;
+                r.items[im.p_item[k] + 1].v = at_after(im, s, o, im.st_num[w], im.st_end[w]) as u64;
+            }
+        }
+        k++;
+    }
+    return true;
+}
+
+// Which storage shown is s, or -1.
+fn shown_at(im: Img&, s: i64) -> i64 {
+    for i in 0..im.st_s.len {
+        if im.st_s[i] == s {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Whether place o of storage s is one Img.x_* holds.
+fn extra_place(im: Img&, s: i64, o: i64) -> bool {
+    for j in 0..im.x_s.len {
+        if im.x_s[j] == s && im.x_o[j] == o {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn is_frame(frames: const i64[:], s: i64) -> bool {
+    for f in frames {
+        if f == s {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The ITEM_AT of the first cell from o of storage s, shown as storage
+// num, that an item of it starts at; end where none does.
+fn at_after(im: Img&, s: i64, o: i64, num: i64, end: i64) -> i64 / { hrun::Memory } {
+    let cells = if s <= -2 {
+        hrun::Memory::acap(s)
+    } else {
+        hrun::Memory::size(s)
+    };
+    var i = if o > 0 {
+        o
+    } else {
+        0
+    };
+    while i < cells {
+        let k = map_slot(im, s, i, false);
+        if k >= 0 && im.m_num[k] == num {
+            return im.m_at[k];
+        }
+        i++;
+    }
+    return end;
+}
+
+// The storage reference k reaches, which no item shows yet: ITEM_STORAGE,
+// then its values, of k's type. An array's: as many as its length's
+// elements take, where its handle is still where it was last stored, else
+// as far as its cells are written; a frame's or the globals' (a place no
+// root holds): the values at the places references reach there, in their
+// order in it; a literal's or temporary's: the one value of k's type it
+// holds, else each cell as its own type gives it.
+fn show_storage(r: MemRec&, im: Img&, g: hchk::Prog&, st: hrun::St&, frames: const i64[:], k: i64) / { hrun::Memory } {
+    let s = im.p_s[k];
+    let t = im.p_t[k];
+    im.nsto++;
+    im.cur = im.roots + im.nsto;
+    im.at = 0;
+    put_item(r, ITEM_STORAGE, 0);
+    let es = if t >= 0 {
+        hchk::size(g, t)
+    } else {
+        1
+    };
+    if is_frame(frames, s) {
+        show_places(r, im, g, s, k);
+    } else if s <= -2 && t >= 0 && es > 0 {
+        let n = array_cells(g, st, s);
+        for i in 0..(n + es - 1) / es {
+            enc(r, im, g, t, s, i * es);
+        }
+    } else {
+        let cells = if s <= -2 {
+            hrun::Memory::acap(s)
+        } else {
+            hrun::Memory::size(s)
+        };
+        let last = written_end(s, cells);
+        if t >= 0 && es > 0 && ((im.p_n[k] < 0 && im.p_o[k] == 0 && es == cells) || es == 1) {
+            for i in 0..(last + es - 1) / es {
+                enc(r, im, g, t, s, i * es);
+            }
+        } else {
+            for i in 0..last {
+                let c = hrun::Memory::cell(s, i);
+                if c.t < 0 {
+                    unwritten(r, im, s, i);
+                } else {
+                    enc(r, im, g, c.t as i64, s, i);
+                }
+            }
+        }
+    }
+    im.st_s.push(s);
+    im.st_num.push(im.cur);
+    im.st_end.push(im.at);
+}
+
+// The cells array storage s's elements take: its length's, from the
+// handle that last named it (run/state.honk holder) while that is still
+// there, else as far as its cells are written.
+fn array_cells(g: hchk::Prog&, st: hrun::St&, s: i64) -> i64 / { hrun::Memory } {
+    let i = -2 - s;
+    if i < st.aown.len {
+        let w = st.aown[i];
+        let cap = if w.hs <= -2 {
+            hrun::Memory::acap(w.hs)
+        } else if w.hs >= 0 {
+            hrun::Memory::size(w.hs)
+        } else {
+            0
+        };
+        if w.hs != -1 && hrun::Memory::valid(w.hs, w.hb) && w.ho >= 0 && w.ho < cap {
+            let h = hrun::Memory::cell(w.hs, w.ho);
+            if h.t >= 0 && (h.s as i64) == s && h.b == hrun::Memory::serial(s) {
+                let u = g.types[hchk::settle(g, h.t as i64)];
+                if (u.k == hchk::TK.Arr || u.k == hchk::TK.Slice) && u.a >= 0 {
+                    return (h.n as i64) * hchk::size(g, u.a);
+                }
+            }
+        }
+    }
+    return written_end(s, hrun::Memory::acap(s));
+}
+
+// One past the last of storage s's first `cells` cells that was written.
+fn written_end(s: i64, cells: i64) -> i64 / { hrun::Memory } {
+    var last = 0;
+    for i in 0..cells {
+        if hrun::Memory::cell(s, i).t >= 0 {
+            last = i + 1;
+        }
+    }
+    return last;
+}
+
+// The places of frame storage s that references reach and no root holds,
+// in their order in it, each its values: those of the references k and
+// after that resolve has, and those it found after (Img.x_*).
+fn show_places(r: MemRec&, im: Img&, g: hchk::Prog&, s: i64, k: i64) / { hrun::Memory } {
+    var po: i64[>..] = [];
+    var pt: i64[>..] = [];
+    var pn: i64[>..] = [];
+    for j in k..im.p_item.len {
+        if im.p_s[j] == s {
+            let q = map_slot(im, s, im.p_o[j], false);
+            if q < 0 || im.m_num[q] == 0 {
+                po.push(im.p_o[j]);
+                pt.push(im.p_t[j]);
+                pn.push(im.p_n[j]);
+            }
+        }
+    }
+    for j in 0..im.x_s.len {
+        if im.x_s[j] == s {
+            po.push(im.x_o[j]);
+            pt.push(im.x_t[j]);
+            pn.push(im.x_n[j]);
+        }
+    }
+    // (in their order in s, the first reference's first where two start alike)
+    for i in 1..po.len {
+        var j = i;
+        while j > 0 && po[j - 1] > po[j] {
+            let o = po[j];
+            po[j] = po[j - 1];
+            po[j - 1] = o;
+            let t = pt[j];
+            pt[j] = pt[j - 1];
+            pt[j - 1] = t;
+            let n = pn[j];
+            pn[j] = pn[j - 1];
+            pn[j - 1] = n;
+            j--;
+        }
+    }
+    var end = -1;   // where the places shown so far end
+    for i in 0..po.len {
+        if po[i] >= end {
+            let es = if pt[i] >= 0 {
+                hchk::size(g, pt[i])
+            } else {
+                1
+            };
+            let n = if pn[i] >= 0 {
+                pn[i]
+            } else {
+                1
+            };
+            for e in 0..n {
+                enc(r, im, g, pt[i], s, po[i] + e * es);
+            }
+            end = po[i] + n * es;
+        }
+    }
+}
