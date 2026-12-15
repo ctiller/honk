@@ -8,9 +8,11 @@ import struct
 import tempfile
 
 if __package__:
+    from .albedo_cases import add_albedo, write_images
     from .fingerprint import HERE, ROOT, VERSION, run
     from .primitive_cases import add_primitives, compare_geometry
 else:
+    from albedo_cases import add_albedo, write_images
     from fingerprint import HERE, ROOT, VERSION, run
     from primitive_cases import add_primitives, compare_geometry
 
@@ -124,17 +126,39 @@ def validate(corpus, data):
     right = 4 * (16 * 48 + 28)
     if cross[left:left + 4] != bytes((0, 255, 0, 255)) or cross[right:right + 4] != bytes((255, 0, 0, 255)):
         raise AssertionError("missing per-fragment depth transition")
+    grid = frames["albedo-grid"]
+    expected = bytes(c for y in range(32) for x in range(48)
+                     for c in (255 * (x < 16), 255 * (16 <= x < 32), 255 * (y >= 16), 255))
+    if grid != expected or frames["albedo-mip-nearest"] != grid or frames["albedo-clear"] != b"\xff" * SIZE:
+        raise AssertionError("incorrect texture orientation, alpha or reset")
+    if frames["albedo-repeat"] == frames["albedo-clamp"] or frames["albedo-default"] != frames["albedo-linear"]:
+        raise AssertionError("unexpected sampler defaults or UV wrap")
+    for key in ("albedo-linear", "albedo-linear-tones"):
+        if len(set(struct.iter_unpack("4B", frames[key]))) < 500:
+            raise AssertionError(f"{key} lacks filtered colors")
+    shared = frames["albedo-shared"]
+    strips = [b"".join(shared[j + x:j + x + 48] for j in range(0, SIZE, 192)) for x in range(0, 192, 48)]
+    if strips[0] != b"\xff" * (SIZE // 4) or strips[1] != strips[3] or len(set(strips)) != 3:
+        raise AssertionError("missing material precedence or shared texture")
 
 
 def compare(corpus, ref, got):
-    if len(ref) != len(got):
+    if len(ref) != len(got) or len(ref) != len(corpus) * SIZE:
         raise AssertionError(f"expected {len(ref)} bytes, got {len(got)}")
+    # The extra filtered sRGB precision probe permits one output code
+    # on RGB. Alpha, coverage and all other frames stay byte exact.
+    names = list(corpus)
+    differences = 0
     for offset, (a, b) in enumerate(zip(ref, got)):
         if a != b:
             index, byte = divmod(offset, SIZE)
             pixel, channel = divmod(byte, 4)
-            raise AssertionError(f"{list(corpus)[index]} ({pixel % 48},{pixel // 48}) "
+            if names[index] == "albedo-linear-tones" and channel < 3 and abs(a - b) == 1:
+                differences += 1
+                continue
+            raise AssertionError(f"{names[index]} ({pixel % 48},{pixel // 48}) "
                                  f"{'RGBA'[channel]} Godot={a} Honk={b}")
+    return differences
 
 
 def main():
@@ -150,10 +174,13 @@ def main():
         work = Path(tmp)
         if run([godot, "--version"], work).decode().strip() != VERSION:
             raise RuntimeError(f"expected Godot {VERSION}")
+        (work / "project.godot").write_text('config_version=5\n[application]\nconfig/name="Mesh"\n')
+        write_images(work)
+        run([godot, "--headless", "--path", work, "--import", "--audio-driver", "Dummy"], work)
         shutil.copy(HERE / "fixtures/spatial/meshes.tscn", work)
         add_primitives(work, corpus)
+        add_albedo(work, corpus)
         payload = struct.pack("<I", len(corpus)) + b"".join(corpus.values())
-        (work / "project.godot").write_text('config_version=5\n[application]\nconfig/name="Mesh"\n')
         (work / "mesh.bin").write_bytes(bytes(4) + payload)
         name, ref, supported, trace = reference(godot, work, 0, corpus)
         validate(corpus, ref)
@@ -182,8 +209,10 @@ def main():
                 got = (work / "honk.bin").read_bytes()
                 expected, trace = references[name]
                 scenes = compare_geometry(corpus, trace, (work / "honk-geometry.bin").read_bytes())
-                compare(corpus, expected, got)
-                print(f"PASS -O{opt} {name} {len(corpus)} frames {hashlib.sha256(got).hexdigest()} "
+                differences = compare(corpus, expected, got)
+                print(f"PASS -O{opt} {name} {len(corpus) - 1} exact frames, "
+                      f"filtered tones {differences} RGB deltas of one, "
+                      f"Godot {hashlib.sha256(expected).hexdigest()} Honk {hashlib.sha256(got).hexdigest()} "
                       f"{scenes} geometry traces {hashlib.sha256(trace).hexdigest()}", flush=True)
 
 

@@ -43,54 +43,7 @@ and editor gizmos remain outside this comparison. See the separate
 
 ## Mesh rendering
 
-Create a scene-local [ArrayMesh](../../ports/godot/mesh_render.honk) with
-`spatial::add_mesh(scene, points, indices)`. Supply finite local xyz positions
-and zero-based u32 triangle indices. Invalid input returns -1. Share the
-returned ID between instances. Pass `spatial::mesh_node(instance)` to
-`spatial::create` and attach with `canvas::add_child`. Update the resource
-ID, opaque sRGB albedo or cull mode with `spatial::set_instance`.
-Mesh ID -1 removes the surface without detaching the node.
-
-`spatial::render_scene` uses the active camera and draws attached, visible
-instances through `graphics::Graphics`. It clears to transparent black
-even without a camera. The vertex [program](../../ports/godot/mesh_shaders.honk)
-reads the corrected projection through `gpu::Uniform`, lowered to a 64-byte
-push constant. Both stages use `gpu::ReadStorage` for model-view transforms
-and colors in one read-only buffer at set 0, binding 3. The same programs
-run under [host handlers](../../ports/godot/mesh_3d_test.honk).
-The Vulkan pass uses clockwise fronts and a shared reverse depth buffer.
-
-After `vulkan::prepare`, `spatial::color_precision(session.vendor_id)`
-selects Fraction4 on GeForce and Fraction8 on Iris Xe. `canvas::ColorMath`
-approximates mobile linear RGB10 and sRGB conversion per instance.
-Arbitrary colors, coplanar ties and clipping boundaries may differ.
-Only one opaque unshaded triangle surface per mesh is supported.
-
-[`spatial::add_primitive`](../../ports/godot/primitive_mesh.honk) and the
-[loader](../../ports/godot/mesh_text.honk) support BoxMesh, PlaneMesh,
-QuadMesh, SphereMesh, CylinderMesh and CapsuleMesh. The limit is 1,048,576
-positions per primitive and per packed instance, counting shared meshes once.
-Use nonnegative subdivisions and at least four radial segments. Spheres
-need positive radius and rings. Capsule height must cover the diameter.
-Text assignments adjust the other dimension in order.
-
-Embedded and external StandardMaterial3D resources require `shading_mode = 0`
-when active. Use normalized albedo and disabled transparency.
-`material_override` takes priority over `surface_material_override/0`,
-then the mesh material. Assign the mesh before its surface override.
-Instances copy active materials. Live material edits, 3D textures,
-lighting and shadows remain pending.
-
-[`spatial::surface_get_arrays`](../../ports/godot/mesh_attributes.honk)
-fills `MeshArrays` with positions and indices. Primitives add normals,
-signed tangents, UVs and optional [UV2](../../ports/godot/lightmap_uv.honk)
-via `add_uv2` and `uv2_padding` at the default texel size of 0.2.
-
-The [mesh comparison](../../ports/godot/mesh_3d_fingerprint.py) uses Godot
-4.7.2 mobile, `honkc --trust=unverified` and `spirv-val` on Windows x64.
-All 358 offscreen 48×32 RGBA8 frames and 64 packed scene traces matched
-on Intel Iris Xe and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`.
-Traces include surface arrays, shared IDs, active albedo and culling.
+See [surfaces, materials, shader capabilities and comparison results](godot_mesh.md).
 
 ## Camera3D
 
