@@ -15,6 +15,9 @@ one in variable mode. The text does not say which mode the latter takes;
 honkc currently gives it variable mode, pending
 [the finding](../../../../docs/findings/variant-join-mode.md).
 
+`join_*`: a join of variants holds the references its branches hold, not
+those another variant of the enum could.
+
 The runner checks honkc on each backend at -O0, -O1 and -O2. With
 `--honki <honki>` it also checks that honki prints each accepted case's
 expected output, except for cases marked `honki_differs`, which name the
