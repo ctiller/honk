@@ -27,7 +27,12 @@
 // (correspond_x64_rt.honk: spec code's exact numbers, libm, the bit
 // helpers, std's slice pools, find_any and find_pair, gs_fmt_quoted,
 // os.trim_memory, and os.env, which finds no variable as NoEnv). Not
-// served (Other): threads, the file system, the clocks and randomness.
+// served (Other): threads and the file system. The clocks and random seeds
+// are an empty tape's (correspond_sync.honk clock_serve).
+//
+// A served call leaves the registers, flags and stack below the return
+// address it may clobber (SysV) poisoned (clobber), so that code that
+// keeps a value in one across a call shows it.
 //
 // Its parameters, the machine's and not the native build's: each data
 // stack is DSTK_BYTES with a guard gap after it, the native stack
@@ -460,6 +465,65 @@ fn float_result(f: i64) -> bool / { ir::Ir } {
     return ty == be::Ty.F64 || ty == be::Ty.F32;
 }
 
+// What a call the machine returns from may leave behind (System V x86-64
+// ABI 3.2): every caller-saved integer register and vector register, the
+// status flags, and the 128 bytes below the return address's slot and the
+// slot itself hold POISON; the direction flag stays clear.
+fn clobber(m: x64m::Machine&) {
+    let lost: i64[9] = [x64m::RAX, x64m::RCX, x64m::RDX, x64m::RSI, x64m::RDI, x64m::R8, x64m::R9, x64m::R10, x64m::R11];
+    for k in 0..9 {
+        m.regs[lost[k]] = POISON | (lost[k] as! u64);
+    }
+    for k in 0..m.xmm.len {
+        m.xmm[k] = POISON | ((k + 16) as! u64);
+    }
+    m.rflags |= x64m::RFLAGS_STATUS_MASK;
+    for k in 0..17 {
+        let _ = x64m::write_mem(m, m.regs[x64m::RSP] - ((8 * k) as! u64), 8, POISON);
+    }
+}
+
+// Result r of a call of IR function f in its register, the bits past its
+// type's width left poisoned.
+fn result(m: x64m::Machine&, f: i64, r: u64) / { ir::Ir } {
+    if f < 0 {
+        m.regs[x64m::RAX] = r;
+        return;
+    }
+    let sg = ir::Ir::sigs()[ir::Ir::funcs()[f].sig];
+    if sg.results.n == 0 {
+        return;
+    }
+    let ty = ir::Ir::tys()[sg.results.first];
+    let mask = if ty == be::Ty.I8 {
+        low_bits(1)
+    } else if ty == be::Ty.I16 {
+        low_bits(2)
+    } else if ty == be::Ty.I32 || ty == be::Ty.F32 {
+        low_bits(4)
+    } else {
+        low_bits(8)
+    };
+    let x = (r & mask) | (POISON << 4 & ~mask);
+    if float_result(f) {
+        m.xmm[0] = x;
+    } else {
+        m.regs[x64m::RAX] = x;
+    }
+}
+
+// The address of data object d in the image (-1 as u64 if it has none).
+fn data_addr(o: const obj::Obj&, img: const verify::LinkedImage&, d: i64) -> u64 / { ir::Ir } {
+    let nm = ir::name_of(ir::Ir::datas()[d].name);
+    for s in 0..o.syms.len {
+        let y = o.syms[s];
+        if y.sec >= 0 && !y.is_section && o.names[y.name..y.name + y.name_len] == nm {
+            return img.sym_addr[s];
+        }
+    }
+    return 0xffffffffffffff00;
+}
+
 // Runs gs_main of the linked image on the machine.
 fn machine_run(o: const obj::Obj&, img: const verify::LinkedImage&, gs_main: i64, sy: Syncs&) -> Seen / { ir::Ir } {
     var h = MHost {};
@@ -513,6 +577,9 @@ fn machine_run(o: const obj::Obj&, img: const verify::LinkedImage&, gs_main: i64
     let top = NSTK_BASE + (NSTK_BYTES as! u64) - 64;
     m.regs[x64m::RSP] = top;
     let _ = x64m::write_mem(m, top, 8, verify::LINK_HALT_RIP);
+    for d in sy.datas {
+        atomic_place(sy, d, data_addr(o, img, d));
+    }
     loop {
         x64m::run_machine(m);
         if m.halt == x64m::Halt.Ok {
@@ -567,9 +634,8 @@ fn machine_run(o: const obj::Obj&, img: const verify::LinkedImage&, gs_main: i64
             0
         } else {
             ends[idx - 1]
-        }..ends[idx]];
+        } ..ends[idx]];
         let f = img.ext_ir_funcs[idx];
-        sync_call(sy, nm);
         var a: u64[>..] = [];
         if !call_args(m, f, a) {
             return ir_other(h.out, h.err, f"the arguments of {nm} out of memory");
@@ -578,13 +644,25 @@ fn machine_run(o: const obj::Obj&, img: const verify::LinkedImage&, gs_main: i64
         while a.len < 8 {
             a.push(0);
         }
+        var text: u8[>..] = [];
+        var val: u64 = 0;
+        if text_call(nm) && !mbytes(m, a[0], sx(a[1]), text) {
+            return ir_other(h.out, h.err, f"the text of {nm} out of memory");
+        }
+        if atomic_call(nm) {
+            let x, _ = x64m::read_mem(m, a[0], a[1] as! i64);
+            val = x;
+        }
+        sync_call(sy, nm, a[..], text[..], val);
         // What a runtime function writes at a data stack's top (a text it
         // formats, say) is mapped before it runs.
         for v in a {
             ds_near(m, h, v);
         }
         var r: u64 = 0;
-        if !(if rt_has(nm) {
+        if !(if clock_serve(sy, nm, a[..], r) {
+            true
+        } else if rt_has(nm) {
             rt_serve(m, h, xs, nm, a, r)
         } else {
             mserve(m, h, nm, a, r)
@@ -606,15 +684,12 @@ fn machine_run(o: const obj::Obj&, img: const verify::LinkedImage&, gs_main: i64
             m.halt = x64m::Halt.Running;
             continue;
         }
-        if float_result(f) {
-            m.xmm[0] = r;
-        } else {
-            m.regs[x64m::RAX] = r;
-        }
         let ret, ok = mword(m, m.regs[x64m::RSP]);
         if !ok {
             return ir_other(h.out, h.err, "the return address out of memory");
         }
+        clobber(m);
+        result(m, f, r);
         m.regs[x64m::RSP] += 8;
         m.rip = ret;
         m.halt = x64m::Halt.Running;

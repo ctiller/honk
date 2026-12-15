@@ -43,7 +43,8 @@ let CK_CONTRACT: i64 = 8;
 // What a run shows: how it ended; its code, the status's low 8 bits
 // (tools §7.3) for Status and the Check's kind (CK_*) for Check; what it
 // wrote, in order: to standard output, trace[..outs], and to standard
-// error, trace[outs..]; and its memory at each sync point, below. An
+// error, trace[outs..]; and at each sync point, below, what it asked and
+// its memory. An
 // unhandled Abort's report, `honk runtime error: ` and its message, is
 // written; an unhandled Check's report is not, as only its kind and status
 // are contract (language §9.3). A message the caller gives a Check
@@ -55,6 +56,7 @@ struct Seen {
     outs: i64,
     trace: u8[],
     syncs: Sync[] = [],
+    asks: u8[] = [],
     items: Item[>..] = [],
 }
 
@@ -140,7 +142,24 @@ struct Seen {
 // Atomic operations are loads and writes alike. Compiled code need not
 // call the runtime at one: the harness stops at it where honkc's frame
 // maps mark it.
-struct Sync { kind: i64, first: i64 }   // what the point is (SYNC_*), its image's first item
+//
+// What a point asks is its bytes of Seen.asks, from its `ask` to the next
+// point's (a number is 8 bytes, the low first):
+//   * Host::write: its stream (1 or 2), one byte, then the text;
+//   * Host::clock: which clock, one byte; Host::sleep: the milliseconds;
+//   * Host::env: what it asks for, one byte, then the variable's name;
+//   * an atomic operation: one byte, 0 for a load and 1 for a write
+//     (store, add, exchange, compare_exchange); the global's key, as
+//     ITEM_GLOBAL has it; and, zero-extended, the value it found there and
+//     the value it left;
+//   * any other point: nothing. flush and seed have no arguments. The other
+//     Host members (files, directories, standard input, processes) have,
+//     but no run here gets past one: honki does not define their answers
+//     without a host (End.Other).
+// So neither image nor ask tells apart two atomic writes that find and
+// leave the same values (a store from an add), nor shows the value a
+// failed compare_exchange expected: what depends on either shows later.
+struct Sync { kind: i64, first: i64, ask: i64 }   // what the point is (SYNC_*), its image's first item, its ask's first byte
 struct Item { tag: i64, v: u64, used: bool }
 
 let SYNC_HOST: i64 = 0;   // + the Host member's index in host.honk's order
@@ -189,15 +208,31 @@ spec fn split(s: const Seen&) -> bool {
     0 <= s.outs && s.outs <= s.trace.len
 }
 
-// Whether s's sync points lie in order within its items.
+// Whether s's sync points lie in order within its items and its asks.
 spec fn synced(s: const Seen&) -> bool {
     for k in 0..s.syncs.len {
-        let next = if k + 1 < s.syncs.len { s.syncs[k + 1].first } else { s.items.len };
+        let next = if k + 1 < s.syncs.len {
+            s.syncs[k + 1].first
+        } else {
+            s.items.len
+        };
         if s.syncs[k].first < 0 || s.syncs[k].first > next {
+            return false;
+        }
+        if s.syncs[k].ask < 0 || s.syncs[k].ask > ask_end(s, k) {
             return false;
         }
     }
     return true;
+}
+
+// Where what s's sync point k asks ends.
+spec fn ask_end(s: const Seen&, k: i64) -> i64 {
+    if k + 1 < s.syncs.len {
+        s.syncs[k + 1].ask
+    } else {
+        s.asks.len
+    }
 }
 
 // Where the value starting at item i of s's image ends.
@@ -228,8 +263,16 @@ spec fn roots_end(s: const Seen&, lo: i64, hi: i64) -> i64 {
 spec fn image_owes(r: const Seen&, c: const Seen&, k: i64) -> bool {
     let rlo = r.syncs[k].first;
     let clo = c.syncs[k].first;
-    let rend = if k + 1 < r.syncs.len { r.syncs[k + 1].first } else { r.items.len };
-    let cend = if k + 1 < c.syncs.len { c.syncs[k + 1].first } else { c.items.len };
+    let rend = if k + 1 < r.syncs.len {
+        r.syncs[k + 1].first
+    } else {
+        r.items.len
+    };
+    let cend = if k + 1 < c.syncs.len {
+        c.syncs[k + 1].first
+    } else {
+        c.items.len
+    };
     if r.syncs[k].kind != c.syncs[k].kind {
         return false;
     }
@@ -341,29 +384,100 @@ spec fn image_owes(r: const Seen&, c: const Seen&, k: i64) -> bool {
         let sb = wc[seg];
         seg++;
         i = rst[sa] + 1;
-        ie = if sa + 1 < rst.len { rst[sa + 1] } else { rend };
+        ie = if sa + 1 < rst.len {
+            rst[sa + 1]
+        } else {
+            rend
+        };
         j = cst[sb] + 1;
-        je = if sb + 1 < cst.len { cst[sb + 1] } else { cend };
+        je = if sb + 1 < cst.len {
+            cst[sb + 1]
+        } else {
+            cend
+        };
     }
     return false;
 }
 
-// Whether c's first n sync points are ones r's allow: of the same kinds,
-// and, where images counts, with the memory r's allow.
-spec fn images_owe(r: const Seen&, c: const Seen&, n: i64, images: bool) -> bool {
+// Whether c's first n sync points are r's: of the same kinds, asking the
+// same, with the memory r's allow.
+spec fn images_owe(r: const Seen&, c: const Seen&, n: i64) -> bool {
     if n > r.syncs.len || n > c.syncs.len {
         return false;
     }
     for k in 0..n {
-        if r.syncs[k].kind != c.syncs[k].kind || images && !image_owes(r, c, k) {
+        if r.syncs[k].kind != c.syncs[k].kind
+            || r.asks[r.syncs[k].ask..ask_end(r, k)] != c.asks[c.syncs[k].ask..ask_end(c, k)] || !image_owes(r, c, k) {
             return false;
         }
     }
     return true;
 }
 
+// Whether s's sync point k writes text to a stream.
+spec fn writes(s: const Seen&, k: i64) -> bool {
+    s.syncs[k].kind == SYNC_HOST && s.syncs[k].ask < ask_end(s, k)
+}
+
+// Whether c asks what r's first n sync points ask, in their order, and,
+// where whole, nothing more: the same points asking the same, save that a
+// stream's text may be cut into other writes, adjacent writes to one
+// stream being one and a write of no text none.
+spec fn asks_owe(r: const Seen&, c: const Seen&, n: i64, whole: bool) -> bool {
+    if n > r.syncs.len {
+        return false;
+    }
+    var i = 0;
+    var j = 0;
+    var ri = 0;   // of point i's text, the bytes matched; rj of j's
+    var rj = 0;
+    while true {
+        // (a write's first byte is its stream)
+        while i < n && writes(r, i) && r.syncs[i].ask + 1 + ri >= ask_end(r, i) {
+            i++;
+            ri = 0;
+        }
+        while j < c.syncs.len && writes(c, j) && c.syncs[j].ask + 1 + rj >= ask_end(c, j) {
+            j++;
+            rj = 0;
+        }
+        if i >= n {
+            return !whole || j >= c.syncs.len;
+        }
+        if j >= c.syncs.len || r.syncs[i].kind != c.syncs[j].kind || writes(r, i) != writes(c, j) {
+            return false;
+        }
+        let ra = r.syncs[i].ask;
+        let ca = c.syncs[j].ask;
+        if writes(r, i) {
+            if r.asks[ra] != c.asks[ca] {
+                return false;
+            }
+            let rn = ask_end(r, i) - ra - 1 - ri;
+            let cn = ask_end(c, j) - ca - 1 - rj;
+            let m = if rn < cn {
+                rn
+            } else {
+                cn
+            };
+            if r.asks[ra + 1 + ri..ra + 1 + ri + m] != c.asks[ca + 1 + rj..ca + 1 + rj + m] {
+                return false;
+            }
+            ri += m;
+            rj += m;
+        } else {
+            if r.asks[ra..ask_end(r, i)] != c.asks[ca..ask_end(c, j)] {
+                return false;
+            }
+            i++;
+            j++;
+        }
+    }
+    return false;
+}
+
 // Whether a compiled run c is one the reference run r allows: the same
-// end, code, output and memory at every sync point; anything after a
+// end, code, output, and at every sync point asks and memory; anything after a
 // requires violated; and past a hole, or out of honki's fuel, anything
 // that first writes what honki wrote and passes the sync points honki
 // passed with the memory honki had (save the last, the run's end). A
@@ -372,10 +486,20 @@ spec fn owes(r: const Seen&, c: const Seen&) -> bool {
     return owes_in(r, c, true);
 }
 
-// What owes asks save memory: the same end, code and output, and sync
-// points of the same kinds. The `observed` proofs below demand it alone;
-// they hold whenever the full ones do, and are checked before the compiled
-// runs show memory.
+// What owes asks save memory: the same end, code and output, and the same
+// asks in the same order (asks_owe). The `observed` proofs below demand it
+// alone; they hold whenever the full ones do, and are checked before the
+// compiled runs show memory. What they leave out:
+//   * the image of memory at every sync point: what each global and local
+//     holds, so a wrong value shows only once an ask, the output, the end
+//     or the code depends on it;
+//   * where one write to a stream ends and the next, with no other ask
+//     between them, begins, and a write of no text (language §3.7 and
+//     effects §3.5 have print write once; whether a run shows that is
+//     docs/findings/output-write-boundaries.md);
+//   * and what Seen does not hold at all: what atomic writes' asks leave
+//     out (above), the report and any message of an unhandled Check, the
+//     status's bits above the low 8, and time.
 spec fn observes(r: const Seen&, c: const Seen&) -> bool {
     return owes_in(r, c, false);
 }
@@ -390,10 +514,10 @@ spec fn owes_in(r: const Seen&, c: const Seen&, images: bool) -> bool {
     if r.end == End.Hole || r.end == End.Fuel {
         return c.end != End.Requires && c.end != End.Hole && starts_at(c, 0, c.outs, r.trace[..r.outs])
             && starts_at(c, c.outs, c.trace.len, r.trace[r.outs..])
-            && r.syncs.len >= 1 && images_owe(r, c, r.syncs.len - 1, images);
+            && r.syncs.len >= 1 && asks_owe(r, c, r.syncs.len - 1, false) && (!images || images_owe(r, c, r.syncs.len - 1));
     }
-    return r.end == c.end && r.code == c.code && r.outs == c.outs && r.trace == c.trace
-        && r.syncs.len == c.syncs.len && images_owe(r, c, r.syncs.len, images);
+    return r.end == c.end && r.code == c.code && r.outs == c.outs && r.trace == c.trace && asks_owe(r, c, r.syncs.len, true)
+        && (!images || r.syncs.len == c.syncs.len && images_owe(r, c, r.syncs.len));
 }
 
 // The correspondence, where honki defines the run: at every level, with
@@ -403,7 +527,7 @@ proof corresponds(src: const u8[:])
     requires accepted(src) && reference(src).end != End.Other;
     every_build(src, true);
 
-// What corresponds demands save memory.
+// What corresponds demands save what observes leaves out.
 proof corresponds_observed(src: const u8[:])
     requires accepted(src) && reference(src).end != End.Other;
     every_build(src, false);
@@ -437,7 +561,8 @@ fn ir_run(src: const u8[:], level: i64, optimized: bool) -> Seen;
 // the machine model: `compiled` with the x86-64 backend.
 fn x64_run(src: const u8[:], level: i64) -> Seen;
 
-// The front end and be/lower: the IR runs as honki runs src.
+// The front end and be/lower: the IR runs as honki runs src. (Each layer's
+// _observed form leaves out what observes does.)
 proof lowers(src: const u8[:])
     requires accepted(src) && reference(src).end != End.Other;
     every_level(src, 0, true);

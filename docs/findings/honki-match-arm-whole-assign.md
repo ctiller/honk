@@ -17,6 +17,4 @@ program main() -> i64 / { Stdio, Foreign } {
 
 The same holds when the payload holds an `F..` field in place of the array.
 
-Effect on the correspondence demand (`verify/demand/correspond.honk`): honki's memory image at the `print` shows `p` as a reference into `e`, whose storage now holds `E.C`. So the image has `p` reaching a value that `p` does not read.
-
-Question: is this program an error under §8.1 and §9.6, as the text reads? If it is accepted, what does `p` refer to after the assignment?
+Question: is this program an error under §8.1 and §9.6, as the text reads?
