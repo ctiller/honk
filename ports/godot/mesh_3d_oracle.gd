@@ -42,7 +42,11 @@ func surface(file: FileAccess, trace: FileAccess) -> ArrayMesh:
             arrays[channel] = coords
     var mesh := ArrayMesh.new()
     mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-    var result := mesh.surface_get_arrays(0)
+    trace_arrays(mesh, 0, trace)
+    return mesh
+
+func trace_arrays(mesh: Mesh, i: int, trace: FileAccess):
+    var result := mesh.surface_get_arrays(i)
     var channels := [Mesh.ARRAY_VERTEX, Mesh.ARRAY_INDEX, Mesh.ARRAY_NORMAL, Mesh.ARRAY_TANGENT,
         Mesh.ARRAY_COLOR, Mesh.ARRAY_TEX_UV, Mesh.ARRAY_TEX_UV2]
     for k in channels:
@@ -55,7 +59,6 @@ func surface(file: FileAccess, trace: FileAccess) -> ArrayMesh:
     for k in channels:
         if result[k] != null:
             trace.store_buffer(result[k].to_byte_array())
-    return mesh
 
 func instance(file: FileAccess, stage: Node3D, meshes: Array[ArrayMesh]):
     var obj := MeshInstance3D.new()
@@ -87,29 +90,21 @@ func trace_primitives(node: Node, ids: Array[Mesh], trace: FileAccess):
         else:
             var index := ids.find(mesh)
             trace.store_32(ids.size() if index < 0 else index)
-            var active: StandardMaterial3D = node.get_active_material(0)
-            trace.store_float(active.albedo_color.r)
-            trace.store_float(active.albedo_color.g)
-            trace.store_float(active.albedo_color.b)
-            trace.store_32(active.cull_mode)
+            trace.store_32(mesh.get_surface_count())
+            for i in mesh.get_surface_count():
+                var active: StandardMaterial3D = node.get_active_material(i)
+                trace.store_float(active.albedo_color.r)
+                trace.store_float(active.albedo_color.g)
+                trace.store_float(active.albedo_color.b)
+                trace.store_32(active.cull_mode)
+                if index < 0:
+                    var label: String = mesh.surface_get_name(i) if mesh is ArrayMesh else ""
+                    var encoded := label.to_utf8_buffer()
+                    trace.store_32(encoded.size())
+                    trace.store_buffer(encoded)
+                    trace_arrays(mesh, i, trace)
             if index < 0:
                 ids.append(mesh)
-                var arrays := mesh.surface_get_arrays(0)
-                var points: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
-                var order: PackedInt32Array = arrays[Mesh.ARRAY_INDEX]
-                trace.store_32(points.size())
-                trace.store_32(order.size())
-                trace.store_buffer(points.to_byte_array())
-                trace.store_buffer(order.to_byte_array())
-                var normals: PackedVector3Array = arrays[Mesh.ARRAY_NORMAL]
-                var tangents: PackedFloat32Array = arrays[Mesh.ARRAY_TANGENT]
-                var uv: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV]
-                trace.store_buffer(normals.to_byte_array())
-                trace.store_buffer(tangents.to_byte_array())
-                trace.store_buffer(uv.to_byte_array())
-                var uv2: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV2] if arrays[Mesh.ARRAY_TEX_UV2] != null else PackedVector2Array()
-                trace.store_32(uv2.size())
-                trace.store_buffer(uv2.to_byte_array())
     for child in node.get_children():
         trace_primitives(child, ids, trace)
 

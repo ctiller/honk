@@ -132,25 +132,48 @@ def geometry(corpus, data):
             ids.append(key)
             if key == -1:
                 continue
-            r, g, b, cull = read("<3fI")
-            if cull > 2 or not all(0 <= x <= 1 for x in (r, g, b)):
-                raise AssertionError(f"bad material in {label}")
-            if key == resources:
-                resources += 1
-                points, count = read("<2I")
-                if not 0 < points <= 1048576 or not 0 < count <= points * 6 or count % 3:
+            saved = label.startswith("saved-")
+            large = label == "saved-large"
+            surfaces, = read("<I")
+            if surfaces != (2 if large else 4 if saved else 1):
+                raise AssertionError(f"bad surface count in {label}")
+            for i in range(surfaces):
+                r, g, b, cull = read("<3fI")
+                if cull > 2 or not all(0 <= x <= 1 for x in (r, g, b)):
+                    raise AssertionError(f"bad material in {label}")
+                if key < resources:
+                    continue
+                length, = read("<I")
+                name = data[offset:offset + length].decode()
+                offset += length
+                expected = f"Δ{65536+i}" if large else f"Face {i}" if saved else ""
+                if name != expected:
+                    raise AssertionError(f"bad surface name in {label}: {name!r}")
+                points, count, normals, tangents, colors, uv, uv2 = read("<7I")
+                if not 0 < points <= 1048576 or count > points * 6 or count % 3:
                     raise AssertionError(f"bad surface in {label}")
+                if saved:
+                    n = 65536 + i if large else 3
+                    directions = 3 if not large and i & 1 else 0
+                    attrs = 3 if not large and i & 2 else 0
+                    if (points, count, normals, tangents, colors, uv, uv2) != (
+                            n, 3 if large else directions, directions, directions, attrs, attrs, attrs):
+                        raise AssertionError(f"missing saved channel in {label} surface {i}")
+                elif not count or (normals, tangents, colors, uv) != (points, points, 0, points):
+                    raise AssertionError(f"bad primitive channels in {label}")
+                if uv2 not in (0, points) or ("-uv2" in label and not uv2):
+                    raise AssertionError(f"bad UV2 count in {label}: {uv2}")
+                if label == "SphereMesh-toggle" and uv2:
+                    raise AssertionError("disabling UV2 left a stale channel")
                 offset += points * 12
                 indices = read(f"<{count}I")
-                if max(indices) >= points:
-                    raise AssertionError(f"index outside {label}")
-                offset += points * (12 + 16 + 8)  # normal, tangent with sign, UV
-                uv2_count, = read("<I")
-                if uv2_count not in (0, points) or ("-uv2" in label and not uv2_count):
-                    raise AssertionError(f"bad UV2 count in {label}: {uv2_count}")
-                if label == "SphereMesh-toggle" and uv2_count:
-                    raise AssertionError("disabling UV2 left a stale channel")
-                offset += uv2_count * 8
+                if count and (max(indices) >= points or (large and max(indices) != points - 1)):
+                    raise AssertionError(f"bad index in {label}")
+                offset += normals * 12 + tangents * 16 + colors * 16 + (uv + uv2) * 8
+            if key == resources:
+                resources += 1
+        if label.startswith("saved-") and ids != ([0, 0, 0] if label == "saved-shared" else [0]):
+            raise AssertionError(f"{label} unexpected array mesh sharing {ids}")
         if not resources or (label == "shared primitives" and ids != [0, 0, 0, 0, -1, 1]):
             raise AssertionError(f"{label} unexpected sharing {ids}")
         records[label] = data[start:offset]

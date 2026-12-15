@@ -12,11 +12,13 @@ if __package__:
     from .albedo_cases import add_albedo, write_images
     from .fingerprint import HERE, ROOT, VERSION, run
     from .primitive_cases import add_primitives, compare_geometry
+    from .saved_cases import add_saved, validate_saved
 else:
     from array_cases import add_arrays, compare_arrays, surface, validate_arrays
     from albedo_cases import add_albedo, write_images
     from fingerprint import HERE, ROOT, VERSION, run
     from primitive_cases import add_primitives, compare_geometry
+    from saved_cases import add_saved, validate_saved
 
 SIZE = 48 * 32 * 4
 RED, GREEN, BLUE = (1, 0, 0), (0, 1, 0), (0, 0, 1)
@@ -103,6 +105,7 @@ def reference(godot, work, index, corpus):
 def validate(corpus, data):
     frames = {key: data[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus)}
     validate_arrays(frames)
+    validate_saved(frames)
     blank = {"empty", "back", "mirror back", "front culled", "outside", "invisible"}
     if {name for name, frame in frames.items() if not any(frame)} != blank:
         raise AssertionError("unexpected coverage or empty Godot frame")
@@ -180,6 +183,7 @@ def main():
         shutil.copy(HERE / "fixtures/spatial/meshes.tscn", work)
         add_primitives(work, corpus)
         add_albedo(work, corpus)
+        add_saved(godot, work, corpus)
         payload = struct.pack("<I", len(corpus)) + b"".join(corpus.values())
         (work / "mesh.bin").write_bytes(bytes(4) + payload)
         name, ref, supported, trace, arrays = reference(godot, work, 0, corpus)
