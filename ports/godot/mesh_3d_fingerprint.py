@@ -1,4 +1,4 @@
-"""Render identical ArrayMesh streams with Godot mobile and Honk Vulkan."""
+"""Render identical ArrayMesh streams and packed primitive scenes on both stacks."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -8,23 +8,25 @@ import struct
 import tempfile
 
 if __package__:
+    from .array_cases import add_arrays, compare_arrays, surface, validate_arrays
+    from .albedo_cases import add_albedo, write_images
     from .fingerprint import HERE, ROOT, VERSION, run
+    from .primitive_cases import add_primitives, compare_geometry
+    from .saved_cases import add_saved, validate_saved
 else:
+    from array_cases import add_arrays, compare_arrays, surface, validate_arrays
+    from albedo_cases import add_albedo, write_images
     from fingerprint import HERE, ROOT, VERSION, run
+    from primitive_cases import add_primitives, compare_geometry
+    from saved_cases import add_saved, validate_saved
 
 SIZE = 48 * 32 * 4
 RED, GREEN, BLUE = (1, 0, 0), (0, 1, 0), (0, 0, 1)
 IDENTITY = (1, 0, 0, 0, 1, 0, 0, 0, 1)
 
 
-def surface(points, indices):
-    return (struct.pack("<II", len(points), len(indices))
-            + b"".join(struct.pack("<3f", *p) for p in points)
-            + struct.pack(f"<{len(indices)}I", *indices))
-
-
-def instance(mesh=0, color=RED, origin=(0, 0, -3), basis=IDENTITY, parent=0, cull=0, hidden=0):
-    return struct.pack("<4I15f", mesh, parent, cull, hidden, *color, *basis, *origin)
+def instance(mesh=0, color=RED, origin=(0, 0, -3), basis=IDENTITY, parent=0, cull=0, hidden=0, flags=0):
+    return struct.pack("<5I15f", mesh, parent, cull, hidden, flags, *color, *basis, *origin)
 
 
 def cases():
@@ -76,12 +78,17 @@ def cases():
             instance(2, GREEN, (1.75, -1, -3.75)), camera=camera)
         add(f"cube {camera}", instance(6, BLUE, (0.5, -0.25, -3.5),
             (0.8, 0, -0.6, 0, 0.75, 0, 0.6, 0, 0.8)), instance(2, GREEN, (0, 0, -3)), camera=camera)
+    add_arrays(corpus, instance)
     return corpus
 
 
 def reference(godot, work, index, corpus):
     output = work / "godot.bin"
     output.unlink(missing_ok=True)
+    trace = work / "godot-geometry.bin"
+    trace.unlink(missing_ok=True)
+    arrays = work / "godot-arrays.bin"
+    arrays.unlink(missing_ok=True)
     log = run([godot, "--verbose", "--gpu-index", str(index), "--rendering-method", "mobile",
                "--rendering-driver", "vulkan", "--audio-driver", "Dummy", "--resolution", "64x64",
                "--disable-vsync", "--path", work, "--script", HERE / "mesh_3d_oracle.gd"], work).decode()
@@ -92,11 +99,13 @@ def reference(godot, work, index, corpus):
     data = output.read_bytes()
     if len(data) != SIZE * len(corpus):
         raise AssertionError("incomplete Godot readback")
-    return names[0], data, supported
+    return names[0], data, supported, trace.read_bytes(), arrays.read_bytes()
 
 
 def validate(corpus, data):
     frames = {key: data[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus)}
+    validate_arrays(frames)
+    validate_saved(frames)
     blank = {"empty", "back", "mirror back", "front culled", "outside", "invisible"}
     if {name for name, frame in frames.items() if not any(frame)} != blank:
         raise AssertionError("unexpected coverage or empty Godot frame")
@@ -120,17 +129,39 @@ def validate(corpus, data):
     right = 4 * (16 * 48 + 28)
     if cross[left:left + 4] != bytes((0, 255, 0, 255)) or cross[right:right + 4] != bytes((255, 0, 0, 255)):
         raise AssertionError("missing per-fragment depth transition")
+    grid = frames["albedo-grid"]
+    expected = bytes(c for y in range(32) for x in range(48)
+                     for c in (255 * (x < 16), 255 * (16 <= x < 32), 255 * (y >= 16), 255))
+    if grid != expected or frames["albedo-mip-nearest"] != grid or frames["albedo-clear"] != b"\xff" * SIZE:
+        raise AssertionError("incorrect texture orientation, alpha or reset")
+    if frames["albedo-repeat"] == frames["albedo-clamp"] or frames["albedo-default"] != frames["albedo-linear"]:
+        raise AssertionError("unexpected sampler defaults or UV wrap")
+    for key in ("albedo-linear", "albedo-linear-tones"):
+        if len(set(struct.iter_unpack("4B", frames[key]))) < 500:
+            raise AssertionError(f"{key} lacks filtered colors")
+    shared = frames["albedo-shared"]
+    strips = [b"".join(shared[j + x:j + x + 48] for j in range(0, SIZE, 192)) for x in range(0, 192, 48)]
+    if strips[0] != b"\xff" * (SIZE // 4) or strips[1] != strips[3] or len(set(strips)) != 3:
+        raise AssertionError("missing material precedence or shared texture")
 
 
 def compare(corpus, ref, got):
-    if len(ref) != len(got):
+    if len(ref) != len(got) or len(ref) != len(corpus) * SIZE:
         raise AssertionError(f"expected {len(ref)} bytes, got {len(got)}")
+    # The extra filtered sRGB precision probe permits one output code
+    # on RGB. Alpha, coverage and all other frames stay byte exact.
+    names = list(corpus)
+    differences = 0
     for offset, (a, b) in enumerate(zip(ref, got)):
         if a != b:
             index, byte = divmod(offset, SIZE)
             pixel, channel = divmod(byte, 4)
-            raise AssertionError(f"{list(corpus)[index]} ({pixel % 48},{pixel // 48}) "
+            if names[index] == "albedo-linear-tones" and channel < 3 and abs(a - b) == 1:
+                differences += 1
+                continue
+            raise AssertionError(f"{names[index]} ({pixel % 48},{pixel // 48}) "
                                  f"{'RGBA'[channel]} Godot={a} Honk={b}")
+    return differences
 
 
 def main():
@@ -142,24 +173,29 @@ def main():
     args = parser.parse_args()
     compiler, godot = args.honkc.resolve(), args.godot.resolve()
     corpus = cases()
-    payload = struct.pack("<I", len(corpus)) + b"".join(corpus.values())
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         if run([godot, "--version"], work).decode().strip() != VERSION:
             raise RuntimeError(f"expected Godot {VERSION}")
-        shutil.copy(HERE / "fixtures/spatial/meshes.tscn", work)
         (work / "project.godot").write_text('config_version=5\n[application]\nconfig/name="Mesh"\n')
+        write_images(work)
+        run([godot, "--headless", "--path", work, "--import", "--audio-driver", "Dummy"], work)
+        shutil.copy(HERE / "fixtures/spatial/meshes.tscn", work)
+        add_primitives(work, corpus)
+        add_albedo(work, corpus)
+        add_saved(godot, work, corpus)
+        payload = struct.pack("<I", len(corpus)) + b"".join(corpus.values())
         (work / "mesh.bin").write_bytes(bytes(4) + payload)
-        name, ref, supported = reference(godot, work, 0, corpus)
+        name, ref, supported, trace, arrays = reference(godot, work, 0, corpus)
         validate(corpus, ref)
-        references = {name: ref}
+        references = {name: (ref, trace, arrays)}
         for opt in args.opt or range(3):
             exe = work / f"mesh{opt}.exe"
             run([compiler, "build", "--trust=unverified", f"-O{opt}", "--no-debug",
                  HERE / "mesh_3d_fingerprint.honk", "-o", exe], ROOT)
             for device in args.device or (0, 1):
                 (work / "mesh.bin").write_bytes(struct.pack("<I", device) + payload)
-                for file in ("adapter.txt", "honk.bin", "vertex.spv", "fragment.spv"):
+                for file in ("adapter.txt", "honk.bin", "honk-geometry.bin", "honk-arrays.bin", "vertex.spv", "fragment.spv"):
                     (work / file).unlink(missing_ok=True)
                 run([exe], work)
                 name = (work / "adapter.txt").read_text(encoding="utf-8")
@@ -167,16 +203,23 @@ def main():
                 if not name or len(matches) != 1:
                     raise RuntimeError(f"ambiguous or missing Godot device {name!r}")
                 if name not in references:
-                    actual, ref, _ = reference(godot, work, matches[0], corpus)
+                    actual, ref, _, trace, arrays = reference(godot, work, matches[0], corpus)
                     if actual != name:
                         raise RuntimeError(f"expected {name}, got {actual}")
                     validate(corpus, ref)
-                    references[name] = ref
+                    references[name] = (ref, trace, arrays)
                 for stage in ("vertex", "fragment"):
                     run(["spirv-val", "--target-env", "vulkan1.1", work / f"{stage}.spv"], work)
                 got = (work / "honk.bin").read_bytes()
-                compare(corpus, references[name], got)
-                print(f"PASS -O{opt} {name} {len(corpus)} frames {hashlib.sha256(got).hexdigest()}", flush=True)
+                expected, trace, arrays = references[name]
+                records = compare_arrays(corpus, arrays, (work / "honk-arrays.bin").read_bytes())
+                scenes = compare_geometry(corpus, trace, (work / "honk-geometry.bin").read_bytes())
+                differences = compare(corpus, expected, got)
+                print(f"PASS -O{opt} {name} {len(corpus) - 1} exact frames, "
+                      f"filtered tones {differences} RGB deltas of one, "
+                      f"Godot {hashlib.sha256(expected).hexdigest()} Honk {hashlib.sha256(got).hexdigest()} "
+                      f"{scenes} geometry traces {hashlib.sha256(trace).hexdigest()} "
+                      f"{records} surfaces {hashlib.sha256(arrays).hexdigest()}", flush=True)
 
 
 if __name__ == "__main__":

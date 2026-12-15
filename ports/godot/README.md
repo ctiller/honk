@@ -12,8 +12,15 @@ list supported features, comparison results and limits.
   [3D scene properties](spatial_text.honk) and [world transforms and edits](spatial_tree.honk)
 * [Camera3D projections, frusta and picking rays](camera_3d.honk)
 * [Camera3D selection](camera_selection.honk) and [viewport registration order](viewport_nodes.honk)
-* [Indexed MeshInstance3D rendering](mesh_render.honk), [Honk mesh shaders](mesh_shaders.honk)
+* [MeshInstance3D rendering](mesh_render.honk), [Honk mesh shaders](mesh_shaders.honk),
+  [texture sampling](texture_sampling.honk)
   and [host capability probes](mesh_3d_test.honk)
+* [Primitive geometry](primitive_mesh.honk), [mesh and material loading](mesh_text.honk)
+  and [resource tests](primitive_test.honk)
+* [Surface arrays and direction packing](mesh_attributes.honk), [mesh compression](mesh_compression.honk)
+  and [lightmap UVs](lightmap_uv.honk)
+* [ArrayMesh loader](array_mesh_text.honk), [Godot resource writer](save_mesh_cases.gd)
+  and [saved mesh cases](saved_cases.py)
 * [Parallax2D scrolling and repeat grids](parallax.honk) and [camera notifications](scroll.honk)
 * [Polygon2D meshes](polygon.honk), [triangulation](triangulate.honk), [polygon loader](polygon_text.honk),
   [live edits](scene_polygon.honk) and [property traces](polygon_trace.honk)
@@ -57,7 +64,7 @@ layers and `spirv-val` on PATH.
 
 ```powershell
 build/windows-bootstrap/release/honk0.exe build honkc/main.honk -o build/honkc-godot.exe
-foreach ($test in 'tree','scene','png','loader','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d') {
+foreach ($test in 'tree','scene','png','loader','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive') {
     build/honkc-godot.exe run "ports/godot/${test}_test.honk"
 }
 py ports/godot/fingerprint.py --honkc build/honkc-godot.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
@@ -90,9 +97,12 @@ and its view after each edit on [Godot](selection_oracle.gd) and
 [Honk](selection_fingerprint.honk). It shares [tree trace helpers](tree_trace.honk)
 with the name comparison.
 
-The [mesh comparison](mesh_3d_fingerprint.py) sends the same indexed
+The [mesh comparison](mesh_3d_fingerprint.py) sends the same triangle
 geometry and instance records to [Godot mobile](mesh_3d_oracle.gd) and
 [Honk Vulkan](mesh_3d_fingerprint.honk) under a [camera rig](fixtures/spatial/meshes.tscn).
-It matches adapters by name and compares every RGBA8 byte.
+See [mesh support and comparison results](../../docs/status/godot_mesh.md),
+[ArrayMesh cases](array_cases.py), [packed cases](primitive_cases.py),
+[albedo cases](albedo_cases.py), [geometry traces](primitive_trace.honk)
+and the [shared mesh fixture](fixtures/primitive/stage.tscn).
 
 See the [Godot license](LICENSE.godot.txt) and [Oklab conversion license](LICENSE.ok_color.txt).
