@@ -11,6 +11,46 @@ def add_polygon_cases(camera):
                 ("position", 1, 27, -2)], f"polygon_{shape}")
 
 
+def add_reshape_cases(camera):
+    # Array setters take another node's current property or an empty array.
+    # A vertex word packs the X and Y coordinates in quarter pixels.
+    streams = {
+        "contour": ("polygon_edit", [
+            ("polygon", 1, 3, 0), ("vertex", 1, 4, 42 * 256 + 26), ("faces", 1, 3, 0),
+            ("colors", 1, 3, 0), ("colors", 1, 2, 0), ("faces", 1, -1, 0),
+            ("polygon", 1, -1, 0), ("polygon", 1, 2, 0), ("colors", 1, -1, 0),
+            ("vertex", 2, 0, 14 * 256 + 24), ("polygon-offset", 1, 2, -5)]),
+        "sharing": ("polygon_edit", [
+            ("texture", 1, 2, 0), ("uv", 1, 2, 0), ("polygon-color", 1, 0x888, 8),
+            ("texture", 2, 3, 0), ("texture", 1, 3, 0), ("texture", 2, 4, 0),
+            ("texture", 1, -1, 0), ("texture", 2, -1, 0), ("colors", 2, -1, 0),
+            ("texture", 1, 4, 0), ("texture", 4, 3, 0)]),
+        "hidden": ("polygon_edit", [
+            ("visible", 1, 0, 0), ("vertex", 3, 4, 20 * 256 + 46),
+            ("polygon", 1, 3, 0), ("uv", 1, 3, 0), ("colors", 1, 3, 0), ("faces", 1, 3, 0),
+            ("visible", 1, 1, 0), ("visible", 3, 1, 0), ("position", 3, 0, 12),
+            ("vertex", 3, 4, 48 * 256 + 16), ("visible", 3, 0, 0)]),
+        "atlas": ("polygon_atlas", [
+            ("texture", 1, 2, 0), ("uv-point", 1, 2, 19 * 256 + 17),
+            ("uv-offset", 1, -3, 2), ("uv-scale", 1, 3, 5), ("uv-rotation", 1, -3, 0),
+            ("uv", 1, -1, 0), ("repeat", 1, 2, 0), ("texture", 1, -1, 0),
+            ("polygon-color", 1, 0x482, 6), ("texture", 1, 2, 0)]),
+        "internal": ("polygon_faces", [
+            ("vertex", 1, 4, 81 * 256 + 32), ("polygon-color", 1, 0x824, 8),
+            ("border", 1, 9, 0), ("invert", 1, 1, 0), ("antialiased", 1, 1, 0),
+            ("border", 1, 28, 0), ("invert", 1, 0, 0), ("faces", 1, -1, 0),
+            ("colors", 1, -1, 0), ("polygon-offset", 1, 11, -8), ("invert", 1, 1, 0)]),
+        "instances": ("polygon_instances", [
+            ("polygon", 1, 2, 0), ("vertex", 1, 0, 16 * 256 + 10), ("texture", 1, 2, 0),
+            ("texture", 2, -1, 0), ("faces", 2, 3, 0), ("faces", 3, -1, 0),
+            ("polygon", 3, -1, 0), ("polygon", 3, 1, 0), ("move", 3, 0, 0),
+            ("texture", 3, 1, 0), ("uv-rotation", 3, 7, 0)]),
+    }
+    for label, (path, edits) in streams.items():
+        for flags in range(4):
+            camera(f"reshape {label} {flags}", flags | 4096, edits, path)
+
+
 def add_line_cases(camera, scene):
     for shape in ("defaults", "sharp", "limit", "bevel", "round", "coarse", "overlap",
                   "reversal", "duplicate", "closed", "loop", "pair", "tile", "stretch",
@@ -169,6 +209,21 @@ def check_meshes(corpus, ref, stride):
     # Every external graph must also match the embedded version frame by frame.
     indices = {name: i for i, name in enumerate(corpus)}
     for flags in range(4):
+        # Check the oracle exercised the setters. A hidden edit should
+        # appear on reveal, and clearing a contour must remove its pixels.
+        for label, pattern in {
+            "contour": "ABCDEDCHIAKL" if flags & 2 else "ABCCECCHIAKL",
+            "sharing": "ABCDEFGHIJKL",
+            "hidden": "ABBBBBBHIJKH",
+            "atlas": "ABCDEFGHIJK",
+            "internal": "ABBBEEGBIIKL",
+            "instances": "ABCDEFGHIIKL",
+        }.items():
+            start = indices[f"camera reshape {label} {flags}"]
+            images = [ref[j * stride + 32:(j + 1) * stride] for j in range(start, start + len(pattern))]
+            observed = "".join(chr(65 + images.index(image)) for image in images)
+            if observed != pattern:
+                raise AssertionError(f"unexpected polygon changes {label} {flags}: {observed}")
         for shape, pattern in (("blend", "01234"), ("light", "01234"), ("shared", "01234"),
                                ("inherit", "01200"), ("layer", "01034"), ("order", "01234")):
             start = indices[f"camera material {shape} {flags}"]

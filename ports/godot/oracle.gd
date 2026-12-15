@@ -98,7 +98,7 @@ func trace(out: FileAccess, sprite: AnimatedSprite2D):
     signals.clear()
 
 func sampler(node: Node) -> CanvasTexture:
-    if not (node is Sprite2D or node is TextureRect or node is Polygon2D or node is Line2D):
+    if not (node is Sprite2D or node is TextureRect or node is NinePatchRect or node is Polygon2D or node is Line2D):
         return null
     var texture: Texture2D = node.texture
     while texture is AtlasTexture:
@@ -223,6 +223,33 @@ func edit(file: FileAccess, items: Array, viewport: SubViewport) -> Node:
         85: sampler(node).specular_color = Color(a & 15, (a >> 4) & 15, (a >> 8) & 15, b) * 0.125
         86: sampler(node).specular_shininess = a / 1024.0
         87: node.position = Vector2(a, b) * 0.5
+        88: (node as NinePatchRect).set_patch_margin(a, b)
+        89:
+            (node as NinePatchRect).axis_stretch_horizontal = a
+            (node as NinePatchRect).axis_stretch_vertical = b
+        90: (node as NinePatchRect).draw_center = a != 0
+        91: (node as NinePatchRect).region_rect.position = Vector2(a, b) * 0.5
+        92: (node as NinePatchRect).region_rect.size = Vector2(a, b) * 0.5
+        93: (node as Polygon2D).polygon = PackedVector2Array() if a < 0 else items[a].polygon
+        94: (node as Polygon2D).uv = PackedVector2Array() if a < 0 else items[a].uv
+        95: (node as Polygon2D).vertex_colors = PackedColorArray() if a < 0 else items[a].vertex_colors
+        96: (node as Polygon2D).polygons = [] if a < 0 else items[a].polygons
+        97:
+            var points := (node as Polygon2D).polygon
+            points[a] = Vector2(b >> 8, b & 255) * 0.25
+            node.polygon = points
+        98:
+            var uv := (node as Polygon2D).uv
+            uv[a] = Vector2(b >> 8, b & 255) * 0.25
+            node.uv = uv
+        99: (node as Polygon2D).color = Color(a & 15, (a >> 4) & 15, (a >> 8) & 15, b) * 0.125
+        100: (node as Polygon2D).offset = Vector2(a, b) * 0.25
+        101: (node as Polygon2D).texture_offset = Vector2(a, b) * 0.25
+        102: (node as Polygon2D).texture_scale = Vector2(a, b) * 0.25
+        103: (node as Polygon2D).texture_rotation = a * 0.125
+        104: (node as Polygon2D).invert_enabled = a != 0
+        105: (node as Polygon2D).invert_border = a * 0.25
+        106: (node as Polygon2D).antialiased = a != 0
         _: quit(1)
     return node
 
@@ -326,10 +353,41 @@ func channel_node(items: Array, image: Texture2D) -> int:
         return -1
     for i in items.size():
         var node = items[i]
-        if node is Sprite2D or node is TextureRect or node is Polygon2D or node is Line2D or node is PointLight2D:
+        if node is Sprite2D or node is TextureRect or node is NinePatchRect or node is Polygon2D or node is Line2D or node is PointLight2D:
             if node.texture == image:
                 return i
     return -2
+
+func trace_polygons(out: FileAccess, items: Array):
+    var nodes := items.filter(func(n): return n is Polygon2D)
+    out.store_32(nodes.size())
+    for node: Polygon2D in nodes:
+        out.store_32(items.find(node))
+        out.store_32(channel_node(items, node.texture))
+        out.store_32(node.internal_vertex_count)
+        out.store_32(int(node.invert_enabled))
+        out.store_32(int(node.antialiased))
+        out.store_float(node.invert_border)
+        for pair in [node.offset, node.texture_offset, node.texture_scale]:
+            out.store_float(pair.x)
+            out.store_float(pair.y)
+        for i in 4:
+            out.store_float(node.color[i])
+        out.store_32(node.polygon.size())
+        out.store_32(node.uv.size())
+        out.store_32(node.vertex_colors.size())
+        out.store_32(node.polygons.size())
+        for points in [node.polygon, node.uv]:
+            for point in points:
+                out.store_float(point.x)
+                out.store_float(point.y)
+        for color in node.vertex_colors:
+            for i in 4:
+                out.store_float(color[i])
+        for face in node.polygons:
+            out.store_32(face.size())
+            for index in face:
+                out.store_32(index)
 
 func trace_sampling(out: FileAccess, items: Array, viewport: SubViewport, channels: bool):
     out.store_32(viewport.canvas_item_default_texture_filter)
@@ -462,6 +520,8 @@ func run():
                 trace_sprites(cameras, items)
             if options & 1024:
                 trace_sampling(cameras, items, viewport, (options & 2048) != 0)
+            if options & 4096:
+                trace_polygons(cameras, items)
             if item is AnimatedSprite2D:
                 trace(playback, item)
             for point in [Vector2.ZERO, Vector2.RIGHT, Vector2.DOWN, Vector2(5, -3)]:
