@@ -17,9 +17,13 @@ typedef struct {
     void *handler_env;
     gs_onst *onst;
 } gs_catch_frame;
+/* sp, limit: the depth of the frame that registered it, and the stack
+   limit there; onst: the stack it is on, NULL for the thread's own. */
 typedef struct {
     gs_thunk_fn fn;
     void *env;
+    uintptr_t sp, limit;
+    gs_onst *onst;
 } gs_defer_frame;
 static GS_TLS gs_catch_frame gs_catches[GS_CATCH_MAX];
 static GS_TLS int64_t gs_ncatch;
@@ -67,6 +71,9 @@ GS_API void gs_defer_push(gs_thunk_fn fn, void *env) {
     if (gs_ndefer >= GS_DEFER_MAX) gs_panic("too many active defer frames");
     gs_defers[gs_ndefer].fn = fn;
     gs_defers[gs_ndefer].env = env;
+    gs_defers[gs_ndefer].sp = GS_SP();
+    gs_defers[gs_ndefer].limit = gs_stack_limit;
+    gs_defers[gs_ndefer].onst = gs_onst_head;
     gs_ndefer++;
 }
 
@@ -79,6 +86,56 @@ GS_API void gs_catch_end(int64_t depth) {
         gs_ncatch--;
         if (gs_catches[gs_ncatch].check == 1) gs_check_top = gs_catches[gs_ncatch].prev_check;
     }
+}
+
+/* An unwind's `defer`s run once the frames their own frame called are
+   unwound (language §7.9), so each has the rest of the budget (§10.4) at
+   that frame's depth. Those frames still lie on the stack here: the limit
+   goes down by their size, as far as GS_DEFER_SLACK into the headroom below
+   the stack's own limit, and past that the `defer`s run on another stack.
+   A thread's own stack can be as good as unbounded (`ulimit -s unlimited`):
+   GS_DEFER_ROOM is the most another stack makes up of it.
+   gs_defer_credit: how far the limit is below the stack's own. */
+#define GS_DEFER_SLACK (GS_STACK_HEADROOM / 4)
+#define GS_DEFER_ROOM ((uintptr_t)1 << 30)
+static GS_TLS uintptr_t gs_defer_credit;
+
+static uintptr_t gs_less(uintptr_t a, uintptr_t b) { return a > b ? a - b : 0; }
+
+static void gs_run_defers(void *target) {
+    uintptr_t here = GS_SP(), limit = gs_stack_limit, credit = gs_defer_credit;
+    uintptr_t floor = gs_less(limit + credit, GS_DEFER_SLACK);
+    while (gs_ndefer > *(int64_t *)target) {
+        gs_defer_frame d = gs_defers[--gs_ndefer];
+        uintptr_t to = gs_less(here, gs_less(d.sp, d.limit));
+        if (to < floor) to = floor;
+        gs_defer_credit = limit + credit - to;
+        GS_SET_STACK_LIMIT(to);
+        if (d.fn) d.fn(d.env);
+    }
+    gs_defer_credit = credit;
+    GS_SET_STACK_LIMIT(limit);
+}
+
+static void gs_unwind_defers(int64_t target) {
+    uintptr_t room = 0, credit = gs_defer_credit;
+    for (int64_t i = target; i < gs_ndefer; i++) {
+        uintptr_t r = gs_less(gs_defers[i].sp, gs_defers[i].limit);
+        if (!gs_defers[i].onst && r > GS_DEFER_ROOM) r = GS_DEFER_ROOM;
+        if (r > room) room = r;
+    }
+    /* What is left here; a smaller stack than the one wanted, where that
+       cannot be reserved, is still worth its switch while it has more. */
+    uintptr_t left = gs_less(GS_SP(), gs_less(gs_stack_limit + credit, GS_DEFER_SLACK));
+    gs_defer_credit = 0;
+    for (; room > left; room /= 2) {
+        if (gs_try_on_stack((int64_t)room, gs_run_defers, &target)) {
+            gs_defer_credit = credit;
+            return;
+        }
+    }
+    gs_defer_credit = credit;
+    gs_run_defers(&target);
 }
 
 /* A failed check goes to the active Check frame (gs_check_top); failing that,
@@ -129,10 +186,7 @@ static void gs_catch_throw(const void *msg, int64_t len) {
     int64_t prev_floor = gs_unwind_floor;
     gs_unwinding = 1;
     gs_unwind_floor = at;
-    while (gs_ndefer > target_defer) {
-        gs_defer_frame d = gs_defers[--gs_ndefer];
-        if (d.fn) d.fn(d.env);
-    }
+    gs_unwind_defers(target_defer);
     gs_unwinding = prev_unw;
     gs_unwind_floor = prev_floor;
     gs_ncatch = at;
