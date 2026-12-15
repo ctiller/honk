@@ -37,9 +37,46 @@ of point conversion for three probes. All bytes matched at `-O0`, `-O1`
 and `-O2` with `honkc`. The SHA-256 was
 `f3674e7abb7f548c8e19c40c17a928168daefe3c53343183fb146e856d77672a`.
 
-Mixed canvas and spatial traversal, meshes, 3D rendering, physics
-interpolation, callbacks and editor gizmos remain outside this comparison. See the
-[canvas renderer](godot.md) for shader and GPU coverage.
+Mixed canvas and spatial traversal, physics interpolation, callbacks
+and editor gizmos remain outside this comparison. See the separate
+[canvas renderer](godot.md) and [mesh renderer](#mesh-rendering).
+
+## Mesh rendering
+
+Create a scene-local [ArrayMesh](../../ports/godot/mesh_render.honk) with
+`spatial::add_mesh(scene, points, indices)`. Supply finite local xyz positions
+and zero-based u32 triangle indices. Invalid input returns -1. Share the
+returned ID between instances. Pass `spatial::mesh_node(instance)` to
+`spatial::create` and attach with `canvas::add_child`. Update the resource
+ID, opaque sRGB albedo or cull mode with `spatial::set_instance`.
+Mesh ID -1 removes the surface without detaching the node.
+
+`spatial::render_scene` uses the active camera and draws attached, visible
+instances through `graphics::Graphics`. It clears to transparent black
+even without a camera. The vertex [program](../../ports/godot/mesh_shaders.honk)
+reads the corrected projection through `gpu::Uniform`, lowered to a 64-byte
+push constant. Both stages use `gpu::ReadStorage` for model-view transforms
+and colors in one read-only buffer at set 0, binding 3. The same programs
+run under [host handlers](../../ports/godot/mesh_3d_test.honk).
+The Vulkan pass uses clockwise fronts and a shared reverse depth buffer.
+
+Supply `spatial::color_precision(session.vendor_id)` after `vulkan::prepare`.
+Constant colors use `canvas::ColorMath` to approximate the mobile renderer's
+linear RGB10 intermediate and sRGB output once per instance. Fraction4
+models the tested GeForce device and Fraction8 the tested Iris device.
+Arbitrary colors, coplanar ties and clipping boundaries may differ.
+Only one opaque unshaded triangle surface per mesh is supported.
+Mesh resource loading, textures, lighting and shadows remain pending.
+
+The [mesh fingerprinter](../../ports/godot/mesh_3d_fingerprint.py)
+compares 294 offscreen 48×32 RGBA8 frames against Godot 4.7.2 mobile.
+They cover five views including a mirrored camera, reflected and hidden instances, near and
+far clipping, intersecting surfaces in both submission orders, shared
+meshes and a 256-step albedo ramp. The Vulkan implementation uses
+`honkc` with `--trust=unverified`. The runner requires `spirv-val` and
+matches each adapter by name before comparing bytes.
+All 294 frames matched on Intel Iris Xe and GeForce RTX 4090 Laptop
+at `-O0`, `-O1` and `-O2` on Windows x64.
 
 ## Camera3D
 
