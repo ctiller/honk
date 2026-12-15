@@ -132,11 +132,16 @@ other light types, light masks and physical units are unsupported.
 After `vulkan::prepare`, `spatial::color_precision(session.vendor_id)`
 selects Fraction4 on GeForce and Fraction8 on Iris Xe. Mobile linear
 RGB10 and sRGB conversion use `canvas::ColorMath` and shader arithmetic.
+For sRGB8 textures the Fraction8 profile models the Iris Xe sampler
+with a 10-bit input and a 14-bit lookup expanded to 16 bits. Vertex
+colors and material tints retain their own sRGB conversion.
 Arbitrary colors, filtering, UV boundaries, coplanar ties and clipping
 boundaries may differ. The shader rounds the accumulator after each
 light. Positive overflow maps to black on GeForce and white on Iris Xe.
 Four frontal white lights at energy 16,395 already produce that split
-on white. For predictable colors keep the sum of light energies and
+on white. A channel whose linear albedo rounds to binary16 zero
+multiplies overflowed diffuse light to give black on both adapters.
+For predictable colors keep the sum of light energies and
 emission well below 65,504. Near overflow or cancellation, rounding
 or changing the accumulation order can reverse black and white.
 Interpolated normals can also shift the result by several RGB codes.
@@ -150,13 +155,14 @@ py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-godot.exe --godot buil
 The [mesh comparison](../../ports/godot/mesh_3d_fingerprint.py) uses Godot
 4.7.2 mobile, `honkc --trust=unverified` and `spirv-val` on Windows x64.
 On Intel Iris Xe and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`,
-557 offscreen 48×32 RGBA8 frames, 2,187 programmatic surface readbacks
-and 170 packed scene traces matched exactly. Traces include surface
+565 offscreen 48×32 RGBA8 frames, 2,187 programmatic surface readbacks
+and 178 packed scene traces matched exactly. Traces include surface
 names and arrays, shared mesh IDs, active albedo RGB and culling.
 Fourteen scenes use [Godot-saved meshes](../../ports/godot/save_mesh_cases.gd),
 including [mixed compression, repeated dictionary keys and indices 65,535
 and 65,536](../../ports/godot/saved_cases.py).
-Five additional frames allow one code of RGB error. The filtered
-midtone frame differed in 266 channels on Iris Xe and 610 on GeForce.
-Across the four curved [directional lighting cases](../../ports/godot/directional_cases.py)
-the totals were 123 and 180 respectively. Alpha matched exactly.
+The filtered midtone frame also matched exactly on Iris Xe. GeForce
+differed by one code in 610 RGB channels. In four additional curved
+[directional lighting cases](../../ports/godot/directional_cases.py),
+123 RGB channels on Iris Xe and 180 on GeForce differed by one code.
+Alpha matched exactly throughout.

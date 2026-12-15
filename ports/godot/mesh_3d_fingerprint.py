@@ -224,7 +224,11 @@ def main():
                 records = compare_arrays(corpus, arrays, (work / "honk-arrays.bin").read_bytes())
                 scenes = compare_geometry(corpus, trace, (work / "honk-geometry.bin").read_bytes())
                 differences, lighting = compare(corpus, expected, got)
-                print(f"PASS -O{opt} {name} {len(corpus) - 5} exact frames, "
+                iris = "Iris(R) Xe" in name
+                if iris and differences:
+                    raise AssertionError(f"Iris Xe filtered tones differ in {differences} RGB channels")
+                exact = len(corpus) - (4 if iris else 5)
+                print(f"PASS -O{opt} {name} {exact} exact frames, "
                       f"RGB deltas of one in filtered tones {differences}, curved surfaces {lighting}, "
                       f"Godot {hashlib.sha256(expected).hexdigest()} Honk {hashlib.sha256(got).hexdigest()} "
                       f"{scenes} geometry traces {hashlib.sha256(trace).hexdigest()} "
