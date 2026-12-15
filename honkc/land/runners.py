@@ -53,6 +53,9 @@ RUNNERS = {
     "honkc/core/testdata/facts/run.py": [
         ["--honkc", "{honkc}"],
     ],
+    "honkc/core/testdata/pieces/run.py": [
+        ["--honkc", "{honkc}"],
+    ],
     "honkc/cg/testdata/evaluation_order/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
