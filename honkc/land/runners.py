@@ -59,6 +59,9 @@ RUNNERS = {
     "honkc/driver/testdata/dstack_alloc/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/driver/testdata/fuzzgen_owned/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
+    ],
     "honkc/driver/testdata/levels/run.py": [
         ["--honkc", "{honkc}"],
     ],
