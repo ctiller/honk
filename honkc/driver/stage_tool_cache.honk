@@ -3,6 +3,8 @@ namespace stage;
 import os;
 import .stage_util;
 import .stage_split;
+import .stage_split_build;
+import .stage_state;
 import .stage_tool;
 
 // Length framing keeps adjacent key components unambiguous, including binary
@@ -376,323 +378,6 @@ fn cached_native_object(cc: const u8[:], c_path: const u8[:], rt_obj: const u8[:
     return true;
 }
 
-// Units compiled at once: the machine's processors, at most 16 (each compiler
-// process may take a few hundred megabytes).
-fn split_jobs() -> i64 {
-    let n = lto_jobs_upto(16);
-    return if n > 0 {
-        n
-    } else {
-        1
-    };
-}
-
-fn note_split_skip(why: const u8[:]) {
-    var m: u8[>..] = [];
-    format(m, f"honkc: note: C split skipped ({why})\n");
-    Stdio::write_err(m);
-}
-
-// Compiles the missed units in parallel from honkc itself, the largest
-// (by `sizes`) first, so that no large unit starts last.
-fn compile_split_misses(cc: const u8[:], opt_flag: const u8[:], debug: bool,
-    srcs: const u8[:], src_ends: const i64[:],
-    tmps: const u8[:], tmp_ends: const i64[:],
-    dsts: const u8[:], dst_ends: const i64[:], sizes: const i64[:]) -> bool {
-    let total = src_ends.len;
-    let max_jobs = split_jobs();
-    var order: i64[>..] = [];
-    for i in 0..total {
-        var j = order.len;
-        order.push(i);
-        while j > 0 && sizes[order[j - 1]] < sizes[i] {
-            order[j] = order[j - 1];
-            j--;
-        }
-        order[j] = i;
-    }
-    var t_trace: u8[>..] = [];
-    let trace = suite::debug_opt("time", t_trace);
-    var started: i64[>..] = [];
-    started.resize(total, 0);
-    var slow: u8[>..] = [];
-    var pids: i64[>..] = [];
-    var slots: i64[>..] = [];
-    var next_k = 0;
-    var ok = true;
-    while (next_k < total && ok) || pids.len > 0 {
-        while ok && next_k < total && pids.len < max_jobs {
-            let next = order[next_k];
-            next_k++;
-            started[next] = Clock::time_ns();
-            let s0 = if next == 0 {
-                0
-            } else {
-                src_ends[next - 1]
-            };
-            let m0 = if next == 0 {
-                0
-            } else {
-                tmp_ends[next - 1]
-            };
-            let src = srcs[s0..src_ends[next]];
-            let tmp = tmps[m0..tmp_ends[next]];
-            var a: const u8[:][>..] = [];
-            cc_program_args(a, cc, opt_flag, debug);
-            var fo_buf: u8[>..] = [];
-            push_compile_obj(a, cc, src, tmp, fo_buf);
-            var map_buf: u8[>..] = [];
-            push_prefix_map(a, cc, src, debug, map_buf);
-            let pid = start_proc(a[..]);
-            if pid < 0 {
-                remove_file(tmp);
-                ok = false;
-                break;
-            }
-            pids.push(pid);
-            slots.push(next);
-        }
-        if pids.len > 0 {
-            // The first to finish, where the platform can tell; else the oldest.
-            var at = 0;
-            var st = 0;
-            let any = platform::proc_wait_any();
-            if any >= 0 {
-                at = -1;
-                for k in 0..pids.len {
-                    if pids[k] == any / 1024 {
-                        at = k;
-                    }
-                }
-                if at < 0 {
-                    continue;
-                }
-                st = any % 1024;
-            } else {
-                st = platform::proc_wait(pids[0]);
-            }
-            let slot0 = slots[at];
-            for k in at + 1..pids.len {
-                pids[k - 1] = pids[k];
-                slots[k - 1] = slots[k];
-            }
-            pids.pop();
-            slots.pop();
-            if trace {
-                let ms = (Clock::time_ns() - started[slot0]) / 1000000;
-                if ms >= 1000 {
-                    format(slow, f" {sizes[slot0] / 1024}K:{ms}ms");
-                }
-            }
-            let m0 = if slot0 == 0 {
-                0
-            } else {
-                tmp_ends[slot0 - 1]
-            };
-            let d0 = if slot0 == 0 {
-                0
-            } else {
-                dst_ends[slot0 - 1]
-            };
-            let tmp = tmps[m0..tmp_ends[slot0]];
-            let dst = dsts[d0..dst_ends[slot0]];
-            if st == 0 && ok {
-                if !publish_native(tmp, dst) {
-                    ok = false;
-                }
-            } else {
-                remove_file(tmp);
-                ok = false;
-            }
-        }
-    }
-    if trace {
-        Stdio::write_err(f"  [cc] units compiled={total} jobs={max_jobs}, those over 1 s (size:wall):{slow}\n");
-    }
-    return ok;
-}
-
-// A program's C large enough to gain from splitting is built as a unit per
-// source file (stage_split.honk), each object cached by its unit's text when
-// the compiler and prefix can be identified, and the misses compiled in
-// parallel. False if the C cannot be split or any step fails; the caller then
-// builds it as one unit, which reports any compiler diagnostic, save where
-// the link failed with an output that cannot be written, which one unit
-// would fail the same way: then `fatal` has the linker's output.
-fn compile_split(cc: const u8[:], c_path: const u8[:], c_text: const u8[:], rt_obj: const u8[:],
-    exe: const u8[:], opt_flag: const u8[:], debug: bool, fatal: u8[>..]&) -> bool {
-    var texts: u8[>..] = [];
-    var ends: i64[>..] = [];
-    var names: u8[>..] = [];
-    var name_ends: i64[>..] = [];
-    var prefix_len = 0;
-    var t_trace: u8[>..] = [];
-    let trace = suite::debug_opt("time", t_trace);
-    let t0 = Clock::time_ns();
-    if !split_c(c_text, texts, ends, names, name_ends, prefix_len) {
-        note_split_skip("C text cannot be split into units");
-        return false;
-    }
-    let parent, has_parent = parent_dir(c_path);
-    var dir: u8[>..] = [];
-    join_path(if has_parent {
-        parent
-    } else {
-        "."
-    }, "units", dir);
-    if !make_dirs(dir) {
-        note_split_skip("cannot create units directory");
-        return false;
-    }
-    var h = suite::fnv_bytes(suite::fnv_start(), "native-unit-v1");
-    var can_cache = toolchain_hash(cc, rt_obj, opt_flag, debug, h);
-    if can_cache {
-        var prefix_path: u8[>..] = [];
-        join_path(dir, "prefix.c", prefix_path);
-        var preprocessed: u8[>..] = [];
-        if write_all(prefix_path, c_text[..prefix_len]) &&
-            preprocess_c(cc, prefix_path, opt_flag, debug, true, preprocessed) &&
-            !has_location_builtin(preprocessed) {
-            h = hash_part(h, preprocessed);
-        } else {
-            can_cache = false;
-        }
-    }
-    let ext = obj_ext(cc);
-    var cache: u8[>..] = [];
-    if can_cache {
-        cache_dir(cache);
-    }
-    var objs: u8[>..] = [];
-    var obj_ends: i64[>..] = [];
-    var miss_srcs: u8[>..] = [];
-    var miss_src_ends: i64[>..] = [];
-    var miss_tmps: u8[>..] = [];
-    var miss_tmp_ends: i64[>..] = [];
-    var miss_dsts: u8[>..] = [];
-    var miss_dst_ends: i64[>..] = [];
-    var miss_sizes: i64[>..] = [];
-    let t1 = Clock::time_ns();
-    var tx0 = 0;
-    var n0 = 0;
-    for i in 0..ends.len {
-        let text = texts[tx0..ends[i]];
-        let name = names[n0..name_ends[i]];
-        tx0 = ends[i];
-        n0 = name_ends[i];
-        var kdir: u8[>..] = [];
-        var obj: u8[>..] = [];
-        if can_cache {
-            var key: u8[>..] = [];
-            suite::hex_digits(key, hash_part(hash_part(h, name), text), 16);
-            if !native_object_path(cache, key, ext, kdir, obj) {
-                note_split_skip("cannot create object cache directory");
-                return false;
-            }
-        } else {
-            kdir.append(dir);
-            var obj_name: u8[>..] = [];
-            format(obj_name, f"{name}{ext}");
-            join_path(dir, obj_name, obj);
-        }
-        if !can_cache || !Fs::file_exists(obj) {
-            var src: u8[>..] = [];
-            join_path(dir, name, src);
-            if !write_all(src, text) {
-                note_split_skip("cannot write unit source");
-                return false;
-            }
-            var tmp_name: u8[>..] = [];
-            unique_name("unit.tmp", tmp_name);
-            tmp_name.append(ext);
-            var tmp: u8[>..] = [];
-            join_path(kdir, tmp_name, tmp);
-            miss_srcs.append(src);
-            miss_src_ends.push(miss_srcs.len);
-            miss_tmps.append(tmp);
-            miss_tmp_ends.push(miss_tmps.len);
-            miss_dsts.append(obj);
-            miss_dst_ends.push(miss_dsts.len);
-            miss_sizes.push(text.len);
-        }
-        objs.append(obj);
-        obj_ends.push(objs.len);
-    }
-    let t2 = Clock::time_ns();
-    if miss_src_ends.len > 0 &&
-        !compile_split_misses(cc, opt_flag, debug, miss_srcs, miss_src_ends,
-            miss_tmps, miss_tmp_ends, miss_dsts, miss_dst_ends, miss_sizes) {
-        note_split_skip("unit compilation failed");
-        return false;
-    }
-    let t3 = Clock::time_ns();
-    var link: const u8[:][>..] = [];
-    cc_program_args(link, cc, opt_flag, debug);
-    var rsp_arg: u8[>..] = [];
-    if is_msvc(cc) {
-        var rsp_path: u8[>..] = [];
-        join_path(dir, "link.rsp", rsp_path);
-        var rsp_body: u8[>..] = [];
-        var o0 = 0;
-        for i in 0..obj_ends.len {
-            let obj = objs[o0..obj_ends[i]];
-            o0 = obj_ends[i];
-            if !Fs::file_exists(obj) {
-                note_split_skip("missing compiled unit object");
-                return false;
-            }
-            format(rsp_body, f"\"{obj}\"\r\n");
-        }
-        format(rsp_body, f"\"{rt_obj}\"\r\n");
-        if !write_all(rsp_path, rsp_body) {
-            note_split_skip("cannot write link response file");
-            return false;
-        }
-        format(rsp_arg, f"@{rsp_path}");
-        link.push(rsp_arg);
-    } else {
-        var o0 = 0;
-        for i in 0..obj_ends.len {
-            let obj = objs[o0..obj_ends[i]];
-            o0 = obj_ends[i];
-            if !Fs::file_exists(obj) {
-                note_split_skip("missing compiled unit object");
-                return false;
-            }
-            link.push(obj);
-        }
-        link.push(rt_obj);
-    }
-    var fe_buf: u8[>..] = [];
-    push_link_exe(link, cc, exe, fe_buf);
-    var lo: u8[>..] = [];
-    var le: u8[>..] = [];
-    if run_proc(link[..], "", lo, le) != 0 {
-        if !writable(exe) {
-            format(fatal, f"{lo}\n{le}");
-            return false;
-        }
-        // with the linker's first line
-        var why: u8[>..] = [];
-        why.append("linking split units failed");
-        var n = 0;
-        while n < le.len && n < 200 && le[n] != '\n' {
-            n++;
-        }
-        if n > 0 {
-            why.append(": ");
-            why.append(le[..n]);
-        }
-        note_split_skip(why[..]);
-        return false;
-    }
-    if trace {
-        let t4 = Clock::time_ns();
-        Stdio::write_err(f"  [cc] split={(t1-t0)/1000000}ms units={ends.len} bytes={texts.len} keys+writes={(t2-t1)/1000000}ms misses={miss_src_ends.len} compile={(t3-t2)/1000000}ms link={(t4-t3)/1000000}ms\n");
-    }
-    return true;
-}
-
 // Other single-argument options can read inputs outside the preprocessed C
 // (for example a profile) or embed its temporary path (for example -g).
 fn cacheable_opt(flag: const u8[:]) -> bool {
@@ -701,21 +386,23 @@ fn cacheable_opt(flag: const u8[:]) -> bool {
         flag == "/Od" || flag == "/O1" || flag == "/O2" || flag == "/Ox";
 }
 
-// c_path (+ the runtime object) into exe. An object cache hit still links
+// c_path, whose text suite::T::cbuf() has (compile_split gives it up), and
+// the runtime object into exe. An object cache hit still links
 // against today's runtime and libraries, and a failed link retries the old
 // path so the command returns the same error and status as before. A large
 // program's C is split into units (compile_split); the host C compiler
 // optimizes at -O1 (/O1).
-fn compile_exe(cc: const u8[:], c_path: const u8[:], c_text: const u8[:], rt_obj: const u8[:],
-    exe: const u8[:], large_unit: bool, debug: bool, err: u8[>..]&) -> bool {
+fn compile_exe(cc: const u8[:], c_path: const u8[:], rt_obj: const u8[:], exe: const u8[:],
+    large_unit: bool, debug: bool, err: u8[>..]&) -> bool {
     let opt_flag: const u8[:] = if is_msvc(cc) {
         "/O1"
     } else {
         "-O1"
     };
-    if c_text.len >= SPLIT_MIN_BYTES {
+    let split = suite::T::cbuf().len >= SPLIT_MIN_BYTES;
+    if split {
         var fatal: u8[>..] = [];
-        if compile_split(cc, c_path, c_text, rt_obj, exe, opt_flag, debug, fatal) {
+        if compile_split(cc, c_path, rt_obj, exe, opt_flag, debug, fatal) {
             return true;
         }
         if fatal.len > 0 {
@@ -724,7 +411,7 @@ fn compile_exe(cc: const u8[:], c_path: const u8[:], c_text: const u8[:], rt_obj
         }
     }
     var fallback_opt: u8[>..] = [];
-    if is_msvc(cc) && c_text.len >= SPLIT_MIN_BYTES {
+    if is_msvc(cc) && split {
         fallback_opt.append("/Od");
     } else {
         fallback_opt.append(opt_flag);
