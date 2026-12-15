@@ -1,0 +1,244 @@
+// Camera3D's public projection precedes the rendering backend's clip-space
+// correction. Columns and outward-facing planes follow core/math/projection.cpp.
+namespace spatial;
+import .transform_3d;
+import math;
+import std;
+
+enum ProjectionType { Perspective, Orthogonal, Frustum }
+enum KeepAspect { Width, Height }
+struct Camera3D {
+    mode: ProjectionType = ProjectionType.Perspective,
+    keep_aspect: KeepAspect = KeepAspect.Height,
+    fov: f32 = 75, size: f32 = 1, z_near: f32 = 0.05, z_far: f32 = 4000,
+    frustum_offset: f32[2] = [0; 2], h_offset: f32 = 0, v_offset: f32 = 0,
+}
+struct Projection {
+    x: f32[4] = [1, 0, 0, 0], y: f32[4] = [0, 1, 0, 0],
+    z: f32[4] = [0, 0, 1, 0], w: f32[4] = [0, 0, 0, 1],
+}
+struct Plane { normal: f32[3] = [0; 3], d: f32 = 0 }
+struct CameraView {
+    camera: Camera3D = Camera3D {}, viewport: f32[2] = [0; 2],
+    world: Transform3D = Transform3D {}, transform: Transform3D = Transform3D {},
+    projection: Projection = Projection {}, planes: Plane[6] = [Plane {}; 6],
+    right: Plane = Plane {}, top: Plane = Plane {},
+}
+
+capability LensMath {
+    fn tan(x: f64) -> f64;
+    fn atan(x: f64) -> f64;
+}
+extern fn lens_tan(x: f64) -> f64 = "tan";
+extern fn lens_atan(x: f64) -> f64 = "atan";
+
+handler HostLens for LensMath {
+    fn tan(x: f64) -> f64 {
+        lens_tan(x)
+    }
+    fn atan(x: f64) -> f64 {
+        lens_atan(x)
+    }
+}
+
+fn valid_camera(c: Camera3D) -> bool / {} {
+    return c.fov >= 1.0 && c.fov <= 179.0 && c.size > 0.00001f32 && is_finite(c.size)
+        && (c.mode == ProjectionType.Orthogonal || c.z_near > 0.0)
+        && c.z_far > c.z_near && is_finite(c.z_near) && is_finite(c.z_far)
+        && is_finite(c.h_offset) && is_finite(c.v_offset)
+        && is_finite(c.frustum_offset[0]) && is_finite(c.frustum_offset[1]);
+}
+
+fn perspective_angle(fov: f32, aspect: f32, keep: KeepAspect) -> f32 / { LensMath } {
+    // get_fovy converts the full angle in binary32. set_perspective
+    // converts the half angle in binary64 before narrowing to real_t.
+    var degrees = fov;
+    if keep == KeepAspect.Width {
+        let half = (fov * 0.017453292519943295f32) * 0.5f64;
+        let ratio = 1.0f32 / aspect;
+        degrees = (LensMath::atan(ratio * LensMath::tan(half)) * 2.0f64 * 57.29577951308232f64) as! f32;
+    }
+    ((degrees as f64) * 0.5 * 0.017453292519943295f64) as! f32
+}
+
+fn camera_projection(c: Camera3D, aspect: f32) -> Projection / { canvas::TransformMath, LensMath } {
+    let n = c.z_near;
+    let f = c.z_far;
+    let span = f - n;
+    let depth = -(f + n) / span;
+    var m = Projection {};
+    if c.mode == ProjectionType.Perspective {
+        let angle = perspective_angle(c.fov, aspect, c.keep_aspect);
+        let cot = canvas::TransformMath::cos(angle) / canvas::TransformMath::sin(angle);
+        m.x[0] = cot / aspect;
+        m.y[1] = cot;
+        m.z = [0, 0, depth, -1];
+        m.w = [0, 0, -2.0f32 * n * f / span, 0];
+        return m;
+    }
+    // Camera3D always uses a vertical size in frustum mode.
+    let width = if c.mode == ProjectionType.Orthogonal && c.keep_aspect == KeepAspect.Width {
+        c.size
+    } else {
+        c.size * aspect
+    };
+    let height = width / aspect;
+    if c.mode == ProjectionType.Orthogonal {
+        m.x[0] = 2.0f32 / width;
+        m.y[1] = 2.0f32 / height;
+        m.z[2] = -2.0f32 / span;
+        m.w = [-0.0f32, -0.0f32, depth, 1];
+        return m;
+    }
+    let left = -width / 2.0f32 + c.frustum_offset[0];
+    let right = width / 2.0f32 + c.frustum_offset[0];
+    let bottom = -height / 2.0f32 + c.frustum_offset[1];
+    let top = height / 2.0f32 + c.frustum_offset[1];
+    m.x[0] = 2.0f32 * n / (right - left);
+    m.y[1] = 2.0f32 * n / (top - bottom);
+    m.z = [(right + left) / (right - left), (top + bottom) / (top - bottom), depth, -1];
+    m.w = [0, 0, -2.0f32 * f * n / span, 0];
+    m
+}
+
+fn projection_plane(m: Projection, row: i64, sign: f32) -> Plane / { canvas::TransformMath } {
+    let n: f32[3] = [-(m.x[3] + sign * (m.x[row] by runtime_check())),
+        -(m.y[3] + sign * (m.y[row] by runtime_check())), -(m.z[3] + sign * (m.z[row] by runtime_check()))];
+    let len = canvas::TransformMath::sqrt(dot(n, n));
+    if len == 0.0 {
+        return Plane {};
+    }
+    Plane { normal: [n[0] / len, n[1] / len, n[2] / len], d: (m.w[3] + sign * (m.w[row] by runtime_check())) / len }
+}
+
+fn view_from_transform(c: Camera3D, world: Transform3D, viewport: f32[2]) -> CameraView, bool / { canvas::TransformMath, LensMath } {
+    if !valid_camera(c) || viewport[0] <= 0.0 || viewport[1] <= 0.0 || !is_finite(viewport[0]) || !is_finite(viewport[1]) {
+        return CameraView {}, false;
+    }
+    var t = world;
+    t.basis = orthonormalized(t.basis);
+    t.origin = add(t.origin, mul(t.basis.y, c.v_offset));
+    t.origin = add(t.origin, mul(t.basis.x, c.h_offset));
+    for x in t.origin {
+        if !is_finite(x) {
+            return CameraView {}, false;
+        }
+    }
+    let inverse, ok = affine_inverse(t);
+    if !ok {
+        return CameraView {}, false;
+    }
+    let m = camera_projection(c, viewport[0] / viewport[1]);
+    for col in [m.x, m.y, m.z, m.w] {
+        for value in col {
+            if !is_finite(value) {
+                return CameraView {}, false;
+            }
+        }
+    }
+    var view = CameraView { camera: c, world: world, transform: t, viewport: viewport, projection: m };
+    let normals = transpose(inverse.basis);
+    let rows: i64[6] = [2, 2, 0, 1, 0, 1];
+    let signs: f32[6] = [1, -1, 1, -1, -1, 1];
+    for i in 0..6 {
+        let plane = projection_plane(m, rows[i], signs[i]);
+        if i == 3 {
+            view.top = plane;
+        } else if i == 4 {
+            view.right = plane;
+        }
+        let normal = normalize(direction(normals, plane.normal));
+        let point = xform(t, mul(plane.normal, plane.d));
+        view.planes[i] = Plane { normal: normal, d: dot(normal, point) };
+    }
+    return view, true;
+}
+
+fn is_position_in_frustum(view: CameraView, point: f32[3]) -> bool / {} {
+    for plane in view.planes {
+        if dot(plane.normal, point) > plane.d {
+            return false;
+        }
+    }
+    return true;
+}
+fn is_position_behind(view: CameraView, point: f32[3]) -> bool / { canvas::TransformMath } {
+    let eye = mul(normalize(view.world.basis.z), -1.0);
+    dot(eye, sub(point, view.world.origin)) < view.camera.z_near
+}
+
+fn project_ray_origin(view: CameraView, pixel: f32[2]) -> f32[3] / {} {
+    let c = view.camera;
+    if c.mode != ProjectionType.Orthogonal {
+        return view.transform.origin;
+    }
+    let aspect = view.viewport[0] / view.viewport[1];
+    let w = if c.keep_aspect == KeepAspect.Width {
+        c.size
+    } else {
+        c.size * aspect
+    };
+    let h = if c.keep_aspect == KeepAspect.Width {
+        c.size / aspect
+    } else {
+        c.size
+    };
+    let x = pixel[0] / view.viewport[0] * w - w / 2.0f32;
+    let y = ((1.0 - ((pixel[1] / view.viewport[1]) as f64)) * h - h / 2.0f32) as! f32;
+    xform(view.transform, [x, y, -c.z_near])
+}
+
+fn screen_coords(viewport: f32[2], pixel: f32[2]) -> f64[2] / {} {
+    let x: f64 = pixel[0] / viewport[0];
+    let y: f64 = pixel[1] / viewport[1];
+    [x * 2.0 - 1.0, (1.0 - y) * 2.0 - 1.0]
+}
+
+fn project_local_ray_normal(view: CameraView, pixel: f32[2]) -> f32[3] / { canvas::TransformMath } {
+    if view.camera.mode == ProjectionType.Orthogonal {
+        return [0, 0, -1];
+    }
+    let m = view.projection;
+    let near_depth = (m.w[3] + m.w[2]) / (m.z[3] + m.z[2]);
+    let w = -near_depth * m.z[3] + m.w[3];
+    let coords = screen_coords(view.viewport, pixel);
+    let x = (coords[0] * (w / m.x[0])) as! f32;
+    let y = (coords[1] * (w / m.y[1])) as! f32;
+    normalize([x, y, -view.camera.z_near])
+}
+fn project_ray_normal(view: CameraView, pixel: f32[2]) -> f32[3] / { canvas::TransformMath } {
+    normalize(direction(view.transform.basis, project_local_ray_normal(view, pixel)))
+}
+
+// Intersect a constant-depth plane with the right and top clipping planes.
+// The reference uses this corner even for an asymmetric frustum.
+fn project_position(view: CameraView, pixel: f32[2], depth: f32) -> f32[3] / {} {
+    if depth == 0.0 && view.camera.mode != ProjectionType.Orthogonal {
+        return view.world.origin;
+    }
+    let z: f32[3] = [0, 0, 1];
+    let a = view.right;
+    let b = view.top;
+    let side = cross(z, a.normal);
+    let denom = dot(side, b.normal);
+    var p: f32[3] = [0, 0, -depth];
+    if abs(denom) >= 0.00001f32 {
+        let corner = add(add(mul(cross(a.normal, b.normal), -depth), mul(cross(b.normal, z), a.d)), mul(side, b.d));
+        let coords = screen_coords(view.viewport, pixel);
+        p[0] = (coords[0] as! f32) * (corner[0] / denom);
+        p[1] = (coords[1] as! f32) * (corner[1] / denom);
+    }
+    xform(view.transform, p)
+}
+
+fn unproject_position(view: CameraView, point: f32[3]) -> f32[2], bool / {} {
+    let m = view.projection;
+    let p = direction(transpose(view.transform.basis), sub(point, view.transform.origin));
+    let w = m.z[3] * p[2] + m.w[3];
+    if w == 0.0 {
+        return [0.0; 2], false;
+    }
+    let x = (m.x[0] * p[0] + m.z[0] * p[2] + m.w[0]) / w;
+    let y = (m.y[1] * p[1] + m.z[1] * p[2] + m.w[1]) / w;
+    return [(((x as f64) * 0.5 + 0.5) * view.viewport[0]) as! f32, ((-(y as f64) * 0.5 + 0.5) * view.viewport[1]) as! f32], true;
+}

@@ -37,10 +37,62 @@ of point conversion for three probes. All bytes matched at `-O0`, `-O1`
 and `-O2` with `honkc`. The SHA-256 was
 `f3674e7abb7f548c8e19c40c17a928168daefe3c53343183fb146e856d77672a`.
 
-This covers Node3D hierarchies. Mixed canvas and spatial traversal,
-3D cameras, meshes, rendering, physics interpolation, callbacks and
-editor gizmos remain outside this comparison. See the
+Mixed canvas and spatial traversal, meshes, 3D rendering, physics
+interpolation, callbacks and editor gizmos remain outside this comparison. See the
 [canvas renderer](godot.md) for shader and GPU coverage.
+
+## Camera3D
+
+Load a [Camera3D](../../ports/godot/camera_3d.honk) from a scene or pass
+`spatial::camera_node(settings)` to `spatial::create`. Cameras start with
+scale disabled. Use `spatial::camera` and `spatial::set_camera` for lens
+edits. Applying a Node3D transform preserves the current lens. Pass an
+attached camera ID and effective viewport pixel dimensions to `spatial::camera_view`.
+Refresh the snapshot after edits or viewport changes. It contains the
+adjusted transform, public projection matrix and six world clipping planes
+in near, far, left, top, right, bottom order.
+
+Use finite, well-conditioned inputs, FOV from 1 to 179 degrees, size
+above 0.00001 and far greater than near. Only orthogonal views allow
+nonpositive near distances. Perspective width retention uses
+`spatial::LensMath` for tangent and arctangent under `spatial::HostLens`.
+Frustum mode uses vertical size for either aspect setting. Its ray
+direction assumes a symmetric frustum while `project_position` uses
+the right and top planes. `unproject_position` reports failure for zero
+homogeneous weight. Viewport stretch and rendering effects are pending.
+
+The [camera comparison](../../ports/godot/camera_3d_fingerprint.py) matched
+948 snapshots and 4,740 queries against headless Godot 4.7.2 at all
+three optimization levels with `honkc`. Each query records ray origin,
+local and world directions, projection at a depth, unprojection, near
+and frustum tests. The camera trace SHA-256 was
+`d98a38900bfd04a8fb2458ab5e98042ce363429fc6325d9b9acc5ddb76bdbec1`.
+
+## Current camera
+
+Each retained scene has one viewport. [Camera3D selection](../../ports/godot/camera_selection.honk)
+is independent of Camera2D. The first registered camera becomes current.
+Later cameras can request selection with `current = true` in a scene,
+`spatial::camera_node(settings, true)` or `spatial::make_current`.
+`spatial::is_current` reports the viewport choice for attached cameras
+and the pending request for detached cameras. A camera that leaves while
+current retains its request. Use `spatial::current_camera` for the active
+ID or -1 and `spatial::current_view` for a snapshot and success flag.
+
+Clearing the active camera with `spatial::clear_current` selects the
+first other registered camera by default. Pass false as the last argument
+to leave the viewport without a camera. Clearing an inactive camera
+leaves viewport selection unchanged. On exit, selection happens before
+the last registration fills the vacated slot. A sibling move changes
+child indices while preserving insertion order for entry and exit.
+
+The [selection comparison](../../ports/godot/selection_fingerprint.py)
+checks the viewport choice, each camera's current flag, parent, sibling
+index, attachment and visibility. When a camera is active it adds its
+adjusted transform, projection and a picking ray. All 3,271 records
+matched headless Godot 4.7.2 at `-O0`, `-O1` and `-O2` with `honkc`.
+The selection trace SHA-256 was
+`134ed9c328c2a05842cd6859a1a454460fb9acf9824a4f37448c8e42fbf2e248`.
 
 ## Names and paths
 
