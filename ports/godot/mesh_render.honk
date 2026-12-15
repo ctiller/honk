@@ -1,6 +1,6 @@
-// Submit opaque unshaded triangle surfaces in one pass with a shared depth buffer.
+// Submit opaque triangle surfaces in one pass with a shared depth buffer.
 namespace spatial;
-import .camera_selection;
+import .mesh_compression;
 import .gradient;
 import std.graphics;
 import math;
@@ -148,9 +148,10 @@ fn set_surface_instance(scene: canvas::SceneTree&, id: i64, surface: i64, instan
     true
 }
 
-struct MeshVertex { point: f32[3], slot: u32, uv: f32[2], color: u8[4] }
+struct MeshVertex { point: f32[3], slot: u32, uv: f32[2], color: u8[4], normal: f32[3] }
 root struct SurfaceBatch {
     data: f32[4][>..] = [],
+    light_count: i64 = 0,
     textures: i64[>..] = [],
     table: i64 = -1,
     vertices: MeshVertex[>..] = [],
@@ -232,15 +233,105 @@ fn albedo_offset(scene: const canvas::SceneTree&, batch: SurfaceBatch&, id: i64)
     start
 }
 
+fn set_directional(scene: canvas::SceneTree&, id: i64, light: DirectionalLight3D) -> bool / {} {
+    var n = node(scene, id);
+    let kind = SpatialKind.Directional { settings: light };
+    if !is_directional(n) || !valid_kind(kind) {
+        return false;
+    }
+    n.kind = kind;
+    store(scene, id, n);
+    true
+}
+
+fn linear_rgb(color: f32[3], energy: f32) -> f32[3] / { canvas::ColorMath } {
+    mul([canvas::gradient_linear(color[0]), canvas::gradient_linear(color[1]), canvas::gradient_linear(color[2])], energy)
+}
+
+// Reserve the start of the shared storage for view-space directions
+// and signed linear intensities. Keep LightStorage's pi factor separate
+// from the shader's half-precision reciprocal.
+fn collect_lights(scene: canvas::SceneTree&, batch: SurfaceBatch&, view: Transform3D, precision: ColorPrecision)
+    -> bool / { canvas::TransformMath, canvas::ColorMath } {
+    if batch.data.len != 0 {
+        return false;
+    }
+    var id = 0;
+    while id >= 0 {
+        match node(scene, id).kind {
+            Directional sun => {
+                if is_visible_in_tree(scene, id) {
+                    if batch.light_count == 8 {
+                        return false;
+                    }
+                    let light = sun.settings;
+                    let world = global_transform(scene, id);
+                    let d = normalize(direction(view.basis, world.basis.z));
+                    let energy = light.energy * 3.141592653589793f32;
+                    var rgb = linear_rgb(light.color, if light.negative {
+                        -energy
+                    } else {
+                        energy
+                    });
+                    if precision == ColorPrecision.Fraction4 {
+                        rgb = [canvas::half_coord(rgb[0]), canvas::half_coord(rgb[1]), canvas::half_coord(rgb[2])];
+                    }
+                    batch.data.push([canvas::half_coord(d[0]), canvas::half_coord(d[1]), canvas::half_coord(d[2]), 0]);
+                    batch.data.push([rgb[0], rgb[1], rgb[2], 0]);
+                    batch.light_count += 1; by runtime_check()
+                }
+            },
+            _ => {},
+        }
+        id = canvas::next_in_subtree(scene, 0, id);
+    }
+    true
+}
+
+// RenderGeometryInstanceBase::set_transform compares absolute column
+// lengths, even when a scaled parent and rotated child introduce shear.
+fn non_uniform_scale(b: Basis) -> bool / { canvas::TransformMath } {
+    let x = canvas::TransformMath::sqrt(dot(b.x, b.x));
+    let y = canvas::TransformMath::sqrt(dot(b.y, b.y));
+    let z = canvas::TransformMath::sqrt(dot(b.z, b.z));
+    let largest = max(x, max(y, z));
+    let smallest = min(x, min(y, z));
+    largest > 0 && (smallest / largest) as f64 < 0.999
+}
+
 // A slot starts with three affine rows and a color. The fourth color
 // component is zero for a constant output, or one plus the table base
 // for a linear tint followed by UV and sampler rows. All offsets fit
 // exactly in f32 under the 128 MiB read-storage limit.
 fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instance: MeshInstance3D,
-    transform: Transform3D, precision: ColorPrecision, compression: Compression = Compression {}) -> i64 / { canvas::ColorMath } {
+    model: Transform3D, precision: ColorPrecision, compression: Compression = Compression {},
+    view: Transform3D = Transform3D {}) -> i64 / { canvas::ColorMath, canvas::TransformMath } {
     let image = instance.image;
     let color = instance.albedo;
-    let varying = image.texture >= 0 || instance.vertex_color_use_as_albedo;
+    let lit = instance.shading == Shading.Lambert;
+    var normal_rows = Basis {};
+    if lit {
+        // Invert before applying the orthonormal view. Camera rounding
+        // must not make a singular model appear invertible.
+        let inverse, ok = affine_inverse(model);
+        if !ok {
+            return -1;
+        }
+        let basis = if non_uniform_scale(model.basis) {
+            transpose(inverse.basis)
+        } else {
+            model.basis
+        };
+        normal_rows = transpose(product(view.basis, basis));
+        for row in [normal_rows.x, normal_rows.y, normal_rows.z] {
+            for value in row {
+                if !is_finite(value) {
+                    return -1;
+                }
+            }
+        }
+    }
+    let varying = lit || image.texture >= 0 || instance.vertex_color_use_as_albedo;
     var offset = 0;
     if varying {
         if !color_table(batch) {
@@ -249,22 +340,27 @@ fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
         if image.texture >= 0 {
             offset = albedo_offset(scene, batch, image.texture);
         }
-        if offset < 0 || batch.data.len > 8388608 - 6 {
+        if offset < 0 {
             return -1;
         }
-    } else if batch.data.len > 8388608 - 4 {
+    }
+    let rows = if lit {
+        10
+    } else if varying {
+        6
+    } else {
+        4
+    };
+    let extra = if compression.enabled {
+        3
+    } else {
+        0
+    };
+    if batch.data.len > 8388608 - rows - extra {
         return -1;
     }
     // The high bit of the vertex slot marks three preceding decode rows.
     if compression.enabled {
-        let rows = if varying {
-            9
-        } else {
-            7
-        };
-        if batch.data.len > 8388608 - rows {
-            return -1;
-        }
         let p = compression.origin;
         let s = compression.extent;
         batch.data.push([p[0], p[1], p[2], 0]);
@@ -272,6 +368,7 @@ fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
         batch.data.push(compression.uv_scale);
     }
     let slot = batch.data.len;
+    let transform = compose(view, model);
     let b = transform.basis;
     for i in 0..3 {
         batch.data.push([b.x[i], b.y[i], b.z[i], transform.origin[i]]);
@@ -301,16 +398,26 @@ fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
         if precision == ColorPrecision.Fraction4 {
             mode = mode | 16u32;
         }
+        if lit {
+            mode = mode | 128u32;
+        }
         batch.data.push([canvas::gradient_linear(color[0]), canvas::gradient_linear(color[1]),
             canvas::gradient_linear(color[2]), (batch.table + 1 by runtime_check())]);
         batch.data.push([image.scale[0], image.scale[1], image.offset[0], image.offset[1]]);
         batch.data.push([offset, extent[1], extent[2], mode]);
+        if lit {
+            let e = linear_rgb(instance.emission, instance.emission_energy);
+            batch.data.push([e[0], e[1], e[2], batch.light_count]);
+            for row in [normal_rows.x, normal_rows.y, normal_rows.z] {
+                batch.data.push([row[0], row[1], row[2], 0]);
+            }
+        }
     }
     slot
 }
 
 fn append_surface(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instance: MeshInstance3D,
-    model: Transform3D, view: Transform3D, precision: ColorPrecision, surface: i64 = 0) -> bool / { canvas::ColorMath } {
+    model: Transform3D, view: Transform3D, precision: ColorPrecision, surface: i64 = 0) -> bool / { canvas::ColorMath, canvas::TransformMath } {
     let index = surface_index(scene, instance.mesh, surface);
     if index < 0 {
         return false;
@@ -318,26 +425,29 @@ fn append_surface(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instanc
     append_geometry(scene, batch, instance, model, view, precision, scene.mesh_surfaces[index] by runtime_check())
 }
 
-fn normalized_point(p: u16[4]) -> f32[3] / {} {
-    [p[0] / 65535.0f32, p[1] / 65535.0f32, p[2] / 65535.0f32]
-}
-
-fn normalized_uv(uv: u16[2]) -> f32[2] / {} {
-    [uv[0] / 65535.0f32, uv[1] / 65535.0f32]
-}
-
-verified(abortfree) fn expand_position(point: f32[3], origin: f32[3], extent: f32[3]) -> f32[3] / {} {
-    [point[0] * extent[0] + origin[0], point[1] * extent[1] + origin[1], point[2] * extent[2] + origin[2]]
-}
-
-fn finite_position(c: Compression, p: u16[4]) -> bool / {} {
-    let v = expand_position(normalized_point(p), c.origin, c.extent);
-    is_finite(v[0]) && is_finite(v[1]) && is_finite(v[2])
+fn vertex_normal(scene: const canvas::SceneTree&, mesh: MeshSurface, i: i64) -> f32[3] / { canvas::TransformMath } {
+    let index = mesh.first_attribute + i by runtime_check();
+    if mesh.compression.enabled {
+        let p = scene.mesh_positions16[mesh.first_vertex + i] by runtime_check();
+        let axis = scene.mesh_axes[index] by runtime_check();
+        let n, t = expand_frame(decode_direction(unpack_pair(axis)), p[3]);
+        return n;
+    }
+    decode_direction(unpack_pair((scene.mesh_attributes[index] by runtime_check()).normal))
 }
 
 fn append_geometry(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instance: MeshInstance3D,
-    model: Transform3D, view: Transform3D, precision: ColorPrecision, mesh: MeshSurface) -> bool / { canvas::ColorMath } {
+    model: Transform3D, view: Transform3D, precision: ColorPrecision, mesh: MeshSurface) -> bool / { canvas::ColorMath, canvas::TransformMath } {
     let both = instance.cull == CullMode.Disabled;
+    let lit = instance.shading == Shading.Lambert;
+    if lit && !mesh.has_normal {
+        return false;
+    }
+    let back_offset = if lit && both {
+        mesh.vertices
+    } else {
+        0
+    };
     let elements = if mesh.indices == 0 {
         mesh.vertices
     } else {
@@ -348,15 +458,19 @@ fn append_geometry(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
     } else {
         elements
     };
-    if batch.vertices.len > (0xffffffff - mesh.vertices by runtime_check())
+    if batch.vertices.len > (0xffffffff - mesh.vertices - back_offset by runtime_check())
         || batch.indices.len > (0xffffffff - count by runtime_check()) {
         return false;
     }
-    let slot = append_instance(scene, batch, instance, compose(view, model), precision, mesh.compression);
+    let slot = append_instance(scene, batch, instance, model, precision, mesh.compression, view);
     if slot < 0 {
         return false;
     }
     let base = batch.vertices.len as! u32;
+    // Reflections switch Godot's cull mode. The shader's side
+    // check still uses screen-space winding before that switch.
+    let mirrored = (determinant(model.basis) < 0) != (determinant(view.basis) < 0);
+    let reverse = !both && (mirrored != (instance.cull == CullMode.Front));
     let vertex_slot = if mesh.compression.enabled {
         (slot as! u32) | 0x80000000u32
     } else {
@@ -381,13 +495,21 @@ fn append_geometry(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
         if mesh.first_color >= 0 {
             color = scene.mesh_colors[mesh.first_color + i] by runtime_check();
         }
-        batch.vertices.push(MeshVertex { point: p, slot: vertex_slot, uv: uv, color: color });
+        var normal: f32[3] = [0; 3];
+        if lit {
+            normal = vertex_normal(scene, mesh, i);
+            if reverse && instance.cull == CullMode.Front {
+                normal = mul(normal, -1);
+            }
+        }
+        batch.vertices.push(MeshVertex { point: p, slot: vertex_slot, uv: uv, color: color, normal: normal });
     }
-    // Either a reflected camera or a reflected instance flips winding.
-    // Two reflections cancel. Normalize the submitted order
-    // for one clockwise pipeline and emit both sides for disabled culling.
-    let mirrored = (determinant(model.basis) < 0) != (determinant(view.basis) < 0);
-    let reverse = mirrored != (instance.cull == CullMode.Front);
+    // Front and back copies use one clockwise pipeline.
+    for i in 0..back_offset {
+        var back = batch.vertices[base + i] by runtime_check();
+        back.normal = mul(back.normal, -1);
+        batch.vertices.push(back);
+    }
     let order = scene.mesh_indices[mesh.first_index..mesh.first_index + mesh.indices] by runtime_check();
     for i in 0..elements / 3 {
         let start = i * 3 by runtime_check();
@@ -399,11 +521,14 @@ fn append_geometry(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
             b = base + (order[start + 1] by runtime_check());
             c = base + (order[start + 2] by runtime_check());
         }
-        if !reverse || both {
+        if reverse {
+            batch.indices.append([a, c, b]);
+        } else {
             batch.indices.append([a, b, c]);
         }
-        if reverse || both {
-            batch.indices.append([a, c, b]);
+        if both {
+            let shift = back_offset as! u32;
+            batch.indices.append([a + shift, c + shift, b + shift]);
         }
     }
     true
@@ -426,7 +551,7 @@ fn render_scene(shaders: canvas::Shaders, scene: canvas::SceneTree&, width: u32,
         let viewport: f32[2] = [width, height];
         let camera, ok = current_view(scene, viewport);
         let view, invertible = affine_inverse(camera.transform);
-        if !ok || !invertible {
+        if !ok || !invertible || !collect_lights(scene, batch, view, precision) {
             return graphics::Outcome { status: graphics::Status.InvalidGeometry };
         }
         let m = camera.projection;
@@ -462,8 +587,9 @@ fn render_scene(shaders: canvas::Shaders, scene: canvas::SceneTree&, width: u32,
         graphics::VertexAttribute { location: 1, offset: 12, format: graphics::VertexFormat.Uint },
         graphics::VertexAttribute { location: 2, offset: 16, format: graphics::VertexFormat.Float2 },
         graphics::VertexAttribute { location: 3, offset: 24, format: graphics::VertexFormat.Rgba8Unorm },
+        graphics::VertexAttribute { location: 4, offset: 28, format: graphics::VertexFormat.Float3 },
     ];
-    let vertices = graphics::VertexStream { data: bytes_of(batch.vertices), stride: 28, attributes: attributes };
+    let vertices = graphics::VertexStream { data: bytes_of(batch.vertices), stride: 40, attributes: attributes };
     let indices = graphics::IndexStream { data: bytes_of(batch.indices), format: graphics::IndexFormat.Uint32 };
     let params = [projection];
     let draw = graphics::Draw { width: width, height: height,

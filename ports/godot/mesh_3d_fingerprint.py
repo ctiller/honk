@@ -10,12 +10,14 @@ import tempfile
 if __package__:
     from .array_cases import add_arrays, compare_arrays, surface, validate_arrays
     from .albedo_cases import add_albedo, write_images
+    from .directional_cases import add_directional, validate_directional
     from .fingerprint import HERE, ROOT, VERSION, run
     from .primitive_cases import add_primitives, compare_geometry
     from .saved_cases import add_saved, validate_saved
 else:
     from array_cases import add_arrays, compare_arrays, surface, validate_arrays
     from albedo_cases import add_albedo, write_images
+    from directional_cases import add_directional, validate_directional
     from fingerprint import HERE, ROOT, VERSION, run
     from primitive_cases import add_primitives, compare_geometry
     from saved_cases import add_saved, validate_saved
@@ -105,6 +107,7 @@ def reference(godot, work, index, corpus):
 def validate(corpus, data):
     frames = {key: data[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus)}
     validate_arrays(frames)
+    validate_directional(frames)
     validate_saved(frames)
     blank = {"empty", "back", "mirror back", "front culled", "outside", "invisible"}
     if {name for name, frame in frames.items() if not any(frame)} != blank:
@@ -148,10 +151,12 @@ def validate(corpus, data):
 def compare(corpus, ref, got):
     if len(ref) != len(got) or len(ref) != len(corpus) * SIZE:
         raise AssertionError(f"expected {len(ref)} bytes, got {len(got)}")
-    # The extra filtered sRGB precision probe permits one output code
-    # on RGB. Alpha, coverage and all other frames stay byte exact.
+    # Bound filtered sRGB and interpolated curved normals separately.
+    # Alpha, coverage and all other frames stay byte exact.
     names = list(corpus)
     differences = 0
+    curved = {"lambert-sphere", "lambert-perspective", "lambert-capsule", "lambert-cylinder"}
+    lighting = 0
     for offset, (a, b) in enumerate(zip(ref, got)):
         if a != b:
             index, byte = divmod(offset, SIZE)
@@ -159,9 +164,12 @@ def compare(corpus, ref, got):
             if names[index] == "albedo-linear-tones" and channel < 3 and abs(a - b) == 1:
                 differences += 1
                 continue
+            if names[index] in curved and channel < 3 and abs(a - b) == 1:
+                lighting += 1
+                continue
             raise AssertionError(f"{names[index]} ({pixel % 48},{pixel // 48}) "
                                  f"{'RGBA'[channel]} Godot={a} Honk={b}")
-    return differences
+    return differences, lighting
 
 
 def main():
@@ -183,6 +191,7 @@ def main():
         shutil.copy(HERE / "fixtures/spatial/meshes.tscn", work)
         add_primitives(work, corpus)
         add_albedo(work, corpus)
+        add_directional(work, corpus)
         add_saved(godot, work, corpus)
         payload = struct.pack("<I", len(corpus)) + b"".join(corpus.values())
         (work / "mesh.bin").write_bytes(bytes(4) + payload)
@@ -214,9 +223,9 @@ def main():
                 expected, trace, arrays = references[name]
                 records = compare_arrays(corpus, arrays, (work / "honk-arrays.bin").read_bytes())
                 scenes = compare_geometry(corpus, trace, (work / "honk-geometry.bin").read_bytes())
-                differences = compare(corpus, expected, got)
-                print(f"PASS -O{opt} {name} {len(corpus) - 1} exact frames, "
-                      f"filtered tones {differences} RGB deltas of one, "
+                differences, lighting = compare(corpus, expected, got)
+                print(f"PASS -O{opt} {name} {len(corpus) - 5} exact frames, "
+                      f"RGB deltas of one in filtered tones {differences}, curved surfaces {lighting}, "
                       f"Godot {hashlib.sha256(expected).hexdigest()} Honk {hashlib.sha256(got).hexdigest()} "
                       f"{scenes} geometry traces {hashlib.sha256(trace).hexdigest()} "
                       f"{records} surfaces {hashlib.sha256(arrays).hexdigest()}", flush=True)
