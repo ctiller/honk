@@ -17,15 +17,17 @@ Create a scene-local [ArrayMesh](../../ports/godot/mesh_render.honk) with
 Use finite local xyz positions and zero-based u32 triangle indices.
 An empty index array in `MeshArrays` groups consecutive vertices into
 triangles. Optional arrays need one finite entry per vertex. Invalid input
-returns -1. Share the ID between instances. Pass `spatial::mesh_node(instance)` to
+returns -1 on creation. Append with `spatial::add_surface_from_arrays(scene, id, arrays)`.
+This returns false on invalid input or after 256 surfaces.
+Share the ID between instances. Pass `spatial::mesh_node(instance)` to
 `spatial::create` and attach with `canvas::add_child`. Update the resource
 ID, opaque sRGB albedo, texture or cull mode with `spatial::set_instance`.
-Mesh ID -1 removes the surface without detaching the node.
+This replaces the settings on all surfaces. Mesh ID -1 clears the mesh.
 
 `spatial::render_scene` uses the [active camera](godot_3d.md#camera3d)
 and draws attached, visible instances with clockwise fronts and shared
 reverse depth. It clears to transparent black even without a camera.
-Each mesh supports one opaque unshaded triangle surface.
+Each surface uses an opaque unshaded material.
 
 [`spatial::add_primitive`](../../ports/godot/primitive_mesh.honk) and the
 [loader](../../ports/godot/mesh_text.honk) support BoxMesh, PlaneMesh,
@@ -37,21 +39,47 @@ Text assignments adjust the other dimension in order.
 
 [`spatial::surface_get_arrays`](../../ports/godot/mesh_attributes.honk)
 fills `MeshArrays` with positions, indices and available channels.
-Normals and signed tangents use octahedral packing. Normals without
-tangents generate them automatically. Colors clamp to [0, 1] and
-truncate to RGBA8. UV and UV2 retain binary32 precision.
+Normals and signed tangents use octahedral packing. Programmatic arrays
+with normals generate missing tangents. Colors clamp to [0, 1] and
+truncate to RGBA8. Uncompressed UV and UV2 retain binary32 precision.
 Primitives include normals, tangents, UV and optional [UV2](../../ports/godot/lightmap_uv.honk)
 via `add_uv2` and `uv2_padding` at the default texel size of 0.2.
-Custom arrays are available programmatically. Serialized ArrayMesh
-surfaces and multiple surfaces per mesh are unsupported.
+
+The [ArrayMesh loader](../../ports/godot/array_mesh_text.honk) reads
+embedded and external text resources in formats 3 and 4. It accepts
+version 2 triangle surfaces, including the dynamic update
+flag. Use ResourceSaver field types, finite positions and UVs, and
+PackedByteArray data with bytes in [0, 255] or valid base64. Repeated
+integer fields and buffers take their last value. Indices are 16-bit through 65,536
+positions per surface and 32-bit above that. Custom channels, skinning,
+blend shapes, levels of detail and bounds-based culling are unsupported.
+Use `spatial::surface_count`, `spatial::surface_get_name`
+and the optional final surface index of `surface_get_arrays` to inspect a mesh.
+
+### Attribute compression
+
+Use `Mesh.ARRAY_FLAG_COMPRESS_ATTRIBUTES` in Godot or pass `true` as the
+last argument of `add_mesh_from_arrays` or `add_surface_from_arrays`.
+[Compressed surfaces](../../ports/godot/mesh_compression.honk) retain
+16-bit positions and UVs. The vertex shader reads bounds and UV scales
+through `gpu::ReadStorage`. Tangents require normals. Their frame uses
+an octahedral axis and a 16-bit angle including handedness.
+
+As in Godot 4.7.2, a compressed surface without normals renders but
+returns an empty position channel in `surface_get_arrays`. Keep the
+original positions if you need them. Use finite bounding extents and
+UV scales. Rotations near quantization boundaries may round differently.
 
 ## Materials
 
 Embedded and external StandardMaterial3D resources require `shading_mode = 0`
 when active. Use normalized albedo and disabled transparency.
-`material_override` takes priority over `surface_material_override/0`,
-then the mesh material. Assign the mesh before its surface override.
-Instances copy active materials.
+`material_override` takes priority over `surface_material_override/N`,
+then the material on surface N. Assign the mesh before its zero-based
+surface overrides. Instances copy active materials. Read these settings
+with `spatial::surface_instance(scene, node, index)`. Use
+`spatial::set_surface_instance(scene, node, index, settings)` to update one
+surface on that node, keeping its mesh ID.
 
 Set `albedo_texture` to a single-level RGBA8 PNG or `null`.
 `texture_filter` 0 and 2 use nearest, 1 and 3 use bilinear.
@@ -85,9 +113,11 @@ py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-godot.exe --godot buil
 The [mesh comparison](../../ports/godot/mesh_3d_fingerprint.py) uses Godot
 4.7.2 mobile, `honkc --trust=unverified` and `spirv-val` on Windows x64.
 On Intel Iris Xe and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`,
-428 offscreen 48×32 RGBA8 frames, all 2,141 programmatic surface
-readbacks and all 83 packed scene traces matched exactly. Packed
-traces include surface arrays, shared mesh IDs, active albedo
-RGB and culling. In the additional filtered midtone frame, 266 RGB
-channels on Iris Xe and 610 on GeForce differed by one code. Alpha
-matched exactly.
+488 offscreen 48×32 RGBA8 frames, 2,187 programmatic surface readbacks
+and 97 packed scene traces matched exactly. Traces include surface
+names and arrays, shared mesh IDs, active albedo RGB and culling.
+Fourteen scenes use [Godot-saved meshes](../../ports/godot/save_mesh_cases.gd),
+including [mixed compression, repeated dictionary keys and indices 65,535
+and 65,536](../../ports/godot/saved_cases.py).
+In the additional filtered midtone frame, 266 RGB channels on Iris Xe
+and 610 on GeForce differed by one code. Alpha matched exactly.

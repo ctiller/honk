@@ -6,9 +6,9 @@ WIDTHS = (12, 4, 12, 16, 16, 8, 8)
 WHITE = (1, 1, 1)
 
 
-def surface(points, indices, *, normals=(), tangents=(), colors=(), uv=(), uv2=()):
+def surface(points, indices, *, normals=(), tangents=(), colors=(), uv=(), uv2=(), compress=False):
     streams = (normals, tangents, colors, uv, uv2)
-    mask = sum(1 << i for i, a in enumerate(streams) if a)
+    mask = sum(1 << i for i, a in enumerate(streams) if a) | (32 if compress else 0)
     data = bytearray(struct.pack("<III", len(points), len(indices), mask))
     for p in points:
         data += struct.pack("<3f", *p)
@@ -53,6 +53,19 @@ def add_arrays(corpus, instance):
     add("srgb texture", flags=7, uv=uv, colors=levels)
     add("tinted", tint=(0.25, 0.5, 1), colors=colors)
     add("perspective", vertices=[(x * 0.5, y * 0.5, x * 0.25) for x, y, z in points], camera=0, **channels)
+    add("compressed positions", compress=True)
+    add("compressed uv", compress=True, uv=uv, flags=4)
+    add("compressed gradient", compress=True, **channels)
+    add("compressed generated", compress=True, normals=channels["normals"], uv=uv, colors=levels, flags=3)
+    add("compressed implicit", compress=True, vertices=[points[i] for i in order], indices=[],
+        **{k: [v[i] for i in order] for k, v in channels.items()})
+    add("compressed axes", compress=True, normals=[(0, 0, 1), (0, 0, -1), (0, 0, -1), (0, 0, 1)],
+        tangents=[(1, 0, 0, 1), (1, 0, 0, -1), (-1, 0, 0, 1), (-1, 0, 0, -1)])
+    add("compressed scale", compress=True, uv=[(-2.5, 0), (-0.75, 1), (0, 1.5), (1.5, 0)], flags=4,
+        uv2=[(0, 0), (0, -1), (0, 1), (0, -0.125)])
+    add("compressed tiny", compress=True, normals=channels["normals"], uv=[(0, -1e-7)] * 4)
+    add("compressed perspective", compress=True, camera=0,
+        vertices=[(x * 0.5, y * 0.5, x * 0.25) for x, y, z in points], **channels)
     # All channel combinations, sharing the same scene and output stream.
     surfaces = [surface(points, order, **{k: v for i, (k, v) in enumerate(channels.items()) if mask & (1 << i)})
                 for mask in range(32)]
@@ -79,12 +92,30 @@ def add_arrays(corpus, instance):
         if i % 2:
             attrs["tangents"] = vectors(n, 4)
         # Exercise signed directions and colors outside the normalized range.
-        shape = surface([(x * 2, y * 2, z) for x, y, z in vectors(n, 3)], [0, 1, 2], **attrs)
-        corpus[f"array random {i}"] = struct.pack("<III", 1, 1, 1) + shape + instance(flags=3, cull=2)
+        vertices = [(x * 2, y * 2, z) for x, y, z in vectors(n, 3)]
+        for prefix, compress in (("", False), ("compressed ", True)):
+            shape = surface(vertices, [0, 1, 2], **attrs, compress=compress)
+            corpus[f"array {prefix}random {i}"] = struct.pack("<III", 1, 1, 1) + shape + instance(flags=3, cull=2)
+
+    # Include rotations close to angle quantization boundaries with
+    # both explicit and generated tangents.
+    rng = random.Random(1239)
+    for i in range(5):
+        n = 8000
+        tangents = vectors(n, 4) if i % 2 else []
+        shape = surface(vectors(n, 3), [0, 1, 2], normals=vectors(n, 3), tangents=tangents,
+                        uv=vectors(n, 2), uv2=vectors(n, 2), compress=True)
+        corpus[f"array compressed angles {i}"] = struct.pack("<III", 1, 1, 1) + shape + instance(cull=2)
 
 
 def validate_arrays(frames):
     gradient = frames["array gradient"]
+    if any(frames["array compressed " + key] != gradient for key in ("gradient", "implicit")):
+        raise AssertionError("compressed color interpolation changed")
+    if (frames["array compressed uv"] != frames["albedo-grid"]
+            or frames["array compressed scale"] == frames["albedo-grid"]
+            or frames["array compressed positions"] != b"\xff" * len(gradient)):
+        raise AssertionError("missing compressed positions or UV scale")
     if len(set(struct.iter_unpack("4B", gradient))) != 48 * 32:
         raise AssertionError("missing vertex color interpolation")
     if any(frames["array " + label] != gradient for label in ("all", "implicit", "alpha", "wide")):
@@ -112,6 +143,8 @@ def compare_arrays(corpus, expected, actual):
             pos += 12 + sum(a * b for a, b in zip(sizes, WIDTHS))
             if sizes[2]:
                 sizes[3] = n  # Godot generates missing tangents.
+            elif mask & 32:
+                sizes[0] = 0  # 4.7.2 skips assigning vertices in this readback branch.
             if tuple(sizes) != struct.unpack_from("<7I", expected, offset):
                 raise AssertionError(f"{label} surface {i}: unexpected Godot channels")
             end = offset + 28 + sum(a * b for a, b in zip(sizes, WIDTHS))
