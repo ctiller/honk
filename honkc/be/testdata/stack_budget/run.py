@@ -18,6 +18,7 @@ EXPECTED = {
     "defer_over": "",
     "huge": "defer 3000\n-1\n",
     "unwound_main": "defer 3000\n-1\ndefer 3000\n-1\n",
+    "handled": "8 -1 299\n0 -1\n",
     "worker": "3\n100\n100\n",
     "reentered": "3\n4\n300 3 301\n300 3 301\n-1 300 -1 -1\n3000\n",
     "unwound": "-1\n300\n-1 3 300\n-1 3 300\n",
