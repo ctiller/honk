@@ -74,6 +74,9 @@ fn call_result(c: i64, spec: i64, argvals: core::List) -> core::Val {
     tc::Tc::trim_lastcallrets(0);
     let rec, has_rec = record_of(spec);
     let in_prog = core::spec_at(spec).in_progress;
+    if in_prog {
+        recursive_long_rets(spec, argvals, c);
+    }
     var unkeyed = false;
     var n_params = core::len(core::spec_at(spec).params);
     if core::len(argvals) < n_params {
@@ -221,8 +224,8 @@ fn r12_classof(class_roots: core::List, a: core::RootAlt) -> bool {
 }
 
 // A return through calls: the reference v carries must outlive every call
-// the return unwinds (§7.9).
-fn return_through_calls(v: core::Val&, tf: i64, r: i64) {
+// the return unwinds (§7.9). It is the target's result `result`.
+fn return_through_calls(v: core::Val&, tf: i64, r: i64, result: i64) {
     let isrs = v.ty >= 0 && r12_is_ros(v.ty);
     if !isrs && !(v.ty >= 0 && holds_plain_ref(v.ty)) {
         return;
@@ -268,6 +271,7 @@ fn return_through_calls(v: core::Val&, tf: i64, r: i64) {
         }
         // (What it carries is this call's argument's: no other call's.)
         core::spec_at(s).stores_out = true;
+        note_long_ret(s, tc::Tc::frames()[tf].spec_, result, mapped.prov.roots);
         var out = core::val_default();
         var first = true;
         let argvals = fk.argvals;
@@ -323,6 +327,106 @@ fn return_through_calls(v: core::Val&, tf: i64, r: i64) {
     v.prov.writable = v.prov.writable && mapped.prov.writable;
     v.prov.const_path = v.prov.const_path || mapped.prov.const_path;
     v.prov.fresh_view = v.prov.fresh_view || mapped.prov.fresh_view;
+}
+
+// Records that s makes a `return ... from` to specialization `target`,
+// whose result `result` it roots at `roots`, its parameters' among them.
+fn note_long_ret(s: i64, target: i64, result: i64, roots: core::Roots) {
+    let rets = core::spec_at(s).record.long_rets;
+    var rr = core::retroot_default();
+    var at: i64 = -1;
+    for k in 0..core::len(rets) {
+        let e = core::pair_at(core::at(rets, k));
+        let x = core::pair_at(e.b);
+        if e.a == target && x.a == result {
+            at = k;
+            rr = core::Core::retroots()[x.b];
+        }
+    }
+    if !core::roots_add_roots(rr.alts, roots) && at >= 0 {
+        return;
+    }
+    core::Core::retroots().push(rr);
+    core::pair_push(core::Pair { a: result, b: core::Core::retroots().len - 1 });
+    core::pair_push(core::Pair { a: target, b: core::Core::pairs().len - 1 });
+    let id = core::Core::pairs().len - 1;
+    core::spec_at(s).record.long_rets = if at >= 0 {
+        core::set_at(rets, at, id)
+    } else {
+        core::push(rets, id)
+    };
+}
+
+fn same_long_rets(a: core::List, b: core::List) -> bool {
+    if core::len(a) != core::len(b) {
+        return false;
+    }
+    for k in 0..core::len(a) {
+        let p = core::pair_at(core::at(a, k));
+        let q = core::pair_at(core::at(b, k));
+        let x = core::pair_at(p.b);
+        let y = core::pair_at(q.b);
+        if p.a != q.a || x.a != y.a
+            || !core::roots_same(core::Core::retroots()[x.b].alts, core::Core::retroots()[y.b].alts, core::CompareMode.Cycle) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A recursive call of spec, whose body is being checked: its `return ...
+// from`s return what this call's arguments name too (§7.8, §7.9).
+fn recursive_long_rets(spec: i64, argvals: core::List, c: i64) {
+    let prev, has_prev = record_of(spec);
+    if has_prev {
+        replay_long_rets(spec, prev.long_rets, argvals, c);
+    }
+    replay_long_rets(spec, core::spec_at(spec).record.long_rets, argvals, c);
+}
+
+fn replay_long_rets(spec: i64, rets: core::List, argvals: core::List, c: i64) {
+    for k in 0..core::len(rets) {
+        let e = core::pair_at(core::at(rets, k));
+        let x = core::pair_at(e.b);
+        let target = e.a;
+        var tf = tc::Tc::frames().len - 1;
+        while tf >= 0 && (tc::Tc::frames()[tf].isfunval || tc::Tc::frames()[tf].spec_ != target) {
+            tf--;
+        }
+        if tf < 0 || x.a >= core::len(core::spec_at(target).rets) || x.a >= core::len(core::spec_at(target).record.ret_roots) {
+            continue;
+        }
+        var v = r12_val_of(core::at(core::spec_at(target).rets, x.a));
+        let holder = !r12_is_ros(v.ty);
+        let alts = core::Core::retroots()[x.b].alts;
+        for ai in 0..core::len(alts.alts) {
+            let m = ret_alt_val(spec, core::roots_alt(alts, ai), argvals, v.ty, c);
+            core::roots_add_roots(v.prov.roots, m.prov.roots);
+        }
+        if holder {
+            v.contents = v.prov.roots;
+            v.holderset = true;
+        }
+        return_through_calls(v, tf, c, x.a);
+        let roots = if holder {
+            v.contents
+        } else {
+            v.prov.roots
+        };
+        for ai in 0..core::len(roots.alts) {
+            let a = core::roots_alt(roots, ai);
+            if a.root >= 0 && (core::Core::vardefs()[a.root].owner_spec == target || is_temp(a.root)) {
+                error(c, r12_m1("a long-distance return out of this call would return a reference rooted in ", core::Core::vardefs()[a.root].name, ", which dies with its target (§9.2)"));
+            }
+        }
+        var rr = core::Core::retroots()[core::at(core::spec_at(target).record.ret_roots, x.a)];
+        core::roots_add_roots(rr.alts, rec_clear_from(roots));
+        rr.byte_view = rr.byte_view || v.prov.byte_view;
+        if holder {
+            rr.holder_views = core::none();
+        }
+        rec_store_ret_root(target, x.a, rr);
+    }
 }
 
 // Whether a value of type `from` fits a result destination of type `to`
