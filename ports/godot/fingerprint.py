@@ -14,7 +14,7 @@ if __package__:
     from .mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, check_meshes
     from .trace_records import camera_records, playback_records, operations
     from .sampling_cases import add_sampling_cases, check_sampling
-    from .lighting_cases import add_lighting_cases, check_lights, add_points, check_points
+    from .lighting_cases import add_lighting_cases, check_lights, add_points, check_points, write_normals, add_normals, check_normals
     from .control_cases import add_control_cases, check_controls
     from .texture_cases import add_texture_cases, check_textures
     from .sprite_cases import add_sprite_cases, check_sprites, write_mask, check_picking
@@ -23,7 +23,7 @@ else:
     from mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, check_meshes
     from trace_records import camera_records, playback_records, operations
     from sampling_cases import add_sampling_cases, check_sampling
-    from lighting_cases import add_lighting_cases, check_lights, add_points, check_points
+    from lighting_cases import add_lighting_cases, check_lights, add_points, check_points, write_normals, add_normals, check_normals
     from control_cases import add_control_cases, check_controls
     from texture_cases import add_texture_cases, check_textures
     from sprite_cases import add_sprite_cases, check_sprites, write_mask, check_picking
@@ -33,10 +33,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 VERSION = "4.7.2.stable.official.ed1daf0bf"
 IDENTITY = (1, 0, 0, 1, 0, 0)
-WHITE = (1, 1, 1, 1)
-RED = (1, 0, 0, 1)
-GREEN = (0, 1, 0, 1)
-BLUE = (0, 0, 1, 1)
+WHITE, RED, GREEN, BLUE = (1, 1, 1, 1), (1, 0, 0, 1), (0, 1, 0, 1), (0, 0, 1, 1)
 RECORD = 32 + 32 * 32 * 4
 
 
@@ -69,6 +66,7 @@ def project(godot, work):
         b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 5, 3, 8, 6, 0, 0, 0))
         + chunk(b"IDAT", zlib.compress(tile * 3)) + chunk(b"IEND", b""))
     write_mask(work, chunk)
+    write_normals(work, chunk)
     shutil.copytree(HERE / "fixtures", work, dirs_exist_ok=True)
     # Match --fixed-fps. Otherwise the timer sync adjusts early process
     # deltas to fit a non-integral number of physics ticks.
@@ -592,6 +590,7 @@ def cases():
     add_sampling_cases(camera)
     add_lighting_cases(camera)
     add_points(camera)
+    add_normals(camera)
     return result, frames
 
 
@@ -660,9 +659,10 @@ def reference(godot, work, corpus, index, commands):
     check_sampling(views, corpus, ref, RECORD)
     check_lights(corpus, ref, RECORD)
     check_points(corpus, views, ref, RECORD)
+    check_normals(corpus, views, ref, RECORD)
     handoffs = {struct.unpack_from("<i", data)[0] for frame, data in views.items()
                 if not frame.startswith("camera clipping ")}
-    if handoffs != {-1, 0, 1, 2, 3, 5, 6, 7, 12}:
+    if handoffs != {-1, 0, 1, 2, 3, 5, 6, 7, 11, 12}:
         raise AssertionError("missing camera handoff")
     edge = corpus.index("camera root 2") * RECORD + 32 + (20 * 32 + 24) * 4
     if ref[edge:edge + 4] != bytes([255, 0, 255, 255]):

@@ -53,7 +53,7 @@ can distort tiling. Containers, locale lookup, themes and input are unsupported.
 
 CanvasItemMaterial supports mix, add, subtract, multiply, premultiplied
 alpha and disabled blending. Items can inherit a parent's material.
-[DirectionalLight2D and PointLight2D](canvas_lighting.md) support flat diffuse lighting.
+[DirectionalLight2D and PointLight2D](canvas_lighting.md) support diffuse lighting with normal maps.
 No particle animation or custom ShaderMaterial.
 
 Static Polygon2D supports concavity, indexed faces, internal vertices,
@@ -105,9 +105,9 @@ Nonnegative regions and margins clip at each level after flips.
 UV clipping covers Sprite2D regions and AtlasTexture's `filter_clip`.
 Items inherit live filtering (linear or nearest) and addressing (clamp,
 repeat or mirror) independently. Defaults are linear and clamp.
-CanvasTexture overrides either per diffuse draw. Each base pair keeps
-its first sampler per wrapper. Wrappers nested via atlases draw white.
-No cache eviction, normal or specular maps.
+CanvasTexture overrides either per draw. Each base pair keeps its first
+sampler until the normal channel changes. Wrappers nested via atlases draw white.
+No cache eviction or specular maps.
 
 One [Vulkan](graphics.md) pass per frame. Adjacent items with matching
 blend and clip share an indexed draw. Both stages read 84 bytes
@@ -129,20 +129,20 @@ The [fingerprinter](../../ports/godot/fingerprint.py) matches GPU names
 with Godot mobile and compares four world points (local for CanvasLayer)
 and exact 32×32 RGBA8 frames. 135 playback records cover clip, frame,
 progress, speed, playing flag and signals at 125 ms ticks and between edits.
-10,532 camera records track selection,
+10,691 camera records track selection,
 canvas transform, center and four screen points after scrolling,
-including 263 lighting, 258 sprite edit, 120 material, 325 layer, 360 polygon, 840 gradient
+including 422 lighting, 258 sprite edit, 120 material, 325 layer, 360 polygon, 840 gradient
 texture and 1,380 line frames (420 gradients, 540 curves). 4,591 layout traces include 243
 clipping and 2,879 TextureRect frames and 13,788 control records of positions, sizes, directions,
 combined pivots, anchors and offsets. 120 frames cover 108 resource name queries.
 224 frames compare 1,405 sprite bounds and 1,438,720 opacity queries.
-122 also compare 1,201 item sampler records.
+281 frames compare 2,989 item sampler records.
 856 motion samples at 125 ms include target and rotation.
 1,417 frames add 2,679 parallax records of positions, offsets, repeats
 and processing state. 523 frames combine controls and parallax, including
 277 with a camera on a Control. [Edits](../../ports/godot/README.md#checks) use initial depth-first order.
 
-All 10978 frames from 1367 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 11137 frames from 1383 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping approximates fused mobile operations
 with compensated binary32 dot products. Rounding order and extreme
 scales can change coverage near half pixels. Outside this corpus, two
@@ -161,5 +161,5 @@ UV boundaries and rounding ties can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `349416be319a0b60944b48a7f19843ad6f66da5db489cf65ee32b617f448216f` |
-| NVIDIA RTX 4090 Laptop | `c6a09f1537cddb0703f40796dec74668a63fc775c7f0af409c04507726137ef8` |
+| Intel Iris Xe | `6f4a5c1706b99329d655a446838605c6e9f26f21894cbe96e1360c53b3655db9` |
+| NVIDIA RTX 4090 Laptop | `8599760245258ed241b06ad83327f1eacf14115be7e8dbc590bd98991075ac08` |

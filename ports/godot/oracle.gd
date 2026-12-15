@@ -217,6 +217,8 @@ func edit(file: FileAccess, items: Array, viewport: SubViewport) -> Node:
             (node as Light2D).range_z_max = b
         80: (node as Light2D).range_item_cull_mask = a
         81: (node as CanvasItem).light_mask = a
+        82: (node as Light2D).height = a * 0.125
+        83: sampler(node).normal_texture = null if a < 0 else items[a].texture
         _: quit(1)
     return node
 
