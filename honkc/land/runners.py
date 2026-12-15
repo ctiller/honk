@@ -41,6 +41,9 @@ RUNNERS = {
     "honkc/be/testdata/pool_null/run.py": [
         ["--compiler", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/be/testdata/stack_budget/run.py": [
+        ["--honkc", "{honkc}"],
+    ],
     "honkc/be/testdata/vector_m2r/run.py": [
         ["--compiler", "{honkc}", "--out", "{out}"],
     ],
