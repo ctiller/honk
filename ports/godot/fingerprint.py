@@ -14,6 +14,7 @@ if __package__:
     from .mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, check_meshes
     from .trace_records import camera_records, playback_records, operations
     from .sampling_cases import add_sampling_cases, check_sampling
+    from .lighting_cases import add_lighting_cases, check_lights
     from .control_cases import add_control_cases, check_controls
     from .texture_cases import add_texture_cases, check_textures
     from .sprite_cases import add_sprite_cases, check_sprites, write_mask, check_picking
@@ -22,6 +23,7 @@ else:
     from mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, check_meshes
     from trace_records import camera_records, playback_records, operations
     from sampling_cases import add_sampling_cases, check_sampling
+    from lighting_cases import add_lighting_cases, check_lights
     from control_cases import add_control_cases, check_controls
     from texture_cases import add_texture_cases, check_textures
     from sprite_cases import add_sprite_cases, check_sprites, write_mask, check_picking
@@ -588,6 +590,7 @@ def cases():
     add_texture_cases(camera)
     add_sprite_cases(camera)
     add_sampling_cases(camera)
+    add_lighting_cases(camera)
     return result, frames
 
 
@@ -654,6 +657,7 @@ def reference(godot, work, corpus, index, commands):
     check_sprites(corpus, ref, RECORD)
     check_picking(views)
     check_sampling(views, corpus, ref, RECORD)
+    check_lights(corpus, ref, RECORD)
     handoffs = {struct.unpack_from("<i", data)[0] for frame, data in views.items()
                 if not frame.startswith("camera clipping ")}
     if handoffs != {-1, 0, 1, 2, 3, 5, 6, 7}:

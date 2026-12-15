@@ -15,6 +15,8 @@ subset, reference version, comparison results and limits.
 * [Gradient sampling and color math](gradient.honk), [stop ordering](gradient_sort.honk)
   and [gradient loader](gradient_text.honk)
 * [CanvasLayer transforms and viewport following](canvas_layer.honk)
+* [DirectionalLight2D](directional.honk), [canvas shaders](shaders.honk),
+  [lighting comparisons](lighting_cases.py) and [scope](../../docs/status/canvas_lighting.md)
 * [Control and ColorRect](control.honk), [layout traversal](control_layout.honk), [property loader](control_text.honk),
   [viewport clipping](clipping.honk), [layout traces](control_trace.honk) and [UI comparisons](control_cases.py)
 * [TextureRect sizing and drawing](texture_rect.honk), [live texture changes](scene_texture.honk),
