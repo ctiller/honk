@@ -41,3 +41,30 @@ This covers Node3D hierarchies. Mixed canvas and spatial traversal,
 3D cameras, meshes, rendering, physics interpolation, callbacks and
 editor gizmos remain outside this comparison. See the
 [canvas renderer](godot.md) for shader and GPU coverage.
+
+## Names and paths
+
+Canvas and spatial trees share [node naming](../../ports/godot/scene_names.honk).
+Read the current name with `canvas::node_name`. Use `set_name` for nonempty
+UTF-8 names without NUL. Both `new_node` and `set_name` replace reserved
+characters with underscores. On collision, `set_name` increments a decimal
+suffix using the default project separator. `add_child` with
+`force_readable_name` also uses readable suffixes.
+Otherwise a missing or colliding name gets `@Class@serial` on attachment.
+An unnamed first node enters the implicit Window immediately. Carry
+`SceneTree.name_serial` across consecutive trees in one application.
+
+`get_path` appends an absolute path for attached nodes. `get_path_to`
+appends a relative path for nodes with a common ancestor, including
+detached branches. `get_node_or_null` ignores property subnames and
+returns a retained ID or -1. The Window itself has no ID. Owner-unique
+`%Name` paths, rename notifications and custom separators remain unsupported.
+
+The [name comparison](../../ports/godot/name_fingerprint.py) checks
+1,182 records over 86 tree states. Each state includes sibling order,
+absolute paths, every ordered pair of relative paths, their lookup results
+and 22 extra path probes. It covers all 15 supported canvas classes
+and Node3D, including the two instanced `Tip` nodes in the rig.
+All bytes matched Godot 4.7.2 at `-O0`, `-O1` and `-O2` with `honkc`.
+The name trace SHA-256 was
+`fbd2ea41c321b8287a4cdf4325fcbbaf335613555e08f549858ac6f1a397e9ec`.

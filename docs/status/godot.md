@@ -1,7 +1,8 @@
 # Godot 4.7.2 canvas
 
 The [offscreen port](../../ports/godot/README.md) supports Node2D transforms,
-relative node paths, reparenting, visibility, modulation, Y and Z sorting,
+[live names and node paths](godot_3d.md#names-and-paths), reparenting,
+visibility, modulation, Y and Z sorting,
 pixel snapping and solid geometry.
 Use `apply_sprite` for live Sprite2D grids, frames, flips, offsets and regions.
 `sprite_rect` and `is_pixel_opaque` query local bounds and texture opacity.
