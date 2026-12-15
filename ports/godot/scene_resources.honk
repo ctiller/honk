@@ -1,0 +1,354 @@
+// Shared Gradient and Curve changes affect every stroke still using
+// the resource, including hidden nodes and detached subtrees.
+namespace canvas;
+import .scene_line;
+import .gradient_texture;
+import .gradient_sort;
+import .curve_edit;
+import .mesh_pool;
+import math;
+
+struct GradientImage { drawing: i64, gradient: i64, settings: GradientTexture }
+struct ResourceChange {
+    gradient: i64 = -1, curve: i64 = -1,
+    colors: Gradient = Gradient {}, width: BakedCurve = BakedCurve {},
+}
+fn affected(line: LineSlot, gradient: i64, curve: i64) -> bool / {} {
+    if gradient < 0 && curve < 0 {
+        return line.rebaked && line.redraw;
+    }
+    (gradient >= 0 && line.gradient == gradient)
+        || (curve >= 0 && line.width_curve == curve)
+}
+
+fn scene_gradient(scene: const SceneTree&, id: i64) -> Gradient / {} {
+    if id < 0 {
+        return Gradient {};
+    }
+    let g = scene.gradients[id] by runtime_check();
+    Gradient { stops: (scene.stops[g.first..g.end] by runtime_check()), mode: g.mode, space: g.space }
+}
+fn scene_curve(scene: const SceneTree&, id: i64) -> BakedCurve / {} {
+    if id < 0 {
+        return BakedCurve {};
+    }
+    let c = scene.curves[id] by runtime_check();
+    BakedCurve { domain: c.domain, values: (scene.samples[c.first..c.end] by runtime_check()) }
+}
+
+// Repack the edited geometry once, staging all replacements before
+// publishing any. Local indices remain relative to each stroke.
+fn refresh_lines(scene: excl SceneTree&, change: ResourceChange) -> bool / { TransformMath, ColorMath } {
+    let gradient = change.gradient;
+    let curve = change.curve;
+    var used = false;
+    for line in scene.lines {
+        if affected(line, gradient, curve) {
+            used = true;
+            break;
+        }
+    }
+    if !used {
+        return true;
+    }
+    var vertices: Vertex[>..] = [];
+    var indices: u32[>..] = [];
+    var offsets: LineOffsets[>..] = [];
+    for line, slot in scene.lines {
+        let a = line.start;
+        let b = line_end_offsets(scene, slot);
+        offsets.push(LineOffsets { point: a.point, vertex: vertices.len, index: indices.len });
+        if !affected(line, gradient, curve) {
+            vertices.append(scene.line_vertices[a.vertex..b.vertex] by runtime_check());
+            indices.append(scene.line_indices[a.index..b.index] by runtime_check());
+            continue;
+        }
+        let image = (scene.branches[line.node] by runtime_check()).node.texture_id;
+        let texture = if image < 0 {
+            TextureResource {}
+        } else {
+            scene.textures[image] by runtime_check()
+        };
+        let colors = if change.gradient >= 0 {
+            change.colors
+        } else {
+            scene_gradient(scene, line.gradient)
+        };
+        let width = if change.curve >= 0 {
+            change.width
+        } else {
+            scene_curve(scene, line.width_curve)
+        };
+        let stroke = Line2D { points: (scene.line_points[a.point..b.point] by runtime_check()), style: line.style,
+            gradient: colors, width_curve: width };
+        var list = Commands {};
+        if !line_mesh(list, stroke, texture.image, texture.size) {
+            return false;
+        }
+        texture_flags(list, texture.hdr);
+        vertices.append(list.vertices);
+        indices.append(list.indices);
+    }
+    scene.line_vertices.clear();
+    scene.line_vertices.append(vertices);
+    scene.line_indices.clear();
+    scene.line_indices.append(indices);
+    for i in 0..scene.lines.len {
+        let line = scene.lines[i];
+        scene.lines[i].start = offsets[i] by runtime_check();
+        if affected(line, gradient, curve) {
+            let image = (scene.branches[line.node] by runtime_check()).node.texture_id;
+            let drawing = if image < 0 {
+                -1
+            } else {
+                (scene.textures[image] by runtime_check()).drawing
+            };
+            (scene.branches[line.node] by runtime_check()).node.drawing = drawing;
+            scene.lines[i].edited = true;
+            scene.lines[i].rebaked = false;
+            scene.lines[i].redraw = false;
+        }
+    }
+    return true;
+}
+
+fn texture_gradient(scene: const SceneTree&, texture: i64) -> i64 / {} {
+    if texture < 0 || texture >= scene.textures.len {
+        return -1;
+    }
+    let owner = scene.textures[texture].drawing;
+    for image in scene.gradient_images {
+        if image.drawing == owner {
+            return image.gradient;
+        }
+    }
+    return -1;
+}
+
+// The pixel range belongs to the base image. Atlas views, canvas
+// channels and recorded animation frames all reuse it.
+fn refresh_images(scene: SceneTree&, id: i64) / { TransformMath, ColorMath } {
+    let g = scene_gradient(scene, id);
+    for image in scene.gradient_images {
+        if image.gradient == id {
+            let d = scene.drawings[image.drawing] by runtime_check();
+            let t = image.settings;
+            var at = d.texel;
+            for y in 0..t.height {
+                for x in 0..t.width {
+                    scene.texels[at]⚠️ = gradient_pixel(g, t, x, y);
+                    at += 1; by runtime_check()
+                }
+            }
+        }
+    }
+}
+
+root struct GradientEdit {
+    mode: GradientMode = GradientMode.Linear, space: GradientSpace = GradientSpace.Srgb,
+    stops: GradientStop[>..] = [],
+}
+fn read_gradient(scene: const SceneTree&, id: i64, edit: excl GradientEdit&) -> bool / {} {
+    if id < 0 || id >= scene.gradients.len {
+        return false;
+    }
+    let g = scene.gradients[id];
+    edit.mode = g.mode;
+    edit.space = g.space;
+    edit.stops.clear();
+    if !g.empty {
+        edit.stops.append(scene.stops[g.first..g.end] by runtime_check());
+    }
+    return true;
+}
+fn add_stop(edit: GradientEdit&, stop: GradientStop) / {} {
+    edit.stops.push(stop);
+    sort_gradient(edit.stops);
+}
+fn set_stop_offset(edit: GradientEdit&, i: i64, value: f32) -> bool / {} {
+    if i < 0 || i >= edit.stops.len {
+        return false;
+    }
+    edit.stops[i]⚠️.offset = value;
+    sort_gradient(edit.stops);
+    return true;
+}
+fn remove_stop(edit: excl GradientEdit&, i: i64) -> bool / {} {
+    if i < 0 || i >= edit.stops.len || edit.stops.len <= 1 {
+        return false;
+    }
+    for j in i + 1..edit.stops.len {
+        edit.stops[j - 1]⚠️ = edit.stops[j];
+    }
+    edit.stops.pop();
+    return true;
+}
+fn reverse_gradient(edit: GradientEdit&) / {} {
+    for i in 0..edit.stops.len {
+        edit.stops[i].offset = 1.0f32 - edit.stops[i].offset;
+    }
+    sort_gradient(edit.stops);
+}
+
+fn apply_gradient(scene: excl SceneTree&, id: i64, edit: const GradientEdit&) -> bool / { TransformMath, ColorMath } {
+    if id < 0 || id >= scene.gradients.len {
+        return false;
+    }
+    // Preserve the reference's black fallback for an empty gradient.
+    // A null gradient instead uses the stroke's default color.
+    var stops: GradientStop[>..] = [];
+    stops.append(edit.stops);
+    if stops.len == 0 {
+        stops.push(GradientStop {});
+    }
+    for i in 1..stops.len {
+        if stops[i].offset < stops[i - 1].offset {
+            sort_gradient(stops);
+            break;
+        }
+    }
+    let colors = Gradient { stops: stops, mode: edit.mode, space: edit.space };
+    if !refresh_lines(excl scene, ResourceChange { gradient: id, colors: colors }) {
+        return false;
+    }
+    let g = scene.gradients[id] by runtime_check();
+    let delta = replace_range(excl scene.stops, g.first, g.end, stops);
+    scene.gradients[id]⚠️ = LineGradient { first: g.first, end: (g.end + delta by runtime_check()),
+        mode: edit.mode, space: edit.space, empty: edit.stops.len == 0 };
+    if delta != 0 {
+        for i in id + 1..scene.gradients.len {
+            scene.gradients[i].first += delta; by runtime_check()
+            scene.gradients[i].end += delta; by runtime_check()
+        }
+    }
+    refresh_images(scene, id);
+    return true;
+}
+
+// Baked samples alone do not determine the original tangent modes or
+// limits. Keep the knots when the loader or caller provides them.
+fn retain_curve(scene: SceneTree&, c: BakedCurve, range: f32[2], points: const CurvePoint[:]) -> i64 / {} {
+    let id = create_line_curve(scene, c);
+    if id < 0 {
+        return -1;
+    }
+    scene.knots.append(points);
+    var curve = scene.curves[id] by runtime_check();
+    curve.stop = scene.knots.len;
+    curve.range = range;
+    curve.editable = true;
+    scene.curves[id] = curve;
+    return id;
+}
+
+fn create_curve(scene: SceneTree&, edit: const CurveEdit&) -> i64 / {} {
+    if !valid_curve(edit) {
+        return -1;
+    }
+    var values: f32[>..] = [];
+    values.resize(edit.resolution, 0.0) by runtime_check();
+    bake_curve(edit.points, edit.limits.domain, values);
+    return retain_curve(scene, BakedCurve { domain: edit.limits.domain, values: values }, edit.limits.range, edit.points);
+}
+
+fn read_curve(scene: const SceneTree&, id: i64, edit: excl CurveEdit&) -> bool / {} {
+    if id < 0 || id >= scene.curves.len || !scene.curves[id].editable {
+        return false;
+    }
+    let c = scene.curves[id];
+    edit.limits = CurveLimits { range: c.range, domain: c.domain };
+    edit.resolution = c.end - c.first by runtime_check();
+    edit.points.clear();
+    edit.points.append(scene.knots[c.start..c.stop] by runtime_check());
+    return true;
+}
+
+fn replace_curve(scene: excl SceneTree&, id: i64, edit: const CurveEdit&, values: const f32[:]) / {} {
+    var c = scene.curves[id] by runtime_check();
+    let samples = replace_range(excl scene.samples, c.first, c.end, values);
+    let points = replace_range(excl scene.knots, c.start, c.stop, edit.points);
+    c.domain = edit.limits.domain;
+    c.range = edit.limits.range;
+    c.end += samples; by runtime_check()
+    c.stop += points; by runtime_check()
+    scene.curves[id]⚠️ = c;
+    if samples != 0 || points != 0 {
+        for i in id + 1..scene.curves.len {
+            scene.curves[i].first += samples; by runtime_check()
+            scene.curves[i].end += samples; by runtime_check()
+            scene.curves[i].start += points; by runtime_check()
+            scene.curves[i].stop += points; by runtime_check()
+        }
+    }
+}
+
+fn apply_curve(scene: excl SceneTree&, id: i64, edit: const CurveEdit&) -> bool / { TransformMath, ColorMath } {
+    if id < 0 || id >= scene.curves.len || !scene.curves[id].editable || !valid_curve(edit) {
+        return false;
+    }
+    var values: f32[>..] = [];
+    values.resize(edit.resolution, 0.0) by runtime_check();
+    bake_curve(edit.points, edit.limits.domain, values);
+    let width = BakedCurve { domain: edit.limits.domain, values: values };
+    if !refresh_lines(excl scene, ResourceChange { curve: id, width: width }) {
+        return false;
+    }
+    replace_curve(excl scene, id, edit, values);
+    return true;
+}
+
+// Curve.set_bake_resolution dirties only its samples. Existing drawings
+// keep their geometry until a later change requests a redraw.
+fn set_curve_resolution(scene: excl SceneTree&, id: i64, resolution: i64) -> bool / {} {
+    var edit = CurveEdit {};
+    if resolution < 1 || resolution > 1000 || !read_curve(scene, id, excl edit) {
+        return false;
+    }
+    var values: f32[>..] = [];
+    values.resize(resolution, 0.0) by runtime_check();
+    bake_curve(edit.points, edit.limits.domain, values);
+    replace_curve(excl scene, id, edit, values);
+    for i in 0..scene.lines.len {
+        if scene.lines[i].width_curve == id {
+            scene.lines[i].rebaked = true;
+        }
+    }
+    return true;
+}
+
+// A hidden CanvasItem queues a redraw when shown. Prepare the new
+// geometry while hidden so that revealing any ancestor uses this bake.
+fn line_hidden(scene: const SceneTree&, id: i64) -> bool / {} {
+    var current = id;
+    while current >= 0 {
+        let branch = scene.branches[current] by runtime_check();
+        if !branch.node.item.visible {
+            return true;
+        }
+        if is_layer(branch.node) {
+            break;
+        }
+        current = branch.parent;
+    }
+    return false;
+}
+
+fn flush_line_redraws(scene: excl SceneTree&, viewport: Viewport) -> bool / { TransformMath, ColorMath } {
+    if scene.line_sampler.filter != viewport.texture_filter {
+        sampler_redraw(scene, -1, true);
+        scene.line_sampler.filter = viewport.texture_filter;
+    }
+    if scene.line_sampler.repeat != viewport.texture_repeat {
+        sampler_redraw(scene, -1, false);
+        scene.line_sampler.repeat = viewport.texture_repeat;
+    }
+    var pending = false;
+    for i in 0..scene.lines.len {
+        let line = scene.lines[i];
+        if line.rebaked && (line.redraw || line_hidden(scene, line.node)) {
+            scene.lines[i].redraw = true;
+            pending = true;
+        }
+    }
+    return !pending || refresh_lines(excl scene, ResourceChange {});
+}

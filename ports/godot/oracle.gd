@@ -275,6 +275,25 @@ func edit(file: FileAccess, items: Array, viewport: SubViewport) -> Node:
         119: (node as Line2D).antialiased = a != 0
         120: (node as Line2D).gradient = null if a < 0 else items[a].gradient
         121: (node as Line2D).width_curve = null if a < 0 else items[a].width_curve
+        122: gradient_of(node).set_color(a, stop_color(b))
+        123: gradient_of(node).set_offset(a, b / 32.0)
+        124: gradient_of(node).add_point(a / 32.0, stop_color(b))
+        125: gradient_of(node).remove_point(a)
+        126: gradient_of(node).reverse()
+        127:
+            gradient_of(node).interpolation_mode = a
+            gradient_of(node).interpolation_color_space = b
+        128: (node as Line2D).width_curve.set_point_value(a, b / 32.0)
+        129: (node as Line2D).width_curve.set_point_offset(a, b / 32.0)
+        130: (node as Line2D).width_curve.add_point(Vector2(a, b) / 32.0)
+        131: (node as Line2D).width_curve.remove_point(a)
+        132: (node as Line2D).width_curve.set_point_left_tangent(a, b / 32.0)
+        133: (node as Line2D).width_curve.set_point_right_tangent(a, b / 32.0)
+        134: (node as Line2D).width_curve.set_point_left_mode(a, b)
+        135: (node as Line2D).width_curve.set_point_right_mode(a, b)
+        136: (node as Line2D).width_curve.bake_resolution = a
+        137: (node as Line2D).width_curve.clear_points()
+        138: (node as Line2D).width_curve.point_count = a
         _: quit(1)
     return node
 
@@ -391,6 +410,52 @@ func line_resource_node(items: Array, resource: Resource) -> int:
         if node and (node.gradient == resource or node.width_curve == resource):
             return i
     return -2
+
+func stop_color(word: int) -> Color:
+    return Color(word & 15, (word >> 4) & 15, (word >> 8) & 15, (word >> 12) & 15) * 0.125
+
+func gradient_of(node: Node) -> Gradient:
+    if node is Line2D:
+        return node.gradient
+    if node is Sprite2D or node is TextureRect or node is NinePatchRect or node is Polygon2D or node is PointLight2D:
+        var texture: Texture2D = node.texture
+        while texture is AtlasTexture or texture is CanvasTexture:
+            texture = texture.atlas if texture is AtlasTexture else texture.diffuse_texture
+        if texture is GradientTexture1D or texture is GradientTexture2D:
+            return texture.gradient
+    return null
+
+func trace_resources(out: FileAccess, items: Array):
+    var nodes := items.filter(func(n): return gradient_of(n) != null or (n is Line2D and n.width_curve != null))
+    out.store_32(nodes.size())
+    for node in nodes:
+        var g := gradient_of(node)
+        var c: Curve = node.width_curve if node is Line2D else null
+        out.store_32(items.find(node))
+        out.store_32(g.interpolation_mode + 1 if g else 0)
+        out.store_32(g.interpolation_color_space if g else 0)
+        out.store_32(g.get_point_count() if g else 0)
+        out.store_32(c.bake_resolution if c else 0)
+        out.store_32(c.point_count if c else 0)
+        if g:
+            for i in g.get_point_count():
+                out.store_float(g.get_offset(i))
+                for j in 4:
+                    out.store_float(g.get_color(i)[j])
+        if c:
+            for value in [c.min_value, c.max_value, c.min_domain, c.max_domain]:
+                out.store_float(value)
+            for i in c.point_count:
+                var point := c.get_point_position(i)
+                out.store_float(point.x)
+                out.store_float(point.y)
+                out.store_float(c.get_point_left_tangent(i))
+                out.store_float(c.get_point_right_tangent(i))
+                out.store_32(c.get_point_left_mode(i))
+                out.store_32(c.get_point_right_mode(i))
+            for x in [0.0, 0.125, 0.375, 0.75, 1.0]:
+                # Curve::_bake leaves both endpoints unwritten with no knots.
+                out.store_float(c.sample_baked(x) if c.point_count else c.sample(x))
 
 func trace_lines(out: FileAccess, items: Array):
     var lines := items.filter(func(n): return n is Line2D)
@@ -519,7 +584,7 @@ func run():
         viewport.snap_2d_transforms_to_pixel = (options & 1) != 0
         viewport.snap_2d_vertices_to_pixel = (options & 2) != 0
         viewport.gui_snap_controls_to_pixels = (options & 256) == 0
-        if options & 1024:
+        if options & (1024 | 16384):
             viewport.canvas_item_default_texture_filter = Viewport.DEFAULT_CANVAS_ITEM_TEXTURE_FILTER_LINEAR
             viewport.canvas_item_default_texture_repeat = Viewport.DEFAULT_CANVAS_ITEM_TEXTURE_REPEAT_DISABLED
         viewport.size = Vector2i(32, 32)
@@ -583,6 +648,8 @@ func run():
                 trace_polygons(cameras, items)
             if options & 8192:
                 trace_lines(cameras, items)
+            if options & 16384:
+                trace_resources(cameras, items)
             if item is AnimatedSprite2D:
                 trace(playback, item)
             for point in [Vector2.ZERO, Vector2.RIGHT, Vector2.DOWN, Vector2(5, -3)]:
@@ -607,7 +674,7 @@ func run():
                 p.set_process_internal(true)
         # Drop mutable resources before the next load, retaining normal
         # path-based sharing within the scene.
-        if options & 1024:
+        if options & (1024 | 16384):
             viewport.free()
         else:
             viewport.queue_free()
