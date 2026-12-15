@@ -111,7 +111,7 @@ Tested `resource_name` types include strings, StringName, numbers, booleans and 
 all five filters and transparency. RGBA8 uses default alpha edge repair.
 Gamma values other than 45455, escaped node names, scripts, other resources,
 binary formats, custom imports, general node lifecycle, mipmaps, text
-and 3D are unsupported.
+and 3D rendering are unsupported. See [Node3D transforms](godot_3d.md).
 
 The [fingerprinter](../../ports/godot/fingerprint.py) matches GPU names
 with Godot mobile and compares four world points (local for CanvasLayer)

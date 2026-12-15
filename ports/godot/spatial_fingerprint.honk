@@ -1,0 +1,242 @@
+// Headless Node3D state observations. Both implementations read the same
+// project paths and edits, addressed in initial depth-first tree order.
+import zlib from "../zlib";
+import .resource_loader;
+import .spatial_tree;
+import os;
+import binary;
+
+fn edit(scene: canvas::SceneTree&, ids: const i64[:], r: binary::Reader&) -> bool / { canvas::TransformMath } {
+    let op, valid = binary::read_u32le(r);
+    let target, have_id = binary::read_u32le(r);
+    let arg, have_arg = binary::read_u32le(r);
+    let x, have_x = binary::read_f32le(r);
+    let y, have_y = binary::read_f32le(r);
+    let z, have_z = binary::read_f32le(r);
+    let w, have_w = binary::read_f32le(r);
+    if !valid || !have_id || !have_arg || !have_x || !have_y || !have_z || !have_w || target >= ids.len {
+        return false;
+    }
+    let id = ids[target];
+    var n = spatial::node(scene, id);
+    let v: f32[3] = [x, y, z];
+    match op {
+        0 => {
+            n.local.origin = v;
+        },
+        1 => {
+            spatial::set_rotation(n, v);
+        },
+        2 => {
+            spatial::set_scale(n, v);
+        },
+        3 => {
+            if arg > 5 {
+                return false;
+            }
+            return spatial::change_rotation_order(scene, id, spatial::rotation_order(arg));
+        },
+        4 => {
+            spatial::rotate(n, v, w, arg != 0);
+        },
+        5 => {
+            spatial::translate(n, v);
+        },
+        6 => {
+            spatial::scale_object_local(n, v);
+        },
+        7 => {
+            if !spatial::set_quaternion(n, [x, y, z, w]) {
+                return false;
+            }
+        },
+        8 => {
+            spatial::orthonormalize(n);
+        },
+        9 => {
+            spatial::set_transform(n, spatial::Transform3D {});
+        },
+        10 => {
+            return spatial::set_global_position(scene, id, v);
+        },
+        11 => {
+            return spatial::set_global_rotation(scene, id, v);
+        },
+        12 => {
+            return spatial::global_rotate(scene, id, v, w);
+        },
+        13 => {
+            return spatial::global_translate(scene, id, v);
+        },
+        14 => {
+            return spatial::global_scale(scene, id, v);
+        },
+        15 => {
+            return spatial::look_at(scene, id, v, [0, 1, 0], arg != 0);
+        },
+        16 => {
+            return spatial::set_top_level(scene, id, arg != 0);
+        },
+        17 => {
+            return spatial::set_visible(scene, id, arg != 0);
+        },
+        18 => {
+            return spatial::set_disable_scale(scene, id, arg != 0);
+        },
+        19,
+        20 => {
+            return arg < ids.len && canvas::reparent(scene, id, ids[arg], op == 19);
+        },
+        21 => {
+            let parent = (scene.branches[id] by runtime_check()).parent;
+            return canvas::remove_child(scene, parent, id);
+        },
+        22 => {
+            return arg < ids.len && canvas::add_child(scene, ids[arg], id);
+        },
+        _ => {
+            return false;
+        },
+    }
+    spatial::apply_node(scene, id, n)
+}
+
+fn vector(out: append u8[>..]&, v: f32[3]) / {} {
+    for f in v {
+        binary::write_f32le(out, f);
+    }
+}
+fn matrix(out: append u8[>..]&, t: spatial::Transform3D) / {} {
+    vector(out, t.basis.x);
+    vector(out, t.basis.y);
+    vector(out, t.basis.z);
+    vector(out, t.origin);
+}
+fn bit(value: bool, flag: u32) -> u32 / {} {
+    if value {
+        flag
+    } else {
+        0u32
+    }
+}
+
+fn observe(scene: canvas::SceneTree&, ids: const i64[:], out: append u8[>..]&) -> bool / { canvas::TransformMath } {
+    for id in ids {
+        let parent = (scene.branches[id] by runtime_check()).parent;
+        var index: i32 = -1;
+        for other, i in ids {
+            if other == parent {
+                index = i as! i32;
+            }
+        }
+        let n = spatial::read_node(scene, id);
+        let attached = canvas::in_tree(scene, id);
+        let flags = bit(attached, 1) | bit(n.visible, 2) | bit(spatial::is_visible_in_tree(scene, id), 4)
+            | bit(n.top_level, 8) | bit(n.disable_scale, 16);
+        binary::write_i32le(out, index);
+        binary::write_u32le(out, flags);
+        binary::write_u32le(out, match n.order {
+            XYZ => 0u32,
+            XZY => 1u32,
+            YXZ => 2u32,
+            YZX => 3u32,
+            ZXY => 4u32,
+            ZYX => 5u32,
+        });
+        matrix(out, n.local);
+        vector(out, n.rotation);
+        vector(out, n.scale);
+        if attached {
+            let t = spatial::global_transform(scene, id);
+            matrix(out, t);
+            vector(out, spatial::euler(t.basis));
+            binary::write_f32le(out, spatial::determinant(t.basis));
+            let probes: f32[3][3] = [[0, 0, 0], [1, -2, 3], [-0.5, 0.125, 7.25]];
+            for p in probes {
+                vector(out, spatial::to_global(scene, id, p));
+                let local, ok = spatial::to_local(scene, id, p);
+                if !ok {
+                    return false;
+                }
+                vector(out, local);
+            }
+        }
+    }
+    return true;
+}
+
+fn replay(r: binary::Reader&, out: append u8[>..]&) -> bool / { tscn::Resources, tscn::ResourceNumbers, canvas::TransformMath, canvas::ColorMath } {
+    let size, have_size = binary::read_u32le(r);
+    let path, have_path = binary::read_bytes(r, size);
+    let count, have_count = binary::read_u32le(r);
+    if !have_size || !have_path || !have_count {
+        return false;
+    }
+    var packed = tscn::PackedScene {};
+    let result = tscn::load_scene(packed, path);
+    var scene = canvas::SceneTree {};
+    if result.error != tscn::Error.Ok || !tscn::instantiate(packed, scene) {
+        return false;
+    }
+    var ids: i64[>..] = [];
+    var id = 0;
+    while id >= 0 {
+        if !spatial::has_node(scene, id) {
+            return false;
+        }
+        ids.push(id);
+        id = canvas::next_in_subtree(scene, 0, id);
+    }
+    binary::write_u32le(out, ids.len as! u32);
+    for key in ids {
+        let name = canvas::node_name(scene, key);
+        binary::write_u32le(out, name.len as! u32);
+        out.append(name);
+    }
+    if !observe(scene, ids, out) {
+        return false;
+    }
+    for i in 0..count {
+        if !edit(scene, ids, r) || !observe(scene, ids, out) {
+            return false;
+        }
+    }
+    return true;
+}
+fn run(data: const u8[:]) -> i64 {
+    var r = binary::reader(data);
+    let count, ok = binary::read_u32le(r);
+    if !ok || count == 0 {
+        return 1;
+    }
+    var out: u8[>..] = [];
+    for i in 0..count {
+        let passed = with tscn::Project(".") {
+            replay(r, out)
+        };
+        if !passed {
+            print(f"spatial stream {i} failed at byte {r.pos}");
+            return 2;
+        }
+    }
+    if r.pos != data.len {
+        return 3;
+    }
+    match Fs::write_file("spatial.bin", out) {
+        Ok => 0,
+        Err => 4,
+    }
+}
+
+program main() -> i64 / { Os, Foreign } {
+    with canvas::HostTransforms {
+        with canvas::HostColors {
+            with tscn::HostResourceNumbers {
+                match Fs::read_file("edits.bin") {
+                    Ok file => run(file.value),
+                    Err => 1,
+                }
+            }
+        }
+    }
+}
