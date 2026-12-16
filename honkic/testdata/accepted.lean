@@ -342,6 +342,27 @@ def forwards (s : State) : Honk.M ((Honk.I 64) × Bool × State) := do
   let (r_15, r_16) ← both sum n
   return (r_15, r_16, s)
 
+def both_of (d : (Honk.I 64)) : Honk.M ((Honk.I 64) × (Honk.I 64)) := do
+  let t_2 ← Honk.I.div (Honk.I.lit 64 (1)) d
+  return (t_2, d)
+
+def place_first (xs : (Vector (Honk.I 64) 4)) (i : (Honk.I 64)) (d : (Honk.I 64)) : Honk.M (Vector (Honk.I 64) 4) := do
+  let mut xs := xs
+  let t_6 ← Honk.idxV xs i
+  let t_7 ← Honk.I.div (Honk.I.lit 64 (1)) d
+  let t_8 ← Honk.setV xs i t_7
+  xs := t_8
+  let t_9 ← Honk.idxV xs i
+  let t_10 ← Honk.idxV xs (Honk.I.lit 64 (0))
+  let (r_11, r_12) ← both_of d
+  let t_14 ← Honk.setV xs i r_11
+  xs := t_14
+  let t_16 ← Honk.setV xs (Honk.I.lit 64 (0)) r_12
+  xs := t_16
+  let t_18 ← Honk.setV xs i d
+  xs := t_18
+  return xs
+
 def unit_tail (c : Bool) (x : (Honk.I 64)) : Honk.M (Honk.I 64) := do
   let mut x := x
   let mut v_5 : Unit := default
