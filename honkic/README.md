@@ -41,9 +41,9 @@ not check the program: what `honkc` rejects may still get Lean.
 **What its Lean would get wrong.** A value in Lean is a copy, and a
 function returns what it changed of its parameters. So it refuses:
 
-* a reference or a slice anywhere but as a parameter: a variable, a result
-  or a field of one would be a copy, and a later change would not be seen
-  through it. A `const T[:]` result that is only read could be a copy; it is
+* a reference or a slice written anywhere but as a parameter: a variable,
+  a result or a field of one would be a copy, and a later change would not
+  be seen through it. A `const T[:]` result that is only read could be a copy; it is
   refused all the same;
 * a parameter `T[:]`, and an assignment through a slice, whose changes
   belong to the caller's array;
@@ -66,16 +66,40 @@ itself.
 evidence on a statement other than `assert`, invariants, and `tracked`. A
 theorem about the Lean would say nothing of them.
 
-**What it has no Lean for.** Floats, strings but in an assert's message,
-optional types, references with the append or excl right, arrays with a
-capacity, atomics, generics, capabilities and handlers, function values and
-trailing blocks, methods but `push`, `defer`, `guard`, `loop`,
-destructuring, `const for`, patterns other than a variant's name, `if` with
-a value in the middle of a block, recursion through a second function, and
-`extern`, `export` and `program`.
+**What it has no Lean for.** Floats, strings, optional types, references
+with the append or excl right, arrays with a capacity, atomics, generics,
+capabilities and handlers, function values and trailing blocks, methods but
+`push`, `defer`, `guard`, `loop`, destructuring, `const for`, patterns other
+than a variant's name, an `if` with a value that is a statement by itself,
+recursion through a second function, and `extern`, `export` and `program`.
 
 In Lean a loop of more than 2^40 turns, or a recursion deeper than
 `Honk.callDepth`, ends in `Abort.fuel`; in Honk it goes on.
+
+## Known wrong translations
+
+honkic accepts these programs and writes Lean that computes something else.
+Until each is fixed, no theorem about a function that does one holds of the
+Honk:
+
+* an assignment to `b[i]` whose value is an `if` or a `match` that changes
+  `i`: the Lean stores at the changed index, Honk at the one read first
+  (language §2.5);
+* an `if` or a `match` as an operand, beside a destination wider than its
+  type (`let y: i64 = (if c { a } else { b }) + 1` of two `u8`s): the Lean
+  computes at the destination's width, Honk at the operands' (§6.2);
+* `let b = a` or `var b = a` of an array that can grow, or a struct that
+  holds one: Honk binds `b` by reference (§3.8), the Lean copies it;
+* a slice passed beside a call that makes its array grow
+  (`f(a, grow(a))`): the Lean's slice has the array's later length, Honk's
+  the length when it was taken (§2.5);
+* a field's default that names a constant a field of the same struct also
+  names: the Lean reads the field (§3.2);
+* a constant whose name is like those honkic makes for a payload's fields
+  (`p_3_x`): the Lean may read the payload;
+* `a, b = f()` where a place has an index, or both may be one place: the
+  implementations of Honk differ in when they resolve and store them, and
+  the Lean follows one order of its own.
 
 The theorems over its output are in
 [verify/proved/](../verify/proved/README.md).
