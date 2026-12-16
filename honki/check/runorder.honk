@@ -71,3 +71,190 @@ fn runs_at_exit(g: Prog&, p: i64, q: i64) -> bool {
     let d = defer_in(g, p, -1);
     return d >= 0 && g.defr[d + 1] < q && g.defr[d + 2] > q;
 }
+
+// Where the code after shrink sh does not run on from it (§5.1: an
+// unconditional `return` or `break` exits the block first), into Prog.cuts as
+// pairs of offsets: from the end of the statement that leaves to that of what
+// it leaves, the function's being past every offset.
+fn cut_spans(g: Prog&, a: hast::Ast&, sh: Shrink, nlo: i64, nhi: i64) {
+    g.cuts_n = 0;
+    var at = a.nodes[sh.node].end;
+    while true {
+        let j = leaving(a, at, nlo, nhi);
+        if j < 0 {
+            return;
+        }
+        while g.cuts.len < g.cuts_n + 2 {
+            g.cuts.push(0);
+        }
+        g.cuts[g.cuts_n] = a.nodes[j].end;
+        match a.nodes[j].e {
+            Break _ => {
+                at = a.nodes[left_by(a, j, nlo, nhi)].end;
+            },
+            _ => {
+                at = 1 << 60;
+            }
+        }
+        g.cuts[g.cuts_n + 1] = at;
+        g.cuts_n += 2;
+    }
+}
+
+// Whether a use at source offset u is skipped as the block of shrink sh, the
+// one Prog.cuts is of, is left: not one in a statement deferred before, which
+// runs then.
+fn cut_off(g: Prog&, a: hast::Ast&, sh: Shrink, u: i64) -> bool {
+    var i = 0;
+    while i < g.cuts_n {
+        if u >= g.cuts[i] && u < g.cuts[i + 1] {
+            return !runs_at_exit(g, u, a.nodes[sh.node].end);
+        }
+        i += 2;
+    }
+    return false;
+}
+
+// Whether shrink sh, the one Prog.cuts is of, is followed by a next round of
+// its loop.
+fn goes_round(g: Prog&, sh: Shrink) -> bool {
+    if sh.from < 0 || sh.leaves {
+        return false;
+    }
+    var i = 0;
+    while i < g.cuts_n {
+        if g.cuts[i] <= sh.to && g.cuts[i + 1] >= sh.to {
+            return false;
+        }
+        i += 2;
+    }
+    return true;
+}
+
+// The `return` or `break` written in a block around source offset at, after
+// it or giving a value it is in, that is reached whenever that is: in the
+// innermost such block; or -1.
+fn leaving(a: hast::Ast&, at: i64, nlo: i64, nhi: i64) -> i64 {
+    var best = -1;
+    var size = 0;
+    for k in nlo..nhi {
+        let n = a.nodes[k];
+        if n.pos >= at || n.end < at {
+            continue;
+        }
+        match n.e {
+            Block b => {
+                for i in 0..b.stmts.n + 1 {
+                    let j = if i < b.stmts.n {
+                        hast::at(a, b.stmts, i)
+                    } else {
+                        b.tail
+                    };
+                    if j < 0 || a.nodes[j].end < at || !is_exit(a, j, nlo, nhi) {
+                        continue;
+                    }
+                    if (best < 0 || n.end - n.pos < size) && always_reached(a, at, j, nlo, nhi) {
+                        best = j;
+                        size = n.end - n.pos;
+                    }
+                    break;
+                }
+            },
+            _ => {}
+        }
+    }
+    return best;
+}
+
+fn is_exit(a: hast::Ast&, j: i64, nlo: i64, nhi: i64) -> bool {
+    match a.nodes[j].e {
+        Return _ => {
+            return true;
+        },
+        Break _ => {
+            return left_by(a, j, nlo, nhi) >= 0;
+        },
+        _ => {}
+    }
+    return false;
+}
+
+// Whether what runs from source offset at leaves only by exit j: no other
+// jump out of a loop or block around at, nor a `with` one unwinds to (§6.6).
+fn always_reached(a: hast::Ast&, at: i64, j: i64, nlo: i64, nhi: i64) -> bool {
+    for k in nlo..nhi {
+        let n = a.nodes[k];
+        match n.e {
+            With _ => {
+                if n.pos < at && n.end > at {
+                    return false;
+                }
+            },
+            Break _ => {
+                if k != j && n.pos >= at && n.pos < a.nodes[j].end {
+                    let t = left_by(a, k, nlo, nhi);
+                    if t < 0 || a.nodes[t].pos < at {
+                        return false;
+                    }
+                }
+            },
+            Continue => {
+                if n.pos >= at && n.pos < a.nodes[j].end {
+                    return false;
+                }
+            },
+            _ => {}
+        }
+    }
+    return true;
+}
+
+// The loop or `block` that `break` j leaves (§6.4), or -1.
+fn left_by(a: hast::Ast&, j: i64, nlo: i64, nhi: i64) -> i64 {
+    var best = -1;
+    let pos = a.nodes[j].pos;
+    for k in nlo..nhi {
+        let n = a.nodes[k];
+        if n.pos > pos || n.end <= pos || k == j || (best >= 0 && n.pos < a.nodes[best].pos) {
+            continue;
+        }
+        let leaves = match n.e {
+            Loop _ => {
+                true
+            },
+            While _ => {
+                true
+            },
+            For _ => {
+                true
+            },
+            ConstFor _ => {
+                true
+            },
+            Block b => {
+                b.keyword
+            },
+            _ => {
+                false
+            }
+        };
+        if leaves {
+            best = k;
+        }
+    }
+    return best;
+}
+
+// Whether one of the positions uses is reached from node k on: its block
+// is not left first (§5.1, §9.6).
+fn ahead(g: Prog&, a: hast::Ast&, sh: Shrink, k: i64, uses: i64[>..]&, nlo: i64, nhi: i64) -> bool {
+    var at = sh;
+    at.node = k;
+    cut_spans(g, a, at, nlo, nhi);
+    for u in uses {
+        if runs_after(g, u, a.nodes[k].pos) && !cut_off(g, a, at, u) {
+            return true;
+        }
+    }
+    return false;
+}
