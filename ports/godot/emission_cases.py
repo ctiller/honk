@@ -69,6 +69,7 @@ size = 2
     yield "grid", scene()
     for gain in GAINS:
         yield f"transfer-{gain}", scene(texture="transfer", op=1, color=white, energy=gain)
+        yield f"bilinear-{gain}", scene(texture="transfer", op=1, color=white, filt=1, energy=gain)
         if gain <= 4:
             yield f"filtered-{gain}", scene(texture="tones", op=1, color=white, filt=1, energy=gain)
     yield "disabled", scene(enabled=False, color=white)
@@ -145,6 +146,7 @@ def validate_emission(frames):
     if frame("filtered-1") != frames["albedo-linear-tones"]:
         raise AssertionError("filtered emission differs from albedo at unit energy")
     distinct(*(f"filtered-{gain}" for gain in GAINS if gain <= 4))
+    distinct(*(f"bilinear-{gain}" for gain in GAINS))
     for op in (0, 1):
         for image in ("grid", "tones"):
             distinct(*(f"{image}-{op}-{gain}" for gain in (0.25, 0.75, 1, 2)))
@@ -161,6 +163,9 @@ def validate_emission(frames):
     for gain in GAINS:
         # Nearest sampling maps each of the 256 codes to a 3 by 2 cell.
         data = frame(f"transfer-{gain}")
+        filtered = frame(f"bilinear-{gain}")
+        if filtered == data or filtered[0::4] != filtered[1::4] or filtered[0::4] != filtered[2::4]:
+            raise AssertionError(f"expected bilinear grayscale at gain {gain}")
         ramp = bytes(data[4 * (96 * y + 3 * x)] for y in range(16) for x in range(16))
         if ramp[0] or ramp != bytes(sorted(ramp)) or ramp == previous or any(a > b for a, b in zip(previous, ramp)):
             raise AssertionError(f"unexpected transfer curve at gain {gain}")
