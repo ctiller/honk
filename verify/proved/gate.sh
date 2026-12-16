@@ -9,7 +9,7 @@
 #   env: LEAN (default: lean on PATH, else ~/.elan/bin/lean)
 #        HONKC (default: build/honkc_cur, else build/honkc): builds honkic
 #        HONK (default: target/release/honk0): runs enc_dump.honk
-#        JOBS (default 4): mutations checked at once
+#        JOBS (default 1): mutations checked at once, up to 7.2 GB of memory each
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -82,7 +82,7 @@ build "$ROOT/honkic/main.honk" "$TMP/honkic" >&2
 # mutant <label> <file> <old> <new>: the tree with <old> replaced by <new> in <file> must fail prove,
 # at the proofs. Mutations are checked JOBS at once; each writes its verdict to $TMP/verdict.<n>, and
 # $TMP/ok.<n> where it is the right one.
-JOBS="${JOBS:-4}"
+JOBS="${JOBS:-1}"
 count=0
 one_mutant() {
   local n="$1" label="$2" file="$3" old="$4" new="$5" tree="$TMP/tree.$1" dir="$TMP/mutant.$1" honkic="$TMP/honkic"
