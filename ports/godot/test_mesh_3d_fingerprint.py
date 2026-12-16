@@ -46,6 +46,21 @@ class HighlightTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             compare(["detail-gloss"], ref, allowed, True)
 
+    def test_rear_highlight(self):
+        dark = bytes((0, 0, 0, 255)) * (SIZE // 4)
+        first = bytes((6, 6, 6, 255))
+        scene = ["diffuse-rear-ggx"]
+        self.assertEqual(compare(scene, dark, first + dark[4:], False)[-1], 1)
+        for iris in (False, True):
+            for label in ("rear-ggx", "rear-shared", "depth-rear-base-1"):
+                for pixel in (b"\xff" * 4, bytes((0, 0, 0, 254)), first * 2):
+                    with self.assertRaises(AssertionError):
+                        compare(["diffuse-" + label], dark, pixel + dark[len(pixel):], iris)
+        with self.assertRaises(AssertionError):
+            compare(scene, dark, first + dark[4:], True)
+        with self.assertRaises(AssertionError):
+            compare(["diffuse-depth-rear-base-1"], dark, first + dark[4:], False)
+
     def test_rim_steps(self):
         ref = bytes((0, 0, 0, 255)) * (SIZE // 4)
         step = bytes((6, 6, 6, 255))

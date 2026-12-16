@@ -132,10 +132,10 @@ py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-godot.exe --godot buil
 The [mesh comparison](../../ports/godot/mesh_3d_fingerprint.py) uses Godot
 4.7.2 mobile, `honkc --trust=unverified` and `spirv-val` on Windows x64.
 On Intel Iris Xe and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`,
-2,187 surface readbacks and 1,599 packed scene traces matched exactly.
+2,187 surface readbacks and 1,619 packed scene traces matched exactly.
 Traces include surface names and arrays, shared mesh IDs, active albedo RGB,
-culling and a fallback flag. Of 1,991 offscreen 48×32 RGBA8 frames,
-1,921 matched exactly on Iris Xe and 1,928 on GeForce.
+culling and a fallback flag. Of 2,011 offscreen 48×32 RGBA8 frames,
+1,939 matched exactly on Iris Xe and 1,948 on GeForce.
 See [material, normal and detail maps](godot_maps.md#comparison)
 and [rim and backlight results](godot_diffuse.md#comparison).
 The filtered midtone frame and all 174 [emission cases](../../ports/godot/emission_cases.py)

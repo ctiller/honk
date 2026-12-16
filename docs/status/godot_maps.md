@@ -46,6 +46,13 @@ before normalizing. When enabled with no texture or with `null`,
 the default red and green are 128/255, so large scales can still
 tilt the normal. Unshaded surfaces ignore the map.
 
+For a base normal map, the GeForce profile rounds the difference
+between mapped and geometric normals to binary16 before scaling it.
+Iris Xe retains the difference until after blending. This can change
+the sign of the light cosine at grazing angles. Detail alone has
+constant unit depth on both. See the
+[rear-light comparisons](godot_diffuse.md#rear-light-and-normal-depth).
+
 The vertex shader transforms the tangent, signed binormal and normal
 individually. A back face reverses the geometric normal and preserves
 the tangent and binormal. For the roughness limiter,
@@ -108,11 +115,11 @@ on GeForce in total. Alpha matched throughout. These measurements apply
 to the comparison scenes only.
 
 Of 106 [normal and roughness scenes](../../ports/godot/normal_cases.py),
-94 matched exactly on Iris Xe and 99 on GeForce, including both tangent signs on
+94 matched exactly on Iris Xe and 101 on GeForce, including both tangent signs on
 ordinary and compressed meshes, the default texture at scale 16 and
 the shifted normal and roughness pair. On Iris Xe 216 pixels differed
 by one code, 202 in grayscale and 14 in red on an emissive grid.
-On GeForce 29 pixels differed by one code and a single point-lit
+On GeForce 22 pixels differed by one code and a single point-lit
 pixel differed by two (40 versus 38). The comparison caps differences
 per scene and requires matching alpha and coverage. Interpolation,
 half-precision lighting and the roughness limiter can give larger

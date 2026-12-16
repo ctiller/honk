@@ -57,14 +57,14 @@ with the same texture in both roles.
 
 ## Comparison
 
-The [101 scenes](../../ports/godot/diffuse_cases.py) include the four
+The [101 rim and backlight cases](../../ports/godot/diffuse_cases.py) include the four
 diffuse modes, directional, omni and spot lights, negative lights,
 both material types, a sphere and a perspective view. The
 [mesh comparison](godot_mesh.md#comparison) matched 92 frames exactly
 on Iris Xe and 89 on GeForce. Both matched every backlight sampler
 case and all three dim omni cases. Alpha matched throughout.
 
-Iris Xe differed at 229 pixels and GeForce at 167. The comparison
+Iris Xe differed at 229 pixels and GeForce at 166. The comparison
 limits differing pixels per scene. It allows one RGB level per
 channel and counts larger steps separately. The largest step was
 between zero and six on an opaque pixel, the first nonzero mobile
@@ -72,3 +72,22 @@ conversion step. This occurred once on Iris Xe with a normal map
 and four times on GeForce on the sphere. Interpolation, the rim
 exponent and half-precision lighting can produce larger differences
 outside these scenes.
+
+### Rear light and normal depth
+
+Another 18 controls use a bright front or rear light without GGX.
+They compare base, detail and combined normal maps at unit depth
+and the neighboring binary16 values. Both GPUs matched every pixel.
+
+Two more scenes use a rear light at energy 0.25, a normal map and
+GGX at roughness 0.6. At (24,18) on the quad, the plain material
+gives black on GeForce and white on Iris Xe. Adding both effects
+gives RGB (191,203,185) on GeForce and white on Iris Xe. Honk and
+Godot agree at that pixel on each GPU.
+
+With both effects, seven pixels on GeForce and 22 on Iris Xe
+differed by one level per affected channel. Without them, two
+pixels on GeForce and 22 on Iris Xe differed, with a maximum
+grayscale step of six on GeForce and five on Iris Xe. The comparison
+checks each larger step separately. Alpha matched, as did the
+locations of all RGB channels at 255.

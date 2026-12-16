@@ -218,10 +218,10 @@ def validate_normals(frames):
 def compare_normal(label, ref, got, iris):
     # Limit both the number of differing pixels in each scene and
     # their magnitude. Only the emissive grid can differ in red alone.
-    limits = {"base-1": 2, "base-3": 2, "perspective": 22 if iris else 8,
+    limits = {"perspective": 22 if iris else 5,
               "gloss-1": 54 if iris else 4, "edge-1": 51 if iris else 8}
     if iris:
-        limits.update({"repeat-1": 12, "repeat-3": 12, "clamp-1": 20, "clamp-3": 20,
+        limits.update({"base-1": 2, "base-3": 2, "repeat-1": 12, "repeat-3": 12, "clamp-1": 20, "clamp-3": 20,
                        "edge-0": 6, "sphere": 1, "rough-glow": 14})
     else:
         limits["OmniLight3D"] = 4

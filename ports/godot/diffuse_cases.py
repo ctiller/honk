@@ -90,6 +90,15 @@ position = Vector3(0,0,3)
     yield "shared", scene(*both)
     yield "shared-color", scene(*both, 'albedo_texture = ExtResource("c")')
     yield "normal", scene(*both, normals)
+    # The half steps on either side of unit normal depth are asymmetric.
+    # Amplify the residual on tangential normals without using GGX.
+    layer = 'detail_enabled = true\ndetail_normal = ExtResource("n")'
+    for side, angle in (("front", 0), ("rear", 180)):
+        for tag, fields in (("base", [normals]), ("detail", [layer]), ("both", [normals, layer])):
+            for depth in (0.99951171875, 1, 1.0009765625):
+                yield f"depth-{side}-{tag}-{depth}", scene(*fields, f"normal_scale = {depth}", angle=angle, energy=512)
+    yield "rear-ggx", scene(normals, "roughness = 0.6", spec=0)
+    yield "rear-shared", scene(*both, normals, "roughness = 0.6", spec=0)
     yield "normal-gloss", scene(rim, normals, "roughness = 0.875")
     yield "packed", scene(*both, orm, packed=True)
     yield "detail", scene(*both, orm, normals, glow, 'detail_enabled = true\ndetail_albedo = ExtResource("grid")',
@@ -155,6 +164,14 @@ def validate_diffuse(frames):
     distinct("dark", "back", "back-gray", "back-color", "back-add", "back-map-0")
     distinct("shared", "shared-color", "glow", "packed", "detail", "spec", "more", "less", "red")
     distinct("normal-side", "side", "normal-gloss", "rim-low")
+    depths = (0.99951171875, 1, 1.0009765625)
+    for side in ("front", "rear"):
+        same(*(f"depth-{side}-detail-{d}" for d in depths))
+        for d in depths:
+            same(f"depth-{side}-base-{d}", f"depth-{side}-both-{d}")
+    distinct("depth-front-base-0.99951171875", "depth-front-base-1", "dark")
+    distinct("depth-rear-base-1.0009765625", "depth-rear-base-1", "rear-ggx")
+    distinct("rear-shared", "rear-ggx", "normal")
     for kind in ("omni-dim", "SpotLight3D"):
         distinct("dark", "unlit", *(f"{kind}-{key}" for key in ("rim", "back", "both")))
     if frame("dark") != bytes((0, 0, 0, 255)) * 1536 or frame("unlit") != b"\xff" * 6144:
@@ -189,15 +206,20 @@ def compare_diffuse(label, ref, got, iris):
                   "spec": 86, "sphere": 36, "perspective": 24, "rim-low": 5, "back-spec": 7}
         steps = {"sphere": {(166, 168): 3, (221, 223): 3}, "perspective": {(25, 28): 48},
                  "rim-low": {(0, 6): 3}}
+        limits.update({"rear-ggx": 22, "rear-shared": 22})
+        steps["rear-ggx"] = {(13, 18): 12, (18, 22): 9, (22, 25): 12, (25, 28): 6,
+                             (34, 36): 3, (36, 38): 3, (38, 40): 3, (42, 44): 3}
     else:
         limits = {"rough-0.875": 8, "rough-0.9375": 4, "rough-0.98": 64,
                   "rim-map-1": 4, "rim-map-3": 4, "normal-gloss": 22, "packed": 4,
-                  "spec": 15, "sphere": 29, "perspective": 8, "rim-low": 4, "back-spec": 1}
+                  "spec": 15, "sphere": 29, "perspective": 8, "rim-low": 3, "back-spec": 1}
         steps = {"rough-0.875": {(22, 25): 24}, "normal-gloss": {(22, 25): 3},
                  "packed": {(62, 64): 1}, "sphere": {(0, 6): 12}}
+        limits.update({"rear-ggx": 2, "rear-shared": 7})
+        steps["rear-ggx"] = {(0, 6): 3}
     budget = steps.get(label, {})
     limit = limits.get(label, 0)
-    gray = label not in {"packed", "spec", "rim-map-1", "rim-map-3"}
+    gray = label not in {"packed", "spec", "rim-map-1", "rim-map-3", "rear-shared"}
     count = 0
     for offset in range(0, len(ref), 4):
         a, b = ref[offset:offset + 4], got[offset:offset + 4]
