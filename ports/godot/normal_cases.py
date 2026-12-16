@@ -111,6 +111,16 @@ light_energy = 0.5
     yield "rough-map", scene(mapped, rough, offset, spec=0)
     yield "rough-glow", scene(mapped, rough, offset, glow, spec=0)
     yield "rough-sphere", scene('roughness_texture = ExtResource("grid")', shape="SphereMesh", lens="fov = 55", spec=0)
+    # Hold the tangent-space normal almost perpendicular to the light.
+    # The view cosine crosses zero halfway down the quad.
+    fixed = "uv1_scale = Vector3(0,0,1)\nuv1_offset = Vector3(0.625,0.25,0)"
+    red = "emission_enabled = true\nemission = Color(1,0,0,1)"
+    for tag, source in (("grid", glow), ("red", red)):
+        yield f"grazing-{tag}-disabled", scene(mapped, source, fixed, "roughness = 0.01")
+        for value in (0.0001, 0.0002, 0.001, 0.01, 0.0715, 0.0716, 0.1):
+            yield f"grazing-{tag}-{value}", scene(mapped, source, fixed, f"roughness = {value}", spec=0)
+    for value in (0.001, 0.01):
+        yield f"grazing-shift-{value}", scene(mapped, red, offset, f"roughness = {value}", spec=0)
 
 
 def add_normals(work, corpus):
@@ -148,6 +158,18 @@ def validate_normals(frames):
     distinct("gloss-0", "gloss-1", "edge-0", "edge-1", "perspective")
     distinct("rough-map", "rough-glow", "edge-0")
     distinct("rough-sphere", "sphere", "dark")
+    distinct("grazing-red-disabled", "grazing-grid-disabled", "grazing-shift-0.001", "dark")
+    same("grazing-shift-0.001", "grazing-shift-0.01")
+    for tag in ("grid", "red"):
+        prefix = f"grazing-{tag}-"
+        same(*(prefix + tail for tail in ("disabled", "0.0001", "0.0716", "0.1")))
+        same(*(prefix + tail for tail in ("0.0002", "0.001", "0.01", "0.0715")))
+        control = frame(prefix + "disabled")
+        smooth = frame(prefix + "0.01")
+        middle = len(control) // 2
+        if (control != control[:4] * (48 * 32) or smooth[middle:] != control[middle:]
+                or smooth[:middle] not in (control[:middle], frame("dark")[:middle])):
+            raise AssertionError(f"unexpected grazing response on {tag}")
     # Shifting the texture three pixels puts a map discontinuity inside
     # a derivative quad. Check the broadened highlight, beyond a UV shift.
     if max(frame("edge-0")[::4]) <= max(frame("gloss-0")[::4]):

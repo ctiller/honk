@@ -82,8 +82,8 @@ differed by one grayscale code at 64 pixels on Iris Xe and 92 pixels
 on GeForce in total. Alpha matched throughout. These measurements apply
 to the comparison scenes only.
 
-Of 60 [normal and roughness scenes](../../ports/godot/normal_cases.py),
-48 matched exactly on Iris Xe and 53 on GeForce, including both tangent signs on
+Of 78 [normal and roughness scenes](../../ports/godot/normal_cases.py),
+66 matched exactly on Iris Xe and 71 on GeForce, including both tangent signs on
 ordinary and compressed meshes, the default texture at scale 16 and
 the shifted normal and roughness pair. On Iris Xe 216 pixels differed
 by one code, 202 in grayscale and 14 in red on an emissive grid.
@@ -93,9 +93,15 @@ per scene and requires matching alpha and coverage. Interpolation,
 half-precision lighting and the roughness limiter can give larger
 differences on other inputs.
 
-When the light and view both graze a surface, the half-precision
-GGX visibility reciprocal can overflow. With the light cosine clamped
-to zero, Iris Xe can resolve the pixel to black even with emission.
-The emissive grid checks this behavior. The roughness pair and a
-sphere without a normal map exercise the limiter with the scalar
-roughness left at one.
+When the light and view graze a surface, the half-precision GGX
+visibility reciprocal can overflow on Iris Xe. Even a positive light
+cosine can yield black despite emission if the numerator rounds to
+zero. All 18 grazing comparisons matched exactly on both GPUs.
+For the fixed normal at roughness 0.0715 the upper half of the quad
+goes black on Iris Xe. At 0.0716 it stays lit. GeForce keeps both lit.
+For nearly opposite view and light directions, small changes to the
+half vector can still switch a highlight between black and white
+outside these cases.
+
+The roughness pair and a sphere without a normal map exercise the
+limiter with scalar roughness left at one.
