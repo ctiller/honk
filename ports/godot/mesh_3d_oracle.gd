@@ -93,7 +93,7 @@ func trace_primitives(node: Node, ids: Array[Mesh], trace: FileAccess):
             trace.store_32(ids.size() if index < 0 else index)
             trace.store_32(mesh.get_surface_count())
             for i in mesh.get_surface_count():
-                var active: StandardMaterial3D = node.get_active_material(i)
+                var active: BaseMaterial3D = node.get_active_material(i)
                 if active == null:
                     # Mobile fallback shader, marked separately from resource colors.
                     for channel in 3:

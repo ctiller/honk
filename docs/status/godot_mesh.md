@@ -90,7 +90,7 @@ UV scales. Rotations near quantization boundaries may round differently.
 
 ## Materials
 
-Active StandardMaterial3D resources can use unshaded (`shading_mode = 0`)
+StandardMaterial3D and ORMMaterial3D support unshaded (`shading_mode = 0`)
 or per-pixel lighting (`shading_mode = 1`). Use normalized albedo and
 disabled transparency. Lit surfaces need normals. A missing material
 selects [mobile's gray fallback](godot_lighting.md#shading).
@@ -108,7 +108,7 @@ Set `albedo_texture` to a single-level RGBA8 PNG or `null`.
 The defaults are 3 and `texture_repeat = true`. Disabling repeat clamps
 to edges. The x and y components of `uv1_scale` and `uv1_offset` apply
 to primary UVs before perspective interpolation. Position-only meshes
-start at UV (0, 0). Opaque materials ignore texture and tint alpha.
+start at UV (0, 0). Opaque surfaces ignore albedo and tint alpha.
 
 `vertex_color_use_as_albedo` multiplies texture and tint by interpolated
 vertex RGB. Missing colors default to white. `vertex_color_is_srgb`
@@ -120,7 +120,7 @@ sRGB texels. Shared textures, transforms, materials, normal gradients and the co
 must fit together in 128 MiB. Atlas views, HDR, mipmap generation,
 anisotropy and live material edits are unsupported.
 
-See [3D lighting](godot_lighting.md) and
+See [linear channel maps](godot_maps.md), [3D lighting](godot_lighting.md) and
 [vertex transforms](godot_lighting.md#vertex-transforms).
 
 ## Comparison
@@ -132,10 +132,11 @@ py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-godot.exe --godot buil
 The [mesh comparison](../../ports/godot/mesh_3d_fingerprint.py) uses Godot
 4.7.2 mobile, `honkc --trust=unverified` and `spirv-val` on Windows x64.
 On Intel Iris Xe and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`,
-2,187 surface readbacks and 1,166 packed scene traces matched exactly.
+2,187 surface readbacks and 1,287 packed scene traces matched exactly.
 Traces include surface names and arrays, shared mesh IDs, active albedo RGB,
-culling and a fallback flag. Of 1,558 offscreen 48×32 RGBA8 frames,
-1,518 matched exactly on Iris Xe and 1,520 on GeForce.
+culling and a fallback flag. Of 1,679 offscreen 48×32 RGBA8 frames,
+1,635 matched exactly on Iris Xe and 1,637 on GeForce.
+Of 121 [map cases](godot_maps.md#comparison), 117 matched exactly on each GPU.
 The filtered midtone frame and all 174 [emission cases](../../ports/godot/emission_cases.py)
 matched exactly, including both UV sets and a 256-code grayscale ramp
 with nearest and bilinear filtering at 27 energy levels.
@@ -145,12 +146,10 @@ All 161 [visibility parent frames](../../ports/godot/visibility_cases.py)
 matched exactly, including three-level chains and live link edits.
 All 70 [render layer scenes](../../ports/godot/layer_cases.py) matched
 exactly, including cameras and lights using the high mask bits.
-All 99 [light selection cases](../../ports/godot/budget_cases.py)
-matched exactly, including two instances of a shared mesh lit by
-different lights and scenes with 257 local lights of one type.
-All 126 [distance cases](../../ports/godot/distance_cases.py) matched
-exactly, including off-axis lights, zero-length fades, layer edits and camera walks
-that revisit the same visibility margin from both directions.
+All 99 [light selection cases](../../ports/godot/budget_cases.py) matched
+exactly, including shared meshes under different lights and 257 local lights.
+All 126 [distance cases](../../ports/godot/distance_cases.py) matched exactly,
+including off-axis lights, zero-length fades, layer edits and camera reversals.
 32 scenes use [Godot-saved meshes](../../ports/godot/save_mesh_cases.gd),
 including [mixed compression, repeated dictionary keys and indices 65,535
 and 65,536](../../ports/godot/saved_cases.py).

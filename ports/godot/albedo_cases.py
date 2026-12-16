@@ -22,6 +22,7 @@ def write_images(work):
     image("tones", 4, 2, lambda x, y: (64 * x, 64 + 64 * y, 255 - 32 * (x + y), 255))
     image("knee", 1, 1, lambda x, y: (9, 10, 11, 255))
     image("transfer", 16, 16, lambda x, y: (x + 16 * y,) * 3 + (255,))
+    image("channels", 4, 2, lambda x, y: (64 * x, 32 + 128 * y + 24 * x, 255 - 32 * (x + 3 * y), 255 - 64 * x))
 
 
 def add_albedo(work, corpus):

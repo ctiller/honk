@@ -24,6 +24,9 @@ list supported features, comparison results and limits.
   [host shader checks](billboard_test.honk) and [render comparisons](billboard_cases.py)
 * [Emission maps](../../docs/status/godot_lighting.md#shading),
   [host sampling checks](emission_test.honk) and [emission comparisons](emission_cases.py)
+* [Roughness, metallic and occlusion maps](../../docs/status/godot_maps.md),
+  [texture storage](mesh_textures.honk), [mesh sampling](mesh_sampling.honk),
+  [host map checks](map_test.honk) and [map comparisons](map_cases.py)
 * [Primitive geometry](primitive_mesh.honk), [mesh and material loading](mesh_text.honk)
   and [resource tests](primitive_test.honk)
 * [Surface arrays and direction packing](mesh_attributes.honk), [mesh compression](mesh_compression.honk)
@@ -73,7 +76,7 @@ layers and `spirv-val` on PATH.
 
 ```powershell
 build/windows-bootstrap/release/honk0.exe build honkc/main.honk -o build/honkc-godot.exe
-foreach ($test in 'tree','scene','png','loader','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission') {
+foreach ($test in 'tree','scene','png','loader','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map') {
     build/honkc-godot.exe run "ports/godot/${test}_test.honk"
 }
 py ports/godot/fingerprint.py --honkc build/honkc-godot.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe

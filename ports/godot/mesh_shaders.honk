@@ -286,13 +286,20 @@ verified(abortfree) fn toon_step(low: f32, high: f32, x: f32) -> f32 / {} {
     mobile_half(mobile_half(t * t) * (3.0f32 - 2.0f32 * t))
 }
 
-verified(abortfree) fn diffuse_term(mode: u32, rough: f32, nl: f32, nv: f32, lh: f32) -> f32 / {} {
+verified(abortfree) fn diffuse_term(mode: u32, rough: f32, nl: f32, nv: f32, lh: f32, coarse: bool) -> f32 / {} {
     // Mobile's half(1 / pi) constant truncates to binary16.
     let inv_pi = 0.318115234375f32;
     let cosine = saturate_channel(nl);
     if mode == 2u32 {
         let width = mobile_half(1.0f32 + rough);
-        let wrapped = signed_half(signed_half(nl + rough) / mobile_half(width * width));
+        // The mobile profiles multiply by a half reciprocal. Fraction4
+        // truncates the reciprocal, as for the roughness square root.
+        let divisor = mobile_half(width * width);
+        var reciprocal: f32 = mobile_half(1.0f32 / divisor);
+        if coarse && reciprocal * divisor > 1.0f32 {
+            reciprocal = mobile_half(reciprocal * 0.9995f32);
+        }
+        let wrapped = signed_half(signed_half(nl + rough) * reciprocal);
         return mobile_half(saturate_channel(wrapped) * inv_pi);
     }
     if mode == 3u32 {
@@ -377,8 +384,9 @@ verified(abortfree) fn toon_highlight(n: f32[3], ray: f32[3], eye: f32[3], rough
     mobile_half(toon_step(signed_half(mid - width), mobile_half(mid + width), mobile_dot(reflected, eye)) * mid)
 }
 
-verified(abortfree) fn combine_light(light: f32, specular: f32, albedo: f32, metal: f32, emission: f32, coarse: bool) -> f32 / {} {
-    if metal == 0.0f32 && specular == 0.0f32 {
+verified(abortfree) fn combine_light(light: f32, specular: f32, albedo: f32, metal: f32, emission: f32, flags: u32, ao: f32) -> f32 / {} {
+    let coarse = (flags & 16u32) != 0u32;
+    if metal == 0.0f32 && specular == 0.0f32 && ao == 1.0f32 {
         return resolve_light(light, albedo, emission, coarse);
     }
     let tint = mobile_half(albedo);
@@ -386,14 +394,27 @@ verified(abortfree) fn combine_light(light: f32, specular: f32, albedo: f32, met
         return 0.0f32;
     }
     if light >= 65536.0f32 || specular >= 65536.0f32 {
+        if ao == 0.0f32 {
+            return 0.0f32;
+        }
         return if coarse {
             0.0f32
         } else {
             1.0f32
         };
     }
-    let diffuse = signed_half(light * tint);
-    let value = signed_half(mobile_half(emission) + diffuse * (1.0f32 - metal)) + specular;
+    // Keep the scalar path's precision for the built-in fallback.
+    // With channel maps mobile rounds the combined diffuse factor.
+    var diffuse: f32 = signed_half(light * tint);
+    if (flags & 8192u32) != 0u32 {
+        diffuse = diffuse * mobile_half(ao * mobile_half(1.0f32 - metal));
+        if coarse {
+            diffuse = signed_half(diffuse);
+        }
+    } else {
+        diffuse = diffuse * (1.0f32 - metal);
+    }
+    let value = signed_half(mobile_half(emission) + diffuse) + specular * ao;
     if value >= 65520.0f32 && coarse {
         return 0.0f32;
     }
@@ -409,7 +430,7 @@ verified(abortfree) fn emission_channel(color: f32, sample: f32, energy: f32, mu
 }
 
 verified(abortfree) fn shade_surface(data: const f32[4][:], slot: u32, material: f32[4], normal: f32[3],
-    albedo: f32[3], point: f32[3], flags: u32, emission_uv: f32[2]) -> f32[3] / {} {
+    albedo: f32[3], point: f32[3], flags: u32, emission_uv: f32[2], ao: f32) -> f32[3] / {} {
     let coarse = (flags & 16u32) != 0u32;
     let v = half_normal(normal);
     let n = half_normal(unit_vector(v[0], v[1], v[2], false));
@@ -440,6 +461,10 @@ verified(abortfree) fn shade_surface(data: const f32[4][:], slot: u32, material:
         emission[0] = emission_channel(emission[0], light_map[0], image[3], multiply);
         emission[1] = emission_channel(emission[1], light_map[1], image[3], multiply);
         emission[2] = emission_channel(emission[2], light_map[2], image[3], multiply);
+    }
+    if (flags & 8192u32) != 0u32 {
+        cursor = cursor + 6u32;
+    } else if (flags & 512u32) != 0u32 {
         cursor = cursor + 2u32;
     }
     var rows: f32[4] = [0; 4];
@@ -511,7 +536,7 @@ verified(abortfree) fn shade_surface(data: const f32[4][:], slot: u32, material:
         let lh = saturate_channel(mobile_dot(ray, h));
         let amount = mobile_half(rgb[3]);
         if metal < 1.0f32 {
-            let diffuse = diffuse_term(mode & 3u32, rough, nl, nv, lh);
+            let diffuse = diffuse_term(mode & 3u32, rough, nl, nv, lh, coarse);
             var weight = mobile_half(diffuse * attenuation);
             if attenuation >= 65536.0f32 {
                 if diffuse == 0.0f32 {
@@ -539,9 +564,9 @@ verified(abortfree) fn shade_surface(data: const f32[4][:], slot: u32, material:
         }
         i = i + 1u32;
     }
-    [combine_light(light[0], specular[0], albedo[0], metal, emission[0], coarse),
-        combine_light(light[1], specular[1], albedo[1], metal, emission[1], coarse),
-        combine_light(light[2], specular[2], albedo[2], metal, emission[2], coarse)]
+    [combine_light(light[0], specular[0], albedo[0], metal, emission[0], flags, ao),
+        combine_light(light[1], specular[1], albedo[1], metal, emission[1], flags, ao),
+        combine_light(light[2], specular[2], albedo[2], metal, emission[2], flags, ao)]
 }
 
 // Gradient slots carry the viewport and slopes of N/w and 1/w.
@@ -634,6 +659,19 @@ verified(abortfree) program mesh_fragment<S: gpu::ReadStorage<f32[4]>>(key: u32,
     var rgb: f32[3] = [sample[0] * color[0] * tint[0], sample[1] * color[1] * tint[1], sample[2] * color[2] * tint[2]];
     if (mode & 128u32) != 0u32 {
         var material = texel(data, slot + 10u32);
+        var ao: f32 = 1;
+        if (mode & 8192u32) != 0u32 {
+            let maps = sample_material(data, slot, mode, uv, uv2);
+            material[0] = material[0] * maps[0];
+            material[1] = material[1] * maps[1];
+            let amount = mobile_half(texel(data, slot + 16u32)[0]);
+            let occlusion = mobile_half(maps[2]);
+            if (mode & 16u32) != 0u32 {
+                ao = mobile_half(1.0f32 + signed_half(occlusion - 1.0f32) * amount);
+            } else {
+                ao = mobile_half(1.0f32 + (occlusion - 1.0f32) * amount);
+            }
+        }
         let coarse = (mode & 16u32) != 0u32;
         let variance = if indirect {
             normal_variance(data, index, normal, clip)
@@ -646,7 +684,7 @@ verified(abortfree) program mesh_fragment<S: gpu::ReadStorage<f32[4]>>(key: u32,
         } else {
             uv
         };
-        rgb = shade_surface(data, slot, material, normal, rgb, view_point, mode, emission_uv);
+        rgb = shade_surface(data, slot, material, normal, rgb, view_point, mode, emission_uv, ao);
     }
     [mobile_sample(data, table, rgb[0], mode), mobile_sample(data, table, rgb[1], mode),
         mobile_sample(data, table, rgb[2], mode), 1.0f32]

@@ -114,6 +114,8 @@ Set `roughness`, `metallic` and `metallic_specular` in [0, 1].
 Defaults are 1, 0 and 0.5. The mobile fallback for an unassigned material
 uses linear gray 0.6, roughness 0.8, metallic 0.2, Lambert and Schlick-GGX.
 Honk marks its tint with `albedo_is_linear`. Ordinary material colors are sRGB.
+See [linear maps](godot_maps.md) for roughness, metallic and direct light
+occlusion, including packed ORMMaterial3D textures.
 
 In text resources, enable `emission_enabled` to add normalized
 sRGB `emission` with `emission_energy_multiplier` in [0, 65504].

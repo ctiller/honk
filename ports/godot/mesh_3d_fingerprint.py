@@ -18,6 +18,7 @@ if __package__:
     from .directional_cases import add_directional, validate_directional
     from .layer_cases import add_layers, validate_layers
     from .local_light_cases import add_local_lights, validate_local_lights
+    from .map_cases import add_maps, validate_maps
     from .material_cases import add_materials, material_limits, validate_materials
     from .fingerprint import HERE, ROOT, VERSION, run
     from .primitive_cases import add_primitives, compare_geometry
@@ -33,6 +34,7 @@ else:
     from directional_cases import add_directional, validate_directional
     from layer_cases import add_layers, validate_layers
     from local_light_cases import add_local_lights, validate_local_lights
+    from map_cases import add_maps, validate_maps
     from material_cases import add_materials, material_limits, validate_materials
     from fingerprint import HERE, ROOT, VERSION, run
     from primitive_cases import add_primitives, compare_geometry
@@ -131,6 +133,7 @@ def validate(corpus, data):
     validate_directional(frames)
     validate_layers(frames)
     validate_local_lights(frames)
+    validate_maps(frames)
     validate_materials(frames)
     validate_saved(frames)
     blank = {"empty", "back", "mirror back", "front culled", "outside", "invisible",
@@ -185,10 +188,22 @@ def compare(corpus, ref, got, iris):
     positional = 0
     limits = material_limits(iris)
     materials = 0
+    # Only four achromatic map highlights have a one-code allowance.
+    # Bound each separately, in pixels, and keep their RGB channels equal.
+    map_limits = {"maps-rough-spec-0": 2 if iris else 4, "maps-rough-spec-1": 30 if iris else 18,
+                  "maps-packed-spec-0": 16 if iris else 35, "maps-standard-spec-0": 16 if iris else 35}
+    map_counts = dict.fromkeys(map_limits, 0)
     for offset, (a, b) in enumerate(zip(ref, got)):
         if a != b:
             index, byte = divmod(offset, SIZE)
             pixel, channel = divmod(byte, 4)
+            if names[index] in map_limits and channel < 3 and abs(a - b) == 1 and 70 < min(a, b) and max(a, b) < 255:
+                start = offset - channel
+                if (ref[start:start + 4] == bytes((a, a, a, 255)) and got[start:start + 4] == bytes((b, b, b, 255))):
+                    if channel == 0:
+                        map_counts[names[index]] += 1
+                    if map_counts[names[index]] <= map_limits[names[index]]:
+                        continue
             if names[index] in curved and channel < 3 and abs(a - b) == 1:
                 lighting += 1
                 continue
@@ -210,7 +225,7 @@ def compare(corpus, ref, got, iris):
                                  f"{'RGBA'[channel]} Godot={a} Honk={b}")
     if materials > (2889 if iris else 3191):
         raise AssertionError(f"too many material differences: {materials}")
-    return lighting, positional, materials
+    return lighting, positional, materials, sum(map_counts.values())
 
 
 def main():
@@ -237,6 +252,7 @@ def main():
         add_materials(work, corpus)
         add_saved(godot, work, corpus)
         add_emission(work, corpus)
+        add_maps(work, corpus)
         add_layers(work, corpus)
         add_budgets(work, corpus)
         add_billboards(work, corpus)
@@ -273,11 +289,12 @@ def main():
                 records = compare_arrays(corpus, arrays, (work / "honk-arrays.bin").read_bytes())
                 scenes = compare_geometry(corpus, trace, (work / "honk-geometry.bin").read_bytes())
                 iris = "Iris(R) Xe" in name
-                lighting, positional, materials = compare(corpus, expected, got, iris)
+                lighting, positional, materials, highlights = compare(corpus, expected, got, iris)
+                validate_maps({key: got[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus) if key.startswith("maps-")})
                 exact = sum(expected[i:i + SIZE] == got[i:i + SIZE] for i in range(0, len(expected), SIZE))
                 print(f"PASS -O{opt} {name} {exact} exact frames, "
                       f"RGB deltas of one on curved surfaces {lighting}, local lights {positional}, "
-                      f"bounded material differences {materials}, "
+                      f"bounded material differences {materials}, map highlight pixels {highlights}, "
                       f"Godot {hashlib.sha256(expected).hexdigest()} Honk {hashlib.sha256(got).hexdigest()} "
                       f"{scenes} geometry traces {hashlib.sha256(trace).hexdigest()} "
                       f"{records} surfaces {hashlib.sha256(arrays).hexdigest()}", flush=True)
