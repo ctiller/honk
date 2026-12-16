@@ -71,9 +71,9 @@ def negated (x : (Honk.I 64)) : Honk.M (Honk.I 64) := do
 def compared (x : (Honk.U 8)) (y : (Honk.I 64)) : Honk.M Bool := do
   return ((((Honk.I.lt (Honk.U.widenI 64 x) y) && (Honk.U.le x (Honk.U.lit 8 3))) || ((Honk.I.lt (Honk.I.lit 64 (4)) y) && (Honk.I.le y (Honk.I.lit 64 (5))))) || ((((Honk.U.widenI 64 x) == y) && (x != (Honk.U.lit 8 2))) && (!(Honk.I.lt y (Honk.I.lit 64 (0))))))
 
-def converted (x : (Honk.I 64)) (y : (Honk.U 8)) (b : Bool) : Honk.M ((Honk.I 32) × (Honk.U 64) × (Honk.I 64) × (Honk.U 8) × (Honk.U 16)) := do
-  let t_4 ← Honk.I.toI 32 x
-  return (t_4, (Honk.I.wrapU 64 x), (Honk.U.widenI 64 y), (if b then (Honk.U.lit 8 1) else (Honk.U.lit 8 0)), (Honk.U.lit 16 3))
+def converted (x : (Honk.I 64)) (y : (Honk.U 8)) : Honk.M ((Honk.I 32) × (Honk.U 64) × (Honk.I 64) × (Honk.U 16)) := do
+  let t_3 ← Honk.I.toI 32 x
+  return (t_3, (Honk.I.wrapU 64 x), (Honk.U.widenI 64 y), (Honk.U.lit 16 3))
 
 def widened (y : (Honk.U 8)) : Honk.M (Honk.I 64) := do
   let mut z : (Honk.U 32) := (Honk.U.widen 32 y)
@@ -87,21 +87,28 @@ def constants  : Honk.M (Honk.U 64) := do
   let mut large : (Honk.U 64) := (Honk.U.lit 64 9223372036854775808)
   return (Honk.U.add (Honk.U.add large (Honk.U.lit 64 1)) (Honk.U.mul (Honk.U.lit 64 2) (Honk.U.lit 64 3)))
 
-def arrays (xs : (Array (Honk.U 8))) (ys : (Vector (Honk.I 64) 4)) : Honk.M ((Honk.I 64) × (Array (Honk.U 8))) := do
+def arrays (xs : (Array (Honk.U 8))) (ys : (Vector (Honk.I 64) 4)) : Honk.M (Honk.I 64) := do
   let mut n : (Array (Honk.U 8)) := (#[] : (Array (Honk.U 8)))
-  let mut z : (Array (Honk.U 8)) := (Array.replicate (Honk.lenA xs).bv.toNat (Honk.U.lit 8 0))
+  let mut z : (Array (Honk.U 8)) := (Array.replicate (Honk.I.lit 64 (3)).bv.toNat (Honk.U.lit 8 0))
   let t_5 ← Honk.idxV ys (Honk.I.lit 64 (0))
   let mut one : (Vector (Honk.I 64) 1) := (#v[t_5] : (Vector (Honk.I 64) 1))
   let t_7 ← Honk.I.sub (Honk.I.lit 64 (4)) (Honk.I.lit 64 (1))
   let t_8 ← Honk.idxV ys t_7
   let t_9 ← Honk.I.add t_8 (Honk.lenA xs)
-  let t_10 ← Honk.sliceA xs (Honk.I.lit 64 (1)) (Honk.lenA xs)
-  return (t_9, t_10)
+  return t_9
 
-def slices (xs : (Array (Honk.U 8))) (ys : (Vector (Honk.U 8) 4)) : Honk.M ((Array (Honk.U 8)) × (Array (Honk.U 8)) × (Array (Honk.U 8)) × (Array (Honk.U 8))) := do
-  let t_3 ← Honk.sliceA ys.toArray (Honk.I.lit 64 (0)) (Honk.I.lit 64 (2))
-  let t_4 ← Honk.sliceA xs (Honk.I.lit 64 (1)) (Honk.I.lit 64 (2))
-  return (xs, t_3, t_4, ys.toArray)
+def first (xs : (Array (Honk.U 8))) : Honk.M (Honk.U 8) := do
+  let t_2 ← Honk.idxA xs (Honk.I.lit 64 (0))
+  return t_2
+
+def slices (xs : (Array (Honk.U 8))) (ys : (Vector (Honk.U 8) 4)) : Honk.M ((Honk.U 8) × (Honk.U 8) × (Honk.U 8) × (Honk.U 8)) := do
+  let r_3 ← first xs
+  let t_4 ← Honk.sliceA ys.toArray (Honk.I.lit 64 (0)) (Honk.I.lit 64 (2))
+  let r_5 ← first t_4
+  let t_6 ← Honk.sliceA xs (Honk.I.lit 64 (1)) (Honk.I.lit 64 (2))
+  let r_7 ← first t_6
+  let r_8 ← first ys.toArray
+  return (r_3, r_5, r_7, r_8)
 
 def structs (p : Pair) (s : State) : Honk.M (Pair × Bool) := do
   return (({ b := p.a, a := s.pair.b } : Pair), ((p == s.pair) && (s.color == Color.end_)))
@@ -334,12 +341,6 @@ def forwards (s : State) : Honk.M ((Honk.I 64) × Bool × State) := do
   ok := r_14
   let (r_15, r_16) ← both sum n
   return (r_15, r_16, s)
-
-def no_result (x : (Honk.I 64)) : Honk.M (Honk.I 64) := do
-  let mut x := x
-  let p_2 ← sets x
-  x := p_2
-  return x
 
 def unit_tail (c : Bool) (x : (Honk.I 64)) : Honk.M (Honk.I 64) := do
   let mut x := x

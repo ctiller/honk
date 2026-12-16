@@ -6,9 +6,18 @@ import .types;
 import .work;
 import .expr;
 import .value;
+import .constant;
 
 fn stmt(w: Work&, s: i64) {
+    let reads = w.reads.len;
+    statement(w, s);
+    w.reads.resize(reads);
+}
+
+fn statement(w: Work&, s: i64) {
     let n = node(s);
+    // what the statement reads is in a line before it changes anything
+    let reads = w.reads.len;
     match n.e {
         VarDecl x => {
             if x.rebind {
@@ -25,7 +34,7 @@ fn stmt(w: Work&, s: i64) {
             if x.names.n > 1 {
                 declare_each(w, n.pos, x.names, x.ty, init);
             } else {
-                declare_one(w, n.pos, kid(x.names, 0), x.ty, init);
+                declare_one(w, n.pos, kid(x.names, 0), x.ty, init, x.kind == hast::DeclKind.Let);
             }
         },
         Assign x => {
@@ -39,6 +48,7 @@ fn stmt(w: Work&, s: i64) {
             } else {
                 let target = kid(x.lhs, 0);
                 let v = assigned(w, n.pos, x.op, target, kid(x.rhs, 0), NONE);
+                w.reads.resize(reads);
                 store(w, target, v.code);
             }
         },
@@ -47,6 +57,7 @@ fn stmt(w: Work&, s: i64) {
                 unread(n.pos, "evidence on an assignment");
             }
             let v = assigned(w, n.pos, x.op, x.lhs, -1, NONE);
+            w.reads.resize(reads);
             store(w, x.lhs, v.code);
         },
         If x => {
@@ -54,6 +65,7 @@ fn stmt(w: Work&, s: i64) {
                 unread(n.pos, "an if with values that is not its block's last");
             }
             let c = condition(w, x.cond);
+            w.reads.resize(reads);
             if choose(w, c, x.then_b, x.else_b) {
                 return;
             }
@@ -99,6 +111,7 @@ fn stmt(w: Work&, s: i64) {
         },
         Match x => {
             let c = scrutinized(w, x.scrutinee);
+            w.reads.resize(reads);
             emit(w, f"match {txt(w, c.code)} with");
             for i in 0..x.arms.n {
                 let scope = w.locals.len;
@@ -143,12 +156,14 @@ fn effect_of(w: Work&, s: i64) {
 
 // `a.push(v);`
 fn push(w: Work&, pos: i64, obj: i64, value: i64) {
+    let reads = w.reads.len;
     let a = ex(w, obj, NONE);
-    if ty(a.ty).k != TyKind.Vec {
+    if ty(a.ty).k != TyKind.Vec || ty(a.ty).b != 0 {
         refuse(pos, f"cannot push on {honk_type(a.ty)}");
     }
     let v = coerce(w, value, ty(a.ty).a);
     let longer = say(w, f"({txt(w, a.code)}.push {txt(w, v.code)})");
+    w.reads.resize(reads);
     store(w, obj, longer);
 }
 
@@ -188,7 +203,7 @@ fn is_empty(b: i64) -> bool {
 
 // --- names and places ----------------------------------------------------------------
 
-fn declare_one(w: Work&, pos: i64, name: i64, t: i64, init: i64) {
+fn declare_one(w: Work&, pos: i64, name: i64, t: i64, init: i64, is_let: bool) {
     let want = if t >= 0 {
         resolve(w, t)
     } else {
@@ -207,8 +222,32 @@ fn declare_one(w: Work&, pos: i64, name: i64, t: i64, init: i64) {
     if word(name) == "_" {
         return;
     }
+    if ty(v.ty).k == TyKind.Vec && ty(v.ty).b != 0 {
+        unread(pos, "a variable that is a slice");
+    }
+    // (a literal above i64's values is a u64 for good, §6.2)
+    let adapts = is_let && want < 0 && is_int(v.ty) && !names_variable(w, init) && !(v.ty == U64 && is_constant(init));
+    if adapts && v.ty != I64 {
+        unread(pos, f"an untyped constant of type {honk_type(v.ty)}");
+    }
     let lean = declare_local(w, name, v.ty);
+    w.locals[w.locals.len - 1].adapts = adapts;
     emit(w, f"let mut {txt(w, lean)} : {lean_type(v.ty)} := {txt(w, v.code)}");
+}
+
+// Whether a local that is no constant stands in e. A `let` without a type
+// whose value has none is a named constant, which takes the type of each
+// use (scalars §3.1); a `var` is an i64 unless it must fit in less
+// (§4.4), which widen refuses.
+fn names_variable(w: const Work&, e: i64) -> bool {
+    let n = node(e);
+    for i in first_token(n.pos)..first_token(n.end) {
+        let l = local(w, word(i));
+        if l >= 0 && !w.locals[l].adapts && Package::tree().toks[i - 1].kind != htok::Kind.Dot {
+            return true;
+        }
+    }
+    return false;
 }
 
 // `let a, b = f(...);`: each name takes one of the call's results.
@@ -244,10 +283,13 @@ fn assign_each(w: Work&, pos: i64, targets: hast::List, value: i64) {
 
 // v at type `want`: an integer widened, anything else of that very type.
 fn fit(w: Work&, v: Term, want: i64, pos: i64) -> Term {
-    if v.ty != want && (!is_int(v.ty) || !is_int(want)) {
+    if is_int(v.ty) && is_int(want) {
+        return widen(w, v, want, pos);
+    }
+    if !alike(v.ty, want) {
         return refuse<Term>(pos, f"expected {honk_type(want)}, found {honk_type(v.ty)}");
     }
-    return widen(w, v, want, pos);
+    return v;
 }
 
 // The operator of a compound assignment, `++` or `--`.
@@ -310,22 +352,36 @@ fn assigned(w: Work&, pos: i64, op: htok::Kind, target: i64, rhs: i64, t: i64) -
 // Writes `value` to the place e names: a whole variable is assigned, with
 // the one part changed.
 fn store(w: Work&, e: i64, value: Span) {
+    let reads = w.reads.len;
+    let outer = w.frame.storing;
+    w.frame.storing = true;
+    store_part(w, e, value, reads);
+    w.frame.storing = outer;
+    w.reads.resize(reads);
+}
+
+// `reads`: how many of w.reads were there before the place's own.
+fn store_part(w: Work&, e: i64, value: Span, reads: i64) {
     let n = node(e);
     match n.e {
         Ident x => {
-            let l = local(w, word(used(x.name)));
+            let l = local_named(w, x.name);
             if l < 0 {
                 refuse(n.pos, f"cannot assign to {word(used(x.name))}");
             }
+            changes(w, n.pos, l, reads);
             emit(w, f"{txt(w, w.locals[l].lean)} := {txt(w, value)}");
         },
         Dot x => {
             let c = ex(w, x.obj, NONE);
             let whole = say(w, f"{{ {txt(w, c.code)} with {lean_name(word(x.name))} := {txt(w, value)} }}");
-            store(w, x.obj, whole);
+            store_part(w, x.obj, whole, reads);
         },
         Index x => {
             let c = ex(w, x.obj, NONE);
+            if ty(c.ty).k == TyKind.Vec && ty(c.ty).b != 0 {
+                unread(n.pos, "an assignment through a slice");
+            }
             let i = index_of(w, x.idx);
             let f = if ty(c.ty).k == TyKind.Arr {
                 "setV"
@@ -333,7 +389,7 @@ fn store(w: Work&, e: i64, value: Span) {
                 "setA"
             };
             let v = bind(w, c.ty, f"Honk.{f} {txt(w, c.code)} {txt(w, i.code)} {txt(w, value)}");
-            store(w, x.obj, v.code);
+            store_part(w, x.obj, v.code, reads);
         },
         _ => {
             unread(n.pos, "an assignment to this");
@@ -369,6 +425,7 @@ fn choose(w: Work&, c: Term, then_b: i64, else_b: i64) -> bool {
             return false;
         }
     }
+    changes(w, node(then_s).pos, name, w.reads.len);
     emit(w, f"{txt(w, w.locals[name].lean)} := if {txt(w, c.code)} then {txt(w, a)} else {txt(w, b)}");
     return true;
 }
@@ -408,13 +465,14 @@ fn assigned_local(w: Work&, s: i64) -> i64 {
     if target < 0 || name_of(target).tok < 0 {
         return -1;
     }
-    return local(w, word(used(name_of(target))));
+    return local_named(w, name_of(target));
 }
 
 // The value assignment s gives the local, or an empty span if it takes a
 // line to compute.
 fn quiet(w: Work&, s: i64, name: i64) -> Span {
     let mark = w.lines.len;
+    let reads = w.reads.len;
     let t = w.locals[name].ty;
     let v = match node(s).e {
         Assign x => assigned(w, node(s).pos, x.op, kid(x.lhs, 0), kid(x.rhs, 0), t),
@@ -423,6 +481,7 @@ fn quiet(w: Work&, s: i64, name: i64) -> Span {
     };
     let steps = w.lines.len > mark;
     w.lines.resize(mark);
+    w.reads.resize(reads);
     return if steps {
         Span {}
     } else {
@@ -437,10 +496,12 @@ fn while_loop(w: Work&, cond: i64, body: i64) {
     emit(w, f"let mut {txt(w, done)} := false");
     emit(w, "for _ in Honk.whileTurns do");
     w.frame.depth++;
+    let reads = w.reads.len;
     let c = condition(w, cond);
     emit(w, f"if !{txt(w, c.code)} then");
     emit(w, f"  {txt(w, done)} := true");
     emit(w, "  break");
+    w.reads.resize(reads);
     w.frame.depth--;
     loop_body(w, done, body);
     emit(w, f"if !{txt(w, done)} then");
@@ -459,13 +520,15 @@ fn loop_body(w: Work&, done: Span, body: i64) {
 // `for x in lo..hi` and `for x in a`.
 fn for_loop(w: Work&, name: i64, iter: i64, body: i64) {
     let scope = w.locals.len;
+    let reads = w.reads.len;
+    var over = -1;
     match node(iter).e {
         Range x => {
             if x.lo < 0 || x.hi < 0 {
                 unread(node(iter).pos, "a range without both its ends");
             }
-            let lo = index_of(w, x.lo);
-            let hi = index_of(w, x.hi);
+            let lo = range_end(w, x.lo);
+            let hi = range_end(w, x.hi);
             let lean = declare_local(w, name, I64);
             emit(w, f"for {txt(w, lean)} in Honk.irange {txt(w, lo.code)} {txt(w, hi.code)} do");
         },
@@ -475,12 +538,35 @@ fn for_loop(w: Work&, name: i64, iter: i64, body: i64) {
             if t.k != TyKind.Arr && t.k != TyKind.Vec {
                 refuse(node(iter).pos, f"does not translate a for over {honk_type(a.ty)}");
             }
+            let root = root_of(iter);
+            over = if root < 0 {
+                -1
+            } else {
+                local(w, word(root))
+            };
             let lean = declare_local(w, name, t.a);
             emit(w, f"for {txt(w, lean)} in {txt(w, a.code)}{if t.k == TyKind.Arr { ".toArray" } else { "" }} do");
         },
     }
+    w.reads.resize(reads);
+    let outer = over >= 0 && w.locals[over].traversed;
+    if over >= 0 {
+        w.locals[over].traversed = true;
+    }
     loop_body(w, Span {}, body);
+    if over >= 0 {
+        w.locals[over].traversed = outer;
+    }
     w.locals.resize(scope);
+}
+
+// A range's end: an i64, since the loop's variable takes the type of both.
+fn range_end(w: Work&, e: i64) -> Term {
+    let v = ex(w, e, I64);
+    if v.ty != I64 {
+        return unread<Term>(node(e).pos, f"a range over {honk_type(v.ty)}");
+    }
+    return v;
 }
 
 // With `by { runtime_check(); }` a false assertion ends in Check::contract;

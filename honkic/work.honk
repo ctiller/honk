@@ -3,17 +3,22 @@
 namespace hic;
 import .package;
 
-// A Lean term and its type.
-struct Term { code: Span, ty: i64 }
+// A Lean term and its type. `named`: a name that only this term has, so
+// that nothing written later changes what it is. `adapts`: an i64 only
+// because honkic met no other type; Honk gives such a constant the type of
+// what it meets (scalars §3.1), and honkic refuses it there.
+struct Term { code: Span, ty: i64, named: bool = false, adapts: bool = false }
 
 // A name in scope: its token, its name in the Lean, its type. A payload a
 // match arm names has the type Payload, and its fields' Lean names begin
-// with `lean` (Work.payload_field).
-struct Local { name: i64, lean: Span, ty: i64 }
+// with `lean` (payload_field, expr.honk). `adapts` is its Term's;
+// `traversed`: a `for` is reading its elements.
+struct Local { name: i64, lean: Span, ty: i64, adapts: bool = false, traversed: bool = false }
 
 // The declaration being written. `numbered` numbers the names honkic makes;
 // `base` is where its locals begin; `done` is the flag its innermost loop
-// sets when it ends, empty for a `for`.
+// sets when it ends, empty for a `for`; `storing`: what is being written is
+// the place of an assignment.
 struct Frame {
     entry: i64,
     base: i64 = 0,
@@ -21,6 +26,7 @@ struct Frame {
     numbered: i64 = 0,
     in_loop: bool = false,
     done: Span = Span {},
+    storing: bool = false,
 }
 
 // A branch of a conditional value: how it begins, its lines, its value.
@@ -29,7 +35,9 @@ struct Branch { head: Span, lines: Span, value: Term }
 // Text is never shortened, so a span of it stays what it was. `lines` is
 // what is being written; a run of it set aside to be written elsewhere, or
 // to be dropped, moves to `kept`. `terms` and `branches` are the parts of
-// what is being built, innermost last.
+// what is being built, innermost last. `reads` are the locals that terms
+// not yet in a line name: a local that changes before the line is written
+// would change what was read (changes, below).
 root struct Work {
     text: u8[>..] = [],
     lines: Span[>..<] = [],
@@ -40,6 +48,7 @@ root struct Work {
     terms: Term[>..<] = [],
     results: Term[>..] = [],
     branches: Branch[>..<] = [],
+    reads: i64[>..<] = [],
     frame: Frame = Frame { entry: -1 },
 }
 
@@ -83,17 +92,34 @@ fn replay(w: Work&, lines: Span) {
     }
 }
 
-// A name no other has: `<stem>_<n>`.
+// A name no other has: `<stem>_<n>`, which no local of the source may be
+// called (unmade).
 fn fresh(w: Work&, stem: const u8[:]) -> Span {
     w.frame.numbered++;
-    return say(w, f"{stem}_{w.frame.numbered}");
+    return numbered(w, stem);
+}
+
+fn numbered(w: Work&, stem: const u8[:]) -> Span {
+    let name = say(w, f"{stem}_{w.frame.numbered}");
+    for e in Package::entries() {
+        if word(e.name) == txt(w, name) {
+            unread(token_pos(e.name), f"a name like those it makes ({word(e.name)})");
+        }
+    }
+    for i in w.frame.base..w.locals.len {
+        let l = w.locals[i];
+        if txt(w, l.lean) == txt(w, name) || begins(txt(w, l.lean), txt(w, name)) {
+            unread(token_pos(l.name), f"a name like those it makes ({txt(w, name)})");
+        }
+    }
+    return name;
 }
 
 // Names what `action` yields, for what is written after it.
 fn bind(w: Work&, ty: i64, action: const u8[:]) -> Term {
     let name = fresh(w, "t");
     emit(w, f"let {txt(w, name)} ← {action}");
-    return Term { code: name, ty: ty };
+    return Term { code: name, ty: ty, named: true };
 }
 
 // --- names in scope -----------------------------------------------------------
@@ -110,10 +136,52 @@ fn local(w: const Work&, name: const u8[:]) -> i64 {
     return -1;
 }
 
+// The local a name means, or -1: one with a qualifier means none.
+fn local_named(w: const Work&, q: hast::QName) -> i64 {
+    return if q.parts == 1 {
+        local(w, word(used(q)))
+    } else {
+        -1
+    };
+}
+
+// Refuses a declaration whose Lean name a local in scope has: `t::x` where
+// x is also a local, a type and a variable of one name.
+fn unhidden(w: const Work&, pos: i64, entry: i64) {
+    for i in w.frame.base..w.locals.len {
+        if txt(w, w.locals[i].lean) == entry_name(entry) {
+            unread(pos, f"a declaration that a local hides ({word(Package::entries()[entry].name)})");
+        }
+    }
+}
+
+// Refuses to change local l where that would change what was read of it
+// earlier, the first `reads` of w.reads (§2.5), or the array a `for` is
+// reading in place (§6.5).
+fn changes(w: const Work&, pos: i64, l: i64, reads: i64) {
+    for i in 0..reads {
+        if w.reads[i] == l {
+            unread(pos, f"a change of {word(w.locals[l].name)} inside an expression that read it");
+        }
+    }
+    if w.locals[l].traversed {
+        unread(pos, f"a change of {word(w.locals[l].name)} inside the for that reads it");
+    }
+}
+
+// Takes the reads from `from` to `to` out of w.reads' sight, or puts them
+// back: those of a condition, while what runs after it is written.
+fn flip_reads(w: Work&, from: i64, to: i64) {
+    for i in from..to {
+        w.reads[i] = -1 - w.reads[i];
+    }
+}
+
 // Declares a local, under its own name unless a local it does not hide is
 // already called that.
 fn declare_local(w: Work&, name: i64, ty: i64) -> Span {
     source_name(name);
+    unmade(w, name);
     w.frame.numbered++;
     var taken = false;
     for i in w.frame.base..w.locals.len {
@@ -123,7 +191,7 @@ fn declare_local(w: Work&, name: i64, ty: i64) -> Span {
         }
     }
     let lean = if taken {
-        say(w, f"{word(name)}_{w.frame.numbered}")
+        numbered(w, word(name))
     } else {
         say(w, lean_name(word(name)))
     };
@@ -137,6 +205,40 @@ fn source_name(name: i64) {
     if Package::tree().toks[name].kind != htok::Kind.Ident {
         unread(token_pos(name), "a destructuring");
     }
+}
+
+// The stems of the names honkic makes for what is no local.
+let STEMS = ["t", "r", "p", "v", "sc", "done"];
+
+// Refuses a local of the source whose name is one honkic makes: `<stem>_<n>`,
+// where a stem is also any local in scope, or a field of a payload's,
+// `<binder>_<n>_<field>`.
+fn unmade(w: const Work&, name: i64) {
+    let s = word(name);
+    var end = s.len;
+    while end > 0 && s[end - 1] >= '0' && s[end - 1] <= '9' {
+        end--;
+    }
+    var made = false;
+    if end > 1 && end < s.len && s[end - 1] == '_' {
+        for stem in STEMS {
+            made = made || stem == s[..end - 1];
+        }
+        made = made || local(w, s[..end - 1]) >= 0;
+    }
+    for i in w.frame.base..w.locals.len {
+        if ty(w.locals[i].ty).k == TyKind.Payload {
+            made = made || begins(s, txt(w, w.locals[i].lean));
+        }
+    }
+    if made {
+        unread(token_pos(name), f"a name like those it makes ({s})");
+    }
+}
+
+// Whether s is `stem` with a `_` and more.
+fn begins(s: const u8[:], stem: const u8[:]) -> bool {
+    return s.len > stem.len && s[..stem.len] == stem && s[stem.len] == '_';
 }
 
 let LEAN_WORDS = [

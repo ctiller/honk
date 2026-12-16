@@ -67,8 +67,9 @@ fn slice(w: Work&, pos: i64, obj: i64, lo: i64, hi: i64) -> Term {
     if ty(a.ty).k != TyKind.Vec {
         return refuse<Term>(pos, f"cannot slice {honk_type(a.ty)}");
     }
+    let t = intern(Ty { k: TyKind.Vec, a: ty(a.ty).a, b: 1 });
     if lo < 0 && hi < 0 {
-        return a;
+        return Term { code: a.code, ty: t };
     }
     let from = if lo >= 0 {
         index_of(w, lo)
@@ -80,7 +81,7 @@ fn slice(w: Work&, pos: i64, obj: i64, lo: i64, hi: i64) -> Term {
     } else {
         term(w, I64, f"(Honk.lenA {txt(w, a.code)})")
     };
-    return bind(w, a.ty, f"Honk.sliceA {txt(w, a.code)} {txt(w, from.code)} {txt(w, to.code)}");
+    return bind(w, t, f"Honk.sliceA {txt(w, a.code)} {txt(w, from.code)} {txt(w, to.code)}");
 }
 
 // `S { f: v, ... }` or `E.V { f: v, ... }`.
@@ -209,24 +210,168 @@ fn call_named(w: Work&, pos: i64, name: i64, args: hast::List) -> Span {
     } else {
         need(w, target);
     }
+    unhidden(w, pos, target);
     match Package::tree().decls[Package::entries()[target].decl].d {
         Fn d => {
             if d.f.params.n != args.n {
                 return refuse<Span>(pos, f"finds {args.n} arguments for the {d.f.params.n} of {word(name)}");
             }
+            check_aliases(w, args, d.f.params);
+            let pending = w.reads.len;
             let mark = w.terms.len;
             for i in 0..args.n {
                 let p = Package::tree().params[kid(d.f.params, i)];
+                let reads = w.reads.len;
                 let v = argument(w, kid(args, i), resolved(p.ty), is_written(p));
+                if is_shared(p) && root_of(kid(args, i)) >= 0 {
+                    w.reads.resize(reads);
+                    holds_place(w, kid(args, i));
+                }
                 w.terms.push(v);
             }
             let first = write_call(w, target, d.f, mark);
             w.terms.resize(mark);
+            w.reads.resize(pending);
             store_back(w, args, d.f.params, first + d.f.rets.n);
             return Span { first: first, n: d.f.rets.n };
         },
         _ => {
             return refuse<Span>(pos, f"does not know the function {word(name)}");
+        },
+    }
+}
+
+// Refuses a call whose arguments may share storage that it writes, since
+// each reference is passed as a copy: two that may be one place, and a
+// place whose index another argument changes.
+fn check_aliases(w: const Work&, args: hast::List, params: hast::List) {
+    for i in 0..params.n {
+        if !is_written(Package::tree().params[kid(params, i)]) {
+            continue;
+        }
+        let e = kid(args, i);
+        if w.frame.storing {
+            unread(node(e).pos, "a call that changes its argument in the place of an assignment");
+        }
+        let root = root_of(e);
+        for j in 0..args.n {
+            let other = kid(args, j);
+            if root >= 0 && index_mentions(other, root) {
+                unread(node(e).pos, f"an argument whose index another changes ({word(root)})");
+            }
+            if j != i && is_shared(Package::tree().params[kid(params, j)]) && root >= 0 && mentions(other, root) && !are_apart(e, other) {
+                unread(node(other).pos, f"two arguments that may share what the call changes ({word(root)})");
+            }
+        }
+    }
+}
+
+// A place passed by reference is read when the call is made, as Honk reads
+// it: an argument after it may change it. Not so one with an index or a
+// bound: its value is in a line already, and its index is evaluated again
+// when what the call leaves there is stored. So each local it mentions is
+// held as read.
+fn holds_place(w: Work&, e: i64) {
+    if !has_index(e) {
+        return;
+    }
+    for i in w.frame.base..w.locals.len {
+        let name = w.locals[i].name;
+        if local(w, word(name)) == i && mentions(e, name) {
+            w.reads.push(i);
+        }
+    }
+}
+
+fn has_index(e: i64) -> bool {
+    return match node(e).e {
+        Dot x => has_index(x.obj),
+        Index => true,
+        Slice x => x.lo >= 0 || x.hi >= 0 || has_index(x.obj),
+        _ => false,
+    };
+}
+
+// Whether parameter p refers to its argument's storage.
+fn is_shared(p: hast::Param) -> bool {
+    return match Package::tree().types[p.ty].t {
+        Ref,
+        Slice => true,
+        _ => false,
+    };
+}
+
+// The token of the variable whose part the place e is, or -1.
+fn root_of(e: i64) -> i64 {
+    return match node(e).e {
+        Ident x => last_token(x.name),
+        Dot x => root_of(x.obj),
+        Index x => root_of(x.obj),
+        Slice x => root_of(x.obj),
+        _ => -1,
+    };
+}
+
+// Whether the variable that token names occurs in e; a field of its name
+// is taken for it.
+fn mentions(e: i64, name: i64) -> bool {
+    let n = node(e);
+    for i in first_token(n.pos)..first_token(n.end) {
+        if word(i) == word(name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether an index or a bound in the place e mentions a variable.
+fn index_mentions(e: i64, name: i64) -> bool {
+    return match node(e).e {
+        Dot x => index_mentions(x.obj, name),
+        Index x => mentions(x.idx, name) || index_mentions(x.obj, name),
+        Slice x => (x.lo >= 0 && mentions(x.lo, name)) || (x.hi >= 0 && mentions(x.hi, name)) || index_mentions(x.obj, name),
+        _ => false,
+    };
+}
+
+// Whether two places in one variable are in different fields of one struct.
+fn are_apart(a: i64, b: i64) -> bool {
+    var x: i64[>..] = [];
+    var y: i64[>..] = [];
+    add_path(a, x);
+    add_path(b, y);
+    for i in 0..x.len {
+        if i == y.len {
+            return false;
+        }
+        if x[i] < 0 || y[i] < 0 {
+            if x[i] != y[i] {
+                return false;
+            }
+        } else if word(x[i]) != word(y[i]) {
+            return i > 0;
+        }
+    }
+    return false;
+}
+
+// A place as its variable, then each field's token, with -1 for an index
+// and -2 for anything else.
+fn add_path(e: i64, out: i64[>..]&) {
+    match node(e).e {
+        Ident x => {
+            out.push(last_token(x.name));
+        },
+        Dot x => {
+            add_path(x.obj, out);
+            out.push(x.name);
+        },
+        Index x => {
+            add_path(x.obj, out);
+            out.push(-1);
+        },
+        _ => {
+            out.push(-2);
         },
     }
 }
@@ -259,12 +404,12 @@ fn write_call(w: Work&, target: i64, f: hast::FnDecl, mark: i64) -> i64 {
     let first = w.results.len;
     for i in 0..f.rets.n {
         let t = resolved(kid(f.rets, i));
-        w.results.push(Term { code: fresh(w, "r"), ty: t });
+        w.results.push(Term { code: fresh(w, "r"), ty: t, named: true });
     }
     for i in 0..f.params.n {
         let p = Package::tree().params[kid(f.params, i)];
         if is_written(p) {
-            w.results.push(Term { code: fresh(w, "p"), ty: resolved(p.ty) });
+            w.results.push(Term { code: fresh(w, "p"), ty: resolved(p.ty), named: true });
         }
     }
     let n = w.results.len - first;
@@ -361,11 +506,16 @@ fn branch(w: Work&, head: Span, b: i64, want: i64) {
     }
     let mark = w.lines.len;
     let scope = w.locals.len;
+    let reads = w.reads.len;
     w.frame.depth++;
     for i in 0..body.stmts.n {
         stmt(w, kid(body.stmts, i));
     }
     let v = ex(w, body.tail, want);
+    if w.lines.len > mark {
+        // (then join writes v in the branch)
+        w.reads.resize(reads);
+    }
     w.frame.depth--;
     w.locals.resize(scope);
     let lines = since(w, mark);
@@ -377,11 +527,15 @@ fn if_value(w: Work&, pos: i64, cond: i64, then_b: i64, else_b: i64, want: i64) 
     if else_b < 0 {
         return unread<Term>(pos, "an if without an else where a value stands");
     }
+    let reads = w.reads.len;
     let c = condition(w, cond);
+    let held = w.reads.len;
     let mark = w.branches.len;
     let first = say(w, f"if {txt(w, c.code)} then");
+    flip_reads(w, reads, held);
     branch(w, first, then_b, want);
     branch(w, say(w, "else"), else_b, want);
+    flip_reads(w, reads, held);
     let v = join(w, pos, Span {}, mark, want);
     w.branches.resize(mark);
     return v;
@@ -481,12 +635,17 @@ fn arm_variant(entry: i64, name: i64) -> i64 {
 // variable each branch sets.
 fn join(w: Work&, pos: i64, first: Span, mark: i64, want: i64) -> Term {
     var t = w.branches[mark].value.ty;
+    var adapts = true;
     var steps = false;
     for i in mark..w.branches.len {
         let b = w.branches[i];
+        if b.value.ty != t && is_int(t) && is_int(b.value.ty) && !is_int(want) && (adapts || b.value.adapts) {
+            return unread<Term>(pos, "branches of an untyped constant and of another type");
+        }
+        adapts = adapts && b.value.adapts;
         if is_int(t) && is_int(b.value.ty) {
             t = unify(t, b.value.ty, pos);
-        } else if b.value.ty != t {
+        } else if !alike(b.value.ty, t) {
             return refuse<Term>(pos, f"cannot unify {honk_type(t)} with {honk_type(b.value.ty)}");
         }
         steps = steps || b.lines.n > 0;
@@ -506,7 +665,7 @@ fn join(w: Work&, pos: i64, first: Span, mark: i64, want: i64) -> Term {
             format(out, f"{txt(w, b.head)} {txt(w, widen(w, b.value, t, pos).code)}");
         }
         out.push(')');
-        return term(w, t, out);
+        return Term { code: say(w, out), ty: t, adapts: adapts };
     }
     let v = fresh(w, "v");
     emit(w, f"let mut {txt(w, v)} : {lean_type(t)} := default");
@@ -519,5 +678,5 @@ fn join(w: Work&, pos: i64, first: Span, mark: i64, want: i64) -> Term {
         replay(w, b.lines);
         emit(w, f"  {txt(w, v)} := {txt(w, widen(w, b.value, t, pos).code)}");
     }
-    return Term { code: v, ty: t };
+    return Term { code: v, ty: t, named: true, adapts: adapts };
 }

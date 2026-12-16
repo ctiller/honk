@@ -8,6 +8,7 @@ import .package;
 import .types;
 import .work;
 import .value;
+import .constant;
 
 // The functions of Honk.U and Honk.I that the arithmetic operators are;
 // empty for another operator.
@@ -39,41 +40,18 @@ fn may_fail(op: htok::Kind, t: i64) -> bool {
     };
 }
 
-// Whether e is an integer constant expression, which adapts to its context
-// (§6.3).
-fn is_constant(e: i64) -> bool {
-    return match node(e).e {
-        IntLit x => true,
-        Unary x => (x.op == htok::Kind.Minus || x.op == htok::Kind.BitNot) && is_constant(x.expr),
-        Binary x => arith(x.op).len > 0 && is_constant(x.lhs) && is_constant(x.rhs),
-        _ => false,
-    };
-}
-
-fn literal_value(t: i64) -> u64 {
-    let s = word(t);
-    if s[0] == '\'' {
-        if s[1] >= 0x80 || (s[1] == '\\' && s[2] == 'x') {
-            return unread<u64>(token_pos(t), "a character literal other than an ASCII one or a one-letter escape");
-        }
-    } else {
-        // (a hexadecimal literal's digits hold neither letter)
-        for c in s {
-            if c == 'i' || c == 'u' {
-                return unread<u64>(token_pos(t), "a literal with a type suffix");
-            }
-        }
-    }
-    let v, fits = hlex::int_value(Package::text(), Package::tree().toks[t]);
-    if !fits {
-        return refuse<u64>(token_pos(t), "reads no literal above u64's largest value");
+// e's term, and its type. A constant takes the integer type `want` where
+// there is one; otherwise `want` only tells array literals their type.
+fn ex(w: Work&, e: i64, want: i64) -> Term {
+    let mark = w.reads.len;
+    let v = form(w, e, want);
+    if v.named {
+        w.reads.resize(mark);
     }
     return v;
 }
 
-// e's term, and its type. A constant takes the integer type `want` where
-// there is one; otherwise `want` only tells array literals their type.
-fn ex(w: Work&, e: i64, want: i64) -> Term {
+fn form(w: Work&, e: i64, want: i64) -> Term {
     let n = node(e);
     match n.e {
         IntLit x => {
@@ -85,7 +63,9 @@ fn ex(w: Work&, e: i64, want: i64) -> Term {
             } else {
                 U64
             };
-            return literal(w, t, v, false);
+            fitting(n.pos, t, v, false);
+            let c = literal(w, t, v, false);
+            return Term { code: c.code, ty: t, adapts: t == I64 };
         },
         BoolLit x => {
             return term(w, BOOL, if x.v {
@@ -211,10 +191,13 @@ fn expr_form(e: hast::Expr) -> const u8[:] {
 // e's term at type `want`, widened where the language widens.
 fn coerce(w: Work&, e: i64, want: i64) -> Term {
     let v = ex(w, e, want);
-    if v.ty == want || (is_int(v.ty) && is_int(want)) {
+    if is_int(v.ty) && is_int(want) {
         return widen(w, v, want, node(e).pos);
     }
-    return mismatch(e, want, v.ty);
+    if !alike(v.ty, want) {
+        return mismatch(e, want, v.ty);
+    }
+    return Term { code: v.code, ty: want, named: v.named };
 }
 
 fn mismatch(e: i64, want: i64, got: i64) -> Term {
@@ -237,8 +220,10 @@ fn condition(w: Work&, e: i64) -> Term {
 // e's type, writing nothing.
 fn type_of(w: Work&, e: i64) -> i64 {
     let mark = w.lines.len;
+    let reads = w.reads.len;
     let v = ex(w, e, NONE);
     w.lines.resize(mark);
+    w.reads.resize(reads);
     return v.ty;
 }
 
@@ -246,16 +231,18 @@ fn type_of(w: Work&, e: i64) -> i64 {
 
 fn name_value(w: Work&, q: hast::QName) -> Term {
     let t = used(q);
-    let l = local(w, word(t));
+    let l = local_named(w, q);
     if l >= 0 {
         let b = w.locals[l];
         if ty(b.ty).k == TyKind.Payload {
             return refuse<Term>(token_pos(t), f"reads a payload's fields, not the payload ({word(t)})");
         }
-        return Term { code: b.lean, ty: b.ty };
+        w.reads.push(l);
+        return Term { code: b.lean, ty: b.ty, adapts: b.adapts };
     }
     let e = needed(w, t);
     if e >= 0 && Package::entries()[e].ty >= 0 {
+        unhidden(w, token_pos(t), e);
         return term(w, Package::entries()[e].ty, entry_name(e));
     }
     return refuse<Term>(token_pos(t), f"does not know the name {word(t)}");
@@ -265,13 +252,14 @@ fn name_value(w: Work&, q: hast::QName) -> Term {
 fn dot(w: Work&, pos: i64, obj: i64, name: i64) -> Term {
     let q = name_of(obj);
     if q.tok >= 0 {
-        let l = local(w, word(used(q)));
+        let l = local_named(w, q);
         if l >= 0 && ty(w.locals[l].ty).k == TyKind.Payload {
             return payload_field(w, w.locals[l], name);
         }
         if l < 0 {
             let e = needed(w, used(q));
             if e >= 0 && is_enum(e) {
+                unhidden(w, pos, e);
                 return term(w, intern(Ty { k: TyKind.Enum, a: e }), f"{word(used(q))}.{lean_name(word(name))}");
             }
         }
@@ -350,10 +338,20 @@ fn binary(w: Work&, pos: i64, op: htok::Kind, a: i64, b: i64, want: i64) -> Term
     };
     // a constant takes the type of the operand that is not one
     if is_constant(a) && !is_constant(b) {
+        if op == htok::Kind.Shl || op == htok::Kind.Shr {
+            // but a shift's type is its left operand's, which adapts to
+            // where the shift stands (§6.1)
+            let x = ex(w, a, hint);
+            let v = combine(w, pos, op, x, ex(w, b, NONE));
+            return Term { code: v.code, ty: v.ty, adapts: x.adapts };
+        }
         let y = ex(w, b, hint);
         return combine(w, pos, op, ex(w, a, y.ty), y);
     }
     let x = ex(w, a, hint);
+    if arith(op).len > 0 && is_constant(a) && is_constant(b) {
+        folds(pos, op, a, b, x.ty);
+    }
     return combine(w, pos, op, x, ex(w, b, if is_int(x.ty) {
         x.ty
     } else {
@@ -362,10 +360,15 @@ fn binary(w: Work&, pos: i64, op: htok::Kind, a: i64, b: i64, want: i64) -> Term
 }
 
 fn short_circuit(w: Work&, op: htok::Kind, a: i64, b: i64) -> Term {
+    let reads = w.reads.len;
     let x = condition(w, a);
+    let held = w.reads.len;
     let mark = w.lines.len;
     w.frame.depth++;
+    // (what b changes is in a line after x's)
+    flip_reads(w, reads, held);
     let y = condition(w, b);
+    flip_reads(w, reads, held);
     w.frame.depth--;
     let inner = since(w, mark);
     w.lines.resize(mark);
@@ -378,7 +381,7 @@ fn short_circuit(w: Work&, op: htok::Kind, a: i64, b: i64) -> Term {
     emit(w, f"if {if op == htok::Kind.AndAnd { "" } else { "!" }}{txt(w, v)} then");
     replay(w, inner);
     emit(w, f"  {txt(w, v)} := {txt(w, y.code)}");
-    return Term { code: v, ty: BOOL };
+    return Term { code: v, ty: BOOL, named: true };
 }
 
 // `x op y` of two values.
@@ -388,12 +391,15 @@ fn combine(w: Work&, pos: i64, op: htok::Kind, x: Term, y: Term) -> Term {
         if !equality {
             return refuse<Term>(pos, f"has no `{htok::name(op)}` on {honk_type(x.ty)} and {honk_type(y.ty)}");
         }
-        if x.ty != y.ty {
+        if !alike(x.ty, y.ty) {
             return refuse<Term>(pos, f"cannot compare {honk_type(x.ty)} with {honk_type(y.ty)}");
         }
         return term(w, BOOL, f"({txt(w, x.code)} {htok::name(op)} {txt(w, y.code)})");
     }
-    let t = unify(x.ty, y.ty, pos);
+    if x.ty != y.ty && (op == htok::Kind.Shl || op == htok::Kind.Shr) {
+        return unread<Term>(pos, f"a shift of {honk_type(x.ty)} by {honk_type(y.ty)}");
+    }
+    let t = meet(x, y, pos);
     let a = widen(w, x, t, pos);
     let b = widen(w, y, t, pos);
     let ca = txt(w, a.code);
@@ -421,9 +427,24 @@ fn combine(w: Work&, pos: i64, op: htok::Kind, x: Term, y: Term) -> Term {
         return unread<Term>(pos, f"the operator `{htok::name(op)}`");
     }
     if may_fail(op, t) {
-        return bind(w, t, f"Honk.{side(t)}.{arith(op)} {ca} {cb}");
+        let v = bind(w, t, f"Honk.{side(t)}.{arith(op)} {ca} {cb}");
+        return Term { code: v.code, ty: t, named: true, adapts: x.adapts && y.adapts };
     }
-    return term(w, t, f"(Honk.{side(t)}.{arith(op)} {ca} {cb})");
+    let v = term(w, t, f"(Honk.{side(t)}.{arith(op)} {ca} {cb})");
+    return Term { code: v.code, ty: t, adapts: x.adapts && y.adapts };
+}
+
+// The type two integers meet in.
+fn meet(x: Term, y: Term, pos: i64) -> i64 {
+    if x.ty != y.ty && (x.adapts || y.adapts) {
+        let other = if x.adapts {
+            y.ty
+        } else {
+            x.ty
+        };
+        return unread<i64>(pos, f"an untyped constant that meets {honk_type(other)}");
+    }
+    return unify(x.ty, y.ty, pos);
 }
 
 fn unary(w: Work&, pos: i64, op: htok::Kind, a: i64, want: i64) -> Term {
@@ -434,11 +455,15 @@ fn unary(w: Work&, pos: i64, op: htok::Kind, a: i64, want: i64) -> Term {
     if op == htok::Kind.Minus {
         match node(a).e {
             IntLit x => {
-                return literal(w, if is_signed(want) {
+                let t = if is_signed(want) {
                     want
                 } else {
                     I64
-                }, literal_value(x.tok), true);
+                };
+                let v = literal_value(x.tok);
+                fitting(pos, t, v, true);
+                let c = literal(w, t, v, true);
+                return Term { code: c.code, ty: t, adapts: t == I64 };
             },
             _ => {},
         }
@@ -450,29 +475,35 @@ fn unary(w: Work&, pos: i64, op: htok::Kind, a: i64, want: i64) -> Term {
         return refuse<Term>(pos, f"has no `{htok::name(op)}` on {honk_type(v.ty)}");
     }
     if op == htok::Kind.BitNot {
-        return term(w, v.ty, f"(Honk.{side(v.ty)}.not {txt(w, v.code)})");
+        let c = term(w, v.ty, f"(Honk.{side(v.ty)}.not {txt(w, v.code)})");
+        return Term { code: c.code, ty: v.ty, adapts: v.adapts };
     }
     if !is_signed(v.ty) {
         return refuse<Term>(pos, "has no unary minus on an unsigned value");
     }
-    return bind(w, v.ty, f"Honk.I.neg {txt(w, v.code)}");
+    let c = bind(w, v.ty, f"Honk.I.neg {txt(w, v.code)}");
+    return Term { code: c.code, ty: v.ty, named: true, adapts: v.adapts };
 }
 
 // `e as T`, which may end in a Check, and `e as! T`, which wraps.
 fn cast(w: Work&, pos: i64, e: i64, to: i64, wraps: bool) -> Term {
     let t = resolve(w, to);
+    if wraps && is_int(t) {
+        match node(e).e {
+            // (Lean's literal wraps as the cast does)
+            IntLit x => {
+                return literal(w, t, literal_value(x.tok), false);
+            },
+            _ => {},
+        }
+    }
     let v = ex(w, e, if is_constant(e) {
         t
     } else {
         NONE
     });
     if v.ty == t {
-        return v;
-    }
-    if v.ty == BOOL && is_int(t) {
-        let one = literal(w, t, 1, false);
-        let zero = literal(w, t, 0, false);
-        return term(w, t, f"(if {txt(w, v.code)} then {txt(w, one.code)} else {txt(w, zero.code)})");
+        return Term { code: v.code, ty: t, named: v.named };
     }
     if !is_int(v.ty) || !is_int(t) {
         return refuse<Term>(pos, f"has no cast from {honk_type(v.ty)} to {honk_type(t)}");
