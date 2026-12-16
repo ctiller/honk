@@ -11,6 +11,7 @@ if __package__:
     from .array_cases import add_arrays, compare_arrays, surface, validate_arrays
     from .budget_cases import add_budgets, validate_budgets
     from .distance_cases import add_distances, validate_distances
+    from .visibility_cases import add_visibility, validate_visibility
     from .albedo_cases import add_albedo, write_images
     from .directional_cases import add_directional, validate_directional
     from .layer_cases import add_layers, validate_layers
@@ -23,6 +24,7 @@ else:
     from array_cases import add_arrays, compare_arrays, surface, validate_arrays
     from budget_cases import add_budgets, validate_budgets
     from distance_cases import add_distances, validate_distances
+    from visibility_cases import add_visibility, validate_visibility
     from albedo_cases import add_albedo, write_images
     from directional_cases import add_directional, validate_directional
     from layer_cases import add_layers, validate_layers
@@ -119,6 +121,7 @@ def validate(corpus, data):
     validate_arrays(frames)
     validate_budgets(frames)
     validate_distances(frames)
+    validate_visibility(frames)
     validate_directional(frames)
     validate_layers(frames)
     validate_local_lights(frames)
@@ -234,6 +237,7 @@ def main():
         add_layers(work, corpus)
         add_budgets(work, corpus)
         add_distances(work, corpus)
+        add_visibility(work, corpus)
         payload = struct.pack("<I", len(corpus)) + b"".join(corpus.values())
         (work / "mesh.bin").write_bytes(bytes(4) + payload)
         name, ref, supported, trace, arrays = reference(godot, work, 0, corpus)

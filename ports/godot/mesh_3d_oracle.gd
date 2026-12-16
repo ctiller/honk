@@ -130,6 +130,8 @@ func run():
         viewport.own_world_3d = true
         viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
         root.add_child(viewport)
+        var renamed: Array[Node] = []
+        var names: Array[StringName] = []
         var view := file.get_32()
         if view == 0xffffffff:
             var path := file.get_buffer(file.get_32()).get_string_from_utf8()
@@ -144,13 +146,24 @@ func run():
             trace.store_32(0)
             for step in file.get_32():
                 await RenderingServer.frame_post_draw
-                match file.get_32():
+                var op := file.get_32()
+                match op:
                     0:
                         var eye: Camera3D = viewport.get_camera_3d()
                         eye.global_position.z = file.get_float()
                     1:
                         var front: MeshInstance3D = root_3d.get_node("Front")
                         front.layers = file.get_32()
+                    2, 3:
+                        var path_text := file.get_buffer(file.get_32()).get_string_from_utf8()
+                        var value := file.get_buffer(file.get_32()).get_string_from_utf8()
+                        var target: Node3D = root_3d.get_node(path_text)
+                        if op == 2:
+                            target.visibility_parent = NodePath(value)
+                        else:
+                            renamed.append(target)
+                            names.append(target.name)
+                            target.name = value
                     _:
                         quit(1)
                         return
@@ -171,6 +184,10 @@ func run():
         var image := viewport.get_texture().get_image()
         image.convert(Image.FORMAT_RGBA8)
         out.store_buffer(image.get_data())
+        # Node3D resolves stored paths again during exit notifications.
+        while not renamed.is_empty():
+            var changed: Node = renamed.pop_back()
+            changed.name = names.pop_back()
         viewport.free()
     out.close()
     trace.close()

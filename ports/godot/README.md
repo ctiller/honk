@@ -110,6 +110,7 @@ See [mesh support and comparison results](../../docs/status/godot_mesh.md),
 [albedo cases](albedo_cases.py), [directional](directional_cases.py) and
 [positional lights](local_light_cases.py), [light limits](budget_cases.py),
 [distance fades and camera walks](distance_cases.py),
+[visibility parents](visibility_parent.honk) and [level of detail cases](visibility_cases.py),
 [material cases](material_cases.py), [geometry traces](primitive_trace.honk)
 and the [shared mesh fixture](fixtures/primitive/stage.tscn).
 

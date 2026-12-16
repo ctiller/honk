@@ -12,10 +12,16 @@ def packed(path, steps=()):
     data = struct.pack("<II", PACKED, len(name)) + name + struct.pack("<I", len(steps))
     for step in steps:
         if isinstance(step, tuple):
-            op, mask = step
-            if op != "layers":
+            op, *args = step
+            if op == "layers":
+                data += struct.pack("<II", 1, *args)
+            elif op in ("parent", "rename"):
+                node, value = args
+                data += struct.pack("<I", 2 if op == "parent" else 3)
+                for field in (node.encode(), value.encode()):
+                    data += struct.pack("<I", len(field)) + field
+            else:
                 raise ValueError(op)
-            data += struct.pack("<II", 1, mask)
         else:
             data += struct.pack("<If", 0, step)
     return data

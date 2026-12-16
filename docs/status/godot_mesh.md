@@ -42,9 +42,9 @@ With `visibility_range_fade_mode = 0` (`RangeFade.Disabled`), positive
 margins narrow the interval for entry and widen it for exit. The scene
 tree keeps this history for one viewport. Changing the mesh's layer
 mask resets its history. Reassigning the same mask preserves it.
-Modes 1 and 2 (`SelfFade`
-and `Dependencies`) use the wider interval even on entry. Mobile draws
-the mesh opaquely. Visibility parents and transparency fades are unsupported.
+Modes 1 and 2 (`SelfFade` and `Dependencies`) use the wider interval
+even on entry. Mobile draws the mesh opaquely. Use
+[visibility parents](godot_3d.md#visibility-parents) to switch levels of detail.
 Rounding of transformed bounds can shift the transition near a limit.
 
 [`spatial::add_primitive`](../../ports/godot/primitive_mesh.honk) and the
@@ -132,10 +132,12 @@ py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-godot.exe --godot buil
 The [mesh comparison](../../ports/godot/mesh_3d_fingerprint.py) uses Godot
 4.7.2 mobile, `honkc --trust=unverified` and `spirv-val` on Windows x64.
 On Intel Iris Xe and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`,
-2,187 programmatic surface readbacks and 595 packed scene traces matched
+2,187 programmatic surface readbacks and 756 packed scene traces matched
 exactly. Traces include surface names and arrays, shared mesh IDs, active
-albedo RGB, culling and a flag for the built-in fallback. Of 987 offscreen
-48×32 RGBA8 frames, 947 matched exactly on Iris Xe and 948 on GeForce.
+albedo RGB, culling and a flag for the built-in fallback. Of 1,148 offscreen
+48×32 RGBA8 frames, 1,108 matched exactly on Iris Xe and 1,109 on GeForce.
+All 161 [visibility parent frames](../../ports/godot/visibility_cases.py)
+matched exactly, including three-level chains and live link edits.
 All 70 [render layer scenes](../../ports/godot/layer_cases.py) matched
 exactly, including cameras and lights using the high mask bits.
 All 99 [light selection cases](../../ports/godot/budget_cases.py)
