@@ -1,0 +1,469 @@
+// Uses made through nested functions and blocks, or of a holder whole, that
+// a shrink or an excl lend conflicts with (language §5.1 Captured locals,
+// §7.5, §9.6): a call, while a place is lent excl, of a nested function that
+// names it; a reference parameter's holder used whole, or by a nested
+// function, after a shrink of a part of it another part may refer into; and,
+// in a block, a variable it captures used after a shrink of captured storage
+// that variable refers into.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .places;
+import .roots;
+import .shrinks;
+import .wholeassign;
+import .postuse;
+import .runorder;
+import .carried;
+import .frozen_borrows;
+import .heldfield;
+import .names;
+
+let PU_FRZCALL: i64 = 12;   // a call made while a place is lent excl
+let PU_HELDCALL: i64 = 13;   // a call after a shrink of a part of a reference parameter's holder
+
+// Freeze sh holds at node k: where that is a call, its nested functions and
+// blocks may not name what is lent (§9.6), known once every body is checked.
+fn frozen_call(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, k: i64) {
+    match a.nodes[k].e {
+        Call _ => {},
+        _ => {
+            return;
+        }
+    }
+    let holder = if sh.hp >= 0 {
+        src[a.nodes[sh.hp].pos..a.nodes[sh.hp].end]
+    } else {
+        name_text(a, src, sh.arr)
+    };
+    for i in 0..2 {
+        if (if i == 0 {
+            sh.t1
+        } else {
+            sh.t2
+        }) < 0 {
+            continue;
+        }
+        g.pu.push(PU_FRZCALL);
+        g.pu.push(7);
+        g.pu.push(k);
+        g.pu.push(if i == 0 {
+            sh.n1
+        } else {
+            sh.n2
+        });
+        g.pu.push(if i == 0 {
+            sh.q1
+        } else {
+            -1
+        });
+        g.pu.push(g.umsg.len);
+        g.pu.push(holder.len);
+        g.umsg.append(holder);
+    }
+}
+
+fn judge_frozen_call(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64) {
+    let e = g.pu[i + 2];
+    var ts: i64[>..] = [];
+    nested_targets(g, a, e, ts);
+    if ts.len == 0 {
+        return;
+    }
+    let k = names_var(g, a, ts, g.pu[i + 3], 0, 0, g.pu[i + 4]);
+    if k < 0 {
+        return;
+    }
+    var m: u8[>..] = [];
+    let holder = g.umsg[g.pu[i + 5]..g.pu[i + 5] + g.pu[i + 6]];
+    let n = a.nodes[k];
+    if n.pos >= a.nodes[e].pos && n.end <= a.nodes[e].end {
+        format(m, f"cannot use {src[n.pos..n.end]}: it is lent exclusively to {holder} (§9.6)");
+        error(g, n.pos, m);
+        return;
+    }
+    format(m, f"cannot call {callee_text(a, src, e)}: it uses {src[n.pos..n.end]}, which is lent exclusively to {holder} (§9.6)");
+    error(g, a.nodes[e].pos, m);
+}
+
+// The nested functions call e may run, and the block it is given.
+fn nested_targets(g: Prog&, a: hast::Ast&, e: i64, out: i64[>..]&) {
+    var ts: i64[>..] = [];
+    call_targets(g, e, ts);
+    for t in ts {
+        if g.fns[t].outer >= 0 {
+            out.push(t);
+        }
+    }
+    match a.nodes[e].e {
+        Call c => {
+            for f in 0..(if c.trailing >= 0 {
+                g.fns.len
+            } else {
+                0
+            }) {
+                if g.fns[f].blk >= 0 && g.fns[f].decl >= 0 && a.decls[g.fns[f].decl].pos == a.nodes[c.trailing].pos {
+                    out.push(f);
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+// Shrink sh of place r, of type rt, in the holder the reference parameter
+// pr's variable names: the holder used whole after it (or in its loop), or a
+// nested function called then, may read another part of it that refers into
+// r, where the function or its callers store one (need, held_field; §9.6).
+// Whether reported.
+fn holder_uses(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, r: i64, pr: i64, rt: i64, need: i64, nlo: i64, nhi: i64) -> bool {
+    let p = param_of(g, g.ndecl[pr]);
+    if p < 0 || sh.hst < need || g.nty[pr] < 0 {
+        return false;
+    }
+    let lp = wa_steps(g, a, r);
+    var up: i64[>..] = [];
+    if !views_beside(g, a, src, sh, settle(g, g.nty[pr]), rt, lp, excl up, g.ndecl[pr], -1, nlo, nhi) {
+        return false;
+    }
+    var m: u8[>..] = [];
+    let place = src[a.nodes[r].pos..a.nodes[r].end];
+    if sh.op == M_CALL {
+        format(m, f"cannot call {callee_name(g, a, src, sh)}, which shrinks {place}, while ");
+    } else {
+        format(m, f"cannot {op_text(sh.op)} {place} while ");
+    }
+    format(m, f"{src[a.nodes[pr].pos..a.nodes[pr].end]} is still used: a reference into it was stored there (§5.1, §9.6)");
+    let at = a.nodes[sh.node];
+    for k in nlo..nhi {
+        let n = a.nodes[k];
+        let later = runs_after(g, n.pos, at.end);
+        let in_loop = sh.from >= 0 && n.pos >= sh.from && n.pos < sh.to && !sh.leaves && n.pos < at.pos;
+        if !later && !in_loop {
+            continue;
+        }
+        var call = -1;
+        match n.e {
+            Ident _ => {
+                if g.nres[k] != R_LOCAL || k >= g.ndecl.len || g.ndecl[k] != g.ndecl[pr] || place_chain(g, a, k) != k || assigned_at(a, k, n.pos, n.end) {
+                    continue;
+                }
+            },
+            Call _ => {
+                var ts: i64[>..] = [];
+                nested_targets(g, a, k, ts);
+                if ts.len == 0 {
+                    continue;
+                }
+                call = k;
+            },
+            _ => {
+                continue;
+            }
+        }
+        if !in_loop && !views_beside(g, a, src, sh, settle(g, g.nty[pr]), rt, lp, excl up, g.ndecl[pr], n.pos, nlo, nhi) {
+            continue;
+        }
+        if call < 0 && sh.hst >= 4 {
+            error(g, at.pos, m);
+            return true;
+        }
+        // (PU_HELD, and PU_HELDCALL's, which a use in the call makes one)
+        let f0 = g.pu.len;
+        g.pu.push(if call < 0 {
+            PU_HELD
+        } else {
+            PU_HELDCALL
+        });
+        g.pu.push(0);
+        g.pu.push(at.pos);
+        g.pu.push(g.umsg.len);
+        g.pu.push(m.len);
+        g.pu.push(g.cur);
+        g.pu.push(p);
+        g.pu.push(if sh.hst >= 4 {
+            0
+        } else {
+            need
+        });
+        if call >= 0 {
+            g.pu.push(call);
+            g.pu.push(g.ndecl[pr]);
+            g.pu.push(r);
+            g.pu.push(rt);
+        }
+        g.pu[f0 + 1] = g.pu.len - f0;
+        g.umsg.append(m);
+        if call < 0 {
+            return false;
+        }
+    }
+    return false;
+}
+
+// Whether the nested functions the call runs read a part of the holder that
+// may refer into the place shrunk.
+fn held_call_reads(g: Prog&, a: hast::Ast&, i: i64) -> bool {
+    var ts: i64[>..] = [];
+    nested_targets(g, a, g.pu[i + 8], ts);
+    var set: i64[>..] = [];
+    for t in ts {
+        if !has(set, t) {
+            reach(g, a, t, set);
+        }
+    }
+    let lp = wa_steps(g, a, g.pu[i + 10]);
+    for f in set {
+        let first, n = fsum(g, a, f);
+        for j in 0..n {
+            let q = first + 3 * j;
+            if g.fs[q] != FS_UP || g.fs[q + 2] != g.pu[i + 9] {
+                continue;
+            }
+            let k = place_chain(g, a, g.fs[q + 1]);
+            if g.nty[k] < 0 {
+                continue;
+            }
+            let up = wa_steps(g, a, k);
+            var c = 0;
+            while c < up.len && c < lp.len && up[c] == lp[c] {
+                c++;
+            }
+            if c == lp.len {
+                continue;
+            }
+            let t = if g.nref[k] && k != g.fs[q + 1] {
+                mk(g, TK.Ref, g.nty[k], 0)
+            } else {
+                g.nty[k]
+            };
+            if views_owned(g, t, settle(g, g.pu[i + 11])) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Whether a part of a value of type t, at path at of holder h, other than
+// the place at path lp, may refer into storage of type rt, and is not
+// emptied before shrink sh (§5.1 emptied holders), nor, where use is given,
+// assigned whole between the two.
+fn views_beside(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, t: i64, rt: i64, lp: i64[>..]&, at: excl i64[>..]&, h: i64, use: i64, nlo: i64, nhi: i64) -> bool {
+    if t < 0 || at.len > 8 {
+        return false;
+    }
+    let u = g.types[settle(g, t)];
+    if u.k != TK.Struct {
+        return views_owned(g, t, rt) && !emptied_place(g, a, src, sh, excl at, t, h, nlo, nhi, 0);
+    }
+    let si = g.structs[u.a];
+    let n = at.len;
+    for i in 0..si.n {
+        let f = g.flds[si.first + i];
+        if !holds_view(g, settle(g, f.ty)) && g.types[settle(g, f.ty)].k != TK.Ref {
+            continue;
+        }
+        at.push(f.offset);
+        var on = n < lp.len;
+        for j in 0..n + 1 {
+            on = on && at[j] == lp[j];
+        }
+        let hit = if on && n + 1 == lp.len {
+            false
+        } else if on {
+            views_beside(g, a, src, sh, f.ty, rt, lp, excl at, h, use, nlo, nhi)
+        } else {
+            views_owned(g, settle(g, f.ty), rt) && !(use >= 0 && overwritten(g, a, at, h, a.nodes[sh.node].end, use, nlo, nhi)) && !emptied_place(g, a, src, sh, excl at, f.ty, h, nlo, nhi, 0)
+        };
+        at.resize(n);
+        if hit {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether field use k is what an assignment writes whole, or a `.=` rebinds:
+// no use of what it holds.
+fn overwritten_at(g: Prog&, a: hast::Ast&, k: i64, nlo: i64, nhi: i64) -> bool {
+    for j in nlo..nhi {
+        match a.nodes[j].e {
+            Assign x => {
+                if x.lhs.n == 1 && hast::at(a, x.lhs, 0) == k {
+                    return if g.nref[k] {
+                        x.op == htok::Kind.DotAssign
+                    } else {
+                        x.op == htok::Kind.Assign
+                    };
+                }
+            },
+            _ => {}
+        }
+    }
+    return false;
+}
+
+// Whether the place at path up of variable h is assigned whole, or rebound,
+// after position from on every way to the use at position to: by a statement
+// of a block that use is in (§9.6: a holder is live to the last use that may
+// still hold the borrow).
+fn overwritten(g: Prog&, a: hast::Ast&, up: i64[>..]&, h: i64, from: i64, to: i64, nlo: i64, nhi: i64) -> bool {
+    for j in nlo..nhi {
+        let n = a.nodes[j];
+        if n.pos > to || n.end <= to {
+            continue;
+        }
+        match n.e {
+            Block b => {
+                for i in 0..b.stmts.n {
+                    let st = hast::at(a, b.stmts, i);
+                    if a.nodes[st].pos < from || a.nodes[st].end > to {
+                        continue;
+                    }
+                    match a.nodes[st].e {
+                        Assign x => {
+                            if x.lhs.n != 1 {
+                                continue;
+                            }
+                            let l = hast::at(a, x.lhs, 0);
+                            let lr = place_root(a, l);
+                            if lr < 0 || lr >= g.ndecl.len || g.ndecl[lr] != h || l == lr || !overwritten_at(g, a, l, st, st + 1) || !owned_fields(g, a, l) {
+                                continue;
+                            }
+                            let lp = wa_steps(g, a, l);
+                            if fields_lead(lp, up) {
+                                return true;
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    return false;
+}
+
+// Whether place p is reached by fields alone, none before the last a
+// reference.
+fn owned_fields(g: Prog&, a: hast::Ast&, p: i64) -> bool {
+    var q = p;
+    while true {
+        match a.nodes[q].e {
+            Dot d => {
+                if g.nref[d.obj] && is_dot(a, d.obj) {
+                    return false;
+                }
+                q = d.obj;
+            },
+            Ident _ => {
+                return true;
+            },
+            _ => {
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+fn is_dot(a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e {
+        Dot _ => {
+            return true;
+        },
+        _ => {}
+    }
+    return false;
+}
+
+// Whether path x is path y, or one y goes on from.
+fn fields_lead(x: i64[>..]&, y: i64[>..]&) -> bool {
+    if x.len > y.len {
+        return false;
+    }
+    for i in 0..x.len {
+        if x[i] != y[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Shrink sh, in a block, of storage it captures, or names through a captured
+// reference: another variable it captures that may refer into that storage
+// is used after it there (§5.1, §7.6). Reported.
+fn captured_use(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, nlo: i64, nhi: i64) -> bool {
+    if g.cur < 0 || g.fns[g.cur].blk < 0 || sh.arr < 0 {
+        return false;
+    }
+    let fi = g.fns[g.cur];
+    var ty = -1;
+    for i in fi.snap_first..fi.snap_first + fi.snap_n {
+        let c = g.snaps[i];
+        if !c.fnv && c.ty >= 0 && ((!c.is_ref && c.name == sh.arr) || (c.is_ref && c.name == sh.arr && c.rname == c.name)) {
+            ty = settle(g, c.ty);
+            if g.types[ty].k == TK.Ref {
+                ty = settle(g, g.types[ty].a);
+            }
+        }
+    }
+    if sh.recv >= 0 && g.nty[strip_excl(a, sh.recv)] >= 0 {
+        ty = settle(g, g.nty[strip_excl(a, sh.recv)]);
+    }
+    if ty < 0 {
+        return false;
+    }
+    let at = a.nodes[sh.node];
+    for k in nlo..nhi {
+        let n = a.nodes[k];
+        if g.nres[k] != R_UPVAL || g.ncapture[k] < 0 {
+            continue;
+        }
+        match n.e {
+            Ident _ => {},
+            _ => {
+                continue;
+            }
+        }
+        let c = g.snaps[g.ncapture[k]];
+        if c.fnv || c.name == sh.arr || c.ty < 0 || !root_named(g, c, sh.arr) || (c.is_ref && !c.elem) {
+            continue;
+        }
+        let vt = if c.is_ref {
+            mk(g, TK.Ref, c.ty, 0)
+        } else {
+            settle(g, c.ty)
+        };
+        if !views_owned(g, vt, ty) {
+            continue;
+        }
+        let in_call = sh.op == M_CALL && n.pos >= at.pos && n.pos < at.end && !(n.pos >= sh.alo && n.pos < sh.ahi) && !in_scalar_arg(g, a, sh.node, n.pos, sh.alo);
+        let in_loop = sh.from >= 0 && a.toks[c.name].pos < sh.from && n.pos >= sh.from && n.pos < sh.to && !sh.leaves;
+        if in_call || in_loop || runs_after(g, n.pos, at.end) {
+            still_used(g, a, src, sh, c.name, 1);
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether one of variable s's roots is the variable declared at token x.
+fn root_named(g: Prog&, s: Scope, x: i64) -> bool {
+    if s.rname == x || s.rname2 == x {
+        return true;
+    }
+    var q = s.xr;
+    while q >= 0 {
+        if g.xroots[q + 1] == x {
+            return true;
+        }
+        q = g.xroots[q + 2];
+    }
+    return false;
+}

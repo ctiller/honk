@@ -1,0 +1,215 @@
+// An excl lend of a place while a let reference borrowed from storage that
+// overlaps it is live (language §9.6: "At an excl use, no other borrow whose
+// target overlaps it ... may be live, except the borrow through which the
+// use is made"), whatever the place's type.
+namespace hchk;
+import syntax.ast;
+import .types;
+import .places;
+import .indexing;
+import .postuse;
+import .roots;
+import .retroots;
+import .shrinks;
+import .wholeassign;
+import .frozen_borrows;
+import .fieldlend;
+import .nestlend;
+
+// Place x, lent excl at e: a shrink of kind M_LEND, held by each let
+// reference whose target overlaps x but those x is borrowed through.
+fn lend_overlaps(g: Prog&, a: hast::Ast&, e: i64, x: i64) {
+    if x < 0 {
+        return;
+    }
+    let p = unwrap_borrow(a, x);
+    if failed(g) || is_sliced(a, x) {
+        return;
+    }
+    var ps: i64[>..] = [];
+    var via: i64[>..] = [];
+    let pv = owned_steps(g, a, p, ps, via, 0);
+    note_overlaps(g, a, e, p, pv, ps, via);
+}
+
+// The same for place x, a path of captured variable h, in the body of a
+// nested function or block called at e.
+fn captured_overlaps(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, x: i64, h: i64) {
+    if x < 0 {
+        return;
+    }
+    let p = unwrap_borrow(a, x);
+    let pr = place_root(a, p);
+    if failed(g) || is_sliced(a, x) || pr < 0 || root_tok(a, pr) < 0 || name_text(a, src, root_tok(a, pr)) != name_text(a, src, g.scopes[h].name) {
+        return;
+    }
+    var ps: i64[>..] = [];
+    var via: i64[>..] = [];
+    var pv = var_steps(g, a, h, ps, via, 0);
+    if pv >= 0 && !named_steps(g, a, src, p, target_ty(g, g.scopes[h]), ps) {
+        pv = -1;
+    }
+    note_overlaps(g, a, e, p, pv, ps, via);
+}
+
+fn note_overlaps(g: Prog&, a: hast::Ast&, e: i64, p: i64, pv: i64, ps: i64[>..]&, via: i64[>..]&) {
+    if pv < 0 {
+        return;
+    }
+    let first = g.held.len;
+    for k in 0..g.scopes.len {
+        let s = g.scopes[k];
+        if !s.is_ref || s.fnv || s.mutable || s.name < 0 || s.rinit < 0 || has(via, s.name) {
+            continue;
+        }
+        let q = unwrap_borrow(a, s.rinit);
+        if !is_place(g, a, q) || is_sliced(a, s.rinit) {
+            continue;
+        }
+        var qs: i64[>..] = [];
+        var none: i64[>..] = [];
+        if owned_steps(g, a, q, qs, none, 0) != pv || !steps_meet(qs, ps) {
+            continue;
+        }
+        g.held.push(s.offset);
+        g.held.push(s.name);
+        while g.hwhy.len < g.held.len / 2 - 1 {
+            g.hwhy.push(0);
+        }
+        g.hwhy.push(9);
+    }
+    if g.held.len == first {
+        return;
+    }
+    g.shrinks.push(Shrink { node: e, op: M_LEND, arr: pv, from: g.loop_from, to: g.loop_to, first: first, n: (g.held.len - first) / 2, exits: g.returns_next, recv: p,
+        leaves: g.breaks_next && g.kblk == 0 });
+}
+
+// Whether borrow expression e takes a slice: of elements, no reference to
+// the place itself.
+fn is_sliced(a: hast::Ast&, e: i64) -> bool {
+    var y = e;
+    while true {
+        match a.nodes[y].e {
+            Excl x => {
+                y = x.expr;
+            },
+            Unary u => {
+                y = u.expr;
+            },
+            Slice _ => {
+                return true;
+            },
+            _ => {
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+// The variable (its declaration) whose storage place p is in and the steps
+// to p in it, onto steps: through the let references p starts at, named onto
+// via, each a place of its own; -1 where p goes through any other reference.
+fn owned_steps(g: Prog&, a: hast::Ast&, p: i64, steps: i64[>..]&, via: i64[>..]&, depth: i64) -> i64 {
+    let pr = path_var(g, a, p);
+    if pr < 0 || depth > 8 || g.nres[pr] != R_LOCAL || !is_place(g, a, p) {
+        return -1;
+    }
+    var y = p;
+    while y != pr {
+        if g.nref[y] {
+            return -1;
+        }
+        match a.nodes[y].e {
+            Dot d => {
+                if g.nres[y] != R_FIELD {
+                    return -1;
+                }
+                y = d.obj;
+            },
+            Index x => {
+                let t = g.nty[x.obj];
+                if t < 0 || (g.types[settle(g, t)].k != TK.Arr && g.types[settle(g, t)].k != TK.Array) {
+                    return -1;
+                }
+                y = x.obj;
+            },
+            _ => {
+                return -1;
+            }
+        }
+    }
+    let k = scope_of(g, pr);
+    if k < 0 {
+        return -1;
+    }
+    let base = var_steps(g, a, k, steps, via, depth);
+    if base >= 0 {
+        steps.append(wa_steps(g, a, p));
+    }
+    return base;
+}
+
+// What owned_steps gives for variable scopes[k] itself.
+fn var_steps(g: Prog&, a: hast::Ast&, k: i64, steps: i64[>..]&, via: i64[>..]&, depth: i64) -> i64 {
+    let s = g.scopes[k];
+    if s.is_ref && s.rinit >= 0 && !s.mutable {
+        let q = unwrap_borrow(a, s.rinit);
+        via.push(s.name);
+        if !is_place(g, a, q) || is_sliced(a, s.rinit) {
+            return -1;
+        }
+        return owned_steps(g, a, q, steps, via, depth + 1);
+    }
+    // (a var reference may be rebound)
+    return if s.is_ref && param_index(g, Root { depth: 0, name: s.name }) < 0 {
+        -1
+    } else {
+        s.name
+    };
+}
+
+// The steps of place p, a path of a variable of type ty owned by it, onto
+// steps; false where it is not one.
+fn named_steps(g: Prog&, a: hast::Ast&, src: const u8[:], p: i64, ty: i64, steps: i64[>..]&) -> bool {
+    if path_ty(g, a, src, p, ty) < 0 {
+        return false;
+    }
+    match a.nodes[p].e {
+        Dot d => {
+            if !named_steps(g, a, src, d.obj, ty, steps) {
+                return false;
+            }
+            let si = g.structs[g.types[path_ty(g, a, src, d.obj, ty)].a];
+            for i in 0..si.n {
+                if name_text(a, src, g.flds[si.first + i].name) == name_text(a, src, d.name) {
+                    steps.push(g.flds[si.first + i].offset);
+                    return true;
+                }
+            }
+            return false;
+        },
+        Index x => {
+            if !named_steps(g, a, src, x.obj, ty, steps) {
+                return false;
+            }
+            steps.push(-1);
+        },
+        _ => {}
+    }
+    return true;
+}
+
+// Whether two places of one variable overlap: one's steps lead to the
+// other's (an element may be any).
+fn steps_meet(x: i64[>..]&, y: i64[>..]&) -> bool {
+    var i = 0;
+    while i < x.len && i < y.len {
+        if x[i] != y[i] && x[i] != -1 && y[i] != -1 {
+            return false;
+        }
+        i++;
+    }
+    return true;
+}

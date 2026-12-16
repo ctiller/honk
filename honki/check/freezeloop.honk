@@ -1,0 +1,186 @@
+// A loop's next round and a local's excl lend (language §9.6): a use of what
+// is lent, after which the holder is used only in the round after, or which
+// runs while a lend the round before made still holds.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .places;
+import .wholeassign;
+import .fieldlend;
+
+// The assignments at source positions from..to that rebind freeze sh's
+// holder, ending its lend, and the names they assign.
+fn holder_stops(g: Prog&, a: hast::Ast&, sh: Shrink, from: i64, to: i64, nlo: i64, nhi: i64, stops: i64[>..]&, dests: i64[>..]&) {
+    for k in nlo..nhi {
+        match a.nodes[k].e {
+            Assign x => {
+                if x.lhs.n != 1 || a.nodes[k].pos < from || a.nodes[k].pos >= to {
+                    continue;
+                }
+                let l = hast::at(a, x.lhs, 0);
+                if sh.hp < 0 {
+                    if x.op == htok::Kind.DotAssign && g.nres[l] == R_LOCAL && g.naux[l] == sh.xoff {
+                        stops.push(k);
+                        dests.push(l);
+                    }
+                    continue;
+                }
+                let r = path_var(g, a, l);
+                var lp = wa_steps(g, a, l);
+                var hp = wa_steps(g, a, sh.hp);
+                if r >= 0 && g.nres[r] == R_LOCAL && g.naux[r] == sh.xoff && (x.op == htok::Kind.DotAssign || x.op == htok::Kind.Assign) && under(hp, lp) {
+                    stops.push(k);
+                    dests.push(r);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+// Whether a use at source position u of what freeze sh lends runs while the
+// holder, used at each of uses and rebound by each of stops, holds it and is
+// used after it, one of the two by way of the next round of a loop around u.
+fn frozen_round(g: Prog&, a: hast::Ast&, sh: Shrink, u: i64, uses: i64[>..]&, stops: i64[>..]&, nlo: i64, nhi: i64) -> bool {
+    if sh.arr < 0 {
+        return false;
+    }
+    let x = a.nodes[sh.node].end;
+    for j in nlo..nhi {
+        let lo, hi = loop_span(a, j);
+        if lo < 0 || u < lo || u >= hi || a.toks[sh.arr].pos >= lo {
+            continue;
+        }
+        var used = false;
+        for p in uses {
+            if p >= lo && p < hi {
+                used = true;
+            }
+        }
+        if !used {
+            continue;
+        }
+        let made = x > lo && x <= hi;
+        let held = x <= u && !rebound(a, stops, x, u, false, nlo, nhi);
+        let again = made && !leaves_loop(a, x, j, lo, hi, nlo, nhi) && !rebound(a, stops, x, hi - 1, true, nlo, nhi) && !rebound(a, stops, lo, u, false, nlo, nhi);
+        if !held && !again {
+            continue;
+        }
+        let next = !leaves_loop(a, u, j, lo, hi, nlo, nhi) && !rebound(a, stops, u, hi - 1, true, nlo, nhi);
+        for p in uses {
+            if p < lo || p >= hi {
+                continue;
+            }
+            if again && p > u && !rebound(a, stops, u, p, false, nlo, nhi) {
+                return true;
+            }
+            if next && !rebound(a, stops, lo, p, false, nlo, nhi) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// What each round of loop j runs, as its source positions; -1 for no loop.
+fn loop_span(a: hast::Ast&, j: i64) -> i64, i64 {
+    let hi = a.nodes[j].end;
+    match a.nodes[j].e {
+        While w => {
+            return a.nodes[w.cond].pos, hi;
+        },
+        Loop l => {
+            return a.nodes[l.body].pos, hi;
+        },
+        For f => {
+            return a.nodes[f.body].pos, hi;
+        },
+        _ => {}
+    }
+    return -1, -1;
+}
+
+// Whether one of assignments stops, done between source positions p and q,
+// runs whenever what is at q does, by way of p; with round, q is the end of
+// p's round, which a continue comes to from anywhere.
+fn rebound(a: hast::Ast&, stops: i64[>..]&, p: i64, q: i64, round: bool, nlo: i64, nhi: i64) -> bool {
+    for k in stops {
+        let s = a.nodes[k];
+        if s.end <= p || s.end > q || (round && continue_in(a, p, s.pos, nlo, nhi)) {
+            continue;
+        }
+        if runs_before(a, k, q) || runs_before(a, k, p) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether what follows source position p in loop j (its rounds at lo..hi)
+// always leaves the loop, by a return or a break of its own.
+fn leaves_loop(a: hast::Ast&, p: i64, j: i64, lo: i64, hi: i64, nlo: i64, nhi: i64) -> bool {
+    for b in nlo..nhi {
+        if a.nodes[b].pos < lo || a.nodes[b].pos > p || a.nodes[b].end < p || a.nodes[b].end > hi {
+            continue;
+        }
+        match a.nodes[b].e {
+            Block x => {
+                for i in 0..x.stmts.n + 1 {
+                    let s = if i < x.stmts.n {
+                        hast::at(a, x.stmts, i)
+                    } else {
+                        x.tail
+                    };
+                    if s >= 0 && a.nodes[s].pos >= p && exits_loop(a, s, j, nlo, nhi) && !continue_in(a, p, a.nodes[s].pos, nlo, nhi) {
+                        return true;
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Whether statement s is a return, or a break of loop j.
+fn exits_loop(a: hast::Ast&, s: i64, j: i64, nlo: i64, nhi: i64) -> bool {
+    match a.nodes[s].e {
+        Return _ => {
+            return true;
+        },
+        Break _ => {},
+        _ => {
+            return false;
+        },
+    }
+    var best = -1;
+    for q in nlo..nhi {
+        let around = match a.nodes[q].e {
+            While _ => true,
+            Loop _ => true,
+            For _ => true,
+            Block x => x.keyword,
+            _ => false,
+        };
+        if around && a.nodes[q].pos <= a.nodes[s].pos && a.nodes[q].end >= a.nodes[s].end && (best < 0 || a.nodes[q].end - a.nodes[q].pos < a.nodes[best].end - a.nodes[best].pos) {
+            best = q;
+        }
+    }
+    return best == j;
+}
+
+// Whether a continue is between source positions p and q.
+fn continue_in(a: hast::Ast&, p: i64, q: i64, nlo: i64, nhi: i64) -> bool {
+    for k in nlo..nhi {
+        match a.nodes[k].e {
+            Continue => {
+                if a.nodes[k].pos >= p && a.nodes[k].pos < q {
+                    return true;
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}

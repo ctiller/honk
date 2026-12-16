@@ -20,7 +20,10 @@ import .rterms;
 import .frozen;
 import .wholeassign;
 import .condlend;
-import .exclhold; import .retroots;
+import .exclhold;
+import .fieldlend;
+import .overlap;
+import .retroots;
 
 // An excl lend of a call's argument while another argument reaches the
 // same storage (§9.6). Another argument lending a variable that holds
@@ -77,8 +80,8 @@ fn lend_conflict(g: Prog&, a: hast::Ast&, src: const u8[:], args: hast::List, n:
     return false;
 }
 
-// The excl lends a local's initializer makes (`excl x`, in a branch or a
-// field): each an excl use of x, judged as a shrink is (§9.6).
+// The excl lends a value stored makes (`excl x`, or in a branch): each an
+// excl use of x, judged as a shrink is (§9.6).
 fn note_lends(g: Prog&, a: hast::Ast&, e: i64) {
     if e < 0 { return; }
     match a.nodes[e].e {
@@ -86,11 +89,11 @@ fn note_lends(g: Prog&, a: hast::Ast&, e: i64) {
             let n = g.shrinks.len;
             note_shrink(g, a, e, x.expr, M_LEND);
             if g.shrinks.len > n { g.shrinks[n].recv = x.expr; }
+            lend_overlaps(g, a, e, x.expr);
         },
         If x => { note_lends(g, a, x.then_b); note_lends(g, a, x.else_b); },
         Block b => { note_lends(g, a, b.tail); },
-        StructLit s => { for i in 0..s.inits.n { note_lends(g, a, a.inits[hast::at(a, s.inits, i)].val); } },
-        _ => {},
+        _ => {},   // (a literal's fields' as each is checked, fieldlend.honk)
     }
 }
 
@@ -121,55 +124,48 @@ fn note_freeze(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, init: i64, nam
         _ => {},
     }
     var r1 = Root { depth: -1, name: -2 };
-    var r2 = Root { depth: -1, name: -2 };
     if excl_ref && excl_result(g, init) {
-        // A call's excl result keeps the lend of every argument it may be
-        // rooted in live while the result is (§9.7 Returns): one lent
-        // excl to a parameter whose target may be or hold, by value or
-        // through a reference, what the result names (§9.2).
-        match a.nodes[init].e {
-            Call c => {
-                let fi = g.fns[g.naux[init]];
-                let extra = if c.args.n < fi.n { fi.n - c.args.n } else { 0 };   // (a receiver)
-                let rt = settle(g, g.types[fi.ret].a);
-                for i in 0..c.args.n {
-                    let v = hast::at(a, c.args, i);
-                    if !is_excl(a, v) || !is_place(g, a, strip_excl(a, v)) || i + extra >= fi.n { continue; }
-                    let pt = g.types[settle(g, g.pinfo[fi.first + extra + i].ty)];
-                    if pt.k == TK.Ref && pt.a >= 0 && !may_hold(g, pt.a, rt, 0) { continue; }
-                    let o = owner(g, a, strip_excl(a, v));
-                    let t = local_at(g, o);
-                    if t >= 0 {
-                        g.shrinks.push(Shrink { node: e, op: M_FREEZE, arr: name, from: g.loop_from, to: g.loop_to, first: g.held.len, n: 0, exits: false,
-                            xoff: off, t1: t, n1: o.name, t2: -1, n2: -2 });
-                    }
-                }
-            },
-            _ => {},
-        }
+        freeze_call(g, a, e, init, name, off);
         return;
     } else if excl_ref {
         freeze_ref_paths(g, a, e, init, name, off);
         if branch_place(g, a, init) { freeze_branches(g, a, e, init, name, off); return; }
         else if is_place(g, a, strip_excl(a, init)) { r1 = owner(g, a, strip_excl(a, init)); }
     } else {
-        match a.nodes[init].e {
-            StructLit s => {
-                for i in 0..s.inits.n {
-                    let v = a.inits[hast::at(a, s.inits, i)].val;
-                    if v < 0 || !is_excl(a, v) { continue; }
-                    let o = owner(g, a, strip_excl(a, v));
-                    if r1.name == -2 { r1 = o; } else { r2 = o; }
-                }
-            },
-            _ => {},
-        }
+        freeze_ref_paths(g, a, e, init, name, off);
+        var xs: i64[>..] = [];
+        held_lends(a, init, xs);
+        for x in xs { freeze_one(g, e, name, off, owner(g, a, strip_excl(a, x))); }
+        return;
     }
-    let t1 = local_at(g, r1);
-    let t2 = local_at(g, r2);
-    if t1 < 0 && t2 < 0 { return; }
-    g.shrinks.push(Shrink { node: e, op: M_FREEZE, arr: name, from: g.loop_from, to: g.loop_to, first: g.held.len, n: 0, exits: false,
-        xoff: off, t1: t1, n1: r1.name, t2: t2, n2: r2.name });
+    freeze_one(g, e, name, off, r1);
+}
+
+// Call init's excl result bound to holder name (at offset off) at e: it
+// keeps the lend of every argument it may be rooted in live while the
+// result is (§9.7 Returns): one lent excl to a parameter whose target may be
+// or hold, by value or through a reference, what the result names (§9.2).
+fn freeze_call(g: Prog&, a: hast::Ast&, e: i64, init: i64, name: i64, off: i64) {
+    match a.nodes[init].e {
+        Call c => {
+            let fi = g.fns[g.naux[init]];
+            let extra = if c.args.n < fi.n { fi.n - c.args.n } else { 0 };   // (a receiver)
+            let rt = settle(g, g.types[fi.ret].a);
+            for i in 0..c.args.n {
+                let v = hast::at(a, c.args, i);
+                if !is_excl(a, v) || !is_place(g, a, strip_excl(a, v)) || i + extra >= fi.n { continue; }
+                let pt = g.types[settle(g, g.pinfo[fi.first + extra + i].ty)];
+                if pt.k == TK.Ref && pt.a >= 0 && !may_hold(g, pt.a, rt, 0) { continue; }
+                let o = owner(g, a, strip_excl(a, v));
+                let t = local_at(g, o);
+                if t >= 0 {
+                    g.shrinks.push(Shrink { node: e, op: M_FREEZE, arr: name, from: g.loop_from, to: g.loop_to, first: g.held.len, n: 0, exits: false,
+                        xoff: off, t1: t, n1: o.name, t2: -1, n2: -2 });
+                }
+            }
+        },
+        _ => {},
+    }
 }
 
 // The frame offset of the local (not a reference) root r names, or -1.
@@ -223,6 +219,7 @@ fn note_call_shrinks(g: Prog&, a: hast::Ast&, e: i64, fi: FnInfo, recv: i64, arg
             }
             comp_call_shrinks(g, a, e, x, px, fi.name);
         }
+        if pt.k == TK.Ref && pt.b == 3 { lend_overlaps(g, a, e, x); }
     }
 }
 

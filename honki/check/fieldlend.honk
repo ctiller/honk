@@ -1,0 +1,704 @@
+// Excl lends held in fields (language §9.6): a literal's field lending a
+// place excl against the borrows its other fields hold, and a holder's
+// field rebound to such a lend (`p.y .= excl a`), an excl use of the place
+// and a borrow of it while the holder may still use that field.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .expr;
+import .places;
+import .roots;
+import .retroots;
+import .shrinks;
+import .lend;
+import .frozen;
+import .frozen_borrows;
+import .wholeassign;
+import .capstate_returns;
+import .linear;
+import .optional;
+
+// The excl lends value e holds: its own, a branch's, or one of its fields'
+// or elements', as their Excl nodes.
+fn held_lends(a: hast::Ast&, e: i64, out: i64[>..]&) {
+    if e < 0 {
+        return;
+    }
+    match a.nodes[e].e {
+        Excl _ => {
+            out.push(e);
+        },
+        If x => {
+            held_lends(a, x.then_b, out);
+            held_lends(a, x.else_b, out);
+        },
+        Match m => {
+            for i in 0..m.arms.n {
+                held_lends(a, a.arms[hast::at(a, m.arms, i)].body, out);
+            }
+        },
+        Block b => {
+            held_lends(a, b.tail, out);
+        },
+        StructLit s => {
+            for i in 0..s.inits.n {
+                held_lends(a, a.inits[hast::at(a, s.inits, i)].val, out);
+            }
+        },
+        ArrayLit l => {
+            for i in 0..l.elems.n {
+                held_lends(a, hast::at(a, l.elems, i), out);
+            }
+        },
+        _ => {},
+    }
+}
+
+// The variable place p is a path of, as its identifier, or -1.
+fn path_var(g: Prog&, a: hast::Ast&, p: i64) -> i64 {
+    let pr = place_root(a, p);
+    if pr < 0 {
+        return -1;
+    }
+    match a.nodes[pr].e {
+        Ident _ => {
+            return pr;
+        },
+        _ => {}
+    }
+    return -1;
+}
+
+// Whether the storage places v and p name may overlap: paths of one
+// variable that meet, or storage one reaches through a reference the other
+// is rooted in (§9.2), of a type that may be or hold the other's.
+fn places_overlap(g: Prog&, a: hast::Ast&, v: i64, p: i64, depth: i64) -> bool {
+    let vr = path_var(g, a, v);
+    let pr = path_var(g, a, p);
+    if vr < 0 || pr < 0 || depth > 8 {
+        return false;
+    }
+    if wa_id(g, vr) != -1 && wa_id(g, vr) == wa_id(g, pr) {
+        return paths_meet(g, a, v, p);
+    }
+    let vk = scope_of(g, vr);
+    let pk = scope_of(g, pr);
+    // (a let reference to a place: that place)
+    for side in 0..2 {
+        let k = if side == 0 {
+            vk
+        } else {
+            pk
+        };
+        let e = if side == 0 {
+            v
+        } else {
+            p
+        };
+        let er = if side == 0 {
+            vr
+        } else {
+            pr
+        };
+        if k < 0 || e != er || !g.scopes[k].is_ref || g.scopes[k].rinit < 0 {
+            continue;
+        }
+        let q = unwrap_borrow(a, g.scopes[k].rinit);
+        if is_place(g, a, q) && path_var(g, a, q) >= 0 && g.nty[q] >= 0 && g.types[settle(g, g.nty[q])].k != TK.Slice {
+            return if side == 0 {
+                places_overlap(g, a, q, p, depth + 1)
+            } else {
+                places_overlap(g, a, v, q, depth + 1)
+            };
+        }
+    }
+    let vo = owner(g, a, v);
+    let po = owner(g, a, p);
+    var hit = vo.name >= 0 && vo.name == po.name && vo.depth == po.depth;
+    if !hit && vk >= 0 && po.name >= 0 && (g.scopes[vk].is_ref || v != vr) {
+        hit = rooted_in(g, g.scopes[vk], po);
+    }
+    if !hit && pk >= 0 && vo.name >= 0 && (g.scopes[pk].is_ref || p != pr) {
+        hit = rooted_in(g, g.scopes[pk], vo);
+    }
+    if !hit || g.nty[v] < 0 || g.nty[p] < 0 {
+        return hit;
+    }
+    let vt = pointee_ty(g, g.nty[v]);
+    let pt = pointee_ty(g, g.nty[p]);
+    return holds_value(g, vt, pt, 0) || holds_value(g, pt, vt, 0);
+}
+
+fn pointee_ty(g: Prog&, t0: i64) -> i64 {
+    let t = settle(g, t0);
+    return if g.types[t].k == TK.Ref || g.types[t].k == TK.Opt {
+        settle(g, g.types[t].a)
+    } else {
+        t
+    };
+}
+
+// Whether value v, held where a value of type want goes (-1 unknown), keeps
+// a borrow that may overlap place p (§9.2, §9.6).
+fn value_borrows(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, want: i64, p: i64) -> bool {
+    if v < 0 {
+        return false;
+    }
+    match a.nodes[v].e {
+        StructLit s => {
+            for i in 0..s.inits.n {
+                let fi = a.inits[hast::at(a, s.inits, i)];
+                if value_borrows(g, a, src, fi.val, cap_sfield_ty(g, a, src, g.nty[v], s.ty, fi.name, i), p) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        ArrayLit l => {
+            let et = if want >= 0 && (is_arr(g, settle(g, want)) || g.types[settle(g, want)].k == TK.Array || g.types[settle(g, want)].k == TK.Slice) {
+                g.types[settle(g, want)].a
+            } else {
+                -1
+            };
+            for i in 0..l.elems.n {
+                if value_borrows(g, a, src, hast::at(a, l.elems, i), et, p) {
+                    return true;
+                }
+            }
+            return value_borrows(g, a, src, l.fill, et, p);
+        },
+        If x => {
+            return value_borrows(g, a, src, x.then_b, want, p) || value_borrows(g, a, src, x.else_b, want, p);
+        },
+        Match m => {
+            for i in 0..m.arms.n {
+                if value_borrows(g, a, src, a.arms[hast::at(a, m.arms, i)].body, want, p) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        Block b => {
+            return value_borrows(g, a, src, b.tail, want, p);
+        },
+        ProofBy x => {
+            return value_borrows(g, a, src, x.expr, want, p);
+        },
+        Excl x => {
+            return places_overlap(g, a, x.expr, p, 0);
+        },
+        Unary u => {
+            return u.op == htok::Kind.BitAnd && places_overlap(g, a, u.expr, p, 0);
+        },
+        Slice x => {
+            let ot = if g.nty[x.obj] >= 0 {
+                settle(g, g.nty[x.obj])
+            } else {
+                -1
+            };
+            if ot >= 0 && (g.types[ot].k == TK.Slice || ot == g.t_str) {
+                return value_borrows(g, a, src, x.obj, ot, p);
+            }
+            return places_overlap(g, a, x.obj, p, 0);
+        },
+        Call _ => {
+            if !g.nref[v] && !holds_view(g, g.nty[v]) {
+                return false;
+            }
+            let o = owner(g, a, p);
+            let r1, r2 = call_roots(g, a, v, ref_result_ty(g, a, v, g.nty[v]));
+            return o.name >= 0 && ((r1.name == o.name && r1.depth == o.depth) || (r2.name == o.name && r2.depth == o.depth));
+        },
+        _ => {},
+    }
+    if g.nty[v] < 0 || !is_place(g, a, v) {
+        return false;
+    }
+    let t = settle(g, g.nty[v]);
+    let wk = if want >= 0 {
+        g.types[settle(g, want)].k
+    } else {
+        TK.Unit
+    };
+    if g.nborrow[v] || ((wk == TK.Ref || wk == TK.Opt) && g.types[t].k != TK.Opt) {
+        return places_overlap(g, a, v, p, 0);
+    }
+    if wk == TK.Slice && (is_arr(g, t) || g.types[t].k == TK.Array) {
+        return places_overlap(g, a, v, p, 0);
+    }
+    // A holder: what any of its records roots it in.
+    let vr = path_var(g, a, v);
+    let k = if vr >= 0 {
+        scope_of(g, vr)
+    } else {
+        -1
+    };
+    let o = owner(g, a, p);
+    if k < 0 || o.name < 0 || g.nty[p] < 0 || !holds_view(g, t) || !rooted_in(g, g.scopes[k], o) {
+        return false;
+    }
+    return may_refer(g, t, pointee_ty(g, g.nty[p]), 0);
+}
+
+// Whether a value of type h may hold a reference or view that storage of
+// type x, or what is in it or holds it, may be the target of.
+fn may_refer(g: Prog&, h: i64, x: i64, depth: i64) -> bool {
+    if h < 0 || depth > 8 {
+        return false;
+    }
+    let u = g.types[settle(g, h)];
+    match u.k {
+        Ref => {
+            return holds_value(g, u.a, x, 0) || holds_value(g, x, u.a, 0) || may_refer(g, u.a, x, depth + 1);
+        },
+        Opt => {
+            return holds_value(g, u.a, x, 0) || holds_value(g, x, u.a, 0) || may_refer(g, u.a, x, depth + 1);
+        },
+        Slice => {
+            return holds_value(g, u.a, x, 0) || holds_value(g, x, u.a, 0) || may_refer(g, u.a, x, depth + 1);
+        },
+        Str => {
+            return holds_value(g, x, g.t_u8, 0);
+        },
+        Array => {
+            return may_refer(g, u.a, x, depth + 1);
+        },
+        Arr => {
+            return may_refer(g, u.a, x, depth + 1);
+        },
+        Struct => {
+            let s = g.structs[u.a];
+            for i in 0..s.n {
+                if may_refer(g, g.flds[s.first + i].ty, x, depth + 1) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        _ => {},
+    }
+    return holds_view(g, settle(g, h));
+}
+
+// Field inits[at] of literal e, of type ft, just checked, against the
+// fields before it: an excl lend it holds is an excl use of a place no
+// earlier field's borrow may overlap (§5.1 rule 1), and one an earlier
+// field holds freezes its target for this one (§9.6). Reported.
+fn field_lends(g: Prog&, a: hast::Ast&, src: const u8[:], inits: hast::List, at: i64, s: SInfo, ft: i64) {
+    if failed(g) {
+        return;
+    }
+    let fi = a.inits[hast::at(a, inits, at)];
+    var mine: i64[>..] = [];
+    held_lends(a, fi.val, mine);
+    if mine.len > 0 {
+        note_lends(g, a, fi.val);
+    }
+    for j in 0..at {
+        let f0 = a.inits[hast::at(a, inits, j)];
+        if f0.val < 0 || f0.expansion >= 0 {
+            continue;
+        }
+        var theirs: i64[>..] = [];
+        held_lends(a, f0.val, theirs);
+        for x in theirs {
+            let p = strip_excl(a, x);
+            if frozen_use(g, a, src, f0.val, fi.val, p, f0.name) {
+                return;
+            }
+            if value_borrows(g, a, src, fi.val, ft, p) {
+                var m: u8[>..] = [];
+                format(m, f"cannot use {src[a.nodes[fi.val].pos..a.nodes[fi.val].end]}: it may refer into {src[a.nodes[p].pos..a.nodes[p].end]}, which is lent exclusively to {name_text(a, src, f0.name)} (§9.6)");
+                error(g, a.nodes[fi.val].pos, m);
+                return;
+            }
+        }
+        if mine.len == 0 {
+            continue;
+        }
+        var t0 = -1;
+        for q in 0..s.n {
+            if same_name(a, src, g.flds[s.first + q].name, f0.name) {
+                t0 = g.flds[s.first + q].ty;
+            }
+        }
+        for x in mine {
+            let p = strip_excl(a, x);
+            if value_borrows(g, a, src, f0.val, t0, p) {
+                var m: u8[>..] = [];
+                format(m, f"cannot lend {src[a.nodes[p].pos..a.nodes[p].end]} exclusively: {name_text(a, src, f0.name)}, evaluated earlier in the literal, may refer into it (§5.1, §9.6)");
+                error(g, a.nodes[x].pos, m);
+                return;
+            }
+        }
+    }
+}
+
+// `l .= r` (assignment e), r holding an excl lend: an excl use of each place
+// lent (§9.6).
+fn rebind_lends(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, l: i64, r: i64) {
+    if failed(g) {
+        return;
+    }
+    let mark = g.shrinks.len;
+    note_lends(g, a, r);
+    assigned_lends(g, a, src, e, l, r, mark);
+}
+
+// Assignment e put value r, whose excl lends are shrinks[mark..], in place
+// l: the lends are excl uses no borrow the rest of l's variable keeps may
+// be live at, and freeze what they lend while l may still be used (§9.6).
+fn assigned_lends(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, l: i64, r: i64, mark: i64) {
+    let hr = path_var(g, a, l);
+    let hk = if hr >= 0 {
+        scope_of(g, hr)
+    } else {
+        -1
+    };
+    if hk < 0 || failed(g) {
+        return;
+    }
+    let name = g.scopes[hk].name;
+    let off = g.scopes[hk].offset;
+    let top = g.shrinks.len;
+    for i in mark..top {
+        let sh = g.shrinks[i];
+        if sh.op != M_LEND || sh.recv < 0 {
+            continue;
+        }
+        if hr == l {
+            g.shrinks[i].xoff = off;
+        }
+        // The holder itself: one of the storage by its other fields.
+        let keeps = hr != l && other_field_borrows(g, a, src, e, l, name, off, sh.recv);
+        var seen = false;
+        for c in 0..sh.n {
+            if g.held[sh.first + 2 * c + 1] == name {
+                seen = true;
+                g.held[sh.first + 2 * c] = if keeps {
+                    off
+                } else {
+                    -1000000
+                };
+            }
+        }
+        if keeps && !seen && sh.first + 2 * sh.n == g.held.len {
+            g.held.push(off);
+            g.held.push(name);
+            while g.hwhy.len < g.held.len / 2 - 1 {
+                g.hwhy.push(0);
+            }
+            g.hwhy.push(2);
+            g.shrinks[i].n++;
+        }
+    }
+    var xs: i64[>..] = [];
+    held_lends(a, r, xs);
+    for x in xs {
+        freeze_place(g, a, e, strip_excl(a, x), name, off, if hr == l {
+            -1
+        } else {
+            l
+        });
+    }
+    if hr == l && xs.len == 0 && g.scopes[hk].is_ref && excl_result(g, r) {
+        freeze_call(g, a, e, r, name, off);
+    }
+}
+
+// Place p, lent excl at e to local holder name (at frame offset off; to
+// its place at, or -1 for the holder itself), frozen while that holds it:
+// as a path of its variable, and whole what a reference variable it goes
+// through names (§9.6).
+fn freeze_place(g: Prog&, a: hast::Ast&, e: i64, p: i64, name: i64, off: i64, at: i64) {
+    let pr = path_var(g, a, p);
+    if pr < 0 || !is_place(g, a, p) || g.nres[pr] != R_LOCAL {
+        return;
+    }
+    let k = scope_of(g, pr);
+    if k < 0 {
+        return;
+    }
+    g.shrinks.push(Shrink { node: e, op: M_FREEZE, arr: name, from: g.loop_from, to: g.loop_to, first: g.held.len, n: 0, exits: false,
+        xoff: off, t1: g.scopes[k].offset, n1: g.scopes[k].name, t2: -1, n2: -2, q1: p, hp: at });
+    if !g.scopes[k].is_ref {
+        return;
+    }
+    let o = owner(g, a, p);
+    let t = local_at(g, o);
+    if t >= 0 {
+        g.shrinks.push(Shrink { node: e, op: M_FREEZE, arr: name, from: g.loop_from, to: g.loop_to, first: g.held.len, n: 0, exits: false,
+            xoff: off, t1: t, n1: o.name, t2: -1, n2: -2, hp: at });
+    }
+}
+
+// Whether holder name (a local at frame offset off) keeps, in a field
+// other than place l, a borrow that may overlap place p at assignment e:
+// by any value its literal gave it or a store before e put there, one
+// joining another (§9.2), none dropped but by a reference-free one no
+// branch skips (§5.1 "Emptied holders"); a store after e in a loop around
+// both is read as written.
+fn other_field_borrows(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, l: i64, name: i64, off: i64, p: i64) -> bool {
+    var h = Holding { e: e, name: name, off: off, p: p, target: wa_steps(g, a, l) };
+    // (the declaration, and the assignments its instance's nodes hold)
+    var top = a.nodes.len;
+    var init = -1;
+    var dty = -1;
+    for k in 0..a.nodes.len {
+        match a.nodes[k].e {
+            VarDecl v => {
+                if v.names.n != 1 || hast::at(a, v.names, 0) != name {
+                    continue;
+                }
+                if k > e {
+                    top = k;
+                    break;
+                }
+                h.lo = k + 1;
+                dty = g.nty[k];
+                init = if v.inits.n == 1 {
+                    hast::at(a, v.inits, 0)
+                } else {
+                    -1
+                };
+            },
+            _ => {},
+        }
+    }
+    h.hi = top;
+    var prefix: i64[>..] = [];
+    if init >= 0 && part_borrows(g, a, src, h, init, dty, excl prefix, a.nodes[init].pos) {
+        return true;
+    }
+    for k in h.lo..top {
+        match a.nodes[k].e {
+            Assign x => {
+                if x.lhs.n != 1 || x.rhs.n != 1 || k == e {
+                    continue;
+                }
+                let d = hast::at(a, x.lhs, 0);
+                let v = hast::at(a, x.rhs, 0);
+                let dr = path_var(g, a, d);
+                if dr < 0 {
+                    continue;
+                }
+                if a.nodes[k].pos >= a.nodes[e].pos {
+                    if x.op == htok::Kind.DotAssign && dr != d && g.loop_from >= 0 && a.nodes[k].pos >= g.loop_from && a.nodes[k].pos < g.loop_to && a.toks[name].pos < g.loop_from && names_same(a, src, dr, name) && !same_text(a, src, d, l) && names_text_of(a, src, v, p) {
+                        return true;
+                    }
+                    continue;
+                }
+                if g.nres[dr] != R_LOCAL || g.naux[dr] != off || dr >= g.ndecl.len || g.ndecl[dr] != name {
+                    continue;
+                }
+                var at = wa_steps(g, a, d);
+                if part_borrows(g, a, src, h, v, g.nty[d], excl at, a.nodes[k].pos) {
+                    return true;
+                }
+            },
+            _ => {},
+        }
+    }
+    // (a store another call made into it: what its record says)
+    let k = scope_by_name(g, name);
+    return k >= 0 && g.scopes[k].stored && rooted_in(g, g.scopes[k], owner(g, a, p));
+}
+
+// What other_field_borrows asks of: local holder name (at frame offset
+// off), whose field at path target assignment e rebinds to a lend of place
+// p; the nodes after its declaration, nodes[lo..hi].
+struct Holding {
+    e: i64,
+    name: i64,
+    off: i64,
+    p: i64,
+    lo: i64 = 0,
+    hi: i64 = 0,
+    target: i64[>..],
+}
+
+// Whether value v, stored (at source position pos) at the path at of
+// holder h, keeps a borrow that may overlap h.p anywhere but at the path
+// h.target, and that no store before h.e empties.
+fn part_borrows(g: Prog&, a: hast::Ast&, src: const u8[:], h: Holding&, v: i64, want: i64, at: excl i64[>..]&, pos: i64) -> bool {
+    if under(at, h.target) {
+        return false;
+    }   // (what h.e overwrites)
+    match a.nodes[v].e {
+        StructLit s => {
+            for i in 0..s.inits.n {
+                let fi = a.inits[hast::at(a, s.inits, i)];
+                let ft = cap_sfield_ty(g, a, src, g.nty[v], s.ty, fi.name, i);
+                at.push(field_step(g, a, src, g.nty[v], fi.name));
+                let hit = part_borrows(g, a, src, h, fi.val, ft, excl at, pos);
+                at.pop();
+                if hit {
+                    return true;
+                }
+            }
+            return false;
+        },
+        _ => {},
+    }
+    return value_borrows(g, a, src, v, want, h.p) && !emptied_after(g, a, h, at, pos);
+}
+
+// Whether a store of null, after source position pos and on every path to
+// h.e, empties holder h's path at (§5.1 "Emptied holders").
+fn emptied_after(g: Prog&, a: hast::Ast&, h: Holding&, at: i64[>..]&, pos: i64) -> bool {
+    for k in h.lo..h.hi {
+        match a.nodes[k].e {
+            Assign x => {
+                if x.lhs.n != 1 || x.rhs.n != 1 || a.nodes[k].pos <= pos || a.nodes[k].pos >= a.nodes[h.e].pos || !is_null(a, hast::at(a, x.rhs, 0)) {
+                    continue;
+                }
+                let d = hast::at(a, x.lhs, 0);
+                let dr = path_var(g, a, d);
+                if dr < 0 || g.nres[dr] != R_LOCAL || g.naux[dr] != h.off {
+                    continue;
+                }
+                var sd = wa_steps(g, a, d);
+                if same_steps(sd, at) && runs_before(a, k, a.nodes[h.e].pos) {
+                    return true;
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// The step (wa_steps) of field name of struct type t, or -2.
+fn field_step(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, name: i64) -> i64 {
+    if t < 0 || g.types[settle(g, t)].k != TK.Struct {
+        return -2;
+    }
+    let s = g.structs[g.types[settle(g, t)].a];
+    for i in 0..s.n {
+        if same_name(a, src, g.flds[s.first + i].name, name) {
+            return g.flds[s.first + i].offset;
+        }
+    }
+    return -2;
+}
+
+// Whether path x is path y or leads on from it.
+fn under(x: i64[>..]&, y: i64[>..]&) -> bool {
+    if x.len < y.len {
+        return false;
+    }
+    for i in 0..y.len {
+        if x[i] != y[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn same_steps(x: i64[>..]&, y: i64[>..]&) -> bool {
+    return x.len == y.len && under(x, y);
+}
+
+// Whether statement k, written before source position at, runs whenever
+// what is there does: the innermost block or match arm holding k holds it,
+// or is a block that always runs with the statement it is in.
+fn runs_before(a: hast::Ast&, k: i64, at: i64) -> bool {
+    var s = k;
+    while true {
+        let lo = a.nodes[s].pos;
+        let hi = a.nodes[s].end;
+        var b = -1;
+        for j in 0..a.nodes.len {
+            match a.nodes[j].e {
+                Block _ => {
+                    if j != s && a.nodes[j].pos <= lo && a.nodes[j].end >= hi && (b < 0 || a.nodes[j].end - a.nodes[j].pos < a.nodes[b].end - a.nodes[b].pos) {
+                        b = j;
+                    }
+                },
+                _ => {},
+            }
+        }
+        for m in a.arms {
+            if m.body == s {
+                return false;
+            }
+        }
+        if b < 0 {
+            return false;
+        }
+        if a.nodes[b].pos <= at && at < a.nodes[b].end {
+            return true;
+        }
+        if !always_runs(a, b) {
+            return false;
+        }
+        s = b;
+    }
+    return false;
+}
+
+// Whether block b runs, to its end but for a return, whenever the block
+// statement it is in does: that statement itself, or an argument of the call
+// that is the statement.
+fn always_runs(a: hast::Ast&, b: i64) -> bool {
+    match a.nodes[b].e {
+        Block x => {
+            if x.keyword {
+                return false;
+            }
+        },
+        _ => {}
+    }
+    if is_stmt(a, b) {
+        return true;
+    }
+    for j in 0..a.nodes.len {
+        match a.nodes[j].e {
+            Call c => {
+                for i in 0..c.args.n {
+                    if hast::at(a, c.args, i) == b {
+                        return is_stmt(a, j);
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    return false;
+}
+
+// Whether node e is a statement of a block, or its value.
+fn is_stmt(a: hast::Ast&, e: i64) -> bool {
+    for j in 0..a.nodes.len {
+        match a.nodes[j].e {
+            Block x => {
+                if x.tail == e {
+                    return true;
+                }
+                for i in 0..x.stmts.n {
+                    if hast::at(a, x.stmts, i) == e {
+                        return true;
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    return false;
+}
+
+fn names_same(a: hast::Ast&, src: const u8[:], k: i64, name: i64) -> bool {
+    return src[a.nodes[k].pos..a.nodes[k].end] == name_text(a, src, name);
+}
+
+fn same_text(a: hast::Ast&, src: const u8[:], x: i64, y: i64) -> bool {
+    return src[a.nodes[x].pos..a.nodes[x].end] == src[a.nodes[y].pos..a.nodes[y].end];
+}
+
+// Whether value v is a path of the variable place p is, as written.
+fn names_text_of(a: hast::Ast&, src: const u8[:], v: i64, p: i64) -> bool {
+    let vr = place_root(a, strip_excl(a, v));
+    let pr = place_root(a, p);
+    return vr >= 0 && pr >= 0 && same_text(a, src, vr, pr);
+}

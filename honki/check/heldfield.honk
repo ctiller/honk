@@ -18,18 +18,20 @@ import .wholeassign;
 import .postuse;
 import .runorder;
 import .gsholder;
+import .capuse;
 
 // A shrink of a field of a holder: another field of the same holder that
 // may hold a reference or slice into the shrunk elements, read after it
 // (or in its loop), is still used (§5.1 rule 4, §9.6: the target holds
 // what it stores). Reported.
 fn held_field(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, nlo: i64, nhi: i64) -> bool {
-    if sh.recv < 0 || sh.op == M_LEND || sh.op == M_CALL { return false; }
+    if sh.recv < 0 { return false; }
     let r = strip_excl(a, sh.recv);
     let pr = place_root(a, r);
     if pr < 0 || pr == r || pr >= g.ndecl.len || g.ndecl[pr] < 0 { return false; }
     let rt = g.nty[r];
-    if rt < 0 { return false; }
+    // (a stored view never points into a grow-shrink array's elements, §5.2)
+    if rt < 0 || gs_alone(g, settle(g, rt)) { return false; }
     let lp = wa_steps(g, a, r);
     // (through a reference field, the shrunk storage is what the holder's
     // records name; else the holder's own)
@@ -37,23 +39,27 @@ fn held_field(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, nlo: i64, n
     var q = r;
     while q != pr { match a.nodes[q].e { Dot d => { thru = thru || g.nref[q]; q = d.obj; }, Index x => { q = x.obj; }, _ => { q = pr; } } }
     let need = if thru { 2 } else { 3 };
-    let end = effective(g, a.nodes[sh.node].end);
     for k in nlo..nhi {
         match a.nodes[k].e { Dot _ => {}, _ => { continue; } }
         if g.nres[k] != R_FIELD || g.nty[k] < 0 { continue; }
         let pos = a.nodes[k].pos;
-        let later = effective(g, pos) > end;
+        let later = runs_after(g, pos, a.nodes[sh.node].end);
         let in_loop = sh.from >= 0 && pos >= sh.from && pos < sh.to && !sh.leaves && pos < a.nodes[sh.node].pos;
         if !later && !in_loop { continue; }
+        // (one its loop runs again before the shrink: what is emptied after the
+        // shrink is not on every path to it, §5.1 "Emptied holders")
+        let again = in_loop || (sh.from >= 0 && pos >= sh.from && pos < sh.to && !sh.leaves);
         let v = wa_chain(a, g, k);
         if v < 0 || v >= g.ndecl.len || g.ndecl[v] != g.ndecl[pr] { continue; }
         let ut = if g.nref[k] { mk(g, TK.Ref, g.nty[k], 0) } else { g.nty[k] };
         if !views_owned(g, ut, settle(g, rt)) { continue; }
+        // (nor a field assigned whole, or rebound: what it held is gone)
+        if overwritten_at(g, a, k, nlo, nhi) { continue; }
         // (not the array shrunk, nor a part of it)
         let up = wa_steps(g, a, k);
         var i = 0;
         while i < up.len && i < lp.len && up[i] == lp[i] { i++; }
-        if i == up.len || i == lp.len || sh.hst < need || emptied(g, a, src, sh, k, g.ndecl[pr], nlo, nhi) { continue; }
+        if i == up.len || i == lp.len || sh.hst < need || emptied(g, a, src, sh, k, g.ndecl[pr], nlo, nhi) || (!again && overwritten(g, a, up, g.ndecl[pr], a.nodes[sh.node].end, pos, nlo, nhi)) { continue; }
         // The holder's field there, which holds it: a reference to a
         // slice (7) or to what holds views (8), else a view of it (2).
         var d = k;
@@ -62,12 +68,16 @@ fn held_field(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, nlo: i64, n
         let why = if rk == 1 { 7 } else if rk == 2 { 8 } else { 2 };
         var m: u8[>..] = [];
         // (a local holder is named as its holders are, §5.1 rule 4)
-        if g.nref[pr] { format(m, f"cannot {op_text(sh.op)} {src[a.nodes[r].pos..a.nodes[r].end]} while {src[a.nodes[d].pos..a.nodes[d].end]} is still used{why_text(why)} (§5.1, §9.6)"); }
+        if g.nref[pr] || sh.op == M_LEND || sh.op == M_CALL {
+            if sh.op == M_CALL { format(m, f"cannot call {callee_name(g, a, src, sh)}, which {if sh.inexact { "may shrink" } else { "shrinks" }} {src[a.nodes[r].pos..a.nodes[r].end]}, while "); }
+            else { format(m, f"cannot {op_text(sh.op)} {src[a.nodes[r].pos..a.nodes[r].end]}{if sh.op == M_LEND { " exclusively" } else { "" }} while "); }
+            format(m, f"{src[a.nodes[d].pos..a.nodes[d].end]} is still used{why_text(why)} (§5.1, §9.6)");
+        }
         else { format(m, f"cannot {op_text(sh.op)} {shrunk_text(a, src, sh)} while {src[a.nodes[pr].pos..a.nodes[pr].end]} is still used{why_text(why)} (§5.1)"); }
         // A reference parameter's holder holds what its callers stored
         // there, known once every call is checked (§9.5 read-back rule 3).
         let p = param_of(g, g.ndecl[pr]);
-        if p >= 0 {
+        if p >= 0 && sh.hst < 4 {
             let at = g.pu.len;
             g.pu.push(7); g.pu.push(0); g.pu.push(a.nodes[sh.node].pos); g.pu.push(g.umsg.len); g.pu.push(m.len); g.pu.push(g.cur); g.pu.push(p); g.pu.push(need);   // (PU_HELD)
             g.pu[at + 1] = g.pu.len - at;
@@ -77,7 +87,7 @@ fn held_field(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, nlo: i64, n
         error(g, a.nodes[sh.node].pos, m);
         return true;
     }
-    return false;
+    return holder_uses(g, a, src, sh, r, pr, settle(g, rt), need, nlo, nhi);
 }
 
 // Whether holder use k reads only a field of it that holds no reference

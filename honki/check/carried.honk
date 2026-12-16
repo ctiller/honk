@@ -21,8 +21,11 @@ import .formats;
 import .heldfield;
 import .loopjudge;
 import .frozen;
+import .freezeloop;
+import .fieldlend;
 import .wholeassign;
 import .runorder;
+import .capuse;
 
 // Whether resize sh, made under append, shrinks back to a recorded
 // length (§5.2): its argument is a `let` initialized to the length of the
@@ -145,39 +148,52 @@ fn names(a: hast::Ast&, src: const u8[:], e: i64, nm: const u8[:]) -> bool {
 // directly while the holder is still used after it (§9.6).
 fn judge_freeze(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, from: i64, to: i64, nlo: i64, nhi: i64) {
     let start = a.nodes[sh.node].end;
-    // Rebinding the holder ends its lend.
-    var stop = to;
-    for k in nlo..nhi {
-        match a.nodes[k].e {
-            Assign x => {
-                if x.op != htok::Kind.DotAssign || x.lhs.n != 1 || a.nodes[k].pos < start || a.nodes[k].pos >= stop { continue; }
-                let l = hast::at(a, x.lhs, 0);
-                if g.nres[l] == R_LOCAL && g.naux[l] == sh.xoff { stop = a.nodes[k].pos; }
-            },
-            _ => {},
-        }
-    }
+    // Rebinding the holder ends its lend, where nothing skips it.
+    var stops: i64[>..] = [];
+    var dests: i64[>..] = [];
+    holder_stops(g, a, sh, start, to, nlo, nhi, stops, dests);
+    var rstops: i64[>..] = [];
+    var rdests: i64[>..] = [];
+    holder_stops(g, a, sh, from, to, nlo, nhi, rstops, rdests);
     var last = -1;
+    var uses: i64[>..] = [];   // (its uses anywhere, for a loop's next round)
     for k in nlo..nhi {
         let n = a.nodes[k];
-        if n.pos < start || n.pos >= stop || g.nres[k] != R_LOCAL || g.naux[k] != sh.xoff { continue; }
-        match n.e { Ident _ => { let u = effective(g, held_until(a, k, n.pos, nlo, nhi)); if u > last { last = u; } }, _ => {} }
+        if n.pos < from || n.pos >= to || g.nres[k] != R_LOCAL || g.naux[k] != sh.xoff || has(rdests, k) { continue; }
+        match n.e { Ident _ => {
+            if sh.hp >= 0 && use_place(g, a, k, sh.hp, nlo, nhi) < 0 { continue; }
+            let u = held_until(a, k, n.pos, nlo, nhi);
+            uses.push(u);
+            if n.pos >= start && !ended(a, stops, n.pos) && (last < 0 || runs_after(g, u, last)) { last = u; }
+        }, _ => {} }
     }
-    if last < 0 { return; }
+    let nl = if sh.hp < 0 { nested_last(g, a, src, sh, sh.arr, from, to, nlo, nhi) } else { -1 };
+    if nl >= 0 { uses.push(nl); if !ended(a, stops, nl) && (last < 0 || runs_after(g, nl, last)) { last = nl; } }
+    if uses.len == 0 { return; }
     for k in nlo..nhi {
         let n = a.nodes[k];
-        if n.pos < start || effective(g, n.pos) >= last || g.nres[k] != R_LOCAL { continue; }
-        if g.naux[k] != sh.t1 && g.naux[k] != sh.t2 { continue; }
+        if n.pos < from || n.pos >= to { continue; }
+        match n.e { Ident _ => { if g.nres[k] != R_LOCAL || (g.naux[k] != sh.t1 && g.naux[k] != sh.t2) { continue; } }, Call _ => {}, _ => { continue; } }
+        if (last < 0 || n.pos < start || !runs_after(g, last, n.pos) || ended(a, stops, n.pos)) && !frozen_round(g, a, sh, n.pos, uses, rstops, nlo, nhi) { continue; }
+        frozen_call(g, a, src, sh, k);
         match n.e { Ident _ => {}, _ => { continue; } }
-        // (a path lent of a reference variable: a use of the path, an
-        // ancestor or a descendant, not of a disjoint sibling, §9.6)
+        // (a path lent of a variable: a use of the path, an ancestor or a
+        // descendant, not of a disjoint sibling, §9.6)
         let u = if sh.q1 >= 0 && g.naux[k] == sh.t1 { use_place(g, a, k, sh.q1, nlo, nhi) } else { k };
         if u < 0 { continue; }
+        let holder = if sh.hp >= 0 { src[a.nodes[sh.hp].pos..a.nodes[sh.hp].end] } else { name_text(a, src, sh.arr) };
         var m: u8[>..] = [];
-        format(m, f"cannot use {src[a.nodes[u].pos..a.nodes[u].end]}: it is lent exclusively to {name_text(a, src, sh.arr)}");
+        format(m, f"cannot use {src[a.nodes[u].pos..a.nodes[u].end]}: it is lent exclusively to {holder}");
         error(g, n.pos, m);
         return;
     }
+}
+
+// Whether one of assignments stops, before source position at, rebinds the
+// holder whenever what is there runs.
+fn ended(a: hast::Ast&, stops: i64[>..]&, at: i64) -> bool {
+    for k in stops { if a.nodes[k].end <= at && runs_before(a, k, at) { return true; } }
+    return false;
 }
 
 // Where a use k (at pos) of a holder stops holding: the end of a call it
@@ -253,7 +269,8 @@ fn loop_carried(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, mark: i64) {
             let why = g.hwhy[first / 2 + c];
             var known = false;
             for q in 0..sh.n { if g.held[sh.first + 2 * q + 1] == name { known = true; } }
-            if known || a.toks[name].pos >= lo { continue; }
+            // (nor the variable the lend is bound to, which drops what it held)
+            if known || a.toks[name].pos >= lo || (sh.op == M_LEND && sh.xoff == off) { continue; }
             // Where the body names it last after the shrink: the store; and
             // whether the next iteration reads it before the shrink.
             var at = -1;
@@ -398,6 +415,12 @@ fn scope_by_name(g: Prog&, tok: i64) -> i64 {
 // Whether a nested function that names holder `name` is called after
 // shrink sh: its call uses it (§5.1 liveness).
 fn nested_use(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, name: i64, from: i64, to: i64, nlo: i64, nhi: i64) -> bool {
+    return nested_last(g, a, src, sh, name, from, to, nlo, nhi) >= 0;
+}
+
+// Where the last such call is, or -1.
+fn nested_last(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, name: i64, from: i64, to: i64, nlo: i64, nhi: i64) -> i64 {
+    var last = -1;
     let nm = name_text(a, src, name);
     // (a call shrinking through a nested function: that call too)
     let after = if sh.op == M_CALL { a.nodes[sh.node].pos } else { a.nodes[sh.node].end };
@@ -418,14 +441,14 @@ fn nested_use(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, name: i64, 
                 let fname = name_text(a, src, f.name.tok);
                 for j in nlo..nhi {
                     let n = a.nodes[j];
-                    if n.pos < after || n.pos >= to || (n.pos >= dn.pos && n.pos < dn.end) { continue; }
-                    match n.e { Call c => { match a.nodes[c.callee].e { Ident _ => { if text_of(a, src, c.callee) == fname { return true; } }, _ => {} } }, _ => {} }
+                    if (n.pos < after && !runs_after(g, n.pos, a.nodes[sh.node].end)) || n.pos >= to || (n.pos >= dn.pos && n.pos < dn.end) { continue; }
+                    match n.e { Call c => { match a.nodes[c.callee].e { Ident _ => { if text_of(a, src, c.callee) == fname && (last < 0 || runs_after(g, n.pos, last)) { last = n.pos; } }, _ => {} } }, _ => {} }
                 }
             },
             _ => {},
         }
     }
-    return false;
+    return last;
 }
 
 // Whether nested function declaration d binds the variable named nm by a
