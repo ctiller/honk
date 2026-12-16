@@ -219,6 +219,15 @@ fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
     let map = instance.emission_map;
     let mapped = lit && map.texture >= 0;
     let maps = instance.maps;
+    let normal_mapped = lit && has_normal_map(maps);
+    var normal_image: f32[4] = [0; 4];
+    if normal_mapped {
+        let row, ok = map_row(scene, batch, ChannelMap { texture: maps.normal_texture }, precision);
+        if !ok {
+            return -1;
+        }
+        normal_image = [row[0], row[1], row[2], maps.normal_scale];
+    }
     let channels = lit && (maps.roughness.texture >= 0 || maps.metallic.texture >= 0 || maps.ao.texture >= 0);
     var descriptors: f32[4][3] = [[0; 4]; 3];
     if channels {
@@ -264,6 +273,9 @@ fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
     }
     if channels {
         extra += 4; by runtime_check()
+    }
+    if normal_mapped {
+        extra += 1; by runtime_check()
     }
     if uses_vertex_options(vertex) {
         extra += 2; by runtime_check()
@@ -353,6 +365,9 @@ fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
                 mode = mode | 16384u32;
             }
         }
+        if normal_mapped {
+            mode = mode | 32768u32;
+        }
         // The UV2 detail layer enables the shared secondary transform.
         if map.detail_uv2 && (mode & 18432u32) != 0u32 {
             mode = mode | 4096u32;
@@ -409,6 +424,9 @@ fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
                 batch.data.append(descriptors);
                 batch.data.push([maps.ao_light_affect, 0, 0, 0]);
             }
+            if normal_mapped {
+                batch.data.push(normal_image);
+            }
             var first = 0;
             while first < lights.count {
                 var addresses: f32[4] = [0; 4];
@@ -434,15 +452,21 @@ fn append_surface(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instanc
     append_geometry(scene, batch, instance, model, view, precision, scene.mesh_surfaces[index] by runtime_check(), lights)
 }
 
-fn vertex_normal(scene: const canvas::SceneTree&, mesh: MeshSurface, i: i64) -> f32[3] / { canvas::TransformMath } {
+fn vertex_frame(scene: const canvas::SceneTree&, mesh: MeshSurface, i: i64, mapped: bool) -> f32[3], f32[4] / { canvas::TransformMath } {
     let index = mesh.first_attribute + i by runtime_check();
     if mesh.compression.enabled {
         let p = scene.mesh_positions16[mesh.first_vertex + i] by runtime_check();
         let axis = scene.mesh_axes[index] by runtime_check();
         let n, t = expand_frame(decode_direction(unpack_pair(axis)), p[3]);
-        return n;
+        return n, t;
     }
-    decode_direction(unpack_pair((scene.mesh_attributes[index] by runtime_check()).normal))
+    let attr = scene.mesh_attributes[index] by runtime_check();
+    let tangent: f32[4] = if mapped {
+        unpack_tangent(attr.tangent)
+    } else {
+        [0; 4]
+    };
+    return decode_direction(unpack_pair(attr.normal)), tangent;
 }
 
 fn append_geometry(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instance: MeshInstance3D,
@@ -451,6 +475,7 @@ fn append_geometry(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
     let both = instance.cull == CullMode.Disabled;
     let lit = instance.shading != Shading.Unshaded;
     let growing = instance.vertex.grow && instance.vertex.grow_amount != 0;
+    let mapped = lit && has_normal_map(instance.maps);
     if (lit || growing) && !mesh.has_normal {
         return false;
     }
@@ -522,18 +547,24 @@ fn append_geometry(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
             color = scene.mesh_colors[mesh.first_color + i] by runtime_check();
         }
         var normal: f32[3] = [0; 3];
+        var tangent: f32[4] = [0; 4];
         if lit || growing {
-            normal = vertex_normal(scene, mesh, i);
+            let n, t = vertex_frame(scene, mesh, i, mapped);
+            normal = n;
+            tangent = t;
             if flip_normal {
                 normal = mul(normal, -1);
+                tangent[3] = -tangent[3];
             }
         }
-        batch.vertices.push(MeshVertex { point: p, slot: vertex_slot, uv: uv, color: color, normal: normal, uv2: uv2 });
+        batch.vertices.push(MeshVertex { point: p, slot: vertex_slot, uv: uv, color: color, normal: normal, uv2: uv2, tangent: tangent });
     }
     // Front and back copies use one clockwise pipeline.
     for i in 0..back_offset {
         var back = batch.vertices[base + i] by runtime_check();
         back.normal = mul(back.normal, -1);
+        // Godot reverses the geometric normal after forming the binormal.
+        back.tangent[3] = -back.tangent[3];
         if growing {
             back.slot = back.slot | 0x10000000u32;
         }
@@ -561,8 +592,8 @@ fn append_geometry(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
             batch.indices.append([a + shift, c + shift, b + shift]);
         }
     }
-    if lit && instance.roughness < 1 && lights.count != 0 {
-        return prepare_gradients(batch, first_index, slot, mesh.compression);
+    if lit && (instance.roughness < 1 || instance.maps.roughness.texture >= 0) && lights.count != 0 {
+        return prepare_gradients(batch, first_index, slot, mesh.compression, mapped);
     }
     true
 }
@@ -633,8 +664,9 @@ fn render_scene(shaders: canvas::Shaders, scene: canvas::SceneTree&, width: u32,
         graphics::VertexAttribute { location: 3, offset: 24, format: graphics::VertexFormat.Rgba8Unorm },
         graphics::VertexAttribute { location: 4, offset: 28, format: graphics::VertexFormat.Float3 },
         graphics::VertexAttribute { location: 5, offset: 40, format: graphics::VertexFormat.Float2 },
+        graphics::VertexAttribute { location: 6, offset: 48, format: graphics::VertexFormat.Float4 },
     ];
-    let vertices = graphics::VertexStream { data: bytes_of(batch.vertices), stride: 48, attributes: attributes };
+    let vertices = graphics::VertexStream { data: bytes_of(batch.vertices), stride: 64, attributes: attributes };
     let indices = graphics::IndexStream { data: bytes_of(batch.indices), format: graphics::IndexFormat.Uint32 };
     let params = [projection];
     let draw = graphics::Draw { width: width, height: height,

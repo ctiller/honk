@@ -34,6 +34,26 @@ material takes roughness and metallic directly from the texture and
 uses a specular strength of 0.5. Without a texture, roughness and
 metallic are both one.
 
+## Tangent-space normals
+
+On either material set `normal_enabled = true` and assign a PNG to
+`normal_texture`. It uses UV1, the shared filter and repeat settings.
+The [Honk shader](../../ports/godot/mesh_normals.honk) expands linear
+red and green to signed X and Y and reconstructs positive Z, ignoring
+blue and alpha. It blends the interpolated normal toward the mapped
+direction by `normal_scale` (default one, supported range −16 to 16)
+before normalizing. When enabled with no texture or with `null`,
+the default red and green are 128/255, so large scales can still
+tilt the normal. Unshaded surfaces ignore the map.
+
+The vertex shader transforms the tangent, signed binormal and normal
+individually. A back face reverses the geometric normal and preserves
+the tangent and binormal. For the roughness limiter,
+[interpolation planes](../../ports/godot/mesh_gradients.honk) reconstruct
+the frame and UV of the adjacent pixel along each axis. This takes
+nine storage rows and three extra vertices per nondegenerate triangle
+when a light is paired and roughness is below one or has a texture.
+
 ## Honk
 
 Set `MeshInstance3D.maps` to a [spatial::MaterialMaps](../../ports/godot/node_3d.honk).
@@ -43,6 +63,9 @@ Assigning an occlusion texture enables it. Set `ao_light_affect` and
 `ao_on_uv2` on the maps and the shared UV2 transform on `emission_map`.
 For packed input use the same ID with channels `Green`, `Blue` and `Red`
 respectively and set both material multipliers to one.
+Set `normal_texture` to a scene texture ID to enable normal mapping
+and `normal_scale` to control its strength. For the default normal
+texture, leave the ID at −1 and set `normal_enabled`.
 
 The [batch](../../ports/godot/mesh_textures.honk) stores one linear
 copy per texture ID. Using the same PNG as albedo or emission also
@@ -58,3 +81,21 @@ selectors, external materials and UV2 transforms. Four specular scenes
 differed by one grayscale code at 64 pixels on Iris Xe and 92 pixels
 on GeForce in total. Alpha matched throughout. These measurements apply
 to the comparison scenes only.
+
+Of 60 [normal and roughness scenes](../../ports/godot/normal_cases.py),
+48 matched exactly on Iris Xe and 53 on GeForce, including both tangent signs on
+ordinary and compressed meshes, the default texture at scale 16 and
+the shifted normal and roughness pair. On Iris Xe 216 pixels differed
+by one code, 202 in grayscale and 14 in red on an emissive grid.
+On GeForce 29 pixels differed by one code and a single point-lit
+pixel differed by two (40 versus 38). The comparison caps differences
+per scene and requires matching alpha and coverage. Interpolation,
+half-precision lighting and the roughness limiter can give larger
+differences on other inputs.
+
+When the light and view both graze a surface, the half-precision
+GGX visibility reciprocal can overflow. With the light cosine clamped
+to zero, Iris Xe can resolve the pixel to black even with emission.
+The emissive grid checks this behavior. The roughness pair and a
+sphere without a normal map exercise the limiter with the scalar
+roughness left at one.

@@ -23,6 +23,9 @@ def write_images(work):
     image("knee", 1, 1, lambda x, y: (9, 10, 11, 255))
     image("transfer", 16, 16, lambda x, y: (x + 16 * y,) * 3 + (255,))
     image("channels", 4, 2, lambda x, y: (64 * x, 32 + 128 * y + 24 * x, 255 - 32 * (x + 3 * y), 255 - 64 * x))
+    slopes = [(128, 128), (255, 128), (128, 255), (255, 255), (64, 96), (0, 128), (128, 0), (176, 208)]
+    image("slopes", 4, 2, lambda x, y: (*slopes[4 * y + x], 255, 255))
+    image("other", 4, 2, lambda x, y: (*slopes[4 * y + x], 37 * x, 64 + 64 * y))
 
 
 def add_albedo(work, corpus):
