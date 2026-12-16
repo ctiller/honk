@@ -31,7 +31,7 @@ different depths. `a` outlives `s`, so nothing here reads ended storage.
 The words "or with `=` on a slice variable, whose view it replaces,
 declared type or not" entered the text with e6d1b4f3b. That commit wrote in
 its questions' recommended picks and recorded them as rulings; this one
-(Q45, `docs/design/open-questions-decided-2.md` at 3c18b6e) had no recorded
+(Q45 in the question list at commit 3c18b6e, since deleted) had no recorded
 answer. Before that commit the sentence covered only `.=`.
 
 Question: does a declared slice type exempt a variable from the same-depth
