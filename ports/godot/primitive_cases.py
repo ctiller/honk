@@ -140,6 +140,10 @@ def geometry(corpus, data):
                 raise AssertionError(f"bad surface count in {label}")
             for i in range(surfaces):
                 r, g, b, cull = read("<3fI")
+                if label.startswith("material-implicit"):
+                    if cull != 0x80000000:
+                        raise AssertionError("expected mobile fallback material")
+                    cull = 0
                 if cull > 2 or not all(0 <= x <= 1 for x in (r, g, b)):
                     raise AssertionError(f"bad material in {label}")
                 if key < resources:
