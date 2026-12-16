@@ -120,6 +120,21 @@ sRGB `emission` with `emission_energy_multiplier` in [0, 65504].
 In Honk, set `emission` and `emission_energy` directly. Without lights
 only emission contributes. Unshaded surfaces ignore both.
 
+Set `emission_texture` to an RGBA8 PNG. Its RGB uses the
+[albedo sampler](godot_mesh.md#materials) and ignores alpha.
+`emission_operator` combines the two linear colors by addition (0,
+default) or multiplication (1) before applying energy. A missing
+texture contributes black. In Honk set `MeshInstance3D.emission_map`
+to a `spatial::EmissionMap` with a scene texture ID in `texture` and
+`operation` set to `EmissionOperator.Add` or `EmissionOperator.Multiply`.
+
+By default emission follows albedo UVs, including particle atlas
+selection. Set `emission_on_uv2` (`on_uv2`) to use secondary UVs,
+which start at zero if absent. Godot applies `uv2_scale` and
+`uv2_offset` only with `detail_uv_layer = 1`. In Honk set `detail_uv2`
+and supply `scale` and `offset` on the map. Detail textures and
+triplanar sampling are unsupported.
+
 The [mesh shaders](../../ports/godot/mesh_shaders.honk) support nonuniform
 scale, signed direct lighting and [screen-space roughness limiting](../../ports/godot/mesh_gradients.honk).
 Highlights can shift near silhouettes. On a smooth black quad under

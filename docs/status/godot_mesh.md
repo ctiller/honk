@@ -132,10 +132,12 @@ py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-godot.exe --godot buil
 The [mesh comparison](../../ports/godot/mesh_3d_fingerprint.py) uses Godot
 4.7.2 mobile, `honkc --trust=unverified` and `spirv-val` on Windows x64.
 On Intel Iris Xe and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`,
-2,187 programmatic surface readbacks and 992 packed scene traces matched
-exactly. Traces include surface names and arrays, shared mesh IDs, active
-albedo RGB, culling and a flag for the built-in fallback. Of 1,384 offscreen
-48×32 RGBA8 frames, 1,344 matched exactly on Iris Xe and 1,345 on GeForce.
+2,187 surface readbacks and 1,139 packed scene traces matched exactly.
+Traces include surface names and arrays, shared mesh IDs, active albedo RGB,
+culling and a fallback flag. Of 1,531 offscreen 48×32 RGBA8 frames,
+1,491 matched exactly on Iris Xe and 1,493 on GeForce.
+The filtered midtone frame and all 147 [emission cases](../../ports/godot/emission_cases.py)
+matched exactly, including both UV sets and all 256 grayscale codes.
 All 236 [vertex transform and bounds cases](../../ports/godot/billboard_cases.py)
 matched exactly, including 36 frustum aspect comparisons.
 All 161 [visibility parent frames](../../ports/godot/visibility_cases.py)
@@ -148,11 +150,10 @@ different lights and scenes with 257 local lights of one type.
 All 126 [distance cases](../../ports/godot/distance_cases.py) matched
 exactly, including off-axis lights, zero-length fades, layer edits and camera walks
 that revisit the same visibility margin from both directions.
-Fourteen scenes use [Godot-saved meshes](../../ports/godot/save_mesh_cases.gd),
+32 scenes use [Godot-saved meshes](../../ports/godot/save_mesh_cases.gd),
 including [mixed compression, repeated dictionary keys and indices 65,535
 and 65,536](../../ports/godot/saved_cases.py).
-The filtered midtone frame also matched exactly on Iris Xe. GeForce
-differed by one code in 610 RGB channels. In four additional curved
+In four curved
 [directional lighting cases](../../ports/godot/directional_cases.py),
 123 RGB channels on Iris Xe and 180 on GeForce differed by one code.
 Of 51 [positional light cases](../../ports/godot/local_light_cases.py),

@@ -189,6 +189,25 @@ fn sampler_linear(code: u32) -> f32 / { canvas::ColorMath } {
     ((entry << 2u32) | (entry >> 12u32)) / 65535.0f32
 }
 
+// Use the finest power-of-two scale that fits the mantissa.
+verified(abortfree) fn sampler_units(peak: f32, finest: f32, limit: f32) -> f32 / {} {
+    var units = finest;
+    while units > 1.0f32 && peak * units >= limit {
+        units = units * 0.5f32;
+    }
+    units
+}
+
+// The GeForce profile shares an exponent across each group of eight
+// sRGB codes. Round to eight significant bits at the group's maximum,
+// with a minimum step of 2^-14.
+fn grouped_linear(code: u32, linear: f32) -> f32 / { canvas::ColorMath } {
+    let peak = canvas::gradient_linear((code | 7u32) / 255.0f32);
+    let units = sampler_units(peak, 16384.0f32, 256.0f32);
+    let rounded: f32 = (linear * units + 0.5f32) as! u32;
+    rounded / units
+}
+
 // Encode mobile RGB10 and decode vertex and sampler sRGB8.
 // The table is shared across the entire draw.
 fn color_table(batch: SurfaceBatch&) -> bool / { canvas::ColorMath } {
@@ -205,7 +224,12 @@ fn color_table(batch: SurfaceBatch&) -> bool / { canvas::ColorMath } {
             } else {
                 0.0f32
             };
-            batch.data.push([value, linear, sampled, 0]);
+            let grouped = if code < 256 {
+                grouped_linear(code as! u32, linear)
+            } else {
+                0.0f32
+            };
+            batch.data.push([value, linear, sampled, grouped]);
         }
     }
     true
@@ -220,11 +244,14 @@ fn albedo_channel(batch: const SurfaceBatch&, value: f32, precision: ColorPrecis
     if precision == ColorPrecision.Fraction8 {
         row[2]
     } else {
-        row[1]
+        row[3]
     }
 }
 
-fn albedo_offset(scene: const canvas::SceneTree&, batch: SurfaceBatch&, id: i64, precision: ColorPrecision) -> i64 / { canvas::ColorMath } {
+fn color_texture_offset(scene: const canvas::SceneTree&, batch: SurfaceBatch&, id: i64, precision: ColorPrecision) -> i64 / { canvas::ColorMath } {
+    if !valid_color_texture(scene, id) {
+        return -1;
+    }
     batch.textures.resize(scene.textures.len, -1) by runtime_check();
     let previous = batch.textures[id] by runtime_check();
     if previous >= 0 {
@@ -316,15 +343,21 @@ fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
         }
     }
     let varying = lit || image.texture >= 0 || instance.vertex_color_use_as_albedo || instance.albedo_is_linear;
+    let map = instance.emission_map;
+    let mapped = lit && map.texture >= 0;
     var offset = 0;
+    var emission_offset = 0;
     if varying {
         if !color_table(batch) {
             return -1;
         }
         if image.texture >= 0 {
-            offset = albedo_offset(scene, batch, image.texture, precision);
+            offset = color_texture_offset(scene, batch, image.texture, precision);
         }
-        if offset < 0 {
+        if mapped {
+            emission_offset = color_texture_offset(scene, batch, map.texture, precision);
+        }
+        if offset < 0 || emission_offset < 0 {
             return -1;
         }
     }
@@ -341,6 +374,9 @@ fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
         0
     };
     let vertex = instance.vertex;
+    if mapped {
+        extra += 2; by runtime_check()
+    }
     if uses_vertex_options(vertex) {
         extra += 2; by runtime_check()
     }
@@ -406,13 +442,26 @@ fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
         var mode: u32 = 0;
         if image.texture >= 0 {
             extent = (scene.textures[image.texture] by runtime_check()).image;
-            mode = if image.linear {
-                2u32
-            } else {
-                1u32
-            };
-            if image.repeat {
-                mode = mode | 4u32;
+            mode = 1u32;
+        }
+        if image.linear {
+            mode = mode | 2u32;
+        }
+        if image.repeat {
+            mode = mode | 4u32;
+        }
+        if mapped {
+            mode = mode | 512u32;
+            if map.operation == EmissionOperator.Multiply {
+                mode = mode | 1024u32;
+            }
+            if map.on_uv2 {
+                mode = mode | 2048u32;
+                // BaseMaterial3D generates the UV2 transform only for
+                // the UV2 detail layer, even with detail disabled.
+                if map.detail_uv2 {
+                    mode = mode | 4096u32;
+                }
             }
         }
         if instance.vertex_color_use_as_albedo {
@@ -439,12 +488,26 @@ fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
         batch.data.push([image.scale[0], image.scale[1], image.offset[0], image.offset[1]]);
         batch.data.push([offset, extent[1], extent[2], mode]);
         if lit {
-            let e = linear_rgb(instance.emission, instance.emission_energy);
+            // The shader applies energy after combining both colors.
+            // A missing emission sampler reads black in Godot.
+            let energy = if mapped {
+                1.0f32
+            } else if map.operation == EmissionOperator.Multiply {
+                0.0f32
+            } else {
+                instance.emission_energy
+            };
+            let e = linear_rgb(instance.emission, energy);
             batch.data.push([e[0], e[1], e[2], lights.count]);
             for row in [normal_rows.x, normal_rows.y, normal_rows.z] {
                 batch.data.push([row[0], row[1], row[2], 0]);
             }
             batch.data.push(material_row(instance));
+            if mapped {
+                let size = (scene.textures[map.texture] by runtime_check()).image;
+                batch.data.push([emission_offset, size[1], size[2], instance.emission_energy]);
+                batch.data.push([map.scale[0], map.scale[1], map.offset[0], map.offset[1]]);
+            }
             var first = 0;
             while first < lights.count {
                 var addresses: f32[4] = [0; 4];
@@ -545,6 +608,14 @@ fn append_geometry(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
                 (scene.mesh_attributes[mesh.first_attribute + i] by runtime_check()).uv
             };
         }
+        var uv2: f32[2] = [0; 2];
+        if mesh.first_uv2 >= 0 {
+            uv2 = if mesh.compression.enabled {
+                normalized_uv(scene.mesh_uv16[mesh.first_uv2 + i] by runtime_check())
+            } else {
+                scene.mesh_uv2[mesh.first_uv2 + i] by runtime_check()
+            };
+        }
         var color: u8[4] = [255; 4];
         if mesh.first_color >= 0 {
             color = scene.mesh_colors[mesh.first_color + i] by runtime_check();
@@ -556,7 +627,7 @@ fn append_geometry(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
                 normal = mul(normal, -1);
             }
         }
-        batch.vertices.push(MeshVertex { point: p, slot: vertex_slot, uv: uv, color: color, normal: normal });
+        batch.vertices.push(MeshVertex { point: p, slot: vertex_slot, uv: uv, color: color, normal: normal, uv2: uv2 });
     }
     // Front and back copies use one clockwise pipeline.
     for i in 0..back_offset {
@@ -660,8 +731,9 @@ fn render_scene(shaders: canvas::Shaders, scene: canvas::SceneTree&, width: u32,
         graphics::VertexAttribute { location: 2, offset: 16, format: graphics::VertexFormat.Float2 },
         graphics::VertexAttribute { location: 3, offset: 24, format: graphics::VertexFormat.Rgba8Unorm },
         graphics::VertexAttribute { location: 4, offset: 28, format: graphics::VertexFormat.Float3 },
+        graphics::VertexAttribute { location: 5, offset: 40, format: graphics::VertexFormat.Float2 },
     ];
-    let vertices = graphics::VertexStream { data: bytes_of(batch.vertices), stride: 40, attributes: attributes };
+    let vertices = graphics::VertexStream { data: bytes_of(batch.vertices), stride: 48, attributes: attributes };
     let indices = graphics::IndexStream { data: bytes_of(batch.indices), format: graphics::IndexFormat.Uint32 };
     let params = [projection];
     let draw = graphics::Draw { width: width, height: height,

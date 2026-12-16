@@ -12,6 +12,7 @@ if __package__:
     from .budget_cases import add_budgets, validate_budgets
     from .billboard_cases import add_billboards, validate_billboards
     from .distance_cases import add_distances, validate_distances
+    from .emission_cases import add_emission, validate_emission
     from .visibility_cases import add_visibility, validate_visibility
     from .albedo_cases import add_albedo, write_images
     from .directional_cases import add_directional, validate_directional
@@ -26,6 +27,7 @@ else:
     from budget_cases import add_budgets, validate_budgets
     from billboard_cases import add_billboards, validate_billboards
     from distance_cases import add_distances, validate_distances
+    from emission_cases import add_emission, validate_emission
     from visibility_cases import add_visibility, validate_visibility
     from albedo_cases import add_albedo, write_images
     from directional_cases import add_directional, validate_directional
@@ -124,6 +126,7 @@ def validate(corpus, data):
     validate_budgets(frames)
     validate_billboards(frames)
     validate_distances(frames)
+    validate_emission(frames)
     validate_visibility(frames)
     validate_directional(frames)
     validate_layers(frames)
@@ -173,10 +176,9 @@ def validate(corpus, data):
 def compare(corpus, ref, got, iris):
     if len(ref) != len(got) or len(ref) != len(corpus) * SIZE:
         raise AssertionError(f"expected {len(ref)} bytes, got {len(got)}")
-    # Bound filtering, normals, positional lighting and materials separately.
+    # Bound normals, positional lighting and materials separately.
     # Alpha, coverage and all other frames stay byte exact.
     names = list(corpus)
-    differences = 0
     curved = {"lambert-sphere", "lambert-perspective", "lambert-capsule", "lambert-cylinder"}
     lighting = 0
     local = {"local-perspective", "local-near" if iris else "local-sphere"}
@@ -187,9 +189,6 @@ def compare(corpus, ref, got, iris):
         if a != b:
             index, byte = divmod(offset, SIZE)
             pixel, channel = divmod(byte, 4)
-            if names[index] == "albedo-linear-tones" and channel < 3 and abs(a - b) == 1:
-                differences += 1
-                continue
             if names[index] in curved and channel < 3 and abs(a - b) == 1:
                 lighting += 1
                 continue
@@ -211,7 +210,7 @@ def compare(corpus, ref, got, iris):
                                  f"{'RGBA'[channel]} Godot={a} Honk={b}")
     if materials > (2889 if iris else 3191):
         raise AssertionError(f"too many material differences: {materials}")
-    return differences, lighting, positional, materials
+    return lighting, positional, materials
 
 
 def main():
@@ -237,6 +236,7 @@ def main():
         add_local_lights(work, corpus)
         add_materials(work, corpus)
         add_saved(godot, work, corpus)
+        add_emission(work, corpus)
         add_layers(work, corpus)
         add_budgets(work, corpus)
         add_billboards(work, corpus)
@@ -273,12 +273,10 @@ def main():
                 records = compare_arrays(corpus, arrays, (work / "honk-arrays.bin").read_bytes())
                 scenes = compare_geometry(corpus, trace, (work / "honk-geometry.bin").read_bytes())
                 iris = "Iris(R) Xe" in name
-                differences, lighting, positional, materials = compare(corpus, expected, got, iris)
-                if iris and differences:
-                    raise AssertionError(f"Iris Xe filtered tones differ in {differences} RGB channels")
+                lighting, positional, materials = compare(corpus, expected, got, iris)
                 exact = sum(expected[i:i + SIZE] == got[i:i + SIZE] for i in range(0, len(expected), SIZE))
                 print(f"PASS -O{opt} {name} {exact} exact frames, "
-                      f"RGB deltas of one in filtered tones {differences}, curved surfaces {lighting}, local lights {positional}, "
+                      f"RGB deltas of one on curved surfaces {lighting}, local lights {positional}, "
                       f"bounded material differences {materials}, "
                       f"Godot {hashlib.sha256(expected).hexdigest()} Honk {hashlib.sha256(got).hexdigest()} "
                       f"{scenes} geometry traces {hashlib.sha256(trace).hexdigest()} "
