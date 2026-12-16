@@ -29,14 +29,12 @@ this yet" at the assignment.
 Question: may a place declared with a variant type be lent as `N&`, and as
 `const N&`?
 
+
 ## An unannotated local
 
 For `var v = N.B { y: 3 };` the text does say: §8.2 widens the variable's type
 to the enum when it is "passed to a `Shape` / `K` consumer", and §4.4 infers
 it from "initializer, assignments, mutations, and uses throughout the
-function". So `setc(v)` is valid, and `v` is an `N`. honkc rejects it. honki
-infers this only for an enum of `honki/check/nest.honk`, where the local is an
-argument for a writable `N&` and every other use of it would take an `N` too
-(`lent_shape`); else it treats the local as the declared `N.B` above. Both
-reject `v = N.C { p: 1, q: 2 };`. Fix, in both: infer an unannotated local's
-ADT shape from all its uses.
+function". So `setc(v)` is valid, and `v` is an `N`. honki does this
+(`honki/check/shapes.honk`); honkc rejects the call. Fix in honkc: infer an
+unannotated local's ADT shape from all its uses.
