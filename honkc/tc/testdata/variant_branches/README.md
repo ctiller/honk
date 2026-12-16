@@ -5,10 +5,20 @@ widen to the enum: fixed mode when all variants are fixed-size, else
 variable mode (language §6.4 rule 4, §8.2). Branches of two enums stay an
 error. Array literals are typed as on base.
 
-honkc chooses the mode from the branches alone: a later use that needs
-variable mode (an `Enum..&` parameter, an `&` payload binder) does not
-widen the join. §6.4 rule 4 and §8.2 say such a use does; that widening
-is not implemented yet.
+An unannotated local of an enum's fixed mode, or of one of its variants,
+is variable-mode where a use needs that (§4.4, §8.2): an `&` payload
+binder on it, or a call none of whose candidates applies otherwise (the
+local passed, `&` of it, or a local bound to `&` of it). honkc gives such a
+use a reference `Shape..&` to the local's storage, the two modes having one
+layout except for bare `pad` fields; it makes none to those, nor to a
+resizable enum, whose reference is a header. The local then is a `Shape..`
+(§4.4), which honkc does not retype: it refuses every other use of it,
+anywhere in its scope, that a `Shape..` does not allow or gives another
+meaning (`view_*_reject`), and accepts a match on it, its text, `==`, a
+dispatch on its variant, `copy` of it and returning it. Which uses widen a
+local is [a question](../../../../docs/findings/which-uses-widen-a-local.md). An
+annotated local keeps the mode written, pending
+[the finding](../../../../docs/findings/annotated-fixed-mode-to-variable-mode-ref.md).
 
 honkc also joins a variant with its enum, and an enum in fixed mode with
 one in variable mode. The text does not say which mode the latter takes;

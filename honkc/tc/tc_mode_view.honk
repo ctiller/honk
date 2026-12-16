@@ -1,0 +1,677 @@
+// A local of an enum's fixed mode, or of one of its variants, where a use
+// needs the enum's variable mode (§4.4, §8.2): an `&` payload binder, or a
+// `Shape..&` parameter of a call none of whose candidates applies
+// otherwise. The use takes a view of the local's storage, a reference node
+// (NF_MODE_VIEW) of type `Shape..&`.
+//
+// Both modes lay a value out as its tag and then the packed fields of its
+// variant (§13.2), so a fixed-mode local's address is its view. A local of
+// a variant's type is given its tag before it (VDF_TAGGED), where its view
+// starts. Bare `pad` fields differ (§3.2), and a resizable enum's reference
+// is a header: neither has a view.
+//
+// Such a use makes the local variable-mode (§4.4), which honkc does not
+// retype: it refuses every other use of it, anywhere in its scope, but those
+// that mean the same in both modes (check_mode_views): a match, its text,
+// `==`, a dispatch on it, `copy` of it, returning it, and a `let` bound to `&` of
+// it, which the same is asked of.
+namespace tc;
+import core.core;
+import demand.core;
+import .tc;
+import demand.tc;
+import core.sym;
+import core.list;
+import core.builtins;
+
+// Whether the variants vi..ve of enum en hold a bare `pad`.
+fn mode_pads(en: i64, vi: i64, ve: i64) -> bool {
+    for i in vi..ve {
+        let fields = core::Core::variants()[core::at(core::Core::enums()[en].variants, i)].fields;
+        for k in 0..core::len(fields) {
+            let f = core::Core::fields()[core::at(fields, k)];
+            if f.is_pad && f.pad_size <= 0 {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// The variable mode a value of type t (a fixed-mode enum or a variant) can
+// be viewed in, -1 for none.
+fn mode_view_type(t: i64) -> i64 {
+    if t < 0 {
+        return -1;
+    }
+    var base = core::plain_of(t);
+    var only = -1;
+    match core::Core::types()[base].kind {
+        Variant v => {
+            if v.adt < 0 || v.variant < 0 {
+                return -1;
+            }
+            base = v.adt;
+            only = v.variant;
+        },
+        _ => {},
+    }
+    match core::Core::types()[base].kind {
+        Enum e => {
+            if only < 0 && e.varmode {
+                return -1;
+            }
+            let n = core::len(core::Core::enums()[e.en].variants);
+            let pads = if only >= 0 {
+                mode_pads(e.en, only, only + 1)
+            } else {
+                mode_pads(e.en, 0, n)
+            };
+            if pads {
+                return -1;
+            }
+            let w = core::enum_of(e.en, e.args, true, core::type_line(t));
+            return if tc::class_of(w) == core::SizeClass.Resizable {
+                -1
+            } else {
+                w
+            };
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// The declaration of local d when it is an unannotated `let` or `var`,
+// else -1. One of a variant's type has an initializer of its own: its tag
+// is stored where it is bound.
+fn mode_decl(d: i64) -> i64 {
+    // (var_info has entries past the last local.)
+    if d < 0 || d >= tc::Tc::var_info().len || d >= core::Core::vardefs().len {
+        return -1;
+    }
+    if core::vdf(d, core::VDF_IS_GLOBAL) || core::vdf(d, core::VDF_IS_PARAM) || core::vdf(d, core::VDF_IS_TEMP) {
+        return -1;
+    }
+    let decl: i64 = tc::Tc::var_info()[d].decl;
+    if decl < 0 {
+        return -1;
+    }
+    match core::Core::nodes()[decl].kind {
+        VarDecl x => {
+            let dd = core::vardecl_of(x.d);
+            if dd.ty < 0 && !dd.is_global && core::len(dd.inits) > 0
+                && (core::len(dd.inits) == core::len(dd.names) || mode_fixed_enum(d)) {
+                return decl;
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+fn mode_ident(n: i64) -> bool {
+    return match core::Core::nodes()[n].kind {
+        Ident _ => true,
+        _ => false
+    };
+}
+
+// The operand of `&x`, -1 for another node.
+fn mode_operand(n: i64) -> i64 {
+    match core::Core::nodes()[n].kind {
+        Unary u => {
+            if u.op == core::TType.BitAnd {
+                return u.expr;
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// What local d, declared by decl, was bound to a reference to (`let r = &x`
+// or `let r .= x`): x, -1 when d is no such reference. A `var` may be
+// rebound.
+fn mode_alias_of(d: i64, decl: i64) -> i64 {
+    let t: i64 = core::Core::vardefs()[d].ty;
+    if t < 0 || core::vdf(d, core::VDF_IS_VAR) || !tc::is_plain_ref(t) {
+        return -1;
+    }
+    match core::Core::nodes()[decl].kind {
+        VarDecl x => {
+            let dd = core::vardecl_of(x.d);
+            if core::len(dd.inits) != 1 {
+                return -1;
+            }
+            let init = core::at(dd.inits, 0);
+            let of = mode_operand(init);
+            return if of >= 0 {
+                of
+            } else if dd.by_ref {
+                init
+            } else {
+                -1
+            };
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// The local whose storage expression n names or refers to (`x`, `&x`, or a
+// `let` bound to `&x`), when it has a view; -1 otherwise.
+fn mode_target(n: i64) -> i64 {
+    if core::has_nf(core::node_flags(n), core::NF_MODE_VIEW) {
+        return -1;
+    }
+    var at = n;
+    let of = mode_operand(n);
+    if of >= 0 {
+        at = of;
+    }
+    if !mode_ident(at) {
+        return -1;
+    }
+    var d: i64 = core::node_vdef(at);
+    var decl = mode_decl(d);
+    if decl >= 0 {
+        let to = mode_alias_of(d, decl);
+        if to >= 0 {
+            if !mode_ident(to) {
+                return -1;
+            }
+            d = core::node_vdef(to);
+            decl = mode_decl(d);
+        }
+    }
+    if decl < 0 || mode_view_type(core::Core::vardefs()[d].ty) < 0 {
+        return -1;
+    }
+    return d;
+}
+
+// The view node of expression n, whose storage is a local mode_target gave.
+fn mode_view_node(n: i64) -> i64 {
+    let of = mode_operand(n);
+    let u = core::new_node(core::NodeKind.Unary {
+        op: core::TType.BitAnd,
+        expr: if of >= 0 {
+            of
+        } else {
+            n
+        }
+    }, core::node_line(n));
+    let flags = core::nf_with(core::node_flags(u), core::NF_SYNTH, true);
+    core::set_node_flags(u, core::nf_with(flags, core::NF_MODE_VIEW, true));
+    return u;
+}
+
+// Value v of a view node, checked as the reference it makes: that reference
+// in the variable mode.
+fn mode_view_value(v0: core::Val) -> core::Val {
+    var v = v0;
+    if v.ty < 0 || !tc::is_plain_ref(v.ty) {
+        return v;
+    }
+    let w = mode_view_type(tc::ref_sub(v.ty));
+    if w >= 0 {
+        let r = core::ref_to(w, core::type_line(v.ty), false);
+        core::Core::types()[r].cq = core::Core::types()[v.ty].cq;
+        v.ty = r;
+    }
+    return v;
+}
+
+// Whether parameter i of function sf takes a reference to the variable mode
+// w.
+fn mode_param(sf: i64, i: i64, w: i64) -> bool {
+    let params = core::Core::functions()[sf].params;
+    if i >= core::len(params) {
+        return false;
+    }
+    return mode_takes(core::Core::params()[core::at(params, i)].ty, w);
+}
+
+// Whether a parameter of type pt takes a reference to the variable mode w.
+fn mode_takes(pt: i64, w: i64) -> bool {
+    if pt < 0 || w < 0 || !tc::is_plain_ref(pt) {
+        return false;
+    }
+    let want, wvm = tc::adt_branch_base(core::plain_of(w));
+    let have, hvm = tc::adt_branch_base(core::plain_of(tc::ref_sub(pt)));
+    if want < 0 || have < 0 || !hvm || have != core::plain_of(tc::ref_sub(pt)) {
+        return false;
+    }
+    match core::Core::types()[want].kind {
+        Enum a => {
+            match core::Core::types()[have].kind {
+                Enum b => {
+                    return a.en == b.en;
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Call c applies to none of its candidates: the candidates that apply with
+// views of the locals given to their `Shape..&` parameters, into tied and
+// converting as match_candidates fills them.
+fn mode_view_match(c: i64, cands: core::List, envs: core::List, argnodes: core::List, argvals: core::List,
+    tied: core::List&, converting: core::List&, name: i64) {
+    var any = false;
+    for i in 0..core::len(argnodes) {
+        if mode_target(core::at(argnodes, i)) >= 0 {
+            any = true;
+        }
+    }
+    if !any {
+        return;
+    }
+    for k in 0..core::len(cands) {
+        let sf = core::at(cands, k);
+        var trial = core::empty();
+        for i in 0..core::len(argnodes) {
+            let d = mode_target(core::at(argnodes, i));
+            if d < 0 {
+                continue;
+            }
+            let w = mode_view_type(core::Core::vardefs()[d].ty);
+            if !mode_param(sf, i, w) {
+                continue;
+            }
+            if core::len(trial) == 0 {
+                trial = tc::cm_clone_vals(argvals);
+            }
+            var v = core::val_at(core::at(argvals, i));
+            let r = core::ref_to(w, core::node_line(c), false);
+            core::Core::types()[r].cq = if v.ty >= 0 && tc::is_plain_ref(v.ty) {
+                core::Core::types()[v.ty].cq
+            } else {
+                !v.prov.writable
+            };
+            v.ty = r;
+            v.lvalue = false;
+            core::val_store(core::at(trial, i), v);
+        }
+        if core::len(trial) > 0 {
+            var none: i64 = 0;
+            tc::match_candidates(c, core::one(sf), core::one(core::at(envs, k)), trial, tied, converting, false, none, name);
+        }
+    }
+}
+
+// Gives the chosen candidate sf of mode_view_match its views: the arguments
+// that are one, in argnodes and argvals.
+fn mode_view_args(sf: i64, argnodes: core::List&, argvals: core::List&, entryreach: bool) {
+    let saved_reach = tc::Tc::st().reachable;
+    tc::Tc::st().reachable = entryreach;
+    let saved_dst = tc::Tc::st().curdst;
+    tc::Tc::st().curdst = tc::dest_default();
+    for i in 0..core::len(argnodes) {
+        let n = core::at(argnodes, i);
+        let d = mode_target(n);
+        if d < 0 || !mode_param(sf, i, mode_view_type(core::Core::vardefs()[d].ty)) {
+            continue;
+        }
+        let u = mode_view_node(n);
+        let v = tc::check_v(u, -1);
+        core::Core::nodes()[u].expr_type = v.ty as i32 by runtime_check();
+        argnodes = core::set_at(argnodes, i, u);
+        core::val_push(v);
+        argvals = core::set_at(argvals, i, core::val_count() - 1);
+    }
+    tc::Tc::st().curdst = saved_dst;
+    tc::Tc::st().reachable = saved_reach;
+}
+
+// The arguments of call c of a block that its written parameter types, as
+// ptypes substitutes them, take a view of: given theirs, in args and argvals.
+fn mode_view_block(c: i64, params: core::List, ptypes: core::List, args: core::List&, argvals: core::List&) {
+    for i in 0..core::len(ptypes) {
+        let n = core::at(args, i);
+        let d = mode_target(n);
+        if d < 0 || core::Core::params()[core::at(params, i)].ty < 0
+            || !mode_takes(core::at(ptypes, i), mode_view_type(core::Core::vardefs()[d].ty)) {
+            continue;
+        }
+        let saved_dst = tc::Tc::st().curdst;
+        tc::Tc::st().curdst = tc::dest_default();
+        let u = mode_view_node(n);
+        let v = tc::check_v(u, -1);
+        core::Core::nodes()[u].expr_type = v.ty as i32 by runtime_check();
+        tc::Tc::st().curdst = saved_dst;
+        tc::r12_set_call_arg(c, i, u);
+        args = core::set_at(args, i, u);
+        core::val_push(v);
+        argvals = core::set_at(argvals, i, core::val_count() - 1);
+    }
+}
+
+// Local d is viewed: of a variant's type, its storage holds its tag.
+fn mode_tag(d: i64) {
+    match core::Core::types()[core::plain_of(core::Core::vardefs()[d].ty)].kind {
+        Variant _ => {
+            core::vdf_set(d, core::VDF_TAGGED, true);
+        },
+        _ => {},
+    }
+}
+
+// The scrutinee a match on n needs, whose value is of type st, when an arm
+// binds a payload by reference: its view, or n.
+fn mode_view_scrutinee(n: i64, st: i64, arms: core::List) -> i64 {
+    var by_ref = false;
+    for i in 0..core::len(arms) {
+        let pat = core::Core::arms()[core::at(arms, i)].pat;
+        if pat >= 0 && core::Core::patterns()[pat].by_ref && core::Core::patterns()[pat].binder != 0 {
+            by_ref = true;
+        }
+    }
+    if !by_ref || st < 0 {
+        mode_note_same(n);
+        return n;
+    }
+    if core::has_nf(core::node_flags(n), core::NF_MODE_VIEW) {
+        mode_note_view(mode_view_of(n), n);
+        return n;
+    }
+    let d = mode_target(n);
+    if d < 0 {
+        return n;
+    }
+    let u = mode_view_node(n);
+    mode_note_view(d, u);
+    return u;
+}
+
+// What Tc::mode_notes holds of a local d: a view of it, an identifier that
+// names it or a reference to it, or a `copy` of it. Tc::mode_same holds the
+// identifiers and copies whose use means the same in both modes.
+let VIEW_USE: i64 = 1;
+let VIEW_NAMED: i64 = 2;
+let VIEW_COPY: i64 = 3;
+
+struct ModeNote { d: i64, node: i64, kind: i64 }
+
+fn mode_note(d: i64, n: i64, kind: i64) {
+    if !tc::Tc::st().probing {
+        tc::Tc::mode_notes().push(ModeNote { d: d, node: n, kind: kind });
+    }
+}
+
+fn mode_mark_same(n: i64) {
+    if !tc::Tc::st().probing {
+        tc::Tc::mode_same().insert(n, true);
+    }
+}
+
+fn mode_place(n: i64) -> i64 {
+    let of = mode_operand(n);
+    return if of >= 0 {
+        of
+    } else {
+        n
+    };
+}
+
+// Whether variable d is a local a view may be of, as far as its type and
+// declaration say.
+fn mode_viewable(d: i64) -> bool {
+    if d < 0 || d >= core::Core::vardefs().len || core::Core::vardefs()[d].ty < 0 {
+        return false;
+    }
+    let fixed = match core::Core::types()[core::plain_of(core::Core::vardefs()[d].ty)].kind {
+        Enum e => !e.varmode,
+        Variant _ => true,
+        _ => false,
+    };
+    return fixed && mode_decl(d) >= 0;
+}
+
+// The variable identifier n names, or the one that the `let` it names is
+// bound to a reference to.
+fn mode_root(n: i64) -> i64 {
+    var d: i64 = core::node_vdef(n);
+    while true {
+        let decl = mode_decl(d);
+        let to = if decl >= 0 {
+            mode_alias_of(d, decl)
+        } else {
+            -1
+        };
+        if to < 0 || !mode_ident(to) {
+            return d;
+        }
+        d = core::node_vdef(to);
+    }
+    return d;
+}
+
+// Identifier n names variable d.
+fn mode_note_name(d: i64, n: i64) {
+    if tc::Tc::st().probing || core::vdf(d, core::VDF_IS_GLOBAL) || core::vdf(d, core::VDF_IS_PARAM) {
+        return;
+    }
+    let root = mode_root(n);
+    if mode_viewable(root) {
+        mode_note(root, n, VIEW_NAMED);
+    }
+}
+
+// The use made of n means the same in both modes: noted of an identifier, or
+// of `&` of one.
+fn mode_note_same(n: i64) {
+    let x = mode_place(n);
+    if mode_ident(x) && mode_viewable(mode_root(x)) {
+        mode_mark_same(x);
+    }
+}
+
+// A call of one of cands dispatches on n, its argument i: the same in both
+// modes unless a candidate takes the enum's variable mode there, or any type.
+fn mode_note_dispatch(n: i64, cands: core::List, i: i64) {
+    for k in 0..core::len(cands) {
+        let params = core::Core::functions()[core::at(cands, k)].params;
+        if i >= core::len(params) {
+            continue;
+        }
+        var t: i64 = core::Core::params()[core::at(params, i)].ty;
+        if t >= 0 && tc::is_plain_ref(t) {
+            t = tc::ref_sub(t);
+        }
+        if t < 0 {
+            return;
+        }
+        let of_fixed = match core::Core::types()[t].kind {
+            Variant _ => true,
+            Enum e => !e.varmode,
+            _ => false,
+        };
+        if !of_fixed {
+            return;
+        }
+    }
+    mode_note_same(n);
+}
+
+// Call c copies a.
+fn mode_note_copy(c: i64, a: i64) {
+    let x = mode_place(a);
+    if !mode_ident(x) {
+        return;
+    }
+    let d = mode_root(x);
+    if mode_viewable(d) {
+        mode_mark_same(x);
+        mode_note(d, c, VIEW_COPY);
+    }
+}
+
+// Node n is given where type dt goes. A `copy` is a value of the enum dt.
+fn mode_note_given(n: i64, dt: i64) {
+    let ci = core::node_call_info(n);
+    if dt < 0 || ci < 0 || core::call_info(ci).builtin != core::kind_index(core::BuiltinKind.Copy) {
+        return;
+    }
+    match core::Core::types()[core::plain_of(dt)].kind {
+        Enum _ => {
+            mode_mark_same(n);
+        },
+        _ => {},
+    }
+}
+
+// A return of n from the function of the innermost frame, whose result is of
+// type dt, moves a local of that function (§4.1).
+fn mode_note_return(n: i64, dt: i64) {
+    if !mode_ident(n) || !mode_own(core::node_vdef(n)) {
+        return;
+    }
+    match core::Core::types()[dt].kind {
+        Enum _ => {
+            mode_mark_same(n);
+        },
+        _ => {},
+    }
+}
+
+// Whether local d is of the body being checked, not one around it.
+fn mode_own(d: i64) -> bool {
+    let base = tc::Tc::frames()[tc::Tc::frames().len - 1].varbase;
+    var i = tc::Tc::vars().len;
+    while i > base {
+        i--;
+        if tc::Tc::vars()[i] == d {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Notes the arguments of a call or of a block, whose parameters are of types
+// paramtypes.
+fn mode_note_args(argnodes: core::List, paramtypes: core::List) {
+    for i in 0..core::len(argnodes) {
+        let n = core::at(argnodes, i);
+        if core::has_nf(core::node_flags(n), core::NF_MODE_VIEW) {
+            mode_note_view(mode_view_of(n), n);
+        } else if i < core::len(paramtypes) {
+            mode_note_given(n, core::at(paramtypes, i));
+        }
+    }
+}
+
+// Node n is a view of local d.
+fn mode_note_view(d: i64, n: i64) {
+    mode_tag(d);
+    mode_note(d, n, VIEW_USE);
+    mode_mark_same(mode_operand(n));
+}
+
+// The local view node n views.
+fn mode_view_of(n: i64) -> i64 {
+    return mode_root(mode_operand(n));
+}
+
+fn mode_fixed_enum(d: i64) -> bool {
+    let t: i64 = core::Core::vardefs()[d].ty;
+    if t < 0 || core::vdf(d, core::VDF_IS_GLOBAL) {
+        return false;
+    }
+    return match core::Core::types()[t].kind {
+        Enum e => !e.varmode,
+        _ => false
+    };
+}
+
+// The unannotated local initialized by node x, or bound to a reference to
+// x; -1 for none.
+fn mode_bound(x: i64) -> i64 {
+    for v in 0..core::Core::vardefs().len {
+        let decl = mode_decl(v);
+        if decl < 0 {
+            continue;
+        }
+        if mode_alias_of(v, decl) == x {
+            return v;
+        }
+        match core::Core::nodes()[decl].kind {
+            VarDecl y => {
+                let inits = core::vardecl_of(y.d).inits;
+                let defs = core::defs_of(decl);
+                for i in 0..core::len(inits) {
+                    if core::at(inits, i) == x && i < core::len(defs) && core::at(defs, i) == v {
+                        return v;
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return -1;
+}
+
+// After the check: the first use of each variable-mode local that a fixed
+// mode gives another meaning, or that the variable mode does not allow, is
+// an error.
+fn check_mode_views() {
+    // The locals, and the line of what makes each variable-mode.
+    var views: i64[>..] = [];
+    var lines: i64[>..] = [];
+    for i in 0..tc::Tc::mode_notes().len {
+        let x = tc::Tc::mode_notes()[i];
+        if x.kind == VIEW_USE {
+            mode_add(views, lines, x.d, core::node_line(x.node).line);
+        }
+    }
+    var at = 0;
+    while at < views.len {
+        let d = views[at];
+        let on = lines[at];
+        at += 1;
+        var told = false;
+        for i in 0..tc::Tc::mode_notes().len {
+            let x = tc::Tc::mode_notes()[i];
+            if x.d != d || x.kind == VIEW_USE || tc::Tc::mode_same().contains(x.node) {
+                continue;
+            }
+            // `let c = copy(j);` is of j's variable mode too; `let r = &j;`
+            // refers to j.
+            let v = mode_bound(x.node);
+            if v >= 0 && x.kind == VIEW_COPY {
+                mode_add(views, lines, v, core::node_line(x.node).line);
+            } else if !told && (v < 0 || mode_alias_of(v, mode_decl(v)) != x.node) {
+                told = true;
+                mode_refuse(d, x.node, x.kind, on);
+            }
+        }
+    }
+}
+
+fn mode_add(views: i64[>..]&, lines: i64[>..]&, d: i64, line: i64) {
+    for x in views {
+        if x == d {
+            return;
+        }
+    }
+    views.push(d);
+    lines.push(line);
+}
+
+// Reports node n, which names local d or copies it: line `on` makes d
+// variable-mode.
+fn mode_refuse(d: i64, n: i64, kind: i64, on: i64) {
+    let line = core::node_line(n);
+    let name = core::text(core::Core::vardefs()[d].name);
+    let t = core::text(tc::type_str(core::Core::vardefs()[d].ty));
+    let w = core::text(tc::type_str(mode_view_type(core::Core::vardefs()[d].ty)));
+    core::report(core::diag_new(line.file_idx, line.line, line.col, if kind == VIEW_COPY {
+        core::intern(f"{name} is a {w}, as line {on} needs (§4.4, §8.2), and so is this copy of it: give it where the type of a value is written")
+    } else {
+        core::intern(f"{name} is a {w}, as line {on} needs (§4.4, §8.2), so it cannot be assigned, referenced as a {t}, or used as one without copy({name}) (§4.1)")
+    }));
+}
