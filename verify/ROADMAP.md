@@ -60,7 +60,7 @@ On `main`:
   (`kernel_rfl`); `x64m::decode_window` reads a window of bytes and no
   machine, so that it can. `simp` does not get through the decoder
   (2,000,000 steps, no end).
-* `honkic/` (Python) writes Honk as Lean 4: all of `machine/x64` (5,366
+* `honkic/` writes Honk as Lean 4: all of `machine/x64` (5,366
   lines reproducing the 90 recorded hardware runs, `bash honkic/gate.sh`),
   or what named functions reach (`--root`), skipping declarations it
   cannot read unless needed. It reads enums with payloads (`x64::Mem`)
