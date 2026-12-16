@@ -7,6 +7,22 @@ else:
     from mesh_cases import name_record
 
 
+RECORD = 32 + 32 * 32 * 4
+
+
+def compare(names, ref, got):
+    if len(got) != len(ref) or len(got) != len(names) * RECORD:
+        raise AssertionError(f"unexpected byte counts {len(ref)}, {len(got)}")
+    for i, name in enumerate(names):
+        start = i * RECORD
+        a, b = ref[start:start + RECORD], got[start:start + RECORD]
+        if a[:32] != b[:32]:
+            raise AssertionError(f"{name}: world points {struct.unpack('<8f', a[:32])} != {struct.unpack('<8f', b[:32])}")
+        for pos, (x, y) in enumerate(zip(a[32:], b[32:])):
+            if x != y:
+                raise AssertionError(f"{name}: pixel ({pos // 4 % 32},{pos // 128}) {'RGBA'[pos % 4]} Godot={x} Honk={y}")
+
+
 # Opcodes are append-only. Earlier streams retain their encoding.
 operations = ("position", "move", "reparent", "visible", "z", "y-sort", "remove", "add",
               "rotation", "scale", "skew", "play", "tick", "pause", "stop", "seek", "speed", "frame",

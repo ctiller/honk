@@ -11,8 +11,9 @@ import subprocess
 import tempfile
 import zlib
 if __package__:
+    from .mixed_cases import add_mixed, check_mixed, write_mixed
     from .mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, add_mesh_edits, check_meshes
-    from .trace_records import camera_records, playback_records, operations
+    from .trace_records import RECORD, camera_records, compare, playback_records, operations
     from .sampling_cases import add_sampling_cases, check_sampling
     from .lighting_cases import add_lighting_cases, check_lights, add_points, check_points, write_maps, add_mapped_lights, check_mapped_lights
     from .control_cases import add_control_cases, check_controls
@@ -20,8 +21,9 @@ if __package__:
     from .sprite_cases import add_sprite_cases, check_sprites, write_mask, check_picking
     from .nearest_cases import add_nearest_cases, check_nearest
 else:
+    from mixed_cases import add_mixed, check_mixed, write_mixed
     from mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, add_mesh_edits, check_meshes
-    from trace_records import camera_records, playback_records, operations
+    from trace_records import RECORD, camera_records, compare, playback_records, operations
     from sampling_cases import add_sampling_cases, check_sampling
     from lighting_cases import add_lighting_cases, check_lights, add_points, check_points, write_maps, add_mapped_lights, check_mapped_lights
     from control_cases import add_control_cases, check_controls
@@ -34,7 +36,6 @@ ROOT = HERE.parents[1]
 VERSION = "4.7.2.stable.official.ed1daf0bf"
 IDENTITY = (1, 0, 0, 1, 0, 0)
 WHITE, RED, GREEN, BLUE = (1, 1, 1, 1), (1, 0, 0, 1), (0, 1, 0, 1), (0, 0, 1, 1)
-RECORD = 32 + 32 * 32 * 4
 
 def project(godot, work):
     # One source image for both loaders. Exercise every PNG row predictor
@@ -67,6 +68,7 @@ def project(godot, work):
     write_mask(work, chunk)
     write_maps(work, chunk)
     shutil.copytree(HERE / "fixtures", work, dirs_exist_ok=True)
+    write_mixed(work)
     # Match --fixed-fps. Otherwise the timer sync adjusts early process
     # deltas to fit a non-integral number of physics ticks.
     (work / "project.godot").write_text('config_version=5\n[application]\nconfig/name="Honk parity"\n'
@@ -391,10 +393,10 @@ def cases():
     for flags in range(4):
         cameras.append((f"root {flags}", flags, turns if flags == 2 else []))
 
-    def camera(label, flags, edits, path, queries=b""):
+    def camera(label, flags, edits, path, queries=b"", *, initial="."):
         name = f"camera {label}"
         frames.append(name)
-        data = struct.pack("<II", 1, 12 | flags) + string(f"res://{path}.tscn") + string(".")
+        data = struct.pack("<II", 1, 12 | flags) + string(f"res://{path}.tscn") + string(initial)
         sequence = bytearray(struct.pack("<I", len(edits)))
         for index, (op, target, a, b) in enumerate(edits, 1):
             frames.append(f"{name} {index} {op} node {target}")
@@ -592,6 +594,7 @@ def cases():
     add_mapped_lights(camera)
     add_patches(camera)
     add_mesh_edits(camera)
+    add_mixed(camera)
     return result, frames
 
 def run(command, cwd, *, timeout=240):
@@ -599,19 +602,6 @@ def run(command, cwd, *, timeout=240):
     if proc.returncode or proc.stderr or b"Validation Error" in proc.stdout or b"VUID-" in proc.stdout:
         raise RuntimeError(f"{command} exited {proc.returncode}\n{proc.stdout!r}\n{proc.stderr!r}")
     return proc.stdout
-
-
-def compare(names, ref, got):
-    if len(got) != len(ref) or len(got) != len(names) * RECORD:
-        raise AssertionError(f"unexpected byte counts {len(ref)}, {len(got)}")
-    for i, name in enumerate(names):
-        start = i * RECORD
-        a, b = ref[start:start + RECORD], got[start:start + RECORD]
-        if a[:32] != b[:32]:
-            raise AssertionError(f"{name}: world points {struct.unpack('<8f', a[:32])} != {struct.unpack('<8f', b[:32])}")
-        for pos, (x, y) in enumerate(zip(a[32:], b[32:])):
-            if x != y:
-                raise AssertionError(f"{name}: pixel ({pos // 4 % 32},{pos // 128}) {'RGBA'[pos % 4]} Godot={x} Honk={y}")
 
 
 def reference(godot, work, corpus, index, commands):
@@ -660,6 +650,7 @@ def reference(godot, work, corpus, index, commands):
     check_lights(corpus, ref, RECORD)
     check_points(corpus, views, ref, RECORD)
     check_mapped_lights(corpus, views, ref, RECORD)
+    check_mixed(corpus, views, ref, RECORD)
     handoffs = {struct.unpack_from("<i", data)[0] for frame, data in views.items()
                 if not frame.startswith("camera clipping ")}
     if handoffs != {-1, 0, 1, 2, 3, 5, 6, 7, 11, 12}:
@@ -718,7 +709,9 @@ def main():
                 cameras.unlink(missing_ok=True)
                 adapter = work / "adapter.txt"
                 adapter.unlink(missing_ok=True)
-                run([exe], work)
+                # As for mesh rendering, shared adapters can take over
+                # four minutes to compile pipelines and replay all frames.
+                run([exe], work, timeout=720)
                 name = adapter.read_text(encoding="utf-8")
                 matches = [int(i) for i, desc in supported if desc.endswith(" " + name)]
                 if not name or len(matches) != 1:

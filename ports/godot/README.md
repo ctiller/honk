@@ -124,7 +124,7 @@ with the name comparison.
 The [mesh comparison](mesh_3d_fingerprint.py) sends the same triangle
 geometry and instance records to [Godot mobile](mesh_3d_oracle.gd) and
 [Honk Vulkan](mesh_3d_fingerprint.honk) under a [camera rig](fixtures/spatial/meshes.tscn).
-It allows up to 12 minutes per Honk mesh run on each adapter.
+Honk mesh and canvas runs each allow 12 minutes per adapter.
 See [mesh support and comparison results](../../docs/status/godot_mesh.md),
 [ArrayMesh cases](array_cases.py), [packed cases](primitive_cases.py),
 [albedo cases](albedo_cases.py), [directional](directional_cases.py) and
