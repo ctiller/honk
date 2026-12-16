@@ -27,6 +27,23 @@ For a spot, supply `spatial::Beam.Spot { angle: 30, attenuation: 2 }`.
 Edits preserve the light's class. Range must be finite and nonnegative.
 Zero disables the light. Radial attenuation accepts signed finite exponents.
 
+## Distance fade
+
+Set `distance_fade_enabled = true` on an omni or spot light to reduce
+its energy with distance from the camera. Distance uses the light's
+world position and includes the camera's horizontal and vertical offsets.
+The fade starts at `distance_fade_begin` (default 40) and follows a
+smoothstep curve over `distance_fade_length` (default 10). A nonpositive
+length cuts the light off immediately past the start. Directional
+lights ignore these settings.
+
+In Honk, set `LocalLight3D.fade` to a `spatial::DistanceFade` with
+`enabled`, `begin` and `length`. The `shadow` field retains
+`distance_fade_shadow` (default 50) for scenes with shadows disabled.
+Use finite values. Mesh selection uses full energy even beyond the
+fade. At the endpoint the light can occupy a view slot with zero
+energy. Beyond it the view slot is free.
+
 ## Render layers
 
 Set `layers` on MeshInstance3D and light nodes. Each defaults to 1.

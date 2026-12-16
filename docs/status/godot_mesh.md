@@ -31,6 +31,22 @@ camera visibility and which lights reach each instance. The renderer
 clears to transparent black even without a camera.
 Each surface uses an opaque material. Direct instances default to unshaded.
 
+Set `visibility_range_begin` and `visibility_range_end` on a MeshInstance3D
+to limit drawing by distance from the camera to the world bounds center.
+Each limit defaults to zero (off). In Honk, edit `Node3D.visibility_range`
+with `spatial::apply_node`. Use finite `begin`, `end`, `begin_margin` and
+`end_margin`. The margins correspond to `visibility_range_begin_margin`
+and `visibility_range_end_margin`.
+
+With `visibility_range_fade_mode = 0` (`RangeFade.Disabled`), positive
+margins narrow the interval for entry and widen it for exit. The scene
+tree keeps this history for one viewport. Changing the mesh's layer
+mask resets its history. Reassigning the same mask preserves it.
+Modes 1 and 2 (`SelfFade`
+and `Dependencies`) use the wider interval even on entry. Mobile draws
+the mesh opaquely. Visibility parents and transparency fades are unsupported.
+Rounding of transformed bounds can shift the transition near a limit.
+
 [`spatial::add_primitive`](../../ports/godot/primitive_mesh.honk) and the
 [loader](../../ports/godot/mesh_text.honk) support BoxMesh, PlaneMesh,
 QuadMesh, SphereMesh, CylinderMesh and CapsuleMesh. The limit is 1,048,576
@@ -116,15 +132,18 @@ py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-godot.exe --godot buil
 The [mesh comparison](../../ports/godot/mesh_3d_fingerprint.py) uses Godot
 4.7.2 mobile, `honkc --trust=unverified` and `spirv-val` on Windows x64.
 On Intel Iris Xe and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`,
-2,187 programmatic surface readbacks and 469 packed scene traces matched
+2,187 programmatic surface readbacks and 595 packed scene traces matched
 exactly. Traces include surface names and arrays, shared mesh IDs, active
-albedo RGB, culling and a flag for the built-in fallback. Of 861 offscreen
-48×32 RGBA8 frames, 821 matched exactly on Iris Xe and 822 on GeForce.
+albedo RGB, culling and a flag for the built-in fallback. Of 987 offscreen
+48×32 RGBA8 frames, 947 matched exactly on Iris Xe and 948 on GeForce.
 All 70 [render layer scenes](../../ports/godot/layer_cases.py) matched
 exactly, including cameras and lights using the high mask bits.
 All 99 [light selection cases](../../ports/godot/budget_cases.py)
 matched exactly, including two instances of a shared mesh lit by
 different lights and scenes with 257 local lights of one type.
+All 126 [distance cases](../../ports/godot/distance_cases.py) matched
+exactly, including off-axis lights, zero-length fades, layer edits and camera walks
+that revisit the same visibility margin from both directions.
 Fourteen scenes use [Godot-saved meshes](../../ports/godot/save_mesh_cases.gd),
 including [mixed compression, repeated dictionary keys and indices 65,535
 and 65,536](../../ports/godot/saved_cases.py).
