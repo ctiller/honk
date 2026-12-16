@@ -29,7 +29,22 @@ class HighlightTest(unittest.TestCase):
                         compare(scene, left, right, iris)
                     rounded = bytearray(ref)
                     rounded[4 * count + channel] = 140
-                    self.assertEqual(compare(scene, ref, rounded, iris), (0, 0, 0, 1))
+                    self.assertEqual(compare(scene, ref, rounded, iris), (0, 0, 1, 0, 0, 0))
+
+    def test_detail_limits(self):
+        ref = bytes((100, 100, 100, 255)) * (SIZE // 4)
+        step = bytes((101, 101, 101, 255))
+        allowed = step * 6 + ref[24:]
+        scene = ["detail-seam"]
+        self.assertEqual(compare(scene, ref, allowed, True), (0, 0, 0, 0, 0, 6))
+        for damaged in (step * 7 + ref[28:], bytes((101, 100, 100, 255)) + ref[4:],
+                        bytes((102, 102, 102, 255)) + ref[4:], bytes((100, 100, 100, 254)) + ref[4:]):
+            with self.assertRaises(AssertionError):
+                compare(scene, ref, damaged, True)
+        with self.assertRaises(AssertionError):
+            compare(scene, ref, allowed, False)
+        with self.assertRaises(AssertionError):
+            compare(["detail-gloss"], ref, allowed, True)
 
 
 if __name__ == "__main__":

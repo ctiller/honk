@@ -134,8 +134,8 @@ By default emission follows albedo UVs, including particle atlas
 selection. Set `emission_on_uv2` (`on_uv2`) to use secondary UVs,
 which start at zero if absent. Godot applies `uv2_scale` and
 `uv2_offset` only with `detail_uv_layer = 1`. In Honk set `detail_uv2`
-and supply `scale` and `offset` on the map. Detail textures and
-triplanar sampling are unsupported.
+and supply `scale` and `offset` on the map. See also
+[detail layers](godot_maps.md#detail-layers). Triplanar sampling is unsupported.
 
 The [mesh shaders](../../ports/godot/mesh_shaders.honk) support nonuniform
 scale, signed direct lighting and [screen-space roughness limiting](../../ports/godot/mesh_gradients.honk).

@@ -54,6 +54,28 @@ the frame and UV of the adjacent pixel along each axis. This takes
 nine storage rows and three extra vertices per nondegenerate triangle
 when a light is paired and roughness is below one or has a texture.
 
+## Detail layers
+
+On either material, set `detail_enabled = true`. The
+[detail shader](../../ports/godot/mesh_detail.honk) blends a second
+color and tangent-space normal into the surface before lighting.
+
+* `detail_albedo` supplies sRGB color and linear alpha.
+  `detail_blend_mode` selects mix (0), add (1), subtract (2) or
+  multiply (3). Alpha blends the base toward that result. Subtraction
+  can give negative values before lighting, including on metals.
+* `detail_normal` supplies linear red and green. The same alpha blends
+  the encoded normal channels in all four modes. Without a base normal
+  map enabled, blending starts at (0.5, 0.5) and uses unit depth.
+* `detail_mask` uses linear red to blend the original color and normal
+  toward those two results. Zero preserves the base. One applies the
+  full layer. The mask always uses UV1. Set `detail_uv_layer = 1` to
+  sample detail color and normal on transformed UV2 instead of UV1.
+
+Missing textures and `null` give white for color and mask, and
+128/255 in each normal channel. Unshaded surfaces use the color
+blend alone. Detail alpha leaves opaque coverage unchanged.
+
 ## Honk
 
 Set `MeshInstance3D.maps` to a [spatial::MaterialMaps](../../ports/godot/node_3d.honk).
@@ -66,9 +88,12 @@ respectively and set both material multipliers to one.
 Set `normal_texture` to a scene texture ID to enable normal mapping
 and `normal_scale` to control its strength. For the default normal
 texture, leave the ID at −1 and set `normal_enabled`.
+For detail set `maps.detail` to a `spatial::DetailMap` with `enabled`
+set to true, a `spatial::DetailBlend` and texture IDs for `albedo`,
+`normal` and `mask`. Set `emission_map.detail_uv2` for secondary UVs.
 
 The [batch](../../ports/godot/mesh_textures.honk) stores one linear
-copy per texture ID. Using the same PNG as albedo or emission also
+copy per texture ID. Using the same PNG as albedo, detail color or emission also
 requires a decoded color copy. Both count toward the 128 MiB storage limit.
 Indirect lighting, triplanar mapping and mipmap generation are unsupported.
 
@@ -111,3 +136,14 @@ directional, omni and spot lights.
 
 The roughness pair and a sphere without a normal map exercise the
 limiter with scalar roughness left at one.
+
+Of 81 [detail scenes](../../ports/godot/detail_cases.py), 76 matched
+exactly on Iris Xe and 79 on GeForce. Both matched all unshaded blends,
+including partial alpha, masks and UV2 transforms. On each GPU 128
+pixels on an emissive quad differed by one green level. A subtractive
+metal differed by one level in one or more channels at 60 pixels on
+Iris Xe and 88 on GeForce. Iris Xe also differed by one grayscale level
+at 64 pixels across three normal and highlight scenes. Alpha matched
+throughout. The comparison caps each scene separately. Other scenes
+can differ more, especially when subtractive shading nearly cancels
+emission in a dark channel.

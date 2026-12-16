@@ -1,5 +1,6 @@
 import .mesh_render;
 import .mesh_normals;
+import .mesh_detail;
 import .mesh_sampling;
 import .texture_sampling;
 import .specular_math;
@@ -84,10 +85,7 @@ verified(abortfree) program mesh_vertex<S: gpu::ReadStorage<f32[4]>, U: gpu::Uni
             let t = texel(data, slot + 4u32);
             coords = [(coords[0] * t[0] + t[2]) / frames[0], (coords[1] * t[1] + t[3]) / frames[1]];
             let mode = texel(data, slot + 5u32)[3] as! u32;
-            if (mode & 4096u32) != 0u32 {
-                let t2 = texel(data, slot + 12u32);
-                secondary = [secondary[0] * t2[0] + t2[2], secondary[1] * t2[1] + t2[3]];
-            }
+            secondary = spatial::secondary_uv(data, slot, mode, secondary);
             if (mode & 32768u32) != 0u32 {
                 let basis = spatial::tangent_frame(data, slot, normal, tangent, facing, axes);
                 n = half_normal(basis.z);
@@ -160,8 +158,8 @@ verified(abortfree) fn resolve_light(light: f32, albedo: f32, emission: f32, coa
     // A zero albedo times an overflowed diffuse term produces NaN.
     // Positive infinity maps to opposite UNORM endpoints on the
     // two adapters. Negative infinity and NaN both map to black.
-    let tint = mobile_half(albedo);
-    if light <= -65536.0f32 || (light >= 65536.0f32 && tint == 0.0f32) {
+    let tint = signed_half(albedo);
+    if light <= -65536.0f32 || (light >= 65536.0f32 && tint <= 0.0f32) {
         return 0.0f32;
     }
     let value = mobile_half(emission) + light * tint;
@@ -325,32 +323,33 @@ verified(abortfree) fn ggx_visibility(nl: f32, nv: f32, alpha: f32, coarse: bool
 }
 
 verified(abortfree) fn reflectance(tint: f32, dielectric: f32, metal: f32) -> f32 / {} {
-    mobile_half(dielectric * (1.0f32 - metal) + mobile_half(tint) * metal)
+    signed_half(dielectric * (1.0f32 - metal) + signed_half(tint) * metal)
 }
 
 verified(abortfree) fn ggx_channel(f0: f32, f90: f32, fresnel: f32, scale: f32, visibility: f32) -> f32 / {} {
-    let f = mobile_half(f0 + (f90 - f0) * fresnel);
-    let numerator = mobile_half(scale * f);
+    // Subtract detail can give a metal a negative reflectance.
+    let f = signed_half(f0 + (f90 - f0) * fresnel);
+    let numerator = signed_half(scale * f);
     if visibility >= 65536.0f32 {
         // Apply the 0.5 factor before the infinite reciprocal. A
         // vanishing numerator times infinity resolves to black.
-        return if mobile_half(numerator * 0.5f32) == 0.0f32 {
+        return if signed_half(numerator * 0.5f32) <= 0.0f32 {
             -65536.0f32
         } else {
             65536.0f32
         };
     }
-    mobile_half(numerator * visibility)
+    signed_half(numerator * visibility)
 }
 
 verified(abortfree) fn add_specular(total: f32, light: f32, response: f32, gain: f32) -> f32 / {} {
-    if response < 0.0f32 {
+    if response <= -65536.0f32 {
         return -65536.0f32;
     }
     if response >= 65536.0f32 {
         return accumulate_light(total, light * gain, response);
     }
-    accumulate_light(total, light, mobile_half(response * gain))
+    accumulate_light(total, light, signed_half(response * gain))
 }
 
 verified(abortfree) fn specular_term(n: f32[3], h: f32[3], nl: f32, nv: f32, lh: f32,
@@ -383,8 +382,8 @@ verified(abortfree) fn combine_light(light: f32, specular: f32, albedo: f32, met
     if metal == 0.0f32 && specular == 0.0f32 && ao == 1.0f32 {
         return resolve_light(light, albedo, emission, coarse);
     }
-    let tint = mobile_half(albedo);
-    if light <= -65536.0f32 || specular <= -65536.0f32 || (light >= 65536.0f32 && (metal == 1.0f32 || tint == 0.0f32)) {
+    let tint = signed_half(albedo);
+    if light <= -65536.0f32 || specular <= -65536.0f32 || (light >= 65536.0f32 && (metal == 1.0f32 || tint <= 0.0f32)) {
         return 0.0f32;
     }
     if light >= 65536.0f32 || specular >= 65536.0f32 {
@@ -456,6 +455,9 @@ verified(abortfree) fn shade_surface(data: const f32[4][:], slot: u32, material:
     var cursor = after_maps(slot, flags);
     if (flags & 32768u32) != 0u32 {
         cursor = cursor + 1u32;
+    }
+    if (flags & 65536u32) != 0u32 {
+        cursor = cursor + 3u32;
     }
     var rows: f32[4] = [0; 4];
     while i < 24u32 && i < count {
@@ -614,10 +616,25 @@ verified(abortfree) program mesh_fragment<S: gpu::ReadStorage<f32[4]>>(key: u32,
             return [0.0; 4];
         }
         sample = sample_color(data, uv, image, mode);
-    } else if (mode & 416u32) == 0u32 {
+    } else if (mode & 416u32) == 0u32 && (mode & 65536u32) == 0u32 {
         return [0.0; 4];
     }
     var rgb: f32[3] = [sample[0] * color[0] * tint[0], sample[1] * color[1] * tint[1], sample[2] * color[2] * tint[2]];
+    var detail = DetailSample {};
+    var detail_row: u32 = 0;
+    if (mode & 65536u32) != 0u32 {
+        detail_row = if (mode & 128u32) != 0u32 {
+            after_maps(slot, mode) + 1u32
+        } else {
+            slot + 6u32
+        };
+        detail = sample_detail(data, detail_row, mode, uv, uv2, true);
+        rgb = [detail_channel(rgb[0], detail.albedo[0], detail), detail_channel(rgb[1], detail.albedo[1], detail),
+            detail_channel(rgb[2], detail.albedo[2], detail)];
+        if (mode & 128u32) == 0u32 {
+            rgb = [saturate_channel(rgb[0]), saturate_channel(rgb[1]), saturate_channel(rgb[2])];
+        }
+    }
     if (mode & 128u32) != 0u32 {
         var material = texel(data, slot + 10u32);
         var ao: f32 = 1;
@@ -639,9 +656,10 @@ verified(abortfree) program mesh_fragment<S: gpu::ReadStorage<f32[4]>>(key: u32,
         if (mode & 32768u32) != 0u32 {
             let image = texel(data, after_maps(slot, mode));
             let frame = spatial::Basis { x: tangent, y: binormal, z: normal };
-            n = mapped_normal(data, image, mode, uv, frame);
+            n = mapped_normal(data, image, mode, uv, frame, detail);
             if indirect {
-                let point = MappedPoint { frame: frame, uv: uv, normal: n, image: image, flags: mode };
+                let point = MappedPoint { frame: frame, uv: uv, normal: n, image: image, flags: mode,
+                    uv2: uv2, detail_row: detail_row };
                 variance = mapped_variance(data, index, point, clip);
             }
         } else {
