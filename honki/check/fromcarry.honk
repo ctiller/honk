@@ -14,6 +14,8 @@ import .indexing;
 import .carried_from;
 import .destroot_roots;
 import .retroots;
+import .retterms;
+import .gsstore;
 
 // Value v, of type vt, returned at pos to generic f, whose result this
 // body does not know: what it may not carry, read as a value and as the
@@ -26,6 +28,7 @@ fn generic_carry(g: Prog&, a: hast::Ast&, f: i64, v: i64, vt: i64, pos: i64) {
         0
     };
     g.gen_from_v = v;
+    g.carry_gs = gives_gs(g, a, v, vt);
     if !carried_leaves(g, a, f, v, pos, 0, cm) {
         g.gen_from_bad.push(v);
     }
@@ -34,6 +37,7 @@ fn generic_carry(g: Prog&, a: hast::Ast&, f: i64, v: i64, vt: i64, pos: i64) {
         g.gen_from_store.push(v);
     }
     g.gen_from_v = -1;
+    loose_gs(g, a, f, v, vt);
 }
 
 // The instance of generic function f the block or function being checked is
@@ -73,9 +77,9 @@ fn generic_carries(g: Prog&, a: hast::Ast&, r: i64, v: i64, vt: i64, t: i64) -> 
     var i = 0;
     while i < g.gen_from_req.len {
         if g.gen_from_req[i] == v {
-            add_carry_requirement(g, g.gen_from_req[i + 1], g.gen_from_req[i + 2], g.gen_from_req[i + 3], g.gen_from_req[i + 4]);
+            add_carry_requirement(g, g.gen_from_req[i + 1], g.gen_from_req[i + 2], g.gen_from_req[i + 3], g.gen_from_req[i + 4], g.gen_from_req[i + 5] != 0);
         }
-        i += 5;
+        i += 6;
     }
     return true;
 }
@@ -91,7 +95,8 @@ fn carry_requirements(g: Prog&, a: hast::Ast&, src: const u8[:]) {
         let p = g.crreq[i + 1];
         let f = g.crreq[i + 2];
         let pos = g.crreq[i + 3];
-        i += 4;
+        let gs0 = g.crreq[i + 4] != 0;
+        i += 5;
         var ok = false;
         var c = 0;
         let ni = g.ixcall.len;
@@ -126,15 +131,40 @@ fn carry_requirements(g: Prog&, a: hast::Ast&, src: const u8[:]) {
             if !mine {
                 continue;
             }
-            let r = Root { depth: g.ixarg[at + p * 6], name: g.ixarg[at + p * 6 + 1] };
-            let q = g.ixarg[at + p * 6 + 2];
+            // (a value holding views, given by value: what it views that dies
+            // first)
+            let dp = (at / 6 + p) * 4;
+            let held = !view_param(g, g.pinfo[g.fns[u].first + p].ty);
+            let r = if held {
+                Root { depth: g.ixdeep[dp], name: g.ixdeep[dp + 1] }
+            } else {
+                Root { depth: g.ixarg[at + p * 6], name: g.ixarg[at + p * 6 + 1] }
+            };
+            let q = if held {
+                g.ixdeep[dp + 2]
+            } else {
+                g.ixarg[at + p * 6 + 2]
+            };
             // (static data, never a temporary made for the call, §9.2)
             let x = strip_excl(a, g.ixarg[at + p * 6 + 4]);
             let xt = g.nty[x];
-            let stat = r.depth < 0 && (is_place(g, a, x) || (xt >= 0 && (g.types[xt].k == TK.Ref || g.types[xt].k == TK.Opt || g.types[xt].k == TK.Slice || xt == g.t_str)));
+            let stat = r.depth < 0 && (held || is_place(g, a, x) || (xt >= 0 && (g.types[xt].k == TK.Ref || g.types[xt].k == TK.Opt || g.types[xt].k == TK.Slice || xt == g.t_str)));
+            let gs = gs0 || g.ixdeep[dp + 3] % 2 == 1;
             ok = stat || (r.depth == 0 && q >= 0 && (g.fns[caller].decl == g.fns[f].decl || is_target(g, a, src, caller, f)));
+            if ok && !stat {
+                // What the call to f returns: what its parameter q gives it.
+                let one = g.ixdeep[dp + 3] >= 2 && plain_target(g, g.pinfo[g.fns[caller].first + q].ty) && plain_target(g, g.pinfo[g.fns[u].first + p].ty);
+                if one {
+                    from_term(g, caller, RS_PARAM, q);
+                } else {
+                    from_any(g, caller);
+                }
+                if gs {
+                    from_term(g, caller, RS_GSV, q);
+                }
+            }
             if !ok && r.depth == 0 && q >= 0 && carries(g, g.pinfo[g.fns[caller].first + q].ty) {
-                add_carry_requirement(g, caller, q, f, pos);
+                add_carry_requirement(g, caller, q, f, pos, gs);
                 ok = true;
             }
             if !ok {
@@ -147,44 +177,78 @@ fn carry_requirements(g: Prog&, a: hast::Ast&, src: const u8[:]) {
     }
 }
 
+// Whether a parameter of type t is a reference or a slice, rather than a
+// value holding some.
+fn view_param(g: Prog&, t: i64) -> bool {
+    let k = g.types[settle(g, t)].k;
+    return k == TK.Ref || k == TK.Opt || k == TK.Slice || settle(g, t) == g.t_str || !holds_view(g, t);
+}
+
 // Whether a parameter of type t gives its function a reference or view.
 fn carries(g: Prog&, t: i64) -> bool {
     return g.types[settle(g, t)].k == TK.Ref || holds_view(g, t);
 }
 
-fn add_carry_requirement(g: Prog&, u: i64, p: i64, f: i64, pos: i64) {
+fn add_carry_requirement(g: Prog&, u: i64, p: i64, f: i64, pos: i64, gs: bool) {
+    let v = if gs {
+        1
+    } else {
+        0
+    };
     if g.gen_from_v >= 0 {
         g.gen_from_req.push(g.gen_from_v);
         g.gen_from_req.push(u);
         g.gen_from_req.push(p);
         g.gen_from_req.push(f);
         g.gen_from_req.push(pos);
+        g.gen_from_req.push(v);
         return;
     }
     var i = 0;
     while i < g.crreq.len {
-        if g.crreq[i] == u && g.crreq[i + 1] == p && g.crreq[i + 2] == f {
+        if g.crreq[i] == u && g.crreq[i + 1] == p && g.crreq[i + 2] == f && g.crreq[i + 4] >= v {
             return;
         }
-        i += 4;
+        i += 5;
     }
     g.crreq.push(u);
     g.crreq.push(p);
     g.crreq.push(f);
     g.crreq.push(pos);
+    g.crreq.push(v);
 }
 
 // `return v from f` in f itself: what f returns is rooted in nothing of
 // its own, v going where a result of type t does (§7.9, §9.2).
 fn returns_own(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, t: i64, pos: i64) {
     let k = g.types[settle(g, t)].k;
-    if k == TK.Ref || k == TK.Opt || failed(g) {
-        return;   // (judged as its place is bound, from_value)
-    }
     let ret = g.ret;
     g.ret = t;
-    check_return_root(g, a, src, v, pos);
+    note_return(g, a, v);
+    // (a reference: judged as its place is bound, from_value)
+    if k != TK.Ref && k != TK.Opt && !failed(g) {
+        check_return_root(g, a, src, v, pos);
+    }
     g.ret = ret;
+}
+
+// The other parameters local v, holding views, holds some of (§9.2): each
+// call answers for them too.
+fn carry_rest(g: Prog&, v: i64, p: i64, f: i64, pos: i64) {
+    let k = scope_of(g, v);
+    if k < 0 || g.scopes[k].is_ref {
+        return;
+    }
+    var rs: i64[>..] = [];
+    roots_of(g, g.scopes[k], rs);
+    var i = 0;
+    while i < rs.len {
+        let q = param_index(g, Root { depth: rs[i], name: rs[i + 1] });
+        if rs[i] == 0 && q >= 0 && q != p && carries(g, g.pinfo[g.fns[g.cur].first + q].ty) {
+            add_carry_requirement(g, g.cur, q, f, pos, g.carry_gs);
+        }
+        i += 2;
+    }
 }
 
 // A long-distance return (§7.9) of a value holding references carries
@@ -198,9 +262,11 @@ fn carries_static(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, v: i64, pos
         returns_own(g, a, src, v, g.fns[f].ret, pos);
         return;
     }
+    g.carry_gs = gives_gs(g, a, v, g.fns[f].ret);
     if !carried_leaves(g, a, f, v, pos, 0, dest_mode(g, g.fns[f].ret)) && !defer_unseen(g, a, v) {
         error(g, pos, "a long-distance return may only carry references to globals or static data");
     }
+    loose_gs(g, a, f, v, g.fns[f].ret);
 }
 
 fn carries_static_tuple(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, vals: hast::List, pos: i64) {
@@ -220,9 +286,109 @@ fn carries_static_tuple(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, vals:
             returns_own(g, a, src, hast::at(a, vals, i), ft, pos);
             continue;
         }
+        g.carry_gs = gives_gs(g, a, hast::at(a, vals, i), ft);
+        loose_gs(g, a, f, hast::at(a, vals, i), ft);
         if !carried_leaves(g, a, f, hast::at(a, vals, i), pos, 0, dest_mode(g, ft)) {
             error(g, pos, "a long-distance return may only carry references to globals or static data");
             return;
         }
+    }
+}
+
+// Whether value x, stored as a type t, may be a view into the elements of a
+// grow-shrink array (§5.2).
+fn gives_gs(g: Prog&, a: hast::Ast&, x: i64, t: i64) -> bool {
+    return !failed(g) && g.types[settle(g, t)].k != TK.Arr && gs_view(g, a, x, t) != -1;
+}
+
+// Whether value x is of one storage, what it names or a slice of that.
+fn exact_view(g: Prog&, a: hast::Ast&, x: i64) -> bool {
+    match a.nodes[x].e {
+        Slice s => {
+            return exact_view(g, a, s.obj);
+        },
+        _ => {}
+    }
+    return exact_arg(g, a, x);
+}
+
+// Whether a parameter of type t leads to one storage: what it refers to or
+// views, which holds no reference itself.
+fn plain_target(g: Prog&, t: i64) -> bool {
+    let u = g.types[settle(g, t)];
+    return settle(g, t) == g.t_str || ((u.k == TK.Ref || u.k == TK.Slice) && !holds_view(g, u.a));
+}
+
+// Function f's long-distance returns give it what term (k, x) does: part of
+// its summary, which a call of it checked before does not know yet.
+fn from_term(g: Prog&, f: i64, k: i64, x: i64) {
+    let key = rs_key(g, f);
+    if key < 0 {
+        return;
+    }
+    if !in_list(g.rs_in, head_of(g.rs_ihd, key), k, x) {
+        g.rs_dirty = true;
+    }
+    rs_add(g, f, k, x);
+}
+
+// A long-distance return to function f gives its summary static data, what
+// its calls give the value beside (carry_requirements), or where that is
+// not traced (loose), whatever an argument may lead to.
+fn carried_return(g: Prog&, f: i64, loose: bool) {
+    if g.fns[f].ret < 0 || !holds_view(g, g.fns[f].ret) {
+        return;
+    }
+    if g.fns[f].outer >= 0 {
+        rs_add(g, f, RS_WILD, 0);
+    } else if loose {
+        from_any(g, f);
+    } else {
+        rs_add(g, f, RS_STATIC, 0);
+    }
+}
+
+// Function f's long-distance returns may give it what any of its
+// parameters leads to: a term each, the value's roots being any of theirs
+// (§9.2 Merged values).
+fn from_any(g: Prog&, f: i64) {
+    for i in 0..g.fns[f].n {
+        if carries(g, g.pinfo[g.fns[f].first + i].ty) {
+            from_term(g, f, RS_PARAM, i);
+        }
+    }
+}
+
+// Whether a long-distance return written here is of a value not traced to
+// its target's parameters: in a nested function, a block or a member, it
+// may be of a captured variable.
+fn loose_return(g: Prog&) -> bool {
+    return g.cur < 0 || g.ctl_m >= 0 || g.fns[g.cur].outer >= 0 || g.fns[g.cur].blk >= 0;
+}
+
+// Such a return to f of v (of type t), a view into the elements of a
+// captured grow-shrink array: f's result may be one, of its parameter that
+// array is, or of one it captures itself (§5.2).
+fn loose_gs(g: Prog&, a: hast::Ast&, f: i64, v: i64, t: i64) {
+    if failed(g) || !loose_return(g) || !holds_view(g, t) {
+        return;
+    }
+    let gk = gs_view(g, a, v, t);
+    if gk == -1 {
+        return;
+    }
+    let name = if gk >= 0 {
+        g.scopes[gk].name
+    } else {
+        -2 - gk
+    };
+    for i in 0..g.fns[f].n {
+        if g.pinfo[g.fns[f].first + i].name == name {
+            from_term(g, f, RS_GSV, i);
+            return;
+        }
+    }
+    if g.fns[f].outer >= 0 {
+        from_term(g, f, RS_CAPT_GSV, name);
     }
 }
