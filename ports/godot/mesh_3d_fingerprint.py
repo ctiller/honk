@@ -181,6 +181,7 @@ def compare(corpus, ref, got, iris):
                 positional += 1
                 continue
             if (channel < 3 and abs(a - b) <= limits.get(names[index], 0)
+                    and not (names[index].startswith("material-mirror-") and 255 in (a, b))
                     and min(a, b) >= 13 and ref[offset - channel + 3] == 255):
                 # Outside the curved cases only dark conversion steps
                 # may differ by more than one sRGB level.
