@@ -41,8 +41,24 @@ Density starts at 0.01. Like Godot's Environment setter, assigning
 (0), which restores 0.01. Put an explicit density after the mode.
 Use finite values, nonnegative density (at most one in depth mode),
 a positive curve, normalized sRGB `fog_light_color` and
-`fog_light_energy` from 0 through 65,504. Sun scatter, aerial perspective,
-volumetric fog and sky resources remain unsupported.
+`fog_light_energy` from 0 through 65,504. At maximum energy, tiny
+densities amplify rounding differences. At density `1e-8` on a red
+fog quad, the red channel differed by 13 levels near black.
+Sun scatter, volumetric fog and sky resources remain unsupported.
+
+## Aerial perspective
+
+Set `fog_aerial_perspective` after `background_mode`. It defaults to
+zero and accepts values through one. Like Godot, the loader resets
+it to zero on every assignment of either flat background mode.
+In Honk, set `spatial::Fog.aerial` directly.
+
+On meshes, aerial perspective blends the fog color toward the
+environment's radiance. Flat environments have black radiance, so
+the renderer scales the shared linear fog tint by `1 - aerial`
+before the fragment program reads it. Opacity stays the same.
+On an opaque background, the blend instead uses the previous sky
+color, before applying `fog_sky_affect`.
 
 ## Draw history
 
@@ -72,7 +88,9 @@ runs those programs with host handlers and simulates a failed draw.
 
 Run `build/honkc-graphics-pipe.exe run ports/godot/fog_test.honk` and the
 [mesh fingerprinter](godot_mesh.md#comparison).
-The [192 fog scenes](../../ports/godot/fog_cases.py) require byte-exact
+The [373 fog scenes](../../ports/godot/fog_cases.py) require byte-exact
 RGBA8 and geometry traces. The comparison includes camera overrides,
 rotated height fog, material opt-outs, emission above one, unshaded
-detail and the draw sequence described above.
+detail and 181 aerial perspective cases covering property order,
+transparent and opaque viewports, sky history and near-white channels
+that round up to RGB10 code 512.

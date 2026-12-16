@@ -109,6 +109,37 @@ def fog_cases():
             src = stage("fog_light_color = Color(1,0.5,0.25,1)", f"background_energy_multiplier = {gain}",
                         f"fog_sky_affect = {sky}").replace("0.25,0.5,0.75,1", "1,1,1,1")
             yield f"bright-sky-{energy}-{sky}", src, True
+    yield from aerial_cases()
+
+
+AERIAL = (0, 0.01, 0.125, 0.25, 0.333, 0.5, 0.75, 1)
+
+
+def aerial_cases():
+    red = "fog_light_color = Color(1,0,0,1)"
+    depth = "fog_mode = 1\nfog_depth_begin = 2\nfog_depth_end = 4"
+    dense = "fog_density = 16"
+    full = "fog_aerial_perspective = 1"
+    # Separate the sky's previous clear from the material's black radiance.
+    blue = "background_color = Color(0,0,1,1)"
+    green = "background_color = Color(0,1,0,1)"
+    yield "aerial-prime", stage(red, dense, blue), True
+    yield "aerial-see-blue", stage(red, dense, full, green), True
+    yield "aerial-skip", stage(red, dense, full, blue), False
+    yield "aerial-see-green", stage(red, dense, full), True
+    yield "aerial-near-one", stage(red, "fog_aerial_perspective = 0.0000001"), True
+    for opaque in (False, True):
+        prefix = "aerial-solid-" if opaque else "aerial-alpha-"
+        for value in AERIAL:
+            aerial = f"fog_aerial_perspective = {value}"
+            for label, fields in (("red", (red, dense)), ("depth", (depth,)), ("natural", ()),
+                                  ("reset", ("background_mode = 0",)), ("same", ("background_mode = 1",)),
+                                  ("half", ("fog_sky_affect = 0.5",)), ("dark", ("fog_light_energy = 0",)),
+                                  ("bright", ("fog_light_energy = 4", "background_energy_multiplier = 1.25"))):
+                yield f"{prefix}{label}-{value}", stage(aerial, *fields), opaque
+            yield f"{prefix}override-{value}", stage("background_mode = 0", aerial, red, dense), opaque
+            yield f"{prefix}off-{value}", stage(aerial, dense, material="disable_fog = true", packed=True), opaque
+            yield f"{prefix}unlit-{value}", stage(aerial, "fog_density = 0.5", material="shading_mode = 0"), opaque
 
 
 def add_fog(work, corpus):
@@ -144,6 +175,29 @@ def validate_fog(frames):
     if frame("bright-sky-4-1")[:4] != bytes((255, 137, 0, 255)) or frame("bright-sky-100-1")[:4] != black:
         raise AssertionError("lost the sky blend's single-precision cancellation")
     center = 4 * (16 * 48 + 24)
+    if frame("aerial-near-one")[:4] != red:
+        raise AssertionError("near-full fog tint failed to resolve to red")
+    for label, background in (("see-blue", blue), ("skip", bytes((0, 0, 255, 0))), ("see-green", green)):
+        data = frame("aerial-" + label)
+        if data[:4] != background or data[center:center + 4] != black:
+            raise AssertionError(f"wrong sky history or material radiance in aerial-{label}")
+    for prefix in ("aerial-alpha-", "aerial-solid-"):
+        for key in ("reset", "same"):
+            same(prefix + key + "-0", *(prefix + key + f"-{v}" for v in AERIAL[1:]))
+        for key in ("red", "override", "depth", "unlit"):
+            distinct(*(prefix + key + f"-{v}" for v in AERIAL))
+        for v in AERIAL:
+            data = frame(prefix + f"red-{v}")
+            if data[center:center + 4] != frame(prefix + f"override-{v}")[center:center + 4]:
+                raise AssertionError(f"flat background changed the mesh tint at {v}")
+            if frame(prefix + f"off-{v}")[center:center + 4] != black:
+                raise AssertionError("aerial perspective reached an opted-out surface")
+    for v in AERIAL:
+        same(f"aerial-alpha-natural-{v}", f"aerial-alpha-half-{v}")
+        same("alpha-off", f"aerial-alpha-off-{v}", f"aerial-alpha-dark-{v}")
+    same("alpha-default", "aerial-alpha-natural-0", "aerial-alpha-same-1")
+    same("alpha-off", "aerial-alpha-red-1", "aerial-alpha-depth-1")
+    distinct(*(f"aerial-solid-dark-{v}" for v in AERIAL))
     for label, rgb in (("detail-1", (204, 255, 255)), ("detail-2", (92, 0, 0)),
                        ("detail-off-1", (255, 255, 255)), ("detail-off-2", (0, 0, 0))):
         if frame(label)[center:center + 4] != bytes((*rgb, 255)):
