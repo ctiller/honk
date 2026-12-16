@@ -94,10 +94,16 @@ func trace_primitives(node: Node, ids: Array[Mesh], trace: FileAccess):
             trace.store_32(mesh.get_surface_count())
             for i in mesh.get_surface_count():
                 var active: StandardMaterial3D = node.get_active_material(i)
-                trace.store_float(active.albedo_color.r)
-                trace.store_float(active.albedo_color.g)
-                trace.store_float(active.albedo_color.b)
-                trace.store_32(active.cull_mode)
+                if active == null:
+                    # Mobile fallback shader, marked separately from resource colors.
+                    for channel in 3:
+                        trace.store_float(0.6)
+                    trace.store_32(0x80000000)
+                else:
+                    trace.store_float(active.albedo_color.r)
+                    trace.store_float(active.albedo_color.g)
+                    trace.store_float(active.albedo_color.b)
+                    trace.store_32(active.cull_mode)
                 if index < 0:
                     var label: String = mesh.surface_get_name(i) if mesh is ArrayMesh else ""
                     var encoded := label.to_utf8_buffer()
