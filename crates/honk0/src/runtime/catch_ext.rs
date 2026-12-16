@@ -7,7 +7,9 @@ pub const RUNTIME_CATCH_EXT: &str = r#####"
 #if defined(__GNUC__) && !defined(__clang__) && !defined(__TINYC__)
 #pragma GCC diagnostic ignored "-Wclobbered"
 #endif
-#ifdef GS_EMBEDDED_JIT
+#if defined(GS_FREESTANDING)
+#define gs_catch_setjmp(p) gs_fs_setjmp((void *)(p))
+#elif defined(GS_EMBEDDED_JIT)
 #ifdef _WIN32
 int _setjmp(void *, void *);
 #define gs_catch_setjmp(p) _setjmp((p), 0)

@@ -28,6 +28,9 @@ static GS_TLS gs_defer_frame gs_defers[GS_DEFER_MAX];
 static GS_TLS int64_t gs_ndefer;
 static GS_TLS int gs_unwinding;
 static GS_TLS int64_t gs_unwind_floor;
+/* The frames below this one are not this code's to take: a trap entry's
+   (honkc's --freestanding) lie above those of the code it stopped. */
+static GS_TLS int64_t gs_catch_floor;
 static GS_TLS int gs_caught_k;
 /* The failed check's kind (GS_FAIL_KIND), whichever frame caught it. */
 static GS_TLS int gs_caught_fail_k;
@@ -89,10 +92,11 @@ static void gs_catch_throw(const void *msg, int64_t len) {
     gs_fail_kind = 0;
     int64_t at = -1;
     if (kind != 0) {
-        if (gs_check_top >= 0 && gs_check_top < gs_ncatch && gs_catches[gs_check_top].check == 1)
+        if (gs_check_top >= gs_catch_floor && gs_check_top < gs_ncatch &&
+            gs_catches[gs_check_top].check == 1)
             at = gs_check_top;
     }
-    for (int64_t i = gs_ncatch - 1; i >= 0 && at < 0; i--)
+    for (int64_t i = gs_ncatch - 1; i >= gs_catch_floor && at < 0; i--)
         if (gs_catches[i].check != 1 && (kind != 7 || gs_catches[i].check == 2)) at = i;
     if (gs_unwinding && (at < 0 || at < gs_unwind_floor)) {
         gs_unwinding = 0;

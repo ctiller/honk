@@ -1,0 +1,204 @@
+// The guest's pair of 8259A interrupt controllers (Intel 8259A data
+// sheet): master at ports 0x20-0x21 with the slave cascaded on its IRQ 2,
+// slave at 0xa0-0xa1. Edge lines latch into IRR on a rising edge; a level
+// line's IRR bit follows the line.
+
+struct Chip {
+    irr: u8,
+    isr: u8,
+    imr: u8,
+    base: u8,
+    // which ICW comes next (0: none, 2..4), and whether ICW4 is coming
+    icw: u8,
+    want_icw4: bool,
+    read_isr: bool,
+    auto_eoi: bool,
+    lines: u8,
+}
+
+struct Pic {
+    m: Chip,
+    s: Chip,
+}
+
+fn chip_new(base: u8) -> Chip {
+    return Chip { irr: 0, isr: 0, imr: 0xff, base: base, icw: 0, want_icw4: false,
+        read_isr: false, auto_eoi: false, lines: 0 };
+}
+
+fn pic_new() -> Pic {
+    return Pic { m: chip_new(0x08), s: chip_new(0x70) };
+}
+
+// The highest-priority (lowest-numbered) bit of v, or -1.
+fn low_bit(v: u8) -> i64 {
+    for i in 0..8 {
+        if v >> (i as u8) & 1 != 0 {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// The IRQ a chip would deliver now: requested, unmasked, and above
+// everything in service (fully nested mode), or -1.
+fn chip_pending(c: const Chip&) -> i64 {
+    let want = c.irr & ~c.imr;
+    let p = low_bit(want);
+    if p < 0 {
+        return -1;
+    }
+    let s = low_bit(c.isr);
+    if s >= 0 && s <= p {
+        return -1;
+    }
+    return p;
+}
+
+// The slave's output drives the master's IRQ 2.
+fn cascade(p: Pic&) {
+    let bit: u8 = 4;
+    if chip_pending(p.s) >= 0 {
+        p.m.irr = p.m.irr | bit;
+    } else {
+        p.m.irr = p.m.irr & ~bit;
+    }
+}
+
+// Sets an IRQ line (0..15) to level; edge lines latch on a rising edge.
+fn pic_line(p: Pic&, irq: i64, level: bool, edge: bool) {
+    if irq >= 8 {
+        chip_line(p.s, irq - 8, level, edge);
+    } else {
+        chip_line(p.m, irq, level, edge);
+    }
+    cascade(p);
+}
+
+fn chip_line(c: Chip&, n: i64, level: bool, edge: bool) {
+    let bit = (1 as u8) << (n as u8);
+    let was = c.lines & bit != 0;
+    if level {
+        c.lines = c.lines | bit;
+        if !edge || !was {
+            c.irr = c.irr | bit;
+        }
+    } else {
+        c.lines = c.lines & ~bit;
+        if !edge {
+            c.irr = c.irr & ~bit;
+        }
+    }
+}
+
+// The vector the guest should take next, or -1.
+fn pic_vector(p: const Pic&) -> i64 {
+    let irq = chip_pending(p.m);
+    if irq < 0 {
+        return -1;
+    }
+    if irq == 2 {
+        let s = chip_pending(p.s);
+        if s >= 0 {
+            return s + p.s.base;
+        }
+        return -1;
+    }
+    return irq + p.m.base;
+}
+
+// The guest took the interrupt at vector, the one it was offered: that IRQ
+// is in service and no longer requested, whatever else is pending now.
+fn pic_ack(p: Pic&, vector: i64) {
+    let mb: i64 = p.m.base;
+    let sb: i64 = p.s.base;
+    if vector >= sb && vector < sb + 8 {
+        chip_ack(p.s, vector - sb);
+        chip_ack(p.m, 2);
+    } else if vector >= mb && vector < mb + 8 && vector != mb + 2 {
+        chip_ack(p.m, vector - mb);
+    }
+    cascade(p);
+}
+
+fn chip_ack(c: Chip&, n: i64) {
+    let bit = (1 as u8) << (n as u8);
+    c.irr = c.irr & ~bit;
+    if !c.auto_eoi {
+        c.isr = c.isr | bit;
+    }
+}
+
+fn chip_write(c: Chip&, port: i64, v: u8) {
+    if port == 0 {
+        if v & 0x10 != 0 {
+            // ICW1
+            c.imr = 0;
+            c.isr = 0;
+            c.irr = 0;
+            c.icw = 2;
+            c.want_icw4 = v & 1 != 0;
+            c.read_isr = false;
+        } else if v & 0x18 == 0 {
+            // OCW2
+            let cmd = v >> 5;
+            if cmd == 1 {
+                let s = low_bit(c.isr);
+                if s >= 0 {
+                    c.isr = c.isr & ~((1 as u8) << (s as u8));
+                }
+            } else if cmd == 3 {
+                c.isr = c.isr & ~((1 as u8) << (v & 7));
+            }
+        } else if v & 0x18 == 0x08 {
+            // OCW3
+            if v & 2 != 0 {
+                c.read_isr = v & 1 != 0;
+            }
+        }
+        return;
+    }
+    if c.icw == 2 {
+        c.base = v & 0xf8;
+        c.icw = 3;
+    } else if c.icw == 3 {
+        c.icw = if c.want_icw4 {
+            4
+        } else {
+            0
+        };
+    } else if c.icw == 4 {
+        c.auto_eoi = v & 2 != 0;
+        c.icw = 0;
+    } else {
+        c.imr = v;
+    }
+}
+
+fn chip_read(c: const Chip&, port: i64) -> u8 {
+    if port == 0 {
+        return if c.read_isr {
+            c.isr
+        } else {
+            c.irr
+        };
+    }
+    return c.imr;
+}
+
+// Port I/O at 0x20/0x21 (master) or 0xa0/0xa1 (slave).
+fn pic_out(p: Pic&, port: u64, v: u8) {
+    if port >= 0xa0 {
+        chip_write(p.s, (port & 1) as i64, v);
+    } else {
+        chip_write(p.m, (port & 1) as i64, v);
+    }
+    cascade(p);
+}
+
+fn pic_in(p: const Pic&, port: u64) -> u8 {
+    if port >= 0xa0 {
+        return chip_read(p.s, (port & 1) as i64);
+    }
+    return chip_read(p.m, (port & 1) as i64);
+}

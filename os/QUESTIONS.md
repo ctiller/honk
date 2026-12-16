@@ -1,71 +1,46 @@
-# Open design questions
+# Design questions
 
-Choices [DESIGN.md](DESIGN.md) leaves to Craig, each with its options.
-Gaps in Honk itself are findings in `docs/findings/` instead (GAPS.md).
+Choices [DESIGN.md](DESIGN.md) leaves to Craig. Answered ones keep his
+words of 2026-12-13 and say where the design applies them; open ones keep
+their options. Gaps in Honk itself are findings in `docs/findings/`
+instead (GAPS.md).
 
-## Q1. Virtualization target
+## Answered
 
-The ISA and extension; milestone 1 needs one.
+* **Q1. Virtualization target**: "both" (x86-64 SVM and VMX, behind one
+  `Vcpu` capability). DESIGN.md §1.
+* **Q2. Boot protocol**: "uefi". DESIGN.md §1; GAPS.md gaps 3 and 11.
+* **Q3. Exits, emulation and exposure**: "tiered: kernel (per vm,
+  escalating to global if needed) or lower priv monitor, depending on exit
+  and isolation level, some vms can see physical hardware -- i expect a gpu
+  os that handles that hardware directly, the same for storage maybe
+  multiple, and most application operating systems will be completely
+  isolated". DESIGN.md §1 (Exits), §2. The rest of Q3 is Q12 and Q14.
+* **Q4. Handover**: "target, guest time keeps running ticks are handled,
+  priviledged operation to update the kernel -- once bootstrapped [the agent]
+  will run in a guest os and develop the kernel it's running on, we should
+  have a rollback". HANDOVER.md; DESIGN.md §4. What checks the image,
+  and when a handover commits or rolls back, is Q13.
+* **Q5. State evolution**: "propose that each kernel writes a wasm program
+  that can program its state against a set of hooks, and the new kernels
+  run that program in an interpreter". The proposal is [HANDOVER.md](HANDOVER.md), for
+  Craig's review.
+* **Q7. A failed check in the kernel**: "kernel should never fail - ok to
+  eject a misbehaving vm though; consider recovery for central services".
+  DESIGN.md §1 (The kernel never fails), §2.
+* **Q10. Limits**: "we can start new vms -- the 1ms O(1) is about blackout
+  time -- how long do the vms become degraded". Read as: VMs start while
+  the system runs, so global state may grow; the 1 ms O(1) bound is on
+  each interval a VM is stopped (a blackout), and the design must say how
+  long VMs run degraded. DESIGN.md §1 (Shards), §3.
+* **Q11. Shard representation**: "see previous answers". Derived from Q5:
+  the next image rebuilds state by running a program, never reading the
+  last image's records, so each image picks its own representation.
+  DESIGN.md §1 (Shards).
 
-* **x86-64 SVM**: control block in ordinary memory; QEMU's TCG emulates it,
-  and the development host of 2026-12 (AMD, `kvm_amd` nested=1) runs it
-  under KVM.
-* **x86-64 VMX**: opaque VMCS (`VMREAD`, `VMWRITE`, `VMCLEAR`); TCG does not
-  emulate it, so it needs an Intel host with nested KVM.
-* **Both**, behind one `Vcpu` capability.
-* **AArch64 EL2**: honkc has an `Aarch64` target; TCG emulates EL2, slowly
-  on this x86 host.
+## Open
 
-## Q2. Boot protocol
-
-* **Multiboot 1**: QEMU's `-kernel` loads it; 32-bit entry, so the shim
-  enters long mode; a 64-bit ELF needs the header's address fields or a
-  32-bit wrapper.
-* **PVH** ELF note: also `-kernel`, 32-bit entry.
-* **UEFI** (OVMF under QEMU): long mode and a memory map, but a PE image,
-  which honkc does not write.
-* **Limine**: long mode and a higher-half mapping, through a third-party
-  loader.
-
-## Q3. Exits, emulation and exposure
-
-Does a library OS run in a VM, or as Honk code beside the kernel? Who
-handles exits and emulates devices: the kernel (as KVM); a per-VM
-monitor at lower privilege (as NOVA, seL4), costing a privilege switch per
-exit; a per-VM monitor in the kernel holding only its VM's capabilities and
-running in its VM's mm; or passthrough only, with the kernel handling only
-architectural exits. Also: what may a VM be granted (dedicated cores or
-time slices, physically contiguous memory, interrupt vectors); may it read
-which physical resources it holds; and what deadline does a holder get to
-return a revoked resource?
-
-## Q4. Handover
-
-1. Is the O(1), under-1 ms ideal a bound every choice must meet, or a
-   target? May a VM take one slower exit after a handover (lazy adoption
-   or migration, Q5)? May the preparation before the pause grow with the
-   number of VMs (mapping the new image into each mm), or must it not,
-   with every mm sharing the kernel region's page tables?
-2. Does guest-visible time run through the pause (timers fire up to 1 ms
-   late) or is the guest's clock held back?
-3. Where does the next image come from (the base guest, a disk, the
-   network, the running image for recovery), and what checks it (a
-   signature, a proof artifact)?
-4. If the new kernel cannot adopt the global shard, does it return to the
-   old image, kept mapped until the new one commits?
-5. If one VM's shard fails the new kernel's check: stop that VM, leave it
-   to the old image's code, or roll the handover back?
-
-## Q5. State evolution
-
-A new kernel cannot convert every shard in the pause. Options: a frozen
-in-place format per version, each kernel reading its own and the previous
-one; lazy migration of a VM's shard at its first exit (one O(shard) exit
-the VM may notice) or in the background; or reserved spare fields only.
-Also: must a handover to an older kernel work, and does a failed shard
-check reject or repair?
-
-## Q6. Several CPUs
+### Q6. Several CPUs
 
 How a VM with vCPUs on several CPUs uses its shard: one kernel worker per
 shard, other CPUs sending it messages (as Barrelfish); the shard handed to
@@ -76,42 +51,44 @@ temporary mapping, which gives up DESIGN.md §1's rule that a bug while
 handling one VM never stores into another VM's shard directly. Are vCPUs
 pinned or scheduled?
 
-## Q7. A failed check in the kernel
+### Q8. Base guest
 
-Halt every CPU after reporting; fail only the VM whose exit was being
-handled (the global shard then changes only at the end of an exit); or
-report and hand over into a fresh copy of the image. Does stack overflow
-follow the same rule?
+Craig: "linux abi written in honk (with just what's needed for target
+apps) unless it's stupidly easy to bring up linux directly - do research
+here". The research is [BASE-GUEST.md](BASE-GUEST.md); whether that counts
+as stupidly easy is his call. Also open: are its devices emulated virtio, or
+passed through behind the IOMMU; which userland; and must it be built from
+source inside the system?
 
-## Q8. Base guest
-
-What it is: a Linux kernel (full ABI at once; the hypervisor supplies a
-boot path, firmware tables and devices); a Linux-ABI library OS in Honk (as
-gVisor or WSL 1); or the first, then the second. Its devices: emulated
-virtio, or passthrough behind the IOMMU. Which userland, and must it be
-built from source inside the system?
-
-## Q9. Self-hosting
+### Q9. Self-hosting
 
 How the base guest tests a kernel it built: nested virtualization exposed
 to it, so QEMU with KVM runs inside; QEMU's TCG inside it; or a handover
-with automatic return to the old image. Is the objective met on real
-hardware, or under QEMU with KVM on a development host (whose memory, 30 GB
-on the host of 2026-12, bounds the base guest's)?
+with rollback (Q4) as the test. Is the objective met on real hardware, or
+under QEMU with KVM on a development host (whose memory, 30 GB on the host
+of 2026-12, bounds the base guest's)?
 
-## Q10. Limits
+### Q12. Grants and revocation
 
-Is the global shard sized at boot for maximum numbers of CPUs, VMs,
-devices and frame ranges, or may it grow while the system runs? Growing
-gives up DESIGN.md §1's "nothing global grows with the VMs".
+What may a VM be granted (dedicated cores or time slices, physically
+contiguous memory, interrupt vectors); may it read which physical
+resources it holds; and what deadline does a holder get to return a
+revoked resource before it is ejected (Q7)?
 
-## Q11. Shard representation
+### Q13. Checking and committing a handover
 
-Records in handler storage linked by pool-relative references (index types
-and checked links, but such a shard reaches a new image only rebuilt:
-GAPS.md gap 13), or flat records in memory the boot shim passes to exports
-(usable in place by each image if `docs/findings/address-to-reference.md`
-lets a foreign caller pass such memory, language §7.11, with links as
-plain offsets the kernel checks)? This decides how much the handover
-(milestone 4) needs `storage-outliving-program`, and several CPUs
-(milestone 6) `handler-storage-between-threads`.
+1. Beyond the `KernelUpdate` capability, what checks a new image before
+   the handover: a signature, a proof artifact the old kernel checks, or
+   nothing more?
+2. When the global move fails (HANDOVER.md), does every VM stay on the old
+   image? When a VM's move fails, is that VM stopped, left on the old
+   image, or is the whole handover rolled back? Does a rejected module get
+   repaired, or only rejected?
+3. When does a handover commit, so the old image and its state are freed:
+   once every VM has moved, after a probation period, or when the VM that
+   asked for it says so? What else rolls it back: a watchdog, the asking
+   VM, or both?
+
+### Q14. Library OSes
+
+Does a library OS run in a VM, as Honk code beside the kernel, or both?

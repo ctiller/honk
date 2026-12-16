@@ -1,0 +1,191 @@
+// The guest's 8254 interval timer (Intel 82C54 data sheet), counting at
+// 1.193182 MHz against the host's TSC: channel 0 interrupts on IRQ 0 in
+// mode 0 (one shot) or modes 2 and 3 (periodic); channel 2's gate and
+// output are bits 0 and 5 of port 0x61.
+
+let PIT_HZ: u64 = 1193182;
+
+struct Chan {
+    mode: u8,
+    access: u8,
+    // the next byte of a low-then-high access is the high one
+    hi_next: bool,
+    read_hi_next: bool,
+    reload: u64,
+    low: u64,
+    start: u64,
+    latched: bool,
+    latch: u64,
+    running: bool,
+}
+
+struct Pit {
+    ch: Chan[3],
+    tsc_khz: u64,
+    port61: u8,
+    // TSC of channel 0's next interrupt, or 0 for none
+    next_irq: u64,
+}
+
+fn chan_new() -> Chan {
+    return Chan { mode: 0, access: 3, hi_next: false, read_hi_next: false, reload: 0x10000,
+        low: 0, start: 0, latched: false, latch: 0, running: false };
+}
+
+fn pit_new(tsc_khz: u64) -> Pit {
+    return Pit { ch: [chan_new(), chan_new(), chan_new()], tsc_khz: tsc_khz, port61: 0,
+        next_irq: 0 };
+}
+
+// PIT ticks in TSC cycles d.
+fn ticks(khz: u64, d: u64) -> u64 {
+    let ms = d / khz;
+    return ms * PIT_HZ / 1000 + (d % khz) * PIT_HZ / (khz * 1000);
+}
+
+// TSC cycles of n PIT ticks.
+fn cycles(khz: u64, n: u64) -> u64 {
+    return n * khz * 1000 / PIT_HZ;
+}
+
+fn periodic(c: const Chan&) -> bool {
+    return c.mode == 2 || c.mode == 3;
+}
+
+// The count a read sees at TSC now.
+fn chan_count(khz: u64, c: const Chan&, now: u64) -> u64 {
+    if !c.running {
+        return c.reload & 0xffff;
+    }
+    let t = ticks(khz, now - c.start);
+    if periodic(c) {
+        return c.reload - t % c.reload;
+    }
+    return (c.reload - t) & 0xffff;
+}
+
+// Whether channel 2's output is high (mode 0: once the count has run out).
+fn out2(p: const Pit&, now: u64) -> bool {
+    let c = p.ch[2];
+    if !c.running {
+        return false;
+    }
+    let t = ticks(p.tsc_khz, now - c.start);
+    if periodic(c) {
+        return t % c.reload < c.reload / 2;
+    }
+    return t >= c.reload;
+}
+
+fn start_chan(p: Pit&, n: i64, now: u64) {
+    p.ch[n].running = true;
+    p.ch[n].start = now;
+    if n == 0 {
+        p.next_irq = now + cycles(p.tsc_khz, p.ch[0].reload);
+    }
+}
+
+fn pit_out(p: Pit&, port: u64, v: u8, now: u64) {
+    if port == 0x43 {
+        let n = (v >> 6) as i64;
+        if n == 3 {
+            return;
+        }
+        let access = v >> 4 & 3;
+        if access == 0 {
+            p.ch[n].latched = true;
+            p.ch[n].latch = chan_count(p.tsc_khz, p.ch[n], now);
+            p.ch[n].read_hi_next = false;
+            return;
+        }
+        p.ch[n].access = access;
+        p.ch[n].mode = v >> 1 & 7;
+        if p.ch[n].mode > 5 {
+            p.ch[n].mode = p.ch[n].mode - 4;
+        }
+        p.ch[n].hi_next = false;
+        p.ch[n].read_hi_next = false;
+        p.ch[n].running = false;
+        if n == 0 {
+            p.next_irq = 0;
+        }
+        return;
+    }
+    let n = (port - 0x40) as i64;
+    let a = p.ch[n].access;
+    if a == 1 {
+        p.ch[n].reload = v;
+    } else if a == 2 {
+        p.ch[n].reload = (v as u64) << 8;
+    } else if !p.ch[n].hi_next {
+        p.ch[n].low = v;
+        p.ch[n].hi_next = true;
+        return;
+    } else {
+        p.ch[n].reload = p.ch[n].low | (v as u64) << 8;
+        p.ch[n].hi_next = false;
+    }
+    if p.ch[n].reload == 0 {
+        p.ch[n].reload = 0x10000;
+    }
+    start_chan(p, n, now);
+}
+
+fn pit_in(p: Pit&, port: u64, now: u64) -> u8 {
+    let n = (port - 0x40) as i64;
+    var v = p.ch[n].latch;
+    if !p.ch[n].latched {
+        v = chan_count(p.tsc_khz, p.ch[n], now);
+    }
+    let a = p.ch[n].access;
+    var hi = a == 2;
+    if a == 3 {
+        hi = p.ch[n].read_hi_next;
+        p.ch[n].read_hi_next = !hi;
+    }
+    if a != 3 || hi {
+        p.ch[n].latched = false;
+    }
+    let b = if hi {
+        v >> 8
+    } else {
+        v
+    };
+    return (b & 0xff) as! u8;
+}
+
+fn port61_in(p: Pit&, now: u64) -> u8 {
+    // bit 4 toggles with the DRAM refresh; bit 5 is channel 2's output
+    p.port61 = p.port61 ^ 0x10;
+    var v = p.port61 & 0x1f;
+    if out2(p, now) {
+        v = v | 0x20;
+    }
+    return v;
+}
+
+fn port61_out(p: Pit&, v: u8, now: u64) {
+    let was = p.port61 & 1;
+    p.port61 = p.port61 & 0x10 | v & 0x0f;
+    // a rising gate restarts channel 2 in mode 0 and 1
+    if was == 0 && v & 1 != 0 && p.ch[2].reload != 0 {
+        start_chan(p, 2, now);
+    }
+}
+
+// Whether IRQ 0 is due at now; moves the next interrupt on.
+fn pit_due(p: Pit&, now: u64) -> bool {
+    if p.next_irq == 0 || now < p.next_irq {
+        return false;
+    }
+    if periodic(p.ch[0]) {
+        let period = cycles(p.tsc_khz, p.ch[0].reload);
+        p.next_irq = p.next_irq + period;
+        if p.next_irq <= now {
+            p.next_irq = now + period;
+        }
+    } else {
+        p.next_irq = 0;
+    }
+    return true;
+}

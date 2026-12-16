@@ -142,6 +142,19 @@ func run():
             var ids: Array[Mesh] = []
             trace_primitives(root_3d, ids, trace)
             trace.store_32(0)
+            for step in file.get_32():
+                await RenderingServer.frame_post_draw
+                match file.get_32():
+                    0:
+                        var eye: Camera3D = viewport.get_camera_3d()
+                        eye.global_position.z = file.get_float()
+                    1:
+                        var front: MeshInstance3D = root_3d.get_node("Front")
+                        front.layers = file.get_32()
+                    _:
+                        quit(1)
+                        return
+                viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
         else:
             var stage: Node3D = packed.instantiate()
             viewport.add_child(stage)

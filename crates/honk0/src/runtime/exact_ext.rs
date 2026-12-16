@@ -33,5 +33,7 @@ GS_API int64_t gs_x_rcmp(uint64_t x, uint64_t y);
 GS_API double gs_x_f64(uint64_t x);
 GS_API float gs_x_f32(uint64_t x);
 GS_API uint64_t gs_x_lit_text(const uint8_t *p, int64_t len, int64_t real);
+#ifndef GS_FREESTANDING /* (gcc -O0 keeps it; the freestanding runtime has no exact arithmetic) */
 static GS_UNUSED uint64_t gs_x_lit(sl_u8 s, int64_t real) { return gs_x_lit_text(s.data, s.len, real); }
+#endif
 "#####;
