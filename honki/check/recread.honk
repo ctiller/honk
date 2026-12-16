@@ -20,20 +20,23 @@ import .shrinks;
 import .wholeassign;
 import .carried;
 import .postuse;
+import .condlend;
+import .heldfield;
 
 let PU_RECREAD: i64 = 11;   // a shrink while a view a recursive function read back is still used
 let WHY_RECREAD: i64 = 11;   // (a holder's why, held_why)
 
 // The calls value e, or a variable it names, may take a view from, pushed
-// onto out.
-fn view_calls(g: Prog&, a: hast::Ast&, e: i64, depth: i64, out: i64[>..]&) {
-    if e < 0 || depth > 12 || out.len > 16 {
+// onto out. It walks e's own syntax and reads what was recorded of a name,
+// never a callee's body, so it ends whatever calls what.
+fn view_calls(g: Prog&, a: hast::Ast&, e: i64, out: i64[>..]&) {
+    if e < 0 {
         return;
     }
     match a.nodes[e].e {
         Call _ => {
             if summarized_callee(g, e) >= 0 && (g.nref[e] || holds_view(g, g.nty[e])) && given_within(g, a, e, static_root()) {
-                out.push(e);
+                add_once(out, e);
             }
         },
         Ident _ => {
@@ -41,52 +44,58 @@ fn view_calls(g: Prog&, a: hast::Ast&, e: i64, depth: i64, out: i64[>..]&) {
             if k >= 0 {
                 for c in g.recbind {
                     if c.name == g.scopes[k].name {
-                        out.push(c.call);
+                        add_once(out, c.call);
                     }
                 }
             }
         },
         Dot d => {
-            view_calls(g, a, d.obj, depth + 1, out);
+            view_calls(g, a, d.obj, out);
         },
         Index x => {
-            view_calls(g, a, x.obj, depth + 1, out);
+            view_calls(g, a, x.obj, out);
         },
         Slice s => {
-            view_calls(g, a, s.obj, depth + 1, out);
+            view_calls(g, a, s.obj, out);
         },
         Excl x => {
-            view_calls(g, a, x.expr, depth + 1, out);
+            view_calls(g, a, x.expr, out);
         },
         ProofBy p => {
-            view_calls(g, a, p.expr, depth + 1, out);
+            view_calls(g, a, p.expr, out);
         },
         Unary u => {
-            view_calls(g, a, u.expr, depth + 1, out);
+            view_calls(g, a, u.expr, out);
         },
         Block b => {
-            view_calls(g, a, b.tail, depth + 1, out);
+            view_calls(g, a, b.tail, out);
         },
         If x => {
-            view_calls(g, a, x.then_b, depth + 1, out);
-            view_calls(g, a, x.else_b, depth + 1, out);
+            view_calls(g, a, x.then_b, out);
+            view_calls(g, a, x.else_b, out);
         },
         Match m => {
             for i in 0..m.arms.n {
-                view_calls(g, a, a.arms[hast::at(a, m.arms, i)].body, depth + 1, out);
+                view_calls(g, a, a.arms[hast::at(a, m.arms, i)].body, out);
             }
         },
         StructLit s => {
             for i in 0..s.inits.n {
-                view_calls(g, a, a.inits[hast::at(a, s.inits, i)].val, depth + 1, out);
+                view_calls(g, a, a.inits[hast::at(a, s.inits, i)].val, out);
             }
         },
         ArrayLit l => {
             for i in 0..l.elems.n {
-                view_calls(g, a, hast::at(a, l.elems, i), depth + 1, out);
+                view_calls(g, a, hast::at(a, l.elems, i), out);
             }
         },
         _ => {},
+    }
+}
+
+fn add_once(out: i64[>..]&, x: i64) {
+    if !has(out, x) {
+        out.push(x);
     }
 }
 
@@ -96,9 +105,15 @@ fn note_view_calls(g: Prog&, a: hast::Ast&, k: i64, e: i64) {
         return;
     }
     var out: i64[>..] = [];
-    view_calls(g, a, e, 0, out);
+    view_calls(g, a, e, out);
     for c in out {
-        g.recbind.push(RecBind { name: g.scopes[k].name, call: c });
+        var known = false;
+        for b in g.recbind {
+            known = known || (b.name == g.scopes[k].name && b.call == c);
+        }
+        if !known {
+            g.recbind.push(RecBind { name: g.scopes[k].name, call: c });
+        }
     }
 }
 
@@ -108,6 +123,7 @@ fn recread_holders(g: Prog&, a: hast::Ast&, i: i64, o: Root, rt: i64) {
     if rt < 0 || o.name < 0 || g.recbind.len == 0 || g.shrinks[i].first + 2 * g.shrinks[i].n != g.held.len {
         return;
     }
+    let nh = g.shrinks[i].n;
     for j in 0..g.recbind.len {
         let b = g.recbind[j];
         let k = scope_by_name(g, b.name);
@@ -115,7 +131,7 @@ fn recread_holders(g: Prog&, a: hast::Ast&, i: i64, o: Root, rt: i64) {
             continue;
         }
         let s = g.scopes[k];
-        if !may_point_into(g, s, rt, 0) || !given_within(g, a, b.call, o) {
+        if !may_point_into(g, s, rt, 0) || !given_within(g, a, b.call, o) || apart_from(g, a, i, nh, b.call, o) {
             continue;
         }
         var seen = false;
@@ -149,6 +165,44 @@ fn given_within(g: Prog&, a: hast::Ast&, e: i64, o: Root) -> bool {
         }
     }
     return false;
+}
+
+// Whether the view call e gives cannot be into storage o, which shrink i,
+// of nh recorded holders, is of: o is an excl parameter's target or a
+// captured variable, which nothing the other parameters and captures reach
+// refers into but the borrows this function takes of it (§9.6). None is in
+// storage such a parameter names while that holds none, nor in a local's
+// while no variable holds one.
+fn apart_from(g: Prog&, a: hast::Ast&, i: i64, nh: i64, e: i64, o: Root) -> bool {
+    if g.cur < 0 || !(is_captured(g, a, o.name) || excl_param(g, g.fns[g.cur], param_of(g, o.name))) {
+        return false;
+    }
+    let f = summarized_callee(g, e);
+    for p in 0..g.fns[f].n {
+        let t = g.pinfo[g.fns[f].first + p].ty;
+        let x = call_arg(g, a, e, p);
+        if x < 0 || t < 0 || g.types[t].k != TK.Ref || !holds_view(g, settle(g, g.types[t].a)) {
+            continue;
+        }
+        let r = deepest_root(g, a, strip_excl(a, x)).name;
+        if r == o.name {
+            return false;
+        }
+        let outer = param_of(g, r) >= 0 || is_captured(g, a, r);
+        for c in 0..nh {
+            if g.held[g.shrinks[i].first + 2 * c] != -1000000 && (!outer || g.held[g.shrinks[i].first + 2 * c + 1] == r) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Whether the variable declared at token name is one the nested function
+// being checked captures.
+fn is_captured(g: Prog&, a: hast::Ast&, name: i64) -> bool {
+    let f = g.fns[g.cur];
+    return f.decl >= 0 && f.blk < 0 && name >= 0 && name < a.toks.len && a.toks[name].pos < a.decls[f.decl].pos;
 }
 
 fn deepest_root(g: Prog&, a: hast::Ast&, x: i64) -> Root {
