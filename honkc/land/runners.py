@@ -159,6 +159,9 @@ RUNNERS = {
     "honkc/tc/testdata/exclusive_lends/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/tc/testdata/fixed_from_variable/run.py": [
+        ["--honkc", "{honkc}"],
+    ],
     "honkc/tc/testdata/global_extents/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
