@@ -132,12 +132,12 @@ py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-godot.exe --godot buil
 The [mesh comparison](../../ports/godot/mesh_3d_fingerprint.py) uses Godot
 4.7.2 mobile, `honkc --trust=unverified` and `spirv-val` on Windows x64.
 On Intel Iris Xe and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`,
-2,187 programmatic surface readbacks and 956 packed scene traces matched
+2,187 programmatic surface readbacks and 992 packed scene traces matched
 exactly. Traces include surface names and arrays, shared mesh IDs, active
-albedo RGB, culling and a flag for the built-in fallback. Of 1,348 offscreen
-48×32 RGBA8 frames, 1,308 matched exactly on Iris Xe and 1,309 on GeForce.
-All 200 [vertex transform and bounds cases](../../ports/godot/billboard_cases.py)
-matched exactly.
+albedo RGB, culling and a flag for the built-in fallback. Of 1,384 offscreen
+48×32 RGBA8 frames, 1,344 matched exactly on Iris Xe and 1,345 on GeForce.
+All 236 [vertex transform and bounds cases](../../ports/godot/billboard_cases.py)
+matched exactly, including 36 frustum aspect comparisons.
 All 161 [visibility parent frames](../../ports/godot/visibility_cases.py)
 matched exactly, including three-level chains and live link edits.
 All 70 [render layer scenes](../../ports/godot/layer_cases.py) matched

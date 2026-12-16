@@ -54,7 +54,26 @@ scale = Vector3({scale})
 """
 
 
+def frustums():
+    for keep in (0, 1):
+        lens = f"projection = 2\nkeep_aspect = {keep}\nnear = 0.05\nsize = 0.1"
+        # Both boxes intersect the taller, wider view only.
+        for axis, origin in (("x", "3.5,0,0"), ("y", "0,2.5,0")):
+            bounds = f"custom_aabb = AABB({origin},0.2,0.2,0.2)"
+            yield f"clip-{axis}-{keep}", scene(1, lens=lens, bounds=bounds)
+        # At 48:32 these two asymmetric frusta are identical.
+        size = "0.09375" if keep == 0 else "0.0625"
+        offset = (f"projection = 2\nkeep_aspect = {keep}\nnear = 0.0625\nsize = {size}\n"
+                  "frustum_offset = Vector2(0.015625,-0.0078125)")
+        for mode in range(4):
+            for fixed in (0, 1):
+                label = f"{mode}-{fixed}-{keep}"
+                yield "center-" + label, scene(mode, fixed=bool(fixed), lens=lens)
+                yield "offset-" + label, scene(mode, fixed=bool(fixed), lens=offset)
+
+
 def plans():
+    yield from frustums()
     scale = "1.5,0.75,0.5"
     pose = "23,48,12"
     tilted = "-27,32,14"
@@ -208,6 +227,14 @@ def validate_billboards(frames):
     same("plain-0", "camera-layers")
     same("bounds", "edge-touch", "edge-outside")
     same("plain-0", "edge-inside")
+    same("bounds", "clip-x-0", "clip-y-0")
+    same("center-1-0-1", "clip-x-1", "clip-y-1")
+    distinct("bounds", "center-1-0-0", "center-1-0-1", "center-1-1-0", "center-1-1-1")
+    for mode in range(4):
+        for fixed in (0, 1):
+            label = f"{mode}-{fixed}"
+            same(f"offset-{label}-0", f"offset-{label}-1")
+            distinct("bounds", f"offset-{label}-0", f"center-{label}-0", f"center-{label}-1")
     for i, visible in enumerate((True, False, True, False, False, True, True)):
         same("plain-0" if visible else "bounds", f"edit-{i}")
     for mode in range(4):

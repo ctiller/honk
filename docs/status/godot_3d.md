@@ -110,8 +110,11 @@ Use finite, well-conditioned inputs, FOV from 1 to 179 degrees, size
 above 0.00001 and far greater than near. Only orthogonal views allow
 nonpositive near distances. Perspective width retention uses
 `spatial::LensMath` for tangent and arctangent under `spatial::HostLens`.
-Frustum mode uses vertical size for either aspect setting. Its ray
-direction assumes a symmetric frustum while `project_position` uses
+In frustum mode, Camera3D queries use vertical size for either aspect
+setting. Rendering and culling use horizontal size with `KEEP_WIDTH`
+and vertical size with `KEEP_HEIGHT`. Pass true as the fourth argument
+to `camera_view` to inspect the render frustum. Ray direction assumes
+a symmetric frustum while `project_position` uses
 the right and top planes. `unproject_position` reports failure for zero
 homogeneous weight. Viewport stretch and rendering effects are pending.
 
