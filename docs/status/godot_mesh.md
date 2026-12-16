@@ -49,9 +49,10 @@ Rounding of transformed bounds can shift the transition near a limit.
 
 [`spatial::add_primitive`](../../ports/godot/primitive_mesh.honk) and the
 [loader](../../ports/godot/mesh_text.honk) support BoxMesh, PlaneMesh,
-QuadMesh, SphereMesh, CylinderMesh and CapsuleMesh. The limit is 1,048,576
+QuadMesh, SphereMesh, CylinderMesh, CapsuleMesh,
+[TorusMesh and PrismMesh](godot_primitives.md). The limit is 1,048,576
 positions per primitive and per packed instance, counting shared meshes once.
-Use nonnegative subdivisions and at least four radial segments. Spheres
+Use nonnegative subdivisions and at least four `radial_segments`. Spheres
 need positive radius and rings. Capsule height must cover the diameter.
 Text assignments adjust the other dimension in order.
 
@@ -132,12 +133,13 @@ py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-graphics-pipe.exe --go
 
 The [mesh comparison](../../ports/godot/mesh_3d_fingerprint.py) uses Godot
 4.7.2 mobile, `honkc --trust=unverified` and `spirv-val` on Windows x64.
-Before the [563 fog and sun cases](godot_fog.md#comparison), on Intel Iris Xe
-and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`,
-2,187 surface readbacks and 2,142 packed scene traces matched exactly.
+On Intel Iris Xe and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`,
+2,187 surface readbacks and 2,825 packed scene traces matched exactly.
 Traces include surface names and arrays, shared mesh IDs, active albedo RGB,
-culling and a fallback flag. Of 2,534 offscreen 48×32 RGBA8 frames,
-2,390 matched exactly on Iris Xe and 2,399 on GeForce.
+culling and a fallback flag. Of 3,217 offscreen 48×32 RGBA8 frames,
+3,073 matched exactly on Iris Xe and 3,082 on GeForce, including all
+[563 fog and sun](godot_fog.md#comparison) and
+[120 torus and prism](godot_primitives.md#comparison) cases.
 See [material, normal and detail maps](godot_maps.md#comparison),
 [rim and backlight results](godot_diffuse.md#comparison)
 [clearcoat](godot_clearcoat.md#comparison)

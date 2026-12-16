@@ -28,7 +28,7 @@ if __package__:
     from .normal_cases import add_normals, compare_normal, validate_normals
     from .material_cases import add_materials, material_limits, validate_materials
     from .fingerprint import HERE, ROOT, VERSION, run
-    from .primitive_cases import add_primitives, compare_geometry
+    from .primitive_cases import add_primitives, compare_geometry, validate_primitives
     from .saved_cases import add_saved, validate_saved
 else:
     from array_cases import add_arrays, compare_arrays, surface, validate_arrays
@@ -51,7 +51,7 @@ else:
     from normal_cases import add_normals, compare_normal, validate_normals
     from material_cases import add_materials, material_limits, validate_materials
     from fingerprint import HERE, ROOT, VERSION, run
-    from primitive_cases import add_primitives, compare_geometry
+    from primitive_cases import add_primitives, compare_geometry, validate_primitives
     from saved_cases import add_saved, validate_saved
 
 SIZE = 48 * 32 * 4
@@ -156,6 +156,7 @@ def validate(corpus, data):
     validate_maps(frames)
     validate_normals(frames)
     validate_materials(frames)
+    validate_primitives(frames)
     validate_saved(frames)
     blank = {"empty", "back", "mirror back", "front culled", "outside", "invisible",
              "layers-zero-camera", "layers-zero-mesh", "env-no-camera"}

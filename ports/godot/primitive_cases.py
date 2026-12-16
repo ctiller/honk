@@ -132,6 +132,46 @@ albedo_color = Color(0, 1, 0, 1)"""
         add("SphereMesh", label, twice("height") + twice("radius"))
         add("CapsuleMesh", label, twice("height", 4) + twice("radius"))
 
+    for kind in ("TorusMesh", "PrismMesh"):
+        add(kind, "default")
+        add(kind, "uv2", "add_uv2 = true")
+        add(kind, "inside", "flip_faces = true", "cull_mode = 1")
+
+    for rings, sides in ((3, 3), (5, 9), (7, 8), (11, 41), (17, 13), (23, 19), (32, 64), (70, 5)):
+        fields = f"rings = {rings}\nring_segments = {sides}\nadd_uv2 = true\nuv2_padding = 1.75"
+        for inner, outer in ((0.25, 0.86), (0.86, 0.25), (0, 1.2)):
+            dims = f"inner_radius = {inner}\nouter_radius = {outer}"
+            name = f"uv2-{rings}-{sides}-{inner}-{outer}"
+            add("TorusMesh", name, f"{fields}\n{dims}")
+            add("TorusMesh", name + "-flip", f"{fields}\n{dims}\nflip_faces = true", "cull_mode = 1")
+
+    for w, h, d in ((0, 0, 0), (3, 0, 5), (0, 4, 2), (4, 4, 7), (1, 9, 8), (9, 3, 6)):
+        grid = f"subdivide_width = {w}\nsubdivide_height = {h}\nsubdivide_depth = {d}"
+        for peak in (0, 0.125, 0.5, 0.859375, 1):
+            name = f"uv2-{w}-{h}-{d}-{peak}"
+            props = (f"{grid}\nsize = Vector3(1.65, 1.18, 0.72)\nleft_to_right = {peak}\n"
+                     "add_uv2 = true\nuv2_padding = 1.84375")
+            add("PrismMesh", name, props)
+            add("PrismMesh", name + "-flip", props + "\nflip_faces = true", "cull_mode = 1")
+    add("PrismMesh", "clamp", "subdivide_width = 4\nsubdivide_width = -1\nsubdivide_height = -2\nsubdivide_depth = -3")
+    add("TorusMesh", "uv2-signed", "inner_radius = -0.25\nadd_uv2 = true", "cull_mode = 2")
+    add("TorusMesh", "uv2-negative", "inner_radius = -0.5\nouter_radius = -1\nadd_uv2 = true", "cull_mode = 2")
+    add("PrismMesh", "left", "left_to_right = -0.75")
+    add("PrismMesh", "right", "left_to_right = 1.5")
+    add("PrismMesh", "uv2-padding", "size = Vector3(2.42857142857, 0.78571428571, 1.78571428571)\n"
+        "left_to_right = 1.03125\nadd_uv2 = true\nuv2_padding = 1.84375\nsubdivide_height = 4")
+
+
+def validate_primitives(frames):
+    for kind in ("TorusMesh", "PrismMesh"):
+        if any(frames[f"{kind}-{key}"] != frames[f"{kind}-default"] for key in ("inside", "uv2")):
+            raise AssertionError(f"UV2 or reversed winding and cull mode changed {kind} coverage")
+    for name, frame in frames.items():
+        if name.startswith(("TorusMesh-", "PrismMesh-")) and name.endswith("-flip") and frame != frames[name[:-5]]:
+            raise AssertionError(f"reversing both winding and culling changed {name} coverage")
+    if len({frames[f"PrismMesh-{key}"] for key in ("default", "left", "right")}) != 3:
+        raise AssertionError("prism ridge position did not change coverage")
+
 
 def geometry(corpus, data):
     offset = 0
@@ -220,6 +260,14 @@ def geometry(corpus, data):
         records[label] = data[start:offset]
     if offset != len(data):
         raise AssertionError("extra geometry bytes")
+    for label, record in records.items():
+        if label.startswith("TorusMesh-uv2-") and "-0.86-0.25" in label:
+            other = label.replace("-0.86-0.25", "-0.25-0.86")
+            if other in records and record != records[other]:
+                raise AssertionError(f"swapped radii changed {label} geometry")
+    if "PrismMesh-clamp" in records and "PrismMesh-default" in records:
+        if records["PrismMesh-clamp"] != records["PrismMesh-default"]:
+            raise AssertionError("negative prism subdivisions did not reset to zero")
     return records
 
 
