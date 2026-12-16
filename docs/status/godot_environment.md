@@ -43,8 +43,9 @@ nonmetallic fraction and [occlusion](godot_maps.md). It uses the full
 occlusion map regardless of `ao_light_affect`. [Clearcoat](godot_clearcoat.md)
 reduces ambient light except in toon diffuse mode. Set
 `disable_ambient_light = true` to keep direct lighting and emission alone.
-Unshaded surfaces ignore lighting. Sky, environment reflections and
-postprocessing are unsupported.
+Unshaded surfaces ignore lighting. Both shaded and unshaded surfaces
+support [distance and height fog](godot_fog.md). Sky resources,
+environment reflections and postprocessing are unsupported.
 
 ## Honk
 

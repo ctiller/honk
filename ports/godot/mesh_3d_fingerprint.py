@@ -17,6 +17,7 @@ if __package__:
     from .distance_cases import add_distances, validate_distances
     from .emission_cases import add_emission, validate_emission
     from .environment_cases import add_environment, compare_environment, validate_environment
+    from .fog_cases import add_fog, validate_fog
     from .visibility_cases import add_visibility, validate_visibility
     from .albedo_cases import add_albedo, write_images
     from .directional_cases import add_directional, validate_directional
@@ -38,6 +39,7 @@ else:
     from distance_cases import add_distances, validate_distances
     from emission_cases import add_emission, validate_emission
     from environment_cases import add_environment, compare_environment, validate_environment
+    from fog_cases import add_fog, validate_fog
     from visibility_cases import add_visibility, validate_visibility
     from albedo_cases import add_albedo, write_images
     from directional_cases import add_directional, validate_directional
@@ -143,6 +145,7 @@ def validate(corpus, data):
     validate_distances(frames)
     validate_emission(frames)
     validate_environment(frames)
+    validate_fog(frames)
     validate_visibility(frames)
     validate_directional(frames)
     validate_layers(frames)
@@ -290,6 +293,7 @@ def main():
         add_billboards(work, corpus)
         add_distances(work, corpus)
         add_visibility(work, corpus)
+        add_fog(work, corpus)
         payload = struct.pack("<I", len(corpus)) + b"".join(corpus.values())
         (work / "mesh.bin").write_bytes(bytes(4) + payload)
         name, ref, supported, trace, arrays = reference(godot, work, 0, corpus)
@@ -325,6 +329,7 @@ def main():
                 iris = "Iris(R) Xe" in name
                 lighting, positional, materials, highlights, normals, details, diffuse, coat, env = compare(corpus, expected, got, iris)
                 validate_environment({key: got[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus) if key.startswith("env-")})
+                validate_fog({key: got[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus) if key.startswith("fog-")})
                 validate_clearcoat({key: got[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus) if key.startswith("coat-")})
                 validate_diffuse({key: got[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus) if key.startswith("diffuse-")})
                 validate_detail({key: got[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus) if key.startswith("detail-")})
