@@ -31,6 +31,9 @@ list supported features, comparison results and limits.
   and [normal map comparisons](normal_cases.py)
 * [Detail layers](mesh_detail.honk), [host shader checks](detail_test.honk)
   and [detail comparisons](detail_cases.py)
+* [Rim lighting and backlighting](../../docs/status/godot_diffuse.md),
+  [shader math](mesh_diffuse.honk), [host checks](diffuse_test.honk)
+  and [comparisons](diffuse_cases.py)
 * [Primitive geometry](primitive_mesh.honk), [mesh and material loading](mesh_text.honk)
   and [resource tests](primitive_test.honk)
 * [Surface arrays and direction packing](mesh_attributes.honk), [mesh compression](mesh_compression.honk)
@@ -81,7 +84,7 @@ at `build/honkc-godot.exe`. The mesh comparison used the working tree's
 standard library and `honkc` with SHA-256 prefix `7e2ea9184f224124`.
 
 ```powershell
-foreach ($test in 'tree','scene','png','loader','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail') {
+foreach ($test in 'tree','scene','png','loader','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail','diffuse') {
     build/honkc-godot.exe run "ports/godot/${test}_test.honk"
 }
 py ports/godot/fingerprint.py --honkc build/honkc-godot.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe

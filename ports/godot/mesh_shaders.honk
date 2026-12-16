@@ -1,6 +1,7 @@
 import .mesh_render;
 import .mesh_normals;
 import .mesh_detail;
+import .mesh_diffuse;
 import .mesh_sampling;
 import .texture_sampling;
 import .specular_math;
@@ -135,57 +136,6 @@ verified(abortfree) fn saturate_channel(value: f32) -> f32 / {} {
     } else {
         value
     }
-}
-
-// The mobile accumulator rounds after each multiply-add. Finite
-// contributions cannot bring an overflowed channel back into range.
-verified(abortfree) fn accumulate_light(total: f32, intensity: f32, diffuse: f32) -> f32 / {} {
-    if diffuse >= 65536.0f32 {
-        // Keep invalid products and opposing infinities distinct
-        // from negative overflow until after the albedo multiply.
-        if intensity == 0.0f32 || total < -65536.0f32
-            || (intensity > 0.0f32 && total == -65536.0f32)
-            || (intensity < 0.0f32 && total == 65536.0f32) {
-            return -131072.0f32;
-        }
-        return if intensity < 0.0f32 {
-            -65536.0f32
-        } else {
-            65536.0f32
-        };
-    }
-    if total >= 65536.0f32 || total <= -65536.0f32 {
-        return total;
-    }
-    signed_half(total + intensity * diffuse)
-}
-
-// Negative lights and subtractive detail can both be negative.
-verified(abortfree) fn positive_overflow(light: f32, tint: f32) -> bool / {} {
-    (light == 65536.0f32 && tint > 0.0f32) || (light == -65536.0f32 && tint < 0.0f32)
-}
-
-verified(abortfree) fn resolve_light(light: f32, albedo: f32, emission: f32, coarse: bool) -> f32 / {} {
-    // A zero albedo times an overflowed diffuse term produces NaN.
-    // Positive infinity maps to opposite UNORM endpoints on the
-    // two adapters. Negative infinity and NaN both map to black.
-    let tint = signed_half(albedo);
-    if light <= -65536.0f32 || light >= 65536.0f32 {
-        return if !coarse && positive_overflow(light, tint) {
-            1.0f32
-        } else {
-            0.0f32
-        };
-    }
-    let value = mobile_half(emission) + light * tint;
-    if value >= 65520.0f32 {
-        return if coarse {
-            0.0f32
-        } else {
-            1.0f32
-        };
-    }
-    saturate_channel(value)
 }
 
 verified(abortfree) fn radial_attenuation(distance: f32, inverse: f32, params: f32[4]) -> f32 / {} {
@@ -442,7 +392,7 @@ verified(abortfree) fn emission_channel(color: f32, sample: f32, energy: f32, mu
 }
 
 verified(abortfree) fn shade_surface(data: const f32[4][:], slot: u32, material: f32[4], n: f32[3],
-    albedo: f32[3], point: f32[3], flags: u32, emission_uv: f32[2], ao: f32) -> f32[3] / {} {
+    albedo: f32[3], point: f32[3], flags: u32, uv: f32[2], emission_uv: f32[2], ao: f32) -> f32[3] / {} {
     let coarse = (flags & 16u32) != 0u32;
     let eye = half_normal(unit_vector(-point[0], -point[1], -point[2], false));
     let angle = mobile_dot(n, eye);
@@ -478,6 +428,11 @@ verified(abortfree) fn shade_surface(data: const f32[4][:], slot: u32, material:
     if (flags & 65536u32) != 0u32 {
         cursor = cursor + 3u32;
     }
+    var terms = DiffuseFeatures {};
+    if (flags & 393216u32) != 0u32 {
+        terms = diffuse_features(data, cursor, flags, uv, albedo, nv, rough);
+        cursor = cursor + 3u32;
+    }
     var rows: f32[4] = [0; 4];
     while i < 24u32 && i < count {
         let lane = i & 3u32;
@@ -496,7 +451,12 @@ verified(abortfree) fn shade_surface(data: const f32[4][:], slot: u32, material:
         };
         let start = row as! u32;
         let d = texel(data, start);
-        let rgb = texel(data, start + 1u32);
+        var rgb = texel(data, start + 1u32);
+        if (flags & 393216u32) != 0u32 {
+            // The extra lobes share the half-precision light color
+            // with direct diffuse and specular contributions.
+            rgb = [signed_half(rgb[0]), signed_half(rgb[1]), signed_half(rgb[2]), rgb[3]];
+        }
         var ray: f32[3] = [d[0], d[1], d[2]];
         var attenuation: f32 = 1;
         if d[3] != 0.0f32 {
@@ -531,10 +491,13 @@ verified(abortfree) fn shade_surface(data: const f32[4][:], slot: u32, material:
                     attenuation = 0;
                 }
             }
-            // Mobile skips attenuations at or below HALF_FLT_MIN.
-            if attenuation <= 0.00006103515625f32 {
-                attenuation = 0;
-            }
+        }
+        // Rim uses the original attenuation even below HALF_FLT_MIN.
+        if (flags & 131072u32) != 0u32 {
+            light = add_rim(light, rgb, terms, attenuation);
+        }
+        if attenuation <= 0.00006103515625f32 {
+            attenuation = 0;
         }
         var raw = mobile_dot(n, ray);
         if (flags & 32768u32) != 0u32 {
@@ -565,6 +528,9 @@ verified(abortfree) fn shade_surface(data: const f32[4][:], slot: u32, material:
             }
             light = [accumulate_light(light[0], rgb[0], weight), accumulate_light(light[1], rgb[1], weight),
                 accumulate_light(light[2], rgb[2], weight)];
+            if (flags & 262144u32) != 0u32 && attenuation > 0.0f32 {
+                light = add_backlight(light, rgb, terms.backlight, diffuse, attenuation);
+            }
         }
         if rough > 0.0f32 && attenuation > 0.0f32 {
             if (mode & 8u32) != 0u32 {
@@ -693,7 +659,7 @@ verified(abortfree) program mesh_fragment<S: gpu::ReadStorage<f32[4]>>(key: u32,
         } else {
             uv
         };
-        rgb = shade_surface(data, slot, material, n, rgb, view_point, mode, emission_uv, ao);
+        rgb = shade_surface(data, slot, material, n, rgb, view_point, mode, uv, emission_uv, ao);
     }
     [mobile_sample(data, table, rgb[0], mode), mobile_sample(data, table, rgb[1], mode),
         mobile_sample(data, table, rgb[2], mode), 1.0f32]

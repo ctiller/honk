@@ -29,14 +29,14 @@ class HighlightTest(unittest.TestCase):
                         compare(scene, left, right, iris)
                     rounded = bytearray(ref)
                     rounded[4 * count + channel] = 140
-                    self.assertEqual(compare(scene, ref, rounded, iris), (0, 0, 1, 0, 0, 0))
+                    self.assertEqual(compare(scene, ref, rounded, iris), (0, 0, 1, 0, 0, 0, 0))
 
     def test_detail_limits(self):
         ref = bytes((100, 100, 100, 255)) * (SIZE // 4)
         step = bytes((101, 101, 101, 255))
         allowed = step * 6 + ref[24:]
         scene = ["detail-seam"]
-        self.assertEqual(compare(scene, ref, allowed, True), (0, 0, 0, 0, 0, 6))
+        self.assertEqual(compare(scene, ref, allowed, True), (0, 0, 0, 0, 0, 6, 0))
         for damaged in (step * 7 + ref[28:], bytes((101, 100, 100, 255)) + ref[4:],
                         bytes((102, 102, 102, 255)) + ref[4:], bytes((100, 100, 100, 254)) + ref[4:]):
             with self.assertRaises(AssertionError):
@@ -45,6 +45,20 @@ class HighlightTest(unittest.TestCase):
             compare(scene, ref, allowed, False)
         with self.assertRaises(AssertionError):
             compare(["detail-gloss"], ref, allowed, True)
+
+    def test_rim_steps(self):
+        ref = bytes((0, 0, 0, 255)) * (SIZE // 4)
+        step = bytes((6, 6, 6, 255))
+        scene = ["diffuse-rim-low"]
+        self.assertEqual(compare(scene, ref, step + ref[4:], True)[-1], 1)
+        for damaged in (step * 2 + ref[8:], bytes((0, 0, 0, 254)) + ref[4:],
+                        bytes((6, 0, 0, 255)) + ref[4:], bytes((5, 5, 5, 255)) + ref[4:]):
+            with self.assertRaises(AssertionError):
+                compare(scene, ref, damaged, True)
+        with self.assertRaises(AssertionError):
+            compare(scene, ref, step + ref[4:], False)
+        with self.assertRaises(AssertionError):
+            compare(["diffuse-back-grid"], ref, step + ref[4:], True)
 
 
 if __name__ == "__main__":
