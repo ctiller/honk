@@ -1,0 +1,304 @@
+// What a call of a nested function shrinks beyond the methods its body
+// calls on a captured array (language §5.1 Captured locals, §7.5, §9.6):
+// each captured place the body lends excl, wherever the lend is written,
+// and each it assigns whole that owns a resizable array; a root struct's
+// component as the storage of its own it is (§3.4). Read from the body's
+// text, which may not be checked yet.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .expr;
+import .places;
+import .roots;
+import .shrinks;
+import .storesum;
+import .nestsum;
+import .nested;
+import .nestcall;
+import .blockstore;
+import .wholeassign;
+import .compshrink;
+import .rootstruct;
+import .lend;
+
+// The identifier place p (an excl lend, or the place lent) is a path of,
+// where it names no parameter or local of the nested body from lo on, in
+// top function t; else -1.
+fn free_root(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, lo: i64, p: i64) -> i64 {
+    let pr = place_root(a, strip_excl(a, p));
+    if pr < 0 {
+        return -1;
+    }
+    match a.nodes[pr].e {
+        Ident q => {
+            if q.name.parts != 1 || q.name.global || param_hides(g, a, src, t, a.nodes[pr].pos, q.name.tok) || shadowed_at(g, a, src, t, lo, a.nodes[pr].pos, q.name.tok) {
+                return -1;
+            }
+            return pr;
+        },
+        _ => {}
+    }
+    return -1;
+}
+
+// The caller's variable, a local or a reference, that place p of nested
+// function nf's body (from lo on, in top function t) is owned by; -1 where
+// the caller has none, or p passes through a reference held in it.
+fn free_owner(g: Prog&, a: hast::Ast&, src: const u8[:], t: i64, lo: i64, p: i64) -> i64 {
+    let pr = free_root(g, a, src, t, lo, p);
+    if pr < 0 {
+        return -1;
+    }
+    let k = captured(g, a, src, root_tok(a, pr));
+    if k >= 0 {
+        return k;
+    }
+    let r = captured_ref(g, a, src, pr);
+    return if r >= 0 && owned_at(g, a, src, strip_excl(a, p), target_ty(g, g.scopes[r])) {
+        r
+    } else {
+        -1
+    };
+}
+
+fn root_tok(a: hast::Ast&, e: i64) -> i64 {
+    match a.nodes[e].e {
+        Ident q => {
+            return q.name.tok;
+        },
+        _ => {}
+    }
+    return -1;
+}
+
+// The type of the storage variable s is, or names.
+fn target_ty(g: Prog&, s: Scope) -> i64 {
+    let t = settle(g, s.ty);
+    return if s.is_ref && g.types[t].k == TK.Ref {
+        settle(g, g.types[t].a)
+    } else {
+        t
+    };
+}
+
+// Whether place p, a path of a variable of type ty, is owned by it: no
+// field or element on the way is a reference.
+fn owned_at(g: Prog&, a: hast::Ast&, src: const u8[:], p: i64, ty: i64) -> bool {
+    return path_ty(g, a, src, p, ty) >= 0;
+}
+
+// The type of place p, a path of a variable of type ty owned by it, read by
+// its names; -1 where it passes through or is a reference, or is not known.
+fn path_ty(g: Prog&, a: hast::Ast&, src: const u8[:], p: i64, ty: i64) -> i64 {
+    var t = -1;
+    match a.nodes[p].e {
+        Ident _ => {
+            return ty;
+        },
+        Index x => {
+            let o = path_ty(g, a, src, x.obj, ty);
+            if o < 0 || (g.types[o].k != TK.Arr && g.types[o].k != TK.Array) {
+                return -1;
+            }
+            t = settle(g, g.types[o].a);
+        },
+        Dot d => {
+            let o = path_ty(g, a, src, d.obj, ty);
+            if o < 0 || g.types[o].k != TK.Struct {
+                return -1;
+            }
+            let si = g.structs[g.types[o].a];
+            for i in 0..si.n {
+                if name_text(a, src, g.flds[si.first + i].name) == name_text(a, src, d.name) {
+                    t = settle(g, g.flds[si.first + i].ty);
+                }
+            }
+        },
+        _ => {}
+    }
+    return if t < 0 || g.types[t].k == TK.Ref || g.types[t].k == TK.Opt {
+        -1
+    } else {
+        t
+    };
+}
+
+// Whether place p, a path of a variable of type ty, is a limited array: its
+// shrinks keep references valid, its storage being fixed (§5.3, §9.6).
+fn limited_at(g: Prog&, a: hast::Ast&, src: const u8[:], p: i64, ty: i64) -> bool {
+    let t = recv_ty_opt(g, a, src, p, ty);
+    return t >= 0 && is_arr(g, settle(g, t)) && g.types[settle(g, t)].b == A_LIMITED;
+}
+
+// The same for a place checked already.
+fn limited_place(g: Prog&, p: i64) -> bool {
+    return g.nty[p] >= 0 && is_arr(g, settle(g, g.nty[p])) && g.types[settle(g, g.nty[p])].b == A_LIMITED;
+}
+
+// The component of a root struct that place p, a path of a variable of type
+// ty whose storage is rooted at r, is in: its own root (§3.4, roots.honk
+// owner) and type; r and -1 where p is in none.
+fn component_at(g: Prog&, a: hast::Ast&, src: const u8[:], p: i64, ty: i64, r: Root) -> Root, i64 {
+    if p < 0 || r.name < 0 {
+        return r, -1;
+    }
+    var q = strip_excl(a, p);
+    var going = true;
+    while going {
+        match a.nodes[q].e {
+            Dot d => {
+                let o = path_ty(g, a, src, d.obj, ty);
+                if o >= 0 && is_root(g, o) {
+                    let si = g.structs[g.types[o].a];
+                    for i in 0..si.n {
+                        if name_text(a, src, g.flds[si.first + i].name) == name_text(a, src, d.name) {
+                            return Root { depth: r.depth, name: g.flds[si.first + i].name }, settle(g, g.flds[si.first + i].ty);
+                        }
+                    }
+                }
+                q = d.obj;
+            },
+            Index x => {
+                q = x.obj;
+            },
+            _ => {
+                going = false;
+            }
+        }
+    }
+    return r, -1;
+}
+
+// Call e of nested function nf, whose body (from lo on, in top function t)
+// lends p excl: an excl use of the captured variable it is in (§5.1, §9.6).
+fn nested_lend(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, nf: i64, t: i64, lo: i64, p: i64) {
+    if free_root(g, a, src, t, lo, p) < 0 || failed(g) {
+        return;
+    }
+    let h = free_owner(g, a, src, t, lo, p);
+    if h < 0 {
+        upvalue_shrink(g, a, src, e, nf, p, -1);
+        return;
+    }
+    nested_shrink(g, a, src, e, nf, h, strip_excl(a, p));
+    let s = g.scopes[h];
+    let st = path_ty(g, a, src, strip_excl(a, p), target_ty(g, s));
+    if st >= 0 && is_root(g, st) && !failed(g) {
+        let r = if s.is_ref {
+            scope_root(s)
+        } else {
+            Root { depth: s.depth, name: s.name }
+        };
+        comp_shrinks(g, e, st, r, g.fns[nf].name);
+    }
+}
+
+// Call e of nested function nf, whose body (from lo on, in top function t)
+// assigns place l whole: a shrink of the captured variable it is in where
+// that frees a resizable array (§5.1), for what may view its elements or
+// refer to what owns it.
+fn nested_assign(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, nf: i64, t: i64, lo: i64, l: i64) {
+    let h = free_owner(g, a, src, t, lo, l);
+    if h < 0 || failed(g) {
+        return;
+    }
+    let ty = path_ty(g, a, src, l, target_ty(g, g.scopes[h]));
+    if ty < 0 || !frees_resizable(g, ty, false) {
+        return;
+    }
+    let n = g.shrinks.len;
+    nested_shrink(g, a, src, e, nf, h, l);
+    if g.shrinks.len == n {
+        return;
+    }
+    let sh = g.shrinks[n];
+    for c in 0..sh.n {
+        var k = g.scopes.len - 1;
+        while k >= 0 && g.scopes[k].name != g.held[sh.first + 2 * c + 1] {
+            k--;
+        }
+        if k < 0 {
+            continue;
+        }
+        let ht = if g.scopes[k].is_ref {
+            mk(g, TK.Ref, g.scopes[k].ty, 0)
+        } else {
+            g.scopes[k].ty
+        };
+        if !views_freed(g, ht, ty) && !refs_path(g, a, src, ht, l, target_ty(g, g.scopes[h])) {
+            g.held[sh.first + 2 * c] = -1000000;
+        }
+    }
+}
+
+// Whether a holder of type h holds a reference to place l, a path of a
+// variable of type ty, or to what owns it (refs_owner, by its names).
+fn refs_path(g: Prog&, a: hast::Ast&, src: const u8[:], h: i64, l: i64, ty: i64) -> bool {
+    var q = l;
+    while true {
+        let t = path_ty(g, a, src, q, ty);
+        if t >= 0 && refs_type(g, h, t, 0) {
+            return true;
+        }
+        match a.nodes[q].e {
+            Dot d => {
+                q = d.obj;
+            },
+            Index x => {
+                q = x.obj;
+            },
+            _ => {
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+// A nested function's body (from lo on, in top function t), called in block
+// instance c, lends place p excl, or assigns it whole: a shrink of the
+// variable the block captures (§5.1, §7.6).
+fn block_nested_shrink(g: Prog&, a: hast::Ast&, src: const u8[:], c: i64, t: i64, lo: i64, p: i64, whole: bool) {
+    let pr = free_root(g, a, src, t, lo, p);
+    if pr < 0 {
+        return;
+    }
+    let u = bs_snap_name(g, a, src, c, root_tok(a, pr));
+    if u < 0 {
+        return;
+    }
+    if whole {
+        let ty = path_ty(g, a, src, p, target_ty(g, g.snaps[u]));
+        if ty < 0 || !frees_resizable(g, ty, false) {
+            return;
+        }
+    }
+    bs_push(g, c, BD_SHRINK, u, strip_excl(a, p), 0, 0);
+}
+
+// Captured storage r that place p is a path of, or the component of it p
+// reaches (component_at).
+fn upvalue_component(g: Prog&, a: hast::Ast&, src: const u8[:], p: i64, r: Root) -> Root {
+    let k = lookup(g, a, src, root_tok(a, place_root(a, strip_excl(a, p))));
+    if k < 0 || g.scopes[k].fnv {
+        return r;
+    }
+    let c, _ = component_at(g, a, src, p, target_ty(g, g.scopes[k]), r);
+    return c;
+}
+
+// Names the nested function call e calls (Prog.an_call), else f, as the
+// last shrink's callee where e made it; that function.
+fn shrink_callee(g: Prog&, e: i64, f: i64) -> i64 {
+    let cf = if g.an_call >= 0 {
+        g.an_call
+    } else {
+        f
+    };
+    if g.shrinks.len > 0 && g.shrinks[g.shrinks.len - 1].node == e {
+        g.shrinks[g.shrinks.len - 1].callee = g.fns[cf].name;
+    }
+    return cf;
+}
