@@ -44,7 +44,28 @@ a positive curve, normalized sRGB `fog_light_color` and
 `fog_light_energy` from 0 through 65,504. At maximum energy, tiny
 densities amplify rounding differences. At density `1e-8` on a red
 fog quad, the red channel differed by 13 levels near black.
-Sun scatter, volumetric fog and sky resources remain unsupported.
+Volumetric fog and sky resources remain unsupported.
+
+## Sun scattering
+
+Set `fog_sun_scatter = 1` on the Environment and point a DirectionalLight3D
+toward the camera. In Honk, set `spatial::Fog.scatter`. It defaults to
+zero and accepts finite nonnegative values. Mesh fog starts scattering
+at `0.001f32`. The opaque sky needs a value strictly above that threshold.
+
+The [fragment program](../../ports/godot/mesh_fog.honk) adds each sun's
+signed linear color after aerial perspective and before the fog mix.
+The weight is the scatter setting times the eighth power of the positive
+cosine between the view ray and the direction toward the sun.
+The mesh uses its view-space position. For the sky, the vertex program
+reconstructs rays from the projection across a full-screen triangle at
+reverse depth zero. Transparent viewports skip this triangle.
+
+Of the first eight visible directional lights in the camera mask,
+[sky mode](godot_lighting.md#light-nodes) selects which affect surfaces
+and which contribute to the sky. Only the first four sky contributors
+count. A light's receiver mask affects direct illumination but does
+not exclude it from fog. Omni and spot lights do not scatter.
 
 ## Aerial perspective
 
@@ -81,15 +102,22 @@ Only successful draws advance the state.
 File access and rendering go through `tscn::Resources` and
 `graphics::Graphics`. The [§5.6 capabilities](../design/05.6-targets-and-shaders.md)
 carry projection via `gpu::Uniform` and the fog parameters and camera
-height transform via `gpu::ReadStorage`. The [host test](../../ports/godot/fog_test.honk)
+height transform, sun directions and colors via `gpu::ReadStorage`.
+The [host test](../../ports/godot/fog_test.honk)
 runs those programs with host handlers and simulates a failed draw.
+The [sun test](../../ports/godot/sun_test.honk) sends red to the mesh
+and blue to the sky through the same storage binding.
 
 ## Comparison
 
-Run `build/honkc-graphics-pipe.exe run ports/godot/fog_test.honk` and the
+Run `build/honkc-graphics-pipe.exe run ports/godot/fog_test.honk`,
+repeat with `sun_test.honk`, then run the
 [mesh fingerprinter](godot_mesh.md#comparison).
-The [373 fog scenes](../../ports/godot/fog_cases.py) require byte-exact
-RGBA8 and geometry traces. The comparison includes camera overrides,
+The [373 fog scenes](../../ports/godot/fog_cases.py) and
+[190 sun scenes](../../ports/godot/sun_cases.py) require byte-exact
+RGBA8 and geometry traces. Sun cases vary the projection, light direction,
+sky mode, scatter threshold, receiver mask and light count.
+The other cases include camera overrides,
 rotated height fog, material opt-outs, emission above one, unshaded
 detail and 181 aerial perspective cases covering property order,
 transparent and opaque viewports, sky history and near-white channels

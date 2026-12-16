@@ -132,7 +132,7 @@ py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-graphics-pipe.exe --go
 
 The [mesh comparison](../../ports/godot/mesh_3d_fingerprint.py) uses Godot
 4.7.2 mobile, `honkc --trust=unverified` and `spirv-val` on Windows x64.
-Before the [373 fog cases](godot_fog.md#comparison), on Intel Iris Xe
+Before the [563 fog and sun cases](godot_fog.md#comparison), on Intel Iris Xe
 and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`,
 2,187 surface readbacks and 2,142 packed scene traces matched exactly.
 Traces include surface names and arrays, shared mesh IDs, active albedo RGB,

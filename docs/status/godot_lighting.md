@@ -14,6 +14,9 @@ for local lights and [0, 65504] for directional lights.
 
 * DirectionalLight3D shines along local −Z. Use
   `spatial::directional_node(light)` and `spatial::set_directional(scene, id, light)`.
+  Set `sky_mode` to 0 (Both, the default), 1 (LightOnly) or 2 (SkyOnly).
+  In Honk use the corresponding `spatial::SkyMode` value. LightOnly skips
+  the sky. SkyOnly skips direct lighting and mesh [fog](godot_fog.md#sun-scattering).
 * OmniLight3D emits in every direction. Set `omni_range` (default 5)
   and `omni_attenuation` (default 1).
 * SpotLight3D shines in a cone around local −Z. It has the same defaults
