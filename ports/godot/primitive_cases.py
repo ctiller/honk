@@ -15,6 +15,12 @@ def packed(path, steps=()):
             op, *args = step
             if op == "layers":
                 data += struct.pack("<II", 1, *args)
+            elif op == "box":
+                data += struct.pack("<I6f", 4, *args)
+            elif op == "move":
+                data += struct.pack("<I3f", 5, *args)
+            elif op == "camera":
+                data += struct.pack("<II", 6, *args)
             elif op in ("parent", "rename"):
                 node, value = args
                 data += struct.pack("<I", 2 if op == "parent" else 3)

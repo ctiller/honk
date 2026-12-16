@@ -70,7 +70,7 @@ flag. Use ResourceSaver field types, finite positions and UVs, and
 PackedByteArray data with bytes in [0, 255] or valid base64. Repeated
 integer fields and buffers take their last value. Indices are 16-bit through 65,536
 positions per surface and 32-bit above that. Custom channels, skinning,
-blend shapes, levels of detail and bounds-based culling are unsupported.
+blend shapes and per-surface index levels of detail are unsupported.
 Use `spatial::surface_count`, `spatial::surface_get_name`
 and the optional final surface index of `surface_get_arrays` to inspect a mesh.
 
@@ -120,8 +120,8 @@ sRGB texels. Shared textures, transforms, materials, normal gradients and the co
 must fit together in 128 MiB. Atlas views, HDR, mipmap generation,
 anisotropy and live material edits are unsupported.
 
-See [3D lighting](godot_lighting.md) for DirectionalLight3D, OmniLight3D,
-SpotLight3D, emission, view limits and device precision.
+See [3D lighting](godot_lighting.md) and
+[vertex transforms](godot_lighting.md#vertex-transforms).
 
 ## Comparison
 
@@ -132,10 +132,12 @@ py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-godot.exe --godot buil
 The [mesh comparison](../../ports/godot/mesh_3d_fingerprint.py) uses Godot
 4.7.2 mobile, `honkc --trust=unverified` and `spirv-val` on Windows x64.
 On Intel Iris Xe and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`,
-2,187 programmatic surface readbacks and 756 packed scene traces matched
+2,187 programmatic surface readbacks and 956 packed scene traces matched
 exactly. Traces include surface names and arrays, shared mesh IDs, active
-albedo RGB, culling and a flag for the built-in fallback. Of 1,148 offscreen
-48×32 RGBA8 frames, 1,108 matched exactly on Iris Xe and 1,109 on GeForce.
+albedo RGB, culling and a flag for the built-in fallback. Of 1,348 offscreen
+48×32 RGBA8 frames, 1,308 matched exactly on Iris Xe and 1,309 on GeForce.
+All 200 [vertex transform and bounds cases](../../ports/godot/billboard_cases.py)
+matched exactly.
 All 161 [visibility parent frames](../../ports/godot/visibility_cases.py)
 matched exactly, including three-level chains and live link edits.
 All 70 [render layer scenes](../../ports/godot/layer_cases.py) matched

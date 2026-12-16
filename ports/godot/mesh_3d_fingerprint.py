@@ -10,6 +10,7 @@ import tempfile
 if __package__:
     from .array_cases import add_arrays, compare_arrays, surface, validate_arrays
     from .budget_cases import add_budgets, validate_budgets
+    from .billboard_cases import add_billboards, validate_billboards
     from .distance_cases import add_distances, validate_distances
     from .visibility_cases import add_visibility, validate_visibility
     from .albedo_cases import add_albedo, write_images
@@ -23,6 +24,7 @@ if __package__:
 else:
     from array_cases import add_arrays, compare_arrays, surface, validate_arrays
     from budget_cases import add_budgets, validate_budgets
+    from billboard_cases import add_billboards, validate_billboards
     from distance_cases import add_distances, validate_distances
     from visibility_cases import add_visibility, validate_visibility
     from albedo_cases import add_albedo, write_images
@@ -120,6 +122,7 @@ def validate(corpus, data):
     frames = {key: data[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus)}
     validate_arrays(frames)
     validate_budgets(frames)
+    validate_billboards(frames)
     validate_distances(frames)
     validate_visibility(frames)
     validate_directional(frames)
@@ -236,6 +239,7 @@ def main():
         add_saved(godot, work, corpus)
         add_layers(work, corpus)
         add_budgets(work, corpus)
+        add_billboards(work, corpus)
         add_distances(work, corpus)
         add_visibility(work, corpus)
         payload = struct.pack("<I", len(corpus)) + b"".join(corpus.values())

@@ -164,6 +164,18 @@ func run():
                             renamed.append(target)
                             names.append(target.name)
                             target.name = value
+                    4:
+                        var object: MeshInstance3D = root_3d.get_node("Front")
+                        object.custom_aabb = AABB(vector(file), vector(file))
+                    5:
+                        var moving: MeshInstance3D = root_3d.get_node("Front")
+                        moving.global_position = vector(file)
+                    6:
+                        var rig_camera: Camera3D = root_3d.get_node("Rig/View")
+                        if file.get_32() != 0:
+                            rig_camera.make_current()
+                        else:
+                            rig_camera.clear_current(false)
                     _:
                         quit(1)
                         return

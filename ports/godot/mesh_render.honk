@@ -92,6 +92,7 @@ fn set_instance(scene: canvas::SceneTree&, id: i64, instance: MeshInstance3D) ->
     }
     if mesh_id(n) != instance.mesh {
         (scene.branches[id] by runtime_check()).range_history = RangeHistory {};
+        scene.branches[id].indexed_mesh.present = false;
     }
     n.kind = kind;
     store(scene, id, n);
@@ -251,14 +252,17 @@ fn albedo_offset(scene: const canvas::SceneTree&, batch: SurfaceBatch&, id: i64,
     start
 }
 
+fn column_lengths(b: Basis) -> f32[3] / { canvas::TransformMath } {
+    [canvas::TransformMath::sqrt(dot(b.x, b.x)), canvas::TransformMath::sqrt(dot(b.y, b.y)),
+        canvas::TransformMath::sqrt(dot(b.z, b.z))]
+}
+
 // RenderGeometryInstanceBase::set_transform compares absolute column
 // lengths, even when a scaled parent and rotated child introduce shear.
 fn non_uniform_scale(b: Basis) -> bool / { canvas::TransformMath } {
-    let x = canvas::TransformMath::sqrt(dot(b.x, b.x));
-    let y = canvas::TransformMath::sqrt(dot(b.y, b.y));
-    let z = canvas::TransformMath::sqrt(dot(b.z, b.z));
-    let largest = max(x, max(y, z));
-    let smallest = min(x, min(y, z));
+    let s = column_lengths(b);
+    let largest = max(s[0], max(s[1], s[2]));
+    let smallest = min(s[0], min(s[1], s[2]));
     largest > 0 && (smallest / largest) as f64 < 0.999
 }
 
@@ -331,13 +335,51 @@ fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
     } else {
         4
     };
-    let extra = if compression.enabled {
+    var extra = if compression.enabled {
         3
     } else {
         0
     };
+    let vertex = instance.vertex;
+    if uses_vertex_options(vertex) {
+        extra += 2; by runtime_check()
+    }
     if batch.data.len > 8388608 - rows - extra {
         return -1;
+    }
+    if uses_vertex_options(vertex) {
+        let scale: f32[3] = if vertex.keep_scale && vertex.billboard != Billboard.Disabled {
+            column_lengths(model.basis)
+        } else {
+            [1.0f32; 3]
+        };
+        let mode: f32 = match vertex.billboard {
+            Disabled => 0.0f32,
+            Enabled => 1.0f32,
+            FixedY => 2.0f32,
+            Particles => 3.0f32,
+        };
+        let grow = if vertex.grow {
+            vertex.grow_amount
+        } else {
+            0.0f32
+        };
+        let fixed: f32 = if vertex.fixed_size {
+            1.0f32
+        } else {
+            0.0f32
+        };
+        let atlas = vertex.billboard == Billboard.Particles;
+        batch.data.push([scale[0], scale[1], scale[2], mode]);
+        batch.data.push([grow, if atlas {
+            vertex.h_frames
+        } else {
+            1
+        }, if atlas {
+            vertex.v_frames
+        } else {
+            1
+        }, fixed]);
     }
     // The high bit of the vertex slot marks three preceding decode rows.
     if compression.enabled {
@@ -349,7 +391,11 @@ fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
     }
     let slot = batch.data.len;
     let transform = compose(view, model);
-    let b = transform.basis;
+    let b = if vertex.billboard == Billboard.Disabled {
+        transform.basis
+    } else {
+        view.basis
+    };
     for i in 0..3 {
         batch.data.push([b.x[i], b.y[i], b.z[i], transform.origin[i]]);
     }
@@ -440,7 +486,8 @@ fn append_geometry(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
     lights: LightList) -> bool / { canvas::ColorMath, canvas::TransformMath } {
     let both = instance.cull == CullMode.Disabled;
     let lit = instance.shading != Shading.Unshaded;
-    if lit && !mesh.has_normal {
+    let growing = instance.vertex.grow && instance.vertex.grow_amount != 0;
+    if (lit || growing) && !mesh.has_normal {
         return false;
     }
     let back_offset = if lit && both {
@@ -471,11 +518,18 @@ fn append_geometry(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
     // check still uses screen-space winding before that switch.
     let mirrored = (determinant(model.basis) < 0) != (determinant(view.basis) < 0);
     let reverse = !both && (mirrored != (instance.cull == CullMode.Front));
-    let vertex_slot = if mesh.compression.enabled {
+    var vertex_slot = if mesh.compression.enabled {
         (slot as! u32) | 0x80000000u32
     } else {
         slot as! u32
     };
+    let flip_normal = lit && reverse && instance.cull == CullMode.Front;
+    if uses_vertex_options(instance.vertex) {
+        vertex_slot = vertex_slot | 0x20000000u32;
+        if flip_normal && growing {
+            vertex_slot = vertex_slot | 0x10000000u32;
+        }
+    }
     for i in 0..mesh.vertices {
         let index = mesh.first_vertex + i by runtime_check();
         let p = if mesh.compression.enabled {
@@ -496,9 +550,9 @@ fn append_geometry(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
             color = scene.mesh_colors[mesh.first_color + i] by runtime_check();
         }
         var normal: f32[3] = [0; 3];
-        if lit {
+        if lit || growing {
             normal = vertex_normal(scene, mesh, i);
-            if reverse && instance.cull == CullMode.Front {
+            if flip_normal {
                 normal = mul(normal, -1);
             }
         }
@@ -508,6 +562,9 @@ fn append_geometry(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
     for i in 0..back_offset {
         var back = batch.vertices[base + i] by runtime_check();
         back.normal = mul(back.normal, -1);
+        if growing {
+            back.slot = back.slot | 0x10000000u32;
+        }
         batch.vertices.push(back);
     }
     let first_index = batch.indices.len;
@@ -551,6 +608,7 @@ fn render_scene(shaders: canvas::Shaders, scene: canvas::SceneTree&, width: u32,
     }
     var batch = SurfaceBatch {};
     var projection = Projection {};
+    update_mesh_index(scene);
     if current_camera(scene) >= 0 {
         let viewport: f32[2] = [width, height];
         let camera, ok = current_view(scene, viewport);
@@ -569,16 +627,17 @@ fn render_scene(shaders: canvas::Shaders, scene: canvas::SceneTree&, width: u32,
             let n = node(scene, id);
             match n.kind {
                 Mesh obj => {
-                    if obj.settings.mesh >= 0 && (n.layers & camera_mask) != 0u32 && is_visible_in_tree(scene, id) {
-                        let model = global_transform(scene, id);
+                    if obj.settings.mesh >= 0 && is_visible_in_tree(scene, id) {
                         let mesh = scene.meshes[obj.settings.mesh] by runtime_check();
-                        if mesh_in_range(scene, id, n.visibility_range, mesh, model, camera, graph) {
-                            let lights = paired_lights(scene, mesh, model, n.layers, batch.lights);
+                        let indexed = (scene.branches[id] by runtime_check()).indexed_mesh;
+                        if indexed.present && (n.layers & camera_mask) != 0u32
+                            && mesh_in_range(scene, id, n.visibility_range, indexed.bounds, camera, graph) {
+                            let lights = lights_in_bounds(indexed.bounds, n.layers, batch.lights);
                             var index = mesh.first;
                             for surface in 0..mesh.count {
                                 let geometry = scene.mesh_surfaces[index] by runtime_check();
                                 let settings, valid = surface_instance(scene, id, surface);
-                                if !valid || !append_geometry(scene, batch, settings, model, view, precision, geometry, lights) {
+                                if !valid || !append_geometry(scene, batch, settings, indexed.model, view, precision, geometry, lights) {
                                     return graphics::Outcome { status: graphics::Status.InvalidGeometry };
                                 }
                                 index = geometry.next;

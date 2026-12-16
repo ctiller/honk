@@ -45,6 +45,26 @@ and editor gizmos remain outside this comparison. See the separate
 
 See [surfaces, materials, shader capabilities and comparison results](godot_mesh.md).
 
+### Mesh bounds
+
+The camera tests the mesh bounds before the vertex shader changes
+its shape. For a large [billboard](godot_lighting.md#vertex-transforms)
+near the edge of the view, set `extra_cull_margin` on MeshInstance3D
+to expand the bounds along each local axis. Alternatively, set
+`custom_aabb = AABB(x, y, z, width, height, depth)` to replace the
+local box. Six zeros restore the mesh bounds. The margin also applies
+to a custom box. These bounds affect visibility ranges and local lights.
+The renderer culls a box that only touches a frustum plane from outside.
+
+With a nonzero origin and zero size and margin, Godot skips the
+spatial index update. A new mesh stays out of view. A live mesh
+keeps its previous bounds and draw transform until reindexed.
+Each `render_scene` updates the index even without a current camera.
+
+In Honk, use `Node3D.bounds` and `spatial::apply_node`. Set
+`origin`, `size` and `margin` on `spatial::MeshBounds`. Use finite
+values with nonnegative dimensions and margin.
+
 ## Visibility parents
 
 Use a [visibility parent](../../ports/godot/visibility_parent.honk) to

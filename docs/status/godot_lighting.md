@@ -66,6 +66,33 @@ use `spatial::layer_value(mask, layer)` and
 `spatial::set_layer_value(mask, layer, enabled)`. Both return false
 for invalid layer numbers and leave the mask unchanged.
 
+## Vertex transforms
+
+Set `billboard_mode` on StandardMaterial3D or pass `spatial::VertexOptions`
+in `MeshInstance3D.vertex`. The [Honk vertex shader](../../ports/godot/billboard.honk)
+uses the [mesh shader capabilities](godot_mesh.md).
+
+| Mode | `billboard` | Orientation |
+| --- | --- | --- |
+| 0 | `Billboard.Disabled` | Original mesh |
+| 1 | `Billboard.Enabled` | Faces the camera |
+| 2 | `Billboard.FixedY` | Stays upright along world Y |
+| 3 | `Billboard.Particles` | Faces the camera and uses the first animation cell |
+
+Set `billboard_keep_scale` (`keep_scale`) to retain the lengths of the
+world transform's axes. Mirroring still affects face culling. Avoid
+looking straight along world Y in mode 2. For mode 3 use
+`particles_anim_h_frames` and `particles_anim_v_frames` (`h_frames`
+and `v_frames`) from 1 through 128. MeshInstance3D has zero particle
+rotation and progress. `particles_anim_loop` (`anim_loop`) is retained.
+Particle simulation and animated particle data are unsupported.
+
+Enable `fixed_size` to scale by view depth in perspective or by half
+the visible height in orthogonal projection. Set `grow` and a finite
+`grow_amount` to move vertices along local normals. Nonzero growth
+requires a normal channel. Both options also work without billboarding.
+Adjust [mesh bounds](godot_3d.md#mesh-bounds) for displaced geometry.
+
 ## Shading
 
 For direct Honk instances, set `MeshInstance3D.shading` and
@@ -122,7 +149,7 @@ produce different selections from Godot.
 
 ## Other limits
 
-With an active camera, lit surfaces return `InvalidGeometry` for
+Lit surfaces submitted for drawing return `InvalidGeometry` for
 missing normals, a world transform rejected by `affine_inverse`
 or a nonfinite normal matrix. The inverse checks a binary32 determinant
 before applying the view. Nearly dependent axes can lose precision.
