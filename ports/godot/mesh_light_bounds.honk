@@ -5,8 +5,8 @@ import .mesh_compression;
 import math;
 
 struct LightBounds { low: f32[3], high: f32[3] }
-enum LightVolume { Global, Local { bounds: LightBounds } }
-struct LightTarget { mask: u32, volume: LightVolume = LightVolume.Global }
+enum LightVolume { Global, Local { bounds: LightBounds, power: f32, spot: bool } }
+struct LightTarget { mask: u32, row: i64, volume: LightVolume = LightVolume.Global }
 
 fn world_bounds(t: Transform3D, low: f32[3], high: f32[3]) -> LightBounds / {} {
     var a = t.origin;
@@ -24,10 +24,13 @@ fn world_bounds(t: Transform3D, low: f32[3], high: f32[3]) -> LightBounds / {} {
 }
 
 fn lamp_bounds(t: Transform3D, r: f32, angle: f32) -> LightBounds / { canvas::TransformMath } {
-    if angle > 90 {
+    // LightStorage compares binary32 radians with binary64 pi/2.
+    // At exactly 90 degrees the rounded angle already exceeds it.
+    let radians = angle * 0.017453292519943295f32;
+    if radians as f64 > 1.5707963267948966f64 {
         return world_bounds(t, [-r; 3], [r; 3]);
     }
-    let width = r * canvas::TransformMath::sin(angle * 0.017453292519943295f32);
+    let width = r * canvas::TransformMath::sin(radians);
     world_bounds(t, [-width, -width, -r], [width, width, 0])
 }
 
@@ -38,19 +41,9 @@ fn mesh_bounds(scene: const canvas::SceneTree&, mesh: ArrayMesh, model: Transfor
     for n in 0..mesh.count {
         let surface = scene.mesh_surfaces[index] by runtime_check();
         let c = surface.compression;
-        if c.enabled {
-            for j in 0..3 {
-                low[j] = min(low[j], c.origin[j]);
-                high[j] = max(high[j], c.origin[j] + c.extent[j]);
-            }
-        } else {
-            for i in 0..surface.vertices {
-                let p = scene.mesh_points[surface.first_vertex + i] by runtime_check();
-                for j in 0..3 {
-                    low[j] = min(low[j], p[j]);
-                    high[j] = max(high[j], p[j]);
-                }
-            }
+        for j in 0..3 {
+            low[j] = min(low[j], c.origin[j]);
+            high[j] = max(high[j], c.origin[j] + c.extent[j]);
         }
         index = surface.next;
     }
@@ -59,38 +52,107 @@ fn mesh_bounds(scene: const canvas::SceneTree&, mesh: ArrayMesh, model: Transfor
 
 fn overlaps(a: LightBounds, b: LightBounds) -> bool / {} {
     for i in 0..3 {
-        if a.low[i] > b.high[i] || b.low[i] > a.high[i] {
+        if a.low[i] >= b.high[i] || b.low[i] >= a.high[i] {
             return false;
         }
     }
     true
 }
 
-// Up to 24 lights fit exactly in one binary32 storage component.
-// Directional lights occupy the low bits and have no finite bounds.
+// Godot ranks each type independently, in world space. A spot's
+// center can be halfway down its axis rather than at the source.
+fn bounds_center(box: LightBounds) -> f32[3] / {} {
+    add(box.low, mul(sub(box.high, box.low), 0.5))
+}
+
+fn in_frustum(box: LightBounds, planes: const Plane[:]) -> bool / {} {
+    for plane in planes {
+        var corner = box.low;
+        for j in 0..3 {
+            if plane.normal[j] < 0 {
+                corner[j] = box.high[j];
+            }
+        }
+        if dot(plane.normal, corner) > plane.d {
+            return false;
+        }
+    }
+    true
+}
+
+struct RankedLight { score: f32 = 0, row: i64 = -1 }
+struct LightBudget { candidates: RankedLight[8] = [RankedLight {}; 8], seen: i64 = 0 }
+struct LightList { rows: i64[24] = [0; 24], count: i64 = 0 }
+
+// Keep the winning slot order for accumulation. At eight slots a
+// linear scan suffices. Equal scores leave the earlier lights in place.
+fn consider_light(budget: LightBudget&, candidate: RankedLight) / {} {
+    if budget.seen >= 256 {
+        return;
+    }
+    let next = budget.seen;
+    budget.seen += 1; by runtime_check()
+    if next < 8 {
+        (budget.candidates[next] by runtime_check()) = candidate;
+        return;
+    }
+    var worst = 0;
+    for i in 1..8 {
+        if budget.candidates[i].score >= (budget.candidates[worst] by runtime_check()).score {
+            worst = i;
+        }
+    }
+    if candidate.score < (budget.candidates[worst] by runtime_check()).score {
+        (budget.candidates[worst] by runtime_check()) = candidate;
+    }
+}
+
+// Pairing precedes camera culling. A selected light absent from the
+// view occupies a slot but has no address in the shader's light table.
+fn add_light_row(list: LightList&, row: i64) / {} {
+    if row >= 0 && list.count < 24 {
+        (list.rows[list.count] by runtime_check()) = row;
+        list.count += 1; by runtime_check()
+    }
+}
+
 fn paired_lights(scene: const canvas::SceneTree&, mesh: ArrayMesh, model: Transform3D,
-    layers: u32, lights: const LightTarget[:]) -> u32 / {} {
-    var mask: u32 = 0;
-    var bit: u32 = 1;
+    layers: u32, lights: const LightTarget[:]) -> LightList / { canvas::TransformMath } {
+    var list = LightList {};
+    var omni = LightBudget {};
+    var spot = LightBudget {};
     var box = LightBounds { low: [0; 3], high: [0; 3] };
     var measured = false;
     for lamp in lights {
         if (lamp.mask & layers) != 0u32 {
-            let paired = match lamp.volume {
-                Global => true,
+            match lamp.volume {
+                Global => {
+                    add_light_row(list, lamp.row);
+                },
                 Local v => {
                     if !measured {
                         box = mesh_bounds(scene, mesh, model);
                         measured = true;
                     }
-                    overlaps(box, v.bounds)
+                    if overlaps(box, v.bounds) {
+                        let delta = sub(bounds_center(box), bounds_center(v.bounds));
+                        let distance = canvas::TransformMath::sqrt(dot(delta, delta));
+                        let choice = RankedLight { score: distance / max(0.01f32, v.power), row: lamp.row };
+                        if v.spot {
+                            consider_light(spot, choice);
+                        } else {
+                            consider_light(omni, choice);
+                        }
+                    }
                 },
-            };
-            if paired {
-                mask = mask | bit;
             }
         }
-        bit = bit << 1u32;
     }
-    mask
+    for choice in omni.candidates {
+        add_light_row(list, choice.row);
+    }
+    for choice in spot.candidates {
+        add_light_row(list, choice.row);
+    }
+    list
 }

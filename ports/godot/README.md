@@ -14,6 +14,8 @@ list supported features, comparison results and limits.
 * [Camera3D selection](camera_selection.honk) and [viewport registration order](viewport_nodes.honk)
 * [3D render layers](../../docs/status/godot_lighting.md#render-layers),
   [light pairing](mesh_light_bounds.honk) and [layer comparisons](layer_cases.py)
+* [Mobile light limits](../../docs/status/godot_lighting.md#mobile-light-limits),
+  [light collection](mesh_lights.honk) and [selection comparisons](budget_cases.py)
 * [MeshInstance3D and 3D lighting](mesh_render.honk), [Honk mesh shaders](mesh_shaders.honk),
   [normal gradients](mesh_gradients.honk), [3D light and material settings](../../docs/status/godot_lighting.md),
   [texture sampling](texture_sampling.honk)

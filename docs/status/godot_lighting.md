@@ -83,15 +83,29 @@ a faint frontal light, reducing roughness from 0.001 to 0.0001 can
 turn a saturated highlight black. At roughness 0.05 the two GPUs
 also disagree about the highlight boundary in Godot.
 
-## Limits
+## Mobile light limits
 
-Allow up to eight visible lights of each kind per view, excluding
-zero ranges and lights outside the camera mask. The renderer
-[pairs lights](../../ports/godot/mesh_light_bounds.honk)
-with each mesh using overlapping world bounds before clamping the range.
-Pairing can differ at touching bounds or when saved bounds differ from geometry.
-Godot can budget positional lights per mesh. With an active camera, exceeding
-the view limit returns `InvalidGeometry`. Lit surfaces also return it for
+Each view uses the first eight visible directional lights. Each mesh
+can receive up to eight omni lights and eight spot lights independently.
+The [local light selection](../../ports/godot/mesh_light_bounds.honk)
+favors lights with closer world bounds centers, greater energy and
+longer range. Below 90° a spot's bounds center is halfway along
+its beam. From 90° it is at the light.
+Negative lights compete on equal terms with positive ones.
+
+Local lights need overlapping bounds and a matching receiver mask.
+Touching alone is insufficient. Generated surfaces have a minimum
+extent of 0.00001 per axis. Saved surfaces use their stored bounds.
+A winner outside the camera mask or frustum
+can occupy a slot without illuminating the mesh. The [view](../../ports/godot/mesh_lights.honk)
+and each mesh have separate limits of 256 candidates per local type.
+Honk considers local lights in reverse tree order. Ties, changes to
+the tree, saved bounds, touching edges and very crowded scenes can
+produce different selections from Godot.
+
+## Other limits
+
+With an active camera, lit surfaces return `InvalidGeometry` for
 missing normals, a world transform rejected by `affine_inverse`
 or a nonfinite normal matrix. The inverse checks a binary32 determinant
 before applying the view. Nearly dependent axes can lose precision.

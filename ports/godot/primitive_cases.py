@@ -181,6 +181,8 @@ def geometry(corpus, data):
                 resources += 1
         if label.startswith("layers-") and ids != [0, 0, 0]:
             raise AssertionError(f"{label} expected three instances of one mesh, got {ids}")
+        if label.startswith("budget-") and ids != ([0, 0] if label.endswith("-split") else [0]):
+            raise AssertionError(f"{label} unexpected light probe geometry {ids}")
         if label.startswith("saved-") and ids != ([0, 0, 0] if label == "saved-shared" else [0]):
             raise AssertionError(f"{label} unexpected array mesh sharing {ids}")
         if not resources or (label == "shared primitives" and ids != [0, 0, 0, 0, -1, 1]):
