@@ -1,0 +1,235 @@
+// Demand: a run's memory at one sync point, as an image, and which image of
+// a compiled run's the reference's allows (verify/demand/correspond.honk
+// says what the runs are and where their sync points lie).
+namespace corr;
+
+// At a sync point a run's memory is an image: the items, in order, of
+// its roots and what they reach:
+//   * each global (language §11.1), in order of its declaration's path,
+//     then line, then column: ITEM_GLOBAL, its declaration's key, then its
+//     value, or in honki's image ITEM_UNSET while its initializer has not
+//     run;
+//   * each active call, program main's first, an inlined call counting as
+//     a call: ITEM_FRAME, its function's key; then each local of the call:
+//     its parameters, then the names its body binds (let, var, a
+//     for's binder and index, a match arm's binder), in source order, proof
+//     code's excluded: ITEM_LOCAL, its key, then its value, (honki only)
+//     ITEM_UNSET if it was never written, or (compiled only) ITEM_DEAD
+//     where compiled code no longer keeps it. Where honki's image has
+//     ITEM_UNSET the compiled image may have anything: the program reads
+//     no such memory before writing it. A local the language binds as a
+//     reference (language §4.1, §3.8: an un-annotated let or var, or a
+//     for's binder, given a variable- or resizable-class place; §8.1: a
+//     match arm's binder of a payload that is not fixed, which binds in
+//     place) has a reference's value. A local whose scope has ended keeps
+//     its item, which honki's image shows unused and compiled code's
+//     ITEM_DEAD.
+//     A handler's member running (language §3.1) is a call, its key its
+//     member declaration's name's; its locals a named handler's parameters
+//     (its state) first, then the member's. The end's image has no calls;
+//   * then each storage a reference reaches, in the order references first
+//     reach it, that is not a root's: ITEM_STORAGE, then its value, of the
+//     type it was made with (a temporary's, a literal's; an array's
+//     elements' for an array's elements), whatever part of it a reference
+//     reaches.
+// The platform layer is not shown: neither the globals nor the calls of
+// the standard library's `os` (stdlib/os.honk; honki's own text of it,
+// honki/platform.honk) or of its prelude (stdlib/prelude.honk, which
+// compiled programs have and honki does not load), nor any call an active
+// call of them made.
+//
+// A value is its items in type order (a value of a type with no cells,
+// written or not, has none): a scalar ITEM_BITS (its bits at its
+// width, zero-extended; a bool 0 or 1, a float its IEEE bits; a cell
+// never written within a written value 0); a struct its fields in
+// declaration order, spec fields and a linear enum's state excluded; an
+// enum ITEM_TAG (its variant's index in declaration order) then that
+// variant's fields; a value of a variant's own type (language §8.2:
+// variant types are first-class, in lets, parameters, fields, arrays and
+// a match arm's binder) that variant's fields alone; a fixed array its
+// elements; a resizable or variable
+// one ITEM_LEN, then its elements; a reference or slice ITEM_REF, ITEM_AT,
+// and for a slice ITEM_LEN. ITEM_REF is the number of what it reaches:
+// roots (each global and each local, not calls) counted from 1 in the
+// order above, then storages; 0 for a null optional, with ITEM_AT 0. A
+// reference into an array a root's value holds reaches that root. ITEM_AT
+// is how many ITEM_BITS and ITEM_TAG items of its target's value come
+// before the place it starts at: a reference of a variant's own type into
+// an enum's value starts after its ITEM_TAG (for a variant with no fields,
+// at the place after it, which it does not read). A string literal's or embedded file's
+// storage is its bytes, each ITEM_BITS. A key is the FNV-1a 64 hash of
+// `path:line:col`: path `main.honk` for the program and `stdlib/` and the
+// path below the standard library for its files, line and column (from 1,
+// in bytes) those of the declared name, or of a block literal's `{`. A
+// local's `used` is, in honki's image, whether the run reads any cell of
+// it before it writes all of it again (an assignment of its whole value
+// writes all of it, whatever it held), through any reference or slice;
+// ITEM_DEAD owes that it does not, and is owed of no root a reference in
+// a value the compiled image shows reaches.
+//
+// Two images are compared through their references: storages pair up by
+// the references that reach them, each with one, so their numbers and
+// order need not agree, and a storage only a value one image does not
+// show (under ITEM_UNSET or ITEM_DEAD) reaches is not compared.
+struct Item { tag: i64, v: u64, used: bool }
+
+let ITEM_GLOBAL: i64 = 1;
+let ITEM_FRAME: i64 = 2;
+let ITEM_LOCAL: i64 = 3;
+let ITEM_UNSET: i64 = 4;
+let ITEM_DEAD: i64 = 5;
+let ITEM_STORAGE: i64 = 6;
+let ITEM_BITS: i64 = 7;
+let ITEM_TAG: i64 = 8;
+let ITEM_LEN: i64 = 9;
+let ITEM_REF: i64 = 10;
+let ITEM_AT: i64 = 11;
+
+// Where the value starting at item i of image s ends.
+spec fn value_end(s: const Item[:], i: i64, end: i64) -> i64 {
+    var j = i;
+    while j < end && s[j].tag != ITEM_GLOBAL && s[j].tag != ITEM_FRAME && s[j].tag != ITEM_LOCAL
+        && s[j].tag != ITEM_STORAGE {
+        j++;
+    }
+    return j;
+}
+
+// Where the roots of the image at s's items lo..hi end: its first storage.
+spec fn roots_end(s: const Item[:], lo: i64, hi: i64) -> i64 {
+    var j = lo;
+    while j < hi && s[j].tag != ITEM_STORAGE {
+        j++;
+    }
+    return j;
+}
+
+// Whether image c, a compiled run's of a sync point, is one image r, the
+// reference's of it, allows: the same items, save that where c has
+// ITEM_DEAD for a local, r has that local's value, which r's run does not
+// read again; where r has ITEM_UNSET, c may have any value; and storages
+// compare as the references that reach them pair them, those only a value
+// skipped so reaches not at all.
+spec fn items_owe(r: const Item[:], c: const Item[:]) -> bool {
+    let rre = roots_end(r, 0, r.len);
+    let cre = roots_end(c, 0, c.len);
+    // The roots, counted from 1 (the same in both, whose headers agree),
+    // and each image's storages' first items.
+    var roots = 0;
+    for x in 0..rre {
+        if r[x].tag == ITEM_GLOBAL || r[x].tag == ITEM_LOCAL {
+            roots++;
+        }
+    }
+    // The roots a reference in a value both images show reaches, and the
+    // roots c's image has ITEM_DEAD for, which must be none of them.
+    var hit: bool[>..] = [];
+    for x in 0..roots + 1 {
+        hit.push(false);
+    }
+    var dead: i64[>..] = [];
+    var root = 0;   // the root whose value the roots' walk is in
+    var rst: i64[>..] = [];
+    var cst: i64[>..] = [];
+    for x in rre..r.len {
+        if r[x].tag == ITEM_STORAGE {
+            rst.push(x);
+        }
+    }
+    for x in cre..c.len {
+        if c[x].tag == ITEM_STORAGE {
+            cst.push(x);
+        }
+    }
+    // Each storage's partner, -1 for none yet; the pairs to compare.
+    var rmap: i64[>..] = [];
+    var cmap: i64[>..] = [];
+    for x in 0..rst.len {
+        rmap.push(-1);
+    }
+    for x in 0..cst.len {
+        cmap.push(-1);
+    }
+    var wr: i64[>..] = [];
+    var wc: i64[>..] = [];
+    // The roots first, then each storage pair as found.
+    var seg = 0;
+    var i = 0;
+    var ie = rre;
+    var j = 0;
+    var je = cre;
+    while true {
+        while i < ie && j < je {
+            let a = r[i];
+            let b = c[j];
+            if a.tag == ITEM_UNSET {
+                i++;
+                j = value_end(c, j, je);
+            } else if b.tag == ITEM_DEAD {
+                // It stands for a local's value, which has items.
+                if i == 0 || r[i - 1].tag != ITEM_LOCAL || r[i - 1].used
+                    || value_end(r, i, ie) == i {
+                    return false;
+                }
+                dead.push(root);
+                i = value_end(r, i, ie);
+                j++;
+            } else if a.tag == ITEM_REF && b.tag == ITEM_REF && a.v > roots as u64 && b.v > roots as u64 {
+                let sa = (a.v - roots as u64 - 1) as i64;
+                let sb = (b.v - roots as u64 - 1) as i64;
+                if sa >= rst.len || sb >= cst.len {
+                    return false;
+                }
+                if rmap[sa] < 0 && cmap[sb] < 0 {
+                    rmap[sa] = sb;
+                    cmap[sb] = sa;
+                    wr.push(sa);
+                    wc.push(sb);
+                } else if rmap[sa] != sb || cmap[sb] != sa {
+                    return false;
+                }
+                i++;
+                j++;
+            } else {
+                if a.tag != b.tag || a.v != b.v {
+                    return false;
+                }
+                if seg == 0 && (a.tag == ITEM_GLOBAL || a.tag == ITEM_LOCAL) {
+                    root++;
+                }
+                if a.tag == ITEM_REF && a.v >= 1 && a.v <= roots as u64 {
+                    hit[a.v as i64] = true;
+                }
+                i++;
+                j++;
+            }
+        }
+        if i != ie || j != je {
+            return false;
+        }
+        if seg >= wr.len {
+            for x in dead {
+                if hit[x] {
+                    return false;
+                }
+            }
+            return true;
+        }
+        let sa = wr[seg];
+        let sb = wc[seg];
+        seg++;
+        i = rst[sa] + 1;
+        ie = if sa + 1 < rst.len {
+            rst[sa + 1]
+        } else {
+            r.len
+        };
+        j = cst[sb] + 1;
+        je = if sb + 1 < cst.len {
+            cst[sb + 1]
+        } else {
+            c.len
+        };
+    }
+    return false;
+}
