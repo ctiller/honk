@@ -122,6 +122,29 @@ light_energy = 0.5
     for value in (0.001, 0.01):
         yield f"grazing-shift-{value}", scene(mapped, red, offset, f"roughness = {value}", spec=0)
 
+    # Separate disabling the material lobe from multiplying it by a
+    # light strength that is zero or that rounds to zero in binary16.
+    for tag, source in (("red", red), ("grid", glow)):
+        for mode in ("disabled", "0.0002", "0.01", "0.0716"):
+            spec = 2 if mode == "disabled" else 0
+            value = "0.01" if mode == "disabled" else mode
+            base = scene(mapped, source, fixed, "roughness = " + value, spec=spec)
+            for strength in ("0", "0.00000001"):
+                yield f"sun-{tag}-{mode}-{strength}", base + f"light_specular = {strength}\n"
+    for light in ("Omni", "Spot"):
+        for mode in ("disabled", "0.0002", "0.01"):
+            spec = 2 if mode == "disabled" else 0
+            value = "0.01" if mode == "disabled" else mode
+            base = scene(mapped, red, fixed, "roughness = " + value, spec=spec, lights=0)
+            for strength in (0, 1):
+                yield f"{light}-{mode}-{strength}", base + f"""
+[node name="Lamp" type="{light}Light3D" parent="."]
+position = Vector3(0,1,16)
+{light.lower()}_range = 32
+light_energy = 0.5
+light_specular = {strength}
+"""
+
 
 def add_normals(work, corpus):
     for label, source in plans():
@@ -162,6 +185,8 @@ def validate_normals(frames):
     same("grazing-shift-0.001", "grazing-shift-0.01")
     for tag in ("grid", "red"):
         prefix = f"grazing-{tag}-"
+        for mode in ("disabled", "0.0002", "0.01", "0.0716"):
+            same(prefix + mode, f"sun-{tag}-{mode}-0", f"sun-{tag}-{mode}-0.00000001")
         same(*(prefix + tail for tail in ("disabled", "0.0001", "0.0716", "0.1")))
         same(*(prefix + tail for tail in ("0.0002", "0.001", "0.01", "0.0715")))
         control = frame(prefix + "disabled")
@@ -170,6 +195,12 @@ def validate_normals(frames):
         if (control != control[:4] * (48 * 32) or smooth[middle:] != control[middle:]
                 or smooth[:middle] not in (control[:middle], frame("dark")[:middle])):
             raise AssertionError(f"unexpected grazing response on {tag}")
+    for light in ("Omni", "Spot"):
+        for mode in ("disabled", "0.0002", "0.01"):
+            same(f"{light}-{mode}-0", f"{light}-{mode}-1")
+        control = frame(f"{light}-disabled-0")
+        if 0 in control[::4] or len(set(control[1::4])) < 2:
+            raise AssertionError(f"missing local diffuse light on {light}")
     # Shifting the texture three pixels puts a map discontinuity inside
     # a derivative quad. Check the broadened highlight, beyond a UV shift.
     if max(frame("edge-0")[::4]) <= max(frame("gloss-0")[::4]):
