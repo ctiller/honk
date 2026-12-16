@@ -1,7 +1,8 @@
 """be/opt keeps every atomic operation (ops.honk): for each backend and
 level, the operations and prints of the optimized IR, in layout order from
 main, are the program's; no plain load or store reaches an atomic global;
-x64's machine code calls what its IR calls; and the output is right."""
+x64's machine code calls what its IR calls (which needs objdump); and the
+output is right."""
 from pathlib import Path
 import argparse, collections, re, shutil, subprocess
 
@@ -10,6 +11,7 @@ p.add_argument('--honkc', type=Path, required=True)
 p.add_argument('--out', type=Path, required=True)
 a = p.parse_args()
 a.out.mkdir(parents=True, exist_ok=False)
+assert shutil.which('objdump'), 'objdump is missing: the machine code cannot be checked'
 here = Path(__file__).resolve().parent
 root = here.parents[3]
 src = here / 'ops.honk'
@@ -113,7 +115,7 @@ for backend in ('ir', 'x64'):
         wrong += [f'{name}: a plain access of an atomic, {b}' for b in plain(fs)]
         if not q.stdout.endswith(OUTPUT):
             wrong.append(f'{name}: the output is {q.stdout[-600:]!r}')
-        if backend == 'x64' and shutil.which('objdump'):
+        if backend == 'x64':
             exe = a.out / (name + '.exe')
             run(name + '.build', a.honkc, 'build', '--trust=unverified', '--backend', 'x64', level, src, '-o', exe)
             code = run(name + '.objdump', 'objdump', '-d', '--no-show-raw-insn', exe).stdout
