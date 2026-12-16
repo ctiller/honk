@@ -29,14 +29,14 @@ class HighlightTest(unittest.TestCase):
                         compare(scene, left, right, iris)
                     rounded = bytearray(ref)
                     rounded[4 * count + channel] = 140
-                    self.assertEqual(compare(scene, ref, rounded, iris), (0, 0, 1, 0, 0, 0, 0))
+                    self.assertEqual(compare(scene, ref, rounded, iris), (0, 0, 1, 0, 0, 0, 0, 0))
 
     def test_detail_limits(self):
         ref = bytes((100, 100, 100, 255)) * (SIZE // 4)
         step = bytes((101, 101, 101, 255))
         allowed = step * 6 + ref[24:]
         scene = ["detail-seam"]
-        self.assertEqual(compare(scene, ref, allowed, True), (0, 0, 0, 0, 0, 6, 0))
+        self.assertEqual(compare(scene, ref, allowed, True), (0, 0, 0, 0, 0, 6, 0, 0))
         for damaged in (step * 7 + ref[28:], bytes((101, 100, 100, 255)) + ref[4:],
                         bytes((102, 102, 102, 255)) + ref[4:], bytes((100, 100, 100, 254)) + ref[4:]):
             with self.assertRaises(AssertionError):
@@ -50,7 +50,7 @@ class HighlightTest(unittest.TestCase):
         dark = bytes((0, 0, 0, 255)) * (SIZE // 4)
         first = bytes((6, 6, 6, 255))
         scene = ["diffuse-rear-ggx"]
-        self.assertEqual(compare(scene, dark, first + dark[4:], False)[-1], 1)
+        self.assertEqual(compare(scene, dark, first + dark[4:], False)[-2], 1)
         for iris in (False, True):
             for label in ("rear-ggx", "rear-shared", "depth-rear-base-1"):
                 for pixel in (b"\xff" * 4, bytes((0, 0, 0, 254)), first * 2):
@@ -65,7 +65,7 @@ class HighlightTest(unittest.TestCase):
         ref = bytes((0, 0, 0, 255)) * (SIZE // 4)
         step = bytes((6, 6, 6, 255))
         scene = ["diffuse-rim-low"]
-        self.assertEqual(compare(scene, ref, step + ref[4:], True)[-1], 1)
+        self.assertEqual(compare(scene, ref, step + ref[4:], True)[-2], 1)
         for damaged in (step * 2 + ref[8:], bytes((0, 0, 0, 254)) + ref[4:],
                         bytes((6, 0, 0, 255)) + ref[4:], bytes((5, 5, 5, 255)) + ref[4:]):
             with self.assertRaises(AssertionError):
@@ -74,6 +74,25 @@ class HighlightTest(unittest.TestCase):
             compare(scene, ref, step + ref[4:], False)
         with self.assertRaises(AssertionError):
             compare(["diffuse-back-grid"], ref, step + ref[4:], True)
+
+    def test_coat_steps(self):
+        def change(label, iris, before, after, count=1):
+            ref = bytes((before, before, before, 255)) * (SIZE // 4)
+            pixel = bytes((after, after, after, 255)) if isinstance(after, int) else bytes(after)
+            return compare(["coat-" + label], ref, pixel * count + ref[4 * count:], iris)[-1]
+
+        self.assertEqual(change("default", True, 22, 25, 16), 16)
+        self.assertEqual(change("rg", False, 6, 0), 1)
+        self.assertEqual(change("spec-0-1", True, 254, 255, 2), 2)
+        for args in (("default", True, 22, 25, 17), ("default", False, 22, 25),
+                     ("default", True, 22, 23), ("default", True, 6, 18),
+                     ("default", False, 99, 100, 23), ("default", False, 99, (99, 99, 99, 254)),
+                     ("default", False, 99, (99, 99, 100, 255)), ("disabled", True, 99, 100),
+                     ("rg", True, 6, 0), ("rg", False, 0, 6), ("rg", False, 6, 0, 2),
+                     ("spec-0-1", True, 254, 255, 3), ("spec-0-1", True, 255, 254),
+                     ("red", True, 99, 100), ("tinted", True, 95, 97)):
+            with self.subTest(args=args), self.assertRaises(AssertionError):
+                change(*args)
 
 
 if __name__ == "__main__":

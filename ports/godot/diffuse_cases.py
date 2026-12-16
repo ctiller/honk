@@ -5,34 +5,19 @@ else:
     from primitive_cases import packed
 
 
-def plans():
-    rim = "rim_enabled = true"
-    back = "backlight_enabled = true"
-    white = "backlight = Color(1,1,1,1)"
-    gray = "backlight = Color(0.5,0.5,0.5,1)"
-    tint = "albedo_color = Color(0.5,0.75,0.25,1)"
-    color = "backlight = Color(0.25,0.5,0.75,0.125)"
-    rmap = 'rim_texture = ExtResource("c")'
-    bmap = 'backlight_texture = ExtResource("c")'
-    both = (rim, back, rmap, bmap)
-    normals = 'normal_enabled = true\nnormal_texture = ExtResource("n")'
-    glow = 'emission_enabled = true\nemission_texture = ExtResource("grid")\nemission_energy_multiplier = 0.25'
-    shift = "uv1_scale = Vector3(-2,1.5,1)\nuv1_offset = Vector3(1.25,-0.25,0)"
-    orm = 'ao_enabled = true\nao_light_affect = 1\norm_texture = ExtResource("c")'
-
-    def scene(*fields, angle=180, energy=0.25, diffuse=1, spec=2, filt=0, shape="QuadMesh",
-              packed=False, kind="DirectionalLight3D", extra="", perspective=False):
-        material = "ORMMaterial3D" if packed else "StandardMaterial3D"
-        size = "size = Vector2(3,2)" if shape == "QuadMesh" else ""
-        lens = "fov = 50" if perspective else "projection = 1\nsize = 2"
-        props = "\n".join(fields)
-        lamp = f"""
+def scene(*fields, angle=180, energy=0.25, diffuse=1, spec=2, filt=0, shape="QuadMesh",
+          packed=False, kind="DirectionalLight3D", extra="", perspective=False):
+    material = "ORMMaterial3D" if packed else "StandardMaterial3D"
+    size = "size = Vector2(3,2)" if shape == "QuadMesh" else ""
+    lens = "fov = 50" if perspective else "projection = 1\nsize = 2"
+    props = "\n".join(fields)
+    lamp = f"""
 [node name="Lamp" type="{kind}" parent="."]
 position = Vector3(0,0,-2)
 rotation_degrees = Vector3(0,{angle},0)
 light_energy = {energy}
 """ if kind else ""
-        return f"""[gd_scene format=3]
+    return f"""[gd_scene format=3]
 [ext_resource type="Texture2D" path="res://channels.png" id="c"]
 [ext_resource type="Texture2D" path="res://grid.png" id="grid"]
 [ext_resource type="Texture2D" path="res://slopes.png" id="n"]
@@ -52,6 +37,22 @@ mesh = SubResource("mesh")
 position = Vector3(0,0,3)
 {lens}
 {lamp}{extra}"""
+
+
+def plans():
+    rim = "rim_enabled = true"
+    back = "backlight_enabled = true"
+    white = "backlight = Color(1,1,1,1)"
+    gray = "backlight = Color(0.5,0.5,0.5,1)"
+    tint = "albedo_color = Color(0.5,0.75,0.25,1)"
+    color = "backlight = Color(0.25,0.5,0.75,0.125)"
+    rmap = 'rim_texture = ExtResource("c")'
+    bmap = 'backlight_texture = ExtResource("c")'
+    both = (rim, back, rmap, bmap)
+    normals = 'normal_enabled = true\nnormal_texture = ExtResource("n")'
+    glow = 'emission_enabled = true\nemission_texture = ExtResource("grid")\nemission_energy_multiplier = 0.25'
+    shift = "uv1_scale = Vector3(-2,1.5,1)\nuv1_offset = Vector3(1.25,-0.25,0)"
+    orm = 'ao_enabled = true\nao_light_affect = 1\norm_texture = ExtResource("c")'
 
     yield "dark", scene()
     yield "front", scene(angle=0)

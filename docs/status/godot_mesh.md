@@ -120,24 +120,26 @@ sRGB texels. Shared textures, transforms, materials, normal gradients and the co
 must fit together in 128 MiB. Atlas views, HDR, mipmap generation,
 anisotropy and live material edits are unsupported.
 
-See [material and normal maps](godot_maps.md), [3D lighting](godot_lighting.md) and
+See [material and normal maps](godot_maps.md), [clearcoat](godot_clearcoat.md),
+[3D lighting](godot_lighting.md) and
 [vertex transforms](godot_lighting.md#vertex-transforms).
 
 ## Comparison
 
 ```powershell
-py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-godot.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
+py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-graphics-pipe.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
 ```
 
 The [mesh comparison](../../ports/godot/mesh_3d_fingerprint.py) uses Godot
 4.7.2 mobile, `honkc --trust=unverified` and `spirv-val` on Windows x64.
 On Intel Iris Xe and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`,
-2,187 surface readbacks and 1,619 packed scene traces matched exactly.
+2,187 surface readbacks and 1,716 packed scene traces matched exactly.
 Traces include surface names and arrays, shared mesh IDs, active albedo RGB,
-culling and a fallback flag. Of 2,011 offscreen 48×32 RGBA8 frames,
-1,939 matched exactly on Iris Xe and 1,948 on GeForce.
-See [material, normal and detail maps](godot_maps.md#comparison)
-and [rim and backlight results](godot_diffuse.md#comparison).
+culling and a fallback flag. Of 2,108 offscreen 48×32 RGBA8 frames,
+1,965 matched exactly on Iris Xe and 1,974 on GeForce.
+See [material, normal and detail maps](godot_maps.md#comparison),
+[rim and backlight results](godot_diffuse.md#comparison)
+and [clearcoat results](godot_clearcoat.md#comparison).
 The filtered midtone frame and all 174 [emission cases](../../ports/godot/emission_cases.py)
 matched exactly, including both UV sets and a 256-code grayscale ramp
 with nearest and bilinear filtering at 27 energy levels.

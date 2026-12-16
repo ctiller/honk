@@ -2,6 +2,7 @@ import .mesh_render;
 import .mesh_normals;
 import .mesh_detail;
 import .mesh_diffuse;
+import .mesh_clearcoat;
 import .mesh_sampling;
 import .texture_sampling;
 import .specular_math;
@@ -391,7 +392,7 @@ verified(abortfree) fn emission_channel(color: f32, sample: f32, energy: f32, mu
     }
 }
 
-verified(abortfree) fn shade_surface(data: const f32[4][:], slot: u32, material: f32[4], n: f32[3],
+verified(abortfree) fn shade_surface(data: const f32[4][:], slot: u32, material: f32[4], n: f32[3], geo: f32[3],
     albedo: f32[3], point: f32[3], flags: u32, uv: f32[2], emission_uv: f32[2], ao: f32) -> f32[3] / {} {
     let coarse = (flags & 16u32) != 0u32;
     let eye = half_normal(unit_vector(-point[0], -point[1], -point[2], false));
@@ -406,7 +407,7 @@ verified(abortfree) fn shade_surface(data: const f32[4][:], slot: u32, material:
     let strength = mobile_half(material[2]);
     let mode = material[3] as! u32;
     let dielectric = mobile_half(mobile_half(0.159912109375f32 * strength) * strength);
-    let f0: f32[3] = [reflectance(albedo[0], dielectric, metal), reflectance(albedo[1], dielectric, metal),
+    var f0: f32[3] = [reflectance(albedo[0], dielectric, metal), reflectance(albedo[1], dielectric, metal),
         reflectance(albedo[2], dielectric, metal)];
     var specular: f32[3] = [0; 3];
     var light: f32[3] = [0; 3];
@@ -433,6 +434,13 @@ verified(abortfree) fn shade_surface(data: const f32[4][:], slot: u32, material:
         terms = diffuse_features(data, cursor, flags, uv, albedo, nv, rough);
         cursor = cursor + 3u32;
     }
+    var coat = CoatSample {};
+    if (flags & 524288u32) != 0u32 {
+        coat = sample_coat(data, cursor, flags, uv);
+        cursor = cursor + 2u32;
+        f0 = [coated_reflectance(f0[0], coat.strength), coated_reflectance(f0[1], coat.strength),
+            coated_reflectance(f0[2], coat.strength)];
+    }
     var rows: f32[4] = [0; 4];
     while i < 24u32 && i < count {
         let lane = i & 3u32;
@@ -452,7 +460,7 @@ verified(abortfree) fn shade_surface(data: const f32[4][:], slot: u32, material:
         let start = row as! u32;
         let d = texel(data, start);
         var rgb = texel(data, start + 1u32);
-        if (flags & 393216u32) != 0u32 {
+        if (flags & 393216u32) != 0u32 || coat.strength > 0.0f32 {
             // The extra lobes share the half-precision light color
             // with direct diffuse and specular contributions.
             rgb = [signed_half(rgb[0]), signed_half(rgb[1]), signed_half(rgb[2]), rgb[3]];
@@ -517,9 +525,21 @@ verified(abortfree) fn shade_surface(data: const f32[4][:], slot: u32, material:
         let h = half_normal(unit_vector(sum[0], sum[1], sum[2], false));
         let lh = saturate_channel(mobile_dot(ray, h));
         let amount = mobile_half(rgb[3]);
+        var transmission: f32 = 1;
+        if coat.strength > 0.0f32 && attenuation > 0.0f32 {
+            let fresnel = coat_fresnel(lh, coat.strength);
+            transmission = mobile_half(1.0f32 - fresnel);
+            let response = coat_highlight(geo, ray, h, lh, coat.alpha, fresnel);
+            let gain = mobile_half(attenuation * amount);
+            specular = [add_specular(specular[0], rgb[0], response, gain),
+                add_specular(specular[1], rgb[1], response, gain), add_specular(specular[2], rgb[2], response, gain)];
+        }
         if metal < 1.0f32 {
             let diffuse = diffuse_term(mode & 3u32, rough, nl, nv, lh, coarse);
             var weight = mobile_half(diffuse * attenuation);
+            if coat.strength > 0.0f32 {
+                weight = mobile_half(weight * transmission);
+            }
             if attenuation >= 65536.0f32 {
                 if diffuse == 0.0f32 {
                     return [0; 3];
@@ -544,7 +564,7 @@ verified(abortfree) fn shade_surface(data: const f32[4][:], slot: u32, material:
                 // light cosine or a zero gain can still multiply an
                 // infinite visibility term and make the pixel black.
                 let response = specular_term(n, h, saturate_channel(nl), nv, lh, rough, metal, f0, coarse);
-                let gain = mobile_half(attenuation * amount);
+                let gain = mobile_half(attenuation * transmission * amount);
                 specular = [add_specular(specular[0], rgb[0], response[0], gain),
                     add_specular(specular[1], rgb[1], response[1], gain),
                     add_specular(specular[2], rgb[2], response[2], gain)];
@@ -637,7 +657,8 @@ verified(abortfree) program mesh_fragment<S: gpu::ReadStorage<f32[4]>>(key: u32,
         }
         let coarse = (mode & 16u32) != 0u32;
         var variance: f32 = 0;
-        var n: f32[3] = [0; 3];
+        let geo = interpolated_normal(normal);
+        var n = geo;
         if (mode & 32768u32) != 0u32 {
             let image = texel(data, after_maps(slot, mode));
             let frame = spatial::Basis { x: tangent, y: binormal, z: normal };
@@ -648,7 +669,6 @@ verified(abortfree) program mesh_fragment<S: gpu::ReadStorage<f32[4]>>(key: u32,
                 variance = mapped_variance(data, index, point, clip);
             }
         } else {
-            n = interpolated_normal(normal);
             if indirect {
                 variance = normal_variance(data, index, normal, clip);
             }
@@ -659,7 +679,7 @@ verified(abortfree) program mesh_fragment<S: gpu::ReadStorage<f32[4]>>(key: u32,
         } else {
             uv
         };
-        rgb = shade_surface(data, slot, material, n, rgb, view_point, mode, uv, emission_uv, ao);
+        rgb = shade_surface(data, slot, material, n, geo, rgb, view_point, mode, uv, emission_uv, ao);
     }
     [mobile_sample(data, table, rgb[0], mode), mobile_sample(data, table, rgb[1], mode),
         mobile_sample(data, table, rgb[2], mode), 1.0f32]

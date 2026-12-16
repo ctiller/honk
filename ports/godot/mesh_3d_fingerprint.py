@@ -13,6 +13,7 @@ if __package__:
     from .billboard_cases import add_billboards, validate_billboards
     from .detail_cases import add_detail, compare_detail, validate_detail
     from .diffuse_cases import add_diffuse, compare_diffuse, validate_diffuse
+    from .clearcoat_cases import add_clearcoat, compare_clearcoat, validate_clearcoat
     from .distance_cases import add_distances, validate_distances
     from .emission_cases import add_emission, validate_emission
     from .visibility_cases import add_visibility, validate_visibility
@@ -32,6 +33,7 @@ else:
     from billboard_cases import add_billboards, validate_billboards
     from detail_cases import add_detail, compare_detail, validate_detail
     from diffuse_cases import add_diffuse, compare_diffuse, validate_diffuse
+    from clearcoat_cases import add_clearcoat, compare_clearcoat, validate_clearcoat
     from distance_cases import add_distances, validate_distances
     from emission_cases import add_emission, validate_emission
     from visibility_cases import add_visibility, validate_visibility
@@ -135,6 +137,7 @@ def validate(corpus, data):
     validate_billboards(frames)
     validate_detail(frames)
     validate_diffuse(frames)
+    validate_clearcoat(frames)
     validate_distances(frames)
     validate_emission(frames)
     validate_visibility(frames)
@@ -202,7 +205,8 @@ def compare(corpus, ref, got, iris):
     map_limits = {"maps-rough-spec-0": 2 if iris else 4, "maps-rough-spec-1": 30 if iris else 18,
                   "maps-packed-spec-0": 16 if iris else 35, "maps-standard-spec-0": 16 if iris else 35}
     map_counts = dict.fromkeys(map_limits, 0)
-    comparisons = {"normal": compare_normal, "detail": compare_detail, "diffuse": compare_diffuse}
+    comparisons = {"normal": compare_normal, "detail": compare_detail, "diffuse": compare_diffuse,
+                   "coat": compare_clearcoat}
     differences = dict.fromkeys(comparisons, 0)
     last_map = -1
     for offset, (a, b) in enumerate(zip(ref, got)):
@@ -245,7 +249,7 @@ def compare(corpus, ref, got, iris):
     if materials > (2889 if iris else 3191):
         raise AssertionError(f"too many material differences: {materials}")
     return (lighting, positional, materials, sum(map_counts.values()),
-            differences["normal"], differences["detail"], differences["diffuse"])
+            differences["normal"], differences["detail"], differences["diffuse"], differences["coat"])
 
 
 def main():
@@ -276,6 +280,7 @@ def main():
         add_normals(work, corpus)
         add_detail(work, corpus)
         add_diffuse(work, corpus)
+        add_clearcoat(work, corpus)
         add_layers(work, corpus)
         add_budgets(work, corpus)
         add_billboards(work, corpus)
@@ -314,7 +319,8 @@ def main():
                 records = compare_arrays(corpus, arrays, (work / "honk-arrays.bin").read_bytes())
                 scenes = compare_geometry(corpus, trace, (work / "honk-geometry.bin").read_bytes())
                 iris = "Iris(R) Xe" in name
-                lighting, positional, materials, highlights, normals, details, diffuse = compare(corpus, expected, got, iris)
+                lighting, positional, materials, highlights, normals, details, diffuse, coat = compare(corpus, expected, got, iris)
+                validate_clearcoat({key: got[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus) if key.startswith("coat-")})
                 validate_diffuse({key: got[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus) if key.startswith("diffuse-")})
                 validate_detail({key: got[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus) if key.startswith("detail-")})
                 validate_maps({key: got[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus) if key.startswith("maps-")})
@@ -324,6 +330,7 @@ def main():
                       f"RGB deltas of one on curved surfaces {lighting}, local lights {positional}, "
                       f"bounded material differences {materials}, map highlight pixels {highlights}, "
                       f"normal map pixels {normals}, detail pixels {details}, rim and backlight pixels {diffuse}, "
+                      f"clearcoat pixels {coat}, "
                       f"Godot {hashlib.sha256(expected).hexdigest()} Honk {hashlib.sha256(got).hexdigest()} "
                       f"{scenes} geometry traces {hashlib.sha256(trace).hexdigest()} "
                       f"{records} surfaces {hashlib.sha256(arrays).hexdigest()}", flush=True)
