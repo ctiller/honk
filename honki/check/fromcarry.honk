@@ -16,6 +16,7 @@ import .destroot_roots;
 import .retroots;
 import .retterms;
 import .gsstore;
+import .leafroot;
 
 // Value v, of type vt, returned at pos to generic f, whose result this
 // body does not know: what it may not carry, read as a value and as the
@@ -77,7 +78,9 @@ fn generic_carries(g: Prog&, a: hast::Ast&, r: i64, v: i64, vt: i64, t: i64) -> 
     var i = 0;
     while i < g.gen_from_req.len {
         if g.gen_from_req[i] == v {
-            add_carry_requirement(g, g.gen_from_req[i + 1], g.gen_from_req[i + 2], g.gen_from_req[i + 3], g.gen_from_req[i + 4], g.gen_from_req[i + 5] != 0);
+            g.carry_slot = g.gen_from_req[i + 5] / 2;
+            add_carry_requirement(g, g.gen_from_req[i + 1], g.gen_from_req[i + 2], g.gen_from_req[i + 3], g.gen_from_req[i + 4], g.gen_from_req[i + 5] % 2 == 1);
+            g.carry_slot = 0;
         }
         i += 6;
     }
@@ -95,8 +98,13 @@ fn carry_requirements(g: Prog&, a: hast::Ast&, src: const u8[:]) {
         let p = g.crreq[i + 1];
         let f = g.crreq[i + 2];
         let pos = g.crreq[i + 3];
-        let gs0 = g.crreq[i + 4] != 0;
+        let gs0 = g.crreq[i + 4] % 2 == 1;
+        let slot = g.crreq[i + 4] / 2;
         i += 5;
+        if is_crbad(g, u, p) {
+            error(g, pos, "a long-distance return may only carry references to globals or static data");
+            return;
+        }
         var ok = false;
         var c = 0;
         let ni = g.ixcall.len;
@@ -131,6 +139,18 @@ fn carry_requirements(g: Prog&, a: hast::Ast&, src: const u8[:]) {
             if !mine {
                 continue;
             }
+            g.carry_slot = slot;
+            if !answers_itself(g, a, src, caller, f) && g.fns[caller].outer >= 0 {
+                // (a block or a nested function: what it captures may be its
+                // enclosing functions')
+                g.carry_gs = gs0;
+                ok = g.ixdeep[(at / 6 + p) * 4] <= 0 && g.ixarg[at + p * 6] <= 0 && carried_in(g, a, caller, f, g.ixarg[at + p * 6 + 4], g.pinfo[g.fns[u].first + p].ty, pos);
+                if !ok {
+                    break;
+                }
+                returned_any(g, a, src, f, gs0 || g.ixdeep[(at / 6 + p) * 4 + 3] % 2 == 1, slot);
+                continue;
+            }
             // (a value holding views, given by value: what it views that dies
             // first)
             let dp = (at / 6 + p) * 4;
@@ -150,17 +170,17 @@ fn carry_requirements(g: Prog&, a: hast::Ast&, src: const u8[:]) {
             let xt = g.nty[x];
             let stat = r.depth < 0 && (held || is_place(g, a, x) || (xt >= 0 && (g.types[xt].k == TK.Ref || g.types[xt].k == TK.Opt || g.types[xt].k == TK.Slice || xt == g.t_str)));
             let gs = gs0 || g.ixdeep[dp + 3] % 2 == 1;
-            ok = stat || (r.depth == 0 && q >= 0 && (g.fns[caller].decl == g.fns[f].decl || is_target(g, a, src, caller, f)));
+            ok = stat || (r.depth == 0 && q >= 0 && answers_itself(g, a, src, caller, f));
             if ok && !stat {
                 // What the call to f returns: what its parameter q gives it.
                 let one = g.ixdeep[dp + 3] >= 2 && plain_target(g, g.pinfo[g.fns[caller].first + q].ty) && plain_target(g, g.pinfo[g.fns[u].first + p].ty);
                 if one {
-                    from_term(g, caller, RS_PARAM, q);
+                    from_term(g, caller, RS_PARAM, q, slot);
                 } else {
-                    from_any(g, caller);
+                    from_any(g, caller, slot);
                 }
                 if gs {
-                    from_term(g, caller, RS_GSV, q);
+                    from_term(g, caller, RS_GSV, q, slot);
                 }
             }
             if !ok && r.depth == 0 && q >= 0 && carries(g, g.pinfo[g.fns[caller].first + q].ty) {
@@ -171,10 +191,201 @@ fn carry_requirements(g: Prog&, a: hast::Ast&, src: const u8[:]) {
                 break;
             }
         }
+        g.carry_slot = 0;
         if !ok {
             error(g, pos, "a long-distance return may only carry references to globals or static data");
         }
     }
+}
+
+// Whether caller is an activation of target f's function itself, whose own
+// parameters hold what outlives it.
+fn answers_itself(g: Prog&, a: hast::Ast&, src: const u8[:], caller: i64, f: i64) -> bool {
+    return is_target(g, a, src, caller, f) || (g.fns[f].tmpl >= 0 && g.fns[caller].tmpl == g.fns[f].tmpl);
+}
+
+// Whether argument x, given in block or nested function caller to a
+// parameter of type t, may be carried to f: as one returned there (§7.9),
+// what the function holds a parameter of its own being its calls' to give.
+fn carried_in(g: Prog&, a: hast::Ast&, caller: i64, f: i64, x: i64, t: i64, pos: i64) -> bool {
+    let cur = g.cur;
+    let depth = g.depth;
+    g.cur = caller;
+    g.depth = 1;
+    g.carry_in = 1;
+    let ok = carried_leaves(g, a, f, x, pos, 0, dest_mode(g, t));
+    g.carry_in = 0;
+    g.depth = depth;
+    g.cur = cur;
+    return ok;
+}
+
+// carried_leaves of local variable v once its function's body is checked: a
+// parameter, or a `let` as the value it was bound to.
+fn carried_named(g: Prog&, a: hast::Ast&, f: i64, v: i64, pos: i64, depth: i64, mode: i64) -> bool {
+    if g.nres[v] != R_LOCAL || v >= g.ndecl.len || g.ndecl[v] < 0 {
+        return g.nres[v] != R_LOCAL && g.nres[v] != R_UPVAL;
+    }
+    let p = fn_param_index(g, g.cur, g.ndecl[v]);
+    if p >= 0 {
+        let pt = g.pinfo[g.fns[g.cur].first + p].ty;
+        if g.types[settle(g, pt)].k != TK.Ref && (mode == 0 || !holds_view(g, pt)) {
+            return false;
+        }
+        add_carry_requirement(g, g.cur, p, f, pos, g.carry_gs);
+        return true;
+    }
+    for e in 0..a.nodes.len {
+        match a.nodes[e].e {
+            VarDecl d => {
+                for i in 0..d.names.n {
+                    if hast::at(a, d.names, i) == g.ndecl[v] {
+                        let x = if d.inits.n == d.names.n {
+                            hast::at(a, d.inits, i)
+                        } else {
+                            -1
+                        };
+                        return d.kind != hast::DeclKind.Var && x >= 0 && (mode != 0 || g.nref[v]) && carried_leaves(g, a, f, x, pos, depth + 1, mode);
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// A return to f carries a value a block or a nested function gave it: what
+// f's result may be is not traced to one of its parameters.
+fn returned_any(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, gs: bool, slot: i64) {
+    for k in 0..g.fns.len {
+        if g.fns[k].generic || !is_from_target(g, a, src, k, f) {
+            continue;
+        }
+        from_any(g, k, slot);
+        for i in 0..(if gs {
+            g.fns[k].n
+        } else {
+            0
+        }) {
+            from_term(g, k, RS_GSV, i, slot);
+        }
+    }
+}
+
+fn is_crbad(g: Prog&, u: i64, p: i64) -> bool {
+    var i = 0;
+    while i < g.crbad.len {
+        if g.crbad[i] == u && g.crbad[i + 1] == p {
+            return true;
+        }
+        i += 2;
+    }
+    return false;
+}
+
+// The arguments of a call of u in a member's body, the receiver first: what
+// the member's parameters hold is what each operation gives them, which
+// nothing answers for on the way to the target of a return that carries it.
+fn note_member_args(g: Prog&, a: hast::Ast&, u: i64, recv: i64, args: hast::List) {
+    if failed(g) || g.ctl_m < 0 {
+        return;
+    }
+    note_member_arg(g, a, u, 0, recv);
+    for i in 0..args.n {
+        note_member_arg(g, a, u, i + (if recv >= 0 {
+            1
+        } else {
+            0
+        }), hast::at(a, args, i));
+    }
+}
+
+fn note_member_arg(g: Prog&, a: hast::Ast&, u: i64, p: i64, x: i64) {
+    if x < 0 || is_crbad(g, u, p) || !member_fed(g, a, x, 0) {
+        return;
+    }
+    g.crbad.push(u);
+    g.crbad.push(p);
+}
+
+// Whether value x may hold, or be in, what a parameter of the member being
+// checked (or a local of its body, or of a handler) does.
+fn member_fed(g: Prog&, a: hast::Ast&, x: i64, depth: i64) -> bool {
+    if x < 0 || depth > 16 {
+        return depth > 16;
+    }
+    match a.nodes[x].e {
+        Ident _ => {
+            let k = scope_of(g, x);
+            return k >= (if g.ctl_with < 0 {
+                0
+            } else {
+                g.ctl_pbase
+            }) && (g.scopes[k].is_ref || holds_view(g, g.scopes[k].ty));
+        },
+        Dot d => {
+            return member_fed(g, a, d.obj, depth + 1);
+        },
+        Index d => {
+            return member_fed(g, a, d.obj, depth + 1);
+        },
+        Slice d => {
+            return member_fed(g, a, d.obj, depth + 1);
+        },
+        Excl d => {
+            return member_fed(g, a, d.expr, depth + 1);
+        },
+        Unary d => {
+            return member_fed(g, a, d.expr, depth + 1);
+        },
+        ProofBy d => {
+            return member_fed(g, a, d.expr, depth + 1);
+        },
+        Block b => {
+            return b.keyword || member_fed(g, a, b.tail, depth + 1);
+        },
+        If d => {
+            return member_fed(g, a, d.then_b, depth + 1) || member_fed(g, a, d.else_b, depth + 1);
+        },
+        Match m => {
+            for i in 0..m.arms.n {
+                if member_fed(g, a, a.arms[hast::at(a, m.arms, i)].body, depth + 1) {
+                    return true;
+                }
+            }
+        },
+        StructLit s => {
+            for i in 0..s.inits.n {
+                if member_fed(g, a, a.inits[hast::at(a, s.inits, i)].val, depth + 1) {
+                    return true;
+                }
+            }
+        },
+        ArrayLit s => {
+            for i in 0..s.elems.n {
+                if member_fed(g, a, hast::at(a, s.elems, i), depth + 1) {
+                    return true;
+                }
+            }
+            return member_fed(g, a, s.fill, depth + 1);
+        },
+        Call c => {
+            for i in 0..c.args.n {
+                if member_fed(g, a, hast::at(a, c.args, i), depth + 1) {
+                    return true;
+                }
+            }
+            match a.nodes[c.callee].e {
+                Dot d => {
+                    return member_fed(g, a, d.obj, depth + 1);
+                },
+                _ => {}
+            }
+        },
+        _ => {}
+    }
+    return false;
 }
 
 // Whether a parameter of type t is a reference or a slice, rather than a
@@ -190,11 +401,11 @@ fn carries(g: Prog&, t: i64) -> bool {
 }
 
 fn add_carry_requirement(g: Prog&, u: i64, p: i64, f: i64, pos: i64, gs: bool) {
-    let v = if gs {
+    let v = 2 * g.carry_slot + (if gs {
         1
     } else {
         0
-    };
+    });
     if g.gen_from_v >= 0 {
         g.gen_from_req.push(g.gen_from_v);
         g.gen_from_req.push(u);
@@ -206,7 +417,7 @@ fn add_carry_requirement(g: Prog&, u: i64, p: i64, f: i64, pos: i64, gs: bool) {
     }
     var i = 0;
     while i < g.crreq.len {
-        if g.crreq[i] == u && g.crreq[i + 1] == p && g.crreq[i + 2] == f && g.crreq[i + 4] >= v {
+        if g.crreq[i] == u && g.crreq[i + 1] == p && g.crreq[i + 2] == f && g.crreq[i + 4] / 2 == v / 2 && g.crreq[i + 4] >= v {
             return;
         }
         i += 5;
@@ -283,12 +494,17 @@ fn carries_static_tuple(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, vals:
             continue;
         }
         if g.cur == f {
+            g.rs_tag = i + 1;
             returns_own(g, a, src, hast::at(a, vals, i), ft, pos);
+            g.rs_tag = 0;
             continue;
         }
         g.carry_gs = gives_gs(g, a, hast::at(a, vals, i), ft);
         loose_gs(g, a, f, hast::at(a, vals, i), ft);
-        if !carried_leaves(g, a, f, hast::at(a, vals, i), pos, 0, dest_mode(g, ft)) {
+        g.carry_slot = i + 1;
+        let ok = carried_leaves(g, a, f, hast::at(a, vals, i), pos, 0, dest_mode(g, ft));
+        g.carry_slot = 0;
+        if !ok {
             error(g, pos, "a long-distance return may only carry references to globals or static data");
             return;
         }
@@ -320,8 +536,9 @@ fn plain_target(g: Prog&, t: i64) -> bool {
 }
 
 // Function f's long-distance returns give it what term (k, x) does: part of
-// its summary, which a call of it checked before does not know yet.
-fn from_term(g: Prog&, f: i64, k: i64, x: i64) {
+// its summary, which a call of it checked before does not know yet; and
+// result slot of several (from 1) does, when slot is one.
+fn from_term(g: Prog&, f: i64, k: i64, x: i64, slot: i64 = 0) {
     let key = rs_key(g, f);
     if key < 0 {
         return;
@@ -330,6 +547,9 @@ fn from_term(g: Prog&, f: i64, k: i64, x: i64) {
         g.rs_dirty = true;
     }
     rs_add(g, f, k, x);
+    if slot > 0 {
+        from_term(g, f, RS_SLOT_BASE + 16 * (slot - 1) + k, x);
+    }
 }
 
 // A long-distance return to function f gives its summary static data, what
@@ -342,7 +562,7 @@ fn carried_return(g: Prog&, f: i64, loose: bool) {
     if g.fns[f].outer >= 0 {
         rs_add(g, f, RS_WILD, 0);
     } else if loose {
-        from_any(g, f);
+        from_any(g, f, 0);
     } else {
         rs_add(g, f, RS_STATIC, 0);
     }
@@ -351,10 +571,10 @@ fn carried_return(g: Prog&, f: i64, loose: bool) {
 // Function f's long-distance returns may give it what any of its
 // parameters leads to: a term each, the value's roots being any of theirs
 // (§9.2 Merged values).
-fn from_any(g: Prog&, f: i64) {
+fn from_any(g: Prog&, f: i64, slot: i64) {
     for i in 0..g.fns[f].n {
         if carries(g, g.pinfo[g.fns[f].first + i].ty) {
-            from_term(g, f, RS_PARAM, i);
+            from_term(g, f, RS_PARAM, i, slot);
         }
     }
 }
