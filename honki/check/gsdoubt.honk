@@ -1,0 +1,279 @@
+// What is known to point into no grow-shrink array's elements (language
+// §5.2). A store of a view into them is refused, so a value that holds
+// references holds none of them (gsholder.honk drop_gs_holders); but only
+// where the store was seen for what it is. A value stored that is not known
+// to be no such view leaves the storage it may be in in doubt: what holds
+// references into that keeps holding them at its shrinks.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .expr;
+import .places;
+import .roots;
+import .retroots;
+import .gsstore;
+import .shrinks;
+import .heldfield;
+import .names;
+import .relref;
+import .destroot_roots;
+
+// Whether value e, as one of type dt, is known to point into no grow-shrink
+// array's elements: static data, a view of other storage, one read out of a
+// field or an element, or a variable or a call's result that is only those.
+fn gs_clear(g: Prog&, a: hast::Ast&, e: i64, dt: i64, depth: i64) -> bool {
+    if e < 0 || dt < 0 || !holds_view(g, settle(g, dt)) {
+        return true;
+    }
+    if depth > 16 || gs_view(g, a, e, dt) != -1 {
+        return false;
+    }
+    match a.nodes[e].e {
+        StrLit _ => {
+            return true;
+        },
+        NullLit => {
+            return true;
+        },
+        FStr _ => {
+            return true;
+        },
+        Excl x => {
+            return gs_clear_place(g, a, x.expr, depth + 1);
+        },
+        ProofBy p => {
+            return gs_clear(g, a, p.expr, dt, depth + 1);
+        },
+        Unary u => {
+            return u.op == htok::Kind.BitAnd && gs_clear_place(g, a, u.expr, depth + 1);
+        },
+        Slice x => {
+            let t = g.nty[x.obj];
+            if t >= 0 && is_arr(g, settle(g, t)) {
+                return g.types[settle(g, t)].b != A_GROWSHRINK && gs_clear_place(g, a, x.obj, depth + 1);
+            }
+            return gs_clear(g, a, x.obj, t, depth + 1);
+        },
+        If x => {
+            return gs_clear(g, a, x.then_b, dt, depth + 1) && gs_clear(g, a, x.else_b, dt, depth + 1);
+        },
+        Match m => {
+            for i in 0..m.arms.n {
+                if !gs_clear(g, a, a.arms[hast::at(a, m.arms, i)].body, dt, depth + 1) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        Block b => {
+            return !b.keyword && gs_clear(g, a, b.tail, dt, depth + 1);
+        },
+        StructLit s => {
+            for i in 0..s.inits.n {
+                let v = a.inits[hast::at(a, s.inits, i)].val;
+                if v >= 0 && !gs_clear(g, a, v, value_ty(g, v), depth + 1) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        ArrayLit l => {
+            for i in 0..l.elems.n {
+                let v = hast::at(a, l.elems, i);
+                if !gs_clear(g, a, v, value_ty(g, v), depth + 1) {
+                    return false;
+                }
+            }
+            return l.fill < 0 || gs_clear(g, a, l.fill, value_ty(g, l.fill), depth + 1);
+        },
+        Call _ => {
+            return gs_clear_call(g, a, e, depth);
+        },
+        Ident _ => {
+            return gs_clear_var(g, a, e);
+        },
+        _ => {}
+    }
+    if !is_place(g, a, e) || self_rel_field(g, a, e) || rel_elem(g, a, e) {
+        return false;
+    }
+    let t = settle(g, value_ty(g, e));
+    let k = g.types[t].k;
+    if k == TK.Ref || k == TK.Opt || (k == TK.Slice && g.types[settle(g, dt)].k != TK.Ref) {
+        // (read out of what holds it)
+        return true;
+    }
+    let d = g.types[settle(g, dt)].k;
+    return if d == TK.Ref || d == TK.Opt || (d == TK.Slice && is_arr(g, t)) {
+        gs_clear_place(g, a, e, depth + 1)
+    } else {
+        true
+    };
+}
+
+fn value_ty(g: Prog&, e: i64) -> i64 {
+    return if g.nty[e] >= 0 && g.nref[e] {
+        mk(g, TK.Ref, g.nty[e], 0)
+    } else {
+        g.nty[e]
+    };
+}
+
+// Whether place p is known to be in no grow-shrink array's elements.
+fn gs_clear_place(g: Prog&, a: hast::Ast&, p: i64, depth: i64) -> bool {
+    if depth > 16 || p < 0 || g.nty[p] < 0 {
+        return false;
+    }
+    match a.nodes[p].e {
+        Ident _ => {
+            return gs_clear_var(g, a, p);
+        },
+        Dot d => {
+            return g.nref[p] || gs_clear_place(g, a, d.obj, depth + 1);
+        },
+        Index x => {
+            let t = g.nty[x.obj];
+            if g.nref[p] {
+                return !rel_elem(g, a, p);
+            }
+            if t >= 0 && g.types[settle(g, t)].k == TK.Arr && g.types[settle(g, t)].b == A_GROWSHRINK {
+                return false;
+            }
+            if t >= 0 && g.types[settle(g, t)].k == TK.Slice {
+                return gs_clear(g, a, x.obj, t, depth + 1);
+            }
+            return gs_clear_place(g, a, x.obj, depth + 1);
+        },
+        _ => {}
+    }
+    return false;
+}
+
+// A parameter's views are its caller's, whose storage this function shrinks
+// through none of its others (§9.6).
+fn gs_clear_var(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    let k = scope_of(g, e);
+    if k < 0 {
+        return false;
+    }
+    let s = g.scopes[k];
+    if s.gsu || s.gsv != -1 || s.gsm {
+        return false;
+    }
+    if param_of(g, s.name) >= 0 || s.rback {
+        return true;
+    }
+    if s.is_ref && s.rinit < 0 {
+        return false;
+    }   // (bound by a pattern or a loop)
+    let tk = g.types[settle(g, s.ty)].k;
+    return !s.mutable || !(s.is_ref || tk == TK.Slice || tk == TK.Opt || tk == TK.Ref);
+}
+
+// Whether call e's callee, every return of it traced, gives no view into a
+// grow-shrink array's elements.
+fn gs_clear_call(g: Prog&, a: hast::Ast&, e: i64, depth: i64) -> bool {
+    let f = summarized_callee(g, e);
+    if f < 0 {
+        return false;
+    }
+    // (no round has found what the callee returns: judged in the next)
+    if defer_unseen(g, a, e) {
+        return true;
+    }
+    var j = 0;
+    while true {
+        let kind, p = return_term(g, f, j);
+        if kind < 0 {
+            return j > 0;
+        }
+        if kind == RS_PARAM || kind == RS_POWN {
+            let x = call_arg(g, a, e, p);
+            if x < 0 || p >= g.fns[f].n || !gs_clear(g, a, x, g.pinfo[g.fns[f].first + p].ty, depth + 1) {
+                return false;
+            }
+        } else if kind != RS_STATIC && kind != RS_COMP && kind != RS_SEEN {
+            return false;
+        }
+        j++;
+    }
+    return false;
+}
+
+// Function f's return term j, its kind -1 past the last.
+fn return_term(g: Prog&, f: i64, j: i64) -> i64, i64 {
+    let m = g.rtb_n;
+    let n = rs_terms_for(g, f);
+    let kind = if j < n {
+        g.rtb[m + 2 * j]
+    } else {
+        -1
+    };
+    let p = if j < n {
+        g.rtb[m + 2 * j + 1]
+    } else {
+        -1
+    };
+    g.rtb_n = m;
+    return kind, p;
+}
+
+// Value e, stored as one of type dt: where it is not known to point into no
+// grow-shrink array's elements, what it may be in is in doubt.
+fn note_gs_doubt(g: Prog&, a: hast::Ast&, e: i64, dt: i64) {
+    if failed(g) || gs_clear(g, a, e, dt, 0) {
+        return;
+    }
+    var rs: i64[>..] = [];
+    value_roots(g, a, e, rs);
+    let r = root(g, a, e);
+    rs.push(r.depth);
+    rs.push(r.name);
+    var i = 0;
+    while i + 1 < rs.len {
+        if rs[i + 1] >= 0 && !in_doubt(g, rs[i + 1]) {
+            g.gsdoubt.push(rs[i + 1]);
+        }
+        i += 2;
+    }
+}
+
+fn in_doubt(g: Prog&, name: i64) -> bool {
+    for x in g.gsdoubt {
+        if x == name {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether holder name was kept at shrink sh for that doubt alone.
+fn gs_doubted(g: Prog&, sh: Shrink, name: i64) -> bool {
+    var i = 0;
+    while i + 1 < g.gsheld.len {
+        if g.gsheld[i] == sh.first && g.gsheld[i + 1] == name {
+            return true;
+        }
+        i += 2;
+    }
+    return false;
+}
+
+// An error such a holder gives: the store that put the view there is the
+// one to report (§5.2), which is refused only once every body is checked
+// (gsstore.honk gs_stores).
+fn post_doubt(g: Prog&, at: i64, m: const u8[:]) {
+    if g.late_pos < 0 {
+        g.late_pos = user_pos(g, at);
+        g.late.append(g.cf_note[..]);
+        g.late.append(m);
+    }
+}
+
+fn report_doubt(g: Prog&) {
+    if g.late_pos >= 0 {
+        g.cur = -1;
+        error(g, g.late_pos, g.late[..]);
+    }
+}
