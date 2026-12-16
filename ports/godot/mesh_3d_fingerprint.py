@@ -12,6 +12,7 @@ if __package__:
     from .albedo_cases import add_albedo, write_images
     from .directional_cases import add_directional, validate_directional
     from .local_light_cases import add_local_lights, validate_local_lights
+    from .material_cases import add_materials, material_limits, validate_materials
     from .fingerprint import HERE, ROOT, VERSION, run
     from .primitive_cases import add_primitives, compare_geometry
     from .saved_cases import add_saved, validate_saved
@@ -20,6 +21,7 @@ else:
     from albedo_cases import add_albedo, write_images
     from directional_cases import add_directional, validate_directional
     from local_light_cases import add_local_lights, validate_local_lights
+    from material_cases import add_materials, material_limits, validate_materials
     from fingerprint import HERE, ROOT, VERSION, run
     from primitive_cases import add_primitives, compare_geometry
     from saved_cases import add_saved, validate_saved
@@ -111,6 +113,7 @@ def validate(corpus, data):
     validate_arrays(frames)
     validate_directional(frames)
     validate_local_lights(frames)
+    validate_materials(frames)
     validate_saved(frames)
     blank = {"empty", "back", "mirror back", "front culled", "outside", "invisible"}
     if {name for name, frame in frames.items() if not any(frame)} != blank:
@@ -154,7 +157,7 @@ def validate(corpus, data):
 def compare(corpus, ref, got, iris):
     if len(ref) != len(got) or len(ref) != len(corpus) * SIZE:
         raise AssertionError(f"expected {len(ref)} bytes, got {len(got)}")
-    # Bound filtered sRGB, curved normals and local lighting separately.
+    # Bound filtering, normals, positional lighting and materials separately.
     # Alpha, coverage and all other frames stay byte exact.
     names = list(corpus)
     differences = 0
@@ -162,6 +165,8 @@ def compare(corpus, ref, got, iris):
     lighting = 0
     local = {"local-perspective", "local-near" if iris else "local-sphere"}
     positional = 0
+    limits = material_limits(iris)
+    materials = 0
     for offset, (a, b) in enumerate(zip(ref, got)):
         if a != b:
             index, byte = divmod(offset, SIZE)
@@ -175,9 +180,22 @@ def compare(corpus, ref, got, iris):
             if names[index] in local and channel < 3 and abs(a - b) == 1:
                 positional += 1
                 continue
+            if (channel < 3 and abs(a - b) <= limits.get(names[index], 0)
+                    and not (names[index].startswith("material-mirror-") and 255 in (a, b))
+                    and min(a, b) >= 13 and ref[offset - channel + 3] == 255):
+                # Outside the curved cases only dark conversion steps
+                # may differ by more than one sRGB level.
+                curved_material = names[index] in {"material-sphere-metal", "material-sphere-toon", "material-implicit-sphere"}
+                delta = abs(a - b)
+                if (delta == 1 or (delta <= 3 and curved_material) or (delta == 2 and max(a, b) <= 70)
+                        or (delta == 3 and max(a, b) <= 36) or sorted((a, b)) in ([13, 18], [18, 22])):
+                    materials += 1
+                    continue
             raise AssertionError(f"{names[index]} ({pixel % 48},{pixel // 48}) "
                                  f"{'RGBA'[channel]} Godot={a} Honk={b}")
-    return differences, lighting, positional
+    if materials > (2889 if iris else 3191):
+        raise AssertionError(f"too many material differences: {materials}")
+    return differences, lighting, positional, materials
 
 
 def main():
@@ -201,6 +219,7 @@ def main():
         add_albedo(work, corpus)
         add_directional(work, corpus)
         add_local_lights(work, corpus)
+        add_materials(work, corpus)
         add_saved(godot, work, corpus)
         payload = struct.pack("<I", len(corpus)) + b"".join(corpus.values())
         (work / "mesh.bin").write_bytes(bytes(4) + payload)
@@ -233,12 +252,13 @@ def main():
                 records = compare_arrays(corpus, arrays, (work / "honk-arrays.bin").read_bytes())
                 scenes = compare_geometry(corpus, trace, (work / "honk-geometry.bin").read_bytes())
                 iris = "Iris(R) Xe" in name
-                differences, lighting, positional = compare(corpus, expected, got, iris)
+                differences, lighting, positional, materials = compare(corpus, expected, got, iris)
                 if iris and differences:
                     raise AssertionError(f"Iris Xe filtered tones differ in {differences} RGB channels")
                 exact = sum(expected[i:i + SIZE] == got[i:i + SIZE] for i in range(0, len(expected), SIZE))
                 print(f"PASS -O{opt} {name} {exact} exact frames, "
                       f"RGB deltas of one in filtered tones {differences}, curved surfaces {lighting}, local lights {positional}, "
+                      f"bounded material differences {materials}, "
                       f"Godot {hashlib.sha256(expected).hexdigest()} Honk {hashlib.sha256(got).hexdigest()} "
                       f"{scenes} geometry traces {hashlib.sha256(trace).hexdigest()} "
                       f"{records} surfaces {hashlib.sha256(arrays).hexdigest()}", flush=True)
