@@ -76,10 +76,11 @@ list supported features, comparison results and limits.
 
 Run from the repository root on Windows x64. Use the official Godot
 4.7.2 stable console executable, a Vulkan graphics session with validation
-layers and `spirv-val` on PATH.
+layers and `spirv-val` on PATH. Put a [self-hosted compiler](../../honkc/README.md)
+at `build/honkc-godot.exe`. The mesh comparison used the working tree's
+standard library and `honkc` with SHA-256 prefix `7e2ea9184f224124`.
 
 ```powershell
-build/windows-bootstrap/release/honk0.exe build honkc/main.honk -o build/honkc-godot.exe
 foreach ($test in 'tree','scene','png','loader','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail') {
     build/honkc-godot.exe run "ports/godot/${test}_test.honk"
 }
@@ -116,6 +117,7 @@ with the name comparison.
 The [mesh comparison](mesh_3d_fingerprint.py) sends the same triangle
 geometry and instance records to [Godot mobile](mesh_3d_oracle.gd) and
 [Honk Vulkan](mesh_3d_fingerprint.honk) under a [camera rig](fixtures/spatial/meshes.tscn).
+It allows up to 12 minutes per Honk mesh run on each adapter.
 See [mesh support and comparison results](../../docs/status/godot_mesh.md),
 [ArrayMesh cases](array_cases.py), [packed cases](primitive_cases.py),
 [albedo cases](albedo_cases.py), [directional](directional_cases.py) and

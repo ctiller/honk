@@ -292,7 +292,9 @@ def main():
                 (work / "mesh.bin").write_bytes(struct.pack("<I", device) + payload)
                 for file in ("adapter.txt", "honk.bin", "honk-geometry.bin", "honk-arrays.bin", "vertex.spv", "fragment.spv"):
                     (work / file).unlink(missing_ok=True)
-                run([exe], work)
+                # Cold pipeline compilation and the full draw stream can
+                # take over four minutes when adapters are shared.
+                run([exe], work, timeout=720)
                 name = (work / "adapter.txt").read_text(encoding="utf-8")
                 matches = [int(i) for i, desc in supported if desc.endswith(" " + name)]
                 if not name or len(matches) != 1:

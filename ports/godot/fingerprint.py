@@ -594,8 +594,8 @@ def cases():
     add_mesh_edits(camera)
     return result, frames
 
-def run(command, cwd):
-    proc = subprocess.run(command, cwd=cwd, capture_output=True, timeout=240)
+def run(command, cwd, *, timeout=240):
+    proc = subprocess.run(command, cwd=cwd, capture_output=True, timeout=timeout)
     if proc.returncode or proc.stderr or b"Validation Error" in proc.stdout or b"VUID-" in proc.stdout:
         raise RuntimeError(f"{command} exited {proc.returncode}\n{proc.stdout!r}\n{proc.stderr!r}")
     return proc.stdout

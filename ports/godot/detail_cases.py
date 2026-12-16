@@ -101,6 +101,19 @@ size = 2
     metal = "detail_blend_mode = 2\nmetallic = 1\nemission_enabled = true\nemission = Color(0.5,0.5,0.5,1)"
     yield "subtract-metal", scene(gray, enable, tile, metal, lit=True, spec=0)
     yield "subtract-dull", scene(gray, enable, tile, metal, lit=True)
+    # Four bright lights overflow the signed diffuse accumulator.
+    # Subtracting white gives negative or zero albedo per channel.
+    for count in (3, 4):
+        for negative in (False, True):
+            lights = "".join(f"""
+[node name="Sun{i}" type="DirectionalLight3D" parent="."]
+light_energy = 20000
+light_negative = {str(negative).lower()}
+""" for i in range(count))
+            for label, color in (("black", "0,0,0"), ("cyan", "0,1,1"), ("white", "1,1,1")):
+                fields = [enable, "detail_blend_mode = 2", f"albedo_color = Color({color},1)"]
+                yield f"over-{count}-{int(negative)}-{label}", scene(*fields, lit=True, lamp=False) + lights
+                yield f"over-{count}-{int(negative)}-{label}-ao", scene(*fields, maps, lit=True, packed=True, lamp=False) + lights
     yield "filtered", scene(enable, normal, filt=1, lit=True)
     yield "gloss", scene(enable, normal, "roughness = 0.25", lit=True, spec=0)
     yield "seam", scene(enable, normal, "roughness = 0.25", "uv1_offset = Vector3(0.0625,0,0)", lit=True, spec=0)
@@ -144,6 +157,14 @@ def validate_detail(frames):
     distinct("combined", "packed", "packed-glow", "packed-dark")
     distinct("gloss", "seam", "seam-second")
     distinct("subtract-metal", "subtract-dull")
+    for tail in ("", "-ao"):
+        for count in (3, 4):
+            same("packed-dark", f"over-{count}-1-white{tail}",
+                 *(f"over-{count}-0-{color}{tail}" for color in ("black", "cyan", "white")))
+        distinct("packed-dark", "over-3-1-black" + tail, "over-3-1-cyan" + tail)
+        for color in ("black", "cyan"):
+            if frame(f"over-4-1-{color}{tail}") not in (frame("packed-dark"), frame(f"over-3-1-{color}{tail}")):
+                raise AssertionError(f"unexpected negative light overflow for {color}{tail}")
     if frame("packed-dark") != bytes((0, 0, 0, 255)) * (48 * 32):
         raise AssertionError("detail contributed light without a source")
     if max(frame("seam")[::4]) <= max(frame("gloss")[::4]):

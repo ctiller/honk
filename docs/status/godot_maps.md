@@ -137,8 +137,8 @@ directional, omni and spot lights.
 The roughness pair and a sphere without a normal map exercise the
 limiter with scalar roughness left at one.
 
-Of 81 [detail scenes](../../ports/godot/detail_cases.py), 76 matched
-exactly on Iris Xe and 79 on GeForce. Both matched all unshaded blends,
+Of 105 [detail scenes](../../ports/godot/detail_cases.py), 100 matched
+exactly on Iris Xe and 103 on GeForce. Both matched all unshaded blends,
 including partial alpha, masks and UV2 transforms. On each GPU 128
 pixels on an emissive quad differed by one green level. A subtractive
 metal differed by one level in one or more channels at 60 pixels on
@@ -147,3 +147,10 @@ at 64 pixels across three normal and highlight scenes. Alpha matched
 throughout. The comparison caps each scene separately. Other scenes
 can differ more, especially when subtractive shading nearly cancels
 emission in a dark channel.
+
+All 24 signed light controls matched. With white detail subtracted
+from black, three frontal negative lights at energy 20,000 give white
+on both GPUs. A fourth overflows the diffuse accumulator. Multiplying
+negative overflow by negative albedo gives positive overflow, white
+on Iris Xe and black on GeForce. Zero albedo or fully occluded light
+still gives black. See [mobile limits](godot_lighting.md#other-limits).
