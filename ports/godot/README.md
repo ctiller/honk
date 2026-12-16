@@ -108,7 +108,9 @@ geometry and instance records to [Godot mobile](mesh_3d_oracle.gd) and
 See [mesh support and comparison results](../../docs/status/godot_mesh.md),
 [ArrayMesh cases](array_cases.py), [packed cases](primitive_cases.py),
 [albedo cases](albedo_cases.py), [directional](directional_cases.py) and
-[positional lights](local_light_cases.py), [material cases](material_cases.py), [geometry traces](primitive_trace.honk)
+[positional lights](local_light_cases.py), [light limits](budget_cases.py),
+[distance fades and camera walks](distance_cases.py),
+[material cases](material_cases.py), [geometry traces](primitive_trace.honk)
 and the [shared mesh fixture](fixtures/primitive/stage.tscn).
 
 See the [Godot license](LICENSE.godot.txt) and [Oklab conversion license](LICENSE.ok_color.txt).

@@ -7,9 +7,18 @@ HERE = Path(__file__).resolve().parent
 PACKED = 0xffffffff
 
 
-def packed(path):
+def packed(path, steps=()):
     name = ("res://primitive/" + path).encode()
-    return struct.pack("<II", PACKED, len(name)) + name
+    data = struct.pack("<II", PACKED, len(name)) + name + struct.pack("<I", len(steps))
+    for step in steps:
+        if isinstance(step, tuple):
+            op, mask = step
+            if op != "layers":
+                raise ValueError(op)
+            data += struct.pack("<II", 1, mask)
+        else:
+            data += struct.pack("<If", 0, step)
+    return data
 
 
 def add_primitives(work, corpus):
