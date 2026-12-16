@@ -27,6 +27,7 @@ $CC -ffreestanding -fno-builtin -fno-stack-protector -mgeneral-regs-only $OPT -w
 $CC -O1 -I"$OUT" "$here/reenter_host.c" "$OUT/reenter.o" -o "$OUT/reenter"
 "$OUT/reenter"
 "$OUT/reenter" deep
+"$OUT/reenter" exit
 $CAP timeout 300 "$HC" build --freestanding --trust=unverified --stdlib "$root/stdlib" \
     --header "$OUT/trapret.h" "$here/trapret.honk" -o "$OUT/trapret.c"
 $CC -ffreestanding -fno-builtin -fno-stack-protector -mgeneral-regs-only $OPT -w \

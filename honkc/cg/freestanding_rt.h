@@ -391,11 +391,12 @@ GS_API void gs_stack_check(void) {
 /* A call into a recursive cycle: the callee's frame, at most n bytes
    (honkc's bound), must lie above the limit. The caller's own frame is
    whole and within it, so a failure here writes nothing past the limit. */
+#define GS_FS_NO_ROOM(sp, n) ((sp) < gs_stack_limit || (sp) - gs_stack_limit < (uintptr_t)(n))
 #define gs_fs_call_check(n)                                                        \
     do {                                                                           \
         uintptr_t gs_fs_sp_;                                                       \
         __asm__ volatile("mov %%rsp, %0" : "=r"(gs_fs_sp_));                       \
-        if (gs_fs_sp_ < gs_stack_limit + (uintptr_t)(n)) gs_stack_check_fail();   \
+        if (GS_FS_NO_ROOM(gs_fs_sp_, n)) gs_stack_check_fail();                    \
     } while (0)
 /* The first statement of a function in a recursive cycle (and of a nested
    export), once its frame is allocated (the probe's address needs it): the
@@ -487,7 +488,7 @@ static uint8_t gs_fs_unw[GS_FS_UNWIND_STACK] __attribute__((aligned(16)));
 void gs_fs_call_on(void *top, void (*f)(void *), void *arg);
 static GS_UNUSED void gs_fs_thunk_call(void (*body)(void *), void *env, int64_t bound) {
     uintptr_t sp = GS_SP();
-    if (sp >= gs_stack_limit + (uintptr_t)bound) {
+    if (!GS_FS_NO_ROOM(sp, bound)) {
         body(env);
         return;
     }

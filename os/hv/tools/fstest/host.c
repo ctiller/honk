@@ -79,6 +79,11 @@ int main(void) {
     expect("export's data kept across a nested export", held_outer(1), 123);
     expect("trap's data kept across a nested trap", (int64_t)held_touter(1), 123);
     expect("capacity caught, then pushes again", cap_again(1000000, 3), -6);
+    static Block_g block;
+    memset(&block, 5, sizeof block);
+    Block_g bumped = bump_block(block, 5999);
+    expect("a large argument and result", ((uint8_t *)&bumped)[5999] * 10 + ((uint8_t *)&bumped)[5998], 65);
+    expect("the host's argument is its own", ((uint8_t *)&block)[5999], 5);
     int64_t depth = frames_depth(7);
     expect("large recursive frames caught", frames_result, -7);
     expect("large frames stay in the limit", depth <= (64 << 10), 1);
