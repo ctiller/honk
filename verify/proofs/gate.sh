@@ -564,6 +564,10 @@ if [ -z "$LEAN_BIN" ]; then
     LEAN_BIN="$(command -v lean)"
   fi
 fi
+if [ -z "$LEAN_BIN" ]; then
+  echo "gate: FAIL there is no lean to check the proofs with: set LEAN" >&2
+  exit 1
+fi
 if [ -n "$LEAN_BIN" ]; then
   LEAN_TMP="$(mktemp -d)"
   trap 'rm -rf "$TMP_WS" "$LEAN_TMP"' EXIT

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# honkic's gate: its own cases pass (test.honk), the Lean it writes for
+# honkic's gate: its own cases pass (test.honk) and Lean computes from them
+# what honki does (testdata/Values.lean), the Lean it writes for
 # machine/x64 is accepted by Lean and reproduces every recorded hardware run
 # of machine/x64/evidence/, and the check has teeth: a recorded observation
 # with one bit changed, and a translator or a prelude that mistranslates,
@@ -47,6 +48,18 @@ build honkic/gate.honk "$TMP/gate"
 build honkic/main.honk "$TMP/honkic"
 build honkic/test.honk "$TMP/test"
 "$TMP/test" honkic/testdata
+
+mkdir "$TMP/cases"
+cp honkic/Honk.lean honkic/testdata/Values.lean "$TMP/cases/"
+cp honkic/testdata/accepted.lean "$TMP/cases/Accepted.lean"
+(
+  cd "$TMP/cases"
+  export LEAN_PATH="$TMP/cases"
+  for m in Honk Accepted Values; do
+    timeout 600 "$LEAN" -o "$m.olean" "$m.lean" && echo "exit $?" || echo "exit $?"
+  done
+) > "$TMP/cases.txt" 2>&1
+"$TMP/gate" accepted "$TMP/cases.txt"
 
 evidence "$TMP/honkic" honkic/Honk.lean machine/x64/evidence "$TMP/real.txt"
 "$TMP/gate" runs "$TMP/real.txt"

@@ -129,7 +129,7 @@ def chosen (c : Bool) (x : (Honk.I 64)) : Honk.M (Honk.I 64) := do
   return v_7
 
 def mixed (c : Bool) (x : (Honk.U 8)) : Honk.M (Honk.I 64) := do
-  return (if c then (Honk.U.widenI 64 x) else (Honk.I.lit 64 (300)))
+  return (if c then (Honk.U.widenI 64 x) else (Honk.I.lit 64 (30)))
 
 def matched (s : Shape) (c : Color) : Honk.M (Honk.I 64) := do
   let mut n : (Honk.I 64) := (match c with | .Red | .end_ => (Honk.I.lit 64 (1)) | .Green => (Honk.I.lit 64 (2)))
@@ -307,7 +307,10 @@ def checks (x : (Honk.I 64)) : Honk.M Unit := do
   if !(Honk.I.lt (Honk.I.lit 64 (0)) x) then
     throw Honk.Abort.contract
   let t_2 ← Honk.I.add x (Honk.I.lit 64 (1))
-  let mut after : (Honk.I 64) := t_2
+  if !(Honk.I.lt (Honk.I.lit 64 (1)) t_2) then
+    throw Honk.Abort.contract
+  let t_3 ← Honk.I.add x (Honk.I.lit 64 (1))
+  let mut after : (Honk.I 64) := t_3
   return ()
 
 def falls_off (x : (Honk.I 64)) : Honk.M (Honk.I 64) := do
@@ -351,6 +354,22 @@ def place_first (xs : (Vector (Honk.I 64) 4)) (i : (Honk.I 64)) (d : (Honk.I 64)
   let t_10 ← Honk.setV xs i d
   xs := t_10
   return xs
+
+def if_at_its_width (c : Bool) (a : (Honk.U 8)) (b : (Honk.U 8)) : Honk.M (Honk.I 64) := do
+  let mut y : (Honk.I 64) := (Honk.U.widenI 64 (Honk.U.add (if c then a else b) (Honk.U.lit 8 1)))
+  return y
+
+def if_shifted (c : Bool) (a : (Honk.U 8)) (b : (Honk.U 8)) : Honk.M (Honk.I 64) := do
+  return (Honk.U.widenI 64 (Honk.U.shl (if c then a else b) (Honk.U.lit 8 4)))
+
+def not_of_an_if (c : Bool) (a : (Honk.U 8)) (b : (Honk.U 8)) : Honk.M (Honk.I 64) := do
+  return (Honk.U.widenI 64 (Honk.U.not (if c then a else b)))
+
+def added_to_a_sum (x : (Honk.I 64)) (c : Bool) (a : (Honk.U 8)) (b : (Honk.U 8)) : Honk.M (Honk.I 64) := do
+  let mut x := x
+  let t_5 ← Honk.I.add x (Honk.U.widenI 64 (Honk.U.add (if c then a else b) b))
+  x := t_5
+  return x
 
 def unit_tail (c : Bool) (x : (Honk.I 64)) : Honk.M (Honk.I 64) := do
   let mut x := x

@@ -1,0 +1,286 @@
+// `if` and `match` as values. A branch that needs no line of its own is part
+// of one term; otherwise each branch sets a variable the value is then read
+// from.
+namespace hic;
+import .package;
+import .types;
+import .work;
+import .expr;
+import .value;
+import .stmt;
+
+// What a block, or an expression standing for one, holds.
+struct Body { stmts: hast::List, tail: i64 }
+
+fn body_of(b: i64) -> Body {
+    match node(b).e {
+        Block x => {
+            if x.keyword {
+                return unread<Body>(node(b).pos, "a block with the block keyword");
+            }
+            return Body { stmts: x.stmts, tail: x.tail };
+        },
+        _ => {
+            return Body { stmts: hast::List { first: 0, n: 0 }, tail: b };
+        },
+    }
+}
+
+// Whether a block's last expression gives it a value: an `if` whose blocks
+// do, a `match` with an arm that does, and any other expression but a loop
+// (§2.3).
+fn has_value(e: i64) -> bool {
+    match node(e).e {
+        Block x => {
+            return x.tail >= 0 && has_value(x.tail);
+        },
+        If x => {
+            let then_value = has_value(x.then_b);
+            let else_value = x.else_b >= 0 && has_value(x.else_b);
+            if then_value != else_value {
+                return unread<bool>(node(e).pos, "an if one of whose blocks ends in a value and the other does not");
+            }
+            return then_value;
+        },
+        Match x => {
+            for i in 0..x.arms.n {
+                let a = Package::tree().arms[kid(x.arms, i)];
+                if a.body >= 0 && has_value(a.body) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        While,
+        For => {
+            return false;
+        },
+        _ => {
+            return true;
+        },
+    }
+}
+
+// Writes one branch to w.branches: the lines it needs, then its value.
+fn branch(w: Work&, head: Span, b: i64, want: i64) {
+    let body = body_of(b);
+    if body.tail < 0 || !has_value(body.tail) {
+        unread(node(b).pos, "a branch without a value where the others have one");
+    }
+    let mark = w.lines.len;
+    let scope = w.locals.len;
+    let reads = w.reads.len;
+    w.frame.depth++;
+    for i in 0..body.stmts.n {
+        stmt(w, kid(body.stmts, i));
+    }
+    let v = ex(w, body.tail, want);
+    if w.lines.len > mark {
+        // (then join writes v in the branch)
+        w.reads.resize(reads);
+    }
+    w.frame.depth--;
+    w.locals.resize(scope);
+    let lines = since(w, mark);
+    w.lines.resize(mark);
+    w.branches.push(Branch { head: head, lines: lines, value: v });
+}
+
+fn if_value(w: Work&, pos: i64, cond: i64, then_b: i64, else_b: i64, want: i64) -> Term {
+    if else_b < 0 {
+        return unread<Term>(pos, "an if without an else where a value stands");
+    }
+    let reads = w.reads.len;
+    let c = condition(w, cond);
+    let held = w.reads.len;
+    let mark = w.branches.len;
+    let first = say(w, f"if {txt(w, c.code)} then");
+    flip_reads(w, reads, held);
+    branch(w, first, then_b, want);
+    branch(w, say(w, "else"), else_b, want);
+    flip_reads(w, reads, held);
+    let v = join(w, pos, Span {}, mark, want);
+    w.branches.resize(mark);
+    return v;
+}
+
+fn match_value(w: Work&, scrutinee: i64, arms: hast::List, want: i64) -> Term {
+    let s = scrutinized(w, scrutinee);
+    let over, outer = traverses(w, scrutinee, s.ty);
+    let mark = w.branches.len;
+    for i in 0..arms.n {
+        let scope = w.locals.len;
+        let a = kid(arms, i);
+        branch(w, arm_head(w, ty(s.ty).a, a), Package::tree().arms[a].body, want);
+        w.locals.resize(scope);
+    }
+    traversed(w, over, outer);
+    let v = join(w, node(scrutinee).pos, say(w, f"match {txt(w, s.code)} with"), mark, want);
+    w.branches.resize(mark);
+    return v;
+}
+
+fn scrutinized(w: Work&, e: i64) -> Term {
+    let s = ex(w, e, NONE);
+    if ty(s.ty).k != TyKind.Enum {
+        return refuse<Term>(node(e).pos, f"matches on enums only, not {honk_type(s.ty)}");
+    }
+    return s;
+}
+
+// A payload without a fixed size is bound by reference, so the variable it
+// is in may not change while it is read. Marks that variable, and returns
+// it, or -1, and what its mark was.
+fn traverses(w: Work&, e: i64, t: i64) -> i64, bool {
+    let root = root_of(e);
+    let l = if root < 0 || is_fixed(t) {
+        -1
+    } else {
+        local(w, word(root))
+    };
+    if l < 0 {
+        return -1, false;
+    }
+    let outer = w.locals[l].traversed;
+    w.locals[l].traversed = true;
+    return l, outer;
+}
+
+fn traversed(w: Work&, l: i64, mark: bool) {
+    if l >= 0 {
+        w.locals[l].traversed = mark;
+    }
+}
+
+// The Lean pattern of an arm. A payload's name is declared, as the names
+// the pattern gives its fields.
+fn arm_head(w: Work&, entry: i64, arm: i64) -> Span {
+    let a = Package::tree().arms[arm];
+    if a.expansion >= 0 {
+        return unread<Span>(a.pos, "a const for in a match");
+    }
+    if a.by_ref {
+        return unread<Span>(a.pos, "a payload bound by reference");
+    }
+    if a.wild {
+        return say(w, "| _ =>");
+    }
+    var out: u8[>..] = [];
+    out.append("| ");
+    if a.variant >= 0 {
+        let v = arm_variant(entry, a.variant);
+        let fields = Package::tree().variants[v].fields;
+        format(out, f".{lean_name(word(a.variant))}");
+        if a.binder >= 0 && word(a.binder) != "_" {
+            source_name(a.binder);
+            let stem = payload_stem(w, word(a.binder), fields);
+            w.locals.push(Local { name: a.binder, lean: stem, ty: intern(Ty { k: TyKind.Payload, a: entry, b: v }) });
+            out.push(' ');
+            for i in 0..fields.n {
+                if i > 0 {
+                    out.push(' ');
+                }
+                format(out, f"{txt(w, stem)}_{lean_name(word(Package::tree().fields[kid(fields, i)].name))}");
+            }
+        } else {
+            for i in 0..fields.n {
+                out.append(" _");
+            }
+        }
+    }
+    for i in 0..a.items.n {
+        let item = Package::tree().patitems[kid(a.items, i)];
+        let q = if item.lo >= 0 && item.hi < 0 {
+            name_of(item.lo)
+        } else {
+            hast::QName { tok: -1, parts: 0, global: false }
+        };
+        if q.tok < 0 || q.parts != 1 || q.global {
+            return unread<Span>(a.pos, "a pattern other than a variant's name");
+        }
+        let v = arm_variant(entry, q.tok);
+        if i > 0 {
+            out.append(" | ");
+        }
+        format(out, f".{lean_name(word(q.tok))}");
+        for j in 0..Package::tree().variants[v].fields.n {
+            out.append(" _");
+        }
+    }
+    out.append(" =>");
+    return say(w, out);
+}
+
+// The name of a payload in the Lean. None of its fields' may be a
+// declaration's.
+fn payload_stem(w: Work&, name: const u8[:], fields: hast::List) -> Span {
+    let stem = fresh(w, name);
+    for i in 0..fields.n {
+        let f = Package::tree().fields[kid(fields, i)];
+        for e in Package::entries() {
+            if word(e.name) == f"{txt(w, stem)}_{lean_name(word(f.name))}" {
+                return unread<Span>(token_pos(e.name), f"a name like those it makes ({word(e.name)})");
+            }
+        }
+    }
+    return stem;
+}
+
+fn arm_variant(entry: i64, name: i64) -> i64 {
+    let v = variant(entry, name);
+    if v < 0 {
+        return refuse<i64>(token_pos(name), f"finds no variant {word(name)} of {word(Package::entries()[entry].name)}");
+    }
+    return v;
+}
+
+// The value of the branches from w.branches[mark], after the line `first`
+// where there is one: a term where no branch has lines, and otherwise a
+// variable each branch sets.
+fn join(w: Work&, pos: i64, first: Span, mark: i64, want: i64) -> Term {
+    var t = w.branches[mark].value.ty;
+    var adapts = true;
+    var steps = false;
+    for i in mark..w.branches.len {
+        let b = w.branches[i];
+        if b.value.ty != t && is_int(t) && is_int(b.value.ty) && !is_int(want) && (adapts || b.value.adapts) {
+            return unread<Term>(pos, "branches of an untyped constant and of another type");
+        }
+        adapts = adapts && b.value.adapts;
+        if is_int(t) && is_int(b.value.ty) {
+            t = unify(t, b.value.ty, pos);
+        } else if !alike(b.value.ty, t) {
+            return refuse<Term>(pos, f"cannot unify {honk_type(t)} with {honk_type(b.value.ty)}");
+        }
+        steps = steps || b.lines.n > 0;
+    }
+    if is_int(want) && is_int(t) && widens(t, want) {
+        t = want;
+    }
+    if !steps {
+        var out: u8[>..] = [];
+        out.push('(');
+        out.append(txt(w, first));
+        for i in mark..w.branches.len {
+            if out.len > 1 {
+                out.push(' ');
+            }
+            let b = w.branches[i];
+            format(out, f"{txt(w, b.head)} {txt(w, widen(w, b.value, t, pos).code)}");
+        }
+        out.push(')');
+        return Term { code: say(w, out), ty: t, adapts: adapts };
+    }
+    let v = fresh(w, "v");
+    emit(w, f"let mut {txt(w, v)} : {lean_type(t)} := default");
+    if first.n > 0 {
+        emit(w, txt(w, first));
+    }
+    for i in mark..w.branches.len {
+        let b = w.branches[i];
+        emit(w, txt(w, b.head));
+        replay(w, b.lines);
+        emit(w, f"  {txt(w, v)} := {txt(w, widen(w, b.value, t, pos).code)}");
+    }
+    return Term { code: v, ty: t, named: true, adapts: adapts };
+}
