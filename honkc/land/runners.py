@@ -17,6 +17,9 @@ RUNNERS = {
     "honkc/be/testdata/a64/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/be/testdata/atomic_ops/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
     "honkc/be/testdata/checked_reduction_width/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
@@ -136,6 +139,9 @@ RUNNERS = {
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
     "honkc/tc/testdata/constant_types/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/cycle_reads/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
     "honkc/tc/testdata/default_field_identity/run.py": [
