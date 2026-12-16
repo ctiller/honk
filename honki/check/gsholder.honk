@@ -1,0 +1,378 @@
+// What may view a grow-shrink array's elements (language §5.2): the array a
+// call's result points into where its callee returns a view into one it was
+// given, however the argument reaches it; and the candidate holders of a
+// shrink that never do, a view into them living in variables only.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .expr;
+import .places;
+import .roots;
+import .retroots;
+import .gsstore;
+import .shrinks;
+import .wholeassign;
+import .heldfield;
+import .names;
+import .destroot_roots;
+
+// The scope naming the grow-shrink array a view returned by call argument y
+// points into, where the callee reaches one through it: the variable owning
+// it, or the one a holder's records lead to; and whether it may be another
+// value's instead. -1 if y leads to none.
+fn gs_given(g: Prog&, a: hast::Ast&, y: i64, depth: i64) -> i64, bool {
+    if y < 0 || depth > 16 {
+        return -1, false;
+    }
+    match a.nodes[y].e {
+        Excl x => {
+            return gs_given(g, a, x.expr, depth + 1);
+        },
+        ProofBy x => {
+            return gs_given(g, a, x.expr, depth + 1);
+        },
+        Unary u => {
+            if u.op == htok::Kind.BitAnd {
+                return gs_given(g, a, u.expr, depth + 1);
+            }
+            return -1, false;
+        },
+        Slice x => {
+            return gs_given(g, a, x.obj, depth + 1);
+        },
+        Block b => {
+            return gs_given(g, a, b.tail, depth + 1);
+        },
+        If x => {
+            let k, _ = gs_given(g, a, x.then_b, depth + 1);
+            if k != -1 {
+                return k, true;
+            }
+            let k2, _ = gs_given(g, a, x.else_b, depth + 1);
+            return k2, true;
+        },
+        Match m => {
+            for i in 0..m.arms.n {
+                let k, _ = gs_given(g, a, a.arms[hast::at(a, m.arms, i)].body, depth + 1);
+                if k != -1 {
+                    return k, true;
+                }
+            }
+            return -1, false;
+        },
+        StructLit s => {
+            for i in 0..s.inits.n {
+                let k, mb = gs_given(g, a, a.inits[hast::at(a, s.inits, i)].val, depth + 1);
+                if k != -1 {
+                    return k, mb || s.inits.n > 1;
+                }
+            }
+            return -1, false;
+        },
+        ArrayLit l => {
+            for i in 0..l.elems.n {
+                let k, mb = gs_given(g, a, hast::at(a, l.elems, i), depth + 1);
+                if k != -1 {
+                    return k, mb || l.elems.n > 1;
+                }
+            }
+            return -1, false;
+        },
+        Call _ => {
+            if !g.nref[y] && !holds_view(g, g.nty[y]) {
+                return -1, false;
+            }
+            var rs: i64[>..] = [];
+            value_roots(g, a, y, rs);
+            let r = root(g, a, y);
+            rs.push(r.depth);
+            rs.push(r.name);
+            return find_gs_root(g, rs), true;
+        },
+        _ => {},
+    }
+    let pr = place_root(a, y);
+    let cg = if pr >= 0 && is_place(g, a, y) && g.nty[y] >= 0 {
+        gs_captured(g, pr)
+    } else {
+        -1
+    };
+    if cg != -1 {
+        // (a variable the function captures)
+        let own = owns_gs(g, settle(g, g.nty[y]), 0);
+        return if own || reaches_gs(g, g.nty[y], 0) {
+            cg
+        } else {
+            -1
+        }, !own;
+    }
+    let k = if pr >= 0 && is_place(g, a, y) {
+        scope_of(g, pr)
+    } else {
+        -1
+    };
+    if k < 0 || g.nty[y] < 0 {
+        return -1, false;
+    }
+    let s = g.scopes[k];
+    var thru = false;
+    var q = y;
+    while q != pr {
+        match a.nodes[q].e {
+            Dot d => {
+                thru = thru || g.nref[q];
+                q = d.obj;
+            },
+            Index x => {
+                thru = thru || g.nref[q] || (g.nty[x.obj] >= 0 && g.types[settle(g, g.nty[x.obj])].k == TK.Slice);
+                q = x.obj;
+            },
+            Excl x => {
+                q = x.expr;
+            },
+            _ => {
+                q = pr;
+            }
+        }
+    }
+    if !thru && owns_gs(g, settle(g, g.nty[y]), 0) {
+        // (its own, or what the reference names)
+        return k, s.is_ref && (s.rname2 != -2 || s.xr >= 0);
+    }
+    if !reaches_gs(g, g.nty[y], 0) {
+        return -1, false;
+    }
+    var rs: i64[>..] = [];
+    roots_of(g, s, rs);
+    let r = find_gs_root(g, rs);
+    // (a parameter's: what its caller's value leads to)
+    if r < 0 && s.rdepth == 0 && s.rname == s.name {
+        return k, true;
+    }
+    return r, true;
+}
+
+// The variable the function being checked captures that identifier e names,
+// as gs_view gives one: -2 - its declaration token; else -1.
+fn gs_captured(g: Prog&, e: i64) -> i64 {
+    return if g.nres[e] == R_UPVAL && g.ncapture[e] >= 0 && g.snaps[g.ncapture[e]].name >= 0 {
+        -2 - g.snaps[g.ncapture[e]].name
+    } else {
+        -1
+    };
+}
+
+// Value e, stored at pos, points into a grow-shrink array the captured
+// variable declared at token x is, owns or names (§5.2). Reported.
+fn captured_gs_store(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, x: i64, pos: i64) {
+    var m: u8[>..] = [];
+    let into: const u8[:] = match a.nodes[e].e {
+        Slice _ => {
+            "into"
+        },
+        _ => {
+            "that may point into"
+        }
+    };
+    format(m, f"storing a reference {into} {name_text(a, src, x)}, which holds a grow-shrink array: such a reference lives in a variable, is passed down or returned, and is never stored");
+    error(g, pos, m);
+}
+
+// Whether a value of type t owns a grow-shrink array or holds a reference
+// or slice that leads to one.
+fn reaches_gs(g: Prog&, t: i64, depth: i64) -> bool {
+    if t < 0 || depth > 8 {
+        return false;
+    }
+    let u = g.types[settle(g, t)];
+    match u.k {
+        Arr => {
+            return u.b == A_GROWSHRINK || reaches_gs(g, u.a, depth + 1);
+        },
+        Array => {
+            return reaches_gs(g, u.a, depth + 1);
+        },
+        Slice => {
+            return reaches_gs(g, u.a, depth + 1);
+        },
+        Ref => {
+            return reaches_gs(g, u.a, depth + 1);
+        },
+        Opt => {
+            return reaches_gs(g, u.a, depth + 1);
+        },
+        Struct => {
+            let si = g.structs[u.a];
+            for i in 0..si.n {
+                if reaches_gs(g, g.flds[si.first + i].ty, depth + 1) {
+                    return true;
+                }
+            }
+        },
+        Variant => {
+            return variant_reaches_gs(g, g.enums[u.a].first + u.b, depth);
+        },
+        Enum => {
+            let ei = g.enums[u.a];
+            for i in 0..ei.n {
+                if variant_reaches_gs(g, ei.first + i, depth) {
+                    return true;
+                }
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
+
+fn variant_reaches_gs(g: Prog&, v: i64, depth: i64) -> bool {
+    let vi = g.vars[v];
+    for j in 0..vi.fn_ {
+        if reaches_gs(g, g.flds[vi.ffirst + j].ty, depth + 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Shrink i of a grow-shrink array at recv: drops its candidate holders that
+// never point into its elements (§5.2): a value holding references, which
+// hold none into them unless through a view variable or a reference to what
+// owns the array; a view read out of a field or element; and one a call
+// gives whose callee returns no view into a grow-shrink array.
+fn drop_gs_holders(g: Prog&, a: hast::Ast&, i: i64, recv: i64) {
+    let sh = g.shrinks[i];
+    let rt = settle(g, g.nty[recv]);
+    for c in 0..sh.n {
+        let pi = sh.first / 2 + c;
+        if g.held[sh.first + 2 * c] == -1000000 || pi >= g.hwhy.len {
+            continue;
+        }
+        let why = g.hwhy[pi] % 16;
+        let k = scope_by_name(g, g.held[sh.first + 2 * c + 1]);
+        if k < 0 || (why != 1 && why != 2) {
+            continue;
+        }
+        let s = g.scopes[k];
+        let tk = g.types[settle(g, s.ty)].k;
+        var free = why == 1 && s.rback;
+        if !s.is_ref && (tk == TK.Struct || tk == TK.Array || tk == TK.Arr || tk == TK.Enum || tk == TK.Variant) {
+            free = !refs_owner(g, a, s.ty, recv);
+        } else if why == 1 && !(s.is_ref && holds_value(g, s.ty, rt, 0)) {
+            let e = if s.is_ref || tk == TK.Opt {
+                s.rinit
+            } else if s.mutable {
+                -1
+            } else {
+                s.init
+            };
+            free = free || (s.gsv == -1 && e >= 0 && gives_no_gs(g, a, e));
+        }
+        if free {
+            g.held[sh.first + 2 * c] = -1000000;
+        }
+    }
+}
+
+// Whether value e is a call's whose callee, every return of it traced,
+// gives no view into a grow-shrink array's elements.
+fn gives_no_gs(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    match a.nodes[e].e {
+        Call _ => {},
+        _ => {
+            return false;
+        }
+    }
+    let f = summarized_callee(g, e);
+    if f < 0 {
+        return false;
+    }
+    // (no round has found what the callee returns: judged in the next)
+    if defer_unseen(g, a, e) {
+        return true;
+    }
+    let k, _ = call_gs(g, a, e, if g.nref[e] {
+        mk(g, TK.Ref, g.nty[e], 0)
+    } else {
+        g.nty[e]
+    });
+    if k != -1 {
+        return false;
+    }
+    let m = g.rtb_n;
+    let n = rs_terms_for(g, f);
+    var traced = n > 0;
+    for j in 0..(if n > 0 {
+        n
+    } else {
+        0
+    }) {
+        let kind = g.rtb[m + 2 * j];
+        if kind != RS_STATIC && kind != RS_PARAM && kind != RS_POWN && kind != RS_COMP && kind != RS_SEEN {
+            traced = false;
+        }
+    }
+    g.rtb_n = m;
+    return traced;
+}
+
+// Whether place e is a field, through fields held by value, of what a
+// reference parameter names: in no resizable array's elements there.
+fn param_field(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    var q = e;
+    var fields = 0;
+    while q >= 0 {
+        match a.nodes[q].e {
+            Dot d => {
+                if g.nref[q] || g.nres[q] != R_FIELD {
+                    return false;
+                }
+                fields++;
+                q = d.obj;
+            },
+            Ident _ => {
+                let k = scope_of(g, q);
+                return fields > 0 && k >= 0 && g.scopes[k].is_ref && param_of(g, g.scopes[k].name) >= 0;
+            },
+            _ => {
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+// Whether shrinking storage of type t shrinks grow-shrink arrays alone.
+fn gs_alone(g: Prog&, t: i64) -> bool {
+    return frees_resizable(g, t, true) && !owns_grow(g, t);
+}
+
+fn owns_grow(g: Prog&, t: i64) -> bool {
+    let u = g.types[settle(g, t)];
+    match u.k {
+        Arr => {
+            return u.b == A_GROW;
+        },
+        Array => {
+            return owns_grow(g, u.a);
+        },
+        Struct => {
+            let s = g.structs[u.a];
+            for i in 0..s.n {
+                if owns_grow(g, g.flds[s.first + i].ty) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        Enum => {
+            return true;
+        },
+        Variant => {
+            return true;
+        },
+        _ => {},
+    }
+    return false;
+}
