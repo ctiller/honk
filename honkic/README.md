@@ -84,6 +84,9 @@ capabilities and handlers, function values and trailing blocks, methods but
 than a variant's name, an `if` with a value that is a statement by itself,
 recursion through a second function, and `extern`, `export` and `program`.
 
+Generics are refused wherever they occur, so comparisons of its Lean with
+`honki` on sampled functions have never covered one.
+
 In Lean a loop of more than 2^40 turns, or a recursion deeper than
 `Honk.callDepth`, ends in `Abort.fuel`; in Honk it goes on.
 
