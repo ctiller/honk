@@ -23,6 +23,9 @@ typedef struct { uint8_t *data; int64_t len; } sl_u8;
    the header's count grows. */
 static GS_UNUSED void gs_bld_append(gs_rref b, const void *p, int64_t n) {
     if (n <= 0) return;
+#ifdef GS_FREESTANDING
+    GS_FS_NEED(b.stk, b.stk->top, n);
+#endif
     memcpy(b.stk->top, p, (size_t)n);
     b.stk->top += n;
     b.hdr->len += n;
@@ -49,7 +52,10 @@ static GS_UNUSED uint8_t gs_ffi_bytes(uint64_t p, int64_t n, gs_rref out) {
    instruction with a test and a library call at every use, and will not
    vectorize a loop around one. A compiler that has a square root without
    errno uses that instead; the value is the same correctly rounded root
-   either way, and NaN for a negative argument. */
+   either way, and NaN for a negative argument. A freestanding unit, built
+   without floating-point registers, has none of these float helpers
+   (as header_api's gs_f2iwrap). */
+#ifndef GS_FREESTANDING
 #if defined(__has_builtin)
 #if __has_builtin(__builtin_elementwise_sqrt)
 #define GS_SQRT_NO_ERRNO 1
@@ -116,6 +122,7 @@ static GS_UNUSED double gs_mul_add(double x, double y, double z) {
 static GS_UNUSED float gs_mul_addf(float x, float y, float z) {
     return GS_MUL_ADD_CAT(gs_mul_addf_, GS_MUL_ADD_BASE)(x, y, z);
 }
+#endif
 #define gs_mul_add(x, y, z) GS_MUL_ADD_CAT(gs_mul_add_, GS_MUL_ADD_MODE)(x, y, z)
 #define gs_mul_addf(x, y, z) GS_MUL_ADD_CAT(gs_mul_addf_, GS_MUL_ADD_MODE)(x, y, z)
 
@@ -179,20 +186,45 @@ GS_LIBM float gs_coshf(float x) GS_LIBM1(coshf)
 GS_LIBM float gs_tanhf(float x) GS_LIBM1(tanhf)
 
 /* std's find_any and find_pair over a slice (gs_scan_any, gs_scan_pair); a
-   set is a pointer to std's ByteSet. */
+   set is a pointer to std's ByteSet. A freestanding unit's runtime has no
+   gs_scan_any: there they test each byte in the set's `members`, its first
+   256 bytes. */
+#ifndef GS_FREESTANDING
 static GS_UNUSED int64_t gs_find_any(sl_u8 s, const void *set) { return gs_scan_any(s.data, s.len, set); }
 static GS_UNUSED int64_t gs_find_pair(sl_u8 s, const void *a, int64_t d, const void *b) {
     return gs_scan_pair(s.data, s.len, a, d, b);
 }
+#else
+static GS_UNUSED int64_t gs_find_any(sl_u8 s, const void *set) {
+    const uint8_t *m = (const uint8_t *)set;
+    for (int64_t i = 0; i < s.len; i++)
+        if (m[s.data[i]]) return i;
+    return -1;
+}
+static GS_UNUSED int64_t gs_find_pair(sl_u8 s, const void *a, int64_t d, const void *b) {
+    const uint8_t *ma = (const uint8_t *)a, *mb = (const uint8_t *)b;
+    if (d < 0 || d >= s.len) return -1;
+    for (int64_t i = 0; i + d < s.len; i++)
+        if (ma[s.data[i]] && mb[s.data[i + d]]) return i;
+    return -1;
+}
+#endif
 
 /* std's popcount, clz and ctz (64 for zero): the instruction where the C
    compiler has one, and counting under TinyCC. MSVC's popcount is an
-   instruction past x86-64's baseline, which /arch:AVX and up promise. */
+   instruction past x86-64's baseline, which /arch:AVX and up promise. A
+   freestanding unit built by gcc without POPCNT counts by table: gcc's
+   builtin would call libgcc's __popcountdi2, which a kernel may lack. */
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 #endif
 static GS_UNUSED int64_t gs_popcount(uint64_t x) {
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+#if defined(GS_FREESTANDING) && !defined(__clang__) && !defined(__POPCNT__)
+    static const uint8_t nib[16] = {0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4};
+    int64_t n = 0;
+    for (int i = 0; i < 16; i++) n += nib[(x >> (4 * i)) & 15];
+    return n;
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
     return __builtin_popcountll(x);
 #elif defined(_MSC_VER) && defined(_M_X64) && defined(__AVX__)
     return (int64_t)__popcnt64(x);

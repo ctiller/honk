@@ -19,6 +19,7 @@ import .cg_state;
 import .cg_mod;
 import .cg_borrowed_pools;
 import .cg_eval_entry;
+import .cg_fs_externs;
 
 // The Strs on the scratch from `mark`, joined by `sep`, as a Str; the
 // scratch is trimmed back to mark.
@@ -417,6 +418,16 @@ fn bytes_lt(a: const u8[:], b: const u8[:]) -> bool {
     return a.len < b.len;
 }
 
+// Whether the program has a trap fn (docs/findings/trap-fn.md).
+fn has_trap() -> bool {
+    for f in core::Core::functions() {
+        if f.is_trap && core::len(f.specs) > 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn emit_program_init() {
     cg::Cg::data().append("static int gs_program_initialized;\nstatic int64_t gs_eval_at = -1;\n");
     bound_stacks();
@@ -442,6 +453,10 @@ fn emit_program_init() {
     let tot_stacks = mainstacks + cg::Cg::st().globalregions;
     let sym_cnt = emit_fn_syms();
     format(cg::Cg::code(), f"static void gs_program_init(int argc, char **argv) {{\n    if (gs_program_initialized) return;\n    gs_rt_init(argc, argv, {mainstacks}, {tot_stacks}, {workerregions});\n");
+    if has_trap() {
+        // docs/findings/trap-fn.md: the data stacks trap fns run on (freestanding_rt.h).
+        format(cg::Cg::code(), f"    gs_fs_trap_block({mainstacks});\n");
+    }
     let dllibs = dl_libs();
     var dl_cnt = 0;
     for i in 0..cg::Cg::usedexterns().len {
@@ -468,7 +483,20 @@ fn emit_program_init() {
     format(cg::Cg::code(), f"    gs_register_syms(GS_FN_SYMS_PTR, GS_FN_SYMS_CNT);\n    gs_on_stack({init_stack.load()}, gs_init_globals, NULL);\n    gs_program_initialized = 1;\n}}\n\n");
     if cg::Cg::st().library {
         let mc = main_call();
-        format(cg::Cg::code(), f"void honk_init(int argc, char **argv) {{\n    if (gs_program_initialized) return;\n    gs_program_init(argc, argv);\n{str_text(mc)}}}\n\nvoid honk_exit(void) {{\n    if (!gs_program_initialized) return;\n    gs_rt_stop();\n    free(gs_stks);\n    gs_stks = NULL;\n    gs_nstks = 0;\n");
+        // --freestanding: honk_init is an entry too (gs_rt_start counts it), so
+        // an export made from an extern it calls nests in it.
+        let leave = if cg::Cg::st().freestanding {
+            "    GS_FS_FENCE();\n    gs_fs_depth = 0;\n"
+        } else {
+            ""
+        };
+        // (and a trap fn entered while honk_exit runs stops at its start)
+        let gone = if cg::Cg::st().freestanding {
+            "    gs_program_initialized = 0;\n    GS_FS_FENCE();\n"
+        } else {
+            ""
+        };
+        format(cg::Cg::code(), f"void honk_init(int argc, char **argv) {{\n    if (gs_program_initialized) return;\n    gs_program_init(argc, argv);\n{str_text(mc)}{leave}}}\n\nvoid honk_exit(void) {{\n    if (!gs_program_initialized) return;\n{gone}    gs_rt_stop();\n    free(gs_stks);\n    gs_stks = NULL;\n    gs_nstks = 0;\n");
         for i in 0..qn.len { format(cg::Cg::code(), f"    gs_qfree(&{str_text(qn[i])});\n"); }
         cg::Cg::code().append("    gs_program_initialized = 0;\n}\n\n");
     }
@@ -490,72 +518,6 @@ fn main_call() -> i64 {
     return 0;
 }
 
-fn emit_exports() {
-    let nf = core::Core::functions().len;
-    for sf in 0..nf {
-        let f = core::Core::functions()[sf];
-        if !f.is_export { continue; }
-        let sp = core::at(f.specs, 0);
-        let si_ = sinfo_of(sp);
-        let arg_types = core::spec_at(sp).arg_types;
-        let rets = core::spec_at(sp).rets;
-        var rslice = false;
-        if core::len(rets) > 0 {
-            match core::Core::types()[core::at(rets, 0)].kind {
-                Slice s => { rslice = true; },
-                _ => {},
-            }
-        }
-        var params: u8[>..] = [];
-        let mark0 = cg::Cg::scratch().len;
-        for i in 0..core::len(arg_types) {
-            let at_ = core::at(arg_types, i);
-            let arg = unique(f"gs_export_arg{i}");
-            cg::Cg::scratch().push(arg);
-            if i > 0 { params.append(", "); }
-            format(params, f"{str_text(ct(at_, true))} {str_text(arg)}");
-        }
-        let mark1 = cg::Cg::scratch().len;
-        for i in 0..core::len(arg_types) {
-            push_arg(core::at(arg_types, i), cg::Cg::scratch()[mark0 + i]);
-        }
-        var astr: u8[>..] = [];
-        astr.append(str_text(eg_join(mark1, ", ")));
-        cg::Cg::trim_scratch(mark0);
-        let outlen = unique("gs_export_len");
-        if rslice {
-            if params.len > 0 { params.append(", "); }
-            format(params, f"gs_i64 *{str_text(outlen)}");
-        }
-        if params.len == 0 { params.append("void"); }
-        if astr.len > 0 && si_.needssp { astr.append(", "); }
-        if si_.needssp { astr.append("0"); }
-        var ret: u8[>..] = [];
-        if core::len(rets) == 0 {
-            ret.append("void");
-        } else if rslice {
-            ret.append("const uint8_t *");
-        } else {
-            ret.append(str_text(ct(core::at(rets, 0), true)));
-        }
-        // Windows callback registration resolves these public symbols from
-        // the executable's export table, just as a DLL host resolves them.
-        format(cg::Cg::exportprotos(), f"{ret} {core::text(f.cname)}({params});\n");
-        cg::Cg::code().append("#if defined(_WIN32)\n__declspec(dllexport)\n#endif\n");
-        format(cg::Cg::code(), f"{ret} {core::text(f.cname)}({params}) {{\n    if (!gs_program_initialized)\n        gs_panic(\"honk_init must be called before exported functions\");\n");
-        if rslice {
-            let val = unique("gs_export_result");
-            let rct = ct(core::at(rets, 0), true);
-            format(cg::Cg::code(), f"    if (!{str_text(outlen)}) gs_panic(\"exported slice length pointer is null\");\n    {str_text(rct)} {str_text(val)} = {str_text(si_.cname)}({astr});\n    *{str_text(outlen)} = {str_text(val)}.len;\n    return (const uint8_t *){str_text(val)}.data;\n");
-        } else if core::len(rets) == 0 {
-            format(cg::Cg::code(), f"    {str_text(si_.cname)}({astr});\n");
-        } else {
-            format(cg::Cg::code(), f"    return {str_text(si_.cname)}({astr});\n");
-        }
-        cg::Cg::code().append("}\n\n");
-    }
-}
-
 fn emit_main() {
     emit_eval_entry();
     var mc = main_call();
@@ -575,16 +537,16 @@ fn emit_main() {
 
 // The call's results as a List of Strs (honk0's Vec<String>): none or one.
 fn emit_extern_call(c: i64, sp: i64) -> core::List {
-    var known = false;
-    for i in 0..cg::Cg::usedexterns().len { if cg::Cg::usedexterns()[i] == sp { known = true; } }
-    if !known { cg::Cg::usedexterns().push(sp); }
+    use_extern(sp);
     let sf = core::spec_at(sp).sf;
     let ats = core::spec_at(sp).arg_types;
     let rets_sp = core::spec_at(sp).rets;
     let f_dylib = core::Core::functions()[sf].dylib;
     let f_cname = core::Core::functions()[sf].cname;
     let f_takes_loc = core::Core::functions()[sf].takes_loc;
-    var grows = core::Core::functions()[sf].reads_all_tops;
+    // In a program with an entry, the extern may call it, which starts at
+    // the tops in memory: write back the ones held, and read them after.
+    var grows = core::Core::functions()[sf].reads_all_tops || cg::Cg::st().reentered;
     var callee = 0;
     if f_dylib == 0 { callee = str_of(core::text(f_cname)); } else { callee = dl_call(sp); }
     let an = call_arg_nodes(c, core::len(ats));
@@ -605,6 +567,10 @@ fn emit_extern_call(c: i64, sp: i64) -> core::List {
     if grows { mark_flush(str_of("*")); }
     let argstr = eg_join(mark, ", ");
     var ret = core::empty();
+    // --freestanding: a trap fn may enter, and return, while this call runs
+    // (freestanding_rt.h), unless it is the runtime's own.
+    let fs = cg::Cg::st().freestanding && !runtime_extern(sf);
+    if fs { l("GS_FS_EXTERN_IN();"); }
     if core::len(rets_sp) > 0 {
         let r0 = t();
         let cts = ct(core::at(rets_sp, 0), true);
@@ -613,6 +579,7 @@ fn emit_extern_call(c: i64, sp: i64) -> core::List {
     } else {
         l(f"{str_text(callee)}({str_text(argstr)});");
     }
+    if fs { l("GS_FS_EXTERN_OUT();"); }
     if grows { mark_reload(str_of("*")); }
     return ret;
 }
@@ -741,3 +708,4 @@ fn gen_blocked<F>(f: i64, k: i64, more: i64, step: i64, cond: i64) {
     l("}");
     close_loop(lp);
 }
+

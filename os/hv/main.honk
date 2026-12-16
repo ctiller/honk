@@ -1,0 +1,206 @@
+// The hypervisor's entries. The shim (os/hv/shim/main.c) calls the export
+// hv_boot once (language §7.11), then runs the guest: its VMRUN loop
+// (os/hv/shim/hw.c) enters the trap fn hv_exit at each exit, the host's
+// timer interrupt enters hv_timer, and a host exception enters hv_fault
+// (docs/findings/trap-fn.md). Each maps what it uses through phys::PhysMem from the
+// physical addresses in the shim's info page. Between entries the
+// hypervisor's state is in the shim's state pages as its to_bytes image
+// (language §12): nothing else survives an entry, so that image and the
+// pages it names are what a handover would carry.
+import std.phys;
+import .hw;
+import .mem;
+import .vmcb;
+import .linux;
+import .ports;
+import .exits;
+
+// The shim's info page: physical addresses and sizes, a u64 each.
+let I_RAM = 0;
+let I_RAM_SIZE = 8;
+let I_VMCB = 16;
+let I_CTL = 24;
+let I_REGS = 32;
+let I_STATE = 40;
+let I_STATE_SIZE = 48;
+let I_KERNEL = 56;
+let I_KERNEL_LEN = 64;
+let I_INITRD = 72;
+let I_INITRD_LEN = 80;
+let I_TSC_KHZ = 88;
+let I_SIZE = 96;
+
+// The guest's general registers, which the shim's VMRUN loop keeps (RAX
+// and RSP, in the VMCB, are unused): 16 u64s in encoding order.
+let REGS_SIZE = 128;
+
+// Everything the hypervisor keeps between entries.
+struct Hv {
+    d: Devices,
+    g: Vcpu,
+    exits: u64,
+    // the next free nested-table page: after the PML4, PDPT and RAM's PDs
+    next_table: i64,
+}
+
+// What an entry works on: the info page's regions, mapped.
+struct Machine {
+    ram: u8[:],
+    vmcb: u8[:],
+    ctl: u8[:],
+    ctl_pa: u64,
+    regs: u8[:],
+    state: u8[:],
+}
+
+fn machine(i: const u8[:]) -> Machine / { phys::PhysMem, Foreign } {
+    let ctl_pa = rd64(i, I_CTL);
+    return Machine { ram: phys::PhysMem::map(rd64(i, I_RAM), rd64(i, I_RAM_SIZE) as! i64),
+        vmcb: phys::PhysMem::map(rd64(i, I_VMCB), 4096),
+        ctl: phys::PhysMem::map(ctl_pa, CTL_SIZE), ctl_pa: ctl_pa,
+        regs: phys::PhysMem::map(rd64(i, I_REGS), REGS_SIZE),
+        state: phys::PhysMem::map(rd64(i, I_STATE), rd64(i, I_STATE_SIZE) as! i64) };
+}
+
+// The state pages hold the image's length, a u64, then the image.
+fn load(m: const Machine&) -> Hv {
+    let n = rd64(m.state, 0) as! i64;
+    if n <= 0 || n > m.state.len - 8 {
+        abort("state pages hold no image");
+    }
+    var image: u8[>..] = [];
+    image.append(m.state[8..8 + n]);
+    let hv, ok = from_bytes<Hv[>..]>(image);
+    if !ok || hv.len != 1 {
+        abort("state image does not validate");
+    }
+    var h = hv[0];
+    for r in 0..16 {
+        h.g.regs[r] = rd64(m.regs, 8 * r);
+    }
+    return h;
+}
+
+fn store(m: Machine&, h: const Hv&) {
+    for r in 0..16 {
+        wr64(m.regs, 8 * r, h.g.regs[r]);
+    }
+    let hv: Hv[>..] = [h];
+    let image = to_bytes(hv);
+    if image.len > m.state.len - 8 {
+        abort("state image outgrows its pages");
+    }
+    wr64(m.state, 0, image.len as u64);
+    copy_in(m.state, 8, image);
+}
+
+// The kernel command line: the serial console, no ACPI or APICs (the
+// guest is given an 8259 PIC and 8254 PIT), the TSC's rate known. The
+// delay loop's rate is derived by the kernel, whatever its HZ.
+fn command_line(out: u8[>..]&, tsc_khz: u64) {
+    out.append("console=ttyS0 earlyprintk=serial,ttyS0 nokaslr acpi=off noapic nolapic nosmp");
+    out.append(" no_timer_check tsc=reliable panic=-1 reboot=k rdinit=/init tsc_early_khz=");
+    put_dec(out, tsc_khz);
+}
+
+// Builds the guest and its first run; 0 to run it, else 1 + the status to
+// stop with.
+fn boot(info_pa: u64) -> u64 / { phys::PhysMem, Foreign } {
+    say("hv: honk hypervisor\n");
+    let i = phys::PhysMem::map(info_pa, I_SIZE);
+    var m = machine(i);
+    let tsc_khz = rd64(i, I_TSC_KHZ);
+    if m.ram.len as u64 > RAM_MAX || m.state.len < 4096 {
+        say("hv: guest memory too large, or state pages too small\n");
+        return 1 + 0x210;
+    }
+    let kernel = phys::PhysMem::map(rd64(i, I_KERNEL), rd64(i, I_KERNEL_LEN) as! i64);
+    let initrd = phys::PhysMem::map(rd64(i, I_INITRD), rd64(i, I_INITRD_LEN) as! i64);
+    let bad = check_image(kernel, initrd.len as u64, m.ram.len as u64);
+    if bad.len > 0 {
+        say("hv: ");
+        say(bad);
+        say("\n");
+        return 1 + 0x211;
+    }
+    build_npt(m.ctl, m.ctl_pa, rd64(i, I_RAM), m.ram.len as u64);
+    build_maps(m.ctl);
+    setup_control(m.vmcb, m.ctl_pa);
+    var cmdline: u8[>..] = [];
+    command_line(cmdline, tsc_khz);
+    say("hv: cmdline: ");
+    say(cmdline);
+    say("\n");
+    load_linux(m.ram, kernel, initrd, cmdline);
+    var h = Hv { d: devices_new(tsc_khz), g: Vcpu { regs: [0; 16], offered: -1 }, exits: 0,
+        next_table: 2 + ((m.ram.len as u64 + (1 << 30) - 1) >> 30) as! i64 };
+    setup_guest(m.vmcb, h.g.regs[..]);
+    prepare(m.vmcb, h.d, h.g);
+    store(m, h);
+    return 0;
+}
+
+// One exit; 0 to run the guest again, else 1 + the status to stop with.
+fn exit(info_pa: u64) -> u64 / { phys::PhysMem, Foreign } {
+    var m = machine(phys::PhysMem::map(info_pa, I_SIZE));
+    var h = load(m);
+    h.exits = h.exits + 1;
+    let r = handle_exit(m.vmcb, m.ram.len as u64, m.ctl, m.ctl_pa, h.d, h.g, h.next_table);
+    if r != 0 {
+        say("\nhv: guest stopped after ");
+        var n: u8[>..] = [];
+        put_dec(n, h.exits);
+        say(n);
+        say(" exits\n");
+        return r;
+    }
+    prepare(m.vmcb, h.d, h.g);
+    store(m, h);
+    return 0;
+}
+
+// A failure no inner handler takes ends the entry, and the shim stops the
+// machine: the message goes to the serial port first.
+fn stopped(msg: const u8[:]) -> u64 {
+    say("\nhv: stopped: ");
+    say(msg);
+    say("\n");
+    return 1 + 0x206;
+}
+
+export fn hv_boot(info_pa: u64) -> u64 / { phys::PhysMem, Foreign } {
+    return with Abort {
+        effect abort(msg) {
+            unwind stopped(msg)
+        }
+    } {
+        boot(info_pa)
+    };
+}
+
+trap "hv_exit" fn on_exit(info_pa: u64) -> u64 / { phys::PhysMem, Foreign } {
+    return with Abort {
+        effect abort(msg) {
+            unwind stopped(msg)
+        }
+    } {
+        exit(info_pa)
+    };
+}
+
+// The host's timer (x2APIC TSC deadline, vector 0x20): its interrupt only
+// wakes the host from an exit's wait (do_hlt) or makes the guest exit.
+trap "hv_timer" fn on_timer() {
+    hw_eoi();
+}
+
+// A host exception: reported; the shim then stops the machine.
+trap "hv_fault" fn on_fault(vector: u64, code: u64, rip: u64) {
+    say("\nhv: host exception ");
+    say_hex(vector);
+    say(" code ");
+    say_hex(code);
+    say(" rip ");
+    say_hex(rip);
+    say("\n");
+}

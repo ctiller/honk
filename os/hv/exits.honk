@@ -1,0 +1,276 @@
+// Running the guest: interrupt delivery through the VMCB's virtual
+// interrupt, and the handling of each exit the hypervisor intercepts.
+import .hw;
+import .mem;
+import .vmcb;
+import .ports;
+
+struct Vcpu {
+    // RAX..R15 in encoding order; RAX and RSP are the VMCB's
+    regs: u64[16],
+    // the vector offered through V_IRQ and not yet seen taken, or -1
+    offered: i64,
+}
+
+let INT_VIRQ: u64 = 1 << 8;
+
+// Straight after each run, before its exit is handled: a vector offered
+// and taken is in service, so the guest's EOI in that exit finds it.
+fn note_taken(v: const u8[:], d: Devices&, g: Vcpu&) {
+    if g.offered >= 0 && rd64(v, V_INTCTL) & INT_VIRQ == 0 {
+        pic_ack(d.pic, g.offered);
+        g.offered = -1;
+    }
+}
+
+// Before each run: an event whose delivery an exit cut short is delivered
+// again, and the PIC's next vector is offered (V_IRQ, priority 15, TPR
+// ignored).
+fn sync_irq(v: u8[:], d: Devices&, g: Vcpu&) {
+    var ctl = rd64(v, V_INTCTL);
+    let ii = rd64(v, V_INTINFO);
+    if ii & 1 << 31 != 0 {
+        wr64(v, V_EVENTINJ, ii);
+    }
+    let want = pic_vector(d.pic);
+    ctl = ctl & ~(0xff << 32 | 0xf << 16 | 1 << 20 | INT_VIRQ);
+    if want >= 0 {
+        ctl = ctl | INT_VIRQ | 0xf << 16 | 1 << 20 | (want as u64) << 32;
+    }
+    g.offered = want;
+    wr64(v, V_INTCTL, ctl);
+}
+
+// Delivers exception vector (with an error code when has_code).
+fn inject_exception(v: u8[:], vector: u64, has_code: bool, code: u64) {
+    var e = vector | 3 << 8 | 1 << 31;
+    if has_code {
+        e = e | 1 << 11 | code << 32;
+    }
+    wr64(v, V_EVENTINJ, e);
+}
+
+fn guest_if(v: const u8[:]) -> bool {
+    return rd64(v, V_RFLAGS) & 0x200 != 0;
+}
+
+// CPUID as the hardware answers it, less what the guest is not given:
+// virtualization (SVM, VMX, the hypervisor leaves), the local APIC and
+// x2APIC, MONITOR/MWAIT, power management, memory encryption; the
+// OS-enable bits follow the guest's CR4, and the guest sees one CPU.
+fn do_cpuid(v: u8[:], g: Vcpu&) {
+    let leaf = (rd64(v, V_RAX) & 0xffffffff) as! u32;
+    let sub = (g.regs[1] & 0xffffffff) as! u32;
+    var r: u32[4] = [0; 4];
+    if leaf < 0x40000000 || leaf >= 0x40000100 {
+        hw_cpuid(leaf, sub, r[..]);
+    }
+    let cr4 = rd64(v, V_CR4);
+    if leaf == 1 {
+        r[1] = r[1] & 0x0000ffff | 0x00010000;
+        r[2] = r[2] & ~(1 << 3 | 1 << 5 | 1 << 21 | 1 << 24 | 1 << 27 | 1 << 31);
+        if cr4 & 1 << 18 != 0 {
+            r[2] = r[2] | 1 << 27;
+        }
+        r[3] = r[3] & ~(1 << 9);
+    } else if leaf == 7 && sub == 0 {
+        r[2] = r[2] & ~(1 << 4);
+        if cr4 & 1 << 22 != 0 {
+            r[2] = r[2] | 1 << 4;
+        }
+    } else if leaf == 5 || leaf == 6 || leaf == 0x8000000a || leaf == 0x8000001f {
+        r = [0; 4];
+    } else if leaf == 0x80000001 {
+        r[2] = r[2] & ~(1 << 2);
+    }
+    wr64(v, V_RAX, r[0]);
+    g.regs[3] = r[1];
+    g.regs[1] = r[2];
+    g.regs[2] = r[3];
+    wr64(v, V_RIP, rd64(v, V_NRIP));
+}
+
+// The MSRs the permission map sends here. Returns false for #GP.
+fn msr_read(v: const u8[:], msr: u64, out: u64&) -> bool {
+    if msr == 0x1b {
+        // the APIC at its usual base, this CPU the bootstrap one, disabled
+        out = 0xfee00100;
+    } else if msr == 0xc0000080 {
+        out = rd64(v, V_EFER) & ~EFER_SVME;
+    } else if msr == 0xc0010114 {
+        // VM_CR: SVM disabled
+        out = 0x10;
+    } else if msr == 0x6e0 || msr == 0xc0010117 {
+        out = 0;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+fn msr_write(v: u8[:], msr: u64, val: u64) -> bool {
+    if msr == 0xc0000080 {
+        // SVME stays on under the guest; LMA is the hardware's
+        let old = rd64(v, V_EFER);
+        wr64(v, V_EFER, val & ~EFER_LMA | old & EFER_LMA | EFER_SVME);
+        return true;
+    }
+    if msr >= 0x800 && msr < 0x900 || msrpm_bit(msr) < 0 {
+        return false;
+    }
+    // any other write the map intercepts is dropped
+    return true;
+}
+
+fn do_msr(v: u8[:], g: Vcpu&) {
+    let msr = g.regs[1] & 0xffffffff;
+    if rd64(v, V_INFO1) == 0 {
+        var val: u64 = 0;
+        if !msr_read(v, msr, val) {
+            inject_exception(v, 13, true, 0);
+            return;
+        }
+        wr64(v, V_RAX, val & 0xffffffff);
+        g.regs[2] = val >> 32;
+    } else {
+        let val = rd64(v, V_RAX) & 0xffffffff | g.regs[2] << 32;
+        if !msr_write(v, msr, val) {
+            inject_exception(v, 13, true, 0);
+            return;
+        }
+    }
+    wr64(v, V_RIP, rd64(v, V_NRIP));
+}
+
+// Port I/O; string forms are not emulated. Returns false to stop.
+fn do_io(v: u8[:], d: Devices&, now: u64) -> bool {
+    let info = rd64(v, V_INFO1);
+    if info & 4 != 0 {
+        say("hv: string port I/O at ");
+        say_hex(info >> 16);
+        say("\n");
+        return false;
+    }
+    let port = info >> 16;
+    let size = info >> 4 & 7;
+    var mask: u64 = 0xff;
+    if size == 2 {
+        mask = 0xffff;
+    } else if size == 4 {
+        mask = 0xffffffff;
+    }
+    let rax = rd64(v, V_RAX);
+    if info & 1 != 0 {
+        let val = port_in(d, port, now) & mask;
+        if size == 4 {
+            wr64(v, V_RAX, val);
+        } else {
+            wr64(v, V_RAX, rax & ~mask | val);
+        }
+    } else {
+        port_out(d, port, rax & mask, now);
+    }
+    wr64(v, V_RIP, rd64(v, V_INFO2));
+    return true;
+}
+
+// HLT: waits on the host until an interrupt is due for the guest. With
+// interrupts off nothing can wake it, and the guest has stopped.
+fn do_hlt(v: u8[:], d: Devices&) -> bool {
+    wr64(v, V_RIP, rd64(v, V_NRIP));
+    if !guest_if(v) {
+        return false;
+    }
+    while pic_vector(d.pic) < 0 && d.stop == 0 {
+        let now = hw_rdtsc();
+        devices_tick(d, now);
+        if pic_vector(d.pic) >= 0 {
+            break;
+        }
+        hw_timer_at(next_deadline(d, now));
+        hw_wait();
+    }
+    return true;
+}
+
+// When the host must next look: channel 0's interrupt, and at least every
+// millisecond for serial input.
+fn next_deadline(d: const Devices&, now: u64) -> u64 {
+    let poll = now + d.pit.tsc_khz;
+    if d.pit.next_irq != 0 && d.pit.next_irq < poll {
+        return d.pit.next_irq;
+    }
+    return poll;
+}
+
+fn report(what: const u8[:], v: const u8[:]) {
+    say("\nhv: ");
+    say(what);
+    say(" exit ");
+    say_hex(rd64(v, V_EXITCODE));
+    say(" info1 ");
+    say_hex(rd64(v, V_INFO1));
+    say(" info2 ");
+    say_hex(rd64(v, V_INFO2));
+    say(" rip ");
+    say_hex(rd64(v, V_RIP));
+    say("\n");
+}
+
+// Before each run: interrupts offered, and the host's timer armed for when
+// it must next look.
+fn prepare(v: u8[:], d: Devices&, g: Vcpu&) {
+    sync_irq(v, d, g);
+    hw_timer_at(next_deadline(d, hw_rdtsc()));
+}
+
+// Handles the exit the guest just took: 0 to run it again, else 1 + its
+// status (its port 0xf4 value, 0x100 for a reset) or the hypervisor's
+// reason to stop it (0x200 + ...).
+fn handle_exit(v: u8[:], ram_size: u64, ctl: u8[:], ctl_pa: u64, d: Devices&, g: Vcpu&,
+    next_table: i64&) -> u64 {
+    note_taken(v, d, g);
+    wr8(v, V_TLB, 0);
+    let code = rd64(v, V_EXITCODE);
+    let now = hw_rdtsc();
+    if code == X_INTR || code == X_NMI {
+        hw_ack_intr();
+    } else if code == X_INVD {
+        // the guest may not discard the host's dirty cache lines
+        wr64(v, V_RIP, rd64(v, V_NRIP));
+    } else if code == X_CPUID {
+        do_cpuid(v, g);
+    } else if code == X_MSR {
+        do_msr(v, g);
+    } else if code == X_IOIO {
+        if !do_io(v, d, now) {
+            report("unhandled", v);
+            return 1 + 0x201;
+        }
+    } else if code == X_HLT {
+        if !do_hlt(v, d) {
+            report("guest halted with interrupts off:", v);
+            return 1 + 0x202;
+        }
+    } else if code == X_SHUTDOWN {
+        report("guest shutdown (triple fault)", v);
+        return 1 + 0x203;
+    } else if code == X_NPF {
+        let gpa = rd64(v, V_INFO2);
+        if gpa < ram_size || !map_scratch(ctl, ctl_pa, gpa, next_table) {
+            report("guest access outside its memory", v);
+            return 1 + 0x204;
+        }
+        say("hv: scratch page at guest ");
+        say_hex(gpa & ~0xfff);
+        say("\n");
+    } else if code == X_INVLPGA || code >= 0x80 && code <= 0x86 || code == 0x8a || code == 0x8b {
+        // SVM instructions (INVLPGA, VMRUN..SKINIT), MONITOR, MWAIT: #UD
+        inject_exception(v, 6, false, 0);
+    } else {
+        report("unexpected", v);
+        return 1 + 0x205;
+    }
+    devices_tick(d, now);
+    return d.stop;
+}

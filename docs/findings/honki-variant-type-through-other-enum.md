@@ -15,6 +15,7 @@ and `honkc` run a program building `L.A { m: M.P { q: L.C { z: L.B { y: 7
 } } }, w: 99 }` and print `99 7`. `enum_cycles`
 (`honki/check/rootstruct.honk`, through `closes_cycle` and
 `payload_closes`) judges the variant type `M.P` by every variant of `M`,
-and a field of type `L.C` as holding `L` itself. Fix: as `docs/findings/honki-variant-type-layout.md`'s,
-lay a variant type out as its tag and own payload, and judge containment
-by the variant held.
+and a field of type `L.C` as holding `L` itself. Fix: judge
+containment by the variant held, and lay out such an enum's variant types
+as `honki/check/nest.honk` does where an enum's payload holds its own:
+each as its tag and own payload.

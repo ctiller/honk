@@ -94,10 +94,16 @@ func trace_primitives(node: Node, ids: Array[Mesh], trace: FileAccess):
             trace.store_32(mesh.get_surface_count())
             for i in mesh.get_surface_count():
                 var active: StandardMaterial3D = node.get_active_material(i)
-                trace.store_float(active.albedo_color.r)
-                trace.store_float(active.albedo_color.g)
-                trace.store_float(active.albedo_color.b)
-                trace.store_32(active.cull_mode)
+                if active == null:
+                    # Mobile fallback shader, marked separately from resource colors.
+                    for channel in 3:
+                        trace.store_float(0.6)
+                    trace.store_32(0x80000000)
+                else:
+                    trace.store_float(active.albedo_color.r)
+                    trace.store_float(active.albedo_color.g)
+                    trace.store_float(active.albedo_color.b)
+                    trace.store_32(active.cull_mode)
                 if index < 0:
                     var label: String = mesh.surface_get_name(i) if mesh is ArrayMesh else ""
                     var encoded := label.to_utf8_buffer()
@@ -124,6 +130,8 @@ func run():
         viewport.own_world_3d = true
         viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
         root.add_child(viewport)
+        var renamed: Array[Node] = []
+        var names: Array[StringName] = []
         var view := file.get_32()
         if view == 0xffffffff:
             var path := file.get_buffer(file.get_32()).get_string_from_utf8()
@@ -136,6 +144,30 @@ func run():
             var ids: Array[Mesh] = []
             trace_primitives(root_3d, ids, trace)
             trace.store_32(0)
+            for step in file.get_32():
+                await RenderingServer.frame_post_draw
+                var op := file.get_32()
+                match op:
+                    0:
+                        var eye: Camera3D = viewport.get_camera_3d()
+                        eye.global_position.z = file.get_float()
+                    1:
+                        var front: MeshInstance3D = root_3d.get_node("Front")
+                        front.layers = file.get_32()
+                    2, 3:
+                        var path_text := file.get_buffer(file.get_32()).get_string_from_utf8()
+                        var value := file.get_buffer(file.get_32()).get_string_from_utf8()
+                        var target: Node3D = root_3d.get_node(path_text)
+                        if op == 2:
+                            target.visibility_parent = NodePath(value)
+                        else:
+                            renamed.append(target)
+                            names.append(target.name)
+                            target.name = value
+                    _:
+                        quit(1)
+                        return
+                viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
         else:
             var stage: Node3D = packed.instantiate()
             viewport.add_child(stage)
@@ -152,6 +184,10 @@ func run():
         var image := viewport.get_texture().get_image()
         image.convert(Image.FORMAT_RGBA8)
         out.store_buffer(image.get_data())
+        # Node3D resolves stored paths again during exit notifications.
+        while not renamed.is_empty():
+            var changed: Node = renamed.pop_back()
+            changed.name = names.pop_back()
         viewport.free()
     out.close()
     trace.close()

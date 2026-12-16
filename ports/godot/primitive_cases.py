@@ -7,9 +7,24 @@ HERE = Path(__file__).resolve().parent
 PACKED = 0xffffffff
 
 
-def packed(path):
+def packed(path, steps=()):
     name = ("res://primitive/" + path).encode()
-    return struct.pack("<II", PACKED, len(name)) + name
+    data = struct.pack("<II", PACKED, len(name)) + name + struct.pack("<I", len(steps))
+    for step in steps:
+        if isinstance(step, tuple):
+            op, *args = step
+            if op == "layers":
+                data += struct.pack("<II", 1, *args)
+            elif op in ("parent", "rename"):
+                node, value = args
+                data += struct.pack("<I", 2 if op == "parent" else 3)
+                for field in (node.encode(), value.encode()):
+                    data += struct.pack("<I", len(field)) + field
+            else:
+                raise ValueError(op)
+        else:
+            data += struct.pack("<If", 0, step)
+    return data
 
 
 def add_primitives(work, corpus):
@@ -140,6 +155,10 @@ def geometry(corpus, data):
                 raise AssertionError(f"bad surface count in {label}")
             for i in range(surfaces):
                 r, g, b, cull = read("<3fI")
+                if label.startswith("material-implicit"):
+                    if cull != 0x80000000:
+                        raise AssertionError("expected mobile fallback material")
+                    cull = 0
                 if cull > 2 or not all(0 <= x <= 1 for x in (r, g, b)):
                     raise AssertionError(f"bad material in {label}")
                 if key < resources:
@@ -175,6 +194,10 @@ def geometry(corpus, data):
                 offset += normals * 12 + tangents * 16 + colors * 16 + (uv + uv2) * 8
             if key == resources:
                 resources += 1
+        if label.startswith("layers-") and ids != [0, 0, 0]:
+            raise AssertionError(f"{label} expected three instances of one mesh, got {ids}")
+        if label.startswith("budget-") and ids != ([0, 0] if label.endswith("-split") else [0]):
+            raise AssertionError(f"{label} unexpected light probe geometry {ids}")
         if label.startswith("saved-") and ids != ([0, 0, 0] if label == "saved-shared" else [0]):
             raise AssertionError(f"{label} unexpected array mesh sharing {ids}")
         if not resources or (label == "shared primitives" and ids != [0, 0, 0, 0, -1, 1]):

@@ -45,6 +45,36 @@ and editor gizmos remain outside this comparison. See the separate
 
 See [surfaces, materials, shader capabilities and comparison results](godot_mesh.md).
 
+## Visibility parents
+
+Use a [visibility parent](../../ports/godot/visibility_parent.honk) to
+switch between a distant mesh and a more detailed group. For example,
+give a MeshInstance3D named `Distant` a `visibility_range_begin` of 20.
+On a sibling Node3D containing the detail meshes, set
+`visibility_parent = NodePath("../Distant")`. With zero margins the
+detail meshes appear below 20 units and the distant mesh appears from
+20 units. Distance uses the distant mesh's world bounds center. Beyond
+its optional end limit both levels disappear. Both levels can draw
+in the fade bands of modes 1 and 2. Mobile keeps them opaque.
+
+The link passes down Node3D descendants, including top-level nodes.
+An explicit link overrides inheritance. Chains can span multiple levels.
+Camera layers and the frustum still filter each draw independently.
+A masked parent still controls its dependents. A hidden or empty
+parent mesh leaves them free to draw. Omni and spot lights also
+follow the link. Directional lights remain global.
+
+Use `spatial::set_visibility_parent(scene, id, path)` on attached
+nodes. An empty path restores inheritance. `spatial::visibility_parent`
+returns the explicit path. Renaming the target keeps the binding.
+Reentering the tree resolves the path again. Use valid paths to
+MeshInstance3D nodes. Instantiation and live edits on attached nodes
+reject unresolved paths, direct self-links and dependency cycles.
+Invalid links after reparenting are outside the comparison.
+
+Godot 4.7.2 can keep the former parent's last draw decision after
+its final dependent unlinks. A changed layer mask refreshes it.
+
 ## Camera3D
 
 Load a [Camera3D](../../ports/godot/camera_3d.honk) from a scene or pass

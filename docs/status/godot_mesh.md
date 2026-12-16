@@ -26,8 +26,26 @@ This replaces the settings on all surfaces. Mesh ID -1 clears the mesh.
 
 `spatial::render_scene` uses the [active camera](godot_3d.md#camera3d)
 and draws attached, visible instances with clockwise fronts and shared
-reverse depth. It clears to transparent black even without a camera.
+reverse depth. [Render layers](godot_lighting.md#render-layers) control
+camera visibility and which lights reach each instance. The renderer
+clears to transparent black even without a camera.
 Each surface uses an opaque material. Direct instances default to unshaded.
+
+Set `visibility_range_begin` and `visibility_range_end` on a MeshInstance3D
+to limit drawing by distance from the camera to the world bounds center.
+Each limit defaults to zero (off). In Honk, edit `Node3D.visibility_range`
+with `spatial::apply_node`. Use finite `begin`, `end`, `begin_margin` and
+`end_margin`. The margins correspond to `visibility_range_begin_margin`
+and `visibility_range_end_margin`.
+
+With `visibility_range_fade_mode = 0` (`RangeFade.Disabled`), positive
+margins narrow the interval for entry and widen it for exit. The scene
+tree keeps this history for one viewport. Changing the mesh's layer
+mask resets its history. Reassigning the same mask preserves it.
+Modes 1 and 2 (`SelfFade` and `Dependencies`) use the wider interval
+even on entry. Mobile draws the mesh opaquely. Use
+[visibility parents](godot_3d.md#visibility-parents) to switch levels of detail.
+Rounding of transformed bounds can shift the transition near a limit.
 
 [`spatial::add_primitive`](../../ports/godot/primitive_mesh.honk) and the
 [loader](../../ports/godot/mesh_text.honk) support BoxMesh, PlaneMesh,
@@ -73,8 +91,11 @@ UV scales. Rotations near quantization boundaries may round differently.
 ## Materials
 
 Active StandardMaterial3D resources can use unshaded (`shading_mode = 0`)
-or per-pixel Lambert (`shading_mode = 1`, `diffuse_mode = 1`,
-`specular_mode = 2`). Use normalized albedo and disabled transparency.
+or per-pixel lighting (`shading_mode = 1`). Use normalized albedo and
+disabled transparency. Lit surfaces need normals. A missing material
+selects [mobile's gray fallback](godot_lighting.md#shading).
+An unassigned surface without normals fails to load. Explicit lit
+materials on such surfaces can be replaced before drawing.
 `material_override` takes priority over `surface_material_override/N`,
 then the material on surface N. Assign the mesh before its zero-based
 surface overrides. Instances copy active materials. Read these settings
@@ -95,7 +116,7 @@ decodes RGB before interpolation. Both properties default to false.
 
 For direct use, pass a [scene texture ID](../../ports/godot/scene_texture.honk)
 in `MeshInstance3D.image` with `spatial::AlbedoTexture`. Supply normalized
-sRGB texels. Shared textures, transforms, materials and the color table
+sRGB texels. Shared textures, transforms, materials, normal gradients and the color table
 must fit together in 128 MiB. Atlas views, HDR, mipmap generation,
 anisotropy and live material edits are unsupported.
 
@@ -111,9 +132,20 @@ py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-godot.exe --godot buil
 The [mesh comparison](../../ports/godot/mesh_3d_fingerprint.py) uses Godot
 4.7.2 mobile, `honkc --trust=unverified` and `spirv-val` on Windows x64.
 On Intel Iris Xe and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`,
-614 offscreen 48×32 RGBA8 frames, 2,187 programmatic surface readbacks
-and 229 packed scene traces matched exactly. Traces include surface
-names and arrays, shared mesh IDs, active albedo RGB and culling.
+2,187 programmatic surface readbacks and 756 packed scene traces matched
+exactly. Traces include surface names and arrays, shared mesh IDs, active
+albedo RGB, culling and a flag for the built-in fallback. Of 1,148 offscreen
+48×32 RGBA8 frames, 1,108 matched exactly on Iris Xe and 1,109 on GeForce.
+All 161 [visibility parent frames](../../ports/godot/visibility_cases.py)
+matched exactly, including three-level chains and live link edits.
+All 70 [render layer scenes](../../ports/godot/layer_cases.py) matched
+exactly, including cameras and lights using the high mask bits.
+All 99 [light selection cases](../../ports/godot/budget_cases.py)
+matched exactly, including two instances of a shared mesh lit by
+different lights and scenes with 257 local lights of one type.
+All 126 [distance cases](../../ports/godot/distance_cases.py) matched
+exactly, including off-axis lights, zero-length fades, layer edits and camera walks
+that revisit the same visibility margin from both directions.
 Fourteen scenes use [Godot-saved meshes](../../ports/godot/save_mesh_cases.gd),
 including [mixed compression, repeated dictionary keys and indices 65,535
 and 65,536](../../ports/godot/saved_cases.py).
@@ -125,4 +157,12 @@ Of 51 [positional light cases](../../ports/godot/local_light_cases.py),
 49 matched exactly per device. Both differed by one code on a tilted
 perspective view. Iris Xe also differed on a nearby point light and
 GeForce on a sphere, for 21 and 9 differing RGB channels respectively
-across the two frames. Alpha matched exactly throughout.
+across the two frames.
+
+Of 71 [material cases](../../ports/godot/material_cases.py), 37 matched
+exactly on Iris Xe and 39 on GeForce. Respectively 2,889 and 3,191 RGB
+channels differed. All five smooth highlight cases matched the reference
+coverage on both devices.
+The largest differences (four and five codes) were single linear steps
+between dark sRGB levels 18 and 22 or 13 and 18. Above level 70, differences over one code
+occurred only on spheres. Alpha matched exactly throughout. These bounds apply to the comparison scenes only.

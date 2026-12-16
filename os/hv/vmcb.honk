@@ -1,0 +1,221 @@
+// The SVM virtual machine control block and the tables it points at (AMD64
+// Architecture Programmer's Manual vol. 2, 15.5 and appendix B): field
+// offsets, the intercepts the hypervisor takes, nested paging, and the I/O
+// and MSR permission maps.
+import .mem;
+
+// Control area.
+let V_INTERCEPT3 = 0x00c;
+let V_INTERCEPT4 = 0x010;
+let V_IOPM = 0x040;
+let V_MSRPM = 0x048;
+let V_ASID = 0x058;
+let V_TLB = 0x05c;
+let V_INTCTL = 0x060;
+let V_SHADOW = 0x068;
+let V_EXITCODE = 0x070;
+let V_INFO1 = 0x078;
+let V_INFO2 = 0x080;
+let V_INTINFO = 0x088;
+let V_NP = 0x090;
+let V_EVENTINJ = 0x0a8;
+let V_NCR3 = 0x0b0;
+let V_CLEAN = 0x0c0;
+let V_NRIP = 0x0c8;
+// State save area.
+let V_ES = 0x400;
+let V_CS = 0x410;
+let V_SS = 0x420;
+let V_DS = 0x430;
+let V_FS = 0x440;
+let V_GS = 0x450;
+let V_GDTR = 0x460;
+let V_LDTR = 0x470;
+let V_IDTR = 0x480;
+let V_TR = 0x490;
+let V_EFER = 0x4d0;
+let V_CR4 = 0x548;
+let V_CR3 = 0x550;
+let V_CR0 = 0x558;
+let V_DR7 = 0x560;
+let V_DR6 = 0x568;
+let V_RFLAGS = 0x570;
+let V_RIP = 0x578;
+let V_RSP = 0x5d8;
+let V_RAX = 0x5f8;
+let V_GPAT = 0x668;
+
+// Exit codes.
+let X_INTR: u64 = 0x60;
+let X_NMI: u64 = 0x61;
+let X_CPUID: u64 = 0x72;
+let X_INVD: u64 = 0x76;
+let X_INVLPGA: u64 = 0x7a;
+let X_HLT: u64 = 0x78;
+let X_IOIO: u64 = 0x7b;
+let X_MSR: u64 = 0x7c;
+let X_SHUTDOWN: u64 = 0x7f;
+let X_NPF: u64 = 0x400;
+
+let EFER_SVME: u64 = 1 << 12;
+let EFER_LMA: u64 = 1 << 10;
+
+// Where the shim's `ctl` pages go: nested tables first, then the I/O
+// permission map (12 KB, page aligned) and the MSR permission map (8 KB).
+let CTL_NPT = 0;
+let CTL_IOPM = 16 * 4096;
+let CTL_MSRPM = 20 * 4096;
+let CTL_SIZE = 22 * 4096;
+
+// The nested page size guest memory is mapped with.
+let PAGE_2M: u64 = 2 << 20;
+
+// A segment register in the save area: selector, attributes, limit, base.
+fn seg(v: u8[:], at: i64, sel: u64, attr: u64, limit: u64, base: u64) {
+    wr16(v, at, sel);
+    wr16(v, at + 2, attr);
+    wr32(v, at + 4, limit);
+    wr64(v, at + 8, base);
+}
+
+// Guest physical 0..ram_size onto host physical ram_pa.. with 2 MB
+// nested pages: one PML4, one PDPT, and a page directory per GB.
+fn build_npt(ctl: u8[:], ctl_pa: u64, ram_pa: u64, ram_size: u64) {
+    let gbs = ((ram_size + (1 << 30) - 1) >> 30) as! i64;
+    wr64(ctl, CTL_NPT, ctl_pa + 4096 | 7);
+    for g in 0..gbs {
+        let pd = 2 + g;
+        wr64(ctl, CTL_NPT + 4096 + 8 * g, ctl_pa + (pd as u64) * 4096 | 7);
+    }
+    let pages = (ram_size / PAGE_2M) as! i64;
+    for i in 0..pages {
+        wr64(ctl, CTL_NPT + 2 * 4096 + 8 * i, ram_pa + (i as u64) * PAGE_2M | 0x87);
+    }
+}
+
+// The 2-bit read/write intercept pair of msr in the MSR permission map,
+// or -1 for an MSR outside its three ranges (always intercepted).
+fn msrpm_bit(msr: u64) -> i64 {
+    if msr < 0x2000 {
+        return (msr * 2) as! i64;
+    }
+    if msr >= 0xc0000000 && msr < 0xc0002000 {
+        return 0x800 * 8 + ((msr - 0xc0000000) * 2) as! i64;
+    }
+    if msr >= 0xc0010000 && msr < 0xc0012000 {
+        return 0x1000 * 8 + ((msr - 0xc0010000) * 2) as! i64;
+    }
+    return -1;
+}
+
+fn msrpm_set(ctl: u8[:], msr: u64, read: bool, write: bool) {
+    let b = msrpm_bit(msr);
+    if b < 0 {
+        return;
+    }
+    let at = CTL_MSRPM + b / 8;
+    let sh = (b % 8) as u64;
+    var v = rd8(ctl, at) & ~(3 << sh);
+    if read {
+        v = v | 1 << sh;
+    }
+    if write {
+        v = v | 2 << sh;
+    }
+    wr8(ctl, at, v);
+}
+
+// Every port is intercepted. MSR reads go to the hardware except the
+// APIC's and the ones the hypervisor keeps a value for; MSR writes are
+// intercepted except those of state the VMCB switches.
+fn build_maps(ctl: u8[:]) {
+    for i in 0..3 * 4096 {
+        ctl[CTL_IOPM + i] = 0xff;
+    }
+    for i in 0..2 * 4096 {
+        ctl[CTL_MSRPM + i] = 0xaa;
+    }
+    let own = [0x1b, 0x6e0, 0xc0000080, 0xc0010114, 0xc0010117];
+    for m in own {
+        msrpm_set(ctl, m as u64, true, true);
+    }
+    for m in 0x800..0x900 {
+        msrpm_set(ctl, m as u64, true, true);
+    }
+    let switched = [0x174, 0x175, 0x176, 0x277, 0xc0000081, 0xc0000082, 0xc0000083, 0xc0000084,
+        0xc0000100, 0xc0000101, 0xc0000102];
+    for m in switched {
+        msrpm_set(ctl, m as u64, false, false);
+    }
+}
+
+// The control area: what exits, where the maps and tables are.
+fn setup_control(v: u8[:], ctl_pa: u64) {
+    // INTR, NMI, CPUID, INVD, HLT, INVLPGA, IOIO, MSR, shutdown
+    wr32(v, V_INTERCEPT3, 1 | 2 | 1 << 18 | 1 << 22 | 1 << 24 | 1 << 26 | 1 << 27 | 1 << 28
+        | 1 << 31);
+    // VMRUN, VMMCALL, VMLOAD, VMSAVE, STGI, CLGI, SKINIT, MONITOR, MWAIT
+    wr32(v, V_INTERCEPT4, 0x7f | 1 << 10 | 1 << 11);
+    wr64(v, V_IOPM, ctl_pa + CTL_IOPM);
+    wr64(v, V_MSRPM, ctl_pa + CTL_MSRPM);
+    wr32(v, V_ASID, 1);
+    wr8(v, V_TLB, 1);
+    wr64(v, V_INTCTL, 1 << 24);
+    wr64(v, V_NP, 1);
+    wr64(v, V_NCR3, ctl_pa + CTL_NPT);
+}
+
+// The ctl page every address outside guest memory is mapped to, and the
+// first and last pages nested tables beyond the RAM map may take.
+let CTL_SCRATCH = 15;
+
+// The most guest memory the ctl pages can map: one page directory per GB
+// after the PML4 and PDPT, below the scratch page.
+let RAM_MAX: u64 = (CTL_SCRATCH - 2) << 30;
+
+fn ctl_page(ctl_pa: u64, entry: u64) -> i64 {
+    return ((entry & 0x000ffffffffff000) - ctl_pa) as! i64;
+}
+
+// The table the entry at ctl[at] points to, made from the next free ctl
+// page if it is empty; -1 when none is left or the entry maps a page.
+fn table_at(ctl: u8[:], ctl_pa: u64, at: i64, next: i64&) -> i64 {
+    let e = rd64(ctl, at);
+    if e & 1 != 0 {
+        if e & 0x80 != 0 {
+            return -1;
+        }
+        return ctl_page(ctl_pa, e);
+    }
+    if next >= CTL_SCRATCH {
+        return -1;
+    }
+    let page = next * 4096;
+    next = next + 1;
+    for i in 0..4096 {
+        ctl[page + i] = 0;
+    }
+    wr64(ctl, at, ctl_pa + page as u64 | 7);
+    return page;
+}
+
+// Maps the 4 KB guest page at gpa, outside guest memory, to the scratch
+// page: reads see what was last written there by any such access (zero at
+// first), and nothing behind the address is reached. Returns false when
+// the tables cannot take it.
+fn map_scratch(ctl: u8[:], ctl_pa: u64, gpa: u64, next: i64&) -> bool {
+    if gpa >> 39 != 0 {
+        return false;
+    }
+    let pdpt = ctl_page(ctl_pa, rd64(ctl, CTL_NPT));
+    let pd = table_at(ctl, ctl_pa, pdpt + 8 * (gpa >> 30 & 511) as i64, next);
+    if pd < 0 {
+        return false;
+    }
+    let pt = table_at(ctl, ctl_pa, pd + 8 * (gpa >> 21 & 511) as i64, next);
+    if pt < 0 {
+        return false;
+    }
+    wr64(ctl, pt + 8 * (gpa >> 12 & 511) as i64, ctl_pa + CTL_SCRATCH * 4096 | 7);
+    return true;
+}

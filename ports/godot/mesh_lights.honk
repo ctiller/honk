@@ -1,0 +1,174 @@
+namespace spatial;
+import .mesh_gradients;
+import math;
+
+enum ColorPrecision { Fraction8, Fraction4 }
+fn color_precision(vendor_id: u32) -> ColorPrecision / {} {
+    if vendor_id == 0x10deu32 {
+        ColorPrecision.Fraction4
+    } else {
+        ColorPrecision.Fraction8
+    }
+}
+
+fn set_directional(scene: canvas::SceneTree&, id: i64, light: DirectionalLight3D) -> bool / {} {
+    var n = node(scene, id);
+    let kind = SpatialKind.Directional { settings: light };
+    if !is_directional(n) || !valid_kind(kind) {
+        return false;
+    }
+    n.kind = kind;
+    store(scene, id, n);
+    true
+}
+
+fn linear_rgb(color: f32[3], energy: f32) -> f32[3] / { canvas::ColorMath } {
+    mul([canvas::gradient_linear(color[0]), canvas::gradient_linear(color[1]), canvas::gradient_linear(color[2])], energy)
+}
+
+fn set_local_light(scene: canvas::SceneTree&, id: i64, light: LocalLight3D) -> bool / {} {
+    var n = node(scene, id);
+    let replacement = local_light_node(light);
+    if !is_local_light(n) || is_spot(n) != is_spot(replacement) || !valid_kind(replacement.kind) {
+        return false;
+    }
+    n.kind = replacement.kind;
+    store(scene, id, n);
+    true
+}
+
+// Keep LightStorage's pi factor separate from the shader's half-precision reciprocal.
+fn light_rgb(color: f32[3], energy: f32, negative: bool, specular: f32, precision: ColorPrecision) -> f32[4] / { canvas::ColorMath } {
+    let power = energy * 3.141592653589793f32;
+    let rgb = linear_rgb(color, if negative {
+        -power
+    } else {
+        power
+    });
+    if precision == ColorPrecision.Fraction4 {
+        return [canvas::half_coord(rgb[0]), canvas::half_coord(rgb[1]), canvas::half_coord(rgb[2]), specular];
+    }
+    [rgb[0], rgb[1], rgb[2], specular]
+}
+
+// The view budget counts even the zero-energy endpoint. Mesh pairing
+// uses the original energy and volume, including beyond the endpoint.
+fn light_fade(fade: DistanceFade, source: f32[3], eye: f32[3]) -> f32, bool / { canvas::TransformMath } {
+    if !fade.enabled {
+        return 1, true;
+    }
+    let delta = sub(source, eye);
+    let distance = canvas::TransformMath::sqrt(dot(delta, delta));
+    if distance <= fade.begin {
+        return 1, true;
+    }
+    if distance > fade.begin + fade.length {
+        return 0, false;
+    }
+    // Smoothstep from full intensity to zero.
+    let t = max(0.0f32, 1.0f32 - (distance - fade.begin) / fade.length);
+    return t * t * (3.0f32 - 2.0f32 * t), true;
+}
+
+// Four rows per visible light. The draw stores row offsets rather
+// than scene indices, so a mesh can use any eight lights of each type.
+fn collect_lights(scene: canvas::SceneTree&, batch: SurfaceBatch&, view: Transform3D, precision: ColorPrecision,
+    camera: CameraView = CameraView {}) -> bool / { canvas::TransformMath, canvas::ColorMath } {
+    var graph = VisibilityGraph {};
+    collect_view_lights(scene, batch, view, precision, camera, graph)
+}
+
+fn collect_view_lights(scene: canvas::SceneTree&, batch: SurfaceBatch&, view: Transform3D, precision: ColorPrecision,
+    camera: CameraView, graph: VisibilityGraph&) -> bool / { canvas::TransformMath, canvas::ColorMath } {
+    if batch.data.len != 0 || batch.lights.len != 0 {
+        return false;
+    }
+    if !prepare_visibility(scene, graph, camera) {
+        return false;
+    }
+    var suns = 0;
+    var local: i64[>..] = [];
+    var id = 0;
+    while id >= 0 {
+        let n = node(scene, id);
+        let in_view = (n.layers & camera.camera.cull_mask) != 0u32;
+        match n.kind {
+            Directional sun => {
+                if suns < 8 && in_view && is_visible_in_tree(scene, id) {
+                    suns += 1; by runtime_check()
+                    let light = sun.settings;
+                    batch.lights.push(LightTarget { mask: light.cull_mask, row: batch.data.len });
+                    let world = global_transform(scene, id);
+                    let d = normalize(direction(view.basis, world.basis.z));
+                    batch.data.push([canvas::half_coord(d[0]), canvas::half_coord(d[1]), canvas::half_coord(d[2]), 0]);
+                    batch.data.push(light_rgb(light.color, light.energy, light.negative, light.specular, precision));
+                    batch.data.push([0; 4]);
+                    batch.data.push([0; 4]);
+                }
+            },
+            LocalLight lamp => {
+                if lamp.settings.range > 0 && is_visible_in_tree(scene, id) {
+                    local.push(id);
+                }
+            },
+            _ => {},
+        }
+        id = canvas::next_in_subtree(scene, 0, id);
+    }
+    // The renderer updates a newly loaded scene's local lights from
+    // the front of its dirty list, most recently registered first.
+    var points = 0;
+    var cones = 0;
+    while local.len > 0 {
+        let lamp_id = local.pop();
+        let n = node(scene, lamp_id);
+        let in_view = (n.layers & camera.camera.cull_mask) != 0u32;
+        match n.kind {
+            LocalLight lamp => {
+                let light = lamp.settings;
+                let world = global_transform(scene, lamp_id);
+                let angle = match light.beam {
+                    Omni => 180.0f32,
+                    Spot cone => cone.angle,
+                };
+                let bounds = lamp_bounds(world, light.range, angle);
+                let spot = is_spot(n);
+                let volume = LightVolume.Local { bounds: bounds, power: light.range * light.energy, spot: spot };
+                var row = -1;
+                let room = if spot {
+                    cones < 256
+                } else {
+                    points < 256
+                };
+                let fade, present = light_fade(light.fade, world.origin, camera.transform.origin);
+                if room && in_view && present && in_frustum(bounds, camera.planes) && parent_allows(graph, lamp_id) {
+                    row = batch.data.len;
+                    let p = xform(view, world.origin);
+                    let rgb = light_rgb(light.color, light.energy * fade, light.negative, light.specular * 2, precision);
+                    let scale = 1.0f32 / max(light.range, 0.001f32);
+                    match light.beam {
+                        Omni => {
+                            points += 1; by runtime_check()
+                            batch.data.push([p[0], p[1], p[2], 1]);
+                            batch.data.push(rgb);
+                            batch.data.push([scale, light.attenuation, 0, 0]);
+                            batch.data.push([0; 4]);
+                        },
+                        Spot cone => {
+                            cones += 1; by runtime_check()
+                            let d = normalize(direction(view.basis, world.basis.z));
+                            let cosine = canvas::TransformMath::cos(cone.angle * 0.017453292519943295f32);
+                            batch.data.push([p[0], p[1], p[2], 2]);
+                            batch.data.push(rgb);
+                            batch.data.push([scale, light.attenuation, cosine, 1.0f32 / cone.attenuation]);
+                            batch.data.push([d[0], d[1], d[2], 0]);
+                        },
+                    }
+                }
+                batch.lights.push(LightTarget { mask: light.cull_mask, row: row, volume: volume });
+            },
+            _ => {},
+        }
+    }
+    true
+}

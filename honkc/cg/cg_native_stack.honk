@@ -158,10 +158,178 @@ fn enters_own_cycle(callee: i64) -> bool {
         cycle_head(callee) == cycle_head(cur);
 }
 
-// Check::stack before a call that re-enters its own cycle (§9.3).
-fn cycle_stack_check(callee: i64) {
-    if enters_own_cycle(callee) {
+// Check::stack before a call that re-enters its own cycle (§9.3). Under
+// --freestanding, with no guard page, a call into a cycle, to the C
+// function `cname`, checks room for all the callee may need, gs_fsd_<cname>
+// (fs_frame_bound), as do calls from code outside any function (a global's
+// initializer); any other call is counted in its caller's gs_fsd.
+fn cycle_stack_check(callee: i64, cname: const u8[:]) {
+    if cg::Cg::st().freestanding {
+        fs_call(core::spec_at(callee).in_cycle, cname);
+    } else if enters_own_cycle(callee) {
         l("gs_stack_check();");
+    }
+}
+
+// Under --freestanding, a call to the C function `cname` (a Honk function's
+// or a catch thunk's): checked here, or counted in the caller's bound
+// (`d`); either way its result's room in the caller's frame, which a C
+// compiler may give each call (`r`).
+fn fs_call(checked: bool, cname: const u8[:]) {
+    if checked || cg::Cg::st().curspec < 0 {
+        l(f"gs_fs_call_check(gs_fsd_{cname}());");
+    }
+    if cg::Cg::st().curspec < 0 && !cg::Cg::st().in_cthunk {
+        return;
+    }
+    format(cg::Cg::fscallees(), f"r {cname}\n");
+    var line: u8[>..] = [];
+    format(line, f"d {cname}\n");
+    if !checked && core::find_from(cg::Cg::fscallees(), line, 0) < 0 {
+        cg::Cg::fscallees().append(line);
+    }
+}
+
+// Under --freestanding, gs_fsd_<name>() for the C function `name` with
+// `params` and `body`: a bound on the native stack its call may use. Its
+// frame is bounded by the size of every parameter and local the C declares
+// (each its own slot, as at -O0) and 4 KiB for what the C compiler adds;
+// then the most any function it calls not in a cycle uses (none calls back:
+// that would be a cycle). A call into a cycle checks its own room. (Were
+// one to reach itself, its bound is past any stack: it fails Check::stack.)
+// gs_fsr_<name>() is the room its result `ret` takes in a caller's frame.
+fn fs_frame_bound(name: const u8[:], ret: const u8[:], params: const u8[:], body: const u8[:]) {
+    if !cg::Cg::st().freestanding {
+        return;
+    }
+    var rs: u8[>..] = [];
+    if ret == "void" || ret.len == 0 {
+        rs.append("0");
+    } else {
+        format(rs, f"sizeof({ret})");
+    }
+    var e: u8[>..] = [];
+    var a = 0;
+    var depth = 0;
+    for i in 0..params.len + 1 {
+        if i == params.len || params[i] == ',' && depth == 0 {
+            var d: u8[>..] = [];
+            format(d, f"{params[a..i]};");
+            decl_size(d, e);
+            a = i + 1;
+        } else if params[i] == '(' {
+            depth += 1;
+        } else if params[i] == ')' {
+            depth -= 1;
+        }
+    }
+    a = 0;
+    for i in 0..body.len {
+        if body[i] == '\n' {
+            decl_size(body[a..i], e);
+            a = i + 1;
+        }
+    }
+    var m: u8[>..] = [];
+    let cs = cg::Cg::fscallees();
+    a = 0;
+    for i in 0..cs.len {
+        if cs[i] == '\n' {
+            let c = cs[a + 2..i];
+            if cs[a] == 'd' {
+                format(m, f"        gs_d = gs_fsd_{c}();\n        if (gs_d > gs_x) gs_x = gs_d;\n");
+            } else {
+                format(m, f"        gs_x += gs_fsr_{c}();\n");
+            }
+            a = i + 1;
+        }
+    }
+    cg::Cg::trim_fscallees(0);
+    format(cg::Cg::protos(), f"static int64_t gs_fsd_{name}(void);\nstatic int64_t gs_fsr_{name}(void);\n");
+    format(cg::Cg::code(), f"static GS_UNUSED int64_t gs_fsr_{name}(void) {{ return (int64_t){rs}; }}\n");
+    format(cg::Cg::code(), f"static GS_UNUSED int64_t gs_fsd_{name}(void) {{\n    static int64_t gs_m;\n    if (gs_m <= 0) {{\n        int64_t gs_d, gs_x = 0;\n        if (gs_m < 0) return (int64_t)1 << 40;\n        gs_m = -1;\n{m}        (void)gs_d;\n        gs_m = (int64_t)({e}4096) + gs_x;\n    }}\n    return gs_m;\n}}\n\n");
+}
+
+// Under --freestanding, the bound of the wrapper `name` that a function
+// with a budget (on a stack of its own) or tail calls is called by: the
+// latter runs `body`, then its group's loop `run` (cg_tail_hops.honk).
+fn fs_wrapper_bound(name: const u8[:], params: const u8[:], ret: const u8[:], body: const u8[:], budget: bool,
+    run: const u8[:]) {
+    if !cg::Cg::st().freestanding || !budget && run.len == 0 {
+        return;
+    }
+    var r: u8[>..] = [];
+    if run.len > 0 {
+        fs_call(false, body);
+        fs_call(false, run);
+        format(r, f"    {run[..run.len - 4]} gs_tc;\n");
+    }
+    if ret != "void" {
+        format(r, f"    {ret} gs_ret;\n");
+    }
+    fs_frame_bound(name, ret, params, r);
+}
+
+// `sizeof(T) + ` onto e when the C line declares a local of type T: a
+// type, a name and `;` or ` = `; not a static one.
+fn decl_size(line: const u8[:], e: u8[>..]&) {
+    var s = 0;
+    while s < line.len && line[s] == ' ' {
+        s += 1;
+    }
+    if starts_with_text(line[s..], "GS_UNUSED ") {
+        s += 10;
+    }
+    var h = s;
+    while h + 2 < line.len && !(line[h] == ' ' && line[h + 1] == '=' && line[h + 2] == ' ') {
+        h += 1;
+    }
+    if h + 2 >= line.len {
+        if line.len == 0 || line[line.len - 1] != ';' {
+            return;
+        }
+        h = line.len - 1;
+    }
+    let head = line[s..h];
+    var br = head.len;
+    for i in 0..head.len {
+        let c = head[i];
+        if c == '[' && br == head.len {
+            br = i;
+        }
+        if !is_id_byte(c) && c != ' ' && c != '*' && c != '[' && c != ']' {
+            return;
+        }
+    }
+    var n = br;
+    while n > 0 && is_id_byte(head[n - 1]) {
+        n -= 1;
+    }
+    var w = 0;
+    while w < head.len && is_id_byte(head[w]) {
+        w += 1;
+    }
+    let first = head[..w];
+    if n == 0 || n == br || is_digit_byte(head[n]) || w == 0 || first == "static" || first == "extern" ||
+        first == "typedef" || is_keep_word(first) && !is_c_type_word(first) {
+        return;
+    }
+    format(e, f"sizeof({head[..n]}{head[br..]}) + ");
+}
+
+fn is_c_type_word(w: const u8[:]) -> bool {
+    return w == "int8_t" || w == "int16_t" || w == "int32_t" || w == "int64_t" || w == "uint8_t" ||
+        w == "uint16_t" || w == "uint32_t" || w == "uint64_t" || w == "float" || w == "double" ||
+        w == "int" || w == "char" || w == "size_t" || w == "const" || w == "volatile" ||
+        w == "unsigned" || w == "signed" || w == "long" || w == "short" || w == "struct" || w == "union";
+}
+
+// Under --freestanding each function of a recursive cycle also checks
+// first, once its frame is allocated (freestanding_rt.h): for a call the
+// caller's bound did not see (through a function value) or underestimated.
+fn cycle_frame_check(sp: i64, out: u8[>..]&) {
+    if cg::Cg::st().freestanding && core::spec_at(sp).in_cycle {
+        out.append("    gs_stack_check_frame();\n");
     }
 }
 
@@ -237,6 +405,10 @@ fn budget_wrapper(name: const u8[:], ret: const u8[:], params: const u8[:], budg
     var call: u8[>..] = [];
     format(call, f"{name}_stk({names})");
     var run: u8[>..] = [];
+    if cg::Cg::st().freestanding {
+        // (its own stack: room for all the body may use, fs_frame_bound)
+        format(run, f"gs_fs_call_check(gs_fsd_{name}_stk());\n    ");
+    }
     if is_void {
         format(run, f"{call};");
     } else {

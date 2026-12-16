@@ -274,7 +274,10 @@ static GS_UNUSED uint32_t gs_divu32_q(uint32_t x, uint32_t magic, uint8_t more) 
    A value lies in the i64 range exactly when its truncation does, and there
    the C cast truncates by itself (one hardware conversion, where trunc() is
    a libm call on baseline x86-64), so only NaN, the infinities and the
-   values beyond the range take the wrap, out of line; the first two give 0. */
+   values beyond the range take the wrap, out of line; the first two give 0.
+   A freestanding unit, built without floating-point registers, has none of
+   the float helpers: a float there fails to compile at its use. */
+#ifndef GS_FREESTANDING
 static GS_UNUSED GS_NOINLINE int64_t gs_f2iwrap_slow(double d) {
     if (d - d != 0.0) return 0; /* NaN or an infinity, where d - d is NaN */
     d = fmod(trunc(d), 18446744073709551616.0);
@@ -285,6 +288,7 @@ static GS_UNUSED int64_t gs_f2iwrap(double d) {
     if (d >= -9223372036854775808.0 && d < 9223372036854775808.0) return (int64_t)d;
     return gs_f2iwrap_slow(d);
 }
+#endif
 
 /* `as` conversion checks (§6.3): abort under GS_DEBUG (the default) whenever the
    conversion would change the value, naming the value, the target type and
@@ -304,6 +308,7 @@ static GS_UNUSED uint64_t gs_rangechk_u(uint64_t v, uint64_t hi, const char *typ
     return v;
 }
 /* To a signed type or a narrower unsigned one, whose range is lo..hi. */
+#ifndef GS_FREESTANDING
 static GS_UNUSED int64_t gs_f2ichk(double d, int f32, int64_t lo, int64_t hi, const char *type,
                          const char *file, int line) {
     if (!(d >= -9223372036854775808.0 && d < 9223372036854775808.0))
@@ -320,6 +325,7 @@ static GS_UNUSED uint64_t gs_f2uchk(double d, int f32, const char *file, int lin
     if ((double)v != d) gs_asfail_f("changes the value", d, f32, "u64", file, line);
     return v;
 }
+#endif
 #define GS_RANGE(v, lo, hi, t, f, l) gs_rangechk((v), (lo), (hi), (t), (f), (l))
 #define GS_RANGE_U(v, hi, t, f, l)   gs_rangechk_u((v), (hi), (t), (f), (l))
 #define GS_F2I(d, s, lo, hi, t, f, l) gs_f2ichk((d), (s), (lo), (hi), (t), (f), (l))
@@ -345,6 +351,9 @@ static GS_UNUSED uint64_t gs_f2uchk(double d, int f32, const char *file, int lin
 
 typedef struct {
     uint8_t *top;
+#ifdef GS_FREESTANDING
+    uint8_t *end;   /* the region's end: growth past it fails Check::capacity */
+#endif
 } gs_stack;
 
 /* The program defines what goose.h gives C compiled on its own (gs_stack

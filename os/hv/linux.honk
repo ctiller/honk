@@ -1,0 +1,144 @@
+// Loads a Linux bzImage, its initramfs and command line into guest memory
+// and sets the vCPU up for the kernel's 64-bit entry
+// (Documentation/arch/x86/boot.rst, "64-bit Boot Protocol"): long mode
+// with an identity map, a flat GDT with __BOOT_CS = 0x10 and __BOOT_DS =
+// 0x18, interrupts off, RSI the zero page.
+import .mem;
+import .vmcb;
+
+// Guest physical layout.
+let G_STACK: u64 = 0x7000;
+let G_GDT: u64 = 0x8000;
+let G_PML4: u64 = 0x9000;
+let G_PDPT: u64 = 0xa000;
+let G_PD: u64 = 0xb000;
+let G_ZERO: u64 = 0x10000;
+let G_CMDLINE: u64 = 0x20000;
+let G_KERNEL: u64 = 0x1000000;
+
+// boot_params (the zero page) and its setup header.
+let BP_E820_COUNT = 0x1e8;
+let BP_E820 = 0x2d0;
+let H_SETUP_SECTS = 0x1f1;
+let H_BOOT_FLAG = 0x1fe;
+let H_MAGIC = 0x202;
+let H_VERSION = 0x206;
+let H_LOADER = 0x210;
+let H_LOADFLAGS = 0x211;
+let H_RAMDISK = 0x218;
+let H_RAMDISK_SIZE = 0x21c;
+let H_CMDLINE = 0x228;
+let H_INITRD_MAX = 0x22c;
+let H_XLOADFLAGS = 0x236;
+let H_INIT_SIZE = 0x260;
+
+// Where the initramfs goes: the highest 1 MiB boundary leaving 1 MiB above
+// it, kept below the kernel's initrd_addr_max.
+fn initrd_at(k: const u8[:], len: u64, ram_size: u64) -> u64 {
+    var at = (ram_size - len - (1 << 20)) & ~0xfffff;
+    let max = rd32(k, H_INITRD_MAX);
+    if at + len > max {
+        at = (max - len) & ~0xfffff;
+    }
+    return at;
+}
+
+// Why a kernel image and initramfs cannot be loaded, or the empty string.
+fn check_image(k: const u8[:], initrd_len: u64, ram_size: u64) -> const u8[:] {
+    if k.len < 0x1000 || rd16(k, H_BOOT_FLAG) != 0xaa55 || rd32(k, H_MAGIC) != 0x53726448 {
+        return "not a bzImage";
+    }
+    if rd16(k, H_VERSION) < 0x20c {
+        return "boot protocol older than 2.12";
+    }
+    if rd16(k, H_XLOADFLAGS) & 1 == 0 {
+        return "no 64-bit entry (XLF_KERNEL_64)";
+    }
+    let end = G_KERNEL + rd32(k, H_INIT_SIZE);
+    if initrd_len + (2 << 20) > ram_size || end > ram_size
+        || initrd_at(k, initrd_len, ram_size) < end {
+        return "kernel and initramfs do not both fit";
+    }
+    return "";
+}
+
+fn e820(ram: u8[:], i: i64, addr: u64, size: u64, kind: u64) {
+    let at = (G_ZERO as i64) + BP_E820 + 20 * i;
+    wr64(ram, at, addr);
+    wr64(ram, at + 8, size);
+    wr32(ram, at + 16, kind);
+}
+
+// The kernel at G_KERNEL, the initramfs at the top of memory, the zero
+// page, command line, GDT and identity page tables low.
+fn load_linux(ram: u8[:], k: const u8[:], initrd: const u8[:], cmdline: const u8[:]) {
+    var sects = rd8(k, H_SETUP_SECTS) as i64;
+    if sects == 0 {
+        sects = 4;
+    }
+    let pm = (sects + 1) * 512;
+    copy_in(ram, G_KERNEL as i64, k[pm..]);
+
+    let zp = G_ZERO as i64;
+    for i in 0..4096 {
+        ram[zp + i] = 0;
+    }
+    let hdr_end = 0x202 + rd8(k, 0x201) as i64;
+    copy_in(ram, zp + H_SETUP_SECTS, k[H_SETUP_SECTS..hdr_end]);
+    wr8(ram, zp + H_LOADER, 0xff);
+    wr8(ram, zp + H_LOADFLAGS, rd8(ram, zp + H_LOADFLAGS) | 1);
+    let size = ram.len as u64;
+    let rd_at = initrd_at(k, initrd.len as u64, size);
+    copy_in(ram, rd_at as i64, initrd);
+    wr32(ram, zp + H_RAMDISK, rd_at);
+    wr32(ram, zp + H_RAMDISK_SIZE, initrd.len as u64);
+    copy_in(ram, G_CMDLINE as i64, cmdline);
+    ram[G_CMDLINE as i64 + cmdline.len] = 0;
+    wr32(ram, zp + H_CMDLINE, G_CMDLINE);
+    e820(ram, 0, 0, 0x9fc00, 1);
+    e820(ram, 1, 0x9fc00, 0x400, 2);
+    e820(ram, 2, 0xf0000, 0x10000, 2);
+    e820(ram, 3, 0x100000, size - 0x100000, 1);
+    wr8(ram, zp + BP_E820_COUNT, 4);
+
+    // null, null, code 0x10, data 0x18
+    let gdt = G_GDT as i64;
+    wr64(ram, gdt, 0);
+    wr64(ram, gdt + 8, 0);
+    wr64(ram, gdt + 16, 0x00af9a000000ffff);
+    wr64(ram, gdt + 24, 0x00cf92000000ffff);
+    // the first 4 GB, 2 MB pages
+    wr64(ram, G_PML4 as i64, G_PDPT | 3);
+    for g in 0..4 {
+        wr64(ram, G_PDPT as i64 + 8 * g, G_PD + 4096 * g as u64 | 3);
+        for i in 0..512 {
+            let pa = ((g * 512 + i) as u64) << 21;
+            wr64(ram, G_PD as i64 + 4096 * g + 8 * i, pa | 0x83);
+        }
+    }
+}
+
+// The vCPU as the 64-bit entry wants it; regs[6] is RSI.
+fn setup_guest(v: u8[:], regs: u64[:]) {
+    seg(v, V_CS, 0x10, 0xa9b, 0xffffffff, 0);
+    seg(v, V_DS, 0x18, 0xc93, 0xffffffff, 0);
+    seg(v, V_ES, 0x18, 0xc93, 0xffffffff, 0);
+    seg(v, V_SS, 0x18, 0xc93, 0xffffffff, 0);
+    seg(v, V_FS, 0x18, 0xc93, 0xffffffff, 0);
+    seg(v, V_GS, 0x18, 0xc93, 0xffffffff, 0);
+    seg(v, V_GDTR, 0, 0, 31, G_GDT);
+    seg(v, V_IDTR, 0, 0, 0, 0);
+    seg(v, V_LDTR, 0, 0x82, 0, 0);
+    seg(v, V_TR, 0, 0x8b, 0x67, 0);
+    wr64(v, V_EFER, 0x500 | EFER_SVME);
+    wr64(v, V_CR0, 0x80050033);
+    wr64(v, V_CR3, G_PML4);
+    wr64(v, V_CR4, 0x20);
+    wr64(v, V_DR7, 0x400);
+    wr64(v, V_DR6, 0xffff0ff0);
+    wr64(v, V_RFLAGS, 2);
+    wr64(v, V_RIP, G_KERNEL + 0x200);
+    wr64(v, V_RSP, G_STACK);
+    wr64(v, V_GPAT, 0x0007040600070406);
+    regs[6] = G_ZERO;
+}

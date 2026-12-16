@@ -31,7 +31,14 @@ naming neither is implementation work.
    `s{spec}_{qname}` (`honkc/be/lower/lower.honk:243`); exports with C
    names exist only in the C backend. A loader header (Multiboot, PVH note)
    and page-aligned tables therefore go in the assembly shim or in frames
-   the kernel maps (Q2, `docs/findings/address-to-reference.md`).
+   the kernel maps (`docs/findings/address-to-reference.md`). UEFI (Q2)
+   loads PE32+ images, and honkc writes only ELF objects
+   (`honkc/be/obj/elf.honk`): the shim's build links them and converts the
+   result, as gnu-efi does with `objcopy`, which needs code a loader can
+   relocate. Whether honkc's x64 objects are such code is unchecked. The C
+   path can instead drive `cl` or `clang-cl` (`honkc/driver/stage_tool.honk:136-150`),
+   which write COFF objects; whether that route links a UEFI image is
+   unchecked too.
 
 ## Runtime services
 
@@ -58,13 +65,21 @@ naming neither is implementation work.
    `stack(n)` and lets the guard fault report through `gs_fault_handler`
    (`crates/honk0/src/runtime/impl_core.rs:583-633`). In a kernel that
    fault is a page fault to take on a separate stack (an IST entry).
-   `docs/findings/freestanding-target.md` (`Check::stack`), Q7.
+   Under Q7 a proven depth bound removes every kernel `Check::stack`
+   (DESIGN.md §1, which also says how every kernel function is `proven`),
+   so native-stack overflow is a kernel bug, the guard page
+   its trap; data-stack exhaustion is not covered
+   (`docs/findings/data-stack-exhaustion-evidence.md`).
+   `docs/findings/freestanding-target.md` (`Check::stack`).
 7. **M1. Thread-local storage.** `return … from` channels are `.tbss` data
    reached through `fs:` (`honkc/be/lower/nlr.honk:30-40`), so the kernel
    must lay out TLS and set each CPU's FS base before running Honk code.
 8. **Abort path.** A failed check longjmps to the nearest catch frame or
    writes to stderr and exits 70
-   (`gs_fail`, `crates/honk0/src/runtime/impl_core.rs:112-140`). Q7.
+   (`gs_fail`, `crates/honk0/src/runtime/impl_core.rs:112-140`). With
+   every kernel function `proven` and every entry `abortfree` (Q7,
+   DESIGN.md §1), Honk code in the kernel never reaches it, but the link
+   still needs the symbols.
 9. **Threads and queues** are pthreads and `malloc`ed queues
    (`crates/honk0/src/runtime/threads.rs:225-261`, `:357-380`); atomics
    exist only as sequentially consistent `atomic` globals, lowered to calls
@@ -90,8 +105,9 @@ naming neither is implementation work.
     unreferenced) but the C path compiled by `cc` does without
     `-mno-red-zone`; floats use XMM registers and the `vector` pass, always
     on for x86-64, emits SSE for integer loops (`honkc/be/README.md:166-170`),
-    so trampolines save that state or kernel code avoids it.
-    `docs/findings/hardware-entry-points.md`.
+    so trampolines save that state or kernel code avoids it. UEFI's
+    services use the Microsoft x64 convention, so only the shim calls them
+    (Q2). `docs/findings/hardware-entry-points.md`.
 12. **Memory at a given address is reached through exports.**
     `stdlib/ffi.honk` copies bytes out from a `u64` address through its own
     `gs_ffi_*` externs, which native x64 rejects (gap 10). References have
@@ -108,32 +124,30 @@ naming neither is implementation work.
 
 ## State across kernel images
 
-13. **No storage outlives its program.** Handler storage lasts for its
-    `with` region (`docs/design/03.7-capability-instances.md`). A shard
-    built on pool-relative references reaches a new image only rebuilt from
-    flat values: `from_bytes` rejects such types at compile time
-    (`docs/design/language/12-builtins-and-stdlib.md`) and no foreign
-    interface passes an index type
-    (`docs/design/language/03.11-index-and-bound-types.md`) or a type naming
-    a pool (effects §3.7). Flat values can be used in place through exports
-    (gap 12); self-relative data comes back through `from_bytes` only as a
-    validated copy (`docs/design/language/03.9-relative-references.md`). The
-    handover (DESIGN.md §3), aiming at O(1), needs the next image to use a
-    VM's shard in place. How much this matters is Q11. Milestone 4.
-    `docs/findings/storage-outliving-program.md`.
+13. **State between kernel entries.** The kernel is entered afresh on each
+    exit and interrupt, and handler storage lasts for its `with` region
+    (`docs/design/03.7-capability-instances.md`). Its records live either
+    in a `with` region an entry reaches
+    (`docs/findings/hardware-entry-points.md`) or in memory the boot shim
+    passes to exports (gap 12). Across a handover no image reads another's
+    records: state moves as a program (HANDOVER.md, Q5), and hardware
+    tables are reached in place by physical address (gap 12). Milestone 2.
+14. **Handover machinery** is implementation work: a WebAssembly
+    interpreter and module emitter in Honk, a hook set per image, and two
+    images mapped and running at once. Milestone 4.
 
 ## Base guest and self-hosting
 
-14. **The hypervisor side of a Linux-ABI guest** is all unbuilt: a boot
-    path for the guest's kernel, firmware tables for it, CPUID and MSR
-    policy, a virtual interrupt controller and timers, and disk, network
-    and console devices, emulated or passed through. Milestone 5.
-    Q8, Q3.
-15. **A Honk library OS** as the base guest needs gaps 1-12 again at guest
+15. **The hypervisor side of a Linux guest** is all unbuilt: a boot path
+    (`boot_params` and an MP table), CPUID and MSR policy, a virtual
+    interrupt controller and clock, a serial console, and, if its devices
+    are virtio (Q8), back ends in service VMs (DESIGN.md §1). Milestone 5. Q8,
+    [BASE-GUEST.md](BASE-GUEST.md).
+16. **A Honk library OS** as the base guest needs gaps 1-12 again at guest
     privilege, plus the system calls glibc, cargo, rustc, `cc` and honkc
-    use. Q8.
-16. **Testing a kernel from inside** needs nested virtualization exposed to
-    the guest, or QEMU's TCG run within it. Q9.
+    use (BASE-GUEST.md). Q8.
+17. **Testing a kernel from inside** needs nested virtualization exposed to
+    the guest, QEMU's TCG run within it, or a handover with rollback. Q9.
 
 ## Present and usable
 
@@ -142,7 +156,8 @@ naming neither is implementation work.
   SVM control block, given 4 KiB-aligned placement (gap 12).
 * `to_bytes`/`from_bytes` over self-relative references
   (`honkc/be/lower/fb.honk`, `honkc/cg/cg_builtins_threads_bytes2.honk`),
-  and pool-relative references themselves, are implemented in honkc;
-  neither brings a shard into a new image in place (gap 13).
+  and pool-relative references themselves, are implemented in honkc.
+* `verified(abortfree)` is judged by honkc (`honkc/tc/tc_calls_extern.honk`,
+  `honkc/tc/tc_calls_funval.honk`).
 * The ELF writer (`honkc/be/obj/elf.honk`) and a64's static link show the
   shape of a freestanding link.
