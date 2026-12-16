@@ -21,7 +21,18 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 WRITERS = {"honkc/core/facts.honk", "honkc/driver/fix_evidence_run.honk", "honkc/driver/stage_facts.honk",
            "honkc/cg/cg_nodes_expr_2.honk"}
-MARK = re.compile(r"nodes\(\)\[[^\]]*\]\.(nobc|nonneg)\s*=[^=]")
+# A write of a node's flags (Node.flags: NF_NOBC and NF_NONNEG are the
+# marks) that is not nf_with of one other named bit.
+FLAGS_WRITE = re.compile(r"nodes\(\)\[[^\]]*\]\.flags\s*=(?!=)([^;]*);")
+OTHER_BIT = re.compile(r"\s*(?:core::)?nf_with\([^;]*?\.flags,\s*(?:core::)?NF_(\w+),")
+
+
+def writes_mark(text):
+    for w in FLAGS_WRITE.finditer(text):
+        o = OTHER_BIT.match(w.group(1))
+        if o is None or o.group(1) in ("NOBC", "NONNEG"):
+            return True
+    return False
 
 
 def facts(a, src, level, extra=()):
@@ -45,7 +56,7 @@ def main():
     bad = []
     for f in sorted((ROOT / "honkc").rglob("*.honk")):
         rel = str(f.relative_to(ROOT))
-        if rel not in WRITERS and "testdata" not in rel and MARK.search(f.read_text(errors="replace")):
+        if rel not in WRITERS and "testdata" not in rel and writes_mark(f.read_text(errors="replace")):
             bad.append(f"{rel}: writes a node's nobc or nonneg outside the fact table")
     want = {  # (probe, level): a line that must be there
         ("loop.honk", "-O0"): ["closed", "bce", "proven", "kept", "loop.honk:10:15"],

@@ -1,0 +1,271 @@
+// Shader entry specialization (targets §5.6). Host installations go
+// through ordinary effect lowering. A GPU copy gets hidden arguments
+// after its stage locations, in fixed push-then-storage order.
+namespace le;
+import core.core_all;
+import front.clone_kind;
+import front.clone_walk;
+import .le_state;
+import .le_rows;
+
+struct Resource {
+    name: i64 = -1, bound: i64 = -1, ty: i64 = -1, supplied: i64 = -1,
+    descriptor_set: i64 = -1, binding: i64 = -1,
+}
+struct Bindings { uniform: Resource = Resource {}, storage: Resource = Resource {}, valid: bool = false }
+
+fn resource_matches(b: Resource, arg: i64, handler: const u8[:], storage: bool, gpu: bool) -> Resource {
+    var r = b;
+    match core::Core::types()[arg].kind {
+        Generic g => {
+            let descriptor = storage && gpu;
+            let count = if descriptor {
+                3
+            } else {
+                1
+            };
+            if core::text(g.ns) != "gpu" || core::text(g.name) != handler || core::len(g.args) != count {
+                return Resource {};
+            }
+            if gpu {
+                let h = core::ns_handler(g.ns, g.name);
+                if h < 0 || !core::std_at(core::Core::handlers()[h].line) {
+                    return Resource {};
+                }
+            }
+            r.supplied = core::at(g.args, 0);
+            if descriptor {
+                r.descriptor_set = core::tyc(core::at(g.args, 1)).value_arg;
+                r.binding = core::tyc(core::at(g.args, 2)).value_arg;
+                if r.descriptor_set < 0 || r.descriptor_set > 0xffffffff || r.binding < 0 || r.binding > 0xffffffff {
+                    return Resource {};
+                }
+            }
+            return r;
+        },
+        _ => {
+            return Resource {};
+        },
+    }
+}
+
+// With no written arguments, recognize the capability bounds of the
+// original program so its generated .run() handle can use host handlers.
+fn resources(p: i64, args: core::List, gpu: bool) -> Bindings {
+    let gs = core::Core::functions()[p].generics;
+    if core::len(gs) == 0 || core::len(gs) > 2 || (core::len(args) != 0 && core::len(gs) != core::len(args)) {
+        return Bindings {};
+    }
+    var out = Bindings {};
+    for i in 0..core::len(gs) {
+        let param = core::Core::generics()[core::at(gs, i)];
+        if param.bound < 0 {
+            return Bindings {};
+        }
+        match core::Core::types()[param.bound].kind {
+            Generic g => {
+                let storage = core::text(g.name) == "ReadStorage";
+                if (!storage && core::text(g.name) != "Uniform") || core::text(g.ns) != "gpu" || core::len(g.args) != 1 {
+                    return Bindings {};
+                }
+                let e = core::ns_effect(g.ns, g.name);
+                if e < 0 || !core::std_at(core::Core::effects()[e].line) {
+                    return Bindings {};
+                }
+                var r = Resource { name: param.name, bound: param.bound, ty: core::at(g.args, 0) };
+                if core::len(args) > 0 {
+                    let handler: const u8[:] = if !gpu {
+                        core::text(g.name)
+                    } else if storage {
+                        "ReadStorageBuf"
+                    } else {
+                        "PushConst"
+                    };
+                    r = resource_matches(r, core::at(args, i), handler, storage, gpu);
+                    if r.bound < 0 {
+                        return Bindings {};
+                    }
+                }
+                if storage {
+                    if out.storage.bound >= 0 {
+                        return Bindings {};
+                    }
+                    out.storage = r;
+                } else {
+                    if out.uniform.bound >= 0 {
+                        return Bindings {};
+                    }
+                    out.uniform = r;
+                }
+            },
+            _ => {
+                return Bindings {};
+            },
+        }
+    }
+    out.valid = true;
+    return out;
+}
+
+// Keep the types on each call, including uses of an already lowered entry.
+// Array dimensions need the constant scopes available during type checking.
+fn note_resource_types(call: i64, bindings: Bindings) {
+    var pairs = core::empty();
+    for r in [bindings.uniform, bindings.storage] {
+        if r.supplied >= 0 {
+            pairs = core::push(pairs, r.ty);
+            pairs = core::push(pairs, r.supplied);
+        }
+    }
+    core::set_node_program_args(call, pairs);
+}
+
+fn bind_member(n: i64, member: i64, op: i64, bound: i64, param: i64) {
+    match core::Core::nodes()[n].kind {
+        Call c => {
+            match core::Core::nodes()[c.callee].kind {
+                Ident i => {
+                    if i.name == member {
+                        if core::node_cap_type(c.callee) >= 0 || core::len(c.args) != 0 || core::len(core::pair_list(core::ext_tyref(c.ext))) != 0 || core::ext_trailing(c.ext) >= 0 {
+                            report_at(core::node_line(n), core::intern("GPU resource access takes no arguments"));
+                        } else if param >= 0 {
+                            core::set_node_kind(n, core::NodeKind.Ident { name: core::id32(param), ns: 0, vdef: -1 });
+                        } else {
+                            core::set_node_kind(c.callee, core::NodeKind.Ident { name: core::id32(op), ns: 0, vdef: -1 });
+                            core::set_node_cap_type(c.callee, bound);
+                        }
+                        return;
+                    }
+                },
+                _ => {},
+            }
+        },
+        FnDecl d => {
+            return;
+        },
+        _ => {},
+    }
+    clone::children(n) {
+        child => bind_member(child, member, op, bound, param);
+    };
+}
+
+fn bind_resource(f: i64, r: Resource, storage: bool, gpu: bool) {
+    if r.bound < 0 {
+        return;
+    }
+    let sf = core::Core::functions()[f];
+    let cap = core::intern(if storage {
+        "gpu::ReadStorage"
+    } else {
+        "gpu::Uniform"
+    });
+    let operation: const u8[:] = if storage {
+        "slice"
+    } else {
+        "get"
+    };
+    var param = -1;
+    if gpu {
+        param = core::intern(if storage {
+            "#storage"
+        } else {
+            "#uniform"
+        });
+        let t = if storage {
+            core::const_of(core::slice_of(r.ty, sf.line))
+        } else {
+            // The entry receives a value, but U::get() is a const path.
+            // Taking an ordinary local copy still yields a writable value.
+            core::const_of(r.ty)
+        };
+        core::Core::params().push(core::Param { name: param, ty: t, default_val: -1,
+            is_var: false, is_tracked: false, line: sf.line });
+        core::Core::functions()[f].params = core::push(sf.params, core::Core::params().len - 1);
+    } else {
+        for i in 0..core::len(sf.effects) {
+            let e = core::at(sf.effects, i);
+            if core::Core::effectrefs()[e].name == r.name {
+                core::Core::effectrefs()[e].name = cap;
+                core::Core::effectrefs()[e].args = core::one(r.ty);
+            }
+        }
+    }
+    let member = core::intern(f"{core::text(r.name)}::{operation}");
+    bind_member(sf.body, member, core::intern(f"{core::text(cap)}::{operation}"), r.bound, param);
+}
+
+// A capability parameter already denotes a complete instance (§3.7).
+// Validate its uses before either target rewrites the row.
+fn resource_row(p: i64, bindings: Bindings, gpu: bool) -> bool {
+    let f = core::Core::functions()[p];
+    var uniform = false;
+    var storage = false;
+    for i in 0..core::len(f.effects) {
+        let e = core::Core::effectrefs()[core::at(f.effects, i)];
+        if e.name == bindings.uniform.name {
+            uniform = true;
+        } else if e.name == bindings.storage.name {
+            storage = true;
+        } else {
+            continue;
+        }
+        if e.absolute || core::len(e.args) != 0 || !core::is_none(e.excl_) {
+            report_at(e.line, core::intern("shader: a resource parameter must appear as a bare name in the effect row"));
+            return false;
+        }
+    }
+    if gpu && (core::len(f.effects) != core::len(f.generics)
+        || uniform != (bindings.uniform.bound >= 0) || storage != (bindings.storage.bound >= 0)) {
+        report_at(f.line, core::intern("shader: entry row must match its resource capabilities"));
+        return false;
+    }
+    return true;
+}
+
+fn resource_entry(p: i64, bindings: Bindings) -> i64 {
+    let original = core::Core::functions()[p];
+    let storage = bindings.storage;
+    let name = if storage.bound >= 0 {
+        core::intern(f"{core::text(original.name)}#read{storage.descriptor_set}_{storage.binding}")
+    } else {
+        core::intern(f"{core::text(original.name)}#push")
+    };
+    let existing = core::ns_functions(original.ns, name);
+    if core::len(existing) > 0 {
+        return core::at(existing, 0);
+    }
+    if !resource_row(p, bindings, true) {
+        return -1;
+    }
+    let node, id = clone::clone_fn(p, original.line);
+    var sf = core::Core::functions()[id];
+    sf.name = name;
+    sf.qname = core::qualified(sf.ns, name);
+    sf.generics = core::empty();
+    sf.effects = core::empty();
+    sf.push_constant = bindings.uniform.bound >= 0;
+    sf.read_set = storage.descriptor_set;
+    sf.read_binding = storage.binding;
+    core::Core::functions()[id] = sf;
+    bind_resource(id, bindings.uniform, false, true);
+    bind_resource(id, storage, true, true);
+    core::ns_add_function(sf.ns, name, id);
+    core::topdecls_push(node);
+    return id;
+}
+
+fn bind_host_uniforms(nf: i64) {
+    for p in 0..nf {
+        if !core::surface_programs_has(p) {
+            continue;
+        }
+        let bindings = resources(p, core::empty(), false);
+        if !bindings.valid || !resource_row(p, bindings, false) {
+            continue;
+        }
+        core::Core::functions()[p].generics = core::empty();
+        bind_resource(p, bindings.uniform, false, false);
+        bind_resource(p, bindings.storage, true, false);
+    }
+}

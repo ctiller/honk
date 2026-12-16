@@ -1,0 +1,187 @@
+namespace shader;
+import .abi;
+import .expr;
+import .push;
+import .storage;
+
+fn emit_function(w: Writer&, sp: i64) {
+    let fs = core::spec_at(sp);
+    var f = Function { result: result_type(w, fs.rets), rets: fs.rets };
+    f.locals.resize(core::Core::vardefs().len, 0);
+    var signature: i64[>..] = [f.result];
+    for i in 0..core::len(fs.params) {
+        signature.push(type_id(w, core::Core::vardefs()[core::at(fs.params, i)].ty));
+    }
+    let ft = intern(w, 33, signature);
+    var prefix: i64[>..] = [];
+    put(prefix, 54, [f.result, w.fn_ids[sp], 0, ft]);
+    for i in 0..core::len(fs.params) {
+        let vd = core::at(fs.params, i);
+        let arg = id(w);
+        put(prefix, 55, [signature[i + 1], arg]);
+        put(f.code, 62, [local(w, f, vd), arg]);
+    }
+    put(prefix, 248, [id(w)]);
+    let result = value(w, f, fs.body);
+    if !f.terminated {
+        if core::len(fs.rets) == 0 || (core::len(fs.rets) == 1 && scalar(core::at(fs.rets, 0)) == 0) {
+            put(f.code, 253, []);
+        } else if result > 0 {
+            put(f.code, 254, [result]);
+        } else {
+            fail(w, "shader: missing function result");
+        }
+    }
+    w.functions.append(prefix);
+    w.functions.append(f.vars);
+    w.functions.append(f.code);
+    put(w.functions, 56, []);
+}
+fn compile_in(w: Writer&, entry: i64, out: u8[>..]&) -> bool {
+    let sf = core::Core::functions()[entry];
+    if !core::contains(sf.verified_props, core::intern("abortfree")) && !core::contains(sf.verified_props, core::intern("total")) {
+        fail(w, "shader: entry requires verified(abortfree)");
+        return false;
+    }
+    if core::len(sf.specs) == 0 {
+        fail(w, "shader: entry has no checked specialization");
+        return false;
+    }
+    // As in native lowering, the first specialization is the entry root.
+    // Checking other programs in the file may add call-site specializations.
+    let sp = core::at(sf.specs, 0);
+    let fs = core::spec_at(sp);
+    w.type_ids.resize(core::Core::types().len, 0);
+    w.fn_ids.resize(core::Core::fnspecs().len, 0);
+    let entry_id = function_id(w, sp);
+    var stage = Stage.Fragment;
+    for i in 0..core::len(fs.rets) {
+        if has_position(core::at(fs.rets, i)) {
+            stage = Stage.Vertex;
+        }
+    }
+    var inputs: Leaf[>..] = [];
+    var outputs: Leaf[>..] = [];
+    var location = 0;
+    var ports = core::len(fs.params);
+    if sf.push_constant {
+        ports -= 1;
+    }
+    if sf.read_set >= 0 {
+        ports -= 1;
+    }
+    for i in 0..ports {
+        collect_ports(w, core::Core::vardefs()[core::at(fs.params, i)].ty, false, location, inputs);
+    }
+    location = 0;
+    for i in 0..core::len(fs.rets) {
+        collect_ports(w, core::at(fs.rets, i), true, location, outputs);
+    }
+    var ip: Port[>..] = [];
+    var op: Port[>..] = [];
+    for leaf in inputs {
+        ip.push(leaf.port);
+    }
+    for leaf in outputs {
+        op.push(leaf.port);
+    }
+    if !interface_valid(stage, ip, op) {
+        fail(w, "shader: invalid stage interface");
+    }
+    if w.why.len > 0 {
+        return false;
+    }
+    decorate(w, stage, inputs, false);
+    decorate(w, stage, outputs, true);
+    let main_id = id(w);
+    let void_ty = intern(w, 19, []);
+    let main_type = intern(w, 33, [void_ty]);
+    var main = Function {};
+    var args: i64[>..] = [entry_id];
+    var index = 0;
+    for i in 0..ports {
+        args.push(read_input(w, main, core::Core::vardefs()[core::at(fs.params, i)].ty, inputs, index));
+    }
+    if sf.push_constant {
+        args.push(read_push(w, main, core::Core::vardefs()[core::at(fs.params, ports)].ty));
+        if w.why.len > 0 {
+            return false;
+        }
+    }
+    if sf.read_set >= 0 {
+        let vd = core::at(fs.params, core::len(fs.params) - 1);
+        args.push(read_storage(w, main, core::Core::vardefs()[vd].ty, sf.read_set, sf.read_binding));
+        if w.why.len > 0 {
+            return false;
+        }
+    }
+    let result = instruction(w, main, 57, result_type(w, fs.rets), args);
+    index = 0;
+    for i in 0..core::len(fs.rets) {
+        let t = core::at(fs.rets, i);
+        let v = if core::len(fs.rets) == 1 {
+            result
+        } else {
+            instruction(w, main, 81, type_id(w, t), [result, i])
+        };
+        write_output(w, main, t, v, outputs, index);
+    }
+    put(w.functions, 54, [void_ty, main_id, 0, main_type]);
+    put(w.functions, 248, [id(w)]);
+    w.functions.append(main.vars);
+    w.functions.append(main.code);
+    put(w.functions, 253, []);
+    put(w.functions, 56, []);
+    var i = 0;
+    while i < w.pending.len && w.why.len == 0 {
+        emit_function(w, w.pending[i]);
+        i += 1;
+    }
+    if w.why.len > 0 {
+        return false;
+    }
+    var module: i64[>..] = [0x07230203, 0x00010300, 0, w.next, 0];
+    put(module, 17, [1]);   // Shader
+    put(module, 17, [4466]);   // SignedZeroInfNanPreserve
+    put(module, 17, [4467]);   // RoundingModeRTE
+    put(module, 10, [0x5f565053, 0x5f52484b, 0x616f6c66, 0x6f635f74, 0x6f72746e, 0x0000736c]);   // SPV_KHR_float_controls
+    put(module, 14, [0, 1]);   // Logical, GLSL450
+    var ep: i64[>..] = [if stage == Stage.Vertex {
+        0
+    } else {
+        4
+    }, main_id, 0x6e69616d, 0];
+    for leaf in inputs {
+        ep.push(leaf.variable);
+    }
+    for leaf in outputs {
+        ep.push(leaf.variable);
+    }
+    put(module, 15, ep);
+    put(module, 16, [main_id, 4461, 32]);   // SignedZeroInfNanPreserve f32
+    put(module, 16, [main_id, 4462, 32]);   // RoundingModeRTE f32
+    if stage == Stage.Fragment {
+        put(module, 16, [main_id, 7]);
+    }
+    for leaf in outputs {
+        if leaf.port.builtin == Builtin.FragDepth {
+            put(module, 16, [main_id, 12]);
+        }
+    }
+    module.append(w.annotations);
+    module.append(w.types);
+    module.append(w.globals);
+    module.append(w.functions);
+    bytes_of(module, out);
+    return true;
+}
+fn compile(entry: i64, bytes: u8[>..]&, why: u8[>..]&) -> bool {
+    var w = Writer {};
+    var out: u8[>..] = [];
+    if !compile_in(w, entry, out) {
+        why.append(w.why);
+        return false;
+    }
+    bytes.append(out);
+    return true;
+} by runtime_check()

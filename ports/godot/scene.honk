@@ -1,0 +1,774 @@
+// Retained Node2D hierarchy. IDs stay stable when nodes move. The first
+// node is the scene root. Unattached branches retain their local state.
+namespace canvas;
+import .node_2d;
+import .scene_names;
+import .control_layout;
+import .sprite_query;
+import .scene_sampler;
+import .directional;
+import .point_light;
+import .normal_map;
+import .scene_draw;
+import .scene_polygon;
+import .scene_line;
+import .scene_resources;
+import .spatial_tree;
+import .viewport_nodes;
+import .camera_selection;
+import .scroll_entry;
+import .world;
+import math;
+
+struct Branch {
+    first_material: i64 = -1, material_count: i64 = 0,
+    added: InsertionOrder = InsertionOrder {},
+    camera_slot: i64 = -1,
+    live_name: NameSlot = NameSlot {},
+    node: Node2D,
+    detached_repeat: TextureRepeat = TextureRepeat.Disabled,
+    repeat_basis: Transform2D = Transform2D {},
+    world: World = World {},
+    parent: i64 = -1, first: i64 = -1, last: i64 = -1,
+    previous: i64 = -1, next: i64 = -1, children: i64 = 0,
+}
+struct Drawing {
+    sampler_id: i64 = -1,
+    vertex: i64, vertex_end: i64, index: i64, index_end: i64, texel: i64, texel_end: i64,
+    texture_owner: i64 = -1,
+}
+// Entering the tree, explicit selection and viewport fallback issue
+// different numbers of scroll notifications before the next tick.
+enum Selection { Enter, MakeCurrent, Assigned }
+root struct SceneTree {
+    meshes: spatial::ArrayMesh[>..] = [],
+    mesh_surfaces: spatial::MeshSurface[>..] = [],
+    mesh_materials: spatial::MeshInstance3D[>..] = [],
+    mesh_points: f32[3][>..] = [],
+    mesh_positions16: u16[4][>..] = [],
+    mesh_axes: u32[>..] = [],
+    mesh_uv16: u16[2][>..] = [],
+    mesh_indices: u32[>..] = [],
+    mesh_attributes: spatial::PackedAttributes[>..] = [],
+    mesh_colors: u8[4][>..] = [],
+    mesh_uv2: f32[2][>..] = [],
+    samplers: SamplerBinding[>..] = [],
+    minimum_first: i64 = -1, minimum_last: i64 = -1,
+    atlases: AtlasTexture[>..] = [],
+    viewport_area: Area = Area {},
+    scroll: ScrollTick = ScrollTick {},
+    entering_camera: i64 = -1,
+    entry_transform: i64 = -1,
+    selection: Selection = Selection.Enter,
+    last_camera: i64 = -1,
+    current_camera: i64 = -1,
+    current_camera_3d: i64 = -1,
+    cameras_3d: i64[>..] = [],
+    camera_count_3d: i64 = 0,
+    camera_transform_pending: bool = false,
+    camera_snap: bool = false,
+    names: u8[>..] = [],
+    live_names: u8[>..] = [],
+    name_serial: u32 = 1,
+    branches: Branch[>..] = [],
+    lights: i64[>..] = [],
+    light_count: i64 = 0,
+    points: i64[>..] = [],
+    point_count: i64 = 0,
+    drawings: Drawing[>..] = [],
+    lines: LineSlot[>..] = [],
+    line_sampler: TextureSampler = TextureSampler { filter: TextureFilter.Linear, repeat: TextureRepeat.Disabled },
+    line_points: f32[2][>..] = [],
+    line_vertices: Vertex[>..] = [],
+    line_indices: u32[>..] = [],
+    gradients: LineGradient[>..] = [],
+    gradient_images: GradientImage[>..] = [],
+    stops: GradientStop[>..] = [],
+    curves: LineCurve[>..] = [],
+    knots: CurvePoint[>..] = [],
+    samples: f32[>..] = [],
+    polygons: PolygonSlot[>..] = [],
+    polygon_points: f32[2][>..] = [],
+    polygon_uv: f32[2][>..] = [],
+    polygon_colors: f32[4][>..] = [],
+    polygon_indices: i32[>..] = [],
+    polygon_ends: i64[>..] = [],
+    textures: TextureResource[>..] = [],
+    clips: Animation[>..] = [],
+    frames: AnimationFrame[>..] = [],
+    vertices: Vertex[>..] = [],
+    indices: u32[>..] = [],
+    texels: f32[4][>..] = [],
+}
+
+fn valid_spatial(scene: const SceneTree&, kind: spatial::SpatialKind) -> bool / {} {
+    if !spatial::valid_kind(kind) {
+        return false;
+    }
+    match kind {
+        Mesh m => {
+            let id = m.settings.image.texture;
+            if m.settings.mesh >= scene.meshes.len || id >= scene.textures.len {
+                return false;
+            }
+            if id >= 0 {
+                let t = scene.textures[id] by runtime_check();
+                return !t.hdr && t.atlas < 0 && t.sampler_id < 0 && t.image[1] > 0 && t.image[2] > 0;
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+fn new_node(scene: SceneTree&, node: Node2D) -> i64 / {} {
+    let player = node.player;
+    if player.animation >= 0 {
+        if player.library.first < 0 || player.library.end > scene.clips.len
+            || player.animation < player.library.first || player.animation >= player.library.end {
+            return -1;
+        }
+        let clip = scene.clips[player.animation] by runtime_check();
+        if clip.first < 0 || clip.count < 0 || clip.count > (scene.frames.len - clip.first by runtime_check())
+            || player.frame < 0 || player.frame >= max(1, clip.count) {
+            return -1;
+        }
+    }
+    if node.drawing < -1 || node.drawing >= scene.drawings.len
+        || node.name_start < 0 || node.name_len < 0 || node.name_len > (scene.names.len - node.name_start by runtime_check())
+        || node.order.z < -4096 || node.order.z > 4096 {
+        return -1;
+    }
+    var name: u8[>..] = [];
+    if !copy_name(scene.names[node.name_start..node.name_start + node.name_len] by runtime_check(), name, true) {
+        return -1;
+    }
+    var retained = node;
+    retained.world_invalid = true;
+    match node.effect {
+        Spatial state => {
+            if !valid_spatial(scene, state.settings.kind) {
+                return -1;
+            }
+        },
+        Line l => {
+            if l.slot < 0 || l.slot >= scene.lines.len || (scene.lines[l.slot] by runtime_check()).node != scene.branches.len
+                || node.texture_id < -1 || node.texture_id >= scene.textures.len || player.animation >= 0 {
+                return -1;
+            }
+        },
+        Polygon p => {
+            if p.slot < 0 || p.slot >= scene.polygons.len || (scene.polygons[p.slot] by runtime_check()).node != scene.branches.len
+                || node.texture_id < -1 || node.texture_id >= scene.textures.len || player.animation >= 0 {
+                return -1;
+            }
+        },
+        Point l => {
+            if node.texture_id < -1 || node.texture_id >= scene.textures.len {
+                return -1;
+            }
+        },
+        Sprite s => {
+            if !valid_sprite(s.settings) || node.texture_id < -1 || node.texture_id >= scene.textures.len || player.animation >= 0 {
+                return -1;
+            }
+        },
+        Parallax state => {
+            var p = normalize_parallax(state.settings);
+            p.pending = true;
+            retained.effect = CanvasEffect.Parallax { settings: p };
+        },
+        Layer l => {
+            if node.drawing >= 0 || player.animation >= 0 {
+                return -1;
+            }
+        },
+        Camera c => {
+            if !valid_zoom(c.settings.zoom) {
+                return -1;
+            }
+            if scene.branches.len == 0 && c.settings.enabled {
+                scene.current_camera = 0;
+            }
+        },
+        _ => {},
+    }
+    let id = scene.branches.len;
+    scene.branches.push(Branch { node: retained });
+    if name.len > 0 {
+        store_name(scene, id, name);
+    }
+    if id == 0 {
+        if node.name_len == 0 {
+            assign_child_name(scene, -1, id, false);
+        }
+        enter_viewport_node(scene, id);
+    }
+    return id;
+}
+fn valid_node(scene: const SceneTree&, id: i64) -> bool / {} {
+    id >= 0 && id < scene.branches.len
+}
+fn in_tree(scene: const SceneTree&, id: i64) -> bool / {} {
+    var p = id;
+    while p > 0 {
+        p = (scene.branches[p] by runtime_check()).parent;
+    }
+    return p == 0;
+}
+fn camera_enabled(scene: const SceneTree&, id: i64) -> bool / {} {
+    match (scene.branches[id] by runtime_check()).node.effect {
+        Camera c => c.settings.enabled,
+        _ => false,
+    }
+}
+
+// Next node in depth-first order without allocating a traversal stack.
+fn next_in_subtree(scene: const SceneTree&, root_id: i64, current: i64, insertion_order: bool = false) -> i64 / {} {
+    var id = current;
+    let node = scene.branches[id] by runtime_check();
+    let child = if insertion_order {
+        node.added.first
+    } else {
+        node.first
+    };
+    if child >= 0 {
+        return child;
+    }
+    while id != root_id {
+        let branch = scene.branches[id] by runtime_check();
+        let next = if insertion_order {
+            branch.added.next
+        } else {
+            branch.next
+        };
+        if next >= 0 {
+            return next;
+        }
+        id = branch.parent;
+    }
+    return -1;
+}
+
+// Viewport camera groups are ordered by tree position, independently
+// of visibility and drawing order. Walk just the entering subtree.
+fn first_camera(scene: const SceneTree&, root_id: i64) -> i64 / {} {
+    if !valid_node(scene, root_id) {
+        return -1;
+    }
+    var id = root_id;
+    while id >= 0 {
+        if camera_enabled(scene, id) {
+            return id;
+        }
+        id = next_in_subtree(scene, root_id, id);
+    }
+    return -1;
+}
+fn make_current(scene: SceneTree&, id: i64) -> bool / { TransformMath } {
+    if !valid_node(scene, id) || !camera_enabled(scene, id) || !in_tree(scene, id) {
+        return false;
+    }
+    scene.current_camera = id;
+    scene.selection = Selection.MakeCurrent;
+    // make_current forces a scroll update even on the current camera.
+    match (scene.branches[id] by runtime_check()).node.effect {
+        Camera c => {
+            let motion = c.settings.motion;
+            if motion.initialized {
+                scene.selection = Selection.Assigned;
+                return advance_camera(scene, motion.size[0], motion.size[1], motion.delta);
+            }
+        },
+        _ => {},
+    }
+    return true;
+}
+fn clear_current(scene: SceneTree&, id: i64) -> bool / {} {
+    if id < 0 || scene.current_camera != id {
+        return false;
+    }
+    scene.current_camera = first_camera(scene, 0);
+    scene.selection = Selection.Assigned;
+    return true;
+}
+// Each settings edit corresponds to one setter. Zoom also updates the
+// scroll when the assigned value is unchanged.
+fn set_camera(scene: SceneTree&, id: i64, camera: Camera2D, zoom_write: bool = false) -> bool / { TransformMath } {
+    if !valid_node(scene, id) || !valid_zoom(camera.zoom) {
+        return false;
+    }
+    var settings = camera;
+    match (scene.branches[id] by runtime_check()).node.effect {
+        Camera c => {
+            let old = c.settings;
+            settings.motion = old.motion;
+            // A fixed anchor defers drag offsets until centered tracking
+            // resumes. Restoring the previous value is still a write.
+            for i in 0..2 {
+                if settings.drag_offset[i] != old.drag_offset[i] {
+                    settings.motion.offset_pending[i] = true;
+                }
+            }
+            if settings.ignore_rotation && !old.ignore_rotation {
+                settings.motion.angle = 0.0;
+            }
+            let integrate = settings.anchor != old.anchor || settings.limit_enabled != old.limit_enabled
+                || settings.limit_smoothing_enabled != old.limit_smoothing_enabled;
+            let update = integrate || zoom_write || settings.zoom != old.zoom || settings.offset != old.offset
+                || settings.ignore_rotation != old.ignore_rotation || settings.drag_offset != old.drag_offset
+                || settings.lower != old.lower || settings.upper != old.upper;
+            if update && scene.current_camera == id && old.motion.initialized {
+                let size = old.motion.size;
+                camera_step(scene, settings, size[0], size[1], old.motion.delta);
+                // Several setters scroll immediately but restore the position
+                // accumulator for the next tick. The displayed view stays put.
+                if !integrate {
+                    settings.motion.smoothed = old.motion.smoothed;
+                }
+            }
+        },
+        _ => {
+            return false;
+        },
+    }
+    scene.branches[id].node.effect = CanvasEffect.Camera { settings: settings };
+    if !camera.enabled && scene.current_camera == id {
+        scene.current_camera = first_camera(scene, 0);
+        scene.selection = Selection.Assigned;
+    } else if camera.enabled && scene.current_camera < 0 && in_tree(scene, id) {
+        return make_current(scene, id);
+    }
+    return true;
+}
+// Deliver a scroll notification before computing the next camera
+// transform. The camera can itself descend from a scrolling node.
+fn camera_step(scene: SceneTree&, camera: Camera2D&, width: u32, height: u32, delta: f32,
+    reset_position: bool = false) / { TransformMath } {
+    let id = scene.current_camera;
+    let world = global_transform(scene, id);
+    camera.motion = step_camera(camera, world, width, height, delta, reset_position);
+    let center = camera_view(camera, world, width, height).center;
+    var parent = (scene.branches[id] by runtime_check()).parent;
+    while parent >= 0 {
+        let branch = scene.branches[parent] by runtime_check();
+        if is_layer(branch.node) {
+            break;
+        }
+        if scroll_node(scene.branches[parent].node, [width, height], scene.camera_snap, 0.0, true, center) {
+            scene.camera_transform_pending = !camera.position_smoothing_enabled;
+        }
+        parent = branch.parent;
+    }
+}
+fn advance_camera(scene: SceneTree&, width: u32, height: u32, delta: f32, flush_entry: bool = true) -> bool / { TransformMath } {
+    let id = scene.current_camera;
+    if id < 0 || !is_finite(delta) || delta < 0.0 {
+        return false;
+    }
+    activate_camera(scene, width, height, delta, flush_entry);
+    match (scene.branches[id] by runtime_check()).node.effect {
+        Camera c => {
+            var camera = c.settings;
+            camera_step(scene, camera, width, height, delta);
+            scene.branches[id].node.effect = CanvasEffect.Camera { settings: camera };
+            return true;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+// A static camera also reads and caches its ancestors' world transforms.
+fn current_view(scene: SceneTree&, width: u32, height: u32) -> CameraView / { TransformMath } {
+    let id = scene.current_camera;
+    if id >= 0 {
+        match (scene.branches[id] by runtime_check()).node.effect {
+            Camera c => {
+                if c.settings.motion.initialized {
+                    return camera_view(c.settings, Transform2D {}, width, height);
+                }
+                return camera_view(c.settings, global_transform(scene, id), width, height);
+            },
+            _ => {},
+        }
+    }
+    return CameraView {};
+}
+
+fn can_attach(scene: const SceneTree&, parent: i64, id: i64) -> bool / {} {
+    if !valid_node(scene, parent) || !valid_node(scene, id) || id == 0 {
+        return false;
+    }
+    if (scene.branches[id] by runtime_check()).first < 0 {
+        return parent != id;
+    }
+    var p = parent;
+    while p >= 0 {
+        if p == id {
+            return false;
+        }
+        p = (scene.branches[p] by runtime_check()).parent;
+    }
+    return true;
+}
+fn link_before(scene: SceneTree&, parent: i64, id: i64, next: i64, moving: bool = false) / {} {
+    if !moving {
+        append_child_link(scene, parent, id);
+    }
+    let previous = if next < 0 {
+        (scene.branches[parent] by runtime_check()).last
+    } else {
+        (scene.branches[next] by runtime_check()).previous
+    };
+    scene.branches[id]⚠️.parent = parent;
+    scene.branches[id].next = next;
+    scene.branches[id].previous = previous;
+    if previous < 0 {
+        scene.branches[parent]⚠️.first = id;
+    } else {
+        scene.branches[previous]⚠️.next = id;
+    }
+    if next < 0 {
+        scene.branches[parent]⚠️.last = id;
+    } else {
+        scene.branches[next]⚠️.previous = id;
+    }
+    scene.branches[parent]⚠️.children += 1; by runtime_check()
+    if scene.current_camera < 0 {
+        let entering = first_camera(scene, id);
+        if entering >= 0 && in_tree(scene, parent) {
+            scene.current_camera = entering;
+            scene.selection = Selection.Enter;
+        }
+    }
+}
+// Tree entry refreshes scroll even if the camera did not move.
+// A sibling reorder is not tree entry. Reparent with keep-global
+// restores the moved node's transform after its entry notification.
+fn enter_scroll(scene: SceneTree&, id: i64, preserve: bool) / {} {
+    // Parenting a detached CanvasItem invalidates only that item.
+    // Descendants receive notifications once they enter the tree.
+    if !in_tree(scene, id) {
+        (scene.branches[id] by runtime_check()).node.world_invalid = true;
+        let parent = control_parent_area(scene, scene.branches[id].parent);
+        walk_controls(scene, id, Area { rtl: parent.rtl }, LayoutPass.Relink);
+        return;
+    }
+    var current = id;
+    while current >= 0 {
+        let branch = scene.branches[current] by runtime_check();
+        scene.branches[current].node.world_invalid = true;
+        match branch.node.effect {
+            Spatial state => {
+                var n = state.settings;
+                n.invalid = true;
+                if n.top_level && spatial::has_node(scene, branch.parent) {
+                    if n.pending == spatial::Pending.Matrix || n.pending == spatial::Pending.Entry {
+                        n.pending = spatial::Pending.Entry;
+                    } else {
+                        n.pending = spatial::Pending.Components;
+                    }
+                }
+                scene.branches[current].node.effect = CanvasEffect.Spatial { settings: n };
+            },
+            Line line => {
+                let slot = line.slot;
+                if (scene.lines[slot] by runtime_check()).rebaked {
+                    scene.lines[slot].redraw = true;
+                }
+            },
+            Gui state => {
+                var c = state.settings;
+                c.layout_pending = true;
+                scene.branches[current].node.effect = CanvasEffect.Gui { settings: c };
+            },
+            Parallax state => {
+                if current != id || !preserve {
+                    var p = state.settings;
+                    p.pending = true;
+                    scene.branches[current].node.effect = CanvasEffect.Parallax { settings: p };
+                }
+            },
+            _ => {},
+        }
+        enter_viewport_node(scene, current);
+        current = next_in_subtree(scene, id, current, true);
+    }
+}
+fn add_child(scene: SceneTree&, parent: i64, id: i64, force_readable_name: bool = false) -> bool / {} {
+    if !can_attach(scene, parent, id) || (scene.branches[id] by runtime_check()).parent >= 0 {
+        return false;
+    }
+    assign_child_name(scene, parent, id, force_readable_name);
+    link_before(scene, parent, id, -1);
+    enter_scroll(scene, id, false);
+    return true;
+}
+fn remove_child(scene: SceneTree&, parent: i64, id: i64) -> bool / {} {
+    unlink_child(scene, parent, id, false)
+}
+fn unlink_child(scene: SceneTree&, parent: i64, id: i64, moving: bool) -> bool / {} {
+    if !valid_node(scene, parent) || !valid_node(scene, id) {
+        return false;
+    }
+    let child = scene.branches[id] by runtime_check();
+    if child.parent != parent {
+        return false;
+    }
+    if !moving {
+        if in_tree(scene, parent) {
+            remember_repeat(scene, id, parent);
+            exit_viewport_nodes(scene, id);
+        }
+        remove_child_link(scene, parent, id);
+    }
+    if child.previous < 0 {
+        scene.branches[parent]⚠️.first = child.next;
+    } else {
+        scene.branches[child.previous]⚠️.next = child.next;
+    }
+    if child.next < 0 {
+        scene.branches[parent]⚠️.last = child.previous;
+    } else {
+        scene.branches[child.next]⚠️.previous = child.previous;
+    }
+    scene.branches[parent]⚠️.children -= 1; by runtime_check()
+    scene.branches[id].parent = -1;
+    scene.branches[id].previous = -1;
+    scene.branches[id].next = -1;
+    if !moving {
+        let pass = if in_tree(scene, parent) {
+            LayoutPass.Exit
+        } else {
+            LayoutPass.Relink
+        };
+        walk_controls(scene, id, Area {}, pass);
+    }
+    if !moving && scene.current_camera >= 0 && !in_tree(scene, scene.current_camera) {
+        scene.current_camera = first_camera(scene, 0);
+        scene.entering_camera = -1;
+        scene.entry_transform = -1;
+        scene.selection = Selection.Assigned;
+    }
+    return true;
+}
+fn move_child(scene: SceneTree&, parent: i64, id: i64, index: i64) -> bool / {} {
+    if !valid_node(scene, parent) {
+        return false;
+    }
+    let count = (scene.branches[parent] by runtime_check()).children;
+    let target = if index < 0 {
+        (count + index by runtime_check())
+    } else {
+        index
+    };
+    let current = scene.current_camera;
+    let selection = scene.selection;
+    if target < 0 || target > count || !unlink_child(scene, parent, id, true) {
+        return false;
+    }
+    var next = scene.branches[parent].first;
+    for i in 0..target {
+        if next < 0 {
+            break;
+        }
+        next = (scene.branches[next] by runtime_check()).next;
+    }
+    link_before(scene, parent, id, next, true);
+    scene.current_camera = current;
+    scene.selection = selection;
+    return true;
+}
+
+fn reparent(scene: SceneTree&, id: i64, parent: i64, keep_global_transform: bool = true) -> bool / { TransformMath } {
+    if !can_attach(scene, parent, id) {
+        return false;
+    }
+    let old_parent = (scene.branches[id] by runtime_check()).parent;
+    if old_parent < 0 {
+        return false;
+    }
+    if spatial::has_node(scene, id) {
+        return spatial::reparent(scene, id, parent, keep_global_transform);
+    }
+    var local = scene.branches[id].node.item.transform;
+    var world = Transform2D {};
+    let preserve = keep_global_transform && !is_layer(scene.branches[id].node);
+    let attached = in_tree(scene, parent);
+    if preserve {
+        // Control.set_global_position uses the canvas parent registered
+        // on tree entry. A detached Control has no such parent.
+        let basis = if !attached && is_control(scene.branches[id].node) {
+            Transform2D {}
+        } else {
+            global_transform(scene, parent)
+        };
+        let inverse, ok = affine_inverse(basis);
+        if !ok {
+            return false;
+        }
+        world = global_transform(scene, id);
+        local = compose(inverse, world);
+    }
+    if old_parent != parent {
+        if !remove_child(scene, old_parent, id) {
+            return false;
+        }
+        assign_child_name(scene, parent, id, false);
+        link_before(scene, parent, id, -1);
+        enter_scroll(scene, id, preserve);
+    }
+    if preserve {
+        // Let children see intermediate fit sizes during tree entry
+        // before set_global_position rewrites the parent's offsets.
+        let tick = reparent_tick(scene, id);
+        let activate = attached && old_parent != parent && tick.width > 0;
+        if attached && old_parent != parent && (activate || is_control((scene.branches[id] by runtime_check()).node)) {
+            let area = scene.viewport_area;
+            walk_controls(scene, 0, area, LayoutPass.Arrange);
+        }
+        if activate {
+            activate_scroll(scene, tick);
+            let inverse, ok = affine_inverse(global_transform(scene, parent));
+            if !ok {
+                return false;
+            }
+            local = compose(inverse, world);
+        }
+        match (scene.branches[id] by runtime_check()).node.effect {
+            Gui g => {
+                var c = g.settings;
+                if !attached {
+                    c.rtl = is_layout_rtl(scene, id);
+                }
+                let shift = pivot_translation(c, scene.branches[id].node.item.transform);
+                control_rect(c, [local.origin[0] - shift[0], local.origin[1] - shift[1]], c.size);
+                apply_control(scene.branches[id].node, c);
+            },
+            _ => {
+                set_transform(scene.branches[id].node, local);
+            },
+        }
+    }
+    return true;
+}
+
+// After updating the camera, supply zero delta on entry or for an edit,
+// and the elapsed time on each process tick. Detached nodes stay frozen.
+fn advance_parallax(scene: SceneTree&, viewport: Viewport, width: u32, height: u32, delta: f32) -> bool / { TransformMath } {
+    if !is_finite(delta) || delta < 0.0 || width == 0 || height == 0 || scene.branches.len == 0 {
+        return false;
+    }
+    let view = current_view(scene, width, height);
+    scroll_nodes(scene, viewport, width, height, delta, scene.current_camera >= 0, view.center);
+    return true;
+}
+fn scroll_nodes(scene: SceneTree&, viewport: Viewport, width: u32, height: u32, delta: f32,
+    notify: bool, center: f32[2]) / { TransformMath } {
+    scene.camera_snap = viewport.snap_2d_transforms_to_pixel;
+    var id = 0;
+    while id >= 0 {
+        let changed = scroll_node((scene.branches[id] by runtime_check()).node, [width, height], scene.camera_snap, delta, notify, center);
+        id = next_in_subtree(scene, 0, id);
+    }
+}
+// Supply the unsnapped world canvas in frame.view and the viewport
+// dimensions for following layers. render_scene supplies both.
+fn snapshot(scene: const SceneTree&, frame: Tree&, width: u32 = 0, height: u32 = 0) -> bool {
+    if scene.branches.len == 0 || frame.nodes.len != 0 || frame.samplers.len != 0 {
+        return false;
+    }
+    frame.samplers.append(scene.samplers);
+    // Only the first visible user of an image copies its texels into
+    // this frame. Tree order can change independently of drawing order.
+    var offsets: i64[>..] = [];
+    offsets.resize(scene.drawings.len, -1) by runtime_check();
+    let area = if width == 0 || height == 0 {
+        scene.viewport_area
+    } else {
+        viewport_bounds(scene, width, height)
+    };
+    frame.extent = area.size;
+    var stack: PendingNode[>..] = [PendingNode { id: 0, parent: -1, area: area }];
+    var active = false;
+    let view = frame.view;
+    frame.view = snap_canvas(view, frame.viewport, width, height);
+    while stack.len > 0 {
+        let visit = stack.pop();
+        let branch = scene.branches[visit.id] by runtime_check();
+        var node = branch.node;
+        // CanvasModulate enters the canvas through tree visibility alone.
+        // Neither a layer mask nor alpha culling affects its membership.
+        let visible = node.item.visible && (visit.visible || is_layer(node));
+        let child_area = arrange_node(node, visit.area, area, visible, true);
+        var parent = -1;
+        match node.effect {
+            Layer l => {
+                let view_layer = render_layer(l.settings, node.item.transform, view, frame.viewport, width, height);
+                let key = CanvasKey { layer: l.settings.layer, sibling: visit.sibling, serial: visit.id };
+                parent = begin_layer(frame, key, view_layer, visible);
+            },
+            Modulate m => {
+                if visible {
+                    let layer = if visit.parent < 0 {
+                        -1
+                    } else {
+                        (frame.nodes[visit.parent] by runtime_check()).layer
+                    };
+                    if layer < 0 && !active {
+                        frame.modulation = m.color;
+                        active = true;
+                    } else if layer >= 0 && !(frame.layers[layer] by runtime_check()).modulated {
+                        let slot = (frame.layers[layer] by runtime_check()).slot;
+                        frame.texels[slot as i64 - 1]⚠️ = m.color;
+                        frame.layers[layer].modulated = true;
+                    }
+                }
+            },
+            _ => {},
+        }
+        if !is_layer(node) {
+            parent = snapshot_item(scene, frame, offsets, visit.parent, node, visit.id);
+        }
+        if parent < 0 {
+            return false;
+        }
+        var child = branch.last;
+        var sibling = branch.children;
+        while child >= 0 {
+            sibling -= 1; by runtime_check()
+            stack.push(PendingNode { id: child, parent: parent, visible: visible, sibling: sibling, area: child_area });
+            child = (scene.branches[child] by runtime_check()).previous;
+        }
+    }
+    frame.mapped = (scene.light_count > 0 || scene.point_count > 0) && has_normals(frame);
+    return pack_lights(scene, frame, view, width, height) && pack_points(scene, frame, offsets, view, width, height)
+        && (!frame.mapped || pack_normals(scene, frame, offsets));
+}
+fn publish_repeat(branch: Branch&, basis: Transform2D) / {} {
+    branch.repeat_basis = basis;
+}
+fn publish_sampler(binding: SamplerBinding&, modes: u32[11]) / {} {
+    binding.modes = modes;
+}
+fn render_scene(shaders: Shaders, scene: excl SceneTree&, viewport: Viewport, width: u32, height: u32,
+    pixels: append u8[>..]&) -> graphics::Outcome / { graphics::Graphics, TransformMath, ColorMath } {
+    finish_camera(scene);
+    flush_minimums(scene, width, height);
+    let view = current_view(scene, width, height);
+    var frame = Tree { viewport: viewport, view: view.transform };
+    if !flush_line_redraws(excl scene, viewport) || !snapshot(scene, frame, width, height) {
+        return graphics::Outcome { status: graphics::Status.InvalidGeometry };
+    }
+    let result = render_tree(shaders, frame, width, height, pixels);
+    if result.status == graphics::Status.Ok {
+        for binding, i in frame.samplers {
+            publish_sampler(scene.samplers[i] by runtime_check(), binding.modes);
+        }
+        for update in frame.repeat_updates {
+            publish_repeat(scene.branches[update.branch] by runtime_check(), update.basis);
+        }
+    }
+    result
+}

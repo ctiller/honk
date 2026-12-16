@@ -1,0 +1,385 @@
+namespace tscn;
+import .scene_text;
+import .png;
+import os;
+
+// A project can come from disk, a pack, or an in-memory test fixture.
+// The loader resolves paths before dispatching a request.
+capability Resources {
+    fn read(path: const u8[:], out: append u8[>..]&) -> bool;
+}
+fn valid_component(part: const u8[:]) -> bool / {} {
+    if part.len == 0 || part[part.len - 1] == ' ' || part[part.len - 1] == '.' {
+        return false;
+    }
+    for c in part {
+        if c < 32 || c == '\\' || c == ':' {
+            return false;
+        }
+    }
+    return true;
+}
+fn valid_path(path: const u8[:]) -> bool / {} {
+    if path.len <= 6 || path[..6] != "res://" || path[path.len - 1] == '/' {
+        return false;
+    }
+    for part in split(path[6..], '/') {
+        if !valid_component(part) {
+            return false;
+        }
+    }
+    return true;
+}
+handler Project(directory: const u8[:]) for Resources {
+    fn read(path: const u8[:], out: append u8[>..]&) -> bool {
+        if !valid_path(path) {
+            return false;
+        }
+        var filename: u8[>..] = [];
+        filename.append(directory) by runtime_check();
+        filename.append("/") by runtime_check();
+        filename.append(path[6..]) by runtime_check();
+        match Fs::read_file(filename) {
+            Ok v => {
+                out.append(v.value) by runtime_check();
+                return true;
+            },
+            Err e => {
+                return false;
+            },
+        }
+    }
+}
+
+// Godot's default RGBA8 import fills RGB at transparent borders so
+// linear filtering does not pull in unrelated colors. Only pixels above
+// the threshold can donate, so updating the others in place is safe.
+fn fix_alpha_edges(pixels: f32[4][:], width: i64, height: i64) / {} {
+    let threshold = 20.0f32 / 255.0f32;
+    for y in 0..height {
+        for x in 0..width {
+            let index = y * width + x by runtime_check();
+            let alpha = (pixels[index] by runtime_check())[3];
+            if alpha >= threshold {
+                continue;
+            }
+            var best = 33;
+            var source = index;
+            for row in max(0, y - 4)..min(height, y + 5 by runtime_check()) {
+                for col in max(0, x - 4)..min(width, x + 5 by runtime_check()) {
+                    let dx = x - col by runtime_check();
+                    let dy = y - row by runtime_check();
+                    let dist = dx * dx + dy * dy by runtime_check();
+                    let candidate = row * width + col by runtime_check();
+                    if dist < best && (pixels[candidate] by runtime_check())[3] >= threshold {
+                        source = candidate;
+                        best = dist;
+                    }
+                }
+            }
+            let color = pixels[source] by runtime_check();
+            pixels[index] = [color[0], color[1], color[2], alpha];
+        }
+    }
+}
+
+// Only offsets survive a recursive load. Each document restores the
+// scratch lengths on return, including error paths.
+root struct Scratch { bytes: u8[>..] = [], refs: External[>..] = [], locals: LocalResource[>..] = [] }
+// Canonicalize before cache lookup so aliases share values and cycles
+// are detected before a second read. Never pop the project root.
+fn request(packed: PackedScene&, source: const u8[:], hint: Kind) -> Result / {} {
+    if source.len <= 6 || source[..6] != "res://" {
+        return Result { error: Error.Path };
+    }
+    var path: u8[>..] = [];
+    path.append("res://");
+    for part in split(source[6..], '/') {
+        if part.len == 0 || part == "." {
+            continue;
+        }
+        if part == ".." {
+            if path.len == 6 {
+                return Result { error: Error.Path };
+            }
+            var end = path.len;
+            while end > 6 && path[end - 1] != '/' {
+                end -= 1;
+            }
+            path.resize(max(6, end - 1)) by runtime_check();
+        } else {
+            if !valid_component(part) {
+                return Result { error: Error.Path };
+            }
+            if path.len > 6 {
+                path.push('/');
+            }
+            path.append(part);
+        }
+    }
+    if path.len == 6 {
+        return Result { error: Error.Path };
+    }
+    // A Texture2D can refer to an imported PNG or a text resource.
+    // Classify the normalized filename, preserving its case for reads.
+    let kind = if hint == Kind.Texture && text_resource(path) {
+        Kind.Resource
+    } else {
+        hint
+    };
+    for file, i in packed.files {
+        if text(packed, file.path) == path {
+            if file.kind != kind {
+                return Result { error: Error.Reference, file: i };
+            }
+            if !file.ready {
+                return Result { error: Error.Cycle, file: i };
+            }
+            return Result { file: i };
+        }
+    }
+    let id = packed.files.len;
+    if id >= 65536 {
+        return Result { error: Error.Limit };
+    }
+    let name = store(packed, path);
+    packed.files.push(Asset { path: name, kind: kind });
+    return Result { file: id };
+}
+fn accepts(asset: Asset, packed: const PackedScene&, hint: const u8[:]) -> bool / {} {
+    if asset.kind != Kind.Resource || hint == "Resource" {
+        return true;
+    }
+    if hint == "Texture2D" {
+        match asset.value {
+            Texture t => {
+                return true;
+            },
+            _ => {
+                return false;
+            },
+        }
+    }
+    let kind = text(packed, asset.class_name);
+    return kind == hint || (hint == "Material" && kind == "CanvasItemMaterial")
+        || (kind == "StandardMaterial3D" && (hint == "Material" || hint == "BaseMaterial3D"))
+        || (primitive_type(kind) && (hint == "Mesh" || hint == "PrimitiveMesh"))
+        || (kind == "ArrayMesh" && hint == "Mesh")
+        || (kind == "QuadMesh" && hint == "PlaneMesh");
+}
+fn text_resource(path: const u8[:]) -> bool / {} {
+    if path.len < 5 {
+        return false;
+    }
+    var extension: u8[5] = [0; 5];
+    for c, i in path[path.len - 5..] {
+        extension[i]⚠️ = c;
+    }
+    to_lower(extension);
+    return extension[..] == ".tres";
+}
+fn dependency(packed: PackedScene&, id: i64, h: Header) -> Result / {} {
+    let hint = h.type_name;
+    var kind = Kind.Resource;
+    if hint == "PackedScene" {
+        kind = Kind.Scene;
+    } else if hint == "Texture2D" {
+        kind = Kind.Texture;
+    } else if hint != "Resource" && hint != "Material" && hint != "CanvasItemMaterial"
+        && hint != "CanvasTexture" && hint != "AtlasTexture" && hint != "GradientTexture1D"
+        && hint != "GradientTexture2D" && hint != "Curve" && hint != "Gradient" && hint != "SpriteFrames"
+        && hint != "BaseMaterial3D" && hint != "StandardMaterial3D"
+        && hint != "Mesh" && hint != "ArrayMesh" && hint != "PrimitiveMesh" && !primitive_type(hint) {
+        return Result { error: Error.Unsupported, file: id };
+    }
+    var path: u8[>..] = [];
+    if h.path.len == 0 || h.path[0] == '/' {
+        return Result { error: Error.Path, file: id };
+    }
+    if h.path.len < 6 || h.path[..6] != "res://" {
+        let source = text(packed, (packed.files[id] by runtime_check()).path);
+        var base = source.len;
+        while (source[base - 1] by runtime_check()) != '/' {
+            base -= 1;
+        }
+        path.append(source[..base]);
+    }
+    path.append(h.path);
+    return request(packed, path, kind);
+}
+fn load_file(packed: PackedScene&, scratch: excl Scratch&, id: i64, depth: i64) -> Result / { Resources, canvas::TransformMath, canvas::ColorMath, ResourceNumbers } {
+    let file = packed.files[id] by runtime_check();
+    if file.ready {
+        return Result { file: id };
+    }
+    if depth > 64 {
+        return Result { error: Error.Limit, file: id };
+    }
+    let start = scratch.bytes.len;
+    let refs = scratch.refs.len;
+    let locals = scratch.locals.len;
+    defer {
+        scratch.bytes.resize(start) by runtime_check();
+        scratch.refs.resize(refs) by runtime_check();
+        scratch.locals.resize(locals) by runtime_check();
+    }
+    if !Resources::read(text(packed, file.path), scratch.bytes) {
+        return Result { error: Error.Missing, file: id };
+    }
+    if file.kind == Kind.Texture {
+        let first = packed.pixels.len;
+        let width, height = png::decode(scratch.bytes[start..] by runtime_check(), packed.pixels);
+        if width == 0 {
+            return Result { error: Error.Image, file: id };
+        }
+        // Grayscale and grayscale-alpha are L8/LA8 in the importer.
+        let kind = scratch.bytes[start + 25] by runtime_check();
+        if kind != 0 && kind != 4 {
+            fix_alpha_edges(packed.pixels[first..] by runtime_check(), width, height);
+        }
+        packed.files[id].first = first;
+        packed.files[id].end = packed.pixels.len;
+        packed.files[id].width = width;
+        packed.files[id].height = height;
+    } else {
+        // A recursive read can relocate scratch.bytes. Keep string offsets
+        // of the resource class and each dependency's declared type.
+        var class_name = Text {};
+        var pos = start;
+        var line: i64 = 1;
+        var first: i64 = -1;
+        loop {
+            var next: i64 = -1;
+            var hint = Text {};
+            {
+                var r = Cursor { data: scratch.bytes, pos: pos, line: line };
+                if pos == start {
+                    if r.data.len - start >= 3 && (r.data[start] by runtime_check()) == 239 && (r.data[start + 1] by runtime_check()) == 187 && (r.data[start + 2] by runtime_check()) == 191 {
+                        r.pos += 3; by runtime_check()
+                    }
+                    let doc = header(r);
+                    if r.bad {
+                        return Result { error: Error.Syntax, file: id, line: r.line };
+                    }
+                    if file.kind == Kind.Resource {
+                        if doc.tag != "gd_resource" || doc.type_name.len == 0 {
+                            return Result { error: Error.Syntax, file: id, line: r.line };
+                        }
+                        class_name = store(packed, doc.type_name);
+                    } else if doc.tag != "gd_scene" {
+                        return Result { error: Error.Syntax, file: id, line: r.line };
+                    }
+                    if doc.format != 3 && doc.format != 4 {
+                        return Result { error: Error.Unsupported, file: id, line: r.line };
+                    }
+                }
+                skip(r);
+                if r.pos == r.data.len {
+                    break;
+                }
+                let h = header(r);
+                if r.bad {
+                    return Result { error: Error.Syntax, file: id, line: r.line };
+                }
+                if h.tag == "ext_resource" {
+                    if first >= 0 || h.id.len == 0 || h.path.len == 0 {
+                        return Result { error: Error.Syntax, file: id, line: r.line };
+                    }
+                    if lookup(packed, scratch.refs[refs..] by runtime_check(), h.id) >= 0 {
+                        return Result { error: Error.Duplicate, file: id, line: r.line };
+                    }
+                    hint = store(packed, h.type_name);
+                    let result = dependency(packed, id, h);
+                    if result.error != Error.Ok {
+                        return result;
+                    }
+                    next = result.file;
+                    scratch.refs.push(External { id: store(packed, h.id), file: next });
+                } else if h.tag == "sub_resource" {
+                    if first >= 0 || h.id.len == 0 {
+                        return Result { error: Error.Syntax, file: id, line: r.line };
+                    }
+                    let error = parse_local(r, packed, id, scratch.refs[refs..] by runtime_check(), h.id, h.type_name, scratch.locals, locals);
+                    if error != Error.Ok {
+                        return Result { error: error, file: id, line: r.line };
+                    }
+                } else if h.tag == "resource" && file.kind == Kind.Resource {
+                    // The main value has no local ID. Promote it to the
+                    // file cache before this document's IDs go out of scope.
+                    var kind: u8[>..] = [];
+                    kind.append(text(packed, class_name));
+                    let error = parse_local(r, packed, id, scratch.refs[refs..] by runtime_check(), "", kind, scratch.locals, locals);
+                    if error != Error.Ok {
+                        return Result { error: error, file: id, line: r.line };
+                    }
+                    skip(r);
+                    if r.bad || r.pos != r.data.len {
+                        return Result { error: Error.Syntax, file: id, line: r.line };
+                    }
+                    packed.files[id]⚠️.class_name = class_name;
+                    packed.files[id].value = (scratch.locals[scratch.locals.len - 1] by runtime_check()).value;
+                    packed.files[id].ready = true;
+                    return Result { file: id };
+                } else if h.tag == "node" && file.kind == Kind.Scene {
+                    if first < 0 {
+                        first = packed.nodes.len;
+                    }
+                    let error = parse_node(r, packed, scratch.refs[refs..] by runtime_check(), scratch.locals[locals..] by runtime_check(), first, h);
+                    if error != Error.Ok {
+                        return Result { error: error, file: id, line: r.line };
+                    }
+                } else {
+                    return Result { error: Error.Unsupported, file: id, line: r.line };
+                }
+                pos = r.pos;
+                line = r.line;
+            }
+            if next >= 0 {
+                let result = load_file(packed, excl scratch, next, depth + 1);
+                if result.error != Error.Ok {
+                    return result;
+                }
+                if !accepts(packed.files[next] by runtime_check(), packed, text(packed, hint)) {
+                    return Result { error: Error.Reference, file: id, line: line };
+                }
+            }
+        }
+        if first < 0 {
+            return Result { error: Error.Syntax, file: id, line: line };
+        }
+        packed.files[id]⚠️.first = first;
+        packed.files[id].end = packed.nodes.len;
+    }
+    packed.files[id]⚠️.ready = true;
+    return Result { file: id };
+}
+
+// Load into a fresh pack. On error the file table stays available for
+// diagnostics, but no partially resolved scene can be instantiated.
+fn load_scene(packed: PackedScene&, path: const u8[:]) -> Result / { Resources, canvas::TransformMath, canvas::ColorMath, ResourceNumbers } {
+    if packed.files.len != 0 {
+        return Result { error: Error.Target };
+    }
+    let root_file = request(packed, path, Kind.Scene);
+    if root_file.error != Error.Ok {
+        return root_file;
+    }
+    var scratch = Scratch {};
+    let result = load_file(packed, excl scratch, root_file.file, 0);
+    if result.error == Error.Ok {
+        // A scene instance can override the material inherited from an
+        // external root. Check the effective bindings after expansion.
+        let file = packed.files[0] by runtime_check();
+        for entry in (packed.nodes[file.first..file.end] by runtime_check()) {
+            if entry.mesh >= 0 {
+                for surface in 0..entry.slots {
+                    if !supported_material(active_material(packed, entry, surface)) {
+                        return Result { error: Error.Unsupported, file: 0 };
+                    }
+                }
+            }
+        }
+    }
+    packed.loaded = result.error == Error.Ok;
+    return result;
+}

@@ -1,0 +1,250 @@
+// Scalar Variant conversions for scene fields and Resource::set_name.
+namespace tscn;
+import std;
+
+// Match the Windows reference's decimal rounding. Its CRT keeps
+// 17 significant digits even when the format requests more places.
+capability ResourceNumbers {
+    fn fixed(value: f64, digits: u8[352]&, point: i32&, places: i32&) -> bool;
+}
+extern "msvcrt.dll" {
+    fn _fcvt_s(buffer: u8[352]&, size: u64, value: f64, count: i32, point: i32&, sign: i32&) -> i32;
+    fn log10(value: f64) -> f64;
+}
+handler HostResourceNumbers for ResourceNumbers {
+    fn fixed(value: f64, digits: u8[352]&, point: i32&, places: i32&) -> bool {
+        places = 14;
+        if value > 10.0 {
+            places = 14 - (log10(value) as! i32) by runtime_check();
+        }
+        if places < 0 {
+            places = 6;
+        }
+        var sign: i32 = 0;
+        return _fcvt_s(digits, 352, value, places, point, sign) == 0;
+    }
+}
+
+// String::num_real preserves a decimal place for integral doubles.
+// Its fixed precision drops one decimal per power of ten above 10.
+fn format_real_name(out: excl u8[>..]&, value: f64) -> bool / { ResourceNumbers } {
+    if value != value {
+        out.append("nan");
+        return true;
+    }
+    let magnitude = abs(value);
+    if magnitude - magnitude != 0.0 {
+        if value < 0.0 {
+            out.push('-');
+        }
+        out.append("inf");
+        return true;
+    }
+    if value >= -9223372036854775808.0f64 && value < 9223372036854775808.0f64 {
+        let whole = value as! i64;
+        if whole == value {
+            format_int(out, whole, 10, 0, ' ');
+            out.append(".0");
+            return true;
+        }
+    }
+    var digits: u8[352] = [0; 352];
+    var point: i32 = 0;
+    var places: i32 = 0;
+    if !ResourceNumbers::fixed(magnitude, digits, point, places) {
+        return false;
+    }
+    if value < 0.0 {
+        out.push('-');
+    }
+    if point <= 0 {
+        out.push('0');
+    } else {
+        out.append(digits[..point] by runtime_check());
+    }
+    if places > 0 {
+        out.push('.');
+        for i in 0..places {
+            let index = point + i by runtime_check();
+            if index < 0 {
+                out.push('0');
+            } else {
+                out.push(digits[index] by runtime_check());
+            }
+        }
+        var end = out.len;
+        while end >= 2 && out[end - 1] == '0' && out[end - 2] != '.' {
+            end -= 1;
+        }
+        out.resize(end) by runtime_check();
+    }
+    return true;
+}
+
+// The reference tests the signed accumulator before each multiply.
+// A final digit beyond INT64_MAX can wrap without hitting that test.
+fn variant_integer(value: const u8[:], negative: bool) -> i64 / {} {
+    var bits: u64 = 0;
+    for c in value {
+        if c == '-' || c == '+' {
+            continue;
+        }
+        if (bits as! i64) > 922337203685477580 {
+            if negative {
+                return -9223372036854775808;
+            }
+            return 9223372036854775807;
+        }
+        bits = bits * 10u64 + (c - '0');
+    }
+    if negative {
+        bits = 0u64 - bits;
+    }
+    return bits as! i64;
+}
+
+// String::to_float accumulates the exponent in a 32-bit int, including
+// the decimal point adjustment. Only then does it limit the scale.
+fn decimal_power(s: const u8[:], offset: u32, require_digits: bool) -> u32, bool / {} {
+    var power: u32 = 0;
+    var digits = false;
+    var complete = true;
+    for c, i in s {
+        if i == 0 && (c == '+' || c == '-') {
+            continue;
+        }
+        if c < '0' || c > '9' {
+            complete = false;
+            break;
+        }
+        digits = true;
+        power = power * 10u32 + (c - '0');
+    }
+    // An exponent marker without digits returns the unscaled mantissa.
+    if !digits {
+        return 0, complete && !require_digits;
+    }
+    if (s[0] by runtime_check()) == '-' {
+        return offset - power, complete;
+    }
+    return offset + power, complete;
+}
+
+// Godot reads at most 18 mantissa digits before scaling by separately
+// rounded powers of ten. This can differ from correctly rounded parse_flt.
+struct Decimal {
+    mantissa: i64, exponent: u32, end: i64, point: bool, valid: bool,
+}
+fn decimal_parts(value: const u8[:], start: i64) -> Decimal / {} {
+    var mantissa = 0;
+    var digits = 0;
+    var whole = 0;
+    var point = false;
+    var end = start;
+    while end < value.len {
+        let c = value[end] by runtime_check();
+        if c == '.' && !point {
+            point = true;
+        } else if c >= '0' && c <= '9' {
+            if !point {
+                whole += 1; by runtime_check()
+            }
+            if digits < 18 {
+                mantissa = mantissa * 10 + (c - '0') by runtime_check();
+                digits += 1;
+            }
+        } else {
+            break;
+        }
+        end += 1; by runtime_check()
+    }
+    return Decimal { mantissa: mantissa, exponent: (whole as! u32) - (digits as! u32), end: end, point: point, valid: digits > 0 };
+}
+
+fn scaled_decimal(mantissa: i64, exponent: u32, negative: bool) -> f64 / {} {
+    let power = clamp((exponent as! i32) as i64, -511, 511);
+    let powers: f64[9] = [10.0, 100.0, 1e4, 1e8, 1e16, 1e32, 1e64, 1e128, 1e256];
+    var scale = 1.0f64;
+    var remaining = abs(power);
+    for factor in powers {
+        if remaining % 2 != 0 {
+            scale *= factor;
+        }
+        remaining /= 2;
+    }
+    var number = mantissa as! f64;
+    if power < 0 {
+        number /= scale;
+    } else {
+        number *= scale;
+    }
+    if negative {
+        number = -number;
+    }
+    return number;
+}
+
+fn scene_number(value: const u8[:]) -> f64, bool / {} {
+    let negative = value.len > 0 && value[0] == '-';
+    let start = if negative || (value.len > 0 && value[0] == '+') {
+        1
+    } else {
+        0
+    };
+    let d = decimal_parts(value, start);
+    if !d.valid {
+        return 0.0, false;
+    }
+    if d.end < value.len {
+        if value[d.end] != 'e' && value[d.end] != 'E' {
+            return 0.0, false;
+        }
+        let power, ok = decimal_power(value[d.end + 1..], d.exponent, true);
+        return scaled_decimal(d.mantissa, power, negative), ok;
+    }
+    if !d.point {
+        return variant_integer(value, negative), true;
+    }
+    return scaled_decimal(d.mantissa, d.exponent, negative), true;
+}
+
+fn numeric_name(out: excl u8[>..]&, value: const u8[:], last: bool) -> bool / { ResourceNumbers } {
+    let negative = value.len > 0 && value[0] == '-';
+    let start = if negative {
+        1
+    } else {
+        0
+    };
+    if start >= value.len || value[start] < '0' || value[start] > '9' {
+        return false;
+    }
+    let d = decimal_parts(value, start);
+    var exponent = d.exponent;
+    if d.end < value.len && (value[d.end] == 'e' || value[d.end] == 'E') {
+        let scale, complete = decimal_power(value[d.end + 1..], exponent, false);
+        if !complete && !last {
+            return false;
+        }
+        exponent = scale;
+    } else if d.end != value.len && !last {
+        return false;
+    } else if !d.point {
+        let raw = value[..d.end] by runtime_check();
+        format_int(out, variant_integer(raw, negative), 10, 0, ' ');
+        return true;
+    }
+    return format_real_name(excl out, scaled_decimal(d.mantissa, exponent, negative));
+}
+
+fn scalar_name(out: excl u8[>..]&, value: const u8[:], last: bool) -> bool / { ResourceNumbers } {
+    if value == "null" || value == "nil" {
+        out.append("<null>");
+    } else if value == "true" || value == "false" || value == "inf" || value == "-inf" || value == "nan" {
+        out.append(value);
+    } else if value == "inf_neg" {
+        out.append("-inf");
+    } else {
+        return numeric_name(excl out, value, last);
+    }
+    return true;
+}

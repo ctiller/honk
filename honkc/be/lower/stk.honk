@@ -162,27 +162,92 @@ fn stk_wrap(sp: i64, f: i64, body: i64) {
 
 // --- the interpreter's host ------------------------------------------------------
 
-// The interpreter's native stack, counted in frames: a call that would
-// take the frames past h.stk_limit fails Check::stack, as one past the
-// runtime's limit does (HEADROOM frames are left for its handler). A
-// budget of n bytes allows n / FRAME_BYTES frames above its program's.
+// The interpreter's native stack: a call that would take the frames past
+// h.stk_limit fails Check::stack, as one past the runtime's limit does
+// (HEADROOM frames are left for its handler). A budget of n bytes allows
+// n / FRAME_BYTES frames above its program's, and its frames' bytes, each
+// one's slots and FRAME_BYTES, below n (stk_over).
 let FRAME_BYTES: i64 = 64;
 let HEADROOM: i64 = 1024;
+// The entries budgets keeps per budget entered: the frames then, and the
+// stk_limit, max_frames, stk_bytes, stk_mem0 and stk_frames0 it replaced.
+let BUDGET_N: i64 = 6;
+// The budget of main and of each worker: the host C target's default
+// (language §10.4).
+let DEFAULT_BUDGET: i64 = 8 << 20;
 
 fn stk_has(name: const u8[:]) -> bool {
     return name == "gs_stack_check" || name == "gs_on_stack";
 }
 
-// Drops the budgets whose programs have returned or been unwound.
+// Drops the budgets whose programs or workers have returned or been
+// unwound: those whose first frame has been popped since the last call
+// (m.low), however deep the frames are now. The first call gives main its
+// budget, from its first frame.
 fn stk_settle(m: ir::Machine&, h: Host&) {
     if h.stk_limit < 0 {
         h.stk_limit = ir::MAX_FRAMES - HEADROOM;
+        h.stk_bytes = DEFAULT_BUDGET;
+        h.stk_mem0 = if m.frames.len > 0 {
+            m.frames[0].sp
+        } else {
+            m.mem.len
+        };
+        h.stk_frames0 = 0;
     }
-    while h.nbudget > 0 && h.budgets[h.nbudget - 3] >= m.frames.len {
-        m.max_frames = h.budgets[h.nbudget - 1];
-        h.stk_limit = h.budgets[h.nbudget - 2];
-        h.nbudget -= 3;
+    while h.nbudget > 0 && h.budgets[h.nbudget - BUDGET_N] >= m.low {
+        let b = h.nbudget - BUDGET_N;
+        h.stk_limit = h.budgets[b + 1];
+        m.max_frames = h.budgets[b + 2];
+        h.stk_bytes = h.budgets[b + 3];
+        h.stk_mem0 = h.budgets[b + 4];
+        h.stk_frames0 = h.budgets[b + 5];
+        h.nbudget = b;
     }
+    m.low = m.frames.len;
+}
+
+// Whether the frames of the running budgeted program take its budget:
+// their slots' bytes and FRAME_BYTES each.
+fn stk_over(m: ir::Machine&, h: Host&) -> bool {
+    if h.stk_bytes < 0 {
+        return false;
+    }
+    return (m.mem.len - h.stk_mem0) + (m.frames.len - h.stk_frames0) * FRAME_BYTES >= h.stk_bytes;
+}
+
+// Enters function f with argument arg (a program's thunk or a worker's) on
+// a budget of bytes, its frame and those above it, keeping the budget it
+// replaces until it ends: 0, or why it cannot (ir::enter).
+fn stk_enter(m: excl ir::Machine&, h: Host&, bytes: i64, f: i64, arg: u64) -> i64 / { ir::Ir } {
+    stk_settle(m, h);
+    if h.budgets.len < h.nbudget + BUDGET_N {
+        h.budgets.resize(h.nbudget + BUDGET_N, 0);
+    }
+    let b = h.nbudget;
+    h.budgets[b] = m.frames.len;
+    h.budgets[b + 1] = h.stk_limit;
+    h.budgets[b + 2] = m.max_frames;
+    h.budgets[b + 3] = h.stk_bytes;
+    h.budgets[b + 4] = h.stk_mem0;
+    h.budgets[b + 5] = h.stk_frames0;
+    h.nbudget += BUDGET_N;
+    h.stk_limit = m.frames.len + bytes / FRAME_BYTES;
+    h.stk_bytes = bytes;
+    h.stk_mem0 = m.mem.len;
+    h.stk_frames0 = m.frames.len;
+    if h.stk_limit + HEADROOM > m.max_frames {
+        m.max_frames = h.stk_limit + HEADROOM;
+    }
+    m.tmp.clear();
+    m.tmp.push(arg);
+    let c = ir::enter(m, f);
+    if c == 0 {
+        m.low = m.frames.len;
+    } else {
+        stk_settle(m, h);
+    }
+    return c;
 }
 
 // Serves gs_stack_check and gs_on_stack (a: the call's arguments): the
@@ -190,7 +255,7 @@ fn stk_settle(m: ir::Machine&, h: Host&) {
 fn stk_serve(m: excl ir::Machine&, h: Host&, name: const u8[:], a: const u64[:]) -> Served / { ir::Ir } {
     stk_settle(m, h);
     if name == "gs_stack_check" {
-        if m.frames.len >= h.stk_limit {
+        if m.frames.len >= h.stk_limit || stk_over(m, h) {
             fail_kind(h, 7, 0, 0, 0);
             return fail_msg(excl m, h, "native call stack overflow", 0, 0);
         }
@@ -200,21 +265,7 @@ fn stk_serve(m: excl ir::Machine&, h: Host&, name: const u8[:], a: const u64[:])
     if f < 0 {
         return fail_msg(excl m, h, "be/ir host: gs_on_stack of no function", 0, 0);
     }
-    let n = (a[0] as! i64) / FRAME_BYTES;
-    if h.budgets.len < h.nbudget + 3 {
-        h.budgets.resize(h.nbudget + 3, 0);
-    }
-    h.budgets[h.nbudget] = m.frames.len;
-    h.budgets[h.nbudget + 1] = h.stk_limit;
-    h.budgets[h.nbudget + 2] = m.max_frames;
-    h.nbudget += 3;
-    h.stk_limit = m.frames.len + n;
-    if h.stk_limit + HEADROOM > m.max_frames {
-        m.max_frames = h.stk_limit + HEADROOM;
-    }
-    m.tmp.clear();
-    m.tmp.push(a[2]);
-    let c = ir::enter(m, f);
+    let c = stk_enter(excl m, h, a[0] as! i64, f, a[2]);
     if c != 0 {
         return fail_msg(excl m, h, "be/ir host: gs_on_stack could not enter its function", 0, 0);
     }

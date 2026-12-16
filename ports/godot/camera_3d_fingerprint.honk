@@ -1,0 +1,216 @@
+import zlib from "../zlib";
+import .resource_loader;
+import .spatial_tree;
+import os;
+import binary;
+
+fn field(r: binary::Reader&) -> const u8[:], bool / {} {
+    let size, ok = binary::read_u32le(r);
+    if !ok {
+        return "", false;
+    }
+    binary::read_bytes(r, size)
+}
+
+fn vector(out: append u8[>..]&, v: f32[3]) / {} {
+    for value in v {
+        binary::write_f32le(out, value);
+    }
+}
+
+fn observe(out: append u8[>..]&, v: spatial::CameraView, r: binary::Reader&) -> bool / { canvas::TransformMath } {
+    let c = v.camera;
+    binary::write_u32le(out, match c.mode {
+        Perspective => 0u32,
+        Orthogonal => 1u32,
+        Frustum => 2u32,
+    });
+    binary::write_u32le(out, if c.keep_aspect == spatial::KeepAspect.Width {
+        0u32
+    } else {
+        1u32
+    });
+    for value in [c.fov, c.size, c.z_near, c.z_far, c.frustum_offset[0], c.frustum_offset[1], c.h_offset, c.v_offset] {
+        binary::write_f32le(out, value);
+    }
+    let m = v.projection;
+    for column in [m.x, m.y, m.z, m.w] {
+        for value in column {
+            binary::write_f32le(out, value);
+        }
+    }
+    let t = v.transform;
+    vector(out, t.basis.x);
+    vector(out, t.basis.y);
+    vector(out, t.basis.z);
+    vector(out, t.origin);
+    for plane in v.planes {
+        vector(out, plane.normal);
+        binary::write_f32le(out, plane.d);
+    }
+    let count, valid = binary::read_u32le(r);
+    if !valid || count == 0 {
+        return false;
+    }
+    for i in 0..count {
+        var a: f32[6] = [0; 6];
+        for j in 0..6 {
+            let value, ok = binary::read_f32le(r);
+            if !ok {
+                return false;
+            }
+            a[j] = value;
+        }
+        let screen: f32[2] = [a[0], a[1]];
+        let world: f32[3] = [a[3], a[4], a[5]];
+        vector(out, spatial::project_ray_origin(v, screen));
+        vector(out, spatial::project_local_ray_normal(v, screen));
+        vector(out, spatial::project_ray_normal(v, screen));
+        vector(out, spatial::project_position(v, screen, a[2]));
+        let pixel, projected = spatial::unproject_position(v, world);
+        if !projected {
+            return false;
+        }
+        binary::write_f32le(out, pixel[0]);
+        binary::write_f32le(out, pixel[1]);
+        binary::write_u32le(out, if spatial::is_position_behind(v, world) {
+            1u32
+        } else {
+            0u32
+        });
+        binary::write_u32le(out, if spatial::is_position_in_frustum(v, world) {
+            1u32
+        } else {
+            0u32
+        });
+    }
+    return true;
+}
+
+fn step(scene: canvas::SceneTree&, id: i64, r: binary::Reader&, out: append u8[>..]&) -> bool / { canvas::TransformMath, spatial::LensMath } {
+    let w, have_w = binary::read_u32le(r);
+    let h, have_h = binary::read_u32le(r);
+    let op, have_op = binary::read_u32le(r);
+    let keep, have_keep = binary::read_u32le(r);
+    if !have_w || !have_h || !have_op || !have_keep || keep > 1 || op > 6 {
+        return false;
+    }
+    var a: f32[8] = [0; 8];
+    for j in 0..8 {
+        let value, ok = binary::read_f32le(r);
+        if !ok {
+            return false;
+        }
+        a[j] = value;
+    }
+    if op >= 1 && op <= 3 {
+        let settings, found = spatial::camera(scene, id);
+        if !found {
+            return false;
+        }
+        var c = settings;
+        c.keep_aspect = if keep == 0 {
+            spatial::KeepAspect.Width
+        } else {
+            spatial::KeepAspect.Height
+        };
+        c.h_offset = a[6];
+        c.v_offset = a[7];
+        c.z_near = a[2];
+        c.z_far = a[3];
+        if op == 1 {
+            c.mode = spatial::ProjectionType.Perspective;
+            c.fov = a[0];
+        } else if op == 2 {
+            c.mode = spatial::ProjectionType.Orthogonal;
+            c.size = a[1];
+        } else {
+            c.mode = spatial::ProjectionType.Frustum;
+            c.size = a[1];
+            c.frustum_offset = [a[4], a[5]];
+        }
+        if !spatial::set_camera(scene, id, c) {
+            return false;
+        }
+    } else if op == 4 || op == 5 {
+        let target = if op == 4 {
+            0
+        } else {
+            id
+        };
+        var n = spatial::node(scene, target);
+        if op == 4 {
+            n.local.origin = [a[0], a[1], a[2]];
+        } else {
+            spatial::set_rotation(n, [a[0], a[1], a[2]]);
+        }
+        if !spatial::apply_node(scene, target, n) {
+            return false;
+        }
+    } else if op == 6 && !spatial::set_top_level(scene, id, keep != 0) {
+        return false;
+    }
+    let view, ok = spatial::camera_view(scene, id, [w as! f32, h as! f32]);
+    ok && observe(out, view, r)
+}
+
+fn replay(r: binary::Reader&, out: append u8[>..]&) -> bool / { tscn::Resources, tscn::ResourceNumbers, canvas::TransformMath, canvas::ColorMath, spatial::LensMath } {
+    let path, have_path = field(r);
+    let child, have_child = field(r);
+    let count, have_count = binary::read_u32le(r);
+    if !have_path || !have_child || !have_count || count == 0 {
+        return false;
+    }
+    var packed = tscn::PackedScene {};
+    var scene = canvas::SceneTree {};
+    if tscn::load_scene(packed, path).error != tscn::Error.Ok || !tscn::instantiate(packed, scene) {
+        return false;
+    }
+    let id = canvas::get_node_or_null(scene, 0, child);
+    for i in 0..count {
+        if !step(scene, id, r, out) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn run(data: const u8[:]) -> i64 {
+    var r = binary::reader(data);
+    let count, ok = binary::read_u32le(r);
+    if !ok || count == 0 {
+        return 1;
+    }
+    var out: u8[>..] = [];
+    for i in 0..count {
+        let passed = with tscn::Project(".") {
+            replay(r, out)
+        };
+        if !passed {
+            print(f"camera stream {i} failed at byte {r.pos}");
+            return 2;
+        }
+    }
+    if r.pos != data.len {
+        return 3;
+    }
+    match Fs::write_file("camera.bin", out) {
+        Ok => 0,
+        Err => 4,
+    }
+}
+
+program main() -> i64 / { Os, Foreign } {
+    with canvas::HostTransforms {
+        with spatial::HostLens {
+            with canvas::HostColors {
+                with tscn::HostResourceNumbers {
+                    match Fs::read_file("edits.bin") {
+                        Ok file => run(file.value),
+                        Err => 1,
+                    }
+                }
+            }
+        }
+    }
+}

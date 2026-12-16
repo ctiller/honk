@@ -17,6 +17,9 @@ RUNNERS = {
     "honkc/be/testdata/a64/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/be/testdata/atomic_ops/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
     "honkc/be/testdata/checked_reduction_width/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
@@ -41,6 +44,9 @@ RUNNERS = {
     "honkc/be/testdata/pool_null/run.py": [
         ["--compiler", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/be/testdata/stack_budget/run.py": [
+        ["--honkc", "{honkc}"],
+    ],
     "honkc/be/testdata/vector_m2r/run.py": [
         ["--compiler", "{honkc}", "--out", "{out}"],
     ],
@@ -59,8 +65,14 @@ RUNNERS = {
     "honkc/driver/testdata/dstack_alloc/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/driver/testdata/fuzzgen_owned/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
+    ],
     "honkc/driver/testdata/levels/run.py": [
         ["--honkc", "{honkc}"],
+    ],
+    "honkc/driver/testdata/build_outdir/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
     ],
     "honkc/driver/testdata/fix_evidence/run.py": [
         ["--honkc", "{honkc}", "--honkfmt", "{honkfmt}"],
@@ -129,6 +141,9 @@ RUNNERS = {
     "honkc/tc/testdata/constant_types/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/tc/testdata/cycle_reads/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
     "honkc/tc/testdata/default_field_identity/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
@@ -185,6 +200,9 @@ RUNNERS = {
     ],
     "honkc/tc/testdata/self_array_holders/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/variant_branches/run.py": [
+        ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
     ],
     "honkc/tc/testdata/whole_array_borrow/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],

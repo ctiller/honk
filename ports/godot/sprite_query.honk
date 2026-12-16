@@ -1,0 +1,173 @@
+// Sprite2D local bounds and picking. Queries read the retained scene and
+// texture data without a draw or a readback from the graphics device.
+namespace canvas;
+import .scene;
+import std;
+
+fn inherited_repeat(scene: const SceneTree&, id: i64) -> TextureRepeat / {} {
+    var current = id;
+    while current >= 0 {
+        let branch = scene.branches[current] by runtime_check();
+        if is_layer(branch.node) {
+            break;
+        }
+        let repeat = branch.node.item.texture_repeat;
+        if repeat != TextureRepeat.Inherit {
+            return repeat;
+        }
+        current = branch.parent;
+    }
+    return TextureRepeat.Disabled;
+}
+
+// Godot keeps the last in-tree repeat mode on exit. Walk parent first
+// while the original links are still available.
+fn remember_repeat(scene: SceneTree&, root_id: i64, parent: i64) / {} {
+    let inherited = inherited_repeat(scene, parent);
+    var id = root_id;
+    while id >= 0 {
+        let branch = scene.branches[id] by runtime_check();
+        var repeat = branch.node.item.texture_repeat;
+        if is_layer(branch.node) {
+            repeat = TextureRepeat.Disabled;
+        } else if repeat == TextureRepeat.Inherit {
+            repeat = if id == root_id {
+                inherited
+            } else {
+                (scene.branches[branch.parent] by runtime_check()).detached_repeat
+            };
+        }
+        scene.branches[id].detached_repeat = repeat;
+        id = next_in_subtree(scene, root_id, id);
+    }
+}
+
+// get_rect uses Size2i before and after division. The one-pixel fallback
+// for an empty frame is applied after computing the origin.
+fn sprite_rect(scene: const SceneTree&, id: i64, viewport: Viewport = Viewport {}) -> Rect2 / {} {
+    var rect = Rect2 { position: [0.0; 2], size: [0.0; 2] };
+    if !valid_node(scene, id) {
+        return rect;
+    }
+    let node = (scene.branches[id] by runtime_check()).node;
+    let s = match node.effect {
+        Sprite sprite => sprite.settings,
+        _ => {
+            return rect;
+        },
+    };
+    if node.texture_id >= 0 {
+        let texture = scene.textures[node.texture_id] by runtime_check();
+        let size = if s.region_enabled {
+            s.region_rect.size
+        } else {
+            texture.size
+        };
+        let width: i64 = size[0] as! i32;
+        let height: i64 = size[1] as! i32;
+        rect.size = [(width / s.hframes by runtime_check()), (height / s.vframes by runtime_check())];
+        rect.position = sprite_origin(s, rect.size, viewport.snap_2d_transforms_to_pixel && in_tree(scene, id));
+    }
+    if rect.size[0] == 0.0 && rect.size[1] == 0.0 {
+        rect.size = [1.0; 2];
+    }
+    return rect;
+}
+
+// Texture2D::is_pixel_opaque checks each atlas parent's bounds, even
+// where the child's draw would have clipped away the margin.
+fn texture_pixel_opaque(scene: const SceneTree&, texture_id: i64, x: i32, y: i32) -> bool / {} {
+    if texture_id < 0 || texture_id >= scene.textures.len {
+        return false;
+    }
+    let texture = scene.textures[texture_id];
+    if texture.empty_diffuse {
+        return false;
+    }
+    var pixel = [x, y];
+    var atlas = max(texture.atlas, texture.diffuse_atlas);
+    while atlas >= 0 {
+        let view = scene.atlases[atlas] by runtime_check();
+        for axis in 0..2 {
+            let value: f32 = pixel[axis] + view.region.position[axis] - view.margin.position[axis];
+            pixel[axis] = value as! i32;
+            if pixel[axis] < 0 || pixel[axis] >= view.parent_size[axis] {
+                return false;
+            }
+        }
+        atlas = max(view.parent, view.diffuse_atlas);
+    }
+    // Gradient textures inherit the base Texture2D result. Image
+    // textures use BitMap's 0.1 threshold on the 8-bit alpha plane.
+    if !texture.alpha_mask {
+        return true;
+    }
+    let drawing = scene.drawings[texture.drawing] by runtime_check();
+    let width: i64 = texture.image[1];
+    let height: i64 = texture.image[2];
+    let column = clamp(pixel[0] as i64, 0, width - 1 by runtime_check());
+    let row = clamp(pixel[1] as i64, 0, height - 1 by runtime_check());
+    let index = drawing.texel + row * width + column by runtime_check();
+    // Conversion to LA8 truncates, including for floating-point images.
+    return (scene.texels[index] by runtime_check())[3] >= 26.0f32 / 255.0f32;
+}
+
+fn pixel_address(q: f32, extent: f32, repeat: TextureRepeat) -> i32 / {} {
+    if repeat == TextureRepeat.Enabled || repeat == TextureRepeat.Mirror {
+        // Sprite2D uses signed fmod and truncates the tile coordinate
+        // toward zero. Negative odd tiles have remainder -1.
+        let offset = q % extent;
+        if repeat == TextureRepeat.Mirror && ((q / extent) as! i32) % 2 == 1 {
+            return (extent - offset - 1.0f32) as! i32;
+        }
+        return offset as! i32;
+    }
+    return min(q, extent - 1.0f32) as! i32;
+}
+
+// The query point is local. Visibility, modulation, material and sampler
+// filtering do not change the underlying texture's opacity mask.
+fn is_pixel_opaque(scene: const SceneTree&, id: i64, point: f32[2], viewport: Viewport = Viewport {}) -> bool / {} {
+    if !valid_node(scene, id) {
+        return false;
+    }
+    let branch = scene.branches[id] by runtime_check();
+    let texture_id = branch.node.texture_id;
+    if texture_id < 0 {
+        return false;
+    }
+    let s = match branch.node.effect {
+        Sprite sprite => sprite.settings,
+        _ => {
+            return false;
+        },
+    };
+    let texture = scene.textures[texture_id] by runtime_check();
+    let attached = in_tree(scene, id);
+    var view = viewport;
+    view.snap_2d_transforms_to_pixel = attached && viewport.snap_2d_transforms_to_pixel;
+    let dst, src, ok = frame_rects(s, texture.size, view);
+    if !ok {
+        return false;
+    }
+    let repeat = if attached {
+        inherited_repeat(scene, id)
+    } else {
+        branch.detached_repeat
+    };
+    let flip = [s.flip_h, s.flip_v];
+    var pixel: i32[2] = [0; 2];
+    for axis in 0..2 {
+        let length = abs(dst.size[axis]);
+        let start = dst.position[axis];
+        if texture.size[axis] == 0.0 || !(point[axis] >= start && point[axis] < start + length) {
+            return false;
+        }
+        var q = (point[axis] - start) / length;
+        if flip[axis] {
+            q = 1.0f32 - q;
+        }
+        pixel[axis] = pixel_address(q * src.size[axis] + src.position[axis], texture.size[axis], repeat);
+    }
+    return texture_pixel_opaque(scene, texture_id, pixel[0], pixel[1]);
+}

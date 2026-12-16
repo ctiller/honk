@@ -1,0 +1,518 @@
+namespace shader;
+import binary;
+import .types;
+import .control;
+import .equality;
+import .divide;
+import .storage;
+import front.p0_float;
+
+fn node_type(n: i64) -> i64 {
+    return core::Core::nodes()[n].expr_type;
+}
+// §6.3 unchecked f32 conversion. OpConvertFToU is undefined outside
+// range. Shift the significand in u32 instead, wrapping the low word
+// and discarding the fractional bits. Mask both shifts even on the
+// unselected arm. NaN, infinity and magnitudes below 1 give zero.
+fn truncate_bits(w: Writer&, f: Function&, bits: i64) -> i64 {
+    let zero = div_k(w, 0);
+    let exponent = div_u(w, f, 199, div_u(w, f, 194, bits, div_k(w, 23)), div_k(w, 255));
+    let mantissa = div_u(w, f, 197, div_u(w, f, 199, bits, div_k(w, 0x7fffff)), div_k(w, 0x800000));
+    let shift = div_u(w, f, 130, exponent, div_k(w, 150));
+    let left = div_u(w, f, 196, mantissa, div_u(w, f, 199, shift, div_k(w, 31)));
+    let right = div_u(w, f, 194, mantissa, div_u(w, f, 199, div_u(w, f, 130, zero, shift), div_k(w, 31)));
+    let magnitude = div_select(w, f, false, div_b(w, f, 174, exponent, div_k(w, 150)), left, right);
+    let valid = div_b(w, f, 176, div_u(w, f, 130, exponent, div_k(w, 127)), div_k(w, 55));
+    let positive = div_select(w, f, false, valid, magnitude, zero);
+    let negative = div_b(w, f, 174, bits, div_k(w, 0x80000000));
+    return div_select(w, f, false, negative, div_u(w, f, 130, zero, positive), positive);
+}
+fn storage_length(n: i64) -> bool {
+    match core::Core::nodes()[n].kind {
+        Dot d => core::text(d.name) == "len" && storage_slice(node_type(d.obj)),
+        _ => false,
+    }
+}
+// Array subscripts may carry an implicit widening from a u32 index.
+fn storage_index(w: Writer&, f: Function&, n: i64) -> i64 {
+    let nd = core::Core::nodes()[n];
+    if scalar(nd.expr_type) == 3 {
+        return value(w, f, n);
+    }
+    match nd.kind {
+        Ident v => {
+            if core::kind_vdef(nd.kind) >= 0 && scalar(core::Core::vardefs()[core::kind_vdef(nd.kind)].ty) == 3 {
+                return instruction(w, f, 61, intern(w, 21, [32, 0]), [local(w, f, core::kind_vdef(nd.kind))]);
+            }
+        },
+        AsCast c => {
+            if core::has_nf(core::node_flags(n), core::NF_IMPLICIT) && scalar(node_type(c.expr)) == 3 {
+                return value(w, f, c.expr);
+            }
+        },
+        IntLit k => {
+            if k.val >= 0 && k.val <= 0xffffffff {
+                return constant(w, intern(w, 21, [32, 0]), k.val);
+            }
+        },
+        _ => {},
+    }
+    return fail(w, "shader: expected a u32 storage index");
+}
+fn convert(w: Writer&, f: Function&, value: i64, from: i64, to: i64) -> i64 {
+    if to < 0 || strip(from) == strip(to) {
+        return value;
+    }
+    let a = scalar(from);
+    let b = scalar(to);
+    if a == b && a >= 0 {
+        return value;
+    }
+    let ty = type_id(w, to);
+    if a == -1 && b == -1 && type_id(w, from) == ty && ty > 0 {
+        return value;
+    }
+    if b == 1 && (a == 2 || a == 3) {
+        let converted = instruction(w, f, if a == 2 {
+            111
+        } else {
+            112
+        }, intern(w, 22, [32]), [value]);
+        return float_bits(w, f, converted);
+    }
+    if (a == 2 || a == 3) && (b == 2 || b == 3) {
+        return instruction(w, f, 124, ty, [value]);
+    }
+    if a == 1 && (b == 2 || b == 3) {
+        let bits = truncate_bits(w, f, value);
+        return if b == 3 {
+            bits
+        } else {
+            instruction(w, f, 124, ty, [bits])
+        };
+    }
+    return fail(w, "shader: this conversion is not supported yet");
+}
+fn value_as(w: Writer&, f: Function&, n: i64, target: i64) -> i64 {
+    let nd = core::Core::nodes()[n];
+    match nd.kind {
+        IntLit x => {
+            if target >= 0 && scalar(target) == 1 {
+                let bits = binary::bits_of_f32(x.val as! f32);
+                return constant(w, type_id(w, target), bits as i64);
+            }
+            let t = if target >= 0 {
+                target
+            } else {
+                nd.expr_type
+            };
+            return constant(w, type_id(w, t), x.val & 0xffff_ffff);
+        },
+        FltLit x => {
+            let t = if target >= 0 {
+                target
+            } else {
+                nd.expr_type
+            };
+            if scalar(t) != 1 {
+                return fail(w, "shader: only f32 floating literals are supported");
+            }
+            return constant(w, type_id(w, t), binary::bits_of_f32(p0::flt_at_f32(x.val, x.attr) as! f32) as i64);
+        },
+        _ => {},
+    }
+    let v = value(w, f, n);
+    return convert(w, f, v, nd.expr_type, target);
+}
+fn local(w: Writer&, f: Function&, vd: i64) -> i64 {
+    if vd < 0 || vd >= f.locals.len {
+        return fail(w, "shader: unresolved variable");
+    }
+    if core::vdf(vd, core::VDF_IS_GLOBAL) {
+        return fail(w, "shader: runtime globals are not supported yet");
+    }
+    if f.locals[vd] == 0 {
+        f.locals[vd] = variable(w, f, type_id(w, core::Core::vardefs()[vd].ty));
+    }
+    return f.locals[vd];
+}
+fn pointer(w: Writer&, f: Function&, n: i64) -> i64 {
+    let nd = core::Core::nodes()[n];
+    match nd.kind {
+        Ident x => {
+            return local(w, f, core::kind_vdef(nd.kind));
+        },
+        Dot d => {
+            let base = pointer(w, f, d.obj);
+            let uint = intern(w, 21, [32, 0]);
+            let member = constant(w, uint, core::node_field_idx(n));
+            return instruction(w, f, 65, intern(w, 32, [7, type_id(w, nd.expr_type)]), [base, member]);
+        },
+        Index x => {
+            if storage_slice(node_type(x.obj)) {
+                let v = value(w, f, n);
+                let p = variable(w, f, type_id(w, nd.expr_type));
+                put(f.code, 62, [p, v]);
+                return p;
+            }
+            if !core::has_nf(core::node_flags(n), core::NF_NOBC) || core::node_ev(n) < 1 {
+                return fail(w, "shader: indexing requires checked evidence of bounds");
+            }
+            let base = pointer(w, f, x.obj);
+            let it = node_type(x.idx);
+            var i = 0;
+            match core::Core::nodes()[x.idx].kind {
+                IntLit k => {
+                    i = constant(w, intern(w, 21, [32, 0]), k.val);
+                },
+                _ => {
+                    i = value_as(w, f, x.idx, it);
+                },
+            }
+            return instruction(w, f, 65, intern(w, 32, [7, type_id(w, nd.expr_type)]), [base, i]);
+        },
+        _ => {
+            let v = value(w, f, n);
+            let p = variable(w, f, type_id(w, nd.expr_type));
+            put(f.code, 62, [p, v]);
+            return p;
+        },
+    }
+}
+fn binop(w: Writer&, f: Function&, n: i64, op: core::TType, left: i64, right: i64, t: i64) -> i64 {
+    let s = scalar(t);
+    if s == 1 && op == core::TType.Div {
+        return divide(w, f, left, right);
+    }
+    if op == core::TType.Eq || op == core::TType.Neq {
+        let same = equal(w, f, t, left, right);
+        return if op == core::TType.Eq {
+            same
+        } else {
+            instruction(w, f, 168, intern(w, 20, []), [same])
+        };
+    }
+    if s < 1 {
+        return fail(w, "shader: this aggregate binary operation is not supported yet");
+    }
+    var code = 0;
+    match op {
+        Plus => {
+            code = if s == 1 {
+                129
+            } else {
+                128
+            };
+        },
+        Minus => {
+            code = if s == 1 {
+                131
+            } else {
+                130
+            };
+        },
+        Mul => {
+            code = if s == 1 {
+                133
+            } else {
+                132
+            };
+        },
+        Div => {
+            code = if s == 1 {
+                136
+            } else if s == 2 {
+                135
+            } else {
+                134
+            };
+        },
+        Lt => {
+            code = if s == 1 {
+                184
+            } else if s == 2 {
+                177
+            } else {
+                176
+            };
+        },
+        Gt => {
+            code = if s == 1 {
+                186
+            } else if s == 2 {
+                173
+            } else {
+                172
+            };
+        },
+        LtEq => {
+            code = if s == 1 {
+                188
+            } else if s == 2 {
+                179
+            } else {
+                178
+            };
+        },
+        GtEq => {
+            code = if s == 1 {
+                190
+            } else if s == 2 {
+                175
+            } else {
+                174
+            };
+        },
+        BitAnd => {
+            code = 199;
+        },
+        BitOr => {
+            code = 197;
+        },
+        Xor => {
+            code = 198;
+        },
+        _ => {
+            return fail(w, "shader: this binary operation is not supported yet");
+        },
+    }
+    if s == 2 && (code == 128 || code == 130 || code == 132 || code == 135) {
+        if !core::has_nf(core::node_flags(n), core::NF_NOBC) || core::node_ev(n) < 1 {
+            return fail(w, "shader: signed arithmetic requires checked evidence");
+        }
+    }
+    if code == 134 || code == 135 {
+        return fail(w, "shader: integer division is not supported yet");
+    }
+    let a = if s == 1 {
+        float_value(w, f, left)
+    } else {
+        left
+    };
+    let b = if s == 1 {
+        float_value(w, f, right)
+    } else {
+        right
+    };
+    let floating_result = scalar(node_type(n)) == 1;
+    let result = instruction(w, f, code, if floating_result {
+        intern(w, 22, [32])
+    } else {
+        type_id(w, node_type(n))
+    }, [a, b]);
+    if s == 1 && (code == 129 || code == 131 || code == 133 || code == 136) {
+        // Ordinary arithmetic rounds at each operation. Only explicit mul_add
+        // may choose fusion (targets section 5.5); decorate every arithmetic
+        // result so contraction cannot cross locals or helper boundaries.
+        put(w.annotations, 71, [result, 42]);   // OpDecorate NoContraction
+    }
+    return if floating_result {
+        float_bits(w, f, result)
+    } else {
+        result
+    };
+}
+fn function_id(w: Writer&, sp: i64) -> i64 {
+    if sp < 0 {
+        return fail(w, "shader: dynamic or builtin call is not supported yet");
+    }
+    let fs = core::spec_at(sp);
+    let sf = core::Core::functions()[fs.sf];
+    if sf.is_extern || sf.is_rec || sf.is_thread || fs.in_cycle || fs.body < 0 {
+        return fail(w, "shader: foreign, recursive and thread calls are forbidden");
+    }
+    if sf.is_nested {
+        return fail(w, "shader: nested functions are not supported yet");
+    }
+    if core::len(sf.effects) > 0 {
+        return fail(w, "shader: unhandled effects are forbidden");
+    }
+    if w.fn_ids[sp] == 0 {
+        w.fn_ids[sp] = id(w);
+        w.pending.push(sp);
+    }
+    return w.fn_ids[sp];
+}
+fn value(w: Writer&, f: Function&, n: i64) -> i64 {
+    if n < 0 || f.terminated || w.why.len > 0 {
+        return 0;
+    }
+    let nd = core::Core::nodes()[n];
+    let t = nd.expr_type;
+    // A slice in this backend represents a descriptor length. A local
+    // array borrowed as a slice has neither that layout nor that binding.
+    if storage_slice(t) {
+        let descriptor = match nd.kind {
+            Ident x => core::kind_vdef(nd.kind) >= 0 && storage_slice(core::Core::vardefs()[core::kind_vdef(nd.kind)].ty),
+            _ => false,
+        };
+        if !descriptor {
+            return fail(w, "shader: expected a storage slice variable");
+        }
+    }
+    match nd.kind {
+        IntLit x => {
+            return value_as(w, f, n, t);
+        },
+        FltLit x => {
+            return value_as(w, f, n, t);
+        },
+        BoolLit b => {
+            return boolean(w, b.v);
+        },
+        Ident x => {
+            return instruction(w, f, 61, type_id(w, t), [local(w, f, core::kind_vdef(nd.kind))]);
+        },
+        Dot d => {
+            if storage_length(n) {
+                return fail(w, "shader: runtime length requires as! u32 or as! i32");
+            }
+            return instruction(w, f, 81, type_id(w, t), [value(w, f, d.obj), core::node_field_idx(n)]);
+        },
+        Index x => {
+            if storage_slice(node_type(x.obj)) {
+                if !core::has_nf(core::node_flags(n), core::NF_NOBC) || core::node_ev(n) < 1 || w.read_buffer == 0 {
+                    return fail(w, "shader: storage indexing requires checked evidence of bounds");
+                }
+                let length = value(w, f, x.obj);
+                let index = storage_index(w, f, x.idx);
+                var word = 0;
+                return unpack_words(w, f, t, w.read_buffer, index, word);
+            }
+            return instruction(w, f, 61, type_id(w, t), [pointer(w, f, n)]);
+        },
+        Unary u => {
+            let v = value(w, f, u.expr);
+            let s = scalar(node_type(u.expr));
+            if u.op == core::TType.Plus {
+                return v;
+            }
+            if u.op == core::TType.Minus && s == 1 {
+                return instruction(w, f, 198, type_id(w, t), [v, constant(w, type_id(w, t), 0x80000000)]);
+            }
+            let op = if u.op == core::TType.Not {
+                168
+            } else if u.op == core::TType.BitNot {
+                200
+            } else {
+                0
+            };
+            if op == 0 {
+                return fail(w, "shader: this unary operation is not supported yet");
+            }
+            return instruction(w, f, op, type_id(w, t), [v]);
+        },
+        Binary b => {
+            if b.op == core::TType.AndAnd || b.op == core::TType.OrOr {
+                return short_circuit(w, f, b.op == core::TType.AndAnd, b.lhs, b.rhs);
+            }
+            var operand = node_type(b.lhs);
+            if scalar(operand) < 0 || core::has_nf(core::node_flags(b.lhs), core::NF_FLEX_INT) {
+                operand = node_type(b.rhs);
+            }
+            let a = value_as(w, f, b.lhs, operand);
+            let v = value_as(w, f, b.rhs, operand);
+            return binop(w, f, n, b.op, a, v, operand);
+        },
+        AsCast c => {
+            let from = scalar(node_type(c.expr));
+            let to = scalar(t);
+            if c.unchecked && storage_length(c.expr) && (to == 2 || to == 3) {
+                let length = match core::Core::nodes()[c.expr].kind {
+                    Dot d => value(w, f, d.obj),
+                    _ => fail(w, "shader: expected a storage length"),
+                };
+                return if to == 3 {
+                    length
+                } else {
+                    instruction(w, f, 124, type_id(w, t), [length])
+                };
+            }
+            let widening = (from == 2 || from == 3) && to == 1;
+            if !c.unchecked && !widening && (!core::has_nf(core::node_flags(n), core::NF_NOBC) || core::node_ev(n) < 1) && from != to {
+                return fail(w, "shader: checked conversion requires checked evidence");
+            }
+            return value_as(w, f, c.expr, t);
+        },
+        ArrayLit a__b => {
+            let a = core::arraylit_of(a__b.d);
+            match core::Core::types()[strip(t)].kind {
+                Array ty => {
+                    let mark = w.scratch_top;
+                    if a.fill_val >= 0 {
+                        let v = value_as(w, f, a.fill_val, ty.sub);
+                        for i in 0..ty.size {
+                            stash(w, v);
+                        }
+                    } else {
+                        for i in 0..core::len(a.elems) {
+                            let v = value_as(w, f, core::at(a.elems, i), ty.sub);
+                            stash(w, v);
+                        }
+                    }
+                    return finish_instruction(w, f, 80, type_id(w, t), mark);
+                },
+                _ => {
+                    return fail(w, "shader: inconsistent array literal");
+                },
+            }
+        },
+        StructLit s => {
+            let fs = fields(t);
+            let indexes = core::field_indices_of(n);
+            let mark = w.scratch_top;
+            for i in 0..core::len(fs) {
+                stash(w, 0);
+            }
+            for i in 0..core::len(s.inits) {
+                let fi = core::Core::inits()[core::at(s.inits, i)];
+                let ix = core::at(indexes, i);
+                let v = value_as(w, f, fi.val, core::at(fs, ix));
+                w.scratch[mark + ix] = v;
+            }
+            for i in mark..w.scratch_top {
+                if w.scratch[i] == 0 {
+                    return fail(w, "shader: implicit struct defaults are not supported yet");
+                }
+            }
+            return finish_instruction(w, f, 80, type_id(w, t), mark);
+        },
+        Call c => {
+            if core::node_call_info(n) < 0 {
+                return fail(w, "shader: unresolved call");
+            }
+            let ci = core::call_info(core::node_call_info(n));
+            let callee = function_id(w, ci.spec_);
+            if callee == 0 {
+                return 0;
+            }
+            let fs = core::spec_at(ci.spec_);
+            if core::len(c.args) != core::len(fs.params) {
+                return fail(w, "shader: call argument expansion is not supported yet");
+            }
+            let mark = w.scratch_top;
+            stash(w, callee);
+            for i in 0..core::len(c.args) {
+                let v = value_as(w, f, core::at(c.args, i), core::Core::vardefs()[core::at(fs.params, i)].ty);
+                stash(w, v);
+            }
+            return finish_instruction(w, f, 57, result_type(w, fs.rets), mark);
+        },
+        Block b => {
+            for i in 0..core::len(b.stmts) {
+                value(w, f, core::at(b.stmts, i));
+            }
+            return if b.tail >= 0 {
+                value(w, f, b.tail)
+            } else {
+                0
+            };
+        },
+        IfExpr i => {
+            return selection(w, f, n, i.cond, i.then_b, i.else_b);
+        },
+        _ => {
+            return statement(w, f, n);
+        },
+    }
+}

@@ -1,0 +1,555 @@
+import .canvas;
+import .texture_sampling;
+import .normal_math;
+import .specular_math;
+import std.gpu;
+import std.lower;
+
+struct CanvasVaryings {
+    position: gpu::Position, color: f32[4], uv: f32[2], image: u32[4], bounds: f32[4],
+    slot: u32, points: u32, pixel: f32[2],
+}
+
+verified(abortfree) program canvas_vertex<S: gpu::ReadStorage<f32[4]>, U: gpu::Uniform<canvas::Uniforms>>(
+    point: f32[2], color: f32[4], uv: f32[2], image: u32[4], bounds: f32[4], slot: u32, points: u32) -> CanvasVaryings / { U, S } {
+    let params = U::get();
+    let data = S::slice();
+    let view = if slot == 0u32 {
+        params.world
+    } else {
+        let axes = texel(data, slot);
+        let origin = texel(data, slot + 1u32);
+        canvas::Transform2D { x: [axes[0], axes[1]], y: [axes[2], axes[3]], origin: [origin[0], origin[1]] }
+    };
+    let snapping = params.snap_vertices != 0u32;
+    let p = if snapping {
+        canvas::snap(canvas::vertex_xform(view, point))
+    } else {
+        canvas::xform(view, point)
+    };
+    // Godot adds 1e-5 to normalized UVs after snapping.
+    let coords: f32[2] = if snapping && (image[3] & (256u32 | 16384u32)) == 0u32 {
+        [uv[0] + 0.00001f32, uv[1] + 0.00001f32]
+    } else {
+        uv
+    };
+    let x = p[0] * params.pixel_scale[0] - 1.0;
+    let y = p[1] * params.pixel_scale[1] - 1.0;
+    CanvasVaryings { position: gpu::Position { v: [x, y, 0.0, 1.0] }, color: color, uv: coords, image: image, bounds: bounds, slot: slot,
+        points: points, pixel: p }
+}
+
+// Recover the sum of byte texels times integer weights (0..65280).
+// The fixed profile rounds to a 16-bit normalized sample before tint.
+verified(abortfree) fn fixed_sample(value: f32) -> f32 / {} {
+    let sum = (value * 65280.0f32 + 0.5f32) as! u32;
+    let scaled: f32 = (sum * 257u32 + 128u32) * 0.00390625f32;
+    let units: f32 = scaled as! u32;
+    units / 65535.0f32
+}
+// The two HDR profiles align texels to a shared exponent before
+// weighting. At equal weights, a channel of 1 next to cancelling
+// powers of two disappears at 2^28 on RTX and 2^32 on Iris Xe.
+verified(abortfree) fn hdr_abs(v: f32) -> f32 / {} {
+    if v < 0.0f32 {
+        -v
+    } else {
+        v
+    }
+}
+verified(abortfree) fn hdr_max(a: f32, b: f32) -> f32 / {} {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+verified(abortfree) fn align_texel(value: f32, step: f32) -> f32 / {} {
+    let magnitude = hdr_abs(value);
+    let bias = step * 8388608.0f32;
+    if magnitude >= bias {
+        return value;
+    }
+    // At this bias, adjacent binary32 values are exactly one step
+    // apart. Correct upward rounding to truncate the magnitude.
+    let rounded = (bias + magnitude) - bias;
+    let aligned = if rounded > magnitude {
+        rounded - step
+    } else {
+        rounded
+    };
+    if value < 0.0f32 {
+        -aligned
+    } else {
+        aligned
+    }
+}
+
+// Carry the low part of each product and sum through cancellation.
+verified(abortfree) fn hdr_product(value: f32, weight: f32, step: f32) -> f32[2] / {} {
+    let a = align_texel(value, step);
+    let product = a * weight;
+    let ah = canvas::high_part(a);
+    let al = a - ah;
+    let wh = canvas::high_part(weight);
+    let wl = weight - wh;
+    let error = (((ah * wh - product) + ah * wl) + al * wh) + al * wl;
+    [product, error]
+}
+verified(abortfree) fn hdr_sum(a: f32[2], b: f32[2]) -> f32[2] / {} {
+    let sum = a[0] + b[0];
+    let error = canvas::sum_residue(a[0], b[0], sum) + (a[1] + b[1]);
+    [sum, error]
+}
+// A zero-weight neighbor cannot set the exponent for a sample at
+// a texel center or on an axis shared by two texels.
+verified(abortfree) fn hdr_source(value: f32, weight: f32) -> f32 / {} {
+    if weight == 0.0f32 {
+        return 0.0f32;
+    }
+    value
+}
+verified(abortfree) fn hdr_channel(a: f32, b: f32, c: f32, d: f32, weights: f32[4], fixed: u32) -> f32 / {} {
+    let v0 = hdr_source(a, weights[0]);
+    let v1 = hdr_source(b, weights[1]);
+    let v2 = hdr_source(c, weights[2]);
+    let v3 = hdr_source(d, weights[3]);
+    let peak = hdr_max(hdr_max(hdr_abs(v0), hdr_abs(v1)), hdr_max(hdr_abs(v2), hdr_abs(v3)));
+    // Leave room for the 4097 multiplier in high_part.
+    let large = peak > 8.0e34f32;
+    let scale: f32 = if large {
+        0.0001220703125f32
+    } else {
+        1.0f32
+    };
+    let precision: f32 = if fixed == 0u32 {
+        0.00390625f32
+    } else {
+        0.0625f32
+    };
+    let base: f32 = peak * scale * precision;
+    // The next binary32 value above 2^-24 advances a positive normal
+    // significand by one ULP when multiplied by it and added back.
+    let epsilon: f32 = 5.960465188081798e-8f32;
+    let step = (base + base * epsilon) - base;
+    let top = hdr_sum(hdr_product(v0 * scale, weights[0], step), hdr_product(v1 * scale, weights[1], step));
+    let bottom = hdr_sum(hdr_product(v2 * scale, weights[2], step), hdr_product(v3 * scale, weights[3], step));
+    let total = hdr_sum(top, bottom);
+    let value = total[0] + total[1];
+    if large {
+        value * 8192.0f32
+    } else {
+        value
+    }
+}
+
+// The decal atlas rounds coordinates after scaling to the source size
+// and adding half its 32-pixel border. Keep texel-space fractions here.
+verified(abortfree) fn light_address(uv: f32, extent: u32, fixed: u32) -> Address / {} {
+    let offset = if fixed == 0u32 {
+        canvas::vertex_dot(uv, extent, 1.0f32, 16.0f32)
+    } else {
+        uv * extent + 16.0f32
+    };
+    let position: f32 = offset - 16.0f32;
+    let index = position as! u32;
+    let fraction = ((position - index) * 4194304.0f32) as! u32;
+    Address { index: index, fraction: fraction, reverse: false }
+}
+
+verified(abortfree) fn sample_canvas(data: const f32[4][:], uv: f32[2], image: u32[4], mode: u32, fixed: u32) -> f32[4] / {} {
+    let large = image[1] > 8192u32 || image[2] > 8192u32;
+    let point = (image[3] & 1024u32) != 0u32;
+    let u = if point {
+        light_address(uv[0], image[1], fixed)
+    } else {
+        address(uv[0], image[1], mode, fixed, large)
+    };
+    let v = if point {
+        light_address(uv[1], image[2], fixed)
+    } else {
+        address(uv[1], image[2], mode, fixed, large)
+    };
+    if (mode & 2u32) == 0u32 {
+        if point && (u.index >= image[1] || v.index >= image[2]) {
+            return [0.0; 4];
+        }
+        let x = nearest_index(u, image[1]);
+        let y = nearest_index(v, image[2]);
+        return texel(data, image[0] + y * image[1] + x);
+    }
+    let x = footprint(u, image[1], mode);
+    let y = footprint(v, image[2], mode);
+    let top = image[0] + y.low * image[1];
+    let bottom = image[0] + y.high * image[1];
+    var a = texel(data, top + x.low);
+    var b = texel(data, top + x.high);
+    var c = texel(data, bottom + x.low);
+    var d = texel(data, bottom + x.high);
+    // Point lights sample an atlas surrounded by transparent black.
+    if point {
+        let empty: f32[4] = [0.0; 4];
+        if u.index == 0u32 && u.fraction < 0x200000u32 {
+            a = empty;
+            c = empty;
+        }
+        if u.index >= image[1] || (u.index + 1u32 == image[1] && u.fraction >= 0x200000u32) {
+            b = empty;
+            d = empty;
+        }
+        if v.index == 0u32 && v.fraction < 0x200000u32 {
+            a = empty;
+            b = empty;
+        }
+        if v.index >= image[2] || (v.index + 1u32 == image[2] && v.fraction >= 0x200000u32) {
+            c = empty;
+            d = empty;
+        }
+    }
+    let hdr = (image[3] & 32u32) != 0u32;
+    let product = x.weight * y.weight;
+    let wd = if fixed == 0u32 {
+        product
+    } else {
+        fixed_weight(product)
+    };
+    let wb = x.weight - wd;
+    let wc = y.weight - wd;
+    let wa = 1.0f32 - wb - wc - wd;
+    if hdr {
+        let weights: f32[4] = [wa, wb, wc, wd];
+        return [hdr_channel(a[0], b[0], c[0], d[0], weights, fixed),
+            hdr_channel(a[1], b[1], c[1], d[1], weights, fixed),
+            hdr_channel(a[2], b[2], c[2], d[2], weights, fixed),
+            hdr_channel(a[3], b[3], c[3], d[3], weights, fixed)];
+    }
+    let color: f32[4] = [a[0] * wa + b[0] * wb + c[0] * wc + d[0] * wd,
+        a[1] * wa + b[1] * wb + c[1] * wc + d[1] * wd,
+        a[2] * wa + b[2] * wb + c[2] * wc + d[2] * wd,
+        a[3] * wa + b[3] * wb + c[3] * wc + d[3] * wd];
+    if fixed != 0u32 {
+        return [fixed_sample(color[0]), fixed_sample(color[1]), fixed_sample(color[2]), fixed_sample(color[3])];
+    }
+    color
+}
+
+verified(abortfree) fn clip_uv(v: f32, low: f32, high: f32) -> f32 / {} {
+    let bounded = if v < low {
+        low
+    } else {
+        v
+    };
+    if bounded > high {
+        high
+    } else {
+        bounded
+    }
+}
+// A tiled AtlasTexture repeats in local pixel space before sampling
+// the parent image. The incoming lengths and coordinates are nonnegative.
+verified(abortfree) fn atlas_tile(pixel: f32, origin: f32, length: f32, extent: u32) -> f32 / {} {
+    let inverse = 1.0f32 / length;
+    let period = 1.0f32 / inverse;
+    let tiles: f32 = (pixel / period) as! u32;
+    let fraction = (pixel - tiles * period) * inverse;
+    let width: f32 = extent;
+    let step = 1.0f32 / width;
+    origin * step + fraction * (length * step)
+}
+// The full-product device uses an approximate reciprocal. A Newton
+// step with a fused residual rounds the multiplier before the product.
+// This can put an exact tile boundary just below the next repeat.
+verified(abortfree) fn patch_ratio(distance: f32, area: f32, fixed: u32) -> f32 / {} {
+    if fixed == 0u32 {
+        let r = 1.0f32 / area;
+        let inverse = r * canvas::vertex_dot(-area, r, 1.0f32, 2.0f32);
+        return distance * inverse;
+    }
+    distance * (1.0f32 / area)
+}
+
+// The two end strips stay in local pixels. Tile Fit rounds the repeat
+// count to the nearest whole tile, then scales every tile equally.
+struct PatchSample { uv: f32, middle: bool }
+verified(abortfree) fn patch_sample(pixel: f32, size: f32, begin: f32, end: f32,
+    origin: f32, length: f32, width: u32, tile: bool, fit: bool, fixed: u32) -> PatchSample / {} {
+    let unit = 1.0f32 / length;
+    // Godot passes the reciprocal source size. On the full-product
+    // profile approximate the device's second reciprocal by reflecting
+    // the rounding error across the exact quotient. The extra residual
+    // matters when the two borders consume the entire source.
+    let extent = if fixed == 0u32 {
+        let exact = 1.0f32 / unit;
+        let error = canvas::vertex_dot(exact, unit, -1.0f32, 1.0f32);
+        exact - (exact * error) * 2.0f32
+    } else {
+        length
+    };
+    var middle = false;
+    var pos = pixel;
+    if pixel >= begin {
+        if pixel >= size - end {
+            pos = extent - (size - pixel);
+        } else {
+            middle = true;
+            let source = extent - begin - end;
+            let area = size - begin - end;
+            let distance = pixel - begin;
+            if tile {
+                // Both adapters address the first texel on an axis
+                // where the repeat period vanishes.
+                if source == 0.0f32 {
+                    return PatchSample { uv: 0.0f32, middle: true };
+                }
+                let turns = distance / source;
+                var whole: f32 = turns as! i32;
+                if turns < whole {
+                    whole = whole - 1.0f32;
+                }
+                pos = begin + (distance - whole * source);
+            } else {
+                var ratio = patch_ratio(distance, area, fixed);
+                if fit {
+                    let span: f32 = if source > 0.0000001f32 {
+                        source
+                    } else {
+                        0.0000001f32
+                    };
+                    let count: f32 = (patch_ratio(area, span, fixed) + 0.5f32) as! u32;
+                    if count > 1.0f32 {
+                        ratio = ratio * count;
+                    }
+                    let offset: f32 = ratio as! u32;
+                    ratio = ratio - offset;
+                }
+                if fixed != 0u32 {
+                    pos = begin + ratio * source;
+                } else if fit || source > 0.0f32 {
+                    pos = canvas::vertex_dot(ratio, source, begin, 1.0f32);
+                } else {
+                    // Keep the sign of a collapsed or reversed span
+                    // through the last multiply and addition.
+                    let scale = patch_ratio(source, area, fixed);
+                    pos = canvas::vertex_dot(distance, scale, begin, 1.0f32);
+                }
+            }
+        }
+    }
+    let pixels: f32 = width;
+    let step = 1.0f32 / pixels;
+    let normalized = if fixed == 0u32 {
+        canvas::vertex_dot(pos * unit, length * step, origin, step)
+    } else {
+        pos * unit * (length * step) + origin * step
+    };
+    PatchSample { uv: normalized, middle: middle }
+}
+verified(abortfree) fn lit_channel(value: f32, diffuse: f32, energy: f32, mode: u32, place: u32, incidence: f32) -> f32 / {} {
+    // Preserve the low product in a mapped light's accumulation.
+    if incidence != 1.0f32 && (mode == place || mode == place * 2u32) {
+        let weight = if mode == place {
+            energy
+        } else {
+            -energy
+        };
+        return canvas::vertex_dot(diffuse, weight * incidence, 1.0f32, value);
+    }
+    if mode == place {
+        return value + diffuse * energy;
+    }
+    if mode == place * 2u32 {
+        return value - diffuse * energy;
+    }
+    value * (1.0f32 - energy) + diffuse * incidence * energy
+}
+
+verified(abortfree) fn apply_light(current: f32[4], base: f32[4], source: f32[4], energy: f32,
+    mode: u32, place: u32, normal: f32[3], vector: f32[3], mapped: bool, specular: f32[4], fixed: u32) -> f32[4] / {} {
+    var diffuse = canvas::multiply(source, base);
+    var incidence: f32 = 1.0;
+    if mapped {
+        let projection = normal_dot(normal, vector);
+        incidence = if projection > 0.0f32 {
+            projection
+        } else {
+            0.0f32
+        };
+        if specular[3] > 0.0f32 {
+            let scale = blinn(normal, vector, projection, specular[3], fixed);
+            if scale > 0.0f32 {
+                diffuse = [diffuse[0] * incidence + specular[0] * source[0] * scale,
+                    diffuse[1] * incidence + specular[1] * source[1] * scale,
+                    diffuse[2] * incidence + specular[2] * source[2] * scale, diffuse[3]];
+                incidence = 1.0f32;
+            }
+        }
+    }
+    [lit_channel(current[0], diffuse[0], energy, mode, place, incidence),
+        lit_channel(current[1], diffuse[1], energy, mode, place, incidence),
+        lit_channel(current[2], diffuse[2], energy, mode, place, incidence), current[3]]
+}
+
+// Godot blends each light against the accumulated color, but computes
+// diffuse from the original surface before canvas modulation.
+verified(abortfree) fn illuminate(data: const f32[4][:], lighting: canvas::Lighting, slot: u32,
+    flags: u32, base: f32[4], modulation: f32[4], points: u32, pixel: f32[2], fixed: u32,
+    coords: f32[2]) -> f32[4] / {} {
+    if (flags & 64u32) != 0u32 {
+        return base;
+    }
+    let only = (flags & 128u32) != 0u32;
+    var color = if only {
+        base
+    } else {
+        canvas::multiply(base, modulation)
+    };
+    let modes = if slot == 0u32 {
+        lighting.modes
+    } else {
+        let origin = texel(data, slot + 1u32);
+        origin[2] as! u32
+    };
+    var normal: f32[3] = [0.0, 0.0, 1.0];
+    var specular: f32[4] = [0.0; 4];
+    let glossy = (points & 0xc0000000u32) == 0xc0000000u32;
+    // The fixed-weight diffuse path rounds at the original Newton
+    // step. Full-product sampling and highlights need the residual.
+    let refine = fixed == 0u32 || glossy;
+    var entry = points;
+    var normal_map: u32 = 0;
+    var direction: u32 = 0;
+    if (points & 0x80000000u32) != 0u32 {
+        normal_map = points & 0x3fffffffu32;
+        let origin = texel(data, normal_map + 2u32);
+        entry = origin[2] as! u32;
+        direction = origin[3] as! u32;
+    }
+    if normal_map != 0u32 && (modes != 0u32 || entry != 0u32) {
+        let map = texel(data, normal_map - 1u32);
+        let image: u32[4] = [map[0] as! u32, map[1] as! u32, map[2] as! u32, map[3] as! u32];
+        let sample = sample_canvas(data, coords, image, flags, fixed);
+        normal = surface_normal(sample, flags, texel(data, normal_map), texel(data, normal_map + 1u32), refine);
+        if glossy {
+            let surface = texel(data, normal_map + 3u32);
+            specular = texel(data, normal_map + 4u32);
+            if surface[1] > 0.0f32 {
+                let gloss: u32[4] = [surface[0] as! u32, surface[1] as! u32, surface[2] as! u32, surface[3] as! u32];
+                specular = canvas::multiply(specular, sample_canvas(data, coords, gloss, flags, fixed));
+            }
+            specular[3] = highlight_exp2(15.0f32 * specular[3] + 1.0f32) * 0.25f32;
+        }
+    }
+    var alpha: f32 = 0.0;
+    var index = lighting.first;
+    var place: u32 = 1;
+    while place <= modes && place <= 16384u32 {
+        let mode = modes & (3u32 * place);
+        if mode != 0u32 {
+            let light = texel(data, index);
+            var vector: f32[3] = [0.0; 3];
+            if normal_map != 0u32 {
+                vector = sun_vector(texel(data, direction), refine);
+            }
+            color = apply_light(color, base, light, light[3], mode, place, normal, vector, normal_map != 0u32, specular, fixed);
+            alpha = alpha + light[3];
+        }
+        place = place * 4u32;
+        index = index + 1u32;
+        direction = direction + 1u32;
+    }
+    // Point lights use texture alpha for blending, and light energy
+    // scales RGB. The inverse light transform maps canvas pixels to UV.
+    var remaining: u32 = 15;
+    while entry != 0u32 && remaining != 0u32 {
+        let record = texel(data, entry - 1u32);
+        let first = record[0] as! u32;
+        let axes = texel(data, first);
+        let origin = texel(data, first + 1u32);
+        let transform = canvas::Transform2D { x: [axes[0], axes[1]], y: [axes[2], axes[3]], origin: [origin[0], origin[1]] };
+        // The full-product profile fuses the translation into the
+        // texture transform. Its residual matters at the zero boundary.
+        let uv: f32[2] = if fixed == 0u32 {
+            let x = canvas::vertex_dot(axes[0], pixel[0], 1.0f32, origin[0]);
+            let y = canvas::vertex_dot(axes[1], pixel[0], 1.0f32, origin[1]);
+            [canvas::vertex_dot(axes[2], pixel[1], 1.0f32, x), canvas::vertex_dot(axes[3], pixel[1], 1.0f32, y)]
+        } else {
+            canvas::vertex_xform(transform, pixel)
+        };
+        if uv[0] >= 0.0f32 && uv[0] < 1.0f32 && uv[1] >= 0.0f32 && uv[1] < 1.0f32 {
+            let image: u32[4] = [origin[3] as! u32, record[1] as! u32, record[2] as! u32, 1024u32];
+            let sample = sample_canvas(data, uv, image, flags & 3u32, fixed);
+            let light = texel(data, first + 2u32);
+            var vector: f32[3] = [0.0; 3];
+            if normal_map != 0u32 {
+                vector = point_vector(texel(data, first + 3u32), pixel,
+                    texel(data, normal_map + 1u32), texel(data, normal_map + 2u32), refine);
+            }
+            let mode = origin[2] as! u32;
+            color = apply_light(color, base, canvas::multiply(sample, light), sample[3], mode, 1u32,
+                normal, vector, normal_map != 0u32, specular, fixed);
+            alpha = alpha + sample[3];
+        }
+        entry = record[3] as! u32;
+        remaining = remaining - 1u32;
+    }
+    if only {
+        return [color[0], color[1], color[2], base[3] * alpha];
+    }
+    color
+}
+
+verified(abortfree) program canvas_fragment<S: gpu::ReadStorage<f32[4]>, U: gpu::Uniform<canvas::Uniforms>>(
+    color: f32[4], uv: f32[2], image: u32[4], bounds: f32[4], slot: u32, points: u32, pixel: f32[2]) -> f32[4] / { U, S } {
+    let params = U::get();
+    let base = canvas::multiply(color, params.tint);
+    let texels = S::slice();
+    let modulation = if slot == 0u32 {
+        params.modulation
+    } else {
+        texel(texels, slot - 1u32)
+    };
+    // Resolve the sampler once for all channels. Preserve material,
+    // clipping and reflection bits when inheriting the uniform default.
+    let mode = if (image[3] & 15u32) == 0u32 {
+        image[3] | (params.default_sampler & 15u32)
+    } else {
+        image[3]
+    };
+    if image[1] == 0u32 {
+        return illuminate(texels, params.lighting, slot, mode, base, modulation, points, pixel, params.fixed_weights, uv);
+    }
+    var tint = base;
+    var coords = uv;
+    if (image[3] & 16384u32) != 0u32 {
+        let row = bounds[0] as! u32;
+        let margins = texel(texels, row);
+        let region = texel(texels, row + 1u32);
+        let x = patch_sample(uv[0], bounds[1], margins[0], margins[2], region[0], region[2], image[1],
+            (mode & 0x10000u32) != 0u32, (mode & 0x20000u32) != 0u32, params.fixed_weights);
+        let y = patch_sample(uv[1], bounds[2], margins[1], margins[3], region[1], region[3], image[2],
+            (mode & 0x40000u32) != 0u32, (mode & 0x80000u32) != 0u32, params.fixed_weights);
+        if x.middle && y.middle && (mode & 32768u32) != 0u32 {
+            tint = [base[0], base[1], base[2], 0.0f32];
+        }
+        coords = [x.uv, y.uv];
+    } else if (image[3] & 256u32) != 0u32 {
+        coords = [atlas_tile(uv[0], bounds[0], bounds[2], image[1]), atlas_tile(uv[1], bounds[1], bounds[3], image[2])];
+    } else if (image[3] & 16u32) != 0u32 {
+        coords = [clip_uv(uv[0], bounds[0], bounds[2]), clip_uv(uv[1], bounds[1], bounds[3])];
+    }
+    if (image[3] & 8192u32) != 0u32 {
+        return illuminate(texels, params.lighting, slot, mode, tint, modulation, points, pixel, params.fixed_weights, coords);
+    }
+    let sample = sample_canvas(texels, coords, image, mode, params.fixed_weights);
+    illuminate(texels, params.lighting, slot, mode, canvas::multiply(sample, tint), modulation, points, pixel, params.fixed_weights, coords)
+}
+
+fn canvas_shaders() -> canvas::Shaders {
+    let vertex = with lower::SpirV {
+        lower(canvas_vertex<gpu::ReadStorageBuf<f32[4], 0, 3>, gpu::PushConst<canvas::Uniforms>>)
+    };
+    let fragment = with lower::SpirV {
+        lower(canvas_fragment<gpu::ReadStorageBuf<f32[4], 0, 3>, gpu::PushConst<canvas::Uniforms>>)
+    };
+    canvas::Shaders { vertex: vertex, fragment: fragment }
+}

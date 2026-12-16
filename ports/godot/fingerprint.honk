@@ -1,0 +1,698 @@
+import zlib from "../zlib";
+import .resource_loader;
+import .shader_probes;
+import .control_trace;
+import .parallax_trace;
+import .polygon_trace;
+import .line_trace;
+import .resource_trace;
+import .sampling_trace;
+import .scroll;
+import .sprite;
+import std.graphics.vulkan;
+import std.os.windows_memory;
+import os;
+import binary;
+
+fn read(path: const u8[:]) -> u8[>..] / { Fs } {
+    var data: u8[>..] = [];
+    match Fs::read_file(path) {
+        Ok v => {
+            data.append(v.value);
+        },
+        Err e => {},
+    }
+    return data;
+}
+fn save(path: const u8[:], data: const u8[:]) -> bool / { Fs } {
+    match Fs::write_file(path, data) {
+        Ok => true,
+        Err => false,
+    }
+}
+
+fn vec2(r: binary::Reader&) -> f32[2] {
+    let x, okx = binary::read_f32le(r);
+    let y, oky = binary::read_f32le(r);
+    [x, y]
+}
+fn rgba(r: binary::Reader&) -> f32[4] {
+    let a = vec2(r);
+    let b = vec2(r);
+    [a[0], a[1], b[0], b[1]]
+}
+fn item(r: binary::Reader&) -> canvas::Item {
+    let x = vec2(r);
+    let y = vec2(r);
+    let origin = vec2(r);
+    canvas::Item { transform: canvas::Transform2D { x: x, y: y, origin: origin }, modulate: rgba(r) }
+}
+
+fn read_commands(r: binary::Reader&, n: u32, commands: canvas::Commands&, viewport: canvas::Viewport) -> bool {
+    for j in 0..n {
+        let op, have_op = binary::read_u32le(r);
+        if !have_op {
+            return false;
+        }
+        match op {
+            0 => {
+                if !binary::range_ok(r.data, r.pos, 32) {
+                    return false;
+                }
+                let position = vec2(r);
+                let size = vec2(r);
+                canvas::draw_rect(commands, position, size, rgba(r));
+            },
+            1 => {
+                if !binary::range_ok(r.data, r.pos, 24) {
+                    return false;
+                }
+                let x = vec2(r);
+                let y = vec2(r);
+                let origin = vec2(r);
+                canvas::draw_set_transform_matrix(commands, canvas::Transform2D { x: x, y: y, origin: origin });
+            },
+            2 => {
+                if !binary::range_ok(r.data, r.pos, 40) {
+                    return false;
+                }
+                let a = vec2(r);
+                let b = vec2(r);
+                let c = vec2(r);
+                canvas::draw_triangle(commands, a, b, c, rgba(r));
+            },
+            3,
+            4,
+            5 => {
+                let bytes = if op == 3 {
+                    56
+                } else if op == 5 {
+                    8 + 32 * 32 * 8
+                } else {
+                    48
+                };
+                if !binary::range_ok(r.data, r.pos, bytes) {
+                    return false;
+                }
+                let w, have_w = binary::read_u32le(r);
+                let h, have_h = binary::read_u32le(r);
+                if w == 0 || h == 0 || w as u64 * h > 8388608 {
+                    return false;
+                }
+                let data, valid = binary::read_bytes(r, w as i64 * h * 4 by runtime_check());
+                if !valid || !binary::range_ok(r.data, r.pos, bytes - 8) {
+                    return false;
+                }
+                var colors: f32[4][>..] = [];
+                for k in 0..data.len / 4 {
+                    let i = k * 4;
+                    colors.push([(data[i] by runtime_check()) / 255.0f32, (data[i + 1] by runtime_check()) / 255.0f32,
+                        (data[i + 2] by runtime_check()) / 255.0f32, (data[i + 3] by runtime_check()) / 255.0f32]);
+                }
+                let texture = canvas::Texture2D { width: w, height: h, data: colors };
+                if op == 5 {
+                    // Constant normalized coordinates across each unit quad.
+                    if colors.len > 8388608 - commands.texels.len {
+                        return false;
+                    }
+                    let image: u32[3] = [commands.texels.len as! u32, w, h];
+                    commands.texels.append(colors);
+                    for y in 0..32 {
+                        for x in 0..32 {
+                            let point: f32[2] = [x, y];
+                            let uv = vec2(r);
+                            canvas::quad(commands, point, [1.0; 2], [1.0; 4], uv, uv, image);
+                        }
+                    }
+                } else if op == 3 {
+                    let dst = canvas::Rect2 { position: vec2(r), size: vec2(r) };
+                    let src = canvas::Rect2 { position: vec2(r), size: vec2(r) };
+                    if !canvas::draw_texture_rect_region(commands, texture, dst, src, rgba(r)) {
+                        return false;
+                    }
+                } else {
+                    let flags, ok = binary::read_u32le(r);
+                    let nx, okx = binary::read_u32le(r);
+                    let ny, oky = binary::read_u32le(r);
+                    let frame, okf = binary::read_u32le(r);
+                    let offset = vec2(r);
+                    let region = canvas::Rect2 { position: vec2(r), size: vec2(r) };
+                    let sprite = canvas::Sprite2D { texture: texture, centered: (flags & 1u32) != 0,
+                        flip_h: (flags & 2u32) != 0, flip_v: (flags & 4u32) != 0,
+                        region_enabled: (flags & 8u32) != 0, region_rect: region,
+                        offset: offset, hframes: nx, vframes: ny, frame: frame };
+                    if !canvas::draw_sprite(commands, sprite, viewport) {
+                        return false;
+                    }
+                }
+            },
+            _ => {
+                return false;
+            },
+        }
+    }
+    return true;
+}
+
+fn trace(scene: const canvas::SceneTree&, p: canvas::AnimatedSprite2D, signals: const canvas::AnimationSignal[:],
+    out: u8[>..]&) / {} {
+    let name = canvas::animation_name(scene.names, scene.clips[p.animation] by runtime_check());
+    binary::write_u32le(out, name.len as! u32);
+    out.append(name);
+    binary::write_u32le(out, p.frame as! u32);
+    binary::write_f32le(out, p.progress);
+    binary::write_f32le(out, canvas::playing_speed(p));
+    out.push(if p.playing {
+        1u8
+    } else {
+        0u8
+    });
+    binary::write_u32le(out, signals.len as! u32);
+    for signal in signals {
+        match signal {
+            FrameChanged => {
+                out.push(1);
+            },
+            AnimationChanged => {
+                out.push(2);
+            },
+            Looped => {
+                out.push(3);
+            },
+            Finished => {
+                out.push(4);
+            },
+        }
+    }
+}
+
+// Match the oracle's handles once, before any edits. Packed scenes
+// need not declare siblings and grandchildren in depth-first order.
+fn edit_nodes(scene: const canvas::SceneTree&, initial: i64, options: u32) -> i64[>..] / {} {
+    var ids: i64[>..] = [];
+    if (options & 4u32) == 0 {
+        for id in initial..scene.branches.len {
+            ids.push(id);
+        }
+    } else if (options & 8u32) != 0 {
+        var stack: i64[>..] = [initial];
+        while stack.len > 0 {
+            let id = stack.pop();
+            ids.push(id);
+            var child = (scene.branches[id] by runtime_check()).last;
+            while child >= 0 {
+                stack.push(child);
+                child = (scene.branches[child] by runtime_check()).previous;
+            }
+        }
+    } else {
+        ids.push(initial);
+    }
+    return ids;
+}
+fn trace_camera(scene: canvas::SceneTree&, ids: const i64[:], target: i64, motion: bool, out: u8[>..]&) / { canvas::TransformMath } {
+    let view = canvas::current_view(scene, 32, 32);
+    var current = -1;
+    for i in 0..ids.len {
+        if ids[i] == scene.current_camera {
+            current = i;
+            break;
+        }
+    }
+    binary::write_i32le(out, current as! i32);
+    let t = view.transform;
+    for pair in [t.x, t.y, t.origin, view.center] {
+        binary::write_f32le(out, pair[0]);
+        binary::write_f32le(out, pair[1]);
+    }
+    if motion {
+        binary::write_f32le(out, view.target[0]);
+        binary::write_f32le(out, view.target[1]);
+        binary::write_f32le(out, view.angle);
+    }
+    let screen = canvas::with_canvas(scene, target, t);
+    let points: f32[2][4] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [5.0, -3.0]];
+    for point in points {
+        let p = canvas::xform(screen, point);
+        binary::write_f32le(out, p[0]);
+        binary::write_f32le(out, p[1]);
+    }
+}
+
+// One command per additional frame. Return the node to probe in that frame.
+fn edit(r: binary::Reader&, scene: excl canvas::SceneTree&, ids: const i64[:], viewport: canvas::Viewport&, signals: append canvas::AnimationSignal[>..]&) -> i64 {
+    if !binary::range_ok(r.data, r.pos, 16) {
+        return -1;
+    }
+    let op, ok = binary::read_u32le(r);
+    let target, okt = binary::read_u32le(r);
+    let a, oka = binary::read_i32le(r);
+    let b, okb = binary::read_i32le(r);
+    if target >= ids.len {
+        return -1;
+    }
+    let id = ids[target] by runtime_check();
+    let parent = (scene.branches[id] by runtime_check()).parent;
+    if op >= 122 {
+        if !edit_resource(excl scene, id, op, a, b) {
+            return -1;
+        }
+        return id;
+    }
+    if op >= 107 || (op == 54 && canvas::line_slot(scene, id) >= 0) {
+        if !edit_line(excl scene, ids, id, op, a, b) {
+            return -1;
+        }
+        return id;
+    }
+    if op >= 93 {
+        if !edit_polygon(excl scene, ids, id, op, a, b) {
+            return -1;
+        }
+        return id;
+    }
+    if op >= 42 {
+        if !edit_layout(scene, ids, viewport, id, op, a, b) {
+            return -1;
+        }
+        return id;
+    }
+    if op >= 32 {
+        if !edit_parallax(scene.branches[id].node, op, a, b) {
+            return -1;
+        }
+        return id;
+    }
+    match op {
+        0 => {
+            let position: f32[2] = [a, b];
+            canvas::set_position(scene.branches[id].node, position);
+        },
+        1 => {
+            if !canvas::move_child(scene, parent, id, a) {
+                return -1;
+            }
+        },
+        2 => {
+            if a < 0 || a >= ids.len || !canvas::reparent(scene, id, ids[a], b != 0) {
+                return -1;
+            }
+        },
+        3 => {
+            scene.branches[id].node.item.visible = a != 0;
+        },
+        4 => {
+            scene.branches[id].node.order.z = a;
+        },
+        5 => {
+            scene.branches[id].node.order.y_sort_enabled = a != 0;
+        },
+        6 => {
+            if !canvas::remove_child(scene, parent, id) {
+                return -1;
+            }
+            return ids[0] by runtime_check();
+        },
+        7 => {
+            if a < 0 || a >= ids.len || !canvas::add_child(scene, ids[a], id) {
+                return -1;
+            }
+        },
+        8 => {
+            canvas::set_rotation(scene.branches[id].node, a * 0.125f32);
+        },
+        9 => {
+            let scale: f32[2] = [a, b];
+            canvas::set_scale(scene.branches[id].node, scale);
+        },
+        10 => {
+            canvas::set_skew(scene.branches[id].node, a * 0.125f32);
+        },
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17 => {
+            var p = scene.branches[id].node.player;
+            if p.animation < 0 {
+                return -1;
+            }
+            match op {
+                11 => {
+                    let n, valid = binary::read_u32le(r);
+                    let name, present = binary::read_bytes(r, n);
+                    let clip = if name.len == 0 {
+                        p.animation
+                    } else {
+                        canvas::find_animation(p.library, scene.clips, scene.names, name)
+                    };
+                    if !valid || !present || !canvas::play(p, scene.clips, clip, signals, a * 0.125f32, b != 0) {
+                        return -1;
+                    }
+                },
+                12 => {
+                    for tick in 0..a {
+                        canvas::advance(p, scene.clips, scene.frames, 0.125, signals);
+                    }
+                },
+                13 => {
+                    canvas::pause(p);
+                },
+                14 => {
+                    canvas::stop(p, scene.clips, signals);
+                },
+                15 => {
+                    canvas::set_frame_and_progress(p, scene.clips, a, b * 0.125f32, signals);
+                },
+                16 => {
+                    p.speed_scale = a * 0.125f32;
+                },
+                17 => {
+                    canvas::set_frame(p, scene.clips, a, signals);
+                },
+                _ => {
+                    return -1;
+                },
+            }
+            scene.branches[id].node.player = p;
+        },
+        18,
+        20,
+        21,
+        22,
+        23,
+        26,
+        27,
+        24 => {
+            match scene.branches[id].node.effect {
+                Camera c => {
+                    var camera = c.settings;
+                    match op {
+                        18 => {
+                            camera.enabled = a != 0;
+                        },
+                        20 => {
+                            camera.zoom = [a * 0.25f32, b * 0.25f32];
+                        },
+                        21 => {
+                            camera.offset = [a * 0.5f32, b * 0.5f32];
+                        },
+                        22 => {
+                            camera.ignore_rotation = a != 0;
+                        },
+                        23 => {
+                            camera.anchor = if a == 0 {
+                                canvas::Anchor.FixedTopLeft
+                            } else {
+                                canvas::Anchor.DragCenter
+                            };
+                        },
+                        24 => {
+                            camera.limit_enabled = a != 0;
+                        },
+                        26 => {
+                            camera.drag_offset[0] = a * 0.125f32;
+                        },
+                        27 => {
+                            camera.drag_offset[1] = a * 0.125f32;
+                        },
+                        _ => {
+                            return -1;
+                        },
+                    }
+                    if !canvas::set_camera(scene, id, camera, op == 20) {
+                        return -1;
+                    }
+                },
+                _ => {
+                    return -1;
+                },
+            }
+        },
+        25 => {},
+        28,
+        29,
+        30,
+        31 => {
+            match scene.branches[id].node.effect {
+                Layer l => {
+                    var layer = l.settings;
+                    if op == 28 {
+                        layer.layer = a;
+                    } else if op == 29 {
+                        layer.follow_viewport_enabled = a != 0;
+                    } else if op == 30 {
+                        layer.follow_viewport_scale = a * 0.125f32;
+                    } else {
+                        canvas::set_position(scene.branches[id].node, [a * 0.5f32, b * 0.5f32]);
+                    }
+                    scene.branches[id].node.effect = canvas::CanvasEffect.Layer { settings: layer };
+                },
+                _ => {
+                    return -1;
+                },
+            }
+        },
+        19 => {
+            if !canvas::make_current(scene, id) {
+                return -1;
+            }
+        },
+        _ => {
+            return -1;
+        },
+    }
+    return id;
+}
+
+fn load_project(r: binary::Reader&, scene: canvas::SceneTree&, viewport: canvas::Viewport,
+    options: u32, names: u8[>..]&) -> i64 / { Fs, canvas::TransformMath, canvas::ColorMath, tscn::ResourceNumbers } {
+    let n, ok = binary::read_u32le(r);
+    let path, path_ok = binary::read_bytes(r, n);
+    let m, complete = binary::read_u32le(r);
+    let node, node_ok = binary::read_bytes(r, m);
+    if !ok || !path_ok || !complete || !node_ok {
+        return -1;
+    }
+    var packed = tscn::PackedScene {};
+    let result = with tscn::Project(".") {
+        tscn::load_scene(packed, path)
+    };
+    if result.error != tscn::Error.Ok || !tscn::instantiate(packed, scene, viewport, 32, 32) {
+        return -1;
+    }
+    if (options & 64u32) != 0 {
+        let count, valid = binary::read_u32le(r);
+        if !valid {
+            return -1;
+        }
+        for i in 0..count {
+            let size, length_ok = binary::read_u32le(r);
+            let resource, resource_ok = binary::read_bytes(r, size);
+            if !length_ok || !resource_ok {
+                return -1;
+            }
+            let value = tscn::resource_name(packed, resource);
+            binary::write_u32le(names, value.len as! u32);
+            names.append(value);
+        }
+    }
+    return canvas::get_node_or_null(scene, 0, node);
+}
+
+fn read_scene(r: binary::Reader&, scene: canvas::SceneTree&, viewport: canvas::Viewport) -> i64 {
+    if !binary::range_ok(r.data, r.pos, 64) {
+        return -1;
+    }
+    var parent = item(r);
+    parent.self_modulate = rgba(r);
+    let visible, have_visible = binary::read_u32le(r);
+    parent.visible = visible != 0;
+    let nodes, have_nodes = binary::read_u32le(r);
+    if !have_nodes || !have_visible || nodes == 0 {
+        return -1;
+    }
+    if canvas::new_node(scene, canvas::Node2D { item: parent }) != 0 {
+        return -1;
+    }
+    for id in 0..nodes {
+        if !binary::range_ok(r.data, r.pos, 76) {
+            return -1;
+        }
+        let owner, have_owner = binary::read_i32le(r);
+        let z, have_z = binary::read_i32le(r);
+        let flags, have_flags = binary::read_u32le(r);
+        let layer, have_layer = binary::read_u32le(r);
+        var child = item(r);
+        child.texture_filter = canvas::texture_filter((flags >> 5) & 3u32);
+        child.texture_repeat = canvas::texture_repeat((flags >> 7) & 3u32);
+        child.visibility_layer = layer;
+        child.self_modulate = rgba(r);
+        child.visible = (flags & 1u32) != 0;
+        let order = canvas::Order { z: z, relative: (flags & 2u32) != 0, behind: (flags & 4u32) != 0,
+            y_sort_enabled: (flags & 16u32) != 0 };
+        let n, complete = binary::read_u32le(r);
+        var commands = canvas::Commands {};
+        if !complete || !read_commands(r, n, commands, viewport) {
+            return -1;
+        }
+        let drawing = canvas::record(scene, commands);
+        let handle = canvas::new_node(scene, canvas::Node2D { item: child, order: order, drawing: drawing });
+        if drawing < 0 || handle != id + 1 || (id == 0) != (owner == -1)
+            || !canvas::add_child(scene, owner as i64 + 1, handle) {
+            return -1;
+        }
+    }
+    return 1;
+}
+
+program main() -> i64 / { Os, Foreign } {
+    with canvas::HostTransforms {
+        with canvas::HostColors {
+            with tscn::HostResourceNumbers {
+                run()
+            }
+        }
+    }
+}
+fn run() -> i64 {
+    if !probe_nearest() || !probe_sampler() || !probe_layer() || !probe_lighting() || !probe_point() || !probe_normal() || !probe_specular() || !probe_patch() {
+        return 13;
+    }
+    let data = read("cases.bin");
+    let config = read("device.bin");
+    let device, ok = binary::read_u32le(config, 0);
+    var r = binary::reader(data);
+    let count, valid = binary::read_u32le(r);
+    if !valid || !ok {
+        return 1;
+    }
+    let shaders = canvas_shaders();
+    if !save("vertex.spv", shaders.vertex) || !save("fragment.spv", shaders.fragment) {
+        return 2;
+    }
+    var output: u8[>..] = [];
+    var cameras: u8[>..] = [];
+    var playback: u8[>..] = [];
+    with vkdriver::Native {
+        with native_memory::Win32 {
+            var session = vulkan::Session {};
+            defer {
+                let closed = vulkan::close(session);
+            }
+            if vulkan::prepare(session, device, true, true).status != graphics::Status.Ok {
+                return 12;
+            }
+            let precision = canvas::filter_precision(session.vendor_id);
+            for index in 0..count {
+                if !binary::range_ok(data, r.pos, 8) {
+                    return 3;
+                }
+                let mask, have_mask = binary::read_u32le(r);
+                let options, have_options = binary::read_u32le(r);
+                var viewport = canvas::Viewport { canvas_cull_mask: mask,
+                    snap_2d_transforms_to_pixel: (options & 1u32) != 0, snap_2d_vertices_to_pixel: (options & 2u32) != 0,
+                    snap_controls_to_pixels: (options & 256u32) == 0, filter_precision: precision };
+                var scene = canvas::SceneTree {};
+                var names: u8[>..] = [];
+                let initial = if (options & 4u32) != 0 {
+                    load_project(r, scene, viewport, options, names)
+                } else {
+                    read_scene(r, scene, viewport)
+                };
+                if initial < 0 {
+                    return 4;
+                }
+                let ids = edit_nodes(scene, initial, options);
+                let edits, have_edits = binary::read_u32le(r);
+                if !have_edits {
+                    return 4;
+                }
+                for frame in 0..edits as i64 + 1 {
+                    var signals: canvas::AnimationSignal[>..] = [];
+                    let target = if frame == 0 {
+                        initial
+                    } else {
+                        edit(r, excl scene, ids, viewport, signals)
+                    };
+                    if target < 0 {
+                        return 11;
+                    }
+                    let motion = (options & 16u32) != 0;
+                    if (options & 128u32) != 0 {
+                        canvas::layout_controls(scene, 32, 32);
+                    }
+                    let parallax = (options & 32u32) != 0;
+                    if parallax {
+                        if !canvas::begin_scroll(scene, viewport, 32, 32, 0.125, frame == 0, motion) {
+                            return 14;
+                        }
+                    } else if motion && !canvas::advance_camera(scene, 32, 32, 0.125) {
+                        return 12;
+                    }
+                    let node = (scene.branches[target] by runtime_check()).node;
+                    var state = node.item;
+                    let player = node.player;
+                    if player.animation >= 0 {
+                        trace(scene, player, signals, playback);
+                    }
+                    if !canvas::is_layer(node) {
+                        state.transform = canvas::global_transform(scene, target);
+                    }
+                    if (options & 8u32) != 0 {
+                        trace_camera(scene, ids, target, motion, cameras);
+                        if frame == 0 {
+                            cameras.append(names);
+                        }
+                        if (options & 128u32) != 0 {
+                            trace_controls(scene, ids, cameras);
+                        }
+                        if parallax {
+                            trace_parallax(scene, ids, cameras);
+                        }
+                        if (options & 512u32) != 0 {
+                            trace_sprites(scene, ids, viewport, cameras);
+                        }
+                        if (options & 1024u32) != 0 {
+                            trace_sampling(scene, ids, viewport, cameras, (options & 2048u32) != 0);
+                        }
+                        if (options & 4096u32) != 0 {
+                            trace_polygons(scene, ids, cameras);
+                        }
+                        if (options & 8192u32) != 0 {
+                            trace_lines(scene, ids, cameras);
+                        }
+                        if (options & 16384u32) != 0 {
+                            trace_resources(scene, ids, cameras);
+                        }
+                    }
+                    if !probe(state, viewport, output) {
+                        return 5;
+                    }
+                    if parallax && !motion && !canvas::finish_scroll(scene, viewport, 32, 32, 0.125, 1) {
+                        return 15;
+                    }
+                    let result = with graphics::Vulkan(session, device, true) {
+                        canvas::render_scene(shaders, excl scene, viewport, 32, 32, output)
+                    };
+                    if result.status != graphics::Status.Ok {
+                        print(f"scene {index} frame {frame} failed, Vulkan result {result.code}");
+                        return 6;
+                    }
+                }
+            }
+            if !save("adapter.txt", session.adapter_name[..session.adapter_name_len] by runtime_check()) {
+                return 10;
+            }
+            if vulkan::close(session).status != graphics::Status.Ok {
+                return 7;
+            }
+        }
+    }
+    if r.pos != data.len || !save("honk.bin", output) || !save("playback.bin", playback) || !save("camera.bin", cameras) {
+        return 8;
+    }
+    return 0;
+}

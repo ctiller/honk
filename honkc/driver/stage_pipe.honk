@@ -27,6 +27,7 @@ import .fix_evidence_checks;
 import .fix_evidence_plan;
 import .fix_evidence_rule;
 import .fix_evidence_run;
+import be.shader.shader;
 
 // Modes of run_files.
 let MODE_OPT_QUERY: i64 = 14;   // final typed diagnostics, no evaluation/codegen
@@ -54,6 +55,13 @@ let EVIDENCE_RULE: bool = false;
 // not manufacture new call paths by restarting typechecking with broken callers.
 // The functions of skip are treated as broken: a run that skips some
 // only looks for their later errors (tools §7.2; honk0 runner::SKIP_FNS).
+// A pass leaves the pages its temporaries grew into resident: give them back
+// before the next pass grows its own, then note the pass (--mem).
+fn phase_done(label: const u8[:]) {
+    let _ = trim_memory();
+    suite::mem_note(label);
+}
+
 fn front(path: const u8[:], extras: u8[:][>..]&, stdlib: const u8[:], known: bool[>..]&, run_opt_bce: bool, admit: bool, nomain: bool, skip: const i64[:], evaluate: bool = true) -> bool, bool {
     var t_trace: u8[>..] = [];
     let trace = suite::debug_opt("time", t_trace);
@@ -77,17 +85,17 @@ fn front(path: const u8[:], extras: u8[:][>..]&, stdlib: const u8[:], known: boo
         }
     }
     let t1 = Clock::time_ns();
-    suite::mem_note("parse");
+    phase_done("parse");
     erase::erase_proofs();
     dump_after(STAGE_ERASE);
     let t2 = Clock::time_ns();
-    suite::mem_note("erase");
+    phase_done("erase");
     if core::error_count() == 0 {
         le::lower_effects();
     }
     dump_after(STAGE_LE);
     let t3 = Clock::time_ns();
-    suite::mem_note("le");
+    phase_done("le");
     if trace {
         var m0: u8[>..] = [];
         format(m0, f"  [after-le] nodes={core::Core::nodes().len} kids={core::Core::kids().len}\n");
@@ -96,7 +104,7 @@ fn front(path: const u8[:], extras: u8[:][>..]&, stdlib: const u8[:], known: boo
     if core::error_count() == 0 {
         if tc::typecheck_program(suite::T::st().library, nomain, known) {
             let t4 = Clock::time_ns();
-            suite::mem_note("tc-rerun");
+            phase_done("tc-rerun");
             if trace {
                 var m: u8[>..] = [];
                 format(m, f"  [rerun] parse={(t1-t0)/1000000}ms erase={(t2-t1)/1000000}ms le={(t3-t2)/1000000}ms tc={(t4-t3)/1000000}ms\n");
@@ -114,7 +122,7 @@ fn front(path: const u8[:], extras: u8[:][>..]&, stdlib: const u8[:], known: boo
     let typecheck_complete = core::error_count() == 0;
     dump_after(STAGE_TC);
     let t4 = Clock::time_ns();
-    suite::mem_note("tc");
+    phase_done("tc");
     if trace {
         var m1: u8[>..] = [];
         format(m1, f"  [after-tc] nodes={core::Core::nodes().len} kids={core::Core::kids().len}\n");
@@ -122,28 +130,35 @@ fn front(path: const u8[:], extras: u8[:][>..]&, stdlib: const u8[:], known: boo
     }
     if run_opt_bce {
         if core::error_count() == 0 {
+            let _ = trim_memory();   // what tc grew and no longer holds
             pr::check_proofs(admit);
             if fixev::F::sc().on {
                 fixev::after_proofs();
             }
+            // Nothing after the proofs reads them (opt and bce do not).
+            pr::Pr::release_spec_facts();
+            pr::Pr::st().decl_vdefs_indexed = 0;
+            core::Core::release_places();
         }
         dump_after(STAGE_PR);
         let t5 = Clock::time_ns();
-        suite::mem_note("pr");
+        phase_done("pr");
         var t5b = t5;
         if core::error_count() == 0 {
-            let front_opt = pass_runs(PASS_FRONT_OPT)
-                || (evidence_on() && (fixev::F::sc().on || suite::T::st().mode == MODE_CHECK) && !suite::T::st().trust_verified);
+            let front_opt = suite::T::st().lower_target != le::LT_SPIRV && (pass_runs(PASS_FRONT_OPT)
+                || (evidence_on() && (fixev::F::sc().on || suite::T::st().mode == MODE_CHECK) && !suite::T::st().trust_verified));
             opt::run(fixev::F::sc().opt_level, front_opt);
             dump_after(STAGE_OPT);
             t5b = Clock::time_ns();
-            suite::mem_note("opt");
+            phase_done("opt");
             if trace {
                 var m2: u8[>..] = [];
                 format(m2, f"  [after-opt] nodes={core::Core::nodes().len} kids={core::Core::kids().len}\n");
                 Stdio::write_err(m2);
             }
             bce::run_bce(evidence_on());
+            // (Its tables' pages, before the judgment and marks take theirs.)
+            let _ = trim_memory();
             let marked = evidence_contract_view();
             if !admit {
                 evidence_judge();
@@ -151,14 +166,20 @@ fn front(path: const u8[:], extras: u8[:][>..]&, stdlib: const u8[:], known: boo
             evidence_remark(marked);
             checks_report();
             dump_after(STAGE_BCE);
-            level_marks();
+            if suite::T::st().lower_target == le::LT_SPIRV {
+                // Shader checks need evidence at every optimization level:
+                // there is no host Check handler to fall back to at -O0.
+                node_tiers();
+            } else {
+                level_marks();
+            }
         }
         let t6 = Clock::time_ns();
-        suite::mem_note("bce");
+        phase_done("bce");
         if trace {
             var m: u8[>..] = [];
             format(m, f"  [done] parse={(t1-t0)/1000000}ms erase={(t2-t1)/1000000}ms le={(t3-t2)/1000000}ms tc={(t4-t3)/1000000}ms pr={(t5-t4)/1000000}ms opt={(t5b-t5)/1000000}ms bce={(t6-t5b)/1000000}ms\n");
-            format(m, f"  [pools] nodes={core::Core::nodes().len} types={core::Core::types().len} vals={core::Core::vals().len} rootalts={core::Core::rootalts().len} kids={core::Core::kids().len} pairs={core::Core::pairs().len} fnspecs={core::Core::fnspecs().len}\n");
+            format(m, f"  [pools] nodes={core::Core::nodes().len} types={core::Core::types().len} rootalts={core::Core::rootalts().len} kids={core::Core::kids().len} pairs={core::Core::pairs().len} fnspecs={core::Core::fnspecs().len} vardefs={core::Core::vardefs().len} vdcold={core::Core::vardef_cold().len}\n");
             Stdio::write_err(m);
         }
         // Query mode must not lower/evaluate globals or deferred claims.
@@ -207,6 +228,27 @@ fn loaded(o: cli::Opts, mode: i64, path: const u8[:], extras: u8[:][>..]&, stdli
 // no error.
 fn emit_c(o: cli::Opts, path: const u8[:]) {
     if core::error_count() == 0 {
+        if suite::T::st().lower_target == le::LT_SPIRV {
+            var why: u8[>..] = [];
+            var bytes: u8[>..] = [];
+            let entry = core::main_function();
+            if suite::debug_on("ir-tree") {
+                var tree: u8[>..] = [];
+                for sp in 0..core::Core::fnspecs().len {
+                    if core::spec_at(sp).live {
+                        lower::dump_spec(sp, tree);
+                    }
+                }
+                Stdio::write_err(tree);
+            }
+            if !shader::compile(entry, bytes, why) {
+                let at = core::Core::functions()[entry].name_at;
+                core::report(core::diag_new(at.file_idx, at.line, at.col, core::intern(why)));
+            } else {
+                suite::T::cbuf().append(bytes);
+            }
+            return;
+        }
         var t_trace: u8[>..] = [];
         let trace = suite::debug_opt("time", t_trace);
         let t0 = Clock::time_ns();
@@ -233,7 +275,7 @@ fn emit_c(o: cli::Opts, path: const u8[:]) {
             suite::T::cbuf().append(c);
         }
         let t1 = Clock::time_ns();
-        suite::mem_note("cg");
+        phase_done("cg");
         if trace {
             var m: u8[>..] = [];
             format(m, f"  [cg] emit_c={(t1-t0)/1000000}ms\n");

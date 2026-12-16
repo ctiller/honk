@@ -1,0 +1,344 @@
+namespace canvas;
+import .scene;
+
+enum LayoutPass { Arrange, Settle, Exit, Relink }
+struct PendingNode {
+    id: i64, parent: i64, visible: bool = true, sibling: i64 = 0, area: Area = Area {},
+    translation: bool = false, post_entry: bool = false,
+    queue_minimum: bool = false,
+}
+
+fn snapshot_control(scene: const SceneTree&, frame: Tree&, offsets: i64[:], parent: i64, node: Node2D, c: Control) -> i64 / {} {
+    var item = node.item;
+    if frame.viewport.snap_controls_to_pixels && c.snap_origin {
+        item.transform.origin = snap(item.transform.origin);
+    }
+    let clip: LocalClip = if c.clip_contents {
+        LocalClip.Bounds { size: c.size }
+    } else {
+        LocalClip.None
+    };
+    var list = Commands {};
+    if c.color_rect {
+        draw_rect(list, [0.0; 2], c.size, c.color);
+    }
+    if c.texture.image[1] == 0 {
+        return add(frame, parent, item, node.order, list, clip);
+    }
+    if c.nine_patch {
+        if !draw_nine_patch(list, frame.texels, c.patch, c.texture, c.size, scene.atlases) {
+            return -1;
+        }
+    } else {
+        draw_texture_rect(list, c.texture, c.size, scene.atlases);
+    }
+    return snapshot_image(scene, frame, offsets, parent, item, node.order, list, node.drawing,
+        c.texture.sampler_id, LocalClip.Bounds { size: c.size }, clip);
+}
+
+fn snapshot_image(scene: const SceneTree&, frame: Tree&, offsets: i64[:], parent: i64, item: Item, order: Order,
+    list: const Commands&, source: i64, sampler_id: i64, bounds: LocalClip = LocalClip.None, clip: LocalClip = LocalClip.None) -> i64 / {} {
+    if source < 0 || source >= scene.drawings.len {
+        return -1;
+    }
+    let drawing = scene.drawings[source] by runtime_check();
+    let owner = drawing.texture_owner;
+    let resident = offsets[owner] by runtime_check();
+    if list.vertices.len == 0 {
+        return add(frame, parent, item, order, list, clip);
+    }
+    let start = frame.texels.len;
+    let draw = DrawList { sampler_id: sampler_id, vertices: list.vertices, indices: list.indices,
+        texels: (scene.texels[drawing.texel..drawing.texel_end] by runtime_check()),
+        bounds: bounds };
+    let id = add_list(frame, parent, item, order, draw, resident, RepeatGrid {}, clip);
+    if resident < 0 && frame.texels.len > start {
+        offsets[owner]⚠️ = start;
+    }
+    return id;
+}
+
+// A repeated viewport query does not send a resize notification. In
+// particular it must not remeasure a hidden root with an invalid minimum.
+fn viewport_bounds(scene: const SceneTree&, width: u32, height: u32) -> Area / {} {
+    let size: f32[2] = [width, height];
+    Area { size: size, rect_changed: size != scene.viewport_area.size }
+}
+
+// Refresh retained positions for world-transform queries after resizing
+// or editing a parent. An immutable snapshot does the same walk locally.
+fn layout_controls(scene: SceneTree&, width: u32, height: u32) / {} {
+    let area = viewport_bounds(scene, width, height);
+    scene.viewport_area = Area { size: area.size };
+    if scene.branches.len == 0 {
+        return;
+    }
+    walk_controls(scene, 0, area, LayoutPass.Arrange);
+    // A detached setter only has the node. Finish its inherited read
+    // before another edit can change the ancestor it depended on.
+    for i in 1..scene.branches.len {
+        if (scene.branches[i] by runtime_check()).node.parent_direction_read {
+            scene.branches[i].node.parent_direction_read = false;
+            let parent = scene.branches[i].parent;
+            let inherited = is_layout_rtl(scene, parent);
+        }
+        if (scene.branches[i] by runtime_check()).parent < 0 {
+            walk_controls(scene, i, Area {}, LayoutPass.Relink);
+        }
+    }
+}
+// Nodes keep their indices across removal and reentry. Link each node
+// at most once, then skip cancelled reads when draining the queue.
+fn queue_minimum(scene: SceneTree&, id: i64) / {} {
+    let last = scene.minimum_last;
+    if last == id || (scene.branches[id] by runtime_check()).node.minimum_next >= 0 {
+        return;
+    }
+    if last >= 0 {
+        (scene.branches[last] by runtime_check()).node.minimum_next = id;
+    } else {
+        scene.minimum_first = id;
+    }
+    scene.minimum_last = id;
+}
+// Complete deferred fit-mode updates before the viewport reads a camera
+// transform or submits the frame. A layout query before this point sees
+// the immediate result of the last setter.
+fn flush_minimums(scene: SceneTree&, width: u32, height: u32) / {} {
+    if viewport_bounds(scene, width, height).rect_changed {
+        layout_controls(scene, width, height);
+    }
+    // Each deferred read can resize a control, notify its children
+    // synchronously and queue further reads. A hidden child sees each
+    // intermediate rectangle but never queues its own read.
+    while scene.minimum_first >= 0 {
+        let id = scene.minimum_first;
+        scene.minimum_first = (scene.branches[id] by runtime_check()).node.minimum_next;
+        scene.branches[id].node.minimum_next = -1;
+        if scene.minimum_first < 0 {
+            scene.minimum_last = -1;
+        }
+        match (scene.branches[id] by runtime_check()).node.effect {
+            Gui g => {
+                var c = g.settings;
+                if c.minimum_pending {
+                    c.minimum_pending = false;
+                    let changed = report_minimum(c);
+                    (scene.branches[id] by runtime_check()).node.effect = CanvasEffect.Gui { settings: c };
+                    if changed {
+                        let parent = Area { size: c.parent.size, rtl: c.parent.rtl, rect_changed: true };
+                        walk_controls(scene, id, parent, LayoutPass.Settle);
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+// Control::update_minimum_size invalidates the chain of valid Control
+// caches. Only the original control schedules a resize notification.
+fn invalidate_ancestors(scene: SceneTree&, parent: i64) / {} {
+    var id = parent;
+    while id >= 0 {
+        let branch = scene.branches[id] by runtime_check();
+        match branch.node.effect {
+            Gui g => {
+                var c = g.settings;
+                if !c.minimum_valid {
+                    return;
+                }
+                c.minimum_valid = false;
+                scene.branches[id].node.effect = CanvasEffect.Gui { settings: c };
+            },
+            _ => {
+                return;
+            },
+        }
+        id = branch.parent;
+    }
+}
+fn was_visible(node: Node2D) -> bool / {} {
+    match node.effect {
+        Gui g => g.settings.visible_in_tree,
+        _ => false,
+    }
+}
+// The camera enters before its parents receive TRANSLATION_CHANGED.
+// Only Control origins can change during the remaining layout passes.
+fn remember_camera_entry(scene: SceneTree&, parent: i64) / {} {
+    scene.entering_camera = scene.current_camera;
+    var id = parent;
+    while id >= 0 {
+        let branch = scene.branches[id] by runtime_check();
+        if is_layer(branch.node) {
+            break;
+        }
+        if is_control(branch.node) {
+            (scene.branches[id] by runtime_check()).node.entry_origin = branch.node.item.transform.origin;
+        }
+        id = branch.parent;
+    }
+}
+fn walk_controls(scene: SceneTree&, root_id: i64, area: Area, pass: LayoutPass) / {} {
+    let parent_id = (scene.branches[root_id] by runtime_check()).parent;
+    var stack: PendingNode[>..] = [PendingNode { id: root_id, parent: parent_id, area: area }];
+    while stack.len > 0 {
+        let visit = stack.pop();
+        if visit.queue_minimum {
+            queue_minimum(scene, visit.id);
+            continue;
+        }
+        let branch = scene.branches[visit.id] by runtime_check();
+        if pass == LayoutPass.Arrange && visit.id == scene.current_camera
+            && scene.selection == Selection.Enter && scene.entering_camera != visit.id {
+            remember_camera_entry(scene, visit.parent);
+        }
+        // A deferred resize follows Control children only. A layer
+        // starts a viewport-anchored subtree, and a Node2D offers
+        // its children a zero-sized area independent of this resize.
+        if pass == LayoutPass.Settle && !is_control(branch.node) {
+            continue;
+        }
+        let visible = branch.node.item.visible && (visit.visible || is_layer(branch.node));
+        let child_area = if pass == LayoutPass.Arrange || pass == LayoutPass.Settle {
+            arrange_node((scene.branches[visit.id] by runtime_check()).node, visit.area, area, visible,
+                false, visit.post_entry, visit.translation)
+        } else {
+            detached_area((scene.branches[visit.id] by runtime_check()).node, visit.area, pass == LayoutPass.Exit)
+        };
+        if (scene.branches[visit.id] by runtime_check()).node.invalidate_parent_minimum {
+            (scene.branches[visit.id] by runtime_check()).node.invalidate_parent_minimum = false;
+            if !visit.area.entering {
+                invalidate_ancestors(scene, visit.parent);
+            }
+        }
+        match (scene.branches[visit.id] by runtime_check()).node.effect {
+            Gui g => {
+                if visible && g.settings.minimum_pending {
+                    // Direction and show notifications start at the
+                    // parent. Resizes reach children before the parent
+                    // receives its own resize notification.
+                    if child_area.direction_changed || !was_visible(branch.node) {
+                        queue_minimum(scene, visit.id);
+                    } else {
+                        stack.push(PendingNode { id: visit.id, parent: visit.parent, queue_minimum: true });
+                    }
+                }
+            },
+            _ => {},
+        }
+        // Controls receive TRANSLATION_CHANGED before POST_ENTER_TREE
+        // in child-first order. For hidden controls the former still uses
+        // the maximum cached off-tree. The latter refreshes that maximum.
+        let revisiting = visit.translation || visit.post_entry;
+        if (revisiting || pass == LayoutPass.Settle) && !child_area.rect_changed {
+            continue;
+        }
+        if child_area.entering && !revisiting {
+            var parent = visit.area;
+            parent.direction_changed = false;
+            parent.rect_changed = false;
+            stack.push(PendingNode { id: visit.id, parent: visit.parent, visible: visible, area: parent, post_entry: true });
+            stack.push(PendingNode { id: visit.id, parent: visit.parent, visible: visible, area: parent, translation: true });
+        }
+        var child = branch.last;
+        while child >= 0 {
+            stack.push(PendingNode { id: child, parent: visit.id, visible: visible, area: child_area });
+            child = (scene.branches[child] by runtime_check()).previous;
+        }
+    }
+}
+
+// A node-only setter can read direction before any scene query. Keep
+// unresolved directions in sync with detached links, without measuring
+// the rectangle or invalidating directions already read outside the tree.
+fn detached_area(node: Node2D&, parent: Area, exiting: bool) -> Area / {} {
+    if exiting {
+        node.world_invalid = true;
+        node.parent_direction_read = false;
+    }
+    match node.effect {
+        Gui g => {
+            var c = g.settings;
+            if exiting {
+                // Leaving the tree preserves cache validity. A hidden
+                // edit can have invalidated the last measurement.
+                c.minimum_pending = false;
+                c.attached = false;
+                c.visible_in_tree = false;
+                c.rtl_pending = true;
+            }
+            if c.rtl_pending {
+                c.parent = parent;
+                c.rtl = right_to_left(c, parent);
+            }
+            node.effect = CanvasEffect.Gui { settings: c };
+            return Area { rtl: c.rtl };
+        },
+        _ => parent,
+    }
+}
+
+// A Control leaving the tree can acquire a new parent before anything
+// reads its direction. Resolve the inherited chain on that first read.
+// Later off-tree parent changes leave the resolved values alone.
+fn is_layout_rtl(scene: SceneTree&, id: i64) -> bool / {} {
+    var current = id;
+    var path: i64[>..] = [];
+    var rtl = false;
+    while current >= 0 {
+        let branch = scene.branches[current] by runtime_check();
+        match branch.node.effect {
+            Gui g => {
+                if !g.settings.rtl_pending {
+                    rtl = g.settings.rtl;
+                    break;
+                }
+                path.push(current);
+                if g.settings.direction != Direction.Inherit {
+                    rtl = g.settings.direction == Direction.RightToLeft;
+                    break;
+                }
+            },
+            _ => {},
+        }
+        current = branch.parent;
+    }
+    for index in path {
+        match (scene.branches[index] by runtime_check()).node.effect {
+            Gui g => {
+                var c = g.settings;
+                c.rtl = rtl;
+                c.rtl_pending = false;
+                scene.branches[index].node.effect = CanvasEffect.Gui { settings: c };
+            },
+            _ => {},
+        }
+    }
+    return rtl;
+}
+
+fn control_parent_area(scene: const SceneTree&, parent: i64) -> Area / {} {
+    var area = Area {};
+    var id = parent;
+    while id >= 0 {
+        let branch = scene.branches[id] by runtime_check();
+        match branch.node.effect {
+            Gui g => {
+                if id == parent {
+                    area.size = g.settings.size;
+                }
+                area.rtl = g.settings.rtl;
+                break;
+            },
+            Layer => {
+                if id == parent {
+                    area.size = scene.viewport_area.size;
+                }
+            },
+            _ => {},
+        }
+        id = branch.parent;
+    }
+    return area;
+}

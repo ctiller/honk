@@ -1,0 +1,112 @@
+namespace shader;
+import .writer;
+
+// These are SPIR-V result IDs, not host numeric values.
+struct Dividend { significand: i64, exponent: i64, raw_exponent: i64, fraction: i64 }
+fn div_k(w: Writer&, value: i64) -> i64 {
+    return constant(w, intern(w, 21, [32, 0]), value);
+}
+fn div_ki(w: Writer&, value: i64) -> i64 {
+    return constant(w, intern(w, 21, [32, 1]), value & 0xffffffff);
+}
+fn div_u(w: Writer&, f: Function&, op: i64, a: i64, b: i64) -> i64 {
+    return instruction(w, f, op, intern(w, 21, [32, 0]), [a, b]);
+}
+fn div_i(w: Writer&, f: Function&, op: i64, a: i64, b: i64) -> i64 {
+    return instruction(w, f, op, intern(w, 21, [32, 1]), [a, b]);
+}
+fn div_b(w: Writer&, f: Function&, op: i64, a: i64, b: i64) -> i64 {
+    return instruction(w, f, op, intern(w, 20, []), [a, b]);
+}
+fn div_select(w: Writer&, f: Function&, signed: bool, condition: i64, yes: i64, no: i64) -> i64 {
+    return instruction(w, f, 169, intern(w, 21, [32, if signed {
+        1
+    } else {
+        0
+    }]), [condition, yes, no]);
+}
+fn div_normalize(w: Writer&, f: Function&, bits: i64) -> Dividend {
+    let zero = div_k(w, 0);
+    let fraction = div_u(w, f, 199, bits, div_k(w, 0x7fffff));
+    let raw = div_u(w, f, 199, div_u(w, f, 194, bits, div_k(w, 23)), div_k(w, 255));
+    let normal = div_b(w, f, 171, raw, zero);
+    var significand = div_select(w, f, false, normal, div_u(w, f, 197, fraction, div_k(w, 0x800000)), fraction);
+    var exponent = instruction(w, f, 124, intern(w, 21, [32, 1]), [div_select(w, f, false, normal, raw, div_k(w, 1))]);
+    // Normalize subnormals without floating arithmetic or optional extensions.
+    // Zero also traverses this code; the final classification selects its result.
+    for shift in [16, 8, 4, 2, 1] {
+        let small = div_b(w, f, 176, significand, div_k(w, 1 << (24 - shift)));
+        significand = div_select(w, f, false, small, div_u(w, f, 196, significand, div_k(w, shift)), significand);
+        exponent = div_select(w, f, true, small, div_i(w, f, 130, exponent, div_ki(w, shift)), exponent);
+    }
+    return Dividend { significand: significand, exponent: exponent, raw_exponent: raw, fraction: fraction };
+}
+
+// OpFDiv's accuracy does not guarantee Honk's roundTiesToEven result. Divide
+// normalized 24-bit significands using u32 arithmetic, retaining the exact
+// remainder. Round once, including directly to the subnormal precision.
+fn divide(w: Writer&, f: Function&, left: i64, right: i64) -> i64 {
+    let uint = intern(w, 21, [32, 0]);
+    let zero = div_k(w, 0);
+    let one = div_k(w, 1);
+    let a_bits = left;
+    let b_bits = right;
+    let a = div_normalize(w, f, a_bits);
+    let b = div_normalize(w, f, b_bits);
+    let small = div_b(w, f, 176, a.significand, b.significand);
+    let numerator = div_select(w, f, false, small, div_u(w, f, 196, a.significand, one), a.significand);
+    var exponent = div_i(w, f, 128, div_i(w, f, 130, a.exponent, b.exponent), div_ki(w, 127));
+    exponent = div_i(w, f, 130, exponent, div_select(w, f, true, small, div_ki(w, 1), div_ki(w, 0)));
+    var remainder = div_u(w, f, 130, numerator, b.significand);
+    var quotient = div_k(w, 0x800000);
+    for step in 0..23 {
+        remainder = div_u(w, f, 196, remainder, one);
+        let take = div_b(w, f, 174, remainder, b.significand);
+        remainder = div_select(w, f, false, take, div_u(w, f, 130, remainder, b.significand), remainder);
+        quotient = div_u(w, f, 197, quotient, div_select(w, f, false, take, div_k(w, 1 << (22 - step)), zero));
+    }
+    let twice = div_u(w, f, 196, remainder, one);
+    let odd = div_b(w, f, 171, div_u(w, f, 199, quotient, one), zero);
+    let tie = div_b(w, f, 167, div_b(w, f, 170, twice, b.significand), odd);
+    let round_up = div_b(w, f, 166, div_b(w, f, 172, twice, b.significand), tie);
+    let rounded = div_u(w, f, 128, quotient, div_select(w, f, false, round_up, one, zero));
+    let carry = div_b(w, f, 170, rounded, div_k(w, 0x1000000));
+    let normal_significand = div_select(w, f, false, carry, div_u(w, f, 194, rounded, one), rounded);
+    let normal_exponent = div_i(w, f, 128, exponent, div_select(w, f, true, carry, div_ki(w, 1), div_ki(w, 0)));
+    let normal_unsigned = instruction(w, f, 124, uint, [normal_exponent]);
+    var normal_bits = div_u(w, f, 197, div_u(w, f, 196, normal_unsigned, div_k(w, 23)), div_u(w, f, 199, normal_significand, div_k(w, 0x7fffff)));
+    let infinity = div_k(w, 0x7f800000);
+    normal_bits = div_select(w, f, false, div_b(w, f, 175, normal_exponent, div_ki(w, 255)), infinity, normal_bits);
+
+    // Clamp shifts even on lanes where this candidate is not selected. No
+    // instruction may shift by >=32, including zero/infinity/NaN lanes.
+    var shift = div_i(w, f, 130, div_ki(w, 1), exponent);
+    shift = div_select(w, f, true, div_b(w, f, 177, shift, div_ki(w, 1)), div_ki(w, 1), shift);
+    shift = div_select(w, f, true, div_b(w, f, 173, shift, div_ki(w, 24)), div_ki(w, 24), shift);
+    let amount = instruction(w, f, 124, uint, [shift]);
+    let fraction = div_u(w, f, 194, quotient, amount);
+    let mask = div_u(w, f, 130, div_u(w, f, 196, one, amount), one);
+    let discarded = div_u(w, f, 199, quotient, mask);
+    let halfway = div_u(w, f, 196, one, div_u(w, f, 130, amount, one));
+    let sticky = div_b(w, f, 166, div_b(w, f, 171, remainder, zero), div_b(w, f, 171, div_u(w, f, 199, fraction, one), zero));
+    let sub_tie = div_b(w, f, 167, div_b(w, f, 170, discarded, halfway), sticky);
+    let sub_up = div_b(w, f, 166, div_b(w, f, 172, discarded, halfway), sub_tie);
+    var subnormal = div_u(w, f, 128, fraction, div_select(w, f, false, sub_up, one, zero));
+    subnormal = div_select(w, f, false, div_b(w, f, 177, exponent, div_ki(w, -23)), zero, subnormal);
+    let magnitude = div_select(w, f, false, div_b(w, f, 179, exponent, div_ki(w, 0)), subnormal, normal_bits);
+    let sign = div_u(w, f, 199, div_u(w, f, 198, a_bits, b_bits), div_k(w, 0x80000000));
+    var result = div_u(w, f, 197, sign, magnitude);
+
+    let a_zero = div_b(w, f, 170, div_u(w, f, 199, a_bits, div_k(w, 0x7fffffff)), zero);
+    let b_zero = div_b(w, f, 170, div_u(w, f, 199, b_bits, div_k(w, 0x7fffffff)), zero);
+    let a_inf = div_b(w, f, 170, a.raw_exponent, div_k(w, 255));
+    let b_inf = div_b(w, f, 170, b.raw_exponent, div_k(w, 255));
+    let a_nan = div_b(w, f, 167, a_inf, div_b(w, f, 171, a.fraction, zero));
+    let b_nan = div_b(w, f, 167, b_inf, div_b(w, f, 171, b.fraction, zero));
+    result = div_select(w, f, false, div_b(w, f, 166, a_zero, b_inf), sign, result);
+    result = div_select(w, f, false, div_b(w, f, 166, b_zero, a_inf), div_u(w, f, 197, sign, infinity), result);
+    let invalid = div_b(w, f, 166, div_b(w, f, 167, a_zero, b_zero), div_b(w, f, 167, a_inf, b_inf));
+    let nan = div_b(w, f, 166, invalid, div_b(w, f, 166, a_nan, b_nan));
+    result = div_select(w, f, false, nan, div_k(w, 0x7fc00000), result);
+    return result;
+}

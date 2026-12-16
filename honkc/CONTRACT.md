@@ -39,14 +39,14 @@ no fact made, and stops the build (`core/testdata/facts/run.py`).
 
 The level projects the table: a fact is used where its tier may drive
 optimization (none at `-O0`, `proven` at `-O1`, any at `-O2`), else kept.
-The marks backends read (`Node.nobc`, `Node.nonneg`) are the used `closed`
-and `unsigned` facts. be/lower gives a used `range` or `nonnull` to the
-variable's value at that point (`be/lower/assume.honk`), so be/opt decides
-the comparisons and null-preserving selects it settles (`be/opt/fold.honk`);
-the C emitter reads neither. The value carries it as a same-type bitcast;
-be/opt drops those carriers last (`drop_carriers`), since selection reads no
-fact and a carrier hid its operand from address folding (bench `words`:
-0.3% more instructions with them left in).
+The marks backends read (`NF_NOBC`, `NF_NONNEG` of `Node.flags`) are the
+used `closed` and `unsigned` facts. be/lower gives a used `range` or
+`nonnull` to the variable's value at that point (`be/lower/assume.honk`), so
+be/opt decides the comparisons and null-preserving selects it settles
+(`be/opt/fold.honk`); the C emitter reads neither. The value carries it as a
+same-type bitcast; be/opt drops those carriers last (`drop_carriers`), since
+selection reads no fact and a carrier hid its operand from address folding
+(bench `words`: 0.3% more instructions with them left in).
 
 Why this matters: a check that runs teaches be/opt what it checked, through
 its branch. An assumed contract emitted nothing, so proving an `assert`

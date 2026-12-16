@@ -1,0 +1,442 @@
+// Godot 4.7.2 canvas subset. Transform2D stores the basis as columns.
+// Coordinates are in viewport pixels, with positive Y pointing down.
+namespace canvas;
+import std.graphics;
+import binary;
+
+struct Transform2D {
+    x: f32[2] = [1.0, 0.0],
+    y: f32[2] = [0.0, 1.0],
+    origin: f32[2] = [0.0, 0.0],
+}
+verified(abortfree) fn basis_xform(t: Transform2D, v: f32[2]) -> f32[2] / {} {
+    [t.x[0] * v[0] + t.y[0] * v[1], t.x[1] * v[0] + t.y[1] * v[1]]
+}
+verified(abortfree) fn xform(t: Transform2D, v: f32[2]) -> f32[2] / {} {
+    let p = basis_xform(t, v);
+    [p[0] + t.origin[0], p[1] + t.origin[1]]
+}
+// Godot's vertex matrices accumulate the X product into the rounded Y
+// product with a fused multiply-add. At exact half pixels even the last
+// bit can change coverage. Recover the low parts with Dekker's split and
+// TwoSum using the same binary32 arithmetic on the host and in the shader.
+verified(abortfree) fn high_part(x: f32) -> f32 / {} {
+    let shifted = 4097.0f32 * x;
+    shifted - (shifted - x)
+}
+verified(abortfree) fn sum_residue(a: f32, b: f32, sum: f32) -> f32 / {} {
+    let z = sum - a;
+    (a - (sum - z)) + (b - z)
+}
+verified(abortfree) fn vertex_dot(a: f32, x: f32, b: f32, y: f32) -> f32 / {} {
+    let p = a * x;
+    let q = b * y;
+    let sum = p + q;
+    if p == 0.0f32 || q == 0.0f32 || a > 8.0e34f32 || a < -8.0e34f32 || x > 8.0e34f32 || x < -8.0e34f32 {
+        return sum;
+    }
+    let ah = high_part(a);
+    let al = a - ah;
+    let xh = high_part(x);
+    let xl = x - xh;
+    let product_error = (((ah * xh - p) + ah * xl) + al * xh) + al * xl;
+    let sum_error = sum_residue(p, q, sum);
+    let correction = product_error + sum_error;
+    let rounded = sum + correction;
+    // A tiny term discarded in the correction can break a half-way
+    // tie. Exactly twice the last residue spans one representable step
+    // only at a tie. Move to that neighbor if the lost term points to it.
+    let tail = sum_residue(product_error, sum_error, correction);
+    let residue = sum_residue(sum, correction, rounded);
+    if (tail < 0.0f32 && residue < 0.0f32) || (tail > 0.0f32 && residue > 0.0f32) {
+        let step = 2.0f32 * residue;
+        let neighbor = rounded + step;
+        if neighbor - rounded == step {
+            return neighbor;
+        }
+    }
+    rounded
+}
+verified(abortfree) fn vertex_xform(t: Transform2D, point: f32[2]) -> f32[2] / {} {
+    [vertex_dot(t.x[0], point[0], t.y[0], point[1]) + t.origin[0],
+        vertex_dot(t.x[1], point[0], t.y[1], point[1]) + t.origin[1]]
+}
+fn compose(parent: Transform2D, child: Transform2D) -> Transform2D / {} {
+    Transform2D { x: basis_xform(parent, child.x), y: basis_xform(parent, child.y), origin: xform(parent, child.origin) }
+}
+fn affine_inverse(t: Transform2D) -> Transform2D, bool / {} {
+    let det = t.x[0] * t.y[1] - t.y[0] * t.x[1];
+    if det == 0.0 {
+        return Transform2D {}, false;
+    }
+    let scale: f32 = 1.0 / det;
+    var inverse = Transform2D { x: [t.y[1] * scale, -t.x[1] * scale],
+        y: [-t.y[0] * scale, t.x[0] * scale] };
+    inverse.origin = basis_xform(inverse, [-t.origin[0], -t.origin[1]]);
+    return inverse, true;
+}
+// floor(x + 0.5) for binary32. Large values already have integral spacing.
+// This runs in both the host traversal and the Honk vertex program.
+verified(abortfree) fn pixel_round(x: f32) -> f32 / {} {
+    let shifted = x + 0.5f32;
+    if shifted >= 8388608.0f32 || shifted <= -8388608.0f32 {
+        return shifted;
+    }
+    let whole = (shifted as! i32) as f32;
+    if whole > shifted {
+        return whole - 1.0f32;
+    }
+    whole
+}
+verified(abortfree) fn snap(point: f32[2]) -> f32[2] / {} {
+    [pixel_round(point[0]), pixel_round(point[1])]
+}
+verified(abortfree) fn multiply(a: f32[4], b: f32[4]) -> f32[4] / {} {
+    [a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]]
+}
+
+enum TextureFilter { Inherit, Nearest, Linear }
+enum TextureRepeat { Inherit, Disabled, Enabled, Mirror }
+struct TextureSampler {
+    filter: TextureFilter = TextureFilter.Inherit,
+    repeat: TextureRepeat = TextureRepeat.Inherit,
+}
+// Both profiles use eight fractional bits per linear weight. Fixed8
+// also rounds their product. For nearest sampling, Full truncates
+// signed UVs to 22 fractional bits. Fixed8 floors to 21, or 22
+// when either dimension exceeds 8192.
+enum FilterPrecision { Full, Fixed8 }
+fn filter_precision(vendor_id: u32) -> FilterPrecision / {} {
+    if vendor_id == 0x10deu32 {
+        FilterPrecision.Fixed8
+    } else {
+        FilterPrecision.Full
+    }
+}
+fn texture_filter(mode: i64) -> TextureFilter / {} {
+    match mode {
+        1 => TextureFilter.Nearest,
+        2 => TextureFilter.Linear,
+        _ => TextureFilter.Inherit,
+    }
+}
+fn texture_repeat(mode: i64) -> TextureRepeat / {} {
+    match mode {
+        1 => TextureRepeat.Disabled,
+        2 => TextureRepeat.Enabled,
+        3 => TextureRepeat.Mirror,
+        _ => TextureRepeat.Inherit,
+    }
+}
+struct Viewport {
+    texture_filter: TextureFilter = TextureFilter.Linear,
+    texture_repeat: TextureRepeat = TextureRepeat.Disabled,
+    canvas_cull_mask: u32 = 0xffffffff,
+    snap_2d_transforms_to_pixel: bool = false,
+    snap_2d_vertices_to_pixel: bool = false,
+    snap_controls_to_pixels: bool = true,
+    filter_precision: FilterPrecision = FilterPrecision.Full,
+}
+enum LightMode { Normal, Unshaded, LightOnly }
+struct CanvasItemMaterial {
+    blend: graphics::Blend = graphics::Blend.StraightAlpha,
+    light: LightMode = LightMode.Normal,
+}
+struct Item {
+    material: CanvasItemMaterial = CanvasItemMaterial {},
+    use_parent_material: bool = false,
+    texture_filter: TextureFilter = TextureFilter.Inherit,
+    texture_repeat: TextureRepeat = TextureRepeat.Inherit,
+    transform: Transform2D = Transform2D {},
+    modulate: f32[4] = [1.0; 4],
+    self_modulate: f32[4] = [1.0; 4],
+    visible: bool = true,
+    visibility_layer: u32 = 1,
+    light_mask: u32 = 1,
+}
+fn inherit(parent: Item, child: Item) -> Item / {} {
+    Item {
+        material: if child.use_parent_material {
+            parent.material
+        } else {
+            child.material
+        },
+        texture_filter: if child.texture_filter == TextureFilter.Inherit {
+            parent.texture_filter
+        } else {
+            child.texture_filter
+        },
+        texture_repeat: if child.texture_repeat == TextureRepeat.Inherit {
+            parent.texture_repeat
+        } else {
+            child.texture_repeat
+        },
+        transform: compose(parent.transform, child.transform),
+        modulate: multiply(parent.modulate, child.modulate),
+        self_modulate: child.self_modulate,
+        visible: parent.visible && child.visible,
+        visibility_layer: child.visibility_layer,
+        light_mask: child.light_mask
+    }
+}
+
+// A batch can contain different samplers for the same image. Resolve
+// inherited properties independently at draw time, after any reparenting.
+fn sampling(item: Item, viewport: Viewport) -> u32 / {} {
+    let filter = if item.texture_filter == TextureFilter.Inherit {
+        viewport.texture_filter
+    } else {
+        item.texture_filter
+    };
+    let repeat = if item.texture_repeat == TextureRepeat.Inherit {
+        viewport.texture_repeat
+    } else {
+        item.texture_repeat
+    };
+    let mode: u32 = if filter == TextureFilter.Nearest {
+        1u32
+    } else {
+        2u32
+    };
+    if repeat == TextureRepeat.Enabled {
+        return mode | 4u32;
+    }
+    if repeat == TextureRepeat.Mirror {
+        return mode | 8u32;
+    }
+    return mode;
+}
+
+struct Rect2 { position: f32[2], size: f32[2] }
+struct Texture2D { width: u32, height: u32, data: const f32[4][:] }
+struct Vertex {
+    point: f32[2], color: f32[4], uv: f32[2] = [0.0; 2],
+    // First texel, width, height and sampler flags. Zero width denotes
+    // a solid shape. The low nibble overrides the uniform sampler,
+    // bit 4 clips UVs and bit 5 selects floating-point texture data.
+    // Bits 6 and 7 select unshaded and light-only materials. Bit 8
+    // tiles an atlas region. Bit 9 forces repeat for this quad alone.
+    // Bits 11 and 12 flip the normal's X and Y on reflected quads.
+    // Bit 13 selects white diffuse while preserving normal map UVs.
+    // Bit 14 maps a nine-patch, bit 15 hides its center and bits
+    // 16..19 select the two axis modes. Bounds hold its row and size.
+    image: u32[4] = [0; 4],
+    bounds: f32[4] = [0.0; 4],
+    // Attribute 5 selects layer data in shared read-only storage.
+    // Zero selects the world canvas uniforms.
+    slot: u32 = 0,
+    // One-based point list, or with bit 31 set, a normal descriptor
+    // that also holds the point list. Bit 30 adds specular rows to
+    // this descriptor. Zero means neither.
+    points: u32 = 0,
+}
+// Two bits per directional light. Zero skips this canvas.
+struct Lighting { first: u32 = 0, modes: u32 = 0 }
+struct Uniforms {
+    world: Transform2D, pixel_scale: f32[2], tint: f32[4],
+    modulation: f32[4] = [1.0; 4], snap_vertices: u32 = 0,
+    default_sampler: u32 = 1,
+    fixed_weights: u32 = 0,
+    lighting: Lighting = Lighting {},
+}
+struct Shaders { vertex: const u8[:], fragment: const u8[:] }
+root struct Commands {
+    transform: Transform2D = Transform2D {},
+    vertices: Vertex[>..] = [],
+    indices: u32[>..] = [],
+    texels: f32[4][>..] = [],
+}
+
+fn draw_set_transform_matrix(commands: Commands&, transform: Transform2D) / {} {
+    commands.transform = transform;
+}
+fn add_vertex(commands: Commands&, point: f32[2], color: f32[4], uv: f32[2] = [0.0; 2], image: u32[3] = [0; 3]) / {} {
+    let v = Vertex { point: xform(commands.transform, point), color: color, uv: uv, image: [image[0], image[1], image[2], 0u32] };
+    commands.vertices.push(v);
+}
+fn draw_triangle(commands: Commands&, a: f32[2], b: f32[2], c: f32[2], color: f32[4]) / {} {
+    let first = commands.vertices.len as! u32;
+    add_vertex(commands, a, color);
+    add_vertex(commands, b, color);
+    add_vertex(commands, c, color);
+    commands.indices.append([first, first + 1, first + 2]);
+}
+
+// Filled CanvasItem.draw_rect. Retain painter's order across a whole batch.
+fn draw_rect(commands: Commands&, position: f32[2], size: f32[2], color: f32[4]) / {} {
+    quad(commands, position, size, color, [0.0; 2], [0.0; 2], [0; 3]);
+}
+fn quad(commands: Commands&, position: f32[2], size: f32[2], color: f32[4],
+    start: f32[2], end: f32[2], image: u32[3]) / {} {
+    quad_corners(commands, position, [position[0] + size[0], position[1] + size[1]], color, start, end, image);
+}
+fn quad_corners(commands: Commands&, position: f32[2], opposite: f32[2], color: f32[4],
+    start: f32[2], end: f32[2], image: u32[3]) / {} {
+    let first = commands.vertices.len as! u32;
+    let right = opposite[0];
+    let bottom = opposite[1];
+    add_vertex(commands, position, color, start, image);
+    add_vertex(commands, [position[0], bottom], color, [start[0], end[1]], image);
+    add_vertex(commands, [right, bottom], color, end, image);
+    add_vertex(commands, [right, position[1]], color, [end[0], start[1]], image);
+    commands.indices.append([first, first + 1, first + 2, first, first + 2, first + 3]);
+}
+
+// The sign of either size flips that axis about the center of the region.
+// The destination and source origins stay fixed, as in RendererCanvasCull.
+fn draw_texture_rect_region(commands: Commands&, texture: Texture2D, dst: Rect2, src: Rect2,
+    color: f32[4] = [1.0; 4], clip_uv: bool = true) -> bool / {} {
+    if texture.width == 0 || texture.height == 0 || texture.data.len > 8388608 - commands.texels.len
+        || texture.width as u64 * texture.height != texture.data.len as! u64 {
+        return false;
+    }
+    let image = [commands.texels.len as! u32, texture.width, texture.height];
+    commands.texels.append(texture.data);
+    texture_quad(commands, dst, src, color, image, clip_uv);
+    return true;
+}
+
+// Godot packs each normalized source rectangle component as binary16
+// for the fragment clip. Preserve full binary32 UVs for interpolation.
+fn half_coord(value: f32) -> f32 / {} {
+    let bits = binary::bits_of_f32(value);
+    let magnitude = bits & 0x7fffffffu32;
+    if magnitude >= 0x477ff000u32 {
+        return binary::f32_of_bits((bits & 0x80000000u32) | 0x7f800000u32);
+    }
+    if magnitude < 0x38800000u32 {
+        let subnormal = binary::f32_of_bits(magnitude) + 0.5f32;
+        let rounded = subnormal - 0.5f32;
+        return if value < 0.0f32 {
+            -rounded
+        } else {
+            rounded
+        };
+    }
+    let even = (bits >> 13) & 1u32;
+    return binary::f32_of_bits((bits + 4095u32 + even) & 0xffffe000u32);
+}
+
+// Geometry is independent of texture ownership. Retained sprites may
+// refer to one shared image while using different frames and flips.
+fn texture_quad(commands: Commands&, dst: Rect2, src: Rect2, color: f32[4], image: u32[3], clip_uv: bool = false) / {} {
+    var start = src.position;
+    var end = src.position;
+    var size = dst.size;
+    var pos = dst.position;
+    var opposite = pos;
+    var bounds: f32[4] = [0.0; 4];
+    for i in 0..2 {
+        if size[i] < 0.0 {
+            size[i] = -size[i];
+        }
+        let extent = if src.size[i] < 0.0 {
+            -src.size[i]
+        } else {
+            src.size[i]
+        };
+        if (dst.size[i] < 0.0) != (src.size[i] < 0.0) {
+            // Keep the original near edge. Adding the width and then
+            // subtracting it can move that edge across a pixel snap.
+            pos[i] += size[i];
+        } else {
+            opposite[i] += size[i];
+        }
+        let pixel = 1.0f32 / image[i + 1];
+        start[i] *= pixel;
+        end[i] = start[i] + extent * pixel;
+        if clip_uv {
+            let origin = half_coord(start[i]);
+            bounds[i] = origin + 0.5f32 * pixel;
+            bounds[i + 2] = origin + half_coord(extent * pixel) - 0.5f32 * pixel;
+        }
+    }
+    let first = commands.vertices.len;
+    quad_corners(commands, pos, opposite, color, start, end, image);
+    for i in first..commands.vertices.len {
+        var flags: u32 = 0;
+        if pos[0] > opposite[0] {
+            flags = flags | 2048u32;
+        }
+        if pos[1] > opposite[1] {
+            flags = flags | 4096u32;
+        }
+        if clip_uv {
+            commands.vertices[i].bounds = bounds;
+            flags = flags | 16u32;
+        }
+        commands.vertices[i].image[3] = flags;
+    }
+}
+
+fn render(shaders: Shaders, item: Item, commands: const Commands&, width: u32, height: u32,
+    pixels: append u8[>..]&) -> graphics::Outcome / { graphics::Graphics } {
+    render_mesh(shaders, item, commands.vertices, commands.indices, commands.texels, width, height, pixels)
+}
+fn render_mesh(shaders: Shaders, item: Item, points: const Vertex[:], order: const u32[:],
+    texels: const f32[4][:], width: u32, height: u32,
+    pixels: append u8[>..]&, viewport: Viewport = Viewport {}, modulation: f32[4] = [1.0; 4]) -> graphics::Outcome / { graphics::Graphics } {
+    render_batch(shaders, item, points, order, texels, width, height, pixels, viewport, modulation, item.material.blend, [])
+}
+fn pixel_scale(width: f32, height: f32) -> f32[2] / {} {
+    [2.0f32 / width, 2.0f32 / height]
+}
+fn render_batch(shaders: Shaders, item: Item, points: const Vertex[:], order: const u32[:],
+    texels: const f32[4][:], width: u32, height: u32,
+    pixels: append u8[>..]&, viewport: Viewport, modulation: f32[4],
+    blend: graphics::Blend, changes: const graphics::BlendChange[:], clip: graphics::Clip = graphics::Clip.Full,
+    lighting: Lighting = Lighting {}) -> graphics::Outcome / { graphics::Graphics } {
+    if points.len > 0xffffffff || order.len > 0xffffffff {
+        return graphics::Outcome { status: graphics::Status.InvalidGeometry };
+    }
+    let attributes = [
+        graphics::VertexAttribute { location: 0, offset: 0, format: graphics::VertexFormat.Float2 },
+        graphics::VertexAttribute { location: 1, offset: 8, format: graphics::VertexFormat.Float4 },
+        graphics::VertexAttribute { location: 2, offset: 24, format: graphics::VertexFormat.Float2 },
+        graphics::VertexAttribute { location: 3, offset: 32, format: graphics::VertexFormat.Uint4 },
+        graphics::VertexAttribute { location: 4, offset: 48, format: graphics::VertexFormat.Float4 },
+        graphics::VertexAttribute { location: 5, offset: 64, format: graphics::VertexFormat.Uint },
+        graphics::VertexAttribute { location: 6, offset: 68, format: graphics::VertexFormat.Uint },
+    ];
+    let vertices = graphics::VertexStream { data: bytes_of(points), stride: 72, attributes: attributes };
+    let indices = graphics::IndexStream { data: bytes_of(order), format: graphics::IndexFormat.Uint32 };
+    let white: f32[4] = [1.0, 1.0, 1.0, 1.0];
+    let uniforms = [Uniforms {
+        world: item.transform,
+        pixel_scale: pixel_scale(width, height),
+        tint: multiply(item.modulate, item.self_modulate),
+        modulation: match item.material.light {
+            Normal => modulation,
+            Unshaded => white,
+            LightOnly => [1.0, 1.0, 1.0, 0.0],
+        },
+        snap_vertices: if viewport.snap_2d_vertices_to_pixel {
+            1u32
+        } else {
+            0u32
+        },
+        default_sampler: sampling(item, viewport),
+        fixed_weights: if viewport.filter_precision == FilterPrecision.Fixed8 {
+            1u32
+        } else {
+            0u32
+        },
+        lighting: lighting
+    }];
+    let count: u32 = if item.visible {
+        order.len as! u32
+    } else {
+        0
+    };
+    let fallback = [white];
+    let data: const f32[4][:] = if texels.len == 0 {
+        fallback
+    } else {
+        texels
+    };
+    let draw = graphics::Draw { width: width, height: height,
+        geometry: graphics::Geometry.Indexed { vertices: vertices, indices: indices, count: count },
+        blend: blend, clip: clip, push_constants: bytes_of(uniforms),
+        storage: graphics::Storage.Read { binding: 3, data: bytes_of(data) }, changes: changes };
+    graphics::draw(shaders.vertex, shaders.fragment, draw, pixels)
+}

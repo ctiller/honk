@@ -1,0 +1,150 @@
+namespace vulkan;
+import .pipeline;
+
+fn submit(s: Session&, draw: graphics::Draw, out: append u8[>..]&) -> bool {
+    let pool = vkabi::Pool { s_type: 39, family: s.family };
+    var command_pool: u64 = 0;
+    if !good(s, vkdriver::Driver::create_command_pool(s.device, pool, 0, command_pool)) {
+        return false;
+    }
+    s.pool = command_pool;
+    let commands = vkabi::Commands { s_type: 40, pool: s.pool, count: 1 };
+    if !good(s, vkdriver::Driver::allocate_command_buffers(s.device, commands, s.command)) {
+        return false;
+    }
+    let zero: f32[4] = [0.0; 4];
+    let pass_begin = vkabi::PassBegin { s_type: 43, renderPass: s.pass, framebuffer: s.framebuffer,
+        area: vkabi::Rect { extent: vkabi::Extent2 { width: draw.width, height: draw.height } },
+        clearCount: attachment_count(draw), clear: keep(s, [draw.clear, zero]) };
+    let ib = keep(s, [vkabi::ImageBarrier { s_type: 45, srcAccess: 0x100, dstAccess: 0x800, oldLayout: 6, newLayout: 6,
+        srcFamily: 0xffffffffu32, dstFamily: 0xffffffffu32, image: s.image, subresource: vkabi::Range { aspect: 1, mips: 1, layers: 1 } }]);
+    let bb = keep(s, [vkabi::BufferBarrier { s_type: 44, srcAccess: 0x1000, dstAccess: 0x2000,
+        srcFamily: 0xffffffffu32, dstFamily: 0xffffffffu32, buffer: s.buffer, size: (graphics::pixel_bytes(draw) as u64 by runtime_check()) }]);
+    let submission = vkabi::Submit { s_type: 4, commandCount: 1, commands: keep(s, [s.command]) };
+    var constants: u64 = 0;
+    if draw.push_constants.len > 0 {
+        constants = keep(s, draw.push_constants);
+    }
+    if s.host_failed {
+        return false;
+    }
+    let begin = vkabi::Begin { s_type: 42, flags: 1 };
+    if !good(s, vkdriver::Driver::begin_command_buffer(s.command, begin)) {
+        return false;
+    }
+    vkdriver::Driver::cmd_begin_render_pass(s.command, pass_begin, 0);
+    bind_mode(s, draw.blend);
+    if s.descriptor_set != 0 {
+        vkdriver::Driver::cmd_bind_descriptor_sets(s.command, 0, s.layout, 0, 1, s.descriptor_set, 0, 0);
+    }
+    if constants != 0 {
+        vkdriver::Driver::cmd_push_constants(s.command, s.layout, PUSH_STAGES, 0, draw.push_constants.len as u32 by runtime_check(), constants);
+    }
+    draw_vertices(s, draw);
+    vkdriver::Driver::cmd_end_render_pass(s.command);
+    vkdriver::Driver::cmd_pipeline_barrier(s.command, 0x400, 0x1000, 0, 0, 0, 0, 0, 1, ib);
+    let region = vkabi::Copy { layers: vkabi::Layers { aspect: 1, layers: 1 }, extent: vkabi::Extent { width: draw.width, height: draw.height, depth: 1 } };
+    vkdriver::Driver::cmd_copy_image_to_buffer(s.command, s.image, 6, s.buffer, 1, region);
+    vkdriver::Driver::cmd_pipeline_barrier(s.command, 0x1000, 0x4000, 0, 0, 0, 1, bb, 0, 0);
+    if !good(s, vkdriver::Driver::end_command_buffer(s.command)) {
+        return false;
+    }
+    s.pending = true;
+    if !good(s, vkdriver::Driver::queue_submit(s.queue, 1, submission, 0)) {
+        return false;
+    }
+    if !good(s, vkdriver::Driver::queue_wait_idle(s.queue)) {
+        return false;
+    }
+    s.pending = false;
+    var address: u64 = 0;
+    let size = graphics::pixel_bytes(draw);
+    if !good(s, vkdriver::Driver::map_memory(s.device, s.buffer_memory, 0, size as u64 by runtime_check(), 0, address)) {
+        return false;
+    }
+    defer vkdriver::Driver::unmap_memory(s.device, s.buffer_memory);
+    if !native_memory::Memory::read(address, size, out) {
+        s.host_failed = true;
+        return false;
+    }
+    return true;
+}
+fn begin_session(s: Session&, device_index: u32, validation: bool, full_indices: bool) -> graphics::Outcome {
+    let reuse = s.reusable && s.device_index == device_index && s.validation == validation
+        && (!full_indices || s.full_indices) && !s.pending;
+    // A partial setup or failed submit must go through close on retry.
+    s.reusable = false;
+    let previous = if reuse {
+        release_frame(s)
+    } else {
+        close(s)
+    };
+    if previous.status != graphics::Status.Ok {
+        return previous;
+    }
+    s.last_error = 0;
+    s.host_failed = false;
+    s.no_device = false;
+    return graphics::Outcome {};
+}
+fn failure(s: const Session&) -> graphics::Outcome / {} {
+    return graphics::Outcome {
+        status: if s.host_failed {
+            graphics::Status.NativeFailure
+        } else if s.no_device {
+            graphics::Status.NoDevice
+        } else {
+            graphics::Status.DriverFailure
+        },
+        code: s.last_error
+    };
+}
+
+fn prepare(s: Session&, device_index: u32, validation: bool, full_indices: bool) -> graphics::Outcome {
+    let ready = begin_session(s, device_index, validation, full_indices);
+    if ready.status != graphics::Status.Ok {
+        return ready;
+    }
+    if s.device == 0 && !open(s, device_index, validation, full_indices) {
+        return failure(s);
+    }
+    s.reusable = true;
+    return graphics::Outcome {};
+} by runtime_check()
+
+fn render(s: Session&, device_index: u32, validation: bool, vertex: const u8[:], fragment: const u8[:],
+    request: graphics::Draw, out: append u8[>..]&) -> graphics::Outcome {
+    let full_indices = match request.geometry {
+        Indexed v => v.count > 0 && v.indices.format == graphics::IndexFormat.Uint32,
+        _ => false,
+    };
+    let ready = begin_session(s, device_index, validation, full_indices);
+    if ready.status != graphics::Status.Ok {
+        return ready;
+    }
+    let reuse = s.device != 0;
+    if !graphics::valid_extent(request) {
+        return graphics::Outcome { status: graphics::Status.InvalidExtent };
+    }
+    if !graphics::valid_clear(request.clear) {
+        return graphics::Outcome { status: graphics::Status.InvalidClear };
+    }
+    if !graphics::valid_changes(request) || !graphics::valid_geometry(request.geometry) {
+        return graphics::Outcome { status: graphics::Status.InvalidGeometry };
+    }
+    if !graphics::valid_push_constants(request.push_constants) {
+        return graphics::Outcome { status: graphics::Status.InvalidPushConstants };
+    }
+    if !graphics::valid_storage(request.storage) {
+        return graphics::Outcome { status: graphics::Status.InvalidStorage };
+    }
+    if !graphics::spirv(vertex) || !graphics::spirv(fragment) {
+        return graphics::Outcome { status: graphics::Status.InvalidShader };
+    }
+    if (reuse || open(s, device_index, validation, full_indices)) && upload_geometry(s, request.geometry)
+        && target(s, request) && pipeline(s, vertex, fragment, request) && submit(s, request, out) {
+        s.reusable = true;
+        return graphics::Outcome {};
+    }
+    return failure(s);
+}

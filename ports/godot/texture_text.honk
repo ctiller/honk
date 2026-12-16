@@ -1,0 +1,173 @@
+// External resources and subresources have independent, document-local
+// IDs. Nested views retain one image ID for shared texel storage.
+namespace tscn;
+import .resource_names;
+
+struct External { id: Text, file: i64 }
+struct LocalResource { id: Text, value: ResourceValue }
+fn lookup(packed: const PackedScene&, refs: const External[:], id: const u8[:]) -> i64 / {} {
+    for e in refs {
+        if text(packed, e.id) == id {
+            return e.file;
+        }
+    }
+    return -1;
+}
+fn resource_ref(r: Cursor&, packed: const PackedScene&, refs: const External[:],
+    locals: const LocalResource[:]) -> ResourceValue / {} {
+    if consume(r, "SubResource") {
+        expect(r, "(");
+        let id = quoted(r);
+        expect(r, ")");
+        for resource in locals {
+            if text(packed, resource.id) == id {
+                return resource.value;
+            }
+        }
+    } else {
+        let file = lookup(packed, refs, external_id(r));
+        if file >= 0 {
+            let asset = packed.files[file] by runtime_check();
+            if asset.kind == Kind.Texture {
+                return ResourceValue.Texture { texture: TextureRef { file: file } };
+            }
+            return asset.value;
+        }
+    }
+    return ResourceValue.None;
+}
+fn texture_ref(r: Cursor&, packed: const PackedScene&, refs: const External[:],
+    locals: const LocalResource[:]) -> TextureRef / {} {
+    match resource_ref(r, packed, refs, locals) {
+        Texture a => a.texture,
+        _ => TextureRef {},
+    }
+}
+fn parse_canvas_texture(r: Cursor&, packed: PackedScene&, name: Text&, refs: const External[:],
+    locals: const LocalResource[:]) -> TextureRef, Error / { ResourceNumbers } {
+    var texture = TextureRef {};
+    var sampler = canvas::TextureSampler {};
+    var normal = TextureRef {};
+    var highlight = TextureRef {};
+    var specular = canvas::Specular {};
+    while resource_fields(r, packed, name) {
+        let key = token(r);
+        expect(r, "=");
+        if key == "diffuse_texture" {
+            if consume(r, "null") {
+                texture = TextureRef {};
+            } else {
+                texture = texture_ref(r, packed, refs, locals);
+                if texture.file < 0 || (texture.sampler_id >= 0 && texture.atlas < 0) {
+                    return texture, Error.Reference;
+                }
+            }
+        } else if key == "normal_texture" || key == "specular_texture" {
+            var image = TextureRef {};
+            if !consume(r, "null") {
+                image = texture_ref(r, packed, refs, locals);
+                if image.file < 0 || image.sampler_id >= 0 {
+                    return texture, Error.Reference;
+                }
+            }
+            if key == "normal_texture" {
+                normal = image;
+            } else {
+                highlight = image;
+            }
+        } else if key == "specular_color" {
+            specular.color = color(r);
+        } else if key == "specular_shininess" {
+            specular.shininess = number(r);
+        } else if key == "texture_filter" {
+            let mode = integer(r, 0, 6);
+            if mode > 2 {
+                return texture, Error.Unsupported;
+            }
+            sampler.filter = canvas::texture_filter(mode);
+        } else if key == "texture_repeat" {
+            sampler.repeat = canvas::texture_repeat(integer(r, 0, 3));
+        } else {
+            return texture, Error.Unsupported;
+        }
+    }
+    if r.bad {
+        return texture, Error.Syntax;
+    }
+    if texture.file < 0 {
+        if packed.files.len >= 65536 {
+            return texture, Error.Limit;
+        }
+        // The empty wrapper draws white but has no opaque pixels.
+        texture.file = packed.files.len;
+        texture.empty_diffuse = true;
+        let first = packed.pixels.len;
+        packed.pixels.push([1.0; 4]);
+        packed.files.push(Asset { path: Text {}, kind: Kind.Texture, ready: true,
+            first: first, end: packed.pixels.len, width: 1, height: 1 });
+    }
+    // CanvasTexture binds the underlying image directly. The diffuse
+    // view still supplies the logical size and opacity queries.
+    texture.diffuse_atlas = texture.atlas;
+    texture.atlas = -1;
+    // An intervening AtlasTexture can return another CanvasTexture's
+    // RID. The mobile renderer expects a plain image and binds white.
+    let white = texture.sampler_id >= 0;
+    texture.sampler_id = packed.samplers.len;
+    packed.samplers.push(PackedSampler { settings: sampler, white: white, normal: normal, specular: highlight,
+        color: specular.color, shininess: specular.shininess });
+    return texture, Error.Ok;
+}
+
+fn parse_atlas(r: Cursor&, packed: PackedScene&, name: Text&, refs: const External[:],
+    locals: const LocalResource[:]) -> TextureRef, Error / { ResourceNumbers } {
+    var texture = TextureRef {};
+    var region = canvas::Rect2 { position: [0.0; 2], size: [0.0; 2] };
+    var margin = region;
+    var filter_clip = false;
+    while resource_fields(r, packed, name) {
+        let key = token(r);
+        expect(r, "=");
+        if key == "atlas" {
+            texture = texture_ref(r, packed, refs, locals);
+            if texture.file < 0 {
+                return texture, Error.Reference;
+            }
+        } else if key == "region" || key == "margin" {
+            let v = components(r, "Rect2", 4);
+            let rect = canvas::Rect2 { position: [v[0], v[1]], size: [v[2], v[3]] };
+            if key == "region" {
+                region = rect;
+            } else {
+                margin = rect;
+            }
+        } else if key == "filter_clip" {
+            filter_clip = boolean(r);
+        } else {
+            return texture, Error.Unsupported;
+        }
+    }
+    if r.bad || texture.file < 0 {
+        return texture, Error.Syntax;
+    }
+    let extent = texture_resource(packed, texture, -1).size;
+    if texture.atlas >= 0 {
+        // Only the view that submits to the underlying image controls
+        // clipping. Each parent replaces the child's filter_clip.
+        let parent = packed.atlases[texture.atlas] by runtime_check();
+        filter_clip = parent.filter_clip;
+    }
+    var view = canvas::atlas_texture(texture.atlas, extent, region, margin);
+    // Drawing stops at a wrapper. Picking follows its diffuse chain.
+    view.diffuse_atlas = texture.diffuse_atlas;
+    texture.diffuse_atlas = -1;
+    view.filter_clip = filter_clip;
+    for i in 0..2 {
+        if region.size[i] < 0.0 || margin.size[i] < 0.0 || view.size[i] > 2147483647.0 {
+            return texture, Error.Unsupported;
+        }
+    }
+    texture.atlas = packed.atlases.len;
+    packed.atlases.push(view);
+    return texture, Error.Ok;
+}

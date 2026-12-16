@@ -1,0 +1,383 @@
+// Retained local transforms and per-node settings.
+namespace canvas;
+import .control;
+import .canvas_layer;
+import .animation;
+import .node_3d;
+import .sprite;
+import math;
+
+struct Components {
+    rotation: f32, scale: f32[2], skew: f32,
+}
+
+fn decompose(t: Transform2D) -> Components / { TransformMath } {
+    let det = t.x[0] * t.y[1] - t.x[1] * t.y[0];
+    let sign: f32 = if det < 0.0 {
+        -1.0
+    } else if det > 0.0 {
+        1.0
+    } else {
+        0.0
+    };
+    let sx: f32 = TransformMath::sqrt(t.x[0] * t.x[0] + t.x[1] * t.x[1]);
+    let sy: f32 = TransformMath::sqrt(t.y[0] * t.y[0] + t.y[1] * t.y[1]);
+    var dot: f32 = 0.0;
+    if sx != 0.0 && sy != 0.0 {
+        dot = (t.x[0] / sx) * (sign * (t.y[0] / sy)) + (t.x[1] / sx) * (sign * (t.y[1] / sy));
+    }
+    let angle: f32 = TransformMath::acos(clamp(dot, -1.0f32, 1.0f32));
+    return Components { rotation: TransformMath::atan2(t.x[1], t.x[0]), scale: [sx, sign * sy],
+        skew: angle - 1.5707963267948966f32 };
+}
+
+enum LightBlend { Add, Subtract, Mix }
+struct DirectionalLight2D {
+    enabled: bool = true, editor_only: bool = false,
+    color: f32[4] = [1.0; 4], energy: f32 = 1.0,
+    blend: LightBlend = LightBlend.Add,
+    layer_min: i32 = 0, layer_max: i32 = 0,
+    height: f32 = 0.0,
+}
+struct PointLight2D {
+    light: DirectionalLight2D = DirectionalLight2D {},
+    offset: f32[2] = [0.0; 2], texture_scale: f32 = 1.0,
+    z_min: i32 = -4096, z_max: i32 = 4096, item_mask: u32 = 1,
+}
+enum CanvasEffect {
+    Spatial { settings: spatial::Node3D },
+    Line { slot: i64 },
+    Polygon { slot: i64 },
+    Point { settings: PointLight2D },
+    Directional { settings: DirectionalLight2D },
+    Sprite { settings: SpriteSettings, snapped: bool = false },
+    None, Modulate { color: f32[4] }, Camera { settings: Camera2D },
+    Layer { settings: CanvasLayer }, Parallax { settings: Parallax2D }, Gui { settings: Control },
+}
+struct Node2D {
+    name_start: i64 = 0, name_len: i64 = 0,
+    item: Item = Item {},
+    order: Order = Order {},
+    drawing: i64 = -1,
+    texture_id: i64 = -1,
+    player: AnimatedSprite2D = AnimatedSprite2D {},
+    effect: CanvasEffect = CanvasEffect.None,
+    components: Components = Components { rotation: 0.0, scale: [1.0; 2], skew: 0.0 },
+    dirty: bool = true,
+    // A Node2D write queues a notification even for an unchanged value.
+    // Control setters notify only on changes.
+    transform_written: bool = false,
+    world_invalid: bool = true,
+    entry_origin: f32[2] = [0.0; 2],
+    rect_changed: bool = false,
+    direction_changed: bool = false,
+    parent_direction_read: bool = false,
+    invalidate_parent_minimum: bool = false,
+    minimum_next: i64 = -1,
+}
+
+// Invalidate only this node's packed quad. Subsequent snapshots build
+// its current quad without appending drawings or pixels to the scene.
+fn apply_sprite(node: Node2D&, settings: SpriteSettings) -> bool / {} {
+    match node.effect {
+        Sprite old => {
+            if !valid_sprite(settings) {
+                return false;
+            }
+            node.drawing = -1;
+            node.effect = CanvasEffect.Sprite { settings: settings };
+            return true;
+        },
+        _ => false,
+    }
+}
+
+fn is_layer(node: Node2D) -> bool / {} {
+    match node.effect {
+        Layer l => true,
+        _ => false,
+    }
+}
+
+fn is_control(node: Node2D) -> bool / {} {
+    match node.effect {
+        Gui => true,
+        _ => false,
+    }
+}
+fn notify_transform(node: Node2D&) / {} {
+    node.transform_written = true;
+    node.world_invalid = true;
+}
+fn apply_control(node: Node2D&, settings: Control, settled: bool = false) / {} {
+    var c = settings;
+    match node.effect {
+        Gui previous => {
+            let old = previous.settings;
+            if !c.attached && old.rtl_pending && !c.rtl_pending && c.direction == Direction.Inherit {
+                node.parent_direction_read = true;
+            }
+            if c.direction != old.direction {
+                node.direction_changed = true;
+                if c.rtl_pending {
+                    c.rtl = right_to_left(c, c.parent);
+                }
+            }
+            // Setters that already resolved the rectangle consume one
+            // measurement. Repeating it here could apply a fit minimum
+            // from the new size before the resize notification.
+            if (!c.measured && (c.anchors != old.anchors || c.offsets != old.offsets || c.grow != old.grow))
+                || c.minimum != old.minimum || c.maximum != old.maximum {
+                c.layout_pending = true;
+            }
+            if c.attached && c.minimum != old.minimum {
+                c.minimum_valid = false;
+            }
+            if c.attached && c.maximum != old.maximum {
+                c.maximum_valid = false;
+            }
+            // Invalidate immediately, even with a notification pending.
+            // A second setter can request the minimum before drawing.
+            let changed_image = c.texture_rect
+                && (c.texture.expand != old.texture.expand || c.texture.size != old.texture.size || layout_changed(c.size, old.size));
+            let changed_patch = c.nine_patch && c.patch.margins != old.patch.margins;
+            if !settled && c.attached && old.attached && (!old.minimum_pending || c.minimum_pending)
+                && (changed_image || changed_patch) {
+                // A resize has just read the minimum. An expand edit
+                // propagates only if the old cache was still valid.
+                if old.minimum_valid || layout_changed(c.size, old.size) {
+                    node.invalidate_parent_minimum = true;
+                }
+                c.minimum_valid = false;
+                c.minimum_pending = c.visible_in_tree;
+                if !c.visible_in_tree {
+                    c.last_minimum = [-1.0; 2];
+                }
+            }
+            let changed = c.attached && (layout_changed(c.position, old.position) || layout_changed(c.size, old.size));
+            // NinePatchRect emits item_rect_changed for a new region
+            // even when its own layout and transform are unchanged.
+            if changed || (c.attached && c.nine_patch && c.patch.region != old.patch.region) {
+                node.rect_changed = true;
+            }
+            if changed || (!c.attached && c.position != old.position)
+                || c.pivot_offset != old.pivot_offset || c.pivot_offset_ratio != old.pivot_offset_ratio {
+                notify_transform(node);
+            }
+        },
+        _ => {},
+    }
+    c.measured = false;
+    let shift = pivot_translation(c, node.item.transform);
+    node.item.transform.origin = [c.position[0] + shift[0], c.position[1] + shift[1]];
+    node.effect = CanvasEffect.Gui { settings: c };
+}
+fn arrange_node(node: Node2D&, parent: Area, viewport: Area, visible: bool, settle: bool = false,
+    post_entry: bool = false, translation: bool = false) -> Area / {} {
+    match node.effect {
+        Gui g => {
+            var c = g.settings;
+            // A child's cached rectangle only follows item_rect_changed.
+            // Its own next layout edit sees the exact parent size, even
+            // if the previous resize was too small to send that signal.
+            let direction = node.direction_changed || parent.direction_changed;
+            let showing = visible && !c.visible_in_tree;
+            let entering = !c.attached;
+            if showing || post_entry {
+                c.maximum_valid = false;
+            }
+            // A visible Control receives VISIBILITY_CHANGED before
+            // ENTER_TREE refreshes the theme. Only this first layout
+            // still uses a minimum cached by an off-tree setter.
+            if entering && visible && (c.texture_rect || c.nine_patch) {
+                arrange(c, parent);
+            }
+            // A parent rectangle notification reads the child's minimum
+            // before the inherited direction change invalidates it.
+            if (c.minimum_valid || parent.rect_changed) && (direction || entering) && !parent.entering {
+                node.invalidate_parent_minimum = true;
+            }
+            if direction || entering || translation {
+                c.minimum_valid = false;
+            }
+            var refresh = c.minimum_pending && (settle || showing || entering);
+            if refresh {
+                c.minimum_pending = false;
+                if settle && visible && (c.texture_rect || c.nine_patch) {
+                    refresh = report_minimum(c);
+                }
+            }
+            c.attached = true;
+            c.visible_in_tree = visible;
+            var reported = c.size;
+            var settled = post_entry || translation;
+            if c.layout_pending || entering || settled || parent.rect_changed || direction || showing || refresh {
+                arrange(c, parent);
+                reported = c.size;
+                // A parent's resize reaches its children before its
+                // visibility or direction notification. Both trigger
+                // another measurement, even for a hidden direction edit.
+                let notified_again = !entering && (showing || direction) && parent.rect_changed;
+                if ((settle && visible) || notified_again) && c.texture_rect {
+                    // A fit-mode minimum depends on the other axis. A
+                    // second measurement below the resize tolerance
+                    // updates this control but sends no child notification.
+                    measure_control(c);
+                    settled = true;
+                    if visible {
+                        c.minimum_valid = true;
+                    }
+                    if layout_changed(c.size, reported) {
+                        reported = c.size;
+                    }
+                }
+                if visible && (post_entry || settle) && (c.texture_rect || c.nine_patch) {
+                    c.last_minimum = c.cached_minimum;
+                }
+            } else {
+                c.parent = parent;
+            }
+            // A hidden control invalidates its minimum without queuing
+            // a resize. The next setter measures the new minimum even
+            // when the control is still hidden.
+            if !visible {
+                c.minimum_pending = false;
+                if direction || entering {
+                    c.last_minimum = [-1.0; 2];
+                }
+            } else if (direction || showing) && !entering && !settle {
+                // Both direction and visibility changes queue a minimum
+                // read even with an unchanged rectangle. It runs after
+                // descendants invalidate their parents.
+                c.minimum_pending = true;
+            }
+            apply_control(node, c, settled || entering);
+            let area = Area { size: reported, rtl: c.rtl, rect_changed: node.rect_changed,
+                direction_changed: direction, entering: entering || post_entry || translation };
+            node.rect_changed = false;
+            node.direction_changed = false;
+            node.parent_direction_read = false;
+            return area;
+        },
+        // Direction crosses non-Control ancestors even when the
+        // anchoring rectangle resets to the viewport or to zero.
+        Layer => Area { size: viewport.size, rect_changed: viewport.rect_changed, rtl: parent.rtl, direction_changed: parent.direction_changed },
+        _ => Area { rtl: parent.rtl, direction_changed: parent.direction_changed },
+    }
+}
+
+// Setting a matrix invalidates the decomposed properties. As in Godot,
+// changing any property rebuilds both basis columns, even for position.
+fn set_transform(node: Node2D&, t: Transform2D) / {} {
+    notify_transform(node);
+    node.item.transform = t;
+    node.dirty = true;
+}
+fn refresh(node: Node2D&) / { TransformMath } {
+    if node.dirty {
+        node.components = decompose(node.item.transform);
+        if is_layer(node) {
+            node.components.skew = 0.0;
+        }
+        node.dirty = false;
+    }
+}
+fn rebuild(node: Node2D&) / { TransformMath } {
+    notify_transform(node);
+    let c = node.components;
+    node.item.transform.x = [TransformMath::cos(c.rotation) * c.scale[0], TransformMath::sin(c.rotation) * c.scale[0]];
+    node.item.transform.y = [-TransformMath::sin(c.rotation + c.skew) * c.scale[1], TransformMath::cos(c.rotation + c.skew) * c.scale[1]];
+    match node.effect {
+        Gui g => {
+            var control = g.settings;
+            control.snap_origin = abs(TransformMath::sin(4.0f32 * c.rotation)) < 0.00001f32;
+            apply_control(node, control);
+        },
+        _ => {},
+    }
+}
+fn set_position(node: Node2D&, position: f32[2]) / { TransformMath } {
+    match node.effect {
+        Gui g => {
+            var control = g.settings;
+            control_rect(control, position, control.size);
+            apply_control(node, control);
+            return;
+        },
+        _ => {},
+    }
+    refresh(node);
+    node.item.transform.origin = position;
+    rebuild(node);
+}
+fn set_rotation(node: Node2D&, radians: f32) / { TransformMath } {
+    refresh(node);
+    if is_control(node) && node.components.rotation == radians {
+        return;
+    }
+    node.components.rotation = radians;
+    rebuild(node);
+}
+fn set_skew(node: Node2D&, radians: f32) / { TransformMath } {
+    refresh(node);
+    node.components.skew = radians;
+    rebuild(node);
+}
+fn set_scale(node: Node2D&, scale: f32[2]) / { TransformMath } {
+    refresh(node);
+    if is_control(node) && node.components.scale == scale {
+        return;
+    }
+    for i in 0..2 {
+        let small = match node.effect {
+            Gui => scale[i] == 0.0,
+            Layer => false,
+            _ => abs(scale[i]) < 0.00001f32,
+        };
+        node.components.scale[i] = if small {
+            0.00001f32
+        } else {
+            scale[i]
+        };
+    }
+    rebuild(node);
+}
+// Scale, follow flags and limits take effect on the next scroll event.
+// Offset, autoscroll and repeat-size edits schedule one immediately.
+fn set_parallax(node: Node2D&, settings: Parallax2D) -> bool / {} {
+    match node.effect {
+        Parallax state => {
+            let old_state = state.settings;
+            var p = normalize_parallax(settings);
+            p.pending = old_state.pending || p.autoscroll != old_state.autoscroll
+                || p.scroll_offset != old_state.scroll_offset || p.screen_offset != old_state.screen_offset
+                || settings.repeat_size != old_state.repeat_size;
+            node.effect = CanvasEffect.Parallax { settings: p };
+            return true;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+fn scroll_node(node: Node2D&, size: u32[2], snapping: bool, delta: f32, notify: bool, center: f32[2]) -> bool / { TransformMath } {
+    match node.effect {
+        Parallax state => {
+            var p = state.settings;
+            scroll_tick(p, delta);
+            if notify {
+                scroll_camera(p, center, size, snapping);
+            }
+            if p.pending {
+                refresh(node);
+                let position = parallax_position(p, size, node.components.scale);
+                set_position(node, position);
+                p.pending = false;
+                node.effect = CanvasEffect.Parallax { settings: p };
+                return true;
+            }
+        },
+        _ => {},
+    }
+    return false;
+}
