@@ -11,6 +11,7 @@ if __package__:
     from .array_cases import add_arrays, compare_arrays, surface, validate_arrays
     from .albedo_cases import add_albedo, write_images
     from .directional_cases import add_directional, validate_directional
+    from .layer_cases import add_layers, validate_layers
     from .local_light_cases import add_local_lights, validate_local_lights
     from .material_cases import add_materials, material_limits, validate_materials
     from .fingerprint import HERE, ROOT, VERSION, run
@@ -20,6 +21,7 @@ else:
     from array_cases import add_arrays, compare_arrays, surface, validate_arrays
     from albedo_cases import add_albedo, write_images
     from directional_cases import add_directional, validate_directional
+    from layer_cases import add_layers, validate_layers
     from local_light_cases import add_local_lights, validate_local_lights
     from material_cases import add_materials, material_limits, validate_materials
     from fingerprint import HERE, ROOT, VERSION, run
@@ -112,10 +114,12 @@ def validate(corpus, data):
     frames = {key: data[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus)}
     validate_arrays(frames)
     validate_directional(frames)
+    validate_layers(frames)
     validate_local_lights(frames)
     validate_materials(frames)
     validate_saved(frames)
-    blank = {"empty", "back", "mirror back", "front culled", "outside", "invisible"}
+    blank = {"empty", "back", "mirror back", "front culled", "outside", "invisible",
+             "layers-zero-camera", "layers-zero-mesh"}
     if {name for name, frame in frames.items() if not any(frame)} != blank:
         raise AssertionError("unexpected coverage or empty Godot frame")
     if any(frames[key] != frames["front"] for key in ("reflected", "back shown", "two sided", "mirror front", "double reflection")):
@@ -221,6 +225,7 @@ def main():
         add_local_lights(work, corpus)
         add_materials(work, corpus)
         add_saved(godot, work, corpus)
+        add_layers(work, corpus)
         payload = struct.pack("<I", len(corpus)) + b"".join(corpus.values())
         (work / "mesh.bin").write_bytes(bytes(4) + payload)
         name, ref, supported, trace, arrays = reference(godot, work, 0, corpus)

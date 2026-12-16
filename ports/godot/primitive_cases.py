@@ -179,6 +179,8 @@ def geometry(corpus, data):
                 offset += normals * 12 + tangents * 16 + colors * 16 + (uv + uv2) * 8
             if key == resources:
                 resources += 1
+        if label.startswith("layers-") and ids != [0, 0, 0]:
+            raise AssertionError(f"{label} expected three instances of one mesh, got {ids}")
         if label.startswith("saved-") and ids != ([0, 0, 0] if label == "saved-shared" else [0]):
             raise AssertionError(f"{label} unexpected array mesh sharing {ids}")
         if not resources or (label == "shared primitives" and ids != [0, 0, 0, 0, -1, 1]):

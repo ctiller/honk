@@ -27,6 +27,28 @@ For a spot, supply `spatial::Beam.Spot { angle: 30, attenuation: 2 }`.
 Edits preserve the light's class. Range must be finite and nonnegative.
 Zero disables the light. Radial attenuation accepts signed finite exponents.
 
+## Render layers
+
+Set `layers` on MeshInstance3D and light nodes. Each defaults to 1.
+The active Camera3D sees a mesh or light if its `cull_mask` (default
+`0xfffff`) shares a bit with that node's layers. A parent hidden by
+the camera mask can still have visible children. Setting `visible` to
+false hides the whole subtree.
+
+Set `light_cull_mask` on a light to choose which meshes it illuminates.
+The default is `0xffffffff`. A visible mesh must share a layer with
+this mask. That layer need not be visible to the camera. For example,
+a camera on layer 1 sees a light on layer 1 and a mesh on layers 1
+and 2. The light can illuminate the mesh through layer 2 alone.
+
+In Honk, edit `Node3D.layers` with `spatial::apply_node`. Use
+`cull_mask` on the camera or either light struct with the corresponding
+setter. Masks use the low 32 bits of a signed 64-bit decimal integer
+in a scene file. For individual layers 1–20,
+use `spatial::layer_value(mask, layer)` and
+`spatial::set_layer_value(mask, layer, enabled)`. Both return false
+for invalid layer numbers and leave the mask unchanged.
+
 ## Shading
 
 For direct Honk instances, set `MeshInstance3D.shading` and
@@ -64,7 +86,8 @@ also disagree about the highlight boundary in Godot.
 ## Limits
 
 Allow up to eight visible lights of each kind per view, excluding
-zero ranges. The renderer [pairs lights](../../ports/godot/mesh_light_bounds.honk)
+zero ranges and lights outside the camera mask. The renderer
+[pairs lights](../../ports/godot/mesh_light_bounds.honk)
 with each mesh using overlapping world bounds before clamping the range.
 Pairing can differ at touching bounds or when saved bounds differ from geometry.
 Godot can budget positional lights per mesh. With an active camera, exceeding
@@ -73,7 +96,7 @@ missing normals, a world transform rejected by `affine_inverse`
 or a nonfinite normal matrix. The inverse checks a binary32 determinant
 before applying the view. Nearly dependent axes can lose precision.
 Use the default environment. Per-vertex shading, environment reflections,
-shadows, other light types, light masks and physical units are unsupported.
+shadows, other light types and physical units are unsupported.
 
 After `vulkan::prepare`, `spatial::color_precision(session.vendor_id)`
 selects Fraction4 on GeForce and Fraction8 on Iris Xe.

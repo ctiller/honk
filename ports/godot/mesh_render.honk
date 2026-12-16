@@ -300,23 +300,27 @@ fn light_rgb(color: f32[3], energy: f32, negative: bool, specular: f32, precisio
 // Each light occupies four rows: direction or position with kind,
 // intensity, radial falloff and cone axis. The shader accumulates
 // directional lights first, then omni lights, then spots.
-fn collect_lights(scene: canvas::SceneTree&, batch: SurfaceBatch&, view: Transform3D, precision: ColorPrecision)
+fn collect_lights(scene: canvas::SceneTree&, batch: SurfaceBatch&, view: Transform3D, precision: ColorPrecision, camera_mask: u32 = 0xfffff)
     -> bool / { canvas::TransformMath, canvas::ColorMath } {
     if batch.data.len != 0 {
         return false;
     }
     var omni: f32[4][>..] = [];
     var spots: f32[4][>..] = [];
-    var cones: LightBounds[>..] = [];
+    var points: LightTarget[>..] = [];
+    var cones: LightTarget[>..] = [];
     var id = 0;
     while id >= 0 {
-        match node(scene, id).kind {
+        let n = node(scene, id);
+        let in_view = (n.layers & camera_mask) != 0u32;
+        match n.kind {
             Directional sun => {
-                if is_visible_in_tree(scene, id) {
+                if in_view && is_visible_in_tree(scene, id) {
                     if batch.data.len == 32 {
                         return false;
                     }
                     let light = sun.settings;
+                    batch.lights.push(LightTarget { mask: light.cull_mask });
                     let world = global_transform(scene, id);
                     let d = normalize(direction(view.basis, world.basis.z));
                     batch.data.push([canvas::half_coord(d[0]), canvas::half_coord(d[1]), canvas::half_coord(d[2]), 0]);
@@ -327,7 +331,7 @@ fn collect_lights(scene: canvas::SceneTree&, batch: SurfaceBatch&, view: Transfo
             },
             LocalLight lamp => {
                 let light = lamp.settings;
-                if light.range > 0 && is_visible_in_tree(scene, id) {
+                if in_view && light.range > 0 && is_visible_in_tree(scene, id) {
                     let world = global_transform(scene, id);
                     let p = xform(view, world.origin);
                     let rgb = light_rgb(light.color, light.energy, light.negative, light.specular * 2, precision);
@@ -337,7 +341,8 @@ fn collect_lights(scene: canvas::SceneTree&, batch: SurfaceBatch&, view: Transfo
                             if omni.len == 32 {
                                 return false;
                             }
-                            batch.local_bounds.push(lamp_bounds(world, light.range, 180));
+                            let volume = LightVolume.Local { bounds: lamp_bounds(world, light.range, 180) };
+                            points.push(LightTarget { mask: light.cull_mask, volume: volume });
                             omni.push([p[0], p[1], p[2], 1]);
                             omni.push(rgb);
                             omni.push([scale, light.attenuation, 0, 0]);
@@ -349,7 +354,8 @@ fn collect_lights(scene: canvas::SceneTree&, batch: SurfaceBatch&, view: Transfo
                             }
                             let d = normalize(direction(view.basis, world.basis.z));
                             let cosine = canvas::TransformMath::cos(cone.angle * 0.017453292519943295f32);
-                            cones.push(lamp_bounds(world, light.range, cone.angle));
+                            let volume = LightVolume.Local { bounds: lamp_bounds(world, light.range, cone.angle) };
+                            cones.push(LightTarget { mask: light.cull_mask, volume: volume });
                             spots.push([p[0], p[1], p[2], 2]);
                             spots.push(rgb);
                             spots.push([scale, light.attenuation, cosine, 1.0f32 / cone.attenuation]);
@@ -364,8 +370,8 @@ fn collect_lights(scene: canvas::SceneTree&, batch: SurfaceBatch&, view: Transfo
     }
     batch.data.append(omni);
     batch.data.append(spots);
-    batch.local_bounds.append(cones);
-    batch.light_count = batch.data.len / 4;
+    batch.lights.append(points);
+    batch.lights.append(cones);
     true
 }
 
@@ -523,13 +529,13 @@ fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
 }
 
 fn append_surface(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instance: MeshInstance3D,
-    model: Transform3D, view: Transform3D, precision: ColorPrecision, surface: i64 = 0) -> bool / { canvas::ColorMath, canvas::TransformMath } {
+    model: Transform3D, view: Transform3D, precision: ColorPrecision, surface: i64 = 0, layers: u32 = 1) -> bool / { canvas::ColorMath, canvas::TransformMath } {
     let index = surface_index(scene, instance.mesh, surface);
     if index < 0 {
         return false;
     }
     let mesh = scene.meshes[instance.mesh] by runtime_check();
-    let lights = paired_lights(scene, mesh, model, batch.light_count, batch.local_bounds);
+    let lights = paired_lights(scene, mesh, model, layers, batch.lights);
     append_geometry(scene, batch, instance, model, view, precision, scene.mesh_surfaces[index] by runtime_check(), lights)
 }
 
@@ -664,7 +670,8 @@ fn render_scene(shaders: canvas::Shaders, scene: canvas::SceneTree&, width: u32,
         let viewport: f32[2] = [width, height];
         let camera, ok = current_view(scene, viewport);
         let view, invertible = affine_inverse(camera.transform);
-        if !ok || !invertible || !collect_lights(scene, batch, view, precision) {
+        let camera_mask = camera.camera.cull_mask;
+        if !ok || !invertible || !collect_lights(scene, batch, view, precision, camera_mask) {
             return graphics::Outcome { status: graphics::Status.InvalidGeometry };
         }
         let m = camera.projection;
@@ -673,12 +680,13 @@ fn render_scene(shaders: canvas::Shaders, scene: canvas::SceneTree&, width: u32,
         batch.viewport = viewport;
         var id = 0;
         while id >= 0 {
-            match node(scene, id).kind {
+            let n = node(scene, id);
+            match n.kind {
                 Mesh obj => {
-                    if obj.settings.mesh >= 0 && is_visible_in_tree(scene, id) {
+                    if obj.settings.mesh >= 0 && (n.layers & camera_mask) != 0u32 && is_visible_in_tree(scene, id) {
                         let model = global_transform(scene, id);
                         let mesh = scene.meshes[obj.settings.mesh] by runtime_check();
-                        let lights = paired_lights(scene, mesh, model, batch.light_count, batch.local_bounds);
+                        let lights = paired_lights(scene, mesh, model, n.layers, batch.lights);
                         var index = mesh.first;
                         for surface in 0..mesh.count {
                             let geometry = scene.mesh_surfaces[index] by runtime_check();

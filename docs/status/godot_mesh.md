@@ -26,7 +26,9 @@ This replaces the settings on all surfaces. Mesh ID -1 clears the mesh.
 
 `spatial::render_scene` uses the [active camera](godot_3d.md#camera3d)
 and draws attached, visible instances with clockwise fronts and shared
-reverse depth. It clears to transparent black even without a camera.
+reverse depth. [Render layers](godot_lighting.md#render-layers) control
+camera visibility and which lights reach each instance. The renderer
+clears to transparent black even without a camera.
 Each surface uses an opaque material. Direct instances default to unshaded.
 
 [`spatial::add_primitive`](../../ports/godot/primitive_mesh.honk) and the
@@ -114,10 +116,12 @@ py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-godot.exe --godot buil
 The [mesh comparison](../../ports/godot/mesh_3d_fingerprint.py) uses Godot
 4.7.2 mobile, `honkc --trust=unverified` and `spirv-val` on Windows x64.
 On Intel Iris Xe and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`,
-2,187 programmatic surface readbacks and 300 packed scene traces matched
+2,187 programmatic surface readbacks and 370 packed scene traces matched
 exactly. Traces include surface names and arrays, shared mesh IDs, active
-albedo RGB, culling and a flag for the built-in fallback. Of 692 offscreen
-48×32 RGBA8 frames, 652 matched exactly on Iris Xe and 653 on GeForce.
+albedo RGB, culling and a flag for the built-in fallback. Of 762 offscreen
+48×32 RGBA8 frames, 722 matched exactly on Iris Xe and 723 on GeForce.
+All 70 [render layer scenes](../../ports/godot/layer_cases.py) matched
+exactly, including cameras and lights using the high mask bits.
 Fourteen scenes use [Godot-saved meshes](../../ports/godot/save_mesh_cases.gd),
 including [mixed compression, repeated dictionary keys and indices 65,535
 and 65,536](../../ports/godot/saved_cases.py).
