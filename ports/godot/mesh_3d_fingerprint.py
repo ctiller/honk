@@ -16,6 +16,7 @@ if __package__:
     from .clearcoat_cases import add_clearcoat, compare_clearcoat, validate_clearcoat
     from .distance_cases import add_distances, validate_distances
     from .emission_cases import add_emission, validate_emission
+    from .environment_cases import add_environment, compare_environment, validate_environment
     from .visibility_cases import add_visibility, validate_visibility
     from .albedo_cases import add_albedo, write_images
     from .directional_cases import add_directional, validate_directional
@@ -36,6 +37,7 @@ else:
     from clearcoat_cases import add_clearcoat, compare_clearcoat, validate_clearcoat
     from distance_cases import add_distances, validate_distances
     from emission_cases import add_emission, validate_emission
+    from environment_cases import add_environment, compare_environment, validate_environment
     from visibility_cases import add_visibility, validate_visibility
     from albedo_cases import add_albedo, write_images
     from directional_cases import add_directional, validate_directional
@@ -140,6 +142,7 @@ def validate(corpus, data):
     validate_clearcoat(frames)
     validate_distances(frames)
     validate_emission(frames)
+    validate_environment(frames)
     validate_visibility(frames)
     validate_directional(frames)
     validate_layers(frames)
@@ -149,7 +152,7 @@ def validate(corpus, data):
     validate_materials(frames)
     validate_saved(frames)
     blank = {"empty", "back", "mirror back", "front culled", "outside", "invisible",
-             "layers-zero-camera", "layers-zero-mesh"}
+             "layers-zero-camera", "layers-zero-mesh", "env-no-camera"}
     if {name for name, frame in frames.items() if not any(frame)} != blank:
         raise AssertionError("unexpected coverage or empty Godot frame")
     if any(frames[key] != frames["front"] for key in ("reflected", "back shown", "two sided", "mirror front", "double reflection")):
@@ -206,7 +209,7 @@ def compare(corpus, ref, got, iris):
                   "maps-packed-spec-0": 16 if iris else 35, "maps-standard-spec-0": 16 if iris else 35}
     map_counts = dict.fromkeys(map_limits, 0)
     comparisons = {"normal": compare_normal, "detail": compare_detail, "diffuse": compare_diffuse,
-                   "coat": compare_clearcoat}
+                   "coat": compare_clearcoat, "env": compare_environment}
     differences = dict.fromkeys(comparisons, 0)
     last_map = -1
     for offset, (a, b) in enumerate(zip(ref, got)):
@@ -249,7 +252,7 @@ def compare(corpus, ref, got, iris):
     if materials > (2889 if iris else 3191):
         raise AssertionError(f"too many material differences: {materials}")
     return (lighting, positional, materials, sum(map_counts.values()),
-            differences["normal"], differences["detail"], differences["diffuse"], differences["coat"])
+            differences["normal"], differences["detail"], differences["diffuse"], differences["coat"], differences["env"])
 
 
 def main():
@@ -281,6 +284,7 @@ def main():
         add_detail(work, corpus)
         add_diffuse(work, corpus)
         add_clearcoat(work, corpus)
+        add_environment(work, corpus)
         add_layers(work, corpus)
         add_budgets(work, corpus)
         add_billboards(work, corpus)
@@ -319,7 +323,8 @@ def main():
                 records = compare_arrays(corpus, arrays, (work / "honk-arrays.bin").read_bytes())
                 scenes = compare_geometry(corpus, trace, (work / "honk-geometry.bin").read_bytes())
                 iris = "Iris(R) Xe" in name
-                lighting, positional, materials, highlights, normals, details, diffuse, coat = compare(corpus, expected, got, iris)
+                lighting, positional, materials, highlights, normals, details, diffuse, coat, env = compare(corpus, expected, got, iris)
+                validate_environment({key: got[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus) if key.startswith("env-")})
                 validate_clearcoat({key: got[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus) if key.startswith("coat-")})
                 validate_diffuse({key: got[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus) if key.startswith("diffuse-")})
                 validate_detail({key: got[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus) if key.startswith("detail-")})
@@ -330,7 +335,7 @@ def main():
                       f"RGB deltas of one on curved surfaces {lighting}, local lights {positional}, "
                       f"bounded material differences {materials}, map highlight pixels {highlights}, "
                       f"normal map pixels {normals}, detail pixels {details}, rim and backlight pixels {diffuse}, "
-                      f"clearcoat pixels {coat}, "
+                      f"clearcoat pixels {coat}, environment pixels {env}, "
                       f"Godot {hashlib.sha256(expected).hexdigest()} Honk {hashlib.sha256(got).hexdigest()} "
                       f"{scenes} geometry traces {hashlib.sha256(trace).hexdigest()} "
                       f"{records} surfaces {hashlib.sha256(arrays).hexdigest()}", flush=True)

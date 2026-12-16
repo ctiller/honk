@@ -7,9 +7,10 @@ HERE = Path(__file__).resolve().parent
 PACKED = 0xffffffff
 
 
-def packed(path, steps=()):
+def packed(path, steps=(), *, opaque=False):
     name = ("res://primitive/" + path).encode()
-    data = struct.pack("<II", PACKED, len(name)) + name + struct.pack("<I", len(steps))
+    flags = len(steps) | (0x80000000 if opaque else 0)
+    data = struct.pack("<II", PACKED, len(name)) + name + struct.pack("<I", flags)
     for step in steps:
         if isinstance(step, tuple):
             op, *args = step
@@ -21,6 +22,14 @@ def packed(path, steps=()):
                 data += struct.pack("<I3f", 5, *args)
             elif op == "camera":
                 data += struct.pack("<II", 6, *args)
+            elif op == "add-camera":
+                data += struct.pack("<I", 11)
+            elif op in ("first", "unset", "assign", "detach"):
+                code = {"first": 7, "unset": 8, "assign": 9, "detach": 10}[op]
+                data += struct.pack("<I", code)
+                for path in args:
+                    field = path.encode()
+                    data += struct.pack("<I", len(field)) + field
             elif op in ("parent", "rename"):
                 node, value = args
                 data += struct.pack("<I", 2 if op == "parent" else 3)

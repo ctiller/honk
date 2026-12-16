@@ -27,8 +27,8 @@ This replaces the settings on all surfaces. Mesh ID -1 clears the mesh.
 `spatial::render_scene` uses the [active camera](godot_3d.md#camera3d)
 and draws attached, visible instances with clockwise fronts and shared
 reverse depth. [Render layers](godot_lighting.md#render-layers) control
-camera visibility and which lights reach each instance. The renderer
-clears to transparent black even without a camera.
+camera visibility and which lights reach each instance. The default
+[background](godot_environment.md) is transparent black.
 Each surface uses an opaque material. Direct instances default to unshaded.
 
 Set `visibility_range_begin` and `visibility_range_end` on a MeshInstance3D
@@ -133,13 +133,14 @@ py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-graphics-pipe.exe --go
 The [mesh comparison](../../ports/godot/mesh_3d_fingerprint.py) uses Godot
 4.7.2 mobile, `honkc --trust=unverified` and `spirv-val` on Windows x64.
 On Intel Iris Xe and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`,
-2,187 surface readbacks and 1,716 packed scene traces matched exactly.
+2,187 surface readbacks and 2,142 packed scene traces matched exactly.
 Traces include surface names and arrays, shared mesh IDs, active albedo RGB,
-culling and a fallback flag. Of 2,108 offscreen 48×32 RGBA8 frames,
-1,965 matched exactly on Iris Xe and 1,974 on GeForce.
+culling and a fallback flag. Of 2,534 offscreen 48×32 RGBA8 frames,
+2,390 matched exactly on Iris Xe and 2,399 on GeForce.
 See [material, normal and detail maps](godot_maps.md#comparison),
 [rim and backlight results](godot_diffuse.md#comparison)
-and [clearcoat results](godot_clearcoat.md#comparison).
+[clearcoat](godot_clearcoat.md#comparison)
+and [environments](godot_environment.md#comparison).
 The filtered midtone frame and all 174 [emission cases](../../ports/godot/emission_cases.py)
 matched exactly, including both UV sets and a 256-code grayscale ramp
 with nearest and bilinear filtering at 27 energy levels.

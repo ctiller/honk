@@ -15,7 +15,8 @@ clearcoat_roughness = 0.25
   Low values give a tighter highlight.
 * `clearcoat_texture` takes a single-level RGBA8 PNG with the albedo
   filter, repeat and UV1 transform. Linear red multiplies strength
-  and linear green multiplies roughness. Blue and alpha have no effect.
+  and linear green multiplies roughness. The shader ignores blue
+  and alpha after [PNG alpha edge repair](godot.md).
   Missing textures and `null` give white.
 
 The [clearcoat highlight](../../ports/godot/mesh_clearcoat.honk) follows

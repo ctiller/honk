@@ -120,8 +120,9 @@ occlusion, including packed ORMMaterial3D textures. See also
 
 In text resources, enable `emission_enabled` to add normalized
 sRGB `emission` with `emission_energy_multiplier` in [0, 65504].
-In Honk, set `emission` and `emission_energy` directly. Without lights
-only emission contributes. Unshaded surfaces ignore both.
+In Honk, set `emission` and `emission_energy` directly. Without direct
+or [ambient light](godot_environment.md) only emission contributes.
+Unshaded surfaces ignore both.
 
 Set `emission_texture` to an RGBA8 PNG. Its RGB uses the
 [albedo sampler](godot_mesh.md#materials) and ignores alpha.
@@ -171,7 +172,7 @@ Lit surfaces submitted for drawing return `InvalidGeometry` for
 missing normals, a world transform rejected by `affine_inverse`
 or a nonfinite normal matrix. The inverse checks a binary32 determinant
 before applying the view. Nearly dependent axes can lose precision.
-Use the default environment. Per-vertex shading, environment reflections,
+Per-vertex shading, environment reflections,
 shadows, other light types and physical units are unsupported.
 
 After `vulkan::prepare`, `spatial::color_precision(session.vendor_id)`

@@ -12,6 +12,8 @@ list supported features, comparison results and limits.
   [3D scene properties](spatial_text.honk) and [world transforms and edits](spatial_tree.honk)
 * [Camera3D projections, frusta and picking rays](camera_3d.honk)
 * [Camera3D selection](camera_selection.honk) and [viewport registration order](viewport_nodes.honk)
+* [Flat environments](../../docs/status/godot_environment.md), [selection and lighting](mesh_environment.honk),
+  [host probes](environment_test.honk) and [comparisons](environment_cases.py)
 * [3D render layers](../../docs/status/godot_lighting.md#render-layers),
   [light pairing](mesh_light_bounds.honk) and [layer comparisons](layer_cases.py)
 * [Mobile light limits](../../docs/status/godot_lighting.md#mobile-light-limits),
@@ -86,7 +88,7 @@ at `build/honkc-graphics-pipe.exe`. The mesh comparison used the working tree's
 standard library and `honkc` with SHA-256 prefix `811dc729a4b24d34`.
 
 ```powershell
-foreach ($test in 'tree','scene','png','loader','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail','diffuse','clearcoat') {
+foreach ($test in 'tree','scene','png','loader','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail','diffuse','clearcoat','environment') {
     build/honkc-graphics-pipe.exe run "ports/godot/${test}_test.honk"
 }
 py ports/godot/fingerprint.py --honkc build/honkc-graphics-pipe.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
