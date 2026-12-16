@@ -1,0 +1,340 @@
+// A trailing block that lends or shrinks a variable it captures, beside
+// the call's other arguments (language §7.6, §9.6).
+namespace hchk;
+import syntax.ast;
+import .types;
+import .shrinks;
+import .expr;
+import .roots;
+import .places;
+import .nested;
+import .lend;
+import .exclhold;
+
+// Whether place y's path passes through place x, as written: x's text,
+// then a field or an element of it.
+fn path_under(a: hast::Ast&, src: const u8[:], x: i64, y: i64) -> bool {
+    let xt = src[a.nodes[x].pos..a.nodes[x].end];
+    let yt = src[a.nodes[y].pos..a.nodes[y].end];
+    if yt.len <= xt.len || yt[..xt.len] != xt {
+        return false;
+    }
+    return yt[xt.len] == '.' || yt[xt.len] == '[';
+}
+
+// A trailing block that lends a variable it captures excl, or shrinks it,
+// captures it exclusively: another argument naming it, or a nested callee
+// capturing it, is a second lend overlapping that one (§7.6, §9.6).
+fn block_conflicts(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, args: hast::List, n: i64) {
+    var tr = -1;
+    var callee = -1;
+    match a.nodes[e].e {
+        Call c => {
+            tr = c.trailing;
+            callee = c.callee;
+        },
+        _ => {}
+    }
+    if tr < 0 || failed(g) {
+        return;
+    }
+    let lo = a.nodes[tr].pos;
+    let hi = a.nodes[tr].end;
+    match a.nodes[callee].e {
+        Dot d => {
+            if is_excl(a, d.obj) {
+                let xp = strip_excl(a, d.obj);
+                let y = place_root(a, xp);
+                let xt = if g.nty[xp] >= 0 {
+                    settle(g, g.nty[xp])
+                } else {
+                    -1
+                };
+                if y >= 0 && xt >= 0 && owns_resizable(g, xt) && block_holder(g, a, src, e, callee, lo, hi, src[a.nodes[y].pos..a.nodes[y].end], src[a.nodes[xp].pos..a.nodes[xp].end], xt) {
+                    return;
+                }
+            }
+        },
+        _ => {},
+    }
+    for j in 0..n {
+        let a0 = hast::at(a, args, j);
+        if !is_excl(a, a0) {
+            continue;
+        }
+        let xp = strip_excl(a, a0);
+        let y = place_root(a, xp);
+        let xt = if g.nty[xp] >= 0 {
+            settle(g, g.nty[xp])
+        } else {
+            -1
+        };
+        if y >= 0 && xt >= 0 && owns_resizable(g, xt) && block_holder(g, a, src, e, callee, lo, hi, src[a.nodes[y].pos..a.nodes[y].end], src[a.nodes[xp].pos..a.nodes[xp].end], xt) {
+            return;
+        }
+    }
+    for k in 0..a.nodes.len {
+        let nd = a.nodes[k];
+        if nd.pos < lo || nd.end > hi {
+            continue;
+        }
+        var x = -1;
+        match nd.e {
+            Excl q => {
+                x = q.expr;
+            },
+            Call c => {
+                match a.nodes[c.callee].e {
+                    Dot d => {
+                        let m = name_text(a, src, d.name);
+                        if m == "clear" || m == "pop" || m == "pop_n" || m == "resize" {
+                            x = d.obj;
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+        if x < 0 {
+            continue;
+        }
+        match a.nodes[x].e {
+            Ident _ => {},
+            _ => {
+                continue;
+            }
+        }
+        let nm = src[a.nodes[x].pos..a.nodes[x].end];
+        if declared_within(a, src, lo, hi, nm) {
+            continue;
+        }
+        var hit = false;
+        for j in 0..n {
+            let y = place_root(a, hast::at(a, args, j));
+            if y >= 0 && src[a.nodes[y].pos..a.nodes[y].end] == nm {
+                hit = true;
+            }
+        }
+        if !hit {
+            match a.nodes[x].e {
+                Ident q => {
+                    hit = nested_captures(a, src, callee, q.name.tok);
+                },
+                _ => {}
+            }
+        }
+        if !hit && block_holder(g, a, src, e, callee, lo, hi, nm) {
+            return;
+        }
+        if hit {
+            var m: u8[>..] = [];
+            format(m, f"cannot lend {nm} exclusively: it is also lent to another argument");
+            error(g, lo, m);
+            return;
+        }
+    }
+}
+
+// Whether a variable named nm is declared in [lo, hi).
+fn declared_within(a: hast::Ast&, src: const u8[:], lo: i64, hi: i64, nm: const u8[:]) -> bool {
+    for k in 0..a.nodes.len {
+        let nd = a.nodes[k];
+        if nd.pos < lo || nd.end > hi {
+            continue;
+        }
+        match nd.e {
+            VarDecl v => {
+                for i in 0..v.names.n {
+                    if name_text(a, src, hast::at(a, v.names, i)) == nm {
+                        return true;
+                    }
+                }
+            },
+            FunVal f => {
+                for i in 0..f.params.n {
+                    if name_text(a, src, a.params[hast::at(a, f.params, i)].name) == nm {
+                        return true;
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Whether callee c names a nested function whose body names nm: a
+// capture of it, which each call lends (§7.6).
+fn nested_captures(a: hast::Ast&, src: const u8[:], c: i64, tok: i64) -> bool {
+    match a.nodes[c].e {
+        Ident _ => {},
+        _ => {
+            return false;
+        }
+    }
+    let cn = src[a.nodes[c].pos..a.nodes[c].end];
+    for k in 0..a.nodes.len {
+        match a.nodes[k].e {
+            DeclStmt d => {
+                let dn = a.decls[d.decl];
+                match dn.d {
+                    Fn f => {
+                        if name_text(a, src, f.f.name.tok) != cn || f.f.body < 0 {
+                            continue;
+                        }
+                        // (unless a parameter of its own hides it)
+                        var hidden = false;
+                        for i in 0..f.f.params.n {
+                            if same_name(a, src, a.params[hast::at(a, f.f.params, i)].name, tok) {
+                                hidden = true;
+                            }
+                        }
+                        if !hidden && names_param(a, src, f.f.body, tok) {
+                            return true;
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+fn block_self_free(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64, lo: i64, hi: i64, ty: i64, target: const u8[:], xty: i64) -> bool {
+    var cur = k;
+    var ct = ty;
+    var moved = false;
+    var step = true;
+    while step && ct >= 0 {
+        step = false;
+        let u = g.types[settle(g, ct)];
+        if u.k != TK.Struct {
+            break;
+        }
+        let si = g.structs[u.a];
+        for j in 0..a.nodes.len {
+            let nd = a.nodes[j];
+            if nd.pos < lo || nd.end > hi {
+                continue;
+            }
+            match nd.e {
+                Dot d => {
+                    if d.obj != cur {
+                        continue;
+                    }
+                    for i in 0..si.n {
+                        let f = g.flds[si.first + i];
+                        if same_name(a, src, f.name, d.name) {
+                            cur = j;
+                            ct = f.ty;
+                            moved = true;
+                            step = true;
+                            break;
+                        }
+                    }
+                },
+                _ => {},
+            }
+            if step {
+                break;
+            }
+        }
+    }
+    if !moved {
+        return true;
+    }
+    let dt = src[a.nodes[cur].pos..a.nodes[cur].end];
+    if target.len >= dt.len && target[..dt.len] == dt && (target.len == dt.len || target[dt.len] == '.' || target[dt.len] == '[') {
+        return true;
+    }
+    return if xty >= 0 {
+        !views_owned(g, ct, xty)
+    } else {
+        !holds_view(g, ct)
+    };
+}
+
+// A variable the block also captures that may hold a view of nm, which it
+// captures exclusively: lent to the same call (§5.1, §9.7). Reported.
+fn block_holder(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, callee: i64, lo: i64, hi: i64, nm: const u8[:], shrunk: const u8[:] = "", xty: i64 = -1) -> bool {
+    var k0 = -1;
+    for k in 0..g.scopes.len {
+        if g.scopes[k].name >= 0 && name_text(a, src, g.scopes[k].name) == nm {
+            k0 = k;
+        }
+    }
+    if k0 < 0 || (g.scopes[k0].is_ref && shrunk.len == 0) {
+        return false;
+    }
+    let target = if shrunk.len > 0 {
+        shrunk
+    } else {
+        nm
+    };
+    let first = g.held.len;
+    let wmark = g.hwhy.len;
+    let s0 = g.scopes[k0];
+    let r0 = if s0.is_ref {
+        scope_root(s0)
+    } else {
+        Root { depth: s0.depth, name: s0.name }
+    };
+    find_holders(g, r0);
+    if s0.is_ref && target != nm && holds_view(g, s0.ty) {
+        g.held.push(s0.offset);
+        g.held.push(s0.name);
+    }
+    var found = -1;
+    for c in 0..(g.held.len - first) / 2 {
+        let hn = g.held[first + 2 * c + 1];
+        let w = name_text(a, src, hn);
+        if (w == nm && target == nm) || found >= 0 || declared_within(a, src, lo, hi, w) {
+            continue;
+        }
+        if w != nm && xty >= 0 {
+            var hty = -1;
+            for j in 0..g.scopes.len {
+                if g.scopes[j].name == hn {
+                    hty = g.scopes[j].ty;
+                }
+            }
+            if hty >= 0 && !views_owned(g, hty, xty) {
+                continue;
+            }
+        }
+        for k in 0..a.nodes.len {
+            let nd = a.nodes[k];
+            if nd.pos < lo || nd.end > hi {
+                continue;
+            }
+            match nd.e {
+                Ident q => {
+                    if q.name.parts == 1 && name_text(a, src, q.name.tok) == w && !(w == nm && block_self_free(g, a, src, k, lo, hi, g.scopes[k0].ty, target, xty)) {
+                        found = hn;
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+    g.held.resize(first);
+    g.hwhy.resize(wmark);
+    if found < 0 {
+        return false;
+    }
+    var m: u8[>..] = [];
+    let fnm = name_text(a, src, found);
+    var cname = src[a.nodes[callee].pos..a.nodes[callee].end];
+    match a.nodes[callee].e {
+        Dot d => {
+            cname = name_text(a, src, d.name);
+        },
+        _ => {}
+    }
+    format(m, f"cannot call {cname}: it shrinks {target} while {fnm} is still used, and {fnm} may refer into {target} (§5.1)");
+    error(g, a.nodes[e].pos, m);
+    return true;
+}
