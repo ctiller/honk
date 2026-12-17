@@ -24,6 +24,9 @@ import .elementwise;
 import .operators;
 import .nonneg;
 import .constness;
+import .condstore;
+import .retparams;
+import .retparams_blk;
 import .array;
 import .pending;
 import .lend;
@@ -93,8 +96,8 @@ fn check_assign(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, op0: htok::Ki
                 -1
             });
         }
-        if lhs.n == 1 {
-            note_capture_store(g, a, src, hast::at(a, lhs, 0), hast::at(a, rhs, 0), op0 == htok::Kind.DotAssign, g.nty[hast::at(a, lhs, 0)]);
+        for i in 0..lhs.n {
+            note_capture_store(g, a, src, hast::at(a, lhs, i), hast::at(a, rhs, 0), op0 == htok::Kind.DotAssign, g.nty[hast::at(a, lhs, i)]);
         }
     }
 }
@@ -488,4 +491,231 @@ fn copy_into(g: Prog&, a: hast::Ast&, l: i64, v: i64) {
     if k >= 0 && !g.scopes[k].is_ref {
         add_value_roots(g, a, k, v);
     }
+}
+
+// Per-slot read-only slice/reference store check for multi-value assignment
+// `x, y = f(...)` (language §9.5).
+fn ro_store_tuple_slot(g: Prog&, a: hast::Ast&, src: const u8[:], r: i64, ri: i64, ft: i64, slot: i64, dest: i64, err_pos: i64) {
+    if failed(g) || r < 0 || slot < 0 {
+        return;
+    }
+    let st = g.types[slot];
+    let sl = st.k == TK.Slice && st.b == 0;
+    let op = st.k == TK.Opt && (st.b == 0 || st.b == 4);
+    if !sl && !(st.k == TK.Ref && (st.b == 0 || st.b == 4)) && !op {
+        return;
+    }
+    let rk = if op {
+        TK.Ref
+    } else {
+        st.k
+    };
+    let ftu = g.types[settle(g, ft)];
+    let ft_ro = (ftu.k == TK.Slice && ftu.b == 1) || ((ftu.k == TK.Ref || ftu.k == TK.Opt) && (ftu.b == 1 || (ftu.b == 4 && st.b != 4)));
+    let inst_ro = !ft_ro && ro_tuple_slot_now(g, a, src, r, ri, sl);
+    if ft_ro || inst_ro {
+        if defer_ro_store(g, a, dest, r, slot, inst_ro, 0) {
+            return;
+        }
+        var m: u8[>..] = [];
+        m.append(if sl {
+            "storing a read-only slice of type "
+        } else {
+            "storing a read-only reference of type "
+        });
+        if inst_ro {
+            type_name(g, a, src, mk(g, rk, st.a, 0), m);
+            m.append(" (read-only in this instantiation)");
+        } else {
+            type_name(g, a, src, mk(g, rk, st.a, 1), m);
+        }
+        m.append(" in a slot of type ");
+        type_name(g, a, src, slot, m);
+        error(g, err_pos, m);
+        return;
+    }
+    let enc_pos = -1 - err_pos;
+    if st.b != 1 {
+        var drc = -1;
+        var drs = -1;
+        if st.b != 4 {
+            drc, drs = dest_rcall_slot(g, a, dest);
+        }
+        let dn = if drc >= 0 {
+            dest
+        } else {
+            -1
+        };
+        if dn >= 0 && !g.nro[dn] {
+            g.ro_uses.push(dn);
+            g.ro_uses.push(encode_rcall_slot(g, drc, drs));
+        }
+        var scalls: i64[>..] = [];
+        each_ro_call(g, a, r, 0, scalls, ri);
+        for c in scalls {
+            let cn, _ = decode_rcall_slot(g, c);
+            if cn >= 0 && !(st.b == 4 && receiver_right(g, a, cn) == 4) {
+                g.rcw.push(c);
+                g.rcw.push(enc_pos);
+                g.rcw.push(CW_STORE - 2 * slot);
+                g.rcw.push(dn);
+            }
+        }
+    }
+    var qs: i64[>..] = [];
+    expr_spec_params(g, a, src, g.cur, r, qs, false, ri);
+    let dk = if dest >= 0 {
+        match a.nodes[dest].e {
+            Ident _ => {
+                scope_of(g, dest)
+            },
+            _ => {
+                -1
+            }
+        }
+    } else {
+        -1
+    };
+    let vk = CW_STORE - 2 * slot;
+    for q in qs {
+        if dk >= 0 && g.scopes[dk].rcall < 0 && g.scopes[dk].cparam == q && g.scopes[dk].cparam2 < 0 {
+            continue;
+        }
+        if !note_cond_store(g, a, src, dest, q, enc_pos, st.b, vk) {
+            note_view(g, enc_pos, q, vk);
+        }
+    }
+    let decl_fn, dtok = ident_decl_fn_tok(g, a, g.cur, dest);
+    if decl_fn >= -1 && dtok >= 0 {
+        for q in qs {
+            add_slot_param(g, decl_fn, dtok, q);
+        }
+    }
+}
+
+// Per-slot root of tuple-producing call `r` at slot `slot` (language §9.2).
+fn tuple_slot_root(g: Prog&, a: hast::Ast&, r: i64, slot: i64, slt: i64, copied_ref: bool = false) -> Root {
+    let f = summarized_callee(g, r);
+    if f < 0 || !is_tuple(g, g.fns[f].ret) {
+        return root(g, a, r);
+    }
+    let m = g.rtb_n;
+    let n = rs_terms_for(g, f);
+    let fk = rs_key(g, f);
+    if n == 0 && rs_state(g, fk) != 2 && head_of(g.rs_ihd, fk) < 0 {
+        g.rtb_n = m;
+        return root(g, a, r);
+    }
+    let meth = g.nres[r] == R_METHOD;
+    var res = static_root();
+    for j in 0..(if n > 0 {
+        n
+    } else {
+        0
+    }) {
+        let k = g.rtb[m + 2 * j];
+        let x = g.rtb[m + 2 * j + 1];
+        if k < RS_SLOT_BASE || (k - RS_SLOT_BASE) / 16 != slot {
+            continue;
+        }
+        let sk = (k - RS_SLOT_BASE) % 16;
+        if sk == RS_STATIC || sk == RS_LOOSE {
+            continue;
+        }
+        if sk == RS_ANY || sk == RS_WILD {
+            g.rtb_n = m;
+            return root(g, a, r);
+        }
+        if sk == RS_CAPT_AT || sk == RS_CAPT_HELD || sk == RS_CAPT_POWN {
+            let ck = capt_scope(g, x);
+            let sn = if ck < 0 && sk == RS_CAPT_AT {
+                capt_outer_snap(g, x)
+            } else {
+                -1
+            };
+            if ck < 0 && sn < 0 {
+                g.rtb_n = m;
+                return root(g, a, r);
+            }
+            let cr = if ck >= 0 {
+                if sk == RS_CAPT_AT {
+                    Root { depth: g.scopes[ck].depth, name: g.scopes[ck].name }
+                } else {
+                    held_deepest(g, ck)
+                }
+            } else {
+                Root { depth: 0, name: x }
+            };
+            res = deeper(res, cr);
+            continue;
+        }
+        if sk == RS_PARAM || sk == RS_POWN || sk == RS_GSV || sk == RS_COMP {
+            let p = if sk == RS_COMP {
+                x % 256
+            } else {
+                x
+            };
+            let xa = call_arg(g, a, r, p);
+            if xa < 0 {
+                g.rtb_n = m;
+                return root(g, a, r);
+            }
+            let ai = p - (if meth {
+                1
+            } else {
+                0
+            });
+            var ri = if copied_ref {
+                root(g, a, strip_excl(a, xa))
+            } else {
+                arg_root(g, a, r, ai, xa, slt)
+            };
+            if !copied_ref && (sk == RS_POWN || sk == RS_COMP) {
+                ri = deeper(ri, owner(g, a, strip_excl(a, xa)));
+            }
+            res = deeper(res, ri);
+        }
+    }
+    g.rtb_n = m;
+    return res;
+}
+
+// Per-slot lifetime depth, same-depth slice rebind, and root update for
+// multi-value assignment `x, y = f(...)` (language §9.1, §9.2).
+fn check_tuple_slot_store(g: Prog&, a: hast::Ast&, src: const u8[:], l: i64, r: i64, slot: i64, slt: i64, sep: i64, copied_ref: bool = false) {
+    let dl = store_dest(g, a, l);
+    let sr = tuple_slot_root(g, a, r, slot, slt, copied_ref);
+    if !defer_unseen(g, a, l) && !defer_unseen(g, a, r) {
+        if !excl_escape(g, a, src, dl, sr, sep) && sr.depth > dl.depth {
+            var m: u8[>..] = [];
+            format(m, f"storing a reference rooted at {stored_name(a, src, sr)}, which does not outlive the destination");
+            via_note(g, a, src, m);
+            error(g, sep, m);
+            return;
+        }
+    }
+    g.dest_via = -2;
+    if is_slice_ty(g, slt) {
+        match a.nodes[l].e {
+            Ident _ => {
+                let k = scope_of(g, l);
+                if k >= 0 && !g.scopes[k].is_ref && depth_rebind(g, a, src, l, k, sr) {
+                    return;
+                }
+            },
+            _ => {},
+        }
+    }
+    match a.nodes[l].e {
+        Ident _ => {
+            let k = scope_of(g, l);
+            if k >= 0 && !g.scopes[k].is_ref {
+                add_root(g, k, sr);
+            }
+        },
+        _ => {
+            root_container_at(g, a, l, sr);
+        },
+    }
+    add_call_perform_roots_lhs(g, a, src, l, r);
 }

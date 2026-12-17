@@ -50,6 +50,7 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     pub fn parse_type(&mut self, varmode: bool) -> TypeId {
+        let saved_by = std::mem::replace(&mut self.in_by, false);
         let type_start = self.loc();
         let mut is_const = false;
         let mut is_tracked = false;
@@ -315,6 +316,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             self.ast.surface.type_lifetime.insert(t, lt);
         }
 
+        self.in_by = saved_by;
         t
     }
 
