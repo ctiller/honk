@@ -17,10 +17,18 @@
 // parameter of the function a NoAlias fact cfg trusts covers and the
 // other is not (no other pointer reaches that parameter's memory); when
 // one is reached through a pointer into a table of tops (noalias(0)'s
-// first parameter, or a Tops one) and the other through none (tops_walk);
+// first parameter, or a Tops one) and the other through none (tops_walk:
+// made from tops, frame addresses, a Header parameter's elements' address
+// and OffTops loads);
 // or when one lies in a Header parameter's header and the other at or
 // above an address a stack's top word held (nothing the call's callers
-// made lies there), in the frame, or in a Below parameter's scalars.
+// made lies there), in the frame, or in a Below parameter's scalars; or
+// when one reaches a stack slot (escaping or not) and the other is made
+// from tops and Below parameters alone, no slot's address among its
+// roots (data stacks' memory, or a caller's scalars: neither holds this
+// call's frame), or is made from another slot's address and values too
+// narrow to be addresses (slot_walk: an address made from a slot's
+// address accesses only that slot's bytes, be/README.md).
 namespace beopt;
 import demand.be_ir;
 import demand.be_opt;
@@ -29,6 +37,7 @@ import be.ir.ir;
 import be.ir.facts;
 import .util;
 import .fold;
+import .shape;
 
 // Address value a as a root and a constant offset: through iadds and
 // isubs of constants (offsets within 2^40).
@@ -82,7 +91,7 @@ fn root_kind(r: i64) -> i64, i64, i64 / { ir::Ir } {
 // entry parameters (loading through the tops table does not make the
 // loaded data pointer an alias of that table). Unknown definitions and
 // exhausted work budgets never establish disjointness.
-fn made_from(f: i64, v: i64, p: i64) -> bool / { ir::Ir } {
+fn made_from(f: i64, cfg: Config, esc: const bool[:], v: i64, p: i64) -> bool / { ir::Ir } {
     let fr = ir::Ir::funcs()[f];
     var work: i64[>..<] = [v];
     var seen: i64[>..<] = [];
@@ -138,6 +147,42 @@ fn made_from(f: i64, v: i64, p: i64) -> bool / { ir::Ir } {
             }
         } else if d.def == ir::Def.Result {
             let x = ir::Ir::insts()[d.at];
+            if x.op == ir::Op.Load {
+                if x.size < 8 {
+                    continue;
+                }
+                let lr, lo = mem_root(ir::at(x.args, 0));
+                if cfg.facts {
+                    let ld = ir::Ir::values()[lr];
+                    if ld.def == ir::Def.Param && ld.at == ir::at(fr.layout, 0)
+                        && ir::has_func_fact(f, ir::FactKind.NoPtr, ld.idx, cfg.min) {
+                        continue;
+                    }
+                }
+                let lk, lsl, lsi = root_kind(lr);
+                if lk == 1 && !esc[lsl - fr.sbase] {
+                    for bk in 0..fr.layout.n {
+                        var si = ir::Ir::blocks()[ir::at(fr.layout, bk)].first;
+                        while si >= 0 {
+                            let sx = ir::Ir::insts()[si];
+                            if sx.op == ir::Op.Store {
+                                let sr, so = mem_root(ir::at(sx.args, 1));
+                                let sk, ssl, ssi = root_kind(sr);
+                                if sk == 1 && ssl == lsl {
+                                    budget -= 1;
+                                    if budget < 0 {
+                                        return true;
+                                    }
+                                    work.push(ir::at(sx.args, 0));
+                                }
+                            }
+                            si = sx.next;
+                        }
+                    }
+                    continue;
+                }
+                return true;
+            }
             if !pure_op(x.op) {
                 return true;
             }
@@ -189,14 +234,34 @@ fn header_word(f: i64, cfg: Config, r: i64, off: i64, n: i64) -> bool / { ir::Ir
     return ir::has_func_fact(f, ir::FactKind.Header, d.idx, cfg.min);
 }
 
-// Whether the word at root r plus o is in memory for the whole call by a
-// fact cfg trusts: a Tops parameter's top word, or in a Header
+// Whether the n bytes at root r plus off lie in the 16-byte header a
+// PoolHeader fact cfg trusts puts on the load defining r.
+fn pool_header_word(cfg: Config, r: i64, off: i64, n: i64) -> bool / { ir::Ir } {
+    if !cfg.facts || off < 0 || off + n > 16 {
+        return false;
+    }
+    let d = ir::Ir::values()[r];
+    if d.def != ir::Def.Result {
+        return false;
+    }
+    let x = ir::Ir::insts()[d.at];
+    return x.op == ir::Op.Load && ir::find_fact(x.facts, ir::FactKind.PoolHeader, cfg.min) >= 0;
+}
+
+// Whether the word at root r plus o, one the function accesses, is in
+// memory for the whole call by a fact cfg trusts: a Tops parameter's top
+// word, a word of the table of tops the first parameter under noalias(0)
+// points to (a function names only its own stacks' top words, and the
+// table holds them all from before the call to after it), or in a Header
 // parameter's header.
 fn param_word(f: i64, cfg: Config, r: i64, o: i64) -> bool / { ir::Ir } {
     let d = ir::Ir::values()[r];
     let fr = ir::Ir::funcs()[f];
     if !cfg.facts || d.def != ir::Def.Param || d.at != ir::at(fr.layout, 0) {
         return false;
+    }
+    if d.idx == 0 && o >= 0 && o % 8 == 0 && small(o) && ir::has_func_fact(f, ir::FactKind.NoAlias, 0, cfg.min) {
+        return true;
     }
     return o == 0 && ir::has_func_fact(f, ir::FactKind.Tops, d.idx, cfg.min) || header_word(f, cfg, r, o, 8);
 }
@@ -205,7 +270,7 @@ fn param_word(f: i64, cfg: Config, r: i64, o: i64) -> bool / { ir::Ir } {
 // a header (Header), or made from what tops_walk allows alone.
 fn off_tables(f: i64, cfg: Config, a: i64, o: i64, n: i64) -> bool / { ir::Ir } {
     let r, off = mem_root(a);
-    return header_word(f, cfg, r, off + o, n) || tops_walk(f, cfg, a, false);
+    return header_word(f, cfg, r, off + o, n) || tops_walk(f, cfg, a, false, true, true);
 }
 
 // Whether address v is made only from the function's stack slots'
@@ -213,13 +278,18 @@ fn off_tables(f: i64, cfg: Config, a: i64, o: i64, n: i64) -> bool / { ir::Ir } 
 // (8-byte words loaded through a tops parameter: memory in the data
 // stacks) and values narrower than a pointer, through pure operations and
 // every incoming argument of block parameters (a pointer stays in the
-// memory it was made from): so in no table of tops (Tops). With above, a
+// memory it was made from): so in no table of tops (Tops). Without above,
+// a Header parameter's first word (its array's elements' address: a
+// stack's own memory) and a load with an OffTops fact cfg trusts count as
+// tops do. With above, a
 // top is reached only through non-negative constant offsets, so v is in
 // the frame, in a Below parameter's scalars or at or above an address some
 // stack's top word held: in no header (Header); a cycle adds only offsets
-// checked on its way round. Unknown definitions, any other load of a
-// word, other entry parameters and an exhausted budget fail.
-fn tops_walk(f: i64, cfg: Config, v: i64, above: bool) -> bool / { ir::Ir } {
+// checked on its way round. Without frame, a stack slot's address fails
+// too: v is then in the data stacks or a Below parameter's scalars, so
+// in no slot of this call's frame. Unknown definitions, any other load
+// of a word, other entry parameters and an exhausted budget fail.
+fn tops_walk(f: i64, cfg: Config, v: i64, above: bool, frame: bool, below: bool) -> bool / { ir::Ir } {
     let fr = ir::Ir::funcs()[f];
     var work: i64[>..<] = [v];
     var exact: bool[>..<] = [true];
@@ -250,6 +320,9 @@ fn tops_walk(f: i64, cfg: Config, v: i64, above: bool) -> bool / { ir::Ir } {
         if d.def == ir::Def.Result {
             let x = ir::Ir::insts()[d.at];
             if x.op == ir::Op.StackAddr {
+                if !frame {
+                    return false;
+                }
                 continue;
             }
             if x.op == ir::Op.Load {
@@ -257,10 +330,30 @@ fn tops_walk(f: i64, cfg: Config, v: i64, above: bool) -> bool / { ir::Ir } {
                 if x.size == 8 && tops_param(f, cfg, lr) && (ex || !above) {
                     continue;
                 }
+                if x.size == 8 && !above && (lo + x.imm == 0 && small(x.imm) && header_word(f, cfg, lr, 0, 8)
+                    || frame && below && cfg.facts && ir::find_fact(x.facts, ir::FactKind.OffTops, cfg.min) >= 0) {
+                    continue;
+                }
                 return false;
             }
             if !pure_op(x.op) {
                 return false;
+            }
+            if x.op == ir::Op.Iadd && above && ex && x.args.n == 2 {
+                let a0 = ir::at(x.args, 0);
+                let a1 = ir::at(x.args, 1);
+                let l1, h1, k1 = shape_bounds(cfg, a1, false);
+                if k1 && l1 >= 0 && small(h1) {
+                    work.push(a0);
+                    exact.push(true);
+                    continue;
+                }
+                let l0, h0, k0 = shape_bounds(cfg, a0, false);
+                if k0 && l0 >= 0 && small(h0) {
+                    work.push(a1);
+                    exact.push(true);
+                    continue;
+                }
             }
             for j in 0..x.args.n {
                 work.push(ir::at(x.args, j));
@@ -268,7 +361,7 @@ fn tops_walk(f: i64, cfg: Config, v: i64, above: bool) -> bool / { ir::Ir } {
             }
             continue;
         }
-        if d.def == ir::Def.Param && d.at == ir::at(fr.layout, 0) && cfg.facts
+        if below && d.def == ir::Def.Param && d.at == ir::at(fr.layout, 0) && cfg.facts
             && ir::has_func_fact(f, ir::FactKind.Below, d.idx, cfg.min) {
             continue;
         }
@@ -296,6 +389,98 @@ fn tops_walk(f: i64, cfg: Config, v: i64, above: bool) -> bool / { ir::Ir } {
         }
     }
     return true;
+}
+
+// The one stack slot address v is made from, through pure operations
+// and every incoming argument of block parameters, its other inputs
+// constants and values narrower than a pointer (an index: no address);
+// -1 where a second slot, a load of a word, an entry parameter, an
+// unknown definition or an exhausted budget is met, or no slot at all.
+fn slot_walk(f: i64, v: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var work: i64[>..<] = [v];
+    var seen: i64[>..<] = [];
+    var found = -1;
+    var budget = 64;
+    while work.len > 0 {
+        budget -= 1;
+        if budget < 0 {
+            return -1;
+        }
+        let r, off = mem_root(work.pop());
+        let d = ir::Ir::values()[r];
+        var visited = d.ty != be::Ty.I64;
+        for old in seen {
+            visited = visited || old == r;
+        }
+        if visited {
+            continue;
+        }
+        seen.push(r);
+        if d.def == ir::Def.Result {
+            let x = ir::Ir::insts()[d.at];
+            if x.op == ir::Op.StackAddr {
+                if found >= 0 && found != x.ref {
+                    return -1;
+                }
+                found = x.ref;
+                continue;
+            }
+            if !pure_op(x.op) {
+                return -1;
+            }
+            for j in 0..x.args.n {
+                work.push(ir::at(x.args, j));
+            }
+            continue;
+        }
+        if d.def != ir::Def.Param || d.at == ir::at(fr.layout, 0) {
+            return -1;
+        }
+        var incoming = false;
+        for k in 0..fr.layout.n {
+            let cs = ir::Ir::insts()[ir::Ir::blocks()[ir::at(fr.layout, k)].last].calls;
+            for c in cs.first..cs.first + cs.n {
+                let edge = ir::Ir::calls()[c];
+                if edge.dest == d.at {
+                    budget -= 1;
+                    if budget < 0 || d.idx < 0 || d.idx >= edge.args.n {
+                        return -1;
+                    }
+                    incoming = true;
+                    work.push(ir::at(edge.args, d.idx));
+                }
+            }
+        }
+        if !incoming {
+            return -1;
+        }
+    }
+    return found;
+}
+
+// Whether address a + o is (slot sl + c) + idx with idx >= 0 and c + o + lo(idx) >= min_off.
+fn slot_above(cfg: Config, a: i64, o: i64, sl: i64, min_off: i64) -> bool / { ir::Ir } {
+    let r, off = mem_root(a);
+    let d = ir::Ir::values()[r];
+    if d.def != ir::Def.Result {
+        return false;
+    }
+    let x = ir::Ir::insts()[d.at];
+    if x.op != ir::Op.Iadd || x.args.n != 2 {
+        return false;
+    }
+    for j in 0..2 {
+        let br, bo = mem_root(ir::at(x.args, j));
+        let bk, bsl, bi = root_kind(br);
+        if bk == 1 && bsl == sl {
+            let lo, hi, ok = shape_bounds(cfg, ir::at(x.args, 1 - j), false);
+            if ok && lo >= 0 && small(hi) && bo + bi + off + o + lo >= min_off {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 // Whether the n1 bytes at address a1 + o1 and the n2 at a2 + o2 cannot
@@ -326,16 +511,39 @@ fn mem_disjoint(f: i64, cfg: Config, esc: const bool[:], a1: i64, o1: i64, n1: i
     if tops_param(f, cfg, r1) && off_tables(f, cfg, a2, o2, n2) || tops_param(f, cfg, r2) && off_tables(f, cfg, a1, o1, n1) {
         return true;
     }
-    if header_word(f, cfg, r1, f1 + o1, n1) && f2 + o2 >= 0 && tops_walk(f, cfg, a2, true)
-        || header_word(f, cfg, r2, f2 + o2, n2) && f1 + o1 >= 0 && tops_walk(f, cfg, a1, true) {
+    // A slot of the frame, and memory that is not the frame's or is
+    // another slot's.
+    if k1 == 1 && k2 == 0 {
+        let other = slot_walk(f, a2);
+        if other >= 0 && other != s1 || tops_walk(f, cfg, a2, false, false, true) || slot_above(cfg, a2, o2, s1, lo1 + n1) {
+            return true;
+        }
+    }
+    if k2 == 1 && k1 == 0 {
+        let other = slot_walk(f, a1);
+        if other >= 0 && other != s2 || tops_walk(f, cfg, a1, false, false, true) || slot_above(cfg, a1, o1, s2, lo2 + n2) {
+            return true;
+        }
+    }
+    // A static data object, and memory in the frame or data stacks (not a Below slice).
+    if k1 == 2 && k2 == 0 && (slot_walk(f, a2) >= 0 || tops_walk(f, cfg, a2, false, true, false)) {
+        return true;
+    }
+    if k2 == 2 && k1 == 0 && (slot_walk(f, a1) >= 0 || tops_walk(f, cfg, a1, false, true, false)) {
+        return true;
+    }
+    if header_word(f, cfg, r1, f1 + o1, n1) && f2 + o2 >= 0 && tops_walk(f, cfg, a2, true, true, true)
+        || header_word(f, cfg, r2, f2 + o2, n2) && f1 + o1 >= 0 && tops_walk(f, cfg, a1, true, true, true)
+        || pool_header_word(cfg, r1, f1 + o1, n1) && f2 + o2 >= 0 && tops_walk(f, cfg, a2, true, false, true)
+        || pool_header_word(cfg, r2, f2 + o2, n2) && f1 + o1 >= 0 && tops_walk(f, cfg, a1, true, false, true) {
         return true;
     }
     let p1 = noalias_root(f, cfg, r1);
-    if p1 >= 0 && !made_from(f, a2, p1) {
+    if p1 >= 0 && !made_from(f, cfg, esc, a2, p1) {
         return true;
     }
     let p2 = noalias_root(f, cfg, r2);
-    return p2 >= 0 && !made_from(f, a1, p2);
+    return p2 >= 0 && !made_from(f, cfg, esc, a1, p2);
 }
 
 // Whether no write in body (blocks, local numbers) may reach what load l
@@ -352,7 +560,7 @@ fn load_unwritten(f: i64, cfg: Config, esc: const bool[:], l: i64, body: const i
                 if !mem_disjoint(f, cfg, esc, a, x.imm, x.size, ir::at(y.args, 1), y.imm, y.size) {
                     return false;
                 }
-            } else if y.op == ir::Op.StackCheck || (y.op == ir::Op.Call || y.op == ir::Op.CallIndirect) && call_writes(cfg, i) {
+            } else if (y.op == ir::Op.Call || y.op == ir::Op.CallIndirect) && call_writes(cfg, i) {
                 return false;
             }
             i = y.next;
@@ -372,6 +580,9 @@ fn load_in_memory(cfg: Config, facts: i64, l: i64) -> bool / { ir::Ir } {
         return true;
     }
     if k == 2 && small(x.imm) && off + x.imm + si >= 0 && off + x.imm + si + x.size <= ir::Ir::datas()[sl].size {
+        return true;
+    }
+    if small(x.imm) && pool_header_word(cfg, r, off + x.imm, x.size) {
         return true;
     }
     return cfg.facts && ir::find_fact(facts, ir::FactKind.NoTrap, cfg.min) >= 0;

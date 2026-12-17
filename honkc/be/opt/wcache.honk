@@ -1,0 +1,557 @@
+// A parameter's word kept in a value across a function (Validated). The
+// words: the 8-byte word at h + 8 of a Header parameter h (be/lower's
+// facts.honk: a resizable array reference's header, in memory for the
+// whole call; the word is the array's length), and an 8-byte word at
+// p + o that the function stores through a NoAlias parameter p (an excl
+// reference: no other pointer reaches its memory). A function that pushes
+// through an array reference reads and writes the length through memory
+// at every push, and one that scans through `pos: excl i64&` reads and
+// writes the cursor at every step: each load waits for the store before
+// it (bench bintrees' make: one store-to-load round per node; sexp's
+// parse_node: one per byte). Here the word W lives in a cache slot
+// instead (mem2reg, which follows, makes it a value):
+//   * a store of W stores the cache (the cache is then dirty: memory
+//     holds an older value);
+//   * a load of W reads the cache where the cache holds W on every way
+//     there (valid); elsewhere it stays, and its value is stored to the
+//     cache;
+//   * what may read W another way (a load mem_disjoint does not separate
+//     from W, a call, a return, and, where a failure can be handled, a
+//     trap or stack check) has the cache published first (stored to W)
+//     where it may be dirty;
+//   * what may write W another way (a call that writes memory, a store
+//     not shown disjoint) also leaves the cache invalid. For a Header
+//     word the cache is loaded again right after it where a load of W can
+//     follow before another write, back edges aside (the load that would
+//     have run there runs here, so the next push adds to a value and not
+//     to memory); the header is in memory whether or not that load
+//     comes;
+//   * a block that starts by loading W (nothing before the load but pure
+//     instructions, loads and stores disjoint from W) with the cache not
+//     valid on every way in has it loaded at the end of each predecessor
+//     where it is not, when each of those ends in a jump: the load the
+//     block would run next runs there (a loop's header: the cursor is
+//     loaded once before the loop and lives in a value round it);
+//   * a block whose cache may be dirty where a successor's is not valid
+//     on every way in publishes it before its terminator.
+// Every publication follows a store of W the function made since the
+// last one on that path, and every load kept or added is one the function
+// had or would run next, the Header reloads after calls aside (one
+// each): on any path no more loads and stores of W than before but
+// those.
+// wcache_check (vwcache.honk) validates the result against the snapshot
+// by its own dataflow: at each point whether memory holds W and whether
+// the cache does.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import be.ir.edit;
+import be.ir.facts;
+import .util;
+import .fold;
+import .hoist;
+import .tops_args;
+
+// What an instruction is to the cached word.
+let WC_NONE: i64 = 0;
+let WC_LOAD: i64 = 1;   // an 8-byte I64 load of W
+let WC_STORE: i64 = 2;   // an 8-byte I64 store of W
+let WC_READ: i64 = 3;   // may read W another way
+let WC_KILL: i64 = 4;   // may write (and read) W another way
+
+// The word of a round: the 8 bytes at h (an entry parameter, a value)
+// plus off; held, it is in memory for the whole call (a Header's), so a
+// load of it may run where the function ran none; whether a failed check
+// can be handled (tops_args.honk's caught); per slot, whether its address
+// escapes (hoist.honk's escaping).
+root struct WcWord {
+    h: i64 = -1,
+    off: i64 = 8,
+    held: bool = false,
+    caught: bool = true,
+    esc: bool[>..<] = [],
+}
+
+// Whether the word at offset off of f's entry parameter j may be cached,
+// by the facts cfg trusts; and whether it is in memory for the whole call.
+fn wc_legal(f: i64, cfg: Config, j: i64, off: i64) -> bool, bool / { ir::Ir } {
+    if !cfg.facts || j < 0 || j >= ir::Ir::blocks()[ir::at(ir::Ir::funcs()[f].layout, 0)].params.n {
+        return false, false;
+    }
+    if ir::has_func_fact(f, ir::FactKind.Header, j, cfg.min) {
+        return off == 8, off == 8;
+    }
+    // (Parameter 0 is the table of the data stacks' tops.)
+    return j > 0 && off >= 0 && small(off) && ir::has_func_fact(f, ir::FactKind.NoAlias, j, cfg.min), false;
+}
+
+fn wc_word(f: i64, h: i64, off: i64, held: bool, w: WcWord&) / { ir::Ir } {
+    w.h = h;
+    w.off = off;
+    w.held = held;
+    w.caught = caught();
+    escaping(f, w.esc);
+}
+
+// The words of f a round may cache, as pairs in out: a parameter's index
+// and an offset. A Header parameter's length; the 8-byte I64 words f
+// stores through a NoAlias parameter (at most four each).
+fn wc_words(f: i64, cfg: Config, out: i64[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let entry = ir::at(fr.layout, 0);
+    let np = ir::Ir::blocks()[entry].params.n;
+    for j in 0..np {
+        let ok8, held = wc_legal(f, cfg, j, 8);
+        if held {
+            out.push(j);
+            out.push(8);
+            continue;
+        }
+        let ok0, s0 = wc_legal(f, cfg, j, 0);
+        if !ok0 {
+            continue;
+        }
+        let p = ir::param(entry, j);
+        let first = out.len;
+        for k in 0..fr.layout.n {
+            var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+            while i >= 0 {
+                let x = ir::Ir::insts()[i];
+                if x.op == ir::Op.Store && x.size == 8 && ir::ty_of(ir::arg(i, 0)) == be::Ty.I64 && small(x.imm) {
+                    let r, off = mem_root(ir::arg(i, 1));
+                    var seen = r != p || off + x.imm < 0 || out.len - first >= 8;
+                    for q in 0..(out.len - first) / 2 {
+                        seen = seen || out[first + 2 * q + 1] == off + x.imm;
+                    }
+                    if !seen {
+                        out.push(j);
+                        out.push(off + x.imm);
+                    }
+                }
+                i = x.next;
+            }
+        }
+    }
+}
+
+// Whether a load or store at address a + imm of size bytes and type ty is
+// exactly W's.
+fn wc_exact(w: const WcWord&, a: i64, imm: i64, size: i64, ty: be::Ty) -> bool / { ir::Ir } {
+    let r, off = mem_root(a);
+    return r == w.h && small(imm) && off + imm == w.off && size == 8 && ty == be::Ty.I64;
+}
+
+// What instruction i of f is to the word (WC_*).
+fn wc_kind(f: i64, cfg: Config, w: const WcWord&, i: i64) -> i64 / { ir::Ir } {
+    let x = ir::Ir::insts()[i];
+    if x.op == ir::Op.Load {
+        let a = ir::arg(i, 0);
+        if wc_exact(w, a, x.imm, x.size, x.ty) {
+            return WC_LOAD;
+        }
+        return if mem_disjoint(f, cfg, w.esc, a, x.imm, x.size, w.h, w.off, 8) {
+            WC_NONE
+        } else {
+            WC_READ
+        };
+    }
+    if x.op == ir::Op.Store {
+        let a = ir::arg(i, 1);
+        if wc_exact(w, a, x.imm, x.size, ir::ty_of(ir::arg(i, 0))) {
+            return WC_STORE;
+        }
+        return if mem_disjoint(f, cfg, w.esc, a, x.imm, x.size, w.h, w.off, 8) {
+            WC_NONE
+        } else {
+            WC_KILL
+        };
+    }
+    if x.op == ir::Op.Call || x.op == ir::Op.CallIndirect {
+        return if call_writes(cfg, i) {
+            WC_KILL
+        } else {
+            WC_READ
+        };
+    }
+    if x.op == ir::Op.Return || x.op == ir::Op.ReturnCall || x.op == ir::Op.ReturnExit {
+        return WC_READ;
+    }
+    if x.op == ir::Op.Trap || x.op == ir::Op.Trapz || x.op == ir::Op.Trapnz || x.op == ir::Op.StackCheck {
+        return if w.caught {
+            WC_READ
+        } else {
+            WC_NONE
+        };
+    }
+    return WC_NONE;
+}
+
+// The plan of a round, per layout position k and per placed instruction q
+// (block by block in layout order).
+root struct WcPlan {
+    start: i64[>..<] = [],   // per k, its instructions' start (and the end)
+    ins: i64[>..<] = [],   // per q, the instruction
+    kind: i64[>..<] = [],   // per q, WC_*
+    reload: bool[>..<] = [],   // per q (a WC_KILL): the cache is loaded again after it
+    vin: bool[>..<] = [],   // per k: the cache is valid at its start
+    din: bool[>..<] = [],   // per k: the cache may be dirty at its start
+    vout: bool[>..<] = [],
+    dout: bool[>..<] = [],
+    flush: bool[>..<] = [],   // per k: published before its terminator
+    pre: bool[>..<] = [],   // per k: loaded again before its terminator (a jump)
+    head: bool[>..<] = [],   // per k: it starts by loading W (wc_head)
+    jumps: bool[>..<] = [],   // per k: its terminator is a jump
+    pstart: i64[>..<] = [],   // per k, its predecessors' start in preds (and the end)
+    preds: i64[>..<] = [],   // layout positions
+}
+
+// The first thing after instruction q - 1 in block k that decides whether
+// a load of W is coming: 1 a load, 0 a store or a write, -1 the block
+// ends first.
+fn wc_ahead(p: const WcPlan&, k: i64, q: i64) -> i64 {
+    for j in q..p.start[k + 1] {
+        if p.kind[j] == WC_LOAD {
+            return 1;
+        }
+        if p.kind[j] == WC_STORE || p.kind[j] == WC_KILL {
+            return 0;
+        }
+    }
+    return -1;
+}
+
+// Whether block k starts by loading W: before the load only pure
+// instructions, loads and stores, none anything to W.
+fn wc_head(p: const WcPlan&, k: i64) -> bool / { ir::Ir } {
+    for q in p.start[k]..p.start[k + 1] {
+        if p.kind[q] == WC_LOAD {
+            return true;
+        }
+        let op = ir::Ir::insts()[p.ins[q]].op;
+        if p.kind[q] != WC_NONE || !(pure_op(op) || op == ir::Op.Load || op == ir::Op.Store) {
+            return false;
+        }
+    }
+    return false;
+}
+
+// Block k's state at its end from (v, d) at its start; with count, how
+// many publications it makes and how many loads of W read the cache
+// (else both 0).
+fn wc_flow(p: const WcPlan&, k: i64, v0: bool, d0: bool) -> bool, bool, i64, i64 {
+    var v = v0;
+    var d = d0;
+    var pubs = 0;
+    var hits = 0;
+    for q in p.start[k]..p.start[k + 1] {
+        let kd = p.kind[q];
+        if kd == WC_LOAD {
+            if v {
+                hits += 1;
+            }
+            v = true;
+        } else if kd == WC_STORE {
+            v = true;
+            d = true;
+        } else if kd == WC_KILL || kd == WC_READ {
+            if d {
+                pubs += 1;
+            }
+            d = false;
+            if kd == WC_KILL {
+                v = p.reload[q];
+            }
+        }
+    }
+    if p.flush[k] && d {
+        pubs += 1;
+        d = false;
+    }
+    if p.pre[k] && !v {
+        v = true;
+    }
+    return v, d, pubs, hits;
+}
+
+// Fills p for word w of f: false if f has a block no path reaches, a
+// return_call, or the flow does not settle.
+fn wc_plan(f: i64, cfg: Config, w: const WcWord&, p: WcPlan&) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    let n = fr.layout.n;
+    var pos: i64[>..<] = [];
+    pos.resize(fr.nblocks, -1);
+    for k in 0..n {
+        let b = ir::at(fr.layout, k);
+        if rpo[b - fr.bbase] < 0 {
+            return false;
+        }
+        pos[b - fr.bbase] = k;
+        p.start.push(p.ins.len);
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if x.op == ir::Op.ReturnCall || x.op == ir::Op.ReturnExit {
+                return false;
+            }
+            p.ins.push(i);
+            p.kind.push(wc_kind(f, cfg, w, i));
+            p.reload.push(false);
+            i = x.next;
+        }
+        p.jumps.push(ir::Ir::insts()[ir::Ir::blocks()[b].last].op == ir::Op.Jump);
+    }
+    p.start.push(p.ins.len);
+    for k in 0..n {
+        p.head.push(wc_head(p, k));
+    }
+    // Predecessors and successors, by layout position.
+    var np: i64[>..<] = [];
+    np.resize(n + 1, 0);
+    for k in 0..n {
+        let t = ir::Ir::insts()[ir::Ir::blocks()[ir::at(fr.layout, k)].last];
+        for c in t.calls.first..t.calls.first + t.calls.n {
+            let s = pos[ir::Ir::calls()[c].dest - fr.bbase];
+            if s < 0 {
+                return false;
+            }
+            np[s] += 1;
+        }
+    }
+    var at_: i64[>..<] = [];
+    var sum = 0;
+    for k in 0..n {
+        p.pstart.push(sum);
+        at_.push(sum);
+        sum += np[k];
+    }
+    p.pstart.push(sum);
+    p.preds.resize(sum, -1);
+    for k in 0..n {
+        let t = ir::Ir::insts()[ir::Ir::blocks()[ir::at(fr.layout, k)].last];
+        for c in t.calls.first..t.calls.first + t.calls.n {
+            let s = pos[ir::Ir::calls()[c].dest - fr.bbase];
+            p.preds[at_[s]] = k;
+            at_[s] += 1;
+        }
+    }
+    // Whether a load of W may follow a block's start before a store or a
+    // write of it, along forward edges: blocks in reverse of the reverse
+    // postorder, so each after its forward successors.
+    var ant: bool[>..<] = [];
+    ant.resize(n, false);
+    var oi = order.len;
+    while oi > 0 {
+        oi -= 1;
+        let b = order[oi];
+        let k = pos[b - fr.bbase];
+        if k < 0 {
+            continue;
+        }
+        var after = false;
+        let t = ir::Ir::insts()[ir::Ir::blocks()[b].last];
+        for c in t.calls.first..t.calls.first + t.calls.n {
+            let sb = ir::Ir::calls()[c].dest - fr.bbase;
+            if rpo[sb] > rpo[b - fr.bbase] && ant[pos[sb]] {
+                after = true;
+            }
+        }
+        let a0 = wc_ahead(p, k, p.start[k]);
+        ant[k] = a0 == 1 || a0 < 0 && after;
+        for q in p.start[k]..p.start[k + 1] {
+            if p.kind[q] == WC_KILL {
+                let a = wc_ahead(p, k, q + 1);
+                p.reload[q] = w.held && (a == 1 || a < 0 && after);
+            }
+        }
+    }
+    // The cache's state at each block's start: valid on every way in,
+    // dirty on some. A block where it would be dirty and not valid has its
+    // dirty predecessors publish at their ends.
+    p.vin.resize(n, true);
+    p.din.resize(n, false);
+    p.vout.resize(n, true);
+    p.dout.resize(n, false);
+    p.flush.resize(n, false);
+    p.pre.resize(n, false);
+    var rounds = 0;
+    loop {
+        rounds += 1;
+        if rounds > 4 * n + 16 {
+            return false;
+        }
+        var changed = false;
+        for b in order {
+            let k = pos[b - fr.bbase];
+            if k < 0 {
+                continue;
+            }
+            // (The entry is entered from outside too: nothing cached.)
+            var v = k != 0;
+            var d = false;
+            for e in p.pstart[k]..p.pstart[k + 1] {
+                v = v && p.vout[p.preds[e]];
+                d = d || p.dout[p.preds[e]];
+            }
+            // A block that starts by loading W: the predecessors where the
+            // cache is not valid load it, if each ends in a jump.
+            if !v && k != 0 && p.head[k] {
+                var all = true;
+                for e in p.pstart[k]..p.pstart[k + 1] {
+                    let pk = p.preds[e];
+                    all = all && (p.vout[pk] || p.jumps[pk] && !p.dout[pk]);
+                }
+                if all {
+                    for e in p.pstart[k]..p.pstart[k + 1] {
+                        let pk = p.preds[e];
+                        if !p.vout[pk] {
+                            p.pre[pk] = true;
+                            p.vout[pk] = true;
+                        }
+                    }
+                    v = true;
+                    changed = true;
+                }
+            }
+            if d && !v {
+                for e in p.pstart[k]..p.pstart[k + 1] {
+                    let pk = p.preds[e];
+                    if p.dout[pk] {
+                        p.flush[pk] = true;
+                        p.dout[pk] = false;
+                    }
+                }
+                d = false;
+                changed = true;
+            }
+            if v != p.vin[k] || d != p.din[k] {
+                p.vin[k] = v;
+                p.din[k] = d;
+                changed = true;
+            }
+            let v1, d1, pubs, hits = wc_flow(p, k, v, d);
+            if v1 != p.vout[k] || d1 != p.dout[k] {
+                p.vout[k] = v1;
+                p.dout[k] = d1;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    return true;
+}
+
+// Publishes the cache to W, or loads it again from there.
+fn wc_sync(w: const WcWord&, cache: i64, publish: bool) / { ir::Ir } {
+    if publish {
+        ir::store(8, ir::load(be::Ty.I64, 8, false, cache, 0), w.h, w.off);
+    } else {
+        ir::store(8, ir::load(be::Ty.I64, 8, false, w.h, w.off), cache, 0);
+    }
+}
+
+// Caches the word at offset off of f's entry parameter j (wc_legal) where
+// that saves a load or a store: whether it did.
+fn wcache_func(f: i64, cfg: Config, j: i64, off: i64) -> bool / { ir::Ir } {
+    let fr0 = ir::Ir::funcs()[f];
+    let entry = ir::at(fr0.layout, 0);
+    let ok, held = wc_legal(f, cfg, j, off);
+    if !ok {
+        return false;
+    }
+    var w = WcWord {};
+    wc_word(f, ir::param(entry, j), off, held, w);
+    var p = WcPlan {};
+    if !wc_plan(f, cfg, w, p) {
+        return false;
+    }
+    // Worth it: a load reads the cache, or fewer publications than stores.
+    let n = fr0.layout.n;
+    var stores = 0;
+    var pubs = 0;
+    var hits = 0;
+    for q in 0..p.ins.len {
+        if p.kind[q] == WC_STORE {
+            stores += 1;
+        }
+    }
+    for k in 0..n {
+        let v1, d1, pb, ht = wc_flow(p, k, p.vin[k], p.din[k]);
+        pubs += pb;
+        hits += ht;
+    }
+    if stores == 0 || hits == 0 && pubs >= stores {
+        return false;
+    }
+    // Its values and slots to the ends of their pools: the cache is f's.
+    ir::reopen_body(f);
+    ir::move_slots(f);
+    let fr = ir::Ir::funcs()[f];
+    w.h = ir::param(entry, j);
+    var brk = cfg.break_pass == PASS_WCACHE;
+    var cache = -1;
+    for k in 0..n {
+        let b = ir::at(fr.layout, k);
+        ir::Ir::blocks()[b].first = -1;
+        ir::Ir::blocks()[b].last = -1;
+        ir::switch_to(b);
+        if k == 0 {
+            cache = ir::stack_addr(ir::stack_slot(8, 8), 0);
+        }
+        var v = p.vin[k];
+        var d = p.din[k];
+        for q in p.start[k]..p.start[k + 1] {
+            let i = p.ins[q];
+            let x = ir::Ir::insts()[i];
+            let kd = p.kind[q];
+            ir::Ir::insts()[i].next = -1;
+            let last = q + 1 == p.start[k + 1];
+            // (A test of the validator, Config.break_pass, drops the first
+            // publication.)
+            let publish = d && (kd == WC_KILL || kd == WC_READ || last && p.flush[k]);
+            if publish && brk {
+                brk = false;
+            } else if publish {
+                wc_sync(w, cache, true);
+            }
+            if publish {
+                d = false;
+            }
+            if last && p.pre[k] && !v && kd != WC_LOAD && kd != WC_STORE {
+                wc_sync(w, cache, false);
+                v = true;
+            }
+            if kd == WC_LOAD && v {
+                ir::Ir::lists()[x.args.first] = cache;
+                ir::Ir::insts()[i].imm = 0;
+            } else if kd == WC_STORE {
+                ir::Ir::lists()[x.args.first + 1] = cache;
+                ir::Ir::insts()[i].imm = 0;
+            }
+            ir::append_inst(b, i);
+            if kd == WC_LOAD && !v {
+                ir::store(8, ir::res(i, 0), cache, 0);
+                v = true;
+            } else if kd == WC_STORE {
+                v = true;
+                d = true;
+            } else if kd == WC_KILL {
+                v = p.reload[q];
+                if v {
+                    wc_sync(w, cache, false);
+                }
+            }
+        }
+    }
+    ir::Ir::funcs()[f].nslots = ir::Ir::slots().len - ir::Ir::funcs()[f].sbase;
+    ir::close_reopened();
+    return true;
+}

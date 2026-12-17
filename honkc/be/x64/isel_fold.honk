@@ -69,6 +69,9 @@ fn imm_arg(i: i64) -> i64 / { ir::Ir } {
     if commutes(n.op) && imm_const(ir::arg(i, 0)) {
         return 0;
     }
+    if n.op == ir::Op.Isub && imm_const(ir::arg(i, 0)) && const_of(ir::arg(i, 0)) == 0 {
+        return 0;
+    }
     return -1;
 }
 
@@ -177,29 +180,47 @@ fn amode_const(vc: const VCode&, p: i64, disp: i64, d: i64, blk: i64, any: bool)
 fn amode_sum(vc: const VCode&, x: i64, y: i64, disp: i64, d: i64, blk: i64, any: bool) -> Amode / { ir::Ir } {
     let sy, iy = scaled(vc, y, blk, any);
     if sy > 0 {
-        return Amode { base: x, index: iy, scale: sy, disp: disp, add: d, mul: def_inst(y) };
+        let my = def_inst(y);
+        if vc.uses[vidx(vc, y)] == 1 && ir::Ir::insts()[my].blk == blk {
+            let zy, cy, oy = offset_of(vc, iy, blk, false);
+            if oy >= 0 && fits_imm32(cy * sy + disp) {
+                return Amode { base: x, index: zy, scale: sy, disp: cy * sy + disp, add: d, mul: my, off: oy };
+            }
+        }
+        return Amode { base: x, index: iy, scale: sy, disp: disp, add: d, mul: my };
     }
     let sx, ix = scaled(vc, x, blk, any);
     if sx > 0 {
-        return Amode { base: y, index: ix, scale: sx, disp: disp, add: d, mul: def_inst(x) };
+        let mx = def_inst(x);
+        if vc.uses[vidx(vc, x)] == 1 && ir::Ir::insts()[mx].blk == blk {
+            let zx, cx, ox = offset_of(vc, ix, blk, false);
+            if ox >= 0 && fits_imm32(cx * sx + disp) {
+                return Amode { base: y, index: zx, scale: sx, disp: cx * sx + disp, add: d, mul: mx, off: ox };
+            }
+        }
+        return Amode { base: y, index: ix, scale: sx, disp: disp, add: d, mul: mx };
     }
-    let zy, cy, oy = offset_of(vc, y, blk);
+    let zy, cy, oy = offset_of(vc, y, blk, any);
     if oy >= 0 && fits_imm32(cy + disp) {
         return Amode { base: x, index: zy, scale: 1, disp: cy + disp, add: d, off: oy };
     }
-    let zx, cx, ox = offset_of(vc, x, blk);
+    let zx, cx, ox = offset_of(vc, x, blk, any);
     if ox >= 0 && fits_imm32(cx + disp) {
         return Amode { base: y, index: zx, scale: 1, disp: cx + disp, add: d, off: ox };
     }
     return Amode { base: x, index: y, scale: 1, disp: disp, add: d };
 }
 
-// v as z + c: a single-use I64 `iadd z, c` or `isub z, c` (c an iconst of
-// at most 2^31 in size) in block blk: z, the signed c, and the
-// instruction; else -1 for the last.
-fn offset_of(vc: const VCode&, v: i64, blk: i64) -> i64, i64, i64 / { ir::Ir } {
+// v as z + c: an I64 `iadd z, c` or `isub z, c` (c an iconst of at most
+// 2^31 in size) single-use in block blk or fused across all its uses:
+// z, the signed c, and the instruction; else -1 for the last.
+fn offset_of(vc: const VCode&, v: i64, blk: i64, any: bool) -> i64, i64, i64 / { ir::Ir } {
     let d = def_inst(v);
-    if d < 0 || vc.uses[vidx(vc, v)] != 1 || ir::Ir::insts()[d].blk != blk || ir::Ir::insts()[d].ty != be::Ty.I64 {
+    if d < 0 || ir::Ir::insts()[d].ty != be::Ty.I64 {
+        return -1, 0, -1;
+    }
+    let single = vc.uses[vidx(vc, v)] == 1 && ir::Ir::insts()[d].blk == blk;
+    if !any && !single && !is_fused(vc, d) {
         return -1, 0, -1;
     }
     let op = ir::Ir::insts()[d].op;
@@ -233,8 +254,8 @@ fn same_form(vc: const VCode&, d: i64) -> bool / { ir::Ir } {
     let x = ir::arg(d, 0);
     let y = ir::arg(d, 1);
     let blk = ir::Ir::insts()[d].blk;
-    let zx, cx, ox = offset_of(vc, x, blk);
-    let zy, cy, oy = offset_of(vc, y, blk);
+    let zx, cx, ox = offset_of(vc, x, blk, true);
+    let zy, cy, oy = offset_of(vc, y, blk, true);
     return !imm_const(x) && !imm_const(y) && ox < 0 && oy < 0;
 }
 
@@ -290,6 +311,9 @@ fn fold_decide(f: i64, vc: VCode&) / { ir::Ir } {
                 let m = amode_at(vc, i, true);
                 if m.mul >= 0 {
                     folds[inst_index(vc, m.mul)]++;
+                }
+                if m.off >= 0 && m.mul < 0 {
+                    folds[inst_index(vc, m.off)]++;
                 }
                 let a = ir::arg(i, if op == ir::Op.Load {
                     0
@@ -361,6 +385,18 @@ fn fold_decide(f: i64, vc: VCode&) / { ir::Ir } {
         }
     }
     chain_decide(f, vc);
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            if !is_fused(vc, i) {
+                let il, ik = int_alu_load(vc, i);
+                if il >= 0 && !is_fused(vc, il) {
+                    vc.fused[inst_index(vc, il)] = true;
+                }
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
 }
 
 // Whether v is a power of two 2^k with 1 <= k <= 30: k, else 0.
@@ -447,6 +483,59 @@ fn alu_load(vc: const VCode&, i: i64) -> i64, i64 / { ir::Ir } {
         }
     }
     return -1, 0;
+}
+
+// The load an I32/I64 Iadd, Isub, Band, Bor or Bxor reads as one operand
+// (second for Isub; either for commutative ops) when it can fold into
+// MOp.AluRm (`op r, [mem]`), and that operand index; else -1, 0.
+// Defers to rmw_parts when the sole user is a Store to the same place.
+fn int_alu_load(vc: const VCode&, i: i64) -> i64, i64 / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    if !rmw_op(n.op) || (n.ty != be::Ty.I32 && n.ty != be::Ty.I64) || n.args.n != 2 || imm_arg(i) >= 0 {
+        return -1, 0;
+    }
+    let rx = vidx(vc, ir::res(i, 0));
+    if vc.uses[rx] == 1 && vc.user[rx] >= 0 && ir::Ir::insts()[vc.user[rx]].op == ir::Op.Store {
+        return -1, 0;
+    }
+    let one = foldable_load(vc, i, 1);
+    if one >= 0 {
+        return one, 1;
+    }
+    if commutes(n.op) {
+        let zero = foldable_load(vc, i, 0);
+        if zero >= 0 && ir::arg(i, 0) != ir::arg(i, 1) {
+            return zero, 0;
+        }
+    }
+    return -1, 0;
+}
+
+// Whether scalar float add or multiply i has a constant that is not a
+// NaN as its first operand and another value as its second: selection
+// then takes them the other way round (the same sum or product bit for
+// bit, a NaN coming from the other operand alone), so the result is
+// written over the other value, which often ends there, and the
+// constant's register stays for its other users.
+fn const_first(i: i64) -> bool / { ir::Ir } {
+    let n = ir::Ir::insts()[i];
+    if (n.op != ir::Op.Fadd && n.op != ir::Op.Fmul) || !be::ty_is_float(n.ty) || be::ty_is_vector(n.ty) || n.args.n != 2 {
+        return false;
+    }
+    let a = ir::arg(i, 0);
+    let d = def_inst(a);
+    if d < 0 || a == ir::arg(i, 1) {
+        return false;
+    }
+    let c = ir::Ir::insts()[d];
+    let bits = c.imm as! u64;
+    if c.op == ir::Op.F32const {
+        return (bits & 0x7f80_0000) != 0x7f80_0000 || (bits & 0x007f_ffff) == 0;
+    }
+    if c.op == ir::Op.F64const {
+        return (bits & 0x7ff0_0000_0000_0000) != 0x7ff0_0000_0000_0000 || (bits & 0x000f_ffff_ffff_ffff) == 0;
+    }
+    return false;
 }
 
 fn foldable_load(vc: const VCode&, i: i64, k: i64) -> i64 / { ir::Ir } {

@@ -1,0 +1,534 @@
+// Small latch / join tail duplication (Validated). Duplicates a small
+// multi-predecessor block L1 (2..6 reachable Jump predecessors, not the
+// entry, no self-loop) into each of its Jump predecessors when either:
+//   (A) L1 holds at most 6 pure single-result instructions before a Jump
+//       or Brif terminator and none of L1's parameters or results are
+//       used outside L1; or
+//   (B) L1 holds one overflow-checked op `(res, flag)` followed by
+//       `brif flag, Trap(), L2()` where Trap (sole pred L1, 0 params)
+//       ends in Trap, L2 (sole pred L1, 0 params) holds at most 6 pure
+//       single-result instructions before a Jump or Brif (not targeting
+//       L1, L2, or Trap) with no escaping results, and all uses of L1's
+//       parameters or `res` outside L1 and L2 are inside Trap. Trap
+//       receives those values as new block parameters (staying one shared
+//       cold block), each predecessor gets a cloned overflow check +
+//       branch to Trap and a fresh clone of L2.
+// tail_dup_check re-derives the shape and every cloned instruction and
+// edge from the snapshot.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.edit;
+import be.ir.build;
+import .util;
+import .fold;
+import .vsnap;
+import .rotate;
+
+let TDUP_MAX_PREDS: i64 = 6;
+let TDUP_MAX_PARAMS: i64 = 8;
+let TDUP_MAX_INSTS: i64 = 6;
+let TDUP_RET_MAX_INSTS: i64 = 24;
+
+fn tdup_pure_ok(x: ir::Inst) -> bool {
+    return x.results.n == 1 && pure_op(x.op) && x.op != ir::Op.StackAddr;
+}
+
+fn tdup_ret_inst_ok(x: ir::Inst) -> bool {
+    return tdup_pure_ok(x) || (x.op == ir::Op.Load && x.results.n == 1) || (x.op == ir::Op.Store && x.results.n == 0);
+}
+
+fn clone_tail_inst(x: ir::Inst, vbase: i64, vmap: i64[>..<]&) / { ir::Ir } {
+    if x.results.n == 1 {
+        clone_pure_inst(x, vbase, vmap);
+        return;
+    }
+    var xa: i64[>..<] = [];
+    for q in 0..x.args.n {
+        xa.push(rotate_map(ir::at(x.args, q), vbase, vmap));
+    }
+    let ni = ir::new_inst(x.op, x.ty, xa);
+    ir::Ir::insts()[ni].cc = x.cc;
+    ir::Ir::insts()[ni].size = x.size;
+    ir::Ir::insts()[ni].signed = x.signed;
+    ir::Ir::insts()[ni].imm = x.imm;
+    ir::Ir::insts()[ni].ref = x.ref;
+}
+
+// Clones an overflow-checked instruction x (2 results) into the current block.
+fn clone_ovf_inst(x: ir::Inst, vbase: i64, vmap: i64[>..<]&) / { ir::Ir } {
+    var xa: i64[>..<] = [];
+    for q in 0..x.args.n {
+        xa.push(rotate_map(ir::at(x.args, q), vbase, vmap));
+    }
+    let ni = ir::new_inst(x.op, x.ty, xa);
+    ir::Ir::insts()[ni].cc = x.cc;
+    ir::Ir::insts()[ni].size = x.size;
+    ir::Ir::insts()[ni].signed = x.signed;
+    ir::Ir::insts()[ni].imm = x.imm;
+    ir::Ir::insts()[ni].ref = x.ref;
+    var ts: be::Ty[>..<] = [ir::ty_of(ir::at(x.results, 0)), ir::ty_of(ir::at(x.results, 1))];
+    ir::add_results(ni, ts);
+    vmap[ir::at(x.results, 0) - vbase] = ir::at(ir::Ir::insts()[ni].results, 0);
+    vmap[ir::at(x.results, 1) - vbase] = ir::at(ir::Ir::insts()[ni].results, 1);
+}
+
+// Clones pure instructions of block src (excluding terminator) + Jump/Brif terminator
+// into the currently open block, using vmap.
+fn clone_tail_block(src: i64, vbase: i64, vmap: i64[>..<]&, brk: bool) / { ir::Ir } {
+    let sb = ir::Ir::blocks()[src];
+    var i = sb.first;
+    while i != sb.last {
+        let x = ir::Ir::insts()[i];
+        clone_tail_inst(x, vbase, vmap);
+        i = x.next;
+    }
+    let tx = ir::Ir::insts()[sb.last];
+    if tx.op == ir::Op.Return {
+        var rargs: i64[>..<] = [];
+        for j in 0..tx.args.n {
+            rargs.push(rotate_map(ir::at(tx.args, j), vbase, vmap));
+        }
+        if brk && rargs.len > 0 {
+            rargs.pop();
+        }
+        ir::ret(rargs);
+    } else if tx.op == ir::Op.Jump {
+        let bc = ir::Ir::calls()[tx.calls.first];
+        var args: i64[>..<] = [];
+        for j in 0..bc.args.n {
+            args.push(rotate_map(ir::at(bc.args, j), vbase, vmap));
+        }
+        ir::jump(bc.dest, args);
+    } else {
+        let cond = rotate_map(ir::at(tx.args, 0), vbase, vmap);
+        let c0 = ir::Ir::calls()[tx.calls.first];
+        let c1 = ir::Ir::calls()[tx.calls.first + 1];
+        var a0: i64[>..<] = [];
+        for j in 0..c0.args.n {
+            a0.push(rotate_map(ir::at(c0.args, j), vbase, vmap));
+        }
+        var a1: i64[>..<] = [];
+        for j in 0..c1.args.n {
+            a1.push(rotate_map(ir::at(c1.args, j), vbase, vmap));
+        }
+        if brk {
+            ir::brif(cond, c1.dest, a1, c0.dest, a0);
+        } else {
+            ir::brif(cond, c0.dest, a0, c1.dest, a1);
+        }
+    }
+}
+
+// Checks whether block l1 (local l1l) is a Case A or Case B tail-dup candidate.
+// Returns kind (0 none, 1 Case A, 2 Case B), plus trap_l, l2_l (local, -1 for A),
+// and fills preds (local) and trap_vals (local old value ids used in Trap).
+fn tdup_cand(f: i64, l1l: i64, rpo: const i64[:], np: const i64[:], preds: i64[>..<]&, trap_vals: i64[>..<]&) -> i64, i64, i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let entry = ir::at(fr.layout, 0);
+    let l1 = l1l + fr.bbase;
+    if l1 == entry || rpo[l1l] < 0 {
+        return 0, -1, -1;
+    }
+    let b1 = ir::Ir::blocks()[l1];
+    if b1.first < 0 || b1.last < 0 || b1.params.n > TDUP_MAX_PARAMS {
+        return 0, -1, -1;
+    }
+    let t1 = ir::Ir::insts()[b1.last];
+    if t1.op != ir::Op.Jump && t1.op != ir::Op.Brif && t1.op != ir::Op.Return {
+        return 0, -1, -1;
+    }
+    var l1defs: bool[>..<] = [];
+    l1defs.resize(fr.nvals, false);
+    for j in 0..b1.params.n {
+        l1defs[ir::at(b1.params, j) - fr.vbase] = true;
+    }
+    var kind = 0;
+    var trap_l = -1;
+    var l2_l = -1;
+    // Check Case B: single overflow op + brif flag, Trap(), L2().
+    let i0 = b1.first;
+    let x0 = ir::Ir::insts()[i0];
+    if i0 != b1.last && x0.next == b1.last && ir::is_overflow(x0.op) && x0.results.n == 2
+        && t1.op == ir::Op.Brif && t1.calls.n == 2 && ir::at(t1.args, 0) == ir::at(x0.results, 1) {
+        let c0 = ir::Ir::calls()[t1.calls.first];
+        let c1 = ir::Ir::calls()[t1.calls.first + 1];
+        let tb = c0.dest;
+        let l2 = c1.dest;
+        let tl = tb - fr.bbase;
+        let cl = l2 - fr.bbase;
+        if c0.args.n == 0 && c1.args.n == 0 && tb != l1 && l2 != l1 && tb != l2
+            && np[tl] == 1 && np[cl] == 1 && ir::Ir::blocks()[tb].params.n == 0 && ir::Ir::blocks()[l2].params.n == 0
+            && ir::Ir::blocks()[tb].last >= 0 && ir::Ir::insts()[ir::Ir::blocks()[tb].last].op == ir::Op.Trap {
+            let b2 = ir::Ir::blocks()[l2];
+            let t2 = ir::Ir::insts()[b2.last];
+            if b2.first >= 0 && (t2.op == ir::Op.Jump || t2.op == ir::Op.Brif || t2.op == ir::Op.Return) {
+                var ok2 = true;
+                for c in t2.calls.first..t2.calls.first + t2.calls.n {
+                    let dl = ir::Ir::calls()[c].dest - fr.bbase;
+                    if dl == l1l || dl == cl || dl == tl {
+                        ok2 = false;
+                    }
+                }
+                var n2 = 0;
+                var j = b2.first;
+                while ok2 && j != b2.last {
+                    let y = ir::Ir::insts()[j];
+                    if !tdup_pure_ok(y) {
+                        ok2 = false;
+                    }
+                    n2 += 1;
+                    if n2 > TDUP_MAX_INSTS {
+                        ok2 = false;
+                    }
+                    j = y.next;
+                }
+                if ok2 {
+                    kind = 2;
+                    trap_l = tl;
+                    l2_l = cl;
+                    l1defs[ir::at(x0.results, 0) - fr.vbase] = true;
+                    l1defs[ir::at(x0.results, 1) - fr.vbase] = true;
+                }
+            }
+        }
+    }
+    if kind == 0 && t1.op == ir::Op.Return {
+        if np[l1l] < 2 || np[l1l] > 3 {
+            return 0, -1, -1;
+        }
+        var ok3 = true;
+        var has_work = b1.params.n > 0;
+        var n3 = 0;
+        var i = b1.first;
+        while ok3 && i != b1.last {
+            let x = ir::Ir::insts()[i];
+            if !tdup_ret_inst_ok(x) {
+                ok3 = false;
+            } else {
+                if x.op == ir::Op.Umulhi || x.op == ir::Op.Udiv || x.op == ir::Op.Urem {
+                    has_work = true;
+                }
+                if x.results.n == 1 {
+                    l1defs[ir::at(x.results, 0) - fr.vbase] = true;
+                }
+            }
+            n3 += 1;
+            if n3 > TDUP_RET_MAX_INSTS {
+                ok3 = false;
+            }
+            i = x.next;
+        }
+        if ok3 && has_work {
+            kind = 3;
+            trap_l = 0;
+        } else {
+            return 0, -1, -1;
+        }
+    } else if kind == 0 {
+        // Check Case A: <= TDUP_MAX_INSTS pure insts + Jump/Brif not to L1.
+        var ok1 = true;
+        for c in t1.calls.first..t1.calls.first + t1.calls.n {
+            if ir::Ir::calls()[c].dest == l1 {
+                ok1 = false;
+            }
+        }
+        var n1 = 0;
+        var i = b1.first;
+        while ok1 && i != b1.last {
+            let x = ir::Ir::insts()[i];
+            if !tdup_pure_ok(x) {
+                ok1 = false;
+            } else {
+                l1defs[ir::at(x.results, 0) - fr.vbase] = true;
+            }
+            n1 += 1;
+            if n1 > TDUP_MAX_INSTS {
+                ok1 = false;
+            }
+            i = x.next;
+        }
+        if ok1 {
+            kind = 1;
+        } else {
+            return 0, -1, -1;
+        }
+    }
+    var l2defs: bool[>..<] = [];
+    l2defs.resize(fr.nvals, false);
+    if kind == 2 {
+        let l2 = l2_l + fr.bbase;
+        var j = ir::Ir::blocks()[l2].first;
+        while j != ir::Ir::blocks()[l2].last {
+            l2defs[ir::at(ir::Ir::insts()[j].results, 0) - fr.vbase] = true;
+            j = ir::Ir::insts()[j].next;
+        }
+    }
+    var used_in_trap: bool[>..<] = [];
+    used_in_trap.resize(fr.nvals, false);
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        let bl = b - fr.bbase;
+        if bl == l1l {
+            continue;
+        }
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            for j in 0..x.args.n {
+                let lv = ir::at(x.args, j) - fr.vbase;
+                if lv >= 0 && lv < fr.nvals {
+                    if l2defs[lv] && bl != l2_l {
+                        return 0, -1, -1;
+                    }
+                    if l1defs[lv] {
+                        if kind == 2 && bl == trap_l {
+                            used_in_trap[lv] = true;
+                        } else if !(kind == 2 && bl == l2_l) {
+                            return 0, -1, -1;
+                        }
+                    }
+                }
+            }
+            for c in x.calls.first..x.calls.first + x.calls.n {
+                let bc = ir::Ir::calls()[c];
+                for j in 0..bc.args.n {
+                    let lv = ir::at(bc.args, j) - fr.vbase;
+                    if lv >= 0 && lv < fr.nvals {
+                        if l2defs[lv] && bl != l2_l {
+                            return 0, -1, -1;
+                        }
+                        if l1defs[lv] {
+                            if kind == 2 && bl == trap_l {
+                                used_in_trap[lv] = true;
+                            } else if !(kind == 2 && bl == l2_l) {
+                                return 0, -1, -1;
+                            }
+                        }
+                    }
+                }
+                if bc.dest == l1 {
+                    if kind == 3 {
+                        if rpo[bl] < 0 {
+                            return 0, -1, -1;
+                        }
+                        if x.op == ir::Op.Jump && x.calls.n == 1 && bc.args.n == b1.params.n {
+                            preds.push(bl);
+                        } else {
+                            trap_l = 1;
+                        }
+                    } else {
+                        if rpo[bl] < 0 || x.op != ir::Op.Jump || x.calls.n != 1 || bc.args.n != b1.params.n {
+                            return 0, -1, -1;
+                        }
+                        if bl == l2_l || bl == trap_l {
+                            return 0, -1, -1;
+                        }
+                        preds.push(bl);
+                    }
+                }
+            }
+            i = x.next;
+        }
+    }
+    if kind == 3 {
+        if preds.len < 1 || preds.len > TDUP_MAX_PREDS || (preds.len < 2 && trap_l == 0) {
+            return 0, -1, -1;
+        }
+    } else if preds.len < 2 || preds.len > TDUP_MAX_PREDS {
+        return 0, -1, -1;
+    }
+    if kind == 2 {
+        for j in 0..b1.params.n {
+            let lv = ir::at(b1.params, j) - fr.vbase;
+            if used_in_trap[lv] {
+                trap_vals.push(lv);
+            }
+        }
+        let r0 = ir::at(x0.results, 0) - fr.vbase;
+        if used_in_trap[r0] {
+            trap_vals.push(r0);
+        }
+        let r1 = ir::at(x0.results, 1) - fr.vbase;
+        if used_in_trap[r1] {
+            return 0, -1, -1;
+        }
+    }
+    return kind, trap_l, l2_l;
+}
+
+fn tail_dup_func(f: i64, cfg: Config, st: Stats&, wit: i64[>..<]&) / { ir::Ir } {
+    let fr0 = ir::Ir::funcs()[f];
+    if !fr0.has_body || fr0.layout.n < 3 {
+        return;
+    }
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    var np: i64[>..<] = [];
+    pred_counts(f, np);
+    var l1l = -1;
+    var kind = 0;
+    var trap_l = -1;
+    var l2_l = -1;
+    var preds: i64[>..<] = [];
+    var trap_vals: i64[>..<] = [];
+    for k in 0..fr0.layout.n {
+        let cand = ir::at(fr0.layout, k) - fr0.bbase;
+        preds.clear();
+        trap_vals.clear();
+        let kd, tl, cl = tdup_cand(f, cand, rpo, np, preds, trap_vals);
+        if kd > 0 {
+            l1l = cand;
+            kind = kd;
+            trap_l = tl;
+            l2_l = cl;
+            break;
+        }
+    }
+    if l1l < 0 {
+        return;
+    }
+    let ob = fr0.bbase;
+    let os = fr0.sbase;
+    let og = fr0.gbase;
+    ir::reopen_whole(f);
+    let fr = ir::Ir::funcs()[f];
+    let l1 = l1l + fr.bbase;
+    let b1 = ir::Ir::blocks()[l1];
+    var trap_params: i64[>..<] = [];
+    if kind == 2 {
+        let tb = trap_l + fr.bbase;
+        var tsub: i64[>..<] = [];
+        tsub.resize(fr.nvals, -1);
+        for lv in trap_vals {
+            let npv = ir::block_param(tb, ir::ty_of(lv + fr.vbase));
+            trap_params.push(npv);
+            tsub[lv] = npv;
+        }
+        var ti = ir::Ir::blocks()[tb].first;
+        while ti >= 0 {
+            let tx = ir::Ir::insts()[ti];
+            for j in 0..tx.args.n {
+                let p = tx.args.first + j;
+                let lv = ir::Ir::lists()[p] - fr.vbase;
+                if lv >= 0 && lv < tsub.len && tsub[lv] >= 0 {
+                    ir::Ir::lists()[p] = tsub[lv];
+                }
+            }
+            for c in tx.calls.first..tx.calls.first + tx.calls.n {
+                let ar = ir::Ir::calls()[c].args;
+                for j in 0..ar.n {
+                    let p = ar.first + j;
+                    let lv = ir::Ir::lists()[p] - fr.vbase;
+                    if lv >= 0 && lv < tsub.len && tsub[lv] >= 0 {
+                        ir::Ir::lists()[p] = tsub[lv];
+                    }
+                }
+            }
+            ti = tx.next;
+        }
+    }
+    var l2_clones: i64[>..<] = [];
+    for m in 0..preds.len {
+        let p = preds[m] + fr.bbase;
+        let pt = ir::Ir::blocks()[p].last;
+        let pbc = ir::Ir::calls()[ir::Ir::insts()[pt].calls.first];
+        var pargs: i64[>..<] = [];
+        for j in 0..pbc.args.n {
+            pargs.push(ir::at(pbc.args, j));
+        }
+        // Unlink Jump L1 from p.
+        var prev = -1;
+        var cur = ir::Ir::blocks()[p].first;
+        while cur >= 0 && cur != pt {
+            prev = cur;
+            cur = ir::Ir::insts()[cur].next;
+        }
+        if prev < 0 {
+            ir::Ir::blocks()[p].first = -1;
+            ir::Ir::blocks()[p].last = -1;
+        } else {
+            ir::Ir::insts()[prev].next = -1;
+            ir::Ir::blocks()[p].last = prev;
+        }
+        ir::Ir::insts()[pt].blk = -1;
+        ir::Ir::insts()[pt].next = -1;
+        var vmap: i64[>..<] = [];
+        vmap.resize(fr.nvals, -1);
+        for j in 0..b1.params.n {
+            vmap[ir::at(b1.params, j) - fr.vbase] = pargs[j];
+        }
+        let brk = cfg.break_pass == PASS_TAIL_DUP && m == 0;
+        if kind == 1 || kind == 3 {
+            ir::switch_to(p);
+            clone_tail_block(l1, fr.vbase, vmap, brk);
+        } else {
+            let l2c = ir::create_block();
+            l2_clones.push(l2c);
+            let tb = trap_l + fr.bbase;
+            let l2 = l2_l + fr.bbase;
+            let ox = ir::Ir::insts()[b1.first];
+            ir::switch_to(p);
+            clone_ovf_inst(ox, fr.vbase, vmap);
+            let flag = vmap[ir::at(ox.results, 1) - fr.vbase];
+            var targs: i64[>..<] = [];
+            for lv in trap_vals {
+                targs.push(vmap[lv]);
+            }
+            var empty: i64[>..<] = [];
+            if brk {
+                ir::brif(flag, l2c, empty, tb, targs);
+            } else {
+                ir::brif(flag, tb, targs, l2c, empty);
+            }
+            ir::switch_to(l2c);
+            clone_tail_block(l2, fr.vbase, vmap, false);
+        }
+    }
+    let keep_l1 = kind == 3 && trap_l == 1;
+    var nlay: i64[>..<] = [];
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        if !(b == l1 && !keep_l1) && !(kind == 2 && b == l2_l + fr.bbase) {
+            nlay.push(b);
+        }
+    }
+    for c in l2_clones {
+        nlay.push(c);
+    }
+    if !keep_l1 {
+        undefine_block(l1);
+    }
+    if kind == 2 {
+        undefine_block(l2_l + fr.bbase);
+    }
+    ir::close_whole();
+    ir::set_layout_of(f, nlay);
+    let fr2 = ir::Ir::funcs()[f];
+    wit.push(ob);
+    wit.push(os);
+    wit.push(og);
+    wit.push(kind);
+    wit.push(l1l);
+    wit.push(trap_l);
+    wit.push(l2_l);
+    wit.push(preds.len);
+    for c in l2_clones {
+        wit.push(c - fr2.bbase);
+    }
+    wit.push(trap_vals.len);
+    for lv in trap_vals {
+        wit.push(lv);
+    }
+    for pv in trap_params {
+        wit.push(pv - fr2.vbase);
+    }
+    st.tail_dup += 1;
+}
+
+// Verifies cloned pure instructions + Jump/Brif terminator of snapshot block sp
+// starting at instruction ins, updating vmap (old local -> new local).

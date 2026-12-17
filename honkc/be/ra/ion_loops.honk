@@ -28,6 +28,7 @@ import .ion_store;
 import .ion_process;
 import .ion_split;
 import .ion_transit;
+import .ion_rehome;
 import .ion_freq;
 
 // Where LR lr lives before slots are given out: its register, or -2 less
@@ -65,6 +66,7 @@ root struct Case {
     ct: i64[>..] = [],
     us: i64[>..] = [],
     cost: i64 = 0,
+    bcost: i64 = 0,
     bl: i64[>..] = [],
     bw: i64[>..] = [],
 }
@@ -82,7 +84,7 @@ fn freq_edge(f: const ra::Func&, e: const Ion&, p: i64, t: i64) -> i64 {
     return freq_at(e, move_place(f, e, p, t) >> 3);
 }
 
-fn promote_loops(f: const ra::Func&, e: Ion&) {
+fn promote_loops(f: const ra::Func&, t: const ra::Target&, e: Ion&) {
     let nl = e.lp_head.len;
     if nl == 0 {
         return;
@@ -107,14 +109,41 @@ fn promote_loops(f: const ra::Func&, e: Ion&) {
             continue;
         }
         for k in e.lp_beg[l]..e.lp_beg[l + 1] {
-            in_l[e.lp_blk[k]] = true;
+            let b = e.lp_blk[k];
+            if !e.cold[b] {
+                in_l[b] = true;
+            }
+        }
+        // Demote vregs unused inside the loop when keeping them in their
+        // spill slot over the loop strictly lowers move cost and frees
+        // registers for used loop values.
+        var demoted = false;
+        for v in 0..nv {
+            if !bit(e.live_in, h * e.w, v) && param_index(f, e, h, v) < 0 {
+                continue;
+            }
+            var c = Case {};
+            if !gather_k(f, e, in_l, l, v, true, c) || c.us.len != 0 || c.xs.len == 0 {
+                continue;
+            }
+            let ss = e.bu_ss[e.lr_bundle[c.xs[0]]];
+            if ss < 0 || !demote_ok(f, e, in_l, l, v, c, ss) {
+                continue;
+            }
+            if c.cost > 0 && after_cost(c, -2 - ss) < c.cost + c.bcost {
+                apply_spill(e, in_l, v, c, ss);
+                demoted = true;
+            }
+        }
+        if demoted {
+            relist(e);
         }
         // The candidates, best saving first.
         var cand: i64[>..] = [];
         var part: i64[>..] = [];
         var gain: i64[>..] = [];
         for v in 0..nv {
-            if !bit(e.live_in, h * e.w, v) {
+            if !bit(e.live_in, h * e.w, v) && param_index(f, e, h, v) < 0 {
                 continue;
             }
             var c = Case {};
@@ -143,6 +172,7 @@ fn promote_loops(f: const ra::Func&, e: Ion&) {
         sort(idx[..]) {
             a, b => gain[a] > gain[b] || (gain[a] == gain[b] && a < b)
         };
+        var promoted = false;
         for k in idx {
             let v = cand[k];
             var c = Case {};
@@ -153,6 +183,9 @@ fn promote_loops(f: const ra::Func&, e: Ion&) {
                 let r = pick(e, v, c);
                 if r >= 0 && after_cost(c, r) < c.cost {
                     apply(e, in_l, v, c, r);
+                    promote_backedge_tails(f, e, in_l, h, v, r);
+                    relist(e);
+                    promoted = true;
                 } else {
                     unpick(e, c);
                 }
@@ -166,6 +199,8 @@ fn promote_loops(f: const ra::Func&, e: Ion&) {
                 let r = pick(e, v, c2);
                 if r >= 0 && after_cost(c2, r) < c2.cost {
                     apply(e, sub, v, c2, r);
+                    relist(e);
+                    promoted = true;
                 } else {
                     unpick(e, c2);
                 }
@@ -174,10 +209,37 @@ fn promote_loops(f: const ra::Func&, e: Ion&) {
                 sub[e.lp_blk[q]] = false;
             }
         }
+        var evicted = false;
+        for v in 0..nv {
+            if !bit(e.live_in, h * e.w, v) && param_index(f, e, h, v) < 0 {
+                continue;
+            }
+            var c = Case {};
+            if !gather(f, e, in_l, l, v, c) || c.cost <= 0 {
+                continue;
+            }
+            let r0 = pick(e, v, c);
+            unpick(e, c);
+            if r0 >= 0 || (!rehome_conflicts_for(f, t, e, v, c) && !evict_unused_for(f, e, in_l, l, v, c)) {
+                continue;
+            }
+            var c2 = Case {};
+            if gather(f, e, in_l, l, v, c2) {
+                let r = pick(e, v, c2);
+                if r >= 0 && after_cost(c2, r) < c2.cost {
+                    apply(e, in_l, v, c2, r);
+                    promote_backedge_tails(f, e, in_l, h, v, r);
+                    relist(e);
+                    evicted = true;
+                } else {
+                    unpick(e, c2);
+                }
+            }
+        }
         for k in e.lp_beg[l]..e.lp_beg[l + 1] {
             in_l[e.lp_blk[k]] = false;
         }
-        if cand.len > 0 {
+        if promoted || evicted {
             relist(e);
         }
     }
@@ -187,6 +249,10 @@ fn promote_loops(f: const ra::Func&, e: Ion&) {
 // has no uses there, or one that is a def or wants a fixed register, a
 // slot or a reuse.
 fn gather(f: const ra::Func&, e: const Ion&, in_l: const bool[:], l: i64, v: i64, c: Case&) -> bool {
+    return gather_k(f, e, in_l, l, v, false, c);
+}
+
+fn gather_k(f: const ra::Func&, e: const Ion&, in_l: const bool[:], l: i64, v: i64, allow_empty: bool, c: Case&) -> bool {
     var cf: i64[>..] = [];
     var ct: i64[>..] = [];
     for k in e.vr_beg[v]..e.vr_beg[v + 1] {
@@ -215,7 +281,7 @@ fn gather(f: const ra::Func&, e: const Ion&, in_l: const bool[:], l: i64, v: i64
             }
         }
     }
-    if c.us.len == 0 {
+    if !allow_empty && c.us.len == 0 {
         return false;
     }
     var idx: i64[>..] = [];
@@ -245,8 +311,8 @@ fn gather(f: const ra::Func&, e: const Ion&, in_l: const bool[:], l: i64, v: i64
         let blk = e.i_blk[inst(s)];
         if in_l[blk] && s != before(e.b_first[blk]) {
             let o = loc_at(e, v, s - 1);
-            if o != -1 && o != here(e, x) {
-                c.cost += freq_at(e, s);
+            if o != -1 {
+                c.cost += move_wt(o, here(e, x), freq_at(e, s));
             }
         }
     }
@@ -256,17 +322,61 @@ fn gather(f: const ra::Func&, e: const Ion&, in_l: const bool[:], l: i64, v: i64
             continue;
         }
         let top = loc_at(e, v, before(e.b_first[b]));
+        let pidx = param_index(f, e, b, v);
         if bit(e.live_in, b * e.w, v) {
             for q in e.p_beg[b]..e.p_beg[b + 1] {
                 let p = e.p_blk[q];
                 let end = loc_at(e, v, 2 * e.b_end[p] - 1);
                 if in_l[p] {
-                    if end != -1 && top != -1 && end != top {
-                        c.cost += freq_edge(f, e, p, b);
+                    if end != -1 && top != -1 {
+                        c.cost += move_wt(end, top, freq_edge(f, e, p, b));
                     }
                 } else if end != -1 {
+                    let w = freq_edge(f, e, p, b);
                     c.bl.push(end);
-                    c.bw.push(freq_edge(f, e, p, b));
+                    c.bw.push(w);
+                    if top != -1 {
+                        c.bcost += move_wt(end, top, w);
+                    }
+                }
+            }
+        } else if pidx >= 0 {
+            for q in e.p_beg[b]..e.p_beg[b + 1] {
+                let p = e.p_blk[q];
+                let exit = 2 * e.b_end[p] - 1;
+                for s in e.s_beg[p]..e.s_beg[p + 1] {
+                    if e.s_blk[s] == b && arg_hi(f, e, s) > arg_lo(f, e, s) {
+                        let av = f.args[arg_lo(f, e, s) + pidx];
+                        let end = loc_at(e, av, exit);
+                        let w = freq_edge(f, e, p, b);
+                        if av == v && in_l[p] {
+                            if end != -1 && top != -1 {
+                                c.cost += move_wt(end, top, w);
+                            }
+                        } else if end != -1 {
+                            let sr = if in_l[p] && end == top {
+                                backedge_src_reg(e, av, p, top)
+                            } else {
+                                -1
+                            };
+                            c.bl.push(if sr >= 0 {
+                                sr
+                            } else {
+                                end
+                            });
+                            c.bw.push(w);
+                            if sr >= 0 {
+                                c.cost += 2 * w;
+                            } else if top != -1 {
+                                let mw = move_wt(end, top, w);
+                                if in_l[p] {
+                                    c.cost += mw;
+                                } else {
+                                    c.bcost += mw;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -275,8 +385,36 @@ fn gather(f: const ra::Func&, e: const Ion&, in_l: const bool[:], l: i64, v: i64
             if !in_l[s] && bit(e.live_in, s * e.w, v) {
                 let to = loc_at(e, v, before(e.b_first[s]));
                 if to != -1 {
+                    let w = freq_edge(f, e, b, s);
                     c.bl.push(to);
-                    c.bw.push(freq_edge(f, e, b, s));
+                    c.bw.push(w);
+                    let end = loc_at(e, v, 2 * e.b_end[b] - 1);
+                    if end != -1 {
+                        c.bcost += move_wt(end, to, w);
+                    }
+                }
+            }
+            for a in arg_lo(f, e, q)..arg_hi(f, e, q) {
+                if f.args[a] == v {
+                    let pv = edge_param(f, e, q, a - arg_lo(f, e, q));
+                    if pv == v && in_l[s] {
+                        continue;
+                    }
+                    let to = loc_at(e, pv, before(e.b_first[s]));
+                    if to != -1 {
+                        let w = freq_edge(f, e, b, s);
+                        c.bl.push(to);
+                        c.bw.push(w);
+                        let end = loc_at(e, v, 2 * e.b_end[b] - 1);
+                        if end != -1 {
+                            let mw = move_wt(end, to, w);
+                            if in_l[s] {
+                                c.cost += mw;
+                            } else {
+                                c.bcost += mw;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -288,9 +426,7 @@ fn gather(f: const ra::Func&, e: const Ion&, in_l: const bool[:], l: i64, v: i64
 fn after_cost(c: const Case&, r: i64) -> i64 {
     var w = 0;
     for k in 0..c.bl.len {
-        if c.bl[k] != r {
-            w += c.bw[k];
-        }
+        w += move_wt(c.bl[k], r, c.bw[k]);
     }
     return w;
 }
@@ -427,10 +563,69 @@ fn unpick(e: Ion&, c: const Case&) {
     }
 }
 
+// Whether unused-in-loop vreg v may be demoted to spill set ss over in_l:
+// every meeting LR shares ss, at least one currently holds a register, no
+// boundary neighbor sits in another spill set, and v is not a block param
+// of any block in in_l.
+fn demote_ok(f: const ra::Func&, e: const Ion&, in_l: const bool[:], l: i64, v: i64, c: const Case&, ss: i64) -> bool {
+    var has_reg = false;
+    for x in c.xs {
+        let b = e.lr_bundle[x];
+        if e.bu_ss[b] != ss {
+            return false;
+        }
+        if e.bu_alloc[b] >= 0 {
+            has_reg = true;
+        }
+    }
+    if !has_reg {
+        return false;
+    }
+    for loc in c.bl {
+        if loc < -1 && loc != -2 - ss {
+            return false;
+        }
+    }
+    for k in e.lp_beg[l]..e.lp_beg[l + 1] {
+        let blk = e.lp_blk[k];
+        if in_l[blk] && param_index(f, e, blk, v) >= 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Cuts unused-in-loop vreg v's LRs at in_l and gives the liveness inside
+// one spilled bundle in spill set ss (no register reservation).
+fn apply_spill(e: Ion&, in_l: const bool[:], v: i64, c: const Case&, ss: i64) {
+    lift(e, c);
+    for x in c.xs {
+        trim(e, in_l, x);
+    }
+    let nb = new_bundle(e);
+    e.bu_alloc[nb] = -1;
+    e.bu_ss[nb] = ss;
+    e.ss_required[ss] = true;
+    for k in 0..c.cf.len {
+        let lr = new_lr(e, c.cf[k], c.ct[k], v);
+        e.lr_ubeg[lr] = 0;
+        e.lr_uend[lr] = 0;
+        lr_props(e, lr);
+        bundle_push(e, nb, lr);
+    }
+    e.bu_weight[nb] = 0;
+}
+
 // Cuts v's LRs at the loop (their reservations are off) and gives the
 // liveness inside it one bundle in register r.
 fn apply(e: Ion&, in_l: const bool[:], v: i64, c: const Case&, r: i64) {
     let ss = e.bu_ss[e.lr_bundle[c.xs[0]]];
+    var def_at = -1;
+    for x in c.xs {
+        if e.lr_def[x] {
+            def_at = e.lr_from[x];
+        }
+    }
     for x in c.xs {
         trim(e, in_l, x);
     }
@@ -451,6 +646,7 @@ fn apply(e: Ion&, in_l: const bool[:], v: i64, c: const Case&, r: i64) {
         }
         e.lr_ubeg[lr] = lo;
         e.lr_uend[lr] = at;
+        e.lr_def[lr] = def_at == c.cf[k];
         lr_props(e, lr);
         w += e.lr_weight[lr];
         bundle_push(e, nb, lr);
@@ -499,6 +695,9 @@ fn trim(e: Ion&, in_l: const bool[:], x: i64) {
         for z in lrs {
             bundle_push(e, b, z);
         }
+        if e.bu_head[b] < 0 {
+            e.bu_alloc[b] = -1;
+        }
         return;
     }
     let ub = e.lr_ubeg[x];
@@ -533,38 +732,5 @@ fn trim(e: Ion&, in_l: const bool[:], x: i64) {
     }
     if pf.len > 1 {
         bundle_sort(e, b);
-    }
-}
-
-// vreg_lists again, over the same columns (vr_lr may keep a stale tail).
-fn relist(e: Ion&) {
-    let nv = e.v_head.len;
-    for v in 0..nv + 1 {
-        e.vr_beg[v] = 0;
-    }
-    for lr in 0..e.lr_from.len {
-        if !e.lr_dead[lr] {
-            e.vr_beg[e.lr_vreg[lr] + 1]++;
-        }
-    }
-    for v in 0..nv {
-        e.vr_beg[v + 1] += e.vr_beg[v];
-    }
-    var fill: i64[>..] = [];
-    fill.append(e.vr_beg[..nv]);
-    if e.vr_lr.len < e.vr_beg[nv] {
-        e.vr_lr.resize(e.vr_beg[nv], 0);
-    }
-    for lr in 0..e.lr_from.len {
-        if !e.lr_dead[lr] {
-            let v = e.lr_vreg[lr];
-            e.vr_lr[fill[v]] = lr;
-            fill[v]++;
-        }
-    }
-    for v in 0..nv {
-        sort(e.vr_lr[e.vr_beg[v]..e.vr_beg[v + 1]]) {
-            a, b => e.lr_from[a] < e.lr_from[b]
-        };
     }
 }

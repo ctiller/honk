@@ -35,7 +35,8 @@ for name,case in cases.items():
     assert count==(required.get(name,0) if mode!='none' else 0),'positive audit not exercised or fallback admitted'
     if name in required and mode=='proven':
      assert masks(pre),'no populated original mask';assert not masks(post),'checked encode mask was not consumed'
-     assert 'isub ' in post,'offset arithmetic disappeared'
+     if case['kind']=='trap':assert 'call %gs_abort(' in post,'trap abort disappeared'
+     else:assert 'isub ' in post,'offset arithmetic disappeared'
     if mode=='none' or name not in required:
      base=subprocess.run([str(a.baseline_honkc),*command[1:]],cwd=root,env=env,capture_output=True,text=True,timeout=120);(directory/'baseline.stderr.log').write_text(base.stderr)
      assert (r.returncode,r.stdout)==(base.returncode,base.stdout),'trust-none/fallback runtime changed'

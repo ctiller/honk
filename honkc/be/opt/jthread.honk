@@ -1,0 +1,371 @@
+// Parameter-carrying jump threading (Validated). A block T (not the entry,
+// not a loop header) whose one instruction is `brif c, S0(a0), S1(a1)`,
+// with parameters p0..pm-1 (1 <= m <= 8, c not among them), where S0 != S1
+// each have T as their sole predecessor, and every incoming edge P -> T
+// knows c via dominating branches (known_edge / dom_known): every edge
+// P -> T(args) is redirected straight to S_{take}(a_{take}[p := args], args),
+// S0 and S1 gain parameters for p0..pm-1, and SSA merge parameters are
+// placed at join blocks strictly dominated by T so every use of p0..pm-1
+// in T's dominated region is preserved. T becomes unreachable for dce.
+// jthread_check re-derives T's dominated region and every edge's known
+// side from the snapshot, checks every redirected edge, and verifies by
+// dataflow that every block in T's dominated region receives the exact
+// parameter values passed by its reaching predecessor.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.edit;
+import be.ir.build;
+import .util;
+import .fold;
+import .vsnap;
+import .known;
+import .jthread2;
+
+let JTHREAD_MAX_PARAMS: i64 = 8;
+
+// The edge (0 or 1) a brif on d takes in block lb (local) by dominating
+// single-predecessor brif edges; else -1.
+fn dom_known(f: i64, idom: const i64[:], np: const i64[:], pt: const i64[:], pe: const i64[:], lb: i64, d: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let entry = ir::at(fr.layout, 0) - fr.bbase;
+    var cur = lb;
+    var steps = 0;
+    while cur >= 0 && cur != entry && steps <= fr.nblocks {
+        steps += 1;
+        if np[cur] == 1 && pt[cur] >= 0 {
+            let x = ir::Ir::insts()[pt[cur]];
+            if x.op == ir::Op.Brif && x.calls.n == 2 {
+                let take = known_edge(ir::at(x.args, 0), pe[cur], d);
+                if take >= 0 {
+                    return take;
+                }
+            }
+        }
+        if idom[cur] == cur {
+            return -1;
+        }
+        cur = idom[cur];
+    }
+    return -1;
+}
+
+// Known edge of brif on d along outgoing edge e of block p (terminator px).
+fn edge_known(f: i64, idom: const i64[:], np: const i64[:], pt: const i64[:], pe: const i64[:], p: i64, px: ir::Inst, e: i64, d: i64) -> i64 / { ir::Ir } {
+    if px.op == ir::Op.Brif && px.calls.n == 2 {
+        let k = known_edge(ir::at(px.args, 0), e, d);
+        if k >= 0 {
+            return k;
+        }
+    }
+    return dom_known(f, idom, np, pt, pe, p - ir::Ir::funcs()[f].bbase, d);
+}
+
+// Whether block t (local tl) is a candidate for parameter-carrying jump
+// threading; fills dom_t (strictly dominated by t) when true.
+fn jthread_cand(f: i64, tl: i64, rpo: const i64[:], idom: const i64[:], np: const i64[:], pt: const i64[:], pe: const i64[:], dom_t: bool[>..<]&) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let entry = ir::at(fr.layout, 0);
+    let t = tl + fr.bbase;
+    if t == entry || rpo[tl] < 0 {
+        return false;
+    }
+    let tb = ir::Ir::blocks()[t];
+    if tb.first < 0 || tb.first != tb.last || tb.params.n < 1 || tb.params.n > JTHREAD_MAX_PARAMS {
+        return false;
+    }
+    let tx = ir::Ir::insts()[tb.first];
+    if tx.op != ir::Op.Brif || tx.calls.n != 2 {
+        return false;
+    }
+    let c = ir::at(tx.args, 0);
+    for j in 0..tb.params.n {
+        if ir::at(tb.params, j) == c {
+            return false;
+        }
+    }
+    let s0 = ir::Ir::calls()[tx.calls.first].dest;
+    let s1 = ir::Ir::calls()[tx.calls.first + 1].dest;
+    if s0 == s1 || s0 == t || s1 == t || s0 == entry || s1 == entry {
+        return false;
+    }
+    if np[s0 - fr.bbase] != 1 || np[s1 - fr.bbase] != 1 {
+        return false;
+    }
+    dom_t.resize(fr.nblocks, false);
+    for k in 0..fr.nblocks {
+        dom_t[k] = false;
+    }
+    for k in 0..fr.layout.n {
+        let bl = ir::at(fr.layout, k) - fr.bbase;
+        if bl != tl && rpo[bl] >= 0 && ir::dominates(tl, bl, idom) {
+            dom_t[bl] = true;
+        }
+    }
+    var n_in = 0;
+    for k in 0..fr.layout.n {
+        let p = ir::at(fr.layout, k);
+        let pl = p - fr.bbase;
+        let pt_i = ir::Ir::blocks()[p].last;
+        if pt_i < 0 {
+            continue;
+        }
+        let px = ir::Ir::insts()[pt_i];
+        var hits_t = false;
+        for e in 0..px.calls.n {
+            if ir::Ir::calls()[px.calls.first + e].dest == t {
+                hits_t = true;
+                if rpo[pl] < 0 || pl == tl || dom_t[pl] || (px.op != ir::Op.Jump && px.op != ir::Op.Brif) {
+                    return false;
+                }
+                if edge_known(f, idom, np, pt, pe, p, px, e, c) < 0 {
+                    return false;
+                }
+                n_in += 1;
+            }
+        }
+        // Any use of T's parameters outside T must lie in dom_t.
+        if p != t && !dom_t[pl] {
+            var i = ir::Ir::blocks()[p].first;
+            while i >= 0 {
+                let x = ir::Ir::insts()[i];
+                for j in 0..x.args.n {
+                    let v = ir::at(x.args, j);
+                    for q in 0..tb.params.n {
+                        if v == ir::at(tb.params, q) {
+                            return false;
+                        }
+                    }
+                }
+                for e in 0..x.calls.n {
+                    let a = ir::Ir::calls()[x.calls.first + e].args;
+                    for j in 0..a.n {
+                        let v = ir::at(a, j);
+                        for q in 0..tb.params.n {
+                            if v == ir::at(tb.params, q) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                i = x.next;
+            }
+        }
+    }
+    return n_in >= 2;
+}
+
+fn append_call_args(c: i64, extra: const i64[:]) / { ir::Ir } {
+    let a = ir::Ir::calls()[c].args;
+    var out: i64[>..<] = [];
+    for j in 0..a.n {
+        out.push(ir::at(a, j));
+    }
+    out.append(extra);
+    ir::Ir::calls()[c].args = ir::list_of(out);
+}
+
+// Rewrites uses of old_p[0..m] inside block b to new_v[0..m].
+fn subst_block_params(b: i64, old_p: const i64[:], new_v: const i64[:]) / { ir::Ir } {
+    var i = ir::Ir::blocks()[b].first;
+    while i >= 0 {
+        let x = ir::Ir::insts()[i];
+        for j in 0..x.args.n {
+            let v = ir::at(x.args, j);
+            for q in 0..old_p.len {
+                if v == old_p[q] {
+                    ir::Ir::lists()[x.args.first + j] = new_v[q];
+                }
+            }
+        }
+        for e in 0..x.calls.n {
+            let a = ir::Ir::calls()[x.calls.first + e].args;
+            for j in 0..a.n {
+                let v = ir::at(a, j);
+                for q in 0..old_p.len {
+                    if v == old_p[q] {
+                        ir::Ir::lists()[a.first + j] = new_v[q];
+                    }
+                }
+            }
+        }
+        i = x.next;
+    }
+}
+
+// Threads one candidate block T per call; wit gets [tl] when rewritten.
+fn jthread_func(f: i64, cfg: Config, st: Stats&, wit: i64[>..<]&) / { ir::Ir } {
+    let fr0 = ir::Ir::funcs()[f];
+    if fr0.layout.n < 4 {
+        return;
+    }
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    var np: i64[>..] = [];
+    var pt: i64[>..] = [];
+    var pe: i64[>..] = [];
+    edge_preds(f, np, pt, pe);
+    var dom_t: bool[>..<] = [];
+    var tl = -1;
+    for b in order {
+        let cand = b - fr0.bbase;
+        if jthread_cand(f, cand, rpo, idom, np, pt, pe, dom_t) {
+            tl = cand;
+            break;
+        }
+    }
+    if tl < 0 {
+        jthread2_try(f, cfg, st, wit);
+        return;
+    }
+    let t = tl + fr0.bbase;
+    let tb = ir::Ir::blocks()[t];
+    let tx = ir::Ir::insts()[tb.first];
+    let c = ir::at(tx.args, 0);
+    let s0 = ir::Ir::calls()[tx.calls.first].dest;
+    let s1 = ir::Ir::calls()[tx.calls.first + 1].dest;
+    let s0l = s0 - fr0.bbase;
+    let s1l = s1 - fr0.bbase;
+    let m = tb.params.n;
+    var old_p: i64[>..<] = [];
+    var ptys: be::Ty[>..<] = [];
+    for j in 0..m {
+        let pv = ir::at(tb.params, j);
+        old_p.push(pv);
+        ptys.push(ir::ty_of(pv));
+    }
+    // Predecessor list inside dom_t (by local block id).
+    var tag: i64[>..<] = [];
+    tag.resize(fr0.nblocks, -1);
+    tag[s0l] = s0l;
+    tag[s1l] = s1l;
+    var needs_phi: bool[>..<] = [];
+    needs_phi.resize(fr0.nblocks, false);
+    var changed = true;
+    while changed {
+        changed = false;
+        for b in order {
+            let ul = b - fr0.bbase;
+            if !dom_t[ul] || tag[ul] < 0 {
+                continue;
+            }
+            let lt = ir::Ir::blocks()[b].last;
+            if lt < 0 {
+                continue;
+            }
+            let lx = ir::Ir::insts()[lt];
+            for e in 0..lx.calls.n {
+                let vl = ir::Ir::calls()[lx.calls.first + e].dest - fr0.bbase;
+                if !dom_t[vl] || vl == s0l || vl == s1l || needs_phi[vl] {
+                    continue;
+                }
+                if tag[vl] < 0 {
+                    tag[vl] = tag[ul];
+                    changed = true;
+                } else if tag[vl] != tag[ul] {
+                    needs_phi[vl] = true;
+                    tag[vl] = vl;
+                    changed = true;
+                }
+            }
+        }
+    }
+    ir::reopen_body(f);
+    let fr = ir::Ir::funcs()[f];
+    // Per local block with appended params (s0, s1, and needs_phi): start of
+    // its m new parameters in new_ps (-1 if none).
+    var pbase: i64[>..<] = [];
+    pbase.resize(fr.nblocks, -1);
+    var new_ps: i64[>..<] = [];
+    pbase[s0l] = new_ps.len;
+    for j in 0..m {
+        new_ps.push(ir::block_param(s0, ptys[j]));
+    }
+    pbase[s1l] = new_ps.len;
+    for j in 0..m {
+        new_ps.push(ir::block_param(s1, ptys[j]));
+    }
+    for k in 0..fr.layout.n {
+        let bl = ir::at(fr.layout, k) - fr.bbase;
+        if needs_phi[bl] {
+            pbase[bl] = new_ps.len;
+            for j in 0..m {
+                new_ps.push(ir::block_param(bl + fr.bbase, ptys[j]));
+            }
+        }
+    }
+    // Rewrite uses of old_p in dom_t and append edge args to needs_phi blocks.
+    var cur_v: i64[>..<] = [];
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        let bl = b - fr.bbase;
+        if !dom_t[bl] || tag[bl] < 0 {
+            continue;
+        }
+        let own = tag[bl];
+        cur_v.clear();
+        for j in 0..m {
+            cur_v.push(new_ps[pbase[own] + j]);
+        }
+        subst_block_params(b, old_p, cur_v);
+        let lt = ir::Ir::blocks()[b].last;
+        if lt >= 0 {
+            let lx = ir::Ir::insts()[lt];
+            for e in 0..lx.calls.n {
+                let ci = lx.calls.first + e;
+                let vl = ir::Ir::calls()[ci].dest - fr.bbase;
+                if needs_phi[vl] {
+                    append_call_args(ci, cur_v);
+                }
+            }
+        }
+    }
+    // Redirect every incoming edge P -> T to S_{take}.
+    var brk = cfg.break_pass == PASS_JTHREAD;
+    for k in 0..fr.layout.n {
+        let p = ir::at(fr.layout, k);
+        let lt = ir::Ir::blocks()[p].last;
+        if lt < 0 {
+            continue;
+        }
+        let px = ir::Ir::insts()[lt];
+        for e in 0..px.calls.n {
+            let ci = px.calls.first + e;
+            let bc = ir::Ir::calls()[ci];
+            if bc.dest != t {
+                continue;
+            }
+            var take = edge_known(f, idom, np, pt, pe, p, px, e, c);
+            if brk {
+                take = 1 - take;
+                brk = false;
+            }
+            let tc = ir::Ir::calls()[tx.calls.first + take];
+            var out: i64[>..<] = [];
+            for j in 0..tc.args.n {
+                var v = ir::at(tc.args, j);
+                for q in 0..m {
+                    if v == old_p[q] {
+                        v = ir::at(bc.args, q);
+                    }
+                }
+                out.push(v);
+            }
+            for q in 0..m {
+                out.push(ir::at(bc.args, q));
+            }
+            ir::Ir::calls()[ci].dest = tc.dest;
+            ir::Ir::calls()[ci].args = ir::list_of(out);
+        }
+    }
+    // Keep T's own (now unreachable) brif edges well-typed until drop_unreachable.
+    append_call_args(tx.calls.first, old_p);
+    append_call_args(tx.calls.first + 1, old_p);
+    ir::close_reopened();
+    wit.push(tl);
+    st.jthread += 1;
+}

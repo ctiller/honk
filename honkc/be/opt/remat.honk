@@ -40,6 +40,30 @@ fn remat_op(op: ir::Op) -> bool {
     return op == ir::Op.Iconst || op == ir::Op.FuncAddr || op == ir::Op.DataAddr;
 }
 
+fn is_remat_inst(x: ir::Inst) -> bool {
+    return remat_op(x.op) || (x.op == ir::Op.F32const || x.op == ir::Op.F64const) && x.imm == 0;
+}
+
+// If instruction i in block b is a Brif or Select whose condition (arg 0)
+// is an Icmp defined in another block, returns that Icmp instruction; else -1.
+fn icmp_remat_def(i: i64, b: i64) -> i64 / { ir::Ir } {
+    let x = ir::Ir::insts()[i];
+    if (x.op != ir::Op.Brif && x.op != ir::Op.Select) || x.args.n < 1 {
+        return -1;
+    }
+    let v = ir::at(x.args, 0);
+    let d = ir::Ir::values()[v];
+    if d.def != ir::Def.Result {
+        return -1;
+    }
+    let dx = ir::Ir::insts()[d.at];
+    return if dx.op == ir::Op.Icmp && dx.blk != b && dx.args.n == 2 {
+        d.at
+    } else {
+        -1
+    };
+}
+
 // The constant or address v is, in another block than b: its defining
 // instruction, else -1.
 fn remat_def(v: i64, b: i64) -> i64 / { ir::Ir } {
@@ -48,15 +72,80 @@ fn remat_def(v: i64, b: i64) -> i64 / { ir::Ir } {
         return -1;
     }
     let x = ir::Ir::insts()[d.at];
-    return if remat_op(x.op) && x.blk != b {
+    return if is_remat_inst(x) && x.blk != b {
         d.at
     } else {
         -1
     };
 }
 
+// If instruction i in block b is a Load or Store whose address is an Iadd
+// defined in another block, returns that Iadd instruction and the address
+// operand index; else -1, 0.
+fn iadd_remat_cand(i: i64, b: i64) -> i64, i64 / { ir::Ir } {
+    let x = ir::Ir::insts()[i];
+    if x.op != ir::Op.Load && x.op != ir::Op.Store {
+        return -1, 0;
+    }
+    let idx = if x.op == ir::Op.Load {
+        0
+    } else {
+        1
+    };
+    if x.args.n <= idx {
+        return -1, 0;
+    }
+    let v = ir::at(x.args, idx);
+    let d = ir::Ir::values()[v];
+    if d.def != ir::Def.Result {
+        return -1, 0;
+    }
+    let dx = ir::Ir::insts()[d.at];
+    if dx.op != ir::Op.Iadd || dx.blk == b || dx.args.n != 2 || dx.ty != be::Ty.I64 {
+        return -1, 0;
+    }
+    for j in 0..2 {
+        let ad = ir::Ir::values()[ir::at(dx.args, j)];
+        if ad.def == ir::Def.Result && ir::Ir::insts()[ad.at].op == ir::Op.StackAddr {
+            return -1, 0;
+        }
+    }
+    // Only rematerialize if v has no other uses in block b (avoids keeping
+    // both v and its two operands live simultaneously).
+    var uses_b = 0;
+    var k = ir::Ir::blocks()[b].first;
+    while k >= 0 {
+        let kx = ir::Ir::insts()[k];
+        for j in 0..kx.args.n {
+            if ir::at(kx.args, j) == v {
+                uses_b += 1;
+            }
+        }
+        for c in kx.calls.first..kx.calls.first + kx.calls.n {
+            let ca = ir::Ir::calls()[c].args;
+            for j in 0..ca.n {
+                if ir::at(ca, j) == v {
+                    uses_b += 1;
+                }
+            }
+        }
+        k = kx.next;
+    }
+    if uses_b != 1 {
+        return -1, 0;
+    }
+    return d.at, idx;
+}
+
 // Whether instruction i uses a value remat_def finds, in block b.
 fn wants_remat(i: i64, b: i64) -> bool / { ir::Ir } {
+    if icmp_remat_def(i, b) >= 0 {
+        return true;
+    }
+    let iad, _ = iadd_remat_cand(i, b);
+    if iad >= 0 {
+        return true;
+    }
     let x = ir::Ir::insts()[i];
     for j in 0..x.args.n {
         if remat_def(ir::at(x.args, j), b) >= 0 {
@@ -179,6 +268,41 @@ fn remat_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
         var i = ir::Ir::blocks()[b].first;
         while i >= 0 {
             let x = ir::Ir::insts()[i];
+            let icd = icmp_remat_def(i, b);
+            if icd >= 0 {
+                let dx = ir::Ir::insts()[icd];
+                let a0 = copy_in(b, i, prev, ir::at(dx.args, 0), cfg, st, olds, news, inloop, nloops);
+                let a1 = copy_in(b, i, prev, ir::at(dx.args, 1), cfg, st, olds, news, inloop, nloops);
+                let term = ir::Ir::blocks()[b].last;
+                ir::switch_to(b);
+                let nv = ir::icmp(dx.cc, a0, a1);
+                place(b, i, prev, term, nv);
+                ir::Ir::lists()[x.args.first] = nv;
+                st.remat += 1;
+            }
+            let iad, ia_idx = iadd_remat_cand(i, b);
+            if iad >= 0 {
+                let dx = ir::Ir::insts()[iad];
+                let fr2 = ir::Ir::funcs()[ir::Ir::cursor().func];
+                let ub = b - fr2.bbase;
+                let db = dx.blk - fr2.bbase;
+                var enters_loop = false;
+                for l in 0..nloops {
+                    if inloop[l * fr2.nblocks + ub] && !inloop[l * fr2.nblocks + db] {
+                        enters_loop = true;
+                    }
+                }
+                if !enters_loop {
+                    let a0 = copy_in(b, i, prev, ir::at(dx.args, 0), cfg, st, olds, news, inloop, nloops);
+                    let a1 = copy_in(b, i, prev, ir::at(dx.args, 1), cfg, st, olds, news, inloop, nloops);
+                    let term = ir::Ir::blocks()[b].last;
+                    ir::switch_to(b);
+                    let nv = ir::binary(ir::Op.Iadd, a0, a1);
+                    place(b, i, prev, term, nv);
+                    ir::Ir::lists()[x.args.first + ia_idx] = nv;
+                    st.remat += 1;
+                }
+            }
             for j in 0..x.args.n {
                 let p = x.args.first + j;
                 if tb {
@@ -224,7 +348,8 @@ fn copy_in(b: i64, i: i64, prev: i64, v: i64, cfg: Config, st: Stats&, olds: i64
         return v;
     }
     let dx = ir::Ir::insts()[d];
-    let wide = dx.op == ir::Op.Iconst && (dx.imm < -(1 << 31) || dx.imm >= (1 << 31));
+    let wide = dx.op == ir::Op.Iconst && (dx.imm < -(1 << 31) || dx.imm >= (1 << 31))
+        || dx.op == ir::Op.F32const || dx.op == ir::Op.F64const;
     let lt = ir::Ir::blocks()[b].last;
     if wide && (lt < 0 || ir::Ir::insts()[lt].op != ir::Op.Trap) {
         let fr = ir::Ir::funcs()[ir::Ir::cursor().func];
@@ -252,6 +377,8 @@ fn copy_in(b: i64, i: i64, prev: i64, v: i64, cfg: Config, st: Stats&, olds: i64
     };
     let nv = match x.op {
         Iconst => ir::iconst(x.ty, x.imm + wrong),
+        F32const => ir::f32const((x.imm + wrong) as! u64),
+        F64const => ir::f64const((x.imm + wrong) as! u64),
         FuncAddr => ir::func_addr(x.ref),
         _ => ir::data_addr(x.ref, x.imm + wrong),
     };
@@ -341,6 +468,67 @@ fn ovf_copy_ok(f: i64, s: Snap&, n: i64, o: i64, blk: i64, idom: const i64[:]) -
     return x.blk != blk && idom[blk - fr.bbase] >= 0 && ir::dominates(x.blk - fr.bbase, blk - fr.bbase, idom);
 }
 
+// Whether value av in block blk equals orig_v or is a remat_op copy of it in blk.
+fn remat_arg_ok(f: i64, s: Snap&, av: i64, orig_v: i64, blk: i64) -> bool / { ir::Ir } {
+    if av == orig_v {
+        return true;
+    }
+    let fr = ir::Ir::funcs()[f];
+    if av - fr.vbase < s.nvals {
+        return false;
+    }
+    let da = ir::Ir::values()[av];
+    let db = ir::Ir::values()[orig_v];
+    if da.def != ir::Def.Result || db.def != ir::Def.Result {
+        return false;
+    }
+    let a = ir::Ir::insts()[da.at];
+    let b = ir::Ir::insts()[db.at];
+    return a.blk == blk && a.op == b.op && a.ty == b.ty && a.imm == b.imm && a.ref == b.ref && is_remat_inst(b) && b.args.n == 0;
+}
+
+// Whether the new Icmp value n in block blk is a copy of old Icmp o.
+fn icmp_copy_ok(f: i64, s: Snap&, n: i64, o: i64, blk: i64, idom: const i64[:]) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let dn = ir::Ir::values()[fr.vbase + n];
+    let dold = ir::Ir::values()[fr.vbase + o];
+    if dn.def != ir::Def.Result || dold.def != ir::Def.Result {
+        return false;
+    }
+    let a = ir::Ir::insts()[dn.at];
+    let b = ir::Ir::insts()[dold.at];
+    if a.blk != blk || b.blk == blk || a.op != ir::Op.Icmp || b.op != ir::Op.Icmp || a.cc != b.cc || a.ty != b.ty
+        || a.args.n != 2 || b.args.n != 2 || a.facts >= 0 {
+        return false;
+    }
+    if idom[blk - fr.bbase] < 0 || !ir::dominates(b.blk - fr.bbase, blk - fr.bbase, idom) {
+        return false;
+    }
+    return remat_arg_ok(f, s, ir::at(a.args, 0), ir::at(b.args, 0), blk)
+        && remat_arg_ok(f, s, ir::at(a.args, 1), ir::at(b.args, 1), blk);
+}
+
+// Whether the new Iadd value n in block blk is a copy of old Iadd o.
+fn iadd_copy_ok(f: i64, s: Snap&, n: i64, o: i64, blk: i64, idom: const i64[:]) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let dn = ir::Ir::values()[fr.vbase + n];
+    let dold = ir::Ir::values()[fr.vbase + o];
+    if dn.def != ir::Def.Result || dold.def != ir::Def.Result {
+        return false;
+    }
+    let a = ir::Ir::insts()[dn.at];
+    let b = ir::Ir::insts()[dold.at];
+    if a.blk != blk || b.blk == blk || a.op != ir::Op.Iadd || b.op != ir::Op.Iadd || a.ty != b.ty
+        || a.args.n != 2 || b.args.n != 2 || a.facts >= 0 {
+        return false;
+    }
+    if idom[blk - fr.bbase] < 0 || !ir::dominates(b.blk - fr.bbase, blk - fr.bbase, idom) {
+        return false;
+    }
+    return remat_arg_ok(f, s, ir::at(a.args, 0), ir::at(b.args, 0), blk)
+        && remat_arg_ok(f, s, ir::at(a.args, 1), ir::at(b.args, 1), blk);
+}
+
 // The validator (per compilation): 0 if function f is s with copies of
 // constants and addresses added before their users, else how many checks
 // fail.
@@ -361,8 +549,8 @@ fn remat_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
             let k = hm_get(s.hkeys, s.hvals, i);
             let x = ir::Ir::insts()[i];
             if k < 0 {
-                let undo = x.op == ir::Op.Isub || x.op == ir::Op.Iadd;
-                if !(remat_op(x.op) && x.args.n == 0 || undo && x.args.n == 2) || x.results.n != 1 || x.facts >= 0 || ir::at(x.results, 0) - fr.vbase < s.nvals {
+                let undo = x.op == ir::Op.Isub || x.op == ir::Op.Iadd || x.op == ir::Op.Icmp;
+                if !(is_remat_inst(x) && x.args.n == 0 || undo && x.args.n == 2) || x.results.n != 1 || x.facts >= 0 || ir::at(x.results, 0) - fr.vbase < s.nvals {
                     bad += 1;
                 }
             } else if q >= s.bstart[p + 1] || s.insts[q] != i || x.op != s.recs[k].op || x.imm != s.recs[k].imm || x.ref != s.recs[k].ref {
@@ -396,7 +584,13 @@ fn remat_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
             let dn = ir::Ir::values()[fr.vbase + n];
             let dold = ir::Ir::values()[fr.vbase + o];
             if n >= s.nvals && dn.def == ir::Def.Result && (ir::Ir::insts()[dn.at].op == ir::Op.Isub || ir::Ir::insts()[dn.at].op == ir::Op.Iadd) {
-                if ir::Ir::insts()[dn.at].blk != blk || !ovf_copy_ok(f, s, n, o, blk, idom) {
+                if ir::Ir::insts()[dn.at].blk != blk || !(ovf_copy_ok(f, s, n, o, blk, idom) || iadd_copy_ok(f, s, n, o, blk, idom)) {
+                    bad += 1;
+                }
+                continue;
+            }
+            if n >= s.nvals && dn.def == ir::Def.Result && ir::Ir::insts()[dn.at].op == ir::Op.Icmp {
+                if !icmp_copy_ok(f, s, n, o, blk, idom) {
                     bad += 1;
                 }
                 continue;
@@ -407,7 +601,7 @@ fn remat_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
             }
             let a = ir::Ir::insts()[dn.at];
             let b = ir::Ir::insts()[dold.at];
-            if a.blk != blk || a.op != b.op || a.ty != b.ty || a.imm != b.imm || a.ref != b.ref || !remat_op(b.op) || b.args.n != 0 {
+            if a.blk != blk || a.op != b.op || a.ty != b.ty || a.imm != b.imm || a.ref != b.ref || !is_remat_inst(b) || b.args.n != 0 {
                 bad += 1;
             }
         }

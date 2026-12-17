@@ -1,0 +1,441 @@
+// Vectorized 16..32 byte fast path for dynamic memcpy (Validated, x86-64 only).
+// Runs after PASS_VECTOR when cfg.vectorize is enabled. Matches copy_bytes_dyn's
+// dispatch `c = icmp ugt n, 16; brif c, B_big, B_small` where B_big has one
+// predecessor and holds `call %gs_ir_memcpy(dst, src, n); jump B_done`.
+// Rewrites the guard to `n > 32` and inserts `B_chk16` (`n >= 16 ? B_v16 : B_small`)
+// and `B_v16` (two overlapping unaligned I8x16 loads before two I8x16 stores,
+// preserving memmove semantics with zero integer register pressure).
+// vcopy_check re-derives every modified and inserted block against the snapshot.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.edit;
+import be.ir.build;
+import .util;
+import .fold;
+import .vsnap;
+
+// Moves the newly appended last instruction of b to just before target tgt.
+fn move_last_before(b: i64, tgt: i64) -> i64 / { ir::Ir } {
+    let ni = ir::Ir::blocks()[b].last;
+    var p_ni = -1;
+    var p_tgt = -1;
+    var i = ir::Ir::blocks()[b].first;
+    while i >= 0 {
+        let nx = ir::Ir::insts()[i].next;
+        if nx == ni {
+            p_ni = i;
+        }
+        if nx == tgt {
+            p_tgt = i;
+        }
+        i = nx;
+    }
+    if p_ni < 0 {
+        return ni;
+    }
+    ir::Ir::blocks()[b].last = p_ni;
+    ir::Ir::insts()[p_ni].next = -1;
+    ir::Ir::insts()[ni].next = tgt;
+    if p_tgt < 0 {
+        ir::Ir::blocks()[b].first = ni;
+    } else {
+        ir::Ir::insts()[p_tgt].next = ni;
+    }
+    return ni;
+}
+
+// Whether value v is used anywhere in f other than instruction only_i.
+fn vcopy_sole_use(f: i64, v: i64, only_i: i64) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            if i != only_i {
+                let x = ir::Ir::insts()[i];
+                for a in 0..x.args.n {
+                    if ir::at(x.args, a) == v {
+                        return false;
+                    }
+                }
+                for c in x.calls.first..x.calls.first + x.calls.n {
+                    let ca = ir::Ir::calls()[c].args;
+                    for a in 0..ca.n {
+                        if ir::at(ca, a) == v {
+                            return false;
+                        }
+                    }
+                }
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    return true;
+}
+
+// Matches P's brif as copy_bytes_dyn's `n > 16` guard into B_big (`call %gs_ir_memcpy; jump B_done`).
+// Returns (cmp_inst, n_val, b_big, b_small, b_done, dst, src) with cmp_inst < 0 if not.
+fn vcopy_match(f: i64, p: i64, np: const i64[:]) -> i64, i64, i64, i64, i64, i64, i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let pt = ir::Ir::blocks()[p].last;
+    if pt < 0 || ir::Ir::insts()[pt].op != ir::Op.Brif {
+        return -1, -1, -1, -1, -1, -1, -1;
+    }
+    let ptx = ir::Ir::insts()[pt];
+    let cd = ir::Ir::values()[ir::at(ptx.args, 0)];
+    if cd.def != ir::Def.Result || ir::Ir::insts()[cd.at].blk != p {
+        return -1, -1, -1, -1, -1, -1, -1;
+    }
+    let ci = ir::Ir::insts()[cd.at];
+    if ci.op != ir::Op.Icmp || ci.cc != ir::Cond.Ugt {
+        return -1, -1, -1, -1, -1, -1, -1;
+    }
+    let nval = ir::at(ci.args, 0);
+    let kval = ir::at(ci.args, 1);
+    let kv, isk = const_val(kval);
+    if ir::ty_of(nval) != be::Ty.I64 || !isk || kv != 16 {
+        return -1, -1, -1, -1, -1, -1, -1;
+    }
+    // Check c is only used by pt (so changing c's RHS to 32 affects nothing else).
+    if !vcopy_sole_use(f, ir::at(ci.results, 0), pt) {
+        return -1, -1, -1, -1, -1, -1, -1;
+    }
+    let c0 = ir::Ir::calls()[ptx.calls.first];
+    let c1 = ir::Ir::calls()[ptx.calls.first + 1];
+    let b_big = c0.dest;
+    let b_small = c1.dest;
+    if c0.args.n != 0 || c1.args.n != 0 || b_big == p || b_big == b_small
+        || np[b_big - fr.bbase] != 1 || ir::Ir::blocks()[b_big].params.n != 0 {
+        return -1, -1, -1, -1, -1, -1, -1;
+    }
+    let bi0 = ir::Ir::blocks()[b_big].first;
+    if bi0 < 0 {
+        return -1, -1, -1, -1, -1, -1, -1;
+    }
+    let bx0 = ir::Ir::insts()[bi0];
+    if bx0.op != ir::Op.Call || bx0.args.n != 3 || bx0.results.n != 0 || bx0.next < 0 {
+        return -1, -1, -1, -1, -1, -1, -1;
+    }
+    let fnm = ir::name_of(ir::Ir::funcs()[bx0.ref].name);
+    if fnm != "gs_ir_memcpy" && fnm != "gs_ir_memcpy_keep" {
+        return -1, -1, -1, -1, -1, -1, -1;
+    }
+    if ir::at(bx0.args, 2) != nval {
+        return -1, -1, -1, -1, -1, -1, -1;
+    }
+    let bx1 = ir::Ir::insts()[bx0.next];
+    if bx1.op != ir::Op.Jump || bx1.next >= 0 || bx1.calls.n != 1 {
+        return -1, -1, -1, -1, -1, -1, -1;
+    }
+    let jc = ir::Ir::calls()[bx1.calls.first];
+    if jc.args.n != 0 || jc.dest == p || jc.dest == b_big {
+        return -1, -1, -1, -1, -1, -1, -1;
+    }
+    return cd.at, nval, b_big, b_small, jc.dest, ir::at(bx0.args, 0), ir::at(bx0.args, 1);
+}
+
+fn vcopy_func(f: i64, cfg: Config, st: Stats&, wit: i64[>..<]&) / { ir::Ir } {
+    if !cfg.vector {
+        return;
+    }
+    let fr0 = ir::Ir::funcs()[f];
+    var np: i64[>..<] = [];
+    pred_counts(f, np);
+    var ps: i64[>..<] = [];
+    for k in 0..fr0.layout.n {
+        let p = ir::at(fr0.layout, k);
+        let ci, _n, _bb, _bs, _bd, _dst, _src = vcopy_match(f, p, np);
+        if ci >= 0 {
+            ps.push(p - fr0.bbase);
+        }
+    }
+    if ps.len == 0 {
+        return;
+    }
+    wit.push(fr0.bbase);
+    wit.push(fr0.sbase);
+    ir::reopen_whole(f);
+    let nb0 = ir::Ir::funcs()[f].nblocks;
+    var brk = cfg.break_pass == PASS_VCOPY;
+    for pl in ps {
+        let fr = ir::Ir::funcs()[f];
+        var np2: i64[>..<] = [];
+        pred_counts_open(f, nb0, np2);
+        let p = fr.bbase + pl;
+        let ci, nval, b_big, b_small, b_done, dst, src = vcopy_match(f, p, np2);
+        if ci < 0 {
+            continue;
+        }
+        let b_chk = ir::create_block();
+        let b_v16 = ir::create_block();
+        // Insert iconst 32 just before ci in P, and rewrite ci's RHS to it.
+        let pt = ir::Ir::blocks()[p].last;
+        ir::switch_to(p);
+        let k32 = ir::iconst(be::Ty.I64, 32);
+        let k32_i = move_last_before(p, ci);
+        ir::Ir::lists()[ir::Ir::insts()[ci].args.first + 1] = k32;
+        let ptx = ir::Ir::insts()[pt];
+        ir::Ir::calls()[ptx.calls.first + 1].dest = b_chk;
+
+        // B_chk: n >= 16 ? B_v16 : B_small.
+        ir::switch_to(b_chk);
+        let k16 = ir::iconst(be::Ty.I64, if brk {
+            15
+        } else {
+            16
+        });
+        let c16 = ir::icmp(ir::Cond.Uge, nval, k16);
+        ir::brif(c16, b_v16, [], b_small, []);
+
+        // B_v16: overlapping 16-byte loads before stores (memmove-safe).
+        ir::switch_to(b_v16);
+        let k16b = ir::iconst(be::Ty.I64, 16);
+        let tail = ir::binary(ir::Op.Isub, nval, k16b);
+        let b0 = ir::load(be::Ty.I8x16, 16, false, src, 0);
+        let s1 = ir::binary(ir::Op.Iadd, src, tail);
+        let b1 = ir::load(be::Ty.I8x16, 16, false, s1, 0);
+        ir::store(16, b0, dst, 0);
+        let d1 = ir::binary(ir::Op.Iadd, dst, tail);
+        ir::store(16, b1, d1, 0);
+        ir::jump(b_done, []);
+
+        brk = false;
+        wit.push(p);
+        wit.push(k32_i);
+        wit.push(ci);
+        wit.push(b_chk);
+        wit.push(b_v16);
+        st.vcopy += 1;
+    }
+    let fr = ir::Ir::funcs()[f];
+    var layout: i64[>..<] = [];
+    for k in 0..fr.layout.n {
+        let bb = ir::at(fr.layout, k);
+        layout.push(bb);
+        var q = 2;
+        while q + 4 < wit.len {
+            if wit[q] == bb {
+                layout.push(wit[q + 3]);
+                layout.push(wit[q + 4]);
+            }
+            q += 5;
+        }
+    }
+    ir::set_layout_of(f, layout);
+    ir::close_whole();
+}
+
+// Validates vcopy_func against snapshot s; returns failure count.
+fn vcopy_check(f: i64, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if wit.len == 0 {
+        return if same_layout(f, s) {
+            0
+        } else {
+            1
+        };
+    }
+    if (wit.len - 2) % 5 != 0 {
+        return 1;
+    }
+    let ob = wit[0];
+    let os = wit[1];
+    let nl = (wit.len - 2) / 5;
+    if fr.layout.n != s.blocks.len + 2 * nl {
+        return 1;
+    }
+    var lpos: i64[>..<] = [];
+    lpos.resize(fr.nblocks, -1);
+    for k in 0..fr.layout.n {
+        lpos[ir::at(fr.layout, k) - fr.bbase] = k;
+    }
+    var qci: i64[>..<] = [];
+    qci.resize(nl, -1);
+    var qbr: i64[>..<] = [];
+    qbr.resize(nl, -1);
+    var bad = 0;
+    var last_pos = -1;
+    for p in 0..s.blocks.len {
+        let cur = s.blocks[p] - ob + fr.bbase;
+        if lpos[cur - fr.bbase] <= last_pos || !params_now(f, s, p, cur) {
+            bad += 1;
+        }
+        last_pos = lpos[cur - fr.bbase];
+        var wi = -1;
+        for k in 0..nl {
+            if wit[2 + 5 * k] == cur {
+                wi = k;
+            }
+        }
+        var i = ir::Ir::blocks()[cur].first;
+        for q in s.bstart[p]..s.bstart[p + 1] {
+            if wi >= 0 && i == wit[3 + 5 * wi] {
+                // Inserted iconst 32 right before ci.
+                let kx = ir::Ir::insts()[i];
+                if kx.op != ir::Op.Iconst || kx.ty != be::Ty.I64 || kx.imm != 32 {
+                    bad += 1;
+                }
+                i = kx.next;
+            }
+            if i != s.insts[q] {
+                return bad + 1;
+            }
+            let x = ir::Ir::insts()[i];
+            let old = s.recs[q];
+            let r = if x.op == ir::Op.StackAddr {
+                x.ref - fr.sbase + os
+            } else {
+                x.ref
+            };
+            if x.op != old.op || x.ty != old.ty || x.imm != old.imm || r != old.ref || x.size != old.size || x.signed != old.signed || x.cc != old.cc {
+                bad += 1;
+            } else if !same_local_ops(f, s, q, ob) {
+                if wi >= 0 && i == wit[4 + 5 * wi] && x.op == ir::Op.Icmp && x.cc == ir::Cond.Ugt
+                    && ir::at(x.args, 0) == s.ops[s.ostart[q]] + fr.vbase
+                    && ir::at(x.args, 1) == ir::at(ir::Ir::insts()[wit[3 + 5 * wi]].results, 0) {
+                    qci[wi] = q;
+                } else if wi >= 0 && x.next < 0 && x.op == ir::Op.Brif && x.calls.n == 2
+                    && ir::at(x.args, 0) == s.ops[s.ostart[q]] + fr.vbase
+                    && ir::Ir::calls()[x.calls.first].dest == s.cdest[s.cstart[q]] - ob + fr.bbase
+                    && ir::Ir::calls()[x.calls.first].args.n == 0
+                    && ir::Ir::calls()[x.calls.first + 1].dest == wit[5 + 5 * wi]
+                    && ir::Ir::calls()[x.calls.first + 1].args.n == 0 {
+                    qbr[wi] = q;
+                } else {
+                    bad += 1;
+                }
+            }
+            i = x.next;
+        }
+        if i >= 0 {
+            bad += 1;
+        }
+    }
+    var npred: i64[>..<] = [];
+    npred.resize(fr.nblocks, 0);
+    for c in s.cdest {
+        let d = c - ob;
+        if d >= 0 && d < npred.len {
+            npred[d] += 1;
+        }
+    }
+    for k in 0..nl {
+        if qci[k] < 0 || qbr[k] < 0 {
+            bad += 1;
+        } else {
+            bad += vcopy_one_ok(f, s, qci[k], qbr[k], npred, ob, wit[2 + 5 * k], wit[4 + 5 * k], wit[5 + 5 * k], wit[6 + 5 * k]);
+        }
+    }
+    return bad;
+}
+
+fn vcopy_one_ok(f: i64, s: Snap&, qci: i64, qbr: i64, npred: const i64[:], ob: i64, p: i64, ci: i64, b_chk: i64, b_v16: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let nval = s.ops[s.ostart[qci]] + fr.vbase;
+    let old_k = s.ops[s.ostart[qci] + 1] + fr.vbase;
+    let kv, isk = const_val(old_k);
+    if !isk || kv != 16 || ir::ty_of(nval) != be::Ty.I64 {
+        return 1;
+    }
+    let cres = ir::at(ir::Ir::insts()[ci].results, 0);
+    let pt = ir::Ir::blocks()[p].last;
+    if ir::at(ir::Ir::insts()[pt].args, 0) != cres || !vcopy_sole_use(f, cres, pt) {
+        return 1;
+    }
+    let b_big = s.cdest[s.cstart[qbr]] - ob + fr.bbase;
+    let b_small = s.cdest[s.cstart[qbr] + 1] - ob + fr.bbase;
+    if npred[b_big - fr.bbase] != 1 || ir::Ir::blocks()[b_big].params.n != 0 {
+        return 1;
+    }
+    let bi0 = ir::Ir::blocks()[b_big].first;
+    if bi0 < 0 {
+        return 1;
+    }
+    let bx0 = ir::Ir::insts()[bi0];
+    if bx0.op != ir::Op.Call || bx0.args.n != 3 || ir::at(bx0.args, 2) != nval || bx0.next < 0 {
+        return 1;
+    }
+    let fnm = ir::name_of(ir::Ir::funcs()[bx0.ref].name);
+    if fnm != "gs_ir_memcpy" && fnm != "gs_ir_memcpy_keep" {
+        return 1;
+    }
+    let bx1 = ir::Ir::insts()[bx0.next];
+    if bx1.op != ir::Op.Jump || bx1.next >= 0 {
+        return 1;
+    }
+    let b_done = ir::Ir::calls()[bx1.calls.first].dest;
+    let dst = ir::at(bx0.args, 0);
+    let src = ir::at(bx0.args, 1);
+
+    // Check B_chk: iconst 16, icmp uge nval, brif B_v16, B_small.
+    if ir::Ir::blocks()[b_chk].params.n != 0 || ir::Ir::blocks()[b_v16].params.n != 0 {
+        return 1;
+    }
+    let c0 = ir::Ir::blocks()[b_chk].first;
+    if c0 < 0 {
+        return 1;
+    }
+    let ck16 = ir::Ir::insts()[c0];
+    if ck16.op != ir::Op.Iconst || ck16.ty != be::Ty.I64 || ck16.imm != 16 || ck16.next < 0 {
+        return 1;
+    }
+    let ccmp = ir::Ir::insts()[ck16.next];
+    if ccmp.op != ir::Op.Icmp || ccmp.cc != ir::Cond.Uge || ir::at(ccmp.args, 0) != nval || ir::at(ccmp.args, 1) != ir::at(ck16.results, 0) || ccmp.next < 0 {
+        return 1;
+    }
+    let cbr = ir::Ir::insts()[ccmp.next];
+    if cbr.op != ir::Op.Brif || cbr.next >= 0 || ir::at(cbr.args, 0) != ir::at(ccmp.results, 0) {
+        return 1;
+    }
+    if ir::Ir::calls()[cbr.calls.first].dest != b_v16 || ir::Ir::calls()[cbr.calls.first].args.n != 0
+        || ir::Ir::calls()[cbr.calls.first + 1].dest != b_small || ir::Ir::calls()[cbr.calls.first + 1].args.n != 0 {
+        return 1;
+    }
+
+    // Check B_v16: k16b, tail = n - 16, b0 = load16 src, s1 = src + tail, b1 = load16 s1,
+    // store16 b0 dst, d1 = dst + tail, store16 b1 d1, jump B_done.
+    let v0 = ir::Ir::blocks()[b_v16].first;
+    if v0 < 0 {
+        return 1;
+    }
+    let vk16 = ir::Ir::insts()[v0];
+    if vk16.op != ir::Op.Iconst || vk16.ty != be::Ty.I64 || vk16.imm != 16 || vk16.next < 0 {
+        return 1;
+    }
+    let vtail = ir::Ir::insts()[vk16.next];
+    if vtail.op != ir::Op.Isub || vtail.ty != be::Ty.I64 || ir::at(vtail.args, 0) != nval || ir::at(vtail.args, 1) != ir::at(vk16.results, 0) || vtail.next < 0 {
+        return 1;
+    }
+    let tail = ir::at(vtail.results, 0);
+    let vb0 = ir::Ir::insts()[vtail.next];
+    if vb0.op != ir::Op.Load || vb0.ty != be::Ty.I8x16 || vb0.size != 16 || vb0.imm != 0 || ir::at(vb0.args, 0) != src || vb0.next < 0 {
+        return 1;
+    }
+    let vs1 = ir::Ir::insts()[vb0.next];
+    if vs1.op != ir::Op.Iadd || vs1.ty != be::Ty.I64 || ir::at(vs1.args, 0) != src || ir::at(vs1.args, 1) != tail || vs1.next < 0 {
+        return 1;
+    }
+    let vb1 = ir::Ir::insts()[vs1.next];
+    if vb1.op != ir::Op.Load || vb1.ty != be::Ty.I8x16 || vb1.size != 16 || vb1.imm != 0 || ir::at(vb1.args, 0) != ir::at(vs1.results, 0) || vb1.next < 0 {
+        return 1;
+    }
+    let vst0 = ir::Ir::insts()[vb1.next];
+    if vst0.op != ir::Op.Store || vst0.size != 16 || vst0.imm != 0 || ir::at(vst0.args, 0) != ir::at(vb0.results, 0) || ir::at(vst0.args, 1) != dst || vst0.next < 0 {
+        return 1;
+    }
+    let vd1 = ir::Ir::insts()[vst0.next];
+    if vd1.op != ir::Op.Iadd || vd1.ty != be::Ty.I64 || ir::at(vd1.args, 0) != dst || ir::at(vd1.args, 1) != tail || vd1.next < 0 {
+        return 1;
+    }
+    let vst1 = ir::Ir::insts()[vd1.next];
+    if vst1.op != ir::Op.Store || vst1.size != 16 || vst1.imm != 0 || ir::at(vst1.args, 0) != ir::at(vb1.results, 0) || ir::at(vst1.args, 1) != ir::at(vd1.results, 0) || vst1.next < 0 {
+        return 1;
+    }
+    let vj = ir::Ir::insts()[vst1.next];
+    if vj.op != ir::Op.Jump || vj.next >= 0 || ir::Ir::calls()[vj.calls.first].dest != b_done || ir::Ir::calls()[vj.calls.first].args.n != 0 {
+        return 1;
+    }
+    return 0;
+}

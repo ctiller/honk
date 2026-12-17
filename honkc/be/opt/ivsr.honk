@@ -1,0 +1,499 @@
+// Induction-variable strength reduction (Validated). In an innermost loop
+// whose header H has one preheader P and one latch L (each jumping to H),
+// an I64 parameter i of H stepped on L -> H by a nonzero constant c, and
+// an address `a = iadd base, (imul i, s)` in the loop with base invariant
+// and constant stride s not foldable into an x86-64 SIB scale
+// (s not in {-1, 0, 1, 2, 4, 8}), equals base + i0 * s on entry and gains
+// c * s modulo 2^64 on each trip. P computes p0 = base + i0 * s, H takes
+// a new I64 parameter p, L passes p + (c * s), and every use of a takes p
+// (fold and dce then simplify p0 and drop the dead multiply and add).
+// ivsr_check re-derives every rewrite from the snapshot.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.edit;
+import be.ir.build;
+import .util;
+import .vsnap;
+import .fold;
+import .hoist;
+import .promote;
+import .promote_2;
+import .promote_exits;
+import .lockstep;
+
+let IVSR_MAX_LOOP: i64 = 4;
+
+// Whether stride s is worth strength-reducing (not a trivial or x86-64 SIB scale).
+fn ivsr_stride(s: i64) -> bool {
+    return s >= -65536 && s <= 65536 && s != 0 && s != 1 && s != -1 && s != 2 && s != 4 && s != 8;
+}
+
+// Loop shape for IVSR: natural loop of local header h with one preheader
+// and one latch (both jumping to h), and no inner loop.
+fn ivsr_shape(f: i64, h: i64, body: i64[>..<]&) -> i64, i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    loop_of(f, h, body);
+    if body.len == 0 {
+        return -1, -1;
+    }
+    var inloop: bool[>..<] = [];
+    inloop.resize(fr.nblocks, false);
+    for b in body {
+        inloop[b] = true;
+    }
+    var pre = -1;
+    var latch = -1;
+    var succ: i64[>..<] = [];
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        let t = ir::Ir::blocks()[b].last;
+        succ.clear();
+        ir::successors(t, succ);
+        for s in succ {
+            if s == h + fr.bbase {
+                if inloop[b - fr.bbase] {
+                    if latch >= 0 && latch != b {
+                        return -1, -1;
+                    }
+                    latch = b;
+                } else {
+                    if pre >= 0 && pre != b {
+                        return -1, -1;
+                    }
+                    pre = b;
+                }
+            }
+        }
+    }
+    if pre < 0 || latch < 0 {
+        return -1, -1;
+    }
+    if ir::Ir::insts()[ir::Ir::blocks()[pre].last].op != ir::Op.Jump
+        || ir::Ir::insts()[ir::Ir::blocks()[latch].last].op != ir::Op.Jump {
+        return -1, -1;
+    }
+    var order: i64[>..<] = [];
+    if !body_order(f, h + fr.bbase, body, order) {
+        return -1, -1;
+    }
+    return pre, latch;
+}
+
+// Whether value v is defined outside body (local block ids).
+fn inv_outside(f: i64, body: const i64[:], v: i64) -> bool / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    let b = if d.def == ir::Def.Param {
+        d.at
+    } else if d.def == ir::Def.Result {
+        ir::Ir::insts()[d.at].blk
+    } else {
+        return false;
+    };
+    return b >= 0 && !in_body(f, body, b);
+}
+
+// Matches m as `imul iv, s` (or `imul s, iv`) for constant stride s; returns (s, ok).
+fn match_mul_iv(m: i64, iv: i64) -> i64, bool / { ir::Ir } {
+    let d = ir::Ir::values()[m];
+    if d.def != ir::Def.Result {
+        return 0, false;
+    }
+    let x = ir::Ir::insts()[d.at];
+    if x.op != ir::Op.Imul || x.ty != be::Ty.I64 || x.args.n != 2 || x.results.n != 1 {
+        return 0, false;
+    }
+    let a0 = ir::at(x.args, 0);
+    let a1 = ir::at(x.args, 1);
+    if a0 == iv {
+        return const_val(a1);
+    }
+    if a1 == iv {
+        return const_val(a0);
+    }
+    return 0, false;
+}
+
+// Matches `iadd base, (imul iv, s)` (either order) with base invariant; returns (base, s, ok).
+fn match_affine(f: i64, body: const i64[:], x: ir::Inst, iv: i64) -> i64, i64, bool / { ir::Ir } {
+    if x.op != ir::Op.Iadd || x.ty != be::Ty.I64 || x.args.n != 2 || x.results.n != 1 {
+        return -1, 0, false;
+    }
+    let a0 = ir::at(x.args, 0);
+    let a1 = ir::at(x.args, 1);
+    if inv_outside(f, body, a0) {
+        let s, ok = match_mul_iv(a1, iv);
+        if ok {
+            return a0, s, true;
+        }
+    }
+    if inv_outside(f, body, a1) {
+        let s, ok = match_mul_iv(a0, iv);
+        if ok {
+            return a1, s, true;
+        }
+    }
+    return -1, 0, false;
+}
+
+// Whether value v is used anywhere in f outside the two instructions u1, u2
+// (and any instructions already replaced in olds).
+fn ivsr_iv_dead_after(f: i64, v: i64, u1: i64, u2: i64, dead_insts: const i64[:]) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            var skip = i == u1 || i == u2;
+            for d in dead_insts {
+                if i == d {
+                    skip = true;
+                }
+            }
+            if !skip {
+                let x = ir::Ir::insts()[i];
+                for a in 0..x.args.n {
+                    if ir::at(x.args, a) == v {
+                        return false;
+                    }
+                }
+                for c in x.calls.first..x.calls.first + x.calls.n {
+                    let ca = ir::Ir::calls()[c].args;
+                    for a in 0..ca.n {
+                        if ir::at(ca, a) == v {
+                            return false;
+                        }
+                    }
+                }
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    return true;
+}
+
+// Rewrites affine IV addresses in f's innermost loops; wit gets 13 ints per
+// rewrite: (h_local, ji, ai, p_local, ks_i, m0_i, p0_i, kcs_i, pn_i, cond_i, kn_i, ep_i, nc_i).
+fn ivsr_func(f: i64, cfg: Config, st: Stats&, wit: i64[>..<]&) / { ir::Ir } {
+    var olds: i64[>..<] = [];
+    var news: i64[>..<] = [];
+    var brk = cfg.break_pass == PASS_IVSR;
+    ir::reopen_body(f);
+    let fr = ir::Ir::funcs()[f];
+    for k in 0..fr.layout.n {
+        let h = ir::at(fr.layout, k);
+        var body: i64[>..<] = [];
+        let pre, latch = ivsr_shape(f, h - fr.bbase, body);
+        if pre < 0 {
+            continue;
+        }
+        let ps = ir::Ir::blocks()[h].params;
+        let np0 = ps.n;
+        var count = 0;
+        for ji in 0..np0 {
+            if count >= IVSR_MAX_LOOP {
+                break;
+            }
+            let iv = ir::at(ps, ji);
+            if ir::ty_of(iv) != be::Ty.I64 {
+                continue;
+            }
+            let c, okc = step_of(h, latch, ji, iv);
+            if !okc || c == 0 || c < -1024 || c > 1024 {
+                continue;
+            }
+            let i0 = passed(pre, h, ji);
+            if i0 < 0 {
+                continue;
+            }
+            let i0v, i0k = const_val(i0);
+            var exit_done = false;
+            var iv_muls: i64[>..<] = [];
+            // First collect all affine address insts for this iv so we know if
+            // iv's only remaining uses after replacing them are step + exit test.
+            for bl in body {
+                let b = bl + fr.bbase;
+                var ai = ir::Ir::blocks()[b].first;
+                while ai >= 0 {
+                    let ax = ir::Ir::insts()[ai];
+                    let _b0, s0, ok0 = match_affine(f, body, ax, iv);
+                    if ok0 && ivsr_stride(s0) {
+                        let a0 = ir::at(ax.args, 0);
+                        let a1 = ir::at(ax.args, 1);
+                        let _ms0, mok0 = match_mul_iv(a1, iv);
+                        let mv = if mok0 {
+                            a1
+                        } else {
+                            a0
+                        };
+                        let md = ir::Ir::values()[mv];
+                        if md.def == ir::Def.Result {
+                            iv_muls.push(md.at);
+                        }
+                    }
+                    ai = ax.next;
+                }
+            }
+            for bl in body {
+                if count >= IVSR_MAX_LOOP {
+                    break;
+                }
+                let b = bl + fr.bbase;
+                var ai = ir::Ir::blocks()[b].first;
+                while ai >= 0 && count < IVSR_MAX_LOOP {
+                    let ax = ir::Ir::insts()[ai];
+                    let next = ax.next;
+                    let base, s, ok = match_affine(f, body, ax, iv);
+                    if ok && ivsr_stride(s) {
+                        let a_val = ir::at(ax.results, 0);
+                        var dup = false;
+                        for old in olds {
+                            if old == a_val {
+                                dup = true;
+                            }
+                        }
+                        if !dup {
+                            let pt = ir::Ir::blocks()[pre].last;
+                            var pp = before_last(pre);
+                            ir::switch_to(pre);
+                            let ks = ir::iconst(be::Ty.I64, s);
+                            let ks_i = before_t(pre, pt, pp);
+                            let m0 = ir::binary(ir::Op.Imul, i0, ks);
+                            let m0_i = before_t(pre, pt, ks_i);
+                            let p0 = ir::binary(ir::Op.Iadd, base, m0);
+                            let p0_i = before_t(pre, pt, m0_i);
+                            let p = ir::block_param(h, be::Ty.I64);
+                            let lt = ir::Ir::blocks()[latch].last;
+                            let lp = before_last(latch);
+                            ir::switch_to(latch);
+                            var step = c * s;
+                            if brk {
+                                step += 1;
+                                brk = false;
+                            }
+                            let kcs = ir::iconst(be::Ty.I64, step);
+                            let kcs_i = before_t(latch, lt, lp);
+                            let pn = ir::binary(ir::Op.Iadd, p, kcs);
+                            let pn_i = before_t(latch, lt, kcs_i);
+                            add_arg(pre, h, p0);
+                            add_arg(latch, h, pn);
+                            olds.push(a_val);
+                            news.push(p);
+                            var cond_i = -1;
+                            var kn_i = -1;
+                            var ep_i = -1;
+                            var nc_i = -1;
+                            // If iv starts at 0, steps by +1, stride > 0, and H exits on
+                            // `icmp slt iv, N` for constant 0 < N <= 2^32 with no other uses
+                            // of iv, rewrite the exit to `icmp ne p, base + N * s` so iv dies.
+                            let ht = ir::Ir::blocks()[h].last;
+                            if !exit_done && c == 1 && s > 0 && i0k && i0v == 0 && ht >= 0 && ir::Ir::insts()[ht].op == ir::Op.Brif
+                                && in_body(f, body, ir::Ir::calls()[ir::Ir::insts()[ht].calls.first].dest)
+                                && !in_body(f, body, ir::Ir::calls()[ir::Ir::insts()[ht].calls.first + 1].dest) {
+                                let cd = ir::Ir::values()[ir::at(ir::Ir::insts()[ht].args, 0)];
+                                if cd.def == ir::Def.Result && ir::Ir::insts()[cd.at].blk == h {
+                                    let cx = ir::Ir::insts()[cd.at];
+                                    let nv, nk = const_val(ir::at(cx.args, 1));
+                                    let step_v = passed(latch, h, ji);
+                                    let step_d = ir::Ir::values()[step_v];
+                                    if cx.op == ir::Op.Icmp && cx.cc == ir::Cond.Slt && ir::at(cx.args, 0) == iv
+                                        && nk && nv > 0 && nv <= 0x1_0000_0000 && step_d.def == ir::Def.Result
+                                        && ivsr_iv_dead_after(f, iv, cd.at, step_d.at, iv_muls) {
+                                        ir::switch_to(pre);
+                                        let kn = ir::iconst(be::Ty.I64, nv * s);
+                                        kn_i = before_t(pre, pt, p0_i);
+                                        let ep = ir::binary(ir::Op.Iadd, base, kn);
+                                        ep_i = before_t(pre, pt, kn_i);
+                                        let hp = before_last(h);
+                                        ir::switch_to(h);
+                                        let nc = ir::icmp(ir::Cond.Ne, p, ep);
+                                        nc_i = before_t(h, ht, hp);
+                                        cond_i = cd.at;
+                                        olds.push(ir::at(cx.results, 0));
+                                        news.push(nc);
+                                        exit_done = true;
+                                    }
+                                }
+                            }
+                            wit.push(h - fr.bbase);
+                            wit.push(ji);
+                            wit.push(ai);
+                            wit.push(p - fr.vbase);
+                            wit.push(ks_i);
+                            wit.push(m0_i);
+                            wit.push(p0_i);
+                            wit.push(kcs_i);
+                            wit.push(pn_i);
+                            wit.push(cond_i);
+                            wit.push(kn_i);
+                            wit.push(ep_i);
+                            wit.push(nc_i);
+                            st.ivsr += 1;
+                            count += 1;
+                        }
+                    }
+                    ai = next;
+                }
+            }
+        }
+    }
+    ir::close_reopened();
+    if olds.len == 0 {
+        return;
+    }
+    let fr2 = ir::Ir::funcs()[f];
+    var sub: i64[>..<] = [];
+    sub.resize(fr2.nvals, -1);
+    for j in 0..olds.len {
+        sub[olds[j] - fr2.vbase] = news[j];
+    }
+    apply_subst(f, sub);
+}
+
+// Validates ivsr_func's rewrites against snapshot s; returns failure count.
+fn ivsr_check(f: i64, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
+    if wit.len == 0 {
+        return if same_layout(f, s) {
+            0
+        } else {
+            1
+        };
+    }
+    if !same_layout(f, s) || wit.len % 13 != 0 {
+        return 1;
+    }
+    let fr = ir::Ir::funcs()[f];
+    var keys: i64[>..] = [];
+    var vals: i64[>..] = [];
+    placed_now(f, keys, vals);
+    var m: i64[>..] = [];
+    m.resize(s.nvals, -1);
+    var newi: bool[>..<] = [];
+    newi.resize(ir::Ir::insts().len, false);
+    var bad = 0;
+    var q = 0;
+    while q + 13 <= wit.len {
+        let hl = wit[q];
+        let ji = wit[q + 1];
+        let ai = wit[q + 2];
+        let pl = wit[q + 3];
+        let ks_i = wit[q + 4];
+        let m0_i = wit[q + 5];
+        let p0_i = wit[q + 6];
+        let kcs_i = wit[q + 7];
+        let pn_i = wit[q + 8];
+        let cond_i = wit[q + 9];
+        let kn_i = wit[q + 10];
+        let ep_i = wit[q + 11];
+        let nc_i = wit[q + 12];
+        q += 13;
+        var body: i64[>..<] = [];
+        let pre, latch = ivsr_shape(f, hl, body);
+        let h = hl + fr.bbase;
+        if pre < 0 || ji < 0 || ji >= ir::Ir::blocks()[h].params.n || pl < 0 || pl >= fr.nvals {
+            return bad + 1;
+        }
+        let iv = ir::at(ir::Ir::blocks()[h].params, ji);
+        let p = pl + fr.vbase;
+        let pd = ir::Ir::values()[p];
+        if !new_param(p, h) || pl < s.nvals || ir::ty_of(iv) != be::Ty.I64 {
+            return bad + 1;
+        }
+        let c, okc = step_of(h, latch, ji, iv);
+        if !okc {
+            return bad + 1;
+        }
+        let ak = hm_get(s.hkeys, s.hvals, ai);
+        if ak < 0 || hm_get(keys, vals, ai) < 0 || !in_body(f, body, hm_get(keys, vals, ai) + fr.bbase) {
+            return bad + 1;
+        }
+        let ax = ir::Ir::insts()[ai];
+        let base, stride, ok = match_affine(f, body, ax, iv);
+        if !ok {
+            return bad + 1;
+        }
+        if ks_i < 0 || m0_i < 0 || p0_i < 0 || kcs_i < 0 || pn_i < 0
+            || ks_i >= newi.len || m0_i >= newi.len || p0_i >= newi.len || kcs_i >= newi.len || pn_i >= newi.len
+            || hm_get(s.hkeys, s.hvals, ks_i) >= 0 || hm_get(s.hkeys, s.hvals, m0_i) >= 0
+            || hm_get(s.hkeys, s.hvals, p0_i) >= 0 || hm_get(s.hkeys, s.hvals, kcs_i) >= 0
+            || hm_get(s.hkeys, s.hvals, pn_i) >= 0 {
+            return bad + 1;
+        }
+        let prel = pre - fr.bbase;
+        let latl = latch - fr.bbase;
+        if hm_get(keys, vals, ks_i) != prel || hm_get(keys, vals, m0_i) != prel || hm_get(keys, vals, p0_i) != prel
+            || hm_get(keys, vals, kcs_i) != latl || hm_get(keys, vals, pn_i) != latl {
+            return bad + 1;
+        }
+        let ks = ir::Ir::insts()[ks_i];
+        let m0 = ir::Ir::insts()[m0_i];
+        let p0 = ir::Ir::insts()[p0_i];
+        let kcs = ir::Ir::insts()[kcs_i];
+        let pn = ir::Ir::insts()[pn_i];
+        let i0 = passed(pre, h, ji);
+        let want_step = ((c as! u64) * (stride as! u64)) as! i64;
+        if ks.op != ir::Op.Iconst || ks.ty != be::Ty.I64 || ks.imm != stride
+            || m0.op != ir::Op.Imul || m0.ty != be::Ty.I64 || ir::at(m0.args, 0) != i0 || ir::at(m0.args, 1) != ir::at(ks.results, 0)
+            || p0.op != ir::Op.Iadd || p0.ty != be::Ty.I64 || ir::at(p0.args, 0) != base || ir::at(p0.args, 1) != ir::at(m0.results, 0)
+            || passed(pre, h, pd.idx) != ir::at(p0.results, 0)
+            || kcs.op != ir::Op.Iconst || kcs.ty != be::Ty.I64 || kcs.imm != want_step
+            || pn.op != ir::Op.Iadd || pn.ty != be::Ty.I64 || ir::at(pn.args, 0) != p || ir::at(pn.args, 1) != ir::at(kcs.results, 0)
+            || passed(latch, h, pd.idx) != ir::at(pn.results, 0) {
+            bad += 1;
+        }
+        newi[ks_i] = true;
+        newi[m0_i] = true;
+        newi[p0_i] = true;
+        newi[kcs_i] = true;
+        newi[pn_i] = true;
+        m[ir::at(ax.results, 0) - fr.vbase] = pl;
+        if cond_i >= 0 {
+            let i0v, i0k = const_val(i0);
+            let ht = ir::Ir::blocks()[h].last;
+            if !(c == 1 && stride > 0 && i0k && i0v == 0)
+                || ht < 0 || ir::Ir::insts()[ht].op != ir::Op.Brif
+                || !in_body(f, body, ir::Ir::calls()[ir::Ir::insts()[ht].calls.first].dest)
+                || in_body(f, body, ir::Ir::calls()[ir::Ir::insts()[ht].calls.first + 1].dest)
+                || kn_i < 0 || ep_i < 0 || nc_i < 0 || kn_i >= newi.len || ep_i >= newi.len || nc_i >= newi.len
+                || hm_get(s.hkeys, s.hvals, kn_i) >= 0 || hm_get(s.hkeys, s.hvals, ep_i) >= 0 || hm_get(s.hkeys, s.hvals, nc_i) >= 0
+                || hm_get(keys, vals, kn_i) != prel || hm_get(keys, vals, ep_i) != prel || hm_get(keys, vals, nc_i) != hl
+                || hm_get(s.hkeys, s.hvals, cond_i) < 0 || hm_get(keys, vals, cond_i) != hl {
+                return bad + 1;
+            }
+            let cx = ir::Ir::insts()[cond_i];
+            let nv, nk = const_val(ir::at(cx.args, 1));
+            let knx = ir::Ir::insts()[kn_i];
+            let epx = ir::Ir::insts()[ep_i];
+            let ncx = ir::Ir::insts()[nc_i];
+            if cx.op != ir::Op.Icmp || cx.cc != ir::Cond.Slt || ir::at(cx.args, 0) != iv
+                || !nk || nv <= 0 || nv > 0x1_0000_0000
+                || ir::at(ir::Ir::insts()[ht].args, 0) != ir::at(ncx.results, 0)
+                || knx.op != ir::Op.Iconst || knx.ty != be::Ty.I64 || knx.imm != nv * stride
+                || epx.op != ir::Op.Iadd || epx.ty != be::Ty.I64 || ir::at(epx.args, 0) != base || ir::at(epx.args, 1) != ir::at(knx.results, 0)
+                || ncx.op != ir::Op.Icmp || ncx.cc != ir::Cond.Ne || ir::at(ncx.args, 0) != p || ir::at(ncx.args, 1) != ir::at(epx.results, 0) {
+                bad += 1;
+            }
+            newi[kn_i] = true;
+            newi[ep_i] = true;
+            newi[nc_i] = true;
+            m[ir::at(cx.results, 0) - fr.vbase] = ir::at(ncx.results, 0) - fr.vbase;
+        }
+    }
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            if hm_get(s.hkeys, s.hvals, i) < 0 && !newi[i] {
+                bad += 1;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    for k in 0..s.insts.len {
+        if hm_get(keys, vals, s.insts[k]) < 0 {
+            bad += 1;
+        }
+    }
+    var none: bool[>..] = [];
+    return bad + check_ops(f, s, keys, vals, none, m);
+}

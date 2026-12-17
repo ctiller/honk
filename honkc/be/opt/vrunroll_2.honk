@@ -1,0 +1,552 @@
+// Validator for runroll_2.honk (2x runtime unrolling of guarded diamond loops).
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import .util;
+import .vsnap;
+import .runroll_2;
+import .vrotate;
+
+fn vr2_match_block(
+    f: i64, s: Snap&, os: i64, og: i64, sp: i64, blk: i64, vmap: i64[>..<]&
+) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let lo = s.bstart[sp];
+    let hi = s.bstart[sp + 1] - 1;
+    var cur = ir::Ir::blocks()[blk].first;
+    for q in lo..hi {
+        if cur < 0 {
+            return -1;
+        }
+        let x = ir::Ir::insts()[cur];
+        let r = s.recs[q];
+        if x.op != r.op || x.ty != r.ty || x.cc != r.cc || x.size != r.size || x.signed != r.signed || x.imm != r.imm
+            || !ref_shifted_eq(fr, x.op, x.ref, r.ref, os, og)
+            || x.args.n != r.args.n || x.results.n != r.results.n {
+            return -1;
+        }
+        for j in 0..x.args.n {
+            let ov = s.ops[s.ostart[q] + j];
+            let want = if vmap[ov] >= 0 {
+                vmap[ov]
+            } else {
+                ov + fr.vbase
+            };
+            if ir::at(x.args, j) != want {
+                return -1;
+            }
+        }
+        for j in 0..x.results.n {
+            vmap[s.res[s.rstart[q] + j]] = ir::at(x.results, j);
+        }
+        cur = x.next;
+    }
+    return cur;
+}
+
+fn vr2_match_args(f: i64, s: Snap&, q: i64, edge: i64, args: ir::Run, vmap: const i64[:]) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let cs = s.cstart[q] + edge;
+    if args.n != s.cn[cs] {
+        return false;
+    }
+    let a0 = snap_call_start(s, q, edge);
+    for j in 0..args.n {
+        let ov = s.ops[a0 + j];
+        let want = if vmap[ov] >= 0 {
+            vmap[ov]
+        } else {
+            ov + fr.vbase
+        };
+        if ir::at(args, j) != want {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn runroll2_check(f: i64, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
+    if wit.len != 18 || wit[0] != -2 {
+        return 1;
+    }
+    let fr = ir::Ir::funcs()[f];
+    let ob = wit[1];
+    let os = wit[2];
+    let og = wit[3];
+    let h = wit[4];
+    let g = wit[5];
+    let g2 = wit[6];
+    let h2 = wit[7];
+    let b1_0 = wit[8];
+    let gt_0 = wit[9];
+    let tr_0 = wit[10];
+    let b2_0 = wit[11];
+    let l_0 = wit[12];
+    let b1_1 = wit[13];
+    let gt_1 = wit[14];
+    let tr_1 = wit[15];
+    let b2_1 = wit[16];
+    let l_1 = wit[17];
+    let has_gt = gt_0 >= 0;
+    if (gt_1 >= 0) != has_gt || (tr_0 >= 0) != has_gt || (tr_1 >= 0) != has_gt {
+        return 1;
+    }
+    let n_add = if has_gt {
+        13
+    } else {
+        9
+    };
+    if fr.layout.n != s.blocks.len + n_add {
+        return 1;
+    }
+    let hl = h - fr.bbase;
+    if hl < 0 || hl >= s.pos.len || s.pos[hl] <= 0 {
+        return 1;
+    }
+    let hp = s.pos[hl];
+    // Verify layout: added blocks immediately before h, all old blocks in order.
+    var expect_add: i64[>..<] = [g, g2, h2, b1_0];
+    if has_gt {
+        expect_add.push(gt_0);
+        expect_add.push(tr_0);
+    }
+    expect_add.push(b2_0);
+    expect_add.push(l_0);
+    expect_add.push(b1_1);
+    if has_gt {
+        expect_add.push(gt_1);
+        expect_add.push(tr_1);
+    }
+    expect_add.push(b2_1);
+    expect_add.push(l_1);
+    var li = 0;
+    for p in 0..s.blocks.len {
+        let cur_b = s.blocks[p] - ob + fr.bbase;
+        if cur_b == h {
+            for ab in expect_add {
+                if li >= fr.layout.n || ir::at(fr.layout, li) != ab {
+                    return 1;
+                }
+                li += 1;
+            }
+        }
+        if li >= fr.layout.n || ir::at(fr.layout, li) != cur_b {
+            return 1;
+        }
+        li += 1;
+    }
+    if li != fr.layout.n {
+        return 1;
+    }
+    // Re-derive diamond shape from H in current IR (H..lat are unmodified).
+    var np: i64[>..<] = [];
+    np.resize(s.pos.len, 0);
+    for p in 0..s.blocks.len {
+        let lk = s.bstart[p + 1] - 1;
+        for c in s.cstart[lk]..s.cstart[lk + 1] {
+            let dl = s.cdest[c] - ob;
+            if dl >= 0 && dl < np.len {
+                np[dl] += 1;
+            }
+        }
+    }
+    // Find preheader jump P -> H in snapshot that became P -> G in current IR.
+    var p_blk = -1;
+    var p_q = -1;
+    for p in 0..s.blocks.len {
+        let cur_b = s.blocks[p] - ob + fr.bbase;
+        var ci = ir::Ir::blocks()[cur_b].first;
+        for q in s.bstart[p]..s.bstart[p + 1] {
+            if ci < 0 {
+                return 1;
+            }
+            let x = ir::Ir::insts()[ci];
+            let r = s.recs[q];
+            if x.op != r.op || x.ty != r.ty || x.cc != r.cc || x.size != r.size || x.signed != r.signed || x.imm != r.imm
+                || !ref_shifted_eq(fr, x.op, x.ref, r.ref, os, og)
+                || x.args.n != r.args.n || x.results.n != r.results.n || x.calls.n != s.cstart[q + 1] - s.cstart[q] {
+                return 1;
+            }
+            for j in 0..x.args.n {
+                if ir::at(x.args, j) != s.ops[s.ostart[q] + j] + fr.vbase {
+                    return 1;
+                }
+            }
+            for j in 0..x.results.n {
+                if ir::at(x.results, j) != s.res[s.rstart[q] + j] + fr.vbase {
+                    return 1;
+                }
+            }
+            let cs = s.cstart[q];
+            for e in 0..x.calls.n {
+                let bc = ir::Ir::calls()[x.calls.first + e];
+                let old_d = s.cdest[cs + e] - ob + fr.bbase;
+                if old_d == h && r.op == ir::Op.Jump && bc.dest == g && bc.args.n == 0 && p_blk < 0 {
+                    p_blk = p;
+                    p_q = q;
+                } else {
+                    if bc.dest != old_d || bc.args.n != s.cn[cs + e] {
+                        return 1;
+                    }
+                    let a0 = snap_call_start(s, q, e);
+                    for j in 0..bc.args.n {
+                        if ir::at(bc.args, j) != s.ops[a0 + j] + fr.vbase {
+                            return 1;
+                        }
+                    }
+                }
+            }
+            ci = x.next;
+        }
+        if ci >= 0 {
+            return 1;
+        }
+    }
+    if p_blk < 0 {
+        return 1;
+    }
+    // Re-derive H, B1, [G_trap, Trap], B2, L from current IR (still intact).
+    let ht = ir::Ir::blocks()[h].last;
+    let htx = ir::Ir::insts()[ht];
+    if htx.op != ir::Op.Brif || htx.calls.n != 2 {
+        return 1;
+    }
+    let cd = ir::Ir::values()[ir::at(htx.args, 0)];
+    if cd.def != ir::Def.Result || ir::Ir::insts()[cd.at].blk != h {
+        return 1;
+    }
+    let ci_h = ir::Ir::insts()[cd.at];
+    if ci_h.op != ir::Op.Icmp || (ci_h.cc != ir::Cond.Slt && ci_h.cc != ir::Cond.Ult) {
+        return 1;
+    }
+    let ivv = ir::at(ci_h.args, 0);
+    let lim = ir::at(ci_h.args, 1);
+    let ivty = ir::ty_of(ivv);
+    let ps = ir::Ir::blocks()[h].params;
+    var ivk = -1;
+    for k in 0..ps.n {
+        if ir::at(ps, k) == ivv {
+            ivk = k;
+        }
+    }
+    let b1 = ir::Ir::calls()[htx.calls.first].dest;
+    let b1l = b1 - fr.bbase;
+    if ivk < 0 || b1l < 0 || b1l >= s.pos.len || s.pos[b1l] < 0 {
+        return 1;
+    }
+    let b1p = s.pos[b1l];
+    let b1q = s.bstart[b1p + 1] - 1;
+    let b1x = ir::Ir::insts()[ir::Ir::blocks()[b1].last];
+    if b1x.op != ir::Op.Brif || b1x.calls.n != 2 {
+        return 1;
+    }
+    let bs0 = ir::Ir::calls()[b1x.calls.first].dest;
+    let bs1 = ir::Ir::calls()[b1x.calls.first + 1].dest;
+    var skip_side = -1;
+    var t1 = -1;
+    var lat = -1;
+    if np[bs0 - fr.bbase] == 1 && np[bs1 - fr.bbase] == 2 {
+        skip_side = 1;
+        t1 = bs0;
+        lat = bs1;
+    } else if np[bs1 - fr.bbase] == 1 && np[bs0 - fr.bbase] == 2 {
+        skip_side = 0;
+        t1 = bs1;
+        lat = bs0;
+    } else {
+        return 1;
+    }
+    var gt = -1;
+    var trap = -1;
+    var trap_side = 0;
+    var b2 = t1;
+    if has_gt {
+        gt = t1;
+        let gtx = ir::Ir::insts()[ir::Ir::blocks()[gt].last];
+        if gtx.op != ir::Op.Brif || gtx.calls.n != 2 {
+            return 1;
+        }
+        let d0 = ir::Ir::calls()[gtx.calls.first].dest;
+        let d1 = ir::Ir::calls()[gtx.calls.first + 1].dest;
+        if ir::Ir::insts()[ir::Ir::blocks()[d0].last].op == ir::Op.Trap {
+            trap = d0;
+            b2 = d1;
+            trap_side = 0;
+        } else if ir::Ir::insts()[ir::Ir::blocks()[d1].last].op == ir::Op.Trap {
+            trap = d1;
+            b2 = d0;
+            trap_side = 1;
+        } else {
+            return 1;
+        }
+    }
+    let b2p = s.pos[b2 - fr.bbase];
+    let b2q = s.bstart[b2p + 1] - 1;
+    let lp = s.pos[lat - fr.bbase];
+    let lq = s.bstart[lp + 1] - 1;
+    // Check iv steps by +1 in L.
+    let lx = ir::Ir::insts()[ir::Ir::blocks()[lat].last];
+    if lx.op != ir::Op.Jump || ir::Ir::calls()[lx.calls.first].dest != h {
+        return 1;
+    }
+    let nx = ir::at(ir::Ir::calls()[lx.calls.first].args, ivk);
+    let nd = ir::Ir::values()[nx];
+    if nd.def != ir::Def.Result || ir::Ir::insts()[nd.at].blk != lat {
+        return 1;
+    }
+    let ni = ir::Ir::insts()[nd.at];
+    let one, ook = const_val(ir::at(ni.args, 1));
+    if ni.op != ir::Op.Iadd || ni.args.n != 2 || ir::at(ni.args, 0) != ivv || !ook || one != 1 {
+        return 1;
+    }
+    // Check G: copy H's Iconsts + guard + brif ok, G2(), H(pa).
+    var vmap: i64[>..<] = [];
+    vmap.resize(s.nvals, -1);
+    var gi = ir::Ir::blocks()[g].first;
+    for q in s.bstart[hp]..s.bstart[hp + 1] {
+        if s.recs[q].op == ir::Op.Iconst {
+            if gi < 0 {
+                return 1;
+            }
+            let x = ir::Ir::insts()[gi];
+            if x.op != ir::Op.Iconst || x.ty != s.recs[q].ty || x.imm != s.recs[q].imm {
+                return 1;
+            }
+            vmap[s.res[s.rstart[q]]] = ir::at(x.results, 0);
+            gi = x.next;
+        }
+    }
+    let lim_ov = lim - fr.vbase;
+    let lim_g = if lim_ov >= 0 && lim_ov < vmap.len && vmap[lim_ov] >= 0 {
+        vmap[lim_ov]
+    } else {
+        lim
+    };
+    if gi < 0 {
+        return 1;
+    }
+    let gk = ir::Ir::insts()[gi];
+    let want_min = if ci_h.cc == ir::Cond.Ult {
+        1
+    } else {
+        r2_min_lim(ivty)
+    };
+    if gk.op != ir::Op.Iconst || gk.ty != ivty || gk.imm != want_min {
+        return 1;
+    }
+    let gi2 = gk.next;
+    if gi2 < 0 {
+        return 1;
+    }
+    let gcmp = ir::Ir::insts()[gi2];
+    let want_gcc = if ci_h.cc == ir::Cond.Ult {
+        ir::Cond.Ugt
+    } else {
+        ir::Cond.Sge
+    };
+    if gcmp.op != ir::Op.Icmp || gcmp.cc != want_gcc || ir::at(gcmp.args, 0) != lim_g || ir::at(gcmp.args, 1) != ir::at(gk.results, 0) {
+        return 1;
+    }
+    let gi3 = gcmp.next;
+    if gi3 < 0 || ir::Ir::insts()[gi3].next >= 0 {
+        return 1;
+    }
+    let gbr = ir::Ir::insts()[gi3];
+    if gbr.op != ir::Op.Brif || gbr.calls.n != 2 || ir::at(gbr.args, 0) != ir::at(gcmp.results, 0) {
+        return 1;
+    }
+    let gc0 = ir::Ir::calls()[gbr.calls.first];
+    let gc1 = ir::Ir::calls()[gbr.calls.first + 1];
+    if gc0.dest != g2 || gc0.args.n != 0 || gc1.dest != h || !vr2_match_args(f, s, p_q, 0, gc1.args, vmap) {
+        return 1;
+    }
+    // Check G2: ksub = 1, lim2 = isub lim_g, ksub, jump H2(pa).
+    let g2i0 = ir::Ir::blocks()[g2].first;
+    if g2i0 < 0 {
+        return 1;
+    }
+    let g2k = ir::Ir::insts()[g2i0];
+    if g2k.op != ir::Op.Iconst || g2k.ty != ivty || g2k.imm != 1 {
+        return 1;
+    }
+    let g2i1 = g2k.next;
+    if g2i1 < 0 {
+        return 1;
+    }
+    let g2sub = ir::Ir::insts()[g2i1];
+    if g2sub.op != ir::Op.Isub || ir::at(g2sub.args, 0) != lim_g || ir::at(g2sub.args, 1) != ir::at(g2k.results, 0) {
+        return 1;
+    }
+    let lim2 = ir::at(g2sub.results, 0);
+    let g2i2 = g2sub.next;
+    if g2i2 < 0 || ir::Ir::insts()[g2i2].next >= 0 {
+        return 1;
+    }
+    let g2j = ir::Ir::insts()[g2i2];
+    if g2j.op != ir::Op.Jump || ir::Ir::calls()[g2j.calls.first].dest != h2 {
+        return 1;
+    }
+    var empty_vm: i64[>..<] = [];
+    empty_vm.resize(s.nvals, -1);
+    if !vr2_match_args(f, s, p_q, 0, ir::Ir::calls()[g2j.calls.first].args, empty_vm) {
+        return 1;
+    }
+    // Check H2: params match H, icmp cc q[ivk], lim2, brif B1_0(), H(q).
+    let qps = ir::Ir::blocks()[h2].params;
+    if qps.n != ps.n {
+        return 1;
+    }
+    for k in 0..ps.n {
+        if ir::ty_of(ir::at(qps, k)) != ir::ty_of(ir::at(ps, k)) {
+            return 1;
+        }
+    }
+    let h2i0 = ir::Ir::blocks()[h2].first;
+    if h2i0 < 0 {
+        return 1;
+    }
+    let h2cmp = ir::Ir::insts()[h2i0];
+    if h2cmp.op != ir::Op.Icmp || h2cmp.cc != ci_h.cc || ir::at(h2cmp.args, 0) != ir::at(qps, ivk) || ir::at(h2cmp.args, 1) != lim2 {
+        return 1;
+    }
+    let h2i1 = h2cmp.next;
+    if h2i1 < 0 || ir::Ir::insts()[h2i1].next >= 0 {
+        return 1;
+    }
+    let h2br = ir::Ir::insts()[h2i1];
+    if h2br.op != ir::Op.Brif || h2br.calls.n != 2 || ir::at(h2br.args, 0) != ir::at(h2cmp.results, 0) {
+        return 1;
+    }
+    let h2c0 = ir::Ir::calls()[h2br.calls.first];
+    let h2c1 = ir::Ir::calls()[h2br.calls.first + 1];
+    if h2c0.dest != b1_0 || h2c0.args.n != 0 || h2c1.dest != h || h2c1.args.n != qps.n {
+        return 1;
+    }
+    for k in 0..qps.n {
+        if ir::at(h2c1.args, k) != ir::at(qps, k) {
+            return 1;
+        }
+    }
+    // Check both diamond copies against snapshot.
+    var env: i64[>..<] = [];
+    for k in 0..qps.n {
+        env.push(ir::at(qps, k));
+    }
+    let lps = ir::Ir::blocks()[lat].params;
+    for j in 0..2 {
+        for q in 0..vmap.len {
+            vmap[q] = -1;
+        }
+        for k in 0..ps.n {
+            vmap[ir::at(ps, k) - fr.vbase] = env[k];
+        }
+        let cb1 = if j == 0 {
+            b1_0
+        } else {
+            b1_1
+        };
+        let cgt = if j == 0 {
+            gt_0
+        } else {
+            gt_1
+        };
+        let cb2 = if j == 0 {
+            b2_0
+        } else {
+            b2_1
+        };
+        let clat = if j == 0 {
+            l_0
+        } else {
+            l_1
+        };
+        let t_b1 = vr2_match_block(f, s, os, og, b1p, cb1, vmap);
+        if t_b1 < 0 || ir::Ir::insts()[t_b1].next >= 0 {
+            return 1;
+        }
+        let x_b1 = ir::Ir::insts()[t_b1];
+        let want_c1 = r2_map(s.ops[s.ostart[b1q]] + fr.vbase, fr.vbase, vmap);
+        if x_b1.op != ir::Op.Brif || x_b1.calls.n != 2 || ir::at(x_b1.args, 0) != want_c1 {
+            return 1;
+        }
+        let t1_dst = if has_gt {
+            cgt
+        } else {
+            cb2
+        };
+        let c_t1 = ir::Ir::calls()[x_b1.calls.first + (1 - skip_side)];
+        let c_sk = ir::Ir::calls()[x_b1.calls.first + skip_side];
+        if c_t1.dest != t1_dst || c_t1.args.n != 0 || c_sk.dest != clat || !vr2_match_args(f, s, b1q, skip_side, c_sk.args, vmap) {
+            return 1;
+        }
+        if has_gt {
+            let ctr = if j == 0 {
+                tr_0
+            } else {
+                tr_1
+            };
+            let gti = ir::Ir::blocks()[cgt].first;
+            if gti < 0 || ir::Ir::insts()[gti].next >= 0 {
+                return 1;
+            }
+            let x_gt = ir::Ir::insts()[gti];
+            let gt_old_c = ir::at(ir::Ir::insts()[ir::Ir::blocks()[gt].last].args, 0);
+            if x_gt.op != ir::Op.Brif || x_gt.calls.n != 2 || ir::at(x_gt.args, 0) != r2_map(gt_old_c, fr.vbase, vmap) {
+                return 1;
+            }
+            let ct = ir::Ir::calls()[x_gt.calls.first + trap_side];
+            let cb = ir::Ir::calls()[x_gt.calls.first + (1 - trap_side)];
+            if ct.dest != ctr || ct.args.n != 0 || cb.dest != cb2 || cb.args.n != 0 {
+                return 1;
+            }
+            let trp = s.pos[trap - fr.bbase];
+            let t_tr = vr2_match_block(f, s, os, og, trp, ctr, vmap);
+            if t_tr < 0 || ir::Ir::insts()[t_tr].next >= 0 || ir::Ir::insts()[t_tr].op != ir::Op.Trap
+                || ir::Ir::insts()[t_tr].imm != s.recs[s.bstart[trp + 1] - 1].imm {
+                return 1;
+            }
+        }
+        let t_b2 = vr2_match_block(f, s, os, og, b2p, cb2, vmap);
+        if t_b2 < 0 || ir::Ir::insts()[t_b2].next >= 0 {
+            return 1;
+        }
+        let x_b2 = ir::Ir::insts()[t_b2];
+        if x_b2.op != ir::Op.Jump || ir::Ir::calls()[x_b2.calls.first].dest != clat || !vr2_match_args(f, s, b2q, 0, ir::Ir::calls()[x_b2.calls.first].args, vmap) {
+            return 1;
+        }
+        let clps = ir::Ir::blocks()[clat].params;
+        if clps.n != lps.n {
+            return 1;
+        }
+        for k in 0..lps.n {
+            if ir::ty_of(ir::at(clps, k)) != ir::ty_of(ir::at(lps, k)) {
+                return 1;
+            }
+            vmap[ir::at(lps, k) - fr.vbase] = ir::at(clps, k);
+        }
+        let t_l = vr2_match_block(f, s, os, og, lp, clat, vmap);
+        if t_l < 0 || ir::Ir::insts()[t_l].next >= 0 {
+            return 1;
+        }
+        let x_l = ir::Ir::insts()[t_l];
+        if x_l.op != ir::Op.Jump {
+            return 1;
+        }
+        let lc = ir::Ir::calls()[x_l.calls.first];
+        if j == 0 {
+            if lc.dest != b1_1 || lc.args.n != 0 {
+                return 1;
+            }
+            let a0 = snap_call_start(s, lq, 0);
+            env.clear();
+            for k in 0..ps.n {
+                env.push(r2_map(s.ops[a0 + k] + fr.vbase, fr.vbase, vmap));
+            }
+        } else if lc.dest != h2 || !vr2_match_args(f, s, lq, 0, lc.args, vmap) {
+            return 1;
+        }
+    }
+    return 0;
+}

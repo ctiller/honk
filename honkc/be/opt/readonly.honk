@@ -1,0 +1,146 @@
+// Module-level ReadOnly inference: greatest fixpoint over defined functions.
+// A defined function is ReadOnly when it has no CallIndirect, ReturnExit,
+// try-call, or returns-twice call, every Store targets an in-bounds byte
+// range of one of its own StackAddr slots, and every returning Call or
+// ReturnCall targets a ReadOnly or ReadNone function (calls to gs_abort in
+// a Trap block never return). Attached at Tier.Proven so CSE, LICM, and
+// wcache can keep loads live across read-only callees.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.ir.ir;
+import be.ir.facts;
+import .util;
+import .hoist;
+import .tops_args;
+
+fn store_to_own_slot(f: i64, x: ir::Inst) -> bool / { ir::Ir } {
+    if x.size <= 0 || !small(x.imm) {
+        return false;
+    }
+    let fr = ir::Ir::funcs()[f];
+    let r, off = mem_root(ir::at(x.args, 1));
+    let k, sl, si = root_kind(r);
+    if k != 1 || sl < fr.sbase || sl >= fr.sbase + fr.nslots {
+        return false;
+    }
+    let lo = off + x.imm + si;
+    return lo >= 0 && lo + x.size <= ir::Ir::slots()[sl].size;
+}
+
+fn is_abort_helper(name: const u8[:]) -> bool {
+    return name == "gs_abort" || name == "gs_abort_msg" || name == "gs_ovf" || name == "gs_idxfail"
+        || name == "gs_divfail" || name == "gs_castfail" || name == "gs_checkfail"
+        || name == "gs_checkfail_msg" || name == "gs_contract_fail"
+        || name == "gs_stack_overflow" || name == "gs_exit";
+}
+
+fn is_abort_in_trap(b: i64, x: ir::Inst) -> bool / { ir::Ir } {
+    if x.op != ir::Op.Call || x.ref < 0 || x.ref >= ir::Ir::funcs().len {
+        return false;
+    }
+    let last = ir::Ir::blocks()[b].last;
+    if last < 0 || ir::Ir::insts()[last].op != ir::Op.Trap {
+        return false;
+    }
+    return is_abort_helper(ir::name_of(ir::Ir::funcs()[x.ref].name));
+}
+
+// Local (intraprocedural) check for function f, recording its returning
+// callees into callees.
+fn local_readonly(f: i64, is_caught: bool, callees: i64[>..<]&) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !fr.has_body || ir::uses_exits(f) || has_returns_twice(f) {
+        return false;
+    }
+    let nf = ir::Ir::funcs().len;
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if x.op == ir::Op.CallIndirect || x.op == ir::Op.ReturnExit {
+                return false;
+            }
+            if is_caught && (x.op == ir::Op.StackCheck || x.op == ir::Op.Trap || x.op == ir::Op.Trapz || x.op == ir::Op.Trapnz) {
+                return false;
+            }
+            if x.op == ir::Op.Store {
+                if !store_to_own_slot(f, x) {
+                    return false;
+                }
+            } else if x.op == ir::Op.Call || x.op == ir::Op.ReturnCall {
+                if x.calls.n != 0 || x.ref < 0 || x.ref >= nf {
+                    return false;
+                }
+                if is_caught || !is_abort_in_trap(b, x) {
+                    callees.push(x.ref);
+                }
+            }
+            i = x.next;
+        }
+    }
+    return true;
+}
+
+fn infer_readonly(cfg: Config) / { ir::Ir } {
+    if !cfg.facts || cfg.skip_mask != 0 {
+        return;
+    }
+    let is_caught = caught();
+    let nf = ir::Ir::funcs().len;
+    var ro: bool[>..<] = [];
+    var had: bool[>..<] = [];
+    var called: bool[>..<] = [];
+    var cstart: i64[>..<] = [];
+    var callees: i64[>..<] = [];
+    ro.resize(nf, false);
+    had.resize(nf, false);
+    called.resize(nf, false);
+    cstart.resize(nf + 1, 0);
+    for f in 0..nf {
+        let fr = ir::Ir::funcs()[f];
+        if fr.has_body {
+            for k in 0..fr.layout.n {
+                var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+                while i >= 0 {
+                    let x = ir::Ir::insts()[i];
+                    if x.op == ir::Op.Call && x.ref >= 0 && x.ref < nf {
+                        called[x.ref] = true;
+                    }
+                    i = x.next;
+                }
+            }
+        }
+        cstart[f] = callees.len;
+        if ir::has_func_fact(f, ir::FactKind.ReadOnly, -1, cfg.min)
+            || ir::has_func_fact(f, ir::FactKind.ReadNone, -1, cfg.min) {
+            ro[f] = true;
+            had[f] = true;
+        } else if local_readonly(f, is_caught, callees) {
+            ro[f] = true;
+        }
+    }
+    cstart[nf] = callees.len;
+    var changed = true;
+    while changed {
+        changed = false;
+        for f in 0..nf {
+            if !ro[f] || had[f] {
+                continue;
+            }
+            for k in cstart[f]..cstart[f + 1] {
+                if !ro[callees[k]] {
+                    ro[f] = false;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+    for f in 0..nf {
+        if ro[f] && !had[f] && called[f] {
+            ir::func_fact(f, ir::FactKind.ReadOnly, ir::Tier.Proven, 0);
+        }
+    }
+}
