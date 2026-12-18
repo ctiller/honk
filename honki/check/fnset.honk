@@ -189,9 +189,9 @@ fn block_fn(g: Prog&, a: hast::Ast&, src: const u8[:], stmts: hast::List, tok: i
 }
 
 // The declaration of the nested function the name at tok means, called
-// with n arguments (below zero: passed, not called), where no check has
-// resolved it: of the innermost block around it declaring one; -1 if it
-// means none.
+// with n arguments (below zero: passed, not called): of the innermost
+// block around it declaring one, the one its check picks where several
+// take n; -1 if it means none.
 fn named_decl(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64, n: i64) -> i64 {
     let p = a.toks[tok].pos;
     let t = top_at(g, a, p);
@@ -216,7 +216,117 @@ fn named_decl(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64, n: i64) -> i6
             _ => {},
         }
     }
-    return d;
+    if d < 0 || n < 0 || !overloaded(g, a, src, best, tok, n) {
+        return d;
+    }
+    // (its arguments' types pick, §7.1: what checking the call picked)
+    let k = picked(g, a, src, tok);
+    return if k >= 0 {
+        g.fns[k].decl
+    } else {
+        d
+    };
+}
+
+// Whether block b declares more than one function in scope by the name at
+// tok taking n arguments.
+fn overloaded(g: Prog&, a: hast::Ast&, src: const u8[:], b: i64, tok: i64, n: i64) -> bool {
+    var stmts = hast::List { first: 0, n: 0 };
+    match a.nodes[b].e {
+        Block x => {
+            stmts = x.stmts;
+        },
+        _ => {},
+    }
+    var found = 0;
+    for i in 0..stmts.n {
+        match a.nodes[hast::at(a, stmts, i)].e {
+            DeclStmt d => {
+                match a.decls[d.decl].d {
+                    Fn x => {
+                        if x.f.name.tok >= 0 && x.f.params.n == n && same_name(a, src, x.f.name.tok, tok) && decl_hides(g, a, src, d.decl, tok, a.toks[tok].pos) {
+                            found++;
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    return found > 1;
+}
+
+// The function that the call whose callee is the name at tok picked of an
+// overload set (its template, if generic): the nested function around it
+// is checked first, if it was not. -1 while that is being checked and has
+// not come to the call.
+fn picked(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64) -> i64 {
+    let k = call_picked(g, a, tok);
+    if k >= 0 {
+        return k;
+    }
+    let p = a.toks[tok].pos;
+    var f = -1;
+    for j in 0..g.fns.len {
+        let c = g.fns[j];
+        if c.outer < 0 || c.blk >= 0 || c.generic || c.tmpl >= 0 || c.decl < 0 || p < a.decls[c.decl].pos || p >= a.decls[c.decl].end {
+            continue;
+        }
+        if f < 0 || a.decls[c.decl].pos >= a.decls[g.fns[f].decl].pos {
+            f = j;
+        }
+    }
+    if f < 0 || g.fns[f].infer == INFER_DONE || g.fns[f].infer == INFER_CHECKING || failed(g) {
+        return -1;
+    }
+    // (once: a recursive call met in f's own check asks about f again)
+    for b in g.picking {
+        if b == f {
+            return -1;
+        }
+    }
+    // (with the state of the walk that asks set aside: what calls in its body
+    // leave on Prog.nsbuf is none of that walk's)
+    let depth = g.an_depth;
+    let mark = g.nsbuf.len;
+    g.an_depth = 0;
+    let busy = g.picking.len;
+    g.picking.push(f);
+    infer_result(g, a, src, -1, f);
+    g.picking.resize(busy);
+    g.an_depth = depth;
+    g.nsbuf.resize(mark);
+    return call_picked(g, a, tok);
+}
+
+// What the last checked call whose callee is the name at tok called.
+fn call_picked(g: Prog&, a: hast::Ast&, tok: i64) -> i64 {
+    var e = g.nres.len - 1;
+    while e >= 0 {
+        if g.nres[e] == R_FN && g.naux[e] >= 0 {
+            match a.nodes[e].e {
+                Call c => {
+                    match a.nodes[c.callee].e {
+                        Ident q => {
+                            if q.name.tok == tok {
+                                let k = g.naux[e];
+                                return if g.fns[k].tmpl >= 0 {
+                                    g.fns[k].tmpl
+                                } else {
+                                    k
+                                };
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+        }
+        e--;
+    }
+    return -1;
 }
 
 // Whether function f is what the name at tok, whose nested declaration is
@@ -267,6 +377,13 @@ fn push_named(g: Prog&, a: hast::Ast&, src: const u8[:], nf: i64, tok: i64, n: i
         }
         if n >= 0 {
             push_beyond(g, a, nf, k);
+            // (a recursive call met before its check comes to this one: any
+            // of the set it may pick)
+            for m in g.fns[k].dset..g.fns.len {
+                if m != k && set_mate(g, a, src, k, m) && g.fns[m].n == n && in_scope_at(g, a, src, m, tok) && call_picked(g, a, tok) < 0 {
+                    push_beyond(g, a, nf, m);
+                }
+            }
             return;
         }
         // (passed: the set it is of)
@@ -279,15 +396,39 @@ fn push_named(g: Prog&, a: hast::Ast&, src: const u8[:], nf: i64, tok: i64, n: i
     }
 }
 
+// The same, of the functions the name at tok means, passed in nf's body,
+// unless a local or a parameter hides them there.
+fn push_passed(g: Prog&, a: hast::Ast&, src: const u8[:], nf: i64, tok: i64) {
+    let pos = a.toks[tok].pos;
+    let t = top_at(g, a, pos);
+    let d = named_decl(g, a, src, tok, -1);
+    if t < 0 || d < 0 {
+        return;
+    }
+    // (from the function on, or from nf where it is written after it)
+    let own = a.decls[g.fns[nf].decl];
+    let lo = if a.decls[d].pos >= own.end {
+        own.pos
+    } else {
+        a.decls[d].pos
+    };
+    if shadowed_at(g, a, src, t, lo, pos, tok, false) {
+        return;
+    }
+    push_named(g, a, src, nf, tok, -1);
+}
+
 // Pushes on Prog.nsbuf the other nested functions call k, in nested
 // function nf's body, calls (the first called of them) or passes on
 // (§7.5, §7.6), by what the names mean there.
 fn push_body_calls(g: Prog&, a: hast::Ast&, src: const u8[:], nf: i64, k: i64) -> i64 {
     var args = hast::List { first: 0, n: 0 };
+    var tyargs = args;
     var callee = -1;
     match a.nodes[k].e {
         Call c => {
             args = c.args;
+            tyargs = c.tyargs;
             callee = c.callee;
         },
         _ => {
@@ -315,22 +456,22 @@ fn push_body_calls(g: Prog&, a: hast::Ast&, src: const u8[:], nf: i64, k: i64) -
         _ => {},
     }
     let called = g.nsbuf.len - m;
-    let t = top_at(g, a, a.nodes[k].pos);
-    let fi = g.fns[nf];
     for i in 0..args.n {
         match a.nodes[hast::at(a, args, i)].e {
             Ident q => {
-                if q.name.parts != 1 || q.name.global || t < 0 || shadowed_at(g, a, src, t, a.decls[fi.decl].pos, a.toks[q.name.tok].pos, q.name.tok) {
-                    continue;
+                if q.name.parts == 1 && !q.name.global {
+                    push_passed(g, a, src, nf, q.name.tok);
                 }
-                var own = false;
-                for p in 0..fi.n {
-                    if same_name(a, src, g.pinfo[fi.first + p].name, q.name.tok) {
-                        own = true;
-                    }
-                }
-                if !own {
-                    push_named(g, a, src, nf, q.name.tok, -1);
+            },
+            _ => {},
+        }
+    }
+    // (or as a type argument, `go<g>()`, §7.6)
+    for i in 0..tyargs.n {
+        match a.types[hast::at(a, tyargs, i)].t {
+            Named t => {
+                if t.name.parts == 1 && !t.name.global && t.args.n == 0 {
+                    push_passed(g, a, src, nf, t.name.tok);
                 }
             },
             _ => {},

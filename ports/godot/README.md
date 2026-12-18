@@ -7,9 +7,9 @@ list supported features, comparison results and limits.
 
 * [SceneTree](scene.honk), [live names and paths](scene_names.honk),
   [Node2D](node_2d.honk), [world transforms](world.honk),
-  [recorded drawings](scene_draw.honk) and [frame traversal](tree.honk)
+  [drawings](scene_draw.honk) and [frame traversal](tree.honk)
 * [Node3D](node_3d.honk), [Transform3D and Basis](transform_3d.honk), [Euler angles](euler.honk),
-  [3D scene properties](spatial_text.honk) and [world transforms and edits](spatial_tree.honk)
+  [3D properties](spatial_text.honk) and [transforms and edits](spatial_tree.honk)
 * [Camera3D projections, frusta and picking rays](camera_3d.honk)
 * [Camera3D selection](camera_selection.honk) and [viewport registration order](viewport_nodes.honk)
 * [Flat environments](../../docs/status/godot_environment.md), [selection and lighting](mesh_environment.honk),
@@ -49,9 +49,9 @@ list supported features, comparison results and limits.
   [live edits](scene_polygon.honk) and [property traces](polygon_trace.honk)
 * [Line2D strokes, caps and joins](line.honk), [live edits](scene_line.honk),
   [stroke traces](line_trace.honk), [mesh storage](mesh_pool.honk) and [mesh comparisons](mesh_cases.py)
-* [Shared gradient and curve edits](scene_resources.honk), [control points](curve_edit.honk)
+* [Shared gradient and curve edits](scene_resources.honk), [points](curve_edit.honk)
   and [resource traces](resource_trace.honk)
-* [Gradient textures](gradient_texture.honk) and [texture generation during loading](gradient_texture_text.honk)
+* [Gradient textures](gradient_texture.honk) and [texture loading](gradient_texture_text.honk)
 * [Curve sampling and baking](curve.honk) and [width curve loader](curve_text.honk)
 * [Gradient sampling and color math](gradient.honk), [stop ordering](gradient_sort.honk)
   and [gradient loader](gradient_text.honk)
@@ -59,15 +59,19 @@ list supported features, comparison results and limits.
 * [DirectionalLight2D](directional.honk), [PointLight2D](point_light.honk), [canvas shaders](shaders.honk),
   [channel packing](normal_map.honk), [normal math](normal_math.honk), [Blinn highlights](specular_math.honk),
   [lighting comparisons](lighting_cases.py) and [scope](../../docs/status/canvas_lighting.md)
-* [Control and ColorRect](control.honk), [layout traversal](control_layout.honk), [property loader](control_text.honk),
-  [viewport clipping](clipping.honk), [layout traces](control_trace.honk) and [UI comparisons](control_cases.py)
-* [TextureRect sizing and drawing](texture_rect.honk), [live texture changes](scene_texture.honk),
+* [Control and ColorRect](control.honk), [layout](control_layout.honk), [property loader](control_text.honk),
+  [clipping](clipping.honk), [layout traces](control_trace.honk) and [UI comparisons](control_cases.py)
+* [Container layout](container_layout.honk), [tests](container_test.honk), [cases](container_cases.py)
+* [AspectRatioContainer tests](aspect_test.honk), [cases](aspect_cases.py)
+* [Grid layout](grid_layout.honk), [tests](grid_test.honk), [cases](grid_cases.py)
+* [Box layout](box_layout.honk), [size notifications](layout_queue.honk), [tests](box_test.honk), [cases](box_cases.py)
+* [TextureRect](texture_rect.honk), [live texture changes](scene_texture.honk),
   [replacement cases](texture_cases.py) and [atlas tile sampling](shaders.honk)
 * [NinePatchRect](nine_patch.honk), [panel comparisons](texture_cases.py)
-  and [control status](../../docs/status/canvas_controls.md)
+  and [status](../../docs/status/canvas_controls.md)
 * [CanvasItemMaterial examples](fixtures/material) and [Vulkan blend pipelines](../../stdlib/std/graphics/vulkan/pipeline.honk)
-* [Camera2D view, limits and snapping](camera.honk)
-* [Transform math capability and host handler](transform_math.honk)
+* [Camera2D](camera.honk)
+* [Transform math](transform_math.honk)
 * [AnimatedSprite2D playback](animation.honk) and [SpriteFrames loader](sprite_frames_text.honk)
 * [AtlasTexture regions](atlas.honk) and [texture reference loader](texture_text.honk)
 * [CanvasTexture and item samplers](scene_sampler.honk), [sampler traces](sampling_trace.honk)
@@ -88,7 +92,7 @@ at `build/honkc-graphics-pipe.exe`. The mesh comparison used the working tree's
 standard library and `honkc` with SHA-256 prefix `811dc729a4b24d34`.
 
 ```powershell
-foreach ($test in 'tree','scene','png','loader','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail','diffuse','clearcoat','environment') {
+foreach ($test in 'tree','scene','png','loader','container','aspect','grid','box','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail','diffuse','clearcoat','environment') {
     build/honkc-graphics-pipe.exe run "ports/godot/${test}_test.honk"
 }
 py ports/godot/fingerprint.py --honkc build/honkc-graphics-pipe.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe

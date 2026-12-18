@@ -41,6 +41,66 @@ which the owner intersects again on its second visit. Scissors rounded
 outside the viewport leave the canvas's previous scissor active.
 Drawings missing the viewport cannot change it. Border contact counts.
 
+## Containers
+
+[CenterContainer and MarginContainer](../../ports/godot/container_layout.honk)
+fit visible direct Control children. CenterContainer centers their bounded
+minimum sizes, rounding down. With `use_top_left` the center is the local
+origin and children contribute no minimum. MarginContainer accepts signed
+`theme_override_constants/margin_*` values for left, top, right and bottom.
+Non-filling children take their desired size within the available span
+and their bounds. Size flags align them at the start, center or end.
+Horizontal alignment follows the container's direction. Containers propagate maximum
+sizes by default. Set `propagate_maximum_size` to override the default.
+At initial entry, children see the outer maximum before theme margins
+apply. A live margin change moves children but leaves their inherited
+limit in place until another maximum update. Hidden controls can keep
+their old rectangles until shown or notified of a parent resize.
+
+[BoxContainer, HBoxContainer and VBoxContainer](../../ports/godot/box_layout.honk)
+place children in a row or column. The default gap is four pixels.
+Rows reverse placement in right-to-left layouts. Expanding children share
+space by `size_flags_stretch_ratio`. A child reaching a bound keeps that
+size while the others divide the remainder. With maximum propagation,
+each child first sees the full limit and then the remaining space in
+placement order. [Deferred reads](../../ports/godot/layout_queue.honk)
+compare the latest sizes with the last reported values.
+
+[AspectRatioContainer](../../ports/godot/container_layout.honk) accepts
+positive ratios. Its default is a centered square fitted inside the
+parent area. Width or height can determine scale, or the child can
+fit inside or cover the area. Each axis then grows to at least the
+child's bounded minimum, even if that changes the ratio. Horizontal
+alignment mirrors in right-to-left layouts. Proportional fit modes on
+TextureRect contribute to the minimum but skip fitting. Changes to
+`aspect_ratio`, `aspect_mode` and `aspect_alignment` queue a deferred sort.
+
+[GridContainer](../../ports/godot/grid_layout.honk) fills rows in child
+order, skipping hidden children and reversing columns in right-to-left
+layouts. Each column or row takes the largest of its children's bounded
+minimums, truncated to pixels. Expanding tracks share space equally
+regardless of stretch ratio. Minimums take priority, then maximums.
+Unused columns share spare width without adding gaps. A row capped at
+its maximum advances by its minimum, even when that overlaps the next row.
+The full assigned height counts against the inherited limit.
+
+Set `columns` to a positive 32-bit integer. Changes take effect at the
+deferred sort. Horizontal and vertical gaps default to four pixels.
+Use `theme_override_constants/h_separation` and `v_separation` in scenes
+or `override_grid_gap` with axis 0 or 1 for live theme assignments.
+
+For live edits, pass updated settings to `apply_control` and call
+`layout_controls`. Use `override_margin` on those settings for a theme
+assignment or `override_separation` for the signed box gap. Repeating
+a theme assignment schedules a sort. Box alignment changes and
+`set_box_vertical` on BoxContainer sort during `layout_controls`.
+Stretch edits wait for the deferred sort. A sub-tolerance ColorRect
+resize can retain the previous drawing until the next redraw.
+Call `flush_minimums` before querying sorted rectangles.
+`render_scene` does this automatically. Sorting resets child anchors,
+rotation and scale. Immutable snapshots alone cannot drain deferred edits.
+No other containers, theme resources or recursive TextureRect fit negotiation.
+
 ## TextureRect
 
 TextureRect supports seven stretch modes, six expand modes and flips.
@@ -51,7 +111,7 @@ edits. Detached controls retain a valid minimum
 or cache the first read until reentry.
 Atlas tiles wrap in the Honk fragment shader. As in
 Godot, these tiles ignore flips without margins and nonzero margins
-can distort tiling. Containers, locale lookup, themes and input are unsupported.
+can distort tiling.
 
 ## NinePatchRect
 
@@ -70,5 +130,13 @@ Collapsed or reversed source spans are device dependent.
 
 ## Results
 
-The 4,871 matching layout traces contain 14,614 control records.
-Coverage includes 2,879 TextureRect frames and 280 NinePatchRect frames.
+The 6,342 matching layout traces contain 21,377 control records.
+Coverage includes 2,879 TextureRect, 280 NinePatchRect and 1,416 container frames.
+The [grid cases](../../ports/godot/grid_cases.py) contribute 432 frames and
+2,628 records, [aspect ratio](../../ports/godot/aspect_cases.py) 112 frames and
+336 records, and [box layout](../../ports/godot/box_cases.py) 540 frames and
+2,448 records.
+On showing a box, an invalid minimum uses the full inherited limits
+before the next sort divides the space.
+A further 48 frames check cached ColorRect drawing across changes to
+clipping, pivot, anchors, texture filtering and repeat.
