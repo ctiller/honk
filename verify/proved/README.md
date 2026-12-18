@@ -91,7 +91,7 @@ join it with `step_decoded`, and add mutations of its encoder to
 
 ## Running
 
-`bash verify/proved/gate.sh` (needs `lean` 4.33 and a built `honk0`; about
+`bash verify/proved/gate.sh` (needs `lean` 4.33, a built `honk0` and a `honkc`; about
 45 minutes with mutations four at a time, `JOBS` sets how many): the
 proofs, 29,184 encodings compared, and mutations that must each fail at
 the proof: fifteen miscompiles in the encoder's source, fourteen wrong

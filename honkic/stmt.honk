@@ -1,0 +1,718 @@
+// Statements as the lines of a `do` block. A `while` is a `for` over
+// Honk.whileTurns that ends in Abort.fuel if they run out.
+namespace hic;
+import std;
+import .package;
+import .types;
+import .work;
+import .expr;
+import .value;
+import .constant;
+
+fn stmt(w: Work&, s: i64) {
+    let reads = w.reads.len;
+    statement(w, s);
+    w.reads.resize(reads);
+}
+
+fn statement(w: Work&, s: i64) {
+    let n = node(s);
+    // what the statement reads is in a line before it changes anything
+    let reads = w.reads.len;
+    match n.e {
+        VarDecl x => {
+            if x.rebind {
+                unread(n.pos, "a reference bound by `.=`");
+            }
+            if x.inits.n > 1 {
+                unread(n.pos, "a declaration with several values");
+            }
+            let init = if x.inits.n == 1 {
+                kid(x.inits, 0)
+            } else {
+                NONE
+            };
+            if x.names.n > 1 {
+                declare_each(w, n.pos, x.names, x.ty, init);
+            } else {
+                declare_one(w, n.pos, kid(x.names, 0), x.ty, init, x.kind == hast::DeclKind.Let);
+            }
+        },
+        Assign x => {
+            if x.evid >= 0 {
+                unread(n.pos, "evidence on an assignment");
+            }
+            if x.lhs.n > 1 {
+                assign_each(w, n.pos, x.lhs, kid(x.rhs, 0));
+            } else if x.rhs.n != 1 {
+                unread(n.pos, "an assignment of several values");
+            } else {
+                let target = kid(x.lhs, 0);
+                let v = assigned(w, n.pos, x.op, target, kid(x.rhs, 0), NONE);
+                w.reads.resize(reads);
+                store(w, target, v.code);
+            }
+        },
+        IncDec x => {
+            if x.evid >= 0 {
+                unread(n.pos, "evidence on an assignment");
+            }
+            let v = assigned(w, n.pos, x.op, x.lhs, -1, NONE);
+            w.reads.resize(reads);
+            store(w, x.lhs, v.code);
+        },
+        If x => {
+            if has_value(s) {
+                unread(n.pos, "an if with values that is not its block's last");
+            }
+            let c = condition(w, x.cond);
+            w.reads.resize(reads);
+            if choose(w, c, x.then_b, x.else_b) {
+                return;
+            }
+            emit(w, f"if {txt(w, c.code)} then");
+            write_block(w, x.then_b, false);
+            if x.else_b >= 0 && !is_empty(x.else_b) {
+                emit(w, "else");
+                write_block(w, x.else_b, false);
+            }
+        },
+        While x => {
+            while_loop(w, x.cond, x.body);
+        },
+        For x => {
+            if x.by_ref || x.var_ty >= 0 || x.idx >= 0 {
+                unread(n.pos, "a for that binds more than its element's value");
+            }
+            for_loop(w, x.name, x.iter, x.body);
+        },
+        Assert x => {
+            assertion(w, x.expr, x.evid);
+        },
+        Return x => {
+            if x.from.tok >= 0 {
+                unread(n.pos, "a return from an outer function");
+            }
+            returned(w, n.pos, x.vals, NONE);
+        },
+        Break x => {
+            if x.val >= 0 {
+                unread(n.pos, "a break with a value");
+            }
+            if !w.frame.in_loop {
+                refuse(n.pos, "finds a break outside a loop");
+            }
+            if w.frame.done.n > 0 {
+                emit(w, f"{txt(w, w.frame.done)} := true");
+            }
+            emit(w, "break");
+        },
+        Continue => {
+            emit(w, "continue");
+        },
+        Match x => {
+            let c = scrutinized(w, x.scrutinee);
+            w.reads.resize(reads);
+            emit(w, f"match {txt(w, c.code)} with");
+            for i in 0..x.arms.n {
+                let scope = w.locals.len;
+                let a = kid(x.arms, i);
+                emit(w, txt(w, arm_head(w, ty(c.ty).a, a)));
+                write_block(w, Package::tree().arms[a].body, true);
+                w.locals.resize(scope);
+            }
+        },
+        _ => {
+            effect_of(w, s);
+        },
+    }
+}
+
+// An expression evaluated for what it does: a call, or a conditional whose
+// branches end in calls.
+fn effect_of(w: Work&, s: i64) {
+    let n = node(s);
+    match n.e {
+        Call x => {
+            match node(x.callee).e {
+                Dot d => {
+                    if word(d.name) == "push" && x.tyargs.n == 0 && x.trailing < 0 && x.args.n == 1 {
+                        push(w, n.pos, d.obj, kid(x.args, 0));
+                        return;
+                    }
+                },
+                _ => {},
+            }
+            let _ = call(w, s);
+        },
+        If,
+        Match => {
+            let _ = ex(w, s, NONE);
+        },
+        _ => {
+            unread(n.pos, f"{expr_form(n.e)} as a statement");
+        },
+    }
+}
+
+// `a.push(v);`
+fn push(w: Work&, pos: i64, obj: i64, value: i64) {
+    let reads = w.reads.len;
+    let a = ex(w, obj, NONE);
+    if ty(a.ty).k != TyKind.Vec || ty(a.ty).b != 0 {
+        refuse(pos, f"cannot push on {honk_type(a.ty)}");
+    }
+    holds_indexes(w, obj);
+    let v = coerce(w, value, ty(a.ty).a);
+    let longer = say(w, f"({txt(w, a.code)}.push {txt(w, v.code)})");
+    w.reads.resize(reads);
+    store(w, obj, longer);
+}
+
+// The statements of a block one step in. `arm`: a match arm's, which may
+// end in an expression evaluated for what it does.
+fn write_block(w: Work&, b: i64, arm: bool) {
+    let body = body_of(b);
+    let mark = w.lines.len;
+    let scope = w.locals.len;
+    w.frame.depth++;
+    for i in 0..body.stmts.n {
+        stmt(w, kid(body.stmts, i));
+    }
+    if body.tail >= 0 {
+        if !has_value(body.tail) {
+            if arm && body.tail == b {
+                unread(node(b).pos, "a statement as a match's arm");
+            }
+            stmt(w, body.tail);
+        } else if arm {
+            effect_of(w, body.tail);
+        } else {
+            unread(node(body.tail).pos, "a block that ends in a value here");
+        }
+    }
+    if w.lines.len == mark {
+        emit(w, "pure ()");
+    }
+    w.frame.depth--;
+    w.locals.resize(scope);
+}
+
+fn is_empty(b: i64) -> bool {
+    let body = body_of(b);
+    return body.stmts.n == 0 && body.tail < 0;
+}
+
+// --- names and places ----------------------------------------------------------------
+
+fn declare_one(w: Work&, pos: i64, name: i64, t: i64, init: i64, is_let: bool) {
+    let want = if t >= 0 {
+        resolve(w, t)
+    } else {
+        NONE
+    };
+    if init < 0 && want < 0 {
+        unread(pos, "a variable with neither a type nor a value");
+    }
+    let v = if init < 0 {
+        term(w, want, "default")
+    } else if want >= 0 {
+        coerce(w, init, want)
+    } else {
+        ex(w, init, NONE)
+    };
+    if word(name) == "_" {
+        return;
+    }
+    if ty(v.ty).k == TyKind.Vec && ty(v.ty).b != 0 {
+        unread(pos, "a variable that is a slice");
+    }
+    // (a literal above i64's values is a u64 for good, §6.2)
+    let adapts = is_let && want < 0 && is_int(v.ty) && !names_variable(w, init) && !(v.ty == U64 && is_constant(init));
+    if adapts && v.ty != I64 {
+        unread(pos, f"an untyped constant of type {honk_type(v.ty)}");
+    }
+    let lean = declare_local(w, name, v.ty);
+    w.locals[w.locals.len - 1].adapts = adapts;
+    emit(w, f"let mut {txt(w, lean)} : {lean_type(v.ty)} := {txt(w, v.code)}");
+}
+
+// Whether a local that is no constant stands in e. A `let` without a type
+// whose value has none is a named constant, which takes the type of each
+// use (scalars §3.1); a `var` is an i64 unless it must fit in less
+// (§4.4), which widen refuses.
+fn names_variable(w: const Work&, e: i64) -> bool {
+    let toks = tokens_of(e);
+    for i in toks.first..toks.first + toks.n {
+        let l = local(w, word(i));
+        if l >= 0 && !w.locals[l].adapts && Package::tree().toks[i - 1].kind != htok::Kind.Dot {
+            return true;
+        }
+    }
+    return false;
+}
+
+// `let a, b = f(...);`: each name takes one of the call's results.
+fn declare_each(w: Work&, pos: i64, names: hast::List, t: i64, init: i64) {
+    if t >= 0 || init < 0 {
+        unread(pos, "several names declared with a type or without a value");
+    }
+    let r = call(w, init);
+    if r.n != names.n {
+        refuse(pos, f"finds {names.n} names for {r.n} results");
+    }
+    for i in 0..names.n {
+        if word(kid(names, i)) != "_" {
+            let v = w.results[r.first + i];
+            let lean = declare_local(w, kid(names, i), v.ty);
+            emit(w, f"let mut {txt(w, lean)} := {txt(w, v.code)}");
+        }
+    }
+}
+
+// `a, b = f(...);`
+fn assign_each(w: Work&, pos: i64, targets: hast::List, value: i64) {
+    // the places are resolved first, as in assigned
+    let reads = w.reads.len;
+    for i in 0..targets.n {
+        let target = kid(targets, i);
+        for k in 0..i {
+            let name = root_of(kid(targets, k));
+            if name >= 0 && index_mentions(target, name) {
+                unread(pos, f"a place whose index an earlier place of the assignment changes ({word(name)})");
+            }
+        }
+        if has_index(target) {
+            ex(w, target, NONE);
+            holds_indexes(w, target);
+        }
+    }
+    let r = call(w, value);
+    w.reads.resize(reads);
+    if r.n != targets.n {
+        refuse(pos, f"finds {targets.n} places for {r.n} results");
+    }
+    for i in 0..targets.n {
+        let target = kid(targets, i);
+        let v = fit(w, w.results[r.first + i], type_of(w, target), pos);
+        store(w, target, v.code);
+    }
+}
+
+// v at type `want`: an integer widened, anything else of that very type.
+fn fit(w: Work&, v: Term, want: i64, pos: i64) -> Term {
+    if is_int(v.ty) && is_int(want) {
+        return widen(w, v, want, pos);
+    }
+    if !alike(v.ty, want) {
+        return refuse<Term>(pos, f"expected {honk_type(want)}, found {honk_type(v.ty)}");
+    }
+    return v;
+}
+
+// The operator of a compound assignment, `++` or `--`.
+fn base_op(op: htok::Kind) -> htok::Kind {
+    return match op {
+        PlusEq,
+        Inc => htok::Kind.Plus,
+        MinusEq,
+        Dec => htok::Kind.Minus,
+        MulEq => htok::Kind.Mul,
+        DivEq => htok::Kind.Div,
+        ModEq => htok::Kind.Mod,
+        AndEq => htok::Kind.BitAnd,
+        OrEq => htok::Kind.BitOr,
+        XorEq => htok::Kind.Xor,
+        ShlEq => htok::Kind.Shl,
+        ShrEq => htok::Kind.Shr,
+        _ => op,
+    };
+}
+
+// Whether a line written since `mark` may end in a Check.
+fn may_abort(w: const Work&, mark: i64) -> bool {
+    for i in mark..w.lines.len {
+        if std::find(txt(w, w.lines[i]), "←") >= 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+// What `target op rhs` leaves in target; rhs is -1 for `++` and `--`. `t`
+// is target's type where the caller knows it. An assignment resolves its
+// target first (language §2.5), so the target's indexes are checked, by
+// reading it, before a value that may end in another Check.
+fn assigned(w: Work&, pos: i64, op: htok::Kind, target: i64, rhs: i64, t: i64) -> Term {
+    if op == htok::Kind.Assign {
+        let want = if t >= 0 {
+            t
+        } else {
+            type_of(w, target)
+        };
+        if !has_index(target) {
+            return coerce(w, rhs, want);
+        }
+        let mark = w.lines.len;
+        let reads = w.reads.len;
+        let v = coerce(w, rhs, want);
+        if !may_abort(w, mark) {
+            return v;
+        }
+        w.lines.resize(mark);
+        w.reads.resize(reads);
+        ex(w, target, NONE);
+        holds_indexes(w, target);
+        return coerce(w, rhs, want);
+    }
+    if arith(base_op(op)).len == 0 {
+        return unread<Term>(pos, f"the assignment `{htok::name(op)}`");
+    }
+    let old = ex(w, target, NONE);
+    holds_indexes(w, target);
+    let hint = if is_int(old.ty) {
+        old.ty
+    } else {
+        NONE
+    };
+    let y = if rhs >= 0 {
+        ex(w, rhs, hint)
+    } else {
+        literal(w, if hint >= 0 {
+            hint
+        } else {
+            I64
+        }, 1, false)
+    };
+    let v = combine(w, pos, base_op(op), old, y);
+    let want = if t >= 0 {
+        t
+    } else {
+        type_of(w, target)
+    };
+    return widen(w, v, want, pos);
+}
+
+// Writes `value` to the place e names: a whole variable is assigned, with
+// the one part changed.
+fn store(w: Work&, e: i64, value: Span) {
+    let reads = w.reads.len;
+    let outer = w.frame.storing;
+    w.frame.storing = true;
+    store_part(w, e, value, reads);
+    w.frame.storing = outer;
+    w.reads.resize(reads);
+}
+
+// `reads`: how many of w.reads were there before the place's own.
+fn store_part(w: Work&, e: i64, value: Span, reads: i64) {
+    let n = node(e);
+    match n.e {
+        Ident x => {
+            let l = local_named(w, x.name);
+            if l < 0 {
+                refuse(n.pos, f"cannot assign to {word(used(x.name))}");
+            }
+            changes(w, n.pos, l, reads);
+            emit(w, f"{txt(w, w.locals[l].lean)} := {txt(w, value)}");
+        },
+        Dot x => {
+            let c = ex(w, x.obj, NONE);
+            let whole = say(w, f"{{ {txt(w, c.code)} with {lean_name(word(x.name))} := {txt(w, value)} }}");
+            store_part(w, x.obj, whole, reads);
+        },
+        Index x => {
+            let c = ex(w, x.obj, NONE);
+            if ty(c.ty).k == TyKind.Vec && ty(c.ty).b != 0 {
+                unread(n.pos, "an assignment through a slice");
+            }
+            let i = index_of(w, x.idx);
+            let f = if ty(c.ty).k == TyKind.Arr {
+                "setV"
+            } else {
+                "setA"
+            };
+            let v = bind(w, c.ty, f"Honk.{f} {txt(w, c.code)} {txt(w, i.code)} {txt(w, value)}");
+            store_part(w, x.obj, v.code, reads);
+        },
+        _ => {
+            unread(n.pos, "an assignment to this");
+        },
+    }
+}
+
+// An `if` whose blocks each only set one local, to a value that ends in no
+// Check, is that local taking one value or the other: a term, not a branch
+// of the computation. Whether it was.
+fn choose(w: Work&, c: Term, then_b: i64, else_b: i64) -> bool {
+    let then_s = only_stmt(then_b);
+    let other = else_b >= 0 && !is_empty(else_b);
+    if then_s < 0 || (other && only_stmt(else_b) < 0) {
+        return false;
+    }
+    let name = assigned_local(w, then_s);
+    if name < 0 {
+        return false;
+    }
+    let a = quiet(w, then_s, name);
+    if a.n == 0 {
+        return false;
+    }
+    var b = w.locals[name].lean;
+    if other {
+        let else_s = only_stmt(else_b);
+        if assigned_local(w, else_s) != name {
+            return false;
+        }
+        b = quiet(w, else_s, name);
+        if b.n == 0 {
+            return false;
+        }
+    }
+    changes(w, node(then_s).pos, name, w.reads.len);
+    emit(w, f"{txt(w, w.locals[name].lean)} := if {txt(w, c.code)} then {txt(w, a)} else {txt(w, b)}");
+    return true;
+}
+
+// A block's one statement, or -1.
+fn only_stmt(b: i64) -> i64 {
+    let body = body_of(b);
+    if body.stmts.n + (if body.tail >= 0 {
+        1
+    } else {
+        0
+    }) != 1 {
+        return -1;
+    }
+    return if body.tail >= 0 {
+        body.tail
+    } else {
+        kid(body.stmts, 0)
+    };
+}
+
+// The local that statement s assigns whole, or -1.
+fn assigned_local(w: Work&, s: i64) -> i64 {
+    let target = match node(s).e {
+        Assign x => if x.lhs.n == 1 && x.rhs.n == 1 && x.evid < 0 {
+            kid(x.lhs, 0)
+        } else {
+            -1
+        },
+        IncDec x => if x.evid < 0 {
+            x.lhs
+        } else {
+            -1
+        },
+        _ => -1,
+    };
+    if target < 0 || name_of(target).tok < 0 {
+        return -1;
+    }
+    return local_named(w, name_of(target));
+}
+
+// The value assignment s gives the local, or an empty span if it takes a
+// line to compute.
+fn quiet(w: Work&, s: i64, name: i64) -> Span {
+    let mark = w.lines.len;
+    let reads = w.reads.len;
+    let t = w.locals[name].ty;
+    let v = match node(s).e {
+        Assign x => assigned(w, node(s).pos, x.op, kid(x.lhs, 0), kid(x.rhs, 0), t),
+        IncDec x => assigned(w, node(s).pos, x.op, x.lhs, -1, t),
+        _ => unread<Term>(node(s).pos, "this assignment"),
+    };
+    let steps = w.lines.len > mark;
+    w.lines.resize(mark);
+    w.reads.resize(reads);
+    return if steps {
+        Span {}
+    } else {
+        v.code
+    };
+}
+
+// --- control --------------------------------------------------------------------------
+
+fn while_loop(w: Work&, cond: i64, body: i64) {
+    let done = fresh(w, "done");
+    emit(w, f"let mut {txt(w, done)} := false");
+    emit(w, "for _ in Honk.whileTurns do");
+    w.frame.depth++;
+    let reads = w.reads.len;
+    let c = condition(w, cond);
+    emit(w, f"if !{txt(w, c.code)} then");
+    emit(w, f"  {txt(w, done)} := true");
+    emit(w, "  break");
+    w.reads.resize(reads);
+    w.frame.depth--;
+    loop_body(w, done, body);
+    emit(w, f"if !{txt(w, done)} then");
+    emit(w, "  throw Honk.Abort.fuel");
+}
+
+fn loop_body(w: Work&, done: Span, body: i64) {
+    let outer = w.frame;
+    w.frame.in_loop = true;
+    w.frame.done = done;
+    write_block(w, body, false);
+    w.frame.in_loop = outer.in_loop;
+    w.frame.done = outer.done;
+}
+
+// `for x in lo..hi` and `for x in a`.
+fn for_loop(w: Work&, name: i64, iter: i64, body: i64) {
+    let scope = w.locals.len;
+    let reads = w.reads.len;
+    var over = -1;
+    match node(iter).e {
+        Range x => {
+            if x.lo < 0 || x.hi < 0 {
+                unread(node(iter).pos, "a range without both its ends");
+            }
+            let lo = range_end(w, x.lo);
+            let hi = range_end(w, x.hi);
+            let lean = declare_local(w, name, I64);
+            emit(w, f"for {txt(w, lean)} in Honk.irange {txt(w, lo.code)} {txt(w, hi.code)} do");
+        },
+        _ => {
+            let a = ex(w, iter, NONE);
+            let t = ty(a.ty);
+            if t.k != TyKind.Arr && t.k != TyKind.Vec {
+                refuse(node(iter).pos, f"does not translate a for over {honk_type(a.ty)}");
+            }
+            let root = root_of(iter);
+            over = if root < 0 {
+                -1
+            } else {
+                local(w, word(root))
+            };
+            let lean = declare_local(w, name, t.a);
+            emit(w, f"for {txt(w, lean)} in {txt(w, a.code)}{if t.k == TyKind.Arr { ".toArray" } else { "" }} do");
+        },
+    }
+    w.reads.resize(reads);
+    let outer = over >= 0 && w.locals[over].traversed;
+    if over >= 0 {
+        w.locals[over].traversed = true;
+    }
+    loop_body(w, Span {}, body);
+    if over >= 0 {
+        w.locals[over].traversed = outer;
+    }
+    w.locals.resize(scope);
+}
+
+// A range's end: an i64, since the loop's variable takes the type of both.
+fn range_end(w: Work&, e: i64) -> Term {
+    let v = ex(w, e, I64);
+    if v.ty != I64 {
+        return unread<Term>(node(e).pos, f"a range over {honk_type(v.ty)}");
+    }
+    return v;
+}
+
+// With `by { runtime_check(); }` a false assertion ends in Check::contract;
+// any other is ghost (proofs §4.1), read here only to refuse what honkic
+// cannot read.
+fn assertion(w: Work&, e: i64, evidence: i64) {
+    if evidence >= 0 && is_checked(evidence) {
+        let c = condition(w, e);
+        emit(w, f"if !{txt(w, c.code)} then");
+        emit(w, "  throw Honk.Abort.contract");
+        return;
+    }
+    let mark = w.lines.len;
+    let numbered = w.frame.numbered;
+    let _ = condition(w, e);
+    w.lines.resize(mark);
+    w.frame.numbered = numbered;
+}
+
+// Whether evidence checks at run time. Only a `by` block is read: a mark
+// and the short form `by f(x)` are refused.
+fn is_checked(evidence: i64) -> bool {
+    let n = node(evidence);
+    if Package::text()[n.pos] != '{' {
+        return unread<bool>(n.pos, "evidence other than a by block");
+    }
+    for i in 0..Package::tree().toks.len {
+        let t = Package::tree().toks[i];
+        if t.pos > n.pos && t.end <= n.end && word(i) == "runtime_check" {
+            return true;
+        }
+    }
+    return false;
+}
+
+// `return vals;`, or the expression `tail` that ends a function's body.
+fn returned(w: Work&, pos: i64, vals: hast::List, tail: i64) {
+    let rets = results_of(w.frame.entry);
+    let n = if tail >= 0 {
+        1
+    } else {
+        vals.n
+    };
+    let first = if tail >= 0 || n == 0 {
+        tail
+    } else {
+        kid(vals, 0)
+    };
+    let mark = w.terms.len;
+    if n == 1 && rets.n == 0 {
+        // the last expression of a function without results: evaluated, its
+        // value dropped
+        let _ = ex(w, first, NONE);
+    } else if n == 1 && rets.n > 1 {
+        // `return f(...);`: the call's results, each converted (§7.1)
+        let r = call(w, first);
+        if r.n != rets.n {
+            refuse(pos, f"finds {r.n} results returned where {rets.n} are declared");
+        }
+        for i in 0..rets.n {
+            let v = fit(w, w.results[r.first + i], resolved(kid(rets, i)), pos);
+            w.terms.push(v);
+        }
+    } else {
+        if n != rets.n {
+            refuse(pos, f"finds {n} values returned where {rets.n} are declared");
+        }
+        for i in 0..rets.n {
+            let v = coerce(w, if i == 0 {
+                first
+            } else {
+                kid(vals, i)
+            }, resolved(kid(rets, i)));
+            w.terms.push(v);
+        }
+    }
+    return_line(w, mark);
+    w.terms.resize(mark);
+}
+
+// Returns the terms from mark, then the parameters passed by writable
+// reference, as they now are.
+fn return_line(w: Work&, mark: i64) {
+    var out: u8[>..] = [];
+    var n = 0;
+    for i in mark..w.terms.len {
+        format(out, f"{if n > 0 { ", " } else { "" }}{txt(w, w.terms[i].code)}");
+        n++;
+    }
+    let params = params_of(w.frame.entry);
+    for i in 0..params.n {
+        let p = Package::tree().params[kid(params, i)];
+        if is_written(p) {
+            format(out, f"{if n > 0 { ", " } else { "" }}{txt(w, w.locals[w.frame.base + i].lean)}");
+            n++;
+        }
+    }
+    if n == 0 {
+        emit(w, "return ()");
+    } else if n == 1 {
+        emit(w, f"return {out}");
+    } else {
+        emit(w, f"return ({out})");
+    }
+}
