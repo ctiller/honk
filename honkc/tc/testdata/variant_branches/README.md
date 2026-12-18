@@ -37,6 +37,9 @@ such a reference.
 `reference_written`: `&w` written out, of a fixed-mode enum or of a
 reference to one, where the enum's variable mode goes.
 
+`reference_call_fields`: a call returning a reference to a variant, given
+where a fixed-mode enum field, payload or element goes.
+
 `mode_copy_*`: a variable-mode value, or a reference to one, where its enum's
 fixed mode goes is copied only by `copy` (§4.1): a call's result is taken
 as it is, but not as the value of a branch, a block or a body, as honki has
