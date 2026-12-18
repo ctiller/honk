@@ -24,6 +24,8 @@ own value, and every read and copy between the two uses each one's offsets.
 enum's value goes is the value it names (§4.1), in every place a value goes.
 `reference_calls` and `reference_block_copies`: the same for a call, a block,
 an `if` or a `match` whose value is such a reference.
+`reference_written`: `&w` written out, of a fixed-mode enum or of a
+reference to one, where the enum's variable mode goes.
 
 The runner checks honkc on each backend at -O0, -O1 and -O2. With
 `--honki <honki>` it also checks that honki prints each accepted case's
