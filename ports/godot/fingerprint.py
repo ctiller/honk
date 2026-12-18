@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import zlib
 if __package__:
+    from .container_cases import add_containers, check_containers, write_containers
     from .mixed_cases import add_mixed, check_mixed, write_mixed
     from .mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, add_mesh_edits, check_meshes
     from .trace_records import RECORD, camera_records, compare, playback_records, operations
@@ -21,6 +22,7 @@ if __package__:
     from .sprite_cases import add_sprite_cases, check_sprites, write_mask, check_picking
     from .nearest_cases import add_nearest_cases, check_nearest
 else:
+    from container_cases import add_containers, check_containers, write_containers
     from mixed_cases import add_mixed, check_mixed, write_mixed
     from mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, add_mesh_edits, check_meshes
     from trace_records import RECORD, camera_records, compare, playback_records, operations
@@ -69,6 +71,7 @@ def project(godot, work):
     write_maps(work, chunk)
     shutil.copytree(HERE / "fixtures", work, dirs_exist_ok=True)
     write_mixed(work)
+    write_containers(work)
     # Match --fixed-fps. Otherwise the timer sync adjusts early process
     # deltas to fit a non-integral number of physics ticks.
     (work / "project.godot").write_text('config_version=5\n[application]\nconfig/name="Honk parity"\n'
@@ -579,6 +582,7 @@ def cases():
     add_resource_cases(camera, playback, tick)
     add_material_cases(camera)
     add_control_cases(camera)
+    add_containers(camera)
     for keep in (0, 1):
         camera(f"motion reentry {keep}", 16, [
             ("reparent", 1, 2, keep), ("wait", 1, 0, 0),
@@ -643,6 +647,7 @@ def reference(godot, work, corpus, index, commands):
             if struct.unpack_from("<4f", data, 28) != (-2, -2, expected, expected):
                 raise AssertionError(f"wrong camera update count in {frame}")
     check_controls(corpus, views, ref, RECORD)
+    check_containers(corpus, views, ref, RECORD)
     check_textures(corpus, views, ref, RECORD)
     check_sprites(corpus, ref, RECORD)
     check_picking(views)

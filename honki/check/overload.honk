@@ -90,7 +90,11 @@ fn arg_rank(g: Prog&, t: i64, v: i64, pt: i64) -> i64 {
         return if opt_arr { RK_COERCE } else { RK_NONE };
     }
     if t == pt { return RK_EXACT; }
-    if u.k == TK.Ref { return if t == u.a || (g.types[t].k == TK.Ref && g.types[t].a == u.a) { RK_EXACT } else { RK_NONE }; }
+    if u.k == TK.Ref {
+        let at = if g.types[t].k == TK.Ref { g.types[t].a } else { t };
+        // (a const reference's copy of it, widened)
+        return if at == u.a { RK_EXACT } else if u.b == 1 && adt_widens(g, at, u.a) { RK_COERCE } else { RK_NONE };
+    }
     if u.k == TK.Opt && settle(g, t) == u.a { return RK_EXACT; }
     // A writable view given for a const parameter of its type is exact
     // (§7.1).
@@ -103,6 +107,14 @@ fn arg_rank(g: Prog&, t: i64, v: i64, pt: i64) -> i64 {
     if g.types[t].k == TK.Str && u.k == TK.Slice && u.a == g.t_u8 { return RK_EXACT; }
     if widens(g, t, pt) { return RK_COERCE; }
     return RK_NONE;
+}
+
+// Whether a value of type t widens to ADT type to, another: a variant to its
+// ADT in either mode, a Shape to a Shape.. (§8.2).
+fn adt_widens(g: Prog&, t: i64, to: i64) -> bool {
+    let f = g.types[settle(g, t)];
+    let u = g.types[settle(g, to)];
+    return u.k == TK.Enum && u.a == f.a && (f.k == TK.Variant || (f.k == TK.Enum && f.b == 0 && u.b == 1));
 }
 
 // Whether e is an integer literal above i64.max.
@@ -297,10 +309,38 @@ fn generic_shapes(g: Prog&, a: hast::Ast&, src: const u8[:], fi: FnInfo, base: i
         let t = g.tpool[base + 2 * i];
         let tn = a.params[hast::at(a, fd.params, i)].ty;
         if t == -2 || t == -7 || t == -8 { if !empty_fits(g, a, src, fd.generics, tn, t) { return false; } continue; }
+        if t == -6 {
+            let cnt = g.arng[g.tpool[base + 2 * i + 1] + 2];
+            if cnt >= 0 && !array_fits(g, a, src, tn, mk(g, TK.Array, g.t_i64, cnt)) { return false; }
+        }
         if t < 0 { continue; }
-        if !shape_fits(g, a, src, fd.generics, tn, t) { return false; }
+        if !array_fits(g, a, src, tn, t) || !shape_fits(g, a, src, fd.generics, tn, t) || writable_coerces(g, a, tn, t) { return false; }
     }
     return true;
+}
+
+// Whether parameter type node tn is a writable reference whose referent an
+// argument of type t reaches only by coercion: it names no storage of t's
+// type, so the function is no candidate (§7.1, §7.2).
+fn writable_coerces(g: Prog&, a: hast::Ast&, tn: i64, t: i64) -> bool {
+    if tn < 0 {
+        return false;
+    }
+    match a.types[tn].t {
+        Refined r => {
+            return writable_coerces(g, a, r.base, t);
+        },
+        Ref r => {
+            return !const_ref(a, tn) && shape_coerces(g, a, r.sub, t);
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether reference type node tn is read-only: const, or const append.
+fn const_ref(a: hast::Ast&, tn: i64) -> bool {
+    return a.types[tn].right == hast::Right.Const || a.types[tn].right == hast::Right.ConstAppend;
 }
 
 // Whether an explicit type argument node atn, substituted for a bare type
@@ -425,13 +465,57 @@ fn generic_rank(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64, base: i64, n:
         // (a [] is a coercion wherever it stands, its parameter generic or
         // not, §7.7: it takes the type the other arguments give)
         if (at == -2 || at == -8) && RK_COERCE > rank { rank = RK_COERCE; }
-        if tn < 0 || names_any(a, src, fd.generics, tn) { continue; }
+        if tn < 0 { continue; }
+        if names_any(a, src, fd.generics, tn) {
+            if RK_COERCE > rank && shape_coerces(g, a, tn, at) { rank = RK_COERCE; }
+            continue;
+        }
         let pt = resolve(g, a, src, tn);
         if pt < 0 || failed(g) { continue; }
         let r = arg_rank(g, g.tpool[base + 2 * i], g.tpool[base + 2 * i + 1], pt);
         if r > rank { rank = r; }
     }
     return rank;
+}
+
+// Whether an argument of type t (as arg_rank's) reaches a parameter of type
+// node tn, which names a type parameter, by coercion whatever that is: an
+// array a slice (§3.10), a fixed array or a view a non-fixed array, copied
+// (§3.3), a variant its ADT (§8.2), by value or through a const reference;
+// through a writable one, nothing (§7.1: it matches exactly or not at all,
+// writable_coerces).
+fn shape_coerces(g: Prog&, a: hast::Ast&, tn: i64, t0: i64) -> bool {
+    let t = if t0 >= 0 && g.types[t0].k == TK.Ref { settle(g, g.types[t0].a) } else { t0 };
+    match a.types[tn].t {
+        Refined r => { return shape_coerces(g, a, r.base, t); },
+        Slice _ => { return t == -6 || (t >= 0 && (g.types[t].k == TK.Array || g.types[t].k == TK.Arr)); },
+        Ref r => { return const_ref(a, tn) && shape_coerces(g, a, r.sub, t); },
+        Array x => { return x.kind != hast::ArrayKind.Fixed && (t == -6 || (t >= 0 && (g.types[t].k == TK.Array || g.types[t].k == TK.Slice || g.types[t].k == TK.Str))); },
+        VarMode _ => { return t >= 0 && (g.types[t].k == TK.Variant || (g.types[t].k == TK.Enum && g.types[t].b == 0)); },
+        Named n => { return n.args.n > 0 && t >= 0 && g.types[t].k == TK.Variant; },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether an argument of type t0 may be given for a parameter of type node
+// tn as far as a fixed array's length goes: a growing array is none, and one
+// of another written length is not it (§3.3).
+fn array_fits(g: Prog&, a: hast::Ast&, src: const u8[:], tn: i64, t0: i64) -> bool {
+    if tn < 0 { return true; }
+    let t = if g.types[t0].k == TK.Ref { settle(g, g.types[t0].a) } else { t0 };
+    match a.types[tn].t {
+        Ref r => { return array_fits(g, a, src, r.sub, t); },
+        Array x => {
+            if x.kind != hast::ArrayKind.Fixed { return true; }
+            if g.types[t].k == TK.Arr { return false; }
+            if g.types[t].k != TK.Array || x.size < 0 || !const_int_expr(g, a, src, x.size, 0) { return true; }
+            let ok, n = const_int(g, a, src, x.size, "an array size", 0);
+            return !ok || n == g.types[t].b;
+        },
+        _ => {},
+    }
+    return true;
 }
 
 // Whether e is an array literal of integer literals, at least one, none
