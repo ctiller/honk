@@ -20,6 +20,9 @@ those another variant of the enum could. `bare_pad_*`: a variable-mode
 payload is laid out without the padding a bare `pad` inserts in a variant's
 own value, and every read and copy between the two uses each one's offsets.
 
+`mode_copy_*`: a variable-mode value, or a reference to one, where its enum's
+fixed mode goes is copied only by `copy` (§4.1).
+
 The runner checks honkc on each backend at -O0, -O1 and -O2. With
 `--honki <honki>` it also checks that honki prints each accepted case's
 expected output, except for cases marked `honki_differs`, which name the
