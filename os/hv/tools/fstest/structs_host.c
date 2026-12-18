@@ -80,7 +80,8 @@ static int report(const char *how, int ok) {
     size_t lo = 0;
     while (lo < sizeof stk && stk[lo] == 0xA5) lo++;
     size_t used = mark - (uintptr_t)(stk + lo);
-    ok = ok && used <= LIMIT;
+    /* (code that returns never reaches the GS_FS_SLOP kept for a failure) */
+    ok = ok && used <= (strcmp(how, "returned") == 0 ? LIMIT - (8u << 10) : LIMIT);
     printf("results in %4d KiB: %-13s %zu used%s\n", (int)(LIMIT >> 10), how, used, ok ? "" : "  FAILED");
     fflush(stdout);
     return !ok;

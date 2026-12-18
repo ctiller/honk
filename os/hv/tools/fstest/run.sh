@@ -68,8 +68,8 @@ for k in 64 72 80 88 96 104 112 120 128 256; do
 done
 both args
 both gives
-if grep -q FAILED "$OUT/trees.ladder"; then
-    echo "the sizes for trees did not all hold  FAILED"; exit 1
+if grep -q FAILED "$OUT/trees.ladder" || ! grep -q "256 KiB: returned" "$OUT/trees.ladder"; then
+    echo "the sizes for trees did not all hold, or did not return at 256 KiB  FAILED"; exit 1
 fi
 # The same chain from program main, which honk_init runs.
 { cat "$here/structs.honk"

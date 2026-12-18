@@ -11,10 +11,10 @@ learns what it needs, nor that an entry may fail for what another holds.
   is in no bound. Measured, not proved, on gcc and clang. The default 64 KiB
   (`GS_FS_HOST_STACK`, `GS_FS_TRAP_STACK`) so holds about 12 calls deep,
   however small: 13 small calls fail `Check::stack` at entry, though they
-  use about 1 KB. A program may pass at `-O1` and fail at `-O0`, or
-  differ by C compiler. Size a stack as 8 KiB plus the
-  bound; `os/hv/build.sh` gives 960 and 512 KiB. An export's arguments
-  and twice its result must fit: a C compile error if not.
+  use 1 KB. A program may pass at `-O1` and fail at `-O0`. Size an
+  export's stack as its bound plus 16 KiB plus four of each argument it
+  takes by value and of its result (twice those, 4 KiB and 8 KiB must
+  fit, or the C does not compile); `os/hv/build.sh` gives 960 and 512 KiB.
 * **Handlers.** A trap fn shares with the code it stopped the 64 nested
   `with Abort` or `with Check` regions, the 4096 active defers, the heap,
   and the one unwind and one emergency stack (64 KiB each). With 64
