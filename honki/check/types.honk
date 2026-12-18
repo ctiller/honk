@@ -6,6 +6,7 @@
 namespace hchk;
 import .fields;
 import syntax.ast;
+import syntax.lexer;
 import .decls;
 import .typenames;
 
@@ -153,7 +154,6 @@ struct HanInfo { decl: i64, name: i64, cap: i64, frame: i64, inst: i64 = -1, pfi
 struct InstInfo { cap: i64, node: i64, han: i64, mfirst: i64, ty: i64 }
 
 struct Scope { name: i64, ty: i64, offset: i64, mutable: bool, is_ref: bool, ro: bool = false,
-               ccopy: i64 = 0,   // the const for copy or block literal it was declared in (Prog.ccopy)
                depth: i64 = 0, rdepth: i64 = -1, rname: i64 = -2, right: i64 = 3,   // right: a reference local's (Ref's b)
                rdepth2: i64 = -1, rname2: i64 = -2,   // a second root it may have after a branch rebound it
                fnv: bool = false,   // names a nested function (offset: its id), nested.honk
@@ -204,7 +204,6 @@ let R_CAP: i64 = 11;     // Dot: .cap of a limited array
 let R_PERFORM: i64 = 12; // Call `Cap::m(args)`: aux, the member (Prog.mems)
 let R_CAP_WITH: i64 = 13; // With of an inline handler: aux, the capability
 let R_HAN_WITH: i64 = 14; // With of a named handler: aux, the handler (Prog.hans)
-let R_CONSTFOR: i64 = 15; // ConstFor: aux, its first copy in cfx (nx: how many)
 let R_CONSTV: i64 = 16;   // Ident naming a const for constant: aux, its value
 let R_CSTR: i64 = 17;     // Ident naming a const for string constant: aux, its literal
 let R_UPVAL: i64 = 19;    // Ident naming a free variable: aux, its offset; nx, how many functions out
@@ -369,9 +368,10 @@ root struct Prog {
     const_at: i64 = -1, const_gl: i64 = -1, const_ty: i64 = -1,   // where const_int reports a non-constant: the named constant reached first; the global whose initializer it is in; declared type of typed constant (consts.honk)
     marms: i64[>..<] = [],
     spads: i64[>..] = [],        // structs' pads (fields.honk)       // the arms of the matches being checked, const for arms expanded (patterns.honk)
-    cfx: i64[>..] = [],          // const for copies, per ConstFor in order
-    in_cfx: bool = false,        // checking a const for copy
-    ccopy: i64 = 0, ccopies: i64 = 0,   // the const for copy being checked, or (-2 - node) the block literal whose body is, 0 neither; how many copies there are: one declaration is a local of each copy (§6.5)
+    cfl: i64[>..] = [],          // the parser's const fors in offset order; cfw, pairs: where one is and how many copies of its fragment the text should hold (cfsettle.honk)
+    cfw: i64[>..] = [],
+    segs: i64[>..] = [],         // triples: an offset of the text, its line and its column in the program's own (unroll.honk), or none: the text is the program's
+    cfx: i64 = -1,               // g.loops where the const for copy being checked began (§6.5), -1 in none
     rsv: i64[>..] = [],          // saved roots of the scopes (roots.honk): rsv[..rsv_top]
     rsv_top: i64 = 0,
     mv_loc: i64[>..] = [], mv_ln: i64 = 0,
@@ -478,10 +478,10 @@ root struct Prog {
     mens: i64[>..] = [],
     ctl_region: i64 = -1, ctl_with: i64 = -1,   // and its region's type (-1 unknown: a named handler), and its with node (-1 for a named handler)
     ctl_unwound: i64 = -1,       // the type an unwind gave a region whose body never completes
+    ctl_wwant: i64 = -1,         // the type the innermost with region is given to (-1 none)
     pu: i64[>..] = [], fs: i64[>..] = [], fs_at: i64[>..] = [], fs_n: i64[>..] = [], umsg: u8[>..] = [],   // calls judged once every body is checked, each function's summary, messages (postuse.honk)
     nretcopy: bool[>..] = [],   // per node: a returned local copied before the function's defers run, one of several it returns (nrvo.honk, §7.3)
     nfadapt: bool[>..] = [],    // per node: a return-from value that adapts to f32 (extent.honk, §6.3, §7.9)
-    nccopy: i64[>..] = [],      // per variable node, with ndecl: the copy its declaration is in (Scope.ccopy)
     ndecl: i64[>..] = [], poffs: i64[>..] = [], pprec: i64[>..] = [],   // per variable node its declaration (expr.honk); per parameter its frame offset, and the most a local holder a call passes for it holds (heldfield.honk)
     shrinks: Shrink[>..<] = [],   // the current function's shrinks, judged after its body (roots.honk)
     held: i64[>..<] = [],         // pairs: a shrink's candidate holder (frame offset, name)
@@ -493,7 +493,7 @@ root struct Prog {
     cov: u64[>..] = [],          // integer match arms' values so far: pairs of ordered bounds, cov[..cov_top]
     cov_top: i64 = 0,
     err_pos: i64 = -1,           // the first diagnostic: its offset and text
-    err: u8[>..] = [],
+    err: u8[>..] = [], err0: i64 = 0,   // the diagnostic's message, from err0 on: what is before was forgotten (cfsettle.honk)
     // Set with err when the program uses what honki does not define yet:
     // it is then neither accepted nor rejected.
     unsupported: bool = false,
@@ -690,6 +690,17 @@ fn user_pos(g: Prog&, pos: i64) -> i64 {
     var c = g.cur;
     while c >= 0 && lib_pos(g, p) && g.fns[c].site >= 0 { p = g.fns[c].site; c = g.fns[c].creator; }
     return p;
+}
+
+// The line and column of offset pos in the program as written (Prog.segs).
+fn line_at(segs: const i64[:], src: const u8[:], pos: i64) -> i64, i64 {
+    if segs.len == 0 { return hlex::line_col(src, pos); }
+    var i = 0;
+    while i + 3 < segs.len && segs[i + 3] <= pos { i += 3; }
+    var line = segs[i + 1];
+    var col = segs[i + 2] + (pos - segs[i]);
+    for k in segs[i]..pos { if src[k] == '\n' { line++; col = pos - k; } }
+    return line, col;
 }
 
 // Whether offset pos is in a file of the standard library.
