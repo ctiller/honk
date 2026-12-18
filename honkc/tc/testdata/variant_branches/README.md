@@ -32,13 +32,27 @@ own value, and every read and copy between the two uses each one's offsets.
 
 `reference_copies*`: a reference to a variant, or a `copy` of one, where the
 enum's value goes is the value it names (§4.1), in every place a value goes.
-`reference_calls` and `reference_block_copies`: the same for a call, a block,
-an `if` or a `match` whose value is such a reference.
+`reference_calls`: the same for a call, a block or an `if` whose value is
+such a reference.
 `reference_written`: `&w` written out, of a fixed-mode enum or of a
 reference to one, where the enum's variable mode goes.
 
+`reference_call_fields`: a call returning a reference to a variant, given
+where a fixed-mode enum field, payload or element goes.
+
 `mode_copy_*`: a variable-mode value, or a reference to one, where its enum's
-fixed mode goes is copied only by `copy` (§4.1).
+fixed mode goes is copied only by `copy` (§4.1): a call's result is taken
+as it is, but not as the value of a branch, a block or a body, as honki has
+it. `mode_copy_calls` gives what is taken.
+
+`format_hook_varint`: a format taking an i64 by reference still renders a
+varint field's value, beside the formats that tell an enum's modes apart.
+
+`lend_*`: an unannotated local of a variant's type lent where a reference to
+its enum goes is of the enum's type (§4.4, §8.2): its text, read before the
+call in a loop, is of what the call wrote; a use as the variant before the
+call is an error. `lend_variant_field_moves` is
+honki/tests/typing/variant_field_moves.honk.
 
 `program_*`: a program's parameters of every size class, which `build`
 copies into the handle and `run` passes on (§11.3), and the parameters
@@ -52,9 +66,3 @@ finding that says why.
 
 - [Runner](run.py)
 - [Cases](cases.json)
-
-`lend_*`: an unannotated local of a variant's type lent where a reference to
-its enum goes is of the enum's type (§4.4, §8.2): its text, read before the
-call in a loop, is of what the call wrote; a use as the variant before the
-call is an error. `lend_variant_field_moves` is
-honki/tests/typing/variant_field_moves.honk.
