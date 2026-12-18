@@ -35,6 +35,9 @@ enum's value goes is the value it names (§4.1), in every place a value goes.
 `reference_calls` and `reference_block_copies`: the same for a call, a block,
 an `if` or a `match` whose value is such a reference.
 
+`mode_copy_*`: a variable-mode value, or a reference to one, where its enum's
+fixed mode goes is copied only by `copy` (§4.1).
+
 The runner checks honkc on each backend at -O0, -O1 and -O2. With
 `--honki <honki>` it also checks that honki prints each accepted case's
 expected output, except for cases marked `honki_differs`, which name the
