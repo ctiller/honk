@@ -1,12 +1,11 @@
 # Canvas controls
 
-The [canvas port](godot.md) supports these controls in Godot 4.7.2 format-3
-scenes. Run the [paired checks](../../ports/godot/README.md#checks)
-from the repository root.
+The [canvas port](godot.md) loads Godot 4.7.2 format-3 scenes.
+Run [paired checks](../../ports/godot/README.md#checks) from the repository root.
 
 ## Layout
 
-Control, ColorRect, TextureRect and NinePatchRect support anchors, offsets, 16 presets,
+Controls support anchors, offsets, 16 presets,
 growth directions, minimum and maximum size, pixel and proportional pivots
 and inherited or explicit LTR/RTL layout. Roots and CanvasLayer children
 anchor to the viewport. Others use the parent Control's size or zero.
@@ -102,30 +101,33 @@ or reverse fill edits. Read `flow_lines` for the line count and `flow_first`
 for the child count on the first line. Multiline flows use the current
 TextureRect size for fit expand modes.
 
-For live edits, pass updated settings to `apply_control` and call
-`layout_controls`. Use `override_margin` on those settings for a theme
-assignment or `override_separation` for the signed box gap. Repeating
-a theme assignment schedules a sort. Box alignment changes and
-`set_box_vertical` on BoxContainer sort during `layout_controls`.
-Stretch edits wait for the deferred sort. A sub-tolerance ColorRect
-resize can retain the previous drawing until the next redraw.
-Call `flush_minimums` before querying sorted rectangles.
-`render_scene` does this automatically. Sorting resets child anchors,
-rotation and scale. Immutable snapshots alone cannot drain deferred edits.
+For edits, call `apply_control`, then `layout_controls`. Use `override_margin`
+or `override_separation` for margins or box gaps. Even repeated theme
+assignments queue a sort. Box alignment and `set_box_vertical` sort
+during layout. Stretch edits wait for deferred sorting. Call
+`flush_minimums` before reading sorted rectangles. `render_scene` does
+this automatically. Sorting resets child anchors, rotation and scale.
+Immutable snapshots cannot drain deferred edits. A sub-tolerance resize
+may keep the previous ColorRect or panel drawing until redraw.
 No other containers, theme resources or recursive TextureRect fit negotiation.
 
 ## Separators
 
-HSeparator and VSeparator use the default gray StyleBoxLine. The minimum
-along the line is three pixels. Across it, the theme constant
-`separation` defaults to four. Set `theme_override_constants/separation`
-in a scene or call `override_separation` before `apply_control`.
-While loading a scene, a detached size setter uses the default separation
-for its offsets. After removal, a size setter retains the cached minimum.
-Theme overrides take effect on entry or reentry to the tree.
-The line is one pixel thick and starts at the truncated midpoint of
-the cross axis. It extends one pixel past each end of the integer
-rectangle unless clipped. Custom style boxes are unsupported.
+HSeparator and VSeparator draw a gray one-pixel StyleBoxLine at the
+truncated midpoint, extending one pixel past both integer ends unless
+clipped. Minimum length is three pixels. The cross-axis minimum defaults
+to four. Set `theme_override_constants/separation` in scenes or call
+`override_separation` before `apply_control`. Detached size setters use
+the default until first entry and the cached minimum after removal.
+Off-tree theme changes apply on entry.
+
+## Panels
+
+[Panel and PanelContainer](../../ports/godot/panel.honk) draw the default
+translucent StyleBoxFlat. Three-pixel corners shrink to fit short sides.
+Two contours form a one-pixel antialiased edge. PanelContainer fits
+visible children to the full fractional rectangle. Panel leaves child
+layout alone. Custom style boxes are unsupported.
 
 ## TextureRect
 
@@ -156,11 +158,12 @@ Collapsed or reversed source spans are device dependent.
 
 ## Results
 
-7,452 layout traces match across 26,487 control records, with 2,879
+8,418 layout traces match across 29,382 control records, with 2,879
 TextureRect, 280 NinePatchRect and 2,218 container probes.
 [Direction changes](../../ports/godot/direction_cases.py) on ancestors
 queue box, grid and flow sorts even if effective direction stays the same
 (198 frames, 594 records).
+[Panel probes](../../ports/godot/panel_cases.py) add 966 frames and 2,895 records.
 [Separators](../../ports/godot/separator_cases.py) add 308 frames
 and 440 records, including 28 frames in boxes.
 [Flow](../../ports/godot/flow_cases.py) adds 372 frames,
