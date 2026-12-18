@@ -12,7 +12,7 @@ CanvasLayer controls stacking, visibility, transforms and viewport following.
 Each canvas supports one visible CanvasModulate after texture sampling.
 
 [Control, ColorRect, TextureRect and NinePatchRect](canvas_controls.md)
-support retained layout, clipping and live edits. [Center, margin, aspect ratio and box
+support retained layout, clipping and live edits. [Center, margin, aspect ratio, box, grid and flow
 containers](canvas_controls.md#containers) arrange child controls.
 No general themes, locale lookup or input.
 
@@ -121,7 +121,7 @@ The [fingerprinter](../../ports/godot/fingerprint.py) matches GPU names
 with Godot mobile and compares four world points (local for CanvasLayer)
 and exact 32×32 RGBA8 frames. 135 playback records cover clip, frame,
 progress, speed, playing flag and signals at 125 ms ticks and between edits.
-13,519 camera records track selection,
+14,667 camera records track selection,
 canvas transform, center and four screen points after scrolling,
 including 598 lighting, 258 sprite edit, 120 material, 325 layer, 644 polygon, 840 gradient
 texture and 1,808 line frames (420 gradient, 540 curve and 428 live edit frames).
@@ -133,8 +133,8 @@ endpoints unwritten. These traces use direct sampling for empty curves
 and zero stroke width between clearing and inserting. Honk bakes zeros.
 284 polygon frames compare 668 records of contours, UVs, colors,
 faces, texture identity within the scene and style properties.
-5,798 layout traces include 243 clipping, 2,879 TextureRect, 280 NinePatchRect
-and 872 container frames and 18,189 control records of positions, sizes, directions,
+6,946 layout traces include 243 clipping, 2,879 TextureRect, 280 NinePatchRect
+and 2,020 container frames and 25,453 control records of positions, sizes, directions,
 combined pivots, anchors and offsets. 120 frames cover 108 resource name queries.
 224 frames compare 1,405 sprite bounds and 1,438,720 opacity queries.
 553 frames compare 5,194 sampler records and 609 channel records.
@@ -143,7 +143,7 @@ combined pivots, anchors and offsets. 120 frames cover 108 resource name queries
 and processing state. 523 frames combine controls and parallax, including
 277 with a camera on a Control. [Edits](../../ports/godot/README.md#checks) use initial depth-first order.
 
-All 13,965 frames from 1,639 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 15,113 frames from 1,731 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex snapping approximates fused mobile operations
 with compensated binary32 dot products. Rounding order and extreme
 scales can change coverage near half pixels. Outside this corpus, two
@@ -162,5 +162,5 @@ UV boundaries and rounding ties can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `af55e1897a8044e099f88f19d4752325ec31795e96355006162e849bdc71f60b` |
-| NVIDIA RTX 4090 Laptop | `e429959e193950e47265cdd41e43081ce0f190fc9b2eee703f33a1856a3026de` |
+| Intel Iris Xe | `bd8d5c41f2c094b51e51fffe5bbeaa8b00021ebe019d5beacb7948dd46de2cd6` |
+| NVIDIA RTX 4090 Laptop | `32f8c83dde5cf8605fa51f38ce3d392778f97638667c0bbdf52ab64d9b70181c` |
