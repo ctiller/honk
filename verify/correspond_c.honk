@@ -1,0 +1,554 @@
+// The C backend's runs for the correspondence (verify/demand/correspond.honk):
+// c_run builds a program with `honkc build --backend c -O<level>`, the
+// program's C (`-o main.c`), and compiles and links that C as honkc's build
+// does (stage_tool.honk, stage_tool_cache.honk compile_exe: the runtime
+// object at -O2, the program at -O1, the same warnings and stack-clash
+// flags), with verify/correspond_c_shim.c linked in through -Wl,--wrap. The
+// binary runs as every run of the correspondence does: with argv[0]
+// main.honk and no other argument, an empty environment and empty standard
+// input, the script's clocks, sleeps and seeds (correspond_script.honk),
+// under `timeout` and the memory cap of the process that runs this.
+//
+// Its Seen: the end, the code and both streams from the process; and its
+// sync points and their asks (Seen.syncs, Seen.asks) from what the shim
+// recorded, taken as the other backends take theirs (correspond_sync.honk
+// sync_call): each host write, flush, clock, sleep, seed and environment
+// call, and each atomic operation. For the atomics the program's C is
+// changed before it is compiled: the runtime's gs_atomic_load,
+// gs_atomic_cas and gs_atomic_written (runtime/catch_ext.rs, macros and a
+// static function of the program's own unit, which no linker wraps) call the
+// shim's recorders around the same operations, and a constructor gives the
+// shim each atomic global's address with its key (image.honk). An atomic
+// global's C name is honkc's (cg_types_layout.honk sanitize, sanitize_ns):
+// one whose name another global took first gets no key, and its operations
+// show key 0, which no reference run has.
+//
+// No images yet: C memory cannot be compared, so every Seen carries the
+// one item ITEM_NONE (with_syncs), which no image matches.
+//
+// How the run ended, from the shim's last record of one: the program's
+// return from main or gs_exit (Status, the process's status); or a
+// failure's runtime call (gs_idxfail, gs_checkfail, gs_abort_msg, ...)
+// followed by status 70, a Check of the kind the call names or an Abort,
+// classified as correspond_ir.honk failure_of does, with standard error
+// cut where the runtime's report starts and, for an Abort, that report's
+// prefix and message put back as the platform writes them (language §9.3).
+// A failure the shim did not see (one inside the runtime itself), a signal,
+// or a run out of time ends in Other.
+namespace corr;
+import os;
+import honki from "../honki";
+import honkc from "../honkc";
+import honkc.cg.runtime;
+import .demand.correspond;
+import .correspond;
+import .correspond_asks;
+import .correspond_fs;
+import .correspond_ref;
+import .correspond_ref_mem;
+import .correspond_ir;
+import .correspond_sync;
+import .correspond_x64;
+
+let MODE_C: i64 = 3;   // (after correspond.honk's MODE_IR, MODE_IR_OPT and MODE_X64)
+
+let C_SHIM = embed_file("correspond_c_shim.c");
+
+// Where c_run finds honkc and the standard library, from the working
+// directory (the repository's root, as correspond_smoke.honk runs).
+let C_HONKC: const u8[:] = "build/honkc";
+let C_STDLIB: const u8[:] = "stdlib";
+let C_SECONDS: i64 = 120;   // a run's time
+let C_WORK: const u8[:] = "build/corr-c";   // the runs' directories, and the runtime objects
+
+// The runtime functions the shim wraps.
+let C_WRAPPED: const u8[:][43] = [
+    "gs_out_bytes", "gs_os_write_stdout", "gs_os_write_stderr", "gs_os_flush_stdout", "gs_os_time_ns", "gs_os_clock_ns",
+    "gs_os_sleep_ms", "gs_os_random_u64", "gs_os_getenv", "gs_os_resource_dir", "gs_os_current_dir", "gs_os_read_line",
+    "gs_os_read_stdin", "gs_os_read_stdin_max", "gs_os_read_file", "gs_os_write_file", "gs_os_write_file_atomic",
+    "gs_os_append_file", "gs_os_file_exists", "gs_os_remove_file", "gs_os_rename_file", "gs_os_make_dir", "gs_os_is_dir",
+    "gs_os_remove_dir", "gs_os_list_dir", "gs_os_stat", "gs_os_run", "gs_exit", "gs_abort", "gs_checkfail",
+    "gs_checkfail_msg", "gs_contract_fail", "gs_abort_msg", "gs_idxfail", "gs_divfail", "gs_divovf", "gs_ovf",
+    "gs_ovf_neg", "gs_asfail_i", "gs_asfail_u", "gs_asfail_f", "gs_stack_check_fail", "gs_stack_overflow",
+];
+
+// What the program's C gets before the runtime's catch macros, after its
+// atomics' (catch_ext.rs): the recorders in place of the operations.
+let C_ATOMICS: const u8[:] = """
+/* verify/correspond_c.honk: every atomic operation recorded */
+void gs_corr_written(void);
+uint64_t gs_corr_load(const void *p, int64_t size, uint64_t v);
+int gs_corr_cas(const void *p, int64_t size, uint64_t v, int ok);
+void gs_corr_global(uint64_t key, const void *p);
+#undef gs_atomic_load
+#undef gs_atomic_cas
+#define gs_atomic_load(p) ((__typeof__(*(p)))gs_corr_load((p), (int64_t)sizeof *(p), (uint64_t)__atomic_load_n((p), __ATOMIC_SEQ_CST)))
+#define gs_atomic_cas(p, e, v) gs_corr_cas((p), (int64_t)sizeof *(p), (uint64_t)(v), __atomic_compare_exchange_n((p), &(__typeof__(*(p))){e}, (v), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+#define gs_atomic_written(n) (gs_corr_written(), (gs_atomic_written)(n))
+""";
+
+let C_ANCHOR: const u8[:] = "#define gs_catch_abort()";
+
+// The run of what honkc's C backend builds from src at level.
+fn c_run(src: const u8[:], level: i64) -> Seen / { Fs, Process } {
+    var p = Program {};
+    add_main(p, src);
+    return c_run_with(p, level, C_HONKC, C_STDLIB);
+}
+
+// The run of what honkc at path honkc, with the standard library at stdlib,
+// builds from p at level.
+fn c_run_with(p: const Program&, level: i64, honkc: const u8[:], stdlib: const u8[:]) -> Seen / { Fs, Process } {
+    if level < 0 || level > 2 {
+        return other_seen(f"honkc takes no level {level}");
+    }
+    var dir: u8[>..] = [];
+    var why: u8[>..] = [];
+    if !work_dir(dir, why) {
+        return other_seen(f"{LIMIT}{why[..]}");
+    }
+    let s = c_build_run(p, level, honkc, stdlib, dir[..]);
+    var o: u8[>..] = [];
+    var e: u8[>..] = [];
+    let _ = run_argv(["rm", "-r", "--", dir[..]], o, e);
+    return s;
+}
+
+// A fresh directory for one run, under C_WORK, into dir.
+fn work_dir(dir: u8[>..]&, why: u8[>..]&) -> bool / { Process } {
+    var o: u8[>..] = [];
+    var e: u8[>..] = [];
+    if run_argv(["mkdir", "-p", C_WORK], o, e) != 0 {
+        format(why, f"cannot make {C_WORK}: {e[..]}");
+        return false;
+    }
+    var t: u8[>..] = [];
+    format(t, f"{C_WORK}/run.XXXXXX");
+    o.clear();
+    e.clear();
+    if run_argv(["mktemp", "-d", t[..]], o, e) != 0 || o.len < 2 {
+        format(why, f"cannot make a directory in {C_WORK}: {e[..]}");
+        return false;
+    }
+    dir.append(o[..o.len - 1]);
+    return true;
+}
+
+// argv run with no input, its output appended to out and err: its
+// status, -1 where it did not start.
+fn run_argv(argv: const u8[:][:], out: u8[>..]&, err: u8[>..]&) -> i64 / { Process } {
+    return match Process::run(argv, "", out, err) {
+        Ok v => v.value,
+        Err _ => -1,
+    };
+}
+
+fn c_build_run(p: const Program&, level: i64, honkc: const u8[:], stdlib: const u8[:], dir: const u8[:]) -> Seen / { Fs, Process } {
+    var o: u8[>..] = [];
+    var e: u8[>..] = [];
+    // The program's files.
+    for i in 0..p.ats.len {
+        var path: u8[>..] = [];
+        format(path, f"{dir}/{path_at(p, i)}");
+        var n = path.len;
+        while n > 0 && path[n - 1] != '/' {
+            n--;
+        }
+        if run_argv(["mkdir", "-p", path[..n]], o, e) != 0 || !put(path[..], text_at(p, i)) {
+            return other_seen(f"{LIMIT}cannot write {path[..]}");
+        }
+    }
+    // honkc's C.
+    var main_honk: u8[>..] = [];
+    format(main_honk, f"{dir}/main.honk");
+    var main_c: u8[>..] = [];
+    format(main_c, f"{dir}/main.c");
+    var opt: u8[>..] = [];
+    format(opt, f"-O{level}");
+    o.clear();
+    e.clear();
+    if run_argv([honkc, "build", "--backend", "c", opt[..], "--trust=unverified", "--stdlib", stdlib, main_honk[..], "-o", main_c[..]], o, e) != 0 {
+        var t: u8[>..] = [];
+        format(t, f"honkc build --backend c {opt[..]}: ");
+        t.append(e[..]);
+        return other_seen(t[..]);
+    }
+    var c: u8[>..] = [];
+    if !take(main_c[..], c) {
+        return other_seen(f"{LIMIT}honkc wrote no {main_c[..]}");
+    }
+    var c2: u8[>..] = [];
+    if !with_recorders(p, c[..], c2) {
+        return other_seen(f"{LIMIT}the program's C has no {C_ANCHOR} to put the atomics' recorders before");
+    }
+    var shim: u8[>..] = [];
+    format(shim, f"{dir}/shim.c");
+    if !put(main_c[..], c2[..]) || !put(shim[..], C_SHIM) {
+        return other_seen(f"{LIMIT}cannot write the C to {dir}");
+    }
+    // The runtime object, then the program.
+    var rt_obj: u8[>..] = [];
+    var why: u8[>..] = [];
+    if !runtime_object(dir, rt_obj, why) {
+        return other_seen(f"{LIMIT}{why[..]}");
+    }
+    var prog: u8[>..] = [];
+    format(prog, f"{dir}/prog");
+    var tmp: u8[>..] = [];
+    format(tmp, f"TMPDIR={dir}");
+    var a: const u8[:][>..] = ["env", tmp[..]];
+    cc_flags(a);
+    a.append(["-O1", "-pthread", main_c[..], shim[..], rt_obj[..], "-o", prog[..], "-lm", "-ldl"]);
+    var wraps: u8[>..] = [];
+    wraps.append("-Wl");
+    for w in C_WRAPPED {
+        format(wraps, f",--wrap={w}");
+    }
+    a.push(wraps[..]);
+    o.clear();
+    e.clear();
+    if run_argv(a[..], o, e) != 0 {
+        var t: u8[>..] = [];
+        t.append("the C compiler failed on honkc's C: ");
+        t.append(e[..]);
+        return other_seen(t[..]);
+    }
+    // The run.
+    var secs: u8[>..] = [];
+    format(secs, f"{C_SECONDS}");
+    o.clear();
+    e.clear();
+    let status = run_argv(["timeout", "-s", "KILL", secs[..], "env", "-i", "bash", "-c", "cd \"$1\" && exec -a main.honk ./prog", "corr-c", dir], o, e);
+    var log_path: u8[>..] = [];
+    format(log_path, f"{dir}/corr.log");
+    var log: u8[>..] = [];
+    let _ = take(log_path[..], log);
+    return c_seen(status, o[..], e[..], log[..], level);
+}
+
+// The repository's C hygiene flags (stage_tool.honk cc_args, with
+// stage_toolchain.honk's stack-clash flags as gcc takes them).
+fn cc_flags(a: const u8[:][>..]&) {
+    a.append(["cc", "-std=c99", "-pedantic", "-Wall", "-Wextra", "-Werror", "-Wno-infinite-recursion", "-fstack-clash-protection",
+        "--param=stack-clash-protection-guard-size=12"]);
+}
+
+// The runtime object (rt::object_source, at -O2, as runtime_object
+// builds it), made once per runtime version under C_WORK; its path to obj.
+fn runtime_object(dir: const u8[:], obj: u8[>..]&, why: u8[>..]&) -> bool / { Fs, Process } {
+    var ver: u8[>..] = [];
+    rt::version(ver);
+    format(obj, f"{C_WORK}/honk_runtime-{ver[..]}.o");
+    if Fs::file_exists(obj[..]) {
+        return true;
+    }
+    var src: u8[>..] = [];
+    rt::object_source(src);
+    var src_path: u8[>..] = [];
+    format(src_path, f"{dir}/honk_runtime.c");
+    var tmp_obj: u8[>..] = [];
+    format(tmp_obj, f"{dir}/honk_runtime.o");
+    if !put(src_path[..], src[..]) {
+        format(why, f"cannot write {src_path[..]}");
+        return false;
+    }
+    var env: u8[>..] = [];
+    format(env, f"TMPDIR={dir}");
+    var a: const u8[:][>..] = ["env", env[..]];
+    cc_flags(a);
+    a.append(["-O2", "-c", src_path[..], "-o", tmp_obj[..]]);
+    var o: u8[>..] = [];
+    var e: u8[>..] = [];
+    if run_argv(a[..], o, e) != 0 {
+        format(why, f"compiling the runtime failed: {e[..]}");
+        return false;
+    }
+    if run_argv(["mv", "-f", tmp_obj[..], obj[..]], o, e) != 0 {
+        format(why, f"cannot publish {obj[..]}: {e[..]}");
+        return false;
+    }
+    return true;
+}
+
+fn put(path: const u8[:], text: const u8[:]) -> bool / { Fs } {
+    return match Fs::write_file(path, text) {
+        Ok _ => true,
+        Err _ => false,
+    };
+}
+
+fn take(path: const u8[:], out: u8[>..]&) -> bool / { Fs } {
+    match Fs::read_file(path) {
+        Ok v => {
+            out.append(v.value);
+            return true;
+        },
+        Err _ => {
+            return false;
+        },
+    }
+}
+
+// The offset of the first part in t, -1 for none.
+fn find_in(t: const u8[:], part: const u8[:]) -> i64 {
+    var i = 0;
+    while i + part.len <= t.len {
+        if t[i] == part[0] && t[i..i + part.len] == part {
+            return i;
+        }
+        i++;
+    }
+    return -1;
+}
+
+// c, the program's C, with the atomics' recorders (C_ATOMICS) and a
+// constructor that gives the shim each atomic global's address and key;
+// false where c has no C_ANCHOR.
+fn with_recorders(p: const Program&, c: const u8[:], out: u8[>..]&) -> bool {
+    let at = find_in(c, C_ANCHOR);
+    if at < 0 {
+        return false;
+    }
+    out.append(c[..at]);
+    out.append(C_ATOMICS);
+    out.push('\n');
+    out.append(c[at..]);
+    out.append("\nstatic void gs_corr_globals(void) __attribute__((constructor));\nstatic void gs_corr_globals(void) {\n");
+    for i in 0..p.ats.len {
+        atomic_globals(path_at(p, i), text_at(p, i), c, out);
+    }
+    out.append("}\n");
+    return true;
+}
+
+// For each atomic global declared in the file at path, whose text is t,
+// that the program's C (c) holds: its line of the constructor.
+fn atomic_globals(path: const u8[:], t: const u8[:], c: const u8[:], out: u8[>..]&) {
+    var ns: u8[>..] = [];
+    var line = 1;
+    var s = 0;
+    while s < t.len {
+        var e = s;
+        while e < t.len && t[e] != '\n' {
+            e++;
+        }
+        let l = t[s..e];
+        var q = 0;
+        while q < l.len && (l[q] == ' ' || l[q] == '\t') {
+            q++;
+        }
+        if starts_at(l, q, "namespace ") {
+            var k = q + 10;
+            while k < l.len && l[k] != ';' {
+                if l[k] == ':' {
+                    if ns.len == 0 || ns[ns.len - 1] != '_' {
+                        ns.push('_');
+                    }
+                } else if l[k] != ' ' {
+                    ns.push(l[k]);
+                }
+                k++;
+            }
+        }
+        if starts_at(l, q, "pub ") {
+            q += 4;
+        }
+        if starts_at(l, q, "atomic ") {
+            var j = q + 7;
+            while j < l.len && l[j] == ' ' {
+                j++;
+            }
+            var k = j;
+            while k < l.len && (l[k] >= 'a' && l[k] <= 'z' || l[k] >= 'A' && l[k] <= 'Z' || l[k] >= '0' && l[k] <= '9' || l[k] == '_') {
+                k++;
+            }
+            if k > j {
+                var member: u8[>..] = [];
+                if ns.len == 0 {
+                    format(member, f"{l[j..k]}_g");
+                } else {
+                    format(member, f"{ns[..]}_{l[j..k]}_g{ns.len}");
+                }
+                var decl: u8[>..] = [];
+                format(decl, f" {member[..]};\n");
+                if find_in(c, decl[..]) >= 0 {
+                    var place: u8[>..] = [];
+                    format(place, f"{path}:{line}:{j + 1}");
+                    format(out, f"    gs_corr_global({fnv(FNV_BASIS, place[..])}ULL, (const void *)&GS_GL->{member[..]});\n");
+                }
+            }
+        }
+        s = e + 1;
+        line++;
+    }
+}
+
+fn starts_at(l: const u8[:], q: i64, part: const u8[:]) -> bool {
+    return q + part.len <= l.len && l[q..q + part.len] == part;
+}
+
+// A record's reader: where it is in the log, and whether the log ran out.
+struct Reader { at: i64 = 0, bad: bool = false }
+
+fn read_num(log: const u8[:], r: Reader&) -> u64 {
+    if r.at + 8 > log.len {
+        r.bad = true;
+        r.at = log.len;
+        return 0;
+    }
+    var v: u64 = 0;
+    for k in 0..8 {
+        v |= (log[r.at + k] as u64) << (8 * k);
+    }
+    r.at += 8;
+    return v;
+}
+
+// The bytes of a length and then them: where they start and end in log.
+fn read_bytes(log: const u8[:], r: Reader&) -> i64, i64 {
+    let n = read_num(log, r) as! i64;
+    if r.bad || n < 0 || r.at + n > log.len {
+        r.bad = true;
+        r.at = log.len;
+        return 0, 0;
+    }
+    let from = r.at;
+    r.at += n;
+    return from, r.at;
+}
+
+// The run's Seen: its status, its standard output and error, and the
+// shim's log.
+fn c_seen(status: i64, out: const u8[:], err: const u8[:], log: const u8[:], level: i64) -> Seen {
+    var sy = Syncs {};
+    var r = Reader {};
+    var last: u8 = 0;   // the last end the log shows: 'e', 'x' or 'f'
+    var errn: i64 = 0;   // ... and what the program had written to standard error then
+    var f_name: u8[>..] = [];
+    var f_a0: u64 = 0;
+    var f_file: u8[>..] = [];
+    var f_line: i64 = 0;
+    while r.at < log.len && !r.bad {
+        let tag = log[r.at];
+        r.at++;
+        if tag == 'g' {
+            let key = read_num(log, r);
+            let addr = read_num(log, r);
+            sy.keys.push(key);
+            sy.lo.push(addr);
+        } else if tag == 'w' {
+            let none: u64[0] = [];
+            sync_call(sy, "gs_atomic_written", none[..], "", 0);
+        } else if tag == 'l' {
+            let addr = read_num(log, r);
+            let _ = read_num(log, r);
+            let v = read_num(log, r);
+            let a: u64[1] = [addr];
+            sync_call(sy, "gs_atomic_load", a[..], "", v);
+        } else if tag == 'c' {
+            let _ = read_num(log, r);
+            let _ = read_num(log, r);
+            let v = read_num(log, r);
+            if read_num(log, r) == 1 {
+                atomic_left(sy, v);
+            }
+        } else if tag == 'h' {
+            let n0, n1 = read_bytes(log, r);
+            let t0, t1 = read_bytes(log, r);
+            let a: u64[1] = [read_num(log, r)];
+            sync_call(sy, log[n0..n1], a[..], log[t0..t1], 0);
+        } else if tag == 'f' {
+            let n0, n1 = read_bytes(log, r);
+            f_name.clear();
+            f_name.append(log[n0..n1]);
+            f_a0 = read_num(log, r);
+            let p0, p1 = read_bytes(log, r);
+            f_file.clear();
+            f_file.append(log[p0..p1]);
+            f_line = read_num(log, r) as! i64;
+            errn = read_num(log, r) as! i64;
+            last = 'f';
+        } else if tag == 'x' {
+            let _ = read_num(log, r);
+            errn = read_num(log, r) as! i64;
+            last = 'x';
+        } else if tag == 'e' {
+            errn = read_num(log, r) as! i64;
+            last = 'e';
+        } else {
+            r.bad = true;
+        }
+    }
+    var s = c_other(out, err, "");
+    if r.bad {
+        s = c_other(out, err, "the shim's log does not read");
+    } else if status < 0 {
+        s = c_other(out, err, "the program did not start");
+    } else if last == 'e' || last == 'x' {
+        s = ir_seen(End.Status, status, out, err);
+    } else if last == 'f' && status == 70 {
+        let k = c_failure(f_name[..], f_a0);
+        let cut = if errn >= 0 && errn <= err.len {
+            errn
+        } else {
+            err.len
+        };
+        if k < 0 {
+            s = c_other(out, err, f"a runtime failure in {f_name[..]} the correspondence does not classify");
+        } else {
+            s = failed_seen(k, out, err[..cut], report_msg(err[cut..], f_file[..], f_line));
+        }
+    } else if status == 137 {
+        s = c_other(out, err, f"{LIMIT}the C program was stopped after {C_SECONDS} s");
+    } else {
+        s = c_other(out, err, f"the C program ended with status {status}, with no end the shim saw");
+    }
+    return with_syncs(s, sy, MODE_C, level, false);
+}
+
+fn c_other(out: const u8[:], err: const u8[:], why: const u8[:]) -> Seen {
+    return ir_other(out, err, why);
+}
+
+// A failure's runtime call as a Check's kind, 0 for an Abort, -1 for none
+// (correspond_ir.honk failure_of, and the float conversion's).
+fn c_failure(name: const u8[:], a0: u64) -> i64 {
+    if name == "gs_asfail_f" {
+        return CK_CONVERT;
+    }
+    let a: u64[1] = [a0];
+    return failure_of(name, a[..]);
+}
+
+// The message of the runtime's report at the start of rest: `honk runtime
+// error: `, the message, and ` (file:line)` where the call gave a file.
+fn report_msg(rest: const u8[:], file: const u8[:], line: i64) -> const u8[:] {
+    let lead: const u8[:] = "honk runtime error: ";
+    if !starts_at(rest, 0, lead) {
+        return "";
+    }
+    var e = lead.len;
+    while e < rest.len && rest[e] != '\n' {
+        e++;
+    }
+    let body = rest[lead.len..e];
+    if file.len == 0 {
+        return body;
+    }
+    var at: u8[>..] = [];
+    format(at, f" ({file}:{line})");
+    if body.len >= at.len && body[body.len - at.len..] == at[..] {
+        return body[..body.len - at.len];
+    }
+    return body;
+}
+
+// honki's run of p, as reference_asks has it for one file; acc whether
+// honki's checker accepts p.
+fn reference_program(p: const Program&, acc: bool&) -> Seen / {} {
+    var k: i64 = 0;
+    var rec = MemRec { to: 0 };
+    let s = ref_session(p, true, rec, k);
+    acc = k == honki::ACCEPTED;
+    return with_rec(s, rec, false);
+}

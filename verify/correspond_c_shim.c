@@ -1,0 +1,428 @@
+/* The C backend's runs for the correspondence (verify/correspond_c.honk):
+   linked into the program with -Wl,--wrap for each runtime function below,
+   it records, in the file corr.log of the working directory, each call the
+   program makes of them, and answers as correspond_script.honk's script
+   does: a clock read advances its clock by 1 ns, a sleep both clocks by
+   its time without sleeping, every random seed is 0, the environment has
+   no variable, and the file system and processes answer nothing. Every
+   atomic operation of the program is recorded through gs_corr_load,
+   gs_corr_cas and gs_corr_written, which correspond_c.honk has the
+   program's C call in place of the runtime's macros, and every atomic
+   global's address through gs_corr_global.
+
+   A record is a tag byte and then numbers of 8 bytes, the low first, and
+   bytes:
+     g key addr               an atomic global's key and address
+     w                        gs_atomic_written: a write begins
+     l addr size value        gs_atomic_load read value
+     c addr size value ok     gs_atomic_cas stored value where ok
+     h name text a0           a host call: its runtime name, the text it
+                              writes or names, its first number
+     f name a0 file line err  a failure's runtime call, its first number,
+                              its place, and the bytes the program had
+                              written to standard error
+     x code err               gs_exit
+     e err                    the program returned from main
+   where name, text and file are a length and then the bytes. */
+#define _POSIX_C_SOURCE 200809L
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+typedef struct { uint8_t *data; int64_t len; } sl_u8;
+typedef struct { void *hdr; void *stk; } gs_rref;
+
+static pthread_mutex_t corr_lock = PTHREAD_MUTEX_INITIALIZER;
+static int corr_fd = -1;
+static int64_t corr_err;   /* the bytes written to standard error */
+static int64_t corr_time, corr_mono;
+
+static void corr_put(const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    while (n > 0) {
+        ssize_t k;
+        if (corr_fd < 0) corr_fd = open("corr.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (corr_fd < 0) _exit(121);
+        k = write(corr_fd, b, n);
+        if (k <= 0) _exit(121);
+        b += k;
+        n -= (size_t)k;
+    }
+}
+
+static void corr_tag(char t) { corr_put(&t, 1); }
+
+static void corr_num(uint64_t v) {
+    uint8_t b[8];
+    int i;
+    for (i = 0; i < 8; i++) b[i] = (uint8_t)(v >> (8 * i));
+    corr_put(b, 8);
+}
+
+static void corr_bytes(const void *p, int64_t n) {
+    corr_num((uint64_t)n);
+    if (n > 0) corr_put(p, (size_t)n);
+}
+
+static void corr_str(const char *s) { corr_bytes(s, s ? (int64_t)strlen(s) : 0); }
+
+static void corr_host(const char *name, const void *text, int64_t n, uint64_t a0) {
+    pthread_mutex_lock(&corr_lock);
+    corr_tag('h');
+    corr_str(name);
+    corr_bytes(text, n);
+    corr_num(a0);
+    pthread_mutex_unlock(&corr_lock);
+}
+
+static uint64_t corr_mask(int64_t size, uint64_t v) {
+    return size >= 8 ? v : v & ((UINT64_C(1) << (8 * size)) - 1);
+}
+
+void gs_corr_global(uint64_t key, const void *p);
+void gs_corr_written(void);
+uint64_t gs_corr_load(const void *p, int64_t size, uint64_t v);
+int gs_corr_cas(const void *p, int64_t size, uint64_t v, int ok);
+
+void gs_corr_global(uint64_t key, const void *p) {
+    pthread_mutex_lock(&corr_lock);
+    corr_tag('g');
+    corr_num(key);
+    corr_num((uint64_t)(uintptr_t)p);
+    pthread_mutex_unlock(&corr_lock);
+}
+
+void gs_corr_written(void) {
+    pthread_mutex_lock(&corr_lock);
+    corr_tag('w');
+    pthread_mutex_unlock(&corr_lock);
+}
+
+uint64_t gs_corr_load(const void *p, int64_t size, uint64_t v) {
+    pthread_mutex_lock(&corr_lock);
+    corr_tag('l');
+    corr_num((uint64_t)(uintptr_t)p);
+    corr_num((uint64_t)size);
+    corr_num(corr_mask(size, v));
+    pthread_mutex_unlock(&corr_lock);
+    return v;
+}
+
+int gs_corr_cas(const void *p, int64_t size, uint64_t v, int ok) {
+    pthread_mutex_lock(&corr_lock);
+    corr_tag('c');
+    corr_num((uint64_t)(uintptr_t)p);
+    corr_num((uint64_t)size);
+    corr_num(corr_mask(size, v));
+    corr_num(ok ? 1 : 0);
+    pthread_mutex_unlock(&corr_lock);
+    return ok;
+}
+
+static void corr_returned(void) {
+    pthread_mutex_lock(&corr_lock);
+    corr_tag('e');
+    corr_num((uint64_t)corr_err);
+    pthread_mutex_unlock(&corr_lock);
+}
+
+static void corr_start(void) __attribute__((constructor));
+static void corr_start(void) {
+    atexit(corr_returned);
+}
+
+/* Writes and flushes, passed on. */
+void __real_gs_out_bytes(const uint8_t *p, int64_t len);
+void __wrap_gs_out_bytes(const uint8_t *p, int64_t len);
+void __wrap_gs_out_bytes(const uint8_t *p, int64_t len) {
+    corr_host("gs_out_bytes", p, len, 0);
+    __real_gs_out_bytes(p, len);
+}
+
+void __real_gs_os_write_stdout(sl_u8 s);
+void __wrap_gs_os_write_stdout(sl_u8 s);
+void __wrap_gs_os_write_stdout(sl_u8 s) {
+    corr_host("gs_os_write_stdout", s.data, s.len, 0);
+    __real_gs_os_write_stdout(s);
+}
+
+void __real_gs_os_write_stderr(sl_u8 s);
+void __wrap_gs_os_write_stderr(sl_u8 s);
+void __wrap_gs_os_write_stderr(sl_u8 s) {
+    corr_host("gs_os_write_stderr", s.data, s.len, 0);
+    pthread_mutex_lock(&corr_lock);
+    corr_err += s.len > 0 ? s.len : 0;
+    pthread_mutex_unlock(&corr_lock);
+    __real_gs_os_write_stderr(s);
+}
+
+void __real_gs_os_flush_stdout(void);
+void __wrap_gs_os_flush_stdout(void);
+void __wrap_gs_os_flush_stdout(void) {
+    corr_host("gs_os_flush_stdout", NULL, 0, 0);
+    __real_gs_os_flush_stdout();
+}
+
+/* The script's answers. */
+int64_t __wrap_gs_os_time_ns(void);
+int64_t __wrap_gs_os_time_ns(void) {
+    int64_t t;
+    corr_host("gs_os_time_ns", NULL, 0, 0);
+    pthread_mutex_lock(&corr_lock);
+    if (corr_time < INT64_MAX) corr_time++;
+    t = corr_time;
+    pthread_mutex_unlock(&corr_lock);
+    return t;
+}
+
+int64_t __wrap_gs_os_clock_ns(void);
+int64_t __wrap_gs_os_clock_ns(void) {
+    int64_t t;
+    corr_host("gs_os_clock_ns", NULL, 0, 0);
+    pthread_mutex_lock(&corr_lock);
+    if (corr_mono < INT64_MAX) corr_mono++;
+    t = corr_mono;
+    pthread_mutex_unlock(&corr_lock);
+    return t;
+}
+
+static int64_t corr_later(int64_t t, int64_t ns) { return t > INT64_MAX - ns ? INT64_MAX : t + ns; }
+
+void __wrap_gs_os_sleep_ms(int64_t ms);
+void __wrap_gs_os_sleep_ms(int64_t ms) {
+    corr_host("gs_os_sleep_ms", NULL, 0, (uint64_t)ms);
+    if (ms <= 0) return;
+    pthread_mutex_lock(&corr_lock);
+    {
+        int64_t ns = ms > INT64_C(9223372036854) ? INT64_MAX : ms * 1000000;
+        corr_time = corr_later(corr_time, ns);
+        corr_mono = corr_later(corr_mono, ns);
+    }
+    pthread_mutex_unlock(&corr_lock);
+}
+
+uint64_t __wrap_gs_os_random_u64(void);
+uint64_t __wrap_gs_os_random_u64(void) {
+    corr_host("gs_os_random_u64", NULL, 0, 0);
+    return 0;
+}
+
+uint8_t __wrap_gs_os_getenv(sl_u8 name, gs_rref out);
+uint8_t __wrap_gs_os_getenv(sl_u8 name, gs_rref out) {
+    (void)out;
+    corr_host("gs_os_getenv", name.data, name.len, 0);
+    return 0;
+}
+
+uint8_t __wrap_gs_os_resource_dir(gs_rref out);
+uint8_t __wrap_gs_os_resource_dir(gs_rref out) {
+    (void)out;
+    corr_host("gs_os_resource_dir", NULL, 0, 0);
+    return 0;
+}
+
+uint8_t __wrap_gs_os_current_dir(gs_rref out);
+uint8_t __wrap_gs_os_current_dir(gs_rref out) {
+    (void)out;
+    corr_host("gs_os_current_dir", NULL, 0, 0);
+    return 0;
+}
+
+/* Standard input is empty (the run's is): passed on. */
+uint8_t __real_gs_os_read_line(gs_rref out);
+uint8_t __wrap_gs_os_read_line(gs_rref out);
+uint8_t __wrap_gs_os_read_line(gs_rref out) {
+    corr_host("gs_os_read_line", NULL, 0, 0);
+    return __real_gs_os_read_line(out);
+}
+
+void __real_gs_os_read_stdin(gs_rref out);
+void __wrap_gs_os_read_stdin(gs_rref out);
+void __wrap_gs_os_read_stdin(gs_rref out) {
+    corr_host("gs_os_read_stdin", NULL, 0, 0);
+    __real_gs_os_read_stdin(out);
+}
+
+uint8_t __real_gs_os_read_stdin_max(gs_rref out, int64_t max);
+uint8_t __wrap_gs_os_read_stdin_max(gs_rref out, int64_t max);
+uint8_t __wrap_gs_os_read_stdin_max(gs_rref out, int64_t max) {
+    corr_host("gs_os_read_stdin_max", NULL, 0, (uint64_t)max);
+    return __real_gs_os_read_stdin_max(out, max);
+}
+
+/* The file system and processes: recorded, and refused (honki gives such a
+   run no answer to compare). */
+#define CORR_REFUSE1(name)                                    \
+    uint8_t __wrap_##name(sl_u8 a);                           \
+    uint8_t __wrap_##name(sl_u8 a) {                          \
+        corr_host(#name, a.data, a.len, 0);                   \
+        return 0;                                             \
+    }
+#define CORR_REFUSE2(name, T2)                                \
+    uint8_t __wrap_##name(sl_u8 a, T2 b);                     \
+    uint8_t __wrap_##name(sl_u8 a, T2 b) {                    \
+        (void)b;                                              \
+        corr_host(#name, a.data, a.len, 0);                   \
+        return 0;                                             \
+    }
+CORR_REFUSE2(gs_os_read_file, gs_rref)
+CORR_REFUSE2(gs_os_write_file, sl_u8)
+CORR_REFUSE2(gs_os_write_file_atomic, sl_u8)
+CORR_REFUSE2(gs_os_append_file, sl_u8)
+CORR_REFUSE1(gs_os_file_exists)
+CORR_REFUSE1(gs_os_remove_file)
+CORR_REFUSE2(gs_os_rename_file, sl_u8)
+CORR_REFUSE1(gs_os_make_dir)
+CORR_REFUSE1(gs_os_is_dir)
+CORR_REFUSE1(gs_os_remove_dir)
+CORR_REFUSE2(gs_os_list_dir, gs_rref)
+
+uint8_t __wrap_gs_os_stat(sl_u8 path, uint8_t follow, int64_t *kind, int64_t *size, int64_t *mtime,
+                          int64_t *mode);
+uint8_t __wrap_gs_os_stat(sl_u8 path, uint8_t follow, int64_t *kind, int64_t *size, int64_t *mtime,
+                          int64_t *mode) {
+    (void)follow; (void)kind; (void)size; (void)mtime; (void)mode;
+    corr_host("gs_os_stat", path.data, path.len, 0);
+    return 0;
+}
+
+int64_t __wrap_gs_os_run(sl_u8 argv, int64_t argc, sl_u8 input, gs_rref out, gs_rref err);
+int64_t __wrap_gs_os_run(sl_u8 argv, int64_t argc, sl_u8 input, gs_rref out, gs_rref err) {
+    (void)argv; (void)argc; (void)input; (void)out; (void)err;
+    corr_host("gs_os_run", NULL, 0, 0);
+    return -1;
+}
+
+/* How the run ends: an exit, and the failures no handler may take. */
+static void corr_fail(const char *name, uint64_t a0, const char *file, int line) {
+    pthread_mutex_lock(&corr_lock);
+    corr_tag('f');
+    corr_str(name);
+    corr_num(a0);
+    corr_str(file);
+    corr_num((uint64_t)(int64_t)line);
+    corr_num((uint64_t)corr_err);
+    pthread_mutex_unlock(&corr_lock);
+}
+
+void __real_gs_exit(int64_t code);
+void __wrap_gs_exit(int64_t code);
+void __wrap_gs_exit(int64_t code) {
+    pthread_mutex_lock(&corr_lock);
+    corr_tag('x');
+    corr_num((uint64_t)code);
+    corr_num((uint64_t)corr_err);
+    pthread_mutex_unlock(&corr_lock);
+    __real_gs_exit(code);
+}
+
+void __real_gs_abort(int err, const char *file, int line);
+void __wrap_gs_abort(int err, const char *file, int line);
+void __wrap_gs_abort(int err, const char *file, int line) {
+    corr_fail("gs_abort", (uint64_t)(int64_t)err, file, line);
+    __real_gs_abort(err, file, line);
+}
+
+void __real_gs_checkfail(int k, int64_t a, int64_t b, int64_t c, int err, const char *file, int line);
+void __wrap_gs_checkfail(int k, int64_t a, int64_t b, int64_t c, int err, const char *file, int line);
+void __wrap_gs_checkfail(int k, int64_t a, int64_t b, int64_t c, int err, const char *file, int line) {
+    corr_fail("gs_checkfail", (uint64_t)(int64_t)k, file, line);
+    __real_gs_checkfail(k, a, b, c, err, file, line);
+}
+
+void __real_gs_checkfail_msg(int k, int64_t a, int64_t b, int64_t c, const uint8_t *msg, int64_t len,
+                             const char *file, int line);
+void __wrap_gs_checkfail_msg(int k, int64_t a, int64_t b, int64_t c, const uint8_t *msg, int64_t len,
+                             const char *file, int line);
+void __wrap_gs_checkfail_msg(int k, int64_t a, int64_t b, int64_t c, const uint8_t *msg, int64_t len,
+                             const char *file, int line) {
+    corr_fail("gs_checkfail_msg", (uint64_t)(int64_t)k, file, line);
+    __real_gs_checkfail_msg(k, a, b, c, msg, len, file, line);
+}
+
+void __real_gs_contract_fail(const uint8_t *msg, int64_t len, const char *file, int line);
+void __wrap_gs_contract_fail(const uint8_t *msg, int64_t len, const char *file, int line);
+void __wrap_gs_contract_fail(const uint8_t *msg, int64_t len, const char *file, int line) {
+    corr_fail("gs_contract_fail", 0, file, line);
+    __real_gs_contract_fail(msg, len, file, line);
+}
+
+void __real_gs_abort_msg(const uint8_t *msg, int64_t len, const char *file, int line);
+void __wrap_gs_abort_msg(const uint8_t *msg, int64_t len, const char *file, int line);
+void __wrap_gs_abort_msg(const uint8_t *msg, int64_t len, const char *file, int line) {
+    corr_fail("gs_abort_msg", 0, file, line);
+    __real_gs_abort_msg(msg, len, file, line);
+}
+
+void __real_gs_idxfail(int64_t i, int64_t n, const char *file, int line);
+void __wrap_gs_idxfail(int64_t i, int64_t n, const char *file, int line);
+void __wrap_gs_idxfail(int64_t i, int64_t n, const char *file, int line) {
+    corr_fail("gs_idxfail", (uint64_t)i, file, line);
+    __real_gs_idxfail(i, n, file, line);
+}
+
+void __real_gs_divfail(const char *file, int line);
+void __wrap_gs_divfail(const char *file, int line);
+void __wrap_gs_divfail(const char *file, int line) {
+    corr_fail("gs_divfail", 0, file, line);
+    __real_gs_divfail(file, line);
+}
+
+void __real_gs_divovf(const char *file, int line);
+void __wrap_gs_divovf(const char *file, int line);
+void __wrap_gs_divovf(const char *file, int line) {
+    corr_fail("gs_divovf", 0, file, line);
+    __real_gs_divovf(file, line);
+}
+
+void __real_gs_ovf(int64_t a, const char *op, int64_t b, const char *type, const char *file, int line);
+void __wrap_gs_ovf(int64_t a, const char *op, int64_t b, const char *type, const char *file, int line);
+void __wrap_gs_ovf(int64_t a, const char *op, int64_t b, const char *type, const char *file, int line) {
+    corr_fail("gs_ovf", (uint64_t)a, file, line);
+    __real_gs_ovf(a, op, b, type, file, line);
+}
+
+void __real_gs_ovf_neg(int64_t a, const char *type, const char *file, int line);
+void __wrap_gs_ovf_neg(int64_t a, const char *type, const char *file, int line);
+void __wrap_gs_ovf_neg(int64_t a, const char *type, const char *file, int line) {
+    corr_fail("gs_ovf_neg", (uint64_t)a, file, line);
+    __real_gs_ovf_neg(a, type, file, line);
+}
+
+void __real_gs_asfail_i(const char *why, int64_t v, const char *type, const char *file, int line);
+void __wrap_gs_asfail_i(const char *why, int64_t v, const char *type, const char *file, int line);
+void __wrap_gs_asfail_i(const char *why, int64_t v, const char *type, const char *file, int line) {
+    corr_fail("gs_asfail_i", (uint64_t)v, file, line);
+    __real_gs_asfail_i(why, v, type, file, line);
+}
+
+void __real_gs_asfail_u(const char *why, uint64_t v, const char *type, const char *file, int line);
+void __wrap_gs_asfail_u(const char *why, uint64_t v, const char *type, const char *file, int line);
+void __wrap_gs_asfail_u(const char *why, uint64_t v, const char *type, const char *file, int line) {
+    corr_fail("gs_asfail_u", v, file, line);
+    __real_gs_asfail_u(why, v, type, file, line);
+}
+
+void __real_gs_asfail_f(const char *why, double d, int f32, const char *type, const char *file, int line);
+void __wrap_gs_asfail_f(const char *why, double d, int f32, const char *type, const char *file, int line);
+void __wrap_gs_asfail_f(const char *why, double d, int f32, const char *type, const char *file, int line) {
+    corr_fail("gs_asfail_f", 0, file, line);
+    __real_gs_asfail_f(why, d, f32, type, file, line);
+}
+
+void __real_gs_stack_check_fail(void);
+void __wrap_gs_stack_check_fail(void);
+void __wrap_gs_stack_check_fail(void) {
+    corr_fail("gs_stack_check_fail", 0, NULL, 0);
+    __real_gs_stack_check_fail();
+}
+
+void __real_gs_stack_overflow(const void *at);
+void __wrap_gs_stack_overflow(const void *at);
+void __wrap_gs_stack_overflow(const void *at) {
+    corr_fail("gs_stack_overflow", 0, NULL, 0);
+    __real_gs_stack_overflow(at);
+}

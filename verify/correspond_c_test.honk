@@ -1,0 +1,130 @@
+// runtime-define: GS_STACK_RESERVE=68719476736
+// (Data stacks are reserved lazily, as honki/driver/main.honk has them, and
+// the two checkers' many fill the address space at 256 GB each.)
+// A self-test of the C backend's runs (correspond_c.honk): whether
+// corresponds_observed (verify/demand/correspond.honk) can fail under C.
+// As correspond_mutants.honk does for the other backends, each case is a
+// program A and a program B that does something else, standing for a
+// compiler that turned A into B: at every level, B's C run set against
+// honki's run of A must break observes, and A's own C run must not. The
+// cases SAME differ only in what observes leaves out, and must break none.
+// So what the shim records (correspond_c_shim.c) is seen: a write, a flush
+// and an atomic's store each have a case.
+//
+// observes is the demand's spec fn as `honkc generate-fuzzers` writes it
+// out to run: verify/fuzz_corr.honk is generated, not committed.
+//   make:  (in verify/) honkc generate-fuzzers correspond_evidence.honk -o fuzz_corr.honk --stdlib ../stdlib
+//   build: honkc build --admit --trust=unverified -O0 --stdlib stdlib verify/correspond_c_test.honk -o build/corr-c-test
+//   run:   build/corr-c-test [--honkc build/honkc] [--stdlib stdlib]   (from the root)
+import os;
+import honki from "../honki";
+import suite from "../honki/driver";
+import token from "../honki/demand";
+import honkc from "../honkc";
+import x64m from "../machine/x64";
+import .demand.correspond;
+import .correspond_c;
+import .correspond_fs;
+import .correspond_ref;
+import .fuzz_corr;
+
+struct Pair { name: const u8[:], a: const u8[:], b: const u8[:] }
+
+// Every case's text before its main's body.
+let HEAD: const u8[:] = """
+import os;
+atomic x: i64 = 1;
+atomic y: i64 = 2;
+atomic z: u8 = 1;
+program main(args: const u8[:][:]) -> i64 / { Os, Foreign } {
+""";
+
+let BASE: const u8[:] = "print(\"one\"); x.store(5); y.store(6); Stdio::flush_out(); Stdio::write_err(\"err\\n\"); print(f\"two {x.load()} {y.load()}\"); return 3;";
+
+let BROKEN: Pair[6] = [
+    Pair { name: "a write dropped", a: BASE, b: "print(\"one\"); x.store(5); y.store(6); Stdio::flush_out(); print(f\"two {x.load()} {y.load()}\"); return 3;" },
+    Pair { name: "a write moved past a flush", a: BASE, b: "print(\"one\"); x.store(5); y.store(6); Stdio::write_err(\"err\\n\"); Stdio::flush_out(); print(f\"two {x.load()} {y.load()}\"); return 3;" },
+    Pair { name: "a flush dropped", a: BASE, b: "print(\"one\"); x.store(5); y.store(6); Stdio::write_err(\"err\\n\"); print(f\"two {x.load()} {y.load()}\"); return 3;" },
+    Pair { name: "an atomic store changed", a: "x.store(5); return 0;", b: "x.store(6); return 0;" },
+    Pair { name: "an atomic store to another global", a: "x.store(5); return 0;", b: "y.store(5); return 0;" },
+    Pair { name: "a u8 atomic's store changed", a: "z.store(200); return 0;", b: "z.store(201); return 0;" },
+];
+
+let SAME: Pair[2] = [
+    Pair { name: "a write's text cut elsewhere", a: "Stdio::write_out(\"ab\"); Stdio::write_out(\"c\"); return 0;", b: "Stdio::write_out(\"a\"); Stdio::write_out(\"bc\"); return 0;" },
+    Pair { name: "a store and an add that find and leave the same", a: "x.store(5); return 0;", b: "x.add(4); return 0;" },
+];
+
+fn text_of(body: const u8[:], out: u8[>..]&) {
+    out.append(HEAD);
+    out.append(body);
+    out.append("\n}\n");
+}
+
+// Whether, at every level, b's C run breaks observes against honki's run
+// of a as `breaks` says, and a's own C run does not; printed where not.
+fn pair(p: const Pair&, breaks: bool, honkc: const u8[:], stdlib: const u8[:]) -> bool / { Os, Foreign } {
+    var a: u8[>..] = [];
+    var b: u8[>..] = [];
+    text_of(p.a, a);
+    text_of(p.b, b);
+    let r = corr::reference_asks(a[..]);
+    if !corr::accepted(a[..]) || r.end == corr::End.Other || r.end == corr::End.Fuel {
+        print(f"  {p.name}: honki does not run A to its end");
+        return false;
+    }
+    var pa = corr::Program {};
+    corr::add_main(pa, a[..]);
+    var pb = corr::Program {};
+    corr::add_main(pb, b[..]);
+    var ok = true;
+    for level in 0..3 {
+        let ca = corr::c_run_with(pa, level, honkc, stdlib);
+        let cb = corr::c_run_with(pb, level, honkc, stdlib);
+        if !corr::observes(r, ca) {
+            print(f"  {p.name}: -O{level}: A's own C run breaks observes");
+            ok = false;
+        }
+        if corr::observes(r, cb) == breaks {
+            print(f"  {p.name}: -O{level}: B's C run {if breaks { "keeps" } else { "breaks" }} observes");
+            ok = false;
+        }
+    }
+    print(f"{if ok { "ok" } else { "FAIL" }}: {p.name}");
+    return ok;
+}
+
+program main(args: const u8[:][:]) -> i64 / { Os, Foreign } stack(1 << 36) {
+    var honkc: u8[>..] = [];
+    honkc.append(corr::C_HONKC);
+    var stdlib: u8[>..] = [];
+    stdlib.append(corr::C_STDLIB);
+    var i = 1;
+    while i + 1 < args.len && (args[i] == "--honkc" || args[i] == "--stdlib") {
+        if args[i] == "--honkc" {
+            honkc.clear();
+            honkc.append(args[i + 1]);
+        } else {
+            stdlib.clear();
+            stdlib.append(args[i + 1]);
+        }
+        i += 2;
+    }
+    var bad = 0;
+    for p in BROKEN {
+        if !pair(p, true, honkc[..], stdlib[..]) {
+            bad++;
+        }
+    }
+    for p in SAME {
+        if !pair(p, false, honkc[..], stdlib[..]) {
+            bad++;
+        }
+    }
+    print(f"correspond_c_test: {bad} failing cases of {BROKEN.len + SAME.len}");
+    return if bad == 0 {
+        0
+    } else {
+        1
+    };
+}
