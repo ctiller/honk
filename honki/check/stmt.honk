@@ -50,11 +50,12 @@ import .instances;
 import .loopdest;
 import .rtcheck;
 
-// Brings a refinement's binder into scope at a fresh frame slot of type t
-// and checks its predicate; the slot's offset.
+// Brings a refinement's binder, of type t (a reference's as a parameter's
+// is), into scope at a fresh frame slot and checks its predicate; its offset.
 fn check_pred(g: Prog&, a: hast::Ast&, src: const u8[:], pred: i64, binder: i64, t: i64) -> i64 {
     let mark = g.scopes.len;
-    let off = bind(g, binder, t, false, false);
+    let ref = t >= 0 && g.types[t].k == TK.Ref;
+    let off = bind(g, binder, if ref { g.types[t].a } else { t }, false, ref);
     g.sctx++; expect(g, a, src, pred, g.t_bool); g.sctx--;   // (spec code, proofs §4.6)
     g.scopes.resize(mark);
     return off;
@@ -123,7 +124,13 @@ fn check_block(g: Prog&, a: hast::Ast&, src: const u8[:], stmts: hast::List, tai
         t = if t == g.t_never { g.t_never } else { tt };
         // The body's value is the function's (its return rule applies);
         // another block's value outlives the block.
-        if body { check_return_root(g, a, src, tail, a.nodes[tail].pos); note_ret_param(g, a, src, tail); note_ro_return(g, a, tail); if g.ret >= 0 && (g.types[g.ret].k == TK.Ref || g.types[g.ret].k == TK.Opt) && g.types[g.ret].b == 4 { note_store(g, a, src, tail, g.ret, -1); } }
+        if body {
+            check_return_root(g, a, src, tail, a.nodes[tail].pos);
+            pending_tail_root(g, a, src, tail);
+            note_ret_param(g, a, src, tail);
+            note_ro_return(g, a, tail);
+            if g.ret >= 0 && (g.types[g.ret].k == TK.Ref || g.types[g.ret].k == TK.Opt) && g.types[g.ret].b == 4 { note_store(g, a, src, tail, g.ret, -1); }
+        }
         else if want >= 0 { check_block_root(g, a, src, tail, want); note_block_place(g, a, tail); }
         else { check_block_root(g, a, src, tail, settle(g, tt)); note_block_place(g, a, tail); }
     }
@@ -459,14 +466,18 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
         Resume r => {
             if g.ctl_resume < 0 { error(g, n.pos, "resume is only valid in an effect member's body"); return g.t_never; } if defer_ctl_left(g, a, n.pos, "resume") { return g.t_never; }
             g.nx[e] = g.ctl_md;   // its member's ensures (effects.honk)
-            if r.val >= 0 { expect(g, a, src, r.val, g.ctl_resume); consume(g, a, src, r.val); }
+            if r.val >= 0 { limited_value(g, r.val, expect(g, a, src, r.val, g.ctl_resume), g.ctl_resume); consume(g, a, src, r.val); }
             else if g.ctl_resume != g.t_unit && g.ctl_resume != g.t_never && !failed(g) { error(g, n.pos, "resume needs a value"); }
             return g.t_never;
         },
         Unwind u => {
             if g.ctl_with < 0 && g.ctl_region < 0 && g.ctl_resume < 0 { error(g, n.pos, "unwind is only valid in an effect member's body"); return g.t_never; } if defer_ctl_left(g, a, n.pos, "unwind") { return g.t_never; }
-            let ut = if u.val >= 0 { settle(g, expect(g, a, src, u.val, g.ctl_region)) } else { g.t_unit };   // (a bare unwind's region result is (), effects §3.1)
-            if u.val >= 0 { consume(g, a, src, u.val); }
+            let want_r = if g.ctl_region >= 0 { g.ctl_region } else if g.ctl_with >= 0 { g.ctl_unwound } else { -1 };
+            let ut = if u.val >= 0 { settle(g, expect(g, a, src, u.val, want_r)) } else {
+                if want_r >= 0 && want_r != g.t_unit && !failed(g) { mismatch(g, a, src, if g.ctl_with >= 0 { a.nodes[g.ctl_with].pos } else { n.pos }, want_r, g.t_unit); }
+                g.t_unit
+            };   // (a bare unwind's region result is (), effects §3.1)
+            if u.val >= 0 { limited_value(g, u.val, ut, want_r); consume(g, a, src, u.val); }
             if g.ctl_region < 0 && g.ctl_unwound < 0 { g.ctl_unwound = ut; }
             g.nx[e] = g.ctl_with;
             return g.t_never;
@@ -600,6 +611,9 @@ fn check_var_names(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast
         ro_store(g, a, src, init, t);
         if g.types[it].k == TK.Ref { if g.types[it].a != target && !failed(g) { mismatch(g, a, src, pos, t, it); } }
         else if is_varint(g, it) != is_varint(g, target) && !failed(g) { mismatch(g, a, src, a.nodes[init].pos, t, it); return; }
+        // (a writable reference to an enum names no variant's storage, which
+        // it could leave holding another variant, §8.2)
+        else if g.types[t].b != 1 && g.types[t].b != 4 && g.types[settle(g, it)].k == TK.Variant && g.types[settle(g, target)].k == TK.Enum && !failed(g) { mismatch(g, a, src, pos, t, it); return; }
         else {
             if !widens(g, it, target) && !failed(g) { if g.types[it].k == TK.Opt { mismatch(g, a, src, a.nodes[init].pos, t, it); } else { mismatch(g, a, src, pos, target, it); } }   // (an optional is no reference until narrowed, §3.8)
             if !is_place(g, a, init) && !branch_place(g, a, init) { if is_call(a, init) { mismatch(g, a, src, a.nodes[init].pos, t, it); } else if is_call(a, path_base(a, init)) { error(g, a.nodes[init].pos, "storing a reference rooted at <temporary>, which does not outlive the destination"); } else { unsupported(g, pos, "a reference to a temporary"); } }   // (a call's value is no storage, §9.2)
@@ -630,8 +644,8 @@ fn check_var_names(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast
         // An untyped binding of a non-fixed lvalue binds it by reference (§4.1).
         // `excl x` binds a reference with the excl right (§9.6).
         else if is_excl(a, init) { is_ref = true; } else if branch_copy(g, a, src, init, t) {}
-        else if is_call(a, init) && g.nref[init] && non_fixed(g, t) { is_ref = true; }   // (a call's reference result to a non-fixed value denotes it, §3.8, §4.1)
-        else if non_fixed(g, t) && !rvalue(g, a, init) && !(linear(g, t) && !is_place(g, a, init)) {
+        else if is_call(a, init) && g.nref[init] && not_fixed(g, t) { is_ref = true; }   // (a call's reference result to a non-fixed value denotes it, §3.8, §4.1)
+        else if not_fixed(g, t) && !rvalue(g, a, init) && !(linear(g, t) && !is_place(g, a, init)) {
             if !is_place(g, a, init) && !failed(g) { error(g, a.nodes[init].pos, "a non-fixed value bound by reference must name storage"); }
             is_ref = true;
         }

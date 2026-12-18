@@ -47,7 +47,11 @@ struct PlEntry { name: i64, pair: i64, serial: i64 }
 
 struct InlinedFvScope { node: i64, effects: core::List }
 
-struct FnLeInfo { pristine: i64, pristine_rows: i64, bound_fn: i64, locals_set: i64, dead: bool, worker: bool, pl_direct: i64, pl_serial: i64 }
+// A local of a function and where it is first bound (pos_code).
+struct LocalAt { code: i64, name: i32 }
+
+// locals: its locals, a range of Le::locals(), n -1 = not computed.
+struct FnLeInfo { pristine: i64, pristine_rows: i64, bound_fn: i64, locals: core::List, dead: bool, worker: bool, pl_direct: i64, pl_serial: i64 }
 
 // The nested functions declared around here, as a stack through `prev`
 // (lower.rs Lowerer::declared).
@@ -69,6 +73,10 @@ struct LeScalars {
     method_defaults: core::List = core::List { first: 0, n: 0 },
     fn_named: i64 = 0,          // le_fn_names.honk: the functions listed by name so far
     fn_renames: i64 = 0,        // and Core's fn_renames when they were
+    next_fresh: i64 = 0,        // le_names.honk: names made so far
+    around_fn: i64 = -1,        // le_handler_names.honk: the function last walked,
+    around_used: i64 = -1,      // the set of its names
+    around_bound: i64 = -1,     // and of those it binds
     last_bare_ops: i64 = -1,    // bind_op's last candidate list_pair, -1 = none
 }
 
@@ -91,6 +99,7 @@ root struct State {
     owners: i64[>..] = [],               // catch.rs: the function owning each node
     local_stamp: i64[>..] = [],
     local_pos: i64[>..] = [],
+    locals: LocalAt[>..] = [],           // the locals of each function, here and not in lists: only this pass reads them
     made_of_sym: i64[>..] = [],
     copy_of_sym: i64[>..] = [],
     nested_head: i64[>..] = [],
@@ -99,6 +108,7 @@ root struct State {
     fn_info: FnLeInfo[>..] = [],
     pl_entries: PlEntry[>..] = [],
     inlined_fv_scopes: InlinedFvScope[>..] = [],
+    noted_names: i64[>..] = [],           // le_names.honk
     fn_name_head: i64[>..] = [],          // le_fn_names.honk: by name, its latest function
     fn_name_next: i64[>..] = [],          // by function, the one of its name before it
     sc: LeScalars = LeScalars {
@@ -125,6 +135,7 @@ capability Le {
     fn owners() -> append i64[>..]&;
     fn local_stamp() -> append i64[>..]&;
     fn local_pos() -> append i64[>..]&;
+    fn locals() -> append LocalAt[>..]&;
     fn made_of_sym() -> append i64[>..]&;
     fn copy_of_sym() -> append i64[>..]&;
     fn nested_head() -> append i64[>..]&;
@@ -134,6 +145,7 @@ capability Le {
     fn pl_entries() -> append PlEntry[>..]&;
     fn trim_pl_entries(n: i64) excl(pl_entries);
     fn inlined_fv_scopes() -> append InlinedFvScope[>..]&;
+    fn noted_names() -> append i64[>..]&;
     fn fn_name_head() -> append i64[>..]&;
     fn fn_name_next() -> append i64[>..]&;
     fn st() -> LeScalars&;
@@ -156,6 +168,7 @@ handler Own(var s: State) for Le {
     fn owners() { s.owners }
     fn local_stamp() { s.local_stamp }
     fn local_pos() { s.local_pos }
+    fn locals() { s.locals }
     fn made_of_sym() { s.made_of_sym }
     fn copy_of_sym() { s.copy_of_sym }
     fn nested_head() { s.nested_head }
@@ -165,6 +178,7 @@ handler Own(var s: State) for Le {
     fn pl_entries() { s.pl_entries }
     fn trim_pl_entries(n: i64) { s.pl_entries.resize(n) by { runtime_check(); }; }
     fn inlined_fv_scopes() { s.inlined_fv_scopes }
+    fn noted_names() { s.noted_names }
     fn fn_name_head() { s.fn_name_head }
     fn fn_name_next() { s.fn_name_next }
     fn st() { s.sc }
@@ -471,15 +485,13 @@ fn pos_code_before(e: i64, at: core::Line) -> bool {
     return eline == 0 || efile != at.file_idx || eline < at.line || eline == at.line && ecol < at.col;
 }
 
-// Whether `name` is bound in `set` (a list_pair of Pair(name, pos_code) ids,
-// the locals of ctx) before position `at`, and no nested function of its
-// name declared since hides it there (language §11.1).
-fn bound_before(ctx: i64, set: i64, name: i64, at: core::Line) -> bool {
-    if set < 0 { return false; }
-    let l = core::pair_list(set);
-    for i in 0..core::len(l) {
-        let p = core::pair_at(core::at(l, i));
-        if p.a == name { return pos_code_before(p.b, at) && !fn_hides_local(ctx, name, p.b, at); }
+// Whether `name` is bound in `set` (a range of Le::locals(), the locals of
+// ctx) before position `at`, and no nested function of its name declared
+// since hides it there (language §11.1).
+fn bound_before(ctx: i64, set: core::List, name: i64, at: core::Line) -> bool {
+    for i in 0..core::len(set) {
+        let p = le::Le::locals()[set.first + i];
+        if p.name == name { return pos_code_before(p.code, at) && !fn_hides_local(ctx, name, p.code, at); }
     }
     return false;
 }
@@ -513,7 +525,7 @@ fn fn_info_ensure(f: i64) {
     if f < 0 { return; }
     while le::Le::fn_info().len <= f {
         le::Le::fn_info().push(FnLeInfo {
-            pristine: -1, pristine_rows: -1, bound_fn: -1, locals_set: -1,
+            pristine: -1, pristine_rows: -1, bound_fn: -1, locals: core::List { first: 0, n: -1 },
             dead: false, worker: false, pl_direct: -1, pl_serial: -1,
         });
     }
@@ -581,14 +593,14 @@ fn bound_fn_set(f: i64, b: i64) {
     le::Le::fn_info()[f].bound_fn = b;
 }
 
-fn fn_locals_set_get(f: i64) -> i64 {
-    if f < 0 || f >= le::Le::fn_info().len { return -1; }
-    return le::Le::fn_info()[f].locals_set;
+fn fn_locals_get(f: i64) -> core::List {
+    if f < 0 || f >= le::Le::fn_info().len { return core::List { first: 0, n: -1 }; }
+    return le::Le::fn_info()[f].locals;
 }
 
-fn fn_locals_set_set(f: i64, set: i64) {
+fn fn_locals_set(f: i64, set: core::List) {
     fn_info_ensure(f);
-    le::Le::fn_info()[f].locals_set = set;
+    le::Le::fn_info()[f].locals = set;
 }
 
 fn dead_fn_get(f: i64) -> bool {

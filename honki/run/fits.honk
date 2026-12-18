@@ -1,14 +1,17 @@
 // Values going to places that bound their length or have storage of their
-// own: a T[..k]'s capacity and its slots (language §5.3), and a length
-// type's range (§3.3).
+// own: a T[..k]'s capacity and its slots (language §5.3), a length type's
+// range (§3.3), the type of a tuple's field, and the elements move_from
+// copies over others (§3.3).
 namespace hrun;
 import syntax.ast;
 import check.types;
 import check.tuples;
-import check.array;
+import check.limited;
 import .value;
 import .state;
 import .array;
+import .ends;
+import .nest;
 import .call;
 import .eval;
 
@@ -29,10 +32,9 @@ fn tuple_field(g: hchk::Prog&, t: i64, i: i64) -> i64 {
 // stack: its elements copied into lim's own storage, which v's length may
 // not exceed (Check::capacity, §5.3).
 fn assign_limited(g: hchk::Prog&, st: St&, s: i64, o: i64, t: i64, pos: i64) -> Out {
-    let c = pop(st);
+    let c = st.vs[st.sp - 1];
     let d = cell(st, s, o);
     if !valid(st, d.s, d.b) {
-        push(st, c);
         store(st, s, o, 1);
         return normal();
     }
@@ -43,12 +45,89 @@ fn assign_limited(g: hchk::Prog&, st: St&, s: i64, o: i64, t: i64, pos: i64) -> 
     if (c.n as i64) > cap {
         return check_with(st, hval::CK_CAPACITY, pos, c.n as i64, cap, 0);
     }
-    let es = hchk::size(g, g.types[t].a);
-    for i in 0..(c.n as i64) * es {
-        put(st, d.s, i, cell(st, c.s, c.o + i));
-    }
-    put(st, s, o, Cell { t: d.t, s: d.s, o: d.o, n: c.n, b: d.b });
+    let h = fill_slots(g, st, t, d, c);
+    end_value(g, st, st.sp - 1);
+    st.sp -= 1;
+    put(st, s, o, h);
     return normal();
+}
+
+// Array c's elements written into the slots of d, an array of type t: d's
+// handle as long as c.
+fn fill_slots(g: hchk::Prog&, st: St&, t: i64, d: Cell, c: Cell) -> Cell {
+    let e = g.types[t].a;
+    let es = hchk::size(g, e);
+    agrow(st, d.s, (c.n as i64) * es);
+    if c.s != d.s {
+        for i in 0..c.n {
+            let base = st.sp;
+            load(st, c.s, c.o + i * es, es);
+            into_slots(g, st, e, d.s, d.o + i * es, base);
+            for j in 0..es {
+                put(st, d.s, d.o + i * es + j, st.vs[base + j]);
+            }
+            st.sp = base;
+        }
+    }
+    return Cell { t: d.t, s: d.s, o: d.o, n: c.n, b: d.b };
+}
+
+// The value of type t in the cells vs[at..], about to be stored at (s, o),
+// over one of its type or where one was popped: each T[..k] in it whose slot
+// there has storage writes its elements into that storage, which references
+// to the slot's elements name (§5.3: each slot stays an instance of its
+// type), and takes its handle.
+fn into_slots(g: hchk::Prog&, st: St&, t0: i64, s: i64, o: i64, at: i64) {
+    let t = hchk::settle(g, t0);
+    if t < 0 || !hchk::holds_limited(g, t) {
+        return;
+    }
+    let u = g.types[t];
+    let d = cell(st, s, o);
+    match u.k {
+        Arr => {
+            let c = st.vs[at];
+            if d.t < 0 || d.s > -2 || c.s > -2 || d.s == c.s || d.t != c.t || !valid(st, d.s, d.b) || !valid(st, c.s, c.b) {
+                return;
+            }
+            let r = st.aown[-2 - d.s];
+            if r.hs != s || r.ho != o || r.hb != serial_of(st, s) || r.ht != d.t {
+                return;
+            }
+            let h = fill_slots(g, st, t, d, c);
+            let sp = st.sp;
+            push(st, c);
+            end_value(g, st, sp);
+            st.sp = sp;
+            st.vs[at] = h;
+        },
+        Array => {
+            let es = hchk::size(g, u.a);
+            for i in 0..u.b {
+                into_slots(g, st, u.a, s, o + i * es, at + i * es);
+            }
+        },
+        Struct => {
+            let si = g.structs[u.a];
+            for i in 0..si.n {
+                let f = g.flds[si.first + i];
+                into_slots(g, st, f.ty, s, o + f.offset, at + f.offset);
+            }
+        },
+        _ => {
+            // An ADT's payload, over one of the same variant (§3.5).
+            let v = st.vs[at];
+            let e = g.enums[u.a];
+            if d.t < 0 || v.t < 0 || d.b != v.b || (is_nest(g, t) && d.t != v.t) || v.b >= e.n as! u64 {
+                return;
+            }
+            let vi = g.vars[e.first + (v.b as! i64)];
+            for i in 0..vi.fn_ {
+                let f = g.flds[vi.ffirst + i];
+                into_slots(g, st, f.ty, s, o + 1 + f.offset, at + 1 + f.offset);
+            }
+        },
+    }
 }
 
 // A value of array or tuple type t on top of the value stack, going where
@@ -83,7 +162,8 @@ fn len_fits(g: hchk::Prog&, st: St&, t: i64, pos: i64) -> Out {
     return normal();
 }
 
-// `dst.move_from(src)` (§3.3): the elements copied as memmove does.
+// `dst.move_from(src)` (§3.3): the elements copied as memmove does, each
+// a value of its own (§4.1).
 fn eval_move_from(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, dst: i64, from: i64) -> Out {
     let dt = hchk::settle(g, g.nty[dst]);
     let elem = g.types[dt].a;
@@ -106,13 +186,21 @@ fn eval_move_from(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i
     }
     let n = d.n * es;
     // (Through the value stack: the ranges may overlap.)
+    let base = st.sp;
     for i in 0..n {
         push(st, cell(st, s.s, s.o + i));
     }
-    var i = n - 1;
-    while i >= 0 {
-        put(st, d.s, d.o + i, pop(st));
-        i--;
+    for i in 0..d.n {
+        if !own_at(g, st, elem, base + i * es) {
+            return stuck();
+        }
     }
+    for i in 0..d.n {
+        into_slots(g, st, elem, d.s, d.o + i * es, base + i * es);
+    }
+    for i in 0..n {
+        put(st, d.s, d.o + i, st.vs[base + i]);
+    }
+    st.sp = base;
     return normal();
 }
