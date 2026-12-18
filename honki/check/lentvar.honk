@@ -1,0 +1,198 @@
+// A variant's storage given for a reference to its enum written without a
+// right (language §8.2, §9.7): judged once every body is checked.
+namespace hchk;
+import syntax.ast;
+import .types;
+import .names;
+import .generic;
+import .constness;
+import .roots;
+import .nest;
+import .expr;
+
+// Once every body is checked: a variant's storage given for a parameter
+// that is a reference to its enum written without a right (§9.5, §9.7) is
+// an error unless the callee only reads it: a write, or a way out for it
+// (a returned reference, a store, a call this cannot follow), could leave
+// another variant there (§8.2).
+fn judge_lent_variants(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    for i in 0..g.cvar.len / 3 {
+        var seen: i64[>..] = [];
+        if !lends_on(g, a, src, g.cvar[3 * i], g.cvar[3 * i + 1], seen) {
+            continue;
+        }
+        let x = g.cvar[3 * i + 2];
+        mismatch(g, a, src, a.nodes[x].pos, g.pinfo[g.fns[g.cvar[3 * i]].first + g.cvar[3 * i + 1]].ty, g.nty[x]);
+        return;
+    }
+}
+
+// Whether parameter p of function f may write what it is given, or pass
+// it on where it could be: all but the uses each_read_use accepts, and any
+// function that returns a reference. A cycle (`seen`) adds nothing of its
+// own.
+fn lends_on(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, p: i64, seen: i64[>..]&) -> bool {
+    if f < 0 || f >= g.fns.len {
+        return true;
+    }
+    for i in 0..seen.len / 2 {
+        if seen[2 * i] == f && seen[2 * i + 1] == p {
+            return false;
+        }
+    }
+    seen.push(f);
+    seen.push(p);
+    let fi = g.fns[f];
+    if fi.ext >= 0 || fi.generic || p < 0 || p >= fi.n {
+        return true;
+    }
+    let pt = g.types[settle(g, g.pinfo[fi.first + p].ty)];
+    if pt.k == TK.Ref && (pt.b == 1 || pt.b == 4) {
+        return false;
+    }
+    if (fi.ret >= 0 && holds_view(g, fi.ret)) || writes_param(g, f, p) {
+        return true;
+    }
+    let fd = fn_decl_of(a, fi.decl);
+    if p >= fd.params.n || fd.body < 0 {
+        return true;
+    }
+    let name = a.params[hast::at(a, fd.params, p)].name;
+    let lo = a.nodes[fd.body].pos;
+    let hi = a.nodes[fd.body].end;
+    var uses: i64 = 0;
+    var reads: i64 = 0;
+    for i in 0..a.nodes.len {
+        if a.nodes[i].pos < lo || a.nodes[i].end > hi {
+            continue;
+        }
+        match a.nodes[i].e {
+            Ident _ => {
+                if names_local(a, src, i, name) {
+                    uses++;
+                }
+            },
+            _ => {
+                reads += read_uses(g, a, src, i, name, fd.body, seen);
+            },
+        }
+    }
+    return reads != uses;
+}
+
+// Whether f's own body writes parameter p (constness.honk's records).
+fn writes_param(g: Prog&, f: i64, p: i64) -> bool {
+    var w: i64[>..] = [];
+    return first_write(g, f, p, false, w) >= 0;
+}
+
+// How many of node e's own operands are `name` only read: what a match
+// matches, a literal renders, the body's value or a `return` copies (its
+// result holds no reference), or an argument for a parameter of a
+// function the call names that only reads it (lends_on).
+fn read_uses(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, name: i64, body: i64, seen: i64[>..]&) -> i64 {
+    var n: i64 = 0;
+    match a.nodes[e].e {
+        Match m => {
+            if names_local(a, src, m.scrutinee, name) {
+                n++;
+            }
+        },
+        FStr f => {
+            for i in 0..f.parts.n {
+                if names_local(a, src, hast::at(a, f.parts, i), name) {
+                    n++;
+                }
+            }
+        },
+        Return r => {
+            if nested_at(a, body, e) {
+                return 0;
+            }
+            for i in 0..r.vals.n {
+                if names_local(a, src, hast::at(a, r.vals, i), name) {
+                    n++;
+                }
+            }
+        },
+        Block b => {
+            if e == body && names_local(a, src, b.tail, name) {
+                n++;
+            }
+        },
+        Call c => {
+            let r = g.nres[e];
+            let f = if (r == R_FN || r == R_METHOD) && g.naux[e] >= 0 && g.naux[e] < g.fns.len {
+                g.naux[e]
+            } else {
+                -1
+            };
+            var recv = -1;
+            match a.nodes[c.callee].e {
+                Dot d => {
+                    if r == R_METHOD {
+                        recv = d.obj;
+                    }
+                },
+                _ => {},
+            }
+            let skip = if recv >= 0 {
+                1
+            } else {
+                0
+            };
+            for i in 0..c.args.n + skip {
+                let x = if i < skip {
+                    recv
+                } else {
+                    hast::at(a, c.args, i - skip)
+                };
+                if f >= 0 && names_local(a, src, x, name) && !lends_on(g, a, src, f, i, seen) {
+                    n++;
+                }
+            }
+        },
+        _ => {},
+    }
+    return n;
+}
+
+// Whether node e is in a function nested in `body`, or a member of a
+// handler installed there: its `return` leaves that, not the body's.
+fn nested_at(a: hast::Ast&, body: i64, e: i64) -> bool {
+    let lo = a.nodes[body].pos;
+    let hi = a.nodes[body].end;
+    let at = a.nodes[e].pos;
+    for i in 0..a.nodes.len {
+        if a.nodes[i].pos < lo || a.nodes[i].end > hi {
+            continue;
+        }
+        match a.nodes[i].e {
+            DeclStmt d => {
+                if decl_holds(a, d.decl, at) {
+                    return true;
+                }
+            },
+            With w => {
+                for k in 0..w.members.n {
+                    if decl_holds(a, hast::at(a, w.members, k), at) {
+                        return true;
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Whether function declaration d's body holds position at.
+fn decl_holds(a: hast::Ast&, d: i64, at: i64) -> bool {
+    match a.decls[d].d {
+        Fn x => {
+            return x.f.body >= 0 && a.nodes[x.f.body].pos <= at && at < a.nodes[x.f.body].end;
+        },
+        _ => {},
+    }
+    return false;
+}
