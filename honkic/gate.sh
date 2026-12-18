@@ -64,10 +64,10 @@ cp honkic/testdata/accepted.lean "$TMP/cases/Accepted.lean"
 evidence "$TMP/honkic" honkic/Honk.lean machine/x64/evidence "$TMP/real.txt"
 "$TMP/gate" runs "$TMP/real.txt"
 
-mkdir "$TMP/tampered"
-cp machine/x64/evidence/*.honk "$TMP/tampered/"
-"$TMP/gate" edit "$TMP/tampered/core_0.honk" "rip: 0x0000000000100004" "rip: 0x0000000000100005" "let OBS_0"
-evidence "$TMP/honkic" honkic/Honk.lean "$TMP/tampered" "$TMP/tampered.txt"
+# (the whole of machine/x64, which the evidence files import as "..", for honki's check)
+cp -r machine/x64 "$TMP/tampered"
+"$TMP/gate" edit "$TMP/tampered/evidence/core_0.honk" "rip: 0x0000000000100004" "rip: 0x0000000000100005" "let OBS_0"
+evidence "$TMP/honkic" honkic/Honk.lean "$TMP/tampered/evidence" "$TMP/tampered.txt"
 "$TMP/gate" tampered "$TMP/tampered.txt" core_0_case_0_alu_rr
 
 # honkic-mutation: each must leave Lean a file it accepts and a run that disagrees.
