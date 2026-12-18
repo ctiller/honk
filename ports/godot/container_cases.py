@@ -4,9 +4,15 @@ import struct
 if __package__:
     from .aspect_cases import add_aspects, check_aspects, write_aspects
     from .box_cases import add_boxes, check_boxes, write_boxes
+    from .direction_cases import add_directions, check_directions, write_directions
+    from .grid_cases import add_grids, check_grids, write_grids
+    from .flow_cases import add_flows, check_flows, write_flows
 else:
     from aspect_cases import add_aspects, check_aspects, write_aspects
     from box_cases import add_boxes, check_boxes, write_boxes
+    from direction_cases import add_directions, check_directions, write_directions
+    from grid_cases import add_grids, check_grids, write_grids
+    from flow_cases import add_flows, check_flows, write_flows
 
 MARGINS = """theme_override_constants/margin_left = 3
 theme_override_constants/margin_top = 2
@@ -67,6 +73,9 @@ NESTED = {
 def write_containers(work):
     write_aspects(work)
     write_boxes(work)
+    write_directions(work)
+    write_grids(work)
+    write_flows(work)
     (work / "container-reattach.tscn").write_text("""[gd_scene format=3]
 [node name="Root" type="MarginContainer"]
 offset_right = 20
@@ -182,6 +191,9 @@ color = Color(0, 0, 1, 1)
 def add_containers(camera):
     add_aspects(camera)
     add_boxes(camera)
+    add_directions(camera)
+    add_grids(camera)
+    add_flows(camera)
     wait = ("wait", 0, 0, 0)
     sequences = {name: case[-1] for name, case in CASES.items()}
     for name, edits in (sequences | LIVE | NESTED).items():
@@ -195,6 +207,9 @@ def add_containers(camera):
 def check_containers(frames, views, ref, stride):
     check_aspects(frames, views, ref, stride)
     check_boxes(frames, views, ref, stride)
+    check_directions(frames, views, ref, stride)
+    check_grids(frames, views, ref, stride)
+    check_flows(frames, views, ref, stride)
     # Check the Godot run independently of the port. Each key identifies
     # a layout, edit step (odd steps follow a deferred sort) and child ID.
     expected = {
