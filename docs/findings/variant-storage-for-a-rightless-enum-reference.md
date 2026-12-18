@@ -9,14 +9,17 @@ read(v);   // honki/tests/typing/variant_field_results.honk
 sq(c);     // would leave a Square in a Circle's storage
 ```
 
-What the text says: `docs/design/language/09.7-inferred-and-declared-rights.md`
-(§9.7) makes a parameter written `T&` take "the caller's right capped at
-append", with "the body's uses ... checked against that right".
-`docs/design/language/08-adts-in-use.md` (§8.2) says a variant value
-"converts implicitly to its ADT where the ADT is expected", and that
-variant types are usable "behind references". Neither says what right a
-variant's storage grants when given for a reference to its enum: write,
-as its own declaration (`var`) grants, or read only, as the enum's.
+What the text says:
+`docs/design/language/09.7-inferred-and-declared-rights.md` (§9.7) makes a
+parameter written `T&` take "the caller's right capped at append", and
+"The body's uses are checked against that right".
+`docs/design/language/08-adts-in-use.md` (§8.2) makes variant types
+"first-class types, usable directly and behind references
+(`Shape.Circle&`)", and a variant "widens to `Shape` / `K[2]` when mixed
+with other fixed-size variants or passed to a `Shape` / `K` consumer".
+Neither says what right a variant's storage grants when given for a
+reference to its enum: write, as its own declaration (`var`) grants, or
+read only, as storage of the enum's type would need.
 
 honki/tests/typing/variant_field_conversions.honk (`fn read(l: L&) -> L
 { return l; }`) and variant_field_results.honk (the `match` above) give a
