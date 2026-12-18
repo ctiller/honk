@@ -89,6 +89,19 @@ deferred sort. Horizontal and vertical gaps default to four pixels.
 Use `theme_override_constants/h_separation` and `v_separation` in scenes
 or `override_grid_gap` with axis 0 or 1 for live theme assignments.
 
+[FlowContainer, HFlowContainer and VFlowContainer](../../ports/godot/flow_layout.honk)
+wrap visible children into rows or columns at the available width or height.
+Expanding children share each line's spare pixels by stretch ratio up to
+their maximums. Use `alignment` for each line and `last_wrap_alignment`
+(`Control.last_wrap`) for a short final line relative to the preceding
+one. `reverse_fill` reverses line order. Mirroring uses the scaled
+rectangle. Wrapping uses the local size. Use `override_grid_gap` for
+spacing and `set_flow_vertical` for FlowContainer orientation.
+Visible flows sort during `layout_controls` after alignment, orientation
+or reverse fill edits. Read `flow_lines` for the line count and `flow_first`
+for the child count on the first line. Multiline flows use the current
+TextureRect size for fit expand modes.
+
 For live edits, pass updated settings to `apply_control` and call
 `layout_controls`. Use `override_margin` on those settings for a theme
 assignment or `override_separation` for the signed box gap. Repeating
@@ -130,8 +143,10 @@ Collapsed or reversed source spans are device dependent.
 
 ## Results
 
-The 6,342 matching layout traces contain 21,377 control records.
-Coverage includes 2,879 TextureRect, 280 NinePatchRect and 1,416 container frames.
+The 6,714 matching layout traces contain 23,829 control records.
+Coverage includes 2,879 TextureRect, 280 NinePatchRect and 1,788 container frames.
+The [flow cases](../../ports/godot/flow_cases.py) contribute 372 frames,
+2,452 control records and 396 line counts.
 The [grid cases](../../ports/godot/grid_cases.py) contribute 432 frames and
 2,628 records, [aspect ratio](../../ports/godot/aspect_cases.py) 112 frames and
 336 records, and [box layout](../../ports/godot/box_cases.py) 540 frames and

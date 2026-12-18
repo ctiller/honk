@@ -23,21 +23,21 @@ list supported features, comparison results and limits.
   [texture sampling](texture_sampling.honk)
   and [host capability probes](mesh_3d_test.honk)
 * [Billboard, fixed size and growth](billboard.honk),
-  [host shader checks](billboard_test.honk) and [render comparisons](billboard_cases.py)
+  [tests](billboard_test.honk) and [cases](billboard_cases.py)
 * [Emission maps](../../docs/status/godot_lighting.md#shading),
-  [host sampling checks](emission_test.honk) and [emission comparisons](emission_cases.py)
+  [tests](emission_test.honk) and [cases](emission_cases.py)
 * [Roughness, metallic and occlusion maps](../../docs/status/godot_maps.md),
   [texture storage](mesh_textures.honk), [mesh sampling](mesh_sampling.honk),
-  [host map checks](map_test.honk) and [map comparisons](map_cases.py)
-* [Tangent-space normal maps](mesh_normals.honk), [host shader checks](normal_test.honk)
-  and [normal map comparisons](normal_cases.py)
-* [Detail layers](mesh_detail.honk), [host shader checks](detail_test.honk)
-  and [detail comparisons](detail_cases.py)
+  [tests](map_test.honk) and [cases](map_cases.py)
+* [Tangent-space normal maps](mesh_normals.honk), [tests](normal_test.honk)
+  and [cases](normal_cases.py)
+* [Detail layers](mesh_detail.honk), [tests](detail_test.honk)
+  and [cases](detail_cases.py)
 * [Rim lighting and backlighting](../../docs/status/godot_diffuse.md),
-  [shader math](mesh_diffuse.honk), [host checks](diffuse_test.honk)
+  [shader math](mesh_diffuse.honk), [tests](diffuse_test.honk)
   and [comparisons](diffuse_cases.py)
 * [Clearcoat](../../docs/status/godot_clearcoat.md), [shader math](mesh_clearcoat.honk),
-  [host checks](clearcoat_test.honk) and [comparisons](clearcoat_cases.py)
+  [tests](clearcoat_test.honk) and [comparisons](clearcoat_cases.py)
 * [Primitive geometry](primitive_mesh.honk), [mesh and material loading](mesh_text.honk)
   and [resource tests](primitive_test.honk)
 * [Surface arrays and direction packing](mesh_attributes.honk), [mesh compression](mesh_compression.honk)
@@ -63,6 +63,7 @@ list supported features, comparison results and limits.
   [clipping](clipping.honk), [layout traces](control_trace.honk) and [UI comparisons](control_cases.py)
 * [Container layout](container_layout.honk), [tests](container_test.honk), [cases](container_cases.py)
 * [AspectRatioContainer tests](aspect_test.honk), [cases](aspect_cases.py)
+* [Flow layout](flow_layout.honk), [tests](flow_test.honk), [cases](flow_cases.py)
 * [Grid layout](grid_layout.honk), [tests](grid_test.honk), [cases](grid_cases.py)
 * [Box layout](box_layout.honk), [size notifications](layout_queue.honk), [tests](box_test.honk), [cases](box_cases.py)
 * [TextureRect](texture_rect.honk), [live texture changes](scene_texture.honk),
@@ -92,7 +93,7 @@ at `build/honkc-graphics-pipe.exe`. The mesh comparison used the working tree's
 standard library and `honkc` with SHA-256 prefix `811dc729a4b24d34`.
 
 ```powershell
-foreach ($test in 'tree','scene','png','loader','container','aspect','grid','box','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail','diffuse','clearcoat','environment') {
+foreach ($test in 'tree','scene','png','loader','container','aspect','grid','flow','box','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail','diffuse','clearcoat','environment') {
     build/honkc-graphics-pipe.exe run "ports/godot/${test}_test.honk"
 }
 py ports/godot/fingerprint.py --honkc build/honkc-graphics-pipe.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
