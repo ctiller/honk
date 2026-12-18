@@ -1,0 +1,310 @@
+"""Godot box layout probes. Edits alternate with a deferred layout read."""
+import struct
+
+CASES = {
+    "redraw": ("HBoxContainer", "theme_override_constants/separation=-16777217", [(3, 1)] * 3, [
+        ("alignment", 0, 1, 0), ("alignment", 0, 2, 0), ("direction", 0, 3, 0), ("separation", 0, 2, 0)]),
+    "horizontal": ("HBoxContainer", "", [(1, 1), (1, 1), (1, 1)], [
+        ("alignment", 0, 1, 0), ("alignment", 0, 2, 0), ("direction", 0, 3, 0),
+        ("alignment", 0, 0, 0), ("separation", 0, -1, 0), ("move", 3, 0, 0)]),
+    "vertical": ("VBoxContainer", "theme_override_constants/separation=1", [(4, 1), (8, 1), (0, 1)], [
+        ("alignment", 0, 2, 0), ("direction", 0, 3, 0), ("size-flags", 2, 0, 3),
+        ("separation", 0, 3, 0), ("visible", 1, 0, 0), ("visible", 1, 1, 0)]),
+    "stretch": ("BoxContainer", "theme_override_constants/separation=1", [(3, 3), (3, 3), (3, 3)], [
+        ("stretch-ratio", 3, 10, 0), ("stretch-ratio", 2, 2, 0), ("vertical", 0, 1, 0), ("maximum", 3, 9, 6),
+        ("vertical", 0, 0, 0), ("size", 0, 28, 29)]),
+    "clip": ("HBoxContainer", "custom_maximum_size=Vector2(18,18)\ntheme_override_constants/separation=2", [(3, 1), (3, 1), (3, 1)], [
+        ("minimum", 2, 13, 5), ("direction", 0, 3, 0), ("propagate", 0, 0, 0), ("propagate", 0, 1, 0),
+        ("maximum", 0, 24, 15), ("visible", 1, 0, 0)]),
+    "rotate": ("BoxContainer", "vertical=true\nalignment=1", [(1, 1), (1, 4), (1, 8)], [
+        ("size", 0, 8, 13), ("vertical", 0, 0, 0), ("separation", 0, 1, 0), ("vertical", 0, 1, 0),
+        ("minimum", 3, 11, 6), ("size-flags", 2, 3, 6)]),
+}
+
+
+NESTED = {
+    "bounded": ("HBoxContainer", (16, 21, 20, 4, 3), (1, 1, 9, 4), [(5, 2, 1, 1), (3, 12, 1, 1), (6, 5, 1, 1)]),
+    "center": ("CenterContainer", (16, 21, -1, 4, 2), (1, 1, -1, None), [(10, 8, 1, 1), (6, 11, 1, 1)]),
+    "rows": ("HBoxContainer", (16, 24, -1, 1, 2), (1, 1, -1, 4), [(6, 10, 3, 3), (7, 9, 3, 8), (8, 3, 3, 1)]),
+    "reveal": ("HBoxContainer", (16, 24, 24, 1, 3), (1, 1, -1, 4), [(6, 10, 3, 3), (7, 9, 3, 8), (8, 3, 3, 1)]),
+    "column": ("VBoxContainer", (11, 14, 25, 0, 2), (3, 8, 8, 2), [(9, 5, 1, 8), (6, 9, 4, 8), (9, 4, 1, 8)]),
+}
+RESIZE = [
+    ("maximum", 0, 18, 21), ("direction", 0, 3, 0), ("minimum", 2, 11, 7), ("maximum", 1, 15, 16),
+    ("visible", 3, 0, 0), ("visible", 3, 1, 0), ("maximum", 0, -1, -1), ("maximum", 0, 9, 8),
+]
+EDITS = {name: case[-1] for name, case in CASES.items()} | dict.fromkeys(NESTED, RESIZE)
+EDITS["wrapper"] = [
+    ("visible", 1, 0, 0), ("visible", 1, 1, 0), ("wait", 0, 0, 0),
+    ("visible", 2, 0, 0), ("visible", 2, 1, 0), ("visible", 0, 0, 0), ("visible", 0, 1, 0),
+    ("size-flags", 1, 4, 1), ("separation", 2, 1, 0), ("maximum", 2, 15, -1), ("size-flags", 1, 0, 1),
+]
+EDITS["stack"] = [
+    ("separation", 2, 1, 0), ("wait", 0, 0, 0), ("separation", 2, 4, 0), ("minimum", 3, 6, 8),
+    ("separation", 2, 0, 0), ("visible", 4, 0, 0), ("visible", 4, 1, 0),
+]
+EDITS["bounded"] = [("visible", 1, 0, 0), ("visible", 1, 1, 0), ("direction", 0, 2, 0), ("separation", 1, 1, 0)]
+EDITS["center"] = [("maximum", 0, 18, 18), ("maximum", 1, 8, 12), ("direction", 0, 3, 0), ("maximum", 0, 13, 13)]
+EDITS["reveal"] = [("visible", 1, 0, 0), ("visible", 1, 1, 0), ("wait", 0, 0, 0),
+                   ("direction", 0, 2, 0), ("maximum", 0, 16, 19)]
+EDITS["hidden"] = [
+    ("visible", 0, 0, 0), ("vertical", 0, 1, 0), ("visible", 0, 1, 0),
+    ("visible", 0, 0, 0), ("vertical", 0, 0, 0), ("visible", 0, 1, 0),
+    ("visible", 0, 0, 0), ("minimum", 1, 4, 12), ("visible", 0, 1, 0),
+    ("visible", 0, 0, 0), ("separation", 0, 2, 0), ("visible", 0, 1, 0),
+]
+REDRAWS = [("wait", 0, 0, 0), ("clip-contents", 0, 1, 0), ("pivot", 0, 2, 4),
+           ("filter", 0, 2, 0), ("repeat", 0, 1, 0), ("anchor-edge", 0, 1, 0)]
+
+
+def write_boxes(work):
+    (work / "box-wrapper.tscn").write_text("""[gd_scene format=3]
+[node name="Parent" type="MarginContainer"]
+offset_right=24
+offset_bottom=22
+[node name="Middle" type="MarginContainer" parent="."]
+layout_mode=2
+size_flags_horizontal=8
+[node name="Inner" type="BoxContainer" parent="Middle"]
+layout_mode=2
+custom_maximum_size=Vector2(10,-1)
+[node name="Child0" type="ColorRect" parent="Middle/Inner"]
+layout_mode=2
+custom_minimum_size=Vector2(10,6)
+color=Color(1,0,0,1)
+[node name="Child1" type="ColorRect" parent="Middle/Inner"]
+layout_mode=2
+custom_minimum_size=Vector2(4,2)
+color=Color(0,1,0,1)
+""", encoding="utf-8")
+    (work / "box-stack.tscn").write_text("""[gd_scene format=3]
+[node name="Parent" type="HBoxContainer"]
+offset_right=20
+offset_bottom=15
+[node name="Middle" type="VBoxContainer" parent="."]
+layout_mode=2
+custom_maximum_size=Vector2(17,-1)
+[node name="Inner" type="HBoxContainer" parent="Middle"]
+layout_mode=2
+theme_override_constants/separation=3
+[node name="Child0" type="ColorRect" parent="Middle/Inner"]
+layout_mode=2
+custom_minimum_size=Vector2(11,8)
+color=Color(1,0,0,1)
+[node name="Child1" type="ColorRect" parent="Middle/Inner"]
+layout_mode=2
+custom_minimum_size=Vector2(10,8)
+color=Color(0,1,0,1)
+[node name="Child2" type="ColorRect" parent="Middle"]
+layout_mode=2
+custom_minimum_size=Vector2(7,6)
+color=Color(0,0,1,1)
+""", encoding="utf-8")
+    (work / "box-hidden.tscn").write_text("""[gd_scene format=3]
+
+[node name="Root" type="BoxContainer"]
+offset_right=10
+custom_maximum_size=Vector2(15,-1)
+
+[node name="A" type="ColorRect" parent="."]
+layout_mode=2
+custom_minimum_size=Vector2(7,3)
+color=Color(1,0,0,1)
+
+[node name="B" type="ColorRect" parent="."]
+layout_mode=2
+custom_minimum_size=Vector2(11,9)
+color=Color(0,1,0,1)
+""", encoding="utf-8")
+    (work / "box-color.tscn").write_text("""[gd_scene format=3]
+
+[node name="Strip" type="ColorRect"]
+offset_left=-150010
+offset_right=-10
+offset_bottom=11
+""", encoding="utf-8")
+    for name, (kind, outer, inner, children) in NESTED.items():
+        width, height, limit, gap, direction = outer
+        horizontal, vertical, child_limit, spacing = inner
+        scene = f"""[gd_scene format=3]
+
+[node name="Parent" type="HBoxContainer"]
+offset_right={width}
+offset_bottom={height}
+custom_maximum_size=Vector2({limit},-1)
+layout_direction={direction}
+theme_override_constants/separation={gap}
+
+[node name="Inner" type="{kind}" parent="."]
+layout_mode=2
+size_flags_horizontal={horizontal}
+size_flags_vertical={vertical}
+custom_maximum_size=Vector2({child_limit},-1)
+"""
+        if spacing is not None:
+            scene += f"theme_override_constants/separation={spacing}\n"
+        for i, (w, h, x, y) in enumerate(children):
+            color = ("1,0,0", "0,1,0", "0,0,1")[i]
+            scene += f"""
+[node name="Child{i}" type="ColorRect" parent="{'.' if i == len(children) - 1 else 'Inner'}"]
+layout_mode=2
+custom_minimum_size=Vector2({w},{h})
+size_flags_horizontal={x}
+size_flags_vertical={y}
+color=Color({color},1)
+"""
+        (work / f"box-{name}.tscn").write_text(scene, encoding="utf-8")
+    for name, (kind, props, flags, _) in CASES.items():
+        scene = f"""[gd_scene format=3]
+
+[node name="Box" type="{kind}"]
+offset_left=2
+offset_top=3
+offset_right=29
+offset_bottom=28
+{props}
+"""
+        for i, (color, size, ratio) in enumerate([("1,0,0", "4,3", 1), ("0,1,0", "6,4", 2), ("0,0,1", "3,5", 1)]):
+            x, y = flags[i]
+            scene += f"""
+[node name="Child{i}" type="ColorRect" parent="."]
+layout_mode=2
+custom_minimum_size=Vector2({size})
+size_flags_horizontal={x}
+size_flags_vertical={y}
+size_flags_stretch_ratio={ratio}
+color=Color({color},1)
+"""
+        (work / f"box-{name}.tscn").write_text(scene, encoding="utf-8")
+
+
+def add_boxes(camera):
+    wait = ("wait", 0, 0, 0)
+    for edit in REDRAWS:
+        camera(f"redraw {edit[0]}", 128, [wait, ("size", 0, 150001, 11), wait,
+               edit, wait, ("position", 0, -149980, 0), wait], "box-color")
+    for name, edits in EDITS.items():
+        sequence = [wait]
+        for edit in edits:
+            sequence.extend((edit, wait))
+        for flags in (0, 259):
+            camera(f"box {name} {flags}", flags | 128, sequence, f"box-{name}")
+
+
+def check_boxes(frames, views, ref, stride):
+    # Even steps read the setters, odd steps include deferred sorting.
+    expected = {
+        ("wrapper", 1, 1): (10, 0, 14, 22),
+        ("wrapper", 4, 4): (14, 0, 4, 22),
+        ("wrapper", 5, 1): (10, 0, 14, 22),
+        ("wrapper", 7, 1): (10, 0, 14, 22),
+        ("wrapper", 9, 1): (24, 0, 0, 22),
+        ("wrapper", 11, 1): (10, 0, 14, 22),
+        ("stack", 2, 4): (14, 0, 3, 8),
+        ("stack", 3, 4): (12, 0, 5, 8),
+        ("stack", 3, 5): (0, 12, 17, 6),
+        ("stack", 5, 5): (0, 12, 17, 6),
+        ("stack", 11, 5): (0, 12, 16, 6),
+        ("stack", 13, 5): (0, 12, 7, 6),
+        ("bounded", 1, 2): (10, 0, 2, 21),
+        ("bounded", 3, 2): (7, 0, 5, 21),
+        ("center", 3, 0): (0, 0, 18, 18),
+        ("center", 5, 0): (0, 0, 18, 11),
+        ("center", 5, 3): (12, 0, 6, 11),
+        ("hidden", 1, 2): (11, 0, 4, 9),
+        ("hidden", 6, 0): (0, 0, 11, 16),
+        ("hidden", 6, 2): (11, 0, 11, 9),
+        ("hidden", 7, 2): (0, 7, 11, 9),
+        ("hidden", 18, 0): (0, 0, 15, 12),
+        ("hidden", 22, 0): (0, 0, 13, 12),
+        ("hidden", 24, 0): (0, 0, 15, 12),
+        ("hidden", 25, 2): (6, 0, 9, 12),
+        ("reveal", 3, 1): (3, 0, 15, 24),
+        ("reveal", 5, 2): (9, 0, 6, 24),
+        ("reveal", 7, 2): (9, 0, 6, 24),
+        ("rows", 3, 4): (18, 0, 0, 21),
+        ("rows", 5, 1): (17, 0, 9, 21),
+        ("rows", 12, 1): (9, 0, 9, 16),
+        ("rows", 13, 1): (11, 0, 9, 16),
+        ("rows", 13, 2): (20, 0, 0, 16),
+        ("rows", 15, 2): (18, 0, 4, 16),
+        ("column", 9, 3): (1, 11, 6, 7),
+        ("column", 12, 3): (1, 11, 6, 9),
+        ("column", 13, 3): (1, 11, 6, 7),
+        ("column", 17, 3): (0, 17, 0, 0),
+        ("redraw", 3, 3): (-8388589, 0, 8388616, 25),
+        ("redraw", 4, 3): (-8388588, 0, 8388615, 25),
+        ("horizontal", 2, 1): (3, 0, 4, 25),
+        ("horizontal", 7, 3): (0, 0, 3, 25),
+        ("horizontal", 11, 2): (18, 0, 6, 25),
+        ("horizontal", 13, 3): (24, 0, 3, 25),
+        ("vertical", 2, 1): (11, 11, 4, 3),
+        ("vertical", 5, 3): (24, 20, 3, 5),
+        ("vertical", 7, 2): (21, 4, 6, 15),
+        ("vertical", 11, 2): (21, 0, 6, 17),
+        ("stretch", 2, 3): (20, 0, 7, 25),
+        ("stretch", 3, 3): (15, 0, 12, 25),
+        ("stretch", 5, 2): (6, 0, 6, 25),
+        ("stretch", 7, 3): (0, 11, 27, 14),
+        ("stretch", 9, 1): (0, 0, 27, 13),
+        ("stretch", 13, 3): (19, 0, 9, 6),
+        ("clip", 3, 3): (21, 0, 0, 18),
+        ("clip", 5, 1): (24, 0, 0, 18),
+        ("clip", 7, 1): (20, 0, 4, 18),
+        ("clip", 9, 1): (24, 0, 0, 18),
+        ("clip", 13, 2): (10, 0, 14, 15),
+        ("rotate", 5, 0): (2, 3, 21, 20),
+        ("rotate", 6, 0): (2, 3, 15, 20),
+        ("rotate", 7, 3): (12, 15, 3, 5),
+        ("rotate", 13, 3): (0, 14, 11, 6),
+    }
+    images = {}
+    for i, frame in enumerate(frames):
+        if frame.startswith("camera redraw "):
+            _, _, edit, *action = frame.split()
+            if action and int(action[0]) >= 6:
+                width = 20 if edit == "wait" else 21
+                if ref[i * stride + 35:(i + 1) * stride:4].count(255) != width * 11:
+                    raise AssertionError(f"unexpected ColorRect width in {frame}")
+            continue
+        if not frame.startswith("camera box "):
+            continue
+        _, _, name, flags, *action = frame.split()
+        step = int(action[0]) if action else 0
+        data = views[frame]
+        count = 2 + len(NESTED[name][-1]) if name in NESTED else {"hidden": 3, "stack": 6, "wrapper": 5}.get(name, 4)
+        if len(data) != 72 + 64 * count or struct.unpack_from("<I", data, 68) != (count,):
+            raise AssertionError(f"missing box children in {frame}")
+        for node, row in enumerate(struct.iter_unpack("<II14f", data[72:])):
+            rect = expected.get((name, step, node))
+            if row[0] != node or (rect and row[2:6] != rect):
+                raise AssertionError(f"unexpected control {node} in {frame}: {row}")
+        images[name, flags, step] = ref[i * stride + 32:(i + 1) * stride]
+    for flags in ("0", "259"):
+        for step in range(4, 8):
+            row = images["wrapper", flags, step][:128:4]
+            if row != bytes(10) + bytes([255]) * 10 + bytes(12):
+                raise AssertionError(f"unexpected wrapper alignment at {step} for {flags}")
+        for step in range(2, 6):
+            if images["stack", flags, step][2::4].count(255) != 17 * 6:
+                raise AssertionError(f"unexpected lower rectangle at {step} for {flags}")
+        # The one-pixel shrink is below the resize tolerance. Layout
+        # moves the blue rectangle, retaining the previous drawing.
+        for step, width in ((3, 29), (4, 30), (5, 30), (6, 29)):
+            if images["redraw", flags, step][2::4].count(255) != width * 25:
+                raise AssertionError(f"unexpected blue span at {step} for {flags}")
+        for name, edits in EDITS.items():
+            samples = set()
+            visible = True
+            for step in range(2 + 2 * len(edits)):
+                if step >= 2 and step % 2 == 0:
+                    op, target, value, _ = edits[step // 2 - 1]
+                    if op == "visible" and (target == 0 or name == "wrapper"):
+                        visible = bool(value)
+                image = images[name, flags, step]
+                if any(image) != visible:
+                    raise AssertionError(f"unexpected visibility in {name} {flags} step {step}")
+                if visible:
+                    samples.add(image)
+            if len(samples) < 4:
+                raise AssertionError(f"missing box edits in {name} {flags}")

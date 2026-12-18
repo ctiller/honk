@@ -1,0 +1,268 @@
+namespace canvas;
+import .container_layout;
+
+// A box offers each child the full maximum before dividing the row.
+// A later allocation can change that cap again before the child's
+// deferred notification. Keep one pending read of each kind in order.
+enum LayoutEvent { Minimum, Desired, Maximum, Sort }
+struct LayoutRead { id: i64, event: LayoutEvent }
+root struct LayoutQueue {
+    pending: u32[>..] = [],
+    reads: LayoutRead[>..] = [],
+}
+
+fn event_mask(event: LayoutEvent) -> u32 / {} {
+    match event {
+        Minimum => 1u32,
+        Desired => 2u32,
+        Maximum => 4u32,
+        Sort => 8u32,
+    }
+}
+
+fn queue_layout(queue: LayoutQueue&, id: i64, event: LayoutEvent) / {} {
+    if queue.pending.len == 0 {
+        return;
+    }
+    let mask = event_mask(event);
+    let prior = queue.pending[id] by runtime_check();
+    if (prior & mask) == 0u32 {
+        queue.pending[id] = prior | mask;
+        queue.reads.push(LayoutRead { id: id, event: event });
+    }
+}
+
+struct LimitVisit { id: i64, limit: f32[2], revision: i64, returning: bool = false }
+
+// Propagate to descendants synchronously. Their size reads enter
+// the message queue before those of the parent that changed the cap.
+fn assign_box_limit(scene: SceneTree&, queue: LayoutQueue&, id: i64, limit: f32[2], revision: i64) / {} {
+    var stack: LimitVisit[>..] = [LimitVisit { id: id, limit: limit, revision: revision }];
+    while stack.len > 0 {
+        let visit = stack.pop();
+        let branch = scene.branches[visit.id] by runtime_check();
+        var c = match branch.node.effect {
+            Gui g => g.settings,
+            _ => {
+                continue;
+            }
+        };
+        if visit.returning {
+            if c.visible_in_tree {
+                queue_layout(queue, visit.id, LayoutEvent.Minimum);
+                queue_layout(queue, visit.id, LayoutEvent.Desired);
+                queue_layout(queue, visit.id, LayoutEvent.Maximum);
+            }
+            continue;
+        }
+        c.inherited_revision = visit.revision;
+        if c.inherited_maximum == visit.limit {
+            (scene.branches[visit.id] by runtime_check()).node.effect = CanvasEffect.Gui { settings: c };
+            continue;
+        }
+        c.inherited_maximum = visit.limit;
+        c.maximum_valid = false;
+        apply_control((scene.branches[visit.id] by runtime_check()).node, c);
+        stack.push(LimitVisit { id: visit.id, limit: visit.limit, revision: visit.revision, returning: true });
+        if !propagates_maximum(c) {
+            continue;
+        }
+        var inner = effective_maximum(c);
+        if c.container == Container.Margin {
+            for k in 0..2 {
+                let margin = patch_minimum(c.margins[k], c.margins[k + 2]);
+                inner[k] = max(-1.0f32, min(inner[k], inner[k] - margin));
+            }
+        }
+        var child = branch.last;
+        while child >= 0 {
+            let next = c.maximum_revision + 1 by runtime_check();
+            stack.push(LimitVisit { id: child, limit: inner, revision: next });
+            child = (scene.branches[child] by runtime_check()).previous;
+        }
+    }
+}
+
+fn notify_container(scene: SceneTree&, queue: LayoutQueue&, id: i64, desired: bool) / {} {
+    if id < 0 {
+        return;
+    }
+    match (scene.branches[id] by runtime_check()).node.effect {
+        Gui g => {
+            if g.settings.container == Container.None {
+                return;
+            }
+            if desired {
+                queue_layout(queue, id, LayoutEvent.Desired);
+            } else {
+                invalidate_ancestors(scene, id);
+                queue_layout(queue, id, LayoutEvent.Minimum);
+            }
+            queue_layout(queue, id, LayoutEvent.Sort);
+        },
+        _ => {},
+    }
+}
+
+// A preceding child signal can invalidate this minimum between
+// queued sorts. Fitting the child also marks its minimum cache valid,
+// so resolve a dirty subtree before reading the rectangle.
+fn measured_child(scene: SceneTree&, id: i64, settings: Control) -> Control / {} {
+    if settings.container == Container.None || settings.minimum_valid {
+        return settings;
+    }
+    refresh_minimums(scene, id);
+    match (scene.branches[id] by runtime_check()).node.effect {
+        Gui g => g.settings,
+        _ => settings,
+    }
+}
+
+fn sort_children(scene: SceneTree&, queue: LayoutQueue&, id: i64, parent: Control) / {} {
+    if is_box(parent) {
+        sort_box(scene, queue, id, parent);
+        return;
+    }
+    var child = (scene.branches[id] by runtime_check()).first;
+    while child >= 0 {
+        let branch = scene.branches[child] by runtime_check();
+        match branch.node.effect {
+            Gui g => {
+                if g.settings.visible_in_tree {
+                    let settings = measured_child(scene, child, g.settings);
+                    fit_child(parent, (scene.branches[child] by runtime_check()).node, settings);
+                    queue_child_sort(scene, queue, child);
+                }
+            },
+            _ => {},
+        }
+        child = branch.next;
+    }
+}
+
+fn queue_child_sort(scene: const SceneTree&, queue: LayoutQueue&, id: i64) / {} {
+    match (scene.branches[id] by runtime_check()).node.effect {
+        Gui g => {
+            if g.settings.container != Container.None && g.settings.sort_pending && g.settings.visible_in_tree {
+                queue_layout(queue, id, LayoutEvent.Sort);
+            }
+        },
+        _ => {},
+    }
+}
+
+// An earlier maximum signal may have invalidated a nested minimum.
+// Query visible, uncached controls before the next sort can replace
+// their inherited bounds. A hidden child keeps its previous read.
+fn refresh_minimums(scene: SceneTree&, root: i64) / {} {
+    var path: i64[>..] = [];
+    var pending: i64[>..] = [root];
+    while pending.len > 0 {
+        let id = pending.pop();
+        let branch = scene.branches[id] by runtime_check();
+        match branch.node.effect {
+            Gui g => {
+                let c = g.settings;
+                if c.container == Container.None || c.minimum_valid || !c.visible_in_tree {
+                    continue;
+                }
+                path.push(id);
+                var child = branch.first;
+                while child >= 0 {
+                    pending.push(child);
+                    child = (scene.branches[child] by runtime_check()).next;
+                }
+            },
+            _ => {},
+        }
+    }
+    while path.len > 0 {
+        let index = path.pop();
+        match (scene.branches[index] by runtime_check()).node.effect {
+            Gui g => {
+                var c = g.settings;
+                let minimum, _ = container_minimum(scene, index, c, false, false);
+                c.intrinsic = minimum;
+                c.minimum_valid = true;
+                (scene.branches[index] by runtime_check()).node.effect = CanvasEffect.Gui { settings: c };
+            },
+            _ => {},
+        }
+    }
+}
+
+fn flush_layout_reads(scene: SceneTree&, queue: LayoutQueue&) / {} {
+    var index = 0;
+    while index < queue.reads.len {
+        let read = queue.reads[index];
+        index += 1; by runtime_check()
+        let id = read.id;
+        if read.event == LayoutEvent.Minimum {
+            refresh_minimums(scene, id);
+        }
+        let branch = scene.branches[id] by runtime_check();
+        var c = match branch.node.effect {
+            Gui g => g.settings,
+            _ => {
+                continue;
+            }
+        };
+        let mask = event_mask(read.event);
+        queue.pending[id] by runtime_check() = (queue.pending[id] by runtime_check()) & ~mask;
+        if read.event == LayoutEvent.Sort {
+            c.sort_pending = false;
+            c.has_sorted = true;
+            scene.branches[id].node.effect = CanvasEffect.Gui { settings: c };
+            sort_children(scene, queue, id, c);
+            // Child rectangle changes are synchronous. Descendants must
+            // see them before the next deferred maximum read.
+            walk_controls(scene, id, Area { size: c.parent.size, rtl: c.parent.rtl }, LayoutPass.Arrange);
+            continue;
+        }
+        if c.container != Container.None && (!c.minimum_valid || read.event == LayoutEvent.Desired) {
+            let minimum, _ = container_minimum(scene, id, c, false, false);
+            if !c.minimum_valid {
+                c.intrinsic = minimum;
+                c.minimum_valid = true;
+            }
+        }
+        var notify = false;
+        match read.event {
+            Minimum => {
+                notify = report_minimum(c);
+            },
+            Desired => {
+                c.desired_pending = true;
+                grow_to_desired(c);
+                notify = c.desired_changed;
+                c.desired_changed = false;
+            },
+            Maximum => {
+                c.show_pending = false;
+                let limit = effective_maximum(c);
+                notify = c.last_maximum != limit;
+                c.last_maximum = limit;
+            },
+            Sort => {},
+        }
+        if notify && read.event != LayoutEvent.Desired {
+            measure_control(c);
+        }
+        apply_control(scene.branches[id].node, c);
+        // Deliver this change in the current queue. Leaving the relay
+        // flag set would sort the parent again on the next frame.
+        match scene.branches[id].node.effect {
+            Gui g => {
+                var reported = g.settings;
+                reported.sort_parent = false;
+                scene.branches[id].node.effect = CanvasEffect.Gui { settings: reported };
+            },
+            _ => {},
+        }
+        if notify {
+            walk_controls(scene, id, Area { size: c.parent.size, rtl: c.parent.rtl }, LayoutPass.Arrange);
+            queue_child_sort(scene, queue, id);
+            notify_container(scene, queue, branch.parent, read.event == LayoutEvent.Desired);
+        }
+    }
+}

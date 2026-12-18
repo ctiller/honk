@@ -1,6 +1,13 @@
 """CenterContainer and MarginContainer on a 32 by 32 viewport."""
 import struct
 
+if __package__:
+    from .aspect_cases import add_aspects, check_aspects, write_aspects
+    from .box_cases import add_boxes, check_boxes, write_boxes
+else:
+    from aspect_cases import add_aspects, check_aspects, write_aspects
+    from box_cases import add_boxes, check_boxes, write_boxes
+
 MARGINS = """theme_override_constants/margin_left = 3
 theme_override_constants/margin_top = 2
 theme_override_constants/margin_right = 1
@@ -58,6 +65,8 @@ NESTED = {
 
 
 def write_containers(work):
+    write_aspects(work)
+    write_boxes(work)
     (work / "container-reattach.tscn").write_text("""[gd_scene format=3]
 [node name="Root" type="MarginContainer"]
 offset_right = 20
@@ -171,6 +180,8 @@ color = Color(0, 0, 1, 1)
 
 
 def add_containers(camera):
+    add_aspects(camera)
+    add_boxes(camera)
     wait = ("wait", 0, 0, 0)
     sequences = {name: case[-1] for name, case in CASES.items()}
     for name, edits in (sequences | LIVE | NESTED).items():
@@ -182,6 +193,8 @@ def add_containers(camera):
 
 
 def check_containers(frames, views, ref, stride):
+    check_aspects(frames, views, ref, stride)
+    check_boxes(frames, views, ref, stride)
     # Check the Godot run independently of the port. Each key identifies
     # a layout, edit step (odd steps follow a deferred sort) and child ID.
     expected = {
