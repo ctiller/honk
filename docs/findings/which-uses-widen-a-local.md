@@ -37,3 +37,17 @@ once a `Shape..&` is made of it, and refuses each use of `j` that a
 `Shape..` does not allow or gives another meaning.
 
 Question: which uses of a local widen it?
+
+`honki/tests/typing/variant_field_moves.honk` lends such a local where an
+`L&` goes (`var v = L.B { y: 0 }; set_b(v); set_c(v);`, the second
+writing an `L.C`) and expects it to be an `L` ("an unannotated local lent
+as one, so of the enum's type (§4.4)"); honkc now does the same. Yet
+assigning another variant to it (`var v = L.B { y: 0 }; v = L.C { ... };`),
+an assignment §4.4 names among the uses, is refused by both honki and
+honkc: "expected a value of type L.B, got L.C".
+
+honki also runs such a local's uses as the variant after the call has
+written another variant: in
+`honkc/tc/testdata/variant_branches/lend_before_reject.honk`, `v.y` read
+in a loop around `set_c(v)` prints `1` and then `7`, the `C`'s field. honkc
+refuses that use: `v` is an `L`, which has no field `y`.

@@ -45,3 +45,9 @@ finding that says why.
 
 - [Runner](run.py)
 - [Cases](cases.json)
+
+`lend_*`: an unannotated local of a variant's type lent where a reference to
+its enum goes is of the enum's type (§4.4, §8.2): its text, read before the
+call in a loop, is of what the call wrote; a use as the variant before the
+call is an error. `lend_variant_field_moves` is
+honki/tests/typing/variant_field_moves.honk.
