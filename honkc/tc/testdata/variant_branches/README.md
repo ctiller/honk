@@ -23,6 +23,9 @@ own value, and every read and copy between the two uses each one's offsets.
 `mode_copy_*`: a variable-mode value, or a reference to one, where its enum's
 fixed mode goes is copied only by `copy` (§4.1).
 
+`format_hook_varint`: a format taking an i64 by reference still renders a
+varint field's value, beside the formats that tell an enum's modes apart.
+
 The runner checks honkc on each backend at -O0, -O1 and -O2. With
 `--honki <honki>` it also checks that honki prints each accepted case's
 expected output, except for cases marked `honki_differs`, which name the
