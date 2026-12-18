@@ -10,9 +10,7 @@ import .decls;
 import .generic;
 import .cycles;
 import .rows;
-import .call;
-import .effects;
-import .programs;
+import .deferreach;
 
 // Collects unresolved single-part ident tokens returned under e (for
 // uncloned block literal ASTs), returns in block literals included.
@@ -53,234 +51,6 @@ fn unres_returns(g: Prog&, a: hast::Ast&, body: i64, e: i64, pos: i64, uvs: i64[
     c.kid.resize(mark);
 }
 
-// Whether e (blocks it writes included) names x: the local declared at
-// token x in copy ccopy (local_decl, local_copy) when resolved is true,
-// else by name text.
-fn names_tok(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, e: i64, x: i64, resolved: bool, ccopy: i64, c: Cyc&) -> bool {
-    if e < 0 {
-        return false;
-    }
-    match a.nodes[e].e {
-        Ident q => {
-            if resolved && (g.nres[e] == R_LOCAL || g.nres[e] == R_UPVAL) {
-                return local_decl(g, a, body, e) == x && local_copy(g, a, e) == ccopy;
-            }
-            return q.name.parts == 1 && same_name(a, src, q.name.tok, x);
-        },
-        FunVal v => {
-            return names_tok(g, a, src, body, v.body, x, resolved, ccopy, c);
-        },
-        DeclStmt _ => {
-            return false;
-        },
-        _ => {},
-    }
-    let mark = c.kid.len;
-    kids(g, a, e, c);
-    let n = c.kid.len - mark;
-    var found = false;
-    for i in 0..n {
-        if !found {
-            found = names_tok(g, a, src, body, c.kid[mark + i], x, resolved, ccopy, c);
-        }
-    }
-    c.kid.resize(mark);
-    return found;
-}
-
-// Whether function h, which a defer body calls, names x, or one it calls
-// does, transitively (§6.6). One no function encloses, given no function
-// value, names no local, but may perform a member of a handler of f's.
-fn fn_names(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, h: i64, x: i64, resolved: bool, ccopy: i64, c: Cyc&) -> bool {
-    let fi = g.fns[h];
-    let top = fi.outer < 0 && fi.blk < 0 && fi.nf == 0;
-    if fi.decl < 0 || (top && c.env < 0) || reached(c, h) {
-        return false;
-    }
-    let b = fn_body(g, a, h);
-    return (!top && names_tok(g, a, src, body, b, x, resolved, ccopy, c)) || calls_name(g, a, src, body, b, x, resolved, ccopy, c);
-}
-
-// Whether the function or member k was walked with the same withs around it
-// already; it is from now on.
-fn reached(c: Cyc&, k: i64) -> bool {
-    for i in 0..c.seen.len / 2 {
-        if c.seen[2 * i] == k && c.seen[2 * i + 1] == c.env {
-            return true;
-        }
-    }
-    c.seen.push(k);
-    c.seen.push(c.env);
-    return false;
-}
-
-// Whether call e reaches a function naming x: the one it calls (a function
-// value called is the function it is bound to, by declaration: Prog.naux),
-// or the handler's `fn` member that answers it (effects §3.1). Whether what
-// an `effect` member's operation runs counts is open
-// (docs/findings/defer-effect-member-names-result.md).
-fn call_names(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, e: i64, x: i64, resolved: bool, ccopy: i64, c: Cyc&) -> bool {
-    // (a program run handles what it performs around its run, §11.3)
-    let h = if g.nres[e] == R_PROGRAM && g.nx[e] == PG_RUN {
-        g.naux[e]
-    } else {
-        callee_of(g, a, e)
-    };
-    if h >= 0 {
-        return fn_names(g, a, src, body, h, x, resolved, ccopy, c);
-    }
-    var cap = -1;
-    var name: const u8[:] = "";
-    if g.nres[e] == R_PERFORM && !g.mems[g.naux[e]].effect {
-        cap = cap_of(g, g.naux[e]);
-        name = name_text(a, src, g.mems[g.naux[e]].name);
-    } else if g.nres[e] == R_BUILTIN && g.naux[e] == B_PRINT {
-        cap = g.cap_stdio;
-        name = "write_out";
-    }
-    if cap < 0 {
-        return false;
-    }
-    // The handler in force: the innermost with of its capability around the
-    // call (Cyc.env), or the caller's, which names no local of this function.
-    let inst = if g.nres[e] == R_PERFORM && g.nx[e] <= -10 {
-        g.insts[-10 - g.nx[e]].node
-    } else {
-        -1
-    };
-    let here = c.env;
-    var v = here;
-    while v >= 0 {
-        let w = c.envs[2 * v];
-        if w == inst || (inst < 0 && with_cap(g, w) == cap) {
-            let b = with_member(g, a, src, w, name);
-            if b < 0 {
-                return false;
-            }
-            // (a member runs with what is around its with around it. A named
-            // handler's is no function of this one's: it names none of its
-            // locals)
-            c.env = c.envs[2 * v + 1];
-            let inline = g.nres[w] == R_CAP_WITH;
-            let found = !reached(c, -2 - b) && ((inline && names_tok(g, a, src, body, b, x, resolved, ccopy, c)) || calls_name(g, a, src, body, b, x, resolved, ccopy, c));
-            c.env = here;
-            return found;
-        }
-        v = c.envs[2 * v + 1];
-    }
-    return false;
-}
-
-// The capability the with w handles, or -1.
-fn with_cap(g: Prog&, w: i64) -> i64 {
-    return if g.nres[w] == R_CAP_WITH {
-        g.naux[w]
-    } else if g.nres[w] == R_HAN_WITH {
-        g.hans[g.naux[w]].cap
-    } else {
-        -1
-    };
-}
-
-// The body of the named member of the handler the with w installs, or -1.
-fn with_member(g: Prog&, a: hast::Ast&, src: const u8[:], w: i64, name: const u8[:]) -> i64 {
-    var ms = hast::List { first: 0, n: 0 };
-    if g.nres[w] == R_HAN_WITH {
-        match a.decls[g.hans[g.naux[w]].decl].d {
-            Handler h => {
-                ms = h.members;
-            },
-            _ => {},
-        }
-    } else {
-        match a.nodes[w].e {
-            With x => {
-                ms = x.members;
-            },
-            _ => {},
-        }
-    }
-    for i in 0..ms.n {
-        match a.decls[hast::at(a, ms, i)].d {
-            Fn f => {
-                if f.f.name.tok >= 0 && name_text(a, src, leaf(f.f.name)) == name {
-                    return f.f.body;
-                }
-            },
-            _ => {},
-        }
-    }
-    return -1;
-}
-
-// The withs around kid k of e, walked with those of Cyc.env around it: with
-// e too where k is its body. A with twice around already is the one there
-// was then, so that recursion comes to an end.
-fn env_at(a: hast::Ast&, e: i64, k: i64, c: Cyc&) -> i64 {
-    match a.nodes[e].e {
-        With w => {
-            if w.body != k {
-                return c.env;
-            }
-        },
-        _ => {
-            return c.env;
-        },
-    }
-    var met = -1;
-    var v = c.env;
-    while v >= 0 {
-        if c.envs[2 * v] == e {
-            if met >= 0 {
-                return met;
-            }
-            met = v;
-        }
-        v = c.envs[2 * v + 1];
-    }
-    for i in 0..c.envs.len / 2 {
-        if c.envs[2 * i] == e && c.envs[2 * i + 1] == c.env {
-            return i;
-        }
-    }
-    c.envs.push(e);
-    c.envs.push(c.env);
-    return c.envs.len / 2 - 1;
-}
-
-// Whether a call under e reaches a function naming x (call_names).
-fn calls_name(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, e: i64, x: i64, resolved: bool, ccopy: i64, c: Cyc&) -> bool {
-    if e < 0 {
-        return false;
-    }
-    match a.nodes[e].e {
-        Call _ => {
-            if call_names(g, a, src, body, e, x, resolved, ccopy, c) {
-                return true;
-            }
-        },
-        DeclStmt _ => {
-            return false;
-        },
-        _ => {},
-    }
-    let mark = c.kid.len;
-    kids(g, a, e, c);
-    let n = c.kid.len - mark;
-    var found = false;
-    for i in 0..n {
-        if !found {
-            let k = c.kid[mark + i];
-            let env = c.env;
-            c.env = env_at(a, e, k, c);
-            found = calls_name(g, a, src, body, k, x, resolved, ccopy, c);
-            c.env = env;
-        }
-    }
-    c.kid.resize(mark);
-    return found;
-}
-
 // The name token of a function the defer body under e calls through which
 // x is named, or -1 if none is.
 fn defer_call(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, e: i64, x: i64, resolved: bool, ccopy: i64, c: Cyc&) -> i64 {
@@ -289,10 +59,7 @@ fn defer_call(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, e: i64, x: i
     }
     match a.nodes[e].e {
         Call k => {
-            let m = c.seen.len;
-            let names = call_names(g, a, src, body, e, x, resolved, ccopy, c);
-            c.seen.resize(m);
-            if names {
+            if defer_reaches(g, a, src, body, e, x, resolved, ccopy, c) {
                 match a.nodes[k.callee].e {
                     Ident q => {
                         return leaf(q.name);
@@ -316,10 +83,12 @@ fn defer_call(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, e: i64, x: i
     for i in 0..n {
         if found < 0 {
             let k = c.kid[mark + i];
-            let env = c.env;
-            c.env = env_at(a, e, k, c);
+            let w = c.wst.len;
+            if with_body(a, e, k) {
+                c.wst.push(e);
+            }
             found = defer_call(g, a, src, body, k, x, resolved, ccopy, c);
-            c.env = env;
+            c.wst.resize(w);
         }
     }
     c.kid.resize(mark);
@@ -341,7 +110,7 @@ fn named_defers(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, body: i64, e:
             if names_tok(g, a, src, body, d.stmt, x, resolved, ccopy, c) {
                 format(m, f"defer body names {pre}");
             } else {
-                let k = defer_call(g, a, src, body, d.stmt, x, resolved, ccopy, c);
+                let k = defer_calls(g, a, src, f, body, d.stmt, x, resolved, ccopy, c);
                 if k >= 0 {
                     format(m, f"defer body calls {name_text(a, src, k)}, which names {pre}");
                 }
@@ -358,10 +127,12 @@ fn named_defers(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, body: i64, e:
     let n = c.kid.len - mark;
     for i in 0..n {
         let k = c.kid[mark + i];
-        let env = c.env;
-        c.env = env_at(a, e, k, c);
+        let w = c.wst.len;
+        if with_body(a, e, k) {
+            c.wst.push(e);
+        }
         named_defers(g, a, src, f, body, k, x, resolved, ccopy, c);
-        c.env = env;
+        c.wst.resize(w);
     }
     c.kid.resize(mark);
 }
