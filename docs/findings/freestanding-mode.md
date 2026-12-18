@@ -14,10 +14,10 @@ and `docs/design/07.1-commands.md` lack it.
   its start, and data-stack regions come down from its end, committed
   whole (`docs/findings/data-stack-capacity-check.md`).
 * Native stack: each export call takes a limit `GS_FS_HOST_STACK` below
-  it. No guard page: entries and calls into a recursive cycle check room
-  for the callee's frame and its deepest call chain outside a cycle; a
-  cycle's function checks again once in; a handler or defer, run where a
-  failure was, may move to an unwind stack
+  it. No guard page: entries, calls into a recursive cycle and a value
+  formatting's own nested calls check room for the callee and its deepest
+  calls outside a cycle, so may fail `Check::stack` (§9.3 names only
+  the recursive calls); a handler or defer may move to an unwind stack
   (`docs/findings/freestanding-capacity.md`: the sizes).
 * A failure an entry does not handle never unwinds into foreign frames. It
   keeps its message in `gs_fs_failure` and stops the processor

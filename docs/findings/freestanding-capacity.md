@@ -5,23 +5,24 @@
 learns what it needs, nor that an entry may fail for what another holds.
 
 * **Native stack.** `Check::stack` compares the room left with a bound,
-  not with use: for each call, every C local and struct literal, every
-  argument it passes and result it is given again (a C compiler may copy
-  each), and 4 KiB for what else that adds. The default 64 KiB
+  not with use: for each call, a 16-byte-aligned slot for every C local
+  and struct literal, every argument it passes and result it is given
+  again (a C compiler may copy each), and 4 KiB; an extern's own frame
+  is in no bound. Measured, not proved, on gcc and clang. The default 64 KiB
   (`GS_FS_HOST_STACK`, `GS_FS_TRAP_STACK`) so holds about 12 calls deep,
-  however small their frames: an export calling through 13 small functions
-  fails `Check::stack` as it is entered, though it would use about 1 KB.
-  Calls honkc inlines cost nothing, so a program may pass at `-O1` and
-  fail at `-O0`, or differ by C compiler. Size a stack as 8 KiB plus the
-  bound; `os/hv/build.sh` gives 960 and 512 KiB. A large struct an export
-  returns must fit twice: a C compile error if not.
+  however small: 13 small calls fail `Check::stack` at entry, though they
+  use about 1 KB. A program may pass at `-O1` and fail at `-O0`, or
+  differ by C compiler. Size a stack as 8 KiB plus the
+  bound; `os/hv/build.sh` gives 960 and 512 KiB. An export's arguments
+  and twice its result must fit: a C compile error if not.
 * **Handlers.** A trap fn shares with the code it stopped the 64 nested
   `with Abort` or `with Check` regions, the 4096 active defers, the heap,
   and the one unwind and one emergency stack (64 KiB each). With 64
   regions open, a trap that opens one stops the processor; so does its
   handler when it needs a stack the stopped code's handler is on.
-* **`honk_exit` and `honk_init`** stop the processor until every entry
-  has returned: they would take a stopped one's data stacks. So a host
+* **`honk_exit`, and `honk_init` when it would initialize,** stop the
+  processor if an entry has not returned: they would take its data
+  stacks. So a host
   that abandons an entry (a trap that may not return,
   `docs/findings/trap-fn.md`) cannot restart the program. A hosted
   `--lib` program checks nothing and goes on with lost data;

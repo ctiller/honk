@@ -3,8 +3,9 @@
    its freestanding build was given (GS_FS_HOST_STACK), sums must return
    its value or stop with Check::stack's message, writing nothing below
    that either way; with -DMAIN, so must honk_init, whose program main
-   runs the same calls. With -DCALL and -DWANT, the same of the export
-   CALL of copies.honk. */
+   runs the same calls; without either, bump_block must too. With -DCALL
+   and -DWANT, the same of the export CALL of copies.honk. Use is counted
+   from the frame that calls the export (`mark`). */
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,13 +16,18 @@
 #else
 #define CALL sums
 #define WANT 156
+#ifndef MAIN
 #define BLOCK
+#endif
 #include "structs.h"
 
+static uintptr_t mark;
+#define MARK() __asm__ volatile("mov %%rsp, %0" : "=r"(mark))
 static int block(void) {
-    static Block_g b;
+    static Block_g b, r;
     memset(&b, 5, sizeof b);
-    Block_g r = bump_block(b, 19999);
+    MARK();
+    r = bump_block(b, 19999);
     const uint8_t *rb = (const uint8_t *)&r, *bb = (const uint8_t *)&b;
     int ok = rb[19999] == 6 && rb[19998] == 5 && rb[0] == 5 && bb[19999] == 5;
     printf("%-34s %s\n", "a large argument and result", ok ? "ok" : "FAILED");
@@ -47,10 +53,24 @@ big give(int64_t n) {
     memset(&r, (int)n, sizeof r);
     return r;
 }
+#ifndef BLOCK
+static uintptr_t mark;
+#define MARK() __asm__ volatile("mov %%rsp, %0" : "=r"(mark))
+#endif
 #ifdef MAIN
-static void body(void) { honk_init(0, NULL); }
+static void body(void) {
+    MARK();
+    honk_init(0, NULL);
+}
 #else
-static void body(void) { result = CALL(3); }
+static void body(void) {
+    MARK();
+    result = CALL(3);
+}
+#endif
+#ifdef BLOCK
+static int block_bad;
+static void block_body(void) { block_bad = block(); }
 #endif
 void on_stack(void *top, void (*f)(void));
 __asm__(".text\n.globl on_stack\non_stack:\n push %rbp\n mov %rsp, %rbp\n mov %rdi, %rsp\n"
@@ -59,7 +79,7 @@ __asm__(".text\n.globl on_stack\non_stack:\n push %rbp\n mov %rsp, %rbp\n mov %r
 static int report(const char *how, int ok) {
     size_t lo = 0;
     while (lo < sizeof stk && stk[lo] == 0xA5) lo++;
-    size_t used = sizeof stk - lo;
+    size_t used = mark - (uintptr_t)(stk + lo);
     ok = ok && used <= LIMIT;
     printf("results in %4d KiB: %-13s %zu used%s\n", (int)(LIMIT >> 10), how, used, ok ? "" : "  FAILED");
     fflush(stdout);
@@ -74,9 +94,6 @@ int main(void) {
     int bad = 0;
 #ifndef MAIN
     honk_init(0, NULL);
-#ifdef BLOCK
-    bad = block();
-#endif
 #endif
     static uint8_t sig[64 << 10];
     stack_t alt = {.ss_sp = sig, .ss_size = sizeof sig};
@@ -86,6 +103,11 @@ int main(void) {
     sa.sa_handler = on_segv;
     sa.sa_flags = SA_ONSTACK;
     sigaction(SIGSEGV, &sa, NULL);
+#ifdef BLOCK
+    memset(stk, 0xA5, sizeof stk);
+    on_stack(stk + sizeof stk, block_body);
+    bad = report("returned", !block_bad);
+#endif
     memset(stk, 0xA5, sizeof stk);
     on_stack(stk + sizeof stk, body);
     return report("returned", result == WANT) | bad;

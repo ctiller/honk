@@ -25,6 +25,9 @@
 #endif
 /* Room below a native stack's limit for the frame that checks it. */
 #define GS_FS_SLOP (8u << 10)
+/* The room a local of type T may take in a frame: gcc -O0 gives a byte
+   its own 8-byte slot, and an array of 16 bytes or more 16-byte alignment. */
+#define GS_FS_SLOT(T) ((int64_t)((sizeof(T) + 15) & ~(size_t)15))
 /* the bytes past a data stack's end, inside its region, that a write at
    the top may reach before the bump after it is checked */
 #ifndef GS_FS_DS_SLACK
@@ -388,9 +391,8 @@ GS_API GS_NORETURN void gs_stack_check_fail(void) {
 GS_API void gs_stack_check(void) {
     if (GS_SP() < gs_stack_limit) gs_stack_check_fail();
 }
-/* A call into a recursive cycle: the callee's frame, at most n bytes
-   (honkc's bound), must lie above the limit. The caller's own frame is
-   whole and within it, so a failure here writes nothing past the limit. */
+/* Whether a call whose frames take at most n bytes (honkc's bound) has no
+   room above the limit; GS_FS_NO_ROOM does not wrap. */
 #define GS_FS_NO_ROOM(sp, n) ((sp) < gs_stack_limit || (sp) - gs_stack_limit < (uintptr_t)(n))
 #define gs_fs_call_check(n)                                                        \
     do {                                                                           \
@@ -398,6 +400,10 @@ GS_API void gs_stack_check(void) {
         __asm__ volatile("mov %%rsp, %0" : "=r"(gs_fs_sp_));                       \
         if (GS_FS_NO_ROOM(gs_fs_sp_, n)) gs_stack_check_fail();                    \
     } while (0)
+/* (gs_fs_call_check: a call honkc does not count in its caller's bound, as
+   one into a recursive cycle, an export's or program main's body. The
+   caller's own frame is whole and within the limit, so a failure here
+   writes nothing past it.) */
 /* The first statement of a function in a recursive cycle (and of a nested
    export), once its frame is allocated (the probe's address needs it): the
    stack pointer is compared with the limit in one asm block that writes
@@ -648,17 +654,18 @@ static volatile int64_t gs_fs_depth;
      GS_FS_FENCE())
 
 /* An export's call from the host (GS_FS_EXPORT_ENTER, and LEAVE when it
-   returns): its native stack's limit is GS_FS_HOST_STACK below the call.
+   returns): its native stack's limit is GS_FS_HOST_STACK below the call,
+   which lies at most w (a bound on the wrapper's own frame) above it.
    It uses the data stacks of the code it may have stopped (from an extern
    that code called), above their tops. Nested in such code, it first
    checks its stack pointer against the limit in force (a host that calls
    back without end fails Check::stack, which stops the processor). */
-#define GS_FS_EXPORT_ENTER()                                                       \
+#define GS_FS_EXPORT_ENTER(w)                                                      \
     if (gs_fs_depth > 0 && !gs_fs_in_extern)                                       \
         gs_panic("an export was entered while Honk code ran outside an extern call"); \
     GS_FS_ENTRY_SAVE()                                                             \
     if (gs_fs_depth) gs_stack_check_frame();                                       \
-    gs_fs_entry_limit = gs_fs_limit_below(GS_SP(), GS_FS_HOST_STACK, gs_fs_depth ? gs_fs_lim_ : 0); \
+    gs_fs_entry_limit = gs_fs_limit_below(GS_SP(), GS_FS_HOST_STACK - (w), gs_fs_depth ? gs_fs_lim_ : 0); \
     GS_SET_STACK_LIMIT(gs_fs_entry_limit);                                         \
     GS_FS_FENCE();                                                                 \
     gs_fs_depth = gs_fs_depth + 1;                                                 \
@@ -678,14 +685,14 @@ static volatile int64_t gs_fs_depth;
    latest data may lie above the tops it finds: such an entry must not
    return to the code it stopped, and stops the processor if it does
    (gs_fs_noret_). */
-#define GS_FS_TRAP_ENTER()                                                         \
+#define GS_FS_TRAP_ENTER(w)                                                        \
     int gs_fs_noret_ = gs_fs_depth > 0 && !gs_fs_in_extern;                        \
     gs_stack *gs_fs_stks_ = gs_stks;                                               \
     int64_t gs_fs_nstks_ = gs_nstks;                                               \
     GS_FS_ENTRY_SAVE()                                                             \
     gs_stks = gs_fs_trap_stks;                                                     \
     gs_nstks = gs_fs_trap_nstks;                                                   \
-    gs_fs_entry_limit = gs_fs_limit_below(GS_SP(), GS_FS_TRAP_STACK, gs_fs_depth ? gs_fs_lim_ : 0); \
+    gs_fs_entry_limit = gs_fs_limit_below(GS_SP(), GS_FS_TRAP_STACK - (w), gs_fs_depth ? gs_fs_lim_ : 0); \
     GS_SET_STACK_LIMIT(gs_fs_entry_limit);                                         \
     GS_FS_FENCE();                                                                 \
     gs_fs_depth = 1;                                                               \
@@ -727,7 +734,8 @@ GS_API void gs_rt_start(int argc, char **argv, uint64_t reserve, uint64_t gap, u
     if (mainregions > 0 && (uint64_t)mainregions > (gs_fs_hi - gs_fs_lo) / gs_fs_reserve)
         gs_panic("GS_FS_POOL holds fewer data stacks of GS_STACK_RESERVE bytes than the program needs");
     gs_fs_hi0 = gs_fs_hi;
-    gs_fs_entry_limit = gs_fs_limit_below(GS_SP(), GS_FS_HOST_STACK, 0);
+    /* (honk_init's own frame, a few calls, lies within 4 KiB of the call) */
+    gs_fs_entry_limit = gs_fs_limit_below(GS_SP(), GS_FS_HOST_STACK - 4096, 0);
     gs_fs_depth = 1; /* honk_init is an entry until it returns */
     GS_SET_STACK_LIMIT(gs_fs_entry_limit);
 }
