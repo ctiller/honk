@@ -1,0 +1,245 @@
+namespace canvas;
+import .container_layout;
+
+fn is_box(c: Control) -> bool / {} {
+    c.container == Container.Box || c.container == Container.HBox || c.container == Container.VBox
+}
+
+fn box_alignment(value: i64) -> Alignment / {} {
+    match value {
+        1 => Alignment.Center,
+        2 => Alignment.End,
+        _ => Alignment.Begin,
+    }
+}
+
+// Unlike alignment, assigning orientation or a theme constant still
+// requests layout when the value is unchanged.
+fn set_box_vertical(c: Control&, vertical: bool) -> bool / {} {
+    if c.container != Container.Box {
+        return false;
+    }
+    c.vertical = vertical;
+    c.minimum_valid = false;
+    c.sort_now = true;
+    true
+}
+
+fn uses_separation(c: Control) -> bool / {} {
+    is_box(c) || c.separator != Separator.None
+}
+
+fn override_separation(c: Control&, pixels: i32) -> bool / {} {
+    if !uses_separation(c) {
+        return false;
+    }
+    c.separation = pixels;
+    if c.separator != Separator.None {
+        if !c.attached {
+            return true;
+        }
+        c.redraw = true;
+    } else {
+        c.sort_pending = true;
+        c.separation_pending = true;
+    }
+    c.layout_pending = true;
+    c.minimum_valid = false;
+    true
+}
+
+fn box_axis(c: Control) -> i64 / {} {
+    if c.container == Container.VBox || (c.container == Container.Box && c.vertical) {
+        1
+    } else {
+        0
+    }
+}
+
+// Godot computes box dimensions in Size2i. Accumulate in integers,
+// narrowing to signed pixels before a share or position is read.
+fn box_minimum(parent: Control, minimum: i32[2]&, child: f32[2], first: bool) / {} {
+    let axis = box_axis(parent);
+    for k in 0..2 {
+        let span = container_pixels(-container_floor(-child[k])) as! i32;
+        if k == axis {
+            let gap = if first {
+                0
+            } else {
+                parent.separation
+            };
+            let start = minimum[k] as i64 + gap by runtime_check();
+            minimum[k] = (start + span by runtime_check()) as! i32;
+        } else if span > minimum[k] {
+            minimum[k] = span;
+        }
+    }
+}
+
+struct BoxSlot {
+    id: i64,
+    minimum: i64,
+    maximum: i64,
+    expand: bool,
+    ratio: f32,
+    size: i64,
+}
+
+// Freeze the first share outside its limits and start again. Remainders
+// carry across adjacent children only within the same allocation pass.
+fn distribute(slots: BoxSlot[:], space: i64, limit: f32) -> i64 / {} {
+    var spare = space;
+    var available = 0;
+    var weight: f32 = 0;
+    for slot in slots {
+        spare = (spare - slot.minimum by runtime_check()) as! i32;
+        if slot.expand {
+            available = (available + slot.minimum by runtime_check()) as! i32;
+            weight += slot.ratio;
+        }
+    }
+    if spare > 0 {
+        available = (available + spare by runtime_check()) as! i32;
+    }
+    if limit >= 0 && available > limit {
+        available = limit as! i32;
+    }
+    while weight > 0 {
+        var fraction: f32 = 0;
+        var done = true;
+        for i in 0..slots.len {
+            var slot = slots[i] by runtime_check();
+            if !slot.expand {
+                continue;
+            }
+            let share: f32 = available * slot.ratio / weight;
+            if share < slot.minimum || (slot.maximum >= 0 && share > slot.maximum) {
+                slot.size = if share < slot.minimum {
+                    slot.minimum
+                } else {
+                    slot.maximum
+                };
+                slot.expand = false;
+                available = (available - slot.size by runtime_check()) as! i32;
+                weight -= slot.ratio;
+                slots[i] by runtime_check() = slot;
+                done = false;
+                break;
+            }
+            slot.size = container_pixels(share) as! i32;
+            fraction += share - slot.size;
+            if fraction >= 1 && (slot.maximum < 0 || slot.size < slot.maximum) {
+                slot.size = (slot.size + 1 by runtime_check()) as! i32;
+                fraction -= 1.0f32;
+            }
+            slots[i] by runtime_check() = slot;
+        }
+        if done {
+            break;
+        }
+    }
+    var left = space;
+    for slot in slots {
+        left = (left - slot.size by runtime_check()) as! i32;
+    }
+    if left > 0 {
+        left
+    } else {
+        0
+    }
+}
+
+fn sort_box(scene: SceneTree&, queue: LayoutQueue&, id: i64, parent: Control) / {} {
+    let axis = box_axis(parent);
+    let rtl = axis == 0 && parent.rtl;
+    let span = (container_pixels(parent.size[axis] by runtime_check()) as! i32) as i64;
+    let limit = effective_maximum(parent);
+    let cap = if propagates_maximum(parent) {
+        limit[axis] by runtime_check()
+    } else {
+        -1.0f32
+    };
+    var slots: BoxSlot[>..] = [];
+    var child = (scene.branches[id] by runtime_check()).first;
+    while child >= 0 {
+        let branch = scene.branches[child] by runtime_check();
+        match branch.node.effect {
+            Gui g => {
+                var c = g.settings;
+                if c.visible_in_tree {
+                    c = measured_child(scene, child, c);
+                    if cap >= 0 {
+                        assign_child_limit(scene, queue, child, limit, parent.maximum_revision);
+                        c.inherited_maximum = limit;
+                    }
+                    let lower = -container_floor(-(bounded_minimum(c)[axis] by runtime_check()));
+                    let minimum = (container_pixels(lower) as! i32) as i64;
+                    var maximum = (container_pixels(effective_maximum(c)[axis] by runtime_check()) as! i32) as i64;
+                    if maximum >= 0 && maximum < minimum {
+                        maximum = minimum;
+                    }
+                    slots.push(BoxSlot { id: child, minimum: minimum, maximum: maximum,
+                        expand: ((c.size_flags[axis] by runtime_check()) & 2u32) != 0u32, ratio: c.stretch_ratio, size: minimum });
+                }
+            },
+            _ => {},
+        }
+        child = branch.next;
+    }
+    if slots.len == 0 {
+        return;
+    }
+    let last = slots.len - 1 by runtime_check();
+    let gaps = last * parent.separation by runtime_check();
+    let extra = distribute(slots, (span - gaps by runtime_check()) as! i32, cap);
+    var origin = match parent.alignment {
+        Center => extra / 2,
+        Begin => if rtl {
+            extra
+        } else {
+            0
+        },
+        End => if rtl {
+            0
+        } else {
+            extra
+        },
+    };
+    var used = 0;
+    for i in 0..slots.len {
+        let index = if rtl {
+            last - i by runtime_check()
+        } else {
+            i
+        };
+        let slot = slots[index] by runtime_check();
+        let extent = if i == last && slot.expand {
+            (span - origin by runtime_check()) as! i32
+        } else {
+            slot.size
+        };
+        var cell = Rect2 { position: [0; 2], size: [0; 2] };
+        for k in 0..2 {
+            cell.size[k] = if k == axis {
+                extent
+            } else {
+                container_pixels(parent.size[k]) as! i32
+            };
+        }
+        cell.position[axis] by runtime_check() = origin;
+        if cap >= 0 {
+            var upper = limit;
+            upper[axis] by runtime_check() = max(0.0f32, cap - used);
+            assign_child_limit(scene, queue, slot.id, upper, parent.maximum_revision);
+        }
+        fit_allocated_child(scene, queue, slot.id, parent, cell);
+        let advance = extent + parent.separation by runtime_check();
+        origin = (origin + advance by runtime_check()) as! i32;
+        used = (used + advance by runtime_check()) as! i32;
+    }
+    // A box sort alone leaves the bounded request cached. A parent
+    // grid can change its limit again before any minimum is read.
+    if cap >= 0 && parent.desired_stale {
+        refresh_requests(scene, id);
+    }
+}

@@ -1,0 +1,379 @@
+// What a defer's calls reach (language §6.6): whether a function a defer
+// body calls names a local, directly or through the functions it calls,
+// transitively, a handler's `fn` member that answers a call counted as a
+// function called (effects §3.1). Each function and member is walked once
+// for a defer, into a summary: whether it names the local, and the members
+// it calls that nothing in it handles, which the withs around each call to
+// it answer; a member's, those outside its with (effects §3.4). A recursive
+// set is walked again until no summary grows.
+namespace hchk;
+import syntax.ast;
+import .types;
+import .decls;
+import .generic;
+import .cycles;
+import .rows;
+import .call;
+import .effects;
+import .programs;
+
+// Whether e (blocks it writes included) names x: the local declared at
+// token x in copy ccopy (local_decl, local_copy) when resolved is true,
+// else by name text.
+fn names_tok(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, e: i64, x: i64, resolved: bool, ccopy: i64, c: Cyc&) -> bool {
+    if e < 0 {
+        return false;
+    }
+    match a.nodes[e].e {
+        Ident q => {
+            if resolved && (g.nres[e] == R_LOCAL || g.nres[e] == R_UPVAL) {
+                return local_decl(g, a, body, e) == x && local_copy(g, a, e) == ccopy;
+            }
+            return q.name.parts == 1 && same_name(a, src, q.name.tok, x);
+        },
+        FunVal v => {
+            return names_tok(g, a, src, body, v.body, x, resolved, ccopy, c);
+        },
+        DeclStmt _ => {
+            return false;
+        },
+        _ => {},
+    }
+    let mark = c.kid.len;
+    kids(g, a, e, c);
+    let n = c.kid.len - mark;
+    var found = false;
+    for i in 0..n {
+        if !found {
+            found = names_tok(g, a, src, body, c.kid[mark + i], x, resolved, ccopy, c);
+        }
+    }
+    c.kid.resize(mark);
+    return found;
+}
+
+// The name token of a function the body e of a defer in function f calls
+// through which x is named (defer_call), or -1 if none is; the summaries
+// made for it forgotten after.
+fn defer_calls(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, body: i64, e: i64, x: i64, resolved: bool, ccopy: i64, c: Cyc&) -> i64 {
+    let m0 = c.sk.len;
+    let m1 = c.sn.len;
+    let m2 = c.sp.len;
+    let m3 = c.sb.len;
+    let m4 = c.sh.len;
+    let m5 = c.se.len;
+    reach_start(g, a, f, c);
+    let k = defer_call(g, a, src, body, e, x, resolved, ccopy, c);
+    for i in m0..c.sk.len {
+        let s = c.sk[i];
+        if s >= 0 {
+            c.fsum[s] = -1;
+        }
+    }
+    c.sk.resize(m0);
+    c.sn.resize(m1);
+    c.sp.resize(m2);
+    c.sb.resize(m3);
+    c.sh.resize(m4);
+    c.se.resize(m5);
+    return k;
+}
+
+// Starts the summaries for a defer of function f: functions no function
+// encloses walked only where a with in f may answer what they call (they
+// name no local of f).
+fn reach_start(g: Prog&, a: hast::Ast&, f: i64, c: Cyc&) {
+    while c.fsum.len < g.fns.len {
+        c.fsum.push(-1);
+    }
+    c.tops = false;
+    let d = g.fns[f].decl;
+    if d < 0 {
+        return;
+    }
+    let k0, k1, upto = nodes_in(g, a, a.decls[d].pos, a.decls[d].end);
+    for k in k0..k1 {
+        match a.nodes[node_at(g, upto, k)].e {
+            With _ => {
+                c.tops = true;
+                return;
+            },
+            _ => {},
+        }
+    }
+}
+
+// Whether call e, with the withs on Cyc.wst around it, reaches a function
+// naming x. The summaries made for the defer's calls before are used again;
+// they are all made again while one read was still being made and one grew.
+fn defer_reaches(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, e: i64, x: i64, resolved: bool, ccopy: i64, c: Cyc&) -> bool {
+    let root = c.root;
+    let rbase = c.rbase;
+    c.root = -1;
+    c.rbase = 0;
+    var found = false;
+    var again = true;
+    var first = true;
+    while again {
+        if !first {
+            c.pass += 1;
+        }
+        first = false;
+        c.cyc = false;
+        c.grew = false;
+        found = call_reaches(g, a, src, body, e, c.wst.len, x, resolved, ccopy, c);
+        again = !found && c.cyc && c.grew;
+    }
+    c.root = root;
+    c.rbase = rbase;
+    return found;
+}
+
+// Whether call e reaches a function naming x: the one it calls (a function
+// value called is the function it is bound to, by declaration: Prog.naux),
+// or the handler's `fn` member that answers it (effects §3.1). Whether what
+// an `effect` member's operation runs counts is open
+// (docs/findings/defer-effect-member-names-result.md).
+fn call_reaches(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, e: i64, d: i64, x: i64, resolved: bool, ccopy: i64, c: Cyc&) -> bool {
+    // (a program run handles what it performs around its run, §11.3)
+    let h = if g.nres[e] == R_PROGRAM && g.nx[e] == PG_RUN {
+        g.naux[e]
+    } else {
+        callee_of(g, a, e)
+    };
+    if h >= 0 {
+        let j = summary(g, a, src, body, h, -1, x, resolved, ccopy, c);
+        return j >= 0 && uses_reach(g, a, src, body, j, d, x, resolved, ccopy, c);
+    }
+    var m = -1;
+    if g.nres[e] == R_PERFORM && !g.mems[g.naux[e]].effect {
+        m = g.naux[e];
+    } else if g.nres[e] == R_BUILTIN && g.naux[e] == B_PRINT && g.cap_stdio >= 0 {
+        m = g.caps[g.cap_stdio].first;
+    }
+    if m < 0 {
+        return false;
+    }
+    // (-2: `super::C::m`, answered outside the with whose member it is in)
+    let inst = if g.nres[e] == R_PERFORM && g.nx[e] <= -10 {
+        g.insts[-10 - g.nx[e]].node
+    } else if is_super(g, e) {
+        -2
+    } else {
+        -1
+    };
+    // (`super::C`: a with in the member's own body is not outside its with, §3.4)
+    let at = if inst == -2 {
+        c.rbase
+    } else {
+        d
+    };
+    return answer_reaches(g, a, src, body, m, inst, at, x, resolved, ccopy, c);
+}
+
+// Whether summary j names x, or a use it leaves unhandled reaches a
+// function naming x, answered by the withs Cyc.wst[..d] of the root being
+// made.
+fn uses_reach(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, j: i64, d: i64, x: i64, resolved: bool, ccopy: i64, c: Cyc&) -> bool {
+    if c.sn[j] != 0 {
+        return true;
+    }
+    var u = c.sh[j];
+    while u >= 0 {
+        let m = c.se[u];
+        let inst = c.se[u + 1];
+        if answer_reaches(g, a, src, body, m, inst, d, x, resolved, ccopy, c) {
+            return true;
+        }
+        u = c.se[u + 2];
+    }
+    return false;
+}
+
+// Whether a call of member m (of the with node inst, when inst >= 0)
+// reaches a function naming x: the member of the innermost with of
+// Cyc.wst[..d] answering it, in the root being made. With none, the call
+// is the root's to leave unhandled.
+fn answer_reaches(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, m: i64, inst: i64, d: i64, x: i64, resolved: bool, ccopy: i64, c: Cyc&) -> bool {
+    let cap = cap_of(g, m);
+    var i = d - 1;
+    while i >= c.rbase {
+        let w = c.wst[i];
+        if w == inst || (inst < 0 && with_cap(g, w) == cap) {
+            let b = with_member(g, a, src, w, name_text(a, src, g.mems[m].name));
+            if b < 0 {
+                return false;
+            }
+            let j = summary(g, a, src, body, -2 - b, w, x, resolved, ccopy, c);
+            return j >= 0 && uses_reach(g, a, src, body, j, i, x, resolved, ccopy, c);
+        }
+        i -= 1;
+    }
+    if c.root >= 0 {
+        var u = c.sh[c.root];
+        while u >= 0 {
+            if c.se[u] == m && c.se[u + 1] == inst {
+                return false;
+            }
+            u = c.se[u + 2];
+        }
+        c.se.push(m);
+        c.se.push(inst);
+        c.se.push(c.sh[c.root]);
+        c.sh[c.root] = c.se.len - 3;
+        c.grew = true;
+    }
+    return false;
+}
+
+// The summary of function k, or of the member whose body is -2 - k of the
+// with w, made in this pass if it is not yet; -1 for one that reaches
+// nothing.
+fn summary(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, k: i64, w: i64, x: i64, resolved: bool, ccopy: i64, c: Cyc&) -> i64 {
+    var top = false;
+    var b = -2 - k;
+    if k >= 0 {
+        let fi = g.fns[k];
+        top = fi.outer < 0 && fi.blk < 0 && fi.nf == 0;
+        if fi.decl < 0 || (top && !c.tops) {
+            return -1;
+        }
+        b = fn_body(g, a, k);
+    } else {
+        // (a named handler's member is no function of f's)
+        top = g.nres[w] != R_CAP_WITH;
+    }
+    var j = -1;
+    if k >= 0 {
+        j = c.fsum[k];
+    } else {
+        for i in 0..c.sk.len {
+            if c.sk[i] == k {
+                j = i;
+            }
+        }
+    }
+    if j < 0 {
+        j = c.sk.len;
+        c.sk.push(k);
+        c.sn.push(0);
+        c.sp.push(-1);
+        c.sb.push(0);
+        c.sh.push(-1);
+        if k >= 0 {
+            c.fsum[k] = j;
+        }
+    }
+    if c.sb[j] != 0 {
+        c.cyc = true;
+        return j;
+    }
+    if c.sp[j] == c.pass {
+        return j;
+    }
+    c.sp[j] = c.pass;
+    c.sb[j] = 1;
+    let root = c.root;
+    let rbase = c.rbase;
+    let base = c.wst.len;
+    c.root = j;
+    c.rbase = base;
+    if c.sn[j] == 0 && ((!top && names_tok(g, a, src, body, b, x, resolved, ccopy, c)) || walk_calls(g, a, src, body, b, x, resolved, ccopy, c)) {
+        c.sn[j] = 1;
+        c.grew = true;
+    }
+    c.wst.resize(base);
+    c.root = root;
+    c.rbase = rbase;
+    c.sb[j] = 0;
+    return j;
+}
+
+// Whether a call under e reaches a function naming x, in the summary being
+// made; the withs walked into kept on Cyc.wst.
+fn walk_calls(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, e: i64, x: i64, resolved: bool, ccopy: i64, c: Cyc&) -> bool {
+    if e < 0 {
+        return false;
+    }
+    match a.nodes[e].e {
+        Call _ => {
+            if call_reaches(g, a, src, body, e, c.wst.len, x, resolved, ccopy, c) {
+                return true;
+            }
+        },
+        DeclStmt _ => {
+            return false;
+        },
+        _ => {},
+    }
+    let mark = c.kid.len;
+    kids(g, a, e, c);
+    let n = c.kid.len - mark;
+    var found = false;
+    for i in 0..n {
+        if !found {
+            let k = c.kid[mark + i];
+            let w = c.wst.len;
+            if with_body(a, e, k) {
+                c.wst.push(e);
+            }
+            found = walk_calls(g, a, src, body, k, x, resolved, ccopy, c);
+            c.wst.resize(w);
+        }
+    }
+    c.kid.resize(mark);
+    return found;
+}
+
+// Whether kid k of e is the body of the with e.
+fn with_body(a: hast::Ast&, e: i64, k: i64) -> bool {
+    match a.nodes[e].e {
+        With w => {
+            return w.body == k;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// The capability the with w handles, or -1.
+fn with_cap(g: Prog&, w: i64) -> i64 {
+    return if g.nres[w] == R_CAP_WITH {
+        g.naux[w]
+    } else if g.nres[w] == R_HAN_WITH {
+        g.hans[g.naux[w]].cap
+    } else {
+        -1
+    };
+}
+
+// The body of the named member of the handler the with w installs, or -1.
+fn with_member(g: Prog&, a: hast::Ast&, src: const u8[:], w: i64, name: const u8[:]) -> i64 {
+    var ms = hast::List { first: 0, n: 0 };
+    if g.nres[w] == R_HAN_WITH {
+        match a.decls[g.hans[g.naux[w]].decl].d {
+            Handler h => {
+                ms = h.members;
+            },
+            _ => {},
+        }
+    } else {
+        match a.nodes[w].e {
+            With x => {
+                ms = x.members;
+            },
+            _ => {},
+        }
+    }
+    for i in 0..ms.n {
+        match a.decls[hast::at(a, ms, i)].d {
+            Fn f => {
+                if f.f.name.tok >= 0 && name_text(a, src, leaf(f.f.name)) == name {
+                    return f.f.body;
+                }
+            },
+            _ => {},
+        }
+    }
+    return -1;
+}

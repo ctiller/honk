@@ -34,6 +34,8 @@ own value, and every read and copy between the two uses each one's offsets.
 enum's value goes is the value it names (§4.1), in every place a value goes.
 `reference_calls` and `reference_block_copies`: the same for a call, a block,
 an `if` or a `match` whose value is such a reference.
+`reference_written`: `&w` written out, of a fixed-mode enum or of a
+reference to one, where the enum's variable mode goes.
 
 `mode_copy_*`: a variable-mode value, or a reference to one, where its enum's
 fixed mode goes is copied only by `copy` (§4.1).

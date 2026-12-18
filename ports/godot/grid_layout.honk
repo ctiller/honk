@@ -1,0 +1,215 @@
+namespace canvas;
+import .container_layout;
+
+fn override_grid_gap(c: Control&, axis: i64, pixels: i32) -> bool / {} {
+    if (c.container != Container.Grid && !is_flow(c)) || axis < 0 || axis > 1 {
+        return false;
+    }
+    c.grid_gap[axis] by runtime_check() = pixels;
+    c.separation_pending = true;
+    c.sort_pending = true;
+    c.layout_pending = true;
+    c.minimum_valid = false;
+    true
+}
+
+// Store occupied tracks only. Empty trailing columns take equal shares
+// of the remaining space without contributing gaps or minimum sizes.
+struct Track {
+    minimum: i32 = 0, desired: i32 = 0,
+    maximum: i32 = 0, expand: bool = false,
+    extent: i32 = 0, offset: i32 = 0, used: i32 = 0,
+}
+
+fn add_track(tracks: Track[>..]&, index: i64, minimum: f32, desired: f32, maximum: i32 = 0, expand: bool = false) / {} {
+    if index == tracks.len {
+        tracks.push(Track {});
+    }
+    var t = tracks[index] by runtime_check();
+    t.minimum = max(t.minimum, container_pixels(minimum) as! i32);
+    t.desired = max(t.desired, container_pixels(desired) as! i32);
+    t.maximum = max(t.maximum, max(maximum, t.minimum));
+    t.expand = t.expand || expand;
+    tracks[index] = t;
+}
+
+fn grid_gaps(count: i64, gap: i32) -> i32 / {} {
+    if count < 2 {
+        return 0;
+    }
+    ((count - 1 by runtime_check()) * gap by runtime_check()) as! i32
+}
+
+fn grid_minimum(tracks: const Track[:], gap: i32) -> f32, f32 / {} {
+    var minimum: f32 = 0;
+    var desired: f32 = 0;
+    for t in tracks {
+        minimum += t.minimum;
+        desired += t.desired;
+    }
+    let gaps = grid_gaps(tracks.len, gap);
+    return minimum + gaps, desired + gaps;
+}
+
+fn grid_add(a: i32, b: i32) -> i32 / {} {
+    (a as i64 + b by runtime_check()) as! i32
+}
+
+// First pin the largest unsatisfied minimum. Then pin upper bounds
+// in index order. Neither step depends on the stretch ratio.
+fn arrange_tracks(tracks: Track[:], available: f32, gap: i32, empty: i64, rows: bool) / {} {
+    var space = available;
+    var count = empty;
+    for i in 0..tracks.len {
+        if tracks[i].expand {
+            count += 1; by runtime_check()
+        } else {
+            space -= tracks[i].minimum;
+            tracks[i].extent = tracks[i].minimum;
+        }
+    }
+    space -= grid_gaps(tracks.len, gap);
+    while count > 0 {
+        var largest: i64 = -1;
+        let share = space / count;
+        for i in 0..tracks.len {
+            let t = tracks[i];
+            if t.expand && share < t.minimum && (largest < 0 || t.minimum > (tracks[largest] by runtime_check()).minimum) {
+                largest = i;
+            }
+        }
+        if largest < 0 {
+            break;
+        }
+        let span = (tracks[largest] by runtime_check()).minimum;
+        tracks[largest].extent = span;
+        tracks[largest].expand = false;
+        space -= span;
+        count -= 1; by runtime_check()
+    }
+    while count > 0 {
+        var capped = false;
+        for i in 0..tracks.len {
+            let t = tracks[i];
+            if t.expand && space / count > t.maximum {
+                tracks[i].expand = false;
+                tracks[i].extent = t.maximum;
+                count -= 1; by runtime_check()
+                space -= t.maximum;
+                capped = true;
+                break;
+            }
+        }
+        if !capped {
+            break;
+        }
+    }
+    let share: i32 = if count > 0 {
+        container_pixels(space / count) as! i32
+    } else {
+        0
+    };
+    var pixels = container_pixels(space - ((count * share by runtime_check()) as! i32)) as! i32;
+    var offset: i32 = 0;
+    var used: i32 = 0;
+    for i in 0..tracks.len {
+        var t = tracks[i];
+        if t.expand {
+            t.extent = share;
+            if pixels > 0 {
+                t.extent = grid_add(share, 1);
+                pixels -= 1; by runtime_check()
+            }
+        }
+        t.offset = offset;
+        t.used = used;
+        // A capped row advances by its minimum. Propagated limits
+        // still account for the entire assigned height.
+        let distance = if rows && !t.expand {
+            t.minimum
+        } else {
+            t.extent
+        };
+        offset = grid_add(offset, grid_add(distance, gap));
+        used = grid_add(used, grid_add(t.extent, gap));
+        tracks[i] = t;
+    }
+}
+
+fn grid_maximum(limit: f32, outer: f32, span: f32) -> i32 / {} {
+    let bound = container_pixels(limit) as! i32;
+    if bound >= 0 {
+        bound
+    } else if outer >= 0 {
+        outer as! i32
+    } else {
+        container_pixels(span) as! i32
+    }
+}
+
+fn sort_grid(scene: SceneTree&, queue: LayoutQueue&, id: i64, parent: Control) / {} {
+    var columns: Track[>..] = [];
+    var rows: Track[>..] = [];
+    var children: i64[>..] = [];
+    let maximum = effective_maximum(parent);
+    let limit: f32[2] = [container_pixels(maximum[0]), container_pixels(maximum[1])];
+    if parent.columns < 1 || parent.columns > 2147483647 {
+        return;
+    }
+    var child = (scene.branches[id] by runtime_check()).first;
+    while child >= 0 {
+        let branch = scene.branches[child] by runtime_check();
+        match branch.node.effect {
+            Gui g => {
+                if g.settings.visible_in_tree {
+                    var c = g.settings;
+                    if propagates_maximum(parent) {
+                        assign_child_limit(scene, queue, child, limit, parent.maximum_revision);
+                        c.inherited_maximum = limit;
+                    }
+                    // A dirty nested minimum sees the full inherited
+                    // bound before this grid divides it among tracks.
+                    c = measured_child(scene, child, c);
+                    let lower = bounded_minimum(c);
+                    let upper = effective_maximum(c);
+                    let w = grid_maximum(upper[0], limit[0], parent.size[0]);
+                    let h = grid_maximum(upper[1], limit[1], parent.size[1]);
+                    add_track(columns, children.len % parent.columns by runtime_check(), lower[0], 0, w, (c.size_flags[0] & 2u32) != 0u32);
+                    add_track(rows, children.len / parent.columns by runtime_check(), lower[1], 0, h, (c.size_flags[1] & 2u32) != 0u32);
+                    children.push(child);
+                }
+            },
+            _ => {},
+        }
+        child = branch.next;
+    }
+    arrange_tracks(columns, parent.size[0], parent.grid_gap[0], parent.columns - columns.len by runtime_check(), false);
+    arrange_tracks(rows, parent.size[1], parent.grid_gap[1], 0, true);
+    for i in 0..children.len {
+        let index = children[i];
+        let col = columns[i % parent.columns by runtime_check()] by runtime_check();
+        let row = rows[i / parent.columns by runtime_check()] by runtime_check();
+        let x: f32 = if parent.rtl {
+            container_pixels(parent.size[0]) - col.offset - col.extent
+        } else {
+            col.offset
+        };
+        let cell = Rect2 { position: [x, row.offset], size: [col.extent, row.extent] };
+        if propagates_maximum(parent) {
+            var remaining = limit;
+            if limit[0] >= 0 {
+                remaining[0] = max(0.0f32, limit[0] - col.used);
+            }
+            if limit[1] >= 0 {
+                remaining[1] = max(0.0f32, limit[1] - row.used);
+            }
+            assign_child_limit(scene, queue, index, remaining, parent.maximum_revision);
+        }
+        fit_allocated_child(scene, queue, index, parent, cell);
+    }
+    if divides_limit(parent) {
+        refresh_requests(scene, id);
+    }
+    invalidate_ancestors(scene, id);
+    queue_layout(queue, id, LayoutEvent.Minimum);
+}

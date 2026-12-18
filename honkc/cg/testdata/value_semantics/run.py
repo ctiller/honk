@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 
 EXPECTED = {
+    "fixed_from_variable": "81004005 5009\n",
     "relative_equality": "true false true false\ntrue true true\ntrue false\n",
     "nonnegative_lengths": "true false true false\n4 false false\n",
     "bounded_length_method": "42\n",
@@ -19,6 +20,9 @@ EXPECTED = {
     ),
 }
 
+# The levels a case is built at; the default one alone where none is named.
+LEVELS = {"fixed_from_variable": ["-O0", "-O1", "-O2"]}
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -27,14 +31,15 @@ def main():
     compiler = args.honkc.resolve()
     root = Path(__file__).resolve().parents[4]
     failed = 0
-    for name, expected in EXPECTED.items():
+    for name, level in [(n, l) for n in EXPECTED for l in LEVELS.get(n, [None])]:
+        expected = EXPECTED[name]
         source = Path(__file__).with_name(name + ".honk").resolve()
         result = subprocess.run(
-            [str(compiler), "run", "--backend", "c", str(source)],
+            [str(compiler), "run", *([level] if level else []), "--backend", "c", str(source)],
             cwd=root, capture_output=True, text=True, timeout=120,
         )
         passed = result.returncode == 0 and result.stdout == expected
-        print(f"{name}: {'PASS' if passed else 'FAIL'}")
+        print(f"{name}{' ' + level if level else ''}: {'PASS' if passed else 'FAIL'}")
         if not passed:
             failed += 1
             print(f"status {result.returncode}; stdout {result.stdout!r}")
