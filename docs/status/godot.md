@@ -1,6 +1,6 @@
 # Godot 4.7.2 canvas
 
-The [offscreen port](../../ports/godot/README.md) supports Node2D transforms,
+The [offscreen port](../../ports/godot/README.md) handles Node2D transforms,
 [live names and node paths](godot_3d.md#names-and-paths), reparenting,
 visibility, modulation, Y and Z sorting,
 pixel snapping and solid geometry.
@@ -11,8 +11,8 @@ Use `apply_sprite` for live Sprite2D grids, frames, flips, offsets and regions.
 CanvasLayer controls stacking, visibility, transforms and viewport following.
 Each canvas supports one visible CanvasModulate after texture sampling.
 
-[Control, ColorRect, TextureRect, NinePatchRect and separators](canvas_controls.md)
-support retained layout, clipping and live edits. [Center, margin, aspect ratio, box, grid and flow
+[Control, ColorRect, TextureRect, NinePatchRect, ReferenceRect, Panel and separators](canvas_controls.md)
+support retained layout, clipping and live edits. [Center, margin, panel, aspect ratio, box, grid and flow
 containers](canvas_controls.md#containers) arrange child controls.
 No general themes, locale lookup or input.
 
@@ -107,9 +107,9 @@ through `gpu::Uniform`. Layer transforms, modulation, lights
 and texture pixels use `gpu::ReadStorage<f32[4]>` at set 0, binding 3.
 
 `tscn::Resources` loads format-3 scenes, external PackedScenes and PNGs.
-Gradient, Curve, GradientTexture1D/2D, AtlasTexture, CanvasTexture, SpriteFrames
-and CanvasItemMaterial support embedded or format-3 `.tres` resources.
-Tested `resource_name` types include strings, StringName, numbers, booleans and null.
+Gradient, Curve, GradientTexture1D/2D, AtlasTexture, CanvasTexture, SpriteFrames,
+CanvasItemMaterial, StyleBoxFlat, StyleBoxLine and StyleBoxEmpty load inline or from `.tres`.
+Tests cover `resource_name` strings, StringName, numbers, bool and null.
 `Fs` reads normalized project and relative paths. Non-interlaced
 8-bit PNGs support grayscale, RGB, indexed, grayscale-alpha and RGBA,
 all five filters and transparency. RGBA8 uses default alpha edge repair.
@@ -121,7 +121,7 @@ The [fingerprinter](../../ports/godot/fingerprint.py) matches GPU names
 with Godot mobile and compares four world points (local for CanvasLayer)
 and exact 32×32 RGBA8 frames. 135 playback records cover clip, frame,
 progress, speed, playing flag and signals at 125 ms ticks and between edits.
-15,173 camera records track selection,
+17,502 camera records track selection,
 canvas transform, center and four screen points after scrolling,
 including 598 lighting, 258 sprite edit, 120 material, 325 layer, 644 polygon, 840 gradient
 texture and 1,808 line frames (420 gradient, 540 curve and 428 live edit frames).
@@ -133,8 +133,8 @@ endpoints unwritten. These traces use direct sampling for empty curves
 and zero stroke width between clearing and inserting. Honk bakes zeros.
 284 polygon frames compare 668 records of contours, UVs, colors,
 faces, texture identity within the scene and style properties.
-7,452 layout traces include 243 clipping, 2,879 TextureRect, 280 NinePatchRect
-and 2,218 container probes. The 26,487 records track positions, sizes, directions,
+9,781 layout traces include 243 clipping, 2,879 TextureRect, 280 NinePatchRect
+and 2,218 container probes. The 32,651 records track positions, sizes, directions,
 combined pivots, anchors and offsets. 120 frames cover 108 resource name queries.
 224 frames compare 1,405 sprite bounds and 1,438,720 opacity queries.
 553 frames compare 5,194 sampler records and 609 channel records.
@@ -143,8 +143,8 @@ combined pivots, anchors and offsets. 120 frames cover 108 resource name queries
 and processing state. 523 frames combine controls and parallax, including
 277 with a camera on a Control. [Edits](../../ports/godot/README.md#checks) use initial depth-first order.
 
-All 15,619 frames from 1,779 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
-`-O1` and `-O2`. Vertex snapping approximates fused mobile operations
+All 17,948 frames from 2,003 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+`-O1` and `-O2`. Vertex transforms approximate fused mobile operations
 with compensated binary32 dot products. Rounding order and extreme
 scales can change coverage near half pixels. Outside this corpus, two
 successive multiply overlays on Iris Xe produced green 3 instead of 2
@@ -162,5 +162,5 @@ UV boundaries and rounding ties can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `de5bc4dd6051d9a7cac4d67dda235b51a89d8fe5f4fb70a6b5b51c3e13473b8e` |
-| NVIDIA RTX 4090 Laptop | `59be7578c3f4bab78a27e20889bd1f03ad87defcdc095d03c36d787f4f6607ac` |
+| Intel Iris Xe | `b686b6b2942ff3d4435b29fccb34bee1ffcfa69a0aa081f873189ebd50e07b39` |
+| NVIDIA RTX 4090 Laptop | `3e84769e6637c8dcc6365d34cb045895fa50c7a5239015df51a1c5ee49ef8a45` |
