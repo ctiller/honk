@@ -143,14 +143,14 @@ Collapsed or reversed source spans are device dependent.
 
 ## Results
 
-The 6,714 matching layout traces contain 23,829 control records.
-Coverage includes 2,879 TextureRect, 280 NinePatchRect and 1,788 container frames.
+The 6,814 matching layout traces contain 24,529 control records.
+Coverage includes 2,879 TextureRect, 280 NinePatchRect and 1,888 container frames.
 The [flow cases](../../ports/godot/flow_cases.py) contribute 372 frames,
 2,452 control records and 396 line counts.
 The [grid cases](../../ports/godot/grid_cases.py) contribute 432 frames and
 2,628 records, [aspect ratio](../../ports/godot/aspect_cases.py) 112 frames and
-336 records, and [box layout](../../ports/godot/box_cases.py) 540 frames and
-2,448 records.
+336 records, and [box layout](../../ports/godot/box_cases.py) 640 frames and
+3,148 records.
 On showing a box, an invalid minimum uses the full inherited limits
 before the next sort divides the space.
 A further 48 frames check cached ColorRect drawing across changes to
