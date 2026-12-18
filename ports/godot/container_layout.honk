@@ -1,0 +1,391 @@
+namespace canvas;
+import .scene;
+
+// Only direct Control children participate in a container sort.
+// An insertion, removal or move schedules layout even at a fixed minimum.
+fn child_order_changed(scene: SceneTree&, parent: i64, child: i64) / {} {
+    if !scene.has_containers || !is_control((scene.branches[child] by runtime_check()).node) {
+        return;
+    }
+    match (scene.branches[parent] by runtime_check()).node.effect {
+        Gui g => {
+            if g.settings.container != Container.None {
+                var c = g.settings;
+                c.sort_pending = true;
+                c.minimum_valid = false;
+                scene.branches[parent].node.effect = CanvasEffect.Gui { settings: c };
+            }
+        },
+        _ => {},
+    }
+}
+
+fn propagate_maximum(scene: SceneTree&, id: i64, settings: Control, after_entry: bool = false) / {} {
+    var limit: f32[2] = [-1; 2];
+    var detached: f32[2] = [-1; 2];
+    var revision: i64 = -1;
+    let p = (scene.branches[id] by runtime_check()).parent;
+    if p >= 0 {
+        match (scene.branches[p] by runtime_check()).node.effect {
+            Gui g => {
+                let parent = g.settings;
+                revision = parent.maximum_revision;
+                // add_child_notify reads the current margins for that child.
+                // Existing siblings retain their limits until the parent
+                // publishes a new maximum to all its children.
+                if !after_entry && settings.attached && settings.inherited_revision == revision {
+                    limit = settings.inherited_maximum;
+                } else if propagates_maximum(parent) {
+                    // add_child_notify reads the maximum before entry.
+                    // An offset setter may already have cached a value
+                    // before the scene supplied a custom maximum.
+                    detached = if parent.maximum_valid {
+                        parent.cached_maximum
+                    } else {
+                        effective_maximum(parent)
+                    };
+                    limit = if !parent.attached && !(scene.branches[p] by runtime_check()).node.item.visible {
+                        detached
+                    } else {
+                        effective_maximum(parent)
+                    };
+                    // Theme constants are unavailable before the first
+                    // entry. They survive removal of an entire subtree.
+                    if parent.maximum_revision > 0 && parent.container == Container.Margin {
+                        for k in 0..2 {
+                            let margin = patch_minimum(parent.margins[k], parent.margins[k + 2]);
+                            limit[k] = max(-1.0f32, min(limit[k], limit[k] - margin));
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    var c = settings;
+    c.inherited_revision = revision;
+    // An intermediate container cached its own bound when its child
+    // was attached. A hidden branch keeps that read until post-entry.
+    let initial = !c.attached && c.maximum_revision == 0 && propagates_maximum(c) && (scene.branches[id] by runtime_check()).first >= 0;
+    if initial && !c.maximum_valid {
+        c.inherited_maximum = detached;
+        cache_maximum(c);
+        c.inherited_maximum = settings.inherited_maximum;
+    }
+    if settings.inherited_maximum != limit || settings.bounds_pending {
+        c.inherited_maximum = limit;
+        c.maximum_valid = initial;
+        let changed = settings.bounds_pending || effective_maximum(settings) != effective_maximum(c);
+        c.bounds_pending = changed && after_entry && c.visible_in_tree;
+        // Hidden controls invalidate their cache without scheduling a
+        // rectangle change. Parent resizes still read the new bound.
+        c.layout_pending = c.layout_pending || !c.attached || (changed && c.visible_in_tree && !after_entry);
+        c.sort_parent = c.sort_parent || (changed && c.visible_in_tree);
+        apply_control((scene.branches[id] by runtime_check()).node, c);
+    } else if settings.inherited_revision != revision || initial {
+        (scene.branches[id] by runtime_check()).node.effect = CanvasEffect.Gui { settings: c };
+    }
+}
+
+fn bounded_minimum(c: Control, desired: bool = false) -> f32[2] / {} {
+    var size = combined_minimum(c);
+    let upper = effective_maximum(c);
+    for axis in 0..2 {
+        if desired {
+            size[axis] = max(size[axis], c.desired[axis]);
+        }
+        if upper[axis] >= 0 {
+            size[axis] = min(size[axis], upper[axis]);
+        }
+    }
+    size
+}
+
+// Child limits can change twice during reentry. Only the final value
+// is compared to the last notification, which survives removal.
+fn report_maximum(scene: SceneTree&, id: i64) / {} {
+    let branch = scene.branches[id] by runtime_check();
+    match branch.node.effect {
+        Gui g => {
+            var c = g.settings;
+            let limit = effective_maximum(c);
+            if c.visible_in_tree && c.last_maximum != limit {
+                c.last_maximum = limit;
+                c.sort_parent = true;
+                scene.branches[id].node.effect = CanvasEffect.Gui { settings: c };
+                invalidate_ancestors(scene, branch.parent);
+            }
+        },
+        _ => {},
+    }
+}
+
+fn container_floor(x: f32) -> f32 / {} {
+    if x == 0 || abs(x) >= 8388608.0f32 {
+        return x;
+    }
+    let whole = (x as! i32) as f32;
+    if whole > x {
+        whole - 1.0f32
+    } else {
+        whole
+    }
+}
+
+fn container_minimum(scene: SceneTree&, id: i64, c: Control&, notify: bool = false) -> f32[2], bool / {} {
+    // An insertion already queued a sort and invalidated the minimum
+    // before a reentering child's desired-size signal could arrive.
+    var minimum_first = c.desired_pending || (c.sort_pending && !c.minimum_valid);
+    var minimum: f32[2] = [0; 2];
+    var desired: f32[2] = [0; 2];
+    var child = (scene.branches[id] by runtime_check()).first;
+    while child >= 0 {
+        let branch = scene.branches[child] by runtime_check();
+        match branch.node.effect {
+            Gui g => {
+                // A detached edit cannot invalidate an ancestor. On
+                // reentry the first deferred report compares the new
+                // minimum to the last one sent before removal.
+                let changed = notify && g.settings.visible_in_tree && g.settings.last_minimum != combined_minimum(g.settings);
+                minimum_first = minimum_first || changed;
+                if changed || branch.node.invalidate_parent_minimum {
+                    c.minimum_valid = false;
+                }
+                if changed || g.settings.sort_parent || g.settings.desired_changed {
+                    c.sort_pending = true;
+                    c.desired_pending = c.desired_pending || g.settings.desired_changed;
+                    var child_control = g.settings;
+                    if changed && !child_control.minimum_pending {
+                        child_control.last_minimum = combined_minimum(child_control);
+                    }
+                    child_control.sort_parent = false;
+                    child_control.desired_changed = false;
+                    scene.branches[child].node.effect = CanvasEffect.Gui { settings: child_control };
+                }
+                if branch.node.item.visible && (c.container != Container.Center || !c.use_top_left) {
+                    // The parent's first measurement precedes its child's
+                    // ENTER_TREE. Theme margins become available when the
+                    // parent measures again on TRANSLATION_CHANGED.
+                    var measured = g.settings;
+                    if !measured.attached {
+                        measured.margins = [0; 4];
+                    }
+                    let size = bounded_minimum(measured);
+                    minimum = [max(minimum[0], size[0]), max(minimum[1], size[1])];
+                    // CenterContainer takes bounded desired sizes. MarginContainer
+                    // uses the raw child request even if the child has a maximum.
+                    let request = if c.container == Container.Center {
+                        bounded_minimum(g.settings, true)
+                    } else {
+                        g.settings.desired
+                    };
+                    desired = [max(desired[0], request[0]), max(desired[1], request[1])];
+                }
+            },
+            _ => {},
+        }
+        child = branch.next;
+    }
+    if c.container == Container.Margin {
+        let m = c.margins;
+        desired[0] += patch_minimum(m[0], m[2]);
+        desired[1] += patch_minimum(m[1], m[3]);
+    }
+    c.desired = desired;
+    return minimum, minimum_first;
+}
+
+// Direction and theme notifications invalidate the minimum and then
+// immediately resize, even under a hidden ancestor.
+fn refresh_container(scene: SceneTree&, id: i64, direction: bool) / {} {
+    match (scene.branches[id] by runtime_check()).node.effect {
+        Gui g => {
+            var c = g.settings;
+            if c.attached && c.container != Container.None && (direction || (c.layout_pending && !c.minimum_valid)) {
+                let minimum, _ = container_minimum(scene, id, c);
+                c.intrinsic = minimum;
+                apply_control((scene.branches[id] by runtime_check()).node, c);
+            }
+        },
+        _ => {},
+    }
+}
+
+// Desired-size notifications grow both axes at once. Godot compares
+// Vector2 values lexicographically before testing the individual axes.
+fn grow_to_desired(c: Control&) / {} {
+    c.desired_changed = false;
+    if !c.desired_pending || !c.visible_in_tree {
+        return;
+    }
+    c.desired_pending = false;
+    if c.last_desired == c.desired {
+        return;
+    }
+    c.desired_changed = true;
+    c.last_desired = c.desired;
+    c.sort_parent = true;
+    let minimum = combined_minimum(c);
+    let request = bounded_minimum(c, true);
+    if request[0] < minimum[0] || (request[0] == minimum[0] && request[1] <= minimum[1]) {
+        return;
+    }
+    if c.expanded || request[0] > c.size[0] || request[1] > c.size[1] {
+        control_size(c, request);
+        c.expanded = true;
+    }
+}
+
+// The Windows reference converts a float outside signed 32-bit range
+// to INT_MIN. Honk's wrapping cast alone would give a different span.
+fn container_pixels(span: f32) -> f32 / {} {
+    if span >= 2147483648.0f32 || span < -2147483648.0f32 {
+        return -2147483648.0f32;
+    }
+    span as! i32
+}
+
+// MarginContainer truncates the available span to integer pixels.
+// Non-filling children request up to their bounded desired size. Horizontal
+// alignment uses the container's direction, not the child's.
+fn fit_child(parent: Control, node: Node2D&, settings: Control) / {} {
+    var c = settings;
+    let minimum = bounded_minimum(c);
+    let request = bounded_minimum(c, true);
+    var position: f32[2] = [0; 2];
+    var size = minimum;
+    c.parent.size = parent.size;
+    for k in 0..2 {
+        var span = minimum[k];
+        if parent.container == Container.Center {
+            let delta = if parent.use_top_left {
+                -span
+            } else {
+                parent.size[k] - span
+            };
+            position[k] = container_floor(delta * 0.5f32);
+        } else {
+            let m = parent.margins;
+            span = container_pixels(parent.size[k] - m[k] - m[k + 2]);
+            position[k] = m[k];
+        }
+        let flags = c.size_flags[k];
+        if (flags & 1u32) != 0u32 {
+            size[k] = span;
+        } else {
+            size[k] = max(minimum[k], min(request[k], span));
+            let end = (flags & 8u32) != 0u32;
+            let reverse = k == 0 && parent.rtl;
+            let excess = span - size[k];
+            // Even a zero alignment delta matters. Adding it to the
+            // centered origin turns -0 into +0 for non-filling children.
+            if !end && (flags & 4u32) != 0u32 {
+                position[k] += container_floor(excess * 0.5f32);
+            } else if end != reverse {
+                position[k] += excess;
+            } else if k == 0 {
+                position[k] += 0.0f32;
+            }
+        }
+    }
+    c.anchors = [0; 4];
+    control_rect(c, position, size);
+    let unit: f32[2] = [1; 2];
+    if node.components.rotation != 0 || node.components.scale != unit {
+        node.components = Components { rotation: 0, scale: [1; 2], skew: 0 };
+        node.item.transform = Transform2D {};
+        c.snap_origin = true;
+        notify_transform(node);
+    }
+    apply_control(node, c);
+}
+
+// Maximums travel down the tree before child minimums travel up.
+// Entry needs those bounds immediately. Sorting waits for the frame.
+fn sort_containers(scene: SceneTree&, measure_only: bool = false) / {} {
+    if !scene.has_containers || scene.branches.len == 0 {
+        return;
+    }
+    if !measure_only {
+        walk_controls(scene, 0, scene.viewport_area, LayoutPass.Arrange);
+    }
+    var ids: i64[>..] = [];
+    var id: i64 = 0;
+    while id >= 0 {
+        match (scene.branches[id] by runtime_check()).node.effect {
+            Gui g => {
+                propagate_maximum(scene, id, g.settings);
+                if !measure_only {
+                    report_maximum(scene, id);
+                }
+                if g.settings.container != Container.None {
+                    ids.push(id);
+                }
+            },
+            _ => {},
+        }
+        id = next_in_subtree(scene, 0, id);
+    }
+    var remaining = ids.len;
+    while remaining > 0 {
+        remaining -= 1; by runtime_check()
+        let index = ids[remaining] by runtime_check();
+        var c = match (scene.branches[index] by runtime_check()).node.effect {
+            Gui g => g.settings,
+            _ => {
+                continue;
+            }
+        };
+        let previous = combined_minimum(c);
+        let minimum, minimum_first = container_minimum(scene, index, c, !measure_only);
+        // A valid cache survives a sort until a child sends a size
+        // or visibility notification, including across tree reentry.
+        if c.intrinsic != minimum && (measure_only || !c.minimum_valid) {
+            c.intrinsic = minimum;
+            // Hidden containers still report the new minimum on query.
+            // Showing the container will refresh its rectangle.
+            c.layout_pending = c.layout_pending || !c.attached || c.visible_in_tree;
+        }
+        if !measure_only {
+            // A child reporting only a maximum sends desired first,
+            // while the old rectangle still applies. Earlier minimum
+            // notifications compare growth against the resized control.
+            if minimum_first && c.visible_in_tree && previous != combined_minimum(c) {
+                measure_control(c);
+            }
+            grow_to_desired(c);
+        }
+        apply_control((scene.branches[index] by runtime_check()).node, c);
+    }
+    if measure_only {
+        return;
+    }
+    walk_controls(scene, 0, scene.viewport_area, LayoutPass.Arrange);
+    for index in ids {
+        var parent = match (scene.branches[index] by runtime_check()).node.effect {
+            Gui g => g.settings,
+            _ => {
+                continue;
+            }
+        };
+        if !parent.sort_pending || !parent.visible_in_tree {
+            continue;
+        }
+        parent.sort_pending = false;
+        (scene.branches[index] by runtime_check()).node.effect = CanvasEffect.Gui { settings: parent };
+        var child = scene.branches[index].first;
+        while child >= 0 {
+            let branch = scene.branches[child] by runtime_check();
+            match branch.node.effect {
+                Gui g => {
+                    if g.settings.visible_in_tree {
+                        fit_child(parent, scene.branches[child].node, g.settings);
+                    }
+                },
+                _ => {},
+            }
+            child = branch.next;
+        }
+    }
+    walk_controls(scene, 0, scene.viewport_area, LayoutPass.Arrange);
+}
