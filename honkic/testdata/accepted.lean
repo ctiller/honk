@@ -419,4 +419,12 @@ def lean_words (end_ : (Honk.I 64)) (fun_ : Pair) : Honk.M (Honk.I 64) := do
   let t_5 ← Honk.I.add end_4 fun_.a
   return t_5
 
+def sorry_ (x : (Honk.I 64)) : Honk.M (Honk.I 64) := do
+  let t_2 ← Honk.I.add x (Honk.I.lit 64 (1))
+  return t_2
+
+def nomatch_ (mutual_ : (Honk.I 64)) : Honk.M (Honk.I 64) := do
+  let r_2 ← sorry_ mutual_
+  return r_2
+
 end t

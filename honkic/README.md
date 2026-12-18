@@ -49,7 +49,9 @@ language):
   it is refused all the same;
 * a variable bound to a place that holds an array, or a struct with one, of
   no fixed size: the variable is a reference (§4.1). And a change to a
-  `match`'s payload of that kind, or to a `for`'s variable;
+  `match`'s payload of that kind, or to a `for`'s variable, or to a
+  parameter that is neither `var` nor a reference, which the Lean binds
+  as it was passed;
 * a parameter `T[:]`, and an assignment through a slice, whose changes
   belong to the caller's array;
 * a call that changes an argument which another argument may share, whose
