@@ -62,6 +62,7 @@ list supported features, comparison results and limits.
 * [Control and ColorRect](control.honk), [layout](control_layout.honk), [property loader](control_text.honk),
   [clipping](clipping.honk), [layout traces](control_trace.honk) and [UI comparisons](control_cases.py)
 * [Panel and PanelContainer](panel.honk), [tests](panel_test.honk), [cases](panel_cases.py)
+* [ReferenceRect tests](reference_rect_test.honk), [cases](reference_rect_cases.py)
 * [Separator tests](separator_test.honk), [cases](separator_cases.py)
 * [Container layout](container_layout.honk), [tests](container_test.honk), [cases](container_cases.py)
 * [AspectRatioContainer tests](aspect_test.honk), [cases](aspect_cases.py)
@@ -95,7 +96,7 @@ at `build/honkc-graphics-pipe.exe`. The mesh comparison used the working tree's
 standard library and `honkc` with SHA-256 prefix `811dc729a4b24d34`.
 
 ```powershell
-foreach ($test in 'tree','scene','png','loader','panel','separator','container','aspect','grid','flow','box','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail','diffuse','clearcoat','environment') {
+foreach ($test in 'tree','scene','png','loader','panel','reference_rect','separator','container','aspect','grid','flow','box','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail','diffuse','clearcoat','environment') {
     build/honkc-graphics-pipe.exe run "ports/godot/${test}_test.honk"
     if ($LASTEXITCODE) { throw "$test failed" }
 }
