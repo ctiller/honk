@@ -166,6 +166,9 @@ RUNNERS = {
     "honkc/tc/testdata/default_type_arguments/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/tc/testdata/bare_breaks/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
     "honkc/tc/testdata/effect_defaults/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
