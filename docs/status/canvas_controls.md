@@ -57,9 +57,22 @@ apply. A live margin change moves children but leaves their inherited
 limit in place until another maximum update. Hidden controls can keep
 their old rectangles until shown or notified of a parent resize.
 
+[BoxContainer, HBoxContainer and VBoxContainer](../../ports/godot/box_layout.honk)
+place children in a row or column. The default gap is four pixels.
+Rows reverse placement in right-to-left layouts. Expanding children share
+space by `size_flags_stretch_ratio`. A child reaching a bound keeps that
+size while the others divide the remainder. With maximum propagation,
+each child first sees the full limit and then the remaining space in
+placement order. [Deferred reads](../../ports/godot/layout_queue.honk)
+compare the latest sizes with the last reported values.
+
 For live edits, pass updated settings to `apply_control` and call
 `layout_controls`. Use `override_margin` on those settings for a theme
-assignment. Even repeating the current value schedules a sort.
+assignment or `override_separation` for the signed box gap. Repeating
+a theme assignment schedules a sort. Box alignment changes and
+`set_box_vertical` on BoxContainer sort during `layout_controls`.
+Stretch edits wait for the deferred sort. A sub-tolerance ColorRect
+resize can retain the previous drawing until the next redraw.
 Call `flush_minimums` before querying sorted rectangles.
 `render_scene` does this automatically. Sorting resets child anchors,
 rotation and scale. Immutable snapshots alone cannot drain deferred edits.
@@ -94,5 +107,11 @@ Collapsed or reversed source spans are device dependent.
 
 ## Results
 
-The 5,210 matching layout traces contain 15,917 control records.
-Coverage includes 2,879 TextureRect, 280 NinePatchRect and 332 container frames.
+The 5,686 matching layout traces contain 17,853 control records.
+Coverage includes 2,879 TextureRect, 280 NinePatchRect and 760 container frames.
+The [box cases](../../ports/godot/box_cases.py) contribute 428 frames and
+1,888 records, including nested rows and a column across hide and show.
+On showing a box, an invalid minimum uses the full inherited limits
+before the next sort divides the space.
+A further 48 frames check cached ColorRect drawing across changes to
+clipping, pivot, anchors, texture filtering and repeat.

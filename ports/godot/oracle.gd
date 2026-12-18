@@ -302,6 +302,10 @@ func edit(file: FileAccess, items: Array, viewport: SubViewport) -> Node:
         142: node.custom_minimum_size = Vector2(a, b)
         143: node.custom_maximum_size = Vector2(a, b)
         144: node.propagate_maximum_size = a != 0
+        145: node.alignment = a
+        146: node.vertical = a != 0
+        147: node.add_theme_constant_override("separation", a)
+        148: node.size_flags_stretch_ratio = a * 0.25
         _: quit(1)
     return node
 
