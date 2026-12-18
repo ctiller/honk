@@ -2,6 +2,7 @@
 // grow-only array by reference may give.
 namespace hchk;
 import syntax.ast;
+import syntax.token;
 import .types;
 import .expr;
 import .dwalk;
@@ -9,29 +10,75 @@ import .dwalk;
 // A named handler's pool member body (§3.7): it returns the same array on
 // every call, a parameter of the handler, or a direct field of a root
 // struct the handler owns, reached through the owner or an alias of it.
-fn pool_body(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, inline: bool) {
-    if e < 0 || failed(g) {
+fn pool_body(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, inline: bool) {
+    var leaves: i64[>..] = [];
+    pool_leaves(g, a, body, leaves);
+    for v in leaves {
+        pool_leaf(g, a, src, body, v, inline);
+        // (one array on every path: `if flip { a } else { b }` is an error)
+        let first = leaves[0];
+        if !failed(g) && src[a.nodes[v].pos..a.nodes[v].end] != src[a.nodes[first].pos..a.nodes[first].end] {
+            error(g, a.nodes[v].pos, "a pool member must return the same array on every path");
+        }
+    }
+}
+
+// The values a pool member's body e may give: its tail's, through blocks,
+// conditionals and matches, and each `return`'s (§3.7).
+fn pool_leaves(g: Prog&, a: hast::Ast&, e: i64, out: i64[>..]&) {
+    if e < 0 {
         return;
     }
     match a.nodes[e].e {
         Block b => {
-            // (each `return` in it as its tail, §3.7)
             for i in 0..b.stmts.n {
                 var k = 0;
-                while !failed(g) {
+                while true {
                     let v = nth_return(g, a, hast::at(a, b.stmts, i), k);
                     if v < 0 {
                         break;
                     }
-                    pool_body(g, a, src, v, inline);
+                    pool_leaves(g, a, v, out);
                     k++;
                 }
             }
-            pool_body(g, a, src, b.tail, inline);
+            pool_leaves(g, a, b.tail, out);
         },
         Return r => {
             if r.vals.n == 1 {
-                pool_body(g, a, src, hast::at(a, r.vals, 0), inline);
+                pool_leaves(g, a, hast::at(a, r.vals, 0), out);
+            }
+        },
+        If x => {
+            pool_leaves(g, a, x.then_b, out);
+            pool_leaves(g, a, x.else_b, out);
+        },
+        Match m => {
+            for i in 0..m.arms.n {
+                pool_leaves(g, a, a.arms[hast::at(a, m.arms, i)].body, out);
+            }
+        },
+        _ => {
+            // (not one that never arrives)
+            if g.nty[e] != g.t_never {
+                out.push(e);
+            }
+        },
+    }
+}
+
+// One value a pool member's body gives (pool_leaves): a parameter of the
+// handler, or a direct field of a root struct it owns.
+fn pool_leaf(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, e: i64, inline: bool) {
+    if failed(g) {
+        return;
+    }
+    match a.nodes[e].e {
+        Ident _ => {
+            // A global is none of the handler's parameters (§3.7); a
+            // member's own local dies with it (member_ref).
+            if g.nres[e] == R_GLOBAL {
+                error(g, a.nodes[e].pos, "a pool member must be a parameter or a component of a root struct the handler owns");
             }
         },
         Dot d => {
@@ -40,9 +87,13 @@ fn pool_body(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, inline: bool) {
             match a.nodes[d.obj].e {
                 Ident x => {
                     // An owned parameter, or a local alias of one: not a
-                    // borrowed parameter (scopes below hscope) or an inline
-                    // handler's captured root struct (§3.7).
-                    let k = lookup(g, a, src, x.name.tok);
+                    // borrowed parameter (scopes below hscope), an alias of
+                    // one, or an inline handler's captured root struct (§3.7).
+                    let k = if inline {
+                        -1
+                    } else {
+                        pool_alias(g, a, src, body, x.name.tok, 0)
+                    };
                     let ot0 = settle(g, g.nty[d.obj]);
                     let ot = if g.types[ot0].k == TK.Ref {
                         g.types[ot0].a
@@ -67,6 +118,71 @@ fn pool_body(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, inline: bool) {
         },
         _ => {},
     }
+}
+
+// The scope of the handler parameter that name tok, in a pool member's
+// body, names: itself, or through local aliases (`let x = r;`, `let x =
+// &r;`) the parameter they alias; -1 if it names none.
+fn pool_alias(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, tok: i64, depth: i64) -> i64 {
+    let k = lookup(g, a, src, tok);
+    if k >= g.hbase && k < g.hscope {
+        return k;
+    }
+    let init = local_init(g, a, src, body, tok);
+    if init < 0 || depth > 16 {
+        return -1;
+    }
+    var y = init;
+    match a.nodes[y].e {
+        Unary u => {
+            if u.op == htok::Kind.BitAnd {
+                y = u.expr;
+            }
+        },
+        _ => {},
+    }
+    match a.nodes[y].e {
+        Ident i => {
+            if i.name.parts == 1 && !i.name.global {
+                return pool_alias(g, a, src, body, i.name.tok, depth + 1);
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// The initializer of the local named tok's text that body declares, -1
+// if none does (not one of a nested function's).
+fn local_init(g: Prog&, a: hast::Ast&, src: const u8[:], body: i64, tok: i64) -> i64 {
+    var work: i64[>..<] = [body];
+    while work.len > 0 {
+        let x = work[work.len - 1];
+        work.pop();
+        if x < 0 {
+            continue;
+        }
+        match a.nodes[x].e {
+            FunVal _ => {
+                continue;
+            },
+            DeclStmt _ => {
+                continue;
+            },
+            VarDecl v => {
+                if v.names.n == v.inits.n {
+                    for i in 0..v.names.n {
+                        if name_text(a, src, hast::at(a, v.names, i)) == name_text(a, src, tok) {
+                            return hast::at(a, v.inits, i);
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+        node_kids(g, a, x, work);
+    }
+    return -1;
 }
 
 // The value of the k-th `return v` under statement e of a pool member's
