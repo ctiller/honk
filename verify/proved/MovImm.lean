@@ -117,6 +117,19 @@ theorem mov_ri_bytes16 : ∀ (d : Fin 16) (v : I 64), x64.imm_ok .I16 v = .ok tr
 def bytes4 (v : I 64) : List (U 8) :=
   [low8 v, low8 (I.shr v (I.lit 64 8)), low8 (I.shr v (I.lit 64 16)), low8 (I.shr (I.shr v (I.lit 64 16)) (I.lit 64 8))]
 
+/-! The statements below at one constant each. Over every `v` the kernel
+cannot run them, and a wrong encoding fails there by recursion depth, which
+does not say the statement is false; at a constant it says that. -/
+
+theorem mov_ri_bytes32_at :
+    movRI .I32 0 (I.lit 64 0x11223344) = .ok { bytes := ⟨withImm .I32 0 (I.lit 64 1) (bytes4 (I.lit 64 0x11223344))⟩ } := by
+  kernel_rfl
+
+theorem mov_ri_bytes64_at :
+    movRI .I64 0 (I.lit 64 0x1122334455667788) = .ok { bytes := ⟨withImm .I64 0 (I.lit 64 1099511627776)
+      (bytes4 (I.lit 64 0x1122334455667788) ++ bytes4 (I.shr (I.lit 64 0x1122334455667788) (I.lit 64 32)))⟩ } := by
+  kernel_rfl
+
 theorem mov_ri_bytes32 : ∀ (d : Fin 16) (v : I 64), x64.imm_ok .I32 v = .ok true →
     movRI .I32 d v = .ok { bytes := ⟨withImm .I32 d (I.lit 64 1) (bytes4 v)⟩ } := by
   intro d v h
