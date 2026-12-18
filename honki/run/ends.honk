@@ -1,9 +1,11 @@
 // Where the array storages of a run die (language §5: at the end of the
-// scope owning them): at a call's end and at a block's.
+// scope owning them): at a call's end, a block's, a pass of a loop's or a
+// match arm's, whose binder is a copy, and a statement's, for a value it
+// drops.
 namespace hrun;
 import syntax.ast;
 import check.types;
-import check.array;
+import check.limited;
 import .state;
 
 // At a call's end, the array storages made during it and owned by its
@@ -27,6 +29,18 @@ fn end_arrays(st: St&, frame: i64, caller_frame: i64, mark: i64, res_at: i64, re
     }
 }
 
+// Where the arrays a call ends start: mark, or the array of a T[..k] whose
+// handle c was stored in the callee's frame, an argument's copy made before
+// the call (the callee owns its by-value parameters, §7.2).
+fn arg_mark(g: hchk::Prog&, st: St&, c: Cell, frame: i64, mark: i64) -> i64 {
+    let k = -2 - c.s;
+    return if c.s <= -2 && k < mark && st.aown[k].serial == c.b && st.aown[k].owner == frame && hchk::fixed_limited(g, st.aown[k].ht) {
+        k
+    } else {
+        mark
+    };
+}
+
 // Array i, and each array its cells name (its elements' storage, §3.3),
 // now owned by frame f.
 fn reown(st: St&, i: i64, f: i64, depth: i64) {
@@ -44,7 +58,8 @@ fn reown(st: St&, i: i64, f: i64, depth: i64) {
 }
 
 // An array whose handle c is stored into array storage s lives as long as
-// s's array does: an element owns its storage (§3.3).
+// s's array does, as do the arrays c's elements hold: an element owns its
+// storage (§3.3).
 fn adopt(st: St&, s: i64, c: Cell) {
     if s > -2 || c.s > -2 {
         return;
@@ -54,46 +69,95 @@ fn adopt(st: St&, s: i64, c: Cell) {
     if k >= st.aown.len || at >= st.aown.len || !valid(st, c.s, c.b) {
         return;
     }
-    if st.aown[at].owner < st.aown[k].owner {
-        st.aown[k].owner = st.aown[at].owner;
+    reown(st, k, st.aown[at].owner, 0);
+}
+
+// Whether a live storage holds the array of handle c: c was read from a
+// place, where a value made by an expression has none.
+fn placed(st: St&, c: Cell) -> bool {
+    let k = -2 - c.s;
+    return c.s <= -2 && k < st.aown.len && st.aown[k].serial == c.b && st.aown[k].hs != -1 && valid(st, st.aown[k].hs, st.aown[k].hb);
+}
+
+// Ends the running frame's arrays whose handles are stored in cells lo..hi
+// of storage s, with the arrays their elements hold, except those the cells
+// vs[base..sp] (a value leaving the scope) hold. With `limited`, only those
+// of T[..k]s, each the storage of the one value holding it.
+fn end_held(g: hchk::Prog&, st: St&, s: i64, lo: i64, hi: i64, base: i64, limited: bool, depth: i64) {
+    if depth > 32 {
+        return;
+    }
+    for o in lo..hi {
+        let c = cell(st, s, o);
+        if c.s > -2 || -2 - c.s >= st.aown.len {
+            continue;
+        }
+        let k = -2 - c.s;
+        let r = st.aown[k];
+        if r.serial != c.b || r.owner != st.frame || r.hs != s || r.ho != o || r.hb != serial_of(st, s) || r.ht != c.t || (limited && !hchk::fixed_limited(g, r.ht)) || !valid(st, c.s, c.b) {
+            continue;
+        }
+        var kept = false;
+        for j in base..st.sp {
+            if st.vs[j].s == c.s && st.vs[j].b == c.b {
+                kept = true;
+            }
+        }
+        if !kept {
+            end_array(g, st, k, base, depth);
+        }
     }
 }
 
-// At a block's exit, the arrays its variables own die (§5: scope exit),
-// except those the cells vs[base..sp] (its value, or a value it returns)
-// hold.
+// Ends array k, with the arrays its elements hold.
+fn end_array(g: hchk::Prog&, st: St&, k: i64, base: i64, depth: i64) {
+    let t = st.aown[k].ht;
+    if t >= 0 && g.types[t].k == hchk::TK.Arr && hchk::holds_limited(g, g.types[t].a) {
+        end_held(g, st, -2 - k, 0, acap(st, -2 - k), base, true, depth + 1);
+    }
+    adie(st, k);
+}
+
+// At a block's exit, the arrays its variables own die, except those the
+// cells vs[base..sp] (its value, or a value it returns) hold.
 fn end_block_arrays(g: hchk::Prog&, a: hast::Ast&, st: St&, stmts: hast::List, base: i64) {
     for i in 0..stmts.n {
         let s = hast::at(a, stmts, i);
         match a.nodes[s].e {
             VarDecl _ => {
-                if g.nres[s] != hchk::R_LOCAL || g.nref[s] || g.nty[s] < 0 {
-                    continue;
-                }
-                let lo = g.naux[s];
-                let hi = lo + hchk::size(g, g.nty[s]);
-                for o in lo..hi {
-                    let c = cell(st, st.frame, o);
-                    if c.s > -2 || -2 - c.s >= st.aown.len {
-                        continue;
-                    }
-                    let k = -2 - c.s;
-                    let r = st.aown[k];
-                    if r.serial != c.b || r.owner != st.frame || r.slot != o || r.ht != c.t || !valid(st, c.s, c.b) {
-                        continue;
-                    }
-                    var kept = false;
-                    for j in base..st.sp {
-                        if st.vs[j].s == c.s && st.vs[j].b == c.b {
-                            kept = true;
-                        }
-                    }
-                    if !kept {
-                        adie(st, k);
-                    }
+                if g.nres[s] == hchk::R_LOCAL && !g.nref[s] && g.nty[s] >= 0 {
+                    end_held(g, st, st.frame, g.naux[s], g.naux[s] + hchk::size(g, g.nty[s]), base, false, 0);
                 }
             },
             _ => {},
+        }
+    }
+}
+
+// At the end of a pass or an arm, the arrays its by-value binder at slot o
+// of the frame, of type t, owns die, except those the cells vs[base..sp]
+// hold.
+fn end_binder(g: hchk::Prog&, st: St&, t: i64, o: i64, base: i64) {
+    if hchk::holds_limited(g, t) {
+        end_held(g, st, st.frame, o, o + hchk::size(g, t), base, true, 0);
+    }
+}
+
+// A value nothing takes, the cells vs[base..sp]: the arrays of T[..k]s in
+// it that no storage holds die.
+fn end_value(g: hchk::Prog&, st: St&, base: i64) {
+    for j in base..st.sp {
+        let c = st.vs[j];
+        if c.s > -2 || -2 - c.s >= st.aown.len {
+            continue;
+        }
+        let k = -2 - c.s;
+        let r = st.aown[k];
+        if r.serial != c.b || r.owner != st.frame || r.ht != c.t || !hchk::fixed_limited(g, r.ht) || !valid(st, c.s, c.b) {
+            continue;
+        }
+        if r.hs == -1 || !valid(st, r.hs, r.hb) {
+            end_array(g, st, k, st.sp, 0);
         }
     }
 }
