@@ -82,6 +82,8 @@ static void gs_onst_leave(gs_onst *s) {
     GS_SET_STACK_LIMIT(s->limit);
 }
 
+/* gs_try_on_stack: gs_on_stack below, but 0, f not called, where no stack
+   of that size can be reserved. */
 #ifdef _WIN32
 static GS_TLS void *gs_root_fiber;
 static GS_TLS gs_onst *gs_unwind_to;
@@ -112,10 +114,9 @@ static VOID WINAPI gs_onst_entry(LPVOID p) {
     SwitchToFiber(s->back);
 }
 
-GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
+static int gs_try_on_stack(int64_t budget, void (*f)(void *), void *arg) {
     size_t page = gs_page_size ? gs_page_size : 4096;
     size_t need = budget > 0 ? (size_t)budget : 0;
-    if (need > ((size_t)1 << 46)) gs_panic("the program's stack budget is too large");
     size_t total = (page + GS_STACK_HEADROOM + need + page - 1) & ~(page - 1);
     if (!gs_root_fiber) {
         gs_root_fiber = ConvertThreadToFiber(NULL);
@@ -142,7 +143,7 @@ GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
         s.fib = create_ex(page, res, 0, gs_onst_entry, &s);
         if (s.fib || res <= (256u << 20)) break;
     }
-    if (!s.fib) gs_panic("cannot reserve the program's native stack");
+    if (!s.fib) return 0;
     gs_onst_head = &s;
     SwitchToFiber(s.fib);
     gs_onst_leave(&s);
@@ -151,6 +152,7 @@ GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
         gs_unwind_jb = NULL;
         gs_onst_longjmp(gs_unwind_to, jb);
     }
+    return 1;
 }
 #elif defined(__linux__)
 /* The jump gs_onst_longjmp makes: it goes back to the stack that entered
@@ -176,15 +178,14 @@ static void gs_onst_entry(void) {
     s->f(s->arg);
 }
 
-GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
+static int gs_try_on_stack(int64_t budget, void (*f)(void *), void *arg) {
     gs_onst_reap();
     size_t page = gs_page_size ? gs_page_size : 4096;
     size_t need = budget > 0 ? (size_t)budget : 0;
-    if (need > ((size_t)1 << 46)) gs_panic("the program's stack budget is too large");
     size_t total = (page + GS_STACK_HEADROOM + need + page - 1) & ~(page - 1);
     uint8_t *base = (uint8_t *)mmap(NULL, total, PROT_READ | PROT_WRITE,
                                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (base == (uint8_t *)MAP_FAILED) gs_panic("cannot reserve the program's native stack");
+    if (base == (uint8_t *)MAP_FAILED) return 0;
     mprotect(base, page, PROT_NONE);
     gs_onst s;
     s.prev = gs_onst_head;
@@ -211,6 +212,7 @@ GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
         gs_unwind_jb = NULL;
         gs_onst_longjmp(gs_unwind_to, jb);
     }
+    return 1;
 }
 #else
 /* A jump out to the region entered when `to` was the innermost stack. */
@@ -220,12 +222,19 @@ static GS_NORETURN void gs_onst_longjmp(gs_onst *to, jmp_buf *jb) {
 }
 
 /* Without a stack to switch to, the budget bounds the calls on this one. */
-GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
+static int gs_try_on_stack(int64_t budget, void (*f)(void *), void *arg) {
     uintptr_t sp = GS_SP(), saved = gs_stack_limit;
     uintptr_t want = budget > 0 && sp > (uintptr_t)budget ? sp - (uintptr_t)budget : sp;
     if (want > gs_stack_limit) GS_SET_STACK_LIMIT(want);
     f(arg);
     GS_SET_STACK_LIMIT(saved);
+    return 1;
 }
 #endif
+
+/* f(arg) on a stack of its own with `budget` bytes of call frames. */
+GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
+    if (budget > ((int64_t)1 << 46)) gs_panic("the program's stack budget is too large");
+    if (!gs_try_on_stack(budget, f, arg)) gs_panic("cannot reserve the program's native stack");
+}
 "#####;

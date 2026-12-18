@@ -9,7 +9,7 @@ The checks follow from what the change touches (`git diff base...HEAD`):
 
   honkc/ stdlib/   fixed point (two more builds, byte-identical); the
                    acceptance suite on c, x64 and ir at -O0, -O1 and -O2;
-                   be/opt, be/x64 isel and be/ra tests; every testdata
+                   be/opt, be/x64 isel, be/ra and be/lower tests; every testdata
                    runner (runners.py); the generated C99 under strict
                    flags with ASan/UBSan and through libtcc (cgate.py) at
                    -O0 (under what was build's default trust, which ran no
@@ -356,6 +356,9 @@ def plan(changed):
         jobs += [("opt", lambda r: r.program("opt", "honkc/be/opt/test.honk")),
                  ("isel", lambda r: r.program("isel", "honkc/be/x64/isel_test.honk")),
                  ("ra", lambda r: r.program("ra", "honkc/be/ra/test.honk")),
+                 # (a program of lowering without the C generator: it fails to build where
+                 # a file lowering imports uses a name only the C generator's files have)
+                 ("lower", lambda r: r.program("lower", "honkc/be/lower/global_scalar_test.honk")),
                  ("runners", lambda r: r.runners())]
         jobs += [(f"c-{m}-O0", lambda r, m=m: r.cgate(m, "-O0")) for m in ("sanitize", "jit")]
     if hk:
