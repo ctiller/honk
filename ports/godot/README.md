@@ -61,6 +61,9 @@ list supported features, comparison results and limits.
   [lighting comparisons](lighting_cases.py) and [scope](../../docs/status/canvas_lighting.md)
 * [Control and ColorRect](control.honk), [layout](control_layout.honk), [property loader](control_text.honk),
   [clipping](clipping.honk), [layout traces](control_trace.honk) and [UI comparisons](control_cases.py)
+* [Panel and PanelContainer](panel.honk), [tests](panel_test.honk), [cases](panel_cases.py)
+* [ReferenceRect tests](reference_rect_test.honk), [cases](reference_rect_cases.py)
+* [Separator tests](separator_test.honk), [cases](separator_cases.py)
 * [Container layout](container_layout.honk), [tests](container_test.honk), [cases](container_cases.py)
 * [AspectRatioContainer tests](aspect_test.honk), [cases](aspect_cases.py)
 * [Flow layout](flow_layout.honk), [tests](flow_test.honk), [cases](flow_cases.py)
@@ -93,15 +96,16 @@ at `build/honkc-graphics-pipe.exe`. The mesh comparison used the working tree's
 standard library and `honkc` with SHA-256 prefix `811dc729a4b24d34`.
 
 ```powershell
-foreach ($test in 'tree','scene','png','loader','container','aspect','grid','flow','box','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail','diffuse','clearcoat','environment') {
+foreach ($test in 'tree','scene','png','loader','panel','reference_rect','separator','container','aspect','grid','flow','box','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail','diffuse','clearcoat','environment') {
     build/honkc-graphics-pipe.exe run "ports/godot/${test}_test.honk"
+    if ($LASTEXITCODE) { throw "$test failed" }
 }
-py ports/godot/fingerprint.py --honkc build/honkc-graphics-pipe.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
-py ports/godot/spatial_fingerprint.py --honkc build/honkc-graphics-pipe.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
-py ports/godot/name_fingerprint.py --honkc build/honkc-graphics-pipe.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
-py ports/godot/camera_3d_fingerprint.py --honkc build/honkc-graphics-pipe.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
-py ports/godot/selection_fingerprint.py --honkc build/honkc-graphics-pipe.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
-py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-graphics-pipe.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
+$compiler = 'build/honkc-graphics-pipe.exe'
+$reference = 'build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe'
+foreach ($suite in 'fingerprint','spatial_fingerprint','name_fingerprint','camera_3d_fingerprint','selection_fingerprint','mesh_3d_fingerprint') {
+    py "ports/godot/$suite.py" --honkc $compiler --godot $reference
+    if ($LASTEXITCODE) { throw "$suite failed" }
+}
 ```
 
 The [fingerprinter](fingerprint.py) runs [Godot](oracle.gd) and
