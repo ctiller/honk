@@ -1,7 +1,7 @@
 # Godot in Honk
 
 [Canvas status](../../docs/status/godot.md) and [3D scene status](../../docs/status/godot_3d.md)
-list supported features, comparison results and limits.
+list features, results and limits.
 
 ## Scene and drawing code
 
@@ -61,7 +61,8 @@ list supported features, comparison results and limits.
   [lighting comparisons](lighting_cases.py) and [scope](../../docs/status/canvas_lighting.md)
 * [Control and ColorRect](control.honk), [layout](control_layout.honk), [property loader](control_text.honk),
   [clipping](clipping.honk), [layout traces](control_trace.honk) and [UI comparisons](control_cases.py)
-* [Panel and PanelContainer](panel.honk), [tests](panel_test.honk), [cases](panel_cases.py)
+* [Panels](panel.honk), [tests](panel_test.honk), [cases](panel_cases.py)
+* [Style boxes](../../docs/status/canvas_styles.md)
 * [ReferenceRect tests](reference_rect_test.honk), [cases](reference_rect_cases.py)
 * [Separator tests](separator_test.honk), [cases](separator_cases.py)
 * [Container layout](container_layout.honk), [tests](container_test.honk), [cases](container_cases.py)
@@ -89,14 +90,14 @@ list supported features, comparison results and limits.
 
 ## Checks
 
-Run from the repository root on Windows x64. Use the official Godot
+From the repository root on Windows x64, use the official Godot
 4.7.2 stable console executable, a Vulkan graphics session with validation
 layers and `spirv-val` on PATH. Put a [self-hosted compiler](../../honkc/README.md)
 at `build/honkc-graphics-pipe.exe`. The mesh comparison used the working tree's
 standard library and `honkc` with SHA-256 prefix `811dc729a4b24d34`.
 
 ```powershell
-foreach ($test in 'tree','scene','png','loader','panel','reference_rect','separator','container','aspect','grid','flow','box','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail','diffuse','clearcoat','environment') {
+foreach ($test in 'tree','scene','png','loader','panel','style','shared_style','reference_rect','separator','container','aspect','grid','flow','box','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail','diffuse','clearcoat','environment') {
     build/honkc-graphics-pipe.exe run "ports/godot/${test}_test.honk"
     if ($LASTEXITCODE) { throw "$test failed" }
 }
