@@ -37,7 +37,7 @@ int main(int argc, char **argv) {
         mode = argv[1];
         int deep = strcmp(mode, "deep") == 0;
         label = deep ? "host re-entry without end stops" : "honk_exit in an extern stops";
-        want = deep ? "native call stack overflow" : "honk_exit was called while";
+        want = deep ? "native call stack overflow" : "before every entry had returned";
         signal(SIGSEGV, on_segv);
         if (deep) rec(1000000);
         else held_text(5);
