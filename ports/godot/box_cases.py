@@ -34,6 +34,39 @@ RESIZE = [
     ("visible", 3, 0, 0), ("visible", 3, 1, 0), ("maximum", 0, -1, -1), ("maximum", 0, 9, 8),
 ]
 EDITS = {name: case[-1] for name, case in CASES.items()} | dict.fromkeys(NESTED, RESIZE)
+RELEASE = {
+    "flow-row": ("HBox", 0, ("Center", "Center", "Flow")),
+    "grid-row": ("HBox", 0, ("Center", "Center", "Grid")),
+    "flow-column": ("VBox", 0, ("Center", "Center", "Flow")),
+    "grid-column": ("VBox", 0, ("Center", "Center", "Grid")),
+    "center-row": ("HBox", 0, ("Center", "Center", "Center")),
+    "rtl-flow": ("HBox", 3, ("HFlow", "HBox", "HFlow")),
+    "rtl-grid": ("HBox", 3, ("Grid", "HBox", "HBox")),
+    "rtl-box": ("HBox", 3, ("HBox", "HBox", "HBox")),
+}
+for name, (parent, _, _) in RELEASE.items():
+    cap = (18, 13) if parent == "HBox" else (13, 18)
+    EDITS[name] = [("maximum", 0, *cap), ("visible", 1, 0, 0), ("maximum", 0, -1, -1), ("visible", 1, 1, 0)]
+# A resize while hidden can consume the invalid minimum before release.
+RESIZED = {
+    "cached-grid": (16, 2, ("HBox", "HBox", "Grid"), 19, 5),
+    "cached-flow": (26, 2, ("HBox", "HBox", "HFlow"), 19, 5),
+    "cached-rtl": (16, 3, ("HBox", "Grid", "HBox"), 16, 3),
+}
+for name, (_, direction, slots, limit, child) in RESIZED.items():
+    RELEASE[name] = ("HBox", direction, slots)
+    EDITS[name] = [("maximum", 0, limit, 13), ("visible", child, 0, 0), ("size", 0, 11, 18),
+                   ("maximum", 0, -1, -1), ("visible", child, 1, 0)]
+LIMITS = {
+    "limit-y": ("VBoxContainer", (25, 22), (15, 23), (8, 10), "VBoxContainer", (1, 4), (4, 6), (9, 9)),
+    "limit-x": ("HBoxContainer", (20, 17), (-1, -1), (4, 11), "HBoxContainer", (4, 8), (4, 3), (7, 3)),
+    "limit-both": ("VBoxContainer", (27, 30), (15, -1), (3, 7), "HBoxContainer", (8, 4), (9, 8), (3, 2)),
+}
+for case in LIMITS:
+    EDITS[case] = [("maximum", 0, 15, 17), ("maximum", 0, 23, 19), ("maximum", 0, 12, 22),
+                   ("maximum", 0, 22, 13), ("direction", 0, 3, 0), ("maximum", 0, -1, -1)]
+EDITS["rejoin"] = [("remove", 1, 0, 0), ("maximum", 1, 20, 15), ("add", 1, 0, 0),
+                   ("maximum", 0, 17, 23), ("direction", 0, 3, 0), ("maximum", 0, -1, -1)]
 EDITS["wrapper"] = [
     ("visible", 1, 0, 0), ("visible", 1, 1, 0), ("wait", 0, 0, 0),
     ("visible", 2, 0, 0), ("visible", 2, 1, 0), ("visible", 0, 0, 0), ("visible", 0, 1, 0),
@@ -58,6 +91,79 @@ REDRAWS = [("wait", 0, 0, 0), ("clip-contents", 0, 1, 0), ("pivot", 0, 2, 4),
 
 
 def write_boxes(work):
+    for name, (parent, direction, slots) in RELEASE.items():
+        horizontal = parent == "HBox"
+        width, height = (16, 24) if horizontal else (24, 16)
+        if name in RESIZED:
+            width = RESIZED[name][0]
+        scene = f"""[gd_scene format=3]
+[node name="Box" type="{parent}Container"]
+layout_direction={direction}
+offset_right={width}
+offset_bottom={height}
+"""
+        for i, (w, h, color) in enumerate([(3, 7, "1,0,0"), (5, 10, "0,1,0"), (8, 4, "0,0,1")]):
+            size = (w, h) if horizontal else (h, w)
+            scene += f"""
+[node name="Slot{i}" type="{slots[i]}Container" parent="."]
+layout_mode=2
+size_flags_horizontal={3 if horizontal and i < 2 else 1}
+size_flags_vertical={3 if not horizontal and i < 2 else 1}
+
+[node name="Tile" type="ColorRect" parent="Slot{i}"]
+layout_mode=2
+custom_minimum_size=Vector2{size}
+color=Color({color},1)
+"""
+        (work / f"box-{name}.tscn").write_text(scene, encoding="utf-8")
+    for name, (parent, size, cap, first, inner, flags, a, b) in LIMITS.items():
+        scene = f"""[gd_scene format=3]
+[node name="Parent" type="{parent}"]
+offset_right={size[0]}
+offset_bottom={size[1]}
+custom_maximum_size=Vector2{cap}
+[node name="First" type="ColorRect" parent="."]
+layout_mode=2
+custom_minimum_size=Vector2{first}
+color=Color(0,0,1,1)
+[node name="Inner" type="{inner}" parent="."]
+layout_mode=2
+size_flags_horizontal={flags[0]}
+size_flags_vertical={flags[1]}
+[node name="A" type="ColorRect" parent="Inner"]
+layout_mode=2
+custom_minimum_size=Vector2{a}
+color=Color(1,0,0,1)
+[node name="B" type="ColorRect" parent="Inner"]
+layout_mode=2
+custom_minimum_size=Vector2{b}
+color=Color(0,1,0,1)
+"""
+        (work / f"box-{name}.tscn").write_text(scene, encoding="utf-8")
+
+    (work / "box-rejoin.tscn").write_text("""[gd_scene format=3]
+[node name="Parent" type="VBoxContainer"]
+offset_right=18
+offset_bottom=15
+layout_direction=2
+custom_maximum_size=Vector2(-1,23)
+[node name="Inner" type="VBoxContainer" parent="."]
+layout_mode=2
+size_flags_horizontal=8
+size_flags_vertical=4
+[node name="C0" type="ColorRect" parent="Inner"]
+layout_mode=2
+custom_minimum_size=Vector2(3,7)
+color=Color(1,0,0,1)
+[node name="C1" type="ColorRect" parent="Inner"]
+layout_mode=2
+custom_minimum_size=Vector2(4,7)
+color=Color(0,1,0,1)
+[node name="Other" type="ColorRect" parent="."]
+layout_mode=2
+custom_minimum_size=Vector2(7,15)
+color=Color(0,0,1,1)
+""", encoding="utf-8")
     (work / "box-wrapper.tscn").write_text("""[gd_scene format=3]
 [node name="Parent" type="MarginContainer"]
 offset_right=24
@@ -194,6 +300,38 @@ def add_boxes(camera):
 def check_boxes(frames, views, ref, stride):
     # Even steps read the setters, odd steps include deferred sorting.
     expected = {
+        ("flow-row", 5, 0): (0, 0, 17, 10),
+        ("flow-row", 7, 0): (0, 0, 17, 10),
+        ("grid-row", 5, 0): (0, 0, 17, 10),
+        ("grid-row", 7, 0): (0, 0, 17, 10),
+        ("grid-column", 5, 0): (0, 0, 10, 17),
+        ("grid-column", 7, 0): (0, 0, 10, 17),
+        ("flow-column", 5, 0): (0, 0, 13, 17),
+        ("flow-column", 7, 0): (0, 0, 24, 17),
+        ("center-row", 5, 0): (0, 0, 17, 13),
+        ("center-row", 7, 0): (0, 0, 17, 24),
+        ("rtl-flow", 7, 1): (14, 0, 3, 13),
+        ("rtl-flow", 8, 2): (0, 0, 3, 7),
+        ("rtl-grid", 7, 1): (14, 0, 3, 13),
+        ("rtl-grid", 8, 2): (0, 0, 3, 7),
+        ("rtl-box", 7, 1): (17, 0, 0, 13),
+        ("rtl-box", 8, 2): (-3, 0, 3, 13),
+        ("cached-grid", 10, 5): (16, 0, 3, 13),
+        ("cached-grid", 11, 5): (16, 0, 8, 13),
+        ("cached-flow", 10, 5): (16, 0, 3, 13),
+        ("cached-flow", 11, 5): (16, 0, 8, 13),
+        ("cached-rtl", 10, 3): (11, 0, 4, 13),
+        ("cached-rtl", 10, 4): (-1, 0, 5, 10),
+        ("cached-rtl", 11, 3): (12, 0, 5, 13),
+        ("rejoin", 7, 1): (14, 21, 4, 4),
+        ("rejoin", 7, 3): (0, 8, 4, 0),
+        ("rejoin", 9, 3): (0, 8, 4, 4),
+        ("limit-x", 3, 2): (12, 14, 7, 3),
+        ("limit-x", 7, 4): (8, 0, 4, 3),
+        ("limit-y", 7, 4): (0, 10, 12, 8),
+        ("limit-y", 9, 4): (0, 4, 22, 0),
+        ("limit-both", 3, 4): (13, 0, 2, 6),
+        ("limit-both", 7, 4): (13, 0, 0, 8),
         ("wrapper", 1, 1): (10, 0, 14, 22),
         ("wrapper", 4, 4): (14, 0, 4, 22),
         ("wrapper", 5, 1): (10, 0, 14, 22),
@@ -273,6 +411,10 @@ def check_boxes(frames, views, ref, stride):
         step = int(action[0]) if action else 0
         data = views[frame]
         count = 2 + len(NESTED[name][-1]) if name in NESTED else {"hidden": 3, "stack": 6, "wrapper": 5}.get(name, 4)
+        if name in RELEASE:
+            count = 7
+        elif name in LIMITS or name == "rejoin":
+            count = 5
         if len(data) != 72 + 64 * count or struct.unpack_from("<I", data, 68) != (count,):
             raise AssertionError(f"missing box children in {frame}")
         for node, row in enumerate(struct.iter_unpack("<II14f", data[72:])):
@@ -281,6 +423,14 @@ def check_boxes(frames, views, ref, stride):
                 raise AssertionError(f"unexpected control {node} in {frame}: {row}")
         images[name, flags, step] = ref[i * stride + 32:(i + 1) * stride]
     for flags in ("0", "259"):
+        for name, area in (("rtl-flow", 21), ("rtl-grid", 21), ("rtl-box", 72)):
+            for step, red in ((7, 0), (8, area)):
+                if images[name, flags, step][::4].count(255) != red:
+                    raise AssertionError(f"unexpected red tile in {name} {flags} step {step}")
+        for name in ("flow-row", "grid-row", "grid-column"):
+            for step in range(4, 8):
+                if images[name, flags, step][:4] != bytes((0, 255, 0, 255)):
+                    raise AssertionError(f"shifted center tile in {name} {flags} step {step}")
         for step in range(4, 8):
             row = images["wrapper", flags, step][:128:4]
             if row != bytes(10) + bytes([255]) * 10 + bytes(12):

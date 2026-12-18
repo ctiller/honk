@@ -311,6 +311,10 @@ func edit(file: FileAccess, items: Array, viewport: SubViewport) -> Node:
         151:
             node.alignment_horizontal = a
             node.alignment_vertical = b
+        152: node.columns = a
+        153: node.add_theme_constant_override("h_separation" if a == 0 else "v_separation", b)
+        154: node.last_wrap_alignment = a
+        155: node.reverse_fill = a != 0
         _: quit(1)
     return node
 
@@ -408,6 +412,13 @@ func trace_controls(out: FileAccess, items: Array):
         for side in 4:
             out.store_float(c.get_anchor(side))
             out.store_float(c.get_offset(side))
+
+func trace_flows(out: FileAccess, items: Array):
+    var flows := items.filter(func(item): return item is FlowContainer)
+    out.store_32(flows.size())
+    for flow in flows:
+        out.store_32(items.find(flow))
+        out.store_32(flow.get_line_count())
 
 func channel_node(items: Array, image: Texture2D) -> int:
     if image == null:
@@ -652,6 +663,8 @@ func run():
                         cameras.store_pascal_string(value)
             if options & 128:
                 trace_controls(cameras, items)
+            if options & 32768:
+                trace_flows(cameras, items)
             if options & 32:
                 trace_parallax(cameras, items)
                 # Suspend the automatic tick while waiting for frame_post_draw.
