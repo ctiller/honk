@@ -1,5 +1,8 @@
 // Independent store-forward witness checker. Address proofs use ONLY old
 // snapshot definitions/operands; producer address records are not consulted.
+// A pair in two blocks is checked over the graph (vf_far): the store's
+// block dominates the load's, and no old instruction a path from the store
+// to the load can run may write the load's bytes.
 // With facts, a store between the pair those do not separate from the
 // load may still be shown disjoint by hoist.honk's mem_disjoint over the
 // function as it is now (the load's address as its forwarded value, the
@@ -9,6 +12,8 @@ import demand.be_ir;
 import demand.be_opt;
 import be.types;
 import be.ir.ir;
+import be.ir.verify;
+import .util;
 import .vsnap;
 import .vpass;
 import .hoist;
@@ -84,6 +89,10 @@ fn vf_address(s: Snap&, defs: const i64[:], m: const i64[:], v0: i64, imm: i64) 
             return VfAddr { root: v, delta: delta, valid: true };
         }
         let x = s.recs[d];
+        // One root per stack slot (-2 - slot), whichever stack_addr.
+        if x.op == ir::Op.StackAddr && x.imm > -(1 << 32) && x.imm < 1 << 32 {
+            return VfAddr { root: -2 - x.ref, delta: delta + x.imm, valid: true };
+        }
         if x.op != ir::Op.Iadd || x.ty != be::Ty.I64 || x.args.n != 2 {
             return VfAddr { root: v, delta: delta, valid: true };
         }
@@ -125,6 +134,111 @@ fn vf_lane(l: ir::Inst, st: ir::Inst) -> bool {
         && (st.size == 8 || st.size == 16);
 }
 
+// Whether old instruction k may write the bytes old load li reads (a its
+// address): a call, or a store neither the old addresses nor (with facts)
+// mem_disjoint separate from them.
+fn vf_writes(f: i64, cfg: Config, esc: const bool[:], s: Snap&, defs: const i64[:], m: const i64[:], a: VfAddr, li: i64, k: i64) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let l = s.recs[li];
+    let x = s.recs[k];
+    if x.op == ir::Op.Call || x.op == ir::Op.CallIndirect || x.op == ir::Op.StackCheck {
+        return true;
+    }
+    if x.op != ir::Op.Store {
+        return false;
+    }
+    let c = vf_address(s, defs, m, s.ops[s.ostart[k] + 1], x.imm);
+    let la = claimed(m, s.ops[s.ostart[li]]) + fr.vbase;
+    let sa = ir::arg(s.insts[k], 1);
+    return !vf_no_overlap(a, l.size, c, x.size) && !(cfg.facts && mem_disjoint(f, cfg, esc, la, l.imm, l.size, sa, x.imm, x.size));
+}
+
+// A pair in two blocks (old load li, old store si; blocks: each old
+// instruction's layout position): whether the store's block dominates the
+// load's and nothing may write the load's bytes (vf_writes) after the
+// store in its block, in any block that reaches the load's without
+// passing the store's, before the load in its block, nor after it there
+// when that block so reaches itself. Every path to the load then passes
+// the store, and what runs from there leaves the bytes as it wrote them.
+// The graph is the function's as it is (idom: its dominator tree): the
+// caller has found every block and kept instruction, terminators among
+// them, as they were.
+fn vf_far(f: i64, cfg: Config, esc: const bool[:], s: Snap&, defs: const i64[:], m: const i64[:], blocks: const i64[:], idom: const i64[:], a: VfAddr, li: i64, si: i64) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let pl = blocks[li];
+    let pst = blocks[si];
+    let bl = s.blocks[pl] - fr.bbase;
+    let bs = s.blocks[pst] - fr.bbase;
+    var d = bl;
+    var fuel = fr.nblocks;
+    while d != bs {
+        if fuel == 0 || idom[d] < 0 || idom[d] == d {
+            return false;
+        }
+        d = idom[d];
+        fuel -= 1;
+    }
+    for k in si + 1..s.bstart[pst + 1] {
+        if vf_writes(f, cfg, esc, s, defs, m, a, li, k) {
+            return false;
+        }
+    }
+    for k in s.bstart[pl]..li {
+        if vf_writes(f, cfg, esc, s, defs, m, a, li, k) {
+            return false;
+        }
+    }
+    // Backwards from the load's block, never through the store's.
+    var seen: bool[>..<] = [];
+    seen.resize(fr.nblocks, false);
+    var work: i64[>..<] = [];
+    work.push(bl);
+    var first = true;
+    var again = false;
+    var succ: i64[>..<] = [];
+    while work.len > 0 {
+        let b = work.pop();
+        if !first {
+            if b == bs || seen[b] {
+                continue;
+            }
+            seen[b] = true;
+            if b == bl {
+                again = true;
+                continue;
+            }
+            let p = s.pos[b];
+            if p < 0 {
+                return false;
+            }
+            for k in s.bstart[p]..s.bstart[p + 1] {
+                if vf_writes(f, cfg, esc, s, defs, m, a, li, k) {
+                    return false;
+                }
+            }
+        }
+        first = false;
+        // b's predecessors: the placed blocks with an edge to it.
+        for q in 0..s.blocks.len {
+            succ.clear();
+            ir::successors(ir::Ir::blocks()[s.blocks[q]].last, succ);
+            for y in succ {
+                if y - fr.bbase == b {
+                    work.push(s.blocks[q] - fr.bbase);
+                }
+            }
+        }
+    }
+    if again {
+        for k in li + 1..s.bstart[pl + 1] {
+            if vf_writes(f, cfg, esc, s, defs, m, a, li, k) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 fn sfwd_check(f: i64, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
     return sfwd_check_cfg(f, Config { facts: false }, s, wit);
 }
@@ -164,7 +278,7 @@ fn sfwd_check_cfg(f: i64, cfg: Config, s: Snap&, wit: const i64[:]) -> i64 / { i
     for q in 0..wit.len / 2 {
         let li = hm_get(s.hkeys, s.hvals, wit[2 * q]);
         let si = hm_get(s.hkeys, s.hvals, wit[2 * q + 1]);
-        if li < 0 || si < 0 || removed[li] || projected[li] || si >= li || blocks[si] != blocks[li]
+        if li < 0 || si < 0 || removed[li] || projected[li] || (blocks[si] == blocks[li] && si >= li)
             || hm_get(keys, vals, wit[2 * q + 1]) < 0 {
             return 1;
         }
@@ -177,7 +291,7 @@ fn sfwd_check_cfg(f: i64, cfg: Config, s: Snap&, wit: const i64[:]) -> i64 / { i
             return 1;
         }
         if vf_lane(l, st) {
-            if hm_get(keys, vals, wit[2 * q]) < 0 {
+            if hm_get(keys, vals, wit[2 * q]) < 0 || blocks[si] != blocks[li] {
                 return 1;
             }
             projected[li] = true;
@@ -244,6 +358,8 @@ fn sfwd_check_cfg(f: i64, cfg: Config, s: Snap&, wit: const i64[:]) -> i64 / { i
     if check_ops(f, s, keys, vals, may, m) != 0 {
         return 1;
     }
+    var have_dom = false;
+    var idom: i64[>..<] = [];
     for q in 0..wit.len / 2 {
         let li = hm_get(s.hkeys, s.hvals, wit[2 * q]);
         let si = hm_get(s.hkeys, s.hvals, wit[2 * q + 1]);
@@ -272,18 +388,21 @@ fn sfwd_check_cfg(f: i64, cfg: Config, s: Snap&, wit: const i64[:]) -> i64 / { i
         } else if a.delta != b.delta {
             return 1;
         }
-        for k in si + 1..li {
-            let x = s.recs[k];
-            if x.op == ir::Op.Call || x.op == ir::Op.CallIndirect || x.op == ir::Op.StackCheck {
+        if blocks[si] != blocks[li] {
+            if !have_dom {
+                var order: i64[>..<] = [];
+                var rpo: i64[>..<] = [];
+                dom_tree(f, order, rpo, idom);
+                have_dom = true;
+            }
+            if l.size != be::ty_size(l.ty) || !vf_far(f, cfg, esc, s, defs, m, blocks, idom, a, li, si) {
                 return 1;
             }
-            if x.op == ir::Op.Store {
-                let c = vf_address(s, defs, m, s.ops[s.ostart[k] + 1], x.imm);
-                let la = claimed(m, s.ops[s.ostart[li]]) + fr.vbase;
-                let sa = ir::arg(s.insts[k], 1);
-                if !vf_no_overlap(a, l.size, c, x.size) && !(cfg.facts && mem_disjoint(f, cfg, esc, la, l.imm, l.size, sa, x.imm, x.size)) {
-                    return 1;
-                }
+            continue;
+        }
+        for k in si + 1..li {
+            if vf_writes(f, cfg, esc, s, defs, m, a, li, k) {
+                return 1;
             }
         }
     }

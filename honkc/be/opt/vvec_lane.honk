@@ -107,7 +107,10 @@ fn match_vec(C: const VChk&, w: i64, s: i64, l: i64, ivp: i64, depth: i64) -> bo
         Band,
         Bor,
         Bxor => {
-            return xw.op == xs.op && match_vec(C, ir::at(xw.args, 0), ir::at(xs.args, 0), l, ivp, depth + 1) && match_vec(C, ir::at(xw.args, 1), ir::at(xs.args, 1), l, ivp, depth + 1);
+            if xw.op == xs.op && match_vec(C, ir::at(xw.args, 0), ir::at(xs.args, 0), l, ivp, depth + 1) && match_vec(C, ir::at(xw.args, 1), ir::at(xs.args, 1), l, ivp, depth + 1) {
+                return true;
+            }
+            return match_narrow_bit(C, w, s, l, ivp, depth);
         },
         Imul,
         Ishl,
@@ -140,9 +143,9 @@ fn match_vec(C: const VChk&, w: i64, s: i64, l: i64, ivp: i64, depth: i64) -> bo
                 ir::Op.SwidenHigh
             };
             if xw.op == lo {
-                return match_vec(C, ir::at(xw.args, 0), ir::at(xs.args, 0), l, ivp, depth + 1);
+                return match_widened(C, ir::at(xw.args, 0), ir::at(xs.args, 0), l, lo, hi, ivp, depth + 1);
             }
-            return xw.op == hi && match_vec(C, ir::at(xw.args, 0), ir::at(xs.args, 0), l - lw, ivp, depth + 1);
+            return xw.op == hi && match_widened(C, ir::at(xw.args, 0), ir::at(xs.args, 0), l - lw, lo, hi, ivp, depth + 1);
         },
         Ireduce => {
             return xw.op == ir::Op.Inarrow && match_vec(C, ir::at(xw.args, 0), ir::at(xs.args, 0), l, ivp, depth + 1) && match_vec(C, ir::at(xw.args, 1), ir::at(xs.args, 0), l + lw / 2, ivp, depth + 1);
@@ -151,6 +154,127 @@ fn match_vec(C: const VChk&, w: i64, s: i64, l: i64, ivp: i64, depth: i64) -> bo
             return false;
         },
     }
+}
+
+// Whether narrow vector operand w (lane type ta) matches scalar operand s
+// of a widened Band/Bor/Bxor: either s is Sextend(a0: ta) matching w, or s
+// is an invariant proven to fit signed in ta and w is Splat(Ireduce(ta, s)).
+fn match_narrow_op(C: const VChk&, w: i64, s: i64, l: i64, ta: be::Ty, ivp: i64, depth: i64) -> bool / { ir::Ir } {
+    if inv_scalar(C, s) {
+        let dw = ir::Ir::values()[w];
+        if dw.def != ir::Def.Result {
+            return false;
+        }
+        let xw = ir::Ir::insts()[dw.at];
+        if xw.op != ir::Op.Splat || xw.blk != C.g || be::ty_lane(xw.ty) != ta {
+            return false;
+        }
+        let dr = ir::Ir::values()[ir::at(xw.args, 0)];
+        if dr.def != ir::Def.Result {
+            return false;
+        }
+        let xr = ir::Ir::insts()[dr.at];
+        if xr.op != ir::Op.Ireduce || xr.blk != C.g || xr.ty != ta || !same_inv(C, ir::at(xr.args, 0), s) {
+            return false;
+        }
+        let c, ok = const_val(s);
+        let bits = ir::bits(ta);
+        if ok {
+            return bits >= 64 || (c >= -(1 << (bits - 1)) && c < (1 << (bits - 1)));
+        }
+        var v = s;
+        let ps = ir::Ir::blocks()[C.h].params;
+        for j in 0..ps.n {
+            if ir::at(ps, j) == v && C.pk[j] == 1 {
+                v = C.inits[j];
+            }
+        }
+        return has_fit(C.g_conj, v, 8) || (bits >= 16 && has_fit(C.g_conj, v, 16)) || (bits >= 32 && has_fit(C.g_conj, v, 32));
+    }
+    let ds = ir::Ir::values()[s];
+    if ds.def != ir::Def.Result || ds.idx != 0 || !in_vloop(C, s) {
+        return false;
+    }
+    let xs = ir::Ir::insts()[ds.at];
+    if xs.op != ir::Op.Sextend {
+        return false;
+    }
+    let a0 = ir::at(xs.args, 0);
+    return ir::ty_of(a0) == ta && match_vec(C, w, a0, l, ivp, depth + 1);
+}
+
+// Whether w (a SwidenLow/SwidenHigh chain in VB) computes scalar bitwise
+// op s at a narrower signed lane type ta and widens the result back.
+fn match_narrow_bit(C: const VChk&, w: i64, s: i64, l: i64, ivp: i64, depth: i64) -> bool / { ir::Ir } {
+    if depth > 32 || l < 0 {
+        return false;
+    }
+    let xs = ir::Ir::insts()[ir::Ir::values()[s].at];
+    var u = w;
+    var lane = l;
+    var steps = 0;
+    while steps < 4 {
+        let tu = ir::ty_of(u);
+        if !be::ty_is_vector(tu) || lane < 0 || lane + be::ty_lanes(tu) > C.vf {
+            return false;
+        }
+        let du = ir::Ir::values()[u];
+        if du.def != ir::Def.Result {
+            return false;
+        }
+        let xu = ir::Ir::insts()[du.at];
+        if xu.blk != C.vb {
+            return false;
+        }
+        if steps > 0 && xu.op == xs.op && be::ty_size(be::ty_lane(tu)) < be::ty_size(xs.ty) {
+            let ta = be::ty_lane(tu);
+            return match_narrow_op(C, ir::at(xu.args, 0), ir::at(xs.args, 0), lane, ta, ivp, depth + 1)
+                && match_narrow_op(C, ir::at(xu.args, 1), ir::at(xs.args, 1), lane, ta, ivp, depth + 1);
+        }
+        if (xu.op != ir::Op.SwidenLow && xu.op != ir::Op.SwidenHigh) || xu.args.n != 1 {
+            return false;
+        }
+        let src = ir::at(xu.args, 0);
+        if 2 * be::ty_size(be::ty_lane(ir::ty_of(src))) != be::ty_size(be::ty_lane(tu)) {
+            return false;
+        }
+        if xu.op == ir::Op.SwidenHigh {
+            lane -= be::ty_lanes(tu);
+        }
+        u = src;
+        steps += 1;
+    }
+    return false;
+}
+
+// Whether vector value u (in VB) holds scalar value a of iterations
+// iv + l on, lane by lane, extended to u's lane type by widenings lo and
+// hi (of one signedness, so their composition is a's one extend): u
+// itself when its lanes are of a's type, else a widening of a vector
+// that does (the low half keeps l, the high half starts u's lane count
+// earlier).
+fn match_widened(C: const VChk&, u: i64, a: i64, l: i64, lo: ir::Op, hi: ir::Op, ivp: i64, depth: i64) -> bool / { ir::Ir } {
+    let tu = ir::ty_of(u);
+    if !be::ty_is_vector(tu) || l < 0 || l + be::ty_lanes(tu) > C.vf || depth > 32 {
+        return false;
+    }
+    if be::ty_lane(tu) == ir::ty_of(a) {
+        return match_vec(C, u, a, l, ivp, depth);
+    }
+    let du = ir::Ir::values()[u];
+    if du.def != ir::Def.Result {
+        return false;
+    }
+    let xu = ir::Ir::insts()[du.at];
+    if xu.blk != C.vb || (xu.op != lo && xu.op != hi) || xu.args.n != 1
+        || 2 * be::ty_size(be::ty_lane(ir::ty_of(ir::at(xu.args, 0)))) != be::ty_size(be::ty_lane(tu)) {
+        return false;
+    }
+    return match_widened(C, ir::at(xu.args, 0), a, if xu.op == lo {
+        l
+    } else {
+        l - be::ty_lanes(tu)
+    }, lo, hi, ivp, depth + 1);
 }
 
 // The scalar access in C.accs that vector access w (a load or store in

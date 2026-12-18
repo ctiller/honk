@@ -1,0 +1,453 @@
+// wfwd.honk's validator (translation validation per compilation). From
+// the function as it was (a Snap), as it is, the pass's witness (the
+// block parameters that carry a word, new ones and ones the block had,
+// each with its block and word, the loads it removed
+// and the loads it made) and WfInfo (the words' addresses, and for each store the
+// words mem_disjoint could not show it leaves alone, both taken before
+// the pass), it checks that
+//   * the layout, every instruction but the removed loads, and every
+//     operand are as they were, but for uses of a removed load's result
+//     (one value in its place everywhere) and one more argument on each
+//     block call for each new parameter of its target;
+//   * each new load stands just before a jump that ends its block, and
+//     the jump's target, as it was, loads the same address before
+//     anything but pure instructions (so the new load reads held memory,
+//     and what that load read);
+//   * a forward dataflow of its own over the old instructions, for each
+//     word (found again from the old operands by vsfwd.honk's
+//     vf_address): the entry knows nothing; a block with a parameter
+//     for the word starts with it, another with what its predecessors
+//     agree on; an I64 store to the word makes its value the word's, a
+//     load of the word its result (a new load's at its block's end); a
+//     store info does not clear, a call, a call_indirect and a stack
+//     check make it unknown: gives each
+//     removed load the value its uses now take, and each block call the
+//     value it passes for a word's parameter.
+// Returns how many checks fail.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import .util;
+import .vsnap;
+import .vpass;
+import .vsfwd;
+import .wfwd;
+import .promote_2;
+
+// What old instruction k (its address ia[k], by vf_address over the old
+// operands) does to the word at wa (its index w in info): 0 nothing, 1
+// leaves it unknown, 2 leaves the value of its operand number 0 (a
+// store), 3 its result (a load).
+fn wfv_event(s: Snap&, info: WfInfo&, ia: const VfAddr[:], wa: VfAddr, w: i64, k: i64) -> i64 {
+    let x = s.recs[k];
+    let a = ia[k];
+    if x.op == ir::Op.Load {
+        return if x.size == 8 && x.ty == be::Ty.I64 && !x.signed && x.args.n == 1 && x.results.n == 1 && x.calls.n == 0
+            && a.valid && a.root == wa.root && a.delta == wa.delta {
+            3
+        } else {
+            0
+        };
+    }
+    if x.op == ir::Op.Store {
+        if x.args.n != 2 || x.results.n != 0 || x.calls.n != 0 {
+            return 1;
+        }
+        if a.valid && a.root == wa.root && a.delta == wa.delta && x.size == 8 && x.ty == be::Ty.I64 {
+            return 2;
+        }
+        if vf_no_overlap(wa, 8, a, x.size) {
+            return 0;
+        }
+        let q = hm_get(info.skeys, info.svals, s.insts[k]);
+        return if q >= 0 && (info.clob[q] >> w) & 1 == 0 {
+            0
+        } else {
+            1
+        };
+    }
+    return if x.op == ir::Op.Call || x.op == ir::Op.CallIndirect || x.op == ir::Op.StackCheck || x.op == ir::Op.ReturnCall
+        || x.op == ir::Op.ReturnExit {
+        1
+    } else {
+        0
+    };
+}
+
+// The value (local, under the claims m) the word holds after old
+// instructions from..to of a block that starts with cur (a value, V_TOP
+// or V_BOT). With chk, each removed load of the word among them must
+// have been given the value the word holds there: bad counts the others.
+fn wfv_walk(s: Snap&, info: WfInfo&, ia: const VfAddr[:], wa: VfAddr, w: i64, removed: const bool[:], m: const i64[:], from: i64, to: i64, cur0: i64, chk: bool) -> i64, i64 {
+    var cur = cur0;
+    var bad = 0;
+    for k in from..to {
+        let e = wfv_event(s, info, ia, wa, w, k);
+        if e == 1 {
+            cur = V_BOT;
+        } else if e == 2 {
+            cur = claimed(m, s.ops[s.ostart[k]]);
+        } else if e == 3 {
+            let r = s.res[s.rstart[k]];
+            if removed[k] {
+                if chk && m[r] >= 0 && (cur < 0 || claimed(m, r) != cur) {
+                    bad += 1;
+                }
+            } else {
+                cur = r;
+            }
+        }
+    }
+    return cur, bad;
+}
+
+fn wfwd_check(f: i64, cfg: Config, s: Snap&, info: WfInfo&, wit: const i64[:]) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if wit.len < 2 {
+        return 1;
+    }
+    if wit.len < 3 {
+        return 1;
+    }
+    let np = wit[0];
+    let nl = wit[1];
+    let nh = wit[2];
+    if np < 0 || nl < 0 || nh < 0 || wit.len != 3 + 3 * np + nl + nh || !same_layout(f, s) {
+        return 1;
+    }
+    let nb = s.blocks.len;
+    var keys: i64[>..] = [];
+    var vals: i64[>..] = [];
+    let kept = placed_now(f, keys, vals);
+    var removed: bool[>..<] = [];
+    removed.resize(s.insts.len, false);
+    var may: bool[>..] = [];
+    may.resize(s.nvals, false);
+    for q in 0..nl {
+        let i = wit[3 + 3 * np + q];
+        let li = hm_get(s.hkeys, s.hvals, i);
+        if li < 0 || removed[li] || hm_get(keys, vals, i) >= 0 || s.recs[li].op != ir::Op.Load || s.rstart[li + 1] - s.rstart[li] != 1 {
+            return 1;
+        }
+        removed[li] = true;
+        may[s.res[s.rstart[li]]] = true;
+    }
+    if kept + nl != s.insts.len + nh {
+        return 1;
+    }
+    // The new loads: placed, none of the old instructions, each a plain
+    // I64 load whose result is a new value.
+    var hkeys: i64[>..] = [];
+    var hvals: i64[>..] = [];
+    hm_init(hkeys, hvals, nh);
+    for q in 0..nh {
+        let i = wit[3 + 3 * np + nl + q];
+        if i < 0 || i >= ir::Ir::insts().len || hm_get(keys, vals, i) < 0 || hm_get(s.hkeys, s.hvals, i) >= 0 || hm_get(hkeys, hvals, i) >= 0 {
+            return 1;
+        }
+        let x = ir::Ir::insts()[i];
+        if !wf_load(x) || x.facts >= 0 || ir::at(x.results, 0) - fr.vbase < s.nvals {
+            return 1;
+        }
+        hm_put(hkeys, hvals, i, q);
+    }
+    // Per block (layout position) and word, its new parameter (a local
+    // value) or -1; and how many new parameters each block has.
+    let nw = info.nw;
+    var par: i64[>..<] = [];
+    par.resize(nb * nw, -1);
+    var newn: i64[>..<] = [];
+    newn.resize(nb, 0);
+    var nnew = 0;
+    for q in 0..np {
+        let b = wit[3 + 3 * q];
+        let v = wit[4 + 3 * q];
+        let w = wit[5 + 3 * q];
+        if b < 0 || b >= fr.nblocks || w < 0 || w >= nw || v < 0 || v >= fr.nvals || s.pos[b] <= 0 {
+            return 1;
+        }
+        let p = s.pos[b];
+        // (A new parameter, or one the block had: an I64 without facts.)
+        if par[p * nw + w] >= 0 || !new_param(v + fr.vbase, b + fr.bbase) {
+            return 1;
+        }
+        par[p * nw + w] = v;
+        if v >= s.nvals {
+            newn[p] += 1;
+            nnew += 1;
+        }
+    }
+    if fr.nvals != s.nvals + nnew + nh {
+        return 1;
+    }
+    // Each block: its old parameters then its new ones, and its old
+    // instructions but the removed loads, as they were; the new loads
+    // just before its terminator.
+    var nseen = 0;
+    for p in 0..nb {
+        let ps = ir::Ir::blocks()[s.blocks[p]].params;
+        let oldn = s.pstart[p + 1] - s.pstart[p];
+        if ps.n != oldn + newn[p] {
+            return 1;
+        }
+        for j in 0..oldn {
+            if ir::at(ps, j) - fr.vbase != s.params[s.pstart[p] + j] {
+                return 1;
+            }
+        }
+        var now = ir::Ir::blocks()[s.blocks[p]].first;
+        for k in s.bstart[p]..s.bstart[p + 1] {
+            if removed[k] {
+                continue;
+            }
+            if k + 1 == s.bstart[p + 1] {
+                while now >= 0 && hm_get(hkeys, hvals, now) >= 0 {
+                    nseen += 1;
+                    now = ir::Ir::insts()[now].next;
+                }
+            }
+            if now != s.insts[k] {
+                return 1;
+            }
+            let x = ir::Ir::insts()[now];
+            if !vf_metadata(x, s.recs[k]) {
+                return 1;
+            }
+            for j in 0..x.results.n {
+                if ir::at(x.results, j) - fr.vbase != s.res[s.rstart[k] + j] {
+                    return 1;
+                }
+            }
+            // Each block call: one more argument per new parameter of
+            // its target.
+            for c in 0..x.calls.n {
+                let bc = ir::Ir::calls()[x.calls.first + c];
+                let tp = s.pos[bc.dest - fr.bbase];
+                if tp < 0 || bc.args.n != s.cn[s.cstart[k] + c] + newn[tp] {
+                    return 1;
+                }
+            }
+            now = x.next;
+        }
+        if now >= 0 {
+            return 1;
+        }
+    }
+    if nseen != nh {
+        return 1;
+    }
+    // Every old operand as it was, or the one value that stands for a
+    // removed load's result.
+    var m: i64[>..] = [];
+    if check_ops(f, s, keys, vals, may, m) != 0 {
+        return 1;
+    }
+    for v in 0..m.len {
+        var x = v;
+        var fuel = m.len;
+        while x < m.len && m[x] >= 0 && fuel > 0 {
+            x = m[x];
+            fuel -= 1;
+        }
+        if fuel == 0 {
+            return 1;
+        }
+    }
+    var defs: i64[>..<] = [];
+    defs.resize(s.nvals, -1);
+    for k in 0..s.insts.len {
+        for j in s.rstart[k]..s.rstart[k + 1] {
+            defs[s.res[j]] = k;
+        }
+    }
+    var none: i64[>..] = [];
+    none.resize(s.nvals, -1);
+    // The old edges: per block, the positions of its predecessors.
+    var pstart: i64[>..<] = [];
+    var plist: i64[>..<] = [];
+    pstart.resize(nb + 1, 0);
+    for r in 0..nb {
+        let lq = s.bstart[r + 1] - 1;
+        if lq < s.bstart[r] {
+            continue;
+        }
+        for c in s.cstart[lq]..s.cstart[lq + 1] {
+            pstart[s.pos[s.cdest[c] - fr.bbase] + 1] += 1;
+        }
+    }
+    for r in 0..nb {
+        pstart[r + 1] += pstart[r];
+    }
+    var fill: i64[>..<] = [];
+    fill.append(pstart[..nb]);
+    plist.resize(pstart[nb], 0);
+    for r in 0..nb {
+        let lq = s.bstart[r + 1] - 1;
+        if lq < s.bstart[r] {
+            continue;
+        }
+        for c in s.cstart[lq]..s.cstart[lq + 1] {
+            let d = s.pos[s.cdest[c] - fr.bbase];
+            plist[fill[d]] = r;
+            fill[d] += 1;
+        }
+    }
+    // The words the pass touched, each by its own dataflow.
+    var used: bool[>..<] = [];
+    used.resize(nw, false);
+    var word_of: i64[>..<] = [];
+    word_of.resize(s.insts.len, -1);
+    var was: VfAddr[>..<] = [];
+    for w in 0..nw {
+        was.push(vf_address(s, defs, none, info.at[w], info.imm[w]));
+    }
+    // Each old load's and store's address.
+    var ia: VfAddr[>..<] = [];
+    for k in 0..s.insts.len {
+        let x = s.recs[k];
+        if x.op == ir::Op.Load && x.args.n == 1 {
+            ia.push(vf_address(s, defs, none, s.ops[s.ostart[k]], x.imm));
+        } else if x.op == ir::Op.Store && x.args.n == 2 {
+            ia.push(vf_address(s, defs, none, s.ops[s.ostart[k] + 1], x.imm));
+        } else {
+            ia.push(VfAddr {});
+        }
+    }
+    for k in 0..s.insts.len {
+        if !removed[k] {
+            continue;
+        }
+        let a = ia[k];
+        for w in 0..nw {
+            if a.valid && was[w].valid && a.root == was[w].root && a.delta == was[w].delta {
+                word_of[k] = w;
+            }
+        }
+        if word_of[k] < 0 || wfv_event(s, info, ia, was[word_of[k]], word_of[k], k) != 3 {
+            return 1;
+        }
+        used[word_of[k]] = true;
+    }
+    for q in 0..np {
+        used[wit[5 + 3 * q]] = true;
+    }
+    // Each new load: its block ends in a jump to a block that, as it
+    // was, loads that address first thing. hres: per block and word, the
+    // new load's result.
+    var hres: i64[>..<] = [];
+    hres.resize(nb * nw, -1);
+    for q in 0..nh {
+        let i = wit[3 + 3 * np + nl + q];
+        let x = ir::Ir::insts()[i];
+        let p = s.pos[hm_get(keys, vals, i)];
+        let lq = s.bstart[p + 1] - 1;
+        if lq < s.bstart[p] || s.recs[lq].op != ir::Op.Jump || s.cstart[lq + 1] - s.cstart[lq] != 1 {
+            return 1;
+        }
+        let tp = s.pos[s.cdest[s.cstart[lq]] - fr.bbase];
+        var w = -1;
+        for k in s.bstart[tp]..s.bstart[tp + 1] {
+            let y = s.recs[k];
+            if y.op == ir::Op.Load && y.size == 8 && y.ty == be::Ty.I64 && !y.signed && y.args.n == 1 && y.results.n == 1
+                && y.imm == x.imm && claimed(m, s.ops[s.ostart[k]]) == ir::at(x.args, 0) - fr.vbase {
+                for w2 in 0..nw {
+                    if ia[k].valid && was[w2].valid && ia[k].root == was[w2].root && ia[k].delta == was[w2].delta {
+                        w = w2;
+                    }
+                }
+                break;
+            }
+            if !pure_op(y.op) || s.rstart[k + 1] - s.rstart[k] != 1 {
+                break;
+            }
+        }
+        if w < 0 || hres[p * nw + w] >= 0 {
+            return 1;
+        }
+        hres[p * nw + w] = ir::at(x.results, 0) - fr.vbase;
+        used[w] = true;
+    }
+    var bad = 0;
+    var out: i64[>..<] = [];
+    out.resize(nb, V_TOP);
+    for w in 0..nw {
+        if !used[w] {
+            continue;
+        }
+        if !was[w].valid {
+            return bad + 1;
+        }
+        for p in 0..nb {
+            out[p] = V_TOP;
+        }
+        var changed = true;
+        var rounds = 0;
+        while changed && rounds <= 2 * nb + 2 {
+            changed = false;
+            rounds += 1;
+            for p in 0..nb {
+                var cur = V_BOT;
+                if p > 0 {
+                    if par[p * nw + w] >= 0 {
+                        cur = par[p * nw + w];
+                    } else {
+                        cur = V_TOP;
+                        for q in pstart[p]..pstart[p + 1] {
+                            cur = vjoin(cur, out[plist[q]]);
+                        }
+                    }
+                }
+                let o0, b0 = wfv_walk(s, info, ia, was[w], w, removed, m, s.bstart[p], s.bstart[p + 1], cur, false);
+                let o = if hres[p * nw + w] >= 0 {
+                    hres[p * nw + w]
+                } else {
+                    o0
+                };
+                if o != out[p] {
+                    out[p] = o;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            return bad + 1;
+        }
+        // At the fixpoint: each removed load's value, each new
+        // parameter's arguments.
+        for p in 0..nb {
+            var cur = V_BOT;
+            if p > 0 {
+                if par[p * nw + w] >= 0 {
+                    cur = par[p * nw + w];
+                } else {
+                    cur = V_TOP;
+                    for q in pstart[p]..pstart[p + 1] {
+                        cur = vjoin(cur, out[plist[q]]);
+                    }
+                }
+            }
+            let o, b1 = wfv_walk(s, info, ia, was[w], w, removed, m, s.bstart[p], s.bstart[p + 1], cur, true);
+            bad += b1;
+            if par[p * nw + w] < 0 {
+                continue;
+            }
+            let pv = ir::Ir::values()[par[p * nw + w] + fr.vbase];
+            for q in pstart[p]..pstart[p + 1] {
+                let r = plist[q];
+                let t = ir::Ir::insts()[ir::Ir::blocks()[s.blocks[r]].last];
+                for c in t.calls.first..t.calls.first + t.calls.n {
+                    let bc = ir::Ir::calls()[c];
+                    if bc.dest != s.blocks[p] {
+                        continue;
+                    }
+                    if pv.idx < 0 || pv.idx >= bc.args.n || out[r] < 0 || ir::at(bc.args, pv.idx) - fr.vbase != out[r] {
+                        bad += 1;
+                    }
+                }
+            }
+        }
+    }
+    return bad;
+}

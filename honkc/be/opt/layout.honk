@@ -7,7 +7,10 @@
 // block in that order is not one of its
 // successors, or is cold, comes its first successor not yet placed, not
 // cold and with no other predecessor (a check's continuation follows
-// the check). The validator
+// the check). Rare arms (rare_arms: what an `if x == K` in a loop runs
+// before going on as it would have anyway) are laid out the same way
+// after the others and before the cold blocks, so the loop falls through
+// past the test. The validator
 // (layout_check) needs only that the result is the old layout permuted
 // with the entry first: what a function computes does not depend on
 // where its blocks are.
@@ -18,6 +21,7 @@ import be.types;
 import be.ir.ir;
 import be.ir.verify;
 import .util;
+import .fold;
 import .vsnap;
 
 fn layout_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
@@ -80,43 +84,56 @@ fn layout_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
             npred[s - fr.bbase] += 1;
         }
     }
+    var late: bool[>..<] = [];
+    late.resize(fr.nblocks, false);
+    rare_arms(f, old, cold, late);
     var done: bool[>..<] = [];
     done.resize(fr.nblocks, false);
     var out: i64[>..<] = [];
-    var next_old = 0;   // the first old position not yet placed, as a hint
-    var cur = old[0];
-    loop {
-        out.push(cur);
-        done[cur - fr.bbase] = true;
-        // The block old order puts after cur.
-        var after = -1;
-        for k in 0..n - 1 {
-            if old[k] == cur {
-                after = old[k + 1];
-            }
+    // The blocks that are neither rare nor cold, then the rare ones.
+    for phase in 0..2 {
+        let rare = phase == 1;
+        var next_old = 0;   // the first old position not yet placed, as a hint
+        while next_old < n && (done[old[next_old] - fr.bbase] || cold[old[next_old] - fr.bbase] || late[old[next_old] - fr.bbase] != rare) {
+            next_old += 1;
         }
-        succ.clear();
-        ir::successors(ir::Ir::blocks()[cur].last, succ);
-        var pick = -1;
-        if after >= 0 && !done[after - fr.bbase] && !cold[after - fr.bbase] && has_block(succ, after) {
-            pick = after;
-        } else {
-            for s in succ {
-                if pick < 0 && !done[s - fr.bbase] && !cold[s - fr.bbase] && npred[s - fr.bbase] == 1 {
-                    pick = s;
+        if next_old == n {
+            continue;
+        }
+        var cur = old[next_old];
+        loop {
+            out.push(cur);
+            done[cur - fr.bbase] = true;
+            // The block old order puts after cur.
+            var after = -1;
+            for k in 0..n - 1 {
+                if old[k] == cur {
+                    after = old[k + 1];
                 }
             }
-        }
-        if pick < 0 {
-            while next_old < n && (done[old[next_old] - fr.bbase] || cold[old[next_old] - fr.bbase]) {
-                next_old += 1;
+            succ.clear();
+            ir::successors(ir::Ir::blocks()[cur].last, succ);
+            var pick = -1;
+            if after >= 0 && !done[after - fr.bbase] && !cold[after - fr.bbase] && late[after - fr.bbase] == rare && has_block(succ, after) {
+                pick = after;
+            } else {
+                for s in succ {
+                    if pick < 0 && !done[s - fr.bbase] && !cold[s - fr.bbase] && late[s - fr.bbase] == rare && npred[s - fr.bbase] == 1 {
+                        pick = s;
+                    }
+                }
             }
-            if next_old == n {
-                break;
+            if pick < 0 {
+                while next_old < n && (done[old[next_old] - fr.bbase] || cold[old[next_old] - fr.bbase] || late[old[next_old] - fr.bbase] != rare) {
+                    next_old += 1;
+                }
+                if next_old == n {
+                    break;
+                }
+                pick = old[next_old];
             }
-            pick = old[next_old];
+            cur = pick;
         }
-        cur = pick;
     }
     for b in created {
         if cold[b - fr.bbase] {
@@ -139,6 +156,295 @@ fn layout_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
     if !same {
         set_layout(f, out);
         st.laid += 1;
+    }
+}
+
+// How many instructions a rare arm has at least: a smaller one costs less
+// where it is than the jump out to it and back.
+let RARE_MIN: i64 = 4;
+// How many blocks a rare arm has at most (the search stops there).
+let RARE_MAX: i64 = 256;
+
+fn is_tls_load(v: i64) -> bool / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    if d.def != ir::Def.Result {
+        return false;
+    }
+    let x = ir::Ir::insts()[d.at];
+    if x.op != ir::Op.Load || x.args.n != 1 {
+        return false;
+    }
+    let da = ir::Ir::values()[ir::arg(d.at, 0)];
+    if da.def != ir::Def.Result {
+        return false;
+    }
+    let ax = ir::Ir::insts()[da.at];
+    return ax.op == ir::Op.DataAddr && ax.ref >= 0 && ax.ref < ir::Ir::datas().len && ir::Ir::datas()[ax.ref].tls;
+}
+
+// Marks in late the rare arms of f (order: its blocks, the entry first;
+// cold: its cold blocks). A block B that ends `brif c` with c an integer
+// `icmp eq x, K` (`ne`: its edges the other way round), K a constant other
+// than 0, has a rare arm when the blocks R its equal edge reaches before
+// its other successor J are entered only through that edge, go on to J
+// without coming back to B, hold RARE_MIN instructions or more, and B is
+// in a loop (J reaches it) whose header is not J itself (J comes after B
+// in order, reverse postorder: an arm that jumped back to the header from
+// the function's end would be taken for the loop's latch, emit_order.honk):
+// `if x == K { R }` with J next either way.
+// Two integers are seldom equal (Ball and Larus's opcode heuristic, as
+// GCC's and LLVM's static predictors use it; a compare with 0 is as often
+// a flag's, so it says nothing), and whichever way the branch goes most,
+// R's trips cost a jump there and back beside all R does, where the trips
+// that skip R cost a taken branch each beside almost nothing (std's
+// each_split: one test per byte, the arm once per part).
+fn rare_arms(f: i64, order: const i64[:], cold: const bool[:], late: bool[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    // Predecessors per block (local numbers), as runs of ps.
+    var pn: i64[>..<] = [];
+    pn.resize(fr.nblocks + 1, 0);
+    var succ: i64[>..<] = [];
+    for b in order {
+        succ.clear();
+        ir::successors(ir::Ir::blocks()[b].last, succ);
+        for x in succ {
+            pn[x - fr.bbase + 1] += 1;
+        }
+    }
+    for k in 0..fr.nblocks {
+        pn[k + 1] += pn[k];
+    }
+    var ps: i64[>..<] = [];
+    ps.resize(pn[fr.nblocks], -1);
+    var fill: i64[>..<] = [];
+    for k in 0..fr.nblocks {
+        fill.push(pn[k]);
+    }
+    for b in order {
+        succ.clear();
+        ir::successors(ir::Ir::blocks()[b].last, succ);
+        for x in succ {
+            ps[fill[x - fr.bbase]] = b;
+            fill[x - fr.bbase] += 1;
+        }
+    }
+    var pos: i64[>..<] = [];
+    pos.resize(fr.nblocks, -1);
+    for k in 0..order.len {
+        pos[order[k] - fr.bbase] = k;
+    }
+    var inr: bool[>..<] = [];
+    inr.resize(fr.nblocks, false);
+    var seen: bool[>..<] = [];
+    seen.resize(fr.nblocks, false);
+    var region: i64[>..<] = [];
+    var work: i64[>..<] = [];
+    for b in order {
+        if cold[b - fr.bbase] {
+            continue;
+        }
+        let t = ir::Ir::blocks()[b].last;
+        if t < 0 || ir::Ir::insts()[t].op != ir::Op.Brif {
+            continue;
+        }
+        let d0 = ir::Ir::calls()[ir::Ir::insts()[t].calls.first].dest;
+        let d1 = ir::Ir::calls()[ir::Ir::insts()[t].calls.first + 1].dest;
+        if is_tls_load(ir::arg(t, 0)) && d0 != d1 && d0 != b && d0 != order[0] && !cold[d0 - fr.bbase] && !cold[d1 - fr.bbase] {
+            // Non-local return (`return ... from`) unwinding arm: rarely taken.
+            region.clear();
+            work.clear();
+            work.push(d0);
+            inr[d0 - fr.bbase] = true;
+            var ok = true;
+            while work.len > 0 && ok {
+                let x = work.pop();
+                region.push(x);
+                succ.clear();
+                ir::successors(ir::Ir::blocks()[x].last, succ);
+                for y in succ {
+                    if y == d1 || y == b || y == order[0] || inr[y - fr.bbase] || region.len + work.len >= RARE_MAX {
+                        ok = false;
+                    } else if !cold[y - fr.bbase] {
+                        inr[y - fr.bbase] = true;
+                        work.push(y);
+                    }
+                }
+            }
+            for x in region {
+                for q in pn[x - fr.bbase]..pn[x - fr.bbase + 1] {
+                    let p = ps[q];
+                    if !inr[p - fr.bbase] && !(p == b && x == d0) {
+                        ok = false;
+                    }
+                }
+            }
+            for x in region {
+                inr[x - fr.bbase] = false;
+                if ok {
+                    late[x - fr.bbase] = true;
+                }
+            }
+            for x in work {
+                inr[x - fr.bbase] = false;
+            }
+            continue;
+        }
+        let dc = ir::Ir::values()[ir::arg(t, 0)];
+        if dc.def != ir::Def.Result {
+            continue;
+        }
+        let c = ir::Ir::insts()[dc.at];
+        if c.op != ir::Op.Icmp {
+            continue;
+        }
+        let k0, is0 = const_val(ir::arg(dc.at, 0));
+        let k1, is1 = const_val(ir::arg(dc.at, 1));
+        var arm = -1;
+        var join = -1;
+        var uleb = false;
+        if (c.cc == ir::Cond.Eq || c.cc == ir::Cond.Ne) && ((is0 && k0 != 0) || (is1 && k1 != 0)) {
+            arm = if c.cc == ir::Cond.Eq {
+                d0
+            } else {
+                d1
+            };
+            join = if c.cc == ir::Cond.Eq {
+                d1
+            } else {
+                d0
+            };
+        } else if (c.cc == ir::Cond.Ult || c.cc == ir::Cond.Uge) && is1 && k1 == 128 {
+            // ULEB128 / multi-byte continuation slow arm (>= 128).
+            uleb = true;
+            arm = if c.cc == ir::Cond.Ult {
+                d1
+            } else {
+                d0
+            };
+            let fast = if c.cc == ir::Cond.Ult {
+                d0
+            } else {
+                d1
+            };
+            join = fast;
+            if !cold[fast - fr.bbase] && pn[fast - fr.bbase + 1] - pn[fast - fr.bbase] == 1 {
+                let ft = ir::Ir::blocks()[fast].last;
+                var fnext = -1;
+                if ft >= 0 && ir::Ir::insts()[ft].op == ir::Op.Jump {
+                    fnext = ir::Ir::calls()[ir::Ir::insts()[ft].calls.first].dest;
+                } else if ft >= 0 && ir::Ir::insts()[ft].op == ir::Op.Brif {
+                    let fd0 = ir::Ir::calls()[ir::Ir::insts()[ft].calls.first].dest;
+                    let fd1 = ir::Ir::calls()[ir::Ir::insts()[ft].calls.first + 1].dest;
+                    if cold[fd0 - fr.bbase] && !cold[fd1 - fr.bbase] {
+                        fnext = fd1;
+                    } else if cold[fd1 - fr.bbase] && !cold[fd0 - fr.bbase] {
+                        fnext = fd0;
+                    }
+                }
+                if fnext >= 0 {
+                    var fc = 0;
+                    var fi = ir::Ir::blocks()[fast].first;
+                    while fi >= 0 {
+                        fc += 1;
+                        fi = ir::Ir::insts()[fi].next;
+                    }
+                    if fc <= 8 {
+                        join = fnext;
+                    }
+                }
+            }
+        } else {
+            continue;
+        }
+        if arm == join || arm == b || join == b || arm == order[0] || cold[arm - fr.bbase] || cold[join - fr.bbase] || pos[join - fr.bbase] < pos[b - fr.bbase] {
+            continue;
+        }
+        // R: what the arm reaches before J (cold blocks aside).
+        region.clear();
+        work.clear();
+        work.push(arm);
+        inr[arm - fr.bbase] = true;
+        var ok = true;
+        var joins = false;
+        var arm_loops = false;
+        var arm_calls = false;
+        var count = 0;
+        while work.len > 0 && ok {
+            let x = work.pop();
+            region.push(x);
+            var i = ir::Ir::blocks()[x].first;
+            while i >= 0 {
+                if ir::Ir::insts()[i].op == ir::Op.Call {
+                    arm_calls = true;
+                }
+                count += 1;
+                i = ir::Ir::insts()[i].next;
+            }
+            succ.clear();
+            ir::successors(ir::Ir::blocks()[x].last, succ);
+            for y in succ {
+                if y == join {
+                    joins = true;
+                } else if y == b || y == order[0] || region.len + work.len >= RARE_MAX {
+                    ok = false;
+                } else if !cold[y - fr.bbase] {
+                    if inr[y - fr.bbase] {
+                        arm_loops = true;
+                    } else {
+                        inr[y - fr.bbase] = true;
+                        work.push(y);
+                    }
+                }
+            }
+        }
+        // Entered only through B's edge to the arm.
+        for x in region {
+            for q in pn[x - fr.bbase]..pn[x - fr.bbase + 1] {
+                let p = ps[q];
+                if !inr[p - fr.bbase] && !(p == b && x == arm) {
+                    ok = false;
+                }
+            }
+        }
+        // B is in a loop (J reaches it), or for a ULEB multi-byte arm, the arm loops or calls a slow helper.
+        var mark = false;
+        if ok && joins && (count >= RARE_MIN || (uleb && arm_calls && count >= 2)) {
+            if uleb && (arm_loops || arm_calls) {
+                mark = true;
+            } else {
+                work.clear();
+                work.push(join);
+                var marked: i64[>..<] = [];
+                seen[join - fr.bbase] = true;
+                marked.push(join);
+                while work.len > 0 && !mark {
+                    let x = work.pop();
+                    succ.clear();
+                    ir::successors(ir::Ir::blocks()[x].last, succ);
+                    for y in succ {
+                        if y == b {
+                            mark = true;
+                        } else if !seen[y - fr.bbase] {
+                            seen[y - fr.bbase] = true;
+                            marked.push(y);
+                            work.push(y);
+                        }
+                    }
+                }
+                for x in marked {
+                    seen[x - fr.bbase] = false;
+                }
+            }
+        }
+        for x in region {
+            inr[x - fr.bbase] = false;
+            if mark {
+                late[x - fr.bbase] = true;
+            }
+        }
+        for x in work {
+            inr[x - fr.bbase] = false;
+        }
     }
 }
 

@@ -22,9 +22,16 @@ fn emit_inst(c: Code&, e: Em&, vc: const VCode&, rf: const ra::Func&, o: const r
     // (emit_arith sets them again for an and, or or xor it writes.)
     let zf = e.zf;
     let zf_ty = e.zf_ty;
+    let skip_cmp = e.skip_cmp;
     e.zf = -1;
-    if !x15_keeps(m) {
+    e.skip_cmp = false;
+    if m.op == MOp.VWiden && (m.iop == ir::Op.SwidenLow || m.iop == ir::Op.SwidenHigh) && be::ty_lane(m.from) == be::Ty.I32 {
         e.x15z = false;
+    } else if !x15_keeps(m) {
+        e.x15z = false;
+        e.x15_sreg = -1;
+        e.xcopy_from = -1;
+        e.xcopy_to = -1;
     }
     match m.op {
         Args,
@@ -86,28 +93,37 @@ fn emit_inst(c: Code&, e: Em&, vc: const VCode&, rf: const ra::Func&, o: const r
             };
             jcc(c, cond, stub(c, e, m.imm));
         },
-        Jump => jump_to(c, e, edge_label(rf, e, m.aux)),
+        Jump => {
+            let ed = m.aux;
+            if !vc.plain && e.elabels[ed] >= 0 && !e.eret[ed] && e.blabels[rf.edges[ed].to] == e.next {
+                emit_inline_edge(c, e, vc, o, ed);
+            } else {
+                jump_to(c, e, edge_label(rf, e, ed));
+            }
+        },
         Brif => {
             let r = opg(rf, o, i, 0);
             if zf != r.n || zf_ty != m.from {
                 // (Else the and, or or xor just before set ZF from r.)
                 test_rr(c, m.from, r, r);
             }
-            branch2(c, e, Cond.Ne, 0, edge_label(rf, e, m.aux), edge_label(rf, e, m.aux + 1));
+            branch2_edges(c, e, vc, rf, o, Cond.Ne, 0, m.aux, m.aux + 1);
         },
         BrIcmp => {
-            let a = opg(rf, o, i, 0);
-            if m.has_imm {
-                alu_ri(c, Alu.Cmp, m.from, a, m.imm);
-            } else {
-                let bl = o.allocs[rf.insns[i].op_start + 1];
-                if ra::is_slot(bl) {
-                    alu_rm(c, Alu.Cmp, m.from, a, spill_mem(e, ra::slot_of(bl)));
+            if !skip_cmp {
+                let a = opg(rf, o, i, 0);
+                if m.has_imm {
+                    alu_ri(c, Alu.Cmp, m.from, a, m.imm);
                 } else {
-                    alu_rr(c, Alu.Cmp, m.from, a, opg(rf, o, i, 1));
+                    let bl = o.allocs[rf.insns[i].op_start + 1];
+                    if ra::is_slot(bl) {
+                        alu_rm(c, Alu.Cmp, m.from, a, spill_mem(e, ra::slot_of(bl)));
+                    } else {
+                        alu_rr(c, Alu.Cmp, m.from, a, opg(rf, o, i, 1));
+                    }
                 }
             }
-            branch2(c, e, icc(m.cc), 0, edge_label(rf, e, m.aux), edge_label(rf, e, m.aux + 1));
+            branch2_edges(c, e, vc, rf, o, icc(m.cc), 0, m.aux, m.aux + 1);
         },
         BrCmpMem => {
             var at: Mem = Mem.Base { base: opg(rf, o, i, 0), disp: m.imm };
@@ -115,13 +131,13 @@ fn emit_inst(c: Code&, e: Em&, vc: const VCode&, rf: const ra::Func&, o: const r
                 at = Mem.Index { base: opg(rf, o, i, 0), index: opg(rf, o, i, 1), scale: m.scale, disp: m.imm };
             }
             alu_mi(c, Alu.Cmp, m.from, at, sext(m.from, m.val));
-            branch2(c, e, icc(m.cc), 0, edge_label(rf, e, m.aux), edge_label(rf, e, m.aux + 1));
+            branch2_edges(c, e, vc, rf, o, icc(m.cc), 0, m.aux, m.aux + 1);
         },
-        BrFlag => branch2(c, e, ovf_cond(m.iop, m.ty), 0, edge_label(rf, e, m.aux), edge_label(rf, e, m.aux + 1)),
+        BrFlag => branch2_edges(c, e, vc, rf, o, ovf_cond(m.iop, m.ty), 0, m.aux, m.aux + 1),
         BrChain => br_chain_emit(c, e, vc, rf, o, i),
         BrFcmp => {
             let cond, kind = fcmp_flags(c, m.from, m.cc, opx(rf, o, i, 0), opx(rf, o, i, 1));
-            branch2(c, e, cond, kind, edge_label(rf, e, m.aux), edge_label(rf, e, m.aux + 1));
+            branch2_edges(c, e, vc, rf, o, cond, kind, m.aux, m.aux + 1);
         },
         JtAddr => {
             let x = opg(rf, o, i, 0);
@@ -165,6 +181,21 @@ fn emit_inst(c: Code&, e: Em&, vc: const VCode&, rf: const ra::Func&, o: const r
             };
             sse_rm(c, op, m.ty, opx(rf, o, i, k), mem_of(e, m, rf, o, s, i, 1));
         },
+        AluRm => {
+            let k = if m.aux >= 0 || m.aux <= -2 {
+                1
+            } else if m.scale > 0 {
+                3
+            } else {
+                2
+            };
+            let d = opg(rf, o, i, k);
+            alu_rm(c, alu_of(m.iop), m.ty, d, mem_of(e, m, rf, o, s, i, 1));
+            if m.iop == ir::Op.Band || m.iop == ir::Op.Bor || m.iop == ir::Op.Bxor {
+                e.zf = d.n;
+                e.zf_ty = m.ty;
+            }
+        },
         JmpTable => {
             jmp_r(c, opg(rf, o, i, 0));
             let start = offset(c);
@@ -180,6 +211,22 @@ fn emit_inst(c: Code&, e: Em&, vc: const VCode&, rf: const ra::Func&, o: const r
             }
         },
         _ => emit_arith(c, e, m, rf, o, i),
+    }
+    if e.x15_sreg >= 0 || e.xcopy_to >= 0 {
+        let ins = rf.insns[i];
+        let want = 16 + e.x15_sreg;
+        for j in ins.op_start..ins.op_start + ins.op_count {
+            if rf.ops[j].kind != ra::Kind.Use {
+                let l = o.allocs[j];
+                if e.x15_sreg >= 0 && l == want {
+                    e.x15_sreg = -1;
+                }
+                if e.xcopy_to >= 0 && (l == 16 + e.xcopy_from || l == 16 + e.xcopy_to) {
+                    e.xcopy_from = -1;
+                    e.xcopy_to = -1;
+                }
+            }
+        }
     }
 }
 
@@ -210,6 +257,35 @@ fn br_chain_emit(c: Code&, e: const Em&, vc: const VCode&, rf: const ra::Func&, 
             jcc(c, invert(icc(lf.cc)), no);
         }
     }
+}
+
+// Emits edge ed's prologue and edits inline right before falling through to e.next.
+fn emit_inline_edge(c: Code&, e: Em&, vc: const VCode&, o: const ra::Out&, ed: i64) {
+    if e.eprol[ed] {
+        note(c, NOTE_PROLOGUE, 0);
+        prologue(c, e, vc);
+    }
+    for k in e.estart[ed]..e.estart[ed] + e.ecount[ed] {
+        note(c, NOTE_EDGE_EDIT, k);
+        emit_edit(c, e, o.edge_edits[k]);
+    }
+    e.elabels[ed] = -1;
+}
+
+fn branch2_edges(c: Code&, e: Em&, vc: const VCode&, rf: const ra::Func&, o: const ra::Out&, cond: Cond, kind: i64, ed_yes: i64, ed_no: i64) {
+    if !vc.plain && kind == 0 {
+        if e.elabels[ed_yes] >= 0 && !e.eret[ed_yes] && e.blabels[rf.edges[ed_yes].to] == e.next {
+            jcc(c, invert(cond), edge_label(rf, e, ed_no));
+            emit_inline_edge(c, e, vc, o, ed_yes);
+            return;
+        }
+        if e.elabels[ed_no] >= 0 && !e.eret[ed_no] && e.blabels[rf.edges[ed_no].to] == e.next {
+            jcc(c, cond, edge_label(rf, e, ed_yes));
+            emit_inline_edge(c, e, vc, o, ed_no);
+            return;
+        }
+    }
+    branch2(c, e, cond, kind, edge_label(rf, e, ed_yes), edge_label(rf, e, ed_no));
 }
 
 fn branch2(c: Code&, e: const Em&, cond: Cond, kind: i64, yes: i64, no: i64) {

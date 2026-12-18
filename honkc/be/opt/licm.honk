@@ -10,7 +10,11 @@
 // uses it (selection folds them into their users), just before it; but a
 // constant no 32-bit immediate holds moves on its own out of a short
 // loop that does not call, since selection would make it again on every trip (respond's
-// FNV-1a multiplier).
+// FNV-1a multiplier). A float constant is made by an instruction of its
+// own too (a load from the constant pool, or a register cleared): out of
+// a loop that does not call go the first FLOAT_OUT_MAX of those in blocks
+// every trip runs (a block that dominates each back edge's source), each
+// then a register the loop keeps (particles' gravity and its zero).
 // Divisions stay: a NonZero fact holds only where the loop runs.
 namespace beopt;
 import demand.be_ir;
@@ -83,7 +87,7 @@ fn licm_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
             }
         }
         if outside == 1 && ir::Ir::insts()[ir::Ir::blocks()[pre + fr.bbase].last].op == ir::Op.Jump {
-            hoist(f, cfg, st, body, inloop, pre + fr.bbase, defloop, esc);
+            hoist(f, cfg, st, body, inloop, pre + fr.bbase, defloop, esc, idom);
         }
         for x in body {
             inloop[x] = false;
@@ -105,7 +109,31 @@ fn rematerial(op: ir::Op) -> bool {
     };
 }
 
-fn hoist(f: i64, cfg: Config, st: Stats&, body: const i64[:], inloop: const bool[:], pre: i64, defloop: bool[>..<]&, esc: const bool[:]) / { ir::Ir } {
+// Whether block l (a local number, of the loop whose blocks are body,
+// its header first) runs on every trip: it dominates the source of each
+// back edge.
+fn every_trip(l: i64, body: const i64[:], bbase: i64, idom: const i64[:]) -> bool / { ir::Ir } {
+    var succ: i64[>..<] = [];
+    for s in body {
+        succ.clear();
+        ir::successors(ir::Ir::blocks()[s + bbase].last, succ);
+        for t in succ {
+            if t == body[0] + bbase && !ir::dominates(l, s, idom) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// How many float constants leave one loop on their own.
+let FLOAT_OUT_MAX: i64 = 6;
+
+fn float_const(x: ir::Inst) -> bool {
+    return x.op == ir::Op.F32const || x.op == ir::Op.F64const;
+}
+
+fn hoist(f: i64, cfg: Config, st: Stats&, body: const i64[:], inloop: const bool[:], pre: i64, defloop: bool[>..<]&, esc: const bool[:], idom: const i64[:]) / { ir::Ir } {
     let fr = ir::Ir::funcs()[f];
     let h = body[0] + fr.bbase;
     for l in body {
@@ -129,19 +157,27 @@ fn hoist(f: i64, cfg: Config, st: Stats&, body: const i64[:], inloop: const bool
     // longer body it holds a register across the whole loop and adds
     // spills (lru's op loop, 2.48 s with it in the loop, 2.98 s hoisted).
     let tight = loop_short(body, fr.bbase);
+    // Float constants leave a loop of any length that does not call.
+    let quiet = !loop_calls(body, fr.bbase);
+    var floats = 0;
+    var cond_floats = false;
     // Moving an instruction out frees its users: repeat until none moves.
+    // Every-trip float constants go before conditional ones so they get
+    // priority within FLOAT_OUT_MAX.
     var moved = true;
     while moved {
         moved = false;
         for l in body {
             let b = l + fr.bbase;
+            let always = quiet && (cond_floats || every_trip(l, body, fr.bbase, idom));
             var prev = -1;
             var i = ir::Ir::blocks()[b].first;
             while i >= 0 {
                 let x = ir::Ir::insts()[i];
                 let next = x.next;
+                let float_out = always && float_const(x) && floats < FLOAT_OUT_MAX;
                 // (A test of the validator, Config.break_pass, also moves loads.)
-                var inv = x.results.n > 0 && (pure_op(x.op) || x.op == ir::Op.Load) && !rematerial(x.op) || tight && wide_const(x);
+                var inv = x.results.n > 0 && (pure_op(x.op) || x.op == ir::Op.Load) && !rematerial(x.op) || tight && wide_const(x) || float_out;
                 for j in 0..x.args.n {
                     if defloop[ir::at(x.args, j) - fr.vbase] {
                         inv = false;
@@ -165,6 +201,9 @@ fn hoist(f: i64, cfg: Config, st: Stats&, body: const i64[:], inloop: const bool
                         }
                     }
                     move_out(st, i, prev, pre);
+                    if float_out {
+                        floats += 1;
+                    }
                     for j in 0..x.results.n {
                         defloop[ir::at(x.results, j) - fr.vbase] = false;
                     }
@@ -174,6 +213,10 @@ fn hoist(f: i64, cfg: Config, st: Stats&, body: const i64[:], inloop: const bool
                 }
                 i = next;
             }
+        }
+        if !moved && quiet && !cond_floats && floats < FLOAT_OUT_MAX {
+            cond_floats = true;
+            moved = true;
         }
     }
     for l in body {
@@ -198,9 +241,27 @@ fn wide_const(x: ir::Inst) -> bool {
     return x.op == ir::Op.Iconst && (x.imm < -2147483648 || x.imm > 2147483647);
 }
 
-// Whether the loop holds at most WIDE_LOOP_MAX instructions and no call.
-let WIDE_LOOP_MAX: i64 = 32;
+// Whether the loop holds a call.
+fn loop_calls(body: const i64[:], bbase: i64) -> bool / { ir::Ir } {
+    for l in body {
+        var i = ir::Ir::blocks()[l + bbase].first;
+        while i >= 0 {
+            let op = ir::Ir::insts()[i].op;
+            if op == ir::Op.Call || op == ir::Op.CallIndirect || op == ir::Op.ReturnCall {
+                return true;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    return false;
+}
+
+// Whether the loop holds at most WIDE_LOOP_MAX instructions, at most 4 blocks, and no call.
+let WIDE_LOOP_MAX: i64 = 72;
 fn loop_short(body: const i64[:], bbase: i64) -> bool / { ir::Ir } {
+    if body.len > 4 {
+        return false;
+    }
     var n = 0;
     for l in body {
         var i = ir::Ir::blocks()[l + bbase].first;

@@ -1,0 +1,223 @@
+import .mesh_sampling;
+import .mesh_detail;
+import .texture_sampling;
+import .mesh_render;
+import .normal_math;
+
+// Shift into a binary32 binade with the binary16 step for this
+// channel, including the constant spacing below 2^-14. Use 65536
+// as the overflow marker at the half-precision rounding boundary.
+verified(abortfree) fn mobile_half(value: f32) -> f32 / {} {
+    if value >= 65520.0f32 {
+        return 65536.0f32;
+    }
+    var bias: f32 = 4096.0f32;
+    if value < 0.00390625f32 {
+        bias = 16.0f32;
+    } else if value >= 256.0f32 {
+        bias = 268435456.0f32;
+    } else if value >= 1.0f32 {
+        bias = 1048576.0f32;
+    }
+    if value < bias / 65536.0f32 {
+        bias = bias / 16.0f32;
+    }
+    if value < bias / 16384.0f32 {
+        bias = bias / 4.0f32;
+    }
+    if value < bias / 8192.0f32 {
+        bias = bias / 2.0f32;
+    }
+    if bias < 0.5f32 {
+        bias = 0.5f32;
+    }
+    (value + bias) - bias
+}
+
+verified(abortfree) fn signed_half(value: f32) -> f32 / {} {
+    if value < 0.0f32 {
+        -mobile_half(-value)
+    } else {
+        mobile_half(value)
+    }
+}
+
+verified(abortfree) fn half_normal(n: f32[3]) -> f32[3] / {} {
+    [signed_half(n[0]), signed_half(n[1]), signed_half(n[2])]
+}
+
+// Gradient slots carry the viewport and slopes of N/w and 1/w.
+// Reconstruct the adjacent lane in the same 2x2 pixel quad. The
+// direction of the difference drops out of its squared length.
+verified(abortfree) fn normal_difference(slope: f32[4], normal: f32[3], clip: f32, w: f32, size: f32) -> f32 / {} {
+    let screen = (clip / w + 1.0f32) * 0.5f32 * size;
+    let step = if ((screen as! u32) & 1u32) == 0u32 {
+        w
+    } else {
+        -w
+    };
+    let weight = 1.0f32 + step * slope[3];
+    if weight == 0.0f32 {
+        return 0.0f32;
+    }
+    let neighbor = half_normal([(normal[0] + step * slope[0]) / weight, (normal[1] + step * slope[1]) / weight,
+        (normal[2] + step * slope[2]) / weight]);
+    let p = half_normal(normal);
+    let a = half_normal(unit_vector(p[0], p[1], p[2], false));
+    let b = half_normal(unit_vector(neighbor[0], neighbor[1], neighbor[2], false));
+    let x = a[0] - b[0];
+    let y = a[1] - b[1];
+    let z = a[2] - b[2];
+    x * x + y * y + z * z
+}
+
+verified(abortfree) fn normal_variance(data: const f32[4][:], index: u32, normal: f32[3], clip: f32[3]) -> f32 / {} {
+    if clip[2] <= 0.0f32 {
+        return 0.0f32;
+    }
+    let size = texel(data, index);
+    let dx = normal_difference(texel(data, index + 1u32), normal, clip[0], clip[2], size[1]);
+    let dy = normal_difference(texel(data, index + 2u32), normal, clip[1], clip[2], size[2]);
+    let kernel = mobile_half(dx + dy) * 0.5f32;
+    if kernel < 0.18f32 {
+        kernel
+    } else {
+        0.18f32
+    }
+}
+
+// The optional normal image follows the emission and channel descriptors.
+verified(abortfree) fn after_maps(slot: u32, flags: u32) -> u32 / {} {
+    if (flags & 8192u32) != 0u32 {
+        slot + 17u32
+    } else if (flags & 512u32) != 0u32 || (flags & 65536u32) != 0u32 {
+        slot + 13u32
+    } else {
+        slot + 11u32
+    }
+}
+
+verified(abortfree) fn interpolated_normal(v: f32[3]) -> f32[3] / {} {
+    half_normal(spatial::frame_axis(half_normal(v)))
+}
+
+verified(abortfree) fn mapped_component(t: f32, b: f32, n: f32, map: f32[3], depth: f32, round_delta: bool) -> f32 / {} {
+    let xy = signed_half(signed_half(t * map[0]) + b * map[1]);
+    let mapped = signed_half(xy + n * map[2]);
+    let delta = if round_delta {
+        signed_half(mapped - n)
+    } else {
+        mapped - n
+    };
+    signed_half(n + delta * depth)
+}
+
+// Godot reconstructs positive Z from RG. Preserve the interpolated
+// lengths of all three basis vectors until after blending.
+verified(abortfree) fn mapped_normal(data: const f32[4][:], image: f32[4], flags: u32, uv: f32[2], frame: spatial::Basis,
+    detail: DetailSample = DetailSample {}) -> f32[3] / {} {
+    var sample = normal_texel(data, uv, image, flags);
+    if (flags & 65536u32) != 0u32 {
+        sample = [detail_mix(sample[0], detail.normal[0], detail.albedo[3], detail.mask),
+            detail_mix(sample[1], detail.normal[1], detail.albedo[3], detail.mask)];
+    }
+    let coarse = (flags & 16u32) != 0u32;
+    // Fraction4 narrows the texture sample before expanding RG, and
+    // truncates the square root and reciprocal square root to half.
+    let red = if coarse {
+        mobile_half(sample[0])
+    } else {
+        sample[0]
+    };
+    let green = if coarse {
+        mobile_half(sample[1])
+    } else {
+        sample[1]
+    };
+    let x = signed_half(red * 2.0f32 - 1.0f32);
+    let y = signed_half(green * 2.0f32 - 1.0f32);
+    let xy = if coarse {
+        x * x + mobile_half(y * y)
+    } else {
+        mobile_half(x * x) + y * y
+    };
+    let square = signed_half(1.0f32 - mobile_half(xy));
+    var z: f32 = 0;
+    if square > 0.0f32 {
+        z = mobile_half(square * inverse_length(square));
+        if coarse && z * z > square {
+            z = mobile_half(z * 0.9995f32);
+        }
+    }
+    let map = [x, y, z];
+    let t = half_normal(frame.x);
+    let binormal = half_normal(frame.y);
+    let n = half_normal(frame.z);
+    let depth = signed_half(image[3]);
+    // Fraction4 rounds the difference in the normal_scale blend to
+    // half before scaling. Detail alone has a constant unit depth.
+    let round_delta = coarse && image[2] >= 0.0f32;
+    let a = mapped_component(t[0], binormal[0], n[0], map, depth, round_delta);
+    let b = mapped_component(t[1], binormal[1], n[1], map, depth, round_delta);
+    let c = mapped_component(t[2], binormal[2], n[2], map, depth, round_delta);
+    let length2 = mobile_half(mobile_half(a * a + b * b) + c * c);
+    var scale = mobile_half(inverse_length(length2));
+    if coarse && scale * scale * length2 > 1.0f32 {
+        scale = mobile_half(scale * 0.9995f32);
+    }
+    half_normal([a * scale, b * scale, c * scale])
+}
+
+verified(abortfree) fn adjacent_axis(slope: f32[4], v: f32[3], step: f32, weight: f32) -> f32[3] / {} {
+    [(v[0] + step * slope[0]) / weight, (v[1] + step * slope[1]) / weight, (v[2] + step * slope[2]) / weight]
+}
+
+struct MappedPoint {
+    frame: spatial::Basis, uv: f32[2], normal: f32[3], image: f32[4], flags: u32,
+    uv2: f32[2] = [0; 2], detail_row: u32 = 0,
+}
+verified(abortfree) fn mapped_difference(data: const f32[4][:], p: MappedPoint, index: u32, lane: u32,
+    clip: f32, w: f32, size: f32) -> f32 / {} {
+    let screen = (clip / w + 1.0f32) * 0.5f32 * size;
+    let step = if ((screen as! u32) & 1u32) == 0u32 {
+        w
+    } else {
+        -w
+    };
+    let slope = texel(data, index + 1u32 + lane);
+    let weight = 1.0f32 + step * slope[3];
+    if weight == 0.0f32 {
+        return 0.0f32;
+    }
+    let row = index + 3u32 + lane * 3u32;
+    let frame = spatial::Basis { x: adjacent_axis(texel(data, row), p.frame.x, step, weight),
+        y: adjacent_axis(texel(data, row + 1u32), p.frame.y, step, weight),
+        z: adjacent_axis(slope, p.frame.z, step, weight) };
+    let delta = texel(data, row + 2u32);
+    let uv = [(p.uv[0] + step * delta[0]) / weight, (p.uv[1] + step * delta[1]) / weight];
+    var detail = DetailSample {};
+    if (p.flags & 65536u32) != 0u32 {
+        let uv2 = [(p.uv2[0] + step * delta[2]) / weight, (p.uv2[1] + step * delta[3]) / weight];
+        detail = sample_detail(data, p.detail_row, p.flags, uv, uv2, false);
+    }
+    let neighbor = mapped_normal(data, p.image, p.flags, uv, frame, detail);
+    let x = p.normal[0] - neighbor[0];
+    let y = p.normal[1] - neighbor[1];
+    let z = p.normal[2] - neighbor[2];
+    x * x + y * y + z * z
+}
+
+verified(abortfree) fn mapped_variance(data: const f32[4][:], index: u32, p: MappedPoint, clip: f32[3]) -> f32 / {} {
+    if clip[2] <= 0.0f32 {
+        return 0.0f32;
+    }
+    let size = texel(data, index);
+    let dx = mapped_difference(data, p, index, 0u32, clip[0], clip[2], size[1]);
+    let dy = mapped_difference(data, p, index, 1u32, clip[1], clip[2], size[2]);
+    let kernel = mobile_half(dx + dy) * 0.5f32;
+    if kernel < 0.18f32 {
+        kernel
+    } else {
+        0.18f32
+    }
+}

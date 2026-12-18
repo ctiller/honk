@@ -1,0 +1,636 @@
+// Word forwarding across blocks (Validated). A word is the 8 bytes at an
+// address sfwd.honk's sf_addr names (a root and a constant offset; a
+// stack slot's by its slot), read by an I64 load (one without facts is
+// the kind that goes). Along a block a store
+// of an I64 to a word, or a load of it, leaves its value known; a store
+// that may overlap it otherwise, a call, a call_indirect and a stack
+// check leave it unknown. Where the word's value is known at the end of
+// every predecessor of a block (a forward must-dataflow, the entry
+// knowing nothing), a load of it there takes that value: the one its
+// only predecessor leaves, or a block parameter each predecessor edge
+// passes its own value for: one the block has whose arguments are those
+// values already (an inlined callee's own forwarding leaves such), else
+// a new one (made only where such a load reads it: a backward need).
+// sfwd forwards within a block and promote keeps a
+// word in a register around a call-free loop it can show disjoint from
+// every other access of; this needs nothing of the loads between, since
+// the stores stay: a cursor an `excl` reference reaches (bench calc's
+// c.pos, stored on every step and read back at the next test) or a
+// local array's length and top across the blocks of its pushes are read
+// from memory once, and the add that follows no longer waits on a store
+// to forward. A block that reads a word first thing (only pure
+// instructions before the load) where some predecessors leave it known
+// and each other one ends in a jump to it has those load it instead,
+// just before their jumps: the load runs where the block's would have,
+// and a loop's header then reads the word from memory on the way in
+// alone. The store-overlap answers (mem_disjoint's, with the facts
+// cfg trusts) are taken from the function as it is before the rewrite
+// (WfInfo), for the pass and its validator alike. vwfwd.honk's
+// wfwd_check derives each removed load's value and each new parameter's
+// arguments again by its own dataflow over the snapshot.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.edit;
+import be.ir.build;
+import be.ir.verify;
+import .util;
+import .vsnap;
+import .hoist;
+import .sfwd;
+import .cse_join;
+import .promote_2;
+import .wfwd_hoist;
+
+// At most this many words a function (bits of a mask), found among at
+// most WF_CANDS addresses.
+let WF_MAX: i64 = 48;
+let WF_CANDS: i64 = 256;
+
+// The words of a function and what its stores may do to them, from the
+// function as it is before the pass (values local).
+root struct WfInfo {
+    nw: i64 = 0,
+    base: i64[>..] = [],   // per word, its address: sf_addr's base (a local value, or -2 - slot) and offset
+    off: i64[>..] = [],
+    at: i64[>..] = [],   // and one access's address value and immediate
+    imm: i64[>..] = [],
+    skeys: i64[>..] = [],   // store instruction -> its index in clob
+    svals: i64[>..] = [],
+    clob: i64[>..] = [],   // per store, the words (bits) whose bytes it may write
+}
+
+// The dataflow over the blocks (local numbers), per block and word at
+// block * nw + word.
+root struct WfFlow {
+    kind: i64[>..] = [],   // what the block leaves: 0 the value it starts with, 1 unknown, 2 gval
+    gval: i64[>..] = [],   // (a local value)
+    uexp: bool[>..] = [],   // a load of the word comes before anything else of it
+    avin: bool[>..] = [],   // known at the block's start
+    need: bool[>..] = [],   // read at or after the block's start before anything else of it
+    par: i64[>..] = [],   // the block's new parameter (a local value), -2 one to make, -1 none
+    pstart: i64[>..<] = [],   // predecessors (cse_join.honk's pred_lists)
+    plist: i64[>..<] = [],
+}
+
+// Whether x is a load of a word: 8 bytes as an I64.
+fn wf_load(x: ir::Inst) -> bool {
+    return x.op == ir::Op.Load && x.size == 8 && x.ty == be::Ty.I64 && !x.signed && x.args.n == 1 && x.results.n == 1
+        && x.calls.n == 0;
+}
+
+// Whether load x may go: neither it nor its result carries a fact (a
+// range be/lower read off the storage's type would go with it).
+fn wf_plain(x: ir::Inst) -> bool / { ir::Ir } {
+    return x.facts < 0 && ir::Ir::values()[ir::at(x.results, 0)].facts < 0;
+}
+
+// Whether x is a store of an I64 to a word.
+fn wf_store(x: ir::Inst) -> bool {
+    return x.op == ir::Op.Store && x.size == 8 && x.ty == be::Ty.I64 && x.args.n == 2 && x.results.n == 0 && x.calls.n == 0;
+}
+
+// Whether an instruction of op leaves every word unknown.
+fn wf_clears(op: ir::Op) -> bool {
+    return op == ir::Op.Call || op == ir::Op.CallIndirect || op == ir::Op.StackCheck || op == ir::Op.ReturnCall
+        || op == ir::Op.ReturnExit;
+}
+
+// sf_addr of address value v (of function f) plus imm, a value base
+// made local.
+fn wf_addr(f: i64, v: i64, imm: i64) -> SfAddr / { ir::Ir } {
+    var a = sf_addr(v, imm);
+    if a.ok && a.base >= 0 {
+        a.base = a.base - ir::Ir::funcs()[f].vbase;
+    }
+    return a;
+}
+
+// The word at a, or -1.
+fn wf_word(info: WfInfo&, a: SfAddr) -> i64 {
+    if !a.ok {
+        return -1;
+    }
+    for w in 0..info.nw {
+        if info.base[w] == a.base && info.off[w] == a.off {
+            return w;
+        }
+    }
+    return -1;
+}
+
+// f's words (those with a load and another access) and its stores'
+// masks, into info (empty).
+fn wf_collect(f: i64, cfg: Config, info: WfInfo&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var cb: i64[>..<] = [];
+    var co: i64[>..<] = [];
+    var cat: i64[>..<] = [];
+    var cimm: i64[>..<] = [];
+    var cl: i64[>..<] = [];
+    var cn: i64[>..<] = [];
+    var nstores = 0;
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if x.op == ir::Op.Store {
+                nstores += 1;
+            }
+            let isl = wf_load(x);
+            if isl || wf_store(x) {
+                let av = ir::at(x.args, if isl {
+                    0
+                } else {
+                    1
+                });
+                let a = wf_addr(f, av, x.imm);
+                if a.ok {
+                    var c = -1;
+                    for q in 0..cb.len {
+                        if cb[q] == a.base && co[q] == a.off {
+                            c = q;
+                        }
+                    }
+                    if c < 0 && cb.len < WF_CANDS {
+                        c = cb.len;
+                        cb.push(a.base);
+                        co.push(a.off);
+                        cat.push(av - fr.vbase);
+                        cimm.push(x.imm);
+                        cl.push(0);
+                        cn.push(0);
+                    }
+                    if c >= 0 {
+                        cn[c] += 1;
+                        if isl {
+                            cl[c] += 1;
+                        }
+                    }
+                }
+            }
+            i = x.next;
+        }
+    }
+    for q in 0..cb.len {
+        if cl[q] >= 1 && cn[q] >= 2 && info.nw < WF_MAX {
+            info.base.push(cb[q]);
+            info.off.push(co[q]);
+            info.at.push(cat[q]);
+            info.imm.push(cimm[q]);
+            info.nw += 1;
+        }
+    }
+    if info.nw == 0 {
+        return;
+    }
+    var esc: bool[>..<] = [];
+    escaping(f, esc);
+    hm_init(info.skeys, info.svals, nstores);
+    let all = (1 << info.nw) - 1;
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if x.op == ir::Op.Store {
+                var m = all;
+                if x.args.n == 2 {
+                    let av = ir::at(x.args, 1);
+                    let a = wf_addr(f, av, x.imm);
+                    m = 0;
+                    for w in 0..info.nw {
+                        let wa = SfAddr { base: info.base[w], off: info.off[w], ok: true };
+                        if sf_disjoint(wa, 8, a, x.size)
+                            || cfg.facts && mem_disjoint(f, cfg, esc, fr.vbase + info.at[w], info.imm[w], 8, av, x.imm, x.size) {
+                            continue;
+                        }
+                        m = m | (1 << w);
+                    }
+                }
+                hm_put(info.skeys, info.svals, i, info.clob.len);
+                info.clob.push(m);
+            }
+            i = x.next;
+        }
+    }
+}
+
+// The words store i may write (all, if info does not know it).
+fn wf_clob(info: WfInfo&, i: i64) -> i64 {
+    let q = hm_get(info.skeys, info.svals, i);
+    return if q < 0 {
+        (1 << info.nw) - 1
+    } else {
+        info.clob[q]
+    };
+}
+
+// What each block does to each word, into fl.kind, fl.gval and fl.uexp.
+fn wf_summary(f: i64, info: WfInfo&, fl: WfFlow&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let nw = info.nw;
+    fl.kind.resize(fr.nblocks * nw, 1);
+    fl.gval.resize(fr.nblocks * nw, -1);
+    fl.uexp.resize(fr.nblocks * nw, false);
+    // (Run again once loads are made: from the start.)
+    for k in 0..fr.nblocks * nw {
+        fl.kind[k] = 1;
+        fl.gval[k] = -1;
+        fl.uexp[k] = false;
+    }
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        let at = (b - fr.bbase) * nw;
+        for w in 0..nw {
+            fl.kind[at + w] = 0;
+        }
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if wf_load(x) {
+                let w = wf_word(info, wf_addr(f, ir::at(x.args, 0), x.imm));
+                if w >= 0 {
+                    if fl.kind[at + w] == 0 && wf_plain(x) {
+                        fl.uexp[at + w] = true;
+                    }
+                    fl.kind[at + w] = 2;
+                    fl.gval[at + w] = ir::at(x.results, 0) - fr.vbase;
+                }
+            } else if x.op == ir::Op.Store {
+                let m = wf_clob(info, i);
+                var exact = -1;
+                if wf_store(x) {
+                    exact = wf_word(info, wf_addr(f, ir::at(x.args, 1), x.imm));
+                }
+                for w in 0..nw {
+                    if w == exact {
+                        fl.kind[at + w] = 2;
+                        fl.gval[at + w] = ir::at(x.args, 0) - fr.vbase;
+                    } else if (m >> w) & 1 != 0 {
+                        fl.kind[at + w] = 1;
+                    }
+                }
+            } else if wf_clears(x.op) {
+                for w in 0..nw {
+                    fl.kind[at + w] = 1;
+                }
+            }
+            i = x.next;
+        }
+    }
+}
+
+// Where each word is known at a block's start (fl.avin) and where it is
+// read from there (fl.need), over the reachable blocks in order (local
+// numbers in a reverse postorder; rpo -1 for the rest, which leave
+// nothing known).
+fn wf_flow(f: i64, nw: i64, order: const i64[:], rpo: const i64[:], fl: WfFlow&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let entry = ir::at(fr.layout, 0) - fr.bbase;
+    fl.avin.resize(fr.nblocks * nw, false);
+    fl.need.resize(fr.nblocks * nw, false);
+    for k in 0..fr.nblocks * nw {
+        fl.avin[k] = false;
+        fl.need[k] = false;
+    }
+    for b in order {
+        if b != entry {
+            for w in 0..nw {
+                fl.avin[b * nw + w] = true;
+            }
+        }
+    }
+    var changed = true;
+    while changed {
+        changed = false;
+        for b in order {
+            if b == entry {
+                continue;
+            }
+            for w in 0..nw {
+                if !fl.avin[b * nw + w] {
+                    continue;
+                }
+                var all = fl.pstart[b + 1] > fl.pstart[b];
+                for q in fl.pstart[b]..fl.pstart[b + 1] {
+                    let p = fl.plist[q];
+                    let pk = fl.kind[p * nw + w];
+                    if rpo[p] < 0 || pk == 1 || pk == 0 && !fl.avin[p * nw + w] {
+                        all = false;
+                    }
+                }
+                if !all {
+                    fl.avin[b * nw + w] = false;
+                    changed = true;
+                }
+            }
+        }
+    }
+    // Backwards: a block needs what it reads first, or passes on to a
+    // successor that needs it.
+    for b in order {
+        for w in 0..nw {
+            fl.need[b * nw + w] = fl.uexp[b * nw + w];
+        }
+    }
+    changed = true;
+    while changed {
+        changed = false;
+        var k = order.len;
+        while k > 0 {
+            k -= 1;
+            let b = order[k];
+            for q in fl.pstart[b]..fl.pstart[b + 1] {
+                let p = fl.plist[q];
+                if rpo[p] < 0 {
+                    continue;
+                }
+                for w in 0..nw {
+                    if fl.need[b * nw + w] && fl.kind[p * nw + w] == 0 && !fl.need[p * nw + w] {
+                        fl.need[p * nw + w] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The value (local) word w holds at the end of block b: what b leaves,
+// its new parameter, or what its one predecessor leaves; -2 where a
+// parameter is to be made, -1 unknown.
+fn wf_out(f: i64, nw: i64, fl: WfFlow&, b0: i64, w: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let entry = ir::at(fr.layout, 0) - fr.bbase;
+    var b = b0;
+    for n in 0..fr.nblocks + 1 {
+        let k = fl.kind[b * nw + w];
+        if k == 2 {
+            return fl.gval[b * nw + w];
+        }
+        if k == 1 || !fl.avin[b * nw + w] {
+            return -1;
+        }
+        if fl.par[b * nw + w] != -1 {
+            return fl.par[b * nw + w];
+        }
+        if b == entry || fl.pstart[b + 1] - fl.pstart[b] != 1 {
+            return -1;
+        }
+        b = fl.plist[fl.pstart[b]];
+    }
+    return -1;
+}
+
+// The value (local) word w holds at the start of block b, as wf_out.
+fn wf_in(f: i64, nw: i64, fl: WfFlow&, b: i64, w: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !fl.avin[b * nw + w] {
+        return -1;
+    }
+    if fl.par[b * nw + w] != -1 {
+        return fl.par[b * nw + w];
+    }
+    if b == ir::at(fr.layout, 0) - fr.bbase || fl.pstart[b + 1] - fl.pstart[b] != 1 {
+        return -1;
+    }
+    return wf_out(f, nw, fl, fl.plist[fl.pstart[b]], w);
+}
+
+// The parameter (a local value) block b has that every edge into it
+// passes the value word w holds at its end, or -1.
+fn wf_have(f: i64, nw: i64, fl: WfFlow&, b: i64, w: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let ps = ir::Ir::blocks()[b + fr.bbase].params;
+    for j in 0..ps.n {
+        if ir::ty_of(ir::at(ps, j)) != be::Ty.I64 || ir::Ir::values()[ir::at(ps, j)].facts >= 0 {
+            continue;
+        }
+        var same = true;
+        for q in fl.pstart[b]..fl.pstart[b + 1] {
+            let p = fl.plist[q];
+            let v = wf_out(f, nw, fl, p, w);
+            let t = ir::Ir::insts()[ir::Ir::blocks()[p + fr.bbase].last];
+            for c in t.calls.first..t.calls.first + t.calls.n {
+                let bc = ir::Ir::calls()[c];
+                if bc.dest == b + fr.bbase && (v < 0 || j >= bc.args.n || ir::at(bc.args, j) - fr.vbase != v) {
+                    same = false;
+                }
+            }
+        }
+        if same {
+            return ir::at(ps, j) - fr.vbase;
+        }
+    }
+    return -1;
+}
+
+// Forwards f's words (info: wf_collect's, of f as it is). wit gets the
+// number of parameters that carry a word, of removed loads and of new
+// loads, then each parameter (block and value, local, and its word),
+// each removed load and each new load.
+fn wfwd_func(f: i64, cfg: Config, st: Stats&, info: WfInfo&, wit: i64[>..<]&) / { ir::Ir } {
+    let nw = info.nw;
+    wit.push(0);
+    wit.push(0);
+    wit.push(0);
+    if nw == 0 {
+        return;
+    }
+    let fr0 = ir::Ir::funcs()[f];
+    let entry = ir::at(fr0.layout, 0) - fr0.bbase;
+    var fl = WfFlow {};
+    wf_summary(f, info, fl);
+    pred_lists(f, fl.pstart, fl.plist);
+    var ids: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    ir::reverse_postorder(f, ids, rpo);
+    var order: i64[>..<] = [];
+    for b in ids {
+        order.push(b - fr0.bbase);
+    }
+    wf_flow(f, nw, order, rpo, fl);
+    var hoisted: i64[>..<] = [];
+    if wf_hoist(f, info, order, rpo, fl, hoisted) {
+        wf_summary(f, info, fl);
+        wf_flow(f, nw, order, rpo, fl);
+    }
+    // The parameters to make: where predecessors leave a word a load
+    // will read, and every edge has a value to pass.
+    fl.par.resize(fr0.nblocks * nw, -1);
+    var any = false;
+    for b in order {
+        for w in 0..nw {
+            if fl.avin[b * nw + w] && fl.need[b * nw + w] {
+                any = true;
+                if b != entry && fl.pstart[b + 1] - fl.pstart[b] >= 2 {
+                    fl.par[b * nw + w] = -2;
+                }
+            }
+        }
+    }
+    var doit = any;
+    for b in order {
+        for w in 0..nw {
+            if fl.par[b * nw + w] != -2 {
+                continue;
+            }
+            for q in fl.pstart[b]..fl.pstart[b + 1] {
+                if wf_out(f, nw, fl, fl.plist[q], w) == -1 {
+                    doit = false;
+                }
+            }
+        }
+    }
+    if !doit {
+        // (Its new loads stay: each reads what its block's successor does.)
+        wit[2] = hoisted.len;
+        for h in hoisted {
+            wit.push(h);
+        }
+        return;
+    }
+    // A parameter the block has, passed those values on every edge,
+    // is the word's.
+    var np = 0;
+    var fresh = 0;
+    for b in order {
+        for w in 0..nw {
+            if fl.par[b * nw + w] != -2 {
+                continue;
+            }
+            let have = wf_have(f, nw, fl, b, w);
+            if have >= 0 {
+                fl.par[b * nw + w] = have;
+                wit.push(b);
+                wit.push(have);
+                wit.push(w);
+                np += 1;
+            } else {
+                fresh += 1;
+            }
+        }
+    }
+    // (Marked before any is made: a parameter of this pass carries no
+    // other word.)
+    let old_vals = ir::Ir::funcs()[f].nvals;
+    if fresh > 0 {
+        ir::reopen_body(f);
+    }
+    let fr = ir::Ir::funcs()[f];
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k) - fr.bbase;
+        for w in 0..nw {
+            if fl.par[b * nw + w] == -2 {
+                let p = ir::block_param(b + fr.bbase, be::Ty.I64);
+                fl.par[b * nw + w] = p - fr.vbase;
+                wit.push(b);
+                wit.push(p - fr.vbase);
+                wit.push(w);
+                np += 1;
+            }
+        }
+    }
+    if fresh > 0 {
+        ir::close_reopened();
+    }
+    // Each edge passes what its block leaves (in the parameters' order).
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k) - fr.bbase;
+        for w in 0..nw {
+            if fl.par[b * nw + w] < old_vals || rpo[b] < 0 {
+                continue;
+            }
+            for q in fl.pstart[b]..fl.pstart[b + 1] {
+                let p = fl.plist[q];
+                // (Once per predecessor block: add_arg appends to each
+                // of its calls of b.)
+                var first = true;
+                for q2 in fl.pstart[b]..q {
+                    if fl.plist[q2] == p {
+                        first = false;
+                    }
+                }
+                if first {
+                    add_arg(p + fr.bbase, b + fr.bbase, wf_out(f, nw, fl, p, w) + fr.vbase);
+                }
+            }
+        }
+    }
+    // The loads that read a known word take its value.
+    let fr2 = ir::Ir::funcs()[f];
+    var sub: i64[>..<] = [];
+    sub.resize(fr2.nvals, -1);
+    var cur: i64[>..<] = [];
+    cur.resize(nw, -1);
+    var nl = 0;
+    for k in 0..fr2.layout.n {
+        let b = ir::at(fr2.layout, k);
+        let lb = b - fr2.bbase;
+        for w in 0..nw {
+            cur[w] = if rpo[lb] < 0 {
+                -1
+            } else {
+                wf_in(f, nw, fl, lb, w)
+            };
+        }
+        var prev = -1;
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            let next = x.next;
+            var removed = false;
+            if wf_load(x) {
+                let w = wf_word(info, wf_addr(f, ir::at(x.args, 0), x.imm));
+                if w >= 0 {
+                    if cur[w] >= 0 && wf_plain(x) {
+                        sub[ir::at(x.results, 0) - fr2.vbase] = cur[w] + fr2.vbase;
+                        unlink(i, prev);
+                        wit.push(i);
+                        nl += 1;
+                        removed = true;
+                    } else {
+                        cur[w] = ir::at(x.results, 0) - fr2.vbase;
+                    }
+                }
+            } else if x.op == ir::Op.Store {
+                // (A test of the validator, Config.break_pass, lets a
+                // word through a store that may write it.)
+                let m = if cfg.break_pass == PASS_WFWD {
+                    0
+                } else {
+                    wf_clob(info, i)
+                };
+                var exact = -1;
+                if wf_store(x) {
+                    exact = wf_word(info, wf_addr(f, ir::at(x.args, 1), x.imm));
+                }
+                for w in 0..nw {
+                    if w == exact {
+                        cur[w] = ir::at(x.args, 0) - fr2.vbase;
+                    } else if (m >> w) & 1 != 0 {
+                        cur[w] = -1;
+                    }
+                }
+            } else if wf_clears(x.op) {
+                for w in 0..nw {
+                    cur[w] = -1;
+                }
+            }
+            if !removed {
+                prev = i;
+            }
+            i = next;
+        }
+    }
+    apply_subst(f, sub);
+    wit[0] = np;
+    wit[1] = nl;
+    wit[2] = hoisted.len;
+    for h in hoisted {
+        wit.push(h);
+    }
+    st.wfwd += nl;
+}

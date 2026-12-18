@@ -1,0 +1,187 @@
+// Rehoming conflicting bundles for loop promotion (ion_loops.honk).
+// When a hot loop value v (c.cost > 0) has no completely free register
+// over its loop liveness, tries moving each non-fixed, non-reuse bundle
+// holding a candidate register p over v's loop liveness into another
+// free register q != p (zero new spills), freeing p for v when the net
+// move saving is strictly positive.
+namespace ion;
+
+import std;
+import btree;
+import demand.be_ra;
+import .ion_data;
+import .ion_cfg;
+import .ion_process;
+import .ion_coalesce;
+import .ion_rejoin;
+import .ion_transit;
+import .ion_loops;
+
+fn bundle_has_reuse(e: const Ion&, b: i64) -> bool {
+    var lr = e.bu_head[b];
+    while lr >= 0 {
+        if reuses(e, lr) {
+            return true;
+        }
+        lr = e.lr_next[lr];
+    }
+    return false;
+}
+
+// Conservative upper bound on the seam-move cost of moving bundle b away
+// from its current register p: 0 for isolated reload/def bundles bounded
+// only by slots or dead ends, else the frequency of register-matched seams.
+fn rehome_seam_cost(e: const Ion&, b: i64, p: i64) -> i64 {
+    var cost = 0;
+    var lr = e.bu_head[b];
+    while lr >= 0 {
+        let v = e.lr_vreg[lr];
+        let from = e.lr_from[lr];
+        let to = e.lr_to[lr];
+        if from > 0 && !e.lr_def[lr] {
+            let b0 = e.i_blk[inst(from)];
+            if from == before(e.b_first[b0]) {
+                var matched = false;
+                for q in e.p_beg[b0]..e.p_beg[b0 + 1] {
+                    if loc_at(e, v, 2 * e.b_end[e.p_blk[q]] - 1) == p {
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched {
+                    cost += freq_at(e, from);
+                }
+            } else if loc_at(e, v, from - 1) == p {
+                cost += freq_at(e, from);
+            }
+        }
+        if inst(to) < e.ni {
+            let b1 = e.i_blk[inst(to - 1)];
+            if to == 2 * e.b_end[b1] {
+                var matched = false;
+                for q in e.s_beg[b1]..e.s_beg[b1 + 1] {
+                    if loc_at(e, v, before(e.b_first[e.s_blk[q]])) == p {
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched {
+                    cost += freq_at(e, to - 1);
+                }
+            } else if loc_at(e, v, to) == p {
+                cost += freq_at(e, to - 1);
+            }
+        }
+        lr = e.lr_next[lr];
+    }
+    return cost;
+}
+
+// Attempts to free a register p for loop value v (whose LRs are not lifted
+// on entry) by rehoming every bundle conflicting with v on p into another
+// free register q != p. Returns true if a register was freed for v.
+fn rehome_conflicts_for(f: const ra::Func&, t: const ra::Target&, e: Ion&, v: i64, c: const Case&) -> bool {
+    let int = e.v_class[v] == ra::Class.Int;
+    let n = if int {
+        e.regs_int.len
+    } else {
+        e.regs_float.len
+    };
+    var held: bool[>..] = [];
+    held_regs(t, e, held);
+    for k in 0..n {
+        let p = reg_of(e, int, k);
+        let gain = c.cost - after_cost(c, p);
+        if gain <= 0 || (t.pregs[p].callee_saved && !held[p]) {
+            continue;
+        }
+        var cs: i64[>..] = [];
+        var ok = true;
+        var seam = 0;
+        for j in 0..c.cf.len {
+            let lo = c.cf[j];
+            let hi = c.ct[j];
+            var cur = pfirst(e, p, lo);
+            while cur_ok(e, cur, p) {
+                let kfrom = key(e.pmap, cur) & 4294967295;
+                let ent = val(e.pmap, cur);
+                if ent.to <= lo {
+                    cur = next(e.pmap, cur);
+                    continue;
+                }
+                if kfrom >= hi {
+                    break;
+                }
+                if ent.lr < 0 {
+                    ok = false;
+                    break;
+                }
+                if e.lr_vreg[ent.lr] == v {
+                    cur = next(e.pmap, cur);
+                    continue;
+                }
+                let cb = e.lr_bundle[ent.lr];
+                var dup = false;
+                for x in cs {
+                    if x == cb {
+                        dup = true;
+                        break;
+                    }
+                }
+                if !dup {
+                    if cs.len >= 12 || e.bu_head[cb] < 0 || e.bu_alloc[cb] != p || has_fixed(e, cb) || bundle_has_reuse(e, cb) {
+                        ok = false;
+                        break;
+                    }
+                    seam += rehome_seam_cost(e, cb, p);
+                    if seam * 2 >= gain {
+                        ok = false;
+                        break;
+                    }
+                    cs.push(cb);
+                }
+                cur = next(e.pmap, cur);
+            }
+            if !ok {
+                break;
+            }
+        }
+        if !ok || cs.len == 0 {
+            continue;
+        }
+        // Transactionally move every conflicting bundle off p to a free q != p.
+        var moved: i64[>..] = [];
+        var all_ok = true;
+        for cb in cs {
+            unplace(e, cb);
+            var placed = false;
+            for qk in 0..n {
+                let q = reg_of(e, int, qk);
+                if q == p {
+                    continue;
+                }
+                if t.pregs[q].callee_saved && !t.pregs[p].callee_saved && (!held[q] || in_entry(e, cb)) {
+                    continue;
+                }
+                if try_alloc(e, cb, q, 0) == Try.Allocated {
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed {
+                place(e, cb, p);
+                all_ok = false;
+                break;
+            }
+            moved.push(cb);
+        }
+        if all_ok {
+            return true;
+        }
+        for cb in moved {
+            unplace(e, cb);
+            place(e, cb, p);
+        }
+    }
+    return false;
+}

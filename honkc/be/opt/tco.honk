@@ -1,0 +1,356 @@
+// Direct self-tail-call to loop (Validated, PASS_TCO): when a function f
+// takes no stack-slot address and has blocks ending in `r = call %f(args);
+// return r`, inserts a pre-entry block E0 jumping to the original entry H
+// and rewrites each self-tail-call into `jump H(args)`. Follow-on simplify
+// drops loop-invariant parameters back onto E0's entry parameters (keeping
+// their function-level facts).
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .util;
+import .inline;
+import .vsnap;
+import .vpass;
+
+// Whether instruction c followed by term in block b is a direct self-tail-call
+// of f with no call or result facts to lose.
+fn tco_site(f: i64, np: i64, c: i64, term: i64) -> bool / { ir::Ir } {
+    let cx = ir::Ir::insts()[c];
+    let tx = ir::Ir::insts()[term];
+    if cx.op != ir::Op.Call || cx.ref != f || tx.op != ir::Op.Return {
+        return false;
+    }
+    if cx.args.n != np || cx.results.n != tx.args.n || cx.facts >= 0 {
+        return false;
+    }
+    for j in 0..cx.results.n {
+        let rv = ir::res(c, j);
+        if ir::arg(term, j) != rv || ir::Ir::values()[rv].facts >= 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether function f contains any StackAddr or ReturnExit instruction.
+fn tco_has_slot_or_exit(f: i64) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    for q in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, q)].first;
+        while i >= 0 {
+            let op = ir::Ir::insts()[i].op;
+            if op == ir::Op.StackAddr || op == ir::Op.ReturnExit {
+                return true;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    return false;
+}
+
+fn tco_func(f: i64, cfg: Config, st: Stats&, wit: i64[>..<]&) / { ir::Ir } {
+    let fr0 = ir::Ir::funcs()[f];
+    if !fr0.has_body || fr0.layout.n == 0 || (fr0.facts >= 0 && ir::Ir::fact_cfg().check) {
+        return;
+    }
+    if tco_has_slot_or_exit(f) {
+        return;
+    }
+    let h0 = ir::at(fr0.layout, 0);
+    let np = ir::Ir::blocks()[h0].params.n;
+    var site_pos: i64[>..<] = [];
+    var prevs: i64[>..<] = [];
+    for q in 0..fr0.layout.n {
+        let b = ir::at(fr0.layout, q);
+        let term = ir::Ir::blocks()[b].last;
+        if term < 0 || ir::Ir::insts()[term].op != ir::Op.Return {
+            continue;
+        }
+        var pprev = -1;
+        var prev = -1;
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 && i != term {
+            pprev = prev;
+            prev = i;
+            i = ir::Ir::insts()[i].next;
+        }
+        if prev >= 0 && tco_site(f, np, prev, term) {
+            site_pos.push(q);
+            prevs.push(pprev);
+        }
+    }
+    if site_pos.len == 0 {
+        return;
+    }
+    let ob = fr0.bbase;
+    ir::reopen_whole(f);
+    let fr1 = ir::Ir::funcs()[f];
+    let h = ir::at(fr1.layout, 0);
+    let e0 = ir::create_block();
+    var eparams: i64[>..<] = [];
+    for j in 0..np {
+        let hp = ir::param(h, j);
+        let ep = ir::block_param(e0, ir::ty_of(hp));
+        ir::Ir::values()[ep].facts = copy_facts(ir::Ir::values()[hp].facts);
+        ir::Ir::values()[hp].facts = -1;
+        eparams.push(ep);
+    }
+    ir::switch_to(e0);
+    ir::jump(h, eparams);
+    var brk = cfg.break_pass == PASS_TCO;
+    for k in 0..site_pos.len {
+        let b = ir::at(fr1.layout, site_pos[k]);
+        let pprev = prevs[k];
+        let term = ir::Ir::blocks()[b].last;
+        let c = if pprev < 0 {
+            ir::Ir::blocks()[b].first
+        } else {
+            ir::Ir::insts()[pprev].next
+        };
+        var jargs: i64[>..<] = [];
+        for j in 0..np {
+            jargs.push(ir::arg(c, j));
+        }
+        var dest = h;
+        if brk {
+            if np >= 2 {
+                let tmp = jargs[0];
+                jargs[0] = jargs[1];
+                jargs[1] = tmp;
+            } else {
+                dest = e0;
+            }
+            brk = false;
+        }
+        let cx = ir::Ir::insts()[c];
+        for j in 0..cx.results.n {
+            ir::Ir::values()[ir::res(c, j)].def = ir::Def.Undef;
+        }
+        ir::switch_to(b);
+        let ji = ir::jump(dest, jargs);
+        if pprev < 0 {
+            ir::Ir::blocks()[b].first = ji;
+        } else {
+            ir::Ir::insts()[pprev].next = ji;
+        }
+        ir::Ir::insts()[c].next = -1;
+        ir::Ir::insts()[term].next = -1;
+        st.tco += 1;
+    }
+    let fr = ir::Ir::funcs()[f];
+    var layout: i64[>..<] = [];
+    layout.push(e0);
+    for q in 0..fr.layout.n {
+        layout.push(ir::at(fr.layout, q));
+    }
+    ir::set_layout_of(f, layout);
+    ir::close_whole();
+    wit.push(ob);
+    wit.push(e0);
+    wit.push(h);
+    for q in site_pos {
+        wit.push(q);
+    }
+}
+
+// --- validator ---------------------------------------------------------------
+
+fn tco_in_wit(wit: const i64[:], p: i64) -> bool {
+    for k in 3..wit.len {
+        if wit[k] == p {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn tco_same_inst(f: i64, s: Snap&, q: i64, db: i64) -> bool / { ir::Ir } {
+    let vb = ir::Ir::funcs()[f].vbase;
+    let x = ir::Ir::insts()[s.insts[q]];
+    let old = s.recs[q];
+    if x.op != old.op || x.imm != old.imm || x.ref != old.ref || x.args.n != old.args.n {
+        return false;
+    }
+    let dn = s.cstart[q + 1] - s.cstart[q];
+    if x.calls.n != dn {
+        return false;
+    }
+    var oi = s.ostart[q];
+    for j in 0..x.args.n {
+        if ir::at(x.args, j) - vb != s.ops[oi] {
+            return false;
+        }
+        oi += 1;
+    }
+    for c in 0..dn {
+        let bc = ir::Ir::calls()[x.calls.first + c];
+        let cq = s.cstart[q] + c;
+        if bc.dest != s.cdest[cq] + db || bc.args.n != s.cn[cq] {
+            return false;
+        }
+        for j in 0..bc.args.n {
+            if ir::at(bc.args, j) - vb != s.ops[oi] {
+                return false;
+            }
+            oi += 1;
+        }
+    }
+    return oi == s.ostart[q + 1];
+}
+
+// Validates tco_func against snapshot s; returns failure count.
+fn tco_check(f: i64, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if wit.len == 0 {
+        return if same_layout(f, s) {
+            0
+        } else {
+            1
+        };
+    }
+    if wit.len < 4 {
+        return 1;
+    }
+    let ob = wit[0];
+    let e0 = wit[1];
+    let h = wit[2];
+    let db = fr.bbase - ob;
+    if s.blocks.len == 0 || h != s.blocks[0] + db || fr.layout.n != s.blocks.len + 1 {
+        return 1;
+    }
+    if ir::at(fr.layout, 0) != e0 {
+        return 1;
+    }
+    for p in 0..s.blocks.len {
+        if ir::at(fr.layout, p + 1) != s.blocks[p] + db {
+            return 1;
+        }
+    }
+    for q in 0..s.recs.len {
+        let op = s.recs[q].op;
+        if op == ir::Op.StackAddr || op == ir::Op.ReturnExit {
+            return 1;
+        }
+    }
+    let hp = ir::Ir::blocks()[h].params;
+    let ep = ir::Ir::blocks()[e0].params;
+    if ep.n != hp.n {
+        return 1;
+    }
+    for j in 0..ep.n {
+        if ir::ty_of(ir::at(ep, j)) != ir::ty_of(ir::at(hp, j)) {
+            return 1;
+        }
+    }
+    let ei = ir::Ir::blocks()[e0].first;
+    if ei < 0 || ei != ir::Ir::blocks()[e0].last {
+        return 1;
+    }
+    let ex = ir::Ir::insts()[ei];
+    if ex.op != ir::Op.Jump || ex.calls.n != 1 {
+        return 1;
+    }
+    let ec = ir::Ir::calls()[ex.calls.first];
+    if ec.dest != h || ec.args.n != ep.n {
+        return 1;
+    }
+    for j in 0..ep.n {
+        if ir::at(ec.args, j) != ir::at(ep, j) {
+            return 1;
+        }
+    }
+    var bad = 0;
+    for p in 0..s.blocks.len {
+        let b = s.blocks[p] + db;
+        let ps = ir::Ir::blocks()[b].params;
+        if ps.n != s.pstart[p + 1] - s.pstart[p] {
+            bad += 1;
+        } else {
+            for j in 0..ps.n {
+                if ir::at(ps, j) - fr.vbase != s.params[s.pstart[p] + j] {
+                    bad += 1;
+                }
+            }
+        }
+        let s0 = s.bstart[p];
+        let s1 = s.bstart[p + 1];
+        if !tco_in_wit(wit, p) {
+            var q = s0;
+            var i = ir::Ir::blocks()[b].first;
+            while i >= 0 {
+                if q >= s1 || s.insts[q] != i {
+                    bad += 1;
+                    break;
+                }
+                if !tco_same_inst(f, s, q, db) {
+                    bad += 1;
+                }
+                q += 1;
+                i = ir::Ir::insts()[i].next;
+            }
+            if q != s1 {
+                bad += 1;
+            }
+            continue;
+        }
+        if s1 - s0 < 2 {
+            bad += 1;
+            continue;
+        }
+        let qc = s1 - 2;
+        let qr = s1 - 1;
+        let oc = s.recs[qc];
+        let or_ = s.recs[qr];
+        if oc.op != ir::Op.Call || oc.ref != f || oc.facts >= 0 || or_.op != ir::Op.Return {
+            bad += 1;
+            continue;
+        }
+        let c_nargs = s.ostart[qc + 1] - s.ostart[qc];
+        let r_nargs = s.ostart[qr + 1] - s.ostart[qr];
+        if c_nargs != ep.n || r_nargs != oc.results.n {
+            bad += 1;
+            continue;
+        }
+        for j in 0..r_nargs {
+            if s.ops[s.ostart[qr] + j] != s.res[s.rstart[qc] + j] {
+                bad += 1;
+            }
+        }
+        var q = s0;
+        var i = ir::Ir::blocks()[b].first;
+        while q < qc && i >= 0 {
+            if s.insts[q] != i {
+                bad += 1;
+                break;
+            }
+            if !tco_same_inst(f, s, q, db) {
+                bad += 1;
+            }
+            q += 1;
+            i = ir::Ir::insts()[i].next;
+        }
+        if q != qc || i < 0 || ir::Ir::insts()[i].next >= 0 {
+            bad += 1;
+            continue;
+        }
+        let jx = ir::Ir::insts()[i];
+        if jx.op != ir::Op.Jump || jx.calls.n != 1 {
+            bad += 1;
+            continue;
+        }
+        let jc = ir::Ir::calls()[jx.calls.first];
+        if jc.dest != h || jc.args.n != ep.n {
+            bad += 1;
+            continue;
+        }
+        for j in 0..ep.n {
+            if ir::at(jc.args, j) != fr.vbase + s.ops[s.ostart[qc] + j] {
+                bad += 1;
+            }
+        }
+    }
+    return bad;
+}

@@ -1,13 +1,19 @@
-// Local store-to-load forwarding. Unverified producer;
+// Store-to-load forwarding. Unverified producer;
 // vsfwd checks its witness against an independent pre-pass snapshot. A
 // store between the two that is not at the same root and disjoint lets
 // it through when hoist.honk's mem_disjoint, with the facts cfg trusts,
-// says it is disjoint from the load.
+// says it is disjoint from the load. A load no store of its own block
+// reaches may take a store of a block that dominates its own (sf_across),
+// where nothing between may write its bytes on any path: the reload after
+// a region that only reads (a callee inlined with its loops, the data
+// stacks' tops stored before it and read back after), which then is no
+// new value at the join below.
 namespace beopt;
 import demand.be_ir;
 import demand.be_opt;
 import be.types;
 import be.ir.ir;
+import be.ir.verify;
 import .util;
 import .hoist;
 
@@ -65,6 +71,9 @@ fn sf_const(v: i64) -> i64, bool / { ir::Ir } {
         && x.imm > -(1 << 32) && x.imm < 1 << 32;
 }
 
+// Address v0 + off0 as a base and an offset, through iadds of constants.
+// A stack slot's address is the base -2 - slot whichever stack_addr
+// made it (be/lower makes one per access), its own offset counted.
 fn sf_addr(v0: i64, off0: i64) -> SfAddr / { ir::Ir } {
     var v = v0;
     var off = off0;
@@ -77,6 +86,9 @@ fn sf_addr(v0: i64, off0: i64) -> SfAddr / { ir::Ir } {
             return SfAddr { base: v, off: off, ok: true };
         }
         let x = ir::Ir::insts()[d.at];
+        if x.op == ir::Op.StackAddr && x.imm > -(1 << 32) && x.imm < 1 << 32 {
+            return SfAddr { base: -2 - x.ref, off: off + x.imm, ok: true };
+        }
         if x.op != ir::Op.Iadd || x.ty != be::Ty.I64 || x.args.n != 2 {
             return SfAddr { base: v, off: off, ok: true };
         }
@@ -102,6 +114,181 @@ fn sf_disjoint(a: SfAddr, an: i64, b: SfAddr, bn: i64) -> bool {
         && (a.off + an <= b.off || b.off + bn <= a.off);
 }
 
+// How many dominators up sf_across seeks a store, and how many blocks may
+// lie between the store's block and the load's.
+let SF_UP: i64 = 8;
+let SF_BETWEEN: i64 = 64;
+
+// f's dominator tree and each block's predecessors (local numbers; pn a
+// block's start in ps, and the end), and a mark per block: what sf_across
+// walks.
+fn sf_graph(f: i64, idom: i64[>..<]&, pn: i64[>..<]&, ps: i64[>..<]&, mark: i64[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    pn.resize(fr.nblocks + 1, 0);
+    var succ: i64[>..<] = [];
+    for k in 0..fr.layout.n {
+        succ.clear();
+        ir::successors(ir::Ir::blocks()[ir::at(fr.layout, k)].last, succ);
+        for y in succ {
+            pn[y - fr.bbase + 1] += 1;
+        }
+    }
+    for k in 0..fr.nblocks {
+        pn[k + 1] += pn[k];
+    }
+    ps.resize(pn[fr.nblocks], -1);
+    var fill: i64[>..<] = [];
+    for k in 0..fr.nblocks {
+        fill.push(pn[k]);
+    }
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        succ.clear();
+        ir::successors(ir::Ir::blocks()[b].last, succ);
+        for y in succ {
+            ps[fill[y - fr.bbase]] = b - fr.bbase;
+            fill[y - fr.bbase] += 1;
+        }
+    }
+    mark.resize(fr.nblocks, 0);
+}
+
+// Whether instruction i may write the n bytes at a (the address av + imm):
+// a call, or a store shown disjoint from them neither by its address nor
+// (with facts) by mem_disjoint.
+fn sf_kills(f: i64, cfg: Config, esc: const bool[:], sub: const i64[:], i: i64, a: SfAddr, av: i64, imm: i64, n: i64) -> bool / { ir::Ir } {
+    let x = ir::Ir::insts()[i];
+    if x.op == ir::Op.Call || x.op == ir::Op.CallIndirect || x.op == ir::Op.StackCheck {
+        return true;
+    }
+    if x.op != ir::Op.Store {
+        return false;
+    }
+    let p = resolve(f, sub, ir::arg(i, 1));
+    return !sf_disjoint(sf_addr(p, x.imm), x.size, a, n)
+        && !(cfg.facts && mem_disjoint(f, cfg, esc, av, imm, n, p, x.imm, x.size));
+}
+
+// Whether instruction j stores exactly the n bytes at a, as type t.
+fn sf_stores(f: i64, sub: const i64[:], j: i64, a: SfAddr, t: be::Ty, n: i64) -> bool / { ir::Ir } {
+    let y = ir::Ir::insts()[j];
+    if y.op != ir::Op.Store || y.args.n != 2 || y.results.n != 0 || y.calls.n != 0 || y.facts >= 0 || y.ty != t || y.size != n {
+        return false;
+    }
+    let sa = sf_addr(resolve(f, sub, ir::arg(j, 1)), y.imm);
+    return sa.ok && sa.base == a.base && sa.off == a.off;
+}
+
+// Whether nothing may write load l's bytes (a, sf_kills) in the blocks
+// between block d (local) and l's: those that reach l's block without
+// passing d, SF_BETWEEN at most, and l's own after l when it is one of
+// them (a loop d is outside of).
+fn sf_between(f: i64, cfg: Config, esc: const bool[:], sub: const i64[:], pn: const i64[:], ps: const i64[:], mark: i64[>..<]&, stamp: i64, d: i64, l: i64, a: SfAddr) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let x = ir::Ir::insts()[l];
+    let av = ir::arg(l, 0);
+    let lb = x.blk - fr.bbase;
+    var work: i64[>..<] = [];
+    for q in pn[lb]..pn[lb + 1] {
+        work.push(ps[q]);
+    }
+    var count = 0;
+    var again = false;
+    while work.len > 0 {
+        let b = work.pop();
+        if b == d || mark[b] == stamp {
+            continue;
+        }
+        mark[b] = stamp;
+        if b == lb {
+            again = true;
+            continue;
+        }
+        count += 1;
+        if count > SF_BETWEEN {
+            return false;
+        }
+        var i = ir::Ir::blocks()[b + fr.bbase].first;
+        while i >= 0 {
+            if sf_kills(f, cfg, esc, sub, i, a, av, x.imm, x.size) {
+                return false;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+        for q in pn[b]..pn[b + 1] {
+            work.push(ps[q]);
+        }
+    }
+    if again {
+        var i = x.next;
+        while i >= 0 {
+            if sf_kills(f, cfg, esc, sub, i, a, av, x.imm, x.size) {
+                return false;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    return true;
+}
+
+// The store of a block dominating load l's whose value l reads whatever
+// path leads to it, or -1 (l a scalar load of its type's size, no store
+// of its own block reaching it): the last store of exactly l's bytes and
+// type in the nearest dominator, SF_UP up at most, that writes them at
+// all, with nothing that may write them (sf_kills) after it in its
+// block, in a block between (sf_between) or before l in l's block. Every
+// path to l passes the store's block (it dominates) and from the store on
+// runs only what leaves the bytes as it wrote them.
+fn sf_across(f: i64, cfg: Config, esc: const bool[:], sub: const i64[:], idom: const i64[:], pn: const i64[:], ps: const i64[:], mark: i64[>..<]&, stamp: i64, l: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let x = ir::Ir::insts()[l];
+    let av = ir::arg(l, 0);
+    let a = sf_addr(av, x.imm);
+    if !a.ok || !sf_scalar(x.ty) || x.size != be::ty_size(x.ty) {
+        return -1;
+    }
+    var i = ir::Ir::blocks()[x.blk].first;
+    while i >= 0 && i != l {
+        if sf_kills(f, cfg, esc, sub, i, a, av, x.imm, x.size) {
+            return -1;
+        }
+        i = ir::Ir::insts()[i].next;
+    }
+    var d = x.blk - fr.bbase;
+    for up in 0..SF_UP {
+        if idom[d] < 0 || idom[d] == d {
+            return -1;
+        }
+        d = idom[d];
+        var found = -1;
+        var dirty = false;
+        var j = ir::Ir::blocks()[d + fr.bbase].first;
+        while j >= 0 {
+            if sf_stores(f, sub, j, a, x.ty, x.size) {
+                found = j;
+            } else if sf_kills(f, cfg, esc, sub, j, a, av, x.imm, x.size) {
+                found = -1;
+                dirty = true;
+            }
+            j = ir::Ir::insts()[j].next;
+        }
+        if found >= 0 {
+            return if sf_between(f, cfg, esc, sub, pn, ps, mark, stamp, d, l, a) {
+                found
+            } else {
+                -1
+            };
+        }
+        if dirty {
+            return -1;
+        }
+    }
+    return -1;
+}
+
 // Pairs (forwarded load id, kept store id). Exact-type loads disappear;
 // scalar lanes become ExtractLane without changing their value identity.
 // No fact is trusted.
@@ -117,6 +304,13 @@ fn sfwd_func_cfg(f: i64, cfg: Config, st: Stats&, wit: i64[>..<]&) / { ir::Ir } 
     var sub: i64[>..<] = [];
     sub.resize(fr.nvals, -1);
     var avail: SfStore[>..<] = [];
+    // sf_across's graph, made when it is first asked.
+    var graphed = false;
+    var idom: i64[>..<] = [];
+    var pn: i64[>..<] = [];
+    var ps: i64[>..<] = [];
+    var mark: i64[>..<] = [];
+    var stamp = 0;
     for bi in 0..fr.layout.n {
         avail.clear();
         let b = ir::at(fr.layout, bi);
@@ -181,6 +375,22 @@ fn sfwd_func_cfg(f: i64, cfg: Config, st: Stats&, wit: i64[>..<]&) / { ir::Ir } 
                         st.cse += 1;
                         removed = true;
                         break;
+                    }
+                }
+                if !removed && ir::Ir::insts()[i].op == ir::Op.Load {
+                    if !graphed {
+                        sf_graph(f, idom, pn, ps, mark);
+                        graphed = true;
+                    }
+                    stamp += 1;
+                    let far = sf_across(f, cfg, esc, sub, idom, pn, ps, mark, stamp, i);
+                    if far >= 0 {
+                        wit.push(i);
+                        wit.push(far);
+                        sub[ir::at(x.results, 0) - fr.vbase] = resolve(f, sub, ir::arg(far, 0));
+                        unlink(i, prev);
+                        st.cse += 1;
+                        removed = true;
                     }
                 }
             } else if x.op == ir::Op.Call || x.op == ir::Op.CallIndirect || x.op == ir::Op.StackCheck {

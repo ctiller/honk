@@ -7,129 +7,48 @@
 // against 0 so (`if b`, a short-circuit's merged value): the merge block
 // is then a lone brif on its parameter, which thread sends its
 // predecessors past, so each branches on its own comparison and
-// selection fuses it (no setcc, test and branch). A brif in a block B
-// whose one predecessor edge is from a brif on c, testing (through such
-// a chain) the value c's own chain tests, knows that value there (0 on
-// the edge taken when it is 0, else nonzero): it becomes a jump to the
-// target it takes (be/lower's `a && b && c` tests the first merge's bool
-// again on its false edge; with that test gone, thread can pass the
-// merge). brnz_check derives each rewritten brif again from the
+// selection fuses it (no setcc, test and branch). A brif in a block
+// that a brif testing (through such a chain) the same value decides
+// (known.honk: the block, or one its one-predecessor edges come down
+// from, is entered only by one edge of that brif) knows that value
+// there (0 on the edge taken when it is 0, else nonzero): it becomes a
+// jump to the target it takes (be/lower's `a && b && c` tests the first
+// merge's bool again on its false edge; with that test gone, thread can
+// pass the merge. A bounds check made twice between two tests of one
+// loop condition, cse having made its two comparisons one value: the
+// second branch goes, and the comparison, read by one brif, is fused
+// into it). brnz_check derives each rewritten brif again from the
 // snapshot: its old condition followed through the same chain gives the
-// new one and the edge order, and a jump the edge its one predecessor's
-// test decides.
+// new one and the edge order, and a jump the edge the snapshot's edges
+// above its block decide.
 namespace beopt;
 import demand.be_ir;
 import demand.be_opt;
 import be.types;
 import be.ir.ir;
+import be.ir.build;
 import .util;
 import .fold;
 import .vsnap;
 import .thread;
-
-// If v is `icmp ne x, 0` or `icmp eq x, 0` of a scalar int x: x and
-// whether the test is eq; else -1.
-fn zero_test(v: i64) -> i64, bool / { ir::Ir } {
-    let d = ir::Ir::values()[v];
-    if d.def != ir::Def.Result {
-        return -1, false;
-    }
-    let y = ir::Ir::insts()[d.at];
-    if y.op != ir::Op.Icmp || y.args.n != 2 || (y.cc != ir::Cond.Eq && y.cc != ir::Cond.Ne) {
-        return -1, false;
-    }
-    let x = ir::at(y.args, 0);
-    let t = ir::ty_of(x);
-    let k, isk = const_val(ir::at(y.args, 1));
-    if !isk || k != 0 || be::ty_is_float(t) || be::ty_is_vector(t) {
-        return -1, false;
-    }
-    return x, y.cc == ir::Cond.Eq;
-}
-
-// Condition c followed through its tests against zero: the value
-// tested last and whether the edges swap (an odd number of eq tests).
-fn zero_chain(c: i64) -> i64, bool / { ir::Ir } {
-    var v = c;
-    var swap = false;
-    var n = 0;
-    loop {
-        let x, eq = zero_test(v);
-        if x < 0 || n > 64 {
-            break;
-        }
-        v = x;
-        if eq {
-            swap = !swap;
-        }
-        n += 1;
-    }
-    return v, swap;
-}
-
-// For each block of f (local): how many edges reach it, and the brif
-// (instruction) and edge index of the last one that does (-1 when that
-// is no brif's).
-fn brnz_preds(f: i64, np: i64[>..]&, pt: i64[>..]&, pe: i64[>..]&) / { ir::Ir } {
-    let fr = ir::Ir::funcs()[f];
-    np.resize(fr.nblocks, 0);
-    pt.resize(fr.nblocks, -1);
-    pe.resize(fr.nblocks, -1);
-    for k in 0..fr.layout.n {
-        let t = ir::Ir::blocks()[ir::at(fr.layout, k)].last;
-        if t < 0 {
-            continue;
-        }
-        let x = ir::Ir::insts()[t];
-        for e in 0..x.calls.n {
-            let d = ir::Ir::calls()[x.calls.first + e].dest - fr.bbase;
-            np[d] += 1;
-            pt[d] = if x.op == ir::Op.Brif && x.calls.n == 2 {
-                t
-            } else {
-                -1
-            };
-            pe[d] = e;
-        }
-    }
-}
-
-// The edge brif t (condition d) in block b takes, when b's one
-// predecessor edge is edge e of brif p (condition c) and d's chain tests
-// the value c's chain does; else -1.
-fn known_edge(c: i64, e: i64, d: i64) -> i64 / { ir::Ir } {
-    let rc, cs = zero_chain(c);
-    let rd, ds = zero_chain(d);
-    if rc != rd {
-        return -1;
-    }
-    // rc is nonzero exactly on the edge p takes on a nonzero c (edge 0)
-    // unless c's chain swaps.
-    let nz = (e == 0) != cs;
-    return if nz != ds {
-        0
-    } else {
-        1
-    };
-}
+import .known;
 
 fn brnz_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
     let fr = ir::Ir::funcs()[f];
     var np: i64[>..] = [];
     var pt: i64[>..] = [];
     var pe: i64[>..] = [];
-    brnz_preds(f, np, pt, pe);
+    edge_preds(f, np, pt, pe);
     // Decided first, all from the brifs as they were.
     var jt: i64[>..] = [];
     var jk: i64[>..] = [];
     for k in 1..fr.layout.n {
         let b = ir::at(fr.layout, k);
         let t = ir::Ir::blocks()[b].last;
-        let lb = b - fr.bbase;
-        if t < 0 || ir::Ir::insts()[t].op != ir::Op.Brif || np[lb] != 1 || pt[lb] < 0 || pt[lb] == t {
+        if t < 0 || ir::Ir::insts()[t].op != ir::Op.Brif {
             continue;
         }
-        let take = known_edge(ir::at(ir::Ir::insts()[pt[lb]].args, 0), pe[lb], ir::at(ir::Ir::insts()[t].args, 0));
+        let take = known_at(f, np, pt, pe, b - fr.bbase, ir::at(ir::Ir::insts()[t].args, 0));
         if take >= 0 {
             jt.push(t);
             jk.push(take);
@@ -169,6 +88,270 @@ fn brnz_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
         }
         st.brnz += 1;
     }
+    range_br_combine(f, cfg, st);
+}
+
+fn rmask(ty: be::Ty, v: i64) -> u64 {
+    let bits = 8 * be::ty_size(ty);
+    if bits >= 64 {
+        return v as! u64;
+    }
+    return (v as! u64) & ((1 as! u64 << bits) - 1);
+}
+
+fn rumax(ty: be::Ty) -> u64 {
+    let bits = 8 * be::ty_size(ty);
+    if bits >= 64 {
+        return 0xffff_ffff_ffff_ffff;
+    }
+    return (1 as! u64 << bits) - 1;
+}
+
+fn same_call(c1: ir::BlockCall, c2: ir::BlockCall) -> bool / { ir::Ir } {
+    if c1.dest != c2.dest || c1.args.n != c2.args.n {
+        return false;
+    }
+    for j in 0..c1.args.n {
+        if ir::at(c1.args, j) != ir::at(c2.args, j) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Extracts (x, lo, mid_side, ok) from a `brif c1` condition testing `x >=u lo`
+// or `x <u lo` against a nonzero constant lo of integer type (8..64 bits).
+fn lo_bound(c: i64) -> i64, u64, i64, bool / { ir::Ir } {
+    let d = ir::Ir::values()[c];
+    if d.def != ir::Def.Result {
+        return -1, 0, 0, false;
+    }
+    let ci = ir::Ir::insts()[d.at];
+    if ci.op != ir::Op.Icmp || ci.args.n != 2 {
+        return -1, 0, 0, false;
+    }
+    let x = ir::at(ci.args, 0);
+    let ty = ir::ty_of(x);
+    if be::ty_is_float(ty) || be::ty_is_vector(ty) {
+        return -1, 0, 0, false;
+    }
+    let kv, isk = const_val(ir::at(ci.args, 1));
+    if !isk {
+        return -1, 0, 0, false;
+    }
+    let lo = rmask(ty, kv);
+    if lo == 0 {
+        return -1, 0, 0, false;
+    }
+    if ci.cc == ir::Cond.Uge {
+        return x, lo, 0, true;
+    }
+    if ci.cc == ir::Cond.Ult {
+        return x, lo, 1, true;
+    }
+    return -1, 0, 0, false;
+}
+
+// Extracts (hi, yes_side, ok) from `icmp cc x, k2` testing `x <=u hi`.
+fn hi_bound(c: i64, x: i64) -> u64, i64, bool / { ir::Ir } {
+    let d = ir::Ir::values()[c];
+    if d.def != ir::Def.Result {
+        return 0, 0, false;
+    }
+    let ci = ir::Ir::insts()[d.at];
+    if ci.op != ir::Op.Icmp || ci.args.n != 2 || ir::at(ci.args, 0) != x {
+        return 0, 0, false;
+    }
+    let kv, isk = const_val(ir::at(ci.args, 1));
+    if !isk {
+        return 0, 0, false;
+    }
+    let hi = rmask(ir::ty_of(x), kv);
+    if ci.cc == ir::Cond.Ule {
+        return hi, 0, true;
+    }
+    if ci.cc == ir::Cond.Ugt {
+        return hi, 1, true;
+    }
+    if ci.cc == ir::Cond.Ult && hi > 0 {
+        return hi - 1, 0, true;
+    }
+    if ci.cc == ir::Cond.Uge && hi > 0 {
+        return hi - 1, 1, true;
+    }
+    return 0, 0, false;
+}
+
+// Combines `if x >=u lo { if x <=u hi { Yes } else { Out } } else { Out }`
+// into `if (x - lo) <=u (hi - lo) { Yes } else { Out }`.
+fn range_br_combine(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    let fr0 = ir::Ir::funcs()[f];
+    var np: i64[>..] = [];
+    var pt: i64[>..] = [];
+    var pe: i64[>..] = [];
+    edge_preds(f, np, pt, pe);
+    var uses: i64[>..<] = [];
+    uses.resize(fr0.nvals, 0);
+    for k in 0..fr0.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr0.layout, k)].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            for j in 0..x.args.n {
+                uses[ir::at(x.args, j) - fr0.vbase] += 1;
+            }
+            for c in x.calls.first..x.calls.first + x.calls.n {
+                let a = ir::Ir::calls()[c].args;
+                for j in 0..a.n {
+                    uses[ir::at(a, j) - fr0.vbase] += 1;
+                }
+            }
+            i = x.next;
+        }
+    }
+    var cand_a: i64[>..<] = [];
+    var cand_b: i64[>..<] = [];
+    var cand_x: i64[>..<] = [];
+    var cand_lo: u64[>..<] = [];
+    var cand_span: u64[>..<] = [];
+    var cand_yes_ci: i64[>..<] = [];
+    var cand_out_ci: i64[>..<] = [];
+    var claimed: bool[>..<] = [];
+    claimed.resize(fr0.nblocks, false);
+    for k in 0..fr0.layout.n {
+        let a = ir::at(fr0.layout, k);
+        if claimed[a - fr0.bbase] {
+            continue;
+        }
+        let at = ir::Ir::blocks()[a].last;
+        if at < 0 {
+            continue;
+        }
+        let ax = ir::Ir::insts()[at];
+        if ax.op != ir::Op.Brif || ax.calls.n != 2 {
+            continue;
+        }
+        let x, lo, mid_side, ok1 = lo_bound(ir::at(ax.args, 0));
+        if !ok1 {
+            continue;
+        }
+        let mc = ir::Ir::calls()[ax.calls.first + mid_side];
+        let oc = ir::Ir::calls()[ax.calls.first + 1 - mid_side];
+        let b = mc.dest;
+        if b == a || b == oc.dest || mc.args.n != 0 || claimed[b - fr0.bbase] || np[b - fr0.bbase] != 1 {
+            continue;
+        }
+        let bb = ir::Ir::blocks()[b];
+        if bb.params.n != 0 || bb.first < 0 || bb.last < 0 {
+            continue;
+        }
+        let bx = ir::Ir::insts()[bb.last];
+        if bx.op != ir::Op.Brif || bx.calls.n != 2 {
+            continue;
+        }
+        let c2 = ir::at(bx.args, 0);
+        let hi, yes_side, ok2 = hi_bound(c2, x);
+        if !ok2 || lo > hi {
+            continue;
+        }
+        let span = hi - lo;
+        if span >= rumax(ir::ty_of(x)) {
+            continue;
+        }
+        let yc = ir::Ir::calls()[bx.calls.first + yes_side];
+        let oc2 = ir::Ir::calls()[bx.calls.first + 1 - yes_side];
+        if yc.dest == a || yc.dest == b || !same_call(oc, oc2) {
+            continue;
+        }
+        // Check B holds only pure Iconst/Icmp instructions whose results stay inside B.
+        var b_ok = true;
+        var bi = bb.first;
+        while bi != bb.last {
+            let bn = ir::Ir::insts()[bi];
+            if bn.op != ir::Op.Iconst && (bn.op != ir::Op.Icmp || bi != ir::Ir::values()[c2].at) {
+                b_ok = false;
+                break;
+            }
+            if bn.results.n == 1 {
+                let rv = ir::at(bn.results, 0);
+                // Must only be used inside B.
+                var in_b = 0;
+                var q = bb.first;
+                while q >= 0 {
+                    let qn = ir::Ir::insts()[q];
+                    for j in 0..qn.args.n {
+                        if ir::at(qn.args, j) == rv {
+                            in_b += 1;
+                        }
+                    }
+                    q = qn.next;
+                }
+                if uses[rv - fr0.vbase] != in_b {
+                    b_ok = false;
+                    break;
+                }
+            }
+            bi = bn.next;
+        }
+        if !b_ok {
+            continue;
+        }
+        claimed[a - fr0.bbase] = true;
+        claimed[b - fr0.bbase] = true;
+        cand_a.push(a);
+        cand_b.push(b);
+        cand_x.push(x);
+        cand_lo.push(lo);
+        cand_span.push(span);
+        cand_yes_ci.push(bx.calls.first + yes_side);
+        cand_out_ci.push(ax.calls.first + 1 - mid_side);
+    }
+    if cand_a.len == 0 {
+        return;
+    }
+    ir::reopen_body(f);
+    for idx in 0..cand_a.len {
+        let a = cand_a[idx];
+        let x = cand_x[idx];
+        let ty = ir::ty_of(x);
+        let lo = cand_lo[idx] as! i64;
+        let sp = if cfg.break_pass == PASS_BRNZ {
+            (cand_span[idx] + 1) as! i64
+        } else {
+            cand_span[idx] as! i64
+        };
+        let term = ir::Ir::blocks()[a].last;
+        var prev = -1;
+        var cur = ir::Ir::blocks()[a].first;
+        while cur >= 0 && cur != term {
+            prev = cur;
+            cur = ir::Ir::insts()[cur].next;
+        }
+        // Temporarily detach term so new instructions append before it.
+        if prev < 0 {
+            ir::Ir::blocks()[a].first = -1;
+            ir::Ir::blocks()[a].last = -1;
+        } else {
+            ir::Ir::insts()[prev].next = -1;
+            ir::Ir::blocks()[a].last = prev;
+        }
+        ir::switch_to(a);
+        let k_lo = ir::iconst(ty, lo);
+        let diff = ir::binary(ir::Op.Isub, x, k_lo);
+        let k_sp = ir::iconst(ty, sp);
+        let cond = ir::icmp(ir::Cond.Ule, diff, k_sp);
+        let last_new = ir::Ir::blocks()[a].last;
+        ir::Ir::insts()[last_new].next = term;
+        ir::Ir::insts()[term].next = -1;
+        ir::Ir::blocks()[a].last = term;
+        let yc = ir::Ir::calls()[cand_yes_ci[idx]];
+        let oc = ir::Ir::calls()[cand_out_ci[idx]];
+        let tc0 = ir::Ir::insts()[term].calls.first;
+        ir::Ir::lists()[ir::Ir::insts()[term].args.first] = cond;
+        ir::Ir::calls()[tc0] = yc;
+        ir::Ir::calls()[tc0 + 1] = oc;
+        st.brnz += 1;
+    }
+    ir::close_reopened();
 }
 
 // Whether old brif q is now the brif zero_chain gives: on the chain's
@@ -202,35 +385,15 @@ fn brnz_ok(f: i64, s: Snap&, q: i64) -> bool / { ir::Ir } {
     return true;
 }
 
-// Whether old brif q, ending block p, is now the jump its one
-// predecessor edge decides (known_edge, from the snapshot's edges).
-fn jump_ok(f: i64, s: Snap&, p: i64, q: i64) -> bool / { ir::Ir } {
+// Whether old brif q, ending the block at layout position p, is now the
+// jump the snapshot's edges above that block decide (snap_known).
+fn jump_ok(f: i64, s: Snap&, np: const i64[:], pq: const i64[:], pe: const i64[:], p: i64, q: i64) -> bool / { ir::Ir } {
     let fr = ir::Ir::funcs()[f];
     let x = ir::Ir::insts()[s.insts[q]];
-    if p == 0 || x.op != ir::Op.Jump || x.calls.n != 1 || s.cstart[q + 1] - s.cstart[q] != 2 {
+    if x.op != ir::Op.Jump || x.calls.n != 1 || s.cstart[q + 1] - s.cstart[q] != 2 {
         return false;
     }
-    let b = s.blocks[p];
-    var n = 0;
-    var pq = -1;
-    var pe = -1;
-    for r in 0..s.blocks.len {
-        let lq = s.bstart[r + 1] - 1;
-        if lq < s.bstart[r] {
-            continue;
-        }
-        for c in s.cstart[lq]..s.cstart[lq + 1] {
-            if s.cdest[c] == b {
-                n += 1;
-                pq = lq;
-                pe = c - s.cstart[lq];
-            }
-        }
-    }
-    if n != 1 || pq == q || s.recs[pq].op != ir::Op.Brif || s.cstart[pq + 1] - s.cstart[pq] != 2 {
-        return false;
-    }
-    let take = known_edge(s.ops[s.ostart[pq]] + fr.vbase, pe, s.ops[s.ostart[q]] + fr.vbase);
+    let take = snap_known(f, s, np, pq, pe, p, s.ops[s.ostart[q]] + fr.vbase);
     if take < 0 {
         return false;
     }
@@ -251,6 +414,106 @@ fn jump_ok(f: i64, s: Snap&, p: i64, q: i64) -> bool / { ir::Ir } {
     return true;
 }
 
+// Whether the 4 newly inserted instructions [i0..i3] + rewritten Brif at q
+// (end of block p) match combining `x >=u lo && x <=u hi` across snapshot B.
+fn range_br_ok(f: i64, s: Snap&, np: const i64[:], p: i64, q: i64, i0: i64, i1: i64, i2: i64, i3: i64) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let n0 = ir::Ir::insts()[i0];
+    let n1 = ir::Ir::insts()[i1];
+    let n2 = ir::Ir::insts()[i2];
+    let n3 = ir::Ir::insts()[i3];
+    let term = s.insts[q];
+    let tx = ir::Ir::insts()[term];
+    if n0.op != ir::Op.Iconst || n1.op != ir::Op.Isub || n2.op != ir::Op.Iconst || n3.op != ir::Op.Icmp || n3.cc != ir::Cond.Ule {
+        return false;
+    }
+    if n0.results.n != 1 || n1.results.n != 1 || n2.results.n != 1 || n3.results.n != 1 || n1.args.n != 2 || n3.args.n != 2 {
+        return false;
+    }
+    let klo_v = ir::at(n0.results, 0);
+    let diff_v = ir::at(n1.results, 0);
+    let ksp_v = ir::at(n2.results, 0);
+    let cond_v = ir::at(n3.results, 0);
+    if ir::at(n1.args, 1) != klo_v || ir::at(n3.args, 0) != diff_v || ir::at(n3.args, 1) != ksp_v {
+        return false;
+    }
+    if tx.op != ir::Op.Brif || tx.args.n != 1 || ir::at(tx.args, 0) != cond_v || tx.calls.n != 2 {
+        return false;
+    }
+    if s.recs[q].op != ir::Op.Brif || s.cstart[q + 1] - s.cstart[q] != 2 {
+        return false;
+    }
+    let x, lo, mid_side, ok1 = lo_bound(s.ops[s.ostart[q]] + fr.vbase);
+    if !ok1 || ir::at(n1.args, 0) != x || n0.ty != ir::ty_of(x) || n1.ty != ir::ty_of(x) || n2.ty != ir::ty_of(x) {
+        return false;
+    }
+    if rmask(n0.ty, n0.imm) != lo {
+        return false;
+    }
+    let sc_mid = s.cstart[q] + mid_side;
+    let sc_out = s.cstart[q] + 1 - mid_side;
+    let b = s.cdest[sc_mid];
+    let bp = s.pos[b - fr.bbase];
+    if bp < 0 || bp == p || np[bp] != 1 || s.cn[sc_mid] != 0 || s.pstart[bp + 1] != s.pstart[bp] {
+        return false;
+    }
+    let bq = s.bstart[bp + 1] - 1;
+    if bq < s.bstart[bp] || s.recs[bq].op != ir::Op.Brif || s.cstart[bq + 1] - s.cstart[bq] != 2 {
+        return false;
+    }
+    for bk in s.bstart[bp]..bq {
+        let bop = s.recs[bk].op;
+        if bop != ir::Op.Iconst && bop != ir::Op.Icmp {
+            return false;
+        }
+    }
+    let hi, yes_side, ok2 = hi_bound(s.ops[s.ostart[bq]] + fr.vbase, x);
+    if !ok2 || lo > hi || hi - lo >= rumax(n0.ty) || rmask(n2.ty, n2.imm) != hi - lo {
+        return false;
+    }
+    let bc_yes = ir::Ir::calls()[tx.calls.first];
+    let bc_out = ir::Ir::calls()[tx.calls.first + 1];
+    let sy = s.cstart[bq] + yes_side;
+    let so2 = s.cstart[bq] + 1 - yes_side;
+    if s.cdest[sc_out] != s.cdest[so2] || s.cn[sc_out] != s.cn[so2] {
+        return false;
+    }
+    var oo1 = s.ostart[q] + 1;
+    if mid_side == 0 {
+        oo1 += s.cn[sc_mid];
+    }
+    var oo2 = s.ostart[bq] + 1;
+    if yes_side == 0 {
+        oo2 += s.cn[sy];
+    }
+    for j in 0..s.cn[sc_out] {
+        if s.ops[oo1 + j] != s.ops[oo2 + j] {
+            return false;
+        }
+    }
+    if bc_out.dest != s.cdest[sc_out] || bc_out.args.n != s.cn[sc_out] {
+        return false;
+    }
+    for j in 0..bc_out.args.n {
+        if ir::at(bc_out.args, j) - fr.vbase != s.ops[oo1 + j] {
+            return false;
+        }
+    }
+    var oy = s.ostart[bq] + 1;
+    if yes_side == 1 {
+        oy += s.cn[so2];
+    }
+    if bc_yes.dest != s.cdest[sy] || bc_yes.args.n != s.cn[sy] {
+        return false;
+    }
+    for j in 0..bc_yes.args.n {
+        if ir::at(bc_yes.args, j) - fr.vbase != s.ops[oy + j] {
+            return false;
+        }
+    }
+    return true;
+}
+
 // The validator (per compilation): every old instruction in its place
 // with its operands, but brifs, each the one brnz_ok derives. Returns
 // how many checks fail.
@@ -260,17 +523,46 @@ fn brnz_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
     }
     var bad = 0;
     var now: i64[>..] = [];
+    var np: i64[>..] = [];
+    var pq: i64[>..] = [];
+    var pe: i64[>..] = [];
+    snap_preds(f, s, np, pq, pe);
     for p in 0..s.blocks.len {
         var q = s.bstart[p];
         var i = ir::Ir::blocks()[s.blocks[p]].first;
         while i >= 0 {
             let x = ir::Ir::insts()[i];
+            if q == s.bstart[p + 1] - 1 && hm_get(s.hkeys, s.hvals, i) < 0 {
+                let i0 = i;
+                let i1 = ir::Ir::insts()[i0].next;
+                let i2 = if i1 >= 0 {
+                    ir::Ir::insts()[i1].next
+                } else {
+                    -1
+                };
+                let i3 = if i2 >= 0 {
+                    ir::Ir::insts()[i2].next
+                } else {
+                    -1
+                };
+                let it = if i3 >= 0 {
+                    ir::Ir::insts()[i3].next
+                } else {
+                    -1
+                };
+                if i1 < 0 || i2 < 0 || i3 < 0 || it != s.insts[q] || ir::Ir::insts()[it].next >= 0
+                    || !range_br_ok(f, s, np, p, q, i0, i1, i2, i3) {
+                    return bad + 1;
+                }
+                q += 1;
+                break;
+            }
             if q >= s.bstart[p + 1] || s.insts[q] != i {
                 return bad + 1;
             }
             let old = s.recs[q];
             let same = x.op == old.op && x.imm == old.imm && x.ref == old.ref && ops_now(f, s, q, now) && same_ops(s, q, now) && same_dests(s, q);
-            if !same && !(old.op == ir::Op.Brif && x.next < 0 && (brnz_ok(f, s, q) || jump_ok(f, s, p, q))) {
+            if !same && !(old.op == ir::Op.Brif && x.next < 0 && (brnz_ok(f, s, q) || jump_ok(f, s, np, pq, pe, p, q))) {
                 bad += 1;
             }
             q += 1;

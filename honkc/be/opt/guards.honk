@@ -342,6 +342,42 @@ fn guarded_op(op: ir::Op) -> bool {
     return op == ir::Op.SaddOverflow || op == ir::Op.SsubOverflow || op == ir::Op.UaddOverflow || op == ir::Op.UsubOverflow;
 }
 
+// Whether signed add/sub of two bounded operands cannot overflow `bits` bits.
+fn closed_pair(op: ir::Op, a: Bnd, b: Bnd, bits: i64) -> bool {
+    if (bits != 32 && bits != 64) || a.slo > a.shi || b.slo > b.shi {
+        return false;
+    }
+    let mn = smin(bits);
+    let mx = smax(bits);
+    if op == ir::Op.SaddOverflow {
+        let lo_ok = if b.slo < 0 {
+            a.slo >= mn - b.slo
+        } else {
+            true
+        };
+        let hi_ok = if b.shi > 0 {
+            a.shi <= mx - b.shi
+        } else {
+            true
+        };
+        return lo_ok && hi_ok;
+    }
+    if op == ir::Op.SsubOverflow {
+        let lo_ok = if b.shi > 0 {
+            a.slo >= mn + b.shi
+        } else {
+            true
+        };
+        let hi_ok = if b.slo < 0 {
+            a.shi <= mx + b.slo
+        } else {
+            true
+        };
+        return lo_ok && hi_ok;
+    }
+    return false;
+}
+
 fn nowrap_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
     let fr0 = ir::Ir::funcs()[f];
     var any = false;
@@ -349,7 +385,7 @@ fn nowrap_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
         var i = ir::Ir::blocks()[ir::at(fr0.layout, q)].first;
         while i >= 0 {
             let op = ir::Ir::insts()[i].op;
-            if guarded_op(op) || op == ir::Op.Icmp || op == ir::Op.Sdiv || op == ir::Op.Srem {
+            if guarded_op(op) || op == ir::Op.Icmp || op == ir::Op.Sdiv || op == ir::Op.Srem || op == ir::Op.Ushr {
                 any = true;
             }
             i = ir::Ir::insts()[i].next;
@@ -381,9 +417,13 @@ fn nowrap_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
             if guarded_op(x.op) {
                 let v, k, ok = op_const(i);
                 let bits = 8 * be::ty_size(ir::ty_of(ir::at(x.results, 0)));
-                // (A test of the validator, Config.break_pass, needs no guard.)
-                if ok && (bits == 32 || bits == 64)
-                    && (cfg.break_pass == PASS_NOWRAP || closed(x.op, k, guard_bounds(f, b, v, idom, npred), bits)) {
+                let safe = if ok {
+                    cfg.break_pass == PASS_NOWRAP || closed(x.op, k, guard_bounds(f, b, v, idom, npred), bits)
+                } else {
+                    (x.op == ir::Op.SaddOverflow || x.op == ir::Op.SsubOverflow) && x.args.n == 2
+                        && closed_pair(x.op, guard_bounds(f, b, ir::at(x.args, 0), idom, npred), guard_bounds(f, b, ir::at(x.args, 1), idom, npred), bits)
+                };
+                if (bits == 32 || bits == 64) && safe {
                     let flag = ir::at(x.results, 1);
                     let z = const_before(b, i, prev, be::Ty.I8, 0);
                     sub[flag - fr.vbase] = z;
@@ -415,6 +455,13 @@ fn nowrap_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
                     ir::Ir::insts()[i].facts = -1;
                     st.nowrap += 1;
                 }
+            } else if x.op == ir::Op.Ushr && x.args.n == 2 && x.results.n == 1 && x.ty == be::Ty.I64
+                && ushr_umulhi_zero(f, b, ir::at(x.args, 0), ir::at(x.args, 1), idom, npred) {
+                ir::Ir::insts()[i].op = ir::Op.Iconst;
+                ir::Ir::insts()[i].imm = 0;
+                ir::Ir::insts()[i].args = ir::Run { first: x.args.first, n: 0 };
+                ir::Ir::insts()[i].facts = -1;
+                st.nowrap += 1;
             }
             prev = i;
             i = next;
@@ -507,6 +554,11 @@ fn nowrap_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
                     if x.op != unsigned_of(old.op) || x.results.n != 1 || !unsigned_div_ok(f, x.blk, s.insts[q], idom, npred) {
                         bad += 1;
                     }
+                } else if x.op != old.op && old.op == ir::Op.Ushr {
+                    if x.op != ir::Op.Iconst || x.args.n != 0 || x.imm != 0 || x.ty != be::Ty.I64
+                        || !ushr_umulhi_zero(f, x.blk, fr.vbase + s.ops[s.ostart[q]], fr.vbase + s.ops[s.ostart[q] + 1], idom, npred) {
+                        bad += 1;
+                    }
                 } else if x.op != old.op {
                     if !nowrap_ok(f, s, defk, q, idom, npred) {
                         bad += 1;
@@ -526,7 +578,7 @@ fn nowrap_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
     var now: i64[>..] = [];
     for k in 0..s.insts.len {
         let x = ir::Ir::insts()[s.insts[k]];
-        if s.recs[k].op == ir::Op.Icmp && x.op == ir::Op.Iconst {
+        if (s.recs[k].op == ir::Op.Icmp || s.recs[k].op == ir::Op.Ushr) && x.op == ir::Op.Iconst {
             continue;
         }
         if !ops_now(f, s, k, now) || !same_dests(s, k) {
@@ -577,10 +629,44 @@ fn nowrap_ok(f: i64, s: Snap&, defk: const i64[:], q: i64, idom: const i64[:], n
             xv = s.ops[s.ostart[q] + 1 - e];
         }
     }
-    if xv < 0 || (bits != 32 && bits != 64) {
+    if bits != 32 && bits != 64 {
         return false;
     }
-    return closed(old.op, k, guard_bounds(f, x.blk, fr.vbase + xv, idom, npred), bits);
+    if xv >= 0 {
+        return closed(old.op, k, guard_bounds(f, x.blk, fr.vbase + xv, idom, npred), bits);
+    }
+    if (old.op == ir::Op.SaddOverflow || old.op == ir::Op.SsubOverflow) && s.ostart[q + 1] - s.ostart[q] >= 2 {
+        let a0 = fr.vbase + s.ops[s.ostart[q]];
+        let a1 = fr.vbase + s.ops[s.ostart[q] + 1];
+        return closed_pair(old.op, guard_bounds(f, x.blk, a0, idom, npred), guard_bounds(f, x.blk, a1, idom, npred), bits);
+    }
+    return false;
+}
+
+// Whether `ushr(umulhi(v, M), sh)` in block b is guaranteed 0 by v's guard bounds
+// (0 <= v <= hi and mul_hi_u64(hi, M) >> sh == 0).
+fn ushr_umulhi_zero(f: i64, b: i64, a0: i64, a1: i64, idom: const i64[:], npred: const i64[:]) -> bool / { ir::Ir } {
+    let sh, has_sh = const_val(a1);
+    if !has_sh || sh < 0 || sh >= 64 {
+        return false;
+    }
+    let d = ir::Ir::values()[a0];
+    if d.def != ir::Def.Result || d.idx != 0 {
+        return false;
+    }
+    let um = ir::Ir::insts()[d.at];
+    if um.op != ir::Op.Umulhi || um.args.n != 2 || um.ty != be::Ty.I64 {
+        return false;
+    }
+    let m, has_m = const_val(ir::at(um.args, 1));
+    if !has_m {
+        return false;
+    }
+    let bd = guard_bounds(f, b, ir::at(um.args, 0), idom, npred);
+    if bd.slo < 0 || bd.shi < bd.slo {
+        return false;
+    }
+    return (mul_hi_u64(bd.shi as! u64, m as! u64) >> (sh as! u64)) == 0;
 }
 
 // Whether division i (signed or not) in block b has a dividend the guards

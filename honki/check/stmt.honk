@@ -48,6 +48,7 @@ import .extent;
 import .infer;
 import .instances;
 import .loopdest;
+import .rtcheck;
 
 // Brings a refinement's binder into scope at a fresh frame slot of type t
 // and checks its predicate; the slot's offset.
@@ -70,9 +71,10 @@ fn check_block(g: Prog&, a: hast::Ast&, src: const u8[:], stmts: hast::List, tai
     var t = g.t_unit;
     var gpos = -1; var gskip = false;   // a `guard c;` here: the block's value must allow its skip
     let gbase = g.gsk.len; var gseen = false; var dead = false; var gfirst = -1;   // its guards' skips (guard_skip)
-    // A deferred statement runs where the block exits (§6.6).
+    // A deferred statement runs where the block exits (§6.6), after its last statement.
     var exit = if tail >= 0 { a.nodes[tail].end } else { 0 };
     for i in 0..stmts.n { let s = hast::at(a, stmts, i); if a.nodes[s].end > exit { exit = a.nodes[s].end; } }
+    exit++;
     for i in 0..stmts.n {
         let s = hast::at(a, stmts, i);
         match a.nodes[s].e { Defer _ => { g.defr.push(a.nodes[s].pos); g.defr.push(a.nodes[s].end); g.defr.push(exit); }, _ => {} }
@@ -167,19 +169,6 @@ fn reinit(g: Prog&, a: hast::Ast&, l: i64, t: i64) -> bool {
     if root < 0 || g.nref[root] { return false; }
     let k = scope_of(g, root);
     return k >= 0 && !g.scopes[k].mutable;
-}
-
-// Where the code at source offset pos runs: a deferred statement's, where
-// its block exits.
-fn effective(g: Prog&, pos: i64) -> i64 {
-    var best = -1;
-    var at = pos;
-    var i = 0;
-    while i < g.defr.len {
-        if g.defr[i] <= pos && pos <= g.defr[i + 1] && g.defr[i] > best { best = g.defr[i]; at = g.defr[i + 2]; }
-        i += 3;
-    }
-    return at;
 }
 
 fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i64 {
@@ -468,14 +457,14 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
         Discharge d => { return check_discharge(g, a, src, e, d.name); },   // (evscope.honk)
         With w => { return check_with(g, a, src, e, w.handler, w.tyargs, w.args, w.members, w.inline, w.body, want); },
         Resume r => {
-            if g.ctl_resume < 0 { error(g, n.pos, "resume is only valid in an effect member's body"); return g.t_never; }
+            if g.ctl_resume < 0 { error(g, n.pos, "resume is only valid in an effect member's body"); return g.t_never; } if defer_ctl_left(g, a, n.pos, "resume") { return g.t_never; }
             g.nx[e] = g.ctl_md;   // its member's ensures (effects.honk)
             if r.val >= 0 { expect(g, a, src, r.val, g.ctl_resume); consume(g, a, src, r.val); }
             else if g.ctl_resume != g.t_unit && g.ctl_resume != g.t_never && !failed(g) { error(g, n.pos, "resume needs a value"); }
             return g.t_never;
         },
         Unwind u => {
-            if g.ctl_with < 0 && g.ctl_region < 0 && g.ctl_resume < 0 { error(g, n.pos, "unwind is only valid in an effect member's body"); return g.t_never; }
+            if g.ctl_with < 0 && g.ctl_region < 0 && g.ctl_resume < 0 { error(g, n.pos, "unwind is only valid in an effect member's body"); return g.t_never; } if defer_ctl_left(g, a, n.pos, "unwind") { return g.t_never; }
             let ut = if u.val >= 0 { settle(g, expect(g, a, src, u.val, g.ctl_region)) } else { g.t_unit };   // (a bare unwind's region result is (), effects §3.1)
             if u.val >= 0 { consume(g, a, src, u.val); }
             if g.ctl_region < 0 && g.ctl_unwound < 0 { g.ctl_unwound = ut; }
@@ -485,7 +474,7 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
         Become b => {
             // In a control body, the call's value resumes the operation
             // (effects §3.1); elsewhere a tail call (§7.12).
-            if g.ctl_resume >= 0 {
+            if defer_ctl_left(g, a, n.pos, "become") { return g.t_never; } if g.ctl_resume >= 0 {
                 if g.ctl_resume == g.t_never || has_defer(a, g.ctl_md) { unsupported(g, n.pos, "become"); return g.t_never; }
                 expect(g, a, src, b.call, g.ctl_resume);
                 consume(g, a, src, b.call);
@@ -496,47 +485,15 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
         },
         ConstFor _ => { error(g, n.pos, "const for is only valid in statement or constructor initializer lists"); return g.t_unit; },
         Defer d => {
-            g.in_defer++; let nm = g.narrowed.len; let dl = defer_begin(g, a, n.pos, d.stmt);   // (it runs at the block's exit: what it narrows is not narrowed here)
+            g.in_defer++; let dp = g.defer_pos; g.defer_pos = n.pos; let nm = g.narrowed.len; let dl = defer_begin(g, a, n.pos, d.stmt);   // (it runs at the block's exit: what it narrows is not narrowed here)
             check(g, a, src, d.stmt, -1);
-            g.in_defer--; g.narrowed.resize(nm); defer_end(g, nm); g.dloops = dl;
+            g.in_defer--; g.defer_pos = dp; g.narrowed.resize(nm); defer_end(g, nm); g.dloops = dl;
             return g.t_unit;
         },
         Match m => { return check_match(g, a, src, e, m.scrutinee, m.arms, want); },
         _ => { unsupported(g, n.pos, "this statement or expression"); return g.t_unit; },
     }
     return g.t_unit;
-}
-
-// Whether a proof block's own statements call runtime_check().
-fn calls_runtime_check(a: hast::Ast&, src: const u8[:], b: i64) -> bool { return runtime_check_call(a, src, b) >= 0; }
-
-// The runtime_check() call among a proof block's own statements, or -1.
-fn runtime_check_call(a: hast::Ast&, src: const u8[:], b: i64) -> i64 {
-    match a.nodes[b].e {
-        Block x => {
-            for i in 0..x.stmts.n {
-                match a.nodes[hast::at(a, x.stmts, i)].e {
-                    Call c => {
-                        let s = hast::at(a, x.stmts, i);
-                        match a.nodes[c.callee].e {
-                            Ident q => { if q.name.parts == 1 && name_text(a, src, q.name.tok) == "runtime_check" { return s; } },
-                            _ => {},
-                        }
-                    },
-                    _ => {},
-                }
-            }
-            if x.tail >= 0 { return runtime_check_call(a, src, x.tail); }
-        },
-        Call c => {
-            match a.nodes[c.callee].e {
-                Ident q => { if q.name.parts == 1 && name_text(a, src, q.name.tok) == "runtime_check" { return b; } },
-                _ => {},
-            }
-        },
-        _ => {},
-    }
-    return -1;
 }
 
 // Whether a loop body has a `break` of its own (not of a nested loop).

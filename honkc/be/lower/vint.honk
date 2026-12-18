@@ -87,9 +87,8 @@ fn uleb_pair(a: i64) -> i64, i64 {
     store_slot(width, k64(1));
     goto_(done);
     start(slow);
-    let bs = slot(8);
-    store_slot(bs, byte);
-    let v, n = uleb_more(address, bs);
+    let v = call1(vint_fn(VI_ULEB_READ), [load_slot(address, be::Ty.I64)]);
+    let n = call1(vint_fn(VI_ULEB_SIZE), [load_slot(address, be::Ty.I64)]);
     store_slot(length, v);
     store_slot(width, n);
     goto_(done);
@@ -103,8 +102,9 @@ fn vint_size(a: i64) -> i64 {
 }
 
 // Helper k (VI_ULEB_SIZE, VI_ULEB_READ or VI_ZIG_READ) on the encoding at
-// address a, inline: a one-byte encoding (below 0x80, §3.6's ULEB128 and
-// zigzag) straight, a longer one by uleb_more's loop.
+// address a, inline: 1-, 2- and 3-byte encodings straight-line without a
+// loop (§3.6's ULEB128 and zigzag), longer ones by uleb_more_from's loop.
+// Zigzag decoding runs once at the join so callers stay compact for inlining.
 fn vint_fast(a: i64, k: i64) -> i64 {
     let as_ = slot(8);
     store_slot(as_, a);
@@ -112,43 +112,79 @@ fn vint_fast(a: i64, k: i64) -> i64 {
     store_slot(bs, resize_int(load_ty(be::Ty.I8, load_slot(as_, be::Ty.I64), 0), be::Ty.I64, false));
     let r = slot(8);
     let one = new_block();
-    let more = new_block();
+    let more1 = new_block();
+    let two = new_block();
+    let more2 = new_block();
+    let three = new_block();
+    let more3 = new_block();
     let done = new_block();
-    branch(icmp(ir::Cond.Ult, load_slot(bs, be::Ty.I64), k64(128)), one, more);
+    branch(icmp(ir::Cond.Ult, load_slot(bs, be::Ty.I64), k64(128)), one, more1);
     start(one);
-    let b = load_slot(bs, be::Ty.I64);
     store_slot(r, if k == VI_ULEB_SIZE {
         k64(1)
-    } else if k == VI_ULEB_READ {
-        b
     } else {
-        bin(ir::Op.Bxor, bin(ir::Op.Ushr, b, k64(1)), bin(ir::Op.Isub, k64(0), bin(ir::Op.Band, b, k64(1))))
+        load_slot(bs, be::Ty.I64)
     });
     goto_(done);
-    start(more);
-    let u, n = uleb_more(as_, bs);
+    start(more1);
+    let b1s = slot(8);
+    store_slot(b1s, resize_int(load_ty(be::Ty.I8, load_slot(as_, be::Ty.I64), 1), be::Ty.I64, false));
+    branch(icmp(ir::Cond.Ult, load_slot(b1s, be::Ty.I64), k64(128)), two, more2);
+    start(two);
+    if k == VI_ULEB_SIZE {
+        store_slot(r, k64(2));
+    } else {
+        let u2 = bin(ir::Op.Bor, bin(ir::Op.Band, load_slot(bs, be::Ty.I64), k64(0x7f)), bin(ir::Op.Ishl, load_slot(b1s, be::Ty.I64), k64(7)));
+        store_slot(r, u2);
+    }
+    goto_(done);
+    start(more2);
+    let b2s = slot(8);
+    store_slot(b2s, resize_int(load_ty(be::Ty.I8, load_slot(as_, be::Ty.I64), 2), be::Ty.I64, false));
+    let u1s = slot(8);
+    if k != VI_ULEB_SIZE {
+        let u1 = bin(ir::Op.Bor, bin(ir::Op.Band, load_slot(bs, be::Ty.I64), k64(0x7f)), bin(ir::Op.Ishl, bin(ir::Op.Band, load_slot(b1s, be::Ty.I64), k64(0x7f)), k64(7)));
+        store_slot(u1s, u1);
+    }
+    branch(icmp(ir::Cond.Ult, load_slot(b2s, be::Ty.I64), k64(128)), three, more3);
+    start(three);
+    if k == VI_ULEB_SIZE {
+        store_slot(r, k64(3));
+    } else {
+        let u3 = bin(ir::Op.Bor, load_slot(u1s, be::Ty.I64), bin(ir::Op.Ishl, load_slot(b2s, be::Ty.I64), k64(14)));
+        store_slot(r, u3);
+    }
+    goto_(done);
+    start(more3);
+    let u0 = if k == VI_ULEB_SIZE {
+        k64(0)
+    } else {
+        bin(ir::Op.Bor, load_slot(u1s, be::Ty.I64), bin(ir::Op.Ishl, bin(ir::Op.Band, load_slot(b2s, be::Ty.I64), k64(0x7f)), k64(14)))
+    };
+    let u, n = uleb_more_from(as_, u0, 3, 21);
     store_slot(r, if k == VI_ULEB_SIZE {
         n
-    } else if k == VI_ULEB_READ {
-        u
     } else {
-        bin(ir::Op.Bxor, bin(ir::Op.Ushr, u, k64(1)), bin(ir::Op.Isub, k64(0), bin(ir::Op.Band, u, k64(1))))
+        u
     });
     goto_(done);
     start(done);
-    return load_slot(r, be::Ty.I64);
+    let out = load_slot(r, be::Ty.I64);
+    if k == VI_ZIG_READ {
+        return bin(ir::Op.Bxor, bin(ir::Op.Ushr, out, k64(1)), bin(ir::Op.Isub, k64(0), bin(ir::Op.Band, out, k64(1))));
+    }
+    return out;
 }
 
-// The ULEB128 at the address in slot as_, whose first byte (in slot bs)
-// is 0x80 or more, read a byte at a time as vint_body's helper does: its
-// value and its byte count.
-fn uleb_more(as_: i64, bs: i64) -> i64, i64 {
+// The ULEB128 at the address in slot as_, continuing from byte index off
+// with accumulated value u0 and shift sh0: its value and its byte count.
+fn uleb_more_from(as_: i64, u0: i64, off: i64, sh0: i64) -> i64, i64 {
     let q = slot(8);
-    store_slot(q, addr_off(load_slot(as_, be::Ty.I64), 1));
+    store_slot(q, addr_off(load_slot(as_, be::Ty.I64), off));
     let v = slot(8);
-    store_slot(v, bin(ir::Op.Band, load_slot(bs, be::Ty.I64), k64(0x7f)));
+    store_slot(v, u0);
     let sh = slot(8);
-    store_slot(sh, k64(7));
+    store_slot(sh, k64(sh0));
     let head = new_block();
     let done = new_block();
     start(head);
@@ -167,15 +203,33 @@ fn uleb_more(as_: i64, bs: i64) -> i64, i64 {
 // in slot stk, and moves the top past it.
 fn vint_push(v: i64, stk: i64) {
     // Zigzagged (§3.6), then written seven bits a byte, low first, inline:
-    // no call per varint.
+    // 1- and 2-byte encodings straight-line, longer ones by loop.
     let vs = slot(8);
     store_slot(vs, v);
     let zv = load_slot(vs, be::Ty.I64);
     let zs = slot(8);
     store_slot(zs, bin(ir::Op.Bxor, bin(ir::Op.Ishl, zv, k64(1)), bin(ir::Op.Sshr, zv, k64(63))));
+    let one = new_block();
+    let chk2 = new_block();
+    let two = new_block();
     let head = new_block();
     let more = new_block();
     let last = new_block();
+    let done = new_block();
+    branch(icmp(ir::Cond.Ult, load_slot(zs, be::Ty.I64), k64(128)), one, chk2);
+    start(one);
+    store_v(resize_int(load_slot(zs, be::Ty.I64), be::Ty.I8, false), top_at(stk), 0);
+    bump(stk, k64(1));
+    goto_(done);
+    start(chk2);
+    branch(icmp(ir::Cond.Ult, load_slot(zs, be::Ty.I64), k64(16384)), two, head);
+    start(two);
+    let z2 = load_slot(zs, be::Ty.I64);
+    let p2 = top_at(stk);
+    store_v(resize_int(bin(ir::Op.Bor, bin(ir::Op.Band, z2, k64(127)), k64(128)), be::Ty.I8, false), p2, 0);
+    store_v(resize_int(bin(ir::Op.Ushr, z2, k64(7)), be::Ty.I8, false), p2, 1);
+    bump(stk, k64(2));
+    goto_(done);
     start(head);
     branch(icmp(ir::Cond.Uge, load_slot(zs, be::Ty.I64), k64(128)), more, last);
     start(more);
@@ -187,6 +241,8 @@ fn vint_push(v: i64, stk: i64) {
     start(last);
     store_v(resize_int(load_slot(zs, be::Ty.I64), be::Ty.I8, false), top_at(stk), 0);
     bump(stk, k64(1));
+    goto_(done);
+    start(done);
 }
 
 // The bodies of the helpers the module calls.
@@ -345,6 +401,40 @@ fn vprefix_set(h: i64, v: i64, stk: i64) {
     store_v(bin(ir::Op.Iadd, load_slot(ts, be::Ty.I64), load_slot(bytes, be::Ty.I64)), load_slot(stk, be::Ty.I64), 0);
     goto_(done);
     start(done);
+    rt_call("gs_ir_memcpy", [load_slot(hs, be::Ty.I64), slot_addr(tmp), load_slot(kn, be::Ty.I64)], 0);
+    goto_(fin);
+    start(fin);
+}
+
+// Patches a fresh 1-byte reserved T[varint] prefix at h to length v:
+// below 0x80 stores the byte directly; else encodes ULEB128 and shifts
+// the elements at h + 1 up to h + kn.
+fn vprefix_patch_fresh(h: i64, v: i64, stk: i64) {
+    let hs = slot(8);
+    store_slot(hs, h);
+    let vs = slot(8);
+    store_slot(vs, v);
+    let small = new_block();
+    let other = new_block();
+    let fin = new_block();
+    branch(icmp(ir::Cond.Ult, load_slot(vs, be::Ty.I64), k64(128)), small, other);
+    start(small);
+    store_v(resize_int(load_slot(vs, be::Ty.I64), be::Ty.I8, false), load_slot(hs, be::Ty.I64), 0);
+    goto_(fin);
+    start(other);
+    let tmp = slot(16);
+    let kn = slot(8);
+    store_slot(kn, call1(vint_fn(VI_ULEB_WRITE), [slot_addr(tmp), load_slot(vs, be::Ty.I64)]));
+    let from = bin(ir::Op.Iadd, load_slot(hs, be::Ty.I64), k64(1));
+    let fs = slot(8);
+    store_slot(fs, from);
+    let bytes = slot(8);
+    store_slot(bytes, bin(ir::Op.Isub, top_of(load_slot(stk, be::Ty.I64)), load_slot(fs, be::Ty.I64)));
+    let to = bin(ir::Op.Iadd, load_slot(hs, be::Ty.I64), load_slot(kn, be::Ty.I64));
+    let ts = slot(8);
+    store_slot(ts, to);
+    rt_call("gs_ir_memcpy", [load_slot(ts, be::Ty.I64), load_slot(fs, be::Ty.I64), load_slot(bytes, be::Ty.I64)], 0);
+    store_v(bin(ir::Op.Iadd, load_slot(ts, be::Ty.I64), load_slot(bytes, be::Ty.I64)), load_slot(stk, be::Ty.I64), 0);
     rt_call("gs_ir_memcpy", [load_slot(hs, be::Ty.I64), slot_addr(tmp), load_slot(kn, be::Ty.I64)], 0);
     goto_(fin);
     start(fin);

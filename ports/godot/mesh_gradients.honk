@@ -1,22 +1,67 @@
 // Interpolation planes for mobile's screen-space roughness limiter.
 namespace spatial;
 import .mesh_light_bounds;
+import .billboard;
 import .gradient;
 import math;
 
-struct MeshVertex { point: f32[3], slot: u32, uv: f32[2], color: u8[4], normal: f32[3] }
+struct MeshVertex { point: f32[3], slot: u32, uv: f32[2], color: u8[4], normal: f32[3], uv2: f32[2], tangent: f32[4] }
 root struct SurfaceBatch {
+    fog: Fog = Fog {}, camera: Transform3D = Transform3D {}, z_far: f32 = 4000,
+    ambient: f32[3] = [0; 3],
     data: f32[4][>..] = [],
     lights: LightTarget[>..] = [],
     textures: i64[>..] = [],
+    linear_textures: i64[>..] = [],
     table: i64 = -1,
     vertices: MeshVertex[>..] = [],
     indices: u32[>..] = [],
     projection: Projection = Projection {},
     viewport: f32[2] = [0; 2],
+    fog_lights: f32[4][>..] = [], sky_suns: i64 = 0,
+    sky: f32[4] = [0; 4], mist: f32[4] = [0; 4],
 }
 
-struct PlaneSample { clip: f32[3], normal: f32[3] }
+struct PlaneSample {
+    clip: f32[3], normal: f32[3], tangent: f32[3], binormal: f32[3], uv: f32[3], uv2: f32[3] = [0; 3],
+}
+
+verified(abortfree) fn secondary_uv(data: const f32[4][:], slot: u32, mode: u32, uv: f32[2]) -> f32[2] / {} {
+    if (mode & 4096u32) == 0u32 {
+        return uv;
+    }
+    let index = if (mode & 128u32) != 0u32 {
+        slot + 12u32
+    } else {
+        slot + 9u32
+    };
+    let t = texel(data, index);
+    [uv[0] * t[0] + t[2], uv[1] * t[1] + t[3]]
+}
+
+verified(abortfree) fn frame_axis(v: f32[3]) -> f32[3] / {} {
+    unit_vector(v[0], v[1], v[2], false)
+}
+
+// Form the binormal before applying the normal matrix. Crossing the
+// transformed axes instead would change the result under a reflection.
+verified(abortfree) fn tangent_frame(data: const f32[4][:], slot: u32, normal: f32[3], tangent: f32[4],
+    facing: bool, billboard_axes: Basis) -> Basis / {} {
+    var axes = billboard_axes;
+    if !facing {
+        let x = texel(data, slot + 7u32);
+        let y = texel(data, slot + 8u32);
+        let z = texel(data, slot + 9u32);
+        axes = transpose(Basis { x: [x[0], x[1], x[2]], y: [y[0], y[1], y[2]], z: [z[0], z[1], z[2]] });
+    }
+    let t = [tangent[0], tangent[1], tangent[2]];
+    let b = mul(frame_axis(cross(normal, t)), tangent[3]);
+    Basis { x: frame_axis(direction(axes, t)), y: frame_axis(direction(axes, b)), z: frame_axis(direction(axes, normal)) }
+}
+
+fn rounded_axis(v: f32[3]) -> f32[3] / {} {
+    [canvas::half_coord(v[0]), canvas::half_coord(v[1]), canvas::half_coord(v[2])]
+}
 
 fn sample_vertex(data: const f32[4][:], slot: i64, v: MeshVertex, c: Compression, m: Projection)
     -> PlaneSample / { canvas::TransformMath } {
@@ -33,9 +78,40 @@ fn sample_vertex(data: const f32[4][:], slot: i64, v: MeshVertex, c: Compression
         q[i] = dot([row[0], row[1], row[2]], p) + row[3];
         normal[i] = dot([axis[0], axis[1], axis[2]], v.normal);
     }
+    var axes = Basis {};
+    var facing = false;
+    var frames: f32[2] = [1; 2];
+    if (v.slot & 0x20000000u32) != 0u32 {
+        let adjusted = material_vertex(data, slot as! u32, v.slot, m, p, v.normal);
+        q = adjusted.point;
+        frames = adjusted.frames;
+        facing = adjusted.billboard;
+        axes = adjusted.normal_axes;
+        if adjusted.billboard {
+            normal = adjusted.normal;
+        }
+    }
     let clip: f32[3] = [m.x[0] * q[0] + m.z[0] * q[2], m.y[1] * q[1] + m.z[1] * q[2], m.z[3] * q[2] + m.w[3]];
-    let n = normalize(normal);
-    PlaneSample { clip: clip, normal: [canvas::half_coord(n[0]), canvas::half_coord(n[1]), canvas::half_coord(n[2])] }
+    var sample = PlaneSample { clip: clip, normal: rounded_axis(normalize(normal)), tangent: [0; 3], binormal: [0; 3], uv: [0; 3] };
+    let image = data[slot + 5] by runtime_check();
+    if ((image[3] as! u32) & 32768u32) != 0u32 {
+        let basis = tangent_frame(data, slot as! u32, v.normal, v.tangent, facing, axes);
+        sample.normal = rounded_axis(basis.z);
+        sample.tangent = rounded_axis(basis.x);
+        sample.binormal = rounded_axis(basis.y);
+        let transform = data[slot + 4] by runtime_check();
+        let s = c.uv_scale;
+        var uv = v.uv;
+        var uv2 = v.uv2;
+        if c.enabled && (s[0] != 0 || s[1] != 0 || s[2] != 0 || s[3] != 0) {
+            uv = [(uv[0] - 0.5f32) * s[0], (uv[1] - 0.5f32) * s[1]];
+            uv2 = [(uv2[0] - 0.5f32) * s[2], (uv2[1] - 0.5f32) * s[3]];
+        }
+        let secondary = secondary_uv(data, slot as! u32, image[3] as! u32, uv2);
+        sample.uv2 = [secondary[0], secondary[1], 0];
+        sample.uv = [(uv[0] * transform[0] + transform[2]) / frames[0], (uv[1] * transform[1] + transform[3]) / frames[1], 0];
+    }
+    sample
 }
 
 fn normal_slope(a: f32[3], b: f32[3], c: f32[3], x: f32, y: f32, z: f32, scale: f32) -> f32[4] / {} {
@@ -45,8 +121,8 @@ fn normal_slope(a: f32[3], b: f32[3], c: f32[3], x: f32, y: f32, z: f32, scale: 
 
 // Invert the three columns (clip x, clip y, clip w) to differentiate
 // the barycentric weights. Each slope holds d(N/w) and d(1/w) per pixel.
-// Flat triangles keep their original shared vertices and slot.
-fn prepare_gradients(batch: SurfaceBatch&, from: i64, slot: i64, compression: Compression) -> bool / { canvas::TransformMath } {
+// Even a flat triangle can have a varying normal map.
+fn prepare_gradients(batch: SurfaceBatch&, from: i64, slot: i64, compression: Compression, mapped: bool) -> bool / { canvas::TransformMath } {
     let size = batch.viewport;
     if size[0] == 0 || size[1] == 0 {
         return true;
@@ -57,7 +133,7 @@ fn prepare_gradients(batch: SurfaceBatch&, from: i64, slot: i64, compression: Co
         let a = batch.vertices[batch.indices[index]] by runtime_check();
         let b = batch.vertices[batch.indices[index + 1]] by runtime_check();
         let c = batch.vertices[batch.indices[index + 2]] by runtime_check();
-        if a.normal == b.normal && b.normal == c.normal {
+        if !mapped && a.normal == b.normal && b.normal == c.normal {
             continue;
         }
         let p = sample_vertex(batch.data, slot, a, compression, batch.projection);
@@ -70,15 +146,30 @@ fn prepare_gradients(batch: SurfaceBatch&, from: i64, slot: i64, compression: Co
         if det == 0 || !is_finite(det) {
             continue;
         }
-        if batch.data.len > 8388605 || batch.vertices.len > 0xfffffffc {
+        let rows = if mapped {
+            9
+        } else {
+            3
+        };
+        if batch.data.len > 8388608 - rows || batch.vertices.len > 0xfffffffc {
             return false;
         }
-        // Bit 30 indicates an indirect slot. Bit 31 retains compression.
-        let key = (a.slot & 0x80000000u32) | 0x40000000u32 | (batch.data.len as! u32);
+        // Preserve compression, vertex options and the growth sign.
+        let key = (a.slot & 0xb0000000u32) | 0x40000000u32 | (batch.data.len as! u32);
         batch.data.push([slot, size[0], size[1], 0]);
         for j in 0..2 {
             let scale = 2.0f32 / (size[j] * det);
             batch.data.push(normal_slope(p.normal, q.normal, r.normal, u[j], v[j], w[j], scale));
+        }
+        if mapped {
+            for j in 0..2 {
+                let scale = 2.0f32 / (size[j] * det);
+                batch.data.push(normal_slope(p.tangent, q.tangent, r.tangent, u[j], v[j], w[j], scale));
+                batch.data.push(normal_slope(p.binormal, q.binormal, r.binormal, u[j], v[j], w[j], scale));
+                let uv = normal_slope(p.uv, q.uv, r.uv, u[j], v[j], w[j], scale);
+                let uv2 = normal_slope(p.uv2, q.uv2, r.uv2, u[j], v[j], w[j], scale);
+                batch.data.push([uv[0], uv[1], uv2[0], uv2[1]]);
+            }
         }
         for j in 0..3 {
             var copy = batch.vertices[batch.indices[index + j]] by runtime_check();

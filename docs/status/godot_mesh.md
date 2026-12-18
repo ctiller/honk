@@ -11,7 +11,7 @@ uses `graphics::Graphics`.
 
 ## Surfaces
 
-Create a scene-local [ArrayMesh](../../ports/godot/mesh_render.honk) with
+Create a scene-local [ArrayMesh](../../ports/godot/mesh_surfaces.honk) with
 `spatial::add_mesh(scene, points, indices)` for indexed positions or
 `spatial::add_mesh_from_arrays(scene, arrays)` for a `MeshArrays` surface.
 Use finite local xyz positions and zero-based u32 triangle indices.
@@ -27,8 +27,8 @@ This replaces the settings on all surfaces. Mesh ID -1 clears the mesh.
 `spatial::render_scene` uses the [active camera](godot_3d.md#camera3d)
 and draws attached, visible instances with clockwise fronts and shared
 reverse depth. [Render layers](godot_lighting.md#render-layers) control
-camera visibility and which lights reach each instance. The renderer
-clears to transparent black even without a camera.
+camera visibility and which lights reach each instance. The default
+[background](godot_environment.md) is transparent black.
 Each surface uses an opaque material. Direct instances default to unshaded.
 
 Set `visibility_range_begin` and `visibility_range_end` on a MeshInstance3D
@@ -42,16 +42,17 @@ With `visibility_range_fade_mode = 0` (`RangeFade.Disabled`), positive
 margins narrow the interval for entry and widen it for exit. The scene
 tree keeps this history for one viewport. Changing the mesh's layer
 mask resets its history. Reassigning the same mask preserves it.
-Modes 1 and 2 (`SelfFade`
-and `Dependencies`) use the wider interval even on entry. Mobile draws
-the mesh opaquely. Visibility parents and transparency fades are unsupported.
+Modes 1 and 2 (`SelfFade` and `Dependencies`) use the wider interval
+even on entry. Mobile draws the mesh opaquely. Use
+[visibility parents](godot_3d.md#visibility-parents) to switch levels of detail.
 Rounding of transformed bounds can shift the transition near a limit.
 
 [`spatial::add_primitive`](../../ports/godot/primitive_mesh.honk) and the
 [loader](../../ports/godot/mesh_text.honk) support BoxMesh, PlaneMesh,
-QuadMesh, SphereMesh, CylinderMesh and CapsuleMesh. The limit is 1,048,576
+QuadMesh, SphereMesh, CylinderMesh, CapsuleMesh,
+[TorusMesh and PrismMesh](godot_primitives.md). The limit is 1,048,576
 positions per primitive and per packed instance, counting shared meshes once.
-Use nonnegative subdivisions and at least four radial segments. Spheres
+Use nonnegative subdivisions and at least four `radial_segments`. Spheres
 need positive radius and rings. Capsule height must cover the diameter.
 Text assignments adjust the other dimension in order.
 
@@ -70,7 +71,7 @@ flag. Use ResourceSaver field types, finite positions and UVs, and
 PackedByteArray data with bytes in [0, 255] or valid base64. Repeated
 integer fields and buffers take their last value. Indices are 16-bit through 65,536
 positions per surface and 32-bit above that. Custom channels, skinning,
-blend shapes, levels of detail and bounds-based culling are unsupported.
+blend shapes and per-surface index levels of detail are unsupported.
 Use `spatial::surface_count`, `spatial::surface_get_name`
 and the optional final surface index of `surface_get_arrays` to inspect a mesh.
 
@@ -90,7 +91,7 @@ UV scales. Rotations near quantization boundaries may round differently.
 
 ## Materials
 
-Active StandardMaterial3D resources can use unshaded (`shading_mode = 0`)
+StandardMaterial3D and ORMMaterial3D support unshaded (`shading_mode = 0`)
 or per-pixel lighting (`shading_mode = 1`). Use normalized albedo and
 disabled transparency. Lit surfaces need normals. A missing material
 selects [mobile's gray fallback](godot_lighting.md#shading).
@@ -108,7 +109,7 @@ Set `albedo_texture` to a single-level RGBA8 PNG or `null`.
 The defaults are 3 and `texture_repeat = true`. Disabling repeat clamps
 to edges. The x and y components of `uv1_scale` and `uv1_offset` apply
 to primary UVs before perspective interpolation. Position-only meshes
-start at UV (0, 0). Opaque materials ignore texture and tint alpha.
+start at UV (0, 0). Opaque surfaces ignore base albedo and tint alpha.
 
 `vertex_color_use_as_albedo` multiplies texture and tint by interpolated
 vertex RGB. Missing colors default to white. `vertex_color_is_srgb`
@@ -120,35 +121,41 @@ sRGB texels. Shared textures, transforms, materials, normal gradients and the co
 must fit together in 128 MiB. Atlas views, HDR, mipmap generation,
 anisotropy and live material edits are unsupported.
 
-See [3D lighting](godot_lighting.md) for DirectionalLight3D, OmniLight3D,
-SpotLight3D, emission, view limits and device precision.
+See [material and normal maps](godot_maps.md), [clearcoat](godot_clearcoat.md),
+[3D lighting](godot_lighting.md) and
+[vertex transforms](godot_lighting.md#vertex-transforms).
 
 ## Comparison
 
 ```powershell
-py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-godot.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
+py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-graphics-pipe.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
 ```
 
 The [mesh comparison](../../ports/godot/mesh_3d_fingerprint.py) uses Godot
 4.7.2 mobile, `honkc --trust=unverified` and `spirv-val` on Windows x64.
 On Intel Iris Xe and GeForce RTX 4090 Laptop at `-O0`, `-O1` and `-O2`,
-2,187 programmatic surface readbacks and 595 packed scene traces matched
-exactly. Traces include surface names and arrays, shared mesh IDs, active
-albedo RGB, culling and a flag for the built-in fallback. Of 987 offscreen
-48×32 RGBA8 frames, 947 matched exactly on Iris Xe and 948 on GeForce.
-All 70 [render layer scenes](../../ports/godot/layer_cases.py) matched
-exactly, including cameras and lights using the high mask bits.
-All 99 [light selection cases](../../ports/godot/budget_cases.py)
-matched exactly, including two instances of a shared mesh lit by
-different lights and scenes with 257 local lights of one type.
-All 126 [distance cases](../../ports/godot/distance_cases.py) matched
-exactly, including off-axis lights, zero-length fades, layer edits and camera walks
-that revisit the same visibility margin from both directions.
-Fourteen scenes use [Godot-saved meshes](../../ports/godot/save_mesh_cases.gd),
+2,187 surface readbacks and 2,825 packed scene traces matched exactly.
+Traces include surface names and arrays, shared mesh IDs, active albedo RGB,
+culling and a fallback flag. Of 3,217 offscreen 48×32 RGBA8 frames,
+3,073 matched exactly on Iris Xe and 3,082 on GeForce, including all
+[563 fog and sun](godot_fog.md#comparison) and
+[120 torus and prism](godot_primitives.md#comparison) cases.
+See [material, normal and detail maps](godot_maps.md#comparison),
+[rim and backlight results](godot_diffuse.md#comparison)
+[clearcoat](godot_clearcoat.md#comparison)
+and [environments](godot_environment.md#comparison).
+The filtered midtone frame and all 174 [emission cases](../../ports/godot/emission_cases.py)
+matched exactly, including both UV sets and a 256-code grayscale ramp
+with nearest and bilinear filtering at 27 energy levels.
+Both devices matched all 236 [vertex transform and bounds cases](../../ports/godot/billboard_cases.py),
+161 [visibility parent frames](../../ports/godot/visibility_cases.py),
+70 [render layer scenes](../../ports/godot/layer_cases.py),
+99 [light selection cases](../../ports/godot/budget_cases.py)
+and 126 [distance cases](../../ports/godot/distance_cases.py).
+37 scenes use [Godot-saved meshes](../../ports/godot/save_mesh_cases.gd),
 including [mixed compression, repeated dictionary keys and indices 65,535
 and 65,536](../../ports/godot/saved_cases.py).
-The filtered midtone frame also matched exactly on Iris Xe. GeForce
-differed by one code in 610 RGB channels. In four additional curved
+In four curved
 [directional lighting cases](../../ports/godot/directional_cases.py),
 123 RGB channels on Iris Xe and 180 on GeForce differed by one code.
 Of 51 [positional light cases](../../ports/godot/local_light_cases.py),

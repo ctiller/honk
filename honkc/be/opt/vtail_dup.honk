@@ -1,0 +1,460 @@
+// Validator for tail_dup.honk.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import .util;
+import .vsnap;
+import .rotate;
+import .vrotate;
+import .tail_dup;
+
+fn tdup_inst_eq(f: i64, s: Snap&, k: i64, ni: i64, os: i64, og: i64, vmap: const i64[:]) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let x = ir::Ir::insts()[ni];
+    let o = s.recs[k];
+    if x.op != o.op || x.ty != o.ty || x.cc != o.cc || x.size != o.size || x.signed != o.signed
+        || x.imm != o.imm || !ref_shifted_eq(fr, x.op, x.ref, o.ref, os, og) || x.facts >= 0
+        || x.results.n != s.rstart[k + 1] - s.rstart[k] || x.args.n != o.args.n {
+        return false;
+    }
+    for j in 0..o.args.n {
+        let olv = s.ops[s.ostart[k] + j];
+        let want = if olv >= 0 && olv < vmap.len && vmap[olv] >= 0 {
+            vmap[olv]
+        } else {
+            olv
+        };
+        if ir::at(x.args, j) - fr.vbase != want {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn tdup_tail_eq(f: i64, s: Snap&, sp: i64, ob: i64, os: i64, og: i64, start_ins: i64, vmap: i64[>..<]&) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let sb_s = s.bstart[sp];
+    let sb_e = s.bstart[sp + 1];
+    let stk = sb_e - 1;
+    var ins = start_ins;
+    var empty_arr: i64[>..<] = [];
+    for k in sb_s..stk {
+        if ins < 0 || !tdup_inst_eq(f, s, k, ins, os, og, vmap) {
+            return false;
+        }
+        if s.rstart[k + 1] - s.rstart[k] == 1 {
+            vmap[s.res[s.rstart[k]]] = ir::at(ir::Ir::insts()[ins].results, 0) - fr.vbase;
+        }
+        ins = ir::Ir::insts()[ins].next;
+    }
+    if ins < 0 || ir::Ir::insts()[ins].next >= 0 {
+        return false;
+    }
+    let tx = ir::Ir::insts()[ins];
+    let ot = s.recs[stk];
+    if tx.op != ot.op || tx.args.n != ot.args.n
+        || tx.calls.n != s.cstart[stk + 1] - s.cstart[stk] {
+        return false;
+    }
+    for j in 0..tx.args.n {
+        let olv = s.ops[s.ostart[stk] + j];
+        let want = if olv >= 0 && olv < vmap.len && vmap[olv] >= 0 {
+            vmap[olv]
+        } else {
+            olv
+        };
+        if ir::at(tx.args, j) - fr.vbase != want {
+            return false;
+        }
+    }
+    for j in 0..tx.calls.n {
+        let cq = s.cstart[stk] + j;
+        let dl = s.cdest[cq] - ob;
+        if !rot_call_eq(f, s, ir::Ir::calls()[tx.calls.first + j], dl, stk, j, 0, empty_arr, empty_arr, empty_arr, vmap, empty_arr) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The validator (per compilation): 0 if f is s with the witnessed tail
+// duplication applied cleanly, else > 0.
+fn tail_dup_check(f: i64, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
+    if wit.len == 0 {
+        return 0;
+    }
+    if wit.len < 9 {
+        return 1;
+    }
+    let fr = ir::Ir::funcs()[f];
+    let ob = wit[0];
+    let os = wit[1];
+    let og = wit[2];
+    let kind = wit[3];
+    let l1l = wit[4];
+    let trap_l = wit[5];
+    let l2_l = wit[6];
+    let npreds = wit[7];
+    if (kind != 1 && kind != 2 && kind != 3) || l1l < 0 || l1l >= s.pos.len || s.pos[l1l] <= 0
+        || npreds < 1 || npreds > TDUP_MAX_PREDS || (kind != 3 && npreds < 2)
+        || (kind == 3 && trap_l != 0 && trap_l != 1) || (kind == 3 && npreds < 2 && trap_l == 0) {
+        return 1;
+    }
+    let nc = if kind == 2 {
+        npreds
+    } else {
+        0
+    };
+    if wit.len < 9 + nc {
+        return 1;
+    }
+    var l2_clones: i64[>..<] = [];
+    for j in 0..nc {
+        l2_clones.push(wit[8 + j]);
+    }
+    let ntv = wit[8 + nc];
+    if ntv < 0 || wit.len != 9 + nc + 2 * ntv {
+        return 1;
+    }
+    var trap_vals: i64[>..<] = [];
+    var trap_params: i64[>..<] = [];
+    for j in 0..ntv {
+        trap_vals.push(wit[9 + nc + j]);
+        trap_params.push(wit[9 + nc + ntv + j]);
+    }
+    let keep_l1 = kind == 3 && trap_l == 1;
+    let dropped = if kind == 2 {
+        2
+    } else if keep_l1 {
+        0
+    } else {
+        1
+    };
+    if fr.layout.n != s.blocks.len - dropped + nc {
+        return 1;
+    }
+    for j in 0..nc {
+        if ir::at(fr.layout, s.blocks.len - dropped + j) != l2_clones[j] + fr.bbase {
+            return 1;
+        }
+    }
+    let p1 = s.pos[l1l];
+    let b1s = s.bstart[p1];
+    let b1e = s.bstart[p1 + 1];
+    let m = s.pstart[p1 + 1] - s.pstart[p1];
+    if b1e <= b1s || m > TDUP_MAX_PARAMS {
+        return 1;
+    }
+    var l1defs: bool[>..<] = [];
+    l1defs.resize(s.nvals, false);
+    for j in 0..m {
+        l1defs[s.params[s.pstart[p1] + j]] = true;
+    }
+    var l2defs: bool[>..<] = [];
+    l2defs.resize(s.nvals, false);
+    var t1k = b1e - 1;
+    if kind == 1 {
+        if b1e - b1s - 1 > TDUP_MAX_INSTS || (s.recs[t1k].op != ir::Op.Jump && s.recs[t1k].op != ir::Op.Brif) {
+            return 1;
+        }
+        for c in s.cstart[t1k]..s.cstart[t1k + 1] {
+            if s.cdest[c] - ob == l1l {
+                return 1;
+            }
+        }
+        for k in b1s..t1k {
+            if !tdup_pure_ok(s.recs[k]) || s.rstart[k + 1] - s.rstart[k] != 1 {
+                return 1;
+            }
+            l1defs[s.res[s.rstart[k]]] = true;
+        }
+    } else if kind == 3 {
+        if b1e - b1s - 1 > TDUP_RET_MAX_INSTS || s.recs[t1k].op != ir::Op.Return {
+            return 1;
+        }
+        for k in b1s..t1k {
+            let rk = s.recs[k];
+            let nr = s.rstart[k + 1] - s.rstart[k];
+            if !tdup_ret_inst_ok(rk) || nr != (if rk.op == ir::Op.Store {
+                0
+            } else {
+                1
+            }) {
+                return 1;
+            }
+            if nr == 1 {
+                l1defs[s.res[s.rstart[k]]] = true;
+            }
+        }
+    } else {
+        if b1e - b1s != 2 || trap_l < 0 || l2_l < 0 || trap_l >= s.pos.len || l2_l >= s.pos.len
+            || trap_l == l1l || l2_l == l1l || trap_l == l2_l || s.pos[trap_l] < 0 || s.pos[l2_l] < 0 {
+            return 1;
+        }
+        let ok0 = s.recs[b1s];
+        if !ir::is_overflow(ok0.op) || s.rstart[b1s + 1] - s.rstart[b1s] != 2 || s.recs[t1k].op != ir::Op.Brif
+            || s.cstart[t1k + 1] - s.cstart[t1k] != 2 || s.ops[s.ostart[t1k]] != s.res[s.rstart[b1s] + 1] {
+            return 1;
+        }
+        let tcq = s.cstart[t1k];
+        if s.cdest[tcq] - ob != trap_l || s.cdest[tcq + 1] - ob != l2_l
+            || s.cn[tcq] != 0 || s.cn[tcq + 1] != 0 {
+            return 1;
+        }
+        l1defs[s.res[s.rstart[b1s]]] = true;
+        l1defs[s.res[s.rstart[b1s] + 1]] = true;
+        let pt = s.pos[trap_l];
+        let p2 = s.pos[l2_l];
+        if s.pstart[pt + 1] != s.pstart[pt] || s.pstart[p2 + 1] != s.pstart[p2]
+            || s.bstart[pt + 1] <= s.bstart[pt] || s.recs[s.bstart[pt + 1] - 1].op != ir::Op.Trap {
+            return 1;
+        }
+        let b2s = s.bstart[p2];
+        let b2e = s.bstart[p2 + 1];
+        if b2e <= b2s || b2e - b2s - 1 > TDUP_MAX_INSTS {
+            return 1;
+        }
+        let t2k = b2e - 1;
+        if s.recs[t2k].op != ir::Op.Jump && s.recs[t2k].op != ir::Op.Brif && s.recs[t2k].op != ir::Op.Return {
+            return 1;
+        }
+        for c in s.cstart[t2k]..s.cstart[t2k + 1] {
+            let dl = s.cdest[c] - ob;
+            if dl == l1l || dl == l2_l || dl == trap_l {
+                return 1;
+            }
+        }
+        for k in b2s..t2k {
+            if !tdup_pure_ok(s.recs[k]) || s.rstart[k + 1] - s.rstart[k] != 1 {
+                return 1;
+            }
+            l2defs[s.res[s.rstart[k]]] = true;
+        }
+    }
+    var is_pred: i64[>..<] = [];
+    is_pred.resize(s.pos.len, -1);
+    var pcount = 0;
+    var other_preds = 0;
+    var np_trap = 0;
+    var np_l2 = 0;
+    for p in 0..s.blocks.len {
+        let bl = s.blocks[p] - ob;
+        if bl == l1l {
+            continue;
+        }
+        for k in s.bstart[p]..s.bstart[p + 1] {
+            for j in s.ostart[k]..s.ostart[k + 1] {
+                let lv = s.ops[j];
+                if lv >= 0 && lv < s.nvals {
+                    if l2defs[lv] && bl != l2_l {
+                        return 1;
+                    }
+                    if l1defs[lv] && !(kind == 2 && (bl == trap_l || bl == l2_l)) {
+                        return 1;
+                    }
+                }
+            }
+            for c in s.cstart[k]..s.cstart[k + 1] {
+                let dl = s.cdest[c] - ob;
+                if kind == 2 && dl == trap_l {
+                    np_trap += 1;
+                }
+                if kind == 2 && dl == l2_l {
+                    np_l2 += 1;
+                }
+                if dl == l1l {
+                    if kind == 3 {
+                        if s.recs[k].op == ir::Op.Jump && s.cstart[k + 1] - s.cstart[k] == 1 && s.cn[c] == m {
+                            is_pred[bl] = pcount;
+                            pcount += 1;
+                        } else {
+                            other_preds += 1;
+                        }
+                    } else {
+                        if s.recs[k].op != ir::Op.Jump || s.cstart[k + 1] - s.cstart[k] != 1
+                            || s.cn[c] != m || bl == l2_l || bl == trap_l {
+                            return 1;
+                        }
+                        is_pred[bl] = pcount;
+                        pcount += 1;
+                    }
+                }
+            }
+        }
+    }
+    if pcount != npreds || np_trap != 0 || np_l2 != 0 || (kind == 3 && (other_preds > 0) != keep_l1) {
+        return 1;
+    }
+    var tsub: i64[>..<] = [];
+    tsub.resize(s.nvals, -1);
+    for j in 0..ntv {
+        if trap_vals[j] < 0 || trap_vals[j] >= s.nvals || !l1defs[trap_vals[j]] {
+            return 1;
+        }
+        tsub[trap_vals[j]] = trap_params[j];
+    }
+    var bad = 0;
+    var li = 0;
+    for p in 0..s.blocks.len {
+        let bl = s.blocks[p] - ob;
+        if (bl == l1l && !keep_l1) || (kind == 2 && bl == l2_l) {
+            continue;
+        }
+        let b = bl + fr.bbase;
+        if ir::at(fr.layout, li) != b {
+            return bad + 1;
+        }
+        li += 1;
+        let bp = ir::Ir::blocks()[b].params;
+        let on = s.pstart[p + 1] - s.pstart[p];
+        if kind == 2 && bl == trap_l {
+            if bp.n != ntv {
+                return bad + 1;
+            }
+            for j in 0..ntv {
+                let pv = ir::at(bp, j);
+                if pv - fr.vbase != trap_params[j] || ir::Ir::values()[pv].facts >= 0
+                    || ir::ty_of(pv) != ir::ty_of(trap_vals[j] + fr.vbase) {
+                    bad += 1;
+                }
+            }
+        } else {
+            if bp.n != on {
+                return bad + 1;
+            }
+            for j in 0..on {
+                if ir::at(bp, j) - fr.vbase != s.params[s.pstart[p] + j] {
+                    bad += 1;
+                }
+            }
+        }
+        let pidx = is_pred[bl];
+        var ins = ir::Ir::blocks()[b].first;
+        let stop = if pidx >= 0 {
+            s.bstart[p + 1] - 1
+        } else {
+            s.bstart[p + 1]
+        };
+        for k in s.bstart[p]..stop {
+            if ins < 0 {
+                return bad + 1;
+            }
+            let x = ir::Ir::insts()[ins];
+            let o = s.recs[k];
+            if x.op != o.op || x.ty != o.ty || x.cc != o.cc || x.size != o.size || x.signed != o.signed
+                || x.imm != o.imm || !ref_shifted_eq(fr, x.op, x.ref, o.ref, os, og) || x.args.n != o.args.n
+                || x.results.n != s.rstart[k + 1] - s.rstart[k] || x.calls.n != s.cstart[k + 1] - s.cstart[k] {
+                bad += 1;
+            } else {
+                for j in 0..x.args.n {
+                    let olv = s.ops[s.ostart[k] + j];
+                    let want = if kind == 2 && bl == trap_l && olv >= 0 && olv < tsub.len && tsub[olv] >= 0 {
+                        tsub[olv]
+                    } else {
+                        olv
+                    };
+                    if ir::at(x.args, j) - fr.vbase != want {
+                        bad += 1;
+                    }
+                }
+                for j in 0..x.results.n {
+                    if ir::at(x.results, j) - fr.vbase != s.res[s.rstart[k] + j] {
+                        bad += 1;
+                    }
+                }
+                for j in 0..x.calls.n {
+                    let bc = ir::Ir::calls()[x.calls.first + j];
+                    let cq = s.cstart[k] + j;
+                    let cs = snap_call_start(s, k, j);
+                    if bc.dest != s.cdest[cq] - ob + fr.bbase || bc.args.n != s.cn[cq] {
+                        bad += 1;
+                    } else {
+                        for a in 0..bc.args.n {
+                            let olv = s.ops[cs + a];
+                            let want = if kind == 2 && bl == trap_l && olv >= 0 && olv < tsub.len && tsub[olv] >= 0 {
+                                tsub[olv]
+                            } else {
+                                olv
+                            };
+                            if ir::at(bc.args, a) - fr.vbase != want {
+                                bad += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            ins = x.next;
+        }
+        if pidx < 0 {
+            if ins >= 0 {
+                bad += 1;
+            }
+            continue;
+        }
+        let pk = s.bstart[p + 1] - 1;
+        let pcs = snap_call_start(s, pk, 0);
+        var vmap: i64[>..<] = [];
+        vmap.resize(s.nvals, -1);
+        for j in 0..m {
+            vmap[s.params[s.pstart[p1] + j]] = s.ops[pcs + j];
+        }
+        if kind == 1 || kind == 3 {
+            if !tdup_tail_eq(f, s, p1, ob, os, og, ins, vmap) {
+                bad += 1;
+            }
+        } else {
+            // Check cloned overflow op + Brif to Trap(targs) and L2_clone().
+            if ins < 0 {
+                return bad + 1;
+            }
+            let x = ir::Ir::insts()[ins];
+            let o = s.recs[b1s];
+            if x.op != o.op || x.ty != o.ty || x.facts >= 0 || x.results.n != 2
+                || x.args.n != o.args.n {
+                return bad + 1;
+            }
+            for j in 0..x.args.n {
+                let olv = s.ops[s.ostart[b1s] + j];
+                let want = if olv >= 0 && olv < vmap.len && vmap[olv] >= 0 {
+                    vmap[olv]
+                } else {
+                    olv
+                };
+                if ir::at(x.args, j) - fr.vbase != want {
+                    bad += 1;
+                }
+            }
+            vmap[s.res[s.rstart[b1s]]] = ir::at(x.results, 0) - fr.vbase;
+            vmap[s.res[s.rstart[b1s] + 1]] = ir::at(x.results, 1) - fr.vbase;
+            let br_i = x.next;
+            if br_i < 0 || ir::Ir::insts()[br_i].next >= 0 {
+                return bad + 1;
+            }
+            let bx = ir::Ir::insts()[br_i];
+            if bx.op != ir::Op.Brif || bx.args.n != 1 || bx.calls.n != 2
+                || ir::at(bx.args, 0) - fr.vbase != vmap[s.res[s.rstart[b1s] + 1]] {
+                bad += 1;
+            } else {
+                let bc0 = ir::Ir::calls()[bx.calls.first];
+                let bc1 = ir::Ir::calls()[bx.calls.first + 1];
+                let l2c = l2_clones[pidx] + fr.bbase;
+                if bc0.dest != trap_l + fr.bbase || bc0.args.n != ntv || bc1.dest != l2c || bc1.args.n != 0 {
+                    bad += 1;
+                } else {
+                    for j in 0..ntv {
+                        if ir::at(bc0.args, j) - fr.vbase != vmap[trap_vals[j]] {
+                            bad += 1;
+                        }
+                    }
+                }
+                if ir::Ir::blocks()[l2c].params.n != 0
+                    || !tdup_tail_eq(f, s, s.pos[l2_l], ob, os, og, ir::Ir::blocks()[l2c].first, vmap) {
+                    bad += 1;
+                }
+            }
+        }
+    }
+    return bad;
+}

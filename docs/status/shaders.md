@@ -40,7 +40,15 @@ python honkc/be/shader/check.py --honkc build/honkc.exe --device 0
 python honkc/be/shader/check.py --honkc build/honkc.exe --device 1
 python honkc/be/shader/division_check.py --honkc build/honkc.exe
 build/honkc.exe run honkc/cg/testdata/windows_exports/callback.honk
+build/honkc.exe build --trust=unverified honkc/driver/process_test.honk -o build/process_test.exe
+build/process_test.exe
 ```
+
+On Windows x64 the [native process test](../../honkc/driver/process_test.honk)
+exited 0 at `-O0`, `-O1` and `-O2`. All nine shader, six uniform and
+15 read-only storage rejection cases passed. These checks used
+`honkc` from `1ad4e4c26` with this tree's [process runtime](../../crates/honk0/src/runtime/os_process.rs)
+in both the bootstrap compiler and `honkc`.
 
 The resource checks cover effect rows, resolved element types and array
 dimensions, read-only uniform fields and elements, writable copies,

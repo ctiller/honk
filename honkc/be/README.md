@@ -164,10 +164,31 @@ canonical: `honk0 run honkfmt/main.honk -- <file>`).
   parameters (pruned SSA; `vm2r.honk`: an independent dataflow over the
   slots' fields checks each replaced load and each new parameter's
   incoming values and facts); `cse` (re-checked from its witness pairs)
-  includes local full-width scalar store-to-load forwarding (`sfwd.honk`;
-  `vsfwd.honk` independently checks addresses, intervening writes, and
-  preserved instruction order against a snapshot), and `licm` (moved
-  instructions pure and fact-free); `vector` (last, for
+  includes full-width scalar store-to-load forwarding, within a block
+  and from a block that dominates the load's past blocks that leave the
+  bytes alone (`sfwd.honk`; `vsfwd.honk` independently checks addresses,
+  intervening writes on every path, and preserved instruction order
+  against a snapshot), and `licm` (moved
+  instructions pure and fact-free); `wcache` keeps a parameter's word
+  that the function stores (the length in a resizable array reference's
+  header, a `Header` parameter; a word behind an excl reference, a
+  `NoAlias` parameter: a cursor) in a cache slot, which `mem2reg` then
+  makes a value: its loads and stores use the cache, published before
+  whatever may read the word another way (a call, a return, an access not
+  shown disjoint) and loaded again where the function would load it next
+  (before a loop whose header reads it; for a header's word, after
+  whatever may write it) (`vwcache.honk`: the old instructions in place,
+  and a dataflow showing that memory or the cache holds the word wherever
+  it is read); `wfwd` forwards an 8-byte word's
+  value across blocks, through a block parameter where its predecessors
+  leave different values, the stores staying (`vwfwd.honk`: its own
+  dataflow over the snapshot gives each removed load its value and each
+  such parameter its arguments); `reassoc` sums an add's tree of
+  adds, subtracts and constant multiples again in a cheaper order
+  (`a * 2 + b * 2` as `(a + b) << 1`, `(p + 12) + 4` as `p + 16`;
+  `vreassoc.honk` derives each rewritten root's sum from the snapshot
+  and from the new instructions and compares them leaf by leaf);
+  `vector` (last, for
   x86-64 alone: Config.vector, always on) gives a
   counted loop of lanewise int work on loads, stores and sums a 16-byte
   vector loop behind a run-time guard, the loop finishing what is left

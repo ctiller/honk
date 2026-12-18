@@ -147,8 +147,8 @@ impl<'a, 'b> Parser<'a, 'b> {
         let close = self.lex.fstr_close(offset);
         let sub = self.lex.sub_lexer(offset, close, tline, tstart, self.ast);
         let saved = std::mem::replace(&mut self.lex, sub);
-        let flags = (self.in_cond, self.stmt_level, self.stmt_ended);
-        (self.in_cond, self.stmt_level, self.stmt_ended) = (false, false, false);
+        let flags = (self.in_cond, self.stmt_level, self.stmt_ended, self.in_by);
+        (self.in_cond, self.stmt_level, self.stmt_ended, self.in_by) = (false, false, false, false);
         let e = if self.lex.token == TType::RCurly {
             self.fail_at(line, "an interpolated literal's '{}' holds no expression");
             let id = self.ast.new_node(NodeKind::NullLit, line);
@@ -163,7 +163,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             ));
         }
         let end = self.lex.tok_pos;
-        (self.in_cond, self.stmt_level, self.stmt_ended) = flags;
+        (self.in_cond, self.stmt_level, self.stmt_ended, self.in_by) = flags;
         self.lex = saved;
         (e, end)
     }

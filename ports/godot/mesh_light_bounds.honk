@@ -4,7 +4,6 @@ namespace spatial;
 import .mesh_compression;
 import math;
 
-struct LightBounds { low: f32[3], high: f32[3] }
 enum LightVolume { Global, Local { bounds: LightBounds, power: f32, spot: bool } }
 struct LightTarget { mask: u32, row: i64, volume: LightVolume = LightVolume.Global }
 
@@ -34,7 +33,13 @@ fn lamp_bounds(t: Transform3D, r: f32, angle: f32) -> LightBounds / { canvas::Tr
     world_bounds(t, [-width, -width, -r], [width, width, 0])
 }
 
-fn mesh_bounds(scene: const canvas::SceneTree&, mesh: ArrayMesh, model: Transform3D) -> LightBounds / {} {
+fn mesh_bounds(scene: const canvas::SceneTree&, mesh: ArrayMesh, model: Transform3D,
+    bounds: MeshBounds = MeshBounds {}) -> LightBounds / {} {
+    let zero: f32[3] = [0; 3];
+    let margin: f32[3] = [bounds.margin; 3];
+    if bounds.origin != zero || bounds.size != zero {
+        return world_bounds(model, sub(bounds.origin, margin), add(add(bounds.origin, bounds.size), margin));
+    }
     var low: f32[3] = [3.4028234e38f32; 3];
     var high: f32[3] = [-3.4028234e38f32; 3];
     var index = mesh.first;
@@ -47,7 +52,38 @@ fn mesh_bounds(scene: const canvas::SceneTree&, mesh: ArrayMesh, model: Transfor
         }
         index = surface.next;
     }
-    world_bounds(model, low, high)
+    world_bounds(model, sub(low, margin), add(high, margin))
+}
+
+// Godot skips the spatial index update if no local axis has positive
+// extent after adding the margin. A live mesh keeps both its box and
+// its draw transform. An all-zero AABB instead clears the override.
+fn index_mesh(scene: canvas::SceneTree&, id: i64, mesh: ArrayMesh, bounds: MeshBounds) / { canvas::TransformMath } {
+    let zero: f32[3] = [0; 3];
+    if bounds.margin == 0 && bounds.size == zero && bounds.origin != zero {
+        return;
+    }
+    let model = global_transform(scene, id);
+    let box = mesh_bounds(scene, mesh, model, bounds);
+    (scene.branches[id] by runtime_check()).indexed_mesh = IndexedMesh { model: model, bounds: box, present: true };
+}
+
+// RenderingServer updates the scene even between cameras. Visibility
+// parents, light pairing and drawing then share one indexed transform.
+fn update_mesh_index(scene: canvas::SceneTree&) / { canvas::TransformMath } {
+    if scene.branches.len == 0 {
+        return;
+    }
+    var id = 0;
+    while id >= 0 {
+        let n = node(scene, id);
+        let mesh = mesh_id(n);
+        if mesh >= 0 && is_visible_in_tree(scene, id) {
+            let resource = scene.meshes[mesh] by runtime_check();
+            index_mesh(scene, id, resource, n.bounds);
+        }
+        id = canvas::next_in_subtree(scene, 0, id);
+    }
 }
 
 fn overlaps(a: LightBounds, b: LightBounds) -> bool / {} {
@@ -66,14 +102,19 @@ fn bounds_center(box: LightBounds) -> f32[3] / {} {
 }
 
 fn in_frustum(box: LightBounds, planes: const Plane[:]) -> bool / {} {
+    let zero: f32[3] = [0; 3];
     for plane in planes {
+        // A camera-free light collection has no active planes.
+        if plane.normal == zero {
+            continue;
+        }
         var corner = box.low;
         for j in 0..3 {
             if plane.normal[j] < 0 {
                 corner[j] = box.high[j];
             }
         }
-        if dot(plane.normal, corner) > plane.d {
+        if dot(plane.normal, corner) >= plane.d {
             return false;
         }
     }
@@ -82,28 +123,104 @@ fn in_frustum(box: LightBounds, planes: const Plane[:]) -> bool / {} {
 
 // Mobile draws opaque geometry across the fade bands. With fading
 // disabled the same margins provide hysteresis for this viewport.
-fn mesh_in_range(scene: canvas::SceneTree&, id: i64, r: VisibilityRange, mesh: ArrayMesh, model: Transform3D, camera: CameraView)
-    -> bool / { canvas::TransformMath } {
-    if !has_range(r) {
-        return true;
-    }
-    let box = mesh_bounds(scene, mesh, model);
-    if !in_frustum(box, camera.planes) {
-        return false;
-    }
-    let delta = sub(camera.transform.origin, bounds_center(box));
+fn range_state(scene: canvas::SceneTree&, id: i64, r: VisibilityRange, box: LightBounds, eye: f32[3])
+    -> RangeState / { canvas::TransformMath } {
+    let delta = sub(eye, bounds_center(box));
     let distance = canvas::TransformMath::sqrt(dot(delta, delta));
-    let previous = (scene.branches[id] by runtime_check()).in_visibility_range;
+    let previous = (scene.branches[id] by runtime_check()).range_history.inside;
     let narrow = r.mode == RangeFade.Disabled && !previous;
     let margin = if narrow {
         -1.0f32
     } else {
         1.0f32
     };
-    let visible = (r.begin <= 0 || distance >= r.begin - margin * r.begin_margin)
-        && (r.end <= 0 || distance <= r.end + margin * r.end_margin);
-    scene.branches[id].in_visibility_range = visible;
-    visible
+    if r.end > 0 && distance > r.end + margin * r.end_margin {
+        scene.branches[id].range_history.inside = false;
+        return RangeState.Hidden;
+    }
+    if r.begin > 0 && distance < r.begin - margin * r.begin_margin {
+        scene.branches[id].range_history.inside = false;
+        return RangeState.Near;
+    }
+    scene.branches[id].range_history.inside = true;
+    if r.mode != RangeFade.Disabled && ((r.end > 0 && distance > r.end - r.end_margin)
+        || (r.begin > 0 && distance < r.begin + r.begin_margin)) {
+        return RangeState.Overlap;
+    }
+    RangeState.Shown
+}
+
+fn parent_allows(graph: const VisibilityGraph&, id: i64) -> bool / {} {
+    if graph.links.len == 0 {
+        return true;
+    }
+    let parent = (graph.links[id] by runtime_check()).parent;
+    if parent < 0 {
+        return true;
+    }
+    let state = (graph.links[parent] by runtime_check()).state;
+    state == RangeState.Absent || state == RangeState.Near || state == RangeState.Overlap
+}
+
+// A proxy's distance matters even if the camera can't see it. Evaluate
+// it once before the view's layer and frustum checks, in parent order.
+fn prepare_visibility(scene: canvas::SceneTree&, graph: VisibilityGraph&, camera: CameraView) -> bool / { canvas::TransformMath } {
+    if !visibility_order(scene, graph) {
+        return false;
+    }
+    for id in graph.order {
+        let n = node(scene, id);
+        let indexed = (scene.branches[id] by runtime_check()).indexed_mesh;
+        if indexed.present && canvas::in_tree(scene, id) && is_visible_in_tree(scene, id) {
+            var state = RangeState.Hidden;
+            if parent_allows(graph, id) {
+                state = RangeState.Shown;
+                if has_range(n.visibility_range) {
+                    state = range_state(scene, id, n.visibility_range, indexed.bounds, camera.transform.origin);
+                }
+            }
+            (graph.links[id] by runtime_check()).state = state;
+            if has_range(n.visibility_range) {
+                (scene.branches[id] by runtime_check()).range_history.proxy = state;
+                scene.branches[id].range_history.parent = graph.links[id].parent;
+            }
+        }
+    }
+    true
+}
+
+fn mesh_in_range(scene: canvas::SceneTree&, id: i64, r: VisibilityRange, box: LightBounds, camera: CameraView,
+    graph: const VisibilityGraph&) -> bool / { canvas::TransformMath } {
+    // The renderer culls the entire instance before any material
+    // reshapes its vertices, even for camera-facing and fixed-size draws.
+    if !in_frustum(box, camera.planes) {
+        return false;
+    }
+    let link = if graph.links.len > 0 {
+        graph.links[id] by runtime_check()
+    } else {
+        VisibilityLink {}
+    };
+    if link.state != RangeState.Leaf {
+        return link.state == RangeState.Shown || link.state == RangeState.Overlap;
+    }
+    // Godot retains the prepass result when the last dependent unlinks.
+    // A change to this mesh's own parent or range refreshes its flags.
+    let history = (scene.branches[id] by runtime_check()).range_history;
+    if history.proxy != RangeState.Leaf {
+        if history.parent == link.parent {
+            return history.proxy == RangeState.Shown || history.proxy == RangeState.Overlap;
+        }
+        scene.branches[id].range_history.proxy = RangeState.Leaf;
+    }
+    // Leaves update their own hysteresis before checking their parent.
+    if has_range(r) {
+        let state = range_state(scene, id, r, box, camera.transform.origin);
+        if state != RangeState.Shown && state != RangeState.Overlap {
+            return false;
+        }
+    }
+    parent_allows(graph, id)
 }
 
 struct RankedLight { score: f32 = 0, row: i64 = -1 }
@@ -144,11 +261,13 @@ fn add_light_row(list: LightList&, row: i64) / {} {
 
 fn paired_lights(scene: const canvas::SceneTree&, mesh: ArrayMesh, model: Transform3D,
     layers: u32, lights: const LightTarget[:]) -> LightList / { canvas::TransformMath } {
+    lights_in_bounds(mesh_bounds(scene, mesh, model), layers, lights)
+}
+
+fn lights_in_bounds(box: LightBounds, layers: u32, lights: const LightTarget[:]) -> LightList / { canvas::TransformMath } {
     var list = LightList {};
     var omni = LightBudget {};
     var spot = LightBudget {};
-    var box = LightBounds { low: [0; 3], high: [0; 3] };
-    var measured = false;
     for lamp in lights {
         if (lamp.mask & layers) != 0u32 {
             match lamp.volume {
@@ -156,10 +275,6 @@ fn paired_lights(scene: const canvas::SceneTree&, mesh: ArrayMesh, model: Transf
                     add_light_row(list, lamp.row);
                 },
                 Local v => {
-                    if !measured {
-                        box = mesh_bounds(scene, mesh, model);
-                        measured = true;
-                    }
                     if overlaps(box, v.bounds) {
                         let delta = sub(bounds_center(box), bounds_center(v.bounds));
                         let distance = canvas::TransformMath::sqrt(dot(delta, delta));

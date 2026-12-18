@@ -133,6 +133,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
         self.check_not_redeclared(&ns, &name, "capability", line);
         let saved = self.current_generics.len();
+        let saved_by = std::mem::replace(&mut self.in_by, false);
         let generics = self.parse_generic_params();
         self.expect(TType::LCurly);
         let mut members = Vec::new();
@@ -172,10 +173,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             let excl = self.parse_excl_clause();
             let mcontracts = self.parse_contracts(true);
             let default = if self.lex.token == TType::LCurly {
-                let saved_by = std::mem::replace(&mut self.in_by, false);
-                let b = self.parse_block_expr();
-                self.in_by = saved_by;
-                Some(b)
+                Some(self.parse_block_expr())
             } else {
                 // A contract's own `;` may end the member.
                 if mcontracts.is_empty() || self.lex.token == TType::Semi {
@@ -198,6 +196,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             });
         }
         self.expect(TType::RCurly);
+        self.in_by = saved_by;
         let end = self.prev_loc();
         self.current_generics.truncate(saved);
         self.bind_generic_names(first_type, &generics);
@@ -295,12 +294,12 @@ impl<'a, 'b> Parser<'a, 'b> {
     pub fn parse_handler_member(&mut self) -> Option<HandlerMember> {
         let line = self.loc();
         let is_effect = self.member_kind("handler")?;
+        let saved_by = std::mem::replace(&mut self.in_by, false);
         let name = self.expect_ident_context("handler member");
         let _ = self.parse_generic_params();
         let params = self.parse_params();
         let _ = self.parse_rets();
         let _ = self.parse_contracts(true);
-        let saved_by = std::mem::replace(&mut self.in_by, false);
         let body = self.parse_block_expr();
         self.in_by = saved_by;
         if !is_effect {

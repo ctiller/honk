@@ -491,29 +491,37 @@ static void gs_os_quote_arg(const char *a, char **cmd, size_t *len, size_t *cap)
     *len = (size_t)(c - *cmd);
 }
 
-typedef struct {
-    HANDLE h;
-    sl_u8 data;   /* to write, or */
-    gs_rref out;  /* to read into */
-    int writing;
-} gs_os_pipe_job;
+typedef struct { HANDLE h; sl_u8 data; } gs_os_feed;
 
-static DWORD WINAPI gs_os_pipe_worker(LPVOID arg) {
-    gs_os_pipe_job *j = (gs_os_pipe_job *)arg;
-    if (j->writing) {
-        int64_t fed = 0;
-        while (fed < j->data.len) {
-            DWORD n = 0, want = (DWORD)(j->data.len - fed > 65536 ? 65536 : j->data.len - fed);
-            if (!WriteFile(j->h, j->data.data + fed, want, &n, NULL)) break;
-            fed += n;
-        }
-    } else {
-        uint8_t buf[65536];
-        DWORD n = 0;
-        while (ReadFile(j->h, buf, (DWORD)sizeof buf, &n, NULL) && n > 0)
-            gs_bld_append(j->out, buf, (int64_t)n);
+static DWORD WINAPI gs_os_write_input(LPVOID arg) {
+    gs_os_feed *j = (gs_os_feed *)arg;
+    int64_t fed = 0;
+    while (fed < j->data.len) {
+        DWORD n = 0, want = (DWORD)(j->data.len - fed > 65536 ? 65536 : j->data.len - fed);
+        if (!WriteFile(j->h, j->data.data + fed, want, &n, NULL) || !n) break;
+        fed += n;
     }
     CloseHandle(j->h);
+    return 0;
+}
+
+/* Only the calling thread has the registry for committing pages of the
+   two data stacks. Drain at most one chunk per stream per turn so that
+   neither pipe fills up while the child waits on the other. */
+static int gs_os_drain_pipe(HANDLE *pipe, gs_rref dst) {
+    uint8_t buf[65536];
+    DWORD n = 0;
+    if (!*pipe) return 0;
+    if (PeekNamedPipe(*pipe, NULL, 0, NULL, &n, NULL)) {
+        if (!n) return 0;
+        if (n > sizeof buf) n = (DWORD)sizeof buf;
+        if (ReadFile(*pipe, buf, n, &n, NULL) && n) {
+            gs_bld_append(dst, buf, (int64_t)n);
+            return 1;
+        }
+    }
+    CloseHandle(*pipe);
+    *pipe = NULL;
     return 0;
 }
 
@@ -555,27 +563,30 @@ GS_API int64_t gs_os_run(sl_u8 argv, int64_t argc, sl_u8 input, gs_rref out, gs_
     si.hStdInput = in_r;
     si.hStdOutput = out_w;
     si.hStdError = err_w;
+    /* A blocking write on the reader thread can deadlock with a child
+       writing before it reads. Secure the writer before starting it. */
+    gs_os_feed feed = { in_w, input };
+    HANDLE writer = input.len > 0 ? CreateThread(NULL, 0, gs_os_write_input, &feed, 0, NULL) : NULL;
+    if (!writer) CloseHandle(in_w);
     fflush(stdout);
     fflush(stderr);
-    BOOL ok = CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    BOOL ok = (input.len == 0 || writer) &&
+              CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
     free(wcmd);
     CloseHandle(in_r);
     CloseHandle(out_w);
     CloseHandle(err_w);
     if (!ok) {
-        CloseHandle(in_w); CloseHandle(out_r); CloseHandle(err_r);
+        CloseHandle(out_r); CloseHandle(err_r);
+        if (writer) { WaitForSingleObject(writer, INFINITE); CloseHandle(writer); }
         return -1;
     }
-    gs_os_pipe_job feed = { in_w, input, out, 1 };
-    gs_os_pipe_job errs = { err_r, input, err, 0 };
-    gs_os_pipe_job outs = { out_r, input, out, 0 };
-    HANDLE t1 = CreateThread(NULL, 0, gs_os_pipe_worker, &feed, 0, NULL);
-    HANDLE t2 = CreateThread(NULL, 0, gs_os_pipe_worker, &errs, 0, NULL);
-    if (!t1) gs_os_pipe_worker(&feed);
-    if (!t2) gs_os_pipe_worker(&errs);
-    gs_os_pipe_worker(&outs);
-    if (t1) { WaitForSingleObject(t1, INFINITE); CloseHandle(t1); }
-    if (t2) { WaitForSingleObject(t2, INFINITE); CloseHandle(t2); }
+    while (out_r || err_r) {
+        int a = gs_os_drain_pipe(&out_r, out);
+        int b = gs_os_drain_pipe(&err_r, err);
+        if (!a && !b && (out_r || err_r)) Sleep(1);
+    }
+    if (writer) { WaitForSingleObject(writer, INFINITE); CloseHandle(writer); }
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 0;
     GetExitCodeProcess(pi.hProcess, &code);
