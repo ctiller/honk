@@ -42,3 +42,10 @@ def four : Vector (I 64) 4 := #v[i 1, i 2, i 3, i 4]
 #guard is (t.«initialize» t.«fun».«at») 1
 #guard is (t.«initialize» t.«fun».«end») 2
 #guard is (t.«generalizing» (i 3) (i 10) (i 20)) 33
+
+-- names like those honkic makes, which have a ' instead of the _
+#guard is (t.renamed (i 100) (i 1)) 102
+#guard is (t.renamed (i 100) (i 0)) 0
+#guard is (t.payload_beside (t.Shape.Round (i 3)) (i 7)) 115
+#guard is (t.payload_beside t.Shape.Dot (i 7)) 0
+#guard is (t.counts_rec (i 4)) 40

@@ -5,8 +5,9 @@ that a proof is about the code itself. It and the Lean it writes are
 trusted (targets §5.4); `gate.sh` is what checks them.
 
 ```
-honkic <out.lean> [--root <name>]... [--namespace <name>] <file.honk>...
-honkic <out.lean> <file.honk>... -- <evidence.honk>...
+honkic <out.lean> [options] <file.honk>...
+honkic <out.lean> [options] <file.honk>... -- <evidence.honk>...
+options: [--root <name>]... [--namespace <name>] [--package <dir>] [--stdlib <dir>]
 ```
 
 A package's files become one Lean module, or with `--root` what the named
@@ -15,7 +16,15 @@ if needed. With `--`, a theorem for each case in the evidence files follows
 the package. It writes everything asked for or, with the line and the name
 of what it does not translate, nothing.
 
+First `honki` checks the files, and honkic refuses what it does not accept
+(`honki rejects this:` and honki's message). Each file is checked as the
+root of a program, or with `--package <dir>` those before any `--` are
+imported by one root in `<dir>`: so are `honkc`'s files, whose imports name
+modules from `honkc/`. `--stdlib`: the standard library honki reads
+(`stdlib`).
+
 * [main.honk](main.honk): the command line.
+* [check.honk](check.honk): `honki`'s check of the files.
 * [package.honk](package.honk): the files, read by `honki`'s parser, and
   the declarations in them.
 * [translate.honk](translate.honk), [decl.honk](decl.honk),
@@ -36,16 +45,21 @@ of what it does not translate, nothing.
 
 It translates functions over integers, `bool`, structs, enums and arrays,
 with assignment, `if`, `match`, `while`, `for`, `assert` and calls. It
-refuses everything else. [testdata/](testdata/) holds the cases. It does
-not check the program, as `honki` would: it refuses what the cases have shown
-it translates and `honki` rejects (a value of no fixed size taken from a
-place without `copy()`, or assigned whole through a reference, and a field
-of no fixed size before the last outside a root struct), but what else
-`honkc` or `honki` rejects may still get Lean.
+refuses everything else. [testdata/](testdata/) holds the cases.
+
+It translates only what `honki` accepts: `honki`'s check is the guarantee.
+Its own refusals of what the cases have shown it would translate though
+`honki` rejects it (a value of no fixed size taken from a place without
+`copy()`, or assigned whole through a reference, and a field of no fixed
+size before the last outside a root struct) are a second line, which its
+cases test without the check. A case's `.err` begins with what `honki` says
+of its files.
 
 Every name of the source is written `«name»`, so that no word of Lean's is
 taken for it and the Lean's names are the source's own. The names honkic
-makes are `<stem>_<n>`, `«<f>_rec»` and `depth'`.
+makes have a `'`, which no name of the source has: `«<stem>'<n>»`, a
+payload's fields `«<stem>'<n>'<field>»`, `«<f>'rec»` for a function `f`
+that calls itself, `depth'`, and an evidence file's `«<file>'<name>»`.
 
 **What its Lean would get wrong.** A value in Lean is a copy, and a function
 returns what it changed of its parameters. So it refuses (sections of the
@@ -80,11 +94,13 @@ language):
 declarations, a name of another namespace, with two qualifiers, through an
 import's alias or in a namespace inside another, a local that hides a
 declaration it reads, a field's default that names what a field is named, a
-name such as `t_1`, `p_3_x` or, beside a function `f` that calls itself,
-`f_rec`, that it makes itself, a name the Lean uses itself (`Honk`, `Array`,
-`Vector`, `Bool`, `Unit`, `Nat`, `DecidableEq`, `Repr`, `Inhabited`,
-`default`, `throw`), and a field or a variant named as Lean names a part of
-its type (`mk`, `rec`, `casesOn` and the like).
+name the Lean uses itself (`Honk`, `Array`, `Vector`, `Bool`, `Unit`, `Nat`,
+`DecidableEq`, `Repr`, `Inhabited`, `default`, `throw`, `pure`), a
+declaration named as Lean names a derived instance (`instReprT`,
+`instDecidableEqT`, `instInhabitedT`), and a field or a variant named as
+Lean names a part of its type (`mk`, `rec`, `casesOn`, `ctorElim` and the
+like). Those lists are Lean 4's of today's toolchain; another may add to
+them.
 
 **What it would leave out.** A function's contract, row or evidence, its
 demand's, an `assert` without `by { runtime_check(); }`, evidence on any
