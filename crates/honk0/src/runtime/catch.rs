@@ -94,7 +94,7 @@ GS_API void gs_catch_end(int64_t depth) {
 static uintptr_t gs_less(uintptr_t a, uintptr_t b) { return a > b ? a - b : 0; }
 
 /* An unwind's `defer`s run once the frames their own frame called are
-   unwound (language §7.9), so each has the rest of the budget (§10.4) at
+   unwound (language §6.6), so each has the rest of the budget (§10.4) at
    that frame's depth. Those frames still lie on the stack here: the limit
    goes down by their size, as far as GS_DEFER_SLACK into the headroom below
    the stack's own limit, and past that the `defer`s run on another stack.
@@ -152,13 +152,18 @@ static void gs_run_defers(void *target) {
     while (gs_ndefer > *(int64_t *)target) {
         gs_defer_frame d = gs_defers[--gs_ndefer];
         uintptr_t to = gs_less(here, gs_less(d.sp, d.limit));
-        GS_SET_STACK_LIMIT(to < limit ? limit : to);
+        /* (a stack record with no memory of its own: a failure a region in
+           the defer catches puts back the defer's limit, not the stack's) */
+        gs_onst s = {gs_onst_head, NULL, limit, to < limit ? limit : to, 0};
+        gs_onst_head = &s;
+        GS_SET_STACK_LIMIT(s.inner);
         if (d.fn) d.fn(d.env);
+        gs_onst_head = s.prev;
     }
     GS_SET_STACK_LIMIT(limit);
 }
 
-/* (4096: gs_run_defers' own frame, and the thunk's) */
+/* (4096: the call into gs_run_defers, above the room the defers had) */
 static void gs_unwind_defers(int64_t target) {
     uintptr_t room = 0;
     for (int64_t i = target; i < gs_ndefer; i++) {
