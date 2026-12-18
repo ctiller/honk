@@ -114,6 +114,19 @@ Call `flush_minimums` before querying sorted rectangles.
 rotation and scale. Immutable snapshots alone cannot drain deferred edits.
 No other containers, theme resources or recursive TextureRect fit negotiation.
 
+## Separators
+
+HSeparator and VSeparator use the default gray StyleBoxLine. The minimum
+along the line is three pixels. Across it, the theme constant
+`separation` defaults to four. Set `theme_override_constants/separation`
+in a scene or call `override_separation` before `apply_control`.
+While loading a scene, a detached size setter uses the default separation
+for its offsets. After removal, a size setter retains the cached minimum.
+Theme overrides take effect on entry or reentry to the tree.
+The line is one pixel thick and starts at the truncated midpoint of
+the cross axis. It extends one pixel past each end of the integer
+rectangle unless clipped. Custom style boxes are unsupported.
+
 ## TextureRect
 
 TextureRect supports seven stretch modes, six expand modes and flips.
@@ -143,8 +156,10 @@ Collapsed or reversed source spans are device dependent.
 
 ## Results
 
-The 6,946 matching layout traces contain 25,453 control records.
-Coverage includes 2,879 TextureRect, 280 NinePatchRect and 2,020 container frames.
+The 7,254 matching layout traces contain 25,893 control records.
+Coverage includes 2,879 TextureRect, 280 NinePatchRect and 2,020 container probes.
+The [separator cases](../../ports/godot/separator_cases.py) add 308 frames
+and 440 records, including 28 frames in boxes.
 The [flow cases](../../ports/godot/flow_cases.py) contribute 372 frames,
 2,452 control records and 396 line counts.
 The [grid cases](../../ports/godot/grid_cases.py) contribute 432 frames and
