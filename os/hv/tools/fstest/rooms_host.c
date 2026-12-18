@@ -1,5 +1,5 @@
-/* Runs rooms.honk: for each depth k of the defer, catching a divide in it
-   (mode 1) must not change whether kept has room there, and some depth
+/* Runs rooms.honk: for each depth k of the defer, catching a failure in it
+   (modes 1 to 3) must not change whether kept has room there, and some depth
    must leave it room and some not. */
 #include <stdint.h>
 #include <stdio.h>
@@ -17,20 +17,28 @@ void note(int64_t v) {
     if (nn < 4) notes[nn++] = v;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    (void)argv;
+    int64_t z = argc - 1; /* 0: not known to the compiler */
     honk_init(0, NULL);
     int bad = 0, fit = 0, nofit = 0;
     for (int64_t k = 0; k < 128; k++) {
-        nn = 0;
-        int64_t r0 = rooms(k, 0), n0 = nn, a = notes[0];
-        nn = 0;
-        int64_t r1 = rooms(k, 1), n1 = nn, b = notes[nn > 0 ? nn - 1 : 0];
-        if (n0 == 0 && n1 == 0) break; /* (down itself ran out first) */
-        int ok = r0 == -7 && r1 == -7 && n0 == 1 && n1 == 2 && notes[0] == -5 && a == b;
-        fit += a == 48;
-        nofit += a == -7;
-        if (!ok) {
-            printf("defer at depth %2ld: %ld, then %ld past a caught divide  FAILED\n", (long)k, (long)a, (long)b);
+        int64_t want[4] = {0, -5, -5, -7}, last[4], n[4], first[4], r[4];
+        for (int m = 0; m < 4; m++) {
+            nn = 0;
+            r[m] = rooms(k, m, z);
+            n[m] = nn;
+            first[m] = notes[0];
+            last[m] = nn ? notes[nn - 1] : 0;
+        }
+        if (n[0] == 0) break; /* (down itself ran out first) */
+        fit += last[0] == 48;
+        nofit += last[0] == -7;
+        for (int m = 0; m < 4; m++) {
+            if (r[m] == -7 && n[m] == (m ? 2 : 1) && (!m || first[m] == want[m]) && last[m] == last[0])
+                continue;
+            printf("defer at depth %2ld: %ld, then %ld past caught failure %d  FAILED\n", (long)k,
+                   (long)last[0], (long)last[m], m);
             bad = 1;
         }
     }

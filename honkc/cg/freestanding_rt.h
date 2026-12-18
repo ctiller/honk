@@ -433,10 +433,11 @@ static void (*gs_fs_emerg_fn)(void) = gs_fs_emerg_fail;
     } while (0)
 
 /* The native stacks gs_on_stack entered and has not left, innermost
-   first: each one's memory, and the limits outside and inside it. */
+   first: each one's memory, and the limits outside and inside it; and,
+   with no memory, each defer an unwind runs (catch.rs's gs_run_defers). */
 typedef struct gs_onst {
     struct gs_onst *prev;
-    uint8_t *base; /* (NULL: a static stack, the emergency or unwind one) */
+    uint8_t *base; /* (NULL: a static stack, or a defer's limit) */
     uintptr_t outer, inner;
     int emerg; /* 1: the emergency stack; 2: the unwind stack */
 } gs_onst;
