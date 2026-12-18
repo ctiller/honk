@@ -8,6 +8,8 @@ large aggregate equality path. Expected values follow reference address identity
 nonnegative_lengths checks all four tautological length comparisons, exactly
 one evaluation of each operand, an ordinary signed field named len, and an
 explicit narrowing conversion that can make a nonnegative length negative.
+fixed_from_variable copies a variable-mode ADT's payload by its tag into a
+fixed-mode one at each level: the C must show GCC no path that leaves it unset.
 bounded_length_method preserves the failing method/temporary argument shape:
 a compact u8[..16] length widened to i64 is compared with zero, and the
 method returns an optional reference into its receiver. The C compile must
