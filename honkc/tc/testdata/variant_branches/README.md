@@ -27,6 +27,9 @@ such a reference.
 `reference_written`: `&w` written out, of a fixed-mode enum or of a
 reference to one, where the enum's variable mode goes.
 
+`reference_call_fields`: a call returning a reference to a variant, given
+where a fixed-mode enum field, payload or element goes.
+
 The runner checks honkc on each backend at -O0, -O1 and -O2. With
 `--honki <honki>` it also checks that honki prints each accepted case's
 expected output, except for cases marked `honki_differs`, which name the
