@@ -29,12 +29,9 @@ this yet" at the assignment.
 Question: may a place declared with a variant type be lent as `N&`, and as
 `const N&`?
 
-
 ## An unannotated local
 
-For `var v = N.B { y: 3 };` the text does say: §8.2 widens the variable's type
-to the enum when it is "passed to a `Shape` / `K` consumer", and §4.4 infers
-it from "initializer, assignments, mutations, and uses throughout the
-function". So `setc(v)` is valid, and `v` is an `N`. honki does this
-(`honki/check/shapes.honk`); honkc rejects the call. Fix in honkc: infer an
-unannotated local's ADT shape from all its uses.
+For `var v = N.B { y: 3 };` §8.2 and §4.4 widen `v` to `N` when it is
+"passed to a `Shape` / `K` consumer"; honki does so (`honki/check/shapes.honk`),
+honkc rejects the call. Where the callee only reads it:
+`docs/findings/variant-local-lent-only-to-read.md`.
