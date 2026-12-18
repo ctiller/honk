@@ -34,6 +34,7 @@ import .staterender;
 import .hviews;
 import .dwalk;
 import .consts;
+import .hunwind;
 
 // The prelude's capabilities, numbered before any declared one.
 let CAP_CHECK: i64 = 0;
@@ -258,10 +259,12 @@ fn check_member_body(g: Prog&, a: hast::Ast&, src: const u8[:], md: i64, m: i64,
             let saved_reg = g.ctl_region;
             let saved_with = g.ctl_with;
             let saved_loops = g.loops;
+            let saved_cfx = g.cfx;
             g.ctl_resume = if mi.effect { mi.ret } else { -1 };
             g.ctl_region = region;
             g.ctl_with = with_node;
             g.loops = 0;
+            g.cfx = -1;
             let by_ref = !mi.effect && g.types[mi.ret].k == TK.Ref;
             // A member's body narrows nothing past itself (§3.8).
             let nmark = g.narrowed.len;
@@ -308,6 +311,7 @@ fn check_member_body(g: Prog&, a: hast::Ast&, src: const u8[:], md: i64, m: i64,
             g.ctl_region = saved_reg;
             g.ctl_with = saved_with;
             g.loops = saved_loops;
+            g.cfx = saved_cfx;
             g.depth = saved_depth;
             g.scopes.resize(mark);
         },
@@ -531,7 +535,7 @@ fn check_handlers(g: Prog&, a: hast::Ast&, src: const u8[:]) {
 
 // Capability c's own instance, whose pools its installations handle (§3.7).
 fn own_inst(g: Prog&, c: i64) -> i64 {
-    for i in 0..g.insts.len { if g.insts[i].cap == c && g.insts[i].node < 0 && g.insts[i].han < 0 { return i; } }
+    for i in 0..g.insts.len { if g.insts[i].cap == c && g.insts[i].node == -1 && g.insts[i].han < 0 { return i; } }
     return -1;
 }
 
@@ -598,6 +602,12 @@ fn check_perform(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, q: hast::QNa
     var c = -1;
     var inst = -1;   // the instance typing it
     let ct = q.tok + 2 * (q.parts - 2);   // the capability's name: `ns::C::m` too (§11.1)
+    // `super::C::m`: the handler of C outside the with whose member this is (§3.4)
+    let sup = !q.global && name_text(a, src, q.tok) == "super";
+    if sup && q.parts < 3 {
+        super_misplaced(g, a, src, pos, q.tok + 2);
+        return g.t_unit;
+    }
     let mtk = if q.mtok >= 0 { q.mtok } else { ct + 2 };   // the member's
     let it = if q.mtok >= 0 { -1 } else { inst_named(g, a, src, ct) };
     if q.mtok >= 0 {
@@ -614,6 +624,10 @@ fn check_perform(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, q: hast::QNa
     } else {
         if platform_cap(name_text(a, src, ct)) { unsupported(g, pos, "a platform capability"); return g.t_unit; }
         c = find_cap(g, a, src, ct);
+        if c < 0 && sup {
+            super_misplaced(g, a, src, pos, ct);
+            return g.t_unit;
+        }
         if c < 0 { return -1; }
         if g.caps[c].generic {
             // The instantiation in scope its arguments fit (§3.1, effects §3.1).
@@ -652,6 +666,15 @@ fn check_perform(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, q: hast::QNa
         }
         check_arg(g, a, src, x, pt);
     }
+    if sup {
+        if it >= 0 || !in_member_of(g, a, pos, c) {
+            super_misplaced(g, a, src, pos, ct);
+            return g.t_unit;
+        }
+        if !is_super(g, e) {
+            g.supers.push(e);
+        }
+    }
     res(g, e, R_PERFORM, m);
     perform_shrinks(g, a, e);
     perform_kept(g, a, m, args);
@@ -661,49 +684,64 @@ fn check_perform(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, q: hast::QNa
     if want < 0 && mem_never(g, a, src, inst_member(g, c, inst, m)) { return set(g, e, g.t_never); }   // (where nothing takes it, a call that does not resume, §7.3)
     if g.types[mi.ret].k == TK.Ref { return ref_result(g, e, mi.ret); }   // a pool member's, read through (§3.7)
     // Several results where one value is wanted: the first, as a function's (§7.1).
-    if is_tuple(g, mi.ret) && !all { g.nfirst[e] = true; return set(g, e, g.flds[g.structs[g.types[mi.ret].a].first].ty); }
+    if is_tuple(g, mi.ret) && !all { return first_result(g, e, mi.ret); }
     return set(g, e, if mi.ret == g.t_never { g.t_never } else { mi.ret });
 }
 
-// Checks every `unwind` in a named handler's effect members against the
-// installation region's result type (effects §3.1).
-fn check_handler_unwinds(g: Prog&, a: hast::Ast&, src: const u8[:], members: hast::List, region: i64, pos: i64) {
-    var work: i64[>..<] = [];
-    for k in 0..members.n {
-        match a.decls[hast::at(a, members, k)].d {
-            Fn f => { if f.f.kind == hast::FnKind.Effect && f.f.body >= 0 { work.push(f.f.body); } },
-            _ => {},
-        }
-    }
-    while work.len > 0 && !failed(g) {
-        let e = work[work.len - 1];
-        work.pop();
-        if e < 0 { continue; }
+// `super::` written where it names nothing (effects §3.4): outside the body
+// of a member of a handler for the capability C named at token t, or for
+// anything other than C's member.
+fn super_misplaced(g: Prog&, a: hast::Ast&, src: const u8[:], pos: i64, t: i64) {
+    var msg: u8[>..] = [];
+    format(msg, f"super::{name_text(a, src, t)} names an outer handler's member only in the body of a member of a handler for {name_text(a, src, t)} (effects §3.4)");
+    error(g, pos, msg);
+}
+
+// Whether offset pos is in the body of a member of a handler for
+// capability c, inline or of a named handler, written there or in a nested
+// function, block literal or another capability's member inside it (a
+// capability's default member is no handler's, effects §3.4).
+fn in_member_of(g: Prog&, a: hast::Ast&, pos: i64, c: i64) -> bool {
+    for e in 0..a.nodes.len {
         match a.nodes[e].e {
-            Unwind u => {
-                if u.val < 0 {
-                    if region != g.t_unit { mismatch(g, a, src, pos, region, g.t_unit); }
-                    continue;
-                }
-                let ut = g.nty[u.val];
-                if ut < 0 || widens(g, ut, region) || widens(g, settle(g, ut), region) { continue; }
-                let st = settle(g, ut);
-                if g.types[region].k == TK.Int && g.types[st].k == TK.Int && flexible(a, u.val) {
-                    let ok, v = const_int(g, a, src, u.val, "unwind value", 0);
-                    if ok {
-                        let mag = if v < 0 { ((0 - (v + 1)) as! u64) + 1 } else { v as! u64 };
-                        if !const_fits(g, region, v < 0, mag) { const_error(g, a, src, pos, v < 0, mag, region); }
-                        continue;
+            With w => {
+                if g.nres[e] == R_CAP_WITH && g.naux[e] == c {
+                    for k in 0..w.members.n {
+                        let d = a.decls[hast::at(a, w.members, k)];
+                        if pos >= d.pos && pos < d.end {
+                            return true;
+                        }
                     }
                 }
-                if g.types[region].k == TK.Float && g.types[st].k == TK.Float && flexible(a, u.val) { continue; }
-                mismatch(g, a, src, pos, region, st);
-                continue;
             },
-            FunVal _ => { continue; },
-            DeclStmt _ => { continue; },
             _ => {},
         }
-        node_kids(g, a, e, work);
     }
+    for h in 0..g.hans.len {
+        if g.hans[h].cap != c {
+            continue;
+        }
+        match a.decls[g.hans[h].decl].d {
+            Handler hd => {
+                for k in 0..hd.members.n {
+                    let d = a.decls[hast::at(a, hd.members, k)];
+                    if pos >= d.pos && pos < d.end {
+                        return true;
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Whether call e is `super::C::m(...)` (check_perform).
+fn is_super(g: Prog&, e: i64) -> bool {
+    for s in g.supers {
+        if s == e {
+            return true;
+        }
+    }
+    return false;
 }

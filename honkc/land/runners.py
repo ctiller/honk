@@ -56,6 +56,9 @@ RUNNERS = {
     "honkc/core/testdata/facts/run.py": [
         ["--honkc", "{honkc}"],
     ],
+    "honkc/core/testdata/pieces/run.py": [
+        ["--honkc", "{honkc}"],
+    ],
     "honkc/cg/testdata/evaluation_order/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
@@ -82,6 +85,19 @@ RUNNERS = {
     ],
     "honkc/front/testdata/source_spans/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/le/testdata/handler_member_names/run.py": [
+        ["--honkc", "{honkc}", "--backend", "x64"],
+        ["--honkc", "{honkc}", "--backend", "c"],
+        ["--honkc", "{honkc}", "--backend", "ir"],
+    ],
+    "honkc/le/testdata/handler_parameters/run.py": [
+        ["--honkc", "{honkc}", "--backend", "x64"],
+        ["--honkc", "{honkc}", "--backend", "c"],
+        ["--honkc", "{honkc}", "--backend", "ir"],
+    ],
+    "honkc/le/testdata/overload_rows/run.py": [
+        ["--honkc", "{honkc}"],
     ],
     "honkc/opt/testdata/aggregate_pack/run.py": [
         ["--compiler", "{honkc}", "--out", "{out}", "--expect", "candidate"],
@@ -159,6 +175,9 @@ RUNNERS = {
     "honkc/tc/testdata/exclusive_lends/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/tc/testdata/fixed_from_variable/run.py": [
+        ["--honkc", "{honkc}"],
+    ],
     "honkc/tc/testdata/global_extents/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
@@ -203,6 +222,9 @@ RUNNERS = {
     ],
     "honkc/tc/testdata/self_array_holders/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/temporary_shapes/run.py": [
+        ["--honkc", "{honkc}"],
     ],
     "honkc/tc/testdata/variant_branches/run.py": [
         ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
