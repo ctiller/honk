@@ -29,7 +29,7 @@ import .roslot;
 import .shrinks;
 import .rootstruct;
 import .typenames;
-import .nest;
+import .lentvar;
 
 let SH_VARIANT: i64 = 1;   // E.V
 let SH_FIXED: i64 = 2;   // E
@@ -211,26 +211,7 @@ fn shape_need(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, s: i64, lo: i64
     match a.nodes[e].e {
         Ident _ => {
             let pos, inst = shape_key(g, a, src, e);
-            if pos < 0 {
-                return false;
-            }
-            let r = shape_rec(g, pos, inst);
-            if r >= 0 {
-                if g.shapes[r + 2] >= s {
-                    return false;
-                }
-                g.shapes[r + 2] = s;
-                g.shapes[r + 3] = lo;
-                g.shapes[r + 4] = hi;
-            } else {
-                g.shapes.push(pos);
-                g.shapes.push(inst);
-                g.shapes.push(s);
-                g.shapes.push(lo);
-                g.shapes.push(hi);
-            }
-            g.shape_new = true;
-            return true;
+            return shape_need_at(g, pos, inst, s, lo, hi);
         },
         Unary u => {
             return u.op == htok::Kind.BitAnd && shape_need(g, a, src, u.expr, s, lo, hi);
@@ -326,12 +307,6 @@ fn lend_shape(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, t0: i64, want0:
     // (A read-only lend neither shapes a local nor is rejected, as before:
     // docs/findings/fixed-shape-lent-as-variable-mode-reference.md.)
     if have == 0 || need < SH_FIXED || have == need || g.types[t].a != g.types[want].a || ro {
-        return true;
-    }
-    // (A variant local lent where its enum may be written widens only where
-    // every use of it takes the enum too, nest.honk's lent_shape; else it
-    // keeps its variant's type, and lentvar.honk judges the lend.)
-    if have == SH_VARIANT && need == SH_FIXED && !variant_widens(g, a, src, e, t) {
         return true;
     }
     if need > have && shape_need(g, a, src, e, need, a.nodes[at].pos, a.nodes[at].end) {
@@ -475,33 +450,77 @@ fn shape_carry(g: Prog&, carry: i64[>..]&) {
     }
 }
 
-// Whether the local of variant type t that e names, declared with an
-// initializer, widens to its enum by nest.honk's lent_shape: every use of it
-// takes the enum. A reference local or a parameter is not judged here.
-fn variant_widens(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, t: i64) -> bool {
-    let x = strip_excl(a, e);
-    var name = -1;
+// That the local whose name is at pos, in instance inst, needs shape s, for
+// the use at lo..hi: whether it was not known to.
+fn shape_need_at(g: Prog&, pos: i64, inst: i64, s: i64, lo: i64, hi: i64) -> bool {
+    if pos < 0 {
+        return false;
+    }
+    let r = shape_rec(g, pos, inst);
+    if r >= 0 {
+        if g.shapes[r + 2] >= s {
+            return false;
+        }
+        g.shapes[r + 2] = s;
+        g.shapes[r + 3] = lo;
+        g.shapes[r + 4] = hi;
+    } else {
+        g.shapes.push(pos);
+        g.shapes.push(inst);
+        g.shapes.push(s);
+        g.shapes.push(lo);
+        g.shapes.push(hi);
+    }
+    g.shape_new = true;
+    return true;
+}
+
+// A variant local e of type t given for parameter p of callee f, a
+// reference to its enum `want` written without a right: it may be left
+// holding another variant only where the callee may write it (§8.2, §9.7),
+// known once every body is checked (lentvar.honk's lends_on). Whether its
+// need is put off till then (shape_lent_needs).
+fn defer_lent(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, t0: i64, want0: i64, f: i64, p: i64, at: i64) -> bool {
+    if f < 0 || p < 0 || t0 < 0 || want0 < 0 || failed(g) {
+        return false;
+    }
+    var t = settle(g, t0);
+    if g.types[t].k == TK.Ref {
+        t = settle(g, g.types[t].a);
+    }
+    let want = settle(g, want0);
+    if shape_of(g, t) != SH_VARIANT || shape_of(g, want) != SH_FIXED || g.types[t].a != g.types[want].a {
+        return false;
+    }
+    var x = strip_excl(a, e);
     match a.nodes[x].e {
-        Ident q => {
-            let k = scope_of(g, x);
-            if q.name.parts == 1 && g.nres[x] == R_LOCAL && k >= 0 && !g.scopes[k].is_ref {
-                name = g.scopes[k].name;
+        Unary u => {
+            if u.op == htok::Kind.BitAnd {
+                x = strip_excl(a, u.expr);
             }
         },
         _ => {},
     }
-    if name < 0 {
-        return true;
+    let pos, inst = shape_key(g, a, src, x);
+    if pos < 0 {
+        return false;
     }
-    for d in 0..a.nodes.len {
-        match a.nodes[d].e {
-            VarDecl v => {
-                if v.ty < 0 && v.names.n == 1 && hast::at(a, v.names, 0) == name {
-                    return lent_shape(g, a, src, d, name, t) != t;
-                }
-            },
-            _ => {},
+    g.slent.push(f);
+    g.slent.push(p);
+    g.slent.push(pos);
+    g.slent.push(inst);
+    g.slent.push(a.nodes[at].pos);
+    g.slent.push(a.nodes[at].end);
+    return true;
+}
+
+// Once every body is checked: each such local whose callee may write it
+// needs its enum (defer_lent).
+fn shape_lent_needs(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    for i in 0..g.slent.len / 6 {
+        var seen: i64[>..] = [];
+        if lends_on(g, a, src, g.slent[6 * i], g.slent[6 * i + 1], seen) {
+            shape_need_at(g, g.slent[6 * i + 2], g.slent[6 * i + 3], SH_FIXED, g.slent[6 * i + 4], g.slent[6 * i + 5]);
         }
     }
-    return true;
 }
