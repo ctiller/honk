@@ -11,6 +11,9 @@ import .expr;
 import .call;
 import .linear;
 import .places;
+import .generic;
+import .typeargs;
+import .threads;
 
 let R_PROGRAM: i64 = 60;   // Call of a program's build, run or abandon: aux, the program; nx, PG_*
 let PG_BUILD: i64 = 0;
@@ -39,12 +42,21 @@ fn handle_type(g: Prog&, a: hast::Ast&, src: const u8[:], p: i64) -> i64 {
 
 // A program's parameters are flat and have no defaults, but main's,
 // which the system supplies (§11.3).
-fn program_params(g: Prog&, a: hast::Ast&, src: const u8[:], f: hast::FnDecl) -> bool {
+fn program_params(g: Prog&, a: hast::Ast&, src: const u8[:], f: hast::FnDecl, inst: bool = false) -> bool {
     if f.name.tok >= 0 && name_text(a, src, f.name.tok) == "main" {
+        // (`main` is non-generic, §11.3)
+        if f.generics.n > 0 {
+            error(g, a.toks[f.name.tok].pos, "program main must be non-generic (language §11.3)");
+            return false;
+        }
         return true;
     }
     for i in 0..f.params.n {
         let p = a.params[hast::at(a, f.params, i)];
+        // (a generic one's types are each instance's)
+        if p.default < 0 && f.generics.n > 0 && !inst {
+            continue;
+        }
         if p.default >= 0 {
             var m: u8[>..] = [];
             format(m, f"program parameter {name_text(a, src, p.name)} has a default");
@@ -55,48 +67,12 @@ fn program_params(g: Prog&, a: hast::Ast&, src: const u8[:], f: hast::FnDecl) ->
         if failed(g) {
             return false;
         }
-        if !flat(g, t) {
+        if !flat_value(g, t) {
             var m: u8[>..] = [];
             format(m, f"parameter {name_text(a, src, p.name)} of program {name_text(a, src, f.name.tok)} is not flat");
             error(g, a.toks[p.name].pos, m);
             return false;
         }
-    }
-    return true;
-}
-
-// Whether t is flat (§1.1): no references, slices or arrays that are not
-// fixed, at any depth.
-fn flat(g: Prog&, t: i64) -> bool {
-    let u = g.types[t];
-    match u.k {
-        Ref => {
-            return false;
-        },
-        Slice => {
-            return false;
-        },
-        Arr => {
-            return false;
-        },
-        Str => {
-            return false;
-        },
-        Opt => {
-            return false;
-        },
-        Array => {
-            return flat(g, u.a);
-        },
-        Struct => {
-            let s = g.structs[u.a];
-            for i in 0..s.n {
-                if !flat(g, g.flds[s.first + i].ty) {
-                    return false;
-                }
-            }
-        },
-        _ => {},
     }
     return true;
 }
@@ -147,7 +123,7 @@ fn program_type(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, args: hast
     }
     match a.types[hast::at(a, args, 0)].t {
         Named n => {
-            if n.name.parts == 1 && n.args.n == 0 {
+            if n.name.parts == 1 {
                 var f = find_fn(g, a, src, n.name.tok);
                 if f < 0 {
                     for d in 0..a.decls.len {
@@ -167,6 +143,12 @@ fn program_type(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, args: hast
                     f = find_fn(g, a, src, n.name.tok);
                 }
                 if f >= 0 && g.fns[f].kind == hast::FnKind.Program {
+                    if g.fns[f].generic || n.args.n > 0 {
+                        f = program_instance(g, a, src, f, n.args, pos);
+                        if f < 0 {
+                            return g.t_unit;
+                        }
+                    }
                     return handle_type(g, a, src, f);
                 }
             }
@@ -175,6 +157,62 @@ fn program_type(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, args: hast
     }
     error(g, pos, "unknown type: Program");
     return g.t_unit;
+}
+
+// The instance of program f that a type's arguments args name (§11.3), or
+// -1.
+fn program_instance(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, args: hast::List, pos: i64) -> i64 {
+    let gens = fn_decl_of(a, g.fns[f].decl).generics;
+    if args.n != gens.n {
+        error(g, pos, "wrong number of type arguments");
+        return -1;
+    }
+    let first = g.targs.len;
+    for k in 0..gens.n {
+        g.targs.push(TypeArg { ty: -1 });
+    }
+    for k in 0..gens.n {
+        g.targs[first + k] = resolve_arg(g, a, src, hast::at(a, args, k));
+    }
+    if failed(g) {
+        return -1;
+    }
+    let k = instantiate_fn(g, a, src, f, first, pos);
+    return if k < 0 || literal_instance(g, a, k, pos) {
+        -1
+    } else {
+        k
+    };
+}
+
+// Whether instance k of a generic program has a type argument that a
+// literal alone binds, a literal parameter (§7.7): which instance, and so
+// which handle type (§11.3), that is the text does not say
+// (docs/findings/program-instance-of-a-literal-parameter.md).
+fn literal_instance(g: Prog&, a: hast::Ast&, k: i64, pos: i64) -> bool {
+    if g.fns[k].tmpl < 0 {
+        return false;
+    }
+    let n = fn_decl_of(a, g.fns[g.fns[k].tmpl].decl).generics.n;
+    for i in 0..n {
+        if lit_type(g, g.targs[g.fns[k].targs + i].ty) {
+            unsupported(g, pos, "a program instance whose type argument a literal alone binds");
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether type t is a literal parameter's, or built on one.
+fn lit_type(g: Prog&, t: i64) -> bool {
+    if t < 0 {
+        return false;
+    }
+    if t == g.t_lit || t == g.t_flit {
+        return true;
+    }
+    let u = g.types[t];
+    return (u.k == TK.Array || u.k == TK.Arr || u.k == TK.Slice || u.k == TK.Ref || u.k == TK.Opt) && lit_type(g, u.a);
 }
 
 // The program a handle type is of, or -1.
@@ -190,9 +228,31 @@ fn handle_of(g: Prog&, t: i64) -> i64 {
 // or -2 when the call is none of them.
 fn check_program_call(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, recv: i64, text: const u8[:], args: hast::List) -> i64 {
     if recv >= 0 && text == "build" {
-        let p = program_named(g, a, src, recv);
+        var p = program_named(g, a, src, recv);
+        var tyargs = hast::List { first: 0, n: 0 };
+        match a.nodes[recv].e {
+            Ident q => {
+                tyargs = q.name.targs;
+            },
+            _ => {},
+        }
         if p < 0 {
-            return -2;
+            if tyargs.n == 0 {
+                return -2;
+            }
+            error(g, a.nodes[recv].pos, "type arguments before .build: this is not a program");
+            return g.t_unit;
+        }
+        if tyargs.n > 0 && !g.fns[p].generic {
+            error(g, a.nodes[recv].pos, "type arguments to a program that is not generic");
+            return g.t_unit;
+        }
+        if g.fns[p].generic && args.n == g.fns[p].n {
+            // (an instance of it, as a call's, §7.7)
+            p = infer_call(g, a, src, e, p, tyargs, -1, args, -1);
+            if p < 0 || literal_instance(g, a, p, a.nodes[e].pos) {
+                return g.t_unit;
+            }
         }
         let fi = g.fns[p];
         if args.n != fi.n {
