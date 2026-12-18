@@ -193,6 +193,9 @@ RUNNERS = {
     "honkc/tc/testdata/local_type_scopes/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/tc/testdata/linear_pointee_copies/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
     "honkc/tc/testdata/long_returns/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
