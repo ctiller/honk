@@ -85,33 +85,48 @@ fn pool_leaf(g: Prog&, a: hast::Ast&, src: const u8[:], ns: i64[>..]&, ps: i64[>
             // member's own local dies with it (member_ref).
             if g.nres[e] == R_GLOBAL {
                 error(g, a.nodes[e].pos, "a pool member must be a parameter or a component of a root struct the handler owns");
+            } else if !inline && pool_root(g, a, src, ns, ps, e) == -3 {
+                error(g, a.nodes[e].pos, "a pool member must return the same array on every path");
             }
         },
         Dot d => {
             var ok = false;
             var direct = true;
+            var several = false;
             match a.nodes[d.obj].e {
                 Ident _ => {
                     // A root struct the handler owns, named or through a
                     // local alias: not one it borrows, or an inline
                     // handler's captured one (§3.7).
-                    let k = if inline {
-                        -1
-                    } else {
-                        pool_root(g, a, src, ns, ps, d.obj)
-                    };
+                    var ks: i64[>..] = [];
+                    if !inline {
+                        pool_roots(g, a, src, ns, ps, d.obj, ks);
+                    }
+                    var owned = ks.len > 0;
+                    for k in ks {
+                        if k < 0 || g.scopes[k].is_ref {
+                            owned = false;
+                        }
+                        // (an alias rebound to another: two arrays)
+                        if k != ks[0] {
+                            several = true;
+                        }
+                    }
                     let ot0 = settle(g, g.nty[d.obj]);
                     let ot = if g.types[ot0].k == TK.Ref {
                         g.types[ot0].a
                     } else {
                         ot0
                     };
-                    ok = k >= 0 && !g.scopes[k].is_ref && g.types[ot].k == TK.Struct && g.structs[g.types[ot].a].root;
+                    ok = owned && g.types[ot].k == TK.Struct && g.structs[g.types[ot].a].root;
                 },
                 Dot _ => {
                     direct = false;
                 },
                 _ => {},
+            }
+            if ok && several {
+                error(g, a.nodes[e].pos, "a pool member must return the same array on every path");
             }
             if ok {
                 return;
@@ -159,12 +174,52 @@ fn pool_place(g: Prog&, a: hast::Ast&, src: const u8[:], ns: i64[>..]&, ps: i64[
 }
 
 // The scope of the handler parameter the name x (an Ident in a pool
-// member's body) is rooted in: itself, or through local aliases (`let y =
-// o;`, `let y = &o;`) each found by the declaration in scope where it is
-// named; -1 if none.
+// member's body) is rooted in, through local aliases (pool_roots): -1 if
+// none, -3 if it may be rooted in two.
 fn pool_root(g: Prog&, a: hast::Ast&, src: const u8[:], ns: i64[>..]&, ps: i64[>..]&, x: i64) -> i64 {
-    var e = x;
-    for depth in 0..16 {
+    var ks: i64[>..] = [];
+    pool_roots(g, a, src, ns, ps, x, ks);
+    for k in ks {
+        if k < 0 {
+            return -1;
+        }
+        if k != ks[0] {
+            return -3;
+        }
+    }
+    return if ks.len > 0 {
+        ks[0]
+    } else {
+        -1
+    };
+}
+
+// The scopes of the handler parameters the name x (an Ident in a pool
+// member's body) may be rooted in, each pushed to out (-1 for one that is
+// none): itself, or through local aliases (`let y = o;`, `let y = &o;`)
+// each found by the declaration in scope where it is named, and through
+// every value the body assigns or rebinds (`.=`, language §3.8) one to.
+fn pool_roots(g: Prog&, a: hast::Ast&, src: const u8[:], ns: i64[>..]&, ps: i64[>..]&, x: i64, out: i64[>..]&) {
+    var work: i64[>..<] = [x];
+    var seen: i64[>..<] = [];
+    while work.len > 0 {
+        var e = work[work.len - 1];
+        work.pop();
+        if e < 0 || seen.len >= 64 {
+            out.push(-1);
+            if e < 0 {
+                continue;
+            }
+            return;
+        }
+        match a.nodes[e].e {
+            Unary u => {
+                if u.op == htok::Kind.BitAnd {
+                    e = u.expr;
+                }
+            },
+            _ => {},
+        }
         var tok = -1;
         match a.nodes[e].e {
             Ident i => {
@@ -175,31 +230,66 @@ fn pool_root(g: Prog&, a: hast::Ast&, src: const u8[:], ns: i64[>..]&, ps: i64[>
             _ => {},
         }
         if tok < 0 {
-            return -1;
+            out.push(-1);
+            continue;
         }
         let init = binding_at(a, src, ns, ps, e, tok);
         if init == -2 {
-            return -1;
+            out.push(-1);
+            continue;
         }
         if init == -1 {
             let k = lookup(g, a, src, tok);
-            return if k >= g.hbase && k < g.hscope {
+            out.push(if k >= g.hbase && k < g.hscope {
                 k
             } else {
                 -1
-            };
+            });
+            continue;
         }
-        e = init;
-        match a.nodes[e].e {
-            Unary u => {
-                if u.op == htok::Kind.BitAnd {
-                    e = u.expr;
+        var again = false;
+        for s in seen {
+            if s == init {
+                again = true;
+            }
+        }
+        if again {
+            continue;
+        }
+        seen.push(init);
+        work.push(init);
+        assigned_to(a, src, ns, ps, tok, init, work);
+    }
+}
+
+// Push to out each value pool member body (pool_tree's nodes ns, their
+// parents ps) assigns to or rebinds the local named tok's text whose
+// declaration's initializer is init.
+fn assigned_to(a: hast::Ast&, src: const u8[:], ns: i64[>..]&, ps: i64[>..]&, tok: i64, init: i64, out: i64[>..<]&) {
+    let nm = name_text(a, src, tok);
+    for x in ns {
+        match a.nodes[x].e {
+            Assign s => {
+                for j in 0..s.lhs.n {
+                    let l = hast::at(a, s.lhs, j);
+                    match a.nodes[l].e {
+                        Ident i => {
+                            if i.name.parts == 1 && !i.name.global && name_text(a, src, i.name.tok) == nm && binding_at(a, src, ns, ps, l, i.name.tok) == init {
+                                // (one not paired with its value is none)
+                                out.push(if s.lhs.n == s.rhs.n {
+                                    hast::at(a, s.rhs, j)
+                                } else {
+                                    -1
+                                });
+                            }
+                        },
+                        _ => {},
+                    }
                 }
             },
             _ => {},
         }
     }
-    return -1;
 }
 
 // The declaration of name tok's text in scope at node site of a pool
