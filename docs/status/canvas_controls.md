@@ -41,6 +41,30 @@ which the owner intersects again on its second visit. Scissors rounded
 outside the viewport leave the canvas's previous scissor active.
 Drawings missing the viewport cannot change it. Border contact counts.
 
+## Containers
+
+[CenterContainer and MarginContainer](../../ports/godot/container_layout.honk)
+fit visible direct Control children. CenterContainer centers their bounded
+minimum sizes, rounding down. With `use_top_left` the center is the local
+origin and children contribute no minimum. MarginContainer accepts signed
+`theme_override_constants/margin_*` values for left, top, right and bottom.
+Non-filling children take their desired size within the available span
+and their bounds. Size flags align them at the start, center or end.
+Horizontal alignment follows the container's direction. Containers propagate maximum
+sizes by default. Set `propagate_maximum_size` to override the default.
+At initial entry, children see the outer maximum before theme margins
+apply. A live margin change moves children but leaves their inherited
+limit in place until another maximum update. Hidden controls can keep
+their old rectangles until shown or notified of a parent resize.
+
+For live edits, pass updated settings to `apply_control` and call
+`layout_controls`. Use `override_margin` on those settings for a theme
+assignment. Even repeating the current value schedules a sort.
+Call `flush_minimums` before querying sorted rectangles.
+`render_scene` does this automatically. Sorting resets child anchors,
+rotation and scale. Immutable snapshots alone cannot drain deferred edits.
+No other containers, theme resources or recursive TextureRect fit negotiation.
+
 ## TextureRect
 
 TextureRect supports seven stretch modes, six expand modes and flips.
@@ -51,7 +75,7 @@ edits. Detached controls retain a valid minimum
 or cache the first read until reentry.
 Atlas tiles wrap in the Honk fragment shader. As in
 Godot, these tiles ignore flips without margins and nonzero margins
-can distort tiling. Containers, locale lookup, themes and input are unsupported.
+can distort tiling.
 
 ## NinePatchRect
 
@@ -70,5 +94,5 @@ Collapsed or reversed source spans are device dependent.
 
 ## Results
 
-The 4,871 matching layout traces contain 14,614 control records.
-Coverage includes 2,879 TextureRect frames and 280 NinePatchRect frames.
+The 5,210 matching layout traces contain 15,917 control records.
+Coverage includes 2,879 TextureRect, 280 NinePatchRect and 332 container frames.
