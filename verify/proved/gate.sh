@@ -5,15 +5,18 @@
 # Honk writes; and the proof has teeth: a miscompile put into the encoder,
 # a wrong machine model, a mistranslating honkic and a weaker reading of
 # the statement each make it fail.
+# This builds and runs; honkic/gate.honk decides.
 #   env: LEAN (default: lean on PATH, else ~/.elan/bin/lean)
+#        HONKC (default: build/honkc_cur, else build/honkc): builds honkic
 #        HONK (default: target/release/honk0): runs enc_dump.honk
-#        JOBS (default 4): mutations checked at once
+#        JOBS (default 1): mutations checked at once, up to 7.2 GB of memory each
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 LEAN="${LEAN:-$(command -v lean || echo "$HOME/.elan/bin/lean")}"
+HONKC="${HONKC:-$([ -x "$ROOT/build/honkc_cur" ] && echo "$ROOT/build/honkc_cur" || echo "$ROOT/build/honkc")}"
 HONK="${HONK:-$ROOT/target/release/honk0}"
-TMP="$(mktemp -d /tmp/verify-proved-XXXXXX)"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/verify-proved-XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 MODEL="state flags insn softfloat decode_sse decode exec_alu exec_sse exec"
@@ -22,41 +25,48 @@ PROOFS="Window MovRR Disp MovImm AluRR Layout Bytes Mem MovMem StoreLoad"
 THEOREMS="Proofs.codeAt_of_bytes Proofs.codeAt_of_region Proofs.laid_alone Proofs.write_byte_in Proofs.read_byte_in Proofs.write_mem_in Proofs.read_mem_in Proofs.mov_rr_moves Proofs.mov_rr_alone Proofs.mov_ri_sets Proofs.mov_ri_alone Proofs.alu_rr_steps Proofs.mov_mr_stores Proofs.mov_rm_loads Proofs.mov_mr_writes Proofs.mov_rm_reads"
 AXIOMS="propext Quot.sound Classical.choice"
 
-# prove <tree> <dir>: builds honkic's Lean of <tree>'s sources and checks <tree>'s proofs in <dir>.
-# 0: Lean accepts every file and each theorem rests on Lean's own axioms alone. 2: Lean rejects the
-# proofs. 1: there is nothing to check them against (honkic or Lean rejects the definitions).
+# build <source> <out>
+build() {
+  "$HONKC" build --admit --trust=unverified -O0 --stdlib "$ROOT/stdlib" "$1" -o "$2" > "$2.txt" 2>&1 || {
+    head -5 "$2.txt"
+    echo "verify/proved gate: FAIL $HONKC does not build $1"
+    return 1
+  }
+}
+
+# prove <honkic> <tree> <dir>: honkic's Lean of <tree>'s sources, and <tree>'s proofs checked against it in
+# <dir>. What honkic and Lean say of the definitions goes to defs.txt, of the proofs to proofs.txt, each
+# command's followed by its exit status; the first to fail is the last run.
 prove() {
-  local tree="$1" dir="$2" m
+  local honkic="$1" tree="$2" dir="$3" m
   mkdir -p "$dir"
-  (cd "$tree" && python3 -B honkic/honkic.py "$dir/X64m.lean" $(for m in $MODEL; do echo "machine/x64/$m.honk"; done) &&
-    python3 -B honkic/honkic.py "$dir/X64enc.lean" --root mov_rr --root mov_rm --root mov_mr --root alu_rr --root mov_ri --namespace x64 $ENCODER) > "$dir/out.txt" 2>&1 || return 1
+  logged() {
+    local log="$1" rc=0
+    shift
+    "$@" >> "$dir/$log" 2>&1 || rc=$?
+    echo "exit $rc" >> "$dir/$log"
+    return "$rc"
+  }
+  : > "$dir/proofs.txt"
+  cd "$tree"
+  logged defs.txt "$honkic" "$dir/X64m.lean" $(for m in $MODEL; do echo "machine/x64/$m.honk"; done) || return 0
+  logged defs.txt "$honkic" "$dir/X64enc.lean" --root mov_rr --root mov_rm --root mov_mr --root alu_rr --root mov_ri --namespace x64 $ENCODER || return 0
   cp "$tree/honkic/Honk.lean" "$tree"/verify/proved/*.lean "$dir/"
+  cd "$dir"
+  export LEAN_PATH="$dir"
   for m in Honk X64m X64enc Kernel Step; do
-    (cd "$dir" && LEAN_PATH="$dir" timeout 900 "$LEAN" -o "$m.olean" "$m.lean") >> "$dir/out.txt" 2>&1 || return 1
+    logged defs.txt timeout 900 "$LEAN" -o "$m.olean" "$m.lean" || return 0
   done
-  : > "$dir/proof.txt"
   for m in $PROOFS; do
-    (cd "$dir" && LEAN_PATH="$dir" timeout 1800 "$LEAN" -o "$m.olean" "$m.lean") >> "$dir/proof.txt" 2>&1 || return 2
-    if grep -q "error\|sorry" "$dir/proof.txt"; then
-      return 2
-    fi
-  done
-  for m in $THEOREMS; do
-    local line
-    line="$(tr '\n' ' ' < "$dir/proof.txt" | sed -n "s/.*'$m' depends on axioms: \[\([^]]*\)\].*/\1/p")"
-    [ -n "$line" ] || return 2
-    for a in $(echo "$line" | tr ',' ' '); do
-      case " $AXIOMS " in *" $a "*) ;; *) echo "error: $m rests on $a" >> "$dir/proof.txt"; return 2 ;; esac
-    done
+    logged proofs.txt timeout 1800 "$LEAN" -o "$m.olean" "$m.lean" || return 0
   done
 }
 
-if ! prove "$ROOT" "$TMP/real"; then
-  cat "$TMP/real/out.txt" "$TMP/real/proof.txt" 2>/dev/null | grep -v "dead code" | head -30 >&2
-  echo "verify/proved gate: FAIL Lean does not accept the proofs" >&2
-  exit 1
-fi
-echo "verify/proved gate: Lean's kernel accepts $THEOREMS over the real x64::mov_rr, mov_ri, mov_mr, mov_rm, alu_rr and x64m::step"
+build "$ROOT/honkic/gate.honk" "$TMP/gate" >&2
+build "$ROOT/honkic/main.honk" "$TMP/honkic" >&2
+
+(prove "$TMP/honkic" "$ROOT" "$TMP/real")
+"$TMP/gate" proved "$TMP/real" $THEOREMS -- $AXIOMS
 
 # honkic's Lean of the encoders writes what the Honk writes: on mov_rr's whole domain, and on mov_rm's and
 # mov_mr's for every width, register and base register with nine displacements, on alu_rr's whole domain, and
@@ -66,20 +76,16 @@ echo "verify/proved gate: Lean's kernel accepts $THEOREMS over the real x64::mov
   echo "verify/proved gate: FAIL $HONK does not run enc_dump.honk" >&2
   exit 1
 }
-(cd "$TMP/real" && LEAN_PATH="$TMP/real" "$LEAN" EncDump.lean) > "$TMP/lean.txt" 2>&1
-if [ "$(wc -l < "$TMP/honk.txt")" != 29184 ] || ! cmp -s "$TMP/honk.txt" "$TMP/lean.txt"; then
-  diff "$TMP/honk.txt" "$TMP/lean.txt" | head -6 >&2 || true
-  echo "verify/proved gate: FAIL honkic's Lean of the encoders and the Honk write different bytes" >&2
-  exit 1
-fi
-echo "verify/proved gate: honkic's Lean of x64::mov_rr, mov_rm, mov_mr, alu_rr and mov_ri writes the Honk's bytes on all 29184 operand choices"
+(cd "$TMP/real" && LEAN_PATH="$TMP/real" "$LEAN" EncDump.lean) > "$TMP/lean.txt" 2>&1 || true
+"$TMP/gate" encodings "$TMP/honk.txt" "$TMP/lean.txt" 29184
 
 # mutant <label> <file> <old> <new>: the tree with <old> replaced by <new> in <file> must fail prove,
-# at the proofs. Mutations are checked JOBS at once; each writes its verdict to $TMP/verdict.<n>.
-JOBS="${JOBS:-4}"
+# at the proofs. Mutations are checked JOBS at once; each writes its verdict to $TMP/verdict.<n>, and
+# $TMP/ok.<n> where it is the right one.
+JOBS="${JOBS:-1}"
 count=0
 one_mutant() {
-  local n="$1" label="$2" file="$3" old="$4" new="$5" tree="$TMP/tree.$1" dir="$TMP/mutant.$1"
+  local n="$1" label="$2" file="$3" old="$4" new="$5" tree="$TMP/tree.$1" dir="$TMP/mutant.$1" honkic="$TMP/honkic"
   mkdir -p "$tree/honkc/be/x64" "$tree/honkc/demand" "$tree/machine" "$tree/verify"
   cp "$ROOT/honkc/be/types.honk" "$tree/honkc/be/"
   cp "$ROOT/honkc/demand/be_x64.honk" "$tree/honkc/demand/"
@@ -87,22 +93,14 @@ one_mutant() {
   cp -r "$ROOT/machine/x64" "$tree/machine/x64"
   cp -r "$ROOT/honkic" "$tree/honkic"
   cp -r "$ROOT/verify/proved" "$tree/verify/proved"
-  python3 - "$tree/$file" "$old" "$new" <<'PY' || { echo "FAIL mutation [$label]: its pattern is not in $file exactly once"; return; }
-import sys
-p, old, new = sys.argv[1:4]
-s = open(p).read()
-if s.count(old) != 1:
-    sys.exit(1)
-open(p, "w").write(s.replace(old, new))
-PY
-  local rc=0
-  prove "$tree" "$dir" || rc=$?
-  if [ "$rc" = 0 ]; then
-    echo "FAIL mutation [$label] SURVIVED: the proofs still pass"
-  elif [ "$rc" != 2 ]; then
-    echo "FAIL mutation [$label] left nothing to prove against (honkic or Lean rejects the definitions): $(grep -v "dead code" "$dir/out.txt" | head -2 | tr '\n' ' ')"
-  else
-    echo "mutation [$label] fails the proofs: $(grep -m1 -o "error.*" "$dir/proof.txt" | cut -c1-90)"
+  ln -s "$ROOT/honki" "$tree/honki"
+  "$TMP/gate" edit "$tree/$file" "$old" "$new" || return 0
+  case "$file" in
+    honkic/*.honk) honkic="$tree/translator"; build "$tree/honkic/main.honk" "$honkic" || return 0 ;;
+  esac
+  (prove "$honkic" "$tree" "$dir")
+  if "$TMP/gate" unproved "$dir" "$label" $THEOREMS -- $AXIOMS; then
+    touch "$TMP/ok.$n"
   fi
   rm -rf "$tree" "$dir"
 }
@@ -188,7 +186,7 @@ mutant "model: a 32-bit write keeps the high half" machine/x64/state.honk \
     }
     return val;'
 # A mistranslating honkic.
-mutant "honkic: << as >>" honkic/exprs.py '"<<": "shl"' '"<<": "shr"'
+mutant "honkic: << as >>" honkic/expr.honk 'Shl => "shl"' 'Shl => "shr"'
 mutant "honkic: a function that calls itself is given no depth to call in" honkic/Honk.lean \
   'def callDepth : Nat := 1 <<< 16' 'def callDepth : Nat := 0'
 mutant "model: the halves of four fetched bytes are joined at eight bits" machine/x64/insn.honk \
@@ -222,14 +220,12 @@ mutant "statement: mov_ri takes every constant at every width" verify/proved/Mov
 wait
 failed=0
 for n in $(seq 1 "$count"); do
-  verdict="$(cat "$TMP/verdict.$n" 2>/dev/null || true)"
-  case "$verdict" in
-    "mutation ["*"] fails the proofs:"*) echo "verify/proved gate: $verdict" ;;
-    *) echo "verify/proved gate: ${verdict:-FAIL mutation $n gave no verdict}" >&2; failed=1 ;;
-  esac
+  echo "verify/proved gate: $(cat "$TMP/verdict.$n" 2>/dev/null)"
+  [ -e "$TMP/ok.$n" ] || failed=1
 done
 if [ "$failed" != 0 ]; then
+  echo "verify/proved gate: FAIL a mutation above has the wrong verdict, or none" >&2
   exit 1
 fi
 
-echo "verify/proved gate: passed ($THEOREMS; 29184 encodings compared; $count mutations)"
+echo "verify/proved gate: passed ($count mutations)"
