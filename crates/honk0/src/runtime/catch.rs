@@ -91,6 +91,8 @@ GS_API void gs_catch_end(int64_t depth) {
     }
 }
 
+static uintptr_t gs_less(uintptr_t a, uintptr_t b) { return a > b ? a - b : 0; }
+
 /* An unwind's `defer`s run once the frames their own frame called are
    unwound (language §7.9), so each has the rest of the budget (§10.4) at
    that frame's depth. Those frames still lie on the stack here: the limit
@@ -103,8 +105,6 @@ GS_API void gs_catch_end(int64_t depth) {
 #define GS_DEFER_SLACK (GS_STACK_HEADROOM / 4)
 #define GS_DEFER_ROOM ((uintptr_t)1 << 30)
 static GS_TLS uintptr_t gs_defer_credit;
-
-static uintptr_t gs_less(uintptr_t a, uintptr_t b) { return a > b ? a - b : 0; }
 
 static void gs_run_defers(void *target) {
     uintptr_t here = GS_SP(), limit = gs_stack_limit, credit = gs_defer_credit;
@@ -142,14 +142,31 @@ static void gs_unwind_defers(int64_t target) {
     gs_run_defers(&target);
 }
 #else
-/* Under build --freestanding each `defer` runs where its body has room for
-   its bound, or else on the unwind stack (freestanding_rt.h's
-   gs_fs_thunk_call). */
-static void gs_unwind_defers(int64_t target) {
-    while (gs_ndefer > target) {
+/* Under build --freestanding the same, on a stack from the pool
+   (freestanding_rt.h's gs_fs_on_stack) where too little is left here.
+   Where the pool has no room, the `defer`s run here: each thunk moves its
+   body to the unwind stack where it has no room for its bound
+   (gs_fs_thunk_call). */
+static void gs_run_defers(void *target) {
+    uintptr_t here = GS_SP(), limit = gs_stack_limit;
+    while (gs_ndefer > *(int64_t *)target) {
         gs_defer_frame d = gs_defers[--gs_ndefer];
+        uintptr_t to = gs_less(here, gs_less(d.sp, d.limit));
+        GS_SET_STACK_LIMIT(to < limit ? limit : to);
         if (d.fn) d.fn(d.env);
     }
+    GS_SET_STACK_LIMIT(limit);
+}
+
+/* (4096: gs_run_defers' own frame, and the thunk's) */
+static void gs_unwind_defers(int64_t target) {
+    uintptr_t room = 0;
+    for (int64_t i = target; i < gs_ndefer; i++) {
+        uintptr_t r = gs_less(gs_defers[i].sp, gs_defers[i].limit);
+        if (r > room) room = r;
+    }
+    if (gs_less(GS_SP(), gs_stack_limit) < room && gs_fs_on_stack(room + 4096, gs_run_defers, &target)) return;
+    gs_run_defers(&target);
 }
 #endif
 
