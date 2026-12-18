@@ -13,7 +13,11 @@ fn child_order_changed(scene: SceneTree&, parent: i64, child: i64) / {} {
             var c = g.settings;
             if c.container != Container.None && is_control((scene.branches[child] by runtime_check()).node) {
                 c.sort_pending = true;
-                c.minimum_valid = false;
+                // update_minimum_size returns early outside the tree.
+                // A detached size setter can still read the old bound.
+                if c.attached {
+                    c.minimum_valid = false;
+                }
             }
             c.redraw = true;
             (scene.branches[parent] by runtime_check()).node.effect = CanvasEffect.Gui { settings: c };
@@ -35,7 +39,10 @@ fn propagate_maximum(scene: SceneTree&, id: i64, settings: Control, after_entry:
                 // add_child_notify reads the current margins for that child.
                 // Existing siblings retain their limits until the parent
                 // publishes a new maximum to all its children.
-                if !after_entry && settings.attached && settings.inherited_revision == revision {
+                // Hidden containers publish again after their children
+                // enter, so those children still see the previous sort.
+                if !after_entry && settings.inherited_revision == revision
+                    && (settings.attached || (settings.maximum_revision > 0 && !item_visible(scene, p))) {
                     limit = settings.inherited_maximum;
                 } else if propagates_maximum(parent) {
                     // add_child_notify reads the maximum before entry.
@@ -132,7 +139,7 @@ fn report_maximum(scene: SceneTree&, queue: LayoutQueue&, id: i64) / {} {
                 c.last_maximum = limit;
                 c.sort_parent = true;
                 scene.branches[id].node.effect = CanvasEffect.Gui { settings: c };
-                invalidate_ancestors(scene, branch.parent);
+                invalidate_container(scene, branch.parent);
             }
         },
         _ => {},
@@ -151,7 +158,7 @@ fn container_floor(x: f32) -> f32 / {} {
     }
 }
 
-fn container_minimum(scene: SceneTree&, id: i64, c: Control&, notify: bool = false, consume: bool = true, read_desired: bool = false) -> f32[2], bool / {} {
+fn container_minimum(scene: SceneTree&, id: i64, c: Control&, notify: bool = false, consume: bool = true, read_desired: bool = false, detached: bool = false) -> f32[2], bool / {} {
     // An insertion already queued a sort and invalidated the minimum
     // before a reentering child's desired-size signal could arrive.
     var minimum_first = c.desired_pending || (c.sort_pending && !c.minimum_valid);
@@ -200,15 +207,22 @@ fn container_minimum(scene: SceneTree&, id: i64, c: Control&, notify: bool = fal
                     var measured = g.settings;
                     // A deferred desired-size read also caches each bounded
                     // child request until its next minimum measurement.
-                    if read_desired && measured.desired_stale && c.container != Container.Margin && c.container != Container.Aspect {
+                    let use_child_desired = c.container == Container.Panel || c.container == Container.Margin;
+                    if read_desired && measured.desired_stale && !use_child_desired && c.container != Container.Aspect {
                         measured.desired_stale = false;
                         scene.branches[child].node.effect = CanvasEffect.Gui { settings: measured };
                     }
-                    if !measured.attached {
+                    if !measured.attached && (!detached || measured.maximum_revision == 0) {
                         measured.margins = [0; 4];
                     }
+                    // Detached reads retain the last themed margins and
+                    // the combined maximum cached before removal.
+                    if detached && measured.maximum_valid {
+                        measured.maximum = measured.cached_maximum;
+                        measured.inherited_maximum = [-1; 2];
+                    }
                     let size = bounded_minimum(measured);
-                    let request = if c.container == Container.Margin {
+                    let request = if use_child_desired {
                         g.settings.desired
                     } else {
                         bounded_minimum(g.settings, true)
@@ -369,6 +383,8 @@ fn fit_child(parent: Control, node: Node2D&, settings: Control, cell: Rect2 = Re
                 parent.size[k] - span
             };
             position[k] = container_floor(delta * 0.5f32);
+        } else if parent.container == Container.Panel {
+            span = parent.size[k];
         } else if is_box(parent) || is_flow(parent) || parent.container == Container.Grid || parent.container == Container.Aspect {
             position[k] = frame.position[k];
             span = frame.size[k];
@@ -442,6 +458,15 @@ fn sort_containers(scene: SceneTree&, measure_only: bool = false) / {} {
                         queue_child_sort(scene, queue, id);
                     } else {
                         report_maximum(scene, queue, id);
+                        // Entry, direction and maximum changes schedule
+                        // a minimum read before descendants can sort.
+                        let changed = g.settings.minimum_pending || g.settings.last_maximum != effective_maximum(g.settings);
+                        let sorting = g.settings.container != Container.None && g.settings.sort_pending && !g.settings.columns_pending;
+                        // Hidden grids and flows still invalidate their
+                        // parents on a direction change.
+                        if (changed || sorting) && g.settings.visible_in_tree && has_control_child(scene, id, ChildFilter.GridOrFlow) {
+                            queue_layout(queue, id, LayoutEvent.Minimum);
+                        }
                     }
                 }
                 if g.settings.container != Container.None {
@@ -549,7 +574,7 @@ fn sort_containers(scene: SceneTree&, measure_only: bool = false) / {} {
                 grow_to_desired(c);
                 // At entry the parent's initial request precedes the
                 // child's first sort and subsequent size signal.
-                if child_limit && !c.has_sorted && c.visible_in_tree && !has_flow_child(scene, index) {
+                if child_limit && !c.has_sorted && c.visible_in_tree && !has_control_child(scene, index, ChildFilter.VisibleFlow) {
                     desired.push(index);
                 }
             }
@@ -561,6 +586,7 @@ fn sort_containers(scene: SceneTree&, measure_only: bool = false) / {} {
     }
     walk_controls(scene, 0, scene.viewport_area, LayoutPass.Arrange);
     var next: i64 = 0;
+    var hidden: i64[>..] = [];
     for i in 0..ids.len {
         let index = ids[ids.len - 1 - i by runtime_check()] by runtime_check();
         if next < before_sort.len && (before_sort[next] by runtime_check()) == index {
@@ -569,21 +595,22 @@ fn sort_containers(scene: SceneTree&, measure_only: bool = false) / {} {
         }
         match (scene.branches[index] by runtime_check()).node.effect {
             Gui g => {
-                var c = g.settings;
+                let c = g.settings;
                 if c.sort_pending && c.visible_in_tree {
                     queue_sort_minimum(scene, queue, index, c);
-                } else if c.sort_pending && c.has_sorted && (c.container == Container.Grid || is_flow(c)) {
-                    // A hidden grid or flow still invalidates its minimum
-                    // at the end of a sort. The next parent resize reads
-                    // it once, even if the child stays the same size.
-                    c.sort_pending = false;
-                    c.minimum_valid = false;
-                    scene.branches[index].node.effect = CanvasEffect.Gui { settings: c };
+                } else if c.sort_pending && (c.container == Container.Grid || is_flow(c)) {
+                    // The visibility signal reaches the parent before
+                    // this container's children disappear. Its queued
+                    // resize can measure the hidden child once more.
+                    hidden.push(index);
                 }
             },
             _ => {},
         }
         queue_child_sort(scene, queue, index);
+    }
+    for index in hidden {
+        queue_layout(queue, index, LayoutEvent.Sort);
     }
     for index in desired {
         queue_layout(queue, index, LayoutEvent.Desired);

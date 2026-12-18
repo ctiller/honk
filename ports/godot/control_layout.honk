@@ -1,6 +1,7 @@
 namespace canvas;
 import .scene;
 import .container_layout;
+import .panel;
 
 enum LayoutPass { Arrange, Settle, Exit, Relink }
 struct PendingNode {
@@ -45,7 +46,9 @@ fn snapshot_control(scene: const SceneTree&, frame: Tree&, offsets: i64[:], pare
         } else {
             c.drawn_size
         };
-        if c.separator == Separator.None {
+        if c.panel || c.container == Container.Panel {
+            draw_panel(list, size);
+        } else if c.separator == Separator.None {
             draw_rect(list, [0.0; 2], size, c.color);
         } else {
             // Center the default one-pixel StyleBoxLine in the integer
@@ -196,6 +199,21 @@ fn invalidate_ancestors(scene: SceneTree&, parent: i64) / {} {
         id = branch.parent;
     }
 }
+// Only containers connect their children's visibility and maximum
+// signals to update_minimum_size. A minimum edit itself propagates
+// through every Control, including ordinary parents.
+fn invalidate_container(scene: SceneTree&, parent: i64) / {} {
+    if parent >= 0 {
+        match (scene.branches[parent] by runtime_check()).node.effect {
+            Gui g => {
+                if g.settings.container != Container.None {
+                    invalidate_ancestors(scene, parent);
+                }
+            },
+            _ => {},
+        }
+    }
+}
 fn was_visible(node: Node2D) -> bool / {} {
     match node.effect {
         Gui g => g.settings.visible_in_tree,
@@ -219,6 +237,7 @@ fn remember_camera_entry(scene: SceneTree&, parent: i64) / {} {
     }
 }
 fn walk_controls(scene: SceneTree&, root_id: i64, area: Area, pass: LayoutPass) / {} {
+    var detached: i64[>..] = [];
     let parent_id = (scene.branches[root_id] by runtime_check()).parent;
     var stack: PendingNode[>..] = [PendingNode { id: root_id, parent: parent_id, area: area }];
     while stack.len > 0 {
@@ -265,6 +284,16 @@ fn walk_controls(scene: SceneTree&, root_id: i64, area: Area, pass: LayoutPass) 
             refresh_container(scene, visit.id, refresh_size || visit.translation || visit.area.direction_changed || branch.node.direction_changed);
         }
         let child_area = if pass == LayoutPass.Arrange || pass == LayoutPass.Settle {
+            if !visit.area.entering {
+                match branch.node.effect {
+                    Gui g => {
+                        if (g.settings.attached && visible != g.settings.visible_in_tree) || g.settings.local_visible != branch.node.item.visible {
+                            invalidate_container(scene, visit.parent);
+                        }
+                    },
+                    _ => {},
+                }
+            }
             arrange_node((scene.branches[visit.id] by runtime_check()).node, visit.area, area, visible,
                 false, visit.post_entry, visit.translation)
         } else {
@@ -300,6 +329,19 @@ fn walk_controls(scene: SceneTree&, root_id: i64, area: Area, pass: LayoutPass) 
                         sort_children(scene, queue, visit.id, parent);
                     }
                 }
+                if pass == LayoutPass.Relink || pass == LayoutPass.Exit {
+                    if g.settings.read_children {
+                        var c = g.settings;
+                        c.read_children = false;
+                        (scene.branches[visit.id] by runtime_check()).node.effect = CanvasEffect.Gui { settings: c };
+                        if c.container != Container.Center || !c.use_top_left {
+                            cache_child_bounds(scene, visit.id);
+                        }
+                    }
+                    if g.settings.container != Container.None && !g.settings.minimum_valid {
+                        detached.push(visit.id);
+                    }
+                }
                 if visible && g.settings.minimum_pending {
                     // Direction and show notifications start at the
                     // parent. Resizes reach children before the parent
@@ -329,7 +371,10 @@ fn walk_controls(scene: SceneTree&, root_id: i64, area: Area, pass: LayoutPass) 
         }
         // Showing a parent publishes the current limit before children
         // measure their own rectangles on VISIBILITY_CHANGED.
-        let showing = visible && !child_area.entering && is_control(branch.node) && !was_visible(branch.node);
+        // Detached walks still carry local visibility. Only a live
+        // notification can reset a child's allocated limit.
+        let showing = (pass == LayoutPass.Arrange || pass == LayoutPass.Settle)
+            && visible && !child_area.entering && is_control(branch.node) && !was_visible(branch.node);
         var child = branch.last;
         while child >= 0 {
             // POST_ENTER_TREE publishes the themed maximum before a
@@ -345,6 +390,48 @@ fn walk_controls(scene: SceneTree&, root_id: i64, area: Area, pass: LayoutPass) 
                 refresh_limit: (refresh || visit.translation) && child_area.rect_changed });
             child = (scene.branches[child] by runtime_check()).previous;
         }
+    }
+    // A detached setter only sees the node. Rebuild the child bound
+    // bottom up, leaving the first actual size read to cache it.
+    while detached.len > 0 {
+        let id = detached.pop();
+        match (scene.branches[id] by runtime_check()).node.effect {
+            Gui g => {
+                var c = g.settings;
+                var themed = c;
+                themed.separation = c.detached_separation;
+                themed.grid_gap = c.detached_grid_gap;
+                let minimum, _ = container_minimum(scene, id, themed, false, false, false, true);
+                c.intrinsic = minimum;
+                (scene.branches[id] by runtime_check()).node.effect = CanvasEffect.Gui { settings: c };
+            },
+            _ => {},
+        }
+    }
+}
+
+// An uncached container query also reads each visible child's bounds.
+// Propagate those reads on the detached walk before the next setter.
+fn cache_child_bounds(scene: SceneTree&, parent: i64) / {} {
+    var child = (scene.branches[parent] by runtime_check()).first;
+    while child >= 0 {
+        let branch = scene.branches[child] by runtime_check();
+        if branch.node.item.visible {
+            match branch.node.effect {
+                Gui g => {
+                    var c = g.settings;
+                    if !c.minimum_valid {
+                        c.cached_minimum = combined_minimum(c);
+                        c.minimum_valid = true;
+                        c.read_children = c.container != Container.None;
+                    }
+                    cache_maximum(c);
+                    (scene.branches[child] by runtime_check()).node.effect = CanvasEffect.Gui { settings: c };
+                },
+                _ => {},
+            }
+        }
+        child = branch.next;
     }
 }
 
@@ -363,7 +450,11 @@ fn detached_area(node: Node2D&, parent: Area, exiting: bool) -> Area / {} {
                 // Leaving the tree preserves cache validity. A hidden
                 // edit can have invalidated the last measurement.
                 c.minimum_pending = false;
+                // A container can cache a new minimum without resizing.
+                c.cached_minimum = combined_minimum(c);
                 c.detached_separation = c.separation;
+                c.detached_grid_gap = c.grid_gap;
+                c.detached_margins = c.margins;
                 c.attached = false;
                 c.visible_in_tree = false;
                 c.rtl_pending = true;
