@@ -16,9 +16,9 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/honkic-gate-XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 cd "$ROOT"
 
-MODEL="machine/x64/state.honk machine/x64/flags.honk machine/x64/insn.honk machine/x64/softfloat.honk
-  machine/x64/decode_sse.honk machine/x64/decode.honk machine/x64/exec_alu.honk machine/x64/exec_sse.honk
-  machine/x64/exec.honk"
+# The model's files, and x64m.honk, which the evidence files import as "..": honkic is given every file
+# honki reads.
+MODEL="x64m state flags insn softfloat decode_sse decode exec_alu exec_sse exec"
 
 # build <source> <out>
 build() {
@@ -29,14 +29,14 @@ build() {
   }
 }
 
-# evidence <honkic> <Honk.lean> <evidence dir> <output>: what Lean says of the package and the cases there.
+# evidence <honkic> <Honk.lean> <model dir> <output>: what Lean says of the model and the cases in its evidence/.
 evidence() {
   local dir="$TMP/lean"
   rm -rf "$dir"
   mkdir "$dir"
   cp "$2" "$dir/Honk.lean"
   {
-    "$1" "$dir/ev.lean" $MODEL -- "$3"/*.honk && echo "exit $?" || echo "exit $?"
+    "$1" "$dir/ev.lean" $(for m in $MODEL; do echo "$3/$m.honk"; done) -- "$3"/evidence/*.honk && echo "exit $?" || echo "exit $?"
     cd "$dir"
     "$LEAN" -o Honk.olean Honk.lean && echo "exit $?" || echo "exit $?"
     LEAN_PATH="$dir" timeout 600 "$LEAN" ev.lean && echo "exit $?" || echo "exit $?"
@@ -61,13 +61,12 @@ cp honkic/testdata/accepted.lean "$TMP/cases/Accepted.lean"
 ) > "$TMP/cases.txt" 2>&1
 "$TMP/gate" accepted "$TMP/cases.txt"
 
-evidence "$TMP/honkic" honkic/Honk.lean machine/x64/evidence "$TMP/real.txt"
+evidence "$TMP/honkic" honkic/Honk.lean machine/x64 "$TMP/real.txt"
 "$TMP/gate" runs "$TMP/real.txt"
 
-# (the whole of machine/x64, which the evidence files import as "..", for honki's check)
 cp -r machine/x64 "$TMP/tampered"
 "$TMP/gate" edit "$TMP/tampered/evidence/core_0.honk" "rip: 0x0000000000100004" "rip: 0x0000000000100005" "let OBS_0"
-evidence "$TMP/honkic" honkic/Honk.lean "$TMP/tampered/evidence" "$TMP/tampered.txt"
+evidence "$TMP/honkic" honkic/Honk.lean "$TMP/tampered" "$TMP/tampered.txt"
 "$TMP/gate" tampered "$TMP/tampered.txt" core_0_case_0_alu_rr
 
 # honkic-mutation: each must leave Lean a file it accepts and a run that disagrees.
@@ -82,7 +81,7 @@ mutant() {
     *.honk) build "$TMP/tree/honkic/main.honk" "$TMP/mutant" ;;
     *) cp "$TMP/honkic" "$TMP/mutant" ;;
   esac
-  evidence "$TMP/mutant" "$TMP/tree/honkic/Honk.lean" machine/x64/evidence "$TMP/mutant.txt"
+  evidence "$TMP/mutant" "$TMP/tree/honkic/Honk.lean" machine/x64 "$TMP/mutant.txt"
   "$TMP/gate" mistranslated "$TMP/mutant.txt" "$label"
 }
 mutant "translator: ^ as |" expr.honk 'Xor => "xor"' 'Xor => "or"'

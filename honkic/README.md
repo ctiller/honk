@@ -17,11 +17,14 @@ the package. It writes everything asked for or, with the line and the name
 of what it does not translate, nothing.
 
 First `honki` checks the files, and honkic refuses what it does not accept
-(`honki rejects this:` and honki's message). Each file is checked as the
-root of a program, or with `--package <dir>` those before any `--` are
-imported by one root in `<dir>`: so are `honkc`'s files, whose imports name
-modules from `honkc/`. `--stdlib`: the standard library honki reads
-(`stdlib`).
+(`honki rejects this:` and honki's message). Those before any `--` are one
+program, whose root imports each of them from the directory that holds
+them all, or from `--package <dir>`: `honkc`'s files need `honkc/`, whose
+modules their imports name. Each evidence file is the root of a program of
+its own. honkic must be given every file of its package that such a program
+reads, since an import it was not given could change what a name means;
+it refuses one that reads another. `--stdlib`: the standard library honki
+reads (`stdlib`). An evidence file's name must be a word, and no other's.
 
 * [main.honk](main.honk): the command line.
 * [check.honk](check.honk): `honki`'s check of the files.
@@ -53,7 +56,7 @@ Its own refusals of what the cases have shown it would translate though
 `copy()`, or assigned whole through a reference, and a field of no fixed
 size before the last outside a root struct) are a second line, which its
 cases test without the check. A case's `.err` begins with what `honki` says
-of its files.
+of its files as one program.
 
 Every name of the source is written `«name»`, so that no word of Lean's is
 taken for it and the Lean's names are the source's own. The names honkic
