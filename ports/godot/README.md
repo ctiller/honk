@@ -61,6 +61,8 @@ list supported features, comparison results and limits.
   [lighting comparisons](lighting_cases.py) and [scope](../../docs/status/canvas_lighting.md)
 * [Control and ColorRect](control.honk), [layout traversal](control_layout.honk), [property loader](control_text.honk),
   [viewport clipping](clipping.honk), [layout traces](control_trace.honk) and [UI comparisons](control_cases.py)
+* [CenterContainer and MarginContainer](container_layout.honk), [host checks](container_test.honk)
+  and [layout comparisons](container_cases.py)
 * [TextureRect sizing and drawing](texture_rect.honk), [live texture changes](scene_texture.honk),
   [replacement cases](texture_cases.py) and [atlas tile sampling](shaders.honk)
 * [NinePatchRect](nine_patch.honk), [panel comparisons](texture_cases.py)
@@ -88,7 +90,7 @@ at `build/honkc-graphics-pipe.exe`. The mesh comparison used the working tree's
 standard library and `honkc` with SHA-256 prefix `811dc729a4b24d34`.
 
 ```powershell
-foreach ($test in 'tree','scene','png','loader','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail','diffuse','clearcoat','environment') {
+foreach ($test in 'tree','scene','png','loader','container','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail','diffuse','clearcoat','environment') {
     build/honkc-graphics-pipe.exe run "ports/godot/${test}_test.honk"
 }
 py ports/godot/fingerprint.py --honkc build/honkc-graphics-pipe.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
