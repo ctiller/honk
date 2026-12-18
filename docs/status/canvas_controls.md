@@ -105,11 +105,11 @@ or `override_separation` assignments queue a sort. Box alignment and
 `flush_minimums`. Call it before reading sorted rectangles.
 `render_scene` calls it. Immutable snapshots cannot. Sorting resets child anchors,
 rotation and scale. Sub-tolerance resizes may preserve a drawing until redraw.
-No other containers, theme resources or recursive TextureRect fit negotiation.
+No general themes or recursive TextureRect fit negotiation.
 
 ## Separators
 
-HSeparator and VSeparator draw a gray one-pixel StyleBoxLine at the
+By default HSeparator and VSeparator draw a gray one-pixel line at the
 truncated midpoint, extending one pixel past both integer ends unless
 clipped. Minimum length is three pixels. The cross-axis minimum defaults
 to four. Set `theme_override_constants/separation` in scenes or call
@@ -119,17 +119,17 @@ Off-tree theme changes apply on entry.
 
 ## ReferenceRect
 
-Set `editor_only=false` to draw a centered red one-pixel border.
-Edit `border_color` and `border_width` live. Widths clamp at zero.
-A width at least as large as either dimension fills the outer rectangle.
+Set `editor_only=false` for a centered red one-pixel border. Edit
+`border_color` and `border_width` live. Widths clamp at zero. Reaching
+either dimension fills the outer rectangle.
 
 ## Panels
 
 [Panel and PanelContainer](../../ports/godot/panel.honk) draw the default
 translucent StyleBoxFlat. Three-pixel corners shrink to fit short sides.
 Two contours form a one-pixel antialiased edge. PanelContainer fits
-visible children to the full fractional rectangle. Panel leaves child
-layout alone. Custom style boxes are unsupported.
+visible children inside the content margins. Panel leaves child layout
+alone. See [panel and separator overrides](canvas_styles.md).
 
 ## TextureRect
 
@@ -160,13 +160,14 @@ Collapsed or reversed source spans are device dependent.
 
 ## Results
 
-8,562 traces match across 29,526 records, including 2,879 TextureRect,
+9,050 traces match across 30,402 records, including 2,879 TextureRect,
 280 NinePatchRect, 2,218 container and 144 [ReferenceRect](../../ports/godot/reference_rect_cases.py) probes.
 [Ancestor direction edits](../../ports/godot/direction_cases.py) queue box, grid
 and flow sorts even if effective direction stays unchanged (198 frames, 594 records).
 
 Probe | Frames | Records
 ---|---:|---:
+[Style overrides](canvas_styles.md) | 488 | 876
 [Panels](../../ports/godot/panel_cases.py) | 966 | 2,895
 [Separators](../../ports/godot/separator_cases.py) | 308 (28 in boxes) | 440
 [Flow](../../ports/godot/flow_cases.py) | 372 | 2,452 + 396 line counts
