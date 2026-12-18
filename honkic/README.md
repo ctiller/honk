@@ -20,7 +20,10 @@ First `honki` checks the files, and honkic refuses what it does not accept
 (`honki rejects this:` and honki's message). Those before any `--` are one
 program, whose root imports each of them from the directory that holds
 them all, or from `--package <dir>`: `honkc`'s files need `honkc/`, whose
-modules their imports name. Each evidence file is the root of a program of
+modules their imports name; without `--package`, an import of a module of
+the package from its root (`import a.b;`, not `import .a.b;`) is refused,
+since it would name what the choice of files makes it. Each evidence file
+is the root of a program of
 its own. honkic must be given every file of its package that such a program
 reads, since an import it was not given could change what a name means;
 it refuses one that reads another. `--stdlib`: the standard library honki
