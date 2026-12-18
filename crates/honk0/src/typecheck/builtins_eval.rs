@@ -368,7 +368,10 @@ impl<'a> TypeCheck<'a> {
                 if matches!(self.ast.types[vt].kind, TypeKind::Slice { .. }) {
                     self.error(c, "copy takes a value or a reference, not a slice");
                 }
-                if !av.lvalue && !self.ast.types[av.ty.unwrap()].is_plain_ref() {
+                let in_temp = av
+                    .root(&self.ast.vardefs)
+                    .is_some_and(|id| self.ast.vardefs[id].is_temp);
+                if (!av.lvalue || in_temp) && !self.ast.types[av.ty.unwrap()].is_plain_ref() {
                     self.error(c, "copy of a temporary: the value is fresh already");
                 }
                 self.no_rel_ref_copy(args[0], vt, 0, None, None);
