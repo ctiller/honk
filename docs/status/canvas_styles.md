@@ -1,7 +1,7 @@
 # Panel and separator styles
 
-The [scene loader](../../ports/godot/style_text.honk) resolves StyleBoxEmpty
-and StyleBoxLine as subresources or external format-3 `.tres` files through
+The [scene loader](../../ports/godot/style_text.honk) resolves StyleBoxEmpty,
+StyleBoxLine and StyleBoxFlat as subresources or external format-3 `.tres` files through
 `tscn::Resources`. Use `theme_override_styles/panel` on Panel and
 PanelContainer or `theme_override_styles/separator` on HSeparator and
 VSeparator.
@@ -62,7 +62,7 @@ current style. Use `bind_style` to change the slot on an existing node.
 
 * Read the slot with `canvas::style_slot(scene, id)`. A result of -1 means
   there is no shared override. Use `canvas::add_style(scene, box)` for a
-  new Empty or Line slot.
+  new Empty, Line or Flat slot.
 * Call `canvas::bind_style(scene, id, slot)` to share it or pass -1 to
   remove the override.
 * Copy `scene.styles[slot]`, edit the copy and pass it to
@@ -78,8 +78,26 @@ the parent can read the new padding before the child's own notification.
 Off-tree, the last resolved style still supplies padding even if the
 control has since bound a different override.
 
-Slots live for the lifetime of the tree. Inherited Theme resources,
-`resource_local_to_scene` and custom StyleBoxFlat settings remain unsupported.
+Slots live for the lifetime of the tree. Inherited Theme resources
+and `resource_local_to_scene` remain unsupported.
+
+## StyleBoxFlat
+
+Use `canvas::StyleBox { kind: canvas::StyleKind.Flat }` and edit its
+`flat` settings. The [resource reader](../../ports/godot/style_text.honk)
+accepts background, border and shadow colors, four border widths, four
+corner radii, corner detail, expansion margins, skew, shadow size and
+offset, border blending, center fill and antialiasing settings. Side
+arrays start at the left and run clockwise. Corner arrays start at the
+top left. A negative content margin falls back to that side's border
+width. Expanding the drawing or adding a shadow leaves padding unchanged.
+
+The [tessellator](../../ports/godot/flat_style.honk) scales opposing
+borders and radii to fit. Inset curves share any remaining overlap in
+proportion to their borders. Corners use 1 to 20 segments per quarter.
+For curved or skewed boxes, antialiasing feathers the border or fill
+on each side. The port assumes unit viewport oversampling. Separators
+pass the style an integer rectangle while panels retain fractional sizes.
 
 ## Comparisons
 
@@ -93,3 +111,16 @@ identifies the first current holder in the original node order and tracks
 raw margins, resolved minimum size and line properties.
 The [host test](../../ports/godot/shared_style_test.honk) checks path aliases,
 separate instances in two trees and rejected slot and kind changes.
+
+[Flat styles](../../ports/godot/flat_cases.py) add 409 frames, 733 layout
+records and 529 pairs of identity and flat property records. The probes
+compare live changes through shared resources, including edits while one
+holder is detached. They also check the previous child fit before the next
+sort. The [host test](../../ports/godot/style_test.honk) compares the
+general tessellator with the default panel triangle by triangle and
+checks all 920 corner samples against `TransformMath`.
+
+Rotated probes exercise both a root drawn through the vertex shader
+and a child transformed during traversal. The [shader probe](../../ports/godot/shader_probes.honk)
+uses C99 `fmaf` to check the projected points separately from the
+scene's CPU world coordinates. Both paths preserve their own rounding.

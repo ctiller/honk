@@ -56,7 +56,7 @@ static func trace(out: FileAccess, items: Array):
         var line := box as StyleBoxLine
         out.store_32(index)
         out.store_32(owners.get(box, -1))
-        out.store_32(2 if line else 1 if box else 0)
+        out.store_32(3 if box is StyleBoxFlat else 2 if line else 1 if box else 0)
         out.store_32(line.thickness if line else 0)
         out.store_32(int(line.vertical) if line else 0)
         for side in 4:
@@ -70,3 +70,52 @@ static func trace(out: FileAccess, items: Array):
         else:
             for i in 6:
                 out.store_float(0.0)
+
+
+static func edit_flat(box: StyleBoxFlat, op: int, a: int, b: int):
+    match op:
+        166: box.set_border_width(a, b)
+        167: box.set_corner_radius(a, b)
+        168: box.set_expand_margin(a, b * 0.25)
+        169: box.shadow_size = a
+        170: box.shadow_offset = Vector2(a, b) * 0.25
+        171: box.skew = Vector2(a, b) * 0.125
+        172:
+            box.anti_aliasing = a != 0
+            box.anti_aliasing_size = b * 0.25
+        173: box.corner_detail = a
+        174: box.border_blend = a != 0
+        175: box.draw_center = a != 0
+        176: box.bg_color = Color(a * 0.25, 0.25, 0.5, b * 0.25)
+        177: box.border_color = Color(0.75, a * 0.25, 0, b * 0.25)
+        178: box.shadow_color = Color(0.25, 0, a * 0.25, b * 0.25)
+
+
+static func trace_flat(out: FileAccess, items: Array):
+    var nodes := items.filter(func(n): return (n is Panel or n is PanelContainer or n is Separator) and style(n) is StyleBoxFlat)
+    out.store_32(nodes.size())
+    for node in nodes:
+        var box := style(node) as StyleBoxFlat
+        out.store_32(items.find(node))
+        for v in [box.bg_color.r, box.bg_color.g, box.bg_color.b, box.bg_color.a]:
+            out.store_float(v)
+        out.store_32(int(box.draw_center))
+        out.store_float(box.skew.x)
+        out.store_float(box.skew.y)
+        for i in 4:
+            out.store_32(box.get_border_width(i))
+        for v in [box.border_color.r, box.border_color.g, box.border_color.b, box.border_color.a]:
+            out.store_float(v)
+        out.store_32(int(box.border_blend))
+        for i in 4:
+            out.store_32(box.get_corner_radius(i))
+        out.store_32(box.corner_detail)
+        for i in 4:
+            out.store_float(box.get_expand_margin(i))
+        for v in [box.shadow_color.r, box.shadow_color.g, box.shadow_color.b, box.shadow_color.a]:
+            out.store_float(v)
+        out.store_32(box.shadow_size)
+        out.store_float(box.shadow_offset.x)
+        out.store_float(box.shadow_offset.y)
+        out.store_32(int(box.anti_aliasing))
+        out.store_float(box.anti_aliasing_size)
