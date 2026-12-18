@@ -28,14 +28,64 @@ fn pos_of(order: const i64[:], b: i64) -> i64 {
     return -1;
 }
 
+// Marks in out (size n, false before) the blocks reachable from block 0
+// without passing skip: any reachable block b with !out[b] is dominated
+// by skip.
+fn reach_without(en: const i64[:], es: const i64[:], n: i64, skip: i64, out: bool[>..]&) {
+    for k in 0..n {
+        out[k] = false;
+    }
+    if n == 0 || skip == 0 {
+        return;
+    }
+    var stack: i64[>..] = [0];
+    out[0] = true;
+    while stack.len > 0 {
+        let b = stack.pop();
+        for q in en[b]..en[b + 1] {
+            let t = es[q];
+            if t != skip && !out[t] {
+                out[t] = true;
+                stack.push(t);
+            }
+        }
+    }
+}
+
 // The order to emit rf's blocks in (ebl: per edge, whether it has an
-// edge block), into order (empty).
+// edge block), into order (empty). Only genuine loop headers (loop_heads)
+// with a latch dominated by the header are rotated: a late rare arm
+// jumping back up to its join block is not a loop latch.
 fn emit_order(vc: const VCode&, rf: const ra::Func&, ebl: const bool[:], order: i64[>..]&) {
     let n = rf.blocks.len;
     for b in 0..n {
         order.push(b);
     }
+    var heads: bool[>..] = [];
+    heads.resize(n, false);
+    loop_heads(rf, heads);
+    var en: i64[>..] = [];
+    en.resize(n + 1, 0);
+    for ed in rf.edges {
+        en[ed.from + 1] += 1;
+    }
+    for b in 0..n {
+        en[b + 1] += en[b];
+    }
+    var es: i64[>..] = [];
+    es.resize(rf.edges.len, -1);
+    var fill: i64[>..] = [];
+    fill.append(en[..n]);
+    for ed in rf.edges {
+        es[fill[ed.from]] = ed.to;
+        fill[ed.from] += 1;
+    }
+    var no_h: bool[>..] = [];
+    no_h.resize(n, false);
     for h in 1..n {
+        if !heads[h] {
+            continue;
+        }
         let hl = vc.insts[rf.blocks[h].end - 1];
         if !is_cond_branch(hl.op) {
             continue;
@@ -43,6 +93,19 @@ fn emit_order(vc: const VCode&, rf: const ra::Func&, ebl: const bool[:], order: 
         let ph = pos_of(order, h);
         if ph + 1 >= n {
             continue;
+        }
+        // Keep a TCO loop header right after a bare entry Jump block when the
+        // header itself is a multi-instruction body (avoiding an unconditional
+        // entry jump on every call).
+        if (ph == 1 || ph == 2) && rf.blocks[h].end - rf.blocks[h].first >= 6 {
+            let pblk = order[ph - 1];
+            let p_len = rf.blocks[pblk].end - rf.blocks[pblk].first;
+            if p_len >= 1 && p_len <= 2 {
+                let plast = vc.insts[rf.blocks[pblk].end - 1];
+                if plast.op == MOp.Jump && rf.edges[plast.aux].to == h && !ebl[plast.aux] {
+                    continue;
+                }
+            }
         }
         let body = order[ph + 1];
         let e0 = rf.edges[hl.aux];
@@ -57,13 +120,14 @@ fn emit_order(vc: const VCode&, rf: const ra::Func&, ebl: const bool[:], order: 
         if into < 0 || ebl[into] || body == h {
             continue;
         }
-        // The latch: the block laid out last after H that jumps to H.
+        reach_without(en, es, n, h, no_h);
+        // The latch: the block dominated by H laid out last after H that jumps to H.
         var latch = -1;
         var pl = -1;
         for k in ph + 1..n {
             let b = order[k];
             let last = vc.insts[rf.blocks[b].end - 1];
-            if last.op == MOp.Jump && rf.edges[last.aux].to == h && !ebl[last.aux] {
+            if !no_h[b] && last.op == MOp.Jump && rf.edges[last.aux].to == h && !ebl[last.aux] {
                 latch = b;
                 pl = k;
             }
@@ -76,5 +140,59 @@ fn emit_order(vc: const VCode&, rf: const ra::Func&, ebl: const bool[:], order: 
             order[k] = order[k + 1];
         }
         order[pl] = h;
+    }
+}
+
+// Marks in heads (per block, false before) rf's loop headers: the blocks
+// an edge reaches from a block still being walked in a depth-first walk
+// from the entry (a retreating edge; in the reducible graphs be/lower
+// makes, a loop's back edge whatever the order the walk takes).
+fn loop_heads(rf: const ra::Func&, heads: bool[>..]&) {
+    let n = rf.blocks.len;
+    // Each block's outgoing edges, as runs of es.
+    var en: i64[>..] = [];
+    en.resize(n + 1, 0);
+    for ed in rf.edges {
+        en[ed.from + 1] += 1;
+    }
+    for b in 0..n {
+        en[b + 1] += en[b];
+    }
+    var es: i64[>..] = [];
+    es.resize(rf.edges.len, -1);
+    var fill: i64[>..] = [];
+    fill.append(en[..n]);
+    for ed in rf.edges {
+        es[fill[ed.from]] = ed.to;
+        fill[ed.from] += 1;
+    }
+    // 0 not reached, 1 being walked, 2 done.
+    var state: i64[>..] = [];
+    state.resize(n, 0);
+    var stack: i64[>..] = [];
+    var next: i64[>..] = [];
+    if n > 0 {
+        stack.push(0);
+        next.push(en[0]);
+        state[0] = 1;
+    }
+    while stack.len > 0 {
+        let b = stack[stack.len - 1];
+        let q = next[next.len - 1];
+        if q == en[b + 1] {
+            state[b] = 2;
+            stack.pop();
+            next.pop();
+            continue;
+        }
+        next[next.len - 1] = q + 1;
+        let t = es[q];
+        if state[t] == 1 {
+            heads[t] = true;
+        } else if state[t] == 0 {
+            state[t] = 1;
+            stack.push(t);
+            next.push(en[t]);
+        }
     }
 }

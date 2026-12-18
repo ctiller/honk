@@ -60,11 +60,12 @@ fn sink_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
         }
     }
     // For values used in several blocks, once one is met: the dominator
-    // tree and each value's uses' nearest common dominator (sink_doms).
+    // tree, loop depths, and each value's uses' nearest common dominator.
     var have_dom = false;
     var rpo: i64[>..<] = [];
     var idom: i64[>..<] = [];
     var ncd: i64[>..<] = [];
+    var depth: i64[>..<] = [];
     var order: i64[>..<] = [];
     for k in 0..fr.layout.n {
         let b = ir::at(fr.layout, k);
@@ -105,9 +106,10 @@ fn sink_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
             }
             if (dest == -2 && x.results.n == 1 || dest >= 0 && dest != b && !has(succ, dest)) && cfg.break_pass != PASS_SINK {
                 // Used in several blocks, or in one further on: the
-                // successor that dominates them (from there it may go on).
+                // successor (or immediate dom-tree child for pure ops) that
+                // dominates them.
                 if !have_dom {
-                    sink_doms(f, rpo, idom, ncd);
+                    sink_doms(f, rpo, idom, ncd, depth);
                     have_dom = true;
                 }
                 let d = if dest == -2 {
@@ -120,7 +122,17 @@ fn sink_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
                     dest = c + fr.bbase;
                 }
             }
-            if dest < 0 || dest == b || npred[dest - fr.bbase] != 1 || !has(succ, dest) {
+            if dest < 0 || dest == b {
+                continue;
+            }
+            let direct_ok = npred[dest - fr.bbase] == 1 && has(succ, dest);
+            let bt = ir::Ir::blocks()[b].last;
+            let diamond_ok = !direct_ok && pure_op(x.op) && cfg.break_pass != PASS_SINK && have_dom
+                && b != ir::at(fr.layout, 0) && ir::Ir::blocks()[b].params.n > 0
+                && bt >= 0 && ir::Ir::insts()[bt].op == ir::Op.Brif
+                && rpo[dest - fr.bbase] >= 0 && idom[dest - fr.bbase] == b - fr.bbase
+                && depth[dest - fr.bbase] <= depth[b - fr.bbase];
+            if !direct_ok && !diamond_ok {
                 continue;
             }
             move_to_start(order[n], dest);
@@ -190,10 +202,11 @@ fn move_to_start(i: i64, b: i64) / { ir::Ir } {
 // value (local) the nearest block that dominates every block using it
 // (as note_use counts uses): -1 for no use, -3 with a use in a block
 // nothing reaches.
-fn sink_doms(f: i64, rpo: i64[>..<]&, idom: i64[>..<]&, ncd: i64[>..<]&) / { ir::Ir } {
+fn sink_doms(f: i64, rpo: i64[>..<]&, idom: i64[>..<]&, ncd: i64[>..<]&, depth: i64[>..<]&) / { ir::Ir } {
     let fr = ir::Ir::funcs()[f];
     var order: i64[>..<] = [];
     dom_tree(f, order, rpo, idom);
+    sink_loop_depths(f, rpo, idom, depth);
     ncd.resize(fr.nvals, -1);
     for k in 0..fr.layout.n {
         let g = ir::at(fr.layout, k);
@@ -253,4 +266,89 @@ fn sink_child(rpo: const i64[:], idom: const i64[:], d: i64, b: i64) -> i64 {
         steps += 1;
     }
     return -1;
+}
+
+// Natural-loop nesting depth per local block from rpo and idom.
+fn sink_loop_depths(f: i64, rpo: const i64[:], idom: const i64[:], depth: i64[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let nb = fr.nblocks;
+    depth.resize(nb, 0);
+    var p_cnt: i64[>..<] = [];
+    p_cnt.resize(nb + 1, 0);
+    var succ: i64[>..<] = [];
+    for k in 0..fr.layout.n {
+        let u = ir::at(fr.layout, k) - fr.bbase;
+        if rpo[u] < 0 {
+            continue;
+        }
+        succ.clear();
+        ir::successors(ir::Ir::blocks()[u + fr.bbase].last, succ);
+        for s in succ {
+            let v = s - fr.bbase;
+            if rpo[v] >= 0 {
+                p_cnt[v + 1] += 1;
+            }
+        }
+    }
+    for b in 0..nb {
+        p_cnt[b + 1] += p_cnt[b];
+    }
+    var fill: i64[>..<] = [];
+    for b in 0..nb {
+        fill.push(p_cnt[b]);
+    }
+    var p_blk: i64[>..<] = [];
+    p_blk.resize(p_cnt[nb], 0);
+    for k in 0..fr.layout.n {
+        let u = ir::at(fr.layout, k) - fr.bbase;
+        if rpo[u] < 0 {
+            continue;
+        }
+        succ.clear();
+        ir::successors(ir::Ir::blocks()[u + fr.bbase].last, succ);
+        for s in succ {
+            let v = s - fr.bbase;
+            if rpo[v] >= 0 {
+                p_blk[fill[v]] = u;
+                fill[v] += 1;
+            }
+        }
+    }
+    var seen: i64[>..<] = [];
+    seen.resize(nb, -1);
+    var stack: i64[>..<] = [];
+    for h in 0..nb {
+        if rpo[h] < 0 {
+            continue;
+        }
+        stack.clear();
+        for q in p_cnt[h]..p_cnt[h + 1] {
+            let p = p_blk[q];
+            if ir::dominates(h, p, idom) && seen[p] != h {
+                seen[p] = h;
+                stack.push(p);
+            }
+        }
+        if stack.len == 0 {
+            continue;
+        }
+        if seen[h] != h {
+            seen[h] = h;
+            depth[h] += 1;
+        }
+        while stack.len > 0 {
+            let u = stack.pop();
+            depth[u] += 1;
+            if u == h {
+                continue;
+            }
+            for q in p_cnt[u]..p_cnt[u + 1] {
+                let p = p_blk[q];
+                if seen[p] != h {
+                    seen[p] = h;
+                    stack.push(p);
+                }
+            }
+        }
+    }
 }

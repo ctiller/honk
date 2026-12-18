@@ -1,0 +1,484 @@
+// Validator for parameter-carrying jump threading (jthread.honk).
+// Re-derives T's dominated region and every incoming edge's known side from
+// the snapshot, verifies every redirected edge, and checks by dataflow over
+// T's dominated region that every block receives the exact parameter values
+// passed by its reaching predecessor.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import .util;
+import .fold;
+import .vsnap;
+import .known;
+import .jthread;
+import .jthread2;
+
+// Snapshot RPO and immediate dominators over layout positions 0..s.blocks.len.
+fn snap_dom(f: i64, s: Snap&, rpo: i64[>..<]&, idom: i64[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let nb = s.blocks.len;
+    var seen: bool[>..<] = [];
+    seen.resize(nb, false);
+    var post: i64[>..<] = [];
+    var st_b: i64[>..<] = [0];
+    var st_e: i64[>..<] = [0];
+    seen[0] = true;
+    while st_b.len > 0 {
+        let p = st_b[st_b.len - 1];
+        let e = st_e[st_e.len - 1];
+        let lq = s.bstart[p + 1] - 1;
+        let nc = if lq >= s.bstart[p] {
+            s.cstart[lq + 1] - s.cstart[lq]
+        } else {
+            0
+        };
+        if e >= nc {
+            post.push(p);
+            st_b.pop();
+            st_e.pop();
+            continue;
+        }
+        st_e[st_e.len - 1] = e + 1;
+        let d = s.pos[s.cdest[s.cstart[lq] + e] - fr.bbase];
+        if d >= 0 && !seen[d] {
+            seen[d] = true;
+            st_b.push(d);
+            st_e.push(0);
+        }
+    }
+    var ord: i64[>..<] = [];
+    rpo.resize(nb, -1);
+    for k in 0..post.len {
+        let p = post[post.len - 1 - k];
+        rpo[p] = k;
+        ord.push(p);
+    }
+    var ps_st: i64[>..<] = [];
+    ps_st.resize(nb + 1, 0);
+    for p in ord {
+        let lq = s.bstart[p + 1] - 1;
+        if lq < s.bstart[p] {
+            continue;
+        }
+        for c in s.cstart[lq]..s.cstart[lq + 1] {
+            let d = s.pos[s.cdest[c] - fr.bbase];
+            if d >= 0 {
+                ps_st[d + 1] += 1;
+            }
+        }
+    }
+    for k in 0..nb {
+        ps_st[k + 1] += ps_st[k];
+    }
+    var ps: i64[>..<] = [];
+    ps.resize(ps_st[nb], -1);
+    var fill: i64[>..<] = [];
+    for k in 0..nb {
+        fill.push(ps_st[k]);
+    }
+    for p in ord {
+        let lq = s.bstart[p + 1] - 1;
+        if lq < s.bstart[p] {
+            continue;
+        }
+        for c in s.cstart[lq]..s.cstart[lq + 1] {
+            let d = s.pos[s.cdest[c] - fr.bbase];
+            if d >= 0 {
+                ps[fill[d]] = p;
+                fill[d] += 1;
+            }
+        }
+    }
+    idom.resize(nb, -1);
+    idom[0] = 0;
+    var ch = true;
+    while ch {
+        ch = false;
+        for idx in 1..ord.len {
+            let b = ord[idx];
+            var nid = -1;
+            for k in ps_st[b]..ps_st[b + 1] {
+                let pr = ps[k];
+                if idom[pr] < 0 {
+                    continue;
+                }
+                if nid < 0 {
+                    nid = pr;
+                } else {
+                    var a = pr;
+                    var d = nid;
+                    while a != d {
+                        while rpo[a] > rpo[d] {
+                            a = idom[a];
+                        }
+                        while rpo[d] > rpo[a] {
+                            d = idom[d];
+                        }
+                    }
+                    nid = a;
+                }
+            }
+            if nid != idom[b] {
+                idom[b] = nid;
+                ch = true;
+            }
+        }
+    }
+}
+
+fn snap_dominates(a: i64, b: i64, idom: const i64[:]) -> bool {
+    var cur = b;
+    while cur >= 0 {
+        if cur == a {
+            return true;
+        }
+        if cur == idom[cur] {
+            return false;
+        }
+        cur = idom[cur];
+    }
+    return false;
+}
+
+fn snap_dom_known(f: i64, s: Snap&, idom: const i64[:], np: const i64[:], pq: const i64[:], pe: const i64[:], p: i64, d: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var cur = p;
+    var steps = 0;
+    while cur > 0 && steps <= s.blocks.len {
+        steps += 1;
+        if np[cur] == 1 && pq[cur] >= 0 {
+            let q = pq[cur];
+            if s.recs[q].op == ir::Op.Brif && s.cstart[q + 1] - s.cstart[q] == 2 {
+                let take = known_edge(s.ops[s.ostart[q]] + fr.vbase, pe[cur], d);
+                if take >= 0 {
+                    return take;
+                }
+            }
+        }
+        if idom[cur] == cur {
+            return -1;
+        }
+        cur = idom[cur];
+    }
+    return -1;
+}
+
+fn snap_edge_known(f: i64, s: Snap&, idom: const i64[:], np: const i64[:], pq: const i64[:], pe: const i64[:], p: i64, q: i64, e: i64, d: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if s.recs[q].op == ir::Op.Brif && s.cstart[q + 1] - s.cstart[q] == 2 {
+        let k = known_edge(s.ops[s.ostart[q]] + fr.vbase, e, d);
+        if k >= 0 {
+            return k;
+        }
+    }
+    return snap_dom_known(f, s, idom, np, pq, pe, p, d);
+}
+
+// Validates jthread_func against snapshot s; returns failure count.
+fn jthread_check(f: i64, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
+    if wit.len == 0 {
+        return if same_layout(f, s) {
+            0
+        } else {
+            1
+        };
+    }
+    if wit.len == 6 {
+        return jthread2_check(f, s, wit);
+    }
+    if wit.len != 1 || !same_layout(f, s) {
+        return 1;
+    }
+    let fr = ir::Ir::funcs()[f];
+    let nb = s.blocks.len;
+    let tl = wit[0];
+    if tl < 0 || tl >= fr.nblocks {
+        return 1;
+    }
+    let tp = s.pos[tl];
+    if tp <= 0 || s.bstart[tp + 1] - s.bstart[tp] != 1 {
+        return 1;
+    }
+    let t = tl + fr.bbase;
+    let tq = s.bstart[tp];
+    let m = s.pstart[tp + 1] - s.pstart[tp];
+    if s.recs[tq].op != ir::Op.Brif || s.cstart[tq + 1] - s.cstart[tq] != 2 || m < 1 || m > JTHREAD_MAX_PARAMS {
+        return 1;
+    }
+    let c = s.ops[s.ostart[tq]] + fr.vbase;
+    var old_p: i64[>..<] = [];
+    for j in 0..m {
+        let pv = s.params[s.pstart[tp] + j] + fr.vbase;
+        if pv == c {
+            return 1;
+        }
+        old_p.push(pv);
+    }
+    let s0 = s.cdest[s.cstart[tq]];
+    let s1 = s.cdest[s.cstart[tq] + 1];
+    let s0p = s.pos[s0 - fr.bbase];
+    let s1p = s.pos[s1 - fr.bbase];
+    if s0p <= 0 || s1p <= 0 || s0p == s1p || s0p == tp || s1p == tp {
+        return 1;
+    }
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    snap_dom(f, s, rpo, idom);
+    var np: i64[>..] = [];
+    var pq: i64[>..] = [];
+    var pe: i64[>..] = [];
+    snap_preds(f, s, np, pq, pe);
+    if rpo[tp] < 0 || np[s0p] != 1 || np[s1p] != 1 {
+        return 1;
+    }
+    var dom_t: bool[>..<] = [];
+    dom_t.resize(nb, false);
+    for p in 0..nb {
+        if p != tp && rpo[p] >= 0 && snap_dominates(tp, p, idom) {
+            dom_t[p] = true;
+        }
+    }
+    var has_extra: bool[>..<] = [];
+    has_extra.resize(nb, false);
+    var old_np: i64[>..<] = [];
+    for p in 0..nb {
+        let onp = s.pstart[p + 1] - s.pstart[p];
+        old_np.push(onp);
+        let cur_ps = ir::Ir::blocks()[s.blocks[p]].params;
+        if p == s0p || p == s1p || (dom_t[p] && cur_ps.n == onp + m) {
+            if cur_ps.n != onp + m {
+                return 1;
+            }
+            for j in 0..onp {
+                if ir::at(cur_ps, j) - fr.vbase != s.params[s.pstart[p] + j] {
+                    return 1;
+                }
+            }
+            for j in 0..m {
+                if ir::ty_of(ir::at(cur_ps, onp + j)) != ir::ty_of(old_p[j]) {
+                    return 1;
+                }
+            }
+            has_extra[p] = true;
+        } else {
+            if cur_ps.n != onp {
+                return 1;
+            }
+            for j in 0..onp {
+                if ir::at(cur_ps, j) - fr.vbase != s.params[s.pstart[p] + j] {
+                    return 1;
+                }
+            }
+        }
+    }
+    var owner: i64[>..<] = [];
+    owner.resize(nb, -1);
+    owner[s0p] = s0p;
+    owner[s1p] = s1p;
+    for p in 0..nb {
+        if dom_t[p] && has_extra[p] {
+            owner[p] = p;
+        }
+    }
+    var ch = true;
+    while ch {
+        ch = false;
+        for p in 0..nb {
+            if !dom_t[p] || owner[p] < 0 {
+                continue;
+            }
+            let lq = s.bstart[p + 1] - 1;
+            if lq < s.bstart[p] {
+                continue;
+            }
+            for ci in s.cstart[lq]..s.cstart[lq + 1] {
+                let d = s.pos[s.cdest[ci] - fr.bbase];
+                if d < 0 || !dom_t[d] || has_extra[d] {
+                    continue;
+                }
+                if owner[d] < 0 {
+                    owner[d] = owner[p];
+                    ch = true;
+                } else if owner[d] != owner[p] {
+                    return 1;
+                }
+            }
+        }
+    }
+    var bad = 0;
+    for p in 0..nb {
+        var q = s.bstart[p];
+        var i = ir::Ir::blocks()[s.blocks[p]].first;
+        while i >= 0 {
+            if q >= s.bstart[p + 1] || s.insts[q] != i {
+                return bad + 1;
+            }
+            let x = ir::Ir::insts()[i];
+            let old = s.recs[q];
+            if x.op != old.op || x.ty != old.ty || x.imm != old.imm || x.ref != old.ref || x.size != old.size || x.signed != old.signed || x.cc != old.cc || x.args.n != old.args.n || x.calls.n != s.cstart[q + 1] - s.cstart[q] {
+                bad += 1;
+                q += 1;
+                i = x.next;
+                continue;
+            }
+            if !dom_t[p] {
+                for j in 0..x.args.n {
+                    let v = ir::at(x.args, j);
+                    if v - fr.vbase != s.ops[s.ostart[q] + j] {
+                        bad += 1;
+                    }
+                    if p != tp {
+                        for r in 0..m {
+                            if v == old_p[r] {
+                                bad += 1;
+                            }
+                        }
+                    }
+                }
+                var oo = s.ostart[q] + old.args.n;
+                for e in 0..x.calls.n {
+                    let sc = s.cstart[q] + e;
+                    let bc = ir::Ir::calls()[x.calls.first + e];
+                    if s.cdest[sc] == t {
+                        if rpo[p] < 0 || p == tp || (old.op != ir::Op.Jump && old.op != ir::Op.Brif) || s.cn[sc] != m {
+                            bad += 1;
+                        } else {
+                            let take = snap_edge_known(f, s, idom, np, pq, pe, p, q, e, c);
+                            if take < 0 {
+                                bad += 1;
+                            } else {
+                                let tsc = s.cstart[tq] + take;
+                                let t_an = s.cn[tsc];
+                                var too = s.ostart[tq] + s.recs[tq].args.n;
+                                if take == 1 {
+                                    too += s.cn[s.cstart[tq]];
+                                }
+                                if bc.dest != s.cdest[tsc] || bc.args.n != t_an + m {
+                                    bad += 1;
+                                } else {
+                                    for j in 0..t_an {
+                                        var exp = s.ops[too + j] + fr.vbase;
+                                        for r in 0..m {
+                                            if exp == old_p[r] {
+                                                exp = s.ops[oo + r] + fr.vbase;
+                                            }
+                                        }
+                                        if ir::at(bc.args, j) != exp {
+                                            bad += 1;
+                                        }
+                                    }
+                                    for r in 0..m {
+                                        if ir::at(bc.args, t_an + r) != s.ops[oo + r] + fr.vbase {
+                                            bad += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if p == tp {
+                        if bc.dest != s.cdest[sc] || bc.args.n != s.cn[sc] + m {
+                            bad += 1;
+                        } else {
+                            for j in 0..s.cn[sc] {
+                                if ir::at(bc.args, j) - fr.vbase != s.ops[oo + j] {
+                                    bad += 1;
+                                }
+                            }
+                            for r in 0..m {
+                                if ir::at(bc.args, s.cn[sc] + r) != old_p[r] {
+                                    bad += 1;
+                                }
+                            }
+                        }
+                    } else {
+                        if bc.dest != s.cdest[sc] || bc.args.n != s.cn[sc] {
+                            bad += 1;
+                        } else {
+                            for j in 0..bc.args.n {
+                                let v = ir::at(bc.args, j);
+                                if v - fr.vbase != s.ops[oo + j] {
+                                    bad += 1;
+                                }
+                                for r in 0..m {
+                                    if v == old_p[r] {
+                                        bad += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    oo += s.cn[sc];
+                }
+            } else {
+                let own = owner[p];
+                let own_ps = if own >= 0 {
+                    ir::Ir::blocks()[s.blocks[own]].params
+                } else {
+                    ir::Run {}
+                };
+                for j in 0..x.args.n {
+                    var exp = s.ops[s.ostart[q] + j] + fr.vbase;
+                    if own >= 0 {
+                        for r in 0..m {
+                            if exp == old_p[r] {
+                                exp = ir::at(own_ps, old_np[own] + r);
+                            }
+                        }
+                    }
+                    if ir::at(x.args, j) != exp {
+                        bad += 1;
+                    }
+                }
+                var oo = s.ostart[q] + old.args.n;
+                for e in 0..x.calls.n {
+                    let sc = s.cstart[q] + e;
+                    let bc = ir::Ir::calls()[x.calls.first + e];
+                    if s.cdest[sc] == t || bc.dest != s.cdest[sc] {
+                        bad += 1;
+                    } else {
+                        let dp = s.pos[bc.dest - fr.bbase];
+                        let want_extra = own >= 0 && dp >= 0 && has_extra[dp];
+                        let extra_n = if want_extra {
+                            m
+                        } else {
+                            0
+                        };
+                        if bc.args.n != s.cn[sc] + extra_n {
+                            bad += 1;
+                        } else {
+                            for j in 0..s.cn[sc] {
+                                var exp = s.ops[oo + j] + fr.vbase;
+                                if own >= 0 {
+                                    for r in 0..m {
+                                        if exp == old_p[r] {
+                                            exp = ir::at(own_ps, old_np[own] + r);
+                                        }
+                                    }
+                                }
+                                if ir::at(bc.args, j) != exp {
+                                    bad += 1;
+                                }
+                            }
+                            if want_extra {
+                                for r in 0..m {
+                                    if ir::at(bc.args, s.cn[sc] + r) != ir::at(own_ps, old_np[own] + r) {
+                                        bad += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    oo += s.cn[sc];
+                }
+            }
+            q += 1;
+            i = x.next;
+        }
+        if q != s.bstart[p + 1] {
+            bad += 1;
+        }
+    }
+    return bad;
+}

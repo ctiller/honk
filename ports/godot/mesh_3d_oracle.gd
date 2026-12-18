@@ -93,7 +93,7 @@ func trace_primitives(node: Node, ids: Array[Mesh], trace: FileAccess):
             trace.store_32(ids.size() if index < 0 else index)
             trace.store_32(mesh.get_surface_count())
             for i in mesh.get_surface_count():
-                var active: StandardMaterial3D = node.get_active_material(i)
+                var active: BaseMaterial3D = node.get_active_material(i)
                 if active == null:
                     # Mobile fallback shader, marked separately from resource colors.
                     for channel in 3:
@@ -144,7 +144,9 @@ func run():
             var ids: Array[Mesh] = []
             trace_primitives(root_3d, ids, trace)
             trace.store_32(0)
-            for step in file.get_32():
+            var steps := file.get_32()
+            viewport.transparent_bg = (steps & 0x80000000) == 0
+            for step in (steps & 0x7fffffff):
                 await RenderingServer.frame_post_draw
                 var op := file.get_32()
                 match op:
@@ -164,6 +166,39 @@ func run():
                             renamed.append(target)
                             names.append(target.name)
                             target.name = value
+                    4:
+                        var object: MeshInstance3D = root_3d.get_node("Front")
+                        object.custom_aabb = AABB(vector(file), vector(file))
+                    5:
+                        var moving: MeshInstance3D = root_3d.get_node("Front")
+                        moving.global_position = vector(file)
+                    6:
+                        var rig_camera: Camera3D = root_3d.get_node("Rig/View")
+                        if file.get_32() != 0:
+                            rig_camera.make_current()
+                        else:
+                            rig_camera.clear_current(false)
+                    7, 8, 9, 10:
+                        var path_edit := file.get_buffer(file.get_32()).get_string_from_utf8()
+                        var edited := root_3d.get_node(path_edit)
+                        if op == 7:
+                            edited.get_parent().move_child(edited, 0)
+                        elif op == 8:
+                            (edited as WorldEnvironment).environment = null
+                        elif op == 9:
+                            var src := file.get_buffer(file.get_32()).get_string_from_utf8()
+                            (edited as WorldEnvironment).environment = (root_3d.get_node(src) as WorldEnvironment).environment
+                        else:
+                            edited.free()
+                    11:
+                        var added := Camera3D.new()
+                        added.projection = Camera3D.PROJECTION_ORTHOGONAL
+                        added.size = 2
+                        added.position.z = 3
+                        root_3d.add_child(added)
+                        if viewport.get_camera_3d() != added:
+                            quit(1)
+                            return
                     _:
                         quit(1)
                         return

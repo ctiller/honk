@@ -1,0 +1,393 @@
+// Named return value optimization for local grow-only arrays (`var w: T[>..] = [];
+// ...; return w;`) returned into a fresh D_STACK array destination (T[varint],
+// T[uN], or T[>..]): builds w's elements directly on the destination's stack
+// past its reserved prefix and patches the prefix on return, avoiding both a
+// temporary stack and element copies.
+namespace lower;
+import core.core;
+import core.list;
+import core.core_ast_nodes;
+import core.builtins;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import front.clone_walk;
+import .state;
+import .types;
+import .emit;
+import .vars;
+import .call;
+import .rz;
+import .rz_2;
+import .vint;
+
+fn nrvo_pure_scalar(t: i64) -> bool {
+    if t < 0 {
+        return false;
+    }
+    let _, sc = scalar(t);
+    return sc && !is_plain_ref(t) && !is_rel_ref(t) && !is_vrel(t) && !is_varint(t);
+}
+
+fn nrvo_ident_of(n: i64, vd: i64) -> bool {
+    if n < 0 || vd < 0 {
+        return false;
+    }
+    match core::Core::nodes()[n].kind {
+        Ident _ => {
+            return core::node_vdef(n) == vd;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+fn nrvo_empty_array_lit(n: i64) -> bool {
+    if n < 0 {
+        return false;
+    }
+    match core::Core::nodes()[n].kind {
+        ArrayLit a__b => {
+            let a = core::arraylit_of(a__b.d);
+            return core::len(a.elems) == 0 && a.fill_val < 0 && a.cap_expr < 0;
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+fn nrvo_contains(xs: const i64[:], v: i64) -> bool {
+    for x in xs {
+        if x == v {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Finds a local `var w: T[>..] = []` in block `body` (whose return target is
+// `sf`) that can build directly into fresh destination `d`; returns w's vardef
+// id, or -1 if NRVO is not proven safe.
+fn nrvo_find(body: i64, sf: i64, d: Dst) -> i64 {
+    if body < 0 || sf < 0 || lower::Lw::sc().keep_checks || lower::Lw::sc().has_catch
+        || d.kind != D_STACK || d.slot < 0 || d.stk < 0 || onto_old(d) {
+        return -1;
+    }
+    let dak, dsub, disarr = array_kind(d.ty);
+    if !disarr || !(is_var_array(d.ty) || dak == core::ArrayKind.Grow) || !nrvo_pure_scalar(dsub) {
+        return -1;
+    }
+    var stmts = core::empty();
+    var tail = -1;
+    match core::Core::nodes()[body].kind {
+        Block b => {
+            stmts = b.stmts;
+            tail = b.tail;
+        },
+        _ => {
+            return -1;
+        },
+    }
+    let ns = core::len(stmts);
+    if ns == 0 {
+        return -1;
+    }
+    var cand = -1;
+    var decl_idx = -1;
+    for si in 0..ns {
+        let sn = core::at(stmts, si);
+        match core::Core::nodes()[sn].kind {
+            VarDecl v__b => {
+                let v = core::vardecl_of(v__b.d);
+                let defs = core::defs_of(sn);
+                if core::len(defs) == 1 && core::len(v.inits) == 1 {
+                    let vd = core::at(defs, 0);
+                    let vt: i64 = core::Core::vardefs()[vd].ty;
+                    let vak, vsub, visarr = array_kind(vt);
+                    if !core::vdf(vd, core::VDF_IS_GLOBAL) && visarr && vak == core::ArrayKind.Grow
+                        && same_type(vsub, dsub) && nrvo_empty_array_lit(core::at(v.inits, 0)) {
+                        cand = vd;
+                        decl_idx = si;
+                        break;
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if cand < 0 {
+        return -1;
+    }
+    // Tail (if any) must return cand; otherwise the final statement must be a
+    // direct `return cand` targeting sf so the body cannot fall off without
+    // finishing the destination prefix.
+    if tail >= 0 {
+        if !nrvo_ident_of(tail, cand) {
+            return -1;
+        }
+    } else {
+        let last = core::at(stmts, ns - 1);
+        var ok_last = false;
+        match core::Core::nodes()[last].kind {
+            Return r => {
+                ok_last = core::target_of(last) == sf && core::len(r.vals) == 1 && nrvo_ident_of(core::at(r.vals, 0), cand);
+            },
+            _ => {},
+        }
+        if !ok_last {
+            return -1;
+        }
+    }
+    // Collect inner InlineBlock function targets so their returns are distinguished
+    // from non-local returns targeting outer functions.
+    var inner_sfs: i64[>..] = [];
+    var work: i64[>..] = [];
+    for si in 0..ns {
+        work.push(core::at(stmts, si));
+    }
+    if tail >= 0 {
+        work.push(tail);
+    }
+    while work.len > 0 {
+        let k = work.pop();
+        match core::Core::nodes()[k].kind {
+            InlineBlock ib => {
+                if ib.sf == sf {
+                    return -1;
+                }
+                inner_sfs.push(ib.sf);
+            },
+            Defer _ => {
+                return -1;
+            },
+            WithExpr _ => {
+                return -1;
+            },
+            EarlyBlock _ => {
+                return -1;
+            },
+            _ => {},
+        }
+        clone::run_children(k) {
+            ch => {
+                work.push(ch);
+            }
+        };
+    }
+    // Statements before decl_idx: no returns targeting sf, no mutating calls, no use of cand.
+    for si in 0..decl_idx {
+        work.push(core::at(stmts, si));
+    }
+    while work.len > 0 {
+        let k = work.pop();
+        if !nrvo_node_ok(k, sf, cand, inner_sfs, false, work) {
+            return -1;
+        }
+    }
+    // Statements after decl_idx (plus tail): whitelist every use of cand and
+    // verify no other operation can write to d.stk or exit without finishing cand.
+    var allowed: i64[>..] = [];
+    if tail >= 0 {
+        allowed.push(tail);
+    }
+    for si in decl_idx + 1..ns {
+        work.push(core::at(stmts, si));
+    }
+    while work.len > 0 {
+        let k = work.pop();
+        var walk_kids = true;
+        match core::Core::nodes()[k].kind {
+            Return r => {
+                let tgt = core::target_of(k);
+                if tgt == sf {
+                    if core::len(r.vals) != 1 || !nrvo_ident_of(core::at(r.vals, 0), cand) {
+                        return -1;
+                    }
+                    allowed.push(core::at(r.vals, 0));
+                } else if !nrvo_contains(inner_sfs, tgt) {
+                    return -1;
+                }
+            },
+            Call c => {
+                let ck = call_kind(k);
+                let an = core::arg_nodes(k);
+                if ck == 0 {
+                    let bk = core::builtin_def(call_info(k).builtin).kind;
+                    if bk == core::BuiltinKind.Push {
+                        if core::len(an) < 1 || !nrvo_ident_of(core::at(an, 0), cand) {
+                            return -1;
+                        }
+                        allowed.push(core::at(an, 0));
+                    } else if bk == core::BuiltinKind.Len || bk == core::BuiltinKind.Cap {
+                        if core::len(an) >= 1 && nrvo_ident_of(core::at(an, 0), cand) {
+                            allowed.push(core::at(an, 0));
+                        }
+                    } else if !(bk == core::BuiltinKind.Abort || bk == core::BuiltinKind.Exit
+                        || bk == core::BuiltinKind.Assert || bk == core::BuiltinKind.Assume
+                        || bk == core::BuiltinKind.ContractFail || bk == core::BuiltinKind.CheckLength) {
+                        return -1;
+                    }
+                } else if ck == 2 {
+                    if !nrvo_pure_call(call_info(k).spec_) {
+                        return -1;
+                    }
+                } else {
+                    return -1;
+                }
+                // Walk call arguments (including method receiver) without walking
+                // the method-name Dot callee itself.
+                for ai in 0..core::len(an) {
+                    work.push(core::at(an, ai));
+                }
+                walk_kids = false;
+            },
+            Index x => {
+                if nrvo_ident_of(x.obj, cand) {
+                    allowed.push(x.obj);
+                }
+            },
+            Dot x => {
+                if nrvo_ident_of(x.obj, cand) {
+                    // Only `.len` on cand (no method or reference escape).
+                    if core::member_of(k) >= 0 || core::text(x.name) != "len" {
+                        return -1;
+                    }
+                    allowed.push(x.obj);
+                }
+            },
+            Assign a => {
+                if nrvo_ident_of(a.lhs, cand) {
+                    return -1;
+                }
+            },
+            Unary u => {
+                if u.op == core::TType.BitAnd {
+                    if nrvo_ident_of(u.expr, cand) {
+                        return -1;
+                    }
+                    match core::Core::nodes()[u.expr].kind {
+                        Index x => {
+                            if nrvo_ident_of(x.obj, cand) {
+                                return -1;
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            Ident _ => {
+                if core::node_vdef(k) == cand && !nrvo_contains(allowed, k) {
+                    return -1;
+                }
+            },
+            _ => {},
+        }
+        if walk_kids {
+            clone::run_children(k) {
+                ch => {
+                    work.push(ch);
+                }
+            };
+        }
+    }
+    return cand;
+}
+
+fn nrvo_node_ok(k: i64, sf: i64, cand: i64, inner_sfs: const i64[:], allow_cand: bool, work: i64[>..]&) -> bool {
+    match core::Core::nodes()[k].kind {
+        Return r => {
+            let tgt = core::target_of(k);
+            if tgt == sf || !nrvo_contains(inner_sfs, tgt) {
+                return false;
+            }
+        },
+        Call c => {
+            let ck = call_kind(k);
+            let an = core::arg_nodes(k);
+            if ck == 0 {
+                let bk = core::builtin_def(call_info(k).builtin).kind;
+                if !(bk == core::BuiltinKind.Len || bk == core::BuiltinKind.Cap
+                    || bk == core::BuiltinKind.Abort || bk == core::BuiltinKind.Exit
+                    || bk == core::BuiltinKind.Assert || bk == core::BuiltinKind.Assume
+                    || bk == core::BuiltinKind.ContractFail || bk == core::BuiltinKind.CheckLength) {
+                    return false;
+                }
+            } else if ck == 2 {
+                if !nrvo_pure_call(call_info(k).spec_) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+            for ai in 0..core::len(an) {
+                work.push(core::at(an, ai));
+            }
+            return true;
+        },
+        Ident _ => {
+            if !allow_cand && core::node_vdef(k) == cand {
+                return false;
+            }
+        },
+        _ => {},
+    }
+    clone::run_children(k) {
+        ch => {
+            work.push(ch);
+        }
+    };
+    return true;
+}
+
+fn nrvo_pure_call(sp: i64) -> bool {
+    if sp < 0 || sp >= core::Core::fnspecs().len {
+        return false;
+    }
+    let s = core::spec_at(sp);
+    if core::len(s.needs) > 0 {
+        return false;
+    }
+    for i in 0..core::len(s.arg_types) {
+        if !nrvo_pure_scalar(core::at(s.arg_types, i)) {
+            return false;
+        }
+    }
+    for i in 0..core::len(s.rets) {
+        if !nrvo_pure_scalar(core::at(s.rets, i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Binds NRVO variable vd directly onto its destination's stack (after the
+// reserved prefix for variable arrays), with no fresh stack or save_top.
+fn nrvo_bind(vd: i64) {
+    let d = lower::Lw::sc().nrvo_dst;
+    let t: i64 = core::Core::vardefs()[vd].ty;
+    let h = slot(resz_size(t));
+    lower::Lw::vslot()[vd] = h;
+    lower::Lw::vaddr()[vd] = -1;
+    lower::Lw::vstk()[vd] = d.stk;
+    rz_init(slot_addr(h), load_slot(d.stk, be::Ty.I64), t);
+    lower::Lw::sc().nrvo_bound = true;
+}
+
+// Finishes NRVO variable vd into destination d by patching its length prefix
+// (or updating the receiving resizable header's length).
+fn nrvo_finish(vd: i64, d: Dst) {
+    let len = load64(var_addr(vd), 8);
+    if is_vprefix(d.ty) {
+        vprefix_patch_fresh(load_slot(d.slot, be::Ty.I64), len, d.stk);
+        return;
+    }
+    if is_var_array(d.ty) {
+        len_set_at(load_slot(d.slot, be::Ty.I64), d.ty, len, d.stk, false, len_line(d));
+        return;
+    }
+    store_v(len, load_slot(d.slot, be::Ty.I64), 8);
+}

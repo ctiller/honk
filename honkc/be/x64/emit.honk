@@ -43,15 +43,20 @@ root struct Em {
     stk_stub: i64 = -1,   // StackCheck's failure call, or -1
     fl: bool[>..] = [],   // per block: runs before the prologue (frameless.honk)
     eprol: bool[>..] = [],   // per edge: its edge block runs the prologue first
+    eret: bool[>..] = [],   // per edge: frameless edge to bare Ret emits bare ret directly
     bprol: bool[>..] = [],   // per block: it starts with the prologue (its one edge in leaves the frameless blocks)
     in_fl: bool = false,   // the block being emitted is frameless
     zf: i64 = -1,   // the register the last instruction emitted left ZF testing (its result 0), or -1
     zf_ty: be::Ty = be::Ty.I64,   // at that width
     x15z: bool = false,   // XMM15 is zero (emit_vec.honk), within a block
+    x15_sreg: i64 = -1,   // XMM15 holds psrad(xmm(x15_sreg), 31), or -1
+    xcopy_from: i64 = -1,   // last XMM reg-to-reg copy edit (for Reuse widens)
+    xcopy_to: i64 = -1,
+    skip_cmp: bool = false,   // single-pred BrIcmp already set identical EFLAGS
 }
 
 // The alignment of a loop's first block (emit).
-let LOOP_ALIGN: i64 = 16;
+let LOOP_ALIGN: i64 = 32;
 
 fn align_up(x: i64, a: i64) -> i64 {
     return (x + a - 1) / a * a;
@@ -283,9 +288,26 @@ fn emit_edit(c: Code&, e: const Em&, ed: ra::Edit) {
     }
 }
 
-// Whether edit ed writes XMM15 (the allocator's Float scratch).
-fn edit_writes_x15(ed: ra::Edit) -> bool {
-    return ed.cls != ra::Class.Int && !ra::is_slot(ed.to) && ed.to == 16 + XMM15.n;
+// Updates XMM15 state when edit ed writes XMM15, the source of its sign
+// mask, or an XMM copy tracked across Reuse widens.
+fn edit_clobbers_x15(e: Em&, ed: ra::Edit) {
+    if ed.cls != ra::Class.Int && !ra::is_slot(ed.to) {
+        let xn = ed.to - 16;
+        if xn == XMM15.n {
+            e.x15z = false;
+            e.x15_sreg = -1;
+        } else if xn == e.x15_sreg {
+            e.x15_sreg = -1;
+        }
+        if xn == e.xcopy_from || xn == e.xcopy_to {
+            e.xcopy_from = -1;
+            e.xcopy_to = -1;
+        }
+        if !ra::is_slot(ed.from) && ed.from != ed.to && xn != XMM15.n {
+            e.xcopy_from = ed.from - 16;
+            e.xcopy_to = xn;
+        }
+    }
 }
 
 // --- the function ------------------------------------------------------------------
@@ -321,20 +343,41 @@ fn emit(vc: const VCode&, rf: const ra::Func&, o: const ra::Out&, s: const Syms&
         frameless(vc, rf, o, e.saved[..], e.fl);
     }
     var npred: i64[>..] = [];
+    var spred: i64[>..] = [];
+    var sedge: i64[>..] = [];
     npred.resize(rf.blocks.len, 0);
-    for x in rf.edges {
+    spred.resize(rf.blocks.len, -1);
+    sedge.resize(rf.blocks.len, -1);
+    for ed in 0..rf.edges.len {
+        let x = rf.edges[ed];
         npred[x.to]++;
+        spred[x.to] = x.from;
+        sedge[x.to] = ed;
+    }
+    // The blocks that clear slots (clears_late).
+    var late: bool[>..] = [];
+    late.resize(rf.blocks.len, false);
+    for k in 0..e.slot_off.len {
+        let b = clears_late(e, vc, k);
+        if b >= 0 && !vc.slot_init[k] {
+            late[b] = true;
+        }
     }
     e.bprol.resize(rf.blocks.len, false);
     for ed in 0..rf.edges.len {
         let x = rf.edges[ed];
         var p = e.fl[x.from] && !e.fl[x.to];
-        if p && e.elabels[ed] < 0 && npred[x.to] == 1 && x.to != 0 {
+        var rt = false;
+        if p && !late[x.to] && frameless_ret_edge(vc, rf, o, e.saved[..], ed) {
+            rt = true;
+            p = false;
+        } else if p && e.elabels[ed] < 0 && npred[x.to] == 1 && x.to != 0 {
             e.bprol[x.to] = true;
             p = false;
         }
         e.eprol.push(p);
-        if p && e.elabels[ed] < 0 {
+        e.eret.push(rt);
+        if (p || rt) && e.elabels[ed] < 0 {
             e.elabels[ed] = new_label(c);
         }
     }
@@ -378,26 +421,24 @@ fn emit(vc: const VCode&, rf: const ra::Func&, o: const ra::Out&, s: const Syms&
         fe.push(k0);
     }
     // Loop tops: blocks an edge from one at or after them in order
-    // reaches (a back edge), aligned so the loop is fetched whole.
+    // reaches, to a loop's header or from it (a header emit_order moved
+    // below its loop branches back up to the body), aligned so the loop
+    // is fetched whole. Any other edge back up is an arm laid out below
+    // rejoining its loop (be/opt layout.honk's rare arms): padding where
+    // it lands would run on every trip that falls through.
     var at: i64[>..] = [];
     at.resize(rf.blocks.len, 0);
     for q in 0..order.len {
         at[order[q]] = q;
     }
+    var heads: bool[>..] = [];
+    heads.resize(rf.blocks.len, false);
+    loop_heads(rf, heads);
     var top: bool[>..] = [];
     top.resize(rf.blocks.len, false);
     for ed in rf.edges {
-        if at[ed.from] >= at[ed.to] {
+        if at[ed.from] >= at[ed.to] && (heads[ed.to] || heads[ed.from]) {
             top[ed.to] = true;
-        }
-    }
-    // The blocks that clear slots (clears_late).
-    var late: bool[>..] = [];
-    late.resize(rf.blocks.len, false);
-    for k in 0..e.slot_off.len {
-        let b = clears_late(e, vc, k);
-        if b >= 0 && !vc.slot_init[k] {
-            late[b] = true;
         }
     }
     for q in 0..order.len {
@@ -408,6 +449,9 @@ fn emit(vc: const VCode&, rf: const ra::Func&, o: const ra::Out&, s: const Syms&
         bind(c, e.blabels[b]);
         e.zf = -1;
         e.x15z = false;
+        e.x15_sreg = -1;
+        e.xcopy_from = -1;
+        e.xcopy_to = -1;
         e.in_fl = e.fl[b];
         if e.bprol[b] {
             note(c, NOTE_PROLOGUE, 0);
@@ -427,14 +471,35 @@ fn emit(vc: const VCode&, rf: const ra::Func&, o: const ra::Out&, s: const Syms&
         };
         let blk = rf.blocks[b];
         var ek = fe[b];
+        // Reuse EFLAGS when b's lone predecessor ended with the identical BrIcmp
+        // and nothing ran between that branch and b's first instruction.
+        e.skip_cmp = false;
+        if !vc.plain && b != 0 && npred[b] == 1 && !e.bprol[b] && !late[b] && e.ecount[sedge[b]] == 0 && !e.eprol[sedge[b]]
+            && blk.first < blk.end && !(ek < o.edits.len && o.edits[ek].point == 2 * blk.first) {
+            let p = spred[b];
+            let pb = rf.blocks[p];
+            if pb.first < pb.end {
+                let pi = pb.end - 1;
+                let fi = blk.first;
+                let pm = vc.insts[pi];
+                let fm = vc.insts[fi];
+                if pm.op == MOp.BrIcmp && fm.op == MOp.BrIcmp && pm.from == fm.from && pm.has_imm == fm.has_imm
+                    && o.allocs[rf.insns[pi].op_start] == o.allocs[rf.insns[fi].op_start]
+                    && (if pm.has_imm {
+                    pm.imm == fm.imm
+                } else {
+                    o.allocs[rf.insns[pi].op_start + 1] == o.allocs[rf.insns[fi].op_start + 1]
+                }) {
+                    e.skip_cmp = true;
+                }
+            }
+        }
         for i in blk.first..blk.end {
             while ek < o.edits.len && o.edits[ek].point == 2 * i {
                 note(c, NOTE_EDIT, ek);
                 emit_edit(c, e, o.edits[ek]);
                 e.zf = -1;
-                if edit_writes_x15(o.edits[ek]) {
-                    e.x15z = false;
-                }
+                edit_clobbers_x15(e, o.edits[ek]);
                 ek++;
             }
             if ek < o.edits.len && o.edits[ek].point < 2 * i {
@@ -445,6 +510,9 @@ fn emit(vc: const VCode&, rf: const ra::Func&, o: const ra::Out&, s: const Syms&
             if vc.plain {
                 e.zf = -1;
                 e.x15z = false;
+                e.x15_sreg = -1;
+                e.xcopy_from = -1;
+                e.xcopy_to = -1;
             }
             while ek < o.edits.len && o.edits[ek].point == 2 * i + 1 {
                 if rf.insns[i].kind == ra::InsnKind.Branch || rf.insns[i].kind == ra::InsnKind.Ret {
@@ -453,9 +521,7 @@ fn emit(vc: const VCode&, rf: const ra::Func&, o: const ra::Out&, s: const Syms&
                 note(c, NOTE_EDIT, ek);
                 emit_edit(c, e, o.edits[ek]);
                 e.zf = -1;
-                if edit_writes_x15(o.edits[ek]) {
-                    e.x15z = false;
-                }
+                edit_clobbers_x15(e, o.edits[ek]);
                 ek++;
             }
         }
@@ -469,6 +535,22 @@ fn emit(vc: const VCode&, rf: const ra::Func&, o: const ra::Out&, s: const Syms&
         }
         bind(c, e.elabels[ed]);
         note(c, NOTE_EDGE, ed);
+        if e.eret[ed] {
+            for k in e.estart[ed]..e.estart[ed] + e.ecount[ed] {
+                note(c, NOTE_EDGE_EDIT, k);
+                emit_edit(c, e, o.edge_edits[k]);
+            }
+            let tb = rf.edges[ed].to;
+            let fi = rf.blocks[tb].first;
+            var tek = fe[tb];
+            while tek < o.edits.len && o.edits[tek].point == 2 * fi {
+                note(c, NOTE_EDIT, tek);
+                emit_edit(c, e, o.edits[tek]);
+                tek++;
+            }
+            ret(c);
+            continue;
+        }
         if e.eprol[ed] {
             note(c, NOTE_PROLOGUE, 0);
             prologue(c, e, vc);

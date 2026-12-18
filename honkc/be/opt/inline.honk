@@ -2,7 +2,8 @@
 // INLINE_MAX placed instructions, constants and addresses not counted;
 // not the caller, not calling itself, no return_call, call_indirect, stack check or _setjmp: g is in no
 // recursive cycle and sets up no catch frame)
-// becomes a copy of g's body. The call's block B ends at the call with a
+// becomes a copy of g's body; so does a call of a larger g (at most
+// SOLE_INLINE_MAX) that only this function calls. The call's block B ends at the call with a
 // jump to the copy of g's entry passing the call's arguments; what came
 // after the call moves to a new block C whose parameters are the call's
 // results (their values kept); each copied `return xs` jumps to C(xs).
@@ -27,9 +28,14 @@ import .thread;
 import .inline_module;
 
 let INLINE_MAX: i64 = 48;
+let INLINE_STACK_ARG_MAX: i64 = 140;
 // A recursive function's own clone (self_inline.honk) may be larger: its
 // failed checks' cold blocks count too.
 let SELF_INLINE_MAX: i64 = 128;
+// A function only one other function calls may be larger still: its body
+// goes into that caller alone (and into the copies of itself the caller's
+// unrolled recursion holds), where its loads and stores meet the caller's.
+let SOLE_INLINE_MAX: i64 = 256;
 // A caller grows by at most this many instructions per run.
 let INLINE_BUDGET: i64 = 2000;
 
@@ -46,15 +52,23 @@ fn placed_count(g: i64) -> i64 / { ir::Ir } {
     return n;
 }
 
-// g's size for inlining: its placed instructions but constants and
-// addresses (iconst, sym_addr, func_addr, stack_addr), which selection
-// folds or remakes where they are used (an optimized callee holds a copy
-// of each in every block using it, remat.honk).
+// Tiny non-self-recursive helper in a mutual cycle (with stack_check):
+// allowed to inline one level into a larger caller (e.g. enum variant
+// dispatch wrappers like walk(List) or eval(Neg)/eval(Paren)).
+let TINY_CYCLE_MAX: i64 = 24;
+
+// g's size for inlining: its placed instructions outside cold trapping
+// blocks, minus constants and addresses (iconst, sym_addr, func_addr,
+// stack_addr), which selection folds or remakes where they are used.
 fn inline_size(g: i64) -> i64 / { ir::Ir } {
     let gr = ir::Ir::funcs()[g];
     var n = 0;
     for k in 0..gr.layout.n {
-        var i = ir::Ir::blocks()[ir::at(gr.layout, k)].first;
+        let blk = ir::Ir::blocks()[ir::at(gr.layout, k)];
+        if blk.last >= 0 && ir::Ir::insts()[blk.last].op == ir::Op.Trap {
+            continue;
+        }
+        var i = blk.first;
         while i >= 0 {
             let op = ir::Ir::insts()[i].op;
             if op != ir::Op.Iconst && op != ir::Op.DataAddr && op != ir::Op.FuncAddr && op != ir::Op.StackAddr {
@@ -104,18 +118,86 @@ fn is_self_clone(g: i64, f: i64) -> bool / { ir::Ir } {
 // copied too: a recursive function's own clone into it (self_inline.honk),
 // whose copied check still runs before the copied recursive call.
 fn inlinable_k(g: i64, allow_stack: bool) -> bool / { ir::Ir } {
-    let gr = ir::Ir::funcs()[g];
-    let max = if allow_stack {
+    let np = ir::Ir::sigs()[ir::Ir::funcs()[g].sig].params.n;
+    return inlinable_within(g, if allow_stack {
         SELF_INLINE_MAX
+    } else if np > 6 {
+        INLINE_STACK_ARG_MAX
     } else {
         INLINE_MAX
-    };
-    let size = if allow_stack {
-        placed_count(g)
-    } else {
-        inline_size(g)
-    };
-    if !gr.has_body || (gr.facts >= 0 && ir::Ir::fact_cfg().check) || gr.layout.n == 0 || size > max {
+    }, allow_stack);
+}
+
+// Whether g, called by f, is a larger function f alone calls (Func.sole,
+// count_callers) that may be copied into it.
+fn sole_inlinable(g: i64, f: i64) -> bool / { ir::Ir } {
+    return ir::Ir::funcs()[g].sole == f && inlinable_within(g, SOLE_INLINE_MAX, false);
+}
+
+// Whether tiny helper g (possibly carrying a stack_check in a mutual
+// recursion cycle, not calling itself) may be inlined into larger caller f.
+fn tiny_cycle_inlinable(g: i64, f: i64) -> bool / { ir::Ir } {
+    let gs = inline_size(g);
+    if gs > TINY_CYCLE_MAX {
+        return false;
+    }
+    let fs = inline_size(f);
+    if gs > fs || (gs == fs && g >= f) {
+        return false;
+    }
+    return inlinable_within(g, SELF_INLINE_MAX, true);
+}
+
+// Sets every function's sole: the one other function whose body holds
+// direct calls of it, -1 when none or several do. optimize counts before
+// its passes run, so a copy of a caller's own body made later (its clone,
+// self_inline.honk) does not count as a second caller.
+fn count_callers() / { ir::Ir } {
+    let n = ir::Ir::funcs().len;
+    var sole: i64[>..<] = [];
+    sole.resize(n, -1);
+    for f in 0..n {
+        let fr = ir::Ir::funcs()[f];
+        if !fr.has_body {
+            continue;
+        }
+        for k in 0..fr.layout.n {
+            var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+            while i >= 0 {
+                let x = ir::Ir::insts()[i];
+                if (x.op == ir::Op.Call || x.op == ir::Op.ReturnCall) && x.ref >= 0 && x.ref != f {
+                    if sole[x.ref] == -1 {
+                        sole[x.ref] = f;
+                    } else if sole[x.ref] != f {
+                        sole[x.ref] = -2;
+                    }
+                }
+                i = x.next;
+            }
+        }
+    }
+    for g in 0..n {
+        ir::Ir::funcs()[g].sole = if sole[g] >= 0 {
+            sole[g]
+        } else {
+            -1
+        };
+    }
+}
+
+// Cold runtime helpers lowered as IR functions: keep out-of-line so they
+// stay off hot fast paths and do not inflate caller register pressure.
+fn no_inline_self(name: const u8[:]) -> bool {
+    return name == "gs_ir_uleb_size" || name == "gs_ir_uleb_read" || name == "gs_ir_uleb_write"
+        || name == "gs_ir_zig_read" || name == "gs_ir_zig_write";
+}
+
+// inlinable_k with the size limit given (inline_size's count, or with
+// allow_stack placed_count's).
+fn inlinable_within(g: i64, max: i64, allow_stack: bool) -> bool / { ir::Ir } {
+    let gr = ir::Ir::funcs()[g];
+    let size = inline_size(g);
+    if !gr.has_body || no_inline_self(ir::name_of(gr.name)) || (gr.facts >= 0 && ir::Ir::fact_cfg().check) || gr.layout.n == 0 || size > max {
         return false;
     }
     for k in 0..gr.layout.n {
@@ -153,7 +235,7 @@ fn inline_sites(f: i64, cfg: Config, sites: i64[>..<]&) / { ir::Ir } {
         var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
         while i >= 0 {
             let x = ir::Ir::insts()[i];
-            if x.op == ir::Op.Call && x.ref != f && (inlinable(x.ref) || is_self_clone(x.ref, f) && inlinable_k(x.ref, true)) && inline_cleanup_safe(i) {
+            if x.op == ir::Op.Call && x.ref != f && (inlinable(x.ref) || is_self_clone(x.ref, f) && inlinable_k(x.ref, true) || sole_inlinable(x.ref, f) || tiny_cycle_inlinable(x.ref, f)) && inline_cleanup_safe(i) {
                 let n = placed_count(x.ref);
                 if n <= budget {
                     budget -= n;

@@ -1,0 +1,577 @@
+// Reassociation (Validated). An iadd or isub of int type T heads a tree:
+// below it, in its block, the iadds, isubs, imuls by a constant and ishls
+// by a constant of type T that it alone uses (through such nodes), and
+// the iadds and isubs with a constant operand whatever else uses them.
+// What the tree's nodes take from outside it are its leaves and its
+// constants. In T's wrapping arithmetic the tree's value is a constant K
+// plus each leaf times a coefficient, and any order of that sum is the
+// same value. The root becomes the last operation of
+//     the leaves of coefficient 1 added up;
+//     per other coefficient c, the sum of its leaves times |c| (a shift
+//     when |c| is a power of two), added, or subtracted when c is
+//     negative; the leaves of coefficient -1 subtracted;
+//     K added,
+// its earlier operations new instructions before it. The nodes only the
+// tree used are dead then (dce takes them); the others stay for their
+// other users. A tree is rewritten when that takes fewer operations than
+// the nodes that die, or as many with two or more of its constants made
+// one: `a * 2 + b * 2` is `(a + b) << 1`, and `(p + 12) + 4` is `p + 16`
+// whatever else reads `p + 12` (one displacement for selection, one add
+// off the chain). Leaves made outside the block come first, so what does
+// not change in a loop is summed first.
+//
+// reassoc_check derives each rewritten root's sum again, from the
+// snapshot by the tree rule above and from the new instructions as they
+// are, and compares the two leaf by leaf.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.edit;
+import .util;
+import .fold;
+import .simp;
+import .vsnap;
+import .vpass;
+import .thread;
+
+let REASSOC_MAX_TERMS: i64 = 24;
+let REASSOC_MAX_NODES: i64 = 96;
+
+// A sum: K plus each leaf (a local value number) times its coefficient,
+// in T's arithmetic (the low bits of the u64s). The pass's walk also
+// counts the tree: the nodes that die, the constants met.
+root struct Lin {
+    leaf: i64[>..<] = [],
+    coef: u64[>..<] = [],
+    k: u64 = 0,
+    nodes: i64 = 0,
+    dying: i64[>..<] = [],   // the nodes only the tree uses (instructions)
+    consts: i64 = 0,
+    ok: bool = true,
+}
+
+fn lin_term(L: Lin&, v: i64, c: u64) {
+    for j in 0..L.leaf.len {
+        if L.leaf[j] == v {
+            L.coef[j] = L.coef[j] + c;
+            return;
+        }
+    }
+    L.leaf.push(v);
+    L.coef.push(c);
+}
+
+// The low `bits` bits of c.
+fn low_bits(c: u64, bits: i64) -> u64 {
+    if bits >= 64 {
+        return c;
+    }
+    return c & (((1 as u64) << (bits as! u64)) - 1);
+}
+
+// Whether int scalar type t's values a tree may be of.
+fn reassoc_ty(t: be::Ty) -> bool {
+    return t == be::Ty.I8 || t == be::Ty.I16 || t == be::Ty.I32 || t == be::Ty.I64;
+}
+
+// Whether instruction x (of type t, in the root's block b) is a node of a
+// tree when its result has `uses` uses: an iadd or isub (with a constant
+// operand, whatever uses it), an imul by a constant or an ishl by a
+// constant below t's width used once.
+fn reassoc_node(x: ir::Inst, t: be::Ty, b: i64, uses: i64) -> bool / { ir::Ir } {
+    if x.ty != t || x.blk != b || x.results.n != 1 || x.args.n != 2 {
+        return false;
+    }
+    let c0, k0 = const_val(ir::at(x.args, 0));
+    let c1, k1 = const_val(ir::at(x.args, 1));
+    return match x.op {
+        Iadd,
+        Isub => uses == 1 || k0 || k1,
+        Imul => uses == 1 && (k0 || k1),
+        Ishl => uses == 1 && k1 && c1 >= 0 && c1 < ir::bits(t),
+        _ => false,
+    };
+}
+
+// Adds value v times c to L: its constant, its node's operands, or v as
+// a leaf (the tree rule, on the function as it is).
+fn reassoc_walk(L: Lin&, v: i64, c: u64, t: be::Ty, b: i64, uses: const i64[:], vb: i64, depth: i64) / { ir::Ir } {
+    L.nodes += 1;
+    if L.nodes > REASSOC_MAX_NODES || depth > 48 {
+        L.ok = false;
+        return;
+    }
+    let kv, isk = const_val(v);
+    if isk {
+        L.k = L.k + c * (kv as! u64);
+        L.consts += 1;
+        return;
+    }
+    let d = ir::Ir::values()[v];
+    if d.def != ir::Def.Result || d.idx != 0 || !reassoc_node(ir::Ir::insts()[d.at], t, b, uses[v - vb]) {
+        lin_term(L, v - vb, c);
+        return;
+    }
+    let x = ir::Ir::insts()[d.at];
+    if uses[v - vb] == 1 {
+        L.dying.push(d.at);
+    }
+    let a0 = ir::at(x.args, 0);
+    let a1 = ir::at(x.args, 1);
+    match x.op {
+        Iadd => {
+            reassoc_walk(L, a0, c, t, b, uses, vb, depth + 1);
+            reassoc_walk(L, a1, c, t, b, uses, vb, depth + 1);
+        },
+        Isub => {
+            reassoc_walk(L, a0, c, t, b, uses, vb, depth + 1);
+            reassoc_walk(L, a1, (0 as u64) - c, t, b, uses, vb, depth + 1);
+        },
+        Imul => {
+            let c1, k1 = const_val(a1);
+            if k1 {
+                reassoc_walk(L, a0, c * (c1 as! u64), t, b, uses, vb, depth + 1);
+            } else {
+                let c0, k0 = const_val(a0);
+                reassoc_walk(L, a1, c * (c0 as! u64), t, b, uses, vb, depth + 1);
+            }
+        },
+        _ => {
+            let c1, k1 = const_val(a1);
+            reassoc_walk(L, a0, c * ((1 as u64) << (c1 as! u64)), t, b, uses, vb, depth + 1);
+        },
+    }
+}
+
+// The plans of a function: per rewritten root its instruction, K, and
+// its terms (from tstart; leaves as local numbers) in the order they are
+// summed. Also where the new instructions go (reassoc_place): each placed
+// instruction's position (ord, by its id through hkeys), per position the
+// last new instruction put after it (tail), per block the last put at
+// its start (head) and its first position (bfirst).
+root struct RPlans {
+    root: i64[>..<] = [],
+    k: u64[>..<] = [],
+    tstart: i64[>..<] = [],
+    leaf: i64[>..<] = [],
+    coef: i64[>..<] = [],   // signed, in T
+    hkeys: i64[>..] = [],
+    hvals: i64[>..] = [],
+    order: i64[>..<] = [],
+    tail: i64[>..<] = [],
+    head: i64[>..<] = [],
+    bfirst: i64[>..<] = [],
+    // the new values, and the position each follows; from nfrom on, the
+    // ones of the root being rewritten
+    nv: i64[>..<] = [],
+    na: i64[>..<] = [],
+    nfrom: i64 = 0,
+}
+
+// How many operations the sum of terms (signed coefficients, as ordered)
+// and k takes, -1 when it has no form (nothing to subtract from, or no
+// operation at all).
+fn reassoc_cost(coef: const i64[:], k: u64) -> i64 {
+    var n = 0;
+    var have = false;
+    for j in 0..coef.len {
+        if coef[j] == 1 {
+            if have {
+                n += 1;
+            }
+            have = true;
+        }
+    }
+    // Each other coefficient once, at its first leaf: its sum, the
+    // product, the add or subtract.
+    for j in 0..coef.len {
+        let c = coef[j];
+        if c == 1 || c == -1 {
+            continue;
+        }
+        var first = true;
+        var m = 0;
+        for q in 0..coef.len {
+            if coef[q] == c {
+                if q < j {
+                    first = false;
+                }
+                m += 1;
+            }
+        }
+        if !first {
+            continue;
+        }
+        n += m;
+        if have {
+            n += 1;
+        } else if c < 0 {
+            return -1;
+        }
+        have = true;
+    }
+    for j in 0..coef.len {
+        if coef[j] == -1 {
+            if !have {
+                return -1;
+            }
+            n += 1;
+        }
+    }
+    if k != 0 {
+        if !have {
+            return -1;
+        }
+        n += 1;
+    }
+    return if n == 0 {
+        -1
+    } else {
+        n
+    };
+}
+
+// The plan for root instruction i (an iadd or isub), into P; the nodes
+// that die marked in dead. False when the tree stays as it is.
+fn reassoc_plan(f: i64, i: i64, uses: const i64[:], dead: bool[>..<]&, P: RPlans&) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let vb = fr.vbase;
+    let x = ir::Ir::insts()[i];
+    let t = x.ty;
+    let bits = ir::bits(t);
+    var L = Lin {};
+    let one: u64 = 1;
+    reassoc_walk(L, ir::at(x.args, 0), one, t, x.blk, uses, vb, 0);
+    reassoc_walk(L, ir::at(x.args, 1), if x.op == ir::Op.Iadd {
+        one
+    } else {
+        (0 as u64) - one
+    }, t, x.blk, uses, vb, 0);
+    if !L.ok || L.leaf.len > REASSOC_MAX_TERMS {
+        return false;
+    }
+    // The terms in order: leaves from other blocks first, as met, then
+    // the block's own in the order they are made (each joins its sum as
+    // soon as it exists); coefficients signed in T, the zeros dropped.
+    var leaf: i64[>..<] = [];
+    var coef: i64[>..<] = [];
+    var at: i64[>..<] = [];
+    for j in 0..L.leaf.len {
+        let c = imm_at(low_bits(L.coef[j], bits) as! i64, bits, true);
+        // (T's minimum has no positive counterpart to multiply by.)
+        if c == imm_at(1 << (bits - 1), bits, true) {
+            return false;
+        }
+        if c == 0 {
+            continue;
+        }
+        let d = ir::Ir::values()[L.leaf[j] + vb];
+        let here = d.def == ir::Def.Result && ir::Ir::insts()[d.at].blk == x.blk;
+        let pos = if here {
+            hm_get(P.hkeys, P.hvals, d.at)
+        } else {
+            -1
+        };
+        var q = leaf.len;
+        leaf.push(L.leaf[j]);
+        coef.push(c);
+        at.push(pos);
+        while q > 0 && at[q - 1] > pos {
+            leaf[q] = leaf[q - 1];
+            coef[q] = coef[q - 1];
+            at[q] = at[q - 1];
+            q -= 1;
+        }
+        leaf[q] = L.leaf[j];
+        coef[q] = c;
+        at[q] = pos;
+    }
+    let k = low_bits(L.k, bits);
+    let cost = reassoc_cost(coef, k);
+    let old = 1 + L.dying.len;
+    if cost < 0 || cost > old || (cost == old && L.consts < 2) {
+        return false;
+    }
+    P.root.push(i);
+    P.k.push(k);
+    P.tstart.push(P.leaf.len);
+    P.leaf.append(leaf);
+    P.coef.append(coef);
+    for g in L.dying {
+        dead[hm_get(P.hkeys, P.hvals, g)] = true;
+    }
+    return true;
+}
+
+// Puts new instruction ni (made at the end of block b, whose terminator
+// is term) after position `after` and the new instructions already there,
+// or (after < 0) at the start of block b, layout position q.
+fn reassoc_place(P: RPlans&, b: i64, q: i64, term: i64, ni: i64, after: i64) / { ir::Ir } {
+    ir::Ir::blocks()[b].last = term;
+    ir::Ir::insts()[term].next = -1;
+    var at = after;
+    if at >= 0 && at < P.bfirst[q] {
+        at = -1;
+    }
+    let prev = if at >= 0 {
+        if P.tail[at] >= 0 {
+            P.tail[at]
+        } else {
+            P.order[at]
+        }
+    } else {
+        P.head[q]
+    };
+    if prev < 0 {
+        ir::Ir::insts()[ni].next = ir::Ir::blocks()[b].first;
+        ir::Ir::blocks()[b].first = ni;
+    } else {
+        ir::Ir::insts()[ni].next = ir::Ir::insts()[prev].next;
+        ir::Ir::insts()[prev].next = ni;
+    }
+    if at >= 0 {
+        P.tail[at] = ni;
+    } else {
+        P.head[q] = ni;
+    }
+}
+
+// The position value v's instruction is at when it is one of block b
+// before position `root` (an old one's own, a new one's the position it
+// follows), else -1.
+fn reassoc_at(P: const RPlans&, v: i64, b: i64, root: i64) -> i64 / { ir::Ir } {
+    for j in P.nfrom..P.nv.len {
+        if P.nv[j] == v {
+            return P.na[j];
+        }
+    }
+    let d = ir::Ir::values()[v];
+    if d.def != ir::Def.Result || ir::Ir::insts()[d.at].blk != b {
+        return -1;
+    }
+    let k = hm_get(P.hkeys, P.hvals, d.at);
+    return if k < root {
+        k
+    } else {
+        -1
+    };
+}
+
+// A new instruction `op a0, a1` of type t in block b (layout position
+// q), right after the later of its operands made in the block (so a
+// partial sum takes its operands' registers over at once), or, neither
+// made there, just before the root (position `root`).
+fn reassoc_op(P: RPlans&, b: i64, q: i64, root: i64, op: ir::Op, t: be::Ty, a0: i64, a1: i64) -> i64 / { ir::Ir } {
+    let p0 = reassoc_at(P, a0, b, root);
+    let p1 = reassoc_at(P, a1, b, root);
+    var after = if p0 > p1 {
+        p0
+    } else {
+        p1
+    };
+    if after < 0 {
+        after = root - 1;
+    }
+    let term = ir::Ir::blocks()[b].last;
+    ir::switch_to(b);
+    let args: i64[2] = [a0, a1];
+    let v = ir::inst1(op, t, args);
+    reassoc_place(P, b, q, term, ir::Ir::values()[v].at, after);
+    P.nv.push(v);
+    P.na.push(after);
+    return v;
+}
+
+// A new constant c of type t for an operation whose other operand is v:
+// where reassoc_op will put that operation (v < 0: just before the root).
+fn reassoc_const(P: RPlans&, b: i64, q: i64, root: i64, t: be::Ty, c: i64, v: i64) -> i64 / { ir::Ir } {
+    var after = if v >= 0 {
+        reassoc_at(P, v, b, root)
+    } else {
+        -1
+    };
+    if after < 0 {
+        after = root - 1;
+    }
+    let term = ir::Ir::blocks()[b].last;
+    ir::switch_to(b);
+    let kv = ir::iconst(t, c);
+    reassoc_place(P, b, q, term, ir::Ir::values()[kv].at, after);
+    P.nv.push(kv);
+    P.na.push(after);
+    return kv;
+}
+
+// One step of a root's sum: `op acc, v`, as a new instruction, or (last)
+// as the root i itself, whose operation and operands it becomes.
+fn reassoc_step(P: RPlans&, b: i64, q: i64, root: i64, i: i64, op: ir::Op, t: be::Ty, acc: i64, v: i64, last: bool) -> i64 / { ir::Ir } {
+    if acc < 0 {
+        return v;
+    }
+    if !last {
+        return reassoc_op(P, b, q, root, op, t, acc, v);
+    }
+    let a = ir::Ir::insts()[i].args;
+    ir::Ir::lists()[a.first] = acc;
+    ir::Ir::lists()[a.first + 1] = v;
+    ir::Ir::insts()[i].op = op;
+    ir::Ir::insts()[i].facts = -1;
+    return ir::at(ir::Ir::insts()[i].results, 0);
+}
+
+// `op v, c` (c a new constant of type t): a new instruction, or (last)
+// the root itself.
+fn reassoc_scale(P: RPlans&, b: i64, q: i64, root: i64, i: i64, op: ir::Op, t: be::Ty, v: i64, c: i64, last: bool) -> i64 / { ir::Ir } {
+    let kv = reassoc_const(P, b, q, root, t, c, v);
+    return reassoc_step(P, b, q, root, i, op, t, v, kv, last);
+}
+
+// Root i (in block b, layout position q) as plan p's sum; brk (a test of
+// the validator) adds one to K.
+fn reassoc_emit(f: i64, b: i64, q: i64, i: i64, P: RPlans&, p: i64, brk: bool) / { ir::Ir } {
+    let vb = ir::Ir::funcs()[f].vbase;
+    let t = ir::Ir::insts()[i].ty;
+    let bits = ir::bits(t);
+    let root = hm_get(P.hkeys, P.hvals, i);
+    let from = P.tstart[p];
+    let to = if p + 1 < P.tstart.len {
+        P.tstart[p + 1]
+    } else {
+        P.leaf.len
+    };
+    let k = if brk {
+        low_bits(P.k[p] + 1, bits)
+    } else {
+        P.k[p]
+    };
+    P.nfrom = P.nv.len;
+    // The operations left, so the last one is the root's.
+    var left = reassoc_cost(P.coef[from..to], k);
+    var acc = -1;
+    for j in from..to {
+        if P.coef[j] == 1 {
+            if acc >= 0 {
+                left -= 1;
+            }
+            acc = reassoc_step(P, b, q, root, i, ir::Op.Iadd, t, acc, P.leaf[j] + vb, left == 0);
+        }
+    }
+    for j in from..to {
+        let c = P.coef[j];
+        if c == 1 || c == -1 {
+            continue;
+        }
+        var first = true;
+        for e in from..j {
+            if P.coef[e] == c {
+                first = false;
+            }
+        }
+        if !first {
+            continue;
+        }
+        var sum = -1;
+        for e in j..to {
+            if P.coef[e] == c {
+                if sum >= 0 {
+                    left -= 1;
+                }
+                sum = reassoc_step(P, b, q, root, i, ir::Op.Iadd, t, sum, P.leaf[e] + vb, false);
+            }
+        }
+        let m = if c < 0 {
+            -c
+        } else {
+            c
+        };
+        let sh = log2_of(m, bits);
+        left -= 1;
+        let last = left == 0 && acc < 0;
+        let prod = if sh > 0 {
+            reassoc_scale(P, b, q, root, i, ir::Op.Ishl, t, sum, sh, last)
+        } else {
+            reassoc_scale(P, b, q, root, i, ir::Op.Imul, t, sum, m, last)
+        };
+        if acc >= 0 {
+            left -= 1;
+            acc = reassoc_step(P, b, q, root, i, if c < 0 {
+                ir::Op.Isub
+            } else {
+                ir::Op.Iadd
+            }, t, acc, prod, left == 0);
+        } else {
+            acc = prod;
+        }
+    }
+    for j in from..to {
+        if P.coef[j] == -1 {
+            left -= 1;
+            acc = reassoc_step(P, b, q, root, i, ir::Op.Isub, t, acc, P.leaf[j] + vb, left == 0);
+        }
+    }
+    if k != 0 {
+        // (The root's own operand: just before it.)
+        let kv = reassoc_const(P, b, q, root, t, imm_at(k as! i64, bits, true), -1);
+        reassoc_step(P, b, q, root, i, ir::Op.Iadd, t, acc, kv, true);
+    }
+}
+
+fn reassoc_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+    let fr0 = ir::Ir::funcs()[f];
+    var uses: i64[>..<] = [];
+    use_counts(f, uses);
+    // The placed instructions in order, and each one's position.
+    var P = RPlans {};
+    for q in 0..fr0.layout.n {
+        P.bfirst.push(P.order.len);
+        P.head.push(-1);
+        var i = ir::Ir::blocks()[ir::at(fr0.layout, q)].first;
+        while i >= 0 {
+            P.order.push(i);
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    P.bfirst.push(P.order.len);
+    hm_init(P.hkeys, P.hvals, P.order.len);
+    for k in 0..P.order.len {
+        hm_put(P.hkeys, P.hvals, P.order[k], k);
+    }
+    P.tail.resize(P.order.len, -1);
+    var dead: bool[>..<] = [];
+    dead.resize(P.order.len, false);
+    // Roots from each block's end back, so a tree's own nodes are not
+    // taken as roots once it is planned. planned: per position its plan.
+    var planned: i64[>..<] = [];
+    planned.resize(P.order.len, -1);
+    for q in 0..fr0.layout.n {
+        var k = P.bfirst[q + 1];
+        while k > P.bfirst[q] {
+            k -= 1;
+            let x = ir::Ir::insts()[P.order[k]];
+            if !dead[k] && (x.op == ir::Op.Iadd || x.op == ir::Op.Isub) && reassoc_ty(x.ty) && x.args.n == 2 && uses[ir::at(x.results, 0) - fr0.vbase] > 0 {
+                if reassoc_plan(f, P.order[k], uses, dead, P) {
+                    planned[k] = P.root.len - 1;
+                }
+            }
+        }
+    }
+    if P.root.len == 0 {
+        return;
+    }
+    ir::reopen_body(f);
+    let fr = ir::Ir::funcs()[f];
+    var brk = cfg.break_pass == PASS_REASSOC;
+    for q in 0..fr.layout.n {
+        let b = ir::at(fr.layout, q);
+        for k in P.bfirst[q]..P.bfirst[q + 1] {
+            if planned[k] >= 0 {
+                reassoc_emit(f, b, q, P.order[k], P, planned[k], brk);
+                brk = false;
+                st.reassociated += 1;
+            }
+        }
+    }
+    ir::close_reopened();
+}

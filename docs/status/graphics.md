@@ -29,13 +29,25 @@ a D32_SFLOAT attachment cleared to zero, with greater-or-equal comparison
 and depth writes. The device must support this depth format. `Cull.Back`
 keeps clockwise triangles in framebuffer coordinates with y increasing
 downward. `Cull.Front` keeps the opposite winding.
-Buffers and pipelines are recreated per draw. A Vulkan session keeps its
+
+A Vulkan session creates fresh buffers for each draw. It keeps its
 instance, device and queue after a successful readback. Optional
 `vulkan::prepare` returns the adapter name and vendor ID before drawing.
 Adapter or validation changes and missing index features restart the device.
-Retries clean up failed frames. Hardware image
-samplers, windowing, presentation, Linux bindings, DX12 and WebGPU
-are unimplemented.
+Retries clean up failed frames.
+
+A session supports pipeline and layout reuse across consecutive draws
+on one device. The SPIR-V bytes, vertex layout, target size, depth,
+culling, scissor mode, static clip, push constant size and storage
+binding must match. Only blend modes present in the retained group
+are available for reuse. Geometry, dynamic clips, uniform values and
+storage contents may change. Input slices need only live through the
+call. Session memory includes space for the largest shader and vertex
+layout inputs seen. A successful `prepare` drops the pipelines.
+`CompletionUnknown` preserves resources until completion or device loss.
+
+Hardware image samplers, windowing, presentation, Linux bindings, DX12
+and WebGPU are unimplemented.
 Devices must support `VK_KHR_shader_float_controls` with f32 signed-zero,
 infinity and NaN preservation and round-to-nearest-even.
 Nonempty u32 indexed draws also require `fullDrawIndexUint32`.
@@ -76,9 +88,13 @@ the sweep covers 39 driver failure points. The indexed native allocation
 sweep covers 36 points without depth and 38 with it. The coverage test
 switches depth off and on, checks fragments at the clear depth and
 switches from back to front culling.
-Session tests at all three optimization levels check device creation counts,
-adapter and feature changes, cleanup after a failed upload and recovery
-after injected indeterminate queue and device waits.
+
+The pipeline reuse code is idiomatic Honk that matches Honk's specs.
+Shaders can use the same `gpu::Uniform` and `gpu::ReadStorage` capabilities
+on the host and with section 5.6 SPIR-V handlers.
+[Session and pipeline reuse](../../honkc/be/shader/testdata/graphics/session_reuse.honk)
+passed at all three optimization levels on both adapters.
+
 `cargo test --workspace` and Clippy passed.
 Clip intersection and invalid-clear rejection passed. Both devices matched
 overlapping alpha blends and pre-blend source clamping; RGBA8 blend checks

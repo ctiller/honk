@@ -23,6 +23,7 @@ root struct VEm {
     splat_t: i64[>..<] = [],
     splat_r: i64[>..<] = [],
     memo: i64[>..<] = [],   // per local value: its address copy, -1
+    late: bool[>..<] = [],   // per local value: an extend over several doublings, its parts made where first used
     inits: i64[>..<] = [],   // P's arguments to H
     g: i64 = -1,
 }
@@ -79,6 +80,70 @@ fn splat_of(f: i64, L: const VLoop&, E: VEm&, v: i64, vt: be::Ty) -> i64 / { ir:
     return r;
 }
 
+// A splat of invariant v reduced to narrower type nt, made in G once.
+fn narrow_splat_of(f: i64, L: const VLoop&, E: VEm&, v: i64, nt: be::Ty) -> i64 / { ir::Ir } {
+    let vt = be::ty_vector_of(nt);
+    for k in 0..E.splat_v.len {
+        if E.splat_v[k] == v && E.splat_t[k] == ty_code(vt) {
+            return E.splat_r[k];
+        }
+    }
+    let s = inv_value(f, L, E, v);
+    let cur = ir::Ir::cursor().blk;
+    ir::switch_to(E.g);
+    let red = ir::convert(ir::Op.Ireduce, nt, s);
+    let args: i64[1] = [red];
+    let r = ir::inst1(ir::Op.Splat, vt, args);
+    ir::switch_to(cur);
+    E.splat_v.push(v);
+    E.splat_t.push(ty_code(vt));
+    E.splat_r.push(r);
+    return r;
+}
+
+fn fits_signed_ty(c: i64, t: be::Ty) -> bool {
+    let b = ir::bits(t);
+    return b >= 64 || (c >= -(1 << (b - 1)) && c < (1 << (b - 1)));
+}
+
+fn sext_source(f: i64, L: const VLoop&, v: i64) -> i64, be::Ty, bool / { ir::Ir } {
+    let vb = ir::Ir::funcs()[f].vbase;
+    if L.kind[v - vb] != K_DATA {
+        return -1, be::Ty.I64, false;
+    }
+    let d = ir::Ir::values()[v];
+    if d.def != ir::Def.Result {
+        return -1, be::Ty.I64, false;
+    }
+    let x = ir::Ir::insts()[d.at];
+    if x.op != ir::Op.Sextend {
+        return -1, be::Ty.I64, false;
+    }
+    let a = ir::at(x.args, 0);
+    let ta = ir::ty_of(a);
+    if be::ty_size(ta) >= be::ty_size(x.ty) {
+        return -1, be::Ty.I64, false;
+    }
+    return a, ta, true;
+}
+
+fn inv_fits_signed(L: const VLoop&, P: const VPlan&, vb: i64, v: i64, nt: be::Ty) -> bool / { ir::Ir } {
+    let k = L.kind[v - vb];
+    if k == K_CONST {
+        let c, ok = const_val(v);
+        return ok && fits_signed_ty(c, nt);
+    }
+    if k == K_OUT || k == K_PASS {
+        let bits = ir::bits(nt);
+        for q in 0..P.fit_v.len {
+            if P.fit_v[q] == v && P.fit_w[q] <= bits {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // Address value v (an address or the iv, local kinds) with iv as ivsub,
 // computed at the cursor (memo cleared per ivsub).
 fn addr_at(f: i64, L: const VLoop&, E: VEm&, v: i64, ivsub: i64) -> i64 / { ir::Ir } {
@@ -112,6 +177,11 @@ fn clear_memo(E: VEm&) {
 fn parts_of(f: i64, L: const VLoop&, E: VEm&, v: i64, vt: be::Ty, n: i64, out: i64[>..<]&) / { ir::Ir } {
     let vb = ir::Ir::funcs()[f].vbase;
     if L.kind[v - vb] == K_DATA {
+        if E.late[v - vb] && E.pstart[v - vb] < 0 {
+            var no_in: i64[>..<] = [];
+            var no_out: i64[>..<] = [];
+            widen_late(f, L, E, v, no_in, no_out, -1);
+        }
         let s = E.pstart[v - vb];
         for j in 0..E.pn[v - vb] {
             out.push(E.parts[s + j]);
@@ -122,6 +192,62 @@ fn parts_of(f: i64, L: const VLoop&, E: VEm&, v: i64, vt: be::Ty, n: i64, out: i
     for j in 0..n {
         out.push(sp);
     }
+}
+
+// The scalar int type twice as wide as t.
+fn ty_twice(t: be::Ty) -> be::Ty {
+    return if t == be::Ty.I8 {
+        be::Ty.I16
+    } else if t == be::Ty.I16 {
+        be::Ty.I32
+    } else {
+        be::Ty.I64
+    };
+}
+
+// Part p (lanes of type t) widened to lanes of type `to`, low half first,
+// its parts appended to out; with sbase >= 0 each finished part is added
+// to its sum's part at once (sum_out[sbase + its number] = sum_in[...] +
+// it), so no more than a path of the widening is in registers.
+fn widen_part(p: i64, t: be::Ty, to: be::Ty, signed: bool, out: i64[>..<]&, sum_in: const i64[:], sum_out: i64[>..<]&, sbase: i64) / { ir::Ir } {
+    if t == to {
+        if sbase >= 0 {
+            sum_out[sbase + out.len] = ir::binary(ir::Op.Iadd, sum_in[sbase + out.len], p);
+        }
+        out.push(p);
+        return;
+    }
+    let nt = ty_twice(t);
+    let one: i64[1] = [p];
+    let lo = ir::inst1(if signed {
+        ir::Op.SwidenLow
+    } else {
+        ir::Op.UwidenLow
+    }, be::ty_vector_of(nt), one);
+    widen_part(lo, nt, to, signed, out, sum_in, sum_out, sbase);
+    let hi = ir::inst1(if signed {
+        ir::Op.SwidenHigh
+    } else {
+        ir::Op.UwidenHigh
+    }, be::ty_vector_of(nt), one);
+    widen_part(hi, nt, to, signed, out, sum_in, sum_out, sbase);
+}
+
+// The parts of late extend v (emit_inst left them unmade), at the cursor.
+fn widen_late(f: i64, L: const VLoop&, E: VEm&, v: i64, sum_in: const i64[:], sum_out: i64[>..<]&, sbase: i64) / { ir::Ir } {
+    let vb = ir::Ir::funcs()[f].vbase;
+    let x = ir::Ir::insts()[ir::Ir::values()[v].at];
+    let a = ir::at(x.args, 0);
+    // (Its operand's parts are made: emit_inst saw to that.)
+    var pa: i64[>..<] = [];
+    for j in 0..E.pn[a - vb] {
+        pa.push(E.parts[E.pstart[a - vb] + j]);
+    }
+    var out: i64[>..<] = [];
+    for p in pa {
+        widen_part(p, ir::ty_of(a), x.ty, x.op == ir::Op.Sextend, out, sum_in, sum_out, sbase);
+    }
+    set_parts(E, v - vb, out);
 }
 
 fn set_parts(E: VEm&, v: i64, ps: const i64[:]) {
@@ -137,7 +263,7 @@ fn nparts(vf: i64, t: be::Ty) -> i64 {
 // The vector loop's body for scalar body instruction i (not a
 // terminator), at the cursor (VB); iv the vector iv; sums: per header
 // parameter its parts' run in sumv (start, count).
-fn emit_inst(f: i64, L: const VLoop&, E: VEm&, i: i64, iv: i64, sum_in: const i64[:], sum_out: i64[>..<]&, sstart: const i64[:]) / { ir::Ir } {
+fn emit_inst(f: i64, L: const VLoop&, P: const VPlan&, E: VEm&, i: i64, iv: i64, sum_in: const i64[:], sum_out: i64[>..<]&, sstart: const i64[:]) / { ir::Ir } {
     let vb = ir::Ir::funcs()[f].vbase;
     let x = ir::Ir::insts()[i];
     let r = if x.results.n > 0 {
@@ -183,17 +309,30 @@ fn emit_inst(f: i64, L: const VLoop&, E: VEm&, i: i64, iv: i64, sum_in: const i6
                 }
                 let t = ir::ty_of(p);
                 let n = nparts(L.vf, t);
-                parts_of(f, L, E, ir::at(x.args, 1), be::ty_vector_of(t), n, pb);
+                let y = ir::at(x.args, 1);
+                if L.kind[y - vb] == K_DATA && E.late[y - vb] && E.pstart[y - vb] < 0 {
+                    // The addend's parts, each added as it is made.
+                    widen_late(f, L, E, y, sum_in, sum_out, sstart[k]);
+                    return;
+                }
+                parts_of(f, L, E, y, be::ty_vector_of(t), n, pb);
                 for j in 0..n {
                     sum_out[sstart[k] + j] = ir::binary(ir::Op.Iadd, sum_in[sstart[k] + j], pb[j]);
                 }
                 return;
             }
-            emit_binary(f, L, E, x, r);
+            emit_binary(f, L, P, E, x, r);
         },
         Uextend,
         Sextend => {
             let a = ir::at(x.args, 0);
+            if be::ty_size(x.ty) > be::ty_size(ir::ty_of(a)) {
+                // Made where first used (widen_late), from its operand's
+                // parts, made by now.
+                parts_of(f, L, E, a, be::ty_vector_of(ir::ty_of(a)), 0, pa);
+                E.late[r - vb] = true;
+                return;
+            }
             let vt = be::ty_vector_of(x.ty);
             let op_lo = if x.op == ir::Op.Uextend {
                 ir::Op.UwidenLow
@@ -224,14 +363,74 @@ fn emit_inst(f: i64, L: const VLoop&, E: VEm&, i: i64, iv: i64, sum_in: const i6
             set_parts(E, r - vb, out);
         },
         _ => {
-            emit_binary(f, L, E, x, r);
+            emit_binary(f, L, P, E, x, r);
         },
     }
 }
 
+// Narrow Band/Bor/Bxor of Sextend(a0: nt) with a signed-fitting invariant
+// or matching Sextend(b0: nt) into a narrow vector op followed by signed
+// widening: op(sext(a0), sext(b0)) == sext(op(a0, b0)).
+fn try_narrow_bit(f: i64, L: const VLoop&, P: const VPlan&, E: VEm&, x: ir::Inst, r: i64) -> bool / { ir::Ir } {
+    if x.op != ir::Op.Band && x.op != ir::Op.Bor && x.op != ir::Op.Bxor {
+        return false;
+    }
+    let vb = ir::Ir::funcs()[f].vbase;
+    let a = ir::at(x.args, 0);
+    let b = ir::at(x.args, 1);
+    let sa, ta, oka = sext_source(f, L, a);
+    let sb, tb, okb = sext_source(f, L, b);
+    var nt = be::Ty.I64;
+    var a_inv = false;
+    var b_inv = false;
+    if oka && okb && ta == tb {
+        nt = ta;
+    } else if oka && inv_fits_signed(L, P, vb, b, ta) {
+        nt = ta;
+        b_inv = true;
+    } else if okb && inv_fits_signed(L, P, vb, a, tb) {
+        nt = tb;
+        a_inv = true;
+    } else {
+        return false;
+    }
+    let nvt = be::ty_vector_of(nt);
+    let nn = nparts(L.vf, nt);
+    var pa: i64[>..<] = [];
+    var pb: i64[>..<] = [];
+    if a_inv {
+        let sp = narrow_splat_of(f, L, E, a, nt);
+        for j in 0..nn {
+            pa.push(sp);
+        }
+    } else {
+        parts_of(f, L, E, sa, nvt, nn, pa);
+    }
+    if b_inv {
+        let sp = narrow_splat_of(f, L, E, b, nt);
+        for j in 0..nn {
+            pb.push(sp);
+        }
+    } else {
+        parts_of(f, L, E, sb, nvt, nn, pb);
+    }
+    var out: i64[>..<] = [];
+    var no_in: i64[>..<] = [];
+    var no_out: i64[>..<] = [];
+    for j in 0..nn {
+        let nr = ir::binary(x.op, pa[j], pb[j]);
+        widen_part(nr, nt, x.ty, true, out, no_in, no_out, -1);
+    }
+    set_parts(E, r - vb, out);
+    return true;
+}
+
 // A lanewise binary op (an imul by a power of two at a type with no
 // vector multiply as a shift).
-fn emit_binary(f: i64, L: const VLoop&, E: VEm&, x: ir::Inst, r: i64) / { ir::Ir } {
+fn emit_binary(f: i64, L: const VLoop&, P: const VPlan&, E: VEm&, x: ir::Inst, r: i64) / { ir::Ir } {
+    if try_narrow_bit(f, L, P, E, x, r) {
+        return;
+    }
     let vb = ir::Ir::funcs()[f].vbase;
     let t = x.ty;
     let vt = be::ty_vector_of(t);
@@ -335,6 +534,7 @@ fn vec_loop(f: i64, L: const VLoop&, P: const VPlan&, wit: i64[>..<]&) / { ir::I
     E.pstart.resize(nv, -1);
     E.pn.resize(nv, 0);
     E.memo.resize(nv, -1);
+    E.late.resize(nv, false);
     let ps = ir::Ir::blocks()[L.h].params;
     let pj = ir::Ir::calls()[L.pjump].args;
     for k in 0..pj.n {
@@ -356,6 +556,7 @@ fn vec_loop(f: i64, L: const VLoop&, P: const VPlan&, wit: i64[>..<]&) / { ir::I
         L.n
     };
     let ok = guard_cond(f, L, P, E, i0, n);
+    let lim = ir::binary(ir::Op.Isub, n, ir::iconst(be::Ty.I64, L.vf));
     var sstart: i64[>..<] = [];
     var zeros: i64[>..<] = [];
     for k in 0..ps.n {
@@ -371,7 +572,7 @@ fn vec_loop(f: i64, L: const VLoop&, P: const VPlan&, wit: i64[>..<]&) / { ir::I
         }
     }
     sstart.push(zeros.len);
-    // VH: iv and the sums' parts; on while iv + VF <= n.
+    // VH: iv and the sums' parts; on while iv <= n - VF (signed; 0 <= n <= 2^62).
     let ivp = ir::block_param(vh, be::Ty.I64);
     var sum_in: i64[>..<] = [];
     for k in 0..ps.n {
@@ -381,13 +582,7 @@ fn vec_loop(f: i64, L: const VLoop&, P: const VPlan&, wit: i64[>..<]&) / { ir::I
         }
     }
     ir::switch_to(vh);
-    let t1 = ir::binary(ir::Op.Iadd, ivp, ir::iconst(be::Ty.I64, L.vf));
-    let cc = if L.cc == ir::Cond.Slt {
-        ir::Cond.Sle
-    } else {
-        ir::Cond.Ule
-    };
-    ir::brif(ir::icmp(cc, t1, n), vbk, [], vx, []);
+    ir::brif(ir::icmp(ir::Cond.Sle, ivp, lim), vbk, [], vx, []);
     // VB: the body on parts.
     ir::switch_to(vbk);
     var sum_out: i64[>..<] = [];
@@ -396,7 +591,7 @@ fn vec_loop(f: i64, L: const VLoop&, P: const VPlan&, wit: i64[>..<]&) / { ir::I
     for b in L.body {
         var i = ir::Ir::blocks()[b].first;
         while i >= 0 && ir::Ir::insts()[i].next >= 0 {
-            emit_inst(f, L, E, i, ivp, sum_in, sum_out, sstart);
+            emit_inst(f, L, P, E, i, ivp, sum_in, sum_out, sstart);
             i = ir::Ir::insts()[i].next;
         }
     }

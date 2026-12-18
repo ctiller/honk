@@ -18,6 +18,8 @@
 //   imul, and smul_overflow's product, of x, y >= 0: the product of the
 //   ranges, when it fits.
 // Depth is bounded (SHAPE_DEPTH operations deep); deeper is unknown.
+// The flag of a signed overflow-checked add, subtract or multiply is 0
+// where its operands' ranges show the result fits (flag_clear).
 namespace beopt;
 import demand.be_ir;
 import demand.be_opt;
@@ -122,6 +124,36 @@ fn shape_at(cfg: Config, v: i64, brk: bool, depth: i64) -> i64, i64, bool / { ir
     }, true;
 }
 
+// The bounds of `op x, c`, a division or remainder by the constant c > 0,
+// from x's (lo1, hi1, known ok1) by the rules above; mx the type's largest
+// signed value, brk shape_bounds'.
+fn divrem_bounds(op: ir::Op, c: i64, lo1: i64, hi1: i64, ok1: bool, mx: i64, brk: bool) -> i64, i64, bool {
+    if op == ir::Op.Urem || op == ir::Op.Srem {
+        let top = if brk && op == ir::Op.Urem {
+            c - 2
+        } else {
+            c - 1
+        };
+        if ok1 && lo1 >= 0 {
+            return 0, if hi1 < top {
+                hi1
+            } else {
+                top
+            }, true;
+        }
+        return 0, top, op == ir::Op.Urem;
+    }
+    if ok1 && lo1 >= 0 {
+        return lo1 / c, hi1 / c, true;
+    }
+    if op == ir::Op.Udiv && c >= 2 {
+        // umax / c, umax = 2 * mx + 1 (unsigned arithmetic).
+        let um = (mx as! u64) * 2 + 1;
+        return 0, (um / (c as! u64)) as! i64, true;
+    }
+    return 0, 0, false;
+}
+
 // v's bounds by its defining instruction alone (v an instruction's result).
 fn shape_op(cfg: Config, v: i64, brk: bool, depth: i64) -> i64, i64, bool / { ir::Ir } {
     let d = ir::Ir::values()[v];
@@ -163,31 +195,8 @@ fn shape_op(cfg: Config, v: i64, brk: bool, depth: i64) -> i64, i64, bool / { ir
     } else {
         0
     };
-    if (op == ir::Op.Urem || op == ir::Op.Srem) && c > 0 {
-        let top = if brk && op == ir::Op.Urem {
-            c - 2
-        } else {
-            c - 1
-        };
-        if ok1 && lo1 >= 0 {
-            return 0, if hi1 < top {
-                hi1
-            } else {
-                top
-            }, true;
-        }
-        return 0, top, op == ir::Op.Urem;
-    }
-    if (op == ir::Op.Udiv || op == ir::Op.Sdiv) && c > 0 {
-        if ok1 && lo1 >= 0 {
-            return lo1 / c, hi1 / c, true;
-        }
-        if op == ir::Op.Udiv && c >= 2 {
-            // umax / c, umax = 2 * mx + 1 (unsigned arithmetic).
-            let um = (mx as! u64) * 2 + 1;
-            return 0, (um / (c as! u64)) as! i64, true;
-        }
-        return 0, 0, false;
+    if (op == ir::Op.Urem || op == ir::Op.Srem || op == ir::Op.Udiv || op == ir::Op.Sdiv) && c > 0 {
+        return divrem_bounds(op, c, lo1, hi1, ok1, mx, brk);
     }
     if op == ir::Op.Ushr && ok2 && lo2 == hi2 && c > 0 && c < bits {
         if ok1 && lo1 >= 0 {
@@ -230,6 +239,14 @@ fn shape_op(cfg: Config, v: i64, brk: bool, depth: i64) -> i64, i64, bool / { ir
         }
         return 0, 0, false;
     }
+    if (op == ir::Op.Isub || op == ir::Op.SsubOverflow) && lo1 > -lim && hi1 < lim && lo2 > -lim && hi2 < lim {
+        let lo = lo1 - hi2;
+        let hi = hi1 - lo2;
+        if lo >= -mx - 1 && hi <= mx {
+            return lo, hi, true;
+        }
+        return 0, 0, false;
+    }
     if (op == ir::Op.Imul || op == ir::Op.SmulOverflow) && lo1 >= 0 && lo2 >= 0 {
         if hi1 == 0 || hi2 <= mx / hi1 {
             return lo1 * lo2, hi1 * hi2, true;
@@ -255,4 +272,45 @@ fn shape_unsigned(cfg: Config, i: i64) -> bool / { ir::Ir } {
     }
     let lo2, hi2, ok2 = shape_bounds(cfg, ir::at(x.args, 1), false);
     return ok2 && lo2 > 0;
+}
+
+// Whether value v is the flag of a signed overflow-checked add, subtract
+// or multiply that its operands' bounds (shape_bounds; brk its) show cannot
+// overflow: the flag is 0 each time it is made. (An add or subtract of a
+// constant is nowrap's, guards.honk, which leaves a NoWrap fact its later
+// steps read.)
+fn flag_clear(cfg: Config, v: i64, brk: bool) -> bool / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    if d.def != ir::Def.Result || d.idx != 1 {
+        return false;
+    }
+    let x = ir::Ir::insts()[d.at];
+    if x.args.n != 2 || x.results.n != 2 || (x.op != ir::Op.SaddOverflow && x.op != ir::Op.SsubOverflow && x.op != ir::Op.SmulOverflow) {
+        return false;
+    }
+    let a = ir::at(x.args, 0);
+    let b = ir::at(x.args, 1);
+    if !is_scalar_int(ir::ty_of(a)) || ir::ty_of(a) != ir::ty_of(b) {
+        return false;
+    }
+    let lo1, hi1, ok1 = shape_bounds(cfg, a, brk);
+    let lo2, hi2, ok2 = shape_bounds(cfg, b, brk);
+    if !ok1 || !ok2 {
+        return false;
+    }
+    let mx, bits = smax_of(ir::ty_of(a));
+    if x.op == ir::Op.SmulOverflow {
+        return lo1 >= 0 && lo2 >= 0 && (hi1 == 0 || hi2 <= mx / hi1);
+    }
+    if lo1 == hi1 || lo2 == hi2 {
+        return false;
+    }
+    let lim = 1 << 62;
+    if lo1 <= -lim || hi1 >= lim || lo2 <= -lim || hi2 >= lim {
+        return false;
+    }
+    if x.op == ir::Op.SaddOverflow {
+        return lo1 + lo2 >= -mx - 1 && hi1 + hi2 <= mx;
+    }
+    return lo1 - hi2 >= -mx - 1 && hi1 - lo2 <= mx;
 }

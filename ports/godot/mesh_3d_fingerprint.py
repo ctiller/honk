@@ -10,28 +10,48 @@ import tempfile
 if __package__:
     from .array_cases import add_arrays, compare_arrays, surface, validate_arrays
     from .budget_cases import add_budgets, validate_budgets
+    from .billboard_cases import add_billboards, validate_billboards
+    from .detail_cases import add_detail, compare_detail, validate_detail
+    from .diffuse_cases import add_diffuse, compare_diffuse, validate_diffuse
+    from .clearcoat_cases import add_clearcoat, compare_clearcoat, validate_clearcoat
     from .distance_cases import add_distances, validate_distances
+    from .emission_cases import add_emission, validate_emission
+    from .environment_cases import add_environment, compare_environment, validate_environment
+    from .fog_cases import add_fog, validate_fog
+    from .sun_cases import add_sun, validate_sun
     from .visibility_cases import add_visibility, validate_visibility
     from .albedo_cases import add_albedo, write_images
     from .directional_cases import add_directional, validate_directional
     from .layer_cases import add_layers, validate_layers
     from .local_light_cases import add_local_lights, validate_local_lights
+    from .map_cases import add_maps, validate_maps
+    from .normal_cases import add_normals, compare_normal, validate_normals
     from .material_cases import add_materials, material_limits, validate_materials
     from .fingerprint import HERE, ROOT, VERSION, run
-    from .primitive_cases import add_primitives, compare_geometry
+    from .primitive_cases import add_primitives, compare_geometry, validate_primitives
     from .saved_cases import add_saved, validate_saved
 else:
     from array_cases import add_arrays, compare_arrays, surface, validate_arrays
     from budget_cases import add_budgets, validate_budgets
+    from billboard_cases import add_billboards, validate_billboards
+    from detail_cases import add_detail, compare_detail, validate_detail
+    from diffuse_cases import add_diffuse, compare_diffuse, validate_diffuse
+    from clearcoat_cases import add_clearcoat, compare_clearcoat, validate_clearcoat
     from distance_cases import add_distances, validate_distances
+    from emission_cases import add_emission, validate_emission
+    from environment_cases import add_environment, compare_environment, validate_environment
+    from fog_cases import add_fog, validate_fog
+    from sun_cases import add_sun, validate_sun
     from visibility_cases import add_visibility, validate_visibility
     from albedo_cases import add_albedo, write_images
     from directional_cases import add_directional, validate_directional
     from layer_cases import add_layers, validate_layers
     from local_light_cases import add_local_lights, validate_local_lights
+    from map_cases import add_maps, validate_maps
+    from normal_cases import add_normals, compare_normal, validate_normals
     from material_cases import add_materials, material_limits, validate_materials
     from fingerprint import HERE, ROOT, VERSION, run
-    from primitive_cases import add_primitives, compare_geometry
+    from primitive_cases import add_primitives, compare_geometry, validate_primitives
     from saved_cases import add_saved, validate_saved
 
 SIZE = 48 * 32 * 4
@@ -120,15 +140,26 @@ def validate(corpus, data):
     frames = {key: data[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus)}
     validate_arrays(frames)
     validate_budgets(frames)
+    validate_billboards(frames)
+    validate_detail(frames)
+    validate_diffuse(frames)
+    validate_clearcoat(frames)
     validate_distances(frames)
+    validate_emission(frames)
+    validate_environment(frames)
+    validate_fog(frames)
+    validate_sun(frames)
     validate_visibility(frames)
     validate_directional(frames)
     validate_layers(frames)
     validate_local_lights(frames)
+    validate_maps(frames)
+    validate_normals(frames)
     validate_materials(frames)
+    validate_primitives(frames)
     validate_saved(frames)
     blank = {"empty", "back", "mirror back", "front culled", "outside", "invisible",
-             "layers-zero-camera", "layers-zero-mesh"}
+             "layers-zero-camera", "layers-zero-mesh", "env-no-camera"}
     if {name for name, frame in frames.items() if not any(frame)} != blank:
         raise AssertionError("unexpected coverage or empty Godot frame")
     if any(frames[key] != frames["front"] for key in ("reflected", "back shown", "two sided", "mirror front", "double reflection")):
@@ -170,23 +201,42 @@ def validate(corpus, data):
 def compare(corpus, ref, got, iris):
     if len(ref) != len(got) or len(ref) != len(corpus) * SIZE:
         raise AssertionError(f"expected {len(ref)} bytes, got {len(got)}")
-    # Bound filtering, normals, positional lighting and materials separately.
+    # Bound normals, positional lighting and materials separately.
     # Alpha, coverage and all other frames stay byte exact.
     names = list(corpus)
-    differences = 0
     curved = {"lambert-sphere", "lambert-perspective", "lambert-capsule", "lambert-cylinder"}
     lighting = 0
     local = {"local-perspective", "local-near" if iris else "local-sphere"}
     positional = 0
     limits = material_limits(iris)
     materials = 0
+    # Only four achromatic map highlights have a one-code allowance.
+    # Bound each separately, in pixels, and keep their RGB channels equal.
+    map_limits = {"maps-rough-spec-0": 2 if iris else 4, "maps-rough-spec-1": 30 if iris else 18,
+                  "maps-packed-spec-0": 16 if iris else 35, "maps-standard-spec-0": 16 if iris else 35}
+    map_counts = dict.fromkeys(map_limits, 0)
+    comparisons = {"normal": compare_normal, "detail": compare_detail, "diffuse": compare_diffuse,
+                   "coat": compare_clearcoat, "env": compare_environment}
+    differences = dict.fromkeys(comparisons, 0)
+    last_map = -1
     for offset, (a, b) in enumerate(zip(ref, got)):
         if a != b:
             index, byte = divmod(offset, SIZE)
-            pixel, channel = divmod(byte, 4)
-            if names[index] == "albedo-linear-tones" and channel < 3 and abs(a - b) == 1:
-                differences += 1
+            group, _, label = names[index].partition("-")
+            if group in comparisons:
+                if index != last_map:
+                    last_map = index
+                    start = offset - byte
+                    differences[group] += comparisons[group](label, ref[start:start + SIZE], got[start:start + SIZE], iris)
                 continue
+            pixel, channel = divmod(byte, 4)
+            if names[index] in map_limits and channel < 3 and abs(a - b) == 1 and 70 < min(a, b) and max(a, b) < 255:
+                start = offset - channel
+                if (ref[start:start + 4] == bytes((a, a, a, 255)) and got[start:start + 4] == bytes((b, b, b, 255))):
+                    if channel == 0:
+                        map_counts[names[index]] += 1
+                    if map_counts[names[index]] <= map_limits[names[index]]:
+                        continue
             if names[index] in curved and channel < 3 and abs(a - b) == 1:
                 lighting += 1
                 continue
@@ -208,7 +258,8 @@ def compare(corpus, ref, got, iris):
                                  f"{'RGBA'[channel]} Godot={a} Honk={b}")
     if materials > (2889 if iris else 3191):
         raise AssertionError(f"too many material differences: {materials}")
-    return differences, lighting, positional, materials
+    return (lighting, positional, materials, sum(map_counts.values()),
+            differences["normal"], differences["detail"], differences["diffuse"], differences["coat"], differences["env"])
 
 
 def main():
@@ -234,10 +285,20 @@ def main():
         add_local_lights(work, corpus)
         add_materials(work, corpus)
         add_saved(godot, work, corpus)
+        add_emission(work, corpus)
+        add_maps(work, corpus)
+        add_normals(work, corpus)
+        add_detail(work, corpus)
+        add_diffuse(work, corpus)
+        add_clearcoat(work, corpus)
+        add_environment(work, corpus)
         add_layers(work, corpus)
         add_budgets(work, corpus)
+        add_billboards(work, corpus)
         add_distances(work, corpus)
         add_visibility(work, corpus)
+        add_fog(work, corpus)
+        add_sun(work, corpus)
         payload = struct.pack("<I", len(corpus)) + b"".join(corpus.values())
         (work / "mesh.bin").write_bytes(bytes(4) + payload)
         name, ref, supported, trace, arrays = reference(godot, work, 0, corpus)
@@ -251,7 +312,9 @@ def main():
                 (work / "mesh.bin").write_bytes(struct.pack("<I", device) + payload)
                 for file in ("adapter.txt", "honk.bin", "honk-geometry.bin", "honk-arrays.bin", "vertex.spv", "fragment.spv"):
                     (work / file).unlink(missing_ok=True)
-                run([exe], work)
+                # Cold pipeline compilation and the full draw stream can
+                # take over four minutes when adapters are shared.
+                run([exe], work, timeout=720)
                 name = (work / "adapter.txt").read_text(encoding="utf-8")
                 matches = [int(i) for i, desc in supported if desc.endswith(" " + name)]
                 if not name or len(matches) != 1:
@@ -269,13 +332,21 @@ def main():
                 records = compare_arrays(corpus, arrays, (work / "honk-arrays.bin").read_bytes())
                 scenes = compare_geometry(corpus, trace, (work / "honk-geometry.bin").read_bytes())
                 iris = "Iris(R) Xe" in name
-                differences, lighting, positional, materials = compare(corpus, expected, got, iris)
-                if iris and differences:
-                    raise AssertionError(f"Iris Xe filtered tones differ in {differences} RGB channels")
+                lighting, positional, materials, highlights, normals, details, diffuse, coat, env = compare(corpus, expected, got, iris)
+                validate_environment({key: got[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus) if key.startswith("env-")})
+                validate_fog({key: got[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus) if key.startswith("fog-")})
+                validate_sun({key: got[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus) if key.startswith("sun-")})
+                validate_clearcoat({key: got[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus) if key.startswith("coat-")})
+                validate_diffuse({key: got[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus) if key.startswith("diffuse-")})
+                validate_detail({key: got[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus) if key.startswith("detail-")})
+                validate_maps({key: got[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus) if key.startswith("maps-")})
+                validate_normals({key: got[i * SIZE:(i + 1) * SIZE] for i, key in enumerate(corpus) if key.startswith("normal-")})
                 exact = sum(expected[i:i + SIZE] == got[i:i + SIZE] for i in range(0, len(expected), SIZE))
                 print(f"PASS -O{opt} {name} {exact} exact frames, "
-                      f"RGB deltas of one in filtered tones {differences}, curved surfaces {lighting}, local lights {positional}, "
-                      f"bounded material differences {materials}, "
+                      f"RGB deltas of one on curved surfaces {lighting}, local lights {positional}, "
+                      f"bounded material differences {materials}, map highlight pixels {highlights}, "
+                      f"normal map pixels {normals}, detail pixels {details}, rim and backlight pixels {diffuse}, "
+                      f"clearcoat pixels {coat}, environment pixels {env}, "
                       f"Godot {hashlib.sha256(expected).hexdigest()} Honk {hashlib.sha256(got).hexdigest()} "
                       f"{scenes} geometry traces {hashlib.sha256(trace).hexdigest()} "
                       f"{records} surfaces {hashlib.sha256(arrays).hexdigest()}", flush=True)

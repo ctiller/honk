@@ -98,6 +98,54 @@ fn base_off(l: i64) -> i64, i64 / { ir::Ir } {
     return a, imm;
 }
 
+// Load l's offset from base b: its address is b (imm), or `iadd b, k`
+// (k an iconst: k + imm); false when it is neither.
+fn off_from(l: i64, b: i64) -> i64, bool / { ir::Ir } {
+    let a = ir::arg(l, 0);
+    let imm = ir::Ir::insts()[l].imm;
+    if a == b {
+        return imm, small(imm);
+    }
+    let d = def_of(a);
+    if d >= 0 && ir::Ir::insts()[d].op == ir::Op.Iadd && small(imm) {
+        let k1, c1 = const_val(ir::arg(d, 1));
+        if c1 && small(k1) && ir::arg(d, 0) == b {
+            return k1 + imm, true;
+        }
+        let k0, c0 = const_val(ir::arg(d, 0));
+        if c0 && small(k0) && ir::arg(d, 1) == b {
+            return k0 + imm, true;
+        }
+    }
+    return 0, false;
+}
+
+// The lowest offset from base b of loads that are the bytes o..o+n-1 of
+// b, each at its shift (8 times its distance from o); false if not.
+fn bytes_from(loads: const i64[:], shifts: const i64[:], b: i64) -> i64, bool / { ir::Ir } {
+    let n = loads.len;
+    var lo = 0;
+    for k in 0..n {
+        let o, ok = off_from(loads[k], b);
+        if !ok {
+            return 0, false;
+        }
+        if k == 0 || o < lo {
+            lo = o;
+        }
+    }
+    var seen: bool[8] = [false; 8];
+    for k in 0..n {
+        let o, ok = off_from(loads[k], b);
+        let m = o - lo;
+        if m < 0 || m >= n || seen[m] || shifts[k] != 8 * m {
+            return 0, false;
+        }
+        seen[m] = true;
+    }
+    return lo, true;
+}
+
 // Root r (a bor) as a combinable tree: its base, first offset, byte
 // count, and the instructions that go (all but r) into gone; false if
 // it is none (gone comes empty).
@@ -132,30 +180,27 @@ fn tree_of(f: i64, r: i64, uses: const i64[:], gone: i64[>..<]&) -> i64, i64, i6
     if (n != 2 && n != 4 && n != 8) || 8 * n > 8 * be::ty_size(t) {
         return -1, 0, 0, false;
     }
-    let b, o0 = base_off(loads[0]);
-    if !small(o0) {
+    // Each byte o..o+n-1 of one base once, at its shift. The base is what
+    // the first load's address adds a constant to, or that address itself
+    // (the others then add theirs to it: `p[0] | p[1] << 8` where p is
+    // itself `q + 4`).
+    let b0, o0 = base_off(loads[0]);
+    let lo0, fits0 = bytes_from(loads, shifts, b0);
+    let b1 = ir::arg(loads[0], 0);
+    let lo1, fits1 = bytes_from(loads, shifts, b1);
+    if !fits0 && !fits1 {
         return -1, 0, 0, false;
     }
-    var lo = o0;
-    for k in 1..n {
-        let bk, ok = base_off(loads[k]);
-        if bk != b || !small(ok) {
-            return -1, 0, 0, false;
-        }
-        if ok < lo {
-            lo = ok;
-        }
-    }
-    // Each byte o..o+n-1 once, at its shift.
-    var seen: bool[8] = [false; 8];
-    for k in 0..n {
-        let bk, ok = base_off(loads[k]);
-        let m = ok - lo;
-        if m < 0 || m >= n || seen[m] || shifts[k] != 8 * m {
-            return -1, 0, 0, false;
-        }
-        seen[m] = true;
-    }
+    let b = if fits0 {
+        b0
+    } else {
+        b1
+    };
+    let lo = if fits0 {
+        lo0
+    } else {
+        lo1
+    };
     // Between the first load and r: only pure instructions and loads.
     var started = false;
     var i = ir::Ir::blocks()[blk].first;
@@ -237,6 +282,7 @@ fn combine_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
         }
     }
     var gone: i64[>..<] = [];
+    var cand: i64[>..<] = [];
     var all: i64[>..<] = [];
     var blocks: i64[>..<] = [];
     for k in 0..fr.layout.n {
@@ -247,41 +293,57 @@ fn combine_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
             let x = ir::Ir::insts()[i];
             let next = x.next;
             if x.op == ir::Op.Bor && !inner[ir::at(x.results, 0) - fr.vbase] {
-                gone.clear();
-                let base, o, n, ok = tree_of(f, i, uses, gone);
-                if ok {
-                    // (A test of the validator, Config.break_pass, loads
-                    // one byte further on.)
-                    let wrong = if cfg.break_pass == PASS_COMBINE {
-                        1
-                    } else {
-                        0
-                    };
-                    let a = ir::Ir::insts()[i].args;
-                    ir::Ir::lists()[a.first] = base;
-                    ir::Ir::insts()[i].args = ir::Run { first: a.first, n: 1 };
-                    ir::Ir::insts()[i].op = ir::Op.Load;
-                    ir::Ir::insts()[i].size = n;
-                    ir::Ir::insts()[i].signed = false;
-                    ir::Ir::insts()[i].imm = o + wrong;
-                    ir::Ir::insts()[i].facts = -1;
-                    all.append(gone);
-                    any = true;
-                    st.combined += 1;
-                } else {
-                    let rx, ra, rb, rok = rot_of(i);
+                // The root, then (where a tree is none) the inner bors
+                // below it, each the root of a tree of its own: in
+                // `le32(a) | le32(b) << 32` the low word's bors are inner
+                // to a root whose other operand is no byte.
+                cand.clear();
+                cand.push(i);
+                while cand.len > 0 {
+                    let r = cand.pop();
+                    gone.clear();
+                    let base, o, n, ok = tree_of(f, r, uses, gone);
+                    if ok {
+                        // (A test of the validator, Config.break_pass, loads
+                        // one byte further on.)
+                        let wrong = if cfg.break_pass == PASS_COMBINE {
+                            1
+                        } else {
+                            0
+                        };
+                        let a = ir::Ir::insts()[r].args;
+                        ir::Ir::lists()[a.first] = base;
+                        ir::Ir::insts()[r].args = ir::Run { first: a.first, n: 1 };
+                        ir::Ir::insts()[r].op = ir::Op.Load;
+                        ir::Ir::insts()[r].size = n;
+                        ir::Ir::insts()[r].signed = false;
+                        ir::Ir::insts()[r].imm = o + wrong;
+                        ir::Ir::insts()[r].facts = -1;
+                        all.append(gone);
+                        any = true;
+                        st.combined += 1;
+                        continue;
+                    }
+                    let rx, ra, rb, rok = rot_of(r);
                     if rok {
                         // (A test of the validator, Config.break_pass,
                         // rotates by the right shift's amount.)
-                        let a = ir::Ir::insts()[i].args;
+                        let a = ir::Ir::insts()[r].args;
                         ir::Ir::lists()[a.first] = rx;
                         ir::Ir::lists()[a.first + 1] = if cfg.break_pass == PASS_COMBINE {
                             rb
                         } else {
                             ra
                         };
-                        ir::Ir::insts()[i].op = ir::Op.Rotl;
+                        ir::Ir::insts()[r].op = ir::Op.Rotl;
                         st.combined += 1;
+                        continue;
+                    }
+                    for j in 0..2 {
+                        let a = ir::arg(r, j);
+                        if inner[a - fr.vbase] {
+                            cand.push(def_of(a));
+                        }
                     }
                 }
             }
@@ -489,29 +551,32 @@ fn old_tree_ok(f: i64, s: Snap&, defk: const i64[:], kb: const i64[:], keys: con
     if (n != 2 && n != 4 && n != 8) || n > be::ty_size(t) || x.size != n {
         return false;
     }
-    // Bases and offsets, from the snapshot.
+    // Each leaf's offset from the new load's base, from the snapshot: its
+    // address is the base, or the base plus a constant.
     var lo = 1 << 60;
-    var base = -1;
+    let base = ir::at(x.args, 0) - vb;
     var offs: i64[>..<] = [];
     for d in loads {
-        var a = s.ops[s.ostart[d]];
+        let a = s.ops[s.ostart[d]];
         var o = s.recs[d].imm;
-        let ad = sdef(defk, a);
-        if ad >= 0 && s.recs[ad].op == ir::Op.Iadd {
+        if a != base {
+            let ad = sdef(defk, a);
+            if ad < 0 || s.recs[ad].op != ir::Op.Iadd || !small(o) {
+                return false;
+            }
             let c1, k1 = sconst(s, defk, s.ops[s.ostart[ad] + 1]);
             let c0, k0 = sconst(s, defk, s.ops[s.ostart[ad]]);
-            if k1 && small(c1) && small(o) {
-                a = s.ops[s.ostart[ad]];
+            if k1 && small(c1) && s.ops[s.ostart[ad]] == base {
                 o += c1;
-            } else if k0 && small(c0) && small(o) {
-                a = s.ops[s.ostart[ad] + 1];
+            } else if k0 && small(c0) && s.ops[s.ostart[ad] + 1] == base {
                 o += c0;
+            } else {
+                return false;
             }
         }
-        if (base >= 0 && a != base) || !small(o) {
+        if !small(o) {
             return false;
         }
-        base = a;
         offs.push(o);
         if o < lo {
             lo = o;
@@ -525,7 +590,7 @@ fn old_tree_ok(f: i64, s: Snap&, defk: const i64[:], kb: const i64[:], keys: con
         }
         seen[m] = true;
     }
-    if x.imm != lo || ir::at(x.args, 0) - vb != base {
+    if x.imm != lo {
         return false;
     }
     // Between the first leaf load and the root: pure instructions and loads.

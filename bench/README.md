@@ -28,9 +28,11 @@ bench/run.py --report-only            # rewrite the report from results.json
 ```
 
 The build products, outputs and `results.json` go under `target/bench`.
-The harness needs `build/honkc` (see the repository's build notes),
-the Goose compiler and Goose's benchmark sources (paths at the top of
-`run.py`), gcc, clang-20, g++, clang++-20 and rustc.
+The harness needs `build/honkc` (see the repository's build notes), a
+checkout of Goose (github.com/aardappel/goose) with its compiler built at
+`build/goose` (`--goose <checkout>` or `$GOOSE_HOME`; its `bench/` holds
+the Goose, C++ and Rust sources), gcc, clang, g++, clang++ (the `-20`
+names where they exist) and rustc.
 
 Each implementation is built as follows:
 
@@ -46,7 +48,7 @@ Each implementation is built as follows:
 
 Sizes are baked in as Goose's harness does: the `// BENCH_N` line of a
 Goose, Rust or Honk source is rewritten in a copy; C++ takes `-DBENCH_N`.
-Builds run in parallel under `build/cap.sh`. Timed runs run one at a time,
+Builds run in parallel, under `build/cap.sh` where it exists. Timed runs run one at a time,
 each in its own memory-capped systemd scope in `honk.slice`, stdin from
 `/dev/null`, through `timeit` so that the scope's setup is not timed. A
 row's time is the best of `--reps` runs after `--warmups` discarded ones;
@@ -83,8 +85,10 @@ differ where Honk does:
   `u32 in dist`; lru: `Node&<u32 in Lru.nodes>` for `Node&<u32 in pool>`).
 * **No `checkfree`.** Goose's blur, graph and scene kernels carry a
   contract that no bounds check remains; Honk has none, so whether the
-  checks go is up to honkc. blur_rows keeps Goose's length assertion as
-  `assert ... by { runtime_check(); }`.
+  checks go is up to honkc. blur_rows, graph and graph_csr keep Goose's
+  length assertions as `assert ... by { runtime_check(); }`: checked once
+  where Goose checks them, they are what proves the BFS loops' indexing
+  (`pool[u]`, `start[u]`, `start[u + 1]`).
 * **No `reusable` pool.** lru keeps a freelist of slot indices over the
   capability's grow-only pool, which is what Goose's `reusable` is. It
   also re-derives a node from its index (`nodes[nodes.index_of(f)]`)

@@ -50,13 +50,21 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
-GOOSE_BENCH = Path("/home/craig/duck-hold/goose/bench")
-GOOSE_EXE = Path("/home/craig/duck-hold/target/goose-build/goose")
-CAP = REPO / "build" / "cap.sh"
-STOP = Path("/srv/ci/honk-claude/target/claude/STOP-ALL-RUNS")
+# Goose: a checkout of github.com/aardappel/goose (--goose, or $GOOSE_HOME) with its compiler built
+# at build/goose (or $GOOSE_EXE).
+GOOSE_HOME = os.environ.get("GOOSE_HOME")
+GOOSE_BENCH = Path(GOOSE_HOME or "/home/craig/duck-hold/goose") / "bench"
+GOOSE_EXE = Path(os.environ.get("GOOSE_EXE") or (Path(GOOSE_HOME) / "build" / "goose" if GOOSE_HOME
+                                                 else "/home/craig/duck-hold/target/goose-build/goose"))
+CAP = REPO / "build" / "cap.sh"   # used where it exists
+STOP = os.environ.get("HONK_BENCH_STOP")   # a file whose existence halts the timed runs
 SIZE_NAMES = ["small", "medium", "large"]
 STACK_RESERVE = "GS_STACK_RESERVE=2147483648ull"
 C_LINK = ["-pthread", "-lm", "-ldl"]
+
+# clang as Goose's harness finds it: the versioned name where there is one.
+CLANG = "clang-20" if shutil.which("clang-20") else "clang"
+CLANGXX = "clang++-20" if shutil.which("clang++-20") else "clang++"
 
 HONK_CFGS = {
     "honk-c": dict(kind="c"),
@@ -211,8 +219,9 @@ def write_sized(src, dst, n, pattern):
 
 def run_log(argv, log, env=None, cap="8G", timeout=1800):
     """Run a build step under build/cap.sh, its output in log."""
+    capped = [str(CAP), cap] if CAP.exists() else []
     with open(log, "wb") as f:
-        r = subprocess.run([str(CAP), cap, "timeout", str(timeout)] + [str(a) for a in argv],
+        r = subprocess.run(capped + ["timeout", str(timeout)] + [str(a) for a in argv],
                            stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT,
                            env=env, cwd=REPO)
     return r.returncode == 0
@@ -277,7 +286,7 @@ class Harness:
     # --- timing --------------------------------------------------------------
 
     def run_once(self, exe):
-        if STOP.exists():
+        if STOP and Path(STOP).exists():
             sys.exit(f"halted: {STOP} exists")
         rep = Path(f"{exe}.t")
         rep.unlink(missing_ok=True)
@@ -314,8 +323,9 @@ def rows_of(b, have):
     """Every (kind, label, toolchain, build-key) row of benchmark b."""
     rows = []
     for label, f in b["goose"]:
-        for tc in ("gcc", "clang"):
-            rows.append(("goose", label, tc, f))
+        if (GOOSE_BENCH / "goose" / f).exists():   # Goose's manifest changes; a row it dropped is not a failure
+            for tc in ("gcc", "clang"):
+                rows.append(("goose", label, tc, f))
     for c in b["cpp"]:
         for tc in ("g++", "clang++"):
             rows.append(("cpp", c["label"], tc, (c["file"], c["variant"])))
@@ -347,10 +357,10 @@ def build_all(h, b, sname, n, rows):
                 built[row] = (exe, None) if exe.exists() else (None, "not built")
                 continue
             if kind == "goose":
-                cc = {"gcc": "gcc", "clang": "clang-20"}[tc]
+                cc = {"gcc": "gcc", "clang": CLANG}[tc]
                 jobs[row] = ex.submit(h.build_goose, cfiles[key], cc, exe)
             elif kind == "cpp":
-                cxx = {"g++": "g++", "clang++": "clang++-20"}[tc]
+                cxx = {"g++": "g++", "clang++": CLANGXX}[tc]
                 jobs[row] = ex.submit(h.build_cpp, key[0], key[1], n, cxx, exe)
             elif kind == "rust":
                 jobs[row] = ex.submit(h.build_rust, key, n, exe)
@@ -500,7 +510,12 @@ def main():
                     help="a first run slower than this many seconds is timed once")
     ap.add_argument("--skip-build", action="store_true")
     ap.add_argument("--report-only", action="store_true")
+    ap.add_argument("--goose", default=None, help="a Goose checkout with build/goose (default $GOOSE_HOME)")
     a = ap.parse_args()
+    if a.goose:
+        global GOOSE_BENCH, GOOSE_EXE
+        GOOSE_BENCH = Path(a.goose).resolve() / "bench"
+        GOOSE_EXE = Path(os.environ.get("GOOSE_EXE") or Path(a.goose).resolve() / "build" / "goose")
     sys.stdout.reconfigure(line_buffering=True)
     h = Harness(a)
     h.gen.mkdir(parents=True, exist_ok=True)
@@ -522,6 +537,8 @@ def main():
     res = state["results"]
     commit = subprocess.run(["git", "rev-parse", "--short=8", "HEAD"], cwd=REPO,
                             capture_output=True, text=True).stdout.strip()
+    goose_commit = subprocess.run(["git", "rev-parse", "--short=8", "HEAD"], cwd=GOOSE_BENCH.parent,
+                                  capture_output=True, text=True).stdout.strip()
     ver = lambda argv: subprocess.run(argv, capture_output=True, text=True).stdout.split("\n")[0]
     load_before = load_line()
     print(load_before)
@@ -573,8 +590,8 @@ def main():
         warmups=a.warmups, report_size=sizes[-1], load_before=load_before,
         load_after=load_line(), honk_cfgs=list(HONK_CFGS),
         machine=f"{ver(['uname', '-srm'])}, {os.cpu_count()} hardware threads",
-        toolchains=[ver(["gcc", "--version"]), ver(["clang-20", "--version"]),
-                    ver(["rustc", "--version"]), f"goose {GOOSE_EXE}",
+        toolchains=[ver(["gcc", "--version"]), ver([CLANG, "--version"]),
+                    ver(["rustc", "--version"]), f"goose {GOOSE_EXE} at {goose_commit}",
                     f"honkc {a.honkc} at {commit}"])
     statefile.write_text(json.dumps(state, indent=1))
     report(state, rpt)

@@ -1,0 +1,553 @@
+// Loop header rotation (Validated). A loop header H (not the entry) with
+// 2..6 reachable Jump predecessors, ending in `brif c, S0(a0), S1(a1)`
+// where S0 != S1 each have H as their sole predecessor, at least one
+// predecessor of H is dominated by S0 or S1, H holds at most 6 pure or
+// Load single-result instructions before its brif whose results are not
+// used outside H, and every use of H's parameters outside H lies in a
+// block dominated by S0 or by S1: H's body is cloned into each Jump
+// predecessor (substituting H's parameters with that jump's arguments),
+// S0 and S1 receive H's parameters as new block parameters, and uses of
+// H's parameters in S0's or S1's dominated region take those new
+// parameters. When an entry-block predecessor jumps to H and the exit
+// successor is a bare Return, the exit edge goes to a fresh bare-Return
+// clone and the loop-entry edge goes through a fresh 1-predecessor
+// preheader block so entry-to-exit stays frameless and preheader setup
+// sinks out of the entry block. rotate_check re-derives H's shape,
+// dominance, and every cloned instruction and edge from the snapshot.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.edit;
+import be.ir.build;
+import .util;
+import .fold;
+import .vsnap;
+
+let ROTATE_MAX_PREDS: i64 = 6;
+let ROTATE_MAX_PARAMS: i64 = 8;
+let ROTATE_MAX_INSTS: i64 = 6;
+
+fn rotate_inst_ok(x: ir::Inst) -> bool {
+    return x.results.n == 1 && (pure_op(x.op) && x.op != ir::Op.StackAddr || x.op == ir::Op.Load);
+}
+
+fn rotate_map(v: i64, vbase: i64, vmap: const i64[:]) -> i64 {
+    let lv = v - vbase;
+    if lv >= 0 && lv < vmap.len && vmap[lv] >= 0 {
+        return vmap[lv];
+    }
+    return v;
+}
+
+// Whether block b is a bare void Return (no non-terminator instructions, 0 params, 0 args).
+fn bare_return(b: i64) -> bool / { ir::Ir } {
+    let bl = ir::Ir::blocks()[b];
+    if bl.params.n != 0 || bl.first < 0 || bl.first != bl.last {
+        return false;
+    }
+    let rx = ir::Ir::insts()[bl.first];
+    return rx.op == ir::Op.Return && rx.args.n == 0;
+}
+
+// Checks whether local block hl is a rotation candidate; returns body_side
+// (0 if s0 dominates a pred, 1 if s1 does) or -1 if ineligible. Fills preds
+// (local block ids) and dom_side (per local block: 0 none, 1 dom(s0), 2 dom(s1)).
+fn rotate_cand(f: i64, hl: i64, rpo: const i64[:], idom: const i64[:], np: const i64[:], preds: i64[>..<]&, dom_side: i64[>..<]&) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let entry = ir::at(fr.layout, 0);
+    let h = hl + fr.bbase;
+    if h == entry || rpo[hl] < 0 {
+        return -1;
+    }
+    let hb = ir::Ir::blocks()[h];
+    if hb.first < 0 || hb.last < 0 || hb.params.n > ROTATE_MAX_PARAMS {
+        return -1;
+    }
+    let ht = ir::Ir::insts()[hb.last];
+    if ht.op != ir::Op.Brif || ht.calls.n != 2 {
+        return -1;
+    }
+    let s0 = ir::Ir::calls()[ht.calls.first].dest;
+    let s1 = ir::Ir::calls()[ht.calls.first + 1].dest;
+    let s0l = s0 - fr.bbase;
+    let s1l = s1 - fr.bbase;
+    if s0 == s1 || s0 == h || s1 == h || s0 == entry || s1 == entry {
+        return -1;
+    }
+    if np[s0l] != 1 || np[s1l] != 1 {
+        return -1;
+    }
+    // Check H's non-terminator instructions.
+    var ninst = 0;
+    var hdefs: bool[>..<] = [];
+    hdefs.resize(fr.nvals, false);
+    var i = hb.first;
+    while i != hb.last {
+        let x = ir::Ir::insts()[i];
+        if !rotate_inst_ok(x) {
+            return -1;
+        }
+        hdefs[ir::at(x.results, 0) - fr.vbase] = true;
+        ninst += 1;
+        if ninst > ROTATE_MAX_INSTS {
+            return -1;
+        }
+        i = x.next;
+    }
+    var hparams: bool[>..<] = [];
+    hparams.resize(fr.nvals, false);
+    for j in 0..hb.params.n {
+        hparams[ir::at(hb.params, j) - fr.vbase] = true;
+    }
+    dom_side.resize(fr.nblocks, 0);
+    for k in 0..fr.nblocks {
+        dom_side[k] = 0;
+    }
+    for k in 0..fr.layout.n {
+        let bl = ir::at(fr.layout, k) - fr.bbase;
+        if rpo[bl] < 0 {
+            continue;
+        }
+        if ir::dominates(s0l, bl, idom) {
+            dom_side[bl] = 1;
+        } else if ir::dominates(s1l, bl, idom) {
+            dom_side[bl] = 2;
+        }
+    }
+    // Collect Jump predecessors and verify no escaping H defs / valid H param uses.
+    var body0 = false;
+    var body1 = false;
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        let bl = b - fr.bbase;
+        if b == h {
+            continue;
+        }
+        var ins = ir::Ir::blocks()[b].first;
+        while ins >= 0 {
+            let x = ir::Ir::insts()[ins];
+            for j in 0..x.args.n {
+                let lv = ir::at(x.args, j) - fr.vbase;
+                if lv >= 0 && lv < fr.nvals {
+                    if hdefs[lv] {
+                        return -1;
+                    }
+                    if hparams[lv] && dom_side[bl] == 0 {
+                        return -1;
+                    }
+                }
+            }
+            for c in x.calls.first..x.calls.first + x.calls.n {
+                let bc = ir::Ir::calls()[c];
+                for j in 0..bc.args.n {
+                    let lv = ir::at(bc.args, j) - fr.vbase;
+                    if lv >= 0 && lv < fr.nvals {
+                        if hdefs[lv] {
+                            return -1;
+                        }
+                        if hparams[lv] && dom_side[bl] == 0 {
+                            return -1;
+                        }
+                    }
+                }
+                if bc.dest == h {
+                    if rpo[bl] < 0 || x.op != ir::Op.Jump || x.calls.n != 1 || bc.args.n != hb.params.n {
+                        return -1;
+                    }
+                    preds.push(bl);
+                    if dom_side[bl] == 1 {
+                        body0 = true;
+                    }
+                    if dom_side[bl] == 2 {
+                        body1 = true;
+                    }
+                }
+            }
+            ins = x.next;
+        }
+    }
+    if preds.len < 2 || preds.len > ROTATE_MAX_PREDS || body0 == body1 {
+        return -1;
+    }
+    return if body0 {
+        0
+    } else {
+        1
+    };
+}
+
+// Clones instruction x (not a terminator) into the current open block using vmap.
+fn clone_pure_inst(x: ir::Inst, vbase: i64, vmap: i64[>..<]&) / { ir::Ir } {
+    var xa: i64[>..<] = [];
+    for q in 0..x.args.n {
+        xa.push(rotate_map(ir::at(x.args, q), vbase, vmap));
+    }
+    let ni = ir::new_inst(x.op, x.ty, xa);
+    ir::Ir::insts()[ni].cc = x.cc;
+    ir::Ir::insts()[ni].size = x.size;
+    ir::Ir::insts()[ni].signed = x.signed;
+    ir::Ir::insts()[ni].imm = x.imm;
+    ir::Ir::insts()[ni].ref = x.ref;
+    var ts: be::Ty[>..<] = [ir::ty_of(ir::at(x.results, 0))];
+    ir::add_results(ni, ts);
+    vmap[ir::at(x.results, 0) - vbase] = ir::at(ir::Ir::insts()[ni].results, 0);
+}
+
+// Replaces block b's Jump terminator with cloned instructions from h and a Brif.
+fn rewrite_pred(f: i64, p: i64, h: i64, s0: i64, s1: i64, body_side: i64, pre_b: i64, ret_b: i64, brk: bool) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let hb = ir::Ir::blocks()[h];
+    let ht = ir::Ir::insts()[hb.last];
+    let pt = ir::Ir::blocks()[p].last;
+    let pbc = ir::Ir::calls()[ir::Ir::insts()[pt].calls.first];
+    var pargs: i64[>..<] = [];
+    for j in 0..pbc.args.n {
+        pargs.push(ir::at(pbc.args, j));
+    }
+    // Unlink old Jump terminator from p.
+    var prev = -1;
+    var cur = ir::Ir::blocks()[p].first;
+    while cur >= 0 && cur != pt {
+        prev = cur;
+        cur = ir::Ir::insts()[cur].next;
+    }
+    if prev < 0 {
+        ir::Ir::blocks()[p].first = -1;
+        ir::Ir::blocks()[p].last = -1;
+    } else {
+        ir::Ir::insts()[prev].next = -1;
+        ir::Ir::blocks()[p].last = prev;
+    }
+    ir::Ir::insts()[pt].blk = -1;
+    ir::Ir::insts()[pt].next = -1;
+    // Build value map: H's params -> p's jump args.
+    var vmap: i64[>..<] = [];
+    vmap.resize(fr.nvals, -1);
+    for j in 0..hb.params.n {
+        vmap[ir::at(hb.params, j) - fr.vbase] = pargs[j];
+    }
+    ir::switch_to(p);
+    var hi = hb.first;
+    while hi != hb.last {
+        let hx = ir::Ir::insts()[hi];
+        clone_pure_inst(hx, fr.vbase, vmap);
+        hi = hx.next;
+    }
+    let cond = rotate_map(ir::at(ht.args, 0), fr.vbase, vmap);
+    let c0 = ir::Ir::calls()[ht.calls.first];
+    let c1 = ir::Ir::calls()[ht.calls.first + 1];
+    var a0: i64[>..<] = [];
+    for j in 0..c0.args.n {
+        a0.push(rotate_map(ir::at(c0.args, j), fr.vbase, vmap));
+    }
+    for j in 0..pargs.len {
+        a0.push(pargs[j]);
+    }
+    var a1: i64[>..<] = [];
+    for j in 0..c1.args.n {
+        a1.push(rotate_map(ir::at(c1.args, j), fr.vbase, vmap));
+    }
+    for j in 0..pargs.len {
+        a1.push(pargs[j]);
+    }
+    var d0 = s0;
+    var d1 = s1;
+    if pre_b >= 0 {
+        if body_side == 0 {
+            d0 = pre_b;
+            ir::switch_to(pre_b);
+            ir::jump(s0, a0);
+            a0.clear();
+        } else {
+            d1 = pre_b;
+            ir::switch_to(pre_b);
+            ir::jump(s1, a1);
+            a1.clear();
+        }
+    }
+    if ret_b >= 0 {
+        let exit_b = if body_side == 0 {
+            s1
+        } else {
+            s0
+        };
+        let rx = ir::Ir::insts()[ir::Ir::blocks()[exit_b].first];
+        var rargs: i64[>..<] = [];
+        for j in 0..rx.args.n {
+            rargs.push(rotate_map(ir::at(rx.args, j), fr.vbase, vmap));
+        }
+        ir::switch_to(ret_b);
+        ir::ret(rargs);
+        if body_side == 0 {
+            d1 = ret_b;
+            a1.clear();
+        } else {
+            d0 = ret_b;
+            a0.clear();
+        }
+    }
+    ir::switch_to(p);
+    if brk {
+        ir::brif(cond, d1, a1, d0, a0);
+    } else {
+        ir::brif(cond, d0, a0, d1, a1);
+    }
+}
+
+// Undefines all parameters and instruction results of an unplaced block b.
+fn undefine_block(b: i64) / { ir::Ir } {
+    let bl = ir::Ir::blocks()[b];
+    for j in 0..bl.params.n {
+        undefine(ir::at(bl.params, j));
+    }
+    var i = bl.first;
+    while i >= 0 {
+        let x = ir::Ir::insts()[i];
+        for j in 0..x.results.n {
+            undefine(ir::at(x.results, j));
+        }
+        i = x.next;
+    }
+}
+
+// Whether rotating header hl is profitable: either it splits an entry-block
+// bare-return exit (enabling frameless entry), or a loop latch is fed by a
+// multi-predecessor merge (enabling tail duplication into switch/if arms).
+fn rotate_profitable(f: i64, hl: i64, body_side: i64, preds: const i64[:], dom_side: const i64[:], np: const i64[:]) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let entry_l = ir::at(fr.layout, 0) - fr.bbase;
+    let ht = ir::Ir::insts()[ir::Ir::blocks()[hl + fr.bbase].last];
+    let s0l = ir::Ir::calls()[ht.calls.first].dest - fr.bbase;
+    let s1l = ir::Ir::calls()[ht.calls.first + 1].dest - fr.bbase;
+    let exit_l = if body_side == 0 {
+        s1l
+    } else {
+        s0l
+    };
+    var has_entry = false;
+    var out_preds = 0;
+    for p in preds {
+        if dom_side[p] == 0 {
+            out_preds += 1;
+            if p == entry_l {
+                has_entry = true;
+            }
+        }
+    }
+    if has_entry && out_preds == 1 && bare_return(exit_l + fr.bbase) {
+        return true;
+    }
+    // Check if any loop-side predecessor is a merge or follows a merge block.
+    let body_mark = body_side + 1;
+    for p in preds {
+        if dom_side[p] != body_mark {
+            continue;
+        }
+        if np[p] >= 2 {
+            return true;
+        }
+        for k in 0..fr.layout.n {
+            let b = ir::at(fr.layout, k);
+            let bl = b - fr.bbase;
+            if bl == hl {
+                continue;
+            }
+            let t = ir::Ir::blocks()[b].last;
+            if t < 0 {
+                continue;
+            }
+            let tx = ir::Ir::insts()[t];
+            for c in tx.calls.first..tx.calls.first + tx.calls.n {
+                if ir::Ir::calls()[c].dest == p + fr.bbase && np[bl] >= 2 {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn rotate_func(f: i64, cfg: Config, st: Stats&, wit: i64[>..<]&) / { ir::Ir } {
+    let fr0 = ir::Ir::funcs()[f];
+    if !fr0.has_body || fr0.layout.n < 3 {
+        return;
+    }
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    var np: i64[>..<] = [];
+    pred_counts(f, np);
+    var hl = -1;
+    var body_side = -1;
+    var preds: i64[>..<] = [];
+    var dom_side: i64[>..<] = [];
+    for k in 0..fr0.layout.n {
+        let cand = ir::at(fr0.layout, k) - fr0.bbase;
+        preds.clear();
+        dom_side.clear();
+        let bs = rotate_cand(f, cand, rpo, idom, np, preds, dom_side);
+        if bs >= 0 && rotate_profitable(f, cand, bs, preds, dom_side, np) {
+            hl = cand;
+            body_side = bs;
+            break;
+        }
+    }
+    if hl < 0 {
+        return;
+    }
+    let entry_l = ir::at(fr0.layout, 0) - fr0.bbase;
+    let ht0 = ir::Ir::insts()[ir::Ir::blocks()[hl + fr0.bbase].last];
+    let s0l = ir::Ir::calls()[ht0.calls.first].dest - fr0.bbase;
+    let s1l = ir::Ir::calls()[ht0.calls.first + 1].dest - fr0.bbase;
+    let exit_l = if body_side == 0 {
+        s1l
+    } else {
+        s0l
+    };
+    var entry_p_idx = -1;
+    var out_preds = 0;
+    for k in 0..preds.len {
+        if dom_side[preds[k]] == 0 {
+            out_preds += 1;
+            if preds[k] == entry_l {
+                entry_p_idx = k;
+            }
+        }
+    }
+    let make_split = entry_p_idx >= 0 && out_preds == 1 && bare_return(exit_l + fr0.bbase);
+    let ob = fr0.bbase;
+    let os = fr0.sbase;
+    let og = fr0.gbase;
+    ir::reopen_whole(f);
+    let fr = ir::Ir::funcs()[f];
+    let h = hl + fr.bbase;
+    let s0 = s0l + fr.bbase;
+    let s1 = s1l + fr.bbase;
+    let m = ir::Ir::blocks()[h].params.n;
+    var tp: i64[>..<] = [];
+    var fp: i64[>..<] = [];
+    for j in 0..m {
+        let ty = ir::ty_of(ir::at(ir::Ir::blocks()[h].params, j));
+        tp.push(ir::block_param(s0, ty));
+        fp.push(ir::block_param(s1, ty));
+    }
+    // Substitute H's params in blocks dominated by s0 or s1.
+    var sub0: i64[>..<] = [];
+    var sub1: i64[>..<] = [];
+    sub0.resize(ir::Ir::funcs()[f].nvals, -1);
+    sub1.resize(ir::Ir::funcs()[f].nvals, -1);
+    for j in 0..m {
+        let lp = ir::at(ir::Ir::blocks()[h].params, j) - fr.vbase;
+        sub0[lp] = tp[j];
+        sub1[lp] = fp[j];
+    }
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        let side = dom_side[b - fr.bbase];
+        if side == 0 {
+            continue;
+        }
+        var ins = ir::Ir::blocks()[b].first;
+        while ins >= 0 {
+            let x = ir::Ir::insts()[ins];
+            for j in 0..x.args.n {
+                let p = x.args.first + j;
+                let v = ir::Ir::lists()[p];
+                let lv = v - fr.vbase;
+                if lv >= 0 && lv < sub0.len {
+                    let nv = if side == 1 {
+                        sub0[lv]
+                    } else {
+                        sub1[lv]
+                    };
+                    if nv >= 0 {
+                        ir::Ir::lists()[p] = nv;
+                    }
+                }
+            }
+            for c in x.calls.first..x.calls.first + x.calls.n {
+                let ar = ir::Ir::calls()[c].args;
+                for j in 0..ar.n {
+                    let p = ar.first + j;
+                    let v = ir::Ir::lists()[p];
+                    let lv = v - fr.vbase;
+                    if lv >= 0 && lv < sub0.len {
+                        let nv = if side == 1 {
+                            sub0[lv]
+                        } else {
+                            sub1[lv]
+                        };
+                        if nv >= 0 {
+                            ir::Ir::lists()[p] = nv;
+                        }
+                    }
+                }
+            }
+            ins = x.next;
+        }
+    }
+    var pre_b = -1;
+    var ret_b = -1;
+    if make_split {
+        pre_b = ir::create_block();
+        ret_b = ir::create_block();
+    }
+    for k in 0..preds.len {
+        let pb = preds[k] + fr.bbase;
+        let use_pre = if make_split && k == entry_p_idx {
+            pre_b
+        } else {
+            -1
+        };
+        let use_ret = if make_split && k == entry_p_idx {
+            ret_b
+        } else {
+            -1
+        };
+        rewrite_pred(f, pb, h, s0, s1, body_side, use_pre, use_ret, cfg.break_pass == PASS_ROTATE && k == 0);
+    }
+    var nlay: i64[>..<] = [];
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        if b != h {
+            nlay.push(b);
+        }
+    }
+    if make_split {
+        nlay.push(pre_b);
+        nlay.push(ret_b);
+    }
+    undefine_block(h);
+    ir::close_whole();
+    ir::set_layout_of(f, nlay);
+    let fr2 = ir::Ir::funcs()[f];
+    wit.push(ob);
+    wit.push(os);
+    wit.push(og);
+    wit.push(hl);
+    wit.push(body_side);
+    wit.push(if pre_b >= 0 {
+        pre_b - fr2.bbase
+    } else {
+        -1
+    });
+    wit.push(if ret_b >= 0 {
+        ret_b - fr2.bbase
+    } else {
+        -1
+    });
+    wit.push(entry_p_idx);
+    wit.push(m);
+    for j in 0..m {
+        wit.push(tp[j] - fr2.vbase);
+    }
+    for j in 0..m {
+        wit.push(fp[j] - fr2.vbase);
+    }
+    st.rotated += 1;
+}
+
+// Re-derives dominance over snapshot s (local block ids).

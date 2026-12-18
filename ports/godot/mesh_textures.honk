@@ -1,0 +1,242 @@
+namespace spatial;
+import .mesh_lights;
+import math;
+
+// Resolve mobile RGB10 once per solid instance or per textured
+// fragment. The measured profiles retain four fractional bits
+// or up to eight within a 15-bit significand. Mobile stores
+// half the luminance. Approximate 1023/1024 by subtracting the coarse
+// high bits, then round to the nearest code, breaking ties downward.
+verified(abortfree) fn mobile_code(linear: f32, coarse: bool) -> u32 / {} {
+    var units = (linear * 131072.0f32) as! u32;
+    if coarse {
+        units = units & 0xfffffff0u32;
+    } else if units >= 65536u32 {
+        units = units & 0xfffffffcu32;
+    } else if units >= 32768u32 {
+        units = units & 0xfffffffeu32;
+    }
+    // Each integer here fits in binary32. Scaling by powers of two
+    // is exact and available on both the host and shader targets.
+    let scaled: f32 = units;
+    let high = (scaled * 0.00048828125f32) as! u32;
+    let rounded: f32 = units - high * 2u32 + 127u32;
+    (rounded * 0.00390625f32) as! u32
+}
+
+fn mobile_channel(value: f32, precision: ColorPrecision) -> f32 / { canvas::ColorMath } {
+    let linear = canvas::half_coord(canvas::gradient_linear(value));
+    let packed = mobile_code(linear, precision == ColorPrecision.Fraction4);
+    return canvas::gradient_srgb(packed / 511.5f32);
+}
+
+// The Iris Xe sampler expands sRGB8 to ten bits. Its linear values
+// match a 14-bit table expanded to UNORM16, with one measured
+// exception at the last code in the linear segment.
+fn sampler_linear(code: u32) -> f32 / { canvas::ColorMath } {
+    let expanded = (code << 2u32) | (code >> 6u32);
+    let linear = canvas::gradient_linear(expanded / 1023.0f32);
+    let entry = if code == 10u32 {
+        49u32
+    } else {
+        (linear * 16383.0f32 + 0.5f32) as! u32
+    };
+    ((entry << 2u32) | (entry >> 12u32)) / 65535.0f32
+}
+
+// Use the finest power-of-two scale that fits the mantissa.
+verified(abortfree) fn sampler_units(peak: f32, finest: f32, limit: f32) -> f32 / {} {
+    var units = finest;
+    while units > 1.0f32 && peak * units >= limit {
+        units = units * 0.5f32;
+    }
+    units
+}
+
+// The GeForce profile shares an exponent across each group of eight
+// sRGB codes. Round to eight significant bits at the group's maximum,
+// with a minimum step of 2^-14.
+fn grouped_linear(code: u32, linear: f32) -> f32 / { canvas::ColorMath } {
+    let peak = canvas::gradient_linear((code | 7u32) / 255.0f32);
+    let units = sampler_units(peak, 16384.0f32, 256.0f32);
+    let rounded: f32 = (linear * units + 0.5f32) as! u32;
+    rounded / units
+}
+
+// Encode mobile RGB10 and decode vertex and sampler sRGB8.
+// The table is shared across the entire draw.
+fn color_table(batch: SurfaceBatch&) -> bool / { canvas::ColorMath } {
+    if batch.table < 0 {
+        if batch.data.len > 8388608 - 513 {
+            return false;
+        }
+        if batch.fog.enabled {
+            let sky_rows = if batch.sky_suns > 0 {
+                2
+            } else {
+                0
+            };
+            if batch.fog_lights.len > 16 || batch.data.len > 8388608 - 517 - sky_rows - batch.fog_lights.len {
+                return false;
+            }
+            // Variable light pairs and optional sky colors precede
+            // the four shared fog rows at fixed offsets from the table.
+            let light_start = batch.data.len;
+            batch.data.append(batch.fog_lights);
+            if batch.sky_suns > 0 {
+                batch.data.push(batch.sky);
+                batch.data.push(batch.mist);
+            }
+            let fog = batch.fog;
+            // Flat environments have black radiance on the mesh.
+            // Fold this constant mix into the shared linear tint.
+            let color = mul(linear_rgb(fog.color, fog.energy), 1.0f32 - fog.aerial);
+            let end = if fog.end > 0 {
+                fog.end
+            } else {
+                batch.z_far
+            };
+            let start = if fog.start < end - 0.001f32 {
+                fog.start
+            } else {
+                end - 0.001f32
+            };
+            // A zero curve selects exponential fog.
+            let curve = if fog.depth {
+                fog.curve
+            } else {
+                0.0f32
+            };
+            let b = batch.camera.basis;
+            batch.data.push([color[0], color[1], color[2], fog.density]);
+            batch.data.push([start, end, curve, fog.height_density]);
+            batch.data.push([b.x[1], b.y[1], b.z[1], batch.camera.origin[1]]);
+            batch.data.push([fog.height, fog.scatter, light_start, batch.fog_lights.len]);
+        }
+        batch.table = batch.data.len;
+        for code in 0..513 {
+            let value = canvas::gradient_srgb(code / 511.5f32);
+            let linear = canvas::gradient_linear(min(code, 255) / 255.0f32);
+            let sampled = if code < 256 {
+                sampler_linear(code as! u32)
+            } else {
+                0.0f32
+            };
+            let grouped = if code < 256 {
+                grouped_linear(code as! u32, linear)
+            } else {
+                0.0f32
+            };
+            batch.data.push([value, linear, sampled, grouped]);
+        }
+    }
+    true
+}
+
+fn albedo_channel(batch: const SurfaceBatch&, value: f32, precision: ColorPrecision) -> f32 / { canvas::ColorMath } {
+    let code = (value * 255.0f32 + 0.5f32) as! u32;
+    if batch.table < 0 || value != code / 255.0f32 {
+        return canvas::gradient_linear(value);
+    }
+    let row = batch.data[batch.table + code] by runtime_check();
+    if precision == ColorPrecision.Fraction8 {
+        row[2]
+    } else {
+        row[3]
+    }
+}
+
+fn material_texture_offset(scene: const canvas::SceneTree&, batch: SurfaceBatch&, id: i64, precision: ColorPrecision, srgb: bool) -> i64 / { canvas::ColorMath } {
+    if !valid_color_texture(scene, id) {
+        return -1;
+    }
+    if srgb {
+        batch.textures.resize(scene.textures.len, -1) by runtime_check();
+    } else {
+        batch.linear_textures.resize(scene.textures.len, -1) by runtime_check();
+    }
+    let previous = if srgb {
+        batch.textures[id] by runtime_check()
+    } else {
+        batch.linear_textures[id] by runtime_check()
+    };
+    if previous >= 0 {
+        return previous;
+    }
+    let texture = scene.textures[id] by runtime_check();
+    let d = scene.drawings[texture.drawing] by runtime_check();
+    let pixels = scene.texels[d.texel..d.texel_end] by runtime_check();
+    let start = batch.data.len;
+    if pixels.len > 8388608 - start || texture.image[1] as u64 * texture.image[2] != pixels.len as! u64 {
+        return -1;
+    }
+    for c in pixels {
+        for v in c {
+            if !(v >= 0 && v <= 1) {
+                return -1;
+            }
+        }
+        if !srgb {
+            batch.data.push(c);
+            continue;
+        }
+        let r = albedo_channel(batch, c[0], precision);
+        let g = albedo_channel(batch, c[1], precision);
+        let b = albedo_channel(batch, c[2], precision);
+        batch.data.push([r, g, b, c[3]]);
+    }
+    if srgb {
+        (batch.textures[id] by runtime_check()) = start;
+    } else {
+        (batch.linear_textures[id] by runtime_check()) = start;
+    }
+    start
+}
+
+// Channel maps reuse the same linear RGBA texels across surfaces.
+// An absent map has zero extent and samples white.
+fn map_row(scene: const canvas::SceneTree&, batch: SurfaceBatch&, map: ChannelMap, precision: ColorPrecision, srgb: bool = false)
+    -> f32[4], bool / { canvas::ColorMath } {
+    if map.texture < 0 {
+        return [0; 4], map.texture == -1;
+    }
+    let offset = material_texture_offset(scene, batch, map.texture, precision, srgb);
+    if offset < 0 {
+        return [0; 4], false;
+    }
+    let extent = (scene.textures[map.texture] by runtime_check()).image;
+    let channel = match map.channel {
+        Red => 0u32,
+        Green => 1u32,
+        Blue => 2u32,
+        Alpha => 3u32,
+        Gray => 4u32,
+    };
+    return [offset, extent[1], extent[2], channel], true;
+}
+
+// Rim and backlight sample linear data on UV1. Only the backlight
+// color property goes through the sRGB transfer function.
+fn rim_backlight_rows(scene: const canvas::SceneTree&, batch: SurfaceBatch&, maps: MaterialMaps, precision: ColorPrecision)
+    -> f32[4][3], bool / { canvas::ColorMath } {
+    var rows: f32[4][3] = [[0; 4]; 3];
+    if maps.rim.enabled {
+        let image, ok = map_row(scene, batch, ChannelMap { texture: maps.rim.texture }, precision);
+        if !ok {
+            return rows, false;
+        }
+        rows[0] = image;
+        rows[0][3] = maps.rim.strength;
+        rows[1][3] = maps.rim.tint;
+    }
+    if maps.backlight.enabled {
+        let image, ok = map_row(scene, batch, ChannelMap { texture: maps.backlight.texture }, precision);
+        if !ok {
+            return rows, false;
+        }
+        let c = linear_rgb(maps.backlight.color, 1);
+        rows[1] = [c[0], c[1], c[2], rows[1][3]];
+        rows[2] = image;
+    }
+    return rows, true;
+}

@@ -2,22 +2,28 @@
 // leave from any of its blocks to blocks only it reaches, each exit block
 // storing the one value its predecessors leave; and the preheader may
 // load the word where the header loads it before anything that could trap
-// or write.
+// or write, where the word lies within a stack slot (the frame's memory),
+// or where it is a word of a table of tops (hoist.honk's tops_param: the
+// caller's, held for the whole call) that a block dominating the
+// preheader reads or writes.
 namespace beopt;
 import demand.be_ir;
 import demand.be_opt;
+import be.types;
 import be.ir.ir;
 import .util;
 import .vsnap;
 import .promote;
+import .promote_2;
+import .hoist;
 
-// Whether block h (an id) loads the word (a, o) before anything that
-// could trap or write: a load of it at its preheader's end runs only
-// where h's would.
-fn loaded_first(h: i64, a: i64, o: i64) -> bool / { ir::Ir } {
+// Whether block h (an id) loads the scalar (a, o, ty) before anything
+// that could trap or write: a load of it at its preheader's end runs
+// only where h's would.
+fn loaded_first(h: i64, a: i64, o: i64, ty: be::Ty) -> bool / { ir::Ir } {
     var i = ir::Ir::blocks()[h].first;
     while i >= 0 {
-        if word_access(i, a, o) == 1 {
+        if word_access(i, a, o, ty) == 1 {
             return true;
         }
         if !pure_op(ir::Ir::insts()[i].op) || ir::Ir::insts()[i].results.n != 1 {
@@ -29,14 +35,75 @@ fn loaded_first(h: i64, a: i64, o: i64) -> bool / { ir::Ir } {
 }
 
 // loaded_first for the snapshot's block at layout position bp.
-fn old_loaded_first(f: i64, s: Snap&, bp: i64, a: i64, o: i64) -> bool / { ir::Ir } {
+fn old_loaded_first(f: i64, s: Snap&, bp: i64, a: i64, o: i64, ty: be::Ty) -> bool / { ir::Ir } {
     for k in s.bstart[bp]..s.bstart[bp + 1] {
-        if old_word_access(f, s, k, a, o) == 1 {
+        if old_word_access(f, s, k, a, o, ty) == 1 {
             return true;
         }
         if !pure_op(s.recs[k].op) || s.rstart[k + 1] - s.rstart[k] != 1 {
             return false;
         }
+    }
+    return false;
+}
+
+// Whether sz bytes at root r plus o lie within a stack slot's bytes.
+fn slot_word(r: i64, o: i64, sz: i64) -> bool / { ir::Ir } {
+    let k, sl, si = root_kind(r);
+    return k == 1 && small(o) && o + si >= 0 && o + si + sz <= ir::Ir::slots()[sl].size;
+}
+
+// Whether the word (a, o) is a tops table's (a an entry parameter
+// pointing into one) and an instruction of f older than n0 (an
+// instruction count: the pass's own come after) in a block strictly
+// dominating block p (an id; idom local) reads or writes it.
+fn tops_touched(f: i64, cfg: Config, idom: const i64[:], n0: i64, p: i64, a: i64, o: i64, ty: be::Ty) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !tops_param(f, cfg, a) {
+        return false;
+    }
+    var b = idom[p - fr.bbase];
+    var steps = 0;
+    while b >= 0 && steps <= fr.nblocks {
+        var i = ir::Ir::blocks()[b + fr.bbase].first;
+        while i >= 0 {
+            if i < n0 && word_access(i, a, o, ty) != 0 {
+                return true;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+        if b + fr.bbase == ir::at(fr.layout, 0) {
+            break;
+        }
+        b = idom[b];
+        steps += 1;
+    }
+    return false;
+}
+
+// tops_touched over the snapshot's instructions (a an old local value).
+fn old_tops_touched(f: i64, cfg: Config, s: Snap&, idom: const i64[:], p: i64, a: i64, o: i64, ty: be::Ty) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !tops_param(f, cfg, a + fr.vbase) {
+        return false;
+    }
+    var b = idom[p - fr.bbase];
+    var steps = 0;
+    while b >= 0 && steps <= fr.nblocks {
+        let bp = s.pos[b];
+        if bp < 0 {
+            return false;
+        }
+        for k in s.bstart[bp]..s.bstart[bp + 1] {
+            if old_word_access(f, s, k, a, o, ty) != 0 {
+                return true;
+            }
+        }
+        if bp == 0 {
+            break;
+        }
+        b = idom[b];
+        steps += 1;
     }
     return false;
 }
@@ -77,7 +144,7 @@ fn exit_blocks(f: i64, body: const i64[:], exits: i64[>..<]&) / { ir::Ir } {
 // store: a dry run of promote_one's walk (blocks in order, ids for the
 // values: -10 h's new parameter, -100 - b a new parameter of b, else the
 // value a store stores).
-fn exits_agree(f: i64, h: i64, body: const i64[:], order: const i64[:], a: i64, o: i64) -> bool / { ir::Ir } {
+fn exits_agree(f: i64, h: i64, body: const i64[:], order: const i64[:], a: i64, o: i64, ty: be::Ty) -> bool / { ir::Ir } {
     let fr = ir::Ir::funcs()[f];
     var cur_out: i64[>..<] = [];
     cur_out.resize(fr.nblocks, -2);
@@ -93,7 +160,7 @@ fn exits_agree(f: i64, h: i64, body: const i64[:], order: const i64[:], a: i64, 
         }
         var i = ir::Ir::blocks()[b].first;
         while i >= 0 {
-            if word_access(i, a, o) == 2 {
+            if word_access(i, a, o, ty) == 2 {
                 cur = ir::at(ir::Ir::insts()[i].args, 0);
             }
             i = ir::Ir::insts()[i].next;
