@@ -315,6 +315,9 @@ func edit(file: FileAccess, items: Array, viewport: SubViewport) -> Node:
         153: node.add_theme_constant_override("h_separation" if a == 0 else "v_separation", b)
         154: node.last_wrap_alignment = a
         155: node.reverse_fill = a != 0
+        156: (node as ReferenceRect).editor_only = a != 0
+        157: (node as ReferenceRect).border_width = a * 0.25
+        158: (node as ReferenceRect).border_color = Color(a * 0.25, 0.5, 1, b * 0.25)
         _: quit(1)
     return node
 
