@@ -1,0 +1,695 @@
+// The expressions with parts of their own: literals of arrays, structs and
+// variants, slices, calls, and the values of `if` and `match`.
+namespace hic;
+import .package;
+import .types;
+import .work;
+import .expr;
+import .stmt;
+import .decl;
+
+// The text of terms w.terms[from..], a separator between them.
+fn joined(w: const Work&, from: i64, n: i64, separator: const u8[:]) -> u8[>..] {
+    var out: u8[>..] = [];
+    for i in 0..n {
+        if i > 0 {
+            out.append(separator);
+        }
+        out.append(txt(w, w.terms[from + i].code));
+    }
+    return out;
+}
+
+// --- literals and slices -----------------------------------------------------------
+
+// The type of the elements of an array literal that `want` gives a type.
+fn elem_type(pos: i64, want: i64) -> i64 {
+    if want >= 0 && (ty(want).k == TyKind.Arr || ty(want).k == TyKind.Vec) {
+        return ty(want).a;
+    }
+    return refuse<i64>(pos, "cannot tell this array literal's type");
+}
+
+fn filled(w: Work&, pos: i64, value: i64, count: i64, want: i64) -> Term {
+    let v = coerce(w, value, elem_type(pos, want));
+    if ty(want).k == TyKind.Arr {
+        return term(w, want, f"(Vector.replicate {ty(want).b} {txt(w, v.code)})");
+    }
+    let n = index_of(w, count);
+    return term(w, want, f"(Array.replicate {txt(w, n.code)}.bv.toNat {txt(w, v.code)})");
+}
+
+fn elements(w: Work&, pos: i64, elems: hast::List, want: i64) -> Term {
+    let elem = elem_type(pos, want);
+    let mark = w.terms.len;
+    for i in 0..elems.n {
+        let v = coerce(w, kid(elems, i), elem);
+        w.terms.push(v);
+    }
+    if ty(want).k == TyKind.Arr && elems.n != ty(want).b {
+        return refuse<Term>(pos, f"finds {elems.n} elements for an array of {ty(want).b}");
+    }
+    let open = if ty(want).k == TyKind.Arr {
+        "#v"
+    } else {
+        "#"
+    };
+    let v = term(w, want, f"({open}[{joined(w, mark, elems.n, ", ")}] : {lean_type(want)})");
+    w.terms.resize(mark);
+    return v;
+}
+
+fn slice(w: Work&, pos: i64, obj: i64, lo: i64, hi: i64) -> Term {
+    var a = ex(w, obj, NONE);
+    if ty(a.ty).k == TyKind.Arr {
+        a = term(w, intern(Ty { k: TyKind.Vec, a: ty(a.ty).a }), f"{txt(w, a.code)}.toArray");
+    }
+    if ty(a.ty).k != TyKind.Vec {
+        return refuse<Term>(pos, f"cannot slice {honk_type(a.ty)}");
+    }
+    let t = intern(Ty { k: TyKind.Vec, a: ty(a.ty).a, b: 1 });
+    if lo < 0 && hi < 0 {
+        return Term { code: a.code, ty: t };
+    }
+    let from = if lo >= 0 {
+        index_of(w, lo)
+    } else {
+        literal(w, I64, 0, false)
+    };
+    let to = if hi >= 0 {
+        index_of(w, hi)
+    } else {
+        term(w, I64, f"(Honk.lenA {txt(w, a.code)})")
+    };
+    return bind(w, t, f"Honk.sliceA {txt(w, a.code)} {txt(w, from.code)} {txt(w, to.code)}");
+}
+
+// `S { f: v, ... }` or `E.V { f: v, ... }`.
+fn struct_literal(w: Work&, pos: i64, t: i64, inits: hast::List, rest: bool) -> Term {
+    if rest {
+        return unread<Term>(pos, "a literal's `..`");
+    }
+    for i in 0..inits.n {
+        let f = Package::tree().inits[kid(inits, i)];
+        if f.expansion >= 0 || f.name < 0 {
+            return unread<Term>(f.pos, "a field without a name");
+        }
+    }
+    match Package::tree().types[t].t {
+        Variant x => {
+            return variant_literal(w, pos, resolve(w, x.adt), x.name, inits);
+        },
+        _ => {},
+    }
+    let s = resolve(w, t);
+    if ty(s).k != TyKind.Struct {
+        return refuse<Term>(pos, f"knows no struct {honk_type(s)}");
+    }
+    let fields = struct_fields(ty(s).a);
+    let mark = w.terms.len;
+    for i in 0..inits.n {
+        let f = Package::tree().inits[kid(inits, i)];
+        let ft = field(fields, f.name);
+        if ft < 0 {
+            return refuse<Term>(f.pos, f"finds no field {word(f.name)} of {honk_type(s)}");
+        }
+        let v = coerce(w, f.val, ft);
+        w.terms.push(term(w, ft, f"{lean_name(word(f.name))} := {txt(w, v.code)}"));
+    }
+    let v = term(w, s, f"({{ {joined(w, mark, inits.n, ", ")} }} : {lean_type(s)})");
+    w.terms.resize(mark);
+    return v;
+}
+
+// A variant's payload: every field given, in the order declared.
+fn variant_literal(w: Work&, pos: i64, e: i64, name: i64, inits: hast::List) -> Term {
+    if ty(e).k != TyKind.Enum {
+        return refuse<Term>(pos, f"knows no enum {honk_type(e)}");
+    }
+    let v = variant(ty(e).a, name);
+    if v < 0 || !Package::tree().variants[v].payload {
+        return refuse<Term>(pos, f"knows no variant {honk_type(e)}.{word(name)} with a payload");
+    }
+    let fields = Package::tree().variants[v].fields;
+    if fields.n != inits.n {
+        return refuse<Term>(pos, f"finds {inits.n} values for the {fields.n} fields of {honk_type(e)}.{word(name)}");
+    }
+    let mark = w.terms.len;
+    for i in 0..fields.n {
+        let f = Package::tree().fields[kid(fields, i)];
+        var given = -1;
+        for j in 0..inits.n {
+            let x = Package::tree().inits[kid(inits, j)];
+            if word(x.name) == word(f.name) {
+                given = x.val;
+            }
+        }
+        if given < 0 {
+            return refuse<Term>(pos, f"finds no value for the field {word(f.name)} of {honk_type(e)}.{word(name)}");
+        }
+        let c = coerce(w, given, resolved(f.ty));
+        w.terms.push(c);
+    }
+    let c = term(w, e, f"({lean_type(e)}.{lean_name(word(name))} {joined(w, mark, fields.n, " ")})");
+    w.terms.resize(mark);
+    return c;
+}
+
+// The variant of an enum called `name`, or -1.
+fn variant(entry: i64, name: i64) -> i64 {
+    match Package::tree().decls[Package::entries()[entry].decl].d {
+        Enum x => {
+            for i in 0..x.variants.n {
+                let v = kid(x.variants, i);
+                if word(Package::tree().variants[v].name) == word(name) {
+                    return v;
+                }
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// --- calls --------------------------------------------------------------------------
+
+// Writes the call e and returns its results, a run of w.results. What is
+// passed by writable reference is passed by value, comes back after the
+// function's own results, and is stored where it came from.
+fn call(w: Work&, e: i64) -> Span {
+    let pos = node(e).pos;
+    match node(e).e {
+        Call x => {
+            let q = name_of(x.callee);
+            if q.tok < 0 {
+                return unread<Span>(pos, "a method call or a call of a value");
+            }
+            if x.tyargs.n > 0 {
+                return unread<Span>(pos, "type arguments");
+            }
+            if x.trailing >= 0 {
+                return unread<Span>(pos, "a trailing block");
+            }
+            return call_named(w, pos, used(q), x.args);
+        },
+        _ => {
+            return unread<Span>(pos, "several names for the results of what is not a call");
+        },
+    }
+}
+
+fn call_named(w: Work&, pos: i64, name: i64, args: hast::List) -> Span {
+    let target = lookup(name);
+    if target < 0 {
+        return refuse<Span>(pos, f"does not know the function {word(name)}");
+    }
+    // A function that calls itself: the call spends one of the depths its
+    // Lean has (decl.honk). Any other is written first.
+    if target == w.frame.entry {
+        Package::entries()[target].recursive = true;
+    } else {
+        need(w, target);
+    }
+    unhidden(w, pos, target);
+    match Package::tree().decls[Package::entries()[target].decl].d {
+        Fn d => {
+            if d.f.params.n != args.n {
+                return refuse<Span>(pos, f"finds {args.n} arguments for the {d.f.params.n} of {word(name)}");
+            }
+            check_aliases(w, args, d.f.params);
+            let pending = w.reads.len;
+            let mark = w.terms.len;
+            for i in 0..args.n {
+                let p = Package::tree().params[kid(d.f.params, i)];
+                let reads = w.reads.len;
+                let v = argument(w, kid(args, i), resolved(p.ty), is_written(p));
+                if is_shared(p) && root_of(kid(args, i)) >= 0 {
+                    w.reads.resize(reads);
+                    holds_place(w, kid(args, i));
+                }
+                w.terms.push(v);
+            }
+            let first = write_call(w, target, d.f, mark);
+            w.terms.resize(mark);
+            w.reads.resize(pending);
+            store_back(w, args, d.f.params, first + d.f.rets.n);
+            return Span { first: first, n: d.f.rets.n };
+        },
+        _ => {
+            return refuse<Span>(pos, f"does not know the function {word(name)}");
+        },
+    }
+}
+
+// Refuses a call whose arguments may share storage that it writes, since
+// each reference is passed as a copy: two that may be one place, and a
+// place whose index another argument changes.
+fn check_aliases(w: const Work&, args: hast::List, params: hast::List) {
+    for i in 0..params.n {
+        if !is_written(Package::tree().params[kid(params, i)]) {
+            continue;
+        }
+        let e = kid(args, i);
+        if w.frame.storing {
+            unread(node(e).pos, "a call that changes its argument in the place of an assignment");
+        }
+        let root = root_of(e);
+        for j in 0..args.n {
+            let other = kid(args, j);
+            if root >= 0 && index_mentions(other, root) {
+                unread(node(e).pos, f"an argument whose index another changes ({word(root)})");
+            }
+            if j != i && is_shared(Package::tree().params[kid(params, j)]) && root >= 0 && mentions(other, root) && !are_apart(e, other) {
+                unread(node(other).pos, f"two arguments that may share what the call changes ({word(root)})");
+            }
+        }
+    }
+}
+
+// A place passed by reference is read when the call is made, as Honk reads
+// it: an argument after it may change it. Not so one with an index or a
+// bound: its value is in a line already, and its index is evaluated again
+// when what the call leaves there is stored. So each local it mentions is
+// held as read.
+fn holds_place(w: Work&, e: i64) {
+    if !has_index(e) {
+        return;
+    }
+    for i in w.frame.base..w.locals.len {
+        let name = w.locals[i].name;
+        if local(w, word(name)) == i && mentions(e, name) {
+            w.reads.push(i);
+        }
+    }
+}
+
+// The same for a place to be assigned: its index is evaluated again when the
+// value is stored, after what computing that value changes (language §2.5
+// has it evaluated once, before). What the value changes of the array
+// itself does no harm, for only the excl right could shorten it.
+fn holds_indexes(w: Work&, e: i64) {
+    for i in w.frame.base..w.locals.len {
+        let name = w.locals[i].name;
+        if local(w, word(name)) == i && index_mentions(e, name) {
+            w.reads.push(i);
+        }
+    }
+}
+
+fn has_index(e: i64) -> bool {
+    return match node(e).e {
+        Dot x => has_index(x.obj),
+        Index => true,
+        Slice x => x.lo >= 0 || x.hi >= 0 || has_index(x.obj),
+        _ => false,
+    };
+}
+
+// Whether parameter p refers to its argument's storage.
+fn is_shared(p: hast::Param) -> bool {
+    return match Package::tree().types[p.ty].t {
+        Ref,
+        Slice => true,
+        _ => false,
+    };
+}
+
+// The token of the variable whose part the place e is, or -1.
+fn root_of(e: i64) -> i64 {
+    return match node(e).e {
+        Ident x => last_token(x.name),
+        Dot x => root_of(x.obj),
+        Index x => root_of(x.obj),
+        Slice x => root_of(x.obj),
+        _ => -1,
+    };
+}
+
+// Whether the variable that token names occurs in e; a field of its name
+// is taken for it.
+fn mentions(e: i64, name: i64) -> bool {
+    let toks = tokens_of(e);
+    for i in toks.first..toks.first + toks.n {
+        if word(i) == word(name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether an index or a bound in the place e mentions a variable.
+fn index_mentions(e: i64, name: i64) -> bool {
+    return match node(e).e {
+        Dot x => index_mentions(x.obj, name),
+        Index x => mentions(x.idx, name) || index_mentions(x.obj, name),
+        Slice x => (x.lo >= 0 && mentions(x.lo, name)) || (x.hi >= 0 && mentions(x.hi, name)) || index_mentions(x.obj, name),
+        _ => false,
+    };
+}
+
+// Whether two places in one variable are in different fields of one struct.
+fn are_apart(a: i64, b: i64) -> bool {
+    var x: i64[>..] = [];
+    var y: i64[>..] = [];
+    add_path(a, x);
+    add_path(b, y);
+    for i in 0..x.len {
+        if i == y.len {
+            return false;
+        }
+        if x[i] < 0 || y[i] < 0 {
+            if x[i] != y[i] {
+                return false;
+            }
+        } else if word(x[i]) != word(y[i]) {
+            return i > 0;
+        }
+    }
+    return false;
+}
+
+// A place as its variable, then each field's token, with -1 for an index
+// and -2 for anything else.
+fn add_path(e: i64, out: i64[>..]&) {
+    match node(e).e {
+        Ident x => {
+            out.push(last_token(x.name));
+        },
+        Dot x => {
+            add_path(x.obj, out);
+            out.push(x.name);
+        },
+        Index x => {
+            add_path(x.obj, out);
+            out.push(-1);
+        },
+        _ => {
+            out.push(-2);
+        },
+    }
+}
+
+// An argument's value. A reference's target has the parameter's type
+// itself: what comes back is stored there.
+fn argument(w: Work&, e: i64, want: i64, written: bool) -> Term {
+    if !written {
+        return coerce(w, e, want);
+    }
+    let v = ex(w, e, NONE);
+    return if v.ty == want {
+        v
+    } else {
+        mismatch(e, want, v.ty)
+    };
+}
+
+// Writes the line that calls target on the terms from mark, and returns
+// where w.results holds its results and then what came back.
+fn write_call(w: Work&, target: i64, f: hast::FnDecl, mark: i64) -> i64 {
+    var action: u8[>..] = [];
+    action.append(entry_name(target));
+    if target == w.frame.entry {
+        action.append("_rec depth_1");
+    }
+    for i in mark..w.terms.len {
+        format(action, f" {txt(w, w.terms[i].code)}");
+    }
+    let first = w.results.len;
+    for i in 0..f.rets.n {
+        let t = resolved(kid(f.rets, i));
+        w.results.push(Term { code: fresh(w, "r"), ty: t, named: true });
+    }
+    for i in 0..f.params.n {
+        let p = Package::tree().params[kid(f.params, i)];
+        if is_written(p) {
+            w.results.push(Term { code: fresh(w, "p"), ty: resolved(p.ty), named: true });
+        }
+    }
+    let n = w.results.len - first;
+    if n == 0 {
+        emit(w, f"let _ ← {action}");
+        return first;
+    }
+    var names: u8[>..] = [];
+    for i in first..w.results.len {
+        if i > first {
+            names.append(", ");
+        }
+        names.append(txt(w, w.results[i].code));
+    }
+    if n == 1 {
+        emit(w, f"let {names} ← {action}");
+    } else {
+        emit(w, f"let ({names}) ← {action}");
+    }
+    return first;
+}
+
+// Stores what came back for the parameters passed by reference, from
+// w.results[from], into the arguments.
+fn store_back(w: Work&, args: hast::List, params: hast::List, from: i64) {
+    var k = from;
+    for i in 0..params.n {
+        if is_written(Package::tree().params[kid(params, i)]) {
+            store(w, kid(args, i), w.results[k].code);
+            k++;
+        }
+    }
+}
+
+// --- if and match as values -----------------------------------------------------------
+
+// What a block, or an expression standing for one, holds.
+struct Body { stmts: hast::List, tail: i64 }
+
+fn body_of(b: i64) -> Body {
+    match node(b).e {
+        Block x => {
+            if x.keyword {
+                return unread<Body>(node(b).pos, "a block with the block keyword");
+            }
+            return Body { stmts: x.stmts, tail: x.tail };
+        },
+        _ => {
+            return Body { stmts: hast::List { first: 0, n: 0 }, tail: b };
+        },
+    }
+}
+
+// Whether a block's last expression gives it a value: an `if` whose blocks
+// do, a `match` with an arm that does, and any other expression but a loop
+// (§2.3).
+fn has_value(e: i64) -> bool {
+    match node(e).e {
+        Block x => {
+            return x.tail >= 0 && has_value(x.tail);
+        },
+        If x => {
+            let then_value = has_value(x.then_b);
+            let else_value = x.else_b >= 0 && has_value(x.else_b);
+            if then_value != else_value {
+                return unread<bool>(node(e).pos, "an if one of whose blocks ends in a value and the other does not");
+            }
+            return then_value;
+        },
+        Match x => {
+            for i in 0..x.arms.n {
+                let a = Package::tree().arms[kid(x.arms, i)];
+                if a.body >= 0 && has_value(a.body) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        While,
+        For => {
+            return false;
+        },
+        _ => {
+            return true;
+        },
+    }
+}
+
+// Writes one branch to w.branches: the lines it needs, then its value.
+fn branch(w: Work&, head: Span, b: i64, want: i64) {
+    let body = body_of(b);
+    if body.tail < 0 || !has_value(body.tail) {
+        unread(node(b).pos, "a branch without a value where the others have one");
+    }
+    let mark = w.lines.len;
+    let scope = w.locals.len;
+    let reads = w.reads.len;
+    w.frame.depth++;
+    for i in 0..body.stmts.n {
+        stmt(w, kid(body.stmts, i));
+    }
+    let v = ex(w, body.tail, want);
+    if w.lines.len > mark {
+        // (then join writes v in the branch)
+        w.reads.resize(reads);
+    }
+    w.frame.depth--;
+    w.locals.resize(scope);
+    let lines = since(w, mark);
+    w.lines.resize(mark);
+    w.branches.push(Branch { head: head, lines: lines, value: v });
+}
+
+fn if_value(w: Work&, pos: i64, cond: i64, then_b: i64, else_b: i64, want: i64) -> Term {
+    if else_b < 0 {
+        return unread<Term>(pos, "an if without an else where a value stands");
+    }
+    let reads = w.reads.len;
+    let c = condition(w, cond);
+    let held = w.reads.len;
+    let mark = w.branches.len;
+    let first = say(w, f"if {txt(w, c.code)} then");
+    flip_reads(w, reads, held);
+    branch(w, first, then_b, want);
+    branch(w, say(w, "else"), else_b, want);
+    flip_reads(w, reads, held);
+    let v = join(w, pos, Span {}, mark, want);
+    w.branches.resize(mark);
+    return v;
+}
+
+fn match_value(w: Work&, scrutinee: i64, arms: hast::List, want: i64) -> Term {
+    let s = scrutinized(w, scrutinee);
+    let mark = w.branches.len;
+    for i in 0..arms.n {
+        let scope = w.locals.len;
+        let a = kid(arms, i);
+        branch(w, arm_head(w, ty(s.ty).a, a), Package::tree().arms[a].body, want);
+        w.locals.resize(scope);
+    }
+    let v = join(w, node(scrutinee).pos, say(w, f"match {txt(w, s.code)} with"), mark, want);
+    w.branches.resize(mark);
+    return v;
+}
+
+fn scrutinized(w: Work&, e: i64) -> Term {
+    let s = ex(w, e, NONE);
+    if ty(s.ty).k != TyKind.Enum {
+        return refuse<Term>(node(e).pos, f"matches on enums only, not {honk_type(s.ty)}");
+    }
+    return s;
+}
+
+// The Lean pattern of an arm. A payload's name is declared, as the names
+// the pattern gives its fields.
+fn arm_head(w: Work&, entry: i64, arm: i64) -> Span {
+    let a = Package::tree().arms[arm];
+    if a.expansion >= 0 {
+        return unread<Span>(a.pos, "a const for in a match");
+    }
+    if a.by_ref {
+        return unread<Span>(a.pos, "a payload bound by reference");
+    }
+    if a.wild {
+        return say(w, "| _ =>");
+    }
+    var out: u8[>..] = [];
+    out.append("| ");
+    if a.variant >= 0 {
+        let v = arm_variant(entry, a.variant);
+        let fields = Package::tree().variants[v].fields;
+        format(out, f".{lean_name(word(a.variant))}");
+        if a.binder >= 0 && word(a.binder) != "_" {
+            source_name(a.binder);
+            let stem = fresh(w, word(a.binder));
+            w.locals.push(Local { name: a.binder, lean: stem, ty: intern(Ty { k: TyKind.Payload, a: entry, b: v }) });
+            out.push(' ');
+            for i in 0..fields.n {
+                if i > 0 {
+                    out.push(' ');
+                }
+                format(out, f"{txt(w, stem)}_{lean_name(word(Package::tree().fields[kid(fields, i)].name))}");
+            }
+        } else {
+            for i in 0..fields.n {
+                out.append(" _");
+            }
+        }
+    }
+    for i in 0..a.items.n {
+        let item = Package::tree().patitems[kid(a.items, i)];
+        let q = if item.lo >= 0 && item.hi < 0 {
+            name_of(item.lo)
+        } else {
+            hast::QName { tok: -1, parts: 0, global: false }
+        };
+        if q.tok < 0 || q.parts != 1 || q.global {
+            return unread<Span>(a.pos, "a pattern other than a variant's name");
+        }
+        let v = arm_variant(entry, q.tok);
+        if i > 0 {
+            out.append(" | ");
+        }
+        format(out, f".{lean_name(word(q.tok))}");
+        for j in 0..Package::tree().variants[v].fields.n {
+            out.append(" _");
+        }
+    }
+    out.append(" =>");
+    return say(w, out);
+}
+
+fn arm_variant(entry: i64, name: i64) -> i64 {
+    let v = variant(entry, name);
+    if v < 0 {
+        return refuse<i64>(token_pos(name), f"finds no variant {word(name)} of {word(Package::entries()[entry].name)}");
+    }
+    return v;
+}
+
+// The value of the branches from w.branches[mark], after the line `first`
+// where there is one: a term where no branch has lines, and otherwise a
+// variable each branch sets.
+fn join(w: Work&, pos: i64, first: Span, mark: i64, want: i64) -> Term {
+    var t = w.branches[mark].value.ty;
+    var adapts = true;
+    var steps = false;
+    for i in mark..w.branches.len {
+        let b = w.branches[i];
+        if b.value.ty != t && is_int(t) && is_int(b.value.ty) && !is_int(want) && (adapts || b.value.adapts) {
+            return unread<Term>(pos, "branches of an untyped constant and of another type");
+        }
+        adapts = adapts && b.value.adapts;
+        if is_int(t) && is_int(b.value.ty) {
+            t = unify(t, b.value.ty, pos);
+        } else if !alike(b.value.ty, t) {
+            return refuse<Term>(pos, f"cannot unify {honk_type(t)} with {honk_type(b.value.ty)}");
+        }
+        steps = steps || b.lines.n > 0;
+    }
+    if is_int(want) && is_int(t) && widens(t, want) {
+        t = want;
+    }
+    if !steps {
+        var out: u8[>..] = [];
+        out.push('(');
+        out.append(txt(w, first));
+        for i in mark..w.branches.len {
+            if out.len > 1 {
+                out.push(' ');
+            }
+            let b = w.branches[i];
+            format(out, f"{txt(w, b.head)} {txt(w, widen(w, b.value, t, pos).code)}");
+        }
+        out.push(')');
+        return Term { code: say(w, out), ty: t, adapts: adapts };
+    }
+    let v = fresh(w, "v");
+    emit(w, f"let mut {txt(w, v)} : {lean_type(t)} := default");
+    if first.n > 0 {
+        emit(w, txt(w, first));
+    }
+    for i in mark..w.branches.len {
+        let b = w.branches[i];
+        emit(w, txt(w, b.head));
+        replay(w, b.lines);
+        emit(w, f"  {txt(w, v)} := {txt(w, widen(w, b.value, t, pos).code)}");
+    }
+    return Term { code: v, ty: t, named: true, adapts: adapts };
+}
