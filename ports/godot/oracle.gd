@@ -294,6 +294,23 @@ func edit(file: FileAccess, items: Array, viewport: SubViewport) -> Node:
         136: (node as Line2D).width_curve.bake_resolution = a
         137: (node as Line2D).width_curve.clear_points()
         138: (node as Line2D).width_curve.point_count = a
+        139:
+            node.size_flags_horizontal = a
+            node.size_flags_vertical = b
+        140: node.use_top_left = a != 0
+        141: node.add_theme_constant_override(["margin_left", "margin_top", "margin_right", "margin_bottom"][a], b)
+        142: node.custom_minimum_size = Vector2(a, b)
+        143: node.custom_maximum_size = Vector2(a, b)
+        144: node.propagate_maximum_size = a != 0
+        145: node.alignment = a
+        146: node.vertical = a != 0
+        147: node.add_theme_constant_override("separation", a)
+        148: node.size_flags_stretch_ratio = a * 0.25
+        149: node.ratio = a * 0.125
+        150: node.stretch_mode = a
+        151:
+            node.alignment_horizontal = a
+            node.alignment_vertical = b
         _: quit(1)
     return node
 

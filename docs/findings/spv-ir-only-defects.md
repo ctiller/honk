@@ -25,5 +25,5 @@ interpreter (`honkc/be/README.md`, Testing).
 * NoContraction is put on integer conversions and float comparisons
   (`honkc/be/spv/bin.honk`), where it has no effect.
 
-See also `docs/findings/handler-in-recursion-uncovered.md`, the review's
+See also `tests/effects/check_handler_recursion.honk`, the review's
 one defect that a program reaches.

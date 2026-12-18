@@ -20,6 +20,7 @@ import .array;
 import .effects;
 import .ends;
 import .fits;
+import .matches;
 
 fn exec(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -> Out {
     let n = a.nodes[e];
@@ -171,16 +172,29 @@ fn exec(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) -> Out
         Continue => { return ends(OUT_CONTINUE); },
         Assign x => {
             if x.lhs.n > 1 {
-                // `x, y = f()`: the tuple's fields to each place in order.
+                // `x, y = f()`: the tuple's fields, from value-stack position
+                // at, to each place in order (§2.5).
                 let rhs = hast::at(a, x.rhs, 0); let sv = st.eq_mat; st.eq_mat = false; let o = eval(g, a, src, st, rhs); st.eq_mat = sv; if o.k != OUT_NORMAL { return o; }
-                var i = x.lhs.n - 1;
-                while i >= 0 {
+                let base = st.sp - hchk::size(g, g.nty[rhs]);
+                var at = base;
+                for i in 0..x.lhs.n {
                     let l = hast::at(a, x.lhs, i); let lt = g.nty[l]; let ft = tuple_field(g, g.nty[rhs], i); let p = place(g, a, src, st, l); if p.k != OUT_NORMAL { return p; }
-                    if ft >= 0 && !convert(g, st, ft, lt) { return stuck(); }
-                    if hchk::is_arr(g, lt) && g.types[lt].b == hchk::A_LIMITED { let al = assign_limited(g, st, p.s, p.o, lt, n.pos); if al.k != OUT_NORMAL { return al; } i--; continue; }
-                    st.dis_rt = g.nrt[e]; let d = discharge(g, a, src, st, p.s, p.o, lt, n.pos); st.dis_rt = false; if d.k != OUT_NORMAL { return d; } if g.nref[l] { let w = store_ref(g, st, rhs, lt, p.s, p.o, n.pos); if w.k != OUT_NORMAL { return w; } } else { store_val(g, st, lt, p.s, p.o); }
-                    let rs = rel_scan(g, st, lt, p.s, p.o, n.pos); if rs.k != OUT_NORMAL { return rs; } i--;
+                    // (check/tuples.honk check_assign_tuple gives the call
+                    // exactly x.lhs.n results)
+                    if ft < 0 { return stuck(); }
+                    for c in 0..hchk::size(g, ft) {
+                        push(st, st.vs[at]);
+                        at++;
+                    }
+                    if !convert(g, st, ft, lt) { return stuck(); }
+                    if hchk::is_arr(g, lt) && g.types[lt].b == hchk::A_LIMITED { let al = assign_limited(g, st, p.s, p.o, lt, n.pos); if al.k != OUT_NORMAL { return al; } continue; }
+                    st.dis_rt = g.nrt[e]; let d = discharge(g, a, src, st, p.s, p.o, lt, n.pos); st.dis_rt = false; if d.k != OUT_NORMAL { return d; } if g.nref[l] { let w = store_ref(g, st, rhs, lt, p.s, p.o, n.pos); if w.k != OUT_NORMAL { return w; } } else {
+                        into_slots(g, st, lt, p.s, p.o, st.sp - hchk::size(g, lt));
+                        store_val(g, st, lt, p.s, p.o);
+                    }
+                    let rs = rel_scan(g, st, lt, p.s, p.o, n.pos); if rs.k != OUT_NORMAL { return rs; }
                 }
+                st.sp = base;
                 return normal();
             }
             return { let sv = st.eq_mat; st.eq_mat = false; let r = run_assign(g, a, src, st, e, x.op, hast::at(a, x.lhs, 0), hast::at(a, x.rhs, 0)); st.eq_mat = sv; r };
@@ -298,91 +312,6 @@ fn value_ty(g: hchk::Prog&, a: hast::Ast&, b: i64) -> i64 {
     if b < g.nconv.len && g.nconv[b] >= 0 { return g.nconv[b]; }
     match a.nodes[b].e { Block x => { if x.tail >= 0 { return value_ty(g, a, x.tail); } }, _ => {} }
     return g.nty[b];
-}
-
-// A match (language §8.1): the first arm whose pattern holds runs; a
-// binder gets the variant's payload, by value or (`&`) by reference.
-fn run_match(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, scrut: i64, arms: hast::List) -> Out {
-    let t0 = hchk::settle(g, g.nty[scrut]);
-    let through = g.types[t0].k == hchk::TK.Ref;   // `match &x`
-    let t1 = if through { g.types[t0].a } else { t0 };
-    let t = if g.types[t1].k == hchk::TK.Variant { hchk::mk(g, hchk::TK.Enum, g.types[t1].a, 0) } else { t1 };
-    let is_enum = g.types[t].k == hchk::TK.Enum;
-    var s = -1;
-    var o = 0;
-    var x: u64 = 0;
-    if through {
-        let sv = st.eq_mat; st.eq_mat = false; let r = eval(g, a, src, st, scrut); st.eq_mat = sv;
-        if r.k != OUT_NORMAL { return r; }
-        let c = pop(st);
-        if !valid(st, c.s, c.b) { return stuck(); }
-        s = c.s;
-        o = c.o;
-        let v = cell(st, s, o);
-        if v.t < 0 { return stuck(); }
-        x = v.b;
-    } else if is_enum {
-        let sv = st.eq_mat; st.eq_mat = false; let p = place(g, a, src, st, scrut); st.eq_mat = sv;
-        if p.k != OUT_NORMAL { return p; }
-        s = p.s;
-        o = p.o;
-        let c = cell(st, s, o);
-        if c.t < 0 { return stuck(); }
-        x = c.b;
-    } else {
-        let sv = st.eq_mat; st.eq_mat = false; let r, v = eval_int(g, a, src, st, scrut); st.eq_mat = sv;
-        if r.k != OUT_NORMAL { return r; }
-        x = v;
-    }
-    let k = code(g, t);
-    for i in 0..arms.n {
-        let ai = hast::at(a, arms, i) by { runtime_check(); };
-        let arm = a.arms[ai];
-        var taken = arm.wild;
-        if arm.binder >= 0 {
-            if x == g.arm_v[ai] as! u64 {
-                taken = true;
-                let ty = hchk::mk(g, hchk::TK.Variant, g.types[t].a, g.arm_v[ai]);
-                let off = g.arm_off[ai];
-                // A binder's variant type has its ADT's layout (§8.2).
-                if arm.by_ref { put(st, st.frame, off, Cell { t: ty as i32, s: s as i32, o: o as i32, n: 0, b: serial_of(st, s) }); }
-                else {
-                    load_val(g, st, ty, s, o);
-                    if (through || !hchk::linear(g, t)) && !own_value(g, st, ty) { return stuck(); }   // (a copy, §8.1)
-                    store_val(g, st, ty, st.frame, off);
-                }
-            }
-        }
-        for j in 0..arm.items.n {
-            let it = hast::at(a, arm.items, j) by { runtime_check(); };
-            let lo = g.pat_v[it] as! u64;
-            if is_enum || a.patitems[it].hi < 0 { if x == lo { taken = true; } }
-            else {
-                let hi = g.pat_hi[it] as! u64;
-                if !hval::less(k, x, lo) && hval::less(k, x, hi) { taken = true; }
-            }
-        }
-        if taken {
-            // By value, a linear enum moves into the arm (language §9.8): its binder
-            // takes the resource, or the arm drops it here.
-            let moving = !through && hchk::linear(g, t);
-            if moving && arm.binder >= 0 && !arm.by_ref { mark_moved(g, st, s, o, t1); }
-            else if moving {
-                let d = discharge(g, a, src, st, s, o, t1, arm.pos);
-                if d.k != OUT_NORMAL { return d; }
-            }
-            let base = st.sp;
-            let r = eval(g, a, src, st, arm.body); if r.k == OUT_NORMAL && arm.body >= 0 && g.nty[arm.body] >= 0 && !copy_returned(g, st, arm.body, value_layout(g, a, arm.body)) { return stuck(); }
-            if moving && arm.binder >= 0 && !arm.by_ref && drops(r.k) {
-                let ty = hchk::mk(g, hchk::TK.Variant, g.types[t].a, g.arm_v[ai]);
-                let d = discharge(g, a, src, st, st.frame, g.arm_off[ai], ty, a.toks[arm.binder].pos);
-                if d.k != OUT_NORMAL { return d; }
-            }
-            if arm.binder >= 0 && !arm.by_ref { end_binder(g, st, hchk::mk(g, hchk::TK.Variant, g.types[t].a, g.arm_v[ai]), g.arm_off[ai], base); }
-            return r;
-        }
-    }
-    return stuck();   // an exhaustive match leaves no value unmatched
 }
 
 fn run_var(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, init: i64) -> Out {
@@ -505,7 +434,10 @@ fn run_assign(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64, 
         // The old value is dropped first (§9.8).
         st.dis_rt = g.nrt[e]; let d = discharge(g, a, src, st, p.s, p.o, t, a.nodes[e].pos); st.dis_rt = false;
         if d.k != OUT_NORMAL { return d; }
-        if g.nref[l] { let w = store_ref(g, st, r, t, p.s, p.o, a.nodes[e].pos); if w.k != OUT_NORMAL { return w; } } else { store_moved(g, st, r, t, p.s, p.o); }
+        if g.nref[l] { let w = store_ref(g, st, r, t, p.s, p.o, a.nodes[e].pos); if w.k != OUT_NORMAL { return w; } } else {
+            into_slots(g, st, t, p.s, p.o, st.sp - size);
+            store_moved(g, st, r, t, p.s, p.o);
+        }
         return rel_scan(g, st, t, p.s, p.o, a.nodes[e].pos);   // (each relative offset it holds fits, §3.9)
     }
     // `x op= e` reads x before evaluating e (left to right, §6).
