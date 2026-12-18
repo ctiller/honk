@@ -1,0 +1,233 @@
+// How many copies of each const for's fragment the program's text holds
+// (language §6.5: expansion happens "before subsequent semantic checks").
+// A checker that reads code by where it stands needs the expansion to
+// stand somewhere: so honki checks a text in which each fragment is written
+// out once per entry (unroll.honk), each copy with places, tokens and nodes
+// of its own, in the order the copies run, as if the program had been
+// written so. A round of checking a text with too few copies (or too many)
+// only finds what it lacks, Prog.cfw, for the next round's text.
+//
+// What a source names may depend on a generic function's type arguments
+// (`fields<T>`), so its text holds the most copies any instance takes, and
+// each instance's clone (clone.honk) takes its own number of them.
+namespace hchk;
+import syntax.ast;
+import .types;
+import .decls;
+import .generic;
+import .typeargs;
+import .clone;
+import .constfor;
+import .constfor_arms;
+import .spans;
+
+// Records that the const for at offset pos takes n copies, the most asked.
+fn want_copies(g: Prog&, pos: i64, n: i64) {
+    for i in 0..g.cfw.len / 2 {
+        if g.cfw[2 * i] == pos {
+            if n > g.cfw[2 * i + 1] {
+                g.cfw[2 * i + 1] = n;
+            }
+            return;
+        }
+    }
+    g.cfw.push(pos);
+    g.cfw.push(n);
+}
+
+// The entries of const for e to check, its source's, each on its copy: a
+// text holding fewer is checked as far as it goes, another round due.
+fn cf_entries(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, source: hast::Expansion, args: hast::List, copies: hast::Copies) -> i64 {
+    let n = cf_count(g, a, src, e, source, args);
+    if failed(g) {
+        return 0;
+    }
+    if n > copies.n {
+        want_copies(g, a.nodes[e].pos, n);
+        return copies.n;
+    }
+    if n < copies.n {
+        match a.nodes[e].e {
+            ConstFor x => {
+                a.nodes[e].e = hast::Expr.ConstFor {
+                    names: x.names,
+                    source: x.source,
+                    args: x.args,
+                    body: if n > 0 {
+                        x.body
+                    } else {
+                        -1
+                    },
+                    arms: x.arms,
+                    inits: x.inits,
+                    copies: hast::Copies { n: n, per: copies.per, ids: copies.ids }
+                };
+            },
+            _ => {}
+        }
+    }
+    return n;
+}
+
+// How many entries a source has here, or -1 where its type is not known
+// yet: it names a type parameter, or is in error, which the checks report.
+fn entries_known(g: Prog&, a: hast::Ast&, src: const u8[:], source: hast::Expansion, args: hast::List) -> i64 {
+    match source {
+        Types => {
+            return args.n;
+        },
+        Constants => {
+            return args.n;
+        },
+        _ => {},
+    }
+    let t = resolve(g, a, src, hast::at(a, args, 0));
+    if forget_error(g) || t < 0 {
+        return -1;
+    }
+    let u = g.types[t];
+    return match source {
+        Variants => if u.k == TK.Enum {
+            g.enums[u.a].n
+        } else {
+            -1
+        },
+        _ => if u.k == TK.Struct {
+            g.structs[u.a].n
+        } else if u.k == TK.Variant {
+            g.vars[g.enums[u.a].first + u.b].fn_
+        } else {
+            -1
+        }
+    };
+}
+
+// Whether an error was recorded, which it forgets.
+fn forget_error(g: Prog&) -> bool {
+    let yes = failed(g);
+    g.err_pos = -1;
+    g.err0 = g.err.len;
+    g.unsupported = false;
+    return yes;
+}
+
+// Finds the parser's const fors and, where a source's entries are known
+// without a type argument, whether the text holds exactly its copies. A
+// text that does not fails this round, once every such const for is seen.
+fn settle_copies(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    var pos: i64[>..] = [];
+    for e in 0..a.nodes.len {
+        match a.nodes[e].e {
+            ConstFor _ => {
+                g.cfl.push(e);
+            },
+            _ => {}
+        }
+        pos.push(a.nodes[e].pos);
+    }
+    if g.cfl.len == 0 || failed(g) {
+        return;
+    }
+    var tmp: i64[>..] = [];
+    sort_by_key(g.cfl, pos[..], tmp);
+    settle_run(g, a, src, 0, g.cfl.len, false);
+    if g.cfw.len > 0 {
+        error(g, g.cfw[0], "a const for whose copies the text does not hold yet");
+    }
+}
+
+// The clone of generic function f's declaration for the instance of type
+// arguments targs[first..]: each const for of it with as many copies as its
+// source has entries there.
+fn instance_decl(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, gens: hast::List, first: i64) -> i64 {
+    let d = g.fns[f].decl;
+    let mark = a.trim.len;
+    if g.cfl.len > 0 && !failed(g) {
+        let i0 = cfl_at(g, a, a.decls[d].pos);
+        let i1 = cfl_at(g, a, a.decls[d].end);
+        if i0 < i1 {
+            let lo, hi = template_env(g, a, f, gens, first);
+            let top = enter_cenv(g, g.fns[f].clo, g.fns[f].cn);
+            settle_run(g, a, src, i0, i1, true);
+            g.cenv_hi = top;
+            pop_env(g, lo, hi);
+        }
+    }
+    let c = clone_fn_decl(a, d);
+    a.trim.resize(mark);
+    return c;
+}
+
+// The first of Prog.cfl at offset pos or after it.
+fn cfl_at(g: Prog&, a: hast::Ast&, pos: i64) -> i64 {
+    var i = 0;
+    while i < g.cfl.len && a.nodes[g.cfl[i]].pos < pos {
+        i++;
+    }
+    return i;
+}
+
+// Settles the const fors cfl[i0..i1], the outermost and then, for each
+// entry of those bound, the ones its copy holds; for an instance (inst), or
+// else for the text every reader of it shares.
+fn settle_run(g: Prog&, a: hast::Ast&, src: const u8[:], i0: i64, i1: i64, inst: bool) {
+    var i = i0;
+    while i < i1 {
+        var j = i + 1;
+        while j < i1 && a.nodes[g.cfl[j]].pos < a.nodes[g.cfl[i]].end {
+            j++;
+        }
+        settle_one(g, a, src, i, j, inst);
+        i = j;
+    }
+}
+
+// Settles const for cfl[i], which holds cfl[i + 1..j].
+fn settle_one(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64, j: i64, inst: bool) {
+    let e = g.cfl[i];
+    var names = hast::List { first: 0, n: 0 };
+    var args = hast::List { first: 0, n: 0 };
+    var copies = hast::Copies { n: 0, per: 0, ids: hast::List { first: 0, n: 0 } };
+    var source = hast::Expansion.Types;
+    match a.nodes[e].e {
+        ConstFor x => {
+            names = x.names;
+            args = x.args;
+            copies = x.copies;
+            source = x.source;
+        },
+        _ => {}
+    }
+    let n = entries_known(g, a, src, source, args);
+    if n < 0 {
+        return;
+    }
+    if n > copies.n || (n < copies.n && !inst) {
+        want_copies(g, a.nodes[e].pos, n);
+    } else if n < copies.n {
+        a.trim.push(a.nodes[e].pos);
+        a.trim.push(n);
+    }
+    var at = i + 1;
+    for k in 0..copies.n {
+        if k >= n {
+            break;
+        }
+        while at < j && a.nodes[g.cfl[at]].pos < hast::copy_at(a, copies, k) {
+            at++;
+        }
+        var to = at;
+        while to < j && a.nodes[g.cfl[to]].pos < hast::copy_at(a, copies, k + 1) {
+            to++;
+        }
+        if to == at {
+            continue;
+        }
+        let sv = cf_bind(g, a, src, source, args, names, k);
+        if !forget_error(g) {
+            settle_run(g, a, src, at, to, inst);
+        }
+        cf_unbind(g, sv);
+        at = to;
+    }
+}
