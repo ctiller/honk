@@ -27,6 +27,9 @@ such a reference.
 `reference_written`: `&w` written out, of a fixed-mode enum or of a
 reference to one, where the enum's variable mode goes.
 
+`format_hook_varint`: a format taking an i64 by reference still renders a
+varint field's value, beside the formats that tell an enum's modes apart.
+
 The runner checks honkc on each backend at -O0, -O1 and -O2. With
 `--honki <honki>` it also checks that honki prints each accepted case's
 expected output, except for cases marked `honki_differs`, which name the
