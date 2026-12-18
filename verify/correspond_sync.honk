@@ -3,22 +3,22 @@
 // (honki/run/host.honk, in its order: SYNC_HOST + the member's index),
 // each atomic operation (SYNC_ATOMIC), and the run's end (SYNC_END), with
 // what each asked (Seen.asks), as the reference takes them
-// (correspond_ref_mem.honk); and the clocks and random seeds those calls
-// answer, an empty tape's (targets §5.5).
+// (correspond_ref_mem.honk), what the script answered
+// (correspond_script.honk), and its image of memory.
 //
 // An atomic operation is the prelude's (stdlib/prelude.honk): a load is
 // one atomic_get, a write (store, add, exchange, compare_exchange) is
 // atomic_written, then one atomic_get, then unless its add overflows or
 // its compare_exchange finds another value one atomic_cas (a run of one
-// thread never retries it). The x86-64 backend calls the runtime at each
-// (gs_atomic_written, gs_ir_atomic_load, gs_ir_atomic_cas). be/lower's
-// code for the IR interpreter does its atomic_get and atomic_cas inline
-// (extn.honk atomic_op): there a load and a store of an atomic global's
-// bytes are what the run does (ir_access), told apart as ir_access says.
+// thread never retries it). Both backends call the runtime at each
+// (gs_atomic_written, gs_ir_atomic_load, gs_ir_atomic_cas).
 //
-// Each image is one not produced (ITEM_NONE) until the frame maps come:
-// its v names the build (NONE_TAG, the mode and the level), so that no
-// two compiled runs' images are equal, nor one equal to the reference's.
+// The images are the machines' (correspond_cimg.honk), taken where the
+// machine stopped before the point acts (ir_shot, x64_shot) and only of the
+// points the run is to show (Syncs.from..to). A point with none has
+// ITEM_NONE. The v of an ITEM_NONE and of an ITEM_SPENT names the build
+// (NONE_TAG, the mode and the level), so that no two compiled runs' are
+// equal, nor one equal to the reference's.
 namespace corr;
 import honkc from "../honkc";
 import honkc.core.core;
@@ -26,9 +26,11 @@ import honkc.be.ir.ir;
 import honkc.be.ir.interp;
 import .demand.correspond;
 import .correspond_asks;
+import .correspond_script;
+import .correspond_cimg;
 
-let ITEM_NONE: i64 = 12;   // an image the run did not produce (harness only)
 let NONE_TAG: u64 = 0x4e4f4e4500000000;   // "NONE"
+let LOST_AT: u64 = 16;   // where in the v so named its LOST_* is
 
 // The sync point a call of the runtime function name is (SYNC_HOST + k),
 // -1 for none; atomics are sync_call's.
@@ -86,34 +88,79 @@ fn host_sync(name: const u8[:]) -> i64 {
 
 // The sync points a run passed, in order, each with where what it asked
 // starts in asks; the atomic globals (atomic_datas): their data objects,
-// their bytes [lo, hi) once the run has placed them, their keys, and
-// whether the IR's run has stored their first values; the
+// their addresses once the run has placed them, and their keys; the
 // atomic operation under way: whether a write's atomic_get is still to
 // come, and where the last write's value left is in asks (left, -1 for
-// none); on the IR where in an operation the run is (IR_*), with the
-// load held while IR_HELD; and the clocks.
+// none); the script's state and its answer at each point; and the images:
+// their items, each point's first..end and whether it has been dealt with;
+// the run is to show those of its points from..to, of at most `most`
+// items in all (one that does not fit is ITEM_NONE, and those after it).
 root struct Syncs {
     kinds: i64[>..] = [],
     starts: i64[>..] = [],
     asks: u8[>..] = [],
     datas: i64[>..] = [],
     lo: u64[>..] = [],
-    hi: u64[>..] = [],
     keys: u64[>..] = [],
-    begun: bool[>..] = [],
     in_write: bool = false,
     left: i64 = -1,
-    ir_state: i64 = 0,
-    held: u64 = 0,
-    held_v: u64 = 0,
-    clk_t: i64 = 0,
-    clk_m: i64 = 0,
+    script: Script = Script {},
+    answers: u64[>..] = [],
+    items: Item[>..] = [],
+    firsts: i64[>..] = [],
+    ends: i64[>..] = [],
+    shot: bool[>..] = [],
+    from: i64 = 0,
+    to: i64 = EVERY,
+    most: i64 = EVERY,
 }
 
-let IR_IDLE: i64 = 0;
-let IR_WRITTEN: i64 = 1;   // after atomic_written: its atomic_get's load to come
-let IR_GOT: i64 = 2;   // after that load: a cas's load and store may come
-let IR_HELD: i64 = 3;   // after a load that is the cas's, or a load of its own
+// The run stops at a sync point of this kind: what it asks comes next.
+fn point(sy: Syncs&, kind: i64) {
+    sy.kinds.push(kind);
+    sy.starts.push(sy.asks.len);
+    sy.answers.push(0);
+    sy.firsts.push(sy.items.len);
+    sy.ends.push(sy.items.len);
+    sy.shot.push(false);
+}
+
+// Whether the run's k-th sync point is one whose image it is to show.
+fn shown(sy: const Syncs&, k: i64) -> bool {
+    return k >= sy.from && k < sy.to;
+}
+
+// Whether the last point's image is still to be taken; it is dealt with now.
+fn to_shoot(sy: Syncs&) -> bool {
+    let k = sy.kinds.len - 1;
+    if k < 0 || sy.shot[k] {
+        return false;
+    }
+    sy.shot[k] = true;
+    return shown(sy, k);
+}
+
+// The image of m, stopped before its last sync point acts, if it is to be
+// shown and not taken yet (calls: false at the run's end).
+fn ir_shot(sy: Syncs&, m: ir::Machine&, calls: bool) / { ir::Ir, core::Core } {
+    if to_shoot(sy) {
+        if !ir_image(m, calls, sy.most - sy.items.len, sy.items) {
+            too_big(sy);
+        }
+        taken(sy);
+    }
+}
+
+// The last point's image is the items since it was made.
+fn taken(sy: Syncs&) {
+    sy.ends[sy.ends.len - 1] = sy.items.len;
+}
+
+// An image did not fit: it is not shown, nor any after it.
+fn too_big(sy: Syncs&) {
+    sy.items.push(Item { tag: ITEM_NONE, v: 0, used: false });
+    sy.most = 0;
+}
 
 // A call of the runtime function name on a (its arguments' bits), before
 // it is served: the sync point it is, if any, with what it asks. text is
@@ -122,9 +169,7 @@ let IR_HELD: i64 = 3;   // after a load that is the cas's, or a load of its own
 fn sync_call(sy: Syncs&, name: const u8[:], a: const u64[:], text: const u8[:], val: u64) {
     let k = host_sync(name);
     if k >= 0 {
-        ir_settle(sy);
-        sy.kinds.push(k);
-        sy.starts.push(sy.asks.len);
+        point(sy, k);
         if k == SYNC_HOST + 0 {
             ask_write(sy.asks, if name == "gs_out_bytes" || name == "gs_os_write_stdout" {
                 1
@@ -149,10 +194,8 @@ fn sync_call(sy: Syncs&, name: const u8[:], a: const u64[:], text: const u8[:], 
             }, text);
         }
     } else if name == "gs_atomic_written" {
-        ir_settle(sy);
         sy.in_write = true;
         sy.left = -1;
-        sy.ir_state = IR_WRITTEN;
     } else if name == "gs_ir_atomic_load" || name == "gs_atomic_load" {
         atomic_point(sy, a[0], val);
     } else if name == "gs_ir_atomic_cas" && val == (a[2] & low_bits(a[1])) {
@@ -192,8 +235,7 @@ fn atomic_point(sy: Syncs&, addr: u64, v: u64) {
             key = sy.keys[k];
         }
     }
-    sy.kinds.push(SYNC_ATOMIC);
-    sy.starts.push(sy.asks.len);
+    point(sy, SYNC_ATOMIC);
     let left = ask_atomic(sy.asks, sy.in_write, key, v);
     sy.left = if sy.in_write {
         left
@@ -209,71 +251,62 @@ fn atomic_left(sy: Syncs&, v: u64) {
         ask_left(sy.asks, sy.left, v);
     } else {
         // A store no write announced: a point nothing the reference does is.
-        sy.kinds.push(SYNC_ATOMIC);
-        sy.starts.push(sy.asks.len);
+        point(sy, SYNC_ATOMIC);
         let _ = ask_atomic(sy.asks, true, 0, v);
     }
     sy.left = -1;
 }
 
-// Serves a clock, a sleep or a random seed as a run with no host and an
-// empty tape answers (honki/run/platform.honk): a read advances its clock
-// by 1 ns, a sleep both by its time, and every seed is 0. The result to
-// r; whether name is one of them.
-fn clock_serve(sy: Syncs&, name: const u8[:], a: const u64[:], r: u64&) -> bool {
+// Serves a clock, a sleep or a random seed, its sync point the last, as
+// the script answers it. The result to r; whether name is one of them.
+fn script_serve(sy: Syncs&, name: const u8[:], a: const u64[:], r: u64&) -> bool {
     if name == "gs_os_time_ns" {
-        sy.clk_t = later(sy.clk_t, 1);
-        r = sy.clk_t as! u64;
+        r = script_clock(sy.script, 0) as! u64;
+    } else if name == "gs_os_clock_ns" {
+        r = script_clock(sy.script, 1) as! u64;
+    } else if name == "gs_os_sleep_ms" {
+        script_sleep(sy.script, a[0] as! i64);
         return true;
-    }
-    if name == "gs_os_clock_ns" {
-        sy.clk_m = later(sy.clk_m, 1);
-        r = sy.clk_m as! u64;
-        return true;
-    }
-    if name == "gs_os_sleep_ms" {
-        let ms = a[0] as! i64;
-        if ms > 0 {
-            let ns = if ms > 9223372036854 {
-                9223372036854775807
-            } else {
-                ms * 1000000
-            };
-            sy.clk_t = later(sy.clk_t, ns);
-            sy.clk_m = later(sy.clk_m, ns);
-        }
-        return true;
-    }
-    if name == "gs_os_random_u64" {
-        r = 0;
-        return true;
-    }
-    return false;
-}
-
-// t plus ns (at least 0), a clock's last time at most.
-fn later(t: i64, ns: i64) -> i64 {
-    return if t > 9223372036854775807 - ns {
-        9223372036854775807
+    } else if name == "gs_os_random_u64" {
+        r = script_seed();
     } else {
-        t + ns
-    };
+        return false;
+    }
+    sy.answers[sy.answers.len - 1] = r;
+    return true;
 }
 
-// s with the sync points sy recorded and the run's end, each image not
-// produced, named by mode and level.
-fn with_syncs(s: const Seen&, sy: Syncs&, mode: i64, level: i64) -> Seen {
-    ir_settle(sy);
+// s with the sync points sy recorded, the run's end the last (end_point),
+// and, where images, sy's of them; else the one item ITEM_NONE, the last
+// point's, so that no such run passes for one whose memory was compared.
+// The ITEM_NONE and ITEM_SPENT of either are named by mode and level.
+fn with_syncs(s: const Seen&, sy: Syncs&, mode: i64, level: i64, images: bool) -> Seen {
+    if sy.kinds.len == 0 || sy.kinds[sy.kinds.len - 1] != SYNC_END {
+        end_point(sy);
+    }
+    let v = NONE_TAG | (((mode << 8) | level) as! u64);
+    for j in 0..sy.items.len {
+        if sy.items[j].tag == ITEM_NONE || sy.items[j].tag == ITEM_SPENT {
+            sy.items[j].v = v | (sy.items[j].v & 3) << LOST_AT;
+        }
+    }
     var syncs: Sync[>..] = [];
     var items: Item[>..] = [];
-    let v = NONE_TAG | (((mode << 8) | level) as! u64);
     for i in 0..sy.kinds.len {
         syncs.push(Sync { kind: sy.kinds[i], first: items.len, ask: sy.starts[i] });
+        if images {
+            items.append(sy.items[sy.firsts[i]..sy.ends[i]]);
+        }
+    }
+    if !images {
         items.push(Item { tag: ITEM_NONE, v: v, used: false });
     }
-    syncs.push(Sync { kind: SYNC_END, first: items.len, ask: sy.asks.len });
-    items.push(Item { tag: ITEM_NONE, v: v, used: false });
     return Seen { end: s.end, code: s.code, outs: s.outs, trace: copy(s.trace), syncs: copy(syncs), asks: copy(sy.asks), items: copy(items) };
+}
+
+// The run has ended: its last sync point.
+fn end_point(sy: Syncs&) {
+    point(sy, SYNC_END);
 }
 
 // The data objects of the program's atomic globals, into sy.datas, with
@@ -317,80 +350,7 @@ fn atomic_datas(sy: Syncs&) / { core::Core, ir::Ir } {
     }
 }
 
-// Places sy.datas' d-th object at [lo, lo + its size), in order.
-fn atomic_place(sy: Syncs&, d: i64, lo: u64) / { ir::Ir } {
+// Places the next of sy.datas' objects at address lo.
+fn atomic_place(sy: Syncs&, lo: u64) {
     sy.lo.push(lo);
-    sy.hi.push(lo + (ir::Ir::datas()[d].size as! u64));
-    sy.begun.push(false);
-}
-
-// Before the IR interpreter steps the instruction at the top of m's
-// frames: a load or store of an atomic global's bytes, given to ir_access.
-fn ir_watch(sy: Syncs&, m: ir::Machine&) / { ir::Ir } {
-    let fr = m.frames[m.frames.len - 1];
-    let n = ir::Ir::insts()[fr.inst];
-    let load = n.op == ir::Op.Load;
-    if !load && n.op != ir::Op.Store {
-        return;
-    }
-    let addr = ir::opnd(m, fr, n, if load {
-        0
-    } else {
-        1
-    }) + (n.imm as! u64);
-    for k in 0..sy.lo.len {
-        if addr >= sy.lo[k] && addr < sy.hi[k] {
-            if !load && !sy.begun[k] && sy.kinds.len == 0 && sy.ir_state == IR_IDLE {
-                // Its first value, which gs_init_globals stores before the
-                // program starts: no operation.
-                sy.begun[k] = true;
-                return;
-            }
-            let size = (sy.hi[k] - sy.lo[k]) as! i64;
-            ir_access(sy, load, addr, if load {
-                ir::load_bytes(m, sy.lo[k], size)
-            } else {
-                ir::opnd(m, fr, n, 0) & low_bits(size as! u64)
-            });
-            return;
-        }
-    }
-}
-
-// An access of an atomic global's bytes by be/lower's inline atomic_get
-// (a load) or atomic_cas (a load, then a store if it was the value
-// expected), v what it reads or stores: an atomic operation is a load
-// alone, or atomic_written, the get's load and perhaps the cas's load and
-// store (stdlib/prelude.honk; a run of one thread never retries). A load
-// after the get's is the cas's if a store to its place follows, else an
-// operation of its own: it is held until that is known. (be/opt may merge
-// the get's load and the cas's: then the store follows the get's.)
-fn ir_access(sy: Syncs&, load: bool, addr: u64, v: u64) {
-    if load {
-        if sy.ir_state == IR_WRITTEN {
-            atomic_point(sy, addr, v);
-            sy.ir_state = IR_GOT;
-        } else if sy.ir_state == IR_GOT {
-            sy.ir_state = IR_HELD;
-            sy.held = addr;
-            sy.held_v = v;
-        } else {
-            ir_settle(sy);
-            atomic_point(sy, addr, v);
-        }
-        return;
-    }
-    if sy.ir_state == IR_HELD && addr != sy.held {
-        ir_settle(sy);
-    }
-    atomic_left(sy, v);
-    sy.ir_state = IR_IDLE;
-}
-
-// A held load not followed by its store: an operation of its own.
-fn ir_settle(sy: Syncs&) {
-    if sy.ir_state == IR_HELD {
-        atomic_point(sy, sy.held, sy.held_v);
-    }
-    sy.ir_state = IR_IDLE;
 }
