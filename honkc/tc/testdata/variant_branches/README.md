@@ -22,6 +22,8 @@ own value, and every read and copy between the two uses each one's offsets.
 
 `reference_copies*`: a reference to a variant, or a `copy` of one, where the
 enum's value goes is the value it names (§4.1), in every place a value goes.
+`reference_calls` and `reference_block_copies`: the same for a call, a block,
+an `if` or a `match` whose value is such a reference.
 
 The runner checks honkc on each backend at -O0, -O1 and -O2. With
 `--honki <honki>` it also checks that honki prints each accepted case's
