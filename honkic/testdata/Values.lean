@@ -36,3 +36,9 @@ def four : Vector (I 64) 4 := #v[i 1, i 2, i 3, i 4]
 #guard match t.fib (i 10) (i 0) with
   | .ok (r, n) => r.bv.toInt == 55 && n.bv.toInt == 177
   | .error _ => false
+
+-- a default is never a field, though one is named like it but for a `_`
+#guard is (t.«exists» (i 3) (i 4)) 705072
+#guard is (t.«initialize» t.«fun».«at») 1
+#guard is (t.«initialize» t.«fun».«end») 2
+#guard is (t.«generalizing» (i 3) (i 10) (i 20)) 33

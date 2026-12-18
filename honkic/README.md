@@ -37,7 +37,15 @@ of what it does not translate, nothing.
 It translates functions over integers, `bool`, structs, enums and arrays,
 with assignment, `if`, `match`, `while`, `for`, `assert` and calls. It
 refuses everything else. [testdata/](testdata/) holds the cases. It does
-not check the program: what `honkc` rejects may still get Lean.
+not check the program, as `honki` would: it refuses what the cases have shown
+it translates and `honki` rejects (a value of no fixed size taken from a
+place without `copy()`, or assigned whole through a reference, and a field
+of no fixed size before the last outside a root struct), but what else
+`honkc` or `honki` rejects may still get Lean.
+
+Every name of the source is written `«name»`, so that no word of Lean's is
+taken for it and the Lean's names are the source's own. The names honkic
+makes are `<stem>_<n>`, `«<f>_rec»` and `depth'`.
 
 **What its Lean would get wrong.** A value in Lean is a copy, and a function
 returns what it changed of its parameters. So it refuses (sections of the
@@ -71,8 +79,12 @@ language):
 **What it would take for something else.** Overloads and like-named
 declarations, a name of another namespace, with two qualifiers, through an
 import's alias or in a namespace inside another, a local that hides a
-declaration it reads, a field's default that names what a field is named,
-and a name such as `t_1` or `p_3_x` that it makes itself.
+declaration it reads, a field's default that names what a field is named, a
+name such as `t_1`, `p_3_x` or, beside a function `f` that calls itself,
+`f_rec`, that it makes itself, a name the Lean uses itself (`Honk`, `Array`,
+`Vector`, `Bool`, `Unit`, `Nat`, `DecidableEq`, `Repr`, `Inhabited`,
+`default`, `throw`), and a field or a variant named as Lean names a part of
+its type (`mk`, `rec`, `casesOn` and the like).
 
 **What it would leave out.** A function's contract, row or evidence, its
 demand's, an `assert` without `by { runtime_check(); }`, evidence on any
