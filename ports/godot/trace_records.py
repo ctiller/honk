@@ -47,7 +47,9 @@ operations = ("position", "move", "reparent", "visible", "z", "y-sort", "remove"
               "knot-value", "knot-offset", "knot-add", "knot-remove", "left-tangent", "right-tangent",
               "left-mode", "right-mode", "resolution", "clear-knots", "knot-count",
               "size-flags", "top-left", "margin", "minimum", "maximum", "propagate", "alignment", "vertical", "separation", "stretch-ratio",
-              "aspect-ratio", "aspect-mode", "aspect-align", "columns", "grid-gap", "last-wrap", "reverse-fill")
+              "aspect-ratio", "aspect-mode", "aspect-align", "columns", "grid-gap", "last-wrap", "reverse-fill",
+              "editor-only", "border-width", "border-color", "style-box", "style-margin", "style-thickness",
+              "style-growth", "style-color", "style-vertical", "style-bind")
 
 
 def playback_records(corpus, data):
@@ -85,6 +87,8 @@ def camera_records(frames, data, commands):
             raise AssertionError(f"missing channel flag: {frame}")
         if frame.startswith("camera reshape ") and not options & 4096:
             raise AssertionError(f"missing polygon flag: {frame}")
+        if frame.startswith(("camera style-edit ", "camera style-order ")) and (not options & 128 or not options & 65536):
+            raise AssertionError(f"missing style or control flag: {frame}")
         if frame.startswith("camera flow ") and (not options & 128 or not options & 32768):
             raise AssertionError(f"missing flow controls or line counts: {frame}")
         if frame.startswith("camera stroke ") and not options & 8192:
@@ -98,7 +102,8 @@ def camera_records(frames, data, commands):
         start = offset
         offset += struct.calcsize("<i19f" if options & 16 else "<i16f")
         offset += name_record(frame, data, offset)
-        for flag, label, fmt in ((128, "control", "<II14f"), (32768, "flow", "<II"), (32, "parallax", "<IIi10f"), (512, "sprite", "<I4f32I")):
+        for flag, label, fmt in ((128, "control", "<II14f"), (32768, "flow", "<II"),
+                                 (65536, "style", "<IiIiI12f"), (32, "parallax", "<IIi10f"), (512, "sprite", "<I4f32I")):
             if not options & flag:
                 continue
             if offset + 4 > len(data):

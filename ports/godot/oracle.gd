@@ -1,6 +1,8 @@
 # Offscreen reference for fingerprint.py. All drawing is done by Godot.
 extends SceneTree
 
+const Styles = preload("style_oracle.gd")
+
 class Batch extends Node2D:
     var commands := []
     func _draw():
@@ -315,6 +317,10 @@ func edit(file: FileAccess, items: Array, viewport: SubViewport) -> Node:
         153: node.add_theme_constant_override("h_separation" if a == 0 else "v_separation", b)
         154: node.last_wrap_alignment = a
         155: node.reverse_fill = a != 0
+        156: (node as ReferenceRect).editor_only = a != 0
+        157: (node as ReferenceRect).border_width = a * 0.25
+        158: (node as ReferenceRect).border_color = Color(a * 0.25, 0.5, 1, b * 0.25)
+        159, 160, 161, 162, 163, 164, 165: Styles.edit(node, items, op, a, b)
         _: quit(1)
     return node
 
@@ -665,6 +671,8 @@ func run():
                 trace_controls(cameras, items)
             if options & 32768:
                 trace_flows(cameras, items)
+            if options & 65536:
+                Styles.trace(cameras, items)
             if options & 32:
                 trace_parallax(cameras, items)
                 # Suspend the automatic tick while waiting for frame_post_draw.
@@ -704,7 +712,7 @@ func run():
                 p.set_process_internal(true)
         # Drop mutable resources before the next load, retaining normal
         # path-based sharing within the scene.
-        if options & (1024 | 16384):
+        if options & (1024 | 16384 | 65536):
             viewport.free()
         else:
             viewport.queue_free()
