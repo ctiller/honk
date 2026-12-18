@@ -667,6 +667,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         let qname = Ast::qualified_name(&ns, &name);
 
         let saved = self.current_generics.len();
+        let saved_by = std::mem::replace(&mut self.in_by, false);
         let generics = self.parse_generic_params();
 
         let mut params = Vec::new();
@@ -699,6 +700,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
         }
         self.expect(TType::RCurly);
+        self.in_by = saved_by;
         let end = self.prev_loc();
         self.current_generics.truncate(saved);
         self.bind_generic_names(first_type, &generics);

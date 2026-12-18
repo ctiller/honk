@@ -1,264 +1,22 @@
 // Submit opaque triangle surfaces in one pass with a shared depth buffer.
 namespace spatial;
-import .mesh_lights;
+import .mesh_surfaces;
+import .mesh_textures;
+import .mesh_environment;
 import std.graphics;
 import math;
 
-fn add_mesh(scene: canvas::SceneTree&, points: const f32[3][:], indices: const u32[:]) -> i64 / {} {
-    if indices.len == 0 {
-        return -1;
-    }
-    record_triangles(scene, points, indices)
-}
-
-let MAX_MESH_SURFACES: i64 = 256;
-
-fn surface_count(scene: const canvas::SceneTree&, mesh: i64) -> i64 / {} {
-    if mesh < 0 || mesh >= scene.meshes.len {
-        return 0;
-    }
-    scene.meshes[mesh].count
-}
-
-fn surface_index(scene: const canvas::SceneTree&, mesh: i64, surface: i64) -> i64 / {} {
-    if surface < 0 || surface >= surface_count(scene, mesh) {
-        return -1;
-    }
-    var index = (scene.meshes[mesh] by runtime_check()).first;
-    for i in 0..surface {
-        index = (scene.mesh_surfaces[index] by runtime_check()).next;
-    }
-    index
-}
-
-fn record_surface(scene: canvas::SceneTree&, mesh: i64, surface: MeshSurface) -> i64 / {} {
-    let index = scene.mesh_surfaces.len;
-    if mesh == -1 {
-        let id = scene.meshes.len;
-        scene.meshes.push(ArrayMesh { first: index, last: index, count: 1 });
-        scene.mesh_surfaces.push(surface);
-        return id;
-    }
-    if mesh < 0 || mesh >= scene.meshes.len || scene.meshes[mesh].count >= MAX_MESH_SURFACES {
-        return -1;
-    }
-    let last = scene.meshes[mesh].last;
-    (scene.mesh_surfaces[last] by runtime_check()).next = index;
-    scene.mesh_surfaces.push(surface);
-    scene.meshes[mesh].last = index;
-    scene.meshes[mesh].count += 1; by runtime_check()
-    mesh
-}
-
-fn valid_triangles(points: const f32[3][:], indices: const u32[:]) -> bool / {} {
-    if points.len == 0 || points.len > 0xffffffff || indices.len > 0xffffffff || indices.len % 3 != 0
-        || (indices.len == 0 && points.len % 3 != 0) {
-        return false;
-    }
-    for p in points {
-        for value in p {
-            if !is_finite(value) {
-                return false;
-            }
-        }
-    }
-    for i in indices {
-        if i >= points.len {
-            return false;
-        }
-    }
-    true
-}
-
-fn record_triangles(scene: canvas::SceneTree&, points: const f32[3][:], indices: const u32[:], mesh: i64 = -1) -> i64 / {} {
-    if !valid_triangles(points, indices) {
-        return -1;
-    }
-    let id = record_surface(scene, mesh, MeshSurface { compression: surface_bounds(points), first_vertex: scene.mesh_points.len, vertices: points.len,
-        first_index: scene.mesh_indices.len, indices: indices.len });
-    if id < 0 {
-        return -1;
-    }
-    scene.mesh_points.append(points);
-    scene.mesh_indices.append(indices);
-    id
-}
-
-fn set_instance(scene: canvas::SceneTree&, id: i64, instance: MeshInstance3D) -> bool / {} {
-    var n = node(scene, id);
-    let kind = SpatialKind.Mesh { settings: instance };
-    if !is_mesh(n) || !canvas::valid_spatial(scene, kind) {
-        return false;
-    }
-    if mesh_id(n) != instance.mesh {
-        (scene.branches[id] by runtime_check()).in_visibility_range = false;
-    }
-    n.kind = kind;
-    store(scene, id, n);
-    let b = scene.branches[id] by runtime_check();
-    for i in 0..b.material_count {
-        (scene.mesh_materials[b.first_material + i] by runtime_check()) = instance;
-    }
-    true
-}
-
-fn surface_instance(scene: const canvas::SceneTree&, id: i64, surface: i64) -> MeshInstance3D, bool / {} {
-    match node(scene, id).kind {
-        Mesh m => {
-            if surface < 0 || surface >= surface_count(scene, m.settings.mesh) {
-                return MeshInstance3D {}, false;
-            }
-            let b = scene.branches[id] by runtime_check();
-            if surface > 0 && surface <= b.material_count {
-                return scene.mesh_materials[b.first_material + surface - 1] by runtime_check(), true;
-            }
-            return m.settings, true;
-        },
-        _ => {
-            return MeshInstance3D {}, false;
-        },
-    }
-}
-
-// Surface zero lives on the node. Preserve the other bindings before
-// changing it, including any surfaces added since the last edit.
-fn set_surface_instance(scene: canvas::SceneTree&, id: i64, surface: i64, instance: MeshInstance3D) -> bool / {} {
-    let first, ok = surface_instance(scene, id, 0);
-    let count = surface_count(scene, instance.mesh);
-    let kind = SpatialKind.Mesh { settings: instance };
-    if !ok || first.mesh != instance.mesh || surface < 0 || surface >= count || !canvas::valid_spatial(scene, kind) {
-        return false;
-    }
-    let b = scene.branches[id] by runtime_check();
-    var start = b.first_material;
-    if b.material_count < count - 1 {
-        start = scene.mesh_materials.len;
-        for i in 1..count {
-            let current, valid = surface_instance(scene, id, i);
-            scene.mesh_materials.push(current);
-        }
-        (scene.branches[id] by runtime_check()).first_material = start;
-        (scene.branches[id] by runtime_check()).material_count = count - 1 by runtime_check();
-    }
-    if surface == 0 {
-        var n = node(scene, id);
-        n.kind = kind;
-        store(scene, id, n);
-    } else {
-        (scene.mesh_materials[start + surface - 1] by runtime_check()) = instance;
-    }
-    true
-}
-
-// Resolve mobile RGB10 once per solid instance or per textured
-// fragment. The two observed conversion profiles
-// keep four or eight fractional bits after scaling by 1024. Mobile stores
-// half the luminance. Approximate 1023/1024 by subtracting the coarse
-// high bits, then round to the nearest code, breaking ties downward.
-verified(abortfree) fn mobile_code(linear: f32, coarse: bool) -> u32 / {} {
-    var units = (linear * 131072.0f32) as! u32;
-    if coarse {
-        units = units & 0xfffffff0u32;
-    }
-    // Each integer here fits in binary32. Scaling by powers of two
-    // is exact and available on both the host and shader targets.
-    let scaled: f32 = units;
-    let high = (scaled * 0.00048828125f32) as! u32;
-    let rounded: f32 = units - high * 2u32 + 127u32;
-    (rounded * 0.00390625f32) as! u32
-}
-
-fn mobile_channel(value: f32, precision: ColorPrecision) -> f32 / { canvas::ColorMath } {
-    let linear = canvas::half_coord(canvas::gradient_linear(value));
-    let packed = mobile_code(linear, precision == ColorPrecision.Fraction4);
-    return canvas::gradient_srgb(packed / 511.5f32);
-}
-
-// The Iris Xe sampler expands sRGB8 to ten bits. Its linear values
-// match a 14-bit table expanded to UNORM16, with one measured
-// exception at the last code in the linear segment.
-fn sampler_linear(code: u32) -> f32 / { canvas::ColorMath } {
-    let expanded = (code << 2u32) | (code >> 6u32);
-    let linear = canvas::gradient_linear(expanded / 1023.0f32);
-    let entry = if code == 10u32 {
-        49u32
-    } else {
-        (linear * 16383.0f32 + 0.5f32) as! u32
-    };
-    ((entry << 2u32) | (entry >> 12u32)) / 65535.0f32
-}
-
-// Encode mobile RGB10 and decode vertex and sampler sRGB8.
-// The table is shared across the entire draw.
-fn color_table(batch: SurfaceBatch&) -> bool / { canvas::ColorMath } {
-    if batch.table < 0 {
-        if batch.data.len > 8388608 - 513 {
-            return false;
-        }
-        batch.table = batch.data.len;
-        for code in 0..513 {
-            let value = canvas::gradient_srgb(code / 511.5f32);
-            let linear = canvas::gradient_linear(min(code, 255) / 255.0f32);
-            let sampled = if code < 256 {
-                sampler_linear(code as! u32)
-            } else {
-                0.0f32
-            };
-            batch.data.push([value, linear, sampled, 0]);
-        }
-    }
-    true
-}
-
-fn albedo_channel(batch: const SurfaceBatch&, value: f32, precision: ColorPrecision) -> f32 / { canvas::ColorMath } {
-    let code = (value * 255.0f32 + 0.5f32) as! u32;
-    if batch.table < 0 || value != code / 255.0f32 {
-        return canvas::gradient_linear(value);
-    }
-    let row = batch.data[batch.table + code] by runtime_check();
-    if precision == ColorPrecision.Fraction8 {
-        row[2]
-    } else {
-        row[1]
-    }
-}
-
-fn albedo_offset(scene: const canvas::SceneTree&, batch: SurfaceBatch&, id: i64, precision: ColorPrecision) -> i64 / { canvas::ColorMath } {
-    batch.textures.resize(scene.textures.len, -1) by runtime_check();
-    let previous = batch.textures[id] by runtime_check();
-    if previous >= 0 {
-        return previous;
-    }
-    let texture = scene.textures[id] by runtime_check();
-    let d = scene.drawings[texture.drawing] by runtime_check();
-    let pixels = scene.texels[d.texel..d.texel_end] by runtime_check();
-    let start = batch.data.len;
-    if pixels.len > 8388608 - start || texture.image[1] as u64 * texture.image[2] != pixels.len as! u64 {
-        return -1;
-    }
-    for c in pixels {
-        for v in c {
-            if !(v >= 0 && v <= 1) {
-                return -1;
-            }
-        }
-        let r = albedo_channel(batch, c[0], precision);
-        let g = albedo_channel(batch, c[1], precision);
-        let b = albedo_channel(batch, c[2], precision);
-        batch.data.push([r, g, b, 1]);
-    }
-    (batch.textures[id] by runtime_check()) = start;
-    start
+fn column_lengths(b: Basis) -> f32[3] / { canvas::TransformMath } {
+    [canvas::TransformMath::sqrt(dot(b.x, b.x)), canvas::TransformMath::sqrt(dot(b.y, b.y)),
+        canvas::TransformMath::sqrt(dot(b.z, b.z))]
 }
 
 // RenderGeometryInstanceBase::set_transform compares absolute column
 // lengths, even when a scaled parent and rotated child introduce shear.
 fn non_uniform_scale(b: Basis) -> bool / { canvas::TransformMath } {
-    let x = canvas::TransformMath::sqrt(dot(b.x, b.x));
-    let y = canvas::TransformMath::sqrt(dot(b.y, b.y));
-    let z = canvas::TransformMath::sqrt(dot(b.z, b.z));
-    let largest = max(x, max(y, z));
-    let smallest = min(x, min(y, z));
+    let s = column_lengths(b);
+    let largest = max(s[0], max(s[1], s[2]));
+    let smallest = min(s[0], min(s[1], s[2]));
     largest > 0 && (smallest / largest) as f64 < 0.999
 }
 
@@ -311,18 +69,89 @@ fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
             }
         }
     }
-    let varying = lit || image.texture >= 0 || instance.vertex_color_use_as_albedo || instance.albedo_is_linear;
+    let detail = instance.maps.detail;
+    let fog = batch.fog.enabled && !instance.disable_fog;
+    let varying = fog || lit || image.texture >= 0 || instance.vertex_color_use_as_albedo || instance.albedo_is_linear || detail.enabled;
+    let map = instance.emission_map;
+    let mapped = lit && map.texture >= 0;
+    let maps = instance.maps;
+    let normal_mapped = lit && has_normal_map(maps);
+    var normal_image: f32[4] = [0; 4];
+    if normal_mapped {
+        let row, ok = map_row(scene, batch, ChannelMap { texture: maps.normal_texture }, precision);
+        if !ok {
+            return -1;
+        }
+        normal_image = [row[0], row[1], row[2], maps.normal_scale];
+        if !maps.normal_enabled && maps.normal_texture < 0 {
+            // Detail alone starts at exactly 0.5, distinct from the
+            // default RGBA8 texture of an enabled normal map.
+            normal_image = [0, 0, -1, 1];
+        }
+    }
+    let channels = lit && (maps.roughness.texture >= 0 || maps.metallic.texture >= 0 || maps.ao.texture >= 0);
+    var descriptors: f32[4][3] = [[0; 4]; 3];
+    if channels {
+        for source, i in [maps.roughness, maps.metallic, maps.ao] {
+            let row, ok = map_row(scene, batch, source, precision);
+            if !ok {
+                return -1;
+            }
+            descriptors[i] = row;
+        }
+    }
     var offset = 0;
+    var emission_offset = 0;
     if varying {
         if !color_table(batch) {
             return -1;
         }
         if image.texture >= 0 {
-            offset = albedo_offset(scene, batch, image.texture, precision);
+            offset = material_texture_offset(scene, batch, image.texture, precision, true);
         }
-        if offset < 0 {
+        if mapped {
+            emission_offset = material_texture_offset(scene, batch, map.texture, precision, true);
+        }
+        if offset < 0 || emission_offset < 0 {
             return -1;
         }
+    }
+    var detail_rows: f32[4][3] = [[0; 4]; 3];
+    if detail.enabled {
+        for id, i in [detail.albedo, detail.normal, detail.mask] {
+            let row, ok = map_row(scene, batch, ChannelMap { texture: id }, precision, i == 0);
+            if !ok {
+                return -1;
+            }
+            detail_rows[i] = row;
+        }
+        detail_rows[0][3] = match detail.blend {
+            Mix => 0.0f32,
+            Add => 1.0f32,
+            Subtract => 2.0f32,
+            Multiply => 3.0f32,
+        };
+    }
+    let coat = lit && maps.clearcoat.enabled;
+    let dark: f32[3] = [0; 3];
+    let ambient = lit && !instance.disable_ambient_light && batch.ambient != dark;
+    var coat_image: f32[4] = [0; 4];
+    if coat {
+        let row, ok = map_row(scene, batch, ChannelMap { texture: maps.clearcoat.texture }, precision);
+        if !ok {
+            return -1;
+        }
+        coat_image = [row[0], row[1], row[2], maps.clearcoat.strength];
+    }
+    let rim = lit && maps.rim.enabled;
+    let backlight = lit && maps.backlight.enabled;
+    var terms: f32[4][3] = [[0; 4]; 3];
+    if rim || backlight {
+        let values, ok = rim_backlight_rows(scene, batch, maps, precision);
+        if !ok {
+            return -1;
+        }
+        terms = values;
     }
     let rows = if lit {
         11 + (lights.count + 3) / 4 by runtime_check()
@@ -331,13 +160,76 @@ fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
     } else {
         4
     };
-    let extra = if compression.enabled {
+    var extra = if compression.enabled {
         3
     } else {
         0
     };
+    let vertex = instance.vertex;
+    if ambient {
+        extra += 1; by runtime_check()
+    }
+    if coat {
+        extra += 2; by runtime_check()
+    }
+    if rim || backlight {
+        extra += 3; by runtime_check()
+    }
+    if mapped || channels || (detail.enabled && lit) {
+        extra += 2; by runtime_check()
+    }
+    if detail.enabled {
+        extra += if lit {
+            3
+        } else {
+            4
+        }; by runtime_check()
+    }
+    if channels {
+        extra += 4; by runtime_check()
+    }
+    if normal_mapped {
+        extra += 1; by runtime_check()
+    }
+    if uses_vertex_options(vertex) {
+        extra += 2; by runtime_check()
+    }
     if batch.data.len > 8388608 - rows - extra {
         return -1;
+    }
+    if uses_vertex_options(vertex) {
+        let scale: f32[3] = if vertex.keep_scale && vertex.billboard != Billboard.Disabled {
+            column_lengths(model.basis)
+        } else {
+            [1.0f32; 3]
+        };
+        let mode: f32 = match vertex.billboard {
+            Disabled => 0.0f32,
+            Enabled => 1.0f32,
+            FixedY => 2.0f32,
+            Particles => 3.0f32,
+        };
+        let grow = if vertex.grow {
+            vertex.grow_amount
+        } else {
+            0.0f32
+        };
+        let fixed: f32 = if vertex.fixed_size {
+            1.0f32
+        } else {
+            0.0f32
+        };
+        let atlas = vertex.billboard == Billboard.Particles;
+        batch.data.push([scale[0], scale[1], scale[2], mode]);
+        batch.data.push([grow, if atlas {
+            vertex.h_frames
+        } else {
+            1
+        }, if atlas {
+            vertex.v_frames
+        } else {
+            1
+        }, fixed]);
     }
     // The high bit of the vertex slot marks three preceding decode rows.
     if compression.enabled {
@@ -349,7 +241,11 @@ fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
     }
     let slot = batch.data.len;
     let transform = compose(view, model);
-    let b = transform.basis;
+    let b = if vertex.billboard == Billboard.Disabled {
+        transform.basis
+    } else {
+        view.basis
+    };
     for i in 0..3 {
         batch.data.push([b.x[i], b.y[i], b.z[i], transform.origin[i]]);
     }
@@ -360,14 +256,53 @@ fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
         var mode: u32 = 0;
         if image.texture >= 0 {
             extent = (scene.textures[image.texture] by runtime_check()).image;
-            mode = if image.linear {
-                2u32
-            } else {
-                1u32
-            };
-            if image.repeat {
-                mode = mode | 4u32;
+            mode = 1u32;
+        }
+        if image.linear {
+            mode = mode | 2u32;
+        }
+        if image.repeat {
+            mode = mode | 4u32;
+        }
+        if mapped {
+            mode = mode | 512u32;
+            if map.operation == EmissionOperator.Multiply {
+                mode = mode | 1024u32;
             }
+            if map.on_uv2 {
+                mode = mode | 2048u32;
+            }
+        }
+        if channels {
+            mode = mode | 8192u32;
+            if maps.ao_on_uv2 {
+                mode = mode | 16384u32;
+            }
+        }
+        if normal_mapped {
+            mode = mode | 32768u32;
+        }
+        if rim {
+            mode = mode | 131072u32;
+        }
+        if backlight {
+            mode = mode | 262144u32;
+        }
+        if coat {
+            mode = mode | 524288u32;
+        }
+        if fog {
+            mode = mode | 2097152u32;
+        }
+        if ambient {
+            mode = mode | 1048576u32;
+        }
+        // The UV2 detail layer enables the shared secondary transform.
+        if detail.enabled {
+            mode = mode | 65536u32;
+        }
+        if map.detail_uv2 && (detail.enabled || (mode & 18432u32) != 0u32) {
+            mode = mode | 4096u32;
         }
         if instance.vertex_color_use_as_albedo {
             mode = mode | 32u32;
@@ -393,12 +328,50 @@ fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
         batch.data.push([image.scale[0], image.scale[1], image.offset[0], image.offset[1]]);
         batch.data.push([offset, extent[1], extent[2], mode]);
         if lit {
-            let e = linear_rgb(instance.emission, instance.emission_energy);
+            // The shader applies energy after combining both colors.
+            // A missing emission sampler reads black in Godot.
+            let energy = if mapped {
+                1.0f32
+            } else if map.operation == EmissionOperator.Multiply {
+                0.0f32
+            } else {
+                instance.emission_energy
+            };
+            let e = linear_rgb(instance.emission, energy);
             batch.data.push([e[0], e[1], e[2], lights.count]);
             for row in [normal_rows.x, normal_rows.y, normal_rows.z] {
                 batch.data.push([row[0], row[1], row[2], 0]);
             }
             batch.data.push(material_row(instance));
+            if mapped || channels || detail.enabled {
+                var emission: f32[4] = [0; 4];
+                if mapped {
+                    let size = (scene.textures[map.texture] by runtime_check()).image;
+                    emission = [emission_offset, size[1], size[2], instance.emission_energy];
+                }
+                batch.data.push(emission);
+                batch.data.push([map.scale[0], map.scale[1], map.offset[0], map.offset[1]]);
+            }
+            if channels {
+                batch.data.append(descriptors);
+                batch.data.push([maps.ao_light_affect, 0, 0, 0]);
+            }
+            if normal_mapped {
+                batch.data.push(normal_image);
+            }
+            if detail.enabled {
+                batch.data.append(detail_rows);
+            }
+            if rim || backlight {
+                batch.data.append(terms);
+            }
+            if coat {
+                batch.data.push(coat_image);
+                batch.data.push([maps.clearcoat.roughness, 0, 0, 0]);
+            }
+            if ambient {
+                batch.data.push([batch.ambient[0], batch.ambient[1], batch.ambient[2], 0]);
+            }
             var first = 0;
             while first < lights.count {
                 var addresses: f32[4] = [0; 4];
@@ -408,6 +381,9 @@ fn append_instance(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
                 batch.data.push(addresses);
                 first += 4; by runtime_check()
             }
+        } else if detail.enabled {
+            batch.data.append(detail_rows);
+            batch.data.push([map.scale[0], map.scale[1], map.offset[0], map.offset[1]]);
         }
     }
     slot
@@ -424,15 +400,21 @@ fn append_surface(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instanc
     append_geometry(scene, batch, instance, model, view, precision, scene.mesh_surfaces[index] by runtime_check(), lights)
 }
 
-fn vertex_normal(scene: const canvas::SceneTree&, mesh: MeshSurface, i: i64) -> f32[3] / { canvas::TransformMath } {
+fn vertex_frame(scene: const canvas::SceneTree&, mesh: MeshSurface, i: i64, mapped: bool) -> f32[3], f32[4] / { canvas::TransformMath } {
     let index = mesh.first_attribute + i by runtime_check();
     if mesh.compression.enabled {
         let p = scene.mesh_positions16[mesh.first_vertex + i] by runtime_check();
         let axis = scene.mesh_axes[index] by runtime_check();
         let n, t = expand_frame(decode_direction(unpack_pair(axis)), p[3]);
-        return n;
+        return n, t;
     }
-    decode_direction(unpack_pair((scene.mesh_attributes[index] by runtime_check()).normal))
+    let attr = scene.mesh_attributes[index] by runtime_check();
+    let tangent: f32[4] = if mapped {
+        unpack_tangent(attr.tangent)
+    } else {
+        [0; 4]
+    };
+    return decode_direction(unpack_pair(attr.normal)), tangent;
 }
 
 fn append_geometry(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instance: MeshInstance3D,
@@ -440,7 +422,9 @@ fn append_geometry(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
     lights: LightList) -> bool / { canvas::ColorMath, canvas::TransformMath } {
     let both = instance.cull == CullMode.Disabled;
     let lit = instance.shading != Shading.Unshaded;
-    if lit && !mesh.has_normal {
+    let growing = instance.vertex.grow && instance.vertex.grow_amount != 0;
+    let mapped = lit && has_normal_map(instance.maps);
+    if (lit || growing) && !mesh.has_normal {
         return false;
     }
     let back_offset = if lit && both {
@@ -471,11 +455,18 @@ fn append_geometry(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
     // check still uses screen-space winding before that switch.
     let mirrored = (determinant(model.basis) < 0) != (determinant(view.basis) < 0);
     let reverse = !both && (mirrored != (instance.cull == CullMode.Front));
-    let vertex_slot = if mesh.compression.enabled {
+    var vertex_slot = if mesh.compression.enabled {
         (slot as! u32) | 0x80000000u32
     } else {
         slot as! u32
     };
+    let flip_normal = lit && reverse && instance.cull == CullMode.Front;
+    if uses_vertex_options(instance.vertex) {
+        vertex_slot = vertex_slot | 0x20000000u32;
+        if flip_normal && growing {
+            vertex_slot = vertex_slot | 0x10000000u32;
+        }
+    }
     for i in 0..mesh.vertices {
         let index = mesh.first_vertex + i by runtime_check();
         let p = if mesh.compression.enabled {
@@ -491,23 +482,40 @@ fn append_geometry(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
                 (scene.mesh_attributes[mesh.first_attribute + i] by runtime_check()).uv
             };
         }
+        var uv2: f32[2] = [0; 2];
+        if mesh.first_uv2 >= 0 {
+            uv2 = if mesh.compression.enabled {
+                normalized_uv(scene.mesh_uv16[mesh.first_uv2 + i] by runtime_check())
+            } else {
+                scene.mesh_uv2[mesh.first_uv2 + i] by runtime_check()
+            };
+        }
         var color: u8[4] = [255; 4];
         if mesh.first_color >= 0 {
             color = scene.mesh_colors[mesh.first_color + i] by runtime_check();
         }
         var normal: f32[3] = [0; 3];
-        if lit {
-            normal = vertex_normal(scene, mesh, i);
-            if reverse && instance.cull == CullMode.Front {
+        var tangent: f32[4] = [0; 4];
+        if lit || growing {
+            let n, t = vertex_frame(scene, mesh, i, mapped);
+            normal = n;
+            tangent = t;
+            if flip_normal {
                 normal = mul(normal, -1);
+                tangent[3] = -tangent[3];
             }
         }
-        batch.vertices.push(MeshVertex { point: p, slot: vertex_slot, uv: uv, color: color, normal: normal });
+        batch.vertices.push(MeshVertex { point: p, slot: vertex_slot, uv: uv, color: color, normal: normal, uv2: uv2, tangent: tangent });
     }
     // Front and back copies use one clockwise pipeline.
     for i in 0..back_offset {
         var back = batch.vertices[base + i] by runtime_check();
         back.normal = mul(back.normal, -1);
+        // Godot reverses the geometric normal after forming the binormal.
+        back.tangent[3] = -back.tangent[3];
+        if growing {
+            back.slot = back.slot | 0x10000000u32;
+        }
         batch.vertices.push(back);
     }
     let first_index = batch.indices.len;
@@ -532,8 +540,8 @@ fn append_geometry(scene: const canvas::SceneTree&, batch: SurfaceBatch&, instan
             batch.indices.append([a + shift, c + shift, b + shift]);
         }
     }
-    if lit && instance.roughness < 1 && lights.count != 0 {
-        return prepare_gradients(batch, first_index, slot, mesh.compression);
+    if lit && (instance.roughness < 1 || instance.maps.roughness.texture >= 0) && lights.count != 0 {
+        return prepare_gradients(batch, first_index, slot, mesh.compression, mapped);
     }
     true
 }
@@ -543,41 +551,65 @@ fn clip_column(v: f32[4]) -> f32[4] / {} {
     [v[0], -v[1], (v[3] - v[2]) * 0.5f32, v[3]]
 }
 
-fn render_scene(shaders: canvas::Shaders, scene: canvas::SceneTree&, width: u32, height: u32,
-    pixels: append u8[>..]&, precision: ColorPrecision = ColorPrecision.Fraction8)
+fn render_view(state: RenderState&, shaders: canvas::Shaders, scene: canvas::SceneTree&, width: u32, height: u32,
+    pixels: append u8[>..]&, precision: ColorPrecision = ColorPrecision.Fraction8,
+    transparent: bool = true, clear_color: f32[3] = [0.3; 3])
     -> graphics::Outcome / { canvas::TransformMath, canvas::ColorMath, LensMath, graphics::Graphics } {
     if !graphics::valid_extent(graphics::Draw { width: width, height: height }) {
         return graphics::Outcome { status: graphics::Status.InvalidExtent };
     }
+    if !valid_rgb(clear_color) {
+        return graphics::Outcome { status: graphics::Status.InvalidGeometry };
+    }
     var batch = SurfaceBatch {};
+    var next = state.fog_clear;
+    var clear = view_lighting(FlatEnvironment {}, transparent, clear_color, precision, state.fog_clear).clear;
     var projection = Projection {};
-    if current_camera(scene) >= 0 {
+    update_mesh_index(scene);
+    let eye = current_camera(scene);
+    if eye >= 0 {
         let viewport: f32[2] = [width, height];
-        let camera, ok = current_view(scene, viewport);
+        let camera, ok = camera_view(scene, eye, viewport, true);
         let view, invertible = affine_inverse(camera.transform);
         let camera_mask = camera.camera.cull_mask;
-        if !ok || !invertible || !collect_lights(scene, batch, view, precision, camera) {
+        var graph = VisibilityGraph {};
+        if !ok || !invertible {
             return graphics::Outcome { status: graphics::Status.InvalidGeometry };
         }
         let m = camera.projection;
+        let env = view_environment(scene, camera.camera);
+        batch.fog = env.fog;
+        batch.camera = camera.transform;
+        batch.z_far = camera.camera.z_far;
+        let lighting = view_lighting(env, transparent, clear_color, precision, state.fog_clear);
+        if !collect_view_lights(scene, batch, view, precision, camera, graph) {
+            return graphics::Outcome { status: graphics::Status.InvalidGeometry };
+        }
+        next = lighting.next_clear;
+        clear = lighting.clear;
+        batch.ambient = lighting.ambient;
         projection = Projection { x: clip_column(m.x), y: clip_column(m.y), z: clip_column(m.z), w: clip_column(m.w) };
         batch.projection = projection;
         batch.viewport = viewport;
+        if !transparent && batch.sky_suns > 0 && env.fog.sky > 0 && !append_fog_sky(batch, lighting) {
+            return graphics::Outcome { status: graphics::Status.InvalidGeometry };
+        }
         var id = 0;
         while id >= 0 {
             let n = node(scene, id);
             match n.kind {
                 Mesh obj => {
-                    if obj.settings.mesh >= 0 && (n.layers & camera_mask) != 0u32 && is_visible_in_tree(scene, id) {
-                        let model = global_transform(scene, id);
+                    if obj.settings.mesh >= 0 && is_visible_in_tree(scene, id) {
                         let mesh = scene.meshes[obj.settings.mesh] by runtime_check();
-                        if mesh_in_range(scene, id, n.visibility_range, mesh, model, camera) {
-                            let lights = paired_lights(scene, mesh, model, n.layers, batch.lights);
+                        let indexed = (scene.branches[id] by runtime_check()).indexed_mesh;
+                        if indexed.present && (n.layers & camera_mask) != 0u32
+                            && mesh_in_range(scene, id, n.visibility_range, indexed.bounds, camera, graph) {
+                            let lights = lights_in_bounds(indexed.bounds, n.layers, batch.lights);
                             var index = mesh.first;
                             for surface in 0..mesh.count {
                                 let geometry = scene.mesh_surfaces[index] by runtime_check();
                                 let settings, valid = surface_instance(scene, id, surface);
-                                if !valid || !append_geometry(scene, batch, settings, model, view, precision, geometry, lights) {
+                                if !valid || !append_geometry(scene, batch, settings, indexed.model, view, precision, geometry, lights) {
                                     return graphics::Outcome { status: graphics::Status.InvalidGeometry };
                                 }
                                 index = geometry.next;
@@ -599,13 +631,31 @@ fn render_scene(shaders: canvas::Shaders, scene: canvas::SceneTree&, width: u32,
         graphics::VertexAttribute { location: 2, offset: 16, format: graphics::VertexFormat.Float2 },
         graphics::VertexAttribute { location: 3, offset: 24, format: graphics::VertexFormat.Rgba8Unorm },
         graphics::VertexAttribute { location: 4, offset: 28, format: graphics::VertexFormat.Float3 },
+        graphics::VertexAttribute { location: 5, offset: 40, format: graphics::VertexFormat.Float2 },
+        graphics::VertexAttribute { location: 6, offset: 48, format: graphics::VertexFormat.Float4 },
     ];
-    let vertices = graphics::VertexStream { data: bytes_of(batch.vertices), stride: 40, attributes: attributes };
+    let vertices = graphics::VertexStream { data: bytes_of(batch.vertices), stride: 64, attributes: attributes };
     let indices = graphics::IndexStream { data: bytes_of(batch.indices), format: graphics::IndexFormat.Uint32 };
     let params = [projection];
-    let draw = graphics::Draw { width: width, height: height,
+    let draw = graphics::Draw { width: width, height: height, clear: clear,
         geometry: graphics::Geometry.Indexed { vertices: vertices, indices: indices, count: batch.indices.len as! u32 },
         push_constants: bytes_of(params), storage: graphics::Storage.Read { binding: 3, data: bytes_of(batch.data) },
         depth: graphics::Depth.Reverse, cull: graphics::Cull.Back };
-    graphics::draw(shaders.vertex, shaders.fragment, draw, pixels)
+    let result = graphics::draw(shaders.vertex, shaders.fragment, draw, pixels);
+    if result.status == graphics::Status.Ok {
+        state.fog_clear = next;
+    }
+    result
+}
+
+// One scene per renderer by default. Use render_view with a shared
+// state when drawing multiple scene trees on the same renderer.
+fn render_scene(shaders: canvas::Shaders, scene: canvas::SceneTree&, width: u32, height: u32,
+    pixels: append u8[>..]&, precision: ColorPrecision = ColorPrecision.Fraction8,
+    transparent: bool = true, clear_color: f32[3] = [0.3; 3])
+    -> graphics::Outcome / { canvas::TransformMath, canvas::ColorMath, LensMath, graphics::Graphics } {
+    var state = scene.render_state;
+    let result = render_view(state, shaders, scene, width, height, pixels, precision, transparent, clear_color);
+    scene.render_state = state;
+    result
 }

@@ -1,0 +1,236 @@
+// 32-bit integer division and remainder by constants (magic.honk's
+// I32 companion). For positive non-power-of-two c < 2^31:
+//   * signed: with W = 2^(32 + s), m = ceil(W / c) < 2^32, e = m * c - W,
+//     when (floor(2^31 / c) + 1) * e < m, 64-bit signed multiply n * m
+//     never overflows (|n * m| <= 2^31 * (2^32 - 1) < 2^63) and
+//     ireduce.i32(sshr.i64(sextend.i64(n) * m, 32 + s)) + ushr.i32(n, 31)
+//     equals trunc(n / c) for every i32 n.
+//   * unsigned: with W = 2^(32 + s), m = ceil(W / c) < 2^32, e = m * c - W,
+//     when (floor((2^32 - 1) / c) + 1) * e < m, 64-bit unsigned multiply
+//     n * m never overflows ((2^32 - 1)^2 < 2^64) and
+//     ireduce.i32(ushr.i64(uextend.i64(n) * m, 32 + s))
+//     equals floor(n / c) for every u32 n.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import .fold;
+import .divs;
+import .magic;
+
+// Whether c is a 32-bit divisor magic_32 handles: [3, 2^31 - 1], not a
+// power of two.
+fn magic_divisor32(c: i64) -> bool {
+    return c >= 3 && c < (1 << 31) && (c & (c - 1)) != 0;
+}
+
+// Whether (m, s) satisfies the exact signed I32 bound for c (3 <= c < 2^31,
+// not a power of two). All products fit in u64 without overflow.
+fn smagic32_bound(m: u64, s: i64, c: u64) -> bool {
+    let lim32: u64 = (1 as u64) << 32;
+    let lim31: u64 = (1 as u64) << 31;
+    if s < 0 || s > 31 || c < 3 || c >= lim31 || (c & (c - 1)) == 0 || m == 0 || m >= lim32 {
+        return false;
+    }
+    let w: u64 = (1 as u64) << ((32 + s) as! u64);
+    let prod = m * c;
+    if prod <= w {
+        return false;
+    }
+    let e = prod - w;
+    let qmax = lim31 / c;
+    return (qmax + 1) * e < m;
+}
+
+// Whether (m, s) satisfies the exact unsigned I32 bound for c (3 <= c < 2^31,
+// not a power of two). All products fit in u64 without overflow.
+fn umagic32_bound(m: u64, s: i64, c: u64) -> bool {
+    let lim32: u64 = (1 as u64) << 32;
+    let lim31: u64 = (1 as u64) << 31;
+    if s < 0 || s > 31 || c < 3 || c >= lim31 || (c & (c - 1)) == 0 || m == 0 || m >= lim32 {
+        return false;
+    }
+    let w: u64 = (1 as u64) << ((32 + s) as! u64);
+    let prod = m * c;
+    if prod <= w {
+        return false;
+    }
+    let e = prod - w;
+    let qmax = (lim32 - 1) / c;
+    return (qmax + 1) * e < m;
+}
+
+// Finds the smallest shift s in [0, 31] with m < 2^32 satisfying the
+// signed (or unsigned) 32-bit bound; returns (0, -1) if none exists.
+fn magic32_for(c: u64, signed: bool) -> u64, i64 {
+    let lim32: u64 = (1 as u64) << 32;
+    for s in 0..32 {
+        let w: u64 = (1 as u64) << ((32 + s) as! u64);
+        let m = (w + c - 1) / c;
+        if m >= lim32 {
+            break;
+        }
+        let ok = if signed {
+            smagic32_bound(m, s, c)
+        } else {
+            umagic32_bound(m, s, c)
+        };
+        if ok {
+            return m, s;
+        }
+    }
+    return 0, -1;
+}
+
+// A new instruction op of type ty over args, inserted before instruction i
+// of block b (prev: its predecessor, -1 if none); returns its result.
+fn op_before_ty(b: i64, i: i64, prev: i64, op: ir::Op, ty: be::Ty, args: const i64[:]) -> i64 / { ir::Ir } {
+    let term = ir::Ir::blocks()[b].last;
+    ir::switch_to(b);
+    let v = ir::inst1(op, ty, args);
+    let ni = ir::Ir::values()[v].at;
+    ir::Ir::blocks()[b].last = term;
+    ir::Ir::insts()[term].next = -1;
+    ir::Ir::insts()[ni].next = i;
+    if prev < 0 {
+        ir::Ir::blocks()[b].first = ni;
+    } else {
+        ir::Ir::insts()[prev].next = ni;
+    }
+    return v;
+}
+
+// Emits the signed I32 quotient sequence before i; returns (Iadd, qr, sg).
+fn squotient32(b: i64, i: i64, prev: i64[1]&, x: i64, m: u64, s: i64, brk: bool) -> ir::Op, i64, i64 / { ir::Ir } {
+    let mm = if brk {
+        m + 1
+    } else {
+        m
+    };
+    let ea: i64[1] = [x];
+    let se = op_before_ty(b, i, prev[0], ir::Op.Sextend, be::Ty.I64, ea);
+    prev[0] = ir::Ir::values()[se].at;
+    let km = const_before(b, i, prev[0], be::Ty.I64, mm as! i64);
+    prev[0] = ir::Ir::values()[km].at;
+    let ma: i64[2] = [se, km];
+    let p = op_before_ty(b, i, prev[0], ir::Op.Imul, be::Ty.I64, ma);
+    prev[0] = ir::Ir::values()[p].at;
+    let ks = const_before(b, i, prev[0], be::Ty.I64, 32 + s);
+    prev[0] = ir::Ir::values()[ks].at;
+    let sa: i64[2] = [p, ks];
+    let sh = op_before_ty(b, i, prev[0], ir::Op.Sshr, be::Ty.I64, sa);
+    prev[0] = ir::Ir::values()[sh].at;
+    let ra: i64[1] = [sh];
+    let qr = op_before_ty(b, i, prev[0], ir::Op.Ireduce, be::Ty.I32, ra);
+    prev[0] = ir::Ir::values()[qr].at;
+    let k31 = const_before(b, i, prev[0], be::Ty.I32, 31);
+    prev[0] = ir::Ir::values()[k31].at;
+    let ga: i64[2] = [x, k31];
+    let sg = op_before_ty(b, i, prev[0], ir::Op.Ushr, be::Ty.I32, ga);
+    prev[0] = ir::Ir::values()[sg].at;
+    return ir::Op.Iadd, qr, sg;
+}
+
+// Emits the unsigned I32 quotient sequence before i; returns (Ireduce, sh, -1).
+fn uquotient32(b: i64, i: i64, prev: i64[1]&, x: i64, m: u64, s: i64, brk: bool) -> ir::Op, i64, i64 / { ir::Ir } {
+    let mm = if brk {
+        m + 1
+    } else {
+        m
+    };
+    let ea: i64[1] = [x];
+    let ue = op_before_ty(b, i, prev[0], ir::Op.Uextend, be::Ty.I64, ea);
+    prev[0] = ir::Ir::values()[ue].at;
+    let km = const_before(b, i, prev[0], be::Ty.I64, mm as! i64);
+    prev[0] = ir::Ir::values()[km].at;
+    let ma: i64[2] = [ue, km];
+    let p = op_before_ty(b, i, prev[0], ir::Op.Imul, be::Ty.I64, ma);
+    prev[0] = ir::Ir::values()[p].at;
+    let ks = const_before(b, i, prev[0], be::Ty.I64, 32 + s);
+    prev[0] = ir::Ir::values()[ks].at;
+    let sa: i64[2] = [p, ks];
+    let sh = op_before_ty(b, i, prev[0], ir::Op.Ushr, be::Ty.I64, sa);
+    prev[0] = ir::Ir::values()[sh].at;
+    return ir::Op.Ireduce, sh, -1;
+}
+
+// --- validator helpers -------------------------------------------------------
+
+// Checks `Iadd qr, sg` (signed I32 quotient of x by c).
+fn squotient32_ok(op: ir::Op, args: ir::Run, x: i64, c: u64) -> bool / { ir::Ir } {
+    if op != ir::Op.Iadd || args.n != 2 {
+        return false;
+    }
+    let a0 = ir::at(args, 0);
+    let a1 = ir::at(args, 1);
+    let qr = def_if(a0, ir::Op.Ireduce);
+    let sg = def_if(a1, ir::Op.Ushr);
+    if qr < 0 || sg < 0 || ir::ty_of(a0) != be::Ty.I32 || ir::ty_of(a1) != be::Ty.I32 {
+        return false;
+    }
+    if ir::arg(sg, 0) != x {
+        return false;
+    }
+    let k31, i31 = const_val(ir::arg(sg, 1));
+    if !i31 || k31 != 31 {
+        return false;
+    }
+    let shv = ir::arg(qr, 0);
+    let sh = def_if(shv, ir::Op.Sshr);
+    if sh < 0 || ir::ty_of(shv) != be::Ty.I64 {
+        return false;
+    }
+    let shamt, ish = const_val(ir::arg(sh, 1));
+    if !ish || shamt < 32 || shamt > 63 {
+        return false;
+    }
+    let pv = ir::arg(sh, 0);
+    let pi = def_if(pv, ir::Op.Imul);
+    if pi < 0 || ir::ty_of(pv) != be::Ty.I64 {
+        return false;
+    }
+    let sev = ir::arg(pi, 0);
+    let se = def_if(sev, ir::Op.Sextend);
+    if se < 0 || ir::ty_of(sev) != be::Ty.I64 || ir::arg(se, 0) != x {
+        return false;
+    }
+    let m, km = const_val(ir::arg(pi, 1));
+    return km && m > 0 && smagic32_bound(m as! u64, shamt - 32, c);
+}
+
+// Checks `Ireduce sh` (unsigned I32 quotient of x by c).
+fn uquotient32_ok(op: ir::Op, args: ir::Run, x: i64, c: u64) -> bool / { ir::Ir } {
+    if op != ir::Op.Ireduce || args.n != 1 {
+        return false;
+    }
+    let shv = ir::at(args, 0);
+    let sh = def_if(shv, ir::Op.Ushr);
+    if sh < 0 || ir::ty_of(shv) != be::Ty.I64 {
+        return false;
+    }
+    let shamt, ish = const_val(ir::arg(sh, 1));
+    if !ish || shamt < 32 || shamt > 63 {
+        return false;
+    }
+    let pv = ir::arg(sh, 0);
+    let pi = def_if(pv, ir::Op.Imul);
+    if pi < 0 || ir::ty_of(pv) != be::Ty.I64 {
+        return false;
+    }
+    let uev = ir::arg(pi, 0);
+    let ue = def_if(uev, ir::Op.Uextend);
+    if ue < 0 || ir::ty_of(uev) != be::Ty.I64 || ir::arg(ue, 0) != x {
+        return false;
+    }
+    let m, km = const_val(ir::arg(pi, 1));
+    return km && m > 0 && umagic32_bound(m as! u64, shamt - 32, c);
+}
+
+fn qok32(signed: bool, op: ir::Op, args: ir::Run, x: i64, c: u64) -> bool / { ir::Ir } {
+    return if signed {
+        squotient32_ok(op, args, x, c)
+    } else {
+        uquotient32_ok(op, args, x, c)
+    };
+}

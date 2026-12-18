@@ -187,6 +187,77 @@ fn rewrite_div(b: i64, i: i64, prev: i64, op: ir::Op, c: i64) / { ir::Ir } {
     ir::Ir::insts()[i].facts = -1;
 }
 
+// Whether every use of value v is an ireduce of width <= k bits (and at least one).
+fn reduce_only(f: i64, v: i64, k: i64) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var any = false;
+    for q in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, q)].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            for j in 0..x.args.n {
+                if ir::at(x.args, j) == v {
+                    if x.op != ir::Op.Ireduce || x.args.n != 1 || bits_of(x.ty) > k {
+                        return false;
+                    }
+                    any = true;
+                }
+            }
+            for c in x.calls.first..x.calls.first + x.calls.n {
+                let a = ir::Ir::calls()[c].args;
+                for j in 0..a.n {
+                    if ir::at(a, j) == v {
+                        return false;
+                    }
+                }
+            }
+            i = x.next;
+        }
+    }
+    return any;
+}
+
+// If value a is `urem orig, 2^k` (k >= w) or `band orig, mask` whose low w bits
+// are all 1 (w in {8, 16, 32}, w < bits(a)), returns (orig, true).
+fn reduce_mask_orig(a: i64, w: i64, brk: bool) -> i64, bool / { ir::Ir } {
+    if w != 8 && w != 16 && w != 32 {
+        return -1, false;
+    }
+    let d = ir::Ir::values()[a];
+    if d.def != ir::Def.Result {
+        return -1, false;
+    }
+    let y = ir::Ir::insts()[d.at];
+    let sb = bits_of(ir::ty_of(a));
+    if y.args.n != 2 || w >= sb {
+        return -1, false;
+    }
+    if y.op == ir::Op.Urem {
+        let c, isk = const_val(ir::at(y.args, 1));
+        let lk = if isk && c > 0 {
+            log2_of(c, sb)
+        } else {
+            0
+        };
+        if lk >= w || (brk && lk > 0 && lk == w - 1) {
+            return ir::at(y.args, 0), true;
+        }
+        return -1, false;
+    }
+    if y.op == ir::Op.Band {
+        let mask = (1 << w) - 1;
+        let c1, isk1 = const_val(ir::at(y.args, 1));
+        if isk1 && (c1 & mask) == mask {
+            return ir::at(y.args, 0), true;
+        }
+        let c0, isk0 = const_val(ir::at(y.args, 0));
+        if isk0 && (c0 & mask) == mask {
+            return ir::at(y.args, 1), true;
+        }
+    }
+    return -1, false;
+}
+
 fn divs_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
     var any = false;
     let fr0 = ir::Ir::funcs()[f];
@@ -194,7 +265,7 @@ fn divs_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
         var i = ir::Ir::blocks()[ir::at(fr0.layout, k)].first;
         while i >= 0 {
             let op = ir::Ir::insts()[i].op;
-            if op == ir::Op.Srem || op == ir::Op.Sdiv {
+            if op == ir::Op.Srem || op == ir::Op.Sdiv || op == ir::Op.Urem || op == ir::Op.Ireduce {
                 any = true;
             }
             i = ir::Ir::insts()[i].next;
@@ -228,9 +299,37 @@ fn divs_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
                     ir::Ir::values()[r].facts = -1;
                     st.divs += 1;
                 }
+            } else if x.op == ir::Op.Urem {
+                let r = ir::at(x.results, 0);
+                let c, isk = const_val(ir::at(x.args, 1));
+                let lk = if isk && c > 0 {
+                    log2_of(c, bits_of(ir::ty_of(r)))
+                } else {
+                    0
+                };
+                if lk > 0 && reduce_only(f, r, lk) {
+                    rewrite_div(b, i, prev, ir::Op.Band, c - 1);
+                    ir::Ir::values()[r].facts = -1;
+                    st.divs += 1;
+                }
             }
             prev = i;
             i = next;
+        }
+    }
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if x.op == ir::Op.Ireduce && x.args.n == 1 && x.results.n == 1 && x.facts < 0 {
+                let orig, ok = reduce_mask_orig(ir::at(x.args, 0), bits_of(x.ty), cfg.break_pass == PASS_DIVS);
+                if ok && orig >= 0 {
+                    ir::Ir::lists()[x.args.first] = orig;
+                    st.divs += 1;
+                }
+            }
+            i = x.next;
         }
     }
     var order: i64[>..<] = [];
@@ -309,7 +408,9 @@ fn divs_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
             } else {
                 let old = s.recs[q];
                 if x.op == old.op {
-                    if x.imm != old.imm || x.ref != old.ref || !ops_now(f, s, q, now) || !same_ops(s, q, now) || !same_dests(s, q) {
+                    if x.imm != old.imm || x.ref != old.ref || !ops_now(f, s, q, now) || !same_dests(s, q) {
+                        bad += 1;
+                    } else if !same_ops(s, q, now) && !reduce_rewrite_ok(f, s, defk, q) {
                         bad += 1;
                     }
                 } else if !div_rewrite_ok(f, s, defk, q, uses, zc, idom, npred) {
@@ -350,8 +451,60 @@ fn div_rewrite_ok(f: i64, s: Snap&, defk: const i64[:], q: i64, uses: const i64[
     if old.op == ir::Op.Srem && x.op == ir::Op.Band {
         return nc == c - 1 && ir::Ir::values()[r].facts < 0 && zero_only(r, vb, uses, zc);
     }
+    if old.op == ir::Op.Urem && x.op == ir::Op.Band {
+        return nc == c - 1 && ir::Ir::values()[r].facts < 0;
+    }
     if old.op == ir::Op.Sdiv && x.op == ir::Op.Sshr {
         return nc == k && known_multiple(f, x.blk, xv, k, idom, npred);
+    }
+    return false;
+}
+
+// Snapshot instruction q, an ireduce whose operand was `urem orig, 2^k`
+// (k >= w) or `band orig, mask` preserving the low w bits, rewritten to
+// `ireduce orig`.
+fn reduce_rewrite_ok(f: i64, s: Snap&, defk: const i64[:], q: i64) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let vb = fr.vbase;
+    let x = ir::Ir::insts()[s.insts[q]];
+    let old = s.recs[q];
+    if old.op != ir::Op.Ireduce || x.op != ir::Op.Ireduce || old.args.n != 1 || x.args.n != 1 || x.calls.n != 0 || x.facts >= 0 {
+        return false;
+    }
+    let w = bits_of(x.ty);
+    if w != 8 && w != 16 && w != 32 {
+        return false;
+    }
+    let oa = s.ops[s.ostart[q]];
+    if oa < 0 || oa >= defk.len || defk[oa] < 0 {
+        return false;
+    }
+    let dy = defk[oa];
+    let y = s.recs[dy];
+    let sb = bits_of(y.ty);
+    if y.args.n != 2 || w >= sb {
+        return false;
+    }
+    let na = ir::at(x.args, 0) - vb;
+    let ya0 = s.ops[s.ostart[dy]];
+    let ya1 = s.ops[s.ostart[dy] + 1];
+    if y.op == ir::Op.Urem {
+        if ya1 < 0 || ya1 >= defk.len || defk[ya1] < 0 || s.recs[defk[ya1]].op != ir::Op.Iconst {
+            return false;
+        }
+        let c = s.recs[defk[ya1]].imm;
+        return c > 0 && log2_of(c, sb) >= w && na == ya0;
+    }
+    if y.op == ir::Op.Band {
+        let mask = (1 << w) - 1;
+        if ya1 >= 0 && ya1 < defk.len && defk[ya1] >= 0 && s.recs[defk[ya1]].op == ir::Op.Iconst
+            && (s.recs[defk[ya1]].imm & mask) == mask && na == ya0 {
+            return true;
+        }
+        if ya0 >= 0 && ya0 < defk.len && defk[ya0] >= 0 && s.recs[defk[ya0]].op == ir::Op.Iconst
+            && (s.recs[defk[ya0]].imm & mask) == mask && na == ya1 {
+            return true;
+        }
     }
     return false;
 }

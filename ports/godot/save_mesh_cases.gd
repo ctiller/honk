@@ -4,6 +4,23 @@ extends SceneTree
 func save(mesh: ArrayMesh, label: String) -> bool:
     return ResourceSaver.save(mesh, "res://primitive/" + label + ".tres") == OK
 
+func save_frame(label: String, tangent: Vector2, handedness: int, compressed: bool) -> bool:
+    var frame := ArrayMesh.new()
+    var a := []
+    a.resize(Mesh.ARRAY_MAX)
+    a[Mesh.ARRAY_VERTEX] = PackedVector3Array([Vector3(-1.5, -1, 0), Vector3(-1.5, 1, 0),
+        Vector3(1.5, 1, 0), Vector3(1.5, -1, 0)])
+    a[Mesh.ARRAY_NORMAL] = PackedVector3Array([Vector3.BACK, Vector3.BACK, Vector3.BACK, Vector3.BACK])
+    var axes := PackedFloat32Array()
+    for i in 4:
+        axes.append_array(PackedFloat32Array([tangent.x, tangent.y, 0, handedness]))
+    a[Mesh.ARRAY_TANGENT] = axes
+    a[Mesh.ARRAY_TEX_UV] = PackedVector2Array([Vector2.DOWN, Vector2.ZERO, Vector2.RIGHT, Vector2.ONE])
+    a[Mesh.ARRAY_INDEX] = PackedInt32Array([0, 1, 2, 2, 3, 0])
+    var flags := Mesh.ARRAY_FLAG_COMPRESS_ATTRIBUTES if compressed else 0
+    frame.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, a, [], {}, flags)
+    return save(frame, label)
+
 func _initialize():
     var mesh := ArrayMesh.new()
     var compressed := ArrayMesh.new()
@@ -43,6 +60,15 @@ func _initialize():
             target.surface_set_material(i, mat)
             target.surface_set_name(i, mesh.surface_get_name(i))
     if not save(mesh, "numeric") or not save(compressed, "compressed") or not save(hybrid, "hybrid"):
+        quit(1)
+        return
+    for compressed_frame in [false, true]:
+        for handedness in [-1, 1]:
+            var label := "frame-%d-%d" % [int(compressed_frame), handedness]
+            if not save_frame(label, Vector2.DOWN, handedness, compressed_frame):
+                quit(1)
+                return
+    if not save_frame("frame-tilt", Vector2.ONE.normalized(), 1, false):
         quit(1)
         return
     # Exercise both sides of the 16-bit index limit and format 4.

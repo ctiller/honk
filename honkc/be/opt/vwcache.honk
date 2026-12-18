@@ -1,0 +1,380 @@
+// wcache's validator (wcache.honk): the function now against the
+// snapshot s taken before the round, for the word W at offset off of
+// entry parameter j, which wc_legal must allow. The layout and every
+// block's old instructions are s's, in order and unchanged, but that
+//   * an old 8-byte I64 load of W may now read the cache slot, and an old
+//     8-byte I64 store of W may now store there;
+//   * new instructions stand between them only as: the cache's
+//     stack_addr (first in the entry, of a slot f did not have, 8 bytes),
+//     a publication (a load of the cache then a store of it to W), a
+//     reload (a load of W then a store of it to the cache), and after an
+//     old load of W still reading memory a store of its value to the
+//     cache.
+// Then a dataflow over the function now, forward to its greatest
+// fixpoint (a state at a block's start holds on every way in): mem,
+// memory's W is what the old function's would be here; cache, the cache
+// slot holds that. At the entry mem alone. A load of W from memory needs
+// mem, one from the cache needs cache; a store to the cache makes cache
+// and drops mem, one to memory (kept) makes mem and drops cache; a
+// publication needs cache and makes mem; a reload or a load's record
+// needs mem and makes cache; whatever may read W another way (wc_kind,
+// judged again on the function now) needs mem, and whatever may write it
+// drops cache. Nothing else may use the cache's address, nor a
+// publication's or a reload's value. A publication stores to W where the
+// cache holds it, so where the function loaded or stored W on every way
+// there; a reload of a word not known to be in memory for the whole call
+// (wc_legal: not a Header's) must be one the old function would run
+// next: it ends its block before a jump to a block that starts by
+// loading W (wv_head). Returns how many checks fail.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.facts;
+import .util;
+import .fold;
+import .hoist;
+import .vsnap;
+import .wcache;
+
+// What the instructions now are, per placed instruction in layout order.
+let WV_SAME: i64 = 0;   // an old instruction as it was
+let WV_LOAD_CACHE: i64 = 1;   // an old load of W, now of the cache
+let WV_STORE_CACHE: i64 = 2;   // an old store of W, now to the cache
+let WV_PUB_LOAD: i64 = 3;   // new: a publication's load of the cache
+let WV_PUB_STORE: i64 = 4;   // new: its store to W
+let WV_REL_LOAD: i64 = 5;   // new: a reload's load of W
+let WV_REL_STORE: i64 = 6;   // new: its store to the cache
+let WV_RECORD: i64 = 7;   // new: an old load of W's value stored to the cache
+let WV_ADDR: i64 = 8;   // new: the cache's stack_addr
+
+// Whether old instruction q of s is now as it was but for operand `but`
+// (an argument's index, -1 none) and, with it, its offset.
+fn wv_same(f: i64, s: Snap&, q: i64, osb: i64, but: i64, now: i64[>..]&) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let x = ir::Ir::insts()[s.insts[q]];
+    let old = s.recs[q];
+    if x.op != old.op || x.ty != old.ty || x.cc != old.cc || x.size != old.size || x.signed != old.signed {
+        return false;
+    }
+    if but < 0 && x.imm != old.imm {
+        return false;
+    }
+    // (A stack_addr's slot moved with f's slots.)
+    if x.op == ir::Op.StackAddr {
+        if x.ref - fr.sbase != old.ref - osb {
+            return false;
+        }
+    } else if x.ref != old.ref {
+        return false;
+    }
+    if !ops_now(f, s, q, now) || x.results.n != s.rstart[q + 1] - s.rstart[q] {
+        return false;
+    }
+    for j in 0..s.ostart[q + 1] - s.ostart[q] {
+        if j != but && now[j] != s.ops[s.ostart[q] + j] {
+            return false;
+        }
+    }
+    for c in 0..x.calls.n {
+        if ir::Ir::calls()[x.calls.first + c].args.n != s.cn[s.cstart[q] + c] {
+            return false;
+        }
+    }
+    for j in 0..x.results.n {
+        if ir::at(x.results, j) - fr.vbase != s.res[s.rstart[q] + j] {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The function now, block by block: what each instruction is (WV_*, with
+// WC_* for an old one as it was), or false.
+root struct WvNow {
+    start: i64[>..<] = [],
+    ins: i64[>..<] = [],
+    what: i64[>..<] = [],
+    kind: i64[>..<] = [],
+}
+
+fn wv_scan(f: i64, cfg: Config, s: Snap&, osb: i64, w: const WcWord&, cache: i64, v: WvNow&) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var bad = 0;
+    var now: i64[>..] = [];
+    var uses: i64[>..<] = [];
+    use_counts(f, uses);
+    for k in 0..s.blocks.len {
+        let b = s.blocks[k];
+        // Its parameters as they were.
+        let ps = ir::Ir::blocks()[b].params;
+        if ps.n != s.pstart[k + 1] - s.pstart[k] {
+            bad += 1;
+        } else {
+            for j in 0..ps.n {
+                if ir::at(ps, j) - fr.vbase != s.params[s.pstart[k] + j] {
+                    bad += 1;
+                }
+            }
+        }
+        v.start.push(v.ins.len);
+        var q = s.bstart[k];
+        var i = ir::Ir::blocks()[b].first;
+        var prev = -1;   // the instruction before, and what it is
+        var pwhat = -1;
+        var pkind = -1;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            var what = -1;
+            var kind = WC_NONE;
+            if q < s.bstart[k + 1] && s.insts[q] == i {
+                let old = s.recs[q];
+                if wv_same(f, s, q, osb, -1, now) {
+                    what = WV_SAME;
+                    kind = wc_kind(f, cfg, w, i);
+                } else if old.op == ir::Op.Load && wc_exact(w, s.ops[s.ostart[q]] + fr.vbase, old.imm, old.size, old.ty)
+                    && wv_same(f, s, q, osb, 0, now) && ir::arg(i, 0) == cache && x.imm == 0 {
+                    what = WV_LOAD_CACHE;
+                } else if old.op == ir::Op.Store && wc_exact(w, s.ops[s.ostart[q] + 1] + fr.vbase, old.imm, old.size, ir::ty_of(s.ops[s.ostart[q]] + fr.vbase))
+                    && wv_same(f, s, q, osb, 1, now) && ir::arg(i, 1) == cache && x.imm == 0 {
+                    what = WV_STORE_CACHE;
+                }
+                q += 1;
+            } else if hm_get(s.hkeys, s.hvals, i) >= 0 {
+                // An old instruction out of place.
+                what = -1;
+            } else if x.op == ir::Op.StackAddr {
+                if k == 0 && prev < 0 && ir::res(i, 0) == cache {
+                    what = WV_ADDR;
+                }
+            } else if x.op == ir::Op.Load && x.size == 8 && x.ty == be::Ty.I64 && x.results.n == 1 && uses[ir::res(i, 0) - fr.vbase] == 1 {
+                if ir::arg(i, 0) == cache && x.imm == 0 {
+                    what = WV_PUB_LOAD;
+                } else if ir::arg(i, 0) == w.h && x.imm == w.off {
+                    what = WV_REL_LOAD;
+                }
+            } else if x.op == ir::Op.Store && x.size == 8 && prev >= 0 {
+                let val = ir::arg(i, 0);
+                let from_prev = ir::Ir::insts()[prev].results.n == 1 && ir::res(prev, 0) == val;
+                if pwhat == WV_PUB_LOAD && from_prev && ir::arg(i, 1) == w.h && x.imm == w.off {
+                    what = WV_PUB_STORE;
+                } else if pwhat == WV_REL_LOAD && from_prev && ir::arg(i, 1) == cache && x.imm == 0 {
+                    what = WV_REL_STORE;
+                } else if pwhat == WV_SAME && pkind == WC_LOAD && from_prev && ir::arg(i, 1) == cache && x.imm == 0 {
+                    what = WV_RECORD;
+                }
+            }
+            // A publication's or a reload's load is followed by its store.
+            if (pwhat == WV_PUB_LOAD && what != WV_PUB_STORE) || (pwhat == WV_REL_LOAD && what != WV_REL_STORE) {
+                bad += 1;
+            }
+            if what < 0 {
+                bad += 1;
+                what = WV_SAME;
+            }
+            v.ins.push(i);
+            v.what.push(what);
+            v.kind.push(kind);
+            prev = i;
+            pwhat = what;
+            pkind = kind;
+            i = x.next;
+        }
+        if q != s.bstart[k + 1] || pwhat == WV_PUB_LOAD || pwhat == WV_REL_LOAD {
+            bad += 1;
+        }
+    }
+    v.start.push(v.ins.len);
+    return bad;
+}
+
+// Whether block k now starts by loading W as the old function did:
+// before an old load of W (from memory or now from the cache) only old
+// instructions as they were that are nothing to W, each pure, a load or
+// a store.
+fn wv_head(v: const WvNow&, k: i64) -> bool / { ir::Ir } {
+    for q in v.start[k]..v.start[k + 1] {
+        if v.what[q] == WV_LOAD_CACHE || v.what[q] == WV_SAME && v.kind[q] == WC_LOAD {
+            return true;
+        }
+        let op = ir::Ir::insts()[v.ins[q]].op;
+        if v.what[q] != WV_SAME || v.kind[q] != WC_NONE || !(pure_op(op) || op == ir::Op.Load || op == ir::Op.Store) {
+            return false;
+        }
+    }
+    return false;
+}
+
+// How many of the reloads are not ones the old function would run next:
+// each must be followed by its store and then a jump to a block wv_head
+// accepts.
+fn wv_reloads(f: i64, s: Snap&, v: const WvNow&) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var bad = 0;
+    for k in 0..s.blocks.len {
+        for q in v.start[k]..v.start[k + 1] {
+            if v.what[q] != WV_REL_LOAD {
+                continue;
+            }
+            var ok = q + 3 == v.start[k + 1];
+            if ok {
+                let t = ir::Ir::insts()[v.ins[q + 2]];
+                ok = t.op == ir::Op.Jump && t.calls.n == 1;
+                if ok {
+                    let d = s.pos[ir::Ir::calls()[t.calls.first].dest - fr.bbase];
+                    ok = d >= 0 && wv_head(v, d);
+                }
+            }
+            if !ok {
+                bad += 1;
+            }
+        }
+    }
+    return bad;
+}
+
+// Block k's states at its end from (mem, cache) at its start, and the
+// needs not met on the way.
+fn wv_flow(v: const WvNow&, k: i64, mem0: bool, cache0: bool) -> bool, bool, i64 {
+    var mem = mem0;
+    var cache = cache0;
+    var bad = 0;
+    for q in v.start[k]..v.start[k + 1] {
+        let what = v.what[q];
+        let kd = if what == WV_SAME {
+            v.kind[q]
+        } else {
+            WC_NONE
+        };
+        let need_mem = kd == WC_LOAD || kd == WC_READ || kd == WC_KILL || what == WV_REL_LOAD;
+        let need_cache = what == WV_LOAD_CACHE || what == WV_PUB_LOAD;
+        if need_mem && !mem || need_cache && !cache {
+            bad += 1;
+        }
+        if kd == WC_STORE {
+            mem = true;
+            cache = false;
+        } else if kd == WC_KILL {
+            cache = false;
+        } else if what == WV_STORE_CACHE {
+            cache = true;
+            mem = false;
+        } else if what == WV_PUB_STORE {
+            mem = true;
+        } else if what == WV_REL_STORE || what == WV_RECORD {
+            cache = true;
+        }
+    }
+    return mem, cache, bad;
+}
+
+fn wcache_check(f: i64, cfg: Config, s: Snap&, osb: i64, j: i64, off: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !same_layout(f, s) {
+        return 1;
+    }
+    let entry = ir::at(fr.layout, 0);
+    let i0 = ir::Ir::blocks()[entry].first;
+    let legal, held = wc_legal(f, cfg, j, off);
+    if !legal || i0 < 0 {
+        return 1;
+    }
+    // The cache: a new 8-byte slot's address, made first in the entry by
+    // a new instruction.
+    let x0 = ir::Ir::insts()[i0];
+    if x0.op != ir::Op.StackAddr || x0.imm != 0 || hm_get(s.hkeys, s.hvals, i0) >= 0 || x0.ref - fr.sbase < s.slots.len
+        || x0.ref - fr.sbase >= fr.nslots || ir::Ir::slots()[x0.ref].size != 8 {
+        return 1;
+    }
+    let cache = ir::res(i0, 0);
+    var w = WcWord {};
+    wc_word(f, ir::param(entry, j), off, held, w);
+    var v = WvNow {};
+    var bad = wv_scan(f, cfg, s, osb, w, cache, v);
+    if !held {
+        bad += wv_reloads(f, s, v);
+    }
+    // The cache's slot has that one address, used only as the address of
+    // what wv_scan found (WV_*: 8-byte loads and stores at offset 0).
+    for q in 0..v.ins.len {
+        let i = v.ins[q];
+        let x = ir::Ir::insts()[i];
+        if x.op == ir::Op.StackAddr && x.ref == x0.ref && i != i0 {
+            bad += 1;
+        }
+        let what = v.what[q];
+        for a in 0..x.args.n {
+            if ir::arg(i, a) != cache {
+                continue;
+            }
+            let addr = (what == WV_LOAD_CACHE || what == WV_PUB_LOAD) && a == 0
+                || (what == WV_STORE_CACHE || what == WV_REL_STORE || what == WV_RECORD) && a == 1;
+            if !addr {
+                bad += 1;
+            }
+        }
+        for c in x.calls.first..x.calls.first + x.calls.n {
+            let args = ir::Ir::calls()[c].args;
+            for a in 0..args.n {
+                if ir::at(args, a) == cache {
+                    bad += 1;
+                }
+            }
+        }
+    }
+    if bad > 0 {
+        return bad;
+    }
+    // The dataflow: each block's start from its predecessors' ends.
+    let n = s.blocks.len;
+    var mem_in: bool[>..<] = [];
+    var cache_in: bool[>..<] = [];
+    var mem_out: bool[>..<] = [];
+    var cache_out: bool[>..<] = [];
+    mem_in.resize(n, true);
+    cache_in.resize(n, true);
+    mem_out.resize(n, true);
+    cache_out.resize(n, true);
+    var rounds = 0;
+    loop {
+        rounds += 1;
+        if rounds > 4 * n + 16 {
+            return 1;
+        }
+        var changed = false;
+        // (The entry is entered from outside: memory holds W, the cache
+        // nothing.)
+        for k in 0..n {
+            mem_in[k] = true;
+            cache_in[k] = k != 0;
+        }
+        for pk in 0..n {
+            let t = ir::Ir::insts()[ir::Ir::blocks()[s.blocks[pk]].last];
+            for c in t.calls.first..t.calls.first + t.calls.n {
+                let k = s.pos[ir::Ir::calls()[c].dest - fr.bbase];
+                if k < 0 {
+                    return 1;
+                }
+                mem_in[k] = mem_in[k] && mem_out[pk];
+                cache_in[k] = cache_in[k] && cache_out[pk];
+            }
+        }
+        for k in 0..n {
+            let m1, c1, b1 = wv_flow(v, k, mem_in[k], cache_in[k]);
+            if m1 != mem_out[k] || c1 != cache_out[k] {
+                mem_out[k] = m1;
+                cache_out[k] = c1;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for k in 0..n {
+        let m1, c1, b1 = wv_flow(v, k, mem_in[k], cache_in[k]);
+        bad += b1;
+    }
+    return bad;
+}

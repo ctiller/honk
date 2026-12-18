@@ -10,8 +10,10 @@ import demand.core;
 import demand.be_lower;
 import be.types;
 import be.ir.ir;
+import be.ir.facts;
 import be.ir.build;
 import .state;
+import .facts;
 import .vars;
 import .types;
 import .nlr;
@@ -141,91 +143,142 @@ fn dispatch_multi(n: i64, first: i64) -> i64, be::Ty, i64 {
     let nargs = lower::Lw::scratch().len;
     let csp = callee_sp();
     let ts = enum_tag_size(et);
+    let tagv = resize_int(load_ty(ty_of_size(ts), load_slot(vs, be::Ty.I64), 0), be::Ty.I64, false);
+    let nv = core::len(info.dispatch);
+    if nv > 0 && ei_of(et) >= 0 && nv == core::len(core::Core::enums()[core::Core::enuminsts()[ei_of(et)].en].variants) {
+        let tf = ir::value_fact(tagv, ir::FactKind.Range, ir::Tier.Proven, 0, nv - 1);
+        ir::Ir::facts()[tf].why = why_node();
+    }
     let tag = slot(8);
-    store_slot(tag, resize_int(load_ty(ty_of_size(ts), load_slot(vs, be::Ty.I64), 0), be::Ty.I64, false));
-    let done = new_block();
-    for vi in 0..core::len(info.dispatch) {
+    store_slot(tag, tagv);
+    for vi in 0..nv {
         let sp = core::at(info.dispatch, vi);
-        let f = lower::Lw::spec_func()[sp];
-        if f < 0 {
+        if lower::Lw::spec_func()[sp] < 0 {
             unsupported("a dispatch case that was not lowered");
             return -1, be::Ty.I64, -1;
         }
+    }
+    let done = new_block();
+    if nv >= 2 {
+        let ok = new_block();
+        let bad = new_block();
+        branch(icmp(ir::Cond.Uge, load_slot(tag, be::Ty.I64), k64(nv)), bad, ok);
+        start(bad);
+        fail_at("gs_abort", [kc(be::Ty.I32, GS_E_TAG)], core::node_line(n));
+        start(ok);
+        if !dispatch_tree(n, info, sp0, an, pos, rz, ps, vs, ss, ts, tag, csp, mark, nres, rslot, nsc, 0, nv, done) {
+            return -1, be::Ty.I64, -1;
+        }
+        start(done);
+        lower::Lw::trim_scratch(mark);
+        return rslot, rty, rt0;
+    }
+    for vi in 0..nv {
         let this = new_block();
         let next = new_block();
         branch(icmp(ir::Cond.Eq, load_slot(tag, be::Ty.I64), k64(vi)), this, next);
         start(this);
-        // The arguments on Lw::scratch() (no local array is live across
-        // rf_check's lowering, §7.8).
-        let am = lower::Lw::scratch().len;
-        lower::Lw::scratch().push(csp);
-        for x in mark..nres {
-            let v = lower::Lw::scratch()[x];
-            lower::Lw::scratch().push(v);
+        if !dispatch_case(n, info, sp0, an, pos, rz, ps, vs, ss, ts, csp, mark, nres, rslot, nsc, vi, done) {
+            return -1, be::Ty.I64, -1;
         }
-        var j = nres;
-        let pt = core::at(core::spec_at(sp).arg_types, pos);
-        let payload = addr_off(load_slot(if is_plain_ref(pt) && !rz {
-            ps
-        } else {
-            vs
-        }, be::Ty.I64), ts);
-        for i in 0..core::len(an) {
-            if i != pos {
-                let ati = core::at(core::spec_at(sp0).arg_types, i);
-                let ty, sc = scalar(ati);
-                let w = if reg_leaves(ati) > 0 {
-                    reg_leaves(ati)
-                } else if sc || !(is_fat_ref(ati) || rz_param(ati) || slice_sub(ati) >= 0) {
-                    1
-                } else {
-                    2
-                };
-                for q in 0..w {
-                    let v = lower::Lw::scratch()[j + q];
-                    lower::Lw::scratch().push(v);
-                }
-                j += w;
-                continue;
-            }
-            if rz && is_rimg(pt) && !is_plain_ref(pt) {
-                // The payload in place under a header of its own, as a
-                // match binds it (rimg_arm), and the value's stack.
-                let vh = slot(rimg_hdr(pt));
-                store_v(payload, slot_addr(vh), 0);
-                copy_bytes(addr_off(slot_addr(vh), 8), addr_off(load_slot(ps, be::Ty.I64), 8), rimg_hdr(pt) - 8);
-                let va = slot_addr(vh);
-                lower::Lw::scratch().push(va);
-                let sv = load_slot(ss, be::Ty.I64);
-                lower::Lw::scratch().push(sv);
-            } else if is_plain_ref(pt) || is_image(pt) {
-                lower::Lw::scratch().push(payload);
-            } else if reg_leaves(pt) > 0 {
-                push_leaves(payload, pt);
-            } else if is_fixed(pt) {
-                let tmp = slot(size_of(pt));
-                copy_bytes(slot_addr(tmp), payload, size_of(pt));
-                let ta = slot_addr(tmp);
-                lower::Lw::scratch().push(ta);
-            } else {
-                unsupported(f"a dispatch payload of type {type_desc(pt)}");
-                return -1, be::Ty.I64, -1;
-            }
-        }
-        fv_args(n, sp);
-        here();
-        let c = ir::call(f, lower::Lw::scratch()[am..]);
-        lower::Lw::trim_scratch(am);
-        for j in 0..nsc {
-            store_v(ir::res(c, j), slot_addr(rslot), 8 * j);
-        }
-        // A `return ... from` in flight goes on out (cg's emit_rf_check).
-        rf_check(sp);
-        goto_(done);
         start(next);
     }
     fail_at("gs_abort", [kc(be::Ty.I32, GS_E_TAG)], core::node_line(n));
     start(done);
     lower::Lw::trim_scratch(mark);
     return rslot, rty, rt0;
+}
+
+fn dispatch_tree(n: i64, info: core::CallInfo, sp0: i64, an: core::List, pos: i64, rz: bool, ps: i64, vs: i64, ss: i64, ts: i64, tag: i64, csp: i64, mark: i64, nres: i64, rslot: i64, nsc: i64, lo: i64, hi: i64, done: i64) -> bool {
+    if hi - lo == 1 {
+        return dispatch_case(n, info, sp0, an, pos, rz, ps, vs, ss, ts, csp, mark, nres, rslot, nsc, lo, done);
+    }
+    let mid = lo + (hi - lo) / 2;
+    let bl = new_block();
+    let br = new_block();
+    let cond = if mid - lo == 1 {
+        icmp(ir::Cond.Eq, load_slot(tag, be::Ty.I64), k64(lo))
+    } else {
+        icmp(ir::Cond.Ult, load_slot(tag, be::Ty.I64), k64(mid))
+    };
+    branch(cond, bl, br);
+    start(bl);
+    if !dispatch_tree(n, info, sp0, an, pos, rz, ps, vs, ss, ts, tag, csp, mark, nres, rslot, nsc, lo, mid, done) {
+        return false;
+    }
+    start(br);
+    return dispatch_tree(n, info, sp0, an, pos, rz, ps, vs, ss, ts, tag, csp, mark, nres, rslot, nsc, mid, hi, done);
+}
+
+fn dispatch_case(n: i64, info: core::CallInfo, sp0: i64, an: core::List, pos: i64, rz: bool, ps: i64, vs: i64, ss: i64, ts: i64, csp: i64, mark: i64, nres: i64, rslot: i64, nsc: i64, vi: i64, done: i64) -> bool {
+    let sp = core::at(info.dispatch, vi);
+    let f = lower::Lw::spec_func()[sp];
+    // The arguments on Lw::scratch() (no local array is live across
+    // rf_check's lowering, §7.8).
+    let am = lower::Lw::scratch().len;
+    lower::Lw::scratch().push(csp);
+    for x in mark..nres {
+        let v = lower::Lw::scratch()[x];
+        lower::Lw::scratch().push(v);
+    }
+    var j = nres;
+    let pt = core::at(core::spec_at(sp).arg_types, pos);
+    let payload = addr_off(load_slot(if is_plain_ref(pt) && !rz {
+        ps
+    } else {
+        vs
+    }, be::Ty.I64), ts);
+    for i in 0..core::len(an) {
+        if i != pos {
+            let ati = core::at(core::spec_at(sp0).arg_types, i);
+            let ty, sc = scalar(ati);
+            let w = if reg_leaves(ati) > 0 {
+                reg_leaves(ati)
+            } else if sc || !(is_fat_ref(ati) || rz_param(ati) || slice_sub(ati) >= 0) {
+                1
+            } else {
+                2
+            };
+            for q in 0..w {
+                let v = lower::Lw::scratch()[j + q];
+                lower::Lw::scratch().push(v);
+            }
+            j += w;
+            continue;
+        }
+        if rz && is_rimg(pt) && !is_plain_ref(pt) {
+            // The payload in place under a header of its own, as a
+            // match binds it (rimg_arm), and the value's stack.
+            let vh = slot(rimg_hdr(pt));
+            store_v(payload, slot_addr(vh), 0);
+            copy_bytes(addr_off(slot_addr(vh), 8), addr_off(load_slot(ps, be::Ty.I64), 8), rimg_hdr(pt) - 8);
+            let va = slot_addr(vh);
+            lower::Lw::scratch().push(va);
+            let sv = load_slot(ss, be::Ty.I64);
+            lower::Lw::scratch().push(sv);
+        } else if is_plain_ref(pt) || is_image(pt) {
+            lower::Lw::scratch().push(payload);
+        } else if reg_leaves(pt) > 0 {
+            push_leaves(payload, pt);
+        } else if is_fixed(pt) {
+            let tmp = slot(size_of(pt));
+            copy_bytes(slot_addr(tmp), payload, size_of(pt));
+            let ta = slot_addr(tmp);
+            lower::Lw::scratch().push(ta);
+        } else {
+            unsupported(f"a dispatch payload of type {type_desc(pt)}");
+            return false;
+        }
+    }
+    fv_args(n, sp);
+    here();
+    let c = ir::call(f, lower::Lw::scratch()[am..]);
+    lower::Lw::trim_scratch(am);
+    for j in 0..nsc {
+        store_v(ir::res(c, j), slot_addr(rslot), 8 * j);
+    }
+    // A `return ... from` in flight goes on out (cg's emit_rf_check).
+    rf_check(sp);
+    goto_(done);
+    return true;
 }

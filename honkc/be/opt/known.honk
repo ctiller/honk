@@ -1,0 +1,213 @@
+// What a branch already taken says of a condition (brnz.honk's and
+// thread.honk's known tests). A block B entered by one edge alone, edge e
+// of a brif on c, runs only after that brif took e: the value c tests
+// (through its tests against zero, zero_chain) is nonzero there on edge
+// 0 and 0 on edge 1, and a condition testing the same value is decided.
+// What B knows, a block entered only from B knows too: the walk follows
+// one-predecessor edges up (a jump's, a brif's deciding nothing, a
+// br_table's), at most KNOWN_DEPTH blocks and never past the entry (the
+// call enters it too). A condition is an SSA value
+// defined above every block of that walk, so it is the value the brif
+// tested when B's turn comes. The passes walk the function (edge_preds,
+// known_at); their validators walk the snapshot (snap_preds, snap_known).
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import .util;
+import .fold;
+import .vsnap;
+
+let KNOWN_DEPTH: i64 = 64;
+
+// If v is `icmp ne x, 0` or `icmp eq x, 0` of a scalar int x: x and
+// whether the test is eq; else -1. An unsigned order against 0 is one of
+// the two, nothing being below 0: `icmp uge 0, x` and `icmp ule x, 0` hold
+// exactly when x is 0 (be/lower's bounds check of index 0, `0 >= len`),
+// `icmp ult 0, x` and `icmp ugt x, 0` exactly when it is not.
+fn zero_test(v: i64) -> i64, bool / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    if d.def != ir::Def.Result {
+        return -1, false;
+    }
+    let y = ir::Ir::insts()[d.at];
+    if y.op != ir::Op.Icmp || y.args.n != 2 {
+        return -1, false;
+    }
+    let a = ir::at(y.args, 0);
+    let b = ir::at(y.args, 1);
+    let t = ir::ty_of(a);
+    if be::ty_is_float(t) || be::ty_is_vector(t) {
+        return -1, false;
+    }
+    let ka, isa = const_val(a);
+    let kb, isb = const_val(b);
+    if isb && kb == 0 {
+        if y.cc == ir::Cond.Eq || y.cc == ir::Cond.Ule {
+            return a, true;
+        }
+        if y.cc == ir::Cond.Ne || y.cc == ir::Cond.Ugt {
+            return a, false;
+        }
+    }
+    if isa && ka == 0 {
+        if y.cc == ir::Cond.Uge {
+            return b, true;
+        }
+        if y.cc == ir::Cond.Ult {
+            return b, false;
+        }
+    }
+    return -1, false;
+}
+
+// Condition c followed through its tests against zero: the value
+// tested last and whether the edges swap (an odd number of eq tests).
+fn zero_chain(c: i64) -> i64, bool / { ir::Ir } {
+    var v = c;
+    var swap = false;
+    var n = 0;
+    loop {
+        let x, eq = zero_test(v);
+        if x < 0 || n > 64 {
+            break;
+        }
+        v = x;
+        if eq {
+            swap = !swap;
+        }
+        n += 1;
+    }
+    return v, swap;
+}
+
+// The edge a brif on d takes where edge e of a brif on c was just taken
+// and d's chain tests the value c's chain does; else -1.
+fn known_edge(c: i64, e: i64, d: i64) -> i64 / { ir::Ir } {
+    let rc, cs = zero_chain(c);
+    let rd, ds = zero_chain(d);
+    if rc != rd {
+        return -1;
+    }
+    // rc is nonzero exactly on the edge p takes on a nonzero c (edge 0)
+    // unless c's chain swaps.
+    let nz = (e == 0) != cs;
+    return if nz != ds {
+        0
+    } else {
+        1
+    };
+}
+
+// For each block of f (local): how many edges reach it, and the
+// terminator and edge index of the last one that does.
+fn edge_preds(f: i64, np: i64[>..]&, pt: i64[>..]&, pe: i64[>..]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    np.resize(fr.nblocks, 0);
+    pt.resize(fr.nblocks, -1);
+    pe.resize(fr.nblocks, -1);
+    for k in 0..fr.layout.n {
+        let t = ir::Ir::blocks()[ir::at(fr.layout, k)].last;
+        if t < 0 {
+            continue;
+        }
+        let x = ir::Ir::insts()[t];
+        for e in 0..x.calls.n {
+            let d = ir::Ir::calls()[x.calls.first + e].dest - fr.bbase;
+            np[d] += 1;
+            pt[d] = t;
+            pe[d] = e;
+        }
+    }
+}
+
+// The edge a brif on d takes in block lb (local) by the brifs its
+// one-predecessor edges come down from (edge_preds' tables); else -1.
+fn known_at(f: i64, np: const i64[:], pt: const i64[:], pe: const i64[:], lb: i64, d: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let entry = ir::at(fr.layout, 0) - fr.bbase;
+    var cur = lb;
+    for n in 0..KNOWN_DEPTH {
+        if cur == entry || np[cur] != 1 {
+            return -1;
+        }
+        let x = ir::Ir::insts()[pt[cur]];
+        if x.op == ir::Op.Brif && x.calls.n == 2 {
+            let take = known_edge(ir::at(x.args, 0), pe[cur], d);
+            if take >= 0 {
+                return take;
+            }
+        }
+        cur = x.blk - fr.bbase;
+    }
+    return -1;
+}
+
+// snap_preds' tables.
+root struct Known {
+    np: i64[>..] = [],
+    pq: i64[>..] = [],
+    pe: i64[>..] = [],
+}
+
+// The snapshot's edges: per layout position, how many edges reached the
+// block, and the terminator (snapshot instruction) and edge index of
+// the last one that did.
+fn snap_preds(f: i64, s: Snap&, np: i64[>..]&, pq: i64[>..]&, pe: i64[>..]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    np.resize(s.blocks.len, 0);
+    pq.resize(s.blocks.len, -1);
+    pe.resize(s.blocks.len, -1);
+    for r in 0..s.blocks.len {
+        let lq = s.bstart[r + 1] - 1;
+        if lq < s.bstart[r] {
+            continue;
+        }
+        for c in s.cstart[lq]..s.cstart[lq + 1] {
+            let p = s.pos[s.cdest[c] - fr.bbase];
+            if p < 0 {
+                continue;
+            }
+            np[p] += 1;
+            pq[p] = lq;
+            pe[p] = c - s.cstart[lq];
+        }
+    }
+}
+
+// The layout position of the block snapshot instruction q was in.
+fn snap_block(s: Snap&, q: i64) -> i64 {
+    var lo = 0;
+    var hi = s.blocks.len;
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        if s.bstart[mid] <= q {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+// known_at over the snapshot: the edge a brif on d (a value) took in the
+// block at layout position p, by snap_preds' tables; else -1.
+fn snap_known(f: i64, s: Snap&, np: const i64[:], pq: const i64[:], pe: const i64[:], p: i64, d: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var cur = p;
+    for n in 0..KNOWN_DEPTH {
+        if cur == 0 || np[cur] != 1 {
+            return -1;
+        }
+        let q = pq[cur];
+        if s.recs[q].op == ir::Op.Brif && s.cstart[q + 1] - s.cstart[q] == 2 {
+            let take = known_edge(s.ops[s.ostart[q]] + fr.vbase, pe[cur], d);
+            if take >= 0 {
+                return take;
+            }
+        }
+        cur = snap_block(s, q);
+    }
+    return -1;
+}

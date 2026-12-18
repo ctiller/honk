@@ -1,0 +1,149 @@
+import .mesh_normals;
+import .mesh_sampling;
+import .specular_math;
+
+// The mobile accumulator rounds after each multiply-add. Finite
+// contributions cannot bring an overflowed channel back into range.
+verified(abortfree) fn accumulate_light(total: f32, intensity: f32, diffuse: f32) -> f32 / {} {
+    if diffuse >= 65536.0f32 {
+        // Keep invalid products and opposing infinities distinct
+        // from negative overflow until after the albedo multiply.
+        if intensity == 0.0f32 || total < -65536.0f32
+            || (intensity > 0.0f32 && total == -65536.0f32)
+            || (intensity < 0.0f32 && total == 65536.0f32) {
+            return -131072.0f32;
+        }
+        return if intensity < 0.0f32 {
+            -65536.0f32
+        } else {
+            65536.0f32
+        };
+    }
+    if total >= 65536.0f32 || total <= -65536.0f32 {
+        return total;
+    }
+    signed_half(total + intensity * diffuse)
+}
+
+// Negative lights and subtractive detail can both be negative.
+verified(abortfree) fn positive_overflow(light: f32, tint: f32) -> bool / {} {
+    (light == 65536.0f32 && tint > 0.0f32) || (light == -65536.0f32 && tint < 0.0f32)
+}
+
+verified(abortfree) fn resolve_light(light: f32, albedo: f32, emission: f32, coarse: bool, fog: bool = false) -> f32 / {} {
+    // A zero albedo times an overflowed diffuse term produces NaN.
+    // Positive infinity maps to opposite UNORM endpoints on the
+    // two adapters. Negative infinity and NaN both map to black.
+    let tint = signed_half(albedo);
+    if light <= -65536.0f32 || light >= 65536.0f32 {
+        return if !coarse && positive_overflow(light, tint) {
+            1.0f32
+        } else {
+            0.0f32
+        };
+    }
+    let value = signed_half(emission) + light * tint;
+    if value >= 65520.0f32 {
+        return if coarse {
+            0.0f32
+        } else {
+            1.0f32
+        };
+    }
+    if fog {
+        value
+    } else {
+        saturate_channel(value)
+    }
+}
+
+// Full material occlusion applies to ambient light, independently of
+// the ao_light_affect weight on direct lighting. Subtract detail can
+// make the albedo negative before the final output clamp.
+verified(abortfree) fn ambient_channel(emission: f32, light: f32, albedo: f32, ao: f32, metal: f32, transmission: f32)
+    -> f32 / {} {
+    let filtered = mobile_half(mobile_half(light) * ao);
+    let color = signed_half(filtered * signed_half(albedo));
+    let ambient = signed_half(signed_half(color * transmission) * mobile_half(1.0f32 - metal));
+    signed_half(mobile_half(emission) + ambient)
+}
+
+struct DiffuseFeatures {
+    rim: f32 = 0, falloff: f32 = 0, tint: f32[3] = [0; 3], backlight: f32[3] = [0; 3],
+}
+
+// Mobile evaluates the rim lobe even for a light behind the surface.
+// Use a positive base for roughness one, where the exponent vanishes.
+verified(abortfree) fn rim_falloff(nv: f32, rough: f32) -> f32 / {} {
+    var base = signed_half(1.0f32 - nv);
+    if base < 0.0001f32 {
+        base = 0.0001f32;
+    }
+    mobile_half(highlight_power(base, mobile_half((1.0f32 - rough) * 16.0f32)))
+}
+
+verified(abortfree) fn rim_tint(albedo: f32, amount: f32, coarse: bool) -> f32 / {} {
+    // Fraction4 mixes in one step. Fraction8 rounds the white
+    // contribution to half before adding the weighted albedo.
+    if coarse {
+        return signed_half(1.0f32 + (signed_half(albedo) - 1.0f32) * amount);
+    }
+    signed_half(mobile_half(1.0f32 - amount) + signed_half(albedo) * amount)
+}
+
+verified(abortfree) fn diffuse_features(data: const f32[4][:], row: u32, flags: u32, uv: f32[2],
+    albedo: f32[3], nv: f32, rough: f32) -> DiffuseFeatures / {} {
+    var terms = DiffuseFeatures {};
+    let color = texel(data, row + 1u32);
+    if (flags & 131072u32) != 0u32 {
+        let image = texel(data, row);
+        let sample = sample_rgba(data, uv, image, flags, false);
+        terms.rim = mobile_half(image[3] * sample[0]);
+        terms.falloff = rim_falloff(nv, rough);
+        let tint = mobile_half(color[3] * sample[1]);
+        let coarse = (flags & 16u32) != 0u32;
+        terms.tint = [rim_tint(albedo[0], tint, coarse), rim_tint(albedo[1], tint, coarse), rim_tint(albedo[2], tint, coarse)];
+    }
+    if (flags & 262144u32) != 0u32 {
+        let image = texel(data, row + 2u32);
+        var sample: f32[4] = [0; 4];
+        if image[1] > 0.0f32 {
+            sample = sample_rgba(data, uv, image, flags, false);
+        }
+        terms.backlight = [mobile_half(color[0] + sample[0]), mobile_half(color[1] + sample[1]), mobile_half(color[2] + sample[2])];
+    }
+    terms
+}
+
+verified(abortfree) fn rim_channel(total: f32, light: f32, weight: f32, tint: f32) -> f32 / {} {
+    if weight >= 65536.0f32 {
+        return accumulate_light(total, light * tint, weight);
+    }
+    accumulate_light(total, light, signed_half(weight * tint))
+}
+
+verified(abortfree) fn add_rim(total: f32[3], rgb: f32[4], terms: DiffuseFeatures, attenuation: f32) -> f32[3] / {} {
+    var weight = mobile_half(terms.falloff * mobile_half(terms.rim * attenuation));
+    if attenuation >= 65536.0f32 {
+        if terms.rim == 0.0f32 || terms.falloff == 0.0f32 {
+            return [-131072.0f32; 3];
+        }
+        weight = 65536;
+    }
+    [rim_channel(total[0], rgb[0], weight, terms.tint[0]), rim_channel(total[1], rgb[1], weight, terms.tint[1]),
+        rim_channel(total[2], rgb[2], weight, terms.tint[2])]
+}
+
+// The complement is signed. Burley can exceed the Lambert response.
+verified(abortfree) fn backlight_channel(total: f32, light: f32, complement: f32, color: f32, attenuation: f32) -> f32 / {} {
+    let intensity = signed_half(signed_half(light * complement) * color);
+    accumulate_light(total, intensity, attenuation)
+}
+
+verified(abortfree) fn add_backlight(total: f32[3], rgb: f32[4], color: f32[3], diffuse: f32, attenuation: f32)
+    -> f32[3] / {} {
+    let complement = signed_half(0.318115234375f32 - diffuse);
+    [backlight_channel(total[0], rgb[0], complement, color[0], attenuation),
+        backlight_channel(total[1], rgb[1], complement, color[1], attenuation),
+        backlight_channel(total[2], rgb[2], complement, color[2], attenuation)]
+}

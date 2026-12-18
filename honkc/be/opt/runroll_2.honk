@@ -1,0 +1,648 @@
+// Runtime 2x unrolling of small guarded-diamond counted loops (Validated,
+// part of PASS_RUNROLL). For a counted loop H(p0..pm-1) with header
+// `icmp slt|ult iv, N; brif B1(), E(...)` (I32 or I64 iv stepped by +1 in L),
+// diamond body B1 -> (optional cold trap guard G_trap -> Trap / B2) -> L -> H,
+// and Jump preheader P -> H(pa): emits runtime guard G -> G2 (lim2 = N - 1) ->
+// H2(q) -> copy 0 (B1_0, [G_0], B2_0, L_0) -> copy 1 (B1_1, [G_1], B2_1, L_1)
+// -> H2, exiting to remainder loop H(q) for the last 0 or 1 trip.
+// vrunroll_2.honk runroll2_check re-derives every new block and copy from s.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.edit;
+import be.ir.build;
+import .util;
+import .fold;
+import .vsnap;
+import .unroll;
+
+let RUNROLL2_MAX: i64 = 16;
+
+root struct Diamond {
+    h: i64 = -1,
+    b1: i64 = -1,
+    gt: i64 = -1,   // optional trap-guard block, or -1
+    trap: i64 = -1,   // shared Trap block if gt >= 0, else -1
+    b2: i64 = -1,
+    lat: i64 = -1,
+    skip_side: i64 = 1,   // which call of b1 goes to lat (0 or 1)
+    trap_side: i64 = 0,   // which call of gt goes to trap (0 or 1)
+    ivk: i64 = -1,
+    lim: i64 = -1,
+    pc: i64 = -1,
+    cc: ir::Cond = ir::Cond.Ult,
+    ivty: be::Ty = be::Ty.I32,
+}
+
+fn block_has_vec(b: i64) -> bool / { ir::Ir } {
+    let blk = ir::Ir::blocks()[b];
+    for k in 0..blk.params.n {
+        if be::ty_is_vector(ir::ty_of(ir::at(blk.params, k))) {
+            return true;
+        }
+    }
+    var i = blk.first;
+    while i >= 0 {
+        let x = ir::Ir::insts()[i];
+        for j in 0..x.results.n {
+            if be::ty_is_vector(ir::ty_of(ir::at(x.results, j))) {
+                return true;
+            }
+        }
+        i = x.next;
+    }
+    return false;
+}
+
+fn r2_outside(v: i64, d: const Diamond&) -> bool / { ir::Ir } {
+    let vd = ir::Ir::values()[v];
+    if vd.def == ir::Def.Param {
+        return vd.at != d.h && vd.at != d.b1 && vd.at != d.gt && vd.at != d.b2 && vd.at != d.lat;
+    }
+    if vd.def == ir::Def.Result {
+        let bk = ir::Ir::insts()[vd.at].blk;
+        return bk >= 0 && bk != d.h && bk != d.b1 && bk != d.gt && bk != d.b2 && bk != d.lat;
+    }
+    return false;
+}
+
+fn r2_body_ok(b: i64) -> bool / { ir::Ir } {
+    if block_has_vec(b) {
+        return false;
+    }
+    var n = 0;
+    var i = ir::Ir::blocks()[b].first;
+    while i >= 0 {
+        let x = ir::Ir::insts()[i];
+        let op = x.op;
+        if op == ir::Op.Call || op == ir::Op.CallIndirect || op == ir::Op.ReturnCall
+            || op == ir::Op.StackCheck || op == ir::Op.Trap || op == ir::Op.Trapz || op == ir::Op.Trapnz {
+            return false;
+        }
+        if op != ir::Op.Iconst && op != ir::Op.F32const && op != ir::Op.F64const {
+            n += 1;
+        }
+        i = x.next;
+    }
+    return n - 1 <= RUNROLL2_MAX;
+}
+
+fn r2_no_escape(f: i64, d: const Diamond&) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    var inner: bool[>..<] = [];
+    inner.resize(fr.nvals, false);
+    for blk in [d.b1, d.gt, d.b2, d.lat] {
+        if blk < 0 {
+            continue;
+        }
+        let bb = ir::Ir::blocks()[blk];
+        for j in 0..bb.params.n {
+            inner[ir::at(bb.params, j) - fr.vbase] = true;
+        }
+        var i = bb.first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            for j in 0..x.results.n {
+                inner[ir::at(x.results, j) - fr.vbase] = true;
+            }
+            i = x.next;
+        }
+    }
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        if b == d.h || b == d.b1 || b == d.gt || b == d.b2 || b == d.lat {
+            continue;
+        }
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            for j in 0..x.args.n {
+                let vl = ir::at(x.args, j) - fr.vbase;
+                if vl >= 0 && vl < fr.nvals && inner[vl] {
+                    return false;
+                }
+            }
+            for e in 0..x.calls.n {
+                let a = ir::Ir::calls()[x.calls.first + e].args;
+                for j in 0..a.n {
+                    let vl = ir::at(a, j) - fr.vbase;
+                    if vl >= 0 && vl < fr.nvals && inner[vl] {
+                        return false;
+                    }
+                }
+            }
+            i = x.next;
+        }
+    }
+    return true;
+}
+
+fn runroll2_shape(f: i64, h: i64, np: const i64[:], d: Diamond&) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let t = ir::Ir::blocks()[h].last;
+    if t < 0 || np[h - fr.bbase] != 2 || h == ir::at(fr.layout, 0) || block_has_vec(h) {
+        return false;
+    }
+    let tx = ir::Ir::insts()[t];
+    if tx.op != ir::Op.Brif || tx.calls.n != 2 {
+        return false;
+    }
+    let cd = ir::Ir::values()[ir::at(tx.args, 0)];
+    if cd.def != ir::Def.Result || ir::Ir::insts()[cd.at].blk != h {
+        return false;
+    }
+    let ci = ir::Ir::insts()[cd.at];
+    if ci.op != ir::Op.Icmp || (ci.cc != ir::Cond.Slt && ci.cc != ir::Cond.Ult) {
+        return false;
+    }
+    var i = ir::Ir::blocks()[h].first;
+    while i != t {
+        if i != cd.at && ir::Ir::insts()[i].op != ir::Op.Iconst {
+            return false;
+        }
+        i = ir::Ir::insts()[i].next;
+    }
+    let ivv = ir::at(ci.args, 0);
+    let lim = ir::at(ci.args, 1);
+    let ivty = ir::ty_of(ivv);
+    if (ivty != be::Ty.I32 && ivty != be::Ty.I64) || ir::ty_of(lim) != ivty {
+        return false;
+    }
+    let ps = ir::Ir::blocks()[h].params;
+    var ivk = -1;
+    for k in 0..ps.n {
+        if ir::at(ps, k) == ivv {
+            ivk = k;
+        }
+    }
+    let c0 = ir::Ir::calls()[tx.calls.first];
+    let b1 = c0.dest;
+    if ivk < 0 || c0.args.n != 0 || b1 == h || np[b1 - fr.bbase] != 1 || ir::Ir::blocks()[b1].params.n != 0 {
+        return false;
+    }
+    if !r2_body_ok(b1) {
+        return false;
+    }
+    let lk, lisk = const_val(lim);
+    if lisk && lk <= UNROLL_TRIPS {
+        return false;
+    }
+    let b1t = ir::Ir::blocks()[b1].last;
+    if b1t < 0 {
+        return false;
+    }
+    let b1x = ir::Ir::insts()[b1t];
+    if b1x.op != ir::Op.Brif || b1x.calls.n != 2 {
+        return false;
+    }
+    let s0 = ir::Ir::calls()[b1x.calls.first];
+    let s1 = ir::Ir::calls()[b1x.calls.first + 1];
+    // Identify taken arm (np == 1, 0 params) and latch (np == 2).
+    var skip_side = -1;
+    var t1 = -1;
+    var lat = -1;
+    if s0.args.n == 0 && s0.dest != h && s0.dest != b1 && np[s0.dest - fr.bbase] == 1 && ir::Ir::blocks()[s0.dest].params.n == 0
+        && s1.dest != h && s1.dest != b1 && s1.dest != s0.dest && np[s1.dest - fr.bbase] == 2 {
+        skip_side = 1;
+        t1 = s0.dest;
+        lat = s1.dest;
+    } else if s1.args.n == 0 && s1.dest != h && s1.dest != b1 && np[s1.dest - fr.bbase] == 1 && ir::Ir::blocks()[s1.dest].params.n == 0
+        && s0.dest != h && s0.dest != b1 && s0.dest != s1.dest && np[s0.dest - fr.bbase] == 2 {
+        skip_side = 0;
+        t1 = s1.dest;
+        lat = s0.dest;
+    } else {
+        return false;
+    }
+    // Check whether t1 is direct B2 -> lat, or cold trap guard gt -> (Trap, B2 -> lat).
+    var gt = -1;
+    var trap = -1;
+    var trap_side = 0;
+    var b2 = t1;
+    let t1b = ir::Ir::blocks()[t1];
+    if t1b.first < 0 || t1b.last < 0 {
+        return false;
+    }
+    let t1x = ir::Ir::insts()[t1b.last];
+    if t1b.first == t1b.last && t1x.op == ir::Op.Brif && t1x.calls.n == 2 {
+        let gc0 = ir::Ir::calls()[t1x.calls.first];
+        let gc1 = ir::Ir::calls()[t1x.calls.first + 1];
+        if gc0.args.n != 0 || gc1.args.n != 0 {
+            return false;
+        }
+        let d0 = gc0.dest;
+        let d1 = gc1.dest;
+        let d0_trap = ir::Ir::blocks()[d0].last >= 0 && ir::Ir::insts()[ir::Ir::blocks()[d0].last].op == ir::Op.Trap
+            && ir::Ir::blocks()[d0].params.n == 0 && np[d0 - fr.bbase] == 1 && !block_has_vec(d0);
+        let d1_trap = ir::Ir::blocks()[d1].last >= 0 && ir::Ir::insts()[ir::Ir::blocks()[d1].last].op == ir::Op.Trap
+            && ir::Ir::blocks()[d1].params.n == 0 && np[d1 - fr.bbase] == 1 && !block_has_vec(d1);
+        if d0_trap && !d1_trap && d1 != h && d1 != b1 && d1 != t1 && d1 != lat && np[d1 - fr.bbase] == 1 && ir::Ir::blocks()[d1].params.n == 0 {
+            gt = t1;
+            trap = d0;
+            trap_side = 0;
+            b2 = d1;
+        } else if d1_trap && !d0_trap && d0 != h && d0 != b1 && d0 != t1 && d0 != lat && np[d0 - fr.bbase] == 1 && ir::Ir::blocks()[d0].params.n == 0 {
+            gt = t1;
+            trap = d1;
+            trap_side = 1;
+            b2 = d0;
+        } else {
+            return false;
+        }
+    }
+    if !r2_body_ok(b2) {
+        return false;
+    }
+    let b2t = ir::Ir::blocks()[b2].last;
+    if b2t < 0 {
+        return false;
+    }
+    let b2x = ir::Ir::insts()[b2t];
+    if b2x.op != ir::Op.Jump || ir::Ir::calls()[b2x.calls.first].dest != lat {
+        return false;
+    }
+    if !r2_body_ok(lat) {
+        return false;
+    }
+    let lt = ir::Ir::blocks()[lat].last;
+    if lt < 0 {
+        return false;
+    }
+    let lx = ir::Ir::insts()[lt];
+    if lx.op != ir::Op.Jump || ir::Ir::calls()[lx.calls.first].dest != h {
+        return false;
+    }
+    let nx = ir::at(ir::Ir::calls()[lx.calls.first].args, ivk);
+    let nd = ir::Ir::values()[nx];
+    if nd.def != ir::Def.Result || ir::Ir::insts()[nd.at].blk != lat {
+        return false;
+    }
+    let ni = ir::Ir::insts()[nd.at];
+    let one, ook = const_val(ir::at(ni.args, 1));
+    if ni.op != ir::Op.Iadd || ni.args.n != 2 || ir::at(ni.args, 0) != ivv || !ook || one != 1 {
+        return false;
+    }
+    d.h = h;
+    d.b1 = b1;
+    d.gt = gt;
+    d.trap = trap;
+    d.b2 = b2;
+    d.lat = lat;
+    d.skip_side = skip_side;
+    d.trap_side = trap_side;
+    d.ivk = ivk;
+    d.lim = lim;
+    d.cc = ci.cc;
+    d.ivty = ivty;
+    let ld = ir::Ir::values()[lim];
+    let lim_in_h = ld.def == ir::Def.Result && ir::Ir::insts()[ld.at].blk == h && ir::Ir::insts()[ld.at].op == ir::Op.Iconst;
+    if !lim_in_h && !r2_outside(lim, d) {
+        return false;
+    }
+    if !r2_no_escape(f, d) {
+        return false;
+    }
+    // Find Jump preheader P -> H.
+    for k in 0..fr.layout.n {
+        let q = ir::at(fr.layout, k);
+        let qx = ir::Ir::insts()[ir::Ir::blocks()[q].last];
+        if q != lat && qx.op == ir::Op.Jump && ir::Ir::calls()[qx.calls.first].dest == h {
+            d.pc = qx.calls.first;
+            return true;
+        }
+    }
+    return false;
+}
+
+fn r2_map(v: i64, vbase: i64, vmap: const i64[:]) -> i64 {
+    let idx = v - vbase;
+    if idx >= 0 && idx < vmap.len && vmap[idx] >= 0 {
+        return vmap[idx];
+    }
+    return v;
+}
+
+fn r2_clone_body(src: i64, vbase: i64, vmap: i64[>..<]&) / { ir::Ir } {
+    var i = ir::Ir::blocks()[src].first;
+    while i >= 0 && ir::Ir::insts()[i].next >= 0 {
+        let x = ir::Ir::insts()[i];
+        var xa: i64[>..<] = [];
+        for q in 0..x.args.n {
+            xa.push(r2_map(ir::at(x.args, q), vbase, vmap));
+        }
+        let ni = ir::new_inst(x.op, x.ty, xa);
+        ir::Ir::insts()[ni].cc = x.cc;
+        ir::Ir::insts()[ni].size = x.size;
+        ir::Ir::insts()[ni].signed = x.signed;
+        ir::Ir::insts()[ni].imm = x.imm;
+        ir::Ir::insts()[ni].ref = x.ref;
+        ir::Ir::insts()[ni].facts = copy_facts(x.facts);
+        var ts: be::Ty[>..<] = [];
+        for q in 0..x.results.n {
+            ts.push(ir::ty_of(ir::at(x.results, q)));
+        }
+        if ts.len > 0 {
+            ir::add_results(ni, ts);
+        }
+        for q in 0..x.results.n {
+            let r = ir::at(ir::Ir::insts()[ni].results, q);
+            ir::Ir::values()[r].facts = copy_facts(ir::Ir::values()[ir::at(x.results, q)].facts);
+            vmap[ir::at(x.results, q) - vbase] = r;
+        }
+        i = x.next;
+    }
+}
+
+fn r2_map_args(args: ir::Run, vbase: i64, vmap: const i64[:], out: i64[>..<]&) / { ir::Ir } {
+    for q in 0..args.n {
+        out.push(r2_map(ir::at(args, q), vbase, vmap));
+    }
+}
+
+fn r2_min_lim(ty: be::Ty) -> i64 {
+    return if ty == be::Ty.I32 {
+        -2147483647   // i32::MIN + 1
+    } else {
+        -9223372036854775807   // i64::MIN + 1
+    };
+}
+
+// Emits 2x unrolled diamond loop for d (reopen_whole open).
+// Pushes layout blocks into added, and appends 12 witness entries into wit.
+fn runroll2_one(f: i64, d: const Diamond&, brk: bool, added: i64[>..<]&, wit: i64[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let ps = ir::Ir::blocks()[d.h].params;
+    var pa: i64[>..<] = [];
+    let pargs = ir::Ir::calls()[d.pc].args;
+    for k in 0..pargs.n {
+        pa.push(ir::at(pargs, k));
+    }
+    let g = ir::create_block();
+    let g2 = ir::create_block();
+    let h2 = ir::create_block();
+    var qps: i64[>..<] = [];
+    for k in 0..ps.n {
+        qps.push(ir::block_param(h2, ir::ty_of(ir::at(ps, k))));
+    }
+    let b1_0 = ir::create_block();
+    let gt_0 = if d.gt >= 0 {
+        ir::create_block()
+    } else {
+        -1
+    };
+    let tr_0 = if d.gt >= 0 {
+        ir::create_block()
+    } else {
+        -1
+    };
+    let b2_0 = ir::create_block();
+    let l_0 = ir::create_block();
+    let b1_1 = ir::create_block();
+    let gt_1 = if d.gt >= 0 {
+        ir::create_block()
+    } else {
+        -1
+    };
+    let tr_1 = if d.gt >= 0 {
+        ir::create_block()
+    } else {
+        -1
+    };
+    let b2_1 = ir::create_block();
+    let l_1 = ir::create_block();
+    let lps = ir::Ir::blocks()[d.lat].params;
+    var lp0: i64[>..<] = [];
+    var lp1: i64[>..<] = [];
+    for k in 0..lps.n {
+        let ty = ir::ty_of(ir::at(lps, k));
+        lp0.push(ir::block_param(l_0, ty));
+        lp1.push(ir::block_param(l_1, ty));
+    }
+    ir::Ir::calls()[d.pc].dest = g;
+    ir::Ir::calls()[d.pc].args = ir::list_of([]);
+
+    let nv = ir::Ir::values().len - fr.vbase;
+    var vmap: i64[>..<] = [];
+    vmap.resize(nv, -1);
+
+    // G: copy H's constants, guard lim can subtract 1 without underflow.
+    ir::switch_to(g);
+    var hi = ir::Ir::blocks()[d.h].first;
+    while hi >= 0 {
+        let x = ir::Ir::insts()[hi];
+        if x.op == ir::Op.Iconst {
+            vmap[ir::at(x.results, 0) - fr.vbase] = ir::iconst(x.ty, x.imm);
+        }
+        hi = x.next;
+    }
+    let lim_g = r2_map(d.lim, fr.vbase, vmap);
+    let ok = if d.cc == ir::Cond.Ult {
+        ir::icmp(ir::Cond.Ugt, lim_g, ir::iconst(d.ivty, 1))
+    } else {
+        ir::icmp(ir::Cond.Sge, lim_g, ir::iconst(d.ivty, r2_min_lim(d.ivty)))
+    };
+    ir::brif(ok, g2, [], d.h, pa);
+
+    // G2: lim2 = lim - 1; jump H2(pa).
+    ir::switch_to(g2);
+    let ksub = ir::iconst(d.ivty, if brk {
+        0
+    } else {
+        1
+    });
+    let lim2 = ir::binary(ir::Op.Isub, lim_g, ksub);
+    ir::jump(h2, pa);
+
+    // H2(q): c2 = icmp slt|ult q[ivk], lim2; brif c2, B1_0(), H(q).
+    ir::switch_to(h2);
+    let c2 = ir::icmp(d.cc, qps[d.ivk], lim2);
+    ir::brif(c2, b1_0, [], d.h, qps);
+
+    var env: i64[>..<] = [];
+    for k in 0..qps.len {
+        env.push(qps[k]);
+    }
+    let b1x = ir::Ir::insts()[ir::Ir::blocks()[d.b1].last];
+    let b1_skip_args = ir::Ir::calls()[b1x.calls.first + d.skip_side].args;
+    let b2x = ir::Ir::insts()[ir::Ir::blocks()[d.b2].last];
+    let b2_lat_args = ir::Ir::calls()[b2x.calls.first].args;
+    let lx = ir::Ir::insts()[ir::Ir::blocks()[d.lat].last];
+    let lat_h_args = ir::Ir::calls()[lx.calls.first].args;
+    let gtx_cond = if d.gt >= 0 {
+        ir::at(ir::Ir::insts()[ir::Ir::blocks()[d.gt].last].args, 0)
+    } else {
+        -1
+    };
+
+    for j in 0..2 {
+        let cb1 = if j == 0 {
+            b1_0
+        } else {
+            b1_1
+        };
+        let cgt = if j == 0 {
+            gt_0
+        } else {
+            gt_1
+        };
+        let cb2 = if j == 0 {
+            b2_0
+        } else {
+            b2_1
+        };
+        let clat = if j == 0 {
+            l_0
+        } else {
+            l_1
+        };
+        for k in 0..ps.n {
+            vmap[ir::at(ps, k) - fr.vbase] = env[k];
+        }
+        // B1_j
+        ir::switch_to(cb1);
+        r2_clone_body(d.b1, fr.vbase, vmap);
+        let cond_j = r2_map(ir::at(b1x.args, 0), fr.vbase, vmap);
+        let t1_dst = if cgt >= 0 {
+            cgt
+        } else {
+            cb2
+        };
+        var sargs: i64[>..<] = [];
+        r2_map_args(b1_skip_args, fr.vbase, vmap, sargs);
+        if d.skip_side == 1 {
+            ir::brif(cond_j, t1_dst, [], clat, sargs);
+        } else {
+            ir::brif(cond_j, clat, sargs, t1_dst, []);
+        }
+        // Optional G_j -> (Trap_j, B2_j)
+        if cgt >= 0 {
+            let ctr = if j == 0 {
+                tr_0
+            } else {
+                tr_1
+            };
+            ir::switch_to(cgt);
+            let f_j = r2_map(gtx_cond, fr.vbase, vmap);
+            if d.trap_side == 0 {
+                ir::brif(f_j, ctr, [], cb2, []);
+            } else {
+                ir::brif(f_j, cb2, [], ctr, []);
+            }
+            ir::switch_to(ctr);
+            r2_clone_body(d.trap, fr.vbase, vmap);
+            ir::trap(ir::Ir::insts()[ir::Ir::blocks()[d.trap].last].imm);
+        }
+        // B2_j -> L_j
+        ir::switch_to(cb2);
+        r2_clone_body(d.b2, fr.vbase, vmap);
+        var targs: i64[>..<] = [];
+        r2_map_args(b2_lat_args, fr.vbase, vmap, targs);
+        ir::jump(clat, targs);
+        // L_j -> (j == 0 ? B1_1 : H2(env))
+        ir::switch_to(clat);
+        for k in 0..lps.n {
+            vmap[ir::at(lps, k) - fr.vbase] = if j == 0 {
+                lp0[k]
+            } else {
+                lp1[k]
+            };
+        }
+        r2_clone_body(d.lat, fr.vbase, vmap);
+        var nenv: i64[>..<] = [];
+        r2_map_args(lat_h_args, fr.vbase, vmap, nenv);
+        if j == 0 {
+            ir::jump(b1_1, []);
+            env.clear();
+            for v in nenv {
+                env.push(v);
+            }
+        } else {
+            ir::jump(h2, nenv);
+        }
+    }
+    added.push(g);
+    added.push(g2);
+    added.push(h2);
+    added.push(b1_0);
+    if gt_0 >= 0 {
+        added.push(gt_0);
+        added.push(tr_0);
+    }
+    added.push(b2_0);
+    added.push(l_0);
+    added.push(b1_1);
+    if gt_1 >= 0 {
+        added.push(gt_1);
+        added.push(tr_1);
+    }
+    added.push(b2_1);
+    added.push(l_1);
+    wit.push(d.h);
+    wit.push(g);
+    wit.push(g2);
+    wit.push(h2);
+    wit.push(b1_0);
+    wit.push(gt_0);
+    wit.push(tr_0);
+    wit.push(b2_0);
+    wit.push(l_0);
+    wit.push(b1_1);
+    wit.push(gt_1);
+    wit.push(tr_1);
+    wit.push(b2_1);
+    wit.push(l_1);
+}
+
+fn runroll2_try(f: i64, cfg: Config, st: Stats&, wit: i64[>..<]&) -> bool / { ir::Ir } {
+    let fr0 = ir::Ir::funcs()[f];
+    var np: i64[>..<] = [];
+    pred_counts(f, np);
+    var hl = -1;
+    for k in 0..fr0.layout.n {
+        let h = ir::at(fr0.layout, k);
+        var d = Diamond {};
+        if runroll2_shape(f, h, np, d) {
+            hl = h - fr0.bbase;
+            break;
+        }
+    }
+    if hl < 0 {
+        return false;
+    }
+    let ob = fr0.bbase;
+    let os = fr0.sbase;
+    let og = fr0.gbase;
+    ir::reopen_whole(f);
+    let nb0 = ir::Ir::funcs()[f].nblocks;
+    var np2: i64[>..<] = [];
+    pred_counts_open(f, nb0, np2);
+    let fr = ir::Ir::funcs()[f];
+    var d = Diamond {};
+    if !runroll2_shape(f, fr.bbase + hl, np2, d) {
+        ir::close_whole();
+        return false;
+    }
+    wit.push(-2);
+    wit.push(ob);
+    wit.push(os);
+    wit.push(og);
+    var added: i64[>..<] = [];
+    let brk = cfg.break_pass == PASS_RUNROLL;
+    runroll2_one(f, d, brk, added, wit);
+    var layout: i64[>..<] = [];
+    for k in 0..fr.layout.n {
+        let bb = ir::at(fr.layout, k);
+        if bb == d.h {
+            for ab in added {
+                layout.push(ab);
+            }
+        }
+        layout.push(bb);
+    }
+    ir::set_layout_of(f, layout);
+    ir::close_whole();
+    st.runroll += 1;
+    return true;
+}

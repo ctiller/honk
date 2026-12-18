@@ -68,6 +68,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         role: FnRole,
         verified: VerifiedMode,
     ) -> NodeId {
+        let saved_by = std::mem::replace(&mut self.in_by, false);
         let line = if let Some(ref p) = pre {
             p.line
         } else {
@@ -378,9 +379,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             self.fn_depth += 1;
             let saved_fn = self.cur_fn.replace(fn_id);
-            let saved_by = std::mem::replace(&mut self.in_by, false);
             let b = self.parse_block_expr();
-            self.in_by = saved_by;
             if self.ast.functions[fn_id].rets.len() > 1 {
                 self.forward_tail_call(b);
             }
@@ -437,6 +436,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         if !nested {
             self.ast.topdecls.push(node_id);
         }
+        self.in_by = saved_by;
         node_id
     }
 

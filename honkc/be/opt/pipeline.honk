@@ -82,6 +82,12 @@ fn pipeline(items: Item[>..<]&) {
     // inliner then copies in: the recursion unrolled once.
     item_run(items, PASS_SELF_INLINE);
     item_run(items, PASS_INLINE);
+    // The clone was copied as lowered, with the calls inline would have
+    // copied in had the clone gone through the pipeline: those calls in
+    // its copy now (the copy's calls of the function itself stay).
+    let ws = item_open(items, ItemKind.When, PASS_SELF_INLINE, 0, false);
+    item_run(items, PASS_INLINE);
+    item_close(items, ws);
     // Its calls of itself that reach its base case run that in place.
     item_run(items, PASS_BASE_INLINE);
     let wb0 = item_open(items, ItemKind.When, PASS_BASE_INLINE, 0, false);
@@ -110,6 +116,13 @@ fn pipeline(items: Item[>..<]&) {
     // Loads of an aggregate's copy read what it copied (the rest of the
     // slot's accesses go when nothing reads it).
     then_dce(items, PASS_CFWD);
+    // Direct self-tail-calls in slot-free functions become loops, with
+    // simplify dropping invariant parameters back onto the entry header.
+    item_run(items, PASS_TCO);
+    let wtco = item_open(items, ItemKind.When, PASS_TCO, 0, false);
+    item_run(items, PASS_SIMPLIFY);
+    item_run(items, PASS_DCE);
+    item_close(items, wtco);
     // The copies' constant inductions fold now, and cse merges what the
     // copies compute alike; the loop around one unrolled may then be one
     // block small enough to unroll in turn.
@@ -152,6 +165,9 @@ fn pipeline(items: Item[>..<]&) {
     item_run(items, PASS_DCE);
     fold_dce_items(items);
     item_close(items, wi);
+    // Sums in their cheaper order before cse shares their parts and licm
+    // moves them (the nodes left unused go).
+    then_dce(items, PASS_REASSOC);
     item_run(items, PASS_CSE);
     item_run(items, PASS_SFWD);
     item_run(items, PASS_DSE);
@@ -163,9 +179,47 @@ fn pipeline(items: Item[>..<]&) {
     item_run(items, PASS_SFWD);
     item_run(items, PASS_DSE);
     item_close(items, wp);
+    // Small constant-trip loops whose checks and promotions just simplified
+    // to a single block (e.g. fixed-length push loops) unroll before lockstep
+    // adds header arithmetic.
+    item_run(items, PASS_UNROLL);
+    let wu3 = item_open(items, ItemKind.When, PASS_UNROLL, 0, false);
+    item_run(items, STEP_DROP_UNREACHABLE);
+    fold_dce_items(items);
+    item_run(items, PASS_CSE);
+    item_run(items, PASS_DCE);
+    item_close(items, wu3);
     // Promotion makes a push loop's top and length parameters, which move
     // with its counter.
     then_fold_dce(items, PASS_LOCKSTEP);
+    // Affine IV addresses (base + i * stride) in innermost loops become
+    // stepped header parameters, then fold/dce drop the multiply and add.
+    then_fold_dce(items, PASS_IVSR);
+    // A header's length word or NoAlias cursor word the function stores
+    // lives in a cache slot, which mem2reg makes a value (before wfwd, so
+    // wcache can defer stores rather than only forward loads).
+    item_run(items, PASS_WCACHE);
+    let wc = item_open(items, ItemKind.When, PASS_WCACHE, 0, false);
+    let rw = item_open(items, ItemKind.Repeat, PASS_M2R, 4, true);
+    item_run(items, PASS_SPLIT_SLOT);
+    item_run(items, PASS_M2R);
+    item_close(items, rw);
+    fold_dce_items(items);
+    item_run(items, PASS_CSE);
+    item_run(items, PASS_DCE);
+    item_run(items, PASS_DSE);
+    item_close(items, wc);
+    // What a word holds where blocks meet; the parameters every edge
+    // passes one value for go, what was computed of a word read twice
+    // is computed once (a test made again past a loop is the loop's own
+    // for brnz and thread), and a store of what was just read goes.
+    item_run(items, PASS_WFWD);
+    let ww = item_open(items, ItemKind.When, PASS_WFWD, 0, false);
+    item_run(items, PASS_SIMPLIFY);
+    item_run(items, PASS_DCE);
+    item_run(items, PASS_CSE);
+    item_run(items, PASS_DSE);
+    item_close(items, ww);
     item_run(items, PASS_DUPBR);
     // A relative reference's select, its null test now dupbr's test of
     // the offset, is its target where that test says not null; a
@@ -180,20 +234,140 @@ fn pipeline(items: Item[>..<]&) {
     // on its false edge: brnz decides that test, thread then passes the
     // merge.
     item_run(items, PASS_BRNZ);
+    let wbr = item_open(items, ItemKind.When, PASS_BRNZ, 0, false);
+    item_run(items, PASS_CSE);
+    item_close(items, wbr);
     item_run(items, PASS_DCE);
     then_dce(items, PASS_THREAD);
-    item_run(items, PASS_SINK);
-    // The originals some copies replaced may be unused now.
-    then_dce(items, PASS_REMAT);
+    // Past a merge thread removed, a block is under the test that was
+    // above the merge: a check made on both sides of it is cse's to
+    // share, and its second branch brnz's to decide.
+    let wt = item_open(items, ItemKind.When, PASS_THREAD, 0, false);
+    item_run(items, PASS_CSE);
+    item_run(items, PASS_DSE);
+    then_dce(items, PASS_BRNZ);
+    item_close(items, wt);
+    // Parameter-carrying join blocks branching on a condition every incoming
+    // edge knows (e.g. a second tag dispatch after an inlined match) thread
+    // directly into their known targets, exposing follow-on CSE and dupbr.
+    item_run(items, PASS_JTHREAD);
+    let rj = item_open(items, ItemKind.Repeat, PASS_JTHREAD, 4, false);
+    let wj = item_open(items, ItemKind.When, PASS_JTHREAD, 0, false);
+    item_run(items, STEP_DROP_UNREACHABLE);
+    item_run(items, PASS_SIMPLIFY);
+    item_run(items, PASS_CSE);
+    item_run(items, PASS_DUPBR);
+    item_run(items, PASS_DCE);
+    item_close(items, wj);
+    item_run(items, PASS_JTHREAD);
+    item_close(items, rj);
+    let wj2 = item_open(items, ItemKind.When, PASS_JTHREAD, 0, false);
+    item_run(items, STEP_DROP_UNREACHABLE);
+    item_run(items, PASS_SIMPLIFY);
+    item_run(items, PASS_CSE);
+    item_run(items, PASS_DUPBR);
+    item_run(items, PASS_DCE);
+    item_close(items, wj2);
     // Loads whose halves are read apart, as narrower loads (the wide one
     // and its shifts go).
     item_run(items, PASS_NARROW);
+    // A half read again elsewhere (a field of a struct loaded whole in a
+    // loop and read once more past its exits) is now the same load as the
+    // narrowed one, which cse takes past the join.
+    let wn = item_open(items, ItemKind.When, PASS_NARROW, 0, false);
+    then_dce(items, PASS_CSE);
+    item_run(items, PASS_DUPBR);
+    item_run(items, PASS_JTHREAD);
+    let wnj = item_open(items, ItemKind.When, PASS_JTHREAD, 0, false);
+    item_run(items, STEP_DROP_UNREACHABLE);
+    item_run(items, PASS_SIMPLIFY);
+    item_run(items, PASS_DCE);
+    item_close(items, wnj);
+    item_close(items, wn);
+    // After narrow: a half only one branch reads sinks to it on its own;
+    // sinking pure chains past diamonds also exposes bare correlated brifs.
+    item_run(items, PASS_SINK);
+    let ws = item_open(items, ItemKind.When, PASS_SINK, 0, false);
+    item_run(items, PASS_JTHREAD);
+    let wsj = item_open(items, ItemKind.When, PASS_JTHREAD, 0, false);
+    item_run(items, STEP_DROP_UNREACHABLE);
+    item_run(items, PASS_SIMPLIFY);
+    item_run(items, PASS_CSE);
+    item_run(items, PASS_DUPBR);
+    item_run(items, PASS_DCE);
+    item_close(items, wsj);
+    item_close(items, ws);
+    // The originals some copies replaced may be unused now.
+    then_dce(items, PASS_REMAT);
     // Inlined recursive calls' checks, against one stack.
     item_run(items, PASS_STACK_DEDUP);
     item_run(items, PASS_BRTAB);
     item_run(items, PASS_LAYOUT);
+}
+
+// Late per-function passes run over the module after all bottom-up inlining
+// has finished, so vector instructions introduced here never block inlining
+// a callee into its callers.
+fn late_pipeline(items: Item[>..<]&) {
     // Last: no other pass sees vector types.
     item_run(items, PASS_VECTOR);
+    // Small scalar counted loops that vectorization did not touch unroll 4x
+    // with a remainder loop; reassociate/fold/combine/dce clean up offsets.
+    item_run(items, PASS_RUNROLL);
+    let wr = item_open(items, ItemKind.When, PASS_RUNROLL, 0, false);
+    item_run(items, PASS_REASSOC);
+    fold_dce_items(items);
+    item_run(items, PASS_COMBINE);
+    item_run(items, PASS_DCE);
+    item_run(items, PASS_LAYOUT);
+    item_close(items, wr);
+    // Late x86-64 vector 16..32 byte fast path for dynamic memcpy.
+    item_run(items, PASS_VCOPY);
+    // Sink remat-freed address sums out of loops before rotating headers.
+    item_run(items, PASS_SINK);
+    item_run(items, PASS_ROTATE);
+    let rrot = item_open(items, ItemKind.Repeat, PASS_ROTATE, 8, false);
+    let wrot = item_open(items, ItemKind.When, PASS_ROTATE, 0, false);
+    item_run(items, PASS_DCE);
+    item_run(items, PASS_SIMPLIFY);
+    item_run(items, PASS_SINK);
+    item_close(items, wrot);
+    item_run(items, PASS_ROTATE);
+    item_close(items, rrot);
+    let wrot2 = item_open(items, ItemKind.When, PASS_ROTATE, 0, false);
+    item_run(items, PASS_DCE);
+    item_run(items, PASS_SIMPLIFY);
+    item_run(items, PASS_SINK);
+    then_dce(items, PASS_REMAT);
+    item_run(items, PASS_LAYOUT);
+    item_close(items, wrot2);
+    // Duplicate small multi-predecessor latches into their jump predecessors.
+    item_run(items, PASS_TAIL_DUP);
+    let rtd = item_open(items, ItemKind.Repeat, PASS_TAIL_DUP, 4, false);
+    let wtd = item_open(items, ItemKind.When, PASS_TAIL_DUP, 0, false);
+    item_run(items, PASS_DCE);
+    item_run(items, PASS_NOWRAP);
+    item_run(items, PASS_SIMPLIFY);
+    item_run(items, PASS_FOLD);
+    item_run(items, PASS_DCE);
+    item_close(items, wtd);
+    item_run(items, PASS_TAIL_DUP);
+    item_close(items, rtd);
+    let wtd2 = item_open(items, ItemKind.When, PASS_TAIL_DUP, 0, false);
+    item_run(items, PASS_DCE);
+    item_run(items, PASS_SIMPLIFY);
+    item_run(items, PASS_NOWRAP);
+    item_run(items, PASS_SIMPLIFY);
+    item_run(items, PASS_FOLD);
+    item_run(items, PASS_CSE);
+    item_run(items, PASS_SFWD);
+    item_run(items, PASS_DSE);
+    item_run(items, PASS_REASSOC);
+    item_run(items, PASS_SIMPLIFY);
+    item_run(items, PASS_DCE);
+    then_dce(items, PASS_REMAT);
+    item_run(items, PASS_LAYOUT);
+    item_close(items, wtd2);
     // The facts are read: their carriers go, so selection sees through
     // them (and tailsink counts no use of theirs).
     item_run(items, STEP_DROP_CARRIERS);
@@ -247,5 +421,6 @@ fn items_text(items: const Item[:], from: i64, to: i64, depth: i64, out: u8[>..]
 fn pipeline_text(out: u8[>..]&) {
     var items: Item[>..<] = [];
     pipeline(items);
+    late_pipeline(items);
     items_text(items, 0, items.len, 0, out);
 }

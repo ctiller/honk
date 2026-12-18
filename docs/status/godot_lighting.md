@@ -14,6 +14,9 @@ for local lights and [0, 65504] for directional lights.
 
 * DirectionalLight3D shines along local −Z. Use
   `spatial::directional_node(light)` and `spatial::set_directional(scene, id, light)`.
+  Set `sky_mode` to 0 (Both, the default), 1 (LightOnly) or 2 (SkyOnly).
+  In Honk use the corresponding `spatial::SkyMode` value. LightOnly skips
+  the sky. SkyOnly skips direct lighting and mesh [fog](godot_fog.md#sun-scattering).
 * OmniLight3D emits in every direction. Set `omni_range` (default 5)
   and `omni_attenuation` (default 1).
 * SpotLight3D shines in a cone around local −Z. It has the same defaults
@@ -66,6 +69,33 @@ use `spatial::layer_value(mask, layer)` and
 `spatial::set_layer_value(mask, layer, enabled)`. Both return false
 for invalid layer numbers and leave the mask unchanged.
 
+## Vertex transforms
+
+Set `billboard_mode` on StandardMaterial3D or pass `spatial::VertexOptions`
+in `MeshInstance3D.vertex`. The [Honk vertex shader](../../ports/godot/billboard.honk)
+uses the [mesh shader capabilities](godot_mesh.md).
+
+| Mode | `billboard` | Orientation |
+| --- | --- | --- |
+| 0 | `Billboard.Disabled` | Original mesh |
+| 1 | `Billboard.Enabled` | Faces the camera |
+| 2 | `Billboard.FixedY` | Stays upright along world Y |
+| 3 | `Billboard.Particles` | Faces the camera and uses the first animation cell |
+
+Set `billboard_keep_scale` (`keep_scale`) to retain the lengths of the
+world transform's axes. Mirroring still affects face culling. Avoid
+looking straight along world Y in mode 2. For mode 3 use
+`particles_anim_h_frames` and `particles_anim_v_frames` (`h_frames`
+and `v_frames`) from 1 through 128. MeshInstance3D has zero particle
+rotation and progress. `particles_anim_loop` (`anim_loop`) is retained.
+Particle simulation and animated particle data are unsupported.
+
+Enable `fixed_size` to scale by view depth in perspective or by half
+the visible height in orthogonal projection. Set `grow` and a finite
+`grow_amount` to move vertices along local normals. Nonzero growth
+requires a normal channel. Both options also work without billboarding.
+Adjust [mesh bounds](godot_3d.md#mesh-bounds) for displaced geometry.
+
 ## Shading
 
 For direct Honk instances, set `MeshInstance3D.shading` and
@@ -87,11 +117,30 @@ Set `roughness`, `metallic` and `metallic_specular` in [0, 1].
 Defaults are 1, 0 and 0.5. The mobile fallback for an unassigned material
 uses linear gray 0.6, roughness 0.8, metallic 0.2, Lambert and Schlick-GGX.
 Honk marks its tint with `albedo_is_linear`. Ordinary material colors are sRGB.
+See [linear maps](godot_maps.md) for roughness, metallic and direct light
+occlusion, including packed ORMMaterial3D textures. See also
+[rim lighting and backlighting](godot_diffuse.md).
 
 In text resources, enable `emission_enabled` to add normalized
 sRGB `emission` with `emission_energy_multiplier` in [0, 65504].
-In Honk, set `emission` and `emission_energy` directly. Without lights
-only emission contributes. Unshaded surfaces ignore both.
+In Honk, set `emission` and `emission_energy` directly. Without direct
+or [ambient light](godot_environment.md) only emission contributes.
+Unshaded surfaces ignore both.
+
+Set `emission_texture` to an RGBA8 PNG. Its RGB uses the
+[albedo sampler](godot_mesh.md#materials) and ignores alpha.
+`emission_operator` combines the two linear colors by addition (0,
+default) or multiplication (1) before applying energy. A missing
+texture contributes black. In Honk set `MeshInstance3D.emission_map`
+to a `spatial::EmissionMap` with a scene texture ID in `texture` and
+`operation` set to `EmissionOperator.Add` or `EmissionOperator.Multiply`.
+
+By default emission follows albedo UVs, including particle atlas
+selection. Set `emission_on_uv2` (`on_uv2`) to use secondary UVs,
+which start at zero if absent. Godot applies `uv2_scale` and
+`uv2_offset` only with `detail_uv_layer = 1`. In Honk set `detail_uv2`
+and supply `scale` and `offset` on the map. See also
+[detail layers](godot_maps.md#detail-layers). Triplanar sampling is unsupported.
 
 The [mesh shaders](../../ports/godot/mesh_shaders.honk) support nonuniform
 scale, signed direct lighting and [screen-space roughness limiting](../../ports/godot/mesh_gradients.honk).
@@ -122,11 +171,11 @@ produce different selections from Godot.
 
 ## Other limits
 
-With an active camera, lit surfaces return `InvalidGeometry` for
+Lit surfaces submitted for drawing return `InvalidGeometry` for
 missing normals, a world transform rejected by `affine_inverse`
 or a nonfinite normal matrix. The inverse checks a binary32 determinant
 before applying the view. Nearly dependent axes can lose precision.
-Use the default environment. Per-vertex shading, environment reflections,
+Per-vertex shading, environment reflections,
 shadows, other light types and physical units are unsupported.
 
 After `vulkan::prepare`, `spatial::color_precision(session.vendor_id)`

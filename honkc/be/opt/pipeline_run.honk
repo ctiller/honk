@@ -40,6 +40,8 @@ import .pfwd;
 import .ifconv;
 import .divs;
 import .combine;
+import .reassoc;
+import .vreassoc;
 import .guards;
 import .inline;
 import .vinline;
@@ -60,6 +62,20 @@ import .vm2r;
 import .vpass;
 import .vsimp;
 import .dse;
+import .wcache;
+import .vwcache;
+import .wfwd;
+import .vwfwd;
+import .readonly;
+import .jthread;
+import .vjthread;
+import .runroll;
+import .vcopy;
+import .tco;
+import .rotate;
+import .vrotate;
+import .tail_dup;
+import .vtail_dup;
 
 // A step's outcome: it did not run, it ran and changed nothing, or it ran
 // and may have changed the function (a pass that counts its rewrites says
@@ -239,6 +255,22 @@ fn step_promote(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
     st.invalid += promote_check(f, cfg, s, wit);
 }
 
+// Whether a load was forwarded.
+fn step_wfwd(f: i64, cfg: Config, st: Stats&) -> bool / { ir::Ir } {
+    var info = WfInfo {};
+    wf_collect(f, cfg, info);
+    if info.nw == 0 {
+        return false;
+    }
+    var s = Snap {};
+    snap_take(f, s);
+    var wit: i64[>..<] = [];
+    let n0 = st.wfwd;
+    wfwd_func(f, cfg, st, info, wit);
+    st.invalid += wfwd_check(f, cfg, s, info, wit);
+    return st.wfwd > n0;
+}
+
 fn step_lockstep(f: i64, cfg: Config, st: Stats&) -> bool / { ir::Ir } {
     var ls = Snap {};
     snap_take(f, ls);
@@ -276,6 +308,27 @@ fn step_stack_dedup(f: i64, cfg: Config, st: Stats&) -> i64 / { ir::Ir } {
     let n = stack_dedup_func(f, cfg);
     st.invalid += stack_dedup_check(f, s);
     return changed_if(n > 0);
+}
+
+// Each word wcache.honk may cache (wc_words), one round a word, each
+// checked against the function before it.
+fn step_wcache(f: i64, cfg: Config, st: Stats&) -> i64 / { ir::Ir } {
+    if !cfg.facts {
+        return STEP_SAME;
+    }
+    var words: i64[>..<] = [];
+    wc_words(f, cfg, words);
+    var any = false;
+    for q in 0..words.len / 2 {
+        var s = Snap {};
+        snap_take(f, s);
+        let osb = ir::Ir::funcs()[f].sbase;
+        if wcache_func(f, cfg, words[2 * q], words[2 * q + 1]) {
+            st.invalid += wcache_check(f, cfg, s, osb, words[2 * q], words[2 * q + 1]);
+            any = true;
+        }
+    }
+    return changed_if(any);
 }
 
 // Runs step k over function f if cfg allows: its outcome (STEP_*).
@@ -411,13 +464,22 @@ fn run_step(f: i64, cfg: Config, st: Stats&, k: i64) -> i64 / { ir::Ir } {
     } else if k == PASS_MAGIC {
         var s = Snap {};
         snap_take(f, s);
-        magic_func(f, cfg, st);
-        st.invalid += magic_check(f, s);
+        var mwit: i64[>..<] = [];
+        let nfacts = ir::Ir::facts().len;
+        magic_func(f, cfg, st, mwit);
+        st.invalid += magic_check(f, cfg, s, mwit, nfacts);
     } else if k == PASS_COMBINE {
         var s = Snap {};
         snap_take(f, s);
         combine_func(f, cfg, st);
         st.invalid += combine_check(f, s);
+    } else if k == PASS_REASSOC {
+        var s = Snap {};
+        snap_take(f, s);
+        let n0 = st.reassociated;
+        reassoc_func(f, cfg, st);
+        st.invalid += reassoc_check(f, s);
+        return changed_if(st.reassociated > n0);
     } else if k == PASS_IFCONV {
         var s = Snap {};
         snap_take(f, s);
@@ -443,8 +505,26 @@ fn run_step(f: i64, cfg: Config, st: Stats&, k: i64) -> i64 / { ir::Ir } {
         st.invalid += licm_check(f, cfg, s);
     } else if k == PASS_PROMOTE {
         step_promote(f, cfg, st);
+    } else if k == PASS_WFWD {
+        return changed_if(step_wfwd(f, cfg, st));
     } else if k == PASS_LOCKSTEP {
         return changed_if(step_lockstep(f, cfg, st));
+    } else if k == PASS_IVSR {
+        var s = Snap {};
+        snap_take(f, s);
+        let n0 = st.ivsr;
+        var iwit: i64[>..<] = [];
+        ivsr_func(f, cfg, st, iwit);
+        st.invalid += ivsr_check(f, s, iwit);
+        return changed_if(st.ivsr > n0);
+    } else if k == PASS_JTHREAD {
+        var s = Snap {};
+        snap_take(f, s);
+        let n0 = st.jthread;
+        var jwit: i64[>..<] = [];
+        jthread_func(f, cfg, st, jwit);
+        st.invalid += jthread_check(f, s, jwit);
+        return changed_if(st.jthread > n0);
     } else if k == PASS_DUPBR {
         var s = Snap {};
         snap_take(f, s);
@@ -474,6 +554,58 @@ fn run_step(f: i64, cfg: Config, st: Stats&, k: i64) -> i64 / { ir::Ir } {
             return STEP_SKIPPED;
         }
         step_vector(f, cfg, st);
+    } else if k == PASS_RUNROLL {
+        if !cfg.vector {
+            return STEP_SKIPPED;
+        }
+        var s = Snap {};
+        snap_take(f, s);
+        let n0 = st.runroll;
+        var rwit: i64[>..<] = [];
+        runroll_func(f, cfg, st, rwit);
+        st.invalid += runroll_check(f, s, rwit);
+        return changed_if(st.runroll > n0);
+    } else if k == PASS_VCOPY {
+        if !cfg.vector {
+            return STEP_SKIPPED;
+        }
+        var s = Snap {};
+        snap_take(f, s);
+        let n0 = st.vcopy;
+        var vwit: i64[>..<] = [];
+        vcopy_func(f, cfg, st, vwit);
+        st.invalid += vcopy_check(f, s, vwit);
+        return changed_if(st.vcopy > n0);
+    } else if k == PASS_TCO {
+        var s = Snap {};
+        snap_take(f, s);
+        let n0 = st.tco;
+        var twit: i64[>..<] = [];
+        tco_func(f, cfg, st, twit);
+        st.invalid += tco_check(f, s, twit);
+        return changed_if(st.tco > n0);
+    } else if k == PASS_ROTATE {
+        if !cfg.vector {
+            return STEP_SKIPPED;
+        }
+        var s = Snap {};
+        snap_take(f, s);
+        let n0 = st.rotated;
+        var rwit: i64[>..<] = [];
+        rotate_func(f, cfg, st, rwit);
+        st.invalid += rotate_check(f, s, rwit);
+        return changed_if(st.rotated > n0);
+    } else if k == PASS_TAIL_DUP {
+        if !cfg.vector {
+            return STEP_SKIPPED;
+        }
+        var s = Snap {};
+        snap_take(f, s);
+        let n0 = st.tail_dup;
+        var dwit: i64[>..<] = [];
+        tail_dup_func(f, cfg, st, dwit);
+        st.invalid += tail_dup_check(f, s, dwit);
+        return changed_if(st.tail_dup > n0);
     } else if k == PASS_TAILSINK {
         var s = Snap {};
         snap_take(f, s);
@@ -481,6 +613,8 @@ fn run_step(f: i64, cfg: Config, st: Stats&, k: i64) -> i64 / { ir::Ir } {
         st.invalid += tail_sink_check(f, s);
     } else if k == PASS_DEAD_SLOTS {
         step_dead_slots(f, cfg, st);
+    } else if k == PASS_WCACHE {
+        return step_wcache(f, cfg, st);
     }
     return STEP_CHANGED;
 }
@@ -540,10 +674,16 @@ fn run_items(f: i64, cfg: Config, st: Stats&, items: const Item[:], from: i64, t
 fn optimize(cfg: Config, st: Stats&) / { ir::Ir } {
     var items: Item[>..<] = [];
     pipeline(items);
+    var late: Item[>..<] = [];
+    late_pipeline(late);
     var changed: bool[>..<] = [];
     // Callees first (callorder.honk): the inliner copies optimized bodies.
     var order: i64[>..<] = [];
     bottom_up(order);
+    // Which functions one other function alone calls (inline.honk).
+    count_callers();
+    // Module-level ReadOnly inference before per-function optimization.
+    infer_readonly(cfg);
     for f in order {
         if ir::uses_exits(f) || has_returns_twice(f) {
             continue;
@@ -561,6 +701,14 @@ fn optimize(cfg: Config, st: Stats&) / { ir::Ir } {
             changed.resize(pass_count(), false);
             run_items(f, cfg, st, items, 0, items.len, changed);
         }
+    }
+    for f in order {
+        if ir::uses_exits(f) || has_returns_twice(f) {
+            continue;
+        }
+        changed.clear();
+        changed.resize(pass_count(), false);
+        run_items(f, cfg, st, late, 0, late.len, changed);
     }
     // Then data-stack tops by value (tops_args.honk), which changes
     // signatures and so every caller, and a tidy of the functions changed:

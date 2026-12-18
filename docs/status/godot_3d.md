@@ -45,6 +45,56 @@ and editor gizmos remain outside this comparison. See the separate
 
 See [surfaces, materials, shader capabilities and comparison results](godot_mesh.md).
 
+### Mesh bounds
+
+The camera tests the mesh bounds before the vertex shader changes
+its shape. For a large [billboard](godot_lighting.md#vertex-transforms)
+near the edge of the view, set `extra_cull_margin` on MeshInstance3D
+to expand the bounds along each local axis. Alternatively, set
+`custom_aabb = AABB(x, y, z, width, height, depth)` to replace the
+local box. Six zeros restore the mesh bounds. The margin also applies
+to a custom box. These bounds affect visibility ranges and local lights.
+The renderer culls a box that only touches a frustum plane from outside.
+
+With a nonzero origin and zero size and margin, Godot skips the
+spatial index update. A new mesh stays out of view. A live mesh
+keeps its previous bounds and draw transform until reindexed.
+Each `render_scene` updates the index even without a current camera.
+
+In Honk, use `Node3D.bounds` and `spatial::apply_node`. Set
+`origin`, `size` and `margin` on `spatial::MeshBounds`. Use finite
+values with nonnegative dimensions and margin.
+
+## Visibility parents
+
+Use a [visibility parent](../../ports/godot/visibility_parent.honk) to
+switch between a distant mesh and a more detailed group. For example,
+give a MeshInstance3D named `Distant` a `visibility_range_begin` of 20.
+On a sibling Node3D containing the detail meshes, set
+`visibility_parent = NodePath("../Distant")`. With zero margins the
+detail meshes appear below 20 units and the distant mesh appears from
+20 units. Distance uses the distant mesh's world bounds center. Beyond
+its optional end limit both levels disappear. Both levels can draw
+in the fade bands of modes 1 and 2. Mobile keeps them opaque.
+
+The link passes down Node3D descendants, including top-level nodes.
+An explicit link overrides inheritance. Chains can span multiple levels.
+Camera layers and the frustum still filter each draw independently.
+A masked parent still controls its dependents. A hidden or empty
+parent mesh leaves them free to draw. Omni and spot lights also
+follow the link. Directional lights remain global.
+
+Use `spatial::set_visibility_parent(scene, id, path)` on attached
+nodes. An empty path restores inheritance. `spatial::visibility_parent`
+returns the explicit path. Renaming the target keeps the binding.
+Reentering the tree resolves the path again. Use valid paths to
+MeshInstance3D nodes. Instantiation and live edits on attached nodes
+reject unresolved paths, direct self-links and dependency cycles.
+Invalid links after reparenting are outside the comparison.
+
+Godot 4.7.2 can keep the former parent's last draw decision after
+its final dependent unlinks. A changed layer mask refreshes it.
+
 ## Camera3D
 
 Load a [Camera3D](../../ports/godot/camera_3d.honk) from a scene or pass
@@ -60,8 +110,11 @@ Use finite, well-conditioned inputs, FOV from 1 to 179 degrees, size
 above 0.00001 and far greater than near. Only orthogonal views allow
 nonpositive near distances. Perspective width retention uses
 `spatial::LensMath` for tangent and arctangent under `spatial::HostLens`.
-Frustum mode uses vertical size for either aspect setting. Its ray
-direction assumes a symmetric frustum while `project_position` uses
+In frustum mode, Camera3D queries use vertical size for either aspect
+setting. Rendering and culling use horizontal size with `KEEP_WIDTH`
+and vertical size with `KEEP_HEIGHT`. Pass true as the fourth argument
+to `camera_view` to inspect the render frustum. Ray direction assumes
+a symmetric frustum while `project_position` uses
 the right and top planes. `unproject_position` reports failure for zero
 homogeneous weight. Viewport stretch and rendering effects are pending.
 

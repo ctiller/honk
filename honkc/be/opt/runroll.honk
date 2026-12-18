@@ -1,0 +1,647 @@
+// Runtime 4x unrolling of small single-block counted loops (Validated).
+// For an innermost counted loop H(p0..pm-1) with header `icmp slt iv, N;
+// brif B, E`, single-block call-free body B (<= RUNROLL_MAX non-const
+// instructions) stepping I64 iv by +1 back to H, and preheader P jumping to
+// H(pa): redirects P -> G -> (N >= MIN+3 ? G2 : H(pa)), where G2 computes
+// lim4 = N - 3 and jumps to H4(pa); H4(q0..qm-1) tests `q[ivk] < lim4`
+// to enter B4 (4 consecutive copies of B jumping back to H4) or exits to
+// the original remainder loop H(q0..qm-1) for the last 0..3 trips.
+// runroll_check re-derives every new block and copy from the snapshot.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.edit;
+import be.ir.build;
+import .util;
+import .fold;
+import .vsnap;
+import .unroll;
+import .vec;
+import .runroll_2;
+import .vrunroll_2;
+
+let RUNROLL_F: i64 = 4;
+let RUNROLL_MAX: i64 = 12;
+let RUNROLL_MIN_N: i64 = -9223372036854775805;   // i64::MIN + (RUNROLL_F - 1)
+
+// Whether v is defined outside blocks h and b.
+fn outside_hb(v: i64, h: i64, b: i64) -> bool / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    if d.def == ir::Def.Param {
+        return d.at != h && d.at != b;
+    }
+    if d.def == ir::Def.Result {
+        let bk = ir::Ir::insts()[d.at].blk;
+        return bk >= 0 && bk != h && bk != b;
+    }
+    return false;
+}
+
+// Whether loop headed by h qualifies for runtime 4x unrolling: returns
+// (b, ivk, lim_v, pc) with b < 0 if not.
+fn runroll_shape(f: i64, h: i64, np: const i64[:]) -> i64, i64, i64, i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let t = ir::Ir::blocks()[h].last;
+    if t < 0 || np[h - fr.bbase] != 2 || h == ir::at(fr.layout, 0) {
+        return -1, 0, -1, -1;
+    }
+    let tx = ir::Ir::insts()[t];
+    if tx.op != ir::Op.Brif {
+        return -1, 0, -1, -1;
+    }
+    let cd = ir::Ir::values()[ir::at(tx.args, 0)];
+    if cd.def != ir::Def.Result || ir::Ir::insts()[cd.at].blk != h {
+        return -1, 0, -1, -1;
+    }
+    let ci = ir::Ir::insts()[cd.at];
+    if ci.op != ir::Op.Icmp || ci.cc != ir::Cond.Slt {
+        return -1, 0, -1, -1;
+    }
+    var i = ir::Ir::blocks()[h].first;
+    while i != t {
+        if i != cd.at && ir::Ir::insts()[i].op != ir::Op.Iconst {
+            return -1, 0, -1, -1;
+        }
+        i = ir::Ir::insts()[i].next;
+    }
+    let ivv = ir::at(ci.args, 0);
+    let lim = ir::at(ci.args, 1);
+    if ir::ty_of(ivv) != be::Ty.I64 || ir::ty_of(lim) != be::Ty.I64 {
+        return -1, 0, -1, -1;
+    }
+    let ps = ir::Ir::blocks()[h].params;
+    var ivk = -1;
+    for k in 0..ps.n {
+        if ir::at(ps, k) == ivv {
+            ivk = k;
+        }
+    }
+    let c0 = ir::Ir::calls()[tx.calls.first];
+    let b = c0.dest;
+    if ivk < 0 || c0.args.n != 0 || b == h || np[b - fr.bbase] != 1 || ir::Ir::blocks()[b].params.n != 0 {
+        return -1, 0, -1, -1;
+    }
+    // Bound must be invariant outside {h, b} or an iconst inside h (not tiny).
+    let lk, lisk = const_val(lim);
+    if lisk && lk <= UNROLL_TRIPS {
+        return -1, 0, -1, -1;
+    }
+    let ld = ir::Ir::values()[lim];
+    let lim_in_h = ld.def == ir::Def.Result && ir::Ir::insts()[ld.at].blk == h && ir::Ir::insts()[ld.at].op == ir::Op.Iconst;
+    if !lim_in_h && !outside_hb(lim, h, b) {
+        return -1, 0, -1, -1;
+    }
+    let bt = ir::Ir::insts()[ir::Ir::blocks()[b].last];
+    if bt.op != ir::Op.Jump || ir::Ir::calls()[bt.calls.first].dest != h {
+        return -1, 0, -1, -1;
+    }
+    let nx = ir::at(ir::Ir::calls()[bt.calls.first].args, ivk);
+    let nd = ir::Ir::values()[nx];
+    if nd.def != ir::Def.Result || ir::Ir::insts()[nd.at].blk != b {
+        return -1, 0, -1, -1;
+    }
+    let ni = ir::Ir::insts()[nd.at];
+    let one, ook = const_val(ir::at(ni.args, 1));
+    if ni.op != ir::Op.Iadd || ni.args.n != 2 || ir::at(ni.args, 0) != ivv || !ook || one != 1 {
+        return -1, 0, -1, -1;
+    }
+    if block_has_vec(h) || block_has_vec(b) {
+        return -1, 0, -1, -1;
+    }
+    var n = 0;
+    var j = ir::Ir::blocks()[b].first;
+    while j >= 0 {
+        let op = ir::Ir::insts()[j].op;
+        if op == ir::Op.Call || op == ir::Op.CallIndirect || op == ir::Op.ReturnCall
+            || op == ir::Op.StackCheck || op == ir::Op.Trap || op == ir::Op.Trapz || op == ir::Op.Trapnz {
+            return -1, 0, -1, -1;
+        }
+        if op != ir::Op.Iconst && op != ir::Op.F32const && op != ir::Op.F64const {
+            n += 1;
+        }
+        j = ir::Ir::insts()[j].next;
+    }
+    if n - 1 > RUNROLL_MAX {
+        return -1, 0, -1, -1;
+    }
+    for k in 0..fr.layout.n {
+        let q = ir::at(fr.layout, k);
+        let x = ir::Ir::insts()[ir::Ir::blocks()[q].last];
+        if q != b && x.op == ir::Op.Jump && ir::Ir::calls()[x.calls.first].dest == h {
+            return b, ivk, lim, x.calls.first;
+        }
+    }
+    return -1, 0, -1, -1;
+}
+
+// Runtime-unrolls loop at h (reopen_whole open); wit gets 6 ints: (h, g, g2, h4, b4, ivk).
+fn runroll_one(f: i64, h: i64, b: i64, ivk: i64, lim: i64, pc: i64, brk: bool, wit: i64[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let ps = ir::Ir::blocks()[h].params;
+    var pa: i64[>..<] = [];
+    let pargs = ir::Ir::calls()[pc].args;
+    for k in 0..pargs.n {
+        pa.push(ir::at(pargs, k));
+    }
+    let g = ir::create_block();
+    let g2 = ir::create_block();
+    let h4 = ir::create_block();
+    let b4 = ir::create_block();
+    var qps: i64[>..<] = [];
+    for k in 0..ps.n {
+        qps.push(ir::block_param(h4, ir::ty_of(ir::at(ps, k))));
+    }
+    ir::Ir::calls()[pc].dest = g;
+    ir::Ir::calls()[pc].args = ir::list_of([]);
+
+    let nv = ir::Ir::values().len - fr.vbase;
+    var vmap: i64[>..<] = [];
+    vmap.resize(nv, -1);
+
+    // G: copy H's constants, guard N >= MIN + 3, branch to G2 or H(pa).
+    ir::switch_to(g);
+    var hi = ir::Ir::blocks()[h].first;
+    while hi >= 0 {
+        let x = ir::Ir::insts()[hi];
+        if x.op == ir::Op.Iconst {
+            vmap[ir::at(x.results, 0) - fr.vbase] = ir::iconst(x.ty, x.imm);
+        }
+        hi = x.next;
+    }
+    let lim_g = if lim - fr.vbase < vmap.len && vmap[lim - fr.vbase] >= 0 {
+        vmap[lim - fr.vbase]
+    } else {
+        lim
+    };
+    let kmin = ir::iconst(be::Ty.I64, RUNROLL_MIN_N);
+    let ok = ir::icmp(ir::Cond.Sge, lim_g, kmin);
+    ir::brif(ok, g2, [], h, pa);
+
+    // G2: lim4 = N - 3; jump H4(pa).
+    ir::switch_to(g2);
+    let ksub = ir::iconst(be::Ty.I64, if brk {
+        RUNROLL_F - 2
+    } else {
+        RUNROLL_F - 1
+    });
+    let lim4 = ir::binary(ir::Op.Isub, lim_g, ksub);
+    ir::jump(h4, pa);
+
+    // H4(q0..qm-1): c4 = icmp slt q[ivk], lim4; brif c4, B4, H(q).
+    ir::switch_to(h4);
+    let c4 = ir::icmp(ir::Cond.Slt, qps[ivk], lim4);
+    ir::brif(c4, b4, [], h, qps);
+
+    // B4: RUNROLL_F copies of B, then jump H4(env).
+    ir::switch_to(b4);
+    var env: i64[>..<] = [];
+    for k in 0..qps.len {
+        env.push(qps[k]);
+    }
+    let lat = ir::Ir::calls()[ir::Ir::insts()[ir::Ir::blocks()[b].last].calls.first].args;
+    for j in 0..RUNROLL_F {
+        for k in 0..ps.n {
+            vmap[ir::at(ps, k) - fr.vbase] = env[k];
+        }
+        var i = ir::Ir::blocks()[b].first;
+        while ir::Ir::insts()[i].next >= 0 {
+            let x = ir::Ir::insts()[i];
+            var xa: i64[>..<] = [];
+            for q in 0..x.args.n {
+                let v = ir::at(x.args, q);
+                let m = if v - fr.vbase < vmap.len {
+                    vmap[v - fr.vbase]
+                } else {
+                    -1
+                };
+                xa.push(if m >= 0 {
+                    m
+                } else {
+                    v
+                });
+            }
+            let ni = ir::new_inst(x.op, x.ty, xa);
+            ir::Ir::insts()[ni].cc = x.cc;
+            ir::Ir::insts()[ni].size = x.size;
+            ir::Ir::insts()[ni].signed = x.signed;
+            ir::Ir::insts()[ni].imm = x.imm;
+            ir::Ir::insts()[ni].ref = x.ref;
+            ir::Ir::insts()[ni].facts = copy_facts(x.facts);
+            var ts: be::Ty[>..<] = [];
+            for q in 0..x.results.n {
+                ts.push(ir::ty_of(ir::at(x.results, q)));
+            }
+            if ts.len > 0 {
+                ir::add_results(ni, ts);
+            }
+            for q in 0..x.results.n {
+                let r = ir::at(ir::Ir::insts()[ni].results, q);
+                ir::Ir::values()[r].facts = copy_facts(ir::Ir::values()[ir::at(x.results, q)].facts);
+                vmap[ir::at(x.results, q) - fr.vbase] = r;
+            }
+            i = x.next;
+        }
+        for k in 0..ps.n {
+            let v = ir::at(lat, k);
+            let m = if v - fr.vbase < vmap.len {
+                vmap[v - fr.vbase]
+            } else {
+                -1
+            };
+            env[k] = if m >= 0 {
+                m
+            } else {
+                v
+            };
+        }
+    }
+    ir::jump(h4, env);
+    wit.push(h);
+    wit.push(g);
+    wit.push(g2);
+    wit.push(h4);
+    wit.push(b4);
+    wit.push(ivk);
+}
+
+fn runroll_func(f: i64, cfg: Config, st: Stats&, wit: i64[>..<]&) / { ir::Ir } {
+    let fr0 = ir::Ir::funcs()[f];
+    var np: i64[>..<] = [];
+    pred_counts(f, np);
+    var heads: i64[>..<] = [];
+    for k in 0..fr0.layout.n {
+        let h = ir::at(fr0.layout, k);
+        let b, _ivk, _lim, _pc = runroll_shape(f, h, np);
+        if b >= 0 {
+            heads.push(h - fr0.bbase);
+        }
+    }
+    if heads.len == 0 {
+        runroll2_try(f, cfg, st, wit);
+        return;
+    }
+    wit.push(fr0.bbase);
+    wit.push(fr0.sbase);
+    ir::reopen_whole(f);
+    let nb0 = ir::Ir::funcs()[f].nblocks;
+    var brk = cfg.break_pass == PASS_RUNROLL;
+    for hl in heads {
+        let fr = ir::Ir::funcs()[f];
+        var np2: i64[>..<] = [];
+        pred_counts_open(f, nb0, np2);
+        let h = fr.bbase + hl;
+        let b, ivk, lim, pc = runroll_shape(f, h, np2);
+        if b < 0 {
+            continue;
+        }
+        runroll_one(f, h, b, ivk, lim, pc, brk, wit);
+        brk = false;
+        st.runroll += 1;
+    }
+    let fr = ir::Ir::funcs()[f];
+    var layout: i64[>..<] = [];
+    for k in 0..fr.layout.n {
+        let bb = ir::at(fr.layout, k);
+        var q = 2;
+        while q + 5 < wit.len {
+            if wit[q] == bb {
+                layout.push(wit[q + 1]);
+                layout.push(wit[q + 2]);
+                layout.push(wit[q + 3]);
+                layout.push(wit[q + 4]);
+            }
+            q += 6;
+        }
+        layout.push(bb);
+    }
+    ir::set_layout_of(f, layout);
+    ir::close_whole();
+}
+
+// Validates runroll_func against snapshot s; returns failure count.
+fn runroll_check(f: i64, s: Snap&, wit: const i64[:]) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if wit.len == 0 {
+        return if same_layout(f, s) {
+            0
+        } else {
+            1
+        };
+    }
+    if wit[0] == -2 {
+        return runroll2_check(f, s, wit);
+    }
+    if (wit.len - 2) % 6 != 0 {
+        return 1;
+    }
+    let ob = wit[0];
+    let os = wit[1];
+    let nl = (wit.len - 2) / 6;
+    if fr.layout.n != s.blocks.len + 4 * nl {
+        return 1;
+    }
+    var lpos: i64[>..<] = [];
+    lpos.resize(fr.nblocks, -1);
+    for k in 0..fr.layout.n {
+        lpos[ir::at(fr.layout, k) - fr.bbase] = k;
+    }
+    var pq: i64[>..<] = [];
+    pq.resize(nl, -1);
+    var bad = 0;
+    var last_pos = -1;
+    for p in 0..s.blocks.len {
+        let cur = s.blocks[p] - ob + fr.bbase;
+        if lpos[cur - fr.bbase] <= last_pos || !params_now(f, s, p, cur) {
+            bad += 1;
+        }
+        last_pos = lpos[cur - fr.bbase];
+        var i = ir::Ir::blocks()[cur].first;
+        for q in s.bstart[p]..s.bstart[p + 1] {
+            if i != s.insts[q] {
+                return bad + 1;
+            }
+            let x = ir::Ir::insts()[i];
+            let old = s.recs[q];
+            let r = if x.op == ir::Op.StackAddr {
+                x.ref - fr.sbase + os
+            } else {
+                x.ref
+            };
+            if x.op != old.op || x.ty != old.ty || x.imm != old.imm || r != old.ref || x.size != old.size || x.signed != old.signed || x.cc != old.cc {
+                bad += 1;
+            } else if !same_local_ops(f, s, q, ob) {
+                var l = -1;
+                if x.op == ir::Op.Jump && x.calls.n == 1 && ir::Ir::calls()[x.calls.first].args.n == 0 {
+                    for k in 0..nl {
+                        if ir::Ir::calls()[x.calls.first].dest == wit[3 + 6 * k] && s.cdest[s.cstart[q]] - ob + fr.bbase == wit[2 + 6 * k] {
+                            l = k;
+                        }
+                    }
+                }
+                if l < 0 || pq[l] >= 0 {
+                    bad += 1;
+                } else {
+                    pq[l] = q;
+                }
+            }
+            i = x.next;
+        }
+        if i >= 0 {
+            bad += 1;
+        }
+    }
+    var npred: i64[>..<] = [];
+    npred.resize(fr.nblocks, 0);
+    for c in s.cdest {
+        let d = c - ob;
+        if d >= 0 && d < npred.len {
+            npred[d] += 1;
+        }
+    }
+    for k in 0..nl {
+        if pq[k] < 0 {
+            bad += 1;
+        } else {
+            bad += runroll_one_ok(f, s, pq[k], npred, ob, wit[2 + 6 * k], wit[3 + 6 * k], wit[4 + 6 * k], wit[5 + 6 * k], wit[6 + 6 * k], wit[7 + 6 * k]);
+        }
+    }
+    return bad;
+}
+
+fn runroll_one_ok(f: i64, s: Snap&, pq: i64, npred: const i64[:], ob: i64, h: i64, g: i64, g2: i64, h4: i64, b4: i64, ivk: i64) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let ps = ir::Ir::blocks()[h].params;
+    if ivk < 0 || ivk >= ps.n || h == ir::at(fr.layout, 0) || npred[h - fr.bbase] != 2 {
+        return 1;
+    }
+    let ivv = ir::at(ps, ivk);
+    let ht = ir::Ir::blocks()[h].last;
+    if ht < 0 || ir::Ir::insts()[ht].op != ir::Op.Brif {
+        return 1;
+    }
+    let htx = ir::Ir::insts()[ht];
+    let cd = ir::Ir::values()[ir::at(htx.args, 0)];
+    if cd.def != ir::Def.Result || ir::Ir::insts()[cd.at].blk != h {
+        return 1;
+    }
+    let ci = ir::Ir::insts()[cd.at];
+    if ci.op != ir::Op.Icmp || ci.cc != ir::Cond.Slt || ir::at(ci.args, 0) != ivv {
+        return 1;
+    }
+    let lim = ir::at(ci.args, 1);
+    if ir::ty_of(ivv) != be::Ty.I64 || ir::ty_of(lim) != be::Ty.I64 {
+        return 1;
+    }
+    let c0 = ir::Ir::calls()[htx.calls.first];
+    let b = c0.dest;
+    if c0.args.n != 0 || b == h || npred[b - fr.bbase] != 1 || ir::Ir::blocks()[b].params.n != 0 {
+        return 1;
+    }
+    let ld = ir::Ir::values()[lim];
+    let lim_in_h = ld.def == ir::Def.Result && ir::Ir::insts()[ld.at].blk == h && ir::Ir::insts()[ld.at].op == ir::Op.Iconst;
+    if !lim_in_h && !outside_hb(lim, h, b) {
+        return 1;
+    }
+    let bt = ir::Ir::insts()[ir::Ir::blocks()[b].last];
+    if bt.op != ir::Op.Jump || ir::Ir::calls()[bt.calls.first].dest != h {
+        return 1;
+    }
+    let lat = ir::Ir::calls()[bt.calls.first].args;
+    let nd = ir::Ir::values()[ir::at(lat, ivk)];
+    if nd.def != ir::Def.Result || ir::Ir::insts()[nd.at].blk != b {
+        return 1;
+    }
+    let ni = ir::Ir::insts()[nd.at];
+    let one, ook = const_val(ir::at(ni.args, 1));
+    if ni.op != ir::Op.Iadd || ni.args.n != 2 || ir::at(ni.args, 0) != ivv || !ook || one != 1 {
+        return 1;
+    }
+    // Check original preheader args.
+    if s.cn[s.cstart[pq]] != ps.n {
+        return 1;
+    }
+    var pa: i64[>..<] = [];
+    for k in 0..ps.n {
+        pa.push(s.ops[s.ostart[pq] + k] + fr.vbase);
+    }
+    // Check G: H's iconsts, iconst MIN+3, icmp sge lim_g, brif G2, H(pa).
+    if ir::Ir::blocks()[g].params.n != 0 || ir::Ir::blocks()[g2].params.n != 0 || ir::Ir::blocks()[b4].params.n != 0 {
+        return 1;
+    }
+    var vmap: i64[>..<] = [];
+    vmap.resize(fr.nvals, -1);
+    var gi = ir::Ir::blocks()[g].first;
+    var hi = ir::Ir::blocks()[h].first;
+    while hi != ht {
+        let hx = ir::Ir::insts()[hi];
+        if hx.op == ir::Op.Iconst {
+            if gi < 0 {
+                return 1;
+            }
+            let gx = ir::Ir::insts()[gi];
+            if gx.op != ir::Op.Iconst || gx.ty != hx.ty || gx.imm != hx.imm {
+                return 1;
+            }
+            vmap[ir::at(hx.results, 0) - fr.vbase] = ir::at(gx.results, 0);
+            gi = gx.next;
+        } else if hi != cd.at {
+            return 1;
+        }
+        hi = hx.next;
+    }
+    let lim_g = if vmap[lim - fr.vbase] >= 0 {
+        vmap[lim - fr.vbase]
+    } else {
+        lim
+    };
+    if gi < 0 {
+        return 1;
+    }
+    let g_min = ir::Ir::insts()[gi];
+    if g_min.op != ir::Op.Iconst || g_min.ty != be::Ty.I64 || g_min.imm != RUNROLL_MIN_N || g_min.next < 0 {
+        return 1;
+    }
+    let g_ok = ir::Ir::insts()[g_min.next];
+    if g_ok.op != ir::Op.Icmp || g_ok.cc != ir::Cond.Sge || ir::at(g_ok.args, 0) != lim_g || ir::at(g_ok.args, 1) != ir::at(g_min.results, 0) || g_ok.next < 0 {
+        return 1;
+    }
+    let g_br = ir::Ir::insts()[g_ok.next];
+    if g_br.op != ir::Op.Brif || g_br.next >= 0 || ir::at(g_br.args, 0) != ir::at(g_ok.results, 0) {
+        return 1;
+    }
+    let gc0 = ir::Ir::calls()[g_br.calls.first];
+    let gc1 = ir::Ir::calls()[g_br.calls.first + 1];
+    if gc0.dest != g2 || gc0.args.n != 0 || gc1.dest != h || gc1.args.n != pa.len {
+        return 1;
+    }
+    for k in 0..pa.len {
+        if ir::at(gc1.args, k) != pa[k] {
+            return 1;
+        }
+    }
+    // Check G2: iconst 3, isub lim_g, jump H4(pa).
+    let g2_0 = ir::Ir::blocks()[g2].first;
+    if g2_0 < 0 {
+        return 1;
+    }
+    let xk3 = ir::Ir::insts()[g2_0];
+    if xk3.op != ir::Op.Iconst || xk3.ty != be::Ty.I64 || xk3.imm != RUNROLL_F - 1 || xk3.next < 0 {
+        return 1;
+    }
+    let xlim4 = ir::Ir::insts()[xk3.next];
+    if xlim4.op != ir::Op.Isub || xlim4.ty != be::Ty.I64 || ir::at(xlim4.args, 0) != lim_g || ir::at(xlim4.args, 1) != ir::at(xk3.results, 0) || xlim4.next < 0 {
+        return 1;
+    }
+    let g2_j = ir::Ir::insts()[xlim4.next];
+    if g2_j.op != ir::Op.Jump || g2_j.next >= 0 {
+        return 1;
+    }
+    let g2c = ir::Ir::calls()[g2_j.calls.first];
+    if g2c.dest != h4 || g2c.args.n != pa.len {
+        return 1;
+    }
+    for k in 0..pa.len {
+        if ir::at(g2c.args, k) != pa[k] {
+            return 1;
+        }
+    }
+    // Check H4: params match H, icmp slt q[ivk], lim4, brif B4, H(q).
+    let qps = ir::Ir::blocks()[h4].params;
+    if qps.n != ps.n {
+        return 1;
+    }
+    for k in 0..ps.n {
+        if ir::ty_of(ir::at(qps, k)) != ir::ty_of(ir::at(ps, k)) {
+            return 1;
+        }
+    }
+    let h4_0 = ir::Ir::blocks()[h4].first;
+    if h4_0 < 0 {
+        return 1;
+    }
+    let hc4 = ir::Ir::insts()[h4_0];
+    if hc4.op != ir::Op.Icmp || hc4.cc != ir::Cond.Slt || ir::at(hc4.args, 0) != ir::at(qps, ivk) || ir::at(hc4.args, 1) != ir::at(xlim4.results, 0) || hc4.next < 0 {
+        return 1;
+    }
+    let h4_br = ir::Ir::insts()[hc4.next];
+    if h4_br.op != ir::Op.Brif || h4_br.next >= 0 || ir::at(h4_br.args, 0) != ir::at(hc4.results, 0) {
+        return 1;
+    }
+    let h4c0 = ir::Ir::calls()[h4_br.calls.first];
+    let h4c1 = ir::Ir::calls()[h4_br.calls.first + 1];
+    if h4c0.dest != b4 || h4c0.args.n != 0 || h4c1.dest != h || h4c1.args.n != qps.n {
+        return 1;
+    }
+    for k in 0..qps.n {
+        if ir::at(h4c1.args, k) != ir::at(qps, k) {
+            return 1;
+        }
+    }
+    // Check B4: RUNROLL_F copies of B, ending jump H4(env).
+    var env: i64[>..<] = [];
+    for k in 0..qps.n {
+        env.push(ir::at(qps, k));
+    }
+    var cur = ir::Ir::blocks()[b4].first;
+    for j in 0..RUNROLL_F {
+        for k in 0..ps.n {
+            vmap[ir::at(ps, k) - fr.vbase] = env[k];
+        }
+        var bi = ir::Ir::blocks()[b].first;
+        while ir::Ir::insts()[bi].next >= 0 {
+            if cur < 0 {
+                return 1;
+            }
+            let bx = ir::Ir::insts()[bi];
+            let ux = ir::Ir::insts()[cur];
+            if ux.op != bx.op || ux.ty != bx.ty || ux.imm != bx.imm || ux.ref != bx.ref
+                || ux.size != bx.size || ux.signed != bx.signed || ux.cc != bx.cc
+                || ux.args.n != bx.args.n || ux.results.n != bx.results.n {
+                return 1;
+            }
+            for q in 0..bx.args.n {
+                let v = ir::at(bx.args, q);
+                let want = if vmap[v - fr.vbase] >= 0 {
+                    vmap[v - fr.vbase]
+                } else {
+                    v
+                };
+                if ir::at(ux.args, q) != want {
+                    return 1;
+                }
+            }
+            for q in 0..bx.results.n {
+                vmap[ir::at(bx.results, q) - fr.vbase] = ir::at(ux.results, q);
+            }
+            bi = bx.next;
+            cur = ux.next;
+        }
+        for k in 0..ps.n {
+            let v = ir::at(lat, k);
+            env[k] = if vmap[v - fr.vbase] >= 0 {
+                vmap[v - fr.vbase]
+            } else {
+                v
+            };
+        }
+    }
+    if cur < 0 {
+        return 1;
+    }
+    let bj = ir::Ir::insts()[cur];
+    if bj.op != ir::Op.Jump || bj.next >= 0 {
+        return 1;
+    }
+    let bc = ir::Ir::calls()[bj.calls.first];
+    if bc.dest != h4 || bc.args.n != env.len {
+        return 1;
+    }
+    for k in 0..env.len {
+        if ir::at(bc.args, k) != env[k] {
+            return 1;
+        }
+    }
+    return 0;
+}

@@ -14,19 +14,26 @@
 // is `isub x, (imul q, c)`. The old instruction stays as the last of its
 // sequence (its result kept); magic_check matches each sequence back
 // from it and checks the theorem's bound for its m and s in 128-bit
-// arithmetic.
+// arithmetic. What the division's own definition bounded its result to
+// (shape.honk: a remainder below c, a quotient of a bounded dividend),
+// which the sequence no longer shows, stays on the result as a proven
+// Range fact made from proven facts alone; magic_check derives each such
+// fact again from the old operation and its dividend's bounds now.
 namespace beopt;
 import demand.be_ir;
 import demand.be_opt;
 import be.types;
 import be.ir.ir;
 import be.ir.edit;
+import be.ir.facts;
 import .util;
 import .fold;
+import .shape;
 import .vsnap;
 import .vpass;
 import .thread;
 import .divs;
+import .magic_32;
 
 // --- 128-bit unsigned arithmetic, as (hi, lo) u64 pairs ---------------------
 
@@ -312,14 +319,14 @@ fn quotient(b: i64, i: i64, prev: i64[1]&, x: i64, c: u64, brk: bool) -> ir::Op,
     return ir::Op.Ushr, w, ks;
 }
 
-fn magic_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
+fn magic_func(f: i64, cfg: Config, st: Stats&, wit: i64[>..<]&) / { ir::Ir } {
     let fr0 = ir::Ir::funcs()[f];
     var any = false;
     for q in 0..fr0.layout.n {
         var i = ir::Ir::blocks()[ir::at(fr0.layout, q)].first;
         while i >= 0 {
             let x = ir::Ir::insts()[i];
-            if divlike(x.op) && x.ty == be::Ty.I64 {
+            if divlike(x.op) && (x.ty == be::Ty.I64 || x.ty == be::Ty.I32) {
                 any = true;
             }
             i = x.next;
@@ -344,39 +351,86 @@ fn magic_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
                 c = c2;
                 isk = k2;
             }
-            if divlike(x.op) && x.ty == be::Ty.I64 && isk && magic_divisor(c) {
+            let is64 = x.ty == be::Ty.I64 && isk && magic_divisor(c);
+            let signed = x.op == ir::Op.Sdiv || x.op == ir::Op.Srem;
+            var m32: u64 = 0;
+            var s32 = -1;
+            if divlike(x.op) && x.ty == be::Ty.I32 && isk && magic_divisor32(c) {
+                let mm, ss = magic32_for(c as! u64, signed);
+                m32 = mm;
+                s32 = ss;
+            }
+            let is32 = s32 >= 0;
+            if divlike(x.op) && (is64 || is32) {
                 let xv = ir::at(x.args, 0);
+                // The result's bounds by its definition, while it shows them.
+                var rlo = 0;
+                var rhi = 0;
+                var rok = false;
+                if cfg.facts && x.results.n == 1 {
+                    let l, h, known = shape_op(proven_only(cfg), ir::at(x.results, 0), false, SHAPE_DEPTH);
+                    rlo = l;
+                    rhi = h;
+                    rok = known;
+                }
                 let brk = cfg.break_pass == PASS_MAGIC;
-                let signed = x.op == ir::Op.Sdiv || x.op == ir::Op.Srem;
                 var op = ir::Op.Isub;
                 var a0 = -1;
                 var a1 = -1;
-                if signed {
-                    let o2, b0, b1 = squotient(b, i, prev, xv, c as! u64, brk);
+                if is64 {
+                    if signed {
+                        let o2, b0, b1 = squotient(b, i, prev, xv, c as! u64, brk);
+                        op = o2;
+                        a0 = b0;
+                        a1 = b1;
+                    } else {
+                        let o2, b0, b1 = quotient(b, i, prev, xv, c as! u64, brk);
+                        op = o2;
+                        a0 = b0;
+                        a1 = b1;
+                    }
+                } else if signed {
+                    let o2, b0, b1 = squotient32(b, i, prev, xv, m32, s32, brk);
                     op = o2;
                     a0 = b0;
                     a1 = b1;
                 } else {
-                    let o2, b0, b1 = quotient(b, i, prev, xv, c as! u64, brk);
+                    let o2, b0, b1 = uquotient32(b, i, prev, xv, m32, s32, brk);
                     op = o2;
                     a0 = b0;
                     a1 = b1;
                 }
                 if x.op == ir::Op.Udiv || x.op == ir::Op.Sdiv {
                     ir::Ir::lists()[x.args.first] = a0;
-                    ir::Ir::lists()[x.args.first + 1] = a1;
+                    if a1 >= 0 {
+                        ir::Ir::lists()[x.args.first + 1] = a1;
+                    } else {
+                        ir::Ir::insts()[i].args.n = 1;
+                    }
                     ir::Ir::insts()[i].op = op;
                 } else {
-                    let qa: i64[2] = [a0, a1];
-                    let qv = op_before(b, i, prev[0], op, qa);
+                    var qv = -1;
+                    if a1 >= 0 {
+                        let qa: i64[2] = [a0, a1];
+                        qv = op_before_ty(b, i, prev[0], op, x.ty, qa);
+                    } else {
+                        let qa: i64[1] = [a0];
+                        qv = op_before_ty(b, i, prev[0], op, x.ty, qa);
+                    }
                     prev[0] = ir::Ir::values()[qv].at;
                     let pa: i64[2] = [qv, ir::at(x.args, 1)];
-                    let p = op_before(b, i, prev[0], ir::Op.Imul, pa);
+                    let p = op_before_ty(b, i, prev[0], ir::Op.Imul, x.ty, pa);
                     prev[0] = ir::Ir::values()[p].at;
                     ir::Ir::lists()[x.args.first + 1] = p;
                     ir::Ir::insts()[i].op = ir::Op.Isub;
                 }
                 ir::Ir::insts()[i].facts = -1;
+                if rok {
+                    ir::value_fact(ir::at(x.results, 0), ir::FactKind.Range, ir::Tier.Proven, rlo, rhi);
+                    wit.push(i);
+                    wit.push(rlo);
+                    wit.push(rhi);
+                }
                 st.magic += 1;
             }
             prev[0] = i;
@@ -384,6 +438,15 @@ fn magic_func(f: i64, cfg: Config, st: Stats&) / { ir::Ir } {
         }
     }
     ir::close_reopened();
+}
+
+// cfg trusting proven facts alone, with no pass broken: what a proven
+// fact may be made from.
+fn proven_only(cfg: Config) -> Config {
+    var pc = cfg;
+    pc.min = ir::Tier.Proven;
+    pc.break_pass = -1;
+    return pc;
 }
 
 fn divlike(op: ir::Op) -> bool {
@@ -485,14 +548,25 @@ fn quotient_ok(op: ir::Op, a0: i64, a1: i64, x: i64, c: u64) -> bool / { ir::Ir 
 // (an iconst, umulhi, isub, ushr, iadd or imul), before an old one. A
 // rewritten `udiv x, c` (c the snapshot's constant) is now its quotient
 // sequence's last instruction; a rewritten `urem x, c` is `isub x, p`,
-// p = imul q, c, q a quotient sequence of x and c. Returns how many
+// p = imul q, c, q a quotient sequence of x and c. The facts made since
+// there were nfacts are the witness's (instruction, lo, hi), in order:
+// each a proven Range on a rewritten division's result that holds what
+// the old operation gives for its dividend's bounds now. Returns how many
 // checks fail.
-fn magic_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
+fn magic_check(f: i64, cfg: Config, s: Snap&, wit: const i64[:], nfacts: i64) -> i64 / { ir::Ir } {
     let fr = ir::Ir::funcs()[f];
     if !same_layout(f, s) {
         return 1;
     }
     var bad = 0;
+    if ir::Ir::facts().len - nfacts != wit.len / 3 {
+        bad += 1;
+    }
+    for w in 0..wit.len / 3 {
+        if !fact_ok(f, cfg, s, wit[3 * w], nfacts + w, wit[3 * w + 1], wit[3 * w + 2]) {
+            bad += 1;
+        }
+    }
     var defk: i64[>..<] = [];
     snap_defs(s, defk);
     var now: i64[>..] = [];
@@ -506,7 +580,7 @@ fn magic_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
             let x = ir::Ir::insts()[i];
             let k = hm_get(s.hkeys, s.hvals, i);
             if k < 0 {
-                let ok = x.op == ir::Op.Iconst || x.op == ir::Op.Umulhi || x.op == ir::Op.Smulhi || x.op == ir::Op.Isub || x.op == ir::Op.Ushr || x.op == ir::Op.Sshr || x.op == ir::Op.Iadd || x.op == ir::Op.Imul;
+                let ok = x.op == ir::Op.Iconst || x.op == ir::Op.Umulhi || x.op == ir::Op.Smulhi || x.op == ir::Op.Isub || x.op == ir::Op.Ushr || x.op == ir::Op.Sshr || x.op == ir::Op.Iadd || x.op == ir::Op.Imul || x.op == ir::Op.Sextend || x.op == ir::Op.Uextend || x.op == ir::Op.Ireduce;
                 if !ok || x.facts >= 0 || x.results.n != 1 || ir::at(x.results, 0) - fr.vbase < s.nvals || x.next < 0 {
                     bad += 1;
                 }
@@ -537,21 +611,30 @@ fn magic_ok(f: i64, s: Snap&, defk: const i64[:], q: i64) -> bool / { ir::Ir } {
     let vb = fr.vbase;
     let x = ir::Ir::insts()[s.insts[q]];
     let old = s.recs[q];
-    if !divlike(old.op) || old.ty != be::Ty.I64 || x.args.n != 2 || x.facts >= 0 {
+    let is64 = old.ty == be::Ty.I64;
+    let is32 = old.ty == be::Ty.I32;
+    if !divlike(old.op) || (!is64 && !is32) || x.facts >= 0 {
         return false;
     }
     let oc = s.ops[s.ostart[q] + 1];
     let ox = s.ops[s.ostart[q]];
-    if oc < 0 || oc >= defk.len || defk[oc] < 0 || s.recs[defk[oc]].op != ir::Op.Iconst || !magic_divisor(s.recs[defk[oc]].imm) {
+    if oc < 0 || oc >= defk.len || defk[oc] < 0 || s.recs[defk[oc]].op != ir::Op.Iconst {
         return false;
     }
-    let c = s.recs[defk[oc]].imm as! u64;
+    let ci = s.recs[defk[oc]].imm;
+    if is64 && !magic_divisor(ci) || is32 && !magic_divisor32(ci) {
+        return false;
+    }
+    let c = ci as! u64;
     let xv = vb + ox;
     let signed = old.op == ir::Op.Sdiv || old.op == ir::Op.Srem;
     if old.op == ir::Op.Udiv || old.op == ir::Op.Sdiv {
-        return qok(signed, x.op, ir::at(x.args, 0), ir::at(x.args, 1), xv, c);
+        if is32 {
+            return qok32(signed, x.op, x.args, xv, c);
+        }
+        return x.args.n == 2 && qok(signed, x.op, ir::at(x.args, 0), ir::at(x.args, 1), xv, c);
     }
-    if x.op != ir::Op.Isub || ir::at(x.args, 0) != xv {
+    if x.args.n != 2 || x.op != ir::Op.Isub || ir::at(x.args, 0) != xv {
         return false;
     }
     let p = def_if(ir::at(x.args, 1), ir::Op.Imul);
@@ -564,7 +647,10 @@ fn magic_ok(f: i64, s: Snap&, defk: const i64[:], q: i64) -> bool / { ir::Ir } {
         return false;
     }
     let qx = ir::Ir::insts()[qi.at];
-    return qok(signed, qx.op, ir::at(qx.args, 0), ir::at(qx.args, 1), xv, c);
+    if is32 {
+        return qok32(signed, qx.op, qx.args, xv, c);
+    }
+    return qx.args.n == 2 && qok(signed, qx.op, ir::at(qx.args, 0), ir::at(qx.args, 1), xv, c);
 }
 
 fn qok(signed: bool, op: ir::Op, a0: i64, a1: i64, x: i64, c: u64) -> bool / { ir::Ir } {
@@ -573,4 +659,39 @@ fn qok(signed: bool, op: ir::Op, a0: i64, a1: i64, x: i64, c: u64) -> bool / { i
     } else {
         quotient_ok(op, a0, a1, x, c)
     };
+}
+
+// Whether fact id is a proven Range [lo, hi] on the result of instruction
+// i, a division or remainder magic rewrote, that contains what the old
+// operation (the snapshot's) gives for its constant and its dividend's
+// bounds from proven facts now.
+fn fact_ok(f: i64, cfg: Config, s: Snap&, i: i64, id: i64, lo: i64, hi: i64) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let q = hm_get(s.hkeys, s.hvals, i);
+    if q < 0 || id < 0 || id >= ir::Ir::facts().len || !cfg.facts {
+        return false;
+    }
+    let old = s.recs[q];
+    let x = ir::Ir::insts()[i];
+    if !divlike(old.op) || (old.ty != be::Ty.I64 && old.ty != be::Ty.I32) || x.op == old.op || x.results.n != 1 {
+        return false;
+    }
+    let ft = ir::Ir::facts()[id];
+    if ft.kind != ir::FactKind.Range || ft.tier != ir::Tier.Proven || ft.a != lo || ft.b != hi || !fact_on(ir::at(x.results, 0), id) {
+        return false;
+    }
+    var defk: i64[>..<] = [];
+    snap_defs(s, defk);
+    let oc = s.ops[s.ostart[q] + 1];
+    if oc < 0 || oc >= defk.len || defk[oc] < 0 || s.recs[defk[oc]].op != ir::Op.Iconst {
+        return false;
+    }
+    let c = s.recs[defk[oc]].imm;
+    if c <= 0 {
+        return false;
+    }
+    let xl, xh, xok = shape_bounds(proven_only(cfg), fr.vbase + s.ops[s.ostart[q]], false);
+    let mx, bits = smax_of(old.ty);
+    let elo, ehi, eok = divrem_bounds(old.op, c, xl, xh, xok, mx, false);
+    return eok && lo <= elo && ehi <= hi;
 }

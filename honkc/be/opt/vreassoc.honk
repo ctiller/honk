@@ -1,0 +1,256 @@
+// reassoc's validator (reassoc.honk; per compilation). Every old
+// instruction is in its place with its operands, but the roots reassoc
+// rewrote; every new one is an iconst, iadd, isub, imul or ishl without
+// facts, before an old one. A rewritten root was an iadd or isub of int
+// type T and is the last operation of its sum now (an iadd, isub, imul
+// or ishl), its instruction's facts gone. Its old value,
+// from the snapshot: K plus each leaf times a coefficient, by the tree
+// rule (below the root, in its block: the iadds, isubs, imuls by a
+// constant and ishls by a constant of type T with one use, and the iadds
+// and isubs with a constant operand; constants are K's, everything else
+// a leaf). Its value now: the same kind of sum through the root as it
+// is and the new instructions alone (each of type T; an imul by a
+// constant, an ishl by a constant below T's width), every old value a
+// leaf. The two sums are
+// equal in T's arithmetic: K, and each leaf's coefficient. Returns how
+// many checks fail.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import .util;
+import .fold;
+import .vsnap;
+import .vpass;
+import .thread;
+import .combine;
+import .reassoc;
+
+let VREASSOC_MAX_NODES: i64 = 4096;
+
+// Whether snapshot instruction d (its result used `uses` times) is a
+// node of a tree of type t in block position p.
+fn old_reassoc_node(s: Snap&, defk: const i64[:], kb: const i64[:], d: i64, t: be::Ty, p: i64, uses: i64) -> bool {
+    let rec = s.recs[d];
+    if rec.ty != t || kb[d] != p || s.rstart[d + 1] - s.rstart[d] != 1 || s.ostart[d + 1] - s.ostart[d] != 2 {
+        return false;
+    }
+    let c0, k0 = sconst(s, defk, s.ops[s.ostart[d]]);
+    let c1, k1 = sconst(s, defk, s.ops[s.ostart[d] + 1]);
+    return match rec.op {
+        Iadd,
+        Isub => uses == 1 || k0 || k1,
+        Imul => uses == 1 && (k0 || k1),
+        Ishl => uses == 1 && k1 && c1 >= 0 && c1 < ir::bits(t),
+        _ => false,
+    };
+}
+
+// Old local v times c into L, by the tree rule on the snapshot.
+fn old_sum(s: Snap&, defk: const i64[:], kb: const i64[:], uses: const i64[:], L: Lin&, v: i64, c: u64, t: be::Ty, p: i64, depth: i64) {
+    L.nodes += 1;
+    if L.nodes > VREASSOC_MAX_NODES || depth > 256 {
+        L.ok = false;
+        return;
+    }
+    let kv, isk = sconst(s, defk, v);
+    if isk {
+        L.k = L.k + c * (kv as! u64);
+        return;
+    }
+    let d = sdef(defk, v);
+    if d < 0 || !old_reassoc_node(s, defk, kb, d, t, p, uses[v]) {
+        lin_term(L, v, c);
+        return;
+    }
+    let a0 = s.ops[s.ostart[d]];
+    let a1 = s.ops[s.ostart[d] + 1];
+    match s.recs[d].op {
+        Iadd => {
+            old_sum(s, defk, kb, uses, L, a0, c, t, p, depth + 1);
+            old_sum(s, defk, kb, uses, L, a1, c, t, p, depth + 1);
+        },
+        Isub => {
+            old_sum(s, defk, kb, uses, L, a0, c, t, p, depth + 1);
+            old_sum(s, defk, kb, uses, L, a1, (0 as u64) - c, t, p, depth + 1);
+        },
+        Imul => {
+            let c1, k1 = sconst(s, defk, a1);
+            if k1 {
+                old_sum(s, defk, kb, uses, L, a0, c * (c1 as! u64), t, p, depth + 1);
+            } else {
+                let c0, k0 = sconst(s, defk, a0);
+                old_sum(s, defk, kb, uses, L, a1, c * (c0 as! u64), t, p, depth + 1);
+            }
+        },
+        _ => {
+            let c1, k1 = sconst(s, defk, a1);
+            old_sum(s, defk, kb, uses, L, a0, c * ((1 as u64) << (c1 as! u64)), t, p, depth + 1);
+        },
+    }
+}
+
+// Value v (as it is now) times c into L: a constant, a new instruction's
+// operands, or an old value as a leaf.
+fn new_sum(f: i64, s: Snap&, L: Lin&, v: i64, c: u64, t: be::Ty, depth: i64) / { ir::Ir } {
+    L.nodes += 1;
+    if L.nodes > VREASSOC_MAX_NODES || depth > 256 {
+        L.ok = false;
+        return;
+    }
+    let kv, isk = const_val(v);
+    if isk {
+        L.k = L.k + c * (kv as! u64);
+        return;
+    }
+    let d = ir::Ir::values()[v];
+    if d.def != ir::Def.Result || hm_get(s.hkeys, s.hvals, d.at) >= 0 {
+        lin_term(L, v - ir::Ir::funcs()[f].vbase, c);
+        return;
+    }
+    inst_sum(f, s, L, d.at, c, t, depth);
+}
+
+// Instruction i (a new one, or a rewritten root as it is now) times c
+// into L: an iadd or isub of type t, an imul by a constant, an ishl by a
+// constant below t's width.
+fn inst_sum(f: i64, s: Snap&, L: Lin&, i: i64, c: u64, t: be::Ty, depth: i64) / { ir::Ir } {
+    let x = ir::Ir::insts()[i];
+    if x.ty != t || x.results.n != 1 || x.args.n != 2 {
+        L.ok = false;
+        return;
+    }
+    let a0 = ir::at(x.args, 0);
+    let a1 = ir::at(x.args, 1);
+    let c1, k1 = const_val(a1);
+    match x.op {
+        Iadd => {
+            new_sum(f, s, L, a0, c, t, depth + 1);
+            new_sum(f, s, L, a1, c, t, depth + 1);
+        },
+        Isub => {
+            new_sum(f, s, L, a0, c, t, depth + 1);
+            new_sum(f, s, L, a1, (0 as u64) - c, t, depth + 1);
+        },
+        Imul => {
+            if !k1 {
+                L.ok = false;
+                return;
+            }
+            new_sum(f, s, L, a0, c * (c1 as! u64), t, depth + 1);
+        },
+        Ishl => {
+            if !k1 || c1 < 0 || c1 >= ir::bits(t) {
+                L.ok = false;
+                return;
+            }
+            new_sum(f, s, L, a0, c * ((1 as u64) << (c1 as! u64)), t, depth + 1);
+        },
+        _ => {
+            L.ok = false;
+        },
+    }
+}
+
+// Whether every leaf of A with a coefficient not 0 in `bits` bits has
+// that coefficient in B.
+fn sum_within(A: const Lin&, B: const Lin&, bits: i64) -> bool {
+    for j in 0..A.leaf.len {
+        let c = low_bits(A.coef[j], bits);
+        if c == 0 {
+            continue;
+        }
+        var found = false;
+        for q in 0..B.leaf.len {
+            if B.leaf[q] == A.leaf[j] {
+                found = low_bits(B.coef[q], bits) == c;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether old root q (in block position p), changed, is a rewrite of
+// reassoc's: its sum then and now equal.
+fn reassoc_ok(f: i64, s: Snap&, defk: const i64[:], kb: const i64[:], uses: const i64[:], q: i64, p: i64) -> bool / { ir::Ir } {
+    let vb = ir::Ir::funcs()[f].vbase;
+    let x = ir::Ir::insts()[s.insts[q]];
+    let old = s.recs[q];
+    let t = old.ty;
+    if (old.op != ir::Op.Iadd && old.op != ir::Op.Isub) || x.ty != t || !reassoc_ty(t)
+        || x.facts >= 0 || x.args.n != 2 || x.results.n != 1 || s.rstart[q + 1] - s.rstart[q] != 1
+        || ir::at(x.results, 0) - vb != s.res[s.rstart[q]] || s.ostart[q + 1] - s.ostart[q] != 2 {
+        return false;
+    }
+    let one: u64 = 1;
+    let minus = (0 as u64) - one;
+    var A = Lin {};
+    old_sum(s, defk, kb, uses, A, s.ops[s.ostart[q]], one, t, p, 0);
+    old_sum(s, defk, kb, uses, A, s.ops[s.ostart[q] + 1], if old.op == ir::Op.Iadd {
+        one
+    } else {
+        minus
+    }, t, p, 0);
+    var B = Lin {};
+    inst_sum(f, s, B, s.insts[q], one, t, 0);
+    let bits = ir::bits(t);
+    return A.ok && B.ok && low_bits(A.k, bits) == low_bits(B.k, bits) && sum_within(A, B, bits) && sum_within(B, A, bits);
+}
+
+fn reassoc_check(f: i64, s: Snap&) -> i64 / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if !same_layout(f, s) {
+        return 1;
+    }
+    var bad = 0;
+    var defk: i64[>..<] = [];
+    snap_defs(s, defk);
+    var kb: i64[>..<] = [];
+    snap_blocks(s, kb);
+    var uses: i64[>..<] = [];
+    uses.resize(s.nvals, 0);
+    for o in s.ops {
+        uses[o] += 1;
+    }
+    var now: i64[>..] = [];
+    for p in 0..s.blocks.len {
+        if !same_params(f, s, p) {
+            bad += 1;
+        }
+        var q = s.bstart[p];
+        var i = ir::Ir::blocks()[s.blocks[p]].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            let k = hm_get(s.hkeys, s.hvals, i);
+            if k < 0 {
+                let ok = x.op == ir::Op.Iconst || x.op == ir::Op.Iadd || x.op == ir::Op.Isub || x.op == ir::Op.Imul || x.op == ir::Op.Ishl;
+                if !ok || x.facts >= 0 || x.results.n != 1 || ir::at(x.results, 0) - fr.vbase < s.nvals || x.next < 0 {
+                    bad += 1;
+                }
+            } else if q >= s.bstart[p + 1] || s.insts[q] != i {
+                bad += 1;
+            } else {
+                let old = s.recs[q];
+                if !ops_now(f, s, q, now) {
+                    bad += 1;
+                } else if x.op == old.op && same_ops(s, q, now) {
+                    if x.ty != old.ty || x.imm != old.imm || x.ref != old.ref || x.size != old.size || x.signed != old.signed || !same_dests(s, q) {
+                        bad += 1;
+                    }
+                } else if !reassoc_ok(f, s, defk, kb, uses, q, p) {
+                    bad += 1;
+                }
+                q += 1;
+            }
+            i = x.next;
+        }
+        if q != s.bstart[p + 1] {
+            bad += 1;
+        }
+    }
+    return bad;
+}
