@@ -11,10 +11,12 @@ print(f(if c { 1 } else { 2 }));
 ```
 
 honki picks `f<T>(x: T&)` for all three and rejects each with "a mutable
-reference argument must name storage", and does the same where the first
-function is `fn f(x: i64&)`. honkc prints `2` for all three. (A honki change
-under review left the generic one out for `f(7)` alone, judging by the
-argument's form; it was taken back for want of text.)
+reference argument must name storage". Where the first function is the
+non-generic `fn f(x: i64&)`, honki prints `2` for `f(7)` and for the `if`
+form, and rejects only `f(n + 1)`: it leaves the writable-reference
+overload out for some argument forms and not others. honkc prints `2` for
+all six. (A honki change under review also left the generic one out for
+`f(7)` alone; it was taken back for want of text.)
 
 What the text says near this, in
 `docs/design/language/07.2-parameter-passing.md` (§7.2): "Mutable reference
