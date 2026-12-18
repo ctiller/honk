@@ -156,17 +156,19 @@ Collapsed or reversed source spans are device dependent.
 
 ## Results
 
-The 7,254 matching layout traces contain 25,893 control records.
-Coverage includes 2,879 TextureRect, 280 NinePatchRect and 2,020 container probes.
-The [separator cases](../../ports/godot/separator_cases.py) add 308 frames
+7,452 layout traces match across 26,487 control records, with 2,879
+TextureRect, 280 NinePatchRect and 2,218 container probes.
+[Direction changes](../../ports/godot/direction_cases.py) on ancestors
+queue box, grid and flow sorts even if effective direction stays the same
+(198 frames, 594 records).
+[Separators](../../ports/godot/separator_cases.py) add 308 frames
 and 440 records, including 28 frames in boxes.
-The [flow cases](../../ports/godot/flow_cases.py) contribute 372 frames,
+[Flow](../../ports/godot/flow_cases.py) adds 372 frames,
 2,452 control records and 396 line counts.
-The [grid cases](../../ports/godot/grid_cases.py) contribute 432 frames and
+[Grid](../../ports/godot/grid_cases.py) adds 432 frames and
 2,628 records, [aspect ratio](../../ports/godot/aspect_cases.py) 112 frames and
 336 records, and [box layout](../../ports/godot/box_cases.py) 772 frames and
 4,072 records.
-On showing a box, an invalid minimum uses the full inherited limits
-before the next sort divides the space.
-A further 48 frames check cached ColorRect drawing across changes to
+Showing a box with an invalid minimum uses full inherited limits until sorting.
+48 frames check cached ColorRect drawing after changes to
 clipping, pivot, anchors, texture filtering and repeat.
