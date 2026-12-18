@@ -202,6 +202,11 @@ RUNNERS = {
     "honkc/tc/testdata/mixed_string_branches/run.py": [
         ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
     ],
+    "honkc/tc/testdata/name_meanings/run.py": [
+        ["--honkc", "{honkc}", "--backend", "x64"],
+        ["--honkc", "{honkc}", "--backend", "c"],
+        ["--honkc", "{honkc}", "--backend", "ir"],
+    ],
     "honkc/tc/testdata/nominal_defaults/run.py": [
         ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
     ],
