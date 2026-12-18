@@ -170,10 +170,10 @@ returns a retained ID or -1. The Window itself has no ID. Owner-unique
 `%Name` paths, rename notifications and custom name separators remain unsupported.
 
 The [name comparison](../../ports/godot/name_fingerprint.py) checks
-2,652 records over 114 tree states. Each state includes sibling order,
+2,787 records over 116 tree states. Each state includes sibling order,
 absolute paths, every ordered pair of relative paths, their lookup results
-and 22 extra path probes. It covers 29 canvas classes
+and 22 extra path probes. It covers 30 canvas classes
 and Node3D, including the two instanced `Tip` nodes in the rig.
 All bytes matched Godot 4.7.2 at `-O0`, `-O1` and `-O2` with `honkc`.
 The name trace SHA-256 was
-`a66f945ddc894e5c837a7a0376725eff6a1438a1b26765b162941e9d4ef5f701`.
+`86184442a9c739256749928b41e41d4ef834200854e7dc9d7e706b65b0e71261`.

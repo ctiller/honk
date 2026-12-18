@@ -20,7 +20,9 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/verify-proved-XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 MODEL="state flags insn softfloat decode_sse decode exec_alu exec_sse exec"
-ENCODER="honkc/be/types.honk honkc/demand/be_x64.honk honkc/be/x64/x64.honk honkc/be/x64/x64_enc.honk"
+# (and the files they import: honkic is given every file honki reads of the program)
+ENCODER="honkc/be/types.honk honkc/demand/be_x64.honk honkc/be/x64/x64.honk honkc/be/x64/x64_enc.honk
+  honkc/be/x64/x64_regs.honk honkc/be/x64/x64_sse.honk honkc/be/x64/x64_abi.honk"
 PROOFS="Window MovRR Disp MovImm AluRR Layout Bytes Mem MovMem StoreLoad"
 THEOREMS="Proofs.codeAt_of_bytes Proofs.codeAt_of_region Proofs.laid_alone Proofs.write_byte_in Proofs.read_byte_in Proofs.write_mem_in Proofs.read_mem_in Proofs.mov_rr_moves Proofs.mov_rr_alone Proofs.mov_ri_sets Proofs.mov_ri_alone Proofs.alu_rr_steps Proofs.mov_mr_stores Proofs.mov_rm_loads Proofs.mov_mr_writes Proofs.mov_rm_reads"
 AXIOMS="propext Quot.sound Classical.choice"
@@ -49,8 +51,8 @@ prove() {
   }
   : > "$dir/proofs.txt"
   cd "$tree"
-  logged defs.txt "$honkic" "$dir/X64m.lean" $(for m in $MODEL; do echo "machine/x64/$m.honk"; done) || return 0
-  logged defs.txt "$honkic" "$dir/X64enc.lean" --root mov_rr --root mov_rm --root mov_mr --root alu_rr --root mov_ri --namespace x64 $ENCODER || return 0
+  logged defs.txt "$honkic" "$dir/X64m.lean" --stdlib "$ROOT/stdlib" $(for m in $MODEL; do echo "machine/x64/$m.honk"; done) || return 0
+  logged defs.txt "$honkic" "$dir/X64enc.lean" --stdlib "$ROOT/stdlib" --root mov_rr --root mov_rm --root mov_mr --root alu_rr --root mov_ri --namespace x64 --package honkc $ENCODER || return 0
   cp "$tree/honkic/Honk.lean" "$tree"/verify/proved/*.lean "$dir/"
   cd "$dir"
   export LEAN_PATH="$dir"
@@ -79,17 +81,15 @@ build "$ROOT/honkic/main.honk" "$TMP/honkic" >&2
 (cd "$TMP/real" && LEAN_PATH="$TMP/real" "$LEAN" EncDump.lean) > "$TMP/lean.txt" 2>&1 || true
 "$TMP/gate" encodings "$TMP/honk.txt" "$TMP/lean.txt" 29184
 
-# mutant <label> <file> <old> <new>: the tree with <old> replaced by <new> in <file> must fail prove,
-# at the proofs. Mutations are checked JOBS at once; each writes its verdict to $TMP/verdict.<n>, and
+# mutant <label> <proof> <file> <old> <new>: in the tree with <old> replaced by <new> in <file>, Lean must
+# report an error in <proof>.lean. Mutations are checked JOBS at once; each writes its verdict to $TMP/verdict.<n>, and
 # $TMP/ok.<n> where it is the right one.
 JOBS="${JOBS:-1}"
 count=0
 one_mutant() {
-  local n="$1" label="$2" file="$3" old="$4" new="$5" tree="$TMP/tree.$1" dir="$TMP/mutant.$1" honkic="$TMP/honkic"
-  mkdir -p "$tree/honkc/be/x64" "$tree/honkc/demand" "$tree/machine" "$tree/verify"
-  cp "$ROOT/honkc/be/types.honk" "$tree/honkc/be/"
-  cp "$ROOT/honkc/demand/be_x64.honk" "$tree/honkc/demand/"
-  cp "$ROOT/honkc/be/x64/x64.honk" "$ROOT/honkc/be/x64/x64_enc.honk" "$tree/honkc/be/x64/"
+  local n="$1" label="$2" proof="$3" file="$4" old="$5" new="$6" tree="$TMP/tree.$1" dir="$TMP/mutant.$1" honkic="$TMP/honkic"
+  mkdir -p "$tree/machine" "$tree/verify"
+  cp -r "$ROOT/honkc" "$tree/honkc"
   cp -r "$ROOT/machine/x64" "$tree/machine/x64"
   cp -r "$ROOT/honkic" "$tree/honkic"
   cp -r "$ROOT/verify/proved" "$tree/verify/proved"
@@ -99,7 +99,7 @@ one_mutant() {
     honkic/*.honk) honkic="$tree/translator"; build "$tree/honkic/main.honk" "$honkic" || return 0 ;;
   esac
   (prove "$honkic" "$tree" "$dir")
-  if "$TMP/gate" unproved "$dir" "$label" $THEOREMS -- $AXIOMS; then
+  if "$TMP/gate" unproved "$dir" "$label" "$proof" $THEOREMS -- $AXIOMS; then
     touch "$TMP/ok.$n"
   fi
   rm -rf "$tree" "$dir"
@@ -113,56 +113,56 @@ mutant() {
 }
 
 # Miscompiles in the pass: the real encoder's source, changed.
-mutant "encoder: mov_rr swaps its operands" honkc/be/x64/x64_enc.honk \
+mutant "encoder: mov_rr swaps its operands" MovRR honkc/be/x64/x64_enc.honk \
   'enc_rr(c, pfx(t), wide(t), op8(t, 0x88, 0x89), src.n, dst.n, byte(t) && (rex_byte(src.n) || rex_byte(dst.n)));' \
   'enc_rr(c, pfx(t), wide(t), op8(t, 0x88, 0x89), dst.n, src.n, byte(t) && (rex_byte(src.n) || rex_byte(dst.n)));'
-mutant "encoder: mov_rr leaves out the REX that spl..dil need" honkc/be/x64/x64_enc.honk \
+mutant "encoder: mov_rr leaves out the REX that spl..dil need" MovRR honkc/be/x64/x64_enc.honk \
   'enc_rr(c, pfx(t), wide(t), op8(t, 0x88, 0x89), src.n, dst.n, byte(t) && (rex_byte(src.n) || rex_byte(dst.n)));' \
   'enc_rr(c, pfx(t), wide(t), op8(t, 0x88, 0x89), src.n, dst.n, byte(t) && rex_byte(src.n));'
-mutant "encoder: REX.R lands in REX.X" honkc/be/x64/x64_enc.honk \
+mutant "encoder: REX.R lands in REX.X" MovRR honkc/be/x64/x64_enc.honk \
   '| (((r >> 3) & 1) << 2) |' '| (((r >> 3) & 1) << 1) |'
-mutant "encoder: a 16-bit move loses its operand-size prefix" honkc/be/x64/x64_enc.honk \
+mutant "encoder: a 16-bit move loses its operand-size prefix" MovRR honkc/be/x64/x64_enc.honk \
   '    return if t == be::Ty.I16 {
         0x66' '    return if t == be::Ty.I8 {
         0x66'
-mutant "encoder: alu_rr's opcode reads the other way" honkc/be/x64/x64_enc.honk \
+mutant "encoder: alu_rr's opcode reads the other way" AluRR honkc/be/x64/x64_enc.honk \
   '    return 8 * alu_n(op) + op8(t, 0, 1);' '    return 8 * alu_n(op) + op8(t, 2, 3);'
-mutant "encoder: sub and cmp trade their numbers" honkc/be/x64/x64_enc.honk \
+mutant "encoder: sub and cmp trade their numbers" AluRR honkc/be/x64/x64_enc.honk \
   '        Sub => 5,
         Xor => 6,
         Cmp => 7,' '        Sub => 7,
         Xor => 6,
         Cmp => 5,'
-mutant "encoder: mov_mr writes the load's opcode" honkc/be/x64/x64_enc.honk \
+mutant "encoder: mov_mr writes the load's opcode" MovMem honkc/be/x64/x64_enc.honk \
   'enc_rm(c, pfx(t), wide(t), op8(t, 0x88, 0x89), src.n, m, 0, byte(t) && rex_byte(src.n));' \
   'enc_rm(c, pfx(t), wide(t), op8(t, 0x8a, 0x8b), src.n, m, 0, byte(t) && rex_byte(src.n));'
-mutant "encoder: mov_rm writes the store's opcode" honkc/be/x64/x64_enc.honk \
+mutant "encoder: mov_rm writes the store's opcode" MovMem honkc/be/x64/x64_enc.honk \
   'enc_rm(c, pfx(t), wide(t), op8(t, 0x8a, 0x8b), dst.n, m, 0, byte(t) && rex_byte(dst.n));' \
   'enc_rm(c, pfx(t), wide(t), op8(t, 0x88, 0x89), dst.n, m, 0, byte(t) && rex_byte(dst.n));'
-mutant "encoder: put32 writes its halves in the wrong order" honkc/be/x64/x64.honk \
+mutant "encoder: put32 writes its halves in the wrong order" MovImm honkc/be/x64/x64.honk \
   '    put16(c, v);
     put16(c, v >> 16);' '    put16(c, v >> 16);
     put16(c, v);'
-mutant "encoder: a base of rsp or r12 gets no SIB byte" honkc/be/x64/x64_enc.honk \
+mutant "encoder: a base of rsp or r12 gets no SIB byte" MovMem honkc/be/x64/x64_enc.honk \
   'if (v.base.n & 7) == 4 {' 'if (v.base.n & 7) == 12 {'
-mutant "encoder: the displacement byte is one too large" honkc/be/x64/x64_enc.honk \
+mutant "encoder: the displacement byte is one too large" MovMem honkc/be/x64/x64_enc.honk \
   '    if md == 1 {
         put8(c, disp);' '    if md == 1 {
         put8(c, disp + 1);'
-mutant "encoder: a negative 64-bit constant is written as the 32-bit move" honkc/be/x64/x64_enc.honk \
+mutant "encoder: a negative 64-bit constant is written as the 32-bit move" MovImm honkc/be/x64/x64_enc.honk \
   '        if v >= 0 && v <= 0xffffffff {' '        if v >= -2147483648 && v <= 0xffffffff {'
-mutant "encoder: put64 writes its halves in the wrong order" honkc/be/x64/x64.honk \
+mutant "encoder: put64 writes its halves in the wrong order" MovImm honkc/be/x64/x64.honk \
   '    put32(c, v);
     put32(c, v >> 32);' '    put32(c, v >> 32);
     put32(c, v);'
-mutant "encoder: mov_ri takes the byte opcode for the wide move" honkc/be/x64/x64_enc.honk \
+mutant "encoder: mov_ri takes the byte opcode for the wide move" MovImm honkc/be/x64/x64_enc.honk \
   '    return op8(t, 0xb0, 0xb8) + (r & 7);' '    return op8(t, 0xb8, 0xb0) + (r & 7);'
-mutant "encoder: a 16-bit immediate is written as four bytes" honkc/be/x64/x64_enc.honk \
+mutant "encoder: a 16-bit immediate is written as four bytes" MovImm honkc/be/x64/x64_enc.honk \
   '        I16 => put16(c, v),
         _ => put32(c, v),' '        I16 => put32(c, v),
         _ => put32(c, v),'
 # A wrong machine model.
-mutant "model: mov r/m, imm32 does not sign-extend its immediate" machine/x64/decode.honk \
+mutant "model: mov r/m, imm32 does not sign-extend its immediate" MovImm machine/x64/decode.honk \
   '        if op == 0xc6 {
             ins.size = 1;
         }
@@ -170,50 +170,50 @@ mutant "model: mov r/m, imm32 does not sign-extend its immediate" machine/x64/de
             ins.size = 1;
         }
         let im, oki = fetch_unsigned(f, imm_bytes_for(ins.size));'
-mutant "model: the halves of eight fetched bytes are joined at 31 bits" machine/x64/insn.honk \
+mutant "model: the halves of eight fetched bytes are joined at 31 bits" MovImm machine/x64/insn.honk \
   '    return lo | (hi << 32), true;' '    return lo | (hi << 31), true;'
-mutant "model: an address through rbp leaves the register out" machine/x64/insn.honk \
+mutant "model: an address through rbp leaves the register out" MovMem machine/x64/insn.honk \
   '        if a.has_base {' '        if a.has_base && a.base != 5 {'
-mutant "model: the decoder takes ModRM.reg from the r/m bits" machine/x64/insn.honk \
+mutant "model: the decoder takes ModRM.reg from the r/m bits" MovRR machine/x64/insn.honk \
   '    reg_out = modrm_reg(b, rex_r);' '    reg_out = modrm_rm(b, rex_r);'
-mutant "model: a fetched byte is not counted" machine/x64/insn.honk \
+mutant "model: a fetched byte is not counted" MovRR machine/x64/insn.honk \
   '    let b = f.win[f.off];
     f.off += 1;' '    let b = f.win[f.off];'
-mutant "model: a 32-bit write keeps the high half" machine/x64/state.honk \
+mutant "model: a 32-bit write keeps the high half" MovRR machine/x64/state.honk \
   '        return val & 0xffffffff;
     }
     return val;' '        return (old_val & 0xffffffff00000000) | (val & 0xffffffff);
     }
     return val;'
 # A mistranslating honkic.
-mutant "honkic: << as >>" honkic/expr.honk 'Shl => "shl"' 'Shl => "shr"'
-mutant "honkic: a function that calls itself is given no depth to call in" honkic/Honk.lean \
+mutant "honkic: << as >>" MovRR honkic/expr.honk 'Shl => "shl"' 'Shl => "shr"'
+mutant "honkic: a function that calls itself is given no depth to call in" MovImm honkic/Honk.lean \
   'def callDepth : Nat := 1 <<< 16' 'def callDepth : Nat := 0'
-mutant "model: the halves of four fetched bytes are joined at eight bits" machine/x64/insn.honk \
+mutant "model: the halves of four fetched bytes are joined at eight bits" MovImm machine/x64/insn.honk \
   '    return lo | (hi << 16), true;' '    return lo | (hi << 8), true;'
-mutant "model: the window's bytes are read one address further on" machine/x64/insn.honk \
+mutant "model: the window's bytes are read one address further on" Window machine/x64/insn.honk \
   'let b, ok = peek_exec(m, base + (k as! u64));' 'let b, ok = peek_exec(m, base + (k as! u64) + 1);'
-mutant "model: a byte's place in its region is one further on" machine/x64/state.honk \
+mutant "model: a byte's place in its region is one further on" MovRR machine/x64/state.honk \
   'return r.data_off + ((addr - r.base) as! i64);' 'return r.data_off + ((addr - r.base) as! i64) + 1;'
-mutant "model: a written byte is not marked as written" machine/x64/state.honk \
+mutant "model: a written byte is not marked as written" Bytes machine/x64/state.honk \
   '    m.mem[idx] = val;
     m.written[idx] = true;' '    m.mem[idx] = val;'
-mutant "model: write_mem takes each byte eight bits further up" machine/x64/state.honk \
+mutant "model: write_mem takes each byte eight bits further up" Mem machine/x64/state.honk \
   'let b = ((val >> ((8 * k) as! u64)) & 0xff) as! u8;' 'let b = ((val >> ((8 * k + 8) as! u64)) & 0xff) as! u8;'
-mutant "model: read_mem joins each byte eight bits further up" machine/x64/state.honk \
+mutant "model: read_mem joins each byte eight bits further up" Mem machine/x64/state.honk \
   'v |= (b as u64) << ((8 * k) as! u64);' 'v |= (b as u64) << ((8 * k + 8) as! u64);'
-mutant "model: sub takes its operands the other way" machine/x64/exec_alu.honk \
+mutant "model: sub takes its operands the other way" AluRR machine/x64/exec_alu.honk \
   '            res = eval_sub(m, ins.size, a, b, false);' '            res = eval_sub(m, ins.size, b, a, false);'
-mutant "model: a load reads one byte further on" machine/x64/exec_alu.honk \
+mutant "model: a load reads one byte further on" MovMem machine/x64/exec_alu.honk \
   'return read_mem(m, effective_addr(m, a, next_rip), size);' \
   'return read_mem(m, effective_addr(m, a, next_rip) + 1, size);'
 # A weaker reading of the statement: the theorem must not hold of it.
-mutant "statement: a 32-bit store writes the low 16 bits" verify/proved/MovMem.lean \
+mutant "statement: a 32-bit store writes the low 16 bits" MovMem verify/proved/MovMem.lean \
   '  | .I32, x => U.and x (U.lit 64 0xffffffff)' '  | .I32, x => U.and x (U.lit 64 0xffff)'
-mutant "statement: a 32-bit move keeps the high half" verify/proved/MovRR.lean \
+mutant "statement: a 32-bit move keeps the high half" MovRR verify/proved/MovRR.lean \
   '    | .I32 => src.bv &&& 0xffffffff#64' \
   '    | .I32 => (old.bv &&& 0xffffffff00000000#64) ||| (src.bv &&& 0xffffffff#64)'
-mutant "statement: mov_ri takes every constant at every width" verify/proved/MovImm.lean \
+mutant "statement: mov_ri takes every constant at every width" MovImm verify/proved/MovImm.lean \
   'def Takes (t : x64.Ty) (v : I 64) : Prop := t = .I64 ∨ x64.imm_ok t v = .ok true' \
   'def Takes (t : x64.Ty) (v : I 64) : Prop := True'
 

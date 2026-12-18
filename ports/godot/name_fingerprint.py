@@ -14,7 +14,7 @@ else:
 OPS = ("rename", "reparent", "adopt", "remove", "add", "readable", "move", "new", "new-readable")
 CLASSES = ("Node2D", "Sprite2D", "AnimatedSprite2D", "Control", "ColorRect", "TextureRect",
            "NinePatchRect", "Camera2D", "CanvasLayer", "Parallax2D", "CanvasModulate", "PointLight2D",
-           "DirectionalLight2D", "Polygon2D", "Line2D", "Panel", "PanelContainer", "HSeparator", "VSeparator",
+           "DirectionalLight2D", "Polygon2D", "Line2D", "Panel", "PanelContainer", "ReferenceRect", "HSeparator", "VSeparator",
            "CenterContainer", "MarginContainer", "AspectRatioContainer", "BoxContainer", "HBoxContainer", "VBoxContainer",
            "GridContainer", "FlowContainer", "HFlowContainer", "VFlowContainer")
 PROBES = ("Left/Tip", "Right/Tip", "Right/@Node3D@2", "Right/Tip2", "Right/Tip3", "./Right//Tip/",

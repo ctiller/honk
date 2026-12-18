@@ -1,13 +1,11 @@
 # Canvas controls
 
-The [canvas port](godot.md) loads Godot 4.7.2 format-3 scenes.
-Run [paired checks](../../ports/godot/README.md#checks) from the repository root.
+[Canvas port](godot.md) · [Paired checks](../../ports/godot/README.md#checks)
 
 ## Layout
 
-Controls support anchors, offsets, 16 presets,
-growth directions, minimum and maximum size, pixel and proportional pivots
-and inherited or explicit LTR/RTL layout. Roots and CanvasLayer children
+Controls support anchors, offsets, 16 presets, growth directions, size limits,
+pixel and proportional pivots and inherited or explicit LTR/RTL layout. Roots and CanvasLayer children
 anchor to the viewport. Others use the parent Control's size or zero.
 Direction follows the nearest Control ancestor across both boundaries.
 Rendering snaps control origins independently of logical transforms.
@@ -101,19 +99,17 @@ or reverse fill edits. Read `flow_lines` for the line count and `flow_first`
 for the child count on the first line. Multiline flows use the current
 TextureRect size for fit expand modes.
 
-For edits, call `apply_control`, then `layout_controls`. Use `override_margin`
-or `override_separation` for margins or box gaps. Even repeated theme
-assignments queue a sort. Box alignment and `set_box_vertical` sort
-during layout. Stretch edits wait for deferred sorting. Call
-`flush_minimums` before reading sorted rectangles. `render_scene` does
-this automatically. Sorting resets child anchors, rotation and scale.
-Immutable snapshots cannot drain deferred edits. A sub-tolerance resize
-may keep the previous ColorRect or panel drawing until redraw.
-No other containers, theme resources or recursive TextureRect fit negotiation.
+Call `apply_control` then `layout_controls`. Even repeated `override_margin`
+or `override_separation` assignments queue a sort. Box alignment and
+`set_box_vertical` sort during layout. Stretch edits wait for
+`flush_minimums`. Call it before reading sorted rectangles.
+`render_scene` calls it. Immutable snapshots cannot. Sorting resets child anchors,
+rotation and scale. Sub-tolerance resizes may preserve a drawing until redraw.
+No general themes or recursive TextureRect fit negotiation.
 
 ## Separators
 
-HSeparator and VSeparator draw a gray one-pixel StyleBoxLine at the
+By default HSeparator and VSeparator draw a gray one-pixel line at the
 truncated midpoint, extending one pixel past both integer ends unless
 clipped. Minimum length is three pixels. The cross-axis minimum defaults
 to four. Set `theme_override_constants/separation` in scenes or call
@@ -121,13 +117,19 @@ to four. Set `theme_override_constants/separation` in scenes or call
 the default until first entry and the cached minimum after removal.
 Off-tree theme changes apply on entry.
 
+## ReferenceRect
+
+Set `editor_only=false` for a centered red one-pixel border. Edit
+`border_color` and `border_width` live. Widths clamp at zero. Reaching
+either dimension fills the outer rectangle.
+
 ## Panels
 
 [Panel and PanelContainer](../../ports/godot/panel.honk) draw the default
 translucent StyleBoxFlat. Three-pixel corners shrink to fit short sides.
 Two contours form a one-pixel antialiased edge. PanelContainer fits
-visible children to the full fractional rectangle. Panel leaves child
-layout alone. Custom style boxes are unsupported.
+visible children inside the content margins. Panel leaves child layout
+alone. See [panel and separator overrides](canvas_styles.md).
 
 ## TextureRect
 
@@ -158,20 +160,21 @@ Collapsed or reversed source spans are device dependent.
 
 ## Results
 
-8,418 layout traces match across 29,382 control records, with 2,879
-TextureRect, 280 NinePatchRect and 2,218 container probes.
-[Direction changes](../../ports/godot/direction_cases.py) on ancestors
-queue box, grid and flow sorts even if effective direction stays the same
-(198 frames, 594 records).
-[Panel probes](../../ports/godot/panel_cases.py) add 966 frames and 2,895 records.
-[Separators](../../ports/godot/separator_cases.py) add 308 frames
-and 440 records, including 28 frames in boxes.
-[Flow](../../ports/godot/flow_cases.py) adds 372 frames,
-2,452 control records and 396 line counts.
-[Grid](../../ports/godot/grid_cases.py) adds 432 frames and
-2,628 records, [aspect ratio](../../ports/godot/aspect_cases.py) 112 frames and
-336 records, and [box layout](../../ports/godot/box_cases.py) 772 frames and
-4,072 records.
+9,050 traces match across 30,402 records, including 2,879 TextureRect,
+280 NinePatchRect, 2,218 container and 144 [ReferenceRect](../../ports/godot/reference_rect_cases.py) probes.
+[Ancestor direction edits](../../ports/godot/direction_cases.py) queue box, grid
+and flow sorts even if effective direction stays unchanged (198 frames, 594 records).
+
+Probe | Frames | Records
+---|---:|---:
+[Style overrides](canvas_styles.md) | 488 | 876
+[Panels](../../ports/godot/panel_cases.py) | 966 | 2,895
+[Separators](../../ports/godot/separator_cases.py) | 308 (28 in boxes) | 440
+[Flow](../../ports/godot/flow_cases.py) | 372 | 2,452 + 396 line counts
+[Grid](../../ports/godot/grid_cases.py) | 432 | 2,628
+[Aspect](../../ports/godot/aspect_cases.py) | 112 | 336
+[Box](../../ports/godot/box_cases.py) | 772 | 4,072
+
 Showing a box with an invalid minimum uses full inherited limits until sorting.
 48 frames check cached ColorRect drawing after changes to
 clipping, pivot, anchors, texture filtering and repeat.
