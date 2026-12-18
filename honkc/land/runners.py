@@ -83,6 +83,16 @@ RUNNERS = {
     "honkc/front/testdata/source_spans/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/le/testdata/handler_member_names/run.py": [
+        ["--honkc", "{honkc}", "--backend", "x64"],
+        ["--honkc", "{honkc}", "--backend", "c"],
+        ["--honkc", "{honkc}", "--backend", "ir"],
+    ],
+    "honkc/le/testdata/handler_parameters/run.py": [
+        ["--honkc", "{honkc}", "--backend", "x64"],
+        ["--honkc", "{honkc}", "--backend", "c"],
+        ["--honkc", "{honkc}", "--backend", "ir"],
+    ],
     "honkc/opt/testdata/aggregate_pack/run.py": [
         ["--compiler", "{honkc}", "--out", "{out}", "--expect", "candidate"],
     ],
