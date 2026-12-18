@@ -127,9 +127,8 @@ either dimension fills the outer rectangle.
 
 [Panel and PanelContainer](../../ports/godot/panel.honk) draw the default
 translucent StyleBoxFlat. Three-pixel corners shrink to fit short sides.
-Two contours form a one-pixel antialiased edge. PanelContainer fits
-visible children inside the content margins. Panel leaves child layout
-alone. See [panel and separator overrides](canvas_styles.md).
+Two contours feather the edge by one pixel. PanelContainer fits
+visible children to the margins. Panel leaves children in place. See [panel and separator overrides](canvas_styles.md).
 
 ## TextureRect
 
@@ -160,7 +159,7 @@ Collapsed or reversed source spans are device dependent.
 
 ## Results
 
-9,372 traces match across 31,918 records, including 2,879 TextureRect,
+9,781 traces match across 32,651 records, including 2,879 TextureRect,
 280 NinePatchRect, 2,218 container and 144 [ReferenceRect](../../ports/godot/reference_rect_cases.py) probes.
 [Ancestor direction edits](../../ports/godot/direction_cases.py) queue box, grid
 and flow sorts even if effective direction stays unchanged (198 frames, 594 records).
@@ -169,6 +168,7 @@ Probe | Frames | Records
 ---|---:|---:
 [Style overrides](canvas_styles.md) | 488 | 876
 Shared styles | 322 | 1,516
+StyleBoxFlat | 409 | 733
 [Panels](../../ports/godot/panel_cases.py) | 966 | 2,895
 [Separators](../../ports/godot/separator_cases.py) | 308 (28 in boxes) | 440
 [Flow](../../ports/godot/flow_cases.py) | 372 | 2,452 + 396 line counts

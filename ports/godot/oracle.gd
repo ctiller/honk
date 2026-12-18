@@ -321,6 +321,8 @@ func edit(file: FileAccess, items: Array, viewport: SubViewport) -> Node:
         157: (node as ReferenceRect).border_width = a * 0.25
         158: (node as ReferenceRect).border_color = Color(a * 0.25, 0.5, 1, b * 0.25)
         159, 160, 161, 162, 163, 164, 165: Styles.edit(node, items, op, a, b)
+        166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178:
+            Styles.edit_flat(Styles.style(node), op, a, b)
         _: quit(1)
     return node
 
@@ -673,6 +675,8 @@ func run():
                 trace_flows(cameras, items)
             if options & 65536:
                 Styles.trace(cameras, items)
+            if options & 131072:
+                Styles.trace_flat(cameras, items)
             if options & 32:
                 trace_parallax(cameras, items)
                 # Suspend the automatic tick while waiting for frame_post_draw.
