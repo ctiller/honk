@@ -306,6 +306,11 @@ func edit(file: FileAccess, items: Array, viewport: SubViewport) -> Node:
         146: node.vertical = a != 0
         147: node.add_theme_constant_override("separation", a)
         148: node.size_flags_stretch_ratio = a * 0.25
+        149: node.ratio = a * 0.125
+        150: node.stretch_mode = a
+        151:
+            node.alignment_horizontal = a
+            node.alignment_vertical = b
         _: quit(1)
     return node
 

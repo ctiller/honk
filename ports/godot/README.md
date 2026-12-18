@@ -59,14 +59,15 @@ list supported features, comparison results and limits.
 * [DirectionalLight2D](directional.honk), [PointLight2D](point_light.honk), [canvas shaders](shaders.honk),
   [channel packing](normal_map.honk), [normal math](normal_math.honk), [Blinn highlights](specular_math.honk),
   [lighting comparisons](lighting_cases.py) and [scope](../../docs/status/canvas_lighting.md)
-* [Control and ColorRect](control.honk), [layout traversal](control_layout.honk), [property loader](control_text.honk),
-  [viewport clipping](clipping.honk), [layout traces](control_trace.honk) and [UI comparisons](control_cases.py)
-* [Center and margin layout](container_layout.honk), [tests](container_test.honk), [cases](container_cases.py)
+* [Control and ColorRect](control.honk), [layout](control_layout.honk), [property loader](control_text.honk),
+  [clipping](clipping.honk), [layout traces](control_trace.honk) and [UI comparisons](control_cases.py)
+* [Container layout](container_layout.honk), [tests](container_test.honk), [cases](container_cases.py)
+* [AspectRatioContainer tests](aspect_test.honk), [cases](aspect_cases.py)
 * [Box layout](box_layout.honk), [size notifications](layout_queue.honk), [tests](box_test.honk), [cases](box_cases.py)
-* [TextureRect sizing and drawing](texture_rect.honk), [live texture changes](scene_texture.honk),
+* [TextureRect](texture_rect.honk), [live texture changes](scene_texture.honk),
   [replacement cases](texture_cases.py) and [atlas tile sampling](shaders.honk)
 * [NinePatchRect](nine_patch.honk), [panel comparisons](texture_cases.py)
-  and [control status](../../docs/status/canvas_controls.md)
+  and [status](../../docs/status/canvas_controls.md)
 * [CanvasItemMaterial examples](fixtures/material) and [Vulkan blend pipelines](../../stdlib/std/graphics/vulkan/pipeline.honk)
 * [Camera2D view, limits and snapping](camera.honk)
 * [Transform math capability and host handler](transform_math.honk)
@@ -90,7 +91,7 @@ at `build/honkc-graphics-pipe.exe`. The mesh comparison used the working tree's
 standard library and `honkc` with SHA-256 prefix `811dc729a4b24d34`.
 
 ```powershell
-foreach ($test in 'tree','scene','png','loader','container','box','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail','diffuse','clearcoat','environment') {
+foreach ($test in 'tree','scene','png','loader','container','aspect','box','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail','diffuse','clearcoat','environment') {
     build/honkc-graphics-pipe.exe run "ports/godot/${test}_test.honk"
 }
 py ports/godot/fingerprint.py --honkc build/honkc-graphics-pipe.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe

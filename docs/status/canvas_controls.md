@@ -66,6 +66,15 @@ each child first sees the full limit and then the remaining space in
 placement order. [Deferred reads](../../ports/godot/layout_queue.honk)
 compare the latest sizes with the last reported values.
 
+[AspectRatioContainer](../../ports/godot/container_layout.honk) accepts
+positive ratios. Its default is a centered square fitted inside the
+parent area. Width or height can determine scale, or the child can
+fit inside or cover the area. Each axis then grows to at least the
+child's bounded minimum, even if that changes the ratio. Horizontal
+alignment mirrors in right-to-left layouts. Proportional fit modes on
+TextureRect contribute to the minimum but skip fitting. Changes to
+`aspect_ratio`, `aspect_mode` and `aspect_alignment` queue a deferred sort.
+
 For live edits, pass updated settings to `apply_control` and call
 `layout_controls`. Use `override_margin` on those settings for a theme
 assignment or `override_separation` for the signed box gap. Repeating
@@ -107,8 +116,10 @@ Collapsed or reversed source spans are device dependent.
 
 ## Results
 
-The 5,686 matching layout traces contain 17,853 control records.
-Coverage includes 2,879 TextureRect, 280 NinePatchRect and 760 container frames.
+The 5,798 matching layout traces contain 18,189 control records.
+Coverage includes 2,879 TextureRect, 280 NinePatchRect and 872 container frames.
+The [aspect ratio cases](../../ports/godot/aspect_cases.py) compare 112 frames
+and 336 records across all four modes and both layout directions.
 The [box cases](../../ports/godot/box_cases.py) contribute 428 frames and
 1,888 records, including nested rows and a column across hide and show.
 On showing a box, an invalid minimum uses the full inherited limits
