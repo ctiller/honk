@@ -43,6 +43,12 @@ fixed mode goes is copied only by `copy` (§4.1).
 `format_hook_varint`: a format taking an i64 by reference still renders a
 varint field's value, beside the formats that tell an enum's modes apart.
 
+`lend_*`: an unannotated local of a variant's type lent where a reference to
+its enum goes is of the enum's type (§4.4, §8.2): its text, read before the
+call in a loop, is of what the call wrote; a use as the variant before the
+call is an error. `lend_variant_field_moves` is
+honki/tests/typing/variant_field_moves.honk.
+
 The runner checks honkc on each backend at -O0, -O1 and -O2. With
 `--honki <honki>` it also checks that honki prints each accepted case's
 expected output, except for cases marked `honki_differs`, which name the
@@ -50,9 +56,3 @@ finding that says why.
 
 - [Runner](run.py)
 - [Cases](cases.json)
-
-`lend_*`: an unannotated local of a variant's type lent where a reference to
-its enum goes is of the enum's type (§4.4, §8.2): its text, read before the
-call in a loop, is of what the call wrote; a use as the variant before the
-call is an error. `lend_variant_field_moves` is
-honki/tests/typing/variant_field_moves.honk.
