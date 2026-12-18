@@ -49,8 +49,8 @@ prove() {
   }
   : > "$dir/proofs.txt"
   cd "$tree"
-  logged defs.txt "$honkic" "$dir/X64m.lean" $(for m in $MODEL; do echo "machine/x64/$m.honk"; done) || return 0
-  logged defs.txt "$honkic" "$dir/X64enc.lean" --root mov_rr --root mov_rm --root mov_mr --root alu_rr --root mov_ri --namespace x64 $ENCODER || return 0
+  logged defs.txt "$honkic" "$dir/X64m.lean" --stdlib "$ROOT/stdlib" $(for m in $MODEL; do echo "machine/x64/$m.honk"; done) || return 0
+  logged defs.txt "$honkic" "$dir/X64enc.lean" --stdlib "$ROOT/stdlib" --root mov_rr --root mov_rm --root mov_mr --root alu_rr --root mov_ri --namespace x64 --package honkc $ENCODER || return 0
   cp "$tree/honkic/Honk.lean" "$tree"/verify/proved/*.lean "$dir/"
   cd "$dir"
   export LEAN_PATH="$dir"
@@ -86,10 +86,8 @@ JOBS="${JOBS:-1}"
 count=0
 one_mutant() {
   local n="$1" label="$2" proof="$3" file="$4" old="$5" new="$6" tree="$TMP/tree.$1" dir="$TMP/mutant.$1" honkic="$TMP/honkic"
-  mkdir -p "$tree/honkc/be/x64" "$tree/honkc/demand" "$tree/machine" "$tree/verify"
-  cp "$ROOT/honkc/be/types.honk" "$tree/honkc/be/"
-  cp "$ROOT/honkc/demand/be_x64.honk" "$tree/honkc/demand/"
-  cp "$ROOT/honkc/be/x64/x64.honk" "$ROOT/honkc/be/x64/x64_enc.honk" "$tree/honkc/be/x64/"
+  mkdir -p "$tree/machine" "$tree/verify"
+  cp -r "$ROOT/honkc" "$tree/honkc"
   cp -r "$ROOT/machine/x64" "$tree/machine/x64"
   cp -r "$ROOT/honkic" "$tree/honkic"
   cp -r "$ROOT/verify/proved" "$tree/verify/proved"

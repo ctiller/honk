@@ -14,7 +14,7 @@ the bytes at its `rip`.
 
 `x64::mov_ri` calls itself (a 64-bit constant that fits 32 bits unsigned is
 written as the 32-bit move), so honkic's Lean of it is a recursion on the
-depth left (`x64.mov_ri_rec`); here it is unfolded as deep as it goes, twice.
+depth left (`x64.«mov_ri'rec»`); here it is unfolded as deep as it goes, twice.
 The encoder chooses among forms by the immediate; its tests are rewritten
 from the hypotheses, and the kernel runs the rest. The immediate's bytes are
 not known: the kernel carries them through the decoder, and lemmas about bit
@@ -99,7 +99,7 @@ theorem mov_ri_bytes8 : ∀ (d : Fin 16) (v : I 64), x64.imm_ok .I8 v = .ok true
     movRI .I8 d v = .ok { bytes := ⟨withImm .I8 d (I.lit 64 1) [low8 v]⟩ } := by
   intro d v h
   unfold movRI x64.mov_ri
-  rw [callDepth_succ, x64.mov_ri_rec]
+  rw [callDepth_succ, x64.«mov_ri'rec»]
   simp only [h]
   revert d
   refine fin16 ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ <;> kernel_rfl
@@ -108,7 +108,7 @@ theorem mov_ri_bytes16 : ∀ (d : Fin 16) (v : I 64), x64.imm_ok .I16 v = .ok tr
     movRI .I16 d v = .ok { bytes := ⟨withImm .I16 d (I.lit 64 1) [low8 v, low8 (I.shr v (I.lit 64 8))]⟩ } := by
   intro d v h
   unfold movRI x64.mov_ri
-  rw [callDepth_succ, x64.mov_ri_rec]
+  rw [callDepth_succ, x64.«mov_ri'rec»]
   simp only [h]
   revert d
   refine fin16 ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ <;> kernel_rfl
@@ -134,7 +134,7 @@ theorem mov_ri_bytes32 : ∀ (d : Fin 16) (v : I 64), x64.imm_ok .I32 v = .ok tr
     movRI .I32 d v = .ok { bytes := ⟨withImm .I32 d (I.lit 64 1) (bytes4 v)⟩ } := by
   intro d v h
   unfold movRI x64.mov_ri
-  rw [callDepth_succ, x64.mov_ri_rec]
+  rw [callDepth_succ, x64.«mov_ri'rec»]
   simp only [h]
   revert d
   refine fin16 ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ <;> kernel_rfl
@@ -144,9 +144,9 @@ theorem mov_ri_bytesZ : ∀ (d : Fin 16) (v : I 64), small v = true → x64.imm_
   intro d v hs h
   unfold small at hs
   unfold movRI x64.mov_ri
-  rw [callDepth_succ, x64.mov_ri_rec]
+  rw [callDepth_succ, x64.«mov_ri'rec»]
   simp only [hs]
-  rw [x64.mov_ri_rec]
+  rw [x64.«mov_ri'rec»]
   simp only [h]
   revert d
   refine fin16 ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ <;> kernel_rfl
@@ -157,7 +157,7 @@ theorem mov_ri_bytesS : ∀ (d : Fin 16) (v : I 64), small v = false → signed3
   unfold small at hs
   unfold signed32 at hx
   unfold movRI x64.mov_ri
-  rw [callDepth_succ, x64.mov_ri_rec]
+  rw [callDepth_succ, x64.«mov_ri'rec»]
   simp only [hs, hx]
   revert d
   refine fin16 ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ <;> kernel_rfl
@@ -169,7 +169,7 @@ theorem mov_ri_bytes64 : ∀ (d : Fin 16) (v : I 64), small v = false → signed
   unfold small at hs
   unfold signed32 at hx
   unfold movRI x64.mov_ri
-  rw [callDepth_succ, x64.mov_ri_rec]
+  rw [callDepth_succ, x64.«mov_ri'rec»]
   simp only [hs, hx]
   revert d
   refine fin16 ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ <;> kernel_rfl
