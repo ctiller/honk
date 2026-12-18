@@ -38,6 +38,11 @@ an `if` or a `match` whose value is such a reference.
 `mode_copy_*`: a variable-mode value, or a reference to one, where its enum's
 fixed mode goes is copied only by `copy` (§4.1).
 
+`program_*`: a program's parameters of every size class, which `build`
+copies into the handle and `run` passes on (§11.3), and the parameters
+refused as not flat at any depth (§1.1). program_two_resizable_reject is
+a program the text allows and honkc does not handle yet.
+
 The runner checks honkc on each backend at -O0, -O1 and -O2. With
 `--honki <honki>` it also checks that honki prints each accepted case's
 expected output, except for cases marked `honki_differs`, which name the
