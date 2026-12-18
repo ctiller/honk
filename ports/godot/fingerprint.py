@@ -15,6 +15,7 @@ if __package__:
     from .panel_cases import add_panels, check_panels, write_panels
     from .reference_rect_cases import add_borders, check_borders, write_borders
     from .style_cases import add_styles, check_styles, write_styles
+    from .shared_style_cases import add_shared_styles, check_shared_styles, write_shared_styles
     from .separator_cases import add_separators, check_separators, write_separators
     from .mixed_cases import add_mixed, check_mixed, write_mixed
     from .mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, add_mesh_edits, check_meshes
@@ -30,6 +31,7 @@ else:
     from panel_cases import add_panels, check_panels, write_panels
     from reference_rect_cases import add_borders, check_borders, write_borders
     from style_cases import add_styles, check_styles, write_styles
+    from shared_style_cases import add_shared_styles, check_shared_styles, write_shared_styles
     from separator_cases import add_separators, check_separators, write_separators
     from mixed_cases import add_mixed, check_mixed, write_mixed
     from mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, add_mesh_edits, check_meshes
@@ -84,6 +86,7 @@ def project(godot, work):
     write_panels(work)
     write_borders(work)
     write_styles(work)
+    write_shared_styles(work)
     # Match --fixed-fps. Otherwise the timer sync adjusts early process
     # deltas to fit a non-integral number of physics ticks.
     (work / "project.godot").write_text('config_version=5\n[application]\nconfig/name="Honk parity"\n'
@@ -599,6 +602,7 @@ def cases():
     add_panels(camera)
     add_borders(camera)
     add_styles(camera)
+    add_shared_styles(camera)
     for keep in (0, 1):
         camera(f"motion reentry {keep}", 16, [
             ("reparent", 1, 2, keep), ("wait", 1, 0, 0),
@@ -668,6 +672,7 @@ def reference(godot, work, corpus, index, commands):
     check_panels(corpus, views, ref, RECORD)
     check_borders(corpus, views, ref, RECORD)
     check_styles(corpus, views, ref, RECORD)
+    check_shared_styles(corpus, views, ref, RECORD)
     check_textures(corpus, views, ref, RECORD)
     check_sprites(corpus, ref, RECORD)
     check_picking(views)

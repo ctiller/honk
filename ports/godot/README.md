@@ -1,7 +1,7 @@
 # Godot in Honk
 
 [Canvas status](../../docs/status/godot.md) and [3D scene status](../../docs/status/godot_3d.md)
-list supported features, comparison results and limits.
+list features, results and limits.
 
 ## Scene and drawing code
 
@@ -97,7 +97,7 @@ at `build/honkc-graphics-pipe.exe`. The mesh comparison used the working tree's
 standard library and `honkc` with SHA-256 prefix `811dc729a4b24d34`.
 
 ```powershell
-foreach ($test in 'tree','scene','png','loader','panel','style','reference_rect','separator','container','aspect','grid','flow','box','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail','diffuse','clearcoat','environment') {
+foreach ($test in 'tree','scene','png','loader','panel','style','shared_style','reference_rect','separator','container','aspect','grid','flow','box','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail','diffuse','clearcoat','environment') {
     build/honkc-graphics-pipe.exe run "ports/godot/${test}_test.honk"
     if ($LASTEXITCODE) { throw "$test failed" }
 }
