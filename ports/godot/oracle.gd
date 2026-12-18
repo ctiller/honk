@@ -315,6 +315,28 @@ func edit(file: FileAccess, items: Array, viewport: SubViewport) -> Node:
         153: node.add_theme_constant_override("h_separation" if a == 0 else "v_separation", b)
         154: node.last_wrap_alignment = a
         155: node.reverse_fill = a != 0
+        156: (node as ReferenceRect).editor_only = a != 0
+        157: (node as ReferenceRect).border_width = a * 0.25
+        158: (node as ReferenceRect).border_color = Color(a * 0.25, 0.5, 1, b * 0.25)
+        159:
+            var key := "separator" if node is Separator else "panel"
+            if a == 0:
+                node.remove_theme_stylebox_override(key)
+            elif a == 1:
+                var empty := StyleBoxEmpty.new()
+                empty.content_margin_left = b * 0.25
+                empty.content_margin_top = 0.5
+                empty.content_margin_right = 1.5
+                empty.content_margin_bottom = 2
+                node.add_theme_stylebox_override(key, empty)
+            else:
+                var line := StyleBoxLine.new()
+                line.vertical = a == 3
+                line.thickness = b
+                line.grow_begin = 1.5
+                line.grow_end = -0.25
+                line.color = Color(0.25, 0.5, 1, 0.5)
+                node.add_theme_stylebox_override(key, line)
         _: quit(1)
     return node
 
