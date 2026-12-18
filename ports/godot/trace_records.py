@@ -47,7 +47,7 @@ operations = ("position", "move", "reparent", "visible", "z", "y-sort", "remove"
               "knot-value", "knot-offset", "knot-add", "knot-remove", "left-tangent", "right-tangent",
               "left-mode", "right-mode", "resolution", "clear-knots", "knot-count",
               "size-flags", "top-left", "margin", "minimum", "maximum", "propagate", "alignment", "vertical", "separation", "stretch-ratio",
-              "aspect-ratio", "aspect-mode", "aspect-align")
+              "aspect-ratio", "aspect-mode", "aspect-align", "columns", "grid-gap")
 
 
 def playback_records(corpus, data):
