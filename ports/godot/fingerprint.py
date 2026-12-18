@@ -12,6 +12,7 @@ import tempfile
 import zlib
 if __package__:
     from .container_cases import add_containers, check_containers, write_containers
+    from .panel_cases import add_panels, check_panels, write_panels
     from .separator_cases import add_separators, check_separators, write_separators
     from .mixed_cases import add_mixed, check_mixed, write_mixed
     from .mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, add_mesh_edits, check_meshes
@@ -24,6 +25,7 @@ if __package__:
     from .nearest_cases import add_nearest_cases, check_nearest
 else:
     from container_cases import add_containers, check_containers, write_containers
+    from panel_cases import add_panels, check_panels, write_panels
     from separator_cases import add_separators, check_separators, write_separators
     from mixed_cases import add_mixed, check_mixed, write_mixed
     from mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, add_mesh_edits, check_meshes
@@ -75,6 +77,7 @@ def project(godot, work):
     write_mixed(work)
     write_containers(work)
     write_separators(work)
+    write_panels(work)
     # Match --fixed-fps. Otherwise the timer sync adjusts early process
     # deltas to fit a non-integral number of physics ticks.
     (work / "project.godot").write_text('config_version=5\n[application]\nconfig/name="Honk parity"\n'
@@ -587,6 +590,7 @@ def cases():
     add_control_cases(camera)
     add_containers(camera)
     add_separators(camera)
+    add_panels(camera)
     for keep in (0, 1):
         camera(f"motion reentry {keep}", 16, [
             ("reparent", 1, 2, keep), ("wait", 1, 0, 0),
@@ -653,6 +657,7 @@ def reference(godot, work, corpus, index, commands):
     check_controls(corpus, views, ref, RECORD)
     check_containers(corpus, views, ref, RECORD)
     check_separators(corpus, views, ref, RECORD)
+    check_panels(corpus, views, ref, RECORD)
     check_textures(corpus, views, ref, RECORD)
     check_sprites(corpus, ref, RECORD)
     check_picking(views)
