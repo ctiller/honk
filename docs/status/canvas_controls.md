@@ -75,6 +75,20 @@ alignment mirrors in right-to-left layouts. Proportional fit modes on
 TextureRect contribute to the minimum but skip fitting. Changes to
 `aspect_ratio`, `aspect_mode` and `aspect_alignment` queue a deferred sort.
 
+[GridContainer](../../ports/godot/grid_layout.honk) fills rows in child
+order, skipping hidden children and reversing columns in right-to-left
+layouts. Each column or row takes the largest of its children's bounded
+minimums, truncated to pixels. Expanding tracks share space equally
+regardless of stretch ratio. Minimums take priority, then maximums.
+Unused columns share spare width without adding gaps. A row capped at
+its maximum advances by its minimum, even when that overlaps the next row.
+The full assigned height counts against the inherited limit.
+
+Set `columns` to a positive 32-bit integer. Changes take effect at the
+deferred sort. Horizontal and vertical gaps default to four pixels.
+Use `theme_override_constants/h_separation` and `v_separation` in scenes
+or `override_grid_gap` with axis 0 or 1 for live theme assignments.
+
 For live edits, pass updated settings to `apply_control` and call
 `layout_controls`. Use `override_margin` on those settings for a theme
 assignment or `override_separation` for the signed box gap. Repeating
@@ -116,12 +130,12 @@ Collapsed or reversed source spans are device dependent.
 
 ## Results
 
-The 5,798 matching layout traces contain 18,189 control records.
-Coverage includes 2,879 TextureRect, 280 NinePatchRect and 872 container frames.
-The [aspect ratio cases](../../ports/godot/aspect_cases.py) compare 112 frames
-and 336 records across all four modes and both layout directions.
-The [box cases](../../ports/godot/box_cases.py) contribute 428 frames and
-1,888 records, including nested rows and a column across hide and show.
+The 6,342 matching layout traces contain 21,377 control records.
+Coverage includes 2,879 TextureRect, 280 NinePatchRect and 1,416 container frames.
+The [grid cases](../../ports/godot/grid_cases.py) contribute 432 frames and
+2,628 records, [aspect ratio](../../ports/godot/aspect_cases.py) 112 frames and
+336 records, and [box layout](../../ports/godot/box_cases.py) 540 frames and
+2,448 records.
 On showing a box, an invalid minimum uses the full inherited limits
 before the next sort divides the space.
 A further 48 frames check cached ColorRect drawing across changes to

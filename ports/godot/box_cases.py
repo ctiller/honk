@@ -34,6 +34,16 @@ RESIZE = [
     ("visible", 3, 0, 0), ("visible", 3, 1, 0), ("maximum", 0, -1, -1), ("maximum", 0, 9, 8),
 ]
 EDITS = {name: case[-1] for name, case in CASES.items()} | dict.fromkeys(NESTED, RESIZE)
+LIMITS = {
+    "limit-y": ("VBoxContainer", (25, 22), (15, 23), (8, 10), "VBoxContainer", (1, 4), (4, 6), (9, 9)),
+    "limit-x": ("HBoxContainer", (20, 17), (-1, -1), (4, 11), "HBoxContainer", (4, 8), (4, 3), (7, 3)),
+    "limit-both": ("VBoxContainer", (27, 30), (15, -1), (3, 7), "HBoxContainer", (8, 4), (9, 8), (3, 2)),
+}
+for case in LIMITS:
+    EDITS[case] = [("maximum", 0, 15, 17), ("maximum", 0, 23, 19), ("maximum", 0, 12, 22),
+                   ("maximum", 0, 22, 13), ("direction", 0, 3, 0), ("maximum", 0, -1, -1)]
+EDITS["rejoin"] = [("remove", 1, 0, 0), ("maximum", 1, 20, 15), ("add", 1, 0, 0),
+                   ("maximum", 0, 17, 23), ("direction", 0, 3, 0), ("maximum", 0, -1, -1)]
 EDITS["wrapper"] = [
     ("visible", 1, 0, 0), ("visible", 1, 1, 0), ("wait", 0, 0, 0),
     ("visible", 2, 0, 0), ("visible", 2, 1, 0), ("visible", 0, 0, 0), ("visible", 0, 1, 0),
@@ -58,6 +68,54 @@ REDRAWS = [("wait", 0, 0, 0), ("clip-contents", 0, 1, 0), ("pivot", 0, 2, 4),
 
 
 def write_boxes(work):
+    for name, (parent, size, cap, first, inner, flags, a, b) in LIMITS.items():
+        scene = f"""[gd_scene format=3]
+[node name="Parent" type="{parent}"]
+offset_right={size[0]}
+offset_bottom={size[1]}
+custom_maximum_size=Vector2{cap}
+[node name="First" type="ColorRect" parent="."]
+layout_mode=2
+custom_minimum_size=Vector2{first}
+color=Color(0,0,1,1)
+[node name="Inner" type="{inner}" parent="."]
+layout_mode=2
+size_flags_horizontal={flags[0]}
+size_flags_vertical={flags[1]}
+[node name="A" type="ColorRect" parent="Inner"]
+layout_mode=2
+custom_minimum_size=Vector2{a}
+color=Color(1,0,0,1)
+[node name="B" type="ColorRect" parent="Inner"]
+layout_mode=2
+custom_minimum_size=Vector2{b}
+color=Color(0,1,0,1)
+"""
+        (work / f"box-{name}.tscn").write_text(scene, encoding="utf-8")
+
+    (work / "box-rejoin.tscn").write_text("""[gd_scene format=3]
+[node name="Parent" type="VBoxContainer"]
+offset_right=18
+offset_bottom=15
+layout_direction=2
+custom_maximum_size=Vector2(-1,23)
+[node name="Inner" type="VBoxContainer" parent="."]
+layout_mode=2
+size_flags_horizontal=8
+size_flags_vertical=4
+[node name="C0" type="ColorRect" parent="Inner"]
+layout_mode=2
+custom_minimum_size=Vector2(3,7)
+color=Color(1,0,0,1)
+[node name="C1" type="ColorRect" parent="Inner"]
+layout_mode=2
+custom_minimum_size=Vector2(4,7)
+color=Color(0,1,0,1)
+[node name="Other" type="ColorRect" parent="."]
+layout_mode=2
+custom_minimum_size=Vector2(7,15)
+color=Color(0,0,1,1)
+""", encoding="utf-8")
     (work / "box-wrapper.tscn").write_text("""[gd_scene format=3]
 [node name="Parent" type="MarginContainer"]
 offset_right=24
@@ -194,6 +252,15 @@ def add_boxes(camera):
 def check_boxes(frames, views, ref, stride):
     # Even steps read the setters, odd steps include deferred sorting.
     expected = {
+        ("rejoin", 7, 1): (14, 21, 4, 4),
+        ("rejoin", 7, 3): (0, 8, 4, 0),
+        ("rejoin", 9, 3): (0, 8, 4, 4),
+        ("limit-x", 3, 2): (12, 14, 7, 3),
+        ("limit-x", 7, 4): (8, 0, 4, 3),
+        ("limit-y", 7, 4): (0, 10, 12, 8),
+        ("limit-y", 9, 4): (0, 4, 22, 0),
+        ("limit-both", 3, 4): (13, 0, 2, 6),
+        ("limit-both", 7, 4): (13, 0, 0, 8),
         ("wrapper", 1, 1): (10, 0, 14, 22),
         ("wrapper", 4, 4): (14, 0, 4, 22),
         ("wrapper", 5, 1): (10, 0, 14, 22),
@@ -273,6 +340,8 @@ def check_boxes(frames, views, ref, stride):
         step = int(action[0]) if action else 0
         data = views[frame]
         count = 2 + len(NESTED[name][-1]) if name in NESTED else {"hidden": 3, "stack": 6, "wrapper": 5}.get(name, 4)
+        if name in LIMITS or name == "rejoin":
+            count = 5
         if len(data) != 72 + 64 * count or struct.unpack_from("<I", data, 68) != (count,):
             raise AssertionError(f"missing box children in {frame}")
         for node, row in enumerate(struct.iter_unpack("<II14f", data[72:])):

@@ -311,6 +311,8 @@ func edit(file: FileAccess, items: Array, viewport: SubViewport) -> Node:
         151:
             node.alignment_horizontal = a
             node.alignment_vertical = b
+        152: node.columns = a
+        153: node.add_theme_constant_override("h_separation" if a == 0 else "v_separation", b)
         _: quit(1)
     return node
 
