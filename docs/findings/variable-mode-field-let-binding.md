@@ -20,7 +20,7 @@ program main() -> i64 / { Stdio, Foreign } {
 import os;
 ```
 
-Adding the `E..` case to `non_fixed` makes this exit 5. It also turns 9 accepted tests into errors like "v is not fixed-size and is not copied implicitly (§4.1)". Each passes or dispatches on an `E..` value: `tests/codegen/` adt_adaptation, dispatch_evaluation_order, fieldless_variant_values, pad_only_layouts, recursive_dispatch_fixed_variant, temporary_stack_base; `tests/coverage/cga_dispatch_large_variant.honk`; `tests/errors_tc/` cycle_dispatch_case_by_value, resizable_adt_dispatch_value. honki's `has_var_enum` (`array.honk:533`) already counts `E..` as variable elsewhere.
+Adding the `E..` case to `non_fixed` makes this exit 5. It also turns 9 accepted tests into errors like "v is not fixed-size and is not copied implicitly (§4.1)". Each passes or dispatches on an `E..` value: `tests/codegen/` adt_adaptation, dispatch_evaluation_order, fieldless_variant_values, pad_only_layouts, recursive_dispatch_fixed_variant, temporary_stack_base; `tests/coverage/cga_dispatch_large_variant.honk`; `tests/errors_tc/` cycle_dispatch_case_by_value, resizable_adt_dispatch_value. honki's `has_var_enum` (`array.honk:533`) counts `E..` as variable elsewhere.
 
 The image producer (`verify/correspond_ref_mem.honk`) binds a §8.1 binder of a payload holding `E..` in place but copies `let y = s;` as honki does, so it depends on the answer too.
 
