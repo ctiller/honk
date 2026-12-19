@@ -125,7 +125,7 @@ def reference(godot, work, index, corpus):
     arrays.unlink(missing_ok=True)
     log = run([godot, "--verbose", "--gpu-index", str(index), "--rendering-method", "mobile",
                "--rendering-driver", "vulkan", "--audio-driver", "Dummy", "--resolution", "64x64",
-               "--disable-vsync", "--path", work, "--script", HERE / "mesh_3d_oracle.gd"], work).decode()
+               "--disable-vsync", "--path", work, "--script", HERE / "mesh_3d_oracle.gd"], work, offscreen=True).decode()
     names = [line.removeprefix("Adapter=") for line in log.splitlines() if line.startswith("Adapter=")]
     if len(names) != 1 or not names[0] or f"Using Device #{index}:" not in log:
         raise RuntimeError(f"could not identify Godot Vulkan device {index}\n{log}")
