@@ -10,21 +10,66 @@ struct CanvasVaryings {
     slot: u32, points: u32, pixel: f32[2],
 }
 
+// Integral binary32 values outside the fractional range need no conversion.
+verified(abortfree) fn particle_floor(x: f32) -> f32 / {} {
+    if x >= 8388608.0f32 || x <= -8388608.0f32 {
+        return x;
+    }
+    let whole: f32 = x as! i32;
+    if whole > x {
+        return whole - 1.0f32;
+    }
+    whole
+}
+
+verified(abortfree) fn particle_uv(uv: f32[2], sheet: f32[4], phase: f32) -> f32[2] / {} {
+    let total = sheet[0] * sheet[1];
+    var frame = particle_floor(phase * total);
+    if sheet[2] != 0.0f32 {
+        frame = frame - total * particle_floor(frame / total);
+    } else if frame < 0.0f32 {
+        frame = 0.0f32;
+    } else if frame >= total {
+        frame = total - 1.0f32;
+    }
+    let column = frame - sheet[0] * particle_floor(frame / sheet[0]);
+    let row = particle_floor((frame + 0.5f32) / sheet[0]);
+    [uv[0] / sheet[0] + column / sheet[0], uv[1] / sheet[1] + row / sheet[1]]
+}
+
 verified(abortfree) program canvas_vertex<S: gpu::ReadStorage<f32[4]>, U: gpu::Uniform<canvas::Uniforms>>(
     point: f32[2], color: f32[4], uv: f32[2], image: u32[4], bounds: f32[4], slot: u32, points: u32) -> CanvasVaryings / { U, S } {
     let params = U::get();
     let data = S::slice();
-    let view = if slot == 0u32 {
+    var layer = slot;
+    var local = point;
+    var source = uv;
+    if (slot & 0x80000000u32) != 0u32 {
+        let index = slot & 0x7fffffffu32;
+        let axes = texel(data, index);
+        let origin = texel(data, index + 1u32);
+        let sheet = texel(data, index + 2u32);
+        layer = origin[2] as! u32;
+        if sheet[0] >= 1.0f32 && sheet[1] >= 1.0f32 {
+            let model = canvas::Transform2D { x: [axes[0], axes[1]], y: [axes[2], axes[3]], origin: [origin[0], origin[1]] };
+            local = canvas::vertex_xform(model, [point[0] / sheet[0], point[1] / sheet[1]]);
+            // Nine-patch pixel distances come from the unmodified quad.
+            if (image[3] & 16384u32) == 0u32 {
+                source = particle_uv(uv, sheet, origin[3]);
+            }
+        }
+    }
+    let view = if layer == 0u32 {
         params.world
     } else {
-        let axes = texel(data, slot);
-        let origin = texel(data, slot + 1u32);
+        let axes = texel(data, layer);
+        let origin = texel(data, layer + 1u32);
         canvas::Transform2D { x: [axes[0], axes[1]], y: [axes[2], axes[3]], origin: [origin[0], origin[1]] }
     };
     let snapping = params.snap_vertices != 0u32;
     // Rounding the matrix product before interpolation can shift an
     // antialiased edge by one color level even without pixel snapping.
-    let transformed = canvas::vertex_xform(view, point);
+    let transformed = canvas::vertex_xform(view, local);
     let p = if snapping {
         canvas::snap(transformed)
     } else {
@@ -32,13 +77,13 @@ verified(abortfree) program canvas_vertex<S: gpu::ReadStorage<f32[4]>, U: gpu::U
     };
     // Godot adds 1e-5 to normalized UVs after snapping.
     let coords: f32[2] = if snapping && (image[3] & (256u32 | 16384u32)) == 0u32 {
-        [uv[0] + 0.00001f32, uv[1] + 0.00001f32]
+        [source[0] + 0.00001f32, source[1] + 0.00001f32]
     } else {
-        uv
+        source
     };
     let x = p[0] * params.pixel_scale[0] - 1.0;
     let y = p[1] * params.pixel_scale[1] - 1.0;
-    CanvasVaryings { position: gpu::Position { v: [x, y, 0.0, 1.0] }, color: color, uv: coords, image: image, bounds: bounds, slot: slot,
+    CanvasVaryings { position: gpu::Position { v: [x, y, 0.0, 1.0] }, color: color, uv: coords, image: image, bounds: bounds, slot: layer,
         points: points, pixel: p }
 }
 
@@ -267,7 +312,7 @@ verified(abortfree) fn patch_ratio(distance: f32, area: f32, fixed: u32) -> f32 
 // count to the nearest whole tile, then scales every tile equally.
 struct PatchSample { uv: f32, middle: bool }
 verified(abortfree) fn patch_sample(pixel: f32, size: f32, begin: f32, end: f32,
-    origin: f32, length: f32, width: u32, tile: bool, fit: bool, fixed: u32) -> PatchSample / {} {
+    origin: f32, length: f32, width: u32, tile: bool, fit: bool, fixed: u32, inverse: f32) -> PatchSample / {} {
     let unit = 1.0f32 / length;
     // Godot passes the reciprocal source size. On the full-product
     // profile approximate the device's second reciprocal by reflecting
@@ -296,14 +341,18 @@ verified(abortfree) fn patch_sample(pixel: f32, size: f32, begin: f32, end: f32,
                 if source == 0.0f32 {
                     return PatchSample { uv: 0.0f32, middle: true };
                 }
-                let turns = distance / source;
+                let turns = distance * (1.0f32 / source);
                 var whole: f32 = turns as! i32;
                 if turns < whole {
                     whole = whole - 1.0f32;
                 }
                 pos = begin + (distance - whole * source);
             } else {
-                var ratio = patch_ratio(distance, area, fixed);
+                var ratio = if inverse > 0.0f32 {
+                    distance * inverse
+                } else {
+                    patch_ratio(distance, area, fixed)
+                };
                 if fit {
                     let span: f32 = if source > 0.0000001f32 {
                         source
@@ -332,11 +381,7 @@ verified(abortfree) fn patch_sample(pixel: f32, size: f32, begin: f32, end: f32,
     }
     let pixels: f32 = width;
     let step = 1.0f32 / pixels;
-    let normalized = if fixed == 0u32 {
-        canvas::vertex_dot(pos * unit, length * step, origin, step)
-    } else {
-        pos * unit * (length * step) + origin * step
-    };
+    let normalized = canvas::vertex_dot(pos * unit, length * step, origin, step);
     PatchSample { uv: normalized, middle: middle }
 }
 verified(abortfree) fn lit_channel(value: f32, diffuse: f32, energy: f32, mode: u32, place: u32, incidence: f32) -> f32 / {} {
@@ -519,10 +564,16 @@ verified(abortfree) program canvas_fragment<S: gpu::ReadStorage<f32[4]>, U: gpu:
         let row = bounds[0] as! u32;
         let margins = texel(texels, row);
         let region = texel(texels, row + 1u32);
+        let estimates = texel(texels, row + 2u32);
+        let inv = if params.fixed_weights == 0u32 {
+            [estimates[0], estimates[1]]
+        } else {
+            [estimates[2], estimates[3]]
+        };
         let x = patch_sample(uv[0], bounds[1], margins[0], margins[2], region[0], region[2], image[1],
-            (mode & 0x10000u32) != 0u32, (mode & 0x20000u32) != 0u32, params.fixed_weights);
+            (mode & 0x10000u32) != 0u32, (mode & 0x20000u32) != 0u32, params.fixed_weights, inv[0]);
         let y = patch_sample(uv[1], bounds[2], margins[1], margins[3], region[1], region[3], image[2],
-            (mode & 0x40000u32) != 0u32, (mode & 0x80000u32) != 0u32, params.fixed_weights);
+            (mode & 0x40000u32) != 0u32, (mode & 0x80000u32) != 0u32, params.fixed_weights, inv[1]);
         if x.middle && y.middle && (mode & 32768u32) != 0u32 {
             tint = [base[0], base[1], base[2], 0.0f32];
         }
