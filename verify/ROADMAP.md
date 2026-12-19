@@ -50,9 +50,10 @@ On `main`:
   at its `rip` decodes to.
   `Proofs.codeAt_of_region`: that window starts with the bytes an
   executable region of a laid-out machine holds there. `bash
-  verify/proved/gate.sh` (45 minutes; `JOBS=16` shortens it) checks
+  verify/proved/gate.sh` (90 minutes, one mutation at a time) checks
   them, compares the Lean encoders' bytes with the Honk's on 29,184
-  operand choices, and requires 34 mutations to fail at the proof (15
+  operand choices, and requires 34 mutations to fail at the proof each
+  names (15
   miscompiles in the encoder, 14 wrong models, 2 mistranslating honkics,
   3 wrong statements).
 * How it is proved: Lean's kernel runs the encoder, decoder and executor

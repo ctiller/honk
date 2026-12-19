@@ -1,0 +1,310 @@
+// StyleBoxFlat emits triangle strips for the inside and alternating
+// inner and outer vertices for each border, shadow and feather.
+namespace canvas;
+import .canvas;
+import .style_box;
+
+struct FlatRect { origin: f32[2], size: f32[2] }
+struct FlatCurve {
+    center: f32[2] = [0; 2],
+    scale: f32[2] = [0; 2],
+    radius: f32 = 0,
+}
+struct FlatMesh {
+    uv: FlatRect,
+    radii: f32[4],
+    skew: f32[2],
+    detail: i64,
+    directions: f32[2][84] = [[0; 2]; 84],
+}
+
+// Only quarter arcs with 1 to 20 subdivisions occur here. Keep the
+// snapshot pure and round the quarter turn and the final angle to
+// binary32. The host test checks every sample against TransformMath.
+fn flat_direction(phase: f64) -> f32[2] / {} {
+    let quarter: f32 = 1.5707963267948966;
+    let angle = (phase * quarter + 3.141592653589793f64) as! f32;
+    // Reduce to the nearest axis. The low part of pi/2 matters at
+    // shared endpoints, where a component can be smaller than 1e-7.
+    let axis = (phase + 2.5f64) as! i32;
+    let x = (angle as f64 - axis * 1.5707963267948966f64) - axis * 6.123233995736766e-17f64;
+    let z = -x * x;
+    // Taylor series on [-pi/4, pi/4], evaluated from the last term.
+    var even = 1.0f64;
+    var odd = 1.0f64;
+    for i in 0..8 {
+        let n = 16.0f64 - 2.0f64 * i;
+        even = 1.0f64 + z * even / (n * (n - 1.0f64));
+        odd = 1.0f64 + z * odd / (n * (n + 1.0f64));
+    }
+    let a = even as! f32;
+    let b = (x * odd) as! f32;
+    match axis % 4 {
+        0 => [a, b],
+        1 => [-b, a],
+        2 => [-a, -b],
+        _ => [b, -a],
+    }
+}
+
+fn grow_flat(rect: FlatRect, edges: f32[4], factor: f32 = 1) -> FlatRect / {} {
+    FlatRect {
+        origin: [rect.origin[0] - edges[0] * factor, rect.origin[1] - edges[1] * factor],
+        size: [rect.size[0] + (edges[0] * factor + edges[2] * factor),
+            rect.size[1] + (edges[1] * factor + edges[3] * factor)],
+    }
+}
+
+fn flat_factor(span: f32, sum: f32) -> f32 / {} {
+    // A contracted rectangle can have zero usable span even with
+    // nonzero opposing radii that cancel. Both then fit zero.
+    if span == 0 {
+        return 0;
+    }
+    if sum == 0 {
+        return 1;
+    }
+    return min(1.0f32, span / sum);
+}
+
+// Scale opposing borders together. A corner is constrained by both
+// adjacent edge lengths and by the border on the far side of each.
+fn flat_bounds(size: f32[2], style: const FlatStyle&) -> f32[4], f32[4] / {} {
+    let w = max(0.0f32, size[0]);
+    let h = max(0.0f32, size[1]);
+    var border: f32[4] = [0; 4];
+    var r: f32[4] = [0; 4];
+    for i in 0..4 {
+        border[i] = style.border_width[i];
+        r[i] = style.corner_radius[i];
+    }
+    for axis in 0..2 {
+        let span = max(0.0f32, size[axis]);
+        let factor = flat_factor(span, border[axis] + border[axis + 2]);
+        border[axis] = min(min(span, 1000000.0f32), border[axis] * factor);
+        border[axis + 2] = min(min(span, 1000000.0f32), border[axis + 2] * factor);
+    }
+    let top = flat_factor(w, r[0] + r[1]);
+    let bottom = flat_factor(w, r[3] + r[2]);
+    let left = flat_factor(h, r[0] + r[3]);
+    let right = flat_factor(h, r[1] + r[2]);
+    let width = [w - border[2], w - border[0], w - border[0], w - border[2]];
+    let height = [h - border[3], h - border[3], h - border[1], h - border[1]];
+    let horizontal = [top, top, bottom, bottom];
+    let vertical = [left, right, right, left];
+    for i in 0..4 {
+        let limit = min(1000000.0f32, min(width[i], height[i]));
+        r[i] = min(limit, min(r[i] * horizontal[i], r[i] * vertical[i]));
+    }
+    return border, r;
+}
+
+fn flat_curves(base: FlatRect, rect: FlatRect, radii: f32[4]) -> FlatCurve[4] / {} {
+    let left = rect.origin[0] - base.origin[0];
+    let top = rect.origin[1] - base.origin[1];
+    let right = base.size[0] - rect.size[0] - left;
+    let bottom = base.size[1] - rect.size[1] - top;
+    let inset = [min(left, top), min(right, top), min(right, bottom), min(left, bottom)];
+    var r: f32[4] = [0; 4];
+    for i in 0..4 {
+        r[i] = max(0.0f32, radii[i] - inset[i]);
+    }
+    // Radii can still overlap on an inset contour. Split the excess
+    // according to each border's share of the inset. A corner that
+    // runs out of radius hands its remaining share to its neighbors.
+    let span = rect.size;
+    let x = [max(0.0f32, -(span[0] - r[0] - r[1])), max(0.0f32, -(span[0] - r[3] - r[2]))];
+    let y = [max(0.0f32, -(span[1] - r[0] - r[3])), max(0.0f32, -(span[1] - r[1] - r[2]))];
+    let excess = [[x[0], y[0]], [x[0], y[1]], [x[1], y[1]], [x[1], y[0]]];
+    let edges = [[left, top], [right, top], [right, bottom], [left, bottom]];
+    let total = [left + right, top + bottom];
+    var curves = [FlatCurve {}; 4];
+    for axis in 0..2 {
+        var reduced: f32[4] = [0; 4];
+        var spare: f32[4] = [0; 4];
+        for i in 0..4 {
+            let ratio = if total[axis] > 0 {
+                edges[i][axis] / total[axis]
+            } else {
+                0.0f32
+            };
+            reduced[i] = r[i] - excess[i][axis] * ratio;
+            spare[i] = max(0.0f32, -reduced[i]);
+        }
+        for i in 0..4 {
+            let prev = spare[(i + 3) % 4];
+            let next = spare[(i + 1) % 4];
+            let distributed = max(0.0f32, reduced[i] - prev - next);
+            let remainder = max(0.0f32, prev + next - distributed);
+            let scale = distributed / max(0.00000011920928955078125f32, r[i] - remainder);
+            let far = (axis == 0 && (i == 1 || i == 2)) || (axis == 1 && i >= 2);
+            curves[i].radius = r[i];
+            curves[i].scale[axis] = scale;
+            curves[i].center[axis] = if far {
+                rect.origin[axis] + span[axis] - r[i] * scale
+            } else {
+                rect.origin[axis] + r[i] * scale
+            };
+        }
+    }
+    return curves;
+}
+
+fn flat_vertex(list: Commands&, mesh: const FlatMesh&, curve: FlatCurve, center: f32[2], direction: f32[2], color: f32[4]) / {} {
+    let x = curve.radius * direction[0] * curve.scale[0] + curve.center[0];
+    let y = curve.radius * direction[1] * curve.scale[1] + curve.center[1];
+    let px = x - mesh.skew[0] * (y - center[1]);
+    let py = y - mesh.skew[1] * (x - center[0]);
+    let uv = mesh.uv;
+    add_vertex(list, [px, py], color, [(px - uv.origin[0]) / uv.size[0], (py - uv.origin[1]) / uv.size[1]]);
+}
+
+fn flat_layer(list: Commands&, mesh: const FlatMesh&, base: FlatRect, inner: FlatRect, color: f32[4],
+    outer: FlatRect, edge: f32[4], filled: bool = false) / {} {
+    let first = list.vertices.len as! u32;
+    let center = [base.origin[0] + base.size[0] * 0.5f32, base.origin[1] + base.size[1] * 0.5f32];
+    let inside = flat_curves(base, inner, mesh.radii);
+    let outside = if filled {
+        inside
+    } else {
+        flat_curves(base, outer, mesh.radii)
+    };
+    let detail = clamp(mesh.detail, 1, 20);
+    var index = 0;
+    for corner in 0..4 {
+        for step in 0..(detail + 1 by runtime_check()) {
+            let direction = mesh.directions[index] by runtime_check();
+            index += 1; by runtime_check()
+            flat_vertex(list, mesh, inside[corner], center, direction, color);
+            if !filled {
+                flat_vertex(list, mesh, outside[corner], center, direction, edge);
+            }
+        }
+    }
+    let count = list.vertices.len as! u32 - first;
+    if filled {
+        for i in 0u32..count / 2u32 - 1u32 {
+            let a = first + i;
+            let b = first + count - 1u32 - i;
+            list.indices.append([a, b - 1u32, a + 1u32, a, b, b - 1u32]);
+        }
+    } else {
+        for i in 0u32..count {
+            list.indices.append([first + i, first + ((i + 2u32) % count by runtime_check()),
+                first + ((i + 1u32) % count by runtime_check())]);
+        }
+    }
+}
+
+fn flat_fill(list: Commands&, mesh: const FlatMesh&, base: FlatRect, rect: FlatRect, color: f32[4]) / {} {
+    flat_layer(list, mesh, base, rect, color, rect, color, true);
+}
+
+fn flat_clear(color: f32[4]) -> f32[4] / {} {
+    [color[0], color[1], color[2], 0]
+}
+
+fn draw_flat(list: Commands&, rect: FlatRect, style: const FlatStyle&) / {} {
+    let area = grow_flat(rect, style.expand_margin);
+    if abs(area.size[0]) < 0.00001f32 || abs(area.size[1]) < 0.00001f32 {
+        return;
+    }
+    let border, radii = flat_bounds(area.size, style);
+    var rounded = false;
+    var curved = false;
+    var outline = false;
+    for i in 0..4 {
+        rounded = rounded || style.corner_radius[i] > 0;
+        curved = curved || radii[i] > 0;
+        outline = outline || style.border_width[i] > 0;
+    }
+    let skewed = abs(style.skew[0]) >= 0.00001f32 || abs(style.skew[1]) >= 0.00001f32;
+    let aa = style.anti_aliasing && (rounded || skewed);
+    let width = if aa {
+        clamp(style.anti_aliasing_size, 0.01f32, 10.0f32)
+    } else {
+        0.0f32
+    };
+    let detail = if curved {
+        style.corner_detail as i64
+    } else {
+        1
+    };
+    var mesh = FlatMesh { uv: grow_flat(area, [width; 4]), radii: radii, skew: style.skew, detail: detail };
+    let segments = clamp(detail, 1, 20);
+    var index = 0;
+    for corner in 0..4 {
+        for step in 0..(segments + 1 by runtime_check()) {
+            let phase: f64 = corner + step / (segments as f64);
+            mesh.directions[index] by runtime_check() = flat_direction(phase);
+            index += 1; by runtime_check()
+        }
+    }
+    if style.shadow_size > 0 {
+        var shadow = grow_flat(area, [style.shadow_size as! f32; 4]);
+        var core = area;
+        for axis in 0..2 {
+            shadow.origin[axis] += style.shadow_offset[axis];
+            core.origin[axis] += style.shadow_offset[axis];
+        }
+        flat_layer(list, mesh, core, core, style.shadow_color, shadow, flat_clear(style.shadow_color));
+        if style.draw_center {
+            flat_fill(list, mesh, core, core, style.shadow_color);
+        }
+    }
+    // Only edges with a positive border inset the reference contour.
+    // The remaining edges feather the center fill instead.
+    var base = area;
+    var rim: f32[4] = [0; 4];
+    var fill: f32[4] = [0; 4];
+    for i in 0..4 {
+        if style.border_width[i] > 0 {
+            rim[i] = width;
+            let axis = i % 2;
+            if i < 2 {
+                base.origin[axis] += width;
+            }
+            base.size[axis] -= width;
+        } else {
+            fill[i] = width;
+        }
+    }
+    let inside = grow_flat(area, border, -1);
+    let bg = style.bg_color;
+    let edge = style.border_color;
+    let join = if style.draw_center {
+        bg
+    } else {
+        flat_clear(edge)
+    };
+    let blend = outline && style.border_blend;
+    let color = if blend {
+        join
+    } else {
+        edge
+    };
+    if outline && !aa {
+        flat_layer(list, mesh, base, inside, color, base, edge);
+    }
+    if style.draw_center {
+        if !aa || blend {
+            flat_fill(list, mesh, base, inside, bg);
+        } else {
+            let outer = grow_flat(inside, fill, 0.5);
+            let inner = grow_flat(outer, fill, -1);
+            flat_fill(list, mesh, base, inner, bg);
+            flat_layer(list, mesh, base, inner, bg, outer, flat_clear(bg));
+        }
+    }
+    if aa && outline {
+        let start = grow_flat(inside, rim, 0.5);
+        let end = grow_flat(base, rim, 0.5);
+        if blend {
+            flat_layer(list, mesh, base, inside, color, end, edge);
+        } else {
+            flat_layer(list, mesh, base, start, color, end, edge);
+            flat_layer(list, mesh, base, grow_flat(start, rim, -1), join, start, edge);
+        }
+        flat_layer(list, mesh, base, end, edge, grow_flat(area, rim, 0.5), flat_clear(edge));
+    }
+}
