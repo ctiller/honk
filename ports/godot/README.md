@@ -2,6 +2,8 @@
 
 [Canvas](../../docs/status/godot.md), [canvas meshes](../../docs/status/canvas_mesh.md) and [3D](../../docs/status/godot_3d.md)
 
+[Inspector](inspector.md)
+
 ## Scene and drawing code
 
 * [SceneTree](scene.honk), [live names and paths](scene_names.honk),
@@ -89,8 +91,8 @@
 
 ## Checks
 
-From the repository root on Windows x64, use the official Godot
-4.7.2 stable console executable, a Vulkan graphics session with validation
+On Windows x64, use the official Godot
+4.7.2 stable console executable, Vulkan with validation
 layers and `spirv-val` on PATH. Put a [self-hosted compiler](../../honkc/README.md)
 at `build/honkc-graphics-pipe.exe`. The mesh comparison used the working tree's
 standard library and `honkc` with SHA-256 prefix `811dc729a4b24d34`.
