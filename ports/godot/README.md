@@ -1,7 +1,6 @@
 # Godot in Honk
 
-[Canvas status](../../docs/status/godot.md) and [3D scene status](../../docs/status/godot_3d.md)
-list features, results and limits.
+[Canvas](../../docs/status/godot.md), [canvas meshes](../../docs/status/canvas_mesh.md) and [3D](../../docs/status/godot_3d.md)
 
 ## Scene and drawing code
 
@@ -10,8 +9,8 @@ list features, results and limits.
   [drawings](scene_draw.honk) and [frame traversal](tree.honk)
 * [Node3D](node_3d.honk), [Transform3D and Basis](transform_3d.honk), [Euler angles](euler.honk),
   [3D properties](spatial_text.honk) and [transforms and edits](spatial_tree.honk)
-* [Camera3D projections, frusta and picking rays](camera_3d.honk)
-* [Camera3D selection](camera_selection.honk) and [viewport registration order](viewport_nodes.honk)
+* [Camera3D projections and picking](camera_3d.honk)
+* [Camera3D selection](camera_selection.honk) and [viewport registration](viewport_nodes.honk)
 * [Flat environments](../../docs/status/godot_environment.md), [selection and lighting](mesh_environment.honk),
   [host probes](environment_test.honk) and [comparisons](environment_cases.py)
 * [3D render layers](../../docs/status/godot_lighting.md#render-layers),
@@ -19,7 +18,7 @@ list features, results and limits.
 * [Mobile light limits](../../docs/status/godot_lighting.md#mobile-light-limits),
   [light collection](mesh_lights.honk) and [selection comparisons](budget_cases.py)
 * [MeshInstance3D and 3D lighting](mesh_render.honk), [Honk mesh shaders](mesh_shaders.honk),
-  [normal gradients](mesh_gradients.honk), [3D light and material settings](../../docs/status/godot_lighting.md),
+  [normal gradients](mesh_gradients.honk), [lights and materials](../../docs/status/godot_lighting.md),
   [texture sampling](texture_sampling.honk)
   and [host capability probes](mesh_3d_test.honk)
 * [Billboard, fixed size and growth](billboard.honk),
@@ -97,7 +96,7 @@ at `build/honkc-graphics-pipe.exe`. The mesh comparison used the working tree's
 standard library and `honkc` with SHA-256 prefix `811dc729a4b24d34`.
 
 ```powershell
-foreach ($test in 'tree','scene','png','loader','panel','style','shared_style','theme','reference_rect','separator','container','aspect','grid','flow','box','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail','diffuse','clearcoat','environment') {
+foreach ($test in 'tree','scene','png','loader','panel','style','shared_style','theme','multimesh','reference_rect','separator','container','aspect','grid','flow','box','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail','diffuse','clearcoat','environment') {
     build/honkc-graphics-pipe.exe run "ports/godot/${test}_test.honk"
     if ($LASTEXITCODE) { throw "$test failed" }
 }

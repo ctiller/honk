@@ -2,6 +2,7 @@
 extends SceneTree
 
 const Styles = preload("style_oracle.gd")
+const Instances = preload("multimesh_oracle.gd")
 
 class Batch extends Node2D:
     var commands := []
@@ -326,6 +327,7 @@ func edit(file: FileAccess, items: Array, viewport: SubViewport) -> Node:
         179, 180, 181, 182, 183, 184, 185, 186:
             Styles.edit_texture(Styles.style(node), items, op, a, b)
         187, 188, 189, 190: Styles.edit_theme(node, items, op, a, b)
+        191, 192, 193, 194: Instances.edit(node, op, a, b)
         _: quit(1)
     return node
 
@@ -699,6 +701,8 @@ func run():
                 trace_lines(cameras, items)
             if options & 16384:
                 trace_resources(cameras, items)
+            if options & 1048576:
+                Instances.trace(cameras, items)
             if item is AnimatedSprite2D:
                 trace(playback, item)
             for point in [Vector2.ZERO, Vector2.RIGHT, Vector2.DOWN, Vector2(5, -3)]:
@@ -723,7 +727,7 @@ func run():
                 p.set_process_internal(true)
         # Drop mutable resources before the next load, retaining normal
         # path-based sharing within the scene.
-        if options & (1024 | 16384 | 65536 | 524288):
+        if options & (1024 | 16384 | 65536 | 524288 | 1048576):
             viewport.free()
         else:
             viewport.queue_free()

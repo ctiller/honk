@@ -9,6 +9,7 @@ import struct
 import tempfile
 import zlib
 if __package__:
+    from .canvas_mesh_cases import add_canvas_meshes, check_canvas_meshes, write_canvas_meshes
     from .container_cases import add_containers, check_containers, write_containers
     from .panel_cases import add_panels, check_panels, write_panels
     from .reference_rect_cases import add_borders, check_borders, write_borders
@@ -33,6 +34,7 @@ if __package__:
     from .sprite_cases import add_sprite_cases, check_sprites, write_mask, check_picking
     from .nearest_cases import add_nearest_cases, check_nearest
 else:
+    from canvas_mesh_cases import add_canvas_meshes, check_canvas_meshes, write_canvas_meshes
     from container_cases import add_containers, check_containers, write_containers
     from panel_cases import add_panels, check_panels, write_panels
     from reference_rect_cases import add_borders, check_borders, write_borders
@@ -90,6 +92,7 @@ def project(godot, work):
     (work / "art/tile.png").write_bytes(
         b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 5, 3, 8, 6, 0, 0, 0))
         + chunk(b"IDAT", zlib.compress(tile * 3)) + chunk(b"IEND", b""))
+    write_canvas_meshes(work, chunk)
     write_mask(work, chunk)
     write_maps(work, chunk)
     shutil.copytree(HERE / "fixtures", work, dirs_exist_ok=True)
@@ -110,6 +113,7 @@ def project(godot, work):
     # deltas to fit a non-integral number of physics ticks.
     (work / "project.godot").write_text('config_version=5\n[application]\nconfig/name="Honk parity"\n'
                                         '[physics]\ncommon/physics_ticks_per_second=8\n')
+    run([godot, "--headless", "--path", work, "--script", HERE / "save_canvas_mesh.gd"], work)
     run([godot, "--headless", "--path", work, "--import", "--audio-driver", "Dummy"], work)
 
 
@@ -631,6 +635,7 @@ def cases():
     add_patches(camera)
     add_mesh_edits(camera)
     add_mixed(camera)
+    add_canvas_meshes(camera)
     return result, frames
 
 def reference(godot, work, corpus, index, commands):
@@ -660,6 +665,7 @@ def reference(godot, work, corpus, index, commands):
             expected = -2.0 if " reparent " in frame else -2.0 - 3 * 2 ** -22
             if struct.unpack_from("<4f", data, 28) != (-2, -2, expected, expected):
                 raise AssertionError(f"wrong camera update count in {frame}")
+    check_canvas_meshes(corpus, views, ref, RECORD)
     check_controls(corpus, views, ref, RECORD)
     check_containers(corpus, views, ref, RECORD)
     check_separators(corpus, views, ref, RECORD)

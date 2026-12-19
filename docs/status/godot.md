@@ -17,9 +17,9 @@ containers](canvas_controls.md#containers) arrange child controls.
 [Themes](canvas_themes.md) supply styles and gaps. No locale lookup or input.
 
 CanvasItemMaterial supports mix, add, subtract, multiply, premultiplied
-alpha and disabled blending. Items can inherit a parent's material.
+alpha and disabled blending. Items can inherit materials.
 [DirectionalLight2D and PointLight2D](canvas_lighting.md) support diffuse and specular lighting.
-No particle animation or custom ShaderMaterial.
+See [canvas meshes and sprite sheets](canvas_mesh.md). No custom ShaderMaterial.
 
 Polygon2D supports concavity, indexed faces, internal vertices,
 inversion, vertex colors and transformed UVs. Use
@@ -119,7 +119,7 @@ are unsupported. See [3D scenes and mesh rendering](godot_3d.md).
 The [fingerprinter](../../ports/godot/fingerprint.py) matches GPU names,
 four world points (local for CanvasLayer) and exact 32×32 RGBA8 frames. 135 playback records cover clip, frame,
 progress, speed, playing flag and signals at 125 ms ticks and between edits.
-20,885 camera records track selection,
+21,877 camera records track selection,
 canvas transform, center and four screen points after scrolling,
 including 598 lighting, 258 sprite edit, 120 material, 325 layer, 644 polygon, 840 gradient
 texture and 1,808 line frames (420 gradient, 540 curve and 428 live edit frames).
@@ -141,7 +141,7 @@ combined pivots, anchors and offsets. 120 frames cover 108 resource name queries
 and processing state. 523 frames combine controls and parallax, including
 277 with a camera on a Control. [Edits](../../ports/godot/README.md#checks) use initial depth-first order.
 
-Both projects (21,331 frames, 2,355 scenes) matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+Both projects (22,323 frames, 2,511 scenes) matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex transforms approximate fused mobile operations
 with compensated f32 dot products. Rounding order and extreme
 scales can change coverage near half pixels. Outside this corpus, two
@@ -160,5 +160,5 @@ UV boundaries and rounding ties can differ.
 
 | Adapter | Default project SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `39e4b9a5c7a71e75c2893dd957c50e1b952677d54fe3c50696ab2107bab8891d` |
-| NVIDIA RTX 4090 Laptop | `99cee209e8cca181e7df36c04a690cd07d6c739db0f6253615cf0e2ffd500fd1` |
+| Intel Iris Xe | `c0f18253ab90504254480bffaefa068e506a2e0a5ee8551e23b4f85d41633a36` |
+| NVIDIA RTX 4090 Laptop | `80a2fdcbf60d5b820104d7c776351428e1a1750c5ddb5de2c2a741a866e9db24` |

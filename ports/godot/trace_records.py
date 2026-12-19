@@ -53,7 +53,8 @@ operations = ("position", "move", "reparent", "visible", "z", "y-sort", "remove"
               "flat-width", "flat-radius", "flat-expand", "flat-shadow", "flat-offset", "flat-skew",
               "flat-aa", "flat-detail", "flat-blend", "flat-center", "flat-color", "flat-edge", "flat-shade",
               "skin-margin", "skin-expand", "skin-axes", "skin-center", "skin-color", "skin-origin", "skin-size", "skin-image",
-              "theme", "variation", "theme-constant", "theme-panel")
+              "theme", "variation", "theme-constant", "theme-panel",
+              "instance-count", "instance-phase", "instance-move", "instance-color")
 
 
 def playback_records(corpus, data):
@@ -81,6 +82,8 @@ def camera_records(frames, data, commands):
             options, = struct.unpack_from("<I", commands[frame], 4)
         if frame.startswith("camera ") and not options & 8:
             raise AssertionError(f"missing camera flag: {frame}")
+        if frame.startswith("camera multimesh ") and not options & 1048576:
+            raise AssertionError(f"missing instance flag: {frame}")
         if frame.startswith("camera motion ") and not options & 16:
             raise AssertionError(f"missing motion flag: {frame}")
         if frame.startswith("camera picking ") and not options & 512:
@@ -169,6 +172,16 @@ def camera_records(frames, data, commands):
                 offset += 24 + 20 * stops
                 if resolution:
                     offset += 36 + 24 * knots
+        if options & 1048576:
+            count, = struct.unpack_from("<I", data, offset)
+            if not count:
+                raise AssertionError(f"empty instance trace: {frame}")
+            offset += 4
+            for _ in range(count):
+                node, owner, flags, visible, instances = struct.unpack_from("<IIIiI", data, offset)
+                if owner > node or flags > 3 or not -1 <= visible <= instances:
+                    raise AssertionError(f"invalid instance trace: {frame} node {node}")
+                offset += 20 + instances * (24 + 16 * flags.bit_count())
         if offset > len(data) or frame in records:
             raise AssertionError(f"truncated or duplicate camera record: {frame}")
         records[frame] = data[start:offset]
