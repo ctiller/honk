@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds fstest.honk (then reenter, trapret, structs and copies.honk) with `honkc build --freestanding` and runs it under
+# Builds fstest.honk (then reenter, trapret, structs, copies and rooms.honk) with `honkc build --freestanding` and runs it under
 # host.c in this process's own memory; exits 0 when every check holds.
 #   HC  a honkc binary (required); OUT where the build goes; CC (default cc);
 #   OPT the level the generated C is built at (default -O2)
@@ -71,6 +71,21 @@ both gives
 if grep -q FAILED "$OUT/trees.ladder" || ! grep -q "256 KiB: returned" "$OUT/trees.ladder"; then
     echo "the sizes for trees did not all hold, or did not return at 256 KiB  FAILED"; exit 1
 fi
+$CC -ffreestanding -fno-builtin -fno-stack-protector -mgeneral-regs-only $OPT -w \
+    -DGS_FS_HOST_STACK="(512u << 10)" -c "$OUT/copies.c" -o "$OUT/copies.o"
+$CC -O1 -DCALL=unwound -DWANT=41 -DLIMIT="(512u << 10)" -I"$OUT" \
+    "$here/structs_host.c" "$OUT/copies.o" -o "$OUT/unwound"
+printf 'unwound '
+"$OUT/unwound" | tee "$OUT/unwound.log"
+if grep -q FAILED "$OUT/unwound.log" || ! grep -q " returned " "$OUT/unwound.log"; then
+    echo "an unwind's defer did not have its frame's room  FAILED"; exit 1
+fi
+$CAP timeout 300 "$HC" build --freestanding --trust=unverified --stdlib "$root/stdlib" \
+    --header "$OUT/rooms.h" "$here/rooms.honk" -o "$OUT/rooms.c"
+$CC -ffreestanding -fno-builtin -fno-stack-protector -mgeneral-regs-only $OPT -w \
+    -DGS_FS_HOST_STACK="(512u << 10)" -c "$OUT/rooms.c" -o "$OUT/rooms.o"
+$CC -O1 -I"$OUT" "$here/rooms_host.c" "$OUT/rooms.o" -o "$OUT/rooms"
+"$OUT/rooms"
 # The same chain from program main, which honk_init runs.
 { cat "$here/structs.honk"
   printf 'extern fn keep(n: i64);\n\nprogram main() / { Foreign } {\n    keep(sum1(3));\n}\n'; } > "$OUT/main.honk"

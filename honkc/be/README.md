@@ -20,7 +20,7 @@ checked, specialized, effect-lowered program (honkc core AST)
   -> be/x64, be/a64: instruction selection -> VCode (virtual registers)
   -> be/ra:     register allocation (linear scan first) -> physical regs
   -> be/x64, be/a64: encoding -> Code (bytes + relocations + labels)
-  -> be/obj:    ELF64 relocatable object (Linux first; COFF, Mach-O later)
+  -> be/obj:    ELF64 (Linux) or AMD64 COFF (Windows)
   -> system linker with the C runtime (crates/honk0/src/runtime) at first
 ```
 SpirV gets its own path from the IR: `be/spv` (below) makes a SPIR-V
@@ -219,11 +219,12 @@ canonical: `honk0 run honkfmt/main.honk -- <file>`).
 * **`be/x64`**, **`be/a64`**: an assembler layer first (encode one machine
   instruction into `Code`, labels and fixups, relocations), then
   instruction selection from IR to VCode and emission after allocation.
-  Calling conventions: SysV AMD64 and AAPCS64 (Windows x64 later).
+  SysV AMD64 and AAPCS64. [Windows x64](../README.md#windows-executables-from-x64)
+  uses SysV internally and Win64 at the DLL boundary.
 * **`be/ra`**: target-independent register allocation over VCode
   (liveness, linear scan with splitting/spilling; later regalloc2-style).
 * **`be/obj`**: object files from sections, symbols and relocations:
-  ELF64 for x86-64 (`R_X86_64_*`) and aarch64 (`R_AARCH64_*`).
+  ELF64 for x86-64 and aarch64, AMD64 COFF for PE32+.
 * **`be/spv`**: a verified module (be/lower's, native) to a SPIR-V 1.3
   GLCompute module of one invocation (`demand/be_spv.honk`). Memory is one
   StorageBuffer of 32-bit words, the heap, which an IR address indexes by
@@ -280,6 +281,9 @@ compiler's `run`); every check states its oracle.
 | `honkc test --backend spv` | acceptance suite on a Vulkan device (`--spv-runner=<runner>` names a runner, `VK_ICD_FILENAMES` the driver: lavapipe here); unsupported cases ranked by reason |
 | `be/ra/test.honk` | regalloc2-style checker, register-machine execution |
 | `be/obj/test.honk` | cc link and run, readelf/objdump goldens, ld.lld |
+| `be/obj/coff_test.honk` | AMD64 COFF layout, link and run on Windows |
+| `be/lower/ffi_test.honk` | Linux x64 foreign memory copies into builders |
+| `be/x64/pe_test.honk` | Win64 DLL calls in a PE32+ executable |
 
 * [Goose benchmark equivalents and comparison runner](testdata/bench/goose/run.py)
 

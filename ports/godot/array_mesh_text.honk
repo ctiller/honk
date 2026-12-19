@@ -142,9 +142,20 @@ fn compressed_surface(packed: PackedScene&, h: SurfaceHeader, mesh: spatial::Mes
     Error.Ok
 }
 
+fn surface_coord(r: binary::Reader&, packed_uv: bool) -> f32[2] / {} {
+    if packed_uv {
+        let x, ok_x = binary::read_u16le(r);
+        let y, ok_y = binary::read_u16le(r);
+        return spatial::normalized_uv([x, y]);
+    }
+    let x, ok_x = binary::read_f32le(r);
+    let y, ok_y = binary::read_f32le(r);
+    return [x, y];
+}
+
 fn decode_surface(packed: PackedScene&, h: SurfaceHeader, vertices: const u8[:], attributes: const u8[:], indices: const u8[:]) -> Error / {} {
     // Version 2 with optional dynamic update and attribute compression.
-    let mask = h.format & 0x2400103f;
+    let mask = h.format & 0x2600103f;
     if h.format - mask != 34359738368 {
         return Error.Unsupported;
     }
@@ -165,10 +176,26 @@ fn decode_surface(packed: PackedScene&, h: SurfaceHeader, vertices: const u8[:],
     if !saved_indices(packed, h, indices) {
         return Error.Syntax;
     }
-    if (mask & 0x20000000) != 0 {
+    // Godot retains two float coordinates for a 2D vertex even when
+    // the UV attributes are compressed. The canvas reads normalized UVs.
+    let xy = (mask & 0x02000000) != 0;
+    let compressed = (mask & 0x20000000) != 0;
+    if compressed && !xy {
         return compressed_surface(packed, h, mesh, vertices, attributes, color, uv2);
     }
-    var stride = 12;
+    if compressed && (normal || tangent) {
+        return Error.Unsupported;
+    }
+    let uv_bytes = if compressed {
+        4
+    } else {
+        8
+    };
+    var stride = if xy {
+        8
+    } else {
+        12
+    };
     var attr_stride = 0;
     if normal {
         stride += 4;
@@ -181,11 +208,11 @@ fn decode_surface(packed: PackedScene&, h: SurfaceHeader, vertices: const u8[:],
         attr_stride += 4;
     }
     if uv {
-        attr_stride += 8;
+        attr_stride += uv_bytes;
     }
     if uv2 {
         mesh.first_uv2 = packed.saved_uv2.len;
-        attr_stride += 8;
+        attr_stride += uv_bytes;
     }
     if normal || tangent || uv {
         mesh.first_attribute = packed.saved_attributes.len;
@@ -198,7 +225,11 @@ fn decode_surface(packed: PackedScene&, h: SurfaceHeader, vertices: const u8[:],
     for i in 0..h.points {
         let x, ok_x = binary::read_f32le(v);
         let y, ok_y = binary::read_f32le(v);
-        let z, ok_z = binary::read_f32le(v);
+        var z: f32 = 0;
+        if !xy {
+            let depth, ok_z = binary::read_f32le(v);
+            z = depth;
+        }
         if !is_finite(x) || !is_finite(y) || !is_finite(z) {
             return Error.Syntax;
         }
@@ -223,23 +254,20 @@ fn decode_surface(packed: PackedScene&, h: SurfaceHeader, vertices: const u8[:],
             packed.saved_colors.push(rgba);
         }
         if uv {
-            let x, ok_x = binary::read_f32le(a);
-            let y, ok_y = binary::read_f32le(a);
-            if !is_finite(x) || !is_finite(y) {
+            t.uv = surface_coord(a, compressed);
+            if !is_finite(t.uv[0]) || !is_finite(t.uv[1]) {
                 return Error.Syntax;
             }
-            t.uv = [x, y];
         }
         if mesh.first_attribute >= 0 {
             packed.saved_attributes.push(t);
         }
         if uv2 {
-            let x, ok_x = binary::read_f32le(a);
-            let y, ok_y = binary::read_f32le(a);
-            if !is_finite(x) || !is_finite(y) {
+            let coord = surface_coord(a, compressed);
+            if !is_finite(coord[0]) || !is_finite(coord[1]) {
                 return Error.Syntax;
             }
-            packed.saved_uv2.push([x, y]);
+            packed.saved_uv2.push(coord);
         }
     }
     packed.saved_surfaces.push(SavedSurface { geometry: mesh, material: h.material });
@@ -265,7 +293,10 @@ fn parse_surface(r: Cursor&, packed: PackedScene&, refs: const External[:], loca
     while !r.bad && !consume(r, "}") {
         let key = quoted(r);
         expect(r, ":");
-        if key == "aabb" {
+        if key == "2d" {
+            // The format word determines the vertex layout.
+            let marker = boolean(r);
+        } else if key == "aabb" {
             let box = components(r, "AABB", 6);
             h.compression.origin = [box[0], box[1], box[2]];
             h.compression.extent = [box[3], box[4], box[5]];
@@ -316,10 +347,18 @@ fn parse_surface(r: Cursor&, packed: PackedScene&, refs: const External[:], loca
     decode_surface(packed, h, vertices, attributes, indices)
 }
 
-fn parse_array_mesh(r: Cursor&, packed: PackedScene&, name: Text&, refs: const External[:], locals: const LocalResource[:]) -> Span, Error / { ResourceNumbers } {
+fn parse_array_mesh(r: Cursor&, packed: PackedScene&, name: Text&, refs: const External[:], locals: const LocalResource[:], bounds: spatial::MeshBounds&) -> Span, Error / { ResourceNumbers } {
     var span = Span { first: packed.saved_surfaces.len, end: packed.saved_surfaces.len };
     while resource_fields(r, packed, name) {
-        if token(r) != "_surfaces" || span.first != span.end {
+        let key = token(r);
+        if key == "custom_aabb" {
+            expect(r, "=");
+            let box = components(r, "AABB", 6);
+            bounds.origin = [box[0], box[1], box[2]];
+            bounds.size = [box[3], box[4], box[5]];
+            continue;
+        }
+        if key != "_surfaces" || span.first != span.end {
             return span, Error.Unsupported;
         }
         expect(r, "=");

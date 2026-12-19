@@ -27,10 +27,10 @@ What the compilers do:
 
 * honkc rejects both `copy(s)` and `copy(&s)`: "copy takes a value or a
   reference, not a slice".
-* honki rejects `copy(&s)` with the same message (since 13549fbf7) and
-  accepts `copy(s)`, which gives the slice: with `s` writable, writing
-  `t[0] = 9` changes `a`.
+* honki rejects both with the same message: `copy(&s)` since 13549fbf7,
+  `copy(s)` since a89a383bf. Before that it accepted `copy(s)` and gave the
+  slice: with `s` writable, writing `t[0] = 9` changed `a`.
 
 Question: is `copy` of a slice, or of a reference to one, an error? If it is,
-the restriction needs a sentence (and honki's acceptance of `copy(s)` goes);
-if not, the test and both compilers' rejections go.
+the restriction needs a sentence; if not, the test and both compilers'
+rejections go.
