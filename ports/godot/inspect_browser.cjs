@@ -40,6 +40,23 @@ async function check(browser, file) {
     assert.deepEqual(errors, []);
 }
 
+async function checkCamera(browser, exe, dir) {
+    const file = path.join(dir, "spatial.html");
+    const fixtures = path.join(__dirname, "fixtures");
+    execFileSync(exe, [fixtures, "res://spatial/meshes.tscn", file, "64", "32", "--3d"]);
+    const page = await browser.newPage();
+    await page.goto(pathToFileURL(file).href);
+    assert.equal(await page.locator("#name").innerText(), "Perspective");
+    assert.match(await page.locator("#details").innerText(), /Current camera\s+Yes/);
+    await page.getByRole("button", {name:"Orthogonal", exact:true}).click();
+    assert.match(await page.locator("#details").innerText(), /Current camera\s+No/);
+    await page.getByRole("button", {name:"Pivot", exact:true}).click();
+    assert.match(await page.locator("#details").innerText(), /Local origin\s+0.75, 0.5, 0/);
+    execFileSync(exe, [fixtures, "res://primitive/unit.tscn", file, "30", "20", "--3d"]);
+    await page.reload();
+    assert.equal(await page.locator("#size").innerText(), "No active Camera3D");
+}
+
 async function main() {
     const exe = path.resolve(process.argv[2]);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "inspect "));
@@ -60,6 +77,7 @@ color = Color(1, 0, 0, 1)
         const browser = await chromium.launch({channel: "chrome"});
         try {
             await check(browser, file);
+            await checkCamera(browser, exe, dir);
         } finally {
             await browser.close();
         }

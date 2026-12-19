@@ -16,6 +16,14 @@ func describe(node: Node, out: FileAccess):
             out.store_float(axis.y)
         for component in [node.modulate.r, node.modulate.g, node.modulate.b, node.modulate.a]:
             out.store_float(component)
+    elif node is Node3D:
+        out.store_8(3 if node.visible else 4)
+        out.store_8(1 if node == node.get_viewport().get_camera_3d() else 0)
+        var basis: Basis = node.transform.basis
+        for axis in [basis.x, basis.y, basis.z, node.transform.origin]:
+            out.store_float(axis.x)
+            out.store_float(axis.y)
+            out.store_float(axis.z)
     else:
         out.store_8(0)
     for child in node.get_children():
@@ -24,11 +32,14 @@ func describe(node: Node, out: FileAccess):
 func capture():
     await RenderingServer.frame_post_draw
     var args := OS.get_cmdline_user_args()
-    for index in range(0, args.size(), 3):
-        var output := FileAccess.open("res://inspect-%d.bin" % (index / 3), FileAccess.WRITE)
+    for index in range(0, args.size(), 4):
+        var output := FileAccess.open("res://inspect-%d.bin" % (index / 4), FileAccess.WRITE)
         var path := args[index]
         var viewport := SubViewport.new()
         viewport.size = Vector2i(int(args[index + 1]), int(args[index + 2]))
+        var dimension := int(args[index + 3])
+        viewport.own_world_3d = true
+        viewport.disable_3d = dimension == 2
         viewport.transparent_bg = true
         viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
         root.add_child(viewport)
@@ -39,6 +50,7 @@ func capture():
         output.store_pascal_string(RenderingServer.get_video_adapter_name())
         output.store_32(viewport.size.x)
         output.store_32(viewport.size.y)
+        output.store_8(dimension)
         output.store_32(scene.find_children("*", "", true, false).size() + 1)
         describe(scene, output)
         var image := viewport.get_texture().get_image()

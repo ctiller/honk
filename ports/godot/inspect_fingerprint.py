@@ -13,7 +13,7 @@ if __package__:
 else:
     from fingerprint import HERE, ROOT, VERSION, project, run
 
-CASES = (
+CANVASES = (
     ("harbor", 240, 144),
     ("level", 47, 36),
     ("control/boundary", 62, 64),
@@ -22,6 +22,13 @@ CASES = (
     ("camera", 46, 28),
     ("labels", 15, 11),
 )
+SPATIAL = (
+    ("primitive/stage", 48, 32),
+    ("primitive/stage", 192, 128),
+    ("spatial/meshes", 64, 32),
+    ("primitive/unit", 30, 20),
+)
+CASES = [(*case, 2) for case in CANVASES] + [(*case, 3) for case in SPATIAL]
 START = b"<script id=snapshot type=application/octet-stream>"
 
 
@@ -37,6 +44,7 @@ class Snapshot(NamedTuple):
     adapter: str
     width: int
     height: int
+    dimension: int
     nodes: list
     pixels: bytes
 
@@ -55,26 +63,29 @@ def unpack(data):
         return read(f"<{size}s")[0].decode()
 
     path, device = text(), text()
-    width, height, count = read("<III")
+    width, height, dimension, count = read("<IIBI")
     nodes = []
     pending = 1
     for _ in range(count):
         name, kind = text(), text()
         children, state = read("<IB")
-        if not pending or state > 2:
+        if not pending or state > 4:
             raise ValueError(f"{path}: invalid node {name}")
         pending += children - 1
         # Compare floats by value, including the two encodings of zero.
-        item = read("<i10f") if state else ()
+        if state >= 3:
+            item = read("<B12f")
+        else:
+            item = read("<i10f") if state else ()
         nodes.append((name, kind, children, state, item))
     if pending or len(data) - pos != width * height * 4:
         raise ValueError(f"{path}: incomplete tree or wrong pixel count")
-    return Snapshot(path, device, width, height, nodes, data[pos:])
+    return Snapshot(path, device, width, height, dimension, nodes, data[pos:])
 
 
 def compare(actual, expected):
-    if actual[:4] != expected[:4]:
-        raise ValueError(f"header: Honk {actual[:4]} Godot {expected[:4]}")
+    if actual[:5] != expected[:5]:
+        raise ValueError(f"header: Honk {actual[:5]} Godot {expected[:5]}")
     for index, (left, right) in enumerate(zip(actual.nodes, expected.nodes, strict=True)):
         if left != right:
             raise ValueError(f"{actual.path} node {index}: Honk {left} Godot {right}")
@@ -84,7 +95,7 @@ def compare(actual, expected):
 
 
 def reference(godot, work, device):
-    args = [(f"res://{scene}.tscn", str(w), str(h)) for scene, w, h in CASES]
+    args = [(f"res://{scene}.tscn", str(w), str(h), str(mode)) for scene, w, h, mode in CASES]
     log = run([godot, "--verbose", "--gpu-index", str(device), "--rendering-method", "mobile",
                "--rendering-driver", "vulkan", "--audio-driver", "Dummy", "--resolution", "64x64",
                "--disable-vsync", "--fixed-fps", "8", "--path", work, "--script", HERE / "inspect_oracle.gd",
@@ -105,10 +116,11 @@ def check(exe, godot, work, devices):
     output = work / "scene preview.html"
     seen = set()
     for device in dict.fromkeys(devices):
-        for n, (scene, w, h) in enumerate(CASES):
+        for n, (scene, w, h, mode) in enumerate(CASES):
             path = f"res://{scene}.tscn"
             output.write_bytes(b"old")
-            run([exe, work, path, output, str(w), str(h), str(device)], work)
+            flags = ["--3d"] if mode == 3 else []
+            run([exe, work, path, output, str(w), str(h), str(device), *flags], work, timeout=720)
             snapshot = unpack(payload(path, output.read_bytes()))
             if n == 0:
                 name = snapshot.adapter
@@ -153,7 +165,7 @@ def failures(exe, work):
         ("res://harbor.tscn", "4097", 2, b"Usage"),
         ("res://harbor.tscn", "12px", 2, b"Usage"),
         ("res://../harbor.tscn", "32", 2, b"Usage"),
-        ("res://missing.tscn", "32", 3, b"missing"),
+        ("res://missing.tscn", "32", 3, b"res://missing.tscn: missing or unreadable resource"),
         ("res://broken.tscn", "32", 3, b"broken.tscn:3:"),
     ]:
         proc = subprocess.run([exe, work, path, output, width, "32"], cwd=work, capture_output=True, timeout=30)
