@@ -1,19 +1,14 @@
-// Render an offline snapshot and optionally serve interactive previews.
+// Render snapshots, replay browser previews or run the shared editor.
 import zlib from "../zlib";
-import .project_settings;
+import .inspect_view;
 import .inspect_args;
 import .inspect_http;
-import .inspect_edits;
-import .tree_trace;
-import .shaders;
-import .mesh_shaders;
-import .scroll;
-import std.graphics.vulkan;
+import .editor;
+import .editor_http;
 import std.os.windows_memory;
+import std.os.win32.native;
+import std.ui.windows;
 import os;
-import base64;
-
-struct Preview { width: u32, height: u32, device: u32, spatial_view: bool, live: bool }
 
 fn number(text: const u8[:]) -> u32 / {} {
     if text.len == 0 {
@@ -30,62 +25,6 @@ fn number(text: const u8[:]) -> u32 / {} {
         }
     }
     value
-}
-
-// Depth-first child counts preserve the tree without repeating ancestor paths.
-fn describe(scene: const canvas::SceneTree&, out: append u8[>..]&) / { canvas::TransformMath } {
-    binary::write_u32le(out, scene.branches.len as! u32);
-    var id = 0;
-    var kind: u8[>..] = [];
-    while id >= 0 {
-        let branch = scene.branches[id] by runtime_check();
-        let node = branch.node;
-        write_text(out, canvas::node_name(scene, id));
-        kind.resize(0) by runtime_check();
-        canvas::append_class(kind, node);
-        write_text(out, kind);
-        binary::write_u32le(out, branch.children as! u32);
-        if canvas::is_canvas_item(node) {
-            out.push(if node.item.visible {
-                1u8
-            } else {
-                2u8
-            });
-            binary::write_i32le(out, node.order.z);
-            let t = node.item.transform;
-            for axis in [t.x, t.y, t.origin] {
-                binary::write_f32le(out, axis[0]);
-                binary::write_f32le(out, axis[1]);
-            }
-            for channel in node.item.modulate {
-                binary::write_f32le(out, channel);
-            }
-        } else {
-            match node.effect {
-                Spatial n => {
-                    var settings = n.settings;
-                    let t = spatial::transform(settings);
-                    out.push(if settings.visible {
-                        3u8
-                    } else {
-                        4u8
-                    });
-                    out.push(if id == spatial::current_camera(scene) {
-                        1u8
-                    } else {
-                        0u8
-                    });
-                    for axis in [t.basis.x, t.basis.y, t.basis.z, t.origin] {
-                        for value in axis {
-                            binary::write_f32le(out, value);
-                        }
-                    }
-                },
-                _ => out.push(0),
-            }
-        }
-        id = canvas::next_in_subtree(scene, 0, id);
-    }
 }
 
 fn load_error(path: const u8[:], result: tscn::Result) -> i64 / { Stdio } {
@@ -126,61 +65,15 @@ fn open_scene(path: const u8[:], packed: tscn::PackedScene&) -> i64 / { tscn::Re
     load_error(path, result)
 }
 
-fn capture(session: vulkan::Session&, packed: const tscn::PackedScene&, preview: Preview, edits: const u8[:], data: append u8[>..]&) -> i64 {
-    let w = preview.width;
-    let h = preview.height;
-    let viewport = canvas::Viewport { filter_precision: canvas::filter_precision(session.vendor_id) };
-    var scene = canvas::SceneTree {};
-    if !tscn::instantiate(packed, scene, viewport, w, h) {
-        Stdio::write_err("Cannot instantiate scene\n");
-        return 5;
-    }
-    if !apply_preview(scene, edits) {
-        return 8;
-    }
-    if !canvas::begin_scroll(scene, viewport, w, h, 0.0, true, false)
-        || !canvas::finish_scroll(scene, viewport, w, h, 0.0, 0) {
-        Stdio::write_err("Cannot instantiate or lay out scene\n");
-        return 5;
-    }
-    var pixels: u8[>..] = [];
-    let precision = spatial::color_precision(session.vendor_id);
-    let result = with graphics::Vulkan(session, preview.device, false) {
-        if preview.spatial_view {
-            spatial::render_scene(mesh_shaders(), scene, w, h, pixels, precision)
-        } else {
-            canvas::render_scene(canvas_shaders(), excl scene, viewport, w, h, pixels)
-        }
-    };
-    if result.status != graphics::Status.Ok || pixels.len != (w as i64 * h * 4 by runtime_check()) {
-        Stdio::write_err(f"Viewport render failed (code {result.code})\n") by runtime_check();
-        return 6;
-    }
-    write_text(data, session.adapter_name[..session.adapter_name_len] by runtime_check());
-    binary::write_u32le(data, w);
-    binary::write_u32le(data, h);
-    data.push(if preview.spatial_view {
-        3u8
-    } else {
-        2u8
-    });
-    describe(scene, data);
-    data.append(pixels) by runtime_check();
-    0
-}
-
 fn page_for(session: vulkan::Session&, packed: const tscn::PackedScene&, preview: Preview,
     path: const u8[:], edits: const u8[:], page: u8[>..]&) -> i64 {
-    var data: u8[>..] = [];
-    write_text(data, path);
-    let code = capture(session, packed, preview, edits, data);
+    var scene = canvas::SceneTree {};
+    var pixels: u8[>..] = [];
+    let code = capture(session, packed, preview, edits, excl scene, pixels);
     if code != 0 {
         return code;
     }
-    page.append(embed_file("inspector.html")) by runtime_check();
-    page.append("<script id=snapshot type=application/octet-stream>") by runtime_check();
-    base64::encode(page, data);
-    page.append("</script>\n") by runtime_check();
+    build_page(session, preview, scene, pixels, path, page);
     0
 }
 
@@ -244,6 +137,25 @@ fn show(packed: const tscn::PackedScene&, path: const u8[:], output: const u8[:]
         Stdio::write_err(f"Cannot open Vulkan adapter {preview.device} (code {ready.code})\n") by runtime_check();
         return 4;
     }
+    if preview.editor {
+        if preview.chrome {
+            var server = preview_http::Server {};
+            var web = ui::ChromeState {};
+            return with preview_http::Windows {
+                with preview_http::Canvas(excl server) {
+                    with ui::Chrome(excl web) {
+                        editor(session, packed, preview, path, output)
+                    }
+                }
+            };
+        }
+        var desktop = ui::WindowsState {};
+        return with win32::Native {
+            with ui::Windows(desktop) {
+                editor(session, packed, preview, path, output)
+            }
+        };
+    }
     var page: u8[>..] = [];
     let code = page_for(session, packed, preview, path, "", page);
     if code != 0 {
@@ -287,7 +199,7 @@ fn inspect(directory: const u8[:], path: const u8[:], output: const u8[:], previ
 }
 
 fn usage() -> i64 / { Stdio } {
-    Stdio::write_err("Usage: inspect PROJECT res://SCENE.tscn OUTPUT.html WIDTH HEIGHT [ADAPTER] [--3d] [--live]\nDimensions 1..4096, default adapter 0\n");
+    Stdio::write_err("Usage: inspect PROJECT res://SCENE.tscn OUTPUT.html WIDTH HEIGHT [ADAPTER] [--3d] [--live | --editor [--chrome]]\nDimensions 1..4096, default adapter 0\n");
     2
 }
 
@@ -304,7 +216,7 @@ program main() -> i64 / { Os, Foreign } {
     for word in split(words[..words.len - 1], 0) {
         args.push(word) by runtime_check();
     }
-    if args.len < 6 || args.len > 9 {
+    if args.len < 6 || args.len > 10 {
         return usage();
     }
     let path = args[2];
@@ -314,18 +226,24 @@ program main() -> i64 / { Os, Foreign } {
     var device: u32 = 0;
     var spatial_view = false;
     var interactive = false;
+    var editing = false;
+    var chrome = false;
     for option, i in args[6..] {
         if option == "--3d" && !spatial_view {
             spatial_view = true;
         } else if option == "--live" && !interactive {
             interactive = true;
+        } else if option == "--editor" && !editing {
+            editing = true;
+        } else if option == "--chrome" && !chrome {
+            chrome = true;
         } else if i == 0 {
             device = number(option);
         } else {
             return usage();
         }
     }
-    if args[1].len == 0 || !tscn::valid_path(path) || path.len < 12 || path[path.len - 5..] != ".tscn"
+    if (interactive && editing) || (chrome && !editing) || args[1].len == 0 || !tscn::valid_path(path) || path.len < 12 || path[path.len - 5..] != ".tscn"
         || output.len < 6 || output[output.len - 5..] != ".html"
         || width == 0 || width > 4096 || height == 0 || height > 4096 || device > 4096 {
         return usage();
@@ -334,7 +252,7 @@ program main() -> i64 / { Os, Foreign } {
         with canvas::HostColors {
             with tscn::HostResourceNumbers {
                 with spatial::HostLens {
-                    inspect(args[1], path, output, Preview { width: width, height: height, device: device, spatial_view: spatial_view, live: interactive })
+                    inspect(args[1], path, output, Preview { width: width, height: height, device: device, spatial_view: spatial_view, live: interactive, editor: editing, chrome: chrome })
                 }
             }
         }

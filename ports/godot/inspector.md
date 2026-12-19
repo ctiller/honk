@@ -15,13 +15,13 @@ Hover over the canvas for the original RGBA bytes. Zoom changes the display
 scale. Fit returns to the available area.
 
 ```text
-inspect PROJECT res://SCENE.tscn OUTPUT.html WIDTH HEIGHT [ADAPTER] [--3d] [--live]
+inspect PROJECT res://SCENE.tscn OUTPUT.html WIDTH HEIGHT [ADAPTER] [--3d] [--live | --editor [--chrome]]
 ```
 
 Use a trusted project directory. Width and height are pixels from 1 to 4096.
 Godot clamps SubViewport dimensions to at least 2. The inspector honors 1.
-The adapter is a Vulkan index starting at zero. A successful run replaces the
-output file. Rerun and refresh after an edit. The [offline viewer](inspector.html)
+The adapter is a Vulkan index starting at zero. By default a successful run
+replaces the output file. Rerun and refresh after an edit. The [offline viewer](inspector.html)
 contains the scene data and uncompressed image, so large views cost memory.
 
 The default view shows the [canvas](../../docs/status/godot.md).
@@ -33,6 +33,31 @@ Each page shows one pass with a transparent background and default
 viewport settings. The offline file is a read-only snapshot at instantiation.
 Only the custom theme is read from `project.godot`, which may be absent.
 There is no script execution, animation playback or 2D and 3D compositing.
+
+## Scene editor
+
+Use `--editor` for a Windows desktop window. Add `--chrome` to present the
+same [Honk controls](editor_panel.honk) in a Chrome tab. Both use the
+[UI library](../../stdlib/std/ui/backends.md) and the same Vulkan device.
+
+```powershell
+build/inspect.exe ports/godot/fixtures res://harbor.tscn build/export.html 240 144 --editor
+build/inspect.exe ports/godot/fixtures res://primitive/stage.tscn build/export.html 240 144 --3d --editor --chrome
+```
+
+Use a client area of at least 820 × 480. Scroll the tree with the wheel.
+Select a node and click a field to replace its contents. Press Enter or
+click Move or Set Z. Enter Z as decimal digits with an optional sign.
+The edit operations and limits below apply here too.
+Undo, Redo and Reset change the preview. Export HTML replaces OUTPUT.html
+with a standalone snapshot of the current render. No file is written on
+startup in editor mode. Close the window to discard edits.
+
+With `--chrome`, open the printed loopback URL. One process owns one
+editor. Use one tab. Reloading reconnects to the same state. Stop the
+command with Ctrl+C. Use only on a trusted machine. Any local client with
+the URL can control the window, including exporting to OUTPUT.html. Each
+event sends a whole frame, so prefer modest viewport sizes.
 
 ## Live preview
 
@@ -89,3 +114,19 @@ Run the [live comparison](inspect_live_fingerprint.py) and
 py ports/godot/inspect_live_fingerprint.py --exe build/inspect.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe --device 0
 node ports/godot/inspect_live_browser.cjs build/inspect.exe
 ```
+
+For the shared editor, run the [handler probes](ui_test.honk) and the
+[Windows, Chrome and Godot comparison](editor_fingerprint.py) with the
+same Chrome prerequisites. The Windows check creates a private desktop.
+
+```powershell
+build/honkc-graphics-pipe.exe build -O1 --trust=unverified --no-debug ports/godot/ui_test.honk -o build/ui-test.exe
+build/ui-test.exe
+py ports/godot/editor_fingerprint.py --exe build/inspect.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe --device 0
+```
+
+The 3D move separates the tops of the boxes. Add `--mode 3d --coplanar`
+to reproduce a known pixel difference with the Center mesh at
+(−1.25, 0, 0). At 240 × 144 the two editors agreed, but pixel (93, 60)
+showed Left in Honk and Center in Godot on the tested Intel adapter.
+The comparison reports the mismatch and exits unsuccessfully.
