@@ -183,7 +183,11 @@ typedef double gs_f64 GS_ALIGN1;
 
 /* The linkage of everything the runtime defines outside this file. */
 #ifdef GS_SEPARATE_RUNTIME
+#ifdef GS_X64_SYSV
+#define GS_API extern __attribute__((sysv_abi))
+#else
 #define GS_API extern
+#endif
 #else
 #define GS_API static GS_UNUSED
 #endif

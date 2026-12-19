@@ -92,7 +92,8 @@ join it with `step_decoded`, and add mutations of its encoder to
 ## Running
 
 `bash verify/proved/gate.sh` (needs `lean` 4.33, a built `honk0` and a `honkc`; about
-45 minutes with mutations four at a time, `JOBS` sets how many): the
-proofs, 29,184 encodings compared, and mutations that must each fail at
-the proof: fifteen miscompiles in the encoder's source, fourteen wrong
+90 minutes with mutations one at a time, each taking up to 7.7 GB; `JOBS`
+sets how many at once): the proofs, 29,184 encodings compared, and
+mutations that must each make Lean report an error in the proof file the
+gate names for it, not merely fail: fifteen miscompiles in the encoder's source, fourteen wrong
 models, two mistranslating `honkic`s, and three wrong statements.
