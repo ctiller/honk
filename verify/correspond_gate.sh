@@ -33,8 +33,10 @@ HONKC=${HONKC:-$R/build/honkc}
 STDLIB=${STDLIB:-$R/stdlib}
 FULL=${1:-200}
 SEED=${2:-1}
-MUST_PASS="lowers_observed optimizes_observed emits_observed corresponds_observed"
-EXPECTED_FAIL="lowers optimizes emits corresponds"   # no compiled run shows its memory yet
+# (the demand's proofs take what is fuzzed from these lemmas and assume the
+# rest, the gaps correspond_evidence.honk lists)
+MUST_PASS="lowers_observed_made optimizes_observed_made emits_observed_made corresponds_observed_made"
+EXPECTED_FAIL="lowers_made optimizes_made emits_made corresponds_made"   # no compiled run shows its memory yet
 cap() {   # cap <max> cmd...: build/cap.sh where the host has one
     local m=$1; shift
     if [ -x "$R/build/cap.sh" ]; then "$R/build/cap.sh" "$m" "$@" < /dev/null
@@ -49,10 +51,13 @@ sed -i 's/^        let ok = fz_catch(why) { fz_body_/        say_sample(s, g0);\
 [ "$(grep -c '^        say_sample(s, g0);$' fuzz_corr.honk)" = "$(grep -c '^fn corr::fz_body_' fuzz_corr.honk)" ] || { echo "correspond_gate: FAIL: the generated fuzzers' text is not what this edits" >&2; exit 1; }
 cat >> fuzz_corr.honk << 'E'
 
-fn corr::say_sample(s: i64, src: const u8[:]) {
+fn corr::say_sample(s: i64, k: const corr::Case&) {
     var t: u8[>..] = [];
     format(t, f"sample {s} = ");
-    fuzzrt::show_bytes(t, src);
+    for f in k.sources.files {
+        fuzzrt::show_bytes(t, f.text);
+        break;
+    }
     print(t);
 }
 E
