@@ -1,7 +1,8 @@
 # Godot in Honk
 
-[Canvas status](../../docs/status/godot.md) and [3D scene status](../../docs/status/godot_3d.md)
-list supported features, comparison results and limits.
+[Canvas](../../docs/status/godot.md), [canvas meshes](../../docs/status/canvas_mesh.md) and [3D](../../docs/status/godot_3d.md)
+
+[Build CLI](build.md) · [Inspector](inspector.md)
 
 ## Scene and drawing code
 
@@ -10,8 +11,8 @@ list supported features, comparison results and limits.
   [drawings](scene_draw.honk) and [frame traversal](tree.honk)
 * [Node3D](node_3d.honk), [Transform3D and Basis](transform_3d.honk), [Euler angles](euler.honk),
   [3D properties](spatial_text.honk) and [transforms and edits](spatial_tree.honk)
-* [Camera3D projections, frusta and picking rays](camera_3d.honk)
-* [Camera3D selection](camera_selection.honk) and [viewport registration order](viewport_nodes.honk)
+* [Camera3D projections and picking](camera_3d.honk)
+* [Camera3D selection](camera_selection.honk) and [viewport registration](viewport_nodes.honk)
 * [Flat environments](../../docs/status/godot_environment.md), [selection and lighting](mesh_environment.honk),
   [host probes](environment_test.honk) and [comparisons](environment_cases.py)
 * [3D render layers](../../docs/status/godot_lighting.md#render-layers),
@@ -19,7 +20,7 @@ list supported features, comparison results and limits.
 * [Mobile light limits](../../docs/status/godot_lighting.md#mobile-light-limits),
   [light collection](mesh_lights.honk) and [selection comparisons](budget_cases.py)
 * [MeshInstance3D and 3D lighting](mesh_render.honk), [Honk mesh shaders](mesh_shaders.honk),
-  [normal gradients](mesh_gradients.honk), [3D light and material settings](../../docs/status/godot_lighting.md),
+  [normal gradients](mesh_gradients.honk), [lights and materials](../../docs/status/godot_lighting.md),
   [texture sampling](texture_sampling.honk)
   and [host capability probes](mesh_3d_test.honk)
 * [Billboard, fixed size and growth](billboard.honk),
@@ -61,6 +62,10 @@ list supported features, comparison results and limits.
   [lighting comparisons](lighting_cases.py) and [scope](../../docs/status/canvas_lighting.md)
 * [Control and ColorRect](control.honk), [layout](control_layout.honk), [property loader](control_text.honk),
   [clipping](clipping.honk), [layout traces](control_trace.honk) and [UI comparisons](control_cases.py)
+* [Panels](panel.honk), [tests](panel_test.honk), [cases](panel_cases.py)
+* [Style boxes](../../docs/status/canvas_styles.md) and [Control themes](../../docs/status/canvas_themes.md)
+* [ReferenceRect tests](reference_rect_test.honk), [cases](reference_rect_cases.py)
+* [Separator tests](separator_test.honk), [cases](separator_cases.py)
 * [Container layout](container_layout.honk), [tests](container_test.honk), [cases](container_cases.py)
 * [AspectRatioContainer tests](aspect_test.honk), [cases](aspect_cases.py)
 * [Flow layout](flow_layout.honk), [tests](flow_test.honk), [cases](flow_cases.py)
@@ -86,36 +91,37 @@ list supported features, comparison results and limits.
 
 ## Checks
 
-Run from the repository root on Windows x64. Use the official Godot
-4.7.2 stable console executable, a Vulkan graphics session with validation
+On Windows x64, use the official Godot
+4.7.2 stable console executable, Vulkan with validation
 layers and `spirv-val` on PATH. Put a [self-hosted compiler](../../honkc/README.md)
 at `build/honkc-graphics-pipe.exe`. The mesh comparison used the working tree's
 standard library and `honkc` with SHA-256 prefix `811dc729a4b24d34`.
 
 ```powershell
-foreach ($test in 'tree','scene','png','loader','container','aspect','grid','flow','box','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail','diffuse','clearcoat','environment') {
+foreach ($test in 'tree','scene','png','loader','panel','style','shared_style','theme','multimesh','reference_rect','separator','container','aspect','grid','flow','box','gradient','curve','spatial','name','camera_3d','projection','selection','mesh_3d','primitive','billboard','emission','map','normal','detail','diffuse','clearcoat','environment') {
     build/honkc-graphics-pipe.exe run "ports/godot/${test}_test.honk"
+    if ($LASTEXITCODE) { throw "$test failed" }
 }
-py ports/godot/fingerprint.py --honkc build/honkc-graphics-pipe.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
-py ports/godot/spatial_fingerprint.py --honkc build/honkc-graphics-pipe.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
-py ports/godot/name_fingerprint.py --honkc build/honkc-graphics-pipe.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
-py ports/godot/camera_3d_fingerprint.py --honkc build/honkc-graphics-pipe.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
-py ports/godot/selection_fingerprint.py --honkc build/honkc-graphics-pipe.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
-py ports/godot/mesh_3d_fingerprint.py --honkc build/honkc-graphics-pipe.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe
+$compiler = 'build/honkc-graphics-pipe.exe'
+$reference = 'build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe'
+foreach ($suite in 'fingerprint','spatial_fingerprint','name_fingerprint','camera_3d_fingerprint','selection_fingerprint','mesh_3d_fingerprint') {
+    py "ports/godot/$suite.py" --honkc $compiler --godot $reference
+    if ($LASTEXITCODE) { throw "$suite failed" }
+}
 ```
 
 The [fingerprinter](fingerprint.py) runs [Godot](oracle.gd) and
-[Honk](fingerprint.honk) on the same command stream and [scene files](fixtures).
-See [trace records](trace_records.py) for the variable-length data.
-Pass `--opt 1` or `--device 0` to narrow the default matrix.
+[Honk](fingerprint.honk) on identical commands in the [default](fixtures)
+and [custom theme](project_theme_cases.py) projects. It compares [traces](trace_records.py) and
+pixels. Filter with `--opt 1` or `--device 0`.
 
-The [headless 3D comparison](spatial_fingerprint.py) runs [Godot](spatial_oracle.gd)
+The [3D comparison](spatial_fingerprint.py) runs [Godot](spatial_oracle.gd)
 and [Honk](spatial_fingerprint.honk) on the same [packed scenes](fixtures/spatial).
-It requires no GPU and accepts `--opt`.
+It runs headless and accepts `--opt`.
 
-The [headless name comparison](name_fingerprint.py) runs [Godot](name_oracle.gd)
+The [name comparison](name_fingerprint.py) runs [Godot](name_oracle.gd)
 and [Honk](name_fingerprint.honk) on packed trees and runtime edits. It checks
-live names, path strings and the identities returned by path lookups.
+live names, paths and lookup results.
 
 The [Camera3D comparison](camera_3d_fingerprint.py) drives a headless
 [Godot SubViewport](camera_3d_oracle.gd) and a [Honk scene](camera_3d_fingerprint.honk)
@@ -126,7 +132,7 @@ and its view after each edit on [Godot](selection_oracle.gd) and
 [Honk](selection_fingerprint.honk). It shares [tree trace helpers](tree_trace.honk)
 with the name comparison.
 
-The [mesh comparison](mesh_3d_fingerprint.py) sends the same triangle
+The [mesh comparison](mesh_3d_fingerprint.py) sends triangle
 geometry and instance records to [Godot mobile](mesh_3d_oracle.gd) and
 [Honk Vulkan](mesh_3d_fingerprint.honk) under a [camera rig](fixtures/spatial/meshes.tscn).
 Honk mesh and canvas runs each allow 12 minutes per adapter.
