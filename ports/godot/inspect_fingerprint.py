@@ -182,9 +182,11 @@ def failures(exe, work):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--honkc", type=Path, required=True)
+    tool = parser.add_mutually_exclusive_group(required=True)
+    tool.add_argument("--honkc", type=Path)
+    tool.add_argument("--exe", type=Path)
     parser.add_argument("--godot", type=Path, required=True)
-    parser.add_argument("--opt", type=int, choices=range(3), default=1)
+    parser.add_argument("--opt", type=int, choices=range(3), default=0)
     parser.add_argument("--device", type=int, action="append")
     args = parser.parse_args()
     godot = args.godot.resolve()
@@ -198,9 +200,12 @@ def main():
             '[node name="雪 & <b>" type="Node2D" parent="."]\nvisible = false\nz_index = -13\n',
             encoding="utf-8")
         (work / "broken.tscn").write_text('[gd_scene format=3]\n\n[node name="Bad" type="NoSuchNode"]\n')
-        exe = work / "inspect.exe"
-        run([args.honkc.resolve(), "build", "--trust=unverified", f"-O{args.opt}", "--no-debug",
-             HERE / "inspect.honk", "-o", exe], ROOT, timeout=600)
+        if args.exe:
+            exe = args.exe.resolve()
+        else:
+            exe = work / "inspect.exe"
+            run([args.honkc.resolve(), "build", "--backend", "x64", "--trust=unverified", f"-O{args.opt}", "--no-debug",
+                 HERE / "inspect.honk", "-o", exe], ROOT, timeout=600)
         paths(exe, work)
         failures(exe, work)
         check(exe, godot, work, args.device or [0, 1])

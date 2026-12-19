@@ -52,8 +52,22 @@ def check_targets(win, width):
             raise ValueError(f"WM_NCHITTEST at ({x}, {y}) returned {code}, expected {expected}")
 
 
+def await_surface(win, x, y, color):
+    # Give the UI handler its first idle refresh before asking Windows
+    # for the new client DC after creation or resize.
+    time.sleep(0.3)
+    try:
+        wait_until(lambda: pixel(win, x, y) == color)
+    except TimeoutError:
+        rect = w.RECT()
+        check(user.GetClientRect(win, c.byref(rect)))
+        raise ValueError(f"client {rect.right}x{rect.bottom} pixel {x},{y} "
+                         f"was {pixel(win, x, y):x}, expected {color:x}") from None
+
+
 def drive(win, file, spatial, overlap):
-    wait_until(lambda: pixel(win, 18, 20) == 0xbddc63)
+    wait_until(lambda: user.IsWindowVisible(win))
+    await_surface(win, 18, 20, 0xbddc63)
     rect = w.RECT()
     check(user.GetClientRect(win, c.byref(rect)))
     width = rect.right
@@ -104,7 +118,7 @@ def drive(win, file, spatial, overlap):
         save(10)
     # A shrink without further input used to leave stale pixels here.
     check(user.MoveWindow(win, 0, 0, 930, 570, True))
-    wait_until(lambda: pixel(win, 723, 64) == 0x302119)
+    await_surface(win, 723, 64, 0x302119)
 
 
 def native(cmd, output, spatial, overlap):

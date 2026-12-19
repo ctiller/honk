@@ -2,7 +2,7 @@
 
 [Canvas](../../docs/status/godot.md), [canvas meshes](../../docs/status/canvas_mesh.md) and [3D](../../docs/status/godot_3d.md)
 
-[Inspector](inspector.md)
+[Build CLI](build.md) · [Inspector](inspector.md)
 
 ## Scene and drawing code
 

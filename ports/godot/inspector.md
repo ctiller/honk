@@ -1,10 +1,10 @@
 # Scene inspector
 
-Build the [Honk tool](inspect.honk) on Windows x64 with [honkc](../../honkc/README.md).
+Build the [Honk tool](inspect.honk) on Windows with the [x64 CLI](build.md).
 From the repository root, render the [sample](fixtures/harbor.tscn) on a Vulkan adapter.
 
 ```powershell
-build/honkc-graphics-pipe.exe build -O1 --trust=unverified --no-debug ports/godot/inspect.honk -o build/inspect.exe
+build/godot.exe tools
 build/inspect.exe ports/godot/fixtures res://harbor.tscn build/harbor.html 240 144
 build/inspect.exe ports/godot/fixtures res://primitive/stage.tscn build/stage.html 240 144 --3d
 ```
@@ -102,10 +102,10 @@ Run the [comparison](inspect_fingerprint.py) against the [Godot script](inspect_
 with the [canvas check prerequisites](README.md#checks) and Python 3.10+.
 
 ```powershell
-py ports/godot/inspect_fingerprint.py --honkc build/honkc-graphics-pipe.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe --device 0
+py ports/godot/inspect_fingerprint.py --exe build/inspect.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe --device 0
 ```
 
-Omit `--device` to check both indices 0 and 1. The default optimization is `--opt 1`.
+Omit `--device` to check both indices 0 and 1.
 
 The optional [browser check](inspect_browser.cjs) uses Node.js and Chrome.
 
@@ -128,7 +128,6 @@ For the shared editor, run the [handler probes](ui_test.honk) and the
 same Chrome prerequisites. The Windows check creates a private desktop.
 
 ```powershell
-build/honkc-graphics-pipe.exe build -O1 --trust=unverified --no-debug ports/godot/ui_test.honk -o build/ui-test.exe
 build/ui-test.exe
 py ports/godot/editor_fingerprint.py --exe build/inspect.exe --godot build/parity-references/godot-bin/Godot_v4.7.2-stable_win64_console.exe --device 0
 ```
