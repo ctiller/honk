@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import struct
 import subprocess
+import sys
 
 if __package__:
     from .trace_records import camera_records, compare, operations, playback_records
@@ -32,8 +33,52 @@ def camera_writer(result, frames):
     return camera
 
 
-def run(command, cwd, *, timeout=240):
-    proc = subprocess.run(command, cwd=cwd, capture_output=True, timeout=timeout)
+def run_x11(command, cwd, timeout):
+    # Own the server separately. Killing a wrapper on timeout can leave
+    # both the renderer and the X server alive and merge stderr into stdout.
+    import os
+    import select
+    import tempfile
+    import time
+
+    end = time.monotonic() + timeout
+    with subprocess.Popen(["Xvfb", "-displayfd", "1", "-nolisten", "tcp"],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as server:
+        try:
+            if not select.select([server.stdout], [], [], timeout)[0]:
+                raise subprocess.TimeoutExpired(command, timeout)
+            display = os.read(server.stdout.fileno(), 32).strip()
+            if not display.isdigit():
+                raise RuntimeError("Xvfb failed to start")
+            env = dict(os.environ, DISPLAY=":" + display.decode())
+            env.pop("WAYLAND_DISPLAY", None)
+            env.pop("WAYLAND_SOCKET", None)
+            # Wayland also tries wayland-0 without WAYLAND_DISPLAY.
+            with tempfile.TemporaryDirectory() as runtime:
+                env["XDG_RUNTIME_DIR"] = runtime
+                return subprocess.run(command, cwd=cwd, capture_output=True, env=env,
+                                      timeout=max(0, end - time.monotonic()))
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                server.kill()
+
+
+def run(command, cwd, *, timeout=240, offscreen=False):
+    # Godot 4.7.2's headless display driver only exposes the dummy renderer.
+    # Keep Vulkan and place its window on an isolated display instead.
+    if offscreen and sys.platform == "win32":
+        if __package__:
+            from .hidden_desktop import run_hidden
+        else:
+            from hidden_desktop import run_hidden
+        proc = run_hidden(command, cwd, timeout)
+    elif offscreen:
+        proc = run_x11(command, cwd, timeout)
+    else:
+        proc = subprocess.run(command, cwd=cwd, capture_output=True, timeout=timeout)
     if proc.returncode or proc.stderr or b"Validation Error" in proc.stdout or b"VUID-" in proc.stdout:
         raise RuntimeError(f"{command} exited {proc.returncode}\n{proc.stdout!r}\n{proc.stderr!r}")
     return proc.stdout
@@ -46,7 +91,7 @@ def capture(godot, work, index):
     log = run([godot, "--verbose", "--gpu-index", str(index), "--rendering-method", "mobile",
                "--rendering-driver", "vulkan", "--audio-driver", "Dummy", "--resolution", "64x64",
                "--disable-vsync", "--fixed-fps", "8", "--path", work, "--script", HERE / "oracle.gd", "--",
-               work / "cases.bin", oracle, trace, cameras], work).decode()
+               work / "cases.bin", oracle, trace, cameras], work, offscreen=True).decode()
     names = [line.removeprefix("Adapter=") for line in log.splitlines() if line.startswith("Adapter=")]
     if len(names) != 1 or not names[0] or f"Using Device #{index}:" not in log:
         raise RuntimeError(f"could not identify Godot Vulkan device {index}\n{log}")

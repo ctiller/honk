@@ -106,7 +106,7 @@ def reference(godot, work, device, cases=CASES, edits=None):
     log = run([godot, "--verbose", "--gpu-index", str(device), "--rendering-method", "mobile",
                "--rendering-driver", "vulkan", "--audio-driver", "Dummy", "--resolution", "64x64",
                "--disable-vsync", "--fixed-fps", "8", "--path", work, "--script", HERE / "inspect_oracle.gd",
-               "--", *flags, *(arg for case in args for arg in case)], work).decode()
+               "--", *flags, *(arg for case in args for arg in case)], work, offscreen=True).decode()
     if f"Using Device #{device}:" not in log:
         raise RuntimeError(f"Godot did not select adapter {device}")
     result = []

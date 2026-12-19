@@ -7,29 +7,9 @@ import shutil
 import subprocess
 import tempfile
 import time
-import uuid
 
+from hidden_desktop import H, check, child, kernel, user
 from inspect_fingerprint import HERE, VERSION, compare, payload, reference, run, unpack
-
-H = c.c_void_p
-user = c.windll.user32
-kernel = c.windll.kernel32
-for api in (user.CreateDesktopW, user.GetThreadDesktop, user.GetDC, user.FindWindowW):
-    api.restype = H
-
-
-class Startup(c.Structure):
-    _fields_ = [("cb", w.DWORD), ("reserved", w.LPWSTR), ("desktop", w.LPWSTR), ("title", w.LPWSTR),
-                ("options", w.DWORD * 8), ("extra", H), ("stdin", H), ("stdout", H), ("stderr", H)]
-
-
-class Process(c.Structure):
-    _fields_ = [("process", H), ("thread", H), ("pid", w.DWORD), ("tid", w.DWORD)]
-
-
-def check(ok):
-    if not ok:
-        raise c.WinError()
 
 
 def wait_until(predicate, seconds=20):
@@ -73,6 +53,7 @@ def check_targets(win, width):
 
 
 def drive(win, file, spatial, overlap):
+    wait_until(lambda: pixel(win, 18, 20) == 0xbddc63)
     rect = w.RECT()
     check(user.GetClientRect(win, c.byref(rect)))
     width = rect.right
@@ -89,7 +70,6 @@ def drive(win, file, spatial, overlap):
         wait_until(file.exists)
         file.replace(str(file) + "." + str(index))
 
-    wait_until(lambda: pixel(win, 18, 20) == 0xbddc63)
     check_targets(win, width)
     if file.exists():
         raise ValueError("unexpected automatic export")
@@ -128,18 +108,7 @@ def drive(win, file, spatial, overlap):
 
 
 def native(cmd, output, spatial, overlap):
-    name = "Honk" + uuid.uuid4().hex
-    prev = H(user.GetThreadDesktop(kernel.GetCurrentThreadId()))
-    desk = H(user.CreateDesktopW(name, None, None, 0, 0x1ff, None))
-    check(desk)
-    p = Process()
-    try:
-        check(user.SetThreadDesktop(desk))
-        startup = Startup(cb=c.sizeof(Startup), desktop=name)
-        line = c.create_unicode_buffer(subprocess.list2cmdline(cmd))
-        check(kernel.CreateProcessW(None, line, None, None, False, 0x08000000, None, None,
-                                    c.byref(startup), c.byref(p)))
-        proc = H(p.process)
+    with child(cmd) as proc:
         end = time.monotonic() + 720
         while time.monotonic() < end:
             win = H(user.FindWindowW(None, "Honk Scene Editor"))
@@ -157,15 +126,6 @@ def native(cmd, output, spatial, overlap):
         check(kernel.GetExitCodeProcess(proc, c.byref(code)))
         if code.value != 0:
             raise ValueError(f"editor exit {code.value}")
-    finally:
-        if p.process:
-            if kernel.WaitForSingleObject(H(p.process), 0) != 0:
-                kernel.TerminateProcess(H(p.process), 1)
-                kernel.WaitForSingleObject(H(p.process), 5000)
-            kernel.CloseHandle(H(p.thread))
-            kernel.CloseHandle(H(p.process))
-        check(user.SetThreadDesktop(prev))
-        check(user.CloseDesktop(desk))
 
 
 def exercise(exe, godot, work, device, mode, overlap):

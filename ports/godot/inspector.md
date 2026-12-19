@@ -90,6 +90,14 @@ can read the snapshot and request renders.
 
 ## Checks
 
+The canvas, mesh and inspector comparisons use a [private Windows desktop](hidden_desktop.py)
+for Godot's Vulkan windows. The headless display driver in Godot 4.7.2
+offers only the dummy renderer. Non-rendering checks still use `--headless`.
+Check desktop isolation with `py ports/godot/hidden_desktop_test.py`.
+On Linux the renderer comparisons require Xvfb. Check the reference launch
+sites, X11 and Wayland isolation, stderr and cleanup with
+`python3 ports/godot/hidden_x11_test.py` (libX11 and libwayland-client).
+
 Run the [comparison](inspect_fingerprint.py) against the [Godot script](inspect_oracle.gd)
 with the [canvas check prerequisites](README.md#checks) and Python 3.10+.
 
