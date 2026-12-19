@@ -1,0 +1,329 @@
+// The bindings of a pool member's local alias that reach a use of it
+// (effects §3.7, language §3.8): what pool_roots follows it through.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .expr;
+import .dwalk;
+
+// Push to out each value the local nm, whose declaration's initializer is
+// init, may be bound to where use (an Ident naming it) is evaluated: its
+// initializer, or a value a `.=` rebinds it to that no later rebind on
+// every path has replaced, or one a `=` gives it (which may write through
+// it instead), walking the body of the member (ns[0], pool_tree's nodes
+// ns with their parents ps) in order. Branches join, and a loop's body
+// joins with its back edge. -1 is pushed for one not known.
+fn reaching(g: Prog&, a: hast::Ast&, src: const u8[:], ns: i64[>..]&, ps: i64[>..]&, init: i64, use: i64, nm: const u8[:], out: i64[>..<]&) {
+    // The values it may be bound to, each a bit of a set (REACH_UNKNOWN
+    // for one not known).
+    var cands: i64[>..<] = [init];
+    for x in ns {
+        match a.nodes[x].e {
+            Assign s => {
+                for j in 0..s.lhs.n {
+                    if s.lhs.n == s.rhs.n && names_local(a, src, ns, ps, hast::at(a, s.lhs, j), nm, init) {
+                        cands.push(hast::at(a, s.rhs, j));
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if cands.len >= 62 {
+        out.push(-1);
+        return;
+    }
+    let after, brk, cont, found = reach_walk(g, a, src, ns, ps, cands, init, use, nm, ns[0], 0);
+    for i in 0..cands.len {
+        if ((found >> i) & 1) != 0 {
+            out.push(cands[i]);
+        }
+    }
+    if (found & REACH_UNKNOWN) != 0 {
+        out.push(-1);
+    }
+}
+
+let REACH_UNKNOWN: i64 = 1 << 62;
+
+// Walk node x of the body, reached with the set of bindings st: the set
+// after it (none if control does not go on past it), those its `break`s
+// and its `continue`s leave with, and those reaching use.
+fn reach_walk(g: Prog&, a: hast::Ast&, src: const u8[:], ns: i64[>..]&, ps: i64[>..]&, cands: i64[>..<]&, init: i64, use: i64, nm: const u8[:], x: i64, st: i64) -> i64, i64, i64, i64 {
+    if x < 0 {
+        return st, 0, 0, 0;
+    }
+    if x == use {
+        return st, 0, 0, st;
+    }
+    var s = st;
+    var brk = 0;
+    var cont = 0;
+    var found = 0;
+    match a.nodes[x].e {
+        If c => {
+            let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, cands, init, use, nm, c.cond, s);
+            let s2, b2, c2, f2 = reach_walk(g, a, src, ns, ps, cands, init, use, nm, c.then_b, s1);
+            let s3, b3, c3, f3 = reach_walk(g, a, src, ns, ps, cands, init, use, nm, c.else_b, s1);
+            return s2 | s3, b1 | b2 | b3, c1 | c2 | c3, f1 | f2 | f3;
+        },
+        Match m => {
+            let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, cands, init, use, nm, m.scrutinee, s);
+            s = 0;
+            brk = b1;
+            cont = c1;
+            found = f1;
+            for i in 0..m.arms.n {
+                let s2, b2, c2, f2 = reach_walk(g, a, src, ns, ps, cands, init, use, nm, a.arms[hast::at(a, m.arms, i)].body, s1);
+                s = s | s2;
+                brk = brk | b2;
+                cont = cont | c2;
+                found = found | f2;
+            }
+            return s, brk, cont, found;
+        },
+        While w => {
+            let s1, f1 = reach_loop(g, a, src, ns, ps, cands, init, use, nm, w.cond, w.body, true, s);
+            return s1, 0, 0, f1;
+        },
+        Loop l => {
+            let s1, f1 = reach_loop(g, a, src, ns, ps, cands, init, use, nm, -1, l.body, false, s);
+            return s1, 0, 0, f1;
+        },
+        For f => {
+            let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, cands, init, use, nm, f.iter, s);
+            let s2, f2 = reach_loop(g, a, src, ns, ps, cands, init, use, nm, -1, f.body, true, s1);
+            return s2, b1, c1, f1 | f2;
+        },
+        ConstFor c => {
+            // (its copies, any number of them, one after another)
+            let s1, f1 = reach_loop(g, a, src, ns, ps, cands, init, use, nm, -1, c.body, true, s);
+            return s1, 0, 0, f1;
+        },
+        Block b => {
+            for i in 0..b.stmts.n + 1 {
+                let k = if i < b.stmts.n {
+                    hast::at(a, b.stmts, i)
+                } else {
+                    b.tail
+                };
+                let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, cands, init, use, nm, k, s);
+                s = s1;
+                brk = brk | b1;
+                cont = cont | c1;
+                found = found | f1;
+            }
+            // (a `block`'s own breaks leave it)
+            if b.keyword {
+                return s | brk, 0, cont, found;
+            }
+            return s, brk, cont, found;
+        },
+        Break b => {
+            let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, cands, init, use, nm, b.val, s);
+            return 0, b1 | s1, c1, f1;
+        },
+        Continue => {
+            return 0, 0, s, 0;
+        },
+        Binary b => {
+            let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, cands, init, use, nm, b.lhs, s);
+            let s2, b2, c2, f2 = reach_walk(g, a, src, ns, ps, cands, init, use, nm, b.rhs, s1);
+            // (`&&` and `||` may not evaluate their right)
+            let after = if b.op == htok::Kind.AndAnd || b.op == htok::Kind.OrOr {
+                s1 | s2
+            } else {
+                s2
+            };
+            return after, b1 | b2, c1 | c2, f1 | f2;
+        },
+        Guard c => {
+            let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, cands, init, use, nm, c.cond, s);
+            let s2, b2, c2, f2 = reach_walk(g, a, src, ns, ps, cands, init, use, nm, c.else_b, s1);
+            return s1 | s2, b1 | b2, c1 | c2, f1 | f2;
+        },
+        Defer d => {
+            // (it runs later; what it binds may be seen from here on)
+            let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, cands, init, use, nm, d.stmt, s);
+            return s | s1, b1, c1, f1;
+        },
+        FunVal _ => {
+            // (one that rebinds it may be called later)
+            let s1 = if assigns_name(g, a, src, x, nm) {
+                s | REACH_UNKNOWN
+            } else {
+                s
+            };
+            return s1, 0, 0, 0;
+        },
+        DeclStmt _ => {
+            let s1 = if assigns_name(g, a, src, x, nm) {
+                s | REACH_UNKNOWN
+            } else {
+                s
+            };
+            return s1, 0, 0, 0;
+        },
+        VarDecl v => {
+            for i in 0..v.inits.n {
+                let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, cands, init, use, nm, hast::at(a, v.inits, i), s);
+                s = s1;
+                brk = brk | b1;
+                cont = cont | c1;
+                found = found | f1;
+                if hast::at(a, v.inits, i) == init {
+                    s = 1;
+                }
+            }
+            return s, brk, cont, found;
+        },
+        Assign t => {
+            for i in 0..t.rhs.n {
+                let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, cands, init, use, nm, hast::at(a, t.rhs, i), s);
+                s = s1;
+                brk = brk | b1;
+                cont = cont | c1;
+                found = found | f1;
+            }
+            for j in 0..t.lhs.n {
+                let l = hast::at(a, t.lhs, j);
+                if names_local(a, src, ns, ps, l, nm, init) {
+                    // (one not paired with its value is not known)
+                    let bit = if t.lhs.n == t.rhs.n {
+                        cand_bit(cands, hast::at(a, t.rhs, j))
+                    } else {
+                        REACH_UNKNOWN
+                    };
+                    // `.=` rebinds it (language §3.8); `=` may write
+                    // through it instead.
+                    s = if t.op == htok::Kind.DotAssign {
+                        bit
+                    } else {
+                        s | bit
+                    };
+                } else {
+                    let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, cands, init, use, nm, l, s);
+                    s = s1;
+                    brk = brk | b1;
+                    cont = cont | c1;
+                    found = found | f1;
+                }
+            }
+            return s, brk, cont, found;
+        },
+        Return r => {
+            for i in 0..r.vals.n {
+                let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, cands, init, use, nm, hast::at(a, r.vals, i), s);
+                s = s1;
+                brk = brk | b1;
+                cont = cont | c1;
+                found = found | f1;
+            }
+            return 0, brk, cont, found;
+        },
+        _ => {},
+    }
+    var i = 0;
+    while true {
+        let k = kid_at(g, a, x, i);
+        if k == -2 {
+            break;
+        }
+        let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, cands, init, use, nm, k, s);
+        s = s1;
+        brk = brk | b1;
+        cont = cont | c1;
+        found = found | f1;
+        i++;
+    }
+    return s, brk, cont, found;
+}
+
+// Node x's i-th kid (node_kids, -1 for none there), -2 past the last.
+fn kid_at(g: Prog&, a: hast::Ast&, x: i64, i: i64) -> i64 {
+    var kids: i64[>..<] = [];
+    node_kids(g, a, x, kids);
+    return if i < kids.len {
+        kids[i]
+    } else {
+        -2
+    };
+}
+
+// A loop (reach_walk) reached with the set st: the set after it and those
+// reaching use. Its condition cond (-1 if none) and body run until no new
+// binding reaches them, each round's from the last's end and its
+// `continue`s; after it come its `break`s' and, if it may end (ends), its
+// condition's or its start's.
+fn reach_loop(g: Prog&, a: hast::Ast&, src: const u8[:], ns: i64[>..]&, ps: i64[>..]&, cands: i64[>..<]&, init: i64, use: i64, nm: const u8[:], cond: i64, body: i64, ends: bool, st: i64) -> i64, i64 {
+    var head = st;
+    var after = 0;
+    var found = 0;
+    for round in 0..64 {
+        let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, cands, init, use, nm, cond, head);
+        if ends {
+            after = after | s1;
+        }
+        let s2, b2, c2, f2 = reach_walk(g, a, src, ns, ps, cands, init, use, nm, body, s1);
+        after = after | b1 | b2;
+        found = found | f1 | f2;
+        let next = head | s2 | c1 | c2;
+        if next == head {
+            return after, found;
+        }
+        head = next;
+    }
+    return after | REACH_UNKNOWN, found | REACH_UNKNOWN;
+}
+
+// The bit of the set reach_walk keeps for value v among cands.
+fn cand_bit(cands: i64[>..<]&, v: i64) -> i64 {
+    for i in 0..cands.len {
+        if cands[i] == v {
+            return 1 << i;
+        }
+    }
+    return REACH_UNKNOWN;
+}
+
+// Whether node l (an assignment's target) names the local nm whose
+// declaration's initializer is init.
+fn names_local(a: hast::Ast&, src: const u8[:], ns: i64[>..]&, ps: i64[>..]&, l: i64, nm: const u8[:], init: i64) -> bool {
+    match a.nodes[l].e {
+        Ident i => {
+            return i.name.parts == 1 && !i.name.global && name_text(a, src, i.name.tok) == nm && binding_at(a, src, ns, ps, l, i.name.tok) == init;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether the nested function or block literal x assigns a name nm.
+fn assigns_name(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64, nm: const u8[:]) -> bool {
+    var work: i64[>..<] = [x];
+    while work.len > 0 {
+        let y = work[work.len - 1];
+        work.pop();
+        if y < 0 {
+            continue;
+        }
+        match a.nodes[y].e {
+            Assign s => {
+                for j in 0..s.lhs.n {
+                    match a.nodes[hast::at(a, s.lhs, j)].e {
+                        Ident i => {
+                            if name_text(a, src, i.name.tok) == nm {
+                                return true;
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+        node_kids(g, a, y, work);
+    }
+    return false;
+}
