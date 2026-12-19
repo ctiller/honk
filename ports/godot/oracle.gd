@@ -325,6 +325,7 @@ func edit(file: FileAccess, items: Array, viewport: SubViewport) -> Node:
             Styles.edit_flat(Styles.style(node), op, a, b)
         179, 180, 181, 182, 183, 184, 185, 186:
             Styles.edit_texture(Styles.style(node), items, op, a, b)
+        187, 188, 189, 190: Styles.edit_theme(node, items, op, a, b)
         _: quit(1)
     return node
 
@@ -681,6 +682,8 @@ func run():
                 Styles.trace_flat(cameras, items)
             if options & 262144:
                 Styles.trace_texture(cameras, items)
+            if options & 524288:
+                Styles.trace_themes(cameras, items)
             if options & 32:
                 trace_parallax(cameras, items)
                 # Suspend the automatic tick while waiting for frame_post_draw.
@@ -720,7 +723,7 @@ func run():
                 p.set_process_internal(true)
         # Drop mutable resources before the next load, retaining normal
         # path-based sharing within the scene.
-        if options & (1024 | 16384 | 65536):
+        if options & (1024 | 16384 | 65536 | 524288):
             viewport.free()
         else:
             viewport.queue_free()

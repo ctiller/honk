@@ -52,7 +52,8 @@ operations = ("position", "move", "reparent", "visible", "z", "y-sort", "remove"
               "style-growth", "style-color", "style-vertical", "style-bind",
               "flat-width", "flat-radius", "flat-expand", "flat-shadow", "flat-offset", "flat-skew",
               "flat-aa", "flat-detail", "flat-blend", "flat-center", "flat-color", "flat-edge", "flat-shade",
-              "skin-margin", "skin-expand", "skin-axes", "skin-center", "skin-color", "skin-origin", "skin-size", "skin-image")
+              "skin-margin", "skin-expand", "skin-axes", "skin-center", "skin-color", "skin-origin", "skin-size", "skin-image",
+              "theme", "variation", "theme-constant", "theme-panel")
 
 
 def playback_records(corpus, data):
@@ -90,6 +91,8 @@ def camera_records(frames, data, commands):
             raise AssertionError(f"missing channel flag: {frame}")
         if frame.startswith("camera reshape ") and not options & 4096:
             raise AssertionError(f"missing polygon flag: {frame}")
+        if frame.startswith("camera theme ") and options & 524416 != 524416:
+            raise AssertionError(f"missing theme or control trace: {frame}")
         if frame.startswith("camera skin ") and options & 327808 != 327808:
             raise AssertionError(f"missing texture style or layout flags: {frame}")
         if frame.startswith("camera flat ") and options & 196736 != 196736:
@@ -111,7 +114,7 @@ def camera_records(frames, data, commands):
         offset += name_record(frame, data, offset)
         for flag, label, fmt in ((128, "control", "<II14f"), (32768, "flow", "<II"),
                                  (65536, "style", "<IiIiI12f"), (131072, "flat", "<I4fI2f4i4fI5i8fi2fIf"),
-                                 (262144, "texture style", "<Ii8f3I8f"),
+                                 (262144, "texture style", "<Ii8f3I8f"), (524288, "theme", "<IiiI4i"),
                                  (32, "parallax", "<IIi10f"), (512, "sprite", "<I4f32I")):
             if not options & flag:
                 continue

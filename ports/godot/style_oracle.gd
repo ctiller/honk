@@ -157,3 +157,48 @@ static func trace_texture(out: FileAccess, items: Array):
         var c := box.modulate_color
         for v in [r.position.x, r.position.y, r.size.x, r.size.y, c.r, c.g, c.b, c.a]:
             out.store_float(v)
+
+
+static func edit_theme(node: Control, items: Array, op: int, a: int, b: int):
+    match op:
+        187: node.theme = items[a].theme if a >= 0 else null
+        188: node.theme_type_variation = ["", "Accent", "Subtle"][a]
+        189:
+            var type_name = ["BoxContainer", "MarginContainer", "GridContainer", "Separator"][a]
+            var constant = ["separation", "margin_left", "v_separation", "separation"][a]
+            node.theme.set_constant(constant, type_name, b)
+        190: node.theme.set_stylebox("panel", "Control", style(items[a]))
+
+
+static func trace_themes(out: FileAccess, items: Array):
+    var controls := items.filter(func(n): return n is Control)
+    var themes := {}
+    var styles := {}
+    var defaults := ThemeDB.get_default_theme()
+    out.store_32(controls.size())
+    for node in controls:
+        var index := items.find(node)
+        if node.theme and not themes.has(node.theme):
+            themes[node.theme] = index
+        var box: StyleBox
+        var overridden := false
+        if node is Panel or node is PanelContainer or node is Separator:
+            box = node.get_theme_stylebox(key(node))
+            overridden = node.has_theme_stylebox_override(key(node))
+            if box == defaults.get_stylebox(key(node), node.get_class()):
+                box = null
+            if box and not styles.has(box):
+                styles[box] = index
+        out.store_32(index)
+        out.store_32(themes.get(node.theme, -1))
+        out.store_32(styles.get(box, -1))
+        out.store_32(int(overridden))
+        var keys := []
+        if node is Separator or node is BoxContainer:
+            keys = ["separation"]
+        elif node is MarginContainer:
+            keys = ["margin_left", "margin_top", "margin_right", "margin_bottom"]
+        elif node is GridContainer or node is FlowContainer:
+            keys = ["h_separation", "v_separation"]
+        for i in 4:
+            out.store_32(node.get_theme_constant(keys[i]) if i < keys.size() else 0)

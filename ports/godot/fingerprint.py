@@ -17,6 +17,10 @@ if __package__:
     from .style_cases import add_styles, check_styles, write_styles
     from .flat_cases import add_flat, check_flat, write_flat
     from .texture_style_cases import add_skins, check_skins, write_skins
+    from .theme_cases import add_themes, check_themes, write_themes
+    from .nested_theme_cases import add_nested_themes, check_nested_themes, write_nested_themes
+    from .nested_theme_cases import add_theme_order, check_theme_order, write_theme_order
+    from .theme_cases import add_detached_themes, check_detached_themes, write_detached_themes
     from .shared_style_cases import add_shared_styles, check_shared_styles, write_shared_styles
     from .separator_cases import add_separators, check_separators, write_separators
     from .mixed_cases import add_mixed, check_mixed, write_mixed
@@ -35,6 +39,10 @@ else:
     from style_cases import add_styles, check_styles, write_styles
     from flat_cases import add_flat, check_flat, write_flat
     from texture_style_cases import add_skins, check_skins, write_skins
+    from theme_cases import add_themes, check_themes, write_themes
+    from nested_theme_cases import add_nested_themes, check_nested_themes, write_nested_themes
+    from nested_theme_cases import add_theme_order, check_theme_order, write_theme_order
+    from theme_cases import add_detached_themes, check_detached_themes, write_detached_themes
     from shared_style_cases import add_shared_styles, check_shared_styles, write_shared_styles
     from separator_cases import add_separators, check_separators, write_separators
     from mixed_cases import add_mixed, check_mixed, write_mixed
@@ -93,6 +101,10 @@ def project(godot, work):
     write_shared_styles(work)
     write_flat(work)
     write_skins(work)
+    write_themes(work)
+    write_nested_themes(work)
+    write_theme_order(work)
+    write_detached_themes(work)
     # Match --fixed-fps. Otherwise the timer sync adjusts early process
     # deltas to fit a non-integral number of physics ticks.
     (work / "project.godot").write_text('config_version=5\n[application]\nconfig/name="Honk parity"\n'
@@ -611,6 +623,10 @@ def cases():
     add_shared_styles(camera)
     add_flat(camera)
     add_skins(camera)
+    add_themes(camera)
+    add_nested_themes(camera)
+    add_theme_order(camera)
+    add_detached_themes(camera)
     for keep in (0, 1):
         camera(f"motion reentry {keep}", 16, [
             ("reparent", 1, 2, keep), ("wait", 1, 0, 0),
@@ -683,6 +699,10 @@ def reference(godot, work, corpus, index, commands):
     check_shared_styles(corpus, views, ref, RECORD)
     check_flat(corpus, views, ref, RECORD)
     check_skins(corpus, views, ref, RECORD)
+    check_themes(corpus, views, ref, RECORD)
+    check_nested_themes(views)
+    check_theme_order(views)
+    check_detached_themes(views)
     check_textures(corpus, views, ref, RECORD)
     check_sprites(corpus, ref, RECORD)
     check_picking(views)

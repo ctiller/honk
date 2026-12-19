@@ -40,7 +40,7 @@ direction. The [drawing code](../../ports/godot/panel.honk) subtracts
 
 For a private copy call `canvas::override_style` on the control settings.
 This breaks the control's link to any shared override.
-Pass `canvas::StyleBox {}` to restore the default. Follow the
+Use `bind_style(scene, id, -1)` to resume [theme lookup](canvas_themes.md). Follow the
 [layout steps](canvas_controls.md#containers) to apply the settings
 and drain pending sorts. A panel leaving the tree retains its last
 resolved padding for off-tree measurements. On reentry its children can
@@ -61,7 +61,7 @@ to `canvas::new_node` in the same tree retains its slot and reads the
 current style. Use `bind_style` to change the slot on an existing node.
 
 * Read the slot with `canvas::style_slot(scene, id)`. A result of -1 means
-  there is no shared override. Use `canvas::add_style(scene, box)` for a
+  there is no shared style. The slot can come from a theme or an override. Use `canvas::add_style(scene, box)` for a
   new Empty, Line, Flat or Texture slot.
 * Call `canvas::bind_style(scene, id, slot)` to share it or pass -1 to
   remove the override.
@@ -70,7 +70,7 @@ current style. Use `bind_style` to change the slot on an existing node.
   Call `layout_controls` after edits and `flush_minimums` before reading
   sorted rectangles.
 
-In-tree users receive changes in subscription order. Rebinding even
+In-tree controls with direct overrides receive changes in subscription order. Rebinding even
 the same slot moves a control to the end. Before a sort, a parent
 notified first can still measure its child's previous minimum.
 If a descendant's visibility or theme change invalidates that cache,
@@ -78,8 +78,9 @@ the parent can read the new padding before the child's own notification.
 Off-tree, the last resolved style still supplies padding even if the
 control has since bound a different override.
 
-Slots live for the lifetime of the tree. Inherited Theme resources
-and `resource_local_to_scene` remain unsupported.
+Slots live for the lifetime of the tree. [Inherited styles](canvas_themes.md)
+notify controls through the theme before drawing.
+`resource_local_to_scene` remains unsupported.
 
 ## StyleBoxFlat
 
