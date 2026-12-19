@@ -1,0 +1,181 @@
+// One request per connection. The only resource is the current scene.
+// A POST replays a complete list of edits and returns an offline page.
+namespace preview_http;
+import .inspect_loopback;
+import std;
+
+fn write(client: u64, data: const u8[:]) -> bool / { Loopback } {
+    var rest = data;
+    while rest.len > 0 {
+        let n = Loopback::send(client, rest);
+        if n <= 0 || n > rest.len {
+            return false;
+        }
+        rest = rest[n..];
+    }
+    true
+}
+
+fn respond(client: u64, status: const u8[:], data: const u8[:]) / { Loopback } {
+    if write(client, (f"HTTP/1.1 {status}\r\nContent-Type: text/html;charset=utf-8\r\nContent-Length: {data.len}\r\n" by runtime_check()))
+        && write(client, "Cache-Control: no-store\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n") {
+        let sent = write(client, data);
+    }
+}
+
+fn key_is(text: const u8[:], key: const u8[:]) -> bool / {} {
+    if text.len != key.len {
+        return false;
+    }
+    for ch, i in text {
+        let lower = if ch >= 'A' && ch <= 'Z' {
+            ch + 32
+        } else {
+            ch
+        };
+        if lower != key[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn length(value: const u8[:]) -> i64 / {} {
+    if value.len == 0 {
+        return -1;
+    }
+    var n = 0;
+    for ch in value {
+        if ch < '0' || ch > '9' {
+            return -1;
+        }
+        n = n * 10 + (ch - '0') by runtime_check();
+        if n > 20480 {
+            return -1;
+        }
+    }
+    n
+}
+
+enum Action { Reject, View, Edit }
+fn headers(lines: const u8[:], host: const u8[:], path: const u8[:]) -> i64, Action / {} {
+    var denied = false;
+    var first = true;
+    var post = false;
+    var found = false;
+    var local = false;
+    var bytes = -1;
+    var binary = false;
+    for raw in split(lines, '\n') {
+        if raw.len == 0 || raw[raw.len - 1] != '\r' {
+            return -1, Action.Reject;
+        }
+        let line = raw[..raw.len - 1];
+        if first {
+            first = false;
+            post = line == (f"POST {path} HTTP/1.1" by runtime_check());
+            if !post && line != (f"GET {path} HTTP/1.1" by runtime_check()) {
+                denied = true;
+            }
+            continue;
+        }
+        var pos = 0;
+        while pos < line.len && line[pos] != ':' {
+            if line[pos] <= 32 {
+                return -1, Action.Reject;
+            }
+            pos += 1;
+        }
+        if pos == 0 || pos >= line.len {
+            return -1, Action.Reject;
+        }
+        let name = line[..pos];
+        var value = line[pos + 1..];
+        while value.len > 0 && (value[0] == ' ' || value[0] == '\t') {
+            value = value[1..];
+        }
+        if key_is(name, "host") {
+            if found || value != host {
+                denied = true;
+            }
+            found = true;
+        } else if key_is(name, "origin") {
+            if local || value != (f"http://{host}" by runtime_check()) {
+                denied = true;
+            }
+            local = true;
+        } else if key_is(name, "content-length") {
+            if bytes >= 0 {
+                return -1, Action.Reject;
+            }
+            bytes = length(value);
+            if bytes < 0 {
+                return -1, Action.Reject;
+            }
+        } else if key_is(name, "content-type") {
+            if binary || value != "application/octet-stream" {
+                denied = true;
+            }
+            binary = true;
+        } else if key_is(name, "transfer-encoding") || key_is(name, "expect") {
+            return -1, Action.Reject;
+        }
+    }
+    if !first && found && !denied {
+        if !post && bytes <= 0 {
+            return 0, Action.View;
+        }
+        if post && local && binary && bytes >= 0 {
+            return bytes, Action.Edit;
+        }
+    }
+    // Drain a bounded body before closing so a rejected POST gets its reply.
+    return bytes, Action.Reject;
+}
+
+// Return zero for the initial page or the offset of the POST body.
+fn request(client: u64, host: const u8[:], path: const u8[:], data: u8[:]) -> i64, i64 / { Loopback } {
+    var received = 0;
+    var end = 4;
+    loop {
+        if end > 16384 || received >= data.len {
+            return -1, 0;
+        }
+        let n = Loopback::receive(client, data[received..] by runtime_check());
+        if n <= 0 || n > (data.len - received by runtime_check()) {
+            return -1, 0;
+        }
+        received += n; by runtime_check()
+        while end <= received && end <= 16384 {
+            if (data[end - 4..end] by runtime_check()) == "\r\n\r\n" {
+                let size, action = headers(data[..end - 3] by runtime_check(), host, path);
+                if size < 0 || size > data.len - end {
+                    return -1, 0;
+                }
+                let total = end + size by runtime_check();
+                if received > total {
+                    return -1, 0;
+                }
+                while received < total {
+                    let more = Loopback::receive(client, data[received..total] by runtime_check());
+                    if more <= 0 || more > (total - received by runtime_check()) {
+                        return -1, 0;
+                    }
+                    received += more; by runtime_check()
+                }
+                match action {
+                    View => {
+                        return 0, 0;
+                    },
+                    Edit => {
+                        return end, total;
+                    },
+                    Reject => {
+                        return -1, 0;
+                    },
+                }
+            }
+            end += 1; by runtime_check()
+        }
+    }
+}

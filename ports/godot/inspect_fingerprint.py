@@ -2,6 +2,7 @@
 from typing import NamedTuple
 import argparse
 import base64
+import json
 from pathlib import Path
 import re
 import struct
@@ -94,12 +95,18 @@ def compare(actual, expected):
         raise ValueError(f"{actual.path} pixel byte {pos}: Honk {actual.pixels[pos]} Godot {expected.pixels[pos]}")
 
 
-def reference(godot, work, device):
-    args = [(f"res://{scene}.tscn", str(w), str(h), str(mode)) for scene, w, h, mode in CASES]
+def reference(godot, work, device, cases=CASES, edits=None):
+    flags = []
+    if edits is not None:
+        if len(edits) != len(cases):
+            raise ValueError("one edit list per case")
+        (work / "edits.json").write_text(json.dumps(edits), encoding="utf-8")
+        flags.append("--edits")
+    args = [(f"res://{scene}.tscn", str(w), str(h), str(mode)) for scene, w, h, mode in cases]
     log = run([godot, "--verbose", "--gpu-index", str(device), "--rendering-method", "mobile",
                "--rendering-driver", "vulkan", "--audio-driver", "Dummy", "--resolution", "64x64",
                "--disable-vsync", "--fixed-fps", "8", "--path", work, "--script", HERE / "inspect_oracle.gd",
-               "--", *(arg for case in args for arg in case)], work).decode()
+               "--", *flags, *(arg for case in args for arg in case)], work).decode()
     if f"Using Device #{device}:" not in log:
         raise RuntimeError(f"Godot did not select adapter {device}")
     result = []

@@ -1,7 +1,9 @@
-// Render one canvas snapshot and package the live scene with it.
+// Render an offline snapshot and optionally serve interactive previews.
 import zlib from "../zlib";
 import .project_settings;
 import .inspect_args;
+import .inspect_http;
+import .inspect_edits;
 import .tree_trace;
 import .shaders;
 import .mesh_shaders;
@@ -11,7 +13,7 @@ import std.os.windows_memory;
 import os;
 import base64;
 
-struct Preview { width: u32, height: u32, device: u32, spatial_view: bool }
+struct Preview { width: u32, height: u32, device: u32, spatial_view: bool, live: bool }
 
 fn number(text: const u8[:]) -> u32 / {} {
     if text.len == 0 {
@@ -124,22 +126,19 @@ fn open_scene(path: const u8[:], packed: tscn::PackedScene&) -> i64 / { tscn::Re
     load_error(path, result)
 }
 
-fn capture(packed: const tscn::PackedScene&, preview: Preview, data: append u8[>..]&) -> i64 {
+fn capture(session: vulkan::Session&, packed: const tscn::PackedScene&, preview: Preview, edits: const u8[:], data: append u8[>..]&) -> i64 {
     let w = preview.width;
     let h = preview.height;
-    var session = vulkan::Session {};
-    defer {
-        let closed = vulkan::close(session);
-    }
-    let ready = vulkan::prepare(session, preview.device, false, true);
-    if ready.status != graphics::Status.Ok {
-        Stdio::write_err(f"Cannot open Vulkan adapter {preview.device} (code {ready.code})\n") by runtime_check();
-        return 4;
-    }
     let viewport = canvas::Viewport { filter_precision: canvas::filter_precision(session.vendor_id) };
     var scene = canvas::SceneTree {};
-    if !tscn::instantiate(packed, scene, viewport, w, h)
-        || !canvas::begin_scroll(scene, viewport, w, h, 0.0, true, false)
+    if !tscn::instantiate(packed, scene, viewport, w, h) {
+        Stdio::write_err("Cannot instantiate scene\n");
+        return 5;
+    }
+    if !apply_preview(scene, edits) {
+        return 8;
+    }
+    if !canvas::begin_scroll(scene, viewport, w, h, 0.0, true, false)
         || !canvas::finish_scroll(scene, viewport, w, h, 0.0, 0) {
         Stdio::write_err("Cannot instantiate or lay out scene\n");
         return 5;
@@ -167,9 +166,107 @@ fn capture(packed: const tscn::PackedScene&, preview: Preview, data: append u8[>
     });
     describe(scene, data);
     data.append(pixels) by runtime_check();
-    if vulkan::close(session).status != graphics::Status.Ok {
+    0
+}
+
+fn page_for(session: vulkan::Session&, packed: const tscn::PackedScene&, preview: Preview,
+    path: const u8[:], edits: const u8[:], page: u8[>..]&) -> i64 {
+    var data: u8[>..] = [];
+    write_text(data, path);
+    let code = capture(session, packed, preview, edits, data);
+    if code != 0 {
+        return code;
+    }
+    page.append(embed_file("inspector.html")) by runtime_check();
+    page.append("<script id=snapshot type=application/octet-stream>") by runtime_check();
+    base64::encode(page, data);
+    page.append("</script>\n") by runtime_check();
+    0
+}
+
+fn handle_preview(session: vulkan::Session&, packed: const tscn::PackedScene&, preview: Preview,
+    path: const u8[:], original: const u8[:], client: u64, host: const u8[:], route: const u8[:]) {
+    defer {
+        preview_http::Loopback::close(client);
+    }
+    var data: u8[36864] = [0; 36864];
+    let start, end = preview_http::request(client, host, route, data);
+    if start < 0 {
+        preview_http::respond(client, "400 Bad Request", "Bad request");
+    } else if start == 0 {
+        preview_http::respond(client, "200 OK", original);
+    } else {
+        var page: u8[>..] = [];
+        let code = page_for(session, packed, preview, path, data[start..end] by runtime_check(), page);
+        if code == 0 {
+            preview_http::respond(client, "200 OK", page);
+        } else {
+            preview_http::respond(client, "422 Unprocessable Content", "Cannot apply these edits");
+        }
+    }
+}
+
+fn live(session: vulkan::Session&, packed: const tscn::PackedScene&, preview: Preview, path: const u8[:], page: const u8[:]) -> i64 {
+    var port: u32 = 0;
+    let listener = preview_http::Loopback::listen(port);
+    if listener == 0 {
+        Stdio::write_err("Cannot open local inspector\n");
+        return 9;
+    }
+    defer {
+        preview_http::Loopback::stop(listener);
+    }
+    let a = Random::seed();
+    let b = Random::seed();
+    var route: u8[>..] = [];
+    route.append(f"/{a}-{b}") by runtime_check();
+    var host: u8[>..] = [];
+    host.append(f"127.0.0.1:{port}") by runtime_check();
+    print(f"Live http://{host}{route}");
+    Stdio::flush_out();
+    loop {
+        let client = preview_http::Loopback::accept(listener);
+        if client == 0 {
+            Stdio::write_err("Inspector stopped accepting connections\n");
+            return 9;
+        }
+        handle_preview(session, packed, preview, path, page, client, host, route);
+    }
+}
+
+fn show(packed: const tscn::PackedScene&, path: const u8[:], output: const u8[:], preview: Preview) -> i64 {
+    var session = vulkan::Session {};
+    defer {
+        let closed = vulkan::close(session);
+    }
+    let ready = vulkan::prepare(session, preview.device, false, true);
+    if ready.status != graphics::Status.Ok {
+        Stdio::write_err(f"Cannot open Vulkan adapter {preview.device} (code {ready.code})\n") by runtime_check();
+        return 4;
+    }
+    var page: u8[>..] = [];
+    let code = page_for(session, packed, preview, path, "", page);
+    if code != 0 {
+        return code;
+    }
+    if !preview.live && vulkan::close(session).status != graphics::Status.Ok {
         Stdio::write_err("Cannot close Vulkan session\n");
         return 6;
+    }
+    match Fs::write_file_atomic(output, page) {
+        Ok => {
+            print(f"Saved {output}");
+        },
+        Err e => {
+            Stdio::write_err(f"Cannot write {output}\n") by runtime_check();
+            return 7;
+        },
+    }
+    if preview.live {
+        page.append("<meta id=live>\n") by runtime_check();
+        return with preview_http::Windows {
+            live(session, packed, preview, path, page)
+        };
     }
     0
 }
@@ -182,35 +279,15 @@ fn inspect(directory: const u8[:], path: const u8[:], output: const u8[:], previ
     if loaded != 0 {
         return loaded;
     }
-    var data: u8[>..] = [];
-    write_text(data, path);
-    let code = with vkdriver::Native {
+    with vkdriver::Native {
         with native_memory::Win32 {
-            capture(packed, preview, data)
+            show(packed, path, output, preview)
         }
-    };
-    if code != 0 {
-        return code;
-    }
-    var page: u8[>..] = [];
-    page.append(embed_file("inspector.html")) by runtime_check();
-    page.append("<script id=snapshot type=application/octet-stream>") by runtime_check();
-    base64::encode(page, data);
-    page.append("</script>\n") by runtime_check();
-    match Fs::write_file_atomic(output, page) {
-        Ok => {
-            print(f"Saved {output}");
-            return 0;
-        },
-        Err e => {
-            Stdio::write_err(f"Cannot write {output}\n") by runtime_check();
-            return 7;
-        },
     }
 }
 
 fn usage() -> i64 / { Stdio } {
-    Stdio::write_err("Usage: inspect PROJECT res://SCENE.tscn OUTPUT.html WIDTH HEIGHT [ADAPTER] [--3d]\nDimensions 1..4096, default adapter 0\n");
+    Stdio::write_err("Usage: inspect PROJECT res://SCENE.tscn OUTPUT.html WIDTH HEIGHT [ADAPTER] [--3d] [--live]\nDimensions 1..4096, default adapter 0\n");
     2
 }
 
@@ -227,22 +304,27 @@ program main() -> i64 / { Os, Foreign } {
     for word in split(words[..words.len - 1], 0) {
         args.push(word) by runtime_check();
     }
-    if args.len < 6 || args.len > 8 {
-        return usage();
-    }
-    let spatial_view = args[args.len - 1] == "--3d";
-    if args.len == 8 && !spatial_view {
+    if args.len < 6 || args.len > 9 {
         return usage();
     }
     let path = args[2];
     let output = args[3];
     let width = number(args[4]);
     let height = number(args[5]);
-    let device: u32 = if args.len >= 7 && (args.len == 8 || !spatial_view) {
-        number(args[6])
-    } else {
-        0u32
-    };
+    var device: u32 = 0;
+    var spatial_view = false;
+    var interactive = false;
+    for option, i in args[6..] {
+        if option == "--3d" && !spatial_view {
+            spatial_view = true;
+        } else if option == "--live" && !interactive {
+            interactive = true;
+        } else if i == 0 {
+            device = number(option);
+        } else {
+            return usage();
+        }
+    }
     if args[1].len == 0 || !tscn::valid_path(path) || path.len < 12 || path[path.len - 5..] != ".tscn"
         || output.len < 6 || output[output.len - 5..] != ".html"
         || width == 0 || width > 4096 || height == 0 || height > 4096 || device > 4096 {
@@ -252,7 +334,7 @@ program main() -> i64 / { Os, Foreign } {
         with canvas::HostColors {
             with tscn::HostResourceNumbers {
                 with spatial::HostLens {
-                    inspect(args[1], path, output, Preview { width: width, height: height, device: device, spatial_view: spatial_view })
+                    inspect(args[1], path, output, Preview { width: width, height: height, device: device, spatial_view: spatial_view, live: interactive })
                 }
             }
         }

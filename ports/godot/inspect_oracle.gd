@@ -29,9 +29,31 @@ func describe(node: Node, out: FileAccess):
     for child in node.get_children():
         describe(child, out)
 
+func preview_edit(scene: Node, command: Array):
+    var target := scene.get_node(NodePath(command[0]))
+    match command[1]:
+        "show":
+            target.show()
+        "hide":
+            target.hide()
+        "position":
+            target.position = Vector2(command[2], command[3])
+        "position3d":
+            target.position = Vector3(command[2], command[3], command[4])
+        "z":
+            target.z_index = int(command[2])
+        "camera":
+            target.make_current()
+        _:
+            push_error("Unknown edit")
+
 func capture():
     await RenderingServer.frame_post_draw
     var args := OS.get_cmdline_user_args()
+    var edits: Array = []
+    if args.size() > 0 and args[0] == "--edits":
+        edits = JSON.parse_string(FileAccess.get_file_as_string("res://edits.json"))
+        args = args.slice(1)
     for index in range(0, args.size(), 4):
         var output := FileAccess.open("res://inspect-%d.bin" % (index / 4), FileAccess.WRITE)
         var path := args[index]
@@ -45,6 +67,9 @@ func capture():
         root.add_child(viewport)
         var scene: Node = load(path).instantiate()
         viewport.add_child(scene)
+        if not edits.is_empty():
+            for command in edits[index / 4]:
+                preview_edit(scene, command)
         await RenderingServer.frame_post_draw
         output.store_pascal_string(path)
         output.store_pascal_string(RenderingServer.get_video_adapter_name())
