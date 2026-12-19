@@ -34,6 +34,8 @@ Options for debugging honkc, left out of the usage (cli_args.honk's
 | `--evidence-xcheck[=2]` | fix-evidence's cross-check against be/lower's checks |
 | `--evidence-rule` | builds, checks and runs enforce the evidence rule (it is not yet on by default) |
 | `--only=<text>` | `test --backend ir`: only paths containing text |
+| `--frame-maps=<file>` | where each source local lives at every runtime call: be/ir's maps after be/opt, and with `--backend x64` the x86-64 maps at each call's return address (registers, frame offsets, constants or dead, per part), written to the file (be/ir/fmap.honk, be/x64/fmap_x64.honk), with `<file>.ir` (the lowered IR and its maps as text) and, for x64, `<file>.x64` (the x86-64 maps alone) and `<file>.o` (the object), which verify/fmap_check.honk checks and reads the program's locals by; the code made is the same without it |
+| `--frame-check=<file>` | with `--frame-maps` and `--backend ir`: the interpreter reads each frame's locals through the maps at every runtime call, and writes them to the file (be/ir/fmap_read.honk); an error without `--frame-maps` or with another backend |
 | `--spv-runner=<runner>`, `--spv-fuel=<n>`, `--spv-seconds=<n>`, `--spv-keep` | `--backend spv`: the Vulkan runner, a case bound, a time bound, keep the module |
 
 The validators of the semantic plans (aggregate packs, global scalars,

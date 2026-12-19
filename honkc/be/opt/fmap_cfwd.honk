@@ -1,0 +1,110 @@
+// Frame maps through copy forwarding (cfwd.honk): a slot every load of
+// which came to read the memory the slot was a copy of loses the copy's
+// stores. A local in it is in that memory instead, at each call from which
+// one of those loads was reached with no copy made between: the loads were
+// shown to read what the copy read, with no write to it on any path from
+// the copy to them, so none up to such a call either. At any other call
+// nothing reads the slot again before it is written, and the local is
+// dead.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.ir.ir;
+import be.ir.fmap;
+import be.ir.fmap_expr;
+import be.ir.fmap_root;
+import .vsnap;
+import .util;
+import .hoist;
+import .cfwd;
+
+// Slot sl of f (local number) was a copy of the memory from value root + d
+// on, its loads and stores those of snapshot s by x (cfwd_func's, before
+// the stores go).
+fn fm_copyfwd(f: i64, s: const Snap&, x: const CfIndex&, sl: i64, root: i64, d: i64) / { ir::Ir } {
+    if !ir::fm_on() {
+        return;
+    }
+    let fid = ir::fm_fid_of(ir::Ir::funcs()[f].sbase + sl);
+    let nb = s.blocks.len;
+    // Per block (by position) whether the slot is read again from its
+    // start on.
+    var live: bool[>..] = [];
+    live.resize(nb, false);
+    var more = true;
+    while more {
+        more = false;
+        var p = nb - 1;
+        while p >= 0 {
+            let now = fm_cf_block(f, s, x, sl, p, live, fid, root, d, false);
+            more = more || now != live[p];
+            live[p] = now;
+            p--;
+        }
+    }
+    for p in 0..nb {
+        let _ = fm_cf_block(f, s, x, sl, p, live, fid, root, d, true);
+    }
+}
+
+// Whether the slot is read again from the start of block p on; if set,
+// the maps in the block set.
+fn fm_cf_block(f: i64, s: const Snap&, x: const CfIndex&, sl: i64, p: i64, live: const bool[:], fid: i64, root: i64, d: i64,
+    set: bool) -> bool / { ir::Ir } {
+    var on = false;
+    for k in x.sstart[p]..x.sstart[p + 1] {
+        on = on || live[x.succ[k]];
+    }
+    var q = s.bstart[p + 1] - 1;
+    while q >= s.bstart[p] {
+        if x.qslot[q] == sl {
+            on = s.recs[q].op == ir::Op.Load;
+        } else if set {
+            let i = s.insts[q];
+            let m = ir::fm_of(i);
+            if m >= 0 && ir::Ir::fm_maps()[m].inst == i && ir::Ir::fm_maps()[m].func == f {
+                fm_cf_map(f, m, fid, root, d, on);
+            }
+        }
+        q--;
+    }
+    return on;
+}
+
+// Map m's parts in slot fid, from now on in the memory at root + d (there),
+// or dead.
+fn fm_cf_map(f: i64, m: i64, fid: i64, root: i64, d: i64, there: bool) / { ir::Ir } {
+    let kind, t, at = root_kind(root);
+    // (A reference to a local in the slot still refers to that local.)
+    ir::fm_to_roots(m, fid);
+    let fs = ir::Ir::fm_maps()[m].frames;
+    for k in fs.first..fs.first + fs.n {
+        let ls = ir::Ir::fm_frames()[k].locals;
+        for l in ls.first..ls.first + ls.n {
+            let lo = ir::Ir::fm_locals()[l];
+            for q in lo.parts.first..lo.parts.first + lo.parts.n {
+                let part = ir::Ir::fm_parts()[q];
+                if part.kind != ir::FmKind.Slot && part.kind != ir::FmKind.Addr || part.a != fid {
+                    continue;
+                }
+                let whole = lo.parts.n == 1 && part.off == 0 && !lo.direct;
+                if there && kind == 1 {
+                    ir::Ir::fm_parts()[q].a = ir::fm_fid_of(t);
+                    ir::Ir::fm_parts()[q].b = ir::fm_i32(at + d + part.b);
+                } else if there && kind == 0 && whole && (part.kind == ir::FmKind.Addr || !lo.addr
+                    && part.size == ir::Ir::fm_vars()[lo.rec].size) {
+                    // (The whole of it, at an address; or that address.)
+                    let first = ir::Ir::fm_parts().len;
+                    let code = ir::fm_expr_code(ir::Op.Iadd);
+                    ir::Ir::fm_parts().push(ir::FmPart { a: code, off: 0, size: 8, b: 8, kind: ir::FmKind.Expr });
+                    ir::Ir::fm_parts().push(ir::FmPart { a: root - ir::Ir::funcs()[f].vbase, off: -1, size: 8, kind: ir::FmKind.Value });
+                    ir::Ir::fm_parts().push(ir::FmPart { a: d + part.b, off: -1, size: 8, kind: ir::FmKind.Const });
+                    ir::Ir::fm_locals()[l].parts = ir::fm_run_from(first);
+                    ir::Ir::fm_locals()[l].addr = lo.addr || part.kind == ir::FmKind.Slot;
+                } else {
+                    ir::fm_drop(q);
+                }
+            }
+        }
+    }
+}
