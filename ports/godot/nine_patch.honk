@@ -2,6 +2,8 @@
 // the fragment program before mapping the two axes independently.
 namespace canvas;
 import .texture_rect;
+import std;
+import binary;
 
 enum PatchAxis { Stretch, Tile, TileFit }
 struct NinePatchRect {
@@ -10,6 +12,19 @@ struct NinePatchRect {
     vertical: PatchAxis = PatchAxis.Stretch,
     draw_center: bool = true,
     region: Rect2 = Rect2 { position: [0.0; 2], size: [0.0; 2] },
+}
+
+// StyleBoxTexture uses fractional margins and expands the destination
+// after the texture has clipped its source region.
+struct TextureStyle {
+    texture_id: i64 = -1,
+    texture_margin: f32[4] = [0; 4],
+    expand_margin: f32[4] = [0; 4],
+    horizontal: PatchAxis = PatchAxis.Stretch,
+    vertical: PatchAxis = PatchAxis.Stretch,
+    draw_center: bool = true,
+    modulate_color: f32[4] = [1; 4],
+    region: Rect2 = Rect2 { position: [0; 2], size: [0; 2] },
 }
 
 fn patch_axis(mode: i64) -> PatchAxis / {} {
@@ -32,11 +47,44 @@ fn draw_nine_patch(list: Commands&, rows: append f32[4][>..]&, patch: NinePatchR
     if size[0] <= 0.0 || size[1] <= 0.0 || image.image[1] == 0 || image.image[2] == 0 {
         return true;
     }
-    let zero: f32[2] = [0.0; 2];
-    var target = Rect2 { position: zero, size: size };
+    let m = patch.margins;
+    let style = TextureStyle { texture_margin: [m[0], m[1], m[2], m[3]], region: patch.region,
+        draw_center: patch.draw_center, horizontal: patch.horizontal, vertical: patch.vertical };
+    draw_patch(list, rows, style, image, Rect2 { position: [0; 2], size: size }, views)
+}
+
+// Empirical reciprocal rounding for the Full and Fixed8 profiles.
+// Each row gives the signed binary32 step from round-to-nearest.
+// Only exact six-bit fractions use this table. Other significands
+// pass zero to request the fragment program's arithmetic estimate.
+fn patch_inverse(span: f32) -> f32[2] / {} {
+    let bits = binary::bits_of_f32(span);
+    if bits < 0x01000000u32 || bits >= 0x7e800000u32 || (bits & 0x1ffffu32) != 0 {
+        return [0; 2];
+    }
+    let steps: i32[2][64] = [
+        [0, 0], [0, 0], [-1, -1], [0, 0], [0, 0], [0, 0], [-1, 0], [0, 0],
+        [0, 0], [0, 0], [-1, -1], [0, -1], [0, 0], [0, 0], [0, 0], [0, 0],
+        [0, 0], [0, 0], [0, 0], [0, 1], [0, 0], [0, 0], [0, 0], [0, 0],
+        [0, 0], [-1, 0], [0, 0], [-1, 0], [-1, 0], [0, 0], [0, 0], [0, 0],
+        [0, 0], [0, 1], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0],
+        [-1, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0],
+        [-1, 0], [0, 0], [0, 0], [0, 0], [0, 0], [-1, 0], [0, 0], [-1, 0],
+        [-1, 0], [0, 0], [0, 1], [0, 1], [0, 0], [0, 0], [-1, 0], [0, 0],
+    ];
+    let bucket = (bits >> 17) & 63u32;
+    let delta = steps[bucket] by runtime_check();
+    let inverse = binary::bits_of_f32(1.0f32 / span);
+    [binary::f32_of_bits(inverse + (delta[0] as! u32)), binary::f32_of_bits(inverse + (delta[1] as! u32))]
+}
+
+fn draw_patch(list: Commands&, rows: append f32[4][>..]&, patch: const TextureStyle&,
+    image: TextureRect, rect: Rect2, views: const AtlasTexture[:]) -> bool / {} {
+    let zero: f32[2] = [0; 2];
+    var target = rect;
     var region = patch.region;
     if image.atlas >= 0 {
-        // NinePatchRect asks its texture once for the region. A failed
+        // Each draw asks its texture once for the region. A failed
         // intersection leaves the original rectangles in place.
         if image.atlas >= views.len {
             return false;
@@ -52,23 +100,36 @@ fn draw_nine_patch(list: Commands&, rows: append f32[4][>..]&, patch: NinePatchR
         }
         let dst, clipped, ok = atlas_rects(views, image.atlas, target, src, true);
         if ok {
-            if dst.size[0] == 0.0 || dst.size[1] == 0.0 {
+            // A hit on an empty interior strip has no source texels.
+            // A valid source on a zero-sized control can still expand.
+            if clipped.size[0] == 0 || clipped.size[1] == 0 {
                 return true;
             }
             target = dst;
             region = clipped;
         }
     }
+    let expand = patch.expand_margin;
+    for axis in 0..2 {
+        target.position[axis] = target.position[axis] - expand[axis];
+        target.size[axis] = target.size[axis] + (expand[axis] + expand[axis + 2]);
+    }
+    if target.size[0] == 0 || target.size[1] == 0 {
+        return true;
+    }
     if region.position == zero && region.size == zero {
         region.size = [image.image[1], image.image[2]];
     }
-    if rows.len > 8388608 - 2 {
+    if rows.len > 8388608 - 3 {
         return false;
     }
     let address: f32 = rows.len;
-    let edges = patch.margins;
-    rows.push([edges[0], edges[1], edges[2], edges[3]]);
+    rows.push(patch.texture_margin);
     rows.push([region.position[0], region.position[1], region.size[0], region.size[1]]);
+    let m = patch.texture_margin;
+    let x = patch_inverse(abs(target.size[0]) - m[0] - m[2]);
+    let y = patch_inverse(abs(target.size[1]) - m[1] - m[3]);
+    rows.push([x[0], y[0], x[1], y[1]]);
     var flags = 16384u32 | (patch_code(patch.horizontal) << 16u32) | (patch_code(patch.vertical) << 18u32);
     if !patch.draw_center {
         flags = flags | 32768u32;
@@ -77,7 +138,19 @@ fn draw_nine_patch(list: Commands&, rows: append f32[4][>..]&, patch: NinePatchR
         flags = flags | 32u32;
     }
     let first = list.vertices.len;
-    quad(list, target.position, target.size, [1.0; 4], [0.0; 2], target.size, image.image);
+    // The mobile vertex program uses absolute destination extents.
+    // Negative source dimensions reverse the corresponding corners.
+    var start = target.position;
+    var opposite = start;
+    for axis in 0..2 {
+        target.size[axis] = abs(target.size[axis]);
+        if region.size[axis] < 0 {
+            start[axis] += target.size[axis];
+        } else {
+            opposite[axis] += target.size[axis];
+        }
+    }
+    quad_corners(list, start, opposite, patch.modulate_color, zero, target.size, image.image);
     for i in first..list.vertices.len {
         list.vertices[i].bounds = [address, target.size[0], target.size[1], 0.0];
         list.vertices[i].image[3] = flags;

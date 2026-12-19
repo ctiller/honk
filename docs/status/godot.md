@@ -12,7 +12,7 @@ CanvasLayer controls stacking, visibility, transforms and viewport following.
 Each canvas supports one visible CanvasModulate after texture sampling.
 
 [Control, ColorRect, TextureRect, NinePatchRect, ReferenceRect, Panel and separators](canvas_controls.md)
-support retained layout, clipping and live edits. [Center, margin, panel, aspect ratio, box, grid and flow
+support layout, clipping and live edits. [Center, margin, panel, aspect ratio, box, grid and flow
 containers](canvas_controls.md#containers) arrange child controls.
 No general themes, locale lookup or input.
 
@@ -101,14 +101,14 @@ CanvasTexture overrides either per draw. Each base pair keeps its first
 sampler until a normal or specular image changes. Wrappers nested via
 atlases draw white. No cache eviction.
 
-One [Vulkan](graphics.md) pass per frame. Adjacent items with matching
+One [Vulkan](graphics.md) pass per frame. Adjacent items with equal
 blend and clip share an indexed draw. Both stages read 84 bytes
 through `gpu::Uniform`. Layer transforms, modulation, lights
 and texture pixels use `gpu::ReadStorage<f32[4]>` at set 0, binding 3.
 
 `tscn::Resources` loads format-3 scenes, external PackedScenes and PNGs.
 Gradient, Curve, GradientTexture1D/2D, AtlasTexture, CanvasTexture, SpriteFrames,
-CanvasItemMaterial, StyleBoxFlat, StyleBoxLine and StyleBoxEmpty load inline or from `.tres`.
+CanvasItemMaterial, StyleBoxTexture, StyleBoxFlat, StyleBoxLine and StyleBoxEmpty load inline or from `.tres`.
 Tests cover `resource_name` strings, StringName, numbers, bool and null.
 `Fs` reads normalized project and relative paths. Non-interlaced
 8-bit PNGs support grayscale, RGB, indexed, grayscale-alpha and RGBA,
@@ -121,7 +121,7 @@ The [fingerprinter](../../ports/godot/fingerprint.py) matches GPU names
 with Godot mobile and compares four world points (local for CanvasLayer)
 and exact 32×32 RGBA8 frames. 135 playback records cover clip, frame,
 progress, speed, playing flag and signals at 125 ms ticks and between edits.
-17,502 camera records track selection,
+18,238 camera records track selection,
 canvas transform, center and four screen points after scrolling,
 including 598 lighting, 258 sprite edit, 120 material, 325 layer, 644 polygon, 840 gradient
 texture and 1,808 line frames (420 gradient, 540 curve and 428 live edit frames).
@@ -133,8 +133,8 @@ endpoints unwritten. These traces use direct sampling for empty curves
 and zero stroke width between clearing and inserting. Honk bakes zeros.
 284 polygon frames compare 668 records of contours, UVs, colors,
 faces, texture identity within the scene and style properties.
-9,781 layout traces include 243 clipping, 2,879 TextureRect, 280 NinePatchRect
-and 2,218 container probes. The 32,651 records track positions, sizes, directions,
+10,517 layout traces include 243 clipping, 2,879 TextureRect, 280 NinePatchRect
+and 2,218 container probes. The 33,669 records track positions, sizes, directions,
 combined pivots, anchors and offsets. 120 frames cover 108 resource name queries.
 224 frames compare 1,405 sprite bounds and 1,438,720 opacity queries.
 553 frames compare 5,194 sampler records and 609 channel records.
@@ -143,7 +143,7 @@ combined pivots, anchors and offsets. 120 frames cover 108 resource name queries
 and processing state. 523 frames combine controls and parallax, including
 277 with a camera on a Control. [Edits](../../ports/godot/README.md#checks) use initial depth-first order.
 
-All 17,948 frames from 2,003 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+All 18,684 frames in 2,176 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex transforms approximate fused mobile operations
 with compensated binary32 dot products. Rounding order and extreme
 scales can change coverage near half pixels. Outside this corpus, two
@@ -162,5 +162,5 @@ UV boundaries and rounding ties can differ.
 
 | Adapter | Frame stream SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `b686b6b2942ff3d4435b29fccb34bee1ffcfa69a0aa081f873189ebd50e07b39` |
-| NVIDIA RTX 4090 Laptop | `3e84769e6637c8dcc6365d34cb045895fa50c7a5239015df51a1c5ee49ef8a45` |
+| Intel Iris Xe | `3701a7a0b5d6cc2872245e1faaaa0faa323cb58b9e0ba969da657c6e2ac5771b` |
+| NVIDIA RTX 4090 Laptop | `d19c91b94ae6a003f117fcad9bdef16d7b923e426fbc64e7a1a6fcb6b8798430` |

@@ -128,7 +128,7 @@ either dimension fills the outer rectangle.
 [Panel and PanelContainer](../../ports/godot/panel.honk) draw the default
 translucent StyleBoxFlat. Three-pixel corners shrink to fit short sides.
 Two contours feather the edge by one pixel. PanelContainer fits
-visible children to the margins. Panel leaves children in place. See [panel and separator overrides](canvas_styles.md).
+visible children inside the margins. Panel leaves them in place. See [overrides](canvas_styles.md).
 
 ## TextureRect
 
@@ -149,8 +149,8 @@ and tile-fit on each axis, source regions, four margins and optional
 centers. Signed 32-bit sums of opposite margins set the minimum even
 without an image. Changing the region refreshes child layout.
 Edit `Control.patch` with `apply_control`. AtlasTexture uses one region
-lookup. The [Honk fragment shader](../../ports/godot/shaders.honk)
-uses the same uniform and read-only storage capabilities as TextureRect.
+lookup. The [fragment shader](../../ports/godot/shaders.honk)
+shares TextureRect's uniform and storage capabilities.
 
 Sampling approximates each device's rounding. Near a tile-fit threshold
 the repeat count can differ. Nearest filtering can select the adjacent
@@ -159,7 +159,7 @@ Collapsed or reversed source spans are device dependent.
 
 ## Results
 
-9,781 traces match across 32,651 records, including 2,879 TextureRect,
+10,517 traces match across 33,669 records, including 2,879 TextureRect,
 280 NinePatchRect, 2,218 container and 144 [ReferenceRect](../../ports/godot/reference_rect_cases.py) probes.
 [Ancestor direction edits](../../ports/godot/direction_cases.py) queue box, grid
 and flow sorts even if effective direction stays unchanged (198 frames, 594 records).
@@ -169,6 +169,7 @@ Probe | Frames | Records
 [Style overrides](canvas_styles.md) | 488 | 876
 Shared styles | 322 | 1,516
 StyleBoxFlat | 409 | 733
+StyleBoxTexture | 736 | 1,018
 [Panels](../../ports/godot/panel_cases.py) | 966 | 2,895
 [Separators](../../ports/godot/separator_cases.py) | 308 (28 in boxes) | 440
 [Flow](../../ports/godot/flow_cases.py) | 372 | 2,452 + 396 line counts

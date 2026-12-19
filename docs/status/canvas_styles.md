@@ -1,7 +1,7 @@
 # Panel and separator styles
 
 The [scene loader](../../ports/godot/style_text.honk) resolves StyleBoxEmpty,
-StyleBoxLine and StyleBoxFlat as subresources or external format-3 `.tres` files through
+StyleBoxLine, StyleBoxFlat and StyleBoxTexture as subresources or external format-3 `.tres` files through
 `tscn::Resources`. Use `theme_override_styles/panel` on Panel and
 PanelContainer or `theme_override_styles/separator` on HSeparator and
 VSeparator.
@@ -62,7 +62,7 @@ current style. Use `bind_style` to change the slot on an existing node.
 
 * Read the slot with `canvas::style_slot(scene, id)`. A result of -1 means
   there is no shared override. Use `canvas::add_style(scene, box)` for a
-  new Empty, Line or Flat slot.
+  new Empty, Line, Flat or Texture slot.
 * Call `canvas::bind_style(scene, id, slot)` to share it or pass -1 to
   remove the override.
 * Copy `scene.styles[slot]`, edit the copy and pass it to
@@ -99,6 +99,48 @@ For curved or skewed boxes, antialiasing feathers the border or fill
 on each side. The port assumes unit viewport oversampling. Separators
 pass the style an integer rectangle while panels retain fractional sizes.
 
+## StyleBoxTexture
+
+Set `kind` to `canvas::StyleKind.Texture` and set `texture.texture_id`
+to a texture in the same tree. Use `canvas::create_texture` to create
+one or `canvas::get_texture` to reuse a sprite or textured control's
+image. Pass -1 to clear the image. A null image draws nothing and
+retains the same padding.
+
+The four `texture_margin` values set the widths of the edge strips.
+A negative content margin uses the corresponding strip width. Both
+support fractional pixels. Set `region` to select part of the image.
+For an atlas, the [drawing code](../../ports/godot/nine_patch.honk)
+clips to the view before applying `expand_margin`. A zero-width or
+zero-height strip inside the view stays empty. Touching the edge
+counts as a miss and keeps the original rectangles. A valid source
+can still draw on an expanded zero-size panel. Negative destination
+sizes use their absolute extents. Negative source dimensions reverse
+the corresponding corners.
+
+Set `horizontal` and `vertical` independently to `PatchAxis.Stretch`,
+`Tile` or `TileFit`. Disable `draw_center` to keep just the border.
+`modulate_color` tints the whole patch. The [Honk shader](../../ports/godot/shaders.honk)
+reads margins and region through the same storage capability as
+[NinePatchRect](canvas_controls.md#ninepatchrect), with the same rounding
+limits at sampling boundaries.
+
+At an exact texel boundary, one binary32 step in the reciprocal of
+the destination span can change the selected texel. For spans of the
+form `n * 2^k`, with integer `n` from 64 through 127, the host supplies
+both measured rounding profiles through read-only storage. The shader
+selects one through the filter precision uniform. Other spans use
+the shader's reciprocal estimate.
+
+To measure rounding, scale boxes with odd widths from 1 to 127 to
+the same odd screen width and read the middle pixel of the eight-column
+grid with nearest filtering. Repeat at several scales. Compare the
+selected column with multiplying the interpolated local coordinate
+by the nearest binary32 reciprocal and its two neighbors. The
+[profile table](../../ports/godot/nine_patch.honk) records the adjustment
+in binary32 steps. The paired probes exercise all 64 entries with
+fractional and integral widths at a common 15-pixel screen width.
+
 ## Comparisons
 
 The [paired probes](../../ports/godot/style_cases.py) compare 488 frames
@@ -124,3 +166,10 @@ Rotated probes exercise both a root drawn through the vertex shader
 and a child transformed during traversal. The [shader probe](../../ports/godot/shader_probes.honk)
 uses C99 `fmaf` to check the projected points separately from the
 scene's CPU world coordinates. Both paths preserve their own rounding.
+
+[Texture styles](../../ports/godot/texture_style_cases.py) add 736 frames,
+1,018 layout records and 808 pairs of style and texture records. The traces
+distinguish shared styles from distinct styles using the same texture.
+The cases include all nine pairs of stretch modes, fractional margins,
+atlas clipping, sampler overrides, null images and live changes to a
+resource with a detached holder.

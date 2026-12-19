@@ -323,6 +323,8 @@ func edit(file: FileAccess, items: Array, viewport: SubViewport) -> Node:
         159, 160, 161, 162, 163, 164, 165: Styles.edit(node, items, op, a, b)
         166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178:
             Styles.edit_flat(Styles.style(node), op, a, b)
+        179, 180, 181, 182, 183, 184, 185, 186:
+            Styles.edit_texture(Styles.style(node), items, op, a, b)
         _: quit(1)
     return node
 
@@ -677,6 +679,8 @@ func run():
                 Styles.trace(cameras, items)
             if options & 131072:
                 Styles.trace_flat(cameras, items)
+            if options & 262144:
+                Styles.trace_texture(cameras, items)
             if options & 32:
                 trace_parallax(cameras, items)
                 # Suspend the automatic tick while waiting for frame_post_draw.
