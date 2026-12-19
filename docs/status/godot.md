@@ -78,7 +78,7 @@ Parallax2D supports tracking, limits, autoscroll and nested repeats.
 Use `begin_scroll` and `finish_scroll` for fixed ticks under a scrolling
 ancestor. Extra geometry is limited to 128 MiB per frame.
 
-The canvas port, including containers, samplers and both shaders, is idiomatic
+The canvas port, including its shaders, is idiomatic
 Honk that matches Honk's specs.
 Loading uses `TransformMath` for trig and square roots,
 `ColorMath` for powers and cube roots and
@@ -119,7 +119,7 @@ are unsupported. See [3D scenes and mesh rendering](godot_3d.md).
 The [fingerprinter](../../ports/godot/fingerprint.py) matches GPU names,
 four world points (local for CanvasLayer) and exact 32×32 RGBA8 frames. 135 playback records cover clip, frame,
 progress, speed, playing flag and signals at 125 ms ticks and between edits.
-20,343 camera records track selection,
+20,885 camera records track selection,
 canvas transform, center and four screen points after scrolling,
 including 598 lighting, 258 sprite edit, 120 material, 325 layer, 644 polygon, 840 gradient
 texture and 1,808 line frames (420 gradient, 540 curve and 428 live edit frames).
@@ -131,8 +131,8 @@ endpoints unwritten. These traces use direct sampling for empty curves
 and zero stroke width between clearing and inserting. Honk bakes zeros.
 284 polygon frames compare 668 records of contours, UVs, colors,
 faces, texture identity within the scene and style properties.
-12,622 layout traces include 243 clipping, 2,879 TextureRect, 280 NinePatchRect
-and 2,218 container probes. The 45,496 records track positions, sizes, directions,
+13,164 layout traces include 243 clipping, 2,879 TextureRect, 280 NinePatchRect
+and 2,218 container probes. The 50,094 records track positions, sizes, directions,
 combined pivots, anchors and offsets. 120 frames cover 108 resource name queries.
 224 frames compare 1,405 sprite bounds and 1,438,720 opacity queries.
 553 frames compare 5,194 sampler records and 609 channel records.
@@ -141,12 +141,12 @@ combined pivots, anchors and offsets. 120 frames cover 108 resource name queries
 and processing state. 523 frames combine controls and parallax, including
 277 with a camera on a Control. [Edits](../../ports/godot/README.md#checks) use initial depth-first order.
 
-All 20,789 frames in 2,330 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+Both projects (21,331 frames, 2,355 scenes) matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
 `-O1` and `-O2`. Vertex transforms approximate fused mobile operations
-with compensated binary32 dot products. Rounding order and extreme
+with compensated f32 dot products. Rounding order and extreme
 scales can change coverage near half pixels. Outside this corpus, two
 successive multiply overlays on Iris Xe produced green 3 instead of 2
-on some pixels. The comparison still requires exact bytes.
+on some pixels. Comparison requires exact bytes.
 
 48 nearest grids check 49,152 clamp, repeat and mirror samples.
 Ten linear grids check 10,240 mirrored tile and tinted ramp samples.
@@ -158,7 +158,7 @@ and the filtered RGBA8 sample to 16 bits per channel before tinting.
 HDR filtering uses a shared exponent and compensated sums. Other devices,
 UV boundaries and rounding ties can differ.
 
-| Adapter | Frame stream SHA-256 |
+| Adapter | Default project SHA-256 |
 | --- | --- |
 | Intel Iris Xe | `39e4b9a5c7a71e75c2893dd957c50e1b952677d54fe3c50696ab2107bab8891d` |
 | NVIDIA RTX 4090 Laptop | `99cee209e8cca181e7df36c04a690cd07d6c739db0f6253615cf0e2ffd500fd1` |

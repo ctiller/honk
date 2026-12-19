@@ -4,10 +4,8 @@ import hashlib
 import math
 from pathlib import Path
 import random
-import re
 import shutil
 import struct
-import subprocess
 import tempfile
 import zlib
 if __package__:
@@ -18,6 +16,7 @@ if __package__:
     from .flat_cases import add_flat, check_flat, write_flat
     from .texture_style_cases import add_skins, check_skins, write_skins
     from .theme_cases import add_themes, check_themes, write_themes
+    from .project_theme_cases import add_project_themes, project_reference, write_project_themes
     from .nested_theme_cases import add_nested_themes, check_nested_themes, write_nested_themes
     from .nested_theme_cases import add_theme_order, check_theme_order, write_theme_order
     from .theme_cases import add_detached_themes, check_detached_themes, write_detached_themes
@@ -25,7 +24,8 @@ if __package__:
     from .separator_cases import add_separators, check_separators, write_separators
     from .mixed_cases import add_mixed, check_mixed, write_mixed
     from .mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, add_mesh_edits, check_meshes
-    from .trace_records import RECORD, camera_records, compare, playback_records, operations
+    from .canvas_runner import HERE, camera_writer, capture, prepare, run, string
+    from .trace_records import RECORD, camera_records, playback_records, operations
     from .sampling_cases import add_sampling_cases, check_sampling
     from .lighting_cases import add_lighting_cases, check_lights, add_points, check_points, write_maps, add_mapped_lights, check_mapped_lights
     from .control_cases import add_control_cases, check_controls
@@ -40,6 +40,7 @@ else:
     from flat_cases import add_flat, check_flat, write_flat
     from texture_style_cases import add_skins, check_skins, write_skins
     from theme_cases import add_themes, check_themes, write_themes
+    from project_theme_cases import add_project_themes, project_reference, write_project_themes
     from nested_theme_cases import add_nested_themes, check_nested_themes, write_nested_themes
     from nested_theme_cases import add_theme_order, check_theme_order, write_theme_order
     from theme_cases import add_detached_themes, check_detached_themes, write_detached_themes
@@ -47,7 +48,8 @@ else:
     from separator_cases import add_separators, check_separators, write_separators
     from mixed_cases import add_mixed, check_mixed, write_mixed
     from mesh_cases import add_curve_cases, add_gradient_cases, add_line_cases, add_material_cases, add_polygon_cases, add_ramp_cases, add_resource_cases, add_mesh_edits, check_meshes
-    from trace_records import RECORD, camera_records, compare, playback_records, operations
+    from canvas_runner import HERE, camera_writer, capture, prepare, run, string
+    from trace_records import RECORD, camera_records, playback_records, operations
     from sampling_cases import add_sampling_cases, check_sampling
     from lighting_cases import add_lighting_cases, check_lights, add_points, check_points, write_maps, add_mapped_lights, check_mapped_lights
     from control_cases import add_control_cases, check_controls
@@ -55,7 +57,6 @@ else:
     from sprite_cases import add_sprite_cases, check_sprites, write_mask, check_picking
     from nearest_cases import add_nearest_cases, check_nearest
 
-HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 VERSION = "4.7.2.stable.official.ed1daf0bf"
 IDENTITY = (1, 0, 0, 1, 0, 0)
@@ -321,10 +322,6 @@ def cases():
         ]))
     scene("edit-sequence", [], children=branches + leaves, y_sort=True, edits=edits)
 
-    def string(value):
-        data = value.encode("utf-8")
-        return struct.pack("<I", len(data)) + data
-
     for path, target, mask in (("actor", "Frame", 1), ("level", "Layer/Left actor/Frame", 1),
                                ("level", "Layer/Right actor/Frame", 3), ("level", "Overlay", 2),
                                ("overrides", "Wider", 1), ("tint", "Tint", 1), ("sampling", "Tiled", 1)):
@@ -429,16 +426,7 @@ def cases():
     for flags in range(4):
         cameras.append((f"root {flags}", flags, turns if flags == 2 else []))
 
-    def camera(label, flags, edits, path, queries=b"", *, initial="."):
-        name = f"camera {label}"
-        frames.append(name)
-        data = struct.pack("<II", 1, 12 | flags) + string(f"res://{path}.tscn") + string(initial)
-        sequence = bytearray(struct.pack("<I", len(edits)))
-        for index, (op, target, a, b) in enumerate(edits, 1):
-            frames.append(f"{name} {index} {op} node {target}")
-            sequence.extend(struct.pack("<IIii", operations.index(op), target, a, b))
-        result[name] = data + queries + sequence
-
+    camera = camera_writer(result, frames)
     for label, flags, edits in cameras:
         camera(label, flags, edits, "root_camera" if label.startswith("root ") else "camera")
 
@@ -645,26 +633,8 @@ def cases():
     add_mixed(camera)
     return result, frames
 
-def run(command, cwd, *, timeout=240):
-    proc = subprocess.run(command, cwd=cwd, capture_output=True, timeout=timeout)
-    if proc.returncode or proc.stderr or b"Validation Error" in proc.stdout or b"VUID-" in proc.stdout:
-        raise RuntimeError(f"{command} exited {proc.returncode}\n{proc.stdout!r}\n{proc.stderr!r}")
-    return proc.stdout
-
-
 def reference(godot, work, corpus, index, commands):
-    oracle = work / f"godot-{index}.bin"
-    trace = work / f"trace-{index}.bin"
-    cameras = work / f"cameras-{index}.bin"
-    log = run([godot, "--verbose", "--gpu-index", str(index), "--rendering-method", "mobile",
-               "--rendering-driver", "vulkan", "--audio-driver", "Dummy", "--resolution", "64x64",
-               "--disable-vsync", "--fixed-fps", "8", "--path", work, "--script", HERE / "oracle.gd", "--",
-               work / "cases.bin", oracle, trace, cameras], work).decode()
-    names = [line.removeprefix("Adapter=") for line in log.splitlines() if line.startswith("Adapter=")]
-    if len(names) != 1 or not names[0] or f"Using Device #{index}:" not in log:
-        raise RuntimeError(f"could not identify Godot Vulkan device {index}\n{log}")
-    supported = re.findall(r"^\s*#(\d+): (.+) - Supported,", log, re.MULTILINE)
-    ref = oracle.read_bytes()
+    name, supported, ref, trace, cameras = capture(godot, work, index)
     if len(ref) != RECORD * len(corpus) or ref[RECORD + 32:RECORD + 36] != bytes([255, 0, 0, 255]):
         raise AssertionError("incomplete or blank Godot readback")
     check_nearest(corpus, ref, RECORD)
@@ -676,13 +646,13 @@ def reference(godot, work, corpus, index, commands):
             shown, hidden, restored = (ref[j * RECORD + 32:(j + 1) * RECORD] for j in range(i, i + 3))
             if shown == hidden or restored != shown:
                 raise AssertionError("CanvasModulate visibility did not change and restore the frame")
-    records = playback_records(corpus, trace.read_bytes())
+    records = playback_records(corpus, trace)
     images = {ref[i * RECORD + 32:(i + 1) * RECORD] for i, frame in enumerate(corpus)
               if frame.startswith("playback Player")}
     if len(images) != 3:
         raise AssertionError("expected two different images and an empty animation frame")
-    print(f"Godot {VERSION} device {index} {names[0]} {hashlib.sha256(ref).hexdigest()}", flush=True)
-    views = camera_records(corpus, cameras.read_bytes(), commands)
+    print(f"Godot {VERSION} device {index} {name} {hashlib.sha256(ref).hexdigest()}", flush=True)
+    views = camera_records(corpus, cameras, commands)
     # The center rounds to -2. The target distinguishes the query from
     # the deferred update. Moving into the dead zone retains that update.
     for frame, data in views.items():
@@ -733,7 +703,7 @@ def reference(godot, work, corpus, index, commands):
               if frame.startswith("camera ")}
     if len(images) < 4:
         raise AssertionError("expected distinct camera views")
-    return names[0], (ref, records, views), supported
+    return name, (ref, records, views), supported
 
 
 def main():
@@ -752,51 +722,21 @@ def main():
         if run([godot, "--version"], work).decode().strip() != VERSION:
             raise RuntimeError(f"expected Godot {VERSION}")
         project(godot, work)
-        (work / "cases.bin").write_bytes(struct.pack("<I", len(corpus)) + b"".join(corpus.values()))
-        # Godot orders adapters independently of the native Vulkan loader.
-        name, ref, supported = reference(godot, work, frames, 0, corpus)
-        references = {name: ref}
+        normal = prepare(godot, work, frames, corpus, reference)
+        # Godot loads the custom theme at startup. Keep this project
+        # separate so it cannot change the default-theme references.
+        themed = work / "themed"
+        themed.mkdir()
+        write_project_themes(themed)
+        commands, updates = {}, []
+        add_project_themes(camera_writer(commands, updates))
+        custom = prepare(godot, themed, updates, commands, project_reference)
         for opt in args.opt or range(3):
             exe = work / "canvas.exe"
             run([compiler, "build", "--trust=unverified", f"-O{opt}", "--no-debug", HERE / "fingerprint.honk", "-o", exe], ROOT)
             for device in args.device or [0, 1]:
-                (work / "device.bin").write_bytes(struct.pack("<I", device))
-                output = work / "honk.bin"
-                output.unlink(missing_ok=True)
-                trace = work / "playback.bin"
-                trace.unlink(missing_ok=True)
-                cameras = work / "camera.bin"
-                cameras.unlink(missing_ok=True)
-                adapter = work / "adapter.txt"
-                adapter.unlink(missing_ok=True)
-                # As for mesh rendering, shared adapters can take over
-                # four minutes to compile pipelines and replay all frames.
-                run([exe], work, timeout=720)
-                name = adapter.read_text(encoding="utf-8")
-                matches = [int(i) for i, desc in supported if desc.endswith(" " + name)]
-                if not name or len(matches) != 1:
-                    raise RuntimeError(f"ambiguous or missing Godot adapter {name!r} in {supported}")
-                if name not in references:
-                    actual, ref, _ = reference(godot, work, frames, matches[0], corpus)
-                    if name != actual:
-                        raise RuntimeError(f"Godot selected {actual!r}, expected {name!r}")
-                    references[name] = ref
-                for stage in ("vertex", "fragment"):
-                    run(["spirv-val", "--target-env", "vulkan1.1", work / f"{stage}.spv"], work)
-                got = output.read_bytes()
-                expected, records, views = references[name]
-                actual = camera_records(frames, cameras.read_bytes(), corpus)
-                for frame, data in views.items():
-                    if actual[frame] != data:
-                        raise AssertionError(f"{frame} view Godot={data.hex()} Honk={actual[frame].hex()}")
-                actual = playback_records(frames, trace.read_bytes())
-                for frame, data in records.items():
-                    if actual[frame] != data:
-                        raise AssertionError(f"{frame} state and signals Godot={data.hex()} Honk={actual[frame].hex()}")
-                compare(frames, expected, got)
-                print(f"PASS -O{opt} device {device} {name} {len(corpus)} scenes {len(frames)} exact frames "
-                      f"{len(records)} playback observations {len(views)} camera observations "
-                      f"{hashlib.sha256(got).hexdigest()}", flush=True)
+                normal(exe, opt, device)
+                custom(exe, opt, device, "project-theme ")
 
 
 if __name__ == "__main__":

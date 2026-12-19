@@ -159,7 +159,7 @@ Collapsed or reversed source spans are device dependent.
 
 ## Results
 
-12,622 traces across 45,496 records, including 2,879 TextureRect,
+13,164 traces across 50,094 records, including 2,879 TextureRect,
 280 NinePatchRect, 2,218 container and 144 [ReferenceRect](../../ports/godot/reference_rect_cases.py) probes.
 [Ancestor direction edits](../../ports/godot/direction_cases.py) queue box, grid
 and flow sorts even if effective direction stays unchanged (198 frames, 594 records).
@@ -170,7 +170,7 @@ Probe | Frames | Records
 Shared styles | 322 | 1,516
 StyleBoxFlat | 409 | 733
 StyleBoxTexture | 736 | 1,018
-[Themes](canvas_themes.md) | 2,105 | 11,827
+[Themes](canvas_themes.md) | 2,647 | 16,425
 [Panels](../../ports/godot/panel_cases.py) | 966 | 2,895
 [Separators](../../ports/godot/separator_cases.py) | 308 (28 in boxes) | 440
 [Flow](../../ports/godot/flow_cases.py) | 372 | 2,452 + 396 line counts

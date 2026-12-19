@@ -164,8 +164,8 @@ static func edit_theme(node: Control, items: Array, op: int, a: int, b: int):
         187: node.theme = items[a].theme if a >= 0 else null
         188: node.theme_type_variation = ["", "Accent", "Subtle"][a]
         189:
-            var type_name = ["BoxContainer", "MarginContainer", "GridContainer", "Separator"][a]
-            var constant = ["separation", "margin_left", "v_separation", "separation"][a]
+            var type_name = ["BoxContainer", "MarginContainer", "GridContainer", "Separator", "FlowContainer"][a]
+            var constant = ["separation", "margin_left", "v_separation", "separation", "h_separation"][a]
             node.theme.set_constant(constant, type_name, b)
         190: node.theme.set_stylebox("panel", "Control", style(items[a]))
 

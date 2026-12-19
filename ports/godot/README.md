@@ -110,17 +110,17 @@ foreach ($suite in 'fingerprint','spatial_fingerprint','name_fingerprint','camer
 ```
 
 The [fingerprinter](fingerprint.py) runs [Godot](oracle.gd) and
-[Honk](fingerprint.honk) on the same command stream and [scene files](fixtures).
-See [trace records](trace_records.py) for the variable-length data.
-Pass `--opt 1` or `--device 0` to narrow the default matrix.
+[Honk](fingerprint.honk) on identical commands in the [default](fixtures)
+and [custom theme](project_theme_cases.py) projects. It compares [traces](trace_records.py) and
+pixels. Filter with `--opt 1` or `--device 0`.
 
-The [headless 3D comparison](spatial_fingerprint.py) runs [Godot](spatial_oracle.gd)
+The [3D comparison](spatial_fingerprint.py) runs [Godot](spatial_oracle.gd)
 and [Honk](spatial_fingerprint.honk) on the same [packed scenes](fixtures/spatial).
-It requires no GPU and accepts `--opt`.
+It runs headless and accepts `--opt`.
 
-The [headless name comparison](name_fingerprint.py) runs [Godot](name_oracle.gd)
+The [name comparison](name_fingerprint.py) runs [Godot](name_oracle.gd)
 and [Honk](name_fingerprint.honk) on packed trees and runtime edits. It checks
-live names, path strings and the identities returned by path lookups.
+live names, paths and lookup results.
 
 The [Camera3D comparison](camera_3d_fingerprint.py) drives a headless
 [Godot SubViewport](camera_3d_oracle.gd) and a [Honk scene](camera_3d_fingerprint.honk)
@@ -131,7 +131,7 @@ and its view after each edit on [Godot](selection_oracle.gd) and
 [Honk](selection_fingerprint.honk). It shares [tree trace helpers](tree_trace.honk)
 with the name comparison.
 
-The [mesh comparison](mesh_3d_fingerprint.py) sends the same triangle
+The [mesh comparison](mesh_3d_fingerprint.py) sends triangle
 geometry and instance records to [Godot mobile](mesh_3d_oracle.gd) and
 [Honk Vulkan](mesh_3d_fingerprint.honk) under a [camera rig](fixtures/spatial/meshes.tscn).
 Honk mesh and canvas runs each allow 12 minutes per adapter.
