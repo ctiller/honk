@@ -91,7 +91,6 @@ fn check_block(g: Prog&, a: hast::Ast&, src: const u8[:], stmts: hast::List, tai
         var st = g.t_unit;
         let ln = g.narrowed.len;
         match a.nodes[s].e {
-            ConstFor _ => { st = check_const_for(g, a, src, s, a.nodes[s].e); },
             DeclStmt d => { snapshot_nested(g, a, src, d.decl); },
             _ => { ectx(g, s, 9); let oba = g.ob_at; g.ob_at = -1; st = check(g, a, src, s, -1); g.ob_at = oba; },
         }
@@ -181,7 +180,7 @@ fn reinit(g: Prog&, a: hast::Ast&, l: i64, t: i64) -> bool {
 fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i64 {
     let n = a.nodes[e];
     match n.e {
-        Block b => { return if b.keyword { check_kw_block(g, a, src, e, b.stmts, b.tail, want) } else { check_block(g, a, src, b.stmts, b.tail, want) }; },
+        Block b => { if b.cf >= 0 { return check_const_for(g, a, src, e, b.cf); } return if b.keyword { check_kw_block(g, a, src, e, b.stmts, b.tail, want) } else { check_block(g, a, src, b.stmts, b.tail, want) }; },
         If x => {
             if want < 0 && bare_branch(g, a, e) { return g.t_unit; }   // (a [] branch, §4.2)
             // Literal array branches, and a [] beside others, join at their
@@ -357,7 +356,7 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
         },
         Break b => {
             in_loop(g, a, e, "break outside of a loop or block"); loop_break_note(g); if defer_left(g, n.pos, "break") { return g.t_never; }
-            if g.kb >= 0 && g.loops == g.kb_loops { g.kb_breaks++; }
+            if g.kb >= 0 && g.loops == g.kb_loops { g.kb_breaks++; if b.val >= 0 { g.kb_vbreaks++; } }
             if b.val >= 0 {
                 if g.brk_ty == -2 && !failed(g) { error(g, n.pos, "break with a value exits loop/block only"); return g.t_never; }
                 // (a [] break waits for the others' type; a literal array
@@ -466,7 +465,9 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
         Resume r => {
             if g.ctl_resume < 0 { error(g, n.pos, "resume is only valid in an effect member's body"); return g.t_never; } if defer_ctl_left(g, a, n.pos, "resume") { return g.t_never; }
             g.nx[e] = g.ctl_md;   // its member's ensures (effects.honk)
-            if r.val >= 0 { limited_value(g, r.val, expect(g, a, src, r.val, g.ctl_resume), g.ctl_resume); consume(g, a, src, r.val); }
+            // (Its value is passed as a member's result is: the member's own
+            // local moves, any other non-fixed variable is no implicit copy, §4.1.)
+            if r.val >= 0 { limited_value(g, r.val, expect(g, a, src, r.val, g.ctl_resume), g.ctl_resume); ret_copy(g, a, src, r.val, g.ctl_resume); member_root(g, a, src, r.val, g.ctl_resume, "resuming with"); consume(g, a, src, r.val); }
             else if g.ctl_resume != g.t_unit && g.ctl_resume != g.t_never && !failed(g) { error(g, n.pos, "resume needs a value"); }
             return g.t_never;
         },
@@ -477,7 +478,14 @@ fn check_stmt(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, want: i64) -> i
                 if want_r >= 0 && want_r != g.t_unit && !failed(g) { mismatch(g, a, src, if g.ctl_with >= 0 { a.nodes[g.ctl_with].pos } else { n.pos }, want_r, g.t_unit); }
                 g.t_unit
             };   // (a bare unwind's region result is (), effects §3.1)
-            if u.val >= 0 { limited_value(g, u.val, ut, want_r); consume(g, a, src, u.val); }
+            // (The region's value, of its result type, effects §3.1: a non-fixed
+            // variable given there is no implicit copy, §4.1; the member's own
+            // local or by-value parameter moves, as `return … from`'s does, §7.9.
+            // One the region gives a T[..k] has its elements copied, §5.3:
+            // docs/findings/resizable-given-as-limited.md.)
+            let to_lim = g.ctl_wwant >= 0 && fixed_limited(g, settle(g, g.ctl_wwant));
+            // (The first of an open region's, its type unknown, gives it one: its own.)
+            if u.val >= 0 { limited_value(g, u.val, ut, want_r); if !to_lim { ret_copy(g, a, src, u.val, if want_r >= 0 { want_r } else { ut }); } member_root(g, a, src, u.val, ut, "unwinding with"); consume(g, a, src, u.val); }
             if g.ctl_region < 0 && g.ctl_unwound < 0 { g.ctl_unwound = ut; }
             g.nx[e] = g.ctl_with;
             return g.t_never;
@@ -717,4 +725,16 @@ fn check_var_names(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, kind: hast
     note_decl_terms(g, a, g.scopes.len - 1, init, is_ref, t); if !is_ref && holds_view(g, t) && init >= 0 { add_copy_roots(g, a, g.scopes.len - 1, init, t, 0); add_call_perform_roots(g, a, src, g.scopes.len - 1, init); }   // (the terms its binding gives it, retterms.honk; a copy holds what each storage it may be read out of holds, §5.1)
     res(g, e, R_LOCAL, off); g.nref[e] = is_ref; g.nty[e] = t;
     note_freeze(g, a, src, e, init, hast::at(a, names, 0), off, is_ref && g.scopes[g.scopes.len - 1].right == 3);
+}
+
+// A member's resume or unwind value outlives the member (effects §3.1): a view
+// in it rooted in the member's own parameter or local, which dies with the
+// member, is stored where that root does not reach (§9.2's store rule).
+fn member_root(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, t: i64, what: const u8[:]) {
+    if v < 0 || t < 0 || failed(g) || !holds_view(g, settle(g, t)) { return; }
+    let r = branch_root(g, a, v, settle(g, t));
+    if r.name < 0 || r.depth <= g.ctl_depth { return; }
+    var m: u8[>..] = [];
+    format(m, f"{what} a reference rooted in {name_text(a, src, r.name)}, which dies with this member (§9.2)");
+    error(g, a.nodes[v].pos, m);
 }

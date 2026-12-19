@@ -99,6 +99,7 @@ GS_API void gs_catch_end(int64_t depth) {
    A thread's own stack can be as good as unbounded (`ulimit -s unlimited`):
    GS_DEFER_ROOM is the most another stack makes up of it.
    gs_defer_credit: how far the limit is below the stack's own. */
+#ifndef GS_FREESTANDING
 #define GS_DEFER_SLACK (GS_STACK_HEADROOM / 4)
 #define GS_DEFER_ROOM ((uintptr_t)1 << 30)
 static GS_TLS uintptr_t gs_defer_credit;
@@ -140,6 +141,17 @@ static void gs_unwind_defers(int64_t target) {
     gs_defer_credit = credit;
     gs_run_defers(&target);
 }
+#else
+/* Under build --freestanding each `defer` runs where its body has room for
+   its bound, or else on the unwind stack (freestanding_rt.h's
+   gs_fs_thunk_call). */
+static void gs_unwind_defers(int64_t target) {
+    while (gs_ndefer > target) {
+        gs_defer_frame d = gs_defers[--gs_ndefer];
+        if (d.fn) d.fn(d.env);
+    }
+}
+#endif
 
 /* A failed check goes to the active Check frame (gs_check_top); failing that,
    any check other than Check::stack (kind 7) and an abort go to the nearest
