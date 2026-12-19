@@ -172,6 +172,9 @@ RUNNERS = {
     "honkc/tc/testdata/effect_defaults/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/tc/testdata/format_hooks/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
     "honkc/tc/testdata/exclusive_escape/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
@@ -228,6 +231,9 @@ RUNNERS = {
     ],
     "honkc/tc/testdata/temporary_shapes/run.py": [
         ["--honkc", "{honkc}"],
+    ],
+    "honkc/tc/testdata/uncalled_rows/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
     ],
     "honkc/tc/testdata/variant_branches/run.py": [
         ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
