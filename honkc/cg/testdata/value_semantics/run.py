@@ -6,6 +6,7 @@ import subprocess
 
 EXPECTED = {
     "fixed_from_variable": "81004005 5009\n",
+    "fixed_from_variable_union": "500 504 9\nM { 4, 500 } M { 4, 500 } M { 4, 500 }\nM { 4, 500 } M { 4, 500 }\n",
     "relative_equality": "true false true false\ntrue true true\ntrue false\n",
     "nonnegative_lengths": "true false true false\n4 false false\n",
     "bounded_length_method": "42\n",
@@ -21,7 +22,10 @@ EXPECTED = {
 }
 
 # The levels a case is built at; the default one alone where none is named.
-LEVELS = {"fixed_from_variable": ["-O0", "-O1", "-O2"]}
+LEVELS = {
+    "fixed_from_variable": ["-O0", "-O1", "-O2"],
+    "fixed_from_variable_union": ["-O0", "-O1", "-O2"],
+}
 
 
 def main():

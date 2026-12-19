@@ -43,7 +43,8 @@ where a fixed-mode enum field, payload or element goes.
 `mode_copy_*`: a variable-mode value, or a reference to one, where its enum's
 fixed mode goes is copied only by `copy` (§4.1): a call's result is taken
 as it is, but not as the value of a branch, a block or a body, as honki has
-it. `mode_copy_calls` gives what is taken.
+it, unless the branch is of a body's value or a return value.
+`mode_copy_calls` and `mode_copy_tail_branches` give what is taken.
 
 `format_hook_varint`: a format taking an i64 by reference still renders a
 varint field's value, beside the formats that tell an enum's modes apart.
