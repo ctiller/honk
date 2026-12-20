@@ -5,10 +5,20 @@ widen to the enum: fixed mode when all variants are fixed-size, else
 variable mode (language §6.4 rule 4, §8.2). Branches of two enums stay an
 error. Array literals are typed as on base.
 
-honkc chooses the mode from the branches alone: a later use that needs
-variable mode (an `Enum..&` parameter, an `&` payload binder) does not
-widen the join. §6.4 rule 4 and §8.2 say such a use does; that widening
-is not implemented yet.
+An unannotated local of an enum's fixed mode, or of one of its variants,
+is variable-mode where a use needs that (§4.4, §8.2): an `&` payload
+binder on it, or a call none of whose candidates applies otherwise (the
+local passed, `&` of it, or a local bound to `&` of it). honkc gives such a
+use a reference `Shape..&` to the local's storage, the two modes having one
+layout except for bare `pad` fields; it makes none to those, nor to a
+resizable enum, whose reference is a header. The local then is a `Shape..`
+(§4.4), which honkc does not retype: it refuses every other use of it,
+anywhere in its scope, that a `Shape..` does not allow or gives another
+meaning (`view_*_reject`), and accepts a match on it, its text, `==`, a
+dispatch on its variant, `copy` of it and returning it. Which uses widen a
+local is [a question](../../../../docs/findings/which-uses-widen-a-local.md). An
+annotated local keeps the mode written, pending
+[the finding](../../../../docs/findings/annotated-fixed-mode-to-variable-mode-ref.md).
 
 honkc also joins a variant with its enum, and an enum in fixed mode with
 one in variable mode. The text does not say which mode the latter takes;
@@ -48,6 +58,17 @@ value as before.
 
 `format_hook_varint`: a format taking an i64 by reference still renders a
 varint field's value, beside the formats that tell an enum's modes apart.
+
+`lend_*`: an unannotated local of a variant's type lent where a reference to
+its enum goes is of the enum's type (§4.4, §8.2): its text, read before the
+call in a loop, is of what the call wrote; a use as the variant before the
+call is an error. `lend_variant_field_moves` is
+honki/tests/typing/variant_field_moves.honk.
+
+`program_*`: a program's parameters of every size class, which `build`
+copies into the handle and `run` passes on (§11.3), and the parameters
+refused as not flat at any depth (§1.1). program_two_resizable_reject is
+a program the text allows and honkc does not handle yet.
 
 The runner checks honkc on each backend at -O0, -O1 and -O2. With
 `--honki <honki>` it also checks that honki prints each accepted case's
