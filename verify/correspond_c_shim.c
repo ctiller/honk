@@ -18,12 +18,15 @@
                               of that name begins
      l addr size value        gs_atomic_load read value
      c addr size value ok     gs_atomic_cas stored value where ok
+                              (each done under the log's lock, so that
+                              they are in the log in the order they act)
      h name text a0           a host call: its runtime name, the text it
                               writes or names, its first number
      f name a0 msg file line err
                               a failure's runtime call, its first number,
-                              the message a Check's caller passed
-                              (gs_checkfail_msg; else none), its place,
+                              the message it was passed (gs_checkfail_msg,
+                              gs_abort_msg, gs_contract_fail; else none),
+                              its place,
                               and the bytes the program had written to
                               standard error
      r                        after an f, the program went on: a call of
@@ -129,8 +132,8 @@ static uint64_t corr_mask(int64_t size, uint64_t v) {
 
 void gs_corr_global(uint64_t key, const void *p, const char *name);
 void gs_corr_written(const uint8_t *name, int64_t len);
-uint64_t gs_corr_load(const void *p, int64_t size, uint64_t v);
-int gs_corr_cas(const void *p, int64_t size, uint64_t v, int ok);
+uint64_t gs_corr_load(void *p, int64_t size);
+int gs_corr_cas(void *p, int64_t size, uint64_t e, uint64_t v);
 
 void gs_corr_global(uint64_t key, const void *p, const char *name) {
     pthread_mutex_lock(&corr_lock);
@@ -152,27 +155,64 @@ void gs_corr_written(const uint8_t *name, int64_t len) {
     pthread_mutex_unlock(&corr_lock);
 }
 
-uint64_t gs_corr_load(const void *p, int64_t size, uint64_t v) {
+/* An atomic operation of size bytes at p, the bits of its operands and
+   its result in the low bytes: done and recorded under the lock, so the
+   log's order of atomic operations is the order they acted in. */
+uint64_t gs_corr_load(void *p, int64_t size) {
+    uint64_t v;
     pthread_mutex_lock(&corr_lock);
-    corr_rec r;
-    corr_begin(&r, 'l');
-    corr_num(&r, (uint64_t)(uintptr_t)p);
-    corr_num(&r, (uint64_t)size);
-    corr_num(&r, corr_mask(size, v));
-    corr_done(&r);
+    switch (size) {
+    case 1: v = __atomic_load_n((uint8_t *)p, __ATOMIC_SEQ_CST); break;
+    case 2: v = __atomic_load_n((uint16_t *)p, __ATOMIC_SEQ_CST); break;
+    case 4: v = __atomic_load_n((uint32_t *)p, __ATOMIC_SEQ_CST); break;
+    default: v = __atomic_load_n((uint64_t *)p, __ATOMIC_SEQ_CST); break;
+    }
+    {
+        corr_rec r;
+        corr_begin(&r, 'l');
+        corr_num(&r, (uint64_t)(uintptr_t)p);
+        corr_num(&r, (uint64_t)size);
+        corr_num(&r, v);
+        corr_done(&r);
+    }
     pthread_mutex_unlock(&corr_lock);
     return v;
 }
 
-int gs_corr_cas(const void *p, int64_t size, uint64_t v, int ok) {
+int gs_corr_cas(void *p, int64_t size, uint64_t e, uint64_t v) {
+    int ok;
     pthread_mutex_lock(&corr_lock);
-    corr_rec r;
-    corr_begin(&r, 'c');
-    corr_num(&r, (uint64_t)(uintptr_t)p);
-    corr_num(&r, (uint64_t)size);
-    corr_num(&r, corr_mask(size, v));
-    corr_num(&r, ok ? 1 : 0);
-    corr_done(&r);
+    switch (size) {
+    case 1: {
+        uint8_t x = (uint8_t)e;
+        ok = __atomic_compare_exchange_n((uint8_t *)p, &x, (uint8_t)v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        break;
+    }
+    case 2: {
+        uint16_t x = (uint16_t)e;
+        ok = __atomic_compare_exchange_n((uint16_t *)p, &x, (uint16_t)v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        break;
+    }
+    case 4: {
+        uint32_t x = (uint32_t)e;
+        ok = __atomic_compare_exchange_n((uint32_t *)p, &x, (uint32_t)v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        break;
+    }
+    default: {
+        uint64_t x = e;
+        ok = __atomic_compare_exchange_n((uint64_t *)p, &x, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        break;
+    }
+    }
+    {
+        corr_rec r;
+        corr_begin(&r, 'c');
+        corr_num(&r, (uint64_t)(uintptr_t)p);
+        corr_num(&r, (uint64_t)size);
+        corr_num(&r, corr_mask(size, v));
+        corr_num(&r, ok ? 1 : 0);
+        corr_done(&r);
+    }
     pthread_mutex_unlock(&corr_lock);
     return ok;
 }
@@ -489,14 +529,14 @@ void __wrap_gs_checkfail_msg(int k, int64_t a, int64_t b, int64_t c, const uint8
 void __real_gs_contract_fail(const uint8_t *msg, int64_t len, const char *file, int line);
 void __wrap_gs_contract_fail(const uint8_t *msg, int64_t len, const char *file, int line);
 void __wrap_gs_contract_fail(const uint8_t *msg, int64_t len, const char *file, int line) {
-    corr_fail("gs_contract_fail", 0, NULL, 0, file, line);
+    corr_fail("gs_contract_fail", 0, msg, len, file, line);
     __real_gs_contract_fail(msg, len, file, line);
 }
 
 void __real_gs_abort_msg(const uint8_t *msg, int64_t len, const char *file, int line);
 void __wrap_gs_abort_msg(const uint8_t *msg, int64_t len, const char *file, int line);
 void __wrap_gs_abort_msg(const uint8_t *msg, int64_t len, const char *file, int line) {
-    corr_fail("gs_abort_msg", 0, NULL, 0, file, line);
+    corr_fail("gs_abort_msg", 0, msg, len, file, line);
     __real_gs_abort_msg(msg, len, file, line);
 }
 
