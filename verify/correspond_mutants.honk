@@ -1,0 +1,362 @@
+// runtime-define: GS_STACK_RESERVE=68719476736
+// (Data stacks are reserved lazily, as honki/driver/main.honk has them, and
+// the two checkers' many fill the address space at 256 GB each.)
+// A self-test of the correspondence's harness: whether the observed proofs
+// of verify/demand/correspond.honk can fail. Each case is a program A and
+// a program B that does something else, standing for a compiler that turned
+// A into B: at every level B's runs, set against the run of A each proof
+// compares them with, must break each of them,
+//   lowers_observed       honki's run of A     the IR of B, unoptimized
+//   optimizes_observed    the IR of A          the IR of B, optimized
+//   emits_observed        the optimized IR     the x86-64 code of B
+//   corresponds_observed  honki's run of A     the last two
+// and A's own runs must break none. The cases SAME lists differ only in
+// what the proofs leave out, and must break none either;
+// those OWED_NOTHING lists only where honki's run owes nothing, and must
+// break the two that compare compiled runs alone. Then machine code
+// that keeps a value across a call where the ABI lets the callee clobber
+// it, one place at a time, must not find it there (correspond_x64.honk
+// clobber), and where the ABI has the callee keep it, must. Last, memory
+// compared a window at a time (correspond_window_test.honk), and one image
+// against itself with each item changed (correspond_image_test.honk).
+//
+// observes is the demand's spec fn as `honkc generate-fuzzers` writes it
+// out to run: verify/fuzz_corr.honk is generated, not committed.
+//   make:  (in verify/) honkc generate-fuzzers correspond_evidence.honk -o fuzz_corr.honk --stdlib ../stdlib
+//   build: honkc build --admit --trust=unverified -O0 --stdlib stdlib verify/correspond_mutants.honk -o build/corr-mutants
+//   run:   build/corr-mutants (verify/correspond_gate.sh does all three)
+import os;
+import honki from "../honki";
+import token from "../honki/demand";
+import honkc from "../honkc";
+import honkc.core.core;
+import honkc.be.obj.obj;
+import honkc.be.x64.emit_obj;
+import x64m from "../machine/x64";
+import .x64_link;
+import .demand.correspond;
+import .correspond;
+import .correspond_sync;
+import .correspond_x64;
+import .correspond_window_test;
+import .correspond_fuel_test;
+import .correspond_image_test;
+import .fuzz_corr;
+
+struct Pair { name: const u8[:], a: const u8[:], b: const u8[:] }
+
+// Every case's text before its main's body.
+let HEAD: const u8[:] = """
+import os;
+atomic x: i64 = 1;
+atomic y: i64 = 2;
+atomic z: u8 = 1;
+fn need(k: i64)
+    requires k > 5;
+{
+}
+fn get(k: i64) -> i64 {
+    let a: i64[4] = [10, 20, 30, 40];
+    return a[k];
+}
+program main(args: const u8[:][:]) -> i64 / { Os, Foreign } {
+""";
+
+let BASE: const u8[:] = "print(\"one\"); x.store(5); y.store(6); Stdio::flush_out(); Stdio::write_err(\"err\\n\"); print(f\"two {x.load()} {y.load()}\"); return 3;";
+
+let BROKEN: Pair[35] = [
+    // How the run ends.
+    Pair { name: "another status", a: BASE, b: "print(\"one\"); x.store(5); y.store(6); Stdio::flush_out(); Stdio::write_err(\"err\\n\"); print(f\"two {x.load()} {y.load()}\"); return 4;" },
+    Pair { name: "a Check for a status", a: BASE, b: "print(\"one\"); x.store(5); y.store(6); Stdio::flush_out(); Stdio::write_err(\"err\\n\"); print(f\"two {x.load()} {y.load()}\"); return get(4);" },
+    Pair { name: "an Abort for a status", a: BASE, b: "print(\"one\"); x.store(5); y.store(6); Stdio::flush_out(); Stdio::write_err(\"err\\n\"); print(f\"two {x.load()} {y.load()}\"); abort(\"a\"); return 3;" },
+    Pair { name: "another Check's kind", a: "return get(4);", b: "var d = args.len - 1; return 5 / d;" },
+    Pair { name: "another Abort's message", a: "abort(\"a\"); return 0;", b: "abort(\"b\"); return 0;" },
+    Pair { name: "another message from a Check's caller", a: "var v: i64[>..] = []; let n = v.check_length(-1, \"aa\"); return 0;", b: "var v: i64[>..] = []; let n = v.check_length(-1, \"ab\"); return 0;" },
+    Pair { name: "a write that differs before a hole", a: "print(\"a\"); assert args.len > 5; by { sorry(\"assumed\"); } print(\"x\"); return 0;", b: "print(\"b\"); assert args.len > 5; by { sorry(\"assumed\"); } print(\"x\"); return 0;" },
+    Pair { name: "a program honkc rejects", a: BASE, b: "print(\"one\"); return zzz;" },
+    // What it writes.
+    Pair { name: "another text", a: BASE, b: "print(\"onf\"); x.store(5); y.store(6); Stdio::flush_out(); Stdio::write_err(\"err\\n\"); print(f\"two {x.load()} {y.load()}\"); return 3;" },
+    Pair { name: "a write dropped", a: BASE, b: "print(\"one\"); x.store(5); y.store(6); Stdio::flush_out(); print(f\"two {x.load()} {y.load()}\"); return 3;" },
+    Pair { name: "a write to the other stream", a: BASE, b: "print(\"one\"); x.store(5); y.store(6); Stdio::flush_out(); Stdio::write_out(\"err\\n\"); print(f\"two {x.load()} {y.load()}\"); return 3;" },
+    Pair { name: "writes to two streams swapped", a: "print(\"out\"); Stdio::write_err(\"err\\n\"); return 0;", b: "Stdio::write_err(\"err\\n\"); print(\"out\"); return 0;" },
+    Pair { name: "a write moved past an atomic", a: "print(\"a\"); x.store(5); return 0;", b: "x.store(5); print(\"a\"); return 0;" },
+    Pair { name: "a write moved past a flush", a: BASE, b: "print(\"one\"); x.store(5); y.store(6); Stdio::write_err(\"err\\n\"); Stdio::flush_out(); print(f\"two {x.load()} {y.load()}\"); return 3;" },
+    // What it asks the host.
+    Pair { name: "a flush dropped", a: BASE, b: "print(\"one\"); x.store(5); y.store(6); Stdio::write_err(\"err\\n\"); print(f\"two {x.load()} {y.load()}\"); return 3;" },
+    Pair { name: "another variable's name", a: "let e = Env::env(\"AA\"); return 0;", b: "let e = Env::env(\"BB\"); return 0;" },
+    Pair { name: "a clock read dropped", a: "let t = Clock::time_ns(); print(\"a\"); return 0;", b: "print(\"a\"); return 0;" },
+    Pair { name: "the other clock", a: "let t = Clock::time_ns(); return 0;", b: "let t = Clock::clock_ns(); return 0;" },
+    Pair { name: "another sleep", a: "Clock::sleep_ms(1); return 0;", b: "Clock::sleep_ms(2); return 0;" },
+    Pair { name: "a random seed dropped", a: "let s = Random::seed(); return 0;", b: "return 0;" },
+    // Its atomic operations.
+    Pair { name: "an atomic store dropped", a: "x.store(5); return 0;", b: "return 0;" },
+    Pair { name: "an atomic store of another value", a: "y.store(7); return 0;", b: "y.store(8); return 0;" },
+    Pair { name: "a store of another atomic", a: "y.store(7); return 0;", b: "x.store(7); return 0;" },
+    Pair { name: "two atomics' stores swapped", a: "x.store(5); y.store(6); return 0;", b: "y.store(6); x.store(5); return 0;" },
+    Pair { name: "one atomic's stores swapped", a: "x.store(5); x.store(6); x.store(1); return 0;", b: "x.store(6); x.store(5); x.store(1); return 0;" },
+    Pair { name: "a store overwritten dropped", a: "x.store(5); x.store(6); return 0;", b: "x.store(6); return 0;" },
+    Pair { name: "a store turned into an add", a: "x.store(5); return 0;", b: "x.add(5); return 0;" },
+    Pair { name: "an exchange turned into a load", a: "let o = x.exchange(4); print(f\"{o}\"); return 0;", b: "let o = x.load(); print(f\"{o}\"); return 0;" },
+    Pair { name: "a compare_exchange that fails turned into a load", a: "let o, s = x.compare_exchange(9, 4); print(f\"{o}\"); return 0;", b: "let o = x.load(); print(f\"{o}\"); return 0;" },
+    Pair { name: "a compare_exchange that swaps made to fail", a: "let o, s = x.compare_exchange(1, 4); return 0;", b: "let o, s = x.compare_exchange(9, 4); return 0;" },
+    Pair { name: "a narrow store of another value", a: "z.store(255); return 0;", b: "z.store(127); return 0;" },
+    Pair { name: "two atomics' loads swapped", a: "let a = x.load(); let b = y.load(); print(f\"{a}\"); print(f\"{b}\"); return 0;", b: "let b = y.load(); let a = x.load(); print(f\"{a}\"); print(f\"{b}\"); return 0;" },
+    Pair { name: "an unused atomic load dropped", a: "let a = x.load(); let b = y.load(); print(f\"{a}\"); return 0;", b: "let a = x.load(); print(f\"{a}\"); return 0;" },
+    Pair { name: "two atomic loads merged", a: "let a = args.len * x.load() + x.load(); print(f\"{a}\"); return 0;", b: "let o = x.load(); let a = args.len * o + o; print(f\"{a}\"); return 0;" },
+    Pair { name: "an atomic moved past a flush", a: BASE, b: "print(\"one\"); x.store(5); Stdio::flush_out(); y.store(6); Stdio::write_err(\"err\\n\"); print(f\"two {x.load()} {y.load()}\"); return 3;" },
+];
+
+// Runs that differ only where honki's run owes nothing (targets §5.3: past
+// a hole, and on a run that ends with requires violated nothing at all).
+// The IR of A owes all it does, as compiled code holds nothing assumed:
+// they break optimizes and emits alone.
+let OWED_NOTHING: Pair[2] = [
+    Pair { name: "a write that differs past a hole", a: "print(\"a\"); assert args.len > 5; by { sorry(\"assumed\"); } print(\"x\"); return 0;", b: "print(\"a\"); assert args.len > 5; by { sorry(\"assumed\"); } print(\"y\"); return 0;" },
+    Pair { name: "a write that differs before a requires violated", a: "print(\"a\"); need(args.len) by { sorry(\"assumed\"); }; return 0;", b: "print(\"b\"); need(args.len) by { sorry(\"assumed\"); }; return 0;" },
+];
+
+// What the proofs leave out, the atomic write's method last (the demand,
+// at Sync).
+let SAME: Pair[5] = [
+    Pair { name: "a status's bits above the low 8", a: "return 3;", b: "return 259;" },
+    Pair { name: "a write's text cut elsewhere", a: "Stdio::write_out(\"ab\"); Stdio::write_out(\"c\"); return 0;", b: "Stdio::write_out(\"a\"); Stdio::write_out(\"bc\"); return 0;" },
+    Pair { name: "two writes made one", a: "Stdio::write_out(\"ab\"); Stdio::write_out(\"c\"); x.store(2); return 0;", b: "Stdio::write_out(\"abc\"); x.store(2); return 0;" },
+    Pair { name: "a write of no text", a: "print(\"a\"); x.store(2); return 0;", b: "print(\"a\"); Stdio::write_err(\"\"); x.store(2); Stdio::write_out(\"\"); return 0;" },
+    Pair { name: "a store and an add that find and leave the same", a: "x.store(5); return 0;", b: "x.add(4); return 0;" },
+];
+
+// An atomic is a constant until the program starts (language §11.1): a
+// load in a global's initializer is no sync point, compiled code having no
+// such operation at run time.
+let INIT_LOAD: const u8[:] = """
+import os;
+atomic n: i64 = 5;
+let k: i64 = n.load();
+program main() -> i64 / { Stdio, Foreign } {
+    print(f"{k}");
+    return 0;
+}
+""";
+
+// Whether the reference shows INIT_LOAD's run as its compiled runs do, with
+// the sync points of the same program with the value itself.
+fn init_load() -> bool / { Stdio, Foreign } {
+    let r = corr::reference_asks(INIT_LOAD);
+    var plain: u8[>..] = [];
+    var at = 0;   // `n.load()` in INIT_LOAD
+    while INIT_LOAD[at..at + 8] != "n.load()" {
+        at++;
+    }
+    plain.append(INIT_LOAD[..at]);
+    plain.append("5       ");
+    plain.append(INIT_LOAD[at + 8..]);
+    let p = corr::reference_asks(plain[..]);
+    let ok = r.syncs.len == p.syncs.len && corr::observes(r, corr::ir_run(INIT_LOAD, 0, false)) &&
+        corr::observes(r, corr::x64_run(INIT_LOAD, 0));
+    if !ok {
+        print(f"  a load in a global's initializer: {r.syncs.len} sync points, {p.syncs.len} with the value itself, or not as compiled");
+    }
+    return ok;
+}
+
+fn text_of(body: const u8[:], out: u8[>..]&) {
+    out.append(HEAD);
+    out.append(body);
+    out.append("\n}\n");
+}
+
+// The proofs b's runs at a level break where a's were compiled (a letter
+// each: l, o, e, and C and X for corresponds with each backend).
+fn broken(a: const u8[:], b: const u8[:], level: i64, out: u8[>..]&) / { Foreign } {
+    let r = corr::reference_asks(a);
+    let a0 = corr::ir_run(a, level, false);
+    let a1 = corr::ir_run(a, level, true);
+    let b0 = corr::ir_run(b, level, false);
+    let b1 = corr::ir_run(b, level, true);
+    let bx = corr::x64_run(b, level);
+    if !corr::observes(r, b0) {
+        out.push('l');
+    }
+    if !corr::observes(a0, b1) {
+        out.push('o');
+    }
+    if !corr::observes(a1, bx) {
+        out.push('e');
+    }
+    if !corr::observes(r, b1) {
+        out.push('C');
+    }
+    if !corr::observes(r, bx) {
+        out.push('X');
+    }
+}
+
+// Whether p's b breaks exactly the proofs `want` at every level, printed
+// where not.
+fn pair(p: const Pair&, want: const u8[:]) -> bool / { Stdio, Foreign } {
+    var a: u8[>..] = [];
+    var b: u8[>..] = [];
+    text_of(p.a, a);
+    text_of(p.b, b);
+    let end = corr::reference_asks(a[..]).end;
+    if !corr::accepted(a[..]) || end == corr::End.Other || end == corr::End.Fuel {
+        print(f"  {p.name}: honki does not run A to its end");
+        return false;
+    }
+    var ok = true;
+    for level in 0..3 {
+        var got: u8[>..] = [];
+        broken(a[..], b[..], level, got);
+        if got[..] != want {
+            print(f"  {p.name}: -O{level}: breaks \"{got}\", not \"{want}\"");
+            ok = false;
+        }
+        var own: u8[>..] = [];
+        broken(a[..], a[..], level, own);
+        if own.len > 0 {
+            print(f"  {p.name}: -O{level}: A's own runs break \"{own}\"");
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+// --- values kept across a call ---------------------------------------------
+
+// Code that puts 7 in a place, calls the runtime's gs_os_flush_stdout and
+// returns what the place then holds, as the machine runs it: its status,
+// or -1 where it ends otherwise.
+fn kept(before: const u8[:], after: const u8[:]) -> i64 / { Foreign } {
+    var o = obj::Obj {};
+    obj::init(o, obj::Machine.X86_64);
+    let _ = obj::add_undefined(o, "gs_os_flush_stdout");
+    var img = verify::LinkedImage {};
+    img.ext_lo = verify::LINK_EXT_BASE;
+    img.ext_hi = verify::LINK_EXT_BASE + 16;
+    img.ext_syms.push(0);
+    img.ext_ir_funcs.push(-1);
+    img.sym_addr.push(img.ext_lo);
+    img.func_addr.push(verify::LINK_TEXT_BASE);
+    img.text.append(before);
+    img.text.push(0xe8);   // call rel32
+    let next = verify::LINK_TEXT_BASE + ((img.text.len + 4) as! u64);
+    let rel = img.ext_lo - next;
+    for k in 0..4 {
+        img.text.push(((rel >> (8 * k)) & 255) as! u8);
+    }
+    img.text.append(after);
+    img.text.push(0xc3);
+    var end = -1;
+    with core::Own(core::State {}) {
+        with ir::Own(ir::State {}) {
+            var sy = corr::Syncs {};
+            let xm = x64::Module {};
+            let s = corr::machine_run(o, xm, img, 0, sy);
+            if s.end == corr::End.Status {
+                end = s.code;
+            }
+        }
+    }
+    return end;
+}
+
+// Whether a value in the place these two bytes' code names survives a call
+// exactly where the ABI says so, printed where not.
+fn place(name: const u8[:], before: const u8[:], after: const u8[:], lives: bool) -> bool / { Stdio, Foreign } {
+    let got = kept(before, after);
+    if (got == 7) == lives && got >= 0 {
+        return true;
+    }
+    print(f"  {name}: a call returns with {got} where 7 was");
+    return false;
+}
+
+// Every register, the carry flag, and the stack below the pointer.
+fn places() -> i64, i64 / { Stdio, Foreign } {
+    var ran = 0;
+    var bad = 0;
+    let names: const u8[:][16] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+    for r in 0..16 {
+        if r == 4 {
+            continue;
+        }
+        let hi = r >= 8;
+        var set: u8[>..] = [];
+        var get: u8[>..] = [];
+        if hi {
+            set.push(0x41);
+            get.push(0x44);
+        }
+        set.append([(0xb8 + (r & 7)) as! u8, 7, 0, 0, 0]);   // mov r, 7
+        get.append([0x89, (0xc0 + ((r & 7) << 3)) as! u8]);   // mov eax, r
+        ran++;
+        if !place(names[r], set[..], get[..], r == 3 || r == 5 || r >= 12) {
+            bad++;
+        }
+    }
+    for x in 0..16 {
+        var set: u8[>..] = [0xb8, 7, 0, 0, 0, 0x66];   // mov eax, 7; movd xmm, eax
+        var get: u8[>..] = [0x66];   // movd eax, xmm
+        if x >= 8 {
+            set.push(0x44);
+            get.push(0x44);
+        }
+        set.append([0x0f, 0x6e, (0xc0 + ((x & 7) << 3)) as! u8]);
+        get.append([0x0f, 0x7e, (0xc0 + ((x & 7) << 3)) as! u8]);
+        ran++;
+        if !place(f"xmm{x}", set[..], get[..], false) {
+            bad++;
+        }
+    }
+    // xor eax, eax (the carry flag clear); then mov eax, 7; sbb eax, 0.
+    ran++;
+    if !place("the carry flag", [0x31, 0xc0], [0xb8, 7, 0, 0, 0, 0x83, 0xd8, 0], false) {
+        bad++;
+    }
+    // mov dword [rsp - 16], 7; then mov eax, [rsp - 16].
+    ran++;
+    if !place("the stack below rsp", [0xc7, 0x44, 0x24, 0xf0, 7, 0, 0, 0], [0x8b, 0x44, 0x24, 0xf0], false) {
+        bad++;
+    }
+    return ran, bad;
+}
+
+program main(args: const u8[:][:]) -> i64 / { Os, Foreign } stack(1 << 36) {
+    var bad = 0;
+    for p in BROKEN {
+        if !pair(p, "loeCX") {
+            bad++;
+        }
+    }
+    for p in SAME {
+        if !pair(p, "") {
+            bad++;
+        }
+    }
+    for p in OWED_NOTHING {
+        if !pair(p, "oe") {
+            bad++;
+        }
+    }
+    if !init_load() {
+        bad++;
+    }
+    let ran, missed = places();
+    bad += missed;
+    let wran, wbad = corr::window_cases();
+    bad += wbad;
+    let iran, ibad = corr::image_cases();
+    bad += ibad;
+    let nran, nbad = corr::nested_cases();
+    bad += nbad;
+    let tran, tbad = corr::tag_cases();
+    bad += tbad;
+    let fran, fbad = corr::fuel_cases();
+    bad += fbad;
+    print(f"correspond_mutants: {bad} of {BROKEN.len + SAME.len + OWED_NOTHING.len + 1 + ran + wran + iran + nran + tran + fran} cases not as they should be");
+    return if bad == 0 {
+        0
+    } else {
+        1
+    };
+}
