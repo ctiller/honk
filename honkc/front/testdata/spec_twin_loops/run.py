@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A spec function with an assignment, a while loop, `++` or `--`, called by
+"""A spec function with assignments, loops, `break` and `continue`, called by
 a claim checked at run time (proofs §4.6): honkc compiles it to run, as
 honki runs it. Each program's first line is `// expect: <stdout>`; it runs
 at each backend and level."""

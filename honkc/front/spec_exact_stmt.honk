@@ -70,6 +70,20 @@ fn x_join(xs: XState&, a: i64, sa: i64, b: i64, sb: i64) -> i64, i64, i64 {
     return -1, -1, X_U;
 }
 
+// Whether a block's tail is a statement: an `if` with no `else`, or a loop.
+fn x_tail_stmt(id: i64) -> bool {
+    match core::node_kind(id) {
+        IfExpr ie => {
+            return ie.else_b < 0;
+        },
+        While _ => {
+            return true;
+        },
+        _ => {},
+    }
+    return false;
+}
+
 fn x_block(xs: XState&, stmts: core::List, tail: i64, line: core::Line) -> i64, i64 {
     var out = core::empty();
     for i in 0..core::len(stmts) {
@@ -79,12 +93,19 @@ fn x_block(xs: XState&, stmts: core::List, tail: i64, line: core::Line) -> i64, 
         }
         out = core::push(out, s);
     }
-    if core::len(out) == 0 && tail >= 0 {
+    if core::len(out) == 0 && tail >= 0 && !x_tail_stmt(tail) {
         return x_ex(xs, tail);
     }
     var t = -1;
     var st = X_U;
-    if tail >= 0 {
+    if tail >= 0 && x_tail_stmt(tail) {
+        // (a statement that ends the block, of no value)
+        let s = x_stmt(xs, tail);
+        if s < 0 {
+            return -1, X_U;
+        }
+        out = core::push(out, s);
+    } else if tail >= 0 {
         let n, s = x_ex(xs, tail);
         if n < 0 {
             return -1, X_U;
@@ -206,24 +227,33 @@ fn x_stmt(xs: XState&, id: i64) -> i64 {
             return core::new_node(core::NodeKind.Return { vals: vals, from_: 0, ns: core::id32(r.ns) }, line);
         },
         Assign a => {
-            if a.op != core::TType.Assign {
+            // (`x op= e` is x = x op e, spec code's arithmetic exact)
+            let arith = a.op == core::TType.PlusEq || a.op == core::TType.MinusEq || a.op == core::TType.MulEq
+                || a.op == core::TType.DivEq || a.op == core::TType.ModEq;
+            if a.op != core::TType.Assign && !arith {
+                x_why(xs, id);
                 return -1;
             }
-            var st = X_U;
-            var to = -1;   // a node of its own, as in x_ex
-            match core::node_kind(a.lhs) {
-                Ident idn => {
-                    st = x_env_get(xs, idn.name);
-                    to = core::new_node(core::NodeKind.Ident { name: core::id32(x_name(xs, idn.name)), ns: 0, vdef: -1 }, line);
-                },
-                _ => {
-                    return -1;
-                },
-            }
-            if st == X_U {
+            let to, st = x_place(xs, a.lhs);
+            if to < 0 {
                 return -1;
             }
-            let n, s = x_ex(xs, a.rhs);
+            let value = if arith {
+                x_binary(if a.op == core::TType.PlusEq {
+                    core::TType.Plus
+                } else if a.op == core::TType.MinusEq {
+                    core::TType.Minus
+                } else if a.op == core::TType.MulEq {
+                    core::TType.Mul
+                } else if a.op == core::TType.DivEq {
+                    core::TType.Div
+                } else {
+                    core::TType.Mod
+                }, a.lhs, a.rhs, line)
+            } else {
+                a.rhs
+            };
+            let n, s = x_ex(xs, value);
             let c = x_coerce(xs, n, s, st);
             if c < 0 {
                 return -1;
@@ -263,29 +293,76 @@ fn x_stmt(xs: XState&, id: i64) -> i64 {
         },
         IncDec i => {
             // `x++` / `x--`: x = x + 1 / x - 1, in x's own spec type.
-            match core::node_kind(i.lhs) {
-                Ident idn => {
-                    let st = x_env_get(xs, idn.name);
-                    if st == X_U {
+            let to, st = x_place(xs, i.lhs);
+            if to < 0 {
+                return -1;
+            }
+            let op = if i.op == core::TType.Inc {
+                core::TType.Plus
+            } else {
+                core::TType.Minus
+            };
+            let n, s = x_ex(xs, x_binary(op, i.lhs, x_int_lit(1, line), line));
+            let v = x_coerce(xs, n, s, st);
+            if v < 0 {
+                return -1;
+            }
+            return core::new_node(core::NodeKind.Assign { op: core::TType.Assign, lhs: core::id32(to), rhs: core::id32(v) }, line);
+        },
+        ForLoop f__b => {
+            // `for v in lo..hi` over machine integers; v a machine integer.
+            let f = core::forloop_of(f__b.d);
+            if f.by_ref || f.idx_var != 0 {
+                x_why(xs, id);
+                return -1;
+            }
+            match core::node_kind(f.iter) {
+                RangeExpr r => {
+                    let lo, slo = x_ex(xs, r.lo);
+                    let hi, shi = x_ex(xs, r.hi);
+                    if lo < 0 || hi < 0 || !(x_is_m(slo) || slo == X_C) || !(x_is_m(shi) || shi == X_C) {
+                        x_why(xs, id);
                         return -1;
                     }
-                    // (x_ex gives cur the name x_name gives it)
-                    let cur = core::new_node(core::NodeKind.Ident { name: idn.name, ns: 0, vdef: -1 }, line);
-                    let to = core::new_node(core::NodeKind.Ident { name: core::id32(x_name(xs, idn.name)), ns: 0, vdef: -1 }, line);
-                    let op = if i.op == core::TType.Inc {
-                        core::TType.Plus
+                    let st = if f.var_type >= 0 {
+                        x_st_of(f.var_type)
+                    } else if x_is_m(slo) {
+                        slo
+                    } else if x_is_m(shi) {
+                        shi
                     } else {
-                        core::TType.Minus
+                        X_M + 3
                     };
-                    let n, s = x_ex(xs, x_binary(op, cur, x_int_lit(1, line), line));
-                    let v = x_coerce(xs, n, s, st);
-                    if v < 0 {
+                    if !x_is_m(st) {
+                        x_why(xs, id);
                         return -1;
                     }
-                    return core::new_node(core::NodeKind.Assign { op: core::TType.Assign, lhs: core::id32(to), rhs: core::id32(v) }, line);
+                    let mark = xs.meta[4];
+                    x_env_push(xs, f.var_, st);
+                    let b, _sb = x_ex(xs, f.body);
+                    x_env_trim(xs, mark);
+                    if b < 0 {
+                        return -1;
+                    }
+                    let iter = core::new_node(core::NodeKind.RangeExpr { lo: lo, hi: hi }, x_line(f.iter));
+                    return core::new_node(core::forloop_kind(core::ForLoopData { by_ref: false, var_: core::id32(x_name(xs, f.var_)),
+                        idx_var: 0, idx_at: -1, var_type: f.var_type, idx_type: -1, iter: core::id32(iter),
+                        body: core::id32(x_as_block(b)) }), line);
                 },
                 _ => {},
             }
+            x_why(xs, id);
+            return -1;
+        },
+        Break b => {
+            if b.v >= 0 {
+                x_why(xs, id);
+                return -1;
+            }
+            return core::new_node(core::NodeKind.Break { v: -1 }, line);
+        },
+        Continue => {
+            return core::new_node(core::NodeKind.Continue, line);
         },
         Block _ => {
             let n, _s = x_ex(xs, id);
@@ -297,7 +374,40 @@ fn x_stmt(xs: XState&, id: i64) -> i64 {
         },
         _ => {},
     }
+    x_why(xs, id);
     return -1;
+}
+
+// Whether id names a local of the twin, or a part of one.
+fn x_rooted(xs: XState&, id: i64) -> bool {
+    match core::node_kind(id) {
+        Ident idn => {
+            return idn.ns == 0 && x_env_get(xs, idn.name) != X_U;
+        },
+        Dot d => {
+            return x_rooted(xs, d.obj);
+        },
+        Index x => {
+            return x_rooted(xs, x.obj);
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// The place an assignment writes, a local or a part of one, and its type;
+// -1 for another.
+fn x_place(xs: XState&, lhs: i64) -> i64, i64 {
+    if !x_rooted(xs, lhs) {
+        x_why(xs, lhs);
+        return -1, X_U;
+    }
+    let n, st = x_ex(xs, lhs);
+    if n < 0 || st == X_U {
+        x_why(xs, lhs);
+        return -1, X_U;
+    }
+    return n, st;
 }
 
 fn x_int_var(s: i64) -> bool {
