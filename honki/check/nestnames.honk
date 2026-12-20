@@ -7,41 +7,89 @@ import .types;
 import .decls;
 import .generic;
 import .carried;
+import .runorder;
+import .linear;
+import .overload;
+import .names;
+
+let PU_NCALL: i64 = 15;   // a shrink while a variable is used only through nested calls not checked yet (postuse.honk's Prog.pu)
 
 // Whether nested function declaration d's body uses the variable named nm
-// of the function declaring it, or calls by name a function declared in
-// from..to (not one enclosing d) whose body does, through any number of
-// such calls. A use of a parameter of that body's, or of a variable a
-// declaration before it in an enclosing block of the body declares, names
-// another variable (§4.1).
-fn names_through(a: hast::Ast&, src: const u8[:], d: i64, nm: const u8[:], from: i64, to: i64, nlo: i64, nhi: i64) -> bool {
+// of the function declaring it, or calls a function declared in from..to
+// (not one enclosing d) whose body does, through any number of such
+// calls. A use of a parameter of that body's or an enclosing one's, or of
+// a variable a declaration before it in an enclosing block, a loop's or
+// match arm's binder declares, names another variable (§4.1). A function
+// declared in from..to named other than as a callee may run anywhere (a
+// value passed on, §7.6): it counts as using nm. 1 if so, 2 if so only
+// through a call not checked yet that may call another function of that
+// name (an overload, or one method syntax finds first, §7.1), else 0.
+fn names_through(g: Prog&, a: hast::Ast&, src: const u8[:], d: i64, nm: const u8[:], from: i64, to: i64, nlo: i64, nhi: i64) -> i64 {
     let lo = a.decls[d].pos;
     let hi = a.decls[d].end;
     var work: i64[>..] = [d];
+    var sure: bool[>..] = [true];
+    var found = 0;
     var w = 0;
     while w < work.len {
         let cd = work[w];
+        let cs = sure[w];
         w++;
         let l = a.decls[cd].pos;
         let h = a.decls[cd].end;
-        var span: i64[>..] = [];
-        for j in nlo..nhi {
-            if a.nodes[j].pos >= l && a.nodes[j].end <= h {
-                span.push(j);
+        // (the outermost function of from..to holding cd: its
+        // declarations and parameters may shadow nm in cd)
+        var ol = l;
+        var oh = h;
+        var own = false;
+        for k in nlo..nhi {
+            match a.nodes[k].e {
+                DeclStmt x => {
+                    let dn = a.decls[x.decl];
+                    if dn.pos < from || dn.pos >= to || dn.pos > l || dn.end < h {
+                        continue;
+                    }
+                    if dn.pos < ol {
+                        ol = dn.pos;
+                    }
+                    if dn.end > oh {
+                        oh = dn.end;
+                    }
+                    let f = fn_decl_of(a, x.decl);
+                    for i in 0..f.params.n {
+                        if name_text(a, src, a.params[hast::at(a, f.params, i)].name) == nm {
+                            own = true;
+                        }
+                    }
+                },
+                _ => {},
             }
         }
-        let f = fn_decl_of(a, cd);
-        var own = false;
-        for i in 0..f.params.n {
-            if name_text(a, src, a.params[hast::at(a, f.params, i)].name) == nm {
-                own = true;
+        var span: i64[>..] = [];
+        var callees: i64[>..] = [];
+        for j in nlo..nhi {
+            if a.nodes[j].pos >= ol && a.nodes[j].end <= oh {
+                span.push(j);
+                match a.nodes[j].e {
+                    Call c => {
+                        callees.push(c.callee);
+                    },
+                    _ => {},
+                }
             }
         }
         for j in span {
+            if a.nodes[j].pos < l || a.nodes[j].end > h {
+                continue;
+            }
             match a.nodes[j].e {
                 Ident _ => {
-                    if !own && text_of(a, src, j) == nm && !declared_before(a, src, span, j, nm) {
-                        return true;
+                    let tx = text_of(a, src, j);
+                    if ((tx == nm && !own) || (!nn_has(callees[..], j) && g.nres[j] != R_LOCAL && nested_fn(a, src, tx, from, to, lo, hi, nlo, nhi) >= 0)) && !declared_before(a, src, span, j, tx) {
+                        if cs {
+                            return 1;
+                        }
+                        found = 2;
                     }
                 },
                 Call c => {
@@ -52,29 +100,42 @@ fn names_through(a: hast::Ast&, src: const u8[:], d: i64, nm: const u8[:], from:
                         Dot x => name_text(a, src, x.name),
                         _ => "",
                     };
-                    if cn.len == 0 {
+                    // (a method call whose receiver's type's namespace names
+                    // functions calls one of those, ahead of every local
+                    // scope, §7.1: no nested function)
+                    if cn.len == 0 || ns_method(g, a, src, c.callee) {
                         continue;
                     }
+                    // (the function the call resolves to, if known: an
+                    // overload or another function of that name is not
+                    // run, §7.1)
+                    let rd = resolved_decl(g, j);
+                    let es = cs && (rd >= 0 || g.nres[j] != 0 || call_sure(g, a, src, c.callee, cn, from, to, lo, hi, nlo, nhi));
                     for k in nlo..nhi {
                         match a.nodes[k].e {
                             DeclStmt x => {
                                 let dn = a.decls[x.decl];
-                                if dn.pos < from || dn.pos >= to || (dn.pos <= lo && dn.end >= hi) {
+                                if dn.pos < from || dn.pos >= to || (dn.pos <= lo && dn.end >= hi) || (rd >= 0 && rd != x.decl) {
                                     continue;
                                 }
                                 let cf = fn_decl_of(a, x.decl);
                                 if cf.name.tok < 0 || name_text(a, src, cf.name.tok) != cn {
                                     continue;
                                 }
-                                // (each once: a cycle of calls ends)
-                                var seen = false;
-                                for q in work {
-                                    if q == x.decl {
-                                        seen = true;
+                                // (each once: a cycle of calls ends; one
+                                // reached for certain is judged so)
+                                var at = -1;
+                                for q in 0..work.len {
+                                    if work[q] == x.decl {
+                                        at = q;
                                     }
                                 }
-                                if !seen {
+                                if at < 0 {
                                     work.push(x.decl);
+                                    sure.push(es);
+                                } else if es && !sure[at] {
+                                    work.push(x.decl);
+                                    sure.push(true);
                                 }
                             },
                             _ => {},
@@ -85,19 +146,144 @@ fn names_through(a: hast::Ast&, src: const u8[:], d: i64, nm: const u8[:], from:
             }
         }
     }
+    return found;
+}
+
+// Whether a call not checked yet of callee c, named cn, can only call the
+// one function declared in from..to (not enclosing lo..hi) of that name:
+// no other has it, and for method syntax no function outside one (which
+// its receiver's type's namespace may give first, §7.1).
+fn call_sure(g: Prog&, a: hast::Ast&, src: const u8[:], c: i64, cn: const u8[:], from: i64, to: i64, lo: i64, hi: i64, nlo: i64, nhi: i64) -> bool {
+    var n = 0;
+    for k in nlo..nhi {
+        match a.nodes[k].e {
+            DeclStmt x => {
+                let dn = a.decls[x.decl];
+                if dn.pos < from || dn.pos >= to || (dn.pos <= lo && dn.end >= hi) {
+                    continue;
+                }
+                let cf = fn_decl_of(a, x.decl);
+                if cf.name.tok >= 0 && name_text(a, src, cf.name.tok) == cn {
+                    n++;
+                }
+            },
+            _ => {},
+        }
+    }
+    if n > 1 {
+        return false;
+    }
+    match a.nodes[c].e {
+        Dot x => {
+            for k in 0..g.fns.len {
+                let fi = g.fns[k];
+                if fi.tmpl < 0 && fi.outer < 0 && fi.blk < 0 && fi.decl >= 0 && same_name(a, src, fi.name, x.name) {
+                    return false;
+                }
+            }
+        },
+        _ => {},
+    }
+    return true;
+}
+
+// Whether callee c is a method call's whose name the namespace of its
+// receiver's type gives functions of, which are its overload set ahead of
+// every local scope (§7.1): no nested function is called.
+fn ns_method(g: Prog&, a: hast::Ast&, src: const u8[:], c: i64) -> bool {
+    match a.nodes[c].e {
+        Dot x => {
+            let t = g.nty[x.obj];
+            if t < 0 || x.name < 0 {
+                return false;
+            }
+            let ns = type_ns(g, a, settle(g, t), 0);
+            if ns < 0 {
+                return false;
+            }
+            for k in 0..g.fns.len {
+                let fi = g.fns[k];
+                if fi.tmpl < 0 && fi.outer < 0 && fi.blk < 0 && fi.decl >= 0 && same_name(a, src, fi.name, x.name) && ns_at(g, a, a.decls[fi.decl].pos) == ns {
+                    return true;
+                }
+            }
+        },
+        _ => {},
+    }
     return false;
 }
 
-// Whether a declaration among span's nodes, ending before node u, of a
-// block holding u declares the name nm: its own initializer names the
-// variable outside it (§4.1).
-fn declared_before(a: hast::Ast&, src: const u8[:], span: const i64[:], u: i64, nm: const u8[:]) -> bool {
-    for k in span {
-        if a.nodes[k].end > a.nodes[u].pos {
-            continue;
-        }
+// The declaration of the function call or name e resolves to, or -1 if
+// not known.
+fn resolved_decl(g: Prog&, e: i64) -> i64 {
+    if (g.nres[e] != R_FN && g.nres[e] != R_METHOD) || g.naux[e] < 0 || g.naux[e] >= g.fns.len {
+        return -1;
+    }
+    return g.fns[g.naux[e]].decl;
+}
+
+// A function named nm declared in from..to, not enclosing lo..hi: its
+// declaration, or -1.
+fn nested_fn(a: hast::Ast&, src: const u8[:], nm: const u8[:], from: i64, to: i64, lo: i64, hi: i64, nlo: i64, nhi: i64) -> i64 {
+    for k in nlo..nhi {
         match a.nodes[k].e {
+            DeclStmt x => {
+                let dn = a.decls[x.decl];
+                if dn.pos < from || dn.pos >= to || (dn.pos <= lo && dn.end >= hi) {
+                    continue;
+                }
+                let cf = fn_decl_of(a, x.decl);
+                if cf.name.tok >= 0 && name_text(a, src, cf.name.tok) == nm {
+                    return x.decl;
+                }
+            },
+            _ => {},
+        }
+    }
+    return -1;
+}
+
+fn nn_has(xs: const i64[:], x: i64) -> bool {
+    for y in xs {
+        if y == x {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether, among span's nodes, a declaration ending before node u in a
+// block holding u, or a loop's or match arm's binder, or a block
+// literal's parameter, whose scope holds u, declares the name nm: a
+// declaration's own initializer names the variable outside it (§4.1).
+fn declared_before(a: hast::Ast&, src: const u8[:], span: const i64[:], u: i64, nm: const u8[:]) -> bool {
+    let up = a.nodes[u].pos;
+    for k in span {
+        match a.nodes[k].e {
+            For f => {
+                if (name_text(a, src, f.name) == nm || (f.idx >= 0 && name_text(a, src, f.idx) == nm)) && span_holds(a, f.body, up) {
+                    return true;
+                }
+            },
+            Match m => {
+                for i in 0..m.arms.n {
+                    let arm = a.arms[hast::at(a, m.arms, i)];
+                    if arm.binder >= 0 && name_text(a, src, arm.binder) == nm && span_holds(a, arm.body, up) {
+                        return true;
+                    }
+                }
+            },
+            FunVal fv => {
+                for i in 0..fv.params.n {
+                    if name_text(a, src, a.params[hast::at(a, fv.params, i)].name) == nm && span_holds(a, fv.body, up) {
+                        return true;
+                    }
+                }
+            },
             VarDecl v => {
+                if a.nodes[k].end > up {
+                    continue;
+                }
                 var named = false;
                 for i in 0..v.names.n {
                     if name_text(a, src, hast::at(a, v.names, i)) == nm {
@@ -119,7 +305,7 @@ fn declared_before(a: hast::Ast&, src: const u8[:], span: const i64[:], u: i64, 
                         _ => {},
                     }
                 }
-                if b >= 0 && a.nodes[u].pos < a.nodes[b].end {
+                if b >= 0 && up < a.nodes[b].end {
                     return true;
                 }
             },
@@ -127,4 +313,123 @@ fn declared_before(a: hast::Ast&, src: const u8[:], span: const i64[:], u: i64, 
         }
     }
     return false;
+}
+
+// Whether node s holds source position p.
+fn span_holds(a: hast::Ast&, s: i64, p: i64) -> bool {
+    return s >= 0 && p >= a.nodes[s].pos && p < a.nodes[s].end;
+}
+
+// Whether a nested function that names holder `name` is called after
+// shrink sh: its call uses it (§5.1 liveness).
+// One named only through calls not checked yet that may call another
+// function (names_through's 2) is put in g.nc_dec, to be judged once every
+// body is checked (judge_nested_call), unless unsure counts as using it.
+fn nested_use(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, name: i64, from: i64, to: i64, nlo: i64, nhi: i64) -> bool {
+    return nested_last(g, a, src, sh, name, from, to, nlo, nhi, false) >= 0;
+}
+
+// Where the last such call is, or -1: a call by name or method syntax of
+// that function, or its name otherwise (a value that may run there, §7.6).
+fn nested_last(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, name: i64, from: i64, to: i64, nlo: i64, nhi: i64, unsure: bool = true) -> i64 {
+    var last = -1;
+    g.nc_n = 0;
+    // (a call shrinking through a nested function: that call too)
+    let after = if sh.op == M_CALL {
+        a.nodes[sh.node].pos
+    } else {
+        a.nodes[sh.node].end
+    };
+    for k in nlo..nhi {
+        match a.nodes[k].e {
+            DeclStmt d => {
+                let dn = a.decls[d.decl];
+                if dn.pos < from || dn.pos >= to || dn.pos < a.toks[name].pos {
+                    continue;
+                }
+                let f = fn_decl_of(a, d.decl);
+                if f.name.tok < 0 {
+                    continue;
+                }
+                // (or calls a nested function that does: its call runs it, §7.5)
+                let nt = names_through(g, a, src, d.decl, name_text(a, src, name), from, to, nlo, nhi);
+                if nt == 0 {
+                    continue;
+                }
+                let fname = name_text(a, src, f.name.tok);
+                for j in nlo..nhi {
+                    let n = a.nodes[j];
+                    if ((n.pos < after || n.pos >= a.nodes[sh.node].end) && !runs_after(g, n.pos, a.nodes[sh.node].end)) || cut_off(g, a, sh, n.pos) || n.pos >= to || (n.pos >= dn.pos && n.pos < dn.end) {
+                        continue;
+                    }
+                    let named = match n.e {
+                        Ident _ => text_of(a, src, j) == fname && g.nres[j] != R_LOCAL,
+                        Call c => match a.nodes[c.callee].e {
+                            Dot x => name_text(a, src, x.name) == fname && !ns_method(g, a, src, c.callee),
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    let rd = resolved_decl(g, j);
+                    if named && (rd < 0 || rd == d.decl) {
+                        if nt == 2 && !unsure {
+                            nc_push(g, d.decl);
+                        } else if last < 0 || runs_after(g, n.pos, last) {
+                            last = n.pos;
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return last;
+}
+
+// Puts off the error m at pos, a shrink while the variable declared at
+// token name is used only through the nested functions g.nc_dec names
+// that may call another function, until every body is checked
+// (judge_nested_call).
+// (g.nc_dec ends with the judgement's from, to, nlo and nhi)
+fn defer_nested_call(g: Prog&, pos: i64, m: const u8[:], name: i64) {
+    let n = g.nc_n - 4;
+    g.pu.push(PU_NCALL);
+    g.pu.push(10 + n);
+    g.pu.push(pos);
+    g.pu.push(g.umsg.len);
+    g.pu.push(m.len);
+    g.pu.push(name);
+    for q in n..n + 4 {
+        g.pu.push(g.nc_dec[q]);
+    }
+    for q in 0..n {
+        g.pu.push(g.nc_dec[q]);
+    }
+    g.umsg.append(m);
+    g.nc_n = 0;
+    g.nc_on = false;
+}
+
+// Adds x to the g.nc_dec list (its first g.nc_n).
+fn nc_push(g: Prog&, x: i64) {
+    if g.nc_n < g.nc_dec.len {
+        g.nc_dec[g.nc_n] = x;
+    } else {
+        g.nc_dec.push(x);
+    }
+    g.nc_n++;
+}
+
+// A put-off nested call's error (defer_nested_call), now that every body
+// is checked: if one of those functions does use the variable.
+fn judge_nested_call(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64) {
+    let name = name_text(a, src, g.pu[i + 5]);
+    for j in i + 10..i + g.pu[i + 1] {
+        if names_through(g, a, src, g.pu[j], name, g.pu[i + 6], g.pu[i + 7], g.pu[i + 8], g.pu[i + 9]) != 0 {
+            var m: u8[>..] = [];
+            m.append(g.umsg[g.pu[i + 3]..g.pu[i + 3] + g.pu[i + 4]]);
+            error(g, g.pu[i + 2], m);
+            return;
+        }
+    }
 }
