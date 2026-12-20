@@ -6,20 +6,20 @@ visibility, modulation, Y and Z sorting,
 pixel snapping and solid geometry.
 [Mixed trees](godot_mixed.md) can include plain Node, Node3D and
 WorldEnvironment parents between CanvasItems.
-Use `apply_sprite` for live Sprite2D grids, frames, flips, offsets and regions.
+`apply_sprite` edits Sprite2D grids, frames, flips, offsets and regions.
 `sprite_rect` and `is_pixel_opaque` query local bounds and texture opacity.
 CanvasLayer controls stacking, visibility, transforms and viewport following.
 Each canvas supports one visible CanvasModulate after texture sampling.
 
 [Control, ColorRect, TextureRect, NinePatchRect, ReferenceRect, Panel and separators](canvas_controls.md)
-support retained layout, clipping and live edits. [Center, margin, panel, aspect ratio, box, grid and flow
+support layout, clipping and live edits. [Center, margin, panel, aspect ratio, box, grid and flow
 containers](canvas_controls.md#containers) arrange child controls.
-No general themes, locale lookup or input.
+[Themes](canvas_themes.md) supply styles and gaps. No locale lookup or input.
 
 CanvasItemMaterial supports mix, add, subtract, multiply, premultiplied
-alpha and disabled blending. Items can inherit a parent's material.
+alpha and disabled blending. Items can inherit materials.
 [DirectionalLight2D and PointLight2D](canvas_lighting.md) support diffuse and specular lighting.
-No particle animation or custom ShaderMaterial.
+See [canvas meshes and sprite sheets](canvas_mesh.md). No custom ShaderMaterial.
 
 Polygon2D supports concavity, indexed faces, internal vertices,
 inversion, vertex colors and transformed UVs. Use
@@ -27,8 +27,7 @@ inversion, vertex colors and transformed UVs. Use
 properties into a `PolygonEdit`. Change the arrays or style and call
 `apply_polygon` with exclusive access to the scene. Face ends are
 exclusive offsets into the index array. Invalid face ranges and
-out-of-bounds indices reject the edit. Use `set_texture` to replace
-or clear the image. Edited polygons rebuild their triangles at each
+out-of-bounds indices reject the edit. `set_texture` replaces or clears the image. Edited polygons rebuild their triangles at each
 snapshot. No skeletal deformation or deferred redraw scheduling.
 
 Line2D supports open and closed strips, sharp, bevel and round
@@ -79,7 +78,7 @@ Parallax2D supports tracking, limits, autoscroll and nested repeats.
 Use `begin_scroll` and `finish_scroll` for fixed ticks under a scrolling
 ancestor. Extra geometry is limited to 128 MiB per frame.
 
-The canvas port, including containers, samplers and both shaders, is idiomatic
+The canvas port, including its shaders, is idiomatic
 Honk that matches Honk's specs.
 Loading uses `TransformMath` for trig and square roots,
 `ColorMath` for powers and cube roots and
@@ -101,15 +100,15 @@ CanvasTexture overrides either per draw. Each base pair keeps its first
 sampler until a normal or specular image changes. Wrappers nested via
 atlases draw white. No cache eviction.
 
-One [Vulkan](graphics.md) pass per frame. Adjacent items with matching
+One [Vulkan](graphics.md) pass per frame. Adjacent items with equal
 blend and clip share an indexed draw. Both stages read 84 bytes
 through `gpu::Uniform`. Layer transforms, modulation, lights
 and texture pixels use `gpu::ReadStorage<f32[4]>` at set 0, binding 3.
 
 `tscn::Resources` loads format-3 scenes, external PackedScenes and PNGs.
 Gradient, Curve, GradientTexture1D/2D, AtlasTexture, CanvasTexture, SpriteFrames,
-CanvasItemMaterial, StyleBoxLine and StyleBoxEmpty can be embedded or in `.tres` files.
-Tested `resource_name` types include strings, StringName, numbers, bool and null.
+CanvasItemMaterial, StyleBoxTexture, StyleBoxFlat, StyleBoxLine and StyleBoxEmpty load inline or from `.tres`.
+Tests cover `resource_name` strings, StringName, numbers, bool and null.
 `Fs` reads normalized project and relative paths. Non-interlaced
 8-bit PNGs support grayscale, RGB, indexed, grayscale-alpha and RGBA,
 all five filters and transparency. RGBA8 uses default alpha edge repair.
@@ -117,11 +116,10 @@ Gamma values other than 45455, escaped node names, scripts, other resources,
 binary formats, custom imports, general node lifecycle, mipmaps and text
 are unsupported. See [3D scenes and mesh rendering](godot_3d.md).
 
-The [fingerprinter](../../ports/godot/fingerprint.py) matches GPU names
-with Godot mobile and compares four world points (local for CanvasLayer)
-and exact 32×32 RGBA8 frames. 135 playback records cover clip, frame,
+The [fingerprinter](../../ports/godot/fingerprint.py) matches GPU names,
+four world points (local for CanvasLayer) and exact 32×32 RGBA8 frames. 135 playback records cover clip, frame,
 progress, speed, playing flag and signals at 125 ms ticks and between edits.
-17,093 camera records track selection,
+21,877 camera records track selection,
 canvas transform, center and four screen points after scrolling,
 including 598 lighting, 258 sprite edit, 120 material, 325 layer, 644 polygon, 840 gradient
 texture and 1,808 line frames (420 gradient, 540 curve and 428 live edit frames).
@@ -133,8 +131,8 @@ endpoints unwritten. These traces use direct sampling for empty curves
 and zero stroke width between clearing and inserting. Honk bakes zeros.
 284 polygon frames compare 668 records of contours, UVs, colors,
 faces, texture identity within the scene and style properties.
-9,372 layout traces include 243 clipping, 2,879 TextureRect, 280 NinePatchRect
-and 2,218 container probes. The 31,918 records track positions, sizes, directions,
+13,164 layout traces include 243 clipping, 2,879 TextureRect, 280 NinePatchRect
+and 2,218 container probes. The 50,094 records track positions, sizes, directions,
 combined pivots, anchors and offsets. 120 frames cover 108 resource name queries.
 224 frames compare 1,405 sprite bounds and 1,438,720 opacity queries.
 553 frames compare 5,194 sampler records and 609 channel records.
@@ -143,12 +141,12 @@ combined pivots, anchors and offsets. 120 frames cover 108 resource name queries
 and processing state. 523 frames combine controls and parallax, including
 277 with a camera on a Control. [Edits](../../ports/godot/README.md#checks) use initial depth-first order.
 
-All 17,539 frames from 1,940 scenes matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
-`-O1` and `-O2`. Vertex snapping approximates fused mobile operations
-with compensated binary32 dot products. Rounding order and extreme
+Both projects (22,323 frames, 2,511 scenes) matched Godot 4.7.2 (ed1daf0bf) at `-O0`,
+`-O1` and `-O2`. Vertex transforms approximate fused mobile operations
+with compensated f32 dot products. Rounding order and extreme
 scales can change coverage near half pixels. Outside this corpus, two
 successive multiply overlays on Iris Xe produced green 3 instead of 2
-on some pixels. The comparison still requires exact bytes.
+on some pixels. Comparison requires exact bytes.
 
 48 nearest grids check 49,152 clamp, repeat and mirror samples.
 Ten linear grids check 10,240 mirrored tile and tinted ramp samples.
@@ -160,7 +158,7 @@ and the filtered RGBA8 sample to 16 bits per channel before tinting.
 HDR filtering uses a shared exponent and compensated sums. Other devices,
 UV boundaries and rounding ties can differ.
 
-| Adapter | Frame stream SHA-256 |
+| Adapter | Default project SHA-256 |
 | --- | --- |
-| Intel Iris Xe | `a7d1f3d3caf93774d345cc821efef1e6aa54ea16e597e6c6eab414a4a627aa88` |
-| NVIDIA RTX 4090 Laptop | `3a8c1adfe812c137c94b02543396cb6d07f227b37bf1c1a839bccd32d698d7cd` |
+| Intel Iris Xe | `c0f18253ab90504254480bffaefa068e506a2e0a5ee8551e23b4f85d41633a36` |
+| NVIDIA RTX 4090 Laptop | `80a2fdcbf60d5b820104d7c776351428e1a1750c5ddb5de2c2a741a866e9db24` |
