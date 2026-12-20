@@ -11,9 +11,11 @@
    global's address through gs_corr_global.
 
    A record is a tag byte and then numbers of 8 bytes, the low first, and
-   bytes:
-     g key addr               an atomic global's key and address
-     w                        gs_atomic_written: a write begins
+   bytes, written to the log by one write(2), so that one written where
+   another thread's is under way, or from a signal handler, is whole:
+     g key addr name          an atomic global's key, address and name
+     w name                   gs_atomic_written: a write to the atomic
+                              of that name begins
      l addr size value        gs_atomic_load read value
      c addr size value ok     gs_atomic_cas stored value where ok
      h name text a0           a host call: its runtime name, the text it
@@ -21,8 +23,11 @@
      f name a0 file line err  a failure's runtime call, its first number,
                               its place, and the bytes the program had
                               written to standard error
+     r                        after an f, the program went on: a call of
+                              the runtime's regions (gs_catch_end, ...)
      x code err               gs_exit
-     e err                    the program returned from main
+     q code err               _exit, _Exit or exit: the process ends
+     e err                    the process ends by exit (main returned)
    where name, text and file are a length and then the bytes. */
 #define _POSIX_C_SOURCE 200809L
 #include <fcntl.h>
@@ -39,42 +44,79 @@ static pthread_mutex_t corr_lock = PTHREAD_MUTEX_INITIALIZER;
 static int corr_fd = -1;
 static int64_t corr_err;   /* the bytes written to standard error */
 static int64_t corr_time, corr_mono;
+static int corr_pending;   /* an f is the last record */
 
-static void corr_put(const void *p, size_t n) {
-    const uint8_t *b = (const uint8_t *)p;
+/* A record under way: its bytes, in small or else on the heap. */
+typedef struct { uint8_t small[256]; uint8_t *p; size_t n, cap; } corr_rec;
+
+static void corr_open(void) {
+    if (corr_fd < 0) corr_fd = open("corr.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (corr_fd < 0) _exit(121);
+}
+
+static void corr_put(corr_rec *r, const void *p, size_t n) {
+    if (r->n + n > r->cap) {
+        size_t cap = 2 * (r->n + n);
+        uint8_t *q = (uint8_t *)malloc(cap);
+        if (!q) _exit(121);
+        memcpy(q, r->p, r->n);
+        if (r->p != r->small) free(r->p);
+        r->p = q;
+        r->cap = cap;
+    }
+    memcpy(r->p + r->n, p, n);
+    r->n += n;
+}
+
+static void corr_begin(corr_rec *r, char t) {
+    r->p = r->small;
+    r->n = 0;
+    r->cap = sizeof r->small;
+    corr_put(r, &t, 1);
+}
+
+/* The record, written by one write(2) (O_APPEND), and freed. */
+static void corr_end(corr_rec *r) {
+    const uint8_t *b = r->p;
+    size_t n = r->n;
+    corr_open();
     while (n > 0) {
-        ssize_t k;
-        if (corr_fd < 0) corr_fd = open("corr.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
-        if (corr_fd < 0) _exit(121);
-        k = write(corr_fd, b, n);
+        ssize_t k = write(corr_fd, b, n);
         if (k <= 0) _exit(121);
         b += k;
         n -= (size_t)k;
     }
+    if (r->p != r->small) free(r->p);
 }
 
-static void corr_tag(char t) { corr_put(&t, 1); }
-
-static void corr_num(uint64_t v) {
+static void corr_num(corr_rec *r, uint64_t v) {
     uint8_t b[8];
     int i;
     for (i = 0; i < 8; i++) b[i] = (uint8_t)(v >> (8 * i));
-    corr_put(b, 8);
+    corr_put(r, b, 8);
 }
 
-static void corr_bytes(const void *p, int64_t n) {
-    corr_num((uint64_t)n);
-    if (n > 0) corr_put(p, (size_t)n);
+static void corr_bytes(corr_rec *r, const void *p, int64_t n) {
+    corr_num(r, (uint64_t)n);
+    if (n > 0) corr_put(r, p, (size_t)n);
 }
 
-static void corr_str(const char *s) { corr_bytes(s, s ? (int64_t)strlen(s) : 0); }
+static void corr_str(corr_rec *r, const char *s) { corr_bytes(r, s, s ? (int64_t)strlen(s) : 0); }
+
+/* A record of the lock's holder, and then no f is the last. */
+static void corr_done(corr_rec *r) {
+    corr_end(r);
+    corr_pending = 0;
+}
 
 static void corr_host(const char *name, const void *text, int64_t n, uint64_t a0) {
     pthread_mutex_lock(&corr_lock);
-    corr_tag('h');
-    corr_str(name);
-    corr_bytes(text, n);
-    corr_num(a0);
+    corr_rec r;
+    corr_begin(&r, 'h');
+    corr_str(&r, name);
+    corr_bytes(&r, text, n);
+    corr_num(&r, a0);
+    corr_done(&r);
     pthread_mutex_unlock(&corr_lock);
 }
 
@@ -82,56 +124,148 @@ static uint64_t corr_mask(int64_t size, uint64_t v) {
     return size >= 8 ? v : v & ((UINT64_C(1) << (8 * size)) - 1);
 }
 
-void gs_corr_global(uint64_t key, const void *p);
-void gs_corr_written(void);
+void gs_corr_global(uint64_t key, const void *p, const char *name);
+void gs_corr_written(const uint8_t *name, int64_t len);
 uint64_t gs_corr_load(const void *p, int64_t size, uint64_t v);
 int gs_corr_cas(const void *p, int64_t size, uint64_t v, int ok);
 
-void gs_corr_global(uint64_t key, const void *p) {
+void gs_corr_global(uint64_t key, const void *p, const char *name) {
     pthread_mutex_lock(&corr_lock);
-    corr_tag('g');
-    corr_num(key);
-    corr_num((uint64_t)(uintptr_t)p);
+    corr_rec r;
+    corr_begin(&r, 'g');
+    corr_num(&r, key);
+    corr_num(&r, (uint64_t)(uintptr_t)p);
+    corr_str(&r, name);
+    corr_done(&r);
     pthread_mutex_unlock(&corr_lock);
 }
 
-void gs_corr_written(void) {
+void gs_corr_written(const uint8_t *name, int64_t len) {
     pthread_mutex_lock(&corr_lock);
-    corr_tag('w');
+    corr_rec r;
+    corr_begin(&r, 'w');
+    corr_bytes(&r, name, len);
+    corr_done(&r);
     pthread_mutex_unlock(&corr_lock);
 }
 
 uint64_t gs_corr_load(const void *p, int64_t size, uint64_t v) {
     pthread_mutex_lock(&corr_lock);
-    corr_tag('l');
-    corr_num((uint64_t)(uintptr_t)p);
-    corr_num((uint64_t)size);
-    corr_num(corr_mask(size, v));
+    corr_rec r;
+    corr_begin(&r, 'l');
+    corr_num(&r, (uint64_t)(uintptr_t)p);
+    corr_num(&r, (uint64_t)size);
+    corr_num(&r, corr_mask(size, v));
+    corr_done(&r);
     pthread_mutex_unlock(&corr_lock);
     return v;
 }
 
 int gs_corr_cas(const void *p, int64_t size, uint64_t v, int ok) {
     pthread_mutex_lock(&corr_lock);
-    corr_tag('c');
-    corr_num((uint64_t)(uintptr_t)p);
-    corr_num((uint64_t)size);
-    corr_num(corr_mask(size, v));
-    corr_num(ok ? 1 : 0);
+    corr_rec r;
+    corr_begin(&r, 'c');
+    corr_num(&r, (uint64_t)(uintptr_t)p);
+    corr_num(&r, (uint64_t)size);
+    corr_num(&r, corr_mask(size, v));
+    corr_num(&r, ok ? 1 : 0);
+    corr_done(&r);
     pthread_mutex_unlock(&corr_lock);
     return ok;
 }
 
 static void corr_returned(void) {
     pthread_mutex_lock(&corr_lock);
-    corr_tag('e');
-    corr_num((uint64_t)corr_err);
+    corr_rec r;
+    corr_begin(&r, 'e');
+    corr_num(&r, (uint64_t)corr_err);
+    corr_done(&r);
     pthread_mutex_unlock(&corr_lock);
 }
 
 static void corr_start(void) __attribute__((constructor));
 static void corr_start(void) {
+    corr_open();
     atexit(corr_returned);
+}
+
+/* The process's end, from wherever it comes: the runtime's _Exit
+   (gs_end), its _exit (a guard page's fault, in a signal handler; gs_panic)
+   or an exit. No lock: the holder may be the thread the signal stopped;
+   the record is whole all the same (corr_end). */
+static void corr_quit(int code) {
+    uint8_t b[17];
+    int i;
+    uint64_t v = (uint64_t)(int64_t)code, e = (uint64_t)corr_err;
+    b[0] = 'q';
+    for (i = 0; i < 8; i++) b[1 + i] = (uint8_t)(v >> (8 * i));
+    for (i = 0; i < 8; i++) b[9 + i] = (uint8_t)(e >> (8 * i));
+    if (corr_fd >= 0) {
+        ssize_t k = write(corr_fd, b, sizeof b);
+        (void)k;
+    }
+}
+
+void __real__exit(int code);
+void __wrap__exit(int code);
+void __wrap__exit(int code) {
+    corr_quit(code);
+    __real__exit(code);
+}
+
+void __real__Exit(int code);
+void __wrap__Exit(int code);
+void __wrap__Exit(int code) {
+    corr_quit(code);
+    __real__Exit(code);
+}
+
+void __real_exit(int code);
+void __wrap_exit(int code);
+void __wrap_exit(int code) {
+    corr_quit(code);
+    __real_exit(code);
+}
+
+/* The program goes on after a failure a region took: an r, so that the f
+   is not the last record where the run ends later by another way. */
+static void corr_went_on(void) {
+    if (!__atomic_load_n(&corr_pending, __ATOMIC_SEQ_CST)) return;
+    pthread_mutex_lock(&corr_lock);
+    if (corr_pending) {
+        corr_rec r;
+        corr_begin(&r, 'r');
+        corr_done(&r);
+    }
+    pthread_mutex_unlock(&corr_lock);
+}
+
+void __real_gs_catch_end(int64_t depth);
+void __wrap_gs_catch_end(int64_t depth);
+void __wrap_gs_catch_end(int64_t depth) {
+    corr_went_on();
+    __real_gs_catch_end(depth);
+}
+
+int64_t __real_gs_caught_kind(void);
+int64_t __wrap_gs_caught_kind(void);
+int64_t __wrap_gs_caught_kind(void) {
+    corr_went_on();
+    return __real_gs_caught_kind();
+}
+
+int64_t __real_gs_catch_depth(void);
+int64_t __wrap_gs_catch_depth(void);
+int64_t __wrap_gs_catch_depth(void) {
+    corr_went_on();
+    return __real_gs_catch_depth();
+}
+
+void *__real_gs_catch_push(int check);
+void *__wrap_gs_catch_push(int check);
+void *__wrap_gs_catch_push(int check) {
+    corr_went_on();
+    return __real_gs_catch_push(check);
 }
 
 /* Writes and flushes, passed on. */
@@ -299,12 +433,15 @@ int64_t __wrap_gs_os_run(sl_u8 argv, int64_t argc, sl_u8 input, gs_rref out, gs_
 /* How the run ends: an exit, and the failures no handler may take. */
 static void corr_fail(const char *name, uint64_t a0, const char *file, int line) {
     pthread_mutex_lock(&corr_lock);
-    corr_tag('f');
-    corr_str(name);
-    corr_num(a0);
-    corr_str(file);
-    corr_num((uint64_t)(int64_t)line);
-    corr_num((uint64_t)corr_err);
+    corr_rec r;
+    corr_begin(&r, 'f');
+    corr_str(&r, name);
+    corr_num(&r, a0);
+    corr_str(&r, file);
+    corr_num(&r, (uint64_t)(int64_t)line);
+    corr_num(&r, (uint64_t)corr_err);
+    corr_done(&r);
+    corr_pending = 1;
     pthread_mutex_unlock(&corr_lock);
 }
 
@@ -312,9 +449,11 @@ void __real_gs_exit(int64_t code);
 void __wrap_gs_exit(int64_t code);
 void __wrap_gs_exit(int64_t code) {
     pthread_mutex_lock(&corr_lock);
-    corr_tag('x');
-    corr_num((uint64_t)code);
-    corr_num((uint64_t)corr_err);
+    corr_rec r;
+    corr_begin(&r, 'x');
+    corr_num(&r, (uint64_t)code);
+    corr_num(&r, (uint64_t)corr_err);
+    corr_done(&r);
     pthread_mutex_unlock(&corr_lock);
     __real_gs_exit(code);
 }
