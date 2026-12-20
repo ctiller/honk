@@ -1,0 +1,453 @@
+// The places a pool member's local alias may name where it is used
+// (effects §3.7, language §3.8): what pool_roots compares.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .expr;
+import .dwalk;
+
+// A set of places is a mask: bit i for handler parameter scope hbase + i,
+// REACH_ANY for a place not known, and REACH_LATE for one a nested
+// function, block literal, inline handler's member or deferred statement
+// may rebind the alias to whenever it runs, which no rebind replaces.
+// Within a loop's walk (reach_loop), REACH_HEAD stands for the places at
+// the loop's head, and REACH_HEAD_LATE for REACH_LATE if they hold it.
+let REACH_ANY: i64 = 1 << 62;
+let REACH_LATE: i64 = 1 << 61;
+let REACH_HEAD: i64 = 1 << 60;
+let REACH_HEAD_LATE: i64 = 1 << 59;
+let REACH_PLACES: i64 = 59;   // (the handler parameters a bit stands for)
+
+// The places value v (in a pool member's body: ns[0], pool_tree's nodes
+// ns with their parents ps) names: a handler parameter, through `&` and
+// through a local alias, the places of each of its bindings reaching v
+// (reach_walk), each found by the declaration in scope there. Each is
+// found once per body (g.pm_keys from g.pm_base). Aliases rebound to each
+// other are found together, in rounds: one wanted while it is being found
+// gives what it has so far (none at first), and the rounds go on until
+// none grows.
+fn place_mask(g: Prog&, a: hast::Ast&, src: const u8[:], ns: i64[>..]&, ps: i64[>..]&, v: i64, depth: i64) -> i64 {
+    if v < 0 || depth > 64 {
+        return REACH_ANY;
+    }
+    var at = -1;
+    for i in g.pm_base..g.pm_masks.len {
+        if g.pm_keys[2 * i] == ns[0] && g.pm_keys[2 * i + 1] == v {
+            at = i;
+            break;
+        }
+    }
+    if at >= 0 && (g.pm_round[at] == PM_FOUND || g.pm_round[at] == g.pm_rounds) {
+        if g.pm_busy[at] {
+            g.pm_cycle = true;
+        }
+        return g.pm_masks[at];
+    }
+    if at < 0 {
+        at = g.pm_masks.len;
+        g.pm_keys.push(ns[0]);
+        g.pm_keys.push(v);
+        g.pm_masks.push(0);
+        g.pm_round.push(-2);
+        g.pm_busy.push(false);
+    }
+    if g.pm_active > 0 {
+        return find_places(g, a, src, ns, ps, at, depth);
+    }
+    for _ in 0..64 {
+        g.pm_rounds++;
+        g.pm_cycle = false;
+        g.pm_grew = false;
+        find_places(g, a, src, ns, ps, at, depth);
+        if !g.pm_cycle || !g.pm_grew {
+            settle_places(g, -1);
+            return g.pm_masks[at];
+        }
+    }
+    settle_places(g, REACH_ANY);
+    return REACH_ANY;
+}
+
+// Round g.pm_rounds's places of entry at (place_mask), joined with those
+// it had.
+fn find_places(g: Prog&, a: hast::Ast&, src: const u8[:], ns: i64[>..]&, ps: i64[>..]&, at: i64, depth: i64) -> i64 {
+    g.pm_round[at] = g.pm_rounds;
+    g.pm_busy[at] = true;
+    g.pm_active++;
+    let m = places_of(g, a, src, ns, ps, g.pm_keys[2 * at + 1], depth) | g.pm_masks[at];
+    g.pm_active--;
+    g.pm_busy[at] = false;
+    if m != g.pm_masks[at] {
+        g.pm_grew = true;
+        g.pm_masks[at] = m;
+    }
+    return m;
+}
+
+// The entries still being found are found: their places, or not known if
+// any (not -1).
+fn settle_places(g: Prog&, any: i64) {
+    for i in g.pm_base..g.pm_masks.len {
+        if g.pm_round[i] != PM_FOUND {
+            g.pm_round[i] = PM_FOUND;
+            if any >= 0 {
+                g.pm_masks[i] = any;
+            }
+        }
+    }
+}
+
+let PM_FOUND: i64 = -1;   // (a pm_round: found, in no round)
+
+// place_mask's places of v, found.
+fn places_of(g: Prog&, a: hast::Ast&, src: const u8[:], ns: i64[>..]&, ps: i64[>..]&, v: i64, depth: i64) -> i64 {
+    var e = v;
+    match a.nodes[e].e {
+        Unary u => {
+            if u.op == htok::Kind.BitAnd {
+                e = u.expr;
+            }
+        },
+        _ => {},
+    }
+    var tok = -1;
+    match a.nodes[e].e {
+        Ident i => {
+            if i.name.parts == 1 && !i.name.global {
+                tok = i.name.tok;
+            }
+        },
+        _ => {},
+    }
+    if tok < 0 {
+        return REACH_ANY;
+    }
+    let init = binding_at(a, src, ns, ps, e, tok);
+    if init == -2 {
+        return REACH_ANY;
+    }
+    if init == -1 {
+        let k = lookup(g, a, src, tok);
+        return if k >= g.hbase && k < g.hscope && k - g.hbase < REACH_PLACES {
+            1 << (k - g.hbase)
+        } else {
+            REACH_ANY
+        };
+    }
+    let after, brk, cont, found = reach_walk(g, a, src, ns, ps, init, e, name_text(a, src, tok), depth + 1, ns[0], 0);
+    return found;
+}
+
+// Walk node x of the body, reached with the places st the local nm (whose
+// declaration's initializer is init) may name: the places after it (none
+// if control does not go on past it), those its `break`s leave with,
+// those its `continue`s go back with, and those at use. A `.=` rebinds it
+// (language §3.8); `=` writes through it. Branches join; a loop's body is
+// walked once (reach_loop).
+fn reach_walk(g: Prog&, a: hast::Ast&, src: const u8[:], ns: i64[>..]&, ps: i64[>..]&, init: i64, use: i64, nm: const u8[:], depth: i64, x: i64, st: i64) -> i64, i64, i64, i64 {
+    if x < 0 {
+        return st, 0, 0, 0;
+    }
+    if x == use {
+        return st, 0, 0, st;
+    }
+    var s = st;
+    var brk = 0;
+    var cont = 0;
+    var found = 0;
+    match a.nodes[x].e {
+        If c => {
+            let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, init, use, nm, depth, c.cond, s);
+            let s2, b2, c2, f2 = reach_walk(g, a, src, ns, ps, init, use, nm, depth, c.then_b, s1);
+            let s3, b3, c3, f3 = reach_walk(g, a, src, ns, ps, init, use, nm, depth, c.else_b, s1);
+            return s2 | s3, b1 | b2 | b3, c1 | c2 | c3, f1 | f2 | f3;
+        },
+        Match m => {
+            let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, init, use, nm, depth, m.scrutinee, s);
+            s = 0;
+            brk = b1;
+            cont = c1;
+            found = f1;
+            for i in 0..m.arms.n {
+                let s2, b2, c2, f2 = reach_walk(g, a, src, ns, ps, init, use, nm, depth, a.arms[hast::at(a, m.arms, i)].body, s1);
+                s = s | s2;
+                brk = brk | b2;
+                cont = cont | c2;
+                found = found | f2;
+            }
+            return s, brk, cont, found;
+        },
+        While w => {
+            let s1, f1 = reach_loop(g, a, src, ns, ps, init, use, nm, depth, w.cond, w.body, s, true);
+            return s1, 0, 0, f1;
+        },
+        Loop l => {
+            let s1, f1 = reach_loop(g, a, src, ns, ps, init, use, nm, depth, -1, l.body, s, false);
+            return s1, 0, 0, f1;
+        },
+        For f => {
+            let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, init, use, nm, depth, f.iter, s);
+            let s2, f2 = reach_loop(g, a, src, ns, ps, init, use, nm, depth, -1, f.body, s1, true);
+            return s2, b1, c1, f1 | f2;
+        },
+        ConstFor c => {
+            // (its copies, any number of them, one after another)
+            let s1, f1 = reach_loop(g, a, src, ns, ps, init, use, nm, depth, -1, c.body, s, true);
+            return s1, 0, 0, f1;
+        },
+        Block b => {
+            for i in 0..b.stmts.n + 1 {
+                let k = if i < b.stmts.n {
+                    hast::at(a, b.stmts, i)
+                } else {
+                    b.tail
+                };
+                let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, init, use, nm, depth, k, s);
+                s = s1;
+                brk = brk | b1;
+                cont = cont | c1;
+                found = found | f1;
+            }
+            // (a `block`'s own breaks leave it)
+            if b.keyword {
+                return s | brk, 0, cont, found;
+            }
+            return s, brk, cont, found;
+        },
+        Break b => {
+            let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, init, use, nm, depth, b.val, s);
+            return 0, b1 | s1, c1, f1;
+        },
+        Continue => {
+            return 0, 0, s, 0;
+        },
+        Return r => {
+            for i in 0..r.vals.n {
+                let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, init, use, nm, depth, hast::at(a, r.vals, i), s);
+                s = s1;
+                brk = brk | b1;
+                cont = cont | c1;
+                found = found | f1;
+            }
+            return 0, brk, cont, found;
+        },
+        Binary b => {
+            let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, init, use, nm, depth, b.lhs, s);
+            let s2, b2, c2, f2 = reach_walk(g, a, src, ns, ps, init, use, nm, depth, b.rhs, s1);
+            // (`&&` and `||` may not evaluate their right)
+            let after = if b.op == htok::Kind.AndAnd || b.op == htok::Kind.OrOr {
+                s1 | s2
+            } else {
+                s2
+            };
+            return after, b1 | b2, c1 | c2, f1 | f2;
+        },
+        Guard c => {
+            let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, init, use, nm, depth, c.cond, s);
+            let s2, b2, c2, f2 = reach_walk(g, a, src, ns, ps, init, use, nm, depth, c.else_b, s1);
+            return s1 | s2, b1 | b2, c1 | c2, f1 | f2;
+        },
+        Defer _ => {
+            return s | late(g, a, src, x, nm), 0, 0, 0;
+        },
+        FunVal _ => {
+            return s | late(g, a, src, x, nm), 0, 0, 0;
+        },
+        DeclStmt _ => {
+            return s | late(g, a, src, x, nm), 0, 0, 0;
+        },
+        With w => {
+            for i in 0..w.members.n {
+                s = s | late(g, a, src, fn_decl_of(a, hast::at(a, w.members, i)).body, nm);
+            }
+            for i in 0..w.args.n + 1 {
+                let k = if i < w.args.n {
+                    hast::at(a, w.args, i)
+                } else {
+                    w.body
+                };
+                let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, init, use, nm, depth, k, s);
+                s = s1;
+                brk = brk | b1;
+                cont = cont | c1;
+                found = found | f1;
+            }
+            return s, brk, cont, found;
+        },
+        VarDecl v => {
+            for i in 0..v.inits.n {
+                let k = hast::at(a, v.inits, i);
+                let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, init, use, nm, depth, k, s);
+                s = s1;
+                brk = brk | b1;
+                cont = cont | c1;
+                found = found | f1;
+                if k == init {
+                    s = place_mask(g, a, src, ns, ps, k, depth) | late_part(s);
+                }
+            }
+            return s, brk, cont, found;
+        },
+        Assign t => {
+            for i in 0..t.rhs.n + t.lhs.n {
+                let k = if i < t.rhs.n {
+                    hast::at(a, t.rhs, i)
+                } else {
+                    hast::at(a, t.lhs, i - t.rhs.n)
+                };
+                if i >= t.rhs.n && t.op == htok::Kind.DotAssign && names_local(a, src, ns, ps, k, nm, init) {
+                    s = rebound(g, a, src, ns, ps, t.lhs, t.rhs, i - t.rhs.n, depth) | late_part(s);
+                } else {
+                    let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, init, use, nm, depth, k, s);
+                    s = s1;
+                    brk = brk | b1;
+                    cont = cont | c1;
+                    found = found | f1;
+                }
+            }
+            return s, brk, cont, found;
+        },
+        _ => {},
+    }
+    var i = 0;
+    while true {
+        let k = kid_at(g, a, x, i);
+        if k == -2 {
+            break;
+        }
+        let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, init, use, nm, depth, k, s);
+        s = s1;
+        brk = brk | b1;
+        cont = cont | c1;
+        found = found | f1;
+        i++;
+    }
+    return s, brk, cont, found;
+}
+
+// A loop (reach_walk) entered with the places st, its condition cond (-1
+// if none) and body, which may stop at its head if ends: the places after
+// it and those reaching use within it. Its condition and body are walked
+// once, from REACH_HEAD: the places at its head are st joined with those
+// its body's end and `continue`s carry back there, and it is left with
+// its `break`s' places and, if ends, those at its head.
+fn reach_loop(g: Prog&, a: hast::Ast&, src: const u8[:], ns: i64[>..]&, ps: i64[>..]&, init: i64, use: i64, nm: const u8[:], depth: i64, cond: i64, body: i64, st: i64, ends: bool) -> i64, i64 {
+    let s1, b1, c1, f1 = reach_walk(g, a, src, ns, ps, init, use, nm, depth, cond, REACH_HEAD);
+    let s2, b2, c2, f2 = reach_walk(g, a, src, ns, ps, init, use, nm, depth, body, s1);
+    let head = st | ((s2 | c1 | c2) & ~(REACH_HEAD | REACH_HEAD_LATE));
+    let out = if ends {
+        b1 | b2 | s1
+    } else {
+        b1 | b2
+    };
+    return at_head(out, head), at_head(f1 | f2, head);
+}
+
+// The places m, REACH_HEAD in it standing for head.
+fn at_head(m: i64, head: i64) -> i64 {
+    var r = m & ~(REACH_HEAD | REACH_HEAD_LATE);
+    if (m & REACH_HEAD) != 0 {
+        r = r | head;
+    }
+    if (m & REACH_HEAD_LATE) != 0 {
+        r = r | late_part(head);
+    }
+    return r;
+}
+
+// What of the places s no rebind replaces: REACH_LATE, and that of the
+// places at a loop's head.
+fn late_part(s: i64) -> i64 {
+    return if (s & (REACH_HEAD | REACH_HEAD_LATE)) != 0 {
+        (s & REACH_LATE) | REACH_HEAD_LATE
+    } else {
+        s & REACH_LATE
+    };
+}
+
+// The places `.=` target j of lhs is rebound to (not known if no value is
+// paired with it).
+fn rebound(g: Prog&, a: hast::Ast&, src: const u8[:], ns: i64[>..]&, ps: i64[>..]&, lhs: hast::List, rhs: hast::List, j: i64, depth: i64) -> i64 {
+    if lhs.n != rhs.n {
+        return REACH_ANY;
+    }
+    return place_mask(g, a, src, ns, ps, hast::at(a, rhs, j), depth);
+}
+
+// REACH_LATE if x, a nested function, block literal, member body or
+// deferred statement, rebinds a name nm, else none.
+fn late(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64, nm: const u8[:]) -> i64 {
+    return if rebinds_name(g, a, src, x, nm) {
+        REACH_LATE
+    } else {
+        0
+    };
+}
+
+// Whether x rebinds a name nm with `.=` anywhere, nested functions and
+// inline handlers' members included.
+fn rebinds_name(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64, nm: const u8[:]) -> bool {
+    if x < 0 {
+        return false;
+    }
+    match a.nodes[x].e {
+        Assign s => {
+            if s.op == htok::Kind.DotAssign {
+                for j in 0..s.lhs.n {
+                    match a.nodes[hast::at(a, s.lhs, j)].e {
+                        Ident i => {
+                            if name_text(a, src, i.name.tok) == nm {
+                                return true;
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        },
+        With w => {
+            for i in 0..w.members.n {
+                if rebinds_name(g, a, src, fn_decl_of(a, hast::at(a, w.members, i)).body, nm) {
+                    return true;
+                }
+            }
+        },
+        _ => {},
+    }
+    var i = 0;
+    while true {
+        let k = kid_at(g, a, x, i);
+        if k == -2 {
+            return false;
+        }
+        if rebinds_name(g, a, src, k, nm) {
+            return true;
+        }
+        i++;
+    }
+    return false;
+}
+
+// Node x's i-th kid (node_kids, -1 for none there), -2 past the last.
+fn kid_at(g: Prog&, a: hast::Ast&, x: i64, i: i64) -> i64 {
+    var kids: i64[>..<] = [];
+    node_kids(g, a, x, kids);
+    return if i < kids.len {
+        kids[i]
+    } else {
+        -2
+    };
+}
+
+// Whether node l (an assignment's target) names the local nm whose
+// declaration's initializer is init.
+fn names_local(a: hast::Ast&, src: const u8[:], ns: i64[>..]&, ps: i64[>..]&, l: i64, nm: const u8[:], init: i64) -> bool {
+    match a.nodes[l].e {
+        Ident i => {
+            return i.name.parts == 1 && !i.name.global && name_text(a, src, i.name.tok) == nm && binding_at(a, src, ns, ps, l, i.name.tok) == init;
+        },
+        _ => {},
+    }
+    return false;
+}
