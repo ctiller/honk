@@ -8,9 +8,8 @@ uses throughout the function", "selecting the narrowest ADT shape
 to `Shape` ... when ... passed to a `Shape` ... consumer" and to `Shape..`
 when "a `Shape..` consumer requires variable mode".
 
-`tests/codegen/adt_adaptation.honk` expects one local to keep its
-variant's type although it is given, by value and without `copy`, where
-each goes:
+`tests/codegen/adt_adaptation.honk` expects a local to keep its
+variant's type, given by value where each goes:
 
 ```honk
 let c = Shape.Circle { r: 1 };
@@ -21,8 +20,7 @@ let cs: Shape.Circle[2] = [c, circle(8)];
 
 Were `c` a `Shape..`, each of these uses would be an error (§4.1, §8.2).
 
-What a program prints can depend on it, where the consumer takes a
-reference:
+Output can depend on it when the consumer takes a reference:
 
 ```honk
 fn bump(s: Shape..&) { ... }      // writes the payload
@@ -32,16 +30,14 @@ bump(j);
 print(f"{c}");
 ```
 
-honki copies. honkc rejects the program: it takes `j` to be a `Shape..`
-once a `Shape..&` is made of it, and refuses each use of `j` that a
-`Shape..` does not allow or gives another meaning.
+honki copies. honkc takes `j` to be a `Shape..` once a `Shape..&` is
+made of it, and refuses the uses a `Shape..` does not allow.
 
 Question: which uses of a local widen it?
 
 `honki/tests/typing/variant_field_moves.honk` lends such a local where an
 `L&` goes (`var v = L.B { y: 0 }; set_b(v); set_c(v);`, the second
-writing an `L.C`) and expects it to be an `L` ("an unannotated local lent
-as one, so of the enum's type (§4.4)"); honkc now does the same. Yet
+writing an `L.C`) and expects it to be an `L` (§4.4); honkc agrees. Yet
 assigning another variant to it (`var v = L.B { y: 0 }; v = L.C { ... };`),
 an assignment §4.4 names among the uses, is refused by both honki and
 honkc: "expected a value of type L.B, got L.C".
