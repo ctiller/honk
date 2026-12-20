@@ -7,3 +7,6 @@ A handler member may restate its member's generics, and what it writes must
 match the capability's exactly (effects §3.1). The rejects restate a generic
 under another name and restate one more than the member has; the accepted
 program restates the generic as written and calls it by that name.
+
+The restatement also keeps each generic's kind (braced or plain) and its
+bound; the rejects for those say which differs.
