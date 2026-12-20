@@ -268,7 +268,7 @@ impl<'a> TypeCheck<'a> {
                         .iter()
                         .any(|a| a.root.is_some_and(|rt| !self.outlives_frame(rt, tf_idx)))
                     {
-                        self.error(r, "a long-distance return may only carry references to globals or static data");
+                        self.error(r, "a reference carried by a long-distance return outlives the variable owning its target");
                     }
                 }
             }
