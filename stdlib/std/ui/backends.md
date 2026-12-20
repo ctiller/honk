@@ -23,8 +23,14 @@ the [canvas client](chrome.html), receives one 36-byte event and replies
 with one frame. The transport decides where to listen. A browser window
 uses its viewport size. A Windows window starts at the requested outer size.
 
-After open, defer close. Each next event except Close or Error needs one
-complete begin/present pair. Use input and run the layout to get actions,
+Windows can return a Tick on idle. Set `WindowsState.tick_ms` to 1..120
+for the queue wait in milliseconds (larger values clamp to 120). Zero
+disables ticks. Measure elapsed time through Clock across all events,
+since input may keep the queue busy.
+
+After open, defer close. A Tick allows skipping paint. Each other event
+except Close or Error needs one complete begin/present pair.
+Use input and run the layout to get actions,
 update the model, then call paint (which begins the frame), run the layout
 again and present. Use stable positive IDs for controls. Tab follows the
 previous frame's enabled controls. A decimal field edits ASCII input at

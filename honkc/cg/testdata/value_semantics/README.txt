@@ -17,4 +17,6 @@ succeed with the normal warnings-as-errors settings.
 return_defer_copy checks both constant-selected alternatives of a tail if,
 an explicit return versus a different tail local, an aggregate copy, and a
 true named result whose defer must still affect the returned storage.
+bare_pad_copies copies a variable-mode value where its fixed mode goes: the
+payload without its bare padding is put at the fixed-mode variant's offsets.
 No acceptance test, interpreter, or specification file is changed.

@@ -1,6 +1,8 @@
 extends SceneTree
 
 func _initialize():
+    if "--ticks" in OS.get_cmdline_user_args():
+        Engine.physics_ticks_per_second = 60
     capture.call_deferred()
 
 func describe(node: Node, out: FileAccess):
@@ -50,6 +52,11 @@ func preview_edit(scene: Node, command: Array):
 func capture():
     await RenderingServer.frame_post_draw
     var args := OS.get_cmdline_user_args()
+    var ticks := PackedInt32Array()
+    if args.size() > 1 and args[0] == "--ticks":
+        for value in args[1].split(","):
+            ticks.append(int(value))
+        args = args.slice(2)
     var edits: Array = []
     if args.size() > 0 and args[0] == "--edits":
         edits = JSON.parse_string(FileAccess.get_file_as_string("res://edits.json"))
@@ -67,6 +74,20 @@ func capture():
         root.add_child(viewport)
         var scene: Node = load(path).instantiate()
         viewport.add_child(scene)
+        if not ticks.is_empty():
+            var sprites := scene.find_children("*", "AnimatedSprite2D", true, false)
+            if scene is AnimatedSprite2D:
+                sprites.append(scene)
+            for sprite in sprites:
+                sprite.set_process_internal(false)
+                if sprite.get_process_delta_time() != 1.0 / 60.0:
+                    push_error("unexpected sprite delta %.17f" % sprite.get_process_delta_time())
+                    quit(1)
+                    return
+            for tick in ticks[index / 4]:
+                for sprite in sprites:
+                    if sprite.is_playing():
+                        sprite.notification(Node.NOTIFICATION_INTERNAL_PROCESS)
         if not edits.is_empty():
             for command in edits[index / 4]:
                 preview_edit(scene, command)
