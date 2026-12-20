@@ -1,0 +1,449 @@
+// Comparing a program's memory at its sync points (verify/demand/
+// correspond.honk image_owes), the reference's against each compiled
+// run's, a window of points at a time: all the images of a program with
+// many points and much live memory do not fit at once. A window's images
+// are made by running the program again, every run to its end and only the
+// window's points with images, and dropped before the next window's; at
+// most the reference's and one compiled run's are held together.
+//
+// The first window starts at the first point and ends where the
+// reference's images reach Memory.most items; the next starts there. A
+// program that would need more than Memory.windows of them has that many,
+// spread over the run, the last one at its end: some points are then not
+// compared, and Memory says how many were.
+//
+// That the windows are of one run rests on each rerun being the same run
+// as the first. Every run's marks (correspond_script.honk: every ask and
+// its answer, hashed as the run goes, then its end, code and trace) are
+// kept from the first pass, and a rerun with others counts in
+// Memory.reruns, which is a failure of the harness, not of the program.
+//
+// What the frame maps do not give (correspond_cimg.honk): a root whose
+// value holds an ITEM_SPENT is not compared, and is counted; one whose
+// value holds an ITEM_NONE is not either, nor does its point count as
+// compared. Everything else at the point is, by image_owes itself, on the
+// reference's image with ITEM_UNSET for such a root, which allows
+// anything. A point with an ITEM_NONE in a storage, or whose image did not
+// fit, is not compared at all.
+namespace corr;
+import os;
+import .demand.correspond;
+import .correspond;
+import .correspond_asks;
+import .correspond_cimg;
+import .correspond_fs;
+import .correspond_script;
+import .correspond_sync;
+import .correspond_ref;
+import .correspond_ref_img;
+import .fuzz_corr;
+
+let MODE_REF: i64 = 3;   // the reference standing for a compiled run (the self-test's)
+let ITEMS_MOST: i64 = 10000000;   // of a window's reference images, 24 bytes each
+let WINDOWS: i64 = 5;
+let NOTES: i64 = 3;   // differences described
+
+// A build compared: its level and mode (MODE_*).
+struct Build { level: i64, mode: i64 }
+
+// What came of it. points: the sync points whose memory a compiled run
+// owes; got: of each, the builds it was compared for; compared: those
+// compared for every build. bad: where a build's memory was not one the
+// reference allows; spent and hidden: the locals and globals not compared
+// for an ITEM_SPENT or an ITEM_NONE, over all points and builds.
+root struct Memory {
+    most: i64 = ITEMS_MOST,
+    windows: i64 = WINDOWS,
+    builds: Build[>..] = [],
+    points: i64 = 0,
+    compared: i64 = 0,
+    bad: i64 = 0,
+    spent: i64 = 0,
+    hidden: i64 = 0,
+    untagged: i64 = 0,   // of both, those missing for an enum's tag, and for
+    unsized: i64 = 0,   // an array's length, the code had no more
+    reruns: i64 = 0,
+    passes: i64 = 0,   // windows made
+    next: i64 = 0,   // the point after the last window
+    size: i64 = 1,   // the last window's points
+    got: i64[>..] = [],
+    marks: u64[>..] = [],   // each run's marks and then its end's, the reference's first
+    marks_at: i64[>..] = [],   // where each run's start, and where the last's end
+    notes: u8[>..] = [],
+}
+
+// The nine builds `corresponds` and its layers compare with the reference.
+fn every_mode(m: Memory&) {
+    for level in 0..3 {
+        for mode in 0..3 {
+            m.builds.push(Build { level: level, mode: mode });
+        }
+    }
+}
+
+// --- the runs ---------------------------------------------------------------
+
+// The reference's run of src, its images in rec.
+fn window_ref(src: const Program&, rec: MemRec&) -> Seen {
+    var k: i64 = 0;
+    let s = ref_session(src, true, rec, k);
+    return with_rec(s, rec, false);
+}
+
+// Build b's run of src, its images of points sy.from..sy.to in sy.
+fn window_run(src: const Program&, b: Build, sy: Syncs&) -> Seen / { Foreign } {
+    if b.mode != MODE_REF {
+        return honkc_seen(src, b.level, b.mode, sy, false);
+    }
+    var rec = MemRec { from: sy.from, to: sy.to, most: sy.most };
+    let s = window_ref(src, rec);
+    for k in 0..rec.syncs.len {
+        sy.firsts.push(rec.syncs[k].first);
+        sy.ends.push(if k + 1 < rec.syncs.len {
+            rec.syncs[k + 1].first
+        } else {
+            rec.items.len
+        });
+    }
+    sy.items.append(rec.items[..]);
+    sy.answers.append(rec.answers[..]);
+    return s;
+}
+
+// Run `at` of a pass (0 the reference) was s: kept on the first pass, on a
+// later one compared with the one kept.
+fn note_marks(m: Memory&, at: i64, what: const u8[:], s: const Seen&, answers: const u64[:]) {
+    var now: u64[>..] = [];
+    marks(s, answers, now);
+    var tail: u8[>..] = [end_number(s.end)];
+    ask_u64(tail, s.code as! u64);
+    ask_u64(tail, s.outs as! u64);
+    now.push(fnv(fnv(FNV_BASIS, tail[..]), s.trace[..]));
+    if m.passes == 0 {
+        if at == 0 {
+            m.marks_at.push(0);
+        }
+        m.marks.append(now[..]);
+        m.marks_at.push(m.marks.len);
+        return;
+    }
+    let k = marks_differ(m.marks[m.marks_at[at]..m.marks_at[at + 1]], now[..]);
+    if k >= 0 {
+        m.reruns += 1;
+        format(m.notes, f"  RERUN DIFFERS: {what}, run again for window {m.passes + 1}, ");
+        if k >= s.syncs.len {
+            m.notes.append("ends otherwise\n");
+        } else {
+            format(m.notes, f"is another run from sync point {k} on\n");
+        }
+    }
+}
+
+fn end_number(e: End) -> u8 {
+    return match e {
+        Status => 0,
+        Check => 1,
+        Abort => 2,
+        Requires => 3,
+        Hole => 4,
+        Fuel => 5,
+        Other => 6,
+    };
+}
+
+fn build_name(b: Build, out: u8[>..]&) {
+    format(out, f"-O{b.level} ");
+    out.append(if b.mode == MODE_IR {
+        "ir_run unoptimized"
+    } else if b.mode == MODE_IR_OPT {
+        "ir_run optimized"
+    } else if b.mode == MODE_X64 {
+        "x64_run"
+    } else {
+        "the reference"
+    });
+}
+
+// How many of r's sync points a compiled run owes the memory of (owes_in).
+fn owed(r: const Seen&) -> i64 {
+    return if r.end == End.Requires || r.end == End.Other || r.syncs.len == 0 {
+        0
+    } else if r.end == End.Hole || r.end == End.Fuel {
+        r.syncs.len - 1
+    } else {
+        r.syncs.len
+    };
+}
+
+// --- the first window, and the next --------------------------------------------
+
+// The reference's run for the first window, its images in rec.
+fn first_ref(src: const Program&, m: Memory&, rec: MemRec&) -> Seen {
+    rec.from = 0;
+    rec.to = EVERY;
+    rec.most = m.most;
+    let r = window_ref(src, rec);
+    note_marks(m, 0, "the reference", r, rec.answers[..]);
+    m.points = owed(r);
+    for k in 0..m.points {
+        m.got.push(0);
+    }
+    return r;
+}
+
+// Build i's run for the window of rec, the reference's run r; compared.
+fn run_build(src: const Program&, m: Memory&, i: i64, r: const Seen&, rec: const MemRec&) -> Seen / { Foreign } {
+    let b = m.builds[i];
+    var sy = Syncs { from: rec.from, to: rec.to, most: 2 * m.most };
+    let c = window_run(src, b, sy);
+    var what: u8[>..] = [];
+    build_name(b, what);
+    note_marks(m, i + 1, what[..], c, sy.answers[..]);
+    // (memory is compared where the runs ask the same at the same points: a
+    // run that does not is reported for that, or cut its writes otherwise)
+    if observes(r, c) && (c.syncs.len == r.syncs.len || m.points < r.syncs.len) {
+        let hi = if rec.to < m.points {
+            rec.to
+        } else {
+            m.points
+        };
+        for k in rec.from..hi {
+            point_of(m, what[..], k, r.syncs[k].kind, ref_image(rec, k), c.syncs[k].kind, run_image(sy, k));
+        }
+    }
+    return c;
+}
+
+// The window of rec is done.
+fn window_done(m: Memory&, rec: const MemRec&) {
+    let to = if rec.to < m.points {
+        rec.to
+    } else {
+        m.points
+    };
+    m.passes += 1;
+    m.size = if to - rec.from > 1 {
+        to - rec.from
+    } else {
+        1
+    };
+    m.next = to;
+    m.compared = 0;
+    for n in m.got {
+        if n == m.builds.len {
+            m.compared += 1;
+        }
+    }
+}
+
+// Where the window after the last starts, -1 where there is none: the next
+// point, or, where the windows left do not reach the end one after
+// another, a place further on; the last one's at the run's last points.
+fn next_window(m: const Memory&) -> i64 {
+    let left = m.windows - m.passes;
+    if left <= 0 || m.next >= m.points {
+        return -1;
+    }
+    let rest = m.points - m.next;
+    if rest <= m.size * left {
+        return m.next;
+    }
+    // (half a window: the images at the end may be larger)
+    let half = (m.size + 1) / 2;
+    return if left == 1 {
+        m.points - half
+    } else {
+        m.next + (rest - half) / left
+    };
+}
+
+// One more window, from point lo, of src (the compiled runs of csrc).
+fn again(src: const Program&, csrc: const Program&, m: Memory&, lo: i64) / { Foreign } {
+    var rec = MemRec { from: lo, most: m.most };
+    let r = window_ref(src, rec);
+    note_marks(m, 0, "the reference", r, rec.answers[..]);
+    for i in 0..m.builds.len {
+        let _ = run_build(csrc, m, i, r, rec);
+    }
+    window_done(m, rec);
+}
+
+// Every window after the first. A rerun that differs ends them.
+fn other_windows(src: const Program&, csrc: const Program&, m: Memory&) / { Foreign } {
+    while m.reruns == 0 {
+        let lo = next_window(m);
+        if lo < 0 {
+            return;
+        }
+        again(src, csrc, m, lo);
+    }
+}
+
+// --- one point ----------------------------------------------------------------
+
+// The image of rec's sync point k, and of sy's.
+fn ref_image(rec: const MemRec&, k: i64) -> const Item[:] {
+    return rec.items[rec.syncs[k].first..if k + 1 < rec.syncs.len {
+        rec.syncs[k + 1].first
+    } else {
+        rec.items.len
+    }];
+}
+
+fn run_image(sy: const Syncs&, k: i64) -> const Item[:] {
+    return sy.items[sy.firsts[k]..sy.ends[k]];
+}
+
+// A Seen of one sync point, its image `items`.
+fn one_point(kind: i64, items: const Item[:]) -> Seen {
+    let syncs: Sync[>..] = [Sync { kind: kind, first: 0, ask: 0 }];
+    let none: u8[0] = [];
+    var its: Item[>..] = [];
+    its.append(items);
+    return Seen { end: End.Status, code: 0, outs: 0, trace: copy(none), syncs: copy(syncs), asks: copy(none), items: copy(its) };
+}
+
+// Whether an item starts a root, or ends a root's value.
+fn starts_root(t: i64) -> bool {
+    return t == ITEM_GLOBAL || t == ITEM_LOCAL;
+}
+
+fn ends_value(t: i64) -> bool {
+    return starts_root(t) || t == ITEM_FRAME || t == ITEM_STORAGE;
+}
+
+// r's image with ITEM_UNSET for the value of each root `skip` says.
+fn without(r: const Item[:], skip: const bool[:], out: Item[>..]&) {
+    var root = -1;
+    var i = 0;
+    while i < r.len {
+        out.push(r[i]);
+        let here = starts_root(r[i].tag);
+        i++;
+        if here {
+            root++;
+            if root < skip.len && skip[root] {
+                out.push(Item { tag: ITEM_UNSET, v: 0, used: false });
+                while i < r.len && !ends_value(r[i].tag) {
+                    i++;
+                }
+            }
+        }
+    }
+}
+
+// The images of point k: the reference's r and build `what`'s c.
+fn point_of(m: Memory&, what: const u8[:], k: i64, rkind: i64, r: const Item[:], ckind: i64, c: const Item[:]) {
+    if r.len > 0 && r[0].tag == ITEM_NONE {
+        return;
+    }
+    // c's roots not given.
+    var skip: bool[>..] = [];
+    var spent = 0;
+    var hidden = 0;
+    var seg = 0;   // 0 before the first root, 1 in a root's value, 2 in the storages
+    for x in c {
+        if starts_root(x.tag) {
+            skip.push(false);
+            seg = 1;
+        } else if x.tag == ITEM_STORAGE {
+            seg = 2;
+        } else if x.tag == ITEM_NONE || x.tag == ITEM_SPENT {
+            if seg != 1 {
+                return;
+            }
+            let why = (x.v >> LOST_AT) & 3;
+            if !skip[skip.len - 1] && why == LOST_TAG {
+                m.untagged += 1;
+            }
+            if !skip[skip.len - 1] && why == LOST_LEN {
+                m.unsized += 1;
+            }
+            if !skip[skip.len - 1] {
+                skip[skip.len - 1] = true;
+                if x.tag == ITEM_NONE {
+                    hidden++;
+                } else {
+                    spent++;
+                }
+            }
+        }
+    }
+    var ri: Item[>..] = [];
+    without(r, skip[..], ri);
+    m.spent += spent;
+    m.hidden += hidden;
+    if image_owes(one_point(rkind, ri[..]), one_point(ckind, c), 0) {
+        if hidden == 0 {
+            m.got[k] += 1;
+        }
+        return;
+    }
+    m.got[k] += 1;
+    m.bad += 1;
+    if m.bad <= NOTES {
+        format(m.notes, f"  MEMORY DIFFERS: {what}, sync point {k}\n");
+        describe(m.notes, rkind, r, ckind, c, skip[..]);
+    }
+}
+
+// Which roots of r and c differ: each compared with every other left out.
+fn describe(out: u8[>..]&, rkind: i64, r: const Item[:], ckind: i64, c: const Item[:], skip: const bool[:]) {
+    var roots = 0;
+    for x in r {
+        if starts_root(x.tag) {
+            roots++;
+        }
+    }
+    let cs = one_point(ckind, c);
+    var only: bool[>..] = [];
+    only.resize(roots, true);
+    var shown = 0;
+    for j in 0..roots {
+        if j < skip.len && skip[j] {
+            continue;
+        }
+        only[j] = false;
+        var ri: Item[>..] = [];
+        without(r, only[..], ri);
+        only[j] = true;
+        if !image_owes(one_point(rkind, ri[..]), cs, 0) {
+            shown++;
+            if shown > NOTES {
+                out.append("    ...\n");
+                return;
+            }
+            format(out, f"    root {j + 1}: reference");
+            show_root(r, j, out);
+            out.append("; compiled");
+            show_root(c, j, out);
+            out.push('\n');
+        }
+    }
+    if shown == 0 {
+        out.append("    no one root: their number, or how their references meet\n");
+    }
+}
+
+// Root j's key and the first items of its value.
+fn show_root(x: const Item[:], j: i64, out: u8[>..]&) {
+    var root = -1;
+    for i in 0..x.len {
+        if starts_root(x[i].tag) {
+            root++;
+            if root == j {
+                format(out, f" key {x[i].v}");
+                if x[i].used {
+                    out.append(" (read later)");
+                }
+                var n = i + 1;
+                while n < x.len && n <= i + 12 && !ends_value(x[n].tag) {
+                    format(out, f" {x[n].tag}:{x[n].v}");
+                    n++;
+                }
+                return;
+            }
+        }
+    }
+    out.append(" none");
+}
