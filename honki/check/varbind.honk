@@ -1,0 +1,173 @@
+// Whether a `var` keeps what its binding gave it (language §4.4, §9.2
+// Merged values): one nothing in its function assigns, binds a reference
+// to or lends may hold only what its initializer gave it, as a `let`
+// does, and its binding's terms (retterms.honk) are what it holds. Read
+// from the syntax alone, by name, before the body after the declaration
+// is checked: a write anywhere in the function, its nested functions and
+// blocks too, of any variable of that name counts.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .generic;
+import .cycles;
+import .places;
+import .relresult;
+import .retterms;
+
+// The binding of local k of the function being checked, a `var` declared
+// in src: its terms are what it holds, or a reference names, while it
+// keeps it (a reference is rebound by `.=`, §3.8, an assignment too here).
+fn var_binding(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64) {
+    let s = g.scopes[k];
+    let q = if s.name >= 0 && s.name < g.vt_tok.len {
+        g.vt_tok[s.name]
+    } else {
+        -1
+    };
+    // (the record note_decl_terms has just made)
+    if q < 0 || q != g.vt.len - VT || !keeps_binding(g, a, src, k) {
+        return;
+    }
+    g.vt[q + 1] = g.cur;
+}
+
+// Whether variable k of the function being checked keeps its binding:
+// no variable of its name is assigned, lent, bound to a reference, put in
+// a literal, a handler's arguments or a scrutinee, or passed to a call
+// other than of a top-level function with no effects and no function
+// parameters (whatever that stores through a reference it is given, it
+// reads from its arguments, as store summaries trace).
+fn keeps_binding(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64) -> bool {
+    let b = if g.cur >= 0 {
+        fn_body(g, a, g.cur)
+    } else {
+        -1
+    };
+    if b < 0 || g.scopes[k].name < 0 {
+        return false;
+    }
+    let nm = name_text(a, src, g.scopes[k].name);
+    let lo = a.nodes[b].pos;
+    let hi = a.nodes[b].end;
+    let nlo, nhi = nodes_of(g, g.cur);
+    for e in nlo..nhi {
+        let n = a.nodes[e];
+        if n.pos < lo || n.end > hi {
+            continue;
+        }
+        if !keeps_at(g, a, src, e, nm) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether node e leaves a variable named nm as it was.
+fn keeps_at(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, nm: const u8[:]) -> bool {
+    match a.nodes[e].e {
+        Assign x => {
+            return !any_named(a, src, x.lhs, nm);
+        },
+        IncDec x => {
+            return !rooted_named(a, src, x.lhs, nm);
+        },
+        Unary u => {
+            return u.op != htok::Kind.BitAnd || !rooted_named(a, src, u.expr, nm);
+        },
+        Excl x => {
+            return !rooted_named(a, src, x.expr, nm);
+        },
+        VarDecl d => {
+            return (!d.rebind && d.ty < 0) || !any_named(a, src, d.inits, nm);
+        },
+        StructLit s => {
+            for i in 0..s.inits.n {
+                let v = a.inits[hast::at(a, s.inits, i)].val;
+                if v >= 0 && rooted_named(a, src, v, nm) {
+                    return false;
+                }
+            }
+        },
+        ArrayLit x => {
+            return !any_named(a, src, x.elems, nm) && (x.fill < 0 || !rooted_named(a, src, x.fill, nm));
+        },
+        With w => {
+            return !any_named(a, src, w.args, nm);
+        },
+        Match m => {
+            return !rooted_named(a, src, m.scrutinee, nm);
+        },
+        For f => {
+            return !f.by_ref || !rooted_named(a, src, f.iter, nm);
+        },
+        Call c => {
+            var recv = -1;
+            var callee = -1;
+            match a.nodes[c.callee].e {
+                Ident q => {
+                    callee = q.name.tok;
+                },
+                Dot d => {
+                    recv = d.obj;
+                    callee = d.name;
+                },
+                _ => {},
+            }
+            if (recv < 0 || !rooted_named(a, src, recv, nm)) && !any_named(a, src, c.args, nm) {
+                return true;
+            }
+            return callee >= 0 && c.trailing < 0 && plain_callee(g, a, src, callee);
+        },
+        _ => {},
+    }
+    return true;
+}
+
+// Whether one of the expressions in l is a place rooted at a variable
+// named nm.
+fn any_named(a: hast::Ast&, src: const u8[:], l: hast::List, nm: const u8[:]) -> bool {
+    for i in 0..l.n {
+        if rooted_named(a, src, hast::at(a, l, i), nm) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn rooted_named(a: hast::Ast&, src: const u8[:], e: i64, nm: const u8[:]) -> bool {
+    let r = place_root(a, e);
+    if r < 0 {
+        return false;
+    }
+    match a.nodes[r].e {
+        Ident q => {
+            return q.name.parts == 1 && name_text(a, src, q.name.tok) == nm;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether every function the name at tok may call is a top-level one,
+// not generic, with a body, no effects and no function parameters.
+fn plain_callee(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64) -> bool {
+    let nm = name_text(a, src, tok);
+    var found = false;
+    for f in 0..g.fns.len {
+        let fi = g.fns[f];
+        if fi.name < 0 || name_text(a, src, fi.name) != nm {
+            continue;
+        }
+        if fi.outer >= 0 || fi.generic || fi.tmpl >= 0 || fi.blk >= 0 || fi.ext >= 0 || fi.nf != 0 || fi.decl < 0 || fi.demand {
+            return false;
+        }
+        let d = fn_decl_of(a, fi.decl);
+        if d.has_row || d.rows.n > 0 || d.generics.n > 0 {
+            return false;
+        }
+        found = true;
+    }
+    return found;
+}
