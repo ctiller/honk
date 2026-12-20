@@ -53,6 +53,11 @@ RUNNERS = {
     "honkc/be/testdata/vector_m2r/run.py": [
         ["--compiler", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/core/testdata/atomic_adds/run.py": [
+        ["--honkc", "{honkc}", "--backend", "x64"],
+        ["--honkc", "{honkc}", "--backend", "c"],
+        ["--honkc", "{honkc}", "--backend", "ir"],
+    ],
     "honkc/core/testdata/contract/run.py": [
         ["--honkc", "{honkc}"],
     ],
