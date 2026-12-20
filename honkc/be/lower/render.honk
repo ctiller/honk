@@ -32,6 +32,13 @@ import .rel;
 import .rimg;
 import .place3;
 
+// Whether a and b are one type in one mode: an ADT's fixed-mode value and
+// its variable-mode image are stored differently (language §3.5). Other
+// types have no modes: a varint is not fixed-size, and still one type.
+fn same_stored(a: i64, b: i64) -> bool {
+    return same_type(a, b) && (!is_enum(a) || is_fixed(a) == is_fixed(b));
+}
+
 // Whether types a and b are one type: the same id, or the same struct or
 // enum instance, or the same scalar.
 fn same_type(a0: i64, b0: i64) -> bool {
@@ -64,7 +71,8 @@ fn same_type(a0: i64, b0: i64) -> bool {
         Variant x => {
             match core::Core::types()[b].kind {
                 Variant y => {
-                    return ei_of(a) == ei_of(b) && variant_of(a) == variant_of(b);
+                    return ei_of(a) == ei_of(b) && variant_of(a) == variant_of(b)
+                        && core::is_image_payload(a) == core::is_image_payload(b);
                 },
                 _ => {
                     return false;
@@ -95,11 +103,25 @@ fn fmt_spec_for(t: i64) -> i64 {
     let specs = core::cic(ci).fmt_specs;
     for i in 0..core::len(specs) {
         let p = core::pair_at(core::at(specs, i));
-        if same_type(p.a, t) {
+        if same_stored(core::own_type(strip(p.a)), core::own_type(strip(t))) {
             return p.b;
         }
     }
     return -1;
+}
+
+// Whether a value of type t is given to a format taking fixed-mode ADT
+// `to` as a value made for it: a variant's, or a variable-mode image's.
+fn format_tagged(t: i64, to: i64) -> bool {
+    return is_enum(to) && is_fixed(to) && (variant_of(t) >= 0 || (is_enum(t) && !is_fixed(t)));
+}
+
+fn format_adt(a: i64, t: i64, to: i64, addr: i64) {
+    if variant_of(t) >= 0 {
+        variant_to_adt(a, t, to, addr);
+    } else if !adt_from_image(a, t, to, addr) {
+        unsupported(f"a format of a {type_desc(t)} value as a {type_desc(to)}");
+    }
 }
 
 // A value's text by its type's own format, spec sp(out, value) (cg's
@@ -149,6 +171,12 @@ fn user_format(cur: i64, a: i64, t: i64, sp: i64) {
         store_slot(tmp, vint_read(va));
         let ta = slot_addr(tmp);
         lower::Lw::scratch().push(ta);
+    } else if is_plain_ref(pt) && format_tagged(t, ref_sub(pt)) {
+        let adt = ref_sub(pt);
+        let tmp = slot(size_of(adt));
+        format_adt(va, t, adt, slot_addr(tmp));
+        let ta = slot_addr(tmp);
+        lower::Lw::scratch().push(ta);
     } else if is_plain_ref(pt) {
         lower::Lw::scratch().push(va);
     } else if sc {
@@ -165,9 +193,8 @@ fn user_format(cur: i64, a: i64, t: i64, sp: i64) {
         push_leaves(va, pt);
     } else if is_fixed(pt) {
         let tmp = slot(size_of(pt));
-        if variant_of(t) >= 0 && is_enum(pt) {
-            // A variant's value given to its ADT's format: tagged.
-            variant_to_adt(va, t, pt, slot_addr(tmp));
+        if format_tagged(t, pt) {
+            format_adt(va, t, pt, slot_addr(tmp));
         } else {
             copy_bytes(slot_addr(tmp), va, size_of(pt));
         }
@@ -287,7 +314,7 @@ fn render_at(cur: i64, a: i64, t0: i64, nested: bool, depth: i64) {
         return;
     }
     for r in lower::Lw::rnd() {
-        if same_type(r, t) {
+        if same_stored(r, t) {
             let as_ = slot(8);
             store_slot(as_, a);
             let csp = callee_sp();
@@ -331,7 +358,7 @@ fn render_fn(t: i64) -> i64 {
     let c = lower::Lw::sc().tcall;
     var i = 0;
     while i < lower::Lw::rfn().len {
-        if same_type(lower::Lw::rfn()[i], t) && lower::Lw::rfn()[i + 1] == c {
+        if same_stored(lower::Lw::rfn()[i], t) && lower::Lw::rfn()[i + 1] == c {
             return lower::Lw::rfn()[i + 2];
         }
         i += 3;
@@ -422,7 +449,7 @@ fn render_inline(cur: i64, a: i64, t: i64, nested: bool, depth: i64) {
                 render_root(cur, a, t, fields, ftypes, depth);
                 return;
             }
-            render_fields(cur, a, fields, ftypes, depth);
+            render_fields(cur, a, fields, ftypes, false, depth);
         },
         Variant v => {
             render_variant(cur, a, v.adt, variant_of(t), depth);
@@ -436,9 +463,10 @@ fn render_inline(cur: i64, a: i64, t: i64, nested: bool, depth: i64) {
     }
 }
 
-fn render_fields(cur: i64, a: i64, fields: core::List, ftypes: core::List, depth: i64) {
-    // A run with a field of variable size: each field's place walked.
-    var image = false;
+fn render_fields(cur: i64, a: i64, fields: core::List, ftypes: core::List, packed: bool, depth: i64) {
+    // A run in an image without its bare padding, or with a field of
+    // variable size: each field's place walked.
+    var image = packed;
     for i in 0..core::len(fields) {
         let ft = core::at(ftypes, i);
         if !core::Core::fields()[core::at(fields, i)].is_pad && ft >= 0 && (is_image(ft) || is_varint(ft)) {
@@ -505,7 +533,7 @@ fn render_variant(cur: i64, a: i64, adt: i64, vi: i64, depth: i64) {
     render_lit(cur, core::text(vr.name));
     render_lit(cur, " { ");
     let fields, ftypes = variant_fields(adt, vi);
-    render_fields(cur, a, fields, ftypes, depth);
+    render_fields(cur, a, fields, ftypes, !is_fixed(adt) && core::payload_padded(ei, vi), depth);
 }
 
 // An ADT (or a tag-only enum): the variant its tag names.
