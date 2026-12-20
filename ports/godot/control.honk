@@ -3,6 +3,7 @@
 namespace canvas;
 import .tree;
 import .nine_patch;
+import .style_box;
 
 enum Separator { None, Horizontal, Vertical }
 enum Grow { Begin, End, Both }
@@ -14,7 +15,7 @@ struct Area {
     entering: bool = false,
     direction_changed: bool = false,
 }
-enum Container { None, Center, Margin, Box, HBox, VBox, Aspect, Grid, Flow, HFlow, VFlow }
+enum Container { None, Center, Margin, Box, HBox, VBox, Aspect, Grid, Flow, HFlow, VFlow, Panel }
 enum WrapAlignment { Inherit, Begin, Center, End }
 enum AspectMode { Width, Height, Fit, Cover }
 enum Alignment { Begin, Center, End }
@@ -34,6 +35,7 @@ struct Control {
     flow_extent: i32 = 0, flow_lines: i64 = 0, flow_first: i64 = 0,
     columns: i64 = 1, columns_pending: bool = false, reenter_sort: bool = false,
     grid_gap: i32[2] = [4; 2],
+    detached_grid_gap: i32[2] = [4; 2],
     aspect_ratio: f32 = 1.0,
     aspect_mode: AspectMode = AspectMode.Fit,
     aspect_alignment: Alignment[2] = [Alignment.Center; 2],
@@ -43,6 +45,8 @@ struct Control {
     sort_pending: bool = true, sort_parent: bool = true,
     size_flags: u32[2] = [1; 2],
     margins: i32[4] = [0; 4],
+    detached_margins: i32[4] = [0; 4],
+    read_children: bool = false,
     maximum_revision: i64 = 0,
     inherited_revision: i64 = -1,
     intrinsic: f32[2] = [0; 2],
@@ -50,8 +54,23 @@ struct Control {
     last_desired: f32[2] = [0; 2],
     desired_pending: bool = true,
     desired_stale: bool = false,
-    desired_changed: bool = false,
+    desired_changed: bool = false, desired_first: bool = false,
     expanded: bool = false,
+    panel: bool = false,
+    theme: i64 = -1, variation: i64 = -1,
+    constant_overrides: bool[4] = [false; 4],
+    style_override: bool = false,
+    style: StyleBox = StyleBox {},
+    style_pending: bool = false,
+    style_slot: i64 = -1, detached_style_slot: i64 = -1,
+    // Removing an override can expose the cached lookup. -2 means
+    // no lookup yet, -1 means it returned the built-in style.
+    detached_theme_style: i64 = -2,
+    detached_padding: f32[2] = [0; 2],
+    reference_rect: bool = false,
+    editor_only: bool = true,
+    border_color: f32[4] = [1, 0, 0, 1],
+    border_width: f32 = 1.0,
     separator: Separator = Separator.None,
     detached_separation: i32 = 4,
     color_rect: bool = false,
@@ -92,7 +111,31 @@ struct Control {
 }
 
 fn retains_rectangle(c: Control) -> bool / {} {
-    c.color_rect || c.separator != Separator.None
+    c.panel || c.container == Container.Panel || c.color_rect || c.reference_rect || c.separator != Separator.None
+}
+
+fn accepts_style(c: Control) -> bool / {} {
+    c.panel || c.container == Container.Panel || c.separator != Separator.None
+}
+
+fn override_style(c: Control&, style: StyleBox) -> bool / {} {
+    if !accepts_style(c) {
+        return false;
+    }
+    c.style_override = style.kind != StyleKind.Default;
+    c.style_slot = -1;
+    refresh_style(c, style);
+    return true;
+}
+
+fn refresh_style(c: Control&, style: StyleBox) / {} {
+    c.style_pending = false;
+    c.style = style;
+    c.redraw = true;
+    if c.container == Container.Panel {
+        c.sort_pending = true;
+        c.layout_pending = true;
+    }
 }
 
 fn grow_direction(value: i64) -> Grow / {} {
@@ -190,19 +233,18 @@ fn cache_direction(c: Control&) / {} {
 // An off-tree direction edit does not invalidate the resolved direction.
 // Local setters reuse it until the next layout notification.
 fn measure_control(c: Control&) / {} {
+    if !c.attached && !c.minimum_valid && c.container != Container.None && c.maximum_revision > 0 {
+        c.read_children = true;
+    }
     let minimum = combined_minimum(c);
     let previous = c.size;
     cache_maximum(c);
     measure_bounds(c, minimum);
     c.measured = true;
-    if c.texture_rect || c.nine_patch || c.separator != Separator.None {
-        c.cached_minimum = minimum;
-        // Detached setters cache the first read. An attached resize
-        // invalidates that read even while hidden.
-        c.minimum_valid = !c.texture_rect || !c.attached || !layout_changed(c.size, previous);
-    } else {
-        c.minimum_valid = true;
-    }
+    // Detached setters reuse the first measurement. Once attached,
+    // a TextureRect resize invalidates its size-dependent minimum.
+    c.cached_minimum = minimum;
+    c.minimum_valid = !c.texture_rect || !c.attached || !layout_changed(c.size, previous);
 }
 // Adding a theme override sends THEME_CHANGED even for a repeated
 // value. A manual child position is undone on the next sort.
@@ -210,6 +252,7 @@ fn override_margin(c: Control&, side: i64, value: i32) -> bool / {} {
     if c.container != Container.Margin || side < 0 || side >= 4 {
         return false;
     }
+    c.constant_overrides[side] = true;
     c.margins[side] = value;
     c.sort_pending = true;
     c.layout_pending = true;
@@ -249,9 +292,27 @@ fn patch_minimum(begin: i32, end: i32) -> f32 / {} {
     let sum = begin as i64 + end by runtime_check();
     sum as! i32
 }
+// Entry publishes limits to existing children before the theme refresh.
+// A detached panel still exposes its last resolved content margins.
+fn panel_padding(c: Control) -> f32[2] / {} {
+    if c.attached {
+        style_minimum(c.style)
+    } else {
+        c.detached_padding
+    }
+}
+
 fn intrinsic_minimum(c: Control) -> f32[2] / {} {
+    if c.container == Container.Panel {
+        let padding = panel_padding(c);
+        return [c.intrinsic[0] + padding[0], c.intrinsic[1] + padding[1]];
+    }
     if c.container == Container.Margin {
-        let m = c.margins;
+        let m = if !c.attached && c.maximum_revision > 0 {
+            c.detached_margins
+        } else {
+            c.margins
+        };
         return [c.intrinsic[0] + patch_minimum(m[0], m[2]), c.intrinsic[1] + patch_minimum(m[1], m[3])];
     }
     if c.container != Container.None {
@@ -277,7 +338,7 @@ fn intrinsic_minimum(c: Control) -> f32[2] / {} {
 fn combined_minimum(c: Control) -> f32[2] / {} {
     // A sub-tolerance size change updates the exact rectangle without
     // a resize notification. Keep the previous fit minimum in that case.
-    if c.minimum_valid && (c.texture_rect || c.nine_patch || c.separator != Separator.None) {
+    if c.minimum_valid && (!c.attached || c.style_pending || c.texture_rect || c.nine_patch || c.separator != Separator.None) {
         return c.cached_minimum;
     }
     let intrinsic = intrinsic_minimum(c);

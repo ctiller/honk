@@ -1,12 +1,12 @@
 // Statements as the lines of a `do` block. A `while` is a `for` over
 // Honk.whileTurns that ends in Abort.fuel if they run out.
 namespace hic;
-import std;
 import .package;
 import .types;
 import .work;
 import .expr;
 import .value;
+import .choice;
 import .constant;
 
 fn stmt(w: Work&, s: i64) {
@@ -87,7 +87,7 @@ fn statement(w: Work&, s: i64) {
             for_loop(w, x.name, x.iter, x.body);
         },
         Assert x => {
-            assertion(w, x.expr, x.evid);
+            assertion(w, n.pos, x.expr, x.evid);
         },
         Return x => {
             if x.from.tok >= 0 {
@@ -113,6 +113,7 @@ fn statement(w: Work&, s: i64) {
         Match x => {
             let c = scrutinized(w, x.scrutinee);
             w.reads.resize(reads);
+            let over, outer = traverses(w, x.scrutinee, c.ty);
             emit(w, f"match {txt(w, c.code)} with");
             for i in 0..x.arms.n {
                 let scope = w.locals.len;
@@ -121,6 +122,7 @@ fn statement(w: Work&, s: i64) {
                 write_block(w, Package::tree().arms[a].body, true);
                 w.locals.resize(scope);
             }
+            traversed(w, over, outer);
         },
         _ => {
             effect_of(w, s);
@@ -221,6 +223,9 @@ fn declare_one(w: Work&, pos: i64, name: i64, t: i64, init: i64, is_let: bool) {
     } else {
         ex(w, init, NONE)
     };
+    if init >= 0 && !is_fixed(v.ty) && !is_built(w, init) {
+        unread(pos, "a variable bound to an array or a struct that is not of a fixed size");
+    }
     if word(name) == "_" {
         return;
     }
@@ -272,23 +277,22 @@ fn declare_each(w: Work&, pos: i64, names: hast::List, t: i64, init: i64) {
 
 // `a, b = f(...);`
 fn assign_each(w: Work&, pos: i64, targets: hast::List, value: i64) {
-    // the places are resolved first, as in assigned
-    let reads = w.reads.len;
+    // honki, honkc and honk0 differ on when several places are resolved and
+    // in which order they are assigned, so neither may matter here
     for i in 0..targets.n {
         let target = kid(targets, i);
-        for k in 0..i {
-            let name = root_of(kid(targets, k));
-            if name >= 0 && index_mentions(target, name) {
-                unread(pos, f"a place whose index an earlier place of the assignment changes ({word(name)})");
-            }
+        let name = root_of(target);
+        if name < 0 || has_index(target) {
+            unread(pos, "an assignment of several results to a place with an index");
         }
-        if has_index(target) {
-            ex(w, target, NONE);
-            holds_indexes(w, target);
+        for k in 0..i {
+            let other = kid(targets, k);
+            if word(root_of(other)) == word(name) && !are_apart(target, other) {
+                unread(pos, f"an assignment of several results to what may be one place ({word(name)})");
+            }
         }
     }
     let r = call(w, value);
-    w.reads.resize(reads);
     if r.n != targets.n {
         refuse(pos, f"finds {targets.n} places for {r.n} results");
     }
@@ -329,20 +333,32 @@ fn base_op(op: htok::Kind) -> htok::Kind {
     };
 }
 
-// Whether a line written since `mark` may end in a Check.
-fn may_abort(w: const Work&, mark: i64) -> bool {
-    for i in mark..w.lines.len {
-        if std::find(txt(w, w.lines[i]), "←") >= 0 {
-            return true;
-        }
+// Refuses what honki does of a whole value of no fixed size: one assigned
+// from a place, which is not copied but for copy() (§4.1), and one assigned
+// through a reference, which may shrink it and needs excl (§9.6).
+fn whole_value(w: const Work&, pos: i64, target: i64, rhs: i64, t: i64) {
+    if is_fixed(t) {
+        return;
     }
-    return false;
+    if !is_built(w, rhs) {
+        unread(pos, "an array or a struct of no fixed size assigned from a place");
+    }
+    let root = root_of(target);
+    let l = if root >= 0 {
+        local(w, word(root))
+    } else {
+        -1
+    };
+    if l >= 0 && w.locals[l].reference {
+        unread(pos, "an array or a struct of no fixed size assigned whole through a reference");
+    }
 }
 
 // What `target op rhs` leaves in target; rhs is -1 for `++` and `--`. `t`
 // is target's type where the caller knows it. An assignment resolves its
 // target first (language §2.5), so the target's indexes are checked, by
-// reading it, before a value that may end in another Check.
+// reading it, before a value that takes lines to compute: those may end in
+// another Check, or change the indexes.
 fn assigned(w: Work&, pos: i64, op: htok::Kind, target: i64, rhs: i64, t: i64) -> Term {
     if op == htok::Kind.Assign {
         let want = if t >= 0 {
@@ -350,13 +366,14 @@ fn assigned(w: Work&, pos: i64, op: htok::Kind, target: i64, rhs: i64, t: i64) -
         } else {
             type_of(w, target)
         };
+        whole_value(w, pos, target, rhs, want);
         if !has_index(target) {
             return coerce(w, rhs, want);
         }
         let mark = w.lines.len;
         let reads = w.reads.len;
         let v = coerce(w, rhs, want);
-        if !may_abort(w, mark) {
+        if w.lines.len == mark {
             return v;
         }
         w.lines.resize(mark);
@@ -593,6 +610,7 @@ fn for_loop(w: Work&, name: i64, iter: i64, body: i64) {
         },
     }
     w.reads.resize(reads);
+    w.locals[w.locals.len - 1].element = true;
     let outer = over >= 0 && w.locals[over].traversed;
     if over >= 0 {
         w.locals[over].traversed = true;
@@ -613,37 +631,27 @@ fn range_end(w: Work&, e: i64) -> Term {
     return v;
 }
 
-// With `by { runtime_check(); }` a false assertion ends in Check::contract;
-// any other is ghost (proofs §4.1), read here only to refuse what honkic
-// cannot read.
-fn assertion(w: Work&, e: i64, evidence: i64) {
-    if evidence >= 0 && is_checked(evidence) {
-        let c = condition(w, e);
-        emit(w, f"if !{txt(w, c.code)} then");
-        emit(w, "  throw Honk.Abort.contract");
-        return;
+// With `by { runtime_check(); }` a false assertion ends in Check::contract.
+// Any other is ghost (proofs §4.1): what follows may rest on it, and the
+// Lean would not show whether it holds.
+fn assertion(w: Work&, pos: i64, e: i64, evidence: i64) {
+    if evidence < 0 || !is_checked(evidence) {
+        unread(pos, "an assert that is not checked at run time");
     }
-    let mark = w.lines.len;
-    let numbered = w.frame.numbered;
-    let _ = condition(w, e);
-    w.lines.resize(mark);
-    w.frame.numbered = numbered;
+    let c = condition(w, e);
+    emit(w, f"if !{txt(w, c.code)} then");
+    emit(w, "  throw Honk.Abort.contract");
 }
 
-// Whether evidence checks at run time. Only a `by` block is read: a mark
-// and the short form `by f(x)` are refused.
+// Whether evidence is `by { runtime_check(); }` and no more: what else it
+// holds may be another assert's.
 fn is_checked(evidence: i64) -> bool {
-    let n = node(evidence);
-    if Package::text()[n.pos] != '{' {
-        return unread<bool>(n.pos, "evidence other than a by block");
+    let toks = tokens_of(evidence);
+    var said: u8[>..] = [];
+    for i in toks.first..toks.first + toks.n {
+        said.append(word(i));
     }
-    for i in 0..Package::tree().toks.len {
-        let t = Package::tree().toks[i];
-        if t.pos > n.pos && t.end <= n.end && word(i) == "runtime_check" {
-            return true;
-        }
-    }
-    return false;
+    return said == "{runtime_check();}" || said == "{runtime_check()}";
 }
 
 // `return vals;`, or the expression `tail` that ends a function's body.
