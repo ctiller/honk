@@ -2,9 +2,11 @@
 import zlib from "../zlib";
 import .scene_bundle;
 import .inspect_args;
-import .editor;
+import .inspect_view;
 import std.os.win32.native;
+import std.ui;
 import std.ui.windows;
+import std.strings;
 import os;
 
 capability ProgramImage {
@@ -44,33 +46,111 @@ handler Executable for ProgramImage {
     }
 }
 
-fn display(frame: const panel::Frame&, title: const u8[:]) -> i64 / { excl ui::Window } {
+// Use the same process steps for wall-clock playback and frame captures.
+// Skip Vulkan work when playheads return to the previously drawn frames.
+fn step_sprites(scene: canvas::SceneTree&, steps: i64) -> bool / {} {
+    var changed = false;
+    var signals: canvas::AnimationSignal[>..] = [];
+    for id in 0..scene.branches.len {
+        var p = scene.branches[id].node.player;
+        if !p.playing {
+            continue;
+        }
+        let previous = p.frame;
+        for i in 0..steps {
+            signals.resize(0) by runtime_check();
+            canvas::advance(p, scene.clips, scene.frames, 1.0 / 60.0, signals);
+            if !p.playing {
+                break;
+            }
+        }
+        scene.branches[id].node.player = p;
+        changed = changed || p.frame != previous;
+    }
+    changed
+}
+
+fn animating(scene: const canvas::SceneTree&) -> bool / {} {
+    for branch in scene.branches {
+        let p = branch.node.player;
+        if canvas::playing_speed(p) != 0.0 && (scene.clips[p.animation] by runtime_check()).speed != 0.0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn display(session: vulkan::Session&, view: Preview, scene: excl canvas::SceneTree&,
+    rgb: excl u8[>..]&, title: const u8[:], animated: bool) -> i64 {
     if !ui::Window::open(title, 1220, 780) {
         return 5;
     }
     defer {
         ui::Window::close();
     }
+    let width = view.width as! i32;
+    let height = view.height as! i32;
+    var running = animated;
+    var paused = false;
+    var previous = Clock::clock_ns();
+    var carry = 0;
     loop {
         let event = ui::Window::next();
         if event.kind == ui::Kind.Close || (event.kind == ui::Kind.Key && event.key == ui::Key.Escape) {
             return 0;
         }
-        if event.kind == ui::Kind.Error || !ui::Window::begin(0x101622) {
+        if event.kind == ui::Kind.Error {
             return 5;
         }
-        let scale = min(event.width as f64 / frame.width, event.height as f64 / frame.height);
-        let w = max(1i32, (frame.width * scale) as! i32);
-        let h = max(1i32, (frame.height * scale) as! i32);
+        var changed = false;
+        if running {
+            let now = Clock::clock_ns();
+            // Limit catch-up after a stall, preserving fractional ticks.
+            let elapsed = min(250000000, max(0, now - previous by runtime_check()));
+            previous = now;
+            if !paused {
+                carry += elapsed * 60; by runtime_check()
+            }
+            var steps = carry / 1000000000;
+            carry %= 1000000000;
+            if event.kind == ui::Kind.Key {
+                if event.key == ui::Key.Space {
+                    paused = !paused;
+                } else if paused && event.key == ui::Key.Right {
+                    steps = 1;
+                }
+            }
+            if steps > 0 {
+                changed = step_sprites(scene, steps);
+                running = animating(scene);
+            }
+        }
+        if changed {
+            var pixels: u8[>..] = [];
+            let code = render_view(session, view, excl scene, pixels);
+            if code != 0 {
+                return code;
+            }
+            rgb.resize(0) by runtime_check();
+            preview_image(pixels, view, rgb);
+        } else if event.kind == ui::Kind.Tick {
+            continue;
+        }
+        if !ui::Window::begin(0x101622) {
+            return 5;
+        }
+        let scale = min(event.width as f64 / width, event.height as f64 / height);
+        let w = max(1i32, (width * scale) as! i32);
+        let h = max(1i32, (height * scale) as! i32);
         let rect = ui::rect((event.width - w) / 2 by runtime_check(), (event.height - h) / 2 by runtime_check(), w, h);
-        ui::Window::image(rect, frame.width, frame.height, frame.rgb);
+        ui::Window::image(rect, width, height, rgb);
         if !ui::Window::present() {
             return 5;
         }
     }
 }
 
-fn play(bytes: const u8[:], output: const u8[:], device: u32) -> i64 {
+fn play(bytes: const u8[:], output: const u8[:], device: u32, steps: i64) -> i64 {
     var r = binary::reader(bytes);
     let width, height, mode, path, theme, ok = bundle::header(r);
     if !ok {
@@ -85,10 +165,10 @@ fn play(bytes: const u8[:], output: const u8[:], device: u32) -> i64 {
         Stdio::write_err("Cannot load embedded scene\n");
         return 3;
     }
-    render_loaded(packed, path, output, width, height, mode, device)
+    render_loaded(packed, path, output, width, height, mode, device, steps)
 }
 
-fn render_loaded(packed: const tscn::PackedScene&, path: const u8[:], output: const u8[:], width: u32, height: u32, mode: u32, device: u32) -> i64 {
+fn render_loaded(packed: const tscn::PackedScene&, path: const u8[:], output: const u8[:], width: u32, height: u32, mode: u32, device: u32, steps: i64) -> i64 {
     var session = vulkan::Session {};
     defer {
         let closed = vulkan::close(session);
@@ -100,8 +180,15 @@ fn render_loaded(packed: const tscn::PackedScene&, path: const u8[:], output: co
     let view = Preview { width: width, height: height, spatial_view: mode == 3, device: device,
         live: false, editor: false, chrome: false };
     var scene = canvas::SceneTree {};
+    let prepared = prepare_view(session, packed, view, "", excl scene);
+    if prepared != 0 {
+        return prepared;
+    }
+    if steps > 0 && !view.spatial_view {
+        let changed = step_sprites(scene, steps);
+    }
     var pixels: u8[>..] = [];
-    let code = capture(session, packed, view, "", excl scene, pixels);
+    let code = render_view(session, view, excl scene, pixels);
     if code != 0 {
         return code;
     }
@@ -113,12 +200,16 @@ fn render_loaded(packed: const tscn::PackedScene&, path: const u8[:], output: co
             Err err => 7,
         };
     }
-    var frame = panel::Frame {};
-    editor_frame(scene, pixels, view, frame);
+    var rgb: u8[>..] = [];
+    preview_image(pixels, view, rgb);
+    let animated = !view.spatial_view && animating(scene);
     var window = ui::WindowsState {};
+    if animated {
+        window.tick_ms = 16;
+    }
     with win32::Native {
         with ui::Windows(window) {
-            display(frame, path)
+            display(session, view, excl scene, excl rgb, path, animated)
         }
     }
 }
@@ -139,10 +230,21 @@ fn launch() -> i64 {
         count -= 2;
     }
     var output: const u8[:] = "";
+    var steps = 0;
+    if count == 5 && args[3] == "--frame" {
+        let value = args[4];
+        let n, ok = parse_uint(value);
+        if !ok || n > 3600 || value.len == 0 || value[0] == '+' {
+            Stdio::write_err("Expected a frame from 0 through 3600\n");
+            return 2;
+        }
+        steps = n as! i64;
+        count -= 2;
+    }
     if count == 3 && args[1] == "--snapshot" && args[2].len > 5 && (args[2][args[2].len - 5..] by runtime_check()) == ".html" {
         output = args[2];
     } else if count != 1 {
-        Stdio::write_err("Usage: game [--snapshot OUTPUT.html] [--device ADAPTER]\n");
+        Stdio::write_err("Usage: game [--snapshot OUTPUT.html [--frame N]] [--device ADAPTER]\n");
         return 2;
     }
     if device > 4096 {
@@ -153,7 +255,7 @@ fn launch() -> i64 {
     if !ProgramImage::read(image) {
         return 3;
     }
-    play(bundle::archive(image), output, device)
+    play(bundle::archive(image), output, device, steps)
 }
 
 program main() -> i64 / { Os, Foreign } {
