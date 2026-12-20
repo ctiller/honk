@@ -10,11 +10,13 @@ RUN = {
     "argument_types": "3 3 6 3 4 6\n101 200 307\n",
     "two_programs": "3\n4 5 6\n3\n7\n",
     "program_in_handler": "34\n45\n",
+    "joined_handles": "1 2 3 4 9\n7\n5 15\n",
 }
 REJECT = {
     "reject_overload": "Thread",
     "reject_program": "Thread",
     "reject_handler": "Ask",
+    "reject_joined": "Ask",
 }
 
 

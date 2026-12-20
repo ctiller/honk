@@ -15,10 +15,9 @@ let v = match j { Dot => 0, Line & l => l.n, Box & b => b.w * b.h };
 honki rejects the arm: "cannot bind the payload of fixed-mode Sh by
 reference". It does the same for a join matched directly
 (`match (if c { ... } else { ... }) { Line & l => ... }`). honkc gives
-both joins fixed-mode `Sh` from their branches and rejects the arm the
-same way; it does not yet widen a join for a later use. honki accepts the
-join passed to a `Sh..&` parameter, which honkc rejects ("cannot
-pass Sh as Sh..&").
+the binder the local `j` in variable mode and accepts
+(`honkc/tc/testdata/variant_branches/widen_binders.honk`), but gives the
+join matched directly fixed-mode `Sh` and rejects its arm as honki does.
 
 Question: does an `&` payload binder widen a join of fixed-size variants
 to variable mode, so the program is valid, or is it an error?
