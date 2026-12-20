@@ -172,6 +172,9 @@ RUNNERS = {
     "honkc/tc/testdata/default_type_arguments/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/tc/testdata/bare_breaks/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
     "honkc/tc/testdata/effect_defaults/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
@@ -200,6 +203,9 @@ RUNNERS = {
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
     "honkc/tc/testdata/local_type_scopes/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/linear_pointee_copies/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
     "honkc/tc/testdata/long_returns/run.py": [

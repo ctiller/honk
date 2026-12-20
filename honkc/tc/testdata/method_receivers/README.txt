@@ -5,8 +5,10 @@ Run with an existing compiler:
 
 The expected outputs derive from the selected method and installed Value
 handler. They cover a reference-returning call, generic call, conditional,
-function value, generated program handle, nominal namespace priority and an
-array builtin colliding with a global function that has an effectful default.
+function value, generated program handle, nominal namespace priority, an
+array builtin colliding with a global function that has an effectful default,
+and the same collision on an array field of a struct reference, where the
+global function needs a capability.
 These are intended-valid programs, including broader gaps retained for
 stable-versus-current attribution; a baseline failure does not change its
 semantic oracle.
