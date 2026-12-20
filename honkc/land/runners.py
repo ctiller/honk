@@ -234,6 +234,9 @@ RUNNERS = {
     "honkc/tc/testdata/owner_relay/run.py": [
         ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
     ],
+    "honkc/tc/testdata/restated_types/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
     "honkc/tc/testdata/scalar_ref_holders/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
