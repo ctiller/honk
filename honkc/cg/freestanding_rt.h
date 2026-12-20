@@ -433,10 +433,11 @@ static void (*gs_fs_emerg_fn)(void) = gs_fs_emerg_fail;
     } while (0)
 
 /* The native stacks gs_on_stack entered and has not left, innermost
-   first: each one's memory, and the limits outside and inside it. */
+   first: each one's memory, and the limits outside and inside it; and,
+   with no memory, each defer an unwind runs (catch.rs's gs_run_defers). */
 typedef struct gs_onst {
     struct gs_onst *prev;
-    uint8_t *base; /* (NULL: a static stack, the emergency or unwind one) */
+    uint8_t *base; /* (NULL: a static stack, or a defer's limit) */
     uintptr_t outer, inner;
     int emerg; /* 1: the emergency stack; 2: the unwind stack */
 } gs_onst;
@@ -550,27 +551,25 @@ __asm__(".text\n.globl gs_fs_call_on\ngs_fs_call_on:\n"
         "  mov %rdx, %rdi\n  call *%rsi\n  mov %rbp, %rsp\n  pop %rbp\n  ret\n");
 #endif
 
-GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
-    /* (No room in GS_FS_POOL for the budget is a native stack's
-       exhaustion. malloc's classes are powers of two, so a budget takes up
-       to twice itself.) */
-    size_t need = budget > 0 ? (size_t)budget : 0;
-    if (need > GS_FS_POOL) gs_stack_check_fail();
+/* gs_fs_on_stack: f(arg) on a native stack of `need` bytes from the pool;
+   0, f not called, where the pool has no room for it (malloc's classes are
+   powers of two, so a stack takes up to twice itself). gs_on_stack: the
+   same, where no room is a native stack's exhaustion. */
+static int gs_fs_on_stack(size_t need, void (*f)(void *), void *arg) {
     size_t total = (need + GS_FS_SLOP + 15) & ~(size_t)15;
-    uint8_t *base = (uint8_t *)malloc(total);
-    if (!base) gs_stack_check_fail();
-    gs_onst s;
-    s.prev = gs_onst_head;
-    s.base = base;
-    s.outer = gs_stack_limit;
-    s.inner = (uintptr_t)base + GS_FS_SLOP;
-    s.emerg = 0;
+    uint8_t *base = need > GS_FS_POOL ? NULL : (uint8_t *)malloc(total);
+    if (!base) return 0;
+    gs_onst s = {gs_onst_head, base, gs_stack_limit, (uintptr_t)base + GS_FS_SLOP, 0};
     gs_onst_head = &s;
     GS_SET_STACK_LIMIT(s.inner);
     gs_fs_call_on(base + total, f, arg);
     gs_onst_head = s.prev;
     GS_SET_STACK_LIMIT(s.outer);
     free(base);
+    return 1;
+}
+GS_API void gs_on_stack(int64_t budget, void (*f)(void *), void *arg) {
+    if (!gs_fs_on_stack(budget > 0 ? (size_t)budget : 0, f, arg)) gs_stack_check_fail();
 }
 
 /* A native stack limit n bytes below sp, but never below the limit in

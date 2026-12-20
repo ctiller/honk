@@ -1,0 +1,229 @@
+// Microsoft PE/COFF AMD64 object format. Reuse the x64 selector's section
+// and symbol ids. COFF puts the addend in the field being relocated and
+// measures REL32 from the end of that field (ELF measures from the start).
+namespace obj;
+import .obj;
+import .elf;
+import demand.be_obj;
+import be.types;
+
+fn coff_patch(bytes: u8[:], at: i64, value: i64, n: i64) {
+    for i in 0..n {
+        bytes[at + i] = ((value >> (8 * i)) & 255) as! u8;
+    }
+}
+
+fn coff_limit(n: i64) {
+    if n < 0 || n > 0xffffffff {
+        abort("x64 COFF: object too large");
+    }
+}
+
+fn coff_check_name(name: const u8[:]) {
+    for c in name {
+        if c == 0 {
+            abort("x64 COFF: NUL in name");
+        }
+    }
+}
+
+fn coff_name(out: u8[>..]&, name: const u8[:]) {
+    if name.len > 8 {
+        abort("x64 COFF: section name too long");
+    }
+    out.append(name);
+    put(out, 0, 8 - name.len);
+}
+
+// A GOT load needs an address cell even for a statically linked program.
+// Use one relocated pointer per distinct target.
+fn coff_pointers(o: Obj&) {
+    var slots: i64[>..] = [];
+    slots.resize(o.syms.len, -1);
+    var sec = -1;
+    let count = o.rels.len;
+    for i in 0..count {
+        let r = o.rels[i].r;
+        if r.kind != be::RelocKind.GotPcRel && r.kind != be::RelocKind.GotPcRelNoRex {
+            continue;
+        }
+        if slots[r.sym] < 0 {
+            if sec < 0 {
+                sec = add_section(o, ".rdata", SecKind.Rodata, 8);
+            }
+            let at = reserve(o, sec, 8);
+            slots[r.sym] = add_symbol(o, f"gs_pointer_{r.sym}", sec, at, 8, Bind.Local, SymKind.Object);
+            add_reloc(o, sec, be::Reloc { at: at, kind: be::RelocKind.Abs64, sym: r.sym, addend: 0 });
+        }
+        o.rels[i].r.kind = be::RelocKind.Pc32;
+        o.rels[i].r.sym = slots[r.sym];
+    }
+}
+
+fn coff_section(o: const Obj&, index: i64, out: u8[>..]&) {
+    let sec = o.secs[index];
+    if sec.sh_type != SHT_PROGBITS || sec.align > 8192 || sec.name_len > 8 {
+        abort("x64 COFF: unsupported section");
+    }
+    let header = 20 + 40 * index;
+    let start = out.len;
+    for c in o.chunks {
+        if c.sec == index {
+            out.append(o.data[c.start..c.start + c.len]);
+        }
+    }
+    if out.len - start != sec.size {
+        abort("x64 COFF: inconsistent section size");
+    }
+    var count = 0;
+    for rel in o.rels {
+        if rel.sec == index {
+            count++;
+        }
+    }
+    var flags: i64 = if (sec.sh_flags & SHF_EXECINSTR) != 0 {
+        0x60000020
+    } else if (sec.sh_flags & SHF_WRITE) != 0 {
+        0xc0000040
+    } else {
+        0x40000040
+    };
+    var alignment = sec.align;
+    while alignment > 0 {
+        flags += 0x100000;
+        alignment >>= 1;
+    }
+    coff_patch(out, header + 16, sec.size, 4);
+    coff_patch(out, header + 20, start, 4);
+    if count > 0 {
+        coff_patch(out, header + 24, out.len, 4);
+    }
+    if count >= 65535 {
+        flags |= 0x1000000;
+        put32(out, count + 1);
+        put(out, 0, 6);
+    }
+    coff_patch(out, header + 32, if count >= 65535 {
+        65535
+    } else {
+        count
+    }, 2);
+    coff_patch(out, header + 36, flags, 4);
+    for rel in o.rels {
+        if rel.sec != index {
+            continue;
+        }
+        let r = rel.r;
+        let tag = match r.kind {
+            Abs64 => 1,
+            Abs32 => 2,
+            Pc32 => 4,
+            Plt32 => 4,
+            _ => 0,
+        };
+        if tag == 0 {
+            abort("x64 COFF: unsupported relocation");
+        }
+        if tag == 2 && (r.addend < -2147483648 || r.addend > 0xffffffff) {
+            abort("x64 COFF: ADDR32 addend out of range");
+        }
+        let addend = if tag == 4 {
+            r.addend + 4
+        } else {
+            r.addend
+        };
+        if tag == 4 && (addend < -2147483648 || addend > 2147483647) {
+            abort("x64 COFF: REL32 addend out of range");
+        }
+        coff_patch(out, start + r.at, addend, reloc_width(r.kind));
+        put32(out, r.at);
+        put32(out, r.sym);
+        put16(out, tag);
+    }
+}
+
+fn emit_coff(o: const Obj&, out: u8[>..]&) {
+    if o.machine != Machine.X86_64 || o.secs.len >= 0xff00 || out.len != 0 || !complete(o) {
+        abort("x64 COFF: invalid input");
+    }
+    for rel in o.rels {
+        if rel.r.kind == be::RelocKind.GotPcRel || rel.r.kind == be::RelocKind.GotPcRelNoRex {
+            // Rewrite only a private copy. Callers can append more
+            // references to the original after writing an intermediate file.
+            var image = Obj {};
+            image.secs.append(o.secs);
+            image.syms.append(o.syms);
+            image.chunks.append(o.chunks);
+            image.data.append(o.data);
+            image.rels.append(o.rels);
+            image.names.append(o.names);
+            coff_pointers(image);
+            coff_write(image, out);
+            return;
+        }
+    }
+    coff_write(o, out);
+}
+
+fn coff_write(o: const Obj&, out: u8[>..]&) {
+    if o.secs.len >= 0xff00 {
+        abort("x64 COFF: too many sections after adding pointer cells");
+    }
+    put16(out, 0x8664);
+    put16(out, o.secs.len);
+    put(out, 0, 8);
+    put32(out, o.syms.len);
+    put32(out, 0);
+    var strings: u8[>..] = [];
+    put32(strings, 0);
+    for s in o.secs {
+        // A leading slash is the COFF string-table escape even when
+        // the literal section name fits in eight bytes.
+        let name = o.names[s.name..s.name + s.name_len];
+        coff_check_name(name);
+        if name[0] == '/' {
+            coff_name(out, f"/{strings.len}");
+            strings.append(name);
+            strings.push(0);
+        } else {
+            coff_name(out, name);
+        }
+        out.resize(out.len + 32, 0);
+    }
+    for i in 0..o.secs.len {
+        coff_section(o, i, out);
+    }
+    coff_patch(out, 8, out.len, 4);
+    for s in o.syms {
+        if s.is_section || s.bind == Bind.Weak {
+            abort("x64 COFF: unsupported symbol");
+        }
+        let name = o.names[s.name..s.name + s.name_len];
+        coff_check_name(name);
+        if name.len <= 8 {
+            coff_name(out, name);
+        } else {
+            put32(out, 0);
+            put32(out, strings.len);
+            strings.append(name);
+            strings.push(0);
+        }
+        coff_limit(s.value);
+        put32(out, s.value);
+        put16(out, s.sec + 1);
+        put16(out, if s.kind == SymKind.Func {
+            32
+        } else {
+            0
+        });
+        out.push(if s.bind == Bind.Local {
+            3u8
+        } else {
+            2u8
+        });
+        out.push(0);
+    }
+    coff_limit(out.len + strings.len);
+    put32(out, strings.len);
+    out.append(strings[4..]);
+}
