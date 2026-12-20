@@ -64,6 +64,8 @@ honki/tests/typing/variant_field_moves.honk.
 copies into the handle and `run` passes on (§11.3), and the parameters
 refused as not flat at any depth (§1.1). program_two_resizable: several
 resizable parameters, each kept apart from the handle, which holds where.
+program_with_region: a handle run in an unwinding `with`'s region moves
+there, as from a local (§9.8).
 
 The runner checks honkc on each backend at -O0, -O1 and -O2. With
 `--honki <honki>` it also checks that honki prints each accepted case's
