@@ -95,8 +95,14 @@ def compare(actual, expected):
         raise ValueError(f"{actual.path} pixel byte {pos}: Honk {actual.pixels[pos]} Godot {expected.pixels[pos]}")
 
 
-def reference(godot, work, device, cases=CASES, edits=None):
+def reference(godot, work, device, cases=CASES, edits=None, ticks=None):
     flags = []
+    fps = "8"
+    if ticks is not None:
+        if len(ticks) != len(cases) or edits is not None:
+            raise ValueError("one tick count per unedited case")
+        flags.extend(["--ticks", ",".join(map(str, ticks))])
+        fps = "60"
     if edits is not None:
         if len(edits) != len(cases):
             raise ValueError("one edit list per case")
@@ -105,7 +111,7 @@ def reference(godot, work, device, cases=CASES, edits=None):
     args = [(f"res://{scene}.tscn", str(w), str(h), str(mode)) for scene, w, h, mode in cases]
     log = run([godot, "--verbose", "--gpu-index", str(device), "--rendering-method", "mobile",
                "--rendering-driver", "vulkan", "--audio-driver", "Dummy", "--resolution", "64x64",
-               "--disable-vsync", "--fixed-fps", "8", "--path", work, "--script", HERE / "inspect_oracle.gd",
+               "--disable-vsync", "--fixed-fps", fps, "--path", work, "--script", HERE / "inspect_oracle.gd",
                "--", *flags, *(arg for case in args for arg in case)], work, offscreen=True).decode()
     if f"Using Device #{device}:" not in log:
         raise RuntimeError(f"Godot did not select adapter {device}")
