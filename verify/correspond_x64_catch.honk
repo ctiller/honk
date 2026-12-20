@@ -1,0 +1,616 @@
+// The machine's `with Check` and `with Abort` regions and its failures
+// (correspond_x64.honk): the C runtime's catch frames (honk0's
+// runtime/catch.rs, catch_ext.rs; be/a64 simhost.honk does the same for
+// the A64 simulator), served over the machine's registers and memory.
+//
+// A region pushes a frame (gs_catch_push, check 1 for a Check one) and
+// calls _setjmp on the address it gave, in the region's own function:
+// _setjmp keeps what SysV's keeps, rbx, rbp, r12..r15, the stack pointer
+// after its return and its return address, and returns 0. A failure
+// (failure_info: the runtime's failure functions, their GS_FAIL_KIND and
+// message without its location) goes as gs_catch_throw sends it: a failed
+// check to the active Check frame (check_top), failing that a check other
+// than Check::stack, or an abort, to the nearest Abort frame. Its frame's
+// handler thunk (gs_catch_set_handler) runs, then the defer thunks pushed
+// since the frame (gs_defer_push) in LIFO order, with unwinding set and
+// the frame its floor, and then the jump: the kept registers back,
+// _setjmp returning 1 in rax, the registers a call may change poisoned
+// (they hold the runtime's leftovers natively). A failure during an
+// unwind that no frame at or past its floor takes ends the program with
+// `unwind out of defer during unwind`.
+//
+// The thunks run on the native stack below the failing call, called as
+// C calls them (the environment in rdi) and returning to THUNK_RET's
+// stub, one past the image's (MHost.ret_rip). A jump abandons the
+// unwinds whose thunks ran on the stack it leaves.
+namespace corr;
+import binary;
+import honkc.be.lower.host;
+import honkc.be.lower.host_2;
+import x64m from "../machine/x64";
+import .demand.correspond;
+import .correspond_ir;
+import .correspond_x64;
+import .correspond_x64_stk;
+import .correspond_x64_img;
+
+let CATCH_MAX: i64 = 64;   // GS_CATCH_MAX
+let DEFER_MAX: i64 = 4096;   // GS_DEFER_MAX
+let JB_AT: u64 = 0x600000000000;   // the frames' jmp_bufs: named, never mapped
+let JB_SIZE: u64 = 256;
+let ARENA_AT: u64 = 0x500000000000;   // gs_caught_dup's copies
+let ARENA_CHUNK: i64 = 1 << 16;
+let THUNK_GAP: u64 = 512;   // below the failing call's frame, where the runtime's own run
+let POISON: u64 = 0x5a5a5a5ad15ea580;   // (with a number below 128 added: which register)
+
+// A catch frame (gs_catch_frame): its kind (1 Check, 0 Abort, 2 an Abort
+// that takes Check::stack too), check_top before it, the defers before it,
+// its handler thunk, whether its _setjmp ran, and what _setjmp kept: rbx,
+// rbp, r12..r15, rsp, rip (inv: a gs_catch_abort/gs_catch_check call's,
+// which returns 1 first and 0 after a jump).
+struct CFrame {
+    check: i64 = 0,
+    prev_check: i64 = -1,
+    defer_depth: i64 = 0,
+    hfn: u64 = 0,
+    henv: u64 = 0,
+    set: bool = false,
+    inv: bool = false,
+    onst: i64 = 0,   // gs_on_stack's stacks entered at its push
+    ctx: u64[8] = [0; 8],
+}
+
+struct DFrame { f: u64 = 0, env: u64 = 0 }
+
+// A gs_catch_throw under way: the frame it goes to and that frame as it
+// was, the defers to leave, check_top after, unwinding and its floor
+// before (phase 2), whether its handler (1) or its defers (2) run, and
+// the stack its thunks run below.
+struct UTask {
+    at: i64 = 0,
+    frame: CFrame = CFrame {},
+    target_defer: i64 = 0,
+    saved_check: i64 = -1,
+    prev_unw: bool = false,
+    prev_floor: i64 = 0,
+    phase: i64 = 1,
+    base: u64 = 0,
+}
+
+fn catch_name(name: const u8[:]) -> bool {
+    for n in ["gs_catch_push", "_setjmp", "gs_catch_abort", "gs_catch_check", "gs_catch_depth", "gs_catch_end",
+        "gs_check_top_get", "gs_check_top_set", "gs_catch_set_handler", "gs_defer_push", "gs_defer_pop",
+        "gs_caught_kind", "gs_caught_fail_kind", "gs_caught_arg", "gs_caught_msg", "gs_caught_slice_into",
+        "gs_caught_size"] {
+        if n == name {
+            return true;
+        }
+    }
+    return false;
+}
+
+// gs_panic: `honk runtime error: <msg>` and status 70, no frame taking it.
+fn mpanic(h: MHost&, msg: const u8[:]) -> bool {
+    mfail(h, 0, msg);
+    return false;
+}
+
+// _setjmp's: the registers at the call whose return address is at rsp.
+fn keep_ctx(m: x64m::Machine&, c: CFrame&) -> bool {
+    let ret, ok = mword(m, m.regs[x64m::RSP]);
+    if !ok {
+        return false;
+    }
+    let rs: i64[6] = [x64m::RBX, x64m::RBP, x64m::R12, x64m::R13, x64m::R14, x64m::R15];
+    for k in 0..6 {
+        c.ctx[k] = m.regs[rs[k]];
+    }
+    c.ctx[6] = m.regs[x64m::RSP] + 8;
+    c.ctx[7] = ret;
+    c.set = true;
+    return true;
+}
+
+fn push_frame(h: MHost&, check: i64) -> i64 {
+    let i = h.ncatch;
+    let c = CFrame { check: check, prev_check: h.check_top, defer_depth: h.ndefer, onst: h.nonst };
+    if i < h.frames.len {
+        h.frames[i] = c;
+    } else {
+        h.frames.push(c);
+    }
+    h.ncatch++;
+    if check == 1 {
+        h.check_top = i;
+    }
+    return i;
+}
+
+// Bytes of the machine's for gs_caught_dup's copy: their address.
+fn arena_take(m: x64m::Machine&, h: MHost&, n: i64) -> u64 {
+    if h.arena_next + (n as! u64) > h.arena_end {
+        let len = if n > ARENA_CHUNK {
+            n
+        } else {
+            ARENA_CHUNK
+        };
+        let empty: u8[0] = [];
+        x64m::map_region(m, h.arena_end, len as! u64, x64m::PERM_RW, empty[..], true);
+        h.arena_next = h.arena_end;
+        h.arena_end += len as! u64;
+    }
+    let at = h.arena_next;
+    h.arena_next += n as! u64;
+    return at;
+}
+
+// Serves the catch frames' runtime functions (catch_name), as mserve.
+fn mcatch_serve(m: x64m::Machine&, h: MHost&, name: const u8[:], a: const u64[:], r: u64&) -> bool {
+    if name == "gs_catch_push" || name == "gs_catch_abort" || name == "gs_catch_check" {
+        if h.ncatch >= CATCH_MAX {
+            return mpanic(h, "too many nested with Abort or with Check regions");
+        }
+        let check = if name == "gs_catch_push" {
+            sx(a[0]) & 0xffffffff
+        } else if name == "gs_catch_check" {
+            1
+        } else {
+            0
+        };
+        let i = push_frame(h, check);
+        if name == "gs_catch_push" {
+            r = JB_AT + (i as! u64) * JB_SIZE;
+            return true;
+        }
+        // The macro's setjmp, in its caller's frame: true now.
+        h.frames[i].inv = true;
+        if !keep_ctx(m, h.frames[i]) {
+            h.other.append("a catch call's return address out of memory");
+            return false;
+        }
+        r = 1;
+        return true;
+    }
+    if name == "_setjmp" {
+        let off = a[0] - JB_AT;
+        let i = (off / JB_SIZE) as! i64;
+        if a[0] < JB_AT || off % JB_SIZE != 0 || i >= h.ncatch {
+            h.other.append(f"_setjmp of no catch frame ({a[0]})");
+            return false;
+        }
+        if !keep_ctx(m, h.frames[i]) {
+            h.other.append("_setjmp's return address out of memory");
+            return false;
+        }
+        r = 0;
+        return true;
+    }
+    if name == "gs_catch_depth" {
+        r = h.ncatch as! u64;
+        return true;
+    }
+    if name == "gs_catch_end" {
+        let d = sx(a[0]);
+        while h.ncatch > d && h.ncatch > 0 {
+            h.ncatch--;
+            if h.frames[h.ncatch].check == 1 {
+                h.check_top = h.frames[h.ncatch].prev_check;
+            }
+        }
+        return true;
+    }
+    if name == "gs_check_top_get" {
+        r = h.check_top as! u64;
+        return true;
+    }
+    if name == "gs_check_top_set" {
+        r = h.check_top as! u64;
+        h.check_top = sx(a[0]);
+        return true;
+    }
+    if name == "gs_catch_set_handler" {
+        if h.ncatch > 0 {
+            h.frames[h.ncatch - 1].hfn = a[0];
+            h.frames[h.ncatch - 1].henv = a[1];
+        }
+        return true;
+    }
+    if name == "gs_defer_push" {
+        if h.ndefer >= DEFER_MAX {
+            return mpanic(h, "too many active defer frames");
+        }
+        let d = DFrame { f: a[0], env: a[1] };
+        if h.ndefer < h.defers.len {
+            h.defers[h.ndefer] = d;
+        } else {
+            h.defers.push(d);
+        }
+        h.ndefer++;
+        return true;
+    }
+    if name == "gs_defer_pop" {
+        if h.ndefer > 0 {
+            h.ndefer--;
+        }
+        return true;
+    }
+    if name == "gs_caught_kind" || name == "gs_caught_fail_kind" {
+        r = (if name == "gs_caught_kind" {
+            h.caught_k
+        } else {
+            h.caught_fail_k
+        }) as! u64;
+        return true;
+    }
+    if name == "gs_caught_arg" {
+        let i = sx(a[0]);
+        r = if i >= 0 && i < 3 {
+            h.caught_a[i] as! u64
+        } else {
+            0
+        };
+        return true;
+    }
+    if name == "gs_caught_size" {
+        r = h.caught_n as! u64;
+        return true;
+    }
+    if name == "gs_caught_msg" {
+        if h.caught_n > 0 {
+            mappend(m, h, a[0], a[1], h.caught[h.caught_from..h.caught_from + h.caught_n]);
+        }
+        return h.other.len == 0;
+    }
+    // gs_caught_slice_into(out): {gs_caught_dup(), gs_caught_size()}.
+    let n = h.caught_n;
+    let p = arena_take(m, h, if n > 0 {
+        n
+    } else {
+        1
+    });
+    if !mput(m, p, h.caught[h.caught_from..h.caught_from + n]) || !mset_word(m, a[0], p) || !mset_word(m, a[0] + 8, n as! u64) {
+        h.other.append("caught_slice out of memory");
+        return false;
+    }
+    return true;
+}
+
+// The NUL-terminated text at addr ("?" where none can be read).
+fn mtext(m: x64m::Machine&, addr: u64, out: u8[>..]&) {
+    var at = addr;
+    loop {
+        let b, ok = mrd(m, at);
+        if !ok {
+            if at == addr {
+                out.append("?");
+            }
+            return;
+        }
+        if b == 0 {
+            return;
+        }
+        out.push(b);
+        at++;
+    }
+}
+
+fn set_fail(h: MHost&, k: i64, x: i64, y: i64, z: i64) {
+    h.fkind = k;
+    h.fargs[0] = x;
+    h.fargs[1] = y;
+    h.fargs[2] = z;
+}
+
+// A float conversion's failure (gs_asfail_f): its message to t.
+fn as_fail_f(h: MHost&, why: const u8[:], bits: u64, is32: bool, tname: const u8[:], t: u8[>..]&) {
+    let b: u64 = if is32 {
+        binary::bits_of_f32(lower::f64_at(bits) as f32)
+    } else {
+        bits
+    };
+    set_fail(h, CK_CONVERT, b as! i64, 0, 0);
+    format(t, f"as conversion {why}: ");
+    lower::float_text(b, is32, t);
+    format(t, f" as {tname}");
+}
+
+// The runtime's failure function name on a: whether it fails (a checked
+// conversion or the stack check may not; then its result to r), and
+// then GS_FAIL_KIND as it sets it and its message (impl_core.rs,
+// native.rs, header_api.rs). False with h.other when it is no failure the
+// harness knows.
+fn failure_info(m: x64m::Machine&, h: MHost&, name: const u8[:], a: const u64[:], r: u64&, t: u8[>..]&) -> bool, bool {
+    h.cfrom = h.cmsg.len;
+    if name == "gs_ir_f2ichk" || name == "gs_ir_f2uchk" {
+        let d = lower::f64_at(a[0]);
+        let is32 = (a[1] & 0xffffffff) != 0;
+        if name == "gs_ir_f2ichk" {
+            var tn: u8[>..] = [];
+            mtext(m, a[4], tn);
+            if !(d >= -9223372036854775808.0 && d < 9223372036854775808.0) {
+                as_fail_f(h, "out of range", a[0], is32, tn[..], t);
+                return true, true;
+            }
+            let v = d as! i64;
+            if v < sx(a[2]) || v > sx(a[3]) {
+                as_fail_f(h, "out of range", a[0], is32, tn[..], t);
+                return true, true;
+            }
+            let vf: f64 = v;
+            if vf != d {
+                as_fail_f(h, "changes the value", a[0], is32, tn[..], t);
+                return true, true;
+            }
+            r = v as! u64;
+            return false, true;
+        }
+        if !(d >= 0.0 && d < 18446744073709551616.0) {
+            as_fail_f(h, "out of range", a[0], is32, "u64", t);
+            return true, true;
+        }
+        let u = d as! u64;
+        let uf: f64 = u;
+        if uf != d {
+            as_fail_f(h, "changes the value", a[0], is32, "u64", t);
+            return true, true;
+        }
+        r = u;
+        return false, true;
+    }
+    if name == "gs_stack_check" {
+        if m.regs[x64m::RSP] >= h.limit {
+            return false, true;
+        }
+        set_fail(h, CK_STACK, 0, 0, 0);
+        t.append("native call stack overflow");
+        return true, true;
+    }
+    if name == "gs_stack_check_fail" {
+        set_fail(h, CK_STACK, 0, 0, 0);
+        t.append("native call stack overflow");
+        return true, true;
+    }
+    let k = failure_of(name, a);
+    if k < 0 {
+        h.other.append(f"{LIMIT}the runtime function {name} is not served on the machine model");
+        return false, false;
+    }
+    if name == "gs_ovf" {
+        set_fail(h, CK_OVERFLOW, 0, 0, 0);
+        format(t, f"integer overflow: {sx(a[0])} ");
+        mtext(m, a[1], t);
+        format(t, f" {sx(a[2])} at ");
+        mtext(m, a[3], t);
+    } else if name == "gs_ovf_neg" {
+        set_fail(h, CK_OVERFLOW, 0, 0, 0);
+        format(t, f"integer overflow: -({sx(a[0])}) at ");
+        mtext(m, a[1], t);
+    } else if name == "gs_divfail" {
+        set_fail(h, CK_DIVIDE, 0, 0, 0);
+        t.append("division by zero");
+    } else if name == "gs_divovf" {
+        set_fail(h, CK_OVERFLOW, 0, 0, 0);
+        t.append("integer overflow in division");
+    } else if name == "gs_idxfail" {
+        set_fail(h, CK_INDEX, sx(a[0]), sx(a[1]), 0);
+        format(t, f"index {sx(a[0])} out of bounds (length {sx(a[1])})");
+    } else if name == "gs_checkfail" {
+        set_fail(h, k, sx(a[1]), sx(a[2]), sx(a[3]));
+        t.append(lower::err_msg(a[4]));
+    } else if name == "gs_abort" {
+        // GS_FAIL_KIND only for the errors that are checks.
+        if k != 0 {
+            set_fail(h, k, 0, 0, 0);
+        }
+        t.append(lower::err_msg(a[0]));
+    } else if name == "gs_asfail_i" || name == "gs_asfail_u" {
+        set_fail(h, CK_CONVERT, sx(a[1]), 0, 0);
+        t.append("as conversion ");
+        mtext(m, a[0], t);
+        if name == "gs_asfail_i" {
+            format(t, f": {sx(a[1])} as ");
+        } else {
+            format(t, f": {a[1]} as ");
+        }
+        mtext(m, a[2], t);
+    } else if name == "gs_checkfail_msg" || name == "gs_contract_fail" || name == "gs_abort_msg" {
+        var at = 0;
+        if name == "gs_checkfail_msg" {
+            set_fail(h, k, sx(a[1]), sx(a[2]), sx(a[3]));
+            at = 4;
+        } else if name == "gs_contract_fail" {
+            set_fail(h, CK_CONTRACT, 0, 0, 0);
+        }
+        let n = sx(a[at + 1]);
+        if n > 0 && !mbytes(m, a[at], n, t) {
+            h.other.append("a failure's message out of memory");
+            return false, false;
+        }
+        if caller_msg(name, k) {
+            h.cmsg.append(t[..]);
+        }
+    } else {
+        // gs_stack_overflow: the data stack's report and the end, no frame
+        // taking it (impl_core.rs).
+        mfail(h, k, "");
+        return false, false;
+    }
+    return true, true;
+}
+
+// The runtime's failures: a call that does not fail returns (true), a
+// failure goes to its catch frame (true, h.jumped) or ends the run.
+fn mfail_serve(m: x64m::Machine&, h: MHost&, name: const u8[:], a: const u64[:], r: u64&) -> bool {
+    var t: u8[>..] = [];
+    let fails, ok = failure_info(m, h, name, a, r, t);
+    if !ok {
+        return false;
+    }
+    if !fails {
+        return true;
+    }
+    return mfail_throw(m, h, h.fkind, t[..]);
+}
+
+// A failure of kind (h.fkind set) with message t: to its catch frame
+// (true, h.jumped) or the run's end.
+fn mfail_throw(m: x64m::Machine&, h: MHost&, kind: i64, t: const u8[:]) -> bool {
+    if mthrow(m, h, t) {
+        return true;
+    }
+    if h.other.len > 0 {
+        return false;
+    }
+    if h.double {
+        h.double = false;
+        mfail(h, 0, DOUBLE_UNWIND_MSG);
+        return false;
+    }
+    mfail(h, kind, t);
+    return false;
+}
+
+// gs_catch_throw: true if a frame takes the failure (the machine then
+// runs its handler, its defers or the jump).
+fn mthrow(m: x64m::Machine&, h: MHost&, msg: const u8[:]) -> bool {
+    let kind = h.fkind;
+    h.fkind = 0;
+    var at = -1;
+    let ct = h.check_top;
+    if kind != 0 && ct >= 0 && ct < h.ncatch && h.frames[ct].check == 1 {
+        at = ct;
+    }
+    var i = h.ncatch - 1;
+    while i >= 0 && at < 0 {
+        let c = h.frames[i].check;
+        if c != 1 && (kind != CK_STACK || c == 2) {
+            at = i;
+        }
+        i--;
+    }
+    if h.unwinding && (at < 0 || at < h.floor) {
+        h.unwinding = false;
+        h.ncatch = 0;
+        h.check_top = -1;
+        h.ndefer = 0;
+        h.double = true;
+        return false;
+    }
+    if at < 0 {
+        return false;
+    }
+    let fr = h.frames[at];
+    if !fr.set {
+        h.other.append("a failure to a catch frame whose _setjmp has not run");
+        return false;
+    }
+    h.caught_from = h.caught.len;
+    h.caught_n = msg.len;
+    h.caught.append(msg);
+    h.caught_k = if fr.check == 1 {
+        kind
+    } else {
+        0
+    };
+    h.caught_fail_k = kind;
+    for k in 0..3 {
+        h.caught_a[k] = h.fargs[k];
+    }
+    h.ncatch = at;
+    h.check_top = fr.prev_check;
+    let base = (m.regs[x64m::RSP] - THUNK_GAP) / 16 * 16;
+    let task = UTask { at: at, frame: fr, target_defer: fr.defer_depth, saved_check: fr.prev_check, base: base };
+    if h.ntask < h.tasks.len {
+        h.tasks[h.ntask] = task;
+    } else {
+        h.tasks.push(task);
+    }
+    h.ntask++;
+    under_push(m, h, h.ret_rip, -h.ntask);
+    h.jumped = true;
+    if fr.hfn != 0 {
+        return call_thunk(m, h, fr.hfn, fr.henv, base);
+    }
+    return unwind_step(m, h);
+}
+
+// Calls thunk f(env) below base, returning to THUNK_RET.
+fn call_thunk(m: x64m::Machine&, h: MHost&, f: u64, env: u64, base: u64) -> bool {
+    if !mset_word(m, base - 8, h.ret_rip) {
+        h.other.append("a thunk's frame out of memory");
+        return false;
+    }
+    m.regs[x64m::RSP] = base - 8;
+    m.regs[x64m::RDI] = env;
+    m.rip = f;
+    return true;
+}
+
+// The innermost unwind's next step: its defers after its handler, then
+// its jump.
+fn unwind_step(m: x64m::Machine&, h: MHost&) -> bool {
+    let ti = h.ntask - 1;
+    if h.tasks[ti].phase == 1 {
+        h.tasks[ti].prev_unw = h.unwinding;
+        h.tasks[ti].prev_floor = h.floor;
+        h.unwinding = true;
+        h.floor = h.tasks[ti].at;
+        h.tasks[ti].phase = 2;
+    }
+    while h.ndefer > h.tasks[ti].target_defer {
+        h.ndefer--;
+        let d = h.defers[h.ndefer];
+        if d.f != 0 {
+            return call_thunk(m, h, d.f, d.env, h.tasks[ti].base);
+        }
+    }
+    h.ntask--;
+    under_trim(h);
+    let t = h.tasks[h.ntask];
+    h.unwinding = t.prev_unw;
+    h.floor = t.prev_floor;
+    h.ncatch = t.at;
+    h.check_top = t.saved_check;
+    if t.at < h.frames.len {
+        h.frames[t.at] = t.frame;
+    }
+    long_jump(m, h, t.frame);
+    return true;
+}
+
+// longjmp(jb, 1) to frame c's _setjmp.
+fn long_jump(m: x64m::Machine&, h: MHost&, c: const CFrame&) {
+    let sp = c.ctx[6];
+    while h.ntask > 0 && h.tasks[h.ntask - 1].base < sp {
+        h.ntask--;
+    }
+    under_trim(h);
+    onst_unwind_to(m, h, c.onst);
+    let keep: i64[6] = [x64m::RBX, x64m::RBP, x64m::R12, x64m::R13, x64m::R14, x64m::R15];
+    let lost: i64[8] = [x64m::RCX, x64m::RDX, x64m::RSI, x64m::RDI, x64m::R8, x64m::R9, x64m::R10, x64m::R11];
+    for k in 0..8 {
+        m.regs[lost[k]] = POISON | (lost[k] as! u64);
+    }
+    for k in 0..m.xmm.len {
+        m.xmm[k] = POISON | ((k + 16) as! u64);
+    }
+    for k in 0..6 {
+        m.regs[keep[k]] = c.ctx[k];
+    }
+    m.regs[x64m::RSP] = sp;
+    m.rip = c.ctx[7];
+    m.regs[x64m::RAX] = if c.inv {
+        0
+    } else {
+        1
+    };
+}
+
+// A thunk returned to THUNK_RET: the unwind it belongs to goes on.
+fn thunk_returned(m: x64m::Machine&, h: MHost&) -> bool {
+    if h.ntask == 0 {
+        h.other.append("a return to THUNK_RET with no unwind under way");
+        return false;
+    }
+    return unwind_step(m, h);
+}

@@ -1,0 +1,395 @@
+// The run of be/lower's module on be/ir's interpreter for compiled and
+// ir_run (verify/demand/correspond.honk): be/lower's host
+// (be/lower/host_2.honk run_program_in_args) restated without the
+// platform. Its runtime functions are served as the host serves them
+// (lower::serve, serve_mem), except those that reach the platform, which
+// the corresponding run does not have: standard input is empty, and a
+// call of the file system, environment, clocks or randomness
+// (hostfs.honk's FS_FUNCS) or of a thread or queue (hostthr.honk) ends the
+// run in Other. The run's standard output is the host's `out`, its
+// standard error the host's `err`.
+namespace corr;
+import os;
+import honkc from "../honkc";
+import honkc.core.core;
+import honkc.be.ir.ir;
+import honkc.be.ir.interp;
+import honkc.be.lower.lower;
+import honkc.be.lower.host;
+import honkc.be.lower.host_2;
+import honkc.be.lower.hostfs;
+import honkc.be.lower.hostsp;
+import honkc.be.lower.hostthr;
+import honkc.be.lower.hostx;
+import .demand.correspond;
+import .correspond_ref;
+import .correspond_sync;
+
+// The interpreter's fuel (stage_ir.honk IR_FUEL): the steps of a run.
+let IR_RUN_FUEL: i64 = 2000000000;
+
+// The Abort a failure makes when it would unwind out of a defer during an
+// unwind (catch.rs), and the host's report of it (host.honk fail_msg).
+let DOUBLE_UNWIND_MSG: const u8[:] = "unwind out of defer during unwind";
+let DOUBLE_UNWIND_REPORT: const u8[:] = "honk runtime error: unwind out of defer during unwind\n";
+
+// A run's end as a Seen: out is standard output, err standard error.
+// code is a Status's status (its low 8 bits are kept) or a Check's kind.
+fn ir_seen(end: End, code: i64, out: const u8[:], err: const u8[:]) -> Seen {
+    var t: u8[>..] = [];
+    t.append(out);
+    t.append(err);
+    return Seen {
+        end: end,
+        code: if end == End.Status {
+            code & 255
+        } else {
+            code
+        },
+        outs: out.len,
+        trace: copy(t)
+    };
+}
+
+// A failure no handler took (status 70) in the runtime function name, on
+// arguments a (be/lower's host serves the catch frames themselves, as
+// catch.rs does: host.honk throw_to; a failure during an unwind that ends
+// the run is the double unwind's Abort, above): an unhandled Check, by
+// the kind the call names (as be/lower
+// host_2.honk serve's fail_kind, GS_FAIL_KIND, whose 1 to 8 are the
+// demand's CK_*: the host's own record is cleared by throw_to before the
+// run ends), 0 for an Abort, or -1 where the call is no failure this
+// classifies. The runtime's report is left out of the trace; an Abort's
+// `honk runtime error: `, message and newline, which are contract
+// (language §9.3), are put back.
+fn failure_of(name: const u8[:], a: const u64[:]) -> i64 {
+    if name == "gs_ovf" || name == "gs_ovf_neg" || name == "gs_divovf" {
+        return CK_OVERFLOW;
+    }
+    if name == "gs_divfail" {
+        return CK_DIVIDE;
+    }
+    if name == "gs_idxfail" {
+        return CK_INDEX;
+    }
+    if name == "gs_checkfail" || name == "gs_checkfail_msg" {
+        let k = (a[0] as! i64) & 0xffffffff;
+        return if k >= CK_INDEX && k <= CK_CONTRACT {
+            k
+        } else {
+            -1
+        };
+    }
+    if name == "gs_asfail_i" || name == "gs_asfail_u" || name == "gs_ir_f2ichk" || name == "gs_ir_f2uchk" {
+        return CK_CONVERT;
+    }
+    if name == "gs_contract_fail" {
+        return CK_CONTRACT;
+    }
+    if name == "gs_stack_check" || name == "gs_stack_check_fail" || name == "gs_stack_overflow" {
+        return CK_STACK;
+    }
+    if name == "gs_abort" {
+        return abort_kind(a[0]);
+    }
+    if name == "gs_abort_msg" || corrupt_pool(name) {
+        return 0;
+    }
+    return -1;
+}
+
+// Whether name is a runtime function of std's slice pools (hostsp.honk),
+// whose only failure is the Abort CORRUPT_MSG.
+fn corrupt_pool(name: const u8[:]) -> bool {
+    return name == "gs_slice_pool_place" || name == "gs_slice_pool_free" || name == "gs_slice_pool_regrow";
+}
+
+let CORRUPT_MSG: const u8[:] = "slice pool span tree is corrupt";
+
+// gs_abort's error as a Check kind, 0 for an Abort with the error's text
+// (be/lower host_2.honk serve, impl_core.rs gs_abort).
+fn abort_kind(err: u64) -> i64 {
+    let e = (err as! i64) & 0xffffffff;
+    if e == 0 {
+        return CK_CAPACITY;
+    }
+    if e == 1 || e == 20 || e == 6 || e == 7 || e == 15 || e == 21 {
+        return CK_RANGE;
+    }
+    if e == 2 || e == 14 {
+        return CK_CONVERT;
+    }
+    if e == 3 {
+        return CK_CONTRACT;
+    }
+    return 0;
+}
+
+// Whether a failure in name of kind k carries a message its caller passed
+// (language §3.3's msg of range_index and check_length, a Check::range or
+// Check::capacity): be/lower's check_fail_if passes it to gs_checkfail_msg,
+// its address and length after the kind and three operands. (index_of's
+// failure honki finds stuck, the checker having rooted it at the array.)
+fn caller_msg(name: const u8[:], k: i64) -> bool {
+    return name == "gs_checkfail_msg" && (k == CK_RANGE || k == CK_CAPACITY);
+}
+
+// An unhandled failure's Seen, a Check of kind k or (k = 0) an Abort: err is standard
+// error before the runtime's report, msg an Abort's message or the message
+// a Check's caller passed (language §9.3).
+fn failed_seen(k: i64, out: const u8[:], err: const u8[:], msg: const u8[:]) -> Seen {
+    if k > 0 {
+        var t: u8[>..] = [];
+        t.append(out);
+        t.append(err);
+        var m: u8[>..] = [];
+        m.append(msg);
+        return Seen { end: End.Check, code: k, message: copy(m), outs: out.len, trace: copy(t) };
+    }
+    var e: u8[>..] = [];
+    e.append(err);
+    e.append("honk runtime error: ");
+    e.append(msg);
+    e.push('\n');
+    return ir_seen(End.Abort, 0, out, e[..]);
+}
+
+fn ir_other(out: const u8[:], err: const u8[:], why: const u8[:]) -> Seen {
+    var e: u8[>..] = [];
+    e.append(err);
+    format(e, f"\n[correspond: {why}]\n");
+    return ir_seen(End.Other, 0, out, e[..]);
+}
+
+// A call of a runtime function that reads standard input: the end of
+// input at once (an empty standard input), as the host's
+// gs_os_read_line, gs_os_read_stdin and gs_os_read_stdin_max with no_stdin.
+fn stdin_name(name: const u8[:]) -> bool {
+    return name == "gs_os_read_line" || name == "gs_os_read_stdin" || name == "gs_os_read_stdin_max";
+}
+
+// Runs gs_main of the module in ir::Ir on the interpreter.
+fn ir_interp_run(sy: Syncs&) -> Seen / { ir::Ir, core::Core } {
+    var out: u8[>..] = [];
+    var err: u8[>..] = [];
+    let f = ir::func_named("gs_main");
+    if f < 0 {
+        return ir_other(out, err, "no gs_main");
+    }
+    var m = ir::Machine {};
+    ir::setup(m);
+    for d in sy.datas {
+        atomic_place(sy, m.data_at[d] as! u64);
+    }
+    let entered = ir::enter(m, f);
+    if entered != 0 {
+        return ir_other(out, err, "gs_main cannot be entered");
+    }
+    var res: u64[>..] = [];
+    var h = lower::Host {};
+    h.os.no_stdin = true;
+    // No arguments but the program's name, the root file's path (as
+    // `honkc run main.honk` and honki's run give it).
+    h.arg_starts.push(0);
+    h.arg_lens.push(PROGRAM_NAME.len);
+    h.arg_bytes.append(PROGRAM_NAME);
+    var xs = lower::XState {};
+    var queues: u64 = 0;   // queues made (gs_qinit)
+    var ts = lower::Sched {};
+    var steps = 0;
+    var why: u8[>..] = [];
+    var seen = ir_other(out, err, "the run did not end");
+    var done = false;
+    with Abort {
+        effect abort(msg) {
+            // What the host cannot run (lower::UNSUPPORTED), or its failure.
+            why.append(msg);
+            unwind
+        }
+    } {
+        while !done {
+            if steps >= IR_RUN_FUEL {
+                err.append(h.err);
+                seen = ir_seen(End.Fuel, 0, out, err);
+                done = true;
+                break;
+            }
+            steps++;
+            if h.nunwind > 0 && m.frames.len == h.unwinds[h.nunwind - 1].return_depth + 1 {
+                let ufr = m.frames[m.frames.len - 1];
+                if ufr.inst >= 0 && ir::Ir::insts()[ufr.inst].op == ir::Op.Return {
+                    let done_fr = m.frames.pop();
+                    m.regs.resize(done_fr.base);
+                    m.mem.resize(done_fr.sp);
+                    lower::advance_unwind(excl m, h);
+                    continue;
+                }
+            }
+            let code = ir::step(excl m);
+            if code == ir::RUN_RETURNED && m.frames.len > 0 {
+                seen = ir_other(out, err, "a worker returned");
+                done = true;
+                break;
+            }
+            if code == ir::RUN_RETURNED {
+                let st = if m.tmp.len > 0 {
+                    (m.tmp[0] as! i64) & 255
+                } else {
+                    0
+                };
+                err.append(h.err);
+                seen = ir_seen(End.Status, st, out, err);
+                done = true;
+                break;
+            }
+            if code == ir::RUN_EXTERN {
+                let fi = m.frames.len - 1;
+                let fr = m.frames[fi];
+                let n = ir::Ir::insts()[fr.inst];
+                let name = if n.op == ir::Op.StackCheck {
+                    "gs_stack_check"
+                } else {
+                    ir::name_of(ir::Ir::funcs()[n.ref].name)
+                };
+                res.clear();
+                var args: u64[>..] = [];
+                args.append(m.tmp);
+                var text: u8[>..] = [];
+                var val: u64 = 0;
+                if text_call(name) && lower::in_mem(m, args[0], args[1] as! i64) {
+                    ir::bytes_at(m, args[0], args[1] as! i64, text);
+                }
+                if atomic_call(name) && lower::in_mem(m, args[0], args[1] as! i64) {
+                    val = ir::load_bytes(m, args[0], args[1] as! i64);
+                }
+                sync_call(sy, name, args[..], text[..], val);
+                ir_shot(sy, m, true);
+                var clk: u64 = 0;
+                var s = lower::go_on();
+                let before = h.err.len;
+                let was_unwinding = h.unwinding;
+                if stdin_name(name) {
+                    res.push(if name == "gs_os_read_stdin" {
+                        1
+                    } else {
+                        0
+                    });
+                } else if name == "gs_os_getenv" {
+                    // NoEnv (correspond_fs.honk): no variable is set.
+                    res.push(0);
+                } else if name == "gs_qinit" {
+                    // A queue made, its word naming it, as on the machine.
+                    queues += 1;
+                    ir::store_bytes(m, args[0], 8, queues);
+                } else if script_serve(sy, name, args[..], clk) {
+                    res.push(clk);
+                } else if lower::thr_has(name) || lower::fs_has(name) {
+                    err.append(h.err);
+                    seen = ir_other(out, err, f"{LIMIT}the runtime function {name} is not served");
+                    done = true;
+                    break;
+                } else if lower::mem_has(name) {
+                    s = lower::serve_mem(excl m, h, ts, name, args, res);
+                } else {
+                    s = lower::serve(excl m, h, xs, name, args, res, out);
+                }
+                if s.ended && s.status == lower::CONTAINED_ABORT {
+                    seen = ir_other(out, err, "a contained worker ended");
+                    done = true;
+                    break;
+                }
+                if s.ended && s.status == lower::EXIT_RUNTIME_ERROR && was_unwinding && h.err[before..] == DOUBLE_UNWIND_REPORT {
+                    // A failure in a defer during an unwind that no frame
+                    // at or past its floor took: the runtime's Abort
+                    // (catch.rs gs_catch_throw), whatever failed.
+                    err.append(h.err[..before]);
+                    seen = failed_seen(0, out, err, DOUBLE_UNWIND_MSG);
+                    done = true;
+                    break;
+                }
+                if s.ended && s.status == lower::EXIT_RUNTIME_ERROR && name != "gs_exit" && name != "gs_os_exit" {
+                    var msg: u8[>..] = [];
+                    let k = failure_of(name, args);
+                    let known = k >= 0;
+                    if corrupt_pool(name) {
+                        msg.append(CORRUPT_MSG);
+                    } else if k == 0 && name == "gs_abort" {
+                        msg.append(lower::err_msg(args[0]));
+                    } else if k == 0 && (args[1] as! i64) > 0 {
+                        ir::bytes_at(m, args[0], args[1] as! i64, msg);
+                    } else if caller_msg(name, k) && (args[5] as! i64) > 0 {
+                        ir::bytes_at(m, args[4], args[5] as! i64, msg);
+                    }
+                    if known {
+                        err.append(h.err[..before]);
+                        seen = failed_seen(k, out, err, msg);
+                    } else {
+                        err.append(h.err);
+                        seen = ir_other(out, err, f"a runtime failure in {name} the correspondence does not classify");
+                    }
+                    done = true;
+                    break;
+                }
+                if s.ended {
+                    err.append(h.err);
+                    seen = ir_seen(End.Status, s.status, out, err);
+                    done = true;
+                    break;
+                }
+                if s.thrown || s.retry {
+                    continue;
+                }
+                for k in 0..n.results.n {
+                    let rv = ir::at(n.results, k);
+                    let v = if k < res.len {
+                        res[k]
+                    } else {
+                        0
+                    };
+                    ir::set(m, fr, rv, ir::mask(ir::ty_of(rv), v));
+                }
+                m.frames[fi].inst = n.next;
+                continue;
+            }
+            if code == ir::TRAP_STK_OVF {
+                let before = h.err.len;
+                lower::fail_kind(h, 7, 0, 0, 0);
+                let s = lower::fail_msg(excl m, h, "native call stack overflow", 0, 0);
+                if s.thrown {
+                    continue;
+                }
+                err.append(h.err[..before]);
+                seen = ir_seen(End.Check, CK_STACK, out, err);
+                done = true;
+                break;
+            }
+            if code == ir::RUN_FACT {
+                // A fact the IR carries is false: what a pass may assume,
+                // as honki's hole (be_ir.honk).
+                err.append(h.err);
+                seen = ir_seen(End.Hole, 0, out, err);
+                done = true;
+                break;
+            }
+            if code > 0 {
+                err.append(h.err);
+                var tn: u8[>..] = [];
+                ir::trap_name(code, tn);
+                seen = ir_other(out, err, f"be/ir trap: {tn}");
+                done = true;
+                break;
+            }
+        }
+    }
+    end_point(sy);
+    if !done {
+        err.append(h.err);
+        // (what the host says it does not support is a limit of it)
+        if why.len >= lower::UNSUPPORTED.len && why[..lower::UNSUPPORTED.len] == lower::UNSUPPORTED {
+            return ir_other(out, err, f"{LIMIT}{why}");
+        }
+        return ir_other(out, err, why[..]);
+    }
+    ir_shot(sy, m, false);
+    return seen;
+}
