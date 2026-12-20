@@ -25,6 +25,9 @@ enum's value goes is the value it names (§4.1), in every place a value goes.
 `reference_calls`: the same for a call, a block or an `if` whose value is
 such a reference.
 `reference_block_literals`: the same for a block literal's call.
+`reference_block_literal_*`: a block literal's value that is a variant
+literal or a reference after statements, and one that is a reference to a
+variable-mode value, which the block gives by reference (§7.6).
 `reference_written`: `&w` written out, of a fixed-mode enum or of a
 reference to one, where the enum's variable mode goes.
 
