@@ -99,13 +99,13 @@ or reverse fill edits. Read `flow_lines` for the line count and `flow_first`
 for the child count on the first line. Multiline flows use the current
 TextureRect size for fit expand modes.
 
-Call `apply_control` then `layout_controls`. Even repeated `override_margin`
+Call `apply_control` then `layout_controls`. Repeated `override_margin`
 or `override_separation` assignments queue a sort. Box alignment and
 `set_box_vertical` sort during layout. Stretch edits wait for
 `flush_minimums`. Call it before reading sorted rectangles.
 `render_scene` calls it. Immutable snapshots cannot. Sorting resets child anchors,
 rotation and scale. Sub-tolerance resizes may preserve a drawing until redraw.
-No general themes or recursive TextureRect fit negotiation.
+No recursive TextureRect fit negotiation.
 
 ## Separators
 
@@ -115,7 +115,7 @@ clipped. Minimum length is three pixels. The cross-axis minimum defaults
 to four. Set `theme_override_constants/separation` in scenes or call
 `override_separation` before `apply_control`. Detached size setters use
 the default until first entry and the cached minimum after removal.
-Off-tree theme changes apply on entry.
+Theme assignments apply on entry.
 
 ## ReferenceRect
 
@@ -127,9 +127,8 @@ either dimension fills the outer rectangle.
 
 [Panel and PanelContainer](../../ports/godot/panel.honk) draw the default
 translucent StyleBoxFlat. Three-pixel corners shrink to fit short sides.
-Two contours form a one-pixel antialiased edge. PanelContainer fits
-visible children inside the content margins. Panel leaves child layout
-alone. See [panel and separator overrides](canvas_styles.md).
+Two contours feather the edge by one pixel. PanelContainer fits
+visible children inside the margins. Panel leaves them in place. See [styles](canvas_styles.md).
 
 ## TextureRect
 
@@ -150,8 +149,8 @@ and tile-fit on each axis, source regions, four margins and optional
 centers. Signed 32-bit sums of opposite margins set the minimum even
 without an image. Changing the region refreshes child layout.
 Edit `Control.patch` with `apply_control`. AtlasTexture uses one region
-lookup. The [Honk fragment shader](../../ports/godot/shaders.honk)
-uses the same uniform and read-only storage capabilities as TextureRect.
+lookup. The [fragment shader](../../ports/godot/shaders.honk)
+shares TextureRect's uniform and storage capabilities.
 
 Sampling approximates each device's rounding. Near a tile-fit threshold
 the repeat count can differ. Nearest filtering can select the adjacent
@@ -160,7 +159,7 @@ Collapsed or reversed source spans are device dependent.
 
 ## Results
 
-9,050 traces match across 30,402 records, including 2,879 TextureRect,
+13,164 traces across 50,094 records, including 2,879 TextureRect,
 280 NinePatchRect, 2,218 container and 144 [ReferenceRect](../../ports/godot/reference_rect_cases.py) probes.
 [Ancestor direction edits](../../ports/godot/direction_cases.py) queue box, grid
 and flow sorts even if effective direction stays unchanged (198 frames, 594 records).
@@ -168,6 +167,10 @@ and flow sorts even if effective direction stays unchanged (198 frames, 594 reco
 Probe | Frames | Records
 ---|---:|---:
 [Style overrides](canvas_styles.md) | 488 | 876
+Shared styles | 322 | 1,516
+StyleBoxFlat | 409 | 733
+StyleBoxTexture | 736 | 1,018
+[Themes](canvas_themes.md) | 2,647 | 16,425
 [Panels](../../ports/godot/panel_cases.py) | 966 | 2,895
 [Separators](../../ports/godot/separator_cases.py) | 308 (28 in boxes) | 440
 [Flow](../../ports/godot/flow_cases.py) | 372 | 2,452 + 396 line counts
