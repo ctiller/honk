@@ -180,7 +180,101 @@ fn variant_to_adt(src: i64, from: i64, to: i64, addr: i64) {
     let ts = enum_tag_size(to);
     zero_bytes(addr, size_of(to));
     store_v(kc(ty_of_size(ts), vi), addr, 0);
+    if core::is_image_payload(strip(from)) {
+        let fields, ftypes = variant_fields(to, vi);
+        unpack_run(addr_off(addr, ts), src, fields, ftypes);
+        return;
+    }
     copy_bytes(addr_off(addr, ts), src, size_of(from));
+}
+
+// The fixed fields of an image's payload at src, put at their fixed
+// offsets from dst.
+fn unpack_run(dst: i64, src: i64, fields: core::List, ftypes: core::List) {
+    let ds = slot(8);
+    store_slot(ds, dst);
+    let ss = slot(8);
+    store_slot(ss, src);
+    for i in 0..core::len(fields) {
+        if core::Core::fields()[core::at(fields, i)].is_pad {
+            continue;
+        }
+        let at = run_field_addr(load_slot(ss, be::Ty.I64), fields, ftypes, i);
+        copy_bytes(addr_off(load_slot(ds, be::Ty.I64), field_off(fields, ftypes, i)), at, size_of(core::at(ftypes, i)));
+    }
+}
+
+// The fixed fields at their fixed offsets from src (a variant's own value),
+// pushed as an image lays them out (a bare `pad` inserts nothing).
+fn pack_run(src: i64, fields: core::List, ftypes: core::List, stk: i64) {
+    let as_ = slot(8);
+    store_slot(as_, src);
+    for i in 0..core::len(fields) {
+        let f = core::Core::fields()[core::at(fields, i)];
+        if f.is_pad {
+            if f.pad_size > 0 {
+                zero_bytes(top_at(stk), f.pad_size);
+                bump(stk, k64(f.pad_size));
+            }
+            continue;
+        }
+        let ft = core::at(ftypes, i);
+        copy_bytes(top_at(stk), addr_off(load_slot(as_, be::Ty.I64), field_off(fields, ftypes, i)), size_of(ft));
+        bump(stk, k64(size_of(ft)));
+    }
+}
+
+// The fixed fields at their fixed offsets from src (a variant's own value),
+// put where an image's payload at dst has them.
+fn repack_run(dst: i64, src: i64, fields: core::List, ftypes: core::List) {
+    let ds = slot(8);
+    store_slot(ds, dst);
+    let ss = slot(8);
+    store_slot(ss, src);
+    for i in 0..core::len(fields) {
+        if core::Core::fields()[core::at(fields, i)].is_pad {
+            continue;
+        }
+        let at = run_field_addr(load_slot(ds, be::Ty.I64), fields, ftypes, i);
+        copy_bytes(at, addr_off(load_slot(ss, be::Ty.I64), field_off(fields, ftypes, i)), size_of(core::at(ftypes, i)));
+    }
+}
+
+// The payload at src of a value of type pt (an ADT, or a variant) copied to
+// dst as a value of fixed variant type vt.
+fn payload_value(dst: i64, src: i64, pt: i64, vt: i64) {
+    if is_fixed(pt) || variant_of(vt) < 0 {
+        copy_val(dst, src, vt);
+        return;
+    }
+    let fields, ftypes = variant_fields(vt, variant_of(vt));
+    if !core::payload_padded(ei_of(vt), variant_of(vt)) {
+        copy_val(dst, src, vt);
+        return;
+    }
+    let ds = slot(8);
+    store_slot(ds, dst);
+    let ss = slot(8);
+    store_slot(ss, src);
+    zero_bytes(dst, size_of(vt));
+    unpack_run(load_slot(ds, be::Ty.I64), load_slot(ss, be::Ty.I64), fields, ftypes);
+}
+
+// The payload image at a (of type t) made the value at addr of its
+// variant's own type et, or of et its fixed-mode ADT; false for other types.
+fn value_from_payload(a: i64, t: i64, et: i64, addr: i64) -> bool {
+    if t < 0 || et < 0 || !core::is_image_payload(strip(t)) || !is_fixed(et) {
+        return false;
+    }
+    if is_enum(et) {
+        variant_to_adt(a, t, et, addr);
+        return true;
+    }
+    if variant_of(et) < 0 {
+        return false;
+    }
+    payload_value(addr, a, t, et);
+    return true;
 }
 
 // --- match ---------------------------------------------------------------------
@@ -458,7 +552,7 @@ fn arm_to(arm: core::MatchArm, pt: i64, ps: i64, tagged: bool, d: Dst) {
             if issc {
                 store_v(load_scalar(vt, payload), var_addr(vd), 0);
             } else {
-                copy_val(var_addr(vd), payload, vt);
+                payload_value(var_addr(vd), payload, pt, vt);
             }
         }
     }
@@ -472,9 +566,9 @@ fn arm_to(arm: core::MatchArm, pt: i64, ps: i64, tagged: bool, d: Dst) {
 }
 
 // The variable-mode image at a (of ADT type t) made fixed-mode ADT et's
-// value at addr (language §3.5, "an ADT to its other mode"): the tag, then
-// the fields of the variant it holds at their fixed offsets, the rest 0;
-// false for other types.
+// value at addr (their layouts: language §13): the tag, then the fields of
+// the variant it holds at their fixed offsets, the rest 0; false for other
+// types.
 fn adt_from_image(a: i64, t: i64, et: i64, addr: i64) -> bool {
     if !is_enum(t) || !is_enum(et) || !is_image(t) || !is_fixed(et) || ei_of(t) < 0 || ei_of(et) < 0 {
         return false;
@@ -523,7 +617,13 @@ fn adt_from_image(a: i64, t: i64, et: i64, addr: i64) -> bool {
 // Node n's value, of a variable-mode ADT, stored as fixed-mode ADT t at
 // addr (adt_from_image); false for other types.
 fn adt_mode_store(n: i64, t: i64, addr: i64) -> bool {
-    let nt = core::node_type(n);
+    let nt = operand_t(core::node_type(n));
+    if nt >= 0 && core::is_image_payload(strip(nt)) && is_fixed(t) {
+        let as_ = slot(8);
+        store_slot(as_, addr);
+        let a, at = place_deref(n);
+        return value_from_payload(a, at, t, load_slot(as_, be::Ty.I64));
+    }
     if nt < 0 || !is_enum(nt) || !is_image(nt) || !is_enum(t) || !is_fixed(t) {
         return false;
     }
