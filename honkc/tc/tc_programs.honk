@@ -11,6 +11,7 @@ import demand.tc;
 import core.builtins;
 import core.list;
 import core.sym;
+import .tc_nodes_lit;
 
 // In a handle's source, parameter n, of value v, goes where type dt is
 // wanted: a value that is not fixed-size is copied there, as `copy` does.
@@ -20,18 +21,26 @@ fn copy_program_value(n: i64&, v: core::Val&, dt: i64) {
     if !core::source_generated(line.file_idx) || dt < 0 {
         return;
     }
-    // A resizable parameter of a program with two or more is kept apart
-    // from the handle, which holds where (order_program_fields): `build`
-    // puts it there, `run` and `abandon` take it back.
-    if v.ty >= 0 && class_of(v.ty) == core::SizeClass.Resizable && dt == bi_i64_type() {
-        program_builtin(n, v, core::BuiltinKind.ProgramPut, dt);
+    // A packed handle (order_program_fields): `build` writes each resizable
+    // parameter's value into its last field, and `run` takes each back.
+    let pk = tc::Tc::st().prog_pack;
+    tc::Tc::st().prog_pack = 0;
+    if pk == 1 && v.ty >= 0 {
+        core::set_node_type(n, v.ty);
+        tc::Tc::st().prog_stash = core::push(tc::Tc::st().prog_stash, n);
+        program_builtin(n, v, core::BuiltinKind.ProgramPack, dt, core::empty());
         return;
     }
-    if program_kept(n, v.ty, dt) {
-        program_builtin(n, v, core::BuiltinKind.ProgramTake, dt);
+    if pk == 2 && v.ty >= 0 {
+        core::set_node_type(n, v.ty);
+        let args = core::push(tc::Tc::st().prog_stash, n);
+        tc::Tc::st().prog_stash = core::empty();
+        program_builtin(n, v, core::BuiltinKind.ProgramPack, dt, args);
         return;
     }
-    if !implicit_copy(v, n, dt) || resources::linear(dt) {
+    // (A packed handle's last field read where its own type is wanted is
+    // not copied: it is taken back where its parameter's is.)
+    if !implicit_copy(v, n, dt) || resources::linear(dt) || program_taken(n) >= 0 {
         return;
     }
     let callee = core::new_node(core::NodeKind.Ident { name: core::id32(core::intern("copy")), ns: 0, vdef: -1 }, line);
@@ -44,22 +53,167 @@ fn copy_program_value(n: i64&, v: core::Val&, dt: i64) {
     n = c;
 }
 
-// Whether, at call c, an argument of type at goes where type pt does as a
-// program's resizable parameter its handle keeps apart: a call in its
-// handle's source.
-fn program_kept(c: i64, at: i64, pt: i64) -> bool {
-    return at >= 0 && pt >= 0 && at == bi_i64_type() && core::source_generated(core::node_line(c).file_idx)
-        && class_of(pt) == core::SizeClass.Resizable;
+// What field fidx of struct literal sl, of type selft, is in a packed
+// handle's build: 1 for a resizable field before the last, 2 for the last,
+// else 0.
+fn program_pack_of(sl: i64, selft: i64, fidx: i64) -> i64 {
+    if !core::source_generated(core::node_line(sl).file_idx) {
+        return 0;
+    }
+    let nf, pk = packed_of(selft);
+    if pk == 0 || fidx < nf - pk {
+        return 0;
+    }
+    return if fidx == nf - 1 {
+        2
+    } else {
+        1
+    };
 }
 
-// n, of value v, made the argument of a call of builtin k whose value is
-// of type t, fresh.
-fn program_builtin(n: i64&, v: core::Val&, k: core::BuiltinKind, t: i64) {
+// The field count of struct type t and how many of its last fields it
+// packs (0 if it is not a packed handle).
+fn packed_of(t: i64) -> i64, i64 {
+    if t < 0 {
+        return 0, 0;
+    }
+    match core::Core::types()[t].kind {
+        Struct s => {
+            // (A parameter's type as declared names no instance: a handle's
+            // struct, of no type parameters, has one.)
+            var inst = s.inst;
+            let insts = core::Core::structs()[s.st].insts;
+            if inst < 0 && core::len(core::Core::structs()[s.st].generics) == 0 && core::len(insts) == 1 {
+                inst = core::at(insts, 0);
+            }
+            if inst >= 0 {
+                return core::len(core::Core::structs()[s.st].fields), core::Core::structinsts()[inst].packed;
+            }
+        },
+        _ => {},
+    }
+    return 0, 0;
+}
+
+// Which of a packed handle's resizable parameters node n, in its source,
+// reads (`h.r`, h a parameter): its place in the last field, or -1.
+fn program_taken(n: i64) -> i64 {
+    if n < 0 || !core::source_generated(core::node_line(n).file_idx) {
+        return -1;
+    }
+    match core::node_kind(taken_dot(n)) {
+        Dot d => {
+            let ht = handle_type(d.obj);
+            let nf, pk = packed_of(ht);
+            if pk == 0 {
+                return -1;
+            }
+            let fl = core::Core::structs()[struct_id(ht)].fields;
+            let lo = nf - pk;
+            for i in lo..nf {
+                if core::Core::fields()[core::at(fl, i)].name == d.name {
+                    return i - lo;
+                }
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// Node n, or the node a reference honkc made of it binds (an argument
+// checked before as one).
+fn taken_dot(n: i64) -> i64 {
+    match core::node_kind(n) {
+        Unary x => {
+            if x.op == core::TType.BitAnd && core::has_nf(core::node_flags(n), core::NF_SYNTH) {
+                return x.expr;
+            }
+        },
+        _ => {},
+    }
+    return n;
+}
+
+// The type of parameter obj (an Ident) as declared, checked or not yet.
+fn handle_type(obj: i64) -> i64 {
+    let vd = core::node_vdef(obj);
+    if vd < 0 {
+        return -1;
+    }
+    return core::Core::vardefs()[vd].ty;
+}
+
+fn struct_id(t: i64) -> i64 {
+    match core::Core::types()[t].kind {
+        Struct s => {
+            return s.st;
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// check_value of node n where type expected is wanted, when n reads a
+// packed handle's resizable parameter: taken back from the handle's last
+// field (its value v); false when n is not such a read.
+fn program_take_first(n: i64&, v: core::Val&, expected: i64) -> bool {
+    if expected < 0 || class_of(expected) != core::SizeClass.Resizable {
+        return false;
+    }
+    let k = program_taken(n);
+    if k < 0 {
+        return false;
+    }
+    program_take(n, v, k, expected);
+    return true;
+}
+
+// `h.r` (node n), parameter k of a packed handle h, taken back from h's
+// last field as a value of type t.
+fn program_take(n: i64&, v: core::Val&, k: i64, t: i64) {
     let line = core::node_line(n);
-    core::set_node_type(n, v.ty);
+    var obj: i64 = 0;
+    match core::node_kind(taken_dot(n)) {
+        Dot d => {
+            obj = d.obj;
+        },
+        _ => {},
+    }
+    let fl = core::Core::structs()[struct_id(handle_type(obj))].fields;
+    let last = core::Core::fields()[core::at(fl, core::len(fl) - 1)].name;
+    let tail = core::new_node(core::NodeKind.Dot { obj: core::node32(obj), name: core::id32(last), ns: 0, incomplete: false }, line);
+    let tv = check_node(tail, -1);
+    record_val(tail, tv);
+    let at = core::new_node(core::NodeKind.IntLit { val: k, attr: 0, is_uns: false }, line);
+    let av = check_node(at, bi_i64_type());
+    record_val(at, av);
+    program_builtin(n, v, core::BuiltinKind.ProgramTake, t, core::push(core::one(tail), at));
+}
+
+// Whether, at call c, argument i (of type at) goes where type pt does as a
+// packed handle's resizable parameter taken back from it.
+fn program_kept(c: i64, i: i64, at: i64, pt: i64) -> bool {
+    if at < 0 || pt < 0 || !core::source_generated(core::node_line(c).file_idx) {
+        return false;
+    }
+    match core::node_kind(c) {
+        Call x => {
+            return i < core::len(x.args) && class_of(pt) == core::SizeClass.Resizable
+                && program_taken(core::at(x.args, i)) >= 0;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// n, of value v, replaced by a call of builtin k with arguments args whose
+// value is of type t, fresh.
+fn program_builtin(n: i64&, v: core::Val&, k: core::BuiltinKind, t: i64, args: core::List) {
+    let line = core::node_line(n);
     let callee = core::new_node(core::NodeKind.Ident { name: core::id32(core::intern("program")), ns: 0, vdef: -1 }, line);
     let ext = core::call_ext(core::list_ref(core::empty()), -1);
-    let c = core::new_node(core::NodeKind.Call { callee: core::node32(callee), ext: ext, args: core::one(n) }, line);
+    let c = core::new_node(core::NodeKind.Call { callee: core::node32(callee), ext: ext, args: args }, line);
     let ci = bi_call_info(c);
     core::Core::callinfos()[ci].builtin = core::id32(core::kind_index(k));
     core::Core::callinfos()[ci].ret_types = core::one(t);
@@ -86,8 +240,8 @@ fn program_param_error(f: i64, i: i64, why: const u8[:]) {
 }
 
 // Checks the parameters of the program whose handle is struct st, and puts the
-// resizable one last, where a struct's layout needs it (§3.4): its fields are
-// in the parameters' order.
+// resizable ones last, where a struct's layout needs them (§3.4): its fields
+// are otherwise in the parameters' order.
 fn order_program_fields(st: i64, inst: i64) {
     if !core::source_generated(core::Core::structs()[st].line.file_idx) {
         return;
@@ -110,36 +264,41 @@ fn order_program_fields(st: i64, inst: i64) {
             count++;
         }
     }
-    if count > 1 {
-        // A struct holds one resizable tail (§3.4), and a handle is passed
-        // and returned: each resizable parameter is kept apart, where the
-        // handle's field, an i64, says.
-        var ot = core::empty();
-        for i in 0..core::len(fields) {
-            let ft = core::at(ftypes, i);
-            ot = core::push(ot, if class_of(ft) == core::SizeClass.Resizable {
-                bi_i64_type()
-            } else {
-                ft
-            });
-        }
-        core::Core::structinsts()[inst].ftypes = ot;
-        return;
-    }
     if resizable < 0 {
         return;
     }
+    // A struct holds one resizable tail (§3.4): a handle with two or more
+    // resizable parameters is packed, its last field the bytes of each in
+    // turn (program_pack, be/lower thrq.honk), the others' fields i64s left 0.
+    var tail = -1;
+    if count > 1 {
+        let u8_t = core::at(core::Core::sc().int_types, core::intstorage_index(core::IntStorage.U8));
+        tail = core::array_of(u8_t, core::ArrayKind.Grow, core::line_default(), -1);
+    }
     var of = core::empty();
     var ot = core::empty();
+    var seen = 0;
     for last in 0..2 {
         for i in 0..core::len(fields) {
             let ft = core::at(ftypes, i);
             if (class_of(ft) == core::SizeClass.Resizable) == (last == 1) {
                 of = core::push(of, core::at(fields, i));
-                ot = core::push(ot, ft);
+                if last == 0 || tail < 0 {
+                    ot = core::push(ot, ft);
+                } else {
+                    seen++;
+                    ot = core::push(ot, if seen == count {
+                        tail
+                    } else {
+                        bi_i64_type()
+                    });
+                }
             }
         }
     }
     core::Core::structs()[st].fields = of;
     core::Core::structinsts()[inst].ftypes = ot;
+    if tail >= 0 {
+        core::Core::structinsts()[inst].packed = count;
+    }
 }
