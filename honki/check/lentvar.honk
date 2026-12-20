@@ -31,7 +31,13 @@ fn judge_lent_variants(g: Prog&, a: hast::Ast&, src: const u8[:]) {
 // it on where it could be: all but the uses each_read_use accepts, and any
 // function that returns a reference. A cycle (`seen`) adds nothing of its
 // own.
-fn lends_on(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, p: i64, seen: i64[>..]&) -> bool {
+//
+// vm: judged for a lend to the enum's variable mode (`E..&`, shapes.honk),
+// where a payload bound by reference is written only as the variant's
+// own: a `match` of it is a read only where each arm binding a payload by
+// reference only reads that binder, a field read of a value holding no
+// reference (§8.2: "an `&` payload binder ... requires variable mode").
+fn lends_on(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, p: i64, seen: i64[>..]&, vm: bool = false) -> bool {
     if f < 0 || f >= g.fns.len {
         return true;
     }
@@ -69,14 +75,14 @@ fn lends_on(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, p: i64, seen: i64
         fi.nhi
     } else {
         a.nodes.len
-    }, fd.body, name, seen);
+    }, fd.body, name, seen, vm);
 }
 
 // Whether the body (node body) whose nodes are k0..k1 may write what
 // `name` names, or pass it on where it could be (lends_on): unless every
 // use is a read. A use in a block written there is its instances'
 // (funval.honk), not its copy here's.
-fn body_lends(g: Prog&, a: hast::Ast&, src: const u8[:], k0: i64, k1: i64, body: i64, name: i64, seen: i64[>..]&) -> bool {
+fn body_lends(g: Prog&, a: hast::Ast&, src: const u8[:], k0: i64, k1: i64, body: i64, name: i64, seen: i64[>..]&, vm: bool = false) -> bool {
     let lo = a.nodes[body].pos;
     let hi = a.nodes[body].end;
     var uses: i64 = 0;
@@ -97,14 +103,14 @@ fn body_lends(g: Prog&, a: hast::Ast&, src: const u8[:], k0: i64, k1: i64, body:
                         continue;
                     }
                     for k in 0..g.fns.len {
-                        if g.fns[k].blk == bi && body_lends(g, a, src, g.fns[k].nlo, g.fns[k].nhi, fn_decl_of(a, g.fns[k].decl).body, name, seen) {
+                        if g.fns[k].blk == bi && body_lends(g, a, src, g.fns[k].nlo, g.fns[k].nhi, fn_decl_of(a, g.fns[k].decl).body, name, seen, vm) {
                             return true;
                         }
                     }
                 }
             },
             _ => {
-                let r = read_uses(g, a, src, i, name, body, seen);
+                let r = read_uses(g, a, src, i, name, body, seen, k0, k1, vm);
                 if r > 0 && !in_block(g, a, k0, k1, i, body) {
                     reads += r;
                 }
@@ -143,19 +149,36 @@ fn writes_param(g: Prog&, f: i64, p: i64) -> bool {
 // matches, a literal renders, the body's value or a `return` copies (its
 // result holds no reference), or an argument for a parameter of a
 // function the call names that only reads it (lends_on).
-fn read_uses(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, name: i64, body: i64, seen: i64[>..]&) -> i64 {
+fn read_uses(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, name: i64, body: i64, seen: i64[>..]&, k0: i64 = 0, k1: i64 = 0, vm: bool = false) -> i64 {
+    // (an arm's value, a copy: `V & x => x.n`)
+    if vm && e == body && field_read(g, a, src, e, name) {
+        return 1;
+    }
     var n: i64 = 0;
     match a.nodes[e].e {
         Match m => {
-            if names_local(a, src, m.scrutinee, name) {
+            if names_local(a, src, m.scrutinee, name) && !(vm && binder_lends(g, a, src, k0, k1, m.arms, seen)) {
                 n++;
             }
         },
         FStr f => {
             for i in 0..f.parts.n {
-                if names_local(a, src, hast::at(a, f.parts, i), name) {
+                if names_local(a, src, hast::at(a, f.parts, i), name) || (vm && field_read(g, a, src, hast::at(a, f.parts, i), name)) {
                     n++;
                 }
+            }
+        },
+        Binary x => {
+            if vm && field_read(g, a, src, x.lhs, name) {
+                n++;
+            }
+            if vm && field_read(g, a, src, x.rhs, name) {
+                n++;
+            }
+        },
+        Unary x => {
+            if vm && x.op != htok::Kind.BitAnd && field_read(g, a, src, x.expr, name) {
+                n++;
             }
         },
         Return r => {
@@ -163,13 +186,13 @@ fn read_uses(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, name: i64, body:
                 return 0;
             }
             for i in 0..r.vals.n {
-                if names_local(a, src, hast::at(a, r.vals, i), name) {
+                if names_local(a, src, hast::at(a, r.vals, i), name) || (vm && field_read(g, a, src, hast::at(a, r.vals, i), name)) {
                     n++;
                 }
             }
         },
         Block b => {
-            if e == body && names_local(a, src, b.tail, name) {
+            if e == body && (names_local(a, src, b.tail, name) || (vm && field_read(g, a, src, b.tail, name))) {
                 n++;
             }
         },
@@ -200,7 +223,7 @@ fn read_uses(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, name: i64, body:
                 } else {
                     hast::at(a, c.args, i - skip)
                 };
-                if f >= 0 && names_local(a, src, x, name) && !lends_on(g, a, src, f, i, seen) {
+                if f >= 0 && names_local(a, src, x, name) && !lends_on(g, a, src, f, i, seen, vm) {
                     n++;
                 }
             }
@@ -208,6 +231,49 @@ fn read_uses(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, name: i64, body:
         _ => {},
     }
     return n;
+}
+
+// Whether an arm of arms binding a payload by reference may write it or
+// pass it on (body_lends of its binder in its body).
+fn binder_lends(g: Prog&, a: hast::Ast&, src: const u8[:], k0: i64, k1: i64, arms: hast::List, seen: i64[>..]&) -> bool {
+    for j in 0..arms.n {
+        let arm = a.arms[hast::at(a, arms, j)];
+        if arm.by_ref && arm.binder >= 0 && (arm.body < 0 || body_lends(g, a, src, k0, k1, arm.body, arm.binder, seen, true)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether e reads a field or element of what `name` names (through
+// fields and elements only) whose value holds no reference: a copy.
+fn field_read(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, name: i64) -> bool {
+    if e < 0 || e >= g.nty.len || g.nty[e] < 0 || holds_view(g, g.nty[e]) || (e < g.nref.len && g.nref[e]) {
+        return false;
+    }
+    var x = e;
+    var hops = 0;
+    while hops < 64 {
+        match a.nodes[x].e {
+            Dot d => {
+                if x < g.nres.len && g.nres[x] != R_FIELD {
+                    return false;
+                }
+                x = d.obj;
+            },
+            Index d => {
+                x = d.obj;
+            },
+            Ident _ => {
+                return hops > 0 && names_local(a, src, x, name);
+            },
+            _ => {
+                return false;
+            },
+        }
+        hops++;
+    }
+    return false;
 }
 
 // Whether node e is in a function nested in `body`, or a member of a
