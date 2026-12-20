@@ -7,6 +7,12 @@
 #   * runs the harness's self-test (verify/correspond_mutants.honk): runs
 #     that differ must break the observed proofs, runs that do not must not,
 #     and memory compared a window at a time shows what differs;
+#   * runs the C backend's self-test (verify/correspond_c_test.honk): the
+#     same for honkc's C backend (correspond_c.honk), whose runs $HONKC
+#     builds with the harness standing in for its C compiler, compared on
+#     what they observe (not memory); an atomic its map of globals does not
+#     account for is no result, and a failure a region took does not stand
+#     for a later end of the run;
 #   * runs the programs of verify/correspond_memory.txt on both sides and
 #     compares their memory (verify/correspond_memory.sh), printing how many
 #     were fully, partly and not compared: fewer fully compared than
@@ -56,12 +62,13 @@ fn corr::say_sample(s: i64, src: const u8[:]) {
     print(t);
 }
 E
-for p in fuzz_corr correspond_mutants correspond_smoke correspond_memory correspond_ends; do
+for p in fuzz_corr correspond_mutants correspond_c_test correspond_smoke correspond_memory correspond_ends; do
     cap 8G timeout 1800 "$HONKC" build --admit --trust=unverified -O0 $p.honk -o "$T/$p" --stdlib "$STDLIB" 2>&1 | grep -v ': warning: ' || true
     [ -x "$T/$p" ] || { echo "correspond_gate: FAIL: $p.honk did not build" >&2; exit 1; }
 done
 bad=""
 cap 8G timeout 1800 "$T/correspond_mutants" || bad="$bad the-self-test"
+(cd "$R" && cap 3G timeout 1800 "$T/correspond_c_test" --honkc "$HONKC" --stdlib "$STDLIB") || bad="$bad the-C-self-test"
 (cd "$R" && cap 8G timeout 3600 verify/correspond_memory.sh "$T/correspond_smoke" "$T/correspond_memory" verify/correspond_memory.txt verify/correspond_memory.full) || bad="$bad memory"
 echo "The observed proofs, next: how each program ends, its code, its output and its sync points in order. They do not compare memory."
 cap 8G timeout 3600 "$T/correspond_ends" --full "$FULL" "$SEED" > "$T/ends" || { echo "correspond_gate: FAIL: $(tail -n 1 "$T/ends"): not $FULL whole runs" >&2; exit 1; }
