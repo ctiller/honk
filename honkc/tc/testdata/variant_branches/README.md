@@ -25,6 +25,8 @@ enum's value goes is the value it names (§4.1), in every place a value goes.
 `reference_calls`: the same for a call, a block or an `if` whose value is
 such a reference.
 `reference_block_literals`: the same for a block literal's call.
+`reference_block_literal_array`: one whose value is a reference to an
+array, where a variable array goes, is not such a call.
 `reference_written`: `&w` written out, of a fixed-mode enum or of a
 reference to one, where the enum's variable mode goes.
 
@@ -36,6 +38,8 @@ fixed mode goes is copied only by `copy` (§4.1): a call's result is taken
 as it is, but not as the value of a branch, a block or a body, as honki has
 it, unless the branch is of a body's value or a return value.
 `mode_copy_calls` and `mode_copy_tail_branches` give what is taken.
+`mode_copy_limited_array`: another fixed-size destination takes a non-fixed
+value as before.
 
 `format_hook_varint`: a format taking an i64 by reference still renders a
 varint field's value, beside the formats that tell an enum's modes apart.
