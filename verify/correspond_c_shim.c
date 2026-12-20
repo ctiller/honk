@@ -20,9 +20,12 @@
      c addr size value ok     gs_atomic_cas stored value where ok
      h name text a0           a host call: its runtime name, the text it
                               writes or names, its first number
-     f name a0 file line err  a failure's runtime call, its first number,
-                              its place, and the bytes the program had
-                              written to standard error
+     f name a0 msg file line err
+                              a failure's runtime call, its first number,
+                              the message a Check's caller passed
+                              (gs_checkfail_msg; else none), its place,
+                              and the bytes the program had written to
+                              standard error
      r                        after an f, the program went on: a call of
                               the runtime's regions (gs_catch_end, ...)
      x code err               gs_exit
@@ -431,12 +434,13 @@ int64_t __wrap_gs_os_run(sl_u8 argv, int64_t argc, sl_u8 input, gs_rref out, gs_
 }
 
 /* How the run ends: an exit, and the failures no handler may take. */
-static void corr_fail(const char *name, uint64_t a0, const char *file, int line) {
+static void corr_fail(const char *name, uint64_t a0, const uint8_t *msg, int64_t len, const char *file, int line) {
     pthread_mutex_lock(&corr_lock);
     corr_rec r;
     corr_begin(&r, 'f');
     corr_str(&r, name);
     corr_num(&r, a0);
+    corr_bytes(&r, msg, len);
     corr_str(&r, file);
     corr_num(&r, (uint64_t)(int64_t)line);
     corr_num(&r, (uint64_t)corr_err);
@@ -461,14 +465,14 @@ void __wrap_gs_exit(int64_t code) {
 void __real_gs_abort(int err, const char *file, int line);
 void __wrap_gs_abort(int err, const char *file, int line);
 void __wrap_gs_abort(int err, const char *file, int line) {
-    corr_fail("gs_abort", (uint64_t)(int64_t)err, file, line);
+    corr_fail("gs_abort", (uint64_t)(int64_t)err, NULL, 0, file, line);
     __real_gs_abort(err, file, line);
 }
 
 void __real_gs_checkfail(int k, int64_t a, int64_t b, int64_t c, int err, const char *file, int line);
 void __wrap_gs_checkfail(int k, int64_t a, int64_t b, int64_t c, int err, const char *file, int line);
 void __wrap_gs_checkfail(int k, int64_t a, int64_t b, int64_t c, int err, const char *file, int line) {
-    corr_fail("gs_checkfail", (uint64_t)(int64_t)k, file, line);
+    corr_fail("gs_checkfail", (uint64_t)(int64_t)k, NULL, 0, file, line);
     __real_gs_checkfail(k, a, b, c, err, file, line);
 }
 
@@ -478,90 +482,90 @@ void __wrap_gs_checkfail_msg(int k, int64_t a, int64_t b, int64_t c, const uint8
                              const char *file, int line);
 void __wrap_gs_checkfail_msg(int k, int64_t a, int64_t b, int64_t c, const uint8_t *msg, int64_t len,
                              const char *file, int line) {
-    corr_fail("gs_checkfail_msg", (uint64_t)(int64_t)k, file, line);
+    corr_fail("gs_checkfail_msg", (uint64_t)(int64_t)k, msg, len, file, line);
     __real_gs_checkfail_msg(k, a, b, c, msg, len, file, line);
 }
 
 void __real_gs_contract_fail(const uint8_t *msg, int64_t len, const char *file, int line);
 void __wrap_gs_contract_fail(const uint8_t *msg, int64_t len, const char *file, int line);
 void __wrap_gs_contract_fail(const uint8_t *msg, int64_t len, const char *file, int line) {
-    corr_fail("gs_contract_fail", 0, file, line);
+    corr_fail("gs_contract_fail", 0, NULL, 0, file, line);
     __real_gs_contract_fail(msg, len, file, line);
 }
 
 void __real_gs_abort_msg(const uint8_t *msg, int64_t len, const char *file, int line);
 void __wrap_gs_abort_msg(const uint8_t *msg, int64_t len, const char *file, int line);
 void __wrap_gs_abort_msg(const uint8_t *msg, int64_t len, const char *file, int line) {
-    corr_fail("gs_abort_msg", 0, file, line);
+    corr_fail("gs_abort_msg", 0, NULL, 0, file, line);
     __real_gs_abort_msg(msg, len, file, line);
 }
 
 void __real_gs_idxfail(int64_t i, int64_t n, const char *file, int line);
 void __wrap_gs_idxfail(int64_t i, int64_t n, const char *file, int line);
 void __wrap_gs_idxfail(int64_t i, int64_t n, const char *file, int line) {
-    corr_fail("gs_idxfail", (uint64_t)i, file, line);
+    corr_fail("gs_idxfail", (uint64_t)i, NULL, 0, file, line);
     __real_gs_idxfail(i, n, file, line);
 }
 
 void __real_gs_divfail(const char *file, int line);
 void __wrap_gs_divfail(const char *file, int line);
 void __wrap_gs_divfail(const char *file, int line) {
-    corr_fail("gs_divfail", 0, file, line);
+    corr_fail("gs_divfail", 0, NULL, 0, file, line);
     __real_gs_divfail(file, line);
 }
 
 void __real_gs_divovf(const char *file, int line);
 void __wrap_gs_divovf(const char *file, int line);
 void __wrap_gs_divovf(const char *file, int line) {
-    corr_fail("gs_divovf", 0, file, line);
+    corr_fail("gs_divovf", 0, NULL, 0, file, line);
     __real_gs_divovf(file, line);
 }
 
 void __real_gs_ovf(int64_t a, const char *op, int64_t b, const char *type, const char *file, int line);
 void __wrap_gs_ovf(int64_t a, const char *op, int64_t b, const char *type, const char *file, int line);
 void __wrap_gs_ovf(int64_t a, const char *op, int64_t b, const char *type, const char *file, int line) {
-    corr_fail("gs_ovf", (uint64_t)a, file, line);
+    corr_fail("gs_ovf", (uint64_t)a, NULL, 0, file, line);
     __real_gs_ovf(a, op, b, type, file, line);
 }
 
 void __real_gs_ovf_neg(int64_t a, const char *type, const char *file, int line);
 void __wrap_gs_ovf_neg(int64_t a, const char *type, const char *file, int line);
 void __wrap_gs_ovf_neg(int64_t a, const char *type, const char *file, int line) {
-    corr_fail("gs_ovf_neg", (uint64_t)a, file, line);
+    corr_fail("gs_ovf_neg", (uint64_t)a, NULL, 0, file, line);
     __real_gs_ovf_neg(a, type, file, line);
 }
 
 void __real_gs_asfail_i(const char *why, int64_t v, const char *type, const char *file, int line);
 void __wrap_gs_asfail_i(const char *why, int64_t v, const char *type, const char *file, int line);
 void __wrap_gs_asfail_i(const char *why, int64_t v, const char *type, const char *file, int line) {
-    corr_fail("gs_asfail_i", (uint64_t)v, file, line);
+    corr_fail("gs_asfail_i", (uint64_t)v, NULL, 0, file, line);
     __real_gs_asfail_i(why, v, type, file, line);
 }
 
 void __real_gs_asfail_u(const char *why, uint64_t v, const char *type, const char *file, int line);
 void __wrap_gs_asfail_u(const char *why, uint64_t v, const char *type, const char *file, int line);
 void __wrap_gs_asfail_u(const char *why, uint64_t v, const char *type, const char *file, int line) {
-    corr_fail("gs_asfail_u", v, file, line);
+    corr_fail("gs_asfail_u", v, NULL, 0, file, line);
     __real_gs_asfail_u(why, v, type, file, line);
 }
 
 void __real_gs_asfail_f(const char *why, double d, int f32, const char *type, const char *file, int line);
 void __wrap_gs_asfail_f(const char *why, double d, int f32, const char *type, const char *file, int line);
 void __wrap_gs_asfail_f(const char *why, double d, int f32, const char *type, const char *file, int line) {
-    corr_fail("gs_asfail_f", 0, file, line);
+    corr_fail("gs_asfail_f", 0, NULL, 0, file, line);
     __real_gs_asfail_f(why, d, f32, type, file, line);
 }
 
 void __real_gs_stack_check_fail(void);
 void __wrap_gs_stack_check_fail(void);
 void __wrap_gs_stack_check_fail(void) {
-    corr_fail("gs_stack_check_fail", 0, NULL, 0);
+    corr_fail("gs_stack_check_fail", 0, NULL, 0, NULL, 0);
     __real_gs_stack_check_fail();
 }
 
 void __real_gs_stack_overflow(const void *at);
 void __wrap_gs_stack_overflow(const void *at);
 void __wrap_gs_stack_overflow(const void *at) {
-    corr_fail("gs_stack_overflow", 0, NULL, 0);
+    corr_fail("gs_stack_overflow", 0, NULL, 0, NULL, 0);
     __real_gs_stack_overflow(at);
 }
