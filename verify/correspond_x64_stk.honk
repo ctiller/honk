@@ -1,0 +1,256 @@
+// A program's `stack(n)` budget on the machine (correspond_x64.honk): the
+// C runtime's gs_on_stack (honk0's runtime/native.rs, Linux), which runs
+// f(arg) on a native stack of its own, a guard page and then
+// GS_STACK_HEADROOM and the budget's bytes, with the stack limit
+// (gs_main_stack_limit, which x64's stack checks read, and gs_stack_check's)
+// the headroom above the guard; when f returns, the limit before comes back
+// and gs_on_stack returns. A catch frame keeps how many such stacks were
+// entered (gs_catch_frame.onst); the jump to it leaves those entered since
+// (gs_onst_longjmp), each limit put back.
+//
+// The stack of each depth is mapped once and kept for the next call at that
+// depth (a fresh mapping where the next needs more); f returns to
+// ONST_RET's stub, two past the image's (MHost.onst_rip). Its bytes are
+// memory from its top down, as far as the run has reached (onst_grow: the
+// machine maps eagerly, the system as pages are touched); its guard page
+// is none.
+//
+// A fault on a native stack (the runtime's gs_fault_handler, impl_core.rs:
+// from GS_NATIVE_SLOP below the stack to its top) that maps nothing is the
+// stack overflowing, an unhandled Check::stack no frame takes.
+namespace corr;
+import x64m from "../machine/x64";
+import .correspond_x64;
+import .correspond_x64_catch;
+import .correspond_x64_img;
+
+let PAGE: u64 = 4096;
+let HEADROOM: u64 = 128 << 10;   // GS_STACK_HEADROOM
+let ONST_AT: u64 = 0x1000000000;   // where the stacks are mapped, past the data stacks
+let ONST_FIRST: u64 = 256 << 10;   // what of a stack is mapped at first
+let ONST_END: u64 = 0x480000000000;   // below the catch arenas
+let SLOP: u64 = 64 << 10;   // GS_NATIVE_SLOP
+
+// Sets the stack limit (GS_SET_STACK_LIMIT): the runtime's and the word
+// gs_main_stack_limit the image reads.
+fn set_limit(m: x64m::Machine&, h: MHost&, v: u64) {
+    h.limit = v;
+    if h.limit_at != 0 {
+        let _ = x64m::write_mem(m, h.limit_at, 8, v);
+    }
+}
+
+// gs_on_stack(budget, f, arg): false (Other or the end) when it cannot.
+fn on_stack(m: x64m::Machine&, h: MHost&, a: const u64[:]) -> bool {
+    let budget = sx(a[0]);
+    let need: u64 = if budget > 0 {
+        budget as! u64
+    } else {
+        0
+    };
+    if need > (1 as u64) << 46 {
+        mfail(h, 0, "the program's stack budget is too large");
+        return false;
+    }
+    let total = (PAGE + HEADROOM + need + PAGE - 1) / PAGE * PAGE;
+    let d = h.nonst;
+    if d >= h.os_len.len {
+        h.os_at.push(0);
+        h.os_len.push(0);
+        h.os_sp.push(0);
+        h.os_limit.push(0);
+        h.os_low.push(0);
+    }
+    if h.os_len[d] < total {
+        if h.next_onst + total > ONST_END {
+            h.other.append(f"{LIMIT}stack(n) stacks past the machine's address space");
+            return false;
+        }
+        let empty: u8[0] = [];
+        let mapped = if total - PAGE > ONST_FIRST {
+            ONST_FIRST
+        } else {
+            total - PAGE
+        };
+        x64m::map_region(m, h.next_onst + total - mapped, mapped, x64m::PERM_RW, empty[..], true);
+        h.os_at[d] = h.next_onst;
+        h.os_len[d] = total;
+        h.os_low[d] = h.next_onst + total - mapped;
+        h.ds_mapped += mapped;
+        h.next_onst += total + (1 << 20);
+    }
+    let base = h.os_at[d];
+    h.os_sp[d] = m.regs[x64m::RSP];
+    h.os_limit[d] = h.limit;
+    h.nonst++;
+    under_push(m, h, h.onst_rip, d);
+    set_limit(m, h, base + PAGE + HEADROOM);
+    let top = base + total - 8;
+    if !mset_word(m, top, h.onst_rip) {
+        h.other.append("a stack(n) stack out of memory");
+        return false;
+    }
+    m.regs[x64m::RSP] = top;
+    m.regs[x64m::RDI] = a[2];
+    m.rip = a[1];
+    h.jumped = true;
+    return true;
+}
+
+// gs_onst_leave: the innermost stack left, its limit put back.
+fn onst_leave(m: x64m::Machine&, h: MHost&) {
+    h.nonst--;
+    under_trim(h);
+    set_limit(m, h, h.os_limit[h.nonst]);
+}
+
+// f returned to ONST_RET: gs_on_stack returns to its caller.
+fn onst_returned(m: x64m::Machine&, h: MHost&) -> bool {
+    if h.nonst == 0 {
+        h.other.append("a return to ONST_RET with no stack(n) stack entered");
+        return false;
+    }
+    onst_leave(m, h);
+    let sp = h.os_sp[h.nonst];
+    let ret, ok = mword(m, sp);
+    if !ok {
+        h.other.append("gs_on_stack's return address out of memory");
+        return false;
+    }
+    m.regs[x64m::RSP] = sp + 8;
+    m.rip = ret;
+    return true;
+}
+
+// The jump to a catch frame leaves the stacks entered since its push.
+fn onst_unwind_to(m: x64m::Machine&, h: MHost&, depth: i64) {
+    while h.nonst > depth && h.nonst > 0 {
+        onst_leave(m, h);
+    }
+}
+
+// Maps a stack(n) stack down to addr, and as much again as is mapped, where
+// addr lies between its guard page and what is mapped of it: true if so
+// (false with h.other past DS_MAPPED_MAX).
+fn onst_grow(m: x64m::Machine&, h: MHost&, addr: u64) -> bool {
+    for d in 0..h.nonst {
+        let floor = h.os_at[d] + PAGE;
+        let low = h.os_low[d];
+        if addr < floor || addr >= low {
+            continue;
+        }
+        let size = h.os_at[d] + h.os_len[d] - low;
+        var to = if low - floor > size {
+            low - size
+        } else {
+            floor
+        };
+        if to > addr {
+            to = addr / PAGE * PAGE;
+        }
+        if h.ds_mapped + (low - to) > DS_MAPPED_MAX {
+            h.other.append(f"{LIMIT}stacks past the {DS_MAPPED_MAX} bytes the machine maps");
+            return false;
+        }
+        let empty: u8[0] = [];
+        x64m::map_region(m, to, low - to, x64m::PERM_RW, empty[..], true);
+        h.os_low[d] = to;
+        h.ds_mapped += low - to;
+        return true;
+    }
+    return false;
+}
+
+// Whether a page fault at addr that mapped nothing is a native stack's
+// overflow.
+fn stack_fault(h: const MHost&, addr: u64) -> bool {
+    if addr + SLOP >= NSTK_BASE && addr < NSTK_BASE + (NSTK_BYTES as! u64) {
+        return true;
+    }
+    for d in 0..h.nonst {
+        if addr + SLOP >= h.os_at[d] && addr < h.os_at[d] + h.os_len[d] {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---- data stacks ----
+//
+// A data stack's bytes are mapped from its start as the run reaches them
+// (the machine maps eagerly; the runtime's reservation is lazy too): first
+// DS_FIRST, then doubling, up to DS_MAPPED_MAX over all of them and the
+// stack(n) stacks. A
+// faulting access maps what it needs and runs again (the machine changes
+// nothing before an access faults).
+
+let DS_FIRST: u64 = 64 << 10;
+let DS_MAPPED_MAX: u64 = 1 << 30;
+
+fn ds_reserve(m: x64m::Machine&, h: MHost&, lo: u64, len: u64) {
+    let first = if len < DS_FIRST {
+        len
+    } else {
+        DS_FIRST
+    };
+    let empty: u8[0] = [];
+    x64m::map_region(m, lo, first, x64m::PERM_RW, empty[..], true);
+    h.ds_lo.push(lo);
+    h.ds_end.push(lo + len);
+    h.ds_top.push(lo + first);
+    h.ds_mapped += first;
+}
+
+// Maps the rest of [addr, addr + n) where a data stack holds addr: true
+// if it mapped any (false with h.other past DS_MAPPED_MAX).
+fn ds_grow(m: x64m::Machine&, h: MHost&, addr: u64, n: u64) -> bool {
+    for i in 0..h.ds_lo.len {
+        if addr >= h.ds_lo[i] && addr < h.ds_end[i] {
+            var need = addr + n;
+            if need > h.ds_end[i] {
+                need = h.ds_end[i];
+            }
+            let top = h.ds_top[i];
+            if need <= top {
+                return false;
+            }
+            var to = top + (top - h.ds_lo[i]);
+            if to < need {
+                to = (need + PAGE - 1) / PAGE * PAGE;
+            }
+            if to > h.ds_end[i] {
+                to = h.ds_end[i];
+            }
+            if h.ds_mapped + (to - top) > DS_MAPPED_MAX {
+                h.other.append(f"{LIMIT}stacks past the {DS_MAPPED_MAX} bytes the machine maps");
+                return false;
+            }
+            let empty: u8[0] = [];
+            x64m::map_region(m, top, to - top, x64m::PERM_RW, empty[..], true);
+            h.ds_top[i] = to;
+            h.ds_mapped += to - top;
+            return true;
+        }
+    }
+    return false;
+}
+
+// ds_grow for n bytes at addr a runtime function touches.
+fn ds_cover(m: x64m::Machine&, h: MHost&, addr: u64, n: i64) {
+    if n > 0 {
+        let _ = ds_grow(m, h, addr, n as! u64);
+    }
+}
+
+// An argument v of a runtime function: where it points at most a MiB past
+// a data stack's mapped bytes (its top, say, where a text is formatted),
+// the 64 KiB from v are mapped. (An argument that is a number, not a
+// pointer, is no further than that from the bytes mapped, or maps nothing.)
+fn ds_near(m: x64m::Machine&, h: MHost&, v: u64) {
+    for i in 0..h.ds_lo.len {
+        if v >= h.ds_lo[i] && v < h.ds_end[i] && v < h.ds_top[i] + (1 << 20) {
+            let _ = ds_grow(m, h, v, 1 << 16);
+            return;
+        }
+    }
+}

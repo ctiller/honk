@@ -1,0 +1,301 @@
+// honkc's pipeline for compiled, ir_run and x64_run
+// (verify/demand/correspond.honk), in this process: the front end as
+// `honkc run --trust=unverified -O<level>` runs it (driver/stage_pipe.honk
+// front), then be/lower as `--backend ir` or `--backend x64` lowers
+// (driver/stage_ir.honk lower_and_run) and be/opt's pipeline
+// (driver/stage_ir_opt.honk opt_module). The driver's own functions use
+// its suite state (suite::T) and the platform; what of them a run needs is
+// restated here over the library's passes, without the debugging aids
+// (--time, --opt-dump, ...), which only write to standard error.
+//
+// Not in process, so not here: honkc builds the programs lower(...) names
+// and resolves embed_file paths that initializers compute by compiling C
+// and running it (driver/lower_sites.honk, global_eval.honk); a program
+// with either ends in Other (FRONT_EVAL). honkc also evaluates the global
+// initializers that may fail that way, only to reject the program when
+// one fails (language §11.1); here they are not evaluated, and run where
+// the built program initializes its globals, so a failing one ends the
+// run in its failure rather than in Other. Either way the run differs
+// from honki's, which rejects such a program. The claims left to
+// evaluation add only warnings.
+namespace corr;
+import os;
+import honkc from "../honkc";
+import honkc.driver.stage_ir_opt;
+import honkc.driver.stage_assumes;
+import honkc.core.core_all;
+import honkc.core.core;
+import honkc.core.core_own;
+import honkc.core.core_ast;
+import honkc.core.facts;
+import honkc.core.core_global_initializers;
+import honkc.front.clone;
+import honkc.front.erase;
+import honkc.front.load;
+import honkc.le.inst;
+import honkc.le.le_mod;
+import honkc.tc.tc_mod;
+import honkc.opt.opt_mod;
+import honkc.proof.proof_state;
+import honkc.proof.proof_ob;
+import honkc.bce.bce_mod;
+import honkc.bce.bce_judge_contract;
+import honkc.opt.metadata_types;
+import honkc.opt.stride_types;
+import honkc.opt.global_scalar_types;
+import honkc.opt.metadata_pass;
+import honkc.opt.metadata_adversarial;
+import honkc.opt.aggregate_pack_pass;
+import honkc.opt.aggregate_pack_adversarial;
+import honkc.opt.global_scalar_pass;
+import honkc.opt.global_scalar_adversarial;
+import honkc.opt.stride_pass;
+import honkc.opt.stride_adversarial;
+import honkc.opt.pool_origin;
+import honkc.opt.pool_origin_pass;
+import honkc.opt.pool_origin_adversarial;
+import honkc.be.ir.ir;
+import honkc.be.ir.verify;
+import honkc.be.opt.opt;
+import honkc.be.lower.lower;
+import .demand.correspond;
+import .correspond_fs;
+import .correspond_mods;
+
+let FRONT_OK: i64 = 0;
+let FRONT_AGAIN: i64 = 1;   // the type checker asks for another pass, in a fresh region
+let FRONT_REJECTED: i64 = 2;   // an error was reported (why: the first)
+let FRONT_EVAL: i64 = 3;   // honkc would evaluate an initializer by compiling C (above)
+
+// The first error honkc reported, for an Other's note.
+fn first_error(why: u8[>..]&) / { core::Core } {
+    if core::error_count() == 0 {
+        why.append("honkc rejected the program");
+        return;
+    }
+    let d = core::Core::diagnostics()[core::error_at(0)];
+    format(why, f"honkc: main.honk:{d.line}:{d.col}: {core::text(d.message)}");
+}
+
+// The front end of `honkc run --trust=unverified -O<level>` on main.honk
+// beside `stdlib` (stage_pipe.honk front with run_opt_bce, no --admit and
+// the evidence rule off, as the run command has them), in the current
+// region: FRONT_OK, or why not.
+fn front(level: i64, known: bool[>..]&, why: u8[>..]&) -> i64 / { core::Core, clone::Cl, inst::Ins, pr::Pr, Fs, Env, Foreign } {
+    core::ast_init();
+    var extras: u8[:][>..] = [];
+    if !load::parse_program("main.honk", extras, "stdlib") {
+        first_error(why);
+        return FRONT_REJECTED;
+    }
+    erase::erase_proofs();
+    if core::error_count() == 0 {
+        le::lower_effects();
+    }
+    if core::error_count() == 0 {
+        if tc::typecheck_program(false, false, known) {
+            return FRONT_AGAIN;
+        }
+    }
+    if core::error_count() > 0 {
+        first_error(why);
+        return FRONT_REJECTED;
+    }
+    pr::check_proofs(false);
+    pr::Pr::release_spec_facts();
+    pr::Pr::st().decl_vdefs_indexed = 0;
+    if core::error_count() > 0 {
+        first_error(why);
+        return FRONT_REJECTED;
+    }
+    // The front end's optimizer at its level 2 (FScalars.opt_level outside
+    // fix-evidence), its unverified parts where -O<level> lets them run
+    // (stage_passes.honk pass_runs).
+    opt::run(2, level > 0);
+    bce::run_bce(false);
+    // evidence_remark with the rule off: the assumed contracts as facts,
+    // and the fact table checked.
+    stage::facts_assumes();
+    let bad_at, what = core::facts_check();
+    if bad_at >= 0 {
+        format(why, f"honkc: internal error: fact table: {what} ({bad_at})");
+        return FRONT_REJECTED;
+    }
+    // level_marks: each check closed keeps its mark only where the level
+    // lets its evidence drive optimization.
+    stage::node_tiers();
+    for n in 0..core::Core::nodes().len {
+        if (core::has_nf(core::node_flags(n), core::NF_NOBC) || core::has_nf(core::node_flags(n), core::NF_NONNEG))
+            && !level_allows(level, core::node_ev(n)) {
+            core::set_node_flags(n, core::nf_with(core::node_flags(n), core::NF_NOBC, false));
+            core::set_node_flags(n, core::nf_with(core::node_flags(n), core::NF_NONNEG, false));
+        }
+    }
+    for id in 0..core::Core::facts().len {
+        core::Core::facts()[id].kept = !level_allows(level, core::node_ev(core::Core::facts()[id].at));
+    }
+    for n in 0..core::Core::nodes().len {
+        let call = bce::contract_fail_of(n);
+        if call >= 0 && core::has_nf(core::node_flags(call), core::NF_NOBC) {
+            core::set_node_kind(n, core::NodeKind.Block { stmts: core::empty(), tail: -1, broken_at: -1 });
+        }
+    }
+    if core::error_count() > 0 {
+        first_error(why);
+        return FRONT_REJECTED;
+    }
+    if core::Core::embed_paths().len > 0 {
+        why.append("honkc resolves an embed_file path a global computes by compiling C, not in this process");
+        return FRONT_EVAL;
+    }
+    for i in 0..core::Core::callinfos().len {
+        if core::cic(i).lowered_fn >= 0 {
+            why.append("honkc builds what lower(...) names by compiling C, not in this process");
+            return FRONT_EVAL;
+        }
+    }
+    return FRONT_OK;
+}
+
+// stage_ir_opt.honk level_allows under --trust=unverified.
+fn level_allows(level: i64, t: u8) -> bool {
+    return level >= 2 || (level == 1 && t >= 2);
+}
+
+// The semantic plans of stage_ir.honk semantic_plans, collected where the
+// level lets the unverified passes run; false (why) if a validator
+// accepted a corruption.
+fn plans(level: i64, x64: bool, packs: sepack::Plan[>..]&, globals: seglobal::Plan[>..]&, metadata: semeta::Plan[>..]&,
+    stride: sestride::Plan[>..]&, why: u8[>..]&) -> bool / { core::Core, pr::Pr } {
+    let runs = level > 0;
+    if x64 && runs {
+        sepack::collect(packs);
+    }
+    let pa = sepack::reject_corruptions(packs[..]);
+    if runs {
+        seglobal::collect(globals);
+    }
+    let ga = seglobal::reject_corruptions(globals[..]);
+    if runs {
+        semeta::collect(metadata);
+    }
+    let meta_ok = metadata.len == 0 || semeta::reject_plan_corruptions(metadata[..], false);
+    if runs {
+        sestride::collect(metadata[..], stride);
+    }
+    let sr = sestride::reject_corruptions(stride[..], metadata[..]);
+    if pa.failed > 0 {
+        format(why, f"aggregate pack validation: {pa.failed} of {pa.checks} corruptions accepted");
+    } else if ga.failed > 0 {
+        format(why, f"global scalar validation: {ga.failed} of {ga.checks} corruptions accepted");
+    } else if !meta_ok {
+        why.append("metadata validation: a corrupted plan was accepted");
+    } else if sr.failed > 0 {
+        format(why, f"stride validation: {sr.failed} of {sr.checks} checks failed");
+    }
+    return why.len == 0;
+}
+
+// be/lower's module of the checked program in the current core region
+// (stage_ir.honk lower_and_run up to opt_module): natively (x64: SysV,
+// the data stacks from gs_ir_dstack, stack bytes and gap each) or for
+// be/ir's interpreter; then be/opt's pipeline when optimized. False
+// (why) if a construct is not lowered, a validator or audit failed, or
+// the module does not verify.
+fn lower_module(level: i64, x64: bool, optimized: bool, stack: i64, gap: i64, why: u8[>..]&) -> bool / { core::Core, pr::Pr, ir::Ir } {
+    var tiers: i64[>..] = [];
+    stage::fact_tiers(tiers);
+    var refined: i64[>..] = [];
+    stage::refined_table(refined);
+    var packs: sepack::Plan[>..] = [];
+    var globals: seglobal::Plan[>..] = [];
+    var metadata: semeta::Plan[>..] = [];
+    var stride: sestride::Plan[>..] = [];
+    if !plans(level, x64, packs, globals, metadata, stride, why) {
+        return false;
+    }
+    // opt_knobs: no fact at -O0, `proven` ones at -O1, any at -O2.
+    var cfg = beopt::Config {};
+    if level <= 0 {
+        cfg.facts = false;
+    } else if level >= 2 {
+        cfg.min = ir::Tier.Sorry;
+    }
+    let check = !x64;
+    let relative_null_min = if cfg.facts {
+        match cfg.min {
+            Sorry => 0,
+            Fuzz => 1,
+            Proven => 2
+        }
+    } else {
+        3
+    };
+    var origin_plans: sepool::FieldWrite[>..] = [];
+    let _ = sepool::collect_fields(origin_plans);
+    let origin_core = sepool::audit_fields(origin_plans[..]);
+    if origin_core.failed > 0 {
+        format(why, f"pool origin Core audit: {origin_core.failed} of {origin_core.checks} checks failed");
+        return false;
+    }
+    let origin_enabled = level > 0;
+    let plain_validate = level == 0;
+    ir::Ir::fact_cfg().log_checks = false;
+    ir::Ir::fact_cfg().unverified_plans = metadata.len + stride.len + globals.len + packs.len
+        + (if origin_enabled {
+        origin_plans.len
+    } else {
+        0
+    })
+        + (if relative_null_min < 3 {
+        1
+    } else {
+        0
+    });
+    var failed = false;
+    with Abort {
+        effect abort(msg) {
+            why.append(msg);
+            failed = true;
+            unwind
+        }
+    } {
+        let _, _ = lower::lower_program_stacks(x64, stack, x64, tiers, refined, metadata, stride, globals, relative_null_min, true, packs, origin_plans, origin_enabled, true, gap, plain_validate);
+    }
+    if failed {
+        return false;
+    }
+    var errs: u8[>..] = [];
+    if ir::verify(errs) > 0 {
+        format(why, f"the lowered module does not verify:\n{errs}");
+        return false;
+    }
+    // opt_module: the interpreter asserts the facts of the level's tiers.
+    cfg.vector = x64;
+    ir::Ir::fact_cfg().min = cfg.min;
+    if check {
+        ir::Ir::fact_cfg().check = true;
+        ir::Ir::fact_cfg().scratch = ir::data_named("gs_dstack");
+        ir::Ir::fact_cfg().restore = ir::data_named("gs_dtop");
+    }
+    if !optimized || level <= 0 {
+        return true;
+    }
+    var st = beopt::Stats {};
+    beopt::optimize(cfg, st);
+    ir::Ir::fact_cfg().unverified_plans += 1;
+    if st.unverified > 0 {
+        format(why, f"be/opt: a function does not verify after {beopt::step_name(st.unverified_step)}");
+        return false;
+    }
+    if st.invalid > 0 {
+        format(why, f"be/opt: {st.invalid} rewrites their facts do not justify");
+        return false;
+    }
+    var errs2: u8[>..] = [];
+    if ir::verify(errs2) > 0 {
+        format(why, f"the optimized module does not verify:\n{errs2}");
+        return false;
+    }
+    return true;
+}
