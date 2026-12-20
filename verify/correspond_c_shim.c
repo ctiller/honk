@@ -22,17 +22,19 @@
                               they are in the log in the order they act)
      h name text a0           a host call: its runtime name, the text it
                               writes or names, its first number
-     f name a0 msg file line err
+     f name a0 msg file line err thread
                               a failure's runtime call, its first number,
                               the message it was passed (gs_checkfail_msg,
                               gs_abort_msg, gs_contract_fail; else none),
-                              its place,
-                              and the bytes the program had written to
-                              standard error
+                              its place, the bytes the program had written
+                              to standard error, and the number of the
+                              thread that made it (corr_me)
      r                        after an f, the program went on: a call of
                               the runtime's regions (gs_catch_end, ...)
+                              or a wait for a thread
      x code err               gs_exit
-     q code err               _exit, _Exit or exit: the process ends
+     q code err thread        _exit, _Exit or exit: the process ends, on
+                              the thread of that number
      e err                    the process ends by exit (main returned)
    where name, text and file are a length and then the bytes. */
 #define _POSIX_C_SOURCE 200809L
@@ -51,6 +53,16 @@ static int corr_fd = -1;
 static int64_t corr_err;   /* the bytes written to standard error */
 static int64_t corr_time, corr_mono;
 static int corr_pending;   /* an f is the last record */
+static uint64_t corr_threads;   /* the threads given a number */
+static __thread uint64_t corr_thread;   /* this thread's, 0 until it has one */
+
+/* This thread's number, from 1: each thread's its own, never another's
+   that has ended (as a native thread's id may be). Lock-free, for a signal
+   handler. */
+static uint64_t corr_me(void) {
+    if (corr_thread == 0) corr_thread = __atomic_add_fetch(&corr_threads, 1, __ATOMIC_SEQ_CST);
+    return corr_thread;
+}
 
 /* A record under way: its bytes, in small or else on the heap. */
 typedef struct { uint8_t small[256]; uint8_t *p; size_t n, cap; } corr_rec;
@@ -237,12 +249,13 @@ static void corr_start(void) {
    or an exit. No lock: the holder may be the thread the signal stopped;
    the record is whole all the same (corr_end). */
 static void corr_quit(int code) {
-    uint8_t b[17];
+    uint8_t b[25];
     int i;
-    uint64_t v = (uint64_t)(int64_t)code, e = (uint64_t)corr_err;
+    uint64_t v = (uint64_t)(int64_t)code, e = (uint64_t)corr_err, me = corr_me();
     b[0] = 'q';
     for (i = 0; i < 8; i++) b[1 + i] = (uint8_t)(v >> (8 * i));
     for (i = 0; i < 8; i++) b[9 + i] = (uint8_t)(e >> (8 * i));
+    for (i = 0; i < 8; i++) b[17 + i] = (uint8_t)(me >> (8 * i));
     if (corr_fd >= 0) {
         ssize_t k = write(corr_fd, b, sizeof b);
         (void)k;
@@ -302,6 +315,13 @@ int64_t __wrap_gs_catch_depth(void);
 int64_t __wrap_gs_catch_depth(void) {
     corr_went_on();
     return __real_gs_catch_depth();
+}
+
+uint8_t __real_gs_thread_wait(int64_t id, uint8_t **msg, int64_t *len, const char *file, int line);
+uint8_t __wrap_gs_thread_wait(int64_t id, uint8_t **msg, int64_t *len, const char *file, int line);
+uint8_t __wrap_gs_thread_wait(int64_t id, uint8_t **msg, int64_t *len, const char *file, int line) {
+    corr_went_on();
+    return __real_gs_thread_wait(id, msg, len, file, line);
 }
 
 void *__real_gs_catch_push(int check);
@@ -484,6 +504,7 @@ static void corr_fail(const char *name, uint64_t a0, const uint8_t *msg, int64_t
     corr_str(&r, file);
     corr_num(&r, (uint64_t)(int64_t)line);
     corr_num(&r, (uint64_t)corr_err);
+    corr_num(&r, corr_me());
     corr_done(&r);
     corr_pending = 1;
     pthread_mutex_unlock(&corr_lock);
