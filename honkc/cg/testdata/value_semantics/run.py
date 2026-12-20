@@ -10,6 +10,14 @@ EXPECTED = {
     "nonnegative_lengths": "true false true false\n4 false false\n",
     "bounded_length_method": "42\n",
     "return_defer_copy": "1 2 2 1 99\n",
+    "bare_pad_copies": (
+        "3077 A { 3, 77 } A { 3, 77 } A { 3, 77 }\n"
+        "A { 3, 77 } 5 A { 3, 77 }\n"
+        "5101 B { 5, 99, 2 } B { 5, 99, 2 } B { 5, 99, 2 }\n"
+        "B { 5, 99, 2 } 5 B { 5, 99, 2 }\n"
+        "-1 P.C P.C P.C\n"
+        "P.C 5 P.C\n"
+    ),
 }
 
 # The levels a case is built at; the default one alone where none is named.

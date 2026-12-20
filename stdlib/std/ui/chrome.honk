@@ -1,0 +1,171 @@
+// Request/response canvas transport. A client sends one input at a time.
+// The host supplies the transport and decides who may access the window.
+namespace ui;
+import .window;
+import binary;
+
+capability Browser {
+    fn start(page: const u8[:]) -> bool;
+    fn receive(data: u8[:]) -> bool;
+    fn reply(data: const u8[:]) -> bool;
+    fn stop() excl;
+}
+
+root struct ChromeState {
+    running: bool = false, pending: bool = false, painting: bool = false, failed: bool = false,
+    title: u8[>..] = [], bytes: u8[>..] = [],
+}
+
+fn browser_key(code: u32) -> Key / {} {
+    match code {
+        1 => Key.Enter,
+        2 => Key.Space,
+        3 => Key.Escape,
+        4 => Key.Tab,
+        5 => Key.Backspace,
+        6 => Key.Delete,
+        7 => Key.Up,
+        8 => Key.Down,
+        9 => Key.Left,
+        10 => Key.Right,
+        11 => Key.Home,
+        12 => Key.End,
+        _ => Key.None,
+    }
+}
+
+fn browser_event(data: const u8[:]) -> Event / {} {
+    if data.len != 36 {
+        return Event { kind: Kind.Error };
+    }
+    let kind = match binary::u32le(data, 0) {
+        1 => Kind.Move,
+        2 => Kind.Down,
+        3 => Kind.Up,
+        4 => Kind.Wheel,
+        5 => Kind.Key,
+        6 => Kind.Character,
+        7 => Kind.Cancel,
+        _ => Kind.Draw,
+    };
+    let w = binary::u32le(data, 4);
+    let h = binary::u32le(data, 8);
+    let x = binary::u32le(data, 12) as! i32;
+    let y = binary::u32le(data, 16) as! i32;
+    let delta = binary::u32le(data, 20) as! i32;
+    if w < 1 || w > 32768 || h < 1 || h > 32768 || x < -65536 || x > 65536 || y < -65536 || y > 65536
+        || delta < -256 || delta > 256 {
+        return Event { kind: Kind.Error };
+    }
+    Event { kind: kind, width: w as! i32, height: h as! i32, x: x, y: y, wheel: delta,
+        key: browser_key(binary::u32le(data, 24)), shift: binary::u32le(data, 28) != 0, character: binary::u32le(data, 32) }
+}
+
+fn browser_command(out: append u8[>..]&, op: u8, r: Rect, color: u32) / {} {
+    out.push(op) by runtime_check();
+    binary::write_i32le(out, r.x);
+    binary::write_i32le(out, r.y);
+    binary::write_i32le(out, r.w);
+    binary::write_i32le(out, r.h);
+    binary::write_u32le(out, color);
+}
+
+fn browser_string(out: append u8[>..]&, words: const u8[:]) / {} {
+    binary::write_u32le(out, words.len as! u32);
+    out.append(words) by runtime_check();
+}
+
+handler Chrome(s: excl ChromeState&) for Window {
+    fn open(title: const u8[:], width: i32, height: i32) -> bool {
+        if s.running || width <= 0 || height <= 0 || title.len == 0 || title.len > 1048576 {
+            return false;
+        }
+        s.running = Browser::start(embed_file("chrome.html"));
+        if s.running {
+            s.title.append(title) by runtime_check();
+        }
+        s.running
+    }
+    fn next() -> Event {
+        if !s.running || s.pending {
+            return Event { kind: Kind.Error };
+        }
+        var raw: u8[36] = [0; 36];
+        loop {
+            if !Browser::receive(raw) {
+                return Event { kind: Kind.Close };
+            }
+            let event = browser_event(raw);
+            if event.kind != Kind.Error {
+                s.pending = true;
+                return event;
+            }
+            let sent = Browser::reply("");
+        }
+    }
+    fn begin(background: u32) -> bool {
+        if !s.pending || s.painting {
+            return false;
+        }
+        s.painting = true;
+        s.failed = false;
+        s.bytes.resize(0) by runtime_check();
+        browser_string(s.bytes, s.title);
+        binary::write_u32le(s.bytes, background);
+        true
+    }
+    fn fill(area: Rect, color: u32) {
+        if s.painting && area.w > 0 && area.h > 0 {
+            browser_command(s.bytes, 0, area, color);
+        }
+    }
+    fn text(area: Rect, color: u32, words: const u8[:], align: Align) {
+        if s.painting && area.w > 0 && area.h > 0 {
+            if words.len > 1048576 {
+                s.failed = true;
+                return;
+            }
+            let op: u8 = match align {
+                Left => 1,
+                Center => 2,
+                Right => 3,
+            };
+            browser_command(s.bytes, op, area, color);
+            browser_string(s.bytes, words);
+        }
+    }
+    fn image(area: Rect, width: i32, height: i32, rgbx: const u8[:]) {
+        if s.painting && area.w > 0 && area.h > 0 {
+            if width < 1 || height < 1 || width > 16384 || height > 16384 || rgbx.len != width as i64 * height * 4 {
+                s.failed = true;
+                return;
+            }
+            browser_command(s.bytes, 4, area, 0);
+            binary::write_i32le(s.bytes, width);
+            binary::write_i32le(s.bytes, height);
+            s.bytes.append(rgbx) by runtime_check();
+        }
+    }
+    fn present() -> bool {
+        if !s.painting {
+            return false;
+        }
+        s.painting = false;
+        s.pending = false;
+        if s.failed {
+            let sent = Browser::reply("");
+            return false;
+        }
+        Browser::reply(s.bytes)
+    }
+    fn close() {
+        if s.running {
+            Browser::stop();
+            s.running = false;
+            s.pending = false;
+            s.painting = false;
+            s.title.resize(0) by runtime_check();
+            s.bytes.resize(0) by runtime_check();
+        }
+    }
+}
