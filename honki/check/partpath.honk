@@ -8,9 +8,13 @@ import syntax.token;
 import .types;
 import .decls;
 
+let PP_ELEM: i64 = -2;   // in a path: an element of the array before it
+
 // The place e names as a path into out: its variable's declaration
-// (Prog.ndecl), then the names of the fields down to it, an index ending
-// it (an element is in the array). False where e is no such place.
+// (Prog.ndecl), then the names of the fields down to it, PP_ELEM ending
+// it at an index (all of an element is in the array). False where e is no
+// such place, or is not in its variable's storage: through a reference
+// field, or an element of a slice.
 fn place_path(g: Prog&, a: hast::Ast&, e0: i64, out: i64[>..]&) -> bool {
     var e = e0;
     var rev: i64[>..] = [];
@@ -26,11 +30,23 @@ fn place_path(g: Prog&, a: hast::Ast&, e0: i64, out: i64[>..]&) -> bool {
                 e = u.expr;
             },
             Dot d => {
+                if (e < g.nref.len && g.nref[e]) || (e < g.nty.len && g.nty[e] >= 0 && g.types[settle(g, g.nty[e])].k == TK.Ref) {
+                    return false;
+                }
                 rev.push(d.name);
                 e = d.obj;
             },
             Index x => {
+                let ot = if x.obj < g.nty.len {
+                    g.nty[x.obj]
+                } else {
+                    -1
+                };
+                if ot < 0 || g.types[settle(g, ot)].k == TK.Slice {
+                    return false;
+                }
                 rev.clear();
+                rev.push(PP_ELEM);
                 e = x.obj;
             },
             Ident _ => {
@@ -51,12 +67,54 @@ fn place_path(g: Prog&, a: hast::Ast&, e0: i64, out: i64[>..]&) -> bool {
     return false;
 }
 
-// Whether paths p and q (place_path) may be one in the other: of one
+// place_path, a `let` bound to a place named through as that place.
+fn path_of(g: Prog&, a: hast::Ast&, e: i64, out: i64[>..]&) -> bool {
+    var cur: i64[>..] = [];
+    if !place_path(g, a, e, cur) {
+        return false;
+    }
+    for hop in 0..4 {
+        let v = let_init(g, a, cur[0]);
+        var p: i64[>..] = [];
+        if v < 0 || !place_path(g, a, v, p) {
+            break;
+        }
+        for i in 1..cur.len {
+            p.push(cur[i]);
+        }
+        cur = copy(p);
+    }
+    out.append(cur[..]);
+    return true;
+}
+
+// The initializer of the `let` declaring name alone, or -1.
+fn let_init(g: Prog&, a: hast::Ast&, name: i64) -> i64 {
+    for k in 0..a.nodes.len {
+        match a.nodes[k].e {
+            VarDecl d => {
+                if d.kind == hast::DeclKind.Let && d.names.n == 1 && d.inits.n == 1 && hast::at(a, d.names, 0) == name {
+                    return hast::at(a, d.inits, 0);
+                }
+            },
+            _ => {},
+        }
+    }
+    return -1;
+}
+
+// Whether paths p and q (path_of) may be one in the other: of one
 // variable, or of two (one may refer to the other's storage: it is
-// rooted there).
-fn paths_overlap(a: hast::Ast&, src: const u8[:], p: const i64[:], q: const i64[:]) -> bool {
-    if p.len == 0 || q.len == 0 || p[0] != q[0] {
-        return p.len > 0 && q.len > 0;   // (another variable's: one the holder is rooted through)
+// rooted there). Where elems, whether p is into q's elements.
+fn paths_overlap(a: hast::Ast&, src: const u8[:], p: const i64[:], q: const i64[:], elems: bool) -> bool {
+    if p.len == 0 || q.len == 0 {
+        return false;
+    }
+    if p[0] != q[0] {
+        return !elems;   // (another variable's: one the holder is rooted through)
+    }
+    if elems && (p.len <= q.len || p[q.len] != PP_ELEM) {
+        return false;
     }
     let n = if p.len < q.len {
         p.len
@@ -64,7 +122,11 @@ fn paths_overlap(a: hast::Ast&, src: const u8[:], p: const i64[:], q: const i64[
         q.len
     };
     for i in 1..n {
-        if !same_name(a, src, p[i], q[i]) {
+        if p[i] == PP_ELEM || q[i] == PP_ELEM {
+            if p[i] != q[i] {
+                return true;
+            }
+        } else if !same_name(a, src, p[i], q[i]) {
             return false;
         }
     }
@@ -72,30 +134,39 @@ fn paths_overlap(a: hast::Ast&, src: const u8[:], p: const i64[:], q: const i64[
 }
 
 // Whether value v, bound to a reference variable, may refer into the
-// place of path q: a place in it, or a call given one (its receiver and
-// arguments); any other value may.
-fn bound_into(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, q: const i64[:]) -> bool {
+// place of path q (into its elements, where elems): a place in it, or a
+// call given one (its receiver and arguments); any other value may,
+// unless elems.
+fn bound_into(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, q: const i64[:], elems: bool) -> bool {
     var p: i64[>..] = [];
-    if place_path(g, a, v, p) {
-        return paths_overlap(a, src, p[..], q);
+    if path_of(g, a, v, p) {
+        return paths_overlap(a, src, p[..], q, elems);
     }
     match a.nodes[v].e {
         Call c => {
             match a.nodes[c.callee].e {
                 Dot d => {
                     var r: i64[>..] = [];
-                    if !place_path(g, a, d.obj, r) || paths_overlap(a, src, r[..], q) {
+                    if path_of(g, a, d.obj, r) {
+                        if paths_overlap(a, src, r[..], q, elems) {
+                            return true;
+                        }
+                    } else if !elems {
                         return true;
                     }
                 },
                 Ident _ => {},
                 _ => {
-                    return true;
+                    return !elems;
                 },
             }
             for i in 0..c.args.n {
                 var r: i64[>..] = [];
-                if !place_path(g, a, hast::at(a, c.args, i), r) || paths_overlap(a, src, r[..], q) {
+                if path_of(g, a, hast::at(a, c.args, i), r) {
+                    if paths_overlap(a, src, r[..], q, elems) {
+                        return true;
+                    }
+                } else if !elems {
                     return true;
                 }
             }
@@ -103,26 +174,39 @@ fn bound_into(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, q: const i64[:]
         },
         _ => {},
     }
-    return true;
+    return !elems;
 }
 
 // Whether reference variable name (its declaration token), at any of its
-// bindings (`let`, `var`, `.=`), may refer into the place of path q.
-fn binds_into(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, q: const i64[:]) -> bool {
+// bindings (`let`, `var`, a tuple's, `.=` where it is named, a nested
+// function's or a block's included), may refer into the place of path q
+// (into its elements, where elems).
+fn binds_into(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, q: const i64[:], elems: bool) -> bool {
     var any = false;
     for k in 0..a.nodes.len {
         var v = -1;
         match a.nodes[k].e {
             VarDecl d => {
-                if d.names.n == 1 && d.inits.n == 1 && hast::at(a, d.names, 0) == name {
-                    v = hast::at(a, d.inits, 0);
+                for j in 0..d.names.n {
+                    if hast::at(a, d.names, j) == name && d.inits.n > 0 {
+                        v = hast::at(a, d.inits, if d.inits.n == d.names.n {
+                            j
+                        } else {
+                            0
+                        });
+                    }
                 }
             },
             Assign x => {
                 if x.op == htok::Kind.DotAssign && x.lhs.n == 1 && x.rhs.n == 1 {
                     let l = hast::at(a, x.lhs, 0);
-                    if l < g.ndecl.len && g.ndecl[l] == name {
-                        v = hast::at(a, x.rhs, 0);
+                    match a.nodes[l].e {
+                        Ident n => {
+                            if (l < g.ndecl.len && g.ndecl[l] == name) || (n.name.parts == 1 && same_name(a, src, n.name.tok, name)) {
+                                v = hast::at(a, x.rhs, 0);
+                            }
+                        },
+                        _ => {},
                     }
                 }
             },
@@ -132,25 +216,28 @@ fn binds_into(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, q: const i64
             continue;
         }
         any = true;
-        if bound_into(g, a, src, v, q) {
+        if bound_into(g, a, src, v, q, elems) {
             return true;
         }
     }
-    return !any;
+    return !any && !elems;
 }
 
-// Where shrink i is a whole assignment of a place that is no array
-// (place_path: its path in q), whether the reference variable name may
-// borrow a part of it (§9.6): true where that is not known.
+// Where shrink i is a whole assignment of place l, of type t (path_of:
+// its path in q), whether the reference variable name may borrow a part
+// of it (§9.6): true where that is not known. An array assigned, only
+// where it was bound into its elements; else whether it may view them
+// says (§5.1).
 fn borrows_part(g: Prog&, a: hast::Ast&, src: const u8[:], l: i64, t: i64, name: i64) -> bool {
-    if t < 0 || is_arr(g, settle(g, t)) {
+    if t < 0 {
         return false;
     }
+    let elems = is_arr(g, settle(g, t));
     var q: i64[>..] = [];
-    if !place_path(g, a, l, q) {
-        return true;
+    if !path_of(g, a, l, q) {
+        return !elems;
     }
-    return binds_into(g, a, src, name, q[..]);
+    return binds_into(g, a, src, name, q[..], elems);
 }
 
 // Whether shrink sh is a whole assignment of a place that holder name
