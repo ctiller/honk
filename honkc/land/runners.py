@@ -102,6 +102,9 @@ RUNNERS = {
         ["--honkc", "{honkc}", "--backend", "c"],
         ["--honkc", "{honkc}", "--backend", "ir"],
     ],
+    "honkc/le/testdata/member_restatements/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
     "honkc/le/testdata/overload_rows/run.py": [
         ["--honkc", "{honkc}"],
     ],
