@@ -9,4 +9,4 @@ under another name and restate one more than the member has; the accepted
 program restates the generic as written and calls it by that name.
 
 The restatement also keeps each generic's kind (braced or plain) and its
-bound; the rejects for those say which differs.
+bound, its row included; the rejects for those say which differs.
