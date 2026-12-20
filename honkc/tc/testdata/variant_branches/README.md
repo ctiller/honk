@@ -69,6 +69,8 @@ honki/tests/typing/variant_field_moves.honk.
 copies into the handle and `run` passes on (§11.3), and the parameters
 refused as not flat at any depth (§1.1). program_two_resizable_reject is
 a program the text allows and honkc does not handle yet.
+program_self_run builds and runs itself: each run is its own program
+(§11.3), so its calls back are no recursive cycle (§7.8).
 
 The runner checks honkc on each backend at -O0, -O1 and -O2. With
 `--honki <honki>` it also checks that honki prints each accepted case's
