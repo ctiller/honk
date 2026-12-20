@@ -29,11 +29,7 @@ program is rejected at 8:5. Read by §9.6, the borrow ended at
 `r .= fx(m)`, and the program prints `[4]`. Main's honki accepts it,
 holding no borrows of parts. Branch honki-call-borrows, which adds them,
 keeps that verdict: a rebinding on every path before the whole
-assignment ends a part borrow. honkc's
-`honkc/tc/testdata/whole_assign_borrows/rebound_both_ways_ok.honk`,
-`rebound_in_branch_ok.honk` and
-`whole_assign_part_borrow_rebound_ok.honk` (commit 382bda2ba) expect
-the same. For the whole-borrow form (`var r .= n; r .= m; n = ..`),
+assignment ends a part borrow. For the whole-borrow form (`var r .= n; r .= m; n = ..`),
 main's honki takes the §5.1 reading and rejects.
 
 This is the question of `docs/findings/rebind-ends-excl-borrow.md`,
