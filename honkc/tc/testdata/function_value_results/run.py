@@ -3,7 +3,8 @@
 the function's body value names a variable (language §4.1, §9.2).
 
 Each case's first line is its output, lines parted by `|`, or `reject:` and
-what its error holds. Runs an already built compiler on three backends."""
+what its error holds. Runs an already built compiler on three backends, at
+-O0, -O1 and -O2."""
 import argparse
 import os
 from pathlib import Path
@@ -21,9 +22,9 @@ def main():
     failed = count = 0
     for case in sorted(here.glob("*.honk")):
         want = case.read_text().splitlines()[0].removeprefix("//! ")
-        for backend in args.backend or ["x64", "c", "ir"]:
+        for backend, level in [(b, o) for b in args.backend or ["x64", "c", "ir"] for o in ["-O0", "-O1", "-O2"]]:
             result = subprocess.run(
-                [str(args.honkc.resolve()), "run", "--backend", backend, "--stdlib", str(root / "stdlib"), str(case)],
+                [str(args.honkc.resolve()), "run", level, "--backend", backend, "--stdlib", str(root / "stdlib"), str(case)],
                 cwd=root, env=env, capture_output=True, text=True, timeout=120)
             if want.startswith("reject: "):
                 passed = result.returncode != 0 and not result.stdout and any(
@@ -33,7 +34,7 @@ def main():
             count += 1
             if not passed:
                 failed += 1
-                print(f"FAIL {case.stem} {backend}: status {result.returncode}; stdout {result.stdout!r}; {result.stderr[:300]!r}")
+                print(f"FAIL {case.stem} {backend} {level}: status {result.returncode}; stdout {result.stdout!r}; {result.stderr[:300]!r}")
     print(f"{count} runs, {failed} failures")
     raise SystemExit(bool(failed))
 
