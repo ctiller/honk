@@ -30,6 +30,8 @@ import .fieldlend;
 import .capuse;
 import .shrinktext;
 import .heldwhy;
+import .partpath;
+import .partkill;
 
 // A shrink of the array at place recv (§5.1, §5.2): the locals in scope
 // whose references or slices are rooted in it are its candidate holders;
@@ -87,14 +89,17 @@ fn whole_borrows(g: Prog&, a: hast::Ast&, i: i64, recv: i64) {
     whole_borrows_at(g, a, i, owner(g, a, recv), g.nty[recv], if pr >= 0 { scope_of(g, pr) } else { -1 });
 }
 
-fn whole_borrows_at(g: Prog&, a: hast::Ast&, i: i64, o: Root, rt: i64, via: i64, at: i64 = -1) {
+fn whole_borrows_at(g: Prog&, a: hast::Ast&, i: i64, o: Root, rt: i64, via: i64, at: i64 = -1, assigns: bool = false) {
     if rt < 0 || g.shrinks[i].first + 2 * g.shrinks[i].n != g.held.len { return; }
     for k in 0..g.scopes.len {
         let s = g.scopes[k];
         if !s.is_ref || (s.elem && !s.pfield) || s.fnv || s.name < 0 || k == via || s.ty < 0 { continue; }
         let whole = holds_value(g, s.ty, rt, 0);
         let merged = !whole && s.rname2 != -2 && arr_elem_holds(g, if at >= 0 { at } else { rt }, s.ty, 0);
-        if !rooted_in(g, s, o) || (!whole && !merged) { continue; }
+        // (a whole assignment, an excl use, §4.4, a nested function's
+        // included: a borrow of any part, §9.6)
+        let part = !whole && !merged && (g.shrinks[i].op == M_ASSIGN || assigns);
+        if !rooted_in(g, s, o) || (!whole && !merged && !part) { continue; }
         if whole && via >= 0 && lent_from(g, a, g.scopes[via].name, s.name, 0) { continue; }
         var seen = false;
         for c in 0..g.shrinks[i].n { if g.held[g.shrinks[i].first + 2 * c + 1] == s.name { seen = true; } }
@@ -102,7 +107,7 @@ fn whole_borrows_at(g: Prog&, a: hast::Ast&, i: i64, o: Root, rt: i64, via: i64,
         g.held.push(s.offset);
         g.held.push(s.name);
         while g.hwhy.len < g.held.len / 2 - 1 { g.hwhy.push(0); }
-        g.hwhy.push(if whole { 9 } else { 1 });
+        g.hwhy.push(if whole { 9 } else if part { 10 } else { 1 });
         g.shrinks[i].n++;
     }
     recread_holders(g, a, i, o, rt);
@@ -244,7 +249,15 @@ fn judge_shrinks(g: Prog&, a: hast::Ast&, src: const u8[:], from: i64, to: i64, 
             let off = g.held[sh.first + 2 * c];
             let name = g.held[sh.first + 2 * c + 1];
             if off != -1000000 && holder_emptied(g, a, src, sh, name, nlo, nhi) { continue; }
+            if off != -1000000 && !part_held(g, a, src, sh, c) { continue; }   // (a disjoint sibling, §9.6, §5.1 rule 4)
             let decl = a.toks[name].pos;
+            // (a part borrow named in a body not checked yet, a nested
+            // function's: its uses are judged once every body is,
+            // partkill.honk's defer_part)
+            let pi0 = (sh.first + 2 * c) / 2;
+            let why0 = if pi0 < g.hwhy.len { g.hwhy[pi0] } else { 0 };
+            var dfr = -1;
+            var dk: i64[>..] = [];
             for k in nlo..nhi {
                 let n = a.nodes[k];
                 if n.pos < from || n.pos >= to || g.nres[k] != R_LOCAL || g.naux[k] != off { continue; }
@@ -256,11 +269,12 @@ fn judge_shrinks(g: Prog&, a: hast::Ast&, src: const u8[:], from: i64, to: i64, 
                 let in_rhs = sh.op == M_ASSIGN && sh.upos < 0 && n.pos >= sh.alo && n.pos < sh.ahi;
                 let later = in_call || in_rhs || (runs_after(g, n.pos, a.nodes[sh.node].end) && !cut_off(g, a, sh, n.pos)) || (sh.after >= 0 && n.pos >= sh.after && n.pos < a.nodes[sh.node].pos);
                 // (unless a break follows it out of the loop, §5.1)
-                let in_loop = sh.from >= 0 && (decl < sh.from || ref_binder(a, src, name)) && n.pos >= sh.from && n.pos < sh.to && goes_round(g, sh) && !(pass == 0 && seq_by_value(g, a, sh, k, nlo, nhi));
-                if (later || in_loop) && !(name == sh.arr && view_free_field(g, a, k, nlo, nhi)) {
-                    let pi = (sh.first + 2 * c) / 2;
-                    still_used(g, a, src, sh, name, if pi < g.hwhy.len { g.hwhy[pi] } else { 0 });
-                    if pi < g.hwhy.len && g.hwhy[pi] % 16 == WHY_RECREAD { break; }
+                let in_loop = sh.from >= 0 && (decl < sh.from || ref_binder(a, src, name)) && n.pos >= sh.from && n.pos < sh.to && goes_round(g, sh) && !sh.leaves && !(pass == 0 && seq_by_value(g, a, sh, k, nlo, nhi));
+                if (later || in_loop) && !(name == sh.arr && view_free_field(g, a, k, nlo, nhi)) && !(later && !in_loop && use_rebound(g, a, src, sh, c, k)) {
+                    if dfr < 0 { dfr = if why0 % 16 == 10 && holder_unchecked(g, a, src, name) { 1 } else { 0 }; }
+                    if dfr == 1 && !in_loop { dk.push(k); continue; }
+                    still_used(g, a, src, sh, name, why0);
+                    if why0 % 16 == WHY_RECREAD { break; }
                     return;
                 }
             }
@@ -268,8 +282,15 @@ fn judge_shrinks(g: Prog&, a: hast::Ast&, src: const u8[:], from: i64, to: i64, 
             // the caller's storage a parameter views, which lives on after
             // the function (§5.1).
             let nu = off != -1000000 && nested_use(g, a, src, sh, name, from, to, nlo, nhi);
-            if (sh.first + 2 * c) / 2 < g.hwhy.len && g.hwhy[(sh.first + 2 * c) / 2] % 16 == WHY_RECREAD { if nu { still_used(g, a, src, sh, name, g.hwhy[(sh.first + 2 * c) / 2]); } continue; }
-            if nu || caller_holder(g, a, src, name, a.nodes[sh.node].pos) || param_stored(g, name, sh.arr) {
+            if why0 % 16 == WHY_RECREAD { if nu { still_used(g, a, src, sh, name, why0); } continue; }
+            let ch = caller_holder(g, a, src, name, a.nodes[sh.node].pos) || param_stored(g, name, sh.arr);
+            if nu && !ch && dfr < 0 { dfr = if why0 % 16 == 10 && holder_unchecked(g, a, src, name) { 1 } else { 0 }; }
+            if dfr == 1 && !ch && (nu || dk.len > 0) {
+                g.pp_defer = if nu { 1 } else { 0 };
+                still_used(g, a, src, sh, name, why0, dk[..]);
+                continue;
+            }
+            if nu || ch {
                 let pi = (sh.first + 2 * c) / 2;
                 still_used(g, a, src, sh, name, if !nu { 2 } else if pi < g.hwhy.len { g.hwhy[pi] } else { 0 });
                 return;
@@ -563,3 +584,4 @@ fn refs_type(g: Prog&, h: i64, x: i64, depth: i64) -> bool {
     }
     return false;
 }
+

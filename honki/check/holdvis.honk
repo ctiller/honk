@@ -1,0 +1,208 @@
+// Whether every store into a variable is in sight: where a reference or
+// a holder could be stored into elsewhere (through an alias of it, or by
+// a callee it is lent to), what its own bindings are does not say what it
+// may refer to (partpath.honk, language §9.2, §9.6).
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import .types;
+import .decls;
+import .roots;
+import .leafroot;
+import .dwalk;
+
+// Prog.ppar for every node: the node it is a child of (dwalk.honk's
+// node_kids), or -1.
+fn parents(g: Prog&, a: hast::Ast&) {
+    if g.ppar.len == a.nodes.len {
+        return;
+    }
+    while g.ppar.len < a.nodes.len {
+        g.ppar.push(-1);
+    }
+    for k in 0..g.ppar.len {
+        g.ppar[k] = -1;
+    }
+    var kids: i64[>..<] = [];
+    for k in 0..a.nodes.len {
+        kids.clear();
+        node_kids(g, a, k, kids);
+        for c in kids {
+            if c >= 0 && c < a.nodes.len {
+                g.ppar[c] = k;
+            }
+        }
+    }
+}
+
+// Whether each place the variable declared at token name is named in is
+// stored into only by an assignment to it (partpath.honk's stores_into),
+// or holds no view: it is not lent, aliased or bound by reference where
+// it holds one, and every text naming it has been checked.
+fn holder_seen(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64) -> bool {
+    parents(g, a);
+    for e in 0..a.nodes.len {
+        match a.nodes[e].e {
+            Ident n => {
+                let checked = e < g.ndecl.len && g.ndecl[e] >= 0;
+                if (checked && g.ndecl[e] != name) || in_template(g, a, e) {
+                    continue;
+                }
+                if !checked && !(n.name.parts == 1 && same_name(a, src, n.name.tok, name) && binds_scope(a, src, name, a.nodes[e].pos)) {
+                    continue;
+                }
+                if !checked || !use_seen(g, a, e) {
+                    return false;
+                }
+            },
+            _ => {},
+        }
+    }
+    return true;
+}
+
+// Whether use e of a variable leaves every store into it in sight: the
+// place it heads (its fields and elements) is assigned, read, or given
+// where it holds no view; a copy of it into a literal is no alias.
+fn use_seen(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    var t = e;
+    while t >= 0 && g.ppar[t] >= 0 {
+        let p = g.ppar[t];
+        var up = false;
+        match a.nodes[p].e {
+            Dot d => {
+                // (a method's receiver: lent to it)
+                let pp = g.ppar[p];
+                var callee = false;
+                if pp >= 0 {
+                    match a.nodes[pp].e {
+                        Call c => {
+                            callee = c.callee == p;
+                        },
+                        _ => {},
+                    }
+                }
+                if callee {
+                    return !views(g, t) || gives_copy(g, pp, 0);
+                }
+                up = d.obj == t;
+            },
+            Index x => {
+                up = x.obj == t;
+            },
+            _ => {},
+        }
+        if !up {
+            break;
+        }
+        t = p;
+    }
+    let p = g.ppar[t];
+    if p < 0 || !views(g, t) {
+        return true;
+    }
+    match a.nodes[p].e {
+        Assign x => {
+            for i in 0..x.lhs.n {
+                if hast::at(a, x.lhs, i) == t {
+                    return true;
+                }
+            }
+            return x.op != htok::Kind.DotAssign;
+        },
+        // (a copy into a variable that is no view of it, §4.1, §9.2)
+        VarDecl d => {
+            return d.inits.n == 1 && d.names.n == 1 && !(p < g.nref.len && g.nref[p]) && p < g.nty.len && takes_copy(g, g.nty[p]);
+        },
+        StructLit s => {
+            for i in 0..s.inits.n {
+                if a.inits[hast::at(a, s.inits, i)].val == t {
+                    return !ref_field(g, g.nty[p], i, t) && !(t < g.nborrow.len && g.nborrow[t]);
+                }
+            }
+        },
+        ArrayLit _ => {
+            let at = if p < g.nty.len {
+                g.nty[p]
+            } else {
+                -1
+            };
+            return at >= 0 && g.types[settle(g, at)].a >= 0 && g.types[settle(g, g.types[settle(g, at)].a)].k != TK.Ref;
+        },
+        FStr _ => {
+            return true;
+        },
+        Call c => {
+            for i in 0..c.args.n {
+                if hast::at(a, c.args, i) == t {
+                    return gives_copy(g, p, if g.nres[p] == R_METHOD {
+                        i + 1
+                    } else {
+                        i
+                    });
+                }
+            }
+        },
+        Unary u => {
+            // (`&h` given to a read-only reference parameter)
+            let pp = g.ppar[p];
+            if u.op == htok::Kind.BitAnd && pp >= 0 {
+                match a.nodes[pp].e {
+                    Call c => {
+                        for i in 0..c.args.n {
+                            if hast::at(a, c.args, i) == p {
+                                return gives_copy(g, pp, if g.nres[pp] == R_METHOD {
+                                    i + 1
+                                } else {
+                                    i
+                                });
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        Binary _ => {
+            return true;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether call c's parameter p (its receiver 0, where it is a method's
+// or one called on a value) takes its argument by value or as a
+// read-only reference: the callee can store nothing into it (§9.5).
+fn gives_copy(g: Prog&, c: i64, p: i64) -> bool {
+    let r = g.nres[c];
+    let f = g.naux[c];
+    if !(r == R_FN || r == R_METHOD) || f < 0 || f >= g.fns.len || p >= g.fns[f].n {
+        return false;
+    }
+    let pt = g.pinfo[g.fns[f].first + p].ty;
+    if pt < 0 {
+        return false;
+    }
+    let u = g.types[settle(g, pt)];
+    return (u.k != TK.Ref && u.k != TK.Opt && u.k != TK.Slice) || ((u.k == TK.Ref || u.k == TK.Slice) && u.b == 1);
+}
+
+// Whether storage of type t takes a copy of what it is given, not a view
+// of it.
+fn takes_copy(g: Prog&, t: i64) -> bool {
+    if t < 0 {
+        return false;
+    }
+    let k = g.types[settle(g, t)].k;
+    return k != TK.Ref && k != TK.Opt && k != TK.Slice;
+}
+
+// Whether node e's value holds views, or is a reference.
+fn views(g: Prog&, e: i64) -> bool {
+    if e >= g.nty.len || g.nty[e] < 0 {
+        return true;
+    }
+    let k = g.types[settle(g, g.nty[e])].k;
+    return holds_view(g, g.nty[e]) || k == TK.Ref || k == TK.Slice;
+}
