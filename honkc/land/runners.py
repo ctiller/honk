@@ -89,6 +89,9 @@ RUNNERS = {
     "honkc/front/testdata/source_spans/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/le/testdata/global_initializers/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
     "honkc/le/testdata/handler_member_names/run.py": [
         ["--honkc", "{honkc}", "--backend", "x64"],
         ["--honkc", "{honkc}", "--backend", "c"],
