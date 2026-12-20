@@ -8,6 +8,7 @@ import syntax.token;
 import .types;
 import .decls;
 import .roots;
+import .holdvis;
 
 let PP_ELEM: i64 = -2;   // in a path: an element of the array before it
 
@@ -191,16 +192,23 @@ fn place_into(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, q: const i64[:]
 // call given one (its receiver and arguments), or a literal holding such
 // values; any other value may, unless elems (§5.1 then says whether it
 // may view them).
-fn bound_into(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, q: const i64[:], elems: bool) -> bool {
+fn bound_into(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, q: const i64[:], elems: bool, d: i64) -> bool {
     let c, ov = place_overlap(g, a, src, v, q, elems);
     if c > 0 {
         return ov;
     }
     match a.nodes[v].e {
         Call x => {
+            // (a nested function's result may be rooted in what it
+            // captures, a function value's anywhere)
+            let r = g.nres[v];
+            let f = g.naux[v];
+            if !(r == R_FN || r == R_METHOD || r == R_AMETHOD || r == R_BUILTIN) || ((r == R_FN || r == R_METHOD) && (f < 0 || f >= g.fns.len || g.fns[f].outer >= 0)) {
+                return !elems;
+            }
             match a.nodes[x.callee].e {
-                Dot d => {
-                    if place_into(g, a, src, d.obj, q, elems) {
+                Dot o => {
+                    if place_into(g, a, src, o.obj, q, elems) {
                         return true;
                     }
                 },
@@ -222,7 +230,7 @@ fn bound_into(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, q: const i64[:]
             }
             for i in 0..x.inits.n {
                 let fv = a.inits[hast::at(a, x.inits, i)].val;
-                if fv >= 0 && part_into(g, a, src, fv, q, elems) {
+                if fv >= 0 && part_into(g, a, src, fv, q, elems, d) {
                     return true;
                 }
             }
@@ -230,11 +238,11 @@ fn bound_into(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, q: const i64[:]
         },
         ArrayLit x => {
             for i in 0..x.elems.n {
-                if part_into(g, a, src, hast::at(a, x.elems, i), q, elems) {
+                if part_into(g, a, src, hast::at(a, x.elems, i), q, elems, d) {
                     return true;
                 }
             }
-            return x.fill >= 0 && part_into(g, a, src, x.fill, q, elems);
+            return x.fill >= 0 && part_into(g, a, src, x.fill, q, elems, d);
         },
         _ => {},
     }
@@ -250,8 +258,9 @@ fn place_overlap(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, q: const i64
 }
 
 // bound_into for a field or element of a literal: a scalar literal holds
-// nothing.
-fn part_into(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, q: const i64[:], elems: bool) -> bool {
+// nothing, and a copy of a variable's value holding views what that
+// variable's bindings do.
+fn part_into(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, q: const i64[:], elems: bool, d: i64) -> bool {
     match a.nodes[v].e {
         IntLit _ => {
             return false;
@@ -270,14 +279,35 @@ fn part_into(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, q: const i64[:],
         },
         _ => {},
     }
-    return bound_into(g, a, src, v, q, elems);
+    if v < g.nty.len && g.nty[v] >= 0 && holds_view(g, g.nty[v]) && !(v < g.nref.len && g.nref[v]) {
+        let b = path_base(g, a, v);
+        if b >= 0 && binds_into(g, a, src, b, q, elems, d + 1) {
+            return true;
+        }
+    }
+    return bound_into(g, a, src, v, q, elems, d);
 }
 
-// Whether reference variable name (its declaration token), at any of its
-// bindings (`let`, `var`, a tuple's, `.=` of it, a nested function's or a
-// block's included), may refer into the place of path q (into its
-// elements, where elems).
-fn binds_into(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, q: const i64[:], elems: bool) -> bool {
+// The declaration of the variable place e (path_of) starts at, or -1.
+fn path_base(g: Prog&, a: hast::Ast&, e: i64) -> i64 {
+    var p: i64[>..] = [];
+    return if path_of(g, a, e, p) > 0 {
+        p[0]
+    } else {
+        -1
+    };
+}
+
+// Whether reference variable or holder name (its declaration token), at
+// any of its bindings (`let`, `var`, a tuple's, `.=` of it, a store into
+// a part of it, a nested function's or a block's included), may refer
+// into the place of path q (into its elements, where elems). Only where
+// every store into it is one of those (holdvis.honk); else it may,
+// unless elems.
+fn binds_into(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, q: const i64[:], elems: bool, d: i64 = 0) -> bool {
+    if d > 8 || !holder_seen(g, a, src, name) {
+        return !elems;
+    }
     var any = false;
     for k in 0..a.nodes.len {
         var v = -1;
@@ -304,7 +334,7 @@ fn binds_into(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, q: const i64
             continue;
         }
         any = true;
-        if bound_into(g, a, src, v, q, elems) {
+        if bound_into(g, a, src, v, q, elems, d) {
             return true;
         }
     }
@@ -318,7 +348,7 @@ fn binds_into(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, q: const i64
 fn stores_into(g: Prog&, a: hast::Ast&, src: const u8[:], op: htok::Kind, l: i64, name: i64) -> bool {
     match a.nodes[l].e {
         Ident _ => {
-            return op == htok::Kind.DotAssign && binds_name(g, a, src, l, name);
+            return (op == htok::Kind.DotAssign || (op == htok::Kind.Assign && l < g.nty.len && g.nty[l] >= 0 && holds_view(g, g.nty[l]))) && binds_name(g, a, src, l, name);
         },
         _ => {},
     }
