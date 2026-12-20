@@ -6,9 +6,10 @@ from ctypes import wintypes as w
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import zlib
 
-from editor_fingerprint import await_surface, wait_until
+from editor_fingerprint import await_surface, pixel, wait_until
 from project_theme_cases import write_project_themes
 from hidden_desktop import H, check, child, kernel, run_hidden, user
 from inspect_fingerprint import ROOT, VERSION, compare, payload, project, reference, run, unpack
@@ -16,7 +17,57 @@ from inspect_fingerprint import ROOT, VERSION, compare, payload, project, refere
 CASES = [("harbor", 240, 144, 2), ("level", 47, 36, 2), ("primitive/stage", 192, 128, 3)]
 
 
-def native(exe, snapshot, device):
+# A cycle longer than the 15-tick interactive catch-up limit distinguishes
+# a single Right press from an accidental batch of 2 through 15 steps.
+PERIOD = 17
+
+
+def controls(win, width, height, sequence):
+    def center(frame):
+        pos = (frame.height // 2 * frame.width + frame.width // 2) * 4
+        return int.from_bytes(frame.pixels[pos:pos + 3], "little")
+
+    colors = [center(s) for s in sequence]
+    if len(set(colors)) != PERIOD:
+        raise ValueError("expected distinct step colors from Godot")
+    x, y = width // 2, height // 2
+
+    def cycling():
+        # Observe continuing playback even when the display skips ticks.
+        seen = set()
+
+        def changed():
+            color = pixel(win, x, y)
+            if color in colors:
+                seen.add(color)
+            return len(seen) >= 6
+
+        wait_until(changed)
+
+    cycling()
+    check(user.PostMessageW(win, 256, 32, 0))  # Space
+    time.sleep(0.25)
+    frozen = pixel(win, x, y)
+    end = time.monotonic() + 2
+    while time.monotonic() < end:
+        if pixel(win, x, y) != frozen:
+            raise ValueError("sprite changed while paused")
+        time.sleep(0.025)
+    if frozen not in colors:
+        raise ValueError(f"unexpected paused color {frozen:x}")
+    # Compare every individual Right press to the next Godot sample.
+    for _ in range(6):
+        check(user.PostMessageW(win, 256, 39, 0))
+        frozen = colors[(colors.index(frozen) + 1) % PERIOD]
+        wait_until(lambda: pixel(win, x, y) == frozen)
+        time.sleep(0.1)
+        if pixel(win, x, y) != frozen:
+            raise ValueError("Right skipped a frame")
+    check(user.PostMessageW(win, 256, 32, 0))
+    cycling()
+
+
+def native(exe, snapshot, device, sequence=None):
     # Sample the sky well away from edges, after scaling and letterboxing.
     color = int.from_bytes(snapshot.pixels[:3], "little")
     with child([exe, *device], exe.parent) as proc:
@@ -37,6 +88,8 @@ def native(exe, snapshot, device):
         x = int(width / 2 - snapshot.width * scale * 0.45)
         y = int(height / 2 - snapshot.height * scale * 0.45)
         await_surface(win, x, y, color)
+        if sequence is not None:
+            controls(win, width, height, sequence)
         check(user.PostMessageW(win, 16, 0, 0))
         if kernel.WaitForSingleObject(proc, 5000) != 0:
             raise TimeoutError("closing player")
@@ -163,6 +216,8 @@ def invalid_player(exe, work):
     damaged[-21] ^= 1
     broken.write_bytes(damaged)
     for image, flags, code in [(bad_tag, [], 3), (broken, [], 3),
+                               (exe, ["--frame", "-1"], 2), (exe, ["--frame", "3601"], 2),
+                               (exe, ["--frame", "+1"], 2), (exe, ["--frame", "1.0"], 2), (exe, ["--frame"], 2),
                                (exe, ["--device", "4097"], 2), (exe, ["--unknown"], 2)]:
         result = run_hidden([image, "--snapshot", page, *flags], work, 30)
         if result.returncode != code or not result.stderr or page.read_bytes() != b"keep":
@@ -224,6 +279,81 @@ def themed_project(builder, godot, work, device, adapter, index):
     compare(actual, expected[0])
 
 
+def step_scene(source):
+    frames = []
+    with (source / "step.tscn").open("w", encoding="utf8") as stream:
+        print("[gd_scene format=3]", file=stream)
+        for i in range(PERIOD):
+            color = f"{i / (PERIOD - 1)}, 0.5, 1, 1"
+            print(f"""
+[sub_resource type="Gradient" id="g{i}"]
+colors = PackedColorArray({color}, {color})
+
+[sub_resource type="GradientTexture2D" id="t{i}"]
+gradient = SubResource("g{i}")
+width = 8
+height = 8""", file=stream)
+            frames.append(f'{{"duration": 1.0, "texture": SubResource("t{i}")}}')
+        print(f"""
+[sub_resource type="SpriteFrames" id="cycle"]
+animations = [{{"name": &"meter", "speed": 60.0, "loop": true, "frames": [{",".join(frames)}]}}]
+
+[node name="Swatch" type="ColorRect"]
+offset_right = 32.0
+offset_bottom = 32.0
+color = Color(0, 0, 0.25, 1)
+
+[node name="Probe" type="AnimatedSprite2D" parent="."]
+position = Vector2(16, 16)
+texture_filter = 1
+sprite_frames = SubResource("cycle")
+animation = &"meter"
+autoplay = "meter"
+""", file=stream)
+
+
+def players(builder, source, work):
+    # Three autoplay clips and a stationary sprite share one frame library.
+    with (source / "playback.tscn").open("a", encoding="utf8") as stream:
+        for name, y, speed in [("bounce", 10, -0.75), ("once", 24, 1.0)]:
+            stream.write(f"""
+[node name="{name}" type="AnimatedSprite2D" parent="."]
+position = Vector2(34, {y})
+texture_filter = 1
+sprite_frames = SubResource("Frames")
+animation = &"{name}"
+autoplay = "{name}"
+speed_scale = {speed}
+""")
+    step_scene(source)
+    scenes = [
+        ("step", 32, 32, range(1, PERIOD + 2)),
+        ("beacon", 240, 144, [0, 29, 30, 31, 35, 45, 46, 77, 166]),
+        ("playback", 48, 32, [0, 1, 7, 8, 15, 16, 23, 32, 52, 53, 83, 3600]),
+    ]
+    for name, width, height, _ in scenes:
+        run([builder, "build", source, work / f"{name}.exe", "--scene", f"res://{name}.tscn",
+             "--size", str(width), str(height)], ROOT)
+    return scenes
+
+
+def playback(scenes, godot, moved, work, device, index):
+    cases = [(name, w, h, 2) for name, w, h, frames in scenes for _ in frames]
+    ticks = [n for _, _, _, frames in scenes for n in frames]
+    expected, _ = reference(godot, moved, index, cases, ticks=ticks)
+    for case, frame, wanted in zip(cases, ticks, expected, strict=True):
+        exe = work / f"{case[0]}.exe"
+        page = exe.with_suffix(".html")
+        run([exe, "--snapshot", page, "--frame", str(frame), *device], work, timeout=720)
+        try:
+            compare(unpack(payload(str(page), page.read_bytes())), wanted)
+        except ValueError as err:
+            raise ValueError(f"frame {frame}: {err}") from err
+    compare(expected[0], expected[PERIOD])
+    native(work / "step.exe", expected[0], device, expected[:PERIOD])
+    print(f"{len(ticks)} sprite snapshots matched Godot, native autoplay, pause, step and resume passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True)
@@ -240,6 +370,7 @@ def main():
         source.mkdir()
         project(godot, source)
         outputs = package(args.exe.resolve(), source, work, godot)
+        scenes = players(args.exe.resolve(), source, work)
         moved = source.rename(work / "relocated")
         invalid_player(outputs[0], work)
         snapshots = []
@@ -258,7 +389,8 @@ def main():
             compare(actual, wanted)
         native(outputs[0], snapshots[0], device)
         themed_project(args.exe.resolve(), godot, work, device, adapter, devices[0])
-        print(f"{adapter}: {len(outputs) + 1} standalone builds matched Godot and native player painted")
+        playback(scenes, godot, moved, work, device, devices[0])
+        print(f"{adapter}: {len(outputs) + 1 + len(scenes)} standalone builds matched Godot and native player painted")
 
 
 if __name__ == "__main__":
