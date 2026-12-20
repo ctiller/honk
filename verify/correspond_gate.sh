@@ -16,18 +16,22 @@
 #   * runs the programs of verify/correspond_memory.txt on both sides and
 #     compares their memory (verify/correspond_memory.sh), printing how many
 #     were fully, partly and not compared: fewer fully compared than
-#     verify/correspond_memory.full records fails the gate;
-#   * runs each observed proof on as many generated programs as hold FULL
+#     verify/correspond_memory.full records fails the gate (0 while the
+#     compiled runs show no memory: correspond_evidence.honk's gaps);
+#   * runs each observed proof (the _observed_made lemmas of
+#     correspond_evidence.honk) on as many generated programs as hold FULL
 #     whole runs, ones honki runs to their end (verify/correspond_ends.honk
 #     counts them, and prints the rest by their ends: a program out of
 #     honki's fuel or past a hole is compared until there, and one whose
-#     requires is violated not at all); each proof must pass, on the
+#     requires is violated not at all, as targets §5.3 owes nothing for
+#     it); each proof must pass, on the
 #     samples counted: each prints the text of every sample it checks, and
 #     all must be the texts counted. These cover how a program ends, its
 #     code, its output and what it asks at its sync points, in their order,
 #     and not its memory;
-#   * runs each full proof, which compares memory images the compiled runs
-#     do not show yet: each must FAIL, and at its first sample. One that
+#   * runs each full proof (the _made lemmas), which compares memory
+#     images the compiled runs do not show yet: each must FAIL, and at its
+#     first sample. One that
 #     passes fails the gate, to be moved to the proofs that must pass.
 #   usage: verify/correspond_gate.sh [full] [seed]
 #   env:   HONKC (default build/honkc), STDLIB (default stdlib/)

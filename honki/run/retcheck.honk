@@ -65,3 +65,170 @@ fn check_tail(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, e: i64) 
         e
     }].pos, tl >= 0 && g.nrt[tl]);
 }
+
+// Whether function f has return postconditions (refinement, Proof obligation,
+// ensures contracts, or trailing proof block) that must run on a `become`
+// call's result before f's frame exits (language §7.12, proofs §4.1).
+fn has_postcheck(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], f: i64) -> bool {
+    let fi = g.fns[f];
+    let fd = fn_decl(a, fi.decl);
+    if fi.kind == hast::FnKind.Proof || fd.evid >= 0 {
+        return true;
+    }
+    if fd.rets.n == 1 && fi.ret >= 0 {
+        let rp, _ = hchk::refinement(g, a, src, hast::at(a, fd.rets, 0));
+        if rp >= 0 {
+            return true;
+        }
+    }
+    for i in 0..fd.contracts.n {
+        let c = a.contracts[hast::at(a, fd.contracts, i)];
+        match c.kind {
+            Ensures => {
+                return true;
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Snapshots a frame's cells before `call_once` releases it on a `become`,
+// promoting any frame-owned arrays referenced by those cells (e.g. `old(...)`)
+// to `saved_frame` so `finish_calls` can replay postconditions in LIFO order
+// with constant stack.
+fn save_postcheck(g: hchk::Prog&, st: St&, f: i64, frame: i64, saved_frame: i64, pos: i64, bpos: i64, brt: bool) {
+    let fi = g.fns[f];
+    let cfirst = st.post_cells.len;
+    let link = if frame < st.slink.len {
+        st.slink[frame]
+    } else {
+        -1
+    };
+    for j in 0..fi.frame {
+        let c = cell(st, frame, j);
+        let ai = -2 - c.s;
+        if c.s <= -2 && ai < st.aown.len && st.aown[ai].owner >= frame && valid(st, c.s, c.b) {
+            reown(st, ai, saved_frame, 0);
+        }
+        st.post_cells.push(c);
+    }
+    st.post_meta.push(f);
+    st.post_meta.push(pos);
+    st.post_meta.push(bpos);
+    st.post_meta.push(if brt {
+        1
+    } else {
+        0
+    });
+    st.post_meta.push(cfirst);
+    st.post_meta.push(fi.frame);
+    st.post_meta.push(link);
+}
+
+// Replays deferred `become` postconditions (return refinement, Proof, ensures,
+// trailing proof block) in LIFO order on the result at st.vs[base..base+rsize].
+fn run_postchecks(g: hchk::Prog&, a: hast::Ast&, src: const u8[:], st: St&, base: i64, pmark: i64) -> Out {
+    var idx = st.post_meta.len - 7;
+    while idx >= pmark {
+        let f = st.post_meta[idx];
+        let pos = st.post_meta[idx + 1];
+        let bpos = st.post_meta[idx + 2];
+        let brt = st.post_meta[idx + 3] != 0;
+        let cfirst = st.post_meta[idx + 4];
+        let cn = st.post_meta[idx + 5];
+        let link = st.post_meta[idx + 6];
+        idx -= 7;
+        let fi = g.fns[f];
+        let fd = fn_decl(a, fi.decl);
+        let rsize = hchk::size(g, fi.ret);
+        let saved_frame = st.frame;
+        let saved_cur = st.cur;
+        let pf = alloc(st, cn);
+        if pf < 0 {
+            return Out { k: OUT_FUEL, code: 0, s: -1, o: 0, pos: pos };
+        }
+        while st.sfn.len <= pf {
+            st.sfn.push(-1);
+        }
+        while st.slink.len <= pf {
+            st.slink.push(-1);
+        }
+        st.sfn[pf] = f;
+        st.slink[pf] = link;
+        for j in 0..cn {
+            put(st, pf, j, st.post_cells[cfirst + j]);
+        }
+        st.frame = pf;
+        st.cur = f;
+        var out = normal();
+        let rt = fd.evid >= 0 && hchk::calls_runtime_check(a, src, fd.evid);
+        if fd.rets.n == 1 && fi.ret >= 0 {
+            let rpred, _ = hchk::refinement(g, a, src, hast::at(a, fd.rets, 0));
+            if rpred >= 0 {
+                for i in 0..rsize {
+                    push(st, st.vs[base + i]);
+                }
+                let o = eval_pred(g, a, src, st, rpred, rsize, brt);
+                let holds = o.k == OUT_NORMAL && pop_bits(st) != 0;
+                record(st, OB_REFINEMENT, bpos, o, holds);
+                if o.k == OUT_NORMAL && !holds {
+                    out = if brt {
+                        check_out(hval::CK_CONTRACT, bpos)
+                    } else {
+                        hole(bpos)
+                    };
+                } else if o.k == OUT_FUEL {
+                    out = o;
+                }
+            }
+        }
+        if out.k == OUT_NORMAL && fi.kind == hast::FnKind.Proof {
+            let holds = rsize == 1 && st.vs[base].b != 0;
+            st.sp = base;
+            record(st, OB_PROOF, fi.pos, normal(), holds);
+            if fd.evid >= 0 {
+                out = ghost(g, a, src, st, fd.evid);
+            }
+        } else if out.k == OUT_NORMAL && (fd.contracts.n > 0 || fd.evid >= 0) {
+            for i in 0..rsize {
+                put(st, pf, fi.rslot + i, st.vs[base + i]);
+            }
+            for i in 0..fd.contracts.n {
+                if out.k != OUT_NORMAL {
+                    break;
+                }
+                let c = a.contracts[hast::at(a, fd.contracts, i)];
+                match c.kind {
+                    Ensures => {
+                        let o = eval_spec_rt(g, a, src, st, c.expr, rt);
+                        let holds = o.k == OUT_NORMAL && pop_bits(st) != 0;
+                        record_ob(g, a, src, st, OB_ENSURES, c.pos, INST_NONE, c.expr, o, holds);
+                        if o.k == OUT_NORMAL && !holds {
+                            out = if rt {
+                                check_out(hval::CK_CONTRACT, pos)
+                            } else {
+                                hole(c.pos)
+                            };
+                        } else if o.k == OUT_FUEL {
+                            out = o;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if out.k == OUT_NORMAL && fd.evid >= 0 {
+                out = ghost(g, a, src, st, fd.evid);
+            }
+        }
+        st.sfn[pf] = -1;
+        st.slink[pf] = -1;
+        free_from(st, pf);
+        st.frame = saved_frame;
+        st.cur = saved_cur;
+        if out.k != OUT_NORMAL {
+            return out;
+        }
+    }
+    return normal();
+}

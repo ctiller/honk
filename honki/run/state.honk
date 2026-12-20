@@ -62,7 +62,7 @@ let OUT_OUTSIDE: i64 = 19;   // outside honki's scope: threads (§11.2) or a pro
 // An outcome. A normal one leaves its value's cells on St.vs; a place's
 // outcome gives its storage and offset in s and o. `pos` is where a check
 // failed; an index check gives the index and length in s and o.
-struct Out { k: i64, code: i64, s: i64, o: i64, pos: i64, ceil: i64 = -1, rt: bool = false, ck: bool = false }   // rt: a `return … from`'s value has runtime_check() evidence (proofs §4.8); ck: a return's or a body tail's value passed its result check (retcheck.honk)
+struct Out { k: i64, code: i64, s: i64, o: i64, pos: i64, ceil: i64 = -1, rt: bool = false, ck: bool = false, bpos: i64 = 0 }   // rt: a `return … from`'s value has runtime_check() evidence (proofs §4.8); ck: a return's or a body tail's value passed its result check (retcheck.honk); bpos: `become` token position
 
 let OB_ASSERT: i64 = 1;
 let OB_REQUIRES: i64 = 2;
@@ -95,6 +95,7 @@ root struct St {
     frame: i64 = -1,   // the running call's frame storage
     segs: i64[>..] = [],   // Prog.segs
     fuel: i64 = 0,
+    err_last: u8 = 10,   // the last byte the run wrote on standard error, to the trace or a host; a newline before any (outcome.honk report)
     depth: i64 = 0,
     stack_budget: i64 = 0,   // the stack parameter: the program's budget of abstract frames, in bytes (language §10.4)
     emb_need: u8[>..] = [],   // a path embed_file needs that the driver has not read (check/embed.honk)
@@ -104,6 +105,8 @@ root struct St {
     recur: i64[>..] = [],   // per function: 1 if it is in a recursive cycle, 0 if not, -1 not known yet
     cur: i64 = -1,   // the running function
     rbody: i64 = -1,   // the body run_body is running (retcheck.honk)
+    post_meta: i64[>..<] = [],   // deferred `become` postcheck records (retcheck.honk)
+    post_cells: Cell[>..<] = [],   // saved frame cells for deferred `become` postchecks
     measure: u64 = 0,   // its measure at entry, when it has one
     has_measure: bool = false,
     rt_check: bool = false,   // the call being made has runtime_check() evidence for its requires
@@ -137,12 +140,16 @@ root struct St {
     esc: bool[>..] = [],   // per stack storage: a cell naming it was stored in an older storage or an array, so it may outlive the scope that made it (end_scope)
     aown: AOwn[>..] = [],   // per array storage
     // For one watching the run's memory (verify/correspond_ref_mem.honk),
-    // nothing a run does reads them: per stack storage the type of the
-    // temporary it was made for (alloc_t), else -1; and the places match
+    // kept only while watched, nothing a run does reads them: per stack
+    // storage the type of the temporary it was made for (alloc_t), else
+    // -1, and its serial then (a storage of another serial is not of that
+    // type); and the places match
     // arms' by-value binders copied their payloads from (note_bound), per
     // frame storage the first by ab_next: the binder's offset, the frame's
     // serial then, and the place, its storage's serial.
+    watched: bool = false,
     sty: i64[>..] = [],
+    sty_b: u64[>..] = [],
     ab_head: i64[>..] = [],
     ab_off: i64[>..] = [],
     ab_fb: u64[>..] = [],
@@ -162,7 +169,7 @@ root struct St {
     in_init: bool = false, ginit: i64 = -1,   // the globals' initializers are being evaluated, and which
     sfn: i64[>..] = [],   // per frame storage: its function
     slink: i64[>..] = [],   // per frame storage: the static link, the enclosing function's activation (nested functions, §7.5)
-    calls: i64[>..] = [],   // the active calls, the oldest first, calls[..cn] (enter): fours, the function, its frame storage, a handler member's declaration (else -1) and its handler entry's (named handler h: -2 - h, a capability's default member -1, else its with node)
+    calls: i64[>..] = [],   // while watched, the active calls, the oldest first, calls[..cn] (enter): fours, the function, its frame storage, a handler member's declaration (else -1) and its handler entry's (named handler h: -2 - h, a capability's default member -1, else its with node)
     cn: i64 = 0,
     book: i64 = 0,   // above 0 while honki reads or writes the program's memory for its own ends, not the program's (book.honk: proof code, drops, moves, relative layouts and offset checks, a block's arrays ending)
     rend_out: Out = Out { k: 0, code: 0, s: -1, o: 0, pos: 0 },   // a custom format's failure while rendering (text.honk)
@@ -226,18 +233,28 @@ fn alloc(st: St&, n: i64) -> i64 {
         st.esc.push(false);
     }
     st.esc[s] = false;
-    while st.sty.len <= s {
-        st.sty.push(-1);
-    }
-    st.sty[s] = -1;
     return s;
 }
 
 // A new storage of n unwritten cells for a temporary of type t.
 fn alloc_t(st: St&, n: i64, t: i64) -> i64 {
     let s = alloc(st, n);
-    st.sty[s] = t;
+    if st.watched {
+        typed(st, s, t);
+    }
     return s;
+}
+
+// Storage s, made now, is of type t (St.sty), recorded while watched.
+// (alloc records nothing, so that it stays small enough to be copied into
+// its callers: sty_b tells a storage made since from the one t was for.)
+fn typed(st: St&, s: i64, t: i64) {
+    while st.sty.len <= s {
+        st.sty.push(-1);
+        st.sty_b.push(0);
+    }
+    st.sty[s] = t;
+    st.sty_b[s] = Memory::serial(s);
 }
 
 // A call of function f, its frame `frame`, begins: the mark its end
@@ -247,6 +264,9 @@ fn alloc_t(st: St&, n: i64, t: i64) -> i64 {
 // default member, else its with node.)
 fn enter(st: St&, f: i64, frame: i64, md: i64, hk: i64) -> i64 {
     let mark = st.cn;
+    if !st.watched {
+        return mark;
+    }
     while st.calls.len < mark + 4 {
         st.calls.push(-1);
     }
@@ -256,6 +276,21 @@ fn enter(st: St&, f: i64, frame: i64, md: i64, hk: i64) -> i64 {
     st.calls[mark + 3] = hk;
     st.cn = mark + 4;
     return mark;
+}
+
+// A call of function f, its frame `frame`, begins and ends, nested within
+// any other's (call.honk call_once); no mark is held, which would make each
+// of honki's activations of a call larger.
+fn enter_call(st: St&, f: i64, frame: i64) {
+    if st.watched {
+        let _ = enter(st, f, frame, -1, -1);
+    }
+}
+
+fn leave_call(st: St&) {
+    if st.watched {
+        st.cn -= 4;
+    }
 }
 
 // The number of stack storages: a mark free_from ends those made since.
@@ -457,6 +492,9 @@ fn load(st: St&, s: i64, o: i64, n: i64) {
 // The binder at offset off of frame fr, a match arm's by-value binder, got
 // its payload from (s, o): St.ab_* notes that place for the binder.
 fn note_bound(st: St&, fr: i64, off: i64, s: i64, o: i64) {
+    if !st.watched {
+        return;
+    }
     while st.ab_head.len <= fr {
         st.ab_head.push(-1);
     }
