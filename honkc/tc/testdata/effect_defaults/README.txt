@@ -27,3 +27,6 @@ the handlers advertised by the callers.
 
 A handler that captures a caller local also checks the specialization
 environment retained when a prepared default calls its generated operation.
+
+In nested withs, an f-string's hook is the copy of the innermost with around
+it, also beside a nested function that renders through the hook.
