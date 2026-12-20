@@ -197,7 +197,28 @@ fn place_into(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, q: const i64[:]
 fn bound_into(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, q: const i64[:], elems: bool, d: i64) -> bool {
     let c, ov = place_overlap(g, a, src, v, q, elems);
     if c > 0 {
+        // (judging a part borrow, a place of another variable holding
+        // views, not through a reference: what that variable's bindings
+        // may refer into, §9.2)
+        let b = if ov && c == 1 && g.pp_strict {
+            path_base(g, a, v)
+        } else {
+            -1
+        };
+        if b >= 0 && q.len > 0 && b != q[0] {
+            return binds_into(g, a, src, b, q, elems, d + 1, -1, v);
+        }
         return ov;
+    }
+    // (and a reference or slice read out of a part of one: what it may
+    // refer into)
+    let h = if c == 0 && g.pp_strict {
+        head_decl(g, a, v)
+    } else {
+        -1
+    };
+    if h >= 0 && q.len > 0 && h != q[0] {
+        return binds_into(g, a, src, h, q, elems, d + 1, -1, v);
     }
     match a.nodes[v].e {
         Call x => {
@@ -290,11 +311,43 @@ fn part_into(g: Prog&, a: hast::Ast&, src: const u8[:], v: i64, q: const i64[:],
     }
     if v < g.nty.len && g.nty[v] >= 0 && holds_view(g, g.nty[v]) && !(v < g.nref.len && g.nref[v]) {
         let b = path_base(g, a, v);
-        if b >= 0 && binds_into(g, a, src, b, q, elems, d + 1) {
+        if b >= 0 && binds_into(g, a, src, b, q, elems, d + 1, -1, v) {
             return true;
         }
     }
     return bound_into(g, a, src, v, q, elems, d);
+}
+
+// The declaration of the variable whose fields and elements, read
+// through no reference, place e0 is read out of, or -1.
+fn head_decl(g: Prog&, a: hast::Ast&, e0: i64) -> i64 {
+    var e = e0;
+    var hops = 0;
+    for hop in 0..64 {
+        match a.nodes[e].e {
+            Ident _ => {
+                return if hops > 0 && e < g.ndecl.len && !is_view(g, e) {
+                    g.ndecl[e]
+                } else {
+                    -1
+                };
+            },
+            Dot x => {
+                e = x.obj;
+            },
+            Index x => {
+                e = x.obj;
+            },
+            _ => {
+                return -1;
+            },
+        }
+        hops++;
+        if is_view(g, e) || (e < g.nref.len && g.nref[e]) {
+            return -1;
+        }
+    }
+    return -1;
 }
 
 // The declaration of the variable place e (path_of) starts at, or -1.
@@ -313,7 +366,12 @@ fn path_base(g: Prog&, a: hast::Ast&, e: i64) -> i64 {
 // into the place of path q (into its elements, where elems). Only where
 // every store into it is one of those (holdvis.honk); else it may,
 // unless elems.
-fn binds_into(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, q: const i64[:], elems: bool, d: i64 = 0, at: i64 = -1) -> bool {
+//
+// Where at >= 0, bindings in a nested function that cannot run before at
+// do not count (partkill.honk's nested_after); where before >= 0, the
+// value at node before is a copy of the variable, and bindings that
+// cannot run before it do not either (runs_before).
+fn binds_into(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, q: const i64[:], elems: bool, d: i64 = 0, at: i64 = -1, before: i64 = -1) -> bool {
     if d > 8 || !holder_seen(g, a, src, name) {
         return !elems;
     }
@@ -339,7 +397,7 @@ fn binds_into(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, q: const i64
             },
             _ => {},
         }
-        if v < 0 {
+        if v < 0 || in_template(g, a, k) || (at >= 0 && nested_after(g, a, src, k, at)) || (before >= 0 && !runs_before(g, a, k, before)) {
             continue;
         }
         any = true;
@@ -519,16 +577,112 @@ fn borrows_part(g: Prog&, a: hast::Ast&, src: const u8[:], l: i64, t: i64, name:
 // Whether shrink sh is a whole assignment of a place that holder name
 // may borrow a part of (borrows_part).
 fn assign_part(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, name: i64) -> bool {
-    match a.nodes[sh.node].e {
+    return assign_part_at(g, a, src, sh.node, name);
+}
+
+// assign_part for the whole assignment at node.
+fn assign_part_at(g: Prog&, a: hast::Ast&, src: const u8[:], node: i64, name: i64) -> bool {
+    match a.nodes[node].e {
         Assign x => {
             if x.lhs.n == 1 {
                 let l = hast::at(a, x.lhs, 0);
-                return borrows_part(g, a, src, l, g.nty[l], name, sh.node);
+                return borrows_part(g, a, src, l, g.nty[l], name, node);
             }
         },
         _ => {},
     }
     return true;
+}
+
+// Whether use k of holder c of shrink sh, held as a borrow of a part
+// (why 10) of what a whole assignment assigns, follows a rebinding of it
+// on every path from the assignment (partkill.honk's rebound_before).
+fn use_rebound(g: Prog&, a: hast::Ast&, src: const u8[:], sh: Shrink, c: i64, k: i64) -> bool {
+    let pi = (sh.first + 2 * c) / 2;
+    return pi < g.hwhy.len && g.hwhy[pi] % 16 == 10 && rebound_use(g, a, src, sh.node, g.held[sh.first + 2 * c + 1], k);
+}
+
+// use_rebound for holder name's use k after the whole assignment at node.
+fn rebound_use(g: Prog&, a: hast::Ast&, src: const u8[:], node: i64, name: i64, k: i64) -> bool {
+    match a.nodes[node].e {
+        Assign x => {
+            if x.lhs.n != 1 {
+                return false;
+            }
+            let l = hast::at(a, x.lhs, 0);
+            if l >= g.nty.len || g.nty[l] < 0 {
+                return false;
+            }
+            let elems = is_arr(g, settle(g, g.nty[l]));
+            var q: i64[>..] = [];
+            let qc = path_of(g, a, l, q);
+            if qc == 0 {
+                return false;
+            }
+            let was = g.pp_qref;
+            let was2 = g.pp_strict;
+            g.pp_qref = qc == 2;
+            g.pp_strict = true;
+            let r = rebinding_lhs(g, a, src, name, k, q[..], elems) || rebound_before(g, a, src, name, node, k, q[..], elems);
+            g.pp_qref = was;
+            g.pp_strict = was2;
+            return r;
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Whether every text naming holder name in a function nested in the
+// whole assignment at node's is the target of a rebinding (rebinding_lhs).
+fn nested_only_rebind(g: Prog&, a: hast::Ast&, src: const u8[:], node: i64, name: i64) -> bool {
+    var r = true;
+    match a.nodes[node].e {
+        Assign x => {
+            if x.lhs.n != 1 {
+                return false;
+            }
+            let l = hast::at(a, x.lhs, 0);
+            if l >= g.nty.len || g.nty[l] < 0 {
+                return false;
+            }
+            let elems = is_arr(g, settle(g, g.nty[l]));
+            var q: i64[>..] = [];
+            let qc = path_of(g, a, l, q);
+            if qc == 0 {
+                return false;
+            }
+            let was = g.pp_qref;
+            let was2 = g.pp_strict;
+            g.pp_qref = qc == 2;
+            g.pp_strict = true;
+            parents(g, a);
+            let fa = fn_of(g, a, node);
+            for e in 0..a.nodes.len {
+                if !r {
+                    break;
+                }
+                match a.nodes[e].e {
+                    Ident n => {
+                        let names = if e < g.ndecl.len && g.ndecl[e] >= 0 {
+                            g.ndecl[e] == name
+                        } else {
+                            n.name.parts == 1 && same_name(a, src, n.name.tok, name) && binds_scope(a, src, name, a.nodes[e].pos)
+                        };
+                        if names && !in_template(g, a, e) && fn_of(g, a, e) != fa && !rebinding_lhs(g, a, src, name, e, q[..], elems) {
+                            r = false;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            g.pp_qref = was;
+            g.pp_strict = was2;
+            return r;
+        },
+        _ => {},
+    }
+    return false;
 }
 
 // Whether holder c of shrink sh, held as a borrow of a part (why 10) of

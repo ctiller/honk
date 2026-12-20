@@ -11,6 +11,9 @@ import .decls;
 import .roots;
 import .partpath;
 import .holdvis;
+import .generic;
+
+let PU_PART: i64 = 11;   // a part borrow (postuse.honk's Prog.pu): position, message, assignment, holder, whether a nested function names it, its uses
 
 // Whether binding node k of the variable declared at token name is
 // rebound, by a statement that runs after k on every path to node at in
@@ -35,7 +38,7 @@ fn rebound_before(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, k: i64, 
                 }
                 for j in 0..i {
                     let s = hast::at(a, b.stmts, i - 1 - j);
-                    if a.nodes[s].pos >= after && rebinds(g, a, src, name, s, q, elems) {
+                    if a.nodes[s].pos >= after && rebinds(g, a, src, name, s, q, elems, true, 0) {
                         return true;
                     }
                 }
@@ -49,6 +52,23 @@ fn rebound_before(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, k: i64, 
             _ => {},
         }
         c = p;
+    }
+    return false;
+}
+
+// Whether node k is the target of a rebinding of name (rebinds), which
+// does not use the value it held.
+fn rebinding_lhs(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, k: i64, q: const i64[:], elems: bool) -> bool {
+    parents(g, a);
+    let p = g.ppar[k];
+    if p < 0 {
+        return false;
+    }
+    match a.nodes[p].e {
+        Assign x => {
+            return x.lhs.n == 1 && hast::at(a, x.lhs, 0) == k && rebinds(g, a, src, name, p, q, elems, true, 0);
+        },
+        _ => {},
     }
     return false;
 }
@@ -77,7 +97,14 @@ fn fn_of(g: Prog&, a: hast::Ast&, e: i64) -> i64 {
 // Whether statement s rebinds the variable declared at token name, on
 // every path through it, to what does not refer into the place of path q:
 // a `.=` of it, or a whole `=` of a holder.
-fn rebinds(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, s: i64, q: const i64[:], elems: bool) -> bool {
+//
+// nest: s is in the body of a nested function called there, which a
+// statement may leave early, back to its caller (exits_in); in the
+// function itself an early exit leaves past what is judged too.
+fn rebinds(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, s: i64, q: const i64[:], elems: bool, top: bool, d: i64, nest: bool = false) -> bool {
+    if d > 8 {
+        return false;
+    }
     match a.nodes[s].e {
         Assign x => {
             if x.lhs.n != 1 || x.rhs.n != 1 {
@@ -97,20 +124,268 @@ fn rebinds(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, s: i64, q: cons
             return !bound_into(g, a, src, hast::at(a, x.rhs, 0), q, elems, 0);
         },
         If x => {
-            return x.else_b >= 0 && rebinds(g, a, src, name, x.then_b, q, elems) && rebinds(g, a, src, name, x.else_b, q, elems);
+            return x.else_b >= 0 && rebinds(g, a, src, name, x.then_b, q, elems, false, d + 1, nest) && rebinds(g, a, src, name, x.else_b, q, elems, false, d + 1, nest);
         },
         Block b => {
             if b.keyword {
                 return false;
             }
+            // (unless an earlier statement may leave the function first)
             for i in 0..b.stmts.n {
-                if rebinds(g, a, src, name, hast::at(a, b.stmts, i), q, elems) {
+                let st = hast::at(a, b.stmts, i);
+                if rebinds(g, a, src, name, st, q, elems, false, d + 1, nest) {
                     return true;
+                }
+                if nest && exits_in(g, a, st) {
+                    return false;
                 }
             }
             return false;
         },
+        // (run as the block holding it ends, before what follows it)
+        Defer x => {
+            return !top && rebinds(g, a, src, name, x.stmt, q, elems, false, d + 1, nest);
+        },
+        // (a call of a nested function whose body does)
+        Call x => {
+            let f = if s < g.naux.len && g.nres[s] == R_FN {
+                g.naux[s]
+            } else {
+                -1
+            };
+            // (a generic one's instance: its own copy of the body)
+            if f < 0 || f >= g.fns.len || g.fns[f].outer < 0 || g.fns[f].blk >= 0 || g.fns[f].generic {
+                return false;
+            }
+            let body = fn_decl_of(a, g.fns[f].decl).body;
+            return body >= 0 && rebinds(g, a, src, name, body, q, elems, false, d + 1, true);
+        },
         _ => {},
     }
     return false;
+}
+
+// Whether a text naming the variable declared at token name is not
+// checked yet (holdvis.honk's holder_seen): a nested function's body.
+fn holder_unchecked(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64) -> bool {
+    for e in 0..a.nodes.len {
+        match a.nodes[e].e {
+            Ident n => {
+                if !(e < g.ndecl.len && g.ndecl[e] >= 0) && !in_template(g, a, e) && n.name.parts == 1 && same_name(a, src, n.name.tok, name) && binds_scope(a, src, name, a.nodes[e].pos) {
+                    return true;
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Puts off the error m at pos, holder name's use k while the whole
+// assignment at node may borrow a part it holds, until every body is
+// checked (judge_part).
+fn defer_part(g: Prog&, pos: i64, m: const u8[:], node: i64, name: i64, dk: const i64[:]) {
+    g.pu.push(PU_PART);
+    g.pu.push(8 + dk.len);
+    g.pu.push(pos);
+    g.pu.push(g.umsg.len);
+    g.pu.push(m.len);
+    g.pu.push(node);
+    g.pu.push(name);
+    g.pu.push(g.pp_defer);
+    g.pu.append(dk);
+    g.umsg.append(m);
+    g.pp_defer = -1;
+}
+
+// A put-off part borrow's error (defer_part), now that every body is
+// checked: unless no binding of the holder may still hold the part, or
+// each use after the assignment follows a rebinding (rebound_use) and a
+// nested function names it only to rebind it.
+fn judge_part(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64) {
+    let node = g.pu[i + 5];
+    let name = g.pu[i + 6];
+    if !assign_part_at(g, a, src, node, name) {
+        return;
+    }
+    var ok = g.pu[i + 7] == 0 || nested_only_rebind(g, a, src, node, name);
+    for j in i + 8..i + g.pu[i + 1] {
+        if ok && !rebound_use(g, a, src, node, name, g.pu[j]) {
+            ok = false;
+        }
+    }
+    if ok {
+        return;
+    }
+    var m: u8[>..] = [];
+    m.append(g.umsg[g.pu[i + 3]..g.pu[i + 3] + g.pu[i + 4]]);
+    error(g, g.pu[i + 2], m);
+}
+
+// Whether statement s may leave the block it is in before what follows
+// it: a return, break, continue, resume, unwind, become or guard in it,
+// or a call that may not come back to it: of a capability member, a
+// function value, or a function with effects.
+fn exits_in(g: Prog&, a: hast::Ast&, s: i64) -> bool {
+    let lo = a.nodes[s].pos;
+    let hi = a.nodes[s].end;
+    for e in 0..a.nodes.len {
+        let n = a.nodes[e];
+        if n.pos < lo || n.end > hi {
+            continue;
+        }
+        match n.e {
+            Return _ => {
+                return true;
+            },
+            Break _ => {
+                return true;
+            },
+            Continue => {
+                return true;
+            },
+            Resume _ => {
+                return true;
+            },
+            Unwind _ => {
+                return true;
+            },
+            Become _ => {
+                return true;
+            },
+            Guard _ => {
+                return true;
+            },
+            // (and a call of a function with effects: one may unwind)
+            Call _ => {
+                let r = if e < g.nres.len {
+                    g.nres[e]
+                } else {
+                    R_NONE
+                };
+                if r != R_BUILTIN && r != R_AMETHOD && r != R_FN && r != R_METHOD {
+                    return true;
+                }
+                let f = g.naux[e];
+                if (r == R_FN || r == R_METHOD) && (f < 0 || f >= g.fns.len || fn_decl_of(a, g.fns[f].decl).has_row) {
+                    return true;
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Whether node e is in a generic function's template, whose body runs
+// only as its instances' copies (generic.honk).
+fn in_template(g: Prog&, a: hast::Ast&, e: i64) -> bool {
+    let at = a.nodes[e].pos;
+    for k in 0..g.fns.len {
+        let fi = g.fns[k];
+        if !fi.generic || fi.tmpl >= 0 || fi.decl < 0 || at < a.decls[fi.decl].pos || at >= a.decls[fi.decl].end {
+            continue;
+        }
+        for j in 0..g.fns.len {
+            if g.fns[j].tmpl >= 0 && e >= g.fns[j].nlo && e < g.fns[j].nhi {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+// Whether node k is in the body of a nested function declared in at's
+// function that cannot run before at: one named nowhere but as the
+// callee of calls after at, none in a loop holding at or in another
+// function.
+fn nested_after(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64, at: i64) -> bool {
+    parents(g, a);
+    let fk = fn_of(g, a, k);
+    if fk < 0 || at >= a.nodes.len {
+        return false;
+    }
+    var d = -1;
+    match a.nodes[fk].e {
+        DeclStmt x => {
+            d = x.decl;
+        },
+        _ => {
+            return false;
+        },
+    }
+    if g.ppar[fk] < 0 || fn_of(g, a, fk) != fn_of(g, a, at) {
+        return false;
+    }
+    let fd = fn_decl_of(a, d);
+    if fd.name.tok < 0 || fd.generics.n > 0 {
+        return false;
+    }
+    let after = a.nodes[at].end;
+    for e in 0..a.nodes.len {
+        match a.nodes[e].e {
+            Ident n => {
+                if n.name.parts != 1 || !same_name(a, src, n.name.tok, fd.name.tok) || (a.nodes[e].pos >= a.nodes[fk].pos && a.nodes[e].end <= a.nodes[fk].end) {
+                    continue;
+                }
+                let p = g.ppar[e];
+                var callee = false;
+                if p >= 0 {
+                    match a.nodes[p].e {
+                        Call c => {
+                            callee = c.callee == e;
+                        },
+                        _ => {},
+                    }
+                }
+                if !callee || a.nodes[e].pos < after || fn_of(g, a, e) != fn_of(g, a, at) || in_loop_with(g, a, e, at) {
+                    return false;
+                }
+            },
+            _ => {},
+        }
+    }
+    return true;
+}
+
+// Whether a loop in e's function holds both e and at.
+fn in_loop_with(g: Prog&, a: hast::Ast&, e: i64, at: i64) -> bool {
+    var c = g.ppar[e];
+    while c >= 0 {
+        match a.nodes[c].e {
+            While _ => {
+                if a.nodes[c].pos <= a.nodes[at].pos && a.nodes[at].end <= a.nodes[c].end {
+                    return true;
+                }
+            },
+            Loop _ => {
+                if a.nodes[c].pos <= a.nodes[at].pos && a.nodes[at].end <= a.nodes[c].end {
+                    return true;
+                }
+            },
+            For _ => {
+                if a.nodes[c].pos <= a.nodes[at].pos && a.nodes[at].end <= a.nodes[c].end {
+                    return true;
+                }
+            },
+            FunVal _ => {
+                return false;
+            },
+            DeclStmt _ => {
+                return false;
+            },
+            _ => {},
+        }
+        c = g.ppar[c];
+    }
+    return false;
+}
+
+// Whether binding node k may run before node v is evaluated: it comes
+// first, or a loop holds both, or either is in a function nested in the
+// other's.
+fn runs_before(g: Prog&, a: hast::Ast&, k: i64, v: i64) -> bool {
+    parents(g, a);
+    return a.nodes[k].pos < a.nodes[v].pos || fn_of(g, a, k) != fn_of(g, a, v) || in_loop_with(g, a, k, v);
 }
