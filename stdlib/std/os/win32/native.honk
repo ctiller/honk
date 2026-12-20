@@ -1,0 +1,265 @@
+// One top-level window on the calling thread. Let DefWindowProcW handle
+// the standard frame while the message pump owns client input and drawing.
+namespace win32;
+import std.os.win32;
+import std.os.windows_memory;
+
+// WNDCLASSEXW on Win64. The procedure is the system's own window
+// procedure. No Honk code or borrowed address escapes as a callback.
+struct WindowClass {
+    size: u32 = 80, style: u32 = 3, procedure: u64, class_bytes: i32 = 0,
+    window_bytes: i32 = 0, instance: u64, icon: u64 = 0, cursor: u64,
+    background: u64 = 0, menu: u64 = 0, name: u64, small_icon: u64 = 0,
+}
+
+extern "user32.dll" {
+    fn RegisterClassExW(info: const WindowClass&) -> u16;
+    fn UnregisterClassW(name: const u16&, instance: u64) -> i32;
+    fn LoadCursorW(instance: u64, cursor: u64) -> u64;
+    fn CreateWindowExW(ex: u32, kind: const u16&, title: const u16&, style: u32,
+        x: i32, y: i32, width: i32, height: i32, parent: u64, menu: u64, instance: u64, data: u64) -> u64;
+    fn DestroyWindow(hwnd: u64) -> i32;
+    fn ShowWindow(hwnd: u64, command: i32) -> i32;
+    fn IsWindow(hwnd: u64) -> i32;
+    fn GetClientRect(hwnd: u64, area: Rect&) -> i32;
+    fn PeekMessageW(message: Message&, hwnd: u64, first: u32, last: u32, remove: u32) -> i32;
+    fn MsgWaitForMultipleObjectsEx(count: u32, handles: u64, milliseconds: u32, mask: u32, flags: u32) -> u32;
+    fn TranslateMessage(message: const Message&) -> i32;
+    fn DispatchMessageW(message: const Message&) -> i64;
+    fn ValidateRect(hwnd: u64, area: u64) -> i32;
+    fn SetCapture(hwnd: u64) -> u64;
+    fn ReleaseCapture() -> i32;
+    fn ScreenToClient(hwnd: u64, point: Point&) -> i32;
+    fn GetKeyState(code: i32) -> i16;
+    fn GetDC(hwnd: u64) -> u64;
+    fn ReleaseDC(hwnd: u64, dc: u64) -> i32;
+    fn FillRect(dc: u64, area: const Rect&, brush: u64) -> i32;
+    fn DrawTextW(dc: u64, words: const u16&, length: i32, area: Rect&, flags: u32) -> i32;
+}
+extern "gdi32.dll" {
+    fn CreateCompatibleDC(dc: u64) -> u64;
+    fn CreateCompatibleBitmap(dc: u64, width: i32, height: i32) -> u64;
+    fn CreateSolidBrush(color: u32) -> u64;
+    fn CreateFontW(height: i32, width: i32, angle: i32, orientation: i32, weight: i32,
+        italic: u32, underline: u32, strike: u32, charset: u32, precision: u32, clipping: u32,
+        quality: u32, pitch: u32, face: const u16&) -> u64;
+    fn SelectObject(dc: u64, object: u64) -> u64;
+    fn DeleteDC(dc: u64) -> i32;
+    fn DeleteObject(object: u64) -> i32;
+    fn SetBkMode(dc: u64, mode: i32) -> i32;
+    fn SetTextColor(dc: u64, color: u32) -> u32;
+    fn BitBlt(dc: u64, x: i32, y: i32, width: i32, height: i32, source: u64, left: i32, top: i32, op: u32) -> i32;
+    fn StretchDIBits(dc: u64, x: i32, y: i32, width: i32, height: i32, left: i32, top: i32,
+        source_w: i32, source_h: i32, data: const u8&, header: const i32&, usage: u32, op: u32) -> i32;
+}
+extern "kernel32.dll" {
+    fn GetModuleHandleA(name: u64) -> u64;
+    fn GetModuleHandleW(name: const u16&) -> u64;
+    fn GetProcAddress(module: u64, name: const u8&) -> u64;
+    fn MultiByteToWideChar(page: u32, flags: u32, text: const u8&, size: i32, words: u16&, capacity: i32) -> i32;
+}
+
+fn wide(text: const u8[:]) -> u16[>..] / { Foreign } {
+    var words: u16[>..] = [];
+    if text.len == 0 || text.len > 1048576 {
+        return words;
+    }
+    words.resize(text.len + 1, 0) by runtime_check();
+    let size = text.len as! i32;
+    let written = MultiByteToWideChar(65001, 0, text[0], size, words[0] by runtime_check(), size);
+    if written <= 0 || written > size {
+        words.resize(0) by runtime_check();
+    } else {
+        words.resize(written as i64 + 1) by runtime_check();
+    }
+    words
+}
+
+fn dispose(b: Buffer&) / { Foreign } {
+    if b.old_font != 0 {
+        let font = SelectObject(b.dc, b.old_font);
+    }
+    if b.old_bitmap != 0 {
+        let bitmap = SelectObject(b.dc, b.old_bitmap);
+    }
+    if b.dc != 0 {
+        let dc_ok = DeleteDC(b.dc);
+    }
+    if b.font != 0 {
+        let font_ok = DeleteObject(b.font);
+    }
+    if b.bitmap != 0 {
+        let bitmap_ok = DeleteObject(b.bitmap);
+    }
+    if b.screen != 0 {
+        let released = ReleaseDC(b.window, b.screen);
+    }
+    b = Buffer {};
+}
+
+fn init_buffer(b: Buffer&) -> bool / { Foreign } {
+    b.screen = GetDC(b.window);
+    if b.screen == 0 {
+        return false;
+    }
+    b.dc = CreateCompatibleDC(b.screen);
+    b.bitmap = CreateCompatibleBitmap(b.screen, b.width, b.height);
+    let face: u16[9] = ['S', 'e', 'g', 'o', 'e', ' ', 'U', 'I', 0];
+    b.font = CreateFontW(-16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face[0]);
+    if b.dc == 0 || b.bitmap == 0 || b.font == 0 {
+        return false;
+    }
+    b.old_bitmap = SelectObject(b.dc, b.bitmap);
+    b.old_font = SelectObject(b.dc, b.font);
+    b.old_bitmap != 0 && b.old_font != 0 && SetBkMode(b.dc, 1) != 0
+}
+
+fn window_class(instance: u64, name: const u16[:]) -> bool / { Foreign, native_memory::Memory } {
+    let library = wide("user32.dll");
+    let symbol = "DefWindowProcW\x00";
+    if instance == 0 || library.len == 0 {
+        return false;
+    }
+    let module = GetModuleHandleW(library[0]);
+    if module == 0 {
+        return false;
+    }
+    let procedure = GetProcAddress(module, symbol[0] by runtime_check());
+    let cursor = LoadCursorW(0, 32512);
+    if procedure == 0 || cursor == 0 {
+        return false;
+    }
+    let data = bytes_of(name);
+    let storage = native_memory::Memory::allocate(data.len as u64);
+    if storage == 0 {
+        return false;
+    }
+    defer {
+        native_memory::Memory::release(storage);
+    }
+    native_memory::Memory::write(storage, data);
+    let info = WindowClass { procedure: procedure, instance: instance, cursor: cursor, name: storage };
+    RegisterClassExW(info) != 0
+}
+
+handler Native for Win32 {
+    fn create_window(title: const u8[:], width: i32, height: i32) -> u64 {
+        let words = wide(title);
+        if words.len == 0 || width < 1 || height < 1 {
+            return 0;
+        }
+        let kind = wide("HonkWindow");
+        let instance = GetModuleHandleA(0);
+        if kind.len == 0 {
+            return 0;
+        }
+        let registered = with native_memory::Win32 {
+            window_class(instance, kind)
+        };
+        if !registered {
+            return 0;
+        }
+        let window = CreateWindowExW(0, kind[0] by runtime_check(), words[0] by runtime_check(), 0xcf0000, -2147483648, 0, width, height, 0, 0, instance, 0);
+        if window != 0 {
+            let shown = ShowWindow(window, 5);
+        } else {
+            let removed = UnregisterClassW(kind[0] by runtime_check(), instance);
+        }
+        window
+    }
+    fn destroy_window(window: u64) {
+        let destroyed = DestroyWindow(window);
+        let kind = wide("HonkWindow");
+        if kind.len > 0 {
+            let removed = UnregisterClassW(kind[0], GetModuleHandleA(0));
+        }
+    }
+    fn client_rect(window: u64, bounds: Rect&) -> bool {
+        GetClientRect(window, bounds) != 0
+    }
+    fn get_message(window: u64, message: Message&, timeout_ms: u32) -> Poll {
+        loop {
+            let received = PeekMessageW(message, 0, 0, 0, 1);
+            if IsWindow(window) == 0 {
+                return Poll.Quit;
+            }
+            if received != 0 {
+                return Poll.Message;
+            }
+            // WM_SIZE is sent synchronously and can bypass the message queue.
+            let wake = MsgWaitForMultipleObjectsEx(0, 0, timeout_ms, 0x04ff, 4);
+            if wake == 0xffffffffu32 {
+                return Poll.Failed;
+            }
+            if wake == 258 {
+                return Poll.Idle;
+            }
+        }
+    }
+    fn dispatch(message: const Message&) {
+        let translated = TranslateMessage(message);
+        let result = DispatchMessageW(message);
+    }
+    fn validate(window: u64) {
+        let validated = ValidateRect(window, 0);
+    }
+    fn set_capture(window: u64) {
+        let previous = SetCapture(window);
+    }
+    fn release_capture() {
+        let released = ReleaseCapture();
+    }
+    fn screen_to_client(window: u64, point: Point&) -> bool {
+        ScreenToClient(window, point) != 0
+    }
+    fn key_down(code: i32) -> bool {
+        GetKeyState(code) < 0
+    }
+    fn create_buffer(window: u64, width: i32, height: i32, buffer: Buffer&) -> bool {
+        dispose(buffer);
+        if window == 0 || width <= 0 || height <= 0 {
+            return false;
+        }
+        buffer = Buffer { window: window, width: width, height: height };
+        if !init_buffer(buffer) {
+            dispose(buffer);
+            return false;
+        }
+        true
+    }
+    fn fill_rect(dc: u64, area: Rect, color: u32) -> bool {
+        let brush = CreateSolidBrush(color);
+        if brush == 0 {
+            return false;
+        }
+        let ok = FillRect(dc, area, brush);
+        let deleted = DeleteObject(brush);
+        ok != 0
+    }
+    fn draw_text(dc: u64, area: Rect, color: u32, text: const u8[:], flags: u32) -> bool {
+        if text.len == 0 {
+            return true;
+        }
+        var bounds = area;
+        let words = wide(text);
+        // Never allow DT_MODIFYSTRING to write into the input.
+        words.len > 0 && SetTextColor(dc, color) != 0xffffffffu32
+            && DrawTextW(dc, words[0] by runtime_check(), (words.len - 1) as! i32, bounds, flags & 0xffffu32) != 0
+    }
+    fn stretch_dibits(dc: u64, area: Rect, width: i32, height: i32, bgra: const u8[:]) -> bool {
+        if width < 1 || height < 1 || width > 16384 || height > 16384 || bgra.len != width as i64 * height * 4 {
+            return false;
+        }
+        // BITMAPINFOHEADER, top-down, one plane, 32 bits per pixel, BI_RGB.
+        let info: i32[10] = [40, width, -height, 0x200001, 0, 0, 0, 0, 0, 0];
+        let rows = StretchDIBits(dc, area.left, area.top, area.right - area.left by runtime_check(),
+            area.bottom - area.top by runtime_check(), 0, 0, width, height, bgra[0] by runtime_check(), info[0], 0, 0xcc0020);
+        rows > 0
+    }
+    fn bit_blt(buffer: const Buffer&) -> bool {
+        BitBlt(buffer.screen, 0, 0, buffer.width, buffer.height, buffer.dc, 0, 0, 0xcc0020) != 0
+    }
+    fn delete_buffer(buffer: Buffer&) {
+        dispose(buffer);
+    }
+}

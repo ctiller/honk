@@ -1,0 +1,209 @@
+// Draw the XY projection of each triangle surface. Mesh and MultiMesh
+// nodes share the geometry retained by the spatial renderer.
+namespace canvas;
+import .scene;
+import .mesh_compression;
+import .mesh_light_bounds;
+
+fn get_multimesh(scene: const SceneTree&, id: i64) -> i64 / {} {
+    if !valid_node(scene, id) {
+        return -1;
+    }
+    match (scene.branches[id] by runtime_check()).node.effect {
+        Mesh m => m.multi,
+        _ => -1,
+    }
+}
+
+fn set_visible_instance_count(scene: SceneTree&, slot: i64, count: i64) -> bool / {} {
+    if slot < 0 || slot >= scene.multimeshes.len || count < -1 || count > scene.multimeshes[slot].count {
+        return false;
+    }
+    if scene.multimeshes[slot].visible != count {
+        scene.multimeshes[slot].visible = count;
+        scene.multimeshes[slot].bounds_count = count;
+    }
+    true
+}
+
+fn instance_index(scene: const SceneTree&, slot: i64, index: i64) -> i64 / {} {
+    if slot < 0 || slot >= scene.multimeshes.len || index < 0 || index >= scene.multimeshes[slot].count {
+        return -1;
+    }
+    scene.multimeshes[slot].first + index by runtime_check()
+}
+
+fn set_instance_transform_2d(scene: SceneTree&, slot: i64, index: i64, transform: Transform2D) -> bool / {} {
+    let id = instance_index(scene, slot, index);
+    if id < 0 {
+        return false;
+    }
+    scene.instances[id]⚠️.transform = transform;
+    let visible = (scene.multimeshes[slot] by runtime_check()).visible;
+    scene.multimeshes[slot]⚠️.bounds_count = visible;
+    scene.multimeshes[slot]⚠️.transform_version += 1u64;
+    true
+}
+
+fn set_instance_color(scene: SceneTree&, slot: i64, index: i64, color: f32[4]) -> bool / {} {
+    let id = instance_index(scene, slot, index);
+    if id < 0 || !(scene.multimeshes[slot] by runtime_check()).colors {
+        return false;
+    }
+    scene.instances[id]⚠️.color = color;
+    true
+}
+
+fn set_instance_custom_data(scene: SceneTree&, slot: i64, index: i64, custom: f32[4]) -> bool / {} {
+    let id = instance_index(scene, slot, index);
+    if id < 0 || !(scene.multimeshes[slot] by runtime_check()).custom_data {
+        return false;
+    }
+    scene.instances[id]⚠️.custom = custom;
+    true
+}
+
+fn canvas_surface(scene: const SceneTree&, surface: spatial::MeshSurface, texture: TextureResource, list: Commands&) / {} {
+    let base = list.vertices.len as u32 by runtime_check();
+    let image = texture.image;
+    for i in 0..surface.vertices {
+        let index = surface.first_vertex + i by runtime_check();
+        let point = if surface.compression.enabled {
+            spatial::normalized_point(scene.mesh_positions16[index] by runtime_check())
+        } else {
+            scene.mesh_points[index] by runtime_check()
+        };
+        var uv: f32[2] = [0; 2];
+        if surface.has_uv {
+            uv = if surface.compression.enabled {
+                spatial::normalized_uv(scene.mesh_uv16[surface.compression.first_uv + i] by runtime_check())
+            } else {
+                (scene.mesh_attributes[surface.first_attribute + i] by runtime_check()).uv
+            };
+        }
+        var color: f32[4] = [1; 4];
+        if surface.first_color >= 0 {
+            let bytes = scene.mesh_colors[surface.first_color + i] by runtime_check();
+            for channel in 0..4 {
+                color[channel] = bytes[channel] / 255.0f32;
+            }
+        }
+        list.vertices.push(Vertex { point: [point[0], point[1]], uv: uv, color: color,
+            image: [image[0], image[1], image[2], 0u32] });
+    }
+    if surface.indices == 0 {
+        for i in 0..surface.vertices {
+            list.indices.push(base + (i as! u32));
+        }
+    } else {
+        let start = surface.first_index;
+        for index in (scene.mesh_indices[start..start + surface.indices] by runtime_check()) {
+            list.indices.push(base + index);
+        }
+    }
+}
+
+// Compressed Vector3 surfaces feed normalized points to the canvas
+// shader. Culling instead uses the original surface bounds in mesh space.
+fn canvas_bounds(scene: const SceneTree&, mesh: i64, multi: bool, settings: MultiMesh, count: i64) -> LocalClip / {} {
+    if settings.custom_bounds {
+        return LocalClip.Bounds { origin: settings.origin, size: settings.size };
+    }
+    let box = spatial::mesh_bounds(scene, scene.meshes[mesh] by runtime_check(), spatial::Transform3D {});
+    let origin = [box.low[0], box.low[1]];
+    let size = [box.high[0] - box.low[0], box.high[1] - box.low[1]];
+    if !multi {
+        return LocalClip.Bounds { origin: origin, size: size };
+    }
+    var low: f32[2] = [0; 2];
+    var high: f32[2] = [0; 2];
+    let total = if count < 0 {
+        settings.count
+    } else {
+        count
+    };
+    for i in 0..total {
+        var local = (scene.instances[settings.first + i] by runtime_check()).transform;
+        local.origin = xform(local, origin);
+        let rect = screen_bounds(local, size, RepeatGrid {});
+        for axis in 0..2 {
+            low[axis] = if i == 0 {
+                rect.low[axis]
+            } else {
+                min(low[axis], rect.low[axis])
+            };
+            high[axis] = if i == 0 {
+                rect.high[axis]
+            } else {
+                max(high[axis], rect.high[axis])
+            };
+        }
+    }
+    LocalClip.Bounds { origin: low, size: [high[0] - low[0], high[1] - low[1]] }
+}
+
+fn snapshot_canvas_mesh(scene: const SceneTree&, frame: Tree&, offsets: i64[:], parent: i64,
+    node: Node2D, branch: i64, mesh: i64, multi: i64) -> i64 / {} {
+    var list = Commands {};
+    var settings = MultiMesh {};
+    var count = 0;
+    var bounds_count = -1;
+    if multi >= 0 {
+        settings = scene.multimeshes[multi] by runtime_check();
+        let cached = (scene.branches[branch] by runtime_check()).instance_bounds;
+        bounds_count = if cached.valid && cached.version == settings.transform_version {
+            cached.count
+        } else {
+            settings.bounds_count
+        };
+        let next = InstanceBounds { valid: node.item.visible, version: settings.transform_version, count: bounds_count };
+        if next != cached {
+            frame.instance_updates.push(InstanceUpdate { branch: branch, bounds: next });
+        }
+        count = if settings.visible < 0 {
+            settings.count
+        } else {
+            settings.visible
+        };
+    }
+    if mesh < 0 || (multi >= 0 && count == 0) {
+        return add(frame, parent, node.item, node.order, list);
+    }
+    let texture = if node.texture_id < 0 {
+        TextureResource {}
+    } else {
+        scene.textures[node.texture_id] by runtime_check()
+    };
+    var surface = (scene.meshes[mesh] by runtime_check()).first;
+    var ends: i64[>..] = [];
+    while surface >= 0 {
+        let part = scene.mesh_surfaces[surface] by runtime_check();
+        canvas_surface(scene, part, texture, list);
+        surface = part.next;
+        if surface >= 0 {
+            ends.push(list.indices.len);
+        }
+    }
+    texture_flags(list, texture.hdr);
+    let drawing = if texture.drawing < 0 {
+        Drawing { vertex: 0, vertex_end: 0, index: 0, index_end: 0, texel: 0, texel_end: 0 }
+    } else {
+        scene.drawings[texture.drawing] by runtime_check()
+    };
+    let owner = drawing.texture_owner;
+    let resident = if owner < 0 {
+        -1
+    } else {
+        offsets[owner] by runtime_check()
+    };
+    let bounds = canvas_bounds(scene, mesh, multi >= 0, settings, bounds_count);
+    let draw = DrawList { instances: (scene.instances[settings.first..settings.first + count] by runtime_check()),
+        surface_ends: ends, sampler_id: texture.sampler_id, vertices: list.vertices, indices: list.indices,
+        texels: (scene.texels[drawing.texel..drawing.texel_end] by runtime_check()), bounds: bounds };
+    let first = frame.texels.len;
+    let id = add_list(frame, parent, node.item, node.order, draw, resident);
+    if owner >= 0 && resident < 0 && frame.texels.len > first {
+        offsets[owner]⚠️ = first;
+    }
+    return id;
+}
