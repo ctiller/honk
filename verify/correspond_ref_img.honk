@@ -1,0 +1,465 @@
+// The image of honki's memory at a sync point (demand/correspond.honk,
+// Seen.syncs and items), as the reference run takes it (correspond_ref_mem
+// .honk): the keys of what it shows, the locals of each active call, and
+// the record the run keeps. Values are encoded by correspond_ref_val.honk.
+namespace corr;
+import honki from "../honki";
+import token from "../honki/demand";
+import honki.demand.ast;
+import honki.check.types;
+import honki.check.dwalk;
+import honki.run.state;
+import honki.run.memory;
+import .demand.correspond;
+import .correspond_asks;
+import .correspond_script;
+
+// The reference run's record (correspond_ref_mem.honk): the images, and
+// each function's locals, found once (fn_locals).
+// The fuel of a reference run: 10^9 steps, ten times the honki binary's
+// default (honki/driver/main.honk), so that a program the generators make
+// ends before it.
+let REF_FUEL: i64 = 1000000000;
+
+root struct MemRec {
+    // The images to take: those of sync points from..to, of at most `most`
+    // items in all. The first that does not fit ends them, `to` set to its
+    // point, or where it is the first wanted, past it, ITEM_NONE for it.
+    from: i64 = 0,
+    to: i64 = EVERY,
+    most: i64 = EVERY,
+    syncs: Sync[>..] = [],
+    items: Item[>..] = [],
+    accepted: bool = false,   // honki's checker took the program
+    stop: u8[>..] = [],   // why there is no run to compare (the Seen ends in Other), in a word or two
+    fuel: i64 = REF_FUEL,   // the run's, and what it used of it
+    used: i64 = 0,
+    over: bool = false,   // an item did not fit (put_item)
+    answers: u64[>..] = [],   // what the script answered at each sync point
+    script: Script = Script {},
+    asks: u8[>..] = [],   // what each sync point asked (correspond_asks.honk)
+    left: i64 = -1,   // where in asks the last atomic write's value left is, until the next point
+    left_off: i64 = -1,   // the atomic's offset in the globals' storage
+    quiet: bool = false,   // the image is being taken: its reads are not the run's
+    lc_first: i64[>..] = [],   // per function: its locals' first entry, or -1 before they are found
+    lc_n: i64[>..] = [],
+    loc_tok: i64[>..] = [],   // a local's declared name's token (or its place, negated less 1),
+    loc_off: i64[>..] = [],   // its frame offset,
+    loc_ty: i64[>..] = [],   // its type,
+    loc_ref: bool[>..] = [],   // whether its cell is a reference to its value,
+    loc_arm: bool[>..] = [],   // whether it is a match arm's binder
+    // A running handler member's frame (member_locals), per member
+    // declaration and handler entry: as lc_first, its frame's locals.
+    mk_md: i64[>..] = [],
+    mk_hk: i64[>..] = [],
+    mk_first: i64[>..] = [],
+    mk_n: i64[>..] = [],
+    // The cells of locals an image showed (watched, correspond_ref_mem.honk):
+    // per storage (skey) the first range, by l_next; each range's cells and
+    // its first entry, by e_next: a watch on it, and its flags' first in
+    // wbits.
+    shead: i64[>..] = [],
+    l_off: i64[>..] = [],
+    l_n: i64[>..] = [],
+    l_next: i64[>..] = [],
+    l_e: i64[>..] = [],
+    e_w: i64[>..] = [],
+    e_bits: i64[>..] = [],
+    e_next: i64[>..] = [],
+    // A watch: its image's ITEM_LOCAL item, and its cells not written since
+    // (-1 once it has ended: read, written whole, or its local gone); its
+    // local's own range's entry, the cells of it not written since, its
+    // type and place; and the arrays its value held, warr_*[w_a0..+w_an]:
+    // each one's storage and serial.
+    w_item: i64[>..] = [],
+    w_left: i64[>..] = [],
+    w_pe: i64[>..] = [],
+    w_plft: i64[>..] = [],
+    w_ty: i64[>..] = [],
+    w_fs: i64[>..] = [],
+    w_fo: i64[>..] = [],
+    w_a0: i64[>..] = [],
+    w_an: i64[>..] = [],
+    warr_s: i64[>..] = [],
+    warr_b: u64[>..] = [],
+    wbits: bool[>..] = [],
+}
+
+// The next item of r's, where there is room.
+fn put_item(r: MemRec&, tag: i64, v: u64) {
+    if r.items.len >= r.most {
+        r.over = true;
+        return;
+    }
+    r.items.push(Item { tag: tag, v: v, used: false });
+}
+
+// The key of the name declared at offset pos: FNV-1a 64 of `path:line:col`.
+fn key_at(s: honki::Source&, pos: i64) -> u64 {
+    let f, line, col = honki::locate(s, pos);
+    var t: u8[>..] = [];
+    t.append(honki::path_of(s, f));
+    format(t, f":{line}:{col}");
+    return fnv(FNV_BASIS, t[..]);
+}
+
+fn tok_key(a: hast::Ast&, s: honki::Source&, tok: i64) -> u64 {
+    return key_at(s, a.toks[tok].pos);
+}
+
+// The key of function f: its declared name's, else (a block) its place's.
+fn fn_key(a: hast::Ast&, g: hchk::Prog&, s: honki::Source&, f: i64) -> u64 {
+    let fi = g.fns[f];
+    if fi.name >= 0 {
+        return tok_key(a, s, fi.name);
+    }
+    return key_at(s, fi.pos);
+}
+
+// --- locals ----------------------------------------------------------------
+
+fn add_local(r: MemRec&, tok: i64, off: i64, ty: i64, by_ref: bool) {
+    r.loc_tok.push(tok);
+    r.loc_off.push(off);
+    r.loc_ty.push(ty);
+    r.loc_ref.push(by_ref);
+    r.loc_arm.push(false);
+}
+
+// The locals of function f, r.loc_*[lc_first[f]..+lc_n[f]]: its
+// parameters in order, then the names its body declares (let, var and
+// const, a for's binders, a match arm's binder) in the order they are
+// written. Nested functions' and blocks' bodies, and proof code, are
+// not its.
+fn fn_locals(r: MemRec&, a: hast::Ast&, g: hchk::Prog&, f: i64) {
+    while r.lc_first.len < g.fns.len {
+        r.lc_first.push(-1);
+        r.lc_n.push(0);
+    }
+    if r.lc_first[f] >= 0 {
+        return;
+    }
+    let first = r.loc_tok.len;
+    let fi = g.fns[f];
+    for i in 0..fi.n {
+        let p = g.pinfo[fi.first + i];
+        add_local(r, if p.name >= 0 {
+            p.name
+        } else {
+            -2 - p.pos
+        }, p.offset, p.ty, false);
+    }
+    let pend = r.loc_tok.len;
+    if fi.decl >= 0 {
+        match a.decls[fi.decl].d {
+            Fn x => {
+                if x.f.body >= 0 {
+                    walk_locals(r, a, g, x.f.body);
+                }
+            },
+            _ => {},
+        }
+    }
+    // (in the order written: by their names' places)
+    for i in pend + 1..r.loc_tok.len {
+        var j = i;
+        while j > pend && a.toks[r.loc_tok[j - 1]].pos > a.toks[r.loc_tok[j]].pos {
+            swap_locals(r, j - 1, j);
+            j--;
+        }
+    }
+    r.lc_first[f] = first;
+    r.lc_n[f] = r.loc_tok.len - first;
+}
+
+// The key of handler member declaration md: its declared name's.
+fn member_key(a: hast::Ast&, s: honki::Source&, md: i64) -> u64 {
+    match a.decls[md].d {
+        Fn x => {
+            return tok_key(a, s, x.f.name.tok);
+        },
+        _ => {},
+    }
+    return key_at(s, a.decls[md].pos);
+}
+
+// The slots a parameter of type t takes: one for a reference.
+fn param_cells(g: hchk::Prog&, t: i64) -> i64 {
+    if g.types[t].k == hchk::TK.Ref {
+        return 1;
+    }
+    return hchk::size(g, t);
+}
+
+// The locals of a frame where handler member declaration md runs (its
+// handler entry hk, run/state.honk enter), r.loc_*[first..+n] of the
+// result: a named handler's parameters (its state, at its frame's start),
+// the member's parameters (at md_slot), then the names its body declares,
+// as fn_locals. They are found once per md and hk: a member a generic
+// function's `with` declares has its parameters' types from the instance
+// running, whose own `with` node hk is. (A capability's default member,
+// hk -1, has one declaration for every instance of a generic capability,
+// and honki types its body once: its first is taken.)
+fn member_locals(r: MemRec&, a: hast::Ast&, g: hchk::Prog&, s: honki::Source&, md: i64, hk: i64) -> i64, i64 {
+    for i in 0..r.mk_md.len {
+        if r.mk_md[i] == md && r.mk_hk[i] == hk {
+            return r.mk_first[i], r.mk_n[i];
+        }
+    }
+    let first = r.loc_tok.len;
+    var cap = -1;
+    var node = -1;
+    var han = -1;
+    var m = -1;
+    if hk <= -2 {
+        han = -2 - hk;
+        cap = g.hans[han].cap;
+    } else if hk >= 0 {
+        node = hk;
+        cap = g.naux[hk];
+    } else {
+        // a capability's default member: its own declaration
+        for i in 0..g.mems.len {
+            if g.mems[i].decl == md && m < 0 {
+                m = i;
+            }
+        }
+        for c in 0..g.caps.len {
+            if m >= g.caps[c].first && m < g.caps[c].first + g.caps[c].n {
+                cap = c;
+            }
+        }
+    }
+    if han >= 0 {
+        match a.decls[g.hans[han].decl].d {
+            Handler hd => {
+                var off = 0;
+                for k in 0..hd.params.n {
+                    let pi = g.pinfo[g.hans[han].pfirst + k];
+                    add_local(r, pi.name, off, pi.ty, false);
+                    off += param_cells(g, pi.ty);
+                }
+            },
+            _ => {},
+        }
+    }
+    if cap >= 0 {
+        if m < 0 {
+            m = hchk::member_of(g, a, s.text[..], cap, md);
+        }
+        // the member as the running instance has it
+        var mt = m;
+        for i in 0..g.insts.len {
+            let ii = g.insts[i];
+            if ii.cap == cap && ii.node == node && ii.han == han && m >= g.caps[cap].first {
+                mt = ii.mfirst + m - g.caps[cap].first;
+            }
+        }
+        let mi = g.mems[mt];
+        let n = if mi.pfirst >= 0 {
+            mi.pn
+        } else {
+            hchk::builtin_arity(mi.pfirst)
+        };
+        match a.decls[md].d {
+            Fn x => {
+                var off = g.md_slot[md];
+                for j in 0..n {
+                    if j < x.f.params.n {
+                        let p = a.params[hast::at(a, x.f.params, j)];
+                        let t = if mi.pfirst >= 0 {
+                            g.pinfo[mi.pfirst + j].ty
+                        } else {
+                            hchk::builtin_param(g, mi.pfirst, j)
+                        };
+                        add_local(r, p.name, off, t, false);
+                        off += param_cells(g, t);
+                    }
+                }
+                let pend = r.loc_tok.len;
+                if x.f.body >= 0 {
+                    walk_locals(r, a, g, x.f.body);
+                }
+                sort_from(r, a, pend);
+            },
+            _ => {},
+        }
+    }
+    r.mk_md.push(md);
+    r.mk_hk.push(hk);
+    r.mk_first.push(first);
+    r.mk_n.push(r.loc_tok.len - first);
+    return first, r.loc_tok.len - first;
+}
+
+// Sorts r.loc_*[pend..] by their names' places (the order written).
+fn sort_from(r: MemRec&, a: hast::Ast&, pend: i64) {
+    for i in pend + 1..r.loc_tok.len {
+        var j = i;
+        while j > pend && a.toks[r.loc_tok[j - 1]].pos > a.toks[r.loc_tok[j]].pos {
+            swap_locals(r, j - 1, j);
+            j--;
+        }
+    }
+}
+
+fn swap_locals(r: MemRec&, i: i64, j: i64) {
+    let t = r.loc_tok[i];
+    r.loc_tok[i] = r.loc_tok[j];
+    r.loc_tok[j] = t;
+    let o = r.loc_off[i];
+    r.loc_off[i] = r.loc_off[j];
+    r.loc_off[j] = o;
+    let y = r.loc_ty[i];
+    r.loc_ty[i] = r.loc_ty[j];
+    r.loc_ty[j] = y;
+    let b = r.loc_ref[i];
+    r.loc_ref[i] = r.loc_ref[j];
+    r.loc_ref[j] = b;
+    let m = r.loc_arm[i];
+    r.loc_arm[i] = r.loc_arm[j];
+    r.loc_arm[j] = m;
+}
+
+fn walk_locals(r: MemRec&, a: hast::Ast&, g: hchk::Prog&, body: i64) {
+    var stack: i64[>..<] = [];
+    stack.push(body);
+    while stack.len > 0 {
+        let e = stack[stack.len - 1];
+        stack.resize(stack.len - 1);
+        if e < 0 {
+            continue;
+        }
+        var down = true;
+        match a.nodes[e].e {
+            FunVal _ => {
+                down = false;
+            },
+            DeclStmt _ => {
+                down = false;
+            },
+            ProofBy _ => {
+                down = false;
+            },
+            Assert _ => {
+                down = false;
+            },
+            Contract _ => {
+                down = false;
+            },
+            Quant _ => {
+                down = false;
+            },
+            Calc _ => {
+                down = false;
+            },
+            VarDecl v => {
+                decl_locals(r, a, g, e, v.names, v.inits.n);
+            },
+            For x => {
+                for_locals(r, a, g, e, x.name, x.idx, x.by_ref, x.iter);
+            },
+            Match m => {
+                arm_locals(r, a, g, m.scrutinee, m.arms);
+            },
+            _ => {},
+        }
+        if down {
+            hchk::node_kids(g, a, e, stack);
+        }
+    }
+}
+
+// A let, var or const's names (run/stmt.honk VarDecl, run_var): one name
+// at naux[e], of type nty[e] (a reference binding's cell a reference to
+// it); several, from one value, its tuple's fields; several, from as
+// many values, each its own in turn.
+fn decl_locals(r: MemRec&, a: hast::Ast&, g: hchk::Prog&, e: i64, names: hast::List, inits: i64) {
+    let off = g.naux[e];
+    if names.n == 1 {
+        if !ptemp(a, hast::at(a, names, 0)) {
+            add_local(r, hast::at(a, names, 0), off, g.nty[e], g.nref[e]);
+        }
+        return;
+    }
+    if inits > 1 {
+        var at = off;
+        for i in 0..names.n {
+            let t = g.tpool[g.nx[e] + i];
+            add_local(r, hast::at(a, names, i), at, t, false);
+            at += hchk::size(g, t);
+        }
+        return;
+    }
+    let t = g.nty[e];
+    if t < 0 || g.types[t].k != hchk::TK.Struct {
+        return;
+    }
+    let si = g.structs[g.types[t].a];
+    for i in 0..names.n {
+        if i < si.n {
+            let fl = g.flds[si.first + i];
+            add_local(r, hast::at(a, names, i), off + fl.offset, fl.ty, false);
+        }
+    }
+}
+
+// A for's binder at naux[e] (a reference to the element when by_ref) and
+// its index at nx[e] (run/stmt.honk run_for).
+fn for_locals(r: MemRec&, a: hast::Ast&, g: hchk::Prog&, e: i64, name: i64, idx: i64, by_ref: bool, iter: i64) {
+    var t = -1;
+    match a.nodes[iter].e {
+        Range _ => {
+            t = g.nty[iter];
+        },
+        _ => {
+            let it = hchk::settle(g, g.nty[iter]);
+            let u = g.types[it];
+            t = if u.k == hchk::TK.Int {
+                it
+            } else {
+                u.a
+            };
+        },
+    }
+    if name >= 0 && !ptemp(a, name) {
+        add_local(r, name, g.naux[e], t, by_ref || g.nref[e]);
+    }
+    if idx >= 0 && g.nx[e] >= 0 {
+        add_local(r, idx, g.nx[e], g.t_i64, false);
+    }
+}
+
+// Whether token t names the temporary honki's parser binds a destructuring
+// pattern's value to (syntax/parse_pat.honk: its `{` or `[`), which the
+// program does not name: its binders, declared from it, are the locals.
+fn ptemp(a: hast::Ast&, t: i64) -> bool {
+    return t >= 0 && (a.toks[t].kind == htok::Kind.LCurly || a.toks[t].kind == htok::Kind.LBracket);
+}
+
+// A match arm's binder at arm_off: a value of its variant's own type (laid
+// out as its enum, demand: its fields alone), or a reference to one
+// (run/stmt.honk run_match). A by-value one of a payload that is not fixed
+// binds in place (language §8.1): the image shows it as a reference to
+// the place honki copied it from (take_roots).
+fn arm_locals(r: MemRec&, a: hast::Ast&, g: hchk::Prog&, scrut: i64, arms: hast::List) {
+    let t0 = hchk::settle(g, g.nty[scrut]);
+    let t1 = if g.types[t0].k == hchk::TK.Ref {
+        g.types[t0].a
+    } else {
+        t0
+    };
+    for i in 0..arms.n {
+        let ai = hast::at(a, arms, i);
+        let arm = a.arms[ai];
+        if arm.binder >= 0 && ai < g.arm_off.len && !ptemp(a, arm.binder) {
+            let vt = if g.types[t1].k == hchk::TK.Enum && ai < g.arm_v.len {
+                hchk::mk(g, hchk::TK.Variant, g.types[t1].a, g.arm_v[ai])
+            } else {
+                t1
+            };
+            add_local(r, arm.binder, g.arm_off[ai], vt, arm.by_ref);
+            r.loc_arm[r.loc_arm.len - 1] = true;
+        }
+    }
+}

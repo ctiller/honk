@@ -37,6 +37,11 @@ such a reference.
 `reference_block_literals`: the same for a block literal's call.
 `reference_block_literal_array`: one whose value is a reference to an
 array, where a variable array goes, is not such a call.
+`reference_block_literal_*`: a block literal's value that is a variant
+literal or a reference after statements, and one that is a reference to a
+variable-mode value, which the block gives by reference (§7.6).
+`block_literal_slices`: one whose value is a fixed or limited array, where
+a slice goes.
 `reference_written`: `&w` written out, of a fixed-mode enum or of a
 reference to one, where the enum's variable mode goes.
 

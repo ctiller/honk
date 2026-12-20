@@ -3,11 +3,21 @@
 // that one's excl reference fields name.
 namespace hchk;
 import syntax.ast;
+import syntax.token;
 import .types;
 import .lend;
 import .heldfield;
 import .shrinks;
 import .roots;
+import .places;
+import .frozen;
+import .condlend;
+import .frozen_borrows;
+import .postuse;
+import .linear;
+import .call;
+import .carried;
+import .runorder;
 
 // Whether a holder of type t reaches an array through excl reference
 // fields, directly or through holders those fields name (§5.1, §9.6).
@@ -142,8 +152,7 @@ fn in_view_arg(g: Prog&, a: hast::Ast&, e: i64, pos: i64) -> bool {
 // passed by value to a parameter of such a type: read before the call
 // runs, it holds no view (§2.5). An argument bound to a reference
 // parameter is a live reference (§5.1 rule 1); a call of a function
-// value is not judged by its parameters here. Whether one after the lent
-// argument is live is open (docs/findings/honki-excl-later-scalar-argument.md).
+// value is not judged by its parameters here.
 fn in_scalar_arg(g: Prog&, a: hast::Ast&, e: i64, pos: i64, lent: i64) -> bool {
     let r = g.nres[e];
     if (r != R_FN && r != R_METHOD) || lent < 0 {
@@ -191,4 +200,346 @@ fn scalar_kind(g: Prog&, t: i64) -> bool {
     }
     let k = g.types[settle(g, t)].k;
     return k == TK.Int || k == TK.Bool || k == TK.Float;
+}
+
+// Whether a later argument expression y (evaluated after an explicit `excl xp`
+// argument x whose storage owner is o) accesses the frozen target (§5.1, §9.6).
+// Disjoint sibling fields of a struct (when xp is a subfield path) are allowed.
+fn arg_uses_target(g: Prog&, a: hast::Ast&, y: i64, x: i64, xp: i64, o: Root) -> bool {
+    if y < 0 || o.name < 0 {
+        return false;
+    }
+    let lo = a.nodes[y].pos;
+    let hi = a.nodes[y].end;
+    let nlo = if g.cur >= 0 {
+        g.fns[g.cur].nlo
+    } else {
+        0
+    };
+    let nhi = if g.cur >= 0 && g.fns[g.cur].nhi >= 0 {
+        g.fns[g.cur].nhi
+    } else {
+        a.nodes.len
+    };
+    let xpr = place_root(a, xp);
+    let xk = if xpr >= 0 {
+        scope_of(g, xpr)
+    } else {
+        -1
+    };
+    let sub = xpr >= 0 && xpr != xp;
+    for k in nlo..nhi {
+        let n = a.nodes[k];
+        if n.pos < lo || n.end > hi {
+            continue;
+        }
+        match n.e {
+            Ident _ => {
+                if g.nres[k] != R_LOCAL {
+                    continue;
+                }
+                let sk = scope_of(g, k);
+                if sk < 0 {
+                    continue;
+                }
+                let s = g.scopes[sk];
+                let same = (s.name == o.name && s.depth == o.depth) || (xk >= 0 && g.naux[k] == g.scopes[xk].offset);
+                if same {
+                    if !sub || use_place(g, a, k, xp, nlo, nhi) >= 0 {
+                        return true;
+                    }
+                } else if s.is_ref && rooted_in(g, s, o) {
+                    return true;
+                }
+            },
+            Call _ => {
+                note_capture_lend(g, a, k, x);
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Whether position pos lies inside a conditional or loop opened after lo
+// (so a statement at pos may not execute unconditionally after lo).
+fn in_branch(a: hast::Ast&, lo: i64, pos: i64, nlo: i64, nhi: i64) -> bool {
+    for j in nlo..nhi {
+        let n = a.nodes[j];
+        if n.pos <= lo || n.pos >= pos || pos >= n.end {
+            continue;
+        }
+        match n.e {
+            If _ => {
+                return true;
+            },
+            Match _ => {
+                return true;
+            },
+            While _ => {
+                return true;
+            },
+            For _ => {
+                return true;
+            },
+            Loop _ => {
+                return true;
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Whether local xoff was unconditionally rebound via `.=` between lo and hi.
+fn rebound_between(g: Prog&, a: hast::Ast&, xoff: i64, lo: i64, hi: i64) -> bool {
+    let nlo = if g.cur >= 0 {
+        g.fns[g.cur].nlo
+    } else {
+        0
+    };
+    let nhi = if g.cur >= 0 && g.fns[g.cur].nhi >= 0 {
+        g.fns[g.cur].nhi
+    } else {
+        a.nodes.len
+    };
+    for k in nlo..nhi {
+        match a.nodes[k].e {
+            Assign x => {
+                if x.op != htok::Kind.DotAssign || x.lhs.n != 1 || a.nodes[k].pos < lo || a.nodes[k].pos >= hi {
+                    continue;
+                }
+                let l = hast::at(a, x.lhs, 0);
+                if g.nres[l] == R_LOCAL && g.naux[l] == xoff && !in_branch(a, lo, a.nodes[k].pos, nlo, nhi) {
+                    return true;
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Propagates active M_FREEZE entries from a moved holder, forwarded `excl`
+// reference, conditional lend, or struct literal field into local `name` at
+// offset `off` (§9.6, §9.8).
+fn forward_freezes(g: Prog&, a: hast::Ast&, e: i64, init: i64, name: i64, off: i64) {
+    var xs: i64[>..] = [];
+    if excl_branches(a, init) {
+        excl_leaves(a, init, xs);
+    } else if is_excl(a, init) {
+        xs.push(strip_excl(a, init));
+    } else {
+        match a.nodes[init].e {
+            Ident _ => {
+                xs.push(init);
+            },
+            StructLit s => {
+                for i in 0..s.inits.n {
+                    let v = a.inits[hast::at(a, s.inits, i)].val;
+                    if v < 0 {
+                        continue;
+                    }
+                    if excl_branches(a, v) {
+                        excl_leaves(a, v, xs);
+                        freeze_ref_paths(g, a, e, v, name, off);
+                    } else if is_excl(a, v) {
+                        xs.push(strip_excl(a, v));
+                        freeze_ref_paths(g, a, e, v, name, off);
+                    }
+                }
+            },
+            Call c => {
+                if excl_result(g, init) {
+                    let fi = g.fns[g.naux[init]];
+                    let extra = if c.args.n < fi.n {
+                        fi.n - c.args.n
+                    } else {
+                        0
+                    };
+                    let rt = settle(g, g.types[fi.ret].a);
+                    for i in 0..c.args.n {
+                        let v = hast::at(a, c.args, i);
+                        if !is_excl(a, v) || !is_place(g, a, strip_excl(a, v)) || i + extra >= fi.n {
+                            continue;
+                        }
+                        let pt = g.types[settle(g, g.pinfo[fi.first + extra + i].ty)];
+                        if pt.k == TK.Ref && pt.a >= 0 && !may_hold(g, pt.a, rt, 0) {
+                            continue;
+                        }
+                        xs.push(strip_excl(a, v));
+                        freeze_ref_paths(g, a, e, v, name, off);
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    let n = g.shrinks.len;
+    let epos = a.nodes[e].pos;
+    for p in xs {
+        let pr = place_root(a, p);
+        if pr < 0 {
+            continue;
+        }
+        match a.nodes[pr].e {
+            Ident _ => {},
+            _ => {
+                continue;
+            },
+        }
+        let k = scope_of(g, pr);
+        if k < 0 || (pr != p && !g.scopes[k].is_ref) {
+            continue;
+        }
+        let soff = g.scopes[k].offset;
+        for i in 0..n {
+            let sh = g.shrinks[i];
+            if sh.op != M_FREEZE || sh.xoff != soff {
+                continue;
+            }
+            if rebound_between(g, a, soff, a.nodes[sh.node].end, epos) {
+                continue;
+            }
+            g.shrinks.push(Shrink { node: e, op: M_FREEZE, arr: name, from: g.loop_from, to: g.loop_to, first: g.held.len, n: 0, exits: false,
+                xoff: off, t1: sh.t1, n1: sh.n1, t2: sh.t2, n2: sh.n2, q1: sh.q1 });
+        }
+    }
+}
+
+// 0 = falls through, 1 = unconditionally exits loop via return/break before
+// any continue, 2 = may execute continue targeting this loop.
+fn loop_exit_kind(a: hast::Ast&, e: i64) -> i64 {
+    if e < 0 {
+        return 0;
+    }
+    match a.nodes[e].e {
+        Return _ => {
+            return 1;
+        },
+        Break _ => {
+            return 1;
+        },
+        Continue => {
+            return 2;
+        },
+        Block b => {
+            for i in 0..b.stmts.n {
+                let st = loop_exit_kind(a, hast::at(a, b.stmts, i));
+                if st != 0 {
+                    return st;
+                }
+            }
+            return loop_exit_kind(a, b.tail);
+        },
+        If x => {
+            let t = loop_exit_kind(a, x.then_b);
+            let f = if x.else_b >= 0 {
+                loop_exit_kind(a, x.else_b)
+            } else {
+                0
+            };
+            if t == 2 || f == 2 {
+                return 2;
+            }
+            if t == 1 && f == 1 {
+                return 1;
+            }
+            return 0;
+        },
+        _ => {},
+    }
+    return 0;
+}
+
+// End of the outermost loop enclosing a freeze-holder use at pos that begins
+// after the freeze starts, finishes before any unconditional rebind at stop,
+// and does not unconditionally exit via return/break before its back edge (§9.6).
+fn freeze_loop_end(a: hast::Ast&, start: i64, stop: i64, pos: i64, nlo: i64, nhi: i64) -> i64 {
+    var best = -1;
+    for j in nlo..nhi {
+        let lp = a.nodes[j];
+        if start >= lp.pos || pos < lp.pos || pos >= lp.end || stop < lp.end {
+            continue;
+        }
+        var body = -1;
+        match lp.e {
+            While w => {
+                body = w.body;
+            },
+            Loop l => {
+                body = l.body;
+            },
+            For f => {
+                body = f.body;
+            },
+            _ => {},
+        }
+        if body >= 0 && loop_exit_kind(a, body) != 1 && lp.end > best {
+            best = lp.end;
+        }
+    }
+    return best;
+}
+
+// For a freeze created by `.=` inside a loop on a holder declared outside it,
+// sets wlo/whi to that loop's span and returns the latest use of sh.xoff before
+// start within that loop (when the back edge carries the freeze into the next
+// iteration), or -1 (§9.6).
+fn freeze_wrap_last(g: Prog&, a: hast::Ast&, sh: Shrink, start: i64, nlo: i64, nhi: i64, wlo: i64&, whi: i64&) -> i64 {
+    if sh.arr < 0 {
+        return -1;
+    }
+    let dpos = a.toks[sh.arr].pos;
+    var best = -1;
+    for j in nlo..nhi {
+        let lp = a.nodes[j];
+        if dpos >= lp.pos || start < lp.pos || start >= lp.end {
+            continue;
+        }
+        var body = -1;
+        match lp.e {
+            While w => {
+                body = w.body;
+            },
+            Loop l => {
+                body = l.body;
+            },
+            For f => {
+                body = f.body;
+            },
+            _ => {},
+        }
+        if body < 0 || loop_exit_kind(a, body) == 1 {
+            continue;
+        }
+        var found = -1;
+        for k in nlo..nhi {
+            let n = a.nodes[k];
+            if n.pos < lp.pos || n.pos >= start || g.nres[k] != R_LOCAL || g.naux[k] != sh.xoff {
+                continue;
+            }
+            match n.e {
+                Ident _ => {
+                    let u = effective(g, held_until(a, k, n.pos, nlo, nhi));
+                    if u > found {
+                        found = u;
+                    }
+                },
+                _ => {},
+            }
+        }
+        if found >= 0 {
+            if wlo < 0 || lp.pos < wlo {
+                wlo = lp.pos;
+            }
+            if lp.end > whi {
+                whi = lp.end;
+            }
+            if found > best {
+                best = found;
+            }
+        }
+    }
+    return best;
 }

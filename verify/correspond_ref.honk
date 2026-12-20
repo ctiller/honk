@@ -1,0 +1,315 @@
+// accepted and reference (verify/demand/correspond.honk): honki's checker
+// and its run of program main, through the honki library (honki.honk's
+// load and run), never the honki binary. Loading is honki's own (load.honk),
+// its files served from memory (correspond_fs.honk); the run is
+// honki::run_under's, under honki's Store and a Host handler answering from
+// the script (correspond_script.honk), so the program's writes stay in the run's
+// output trace (hrun::St.trace) and nothing outside the run is asked; each
+// handler records the run's memory at its sync points
+// (correspond_ref_mem.honk).
+namespace corr;
+import os;
+import honki from "../honki";
+import token from "../honki/demand";
+import honki.demand.ast;
+import honki.check.types;
+import honki.run.value;
+import honki.run.state;
+import honki.run.outcome;
+import .demand.correspond;
+import .correspond_fs;
+import .correspond_ref_img;
+import .correspond_ref_mem;
+
+// args[0] of every run: the root file's path, as the honki binary and
+// `honkc run main.honk` give it.
+let PROGRAM_NAME: const u8[:] = "main.honk";
+
+// The initializers' stack budget and a run's (the host C target's, as
+// the honki binary's defaults).
+let REF_INIT_STACK: i64 = 8388608;
+
+// Whether a round's load is to be repeated (honki.honk load's RERUN).
+let REF_AGAIN: i64 = -1;
+let REF_UNREAD: i64 = -2;
+
+// The Seen of a run that ended in Other, with why on standard error (a
+// note for whoever reads it: Other's trace is owed nothing).
+fn other_seen(why: const u8[:]) -> Seen {
+    var t: u8[>..] = [];
+    t.append(why);
+    let syncs: Sync[>..] = [];
+    let items: Item[>..] = [];
+    let asks: u8[0] = [];
+    return Seen { end: End.Other, code: 0, outs: 0, trace: copy(t), syncs: copy(syncs), asks: copy(asks), items: copy(items) };
+}
+
+// One round of honki's load of p into a fresh tree and
+// program; k is the verdict's kind (honki::ACCEPTED, REJECTED, UNDEFINED),
+// REF_AGAIN or REF_UNREAD. When accepted and run, honki's run; else an
+// Other noting why.
+fn ref_round(p: const Program&, s: honki::Source&, first: bool, carry: i64[>..]&, run: bool, rec: MemRec&, k: i64&) -> Seen {
+    var a = hast::Ast {};
+    var g = hchk::Prog {};
+    g.init_stack = REF_INIT_STACK;
+    var msg: u8[>..] = [];
+    var v = honki::Verdict { k: REF_UNREAD, pos: -1 };
+    with Files(p) {
+        with NoEnv {
+            if !first || honki::read_root(s, "main.honk", "stdlib") {
+                v = honki::load(a, g, s, msg, carry);
+            }
+        }
+    }
+    k = v.k;
+    if v.k == REF_UNREAD {
+        rec.stop.append("not read");
+        return other_seen("main.honk could not be read");
+    }
+    if v.k == honki::RERUN {
+        k = REF_AGAIN;
+        return other_seen("honki did not settle the program");
+    }
+    rec.accepted = v.k == honki::ACCEPTED;
+    if v.k != honki::ACCEPTED {
+        rec.stop.append(if v.k == honki::REJECTED {
+            "refused by honki's checker"
+        } else {
+            "not defined by honki's checker yet"
+        });
+        return other_seen(msg[..]);
+    }
+    if !run {
+        return other_seen("");
+    }
+    return ref_run(a, g, s, rec);
+}
+
+// honki's run of the accepted program's main, with no arguments but its
+// name, the empty tape, and the host's stack budget, its sync points and
+// images in rec alone (the Seen has none).
+fn ref_run(a: hast::Ast&, g: hchk::Prog&, s: honki::Source&, rec: MemRec&) -> Seen {
+    let src = s.text[..];
+    var st = hrun::St {};
+    let f = honki::find_fn(a, g, src, "main");
+    let pargs: const u8[:][>..] = [PROGRAM_NAME];
+    let o = run_recorded(a, g, s, st, rec.fuel, f, pargs[..], rec);
+    rec.used = rec.fuel - st.fuel;
+    var out: u8[>..] = [];
+    hrun::stream(st, 1, out);
+    let outs = out.len;
+    hrun::stream(st, 2, out);
+    var end = End.Other;
+    var code: i64 = 0;
+    var message: u8[>..] = [];
+    if o.k == hrun::OUT_FUEL || st.fuel <= 0 && o.k != hrun::OUT_REQUIRES {
+        // (Where fuel cannot pay for a thing, honki gives it up and has the
+        // run end at its next step, which a thing done last has not: no
+        // fuel left is out of fuel, however the run says it ended, save a
+        // requires violated, past which nothing is owed.)
+        end = End.Fuel;
+    } else if o.k == hrun::OUT_NORMAL || o.k == hrun::OUT_RETURN || o.k == hrun::OUT_EXIT {
+        end = End.Status;
+        let ret_ty = if f >= 0 {
+            g.fns[f].ret
+        } else {
+            g.t_unit
+        };
+        code = hrun::exit_status(g, st, o, ret_ty) & 255;
+    } else if o.k == hrun::OUT_CHECK {
+        // Its kind, and a message its caller passed; the rest of the
+        // report honki writes is not compared (§9.3).
+        end = End.Check;
+        code = check_kind(o.code);
+        if o.s == hrun::CK_MSG && st.ck_call {
+            message.append(st.ck_msg[..st.ck_mn]);
+        }
+    } else if o.k == hrun::OUT_ABORT {
+        // The report of an unhandled Abort: its prefix and message, as
+        // §9.3 has the platform write it (honki's own report adds the
+        // place, which is not contract).
+        end = End.Abort;
+        out.append("honk runtime error: ");
+        out.append(st.abort_msg[st.abort_from..]);
+        out.push('\n');
+    } else if o.k == hrun::OUT_REQUIRES {
+        end = End.Requires;
+    } else if o.k == hrun::OUT_HOLE {
+        end = End.Hole;
+    } else {
+        // (stuck, not defined by honki yet or outside its scope: which, and
+        // where, for whoever reads it; Other's trace is owed nothing)
+        rec.stop.append(if o.k == hrun::OUT_UNDECIDED {
+            "undecided: a quantifier over an unbounded domain"
+        } else if o.k == hrun::OUT_EARLY {
+            "a global read before its initializer ran"
+        } else if o.k == hrun::OUT_ATOMIC {
+            "an atomic used while globals initialize"
+        } else {
+            hrun::outcome_name(o.k)
+        });
+        hrun::report(st, o, src, PROGRAM_NAME, out);
+        let pos = if o.pos > 0 && o.pos < src.len {
+            o.pos
+        } else {
+            0
+        };
+        let f, line, col = honki::locate(s, pos);
+        format(out, f"at {honki::path_of(s, f)}:{line}:{col}: ");
+        var lo = pos;
+        while lo > 0 && src[lo - 1] != '\n' {
+            lo--;
+        }
+        var hi = pos;
+        while hi < src.len && src[hi] != '\n' {
+            hi++;
+        }
+        out.append(src[lo..hi]);
+        out.push('\n');
+    }
+    if f < 0 {
+        // No program main: honki's run did nothing (honki.honk run_under).
+        rec.stop.append("no program main");
+        return other_seen("no program main");
+    }
+    return Seen { end: end, code: code, message: copy(message), outs: outs, trace: copy(out) };
+}
+
+// honki's check kind (run/value.honk hval::CK_*) as the demand's CK_*;
+// an assert's (CK_ASSERT) is Check::contract.
+fn check_kind(k: i64) -> i64 {
+    if k == hval::CK_INDEX {
+        return CK_INDEX;
+    }
+    if k == hval::CK_RANGE {
+        return CK_RANGE;
+    }
+    if k == hval::CK_CAPACITY {
+        return CK_CAPACITY;
+    }
+    if k == hval::CK_OVERFLOW {
+        return CK_OVERFLOW;
+    }
+    if k == hval::CK_DIVIDE {
+        return CK_DIVIDE;
+    }
+    if k == hval::CK_CONVERT {
+        return CK_CONVERT;
+    }
+    if k == hval::CK_STACK {
+        return CK_STACK;
+    }
+    if k == hval::CK_CONTRACT || k == hval::CK_ASSERT {
+        return CK_CONTRACT;
+    }
+    return 0;
+}
+
+// honki's load of p (and its run when run, recorded in rec); k the final
+// verdict's kind.
+fn ref_session(p: const Program&, run: bool, rec: MemRec&, k: i64&) -> Seen {
+    var s = honki::Source {};
+    var carry: i64[>..] = [];
+    var seen = ref_round(p, s, true, carry, run, rec, k);
+    var rounds = 0;
+    while k == REF_AGAIN && rounds < 64 {
+        seen = ref_round(p, s, false, carry, run, rec, k);
+        rounds++;
+    }
+    if k == REF_AGAIN {
+        rec.stop.append("not settled by honki's checker");
+    }
+    return seen;
+}
+
+// The harness's Program of a case's files, each at its path, the root
+// first. (Only a program of the one file main.honk is fuzzed yet:
+// correspond_evidence.honk.)
+fn program_of(s: const Sources&, p: Program&) {
+    for f in s.files {
+        add_file(p, f.path, f.text);
+    }
+}
+
+// Whether a run is given nothing: no arguments, standard input, files,
+// environment, tape or stack parameters. Runs given any are not made yet
+// (correspond_evidence.honk): both sides end those in Other.
+fn no_inputs(i: const Inputs&) -> bool {
+    return i.args.len == 0 && i.stdin.len == 0 && i.files.len == 0 && i.env.len == 0 && i.tape.len == 0 && i.stack.len == 0;
+}
+
+let NO_INPUTS_YET: const u8[:] = "[correspond: runs given inputs are not made yet]";
+
+fn accepted(p: const Sources&) -> bool / {} {
+    var k: i64 = 0;
+    var rec = MemRec {};
+    var q = Program {};
+    program_of(p, q);
+    let _ = ref_session(q, false, rec, k);
+    return k == honki::ACCEPTED;
+}
+
+fn reference(c: const Case&) -> Seen / {} {
+    if !no_inputs(c.inputs) {
+        return other_seen(NO_INPUTS_YET);
+    }
+    var k: i64 = 0;
+    var rec = MemRec {};
+    var p = Program {};
+    program_of(c.sources, p);
+    let s = ref_session(p, true, rec, k);
+    return with_rec(s, rec, true);
+}
+
+// The case of the one file main.honk = src, given nothing.
+fn case_of(src: const u8[:]) -> Case {
+    var files: SrcFile[>..] = [];
+    var path: u8[>..] = [];
+    path.append("main.honk");
+    var text: u8[>..] = [];
+    text.append(src);
+    files.push(SrcFile { path: copy(path), text: copy(text) });
+    return Case { sources: Sources { files: copy(files) }, inputs: Inputs {} };
+}
+
+fn accepted(src: const u8[:]) -> bool / {} {
+    let k = case_of(src);
+    return accepted(k.sources);
+}
+
+fn reference(src: const u8[:]) -> Seen / {} {
+    return reference(case_of(src));
+}
+
+// reference(src) without its images of memory, which observes does not
+// read: a program with many sync points and much live memory has more than
+// fit.
+fn reference_asks(src: const u8[:]) -> Seen / {} {
+    var k: i64 = 0;
+    var rec = MemRec { to: 0 };
+    var p = Program {};
+    add_main(p, src);
+    let s = ref_session(p, true, rec, k);
+    return with_rec(s, rec, false);
+}
+
+// s with the sync points rec has, and where images the items of them.
+fn with_rec(s: const Seen&, rec: MemRec&, images: bool) -> Seen {
+    var items: Item[>..] = [];
+    var syncs: Sync[>..] = [];
+    for x in rec.syncs {
+        syncs.push(Sync {
+            kind: x.kind,
+            first: if images {
+                x.first
+            } else {
+                0
+            },
+            ask: x.ask
+        });
+    }
+    if images {
+        items.append(rec.items[..]);
+    }
+    return Seen { end: s.end, code: s.code, message: copy(s.message), outs: s.outs, trace: copy(s.trace), syncs: copy(syncs), asks: copy(rec.asks), items: copy(items) };
+}
