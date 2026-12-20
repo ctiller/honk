@@ -31,7 +31,7 @@ import .partkill;
 // A shrink of the array at place recv (§5.1, §5.2): the locals in scope
 // whose references or slices are rooted in it are its candidate holders;
 // it is judged after the function's body, when their later uses are known.
-fn note_shrink(g: Prog&, a: hast::Ast&, e: i64, recv: i64, op: i64) {
+fn note_shrink(g: Prog&, a: hast::Ast&, e: i64, recv: i64, op: i64, src: const u8[:] = "") {
     note_shrink_at(g, e, handler_shrink_owner(g, a, recv, owner(g, a, recv)), op, recv);
     let i = g.shrinks.len - 1;
     if i < 0 || g.shrinks[i].node != e { return; }
@@ -64,7 +64,7 @@ fn note_shrink(g: Prog&, a: hast::Ast&, e: i64, recv: i64, op: i64) {
         }
     }
     // (after: a whole-array reference read back is still a borrow, §5.2)
-    whole_borrows(g, a, i, recv);
+    whole_borrows(g, a, i, recv, src);
     match a.nodes[recv].e { Ident _ => { let k = scope_of(g, recv); g.shrinks[i].merged = k >= 0 && g.scopes[k].is_ref && g.scopes[k].rname2 != -2; }, _ => {} }
     let hk = if pr >= 0 { scope_of(g, pr) } else { -1 };
     g.shrinks[i].hst = if hk < 0 || g.scopes[hk].is_ref { 3 } else { held_state(g, hk) };
@@ -88,22 +88,36 @@ fn note_shrink(g: Prog&, a: hast::Ast&, e: i64, recv: i64, op: i64) {
 // holds it by value: each a borrow of it, conflicting with the shrink
 // while live unless the shrink is made through it (§5.1 rule 4, §9.6).
 // Holders of i (why 9).
-fn whole_borrows(g: Prog&, a: hast::Ast&, i: i64, recv: i64) {
+fn whole_borrows(g: Prog&, a: hast::Ast&, i: i64, recv: i64, src: const u8[:] = "") {
     let pr = place_root(a, strip_excl(a, recv));
-    whole_borrows_at(g, a, i, owner(g, a, recv), g.nty[recv], if pr >= 0 { scope_of(g, pr) } else { -1 });
+    whole_borrows_at(g, a, i, owner(g, a, recv), g.nty[recv], if pr >= 0 { scope_of(g, pr) } else { -1 }, -1, false, src);
 }
 
-fn whole_borrows_at(g: Prog&, a: hast::Ast&, i: i64, o: Root, rt: i64, via: i64, at: i64 = -1, assigns: bool = false) {
+fn whole_borrows_at(g: Prog&, a: hast::Ast&, i: i64, o: Root, rt: i64, via: i64, at: i64 = -1, assigns: bool = false, src: const u8[:] = "") {
     if rt < 0 || g.shrinks[i].first + 2 * g.shrinks[i].n != g.held.len { return; }
+    // (a body not checked yet, a nested function's, naming what is
+    // assigned may bind any reference into a part of it, and so may a
+    // loop before it, through a copy made on its next pass: each a
+    // holder, judged once every body is, partkill.honk's PU_PART)
+    var late = -1;
     for k in 0..g.scopes.len {
         let s = g.scopes[k];
-        if !s.is_ref || s.elem || s.fnv || s.name < 0 || k == via || s.ty < 0 { continue; }
-        let whole = holds_value(g, s.ty, rt, 0);
-        let merged = !whole && s.rname2 != -2 && arr_elem_holds(g, if at >= 0 { at } else { rt }, s.ty, 0);
+        if s.fnv || s.name < 0 || k == via || s.ty < 0 || s.name == o.name { continue; }
+        // (a value holding views only as such a holder)
+        if !s.is_ref && !(src.len > 0 && holds_view(g, s.ty)) { continue; }
+        let whole = s.is_ref && holds_value(g, s.ty, rt, 0);
+        let merged = s.is_ref && !whole && s.rname2 != -2 && arr_elem_holds(g, if at >= 0 { at } else { rt }, s.ty, 0);
         // (a whole assignment, an excl use, §4.4, a nested function's
         // included: a borrow of any part, §9.6)
         let part = !whole && !merged && (g.shrinks[i].op == M_ASSIGN || assigns);
-        if !rooted_in(g, s, o) || (!whole && !merged && !part) { continue; }
+        var lt = false;
+        // (a variable declared in the scope of what is assigned)
+        if (!s.is_ref || !rooted_in(g, s, o)) && (g.shrinks[i].op == M_ASSIGN || assigns) && src.len > 0 && o.name >= 0 && binds_scope(a, src, o.name, a.toks[s.name].pos) {
+            if late < 0 { late = if holder_unchecked(g, a, src, o.name, a.nodes[g.shrinks[i].node].pos) || loop_names(g, a, src, o.name, a.nodes[g.shrinks[i].node].pos) { 1 } else { 0 }; }
+            lt = late == 1 && var_declared(a, s.name);
+        }
+        if (!s.is_ref || s.elem) && !lt { continue; }
+        if !lt && (!rooted_in(g, s, o) || (!whole && !merged && !part)) { continue; }
         if whole && via >= 0 && lent_from(g, a, g.scopes[via].name, s.name, 0) { continue; }
         var seen = false;
         for c in 0..g.shrinks[i].n { if g.held[g.shrinks[i].first + 2 * c + 1] == s.name { seen = true; } }
@@ -111,7 +125,8 @@ fn whole_borrows_at(g: Prog&, a: hast::Ast&, i: i64, o: Root, rt: i64, via: i64,
         g.held.push(s.offset);
         g.held.push(s.name);
         while g.hwhy.len < g.held.len / 2 - 1 { g.hwhy.push(0); }
-        g.hwhy.push(if whole { 9 } else if part { 10 } else { 1 });
+        g.hwhy.push(if lt { 10 } else if whole { 9 } else if part { 10 } else { 1 });
+        if lt { g.plate.push(g.shrinks[i].node); g.plate.push(s.name); }
         g.shrinks[i].n++;
     }
 }
@@ -265,7 +280,7 @@ fn judge_shrinks(g: Prog&, a: hast::Ast&, src: const u8[:], from: i64, to: i64, 
             var dfr = -1;
             var unseen = false;
             if off != -1000000 && !part_held(g, a, src, sh, c) {
-                if !(why0 % 16 == 10 && holder_unchecked(g, a, src, name)) { continue; }   // (a disjoint sibling, §9.6, §5.1 rule 4)
+                if !(why0 % 16 == 10 && (holder_unchecked(g, a, src, name) || late_holder(g, sh.node, name))) { continue; }   // (a disjoint sibling, §9.6, §5.1 rule 4)
                 dfr = 1;
                 unseen = true;
             }
@@ -291,7 +306,7 @@ fn judge_shrinks(g: Prog&, a: hast::Ast&, src: const u8[:], from: i64, to: i64, 
                     // (rebound before it, unless a body not checked yet,
                     // a nested function's, may bind it again: then judged
                     // with the rest)
-                    if later && !in_loop && use_rebound(g, a, src, sh, c, k) {
+                    if later && use_rebound(g, a, src, sh, c, k) {
                         if dfr < 0 { dfr = if why0 % 16 == 10 && holder_unchecked(g, a, src, name) { 1 } else { 0 }; }
                         if dfr == 1 { dk.push(k); }
                         continue;
@@ -682,3 +697,50 @@ fn refs_type(g: Prog&, h: i64, x: i64, depth: i64) -> bool {
     return false;
 }
 
+// Whether whole_borrows_at took holder name of the whole assignment at
+// node for a body not checked yet naming what it assigns (Prog.plate).
+fn late_holder(g: Prog&, node: i64, name: i64) -> bool {
+    for i in 0..g.plate.len / 2 {
+        if g.plate[2 * i] == node && g.plate[2 * i + 1] == name { return true; }
+    }
+    return false;
+}
+
+// Whether token name is declared by a `var` or `let` (not a parameter's).
+fn var_declared(a: hast::Ast&, name: i64) -> bool {
+    for e in 0..a.nodes.len {
+        match a.nodes[e].e {
+            VarDecl d => { for j in 0..d.names.n { if hast::at(a, d.names, j) == name { return true; } } },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Whether a loop before position at names the variable declared at token
+// name (its bindings there may reach a copy made on a later pass, §5.1).
+fn loop_names(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, at: i64) -> bool {
+    parents(g, a);
+    for e in 0..a.nodes.len {
+        if a.nodes[e].pos >= at { continue; }
+        match a.nodes[e].e {
+            Ident n => {
+                if n.name.parts != 1 || !same_name(a, src, n.name.tok, name) || !binds_scope(a, src, name, a.nodes[e].pos) { continue; }
+                var c = g.ppar[e];
+                while c >= 0 {
+                    match a.nodes[c].e {
+                        While _ => { if a.nodes[c].end <= at { return true; } },
+                        Loop _ => { if a.nodes[c].end <= at { return true; } },
+                        For _ => { if a.nodes[c].end <= at { return true; } },
+                        FunVal _ => { c = -2; },
+                        DeclStmt _ => { c = -2; },
+                        _ => {},
+                    }
+                    if c >= 0 { c = g.ppar[c]; }
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
