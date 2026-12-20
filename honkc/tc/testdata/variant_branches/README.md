@@ -5,7 +5,9 @@ widen to the enum: fixed mode when all variants are fixed-size, else
 variable mode (language §6.4 rule 4, §8.2). Branches of two enums stay an
 error. `array_variant_join`: an array literal with no type given whose
 elements are of one enum's variants and the enum itself joins to the enum
-as branches do (§4.2, §6.4 rule 4).
+as branches do (§4.2, §6.4 rule 4). `array_variant_join_generic`: one
+whose first element's type is known checks the later elements against
+it, so a generic enum's variants keep its type arguments.
 
 honkc chooses the mode from the branches alone: a later use that needs
 variable mode (an `Enum..&` parameter, an `&` payload binder) does not
