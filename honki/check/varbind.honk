@@ -1,24 +1,21 @@
 // Whether a `var` keeps what its binding gave it (language §4.4, §9.2
-// Merged values): one nothing in its function assigns, binds a reference
-// to or lends may hold only what its initializer gave it, as a `let`
-// does, and its binding's terms (retterms.honk) are what it holds. Read
-// from the syntax alone, by name, before the body after the declaration
-// is checked: a write anywhere in the function, its nested functions and
-// blocks too, of any variable of that name counts.
+// Merged values): one whose every use is a known read may hold only what
+// its initializer gave it, as a `let` does, and its binding's terms
+// (retterms.honk) are what it holds. Read from the syntax alone, by name,
+// before the body after the declaration is checked: any other use of a
+// variable of that name, anywhere in the function, counts as a write.
 namespace hchk;
 import syntax.ast;
 import syntax.token;
 import .types;
 import .decls;
-import .generic;
 import .cycles;
-import .places;
 import .relresult;
 import .retterms;
 
 // The binding of local k of the function being checked, a `var` declared
 // in src: its terms are what it holds, or a reference names, while it
-// keeps it (a reference is rebound by `.=`, §3.8, an assignment too here).
+// keeps it.
 fn var_binding(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64) {
     let s = g.scopes[k];
     let q = if s.name >= 0 && s.name < g.vt_tok.len {
@@ -27,147 +24,336 @@ fn var_binding(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64) {
         -1
     };
     // (the record note_decl_terms has just made)
-    if q < 0 || q != g.vt.len - VT || !keeps_binding(g, a, src, k) {
+    if q < 0 || q != g.vt.len - VT || g.cur < 0 || g.fns[g.cur].outer >= 0 || !only_reads(g, a, src, g.cur, s.name, 0) {
         return;
     }
     g.vt[q + 1] = g.cur;
 }
 
-// Whether variable k of the function being checked keeps its binding:
-// no variable of its name is assigned, lent, bound to a reference, put in
-// a literal, a handler's arguments or a scrutinee, or passed to a call
-// other than of a top-level function with no effects and no function
-// parameters (whatever that stores through a reference it is given, it
-// reads from its arguments, as store summaries trace).
-fn keeps_binding(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64) -> bool {
-    let b = if g.cur >= 0 {
-        fn_body(g, a, g.cur)
-    } else {
-        -1
-    };
-    if b < 0 || g.scopes[k].name < 0 {
+// Whether every use, in function f's body, of a variable named as token
+// name is a read: a part of a formatted string, a value returned or the
+// body's value, an operand, a condition, an index, a length, or an
+// argument for a parameter of a top-level function, which f binds nothing
+// to the name of, whose body only reads it or rebinds it to a slice of
+// itself (used_only_by). A use in a nested function, a handler's member
+// or a block is not one.
+fn only_reads(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, name: i64, depth: i64) -> bool {
+    let b = fn_body(g, a, f);
+    if b < 0 || name < 0 || depth > 4 {
         return false;
     }
-    let nm = name_text(a, src, g.scopes[k].name);
+    if used_inside(g, a, src, f, b, name) {
+        return false;
+    }
     let lo = a.nodes[b].pos;
     let hi = a.nodes[b].end;
-    let nlo, nhi = nodes_of(g, g.cur);
+    let nlo, nhi = nodes_of(g, f);
+    var uses: i64 = 0;
+    var reads: i64 = 0;
     for e in nlo..nhi {
         let n = a.nodes[e];
         if n.pos < lo || n.end > hi {
             continue;
         }
-        if !keeps_at(g, a, src, e, nm) {
-            return false;
+        if is_named(a, src, e, name) {
+            uses++;
+        } else {
+            reads += read_uses(g, a, src, f, e, b, name, depth, depth > 0);
         }
     }
-    return true;
+    return uses == reads;
 }
 
-// Whether node e leaves a variable named nm as it was.
-fn keeps_at(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, nm: const u8[:]) -> bool {
+// Whether a variable named as token name is used in what function f's
+// body b holds that is another function's (inner_spans).
+fn used_inside(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, b: i64, name: i64) -> bool {
+    let lo = a.nodes[b].pos;
+    let hi = a.nodes[b].end;
+    let nlo, nhi = nodes_of(g, f);
+    var inner: i64[>..] = [];
+    for e in nlo..nhi {
+        if a.nodes[e].pos >= lo && a.nodes[e].end <= hi && e != b {
+            inner_spans(a, e, inner);
+        }
+    }
+    for e in nlo..nhi {
+        let n = a.nodes[e];
+        if n.pos >= lo && n.end <= hi && is_named(a, src, e, name) {
+            for i in 0..inner.len / 2 {
+                if inner[2 * i] <= n.pos && n.pos < inner[2 * i + 1] {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// The span of what node e holds that is another function's: a nested
+// function's or a handler member's body, or a block's.
+fn inner_spans(a: hast::Ast&, e: i64, out: i64[>..]&) {
     match a.nodes[e].e {
-        Assign x => {
-            return !any_named(a, src, x.lhs, nm);
+        DeclStmt d => {
+            decl_span(a, d.decl, out);
         },
-        IncDec x => {
-            return !rooted_named(a, src, x.lhs, nm);
+        With w => {
+            for k in 0..w.members.n {
+                decl_span(a, hast::at(a, w.members, k), out);
+            }
         },
-        Unary u => {
-            return u.op != htok::Kind.BitAnd || !rooted_named(a, src, u.expr, nm);
+        FunVal _ => {
+            out.push(a.nodes[e].pos);
+            out.push(a.nodes[e].end);
         },
-        Excl x => {
-            return !rooted_named(a, src, x.expr, nm);
+        _ => {},
+    }
+}
+
+fn decl_span(a: hast::Ast&, d: i64, out: i64[>..]&) {
+    out.push(a.decls[d].pos);
+    out.push(a.decls[d].end);
+}
+
+// Whether every token spelled as tok's name in function f (declaration
+// pos..end) is the callee of one of its calls: nothing there binds it.
+fn only_called(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, tok: i64) -> bool {
+    let d = g.fns[f].decl;
+    let lo = a.decls[d].pos;
+    let hi = a.decls[d].end;
+    let nm = name_text(a, src, tok);
+    var toks: i64 = 0;
+    for t in 0..a.toks.len {
+        if a.toks[t].pos >= lo && a.toks[t].end <= hi && hast::text(a, src, t) == nm {
+            toks++;
+        }
+    }
+    var calls: i64 = 0;
+    let nlo, nhi = nodes_of(g, f);
+    for e in nlo..nhi {
+        if a.nodes[e].pos < lo || a.nodes[e].end > hi {
+            continue;
+        }
+        match a.nodes[e].e {
+            Call c => {
+                match a.nodes[c.callee].e {
+                    Ident q => {
+                        if q.name.parts == 1 && name_text(a, src, q.name.tok) == nm {
+                            calls++;
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    return toks == calls;
+}
+
+fn is_named(a: hast::Ast&, src: const u8[:], e: i64, name: i64) -> bool {
+    if e < 0 {
+        return false;
+    }
+    match a.nodes[e].e {
+        Ident q => {
+            return q.name.parts == 1 && !q.name.global && same_name(a, src, q.name.tok, name);
         },
-        VarDecl d => {
-            return (!d.rebind && d.ty < 0) || !any_named(a, src, d.inits, nm);
+        _ => {},
+    }
+    return false;
+}
+
+// Whether e reads the variable named name, or an element or field of it
+// (not its length, read_uses counts that).
+fn read_of(a: hast::Ast&, src: const u8[:], e: i64, name: i64) -> bool {
+    if e < 0 {
+        return false;
+    }
+    match a.nodes[e].e {
+        Index x => {
+            return read_of(a, src, x.obj, name);
         },
-        StructLit s => {
-            for i in 0..s.inits.n {
-                let v = a.inits[hast::at(a, s.inits, i)].val;
-                if v >= 0 && rooted_named(a, src, v, nm) {
-                    return false;
+        Dot d => {
+            return !len_name(a, src, d.name) && read_of(a, src, d.obj, name);
+        },
+        _ => {},
+    }
+    return is_named(a, src, e, name);
+}
+
+fn len_name(a: hast::Ast&, src: const u8[:], tok: i64) -> bool {
+    let t = name_text(a, src, tok);
+    return t == "len" || t == "cap";
+}
+
+// Whether e is the variable named name, or a slice of one (a parameter
+// rebound to it views what it did).
+fn self_slice(a: hast::Ast&, src: const u8[:], e: i64, name: i64) -> bool {
+    if e < 0 {
+        return false;
+    }
+    match a.nodes[e].e {
+        Slice s => {
+            return self_slice(a, src, s.obj, name);
+        },
+        _ => {},
+    }
+    return is_named(a, src, e, name);
+}
+
+// How many of node e's own operands are reads (only_reads) of the
+// variable named name, in function f's body b; a parameter (param) may
+// also be rebound to a slice of itself.
+fn read_uses(g: Prog&, a: hast::Ast&, src: const u8[:], f: i64, e: i64, b: i64, name: i64, depth: i64, param: bool) -> i64 {
+    var n: i64 = 0;
+    match a.nodes[e].e {
+        FStr x => {
+            for i in 0..x.parts.n {
+                if read_of(a, src, hast::at(a, x.parts, i), name) {
+                    n++;
                 }
             }
         },
-        ArrayLit x => {
-            return !any_named(a, src, x.elems, nm) && (x.fill < 0 || !rooted_named(a, src, x.fill, nm));
+        Return r => {
+            for i in 0..r.vals.n {
+                if read_of(a, src, hast::at(a, r.vals, i), name) {
+                    n++;
+                }
+            }
         },
-        With w => {
-            return !any_named(a, src, w.args, nm);
+        Block x => {
+            if e == b && read_of(a, src, x.tail, name) {
+                n++;
+            }
         },
-        Match m => {
-            return !rooted_named(a, src, m.scrutinee, nm);
+        Binary x => {
+            if read_of(a, src, x.lhs, name) {
+                n++;
+            }
+            if read_of(a, src, x.rhs, name) {
+                n++;
+            }
         },
-        For f => {
-            return !f.by_ref || !rooted_named(a, src, f.iter, nm);
+        Unary u => {
+            if u.op != htok::Kind.BitAnd && read_of(a, src, u.expr, name) {
+                n++;
+            }
+        },
+        If x => {
+            if read_of(a, src, x.cond, name) {
+                n++;
+            }
+        },
+        While x => {
+            if read_of(a, src, x.cond, name) {
+                n++;
+            }
+        },
+        Index x => {
+            if read_of(a, src, x.idx, name) {
+                n++;
+            }
+        },
+        Dot d => {
+            if len_name(a, src, d.name) && read_of(a, src, d.obj, name) {
+                n++;
+            }
+        },
+        Assign x => {
+            if param && x.lhs.n == 1 && x.rhs.n == 1 && x.op == htok::Kind.Assign && is_named(a, src, hast::at(a, x.lhs, 0), name) && self_slice(a, src, hast::at(a, x.rhs, 0), name) {
+                n += 2;
+            }
         },
         Call c => {
-            var recv = -1;
-            var callee = -1;
             match a.nodes[c.callee].e {
                 Ident q => {
-                    callee = q.name.tok;
+                    if q.name.parts == 1 && !q.name.global && c.trailing < 0 && c.tyargs.n == 0 {
+                        for i in 0..c.args.n {
+                            if read_of(a, src, hast::at(a, c.args, i), name) && only_called(g, a, src, f, q.name.tok) && used_only_by(g, a, src, q.name.tok, i, depth) {
+                                n++;
+                            }
+                        }
+                    }
                 },
                 Dot d => {
-                    recv = d.obj;
-                    callee = d.name;
+                    // (its length's Dot, counted above, is a method's name
+                    // here: a call that may write it)
+                    if len_name(a, src, d.name) && read_of(a, src, d.obj, name) {
+                        n--;
+                    }
                 },
                 _ => {},
             }
-            if (recv < 0 || !rooted_named(a, src, recv, nm)) && !any_named(a, src, c.args, nm) {
-                return true;
-            }
-            return callee >= 0 && c.trailing < 0 && plain_callee(g, a, src, callee);
         },
         _ => {},
     }
-    return true;
+    return n;
 }
 
-// Whether one of the expressions in l is a place rooted at a variable
-// named nm.
-fn any_named(a: hast::Ast&, src: const u8[:], l: hast::List, nm: const u8[:]) -> bool {
-    for i in 0..l.n {
-        if rooted_named(a, src, hast::at(a, l, i), nm) {
-            return true;
-        }
-    }
-    return false;
-}
-
-fn rooted_named(a: hast::Ast&, src: const u8[:], e: i64, nm: const u8[:]) -> bool {
-    let r = place_root(a, e);
-    if r < 0 {
-        return false;
-    }
-    match a.nodes[r].e {
-        Ident q => {
-            return q.name.parts == 1 && name_text(a, src, q.name.tok) == nm;
-        },
-        _ => {},
-    }
-    return false;
-}
-
-// Whether every function the name at tok may call is a top-level one,
-// not generic, with a body, no effects and no function parameters.
-fn plain_callee(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64) -> bool {
-    let nm = name_text(a, src, tok);
-    var found = false;
+// Whether parameter i of the one function the name at tok may call, a
+// top-level one with no effects, no function parameters and no result
+// holding a view, only reads what it is given (only_reads) or rebinds it
+// to a slice of itself.
+fn used_only_by(g: Prog&, a: hast::Ast&, src: const u8[:], tok: i64, i: i64, depth: i64) -> bool {
+    var u = -1;
     for f in 0..g.fns.len {
         let fi = g.fns[f];
-        if fi.name < 0 || name_text(a, src, fi.name) != nm {
-            continue;
+        if fi.name >= 0 && same_name(a, src, fi.name, tok) {
+            if u >= 0 {
+                return false;
+            }
+            u = f;
         }
-        if fi.outer >= 0 || fi.generic || fi.tmpl >= 0 || fi.blk >= 0 || fi.ext >= 0 || fi.nf != 0 || fi.decl < 0 || fi.demand {
-            return false;
-        }
-        let d = fn_decl_of(a, fi.decl);
-        if d.has_row || d.rows.n > 0 || d.generics.n > 0 {
-            return false;
-        }
-        found = true;
     }
-    return found;
+    if u < 0 {
+        return false;
+    }
+    let fi = g.fns[u];
+    if fi.outer >= 0 || fi.generic || fi.tmpl >= 0 || fi.blk >= 0 || fi.ext >= 0 || fi.nf != 0 || fi.decl < 0 || fi.demand || i >= fi.n {
+        return false;
+    }
+    let d = fn_decl_of(a, fi.decl);
+    if d.has_row || d.rows.n > 0 || d.generics.n > 0 || i >= d.params.n || d.body < 0 {
+        return false;
+    }
+    if fi.ret >= 0 {
+        let rt = settle(g, fi.ret);
+        if g.types[rt].k == TK.Ref || g.types[rt].k == TK.Opt || holds_view(g, rt) {
+            return false;
+        }
+    } else if d.has_rets || !gives_nothing(g, a, u, d.body) {
+        return false;
+    }
+    return only_reads(g, a, src, u, a.params[hast::at(a, d.params, i)].name, depth + 1);
+}
+
+// Whether function f, with no result written, gives none: its body b
+// has no value and returns none.
+fn gives_nothing(g: Prog&, a: hast::Ast&, f: i64, b: i64) -> bool {
+    match a.nodes[b].e {
+        Block x => {
+            if x.tail >= 0 {
+                return false;
+            }
+        },
+        _ => {
+            return false;
+        },
+    }
+    let lo = a.nodes[b].pos;
+    let hi = a.nodes[b].end;
+    let nlo, nhi = nodes_of(g, f);
+    for e in nlo..nhi {
+        if a.nodes[e].pos >= lo && a.nodes[e].end <= hi {
+            match a.nodes[e].e {
+                Return r => {
+                    if r.vals.n > 0 {
+                        return false;
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    return true;
 }
