@@ -19,8 +19,24 @@ prints `2`, and
 `honki/tests/functions/static_fn_param_variant_read_on_ok.honk` expects
 that of the same lend through a static function parameter. Branch
 honki-local-shapes widens for `Sh..&` lends to callees that write the
-local, and for read-only ones keeps main's verdict until this is
+local or may (through a payload bound by reference, or anything it
+cannot follow), and for read-only ones keeps main's verdict until this is
 answered.
+
+Overloading on the shape shows the same choice: here main prints `3 1`;
+read wide, `which(v)` takes the `Sh..` overload and it prints `3 2`.
+
+```honk
+import os;
+enum Sh { Dot, Line { n: i64 } }
+fn rd(s: Sh..&) -> i64 { return match s { Dot => 1, Line & l => l.n }; }
+fn which(s: Sh.Line) -> i64 { return 1; }
+fn which(s: const Sh..&) -> i64 { return 2; }
+program main(args: const u8[:][:]) / { Stdio, Foreign } {
+    var v = Sh.Line { n: 3 };
+    print(f"{rd(v)} {which(v)}");
+}
+```
 
 `docs/findings/variant-local-lent-only-to-read.md` asks this of a
 fixed-mode `E&` or `const E&`; this is the variable-mode case.

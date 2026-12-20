@@ -1,0 +1,616 @@
+// runtime-define: GS_STACK_RESERVE=68719476736
+// (Data stacks are reserved lazily, as honki/driver/main.honk has them, and
+// the two checkers' many fill the address space at 256 GB each.)
+// A smoke test of verify/correspond.honk: the five functions of
+// verify/demand/correspond.honk on eight small programs, each Seen printed,
+// and where the compiled runs and the reference disagree (observes, the
+// demand's spec fn as `honkc generate-fuzzers` writes it out to run: the
+// end, the code, the output, and what every sync point asks), or their
+// memory at a sync point does (image_owes, through correspond_window.honk).
+// A tool for whoever changes those functions, not a proof or an acceptance
+// test.
+// What of a program's memory was compared is on its RESULT line, for an
+// `ok` says nothing of the rest: `memory=P/N`, the sync points at which
+// every run's memory was compared with the reference's, of those where it
+// is owed (N/N: fully); `spent=` and `hidden=`, the globals and locals
+// that were not, the frame maps saying no more than that the code has no
+// use for them, or nothing; `untagged=` and `unsized=`, how many of those
+// for an enum's tag or an array's length the code no longer had.
+// `rerun=differs`: a program run again was not the same run, and its
+// memory=0/N. `test=` is what a FILE that is an acceptance test says of
+// honki's verdict and run: ok, differs (and then why, on a TEST line) or
+// none; agreeing says nothing of which side is right, nor that either is.
+// `skip` for the verdict: honki gives no run to compare, why on a SKIP line;
+// `NORESULT`: the harness could not run a build, or its run was out of fuel
+// before it had shown what honki's did, why on a NO RESULT line.
+// `bytes=differ`: a difference may be of bytes no value holds (unused,
+// below). `fuel=` is what honki's run used, and its limit; `ran=out`:
+// that was all of it, and what was compared is what it did until then, so an
+// `ok` is agreement so far and not on the run.
+//   make:  (in verify/) honkc generate-fuzzers correspond_evidence.honk -o fuzz_corr.honk --stdlib ../stdlib
+//   build: honkc build --admit --trust=unverified -O0 --stdlib stdlib verify/correspond_smoke.honk -o build/corr-smoke
+//   run:   build/corr-smoke [--quick] [FILE...] (--quick: reference, ir_run
+//          and x64_run only, a RESULT line per file: `syncs=differ` where two
+//          runs disagree in what their sync points ask alone; a FILE may be
+//          an acceptance test, and read files beside it: correspond_test.honk)
+//          build/corr-smoke --c [--honkc build/honkc] [--stdlib stdlib] [FILE...]
+//          (--c: the reference and c_run, honkc's C backend at each level
+//          (correspond_c.honk), compared through observes, on the eight
+//          programs or the files; a RESULT line each, its memory not compared;
+//          `build/corr-smoke --cc-wrap ...` is the C compiler c_run has honkc use)
+//   verify/correspond_memory.sh runs it on many and adds them up.
+import os;
+import honki from "../honki";
+import suite from "../honki/driver";
+import token from "../honki/demand";
+import honkc from "../honkc";
+import x64m from "../machine/x64";
+import .demand.correspond;
+import .correspond;
+import .correspond_c;
+import .correspond_fs;
+import .correspond_ref_img;
+import .correspond_test;
+import .correspond_window;
+import .fuzz_corr;
+
+let P_PRINT: const u8[:] = """
+import os;
+program main() / { Stdio, Foreign } {
+    print("hello");
+    Stdio::write_err("to stderr\n");
+    print(f"n = {6 * 7}");
+}
+""";
+
+let P_RESULT: const u8[:] = """
+import os;
+fn sq(x: i64) -> i64 {
+    return x * x;
+}
+program main() -> i64 / { Stdio, Foreign } {
+    print(f"sq {sq(5)}");
+    return sq(4) - 3;
+}
+""";
+
+let P_EXIT: const u8[:] = """
+import os;
+program main() -> i64 / { Stdio, Foreign } {
+    print("before exit");
+    exit(-3);
+    return 1;
+}
+""";
+
+let P_INDEX: const u8[:] = """
+import os;
+fn get(k: i64) -> i64 {
+    let a: i64[4] = [10, 20, 30, 40];
+    return a[k];
+}
+program main() -> i64 / { Stdio, Foreign } {
+    print("indexing");
+    return get(5);
+}
+""";
+
+let P_LOOP: const u8[:] = """
+import os;
+program main() -> i64 / { Stdio, Foreign } {
+    var acc: i64 = 0;
+    var i: i64 = 0;
+    while i < 10 {
+        acc += i * i;
+        i++;
+    }
+    print(f"acc {acc}");
+    return acc % 256;
+}
+""";
+
+let P_HANDLER: const u8[:] = """
+import os;
+capability Log {
+    fn emit(v: i64);
+}
+fn work(n: i64) / { Log } {
+    var i: i64 = 1;
+    while i <= n {
+        Log::emit(i * 10);
+        i++;
+    }
+}
+program main() -> i64 / { Stdio, Foreign } {
+    var total: i64 = 0;
+    with Log {
+        fn emit(v: i64) {
+            total += v;
+            print(f"emit {v}");
+        }
+    } {
+        work(3);
+    }
+    return total;
+}
+""";
+
+let P_ABORT: const u8[:] = """
+import os;
+program main() -> i64 / { Stdio, Foreign } {
+    print("about to abort");
+    Stdio::write_err("first\n");
+    abort("boom");
+    return 1;
+}
+""";
+
+let P_OVERFLOW: const u8[:] = """
+import os;
+fn grow(x: i8, d: i8) -> i8 {
+    return x + d;
+}
+program main() -> i64 / { Stdio, Foreign } {
+    print("adding");
+    return grow(100, 28);
+}
+""";
+
+fn end_name(e: corr::End) -> const u8[:] {
+    return match e {
+        Status => "Status",
+        Check => "Check",
+        Abort => "Abort",
+        Requires => "Requires",
+        Hole => "Hole",
+        Fuel => "Fuel",
+        Other => "Other",
+    };
+}
+
+let SHOWN: i64 = 100;   // the sync points of a run printed
+
+// s as one line: its end, code, and its two streams quoted.
+fn show(label: const u8[:], s: const corr::Seen&) / { Stdio } {
+    var o: u8[>..] = [];
+    var e: u8[>..] = [];
+    if s.outs >= 0 && s.outs <= s.trace.len {
+        o.append(s.trace[..s.outs]);
+        e.append(s.trace[s.outs..]);
+    }
+    var line: u8[>..] = [];
+    format(line, f"  {label}: {end_name(s.end)} {s.code} out=");
+    quote(o[..], line);
+    line.append(" err=");
+    quote(e[..], line);
+    line.append(" syncs=");
+    sync_text(s, line);
+    line.push('\n');
+    Stdio::write_out(line);
+}
+
+// s's sync points: w(rite), f(lush), a(tomic) with its operation (l or w),
+// its global's key, and the values it found and left, e(nd), or h<k> for
+// another Host member; the first SHOWN of them.
+fn sync_text(s: const corr::Seen&, out: u8[>..]&) {
+    for k in 0..s.syncs.len {
+        if k == SHOWN {
+            format(out, f"... ({s.syncs.len} in all)");
+            return;
+        }
+        let x = s.syncs[k];
+        if x.kind == corr::SYNC_HOST {
+            out.push('w');
+        } else if x.kind == corr::SYNC_HOST + 1 {
+            out.push('f');
+        } else if x.kind == corr::SYNC_ATOMIC {
+            out.push('a');
+            if x.ask + 25 <= s.asks.len {
+                let v: const u8[:] = s.asks[x.ask..x.ask + 25];
+                format(out, f"({if v[0] == 1 { "w" } else { "l" }} {word(v[1..9]) % 1000000} {word(v[9..17])} {word(v[17..25])})");
+            }
+        } else if x.kind == corr::SYNC_END {
+            out.push('e');
+        } else {
+            format(out, f"h{x.kind}");
+        }
+    }
+}
+
+// The 8 bytes b, the low first.
+fn word(b: const u8[:]) -> u64 {
+    var v: u64 = 0;
+    for k in 0..8 {
+        v |= (b[k] as u64) << (8 * k);
+    }
+    return v;
+}
+
+// t in double quotes, its newlines, quotes and backslashes escaped.
+fn quote(t: const u8[:], out: u8[>..]&) {
+    out.push('"');
+    for c in t {
+        if c == '\n' {
+            out.append("\\n");
+        } else if c == '"' || c == '\\' {
+            out.push('\\');
+            out.push(c);
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('"');
+}
+
+// Why the harness could not run s, "" if it did.
+fn limit_of(s: const corr::Seen&) -> const u8[:] {
+    if s.end != corr::End.Other {
+        return "";
+    }
+    let t: const u8[:] = s.trace[s.outs..];
+    for i in 0..t.len {
+        if i + corr::LIMIT.len <= t.len && t[i..i + corr::LIMIT.len] == corr::LIMIT {
+            return first_line(t[i..]);
+        }
+    }
+    return "";
+}
+
+// Whether c differs from r in the bytes of its output alone.
+fn bytes_differ(r: const corr::Seen&, c: const corr::Seen&) -> bool {
+    return r.end == c.end && r.code == c.code && r.outs == c.outs && r.trace.len == c.trace.len && r.trace[..] != c.trace[..];
+}
+
+fn holds(t: const u8[:], part: const u8[:]) -> bool {
+    for i in 0..t.len {
+        if i + part.len <= t.len && t[i..i + part.len] == part {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Notes whether c is a run r allows; where only the asks of their sync
+// points differ, in asks_bad too. Where the harness cannot run one of them
+// (LIMIT), or a compiled run c is out of its fuel and has not shown as
+// much, that is no mismatch, for what it would have shown is not known, but
+// no match either: it counts in spent.
+fn note_run(bad: i64&, asks_bad: i64&, spent: i64&, what: const u8[:], r: const corr::Seen&, c: const corr::Seen&) / { Stdio } {
+    let ok = corr::observes(r, c);
+    let limit = if limit_of(r).len > 0 {
+        limit_of(r)
+    } else {
+        limit_of(c)
+    };
+    if !ok && (limit.len > 0 || c.end == corr::End.Fuel) {
+        spent += 1;
+        Stdio::write_out(f"  NO RESULT: {what}: {if limit.len > 0 { limit } else { "the compiled run is out of its fuel" }}\n");
+        return;
+    }
+    note(bad, what, ok);
+    if !ok && r.end == c.end && r.code == c.code && r.outs == c.outs && r.trace[..] == c.trace[..] {
+        asks_bad += 1;
+        Stdio::write_out(f"  SYNCS DIFFER: {what}\n");
+    }
+}
+
+fn note(bad: i64&, what: const u8[:], ok: bool) / { Stdio } {
+    if !ok {
+        bad += 1;
+        Stdio::write_out(f"  DISAGREE: {what}\n");
+    }
+}
+
+// The five functions on src, and what --quick runs; the disagreements,
+// counted.
+fn case(label: const u8[:], src: const u8[:]) -> i64 / { Stdio, Foreign } {
+    Stdio::write_out(f"{label}:\n");
+    let acc = corr::accepted(src);
+    Stdio::write_out(f"  accepted: {acc}\n");
+    let r = corr::reference_asks(src);
+    show("reference", r);
+    var bad = 0;
+    var asks_bad = 0;
+    var spent = 0;
+    for level in 0..3 {
+        let i0 = corr::ir_run(src, level, false);
+        show(f"ir_run -O{level} unoptimized", i0);
+        let i1 = corr::ir_run(src, level, true);
+        show(f"ir_run -O{level} optimized", i1);
+        let x = corr::x64_run(src, level);
+        show(f"x64_run -O{level}", x);
+        let ci = corr::compiled(src, corr::Config { level: level, backend: corr::Backend.Ir });
+        let cx = corr::compiled(src, corr::Config { level: level, backend: corr::Backend.X64 });
+        note(bad, f"-O{level} compiled(Ir) is not ir_run(optimized)", corr::observes(i1, ci) && corr::observes(ci, i1));
+        note(bad, f"-O{level} compiled(X64) is not x64_run", corr::observes(x, cx) && corr::observes(cx, x));
+        if acc && r.end != corr::End.Other {
+            note_run(bad, asks_bad, spent, f"-O{level} lowers: reference owes ir_run(unoptimized)", r, i0);
+            note_run(bad, asks_bad, spent, f"-O{level} optimizes: ir_run(unoptimized) owes ir_run(optimized)", i0, i1);
+            note_run(bad, asks_bad, spent, f"-O{level} emits: ir_run(optimized) owes x64_run", i1, x);
+            note_run(bad, asks_bad, spent, f"-O{level} corresponds (Ir)", r, ci);
+            note_run(bad, asks_bad, spent, f"-O{level} corresponds (X64)", r, cx);
+        }
+    }
+    var p = corr::Program {};
+    corr::add_main(p, src);
+    return bad + spent + quick(label, "", p);
+}
+
+// The runs of src for the first window of m, which compares their memory:
+// the reference, then at each level ir_run unoptimized and optimized and
+// x64_run (compiled's two runs are these); what they show, compared. The
+// disagreements, and in asks_bad those in the asks alone; -1 where honki
+// gives src no run to compare. test: what the test whose text is `text`
+// says of honki's (TEST_*); spent: the comparisons a compiled run out of
+// fuel leaves open; fuel: what honki's run used of its own, and ran_out:
+// whether that was all; unused: whether a difference is in output bytes
+// alone and src reads bytes_of, so that it may be of bytes no value holds,
+// an enum's that its variant leaves unused, say (language §13).
+fn first_window(text: const u8[:], src: const corr::Program&, m: corr::Memory&, asks_bad: i64&, test: i64&, spent: i64&, fuel: i64&, ran_out: bool&, unused: bool&) -> i64 / { Stdio, Foreign } {
+    var rec = corr::MemRec {};
+    let r = corr::first_ref(src, m, rec);
+    show("reference", r);
+    var why: u8[>..] = [];
+    test = corr::against_test(text, rec.accepted, r, why);
+    if why.len > 0 {
+        Stdio::write_out(f"  TEST: {first_line(why[..])}\n");
+    }
+    fuel = rec.used;
+    ran_out = r.end == corr::End.Fuel;
+    if r.end == corr::End.Other {
+        var reason: u8[>..] = [];
+        for c in r.trace[r.outs..] {
+            reason.push(if c == '\n' {
+                ' '
+            } else {
+                c
+            });
+        }
+        Stdio::write_out(f"  SKIP: {rec.stop[..]}: {reason[..]}\n");
+        return -1;
+    }
+    var bad = 0;
+    for level in 0..3 {
+        let i0 = corr::run_build(src, m, 3 * level, r, rec);
+        show(f"ir_run -O{level} unoptimized", i0);
+        let i1 = corr::run_build(src, m, 3 * level + 1, r, rec);
+        show(f"ir_run -O{level} optimized", i1);
+        let x = corr::run_build(src, m, 3 * level + 2, r, rec);
+        show(f"x64_run -O{level}", x);
+        note_run(bad, asks_bad, spent, f"-O{level} lowers: reference owes ir_run(unoptimized)", r, i0);
+        note_run(bad, asks_bad, spent, f"-O{level} optimizes: ir_run(unoptimized) owes ir_run(optimized)", i0, i1);
+        note_run(bad, asks_bad, spent, f"-O{level} emits: ir_run(optimized) owes x64_run", i1, x);
+        note_run(bad, asks_bad, spent, f"-O{level} corresponds (X64)", r, x);
+        unused = unused || bytes_differ(r, i0) || bytes_differ(i0, i1) || bytes_differ(i1, x);
+    }
+    unused = unused && holds(corr::text_at(src, 0), "bytes_of");
+    corr::window_done(m, rec);
+    return bad;
+}
+
+fn first_line(t: const u8[:]) -> const u8[:] {
+    var n = 0;
+    while n < t.len && t[n] != '\n' {
+        n++;
+    }
+    return t[..n];
+}
+
+// The quick case (--quick) of src, the program of the file whose text is
+// `text`: the runs above, then their memory in the windows after the
+// first; a RESULT line ends it.
+fn quick(label: const u8[:], text: const u8[:], src: const corr::Program&) -> i64 / { Stdio, Foreign } {
+    Stdio::write_out(f"{label}:\n");
+    var m = corr::Memory {};
+    corr::every_mode(m);
+    var sync_bad = 0;
+    var test_says = corr::TEST_NONE;
+    var spent = 0;
+    var fuel = 0;
+    var ran_out = false;
+    var unused = false;
+    var bad = first_window(text, src, m, sync_bad, test_says, spent, fuel, ran_out, unused);
+    let test = if test_says == corr::TEST_OK {
+        "ok"
+    } else if test_says == corr::TEST_DIFFERS {
+        "differs"
+    } else {
+        "none"
+    };
+    if bad < 0 {
+        Stdio::write_out(f"RESULT {label} skip test={test} fuel={fuel}/{corr::REF_FUEL}\n");
+        return 0;
+    }
+    corr::other_windows(src, src, m);
+    Stdio::write_out(m.notes[..]);
+    if m.bad > 0 {
+        bad++;
+    }
+    var rerun = "same";
+    if m.reruns > 0 {
+        bad++;
+        rerun = "differs";
+        m.compared = 0;
+    }
+    let verdict = if bad > 0 {
+        "DISAGREE"
+    } else if spent > 0 {
+        "NORESULT"
+    } else {
+        "ok"
+    };
+    let syncs = if sync_bad == 0 {
+        "ok"
+    } else {
+        "differ"
+    };
+    Stdio::write_out(f"RESULT {label} {verdict} {bad} syncs={syncs} memory={m.compared}/{m.points} wrong={m.bad} spent={m.spent} hidden={m.hidden} untagged={m.untagged} unsized={m.unsized} windows={m.passes} rerun={rerun} test={test} fuel={fuel}/{corr::REF_FUEL} ran={if ran_out { "out" } else { "end" }} bytes={if unused { "differ" } else { "ok" }}\n");
+    return bad + spent;
+}
+
+// The text of the file at path, into out; false, said, where there is none.
+fn read(path: const u8[:], out: u8[>..]&) -> bool / { Stdio, Fs, Foreign } {
+    match Fs::read_file(path) {
+        Ok o => {
+            out.append(o.value);
+            return true;
+        },
+        Err e => {
+            Stdio::write_out(f"cannot read {path}\n");
+            return false;
+        },
+    }
+}
+
+// --c: each case's reference against c_run at each level; a RESULT line
+// each: `syncs=differ` where they disagree in what their sync points ask
+// alone, `test=` as --quick has it.
+fn c_case(label: const u8[:], text: const u8[:], p: const corr::Program&, honkc: const u8[:], stdlib: const u8[:]) -> i64 / { Os, Foreign } {
+    Stdio::write_out(f"{label}:\n");
+    var acc = false;
+    let r = corr::reference_program(p, acc);
+    Stdio::write_out(f"  accepted: {acc}\n");
+    show("reference", r);
+    var why: u8[>..] = [];
+    let says = corr::against_test(text, acc, r, why);
+    if why.len > 0 {
+        Stdio::write_out(f"  TEST: {first_line(why[..])}\n");
+    }
+    let test = if says == corr::TEST_OK {
+        "ok"
+    } else if says == corr::TEST_DIFFERS {
+        "differs"
+    } else {
+        "none"
+    };
+    if !acc || r.end == corr::End.Other {
+        Stdio::write_out(f"  SKIP: {first_line(r.trace[r.outs..])}\n");
+        Stdio::write_out(f"RESULT {label} skip test={test} backend=c\n");
+        return 0;
+    }
+    var bad = 0;
+    var asks_bad = 0;
+    var spent = 0;
+    for level in 0..3 {
+        let c = corr::c_run_with(p, level, honkc, stdlib);
+        show(f"c_run -O{level}", c);
+        note_run(bad, asks_bad, spent, f"-O{level} corresponds (C)", r, c);
+    }
+    let verdict = if bad > 0 {
+        "DISAGREE"
+    } else if spent > 0 {
+        "NORESULT"
+    } else {
+        "ok"
+    };
+    Stdio::write_out(f"RESULT {label} {verdict} {bad} syncs={if asks_bad == 0 { "ok" } else { "differ" }} test={test} backend=c\n");
+    return bad + spent;
+}
+
+// --c [--honkc PATH] [--stdlib PATH] [FILE...]: c_case on each file, or
+// on the eight programs.
+fn c_main(args: const u8[:][:]) -> i64 / { Os, Foreign } {
+    var honkc: u8[>..] = [];
+    honkc.append(corr::C_HONKC);
+    var stdlib: u8[>..] = [];
+    stdlib.append(corr::C_STDLIB);
+    var i = 2;
+    while i + 1 < args.len && (args[i] == "--honkc" || args[i] == "--stdlib") {
+        if args[i] == "--honkc" {
+            honkc.clear();
+            honkc.append(args[i + 1]);
+        } else {
+            stdlib.clear();
+            stdlib.append(args[i + 1]);
+        }
+        i += 2;
+    }
+    var bad = 0;
+    if i < args.len {
+        while i < args.len {
+            var src: u8[>..] = [];
+            if !read(args[i], src) {
+                return 2;
+            }
+            var p = corr::Program {};
+            corr::add_test(p, args[i], src[..]);
+            bad += c_case(args[i], src[..], p, honkc[..], stdlib[..]);
+            i++;
+        }
+    } else {
+        let cases: const u8[:][2][8] = [
+            ["print to stdout and stderr", P_PRINT],
+            ["a nonzero result", P_RESULT],
+            ["exit(-3)", P_EXIT],
+            ["an index out of bounds", P_INDEX],
+            ["an i8 overflow", P_OVERFLOW],
+            ["an abort", P_ABORT],
+            ["a loop", P_LOOP],
+            ["a user capability with a handler", P_HANDLER],
+        ];
+        for c in cases {
+            var p = corr::Program {};
+            corr::add_main(p, c[1]);
+            bad += c_case(c[0], "", p, honkc[..], stdlib[..]);
+        }
+    }
+    Stdio::write_out(f"correspond_smoke: {bad} disagreements\n");
+    return if bad == 0 {
+        0
+    } else {
+        1
+    };
+}
+
+program main(args: const u8[:][:]) -> i64 / { Os, Foreign } stack(1 << 36) {
+    if args.len > 1 && args[1] == "--cc-wrap" {
+        return corr::cc_wrap(args);
+    }
+    if args.len > 1 && args[1] == "--c" {
+        return c_main(args);
+    }
+    var bad = 0;
+    // (With files named, each is the case instead: a fuzzer's failing
+    // sample, say.)
+    if args.len > 1 {
+        let fast = args[1] == "--quick";
+        let first = if fast {
+            2
+        } else {
+            1
+        };
+        for i in first..args.len {
+            var src: u8[>..] = [];
+            if !read(args[i], src) {
+                return 2;
+            }
+            if !fast {
+                bad += case(args[i], src[..]);
+                continue;
+            }
+            var p = corr::Program {};
+            corr::add_test(p, args[i], src[..]);
+            bad += quick(args[i], src[..], p);
+        }
+        Stdio::write_out(f"correspond_smoke: {bad} disagreements\n");
+        return if bad == 0 {
+            0
+        } else {
+            1
+        };
+    }
+    bad += case("print to stdout and stderr", P_PRINT);
+    bad += case("a nonzero result", P_RESULT);
+    bad += case("exit(-3)", P_EXIT);
+    bad += case("an index out of bounds", P_INDEX);
+    bad += case("an i8 overflow", P_OVERFLOW);
+    bad += case("an abort", P_ABORT);
+    bad += case("a loop", P_LOOP);
+    bad += case("a user capability with a handler", P_HANDLER);
+    Stdio::write_out(f"correspond_smoke: {bad} disagreements\n");
+    return if bad == 0 {
+        0
+    } else {
+        1
+    };
+}

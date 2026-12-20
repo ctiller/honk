@@ -12,10 +12,138 @@ import .scan;
 import .layout;
 import .evidence;
 
+// The byte offset of line l in src, given each line's starting offset, or -1.
+// Columns in core::Line count Unicode scalar values (honkc/front/p0_lex.honk).
+fn line_offset(starts: const i64[:], src: const u8[:], l: core::Line) -> i64 {
+    guard l.line >= 1 && l.line <= starts.len && l.col >= 1 else {
+        return -1;
+    }
+    var pos = starts[l.line - 1];
+    var col = 1;
+    while col < l.col && pos < src.len && src[pos] != '\n' {
+        pos++;
+        while pos < src.len && (src[pos] & 0xC0) == 0x80 {
+            pos++;
+        }
+        col++;
+    }
+    return if col == l.col && pos < src.len {
+        pos
+    } else {
+        -1
+    };
+}
+
+// Whether a parsed Block starting at bpos holds source statements directly:
+// either a `{ ... }` block or a `guard` remainder block (p0_stmt_2.honk).
+fn is_stmt_block(src: const u8[:], bpos: i64) -> bool {
+    guard bpos >= 0 && bpos < src.len else {
+        return false;
+    }
+    if src[bpos] == '{' {
+        return true;
+    }
+    return bpos + 5 <= src.len && src[bpos..bpos + 5] == "guard";
+}
+
+// The leftmost sub-expression of node id.
+fn leftmost(id: i64) -> i64 {
+    var cur = id;
+    while cur >= 0 {
+        match core::node_kind(cur) {
+            ProofBy x => {
+                cur = x.expr;
+            },
+            Binary x => {
+                cur = x.lhs;
+            },
+            AsCast x => {
+                cur = x.expr;
+            },
+            Dot x => {
+                cur = x.obj;
+            },
+            Index x => {
+                cur = x.obj;
+            },
+            SliceExpr x => {
+                cur = x.obj;
+            },
+            Call x => {
+                cur = x.callee;
+            },
+            RangeExpr x => {
+                cur = x.lo;
+            },
+            Assign x => {
+                cur = x.lhs;
+            },
+            IncDec x => {
+                cur = x.lhs;
+            },
+            _ => {
+                return cur;
+            },
+        }
+    }
+    return -1;
+}
+
+// Records the `{` byte offset of statement sid if it begins with a block
+// expression inside a real `{ ... }` block starting at bpos.
+fn note_block_stmt(starts: const i64[:], src: const u8[:], bpos: i64, sid: i64, out: i64[>..]&) {
+    let head = leftmost(sid);
+    guard head >= 0 else {
+        return;
+    }
+    let is_block = match core::node_kind(head) {
+        Block _ => true,
+        _ => false,
+    };
+    guard is_block else {
+        return;
+    }
+    let pos = line_offset(starts, src, core::node_line(head));
+    if pos > bpos && src[pos] == '{' {
+        out.push(pos);
+    }
+}
+
+// Appends to out the `{` byte offsets of block expressions that begin a
+// statement or tail inside a parsed `{ ... }` block.
+fn collect_block_stmts(src: const u8[:], out: i64[>..]&) {
+    var starts: i64[>..] = [0];
+    for i in 0..src.len {
+        if src[i] == '\n' {
+            starts.push(i + 1);
+        }
+    }
+    let n = core::Core::nodes().len;
+    for id in 0..n {
+        match core::node_kind(id) {
+            Block b => {
+                let bpos = line_offset(starts, src, core::node_line(id));
+                if !is_stmt_block(src, bpos) {
+                    continue;
+                }
+                let m = core::len(b.stmts);
+                for i in 0..m {
+                    note_block_stmt(starts, src, bpos, core::at(b.stmts, i), out);
+                }
+                if b.tail >= 0 {
+                    note_block_stmt(starts, src, bpos, b.tail, out);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
 // The offset of src's body, past any byte-order mark and frontmatter, or -1
 // with honkc's first diagnostic on it appended to err (tools §7.2); appends
-// the byte offsets of its `usestmt` `use` tokens (§14.1) to uses.
-fn body_start(path: const u8[:], src: const u8[:], uses: i64[>..]&, err: u8[>..]&) -> i64 {
+// the byte offsets of its `usestmt` `use` tokens (§14.1) to uses and the
+// `{` byte offsets of standalone block statements to block_stmts.
+fn body_start(path: const u8[:], src: const u8[:], uses: i64[>..]&, block_stmts: i64[>..]&, err: u8[>..]&) -> i64 {
     return with core::Own(core::State {}) {
         core::ast_init();
         let fm, ferr = load::split_frontmatter(src);
@@ -35,6 +163,8 @@ fn body_start(path: const u8[:], src: const u8[:], uses: i64[>..]&, err: u8[>..]
                 format(err, f"{path}: error: the file does not parse\n");
             }
             start = -1;
+        } else {
+            collect_block_stmts(src, block_stmts);
         }
         start
     };
@@ -101,7 +231,8 @@ fn same(src: const u8[:], a: const Elem[:], out: const u8[:], b: const Elem[:]) 
 // honkfmt, which canonical_total says never happens.
 fn canonical(path: const u8[:], src: const u8[:], out: u8[>..]&, err: u8[>..]&) -> i64 {
     var uses: i64[>..] = [];
-    let start = body_start(path, src, uses, err);
+    var block_stmts: i64[>..] = [];
+    let start = body_start(path, src, uses, block_stmts, err);
     guard start >= 0 else {
         return REJECTED;
     }
@@ -112,7 +243,7 @@ fn canonical(path: const u8[:], src: const u8[:], out: u8[>..]&, err: u8[>..]&) 
         return REJECTED;
     }
     out.append(src[0..start]);
-    layout(src, es, uses, out);
+    layout(src, es, uses, block_stmts, out);
     var again: Elem[>..] = [];
     let ok2, bad2 = scan(out, start, again);
     if !ok2 || !same(src, es, out, again) {

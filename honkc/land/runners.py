@@ -89,6 +89,9 @@ RUNNERS = {
     "honkc/front/testdata/source_spans/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/front/testdata/spec_twin_loops/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
     "honkc/le/testdata/global_initializers/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
@@ -101,6 +104,9 @@ RUNNERS = {
         ["--honkc", "{honkc}", "--backend", "x64"],
         ["--honkc", "{honkc}", "--backend", "c"],
         ["--honkc", "{honkc}", "--backend", "ir"],
+    ],
+    "honkc/le/testdata/member_restatements/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
     ],
     "honkc/le/testdata/overload_rows/run.py": [
         ["--honkc", "{honkc}"],
@@ -239,6 +245,9 @@ RUNNERS = {
     ],
     "honkc/tc/testdata/owner_relay/run.py": [
         ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/restated_types/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
     ],
     "honkc/tc/testdata/scalar_ref_holders/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],

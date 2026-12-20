@@ -1,0 +1,679 @@
+// x64_run's machine (verify/demand/correspond.honk): the x86-64 code be/x64
+// makes of the natively lowered module (as `honkc run --backend x64`,
+// driver/stage_x64.honk: SpillPlain at -O0, Ion above), linked in memory
+// (x64_link.honk link_obj) and run on the machine model (machine/x64)
+// from gs_main.
+//
+// The machine model performs no system call: a call of a function the
+// object leaves undefined stops it (Halt.ExternCall), and this file
+// serves the call as the C runtime and x64's glue would, over the
+// machine's memory and registers (SysV: integer arguments in rdi, rsi,
+// rdx, rcx, r8, r9 and then the stack, floating ones in xmm0..7; the
+// result in rax or xmm0), and returns to the caller. Served: the writes
+// to standard output and error, formatting, the memory functions, the
+// data stacks (gs_ir_dstack maps them), the arguments, an empty standard
+// input, exit, atomics, fmod, fmodf, the float conversions (gs_ir_f2iwrap
+// and the checked ones), the stack check, every failure the runtime
+// reports, and `with Check` and `with Abort` regions with their catch
+// frames, handler and defer thunks and unwinding
+// (correspond_x64_catch.honk: gs_catch_push, _setjmp, gs_catch_depth,
+// gs_catch_end, gs_check_top_get/set, gs_catch_set_handler,
+// gs_defer_push/pop, gs_caught_*, and a failure's jump to its frame). A
+// failure no frame takes ends the run with status 70: an unhandled
+// Check, by the kind the call names, whose report is left out of the
+// trace, or an Abort, whose `honk runtime error: `, message and newline
+// are kept (language §9.3); stack(n) budgets (gs_on_stack,
+// correspond_x64_stk.honk); and the helpers that need no system call
+// (correspond_x64_rt.honk: spec code's exact numbers, libm, the bit
+// helpers, std's slice pools, find_any and find_pair, gs_fmt_quoted,
+// os.trim_memory, and os.env, which finds no variable as NoEnv). Not
+// served (Other, with LIMIT): threads, queues but for making them, and the
+// file system. The clocks and random seeds
+// are the script's (correspond_sync.honk script_serve).
+//
+// A served call leaves the registers, flags and stack below the return
+// address it may clobber (SysV) poisoned (clobber), so that code that
+// keeps a value in one across a call shows it.
+//
+// Its parameters, the machine's and not the native build's: each data
+// stack is DSTK_BYTES with a guard gap after it, the native stack
+// NSTK_BYTES with gs_main_stack_limit NSTK_SLACK above its bottom, and
+// a run has M_FUEL instructions.
+namespace corr;
+import os;
+import binary;
+import honkc from "../honkc";
+import honkc.be.types;
+import honkc.core.core;
+import honkc.demand.be_ir;
+import honkc.demand.be_obj;
+import honkc.demand.be_x64_isel;
+import honkc.be.ir.ir;
+import honkc.be.ir.named;
+import honkc.be.obj.obj;
+import honkc.be.x64.emit_obj;
+import honkc.be.x64.vcode_interp;
+import honkc.be.lower.lower;
+import honkc.be.lower.host;
+import honkc.be.lower.host_2;
+import x64m from "../machine/x64";
+import .x64_link;
+import .demand.correspond;
+import .correspond_ir;
+import .correspond_x64_catch;
+import .correspond_x64_stk;
+import .correspond_x64_rt;
+import .correspond_x64_abi;
+import .correspond_x64_img;
+import .correspond_sync;
+import .correspond_cimg;
+
+// Starts why a run is Other where the harness stopped it and not the
+// program or its code: no outcome of the program's, so no disagreement.
+let LIMIT: const u8[:] = "harness limit: ";
+
+let DSTK_BYTES: i64 = 256 << 20;   // as the IR interpreter's (correspond.honk IR_STACK)
+let NSTK_BASE: u64 = 0x10000000;
+let NSTK_BYTES: i64 = 8 << 20;   // the host target's native stack (language §10.4)
+let NSTK_SLACK: u64 = 0x10000;
+let DSTK_AT: u64 = 0x40000000;
+let M_FUEL: i64 = 10000000000;   // (some tests run more than 2 * 10^9 at -O0)
+
+// The machine's state beside x64m's: the streams, the data stacks' next
+// address, and how the run ended.
+root struct MHost {
+    out: u8[>..] = [],
+    err: u8[>..] = [],
+    next_dstk: u64 = DSTK_AT,
+    ended: bool = false,
+    status: i64 = 0,
+    kind: i64 = -1,   // a failure's: its Check kind (CK_*), 0 for an Abort; -1 for none
+    amsg: u8[>..] = [],   // an Abort's message
+    cmsg: u8[>..] = [],   // cmsg[cfrom..]: the message the last failed Check's caller passed (correspond_ir.honk caller_msg)
+    cfrom: i64 = 0,
+    other: u8[>..] = [],   // why the run is Other ("" if not)
+    // The runtime's thread-local catch state (catch.rs) and the
+    // harness's (correspond_x64_catch.honk).
+    frames: CFrame[>..] = [],
+    ncatch: i64 = 0,
+    check_top: i64 = -1,
+    defers: DFrame[>..] = [],
+    ndefer: i64 = 0,
+    unwinding: bool = false,
+    floor: i64 = 0,
+    tasks: UTask[>..] = [],   // the unwinds under way: the first ntask
+    ntask: i64 = 0,
+    fkind: i64 = 0,   // gs_fail_kind and gs_fail_args
+    fargs: i64[3] = [0, 0, 0],
+    caught: u8[>..] = [],   // the texts caught; the last at caught_from
+    caught_from: i64 = 0,
+    caught_n: i64 = 0,
+    caught_k: i64 = 0,
+    caught_fail_k: i64 = 0,
+    caught_a: i64[3] = [0, 0, 0],
+    arena_next: u64 = ARENA_AT,
+    arena_end: u64 = ARENA_AT,
+    ret_rip: u64 = 0,   // THUNK_RET: where a thunk returns to
+    jumped: bool = false,   // the registers were set otherwise: the call does not return
+    double: bool = false,   // a failure in an unwind went past its floor
+    // The stack limit, the address of gs_main_stack_limit's word (0 if the
+    // image has none), and gs_on_stack's stacks (correspond_x64_stk.honk):
+    // ONST_RET, those entered, where the next is mapped, and per depth its
+    // mapping, the stack pointer and the limit before it.
+    limit: u64 = 0,
+    limit_at: u64 = 0,
+    onst_rip: u64 = 0,
+    nonst: i64 = 0,
+    next_onst: u64 = ONST_AT,
+    os_at: u64[>..] = [],
+    os_len: u64[>..] = [],
+    os_sp: u64[>..] = [],
+    os_limit: u64[>..] = [],
+    os_low: u64[>..] = [],   // and the lowest of it mapped
+    // The data stacks (correspond_x64_stk.honk ds_grow): each one's bounds
+    // and how far it is mapped, and the bytes mapped in all.
+    ds_lo: u64[>..] = [],
+    ds_end: u64[>..] = [],
+    ds_top: u64[>..] = [],
+    ds_mapped: u64 = 0,   // the stack(n) stacks' too
+    queues: u64 = 0,   // queues made (gs_qinit)
+    // What is under the runtime's own frames (correspond_cimg.honk Under),
+    // innermost last (the first nunder), and of each the gs_on_stack stack
+    // (its depth) or the unwind (-1 less its place in tasks) it is for.
+    under: Under[>..] = [],
+    under_of: i64[>..] = [],
+    nunder: i64 = 0,
+}
+
+// The byte at addr (false where it is not mapped readable).
+fn mrd(m: x64m::Machine&, addr: u64) -> u8, bool {
+    let b, ok = x64m::read_byte(m, addr, x64m::PERM_R);
+    if !ok {
+        m.halt = x64m::Halt.Running;
+    }
+    return b, ok;
+}
+
+fn mwr(m: x64m::Machine&, addr: u64, b: u8) -> bool {
+    let ok = x64m::write_byte(m, addr, b);
+    if !ok {
+        m.halt = x64m::Halt.Running;
+    }
+    return ok;
+}
+
+fn mbytes(m: x64m::Machine&, addr: u64, n: i64, out: u8[>..]&) -> bool {
+    for i in 0..n {
+        let b, ok = mrd(m, addr + (i as! u64));
+        if !ok {
+            return false;
+        }
+        out.push(b);
+    }
+    return true;
+}
+
+fn mput(m: x64m::Machine&, addr: u64, t: const u8[:]) -> bool {
+    for i in 0..t.len {
+        if !mwr(m, addr + (i as! u64), t[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn mword(m: x64m::Machine&, addr: u64) -> u64, bool {
+    var v: u64 = 0;
+    for k in 0..8 {
+        let b, ok = mrd(m, addr + (k as! u64));
+        if !ok {
+            return 0, false;
+        }
+        v |= (b as u64) << ((8 * k) as! u64);
+    }
+    return v, true;
+}
+
+fn mset_word(m: x64m::Machine&, addr: u64, v: u64) -> bool {
+    for k in 0..8 {
+        if !mwr(m, addr + (k as! u64), ((v >> ((8 * k) as! u64)) & 255) as! u8) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A failure the runtime reports (gs_fail, be/lower host.honk fail_msg),
+// status 70: a Check of kind k (CK_*, which be/lower's GS_FAIL_KIND
+// numbers the same) or, k = 0, an Abort with message msg.
+fn mfail(h: MHost&, k: i64, msg: const u8[:]) {
+    h.kind = k;
+    h.amsg.append(msg);
+    h.ended = true;
+    h.status = lower::EXIT_RUNTIME_ERROR;
+}
+
+// text appended to the u8[>..] whose header {base, len} is at hdr, its
+// bytes at the top of the data stack whose top is at stk (gs_os_arg's).
+fn mappend(m: x64m::Machine&, h: MHost&, hdr: u64, stk: u64, text: const u8[:]) {
+    let top, ok = mword(m, stk);
+    let len, ok2 = mword(m, hdr + 8);
+    if !ok || !ok2 || !mput(m, top, text) || !mset_word(m, stk, top + (text.len as! u64)) || !mset_word(m, hdr + 8, len + (text.len as! u64)) {
+        h.other.append("an appended text out of memory");
+    }
+}
+
+// Reserves n bytes of data stacks of stride bytes each, a guard after
+// each stack's first stride - gap bytes (gs_ir_dstack): their address.
+// Their bytes are mapped as the run reaches them (ds_grow).
+fn map_dstacks(m: x64m::Machine&, h: MHost&, n: i64, stride: i64, gap: i64) -> u64 {
+    let base = h.next_dstk;
+    if n <= 0 || stride <= gap || h.next_dstk + (n as! u64) > ONST_AT {
+        h.other.append(f"{LIMIT}data stacks of {n} bytes");
+        return 0;
+    }
+    var at = 0;
+    while at + stride <= n {
+        ds_reserve(m, h, base + (at as! u64), (stride - gap) as! u64);
+        x64m::map_guard(m, base + ((at + stride - gap) as! u64), gap as! u64);
+        at += stride;
+    }
+    h.next_dstk = base + (n as! u64) + 0x100000;
+    return base;
+}
+
+fn sx(v: u64) -> i64 {
+    return v as! i64;
+}
+
+// Serves the call of runtime function name on a (its arguments' bits): its
+// result to r, false when the run cannot go on (h.ended or h.other).
+fn mserve(m: x64m::Machine&, h: MHost&, name: const u8[:], a: const u64[:], r: u64&) -> bool {
+    if name == "gs_out_bytes" || name == "gs_os_write_stdout" || name == "gs_err_bytes" || name == "gs_os_write_stderr" {
+        let to_out = name == "gs_out_bytes" || name == "gs_os_write_stdout";
+        let n = sx(a[1]);
+        if n > 0 {
+            var t: u8[>..] = [];
+            if !mbytes(m, a[0], n, t) {
+                h.other.append("output out of memory");
+                return false;
+            }
+            if to_out {
+                h.out.append(t);
+            } else {
+                h.err.append(t);
+            }
+        }
+        return true;
+    }
+    if name == "gs_os_flush_stdout" || name == "gs_ir_track_stacks" || name == "gs_atomic_written" {
+        return true;
+    }
+    if name == "gs_qinit" {
+        // A queue made, whose word names it (the other queue calls are no
+        // part of a run honki defines).
+        h.queues += 1;
+        if !x64m::write_mem(m, a[0], 8, h.queues) {
+            h.other.append("a queue out of memory");
+            return false;
+        }
+        return true;
+    }
+    if name == "gs_fmt_i64" || name == "gs_fmt_u64" || name == "gs_fmt_bool" || name == "gs_fmt_f64" || name == "gs_fmt_f32" {
+        var t: u8[>..] = [];
+        if name == "gs_fmt_i64" {
+            format(t, f"{sx(a[1])}");
+        } else if name == "gs_fmt_u64" {
+            format(t, f"{a[1]}");
+        } else if name == "gs_fmt_bool" {
+            t.append(if (a[1] & 255) != 0 {
+                "true"
+            } else {
+                "false"
+            });
+        } else {
+            lower::float_text(a[1], name == "gs_fmt_f32", t);
+        }
+        if !mput(m, a[0], t) {
+            h.other.append("text out of memory");
+            return false;
+        }
+        r = t.len as! u64;
+        return true;
+    }
+    if name == "gs_ir_memcpy" || name == "gs_ir_memmove" {
+        let n = sx(a[2]);
+        if n > 0 {
+            ds_cover(m, h, a[0], n);
+            ds_cover(m, h, a[1], n);
+            var t: u8[>..] = [];
+            if !mbytes(m, a[1], n, t) || !mput(m, a[0], t) {
+                h.other.append("memcpy out of memory");
+                return false;
+            }
+        }
+        r = a[0];
+        return true;
+    }
+    if name == "gs_ir_memset" {
+        ds_cover(m, h, a[0], sx(a[2]));
+        for i in 0..sx(a[2]) {
+            if !mwr(m, a[0] + (i as! u64), (a[1] & 255) as! u8) {
+                h.other.append("memset out of memory");
+                return false;
+            }
+        }
+        r = a[0];
+        return true;
+    }
+    if name == "gs_ir_memeq" {
+        let n = sx(a[2]);
+        var x: u8[>..] = [];
+        var y: u8[>..] = [];
+        if n > 0 && (!mbytes(m, a[0], n, x) || !mbytes(m, a[1], n, y)) {
+            h.other.append("memeq out of memory");
+            return false;
+        }
+        r = if x[..] == y[..] {
+            1
+        } else {
+            0
+        };
+        return true;
+    }
+    if name == "gs_on_stack" {
+        return on_stack(m, h, a);
+    }
+    if name == "gs_ir_atomic_load" || name == "gs_ir_atomic_cas" {
+        // x64's glue (driver/stage_x64.honk): n bytes at a[0], n 1, 2, 4 or else 8.
+        let n = if a[1] == 1 || a[1] == 2 || a[1] == 4 {
+            a[1] as! i64
+        } else {
+            8
+        };
+        let x, ok = x64m::read_mem(m, a[0], n);
+        if !ok {
+            h.other.append("an atomic out of memory");
+            return false;
+        }
+        if name == "gs_ir_atomic_load" {
+            r = x;
+            return true;
+        }
+        let mask: u64 = if n == 8 {
+            0xffffffffffffffff
+        } else {
+            ((1 as u64) << ((8 * n) as! u64)) - 1
+        };
+        r = 0;
+        if x == a[2] & mask {
+            if !x64m::write_mem(m, a[0], n, a[3] & mask) {
+                h.other.append("an atomic out of memory");
+                return false;
+            }
+            r = 1;
+        }
+        return true;
+    }
+    if name == "gs_ir_f2iwrap" {
+        r = lower::f2iwrap(lower::f64_at(a[0])) as! u64;
+        return true;
+    }
+    if name == "fmod" {
+        r = binary::bits_of_f64(lower::f64_at(a[0]) % lower::f64_at(a[1]));
+        return true;
+    }
+    if name == "fmodf" {
+        r = binary::bits_of_f32(binary::f32_of_bits(a[0] as! u32) % binary::f32_of_bits(a[1] as! u32));
+        return true;
+    }
+    if name == "gs_ir_dstack" {
+        r = map_dstacks(m, h, sx(a[0]), sx(a[1]), sx(a[2]));
+        return h.other.len == 0;
+    }
+    if name == "gs_ir_regions" {
+        r = 0;
+        return true;
+    }
+    if name == "gs_exit" || name == "gs_os_exit" {
+        h.ended = true;
+        h.status = sx(a[0]) & 255;
+        return false;
+    }
+    if name == "gs_os_arg_count" {
+        r = 1;
+        return true;
+    }
+    if name == "gs_os_arg" {
+        if a[0] == 0 {
+            mappend(m, h, a[1], a[2], PROGRAM_NAME);
+        }
+        return h.other.len == 0;
+    }
+    if name == "gs_os_read_line" || name == "gs_os_read_stdin_max" {
+        r = 0;
+        return true;
+    }
+    if name == "gs_os_read_stdin" {
+        r = 1;
+        return true;
+    }
+    if catch_name(name) {
+        return mcatch_serve(m, h, name, a, r);
+    }
+    return mfail_serve(m, h, name, a, r);
+}
+
+// The undefined symbols' names, by stub (img.ext_syms).
+fn ext_names(o: const obj::Obj&, img: const verify::LinkedImage&, out: u8[>..]&, ends: i64[>..]&) {
+    for s in img.ext_syms {
+        let sy = o.syms[s];
+        out.append(o.names[sy.name..sy.name + sy.name_len]);
+        ends.push(out.len);
+    }
+}
+
+// The address of data object d in the image (-1 as u64 if it has none).
+fn data_addr(o: const obj::Obj&, img: const verify::LinkedImage&, d: i64) -> u64 / { ir::Ir } {
+    let nm = ir::name_of(ir::Ir::datas()[d].name);
+    for s in 0..o.syms.len {
+        let y = o.syms[s];
+        if y.sec >= 0 && !y.is_section && o.names[y.name..y.name + y.name_len] == nm {
+            return img.sym_addr[s];
+        }
+    }
+    return 0xffffffffffffff00;
+}
+
+// Runs gs_main of the linked image (of the module xm) on the machine.
+fn machine_run(o: const obj::Obj&, xm: const x64::Module&, img: const verify::LinkedImage&, gs_main: i64, sy: Syncs&) -> Seen / { ir::Ir, core::Core } {
+    var h = MHost {};
+    var m = x64m::Machine {};
+    let s = machine_go(m, h, o, xm, img, gs_main, sy);
+    end_point(sy);
+    x64_shot(sy, m, h, xm, img, false);
+    return s;
+}
+
+fn machine_go(m: x64m::Machine&, h: MHost&, o: const obj::Obj&, xm: const x64::Module&, img: const verify::LinkedImage&, gs_main: i64,
+    sy: Syncs&) -> Seen / { ir::Ir, core::Core } {
+    var xs = lower::XState {};
+    h.ret_rip = img.ext_hi;
+    h.onst_rip = img.ext_hi + 16;
+    h.limit = NSTK_BASE + NSTK_SLACK;
+    if img.text.len as! u64 > verify::LINK_DATA_BASE - verify::LINK_TEXT_BASE || img.data.len as! u64 > verify::LINK_GOT_BASE - verify::LINK_DATA_BASE
+        || img.got.len as! u64 > verify::LINK_EXT_BASE - verify::LINK_GOT_BASE || img.tbss_size > verify::LINK_TLS_SIZE / 2 {
+        return ir_other(h.out, h.err, f"{LIMIT}the image does not fit the machine's layout");
+    }
+    var names: u8[>..] = [];
+    var ends: i64[>..] = [];
+    ext_names(o, img, names, ends);
+    m.rip = img.func_addr[gs_main];
+    m.rflags = x64m::RFLAGS_FIXED;
+    m.halt = x64m::Halt.Running;
+    m.fuel = M_FUEL;
+    m.stop_rip = verify::LINK_HALT_RIP;
+    m.extern_lo = img.ext_lo;
+    // Two stubs more, past the image's: THUNK_RET (correspond_x64_catch.honk)
+    // and ONST_RET (correspond_x64_stk.honk).
+    m.extern_hi = img.ext_hi + 32;
+    let empty: u8[0] = [];
+    if img.text.len > 0 {
+        x64m::map_region(m, verify::LINK_TEXT_BASE, img.text.len as! u64, x64m::PERM_RX, img.text[..], true);
+    }
+    if img.data.len > 0 {
+        x64m::map_region(m, verify::LINK_DATA_BASE, img.data.len as! u64, x64m::PERM_RW, img.data[..], true);
+    }
+    if img.got.len > 0 {
+        x64m::map_region(m, verify::LINK_GOT_BASE, img.got.len as! u64, x64m::PERM_R, img.got[..], true);
+    }
+    // The stubs are data too: an undefined data symbol (the runtime's
+    // gs_main_stack_limit) is read at its stub's address.
+    if img.ext_hi > img.ext_lo {
+        x64m::map_region(m, img.ext_lo, img.ext_hi - img.ext_lo, x64m::PERM_RW, empty[..], true);
+    }
+    x64m::map_region(m, NSTK_BASE, NSTK_BYTES as! u64, x64m::PERM_RW, empty[..], true);
+    x64m::map_region(m, verify::LINK_TLS_BASE, verify::LINK_TLS_SIZE, x64m::PERM_RW, empty[..], true);
+    m.fs_base = img.fs_base;
+    let _ = x64m::write_mem(m, img.fs_base, 8, img.fs_base);
+    var start = 0;
+    for i in 0..ends.len {
+        if names[start..ends[i]] == "gs_main_stack_limit" {
+            h.limit_at = img.ext_lo + ((16 * i) as! u64);
+            let _ = x64m::write_mem(m, h.limit_at, 8, h.limit);
+        }
+        start = ends[i];
+    }
+    let top = NSTK_BASE + (NSTK_BYTES as! u64) - 64;
+    m.regs[x64m::RSP] = top;
+    let _ = x64m::write_mem(m, top, 8, verify::LINK_HALT_RIP);
+    for d in sy.datas {
+        atomic_place(sy, data_addr(o, img, d));
+    }
+    loop {
+        x64m::run_machine(m);
+        if m.halt == x64m::Halt.Ok {
+            return ir_seen(End.Status, (m.regs[x64m::RAX] as! i64) & 255, h.out, h.err);
+        }
+        if m.halt == x64m::Halt.OutOfFuel {
+            return ir_seen(End.Fuel, 0, h.out, h.err);
+        }
+        if m.halt == x64m::Halt.PageFault {
+            if ds_grow(m, h, m.fault_addr, 16) || h.other.len == 0 && onst_grow(m, h, m.fault_addr) {
+                m.halt = x64m::Halt.Running;
+                continue;
+            }
+            if h.other.len > 0 {
+                return ir_other(h.out, h.err, h.other[..]);
+            }
+            if stack_fault(h, m.fault_addr) {
+                return failed_seen(CK_STACK, h.out, h.err, "");
+            }
+        }
+        if m.halt != x64m::Halt.ExternCall {
+            var why: u8[>..] = [];
+            format(why, f"the machine halted ({halt_name(m.halt)}) at {m.rip}");
+            if m.halt == x64m::Halt.PageFault {
+                format(why, f", address {m.fault_addr}");
+            }
+            if m.halt == x64m::Halt.Ud2 {
+                format(why, f", trap code {verify::find_trap(img, m.rip)}");
+            }
+            return ir_other(h.out, h.err, why[..]);
+        }
+        let idx = ((m.rip - img.ext_lo) / 16) as! i64;
+        if idx == ends.len || idx == ends.len + 1 {
+            if !(if idx == ends.len {
+                thunk_returned(m, h)
+            } else {
+                onst_returned(m, h)
+            }) {
+                return ir_other(h.out, h.err, h.other[..]);
+            }
+            m.halt = x64m::Halt.Running;
+            continue;
+        }
+        if idx < 0 || idx >= ends.len {
+            return ir_other(h.out, h.err, "a call outside the stubs");
+        }
+        let nm = names[if idx == 0 {
+            0
+        } else {
+            ends[idx - 1]
+        } ..ends[idx]];
+        let f = img.ext_ir_funcs[idx];
+        var a: u64[>..] = [];
+        if !call_args(m, f, a) {
+            return ir_other(h.out, h.err, f"the arguments of {nm} out of memory");
+        }
+        // Arguments the signature does not have read as 0.
+        while a.len < 8 {
+            a.push(0);
+        }
+        var text: u8[>..] = [];
+        var val: u64 = 0;
+        if text_call(nm) && !mbytes(m, a[0], sx(a[1]), text) {
+            return ir_other(h.out, h.err, f"the text of {nm} out of memory");
+        }
+        if atomic_call(nm) {
+            let x, _ = x64m::read_mem(m, a[0], a[1] as! i64);
+            val = x;
+        }
+        sync_call(sy, nm, a[..], text[..], val);
+        x64_shot(sy, m, h, xm, img, true);
+        // What a runtime function writes at a data stack's top (a text it
+        // formats, say) is mapped before it runs.
+        for v in a {
+            ds_near(m, h, v);
+        }
+        var r: u64 = 0;
+        if !(if script_serve(sy, nm, a[..], r) {
+            true
+        } else if rt_has(nm) {
+            rt_serve(m, h, xs, nm, a, r)
+        } else {
+            mserve(m, h, nm, a, r)
+        }) {
+            if h.ended && h.kind >= 0 {
+                return failed_seen(h.kind, h.out, h.err, if h.kind > 0 {
+                    h.cmsg[h.cfrom..]
+                } else {
+                    h.amsg[..]
+                });
+            }
+            if h.ended {
+                return ir_seen(End.Status, h.status, h.out, h.err);
+            }
+            return ir_other(h.out, h.err, h.other[..]);
+        }
+        if h.other.len > 0 {
+            return ir_other(h.out, h.err, h.other[..]);
+        }
+        if h.jumped {
+            // A failure went to its catch frame: the machine is there.
+            h.jumped = false;
+            m.halt = x64m::Halt.Running;
+            continue;
+        }
+        let ret, ok = mword(m, m.regs[x64m::RSP]);
+        if !ok {
+            return ir_other(h.out, h.err, "the return address out of memory");
+        }
+        clobber(m);
+        result(m, f, r);
+        m.regs[x64m::RSP] += 8;
+        m.rip = ret;
+        m.halt = x64m::Halt.Running;
+    }
+    return ir_other(h.out, h.err, "unreachable");
+}
+
+fn halt_name(k: x64m::Halt) -> const u8[:] {
+    return match k {
+        Running => "running",
+        Ok => "ok",
+        OutOfFuel => "out of fuel",
+        Ud2 => "ud2",
+        Int3 => "int3",
+        DivideError => "divide error",
+        PageFault => "page fault",
+        DecodeError => "decode error",
+        ExternCall => "extern call",
+    };
+}
+
+// Compiles the module in ir::Ir (natively lowered and optimized) with
+// be/x64 and runs it on the machine.
+fn x64_machine(level: i64, sy: Syncs&) -> Seen / { ir::Ir, core::Core } {
+    let gsm = ir::func_named("gs_main");
+    if gsm < 0 {
+        return ir_other("", "", "no gs_main");
+    }
+    var o = obj::Obj {};
+    obj::init(o, obj::Machine.X86_64);
+    var xm = x64::Module {};
+    var failed = false;
+    var why: u8[>..] = [];
+    with Abort {
+        effect abort(msg) {
+            why.append(msg);
+            failed = true;
+            unwind
+        }
+    } {
+        x64::compile_module(o, "", if level == 0 {
+            x64::Alloc.SpillPlain
+        } else {
+            x64::Alloc.Ion
+        }, xm);
+    }
+    if failed {
+        return ir_other("", "", f"be/x64: {why}");
+    }
+    if xm.ra_errors.len > 0 {
+        return ir_other("", "", f"be/x64: the allocation does not check: {xm.ra_errors}");
+    }
+    var img = verify::LinkedImage {};
+    verify::link_obj(o, xm, img);
+    return machine_run(o, xm, img, gsm, sy);
+}

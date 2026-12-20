@@ -1,0 +1,317 @@
+// The stand-in C compiler of the C backend's runs (correspond_c.honk): what
+// `<harness> --cc-wrap` does to each program unit honkc gives its C
+// compiler, and the link's shim and wraps.
+namespace corr;
+import os;
+import .correspond_c;
+
+// `<harness> --cc-wrap DIR ARG...`: honkc's call of its C compiler with
+// ARG, for the run in DIR. Each program unit among ARG's C files (one that
+// holds C_ANCHOR; not honk_runtime.c) is changed in place, once
+// (C_MARK): the recorders, the atomic globals' constructor in the unit that
+// defines them, and a self-test's change. A link (no -c, -E or -S, an -o)
+// gets the shim and the wraps. Then `cc` with the arguments; its status.
+// Where this cannot do its part it writes why to F_ERROR and fails.
+fn cc_wrap(args: const u8[:][:]) -> i64 / { Fs, Process, Stdio } {
+    if args.len < 3 {
+        Stdio::write_err("cc_wrap: no directory\n");
+        return 2;
+    }
+    let dir = args[2];
+    var out = false;
+    var program = false;
+    for i in 3..args.len {
+        let a = args[i];
+        if a == "-c" || a == "-E" || a == "-S" {
+            out = false;
+            break;
+        }
+        if a == "-o" {
+            out = true;
+        }
+        if ends_with(a, ".c") && !ends_with(a, "honk_runtime.c") {
+            var c: u8[>..] = [];
+            if take(a, c) && find_in(c[..], C_ANCHOR, 0) >= 0 {
+                program = true;
+            }
+        }
+    }
+    let link = out;
+    for i in 3..args.len {
+        let a = args[i];
+        if !ends_with(a, ".c") || ends_with(a, "honk_runtime.c") {
+            continue;
+        }
+        var c: u8[>..] = [];
+        if !take(a, c) || find_in(c[..], C_ANCHOR, 0) < 0 || find_in(c[..], C_MARK, 0) >= 0 {
+            continue;
+        }
+        var why: u8[>..] = [];
+        var c2: u8[>..] = [];
+        if !changed_unit(dir, c[..], c2, why) || !put(a, c2[..]) {
+            if why.len == 0 {
+                format(why, f"cannot write {a}");
+            }
+            let _ = put_in(dir, F_ERROR, why[..]);
+            Stdio::write_err(f"cc_wrap: {why[..]}\n");
+            return 3;
+        }
+    }
+    var shim: u8[>..] = [];
+    format(shim, f"{dir}/shim.c");
+    var wraps: u8[>..] = [];
+    wraps.append("-Wl");
+    for w in C_WRAPPED {
+        format(wraps, f",--wrap={w}");
+    }
+    var argv: const u8[:][>..] = ["cc"];
+    argv.append(args[3..]);
+    let ours = link && (program || has_object(args[3..]));
+    var mutate: u8[>..] = [];
+    var done: u8[>..] = [];
+    if ours && take_in(dir, F_MUTATE, mutate) && mutate.len > 0 && !take_in(dir, F_MUTATED, done) {
+        let _ = put_in(dir, F_ERROR, "no unit of the program's C took the change asked of it");
+        Stdio::write_err("cc_wrap: no unit took the change\n");
+        return 3;
+    }
+    if ours && !take_in(dir, F_GLOBALS, done) {
+        let _ = put_in(dir, F_ERROR, f"no unit of the program's C defines {C_GLOBALS} as correspond_c.honk defines_globals knows it");
+        Stdio::write_err("cc_wrap: no unit defines the globals\n");
+        return 3;
+    }
+    if ours {
+        argv.push(shim[..]);
+        argv.push(wraps[..]);
+    }
+    var o: u8[>..] = [];
+    var e: u8[>..] = [];
+    let st = run_argv(argv[..], o, e);
+    Stdio::write_out(o[..]);
+    Stdio::write_err(e[..]);
+    return st;
+}
+
+// Whether a link's arguments hold an object (a program unit compiled
+// alone: honkc's cached or split builds).
+fn has_object(a: const u8[:][:]) -> bool {
+    for x in a {
+        if ends_with(x, ".o") && !ends_with(x, "honk_runtime.o") {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The program unit c with the recorders before C_ANCHOR, the self-test's
+// change of F_MUTATE, and, where c defines the globals (C_GLOBALS), the
+// constructor that gives the shim each atomic global's address; false,
+// with why, where a part cannot be made.
+fn changed_unit(dir: const u8[:], c: const u8[:], out: u8[>..]&, why: u8[>..]&) -> bool / { Fs } {
+    let at = find_in(c, C_ANCHOR, 0);
+    var body: u8[>..] = [];
+    body.append(c[..at]);
+    body.append(C_MARK);
+    body.push('\n');
+    body.append(C_ATOMICS);
+    body.push('\n');
+    body.append(c[at..]);
+    var mutate: u8[>..] = [];
+    let _ = take_in(dir, F_MUTATE, mutate);
+    let m = if mutate.len > 0 {
+        mutated(mutate[..], body, out, why)
+    } else {
+        0
+    };
+    if m < 0 || m == 1 && !put_in(dir, F_MUTATED, "1") {
+        return false;
+    }
+    if m == 0 {
+        out.append(body[..]);
+    }
+    if !defines_globals(c) {
+        return true;
+    }
+    var list: u8[>..] = [];
+    if !take_in(dir, F_ATOMICS, list) {
+        why.append("no list of atomic globals");
+        return false;
+    }
+    // The members of gs_globals_t, the struct's text (cg_mod.honk).
+    let ge = find_in(c, "} gs_globals_t;", 0);
+    var gs = ge;
+    while gs > 0 && !starts_at(c, gs, "typedef struct {\n") {
+        gs--;
+    }
+    if ge < 0 || gs <= 0 {
+        why.append("the unit that defines the globals has no gs_globals_t");
+        return false;
+    }
+    let members = c[gs..ge];
+    out.append("\nstatic void gs_corr_globals(void) __attribute__((constructor));\nstatic void gs_corr_globals(void) {\n");
+    var partial: u8[>..] = [];
+    var s = 0;
+    while s < list.len {
+        var e = s;
+        while e < list.len && list[e] != '\n' {
+            e++;
+        }
+        let l = list[s..e];
+        s = e + 1;
+        let sp1 = find_in(l, " ", 0);
+        let sp2 = if sp1 < 0 {
+            -1
+        } else {
+            find_in(l, " ", sp1 + 1)
+        };
+        let sp3 = if sp2 < 0 {
+            -1
+        } else {
+            find_in(l, " ", sp2 + 1)
+        };
+        if sp3 < 0 {
+            format(why, f"a line of {F_ATOMICS} that does not read: {l}");
+            return false;
+        }
+        let member = l[sp1 + 1..sp2];
+        let name = l[sp2 + 1..sp3];
+        let file = l[sp3 + 1..];
+        var decl: u8[>..] = [];
+        format(decl, f" {member};\n");
+        var twin: u8[>..] = [];
+        format(twin, f" {member}_2;\n");
+        var unit: u8[>..] = [];
+        format(unit, f"/* gs_unit {file} */\n");
+        if find_in(members, twin[..], 0) >= 0 {
+            format(partial, f"{member} and {member}_2 ");
+        } else if find_in(members, decl[..], 0) >= 0 {
+            format(out, f"    gs_corr_global({l[..sp1]}ULL, (const void *)&gs_globals_main.{member}, \"{name}\");\n");
+        } else if find_in(c, unit[..], 0) >= 0 {
+            format(why, f"the atomic {name} of {file}, whose code the unit has, has no member {member} in gs_globals_t");
+            return false;
+        }
+    }
+    out.append("}\n");
+    if partial.len > 0 && !put_in(dir, F_PARTIAL, partial[..]) || !put_in(dir, F_GLOBALS, "1") {
+        why.append("cannot record the map of atomic globals");
+        return false;
+    }
+    return true;
+}
+
+// Whether unit c defines the globals' instance (C_GLOBALS, not extern).
+fn defines_globals(c: const u8[:]) -> bool {
+    let at = find_in(c, C_GLOBALS, 0);
+    if at < 0 {
+        return false;
+    }
+    var ls = at;
+    while ls > 0 && c[ls - 1] != '\n' {
+        ls--;
+    }
+    return c[ls..at] == "" || c[ls..at] == "static ";
+}
+
+// body with F_MUTATE's change (marker, from, to: a line each) into out: 1;
+// 0, out untouched, where body has no line of marker; -1, with why, where
+// the change does not read or its line has no from before marker.
+fn mutated(m: const u8[:], body: const u8[:], out: u8[>..]&, why: u8[>..]&) -> i64 {
+    let n1 = find_in(m, "\n", 0);
+    let n2 = if n1 < 0 {
+        -1
+    } else {
+        find_in(m, "\n", n1 + 1)
+    };
+    let n3 = if n2 < 0 {
+        -1
+    } else {
+        find_in(m, "\n", n2 + 1)
+    };
+    if n3 < 0 {
+        why.append("a change to the program's C that does not read");
+        return -1;
+    }
+    let marker = m[..n1];
+    let from = m[n1 + 1..n2];
+    let to = m[n2 + 1..n3];
+    let at = find_in(body, marker, 0);
+    if at < 0 {
+        return 0;
+    }
+    var ls = at;
+    while ls > 0 && body[ls - 1] != '\n' {
+        ls--;
+    }
+    let f = find_in(body, from, ls);
+    if f < 0 || f > at {
+        format(why, f"the program's C has no {from} before {marker} on its line");
+        return -1;
+    }
+    out.append(body[..f]);
+    out.append(to);
+    out.append(body[f + from.len..]);
+    return 1;
+}
+
+// For each atomic global declared in the file at path, whose text is t: a
+// line of F_ATOMICS, its key, its C name as honkc makes it, its name, and
+// unit, the name the C's unit markers give the file (cg_mod.honk
+// unit_marker): a unit that has the file's code has its atomics too.
+fn atomic_globals(path: const u8[:], unit: const u8[:], t: const u8[:], out: u8[>..]&) {
+    var ns: u8[>..] = [];
+    var line = 1;
+    var s = 0;
+    while s < t.len {
+        var e = s;
+        while e < t.len && t[e] != '\n' {
+            e++;
+        }
+        let l = t[s..e];
+        var q = 0;
+        while q < l.len && (l[q] == ' ' || l[q] == '\t') {
+            q++;
+        }
+        if starts_at(l, q, "namespace ") {
+            var k = q + 10;
+            while k < l.len && l[k] != ';' {
+                if l[k] == ':' {
+                    if ns.len == 0 || ns[ns.len - 1] != '_' {
+                        ns.push('_');
+                    }
+                } else if l[k] != ' ' {
+                    ns.push(l[k]);
+                }
+                k++;
+            }
+        }
+        if starts_at(l, q, "pub ") {
+            q += 4;
+        }
+        if starts_at(l, q, "atomic ") {
+            var j = q + 7;
+            while j < l.len && l[j] == ' ' {
+                j++;
+            }
+            var k = j;
+            while k < l.len && (l[k] >= 'a' && l[k] <= 'z' || l[k] >= 'A' && l[k] <= 'Z' || l[k] >= '0' && l[k] <= '9' || l[k] == '_') {
+                k++;
+            }
+            if k > j {
+                var place: u8[>..] = [];
+                format(place, f"{path}:{line}:{j + 1}");
+                format(out, f"{fnv(FNV_BASIS, place[..])} ");
+                if ns.len == 0 {
+                    format(out, f"{l[j..k]}_g");
+                } else {
+                    format(out, f"{ns[..]}_{l[j..k]}_g{ns.len}");
+                }
+                format(out, f" {l[j..k]} {unit}\n");
+            }
+        }
+        s = e + 1;
+        line++;
+    }
+}
+
+fn starts_at(l: const u8[:], q: i64, part: const u8[:]) -> bool {
+    return q + part.len <= l.len && l[q..q + part.len] == part;
+}
