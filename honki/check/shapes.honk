@@ -1,0 +1,714 @@
+// The ADT shape of a local declared without a type (language §4.4, §8.2):
+// the narrowest of `E.V` < `E` < `E..` that its initializer, the values
+// assigned to it and its uses throughout the function need. Its declaration
+// gives its initializer's; a use needing a wider one, found as the body is
+// checked (its name resolved, its callee chosen), is recorded, and the
+// program is checked again with each such local declared at what its uses
+// need (fixpoint.honk). What a use needs:
+//
+// * assigned another variant, or lent as a writable `E&`: `E`;
+// * lent as an `E..&`, or matched with an `&` payload binder: `E..`.
+//
+// A value of one shape converts where another's is taken (§8.2), so a value
+// use needs nothing; nor does a read-only `E&` to a variant.
+//
+// A local that is an undeclared reference has what it names as its shape:
+// its uses' needs are its initializer's storage's.
+namespace hchk;
+import syntax.ast;
+import syntax.token;
+import syntax.lexer;
+import .types;
+import .decls;
+import .names;
+import .expr;
+import .places;
+import .funval;
+import .constfor;
+import .roslot;
+import .shrinks;
+import .rootstruct;
+import .typenames;
+import .lentvar;
+
+let SH_VARIANT: i64 = 1;   // E.V
+let SH_FIXED: i64 = 2;   // E
+let SH_VAR: i64 = 3;   // E..
+
+// Prog.shapes: what uses need of such locals, records of SH_REC: the
+// position of the local's name, the instance it is in (shape_inst), the
+// shape, where the use starts and ends, and 1 if only lends to callees
+// that read it need that shape (shape_lent_needs), else 0.
+let SH_REC: i64 = 6;
+// (a first record [-2, mode, use start, 0, 0, 0] where they are checked again
+// with no lend to a callee that only reads a local widening it, after a
+// rejection, SHM_NARROW, or after an acceptance, SHM_SAME, 0 then being
+// what that gave (shape_print): fixpoint.honk)
+let SHM_NARROW: i64 = 1;
+let SHM_SAME: i64 = 2;
+
+fn shape_mode(g: Prog&) -> i64 {
+    return if g.shapes.len >= SH_REC && g.shapes[0] == -2 {
+        g.shapes[1]
+    } else {
+        0
+    };
+}
+
+// The shape of type t, 0 if it is no ADT.
+fn shape_of(g: Prog&, t: i64) -> i64 {
+    if t < 0 {
+        return 0;
+    }
+    let u = g.types[settle(g, t)];
+    return if u.k == TK.Variant {
+        SH_VARIANT
+    } else if u.k != TK.Enum {
+        0
+    } else if u.b == 1 {
+        SH_VAR
+    } else {
+        SH_FIXED
+    };
+}
+
+// The ADT of type t at shape s, at least.
+fn at_shape(g: Prog&, t: i64, s: i64) -> i64 {
+    if s <= shape_of(g, t) {
+        return t;
+    }
+    let en = g.types[settle(g, t)].a;
+    return mk(g, TK.Enum, en, if s == SH_VAR || no_fixed_mode(g, en) {
+        1
+    } else {
+        0
+    });
+}
+
+fn mix(h: i64, x: i64) -> i64 {
+    let m = 1152921504606846975;
+    return (((h ^ x) & m) * 5 + (h >> 13) + (x & m)) & m;
+}
+
+fn mix_type(g: Prog&, a: hast::Ast&, src: const u8[:], h: i64, t: i64) -> i64 {
+    if t < 0 {
+        return mix(h, 1);
+    }
+    var m: u8[>..] = [];
+    type_name(g, a, src, t, m);
+    var x = h;
+    for c in m {
+        x = mix(x, (c as i64) + 2);
+    }
+    return x;
+}
+
+// What tells the instance being checked from others of the same text, from
+// one round to the next: its parameters' types, what its type parameters
+// and function values are bound to, and the const for copy it is in.
+fn shape_inst(g: Prog&, a: hast::Ast&, src: const u8[:]) -> i64 {
+    var h: i64 = 7;
+    var f = g.cur;
+    while f >= 0 && f < g.fns.len {
+        let fi = g.fns[f];
+        for i in 0..fi.n {
+            h = mix_type(g, a, src, h, g.pinfo[fi.first + i].ty);
+        }
+        f = fi.outer;
+    }
+    for i in g.tenv_lo..g.tenv_hi {
+        let t = g.tenv[i].arg.ty;
+        if t >= 0 {
+            h = mix_type(g, a, src, h, t);
+        } else if t <= -2 {
+            let x = fbind_x(t);
+            h = mix(h, if fbind_kind(t) == 0 {
+                a.nodes[g.blks[x].node].pos
+            } else if fbind_kind(t) == 1 {
+                g.fns[x].pos
+            } else {
+                x
+            });
+        }
+    }
+    var i = g.cenv_lo;
+    while i + 3 < g.cenv_hi {
+        let x = g.cenv[i + 2];
+        h = mix(h, g.cenv[i + 1]);
+        if g.cenv[i] == CB_TYPE || g.cenv[i] == CB_VARIANT || g.cenv[i] == CB_FIELD {
+            h = mix_type(g, a, src, h, x);
+        } else if g.cenv[i] == CB_CONST {
+            h = mix(h, a.nodes[x].pos);
+            match a.nodes[x].e {
+                IntLit n => {
+                    let v, ok = hlex::int_value(src, a.toks[n.tok]);
+                    h = mix(h, (v & 1152921504606846975) as! i64);
+                },
+                _ => {},
+            }
+        } else {
+            h = mix(h, x);
+        }
+        h = mix(h, g.cenv[i + 3]);
+        i += 4;
+    }
+    return h;
+}
+
+// The record of the local whose name is at pos in instance inst, or -1.
+fn shape_rec(g: Prog&, pos: i64, inst: i64) -> i64 {
+    var i = 0;
+    while i < g.shapes.len {
+        if g.shapes[i] == pos && g.shapes[i + 1] == inst {
+            return i;
+        }
+        i += SH_REC;
+    }
+    return -1;
+}
+
+// The type the local named by token name, declared without one, has from
+// its initializer's t and its uses. One that is a reference to its
+// initializer init (is_ref) passes what they need on to what init names.
+fn shaped(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, t: i64, is_ref: bool, init: i64) -> i64 {
+    if shape_of(g, t) == 0 || failed(g) || g.shapes.len == 0 {
+        return t;
+    }
+    let r = shape_rec(g, a.toks[name].pos, shape_inst(g, a, src));
+    if r < 0 || g.shapes[r + 2] <= shape_of(g, t) {
+        return t;
+    }
+    if is_ref {
+        g.shape_ro = g.shapes[r + 5] == 1;
+        shape_need(g, a, src, init, g.shapes[r + 2], g.shapes[r + 3], g.shapes[r + 4]);
+        g.shape_ro = false;
+        return t;
+    }
+    return at_shape(g, t, g.shapes[r + 2]);
+}
+
+// The local just bound, declared without a type, is shaped by its uses.
+fn shape_local(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64) {
+    let k = g.scopes.len - 1;
+    if shape_of(g, g.scopes[k].ty) == 0 {
+        return;
+    }
+    g.scopes[k].shpos = a.toks[name].pos;
+    g.scopes[k].shinst = shape_inst(g, a, src);
+}
+
+// The local expression e names, where its uses shape it: its name's
+// position and its instance, or -1.
+fn shape_key(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64) -> i64, i64 {
+    match a.nodes[e].e {
+        Ident q => {
+            if q.name.parts == 1 && g.nres[e] == R_LOCAL {
+                let k = scope_of(g, e);
+                if k >= 0 && same_name(a, src, g.scopes[k].name, q.name.tok) {
+                    return g.scopes[k].shpos, g.scopes[k].shinst;
+                }
+            }
+            if q.name.parts == 1 && g.nres[e] == R_UPVAL && g.ncapture[e] >= 0 && g.ncapture[e] < g.snaps.len {
+                let s = g.snaps[g.ncapture[e]];
+                return s.shpos, s.shinst;
+            }
+        },
+        _ => {},
+    }
+    return -1, 0;
+}
+
+// Whether storage x, of type t (or a reference to one), given where
+// reference type pt goes, is a local its uses shape of pt's ADT in a
+// narrower shape than pt's variable mode: given there, it needs that mode
+// (§8.2), x, `&x` or a local bound to `&x` alike (the reference's).
+fn shape_widens(g: Prog&, a: hast::Ast&, src: const u8[:], x: i64, t: i64, pt: i64) -> bool {
+    let u = g.types[settle(g, pt)];
+    if t < 0 || u.k != TK.Ref || u.b == 1 || u.b == 4 || shape_of(g, u.a) != SH_VAR {
+        return false;
+    }
+    let at = if g.types[t].k == TK.Ref {
+        g.types[t].a
+    } else {
+        t
+    };
+    if shape_of(g, at) == 0 || shape_of(g, at) == SH_VAR || g.types[settle(g, at)].a != g.types[settle(g, u.a)].a {
+        return false;
+    }
+    var e = strip_excl(a, x);
+    match a.nodes[e].e {
+        Unary q => {
+            if q.op == htok::Kind.BitAnd {
+                e = q.expr;
+            }
+        },
+        _ => {},
+    }
+    let pos, inst = shape_key(g, a, src, e);
+    return pos >= 0;
+}
+
+// The use at lo..hi needs shape s of the storage e names: recorded for the
+// locals it may be, those of a conditional's leaves. Whether some was not
+// known to need it: this round's checks do not stand.
+fn shape_need(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, s: i64, lo: i64, hi: i64) -> bool {
+    if e < 0 || failed(g) {
+        return false;
+    }
+    match a.nodes[e].e {
+        Ident _ => {
+            let pos, inst = shape_key(g, a, src, e);
+            return shape_need_at(g, pos, inst, s, lo, hi);
+        },
+        Unary u => {
+            return u.op == htok::Kind.BitAnd && shape_need(g, a, src, u.expr, s, lo, hi);
+        },
+        Excl x => {
+            return shape_need(g, a, src, x.expr, s, lo, hi);
+        },
+        ProofBy p => {
+            return shape_need(g, a, src, p.expr, s, lo, hi);
+        },
+        If x => {
+            let t = shape_need(g, a, src, x.then_b, s, lo, hi);
+            return shape_need(g, a, src, x.else_b, s, lo, hi) || t;
+        },
+        Match m => {
+            var any = false;
+            for i in 0..m.arms.n {
+                any = shape_need(g, a, src, a.arms[hast::at(a, m.arms, i)].body, s, lo, hi) || any;
+            }
+            return any;
+        },
+        Block b => {
+            return shape_need(g, a, src, b.tail, s, lo, hi);
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Appends why local e has the shape it has: the use that needs it.
+fn shape_why(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, m: u8[>..]&) {
+    let pos, inst = shape_key(g, a, src, e);
+    let r = if pos >= 0 {
+        shape_rec(g, pos, inst)
+    } else {
+        -1
+    };
+    if r < 0 {
+        return;
+    }
+    let lo = g.shapes[r + 3];
+    var hi = lo;
+    while hi < g.shapes[r + 4] && src[hi] != '\n' {
+        hi++;
+    }
+    let en = g.enums[g.types[settle(g, g.nty[e])].a].name;
+    let dots = if g.shapes[r + 2] == SH_VAR {
+        ".."
+    } else {
+        ""
+    };
+    format(m, f" ({src[a.nodes[e].pos..a.nodes[e].end]} is a {name_text(a, src, en)}{dots} for its use in `{src[lo..hi]}`, §4.4)");
+}
+
+// Storage e, of type t (or a reference to one), lent where a reference to
+// type want goes, read-only if ro, by the use at node at: whether it goes
+// there. A reference's ADT has its storage's mode (§3.5): a variant may
+// replace another in a fixed-mode one, and a reference may name the payload
+// of a variable-mode one. A local its uses shape takes the mode needed.
+fn lend_shape(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, t0: i64, want0: i64, ro: bool, at: i64) -> bool {
+    if failed(g) || t0 < 0 || want0 < 0 || shape_of(g, want0) < SH_FIXED {
+        return true;
+    }
+    match a.nodes[e].e {
+        If x => {
+            return x.else_b < 0 || (lend_shape(g, a, src, x.then_b, g.nty[x.then_b], want0, ro, at) && lend_shape(g, a, src, x.else_b, g.nty[x.else_b], want0, ro, at));
+        },
+        Match m => {
+            for i in 0..m.arms.n {
+                let b = a.arms[hast::at(a, m.arms, i)].body;
+                if !lend_shape(g, a, src, b, g.nty[b], want0, ro, at) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        Block b => {
+            return b.tail < 0 || b.keyword || lend_shape(g, a, src, b.tail, g.nty[b.tail], want0, ro, at);
+        },
+        _ => {},
+    }
+    var t = settle(g, t0);
+    let is_ref = g.types[t].k == TK.Ref || g.types[t].k == TK.Opt;
+    if !is_ref && !is_place(g, a, e) {
+        return true;   // (a value: converted, §8.2)
+    }
+    if (g.types[t].k == TK.Ref || g.types[t].k == TK.Opt) && g.types[t].a >= 0 {
+        t = settle(g, g.types[t].a);
+    }
+    let want = settle(g, want0);
+    let have = shape_of(g, t);
+    let need = shape_of(g, want);
+    // (A read-only lend neither shapes a local nor is rejected, as before:
+    // docs/findings/fixed-shape-lent-as-variable-mode-reference.md.)
+    if have == 0 || need < SH_FIXED || have == need || g.types[t].a != g.types[want].a || ro {
+        return true;
+    }
+    if need > have && shape_need(g, a, src, e, need, a.nodes[at].pos, a.nodes[at].end) {
+        return false;
+    }
+    // (A place declared with a variant's type:
+    // docs/findings/honki-variant-lent-as-enum.md.)
+    if have == SH_VARIANT {
+        return true;
+    }
+    var m: u8[>..] = [];
+    format(m, f"cannot lend {src[a.nodes[e].pos..a.nodes[e].end]}, of type ");
+    type_name(g, a, src, t, m);
+    m.append(", as a reference to ");
+    type_name(g, a, src, want, m);
+    m.append(": a reference's ADT is in its storage's mode (§3.5)");
+    shape_why(g, a, src, strip_excl(a, e), m);
+    error(g, a.nodes[e].pos, m);
+    return false;
+}
+
+// Whether value r, given by the assignment at node at, is of another shape
+// than l's type t, a variant's: l needs its ADT's.
+fn assign_shape(g: Prog&, a: hast::Ast&, src: const u8[:], at: i64, l: i64, r: i64, t: i64) -> bool {
+    let pos, _ = shape_key(g, a, src, l);
+    if pos < 0 || shape_of(g, t) != SH_VARIANT || failed(g) {
+        return false;
+    }
+    check(g, a, src, r, at_shape(g, t, SH_FIXED));
+    return !failed(g) && !all_of(g, a, r, settle(g, t)) && shape_need(g, a, src, l, SH_FIXED, a.nodes[at].pos, a.nodes[at].end);
+}
+
+// Whether each value e may give is of type t (or not of its ADT). Its
+// checks for a wider destination are undone.
+fn all_of(g: Prog&, a: hast::Ast&, e: i64, t: i64) -> bool {
+    if e < 0 {
+        return true;
+    }
+    if shape_of(g, g.nconv[e]) > 0 {
+        g.nconv[e] = -1;
+    }
+    match a.nodes[e].e {
+        If x => {
+            let y = all_of(g, a, x.then_b, t);
+            return all_of(g, a, x.else_b, t) && y;
+        },
+        Match m => {
+            var all = true;
+            for i in 0..m.arms.n {
+                all = all_of(g, a, a.arms[hast::at(a, m.arms, i)].body, t) && all;
+            }
+            return all;
+        },
+        Block b => {
+            if !b.keyword && b.tail >= 0 {
+                return all_of(g, a, b.tail, t);
+            }
+        },
+        _ => {},
+    }
+    let u = settle(g, g.nty[e]);
+    return u == t || shape_of(g, u) == 0 || g.types[u].a != g.types[t].a;
+}
+
+// What the use of e, an argument of a call, is shown as: the call.
+fn arg_at(g: Prog&, a: hast::Ast&, e: i64) -> i64 {
+    let c = g.arg_call;
+    return if c >= 0 && a.nodes[c].pos <= a.nodes[e].pos && a.nodes[e].end <= a.nodes[c].end {
+        c
+    } else {
+        e
+    };
+}
+
+// `l .= r` at node e, where r's type rt names an ADT of another shape than
+// l's target does: the narrower one's storage needs the wider shape.
+// Whether the rebinding stands.
+fn rebind_shape(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, l: i64, r: i64, target: i64, rt: i64) -> bool {
+    let u = g.types[settle(g, rt)];
+    let pt = if (u.k == TK.Ref || u.k == TK.Opt) && u.a >= 0 {
+        u.a
+    } else {
+        rt
+    };
+    let have = shape_of(g, pt);
+    if have > shape_of(g, target) && shape_of(g, target) > 0 && g.types[settle(g, pt)].a == g.types[settle(g, target)].a && shape_need(g, a, src, l, have, a.nodes[e].pos, a.nodes[e].end) {
+        return false;
+    }
+    return lend_shape(g, a, src, r, rt, target, false, e);
+}
+
+// Whether l, of type lt, given a value of type vt at node e, is a variant's
+// local that needs its ADT's shape for it.
+fn given_shape(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, l: i64, lt: i64, vt: i64) -> bool {
+    let u = g.types[settle(g, vt)];
+    let v = if u.k == TK.Ref {
+        settle(g, u.a)
+    } else {
+        settle(g, vt)
+    };
+    let t = settle(g, lt);
+    if shape_of(g, t) != SH_VARIANT || shape_of(g, v) == 0 || g.types[t].a != g.types[v].a || t == v {
+        return false;
+    }
+    return shape_need(g, a, src, l, SH_FIXED, a.nodes[e].pos, a.nodes[e].end);
+}
+
+// Where the rounds of summaries start in carry (fixpoint.honk): after the
+// latest record of what locals' uses need, minus its length, then the
+// rounds that found needs, then Prog.shapes, which is read here.
+fn shape_start(g: Prog&, carry: i64[>..]&, carry0: i64) -> i64 {
+    var i = carry0;
+    var last = -1;
+    while i < carry.len && carry[i] != 0 {
+        if carry[i] < 0 {
+            last = i;
+            i -= carry[i];
+        } else {
+            i += carry[i];
+        }
+    }
+    if last < 0 {
+        return 0;
+    }
+    let end = last - carry[last];
+    if g.shapes.len == 0 {
+        g.shape_n = carry[last + 1];
+        for k in last + 2..end {
+            g.shapes.push(carry[k]);
+        }
+    }
+    return end;
+}
+
+// Records what uses need, for the rounds to start again with.
+fn shape_carry(g: Prog&, carry: i64[>..]&) {
+    carry.push(0 - (g.shapes.len + 2));
+    carry.push(g.shape_n + 1);
+    for x in g.shapes {
+        carry.push(x);
+    }
+}
+
+// That the local whose name is at pos, in instance inst, needs shape s, for
+// the use at lo..hi, a lend to a callee that only reads it if ro (or
+// Prog.shape_ro): whether it was not known to.
+fn shape_need_at(g: Prog&, pos: i64, inst: i64, s: i64, lo: i64, hi: i64, ro0: bool = false) -> bool {
+    if pos < 0 {
+        return false;
+    }
+    let ro = ro0 || g.shape_ro;
+    if ro && shape_mode(g) != 0 {
+        return false;
+    }
+    let r = shape_rec(g, pos, inst);
+    if r >= 0 {
+        if g.shapes[r + 2] >= s {
+            if !ro {
+                g.shapes[r + 5] = 0;
+            }
+            return false;
+        }
+        g.shapes[r + 2] = s;
+        g.shapes[r + 3] = lo;
+        g.shapes[r + 4] = hi;
+        g.shapes[r + 5] = if ro {
+            1
+        } else {
+            0
+        };
+    } else {
+        g.shapes.push(pos);
+        g.shapes.push(inst);
+        g.shapes.push(s);
+        g.shapes.push(lo);
+        g.shapes.push(hi);
+        g.shapes.push(if ro {
+            1
+        } else {
+            0
+        });
+    }
+    g.shape_new = true;
+    return true;
+}
+
+// A variant local e of type t given for parameter p of callee f, a
+// reference to its enum `want` (either mode) written without a right:
+// passed to an enum consumer, it needs its enum (§8.2), what the callee
+// does with it aside;
+// put off till every body is checked, to know whether the callee only
+// reads it (shape_lent_needs). Whether it is.
+fn defer_lent(g: Prog&, a: hast::Ast&, src: const u8[:], e: i64, t0: i64, want0: i64, f: i64, p: i64, at: i64) -> bool {
+    if f < 0 || p < 0 || t0 < 0 || want0 < 0 || failed(g) {
+        return false;
+    }
+    var t = settle(g, t0);
+    if g.types[t].k == TK.Ref {
+        t = settle(g, g.types[t].a);
+    }
+    let want = settle(g, want0);
+    let need = shape_of(g, want);
+    if shape_of(g, t) != SH_VARIANT || need < SH_FIXED || g.types[t].a != g.types[want].a {
+        return false;
+    }
+    var x = strip_excl(a, e);
+    match a.nodes[x].e {
+        Unary u => {
+            if u.op == htok::Kind.BitAnd {
+                x = strip_excl(a, u.expr);
+            }
+        },
+        _ => {},
+    }
+    let pos, inst = shape_key(g, a, src, x);
+    if pos < 0 {
+        return false;
+    }
+    g.slent.push(f);
+    g.slent.push(p);
+    g.slent.push(pos);
+    g.slent.push(inst);
+    g.slent.push(a.nodes[at].pos);
+    g.slent.push(a.nodes[at].end);
+    g.slent.push(need);
+    return true;
+}
+
+// Once every body is checked: each such local needs its enum (defer_lent),
+// marked where only callees that read it (lentvar.honk's lends_on) do.
+fn shape_lent_needs(g: Prog&, a: hast::Ast&, src: const u8[:]) {
+    var done: i64[>..] = [];   // (callee, parameter, whether it only reads it: each judged once)
+    for i in 0..g.slent.len / 7 {
+        let f = g.slent[7 * i];
+        let p = g.slent[7 * i + 1];
+        var j = 0;
+        while j < done.len && !(done[j] == f && done[j + 1] == p) {
+            j += 3;
+        }
+        if j >= done.len {
+            var seen: i64[>..] = [];
+            done.push(f);
+            done.push(p);
+            done.push(if lends_on(g, a, src, f, p, seen) {
+                0
+            } else {
+                1
+            });
+        }
+        var ro = done[j + 2] == 1;
+        let need = g.slent[7 * i + 6];
+        // (one lent as a reference to its enum's variable mode, `E..&`, to
+        // a callee that only reads it, a payload it binds by reference
+        // included, keeps its shape, as main's honki gives it:
+        // docs/findings/variant-local-lent-only-to-read-var-mode.md)
+        if need == SH_VAR && ro {
+            var vseen: i64[>..] = [];
+            if !lends_on(g, a, src, f, p, vseen, true) {
+                continue;
+            }
+            ro = false;
+        }
+        shape_need_at(g, g.slent[7 * i + 2], g.slent[7 * i + 3], need, g.slent[7 * i + 4], g.slent[7 * i + 5], ro);
+    }
+}
+
+// Where a use of the first local that took its enum for lends to callees
+// that only read it starts, or -1.
+fn shape_ro_at(g: Prog&) -> i64 {
+    var r = 0;
+    while r < g.shapes.len {
+        if g.shapes[r + 5] == 1 {
+            return g.shapes[r + 3];
+        }
+        r += SH_REC;
+    }
+    return -1;
+}
+
+// The program is rejected where variant locals take their enum for lends
+// to callees that only read them, and accepted where they do not: whether
+// such a lend widens a local is not settled where another use takes it as
+// its variant (tests/typing/variant_field_conversions.honk;
+// docs/findings/variant-local-lent-only-to-read.md). lo: where that lend is.
+fn shape_ro_failed(g: Prog&, lo: i64) {
+    g.err0 = g.err.len;   // (any error it gave forgotten)
+    g.err.append("a variant local lent to a reference to its enum only to be read, and rejected once that widens it (§8.2): docs/findings/variant-local-lent-only-to-read.md");
+    g.err_pos = lo;
+    g.unsupported = true;
+}
+
+// What the text's nodes, and instances' copies of them, were checked as:
+// each one's type and the function a call names (where it is declared,
+// and its parameters' types). The ADT shape a value or a local's name has
+// aside: what a local's uses need gives it, and such a value is converted
+// where a use needs another (§8.2); what it is used as is in the rest.
+fn shape_print(g: Prog&, a: hast::Ast&, src: const u8[:]) -> i64 {
+    var h: i64 = 11;
+    // (an instance's own copy of its body included: funval.honk, generic.honk)
+    let n = if a.nodes.len < g.nty.len {
+        a.nodes.len
+    } else {
+        g.nty.len
+    };
+    for k in 0..n {
+        let r = if k < g.nres.len {
+            g.nres[k]
+        } else {
+            R_NONE
+        };
+        var named = false;
+        match a.nodes[k].e {
+            Ident _ => {
+                named = r == R_LOCAL || r == R_UPVAL;
+            },
+            _ => {},
+        }
+        if named {
+            continue;
+        }
+        h = mix(h, k);
+        if !shaped_type(g, g.nty[k]) {
+            h = mix_type(g, a, src, h, g.nty[k]);
+        }
+        h = mix(h, r);
+        let f = if k < g.naux.len {
+            g.naux[k]
+        } else {
+            -1
+        };
+        if (r == R_FN || r == R_FCALL || r == R_METHOD) && f >= 0 && f < g.fns.len {
+            h = mix(h, g.fns[f].pos);
+            for i in 0..g.fns[f].n {
+                h = mix_type(g, a, src, h, g.pinfo[g.fns[f].first + i].ty);
+            }
+        }
+    }
+    return h;
+}
+
+// Whether type t is an ADT, or a reference, optional or array of one.
+fn shaped_type(g: Prog&, t0: i64) -> bool {
+    var t = t0;
+    for i in 0..8 {
+        if t < 0 {
+            return false;
+        }
+        let u = g.types[settle(g, t)];
+        if u.k == TK.Enum || u.k == TK.Variant {
+            return true;
+        }
+        if u.k != TK.Ref && u.k != TK.Opt && u.k != TK.Array && u.k != TK.Slice && u.k != TK.Arr {
+            return false;
+        }
+        t = u.a;
+    }
+    return false;
+}

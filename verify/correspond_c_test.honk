@@ -1,0 +1,499 @@
+// runtime-define: GS_STACK_RESERVE=68719476736
+// (Data stacks are reserved lazily, as honki/driver/main.honk has them, and
+// the two checkers' many fill the address space at 256 GB each.)
+// A self-test of the C backend's runs (correspond_c.honk): whether
+// corresponds_observed (verify/demand/correspond.honk) can fail under C.
+// As correspond_mutants.honk does for the other backends, each case is a
+// program A and a program B that does something else, standing for a
+// compiler that turned A into B: at every level, B's C run set against
+// honki's run of A must break observes, and A's own C run must not. The
+// cases SAME differ only in what observes leaves out, and must break none.
+// So what the shim records (correspond_c_shim.c) is seen: a write, a flush
+// and an atomic's store each have a case. Then a program whose standard
+// library has an atomic (persistent_map's) must agree at every level, and
+// a record of an atomic operation the harness's map does not account for,
+// at an address it has no key for or as a write to another global than the
+// one there, must end in no result (correspond_c.honk LIMIT), never pass;
+// a failure a region took must not stand for a later end of the run
+// (STALE); the records of how a run ended must be read as they say, where
+// a stale or unreported failure could pass for the end (ends); and an
+// Abort's message of two lines must agree (ABORT_LINES).
+//
+// observes is the demand's spec fn as `honkc generate-fuzzers` writes it
+// out to run: verify/fuzz_corr.honk is generated, not committed.
+//   make:  (in verify/) honkc generate-fuzzers correspond_evidence.honk -o fuzz_corr.honk --stdlib ../stdlib
+//   build: honkc build --admit --trust=unverified -O0 --stdlib stdlib verify/correspond_c_test.honk -o build/corr-c-test
+//   run:   build/corr-c-test [--honkc build/honkc] [--stdlib stdlib]   (from the root)
+// (`build/corr-c-test --cc-wrap ...` is the C compiler c_run has honkc
+// use: correspond_c.honk cc_wrap.)
+import os;
+import honki from "../honki";
+import suite from "../honki/driver";
+import token from "../honki/demand";
+import honkc from "../honkc";
+import x64m from "../machine/x64";
+import .demand.correspond;
+import .correspond_c;
+import .correspond_fs;
+import .correspond_ref;
+import .fuzz_corr;
+
+struct Pair { name: const u8[:], a: const u8[:], b: const u8[:] }
+
+// Every case's text before its main's body.
+let HEAD: const u8[:] = """
+import os;
+atomic x: i64 = 1;
+atomic y: i64 = 2;
+atomic z: u8 = 1;
+program main(args: const u8[:][:]) -> i64 / { Os, Foreign } {
+""";
+
+let BASE: const u8[:] = "print(\"one\"); x.store(5); y.store(6); Stdio::flush_out(); Stdio::write_err(\"err\\n\"); print(f\"two {x.load()} {y.load()}\"); return 3;";
+
+let BROKEN: Pair[6] = [
+    Pair { name: "a write dropped", a: BASE, b: "print(\"one\"); x.store(5); y.store(6); Stdio::flush_out(); print(f\"two {x.load()} {y.load()}\"); return 3;" },
+    Pair { name: "a write moved past a flush", a: BASE, b: "print(\"one\"); x.store(5); y.store(6); Stdio::write_err(\"err\\n\"); Stdio::flush_out(); print(f\"two {x.load()} {y.load()}\"); return 3;" },
+    Pair { name: "a flush dropped", a: BASE, b: "print(\"one\"); x.store(5); y.store(6); Stdio::write_err(\"err\\n\"); print(f\"two {x.load()} {y.load()}\"); return 3;" },
+    Pair { name: "an atomic store changed", a: "x.store(5); return 0;", b: "x.store(6); return 0;" },
+    Pair { name: "an atomic store to another global", a: "x.store(5); return 0;", b: "y.store(5); return 0;" },
+    Pair { name: "a u8 atomic's store changed", a: "z.store(200); return 0;", b: "z.store(201); return 0;" },
+];
+
+let SAME: Pair[2] = [
+    Pair { name: "a write's text cut elsewhere", a: "Stdio::write_out(\"ab\"); Stdio::write_out(\"c\"); return 0;", b: "Stdio::write_out(\"a\"); Stdio::write_out(\"bc\"); return 0;" },
+    Pair { name: "a store and an add that find and leave the same", a: "x.store(5); return 0;", b: "x.add(4); return 0;" },
+];
+
+// A failure a region takes, and then one no region takes: a stale record of
+// the first must not stand for how the run ends (correspond_c.honk c_seen).
+// Each case's mutant has its C end at the second through gs_panic, which
+// the shim sees no failure call before, standing for a compiler whose
+// check there ends the run some other way: honki's run ends in a Check, so
+// the mutant's C run must break observes, as a run the runtime itself
+// ended. In STALE a write comes between the two; in STALE_NEXT nothing
+// but the region's end (the shim's r) does.
+let STALE: const u8[:] = """
+import os;
+fn f(n: i64, xs: i64[]) -> i64 / { Stdio } {
+    with Check {
+        effect index(i: i64, len: i64) { return -1 from f; }
+        effect range(lo: i64, hi: i64, len: i64) { unwind }
+        effect capacity(need: i64, cap: i64) { unwind }
+        effect overflow() { unwind }
+        effect divide() { unwind }
+        effect convert(val: i64) { unwind }
+        effect stack() { unwind }
+        effect contract(msg: const u8[:]) { unwind }
+    } {
+        let v = xs[n];
+        return v;
+    }
+    return 0;
+}
+program main(args: const u8[:][:]) -> i64 / { Stdio, Foreign } {
+    let xs: i64[] = [1, 2];
+    let a = f(3, copy(xs));
+    print(f"{a}");
+    return xs[a + 10];
+}
+""";
+
+let STALE_NEXT: const u8[:] = """
+import os;
+fn f(n: i64, xs: i64[]) -> i64 / { Stdio } {
+    with Check {
+        effect index(i: i64, len: i64) { return -1 from f; }
+        effect range(lo: i64, hi: i64, len: i64) { unwind }
+        effect capacity(need: i64, cap: i64) { unwind }
+        effect overflow() { unwind }
+        effect divide() { unwind }
+        effect convert(val: i64) { unwind }
+        effect stack() { unwind }
+        effect contract(msg: const u8[:]) { unwind }
+    } {
+        let v = xs[n];
+        return v;
+    }
+    return 0;
+}
+program main(args: const u8[:][:]) -> i64 / { Stdio, Foreign } {
+    let xs: i64[] = [1, 2];
+    let a = f(3, copy(xs));
+    return xs[a + 10];
+}
+""";
+
+// The mutant: in the C line of the last line's index (its file's id, 0,
+// and its line), the index's check becomes gs_panic's end of the run.
+let STALE_FROM: const u8[:] = "GS_IDX(";
+let STALE_TO: const u8[:] = "(gs_panic(\"a mutant\"), 0) + GS_IDX(";
+let STALE_SEEN: const u8[:] = "ended by the runtime itself";
+
+// Whether both cases' own C runs observe honki's run, and their mutants'
+// break it as runs the runtime ended, at every level.
+fn stale_failure(honkc: const u8[:], stdlib: const u8[:]) -> bool / { Os, Foreign } {
+    let ok1 = stale_case("a stale failure after a write", STALE, "gs_file0, 22)]", honkc, stdlib);
+    let ok2 = stale_case("a stale failure just before", STALE_NEXT, "gs_file0, 21)]", honkc, stdlib);
+    return ok1 && ok2;
+}
+
+fn stale_case(name: const u8[:], text: const u8[:], marker: const u8[:], honkc: const u8[:], stdlib: const u8[:]) -> bool / { Os, Foreign } {
+    let r = corr::reference_asks(text);
+    var p = corr::Program {};
+    corr::add_main(p, text);
+    var ok = r.end == corr::End.Check;
+    if !ok {
+        print(f"  {name}: honki's run does not end in a Check");
+    }
+    for level in 0..3 {
+        if !corr::observes(r, corr::c_run_with(p, level, honkc, stdlib)) {
+            print(f"  {name}: -O{level}: the C run breaks observes");
+            ok = false;
+        }
+        let m = corr::c_run_mutant(p, level, honkc, stdlib, marker, STALE_FROM, STALE_TO);
+        if m.end != corr::End.Other || !holds(m.trace[..], STALE_SEEN) {
+            print(f"  {name}: -O{level}: the mutant's C run is not one the runtime ended: {m.trace[..]}");
+            ok = false;
+        }
+        if corr::observes(r, m) {
+            print(f"  {name}: -O{level}: the mutant's C run keeps observes");
+            ok = false;
+        }
+    }
+    print(f"{if ok { "ok" } else { "FAIL" }}: {name}");
+    return ok;
+}
+
+// A program whose atomic operations are on the standard library's atomic.
+let STD_ATOMIC: const u8[:] = """
+import os;
+import persistent_map;
+program main() -> i64 / { Stdio, Foreign } {
+    var s = persistent_store<i64, i64> {};
+    let e = persistent_map<i64, i64> {};
+    let a = insert(s, e, 10, 1);
+    var t = persistent_store<i64, i64> {};
+    let b = insert(t, e, 20, 2);
+    print(f"{s.id} {t.id} {a.root} {b.root}");
+    return 0;
+}
+""";
+
+// Whether STD_ATOMIC's C runs agree with honki's at every level.
+fn std_atomic(honkc: const u8[:], stdlib: const u8[:]) -> bool / { Os, Foreign } {
+    let r = corr::reference_asks(STD_ATOMIC);
+    var p = corr::Program {};
+    corr::add_main(p, STD_ATOMIC);
+    var ok = r.end == corr::End.Status;
+    if !ok {
+        print("  the standard library's atomic: honki's run does not end in a status");
+    }
+    var atomics = 0;
+    for x in r.syncs {
+        if x.kind == corr::SYNC_ATOMIC {
+            atomics++;
+        }
+    }
+    if atomics == 0 {
+        print("  the standard library's atomic: honki shows no atomic operation");
+        ok = false;
+    }
+    for level in 0..3 {
+        if !corr::observes(r, corr::c_run_with(p, level, honkc, stdlib)) {
+            print(f"  the standard library's atomic: -O{level}: the C run breaks observes");
+            ok = false;
+        }
+    }
+    print(f"{if ok { "ok" } else { "FAIL" }}: the standard library's atomic");
+    return ok;
+}
+
+fn log_num(b: u8[>..]&, v: u64) {
+    for k in 0..8 {
+        b.push(((v >> (8 * k)) & 255) as! u8);
+    }
+}
+
+fn log_text(b: u8[>..]&, t: const u8[:]) {
+    log_num(b, t.len as! u64);
+    b.append(t);
+}
+
+// A shim's record: global x at 0x1000 (unless `known` is false), then a
+// store to the global named `name` at 0x1000, then the return from main.
+fn record(known: bool, name: const u8[:], out: u8[>..]&) {
+    if known {
+        out.push('g');
+        log_num(out, 77);
+        log_num(out, 0x1000);
+        log_text(out, "x");
+    }
+    out.push('w');
+    log_text(out, name);
+    out.push('l');
+    log_num(out, 0x1000);
+    log_num(out, 8);
+    log_num(out, 1);
+    out.push('c');
+    log_num(out, 0x1000);
+    log_num(out, 8);
+    log_num(out, 5);
+    log_num(out, 1);
+    out.push('e');
+    log_num(out, 0);
+}
+
+fn holds(t: const u8[:], part: const u8[:]) -> bool {
+    for i in 0..t.len {
+        if i + part.len <= t.len && t[i..i + part.len] == part {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether an atomic of no key, and a write naming another global than the
+// one at its address, end in no result where the map gave some atomic no
+// address, and in a disagreement where it gave every one its address; and
+// the record they come from, with the map right, in neither.
+fn unmapped() -> bool {
+    var ok = true;
+    var right: u8[>..] = [];
+    record(true, "x", right);
+    let s0 = corr::c_seen(0, "", "", right[..], 0, true);
+    if s0.end != corr::End.Status || s0.syncs.len != 2 {
+        print("  a mapped atomic: not a run of one atomic operation");
+        ok = false;
+    }
+    var none: u8[>..] = [];
+    record(false, "x", none);
+    var wrong: u8[>..] = [];
+    record(true, "y", wrong);
+    let cases: const u8[:][2] = [none[..], wrong[..]];
+    for c in cases {
+        let s = corr::c_seen(0, "", "", c, 0, false);
+        if s.end != corr::End.Other || !holds(s.trace[..], corr::LIMIT) {
+            print("  an atomic a partial map does not account for is not a harness limit");
+            ok = false;
+        }
+        let w = corr::c_seen(0, "", "", c, 0, true);
+        if w.end != corr::End.Other || holds(w.trace[..], corr::LIMIT) {
+            print("  an atomic a whole map does not account for is not a disagreement");
+            ok = false;
+        }
+    }
+    print(f"{if ok { "ok" } else { "FAIL" }}: atomics the map does not account for");
+    return ok;
+}
+
+// A shim's failure record: a call of name with first number a0 and
+// message msg, when the program had written errn bytes to standard error.
+fn fail_rec(out: u8[>..]&, name: const u8[:], a0: u64, msg: const u8[:], errn: u64, thread: u64) {
+    out.push('f');
+    log_text(out, name);
+    log_num(out, a0);
+    log_text(out, msg);
+    log_text(out, "main.honk");
+    log_num(out, 3);
+    log_num(out, errn);
+    log_num(out, thread);
+}
+
+fn quit_rec(out: u8[>..]&, code: u64, errn: u64, thread: u64) {
+    out.push('q');
+    log_num(out, code);
+    log_num(out, errn);
+    log_num(out, thread);
+}
+
+fn exit_rec(out: u8[>..]&, errn: u64) {
+    out.push('e');
+    log_num(out, errn);
+}
+
+// Whether c_seen reads how a run ended as the shim's records say, where a
+// stale or unreported failure could pass for the end: an index failure,
+// then main's return of 70, is a Status; a failure call with no report
+// after it is no Check; one followed by the double unwind's report is that
+// Abort; a failure with its report is its Check, but not where it was
+// another thread's (a contained worker's) than the one that ended the
+// process; and gs_abort_msg's message of two lines is the Abort's, whole.
+fn ends() -> bool {
+    var ok = true;
+    let report: const u8[:] = "honk runtime error: index 3 out of bounds\n";
+    var a: u8[>..] = [];
+    fail_rec(a, "gs_idxfail", 3, "", 4, 1);
+    exit_rec(a, 4);
+    let sa = corr::c_seen(70, "", "err\n", a[..], 0, true);
+    if sa.end != corr::End.Status || sa.code != 70 {
+        print("  a failure, then main's return of 70: not a Status of 70");
+        ok = false;
+    }
+    var b: u8[>..] = [];
+    fail_rec(b, "gs_idxfail", 3, "", 4, 1);
+    quit_rec(b, 70, 4, 1);
+    let sb = corr::c_seen(70, "", "err\n", b[..], 0, true);
+    if sb.end != corr::End.Other {
+        print("  a failure call with no report: not Other");
+        ok = false;
+    }
+    var err_c: u8[>..] = [];
+    err_c.append("err\n");
+    err_c.append(corr::DOUBLE_UNWIND_REPORT);
+    let sc = corr::c_seen(70, "", err_c[..], b[..], 0, true);
+    if sc.end != corr::End.Abort || !holds(sc.trace[..], corr::DOUBLE_UNWIND_REPORT) {
+        print("  a failure, then the double unwind's report: not that Abort");
+        ok = false;
+    }
+    var err_d: u8[>..] = [];
+    err_d.append("err\n");
+    err_d.append(report);
+    let sd = corr::c_seen(70, "", err_d[..], b[..], 0, true);
+    if sd.end != corr::End.Check || sd.code != corr::CK_INDEX {
+        print("  an index failure and its report: not a Check of an index");
+        ok = false;
+    }
+    var e: u8[>..] = [];
+    fail_rec(e, "gs_abort_msg", 0, "two\nlines", 0, 1);
+    quit_rec(e, 70, 0, 1);
+    let se = corr::c_seen(70, "", "honk runtime error: two\nlines (main.honk:3)\n", e[..], 0, true);
+    if se.end != corr::End.Abort || !holds(se.trace[..], "honk runtime error: two\nlines\n") {
+        print("  an abort of two lines: not that Abort, whole");
+        ok = false;
+    }
+    // A contained worker's failure (thread 2), then main's end inside the
+    // runtime with a report (gs_panic's, thread 1): not the worker's Check.
+    var w: u8[>..] = [];
+    fail_rec(w, "gs_idxfail", 3, "", 4, 2);
+    quit_rec(w, 70, 4, 1);
+    let sw = corr::c_seen(70, "", err_d[..], w[..], 0, true);
+    if sw.end != corr::End.Other {
+        print("  a worker's failure, then main's end with a report: not Other");
+        ok = false;
+    }
+    print(f"{if ok { "ok" } else { "FAIL" }}: how a run ended");
+    return ok;
+}
+
+// A program that aborts with a message of two lines.
+let ABORT_LINES: const u8[:] = """
+import os;
+program main() -> i64 / { Stdio, Foreign } {
+    print("before");
+    abort("two\nlines");
+    return 1;
+}
+""";
+
+// Whether ABORT_LINES's C runs observe honki's run at every level.
+fn abort_lines(honkc: const u8[:], stdlib: const u8[:]) -> bool / { Os, Foreign } {
+    let r = corr::reference_asks(ABORT_LINES);
+    var p = corr::Program {};
+    corr::add_main(p, ABORT_LINES);
+    var ok = r.end == corr::End.Abort;
+    if !ok {
+        print("  an abort of two lines: honki's run does not end in an Abort");
+    }
+    for level in 0..3 {
+        let c = corr::c_run_with(p, level, honkc, stdlib);
+        if !corr::observes(r, c) {
+            print(f"  an abort of two lines: -O{level}: the C run breaks observes: {c.trace[..]}");
+            ok = false;
+        }
+    }
+    print(f"{if ok { "ok" } else { "FAIL" }}: an abort of two lines");
+    return ok;
+}
+
+fn text_of(body: const u8[:], out: u8[>..]&) {
+    out.append(HEAD);
+    out.append(body);
+    out.append("\n}\n");
+}
+
+// Whether, at every level, b's C run breaks observes against honki's run
+// of a as `breaks` says, and a's own C run does not; printed where not.
+fn pair(p: const Pair&, breaks: bool, honkc: const u8[:], stdlib: const u8[:]) -> bool / { Os, Foreign } {
+    var a: u8[>..] = [];
+    var b: u8[>..] = [];
+    text_of(p.a, a);
+    text_of(p.b, b);
+    let r = corr::reference_asks(a[..]);
+    if !corr::accepted(a[..]) || r.end == corr::End.Other || r.end == corr::End.Fuel {
+        print(f"  {p.name}: honki does not run A to its end");
+        return false;
+    }
+    var pa = corr::Program {};
+    corr::add_main(pa, a[..]);
+    var pb = corr::Program {};
+    corr::add_main(pb, b[..]);
+    var ok = true;
+    for level in 0..3 {
+        let ca = corr::c_run_with(pa, level, honkc, stdlib);
+        let cb = corr::c_run_with(pb, level, honkc, stdlib);
+        if !corr::observes(r, ca) {
+            print(f"  {p.name}: -O{level}: A's own C run breaks observes");
+            ok = false;
+        }
+        if corr::observes(r, cb) == breaks {
+            print(f"  {p.name}: -O{level}: B's C run {if breaks { "keeps" } else { "breaks" }} observes");
+            ok = false;
+        }
+    }
+    print(f"{if ok { "ok" } else { "FAIL" }}: {p.name}");
+    return ok;
+}
+
+program main(args: const u8[:][:]) -> i64 / { Os, Foreign } stack(1 << 36) {
+    if args.len > 1 && args[1] == "--cc-wrap" {
+        return corr::cc_wrap(args);
+    }
+    var honkc: u8[>..] = [];
+    honkc.append(corr::C_HONKC);
+    var stdlib: u8[>..] = [];
+    stdlib.append(corr::C_STDLIB);
+    var i = 1;
+    while i + 1 < args.len && (args[i] == "--honkc" || args[i] == "--stdlib") {
+        if args[i] == "--honkc" {
+            honkc.clear();
+            honkc.append(args[i + 1]);
+        } else {
+            stdlib.clear();
+            stdlib.append(args[i + 1]);
+        }
+        i += 2;
+    }
+    var bad = 0;
+    for p in BROKEN {
+        if !pair(p, true, honkc[..], stdlib[..]) {
+            bad++;
+        }
+    }
+    for p in SAME {
+        if !pair(p, false, honkc[..], stdlib[..]) {
+            bad++;
+        }
+    }
+    if !std_atomic(honkc[..], stdlib[..]) {
+        bad++;
+    }
+    if !unmapped() {
+        bad++;
+    }
+    if !stale_failure(honkc[..], stdlib[..]) {
+        bad++;
+    }
+    if !ends() {
+        bad++;
+    }
+    if !abort_lines(honkc[..], stdlib[..]) {
+        bad++;
+    }
+    print(f"correspond_c_test: {bad} failing cases of {BROKEN.len + SAME.len + 5}");
+    return if bad == 0 {
+        0
+    } else {
+        1
+    };
+}
