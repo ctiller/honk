@@ -1,0 +1,588 @@
+// The reference run with its memory recorded (demand/correspond.honk,
+// Seen.syncs and items): honki::run_under under honki's memory, Store,
+// wrapped by a Memory handler that sees every read and write, and a Host
+// handler that answers from the script alone (correspond_script.honk; a
+// member the script has no answer for as honki's Sealed, run/host.honk), so
+// nothing outside the run is asked, but first takes an image of memory
+// (correspond_ref_img.honk). Every Host member a run calls is a sync point,
+// its atomic member (an atomic operation) SYNC_ATOMIC, the others
+// SYNC_HOST plus the member's index in host.honk's order; the run's end,
+// once run_under returns, is the last.
+//
+// A local an image shows is watched from then on: its `used` is set when
+// the run reads any of its cells before it has written all of them again,
+// and stays false when it writes them all first or the storage holding it
+// ends. What honki reads or writes while St.book is above 0 is not the
+// run's (honki/run/book.honk): proof code compiled code does not run
+// (assert, requires, ensures, invariants, measures, refinements, old
+// values, proof blocks, discharge predicates, unless their evidence is
+// runtime_check()), a drop's or a move's own reads and writes, the search
+// for the borrows a move updates, a relative link's layout, the check
+// of the relative offsets a value just stored holds, and the end of
+// a block's arrays. Not counting such a write keeps the watch on, so it
+// can only make `used` more often true.
+//
+// The platform layer is not shown (demand/correspond.honk): the globals
+// and functions of honki's own `os` (honki/platform.honk, Source.own),
+// any call of one, and every call after it, which it made.
+namespace corr;
+import honki from "../honki";
+import token from "../honki/demand";
+import honki.demand.ast;
+import honki.check.types;
+import honki.run.state;
+import honki.run.memory;
+import honki.run.host;
+import .demand.correspond;
+import .correspond_asks;
+import .correspond_script;
+import .correspond_cimg;
+import .correspond_ref_img;
+import .correspond_ref_val;
+import .correspond_ref_watch;
+
+// --- images ----------------------------------------------------------------
+
+// The value the last atomic write left, read now: nothing but an atomic
+// operation, the next at a sync point of its own, writes an atomic
+// (language §11.1).
+fn settle_left(r: MemRec&, st: hrun::St&) / { hrun::Memory } {
+    if r.left >= 0 {
+        r.quiet = true;
+        ask_left(r.asks, r.left, hrun::Memory::cell(st.gstore, r.left_off).b);
+        r.quiet = false;
+    }
+    r.left = -1;
+}
+
+// What the atomic operation op on global `global` asks, about to act.
+fn atomic_ask(r: MemRec&, a: hast::Ast&, g: hchk::Prog&, s: honki::Source&, st: hrun::St&, op: i64, global: i64) / { hrun::Memory } {
+    let gi = g.globals[global];
+    r.quiet = true;
+    let v = hrun::Memory::cell(st.gstore, gi.off).b;
+    r.quiet = false;
+    let write = op != hchk::AT_LOAD;
+    let at = ask_atomic(r.asks, write, tok_key(a, s, gi.name), v);
+    if write {
+        r.left = at;
+        r.left_off = gi.off;
+    }
+}
+
+// Takes the image of sync point `kind`, whose ask is the next in r.asks:
+// the globals, then each active call
+// with its locals (st.calls, run/state.honk enter), then the storages
+// references reach; then watches the locals it shows that hold a value.
+// Outside r.from..r.to it notes the point alone, and where the image has
+// more items than r.most leaves, that is the end of r's images.
+fn snap(r: MemRec&, a: hast::Ast&, g: hchk::Prog&, s: honki::Source&, st: hrun::St&, kind: i64) / { hrun::Memory } {
+    settle_left(r, st);
+    let p = r.syncs.len;
+    r.syncs.push(Sync { kind: kind, first: r.items.len, ask: r.asks.len });
+    r.answers.push(0);
+    if p < r.from || p >= r.to {
+        return;
+    }
+    r.quiet = true;
+    // (the places resolve found to show, kept for each take)
+    var xs: i64[>..] = [];
+    var xo: i64[>..] = [];
+    var xt: i64[>..] = [];
+    var xn: i64[>..] = [];
+    var done = false;
+    while !done {
+        var im = Img {};
+        im.x_s.append(xs[..]);
+        im.x_o.append(xo[..]);
+        im.x_t.append(xt[..]);
+        im.x_n.append(xn[..]);
+        var out = MemRec { most: r.most - r.items.len };
+        var w_fr: i64[>..] = [];
+        var w_off: i64[>..] = [];
+        var w_n: i64[>..] = [];
+        var w_li: i64[>..] = [];
+        var w_ty: i64[>..] = [];
+        var w_at: i64[>..] = [];
+        let frames = take_roots(r, out, im, a, g, s, st, w_fr, w_off, w_n, w_li, w_ty, w_at);
+        let found = out.over || resolve(out, im, g, st, frames[..]);
+        if out.over {
+            if p == r.from {
+                r.items.push(Item { tag: ITEM_NONE, v: 0, used: false });
+                r.to = p + 1;
+            } else {
+                r.to = p;
+            }
+            done = true;
+        } else if found {
+            let base = r.items.len;
+            r.items.append(out.items[..]);
+            if kind != SYNC_END {
+                var ws: i64[>..] = [];
+                for i in 0..w_li.len {
+                    ws.push(watch_local(r, g, base + w_li[i], w_fr[i], w_off[i], w_n[i], w_ty[i]));
+                }
+                // (an arm binder bound in place reads the local it is bound
+                // into where honki reads its copy)
+                for i in 0..w_li.len {
+                    let b = w_at[i];
+                    if b >= 0 {
+                        // (each local the place is in, through the copies
+                        // that place is in, in turn)
+                        var ps = st.ab_s[b];
+                        var po = st.ab_o[b];
+                        var steps = 0;
+                        var more = true;
+                        while more && steps < 64 {
+                            for j in 0..w_li.len {
+                                if j != i && w_fr[j] == ps && w_off[j] < po + w_n[i] && po < w_off[j] + w_n[j] {
+                                    watch_alias(r, ws[j], w_fr[i], w_off[i], w_n[i]);
+                                }
+                            }
+                            let ns, no = redirect(im, ps, po);
+                            more = ns != ps || no != po;
+                            ps = ns;
+                            po = no;
+                            steps++;
+                        }
+                    }
+                }
+            }
+            done = true;
+        } else {
+            let last = im.x_s.len - 1;
+            xs.push(im.x_s[last]);
+            xo.push(im.x_o[last]);
+            xt.push(im.x_t[last]);
+            xn.push(im.x_n[last]);
+        }
+    }
+    r.quiet = false;
+}
+
+// One take of an image's roots into out.items (r keeping the locals found),
+// each local holding a value noted in w_*: the frame storages and the
+// globals'.
+fn take_roots(r: MemRec&, out: MemRec&, im: Img&, a: hast::Ast&, g: hchk::Prog&, s: honki::Source&, st: hrun::St&, w_fr: i64[>..]&, w_off: i64[>..]&,
+    w_n: i64[>..]&, w_li: i64[>..]&, w_ty: i64[>..]&, w_at: i64[>..]&) -> i64[>..] / { hrun::Memory } {
+    var frames: i64[>..] = [];
+    if st.gstore >= 0 {
+        frames.push(st.gstore);
+    }
+    for i in shown_globals(a, g, s) {
+        let gi = g.globals[i];
+        put_item(out, ITEM_GLOBAL, tok_key(a, s, gi.name));
+        im.roots++;
+        im.cur = im.roots;
+        im.at = 0;
+        // (ITEM_UNSET while its initializer has not run: no cell written)
+        let gn = hchk::size(g, gi.ty);
+        if st.gstore < 0 || (gn > 0 && unset(st.gstore, gi.off, gn)) {
+            put_item(out, ITEM_UNSET, 0);
+        } else {
+            enc(out, im, g, gi.ty, st.gstore, gi.off);
+        }
+    }
+    var k = 0;
+    var hidden = false;
+    while k + 3 < st.cn {
+        let f = st.calls[k];
+        let fr = st.calls[k + 1];
+        let md = st.calls[k + 2];
+        let hk = st.calls[k + 3];
+        k += 4;
+        if (f < 0 && md < 0) || fr < 0 {
+            continue;
+        }
+        frames.push(fr);
+        // (a call of the platform layer and every call after it, which it made)
+        hidden = hidden || in_platform(s, if md >= 0 {
+            a.decls[md].pos
+        } else {
+            g.fns[f].pos
+        });
+        if hidden {
+            continue;
+        }
+        var first = 0;
+        var n = 0;
+        if md >= 0 {
+            put_item(out, ITEM_FRAME, member_key(a, s, md));
+            let f0, n0 = member_locals(r, a, g, s, md, hk);
+            first = f0;
+            n = n0;
+        } else {
+            put_item(out, ITEM_FRAME, fn_key(a, g, s, f));
+            fn_locals(r, a, g, f);
+            first = r.lc_first[f];
+            n = r.lc_n[f];
+        }
+        for j in first..first + n {
+            let tok = r.loc_tok[j];
+            put_item(out, ITEM_LOCAL, if tok >= 0 {
+                tok_key(a, s, tok)
+            } else {
+                key_at(s, -2 - tok)
+            });
+            let li = out.items.len - 1;
+            im.roots++;
+            im.cur = im.roots;
+            im.at = 0;
+            let off = r.loc_off[j];
+            let cells = if r.loc_ref[j] {
+                1
+            } else {
+                hchk::size(g, r.loc_ty[j])
+            };
+            // (a value of no cells leaves no trace of its declaration's
+            // running: it is shown written, with no items)
+            if cells > 0 && unset(fr, off, cells) {
+                put_item(out, ITEM_UNSET, 0);
+            } else {
+                let at = if r.loc_arm[j] && !r.loc_ref[j] {
+                    bound_place(g, st, fr, off, r.loc_ty[j])
+                } else {
+                    -1
+                };
+                if r.loc_ref[j] {
+                    enc_ref(out, im, fr, off, r.loc_ty[j], -1);
+                } else if at >= 0 {
+                    enc_to(out, im, st.ab_s[at], st.ab_o[at], r.loc_ty[j]);
+                    im.c_fr.push(fr);
+                    im.c_off.push(off);
+                    im.c_n.push(cells);
+                    im.c_s.push(st.ab_s[at]);
+                    im.c_o.push(st.ab_o[at]);
+                } else {
+                    enc(out, im, g, r.loc_ty[j], fr, off);
+                }
+                w_fr.push(fr);
+                w_off.push(off);
+                w_n.push(cells);
+                w_li.push(li);
+                w_at.push(at);
+                w_ty.push(if r.loc_ref[j] {
+                    -1
+                } else {
+                    r.loc_ty[j]
+                });
+            }
+        }
+    }
+    // (a named handler's frame no call holds: its state, its parameters,
+    // run/effects.honk run_with)
+    for i in 0..st.hn {
+        let e = st.hs[i];
+        if e.frame >= 0 && e.han >= 0 && !is_frame(frames[..], e.frame) {
+            match a.decls[g.hans[e.han].decl].d {
+                Handler hd => {
+                    var off = 0;
+                    for p in 0..hd.params.n {
+                        let pt = g.pinfo[g.hans[e.han].pfirst + p].ty;
+                        im.hp_s.push(e.frame);
+                        im.hp_o.push(off);
+                        im.hp_t.push(pt);
+                        off += param_cells(g, pt);
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    return frames;
+}
+
+// A match arm's by-value binder of type t at offset off of frame fr, a
+// payload that is not fixed, binds in place (language §8.1): honki copied
+// it there from the place St.ab_* notes (run/state.honk note_bound), whose
+// entry this is while it is still there; -1 otherwise.
+fn bound_place(g: hchk::Prog&, st: hrun::St&, fr: i64, off: i64, t: i64) -> i64 / { hrun::Memory } {
+    let u = g.types[hchk::settle(g, t)];
+    if u.k != hchk::TK.Variant || u.b < 0 || u.b >= g.enums[u.a].n || fr >= st.ab_head.len {
+        return -1;
+    }
+    let v = g.vars[g.enums[u.a].first + u.b];
+    var nf = false;
+    for j in 0..v.fn_ {
+        nf = nf || not_fixed(g, g.flds[v.ffirst + j].ty, 0);
+    }
+    if !nf {
+        return -1;
+    }
+    var k = st.ab_head[fr];
+    while k >= 0 {
+        if st.ab_off[k] == off && st.ab_fb[k] == hrun::Memory::serial(fr) {
+            return if hrun::Memory::valid(st.ab_s[k], st.ab_b[k]) {
+                k
+            } else {
+                -1
+            };
+        }
+        k = st.ab_next[k];
+    }
+    return -1;
+}
+
+// Whether a value of type t is not of the fixed class (language §3.3): it
+// holds an array that is neither fixed nor of a static capacity, or is a
+// root struct (check/array.honk non_fixed, a fixed array's elements').
+fn not_fixed(g: hchk::Prog&, t: i64, depth: i64) -> bool {
+    if t < 0 || depth > 64 {
+        return false;
+    }
+    let tt = hchk::settle(g, t);
+    let u = g.types[tt];
+    if u.k == hchk::TK.Array {
+        return not_fixed(g, u.a, depth + 1);
+    }
+    if u.k == hchk::TK.Arr {
+        return !(u.b == hchk::A_LIMITED && u.c >= 0);
+    }
+    if u.k == hchk::TK.Enum {
+        return u.b == 1;   // (a variable-mode enum, E..)
+    }
+    if u.k == hchk::TK.Struct {
+        let si = g.structs[u.a];
+        if si.root {
+            return true;
+        }
+        for i in 0..si.n {
+            if not_fixed(g, g.flds[si.first + i].ty, depth + 1) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Whether offset pos lies in the platform layer: honki's own `os` text.
+fn in_platform(s: honki::Source&, pos: i64) -> bool {
+    return s.own >= 0 && pos >= 0 && honki::file_at(s, pos) == s.own;
+}
+
+// The globals an image shows, in the order of their declarations' paths,
+// then lines, then columns (by place within one file): all but the
+// platform layer's.
+fn shown_globals(a: hast::Ast&, g: hchk::Prog&, s: honki::Source&) -> i64[>..] {
+    var out: i64[>..] = [];
+    for i in 0..g.globals.len {
+        let pos = a.toks[g.globals[i].name].pos;
+        if in_platform(s, pos) {
+            continue;
+        }
+        out.push(i);
+        var j = out.len - 1;
+        while j > 0 && global_before(a, g, s, out[j], out[j - 1]) {
+            let x = out[j];
+            out[j] = out[j - 1];
+            out[j - 1] = x;
+            j--;
+        }
+    }
+    return out;
+}
+
+// Whether global x's declaration comes before global y's: its path first,
+// else its place in their file.
+fn global_before(a: hast::Ast&, g: hchk::Prog&, s: honki::Source&, x: i64, y: i64) -> bool {
+    let px = a.toks[g.globals[x].name].pos;
+    let py = a.toks[g.globals[y].name].pos;
+    let fx = honki::file_at(s, px);
+    let fy = honki::file_at(s, py);
+    if fx == fy {
+        return px < py;
+    }
+    let tx = honki::path_of(s, fx);
+    let ty = honki::path_of(s, fy);
+    let n = if tx.len < ty.len {
+        tx.len
+    } else {
+        ty.len
+    };
+    for i in 0..n {
+        if tx[i] != ty[i] {
+            return tx[i] < ty[i];
+        }
+    }
+    return tx.len < ty.len;
+}
+
+// Whether none of cells off..off+n of storage fr was ever written.
+fn unset(fr: i64, off: i64, n: i64) -> bool / { hrun::Memory } {
+    if off < 0 || off + n > hrun::Memory::size(fr) {
+        return true;
+    }
+    for i in 0..n {
+        if hrun::Memory::cell(fr, off + i).t >= 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+// --- the run -----------------------------------------------------------------
+
+// honki::run_under's run of program main (function f, -1 for none) on
+// pargs, its memory recorded into r: its outcome. REF_FUEL and the host's
+// stack budget, as honki::run's caller gives them.
+fn run_recorded(a: hast::Ast&, g: hchk::Prog&, s: honki::Source&, st: hrun::St&, fuel: i64, f: i64, pargs: const u8[:][:], r: MemRec&) -> hrun::Out {
+    st.watched = true;   // (the calls and storages' types the images need)
+    let tape: u64[>..] = [];
+    let lits: u64[>..] = [];
+    let negs: bool[>..] = [];
+    var src: u8[>..] = [];
+    src.append(s.text[..]);
+    var o = hrun::normal();
+    with hrun::Store(hrun::Storages {}) {
+        with hrun::Memory {
+            fn alloc(n: i64, fuel_left: i64&) {
+                hrun::Memory::alloc(n, fuel_left)
+            }
+            fn free_from(s0: i64) {
+                on_free(r, s0);
+                hrun::Memory::free_from(s0);
+            }
+            fn top() {
+                hrun::Memory::top()
+            }
+            fn size(s0: i64) {
+                hrun::Memory::size(s0)
+            }
+            fn aalloc(cells: i64, fuel_left: i64&) {
+                hrun::Memory::aalloc(cells, fuel_left)
+            }
+            fn agrow(s0: i64, cells: i64, fuel_left: i64&) {
+                hrun::Memory::agrow(s0, cells, fuel_left);
+            }
+            fn acap(s0: i64) {
+                hrun::Memory::acap(s0)
+            }
+            fn adie(s0: i64) {
+                on_adie(r, g, s0);
+                hrun::Memory::adie(s0);
+            }
+            fn serial(s0: i64) {
+                hrun::Memory::serial(s0)
+            }
+            fn valid(s0: i64, b: u64) {
+                hrun::Memory::valid(s0, b)
+            }
+            fn cell(s0: i64, o0: i64) {
+                if st.book == 0 {
+                    on_read(r, s0, o0, 1);
+                }
+                hrun::Memory::cell(s0, o0)
+            }
+            fn put(s0: i64, o0: i64, c: hrun::Cell) {
+                hrun::Memory::put(s0, o0, c);
+                if st.book == 0 {
+                    on_write(r, g, s0, o0, 1);
+                }
+            }
+            fn read(s0: i64, o0: i64, into: hrun::Cell[:]) {
+                if st.book == 0 {
+                    on_read(r, s0, o0, into.len);
+                }
+                hrun::Memory::read(s0, o0, into);
+            }
+            fn write(s0: i64, o0: i64, from: const hrun::Cell[:]) {
+                hrun::Memory::write(s0, o0, from);
+                if st.book == 0 {
+                    on_write(r, g, s0, o0, from.len);
+                }
+            }
+            fn fill(s0: i64, o0: i64, n: i64, c: hrun::Cell) {
+                hrun::Memory::fill(s0, o0, n, c);
+                if st.book == 0 {
+                    on_write(r, g, s0, o0, n);
+                }
+            }
+        } {
+            with hrun::Host {
+                fn write(stream: i64, text: const u8[:]) {
+                    snap(r, a, g, s, st, SYNC_WRITE);
+                    ask_write(r.asks, stream, text);
+                    false
+                }
+                fn flush() {
+                    snap(r, a, g, s, st, SYNC_HOST + 1);
+                    false
+                }
+                fn clock(which: i64, t: i64&) {
+                    snap(r, a, g, s, st, SYNC_HOST + 2);
+                    ask_clock(r.asks, which);
+                    t = script_clock(r.script, which);
+                    r.answers[r.answers.len - 1] = t as! u64;
+                    true
+                }
+                fn seed(v: u64&) {
+                    snap(r, a, g, s, st, SYNC_HOST + 3);
+                    v = script_seed();
+                    r.answers[r.answers.len - 1] = v;
+                    true
+                }
+                fn sleep(ms: i64) {
+                    snap(r, a, g, s, st, SYNC_HOST + 4);
+                    ask_sleep(r.asks, ms);
+                    script_sleep(r.script, ms);
+                    true
+                }
+                fn read_line(out: append u8[>..]&) {
+                    snap(r, a, g, s, st, SYNC_HOST + 5);
+                    hrun::HOST_NONE
+                }
+                fn read_in(max: i64, out: append u8[>..]&) {
+                    snap(r, a, g, s, st, SYNC_HOST + 6);
+                    hrun::HOST_NONE
+                }
+                fn read_file(path: const u8[:], out: append u8[>..]&) {
+                    snap(r, a, g, s, st, SYNC_HOST + 7);
+                    hrun::HOST_NONE
+                }
+                fn write_file(path: const u8[:], data: const u8[:], how: i64) {
+                    snap(r, a, g, s, st, SYNC_HOST + 8);
+                    hrun::HOST_NONE
+                }
+                fn exists(path: const u8[:], what: i64, yes: bool&) {
+                    snap(r, a, g, s, st, SYNC_HOST + 9);
+                    hrun::HOST_NONE
+                }
+                fn change(path: const u8[:], what: i64) {
+                    snap(r, a, g, s, st, SYNC_HOST + 10);
+                    hrun::HOST_NONE
+                }
+                fn rename(from: const u8[:], to: const u8[:]) {
+                    snap(r, a, g, s, st, SYNC_HOST + 11);
+                    hrun::HOST_NONE
+                }
+                fn list_dir(path: const u8[:], out: append u8[>..]&) {
+                    snap(r, a, g, s, st, SYNC_HOST + 12);
+                    hrun::HOST_NONE
+                }
+                fn stat(path: const u8[:], follow: bool, info: i64[4]&) {
+                    snap(r, a, g, s, st, SYNC_HOST + 13);
+                    hrun::HOST_NONE
+                }
+                fn env(what: i64, name: const u8[:], out: append u8[>..]&) {
+                    snap(r, a, g, s, st, SYNC_HOST + 14);
+                    ask_env(r.asks, what, name);
+                    hrun::HOST_NONE
+                }
+                fn run(argv: const u8[:], argc: i64, input: const u8[:], out: append u8[>..]&, err: append u8[>..]&, status: i64&) {
+                    snap(r, a, g, s, st, SYNC_HOST + 15);
+                    hrun::HOST_NONE
+                }
+                fn atomic(op: i64, global: i64) {
+                    snap(r, a, g, s, st, SYNC_ATOMIC);
+                    atomic_ask(r, a, g, s, st, op, global);
+                }
+            } {
+                let x, ran = honki::run_under(a, g, src[..], st, fuel, honki::HOST_STACK, tape[..], honki::RUN_MAIN, f, pargs, lits[..], negs[..]);
+                o = x;
+            }
+        }
+        // The run's end: no call is active.
+        st.cn = 0;
+        snap(r, a, g, s, st, SYNC_END);
+    }
+    return o;
+}
