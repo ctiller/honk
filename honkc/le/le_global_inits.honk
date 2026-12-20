@@ -1,0 +1,347 @@
+// What a global initializer may do (language §11.1): it may "call Honk
+// functions calling no `extern fn`", and "Unhandled `Abort` (`Check`,
+// effects §3.3, `Check::stack` past budget, or `abort(...)`) and `exit` are
+// errors". (Its row is `/ {}`, which le_bounds.honk checks.)
+//
+// Initializers run at compile time; this compiler does not run them, so it
+// rejects an exit or an extern call only where the initializer surely makes
+// one: following just the code that always runs, it stops at anything that
+// may leave early (a jump, an operation, a call of a function with a row or
+// one that may `return ... from`). Whether an extern call the initializer
+// can reach but does not make is allowed is open
+// (docs/findings/initializer-extern-reached.md); such a call is accepted.
+// The prelude's externs, over which the language's atomics and `with Check`
+// regions are built (tests/globals' atomic and `with Check` initializers
+// need them), count as no extern fn.
+namespace le;
+import core.core;
+import core.sym;
+import core.list;
+import core.core_ast_names;
+import front.clone;
+import .le_state;
+import .le_rows;
+
+// What surely_forbidden finds for the builtin exit.
+let EXIT_CALLED: i64 = -2;
+
+fn is_exit_call(c: i64) -> bool {
+    match core::node_kind(c) {
+        Ident id => {
+            return id.ns == 0 && core::text(id.name) == "exit" && !core::ns_has_functions(0, id.name);
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// The site at call n among rng's, -1 if none.
+fn site_at(rng: core::List, n: i64) -> i64 {
+    for i in 0..rng.n {
+        if le::Le::sites()[rng.first + i].node == n {
+            return rng.first + i;
+        }
+    }
+    return -1;
+}
+
+fn fn_sites(f: i64) -> core::List {
+    return if f >= 0 && f < le::Le::site_ranges().len {
+        le::Le::site_ranges()[f]
+    } else {
+        core::empty()
+    };
+}
+
+// Whether n holds a `return ... from`, nested functions included.
+fn returns_from(n: i64) -> bool {
+    if n < 0 {
+        return false;
+    }
+    match core::node_kind(n) {
+        Return r => {
+            if r.from_ != 0 {
+                return true;
+            }
+        },
+        FnDecl x => {
+            return returns_from(core::Core::functions()[x.v].body);
+        },
+        _ => {},
+    }
+    var found = false;
+    clone::children(n) {
+        c => if !found && returns_from(c) {
+            found = true;
+        }
+    };
+    return found;
+}
+
+// Whether a call of f may leave its caller's code early: f has a row (a
+// handler of it may unwind), may `return ... from`, or calls one that may.
+fn fn_may_leave(f: i64, seen: i64) -> bool {
+    if f < 0 || set_has(seen, f) {
+        return false;
+    }
+    set_insert(seen, f);
+    let sf = core::Core::functions()[f];
+    if sf.is_extern {
+        return false;
+    }
+    if f < le::Le::rows().len && core::len(le::Le::rows()[f]) > 0 {
+        return true;
+    }
+    if returns_from(sf.body) {
+        return true;
+    }
+    let rng = fn_sites(f);
+    for i in 0..rng.n {
+        let s = le::Le::sites()[rng.first + i];
+        for k in 0..core::len(s.fns) {
+            if fn_may_leave(core::at(s.fns, k), seen) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Whether n, code whose sites are among rng's, may leave early: a return,
+// break or continue, an operation, or a call that may (fn_may_leave).
+fn may_leave(n: i64, rng: core::List, seen: i64) -> bool {
+    if n < 0 {
+        return false;
+    }
+    match core::node_kind(n) {
+        FnDecl _ => {
+            return false;
+        },
+        FunVal _ => {
+            return false;
+        },
+        Return _ => {
+            return true;
+        },
+        Break _ => {
+            return true;
+        },
+        Continue => {
+            return true;
+        },
+        Call c => {
+            match core::node_kind(c.callee) {
+                Ident id => {
+                    // (`abort(...)` is Abort's operation.)
+                    if core::text(id.name) == "abort" || core::text(id.name) == "Abort::abort" {
+                        return true;
+                    }
+                },
+                _ => {},
+            }
+            let si = site_at(rng, n);
+            if si >= 0 {
+                let s = le::Le::sites()[si];
+                if s.kind == SITE_EFFECT {
+                    return true;
+                }
+                for k in 0..core::len(s.fns) {
+                    if fn_may_leave(core::at(s.fns, k), seen) {
+                        return true;
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    var found = false;
+    clone::children(n) {
+        c => if !found && may_leave(c, rng, seen) {
+            found = true;
+        }
+    };
+    return found;
+}
+
+// What evaluating n surely calls that an initializer may not: EXIT_CALLED,
+// an extern fn, or -1. Only code that always runs counts: a branch's
+// condition, a loop's condition or source, the left of && and ||, a with's
+// arguments and body, and in a block the statements up to one that may
+// leave early; a call counts when it has one callee.
+fn surely_forbidden(n: i64, rng: core::List, seen: i64) -> i64 {
+    if n < 0 {
+        return -1;
+    }
+    match core::node_kind(n) {
+        FnDecl _ => {
+            return -1;
+        },
+        FunVal _ => {
+            return -1;
+        },
+        Defer _ => {
+            return -1;
+        },
+        Call c => {
+            if is_exit_call(c.callee) {
+                return EXIT_CALLED;
+            }
+            let r0 = surely_forbidden(c.callee, rng, seen);
+            if r0 != -1 {
+                return r0;
+            }
+            for i in 0..core::len(c.args) {
+                let r = surely_forbidden(core::at(c.args, i), rng, seen);
+                if r != -1 {
+                    return r;
+                }
+            }
+            let si = site_at(rng, n);
+            if si < 0 || core::len(le::Le::sites()[si].fns) != 1 {
+                return -1;
+            }
+            return fn_surely_forbidden(core::at(le::Le::sites()[si].fns, 0), seen);
+        },
+        Block b => {
+            for i in 0..core::len(b.stmts) {
+                let st = core::at(b.stmts, i);
+                let r = surely_forbidden(st, rng, seen);
+                if r != -1 {
+                    return r;
+                }
+                if may_leave(st, rng, new_set()) {
+                    return -1;
+                }
+            }
+            return surely_forbidden(b.tail, rng, seen);
+        },
+        IfExpr x => {
+            return surely_forbidden(x.cond, rng, seen);
+        },
+        While x => {
+            return surely_forbidden(x.cond, rng, seen);
+        },
+        ForLoop f__b => {
+            return surely_forbidden(core::forloop_of(f__b.d).iter, rng, seen);
+        },
+        MatchExpr m => {
+            return surely_forbidden(m.scrutinee, rng, seen);
+        },
+        Binary x => {
+            if x.op == core::TType.AndAnd || x.op == core::TType.OrOr {
+                return surely_forbidden(x.lhs, rng, seen);
+            }
+        },
+        WithExpr w__b => {
+            // (Its members run only when called. Under `with Check` any
+            // check its body makes may unwind out of it.)
+            let w = core::withexpr_of(w__b.d);
+            for i in 0..core::len(w.handler_args) {
+                let r = surely_forbidden(core::at(w.handler_args, i), rng, seen);
+                if r != -1 {
+                    return r;
+                }
+            }
+            if with_effect(n) == core::intern("Check") {
+                return -1;
+            }
+            return surely_forbidden(w.body, rng, seen);
+        },
+        _ => {},
+    }
+    var found = -1;
+    clone::children(n) {
+        c => if found == -1 {
+            found = surely_forbidden(c, rng, seen);
+        }
+    };
+    return found;
+}
+
+fn fn_surely_forbidden(f: i64, seen: i64) -> i64 {
+    if f < 0 || set_has(seen, f) {
+        return -1;
+    }
+    set_insert(seen, f);
+    let sf = core::Core::functions()[f];
+    if sf.is_extern {
+        return if sf.line.file_idx != core::Core::sc().prelude_file {
+            f
+        } else {
+            -1
+        };
+    }
+    if sf.body < 0 || f >= le::Le::site_ranges().len {
+        return -1;
+    }
+    return surely_forbidden(sf.body, le::Le::site_ranges()[f], seen);
+}
+
+fn fn_shown(f: i64) -> const u8[:] {
+    let sf = core::Core::functions()[f];
+    return if sf.qname != 0 {
+        core::text(sf.qname)
+    } else {
+        core::text(sf.name)
+    };
+}
+
+// Reports the first initializer surely calling exit or an extern fn; true
+// if one does.
+fn global_inits_forbidden() -> bool {
+    for gi in 0..core::globals_len() {
+        match core::node_kind(core::globals_at(gi)) {
+            VarDecl d__b => {
+                let d = core::vardecl_of(d__b.d);
+                if core::len(d.inits) == 0 || core::len(d.names) == 0 {
+                    continue;
+                }
+                let init = core::at(d.inits, 0);
+                let g = core::text(core::at(d.names, 0));
+                let r = surely_forbidden(init, le::Le::st().global_sites, new_set());
+                if r == EXIT_CALLED {
+                    report_at(core::node_line(init), core::intern(f"evaluating the initializer of {g} calls exit, which is an error (language §11.1)"));
+                    return true;
+                }
+                if r >= 0 {
+                    report_at(core::node_line(init), core::intern(f"evaluating the initializer of {g} calls the extern fn {fn_shown(r)}, and an initializer may call only Honk functions calling no extern fn (language §11.1)"));
+                    return true;
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+// Whether some global initializer calls anything.
+fn inits_call() -> bool {
+    for gi in 0..core::globals_len() {
+        match core::node_kind(core::globals_at(gi)) {
+            VarDecl d__b => {
+                let d = core::vardecl_of(d__b.d);
+                if core::len(d.inits) > 0 && any_call(core::at(d.inits, 0)) {
+                    return true;
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+fn any_call(n: i64) -> bool {
+    match core::node_kind(n) {
+        Call _ => {
+            return true;
+        },
+        _ => {},
+    }
+    var found = false;
+    clone::children(n) {
+        c => if !found && any_call(c) {
+            found = true;
+        }
+    };
+    return found;
+}
