@@ -42,6 +42,32 @@ metadata, stride, pool origin) and the non-null store audit run on every
 interpreter every fact of a trusted tier is asserted as the program runs.
 `build --backend x64 -o <exe>` keeps an x64 executable.
 
+## Windows executables from x64
+
+Use an x86-64 MinGW-w64 GCC with the [x64 driver](driver/stage_x64_win.honk).
+On Linux, a compiler basename beginning with `x86_64-w64-mingw32-`
+selects Windows cross-linking. On Windows x64 the driver expects
+MinGW `gcc` or an explicit `--cc`. It emits an [AMD64 COFF object](be/obj/coff.honk)
+and links the PE32+ executable against the Windows runtime. The linker
+compiles the glue and runtime. Honk functions use the x64 backend.
+
+```sh
+build/honkc build --backend x64 -O1 --trust=unverified --no-debug honkc/main.honk -o build/honkc-pe
+build/honkc-pe build --trust=unverified --backend x64 --cc x86_64-w64-mingw32-gcc -O0 --no-debug honkc/be/x64/pe_test.honk -o build/pe-test.exe
+```
+
+Run `build/pe-test.exe` on Windows. Expect `12375` and status zero.
+The [DLL test](be/x64/pe_test.honk) mixes integer, pointer and floating
+arguments, including two stack arguments. The [calling convention](demand/be_x64_isel.honk)
+supports single-threaded programs with scalar and plain reference DLL
+arguments. Worker threads, catch regions and by-value DLL aggregates
+are unsupported. In a Windows checkout under WSL, run the
+[linker checks](be/x64/pe_test.py) with
+`python3 honkc/be/x64/pe_test.py --honkc build/honkc-pe`.
+They require Windows executable interop and accept `--cc`.
+
+## Trust
+
 Everything above runs under `--trust=unverified` only: `--trust=verified`
 (`build`'s default) refuses, since no lowering pass is proved against
 `honki` (tools §7.1).

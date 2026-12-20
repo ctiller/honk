@@ -42,6 +42,12 @@ struct Node {
     sort_modulate: f32[4],
     last_child: i64 = -1, previous: i64 = -1,
 }
+// A buffer upload includes every instance in the resource AABB. Changing
+// visibility updates the resource but keeps each item's last draw rect.
+// Transform writes redraw all holders. A texture swap redraws just its item.
+struct InstanceBounds { valid: bool = false, version: u64 = 0, count: i64 = -1 }
+struct InstanceUpdate { branch: i64, bounds: InstanceBounds }
+
 struct RepeatUpdate { branch: i64, basis: Transform2D }
 struct Specular {
     texture: i64 = -1,
@@ -92,6 +98,7 @@ root struct Tree {
     layers: LayerRoot[>..] = [],
     repeat_bytes: i64 = 0,
     repeat_updates: RepeatUpdate[>..] = [],
+    instance_updates: InstanceUpdate[>..] = [],
     vertices: Vertex[>..] = [],
     indices: u32[>..] = [],
     texels: f32[4][>..] = [],
@@ -120,6 +127,7 @@ fn begin_layer(tree: Tree&, key: CanvasKey, transform: Transform2D, visible: boo
 }
 
 struct DrawList {
+    instances: const Instance2D[:] = [], surface_ends: const i64[:] = [],
     sampler_id: i64 = -1,
     vertices: const Vertex[:], indices: const u32[:], texels: const f32[4][:],
     bounds: LocalClip = LocalClip.None,
@@ -143,6 +151,61 @@ fn owner_modulate(local: f32[4], inherited: f32[4]) -> f32[4] / {} {
     return out;
 }
 
+fn emit_instance(tree: Tree&, list: DrawList, model: Transform2D, slot: u32, sheet: ParticleAnimation,
+    phase: f32, tint: f32[4], offset: u32, light: u32, sampler: u32, white: bool) / {} {
+    let binding = if sheet.enabled {
+        particle_rows(tree.texels, model, slot, sheet, phase)
+    } else {
+        slot
+    };
+    for v in list.vertices {
+        let key = if (v.image[3] & 512u32) != 0u32 {
+            (sampler & 3u32) | 4u32
+        } else {
+            sampler
+        };
+        let mode = if list.sampler_id >= 0 {
+            bind_sampler(tree.samplers[list.sampler_id] by runtime_check(), key)
+        } else {
+            key
+        };
+        let flags = mode | light | (v.image[3] & (6448u32 | 0xfc000u32));
+        let image: u32[4] = if white {
+            [0u32, 1u32, 1u32, flags | 8192u32]
+        } else {
+            [offset + v.image[0], v.image[1], v.image[2], flags]
+        };
+        let point = if sheet.enabled {
+            v.point
+        } else {
+            vertex_xform(model, v.point)
+        };
+        tree.vertices.push(Vertex { point: point, color: multiply(tint, v.color),
+            uv: v.uv, image: image, bounds: v.bounds, slot: binding });
+    }
+}
+
+// The renderer submits every visible instance of a surface before
+// advancing to the next surface. Keep that order for overlapping alpha.
+fn emit_indices(tree: Tree&, list: DrawList, base: u32, count: i64) / {} {
+    var first = 0;
+    for end in list.surface_ends {
+        for i in 0..count {
+            let start = base + (i * list.vertices.len by runtime_check()) as! u32;
+            for index in (list.indices[first..end] by runtime_check()) {
+                tree.indices.push(start + index);
+            }
+        }
+        first = end;
+    }
+    for i in 0..count {
+        let start = base + (i * list.vertices.len by runtime_check()) as! u32;
+        for index in (list.indices[first..] by runtime_check()) {
+            tree.indices.push(start + index);
+        }
+    }
+}
+
 // Snapshot a draw list. A negative result leaves the tree unchanged.
 fn add_list(tree: Tree&, parent: i64, local: Item, order: Order, list: DrawList, resident: i64 = -1, repeat: RepeatGrid = RepeatGrid {}, local_clip: LocalClip = LocalClip.None) -> i64
     ensures result < 0 || result == old(tree.nodes.len) && tree.nodes.len == result + 1;
@@ -156,6 +219,13 @@ fn add_list(tree: Tree&, parent: i64, local: Item, order: Order, list: DrawList,
         || (resident < 0 && list.texels.len > 8388608 - tree.texels.len)
         || (resident >= 0 && resident > tree.texels.len - list.texels.len) {
         return -1;
+    }
+    var previous_end = 0;
+    for end in list.surface_ends {
+        if end < previous_end || end > list.indices.len {
+            return -1;
+        }
+        previous_end = end;
     }
     for i in list.indices {
         if i >= list.vertices.len {
@@ -320,7 +390,26 @@ fn add_list(tree: Tree&, parent: i64, local: Item, order: Order, list: DrawList,
     };
     if drawable && touches_viewport(bounds, tree.extent) {
         let counts = repeat_counts(grid);
-        let copies = counts[0] * counts[1] by runtime_check();
+        let count = max(1, list.instances.len);
+        let repeats = counts[0] * counts[1] by runtime_check();
+        // Empty repeat sources pass the grid to children without emitting copies.
+        var copies = 1;
+        if list.vertices.len > 0 {
+            if repeats > (0xffffffff / count by runtime_check()) {
+                return -1;
+            }
+            copies = repeats * count by runtime_check();
+        }
+        let sheet = state.material.particles;
+        if sheet.enabled && list.vertices.len > 0 {
+            var available = 8388608 - tree.texels.len by runtime_check();
+            if resident < 0 {
+                available -= list.texels.len; by runtime_check()
+            }
+            if sheet.columns == 0 || sheet.rows == 0 || copies > available / 3 {
+                return -1;
+            }
+        }
         // Bound the extra upload generated by repeat expansion to 128 MiB
         // across the frame. Check before linking the child or copying pixels.
         let bytes = list.vertices.len * 72 + list.indices.len * 4 by runtime_check();
@@ -362,34 +451,16 @@ fn add_list(tree: Tree&, parent: i64, local: Item, order: Order, list: DrawList,
                     let world = repeat_transform(grid, state.transform, x, y);
                     let model = compose(inverse, world);
                     let base = tree.vertices.len as u32 by runtime_check();
-                    for v in list.vertices {
-                        let key = if (v.image[3] & 512u32) != 0u32 {
-                            (sampler & 3u32) | 4u32
-                        } else {
-                            sampler
-                        };
-                        let mode = if list.sampler_id >= 0 {
-                            bind_sampler(tree.samplers[list.sampler_id] by runtime_check(), key)
-                        } else {
-                            key
-                        };
-                        let flags = mode | light | (v.image[3] & (6448u32 | 0xfc000u32));
-                        let image: u32[4] = if white {
-                            [0u32, 1u32, 1u32, flags | 8192u32]
-                        } else {
-                            [offset + v.image[0], v.image[1], v.image[2], flags]
-                        };
-                        let point = if tree.viewport.snap_2d_vertices_to_pixel {
-                            vertex_xform(model, v.point)
-                        } else {
-                            xform(model, v.point)
-                        };
-                        tree.vertices.push(Vertex { point: point, color: multiply(tint, v.color),
-                            uv: v.uv, image: image, bounds: v.bounds, slot: slot });
+                    if list.instances.len == 0 {
+                        emit_instance(tree, list, model, slot, sheet, 0, tint, offset, light, sampler, white);
+                    } else {
+                        for instance in list.instances {
+                            let placement = compose(model, instance.transform);
+                            emit_instance(tree, list, placement, slot, sheet, instance.custom[2],
+                                multiply(tint, instance.color), offset, light, sampler, white);
+                        }
                     }
-                    for i in list.indices {
-                        tree.indices.push(base + i);
-                    }
+                    emit_indices(tree, list, base, count);
                 }
             }
         }

@@ -45,7 +45,7 @@ GS_API void gs_dl_bind(const gs_dllib *libs, int64_t nlibs, const gs_dlbind *bin
         for (int64_t b = 0; b < nbinds; b++) {
             if (binds[b].lib != l) continue;
 #ifdef _WIN32
-            void *f = (void *)GetProcAddress(h, binds[b].sym);
+            FARPROC f = GetProcAddress(h, binds[b].sym);
 #else
             void *f = dlsym(h, binds[b].sym);
 #endif
@@ -54,7 +54,9 @@ GS_API void gs_dl_bind(const gs_dllib *libs, int64_t nlibs, const gs_dlbind *bin
                          binds[b].sym);
                 gs_panic(msg);
             }
-            *binds[b].slot = f;
+            /* On Windows the address comes back as a function pointer.
+               Copy its representation into the pointer-sized DLL slot. */
+            memcpy(binds[b].slot, &f, sizeof f);
         }
     }
 }

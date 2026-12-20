@@ -20,6 +20,16 @@ those another variant of the enum could. `bare_pad_*`: a variable-mode
 payload is laid out without the padding a bare `pad` inserts in a variant's
 own value, and every read and copy between the two uses each one's offsets.
 
+`reference_copies*`: a reference to a variant, or a `copy` of one, where the
+enum's value goes is the value it names (§4.1), in every place a value goes.
+`reference_calls`: the same for a call, a block or an `if` whose value is
+such a reference.
+`reference_written`: `&w` written out, of a fixed-mode enum or of a
+reference to one, where the enum's variable mode goes.
+
+`reference_call_fields`: a call returning a reference to a variant, given
+where a fixed-mode enum field, payload or element goes.
+
 `mode_copy_*`: a variable-mode value, or a reference to one, where its enum's
 fixed mode goes is copied only by `copy` (§4.1): a call's result is taken
 as it is, but not as the value of a branch, a block or a body, as honki has
