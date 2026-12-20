@@ -53,7 +53,16 @@ def main():
         # Target selection must test the prefix even when the triple
         # also appears later in a cross-toolchain wrapper's name.
         cc = work / "x86_64-w64-mingw32-x86_64-w64-mingw32-gcc"
-        cc.write_text(f'#!/bin/sh\nexec {shlex.quote(args.cc)} {flags} "$@"\n')
+        symbols = work / "imports.txt"
+        cc.write_text(f"""#!/bin/sh
+set -e
+for file do
+    case "$file" in
+        *.obj) nm -u "$file" > {shlex.quote(str(symbols))} ;;
+    esac
+done
+exec {shlex.quote(args.cc)} {flags} "$@"
+""")
         cc.chmod(0o755)
         build = [args.honkc.resolve(), "build", "--backend", "x64", "--cc", cc,
                  "--no-debug", "--trust=unverified"]
@@ -61,12 +70,36 @@ def main():
         source.write_text(MIXED)
         subprocess.run([cc, "-shared", "-x", "c", "-", "-o", work / "mixed.dll"],
                        input=DLL.encode(), check=True)
+        cases = [(source, b""), (Path(__file__).with_suffix(".honk").resolve(), b"12375"),
+                 (Path(__file__).with_name("math_test.honk").resolve(), b""),
+                 (Path(__file__).with_name("math_export_test.honk").resolve(), b""),
+                 (Path(__file__).with_name("program_test.honk").resolve(), b"")]
+        # Keep the same frame layout but give it less than one array.
+        large = Path(__file__).with_name("program_test.honk").read_text()
+        small = work / "small.honk"
+        small.write_text(large.replace("stack(1 << 24)", "stack(1 << 14)"))
         for opt in ("-O0", "-O1"):
-            for program, expected in [(source, b""), (Path(__file__).with_suffix(".honk").resolve(), b"12375")]:
+            for program, expected in cases:
                 exe = work / (program.stem + ".exe")
+                symbols.unlink(missing_ok=True)
                 subprocess.run([*build, opt, program, "-o", exe], cwd=ROOT, check=True)
+                if program.stem == "math_test":
+                    # A direct SysV call can get the right value by luck if
+                    # the Win64 implementation never uses its home space.
+                    imports = {line.split()[-1] for line in symbols.read_text().splitlines() if line.strip()}
+                    functions = {"fabs", "fabsf", "fma", "fmaf", "frexp", "ldexp", "fmod", "fmodf"}
+                    if functions & imports or not {"gs_" + f for f in functions} <= imports:
+                        raise ValueError(f"expected Win64 math adapters at {opt}: {imports}")
                 if subprocess.check_output([exe], cwd=work, timeout=30) != expected:
                     raise ValueError(f"unexpected DLL result for {program} at {opt}")
+            budget = Path(__file__).with_name("budget_test.honk").resolve()
+            for test, marker in [(budget, b"roomy returned"), (small, b"")]:
+                exe = work / (test.stem + ".exe")
+                subprocess.run([*build, opt, test, "-o", exe], cwd=ROOT, check=True)
+                result = subprocess.run([exe], cwd=work, timeout=30, capture_output=True)
+                if (result.returncode != 70 or result.stdout != marker
+                        or b"native call stack overflow" not in result.stderr):
+                    raise ValueError(f"{test.stem} stack budget at {opt}: {result}")
         # MinGW normally supplies an extension, but -o names one
         # exact file. A neighboring executable must survive the build.
         source.write_text("program main() -> i64 / {} { 17 }\n")

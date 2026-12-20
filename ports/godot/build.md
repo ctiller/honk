@@ -56,12 +56,22 @@ project theme path and viewport settings. It does not copy
 the whole project. Rendering and instantiation happen at launch.
 
 Copy the executable alone to a Windows machine with a compatible Vulkan
-driver. It presents the initial frame in a resizable window. Escape exits.
-This is a static scene viewer for the [implemented subset](README.md).
-There is no script execution, physics loop or animation playback.
+driver. The resizable player runs canvas [AnimatedSprite2D](animation.honk)
+autoplay. Space pauses or resumes, Right steps once while paused and
+Escape exits. Only the sprite playheads advance. Other scene state and
+3D views stay static. There is no script execution or physics loop.
+
+```powershell
+build/godot.exe build ports/godot/fixtures build/Beacon.exe --scene res://beacon.tscn --size 240 144
+build/Beacon.exe --snapshot build/Beacon.html --frame 35
+build/Beacon.exe
+```
+
 `--snapshot OUTPUT.html` saves the inspector view without opening a window.
-Append `--device N` to either player invocation to select a Vulkan adapter
-(default 0).
+Add `--frame N` to advance N process ticks before capture (0 through 3600,
+default 0). Each tick is 1/60 second. Interactive playback measures elapsed
+time through Clock and catches up at most 250 ms per event. Append
+`--device N` to either invocation to select a Vulkan adapter (default 0).
 
 ## Comparisons
 
@@ -79,5 +89,8 @@ After `tools`, `compare [ADAPTER]` runs the desktop isolation test, the
 [standalone build comparison](build_fingerprint.py), then the offline, live
 and editor [fingerprinters](inspector.md#checks). It stops on a failed
 command. The project check moves the source directory before launch and
-compares trees and RGBA bytes with Godot on the same GPU. The native
-window tests run on a private desktop and Chrome runs headless.
+compares trees and RGBA bytes with Godot on the same GPU. For animation
+it sends Godot the specified number of internal process notifications
+at 60 Hz. On a private desktop the native tests compare individual
+steps against a 17-color Godot sequence and check for sustained playback
+before and after pausing. Chrome runs headless.
