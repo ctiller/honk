@@ -89,6 +89,9 @@ RUNNERS = {
     "honkc/front/testdata/source_spans/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/le/testdata/global_initializers/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
     "honkc/le/testdata/handler_member_names/run.py": [
         ["--honkc", "{honkc}", "--backend", "x64"],
         ["--honkc", "{honkc}", "--backend", "c"],
@@ -135,6 +138,9 @@ RUNNERS = {
     ],
     "honkc/proof/testdata/enum_discharge/run.py": [
         ["--honkc", "{honkc}"],
+    ],
+    "honkc/proof/testdata/forall_binders/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
     ],
     "honkc/proof/testdata/ref_writes/run.py": [
         ["--honkc", "{honkc}", "--repo", "{root}"],
