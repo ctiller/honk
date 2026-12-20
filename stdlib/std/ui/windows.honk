@@ -1,0 +1,254 @@
+namespace ui;
+import .window;
+import std.os.win32;
+
+struct WindowsState {
+    tick_ms: u32 = 0,
+    hwnd: u64 = 0, buffer: win32::Buffer = win32::Buffer {},
+    width: i32 = 0, height: i32 = 0, captured: bool = false,
+    painting: bool = false, failed: bool = false, pending: bool = false, refresh: bool = false, wheel: i32 = 0,
+}
+
+fn virtual_key(code: u64) -> Key / {} {
+    match code {
+        8 => Key.Backspace,
+        9 => Key.Tab,
+        13 => Key.Enter,
+        27 => Key.Escape,
+        32 => Key.Space,
+        35 => Key.End,
+        36 => Key.Home,
+        37 => Key.Left,
+        38 => Key.Up,
+        39 => Key.Right,
+        40 => Key.Down,
+        46 => Key.Delete,
+        _ => Key.None,
+    }
+}
+
+fn signed_word(value: u64) -> i32 / {} {
+    let low = (value & 65535) as! i32;
+    if low >= 32768 {
+        low - 65536
+    } else {
+        low
+    }
+}
+
+fn receive(s: WindowsState&) -> Event / { win32::Win32 } {
+    loop {
+        if s.hwnd == 0 {
+            return Event { kind: Kind.Close };
+        }
+        var m = win32::Message {};
+        if s.pending {
+            s.pending = false;
+            m.window = s.hwnd;
+            m.code = 15;
+        } else {
+            let timeout = if s.tick_ms == 0 {
+                120u32
+            } else {
+                min(120u32, s.tick_ms)
+            };
+            match win32::Win32::get_message(s.hwnd, m, timeout) {
+                Failed => {
+                    return Event { kind: Kind.Error };
+                },
+                Quit => {
+                    return Event { kind: Kind.Close };
+                },
+                Idle => {
+                    var extent = win32::Rect {};
+                    if !win32::Win32::client_rect(s.hwnd, extent) {
+                        return Event { kind: Kind.Error };
+                    }
+                    if extent.right == s.width && extent.bottom == s.height {
+                        // Window creation and resize can replace the client
+                        // surface after our first blit. Replay the retained
+                        // bitmap once the message queue has settled.
+                        if s.refresh {
+                            s.refresh = false;
+                            if !win32::Win32::bit_blt(s.buffer) {
+                                return Event { kind: Kind.Error };
+                            }
+                        }
+                        if s.tick_ms != 0 && s.width > 0 && s.height > 0 {
+                            return Event { kind: Kind.Tick, width: s.width, height: s.height };
+                        }
+                        continue;
+                    }
+                    m.window = s.hwnd;
+                    m.code = 15;
+                },
+                Message => {
+                    if m.code == 18 {
+                        return Event { kind: Kind.Close };
+                    }
+                },
+            }
+            if m.window != s.hwnd {
+                win32::Win32::dispatch(m);
+                continue;
+            }
+        }
+        if m.code == 16 {
+            return Event { kind: Kind.Close };
+        }
+        if m.code == 15 {
+            win32::Win32::validate(s.hwnd);
+        }
+        var bounds = win32::Rect {};
+        if !win32::Win32::client_rect(s.hwnd, bounds) {
+            return Event { kind: Kind.Error };
+        }
+        s.width = bounds.right;
+        s.height = bounds.bottom;
+        var event = Event { width: s.width, height: s.height };
+        match m.code {
+            15 => {},
+            256 => {
+                win32::Win32::dispatch(m);
+                event.kind = Kind.Key;
+                event.key = virtual_key(m.word);
+                event.shift = win32::Win32::key_down(16);
+            },
+            258 => {
+                if m.word < 32 || m.word > 65535 {
+                    continue;
+                }
+                event.kind = Kind.Character;
+                event.character = m.word as! u32;
+            },
+            512,
+            513,
+            514,
+            522 => {
+                event.x = signed_word(m.param);
+                event.y = signed_word(m.param >> 16);
+                event.kind = Kind.Move;
+                if m.code == 513 {
+                    win32::Win32::set_capture(s.hwnd);
+                    s.captured = true;
+                    event.kind = Kind.Down;
+                } else if m.code == 514 {
+                    if s.captured {
+                        win32::Win32::release_capture();
+                        s.captured = false;
+                    }
+                    event.kind = Kind.Up;
+                } else if m.code == 522 {
+                    var point = win32::Point { x: event.x, y: event.y };
+                    if !win32::Win32::screen_to_client(s.hwnd, point) {
+                        continue;
+                    }
+                    event.x = point.x;
+                    event.y = point.y;
+                    event.kind = Kind.Wheel;
+                    s.wheel += signed_word(m.word >> 16); by runtime_check()
+                    event.wheel = s.wheel / 120;
+                    s.wheel %= 120;
+                }
+            },
+            _ => {
+                win32::Win32::dispatch(m);
+                continue;
+            },
+        }
+        if s.width > 0 && s.height > 0 {
+            return event;
+        }
+    }
+}
+
+fn colorref(rgb: u32) -> u32 / {} {
+    ((rgb & 255) << 16) | (rgb & 65280) | ((rgb >> 16) & 255)
+}
+
+fn drawable(r: Rect) -> bool / {} {
+    r.w > 0 && r.h > 0 && r.x <= (2147483647 - r.w by runtime_check()) && r.y <= (2147483647 - r.h by runtime_check())
+}
+
+fn native_rect(r: Rect) -> win32::Rect / {} {
+    win32::Rect { left: r.x, top: r.y, right: (r.x + r.w by runtime_check()), bottom: (r.y + r.h by runtime_check()) }
+}
+
+fn blit(dc: u64, area: Rect, width: i32, height: i32, pixels: const u8[:]) -> bool / { win32::Win32 } {
+    if width < 1 || height < 1 || width > 16384 || height > 16384 || pixels.len != width as i64 * height * 4 {
+        return false;
+    }
+    var bgra: u8[>..] = [];
+    bgra.append(pixels) by runtime_check();
+    for i in 0..pixels.len / 4 {
+        let offset = i * 4;
+        bgra[offset]⚠️ = pixels[offset + 2] by runtime_check();
+        bgra[offset + 2]⚠️ = pixels[offset];
+    }
+    win32::Win32::stretch_dibits(dc, native_rect(area), width, height, bgra)
+}
+
+handler Windows(s: WindowsState&) for Window {
+    fn open(title: const u8[:], width: i32, height: i32) -> bool {
+        if s.hwnd != 0 {
+            return false;
+        }
+        s.hwnd = win32::Win32::create_window(title, width, height);
+        s.pending = s.hwnd != 0;
+        s.pending
+    }
+    fn next() -> Event {
+        receive(s)
+    }
+    fn begin(background: u32) -> bool {
+        if s.painting || s.hwnd == 0 || s.width < 1 || s.height < 1 {
+            return false;
+        }
+        if s.buffer.width != s.width || s.buffer.height != s.height {
+            if !win32::Win32::create_buffer(s.hwnd, s.width, s.height, s.buffer) {
+                return false;
+            }
+            s.refresh = true;
+        }
+        s.failed = false;
+        s.painting = win32::Win32::fill_rect(s.buffer.dc, win32::Rect { right: s.width, bottom: s.height }, colorref(background));
+        s.painting
+    }
+    fn fill(area: Rect, color: u32) {
+        if s.painting && drawable(area) && !win32::Win32::fill_rect(s.buffer.dc, native_rect(area), colorref(color)) {
+            s.failed = true;
+        }
+    }
+    fn text(area: Rect, color: u32, words: const u8[:], align: Align) {
+        // DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS
+        let flags: u32 = match align {
+            Left => 0x8824,
+            Center => 0x8825,
+            Right => 0x8826,
+        };
+        if s.painting && drawable(area) && !win32::Win32::draw_text(s.buffer.dc, native_rect(area), colorref(color), words, flags) {
+            s.failed = true;
+        }
+    }
+    fn image(area: Rect, width: i32, height: i32, rgbx: const u8[:]) {
+        if s.painting && drawable(area) && !blit(s.buffer.dc, area, width, height, rgbx) {
+            s.failed = true;
+        }
+    }
+    fn present() -> bool {
+        let ok = s.painting && !s.failed && win32::Win32::bit_blt(s.buffer);
+        s.painting = false;
+        s.refresh = s.refresh && ok;
+        ok
+    }
+    fn close() {
+        if s.hwnd != 0 {
+            if s.captured {
+                win32::Win32::release_capture();
+            }
+            win32::Win32::delete_buffer(s.buffer);
+            win32::Win32::destroy_window(s.hwnd);
+            s = WindowsState {};
+        }
+    }
+}

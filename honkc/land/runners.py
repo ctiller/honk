@@ -17,6 +17,9 @@ RUNNERS = {
     "honkc/be/testdata/a64/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/be/testdata/atomic_init/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
     "honkc/be/testdata/atomic_ops/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
@@ -86,6 +89,9 @@ RUNNERS = {
     "honkc/front/testdata/source_spans/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/le/testdata/global_initializers/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
     "honkc/le/testdata/handler_member_names/run.py": [
         ["--honkc", "{honkc}", "--backend", "x64"],
         ["--honkc", "{honkc}", "--backend", "c"],
@@ -133,6 +139,9 @@ RUNNERS = {
     "honkc/proof/testdata/enum_discharge/run.py": [
         ["--honkc", "{honkc}"],
     ],
+    "honkc/proof/testdata/forall_binders/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
     "honkc/proof/testdata/ref_writes/run.py": [
         ["--honkc", "{honkc}", "--repo", "{root}"],
     ],
@@ -166,7 +175,13 @@ RUNNERS = {
     "honkc/tc/testdata/default_type_arguments/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/tc/testdata/bare_breaks/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
     "honkc/tc/testdata/effect_defaults/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/format_hooks/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
     "honkc/tc/testdata/exclusive_escape/run.py": [
@@ -193,6 +208,9 @@ RUNNERS = {
     "honkc/tc/testdata/local_type_scopes/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/tc/testdata/linear_pointee_copies/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
     "honkc/tc/testdata/long_returns/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
@@ -201,6 +219,11 @@ RUNNERS = {
     ],
     "honkc/tc/testdata/mixed_string_branches/run.py": [
         ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
+    ],
+    "honkc/tc/testdata/name_meanings/run.py": [
+        ["--honkc", "{honkc}", "--backend", "x64"],
+        ["--honkc", "{honkc}", "--backend", "c"],
+        ["--honkc", "{honkc}", "--backend", "ir"],
     ],
     "honkc/tc/testdata/nominal_defaults/run.py": [
         ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
@@ -225,6 +248,9 @@ RUNNERS = {
     ],
     "honkc/tc/testdata/temporary_shapes/run.py": [
         ["--honkc", "{honkc}"],
+    ],
+    "honkc/tc/testdata/uncalled_rows/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
     ],
     "honkc/tc/testdata/variant_branches/run.py": [
         ["--honkc", "{honkc}", "--repo", "{root}", "--out", "{out}"],
