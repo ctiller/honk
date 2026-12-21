@@ -4,6 +4,7 @@ import demand.be_lower;
 import be.types;
 import be.ir.ir;
 import be.ir.interp;
+import be.ir.fmap_sync;
 import be.ir.interp_ops;
 import binary;
 import math;
@@ -124,35 +125,15 @@ fn serve(m: excl ir::Machine&, h: Host&, x: XState&, name: const u8[:], a: const
     }
     if name == "gs_fmt_quoted" {
         let n = sx64(a[2]);
-        var t: u8[>..] = [];
-        t.push('"');
+        var text: u8[>..] = [];
         if n > 0 {
             if !in_mem(m, a[1], n) {
                 return fail_msg(excl m, h, "be/ir host: text out of memory", 0, 0);
             }
-            let hex = "0123456789abcdef";
-            for i in 0..n {
-                let c = ir::rd(m, a[1] + (i as! u64));
-                if c == '"' {
-                    t.append("\\\"");
-                } else if c == '\\' {
-                    t.append("\\\\");
-                } else if c == '\n' {
-                    t.append("\\n");
-                } else if c == '\r' {
-                    t.append("\\r");
-                } else if c == '\t' {
-                    t.append("\\t");
-                } else if c < 0x20 || c > 0x7e {
-                    t.append("\\x");
-                    t.push(hex[(c >> 4) as i64]);
-                    t.push(hex[(c & 15) as i64]);
-                } else {
-                    t.push(c);
-                }
-            }
+            ir::bytes_at(m, a[1], n, text);
         }
-        t.push('"');
+        var t: u8[>..] = [];
+        quoted_text(text, t);
         if !put_bytes(m, a[0], t) {
             return fail_msg(excl m, h, "be/ir host: text out of memory", 0, 0);
         }
@@ -250,19 +231,7 @@ fn serve(m: excl ir::Machine&, h: Host&, x: XState&, name: const u8[:], a: const
     }
     if name == "gs_abort" {
         let e = sx64(a[0]) & 0xffffffff;
-        // GS_FAIL_KIND of the error (impl_core.rs gs_abort).
-        let k = if e == 0 {
-            3
-        } else if e == 1 || e == 20 || e == 6 || e == 7 || e == 15 || e == 21 {
-            2
-        } else if e == 2 || e == 14 {
-            6
-        } else if e == 3 {
-            8
-        } else {
-            0
-        };
-        fail_kind(h, k, 0, 0, 0);
+        fail_kind(h, abort_kind(e), 0, 0, 0);
         return fail_msg(excl m, h, err_msg(a[0]), a[1], a[2]);
     }
     if name == "gs_checkfail_msg" || name == "gs_abort_msg" || name == "gs_contract_fail" {
@@ -452,6 +421,47 @@ fn serve(m: excl ir::Machine&, h: Host&, x: XState&, name: const u8[:], a: const
     return serve_x(excl m, h, x, name, a, res);
 }
 
+// GS_FAIL_KIND of error e (impl_core.rs gs_abort).
+fn abort_kind(e: i64) -> i64 {
+    return if e == 0 {
+        3
+    } else if e == 1 || e == 20 || e == 6 || e == 7 || e == 15 || e == 21 {
+        2
+    } else if e == 2 || e == 14 {
+        6
+    } else if e == 3 {
+        8
+    } else {
+        0
+    };
+}
+
+// text as a literal, quoted (gs_fmt_quoted), into out.
+fn quoted_text(text: const u8[:], out: u8[>..]&) {
+    let hex = "0123456789abcdef";
+    out.push('"');
+    for c in text {
+        if c == '"' {
+            out.append("\\\"");
+        } else if c == '\\' {
+            out.append("\\\\");
+        } else if c == '\n' {
+            out.append("\\n");
+        } else if c == '\r' {
+            out.append("\\r");
+        } else if c == '\t' {
+            out.append("\\t");
+        } else if c < 0x20 || c > 0x7e {
+            out.append("\\x");
+            out.push(hex[(c >> 4) as i64]);
+            out.push(hex[(c & 15) as i64]);
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('"');
+}
+
 fn err_msg(e: u64) -> const u8[:] {
     let i = e as! i64;
     if i >= 0 && i < ERR_MSGS.len {
@@ -507,18 +517,38 @@ fn run_program_in(out: u8[>..]&, err: u8[>..]&, fuel: i64, cwd: const u8[:], no_
 }
 
 fn run_program_in_args(out: u8[>..]&, err: u8[>..]&, fuel: i64, cwd: const u8[:], no_stdin: bool, argv_packed: const u8[:]) -> Outcome / { ir::Ir, Foreign } {
+    var m = ir::Machine {};
+    var h = Host {};
+    var xs = XState {};   // spec code's exact numbers (hostx.honk)
+    var ts = Sched {};   // workers and queues (hostthr.honk)
+    var at = Going { fuel: fuel };
+    let code = run_start(excl m, h, cwd, no_stdin, argv_packed);
+    if code != 0 {
+        return Outcome { status: STATUS_CRASH, code: code };
+    }
+    return run_on(excl m, h, xs, ts, at, out, err);
+}
+
+// How far a run is: the steps it took, of at most `fuel`. stops: it stops at
+// each sync point (verify/demand/correspond.honk; ir::fm_sync) before the
+// host serves the call, where `stopped` is, for a tool that looks at the
+// program there (verify/fmap_ir.honk); run_on goes on from it.
+struct Going { fuel: i64, steps: i64 = 0, stops: bool = false, stopped: bool = false }
+
+// The Outcome's code of a run stopped at a sync point.
+let RUN_STOPPED: i64 = -1;
+
+// Machine m and host h at gs_main's start: 0, or the code of the failure.
+fn run_start(m: excl ir::Machine&, h: Host&, cwd: const u8[:], no_stdin: bool, argv_packed: const u8[:]) -> i64 / { ir::Ir, Foreign } {
     let f = ir::func_named("gs_main");
     if f < 0 {
-        return Outcome { status: STATUS_CRASH, code: ir::RUN_BAD_CALL };
+        return ir::RUN_BAD_CALL;
     }
-    var m = ir::Machine {};
     ir::setup(m);
     let entered = ir::enter(m, f);
     if entered != 0 {
-        return Outcome { status: STATUS_CRASH, code: entered };
+        return entered;
     }
-    var res: u64[>..] = [];
-    var h = Host {};
     h.os.cwd.append(cwd);
     h.os.no_stdin = no_stdin;
     if argv_packed.len > 0 {
@@ -537,15 +567,27 @@ fn run_program_in_args(out: u8[>..]&, err: u8[>..]&, fuel: i64, cwd: const u8[:]
             }
         }
     }
-    var xs = XState {};   // spec code's exact numbers (hostx.honk)
-    var ts = Sched {};   // workers and queues (hostthr.honk)
-    var steps = 0;
+    return 0;
+}
+
+// The runtime function the call or stack check instruction `n` calls.
+fn extern_name(n: ir::Inst) -> const u8[:] / { ir::Ir } {
+    return if n.op == ir::Op.StackCheck {
+        "gs_stack_check"
+    } else {
+        ir::name_of(ir::Ir::funcs()[n.ref].name)
+    };
+}
+
+// Runs m on, to the end or, where g.stops, its next sync point.
+fn run_on(m: excl ir::Machine&, h: Host&, xs: XState&, ts: Sched&, g: Going&, out: u8[>..]&, err: u8[>..]&) -> Outcome / { ir::Ir, Foreign } {
+    var res: u64[>..] = [];
     loop {
-        if steps >= fuel {
+        if g.steps >= g.fuel && !g.stopped {
             return Outcome { status: STATUS_CRASH, code: ir::RUN_FUEL };
         }
-        steps++;
-        if h.nunwind > 0 && m.frames.len == h.unwinds[h.nunwind - 1].return_depth + 1 {
+        g.steps += 1;
+        if !g.stopped && h.nunwind > 0 && m.frames.len == h.unwinds[h.nunwind - 1].return_depth + 1 {
             let ufr = m.frames[m.frames.len - 1];
             if ufr.inst >= 0 && ir::Ir::insts()[ufr.inst].op == ir::Op.Return {
                 ir::pop_frame(excl m);
@@ -553,7 +595,11 @@ fn run_program_in_args(out: u8[>..]&, err: u8[>..]&, fuel: i64, cwd: const u8[:]
                 continue;
             }
         }
-        let code = ir::step(excl m);
+        let code = if g.stopped {
+            ir::RUN_EXTERN
+        } else {
+            ir::step(excl m)
+        };
         if code == ir::RUN_RETURNED && m.frames.len > 0 {
             end_worker(excl m, h, ts, false);
             continue;
@@ -571,11 +617,12 @@ fn run_program_in_args(out: u8[>..]&, err: u8[>..]&, fuel: i64, cwd: const u8[:]
             let fi = m.frames.len - 1;
             let fr = m.frames[fi];
             let n = ir::Ir::insts()[fr.inst];
-            let name = if n.op == ir::Op.StackCheck {
-                "gs_stack_check"
-            } else {
-                ir::name_of(ir::Ir::funcs()[n.ref].name)
-            };
+            let name = extern_name(n);
+            if g.stops && !g.stopped && ir::fm_sync(name) {
+                g.stopped = true;
+                return Outcome { status: 0, code: RUN_STOPPED };
+            }
+            g.stopped = false;
             res.clear();
             var args: u64[>..] = [];
             args.append(m.tmp);
