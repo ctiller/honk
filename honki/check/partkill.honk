@@ -157,7 +157,7 @@ fn rebinds(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, s: i64, q: cons
             if f < 0 || f >= g.fns.len || g.fns[f].outer < 0 || g.fns[f].blk >= 0 || g.fns[f].generic {
                 return false;
             }
-            let body = fn_decl_of(a, g.fns[f].decl).body;
+            let body = own_body(g, a, f);
             return body >= 0 && rebinds(g, a, src, name, body, q, elems, false, d + 1, true);
         },
         _ => {},
@@ -165,13 +165,37 @@ fn rebinds(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, s: i64, q: cons
     return false;
 }
 
+// Function f's body node: a generic instance's its own copy of it
+// (generic.honk), -1 when there is none.
+fn own_body(g: Prog&, a: hast::Ast&, f: i64) -> i64 {
+    let body = fn_decl_of(a, g.fns[f].decl).body;
+    if body < 0 || g.fns[f].tmpl < 0 {
+        return body;
+    }
+    for j in g.fns[f].nlo..g.fns[f].nhi {
+        if a.nodes[j].pos == a.nodes[body].pos && a.nodes[j].end == a.nodes[body].end {
+            match a.nodes[j].e {
+                Block _ => {
+                    return j;
+                },
+                _ => {},
+            }
+        }
+    }
+    return -1;
+}
+
 // Whether a text naming the variable declared at token name is not
-// checked yet (holdvis.honk's holder_seen): a nested function's body.
-fn holder_unchecked(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64) -> bool {
+// checked yet (holdvis.honk's holder_seen): a nested function's body;
+// where before >= 0, one before that position.
+fn holder_unchecked(g: Prog&, a: hast::Ast&, src: const u8[:], name: i64, before: i64 = -1) -> bool {
     for e in 0..a.nodes.len {
+        if before >= 0 && a.nodes[e].pos >= before {
+            continue;
+        }
         match a.nodes[e].e {
             Ident n => {
-                if !(e < g.ndecl.len && g.ndecl[e] >= 0) && !in_template(g, a, e) && n.name.parts == 1 && same_name(a, src, n.name.tok, name) && binds_scope(a, src, name, a.nodes[e].pos) {
+                if !(e < g.ndecl.len && g.ndecl[e] >= 0) && n.name.parts == 1 && same_name(a, src, n.name.tok, name) && binds_scope(a, src, name, a.nodes[e].pos) {
                     return true;
                 }
             },
@@ -208,7 +232,7 @@ fn judge_part(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64) {
     if !assign_part_at(g, a, src, node, name) {
         return;
     }
-    var ok = g.pu[i + 7] == 0 || nested_only_rebind(g, a, src, node, name);
+    var ok = g.pu[i + 7] == 0 || nested_only_rebind(g, a, src, node, name) || nested_calls_rebound(g, a, src, node, name);
     for j in i + 8..i + g.pu[i + 1] {
         if ok && !rebound_use(g, a, src, node, name, g.pu[j]) {
             ok = false;
@@ -220,6 +244,81 @@ fn judge_part(g: Prog&, a: hast::Ast&, src: const u8[:], i: i64) {
     var m: u8[>..] = [];
     m.append(g.umsg[g.pu[i + 3]..g.pu[i + 3] + g.pu[i + 4]]);
     error(g, g.pu[i + 2], m);
+}
+
+// Whether every call after the whole assignment at node of a nested
+// function naming holder name follows a rebinding of it (rebound_use),
+// each in node's function: where that function reads it, it reads what
+// the rebinding bound.
+fn nested_calls_rebound(g: Prog&, a: hast::Ast&, src: const u8[:], node: i64, name: i64) -> bool {
+    parents(g, a);
+    let f0 = fn_of(g, a, node);
+    for fk in 0..a.nodes.len {
+        var d = -1;
+        match a.nodes[fk].e {
+            DeclStmt x => {
+                d = x.decl;
+            },
+            _ => {},
+        }
+        if d < 0 || in_inst_copy(g, fk) || !names_in(g, a, src, fk, name) {
+            continue;
+        }
+        let fd = fn_decl_of(a, d);
+        if fd.name.tok < 0 || fn_of(g, a, fk) != f0 {
+            return false;
+        }
+        for e in 0..a.nodes.len {
+            if (a.nodes[e].pos >= a.nodes[fk].pos && a.nodes[e].end <= a.nodes[fk].end) || in_inst_copy(g, e) || a.nodes[e].pos < a.nodes[node].end {
+                continue;
+            }
+            var named = false;
+            match a.nodes[e].e {
+                Ident n => {
+                    named = n.name.parts == 1 && same_name(a, src, n.name.tok, fd.name.tok);
+                },
+                Dot x => {
+                    named = x.name >= 0 && same_name(a, src, x.name, fd.name.tok);
+                },
+                _ => {},
+            }
+            if !named {
+                continue;
+            }
+            let p = g.ppar[e];
+            var callee = false;
+            if p >= 0 {
+                match a.nodes[p].e {
+                    Call c => {
+                        callee = c.callee == e;
+                    },
+                    _ => {},
+                }
+            }
+            if !callee || fn_of(g, a, e) != f0 || !rebound_use(g, a, src, node, name, p) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Whether the text of node fk names the variable declared at token name.
+fn names_in(g: Prog&, a: hast::Ast&, src: const u8[:], fk: i64, name: i64) -> bool {
+    for e in 0..a.nodes.len {
+        if a.nodes[e].pos < a.nodes[fk].pos || a.nodes[e].end > a.nodes[fk].end {
+            continue;
+        }
+        match a.nodes[e].e {
+            Ident n => {
+                if n.name.parts == 1 && same_name(a, src, n.name.tok, name) && binds_scope(a, src, name, a.nodes[e].pos) {
+                    return true;
+                }
+            },
+            _ => {},
+        }
+    }
+    return false;
 }
 
 // Whether statement s may leave the block it is in before what follows
@@ -297,15 +396,62 @@ fn in_template(g: Prog&, a: hast::Ast&, e: i64) -> bool {
 }
 
 // Whether node k is in the body of a nested function declared in at's
-// function that cannot run before at: one named nowhere but as the
-// callee of calls after at, none in a loop holding at or in another
-// function.
+// function that cannot run before at (fn_late): for a generic
+// instance's copy, its template's.
 fn nested_after(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64, at: i64) -> bool {
     parents(g, a);
-    let fk = fn_of(g, a, k);
-    if fk < 0 || at >= a.nodes.len {
+    if at >= a.nodes.len {
         return false;
     }
+    var d = -1;
+    for j in 0..g.fns.len {
+        let fj = g.fns[j];
+        if fj.tmpl >= 0 && at >= fj.nlo && at < fj.nhi {
+            return false;
+        }
+        if fj.tmpl >= 0 && k >= fj.nlo && k < fj.nhi {
+            d = if fj.tmpl < g.fns.len {
+                g.fns[fj.tmpl].decl
+            } else {
+                fj.decl
+            };
+        }
+    }
+    var fk = -1;
+    if d < 0 {
+        fk = fn_of(g, a, k);
+    } else {
+        for e in 0..a.nodes.len {
+            match a.nodes[e].e {
+                DeclStmt x => {
+                    if x.decl == d && !in_inst_copy(g, e) {
+                        fk = e;
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    return fk >= 0 && fn_late(g, a, src, fk, at, 0);
+}
+
+// Whether node e is in a generic instance's copy of its body.
+fn in_inst_copy(g: Prog&, e: i64) -> bool {
+    for j in 0..g.fns.len {
+        if g.fns[j].tmpl >= 0 && e >= g.fns[j].nlo && e < g.fns[j].nhi {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Whether the nested function declared by DeclStmt fk, in at's function,
+// cannot run before at: named nowhere but as the callee of calls, by
+// name or as a method, each after at in at's function and in no loop
+// holding at, or in another such function that cannot run before at
+// either (a function value, or a call from anywhere else, may run it
+// first).
+fn fn_late(g: Prog&, a: hast::Ast&, src: const u8[:], fk: i64, at: i64, depth: i64) -> bool {
     var d = -1;
     match a.nodes[fk].e {
         DeclStmt x => {
@@ -315,35 +461,51 @@ fn nested_after(g: Prog&, a: hast::Ast&, src: const u8[:], k: i64, at: i64) -> b
             return false;
         },
     }
-    if g.ppar[fk] < 0 || fn_of(g, a, fk) != fn_of(g, a, at) {
+    if depth > 4 || g.ppar[fk] < 0 || fn_of(g, a, fk) != fn_of(g, a, at) {
         return false;
     }
     let fd = fn_decl_of(a, d);
-    if fd.name.tok < 0 || fd.generics.n > 0 {
+    if fd.name.tok < 0 {
         return false;
     }
     let after = a.nodes[at].end;
     for e in 0..a.nodes.len {
+        if (a.nodes[e].pos >= a.nodes[fk].pos && a.nodes[e].end <= a.nodes[fk].end) || in_inst_copy(g, e) {
+            continue;
+        }
+        var named = false;
         match a.nodes[e].e {
             Ident n => {
-                if n.name.parts != 1 || !same_name(a, src, n.name.tok, fd.name.tok) || (a.nodes[e].pos >= a.nodes[fk].pos && a.nodes[e].end <= a.nodes[fk].end) {
-                    continue;
-                }
-                let p = g.ppar[e];
-                var callee = false;
-                if p >= 0 {
-                    match a.nodes[p].e {
-                        Call c => {
-                            callee = c.callee == e;
-                        },
-                        _ => {},
-                    }
-                }
-                if !callee || a.nodes[e].pos < after || fn_of(g, a, e) != fn_of(g, a, at) || in_loop_with(g, a, e, at) {
-                    return false;
-                }
+                named = n.name.parts == 1 && same_name(a, src, n.name.tok, fd.name.tok);
+            },
+            Dot x => {
+                named = x.name >= 0 && same_name(a, src, x.name, fd.name.tok);
             },
             _ => {},
+        }
+        if !named {
+            continue;
+        }
+        let p = g.ppar[e];
+        var callee = false;
+        if p >= 0 {
+            match a.nodes[p].e {
+                Call c => {
+                    callee = c.callee == e;
+                },
+                _ => {},
+            }
+        }
+        if !callee {
+            return false;
+        }
+        let fe = fn_of(g, a, e);
+        if fe == fn_of(g, a, at) {
+            if a.nodes[e].pos < after || in_loop_with(g, a, e, at) {
+                return false;
+            }
+        } else if fe < 0 || !fn_late(g, a, src, fe, at, depth + 1) {
+            return false;
         }
     }
     return true;

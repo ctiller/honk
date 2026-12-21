@@ -32,6 +32,9 @@ RUNNERS = {
     "honkc/be/testdata/float_wrap/run.py": [
         ["--compiler", "{honkc}", "--out", "{out}", "--expect", "candidate"],
     ],
+    "honkc/be/testdata/fmap/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
     "honkc/be/testdata/lane_forward/run.py": [
         ["--compiler", "{honkc}", "--out", "{out}"],
     ],
@@ -52,6 +55,11 @@ RUNNERS = {
     ],
     "honkc/be/testdata/vector_m2r/run.py": [
         ["--compiler", "{honkc}", "--out", "{out}"],
+    ],
+    "honkc/core/testdata/atomic_adds/run.py": [
+        ["--honkc", "{honkc}", "--backend", "x64"],
+        ["--honkc", "{honkc}", "--backend", "c"],
+        ["--honkc", "{honkc}", "--backend", "ir"],
     ],
     "honkc/core/testdata/contract/run.py": [
         ["--honkc", "{honkc}"],

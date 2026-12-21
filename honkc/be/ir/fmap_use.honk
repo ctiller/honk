@@ -1,0 +1,175 @@
+// What a program does with its locals between the points a tool reads them
+// at (verify/fmap_base.honk: a reading), watched while be/ir's interpreter
+// runs it with Machine.fm_watching: which
+// bytes of a stack slot were written since its frame was entered, and, for
+// each local of each reading, whether the program reads it again before
+// writing all of it again (verify/demand/correspond.honk's `used`: what
+// ITEM_DEAD owes that it does not). At -O0, where every local has a slot of
+// its own and the code does the source's loads and stores, that is what the
+// program does; a reading at a higher level is compared with it.
+//
+// Time counts from 1, a reading ending each: reading k is at time k + 1,
+// after the writes of that time. A byte's time is its last write's (0: not
+// written since its frame was entered). A local read at time t is
+// used if a byte of it is loaded later while some byte of it written
+// before t still holds what it had; a word of it is, if a byte of the word
+// is loaded that was last written before t.
+namespace ir;
+import demand.be_ir;
+import .ir;
+import .interp;
+import .fmap_need;
+
+// A local watched: n bytes of memory from lo. last: its last reading (its
+// readings are linked, in order); open: the first not known to be used (or rewritten whole); at:
+// per byte, the first whose word's use a load of the byte may still show
+// (-1 for none), at pend[at..at + n].
+struct FmWatch { lo: i64, n: i64, at: i64, last: i64 = -1, open: i64 = -1 }
+
+// Watch w covers a byte; next: the byte's next one (-1 for none). (The
+// bytes of a run that had one list before w share one.)
+struct FmCover { w: i64, next: i64 }
+
+// A local of a reading (its number, the frame's in it, the local's in the
+// frame; refer: what it, a reference, refers to), taken at time t; words:
+// its words' uses (a bit per byte), from Machine.fm_words; word: the number
+// in the local of the first.
+struct FmTaken { w: i64, reading: i64, frame: i64, local: i64, word: i64, refer: bool, t: i64, words: i64, used: bool = false, next: i64 = -1, prev: i64 = -1 }
+
+// Memory from `from` to `to` is a new frame's: nothing written, no local.
+fn fm_use_enter(m: Machine&, from: i64, to: i64) {
+    if m.fm_time.len < from {
+        m.fm_time.resize(from, 1);
+        m.fm_cover.resize(from, -1);
+    }
+    for k in from..to {
+        if k >= m.fm_time.len {
+            break;
+        }
+        m.fm_time[k] = 0;
+        m.fm_cover[k] = -1;
+        if k < m.fm_held.len {
+            m.fm_held[k] = 0;
+        }
+    }
+    if m.fm_time.len < to {
+        m.fm_time.resize(to, 0);
+        m.fm_cover.resize(to, -1);
+    }
+}
+
+// The n bytes of memory from lo were written (fm_own: as fm_use_loaded).
+fn fm_use_wrote(m: Machine&, lo: i64, n: i64) {
+    if m.fm_own {
+        m.fm_own = false;
+    } else {
+        fm_need_store(m, lo, n, 0);
+    }
+    let t = fm_i32(m.fm_reading + 1);
+    for k in lo..lo + n {
+        if k >= 0 && k < m.fm_time.len {
+            m.fm_time[k] = t;
+        }
+    }
+}
+
+// The n bytes of memory from lo were loaded: by the program (fm_own: its
+// step has their node) or the host, for which it matters.
+fn fm_use_loaded(m: Machine&, lo: i64, n: i64) {
+    if m.fm_own {
+        m.fm_own = false;
+    } else {
+        fm_need_mark(m, fm_need_load(m, lo, n));
+    }
+    for k in lo..lo + n {
+        if k < 0 || k >= m.fm_cover.len {
+            return;
+        }
+        var c = m.fm_cover[k] as i64;
+        while c >= 0 {
+            let cv = m.fm_covers[c];
+            fm_use_byte(m, cv.w, k);
+            c = cv.next;
+        }
+    }
+}
+
+fn fm_use_byte(m: Machine&, w: i64, k: i64) {
+    let x = m.fm_watches[w];
+    if x.open >= 0 {
+        // The oldest write whose bytes are still there.
+        var old = 1 << 62;
+        for j in x.lo..x.lo + x.n {
+            let t = m.fm_time[j] as i64;
+            if t > 0 && t < old {
+                old = t;
+            }
+        }
+        var r = x.open;
+        while r >= 0 {
+            if old <= m.fm_taken[r].t {
+                m.fm_taken[r].used = true;
+            }
+            r = m.fm_taken[r].next;
+        }
+        m.fm_watches[w].open = -1;
+    }
+    let p = x.at + k - x.lo;
+    var r = m.fm_pend[p] as i64;
+    while r >= 0 {
+        if (m.fm_time[k] as i64) <= m.fm_taken[r].t {
+            m.fm_words[m.fm_taken[r].words + (k - x.lo) / 8] |= 1 << ((k - x.lo) % 8) as! u8;
+        }
+        r = m.fm_taken[r].next;
+    }
+    m.fm_pend[p] = -1;
+}
+
+// The local `local` of frame `frame` of the reading being taken is (or
+// refers to), from its word `word` on, the n bytes of memory from lo.
+fn fm_use_take(m: Machine&, frame: i64, local: i64, refer: bool, word: i64, lo: i64, n: i64) {
+    if n <= 0 || lo < 0 || lo + n > m.fm_cover.len {
+        return;
+    }
+    var w = -1;
+    var c = m.fm_cover[lo] as i64;
+    while c >= 0 {
+        let x = m.fm_watches[m.fm_covers[c].w];
+        if x.lo == lo && x.n == n {
+            w = m.fm_covers[c].w;
+        }
+        c = m.fm_covers[c].next;
+    }
+    if w < 0 {
+        w = m.fm_watches.len;
+        m.fm_watches.push(FmWatch { lo: lo, n: n, at: m.fm_pend.len });
+        m.fm_pend.resize(m.fm_pend.len + n, -1);
+        var old = -2;
+        var to: i32 = -1;
+        for k in lo..lo + n {
+            if m.fm_cover[k] as i64 != old {
+                old = m.fm_cover[k] as i64;
+                m.fm_covers.push(FmCover { w: w, next: old });
+                to = fm_i32(m.fm_covers.len - 1);
+            }
+            m.fm_cover[k] = to;
+        }
+    }
+    let r = m.fm_taken.len;
+    m.fm_taken.push(FmTaken { w: w, reading: m.fm_reading, frame: frame, local: local, word: word, refer: refer, t: m.fm_reading + 1, words: m.fm_words.len, prev: m.fm_watches[w].last });
+    m.fm_words.resize(m.fm_words.len + (n + 7) / 8, 0);
+    m.fm_needs.resize(m.fm_words.len, 0);
+    if m.fm_watches[w].last >= 0 {
+        m.fm_taken[m.fm_watches[w].last].next = r;
+    }
+    m.fm_watches[w].last = r;
+    if m.fm_watches[w].open < 0 {
+        m.fm_watches[w].open = r;
+    }
+    let at = m.fm_watches[w].at;
+    for k in at..at + n {
+        if m.fm_pend[k] < 0 {
+            m.fm_pend[k] = fm_i32(r);
+        }
+    }
+}

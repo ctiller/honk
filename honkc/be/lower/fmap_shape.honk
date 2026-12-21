@@ -1,0 +1,349 @@
+// The shape of a local's bytes (FmVar.shape), by which a reader of them
+// makes the value's items (verify/fmap_image.honk): which bytes are a
+// scalar, which an address (two runs' differ), and which the
+// value does not say anything of (a pad, a payload past its variant's
+// fields, a limited array's elements past its length). In order, tokens:
+//   d<n>;                a scalar, n bytes
+//   p<k>;                the address of a value of shape k (an ir::Ir::
+//                        fm_shapes(); 0, nothing, for one not said), 8 bytes
+//   l                    a slice's length, 8 bytes, after the address of its
+//                        elements, p<k>; with k an element's shape
+//   h<k>;                an array on a data stack: where its elements are,
+//                        8 bytes, and their number, 8; k: an element's shape
+//   i<k>;                the address, 8 bytes, of an image (be/lower/img.honk)
+//                        that is this value, of shape k
+//   f                    a function's address, 8 bytes
+//   e<n>:<s>|..}         a resizable enum's header (be/lower/rimg.honk), n
+//                        bytes: the address of its image, its tag first; then
+//                        per variant what the header has of it: i<k>; (k the
+//                        image up to the last field, tag included) and the
+//                        last field's own header
+//   x<n>;                nothing, n bytes
+//   [<n>:<shape>]        n of the shape
+//   <<k>:<n>:<shape>>    a length of k bytes, then room for n of the shape
+//   {<k>:<n>:<shape>|..} a tag of k bytes, then that variant's shape, n
+//                        bytes in all (0: no more than its shape's)
+// and in an image, where each starts where the one before it ends:
+//   t<n>;                a tag, n bytes, of an enum the shape is a variant of
+//   v                    a varint: ULEB128 of its zigzag
+//   w                    a varint relative reference's offset, as it is held
+//   (<k>:<n>:<shape>)    a length of k bytes (0: ULEB128), then n bytes of
+//                        nothing, then that many of the shape
+// A relative reference of fixed width is a scalar, the offset it holds.
+namespace lower;
+import core.core;
+import core.core_ast_nodes;
+import core.list;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import .state;
+import .types;
+import .types_2;
+import .rz_2;
+import .rel;
+import .img;
+import .rimg;
+import .vint;
+import .adt;
+import .vrel;
+import be.ir.ir;
+import be.ir.fmap;
+import demand.be_ir;
+
+// The place in ir::Ir::fm_shapes() of how a value of type t lies where an
+// address leads to it (one per type). Its text is made later
+// (fm_shapes_made), as it may lead to itself.
+fn fm_shape_id(t: i64) -> i64 {
+    if t < 0 || is_void(t) {
+        return 0;
+    }
+    let u = strip(t);
+    if lower::Lw::fm_shape_ids().len <= u {
+        lower::Lw::fm_shape_ids().resize(core::Core::types().len, -1);
+    }
+    if lower::Lw::fm_shape_ids()[u] < 0 {
+        lower::Lw::fm_shape_ids()[u] = fm_shape_to_make(u, FM_WHOLE);
+    }
+    return lower::Lw::fm_shape_ids()[u];
+}
+
+// What a shape to make is of type t: all of it, or of a resizable image the
+// fields before its last one, of a struct or a variant (FM_HEAD) or of an
+// enum's variant, from 0 on, with its tag.
+let FM_WHOLE: i64 = -2;
+let FM_HEAD: i64 = -1;
+
+fn fm_shape_to_make(t: i64, what: i64) -> i64 {
+    if lower::Lw::fm_shape_of().len == 0 {
+        // (0: nothing, for a type that has no shape.)
+        ir::Ir::fm_shapes().push(ir::FmShape { text: ir::Run { first: 0, n: 0 }, size: 0 });
+        lower::Lw::fm_shape_of().push(-1);
+        lower::Lw::fm_shape_of().push(0);
+    }
+    ir::Ir::fm_shapes().push(ir::FmShape { text: ir::Run { first: 0, n: 0 }, size: -1 });
+    lower::Lw::fm_shape_of().push(t);
+    lower::Lw::fm_shape_of().push(what);
+    return ir::Ir::fm_shapes().len - 1;
+}
+
+fn fm_head_id(t: i64, what: i64) -> i64 {
+    for k in 1..lower::Lw::fm_shape_of().len / 2 {
+        if lower::Lw::fm_shape_of()[2 * k] == t && lower::Lw::fm_shape_of()[2 * k + 1] == what {
+            return k;
+        }
+    }
+    return fm_shape_to_make(t, what);
+}
+
+// The text of each shape that has none yet.
+fn fm_shapes_made() {
+    while lower::Lw::sc().fm_shaped < ir::Ir::fm_shapes().len {
+        let k = lower::Lw::sc().fm_shaped;
+        lower::Lw::sc().fm_shaped += 1;
+        let t = lower::Lw::fm_shape_of()[2 * k];
+        let what = lower::Lw::fm_shape_of()[2 * k + 1];
+        if t < 0 {
+            continue;
+        }
+        var text: u8[>..] = [];
+        var size = -1;
+        if what != FM_WHOLE {
+            if what == FM_HEAD {
+                let fields, ftypes = rimg_run(t);
+                fm_head_shape(fields, ftypes, text);
+            } else {
+                format(text, f"t{tag_size(core::Core::enuminsts()[ei_of(t)].en)};");
+                let fields, ftypes = variant_fields(t, what);
+                fm_head_shape(fields, ftypes, text);
+            }
+        } else if is_resz(t) || is_fat_ref(t) {
+            fm_shape(t, text);
+            size = if is_resz(t) {
+                resz_size(t)
+            } else {
+                16
+            };
+        } else if is_fixed(t) {
+            fm_shape(t, text);
+            size = size_of(t);
+        } else {
+            fm_img_shape(t, text);
+        }
+        let r = ir::fm_text_of(text);
+        ir::Ir::fm_shapes()[k] = ir::FmShape { text: r, size: size };
+    }
+}
+
+// How a value of type t lies in an image (be/lower/img.honk's size_walk).
+fn fm_img_shape(t: i64, out: u8[>..]&) {
+    if is_varint(t) {
+        out.push('v');
+        return;
+    }
+    if is_vrel(t) {
+        out.push('w');
+        return;
+    }
+    if is_fixed(t) {
+        let from = out.len;
+        fm_shape(t, out);
+        if out.len == from && size_of(t) > 0 {
+            format(out, f"x{size_of(t)};");
+        }
+        return;
+    }
+    match core::Core::types()[strip(t)].kind {
+        Array a => {
+            if is_dyn_limited(t) {
+                out.append("(4:4:");
+            } else if is_vprefix(t) {
+                out.append("(0:0:");
+            } else {
+                format(out, f"({var_prefix(t)}:0:");
+            }
+            fm_img_shape(a.sub, out);
+            out.push(')');
+        },
+        Struct s => {
+            let fields, ftypes = struct_fields(t);
+            fm_img_run(fields, ftypes, core::len(fields), out);
+        },
+        Variant v => {
+            let fields, ftypes = variant_fields(v.adt, variant_of(t));
+            fm_img_run(fields, ftypes, core::len(fields), out);
+        },
+        Enum e => {
+            let en = core::Core::enuminsts()[ei_of(t)].en;
+            format(out, f"{{{tag_size(en)}:0:");
+            for k in 0..core::len(core::Core::enums()[en].variants) {
+                if k > 0 {
+                    out.push('|');
+                }
+                let fields, ftypes = variant_fields(t, k);
+                fm_img_run(fields, ftypes, core::len(fields), out);
+            }
+            out.push('}');
+        },
+        _ => {},
+    }
+}
+
+// The fields of a resizable image before its last one.
+fn fm_head_shape(fields: core::List, ftypes: core::List, out: u8[>..]&) {
+    fm_img_run(fields, ftypes, if run_tail(fields, ftypes) >= 0 {
+        last_real(fields)
+    } else {
+        core::len(fields)
+    }, out);
+}
+
+// The first n fields of a run, in an image (img.honk's run_walk).
+fn fm_img_run(fields: core::List, ftypes: core::List, n: i64, out: u8[>..]&) {
+    for k in 0..n {
+        let f = core::Core::fields()[core::at(fields, k)];
+        if !f.is_pad {
+            fm_img_shape(core::at(ftypes, k), out);
+        } else if f.pad_size > 0 {
+            format(out, f"x{f.pad_size};");
+        }
+    }
+}
+
+// A resizable image's header: the address of its image, up to the last
+// field, then that field's own header.
+fn fm_rimg_shape(t: i64, out: u8[>..]&) {
+    if !is_enum(t) {
+        let fields, ftypes = rimg_run(t);
+        format(out, f"i{fm_head_id(t, FM_HEAD)};");
+        let lt = run_tail(fields, ftypes);
+        if lt >= 0 {
+            fm_shape(lt, out);
+        }
+        return;
+    }
+    let en = core::Core::enuminsts()[ei_of(t)].en;
+    format(out, f"e{rimg_hdr(t)}:");
+    for k in 0..core::len(core::Core::enums()[en].variants) {
+        if k > 0 {
+            out.push('|');
+        }
+        let fields, ftypes = variant_fields(t, k);
+        format(out, f"i{fm_head_id(t, k)};");
+        let lt = run_tail(fields, ftypes);
+        if lt >= 0 {
+            fm_shape(lt, out);
+        }
+    }
+    out.push('}');
+}
+
+fn fm_shape(t: i64, out: u8[>..]&) {
+    if t < 0 || is_void(t) || is_image(t) {
+        return;
+    }
+    if is_fat_ref(t) {
+        // (Where the array's header is; and its data stack's top, which is
+        // no part of what the reference says.)
+        format(out, f"p{fm_shape_id(ref_sub(t))};x8;");
+        return;
+    }
+    if is_resz(t) && !is_frame_obj(t) && !is_rimg(t) {
+        let _, sub, _ = array_kind(t);
+        format(out, f"h{fm_shape_id(sub)};");
+        return;
+    }
+    if is_rimg(t) {
+        fm_rimg_shape(strip(t), out);
+        return;
+    }
+    if is_plain_ref(t) {
+        format(out, f"p{fm_shape_id(ref_sub(t))};");
+        return;
+    }
+    if is_tag_only(t) {
+        format(out, f"d{size_of(t)};");
+        return;
+    }
+    match core::Core::types()[strip(t)].kind {
+        Slice s => {
+            format(out, f"p{fm_shape_id(s.sub)};l");
+        },
+        Fn f => {
+            if size_of(t) == 8 {
+                out.push('f');
+            } else {
+                format(out, f"x{size_of(t)};");
+            }
+        },
+        Struct s => {
+            let fields, ftypes = struct_fields(t);
+            fm_run_shape(fields, ftypes, size_of(t), out);
+        },
+        Variant v => {
+            if v.variant < 0 {
+                format(out, f"x{size_of(t)};");
+                return;
+            }
+            let fields, ftypes = variant_fields(v.adt, v.variant);
+            fm_run_shape(fields, ftypes, size_of(t), out);
+        },
+        Enum e => {
+            let en = core::Core::enuminsts()[ei_of(t)].en;
+            out.push('{');
+            format(out, f"{tag_size(en)}:{size_of(t)}:");
+            for k in 0..core::len(core::Core::enums()[en].variants) {
+                if k > 0 {
+                    out.push('|');
+                }
+                let fields, ftypes = variant_fields(t, k);
+                fm_run_shape(fields, ftypes, 0, out);
+            }
+            out.push('}');
+        },
+        Array a => {
+            if a.akind == core::ArrayKind.Limited {
+                format(out, f"<{limited_len_size(t)}:{array_len(t)}:");
+                fm_shape(a.sub, out);
+                out.push('>');
+            } else if a.akind == core::ArrayKind.Fixed {
+                format(out, f"[{array_len(t)}:");
+                fm_shape(a.sub, out);
+                out.push(']');
+            }
+        },
+        _ => {
+            let n = if is_vrel(t) {
+                8
+            } else {
+                let ty, sc = scalar(t);
+                if sc {
+                    be::ty_size(ty)
+                } else {
+                    size_of(t)
+                }
+            };
+            format(out, f"d{n};");
+        },
+    }
+}
+
+// The shape of a run of fields (a struct's, a variant's), and what is left
+// of `size` bytes.
+fn fm_run_shape(fields: core::List, ftypes: core::List, size: i64, out: u8[>..]&) {
+    var at = 0;
+    for k in 0..core::len(fields) {
+        if core::Core::fields()[core::at(fields, k)].is_pad {
+            continue;
+        }
+        let off = field_off(fields, ftypes, k);
+        if off > at {
+            format(out, f"x{off - at};");
+        }
+        fm_shape(core::at(ftypes, k), out);
+        at = field_off(fields, ftypes, k + 1);
+    }
+    if size > at {
+        format(out, f"x{size - at};");
+    }
+}
