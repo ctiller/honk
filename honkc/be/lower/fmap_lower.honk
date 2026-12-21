@@ -1,0 +1,748 @@
+// Frame maps (demand/be_ir.honk) as be/lower makes them: once a spec's IR
+// function is lowered, a map for each of its calls (and stack checks).
+//
+// The call chain at a call is the spec, then each inline block (honkc's
+// front end's InlineBlock) whose lowering emitted it: instructions are
+// numbered in the order they are made, so a block's are those made while
+// it was lowered (inline_open .. inline_close). A frame's locals are its
+// function's parameters, then the variables declared in its body outside
+// the inline blocks in it, by position. A local is in the slot its
+// variable is bound to (Lw::vslot, or Lw::vaddr for one that holds its
+// value's address) from the first instruction that uses that slot on: an
+// instruction made before that one runs before the variable is written,
+// where the map says the local is dead. At a call in its own initializer,
+// or outside its scope (fm_has_value), the program has no value of it,
+// whatever is in its slot: there it is dead too, and of the run others are
+// compared with, unset (FmKind.Unset). One the front end folded to a
+// literal is that literal (fmap_fold.honk).
+namespace lower;
+import core.core;
+import core.core_node_vdef;
+import core.core_vardef_flags;
+import core.list;
+import core.sym;
+import core.core_ast_nodes;
+import core.core_ast_vec;
+import core.core_ast_decls;
+import front.clone_walk;
+import demand.core;
+import demand.be_lower;
+import demand.be_ir;
+import be.types;
+import be.ir.ir;
+import be.ir.fmap;
+import .state;
+import .types;
+import .types_2;
+import .rz_2;
+import .rel;
+import .img;
+import .fmap_fold;
+import .fmap_inl;
+import .fmap_mark;
+import .fmap_vars;
+
+// The maps are made for the function whose body opens now if ir's are on
+// and `spec` is a spec's body.
+fn fm_open(spec: bool) {
+    lower::Lw::sc().fm_on = spec && ir::fm_on();
+    lower::Lw::sc().fm_bare = false;
+    lower::Lw::sc().fm_inl0 = lower::Lw::fm_inl().len;
+    lower::Lw::sc().fm_rsrc0 = lower::Lw::fm_rsrc().len;
+    lower::Lw::sc().fm_text = -1;
+    let sp = lower::Lw::sc().cur;
+    if spec && sp >= 0 && core::spec_at(sp).body >= 0 {
+        let a = core::node_line(core::spec_at(sp).body);
+        let e = core::node_end(core::spec_at(sp).body);
+        if e.file_idx == a.file_idx && e.line >= a.line {
+            lower::Lw::sc().fm_text = ((a.file_idx as i64) << 40) | ((a.line as i64) << 12) | ((a.col as i64) & 4095);
+            lower::Lw::sc().fm_text_end = ((e.file_idx as i64) << 40) | ((e.line as i64) << 12) | ((e.col as i64) & 4095);
+        }
+    }
+    lower::Lw::sc().fm_roots0 = lower::Lw::fm_roots().len;
+    rebind_open();
+}
+
+// The maps of lowered function f (closed), spec sp's body (-1: globals'
+// initializers, where only the inline blocks are calls: fm_bare).
+fn fm_func(f: i64, sp: i64) {
+    if !lower::Lw::sc().fm_on {
+        return;
+    }
+    lower::Lw::sc().fm_sp = sp;
+    let fr = ir::Ir::funcs()[f];
+    for s in fr.sbase..fr.sbase + fr.nslots {
+        ir::fm_set_fid(s, s);
+    }
+    // Per slot of f, the first instruction using its address but
+    // stack_addr itself (a store, a load, a call passing it, a branch).
+    var first: i64[>..] = [];
+    first.resize(fr.nslots, 1 << 62);
+    var of: i64[>..] = [];
+    of.resize(fr.nvals, -1);
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if x.op == ir::Op.StackAddr {
+                of[ir::res(i, 0) - fr.vbase] = x.ref - fr.sbase;
+            }
+            i = x.next;
+        }
+    }
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            let x = ir::Ir::insts()[i];
+            if x.op != ir::Op.StackAddr {
+                for j in 0..x.args.n {
+                    fm_note_use(first, of, ir::at(x.args, j) - fr.vbase, i);
+                }
+                for c in x.calls.first..x.calls.first + x.calls.n {
+                    let a = ir::Ir::calls()[c].args;
+                    for j in 0..a.n {
+                        fm_note_use(first, of, ir::at(a, j) - fr.vbase, i);
+                    }
+                }
+            }
+            i = x.next;
+        }
+    }
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            let op = ir::Ir::insts()[i].op;
+            if op == ir::Op.Call || op == ir::Op.CallIndirect || op == ir::Op.StackCheck {
+                fm_call(f, sp, i, first);
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    lower::Lw::sc().fm_on = false;
+    lower::Lw::trim_fm_rsrc(lower::Lw::sc().fm_rsrc0);
+}
+
+fn fm_note_use(first: i64[>..]&, of: const i64[:], v: i64, i: i64) {
+    if v >= 0 && v < of.len && of[v] >= 0 && i < first[of[v]] {
+        first[of[v]] = i;
+    }
+}
+
+// The map of call i of f.
+fn fm_call(f: i64, sp: i64, i: i64, first: const i64[:]) {
+    let m = ir::fm_begin(i, f);
+    if !lower::Lw::sc().fm_bare {
+        let s = core::spec_at(sp);
+        fm_frame_of(f, m, s.sf, s.body, sp, sp, i, first);
+        fm_calls_src(fm_inst_src(i));
+    }
+    // The inline blocks around i, outermost first: by their starts (one
+    // around another starts no later and ends no earlier). Each the
+    // InlineBlock, or the node standing for one (mark_open), once.
+    var done: i64[>..] = [];
+    var nodes: i64[>..] = [];
+    loop {
+        var best = -1;
+        var k = lower::Lw::sc().fm_inl0 / 4;
+        while k < lower::Lw::fm_inl().len / 4 {
+            let lo = lower::Lw::fm_inl()[4 * k + 1];
+            let hi = lower::Lw::fm_inl()[4 * k + 2];
+            if lo <= i && i < hi && !fm_has(done, k) && (best < 0 || lo < lower::Lw::fm_inl()[4 * best + 1]) {
+                best = k;
+            }
+            k++;
+        }
+        if best < 0 {
+            break;
+        }
+        done.push(best);
+        var n = lower::Lw::fm_inl()[4 * best];
+        if fm_has(nodes, n) {
+            continue;
+        }
+        nodes.push(n);
+        // (Its records are in sp's, or for a marked node, its block's spec's.)
+        var fsp = sp;
+        if n < -1 {
+            let r = -2 - n;
+            if core::Core::fm_folds()[r + 1] == 5 {
+                // (A base case standing for a self call: its own frame.)
+                fm_calls_at(m, core::Core::fm_folds()[r + 2]);
+                fm_frame_of(f, m, core::spec_at(core::Core::fm_folds()[r + 3]).sf, core::Core::fm_folds()[r + 2], -1, core::Core::fm_folds()[r], i, first);
+                fm_calls_src(fm_inst_src(i));
+                continue;
+            }
+            n = core::Core::fm_folds()[r + 3];
+            fsp = core::Core::fm_folds()[r + 4];
+        }
+        match core::node_kind(n) {
+            InlineBlock ib => {
+                fm_calls_at(m, n);
+                fm_frame_of(f, m, ib.sf, n, -1, fsp, i, first);
+                fm_calls_src(fm_inst_src(i));
+            },
+            _ => {},
+        }
+    }
+}
+
+// The next instruction is the call of node n. (Inst.src has its last
+// argument's, and runtime errors, debug lines and evidence read that: this is
+// the maps' own, beside it.)
+fn fm_call_node(n: i64) {
+    if !lower::Lw::sc().fm_on {
+        return;
+    }
+    let l = core::node_line(n);
+    let at = ((l.file_idx as i64) << 40) | ((l.line as i64) << 12) | ((l.col as i64) & 4095);
+    // (A call the front end put in from elsewhere is where src_at has it.)
+    let put = fm_src_of(at, ir::Ir::cursor().src);
+    lower::Lw::fm_csrc().push(ir::Ir::insts().len);
+    lower::Lw::fm_csrc().push(if put >= 0 {
+        put
+    } else {
+        at
+    });
+}
+
+// Where call instruction i is in the source: for a call of a function
+// fm_call_node was told of, its node's; else the node's being lowered when it
+// was made (Inst.src has the last one begun).
+fn fm_inst_src(i: i64) -> i64 {
+    let c = lower::Lw::fm_csrc();
+    var lo = 0;
+    var hi = c.len / 2;
+    while lo < hi {
+        let m = (lo + hi) / 2;
+        if c[2 * m] < i {
+            lo = m + 1;
+        } else {
+            hi = m;
+        }
+    }
+    if lo < c.len / 2 && c[2 * lo] == i {
+        return c[2 * lo + 1];
+    }
+    // (The last record from i on or before.)
+    let r = lower::Lw::fm_rsrc();
+    lo = 0;
+    hi = r.len / 2;
+    while lo < hi {
+        let m = (lo + hi) / 2;
+        if r[2 * m] <= i {
+            lo = m + 1;
+        } else {
+            hi = m;
+        }
+    }
+    return if lo > 0 && r[2 * lo - 1] >= 0 {
+        r[2 * lo - 1]
+    } else {
+        ir::Ir::insts()[i].src
+    };
+}
+
+// The last frame of map m, if any, makes its call where node n is.
+fn fm_calls_at(m: i64, n: i64) {
+    if ir::Ir::fm_maps()[m].frames.n > 0 {
+        let l = core::node_line(n);
+        fm_calls_src(((l.file_idx as i64) << 40) | ((l.line as i64) << 12) | ((l.col as i64) & 4095));
+    }
+}
+
+// The last frame made makes its call at src (Inst.src), if that is in its
+// function's file.
+fn fm_calls_src(src: i64) {
+    let f = ir::Ir::fm_frames()[ir::Ir::fm_frames().len - 1].func;
+    if src >= 0 && fm_file(src >> 40) == ir::fm_str(ir::Ir::fm_funcs()[f].file) {
+        ir::fm_frame_at(src & ((1 << 40) - 1));
+    }
+}
+
+// A frame of core function sf rooted at node root (a spec's body, sp its
+// spec; or an InlineBlock, sp -1) in map m, at call i; fsp: the spec of
+// the root's records in core::Core::fm_folds().
+fn fm_frame_of(f: i64, m: i64, sf: i64, root: i64, sp: i64, fsp: i64, i: i64, first: const i64[:]) {
+    ir::fm_frame(m, fm_func_rec(sf));
+    let r, np = fm_root_locals(root, sp, fsp);
+    let fr = ir::Ir::funcs()[f];
+    for k in r.first..r.first + r.n {
+        let vd = lower::Lw::fm_rlocals()[k];
+        if vd == FM_NO_ARGS {
+            ir::fm_local(fm_no_args_rec(sf));
+            continue;
+        }
+        let rec = fm_var_rec(vd, k < r.first + np);
+        ir::fm_local(rec);
+        let has = fm_has_value(vd, i);
+        if has != FM_HAS && ir::Ir::fm_cfg().base {
+            ir::fm_part(ir::FmPart { off: 0, size: ir::fm_i32(ir::Ir::fm_vars()[rec].size), b: ir::fm_i32(has), kind: ir::FmKind.Unset });
+        }
+        if has != FM_HAS && !ir::Ir::fm_cfg().base {
+            continue;
+        }
+        if is_root_struct(core::Core::vardefs()[vd].ty) {
+            fm_root_parts(vd, fr.sbase, i, first);
+            continue;
+        }
+        let size = ir::Ir::fm_vars()[rec].size;
+        let s, a = bound_at(vd, i);
+        // (-2 - lit: the literal even where the variable has a slot.)
+        let lr = lower::Lw::fm_rconst()[k];
+        let lit = if lr < -1 {
+            -2 - lr
+        } else {
+            lr
+        };
+        if (lr < -1 || s < 0 && a < 0) && lit >= 0 && size > 0 && size <= 8 && !ir::Ir::fm_vars()[rec].indirect {
+            let bits = fm_lit_bits(lit, core::Core::vardefs()[vd].ty);
+            ir::fm_part(ir::FmPart { a: bits, off: 0, size: ir::fm_i32(size), b: 0, kind: ir::FmKind.Const });
+        } else if s >= 0 && !ir::Ir::fm_vars()[rec].indirect && (first[s - fr.sbase] < i || ir::Ir::fm_cfg().base) && size > 0 {
+            // (The part covers what both the slot and the value have.)
+            let n = if ir::Ir::slots()[s].size < size {
+                ir::Ir::slots()[s].size
+            } else {
+                size
+            };
+            ir::fm_part(ir::FmPart { a: s, off: 0, size: ir::fm_i32(n), b: 0, kind: ir::FmKind.Slot });
+        } else if a >= 0 && (first[a - fr.sbase] < i || ir::Ir::fm_cfg().base) {
+            if !ir::Ir::fm_vars()[rec].indirect {
+                ir::fm_local_addr();
+            }
+            ir::fm_part(ir::FmPart { a: a, off: 0, size: 8, b: 0, kind: ir::FmKind.Slot });
+        }
+    }
+}
+
+// The parts of root struct variable vd at call i: each component's slot;
+// and one of no bytes for the slot of their addresses (bind_root), whose
+// address is what a reference to the whole of it holds.
+fn fm_root_parts(vd: i64, sbase: i64, i: i64, first: const i64[:]) {
+    var off = 0;
+    let desc, _ = bound_at(vd, i);
+    if desc >= 0 {
+        ir::fm_part(ir::FmPart { a: desc, off: 0, size: 0, b: 0, kind: ir::FmKind.Slot });
+    }
+    for c in fm_root_comps(vd) {
+        let n, ind = fm_comp_size(c);
+        let cs, ca = bound_at(c, i);
+        let s = if ind {
+            ca
+        } else {
+            cs
+        };
+        if n > 0 && s >= 0 && (first[s - sbase] < i || ir::Ir::fm_cfg().base) {
+            ir::fm_part(ir::FmPart { a: s, off: ir::fm_i32(off), size: ir::fm_i32(n), b: 0, kind: ir::FmKind.Slot });
+        }
+        off += (n + 7) & -8;
+    }
+}
+
+// Whether variable vd is one the front end made, which no source declares:
+// `__` names (a default's line, a receiver's flag, a check's pass), and a
+// refinement's subject `it` (front/runtime_refinements.honk), whose place is
+// the refined value's.
+fn fm_front_made(vd: i64) -> bool {
+    if vd < 0 {
+        return false;
+    }
+    let n = core::text(core::Core::vardefs()[vd].name);
+    return n.len > 2 && n[0] == '_' && n[1] == '_' || n == "it" && !fm_spelled(n, core::vardef_at(vd).line);
+}
+
+// Whether the source spells t at place at.
+fn fm_spelled(t: const u8[:], at: core::Line) -> bool {
+    if at.file_idx < 0 || (at.file_idx as i64) >= core::sources_len() {
+        return false;
+    }
+    let src = core::text(core::source_text(at.file_idx as i64));
+    var i = 0;
+    var ln = 1;
+    while ln < (at.line as i64) && i < src.len {
+        if src[i] == '\n' {
+            ln++;
+        }
+        i++;
+    }
+    let p = i + (at.col as i64) - 1;
+    return p >= 0 && p + t.len <= src.len && src[p..p + t.len] == t;
+}
+
+// The locals of the frame rooted at root, a run of Lw::fm_rlocals() (made
+// once per function), and how many of them (the first) are parameters.
+fn fm_root_locals(root: i64, sp: i64, fsp: i64) -> ir::Run, i64 {
+    for k in lower::Lw::sc().fm_roots0 / 4..lower::Lw::fm_roots().len / 4 {
+        if lower::Lw::fm_roots()[4 * k] == root {
+            return ir::Run { first: lower::Lw::fm_roots()[4 * k + 1], n: lower::Lw::fm_roots()[4 * k + 2] }, lower::Lw::fm_roots()[4 * k + 3];
+        }
+    }
+    if fm_base_rec(root) >= 0 {
+        return fm_base_locals(root, fsp);
+    }
+    var params: i64[>..] = [];
+    var decls: i64[>..] = [];
+    if sp >= 0 {
+        let ps = core::spec_at(sp).params;
+        for k in 0..core::len(ps) {
+            params.push(core::at(ps, k));
+        }
+    }
+    let owner = if sp >= 0 {
+        sp
+    } else {
+        -1
+    };
+    fm_walk(root, owner, params, decls);
+    var sf = if sp >= 0 {
+        core::spec_at(sp).sf
+    } else {
+        -1
+    };
+    var callee = -1;
+    match core::node_kind(root) {
+        InlineBlock ib => {
+            callee = ib.spec_;
+            sf = ib.sf;
+        },
+        _ => {},
+    }
+    fm_inline_params(root, fsp, callee, params);
+    var folded: i64[>..] = [];
+    fm_fold_locals(root, fsp, folded);
+    for vd in folded {
+        fm_add_decl(vd, owner, false, params, decls);
+    }
+    fm_sort(decls);
+    fm_inline_decls(callee, decls);
+    var arg = fm_main_args(if sp >= 0 && callee < 0 {
+        sf
+    } else {
+        -1
+    }, decls[..]);
+    if arg != -1 && params.len == 0 {
+        params.push(arg);
+    } else {
+        arg = -1;
+    }
+    // A handler's member running (effect lowering's function for it): the
+    // named handler's parameters, then the member's.
+    if core::surface_handler_with_has(sf) {
+        var hs: i64[>..] = [];
+        fm_handler_params(sf, root, hs);
+        for p in params {
+            hs.push(p);
+        }
+        for k in 0..params.len {
+            params[k] = hs[k];
+        }
+        for k in params.len..hs.len {
+            params.push(hs[k]);
+        }
+    }
+    let first = lower::Lw::fm_rlocals().len;
+    lower::Lw::fm_rlocals().append(params[..]);
+    for vd in decls {
+        if vd != arg && !fm_front_made(vd) {
+            lower::Lw::fm_rlocals().push(vd);
+        }
+    }
+    for k in first..lower::Lw::fm_rlocals().len {
+        let vd = lower::Lw::fm_rlocals()[k];
+        lower::Lw::fm_rconst().push(if vd >= 0 {
+            fm_fold_lit(root, fsp, vd)
+        } else {
+            -1
+        });
+    }
+    let n = lower::Lw::fm_rlocals().len - first;
+    lower::Lw::fm_roots().push(root);
+    lower::Lw::fm_roots().push(first);
+    lower::Lw::fm_roots().push(n);
+    lower::Lw::fm_roots().push(params.len);
+    return ir::Run { first: first, n: n }, params.len;
+}
+
+// The frame of a base case standing for a self call (root, its records in
+// spec fsp's; fm_base_rec): the callee's parameters, each the variable
+// bound to it or the literal it was replaced with, then root's locals.
+fn fm_base_locals(root: i64, fsp: i64) -> ir::Run, i64 {
+    let r = fm_base_rec(root);
+    let k = core::Core::fm_folds()[r + 3];
+    let ps = core::spec_at(k).params;
+    var params: i64[>..] = [];
+    var consts: i64[>..] = [];
+    for j in 0..core::Core::fm_folds()[r + 4] {
+        let vd = core::Core::fm_folds()[r + 5 * (j + 1) + 3];
+        let lit = core::Core::fm_folds()[r + 5 * (j + 1) + 4];
+        if vd >= 0 {
+            params.push(vd);
+            consts.push(fm_fold_lit(root, fsp, vd));
+        } else if j < core::len(ps) {
+            params.push(core::at(ps, j));
+            consts.push(if lit >= 0 {
+                -2 - lit
+            } else {
+                -1
+            });
+        }
+    }
+    var decls: i64[>..] = [];
+    var inner: i64[>..] = [];
+    fm_walk(root, -1, inner, decls);
+    decls.append(inner[..]);
+    var folded: i64[>..] = [];
+    fm_fold_locals(root, fsp, folded);
+    for vd in folded {
+        fm_add_decl(vd, -1, false, inner, decls);
+    }
+    fm_sort(decls);
+    fm_inline_decls(k, decls);
+    let first = lower::Lw::fm_rlocals().len;
+    lower::Lw::fm_rlocals().append(params[..]);
+    lower::Lw::fm_rconst().append(consts[..]);
+    for vd in decls {
+        if !fm_has(params, vd) && !fm_front_made(vd) {
+            lower::Lw::fm_rlocals().push(vd);
+            lower::Lw::fm_rconst().push(fm_fold_lit(root, fsp, vd));
+        }
+    }
+    let n = lower::Lw::fm_rlocals().len - first;
+    lower::Lw::fm_roots().push(root);
+    lower::Lw::fm_roots().push(first);
+    lower::Lw::fm_roots().push(n);
+    lower::Lw::fm_roots().push(params.len);
+    return ir::Run { first: first, n: n }, params.len;
+}
+
+// An inline block's (root's, its records in spec fsp's) parameters
+// (params: its inline_arg declarations), as spec sp's, in their order:
+// each the declaration of its name; or the one the front end dropped,
+// folding it to a literal; or, for one the inliner bound to a literal and
+// declared none for, the spec's own parameter (bound to no slot here: the
+// literal, fmap_fold.honk).
+fn fm_inline_params(root: i64, fsp: i64, sp: i64, params: i64[>..]&) {
+    if sp < 0 {
+        return;
+    }
+    let ps = core::spec_at(sp).params;
+    var out: i64[>..] = [];
+    for k in 0..core::len(ps) {
+        let pv = core::at(ps, k);
+        var got = -1;
+        for vd in params {
+            if core::Core::vardefs()[vd].name == core::Core::vardefs()[pv].name {
+                got = vd;
+            }
+        }
+        if got < 0 {
+            got = fm_fold_arg(root, fsp, core::Core::vardefs()[pv].name);
+        }
+        out.push(if got >= 0 {
+            got
+        } else {
+            pv
+        });
+    }
+    for vd in params {
+        if !fm_has(out, vd) {
+            out.push(vd);
+        }
+    }
+    for k in 0..params.len {
+        params[k] = out[k];
+    }
+    for k in params.len..out.len {
+        params.push(out[k]);
+    }
+}
+
+// An inline block's other locals (decls: those declared in it), as spec
+// sp's body declares them, by position: each the block's declaration of
+// the same name at the same place (the same one of several: a const for's
+// copies), or, for one the front end folded away
+// in the copy and in the spec, the spec's own (bound to no slot here: the
+// literal, fmap_fold.honk); then any the block declares that the spec
+// does not.
+fn fm_inline_decls(sp: i64, decls: i64[>..]&) {
+    if sp < 0 || core::spec_at(sp).body < 0 {
+        return;
+    }
+    var ps: i64[>..] = [];
+    var ds: i64[>..] = [];
+    fm_walk(core::spec_at(sp).body, sp, ps, ds);
+    var folded: i64[>..] = [];
+    fm_fold_locals(core::spec_at(sp).body, sp, folded);
+    for vd in folded {
+        fm_add_decl(vd, sp, false, ps, ds);
+    }
+    fm_sort(ds);
+    var out: i64[>..] = [];
+    for x in 0..ds.len {
+        let cd = ds[x];
+        var skip = 0;
+        for y in 0..x {
+            if fm_same_decl(ds[y], cd) {
+                skip++;
+            }
+        }
+        var got = cd;
+        for vd in decls {
+            if fm_same_decl(vd, cd) {
+                got = vd;
+                if skip == 0 {
+                    break;
+                }
+                skip--;
+            }
+        }
+        if !fm_has(out, got) {
+            out.push(got);
+        }
+    }
+    for vd in decls {
+        if !fm_has(out, vd) {
+            out.push(vd);
+        }
+    }
+    for k in 0..decls.len {
+        decls[k] = out[k];
+    }
+    for k in decls.len..out.len {
+        decls.push(out[k]);
+    }
+}
+
+// The variables declared under root, not under an inline block below it
+// but in its arguments, nor in root's own arguments (the caller's): an
+// inline block's parameters (declarations marked inline_arg) to params,
+// the others to decls. A spec's (owner >= 0) are those it owns.
+fn fm_walk(root: i64, owner: i64, params: i64[>..]&, decls: i64[>..]&) {
+    var stack: i64[>..<] = [root];
+    let own = fm_block_args(root);
+    while stack.len > 0 {
+        let n = stack.pop();
+        let inline = n != root && is_inline(n);
+        if inline {
+            let args = fm_block_args(n);
+            for k in 0..core::len(args) {
+                fm_push_children(core::at(args, k), stack);
+            }
+        }
+        // (A node standing for a call is a frame of its own.)
+        if inline || !(n == root && is_inline(n)) && fm_inner_call(n, root) {
+            continue;
+        }
+        match core::node_kind(n) {
+            MatchExpr me => {
+                for a in 0..core::len(me.arms) {
+                    let b = core::Core::arms()[core::at(me.arms, a)].binder;
+                    fm_add_decl(b, owner, false, params, decls);
+                }
+            },
+            ForLoop x => {
+                // (A for's binder and index: be/lower/stmt.honk's for_stmt.)
+                fm_add_decl(core::node_vdef(n), owner, false, params, decls);
+                fm_add_decl(core::idx_def_of(n), owner, false, params, decls);
+            },
+            _ => {},
+        }
+        let ds = core::defs_of(n);
+        for k in 0..core::len(ds) {
+            fm_add_decl(core::at(ds, k), owner, core::has_nf(core::node_flags(n), core::NF_INLINE_ARG), params, decls);
+        }
+        if !core::has_nf(core::node_flags(n), core::NF_INLINE_ARG) || !fm_in(own, n) {
+            fm_push_children(n, stack);
+        }
+    }
+}
+
+fn fm_in(l: core::List, n: i64) -> bool {
+    for k in 0..core::len(l) {
+        if core::at(l, k) == n {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn fm_push_children(n: i64, stack: i64[>..<]&) {
+    let mark = core::Core::walk().len;
+    clone::push_children(n);
+    for k in mark..core::Core::walk().len {
+        stack.push(core::Core::walk()[k]);
+    }
+    core::Core::trim_walk(mark);
+}
+
+fn fm_add_decl(vd: i64, owner: i64, arg: bool, params: i64[>..]&, decls: i64[>..]&) {
+    if vd < 0 || vd >= core::Core::vardefs().len {
+        return;
+    }
+    let v = core::vardef_at(vd);
+    if v.is_global || v.is_temp || v.result_temp || v.tre_dummy || v.is_param || owner >= 0 && v.owner_spec != owner
+        || fm_base_arg(vd) || fm_made_up(vd) {
+        return;
+    }
+    // (A named handler's parameters are its members' locals; a hidden
+    // local is one the front end made, as main's `args#own`.)
+    if core::surface_handler_param_has(v.line, v.name) || fm_hidden(v.name) {
+        return;
+    }
+    if fm_has(params, vd) || fm_has(decls, vd) {
+        return;
+    }
+    if arg {
+        params.push(vd);
+    } else {
+        decls.push(vd);
+    }
+}
+
+fn fm_hidden(name: i64) -> bool {
+    let own: const u8[:][5] = ["__caught_", "__catch_depth_", "__chk_old_", "__destructured", "__become_"];
+    for x in own {
+        if core::starts_with(core::text(name), x) {
+            return true;
+        }
+    }
+    let t = core::text(name);
+    // (`_` declares no variable.)
+    if t == "_" {
+        return true;
+    }
+    for c in t {
+        if c == '#' {
+            return true;
+        }
+    }
+    // (`__i<n>_...`: a handler's variable, of instance n.)
+    return t.len > 3 && t[..3] == "__i" && t[3] >= '0' && t[3] <= '9';
+}
+
+// vs by their declared names' positions (file, line, column), then number.
+fn fm_sort(vs: i64[>..]&) {
+    for k in 1..vs.len {
+        var j = k;
+        while j > 0 && fm_before(vs[j], vs[j - 1]) {
+            let t = vs[j];
+            vs[j] = vs[j - 1];
+            vs[j - 1] = t;
+            j--;
+        }
+    }
+}
+
+fn fm_before(a: i64, b: i64) -> bool {
+    let la = core::var_line(a);
+    let lb = core::var_line(b);
+    if la.file_idx != lb.file_idx {
+        return la.file_idx < lb.file_idx;
+    }
+    if la.line != lb.line {
+        return la.line < lb.line;
+    }
+    if la.col != lb.col {
+        return la.col < lb.col;
+    }
+    return a < b;
+}

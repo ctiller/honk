@@ -1,0 +1,433 @@
+// Which of a program's reads of its locals matter, beside fmap_use.honk's
+// record of all of them, while be/ir's interpreter runs it with
+// Machine.fm_watching: one whose value reaches an effect, through the values
+// and stack slots it passes. The effects are a call the host serves (all it
+// is given, and the memory it reads), a store to a data stack or a global,
+// the address of any store, and a branch's condition, but for a branch
+// around a block that traps: not taking it has none. An optimizer keeps no
+// value for a read that does not matter: what it calculates is dropped.
+//
+// Each value (Machine.fm_dep, beside regs) and each byte of a slot (fm_held,
+// beside mem) has a node, 0 for none: a load of bytes some watched local
+// covers (fm_lds: each run's locals and last write's time, as the load
+// found them), or two nodes together. An effect marks all its node reaches,
+// once.
+namespace ir;
+import demand.be_ir;
+import .ir;
+import .interp;
+import .fmap_use;
+
+// a, b: the two nodes; or a -1 - fm_lds' first of a load, b how many runs
+// (as a negative number once it is marked).
+struct FmNode { a: i32, b: i32 }
+
+// n bytes loaded at time t (the readings taken then are up to it): from
+// which of mem on, their first cover and when they were last written.
+struct FmLoaded { k: i64, n: i64, cover: i64, wrote: i64, t: i64 }
+
+// More nodes than this, and every read matters.
+let FM_NODES_MAX: i64 = 1 << 26;
+
+// Machine.fm_room at first: how many nodes, or bytes loaded, there are
+// before the ones nothing has are dropped.
+let FM_ROOM: i64 = 1 << 20;
+
+// Drops the nodes no value and no byte has, and those with nothing to mark.
+fn fm_need_drop(m: Machine&) {
+    if m.fm_nodes.len < m.fm_room && m.fm_lds.len < m.fm_room {
+        return;
+    }
+    let n = m.fm_nodes.len;
+    if m.fm_dep.len > m.regs.len {
+        m.fm_dep.resize(m.regs.len, 0);
+    }
+    var to: i32[>..] = [];   // what each node is after; until then, 1 for one something has
+    to.resize(n, 0);
+    for k in m.fm_dep {
+        to[k as i64] = 1;
+    }
+    for k in m.fm_held {
+        to[k as i64] = 1;
+    }
+    var k = n;
+    while k > 0 {
+        k--;
+        let x = m.fm_nodes[k];
+        if to[k] != 0 && x.a > 0 {
+            to[x.a as i64] = 1;
+            to[x.b as i64] = 1;
+        }
+    }
+    // (A node is made of earlier ones, and their loads lie in their order.)
+    var nodes = 1;
+    var lds = 0;
+    to[0] = 0;
+    for j in 1..n {
+        let x = m.fm_nodes[j];
+        if to[j] == 0 || fm_need_done(m, j) {
+            to[j] = 0;
+            continue;
+        }
+        var y = x;
+        if x.a > 0 {
+            let a = to[x.a as i64];
+            let b = to[x.b as i64];
+            if a == 0 || b == 0 {
+                to[j] = if a == 0 {
+                    b
+                } else {
+                    a
+                };
+                continue;
+            }
+            y = FmNode { a: a, b: b };
+        } else {
+            let first = -1 - (x.a as i64);
+            for i in 0..x.b as i64 {
+                m.fm_lds[lds + i] = m.fm_lds[first + i];
+            }
+            y.a = fm_i32(-1 - lds);
+            lds += x.b as i64;
+        }
+        m.fm_nodes[nodes] = y;
+        to[j] = fm_i32(nodes);
+        nodes++;
+    }
+    m.fm_nodes.resize(nodes, FmNode { a: 0, b: 0 });
+    m.fm_lds.resize(lds, FmLoaded { k: 0, n: 0, cover: 0, wrote: 0, t: 0 });
+    for v in 0..m.fm_dep.len {
+        m.fm_dep[v] = to[m.fm_dep[v] as i64];
+    }
+    for v in 0..m.fm_held.len {
+        m.fm_held[v] = to[m.fm_held[v] as i64];
+    }
+    for v in 0..m.fm_seen.len {
+        m.fm_seen[v] = 0;
+    }
+    m.fm_room = FM_ROOM;
+    while m.fm_room < 2 * nodes || m.fm_room < 2 * lds {
+        m.fm_room *= 2;
+    }
+}
+
+fn fm_need_get(m: Machine&, v: i64) -> i64 {
+    return if v < m.fm_dep.len {
+        m.fm_dep[v] as i64
+    } else {
+        0
+    };
+}
+
+fn fm_need_set(m: Machine&, v: i64, node: i64) {
+    if v >= m.fm_dep.len {
+        if node == 0 {
+            return;
+        }
+        m.fm_dep.resize(v + 1, 0);
+    }
+    m.fm_dep[v] = fm_i32(node);
+}
+
+// Whether there is nothing to mark in node n, or it all is already.
+fn fm_need_done(m: const Machine&, n: i64) -> bool {
+    return n == 0 || m.fm_nodes[n].b <= 0 && m.fm_nodes[n].a <= 0;
+}
+
+// The node of a and b together.
+fn fm_need_join(m: Machine&, a: i64, b: i64) -> i64 {
+    if a == b || fm_need_done(m, a) {
+        return if fm_need_done(m, b) {
+            0
+        } else {
+            b
+        };
+    }
+    if fm_need_done(m, b) {
+        return a;
+    }
+    // (One with the other in it already, as where a loop adds to a sum.)
+    let x = m.fm_nodes[a];
+    let y = m.fm_nodes[b];
+    if x.a > 0 && (x.a == b || x.b == b) {
+        return a;
+    }
+    if y.a > 0 && (y.a == a || y.b == a) {
+        return b;
+    }
+    return fm_need_node(m, FmNode { a: fm_i32(a), b: fm_i32(b) });
+}
+
+fn fm_need_node(m: Machine&, n: FmNode) -> i64 {
+    if m.fm_nodes.len == 0 {
+        m.fm_nodes.push(FmNode { a: 0, b: 0 });
+    }
+    m.fm_nodes.push(n);
+    let at = m.fm_nodes.len - 1;
+    if at >= FM_NODES_MAX {
+        fm_need_mark(m, at);
+        return 0;
+    }
+    return at;
+}
+
+// Node n reaches an effect.
+fn fm_need_mark(m: Machine&, n: i64) {
+    var todo: i64[>..<] = [n];
+    while todo.len > 0 {
+        let k = todo.pop();
+        if k == 0 {
+            continue;
+        }
+        let x = m.fm_nodes[k];
+        // (Once is enough.)
+        m.fm_nodes[k] = if x.a < 0 {
+            FmNode {
+                a: x.a,
+                b: if x.b > 0 {
+                    0 - x.b
+                } else {
+                    x.b
+                }
+            }
+        } else {
+            FmNode { a: 0, b: 0 }
+        };
+        if x.a < 0 {
+            let first = -1 - (x.a as i64);
+            for j in first..first + (x.b as i64) {
+                fm_need_byte(m, m.fm_lds[j]);
+            }
+        } else if x.a > 0 {
+            todo.push(x.a as i64);
+            todo.push(x.b as i64);
+        }
+    }
+}
+
+// The readings a local of which the byte loaded was in, and held what it
+// had: from the byte's last write to the load. (Of those since one write,
+// the ones marked are the first ones.)
+fn fm_need_byte(m: Machine&, x: FmLoaded) {
+    for k in x.k..x.k + x.n {
+        fm_need_one(m, x, k);
+    }
+}
+
+fn fm_need_one(m: Machine&, x: FmLoaded, k: i64) {
+    var c = x.cover;
+    while c >= 0 {
+        let cv = m.fm_covers[c];
+        let w = m.fm_watches[cv.w];
+        var r = w.last;
+        while r >= 0 && m.fm_taken[r].t >= x.wrote {
+            let tk = m.fm_taken[r];
+            if tk.t <= x.t {
+                let at = tk.words + (k - w.lo) / 8;
+                let bit = (1 << ((k - w.lo) % 8)) as! u8;
+                if m.fm_needs[at] & bit != 0 {
+                    break;
+                }
+                m.fm_needs[at] |= bit;
+            }
+            r = tk.prev;
+        }
+        c = cv.next;
+    }
+}
+
+// Whether a load of byte k of mem now may be of what a reading found there:
+// a local covers it, and it was not written since the last reading.
+fn fm_need_old(m: const Machine&, k: i64) -> bool {
+    return k >= 0 && k < m.fm_cover.len && m.fm_cover[k] >= 0 && (m.fm_time[k] as i64) <= m.fm_reading;
+}
+
+// The node the last load from lo has, if it was of the same n bytes, as
+// they are and with no reading since; 0 if not.
+fn fm_need_again(m: const Machine&, lo: i64, n: i64) -> i64 {
+    if lo < 0 || lo >= m.fm_seen.len || m.fm_seen[lo] == 0 {
+        return 0;
+    }
+    let node = m.fm_seen[lo] as i64;
+    let x = m.fm_nodes[node];
+    let first = -1 - (x.a as i64);
+    let c = if x.b < 0 {
+        0 - (x.b as i64)
+    } else {
+        x.b as i64
+    };
+    var at = 0;
+    var k = lo;
+    while k < lo + n {
+        if !fm_need_old(m, k) {
+            k++;
+            continue;
+        }
+        let e = fm_need_run(m, k, lo + n);
+        if at >= c {
+            return 0;
+        }
+        let y = m.fm_lds[first + at];
+        if y.k != k || y.n != e - k || y.cover != m.fm_cover[k] as i64 || y.wrote != m.fm_time[k] as i64 || y.t != m.fm_reading {
+            return 0;
+        }
+        at++;
+        k = e;
+    }
+    return if at == c {
+        node
+    } else {
+        0
+    };
+}
+
+// The end of the run from k on, before hi, of bytes fm_need_old with k's
+// cover and last write.
+fn fm_need_run(m: const Machine&, k: i64, hi: i64) -> i64 {
+    var e = k + 1;
+    while e < hi && fm_need_old(m, e) && m.fm_cover[e] == m.fm_cover[k] && m.fm_time[e] == m.fm_time[k] {
+        e++;
+    }
+    return e;
+}
+
+// The node of the n bytes of memory from lo, loaded now.
+fn fm_need_load(m: Machine&, lo: i64, n: i64) -> i64 {
+    var node = 0;
+    var last = 0;
+    let first = m.fm_lds.len;
+    let again = fm_need_again(m, lo, n);
+    var e = lo;   // the end of the run loaded
+    for k in lo..lo + n {
+        if again == 0 && k >= e && fm_need_old(m, k) {
+            e = fm_need_run(m, k, lo + n);
+            m.fm_lds.push(FmLoaded { k: k, n: e - k, cover: m.fm_cover[k] as i64, wrote: m.fm_time[k] as i64, t: m.fm_reading });
+        }
+        if k >= 0 && k < m.fm_held.len && (m.fm_held[k] as i64) != last {
+            last = m.fm_held[k] as i64;
+            node = fm_need_join(m, node, last);
+        }
+    }
+    let c = m.fm_lds.len - first;
+    var load = again;
+    if c > 0 {
+        load = fm_need_node(m, FmNode { a: fm_i32(-1 - first), b: fm_i32(c) });
+        if lo >= m.fm_seen.len {
+            m.fm_seen.resize(lo + 1, 0);
+        }
+        m.fm_seen[lo] = fm_i32(load);
+    }
+    return fm_need_join(m, node, load);
+}
+
+// The n bytes of memory from lo hold node's value.
+fn fm_need_store(m: Machine&, lo: i64, n: i64, node: i64) {
+    for k in lo..lo + n {
+        if k >= m.fm_held.len {
+            if node == 0 {
+                return;
+            }
+            m.fm_held.resize(k + 1, 0);
+        }
+        m.fm_held[k] = fm_i32(node);
+    }
+}
+
+// Whether block b ends the run (or the catch region's): it traps, after
+// the call that fails if there is one.
+fn fm_need_fails(b: i64) -> bool / { Ir } {
+    let i = Ir::blocks()[b].last;
+    return i >= 0 && Ir::insts()[i].op == Op.Trap;
+}
+
+// Block call c taken: its arguments' nodes are its block's parameters'.
+fn fm_need_branch(m: Machine&, fr: Frame, c: i64) / { Ir } {
+    let bc = Ir::calls()[c];
+    let ps = Ir::blocks()[bc.dest].params;
+    var t: i64[>..] = [];
+    for k in 0..bc.args.n {
+        t.push(fm_need_get(m, fr.base + at(bc.args, k) - fr.vbase));
+    }
+    for k in 0..ps.n {
+        fm_need_set(m, fr.base + at(ps, k) - fr.vbase, t[k]);
+    }
+}
+
+// Instruction n of the top frame is about to run: its results' nodes (a
+// callee's parameters', a caller's results'), and its effects.
+fn fm_need_step(m: Machine&, fr: Frame, n: Inst) / { Ir } {
+    fm_need_drop(m);
+    if n.op == Op.Load {
+        var node = fm_need_get(m, fr.base + at(n.args, 0) - fr.vbase);
+        let addr = get(m, fr, at(n.args, 0)) + (n.imm as! u64);
+        if addr < (DSTK_BASE as! u64) && in_mem(m, addr, n.size) {
+            node = fm_need_join(m, node, fm_need_load(m, (addr as! i64) - MEM_BASE, n.size));
+            m.fm_own = true;
+        }
+        fm_need_set(m, fr.base + at(n.results, 0) - fr.vbase, node);
+        return;
+    }
+    if n.op == Op.Store {
+        let node = fm_need_get(m, fr.base + at(n.args, 0) - fr.vbase);
+        let addr = get(m, fr, at(n.args, 1)) + (n.imm as! u64);
+        fm_need_mark(m, fm_need_get(m, fr.base + at(n.args, 1) - fr.vbase));
+        let slot = addr < (DSTK_BASE as! u64) && in_mem(m, addr, n.size);
+        m.fm_own = slot;
+        if slot && addr >= (m.fm_stack as! u64) {
+            fm_need_store(m, (addr as! i64) - MEM_BASE, n.size, node);
+        } else {
+            fm_need_mark(m, node);
+        }
+        return;
+    }
+    if n.op == Op.Jump {
+        fm_need_branch(m, fr, n.calls.first);
+        return;
+    }
+    if n.op == Op.Brif {
+        let k = if get(m, fr, at(n.args, 0)) != 0 {
+            0
+        } else {
+            1
+        };
+        if !fm_need_fails(Ir::calls()[n.calls.first + 1 - k].dest) {
+            fm_need_mark(m, fm_need_get(m, fr.base + at(n.args, 0) - fr.vbase));
+        }
+        fm_need_branch(m, fr, n.calls.first + k);
+        return;
+    }
+    if n.op == Op.Trapz || n.op == Op.Trapnz {
+        return;
+    }
+    let call = n.op == Op.Call && Ir::funcs()[n.ref].has_body;
+    let ret = n.op == Op.Return && m.frames.len - 1 != m.floor && Ir::insts()[m.frames[m.frames.len - 2].inst].calls.n == 0;
+    if call {
+        let ps = Ir::blocks()[at(Ir::funcs()[n.ref].layout, 0)].params;
+        for k in 0..n.args.n {
+            fm_need_set(m, m.regs.len + at(ps, k) - Ir::funcs()[n.ref].vbase, fm_need_get(m, fr.base + at(n.args, k) - fr.vbase));
+        }
+        for k in 0..n.results.n {
+            fm_need_set(m, fr.base + at(n.results, k) - fr.vbase, 0);
+        }
+        return;
+    }
+    if ret {
+        let to = m.frames[m.frames.len - 2];
+        let rs = Ir::insts()[to.inst].results;
+        for k in 0..n.args.n {
+            fm_need_set(m, to.base + at(rs, k) - to.vbase, fm_need_get(m, fr.base + at(n.args, k) - fr.vbase));
+        }
+        return;
+    }
+    var node = 0;
+    for k in 0..n.args.n {
+        node = fm_need_join(m, node, fm_need_get(m, fr.base + at(n.args, k) - fr.vbase));
+    }
+    if n.results.n == 0 || is_terminator(n.op) || n.op == Op.Call || n.op == Op.CallIndirect {
+        fm_need_mark(m, node);
+        node = 0;
+    }
+    for k in 0..n.results.n {
+        fm_need_set(m, fr.base + at(n.results, k) - fr.vbase, node);
+    }
+}

@@ -1,0 +1,167 @@
+// `break`, `continue` and `return` (also out of an inline block), for
+// stmt.honk's statements (cg's cg_stmts_*.honk).
+namespace lower;
+import core.core;
+import core.list;
+import core.sym;
+import core.core_ast_nodes;
+import core.builtins;
+import demand.core;
+import demand.be_lower;
+import be.types;
+import be.ir.ir;
+import be.ir.build;
+import .state;
+import .vars;
+import .types;
+import .vint;
+import .place3;
+import .emit;
+import .ops;
+import .expr;
+import .place;
+import .call;
+import .bi;
+import .rz;
+import .nlr;
+import .adt;
+import .img;
+import .rel;
+import .vrel;
+import .nrvo;
+import .mret;
+import .stride;
+import .catch_thunk;
+import .fmap_inl;
+import .stmt;
+
+// Whether return n leaves the spec being lowered (not an inline block).
+fn own_return(n: i64) -> bool {
+    let target = core::target_of(n);
+    for e in lower::Lw::exits() {
+        if e.kind == EX_INLINE && e.sf == target {
+            return false;
+        }
+    }
+    let cur = lower::Lw::sc().cur;
+    return cur >= 0 && target == core::spec_at(cur).sf && !lower::Lw::sc().in_cthunk;
+}
+
+// Whether n is the return of a `become` of no result.
+fn void_become(n: i64) -> bool {
+    match core::node_kind(n) {
+        Return r => {
+            return core::text(r.ns) == "#become" && core::len(r.vals) == 0 && own_return(n);
+        },
+        _ => {
+            return false;
+        },
+    }
+}
+
+// The innermost exit of kind (EX_LOOP also takes EX_BLOCK when `blocks`).
+fn find_exit(loop_or_block: bool) -> i64 {
+    var i = lower::Lw::exits().len - 1;
+    while i >= 0 {
+        let e = lower::Lw::exits()[i];
+        if e.kind == EX_LOOP || (loop_or_block && e.kind == EX_BLOCK) {
+            return i;
+        }
+        i--;
+    }
+    return -1;
+}
+
+fn break_stmt(v: i64) {
+    let i = find_exit(true);
+    if i < 0 {
+        unsupported("break outside a loop");
+        return;
+    }
+    let e = lower::Lw::exits()[i];
+    if v >= 0 {
+        xv_mark(i + 1, 0, e.dst);
+        exit_to(v, e.dst);
+    }
+    restore_tops_k(e.saves, v >= 0 && is_view_dst(e.dst));
+    goto_(e.brk);
+}
+
+fn continue_stmt() {
+    let i = find_exit(false);
+    if i < 0 {
+        unsupported("continue outside a loop");
+        return;
+    }
+    let e = lower::Lw::exits()[i];
+    restore_tops(e.saves);
+    goto_(e.cnt);
+}
+
+fn return_stmt(n: i64, vals0: core::List) {
+    var vals = vals0;
+    let target = core::target_of(n);
+    var i = lower::Lw::exits().len - 1;
+    while i >= 0 {
+        let e = lower::Lw::exits()[i];
+        if e.kind == EX_INLINE && e.sf == target {
+            if core::len(vals) > 0 {
+                xv_mark(i + 1, 0, e.dst);
+                if lower::Lw::sc().nrvo_bound && target == lower::Lw::sc().nrvo_sf
+                    && core::len(vals) == 1 && nrvo_ident_of(core::at(vals, 0), lower::Lw::sc().nrvo_var) {
+                    nrvo_finish(lower::Lw::sc().nrvo_var, e.dst);
+                } else {
+                    exit_to(core::at(vals, 0), e.dst);
+                }
+            }
+            restore_tops_k(e.saves, core::len(vals) > 0 && is_view_dst(e.dst));
+            goto_(e.brk);
+            return;
+        }
+        i--;
+    }
+    let cur = lower::Lw::sc().cur;
+    if cur < 0 || target != core::spec_at(cur).sf || lower::Lw::sc().in_cthunk {
+        // (From a catch handler's thunk, its own spec's activation is
+        // another function's: the return lands after the thunk.)
+        return_from(n, vals);
+        return;
+    }
+    if core::len(vals) == 1 && core::len(core::spec_at(cur).rets) > 1 {
+        // `return f(...)` of several results: the call's, to the
+        // destinations; or, of other types, through temporaries.
+        let v = core::at(vals, 0);
+        xv_mark_rets(core::len(core::spec_at(cur).rets));
+        if is_call(v) && call_returns(v, false) {
+            return;
+        }
+        vals = multi_temps(v);
+    }
+    // Scalar results go back as IR results; the others to their
+    // destinations.
+    let rets = core::spec_at(cur).rets;
+    let mark = lower::Lw::scratch().len;
+    for k in 0..core::len(vals) {
+        let rt = core::at(rets, k);
+        let d = lower::Lw::rdst()[lower::Lw::sc().rets + k];
+        let ty, sc = scalar(rt);
+        if sc {
+            let v = val_as(core::at(vals, k), rt);
+            lower::Lw::scratch().push(v);
+        } else {
+            xv_mark(0, k, d);
+            if k == 0 && core::len(vals) == 1 && lower::Lw::sc().nrvo_bound
+                && target == lower::Lw::sc().nrvo_sf && nrvo_ident_of(core::at(vals, k), lower::Lw::sc().nrvo_var) {
+                nrvo_finish(lower::Lw::sc().nrvo_var, d);
+            } else {
+                exit_to(core::at(vals, k), d);
+            }
+        }
+    }
+    restore_tops(0);
+    if !is_dead() {
+        ir::ret(lower::Lw::scratch()[mark..]);
+        lower::Lw::sc().dead = true;
+    }
+    lower::Lw::trim_scratch(mark);
+}

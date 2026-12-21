@@ -32,6 +32,9 @@ RUNNERS = {
     "honkc/be/testdata/float_wrap/run.py": [
         ["--compiler", "{honkc}", "--out", "{out}", "--expect", "candidate"],
     ],
+    "honkc/be/testdata/fmap/run.py": [
+        ["--honkc", "{honkc}", "--out", "{out}"],
+    ],
     "honkc/be/testdata/lane_forward/run.py": [
         ["--compiler", "{honkc}", "--out", "{out}"],
     ],
