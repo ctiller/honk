@@ -11,6 +11,7 @@ import .ir;
 import .interp_ops;
 import .interp_facts;
 import .interp_vec;
+import .fmap_use;
 
 let FUNC_BASE: i64 = 0x100000000;
 let MAX_FRAMES: i64 = 1 << 17;   // about the 8 MiB native stack's depth of small frames
@@ -54,6 +55,28 @@ root struct Machine {
     ro_snap: u8[>..<] = [],   // the restored data object's bytes at its entry
     max_frames: i64 = MAX_FRAMES,   // a call past this many frames traps stk_ovf (a host may raise it)
     floor: i64 = 0,   // a return leaving this many frames is the outermost one (a host's nested run)
+    // Frame maps' check: what the program does with the locals read
+    // (fmap_use.honk). fm_watching: whether its loads and writes count now.
+    fm_watching: bool = false,
+    fm_reading: i64 = 0,   // the readings taken
+    fm_time: i32[>..<] = [],   // per byte of mem, when it was last written
+    fm_cover: i32[>..<] = [],   // per byte of mem, its first FmCover, -1 for none
+    fm_covers: FmCover[>..<] = [],
+    fm_watches: FmWatch[>..<] = [],
+    fm_pend: i32[>..<] = [],
+    fm_taken: FmTaken[>..<] = [],
+    fm_words: u8[>..<] = [],
+    // (fmap_need.honk: fm_own, the load or store running is the program's; fm_stack:
+    // where the frames' slots start.)
+    fm_needs: u8[>..<] = [],
+    fm_dep: i32[>..<] = [],
+    fm_held: i32[>..<] = [],
+    fm_nodes: FmNode[>..<] = [],
+    fm_lds: FmLoaded[>..<] = [],
+    fm_room: i64 = FM_ROOM,   // fm_need_drop's next time
+    fm_seen: i32[>..<] = [],   // per byte of mem, the node of the last load from it
+    fm_own: bool = false,
+    fm_stack: i64 = 0,
     low: i64 = 0,   // the fewest frames pop_frame has left since a host set this (be/lower/stk.honk)
 }
 
@@ -74,6 +97,11 @@ fn setup(m: Machine&) / { Ir } {
         m.data_at.push(MEM_BASE + off);
         m.mem.append(Ir::bytes()[dt.init.first..dt.init.first + dt.init.n]);
         m.mem.resize(off + dt.size, 0);
+    }
+    if m.fm_watching {
+        m.fm_time.resize(m.mem.len, 1);
+        m.fm_cover.resize(m.mem.len, -1);
+        m.fm_stack = MEM_BASE + m.mem.len;
     }
     m.slot_off.resize(Ir::slots().len, 0);
     for f in 0..Ir::funcs().len {
@@ -111,6 +139,9 @@ fn enter(m: Machine&, f: i64) -> i64 / { Ir } {
         return TRAP_STK_OVF;
     }
     m.mem.resize(top + m.frame_size[f], 0);
+    if m.fm_watching {
+        fm_use_enter(m, sp, m.mem.len);
+    }
     let base = m.regs.len;
     m.regs.resize(base + fr.nvals, 0);
     if m.hi.len < base + fr.nvals {
@@ -220,6 +251,9 @@ fn rd(m: Machine&, addr: u64) -> u8 {
             0
         };
     }
+    if m.fm_watching {
+        fm_use_loaded(m, (addr - (MEM_BASE as! u64)) as! i64, 1);
+    }
     return m.mem[(addr - (MEM_BASE as! u64)) as! i64];
 }
 
@@ -236,6 +270,9 @@ fn wr(m: Machine&, addr: u64, b: u8) {
         return;
     }
     m.mem[(addr - (MEM_BASE as! u64)) as! i64] = b;
+    if m.fm_watching {
+        fm_use_wrote(m, (addr - (MEM_BASE as! u64)) as! i64, 1);
+    }
 }
 
 // Appends the n bytes at addr (in_mem) to out.
@@ -243,6 +280,9 @@ fn bytes_at(m: Machine&, addr: u64, n: i64, out: u8[>..]&) {
     if addr < (DSTK_BASE as! u64) {
         let o = (addr - (MEM_BASE as! u64)) as! i64;
         out.append(m.mem[o..o + n]);
+        if m.fm_watching {
+            fm_use_loaded(m, o, n);
+        }
         return;
     }
     for i in 0..n {
@@ -259,6 +299,9 @@ fn load_bytes(m: Machine&, addr: u64, size: i64) -> u64 {
         return y;
     }
     let off = (addr - (MEM_BASE as! u64)) as! i64;
+    if m.fm_watching {
+        fm_use_loaded(m, off, size);
+    }
     var x: u64 = 0;
     for k in 0..size {
         x |= (m.mem[off + k] as u64) << (8 * k);
@@ -277,6 +320,9 @@ fn store_bytes(m: Machine&, addr: u64, size: i64, x: u64) {
     let off = (addr - (MEM_BASE as! u64)) as! i64;
     for k in 0..size {
         m.mem[off + k] = ((x >> (8 * k)) & 0xff) as! u8;
+    }
+    if m.fm_watching {
+        fm_use_wrote(m, off, size);
     }
 }
 
@@ -395,6 +441,9 @@ fn step(m: excl Machine&) -> i64 / { Ir } {
     var code = 0;
     if m.fcheck && n.facts >= 0 && !inst_ok(m, fr, n) {
         return RUN_FACT;
+    }
+    if m.fm_watching {
+        fm_need_step(m, fr, n);
     }
     if is_vec_inst(n) {
         let c = vec_step(m, fr, n);
