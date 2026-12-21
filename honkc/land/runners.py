@@ -204,6 +204,11 @@ RUNNERS = {
     "honkc/tc/testdata/exclusive_lends/run.py": [
         ["--honkc", "{honkc}", "--out", "{out}"],
     ],
+    "honkc/tc/testdata/function_value_results/run.py": [
+        ["--honkc", "{honkc}", "--backend", "x64"],
+        ["--honkc", "{honkc}", "--backend", "c"],
+        ["--honkc", "{honkc}", "--backend", "ir"],
+    ],
     "honkc/tc/testdata/fixed_from_variable/run.py": [
         ["--honkc", "{honkc}"],
     ],
