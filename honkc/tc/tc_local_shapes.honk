@@ -1,0 +1,384 @@
+// The ADT shape of a local declared without a type (language §4.4, §8.2):
+// the narrowest of `E.V` < `E` < `E..` that its initializer, the values
+// assigned to it and its uses throughout the function need. Its declaration
+// gives its initializer's. honkc checks a body once and in order, so a use
+// checked before one needing a wider shape was checked at the narrower one;
+// retyping the local then would let those stand (`t.x` read before
+// `t = E.D` is refused at `E`). Instead a use needing a wider shape is
+// recorded, keyed by where the local is declared, and the program is
+// checked again from its sources with each such local declared at what its
+// uses need (typecheck_program; stage_pipe run_files_in carries the
+// records from one pass to the next), until no use needs more.
+//
+// What a use needs, so far: assigned another variant of its enum, or the
+// enum, a variant's local needs the enum, `E`; found where the value
+// assigned does not fit the variant (shape_misfit), the check stopping
+// there. A local that is a reference declared without a type (`let r = &x`,
+// `let r .= x`) passes what its uses need on to the storage it names. Not
+// yet shaped: a local of an enum with payloads not of a fixed size, and
+// one of several names one call gives.
+//
+// The records are by declaration, not by instance: every instance of a
+// generic body, and every copy of an expanded one, takes the widest shape
+// any of them needs (honki keeps each instance's own).
+namespace tc;
+import core.core;
+import demand.core;
+import .tc;
+import demand.tc;
+import core.list;
+import front.clone;
+import .tc_mode_view;
+
+let SH_FIXED: i64 = 2;   // E
+// A record of Tc::shape_recs, and of what the passes carry: the key of
+// the local (shape_key_at), the shape needed, and where the use that needs
+// it starts and ends (file, line, column, end line, end column).
+let SH_REC: i64 = 7;
+
+// The key of the i-th local VarDecl node vd declares: its position and i
+// (-1 past what the key holds, the local then not shaped by its uses).
+fn shape_key_at(vd: i64, i: i64) -> i64 {
+    let l = core::node_line(vd);
+    let f: i64 = l.file_idx;
+    let ln: i64 = l.line;
+    let c: i64 = l.col;
+    if f < 0 || f >= 32768 || ln < 0 || ln >= 16777216 || c < 0 || c >= 65536 || i < 0 || i >= 256 {
+        return -1;
+    }
+    return (f << 48) | (ln << 24) | (c << 8) | i;
+}
+
+// The key of local d when it is declared without a type (no parameter,
+// global or temporary), -1 otherwise, and for one of several names a call
+// gives (honkc's C has no conversion of their values yet).
+fn shape_key_of(d: i64) -> i64 {
+    if d < 0 || d >= tc::Tc::var_info().len || d >= core::Core::vardefs().len {
+        return -1;
+    }
+    if core::vdf(d, core::VDF_IS_GLOBAL) || core::vdf(d, core::VDF_IS_PARAM) || core::vdf(d, core::VDF_IS_TEMP)
+        || core::vdf(d, core::VDF_RESULT_TEMP) {
+        return -1;
+    }
+    let decl: i64 = tc::Tc::var_info()[d].decl;
+    if decl < 0 {
+        return -1;
+    }
+    match core::node_kind(decl) {
+        VarDecl x => {
+            let dd = core::vardecl_of(x.d);
+            if dd.ty >= 0 || dd.is_global || (core::len(dd.inits) == 1 && core::len(dd.names) > 1) {
+                return -1;
+            }
+            let defs = core::defs_of(decl);
+            for i in 0..core::len(defs) {
+                if core::at(defs, i) == d {
+                    return shape_key_at(decl, i);
+                }
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// The local whose storage local d is: d, or, for a reference declared
+// without a type, what it names, followed; -1 when that is no local.
+fn shape_storage(d: i64) -> i64 {
+    var at = d;
+    for _ in 0..64 {
+        let t: i64 = core::Core::vardefs()[at].ty;
+        if t < 0 || !tc::is_plain_ref(t) {
+            return at;
+        }
+        let decl = mode_decl(at);
+        let to = if decl >= 0 {
+            mode_alias_of(at, decl)
+        } else {
+            -1
+        };
+        if to < 0 || !mode_ident(to) || core::node_vdef(to) < 0 {
+            return -1;
+        }
+        at = core::node_vdef(to);
+    }
+    return -1;
+}
+
+// The enum variant type t is of, -1 when t is no variant, or one of an enum
+// with payloads not of a fixed size (its own mode then variable: honkc
+// leaves such a local its variant's type, and so its assignments of another
+// variant refused, as honki refuses them, frozen at construction, §4.4).
+fn shape_enum(t: i64) -> i64 {
+    if t < 0 || core::Core::types()[t].cq {
+        return -1;
+    }
+    match core::Core::types()[t].kind {
+        Variant v => {
+            if v.adt >= 0 && v.variant >= 0 {
+                match core::Core::types()[v.adt].kind {
+                    Enum e => {
+                        if !e.varmode && core::Core::enuminsts()[tc::get_enum_inst(v.adt)].all_fixed {
+                            return v.adt;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    return -1;
+}
+
+// The record of key k in Tc::shape_recs, -1 for none.
+fn shape_rec(k: i64) -> i64 {
+    if k < 0 || tc::Tc::shape_recs().len == 0 {
+        return -1;
+    }
+    let r = tc::Tc::shape_at().get(k);
+    if r {
+        return r;
+    }
+    return -1;
+}
+
+// The type the i-th local VarDecl node vd declares takes, given its
+// initializer's (or first value's) type t: t, or the enum of t's variant
+// where its uses need that.
+fn shaped_type(vd: i64, i: i64, t: i64) -> i64 {
+    let r = shape_rec(shape_key_at(vd, i));
+    if r < 0 || tc::Tc::shape_recs()[r + 1] < SH_FIXED {
+        return t;
+    }
+    let e = shape_enum(t);
+    return if e < 0 {
+        t
+    } else {
+        e
+    };
+}
+
+// shaped_type for local d.
+fn shaped_local(d: i64, t: i64) -> i64 {
+    let decl: i64 = if d >= 0 && d < tc::Tc::var_info().len {
+        tc::Tc::var_info()[d].decl
+    } else {
+        -1
+    };
+    let k = shape_key_of(d);
+    return if k < 0 || decl < 0 {
+        t
+    } else {
+        shaped_type(decl, k & 255, t)
+    };
+}
+
+// That the use at node at needs shape s of local d's storage. A pass that
+// records a need not known before is checked again (typecheck_program).
+fn shape_need(d: i64, s: i64, at: i64) {
+    if tc::Tc::st().probing {
+        return;
+    }
+    let k = shape_key_of(d);
+    if k < 0 {
+        return;
+    }
+    let start, end = clone::loc_of_node(at);
+    var r = shape_rec(k);
+    if r < 0 {
+        r = tc::Tc::shape_recs().len;
+        tc::Tc::shape_at().insert(k, r);
+        for _ in 0..SH_REC {
+            tc::Tc::shape_recs().push(0);
+        }
+        tc::Tc::shape_recs()[r] = k;
+    } else if tc::Tc::shape_recs()[r + 1] >= s {
+        return;
+    }
+    tc::Tc::shape_recs()[r + 1] = s;
+    tc::Tc::shape_recs()[r + 2] = start.file_idx;
+    tc::Tc::shape_recs()[r + 3] = start.line;
+    tc::Tc::shape_recs()[r + 4] = start.col;
+    tc::Tc::shape_recs()[r + 5] = end.line;
+    tc::Tc::shape_recs()[r + 6] = end.col;
+}
+
+// Whether node n is a value node r may give: r, or a leaf of its
+// conditionals and blocks (or a node made for one, where it is).
+fn shape_leaf(r: i64, n: i64) -> bool {
+    if r < 0 {
+        return false;
+    }
+    let lr = core::node_line(r);
+    let ln = core::node_line(n);
+    if r == n || (lr.line == ln.line && lr.col == ln.col && lr.file_idx == ln.file_idx) {
+        return true;
+    }
+    match core::node_kind(r) {
+        IfExpr x => {
+            return shape_leaf(x.then_b, n) || shape_leaf(x.else_b, n);
+        },
+        MatchExpr m => {
+            for i in 0..core::len(m.arms) {
+                if shape_leaf(core::Core::arms()[core::at(m.arms, i)].body, n) {
+                    return true;
+                }
+            }
+        },
+        Block b => {
+            return shape_leaf(b.tail, n);
+        },
+        _ => {},
+    }
+    return false;
+}
+
+// Assignment a's value is checked next, stored into local d, which its
+// left side names, (or the storage d names) of type t: what the check of
+// another assignment's value had set, for shape_leave.
+fn shape_enter(a: i64, d: i64, t: i64) -> i64, i64, i64 {
+    let sa = tc::Tc::st().shape_set;
+    let sd = tc::Tc::st().shape_dst;
+    let st = tc::Tc::st().shape_type;
+    tc::Tc::st().shape_set = -1;
+    if shape_enum(t) < 0 || d < 0 {
+        return sa, sd, st;
+    }
+    let s = shape_storage(d);
+    var lhs = -1;
+    match core::node_kind(a) {
+        Assign x => {
+            lhs = x.lhs;
+        },
+        _ => {},
+    }
+    if s >= 0 && mode_ident(lhs) && shape_key_of(s) >= 0 && shape_enum(core::plain_of(core::Core::vardefs()[s].ty)) >= 0 {
+        tc::Tc::st().shape_set = a;
+        tc::Tc::st().shape_dst = s;
+        tc::Tc::st().shape_type = t;
+    }
+    return sa, sd, st;
+}
+
+fn shape_leave(sa: i64, sd: i64, st: i64) {
+    tc::Tc::st().shape_set = sa;
+    tc::Tc::st().shape_dst = sd;
+    tc::Tc::st().shape_type = st;
+}
+
+// Value node n of type vt does not fit type dt: when n is a value the
+// assignment being checked stores (shape_enter), dt that local's variant
+// type and vt another variant of its enum, or the enum, the local's
+// storage needs the enum (§4.4, §8.2). (The check stops at the error.)
+fn shape_misfit(n: i64, vt0: i64, dt: i64) {
+    let a = tc::Tc::st().shape_set;
+    if a < 0 || vt0 < 0 || dt < 0 {
+        return;
+    }
+    let t = tc::Tc::st().shape_type;
+    var vt = vt0;
+    if tc::is_plain_ref(vt) {
+        vt = tc::ref_sub(vt);
+    }
+    let e = shape_enum(t);
+    let ub, _ = tc::adt_branch_base(core::plain_of(vt));
+    var rhs = -1;
+    match core::node_kind(a) {
+        Assign x => {
+            rhs = x.rhs;
+        },
+        _ => {},
+    }
+    if ub >= 0 && tc::same_adt(ub, e) && tc::type_eq(core::plain_of(dt), t) && !tc::type_eq(core::plain_of(vt), t) && shape_leaf(rhs, n) {
+        shape_need(tc::Tc::st().shape_dst, SH_FIXED, a);
+    }
+}
+
+// Appends to m why the local node n names has the shape it has: the use
+// that needs it, as honki words it.
+fn shape_why(n: i64, m: u8[>..]&) {
+    if !mode_ident(n) {
+        return;
+    }
+    let d = core::node_vdef(n);
+    let s = if d >= 0 {
+        shape_storage(d)
+    } else {
+        -1
+    };
+    let r = if s >= 0 {
+        shape_rec(shape_key_of(s))
+    } else {
+        -1
+    };
+    if r < 0 || core::Core::vardefs()[s].ty < 0 {
+        return;
+    }
+    let f = tc::Tc::shape_recs()[r + 2];
+    if f < 0 || f >= core::sources_len() {
+        return;
+    }
+    let src = core::text(core::source_text(f));
+    let lo = shape_offset(src, tc::Tc::shape_recs()[r + 3], tc::Tc::shape_recs()[r + 4]);
+    var hi = shape_offset(src, tc::Tc::shape_recs()[r + 5], tc::Tc::shape_recs()[r + 6]);
+    if hi < lo {
+        hi = lo;
+    }
+    var e = lo;
+    while e < hi && src[e] != '\n' {
+        e++;
+    }
+    let name = core::text(core::Core::vardefs()[d].name);
+    let ty = core::text(tc::type_str(core::Core::vardefs()[s].ty));
+    format(m, f" ({name} is a {ty} for its use in `{src[lo..e]}`, §4.4)");
+}
+
+// The offset in src of 1-based line ln, column col (1-based).
+fn shape_offset(src: const u8[:], ln: i64, col: i64) -> i64 {
+    var at = 0;
+    var l = 1;
+    while l < ln && at < src.len {
+        if src[at] == '\n' {
+            l++;
+        }
+        at++;
+    }
+    let o = at + col - 1;
+    return if o < 0 {
+        0
+    } else if o > src.len {
+        src.len
+    } else {
+        o
+    };
+}
+
+// The records carried from the passes before, into Tc::shape_recs.
+fn shape_load(carried: const i64[:]) {
+    var r = 0;
+    while r + SH_REC <= carried.len {
+        tc::Tc::shape_at().insert(carried[r], tc::Tc::shape_recs().len);
+        for j in 0..SH_REC {
+            tc::Tc::shape_recs().push(carried[r + j]);
+        }
+        r += SH_REC;
+    }
+}
+
+// Tc::shape_recs into carried, whose records it begins with (shape_load):
+// whether this pass needs a shape the passes before did not know of.
+fn shape_keep(carried: i64[>..]&) -> bool {
+    var fresh = false;
+    for j in 0..tc::Tc::shape_recs().len {
+        let x = tc::Tc::shape_recs()[j];
+        if j >= carried.len {
+            carried.push(x);
+            fresh = true;
+        } else if carried[j] != x {
+            carried[j] = x;
+            fresh = true;
+        }
+    }
+    return fresh;
+}
