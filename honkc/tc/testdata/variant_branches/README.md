@@ -72,8 +72,13 @@ honki/tests/typing/variant_field_moves.honk.
 
 `program_*`: a program's parameters of every size class, which `build`
 copies into the handle and `run` passes on (§11.3), and the parameters
-refused as not flat at any depth (§1.1). program_two_resizable_reject is
-a program the text allows and honkc does not handle yet.
+refused as not flat at any depth (§1.1). program_two_resizable: several
+resizable parameters, kept in turn in the handle's last field, so the
+handle is resizable: program_packed_nested holds one in another handle and
+in a struct, abandons it and aborts with it unrun, and
+program_resizable_field_reject puts one before a struct's last field.
+program_with_region: a handle run in an unwinding `with`'s region moves
+there, as from a local (§9.8).
 
 The runner checks honkc on each backend at -O0, -O1 and -O2. With
 `--honki <honki>` it also checks that honki prints each accepted case's
