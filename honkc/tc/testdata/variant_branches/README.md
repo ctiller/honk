@@ -8,6 +8,7 @@ elements are of one enum's variants and the enum itself joins to the enum
 as branches do (§4.2, §6.4 rule 4). `array_variant_join_generic`: one
 whose first element's type is known checks the later elements against
 it, so a generic enum's variants keep its type arguments.
+`array_variant_join_calls`: a call's element after a variant's joins too.
 
 An unannotated local of an enum's fixed mode, or of one of its variants,
 is variable-mode where a use needs that (§4.4, §8.2): an `&` payload
