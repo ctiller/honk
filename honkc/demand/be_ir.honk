@@ -263,6 +263,7 @@ struct Data { name: Run, size: i64, align: i64, init: Run, tls: bool = false }
 // target need not clear them.
 // late: a block x64 may clear the slot at the start of rather than in the
 // prologue (be/opt's slot_late.honk), -1 for none.
+// (Its identity in frame maps is in a side table, Ir::fm_fid(), below.)
 struct Slot { size: i64, align: i64, init: bool = false, late: i64 = -1 }
 
 struct Value {
@@ -308,6 +309,7 @@ struct Inst {
     // Core AST node id that emitted this instruction (`-1` if synthetic/unknown).
     // Populated by `lower::src_at` and audited by `lower::validate_plain_lower`.
     node: i64 = -1,
+    // (A call's frame map is in a side table, Ir::fm_at(), below.)
 }
 
 // What the builder is building, and the source position / Core node new
@@ -335,7 +337,196 @@ capability Ir {
     // func_named's table: how many functions are in it, then its slots
     // (a function's number plus 1, 0 for none), open-addressed by name.
     fn named() -> append i64[>..]&;
+    // Frame maps (below): their pools, texts in fm_text.
+    fn fm_cfg() -> FmCfg&;
+    fn fm_funcs() -> append FmFunc[>..]&;
+    fn fm_vars() -> append FmVar[>..]&;
+    fn fm_maps() -> append FmMap[>..]&;
+    fn fm_frames() -> append FmFrame[>..]&;
+    fn fm_locals() -> append FmLocal[>..]&;
+    fn fm_parts() -> append FmPart[>..]&;
+    fn fm_text() -> append u8[>..]&;
+    fn fm_shapes() -> append FmShape[>..]&;
+    fn fm_globals() -> append FmGlobal[>..]&;
+    // Per instruction, its frame map (an index of fm_maps; -1, or past
+    // the end, for none); per slot, its identity (its fid, below; -1, or
+    // past the end, for none). Made only with maps on, so that a build
+    // without them pays nothing for them.
+    fn fm_at() -> append i32[>..]&;
+    fn fm_fid() -> append i64[>..]&;
 }
+
+// --- frame maps ------------------------------------------------------------
+//
+// Frame maps, a side table of the backend IR (be_ir.honk) saying,
+// at each call, where every source-level local of every active source call
+// lives, so that a harness running the compiled program (be/ir's
+// interpreter, or x86-64 code on the machine model) can read a program's
+// locals wherever it stops at a call (verify/demand/correspond.honk's
+// images).
+//
+// A map belongs to one Call, CallIndirect or StackCheck instruction (its
+// Inst.fmap). It lists the call chain in effect there, outermost first:
+// the source function whose IR function holds the instruction, then each
+// call inlined into it (by honkc's front end or by be/opt) that encloses
+// the instruction. Each frame lists its function's locals, parameters
+// first, then the others by the position of their declared names; each
+// local's bytes (its value as be/lower lays it out: lower::size_of and
+// its kin give the layout of a type) are covered by parts, each saying
+// where that run of bytes is while the call runs: in a stack slot at an
+// offset, in an SSA value (its low bytes), or nowhere the compiled code
+// keeps it (dead). A local that is `indirect` keeps the address of its
+// value rather than the value (a large or image variable, a by-reference
+// binder): its parts give the 8 bytes of that address.
+//
+// Frame maps never change the code: no pass reads them to decide anything,
+// and a module built with them has the same instructions as one built
+// without. They are made only when Ir::fm_cfg().on is set before be/lower
+// runs. Every pass keeps them true: a pass that moves, merges, splits,
+// deletes or copies values, slots or calls, or inlines, updates the maps
+// it touches, and where it cannot say where a local went it marks the
+// part dead. A part is never wrong: "dead" may hide a value the compiled
+// code still has, but a slot or value a map names holds the local's bytes
+// whenever the call runs.
+//
+// A slot part names its slot by its fid (Ir::fm_fid()), an identity
+// be/lower gives each slot it makes (its first pool index) and that
+// survives a pass's moving or compacting the slot pool; a part whose fid no slot of the function
+// has, or more than one has, is dead. A value part names its value by its
+// number within the function (value - vbase), which survives
+// reopen_body.
+// Where a run of a local's bytes is.
+enum FmKind {
+    // Nowhere the compiled code keeps it.
+    Dead,
+    // Nowhere, for the code's last use of the value is over: it read it
+    // before the call for all the program does with it after. The program
+    // may still read the local. b: the step of be/opt that left nothing
+    // making the value, -1 for the machine code.
+    Spent,
+    Slot,   // a: the slot's fid, b: the byte offset in the slot
+    Value,   // a: the value's number in its function; the run is its low `size` bytes
+    Addr,   // the address of byte b of the slot whose fid is a
+    Data,   // the address of byte b of data object a
+    // The address of byte b of another local of the map, whose slot is gone
+    // (be/ir/fmap_root.honk): a's low 32 bits its place in its frame's
+    // locals, the bits above how many frames out from the part's that is.
+    Root,
+    Const,   // a: bits the run is the low `size` bytes of (a local the front end folded to a literal)
+    // An integer operation's result, of a value a step moved past the call
+    // (be/opt/fmap_opt.honk): a: the operation (ir::fm_expr_op), b: its
+    // type's bytes. Its operands are the parts after it, in order, each
+    // with off -1 and size its type's bytes: a value, a constant, an Expr
+    // (with its own operands after it) or dead (the result not known).
+    Expr,
+    // The program can have no value of it (FmCfg.base alone): the call is in
+    // its initializer (b 1), or outside its scope (b 2). Its other parts still
+    // say what its slot is.
+    Unset,
+}
+
+// A source function: its qualified name, and the file, line and column
+// (from 1) of its declared name; platform: the standard library's (a
+// frame a consumer may drop, as not the program's own). Texts are runs of
+// Ir::fm_text().
+struct FmFunc { name: Run, file: Run, line: i64, col: i64, platform: bool = false }
+
+// A source local: its variable (vardef, a core VarDef; -1 for main's
+// `args` its body never names, which has none), name, the file, line and
+// column of its declared name, its core type, its value's size in bytes,
+// whether it is a parameter, whether it is indirect (above), whether its
+// last word, where shorter than 8 bytes, is unsigned (an unsigned
+// integer's or a bool's bytes, a struct's field's there: they
+// zero-extend), and
+// for a reference (its first 8 bytes the address it holds) the bytes of
+// what it refers to, a growing array's header say, which a reading shows
+// through that address (0 for none). A root struct's value here is its
+// components', each from a multiple of 8 on; of an image, whose size the
+// program knows alone, its address (indirect). shape: how the bytes of its
+// value, or of what it refers to, are laid out (be/lower/fmap_shape.honk).
+struct FmVar {
+    vardef: i64,
+    name: Run,
+    file: Run,
+    line: i64,
+    col: i64,
+    ty: i64,
+    size: i64,
+    param: bool,
+    indirect: bool,
+    uns: bool = false,
+    refd: i64 = 0,
+    shape: Run = Run { first: 0, n: 0 },
+}
+
+// How the bytes of a value lie that a reference, a slice, an array on a
+// data stack or an image's address leads to (FmVar.shape's `<k>`, a place in
+// Ir::fm_shapes()): its text, and the bytes of every such value, -1 where its
+// own say how many.
+struct FmShape { text: Run, size: i64 }
+
+// A global the code has data of: its variable (an FmVar), and from byte off
+// of its value on (a root struct's component's; each has one of its own) the
+// data object its bytes are in. One after another for each global.
+// (Constants the front end folded away are in none.)
+struct FmGlobal { rec: i64, off: i64, size: i64, data: i64 }
+
+// One run of a local's bytes, [off, off + size), and where it is. (Parts
+// and locals are kept small: honkc's own maps have twelve million.)
+struct FmPart { a: i64 = -1, off: i32, size: i32, b: i32 = 0, kind: FmKind = FmKind.Dead }
+
+// A run of Ir::fm_parts().
+struct FmRun { first: i32, n: i32 }
+
+// A local of a frame (rec, an FmVar) and its parts, in Ir::fm_parts();
+// none where the whole of it is dead.
+// addr: the parts give the 8 bytes of its value's address, not its value
+// (a variable of an enclosing function a nested one reaches through the
+// address its caller passes: be/lower/fv.honk). direct: for a reference
+// (FmVar.refd), the parts give the FmVar.refd bytes it refers to, not
+// their address (one be/opt's mem2reg took the referent's slot from:
+// be/opt/fmap_opt.honk's fm_m2r).
+struct FmLocal { rec: i32, parts: FmRun, addr: bool = false, direct: bool = false }
+
+// A frame: its function (an FmFunc) and its locals, in Ir::fm_locals(); at:
+// where in the source it makes the call that is the next frame, or the map's
+// own (line << 12 | column, in the function's file; -1 unknown). Only
+// be/lower gives it.
+struct FmFrame { func: i64, locals: Run, at: i64 = -1 }
+
+// The map of instruction `inst` (a call) of IR function `func`: its
+// frames, in Ir::fm_frames().
+struct FmMap { inst: i64, func: i64, frames: Run }
+
+// Whether frame maps are made (set before be/lower runs). base: as those of
+// the run others are compared with (verify/fmap_base.honk), at -O0: a map
+// gives a local's slot even where no instruction has used it yet.
+struct FmCfg { on: bool = false, base: bool = false }
+
+// The slot of function f whose fid is fid, -1 if none or several.
+fn fm_slot(f: i64, fid: i64) -> i64 / { Ir };
+
+// x in 32 bits (a part's offset, size or index); and the run of parts from
+// `first` to the pool's end.
+fn fm_i32(x: i64) -> i32;
+fn fm_run_from(first: i64) -> FmRun / { Ir };
+
+// Instruction i's map (Ir::fm_at()), -1 for none; slot s's fid
+// (Ir::fm_fid()), -1 for none; and setting them.
+fn fm_of(i: i64) -> i64 / { Ir };
+fn fm_fid_of(s: i64) -> i64 / { Ir };
+fn fm_set_of(i: i64, m: i64) / { Ir };
+fn fm_set_fid(s: i64, fid: i64) / { Ir };
+
+// A copy of map m for instruction i of function f: the same frames and
+// locals, its parts copied (each may then change apart from m's).
+fn fm_copy(m: i64, i: i64, f: i64) -> i64 / { Ir };
+
+// The text of run r of Ir::fm_text().
+fn fm_str(r: Run) -> const u8[:] / { Ir };
+
+// Map m as text, one line for it and for each of its frames and locals.
+fn fm_print_map(m: i64, out: u8[>..]&) / { Ir };
 
 // --- building ------------------------------------------------------------
 

@@ -1,0 +1,589 @@
+// Frame maps (demand/be_ir.honk) through be/opt: what the pipeline does
+// after each step over a function whose calls have maps, so that no part
+// of a map names a slot or value that does not hold the local's bytes.
+//
+// Passes that copy calls or move locals update the parts themselves
+// (inlining and cloning: ir::fm_inline, fm_remap; mem2reg: m2r_ssa.honk;
+// copy forwarding: fmap_cfwd.honk), and apply_subst follows its
+// substitutions (ir::fm_subst). After every step, each map is checked
+// against the function:
+// * a call the step copied without a map of its own gets a copy of the
+//   original's map with its value parts dead (and its slot parts too when
+//   the copy is in another function);
+// * a value part whose value is not defined, or whose definition does not
+//   dominate the call (a step moved it past the call, say), becomes the
+//   integer operation making it on values that are defined there (an Expr
+//   part, fm_remat), or is dead;
+// * a value part an address or a constant makes is that (an Addr, Data or
+//   Const part), which stays so when a later step deletes the instruction;
+// * an Addr part whose fid names no slot of the function, or several, is
+//   the local that was in the slot (a Root part), if one was, or dead;
+// * a slot part of such a fid, or whose bytes lie outside the slot, is
+//   dead.
+// A slot part else stays right, for no other pass changes what a slot
+// holds at a call: dse removes a store only for what it or another leaves
+// there before the next call; promote's and the vectorizer's loops call
+// nothing, and leave memory as it was after them; split_slot's two halves
+// are the word they were; tops_args moves the stores of the data stacks'
+// tops, which no local holds; the others neither remove nor move a store.
+namespace beopt;
+import demand.be_ir;
+import demand.be_opt;
+import be.types;
+import be.ir.ir;
+import be.ir.fmap;
+import be.ir.fmap_expr;
+import be.ir.fmap_root;
+import be.ir.verify;
+import .util;
+import .dce;
+
+// Whether f has a call with a map.
+fn fm_watch(f: i64) -> bool / { ir::Ir } {
+    if !ir::fm_on() || !ir::Ir::funcs()[f].has_body {
+        return false;
+    }
+    let fr = ir::Ir::funcs()[f];
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            if ir::fm_of(i) >= 0 {
+                return true;
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    return false;
+}
+
+// In f's maps, each value part whose value a constant's, a slot's or a
+// data object's address instruction makes becomes that (FmKind.Const,
+// Addr, Data): it stays so when a later step deletes the instruction.
+fn fm_consts(f: i64) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            let m = ir::fm_of(i);
+            if m >= 0 && ir::Ir::fm_maps()[m].inst == i && ir::Ir::fm_maps()[m].func == f {
+                let fs = ir::Ir::fm_maps()[m].frames;
+                for j in fs.first..fs.first + fs.n {
+                    let ls = ir::Ir::fm_frames()[j].locals;
+                    for l in ls.first..ls.first + ls.n {
+                        let ps = ir::Ir::fm_locals()[l].parts;
+                        for q in ps.first..ps.first + ps.n {
+                            fm_const_part(fr, q);
+                        }
+                    }
+                }
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+}
+
+fn fm_const_part(fr: const ir::Func&, q: i64) / { ir::Ir } {
+    let p = ir::Ir::fm_parts()[q];
+    if p.kind != ir::FmKind.Value || p.a < 0 || p.a >= fr.nvals {
+        return;
+    }
+    let d = ir::Ir::values()[fr.vbase + p.a];
+    if d.def != ir::Def.Result {
+        return;
+    }
+    let x = ir::Ir::insts()[d.at];
+    if x.op == ir::Op.Iconst || x.op == ir::Op.F32const || x.op == ir::Op.F64const {
+        ir::Ir::fm_parts()[q] = ir::FmPart { a: x.imm, off: p.off, size: p.size, b: 0, kind: ir::FmKind.Const };
+        return;
+    }
+    let at, ok = fm_addr_part(x);
+    if ok && p.size == 8 {
+        ir::Ir::fm_parts()[q] = ir::FmPart { a: at.a, off: p.off, size: 8, b: at.b, kind: at.kind };
+    }
+}
+
+let FM_ADDR_FAR: i64 = 1 << 40;
+
+// The operand part (off -1) that gives instruction x's result, if it is an
+// address in a slot or a data object (of one at a constant distance, too),
+// and whether it is.
+fn fm_addr_part(x: ir::Inst) -> ir::FmPart, bool / { ir::Ir } {
+    var y = x;
+    var off = 0;
+    var steps = 0;
+    let none = ir::FmPart { off: -1, size: 8 };
+    while y.op == ir::Op.Iadd && steps < FM_REMAT_DEPTH {
+        let a = fm_made_by(ir::at(y.args, 0));
+        let b = fm_made_by(ir::at(y.args, 1));
+        var step = 0;
+        if a >= 0 && b >= 0 && ir::Ir::insts()[b].op == ir::Op.Iconst {
+            step = ir::Ir::insts()[b].imm;
+            y = ir::Ir::insts()[a];
+        } else if a >= 0 && b >= 0 && ir::Ir::insts()[a].op == ir::Op.Iconst {
+            step = ir::Ir::insts()[a].imm;
+            y = ir::Ir::insts()[b];
+        } else {
+            break;
+        }
+        // (No place in a slot or an object is so far.)
+        if step < -FM_ADDR_FAR || step > FM_ADDR_FAR {
+            return none, false;
+        }
+        off += step;
+        steps++;
+    }
+    if y.op != ir::Op.StackAddr && y.op != ir::Op.DataAddr {
+        return none, false;
+    }
+    off += y.imm;
+    if off < -(1 << 31) || off >= 1 << 31 {
+        return none, false;
+    }
+    if y.op == ir::Op.StackAddr && ir::fm_fid_of(y.ref) >= 0 {
+        return ir::FmPart { a: ir::fm_fid_of(y.ref), off: -1, size: 8, b: ir::fm_i32(off), kind: ir::FmKind.Addr }, true;
+    }
+    if y.op == ir::Op.DataAddr && !ir::Ir::datas()[y.ref].tls {
+        return ir::FmPart { a: y.ref, off: -1, size: 8, b: ir::fm_i32(off), kind: ir::FmKind.Data }, true;
+    }
+    return none, false;
+}
+
+// The instruction whose first result value v (a whole-module number) is, or
+// was (undefine keeps where it was defined: what it made is the same
+// operation's result yet), -1 for none.
+fn fm_made_by(v: i64) -> i64 / { ir::Ir } {
+    let d = ir::Ir::values()[v];
+    if d.idx != 0 || d.def == ir::Def.Param || d.at < 0 || d.at >= ir::Ir::insts().len {
+        return -1;
+    }
+    let rs = ir::Ir::insts()[d.at].results;
+    return if rs.n > 0 && ir::at(rs, 0) == v {
+        d.at
+    } else {
+        -1
+    };
+}
+
+// f (at -O0, for FmCfg.base) without the loads whose values it does not
+// use: be/lower loads both words of an array to take one, which is no read
+// of the other by the program.
+fn fm_base(f: i64) / { ir::Ir } {
+    if ir::Ir::funcs()[f].has_body {
+        var st = Stats {};
+        drop_dead(f, Config {}, st);
+    }
+}
+
+// The maps of f after a step (its number in the pipeline).
+// fm_after of each function touched by a step that runs over them all.
+fn fm_after_each(touched: const bool[:], step: i64) / { ir::Ir } {
+    for f in 0..touched.len {
+        if touched[f] && fm_watch(f) {
+            fm_after(f, step);
+        }
+    }
+}
+
+fn fm_after(f: i64, step: i64) / { ir::Ir } {
+    fm_owners(f);
+    fm_consts(f);
+    fm_check(f, step);
+}
+
+// Each call of f whose map is another instruction's gets a copy of it.
+fn fm_owners(f: i64) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            let m = ir::fm_of(i);
+            if m >= 0 && (ir::Ir::fm_maps()[m].inst != i || ir::Ir::fm_maps()[m].func != f) {
+                let other = ir::Ir::fm_maps()[m].func != f;
+                let n = ir::fm_copy(m, i, f);
+                ir::fm_kill(n, ir::FmKind.Value);
+                if other {
+                    ir::fm_kill(n, ir::FmKind.Slot);
+                    ir::fm_kill(n, ir::FmKind.Addr);
+                }
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+}
+
+// The value and slot parts of f's maps that no longer hold, dead or (its
+// value's last use gone in `step`) spent.
+fn fm_check(f: i64, step: i64) / { ir::Ir } {
+    var order: i64[>..<] = [];
+    var rpo: i64[>..<] = [];
+    var idom: i64[>..<] = [];
+    dom_tree(f, order, rpo, idom);
+    let fr = ir::Ir::funcs()[f];
+    // Per value its defining block (local, -1 for none) and the position
+    // of its definition in the function (a block's parameters before its
+    // instructions).
+    var vblk: i64[>..] = [];
+    var vord: i64[>..] = [];
+    vblk.resize(fr.nvals, -1);
+    vord.resize(fr.nvals, -1);
+    var n = 0;
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        let ps = ir::Ir::blocks()[b].params;
+        for j in 0..ps.n {
+            vblk[ir::at(ps, j) - fr.vbase] = b - fr.bbase;
+            vord[ir::at(ps, j) - fr.vbase] = n;
+        }
+        n++;
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let rs = ir::Ir::insts()[i].results;
+            for j in 0..rs.n {
+                vblk[ir::at(rs, j) - fr.vbase] = b - fr.bbase;
+                vord[ir::at(rs, j) - fr.vbase] = n;
+            }
+            n++;
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    n = 0;
+    for k in 0..fr.layout.n {
+        let b = ir::at(fr.layout, k);
+        n++;
+        var i = ir::Ir::blocks()[b].first;
+        while i >= 0 {
+            let m = ir::fm_of(i);
+            if m >= 0 && ir::Ir::fm_maps()[m].inst == i {
+                fm_check_map(f, m, step, b - fr.bbase, n, vblk, vord, idom);
+            }
+            n++;
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+}
+
+// Map m of the call at position n of block b (local), checked. A value
+// part whose value is not there becomes, if it can, the operation making
+// it on values that are (fm_remat): an Expr part. One whose value the code
+// no longer makes at all, since `step`, is Spent.
+fn fm_check_map(f: i64, m: i64, step: i64, b: i64, n: i64, vblk: const i64[:], vord: const i64[:], idom: const i64[:]) / { ir::Ir } {
+    let fs = ir::Ir::fm_maps()[m].frames;
+    let none: i64[0] = [];
+    fm_lost_addrs(f, m, none, none, none);
+    for k in fs.first..fs.first + fs.n {
+        let ls = ir::Ir::fm_frames()[k].locals;
+        for l in ls.first..ls.first + ls.n {
+            let ps = ir::Ir::fm_locals()[l].parts;
+            var lost = false;
+            for q in ps.first..ps.first + ps.n {
+                let p = ir::Ir::fm_parts()[q];
+                if p.kind == ir::FmKind.Value && !fm_avail(f, p.a, b, n, vblk, vord, idom) {
+                    lost = true;
+                } else if p.kind == ir::FmKind.Slot || p.kind == ir::FmKind.Addr {
+                    let s = ir::fm_slot(f, p.a);
+                    if s < 0 || p.kind == ir::FmKind.Slot && (p.b < 0 || p.b + p.size > ir::Ir::slots()[s].size) {
+                        ir::fm_drop(q);
+                    }
+                }
+            }
+            if !lost {
+                continue;
+            }
+            // The run again, each value not there as its operation, or dead.
+            let first = ir::Ir::fm_parts().len;
+            var past = ps.first;
+            for q in ps.first..ps.first + ps.n {
+                let p = ir::Ir::fm_parts()[q];
+                if q < past {
+                    continue;
+                }
+                if p.kind == ir::FmKind.Expr && p.off >= 0 {
+                    // (An operation lacking an operand, with its operands.)
+                    var lacks = false;
+                    var spent = false;
+                    var e = q + 1;
+                    while e < ps.first + ps.n && ir::Ir::fm_parts()[e].off < 0 {
+                        let o = ir::Ir::fm_parts()[e];
+                        if o.kind == ir::FmKind.Value && !fm_avail(f, o.a, b, n, vblk, vord, idom) && !fm_remat(f, o.a, 0, false, b, n, vblk, vord, idom) {
+                            lacks = true;
+                            spent = spent || o.a >= 0 && o.a < vblk.len && vblk[o.a] < 0;
+                        }
+                        e++;
+                    }
+                    if lacks {
+                        past = e;
+                        if spent {
+                            ir::Ir::fm_parts().push(ir::FmPart { off: p.off, size: p.size, b: ir::fm_i32(step), kind: ir::FmKind.Spent });
+                        }
+                        continue;
+                    }
+                }
+                if p.kind != ir::FmKind.Value || fm_avail(f, p.a, b, n, vblk, vord, idom) {
+                    ir::Ir::fm_parts().push(p);
+                } else if fm_remat(f, p.a, 0, false, b, n, vblk, vord, idom) {
+                    let at = ir::Ir::fm_parts().len;
+                    let _ = fm_remat(f, p.a, 0, true, b, n, vblk, vord, idom);
+                    // (Its place and size are the part's.)
+                    ir::Ir::fm_parts()[at].off = p.off;
+                    ir::Ir::fm_parts()[at].size = p.size;
+                } else if p.a >= 0 && p.a < vblk.len && vblk[p.a] < 0 {
+                    // (Nothing makes it any more: dce found no use of it.)
+                    ir::Ir::fm_parts().push(ir::FmPart { off: p.off, size: p.size, b: ir::fm_i32(step), kind: ir::FmKind.Spent });
+                }
+            }
+            ir::Ir::fm_locals()[l].parts = ir::fm_run_from(first);
+        }
+    }
+}
+
+// Whether value v (its number in f) is defined at the call at position n
+// of block b (local).
+fn fm_avail(f: i64, v: i64, b: i64, n: i64, vblk: const i64[:], vord: const i64[:], idom: const i64[:]) -> bool / { ir::Ir } {
+    return v >= 0 && v < ir::Ir::funcs()[f].nvals && vblk[v] >= 0 && (if vblk[v] == b {
+        vord[v] < n
+    } else {
+        fm_dominates(vblk[v], b, idom)
+    });
+}
+
+let FM_REMAT_DEPTH: i64 = 4;
+
+// Whether value v of f can be given at the call at position n of block b
+// (local) from values there: itself, a constant, or an operation
+// (ir::fm_expr_op) on such, to depth FM_REMAT_DEPTH; if so and push, its
+// parts pushed (an operand's: off -1, its type's bytes).
+fn fm_remat(f: i64, v: i64, depth: i64, push: bool, b: i64, n: i64, vblk: const i64[:], vord: const i64[:], idom: const i64[:]) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if v < 0 || v >= fr.nvals {
+        return false;
+    }
+    let d = ir::Ir::values()[fr.vbase + v];
+    if be::ty_is_float(d.ty) || be::ty_is_vector(d.ty) {
+        return false;
+    }
+    let size = be::ty_size(d.ty);
+    if fm_avail(f, v, b, n, vblk, vord, idom) {
+        if push {
+            ir::Ir::fm_parts().push(ir::FmPart { a: v, off: -1, size: ir::fm_i32(size), kind: ir::FmKind.Value });
+        }
+        return true;
+    }
+    let made = fm_made_by(fr.vbase + v);
+    if made < 0 || depth >= FM_REMAT_DEPTH {
+        return false;
+    }
+    let x = ir::Ir::insts()[made];
+    if x.op == ir::Op.Iconst {
+        if push {
+            ir::Ir::fm_parts().push(ir::FmPart { a: x.imm, off: -1, size: ir::fm_i32(size), kind: ir::FmKind.Const });
+        }
+        return true;
+    }
+    let addr, is_addr = fm_addr_part(x);
+    if is_addr {
+        if push {
+            ir::Ir::fm_parts().push(addr);
+        }
+        return true;
+    }
+    let code = ir::fm_expr_of(x);
+    if code < 0 || x.args.n != ir::fm_expr_arity(code) {
+        return false;
+    }
+    if push {
+        ir::Ir::fm_parts().push(ir::FmPart { a: code, off: -1, size: ir::fm_i32(size), b: ir::fm_i32(size), kind: ir::FmKind.Expr });
+    }
+    for j in 0..x.args.n {
+        if !fm_remat(f, ir::at(x.args, j) - fr.vbase, depth + 1, push, b, n, vblk, vord, idom) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Whether block d dominates block b (local numbers; idom: the immediate
+// dominators).
+fn fm_dominates(d: i64, b: i64, idom: const i64[:]) -> bool {
+    var x = b;
+    var steps = 0;
+    while x >= 0 && x != d && steps <= idom.len {
+        if idom[x] == x {
+            return false;
+        }
+        x = idom[x];
+        steps++;
+    }
+    return x == d;
+}
+
+// mem2reg's part (m2r_ssa.honk's rename): at call i of f, each slot part
+// whose bytes are exactly the fields it promotes (vfld: per variable its
+// slot, offset, size, and 1 if promoted; fstart, fitems: the variables of
+// each slot, by its local number, as runs) becomes value parts, one per
+// field, of the values the fields hold there (cur, per variable; -1 for
+// none yet, which leaves the part as it is).
+fn fm_m2r(f: i64, i: i64, vfld: const i64[:], fstart: const i64[:], fitems: const i64[:], cur: const i64[:]) / { ir::Ir } {
+    let m = ir::fm_of(i);
+    if m < 0 || ir::Ir::fm_maps()[m].inst != i {
+        return;
+    }
+    let fs = ir::Ir::fm_maps()[m].frames;
+    fm_lost_addrs(f, m, vfld, fstart, fitems);
+    for k in fs.first..fs.first + fs.n {
+        let ls = ir::Ir::fm_frames()[k].locals;
+        for l in ls.first..ls.first + ls.n {
+            fm_m2r_referent(f, l, vfld, fstart, fitems, cur);
+            let ps = ir::Ir::fm_locals()[l].parts;
+            var any = false;
+            for q in ps.first..ps.first + ps.n {
+                let p = ir::Ir::fm_parts()[q];
+                any = any || fm_m2r_tiles(f, p, vfld, fstart, fitems, cur, false);
+                if p.kind == ir::FmKind.Addr && fm_m2r_in(f, p.a, vfld, fstart, fitems) {
+                    // (The slot will not hold what is at the address.)
+                    ir::fm_drop(q);
+                }
+            }
+            if !any {
+                continue;
+            }
+            let first = ir::Ir::fm_parts().len;
+            for q in ps.first..ps.first + ps.n {
+                let p = ir::Ir::fm_parts()[q];
+                if !fm_m2r_tiles(f, p, vfld, fstart, fitems, cur, true) {
+                    ir::Ir::fm_parts().push(p);
+                }
+            }
+            ir::Ir::fm_locals()[l].parts = ir::fm_run_from(first);
+        }
+    }
+}
+
+// Map m's Addr parts of slots f does not have, or that mem2reg takes fields
+// from (vfld, fstart, fitems: fm_m2r's; none for no mem2reg), as Root
+// parts, where a local of the map was in the slot: before its own parts
+// are changed.
+fn fm_lost_addrs(f: i64, m: i64, vfld: const i64[:], fstart: const i64[:], fitems: const i64[:]) / { ir::Ir } {
+    let fs = ir::Ir::fm_maps()[m].frames;
+    for k in fs.first..fs.first + fs.n {
+        let ls = ir::Ir::fm_frames()[k].locals;
+        for l in ls.first..ls.first + ls.n {
+            let ps = ir::Ir::fm_locals()[l].parts;
+            for q in ps.first..ps.first + ps.n {
+                let p = ir::Ir::fm_parts()[q];
+                if p.kind == ir::FmKind.Addr && (ir::fm_slot(f, p.a) < 0 || fm_m2r_in(f, p.a, vfld, fstart, fitems)) {
+                    let _ = ir::fm_to_root(m, k, q);
+                }
+            }
+        }
+    }
+}
+
+// Whether mem2reg promotes a field of the slot whose fid is fid.
+fn fm_m2r_in(f: i64, fid: i64, vfld: const i64[:], fstart: const i64[:], fitems: const i64[:]) -> bool / { ir::Ir } {
+    let sl = ir::fm_slot(f, fid) - ir::Ir::funcs()[f].sbase;
+    if sl < 0 || sl + 1 >= fstart.len {
+        return false;
+    }
+    for q in fstart[sl]..fstart[sl + 1] {
+        if vfld[4 * fitems[q] + 3] == 1 {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Local l, if a reference whose address part (its first 8 bytes: a growing
+// array's has its data stack after) is in a slot mem2reg promotes, becomes
+// its referent's bytes in the slot (FmLocal.direct), as fm_m2r then tiles
+// them: the slot will not hold them.
+fn fm_m2r_referent(f: i64, l: i64, vfld: const i64[:], fstart: const i64[:], fitems: const i64[:], cur: const i64[:]) / { ir::Ir } {
+    let lo = ir::Ir::fm_locals()[l];
+    let refd = ir::Ir::fm_vars()[lo.rec].refd;
+    if refd <= 0 || lo.addr || lo.direct || lo.parts.n == 0 {
+        return;
+    }
+    let p = ir::Ir::fm_parts()[lo.parts.first];
+    if p.kind != ir::FmKind.Addr || p.off != 0 {
+        return;
+    }
+    let s = ir::fm_slot(f, p.a);
+    if s < 0 || p.b < 0 || p.b + refd > ir::Ir::slots()[s].size {
+        return;
+    }
+    let part = ir::FmPart { a: p.a, off: 0, size: ir::fm_i32(refd), b: p.b, kind: ir::FmKind.Slot };
+    if !fm_m2r_tiles(f, part, vfld, fstart, fitems, cur, false) {
+        return;
+    }
+    let first = ir::Ir::fm_parts().len;
+    ir::Ir::fm_parts().push(part);
+    ir::Ir::fm_locals()[l].parts = ir::fm_run_from(first);
+    ir::Ir::fm_locals()[l].direct = true;
+}
+
+// Whether slot part p has bytes of fields of its slot that mem2reg
+// promotes; if so and push, its pieces pushed: each such field's (its low
+// bytes in the part) a value part, or dead where the field has no value;
+// bytes no promoted field has stay in the slot, but those a promoted field
+// starting before them overlaps (not a piece) are dead.
+fn fm_m2r_tiles(f: i64, p: ir::FmPart, vfld: const i64[:], fstart: const i64[:], fitems: const i64[:], cur: const i64[:],
+    push: bool) -> bool / { ir::Ir } {
+    if p.kind != ir::FmKind.Slot {
+        return false;
+    }
+    let fr = ir::Ir::funcs()[f];
+    let s = ir::fm_slot(f, p.a);
+    if s < 0 {
+        return false;
+    }
+    if push && !fm_m2r_tiles(f, p, vfld, fstart, fitems, cur, false) {
+        return false;
+    }
+    let sl = s - fr.sbase;
+    let end: i64 = p.b + p.size;
+    var any = false;
+    var at: i64 = p.b;
+    while at < end {
+        // The promoted field starting at `at`, the next start after it,
+        // and whether one starting before it covers it.
+        var found = -1;
+        var next = end;
+        var covered = false;
+        for q in fstart[sl]..fstart[sl + 1] {
+            let v = fitems[q];
+            if vfld[4 * v + 3] != 1 {
+                continue;
+            }
+            let o = vfld[4 * v + 1];
+            if o == at && (found < 0 || vfld[4 * v + 2] > vfld[4 * found + 2]) {
+                found = v;
+            } else if o > at && o < next {
+                next = o;
+            } else if o < at && at < o + vfld[4 * v + 2] {
+                covered = true;
+            }
+        }
+        var n = next - at;
+        var piece = ir::FmPart { off: ir::fm_i32(p.off + at - p.b), size: 0, kind: ir::FmKind.Dead };
+        if found >= 0 {
+            any = true;
+            n = vfld[4 * found + 2];
+            if n > end - at {
+                n = end - at;
+            }
+            if cur[found] >= 0 {
+                piece.kind = ir::FmKind.Value;
+                piece.a = cur[found] - fr.vbase;
+            }
+        } else if !covered {
+            piece.kind = ir::FmKind.Slot;
+            piece.a = p.a;
+            piece.b = ir::fm_i32(at);
+        }
+        if push && piece.kind != ir::FmKind.Dead {
+            piece.size = ir::fm_i32(n);
+            ir::Ir::fm_parts().push(piece);
+        }
+        at += n;
+    }
+    return any;
+}

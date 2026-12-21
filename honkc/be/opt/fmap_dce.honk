@@ -1,0 +1,189 @@
+// Frame maps (demand/be_ir.honk) through dce (dce.honk): a value a map
+// names that dce removes, for nothing else uses it, is still given where
+// the code has it another way: a load's value as another instruction of
+// its block has it, a load of the same bytes the code keeps or a store of
+// them, with nothing between that may write them; else a constant, or an
+// integer operation on values the code keeps (ir::fm_expr_of), as
+// fmap_opt.honk's check of the maps after a step makes of a value a step
+// moved past a call. Without this the part is spent, though the program
+// may read the local again.
+namespace beopt;
+import demand.be_ir;
+import be.types;
+import be.ir.ir;
+import be.ir.fmap;
+import be.ir.fmap_expr;
+import .util;
+
+// The maps of f's calls (ir::Ir::fm_maps() indices), and by number the
+// values they name, into maps and named (empty: both left so if f has
+// none).
+fn fm_named(f: i64, maps: i64[>..<]&, named: bool[>..<]&) / { ir::Ir } {
+    if !ir::fm_on() || !ir::Ir::funcs()[f].has_body {
+        return;
+    }
+    let fr = ir::Ir::funcs()[f];
+    for k in 0..fr.layout.n {
+        var i = ir::Ir::blocks()[ir::at(fr.layout, k)].first;
+        while i >= 0 {
+            let m = ir::fm_of(i);
+            if m >= 0 && ir::Ir::fm_maps()[m].inst == i && ir::Ir::fm_maps()[m].func == f {
+                maps.push(m);
+            }
+            i = ir::Ir::insts()[i].next;
+        }
+    }
+    if maps.len == 0 {
+        return;
+    }
+    named.resize(fr.nvals, false);
+    for m in maps {
+        let fs = ir::Ir::fm_maps()[m].frames;
+        for j in fs.first..fs.first + fs.n {
+            let ls = ir::Ir::fm_frames()[j].locals;
+            for l in ls.first..ls.first + ls.n {
+                let ps = ir::Ir::fm_locals()[l].parts;
+                for q in ps.first..ps.first + ps.n {
+                    let p = ir::Ir::fm_parts()[q];
+                    if p.kind == ir::FmKind.Value && p.a >= 0 && p.a < named.len {
+                        named[p.a] = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Instruction i of f, which dce removes (uses: per value the uses dce
+// counts): each part of maps that is i's value becomes what else gives it,
+// where something does.
+fn fm_redef(f: i64, i: i64, uses: const i64[:], maps: const i64[:], named: bool[>..<]&) / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    let x = ir::Ir::insts()[i];
+    if named.len == 0 || x.results.n != 1 {
+        return;
+    }
+    let v = ir::at(x.results, 0) - fr.vbase;
+    if v < 0 || v >= named.len || !named[v] {
+        return;
+    }
+    let ty = ir::Ir::values()[fr.vbase + v].ty;
+    if be::ty_is_float(ty) || be::ty_is_vector(ty) {
+        return;
+    }
+    let size = be::ty_size(ty);
+    // (What else gives i's value, as parts: the first in the place of the
+    // part it replaces.)
+    var with: ir::FmPart[>..] = [];
+    if x.op == ir::Op.Load {
+        let w = fm_same_load(f, i, uses);
+        if w < 0 {
+            return;
+        }
+        with.push(ir::FmPart { a: w - fr.vbase, off: -1, size: ir::fm_i32(size), kind: ir::FmKind.Value });
+    } else if x.op == ir::Op.Iconst {
+        with.push(ir::FmPart { a: x.imm, off: -1, size: ir::fm_i32(size), kind: ir::FmKind.Const });
+    } else {
+        let code = ir::fm_expr_of(x);
+        if code < 0 || x.args.n != ir::fm_expr_arity(code) {
+            return;
+        }
+        with.push(ir::FmPart { a: code, off: -1, size: ir::fm_i32(size), b: ir::fm_i32(size), kind: ir::FmKind.Expr });
+        for j in 0..x.args.n {
+            let a = ir::at(x.args, j);
+            let t = ir::Ir::values()[a].ty;
+            if be::ty_is_float(t) || be::ty_is_vector(t) {
+                return;
+            }
+            with.push(ir::FmPart { a: a - fr.vbase, off: -1, size: ir::fm_i32(be::ty_size(t)), kind: ir::FmKind.Value });
+        }
+    }
+    for w in with {
+        if w.kind == ir::FmKind.Value && w.a >= 0 && w.a < named.len {
+            named[w.a] = true;
+        }
+    }
+    for m in maps {
+        let fs = ir::Ir::fm_maps()[m].frames;
+        for k in fs.first..fs.first + fs.n {
+            let ls = ir::Ir::fm_frames()[k].locals;
+            for l in ls.first..ls.first + ls.n {
+                fm_redef_local(l, v, with[..]);
+            }
+        }
+    }
+}
+
+// The value load i of f reads, as another instruction of its block has it,
+// with only loads and pure instructions between them (nothing that may
+// write memory): the last before i that is a load of the same bytes the
+// code keeps (its result used) or a store of all of them, else the first
+// such load after i; -1 for none.
+fn fm_same_load(f: i64, i: i64, uses: const i64[:]) -> i64 / { ir::Ir } {
+    let x = ir::Ir::insts()[i];
+    var w = -1;
+    var j = ir::Ir::blocks()[x.blk].first;
+    while j >= 0 && j != i {
+        let y = ir::Ir::insts()[j];
+        if fm_like_load(f, x, y, uses) {
+            w = ir::at(y.results, 0);
+        } else if y.op == ir::Op.Store && ir::at(y.args, 1) == ir::at(x.args, 0) && y.imm == x.imm && y.size == x.size
+            && y.ty == x.ty && x.size == be::ty_size(x.ty) {
+            w = ir::at(y.args, 0);
+        } else if y.op != ir::Op.Load && !pure_op(y.op) {
+            w = -1;
+        }
+        j = y.next;
+    }
+    if w >= 0 {
+        return w;
+    }
+    j = x.next;
+    while j >= 0 {
+        let y = ir::Ir::insts()[j];
+        if fm_like_load(f, x, y, uses) {
+            return ir::at(y.results, 0);
+        } else if y.op != ir::Op.Load && !pure_op(y.op) {
+            return -1;
+        }
+        j = y.next;
+    }
+    return -1;
+}
+
+// Whether y is a load of the bytes load x reads, as x reads them, whose
+// result the code keeps.
+fn fm_like_load(f: i64, x: ir::Inst, y: ir::Inst, uses: const i64[:]) -> bool / { ir::Ir } {
+    return y.op == ir::Op.Load && ir::at(y.args, 0) == ir::at(x.args, 0) && y.imm == x.imm && y.size == x.size
+        && y.signed == x.signed && y.ty == x.ty && uses[ir::at(y.results, 0) - ir::Ir::funcs()[f].vbase] > 0;
+}
+
+// Local l's parts, each that is value v as the parts `with` instead.
+fn fm_redef_local(l: i64, v: i64, with: const ir::FmPart[:]) / { ir::Ir } {
+    let ps = ir::Ir::fm_locals()[l].parts;
+    var has = false;
+    for q in ps.first..ps.first + ps.n {
+        let p = ir::Ir::fm_parts()[q];
+        has = has || p.kind == ir::FmKind.Value && p.a == v;
+    }
+    if !has {
+        return;
+    }
+    let first = ir::Ir::fm_parts().len;
+    for q in ps.first..ps.first + ps.n {
+        let p = ir::Ir::fm_parts()[q];
+        if p.kind != ir::FmKind.Value || p.a != v {
+            ir::Ir::fm_parts().push(p);
+            continue;
+        }
+        for j in 0..with.len {
+            var w = with[j];
+            if j == 0 {
+                w.off = p.off;
+                w.size = p.size;
+            }
+            ir::Ir::fm_parts().push(w);
+        }
+    }
+    ir::Ir::fm_locals()[l].parts = ir::fm_run_from(first);
+}
