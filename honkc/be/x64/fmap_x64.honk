@@ -1,0 +1,412 @@
+// Frame maps in x86-64 code (demand/be_x64_isel.honk's XMap): for each
+// call of a function just made, the IR map of its call instruction with
+// each part's location once allocated. A slot part is its IR stack slot's
+// place in the frame (emit.honk's frame); a value part is where the
+// allocation keeps the value's vreg while the call runs (ra::locs_at: a
+// spill slot or a register the call does not clobber), the constant an
+// iconst or float constant gives, or dead. A value with no place there is
+// given, where it can be, by the operations that make it from values that
+// have one (fm_x64_refine), as be/opt does for one not defined there, or by
+// undoing an operation made on it (fm_x64_undo).
+namespace x64;
+
+import be.types;
+import demand.be_ir;
+import demand.be_ra;
+import demand.be_x64;
+import demand.be_x64_isel;
+import be.ir.ir;
+import be.ir.fmap;
+import be.ir.fmap_expr;
+import be.ir.fmap_sync;
+import be.ir.fmap_text;
+import .fmap_undo;
+import be.ra.ra;
+import .emit;
+
+// Function f's frame and the maps of its calls (c's call_labels; at: the
+// entry's offset in c) into m.
+fn fm_x64(f: i64, vc: const VCode&, rf: const ra::Func&, t: const ra::Target&, o: const ra::Out&, c: const Code&, at: i64,
+    m: Module&) / { ir::Ir } {
+    var e = Em {};
+    frame(vc, o, e);
+    m.xframes.push(XFrame { func: f, base: e.base, first: m.xsaves.len / 2, n: e.saved.len });
+    for k in 0..e.saved.len {
+        m.xsaves.push(e.saved[k]);
+        m.xsaves.push(e.base - 8 * k);
+    }
+    var want: u8[>..] = [];
+    want.resize(rf.insns.len, ra::LOC_NO);
+    for q in 0..c.call_labels.len / 3 {
+        let i = c.call_labels[3 * q];
+        want[i] = if fm_x64_early(i, vc) {
+            ra::LOC_START
+        } else {
+            ra::LOC_ACROSS
+        };
+    }
+    var locs: i64[>..] = [];
+    ra::locs_at(rf, t, o, want[..], locs);
+    // Each wanted instruction's triples start where its first is.
+    var start: i64[>..] = [];
+    start.resize(rf.insns.len + 1, -1);
+    var k = locs.len / 3;
+    while k > 0 {
+        k--;
+        start[locs[3 * k]] = k;
+    }
+    var vloc: i64[>..] = [];
+    vloc.resize(rf.classes.len, -1);
+    var un = Undo {};
+    fm_undo_of(f, un);
+    for q in 0..c.call_labels.len / 3 {
+        let i = c.call_labels[3 * q];
+        let ci = c.labels[c.call_labels[3 * q + 1]] - at;
+        let ret = c.labels[c.call_labels[3 * q + 2]] - at;
+        // The vregs' locations here, a spill slot before a register.
+        var j = start[i];
+        while j >= 0 && j < locs.len / 3 && locs[3 * j] == i {
+            let v = locs[3 * j + 1];
+            if vloc[v] < 0 || ra::is_slot(locs[3 * j + 2]) {
+                vloc[v] = locs[3 * j + 2];
+            }
+            j++;
+        }
+        fm_x64_site(f, i, ci, ret, vc, e, un, vloc[..], m);
+        j = start[i];
+        while j >= 0 && j < locs.len / 3 && locs[3 * j] == i {
+            vloc[locs[3 * j + 1]] = -1;
+            j++;
+        }
+    }
+}
+
+// Whether call MInst i is of a runtime function that is a sync point: it
+// calls nothing back, so that its map is read as it starts, when its
+// arguments' registers hold them still (XMap.early).
+fn fm_x64_early(i: i64, vc: const VCode&) -> bool / { ir::Ir } {
+    let ii = if i < vc.origin.len {
+        vc.origin[i]
+    } else {
+        -1
+    };
+    if ii < 0 || vc.insts[i].op != MOp.Call || ir::Ir::insts()[ii].op != ir::Op.Call {
+        return false;
+    }
+    let g = ir::Ir::funcs()[ir::Ir::insts()[ii].ref];
+    return !g.has_body && ir::fm_sync(ir::name_of(g.name));
+}
+
+// The map of call MInst i (at `ci` from f's symbol, its return address
+// at `ret`).
+fn fm_x64_site(f: i64, i: i64, ci: i64, ret: i64, vc: const VCode&, e: const Em&, un: const Undo&, vloc: const i64[:], m: Module&) / { ir::Ir } {
+    let ii = if i < vc.origin.len {
+        vc.origin[i]
+    } else {
+        -1
+    };
+    var mi = if ii >= 0 {
+        ir::fm_of(ii)
+    } else {
+        -1
+    };
+    if mi >= 0 && (ir::Ir::fm_maps()[mi].inst != ii || ir::Ir::fm_maps()[mi].func != f) {
+        mi = -1;
+    }
+    let first = m.xparts.len;
+    if mi >= 0 {
+        fm_x64_refine(f, mi, vc, un, vloc);
+        let fs = ir::Ir::fm_maps()[mi].frames;
+        for k in fs.first..fs.first + fs.n {
+            let ls = ir::Ir::fm_frames()[k].locals;
+            for l in ls.first..ls.first + ls.n {
+                let ps = ir::Ir::fm_locals()[l].parts;
+                for q in ps.first..ps.first + ps.n {
+                    m.xparts.push(fm_x64_part(f, ir::Ir::fm_parts()[q], vc, e, vloc));
+                }
+            }
+        }
+    }
+    m.xmaps.push(XMap { func: f, ret: ret, fmap: mi, first: first, n: m.xparts.len - first, at: ci, early: fm_x64_early(i, vc) });
+}
+
+// Map mi's values that have no place here (the allocation ended them at
+// their last use) given as operations on values that do (fm_x64_remat), or
+// spent; the map refined in place, which holds for the IR too (an operand
+// is defined wherever the value it makes is). A map belongs to one site:
+// be/x64 makes one call of an IR call (lower_call).
+fn fm_x64_refine(f: i64, mi: i64, vc: const VCode&, un: const Undo&, vloc: const i64[:]) / { ir::Ir } {
+    let fs = ir::Ir::fm_maps()[mi].frames;
+    for k in fs.first..fs.first + fs.n {
+        let ls = ir::Ir::fm_frames()[k].locals;
+        for l in ls.first..ls.first + ls.n {
+            let ps = ir::Ir::fm_locals()[l].parts;
+            var lost = false;
+            for q in ps.first..ps.first + ps.n {
+                let p = ir::Ir::fm_parts()[q];
+                if p.kind == ir::FmKind.Value && !fm_x64_has(f, p.a, vc, vloc) {
+                    lost = true;
+                }
+            }
+            if !lost {
+                continue;
+            }
+            let first = ir::Ir::fm_parts().len;
+            var past = ps.first;
+            for q in ps.first..ps.first + ps.n {
+                let p = ir::Ir::fm_parts()[q];
+                if q < past {
+                    continue;
+                }
+                if p.kind == ir::FmKind.Expr && p.off >= 0 {
+                    // (An operation lacking an operand, with its operands.)
+                    var lacks = false;
+                    var spent = false;
+                    var e = q + 1;
+                    while e < ps.first + ps.n && ir::Ir::fm_parts()[e].off < 0 {
+                        let o = ir::Ir::fm_parts()[e];
+                        if o.kind == ir::FmKind.Value && !fm_x64_has(f, o.a, vc, vloc) && !fm_x64_remat(f, o.a, 0, false, vc, un, vloc) {
+                            lacks = true;
+                            spent = spent || o.a >= 0 && o.a < vc.vreg.len && vc.vreg[o.a] >= 0;
+                        }
+                        e++;
+                    }
+                    if lacks {
+                        past = e;
+                        if spent {
+                            ir::Ir::fm_parts().push(ir::FmPart { off: p.off, size: p.size, b: -1, kind: ir::FmKind.Spent });
+                        }
+                        continue;
+                    }
+                }
+                if p.kind != ir::FmKind.Value || fm_x64_has(f, p.a, vc, vloc) {
+                    ir::Ir::fm_parts().push(p);
+                } else if fm_x64_remat(f, p.a, 0, false, vc, un, vloc) {
+                    let at = ir::Ir::fm_parts().len;
+                    let _ = fm_x64_remat(f, p.a, 0, true, vc, un, vloc);
+                    // (Its place and size are the part's.)
+                    ir::Ir::fm_parts()[at].off = p.off;
+                    ir::Ir::fm_parts()[at].size = p.size;
+                } else if p.a >= 0 && p.a < vc.vreg.len && vc.vreg[p.a] >= 0 {
+                    // (Its register's or slot's last use is over.)
+                    ir::Ir::fm_parts().push(ir::FmPart { off: p.off, size: p.size, b: -1, kind: ir::FmKind.Spent });
+                }
+            }
+            ir::Ir::fm_locals()[l].parts = ir::fm_run_from(first);
+        }
+    }
+}
+
+let FM_X64_REMAT_DEPTH: i64 = 4;
+
+// Whether value v (its number in f) has a place here (vloc: each vreg's)
+// or is a constant.
+fn fm_x64_has(f: i64, v: i64, vc: const VCode&, vloc: const i64[:]) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if v < 0 || v >= fr.nvals {
+        return false;
+    }
+    let d = ir::Ir::values()[fr.vbase + v];
+    if d.def == ir::Def.Result {
+        let op = ir::Ir::insts()[d.at].op;
+        if op == ir::Op.Iconst || op == ir::Op.F32const || op == ir::Op.F64const || op == ir::Op.StackAddr {
+            return true;
+        }
+    }
+    let r = if v < vc.vreg.len {
+        vc.vreg[v]
+    } else {
+        -1
+    };
+    return r >= 0 && r < vloc.len && vloc[r] >= 0;
+}
+
+// Whether value v of f can be given here from values that have a place:
+// itself, a constant, or an operation (ir::fm_expr_op) on such, to depth
+// FM_X64_REMAT_DEPTH; if so and push, its parts pushed (an operand's: off
+// -1, its type's bytes), as be/opt's fm_remat.
+fn fm_x64_remat(f: i64, v: i64, depth: i64, push: bool, vc: const VCode&, un: const Undo&, vloc: const i64[:]) -> bool / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if v < 0 || v >= fr.nvals {
+        return false;
+    }
+    let d = ir::Ir::values()[fr.vbase + v];
+    if be::ty_is_float(d.ty) || be::ty_is_vector(d.ty) {
+        return false;
+    }
+    let size = be::ty_size(d.ty);
+    if fm_x64_has(f, v, vc, vloc) {
+        if push {
+            ir::Ir::fm_parts().push(ir::FmPart { a: v, off: -1, size: ir::fm_i32(size), kind: ir::FmKind.Value });
+        }
+        return true;
+    }
+    if fm_x64_undo(f, v, size, push, vc, un, vloc) {
+        return true;
+    }
+    if d.def != ir::Def.Result || d.idx != 0 || depth >= FM_X64_REMAT_DEPTH {
+        return false;
+    }
+    let x = ir::Ir::insts()[d.at];
+    if x.op == ir::Op.DataAddr && !ir::Ir::datas()[x.ref].tls {
+        if push {
+            ir::Ir::fm_parts().push(ir::FmPart { a: x.ref, off: -1, size: 8, b: ir::fm_i32(x.imm), kind: ir::FmKind.Data });
+        }
+        return true;
+    }
+    let code = ir::fm_expr_of(x);
+    if code < 0 || x.args.n != ir::fm_expr_arity(code) {
+        return false;
+    }
+    if push {
+        ir::Ir::fm_parts().push(ir::FmPart { a: code, off: -1, size: ir::fm_i32(size), b: ir::fm_i32(size), kind: ir::FmKind.Expr });
+    }
+    for j in 0..x.args.n {
+        if !fm_x64_remat(f, ir::at(x.args, j) - fr.vbase, depth + 1, push, vc, un, vloc) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn fm_x64_part(f: i64, p: ir::FmPart, vc: const VCode&, e: const Em&, vloc: const i64[:]) -> XPart / { ir::Ir } {
+    let fr = ir::Ir::funcs()[f];
+    if p.kind == ir::FmKind.Slot || p.kind == ir::FmKind.Addr {
+        let s = ir::fm_slot(f, p.a);
+        let k = s - fr.sbase;
+        if s < 0 || k >= e.slot_off.len {
+            return XPart {};
+        }
+        return XPart {
+            kind: if p.kind == ir::FmKind.Slot {
+                XKind.Stack
+            } else {
+                XKind.Addr
+            },
+            a: e.base + e.slot_off[k] + p.b
+        };
+    }
+    if p.kind == ir::FmKind.Data {
+        return XPart { kind: XKind.Data, a: p.a };
+    }
+    if p.kind == ir::FmKind.Const {
+        return XPart { kind: XKind.Const, a: p.a };
+    }
+    if p.kind != ir::FmKind.Value || p.a < 0 || p.a >= fr.nvals {
+        return XPart {};
+    }
+    let d = ir::Ir::values()[fr.vbase + p.a];
+    if d.def == ir::Def.Result {
+        let x = ir::Ir::insts()[d.at];
+        if x.op == ir::Op.Iconst || x.op == ir::Op.F32const || x.op == ir::Op.F64const {
+            return XPart { kind: XKind.Const, a: x.imm };
+        }
+        // (A slot's address: where the frame has the slot.)
+        if x.op == ir::Op.StackAddr {
+            let k = x.ref - fr.sbase;
+            if k < 0 || k >= e.slot_off.len {
+                return XPart {};
+            }
+            return XPart { kind: XKind.Addr, a: e.base + e.slot_off[k] + x.imm };
+        }
+    }
+    let r = if p.a < vc.vreg.len {
+        vc.vreg[p.a]
+    } else {
+        -1
+    };
+    if r < 0 || r >= vloc.len || vloc[r] < 0 {
+        return XPart {};
+    }
+    let loc = vloc[r];
+    if ra::is_slot(loc) {
+        return XPart { kind: XKind.Stack, a: e.base + spill_slot_off(e.spill_base, e.slot, ra::slot_of(loc)) };
+    }
+    return XPart { kind: XKind.Reg, a: loc };
+}
+
+// m's frames and call sites' maps as text: `x64 frame <function> base
+// <base>` with its saves (`<register>@<offset>`), then each site, `x64
+// site <function>+<ret> call at +<at>` (` atomic` for an atomic
+// operation's, ` early` where XMap.early), `map of inst <n>` (the IR instruction's number in its
+// function, in layout order) and its map's locals in the IR map's order (see
+// ir::fm_print_map), each part's location: `r<n>` (a register, 16..31 the
+// xmm registers), `[rsp+<n>]`, `const <n>`, `&[rsp+<n>]` (that address), `&<data object>+<n>` or `dead`; an Expr part (its
+// XPart dead), its operation, its operands after it (` ^`); a Spent one's
+// (the same), `spent`.
+fn fm_x64_print(m: const Module&, out: u8[>..]&) / { ir::Ir } {
+    for k in 0..m.xframes.len {
+        fm_x64_print_frame(m, k, out);
+    }
+    for k in 0..m.xmaps.len {
+        fm_x64_print_site(m, k, out);
+    }
+}
+
+fn fm_x64_print_frame(m: const Module&, at: i64, out: u8[>..]&) / { ir::Ir } {
+    let x = m.xframes[at];
+    format(out, f"x64 frame {ir::name_of(ir::Ir::funcs()[x.func].name)} base {x.base}");
+    for k in x.first..x.first + x.n {
+        format(out, f" r{m.xsaves[2 * k]}@{m.xsaves[2 * k + 1]}");
+    }
+    out.push('\n');
+}
+
+fn fm_x64_print_site(m: const Module&, at: i64, out: u8[>..]&) / { ir::Ir } {
+    let x = m.xmaps[at];
+    format(out, f"x64 site {ir::name_of(ir::Ir::funcs()[x.func].name)}+{x.ret} call at +{x.at}");
+    if x.early {
+        out.append(" early");
+    }
+    if x.fmap < 0 {
+        out.append(": no map\n");
+        return;
+    }
+    format(out, f": map of inst {ir::fm_inst_number(x.func, ir::Ir::fm_maps()[x.fmap].inst)}\n");
+    var q = x.first;
+    let fs = ir::Ir::fm_maps()[x.fmap].frames;
+    for k in fs.first..fs.first + fs.n {
+        let fr = ir::Ir::fm_frames()[k];
+        format(out, f"  frame {ir::fm_str(ir::Ir::fm_funcs()[fr.func].name)}");
+        out.append(if ir::Ir::fm_funcs()[fr.func].platform {
+            " platform\n"
+        } else {
+            "\n"
+        });
+        for l in fr.locals.first..fr.locals.first + fr.locals.n {
+            let lo = ir::Ir::fm_locals()[l];
+            format(out, f"    {ir::fm_str(ir::Ir::fm_vars()[lo.rec].name)}:");
+            for p in lo.parts.first..lo.parts.first + lo.parts.n {
+                let pt = ir::Ir::fm_parts()[p];
+                if pt.off < 0 {
+                    out.append(" ^");
+                } else {
+                    format(out, f" [{pt.off},{pt.off + pt.size}) ");
+                }
+                let xp = m.xparts[q];
+                q++;
+                if pt.kind == ir::FmKind.Expr {
+                    ir::fm_show_expr(pt, out);
+                    continue;
+                }
+                if pt.kind == ir::FmKind.Spent {
+                    out.append("spent");
+                    continue;
+                }
+                if pt.kind == ir::FmKind.Unset {
+                    out.append("unset");
+                    continue;
+                }
+                match xp.kind {
+                    Dead => out.append("dead"),
+                    Reg => format(out, f"r{xp.a}"),
+                    Stack => format(out, f"[rsp+{xp.a}]"),
+                    Const => format(out, f"const {xp.a}"),
+                    Addr => format(out, f"&[rsp+{xp.a}]"),
+                    Data => format(out, f"&{ir::name_of(ir::Ir::datas()[xp.a].name)}+{pt.b}"),
+                }
+            }
+            out.push('\n');
+        }
+    }
+}
