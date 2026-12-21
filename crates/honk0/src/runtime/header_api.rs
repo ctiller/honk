@@ -375,6 +375,11 @@ GS_API uint8_t *gs_reserve_region(gs_stack *stack);
    of those starting in the n bytes from lo, before it unmaps them. */
 GS_API void gs_track_region(gs_stack *stack, uint8_t *base, int64_t usable, int64_t size);
 GS_API void gs_forget_regions(const uint8_t *lo, int64_t n);
+/* Room for a block of n more regions in the calling thread program, a
+   program's that a handle runs, and the regions held before it; and the
+   release of those after mark, with the room (runtime_impl.h). */
+GS_API int64_t gs_regions_push(int64_t n);
+GS_API void gs_regions_pop(int64_t mark, int64_t n);
 /* The calling thread program's stack use, on stderr (GS_STACK_STATS):
    `stacks` is how many of its indexed data stacks exist. */
 GS_API void gs_stack_stats(int64_t stacks);
@@ -485,6 +490,31 @@ static GS_UNUSED void gs_stack_block(int64_t n) {
     if (!gs_stks) gs_panic("out of memory allocating stack block");
     for (int64_t i = 0; i < n; i++) gs_stack_init(&gs_stks[i]);
     gs_nstks = n;
+}
+
+/* A program a handle runs (language §11.3) runs on stacks of its own: its
+   wrapper opens a block of n for it, from which its gs_sp counts, and
+   closes it as the program returns, or, as a defer frame of the wrapper's,
+   as an abort out of it unwinds; the caller's block is put back then. */
+typedef struct {
+    gs_stack *stks;
+    int64_t nstks, mark, n;
+} gs_block_save;
+
+static GS_UNUSED void gs_program_block(gs_block_save *b, int64_t n) {
+    b->stks = gs_stks;
+    b->nstks = gs_nstks;
+    b->n = n;
+    b->mark = gs_regions_push(n);
+    gs_stack_block(n);
+}
+
+static GS_UNUSED void gs_program_block_end(void *v) {
+    gs_block_save *b = (gs_block_save *)v;
+    free(gs_stks);
+    gs_regions_pop(b->mark, b->n);
+    gs_stks = b->stks;
+    gs_nstks = b->nstks;
 }
 
 /* The compiler passes the main program's stack count and the most regions

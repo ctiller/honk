@@ -303,6 +303,9 @@ static GS_TLS volatile long gs_nregions;
 /* The registry's size: the thread program's region count, as the compiler
    worked it out, so a reservation past it is a compiler bug. */
 static GS_TLS long gs_regions_cap;
+/* The registry's allocated entries: the count, and those the blocks of the
+   programs running in the thread program add to it (gs_regions_push). */
+static GS_TLS long gs_regions_room;
 
 /* Text without stdio, which a fault handler may not call (nor malloc):
    decimal digits, a size in the largest unit that holds it exactly, and a
@@ -375,7 +378,8 @@ GS_API GS_NORETURN void gs_stack_overflow(const void *at) {
 /* The calling thread program's registry, empty, as it starts. */
 static GS_UNUSED void gs_regions_begin(int64_t capacity) {
     gs_regions_cap = (long)capacity;
-    gs_regions = (gs_region *)calloc((size_t)(capacity > 0 ? capacity : 1), sizeof(gs_region));
+    gs_regions_room = (long)(capacity > 0 ? capacity : 1);
+    gs_regions = (gs_region *)calloc((size_t)gs_regions_room, sizeof(gs_region));
     if (!gs_regions) gs_panic("out of memory allocating the data stack registry");
     gs_nregions = 0;
 }
@@ -395,6 +399,38 @@ GS_API void gs_release_regions(void) {
     free(gs_regions);
     gs_regions = NULL;
     gs_native_stack_free();
+}
+
+/* A program a handle runs (language §11.3) has stacks of its own: a block
+   of n regions past the thread program's count, reserved as it starts and
+   given back as it returns or an abort out of it unwinds (runtime.h's
+   gs_program_block). gs_regions_push makes room for them and returns the
+   regions held before them; gs_regions_pop releases those after that and
+   the room. Programs nest, so their blocks come and go in reverse order. */
+GS_API int64_t gs_regions_push(int64_t n) {
+    long want = gs_regions_cap + (long)n;
+    if (want > gs_regions_room) {
+        long room = gs_regions_room * 2 > want ? gs_regions_room * 2 : want;
+        gs_region *r = (gs_region *)calloc((size_t)room, sizeof(gs_region));
+        if (!r) gs_panic("out of memory allocating the data stack registry");
+        if (gs_nregions) memcpy(r, gs_regions, (size_t)gs_nregions * sizeof(gs_region));
+        gs_region *old = gs_regions;
+        gs_regions = r;
+        gs_regions_room = room;
+        free(old);
+    }
+    gs_regions_cap = want;
+    return (int64_t)gs_nregions;
+}
+GS_API void gs_regions_pop(int64_t mark, int64_t n) {
+    while (gs_nregions > (long)mark) {
+        long i = gs_nregions - 1;
+        gs_region r = gs_regions[i];
+        gs_nregions = i;
+        gs_regions[i].base = NULL;
+        if (!r.foreign) gs_release_region(&r);
+    }
+    gs_regions_cap -= (long)n;
 }
 
 #ifdef _WIN32

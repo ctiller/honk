@@ -741,9 +741,10 @@ GS_API uint8_t *gs_reserve_region(gs_stack *stack) {
 }
 GS_API void gs_stack_stats(int64_t stacks) { (void)stacks; }
 GS_API void gs_release_regions(void) { gs_fs_hi = gs_fs_hi0; }
+GS_API int64_t gs_regions_push(int64_t n) { (void)n; return (int64_t)gs_fs_hi; } /* gs_program_block's */
+GS_API void gs_regions_pop(int64_t mark, int64_t n) { (void)n; gs_fs_hi = (size_t)mark; }
 GS_API void gs_rt_stop(void) {
     gs_fs_hi = gs_fs_hi0;
     free(gs_fs_trap_stks);
-    gs_fs_trap_stks = NULL;
-    gs_fs_trap_nstks = 0;
+    gs_fs_trap_stks = NULL, gs_fs_trap_nstks = 0;
 }

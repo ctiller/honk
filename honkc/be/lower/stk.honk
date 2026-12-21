@@ -23,6 +23,7 @@ import .types;
 import .emit;
 import .host;
 import .rz;
+import .stkneed;
 import core.list;
 
 // Check::stack before a call of callee that re-enters the recursive cycle
@@ -109,15 +110,31 @@ fn body_func(sp: i64, f: i64) -> i64 {
     return ir::declare_func(name, ir::Ir::funcs()[f].sig);
 }
 
-// The wrapper f and the thunk of spec sp, whose body is function body.
+// The wrapper f and the thunk of spec sp, whose body is function body. A
+// program a handle runs (cg's program_block, language §11.3) has data
+// stacks of its own too: the wrapper takes as many as body needs
+// (gs_ir_program_stacks; stkneed.honk's note_fneed), calls the thunk with
+// their tops for sp, and gives them back as it returns, or, with a catch
+// region in the module, as an abort out of it unwinds (a defer frame
+// running gs_pfree<sp>).
 fn stk_wrap(sp: i64, f: i64, body: i64) {
     let budget, has = cg::program_budget(sp);
     if !has {
         return;
     }
+    let own = cg::program_block(sp);
     var tn: u8[>..] = [];
     format(tn, f"gs_stk{sp}");
     let thunk = ir::declare_func(tn, ir::sig([be::Ty.I64], []));
+    var pfree = -1;
+    if own {
+        note_wrap(f);
+        if lower::Lw::sc().has_catch {
+            var pn: u8[>..] = [];
+            format(pn, f"gs_pfree{sp}");
+            pfree = ir::declare_func(pn, ir::sig([be::Ty.I64], []));
+        }
+    }
     let s = ir::Ir::sigs()[ir::Ir::funcs()[f].sig];
     let np = s.params.n;
     // The wrapper.
@@ -128,9 +145,23 @@ fn stk_wrap(sp: i64, f: i64, body: i64) {
     }
     ir::switch_to(entry);
     let fr = ir::stack_slot(8 * (np + s.results.n) + 8, 8);
+    var tops = -1;
+    if own {
+        let n = ir::iconst(be::Ty.I64, 1);
+        note_fneed(ir::Ir::values()[n].at, body);
+        let take = rt_func("gs_ir_program_stacks", [be::Ty.I64, be::Ty.I64], [be::Ty.I64]);
+        tops = ir::res(ir::call(take, [n, ir::iconst(be::Ty.I64, stack_bytes())]), 0);
+    }
     for k in 0..np {
-        let v = ir::param(entry, k);
+        let v = if own && k == 0 {
+            tops
+        } else {
+            ir::param(entry, k)
+        };
         ir::store(be::ty_size(ir::ty_of(v)), v, ir::stack_addr(fr, 0), 8 * k);
+    }
+    if pfree >= 0 {
+        ir::call(rt_func("gs_defer_push", [be::Ty.I64, be::Ty.I64], []), [ir::func_addr(pfree), tops]);
     }
     let runner: const u8[:] = if lower::Lw::sc().win64 {
         "gs_win_on_stack"
@@ -139,6 +170,17 @@ fn stk_wrap(sp: i64, f: i64, body: i64) {
     };
     let run = rt_func(runner, [be::Ty.I64, be::Ty.I64, be::Ty.I64], []);
     ir::call(run, [ir::iconst(be::Ty.I64, budget), ir::func_addr(thunk), ir::stack_addr(fr, 0)]);
+    if pfree >= 0 {
+        ir::call(rt_func("gs_defer_pop", [], []), []);
+    }
+    let give = if own {
+        rt_func("gs_ir_program_stacks_free", [be::Ty.I64], [])
+    } else {
+        -1
+    };
+    if own {
+        ir::call(give, [tops]);
+    }
     var rs: i64[>..] = [];
     for k in 0..s.results.n {
         let t = ir::Ir::tys()[s.results.first + k];
@@ -163,6 +205,15 @@ fn stk_wrap(sp: i64, f: i64, body: i64) {
     }
     ir::ret([]);
     ir::end_body();
+    if pfree >= 0 {
+        ir::begin_body(pfree);
+        let fe = ir::create_block();
+        let t = ir::block_param(fe, be::Ty.I64);
+        ir::switch_to(fe);
+        ir::call(give, [t]);
+        ir::ret([]);
+        ir::end_body();
+    }
 }
 
 // --- the interpreter's host ------------------------------------------------------
